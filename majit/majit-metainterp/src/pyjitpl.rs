@@ -6741,6 +6741,31 @@ impl<M: Clone> MetaInterp<M> {
             .bound_reached_after_confirm()
     }
 
+    /// [`Self::bound_reached_prelude`] for a door that holds no greens.
+    ///
+    /// A portal without greens passes just the reds. Any other portal
+    /// refuses: `confirm_enter_jit(*args)` takes this invocation's greens,
+    /// and the words `JitCell.__init__` stored are only `comparekey` input
+    /// (`equal_whatever` matches +0.0 with -0.0).
+    pub(crate) fn bound_reached_prelude_without_greenargs(
+        &mut self,
+        jd_no: usize,
+        reds: &[Value],
+    ) -> bool {
+        let hook = self.warm_state_for_driver(jd_no).confirm_enter_jit_hook();
+        if let Some(hook) = hook {
+            let green_types = self
+                .staticdata
+                .with_jitdriver_sd(jd_no, |jd| jd.green_args_spec())
+                .unwrap_or_default();
+            if !crate::warmstate::call_confirm_enter_jit_with(hook, None, &green_types, reds) {
+                return false;
+            }
+        }
+        self.warm_state_for_driver(jd_no)
+            .bound_reached_after_confirm()
+    }
+
     /// `warmstate.py bound_reached` steps 4-5: install the cell if needed
     /// and mark `JC_TRACING | JC_TRACING_OCCURRED`. Confirm, decay, and
     /// stack ran in [`Self::bound_reached_prelude`].
@@ -7113,15 +7138,16 @@ impl<M: Clone> MetaInterp<M> {
         // the miss arm. Reconstruct `*greenargs` when the door did not pass
         // them, then hash / `comparekey` with that tuple.
         let had_caller_greenargs = green_key_values.is_some();
-        let mut owned_live = match green_key_values {
-            Some(key) => Some(key),
+        // `Installed` is the cell's own words: enough to name the cell, not
+        // this invocation's greens.
+        let (mut owned_live, holds_invocation_greens) = match green_key_values {
+            Some(key) => (Some(key), true),
             None => match self
                 .reconstructed_greenkey_without_greenargs(jd_no, green_key, code_slot, target_pc)
             {
-                GreensWithoutGreenargs::Portal(key) | GreensWithoutGreenargs::Installed(key) => {
-                    Some(key)
-                }
-                GreensWithoutGreenargs::Empty => None,
+                GreensWithoutGreenargs::Portal(key) => (Some(key), true),
+                GreensWithoutGreenargs::Installed(key) => (Some(key), false),
+                GreensWithoutGreenargs::Empty => (None, false),
             },
         };
         let resolved = match owned_live.as_ref() {
@@ -7168,20 +7194,13 @@ impl<M: Clone> MetaInterp<M> {
                 if let Some(k) = owned_live.as_mut() {
                     pin.reload(k);
                 }
-                let reconstructed;
-                let (greens, types): (&[i64], &[majit_ir::GreenType]) = match owned_live.as_ref() {
-                    Some(k) => (&k.values, &k.types),
-                    None => {
-                        reconstructed = self.reconstructed_greenkey_without_greenargs(
-                            jd_no, green_key, code_slot, target_pc,
-                        );
-                        match reconstructed.as_slices() {
-                            Some((values, types)) => (values, types),
-                            None => (&[], &[]),
-                        }
+                let prelude_ok = match owned_live.as_ref() {
+                    Some(k) if holds_invocation_greens => {
+                        self.bound_reached_prelude(jd_no, &k.values, &k.types, live_values)
                     }
+                    _ => self.bound_reached_prelude_without_greenargs(jd_no, live_values),
                 };
-                if !self.bound_reached_prelude(jd_no, greens, types, live_values) {
+                if !prelude_ok {
                     return BackEdgeAction::Interpret;
                 }
                 // The confirm hook can collect too.
@@ -7216,15 +7235,6 @@ pub(crate) enum GreensWithoutGreenargs {
     Installed(majit_ir::GreenKey),
     /// Empty spec, or no greens to recover (Int-only tests with no cell).
     Empty,
-}
-
-impl GreensWithoutGreenargs {
-    pub(crate) fn as_slices(&self) -> Option<(&[i64], &[majit_ir::GreenType])> {
-        match self {
-            Self::Portal(key) | Self::Installed(key) => Some((&key.values, &key.types)),
-            Self::Empty => None,
-        }
-    }
 }
 
 impl<M: Clone> MetaInterp<M> {
@@ -26501,6 +26511,45 @@ mod metainterp_static_data_tests {
             crate::mc_diag(missing_slot) > missing_before,
             "diag 95 bumps when the back-edge door has a cell but no invocation greens"
         );
+
+        // `bound_reached` on an installed `JC_DONT_TRACE_HERE` cell, which
+        // starts at once: the cell's stored green names it, and is still not
+        // hook input.
+        let tracing_key = majit_ir::GreenKey::new(vec![43]);
+        crate::warmstate::GreenRefPin::with(&tracing_key, |__p, __l| {
+            meta.warm_state_for_driver(idx0)
+                .disable_noninlinable_function_for_key(__p, __l)
+        });
+        CALLS.store(0, std::sync::atomic::Ordering::Relaxed);
+        let mut back_edge = |greens: Option<majit_ir::GreenKey>| {
+            let _zbh_pin = crate::warmstate::GreenRefPin::pin_one(0);
+            meta.on_back_edge_typed(
+                tracing_key.get_uhash(),
+                _zbh_pin.save(),
+                0,
+                greens,
+                None,
+                &reds,
+            )
+        };
+        assert!(
+            matches!(back_edge(None), crate::BackEdgeAction::Interpret),
+            "a trace start without a green tuple is refused"
+        );
+        assert_eq!(
+            CALLS.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "the hook is not called with the cell's stored green"
+        );
+        assert!(
+            matches!(
+                back_edge(Some(tracing_key.clone())),
+                crate::BackEdgeAction::StartedTracing
+            ),
+            "the same start with this invocation's green passes the hook"
+        );
+        assert_eq!(CALLS.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(SEEN_GREEN.load(std::sync::atomic::Ordering::Relaxed), 43);
     }
 
     /// `equal_whatever(Float)` is `f64 ==`, so a cell installed with +0.0

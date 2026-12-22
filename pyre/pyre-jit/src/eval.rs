@@ -9866,15 +9866,6 @@ fn sortkey_merge_point_jit(
     let (hot, compiled_key, matched_cell) = {
         let (driver, _) = driver_pair();
         let jd_no = pyre_jit_trace::sortkey_state::SORTKEY_JD_INDEX;
-        let reds = confirm_reds_if_installed(
-            driver,
-            jd_no,
-            pyre_jit_trace::sortkey_state::sortkey_live_values(
-                i,
-                roots.get(base + 2),
-                roots.get(base + 3),
-            ),
-        );
         // Two Ref greens: `live_clone` walks consecutive shadow-stack slots.
         // `hash_whatever(Ref)` may collect (`incminimark.py _find_shadow`).
         // Re-read the pin for `*greenargs` after hashing
@@ -9903,6 +9894,17 @@ fn sortkey_merge_point_jit(
                 get_printable_location_sortkey(roots.get(base), roots.get(base + 1)),
             );
         }
+        // Hashing and the cell lookup above can collect: read the Ref reds
+        // from their pins after both (`gctransform/shadowstack.py`).
+        let reds = confirm_reds_if_installed(
+            driver,
+            jd_no,
+            pyre_jit_trace::sortkey_state::sortkey_live_values(
+                i,
+                roots.get(base + 2),
+                roots.get(base + 3),
+            ),
+        );
         // `back_edge_step` key equals `green_key`: RunCompiled is
         // `cell_key()`, else `cell_key().unwrap_or(resolved.hash)` and
         // `resolved.hash` is the hash passed to `resolve_jit_cell`.

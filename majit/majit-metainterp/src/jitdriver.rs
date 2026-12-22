@@ -6899,35 +6899,6 @@ impl<S: JitState> JitDriver<S> {
         )
     }
 
-    pub fn back_edge_keyed(
-        &mut self,
-        green_key: u64,
-        target_pc: usize,
-        state: &mut S,
-        env: &S::Env,
-        pre_run: impl FnOnce(),
-    ) -> Option<PortalResume> {
-        let (key, carried) =
-            match self.try_empty_chain_tick(green_key, None, None, target_pc, state, env) {
-                DoorLookup::Handled(handled) => return handled.map(continue_at_pc),
-                DoorLookup::Enter { cell_key, token } => (cell_key, Some(token)),
-                DoorLookup::Occupied => (green_key, None),
-            };
-        self.back_edge_internal(
-            key,
-            None,
-            false,
-            carried.is_some(),
-            carried,
-            target_pc,
-            state,
-            env,
-            None,
-            pre_run,
-            None,
-        )
-    }
-
     /// Takes the green key's hash and the greens already in hand.
     ///
     /// Only the hash is needed unconditionally — it selects the cell and
@@ -6991,6 +6962,17 @@ impl<S: JitState> JitDriver<S> {
         let door = self.door_lookup(green_key_hash, greenargs);
         match door {
             DoorCell::Enter { cell_key, token } => {
+                // Building the reds for `confirm_enter_jit(*args)` can collect,
+                // so the hook's greens are reloaded from the pin
+                // (`gctransform/shadowstack.py`). Without a hook this arm
+                // reads no green and builds no key.
+                let mut live;
+                let pin_live = if self.portal_entry.confirm_enter_jit_ptr.get().is_some() {
+                    live = majit_ir::GreenKey::from_greenargs(green_values, G::TYPES);
+                    Some((&pin, &mut live))
+                } else {
+                    None
+                };
                 let result = self.back_edge_internal_control(
                     cell_key,
                     greenargs,
@@ -7002,7 +6984,7 @@ impl<S: JitState> JitDriver<S> {
                     env,
                     None,
                     pre_run,
-                    None,
+                    pin_live,
                 );
                 drop(pin);
                 result
@@ -7113,63 +7095,16 @@ impl<S: JitState> JitDriver<S> {
         )
     }
 
-    /// [`Self::back_edge_structured`] for a caller that has already resolved
-    /// the cell and read its token — the resolve happens once, at that caller,
-    /// and its result travels here instead of being recomputed.
-    ///
-    /// `warmstate.py` is this shape: `maybe_compile_and_run` reads the
-    /// token at `:483`, decides on it, and passes that object to the executor
-    /// as an argument (`raise EnterJitAssembler(procedure_token,
-    /// *execute_args)`) rather than handing on a key for the executor to look
-    /// up again. A door that instead probes and then calls the hash-taking
-    /// entry point pays for two cell resolutions per warm call and, on a
-    /// chained bucket, can decide about one cell's token and enter another's.
-    ///
-    /// `greenargs` is this invocation's greens when the caller holds them
-    /// (`warmstate.py maybe_compile_and_run` `confirm_enter_jit(*args)`).
-    /// A door holding the invocation's greens passes `Some`; hash-only doors
-    /// pass `None` and compiled-entry confirm has no invocation tuple
-    /// (`confirm_compiled_entry` stored greens). `function_entry_internal`
-    /// confirms in its decision and enters through [`Self::run_confirmed_entry`].
+    /// `raise EnterJitAssembler(procedure_token, *execute_args)` for a door
+    /// whose `maybe_compile_and_run` decision already ran
+    /// `confirm_enter_jit(*args)` (`warmstate.py` calls it once, before
+    /// `EnterJitAssembler`).
     ///
     /// `cell_key` must be a [`Self::resolve_cell_key`] result and
-    /// `procedure_token` must be the token read from THAT key — normally
-    /// [`Self::runnable_procedure_token`] asked with this same `cell_key`.
-    /// Neither is re-derived here: the key is used as-is (re-resolving a
-    /// resolved key would also rebuild the caller's `GreenKey` on a chained
-    /// bucket, which is the allocation the carry exists to avoid), and the
-    /// token is entered as given.
-    ///
-    /// Unannotated, as `warmstate.py maybe_compile_and_run` is: the body is
-    /// a call to `back_edge_internal`, which stays out of line.
-    pub fn back_edge_resolved(
-        &mut self,
-        cell_key: u64,
-        procedure_token: std::sync::Arc<majit_backend::JitCellToken>,
-        greenargs: Option<(&[i64], &[GreenType])>,
-        target_pc: usize,
-        state: &mut S,
-        env: &S::Env,
-        pre_run: impl FnOnce(),
-    ) -> Option<PortalResume> {
-        self.back_edge_internal(
-            cell_key,
-            greenargs,
-            false,
-            false,
-            Some(procedure_token),
-            target_pc,
-            state,
-            env,
-            None,
-            pre_run,
-            None,
-        )
-    }
-
-    /// [`Self::back_edge_resolved`] for a door whose `maybe_compile_and_run`
-    /// decision already ran `confirm_enter_jit` (`warmstate.py` calls it once,
-    /// before `EnterJitAssembler`).
+    /// `procedure_token` the token the decision read from that cell. Neither
+    /// is looked up again: resolving a resolved key would rebuild the caller's
+    /// `GreenKey` on a chained bucket, and a second token read could enter
+    /// another cell's procedure.
     fn run_confirmed_entry(
         &mut self,
         cell_key: u64,
@@ -7191,34 +7126,6 @@ impl<S: JitState> JitDriver<S> {
             || {},
             None,
         )
-    }
-
-    pub fn back_edge_or_run_compiled(
-        &mut self,
-        target_pc: usize,
-        state: &mut S,
-        env: &S::Env,
-        pre_run: impl FnOnce(),
-    ) -> Option<DetailedDriverRunOutcome> {
-        self.back_edge_or_run_compiled_internal(
-            target_pc as u64,
-            None,
-            target_pc,
-            state,
-            env,
-            pre_run,
-        )
-    }
-
-    pub fn back_edge_or_run_compiled_keyed(
-        &mut self,
-        green_key: u64,
-        target_pc: usize,
-        state: &mut S,
-        env: &S::Env,
-        pre_run: impl FnOnce(),
-    ) -> Option<DetailedDriverRunOutcome> {
-        self.back_edge_or_run_compiled_internal(green_key, None, target_pc, state, env, pre_run)
     }
 
     /// RPython-style jit_merge_point dispatch hook.
@@ -7269,47 +7176,6 @@ impl<S: JitState> JitDriver<S> {
                     continue_running_normally_values,
                     continue_running_normally_pc,
                 });
-            }
-        }
-        None
-    }
-
-    /// RPython-style can_enter_jit path.
-    ///
-    /// Called from a back-edge. Unlike `jit_merge_point_keyed`, this path
-    /// never starts tracing and only runs already-compiled code.
-    pub fn can_enter_jit_keyed(
-        &mut self,
-        green_key: u64,
-        target_pc: usize,
-        state: &mut S,
-        env: &S::Env,
-        pre_run: impl FnOnce(),
-    ) -> Option<DetailedDriverRunOutcome> {
-        // `maybe_compile_and_run`: `cell.flags & JC_TRACING` returns before
-        // `get_procedure_token()`.
-        if self.cell_is_tracing(green_key) {
-            return None;
-        }
-        if !state.can_trace() {
-            return None;
-        }
-        // `warmstate.py:471-478`: a temporary token is not entered. Reporting
-        // `None` rather than an `Abort` outcome keeps the answer the same shape
-        // as the "no compiled code at all" case, which is what a tmp-only cell
-        // is from this path's point of view.
-        if self.has_runnable_compiled_loop(green_key) {
-            let confirm_reds = self.confirm_enter_jit_reds(state, env, target_pc);
-            let confirm_types = self.confirm_enter_jit_green_types(None);
-            if self.has_confirmed_runnable_compiled_loop(
-                green_key,
-                None,
-                &confirm_types,
-                &confirm_reds,
-            ) {
-                return Some(
-                    self.run_compiled_detailed_keyed(green_key, target_pc, state, env, pre_run),
-                );
             }
         }
         None
@@ -8305,7 +8171,7 @@ impl<S: JitState> JitDriver<S> {
         state: &mut S,
         env: &S::Env,
         direct_live_values: Option<Vec<Value>>,
-        pin_live: Option<(&crate::warmstate::GreenRefPin, &mut majit_ir::GreenKey)>,
+        mut pin_live: Option<(&crate::warmstate::GreenRefPin, &mut majit_ir::GreenKey)>,
         typed: &mut std::mem::MaybeUninit<TypedExecuteArgs<S>>,
     ) -> Option<MaybeCompileAndRun> {
         // **Resolve once, then carry.** The parameter is a raw bucket hash;
@@ -8426,9 +8292,10 @@ impl<S: JitState> JitDriver<S> {
             // reds for EnterJitAssembler. Confirm before extracting
             // scratch.live_values so a hook collection cannot leave a
             // copied Value::Ref in the assembler buffer. LABEL-ordered
-            // direct_live_values stay assembler-only. The hook gets the
-            // invocation's greens when the door holds them, the cell's
-            // greens otherwise. `direct_live_values` is live after the hook
+            // direct_live_values stay assembler-only. The hook gets this
+            // invocation's greens, never the words `JitCell.__init__`
+            // stored; a door without them is refused unless the portal has
+            // no greens. `direct_live_values` is live after the hook
             // (`scratch.live_values.extend`); root it only across confirm
             // (`get_livevars_for_roots` / `push_roots`) and drop the
             // extra-area before the Vec is consumed. A caller whose
@@ -8438,12 +8305,11 @@ impl<S: JitState> JitDriver<S> {
             let mut direct_live_values = direct_live_values;
             if !confirmed && self.portal_entry.confirm_enter_jit_ptr.get().is_some() {
                 if !self.confirm_enter_jit_arm(
-                    green_key,
                     target_pc,
                     state,
                     env,
                     greenargs,
-                    pin_live.as_ref().map(|(_, live)| &**live),
+                    pin_live.as_mut().map(|(pin, live)| (*pin, &mut **live)),
                     direct_live_values.as_mut(),
                 ) {
                     return None;
@@ -8837,33 +8703,35 @@ impl<S: JitState> JitDriver<S> {
         );
     }
 
+    /// `warmstate.py maybe_compile_and_run`: `if not confirm_enter_jit(*args):
+    /// return` for a door that has not confirmed yet.
+    ///
+    /// Building the reds can collect, so the greens are reloaded from the pin
+    /// after it (`gctransform/shadowstack.py`).
     #[cold]
     #[inline(never)]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "The parameter order mirrors the corresponding RPython metainterpreter routine; grouping arguments into a Rust-only context object would obscure line-by-line parity and frame ownership"
-    )]
     fn confirm_enter_jit_arm(
         &mut self,
-        green_key: u64,
         target_pc: usize,
         state: &mut S,
         env: &S::Env,
         greenargs: Option<(&[i64], &[GreenType])>,
-        pin_live: Option<&majit_ir::GreenKey>,
+        pin_live: Option<(&crate::warmstate::GreenRefPin, &mut majit_ir::GreenKey)>,
         direct_live_values: Option<&mut Vec<Value>>,
     ) -> bool {
         let _direct_confirm_roots =
             direct_live_values.map(|values| crate::warmstate::root_confirm_ref_values(values));
-        let confirm_args = live_or_passed_greenargs(pin_live, greenargs);
-        let confirm_types = self.confirm_enter_jit_green_types(confirm_args);
+        let confirm_types = self.confirm_enter_jit_green_types(live_or_passed_greenargs(
+            pin_live.as_ref().map(|(_, live)| &**live),
+            greenargs,
+        ));
         let confirm_reds = self.confirm_enter_jit_reds(state, env, target_pc);
-        self.confirm_compiled_entry_for_cell_key(
-            green_key,
-            confirm_args.map(|(v, _)| v),
-            &confirm_types,
-            &confirm_reds,
-        )
+        let live = pin_live.map(|(pin, live)| {
+            pin.reload(live);
+            &*live
+        });
+        let confirm_greens = live_or_passed_greenargs(live, greenargs).map(|(values, _)| values);
+        self.confirm_enter_jit(confirm_greens, &confirm_types, &confirm_reds)
     }
 
     #[cold]
@@ -10385,61 +10253,6 @@ impl<S: JitState> JitDriver<S> {
         Some(args)
     }
 
-    fn back_edge_or_run_compiled_internal(
-        &mut self,
-        green_key: u64,
-        greenargs: Option<(&[i64], &[GreenType])>,
-        target_pc: usize,
-        state: &mut S,
-        env: &S::Env,
-        pre_run: impl FnOnce(),
-    ) -> Option<DetailedDriverRunOutcome> {
-        // `warmstate.py maybe_compile_and_run`: only this cell's `JC_TRACING`
-        // returns. A live session on another key still ticks.
-        if self.cell_is_tracing(green_key) {
-            return None;
-        }
-        match self.try_empty_chain_tick(green_key, greenargs, None, target_pc, state, env) {
-            DoorLookup::Handled(_) => return None,
-            // No carried-token entry on this path: fall through as the
-            // previous `None` (occupied / compiled) arm did.
-            DoorLookup::Enter { .. } | DoorLookup::Occupied => {}
-        }
-        if !state.can_trace() {
-            if crate::debug::have_debug_prints() {
-                crate::debug::log_one(
-                    "jit-tracing",
-                    &format!("back_edge blocked: can_trace=false key={green_key}"),
-                );
-            }
-            return None;
-        }
-
-        // Same `warmstate.py maybe_compile_and_run` JC_TEMPORARY gate as
-        // `back_edge_internal`: a cell holding only a `compile_tmp_callback`
-        // token is counted normally instead of entered. Entering it would
-        // Abort in the runner below and stop this route from reaching
-        // `maybe_start_tracing` — the counter would stop ticking and the
-        // real loop would never be traced.
-        if self.has_runnable_compiled_loop(green_key) {
-            let confirm_reds = self.confirm_enter_jit_reds(state, env, target_pc);
-            let confirm_types = self.confirm_enter_jit_green_types(greenargs);
-            if self.has_confirmed_runnable_compiled_loop(
-                green_key,
-                greenargs.map(|(v, _)| v),
-                &confirm_types,
-                &confirm_reds,
-            ) {
-                return Some(
-                    self.run_compiled_detailed_keyed(green_key, target_pc, state, env, pre_run),
-                );
-            }
-        }
-
-        self.maybe_start_tracing(green_key, greenargs, None, target_pc, state, env);
-        None
-    }
-
     /// `warmstate.py bound_reached` constructs a fresh MetaInterp for a nested
     /// overflow. pyre keeps that overflow at 0.98 where the construction would
     /// start, because a single MetaInterp cannot nest without NestedTraceGuard.
@@ -10911,27 +10724,17 @@ impl<S: JitState> JitDriver<S> {
                 }
             }
         }
-        let reconstructed;
-        let prelude_ok = {
-            let (greens, types): (&[i64], &[GreenType]) = match pin_live.as_ref() {
-                Some((_, live)) => (live.values.as_slice(), live.types.as_slice()),
-                None => match owned_commit_key.as_ref() {
-                    Some(key) => (key.values.as_slice(), key.types.as_slice()),
-                    None => {
-                        reconstructed = self
-                            .attempt()
-                            .meta
-                            .reconstructed_greenkey_without_greenargs(
-                                jd_no, green_key, 0, target_pc,
-                            );
-                        match reconstructed.as_slices() {
-                            Some((values, types)) => (values, types),
-                            None => (&[], &[]),
-                        }
-                    }
-                },
-            };
-            self.bound_reached_prelude(jd_no, greens, types, &live_values)
+        let commit_live = match pin_live.as_ref() {
+            Some((_, live)) => Some(&**live),
+            None => owned_commit_key.as_ref(),
+        };
+        let prelude_ok = match commit_live {
+            Some(live) => {
+                self.bound_reached_prelude(jd_no, &live.values, &live.types, &live_values)
+            }
+            None => self
+                .meta_shared
+                .bound_reached_prelude_without_greenargs(jd_no, &live_values),
         };
         if !prelude_ok {
             self.restore_trace_vable_ptr(saved_vable_ptr);
@@ -11261,34 +11064,6 @@ impl<S: JitState> JitDriver<S> {
             return false;
         }
         true
-    }
-
-    /// Owning form of [`Self::extend_compiled_live_values_into`], for the
-    /// bridge-setup and diagnostic paths that hold a `Vec` of their own and
-    /// run far from the steady entry path.
-    fn extend_compiled_live_values(
-        &self,
-        green_key: u64,
-        state: &S,
-        meta: &S::Meta,
-        virtualizable: Option<&JitDriverVar>,
-        mut live_values: Vec<Value>,
-    ) -> Option<Vec<Value>> {
-        // The cold form keeps the lookup: its callers hold a green key and no
-        // token.
-        let procedure_token = self.get_loop_token(green_key)?;
-        let mut boxes = Vec::new();
-        let mut array_lengths = Vec::new();
-        self.extend_compiled_live_values_into(
-            &procedure_token,
-            state,
-            meta,
-            virtualizable,
-            &mut live_values,
-            &mut boxes,
-            &mut array_lengths,
-        )
-        .then_some(live_values)
     }
 
     /// The thread's current attempt when it is recording; null otherwise.
@@ -11890,135 +11665,6 @@ impl<S: JitState> JitDriver<S> {
         });
     }
 
-    pub fn run_compiled_detailed_keyed(
-        &mut self,
-        green_key: u64,
-        target_pc: usize,
-        state: &mut S,
-        env: &S::Env,
-        pre_run: impl FnOnce(),
-    ) -> DetailedDriverRunOutcome {
-        self.run_compiled_detailed_keyed_with_dispatch_key(
-            green_key, target_pc, state, env, pre_run, None,
-        )
-    }
-
-    fn run_compiled_detailed_keyed_with_dispatch_key(
-        &mut self,
-        green_key: u64,
-        target_pc: usize,
-        state: &mut S,
-        env: &S::Env,
-        pre_run: impl FnOnce(),
-        dispatch_key: Option<u32>,
-    ) -> DetailedDriverRunOutcome {
-        let mut live_values = Vec::new();
-        let filled_without_meta = state.fill_entry_reds_without_meta(&mut live_values);
-        // `warmstate.py execute_assembler` keeps no stored meta.
-        let live_meta = state.build_meta(target_pc, env);
-        let meta: &S::Meta = &live_meta;
-        let descriptor = self.driver_descriptor_for(state, meta);
-        // Resolved here with the descriptor and carried to both ends of
-        // the run; see `sync_before` for why it is not asked for twice.
-        let vable = descriptor
-            .as_deref()
-            .and_then(JitDriverStaticData::virtualizable);
-        let recording = self.recording_attempt_ptr();
-        let saved_vable_root = Self::save_trace_vable_ptr_at(recording);
-        let saved_vable_ptr = &saved_vable_root;
-        if (!filled_without_meta && !state.is_compatible(meta))
-            || !self.sync_before(state, meta, vable, recording)
-        {
-            return DetailedDriverRunOutcome::Abort {
-                restored: false,
-                via_blackhole: false,
-            };
-        }
-        if !filled_without_meta {
-            live_values = state.extract_live_values(meta);
-        }
-        // `llmodel.py execute_token` does not log live values on the compiled
-        // run; `logger.py log_loop` is the dump check.py binds to a census.
-        if !Self::live_values_match_descriptor(
-            descriptor.as_deref(),
-            &live_values,
-            state.state_field_layout().total_live_values(),
-        ) {
-            Self::restore_trace_vable_ptr_at(recording, saved_vable_ptr);
-            return DetailedDriverRunOutcome::Abort {
-                restored: false,
-                via_blackhole: false,
-            };
-        }
-        let Some(live_values) =
-            self.extend_compiled_live_values(green_key, state, meta, vable, live_values)
-        else {
-            Self::restore_trace_vable_ptr_at(recording, saved_vable_ptr);
-            return DetailedDriverRunOutcome::Abort {
-                restored: false,
-                via_blackhole: false,
-            };
-        };
-        pre_run();
-        let jd_no = self.index().unwrap_or(0);
-        let result = if let Some(dispatch_key) = dispatch_key {
-            self.meta_shared
-                .run_compiled_detailed_with_values_on_driver(
-                    jd_no,
-                    green_key,
-                    &live_values,
-                    dispatch_key,
-                )
-        } else {
-            self.meta_shared
-                .run_compiled_detailed_with_values_on_driver(jd_no, green_key, &live_values, 0)
-        };
-        let Some(mut result) = result else {
-            Self::restore_trace_vable_ptr_at(recording, saved_vable_ptr);
-            return DetailedDriverRunOutcome::Abort {
-                restored: false,
-                via_blackhole: false,
-            };
-        };
-
-        if result.is_finish {
-            // Taken, not copied: this arm returns below, so the exit values in
-            // `result` have no reader past this point.
-            let typed_values = std::mem::take(&mut result.typed_values);
-            let is_exit_frame_with_exception = result.is_exit_frame_with_exception;
-            drop(result);
-            Self::restore_trace_vable_ptr_at(recording, saved_vable_ptr);
-            return DetailedDriverRunOutcome::Finished {
-                typed_values,
-                via_blackhole: false,
-                raw_int_result: self.meta_shared.has_raw_int_finish(),
-                is_exit_frame_with_exception,
-            };
-        }
-
-        // A guard-failure through this runner still `restore_values`;
-        // re-derive the list from the deadframe.
-        let typed_values = if let (Some(frame), Some(fd)) = (
-            result.deadframe.as_ref(),
-            result.descr_arc.as_ref().and_then(|a| a.as_fail_descr()),
-        ) {
-            crate::pyjitpl::MetaInterp::<S::Meta>::decode_exit_slots(
-                self.meta_shared.backend(),
-                frame,
-                fd.fail_arg_types(),
-            )
-        } else {
-            std::mem::take(&mut result.typed_values)
-        };
-        state.restore_values(meta, &typed_values);
-        self.sync_after(state, meta, vable, saved_vable_ptr);
-        DetailedDriverRunOutcome::Jump {
-            via_blackhole: false,
-            continue_running_normally_values: None,
-            continue_running_normally_pc: None,
-        }
-    }
-
     /// RPython compile.py:714 + pyjitpl.py rebuild_state_after_failure():
     /// run compiled code, distinguish normal JUMP from guard failure, and
     /// allow the caller to rebuild interpreter state and start bridge tracing
@@ -12449,50 +12095,36 @@ impl<S: JitState> JitDriver<S> {
             .unwrap_or_default()
     }
 
-    /// Runnable-loop predicate for an execution door: the cell/token must
-    /// exist, then the warm-state entry policy must allow the transition.
-    #[inline]
-    fn has_confirmed_runnable_compiled_loop(
+    /// `warmstate.py maybe_compile_and_run`: `confirm_enter_jit(*args)`.
+    ///
+    /// `greens` is this invocation's greens. A portal that has greens and a
+    /// door that holds none refuses
+    /// ([`crate::warmstate::call_confirm_enter_jit_with`]).
+    ///
+    /// `make_entry_point` captures the hook; the capture is another handle to
+    /// this driver's `WarmEnterState` cell, so the hook runs with no borrow of
+    /// the shared warm state: it may release the GIL or re-enter the JIT.
+    fn confirm_enter_jit(
         &self,
-        green_key: u64,
-        live_greens: Option<&[i64]>,
+        greens: Option<&[i64]>,
         green_types: &[GreenType],
         reds: &[Value],
     ) -> bool {
-        self.has_runnable_compiled_loop(green_key)
-            && self.confirm_compiled_entry_for_cell_key(green_key, live_greens, green_types, reds)
-    }
-
-    /// The compiled-entry veto for the cell `cell_key` on this driver
-    /// ([`crate::warmstate::confirm_compiled_entry`]). No warm state refuses.
-    /// The hook runs after the shared warm-state borrow ends: it may release
-    /// the GIL or re-enter the JIT.
-    fn confirm_compiled_entry_for_cell_key(
-        &self,
-        cell_key: u64,
-        live_greens: Option<&[i64]>,
-        green_types: &[GreenType],
-        reds: &[Value],
-    ) -> bool {
-        let jd_no = self.index().unwrap_or(0);
-        let hook = match self.meta_shared.warm_state_ref_for_driver(jd_no) {
-            Some(warm) => warm.confirm_enter_jit_hook(),
-            None => return false,
-        };
-        let Some(hook) = hook else {
-            return true;
-        };
-        crate::warmstate::confirm_compiled_entry(
-            hook,
-            live_greens,
-            || {
-                self.meta_shared
-                    .warm_state_ref_for_driver(jd_no)
-                    .and_then(|warm| warm.cell_confirm_greens(cell_key))
-            },
-            green_types,
-            reds,
-        )
+        debug_assert!(
+            self.meta_shared
+                .warm_state_ref_for_driver(self.index().unwrap_or(0))
+                .is_some_and(|warm| std::rc::Rc::ptr_eq(
+                    &warm.confirm_enter_jit_handle(),
+                    &self.portal_entry.confirm_enter_jit_ptr,
+                )),
+            "the captured confirm_enter_jit is this driver's jitdriver_sd.warmstate cell",
+        );
+        match self.portal_entry.confirm_enter_jit_ptr.get() {
+            Some(hook) => {
+                crate::warmstate::call_confirm_enter_jit_with(hook, greens, green_types, reds)
+            }
+            None => true,
+        }
     }
 
     /// The key half of [`Self::resolved_entry_procedure_token`].
@@ -12718,7 +12350,7 @@ impl<S: JitState> JitDriver<S> {
     ///
     /// `maybe_compile_and_run(increment_function_threshold, *args)` then the
     /// interpreter. A runnable procedure token is entered through
-    /// [`Self::back_edge_resolved`] so FINISH, deopt and blackhole resume are
+    /// [`Self::run_confirmed_entry`] so FINISH, deopt and blackhole resume are
     /// the same as a back-edge run. A counter hit arms tracing at `target_pc`
     /// via [`Self::force_start_tracing`] and returns `None` so the caller
     /// falls into the interpreter; the next merge point records.
@@ -13008,7 +12640,7 @@ impl<S: JitState> JitDriver<S> {
         // `patch_new_loop_to_load_virtualizable_fields` truncates the
         // loop's inputargs to that prefix, so a patched entry's
         // `inputarg_types` match the reds already filled. A longer list was
-        // not patched and still needs the extension in `back_edge_resolved`,
+        // not patched and still needs the extension in `run_confirmed_entry`,
         // which reads typed reds.
         let have = scratch.raw.len();
         if token.inputarg_types().len() > have {
@@ -13115,13 +12747,13 @@ impl<S: JitState> JitDriver<S> {
         }
         // Same inputarg-length test as the raw path. This arm did not fill
         // raw words, so `have` is the typed red count. A longer
-        // `inputarg_types` list was not patched. `back_edge_resolved` fills
+        // `inputarg_types` list was not patched. `run_confirmed_entry` fills
         // the reds again through `extract_live_values_into`.
         let have = scratch.live_values.len();
         if token.inputarg_types().len() > have {
             self.entry_scratch_out(scratch);
             return SteadyCompiledEntry::Done(
-                self.back_edge_resolved(cell_key, token, None, target_pc, state, env, || {})
+                self.run_confirmed_entry(cell_key, token, target_pc, state, env)
                     .and_then(|resume| self.resume_pc_recycling(resume)),
             );
         }
@@ -13155,7 +12787,7 @@ impl<S: JitState> JitDriver<S> {
     /// `inputarg_types` is longer than the unspecialized reds.
     ///
     /// The loop was not patched down to that prefix, so
-    /// `back_edge_resolved` extends the typed reds. The discarded fill is
+    /// `run_confirmed_entry` extends the typed reds. The discarded fill is
     /// the same call the raw arm made before handing the token on.
     #[cold]
     #[inline(never)]
@@ -13172,7 +12804,7 @@ impl<S: JitState> JitDriver<S> {
         let _ = state.fill_entry_reds_without_meta(&mut scratch.live_values);
         self.entry_scratch_out(scratch);
         SteadyCompiledEntry::Done(
-            self.back_edge_resolved(cell_key, token, None, target_pc, state, env, || {})
+            self.run_confirmed_entry(cell_key, token, target_pc, state, env)
                 .and_then(|resume| self.resume_pc_recycling(resume)),
         )
     }
@@ -13330,7 +12962,7 @@ impl<S: JitState> JitDriver<S> {
                 && token.has_compiled_code()
             {
                 return Some(
-                    self.back_edge_resolved(cell_key, token, None, target_pc, state, env, || {})
+                    self.run_confirmed_entry(cell_key, token, target_pc, state, env)
                         .and_then(|resume| self.resume_pc_recycling(resume)),
                 );
             }
@@ -14916,25 +14548,32 @@ mod tests {
         }
         found
     }
-    fn back_edge_keyed<S: JitState>(
+    /// The back-edge door with `key`'s greens as this invocation's
+    /// `*greenargs`.
+    fn back_edge_for_key<S: JitState>(
         driver: &mut JitDriver<S>,
         key: &majit_ir::GreenKey,
         target_pc: usize,
         state: &mut S,
         env: &S::Env,
         pre_run: impl FnOnce(),
-    ) -> Option<DetailedDriverRunOutcome> {
-        driver.back_edge_or_run_compiled_internal(
-            key.get_uhash(),
-            Some((&key.values, &key.types)),
-            target_pc,
-            state,
-            env,
-            pre_run,
-        )
+    ) -> Option<PortalResume> {
+        crate::warmstate::GreenRefPin::with(key, |pin, live| {
+            driver.back_edge_greenargs(
+                key.get_uhash(),
+                Some((&key.values, &key.types)),
+                Some((pin, live)),
+                target_pc,
+                state,
+                env,
+                pre_run,
+            )
+        })
     }
 
-    use majit_ir::{GcRef, GreenSlotInt, GreenSlotRef, GreenType, OpCode, OpRef, Type, Value};
+    use majit_ir::{
+        GcRef, GreenSlotFloat, GreenSlotInt, GreenSlotRef, GreenType, OpCode, OpRef, Type, Value,
+    };
     use std::sync::Arc;
 
     fn compiled_guard_descr(
@@ -15007,6 +14646,9 @@ mod tests {
     #[derive(Default)]
     struct TypedRestoreState {
         live_values: Vec<i64>,
+        /// `(from, to)`: `extract_live_values` acts as a minor collection
+        /// that moves `from` to `to`, rewriting every shadow-stack slot.
+        move_ref_on_extract: Option<(usize, usize)>,
         restored_values: Vec<Value>,
         restore_called: bool,
         build_meta_calls: std::cell::Cell<u32>,
@@ -15043,6 +14685,14 @@ mod tests {
         }
 
         fn extract_live(&mut self, _meta: &Self::Meta) -> Vec<i64> {
+            if let Some((from, to)) = self.move_ref_on_extract {
+                let slot = majit_gc::shadow_stack::shadow_stack_slot();
+                for i in 0..slot.depth() {
+                    if slot.get(i).0 == from {
+                        slot.set(i, GcRef(to));
+                    }
+                }
+            }
             self.live_values.clone()
         }
 
@@ -16693,13 +16343,13 @@ mod tests {
     fn confirm_enter_jit_hook_compiled_loop(
         x: i64,
     ) -> (JitDriver<TypedRestoreState>, u64, GreenKey) {
-        compiled_loop_for_int_greens(
+        compiled_loop_for_greens(
             GreenKey::with_types(vec![x], vec![Type::Int]),
             vec![("x", Type::Int)],
         )
     }
 
-    fn compiled_loop_for_int_greens(
+    fn compiled_loop_for_greens(
         key: GreenKey,
         green_schema: Vec<(&str, Type)>,
     ) -> (JitDriver<TypedRestoreState>, u64, GreenKey) {
@@ -16730,7 +16380,7 @@ mod tests {
         let live = [Value::Int(2)];
         assert!(matches!(
             {
-                let _zbh_pin = crate::warmstate::GreenRefPin::pin_one((0) as usize);
+                let _zbh_pin = crate::warmstate::GreenRefPin::pin(&key);
                 driver.attempt_mut().meta.on_back_edge_typed(
                     hash,
                     _zbh_pin.save(),
@@ -16850,7 +16500,7 @@ mod tests {
         const LABEL_LIVE_REF: usize = 0xBEEF_0000;
         let label_outcome = driver.back_edge_internal(
             hash,
-            None,
+            Some((&key.values, &key.types)),
             false,
             false,
             Some(token),
@@ -16884,15 +16534,18 @@ mod tests {
         );
     }
 
-    /// `back_edge_keyed` passes `greenargs = None` into `back_edge_internal`.
-    /// The compiled-entry hook still needs `jitdriver_sd._green_args_spec`
-    /// (`warmstate.py` `make_entry_point` / `confirm_enter_jit(*args)`).
+    /// `warmstate.py maybe_compile_and_run`: `confirm_enter_jit(*args)` gets
+    /// this invocation's greens. The words `JitCell.__init__` stored are not a
+    /// substitute: an entry without greens on a portal that has them
+    /// (`jitdriver_sd._green_args_spec`) is refused before the hook.
     #[test]
-    fn a_confirm_enter_jit_hook_on_a_keyed_back_edge_gets_the_driver_green_types() {
+    fn a_confirm_enter_jit_hook_never_gets_the_greens_the_cell_stored() {
         let _test_gil = crate::test_gil();
+        static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         static SEEN_GREEN: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
         static SEEN_RED: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
         fn refuse_odd_red(args: &[Value]) -> bool {
+            CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             SEEN_GREEN.store(args[0].as_int(), std::sync::atomic::Ordering::Relaxed);
             SEEN_RED.store(args[1].as_int(), std::sync::atomic::Ordering::Relaxed);
             args[1].as_int() % 2 == 0
@@ -16905,67 +16558,189 @@ mod tests {
             .meta
             .warm_state_for_driver(0)
             .set_confirm_enter_jit(Some(refuse_odd_red));
-
-        let mut odd_state = TypedRestoreState {
-            live_values: vec![3],
-            ..Default::default()
-        };
-        let mut odd_pre_ran = false;
-        let odd_outcome =
-            driver.back_edge_keyed(hash, 19, &mut odd_state, &(), || odd_pre_ran = true);
-        assert_eq!(odd_outcome, None);
-        assert!(!odd_pre_ran, "an odd red is refused before compiled entry");
-        assert_eq!(SEEN_GREEN.load(std::sync::atomic::Ordering::Relaxed), x);
-        assert_eq!(SEEN_RED.load(std::sync::atomic::Ordering::Relaxed), 3);
-
-        let mut even_state = TypedRestoreState {
-            live_values: vec![4],
-            ..Default::default()
-        };
-        let mut even_pre_ran = false;
-        let even_outcome =
-            driver.back_edge_keyed(hash, 19, &mut even_state, &(), || even_pre_ran = true);
-        assert!(
-            even_outcome.is_some(),
-            "an even red is the portal argument the hook accepted"
-        );
-        assert!(even_pre_ran);
-        assert_eq!(SEEN_GREEN.load(std::sync::atomic::Ordering::Relaxed), x);
-        assert_eq!(SEEN_RED.load(std::sync::atomic::Ordering::Relaxed), 4);
-
-        // function_entry_internal forwards live greens into back_edge_resolved
-        // (`warmstate.py maybe_compile_and_run` *args), not cell.current_greens().
         let token = driver
             .runnable_procedure_token(hash)
-            .expect("the compiled cell still has a procedure token");
-        let live_green = [x.wrapping_neg()];
-        SEEN_GREEN.store(0, std::sync::atomic::Ordering::Relaxed);
-        SEEN_RED.store(0, std::sync::atomic::Ordering::Relaxed);
-        let mut fe_state = TypedRestoreState {
+            .expect("the compiled cell has a procedure token");
+
+        let mut state = TypedRestoreState {
             live_values: vec![4],
             ..Default::default()
         };
-        let mut fe_pre_ran = false;
-        let fe_outcome = driver.back_edge_resolved(
+        let mut pre_ran = false;
+        let no_greens = driver.back_edge_internal(
             hash,
-            token,
-            Some((&live_green, &[GreenType::Int])),
+            None,
+            false,
+            false,
+            Some(std::sync::Arc::clone(&token)),
             19,
-            &mut fe_state,
+            &mut state,
             &(),
-            || fe_pre_ran = true,
+            None,
+            || pre_ran = true,
+            None,
+        );
+        assert_eq!(no_greens, None);
+        assert!(!pre_ran, "an entry without greens is refused");
+        assert_eq!(
+            CALLS.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "the hook is not called with the cell's stored greens"
+        );
+
+        let live_green = [x.wrapping_neg()];
+        let mut live_pre_ran = false;
+        let live_outcome = driver.back_edge_internal(
+            hash,
+            Some((&live_green, &[GreenType::Int])),
+            false,
+            false,
+            Some(token),
+            19,
+            &mut state,
+            &(),
+            None,
+            || live_pre_ran = true,
+            None,
         );
         assert!(
-            fe_outcome.is_some(),
-            "function-entry live greens reach compiled entry through back_edge_resolved"
+            live_outcome.is_some(),
+            "an even red is the portal argument the hook accepted"
         );
-        assert!(fe_pre_ran);
+        assert!(live_pre_ran);
+        assert_eq!(CALLS.load(std::sync::atomic::Ordering::Relaxed), 1);
         assert_eq!(
             SEEN_GREEN.load(std::sync::atomic::Ordering::Relaxed),
             live_green[0],
             "the hook sees the live green bits, not the cell's stored word"
         );
         assert_eq!(SEEN_RED.load(std::sync::atomic::Ordering::Relaxed), 4);
+    }
+
+    /// `equal_whatever(Float)` is `==`, so a -0.0 invocation enters the cell
+    /// installed for +0.0. `confirm_enter_jit(*args)` still gets -0.0.
+    #[test]
+    fn a_confirm_enter_jit_hook_at_the_generated_portal_sees_this_invocations_float_green() {
+        let _test_gil = crate::test_gil();
+        static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        fn record_and_refuse(args: &[Value]) -> bool {
+            CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            SEEN.store(
+                args[0].as_float().to_bits(),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            false
+        }
+
+        let pos = GreenKey::with_types(vec![0.0f64.to_bits() as i64], vec![GreenType::Float]);
+        let neg_bits = (-0.0f64).to_bits();
+        let neg = GreenKey::with_types(vec![neg_bits as i64], vec![GreenType::Float]);
+        assert_ne!(pos.values, neg.values);
+        assert_eq!(
+            pos.get_uhash(),
+            neg.get_uhash(),
+            "fixture: both zeros name one bucket"
+        );
+        let (mut driver, hash, _key) = compiled_loop_for_greens(pos, vec![("x", Type::Float)]);
+        driver
+            .attempt_mut()
+            .meta
+            .warm_state_for_driver(0)
+            .set_confirm_enter_jit(Some(record_and_refuse));
+
+        let mut state = TypedRestoreState {
+            live_values: vec![4],
+            ..Default::default()
+        };
+        let outcome = driver.back_edge_portal_control(
+            hash,
+            &neg.values,
+            (GreenSlotFloat,),
+            19,
+            &mut state,
+            &(),
+            || panic!("a refused entry must not reach the compiled pre-run"),
+            None,
+        );
+        assert!(outcome.is_none(), "the hook refused the entry");
+        assert_eq!(
+            CALLS.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "a refusal ends maybe_compile_and_run; the hook runs once"
+        );
+        assert_eq!(
+            SEEN.load(std::sync::atomic::Ordering::Relaxed),
+            neg_bits,
+            "the hook sees this invocation's -0.0, not the cell's +0.0"
+        );
+    }
+
+    /// Building the reds for `confirm_enter_jit(*args)` can move a Ref green
+    /// (`gctransform/shadowstack.py`). The hook gets the forwarded address.
+    #[test]
+    fn a_confirm_enter_jit_hook_sees_a_ref_green_moved_while_the_reds_are_built() {
+        let _test_gil = crate::test_gil();
+        const ORIGINAL: usize = 0xCAFE;
+        const MOVED: usize = 0xBEEF;
+        static SEEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        fn record_and_refuse(args: &[Value]) -> bool {
+            SEEN.store(
+                args[0].as_ref().as_usize(),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            false
+        }
+
+        let greens = [ORIGINAL as i64];
+        let key = GreenKey::with_types(greens.to_vec(), vec![GreenType::Ref]);
+        let (mut driver, hash, _key) = compiled_loop_for_greens(key, vec![("code", Type::Ref)]);
+        driver
+            .attempt_mut()
+            .meta
+            .warm_state_for_driver(0)
+            .set_confirm_enter_jit(Some(record_and_refuse));
+
+        let mut state = TypedRestoreState {
+            live_values: vec![4],
+            move_ref_on_extract: Some((ORIGINAL, MOVED)),
+            ..Default::default()
+        };
+        SEEN.store(0, std::sync::atomic::Ordering::Relaxed);
+        let portal = driver.back_edge_portal_control(
+            hash,
+            &greens,
+            (GreenSlotRef,),
+            19,
+            &mut state,
+            &(),
+            || panic!("a refused entry must not reach the compiled pre-run"),
+            None,
+        );
+        assert!(portal.is_none(), "the hook refused the entry");
+        assert_eq!(
+            SEEN.load(std::sync::atomic::Ordering::Relaxed),
+            MOVED,
+            "back_edge_portal_control: the hook sees the moved Ref green"
+        );
+
+        SEEN.store(0, std::sync::atomic::Ordering::Relaxed);
+        let structured = driver.back_edge_structured(
+            hash,
+            &greens,
+            (GreenSlotRef,),
+            19,
+            &mut state,
+            &(),
+            || panic!("a refused entry must not reach the compiled pre-run"),
+            None,
+        );
+        assert!(structured.is_none(), "the hook refused the entry");
+        assert_eq!(
+            SEEN.load(std::sync::atomic::Ordering::Relaxed),
+            MOVED,
+            "back_edge_structured: the hook sees the moved Ref green"
+        );
     }
 
     /// `warmstate.py maybe_compile_and_run` calls `confirm_enter_jit(*args)`
@@ -17216,10 +16991,18 @@ mod tests {
             "jit_merge_point must not warm up or start tracing by itself"
         );
 
-        assert!(back_edge_keyed(&mut driver, &key, 7, &mut state, &(), || {}).is_none());
+        assert!(back_edge_for_key(&mut driver, &key, 7, &mut state, &(), || {}).is_none());
         assert!(!driver.is_tracing(), "first back-edge should only warm up");
 
-        assert!(back_edge_keyed(&mut driver, &key, 7, &mut state, &(), || {}).is_none());
+        // A trace start resumes the dispatch loop at the target; no compiled
+        // code ran.
+        assert_eq!(
+            back_edge_for_key(&mut driver, &key, 7, &mut state, &(), || panic!(
+                "no compiled code to run"
+            ))
+            .and_then(|resume| resume.resume_pc()),
+            Some(7)
+        );
         assert!(
             driver.is_tracing(),
             "back-edge should start tracing once hot"
@@ -17251,8 +17034,14 @@ mod tests {
             ..Default::default()
         };
         // Threshold 2: the first back edge warms up, the second starts tracing.
-        for _ in 0..2 {
-            assert!(back_edge_keyed(&mut driver, &key, 7, &mut state, &(), || {}).is_none());
+        for resume_pc in [None, Some(7)] {
+            assert_eq!(
+                back_edge_for_key(&mut driver, &key, 7, &mut state, &(), || panic!(
+                    "no compiled code to run"
+                ))
+                .and_then(|resume| resume.resume_pc()),
+                resume_pc
+            );
         }
         assert!(
             driver.is_tracing(),
@@ -17335,11 +17124,7 @@ mod tests {
         let mut state = CountingDoorState::default();
 
         for _ in 0..4 {
-            assert!(
-                driver
-                    .back_edge_or_run_compiled_keyed(key.get_uhash(), 7, &mut state, &(), || {})
-                    .is_none()
-            );
+            assert!(back_edge_for_key(&mut driver, &key, 7, &mut state, &(), || {}).is_none());
         }
 
         assert!(!driver.is_tracing());
@@ -17433,10 +17218,13 @@ mod tests {
             code_ptr,
             ..Default::default()
         };
-        assert!(
-            driver
-                .back_edge_or_run_compiled_keyed(green_key, target_pc, &mut state, &(), || {},)
-                .is_none()
+        assert_eq!(green_key, key.get_uhash());
+        assert_eq!(
+            back_edge_for_key(&mut driver, &key, target_pc, &mut state, &(), || panic!(
+                "no compiled code to run"
+            ))
+            .and_then(|resume| resume.resume_pc()),
+            Some(target_pc)
         );
         assert!(
             driver.is_tracing(),
@@ -17525,7 +17313,7 @@ mod tests {
             "the colliding hash has not been counted yet",
         );
         let mut state = CountingDoorState::default();
-        assert!(back_edge_keyed(&mut driver, colliding_key, 7, &mut state, &(), || {}).is_none());
+        assert!(back_edge_for_key(&mut driver, colliding_key, 7, &mut state, &(), || {}).is_none());
         assert!(!driver.is_tracing());
         assert!(
             driver
@@ -17536,7 +17324,13 @@ mod tests {
                 .would_tick_fire(colliding, increment),
             "a stranger in the slot must not swallow this hash's tick",
         );
-        assert!(back_edge_keyed(&mut driver, colliding_key, 7, &mut state, &(), || {}).is_none());
+        assert_eq!(
+            back_edge_for_key(&mut driver, colliding_key, 7, &mut state, &(), || panic!(
+                "no compiled code to run"
+            ))
+            .and_then(|resume| resume.resume_pc()),
+            Some(7)
+        );
         assert!(
             driver.is_tracing(),
             "the colliding hash must trace once its own counter fires",
@@ -17581,10 +17375,12 @@ mod tests {
         assert!(!cell.has_seen_a_procedure_token());
 
         let mut state = CountingDoorState::default();
-        assert!(
-            driver
-                .back_edge_or_run_compiled_keyed(key.get_uhash(), 7, &mut state, &(), || {})
-                .is_none()
+        assert_eq!(
+            back_edge_for_key(&mut driver, &key, 7, &mut state, &(), || panic!(
+                "no compiled code to run"
+            ))
+            .and_then(|resume| resume.resume_pc()),
+            Some(7)
         );
         assert!(
             driver.is_tracing(),
@@ -18700,14 +18496,12 @@ mod tests {
         });
 
         let mut state = IncompatibleDoorState;
-        let result = driver.back_edge_resolved(
+        let result = driver.run_confirmed_entry(
             key.get_uhash(),
             std::sync::Arc::clone(&token),
-            None,
             0,
             &mut state,
             &(),
-            || {},
         );
         assert!(
             result.is_none(),
@@ -18838,7 +18632,7 @@ mod tests {
         // Twin of `runnable_procedure_token_reads_the_entry_driver`'s no-row
         // arm: `warmstate.py maybe_compile_and_run` enters on
         // `cell.get_procedure_token()`. `fill_entry_reds_without_meta` supplies
-        // the live reds, so `back_edge_resolved` must not skip the run.
+        // the live reds, so `back_edge_internal` must not skip the run.
         let (mut driver, hash, _key) = confirm_enter_jit_hook_compiled_loop(10);
         let token = driver
             .runnable_procedure_token(hash)
@@ -18853,15 +18647,26 @@ mod tests {
             ..Default::default()
         };
         let mut pre_ran = false;
-        let outcome =
-            driver.back_edge_resolved(hash, token, None, 19, &mut state, &(), || pre_ran = true);
+        let outcome = driver.back_edge_internal(
+            hash,
+            None,
+            true,
+            false,
+            Some(token),
+            19,
+            &mut state,
+            &(),
+            None,
+            || pre_ran = true,
+            None,
+        );
         assert!(
             pre_ran,
-            "back_edge_resolved reaches compiled entry without a compiled_loops row"
+            "a carried token reaches compiled entry without a compiled_loops row"
         );
         assert!(
             outcome.is_some(),
-            "a runnable token enters through back_edge_resolved without aborting"
+            "a carried runnable token enters without aborting"
         );
         assert_eq!(
             compiled_entries.load(std::sync::atomic::Ordering::Relaxed),
@@ -18914,7 +18719,7 @@ mod tests {
             live_values: vec![4],
             ..Default::default()
         };
-        let outcome = driver.back_edge_resolved(hash, token, None, 19, &mut state, &(), || {});
+        let outcome = driver.run_confirmed_entry(hash, token, 19, &mut state, &());
         assert_eq!(
             outcome,
             Some(PortalResume::DoneWithThisFrame(Some(Box::new(
@@ -18950,7 +18755,7 @@ mod tests {
             "fixture is a full-hash collision"
         );
         let (mut driver, compiled_hash, _key) =
-            compiled_loop_for_int_greens(key_hit.clone(), vec![("a", Type::Int), ("b", Type::Int)]);
+            compiled_loop_for_greens(key_hit.clone(), vec![("a", Type::Int), ("b", Type::Int)]);
         assert_eq!(compiled_hash, hash);
         let miss = (key_miss.values.as_slice(), key_miss.types.as_slice());
         assert!(
@@ -19508,7 +19313,7 @@ mod tests {
     }
 
     #[test]
-    fn run_compiled_detailed_keyed_uses_typed_live_inputs() {
+    fn run_compiled_detailed_with_values_uses_typed_live_inputs() {
         let _test_gil = crate::test_gil();
         let mut driver = JitDriver::<TypedInputState>::new(2);
         driver
@@ -19575,25 +19380,25 @@ mod tests {
             typed_live_values: typed_live_values.clone(),
             ..Default::default()
         };
-        match driver.run_compiled_detailed_keyed(key.get_uhash(), 0, &mut state, &(), || {}) {
-            DetailedDriverRunOutcome::Jump { via_blackhole, .. } => {
-                assert!(!via_blackhole);
-            }
-            DetailedDriverRunOutcome::Finished { .. } => {
-                panic!("expected Jump outcome, got Finished")
-            }
-            DetailedDriverRunOutcome::GuardFailure { .. } => {
-                panic!("expected Jump outcome, got GuardFailure")
-            }
-            DetailedDriverRunOutcome::Abort { .. } => panic!("expected Jump outcome, got Abort"),
-        }
+        let live_values = state.extract_live_values(&());
+        let result = driver
+            .run_compiled_detailed_with_values_on_driver(0, key.get_uhash(), &live_values, 0)
+            .expect("the compiled cell has a procedure token");
+        assert!(!result.is_finish, "expected the GuardFalse exit");
+        let descr = result.descr_arc.as_ref().expect("guard exit descr");
+        let exit_values = MetaInterp::<()>::decode_exit_slots(
+            driver.meta_shared.backend(),
+            result.deadframe.as_ref().expect("guard exit deadframe"),
+            descr.as_fail_descr().expect("guard descr").fail_arg_types(),
+        );
+        state.restore_values(&(), &exit_values);
         assert_eq!(state.restored_values, typed_live_values);
         assert_eq!(state.raw_restore_calls, 0);
         assert_eq!(state.typed_restore_calls, 1);
     }
 
     #[test]
-    fn run_compiled_detailed_keyed_reads_the_entry_driver() {
+    fn run_compiled_detailed_with_values_reads_the_entry_driver() {
         let _test_gil = crate::test_gil();
         // warmstate.py maybe_compile_and_run / execute_assembler
         // run the cell on jitdriver_sd.warmstate (`JitDriver::index()`),
@@ -24135,7 +23940,7 @@ mod tests {
         // panicked at the loop header of any driver that can mint a tmp token.
         let mut state = TypedRestoreState::default();
         assert_eq!(
-            driver.back_edge_keyed(hash, 0, &mut state, &(), || {}),
+            back_edge_for_key(&mut driver, &key, 0, &mut state, &(), || {}),
             None,
             "nothing ran and nothing was traced on the first tick",
         );
@@ -24146,7 +23951,7 @@ mod tests {
 
         // The counter keeps ticking, so the real loop still gets traced — the
         // tmp callback delays entry, it does not disable the key.
-        driver.back_edge_keyed(hash, 0, &mut state, &(), || {});
+        back_edge_for_key(&mut driver, &key, 0, &mut state, &(), || {});
         assert!(
             driver.attempt().meta.is_tracing(),
             "the threshold is reached by counting, exactly as for a cell with no token",
@@ -24217,14 +24022,13 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            driver.back_edge_keyed(green_key, target_pc, &mut state, &(), || {}),
+            back_edge_for_key(&mut driver, &key, target_pc, &mut state, &(), || {}),
             None,
             "the first tick must not start tracing",
         );
         assert!(!driver.attempt().meta.is_tracing());
         assert_eq!(
-            driver
-                .back_edge_keyed(green_key, target_pc, &mut state, &(), || {})
+            back_edge_for_key(&mut driver, &key, target_pc, &mut state, &(), || {})
                 .and_then(|resume| resume.resume_pc()),
             Some(target_pc),
         );
@@ -24322,9 +24126,9 @@ mod tests {
         );
     }
 
-    /// The `run_compiled` sibling route makes the same decision.
+    /// The generated portal's door makes the same decision.
     #[test]
-    fn a_tmp_callback_only_cell_is_not_dispatched_by_back_edge_or_run_compiled() {
+    fn a_tmp_callback_only_cell_is_not_dispatched_by_the_generated_portal() {
         let _test_gil = crate::test_gil();
         let mut driver = JitDriver::<TypedRestoreState>::new(2);
         driver
@@ -24338,7 +24142,16 @@ mod tests {
         let mut state = TypedRestoreState::default();
         assert!(
             driver
-                .back_edge_or_run_compiled_keyed(hash, 0, &mut state, &(), || {})
+                .back_edge_portal_control(
+                    hash,
+                    &key.values,
+                    (GreenSlotInt,),
+                    0,
+                    &mut state,
+                    &(),
+                    || {},
+                    None,
+                )
                 .is_none(),
             "an unenterable cell reports the same `None` as a cell with no code at all",
         );
@@ -24470,9 +24283,9 @@ mod tests {
     /// returns. A compiled sibling is still entered while a live session
     /// occupies a different key.
     #[test]
-    fn back_edge_or_run_compiled_is_per_cell_not_global_tracing() {
+    fn back_edge_is_per_cell_not_global_tracing() {
         let _test_gil = crate::test_gil();
-        let (mut driver, hash, _key, mut state) = compiled_structured_back_edge_fixture();
+        let (mut driver, hash, key, mut state) = compiled_structured_back_edge_fixture();
         let other_key = gk(0x9E37);
         let other = other_key.get_uhash();
         {
@@ -24498,7 +24311,7 @@ mod tests {
             counted_entries.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         });
 
-        let outcome = driver.back_edge_or_run_compiled_keyed(hash, 19, &mut state, &(), || {});
+        let outcome = back_edge_for_key(&mut driver, &key, 19, &mut state, &(), || {});
         assert!(
             outcome.is_some() || compiled_entries.load(std::sync::atomic::Ordering::Relaxed) > 0,
             "global is_tracing must not suppress a compiled sibling cell"
@@ -24506,11 +24319,11 @@ mod tests {
     }
 
     /// `warmstate.py maybe_compile_and_run`: a sibling cell still ticks while
-    /// another cell traces. Occupied (ii) path: `back_edge_or_run_compiled`
+    /// another cell traces. Occupied (ii) path: `back_edge_internal`
     /// → `maybe_start_tracing` → `maybe_compile_and_run_step_on_driver`. Incremental
     /// drivers have no `NestedTraceGuard`, so overflow refuses the start.
     #[test]
-    fn back_edge_or_run_compiled_ticks_a_sibling_while_another_cell_traces() {
+    fn back_edge_ticks_a_sibling_while_another_cell_traces() {
         let _test_gil = crate::test_gil();
         let mut driver = JitDriver::<TypedRestoreState>::new(2);
         driver
@@ -24554,11 +24367,7 @@ mod tests {
                 .would_tick_fire(sibling, increment),
             "fixture: sibling has not been counted yet"
         );
-        assert!(
-            driver
-                .back_edge_or_run_compiled_keyed(sibling, 19, &mut state, &(), || {})
-                .is_none()
-        );
+        assert!(back_edge_for_key(&mut driver, &key, 19, &mut state, &(), || {}).is_none());
         assert!(
             driver
                 .attempt_mut()
@@ -24568,11 +24377,7 @@ mod tests {
                 .would_tick_fire(sibling, increment),
             "a sibling tmp cell must tick while another cell is tracing"
         );
-        assert!(
-            driver
-                .back_edge_or_run_compiled_keyed(sibling, 19, &mut state, &(), || {})
-                .is_none()
-        );
+        assert!(back_edge_for_key(&mut driver, &key, 19, &mut state, &(), || {}).is_none());
         assert!(driver.is_tracing());
         assert!(driver.cell_is_tracing(other));
         assert!(
@@ -24635,11 +24440,7 @@ mod tests {
             .warm_state_for_driver(0)
             .counter
             .compute_threshold(1);
-        assert!(
-            driver
-                .back_edge_or_run_compiled_keyed(sibling, 19, &mut state, &(), || {})
-                .is_none()
-        );
+        assert!(back_edge_for_key(&mut driver, &sibling_key, 19, &mut state, &(), || {}).is_none());
         assert!(
             !driver.cell_is_tracing(sibling),
             "incremental commit_start_tracing has no NestedTraceGuard; refuse the start"
@@ -24665,10 +24466,10 @@ mod tests {
         );
     }
 
-    /// Same (ii) occupied tick as the `back_edge_or_run_compiled` sibling,
-    /// through `can_enter_jit!` / `back_edge_keyed`.
+    /// Same (ii) occupied tick as `back_edge_ticks_a_sibling_while_another_cell_traces`,
+    /// through the door `can_enter_jit!` generates.
     #[test]
-    fn back_edge_keyed_ticks_a_sibling_while_another_cell_traces() {
+    fn the_generated_portal_ticks_a_sibling_while_another_cell_traces() {
         let _test_gil = crate::test_gil();
         let mut driver = JitDriver::<TypedRestoreState>::new(2);
         driver
@@ -24712,7 +24513,16 @@ mod tests {
         );
         assert!(
             driver
-                .back_edge_keyed(sibling, 0, &mut state, &(), || {})
+                .back_edge_portal_control(
+                    sibling,
+                    &key.values,
+                    (GreenSlotInt,),
+                    0,
+                    &mut state,
+                    &(),
+                    || {},
+                    None,
+                )
                 .is_none()
         );
         assert!(
@@ -24792,14 +24602,18 @@ mod tests {
             .set_virtualizable_heap_ptr(p_outer);
 
         let mut state = PortalVableState { vable: p_callee };
-        let outcome = driver.back_edge_resolved(
+        let outcome = driver.back_edge_internal(
             compiled_key.get_uhash(),
-            std::sync::Arc::clone(&token),
             None,
+            true,
+            false,
+            Some(std::sync::Arc::clone(&token)),
             0,
             &mut state,
             &(),
+            None,
             || panic!("live-values decline must not reach compiled pre-run"),
+            None,
         );
         assert!(
             outcome.is_none(),
@@ -24930,14 +24744,12 @@ mod tests {
             vable: p_callee,
             live_values: live.to_vec(),
         };
-        let outcome = driver.back_edge_resolved(
+        let outcome = driver.run_confirmed_entry(
             compiled_key.get_uhash(),
             std::sync::Arc::clone(&token),
-            None,
             0,
             &mut state,
             &(),
-            || {},
         );
         assert!(
             outcome.is_some(),

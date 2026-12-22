@@ -5779,7 +5779,7 @@ impl majit_backend::Backend for WasmBackend {
 
         // `runner.rs` / `compiler.rs` parity: the entry path reads
         // this to size the live-value list it hands `execute_token`
-        // (`jitdriver.rs extend_compiled_live_values` →
+        // (`jitdriver.rs extend_compiled_live_values_into` →
         // `warmstate.py:188 cell.loop_token`). Leaving it unset makes a trace
         // whose inputargs outnumber the portal's live values be entered with
         // the short list, so every frame slot past it reads as a zero the

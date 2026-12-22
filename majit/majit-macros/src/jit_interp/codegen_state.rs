@@ -1897,7 +1897,7 @@ fn generate_state_fields_jit_state(
                 info: &majit_metainterp::virtualizable::VirtualizableInfo,
             ) -> Option<(::std::vec::Vec<i64>, ::std::vec::Vec<usize>)> {
                 // warmstate.py:482-511: supply the live virtualizable field
-                // values so `extend_compiled_live_values` can grow the entry
+                // values so `extend_compiled_live_values_into` can grow the entry
                 // `live_values` to the compiled loop's full inputarg width.
                 // The array elements were seeded as boxes by
                 // `initialize_virtualizable` at trace start and carried as
