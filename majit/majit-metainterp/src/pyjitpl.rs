@@ -7537,6 +7537,13 @@ impl<M: Clone> MetaInterp<M> {
         // `executor.execute` (`model.py AbstractCPU`).
         ctx.set_metainterp_cpu(self.cpu.clone());
         self.tracing = Some(ctx);
+        // `opencoder.py Trace._refs` are live GC fields from History creation.
+        // Register their walker now that Trace has its stable address; a
+        // minor in `initialize_virtualizable` must not drain the intern
+        // remembered set and leave the recorder detached for a later minor.
+        if let Some(ctx) = self.tracing.as_ref() {
+            ctx.attach_live_recorder_roots();
+        }
         self.initialize_virtualizable(live_values);
         if let Some(ctx) = self.tracing.as_mut() {
             ctx.attach_live_byte_recorder();
@@ -17308,6 +17315,9 @@ impl<M: Clone> MetaInterp<M> {
         ctx.set_trace_limit(self.warm_state_for_driver(jd_no).trace_limit() as usize);
         ctx.callinfocollection = self.callinfocollection();
         self.tracing = Some(ctx);
+        if let Some(ctx) = self.tracing.as_ref() {
+            ctx.attach_live_recorder_roots();
+        }
         self.arm_portal_trace_positions();
         let self_ptr = self as *const Self as *const ();
         let positions_ptr = std::ptr::addr_of_mut!(self.portal_trace_positions) as *mut ();

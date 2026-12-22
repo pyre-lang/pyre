@@ -2679,6 +2679,12 @@ impl TraceCtx {
         let _ = self;
     }
 
+    /// Root `opencoder.Trace._refs` before initialization can collect.
+    /// The byte buffer itself remains delayed until the inputarg cap is final.
+    pub fn attach_live_recorder_roots(&self) {
+        self.recorder.attach_const_ptr_roots();
+    }
+
     /// Take the recorder out of this context (consumes self).
     pub fn into_recorder(self) -> Trace {
         let mut recorder = self.recorder;
