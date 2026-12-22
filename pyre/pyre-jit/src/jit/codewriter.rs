@@ -21448,11 +21448,17 @@ mod tests {
             let pyjit = CodeWriter::new().transform_graph_to_jitcode(code).unwrap();
             let mut saw_handler = false;
             let mut saw_exit = false;
+            let mut saw_load_fast_failed = false;
             let stack_base = code.varnames.len() + expected_ncells;
             for &(pc, result_slot) in &pyjit.metadata.inline_call_continuations {
                 let call =
                     pyre_jit_trace::jitcode_runtime::decode_op_at(&pyjit.jitcode.code, pc).unwrap();
-                assert_eq!(call.opname, "inline_call_r_r");
+                // `_load_fast_failed(varindex)` is the one helper that takes an
+                // int argument.
+                let load_fast_failed = call.opname == "inline_call_ir_r";
+                if !load_fast_failed {
+                    assert_eq!(call.opname, "inline_call_r_r");
+                }
                 let marker = call.next_pc;
                 assert_eq!(
                     pyre_jit_trace::jitcode_runtime::decode_op_at(&pyjit.jitcode.code, marker)
@@ -21477,7 +21483,11 @@ mod tests {
                     pyjit.pcdep_for_jitcode_pc(pc),
                     pyjit.pcdep_trivia_for_jitcode_pc(marker)
                 );
-                if let Some(slot) = result_slot {
+                if load_fast_failed {
+                    // The result goes to the raise, not to a stack slot.
+                    assert_eq!(result_slot, None);
+                    saw_load_fast_failed = true;
+                } else if let Some(slot) = result_slot {
                     saw_handler = true;
                     assert_eq!(slot as usize, stack_base + depth as usize - 1);
                     let result_color = pyjit.jitcode.code[call.next_pc - 1] as u16;
@@ -21494,7 +21504,7 @@ mod tests {
                     ));
                 }
             }
-            assert!(saw_handler && saw_exit);
+            assert!(saw_handler && saw_exit && saw_load_fast_failed);
         }
     }
 
