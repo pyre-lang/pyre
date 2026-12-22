@@ -12663,8 +12663,12 @@ pub(crate) fn walk_translated_builtin_wrapper<Sym: WalkSym>(
                     }
                     return Ok(inlined);
                 }
+                // `make_result_of_lastop`: the CALL is complete, so a later
+                // opcode's abort does not rewind to it.
                 if dest_bank == 'r' {
-                    write_ref_reg(ctx, op.pc, dst, value, concrete)?;
+                    residual_call::write_call_result_to_dst_with_concrete(
+                        ctx, op.pc, dst, dest_bank, value, concrete,
+                    )?;
                 }
                 Ok(Some(super::continue_after_no_driver_finishframe(
                     ctx, op.next_pc, op.pc,
@@ -12672,6 +12676,7 @@ pub(crate) fn walk_translated_builtin_wrapper<Sym: WalkSym>(
             }
             None => {
                 if dest_bank == 'v' {
+                    residual_call::note_residual_dest_populated(ctx, true);
                     Ok(Some(super::continue_after_no_driver_finishframe(
                         ctx, op.next_pc, op.pc,
                     )?))
@@ -12813,7 +12818,14 @@ fn try_walker_inline_type_call_builtin_init<Sym: WalkSym>(
     if let Some(w_type) = walker_concrete_ref_object(ctx, r_args[0])
         && !unsafe { pyre_interpreter::baseobjspace::isinstance_w(instance_obj, w_type) }
     {
-        write_ref_reg(ctx, op.pc, dst, instance, instance_concrete)?;
+        residual_call::write_call_result_to_dst_with_concrete(
+            ctx,
+            op.pc,
+            dst,
+            'r',
+            instance,
+            instance_concrete,
+        )?;
         return Ok(Some((DispatchOutcome::Continue, op.next_pc)));
     }
     let builtin_code =
@@ -13067,7 +13079,14 @@ fn try_walker_inline_type_call_builtin_init<Sym: WalkSym>(
     match promote_published_null_return_since(ctx, walk_result, op.pc, exc_before_subwalk)? {
         DispatchOutcome::SubReturn { result: _, .. } => {
             // `descr_call` discards `__init__`'s None and returns the instance.
-            write_ref_reg(ctx, op.pc, dst, instance, instance_concrete)?;
+            residual_call::write_call_result_to_dst_with_concrete(
+                ctx,
+                op.pc,
+                dst,
+                'r',
+                instance,
+                instance_concrete,
+            )?;
             Ok(Some(super::continue_after_no_driver_finishframe(
                 ctx, op.next_pc, op.pc,
             )?))
@@ -23757,6 +23776,8 @@ fn walk_send_ex_finished_tail<Sym: WalkSym>(
     walk_generator_frame_is_finished(ctx, op.pc, iter_op, frame_box, frame_root)?;
     let null_box = ctx.trace_ctx.const_null();
     write_ref_reg(ctx, op.pc, dst, null_box, ConcreteValue::Null)?;
+    // The NULL is the executed result, not an unknown one.
+    residual_call::note_residual_dest_populated(ctx, true);
     Ok(Some(super::continue_after_no_driver_finishframe(
         ctx, op.next_pc, op.pc,
     )?))
@@ -23892,7 +23913,14 @@ pub(crate) fn publish_generator_resume_foriter_item<Sym: WalkSym>(
     let Some(concrete_item) = walker_concrete_ref_object(ctx, item) else {
         return Err(DispatchError::callee_inline_unsupported(op.pc));
     };
-    write_ref_reg(ctx, op.pc, dst, item, ConcreteValue::Ref(concrete_item))?;
+    residual_call::write_call_result_to_dst_with_concrete(
+        ctx,
+        op.pc,
+        dst,
+        'r',
+        item,
+        ConcreteValue::Ref(concrete_item),
+    )?;
     fbw_foriter_inflight_capture(
         InflightForiterOwner::current(ctx.session),
         concrete_item,

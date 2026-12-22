@@ -10352,10 +10352,11 @@ fn try_walker_lower_getexecutioncontext<Sym: WalkSym>(
     if concrete_ec.is_null() {
         return Ok(None);
     }
-    write_ref_reg(
+    write_call_result_to_dst_with_concrete(
         ctx,
         op_pc,
         dst,
+        'r',
         ec,
         ConcreteValue::Ref(concrete_ec as usize as pyre_object::PyObjectRef),
     )?;
