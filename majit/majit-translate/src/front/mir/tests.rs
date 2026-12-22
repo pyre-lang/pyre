@@ -35318,6 +35318,123 @@ fn return_merge_arm_kinds_agree(tys: &[ValueType]) -> bool {
             .all(|w| std::mem::discriminant(&w[0]) == std::mem::discriminant(&w[1]))
 }
 
+/// Offset arm of an object items-base accessor is `as *mut PyObjectRef`
+/// of the GC header, not 1-arg `cast_int_to_ptr` (`PtrRepr`) beside
+/// `null_mut` (`InstanceRepr`).
+#[test]
+fn items_base_offset_arm_is_not_one_arg_cast_int_to_ptr() {
+    let path = crate::runtime_names::artifacts::OBJECT_ULLBC;
+    let llbc = crate::test_support::load_ullbc(path);
+    for name in ["items_block_items_base", "tuple_items_base"] {
+        let graph = crate::test_support::lower_function(llbc, name)
+            .unwrap_or_else(|e| panic!("lower {name}: {e:?}"));
+        let ops = graph_ops(&graph);
+        let one_arg_cast_int_to_ptr = ops.iter().any(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                args,
+                ..
+            } if segments.last().map(String::as_str) == Some("cast_int_to_ptr") => args.len() == 1,
+            _ => false,
+        });
+        assert!(
+            !one_arg_cast_int_to_ptr,
+            "{name} offset arm is the GC header, not 1-arg cast_int_to_ptr; ops={ops:?} graph={}",
+            graph.dump()
+        );
+        let arm_tys = return_merge_arm_value_types(&graph);
+        assert!(
+            arm_tys.iter().all(|ty| matches!(ty, ValueType::Ref(_))),
+            "{name} both return arms must be Ref; got {arm_tys:?}"
+        );
+    }
+}
+
+/// The byte-typed temp of an items-base accessor is `llmemory.GCREF` only
+/// when the accessor returns object pointers. `ll_items` (`rlist.py`) of an
+/// int or float list stays `Ptr(GcArray(Signed))` / `Ptr(GcArray(Float))`.
+#[test]
+fn items_base_recasts_the_header_to_gcref_only_for_object_items() {
+    let path = crate::runtime_names::artifacts::OBJECT_ULLBC;
+    let llbc = crate::test_support::load_ullbc(path);
+    for (name, object_items) in [
+        ("items_block_items_base", true),
+        ("tuple_items_base", true),
+        ("int_array::<Impl>::base", false),
+        ("float_array::<Impl>::base", false),
+    ] {
+        let graph = crate::test_support::lower_function(llbc, name)
+            .unwrap_or_else(|e| panic!("lower {name}: {e:?}"));
+        let recasts = graph_ops(&graph)
+            .iter()
+            .any(|op| crate::model::cast_instance_root(&op.kind) == Some("GCREF"));
+        assert_eq!(
+            recasts,
+            object_items,
+            "{name} header recast to GCREF; graph={}",
+            graph.dump()
+        );
+    }
+}
+
+/// `from_raw_parts(self.base(), …)` may emit `cast_ptr_to_int` of the
+/// items header. ORIG is `v_value.concretetype` (`rbuiltin.py`
+/// `gen_cast`): a `Ptr`, never a Signed primitive.
+#[test]
+fn as_slice_cast_ptr_to_int_operand_is_ptr() {
+    use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+
+    let path = crate::runtime_names::artifacts::OBJECT_ULLBC;
+    let llbc = crate::test_support::load_ullbc(path);
+    for name in [
+        "int_array::<Impl>::as_slice",
+        "int_array::<Impl>::as_mut_slice",
+    ] {
+        let graph = crate::test_support::lower_function(llbc, name)
+            .unwrap_or_else(|e| panic!("lower {name}: {e:?}"));
+        for op in graph_ops(&graph) {
+            let OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                args,
+                ..
+            } = &op.kind
+            else {
+                continue;
+            };
+            if segments.last().map(String::as_str) != Some("cast_ptr_to_int") {
+                continue;
+            }
+            let v = args
+                .iter()
+                .find_map(crate::model::LinkArg::as_variable)
+                .expect("cast_ptr_to_int has a value operand");
+            let ct = v.concretetype();
+            assert!(
+                matches!(ct, Some(LowLevelType::Ptr(_)) | None),
+                "{name} cast_ptr_to_int ORIG must be Ptr, got {ct:?} graph={}",
+                graph.dump()
+            );
+            // An unstamped operand takes its lltype from its producer.
+            let producer = super::resolve_to_producer_op(&graph, v)
+                .and_then(|(block_id, idx)| graph.block(block_id).operations.get(idx));
+            let result_ty = producer.and_then(|op| match &op.kind {
+                OpKind::Call { result_ty, .. }
+                | OpKind::UnaryOp { result_ty, .. }
+                | OpKind::BinOp { result_ty, .. } => Some(result_ty),
+                OpKind::Input { ty, .. }
+                | OpKind::FieldRead { ty, .. }
+                | OpKind::LoadStatic { ty, .. } => Some(ty),
+                _ => None,
+            });
+            assert!(
+                ct.is_some() || !matches!(result_ty, Some(ValueType::Int | ValueType::Unsigned)),
+                "{name} cast_ptr_to_int ORIG is an integer; producer={producer:?} graph={}",
+                graph.dump()
+            );
+        }
+    }
+}
+
 #[test]
 fn null_or_offset_pointer_return_arms_share_one_value_type() {
     let path = crate::runtime_names::artifacts::OBJECT_ULLBC;

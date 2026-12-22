@@ -17891,8 +17891,9 @@ pub(in crate::front::mir) fn type_node_is_mut_ref<'l>(
 /// `gen_cast` of a Ptr origin: a function pointer (`Ptr(FuncType)`), or a
 /// raw pointer / reference whose pointee is `alloc::vec::Vec` (`RustVecRepr`,
 /// `Ptr(Struct(raw) "RustVec")`). A raw buffer address (`*mut u8`) is not
-/// this helper's origin; the Cast arm still treats a declared raw `Ptr` as
-/// `gen_cast` Ptr → Primitive (`cast_ptr_to_int` then Signed → TGT).
+/// this helper's origin. The Cast arm keys on the live Ptr concretetype
+/// (`v_value.concretetype`); this helper is only the unstamped fn-ptr /
+/// Vec fallback.
 pub(in crate::front::mir) fn tyref_is_ptr_to_int_cast_origin(ty: &TyRef, llbc: &Llbc) -> bool {
     tyref_option_payload_is_fn_ptr(ty, llbc)
         || tyref_node(ty, llbc).is_some_and(|node| type_node_is_fn_ptr(node, llbc))

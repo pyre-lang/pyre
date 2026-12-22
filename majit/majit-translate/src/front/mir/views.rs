@@ -3797,7 +3797,14 @@ impl<'a> Lowering<'a> {
         offset_path: &[&str],
     ) -> Variable {
         let bb_id = self.emit_bb(mir_bb);
-        let header = push_cast_ptr_to_int(&mut self.graph, bb_id, block);
+        // `rbuiltin.py` `gen_cast`: only a proven integer ORIG is
+        // Primitive → Primitive. An int-banked raw `Ptr` (`rffi.CCHARP`)
+        // and a word with no known producer are `cast_ptr_to_int`.
+        let header = if self.var_is_int_kind(&block) && !orig_lltype_is_ptr(&block) {
+            block
+        } else {
+            push_cast_ptr_to_int(&mut self.graph, bb_id, block)
+        };
         let offset_path: Vec<String> = offset_path.iter().map(|s| s.to_string()).collect();
         let offset_op =
             known_array_layout_const(&offset_path).expect("items block offset is known");
@@ -3818,6 +3825,33 @@ impl<'a> Lowering<'a> {
             },
         });
         self.retype_word(mir_bb, addr, &ValueType::Int, &ValueType::Unsigned)
+    }
+
+    /// Pair / window pointer word (`rbuiltin.py` `gen_cast`). Only a proven
+    /// integer ORIG is `r_uint` alone. An int-banked raw `Ptr`
+    /// (`rffi.CCHARP`) and a word with no known producer are
+    /// `cast_ptr_to_int` then `r_uint`.
+    pub(in crate::front::mir) fn emit_gen_cast_ptr_to_unsigned(
+        &mut self,
+        mir_bb: usize,
+        ptr: Variable,
+    ) -> Variable {
+        // ORIG is `v_value.concretetype`, not the declared pointee: a
+        // `*const T` field of a GC struct is read as its Signed address word.
+        let orig_is_signed = matches!(
+            ptr.concretetype(),
+            Some(crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Signed)
+        );
+        if orig_is_signed || (self.var_is_int_kind(&ptr) && !orig_lltype_is_ptr(&ptr)) {
+            return self.retype_word(mir_bb, ptr, &ValueType::Int, &ValueType::Unsigned);
+        }
+        let bb_id = self.emit_bb(mir_bb);
+        let (retype, result) = push_ptr_to_unsigned_cast(&mut self.graph, bb_id, ptr);
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: Some(result.clone()),
+            kind: retype,
+        });
+        result
     }
 
     /// Item address for `ptr::copy_nonoverlapping`. A
@@ -6669,14 +6703,7 @@ impl<'a> Lowering<'a> {
                             self.retype_word(mir_bb, args[0].clone(), &ty, &ValueType::Unsigned)
                         }
                         Some(ValueType::Ref(_)) => {
-                            let bb_id = self.emit_bb(mir_bb);
-                            let (retype, ptr) =
-                                push_ptr_to_unsigned_cast(&mut self.graph, bb_id, args[0].clone());
-                            self.graph.block_mut(bb_id).operations.push(SpaceOperation {
-                                result: Some(ptr.clone()),
-                                kind: retype,
-                            });
-                            ptr
+                            self.emit_gen_cast_ptr_to_unsigned(mir_bb, args[0].clone())
                         }
                         _ => args[0].clone(),
                     };
@@ -6728,8 +6755,7 @@ impl<'a> Lowering<'a> {
                             )
                         }
                         Some(ValueType::Ref(_)) => {
-                            let bb_id = self.emit_bb(mir_bb);
-                            push_address_to_unsigned(&mut self.graph, bb_id, args[0].clone())
+                            self.emit_gen_cast_ptr_to_unsigned(mir_bb, args[0].clone())
                         }
                         None => args[0].clone(),
                         other => {

@@ -5842,15 +5842,15 @@ impl<'a> Lowering<'a> {
                         self.local_var[dest_local] = Some(LocalValue::One(res));
                     } else if self
                         .identity_cast_int_raw_ptr_to_ccharp(&call.dest.ty, first_arg_ty.as_ref())
+                        && !orig_lltype_is_ptr(&args[0])
+                        && !self.var_is_gc_ref_value(&args[0])
                     {
                         // `libc::malloc` is `*mut c_void` (`lltype.py`
                         // `ann_malloc` flavor raw, kind Int/Unsigned).
-                        // `ptr.cast::<u8>()` / `cast::<CHAR>()` is
-                        // `lltype.py` `ann_cast_int_to_ptr` / `rffi.cast`
-                        // onto `CCHARP`, the same wrap
-                        // `ensure_window_ccharp` /
-                        // `emit_window_from_raw_parts_ptr` emit. Other
-                        // identity casts stay aliases.
+                        // `ptr.cast::<u8>()` of a Primitive is
+                        // `lltype.py` `ann_cast_int_to_ptr`. A live Ptr
+                        // ORIG is Ptr → Ptr (`rbuiltin.py` `gen_cast`);
+                        // [`Self::bind_raw_u8_dest`] emits `rffi.cast`.
                         let res = emit_cast_int_to_ccharp(&mut self.graph, bb_id, args[0].clone());
                         self.local_var[dest_local] = Some(LocalValue::One(res));
                     } else {
