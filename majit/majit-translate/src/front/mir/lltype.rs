@@ -17833,132 +17833,10 @@ fn place_invalidates_args_tuple(place: &Place) -> Option<usize> {
     None
 }
 
-fn stmt_writes_local(stmt: &majit_charon_reader::ullbc::Statement, target_local: usize) -> bool {
-    matches!(
-        stmt.stmt_kind_ref(),
-        Ok(StmtKind::Assign(place, _)) if place_direct_root_local(&place) == Some(target_local)
-    )
-}
-
-fn term_writes_local(bb: &BasicBlock, llbc: &Llbc, target_local: usize) -> bool {
-    matches!(
-        bb.term_ref(llbc),
-        Ok(TermKind::Call { call, .. }) if place_direct_root_local(&call.dest) == Some(target_local)
-    )
-}
-
-/// True when `target_local` can be written along a CFG execution path strictly
-/// after `def_stmt_idx` in `def_bb` and reaching the terminator of `call_bb`
-/// without re-executing `def_stmt_idx`. Assignments before `def_bb:def_stmt_idx`,
-/// after the call, or on unrelated branches return `false` (`rtuple.py`
-/// `TupleRepr.newtuple` captures construction-time values).
-pub(in crate::front::mir) fn local_written_between_tuple_def_and_call(
-    body: &Unstructured,
-    llbc: &Llbc,
-    def_bb: usize,
-    def_stmt_idx: usize,
-    call_bb: usize,
-    target_local: usize,
-) -> bool {
-    use crate::front::mir::desugar::callee::mir_successor_ids;
-
-    let blocks = body.body();
-    let n = blocks.len();
-    if def_bb >= n || call_bb >= n {
-        return false;
-    }
-    if def_bb == call_bb {
-        return blocks[def_bb]
-            .statements
-            .iter()
-            .skip(def_stmt_idx + 1)
-            .any(|stmt| stmt_writes_local(stmt, target_local));
-    }
-
-    let mut preds = vec![Vec::<usize>::new(); n];
-    for (b, block) in blocks.iter().enumerate() {
-        for succ in mir_successor_ids(llbc, block) {
-            if succ < n {
-                preds[succ].push(b);
-            }
-        }
-    }
-
-    let mut reaches_call = vec![false; n];
-    reaches_call[call_bb] = true;
-    let mut work = vec![call_bb];
-    while let Some(u) = work.pop() {
-        for &p in &preds[u] {
-            if p != def_bb && !reaches_call[p] {
-                reaches_call[p] = true;
-                work.push(p);
-            }
-        }
-    }
-
-    let def_succs: Vec<usize> = mir_successor_ids(llbc, &blocks[def_bb])
-        .into_iter()
-        .filter(|&s| s < n)
-        .collect();
-    if !def_succs.iter().any(|&s| reaches_call[s]) {
-        return false;
-    }
-
-    if blocks[def_bb]
-        .statements
-        .iter()
-        .skip(def_stmt_idx + 1)
-        .any(|stmt| stmt_writes_local(stmt, target_local))
-        || term_writes_local(&blocks[def_bb], llbc, target_local)
-    {
-        return true;
-    }
-
-    let mut reachable_from_def = vec![false; n];
-    let mut fwd = Vec::new();
-    for s in def_succs {
-        if s != def_bb && !reachable_from_def[s] {
-            reachable_from_def[s] = true;
-            fwd.push(s);
-        }
-    }
-    while let Some(u) = fwd.pop() {
-        for s in mir_successor_ids(llbc, &blocks[u]) {
-            if s < n && s != def_bb && !reachable_from_def[s] {
-                reachable_from_def[s] = true;
-                fwd.push(s);
-            }
-        }
-    }
-
-    let call_bb_in_cycle = mir_successor_ids(llbc, &blocks[call_bb])
-        .into_iter()
-        .any(|s| s < n && reaches_call[s]);
-
-    for (b, block) in blocks.iter().enumerate() {
-        if !(reachable_from_def[b] && reaches_call[b]) {
-            continue;
-        }
-        if block
-            .statements
-            .iter()
-            .any(|stmt| stmt_writes_local(stmt, target_local))
-        {
-            return true;
-        }
-        if (b != call_bb || call_bb_in_cycle) && term_writes_local(block, llbc, target_local) {
-            return true;
-        }
-    }
-    false
-}
-
-/// Unique defining site and operands of a tuple local passed as argument 1 of
+/// Operands of a tuple local passed as argument 1 of
 /// `FnOnce::call_once`, `FnMut::call_mut`, or `Fn::call`.
 #[derive(Clone)]
 pub(in crate::front::mir) struct FnFamilyArgsTupleDef {
-    pub(in crate::front::mir) def_bb: usize,
-    pub(in crate::front::mir) def_stmt_idx: usize,
     pub(in crate::front::mir) operands: Vec<Operand>,
 }
 
@@ -17988,8 +17866,8 @@ pub(in crate::front::mir) fn fn_family_args_tuple_defs(
 
     let mut found: Vec<Option<FnFamilyArgsTupleDef>> = vec![None; body.locals.locals.len()];
     let mut conflicted = vec![false; body.locals.locals.len()];
-    for (bb_idx, block) in body.body().iter().enumerate() {
-        for (stmt_idx, stmt) in block.statements.iter().enumerate() {
+    for block in body.body() {
+        for stmt in &block.statements {
             let Ok(StmtKind::Assign(place, rvalue)) = stmt.stmt_kind_ref() else {
                 continue;
             };
@@ -18018,8 +17896,6 @@ pub(in crate::front::mir) fn fn_family_args_tuple_defs(
             };
             if aggregate_kind_is_tuple(kind) {
                 found[local] = Some(FnFamilyArgsTupleDef {
-                    def_bb: bb_idx,
-                    def_stmt_idx: stmt_idx,
                     operands: operands.clone(),
                 });
             } else {
@@ -18359,6 +18235,37 @@ pub(in crate::front::mir) enum GcMutRefCopy {
         cell: Variable,
         root: String,
         place: Place,
+    },
+    /// Copy-out through a place resolved with the Variables captured when
+    /// the Args tuple was built (`rtuple.py` `TupleRepr.newtuple`).
+    CapturedPlace {
+        cell: Variable,
+        root: String,
+        place: Place,
+        locals: Vec<(usize, LocalValue)>,
+    },
+}
+
+/// A GC `&mut` item of a closure Args tuple, wrapped in its `MutRef` cell when the tuple
+/// is built (`rtuple.py` `TupleRepr.newtuple`). The call reads the cell back from
+/// `__pos_{index}` (`TupleRepr.getitem_internal`) and copies `value` out to `target`.
+#[derive(Clone)]
+pub(in crate::front::mir) struct FnFamilyArgsCapture {
+    pub(in crate::front::mir) index: usize,
+    pub(in crate::front::mir) root: String,
+    pub(in crate::front::mir) target: FnFamilyArgsCopyTarget,
+}
+
+#[derive(Clone)]
+pub(in crate::front::mir) enum FnFamilyArgsCopyTarget {
+    /// `GcMutRefArg::WholeLocal`: rebind this local after the call. The `Some` payload of a
+    /// niche `Option` local is recorded here too, because its payload word is the local itself.
+    Local(usize),
+    /// `GcMutRefArg::Place`: write through this place after the call, resolving it with
+    /// the Variables its root and `Index` offset locals held when the tuple was built.
+    Place {
+        place: Place,
+        locals: Vec<(usize, LocalValue)>,
     },
 }
 

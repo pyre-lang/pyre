@@ -22535,12 +22535,29 @@ fn closure_args_call_once_installs_gc_mut_ref_cell_and_writeback() {
         "Fn-family Call arg 1 is the Tuple<MutRef<PyError>> Args tuple; ops={ops:?}"
     );
 
+    let call_cell = ops
+        .iter()
+        .take(call_once_idx)
+        .rev()
+        .find_map(|op| match &op.kind {
+            OpKind::FieldRead { field, ty, .. }
+                if field.name == "__pos_0"
+                    && field.owner_root.as_deref() == Some(expected_args_owner.as_str())
+                    && matches!(ty, ValueType::Ref(Some(root)) if root.starts_with("MutRef<") && root.contains("PyError")) =>
+            {
+                op.result.clone()
+            }
+            _ => None,
+        })
+        .expect(&format!(
+            "call reads Args __pos_0 (`TupleRepr.getitem_internal`); ops={ops:?}"
+        ));
     let reload = ops
         .iter()
         .skip(call_once_idx)
         .find_map(|op| match &op.kind {
             OpKind::FieldRead { base, field, .. }
-                if base.id() == cell_var.id()
+                if base.id() == call_cell.id()
                     && field.name == "value"
                     && field.owner_root.as_deref().is_some_and(|root| {
                         root.starts_with("MutRef<") && root.contains("PyError")
@@ -22841,7 +22858,6 @@ fn closure_args_call_once_preserves_captured_cell_after_source_rebind() {
     let gc_struct_ids = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
     let raw_alloc = std::collections::HashSet::<String>::new();
     let mut_ref_ty: TyRef = serde_json::from_value(mut_ref).unwrap();
-    let pyerror_ref_ty: TyRef = serde_json::from_value(pyerror_ty).unwrap();
     let cell_root = super::tyref_gc_mut_ref_cell_root(
         &mut_ref_ty,
         &llbc,
@@ -22851,7 +22867,6 @@ fn closure_args_call_once_preserves_captured_cell_after_source_rebind() {
         None,
     )
     .expect("PyError MutRef cell root");
-    let pyerror_root = super::tyref_to_ast_string(&pyerror_ref_ty, &llbc);
 
     // Case 1 assertions: cell-only tuple keeps `Tuple<MutRef<PyError>>` directly,
     // without allocating any new MutRef cell or reading `q`.
@@ -22884,40 +22899,37 @@ fn closure_args_call_once_preserves_captured_cell_after_source_rebind() {
         "cell-only Args tuple must keep p's incoming cell even after p = q; ops={ops1:?}"
     );
 
-    // Case 2 assertions: mixed tuple reads `p`'s captured cell from `tuple_value`
-    // via FieldRead on `Tuple<MutRef<PyError>,PyError>`, writes it into
-    // `Tuple<MutRef<PyError>,MutRef<PyError>>`, and allocates one new
-    // MutRef cell with writeback for `r`.
+    // Case 2 assertions: mixed tuple wraps WholeLocal `r` at construction
+    // (`TupleRepr.newtuple`) so both items are MutRef cells. `p`'s incoming
+    // cell is stored in `__pos_0` and is not replaced by the later `p = q`.
     let g2 = crate::test_support::lower_function(&llbc, "mixed_cell_and_local_rebind")
         .expect("lower mixed_cell_and_local_rebind");
     let ops2 = graph_ops(&g2);
-    let src_owner = format!("Tuple<{cell_root},{pyerror_root}>");
     let dst_owner = format!("Tuple<{cell_root},{cell_root}>");
-    let captured_p = ops2.iter().find_map(|op| match &op.kind {
-        OpKind::FieldRead { field, ty, .. }
-            if field.name == "__pos_0"
-                && field.owner_root.as_deref() == Some(src_owner.as_str())
-                && *ty == ValueType::Ref(Some(cell_root.clone())) =>
-        {
-            op.result.as_ref().map(Variable::id)
-        }
-        _ => None,
-    });
-    let captured_p = captured_p.expect(&format!(
-        "reconstructed mixed Args tuple must read p's captured cell via FieldRead on {src_owner}; ops={ops2:?}"
-    ));
+    let p_input = g2.block(g2.startblock).inputargs[0].id();
+    let q_input = g2.block(g2.startblock).inputargs[1].id();
     let dst_write_p = ops2.iter().any(|op| {
         matches!(
             &op.kind,
             OpKind::FieldWrite { field, value, .. }
                 if field.name == "__pos_0"
                     && field.owner_root.as_deref() == Some(dst_owner.as_str())
-                    && value.as_variable().map(Variable::id) == Some(captured_p)
+                    && value.as_variable().map(Variable::id) == Some(p_input)
         )
     });
     assert!(
         dst_write_p,
-        "reconstructed mixed Args tuple __pos_0 must receive the captured cell from FieldRead (not q); ops={ops2:?}"
+        "mixed Args tuple __pos_0 must keep p's incoming cell even after p = q; q={q_input} ops={ops2:?}"
+    );
+    assert!(
+        !ops2.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::FieldWrite { field, value, .. }
+                if field.name == "__pos_0"
+                    && field.owner_root.as_deref() == Some(dst_owner.as_str())
+                    && value.as_variable().map(Variable::id) == Some(q_input)
+        )),
+        "mixed Args tuple __pos_0 must not store q; ops={ops2:?}"
     );
     let mut_ref_ctors = ops2
         .iter()
@@ -24266,6 +24278,8 @@ fn reassigned_uncaptured_args_source_and_bare_deref_overwrite_fail_closed() {
     let env_place = place(serde_json::json!({"Local": 3}), &env_ty);
     let r_place = place(serde_json::json!({"Local": 4}), &mut_ref);
     let args_place = place(serde_json::json!({"Local": 5}), &tuple_ty);
+    let after_place = place(serde_json::json!({"Local": 6}), &unit);
+    let dest_place = place(serde_json::json!({"Local": 0}), &handle_ty);
     let bare_deref_args0 = place(
         serde_json::json!({
             "Projection": [
@@ -24275,7 +24289,7 @@ fn reassigned_uncaptured_args_source_and_bare_deref_overwrite_fail_closed() {
         }),
         &handle_ty,
     );
-    let call_once_term = |target: u64| {
+    let call_once_term = |target: u64, dest: serde_json::Value| {
         serde_json::json!({
             "span": span,
             "kind": {
@@ -24298,21 +24312,22 @@ fn reassigned_uncaptured_args_source_and_bare_deref_overwrite_fail_closed() {
                             {"Read": args_place.clone()}
                         ]
                     },
-                    "dest": place(serde_json::json!({"Local": 0}), &unit),
+                    "dest": dest,
                     "target": target,
                     "on_unwind": target
                 }
             }
         })
     };
-    // Case A: `r = &mut a; args = (move r,); r = &mut b; call_once(env, args)`
+    // Case A: `r = &mut a; args = (move r,); r = &mut b; call_once(env, args); return a`.
+    // Reading `a` after the call keeps the Local copy-out live.
     let reassigned_source_fn = serde_json::json!({
         "def_id": 0,
         "item_meta": fixture_item_meta(ident_path(&["fixture", "reassigned_source_before_call_once"])),
         "signature": {
             "is_unsafe": false,
             "inputs": [handle_ty.clone(), handle_ty.clone(), env_ty.clone()],
-            "output": unit.clone()
+            "output": handle_ty.clone()
         },
         "body": {
             "Unstructured": {
@@ -24320,12 +24335,13 @@ fn reassigned_uncaptured_args_source_and_bare_deref_overwrite_fail_closed() {
                 "locals": {
                     "arg_count": 3,
                     "locals": [
-                        local(0, None, &unit),
+                        local(0, None, &handle_ty),
                         local(1, Some("a"), &handle_ty),
                         local(2, Some("b"), &handle_ty),
                         local(3, Some("env"), &env_ty),
                         local(4, Some("r"), &mut_ref),
-                        local(5, Some("args"), &tuple_ty)
+                        local(5, Some("args"), &tuple_ty),
+                        local(6, Some("after"), &unit)
                     ]
                 },
                 "body": [
@@ -24354,10 +24370,16 @@ fn reassigned_uncaptured_args_source_and_bare_deref_overwrite_fail_closed() {
                             }
                         ],
                         "kind": "Regular",
-                        "terminator": call_once_term(1)
+                        "terminator": call_once_term(1, after_place)
                     },
                     {
-                        "statements": [],
+                        "statements": [{
+                            "span": span,
+                            "kind": {"Assign": [
+                                dest_place,
+                                {"Use": [{"Read": a_place.clone()}, "No"]}
+                            ]}
+                        }],
                         "kind": "Regular",
                         "terminator": {"span": span, "kind": "Return"}
                     }
@@ -24414,7 +24436,7 @@ fn reassigned_uncaptured_args_source_and_bare_deref_overwrite_fail_closed() {
                             }
                         ],
                         "kind": "Regular",
-                        "terminator": call_once_term(1)
+                        "terminator": call_once_term(1, place(serde_json::json!({"Local": 0}), &unit))
                     },
                     {
                         "statements": [],
@@ -24459,11 +24481,156 @@ fn reassigned_uncaptured_args_source_and_bare_deref_overwrite_fail_closed() {
     let llbc = Llbc::from_slice(file.to_string().as_bytes())
         .expect("reassigned source and bare deref fixture Llbc parses");
 
-    let err_a = crate::test_support::lower_function(&llbc, "reassigned_source_before_call_once")
-        .expect_err("reassigned uncaptured Args source local must fail closed");
+    let tomb = no_tombstoned_leaves();
+    let gc_struct_ids = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
+    let raw_alloc = std::collections::HashSet::<String>::new();
+    let mut_ty: TyRef = serde_json::from_value(mut_ref).unwrap();
+    let cell_root =
+        super::tyref_gc_mut_ref_cell_root(&mut_ty, &llbc, tomb, &gc_struct_ids, &raw_alloc, None)
+            .expect("Handle MutRef cell root");
+    let expected_args_owner = format!("Tuple<{cell_root}>");
+    let graph_a = crate::test_support::lower_function(&llbc, "reassigned_source_before_call_once")
+        .expect("reassigned Args source temporary must lower; the cell captures a");
+    let ops_a = graph_ops(&graph_a);
+    let a_input = graph_a.block(graph_a.startblock).inputargs[0].id();
+    let b_input = graph_a.block(graph_a.startblock).inputargs[1].id();
+    let cell_ctor = ops_a.iter().position(|op| {
+        matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::SyntheticTransparentCtor { name, .. },
+                ..
+            } if name.starts_with("MutRef<") && name.contains("Handle")
+        )
+    });
+    let cell_ctor = cell_ctor.expect(&format!(
+        "SyntheticTransparentCtor for MutRef<Handle>; ops={ops_a:?}"
+    ));
+    let cell_var = ops_a[cell_ctor]
+        .result
+        .as_ref()
+        .expect("MutRef cell constructor result");
+    let payload_src = ops_a.iter().skip(cell_ctor).find_map(|op| match &op.kind {
+        OpKind::FieldWrite {
+            base, field, value, ..
+        } if base.id() == cell_var.id()
+            && field.name == "value"
+            && field
+                .owner_root
+                .as_deref()
+                .is_some_and(|root| root.starts_with("MutRef<") && root.contains("Handle")) =>
+        {
+            value.as_variable().map(Variable::id)
+        }
+        _ => None,
+    });
+    assert_eq!(
+        payload_src,
+        Some(a_input),
+        "MutRef<Handle>.value must capture a, not r or b; ops={ops_a:?}"
+    );
+    let tuple_cell_write = ops_a.iter().find_map(|op| match &op.kind {
+        OpKind::FieldWrite {
+            field,
+            value,
+            ty,
+            ..
+        } if field.name == "__pos_0"
+            && field.owner_root.as_deref() == Some(expected_args_owner.as_str())
+            && matches!(ty, ValueType::Ref(Some(root)) if root.starts_with("MutRef<") && root.contains("Handle")) =>
+        {
+            value.as_variable().map(Variable::id)
+        }
+        _ => None,
+    });
+    assert_eq!(
+        tuple_cell_write,
+        Some(cell_var.id()),
+        "Args tuple __pos_0 must receive the MutRef cell; ops={ops_a:?}"
+    );
+    let call_once_idx = ops_a.iter().position(
+        |op| matches!(&op.kind, OpKind::Call { target, .. } if is_call_once_target(target)),
+    );
+    let call_once_idx = call_once_idx.expect(&format!("Fn-family call_once Call; ops={ops_a:?}"));
     assert!(
-        matches!(err_a, super::LowerError::Unsupported(ref msg) if msg.contains("is reassigned before the call")),
-        "expected reassigned source local error, got {err_a:?}"
+        call_once_idx > cell_ctor,
+        "cell construction precedes the Fn-family Call"
+    );
+    let OpKind::Call {
+        args: call_args, ..
+    } = &ops_a[call_once_idx].kind
+    else {
+        panic!("call_once op");
+    };
+    let tuple_arg = call_args
+        .get(1)
+        .and_then(LinkArg::as_variable)
+        .expect("call_once receives the Args tuple");
+    assert!(
+        ops_a.iter().any(|op| {
+            op.result.as_ref() == Some(tuple_arg)
+                && matches!(
+                    &op.kind,
+                    OpKind::Call {
+                        target: CallTarget::SyntheticTransparentCtor { name, .. },
+                        ..
+                    } if name == &expected_args_owner
+                )
+        }),
+        "Fn-family Call arg 1 is the construction-time Args tuple; ops={ops_a:?}"
+    );
+    let call_cell = ops_a
+        .iter()
+        .take(call_once_idx)
+        .rev()
+        .find_map(|op| match &op.kind {
+            OpKind::FieldRead { field, ty, .. }
+                if field.name == "__pos_0"
+                    && field.owner_root.as_deref() == Some(expected_args_owner.as_str())
+                    && matches!(ty, ValueType::Ref(Some(root)) if root.starts_with("MutRef<") && root.contains("Handle")) =>
+            {
+                op.result.clone()
+            }
+            _ => None,
+        })
+        .expect(&format!(
+            "call reads Args __pos_0 (`TupleRepr.getitem_internal`); ops={ops_a:?}"
+        ));
+    let reload = ops_a
+        .iter()
+        .skip(call_once_idx)
+        .find_map(|op| match &op.kind {
+            OpKind::FieldRead { base, field, .. }
+                if base.id() == call_cell.id()
+                    && field.name == "value"
+                    && field.owner_root.as_deref().is_some_and(|root| {
+                        root.starts_with("MutRef<") && root.contains("Handle")
+                    }) =>
+            {
+                op.result.clone()
+            }
+            _ => None,
+        });
+    let reload = reload.expect(&format!(
+        "after the Call, FieldRead MutRef<Handle>.value rebinds a; ops={ops_a:?}"
+    ));
+    assert_ne!(
+        reload.id(),
+        b_input,
+        "copy-out must rebind a, not b; ops={ops_a:?}"
+    );
+    let returned = graph_a
+        .blocks
+        .iter()
+        .flat_map(|block| block.exits.iter())
+        .find(|link| link.target == graph_a.returnblock)
+        .and_then(|link| link.args.first())
+        .and_then(LinkArg::as_variable)
+        .expect("return observes a after the call");
+    assert_eq!(
+        returned.id(),
+        reload.id(),
+        "copy-out rebinds a to MutRef<Handle>.value; a={a_input} b={b_input} ops={ops_a:?}"
     );
 
     let body_b = llbc.fn_by_id(1).unwrap().unstructured().unwrap();
@@ -24471,6 +24638,200 @@ fn reassigned_uncaptured_args_source_and_bare_deref_overwrite_fail_closed() {
     assert!(
         discovered_b.get(5).and_then(Option::as_ref).is_none(),
         "bare (*args.0) = b must invalidate args tuple operands; got {discovered_b:?}"
+    );
+}
+
+#[test]
+fn closure_args_multi_assigned_borrow_from_another_block_fails_closed() {
+    let span = fixture_span();
+    let generics = empty_generics();
+    let handle = struct_decl(
+        1,
+        ident_path(&["fixture", "Handle"]),
+        serde_json::json!([{
+            "name": null,
+            "ty": {"RawPtr": [{"Adt": {"id": 2}}, "Mut"]},
+            "attr_info": null
+        }]),
+        true,
+    );
+    let payload = struct_decl(
+        2,
+        ident_path(&["fixture", "Payload"]),
+        serde_json::json!([]),
+        false,
+    );
+    let env = struct_decl(
+        3,
+        ident_path(&["fixture", "Env"]),
+        serde_json::json!([{
+            "name": "_pad",
+            "ty": {"Scalar": {"Integer": {"Signed": "I64"}}},
+            "attr_info": null
+        }]),
+        false,
+    );
+    let handle_ty = adt_node(1);
+    let env_ty = adt_node(3);
+    let mut_ref = serde_json::json!({"Ref": ["Erased", handle_ty.clone(), "Mut"]});
+    let tuple_ty = serde_json::json!({"Adt": {
+        "builtin": "Tuple",
+        "generics": {"regions": [], "types": [mut_ref.clone()], "const_generics": [], "trait_refs": []}
+    }});
+    let unit = serde_json::json!({"Adt": {
+        "builtin": "Tuple",
+        "generics": generics.clone()
+    }});
+    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
+        serde_json::json!({
+            "index": index,
+            "name": name,
+            "span": span,
+            "ty": ty
+        })
+    };
+    let place = |kind: serde_json::Value, ty: &serde_json::Value| serde_json::json!({"kind": kind, "ty": ty});
+    let a_place = place(serde_json::json!({"Local": 1}), &handle_ty);
+    let b_place = place(serde_json::json!({"Local": 2}), &handle_ty);
+    let env_place = place(serde_json::json!({"Local": 3}), &env_ty);
+    let r_place = place(serde_json::json!({"Local": 4}), &mut_ref);
+    let args_place = place(serde_json::json!({"Local": 5}), &tuple_ty);
+    let dest_unit = place(serde_json::json!({"Local": 0}), &unit);
+    // `bb0: r = &mut a; goto bb1; bb1: args = (move r,); r = &mut b; call_once`.
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": fixture_item_meta(ident_path(&["fixture", "multi_assigned_borrow_other_block"])),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [handle_ty.clone(), handle_ty.clone(), env_ty.clone()],
+            "output": unit.clone()
+        },
+        "body": {
+            "Unstructured": {
+                "span": span,
+                "locals": {
+                    "arg_count": 3,
+                    "locals": [
+                        local(0, None, &unit),
+                        local(1, Some("a"), &handle_ty),
+                        local(2, Some("b"), &handle_ty),
+                        local(3, Some("env"), &env_ty),
+                        local(4, Some("r"), &mut_ref),
+                        local(5, Some("args"), &tuple_ty)
+                    ]
+                },
+                "body": [
+                    {
+                        "statements": [{
+                            "span": span,
+                            "kind": {"Assign": [
+                                r_place.clone(),
+                                {"Ref": {"place": a_place, "kind": "Mut", "ptr_metadata": null}}
+                            ]}
+                        }],
+                        "kind": "Regular",
+                        "terminator": {"span": span, "kind": {"Goto": {"target": 1}}}
+                    },
+                    {
+                        "statements": [
+                            {
+                                "span": span,
+                                "kind": {"Assign": [
+                                    args_place.clone(),
+                                    {"Aggregate": ["Tuple", [{"Move": r_place.clone()}]]}
+                                ]}
+                            },
+                            {
+                                "span": span,
+                                "kind": {"Assign": [
+                                    r_place,
+                                    {"Ref": {"place": b_place, "kind": "Mut", "ptr_metadata": null}}
+                                ]}
+                            }
+                        ],
+                        "kind": "Regular",
+                        "terminator": {
+                            "span": span,
+                            "kind": {
+                                "Call": {
+                                    "call": {
+                                        "func": {
+                                            "Regular": {
+                                                "kind": {"Trait": [
+                                                    {
+                                                        "kind": "Unknown",
+                                                        "trait_decl_ref": {"skip_binder": {"id": 1}}
+                                                    },
+                                                    0
+                                                ]},
+                                                "generics": generics.clone()
+                                            }
+                                        },
+                                        "args": [
+                                            {"Read": env_place},
+                                            {"Read": args_place}
+                                        ]
+                                    },
+                                    "dest": dest_unit,
+                                    "target": 2,
+                                    "on_unwind": 2
+                                }
+                            }
+                        }
+                    },
+                    {
+                        "statements": [],
+                        "kind": "Regular",
+                        "terminator": {"span": span, "kind": "Return"}
+                    }
+                ]
+            }
+        }
+    });
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [option_enum(0), handle, payload, env],
+            "fun_decls": [caller],
+            "global_decls": [],
+            "trait_decls": [
+                fixture_gctype_trait_decl(),
+                {
+                    "def_id": 1,
+                    "item_meta": fixture_item_meta(ident_path(&["core", "ops", "function", "FnOnce"])),
+                    "methods": [{"skip_binder": {"name": "call_once"}}]
+                }
+            ],
+            "trait_impls": [
+                fixture_gctype_impl_for(1),
+                {
+                    "impl_trait": {
+                        "id": 1,
+                        "generics": {"types": [env_ty, tuple_ty]}
+                    }
+                }
+            ],
+            "assoc_item_names": [
+                {"types": [], "methods": [], "consts": []},
+                {"types": [], "methods": ["call_once"], "consts": []}
+            ]
+        }
+    });
+    let llbc = Llbc::from_slice(file.to_string().as_bytes())
+        .expect("multi-assigned borrow from another block fixture Llbc parses");
+    let err = crate::test_support::lower_function(&llbc, "multi_assigned_borrow_other_block")
+        .expect_err(
+            "multi-assigned borrow whose referent is not in the construction block must fail closed",
+        );
+    assert!(
+        matches!(
+            err,
+            super::LowerError::Unsupported(ref msg)
+                if msg.contains("multi-assigned borrow with no referent in the construction block")
+        ),
+        "expected multi-assigned borrow construction-block error, got {err:?}"
     );
 }
 
@@ -24531,6 +24892,8 @@ fn fn_family_args_source_reassignment_respects_execution_order() {
     let cond_place = place(serde_json::json!({"Local": 4}), &bool_ty);
     let r_place = place(serde_json::json!({"Local": 5}), &mut_ref);
     let args_place = place(serde_json::json!({"Local": 6}), &tuple_ty);
+    let after_place = place(serde_json::json!({"Local": 7}), &unit);
+    let dest_place = place(serde_json::json!({"Local": 0}), &handle_ty);
     let call_once_term = |target: u64| {
         serde_json::json!({
             "span": span,
@@ -24554,7 +24917,7 @@ fn fn_family_args_source_reassignment_respects_execution_order() {
                             {"Read": args_place.clone()}
                         ]
                     },
-                    "dest": place(serde_json::json!({"Local": 0}), &unit),
+                    "dest": after_place.clone(),
                     "target": target,
                     "on_unwind": target
                 }
@@ -24568,7 +24931,7 @@ fn fn_family_args_source_reassignment_respects_execution_order() {
             "signature": {
                 "is_unsafe": false,
                 "inputs": [handle_ty.clone(), handle_ty.clone(), env_ty.clone(), bool_ty.clone()],
-                "output": unit.clone()
+                "output": handle_ty.clone()
             },
             "body": {
                 "Unstructured": {
@@ -24576,13 +24939,14 @@ fn fn_family_args_source_reassignment_respects_execution_order() {
                     "locals": {
                         "arg_count": 4,
                         "locals": [
-                            local(0, None, &unit),
+                            local(0, None, &handle_ty),
                             local(1, Some("a"), &handle_ty),
                             local(2, Some("b"), &handle_ty),
                             local(3, Some("env"), &env_ty),
                             local(4, Some("cond"), &bool_ty),
                             local(5, Some("r"), &mut_ref),
-                            local(6, Some("args"), &tuple_ty)
+                            local(6, Some("args"), &tuple_ty),
+                            local(7, Some("after"), &unit)
                         ]
                     },
                     "body": body_blocks
@@ -24606,6 +24970,18 @@ fn fn_family_args_source_reassignment_respects_execution_order() {
             {"Aggregate": ["Tuple", [{"Move": r_place.clone()}]]}
         ]}
     });
+    let assign_dest_a = serde_json::json!({
+        "span": span,
+        "kind": {"Assign": [
+            dest_place.clone(),
+            {"Use": [{"Read": a_place.clone()}, "No"]}
+        ]}
+    });
+    let return_a = serde_json::json!({
+        "statements": [assign_dest_a.clone()],
+        "kind": "Regular",
+        "terminator": {"span": span, "kind": "Return"}
+    });
 
     // 1. Reassignment strictly before tuple construction.
     let before_fn = mk_fn(
@@ -24617,7 +24993,7 @@ fn fn_family_args_source_reassignment_respects_execution_order() {
                 "kind": "Regular",
                 "terminator": call_once_term(1)
             },
-            {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "Return"}}
+            return_a.clone()
         ]),
     );
     // 2. Reassignment strictly after the call.
@@ -24631,26 +25007,20 @@ fn fn_family_args_source_reassignment_respects_execution_order() {
                 "terminator": call_once_term(1)
             },
             {
-                "statements": [assign_r(&b_place)],
+                "statements": [assign_r(&b_place), assign_dest_a.clone()],
                 "kind": "Regular",
                 "terminator": {"span": span, "kind": "Return"}
             }
         ]),
     );
-    let assign_unit_ret = serde_json::json!({
-        "span": span,
-        "kind": {"Assign": [
-            place(serde_json::json!({"Local": 0}), &unit),
-            {"Aggregate": ["Tuple", []]}
-        ]}
-    });
-    // 3. Reassignment on an unrelated CFG sibling branch.
+    // 3. The borrow is in a predecessor block, so its referent is
+    // unknown at construction and the item is declined.
     let sibling_fn = mk_fn(
         2,
         "reassign_on_unrelated_branch",
         serde_json::json!([
             {
-                "statements": [assign_unit_ret, assign_r(&a_place)],
+                "statements": [assign_r(&a_place)],
                 "kind": "Regular",
                 "terminator": {
                     "span": span,
@@ -24670,7 +25040,7 @@ fn fn_family_args_source_reassignment_respects_execution_order() {
                 "kind": "Regular",
                 "terminator": {"span": span, "kind": {"Goto": {"target": 3}}}
             },
-            {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "Return"}}
+            return_a.clone()
         ]),
     );
     // 4. Cross-block reassignment along a path between tuple construction and call.
@@ -24688,7 +25058,7 @@ fn fn_family_args_source_reassignment_respects_execution_order() {
                 "kind": "Regular",
                 "terminator": call_once_term(2)
             },
-            {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "Return"}}
+            return_a
         ]),
     );
 
@@ -24730,19 +25100,152 @@ fn fn_family_args_source_reassignment_respects_execution_order() {
         .expect("reassignment before tuple construction must lower");
     crate::test_support::lower_function(&llbc, "reassign_after_call_once")
         .expect("reassignment after call must lower");
-    crate::test_support::lower_function(&llbc, "reassign_on_unrelated_branch")
-        .expect("reassignment on unrelated branch must lower");
-    let err =
-        crate::test_support::lower_function(&llbc, "reassign_cross_block_between_def_and_call")
-            .expect_err("cross-block reassignment between def and call must fail closed");
+    let err = crate::test_support::lower_function(&llbc, "reassign_on_unrelated_branch")
+        .expect_err(
+            "multi-assigned borrow whose referent is not in the construction block must fail closed",
+        );
     assert!(
-        matches!(err, super::LowerError::Unsupported(ref msg) if msg.contains("is reassigned before the call")),
-        "expected reassigned before call error, got {err:?}"
+        matches!(
+            err,
+            super::LowerError::Unsupported(ref msg)
+                if msg.contains("multi-assigned borrow with no referent in the construction block")
+        ),
+        "expected multi-assigned borrow construction-block error, got {err:?}"
+    );
+    let graph =
+        crate::test_support::lower_function(&llbc, "reassign_cross_block_between_def_and_call")
+            .expect("cross-block reassignment between def and call must lower");
+    let tomb = no_tombstoned_leaves();
+    let gc_struct_ids = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
+    let raw_alloc = std::collections::HashSet::<String>::new();
+    let mut_ty: TyRef = serde_json::from_value(mut_ref).unwrap();
+    let cell_root =
+        super::tyref_gc_mut_ref_cell_root(&mut_ty, &llbc, tomb, &gc_struct_ids, &raw_alloc, None)
+            .expect("Handle MutRef cell root");
+    let expected_args_owner = format!("Tuple<{cell_root}>");
+    let is_mut_ref_handle_ctor = |op: &SpaceOperation| {
+        matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::SyntheticTransparentCtor { name, .. },
+                ..
+            } if name.starts_with("MutRef<") && name.contains("Handle")
+        )
+    };
+    let def_block = graph
+        .blocks
+        .iter()
+        .find(|block| block.operations.iter().any(is_mut_ref_handle_ctor))
+        .expect("definition block emits MutRef<Handle>");
+    assert!(
+        def_block.operations.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::FieldWrite { field, .. }
+                if field.name == "__pos_0"
+                    && field.owner_root.as_deref() == Some(expected_args_owner.as_str())
+        )),
+        "definition block writes Tuple<MutRef<Handle>>.__pos_0; ops={:?}",
+        def_block.operations
+    );
+    assert!(
+        !def_block.operations.iter().any(
+            |op| matches!(&op.kind, OpKind::Call { target, .. } if is_call_once_target(target))
+        ),
+        "cell ctor must not share the call block; ops={:?}",
+        def_block.operations
+    );
+    let call_block = graph
+        .blocks
+        .iter()
+        .find(|block| {
+            block.operations.iter().any(
+                |op| matches!(&op.kind, OpKind::Call { target, .. } if is_call_once_target(target)),
+            )
+        })
+        .expect("call block contains call_once");
+    assert!(
+        !call_block.operations.iter().any(is_mut_ref_handle_ctor),
+        "call block must not construct a MutRef cell; ops={:?}",
+        call_block.operations
+    );
+    assert!(
+        call_block.operations.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::FieldRead { field, .. }
+                if field.name == "__pos_0"
+                    && field.owner_root.as_deref() == Some(expected_args_owner.as_str())
+        )),
+        "call block reads Args __pos_0; ops={:?}",
+        call_block.operations
+    );
+    let call_once_idx = call_block
+        .operations
+        .iter()
+        .position(
+            |op| matches!(&op.kind, OpKind::Call { target, .. } if is_call_once_target(target)),
+        )
+        .expect("call block contains call_once");
+    let call_cell = call_block
+        .operations
+        .iter()
+        .take(call_once_idx)
+        .rev()
+        .find_map(|op| match &op.kind {
+            OpKind::FieldRead { field, ty, .. }
+                if field.name == "__pos_0"
+                    && field.owner_root.as_deref() == Some(expected_args_owner.as_str())
+                    && matches!(ty, ValueType::Ref(Some(root)) if root.starts_with("MutRef<") && root.contains("Handle")) =>
+            {
+                op.result.clone()
+            }
+            _ => None,
+        })
+        .expect(&format!(
+            "call reads Args __pos_0 (`TupleRepr.getitem_internal`); ops={:?}",
+            call_block.operations
+        ));
+    let reload = graph
+        .blocks
+        .iter()
+        .flat_map(|block| block.operations.iter())
+        .find_map(|op| match &op.kind {
+            OpKind::FieldRead { base, field, .. }
+                if base.id() == call_cell.id()
+                    && field.name == "value"
+                    && field.owner_root.as_deref().is_some_and(|root| {
+                        root.starts_with("MutRef<") && root.contains("Handle")
+                    }) =>
+            {
+                op.result.clone()
+            }
+            _ => None,
+        })
+        .expect("copy-out FieldRead MutRef<Handle>.value rebinds a");
+    let b_input = graph.block(graph.startblock).inputargs[1].id();
+    assert_ne!(
+        reload.id(),
+        b_input,
+        "copy-out must rebind a, not b; ops={:?}",
+        graph_ops(&graph)
+    );
+    let returned = graph
+        .blocks
+        .iter()
+        .flat_map(|block| block.exits.iter())
+        .find(|link| link.target == graph.returnblock)
+        .and_then(|link| link.args.first())
+        .and_then(LinkArg::as_variable)
+        .expect("return observes a after the call");
+    assert_eq!(
+        returned.id(),
+        reload.id(),
+        "copy-out rebinds a to MutRef<Handle>.value; ops={:?}",
+        graph_ops(&graph)
     );
 }
 
 #[test]
-fn closure_args_place_item_declines_when_its_root_local_is_reassigned_before_the_call() {
+fn closure_args_place_item_copies_back_through_the_root_captured_at_construction() {
     let span = fixture_span();
     let generics = empty_generics();
     let pyerror = struct_decl(
@@ -25000,11 +25503,512 @@ fn closure_args_place_item_declines_when_its_root_local_is_reassigned_before_the
 
     crate::test_support::lower_function(&llbc, "place_item_no_reassign")
         .expect("Fn-family Args Place item with a stable root local must lower");
-    let err = crate::test_support::lower_function(&llbc, "place_item_root_reassigned")
-        .expect_err("reassigned Place-item root local must fail closed");
+    let tomb = no_tombstoned_leaves();
+    let gc_struct_ids = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
+    let raw_alloc = std::collections::HashSet::<String>::new();
+    let mut_ty: TyRef = serde_json::from_value(mut_ref).unwrap();
+    let cell_root =
+        super::tyref_gc_mut_ref_cell_root(&mut_ty, &llbc, tomb, &gc_struct_ids, &raw_alloc, None)
+            .expect("PyError MutRef cell root");
+    let expected_args_owner = format!("Tuple<{cell_root}>");
+    let graph = crate::test_support::lower_function(&llbc, "place_item_root_reassigned")
+        .expect("reassigned Place-item root local must copy back through the captured root");
+    let ops = graph_ops(&graph);
+    let p_input = graph.block(graph.startblock).inputargs[0].id();
+    let q_input = graph.block(graph.startblock).inputargs[1].id();
+    let cell_ctor = ops.iter().position(|op| {
+        matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::SyntheticTransparentCtor { name, .. },
+                ..
+            } if is_mut_ref_pyerror_ctor(name)
+        )
+    });
+    let cell_ctor = cell_ctor.expect(&format!(
+        "construction allocates MutRef<PyError>; ops={ops:?}"
+    ));
+    let cell_var = ops[cell_ctor]
+        .result
+        .as_ref()
+        .expect("MutRef cell constructor result");
     assert!(
-        matches!(err, super::LowerError::Unsupported(ref msg) if msg.contains("is reassigned before the call")),
-        "expected reassigned source local error, got {err:?}"
+        ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::FieldWrite { field, value, .. }
+                if field.name == "__pos_0"
+                    && field.owner_root.as_deref() == Some(expected_args_owner.as_str())
+                    && value.as_variable().map(Variable::id) == Some(cell_var.id())
+        )),
+        "construction stores the cell in Tuple<MutRef<PyError>>.__pos_0; ops={ops:?}"
+    );
+    let call_once_idx = ops.iter().position(
+        |op| matches!(&op.kind, OpKind::Call { target, .. } if is_call_once_target(target)),
+    );
+    let call_once_idx = call_once_idx.expect(&format!("Fn-family call_once Call; ops={ops:?}"));
+    assert!(
+        ops.iter().take(call_once_idx).any(|op| matches!(
+            &op.kind,
+            OpKind::FieldRead { field, .. }
+                if field.name == "__pos_0"
+                    && field.owner_root.as_deref() == Some(expected_args_owner.as_str())
+        )),
+        "call reads Args __pos_0; ops={ops:?}"
+    );
+    let post_call_write = ops
+        .iter()
+        .skip(call_once_idx)
+        .find_map(|op| match &op.kind {
+            OpKind::FieldWrite { base, field, .. } if field.name == "f" => Some(base.id()),
+            _ => None,
+        });
+    let post_call_write = post_call_write.expect(&format!(
+        "after the Call, FieldWrite through Holder.f; ops={ops:?}"
+    ));
+    assert_eq!(
+        post_call_write, p_input,
+        "copy-out FieldWrite base is the construction-time p, not q; p={p_input} q={q_input} ops={ops:?}"
+    );
+    assert_ne!(
+        post_call_write, q_input,
+        "copy-out must not use the later p = q Variable; ops={ops:?}"
+    );
+}
+
+#[test]
+fn closure_args_index_place_item_copies_back_through_the_index_captured_at_construction() {
+    let span = fixture_span();
+    let generics = empty_generics();
+    let handle = struct_decl(
+        1,
+        ident_path(&["fixture", "Handle"]),
+        serde_json::json!([{
+            "name": null,
+            "ty": {"RawPtr": [{"Adt": {"id": 2}}, "Mut"]},
+            "attr_info": null
+        }]),
+        true,
+    );
+    let payload = struct_decl(
+        2,
+        ident_path(&["fixture", "Payload"]),
+        serde_json::json!([]),
+        false,
+    );
+    let env = struct_decl(
+        3,
+        ident_path(&["fixture", "Env"]),
+        serde_json::json!([{
+            "name": "_pad",
+            "ty": {"Scalar": {"Integer": {"Signed": "I64"}}},
+            "attr_info": null
+        }]),
+        false,
+    );
+    let handle_ty = adt_node(1);
+    let env_ty = adt_node(3);
+    let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
+    let mut_ref = serde_json::json!({"Ref": ["Erased", handle_ty.clone(), "Mut"]});
+    let array_ty = serde_json::json!({"Array": [
+        handle_ty.clone(),
+        [{"Integer": {"Unsigned": ["Usize", "2"]}}, usize_ty.clone()],
+        null
+    ]});
+    let array_mut = serde_json::json!({"Ref": ["Erased", array_ty.clone(), "Mut"]});
+    let tuple_ty = serde_json::json!({"Adt": {
+        "builtin": "Tuple",
+        "generics": {"regions": [], "types": [mut_ref.clone()], "const_generics": [], "trait_refs": []}
+    }});
+    let unit = serde_json::json!({"Adt": {
+        "builtin": "Tuple",
+        "generics": generics.clone()
+    }});
+    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
+        serde_json::json!({
+            "index": index,
+            "name": name,
+            "span": span,
+            "ty": ty
+        })
+    };
+    let place = |kind: serde_json::Value, ty: &serde_json::Value| serde_json::json!({"kind": kind, "ty": ty});
+    let a_place = place(serde_json::json!({"Local": 1}), &array_mut);
+    let i_place = place(serde_json::json!({"Local": 2}), &usize_ty);
+    let j_place = place(serde_json::json!({"Local": 3}), &usize_ty);
+    let env_place = place(serde_json::json!({"Local": 4}), &env_ty);
+    let r_place = place(serde_json::json!({"Local": 5}), &mut_ref);
+    let args_place = place(serde_json::json!({"Local": 6}), &tuple_ty);
+    let deref_a = place(
+        serde_json::json!({"Projection": [a_place.clone(), "Deref"]}),
+        &array_ty,
+    );
+    let index_place = place(
+        serde_json::json!({"Projection": [deref_a, {"Index": {
+            "offset": {"Read": i_place.clone()},
+            "from_end": false
+        }}]}),
+        &handle_ty,
+    );
+    let call_once_term = serde_json::json!({
+        "span": span,
+        "kind": {
+            "Call": {
+                "call": {
+                    "func": {
+                        "Regular": {
+                            "kind": {"Trait": [
+                                {
+                                    "kind": "Unknown",
+                                    "trait_decl_ref": {"skip_binder": {"id": 1}}
+                                },
+                                0
+                            ]},
+                            "generics": generics.clone()
+                        }
+                    },
+                    "args": [
+                        {"Read": env_place.clone()},
+                        {"Read": args_place.clone()}
+                    ]
+                },
+                "dest": place(serde_json::json!({"Local": 0}), &unit),
+                "target": 1,
+                "on_unwind": 1
+            }
+        }
+    });
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": fixture_item_meta(ident_path(&["fixture", "index_item_reassigned"])),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [array_mut.clone(), usize_ty.clone(), usize_ty.clone(), env_ty.clone()],
+            "output": unit.clone()
+        },
+        "body": {
+            "Unstructured": {
+                "span": span,
+                "locals": {
+                    "arg_count": 4,
+                    "locals": [
+                        local(0, None, &unit),
+                        local(1, Some("a"), &array_mut),
+                        local(2, Some("i"), &usize_ty),
+                        local(3, Some("j"), &usize_ty),
+                        local(4, Some("env"), &env_ty),
+                        local(5, Some("r"), &mut_ref),
+                        local(6, Some("args"), &tuple_ty)
+                    ]
+                },
+                "body": [
+                    {
+                        "statements": [
+                            {
+                                "span": span,
+                                "kind": {"Assign": [
+                                    r_place.clone(),
+                                    {"Ref": {"place": index_place, "kind": "Mut", "ptr_metadata": null}}
+                                ]}
+                            },
+                            {
+                                "span": span,
+                                "kind": {"Assign": [
+                                    args_place,
+                                    {"Aggregate": ["Tuple", [{"Move": r_place}]]}
+                                ]}
+                            },
+                            {
+                                "span": span,
+                                "kind": {"Assign": [
+                                    i_place,
+                                    {"Use": [{"Read": j_place}, "No"]}
+                                ]}
+                            }
+                        ],
+                        "kind": "Regular",
+                        "terminator": call_once_term
+                    },
+                    {
+                        "statements": [],
+                        "kind": "Regular",
+                        "terminator": {"span": span, "kind": "Return"}
+                    }
+                ]
+            }
+        }
+    });
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [option_enum(0), handle, payload, env],
+            "fun_decls": [caller],
+            "global_decls": [],
+            "trait_decls": [
+                fixture_gctype_trait_decl(),
+                {
+                    "def_id": 1,
+                    "item_meta": fixture_item_meta(ident_path(&["core", "ops", "function", "FnOnce"])),
+                    "methods": [{"skip_binder": {"name": "call_once"}}]
+                }
+            ],
+            "trait_impls": [
+                fixture_gctype_impl_for(1),
+                {
+                    "impl_trait": {
+                        "id": 1,
+                        "generics": {"types": [env_ty, tuple_ty]}
+                    }
+                }
+            ],
+            "assoc_item_names": [
+                {"types": [], "methods": [], "consts": []},
+                {"types": [], "methods": ["call_once"], "consts": []}
+            ]
+        }
+    });
+    let llbc = Llbc::from_slice(file.to_string().as_bytes())
+        .expect("Index-item Args reassignment fixture Llbc parses");
+    let graph = crate::test_support::lower_function(&llbc, "index_item_reassigned")
+        .expect("reassigned Index offset local must copy back through the captured index");
+    let ops = graph_ops(&graph);
+    let i_input = graph.block(graph.startblock).inputargs[1].id();
+    let j_input = graph.block(graph.startblock).inputargs[2].id();
+    let call_once_idx = ops.iter().position(
+        |op| matches!(&op.kind, OpKind::Call { target, .. } if is_call_once_target(target)),
+    );
+    let call_once_idx = call_once_idx.expect(&format!("Fn-family call_once Call; ops={ops:?}"));
+    let post_call_index = ops
+        .iter()
+        .skip(call_once_idx)
+        .find_map(|op| match &op.kind {
+            OpKind::ArrayWrite { index, .. } => Some(index.id()),
+            _ => None,
+        });
+    let post_call_index = post_call_index.expect(&format!(
+        "after the Call, ArrayWrite through the captured index; ops={ops:?}"
+    ));
+    assert_eq!(
+        post_call_index, i_input,
+        "copy-out ArrayWrite index is the construction-time i, not j; i={i_input} j={j_input} ops={ops:?}"
+    );
+}
+
+/// `r = &mut (opt as Some).0; args = (r,)` on a niche `Option<*mut Handle>`:
+/// the payload word is `opt` itself, so the copy-out after the call rebinds
+/// `opt` to the cell's `value`.
+#[test]
+fn closure_args_niche_option_payload_item_rebinds_the_option_local() {
+    let span = fixture_span();
+    let generics = empty_generics();
+    let handle = struct_decl(1, ident_path(&["fixture", "Handle"]), i64_field(), false);
+    let env = struct_decl(2, ident_path(&["fixture", "Env"]), i64_field(), false);
+    let handle_ptr = serde_json::json!({"RawPtr": [adt_node(1), "Mut"]});
+    let env_ty = adt_node(2);
+    let option_ty = option_adt_node(0, handle_ptr.clone());
+    let mut_ref = serde_json::json!({"Ref": ["Erased", handle_ptr.clone(), "Mut"]});
+    let tuple_ty = serde_json::json!({"Adt": {
+        "builtin": "Tuple",
+        "generics": {"regions": [], "types": [mut_ref.clone()], "const_generics": [], "trait_refs": []}
+    }});
+    let unit = serde_json::json!({"Adt": {
+        "builtin": "Tuple",
+        "generics": generics.clone()
+    }});
+    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
+        serde_json::json!({
+            "index": index,
+            "name": name,
+            "span": span,
+            "ty": ty
+        })
+    };
+    let place = |kind: serde_json::Value, ty: &serde_json::Value| serde_json::json!({"kind": kind, "ty": ty});
+    let dest_place = place(serde_json::json!({"Local": 0}), &option_ty);
+    let opt_place = place(serde_json::json!({"Local": 1}), &option_ty);
+    let env_place = place(serde_json::json!({"Local": 2}), &env_ty);
+    let r_place = place(serde_json::json!({"Local": 3}), &mut_ref);
+    let args_place = place(serde_json::json!({"Local": 4}), &tuple_ty);
+    let after_place = place(serde_json::json!({"Local": 5}), &unit);
+    let some_payload = place(
+        serde_json::json!({"Projection": [opt_place.clone(), {"Field": [1, 0]}]}),
+        &handle_ptr,
+    );
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": fixture_item_meta(ident_path(&["fixture", "niche_option_payload_item"])),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [option_ty.clone(), env_ty.clone()],
+            "output": option_ty.clone()
+        },
+        "body": {
+            "Unstructured": {
+                "span": span,
+                "locals": {
+                    "arg_count": 2,
+                    "locals": [
+                        local(0, None, &option_ty),
+                        local(1, Some("opt"), &option_ty),
+                        local(2, Some("env"), &env_ty),
+                        local(3, Some("r"), &mut_ref),
+                        local(4, Some("args"), &tuple_ty),
+                        local(5, Some("after"), &unit)
+                    ]
+                },
+                "body": [
+                    {
+                        "statements": [
+                            {
+                                "span": span,
+                                "kind": {"Assign": [
+                                    r_place.clone(),
+                                    {"Ref": {"place": some_payload, "kind": "Mut", "ptr_metadata": null}}
+                                ]}
+                            },
+                            {
+                                "span": span,
+                                "kind": {"Assign": [
+                                    args_place.clone(),
+                                    {"Aggregate": ["Tuple", [{"Move": r_place}]]}
+                                ]}
+                            }
+                        ],
+                        "kind": "Regular",
+                        "terminator": {
+                            "span": span,
+                            "kind": {
+                                "Call": {
+                                    "call": {
+                                        "func": {
+                                            "Regular": {
+                                                "kind": {"Trait": [
+                                                    {
+                                                        "kind": "Unknown",
+                                                        "trait_decl_ref": {"skip_binder": {"id": 1}}
+                                                    },
+                                                    0
+                                                ]},
+                                                "generics": generics.clone()
+                                            }
+                                        },
+                                        "args": [
+                                            {"Read": env_place},
+                                            {"Read": args_place}
+                                        ]
+                                    },
+                                    "dest": after_place,
+                                    "target": 1,
+                                    "on_unwind": 1
+                                }
+                            }
+                        }
+                    },
+                    {
+                        "statements": [{
+                            "span": span,
+                            "kind": {"Assign": [
+                                dest_place,
+                                {"Use": [{"Read": opt_place}, "No"]}
+                            ]}
+                        }],
+                        "kind": "Regular",
+                        "terminator": {"span": span, "kind": "Return"}
+                    }
+                ]
+            }
+        }
+    });
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [option_enum(0), handle, env],
+            "fun_decls": [caller],
+            "global_decls": [],
+            "trait_decls": [
+                fixture_gctype_trait_decl(),
+                {
+                    "def_id": 1,
+                    "item_meta": fixture_item_meta(ident_path(&["core", "ops", "function", "FnOnce"])),
+                    "methods": [{"skip_binder": {"name": "call_once"}}]
+                }
+            ],
+            "trait_impls": [
+                fixture_gctype_impl_for(1),
+                {
+                    "impl_trait": {
+                        "id": 1,
+                        "generics": {"types": [env_ty, tuple_ty]}
+                    }
+                }
+            ],
+            "assoc_item_names": [
+                {"types": [], "methods": [], "consts": []},
+                {"types": [], "methods": ["call_once"], "consts": []}
+            ]
+        }
+    });
+    let llbc = Llbc::from_slice(file.to_string().as_bytes())
+        .expect("niche Option payload Args fixture Llbc parses");
+    let option_tyref: TyRef = serde_json::from_value(option_ty).unwrap();
+    assert!(
+        super::tyref_is_niche_option(&option_tyref, &llbc),
+        "Option<*mut Handle> is the nullable payload word"
+    );
+    let tomb = no_tombstoned_leaves();
+    let gc_struct_ids = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
+    let raw_alloc = std::collections::HashSet::<String>::new();
+    let mut_ty: TyRef = serde_json::from_value(mut_ref).unwrap();
+    let cell_root =
+        super::tyref_gc_mut_ref_cell_root(&mut_ty, &llbc, tomb, &gc_struct_ids, &raw_alloc, None)
+            .expect("*mut Handle MutRef cell root");
+    let graph = crate::test_support::lower_function(&llbc, "niche_option_payload_item")
+        .expect("niche Option payload Args item must lower");
+    let ops = graph_ops(&graph);
+    let opt_input = graph.block(graph.startblock).inputargs[0].id();
+    let call_once_idx = ops
+        .iter()
+        .position(
+            |op| matches!(&op.kind, OpKind::Call { target, .. } if is_call_once_target(target)),
+        )
+        .expect(&format!("Fn-family call_once Call; ops={ops:?}"));
+    assert!(
+        ops.iter().take(call_once_idx).any(|op| matches!(
+            &op.kind,
+            OpKind::FieldWrite { field, .. }
+                if field.name == "value"
+                    && field.owner_root.as_deref() == Some(cell_root.as_str())
+        )),
+        "construction wraps the payload in its MutRef cell; ops={ops:?}"
+    );
+    let returned = graph
+        .blocks
+        .iter()
+        .flat_map(|block| block.exits.iter())
+        .find(|link| link.target == graph.returnblock)
+        .and_then(|link| link.args.first())
+        .and_then(LinkArg::as_variable)
+        .expect("return observes opt after the call");
+    assert_ne!(
+        returned.id(),
+        opt_input,
+        "opt returned after the call is the parameter, not the copied-out cell value; ops={ops:?}"
+    );
+    assert!(
+        ops.iter().skip(call_once_idx).any(|op| {
+            op.result.as_ref().map(Variable::id) == Some(returned.id())
+                && matches!(
+                    &op.kind,
+                    OpKind::FieldRead { field, .. }
+                        if field.name == "value"
+                            && field.owner_root.as_deref() == Some(cell_root.as_str())
+                )
+        }),
+        "copy-out rebinds opt to the cell value read after the call; returned={} ops={ops:?}",
+        returned.id()
     );
 }
 

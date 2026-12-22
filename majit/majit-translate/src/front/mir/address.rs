@@ -2376,6 +2376,84 @@ impl<'a> Lowering<'a> {
         Err(gc_mut_ref_not_whole_local())
     }
 
+    /// Last `r = &mut place` in this block before the Args tuple is
+    /// assigned. `classify_gc_mut_ref_arg` follows `atomic_ref_place` to
+    /// that place (`WholeLocal(a)` for `r = &mut a; args = (move r,)`); a
+    /// multi-assigned borrow temp is not recorded there
+    /// (`records_atomic_ref_place` `!multi`). Construction still sees the
+    /// referent that was live when `TupleRepr.newtuple` ran.
+    fn last_borrow_referent_before_assign(
+        &self,
+        mir_bb: usize,
+        dest: usize,
+        local: usize,
+    ) -> Option<Place> {
+        let block = self.body.body().get(mir_bb)?;
+        let mut last = None;
+        for stmt in &block.statements {
+            let Ok(StmtKind::Assign(d, rvalue)) = stmt.stmt_kind_ref() else {
+                continue;
+            };
+            let PlaceKind::Local(idx) = d.kind else {
+                continue;
+            };
+            let idx = idx as usize;
+            if idx == dest {
+                break;
+            }
+            if idx == local {
+                last = borrowed_place_referent(rvalue);
+            }
+        }
+        last
+    }
+
+    /// Follow a `WholeLocal` Args item through the borrow temp's
+    /// construction-time referent, the same hop `classify_gc_mut_ref_arg`
+    /// takes through `atomic_ref_place`. A multi-assigned borrow with no
+    /// `&mut` referent assignment in the construction block is declined
+    /// because its referent is unknown.
+    pub(in crate::front::mir) fn follow_fn_family_args_wrap_class(
+        &self,
+        mir_bb: usize,
+        dest: usize,
+        class: GcMutRefArg,
+    ) -> Result<GcMutRefArg, LowerError> {
+        let GcMutRefArg::WholeLocal(local) = class else {
+            return Ok(class);
+        };
+        let Some(place) = self.last_borrow_referent_before_assign(mir_bb, dest, local) else {
+            let is_multi_assigned_borrow = self.multi_assigned_locals.contains(&local)
+                && self
+                    .body
+                    .locals
+                    .locals
+                    .get(local)
+                    .is_some_and(|l| tyref_is_mut_ref(&l.ty, self.llbc));
+            if is_multi_assigned_borrow {
+                return Err(LowerError::Unsupported(format!(
+                    "bb{mir_bb}: Fn-family Args item local {local} is a multi-assigned borrow with no referent in the construction block"
+                )));
+            }
+            return Ok(GcMutRefArg::WholeLocal(local));
+        };
+        let followed = self.concrete_borrow_place(place);
+        if let PlaceKind::Local(slot) = &followed.kind {
+            let slot = *slot as usize;
+            if self.gc_mut_ref_params.contains(&slot) {
+                return Ok(GcMutRefArg::CellParam(slot));
+            }
+            return Ok(GcMutRefArg::WholeLocal(slot));
+        }
+        if let Some(cell) = self.deref_cell_param_local(&followed) {
+            return Ok(GcMutRefArg::CellParam(cell));
+        }
+        if self.mut_ref_cell_root(&followed.ty).is_some() {
+            return Ok(GcMutRefArg::Place(followed));
+        }
+        Err(gc_mut_ref_not_whole_local())
+    }
+
     /// Whole-local wrap when the local is `&mut T` of a GC handle, or a
     /// by-value GC ADT (`attribute_error_with_context`'s `PyError`).
     /// `pointer_target_json` excludes a shared `&T`.
@@ -2582,9 +2660,58 @@ impl<'a> Lowering<'a> {
         };
         let suffix = tyref_closure_args_tuple_suffix(tuple_ty, self.llbc);
         if suffix == src_suffix {
-            return Ok(Vec::new());
+            let Some(tuple_local) = tuple_local else {
+                return Ok(Vec::new());
+            };
+            let Some(captures) = self
+                .fn_family_args_captures
+                .get(tuple_local)
+                .cloned()
+                .flatten()
+            else {
+                return Ok(Vec::new());
+            };
+            let mut copies = Vec::new();
+            for capture in captures {
+                // Stored as a MutRef cell in `tuple_value` — read the
+                // captured cell from the tuple (`rtuple.py`
+                // `TupleRepr.getitem_internal`).
+                let FnFamilyArgsCapture {
+                    index,
+                    root,
+                    target,
+                } = capture;
+                let cell = self.graph.alloc_value_var();
+                let bb_id = self.emit_bb(mir_bb);
+                self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                    result: Some(cell.clone()),
+                    kind: OpKind::FieldRead {
+                        base: tuple_value.clone(),
+                        field: FieldDescriptor::new(
+                            format!("__pos_{index}"),
+                            Some(format!("Tuple{src_suffix}")),
+                        ),
+                        ty: ValueType::Ref(Some(root.clone())),
+                        pure: false,
+                    },
+                });
+                copies.push(match target {
+                    FnFamilyArgsCopyTarget::Local(local) => {
+                        GcMutRefCopy::Local { cell, root, local }
+                    }
+                    FnFamilyArgsCopyTarget::Place { place, locals } => {
+                        GcMutRefCopy::CapturedPlace {
+                            cell,
+                            root,
+                            place,
+                            locals,
+                        }
+                    }
+                });
+            }
+            return Ok(copies);
         }
-        let Some(tuple_def) = cached_tuple_def.unwrap_or_else(|| {
+        let Some(_tuple_def) = cached_tuple_def.unwrap_or_else(|| {
             tuple_local.and_then(|local| {
                 fn_family_args_tuple_defs(self.body, self.llbc)
                     .get(local)
@@ -2596,193 +2723,9 @@ impl<'a> Lowering<'a> {
                 "bb{mir_bb}: Fn-family Args tuple requires Tuple{suffix} but its construction operands are unavailable (source Tuple{src_suffix})"
             )));
         };
-        let owner = format!("Tuple{suffix}");
-        let args_tuple = self.graph.alloc_value_var();
-        let bb_id = self.emit_bb(mir_bb);
-        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
-            result: Some(args_tuple.clone()),
-            kind: OpKind::Call {
-                target: CallTarget::synthetic_transparent_ctor(&owner),
-                args: Vec::new(),
-                result_ty: ValueType::Ref(Some(owner.clone())),
-            },
-        });
-        let mut copies = Vec::new();
-
-        for (index, operand) in tuple_def.operands.iter().enumerate() {
-            let Some(item_ty) = tyref_tuple_element(tuple_ty, index, self.llbc) else {
-                return Err(LowerError::Unsupported(format!(
-                    "bb{mir_bb}: Fn-family Args tuple has no item {index}"
-                )));
-            };
-            let root = tyref_gc_mut_ref_cell_root(
-                &item_ty,
-                self.llbc,
-                self.tombstoned_leaves,
-                self.gc_struct_ids,
-                &self.raw_alloc_flavor_structs,
-                self.struct_fields,
-            );
-            let Some(root) = root else {
-                let ty = tuple_element_field_value_type(
-                    &item_ty,
-                    Some(item_ty.clone()),
-                    self.llbc,
-                    self.tombstoned_leaves,
-                    self.gc_struct_ids,
-                    &self.raw_alloc_flavor_structs,
-                    self.struct_fields,
-                );
-                if matches!(ty, ValueType::Void) {
-                    continue;
-                }
-                let value = self.graph.alloc_value_var();
-                let bb_id = self.emit_bb(mir_bb);
-                self.graph.block_mut(bb_id).operations.push(SpaceOperation {
-                    result: Some(value.clone()),
-                    kind: OpKind::FieldRead {
-                        base: tuple_value.clone(),
-                        field: FieldDescriptor::new(
-                            format!("__pos_{index}"),
-                            Some(format!("Tuple{src_suffix}")),
-                        ),
-                        ty: ty.clone(),
-                        pure: false,
-                    },
-                });
-                self.graph.block_mut(bb_id).operations.push(SpaceOperation {
-                    result: None,
-                    kind: OpKind::FieldWrite {
-                        base: args_tuple.clone(),
-                        field: FieldDescriptor::new(format!("__pos_{index}"), Some(owner.clone())),
-                        value: LinkArg::Value(value),
-                        ty,
-                    },
-                });
-                continue;
-            };
-            let cell = if src_cell_fields.contains(index) {
-                // Already stored as a MutRef cell in `tuple_value` — read the
-                // captured cell from the tuple instead of rereading the
-                // source MIR local (`rtuple.py` `TupleRepr.getitem_internal`).
-                let captured = self.graph.alloc_value_var();
-                let bb_id = self.emit_bb(mir_bb);
-                self.graph.block_mut(bb_id).operations.push(SpaceOperation {
-                    result: Some(captured.clone()),
-                    kind: OpKind::FieldRead {
-                        base: tuple_value.clone(),
-                        field: FieldDescriptor::new(
-                            format!("__pos_{index}"),
-                            Some(format!("Tuple{src_suffix}")),
-                        ),
-                        ty: ValueType::Ref(Some(root.clone())),
-                        pure: false,
-                    },
-                });
-                captured
-            } else {
-                let arg_local = operand_local(Some(operand));
-                if let Some(local) = arg_local
-                    && local_written_between_tuple_def_and_call(
-                        self.body,
-                        self.llbc,
-                        tuple_def.def_bb,
-                        tuple_def.def_stmt_idx,
-                        mir_bb,
-                        local,
-                    )
-                {
-                    return Err(LowerError::Unsupported(format!(
-                        "bb{mir_bb}: Fn-family Args tuple field {index} source local {local} is reassigned before the call"
-                    )));
-                }
-                match self.classify_gc_mut_ref_arg(arg_local, Some(operand))? {
-                    GcMutRefArg::WholeLocal(local) => {
-                        if Some(local) != arg_local
-                            && local_written_between_tuple_def_and_call(
-                                self.body,
-                                self.llbc,
-                                tuple_def.def_bb,
-                                tuple_def.def_stmt_idx,
-                                mir_bb,
-                                local,
-                            )
-                        {
-                            return Err(LowerError::Unsupported(format!(
-                                "bb{mir_bb}: Fn-family Args tuple field {index} source local {local} is reassigned before the call"
-                            )));
-                        }
-                        let current = self
-                            .local_var
-                            .get(local)
-                            .and_then(Clone::clone)
-                            .ok_or_else(gc_mut_ref_not_whole_local)?;
-                        let cell = self.emit_gc_mut_ref_cell(mir_bb, &root, current.one()?);
-                        copies.push(GcMutRefCopy::Local {
-                            cell: cell.clone(),
-                            root: root.clone(),
-                            local,
-                        });
-                        cell
-                    }
-                    GcMutRefArg::CellParam(local) => {
-                        return Err(LowerError::Unsupported(format!(
-                            "bb{mir_bb}: Fn-family Args tuple field {index} did not capture GC reference cell {local}"
-                        )));
-                    }
-                    GcMutRefArg::Place(place) => {
-                        // `TupleRepr.newtuple` captures the place at construction
-                        // (`rtuple.py`); a later write of its root or of an
-                        // `Index` offset local would re-read a different value.
-                        for local in place_read_locals(&place) {
-                            if local_written_between_tuple_def_and_call(
-                                self.body,
-                                self.llbc,
-                                tuple_def.def_bb,
-                                tuple_def.def_stmt_idx,
-                                mir_bb,
-                                local,
-                            ) {
-                                return Err(LowerError::Unsupported(format!(
-                                    "bb{mir_bb}: Fn-family Args tuple field {index} source local {local} is reassigned before the call"
-                                )));
-                            }
-                        }
-                        let current = self.resolve_place(mir_bb, clone_place(&place))?;
-                        let cell = self.emit_gc_mut_ref_cell(mir_bb, &root, current);
-                        copies.push(GcMutRefCopy::Place {
-                            cell: cell.clone(),
-                            root: root.clone(),
-                            place,
-                        });
-                        cell
-                    }
-                    GcMutRefArg::CellPlace(place) => {
-                        return Err(LowerError::Unsupported(format!(
-                            "bb{mir_bb}: Fn-family Args tuple field {index} did not capture projected GC reference cell {:?}",
-                            place.kind
-                        )));
-                    }
-                }
-            };
-            self.graph
-                .block_mut(self.emit_bb(mir_bb))
-                .operations
-                .push(SpaceOperation {
-                    result: None,
-                    kind: OpKind::FieldWrite {
-                        base: args_tuple.clone(),
-                        field: FieldDescriptor::new(format!("__pos_{index}"), Some(owner.clone())),
-                        value: LinkArg::Value(cell),
-                        ty: ValueType::Ref(Some(root)),
-                    },
-                });
-        }
-        let OpKind::Call { args, .. } = op_kind else {
-            unreachable!("Call shape was validated before constructing Args");
-        };
-        args[1] = LinkArg::Value(args_tuple);
-        Ok(copies)
+        Err(LowerError::Unsupported(format!(
+            "bb{mir_bb}: Fn-family Args tuple Tuple{src_suffix} was not built with the closure Args cell repr Tuple{suffix}"
+        )))
     }
 
     /// Residual / `dont_look_inside` callees take the pointer word. A caller
@@ -2838,6 +2781,46 @@ impl<'a> Lowering<'a> {
         Ok(copies)
     }
 
+    fn copy_out_gc_mut_ref_place(
+        &mut self,
+        mir_bb: usize,
+        cell: &Variable,
+        root: &str,
+        place: &Place,
+    ) -> Result<(), LowerError> {
+        let loaded = self.emit_gc_mut_ref_field_read(mir_bb, cell.clone(), root);
+        // A niche `Option<Ref>` local is the payload word itself
+        // (`resolve_place` reads `Some.0` as identity), so the
+        // payload comes back by rebinding that local. The tagged
+        // `Option::Some.__pos_0` field sits one word into the
+        // shell; on the payload word it names a field of the
+        // payload object.
+        if let Some(owner) = self.niche_option_some_payload_owner(place) {
+            self.local_var[owner] = Some(LocalValue::One(loaded));
+            return Ok(());
+        }
+        let PlaceKind::Projection(inner, elem) = &place.kind else {
+            return Err(LowerError::Unsupported(format!(
+                "bb{mir_bb}: GC reference copy-out place is not a projection"
+            )));
+        };
+        // `expand_pop_roots` reloads the root into the same
+        // field it came from. The cell holds the handle word
+        // `resolve_place` copied in; `InstanceRepr.setfield`
+        // writes that one field. A GC handle dest_ty is a Ptr
+        // (`tyref_by_value_struct_decl`), so this is one
+        // FieldWrite of the variant payload, not a leaf-copy
+        // through the handle's inner field.
+        self.emit_projection_write(
+            mir_bb,
+            clone_place(inner),
+            elem.clone(),
+            LinkArg::Value(loaded),
+            &place.ty,
+            None,
+        )
+    }
+
     pub(in crate::front::mir) fn copy_out_gc_mut_ref(
         &mut self,
         mir_bb: usize,
@@ -2850,37 +2833,26 @@ impl<'a> Lowering<'a> {
                     self.local_var[*local] = Some(LocalValue::One(loaded));
                 }
                 GcMutRefCopy::Place { cell, root, place } => {
-                    let loaded = self.emit_gc_mut_ref_field_read(mir_bb, cell.clone(), root);
-                    // A niche `Option<Ref>` local is the payload word itself
-                    // (`resolve_place` reads `Some.0` as identity), so the
-                    // payload comes back by rebinding that local. The tagged
-                    // `Option::Some.__pos_0` field sits one word into the
-                    // shell; on the payload word it names a field of the
-                    // payload object.
-                    if let Some(owner) = self.niche_option_some_payload_owner(place) {
-                        self.local_var[owner] = Some(LocalValue::One(loaded));
-                        continue;
+                    self.copy_out_gc_mut_ref_place(mir_bb, cell, root, place)?;
+                }
+                GcMutRefCopy::CapturedPlace {
+                    cell,
+                    root,
+                    place,
+                    locals,
+                } => {
+                    // The place is resolved with the Variables its root and `Index` offset locals held when the Args tuple was
+                    // built (`rtuple.py` `TupleRepr.newtuple`); `finish` threads them (`ssa.py` `SSA_to_SSI`).
+                    let mut saved = Vec::with_capacity(locals.len());
+                    for (l, v) in locals {
+                        saved.push((*l, self.local_var[*l].clone()));
+                        self.local_var[*l] = Some(v.clone());
                     }
-                    let PlaceKind::Projection(inner, elem) = &place.kind else {
-                        return Err(LowerError::Unsupported(format!(
-                            "bb{mir_bb}: GC reference copy-out place is not a projection"
-                        )));
-                    };
-                    // `expand_pop_roots` reloads the root into the same
-                    // field it came from. The cell holds the handle word
-                    // `resolve_place` copied in; `InstanceRepr.setfield`
-                    // writes that one field. A GC handle dest_ty is a Ptr
-                    // (`tyref_by_value_struct_decl`), so this is one
-                    // FieldWrite of the variant payload, not a leaf-copy
-                    // through the handle's inner field.
-                    self.emit_projection_write(
-                        mir_bb,
-                        clone_place(inner),
-                        elem.clone(),
-                        LinkArg::Value(loaded),
-                        &place.ty,
-                        None,
-                    )?;
+                    let result = self.copy_out_gc_mut_ref_place(mir_bb, cell, root, place);
+                    for (l, prev) in saved {
+                        self.local_var[l] = prev;
+                    }
+                    result?;
                 }
             }
         }
@@ -2890,7 +2862,10 @@ impl<'a> Lowering<'a> {
     /// The local a `Some` payload place of a niche `Option<Ref>` names:
     /// the `Option` local itself, or the local `r` borrows for `*r`. A cell
     /// local holds an address, not the word, and is not one.
-    fn niche_option_some_payload_owner(&self, place: &Place) -> Option<usize> {
+    pub(in crate::front::mir) fn niche_option_some_payload_owner(
+        &self,
+        place: &Place,
+    ) -> Option<usize> {
         let base = option_some_payload_base_place(place)?;
         let PlaceKind::Local(local) = base.kind else {
             return None;

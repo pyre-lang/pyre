@@ -13321,10 +13321,19 @@ fn lower_unstructured_body(
         lo.emit_pending_vec_frees();
         // SSA_to_SSI: the array store consumes the operands captured
         // by IndexMut, even if their MIR locals were reassigned.
+        // Fn-family Args copy-out of a Place item uses the Variables
+        // captured at `TupleRepr.newtuple` the same way.
         if lo
             .index_elem_alias
             .values()
             .any(|alias| alias.captured_operands)
+            || lo.fn_family_args_captures.iter().any(|slot| {
+                slot.as_ref().is_some_and(|captures| {
+                    captures
+                        .iter()
+                        .any(|c| matches!(c.target, FnFamilyArgsCopyTarget::Place { .. }))
+                })
+            })
         {
             crate::model::thread_undefined_op_operands(&mut lo.graph);
         }

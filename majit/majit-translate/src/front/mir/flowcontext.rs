@@ -509,6 +509,9 @@ pub(in crate::front::mir) struct Lowering<'a> {
     /// (`SomeTuple.union`). `None` before initialization or when empty in
     /// framestate mode.
     pub(in crate::front::mir) gc_mut_ref_tuple_fields: Vec<Option<TupleCellProvenance>>,
+    /// Construction-time `MutRef` cells of a unique Fn-family Args tuple,
+    /// indexed by that tuple's MIR local (`rtuple.py` `TupleRepr.newtuple`).
+    pub(in crate::front::mir) fn_family_args_captures: Vec<Option<Vec<FnFamilyArgsCapture>>>,
     /// True while [`Self::lower_framestate`] is lowering per-block flowstates
     /// (overwrites rather than monotonic exact-mask merges on reassignment).
     pub(in crate::front::mir) in_framestate: bool,
@@ -2952,6 +2955,7 @@ impl<'a> Lowering<'a> {
             gc_mut_ref_option_params,
             closure_args_tuple_param,
             gc_mut_ref_tuple_fields,
+            fn_family_args_captures: vec![None; n_locals],
             in_framestate: false,
 
             cell_locals: cell_plan.locals,
@@ -4865,6 +4869,43 @@ impl<'a> Lowering<'a> {
         fields
     }
 
+    /// Cell mask of a tuple aggregate: existing cell operands, plus every
+    /// GC `&mut` item when `dest` is the unique Fn-family Args definition
+    /// (`rtuple.py` `TupleRepr.newtuple`).
+    pub(in crate::front::mir) fn fn_family_args_tuple_cell_fields(
+        &self,
+        dest: usize,
+        is_fn_family_args: bool,
+        operands: &[Operand],
+    ) -> TupleCellFields {
+        let mut fields = self.aggregate_tuple_cell_fields(operands);
+        if !is_fn_family_args {
+            return fields;
+        }
+        let Some(dest_ty) = self.body.locals.locals.get(dest).map(|local| &local.ty) else {
+            return fields;
+        };
+        for index in 0..operands.len() {
+            if fields.contains(index) {
+                continue;
+            }
+            if let Some(item_ty) = tyref_tuple_element(dest_ty, index, self.llbc)
+                && tyref_gc_mut_ref_cell_root(
+                    &item_ty,
+                    self.llbc,
+                    self.tombstoned_leaves,
+                    self.gc_struct_ids,
+                    &self.raw_alloc_flavor_structs,
+                    self.struct_fields,
+                )
+                .is_some()
+            {
+                fields.insert(index);
+            }
+        }
+        fields
+    }
+
     /// Copy cell / Option-cell provenance onto a single-assignment dest.
     /// Multi-assigned dests stay out: the map is not a flow-state.
     fn inherit_gc_mut_ref_provenance(&mut self, dest_local: usize, rvalue: &Rvalue) {
@@ -5977,7 +6018,14 @@ impl<'a> Lowering<'a> {
                 self.inherit_gc_mut_ref_provenance(dest_local, &rvalue);
                 let new_prov = match &rvalue {
                     Rvalue::Aggregate(kind, operands) if aggregate_kind_is_tuple(kind) => {
-                        TupleCellProvenance::direct(self.aggregate_tuple_cell_fields(operands))
+                        let is_fn_family_args = fn_family_args_tuple_operands(self.body, self.llbc)
+                            .get(dest_local)
+                            .is_some_and(Option::is_some);
+                        TupleCellProvenance::direct(self.fn_family_args_tuple_cell_fields(
+                            dest_local,
+                            is_fn_family_args,
+                            operands,
+                        ))
                     }
                     Rvalue::Use(op, _) | Rvalue::Cast(_, op, _) => {
                         self.operand_tuple_cell_provenance(op)

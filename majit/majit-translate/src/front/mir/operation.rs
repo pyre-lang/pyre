@@ -7499,11 +7499,15 @@ impl<'a> Lowering<'a> {
             // `CallTarget::SyntheticTransparentCtor` for the later rewrites
             // that still match that shape.
             Rvalue::Aggregate(kind, operands) => {
-                if aggregate_kind_is_tuple(&kind) {
+                let is_fn_family_args = if aggregate_kind_is_tuple(&kind) {
                     let args_tuples = fn_family_args_tuple_operands(self.body, self.llbc);
-                    let is_fn_family_args = dest_local
+                    dest_local
                         .and_then(|local| args_tuples.get(local))
-                        .is_some_and(Option::is_some);
+                        .is_some_and(Option::is_some)
+                } else {
+                    false
+                };
+                if aggregate_kind_is_tuple(&kind) {
                     if !is_fn_family_args {
                         for (index, operand) in operands.iter().enumerate() {
                             if let Some((local, borrowed)) =
@@ -7681,15 +7685,130 @@ impl<'a> Lowering<'a> {
                             operand_is_cell_addr.push(self.operand_is_cell_address_repr(op)?);
                         }
                         let dest_is_tuple = tyref_is_tuple(dest_ty, self.llbc);
-                        let tuple_cell_fields = if dest_is_tuple {
+                        let plain_tuple_cell_fields = if dest_is_tuple {
                             self.aggregate_tuple_cell_fields(&operands)
+                        } else {
+                            TupleCellFields::Empty
+                        };
+                        let tuple_cell_fields = if dest_is_tuple {
+                            dest_local
+                                .map(|dest| {
+                                    self.fn_family_args_tuple_cell_fields(
+                                        dest,
+                                        is_fn_family_args,
+                                        &operands,
+                                    )
+                                })
+                                .unwrap_or_else(|| plain_tuple_cell_fields.clone())
                         } else {
                             TupleCellFields::Empty
                         };
                         let mut arg_vars: Vec<Variable> = Vec::with_capacity(operands.len());
                         let mut pair_lens: Vec<Option<Variable>> =
                             Vec::with_capacity(operands.len());
+                        let mut fn_family_args_captures: Vec<FnFamilyArgsCapture> = Vec::new();
                         for (i, op) in operands.into_iter().enumerate() {
+                            // Fresh GC `&mut` Args items are wrapped here
+                            // (`rtuple.py` `TupleRepr.newtuple`), not at the call.
+                            if dest_is_tuple
+                                && tuple_cell_fields.contains(i)
+                                && !plain_tuple_cell_fields.contains(i)
+                            {
+                                let Some(item_ty) = tyref_tuple_element(dest_ty, i, self.llbc)
+                                else {
+                                    return Err(LowerError::Unsupported(format!(
+                                        "bb{mir_bb}: Fn-family Args tuple has no item {i}"
+                                    )));
+                                };
+                                let Some(root) = tyref_gc_mut_ref_cell_root(
+                                    &item_ty,
+                                    self.llbc,
+                                    self.tombstoned_leaves,
+                                    self.gc_struct_ids,
+                                    &self.raw_alloc_flavor_structs,
+                                    self.struct_fields,
+                                ) else {
+                                    return Err(LowerError::Unsupported(format!(
+                                        "bb{mir_bb}: Fn-family Args tuple field {i} has no MutRef cell root"
+                                    )));
+                                };
+                                let dest = dest_local.ok_or_else(|| {
+                                    LowerError::Unsupported(format!(
+                                        "bb{mir_bb}: Fn-family Args tuple field {i} wrap has no destination local"
+                                    ))
+                                })?;
+                                match self.follow_fn_family_args_wrap_class(
+                                    mir_bb,
+                                    dest,
+                                    self.classify_gc_mut_ref_arg(
+                                        operand_local(Some(&op)),
+                                        Some(&op),
+                                    )?,
+                                )? {
+                                    GcMutRefArg::WholeLocal(local) => {
+                                        let current = self
+                                            .local_var
+                                            .get(local)
+                                            .and_then(Clone::clone)
+                                            .ok_or_else(gc_mut_ref_not_whole_local)?;
+                                        let cell = self.emit_gc_mut_ref_cell(
+                                            mir_bb,
+                                            &root,
+                                            current.one()?,
+                                        );
+                                        fn_family_args_captures.push(FnFamilyArgsCapture {
+                                            index: i,
+                                            root,
+                                            target: FnFamilyArgsCopyTarget::Local(local),
+                                        });
+                                        arg_vars.push(cell);
+                                        pair_lens.push(None);
+                                    }
+                                    GcMutRefArg::Place(place) => {
+                                        let value =
+                                            self.resolve_place(mir_bb, clone_place(&place))?;
+                                        let cell = self.emit_gc_mut_ref_cell(mir_bb, &root, value);
+                                        // A niche `Option` payload word is the local's own
+                                        // storage: the copy-out rebinds that local.
+                                        let target = if let Some(owner) =
+                                            self.niche_option_some_payload_owner(&place)
+                                        {
+                                            FnFamilyArgsCopyTarget::Local(owner)
+                                        } else {
+                                            let locals = place_read_locals(&place)
+                                                .into_iter()
+                                                .filter_map(|l| {
+                                                    self.local_var[l].clone().map(|v| (l, v))
+                                                })
+                                                .collect();
+                                            FnFamilyArgsCopyTarget::Place { place, locals }
+                                        };
+                                        fn_family_args_captures.push(FnFamilyArgsCapture {
+                                            index: i,
+                                            root,
+                                            target,
+                                        });
+                                        arg_vars.push(cell);
+                                        pair_lens.push(None);
+                                    }
+                                    class @ (GcMutRefArg::CellParam(_)
+                                    | GcMutRefArg::CellPlace(_)) => {
+                                        let source = match &class {
+                                            GcMutRefArg::CellPlace(place) => {
+                                                format!(
+                                                    "projected GC reference cell {:?}",
+                                                    place.kind
+                                                )
+                                            }
+                                            _ => "a GC reference cell parameter".to_string(),
+                                        };
+                                        return Err(LowerError::Unsupported(format!(
+                                            "bb{mir_bb}: Fn-family Args tuple field {i} already holds {source}"
+                                        )));
+                                    }
+                                }
+                                continue;
+                            }
                             let field_is_window =
                                 ctor.fields.get(i).is_some_and(|field| field.window);
                             // Destination field storage decides pair vs one
@@ -7828,6 +7947,11 @@ impl<'a> Lowering<'a> {
                             }
                             arg_vars.push(var);
                             pair_lens.push(None);
+                        }
+                        if let Some(dest) = dest_local
+                            && is_fn_family_args
+                        {
+                            self.fn_family_args_captures[dest] = Some(fn_family_args_captures);
                         }
                         if pair_lens.iter().any(Option::is_some)
                             && aggregate_ctor_name(&kind) == "Array"
