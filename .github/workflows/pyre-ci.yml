@@ -20,6 +20,8 @@ on:
       # The engine `extract-llbc.py` imports; most of the extraction logic
       # lives here, so a change to it alone must still trigger this workflow.
       - "scripts/llbc_extract.py"
+      - "scripts/prune-ci-target-cache.py"
+      - "scripts/test_prune_ci_target_cache.py"
       - ".github/workflows/pyre-ci.yml"
       - ".pre-commit-config.yaml"
   pull_request:
@@ -43,6 +45,8 @@ on:
       # has to reach the workflow that consults it.
       - "scripts/codspeed-environment.py"
       - "scripts/llbc_extract.py"
+      - "scripts/prune-ci-target-cache.py"
+      - "scripts/test_prune_ci_target_cache.py"
       - ".github/workflows/pyre-ci.yml"
       - ".pre-commit-config.yaml"
   workflow_dispatch:
@@ -108,6 +112,8 @@ jobs:
       # synthetic suite cannot answer until the backend build it sits behind
       # has finished.
       run: python3 pyre/check.py --check-headers
+    - name: Test CI target cache pruner
+      run: python3 -m unittest scripts/test_prune_ci_target_cache.py
 
   cpyext-abi:
     name: cpyext ABI
@@ -252,8 +258,9 @@ jobs:
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ env.CHARON_TARGET_DIR || '.pyre-build/charon-target' }}
-        key: charon-target-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-${{ hashFiles('Cargo.lock') }}
+        key: charon-target-v2-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-${{ hashFiles('Cargo.lock') }}
         restore-keys: |
+          charon-target-v2-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-
           charon-target-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-
     - name: Compute LLBC fingerprints
       id: llbc-fingerprint
@@ -520,6 +527,22 @@ jobs:
               gh cache delete "$id" || true
             done
         done
+    - name: Prune workspace crates from Charon cargo target
+      # Cargo 1.100 writes `build/<pkg>/<hash>/`, where `charon-target-*` used
+      # to save workspace crates (~49% of the ~1.9 GiB Linux tree) and stale
+      # multi-week dep hashes alongside dependency rlibs. Strip them before
+      # saving `charon-target-v2-*` so main's Charon target holds deps alone.
+      if: >-
+        github.ref == 'refs/heads/main' &&
+        steps.charon-target-cache.outputs.cache-hit != 'true' &&
+        (steps.llbc-extract.outputs.majit_rlib_rewrote == '1' ||
+         steps.llbc-extract.outputs.pyre_object_rewrote == '1' ||
+         steps.llbc-extract.outputs.pyre_interpreter_rewrote == '1' ||
+         steps.llbc-extract.outputs.pyre_module_rewrote == '1' ||
+         steps.llbc-extract.outputs.pyre_jit_rewrote == '1' ||
+         steps.charon-target-cache.outputs.matched-key == format('charon-target-{0}-{1}-{2}-{3}', runner.os, runner.arch, env.CHARON_VERSION, hashFiles('Cargo.lock')))
+      shell: bash
+      run: scripts/prune-ci-target-cache.py --max-stale-hash-days 7 "${CHARON_TARGET_DIR:-.pyre-build/charon-target}"
     - name: Save Charon cargo target
       # The directory is only populated when extract ran Charon. An exact
       # hit on this key already has the deps; saving again is refused.
@@ -537,11 +560,12 @@ jobs:
          steps.llbc-extract.outputs.pyre_object_rewrote == '1' ||
          steps.llbc-extract.outputs.pyre_interpreter_rewrote == '1' ||
          steps.llbc-extract.outputs.pyre_module_rewrote == '1' ||
-         steps.llbc-extract.outputs.pyre_jit_rewrote == '1')
+         steps.llbc-extract.outputs.pyre_jit_rewrote == '1' ||
+         steps.charon-target-cache.outputs.matched-key == format('charon-target-{0}-{1}-{2}-{3}', runner.os, runner.arch, env.CHARON_VERSION, hashFiles('Cargo.lock')))
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ env.CHARON_TARGET_DIR || '.pyre-build/charon-target' }}
-        key: charon-target-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-${{ hashFiles('Cargo.lock') }}
+        key: charon-target-v2-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-${{ hashFiles('Cargo.lock') }}
     - name: Upload LLBC artifact
       # Hand the ullbc set (freshly extracted, or restored from the cache
       # above) to the downstream jobs as a run-scoped artifact. Unlike
@@ -1049,6 +1073,14 @@ jobs:
         path: target/pyre-jit-trace-cache
         retention-days: 1
         if-no-files-found: warn
+
+    - name: Prune stale target artifacts before rust-cache save
+      # Strip CI artifacts (`target/llbc`, `target/pyre-jit-trace-cache`) and
+      # multi-week stale dep hash builds under Cargo 1.100's `build/<dep>/`
+      # before Swatinem/rust-cache's post-step saves `target/`.
+      if: ${{ github.ref == 'refs/heads/main' && runner.os == 'Linux' }}
+      shell: bash
+      run: python3 scripts/prune-ci-target-cache.py --cargo-target --max-stale-hash-days 7 target
 
     - name: Cancel the run (cargo test failed)
       # A red `cargo test` ends the whole run: the tree does not pass its unit
@@ -1927,6 +1959,13 @@ jobs:
           echo "::endgroup::"
         done
 
+    - name: Prune stale target artifacts before rust-cache save
+      # Runs before Swatinem/rust-cache's post-step saves `target/` (even on
+      # red check/parity runs, matching `cache-on-failure: true`).
+      if: ${{ !cancelled() && github.ref == 'refs/heads/main' && matrix.backend != 'cranelift' }}
+      shell: bash
+      run: '"${{ steps.cpython.outputs.python-path }}" scripts/prune-ci-target-cache.py --cargo-target --max-stale-hash-days 7 target'
+
   pyre-check-macos:
     name: pyre/check.py ${{ matrix.label }} (macos-latest)
     runs-on: macos-latest
@@ -1970,3 +2009,55 @@ jobs:
     env:
       CARGO_NET_GIT_FETCH_WITH_CLI: "true"
     steps: *pyre-check-steps
+
+  reclaim-superseded-caches:
+    name: Reclaim superseded main caches
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+    needs:
+      - prepare-charon-llbc-linux
+      - prepare-charon-llbc-macos
+      - prepare-charon-llbc-windows
+      - cargo-test-linux
+      - pyre-check-linux
+      - pyre-check-macos
+      - pyre-check-windows
+    if: ${{ always() && github.ref == 'refs/heads/main' }}
+    steps:
+    - name: Drop superseded rust-cache and charon-target entries
+      continue-on-error: true
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+      run: |
+        set -uo pipefail
+        entries="$RUNNER_TEMP/main-cache-entries.tsv"
+        gh cache list --ref refs/heads/main --limit 100 --sort created_at --order desc \
+          --json id,key --jq '.[] | [.id, .key] | @tsv' > "$entries"
+        for prefix in \
+          "v0-rust-X64-cargo-test-Linux-x64-" \
+          "v0-rust-X64-check-Linux-x64-" \
+          "v0-rust-X64-check-Windows_NT-x64-" \
+          "v0-rust-ARM64-check-Darwin-arm64-" \
+          "charon-target-v2-Linux-X64-" \
+          "charon-target-v2-macOS-ARM64-" \
+          "charon-target-v2-Windows-X64-"; do
+          awk -v p="$prefix" 'index($2, p) == 1 { n++; if (n > 1) print $1 }' "$entries" |
+            while read -r id; do
+              echo "deleting superseded $prefix entry $id"
+              gh cache delete "$id" || true
+            done
+        done
+        for plat in Linux-X64 macOS-ARM64 Windows-X64; do
+          v2_prefix="charon-target-v2-${plat}-"
+          legacy_prefix="charon-target-${plat}-"
+          if awk -v p="$v2_prefix" 'index($2, p) == 1 { found=1; exit } END { exit !found }' "$entries"; then
+            awk -v p="$legacy_prefix" 'index($2, p) == 1 { print $1 }' "$entries" |
+              while read -r id; do
+                echo "deleting migrated legacy $legacy_prefix entry $id"
+                gh cache delete "$id" || true
+              done
+          fi
+        done
