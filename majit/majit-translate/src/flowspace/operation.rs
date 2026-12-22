@@ -252,6 +252,7 @@ pub enum OpKind {
 pub enum BuiltinException {
     ValueError,
     UnicodeDecodeError,
+    UnicodeEncodeError,
     ZeroDivisionError,
     OverflowError,
     MemoryError,
@@ -270,6 +271,7 @@ impl BuiltinException {
         match self {
             BuiltinException::ValueError => "ValueError",
             BuiltinException::UnicodeDecodeError => "UnicodeDecodeError",
+            BuiltinException::UnicodeEncodeError => "UnicodeEncodeError",
             BuiltinException::ZeroDivisionError => "ZeroDivisionError",
             BuiltinException::OverflowError => "OverflowError",
             BuiltinException::MemoryError => "MemoryError",

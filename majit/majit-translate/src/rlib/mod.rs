@@ -10,6 +10,7 @@
 //! | `rarithmetic`         | `rarithmetic.py`              |
 //! | `rawrefcount`         | `rawrefcount.py` (`ExtRegistryEntry` half) |
 //! | `rstring`             | `rstring.py`                  |
+//! | `runicode`            | `runicode.py`                 |
 //! | `rutf8`               | `rutf8.py`                    |
 
 pub mod entrypoint;
@@ -17,4 +18,5 @@ pub mod jit;
 pub mod rarithmetic;
 pub mod rawrefcount;
 pub mod rstring;
+pub mod runicode;
 pub mod rutf8;

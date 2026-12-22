@@ -2937,6 +2937,60 @@ fn str_method_splitlines(ann: &RPythonAnnotator, s_self: &SomeValue) -> SomeValu
     SomeValue::List(s_list)
 }
 
+/// The constant `s_enc` of `SomeUnicodeString.method_encode` /
+/// `SomeString.method_decode` (`unaryop.py`), checked against the
+/// encodings both accept. `receiver` is the word each puts in its
+/// message.
+fn check_constant_encoding(s_enc: &SomeValue, receiver: &str) -> Result<(), AnnotatorError> {
+    let Some(enc) = s_enc.const_() else {
+        return Err(AnnotatorError::new("Non-constant encoding not supported"));
+    };
+    if !matches!(enc.as_text(), Some("ascii" | "latin-1" | "utf-8" | "utf8")) {
+        let enc = enc
+            .as_text()
+            .map_or_else(|| format!("{enc:?}"), str::to_string);
+        return Err(AnnotatorError::new(format!(
+            "Encoding {enc} not supported for {receiver}"
+        )));
+    }
+    Ok(())
+}
+
+/// `SomeUnicodeString.method_encode(self, s_enc)` (`unaryop.py`).
+///
+/// For `'utf-8'` upstream also runs `emulate_pbc_call` on
+/// `runicode.unicode_encode_utf_8_elidable`, so that the function is
+/// annotated by the time `AbstractUnicodeRepr.ll_encode_utf8` calls it.
+/// `rlib/runicode.rs` synthesises that function as an already typed graph,
+/// which leaves no flow graph to annotate here.
+fn unicode_method_encode(
+    s_self: &SomeValue,
+    s_enc: &SomeValue,
+) -> Result<SomeValue, AnnotatorError> {
+    let no_nul = match s_self {
+        SomeValue::UnicodeString(s) => s.inner.no_nul,
+        SomeValue::UnicodeCodePoint(s) => s.inner.no_nul,
+        other => panic!("method_encode: unexpected {other:?}"),
+    };
+    check_constant_encoding(s_enc, "unicode")?;
+    Ok(SomeValue::String(SomeString::new(false, no_nul)))
+}
+
+/// `SomeString.method_decode(self, s_enc)` (`unaryop.py`). The `'utf-8'`
+/// `emulate_pbc_call` on `runicode.str_decode_utf_8_elidable` has no
+/// counterpart, for the reason given on [`unicode_method_encode`].
+fn str_method_decode(s_self: &SomeValue, s_enc: &SomeValue) -> Result<SomeValue, AnnotatorError> {
+    let no_nul = match s_self {
+        SomeValue::String(s) => s.inner.no_nul,
+        SomeValue::Char(s) => s.inner.no_nul,
+        other => panic!("method_decode: unexpected {other:?}"),
+    };
+    check_constant_encoding(s_enc, "strings")?;
+    Ok(SomeValue::UnicodeString(SomeUnicodeString::new(
+        false, no_nul,
+    )))
+}
+
 fn method_format(_ann: &RPythonAnnotator, _s_self: &SomeValue, _args: &[SomeValue]) -> SomeValue {
     // unaryop.py method_format — always raises.
     panic!("AnnotatorError: Method format() is not RPython")
@@ -3027,6 +3081,9 @@ fn stringish_find_method(name: &str, unicode: bool) -> Option<&'static str> {
         "isalnum" => "method_isalnum",
         "replace" => "str_method_replace",
         "splitlines" if !unicode => "str_method_splitlines",
+        // `SomeString.method_decode` / `SomeUnicodeString.method_encode`.
+        "decode" if !unicode => "str_method_decode",
+        "encode" if unicode => "unicode_method_encode",
         "format" => "method_format",
         _ => return None,
     })
@@ -3879,6 +3936,22 @@ pub(crate) fn call_builtin_method(
             };
             str_method_splitlines(ann, &method.s_self)
         }
+        "str_method_decode" => {
+            let scope =
+                bind_builtin_method_args(args_s, kwds, &["s_enc"], None, &method.analyser_name)?;
+            let [s_enc] = scope.as_slice() else {
+                unreachable!();
+            };
+            str_method_decode(&method.s_self, s_enc)?
+        }
+        "unicode_method_encode" => {
+            let scope =
+                bind_builtin_method_args(args_s, kwds, &["s_enc"], None, &method.analyser_name)?;
+            let [s_enc] = scope.as_slice() else {
+                unreachable!();
+            };
+            unicode_method_encode(&method.s_self, s_enc)?
+        }
         "method_format" => {
             if !kwds.is_empty() {
                 return Err(builtin_method_arg_error(method));
@@ -4156,6 +4229,10 @@ fn builtin_method_analyser_can_only_throw(analyser_name: &str) -> CanOnlyThrow {
     match analyser_name {
         // `SomeList.method_pop.can_only_throw = [IndexError]`.
         "list_method_pop" => CanOnlyThrow::List(vec![BuiltinException::IndexError]),
+        // `SomeUnicodeString.method_encode.can_only_throw = [UnicodeEncodeError]`.
+        "unicode_method_encode" => CanOnlyThrow::List(vec![BuiltinException::UnicodeEncodeError]),
+        // `SomeString.method_decode.can_only_throw = [UnicodeDecodeError]`.
+        "str_method_decode" => CanOnlyThrow::List(vec![BuiltinException::UnicodeDecodeError]),
         // `SomeDict.method_contains_with_hash` / `method_setitem_with_hash`:
         // `_dict_can_only_throw_nothing`.
         "dict_method_contains_with_hash" | "dict_method_setitem_with_hash" => {
@@ -6893,6 +6970,89 @@ mod tests {
             ),
             None
         );
+    }
+
+    /// `SomeString.method_decode` / `SomeUnicodeString.method_encode`
+    /// (`unaryop.py`): the swapped string kind keeps `no_nul`, only the
+    /// listed constant encodings pass, and each declares its exception.
+    #[test]
+    fn string_decode_and_unicode_encode_follow_their_analysers() {
+        use super::super::model::{SomeChar, SomeUnicodeCodePoint};
+        use crate::flowspace::operation::{BuiltinException, can_only_throw_of};
+        let ann = mk_ann();
+        let byte_const = |text: &str| {
+            let mut s = SomeString::new(false, true);
+            s.inner.base.const_box = Some(Constant::new(ConstValue::byte_str(text)));
+            SomeValue::String(s)
+        };
+        let call = |s_self: &SomeValue, name: &str, s_enc: SomeValue| {
+            let method = find_method(s_self, name).expect("string method");
+            let args =
+                super::super::argument::ArgumentsForTranslation::new(vec![Some(s_enc)], None, None);
+            call_builtin_method(&ann, &method, &args)
+        };
+        let string = SomeValue::String(SomeString::new(true, true));
+        let unicode = SomeValue::UnicodeString(SomeUnicodeString::new(true, false));
+
+        for enc in ["ascii", "latin-1", "utf-8", "utf8"] {
+            for (s_self, no_nul) in [
+                (string.clone(), true),
+                (SomeValue::Char(SomeChar::new(false)), false),
+            ] {
+                let Ok(Some(SomeValue::UnicodeString(s))) =
+                    call(&s_self, "decode", byte_const(enc))
+                else {
+                    panic!("{enc}: decode must give SomeUnicodeString");
+                };
+                assert!(!s.inner.can_be_none);
+                assert_eq!(s.inner.no_nul, no_nul, "{enc}");
+            }
+            for (s_self, no_nul) in [
+                (unicode.clone(), false),
+                (
+                    SomeValue::UnicodeCodePoint(SomeUnicodeCodePoint::new(true)),
+                    true,
+                ),
+            ] {
+                let Ok(Some(SomeValue::String(s))) = call(&s_self, "encode", byte_const(enc))
+                else {
+                    panic!("{enc}: encode must give SomeString");
+                };
+                assert!(!s.inner.can_be_none);
+                assert_eq!(s.inner.no_nul, no_nul, "{enc}");
+            }
+        }
+
+        let message = |result: Result<Option<SomeValue>, AnnotatorError>| {
+            result.expect_err("must be rejected").msg.expect("message")
+        };
+        assert_eq!(
+            message(call(&string, "decode", string.clone())),
+            "Non-constant encoding not supported"
+        );
+        assert_eq!(
+            message(call(&string, "decode", byte_const("utf-16"))),
+            "Encoding utf-16 not supported for strings"
+        );
+        assert_eq!(
+            message(call(&unicode, "encode", byte_const("utf-16"))),
+            "Encoding utf-16 not supported for unicode"
+        );
+
+        // Each method lives on one of the two string classes only.
+        assert!(find_method(&string, "encode").is_none());
+        assert!(find_method(&unicode, "decode").is_none());
+
+        for (s_self, name, exception) in [
+            (&string, "decode", BuiltinException::UnicodeDecodeError),
+            (&unicode, "encode", BuiltinException::UnicodeEncodeError),
+        ] {
+            let method = SomeValue::BuiltinMethod(find_method(s_self, name).unwrap());
+            assert_eq!(
+                can_only_throw_of(OpKind::SimpleCall, &[method, byte_const("ascii")]),
+                Some(vec![exception])
+            );
+        }
     }
 
     fn mk_list_of(item: SomeValue) -> super::super::model::SomeList {
