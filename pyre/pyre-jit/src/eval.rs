@@ -10415,11 +10415,7 @@ fn drive_generatorentry_trace(
         // `pyjitpl.py` runner the generatorentry bridge uses
         // (`cancel_novable_bridge_walk`): per-level `topframeref` and
         // `finish_blackhole_level_frame`.
-        let published = meta
-            .trace_ctx()
-            .and_then(|ctx| ctx.aborted_framestack.take());
-        if let Some(stack) = published.filter(|s| !s.is_empty()) {
-            meta.framestack = stack;
+        if meta.adopt_aborted_framestack() {
             let stb = interpret_abort_switch_to_blackhole(meta);
             let outcome = run_blackhole_interp_to_cancel_tracing(meta, stb);
             if dbg {
@@ -11381,11 +11377,7 @@ fn drive_tuple_hash_trace(
             // `publish_walk_abort_handoff` stages it on `aborted_framestack`
             // unless `symbolic_residual_abort` declined. Adopt before
             // `abort_trace_live` recycles it.
-            let published = meta
-                .trace_ctx()
-                .and_then(|ctx| ctx.aborted_framestack.take());
-            if let Some(stack) = published.filter(|s| !s.is_empty()) {
-                meta.framestack = stack;
+            if meta.adopt_aborted_framestack() {
                 let stb = interpret_abort_switch_to_blackhole(meta);
                 let outcome = run_blackhole_interp_to_cancel_tracing(meta, stb);
                 if majit_metainterp::majit_log_enabled() {
@@ -12351,11 +12343,7 @@ fn drive_unpack_iterable_trace(
         // `pyjitpl.py MetaInterp._compile_and_run_once` `except SwitchToBlackhole`
         // → `run_blackhole_interp_to_cancel_tracing`;
         // `blackhole.py convert_and_run_from_pyjitpl`.
-        let published = meta
-            .trace_ctx()
-            .and_then(|ctx| ctx.aborted_framestack.take());
-        if let Some(stack) = published.filter(|s| !s.is_empty()) {
-            meta.framestack = stack;
+        if meta.adopt_aborted_framestack() {
             let stb = interpret_abort_switch_to_blackhole(meta);
             let outcome = run_blackhole_interp_to_cancel_tracing(meta, stb);
             if dbg {
@@ -12466,8 +12454,9 @@ fn cancel_drain_tracing(
     if ctx.abort_after_panic {
         return None;
     }
-    let stack = ctx.aborted_framestack.take().filter(|s| !s.is_empty())?;
-    meta.framestack = stack;
+    if !meta.adopt_aborted_framestack() {
+        return None;
+    }
     let stb = carried.unwrap_or_else(|| interpret_abort_switch_to_blackhole(meta));
     Some(run_blackhole_interp_to_cancel_tracing(meta, stb))
 }
@@ -14349,11 +14338,7 @@ fn drive_sortkey_trace(
             // `pyjitpl.py MetaInterp._compile_and_run_once` `except SwitchToBlackhole`
             // → `run_blackhole_interp_to_cancel_tracing`;
             // `blackhole.py convert_and_run_from_pyjitpl`.
-            let published = meta
-                .trace_ctx()
-                .and_then(|ctx| ctx.aborted_framestack.take());
-            if let Some(stack) = published.filter(|s| !s.is_empty()) {
-                meta.framestack = stack;
+            if meta.adopt_aborted_framestack() {
                 let stb = interpret_abort_switch_to_blackhole(meta);
                 let outcome = run_blackhole_interp_to_cancel_tracing(meta, stb);
                 return sortkey_result_from_blackhole(outcome);

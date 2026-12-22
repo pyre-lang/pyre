@@ -797,6 +797,11 @@ pub struct TraceCtx {
     /// jitdriver's Abort arm to convert.  `None` on every non-aborting walk and
     /// once the arm has taken it.
     pub aborted_framestack: Option<crate::pyjitpl::MIFrameStack>,
+    /// `metainterp.last_exc_value` of the walk that published
+    /// `aborted_framestack`, 0 when none was caught. `blackhole.py
+    /// convert_and_run_from_pyjitpl` stores it on the first blackhole frame,
+    /// which may resume at `last_exc_value/>r`.
+    pub aborted_last_exc_value: i64,
     /// `metainterp.last_exc_value`, `SwitchToBlackhole.raising_exception` and
     /// the register words (`_copy_data_from_miframe`) of the frames a portal
     /// walker published in `aborted_framestack`
@@ -2758,6 +2763,7 @@ impl TraceCtx {
             residual_refused_before_call: false,
             deterministic_bridge_abort: false,
             aborted_framestack: None,
+            aborted_last_exc_value: 0,
             aborted_walk: None,
             walk_final_reds: Vec::new(),
             close_jump_boxes: None,

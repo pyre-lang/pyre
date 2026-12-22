@@ -4970,9 +4970,11 @@ impl<S: JitState> JitDriver<S> {
     /// `ABORT_SEGMENTED_TRACE` included.
     fn stage_switch_to_blackhole(&mut self, abort_raising_exception: bool) {
         let mut aborted_walk = None;
+        let mut aborted_last_exc_value = None;
         let mut aborted = self.attempt_mut().meta.tracing.as_mut().and_then(|ctx| {
             ctx.aborted_framestack.take().map(|stack| {
                 aborted_walk = ctx.aborted_walk.take();
+                aborted_last_exc_value = Some(std::mem::take(&mut ctx.aborted_last_exc_value));
                 stack
             })
         });
@@ -5052,7 +5054,7 @@ impl<S: JitState> JitDriver<S> {
                     image.root_brackets,
                 ),
                 None => (
-                    self.attempt().meta.last_exc_value,
+                    aborted_last_exc_value.unwrap_or(self.attempt().meta.last_exc_value),
                     abort_raising_exception,
                     None,
                     Default::default(),

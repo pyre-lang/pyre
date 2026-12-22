@@ -4022,6 +4022,7 @@ impl<M: Clone> MetaInterp<M> {
     ) {
         if let Some(stack) = trace_ctx.aborted_framestack.as_mut() {
             walk_framestack_ref_regs(&mut stack.frames, &mut visitor);
+            walk_raw_gcref_i64(&mut trace_ctx.aborted_last_exc_value, &mut visitor);
         }
         if let Some(walk) = trace_ctx.aborted_walk.as_mut() {
             walk_raw_gcref_i64(&mut walk.last_exc_value, &mut visitor);
@@ -8042,11 +8043,8 @@ impl<M: Clone> MetaInterp<M> {
                     machine.last_exception_value = pending_exc_value;
                     machine.set_outer_program_pc(portal_pc);
                     let action = machine.run_to_end(ctx, sym, &runtime);
-                    (
-                        action,
-                        machine.last_exception_box,
-                        machine.last_exception_value,
-                    )
+                    let last_exc_value = machine.live_last_exc_value(ctx);
+                    (action, machine.last_exception_box, last_exc_value)
                 },
             )
             .expect("MetaInterp.interpret requires an active trace");
@@ -8087,6 +8085,24 @@ impl<M: Clone> MetaInterp<M> {
             top.pc = top.code_cursor;
         }
         action
+    }
+
+    /// Take back the frames, and the exception they caught, that an aborted
+    /// merge-point walk published on the trace context
+    /// (`publish_walk_abort_handoff`). Upstream both stay on the metainterp
+    /// for `blackhole.py convert_and_run_from_pyjitpl`. `false` when the walk
+    /// published no frames.
+    pub fn adopt_aborted_framestack(&mut self) -> bool {
+        let Some(ctx) = self.trace_ctx() else {
+            return false;
+        };
+        let last_exc_value = std::mem::take(&mut ctx.aborted_last_exc_value);
+        let Some(stack) = ctx.aborted_framestack.take().filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        self.framestack = stack;
+        self.last_exc_value = last_exc_value;
+        true
     }
 
     /// `pyjitpl.py MetaInterp.run_blackhole_interp_to_cancel_tracing`.
