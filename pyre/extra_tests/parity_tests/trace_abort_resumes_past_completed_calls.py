@@ -3,8 +3,11 @@
 # parity-tests reason: pins the state a trace abort hands to the blackhole.
 # A builtin call the trace inlined is complete once its result is written, so
 # an abort in the next opcode must not run it again. A helper whose native
-# result is wider than one register must run from its jitcode body.
-"""An aborted trace neither repeats a finished call nor misreads a helper's result."""
+# result is wider than one register must run from its jitcode body. An object the
+# trace allocated must hold every field already stored into it: the operator
+# BINARY_OP decoded, for one. An exception the trace caught must still be there
+# for the handler that reads it next.
+"""A trace abort hands over finished calls, stored fields and the caught exception."""
 
 try:
     import pypyjit
@@ -34,7 +37,19 @@ def pull(seq):
     for item in (x for x in seq):
         out.append(item)
     return out
+
+def drain(n):
+    return list(map(abs, range(n)))
 """
+
+OPERATORS = {
+    "+": 7, "-": 3, "*": 10, "//": 2, "%": 1, "/": 2.5, "**": 25,
+    "<<": 20, ">>": 1, "&": 0, "|": 7, "^": 7,
+}
+OPERATOR_SOURCE = "".join(
+    "def op%d(a, b):\n    return a %s b\n" % (i, op)
+    for i, op in enumerate(OPERATORS)
+)
 
 
 def run(limit):
@@ -44,6 +59,12 @@ def run(limit):
         )
     ns = {}
     exec(SOURCE, ns)
+    exec(OPERATOR_SOURCE, ns)
+    for i, (op, expected) in enumerate(OPERATORS.items()):
+        for _ in range(3):
+            assert ns["op%d" % i](5, 2) == expected, (limit, op)
+    for i in range(8):
+        assert ns["drain"](i) == [0, 1, 2, 3, 4, 5, 6, 7][:i], (limit, i)
     for i in range(4):
         seq = [limit, i, 3]
         key = (limit, i)
@@ -55,7 +76,7 @@ def run(limit):
         assert ns["pull"](seq) == seq, (limit, i)
 
 
-for limit in range(20, 260, 2):
+for limit in range(4, 260, 2):
     run(limit)
 if pypyjit is not None:
     pypyjit.set_param("default")
