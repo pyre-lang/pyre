@@ -9,7 +9,7 @@
 /// the regalloc-aware dispatch in assembler.rs.
 use dynasmrt::{DynasmApi, dynasm};
 
-use super::assembler::AssemblerARM64;
+use super::assembler::{AssemblerARM64, aarch64_unsigned_ldst_imm_fits};
 use crate::jump::RegallocMoves;
 use crate::regloc::{Loc, RegLoc};
 
@@ -303,18 +303,17 @@ impl<'a> AssemblerARM64<'a> {
     ) {
         match ofs_loc {
             Loc::Immed(i) | Loc::ImmedFloat(i) => {
-                let o = i.value as i32;
+                let o = i.value;
                 if (-256..0).contains(&o) {
-                    self.emit_stur_sized(base, o, val, size);
-                } else if o < 0 {
-                    // Negative offset outside stur range: load into scratch x16
-                    let scratch = RegLoc::new(16, false);
-                    dynasm!(self.mc ; .arch aarch64
-                        ; movn X(scratch.value), ((!o) as u32) & 0xFFFF
-                    );
-                    self.emit_store_sized(base, 0, Some(&scratch), val, size);
+                    self.emit_stur_sized(base, o as i32, val, size);
                 } else {
-                    self.emit_store_sized(base, o, None, val, size);
+                    // `prepare_op_gc_store` and `emit_gc_indexed_ofs_loc` load
+                    // any other offset into a scratch register.
+                    assert!(
+                        aarch64_unsigned_ldst_imm_fits(o, size),
+                        "gc store offset {o} is not encodable for size {size}"
+                    );
+                    self.emit_store_sized(base, o as i32, None, val, size);
                 }
             }
             Loc::Reg(ofs_r) => {
@@ -337,7 +336,9 @@ impl<'a> AssemblerARM64<'a> {
         match size {
             8 => dynasm!(self.mc ; .arch aarch64 ; stur X(val.value), [X(base.value), ofs]),
             4 => dynasm!(self.mc ; .arch aarch64 ; stur W(val.value), [X(base.value), ofs]),
-            _ => dynasm!(self.mc ; .arch aarch64 ; stur X(val.value), [X(base.value), ofs]),
+            2 => dynasm!(self.mc ; .arch aarch64 ; sturh W(val.value), [X(base.value), ofs]),
+            1 => dynasm!(self.mc ; .arch aarch64 ; sturb W(val.value), [X(base.value), ofs]),
+            _ => unreachable!("gc store of size {size}"),
         }
     }
 

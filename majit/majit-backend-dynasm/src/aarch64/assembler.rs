@@ -80,7 +80,7 @@ const CALL_FRAME_SIZE: u32 = 64;
 const SAVED_THREADLOCAL_OFS: u32 = 48;
 
 /// Unsigned 12-bit LDR/STR offset, scaled by access size (dynasm `RefOffset`).
-fn aarch64_unsigned_ldst_imm_fits(ofs: i64, size: usize) -> bool {
+pub(super) fn aarch64_unsigned_ldst_imm_fits(ofs: i64, size: usize) -> bool {
     let scale = match size {
         1 => 0u32,
         2 => 1,
@@ -8636,6 +8636,137 @@ mod tests {
             backend.get_latest_descr(&frame).is_finish(),
             "the barrier trace must run to its FINISH"
         );
+    }
+
+    /// Run a one-store trace against `base` in a pattern-filled buffer and check
+    /// that only the `size` bytes at `base + index * factor + ofs` changed.
+    /// `indexed` is `Some((index, factor))` for `GcStoreIndexed`.
+    fn check_gc_store_bytes(
+        trace_id: i64,
+        indexed: Option<(i64, i64)>,
+        ofs: i64,
+        size: usize,
+        value_in_register: bool,
+    ) {
+        const FILL: u8 = 0xA5;
+        const STORED: i64 = 0x1122_3344_5566_7788;
+        const MARGIN: usize = 512;
+
+        let base_pos = ofs.unsigned_abs() as usize + MARGIN;
+        let mut buf = vec![FILL; base_pos + MARGIN];
+        let mut expected = buf.clone();
+        let target = base_pos as i64 + indexed.map_or(0, |(index, factor)| index * factor) + ofs;
+        let target = target as usize;
+        expected[target..target + size].copy_from_slice(&STORED.to_le_bytes()[..size]);
+
+        let backend = DynasmBackend::new();
+        backend.attach_default_test_descrs();
+        let arena = CompileArena::new();
+        let base = GcRef(buf.as_mut_ptr() as usize + base_pos);
+        let inputargs = vec![
+            InputArg::new_ref_rc(0),
+            InputArg::new_int_rc(1),
+            InputArg::new_int_rc(2),
+        ];
+        let values = [
+            Value::Ref(base),
+            Value::Int(indexed.map_or(0, |(index, _)| index)),
+            Value::Int(STORED),
+        ];
+        let operand = |opref| bound_operand_from_opref(opref, &arena);
+        let base_box = operand(OpRef::input_arg_ref(0));
+        let value_box = operand(if value_in_register {
+            OpRef::input_arg_int(2)
+        } else {
+            OpRef::const_int(STORED)
+        });
+        let ofs_box = operand(OpRef::const_int(ofs));
+        let size_box = operand(OpRef::const_int(size as i64));
+        let store = match indexed {
+            None => Op::new(OpCode::GcStore, &[base_box, ofs_box, value_box, size_box]),
+            Some((_, factor)) => Op::new(
+                OpCode::GcStoreIndexed,
+                &[
+                    base_box,
+                    operand(OpRef::input_arg_int(1)),
+                    value_box,
+                    operand(OpRef::const_int(factor)),
+                    ofs_box,
+                    size_box,
+                ],
+            ),
+        };
+        store.pos().set(OpRef::void_op(3));
+
+        let finish = Op::new(OpCode::Finish, &[]);
+        finish.pos().set(OpRef::void_op(4));
+        finish.set_fail_arg_types(vec![]);
+        finish.setfailargs(vec![].into());
+        stamp_finish_descr(&finish);
+
+        let token = JitCellToken::new(trace_id);
+        let ops = [OpRc::new(store), OpRc::new(finish)];
+        rebind_trace_arg_boxes(&inputargs, &ops);
+        backend
+            .compile_loop(&inputargs, &ops, &token)
+            .expect("compile gc store trace");
+        let frame = backend.execute_token(&token, &values);
+        assert!(backend.get_latest_descr(&frame).is_finish());
+
+        let changed = |bytes: &[u8]| -> Vec<(i64, u8)> {
+            bytes
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| **b != FILL)
+                .map(|(pos, b)| (pos as i64 - base_pos as i64, *b))
+                .collect()
+        };
+        assert_eq!(
+            changed(&buf),
+            changed(&expected),
+            "indexed={indexed:?} ofs={ofs} size={size} value_in_register={value_in_register}"
+        );
+    }
+
+    /// Both sides of the STUR immediate range, and offsets whose low 16 bits
+    /// alone name a different address.
+    const NEGATIVE_STORE_OFFSETS: [i64; 7] = [-1, -8, -13, -256, -257, -65537, -65800];
+
+    #[test]
+    fn gc_store_negative_offset_writes_only_its_own_bytes() {
+        let mut trace_id = 9200;
+        for size in [1, 2, 4, 8] {
+            for ofs in NEGATIVE_STORE_OFFSETS {
+                for value_in_register in [true, false] {
+                    check_gc_store_bytes(trace_id, None, ofs, size, value_in_register);
+                    trace_id += 1;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gc_store_indexed_negative_offset_writes_only_its_own_bytes() {
+        let mut trace_id = 9300;
+        for size in [1, 2, 4, 8] {
+            for factor in [2, 4, 8] {
+                if factor == size as i64 {
+                    continue;
+                }
+                for ofs in NEGATIVE_STORE_OFFSETS {
+                    for value_in_register in [true, false] {
+                        check_gc_store_bytes(
+                            trace_id,
+                            Some((3, factor)),
+                            ofs,
+                            size,
+                            value_in_register,
+                        );
+                        trace_id += 1;
+                    }
+                }
+            }
+        }
     }
 
     /// opassembler.py:996-1015 inline card marking, immediate-index arm.
