@@ -766,7 +766,7 @@ fn alloc_list_of_str_payload(len: usize) -> *mut u8 {
             gcref.0 as *mut u8
         }
     } else {
-        majit_gc::header::alloc_varsize_with_gc_header_immortal(payload_size, tid)
+        majit_gc::header::alloc_varsize_with_gc_header_immortal(payload_size, tid) as *mut u8
     };
     if raw.is_null() {
         // `_ll_malloc_varsize_no_length`: null from `allocate` raises MemoryError.

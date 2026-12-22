@@ -150,7 +150,7 @@ pub fn try_alloc_bytes_block(bytes: &[u8]) -> Option<*mut BytesBlock> {
         let chars = (block as *mut u8).add(LOWLEVEL_STRING_CHARS_OFFSET);
         crate::lowlevel_string::copy_raw_to_string(
             bytes.as_ptr(),
-            block as *mut u8,
+            block as crate::gc_hook::GCREF,
             0,
             bytes.len(),
         );

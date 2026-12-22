@@ -4135,6 +4135,14 @@ impl Bookkeeper {
     /// ClassDef, and peeling it would retarget `GcType::type_id`'s CAST.
     pub fn peel_transparent_cast_root(&self, root: &str) -> String {
         let named = root.trim().to_string();
+        // `lltype.GcOpaqueType('GCREF')` is the dest of
+        // `ann_cast_opaque_ptr` / `cast_instance_to_gcref`. A harvested
+        // `#[repr(transparent)]` suffix must not peel it onto a classed
+        // GC struct (`pairtype(SomePtr, SomePtr).union` of OBJECTPTR ∪
+        // GCREF). `pointer_cast_dest` already keeps a GCREF inner.
+        if is_gcref_type_spelling(&named) {
+            return named;
+        }
         let registry = self.struct_fields.borrow();
         let Some(reg) = registry.as_ref() else {
             return named;
@@ -21223,6 +21231,19 @@ mod tests {
             bk.peel_transparent_cast_root("W8"),
             "X",
             "nine nested by-value transparent wrappers peel to the registered pointee"
+        );
+        let mut gcref_collide = StructFieldRegistry::default();
+        gcref_collide.fields.insert(
+            "pyobject::PyObject".to_string(),
+            vec![("type_ptr".to_string(), "usize".to_string())],
+        );
+        gcref_collide
+            .note_transparent_inner("GCREF".to_string(), "*mut pyobject::PyObject".to_string());
+        bk.set_struct_fields(Rc::new(gcref_collide));
+        assert_eq!(
+            bk.peel_transparent_cast_root("GCREF"),
+            "GCREF",
+            "GCREF dest of ann_cast_opaque_ptr is not peeled onto a classed GC struct"
         );
     }
 

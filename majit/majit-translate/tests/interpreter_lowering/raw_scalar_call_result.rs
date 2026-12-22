@@ -7,7 +7,8 @@
 //! so those calls stay `Ref`. An integer cast to a non-byte raw scalar
 //! stays in the int bank.
 //!
-//! A byte pointer stays `Ref`: pyre erases a GC reference to `*mut u8`.
+//! A byte pointer is the int-kinded address (`rffi.CCHARP` /
+//! `history.py` `getkind` of a raw `Ptr`).
 //!
 //! A call that passes `&` / `&mut` of a function-local primitive into a
 //! raw scalar-pointer parameter uses one Char-varsize cell for that
@@ -429,23 +430,23 @@ fn sizehint_i64_cast_stays_gcarray_write() {
 }
 
 #[test]
-fn call_returned_byte_pointer_stays_ref() {
+fn call_returned_gcref_stays_ref() {
     let llbc = load_llbc(OBJECT_LLBC);
     let graph = lower_named(llbc, "gc_hook::try_gc_alloc_young_nonmoving_raw")
         .expect("lower try_gc_alloc_young_nonmoving_raw");
-    let byte_calls: Vec<_> = ops(&graph)
+    let gcref_calls: Vec<_> = ops(&graph)
         .filter_map(|op| call_result(&op.kind))
         .filter(|(_, leaf)| *leaf == Some("try_gc_alloc_stable_raw"))
         .map(|(ty, _)| ty.clone())
         .collect();
     assert!(
-        !byte_calls.is_empty(),
+        !gcref_calls.is_empty(),
         "try_gc_alloc_young_nonmoving_raw must call try_gc_alloc_stable_raw, ops in {}",
         graph.name
     );
     assert!(
-        byte_calls.iter().all(|ty| matches!(ty, ValueType::Ref(_))),
-        "*mut u8 call result stays Ref, got {byte_calls:?} in {}",
+        gcref_calls.iter().all(|ty| matches!(ty, ValueType::Ref(_))),
+        "GCREF (`*mut GCREFOpaque`) call result stays Ref, got {gcref_calls:?} in {}",
         graph.name
     );
 }
@@ -4964,11 +4965,13 @@ fn returned_pointer_cast_to_byte_pointer_is_not_lowered() {
 }
 
 #[test]
-fn byte_pointer_dest_still_frees_when_callee_does_not_return_the_address() {
+fn byte_pointer_dest_is_not_lowered() {
+    // Dest `*mut u8` is the int-kinded address (`rffi.CCHARP` /
+    // `history.py` `getkind` of a raw `Ptr`), same as dest `*mut i64`.
     let ptr = raw_ptr(&i64_ty(), "Const");
     let result = raw_ptr(&u8_ty(), "Mut");
     let body = sink_unstructured(&result, &ptr, vec![]);
-    assert_sink_frees(&result, &body);
+    assert_sink_escapes(&result, &body);
 }
 
 #[test]

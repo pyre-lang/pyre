@@ -7216,8 +7216,8 @@ pub(crate) fn tuple_field_value_type(type_name: &str) -> ValueType {
     {
         return ValueType::Int;
     }
-    // `history.py` `getkind` of a raw `Ptr` whose pointee is a non-byte
-    // primitive is `'int'`. `Tuple<*mut usize, …>` intern's `__pos_0` from
+    // `history.py` `getkind` of a raw `Ptr` whose pointee is a primitive
+    // is `'int'`. `Tuple<*mut usize, …>` intern's `__pos_0` from
     // this spelling (`rtuple.py` `TupleRepr`); a `Ref` seed makes
     // `raw_load` see `SomeInstance` (`ann_direct_ptradd` needs a pointer,
     // `rffi.py` `ptradd`). A raw `*u8` is `rffi.CCHARP` (int-banked).
@@ -7276,12 +7276,13 @@ pub(crate) fn tuple_field_value_type(type_name: &str) -> ValueType {
     }
 }
 
-/// `getkind` of a raw `Ptr` whose pointee is a non-byte primitive, keyed
-/// off the rendered spelling [`tuple_field_value_type`] sees.
+/// `getkind` of a raw `Ptr` whose pointee is a primitive, keyed off the
+/// rendered spelling [`tuple_field_value_type`] sees.
 ///
-/// Same bank [`raw_scalar_address_value_type`] reads off a `TyRef`. A byte
-/// pointer stays `None` (the caller keeps `Ref`): pyre erases a GC
-/// reference to `*mut u8`. A pointer to a pointer or an ADT stays `None`.
+/// Same bank [`raw_scalar_address_value_type`] reads off a `TyRef`. A
+/// pointer to a pointer or an ADT stays `None`. `*mut u8` / `*const u8`
+/// are `rffi.CCHARP` (Unsigned) in [`tuple_field_value_type`] before this
+/// helper; `i8` is the Signed address word.
 fn spelling_raw_scalar_address_value_type(type_name: &str) -> Option<ValueType> {
     let type_name = type_name.trim();
     let pointee = type_name
@@ -7291,9 +7292,8 @@ fn spelling_raw_scalar_address_value_type(type_name: &str) -> Option<ValueType> 
         return None;
     }
     match pointee {
-        "u8" | "i8" => None,
-        "bool" | "char" | "i16" | "i32" | "i64" | "isize" | "u16" | "u32" | "u64" | "usize"
-        | "f32" | "f64" => Some(ValueType::Int),
+        "bool" | "char" | "i8" | "i16" | "i32" | "i64" | "isize" | "u8" | "u16" | "u32" | "u64"
+        | "usize" | "f32" | "f64" => Some(ValueType::Int),
         _ => None,
     }
 }
@@ -7478,8 +7478,6 @@ fn published_struct_field_layout(
         // Char-varsize cell (`rdtoa.py` `strtod` `end_ptr`,
         // `RAW_SCALAR_CELL_OWNER` Array(Char)). CCHARP `*const u8` is
         // FLAG_UNSIGNED (`descr.py` `get_type_flag` of a raw Ptr).
-        // `*mut u8` stays on the Ref fallback for GCREF / STR producers
-        // (`raw_thin_pointer_spelling`).
         "*const u8".to_string()
     } else if let Some(spelling) =
         closure_env_shared_primitive_layout_spelling(owner_is_closure_env, field_ty, llbc)

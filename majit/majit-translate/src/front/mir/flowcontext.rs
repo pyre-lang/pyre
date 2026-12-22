@@ -1071,9 +1071,9 @@ pub(in crate::front::mir) fn pygraph_initial_block(
         // so `&i64` is not a GC ref: `Rvalue::Ref` aliases the scalar
         // and `history.py` `getkind` banks it as `int`. Recording
         // `Ref(None)` makes `FUNC.ARGS` disagree with that caller.
-        // A raw pointer to a wider scalar is `int` (`getkind` of a raw
-        // `Ptr`). A byte pointer stays `Ref`: pyre erases a GC
-        // reference to `*mut u8`. A nested `Ref` of a primitive (`&&i64`,
+        // A raw pointer to a primitive is `int` (`getkind` of a raw
+        // `Ptr`), including a byte pointer (`rffi.CCHARP`). A nested
+        // `Ref` of a primitive (`&&i64`,
         // `PartialOrd<&B> for &A`) is the same scalar. See
         // [`tyref_scalar_pointee_value_type`] /
         // [`tyref_nested_ref_to_scalar_value_type`].
@@ -2177,8 +2177,8 @@ impl<'a> Lowering<'a> {
             // `Arg<T>` stays Void (`tyref_is_bytecode_arg_marker`).
             // Same banks as [`pygraph_initial_block`]: a reference to a
             // primitive is the scalar word (`history.py` `getkind` of
-            // `&i64` is `int`), and a raw pointer to a wider scalar is
-            // `int`. A byte pointer stays `Ref`.
+            // `&i64` is `int`), and a raw pointer to a primitive is
+            // `int`, including a byte pointer (`rffi.CCHARP`).
             //
             // An `indirectcalltarget` trait impl keeps ZST `&self` as Ref
             // (the same kind as a GC impl in the family). See

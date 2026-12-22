@@ -2161,7 +2161,7 @@ mod tests {
 
     /// Generic `dont_look_inside` `fn as_ptr<T>(x: T) -> *mut T`
     /// instantiated at `u8` and `i8`. The substituted output is the
-    /// unrooted generic `*mut T` token (`ref`). `LowLevelAnnotatorPolicy.lowlevelspecialize`
+    /// raw `Ptr` token (`i64`, `history.py` `getkind`). `LowLevelAnnotatorPolicy.lowlevelspecialize`
     /// / `specialize_argtype` / `FunctionDesc.cachedgraph` /
     /// `FunctionReprBase.call` key a copy on the argument annotations,
     /// so each instantiation gets its own `leaf__inst_*` graph.
@@ -2257,13 +2257,13 @@ mod tests {
         );
         assert_eq!(
             spec_of(&expected_u8).graph.header().return_type.as_deref(),
-            Some("ref"),
-            "u8 instantiation output is unrooted *mut T; declared={declared_paths:?}"
+            Some("i64"),
+            "u8 instantiation output is the raw Ptr address; declared={declared_paths:?}"
         );
         assert_eq!(
             spec_of(&expected_i8).graph.header().return_type.as_deref(),
-            Some("ref"),
-            "i8 instantiation output is unrooted *mut T; declared={declared_paths:?}"
+            Some("i64"),
+            "i8 instantiation output is the raw Ptr address; declared={declared_paths:?}"
         );
     }
 

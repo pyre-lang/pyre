@@ -1497,17 +1497,17 @@ pub(in crate::front::mir) fn tyref_is_raw_pointer(ty: &TyRef, llbc: &Llbc) -> bo
 }
 
 /// `ty` is one `&` / `&mut` / `*const` / `*mut` whose pointee is a
-/// primitive (`i64`, `usize`, `bool`, `f64`, …).
+/// primitive (`i64`, `usize`, `bool`, `f64`, `u8`, `i8`, …).
 ///
 /// `lltype.Ptr` cannot point at a primitive. `Rvalue::Ref` of a primitive
 /// aliases the scalar, so a reference's flow value is that word and
 /// `history.py` `getkind` banks it as `int` or `float`. A raw pointer is
 /// the address: `getkind` banks every raw `Ptr` as `int`, including
-/// `*mut f64`. A byte pointer stays `None` (the caller keeps `Ref`):
-/// pyre erases a GC reference to `*mut u8` (`gc_hook::try_gc_write_barrier`,
-/// frame and dict storage). Returns `None` for a pointer to an ADT
-/// (`*mut PyObject`), a pointer to a pointer, and every non-pointer type.
-/// 128-bit primitives stay `None`: `getkind` rejects them.
+/// `*mut f64` and a byte pointer (`rffi.CCHARP` / `*mut u8` / `*mut i8`).
+/// `llmemory.GCREF` is `Ptr(GcOpaqueType)`, not a primitive pointee, so
+/// it stays `None` (the caller keeps `Ref`). Returns `None` for a pointer
+/// to an ADT (`*mut PyObject`), a pointer to a pointer, and every
+/// non-pointer type. 128-bit primitives stay `None`: `getkind` rejects them.
 pub(in crate::front::mir) fn tyref_scalar_pointee_value_type(
     ty: &TyRef,
     llbc: &Llbc,
@@ -1538,15 +1538,6 @@ pub(in crate::front::mir) fn tyref_scalar_pointee_value_type(
         return None;
     }
     if is_raw {
-        let tag = scalar
-            .as_object()
-            .and_then(|obj| obj.get("Integer"))
-            .and_then(serde_json::Value::as_object)
-            .and_then(|int| int.get("Signed").or_else(|| int.get("Unsigned")))
-            .and_then(serde_json::Value::as_str);
-        if matches!(tag, Some("I8" | "U8")) {
-            return None;
-        }
         return Some(ValueType::Int);
     }
     Some(pointee_vt)
@@ -1690,7 +1681,7 @@ pub(in crate::front::mir) fn pointer_elem_pointee_is_gc(
     struct_id_is_declared_gc(gc_struct_ids, sid, td.item_meta.name_path_stripped())
 }
 
-/// `getkind` of a raw `Ptr` whose pointee is a non-byte primitive.
+/// `getkind` of a raw `Ptr` whose pointee is a primitive.
 ///
 /// References return `None`. Inside a looked-inside graph `Rvalue::Ref`
 /// of a primitive aliases the scalar word; [`tyref_scalar_pointee_value_type`]
@@ -5223,15 +5214,20 @@ pub(in crate::front::mir) fn tyref_to_value_type_with(
     }
     // `llmemory.py` `GCREF = Ptr(GcOpaqueType('GCREF'))`. `history.py`
     // `getkind` of a `Ptr` with `_gckind != 'raw'` is `'ref'`. Classify
-    // before VOIDP / declared-raw so a Foreign Opaque `*mut GCREFOpaque`
-    // cannot fall into the int bank.
+    // before VOIDP / declared-raw / a byte pointer so a Foreign Opaque
+    // `*mut GCREFOpaque` cannot fall into the int bank.
     if tyref_is_gcref_spelling(ty, llbc) {
         return ValueType::Ref(None);
     }
     // `rffi.py` `VOIDP` / `VOIDPP`. `history.py` `getkind` of a raw `Ptr`
-    // is `'int'`. `*mut u8` stays `Ref` (GC byte erasure); `c_void` is
-    // never that erasure.
+    // is `'int'`.
     if raw_c_void_ptr_bank(ty, llbc).is_some() {
+        return ValueType::Int;
+    }
+    // `rffi.py` `CCHARP` / a raw `Ptr` to `i8`. `history.py` `getkind` of
+    // a raw `Ptr` is `'int'`. A byte pointer is that address, not a GC
+    // reference. `llmemory.GCREF` already returned above.
+    if tyref_is_raw_byte_ptr(ty, llbc) {
         return ValueType::Int;
     }
     if ty_is_raw_address(ty, llbc, gc_struct_ids, raw_alloc_flavor_structs) {
@@ -5326,7 +5322,8 @@ pub(in crate::front::mir) fn tyref_to_value_type_with(
     // A `RawPtr` / `Ref` of a registered GC struct is `SomeInstance` of
     // that classdef (`rclass.py` `getinstancerepr`). `ty_is_raw_address`
     // already returned Int for a declared-Raw / primitive address. A
-    // class-root-less GC word (`GCREFOpaque`, `*mut u8`) stays `Ref(None)`.
+    // class-root-less GC word (`llmemory.GCREF` / `GCREFOpaque`) stays
+    // `Ref(None)`.
     if let Some(root) = registered_gc_ptr_class_root_with(
         ty,
         llbc,
@@ -5518,13 +5515,12 @@ pub(in crate::front::mir) fn tyref_deref_value_type_with(
 }
 
 /// The register bank of a raw address field. A raw `*u8` is CCHARP in
-/// any owner (`rffi.py` `CCHARP`); a raw owner's `*mut i8` is `'int'`
+/// any owner (`rffi.py` `CCHARP`); a raw `*mut i8` is `'int'`
 /// (`history.py` `getkind` of a raw `Ptr`). Shared by the field read, the
 /// field write and a cast of the read value, so all three agree.
 pub(in crate::front::mir) fn raw_field_address_value_type(
     place_ty: &TyRef,
     field_ty: &TyRef,
-    owner_declared_gc: Option<bool>,
     llbc: &Llbc,
 ) -> Option<ValueType> {
     // `rffi.py` `CCHARP`: a raw `*u8` field is CCHARP in any owner,
@@ -5539,22 +5535,14 @@ pub(in crate::front::mir) fn raw_field_address_value_type(
     {
         return Some(voidp);
     }
-    // `history.py` `getkind` of a raw `Ptr` to a non-byte primitive is
-    // `'int'`. Kept out of [`tyref_to_value_type_with`]: an items-base
-    // adapter spells the same `*mut i64` and must stay the GC header
-    // (`typed_array_base_call_stays_ref`).
+    // `history.py` `getkind` of a raw `Ptr` to a primitive is `'int'`.
+    // Kept out of [`tyref_to_value_type_with`] for a non-byte scalar:
+    // an items-base adapter spells the same `*mut i64` and must stay
+    // the GC header (`typed_array_base_call_stays_ref`).
     if let Some(raw) = raw_scalar_address_value_type(place_ty, llbc)
         .or_else(|| raw_scalar_address_value_type(field_ty, llbc))
     {
         return Some(raw);
-    }
-    // Same raw-owner gate as [`fat_part_value_type`] / `field_spelling_lltype`.
-    // `tyref_scalar_pointee_value_type` leaves a raw `*mut i8` as the
-    // erased GCREF spelling; only a raw owner banks that word as `'int'`.
-    if owner_declared_gc == Some(false)
-        && (tyref_is_raw_byte_ptr(place_ty, llbc) || tyref_is_raw_byte_ptr(field_ty, llbc))
-    {
-        return Some(ValueType::Int);
     }
     None
 }
@@ -5573,9 +5561,8 @@ pub(in crate::front::mir) fn raw_field_address_value_type(
 /// as `int_add/ri>i`.  An ordinary struct's `&P` field is a pointer the
 /// program stores and compares, so it keeps the Ref bank.
 ///
-/// A raw `*u8` field is CCHARP in any owner; a raw owner's
-/// (`owner_declared_gc == Some(false)`) `*mut i8` field is an address:
-/// `history.py` `getkind` of a raw `Ptr` is `'int'`. [`fat_part_value_type`]
+/// A raw `*u8` field is CCHARP in any owner; a raw `*mut i8` field is
+/// an address: `history.py` `getkind` of a raw `Ptr` is `'int'`. [`fat_part_value_type`]
 /// (`FatData` of a raw owner) and `field_spelling_lltype`
 /// (`parent_gckind == Raw` → `Address`) apply the same gate.
 pub(in crate::front::mir) fn adt_field_read_value_type(
@@ -5583,14 +5570,13 @@ pub(in crate::front::mir) fn adt_field_read_value_type(
     field_ty: &TyRef,
     container_is_enum: bool,
     owner_is_closure_env: bool,
-    owner_declared_gc: Option<bool>,
     llbc: &Llbc,
     tombstoned: &std::collections::HashSet<String>,
     gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
     raw_alloc_flavor_structs: &std::collections::HashSet<String>,
     struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
 ) -> ValueType {
-    if let Some(raw) = raw_field_address_value_type(place_ty, field_ty, owner_declared_gc, llbc) {
+    if let Some(raw) = raw_field_address_value_type(place_ty, field_ty, llbc) {
         return raw;
     }
     let declared = if container_is_enum {
@@ -5706,7 +5692,7 @@ pub(in crate::front::mir) fn adt_field_read_value_type(
 
 /// Register-bank kind of a tuple `__pos_N` read.
 ///
-/// `place_ty` is the post-projection element. A raw pointer to a non-byte
+/// `place_ty` is the post-projection element. A raw pointer to a
 /// primitive is the address (`history.py` `getkind` of a raw `Ptr`,
 /// [`raw_scalar_address_value_type`]); `Ref(None)` would make `raw_load`
 /// of `slots().0` (`*mut usize`) see `SomeInstance`.
@@ -7363,9 +7349,10 @@ pub(in crate::front::mir) fn dont_look_inside_return_token(
     // Remaining-pointer `Option<&mut *mut T>` falls through to `"ref"`:
     // leftover intern is `InteriorPtrRepr` / parentptrtype
     // (`rptr.py` `InteriorPtrRepr.__init__`), not `llmemory.GCREF`.
-    // `history.py` `getkind` of a raw `Ptr` is `int`, including `*mut f64`.
-    // `return_type_string_to_value_type` reads the `i64` token as that int.
-    // A byte pointer stays on the `ref` arm below.
+    // `history.py` `getkind` of a raw `Ptr` is `int`, including `*mut f64`
+    // and a byte pointer (`rffi.CCHARP`). `return_type_string_to_value_type`
+    // reads the `i64` token as that int. `llmemory.GCREF` already returned
+    // above.
     if raw_scalar_address_value_type(kind_src, llbc).is_some() {
         return Some("i64".to_string());
     }
@@ -8205,10 +8192,10 @@ pub(in crate::front::mir) fn tyref_to_attr_value_type_with(
     {
         return ValueType::Ref(Some(root));
     }
-    // `history.py` `getkind` of a raw `Ptr` to a non-byte primitive is
-    // `'int'`. Kept out of [`tyref_to_value_type_with`]: an items-base
-    // adapter spells the same `*mut i64` and must stay the GC header
-    // (`typed_array_base_call_stays_ref`). FORCE of a named `*mut usize`
+    // `history.py` `getkind` of a raw `Ptr` to a primitive is `'int'`.
+    // Kept out of [`tyref_to_value_type_with`] for a non-byte scalar:
+    // an items-base adapter spells the same `*mut i64` and must stay
+    // the GC header (`typed_array_base_call_stays_ref`). FORCE of a named `*mut usize`
     // field (and harvest of a Charon tuple TypeDecl) must match
     // [`tuple_field_value_type`] so `_init_classdef` does not seed
     // `Ref(None)` over the positional Int attr.
@@ -13674,13 +13661,11 @@ pub(in crate::front::mir) fn raw_ptr_pointee_container_root(
 }
 
 /// Whether `ty` is a raw pointer onto a byte-sized integer literal —
-/// `*mut u8` / `*const u8` / the `i8` spellings.  This is the
-/// type-erased "opaque memory address" pointer: `llmemory.Address`
-/// upstream, the parameter type every heterogeneous-heap-block hook in
-/// `pyre_object::gc_hook` declares.  A pointee-typed raw pointer
-/// (`*mut PyFrame`, `*mut *mut PyObject`) and a wider primitive array
-/// head (`*mut i64`) are all excluded — only the byte pointee carries
-/// the "no pointee type at all" contract.
+/// `*mut u8` / `*const u8` / the `i8` spellings.  This is
+/// `llmemory.Address` / `rffi.CCHARP`: `history.py` `getkind` of a raw
+/// `Ptr` is `'int'`. A pointee-typed raw pointer (`*mut PyFrame`,
+/// `*mut *mut PyObject`) and a wider primitive array head (`*mut i64`)
+/// are excluded.
 /// `*const u8` / `*mut u8` only. `i8` is a distinct pointee: a byte
 /// string's `chars` pointer is unsigned (`rstr.py` `STR`).
 pub(in crate::front::mir) fn tyref_is_raw_u8_ptr(ty: &TyRef, llbc: &Llbc) -> bool {

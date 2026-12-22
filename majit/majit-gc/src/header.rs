@@ -550,23 +550,26 @@ pub fn alloc_with_gc_header_immortal<T>(value: T, type_id: u32) -> *mut T {
 ///
 /// `rstr.STR` is a `GcStruct` (`rstr.py`); a prebuilt `rpy_string` carries a
 /// header stamped by `init_gc_object_immortal` (`gc/base.py` /
-/// `incminimark.py`). The returned pointer is the address after the header, so
-/// `{hash, len, chars}` readers stay unchanged. A payload holds no GC pointer,
-/// so it is a true leaf (`GCFLAG_NO_HEAP_PTRS | GCFLAG_TRACK_YOUNG_PTRS`).
-/// Returns null on payload-size overflow, invalid layout, or OS allocation
-/// failure (`incminimark.py` `external_malloc` raises MemoryError).
+/// `incminimark.py`). `malloc_varsize` returns a GC `Ptr` (`history.py`
+/// `getkind` `'ref'`), so the identity is [`GCREF`]. The payload address is
+/// after the header; callers cast to `*mut u8` for `{hash, len, chars}`
+/// writes (`llmemory.cast_ptr_to_adr` / `rffi.CCHARP`). A payload holds no
+/// GC pointer, so it is a true leaf (`GCFLAG_NO_HEAP_PTRS |
+/// GCFLAG_TRACK_YOUNG_PTRS`). Returns null on payload-size overflow, invalid
+/// layout, or OS allocation failure (`incminimark.py` `external_malloc`
+/// raises MemoryError).
 ///
 /// `malloc_varsize` + `init_gc_object_immortal`. Opaque to the tracer so the
 /// dispatcher does not look inside.
 #[majit_macros::dont_look_inside]
-pub fn alloc_varsize_with_gc_header_immortal(payload_size: usize, type_id: u32) -> *mut u8 {
-    alloc_varsize_with_gc_header_immortal_zeroed_flag(payload_size, type_id, false)
+pub fn alloc_varsize_with_gc_header_immortal(payload_size: usize, type_id: u32) -> GCREF {
+    alloc_varsize_with_gc_header_immortal_zeroed_flag(payload_size, type_id, false) as GCREF
 }
 
 /// [`alloc_varsize_with_gc_header_immortal`] with the payload bytes cleared.
 #[majit_macros::dont_look_inside]
-pub fn alloc_varsize_with_gc_header_immortal_zeroed(payload_size: usize, type_id: u32) -> *mut u8 {
-    alloc_varsize_with_gc_header_immortal_zeroed_flag(payload_size, type_id, true)
+pub fn alloc_varsize_with_gc_header_immortal_zeroed(payload_size: usize, type_id: u32) -> GCREF {
+    alloc_varsize_with_gc_header_immortal_zeroed_flag(payload_size, type_id, true) as GCREF
 }
 
 #[majit_macros::dont_look_inside]
@@ -607,17 +610,18 @@ fn alloc_varsize_with_gc_header_immortal_zeroed_flag(
 /// not a prebuilt. Host fallback (no collector / unpublished tid) still
 /// stamps `init_gc_object_immortal` so a write barrier skips the leaf, but
 /// the block is a `std::alloc` payload [`dealloc_varsize_with_gc_header`]
-/// frees. Returns null on overflow, invalid layout, or OS allocation
-/// failure (`external_malloc` MemoryError).
+/// frees. `malloc_varsize` returns a GC `Ptr` (`history.py` `getkind`
+/// `'ref'`), so the identity is [`GCREF`]. Returns null on overflow,
+/// invalid layout, or OS allocation failure (`external_malloc` MemoryError).
 #[majit_macros::dont_look_inside]
-pub fn alloc_varsize_with_gc_header(payload_size: usize, type_id: u32) -> *mut u8 {
-    alloc_varsize_reclaimable_zeroed_flag(payload_size, type_id, false)
+pub fn alloc_varsize_with_gc_header(payload_size: usize, type_id: u32) -> GCREF {
+    alloc_varsize_reclaimable_zeroed_flag(payload_size, type_id, false) as GCREF
 }
 
 /// [`alloc_varsize_with_gc_header`] with the payload bytes cleared.
 #[majit_macros::dont_look_inside]
-pub fn alloc_varsize_with_gc_header_zeroed(payload_size: usize, type_id: u32) -> *mut u8 {
-    alloc_varsize_reclaimable_zeroed_flag(payload_size, type_id, true)
+pub fn alloc_varsize_with_gc_header_zeroed(payload_size: usize, type_id: u32) -> GCREF {
+    alloc_varsize_reclaimable_zeroed_flag(payload_size, type_id, true) as GCREF
 }
 
 fn alloc_varsize_reclaimable_zeroed_flag(
@@ -843,7 +847,7 @@ mod tests {
             assert!((*hdr).has_flag(GcFlags::GCFLAG_TRACK_YOUNG_PTRS));
             assert_eq!(*(p as *const u64), 0x1111_2222_3333_4444);
             assert!(is_immortal_header_payload(p as usize));
-            dealloc_varsize_with_gc_header(p.cast(), 16);
+            dealloc_varsize_with_gc_header(p, 16);
             assert!(
                 is_immortal_header_payload(p as usize),
                 "dealloc must not drop an arena payload"
@@ -862,14 +866,14 @@ mod tests {
             let p = alloc_varsize_with_gc_header_immortal(PAYLOAD, tid);
             assert!(!p.is_null(), "varsize immortal {i}");
             unsafe {
-                *p = i as u8;
+                *(p as *mut u8) = i as u8;
                 assert_eq!((*header_of(p as usize)).type_id(), tid);
             }
             assert!(
                 is_immortal_header_payload(p as usize),
                 "varsize {i} must stay in the arena"
             );
-            ptrs.push((p, tid));
+            ptrs.push((p as *mut u8, tid));
         }
         for i in 0..8 {
             let tid = 0xC100 + i as u32;
@@ -929,14 +933,14 @@ mod tests {
             "mallocstr-style fallback must not land in the never-freed arena"
         );
         unsafe {
-            dealloc_varsize_with_gc_header(p.cast(), 16);
+            dealloc_varsize_with_gc_header(p, 16);
         }
         let q = alloc_varsize_with_gc_header_zeroed(16, 0x52);
         assert!(!q.is_null());
         assert!(!is_immortal_header_payload(q as usize));
         unsafe {
             assert_eq!(*(q as *const u64), 0);
-            dealloc_varsize_with_gc_header(q.cast(), 16);
+            dealloc_varsize_with_gc_header(q, 16);
         }
     }
 
@@ -952,12 +956,12 @@ mod tests {
             return;
         }
         unsafe {
-            *p = 0xAB;
+            *(p as *mut u8) = 0xAB;
             assert_eq!((*header_of(p as usize)).type_id(), 0xD1);
         }
         assert!(is_immortal_header_payload(p as usize));
         unsafe {
-            dealloc_varsize_with_gc_header(p.cast(), payload);
+            dealloc_varsize_with_gc_header(p, payload);
             assert!(
                 is_immortal_header_payload(p as usize),
                 "dealloc must not drop an arena payload"

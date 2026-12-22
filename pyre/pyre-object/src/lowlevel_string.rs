@@ -141,17 +141,23 @@ pub fn mallocstr(length: usize) -> i64 {
 }
 
 /// `rstr.py _new_copy_contents_fun.copy_raw_to_string`: copy `length` bytes
-/// from the raw buffer `ptrsrc` into the low-level string `dst` starting at
-/// char `dststart`. `@jit.dont_look_inside`: the JIT sees a residual call,
-/// never the raw copy.
+/// from the raw buffer `ptrsrc` (`rffi.CCHARP`) into the low-level string
+/// `dst` (`llmemory.GCREF`) starting at char `dststart`. Interior addressing
+/// is `llmemory.cast_ptr_to_adr`. `@jit.dont_look_inside`: the JIT sees a
+/// residual call, never the raw copy.
 ///
 /// # Safety
 /// `ptrsrc` names `length` readable bytes, and `dst` is a live low-level
 /// string block with at least `dststart + length` chars.
 #[majit_macros::dont_look_inside]
-pub unsafe fn copy_raw_to_string(ptrsrc: *const u8, dst: *mut u8, dststart: usize, length: usize) {
+pub unsafe fn copy_raw_to_string(
+    ptrsrc: *const u8,
+    dst: crate::gc_hook::GCREF,
+    dststart: usize,
+    length: usize,
+) {
     // from here, no GC operations can happen
-    let adst = unsafe { dst.add(LOWLEVEL_STRING_CHARS_OFFSET + dststart) };
+    let adst = unsafe { (dst as *mut u8).add(LOWLEVEL_STRING_CHARS_OFFSET + dststart) };
     unsafe { std::ptr::copy_nonoverlapping(ptrsrc, adst, length) };
     majit_rlib::objectmodel::keepalive_until_here(dst);
 }
@@ -191,24 +197,22 @@ fn alloc_lowlevel_string(
     } else {
         std::ptr::null_mut()
     };
-    let ptr = if !gc_ptr.is_null() {
+    let gc_ptr = if !gc_ptr.is_null() {
         // Nursery GC allocation is not specified to clear the payload.
         // `malloc_zero_filled` is false, so only the zero-fill callers pay it.
-        // The payload is a byte block; GCREFOpaque has size 0, so the
-        // write is through `*mut u8`.
-        let ptr = gc_ptr as *mut u8;
+        // Identity stays `llmemory.GCREF` (`history.py` `getkind`); the
+        // payload window is `rffi.CCHARP` / `llmemory.Address`.
         if zero_fill {
-            unsafe { std::ptr::write_bytes(ptr, 0, total_size) };
+            unsafe { std::ptr::write_bytes(gc_ptr as *mut u8, 0, total_size) };
         }
-        ptr
+        gc_ptr
     } else if crate::gc_hook::gc_alloc_failed_pending() {
         return 0;
     } else {
         // Host fallback of `rstr.mallocstr` (`malloc(STR, length)`): reclaimable
         // `malloc_varsize`, not a prebuilt. The leaf still stamps
         // `init_gc_object_immortal` so a write barrier skips it; dealloc
-        // frees the `std::alloc` block. The pointer is the address after
-        // the header.
+        // frees the `std::alloc` block. Identity is `llmemory.GCREF`.
         let ptr = if zero_fill {
             majit_gc::header::alloc_varsize_with_gc_header_zeroed(total_size, tid)
         } else {
@@ -219,6 +223,7 @@ fn alloc_lowlevel_string(
         }
         ptr
     };
+    let ptr = gc_ptr as *mut u8;
     unsafe {
         if !zero_fill {
             // `rstr.mallocstr` stores `r.hash = 0` when the allocator did not
@@ -230,7 +235,7 @@ fn alloc_lowlevel_string(
         }
         (ptr.add(LOWLEVEL_STRING_LEN_OFFSET) as *mut usize).write(length);
     }
-    ptr as i64
+    gc_ptr as i64
 }
 
 /// `LLHelpers.ll_strlen` — the `len` word of an rstr `STR` / `UNICODE`.

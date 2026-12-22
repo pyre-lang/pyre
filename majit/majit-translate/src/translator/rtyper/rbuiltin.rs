@@ -2699,16 +2699,16 @@ fn rtype_alloc_varsize_gc_header_immortal_zeroed(
 
 /// Residual `direct_call` for the varsize header allocators
 /// (`malloc_varsize` + `init_gc_object_immortal`). Two positional
-/// arguments (`payload_size`, `type_id`); result is the `*mut u8`
-/// payload pointer. Allocation failure returns null rather than
-/// raising, so `exception_cannot_occur`.
+/// arguments (`payload_size`, `type_id`); result is `llmemory.GCREF`
+/// (`history.py` `getkind` `'ref'`). Allocation failure returns null
+/// rather than raising, so `exception_cannot_occur`.
 fn rtype_alloc_varsize_gc_header(
     hop: &HighLevelOp,
     _kwds_i: &HashMap<String, usize>,
     external_name: &str,
 ) -> RTypeResult {
     use crate::translator::rtyper::lltypesystem::lltype::{
-        self, FuncType, functionptr_with_external_name,
+        self, FuncType, GCREF, functionptr_with_external_name,
     };
     use crate::translator::rtyper::rtyper::GenopResult;
 
@@ -2720,16 +2720,11 @@ fn rtype_alloc_varsize_gc_header(
     }
     let r_size = arg_repr(hop, 0)?;
     let r_tid = arg_repr(hop, 1)?;
-    let r_result = hop
-        .r_result
-        .borrow()
-        .clone()
-        .ok_or_else(|| TyperError::message(format!("{external_name}: r_result missing")))?;
-    let result_lltype = r_result.lowleveltype().clone();
+    let result_lltype = GCREF.clone();
     let funcptr = functionptr_with_external_name(
         FuncType {
             args: vec![r_size.lowleveltype().clone(), r_tid.lowleveltype().clone()],
-            result: result_lltype,
+            result: result_lltype.clone(),
         },
         external_name,
         Some(external_name.to_string()),
@@ -2745,7 +2740,7 @@ fn rtype_alloc_varsize_gc_header(
         ConvertedTo::Repr(r_tid.as_ref()),
     ])?);
 
-    Ok(hop.genop("direct_call", vlist, GenopResult::Repr(r_result)))
+    Ok(hop.genop("direct_call", vlist, GenopResult::LLType(result_lltype)))
 }
 
 /// `@typer_for(majit_gc.header.dealloc_varsize_with_gc_header)` — void

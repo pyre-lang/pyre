@@ -68,15 +68,16 @@ const _: () = {
 #[cfg(test)]
 pub(crate) fn alloc_immortal_str(bytes: &[u8]) -> majit_ir::GcRef {
     let payload = STR_CHARS_OFFSET + bytes.len() + 1;
-    let ptr = majit_gc::header::alloc_varsize_with_gc_header(payload, 0);
-    assert!(!ptr.is_null());
+    let gc = majit_gc::header::alloc_varsize_with_gc_header(payload, 0);
+    assert!(!gc.is_null());
+    let ptr = gc as *mut u8;
     unsafe {
         (ptr as *mut isize).write(0);
         ptr.add(STR_LEN_OFFSET).cast::<usize>().write(bytes.len());
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.add(STR_CHARS_OFFSET), bytes.len());
         ptr.add(STR_CHARS_OFFSET + bytes.len()).write(0);
     }
-    majit_ir::GcRef(ptr as usize)
+    majit_ir::GcRef(gc as usize)
 }
 
 /// Release a block from [`alloc_immortal_str`].

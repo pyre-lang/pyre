@@ -214,7 +214,7 @@ fn scalar_pointer_params_match_int_callers() {
     let barrier_tys = input_types(&barrier);
     assert!(
         matches!(barrier_tys.first(), Some(ValueType::Ref(_))),
-        "*mut u8 erased GC pointer stays ref, got {barrier_tys:?}"
+        "GCREF (`*mut GCREFOpaque`) stays ref, got {barrier_tys:?}"
     );
 
     let caller = lower_function(

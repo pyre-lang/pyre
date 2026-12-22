@@ -1701,13 +1701,6 @@ impl<'a> Lowering<'a> {
                 words.array,
             )
         };
-        let owner_declared_gc = container_declared_gc(
-            &inner.ty,
-            self.llbc,
-            self.gc_struct_ids,
-            self.immutable_fields,
-            &self.raw_alloc_flavor_structs,
-        );
         // Stored tag is unsigned (`u8`/`u16`/`u32`/`u64`);
         // `rffi.cast(lltype.Signed, ...)` / `rarithmetic.intmask` retypes
         // it to the signed Int every other site uses (`tyref_to_value_type`).
@@ -1728,7 +1721,6 @@ impl<'a> Lowering<'a> {
                 field_ty,
                 container_is_enum,
                 owner_is_closure_env,
-                owner_declared_gc,
                 self.llbc,
                 self.tombstoned_leaves,
                 self.gc_struct_ids,
@@ -1957,7 +1949,6 @@ impl<'a> Lowering<'a> {
                 field_ty,
                 container_is_enum,
                 owner_is_closure_env,
-                owner_declared_gc,
                 self.llbc,
                 self.tombstoned_leaves,
                 self.gc_struct_ids,
@@ -5269,9 +5260,11 @@ impl<'a> Lowering<'a> {
         &mut self,
         arg: &Variable,
     ) -> (OpKind, Variable) {
+        let gcref = crate::translator::rtyper::lltypesystem::lltype::GCREF.clone();
         let res = self
             .graph
             .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+        res.set_concretetype(Some(gcref));
         (crate::model::cast_instance_call("GCREF", arg.clone()), res)
     }
 
@@ -5309,9 +5302,14 @@ impl<'a> Lowering<'a> {
         src_kind: Option<&ValueType>,
         src_root: Option<&str>,
     ) -> bool {
-        if src_ty.is_some() {
+        if let Some(ty) = src_ty
+            && !tyref_is_gcref_spelling(ty, self.llbc)
+        {
             return self.ptr_pointee_is_gc(src_ty);
         }
+        // Place type is GCREF (`as GCREF` dest / a GCREF formal). The
+        // intern may still be a classed GC word an alias kept;
+        // `ptr_pointee_is_gc` of GCREFOpaque is not that intern.
         if matches!(producer_kind, Some(OpKind::ConstRefNull)) {
             return true;
         }
@@ -5992,6 +5990,24 @@ impl<'a> Lowering<'a> {
                             &arg,
                         );
                     if self.dest_ty_is_rstr_str(dest_ty)
+                        && let Some((op, res)) = self.ptr_cast_marker(
+                            src_kind.as_ref(),
+                            src_root.as_deref(),
+                            dest_ty,
+                            &arg,
+                            src_is_pointer,
+                            operand_tyref(&operand),
+                        )
+                    {
+                        return Ok((Some(op), res));
+                    }
+                    // Dest-GCREF (`llmemory.GCREF`): a pointer source is
+                    // `rffi.cast` / [`Self::recast_raw_ptr_to_gcref`]. Twin of
+                    // dest-Str so a raw byte pointer (`rffi.CCHARP`) is not
+                    // stolen into 1-arg `cast_int_to_ptr`. A genuine integer
+                    // (`i64 as GCREF`) has `src_is_pointer` false and the
+                    // marker returns None; `cast_int_to_ptr` runs below.
+                    if tyref_is_gcref_spelling(dest_ty, self.llbc)
                         && let Some((op, res)) = self.ptr_cast_marker(
                             src_kind.as_ref(),
                             src_root.as_deref(),
@@ -9325,18 +9341,10 @@ impl<'a> Lowering<'a> {
     pub(in crate::front::mir) fn operand_value_kind(&self, op: &Operand) -> Option<ValueType> {
         match op {
             Operand::Copy(place) | Operand::Move(place) => {
-                if let PlaceKind::Projection(inner, ProjectionElem::Tagged(v)) = &place.kind
+                if let PlaceKind::Projection(_, ProjectionElem::Tagged(v)) = &place.kind
                     && v.as_object().and_then(|m| m.get("Field")).is_some()
                 {
-                    let owner_gc = container_declared_gc(
-                        &inner.ty,
-                        self.llbc,
-                        self.gc_struct_ids,
-                        self.immutable_fields,
-                        &self.raw_alloc_flavor_structs,
-                    );
-                    if let Some(raw) =
-                        raw_field_address_value_type(&place.ty, &place.ty, owner_gc, self.llbc)
+                    if let Some(raw) = raw_field_address_value_type(&place.ty, &place.ty, self.llbc)
                     {
                         return Some(raw);
                     }
@@ -9818,9 +9826,14 @@ impl<'a> Lowering<'a> {
             .get(dest_local)
             .and_then(|slot| slot.as_ref().and_then(|value| value.one().ok()));
         if let Some(var) = dest_var {
+            // An items-base accessor keeps `llmemory.cast_ptr_to_adr`
+            // (Address). Stamping CCHARP would recast the collapsed header.
+            if graph_is_items_block_base_accessor(&self.graph.name) {
+                return;
+            }
             if self.var_is_int_kind(&var) {
                 stamp_as_ccharp(&var);
-            } else if !graph_is_items_block_base_accessor(&self.graph.name) {
+            } else {
                 let ccharp = self.emit_gc_ref_as_ccharp(mir_bb, var);
                 self.local_var[dest_local] = Some(LocalValue::One(ccharp));
             }
@@ -9833,24 +9846,19 @@ impl<'a> Lowering<'a> {
     /// Three shapes share this decision, so both `Cast` lowering arms route
     /// through here:
     ///
-    /// * **erase** — `p as *mut u8` drops the pointee class.  Aliasing
+    /// * **erase** — `p as *mut u8` is the int-kinded address. Aliasing
     ///   would keep `SomeInstance(PyFrame)` on a value whose declared type
-    ///   is a bare byte pointer, so a callee taking `*mut u8` from
-    ///   heterogeneous heap blocks (`gc_hook::try_gc_owns_object`,
-    ///   `try_gc_write_barrier`) unions `PyFrame ∪ ItemsBlock` at its slot
-    ///   0 and blocks with "cannot unify instances with no common base
-    ///   class".  `llmemory.cast_ptr_to_adr` is the upstream erasure: a
-    ///   GC ownership / write-barrier hook operates on a type-erased
-    ///   `Address`, never on `Ptr(instance)`.  `__cast_address_intrinsic` is
-    ///   that erasure — its annotator drops the classdef, which is the
-    ///   annotation a pointee-less raw pointer already carries here, so
-    ///   the erased callers and the callers that pass an untyped `*mut u8`
-    ///   straight through agree on one annotation.
+    ///   is a bare byte pointer. `llmemory.cast_ptr_to_adr` is the
+    ///   upstream erasure (`Address`, `history.py` `getkind` `'int'`);
+    ///   `rffi.cast` onto `CCHARP` is the same bank (`rffi.py` `CCHARP`).
+    ///   [`Self::emit_gc_ref_as_ccharp`] is that `rffi.cast`; UnaryOp
+    ///   `cast_ptr_to_int` is the Address word. A GCREF dest of a raw
+    ///   byte pointer stays [`Self::recast_raw_ptr_to_gcref`].
     /// * **narrow** — `obj as *const RegisteredStruct`; see
     ///   `__cast_instance_intrinsic` below.
     /// * **dest-Str** — `shadow_stack_get(slot) as *mut Utf8Str` (or the
     ///   `{hash, len}` overlay), a GCREF / `PyObjectRef` recast, or
-    ///   immortal `alloc_varsize_with_gc_header_immortal` `*mut u8` as
+    ///   immortal `alloc_varsize_with_gc_header_immortal` `GCREF` as
     ///   STR (`rstr.py` `mallocstr`). Dest layout is rstr `STR`
     ///   (`is_rstr_str_layout_declaration`) even when dest_kind is
     ///   `Ref(Utf8Str)` (registered GC ptr) or src is an int-banked
@@ -9895,6 +9903,20 @@ impl<'a> Lowering<'a> {
         self.dest_rstr_str_layout_root(dest_ty).is_some()
             || tyref_is_string_value(dest_ty, self.llbc)
             || tyref_raw_ptr_pointee_is_string_value(dest_ty, self.llbc)
+    }
+
+    /// Source word is `llmemory.GCREF` by declared type
+    /// ([`tyref_is_gcref_spelling`]) or intern (`lltype.py` `GCREF`).
+    pub(in crate::front::mir) fn src_word_is_gcref(
+        &self,
+        src_ty: Option<&TyRef>,
+        arg: &Variable,
+    ) -> bool {
+        src_ty.is_some_and(|ty| tyref_is_gcref_spelling(ty, self.llbc))
+            || arg
+                .concretetype()
+                .as_ref()
+                .is_some_and(|ct| ct == &*crate::translator::rtyper::lltypesystem::lltype::GCREF)
     }
 
     /// Dest class root when dest is an rstr `STR` layout
@@ -10003,7 +10025,7 @@ impl<'a> Lowering<'a> {
         }
         if let Some(root) = tyref_class_root_with(dest_ty, self.llbc, self.tombstoned_leaves)
             && is_rstr_str_layout_declaration(&root)
-            && matches!(src_kind, Some(ValueType::Ref(_)))
+            && (matches!(src_kind, Some(ValueType::Ref(_))) || self.src_word_is_gcref(src_ty, arg))
         {
             if !src_is_pointer {
                 return None;
@@ -10029,14 +10051,14 @@ impl<'a> Lowering<'a> {
         // [`Self::cast_src_is_pointer`]; dest-Str aliases an rstr dest
         // and only a GCREF dest recasts here. `as PyObjectRef` of a `Str`
         // aliases so `is_(s, None)` keeps `SomeString.can_be_none`
-        // (`binaryop.py` `is__default`). `cast_instance_call("GCREF")`
-        // is `Ref(Some("GCREF"))`, the same dest as
-        // [`Self::recast_instance_to_gcref`].
-        if matches!(src_kind, Some(ValueType::Str)) && tyref_is_gcref_spelling(dest_ty, self.llbc) {
-            let res = self
-                .graph
-                .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
-            return Some((crate::model::cast_instance_call("GCREF", arg.clone()), res));
+        // (`binaryop.py` `is__default`). [`Self::recast_instance_to_gcref`]
+        // stamps `llmemory.GCREF` (`annlowlevel.py`
+        // `cast_instance_to_gcref`).
+        if (matches!(src_kind, Some(ValueType::Str))
+            || src_ty.is_some_and(|ty| self.dest_ty_is_rstr_str(ty)))
+            && tyref_is_gcref_spelling(dest_ty, self.llbc)
+        {
+            return Some(self.recast_instance_to_gcref(arg));
         }
         // dest-GCREF (`*mut GCREFOpaque` / `llmemory.GCREF`). Split on
         // the source pointee's gckind (`ptr_pointee_is_gc`):
@@ -10064,6 +10086,28 @@ impl<'a> Lowering<'a> {
                 | OpKind::LoadStatic { ty: result_ty, .. } => Some(result_ty),
                 _ => None,
             });
+            // A classed GC intern is never already GCREF
+            // (`rgc.cast_instance_to_gcref`). Place type may already be
+            // GCREF after an alias; intern `SomeInstance` / `SomeString`
+            // still recasts (`pairtype(Repr, GCRefRepr).convert_from_to`).
+            let intern_classed = match producer_ty {
+                Some(ValueType::Ref(Some(root))) => {
+                    !crate::annotator::bookkeeper::is_gcref_type_spelling(root)
+                }
+                Some(ValueType::Str) => true,
+                _ => {
+                    matches!(src_kind, Some(ValueType::Str))
+                        || src_ty.is_some_and(|ty| self.dest_ty_is_rstr_str(ty))
+                        || matches!(
+                            src_kind,
+                            Some(ValueType::Ref(Some(root)))
+                                if !crate::annotator::bookkeeper::is_gcref_type_spelling(root)
+                        )
+                }
+            };
+            if intern_classed {
+                return Some(self.recast_instance_to_gcref(arg));
+            }
             let src_already_gcref = match producer_ty {
                 Some(ValueType::Ref(Some(root))) => {
                     crate::annotator::bookkeeper::is_gcref_type_spelling(root)
@@ -10081,7 +10125,7 @@ impl<'a> Lowering<'a> {
             if src_already_gcref {
                 return None;
             }
-            if src_is_pointer || matches!(src_kind, Some(ValueType::Ref(_))) {
+            if src_is_pointer || matches!(src_kind, Some(ValueType::Ref(_) | ValueType::Str)) {
                 if self.src_gcref_cast_is_gc_pointee(
                     src_ty,
                     producer.map(|op| &op.kind),
@@ -10101,30 +10145,16 @@ impl<'a> Lowering<'a> {
         if !matches!(dest_kind, ValueType::Ref(_)) {
             return None;
         }
-        let (segments, result_ty) =
-            if src_root.is_some() && tyref_is_raw_byte_ptr(dest_ty, self.llbc) {
-                (
-                    vec![crate::runtime_names::shims::CAST_ADDRESS.to_string()],
-                    ValueType::Ref(None),
-                )
-            } else {
-                let kind = self.instance_narrow_for_type(dest_ty, arg, src_root)?;
-                let res = self
-                    .graph
-                    .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
-                return Some((kind, res));
-            };
+        // Classed-GC → raw byte pointer is not this arm: dest_kind of a
+        // byte pointer is Int (`history.py` `getkind` of a raw `Ptr`).
+        // `*mut u8` uses [`Self::emit_gc_ref_as_ccharp`] (`rffi.cast` onto
+        // `CCHARP`); remaining classed-GC → byte ptr is UnaryOp
+        // `cast_ptr_to_int` (`llmemory.cast_ptr_to_adr` / Address).
+        let kind = self.instance_narrow_for_type(dest_ty, arg, src_root)?;
         let res = self
             .graph
             .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
-        Some((
-            OpKind::Call {
-                target: CallTarget::function_path(segments),
-                args: crate::model::call_args(vec![arg.clone()]),
-                result_ty,
-            },
-            res,
-        ))
+        Some((kind, res))
     }
 
     /// `*mut A as *mut B` when both owners are declared Raw. Both words are
@@ -12902,7 +12932,6 @@ impl<'a> Lowering<'a> {
                 &field_ty,
                 container_is_enum,
                 owner_is_closure_env,
-                owner_declared_gc,
                 self.llbc,
                 self.tombstoned_leaves,
                 self.gc_struct_ids,
@@ -13331,13 +13360,8 @@ impl<'a> Lowering<'a> {
                 let overlaid = crate::virtualizable_decl::overlay_virtualizable_llfield_value_type(
                     &owner_root,
                     &field_name,
-                    raw_field_address_value_type(
-                        &field_dest_ty,
-                        &field_dest_ty,
-                        owner_declared_gc,
-                        self.llbc,
-                    )
-                    .unwrap_or_else(|| self.value_type_of(&field_dest_ty)),
+                    raw_field_address_value_type(&field_dest_ty, &field_dest_ty, self.llbc)
+                        .unwrap_or_else(|| self.value_type_of(&field_dest_ty)),
                 );
                 let ty = if store_rstr_attr {
                     ValueType::Str
@@ -16811,19 +16835,8 @@ impl<'a> Lowering<'a> {
                     // `resolve_aggregate_adt`).
                     declared_value_type: declared_ty.map(|ty| {
                         let field_dest_ty = tyref_subst_bound_typevar(ty, dest_ty, self.llbc);
-                        raw_field_address_value_type(
-                            &field_dest_ty,
-                            &field_dest_ty,
-                            container_declared_gc(
-                                dest_ty,
-                                self.llbc,
-                                self.gc_struct_ids,
-                                self.immutable_fields,
-                                &self.raw_alloc_flavor_structs,
-                            ),
-                            self.llbc,
-                        )
-                        .unwrap_or_else(|| self.value_type_of(&field_dest_ty))
+                        raw_field_address_value_type(&field_dest_ty, &field_dest_ty, self.llbc)
+                            .unwrap_or_else(|| self.value_type_of(&field_dest_ty))
                     }),
                 }
             })
