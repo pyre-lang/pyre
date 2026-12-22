@@ -65,14 +65,8 @@ pub unsafe fn function_fixedview(w_seq: PyObjectRef) -> *mut FixedObjectArray {
         if n == 0 {
             return empty_defs_w();
         }
-        let roots = pyre_object::gc_roots::push_roots();
-        let seq_slot = roots.pin_roots(&[w_seq]);
-        let mut items = Vec::with_capacity(n);
-        for i in 0..n {
-            items.push(
-                pyre_object::w_tuple_getitem(roots.get(seq_slot), i as i64).unwrap_or(PY_NULL),
-            );
-        }
+        // `Cls_ii` / `Cls_ff` box each item; the copy roots the earlier boxes.
+        let items = pyre_object::w_tuple_items_copy_as_vec(w_seq);
         pyre_object::alloc_mro_block_young_gc(&items)
     }
 }

@@ -132,6 +132,34 @@ pub const IR_QUASIIMMUTABLE_ARRAY: ImmutableRanking = ImmutableRanking {
     is_immutable: false,
 };
 
+/// Whether `r` is the pair `raw_owner_boxed_slice_annotation` gives a
+/// `Box<[T]>` field of a raw owner: the nolength `Ptr(Array(T))` word and the
+/// Signed length, in `fat_ptr_layout::probe()` order.
+fn repr_is_raw_owner_boxed_slice(r: &dyn Repr) -> bool {
+    let Some(pair) =
+        (r as &dyn std::any::Any).downcast_ref::<crate::translator::rtyper::rtuple::TupleRepr>()
+    else {
+        return false;
+    };
+    let layout = crate::fat_ptr_layout::probe();
+    let word = |is_len| {
+        pair.items_r
+            .get(layout.word_index(is_len) as usize)
+            .map(|item| item.lowleveltype())
+    };
+    pair.items_r.len() == 2
+        && word(true) == Some(&LowLevelType::Signed)
+        && matches!(
+            word(false),
+            Some(LowLevelType::Ptr(ptr)) if matches!(
+                &ptr.TO,
+                PtrTarget::Array(array)
+                    if array._gckind == GcKind::Raw
+                        && array._hints.get("nolength") == Some(&ConstValue::Bool(true))
+            )
+        )
+}
+
 /// Harvest `ImmutableRank` → `IR_*` (`rclass.py _parse_field_list`).
 pub fn ranking_from_immutable_rank(rank: crate::model::ImmutableRank) -> ImmutableRanking {
     match rank {
@@ -3874,11 +3902,14 @@ impl InstanceRepr {
             // (`rlist.py AbstractFixedSizeListRepr(AbstractBaseListRepr)`);
             // `[*]` / `?[*]` therefore accepts a never-resized list
             // (`Ptr(GcArray)`), not only the resized `ListRepr` header.
+            // The never-resized list of a raw owner is the two-word pair
+            // `raw_owner_boxed_slice_annotation` lays out.
             if matches!(rank, IR_IMMUTABLE_ARRAY | IR_QUASIIMMUTABLE_ARRAY)
                 && !matches!(
                     r.repr_class_id(),
                     ReprClassId::ListRepr | ReprClassId::FixedSizeListRepr
                 )
+                && !repr_is_raw_owner_boxed_slice(r.as_ref())
             {
                 return Err(TyperError::message(format!(
                     "_immutable_fields_ = [{fullname:?}] in {:?}, but {name:?} is not a list \
@@ -10270,6 +10301,123 @@ pub(crate) mod tests {
             child_body._hints.get("virtualizable_accessor").is_none(),
             "test_rvirtualizable.py: subclass TYPE has no virtualizable_accessor"
         );
+    }
+
+    /// `[*]` names a list: a raw owner's `Box<[u8]>` pair is one, a plain
+    /// tuple of the same arity is not.
+    #[test]
+    fn immutable_array_field_accepts_raw_boxed_slice_pair_only() {
+        use crate::annotator::bookkeeper::raw_owner_boxed_slice_annotation;
+        use crate::annotator::model::SomeTuple;
+
+        let rtyper = fresh_rtyper();
+        let classdef = ClassDef::new_standalone("pkg.RawCode", None);
+        stamp_immutable_fields(&classdef, &["kinds[*]"]);
+        let pair = raw_owner_boxed_slice_annotation("Box<[u8]>").expect("raw pair");
+        attach_attr(&classdef, "kinds", pair, false);
+        let repr = getinstancerepr(&rtyper, Some(&classdef), Flavor::Raw).expect("repr");
+        setup_instance_repr_final(repr.as_ref());
+        assert_eq!(
+            object_struct(repr.as_ref())
+                ._immutable_field("inst_kinds")
+                .ranking(),
+            Some(IR_IMMUTABLE_ARRAY)
+        );
+
+        let classdef = ClassDef::new_standalone("pkg.TupleOwner", None);
+        stamp_immutable_fields(&classdef, &["kinds[*]"]);
+        let tuple = SomeValue::Tuple(SomeTuple::new(vec![s_int(), s_int()]));
+        attach_attr(&classdef, "kinds", tuple, false);
+        let repr = getinstancerepr(&rtyper, Some(&classdef), Flavor::Raw).expect("repr");
+        let err = Repr::setup(repr.as_ref())
+            .and_then(|()| Repr::setup_final(repr.as_ref()))
+            .expect_err("a tuple is not a list");
+        assert!(err.to_string().contains("is not a list"), "{err}");
+    }
+
+    /// Every `_immutable_fields_` list declared on an extracted class passes
+    /// `_parse_field_list`: a `[*]` names a list field, not a wrapper struct
+    /// around one.
+    #[test]
+    #[ignore = "loads target/llbc"]
+    fn real_llbc_immutable_fields_lists_parse() {
+        use crate::runtime_names::artifacts::{INTERPRETER_ULLBC, OBJECT_ULLBC};
+
+        let llbcs = [
+            crate::test_support::load_ullbc(OBJECT_ULLBC),
+            crate::test_support::load_ullbc(INTERPRETER_ULLBC),
+        ];
+        let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
+            &llbcs,
+            crate::HostStaticAddrs::default(),
+            &["pyframe"],
+            &["__metadata_only__"],
+        )
+        .expect("derive real interpreter metadata");
+        // The filtered builder leaves `immutable_fields` empty, and the
+        // spelling expansion resolves names through both struct registries.
+        let _registry = crate::test_support::register_struct_registries_serialized(
+            program.struct_ids.clone(),
+            program.struct_origins.clone(),
+        );
+        let mut declared = HashMap::new();
+        for llbc in llbcs {
+            for (name, entries) in crate::front::llbc_hints::harvest_immutable_fields_from_llbcs(
+                std::slice::from_ref(llbc),
+            ) {
+                declared.entry(name).or_insert(entries);
+            }
+        }
+        let immutable_fields =
+            crate::expand_immutable_fields_to_all_spellings(&declared, &program.struct_fields);
+        let mut owners: Vec<String> = program
+            .struct_fields
+            .fields
+            .keys()
+            .filter(|owner| {
+                immutable_fields.contains_key(*owner)
+                    || immutable_fields
+                        .contains_key(majit_ir::descr::strip_generic_args(owner).as_ref())
+            })
+            .cloned()
+            .collect();
+        owners.sort();
+        assert!(
+            owners
+                .iter()
+                .any(|owner| owner == "bytecode::CodeObject<ConstantData>"),
+            "{owners:?}"
+        );
+        for (qualified, fields) in &program.struct_field_attrs {
+            crate::annotator::classdesc::register_struct_fields(qualified, fields);
+        }
+
+        let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
+        let rtyper = Rc::new(RPythonTyper::new(&ann));
+        rtyper
+            .initialize_exceptiondata()
+            .expect("initialize_exceptiondata");
+        let bk = &ann.bookkeeper;
+        bk.set_struct_fields(Rc::new(program.struct_fields));
+        bk.set_raw_alloc_flavor_structs(program.raw_alloc_flavor_structs);
+        bk.set_immutable_fields_structs(immutable_fields);
+
+        let mut parsed = 0usize;
+        let mut errors = Vec::new();
+        for owner in owners {
+            let Ok(classdef) = bk.getuniqueclassdef_for_struct_root(&owner) else {
+                continue;
+            };
+            let flavor = getgcflavor(&classdef).expect("flavor");
+            let repr = getinstancerepr(&rtyper, Some(&classdef), flavor).expect("repr");
+            let result = Repr::setup(repr.as_ref()).and_then(|()| Repr::setup_final(repr.as_ref()));
+            match result {
+                Ok(()) => parsed += 1,
+                Err(err) => errors.push(format!("{owner}: {err}")),
+            }
+        }
+        assert!(errors.is_empty(), "{}", errors.join("\n"));
+        assert!(parsed > 0, "no declared class reached the parser");
     }
 
     fn stamp_immutable_fields(classdef: &Rc<RefCell<ClassDef>>, fields: &[&str]) {

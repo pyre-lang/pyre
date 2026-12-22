@@ -9121,6 +9121,29 @@ mod tests {
             !cast_list.listdef.same_as(&bk.getlistdef(None)),
             "CAST dest must not rebind FixedObjectArray onto getlistdef"
         );
+        // `object_items_list_ptr_null_cast` names the bare class root.
+        let null = call_builtin(
+            &bk,
+            crate::runtime_names::shims::CAST_INSTANCE,
+            &[
+                Some(SomeValue::Instance(SomeInstance::new(
+                    None,
+                    true,
+                    Default::default(),
+                ))),
+                Some(
+                    bk.immutablevalue(&ConstValue::byte_str(
+                        "pyre_object::object_array::FixedObjectArray",
+                    ))
+                    .expect("bare FixedObjectArray root constant"),
+                ),
+            ],
+            &no_kwds(),
+        )
+        .expect("NULL dest of *mut FixedObjectArray");
+        let merged = crate::annotator::model::union(&null, &intern)
+            .expect("NULL FixedObjectArray unions with the live list");
+        assert!(matches!(merged, SomeValue::List(_)), "got {merged:?}");
     }
 
     fn some_list_of_object(bk: &Rc<Bookkeeper>) -> SomeValue {

@@ -2304,9 +2304,14 @@ pub fn alloc_prebuilt_empty_gcarray() -> *mut FixedObjectArray {
 /// zero-length [`FixedObjectArray`], shared by every empty object-array
 /// jitcode constant. `ListRepr.convert_const` / `prepare_const(0)` malloc
 /// immortal; this is that singleton.
+static PREBUILT_EMPTY_OBJECT_ARRAY: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
+/// The prebuilt empty object array.  The body reads the static, which the
+/// translator resolves to the registered prebuilt address, so a traced call
+/// is that constant.
 pub fn prebuilt_empty_object_array() -> *mut FixedObjectArray {
-    static CELL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *CELL.get_or_init(|| alloc_prebuilt_empty_gcarray() as usize) as *mut FixedObjectArray
+    *PREBUILT_EMPTY_OBJECT_ARRAY.get_or_init(|| alloc_prebuilt_empty_gcarray() as usize)
+        as *mut FixedObjectArray
 }
 
 // ─── GcTypedArray: typed array helper for resume / blackhole ─────────

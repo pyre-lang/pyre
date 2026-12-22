@@ -463,7 +463,8 @@ impl<'a> Lowering<'a> {
                 .push_niche_null(bb_id, Some(&("GCREF".to_string(), recast_ty)));
             return Some((bb_id, res));
         }
-        // `null_mut()` dest `*mut ItemsBlock` is the object-item GcArray
+        // `null_mut()` dest `*mut ItemsBlock` / `*mut FixedObjectArray` is
+        // the object-item GcArray
         // (`rlist.py` `FixedSizeListRepr` / `ll_fixed_items`). Residual
         // `ptr_null_constant` of that root is a classdef-less Instance
         // (`getuniqueclassdef_for_struct_root` refuses ItemsBlock). Recast
@@ -603,7 +604,8 @@ impl<'a> Lowering<'a> {
     }
 
     /// Dest-list restore of `null_mut()` / `null()` whose dest is a raw
-    /// pointer to the object-items GcArray (`ItemsBlock`). Residual
+    /// pointer to the object-items GcArray (`ItemsBlock`, or the
+    /// never-resized `FixedObjectArray`). Residual
     /// `core::ptr::null_mut` annotates classdef-less `SomeInstance`
     /// (`ptr_null_constant`); the live items arm is `SomeList` after
     /// `project_cast_root` of that block. Their return merge is
@@ -627,8 +629,9 @@ impl<'a> Lowering<'a> {
             return None;
         }
         let root = tyref_class_root_with(dest_ty, self.llbc, self.tombstoned_leaves)?;
-        majit_ir::descr::is_object_gcarray_items_block(&root)
-            .then_some((root.clone(), ValueType::Ref(Some(root))))
+        (majit_ir::descr::is_object_gcarray_items_block(&root)
+            || type_spelling_is_fixed_object_array(&root))
+        .then_some((root.clone(), ValueType::Ref(Some(root))))
     }
 
     /// `core::ptr::null_mut` / `null` whose dest is a declared two-field

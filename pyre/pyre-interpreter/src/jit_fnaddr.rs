@@ -9664,6 +9664,10 @@ pub fn jit_static_ref_addrs() -> Vec<(&'static str, i64)> {
             "object_array::PREBUILT_EMPTY_FLOAT_ITEMS_BLOCK",
             pyre_object::object_array::ll_prebuilt_empty_float_items_block() as usize as i64,
         ),
+        (
+            "object_array::PREBUILT_EMPTY_OBJECT_ARRAY",
+            pyre_object::object_array::prebuilt_empty_object_array() as usize as i64,
+        ),
         // Process-wide StdObjSpace prebuilt (`baseobjspace.py` space).
         (
             "baseobjspace::OBJECT_SPACE",
@@ -12706,6 +12710,10 @@ mod tests {
         assert_eq!(
             bindings["nestedscope::dummy_family::DUMMY_FAMILY"],
             pyre_object::nestedscope::dummy_family_payload_addr()
+        );
+        assert_eq!(
+            bindings["object_array::PREBUILT_EMPTY_OBJECT_ARRAY"],
+            pyre_object::object_array::prebuilt_empty_object_array() as i64
         );
         assert_eq!(
             bindings["objspace::std::classdict::CLASS_DICT_STRATEGY_REF"],

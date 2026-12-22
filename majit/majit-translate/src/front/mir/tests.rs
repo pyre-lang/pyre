@@ -45275,6 +45275,16 @@ fn null_mut_of_typed_items_block_is_gcarray_nullptr() {
 /// stays `cast_int_to_ptr` above.
 #[test]
 fn null_mut_of_items_block_recasts_list_root() {
+    assert_null_mut_recasts_object_gcarray("ItemsBlock", ["capacity", "items"]);
+}
+
+/// The never-resized `FixedObjectArray` is the same object-item GcArray.
+#[test]
+fn null_mut_of_fixed_object_array_recasts_list_root() {
+    assert_null_mut_recasts_object_gcarray("FixedObjectArray", ["len", "_items"]);
+}
+
+fn assert_null_mut_recasts_object_gcarray(leaf: &str, fields: [&str; 2]) {
     use crate::model::{CallTarget, OpKind, ValueType};
     let usize_ty = interior_usize();
     let pyobj = interior_struct(
@@ -45288,8 +45298,8 @@ fn null_mut_of_items_block_recasts_list_root() {
     let items = interior_array_zero(interior_raw_mut(interior_adt(1)));
     let block = interior_struct(
         0,
-        &["object_array", "ItemsBlock"],
-        &[("capacity", usize_ty), ("items", items)],
+        &["object_array", leaf],
+        &[(fields[0], usize_ty), (fields[1], items)],
         8,
         &[0, 8],
         false,
@@ -45348,9 +45358,10 @@ fn null_mut_of_items_block_recasts_list_root() {
             panic!("dest-list null_mut must recast onto the ItemsBlock pointee; ops={ops:?}")
         });
     let root = crate::model::cast_instance_root(&recast.kind).expect("recast names a root");
-    assert!(
-        majit_ir::descr::is_object_gcarray_items_block(root),
-        "recast root must be object ItemsBlock, got {root}"
+    assert_eq!(
+        root.rsplit("::").next(),
+        Some(leaf),
+        "recast root must be the object GcArray pointee"
     );
     match &recast.kind {
         OpKind::Call { result_ty, .. } => {
