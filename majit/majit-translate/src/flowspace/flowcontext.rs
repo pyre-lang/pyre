@@ -1939,6 +1939,7 @@ impl FlowContext {
                 exception_class_value(match exception {
                     BuiltinException::ValueError => "ValueError",
                     BuiltinException::UnicodeDecodeError => "UnicodeDecodeError",
+                    BuiltinException::UnicodeEncodeError => "UnicodeEncodeError",
                     BuiltinException::ZeroDivisionError => "ZeroDivisionError",
                     BuiltinException::OverflowError => "OverflowError",
                     BuiltinException::MemoryError => "MemoryError",

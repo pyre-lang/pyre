@@ -2563,6 +2563,163 @@ pub(crate) fn build_ll_chr2str_helper_graph(
     ))
 }
 
+/// What a [`build_ll_convert_chars_helper_graph`] instance does besides
+/// copying characters.
+pub(crate) struct ConvertChars {
+    /// `if ord(c) > limit: raise UnicodeEncodeError(...)`.
+    pub limit: Option<i64>,
+    /// `if not s: return self.ll.ll_constant('None')`.
+    pub null_is_none: bool,
+    /// `@jit.elidable`.
+    pub elidable: bool,
+}
+
+/// Synthesise the `STR` <-> `UNICODE` copies of `lltypesystem/rstr.py`
+/// `StringRepr` / `UnicodeRepr`, which share one body:
+///
+/// ```python
+/// def ll_decode_latin1(self, value):          # limit=None
+/// @jit.elidable
+/// def ll_str(self, s):                        # limit=127, null_is_none
+/// @jit.elidable
+/// def ll_encode_latin1(self, s):              # limit=255
+///     if not s:                               # null_is_none
+///         return self.ll.ll_constant('None')
+///     length = len(s.chars)
+///     result = mallocstr(length)
+///     for i in range(length):
+///         c = s.chars[i]
+///         if ord(c) > limit:
+///             raise UnicodeEncodeError("character not in ... range")
+///         result.chars[i] = cast_primitive(Char, c)
+///     return result
+/// ```
+pub(crate) fn build_ll_convert_chars_helper_graph(
+    name: &str,
+    src_ptr: LowLevelType,
+    dst_ptr: LowLevelType,
+    spec: ConvertChars,
+) -> Result<PyGraph, TyperError> {
+    use crate::rlib::rstring::{
+        StringKind, blk, branch, emit_bin, emit_getitem, emit_len, emit_ord, emit_un, goto, hl,
+        signed_const, v,
+    };
+    use crate::rlib::runicode::{
+        emit_cmp, emit_int, finish_named_graph, hls, new_graph, with_args,
+    };
+    use crate::translator::rtyper::rmodel::{gc_flavor_const, lowlevel_type_const};
+
+    let src_kind = StringKind::from_ptr(src_ptr.clone())?;
+    let dst_kind = StringKind::from_ptr(dst_ptr.clone())?;
+    let signed = |name: &str| v(name, LowLevelType::Signed);
+    let s = v("s", src_ptr);
+    let (length, i, code) = (signed("length"), signed("i"), signed("code"));
+    let result = v("result", dst_ptr.clone());
+    let (graph, start) = new_graph(name, vec![s.clone()], dst_ptr.clone());
+    let returnblock = graph.returnblock.clone();
+
+    let body = if spec.null_is_none {
+        let body = blk(vec![s.clone()]);
+        let none = const_str_cache_llstr(b"None").map_err(TyperError::message)?;
+        let none = constant_with_lltype(ConstValue::LLPtr(Box::new(none)), dst_ptr.clone());
+        let nonnull = emit_un(&start, "ptr_nonzero", hl(&s), "nonnull", LowLevelType::Bool);
+        branch(
+            &start,
+            nonnull,
+            vec![hl(&s)],
+            body.clone(),
+            vec![none],
+            returnblock.clone(),
+        );
+        body
+    } else {
+        start
+    };
+
+    // length = len(s.chars); result = mallocstr(length)
+    let carry = [s.clone(), length.clone(), result.clone(), i.clone()];
+    let loop_ = blk(carry.to_vec());
+    let n = emit_len(&src_kind, &body, &s);
+    body.borrow_mut().operations.push(SpaceOperation::new(
+        "malloc_varsize",
+        vec![
+            lowlevel_type_const(struct_lltype_from_strptr(&dst_ptr)?),
+            gc_flavor_const()?,
+            hl(&n),
+        ],
+        hl(&result),
+    ));
+    close_with_mallocstr_hash_clear(
+        &body,
+        &result,
+        loop_.clone(),
+        vec![hl(&s), hl(&n), hl(&result), signed_const(0)],
+    );
+
+    // for i in range(length): c = s.chars[i]
+    let item = blk(carry.to_vec());
+    let store = blk([&carry[..], &[code.clone()]].concat());
+    let more = emit_bin(
+        &loop_,
+        "int_lt",
+        hl(&i),
+        hl(&length),
+        "more",
+        LowLevelType::Bool,
+    );
+    branch(
+        &loop_,
+        more,
+        hls(&carry),
+        item.clone(),
+        vec![hl(&result)],
+        returnblock,
+    );
+    let c = emit_getitem(&src_kind, &item, &s, hl(&i));
+    let c = emit_ord(&src_kind, &item, c);
+    let args = with_args(&carry, &[&c]);
+    match spec.limit {
+        Some(limit) => {
+            let too_large = emit_cmp(&item, "int_gt", &c, limit);
+            branch(
+                &item,
+                too_large,
+                exception_args("UnicodeEncodeError")?,
+                graph.exceptblock.clone(),
+                args,
+                store.clone(),
+            );
+        }
+        None => goto(&item, args, store.clone()),
+    }
+
+    // result.chars[i] = cast_primitive(ITEM, c)
+    let c = emit_un(
+        &store,
+        dst_kind.cast_int_to_elem,
+        hl(&code),
+        "c",
+        dst_kind.elem_lltype.clone(),
+    );
+    let chars = v("chars", dst_kind.chars_array_ptr_lltype.clone());
+    store.borrow_mut().operations.extend([
+        SpaceOperation::new(
+            "getsubstruct",
+            vec![hl(&result), void_field_const("chars")],
+            hl(&chars),
+        ),
+        SpaceOperation::new(
+            "setarrayitem",
+            vec![hl(&chars), hl(&i), hl(&c)],
+            hl(&v("v", LowLevelType::Void)),
+        ),
+    ]);
+    let next = emit_int(&store, "int_add", hl(&i), 1);
+    goto(&store, with_args(&carry[..3], &[&next]), loop_);
+
+    Ok(finish_named_graph(graph, name, &["s"], spec.elidable))
+}
+
 /// Synthesise `LLHelpers.ll_str2unicode` (`lltypesystem/rstr.py`):
 ///
 /// ```python

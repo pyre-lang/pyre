@@ -38,21 +38,30 @@ use std::sync::OnceLock;
 
 use crate::annotator::model::{SomeObjectTrait, SomeValue};
 use crate::flowspace::model::{
-    Block, BlockRefExt, ConstValue, Constant, FunctionGraph, GraphFunc, Hlvalue, Link,
-    SpaceOperation,
+    Block, BlockRef, BlockRefExt, ConstValue, Constant, FunctionGraph, GraphFunc, Hlvalue, Link,
+    SpaceOperation, Variable,
 };
 use crate::flowspace::pygraph::PyGraph;
+use crate::rlib::rstring::{
+    StringKind, blk, bool_const, branch, emit_bin, emit_direct_call, emit_getitem, emit_len,
+    emit_ord, emit_un, goto, hl, ret, signed_const, v,
+};
+use crate::rlib::runicode::{
+    self, emit_cmp, emit_int, finish_named_graph, hls, new_graph, with_args,
+};
 use crate::translator::rtyper::error::TyperError;
+use crate::translator::rtyper::lltypesystem::llmemory::sizeof_wchar_t;
 use crate::translator::rtyper::lltypesystem::lltype::{LowLevelType, PtrTarget};
+use crate::translator::rtyper::lltypesystem::rbuilder::{UNICODEBUILDERPTR, UnicodeBuilderRepr};
 use crate::translator::rtyper::lltypesystem::rbytearray::{
     BYTEARRAYPTR, build_ll_str2bytearray_helper_graph,
 };
 use crate::translator::rtyper::lltypesystem::rstr::{
-    ConstUnicodeCacheKey, STRPTR, UNICODEPTR, build_ll_chr2str_helper_graph,
-    build_ll_count_char_helper_graph, build_ll_endswith_char_helper_graph,
-    build_ll_endswith_helper_graph, build_ll_find_char_helper_graph, build_ll_find_helper_graph_on,
-    build_ll_int_helper_graph, build_ll_join_chars_helper_graph_for,
-    build_ll_join_chars_isvirtual_helper_graph,
+    ConstUnicodeCacheKey, ConvertChars, STRPTR, UNICODEPTR, build_ll_chr2str_helper_graph,
+    build_ll_convert_chars_helper_graph, build_ll_count_char_helper_graph,
+    build_ll_endswith_char_helper_graph, build_ll_endswith_helper_graph,
+    build_ll_find_char_helper_graph, build_ll_find_helper_graph_on, build_ll_int_helper_graph,
+    build_ll_join_chars_helper_graph_for, build_ll_join_chars_isvirtual_helper_graph,
     build_ll_join_chars_look_inside_iff_helper_graph_for,
     build_ll_join_chars_trampoline_helper_graph_for, build_ll_join_helper_graph,
     build_ll_join_strs_helper_graph_for, build_ll_join_strs_look_inside_iff_helper_graph_for,
@@ -67,8 +76,8 @@ use crate::translator::rtyper::lltypesystem::rstr::{
     build_ll_stringslice_helper_graph, build_ll_stritem_checked_helper_graph,
     build_ll_stritem_helper_graph, build_ll_stritem_nonneg_checked_helper_graph,
     build_ll_stritem_nonneg_helper_graph, build_ll_strlen_helper_graph,
-    build_ll_unichr2str_helper_graph, const_str_cache_llstr, const_unicode_cache_llunicode,
-    null_str_ptr, null_unicode_ptr, temp_ptr_lltype,
+    build_ll_unichr2str_helper_graph, close_assert_ptr_not_none, const_str_cache_llstr,
+    const_unicode_cache_llunicode, null_str_ptr, null_unicode_ptr, temp_ptr_lltype,
 };
 use crate::translator::rtyper::rlist::{
     ListLengthItems, build_ll_alloc_and_set_isconstant_helper_graph,
@@ -78,13 +87,548 @@ use crate::translator::rtyper::rlist::{
 use crate::translator::rtyper::rmodel::{RTypeResult, Repr, ReprState, hop_arg_const_string};
 use crate::translator::rtyper::rtyper::{
     ConvertedTo, GenopResult, HighLevelOp, LowLevelFunction, LowLevelOpList, RPythonTyper,
-    constant_with_lltype, functionptr_const, helper_pygraph_from_graph, variable_with_lltype,
+    constant_with_lltype, exception_args, functionptr_const, helper_pygraph_from_graph,
+    variable_with_lltype,
 };
 
-pub fn str_decode_utf8(s: &[u8]) -> Result<String, TyperError> {
-    std::str::from_utf8(s)
-        .map(str::to_string)
-        .map_err(|e| TyperError::message(format!("UnicodeDecodeError('utf8'): {e}")))
+/// RPython `str_decode_utf8(s)` (`rstr.py`).
+///
+/// `UnicodeDecodeError('utf8', s, pos, pos + 1, 'whatever')` is the
+/// prebuilt instance of the class: the rtyper drops the arguments of a
+/// builtin exception.
+fn build_str_decode_utf8_helper_graph(
+    rtyper: &RPythonTyper,
+    name: &str,
+) -> Result<PyGraph, TyperError> {
+    let kind = StringKind::from_ptr(STRPTR.clone())?;
+    let funcptr = |helper: LowLevelFunction| -> Result<Hlvalue, TyperError> {
+        functionptr_const(rtyper, &helper).map(Hlvalue::Constant)
+    };
+    let ll_new = funcptr(UnicodeBuilderRepr::ll_new(rtyper)?)?;
+    let ll_build = funcptr(UnicodeBuilderRepr::ll_build(rtyper)?)?;
+    let ll_append_char = funcptr(UnicodeBuilderRepr::ll_append_char(rtyper)?)?;
+    let invalid_cont_byte = runicode::funcptr_invalid_cont_byte(rtyper)?;
+    let invalid_byte_2_of_3 = runicode::funcptr_invalid_byte_2_of_3(rtyper)?;
+    let invalid_byte_2_of_4 = runicode::funcptr_invalid_byte_2_of_4(rtyper)?;
+
+    let signed = |name: &str| v(name, LowLevelType::Signed);
+    let s = v("s", STRPTR.clone());
+    let size = signed("size");
+    let result = v("result", UNICODEBUILDERPTR.clone());
+    let pos = signed("pos");
+    let ordch: [Variable; 4] = std::array::from_fn(|i| signed(&format!("ordch{}", i + 1)));
+    // `s, size, result, pos`, then the bytes read so far.
+    let c = vec![s.clone(), size.clone(), result.clone(), pos.clone()];
+    let c_ord = |n: usize| [&c[..], &ordch[..n]].concat();
+
+    let (graph, start) = new_graph(name, vec![s.clone()], UNICODEPTR.clone());
+    let returnblock = graph.returnblock.clone();
+    let exceptblock = graph.exceptblock.clone();
+    let decode_error = exception_args("UnicodeDecodeError")?;
+
+    // result.append(unichr(code))
+    let append = |block: &BlockRef, code: Hlvalue| {
+        let ch = emit_un(
+            block,
+            "cast_int_to_unichar",
+            code,
+            "ch",
+            LowLevelType::UniChar,
+        );
+        emit_direct_call(
+            block,
+            ll_append_char.clone(),
+            vec![hl(&result), hl(&ch)],
+            "v",
+            LowLevelType::Void,
+        );
+    };
+    // ord(s[pos + delta])
+    let read = |block: &BlockRef, delta: i64| {
+        let index = if delta == 0 {
+            pos.clone()
+        } else {
+            emit_int(block, "int_add", hl(&pos), delta)
+        };
+        let ch = emit_getitem(&kind, block, &s, hl(&index));
+        emit_ord(&kind, block, ch)
+    };
+    // if <callee>(*args): raise UnicodeDecodeError(...)
+    let reject = |block: &BlockRef, callee: &Hlvalue, args: Vec<Hlvalue>, live: &[Variable]| {
+        let next = blk(live.to_vec());
+        let invalid = emit_direct_call(block, callee.clone(), args, "invalid", LowLevelType::Bool);
+        branch(
+            block,
+            invalid,
+            decode_error.clone(),
+            exceptblock.clone(),
+            hls(live),
+            next.clone(),
+        );
+        next
+    };
+    // Sum of `(byte & mask) << shift`.
+    let combine = |block: &BlockRef, parts: &[(&Variable, i64, i64)]| {
+        let mut total: Option<Variable> = None;
+        for &(byte, mask, shift) in parts {
+            let mut bits = emit_int(block, "int_and", hl(byte), mask);
+            if shift != 0 {
+                bits = emit_int(block, "int_lshift", hl(&bits), shift);
+            }
+            total = Some(match total {
+                None => bits,
+                Some(total) => emit_bin(
+                    block,
+                    "int_add",
+                    hl(&total),
+                    hl(&bits),
+                    "code",
+                    LowLevelType::Signed,
+                ),
+            });
+        }
+        total.expect("at least one byte")
+    };
+
+    // size = len(s); if size == 0: return u''
+    let new = blk(vec![s.clone(), size.clone()]);
+    let loop_ = blk(c.clone());
+    let n = emit_len(&kind, &start, &s);
+    let is_empty = emit_cmp(&start, "int_eq", &n, 0);
+    let empty = const_unicode_cache_llunicode(&ConstUnicodeCacheKey::from_unicode(""))
+        .map_err(TyperError::message)?;
+    branch(
+        &start,
+        is_empty,
+        vec![constant_with_lltype(
+            ConstValue::LLPtr(Box::new(empty)),
+            UNICODEPTR.clone(),
+        )],
+        returnblock.clone(),
+        vec![hl(&s), hl(&n)],
+        new.clone(),
+    );
+    // result = UnicodeBuilder(size); pos = 0
+    let builder = emit_direct_call(
+        &new,
+        ll_new,
+        vec![hl(&size)],
+        "result",
+        UNICODEBUILDERPTR.clone(),
+    );
+    goto(
+        &new,
+        vec![hl(&s), hl(&size), hl(&builder), signed_const(0)],
+        loop_.clone(),
+    );
+    // pos += n; the head of the next iteration
+    let advance = |block: &BlockRef, n: i64| {
+        let next = emit_int(block, "int_add", hl(&pos), n);
+        goto(block, with_args(&c[..3], &[&next]), loop_.clone());
+    };
+
+    // while pos < size:
+    let body = blk(c.clone());
+    let done = blk(vec![result.clone()]);
+    let more = emit_bin(
+        &loop_,
+        "int_lt",
+        hl(&pos),
+        hl(&size),
+        "more",
+        LowLevelType::Bool,
+    );
+    branch(
+        &loop_,
+        more,
+        hls(&c),
+        body.clone(),
+        vec![hl(&result)],
+        done.clone(),
+    );
+    // return result.build()
+    let built = emit_direct_call(
+        &done,
+        ll_build,
+        vec![hl(&result)],
+        "res",
+        UNICODEPTR.clone(),
+    );
+    ret(&done, hl(&built), returnblock);
+
+    // ordch1 = ord(s[pos]); if ordch1 < 0x80:
+    let ascii = blk(c_ord(1));
+    let multi = blk(c_ord(1));
+    let ordch1 = read(&body, 0);
+    let is_ascii = emit_cmp(&body, "int_lt", &ordch1, 0x80);
+    let args = with_args(&c, &[&ordch1]);
+    branch(
+        &body,
+        is_ascii,
+        args.clone(),
+        ascii.clone(),
+        args,
+        multi.clone(),
+    );
+    append(&ascii, hl(&ordch[0]));
+    advance(&ascii, 1);
+
+    // n = ord(runicode._utf8_code_length[ordch1 - 0x80])
+    // if pos + n > size: raise UnicodeDecodeError(...)
+    let n = signed("n");
+    let c_n = [&c_ord(1)[..], &[n.clone()]].concat();
+    let table = const_str_cache_llstr(&runicode::UTF8_CODE_LENGTH).map_err(TyperError::message)?;
+    let table_chars = v("table", kind.chars_array_ptr_lltype.clone());
+    multi.borrow_mut().operations.push(SpaceOperation::new(
+        "getsubstruct",
+        vec![
+            constant_with_lltype(ConstValue::LLPtr(Box::new(table)), STRPTR.clone()),
+            constant_with_lltype(ConstValue::byte_str("chars"), LowLevelType::Void),
+        ],
+        hl(&table_chars),
+    ));
+    let index = emit_int(&multi, "int_sub", hl(&ordch[0]), 0x80);
+    let length = emit_bin(
+        &multi,
+        "getarrayitem",
+        hl(&table_chars),
+        hl(&index),
+        "length",
+        LowLevelType::Char,
+    );
+    let length = emit_ord(&kind, &multi, length);
+    let end = emit_bin(
+        &multi,
+        "int_add",
+        hl(&pos),
+        hl(&length),
+        "end",
+        LowLevelType::Signed,
+    );
+    let truncated = emit_bin(
+        &multi,
+        "int_gt",
+        hl(&end),
+        hl(&size),
+        "truncated",
+        LowLevelType::Bool,
+    );
+    let mut dispatch = blk(c_n.clone());
+    branch(
+        &multi,
+        truncated,
+        decode_error.clone(),
+        exceptblock.clone(),
+        with_args(&c_ord(1), &[&length]),
+        dispatch.clone(),
+    );
+    // if n == 0: raise ... elif n == 1: assert 0 ... elif n == 2: ...
+    let mut arm = |value: i64, args: Vec<Hlvalue>, target: BlockRef| {
+        let is_value = emit_cmp(&dispatch, "int_eq", &n, value);
+        let next = blk(c_n.clone());
+        branch(&dispatch, is_value, args, target, hls(&c_n), next.clone());
+        dispatch = next;
+    };
+    let two = blk(c_ord(1));
+    let three = blk(c_ord(1));
+    let four = blk(c_ord(1));
+    arm(0, decode_error.clone(), exceptblock.clone());
+    arm(1, exception_args("AssertionError")?, exceptblock.clone());
+    arm(2, hls(&c_ord(1)), two.clone());
+    arm(3, hls(&c_ord(1)), three.clone());
+    arm(4, hls(&c_ord(1)), four.clone());
+    goto(&dispatch, hls(&c), loop_.clone());
+
+    // n == 2
+    let ordch2 = read(&two, 1);
+    let read_two = blk(c_ord(2));
+    goto(&two, with_args(&c_ord(1), &[&ordch2]), read_two.clone());
+    let two = reject(
+        &read_two,
+        &invalid_cont_byte,
+        vec![hl(&ordch[1])],
+        &c_ord(2),
+    );
+    let code = combine(&two, &[(&ordch[0], 0x1F, 6), (&ordch[1], 0x3F, 0)]);
+    append(&two, hl(&code));
+    advance(&two, 2);
+
+    // n == 3
+    let ordch2 = read(&three, 1);
+    let ordch3 = read(&three, 2);
+    let read_three = blk(c_ord(3));
+    goto(
+        &three,
+        with_args(&c_ord(1), &[&ordch2, &ordch3]),
+        read_three.clone(),
+    );
+    let three = reject(
+        &read_three,
+        &invalid_byte_2_of_3,
+        vec![hl(&ordch[0]), hl(&ordch[1]), bool_const(true)],
+        &c_ord(3),
+    );
+    let three = reject(&three, &invalid_cont_byte, vec![hl(&ordch[2])], &c_ord(3));
+    let code = combine(
+        &three,
+        &[
+            (&ordch[0], 0x0F, 12),
+            (&ordch[1], 0x3F, 6),
+            (&ordch[2], 0x3F, 0),
+        ],
+    );
+    append(&three, hl(&code));
+    advance(&three, 3);
+
+    // n == 4
+    let ordch2 = read(&four, 1);
+    let ordch3 = read(&four, 2);
+    let ordch4 = read(&four, 3);
+    let read_four = blk(c_ord(4));
+    goto(
+        &four,
+        with_args(&c_ord(1), &[&ordch2, &ordch3, &ordch4]),
+        read_four.clone(),
+    );
+    let four = reject(
+        &read_four,
+        &invalid_byte_2_of_4,
+        vec![hl(&ordch[0]), hl(&ordch[1])],
+        &c_ord(4),
+    );
+    let four = reject(&four, &invalid_cont_byte, vec![hl(&ordch[2])], &c_ord(4));
+    let four = reject(&four, &invalid_cont_byte, vec![hl(&ordch[3])], &c_ord(4));
+    let code = combine(
+        &four,
+        &[
+            (&ordch[0], 0x07, 18),
+            (&ordch[1], 0x3F, 12),
+            (&ordch[2], 0x3F, 6),
+            (&ordch[3], 0x3F, 0),
+        ],
+    );
+    // if rffi.sizeof(UniChar) == 4 or c <= 0xFFFF:
+    if sizeof_wchar_t() == 4 {
+        append(&four, hl(&code));
+        advance(&four, 4);
+    } else {
+        let codepoint = signed("c");
+        let live = [&c[..], &[codepoint.clone()]].concat();
+        let bmp = blk(live.clone());
+        let pair = blk(live);
+        let is_bmp = emit_cmp(&four, "int_le", &code, 0xFFFF);
+        let args = with_args(&c, &[&code]);
+        branch(&four, is_bmp, args.clone(), bmp.clone(), args, pair.clone());
+        append(&bmp, hl(&codepoint));
+        advance(&bmp, 4);
+        // The two surrogates of c - 0x10000.
+        let offset = emit_int(&pair, "int_sub", hl(&codepoint), 0x10000);
+        let high = emit_int(&pair, "int_rshift", hl(&offset), 10);
+        let high = emit_int(&pair, "int_add", hl(&high), 0xD800);
+        append(&pair, hl(&high));
+        let low = emit_int(&pair, "int_and", hl(&offset), 0x03FF);
+        let low = emit_int(&pair, "int_add", hl(&low), 0xDC00);
+        append(&pair, hl(&low));
+        advance(&pair, 4);
+    }
+
+    Ok(finish_named_graph(graph, name, &["s"], false))
+}
+
+/// `assert value is not None`, then the converted value of `convert`; the
+/// shape of `AbstractStringRepr.ll_decode_utf8` and
+/// `AbstractUnicodeRepr.ll_encode_utf8` (`rstr.py`), both `@jit.elidable`.
+fn build_ll_utf8_codec_helper_graph(
+    name: &str,
+    argname: &str,
+    arg: LowLevelType,
+    result: LowLevelType,
+    convert: impl FnOnce(&BlockRef, &Variable) -> Result<Variable, TyperError>,
+) -> Result<PyGraph, TyperError> {
+    let value = v(argname, arg);
+    let (graph, start) = new_graph(name, vec![value.clone()], result);
+    let body = blk(vec![value.clone()]);
+    close_assert_ptr_not_none(
+        &start,
+        &value,
+        vec![hl(&value)],
+        body.clone(),
+        graph.exceptblock.clone(),
+        exception_args("AssertionError")?,
+    );
+    let converted = convert(&body, &value)?;
+    ret(&body, hl(&converted), graph.returnblock.clone());
+    Ok(finish_named_graph(graph, name, &[argname], true))
+}
+
+/// RPython `AbstractStringRepr.ll_decode_utf8` (`rstr.py`).
+fn ll_decode_utf8_function(rtyper: &RPythonTyper) -> Result<LowLevelFunction, TyperError> {
+    rtyper.lowlevel_helper_function_with_builder(
+        "ll_decode_utf8".to_string(),
+        vec![STRPTR.clone()],
+        UNICODEPTR.clone(),
+        |rtyper, _args, _result| {
+            let str_decode_utf8 = rtyper.lowlevel_helper_function_with_builder(
+                "str_decode_utf8".to_string(),
+                vec![STRPTR.clone()],
+                UNICODEPTR.clone(),
+                |rtyper, _args, _result| {
+                    build_str_decode_utf8_helper_graph(rtyper, "str_decode_utf8")
+                },
+            )?;
+            let str_decode_utf8 = functionptr_const(rtyper, &str_decode_utf8)?;
+            build_ll_utf8_codec_helper_graph(
+                "ll_decode_utf8",
+                "llvalue",
+                STRPTR.clone(),
+                UNICODEPTR.clone(),
+                |block, value| {
+                    Ok(emit_direct_call(
+                        block,
+                        Hlvalue::Constant(str_decode_utf8),
+                        vec![hl(value)],
+                        "u",
+                        UNICODEPTR.clone(),
+                    ))
+                },
+            )
+        },
+    )
+}
+
+/// RPython `AbstractUnicodeRepr.ll_encode_utf8` (`rstr.py`).
+fn ll_encode_utf8_function(rtyper: &RPythonTyper) -> Result<LowLevelFunction, TyperError> {
+    rtyper.lowlevel_helper_function_with_builder(
+        "ll_encode_utf8".to_string(),
+        vec![UNICODEPTR.clone()],
+        STRPTR.clone(),
+        |rtyper, _args, _result| {
+            let encode = runicode::unicode_encode_utf_8_elidable(rtyper)?;
+            let encode = functionptr_const(rtyper, &encode)?;
+            let strict = const_str_cache_llstr(b"strict").map_err(TyperError::message)?;
+            let strict = constant_with_lltype(ConstValue::LLPtr(Box::new(strict)), STRPTR.clone());
+            let kind = StringKind::from_ptr(UNICODEPTR.clone())?;
+            build_ll_utf8_codec_helper_graph(
+                "ll_encode_utf8",
+                "ll_s",
+                UNICODEPTR.clone(),
+                STRPTR.clone(),
+                |block, s| {
+                    let size = emit_len(&kind, block, s);
+                    Ok(emit_direct_call(
+                        block,
+                        Hlvalue::Constant(encode),
+                        vec![hl(s), hl(&size), strict, bool_const(true)],
+                        "bytes",
+                        STRPTR.clone(),
+                    ))
+                },
+            )
+        },
+    )
+}
+
+/// `StringRepr.ll_decode_latin1`, `UnicodeRepr.ll_str` and
+/// `UnicodeRepr.ll_encode_latin1` (`lltypesystem/rstr.py`).
+fn ll_convert_chars_function(
+    rtyper: &RPythonTyper,
+    name: &'static str,
+    src: LowLevelType,
+    dst: LowLevelType,
+    spec: ConvertChars,
+) -> Result<LowLevelFunction, TyperError> {
+    rtyper.lowlevel_helper_function_with_builder(
+        name.to_string(),
+        vec![src.clone()],
+        dst.clone(),
+        move |_rtyper, _args, _result| build_ll_convert_chars_helper_graph(name, src, dst, spec),
+    )
+}
+
+/// `UnicodeRepr.ll_str` (`lltypesystem/rstr.py`), the ASCII encoder.
+fn ll_unicode_str_function(rtyper: &RPythonTyper) -> Result<LowLevelFunction, TyperError> {
+    ll_convert_chars_function(
+        rtyper,
+        "ll_str",
+        UNICODEPTR.clone(),
+        STRPTR.clone(),
+        ConvertChars {
+            limit: Some(127),
+            null_is_none: true,
+            elidable: true,
+        },
+    )
+}
+
+/// RPython `AbstractStringRepr.rtype_method_decode` (`rstr.py`).
+fn rtype_method_decode(self_repr: &dyn Repr, hop: &HighLevelOp) -> RTypeResult {
+    let encoding = constant_encoding(hop, "encoding must be a constant")?;
+    let v_self = hop.inputarg(ConvertedTo::Repr(self_repr), 0)?;
+    hop.exception_is_here()?;
+    let helper = match encoding.as_str() {
+        "ascii" => lowlevel_str2unicode_function(&hop.rtyper)?,
+        "latin-1" => ll_convert_chars_function(
+            &hop.rtyper,
+            "ll_decode_latin1",
+            STRPTR.clone(),
+            UNICODEPTR.clone(),
+            ConvertChars {
+                limit: None,
+                null_is_none: false,
+                elidable: false,
+            },
+        )?,
+        "utf-8" | "utf8" => ll_decode_utf8_function(&hop.rtyper)?,
+        _ => {
+            return Err(TyperError::message(format!(
+                "encoding {encoding} not implemented"
+            )));
+        }
+    };
+    hop.gendirectcall(&helper, vec![v_self])
+}
+
+/// RPython `AbstractUnicodeRepr.rtype_method_encode` (`rstr.py`), for a
+/// regular unicode string. [`UniCharRepr`] takes the
+/// `unichar.encode('ascii')` arm itself, where `self.ll_str` is its own.
+fn rtype_method_encode(self_repr: &dyn Repr, hop: &HighLevelOp) -> RTypeResult {
+    let encoding = constant_encoding(hop, "encoding must be constant")?;
+    let v_self = hop.inputarg(ConvertedTo::Repr(self_repr), 0)?;
+    hop.exception_is_here()?;
+    let helper = match encoding.as_str() {
+        "ascii" => ll_unicode_str_function(&hop.rtyper)?,
+        "latin-1" => ll_convert_chars_function(
+            &hop.rtyper,
+            "ll_encode_latin1",
+            UNICODEPTR.clone(),
+            STRPTR.clone(),
+            ConvertChars {
+                limit: Some(255),
+                null_is_none: false,
+                elidable: true,
+            },
+        )?,
+        "utf-8" | "utf8" => ll_encode_utf8_function(&hop.rtyper)?,
+        _ => {
+            return Err(TyperError::message(format!(
+                "encoding {encoding} not implemented"
+            )));
+        }
+    };
+    hop.gendirectcall(&helper, vec![v_self])
+}
+
+/// `hop.args_s[1].const`, or `TyperError(message)` when it is not constant.
+fn constant_encoding(hop: &HighLevelOp, message: &str) -> Result<String, TyperError> {
+    let is_constant = hop
+        .args_s
+        .borrow()
+        .get(1)
+        .is_some_and(SomeValue::is_constant);
+    if !is_constant {
+        return Err(TyperError::message(message));
+    }
+    hop_arg_const_string(hop, 1)
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -490,6 +1034,7 @@ impl Repr for StringRepr {
             ),
             // `AbstractStringRepr.rtype_method_join` (`rstr.py`).
             "join" => rtype_method_join(hop),
+            "decode" => rtype_method_decode(self, hop),
             _ => Err(TyperError::message(format!(
                 "missing StringRepr.rtype_method_{method_name}"
             ))),
@@ -683,6 +1228,14 @@ impl Repr for UnicodeRepr {
         rtype_abstract_string_unicode(self, hop)
     }
 
+    /// `Repr.rtype_str` (`rmodel.py`) with `UnicodeRepr.ll_str`
+    /// (`lltypesystem/rstr.py`).
+    fn rtype_str(&self, hop: &HighLevelOp) -> RTypeResult {
+        let vlist = hop.inputargs(vec![ConvertedTo::Repr(self)])?;
+        let helper = ll_unicode_str_function(&hop.rtyper)?;
+        hop.gendirectcall(&helper, vlist)
+    }
+
     /// `AbstractStringRepr.rtype_int`, inherited by UnicodeRepr with
     /// the unicode-specialised helper graph.
     fn rtype_int(&self, hop: &HighLevelOp) -> RTypeResult {
@@ -818,6 +1371,7 @@ impl Repr for UnicodeRepr {
             ),
             // `AbstractUnicodeRepr` inherits `AbstractStringRepr.rtype_method_join`.
             "join" => rtype_method_join(hop),
+            "encode" => rtype_method_encode(self, hop),
             _ => Err(TyperError::message(format!(
                 "missing UnicodeRepr.rtype_method_{method_name}"
             ))),
@@ -2157,6 +2711,18 @@ impl Repr for UniCharRepr {
                 "cast_unichar_to_int",
                 conditions,
             );
+        }
+
+        // `AbstractUnicodeRepr.rtype_method_encode`: only
+        // `unichar.encode('ascii')` keeps the UniChar and calls
+        // `AbstractUniCharRepr.ll_str`.
+        if method_name == "encode"
+            && constant_encoding(hop, "encoding must be constant")? == "ascii"
+        {
+            let v_self = hop.inputarg(ConvertedTo::LowLevelType(&LowLevelType::UniChar), 0)?;
+            hop.exception_is_here()?;
+            let helper = lowlevel_unichr2str_function(&hop.rtyper)?;
+            return hop.gendirectcall(&helper, vec![v_self]);
         }
 
         // `class UniCharRepr(AbstractUniCharRepr, UnicodeRepr)`
@@ -4325,14 +4891,680 @@ mod tests {
         assert!(branch_ops.contains(&"int_ge".to_string()));
     }
 
-    #[test]
-    fn str_decode_utf8_decodes_valid_utf8_and_rejects_invalid_bytes() {
-        assert_eq!(str_decode_utf8(b"abc").unwrap(), "abc");
-        assert_eq!(
-            str_decode_utf8(b"snowman: \xe2\x98\x83").unwrap(),
-            "snowman: \u{2603}"
+    fn codec_test_rtyper() -> (std::rc::Rc<RPythonAnnotator>, std::rc::Rc<RPythonTyper>) {
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let rtyper = std::rc::Rc::new(RPythonTyper::new(&ann));
+        rtyper
+            .initialize_exceptiondata()
+            .expect("initialize_exceptiondata in test setup");
+        (ann, rtyper)
+    }
+
+    /// Lower `s.<method>(encoding)` and return the helper it calls.
+    fn codec_helper(
+        rtyper: &std::rc::Rc<RPythonTyper>,
+        repr: Arc<dyn Repr>,
+        s_arg: SomeValue,
+        method: &str,
+        encoding: Option<&str>,
+    ) -> Result<LoweredCodec, TyperError> {
+        use crate::annotator::model::SomeString;
+        use crate::flowspace::model::Variable;
+        use crate::translator::rtyper::rtyper::LowLevelOpList;
+
+        let llops = std::rc::Rc::new(std::cell::RefCell::new(LowLevelOpList::new(
+            rtyper.clone(),
+            None,
+        )));
+        let result = if method == "encode" {
+            STRPTR.clone()
+        } else {
+            UNICODEPTR.clone()
+        };
+        let hop = build_string_unary_hop(
+            rtyper.clone(),
+            llops.clone(),
+            method,
+            repr.lowleveltype().clone(),
+            result,
+            repr.clone(),
+            s_arg,
         );
-        assert!(str_decode_utf8(&[0xf0, 0x28, 0x8c, 0x28]).is_err());
+        let mut s_enc = SomeString::new(false, true);
+        s_enc.inner.base.const_box = encoding.map(|text| Constant::new(ConstValue::byte_str(text)));
+        let v_enc = Variable::new();
+        v_enc.set_concretetype(Some(STRPTR.clone()));
+        hop.args_v.borrow_mut().push(Hlvalue::Variable(v_enc));
+        hop.args_s.borrow_mut().push(SomeValue::String(s_enc));
+        hop.args_r.borrow_mut().push(Some(string_repr()));
+
+        repr.rtype_method(method, &hop)?;
+        let ops = llops.borrow();
+        assert!(ops._called_exception_is_here_or_cannot_occur);
+        let call = ops.ops.last().expect("direct_call");
+        assert_eq!(call.opname, "direct_call");
+        let Hlvalue::Constant(c) = &call.args[0] else {
+            panic!("expected Constant funcptr");
+        };
+        let ConstValue::LLPtr(funcptr) = &c.value else {
+            panic!("expected LLPtr funcptr, got {:?}", c.value);
+        };
+        Ok(LoweredCodec {
+            graph: graph_of_funcptr(funcptr),
+            opnames: ops.ops.iter().map(|op| op.opname.clone()).collect(),
+        })
+    }
+
+    struct LoweredCodec {
+        graph: crate::flowspace::model::GraphRef,
+        opnames: Vec<String>,
+    }
+
+    fn graph_of_funcptr(
+        funcptr: &crate::translator::rtyper::lltypesystem::lltype::_ptr,
+    ) -> crate::flowspace::model::GraphRef {
+        use crate::translator::rtyper::lltypesystem::lltype::_ptr_obj;
+        let Ok(Some(_ptr_obj::Func(func))) = funcptr._obj0_value() else {
+            panic!("expected a function pointer");
+        };
+        func.graph_ref().expect("helper graph")
+    }
+
+    fn some_string() -> SomeValue {
+        SomeValue::String(crate::annotator::model::SomeString::new(false, false))
+    }
+
+    fn some_unicode() -> SomeValue {
+        SomeValue::UnicodeString(crate::annotator::model::SomeUnicodeString::new(
+            false, false,
+        ))
+    }
+
+    /// The standard exception class whose vtable is `etype`.
+    fn exception_name(
+        rtyper: &RPythonTyper,
+        etype: &crate::translator::rtyper::lltypesystem::lltype::_ptr,
+    ) -> String {
+        let ed = rtyper.exceptiondata().expect("exceptiondata");
+        crate::annotator::exception::standard_exception_classes()
+            .into_iter()
+            .find(|cls| {
+                let vtable = crate::translator::rtyper::rmodel::inputconst(
+                    ed.r_exception_type.as_ref(),
+                    &ConstValue::HostObject(cls.clone()),
+                )
+                .expect("exception vtable");
+                matches!(&vtable.value, ConstValue::LLPtr(p) if **p == *etype)
+            })
+            .expect("standard exception")
+            .qualname()
+            .to_string()
+    }
+
+    /// Run a codec helper in the LLInterpreter. The result is the UTF-8
+    /// text of a `Ptr(UNICODE)` or the bytes of a `Ptr(STR)`; `Err` is the
+    /// raised class.
+    fn run_codec(
+        rtyper: &std::rc::Rc<RPythonTyper>,
+        graph: &crate::flowspace::model::GraphRef,
+        arg: crate::translator::rtyper::lltypesystem::lltype::LowLevelValue,
+    ) -> Result<Vec<u8>, String> {
+        use crate::translator::rtyper::llinterp::{FrameError, LLInterpreter, LLValue};
+        use crate::translator::rtyper::lltypesystem::lltype::LowLevelValue;
+        use crate::translator::rtyper::lltypesystem::rstr::{
+            prebuilt_str_bytes_and_hash, prebuilt_unicode_bytes_and_hash,
+        };
+        use std::any::Any;
+        use std::rc::Rc;
+
+        let interp = Rc::new(LLInterpreter::new(rtyper.clone(), false, None));
+        match interp.eval_graph(
+            graph.clone() as Rc<dyn Any>,
+            vec![Rc::new(arg) as Rc<dyn Any>],
+            false,
+        ) {
+            Ok(value) => {
+                let Some(LowLevelValue::Ptr(ptr)) = value.downcast_ref::<LowLevelValue>() else {
+                    panic!("codec must return a string pointer");
+                };
+                Ok(prebuilt_str_bytes_and_hash(ptr)
+                    .or_else(|| prebuilt_unicode_bytes_and_hash(ptr))
+                    .expect("string container")
+                    .0)
+            }
+            Err(FrameError::LLException { etype, .. }) => {
+                let LLValue::Ptr(etype) = etype else {
+                    panic!("etype must be a vtable pointer, got {etype:?}");
+                };
+                Err(exception_name(rtyper, &etype))
+            }
+            Err(FrameError::Task(e)) => panic!("llinterp: {}", e.message),
+        }
+    }
+
+    /// `rtype_method_decode` (`rstr.py`): every encoding's helper agrees
+    /// with the codec it names, and raises `UnicodeDecodeError` otherwise.
+    #[test]
+    fn string_decode_helpers_decode_or_raise() {
+        use crate::translator::rtyper::lltypesystem::lltype::LowLevelValue;
+
+        let (_ann, rtyper) = codec_test_rtyper();
+        let decode = |encoding: &str, bytes: &[u8]| {
+            let lowered = codec_helper(
+                &rtyper,
+                string_repr(),
+                some_string(),
+                "decode",
+                Some(encoding),
+            )
+            .expect("rtype_method_decode");
+            assert_eq!(lowered.opnames, ["direct_call"]);
+            let arg = const_str_cache_llstr(bytes).expect("llstr");
+            run_codec(&rtyper, &lowered.graph, LowLevelValue::Ptr(Box::new(arg)))
+        };
+        let error = || Err("UnicodeDecodeError".to_string());
+
+        assert_eq!(decode("ascii", b"abc"), Ok(b"abc".to_vec()));
+        assert_eq!(decode("ascii", b"ab\x80"), error());
+        assert_eq!(decode("latin-1", b""), Ok(Vec::new()));
+        assert_eq!(
+            decode("latin-1", b"a\x80\xff"),
+            Ok("a\u{80}\u{ff}".as_bytes().to_vec())
+        );
+
+        let decode_utf8 = |encoding: &str, bytes: &[u8]| {
+            let lowered = codec_helper(
+                &rtyper,
+                string_repr(),
+                some_string(),
+                "decode",
+                Some(encoding),
+            )
+            .expect("rtype_method_decode");
+            let items = bytes.iter().copied().map(i64::from).collect();
+            run_utf8(&rtyper, &lowered.graph, items)
+        };
+        // Both ends of every UTF-8 length.
+        let boundaries = "a\u{7f}\u{80}\u{7ff}\u{800}\u{d7ff}\u{e000}\u{ffff}\u{10000}\u{10ffff}";
+        for text in ["", "abc", boundaries] {
+            for encoding in ["utf-8", "utf8"] {
+                assert_eq!(
+                    decode_utf8(encoding, text.as_bytes()),
+                    Ok(unichars(text)),
+                    "{text:?}"
+                );
+            }
+        }
+        let invalid: [&[u8]; 17] = [
+            b"\x80",
+            b"\xc1\x81",
+            b"\xf5\x80\x80\x80",
+            b"\xff",
+            // truncated
+            b"a\xc3",
+            b"\xe2\x98",
+            b"\xf0\x9f\x98",
+            // not a continuation byte
+            b"\xc3a",
+            b"\xe2a\x83",
+            b"\xe2\x98a",
+            b"\xf0a\x98\x80",
+            b"\xf0\x9fa\x80",
+            b"\xf0\x9f\x98a",
+            // overlong, or above 0x10ffff
+            b"\xe0\x9f\xbf",
+            b"\xf0\x8f\xbf\xbf",
+            b"\xf4\x90\x80\x80",
+            b"ok\xf4\xbf\xbf\xbf",
+        ];
+        for bytes in invalid {
+            assert_eq!(
+                decode_utf8("utf-8", bytes),
+                Err("UnicodeDecodeError".to_string()),
+                "{bytes:x?}"
+            );
+        }
+    }
+
+    /// `rtype_method_encode` (`rstr.py`), with `UnicodeEncodeError` for a
+    /// character outside the encoding's range.
+    #[test]
+    fn unicode_encode_helpers_encode_or_raise() {
+        use crate::annotator::model::SomeUnicodeCodePoint;
+        use crate::translator::rtyper::lltypesystem::lltype::LowLevelValue;
+
+        let (_ann, rtyper) = codec_test_rtyper();
+        let encode = |encoding: &str, text: &str| {
+            let lowered = codec_helper(
+                &rtyper,
+                unicode_repr(),
+                some_unicode(),
+                "encode",
+                Some(encoding),
+            )
+            .expect("rtype_method_encode");
+            assert_eq!(lowered.opnames, ["direct_call"]);
+            let arg = const_unicode_cache_llunicode(&ConstUnicodeCacheKey::from_unicode(text))
+                .expect("llunicode");
+            run_codec(&rtyper, &lowered.graph, LowLevelValue::Ptr(Box::new(arg)))
+        };
+        let error = || Err("UnicodeEncodeError".to_string());
+
+        assert_eq!(encode("ascii", "a\u{7f}"), Ok(b"a\x7f".to_vec()));
+        assert_eq!(encode("ascii", "a\u{80}"), error());
+        assert_eq!(encode("latin-1", "a\u{ff}"), Ok(b"a\xff".to_vec()));
+        assert_eq!(encode("latin-1", "a\u{100}"), error());
+        let boundaries = "a\u{7f}\u{80}\u{7ff}\u{800}\u{d7ff}\u{e000}\u{ffff}\u{10000}\u{10ffff}";
+        for text in ["", "abc", boundaries] {
+            for encoding in ["utf-8", "utf8"] {
+                let lowered = codec_helper(
+                    &rtyper,
+                    unicode_repr(),
+                    some_unicode(),
+                    "encode",
+                    Some(encoding),
+                )
+                .expect("rtype_method_encode");
+                let bytes: Vec<i64> = text.bytes().map(i64::from).collect();
+                assert_eq!(
+                    run_utf8(&rtyper, &lowered.graph, unichars(text)),
+                    Ok(bytes),
+                    "{text:?}"
+                );
+            }
+        }
+
+        // `unichar.encode('ascii')` keeps the UniChar; any other encoding
+        // converts it to a unicode string first.
+        let unichar = |encoding: &str| {
+            codec_helper(
+                &rtyper,
+                unichar_repr(),
+                SomeValue::UnicodeCodePoint(SomeUnicodeCodePoint::new(false)),
+                "encode",
+                Some(encoding),
+            )
+            .expect("UniCharRepr.rtype_method_encode")
+        };
+        let ascii = unichar("ascii");
+        assert_eq!(ascii.opnames, ["direct_call"]);
+        assert_eq!(
+            run_codec(&rtyper, &ascii.graph, LowLevelValue::UniChar('a')),
+            Ok(b"a".to_vec())
+        );
+        assert_eq!(
+            run_codec(&rtyper, &ascii.graph, LowLevelValue::UniChar('\u{80}')),
+            error()
+        );
+        assert_eq!(unichar("utf-8").opnames, ["direct_call", "direct_call"]);
+    }
+
+    /// `UnicodeRepr.ll_str` returns `'None'` for a null unicode.
+    #[test]
+    fn unicode_ll_str_of_null_is_none() {
+        use crate::translator::rtyper::lltypesystem::lltype::LowLevelValue;
+        let (_ann, rtyper) = codec_test_rtyper();
+        let helper = ll_unicode_str_function(&rtyper).expect("ll_str");
+        let graph = helper.graph.expect("graph").graph.clone();
+        assert_eq!(
+            run_codec(
+                &rtyper,
+                &graph,
+                LowLevelValue::Ptr(Box::new(null_unicode_ptr()))
+            ),
+            Ok(b"None".to_vec())
+        );
+    }
+
+    #[test]
+    fn codec_methods_reject_other_encodings() {
+        let (_ann, rtyper) = codec_test_rtyper();
+        let error = |repr: Arc<dyn Repr>, s_arg, method, encoding| {
+            codec_helper(&rtyper, repr, s_arg, method, encoding)
+                .map(|_| ())
+                .expect_err("must be rejected")
+                .to_string()
+        };
+        for (encoding, decode, encode) in [
+            (
+                None,
+                "encoding must be a constant",
+                "encoding must be constant",
+            ),
+            (
+                Some("utf-16"),
+                "encoding utf-16 not implemented",
+                "encoding utf-16 not implemented",
+            ),
+        ] {
+            let got = error(string_repr(), some_string(), "decode", encoding);
+            assert!(got.contains(decode), "{got}");
+            let got = error(unicode_repr(), some_unicode(), "encode", encoding);
+            assert!(got.contains(encode), "{got}");
+        }
+    }
+
+    /// A value of [`eval_code_points`].
+    #[derive(Clone, Debug)]
+    enum CodePoints {
+        Int(i64),
+        Chars(std::rc::Rc<Vec<i64>>),
+        Builder(std::rc::Rc<std::cell::RefCell<Vec<i64>>>),
+    }
+
+    /// Evaluate a codec graph over plain code points. The LLInterpreter
+    /// holds a `UniChar` in a `char`, which has no surrogates, and
+    /// `ll_shrink_array` is a stub outside the runtime, so the string builder
+    /// calls are answered here. Every other callee is evaluated. `Err` is the
+    /// raised class.
+    fn eval_code_points(
+        rtyper: &RPythonTyper,
+        graph: &crate::flowspace::model::GraphRef,
+        args: Vec<CodePoints>,
+    ) -> Result<CodePoints, String> {
+        use crate::translator::rtyper::lltypesystem::rstr::{
+            prebuilt_str_bytes_and_hash, prebuilt_unicode_bytes_and_hash,
+        };
+        use CodePoints::{Builder, Chars, Int};
+
+        let graph = graph.borrow();
+        let mut block = graph.startblock.clone();
+        let mut args = args;
+        loop {
+            if std::rc::Rc::ptr_eq(&block, &graph.returnblock) {
+                return Ok(args.remove(0));
+            }
+            let current = block.borrow();
+            let mut env: Vec<(Variable, CodePoints)> = current
+                .inputargs
+                .iter()
+                .cloned()
+                .zip(args)
+                .map(|(arg, value)| match arg {
+                    Hlvalue::Variable(var) => (var, value),
+                    Hlvalue::Constant(c) => panic!("constant inputarg {c:?}"),
+                })
+                .collect();
+            let read = |env: &[(Variable, CodePoints)], value: &Hlvalue| match value {
+                Hlvalue::Variable(var) => env
+                    .iter()
+                    .rev()
+                    .find(|(name, _)| name == var)
+                    .map(|(_, value)| value.clone())
+                    .expect("defined variable"),
+                Hlvalue::Constant(c) => match &c.value {
+                    ConstValue::Int(n) => Int(*n),
+                    ConstValue::Bool(b) => Int(i64::from(*b)),
+                    ConstValue::LLPtr(p) => {
+                        let items = if let Some((bytes, _)) = prebuilt_str_bytes_and_hash(p) {
+                            bytes.into_iter().map(i64::from).collect()
+                        } else {
+                            let (text, _) =
+                                prebuilt_unicode_bytes_and_hash(p).expect("string constant");
+                            unichars(std::str::from_utf8(&text).expect("UTF-8 text"))
+                        };
+                        Chars(std::rc::Rc::new(items))
+                    }
+                    ConstValue::None => Int(0),
+                    other => panic!("constant {other:?}"),
+                },
+            };
+            let int = |value: CodePoints| match value {
+                Int(n) => n,
+                other => panic!("expected Int, got {other:?}"),
+            };
+            for op in &current.operations {
+                let arg = |n: usize| read(&env, &op.args[n]);
+                let binary = |f: fn(i64, i64) -> i64| Int(f(int(arg(0)), int(arg(1))));
+                let result = match op.opname.as_str() {
+                    "getsubstruct"
+                    | "cast_int_to_char"
+                    | "cast_int_to_unichar"
+                    | "cast_char_to_int"
+                    | "cast_unichar_to_int" => arg(0),
+                    "getarraysize" => match arg(0) {
+                        Chars(chars) => Int(chars.len() as i64),
+                        other => panic!("getarraysize({other:?})"),
+                    },
+                    "getarrayitem" => match arg(0) {
+                        Chars(chars) => Int(chars[int(arg(1)) as usize]),
+                        other => panic!("getarrayitem({other:?})"),
+                    },
+                    "ptr_nonzero" => Int(1),
+                    "bool_not" => Int(1 - int(arg(0))),
+                    "int_add" => binary(|a, b| a + b),
+                    "int_sub" => binary(|a, b| a - b),
+                    "int_and" => binary(|a, b| a & b),
+                    "int_or" => binary(|a, b| a | b),
+                    "int_lshift" => binary(|a, b| a << b),
+                    "int_rshift" => binary(|a, b| a >> b),
+                    "int_eq" => binary(|a, b| i64::from(a == b)),
+                    "int_ne" => binary(|a, b| i64::from(a != b)),
+                    "int_lt" => binary(|a, b| i64::from(a < b)),
+                    "int_le" => binary(|a, b| i64::from(a <= b)),
+                    "int_gt" => binary(|a, b| i64::from(a > b)),
+                    "int_ge" => binary(|a, b| i64::from(a >= b)),
+                    "direct_call" => {
+                        let Hlvalue::Constant(Constant {
+                            value: ConstValue::LLPtr(funcptr),
+                            ..
+                        }) = &op.args[0]
+                        else {
+                            panic!("direct_call of a non-constant");
+                        };
+                        let callee = graph_of_funcptr(funcptr);
+                        let name = callee.borrow().name.clone();
+                        match (name.as_str(), op.args.get(1).map(|_| arg(1))) {
+                            ("ll_new", _) => Builder(Default::default()),
+                            ("ll_append_char", Some(Builder(chars))) => {
+                                chars.borrow_mut().push(int(arg(2)));
+                                Int(0)
+                            }
+                            ("ll_build", Some(Builder(chars))) => {
+                                Chars(std::rc::Rc::new(chars.borrow().clone()))
+                            }
+                            _ => {
+                                let args = (1..op.args.len()).map(arg).collect();
+                                eval_code_points(rtyper, &callee, args)?
+                            }
+                        }
+                    }
+                    other => panic!("unexpected op {other}"),
+                };
+                let Hlvalue::Variable(var) = &op.result else {
+                    panic!("constant op result");
+                };
+                env.push((var.clone(), result));
+            }
+            let link = match &current.exitswitch {
+                None => current.exits[0].clone(),
+                Some(switch) => {
+                    let taken = int(read(&env, switch)) != 0;
+                    current
+                        .exits
+                        .iter()
+                        .find(|link| {
+                            matches!(
+                                &link.borrow().exitcase,
+                                Some(Hlvalue::Constant(c)) if c.value == ConstValue::Bool(taken)
+                            )
+                        })
+                        .expect("matching exit")
+                        .clone()
+                }
+            };
+            let link = link.borrow();
+            let target = link.target.clone().expect("link target");
+            if std::rc::Rc::ptr_eq(&target, &graph.exceptblock) {
+                let Some(Hlvalue::Constant(Constant {
+                    value: ConstValue::LLPtr(etype),
+                    ..
+                })) = &link.args[0]
+                else {
+                    panic!("etype must be a vtable constant");
+                };
+                return Err(exception_name(rtyper, etype));
+            }
+            args = link
+                .args
+                .iter()
+                .map(|arg| read(&env, arg.as_ref().expect("link arg")))
+                .collect();
+            drop(current);
+            block = target;
+        }
+    }
+
+    /// Evaluate a UTF-8 codec graph on the code points of its argument.
+    fn run_utf8(
+        rtyper: &RPythonTyper,
+        graph: &crate::flowspace::model::GraphRef,
+        items: Vec<i64>,
+    ) -> Result<Vec<i64>, String> {
+        let arg = CodePoints::Chars(std::rc::Rc::new(items));
+        match eval_code_points(rtyper, graph, vec![arg])? {
+            CodePoints::Chars(chars) => Ok(chars.to_vec()),
+            other => panic!("expected Chars, got {other:?}"),
+        }
+    }
+
+    /// The `UniChar` items of `text`: UTF-16 units where `wchar_t` is 2 bytes.
+    fn unichars(text: &str) -> Vec<i64> {
+        if sizeof_wchar_t() == 4 {
+            text.chars().map(|c| i64::from(u32::from(c))).collect()
+        } else {
+            text.encode_utf16().map(i64::from).collect()
+        }
+    }
+
+    /// `allow_surrogates=True` on both sides (`rstr.py` `ll_decode_utf8` /
+    /// `ll_encode_utf8`): a lone surrogate is three bytes, and the encoder
+    /// joins a valid pair into the four bytes of its code point.
+    #[test]
+    fn utf8_helpers_pass_surrogates() {
+        use CodePoints::{Chars, Int};
+        let (_ann, rtyper) = codec_test_rtyper();
+        let chars = |items: &[i64]| Chars(std::rc::Rc::new(items.to_vec()));
+        let ints = |value: Result<CodePoints, String>| match value.expect("no exception") {
+            Chars(chars) => chars.to_vec(),
+            other => panic!("expected Chars, got {other:?}"),
+        };
+        let encode = codec_helper(
+            &rtyper,
+            unicode_repr(),
+            some_unicode(),
+            "encode",
+            Some("utf-8"),
+        )
+        .expect("encode")
+        .graph;
+        let decode = codec_helper(
+            &rtyper,
+            string_repr(),
+            some_string(),
+            "decode",
+            Some("utf-8"),
+        )
+        .expect("decode")
+        .graph;
+
+        for (unicode, bytes) in [
+            (vec![0xD800], vec![0xED, 0xA0, 0x80]),
+            (vec![0xDFFF], vec![0xED, 0xBF, 0xBF]),
+            (vec![0xD800, 0x61], vec![0xED, 0xA0, 0x80, 0x61]),
+            // low before high is no pair
+            (
+                vec![0xDC00, 0xD800],
+                vec![0xED, 0xB0, 0x80, 0xED, 0xA0, 0x80],
+            ),
+            // the unit after a pair is read on its own
+            (
+                vec![0xD800, 0xD800, 0x61],
+                vec![0xED, 0xA0, 0x80, 0xED, 0xA0, 0x80, 0x61],
+            ),
+        ] {
+            assert_eq!(
+                ints(eval_code_points(&rtyper, &encode, vec![chars(&unicode)])),
+                bytes
+            );
+            assert_eq!(
+                ints(eval_code_points(&rtyper, &decode, vec![chars(&bytes)])),
+                unicode
+            );
+        }
+        // Both ends of the paired range.
+        for (pair, code) in [([0xD800, 0xDC00], 0x10000u32), ([0xDBFF, 0xDFFF], 0x10FFFF)] {
+            let text = format!("{}!", char::from_u32(code).unwrap());
+            let expected: Vec<i64> = text.bytes().map(i64::from).collect();
+            assert_eq!(
+                ints(eval_code_points(
+                    &rtyper,
+                    &encode,
+                    vec![chars(&[pair[0], pair[1], 0x21])]
+                )),
+                expected
+            );
+        }
+
+        // `allow_surrogates=False` calls the error handler, which raises.
+        let elidable = runicode::unicode_encode_utf_8_elidable(&rtyper).expect("encoder");
+        let graph = elidable.graph.expect("graph").graph.clone();
+        let run = |items: &[i64]| {
+            eval_code_points(
+                &rtyper,
+                &graph,
+                vec![chars(items), Int(items.len() as i64), chars(&[]), Int(0)],
+            )
+        };
+        assert_eq!(ints(run(&[0x20AC])), [0xE2, 0x82, 0xAC]);
+        assert_eq!(run(&[0xD800, 0xDC00]).unwrap_err(), "UnicodeEncodeError");
+        assert_eq!(run(&[0xDC00]).unwrap_err(), "UnicodeEncodeError");
+    }
+
+    /// `checkgraph` over each new helper, and `@jit.elidable` on the ones
+    /// upstream decorates.
+    #[test]
+    fn codec_helper_graphs_pass_checkgraph() {
+        use crate::flowspace::model::checkgraph;
+        let (_ann, rtyper) = codec_test_rtyper();
+        for (method, encoding, elidable) in [
+            ("decode", "latin-1", false),
+            ("decode", "utf-8", true),
+            ("encode", "ascii", true),
+            ("encode", "latin-1", true),
+            ("encode", "utf-8", true),
+        ] {
+            let (repr, s_arg): (Arc<dyn Repr>, SomeValue) = if method == "decode" {
+                (string_repr(), some_string())
+            } else {
+                (unicode_repr(), some_unicode())
+            };
+            let lowered =
+                codec_helper(&rtyper, repr, s_arg, method, Some(encoding)).expect("lowering");
+            let graph = lowered.graph.borrow();
+            checkgraph(&graph);
+            let func = graph.func.as_ref().expect("func");
+            assert_eq!(func._elidable_function_, elidable, "{method}({encoding:?})");
+            // `mallocstr` / `mallocunicode` clear `hash` after the malloc.
+            if encoding != "utf-8" {
+                let clears_hash = graph.iterblocks().iter().any(|block| {
+                    block.borrow().operations.iter().any(|op| {
+                        op.opname == "setfield"
+                            && matches!(
+                                &op.args[1],
+                                Hlvalue::Constant(c)
+                                    if matches!(&c.value, ConstValue::ByteStr(b) if b == b"hash")
+                            )
+                    })
+                });
+                assert!(clears_hash, "{method}({encoding:?})");
+            }
+        }
+        let str_decode =
+            build_str_decode_utf8_helper_graph(&rtyper, "str_decode_utf8").expect("graph");
+        checkgraph(&str_decode.graph.borrow());
+        let encoder = runicode::unicode_encode_utf_8_elidable(&rtyper).expect("encoder");
+        checkgraph(&encoder.graph.expect("graph").graph.borrow());
     }
 
     #[test]

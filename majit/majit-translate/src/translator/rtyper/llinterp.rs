@@ -522,7 +522,11 @@ fn llvalue_to_lowlevel_matching_carrier(
         ) => Err(TaskError {
             message: format!("{opname}: {other:?} is not a {TYPE:?} value"),
         }),
-        (LowLevelType::UniChar, LLValue::Str(s)) if s.chars().count() == 1 => {
+        // `cast_int_to_unichar` gives a one-char unicode, like the
+        // `UniChar` constant `LLFrame.getval` accepts.
+        (LowLevelType::UniChar, LLValue::Str(s) | LLValue::Const(ConstValue::UniStr(s)))
+            if s.chars().count() == 1 =>
+        {
             Ok(LowLevelValue::UniChar(s.chars().next().expect("one char")))
         }
         (LowLevelType::Char, LLValue::Str(s)) if s.chars().count() == 1 => {

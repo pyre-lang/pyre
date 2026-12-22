@@ -24,8 +24,8 @@ use crate::translator::rtyper::lltypesystem::lltype::{
 use crate::translator::rtyper::lltypesystem::rstr::{STRPTR, UNICODEPTR};
 use crate::translator::rtyper::rmodel::{RTypeResult, Repr, ReprState};
 use crate::translator::rtyper::rtyper::{
-    ConvertedTo, HighLevelOp, constant_with_lltype, exception_args, functionptr_const,
-    helper_pygraph_from_graph, variable_with_lltype, void_field_const,
+    ConvertedTo, HighLevelOp, LowLevelFunction, RPythonTyper, constant_with_lltype, exception_args,
+    functionptr_const, helper_pygraph_from_graph, variable_with_lltype, void_field_const,
 };
 
 fn ptr_to_lowlevel(target: LowLevelType) -> LowLevelType {
@@ -5922,10 +5922,39 @@ impl StringBuilderRepr {
     /// RPython `AbstractStringBuilderRepr.rtyper_new(self, hop)`
     /// (`rtyper/rbuilder.py`), inherited by `StringBuilderRepr`.
     pub fn rtyper_new(&self, hop: &HighLevelOp) -> RTypeResult {
-        rtype_builder_new(
-            hop,
+        rtype_builder_new(hop, Self::ll_new)
+    }
+
+    /// `StringBuilderRepr.ll_new` (`lltypesystem/rbuilder.py`).
+    pub(crate) fn ll_new(rtyper: &RPythonTyper) -> Result<LowLevelFunction, TyperError> {
+        ll_new_function(
+            rtyper,
             STRINGBUILDERPTR.clone(),
             STRINGBUILDER.clone(),
+            STRPTR.clone(),
+            "mallocstr",
+        )
+    }
+
+    /// `StringBuilderRepr.ll_append_char` (`lltypesystem/rbuilder.py`).
+    pub(crate) fn ll_append_char(rtyper: &RPythonTyper) -> Result<LowLevelFunction, TyperError> {
+        ll_append_char_function(
+            rtyper,
+            STRINGBUILDERPTR.clone(),
+            STRINGPIECEPTR.clone(),
+            STRINGPIECE.clone(),
+            STRPTR.clone(),
+            LowLevelType::Char,
+            "mallocstr",
+        )
+    }
+
+    /// `StringBuilderRepr.ll_build` (`lltypesystem/rbuilder.py`).
+    pub(crate) fn ll_build(rtyper: &RPythonTyper) -> Result<LowLevelFunction, TyperError> {
+        ll_build_function(
+            rtyper,
+            STRINGBUILDERPTR.clone(),
+            STRINGPIECEPTR.clone(),
             STRPTR.clone(),
             "mallocstr",
         )
@@ -6152,33 +6181,27 @@ fn rtype_builder_append(
     hop.gendirectcall(&helper, vlist)
 }
 
-/// RPython `AbstractStringBuilderRepr.rtype_method_append`'s character arm:
-/// select `self.char_repr` and call `ll_append_char` rather than coercing the
-/// character through the string repr.
-#[allow(clippy::too_many_arguments)]
-fn rtype_builder_append_char(
-    self_repr: &dyn Repr,
-    char_repr: &dyn Repr,
-    hop: &HighLevelOp,
+/// The `self.ll_*` static method of a builder repr that an `rtype_*` body
+/// passes to `gendirectcall`.
+type LowLevelFunctionGetter = fn(&RPythonTyper) -> Result<LowLevelFunction, TyperError>;
+
+/// `BaseStringBuilderRepr.ll_append_char` (`lltypesystem/rbuilder.py`) with
+/// its callee closure.
+fn ll_append_char_function(
+    rtyper: &RPythonTyper,
     builder_ptr_lltype: LowLevelType,
     piece_ptr_lltype: LowLevelType,
     piece_struct: LowLevelType,
     buf_lltype: LowLevelType,
     char_lltype: LowLevelType,
     malloc_name: &'static str,
-) -> RTypeResult {
+) -> Result<LowLevelFunction, TyperError> {
     use crate::translator::rtyper::lltypesystem::rstr::{
         build_ll_mallocstr_helper_graph, chars_array_ptr_lltype_from_strptr,
     };
-    let vlist = hop.inputargs(vec![
-        ConvertedTo::Repr(self_repr),
-        ConvertedTo::Repr(char_repr),
-    ])?;
-    hop.exception_cannot_occur()?;
-
     let outer_builder = builder_ptr_lltype.clone();
     let outer_buf = buf_lltype.clone();
-    let helper = hop.rtyper.lowlevel_helper_function_with_builder(
+    rtyper.lowlevel_helper_function_with_builder(
         "ll_append_char".to_string(),
         vec![builder_ptr_lltype, char_lltype.clone()],
         LowLevelType::Void,
@@ -6221,7 +6244,24 @@ fn rtype_builder_append_char(
                 grow_by_fn,
             )
         },
-    )?;
+    )
+}
+
+/// RPython `AbstractStringBuilderRepr.rtype_method_append`'s character arm:
+/// select `self.char_repr` and call `ll_append_char` rather than coercing the
+/// character through the string repr.
+fn rtype_builder_append_char(
+    self_repr: &dyn Repr,
+    char_repr: &dyn Repr,
+    hop: &HighLevelOp,
+    ll_append_char: LowLevelFunctionGetter,
+) -> RTypeResult {
+    let vlist = hop.inputargs(vec![
+        ConvertedTo::Repr(self_repr),
+        ConvertedTo::Repr(char_repr),
+    ])?;
+    hop.exception_cannot_occur()?;
+    let helper = ll_append_char(&hop.rtyper)?;
     hop.gendirectcall(&helper, vlist)
 }
 
@@ -6411,39 +6451,26 @@ fn rtype_builder_append_slice(
     hop.gendirectcall(&helper, vlist)
 }
 
-/// RPython `AbstractStringBuilderRepr.rtype_method_build(self, hop)`
-/// (`rbuilder.py`):
-///
-/// ```python
-/// def rtype_method_build(self, hop):
-///     vlist = hop.inputargs(self)
-///     hop.exception_cannot_occur()
-///     return hop.gendirectcall(self.ll_build, *vlist)
-/// ```
-///
-/// `self.ll_build` is [`build_ll_build_helper_graph`] (fold_pieces +
+/// `BaseStringBuilderRepr.ll_build` (`lltypesystem/rbuilder.py`):
+/// [`build_ll_build_helper_graph`] (fold_pieces +
 /// shrink_final).  `ll_fold_pieces` folds the `extra_pieces` chain into one
 /// buffer (`ll_getlength` / `mallocfn` / `copy`); `ll_shrink_final` trims the
 /// single-buffer case with `rgc.ll_shrink_array` (an oopspec residual).  The
 /// nested funcptr consts are built bottom-up exactly as [`rtype_builder_append`].
-fn rtype_builder_build(
-    self_repr: &dyn Repr,
-    hop: &HighLevelOp,
+fn ll_build_function(
+    rtyper: &RPythonTyper,
     builder_ptr_lltype: LowLevelType,
     piece_ptr_lltype: LowLevelType,
     buf_lltype: LowLevelType,
     malloc_name: &'static str,
-) -> RTypeResult {
+) -> Result<LowLevelFunction, TyperError> {
     use crate::translator::rtyper::lltypesystem::rstr::{
         build_ll_mallocstr_helper_graph, chars_array_ptr_lltype_from_strptr,
     };
-    let vlist = hop.inputargs(vec![ConvertedTo::Repr(self_repr)])?;
-    hop.exception_cannot_occur()?;
-
     let outer_builder = builder_ptr_lltype.clone();
     let outer_piece_ptr = piece_ptr_lltype.clone();
     let outer_buf = buf_lltype.clone();
-    let helper = hop.rtyper.lowlevel_helper_function_with_builder(
+    rtyper.lowlevel_helper_function_with_builder(
         "ll_build".to_string(),
         vec![builder_ptr_lltype],
         buf_lltype,
@@ -6538,7 +6565,26 @@ fn rtype_builder_build(
                 shrink_final_fn,
             )
         },
-    )?;
+    )
+}
+
+/// RPython `AbstractStringBuilderRepr.rtype_method_build(self, hop)`
+/// (`rbuilder.py`):
+///
+/// ```python
+/// def rtype_method_build(self, hop):
+///     vlist = hop.inputargs(self)
+///     hop.exception_cannot_occur()
+///     return hop.gendirectcall(self.ll_build, *vlist)
+/// ```
+fn rtype_builder_build(
+    self_repr: &dyn Repr,
+    hop: &HighLevelOp,
+    ll_build: LowLevelFunctionGetter,
+) -> RTypeResult {
+    let vlist = hop.inputargs(vec![ConvertedTo::Repr(self_repr)])?;
+    hop.exception_cannot_occur()?;
+    let helper = ll_build(&hop.rtyper)?;
     hop.gendirectcall(&helper, vlist)
 }
 
@@ -6581,35 +6627,24 @@ fn rtype_builder_bool(
 ///     return hop.gendirectcall(self.ll_new, v_arg)
 /// ```
 ///
-/// Shared body for the StringBuilderRepr / UnicodeBuilderRepr constructor
-/// lowering. `self.ll_new` resolves to the concrete `ll_new` helper graph
+/// `BaseStringBuilderRepr.ll_new` (`lltypesystem/rbuilder.py`): the
+/// concrete `ll_new` helper graph
 /// whose whole callee closure is materialised here: `ll_min` (via the
 /// hardcoded `lowlevel_helper_function` builder) and `mallocstr` /
 /// `mallocunicode` (via `build_ll_mallocstr_helper_graph`), both baked in
 /// as `direct_call` callee constants by [`functionptr_const`]. The
 /// helper-graph cache keys stay distinct across STR / UNICODE because the
 /// `ll_new` result lltype and the malloc helper name differ.
-fn rtype_builder_new(
-    hop: &HighLevelOp,
+fn ll_new_function(
+    rtyper: &RPythonTyper,
     builder_ptr_lltype: LowLevelType,
     builder_struct: LowLevelType,
     buf_lltype: LowLevelType,
     malloc_name: &'static str,
-) -> RTypeResult {
+) -> Result<LowLevelFunction, TyperError> {
     use crate::translator::rtyper::lltypesystem::rstr::build_ll_mallocstr_helper_graph;
-    use crate::translator::rtyper::rbuilder::INIT_SIZE;
-    let v_arg = if hop.nb_args() == 0 {
-        Hlvalue::Constant(HighLevelOp::inputconst(
-            ConvertedTo::LowLevelType(&LowLevelType::Signed),
-            &ConstValue::Int(INIT_SIZE),
-        )?)
-    } else {
-        hop.inputarg(ConvertedTo::LowLevelType(&LowLevelType::Signed), 0)?
-    };
-    hop.exception_cannot_occur()?;
-
     let ptr_for_builder = builder_ptr_lltype.clone();
-    let helper = hop.rtyper.lowlevel_helper_function_with_builder(
+    rtyper.lowlevel_helper_function_with_builder(
         "ll_new".to_string(),
         vec![LowLevelType::Signed],
         builder_ptr_lltype,
@@ -6639,7 +6674,23 @@ fn rtype_builder_new(
                 mallocfn,
             )
         },
-    )?;
+    )
+}
+
+/// Shared body for the StringBuilderRepr / UnicodeBuilderRepr constructor
+/// lowering.
+fn rtype_builder_new(hop: &HighLevelOp, ll_new: LowLevelFunctionGetter) -> RTypeResult {
+    use crate::translator::rtyper::rbuilder::INIT_SIZE;
+    let v_arg = if hop.nb_args() == 0 {
+        Hlvalue::Constant(HighLevelOp::inputconst(
+            ConvertedTo::LowLevelType(&LowLevelType::Signed),
+            &ConstValue::Int(INIT_SIZE),
+        )?)
+    } else {
+        hop.inputarg(ConvertedTo::LowLevelType(&LowLevelType::Signed), 0)?
+    };
+    hop.exception_cannot_occur()?;
+    let helper = ll_new(&hop.rtyper)?;
     hop.gendirectcall(&helper, vec![v_arg])
 }
 
@@ -6680,17 +6731,7 @@ impl Repr for StringBuilderRepr {
                 );
                 if is_char {
                     let char_repr = crate::translator::rtyper::rstr::char_repr();
-                    rtype_builder_append_char(
-                        self,
-                        char_repr.as_ref(),
-                        hop,
-                        STRINGBUILDERPTR.clone(),
-                        STRINGPIECEPTR.clone(),
-                        STRINGPIECE.clone(),
-                        STRPTR.clone(),
-                        LowLevelType::Char,
-                        "mallocstr",
-                    )
+                    rtype_builder_append_char(self, char_repr.as_ref(), hop, Self::ll_append_char)
                 } else {
                     let string_repr = crate::translator::rtyper::rstr::string_repr();
                     rtype_builder_append(
@@ -6718,14 +6759,7 @@ impl Repr for StringBuilderRepr {
                     "mallocstr",
                 )
             }
-            "build" => rtype_builder_build(
-                self,
-                hop,
-                STRINGBUILDERPTR.clone(),
-                STRINGPIECEPTR.clone(),
-                STRPTR.clone(),
-                "mallocstr",
-            ),
+            "build" => rtype_builder_build(self, hop, Self::ll_build),
             _ => Err(TyperError::message(format!(
                 "missing {}.rtype_method_{method_name}",
                 self.class_name()
@@ -6755,10 +6789,39 @@ impl UnicodeBuilderRepr {
     /// RPython `AbstractStringBuilderRepr.rtyper_new(self, hop)`
     /// (`rtyper/rbuilder.py`), inherited by `UnicodeBuilderRepr`.
     pub fn rtyper_new(&self, hop: &HighLevelOp) -> RTypeResult {
-        rtype_builder_new(
-            hop,
+        rtype_builder_new(hop, Self::ll_new)
+    }
+
+    /// `UnicodeBuilderRepr.ll_new` (`lltypesystem/rbuilder.py`).
+    pub(crate) fn ll_new(rtyper: &RPythonTyper) -> Result<LowLevelFunction, TyperError> {
+        ll_new_function(
+            rtyper,
             UNICODEBUILDERPTR.clone(),
             UNICODEBUILDER.clone(),
+            UNICODEPTR.clone(),
+            "mallocunicode",
+        )
+    }
+
+    /// `UnicodeBuilderRepr.ll_append_char` (`lltypesystem/rbuilder.py`).
+    pub(crate) fn ll_append_char(rtyper: &RPythonTyper) -> Result<LowLevelFunction, TyperError> {
+        ll_append_char_function(
+            rtyper,
+            UNICODEBUILDERPTR.clone(),
+            UNICODEPIECEPTR.clone(),
+            UNICODEPIECE.clone(),
+            UNICODEPTR.clone(),
+            LowLevelType::UniChar,
+            "mallocunicode",
+        )
+    }
+
+    /// `UnicodeBuilderRepr.ll_build` (`lltypesystem/rbuilder.py`).
+    pub(crate) fn ll_build(rtyper: &RPythonTyper) -> Result<LowLevelFunction, TyperError> {
+        ll_build_function(
+            rtyper,
+            UNICODEBUILDERPTR.clone(),
+            UNICODEPIECEPTR.clone(),
             UNICODEPTR.clone(),
             "mallocunicode",
         )
@@ -6802,17 +6865,7 @@ impl Repr for UnicodeBuilderRepr {
                 );
                 if is_char {
                     let char_repr = crate::translator::rtyper::rstr::unichar_repr();
-                    rtype_builder_append_char(
-                        self,
-                        char_repr.as_ref(),
-                        hop,
-                        UNICODEBUILDERPTR.clone(),
-                        UNICODEPIECEPTR.clone(),
-                        UNICODEPIECE.clone(),
-                        UNICODEPTR.clone(),
-                        LowLevelType::UniChar,
-                        "mallocunicode",
-                    )
+                    rtype_builder_append_char(self, char_repr.as_ref(), hop, Self::ll_append_char)
                 } else {
                     let string_repr = crate::translator::rtyper::rstr::unicode_repr();
                     rtype_builder_append(
@@ -6840,14 +6893,7 @@ impl Repr for UnicodeBuilderRepr {
                     "mallocunicode",
                 )
             }
-            "build" => rtype_builder_build(
-                self,
-                hop,
-                UNICODEBUILDERPTR.clone(),
-                UNICODEPIECEPTR.clone(),
-                UNICODEPTR.clone(),
-                "mallocunicode",
-            ),
+            "build" => rtype_builder_build(self, hop, Self::ll_build),
             _ => Err(TyperError::message(format!(
                 "missing {}.rtype_method_{method_name}",
                 self.class_name()

@@ -180,11 +180,11 @@ fn tuple5_ptr_lltype() -> LowLevelType {
     }))
 }
 
-fn signed_const(n: i64) -> Hlvalue {
+pub(crate) fn signed_const(n: i64) -> Hlvalue {
     constant_with_lltype(ConstValue::Int(n), LowLevelType::Signed)
 }
 
-fn bool_const(b: bool) -> Hlvalue {
+pub(crate) fn bool_const(b: bool) -> Hlvalue {
     constant_with_lltype(ConstValue::Bool(b), LowLevelType::Bool)
 }
 
@@ -192,11 +192,11 @@ fn chars_field() -> Hlvalue {
     constant_with_lltype(ConstValue::byte_str("chars"), LowLevelType::Void)
 }
 
-fn v(name: &str, ty: LowLevelType) -> Variable {
+pub(crate) fn v(name: &str, ty: LowLevelType) -> Variable {
     variable_with_lltype(name, ty)
 }
 
-fn hl(var: &Variable) -> Hlvalue {
+pub(crate) fn hl(var: &Variable) -> Hlvalue {
     Hlvalue::Variable(var.clone())
 }
 
@@ -212,7 +212,7 @@ fn emit_void(block: &BlockRef, opname: &str, args: Vec<Hlvalue>) {
     emit(block, opname, args, v("v", LowLevelType::Void));
 }
 
-fn emit_bin(
+pub(crate) fn emit_bin(
     block: &BlockRef,
     opname: &str,
     lhs: Hlvalue,
@@ -225,7 +225,7 @@ fn emit_bin(
     result
 }
 
-fn emit_un(
+pub(crate) fn emit_un(
     block: &BlockRef,
     opname: &str,
     operand: Hlvalue,
@@ -237,7 +237,7 @@ fn emit_un(
     result
 }
 
-fn branch(
+pub(crate) fn branch(
     block: &BlockRef,
     cond: Variable,
     true_args: Vec<Hlvalue>,
@@ -252,15 +252,15 @@ fn branch(
     ]);
 }
 
-fn goto(block: &BlockRef, args: Vec<Hlvalue>, tgt: BlockRef) {
+pub(crate) fn goto(block: &BlockRef, args: Vec<Hlvalue>, tgt: BlockRef) {
     block.closeblock(vec![Link::new(args, Some(tgt), None).into_ref()]);
 }
 
-fn ret(block: &BlockRef, value: Hlvalue, returnblock: BlockRef) {
+pub(crate) fn ret(block: &BlockRef, value: Hlvalue, returnblock: BlockRef) {
     goto(block, vec![value], returnblock);
 }
 
-fn blk(inputs: Vec<Variable>) -> BlockRef {
+pub(crate) fn blk(inputs: Vec<Variable>) -> BlockRef {
     Block::shared(inputs.into_iter().map(|var| hl(&var)).collect())
 }
 
@@ -276,7 +276,12 @@ fn block_vars(block: &BlockRef) -> Vec<Variable> {
         .collect()
 }
 
-fn emit_getitem(kind: &StringKind, block: &BlockRef, s: &Variable, idx: Hlvalue) -> Variable {
+pub(crate) fn emit_getitem(
+    kind: &StringKind,
+    block: &BlockRef,
+    s: &Variable,
+    idx: Hlvalue,
+) -> Variable {
     let chars = v("chars", kind.chars_array_ptr_lltype.clone());
     emit(
         block,
@@ -289,7 +294,7 @@ fn emit_getitem(kind: &StringKind, block: &BlockRef, s: &Variable, idx: Hlvalue)
     ch
 }
 
-fn emit_len(kind: &StringKind, block: &BlockRef, s: &Variable) -> Variable {
+pub(crate) fn emit_len(kind: &StringKind, block: &BlockRef, s: &Variable) -> Variable {
     let chars = v("chars", kind.chars_array_ptr_lltype.clone());
     emit(
         block,
@@ -302,7 +307,7 @@ fn emit_len(kind: &StringKind, block: &BlockRef, s: &Variable) -> Variable {
     n
 }
 
-fn emit_ord(kind: &StringKind, block: &BlockRef, ch: Variable) -> Variable {
+pub(crate) fn emit_ord(kind: &StringKind, block: &BlockRef, ch: Variable) -> Variable {
     emit_un(block, kind.ord_op, hl(&ch), "ord", LowLevelType::Signed)
 }
 
@@ -394,7 +399,7 @@ fn emit_tuple5(
     Ok(tup)
 }
 
-fn finish_graph(
+pub(crate) fn finish_graph(
     mut graph: FunctionGraph,
     name: &str,
     argnames: Vec<String>,
@@ -409,7 +414,7 @@ fn finish_graph(
     helper_pygraph_from_graph(graph, argnames, func)
 }
 
-fn cached_helper_funcptr(
+pub(crate) fn cached_helper_funcptr(
     rtyper: &RPythonTyper,
     name: &str,
     args: Vec<LowLevelType>,
@@ -539,7 +544,7 @@ fn twoway_table_ops(rtyper: &RPythonTyper) -> Result<TwowayTableOps, TyperError>
     })
 }
 
-fn emit_direct_call(
+pub(crate) fn emit_direct_call(
     block: &BlockRef,
     callee: Hlvalue,
     args: Vec<Hlvalue>,
