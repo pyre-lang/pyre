@@ -279,7 +279,6 @@ unsafe fn positional_defaults_for_inline(
     let list =
         pyre_object::gc_roots::shadow_stack_get(tuple_root) as *mut pyre_object::FixedObjectArray;
     let ndefaults = unsafe { pyre_interpreter::function::function_list_len(list) };
-    let first_defaulted = nparams.checked_sub(ndefaults)?;
     let item_roots = pyre_object::gc_roots::push_roots();
     let list_slot = item_roots.base();
     let _ = item_roots.pin_root(list as pyre_object::PyObjectRef);
@@ -287,7 +286,9 @@ unsafe fn positional_defaults_for_inline(
     let values_base = list_slot + 1;
     let mut values = Vec::with_capacity(missing.len());
     for &param_index in missing {
-        let tuple_index = param_index.checked_sub(first_defaulted)?;
+        // `_flat_pycall_defaults` loads the suffix of `defs_w`, which may be
+        // longer than the parameter list.
+        let tuple_index = (param_index + ndefaults).checked_sub(nparams)?;
         let list = item_roots.get(list_slot) as *mut pyre_object::FixedObjectArray;
         let value = unsafe { pyre_interpreter::function::function_list_getitem(list, tuple_index) };
         if value.is_null() {

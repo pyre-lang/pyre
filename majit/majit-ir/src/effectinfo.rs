@@ -1304,10 +1304,8 @@ pub enum RuntimeHelperKind {
     /// `jit_set_function_attribute(func, attr, flag)` — the
     /// SET_FUNCTION_ATTRIBUTE residual
     /// (`lower_set_function_attribute_hlop_to_insn` → `function.py`'s typed
-    /// setters).  `@dont_look_inside`: recorded as `CALL_*` with
-    /// `EF_CAN_RAISE`, a concrete `_write_descrs_fields` of the Function
-    /// slots it stamps, and `can_invalidate` so a later GETFIELD of those
-    /// slots is a real load after the residual write.
+    /// setters), which stamps one slot on the function MAKE_FUNCTION just
+    /// built and hands the same object back.
     SetFunctionAttribute,
     /// `jit_set_add_method(set, value)` — the target the walker substitutes for
     /// a traced `s.add(x)` on a `set` (`try_walker_specialize_set_add_method`).

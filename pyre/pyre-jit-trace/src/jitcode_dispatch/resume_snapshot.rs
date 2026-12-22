@@ -3207,7 +3207,8 @@ fn residual_call_parent_has_empty_operand_region(code: &[u8], call_jitcode_pc: u
 /// (`opcode_load_global`, `opcode_load_name`, `load_deref`); count 0 is
 /// `CallerOperandSlots::Empty`. `MAKE_FUNCTION` / `FORMAT_SIMPLE` /
 /// `CONVERT_VALUE` pop one (`opcode_make_function`, `format_simple`,
-/// `convert_value`). `DELETE_SUBSCR` pops two (`delete_subscript`).
+/// `convert_value`). `DELETE_SUBSCR` pops two (`delete_subscript`), and so
+/// does `SET_FUNCTION_ATTRIBUTE` (`set_function_attribute_with_flag`).
 /// `BUILD_TUPLE` / `BUILD_LIST` / `BUILD_SET` / `BUILD_MAP` consume the
 /// oparg-sized contiguous TOS block (`opcode_build_tuple`,
 /// `opcode_build_list`, `build_set`, `opcode_build_map`).
@@ -3432,7 +3433,9 @@ fn caller_non_call_operand_count(
         }
         // `[obj, key]`. `delete_subscript` pops index then obj.
         // `import_name` pops fromlist then level.
+        // `set_function_attribute_with_flag` pops the function then the value.
         pyre_interpreter::Instruction::DeleteSubscr
+        | pyre_interpreter::Instruction::SetFunctionAttribute { .. }
         | pyre_interpreter::Instruction::ImportName { .. } => 2,
         // Contiguous TOS of `n` items. `opcode_build_tuple` /
         // `opcode_build_list` / `build_set` each `pop_n`/`dropvalues`

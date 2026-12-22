@@ -7057,16 +7057,13 @@ fn register_helper_fn_pointers(
         cpu.make_function_fn as *const (),
         CallFlavor::Plain,
     );
-    // `jit_set_function_attribute` allocates a FixedObjectArray (MemoryError)
-    // and writes Function.defs_w / closure / w_kw_defs / w_ann / w_annotate
-    // through quasi_immut_store → `CanRaise`.  The recorded calldescr is
-    // minted with that extraeffect plus the concrete write set in
-    // `descr.rs` `set_function_attribute_effect_info`; the bind slot must
-    // name the same `call.py` row.  Appended last to preserve fn_ptr indices.
+    // Fallback for a build without a fully bound `set_function_attribute`
+    // body.  No analyzer has looked at it → `Plain`.  Appended last to
+    // preserve fn_ptr indices.
     let set_function_attribute_fn = bind(
         assembler,
         cpu.set_function_attribute_fn as *const (),
-        CallFlavor::CanRaise,
+        CallFlavor::Plain,
     );
     // Pattern matching (PEP 634).  `bh_get_len_fn` runs `__len__`,
     // `bh_match_keys_fn` runs the subject's `get`, `bh_match_class_fn` runs
@@ -15866,16 +15863,14 @@ impl CodeWriter {
                         // (TOS1), stamps one attribute on func per the
                         // compile-time flag, pushes the same func back. Net: -1.
                         // `set_function_attribute(func, attr, flag)` HLOp →
-                        // `residual_call_ir_r(set_function_attribute_fn,
-                        // ListI[flag], ListR[func, attr])` →
-                        // `jit_set_function_attribute(func, attr, flag)` (CanRaise
-                        // plus write_descrs_fields — allocates, stamps a typed
-                        // field, can raise MemoryError).
+                        // `inline_call_ir_r(set_function_attribute, ListI[flag],
+                        // ListR[func, attr])`, or the `jit_set_function_attribute`
+                        // residual when the body is not fully bound.
                         // The result replaces func on the shadow stack so a
                         // following SET_FUNCTION_ATTRIBUTE / STORE_FAST sees it.
                         //
                         // `flag` is baked as the `MakeFunctionFlag` bit-position
-                        // discriminant (`flag as u8`); the residual matches on
+                        // discriminant (`flag as u8`); the body matches on
                         // that integer, so the enum's own `#[repr(u8)]` layout is
                         // the single source of truth for the mapping.
                         Instruction::SetFunctionAttribute { flag } => {

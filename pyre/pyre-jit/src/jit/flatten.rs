@@ -919,17 +919,13 @@ pub enum CallFlavor {
     ///
     /// Maps to `can_raise_effect_info()` = `EffectInfo::const_new(
     /// CanRaise, None)`: every six `_*_descrs_*` raw set + `*_descrs_*`
-    /// bitstring = `Some(Vec::new())`, `can_collect=true`.  Picking this
-    /// mnemonic therefore asserts the callee writes no field or array
-    /// the trace has cached.  A helper that mutates a namespace dict, a
-    /// list's items, or a function field must not use the empty-write
-    /// row: an unknown write set stays on [`CallFlavor::Plain`]
-    /// (`heap.py` `clean_caches`), and a known write set is minted as
-    /// `EF_CAN_RAISE` plus `_write_descrs_fields` so the call is `CALL_*`
-    /// (emitted immediately, `force_box` the arg) and
-    /// `force_from_effectinfo` invalidates those caches — see
-    /// [`lower_set_function_attribute_hlop_to_insn`].  Allocation of a
-    /// fresh object is not such a write: a fresh object is in no cache.
+    /// bitstring = `Some(Vec::new())`, `can_collect=true`.  Picking it
+    /// therefore asserts the callee writes no field or array the trace
+    /// has cached; a helper that mutates a namespace dict, a list's
+    /// items, or a function field must stay on [`CallFlavor::Plain`],
+    /// whose `EF_RANDOM_EFFECTS` row routes through `heap.py`'s
+    /// `clean_caches`.  Allocation is not such a write: a fresh object
+    /// is in no cache.
     CanRaise,
     /// `EF_CANNOT_RAISE` (`effectinfo.py:19`). `call.py getcalldescr`
     /// picks this on the non-elidable `else` branch when
@@ -3872,10 +3868,9 @@ pub struct LoweringContext {
     /// records the `set_function_attribute(func, attr, flag)` HLOp lowered to
     /// `residual_call_ir_r(ConstInt(fn_idx), ListI([flag]), ListR([func, attr]),
     /// Descr) → reg` via [`lower_set_function_attribute_hlop_to_insn`] (the
-    /// two-Ref-plus-one-Int shape); the result is the same `func` the
-    /// codewriter pushes back onto the stack.  `jit_set_function_attribute`
-    /// allocates and writes Function fields (`CanRaise` plus a concrete
-    /// write set — see [`lower_set_function_attribute_hlop_to_insn`]).
+    /// two-Ref-plus-one-Int shape) when `runtime_ops::set_function_attribute`
+    /// is not fully bound; the result is the same `func` the codewriter pushes
+    /// back onto the stack.
     pub set_function_attribute_fn_idx: u16,
     /// `unary_negative_fn` descrs-pool index.  It is the fallback used only
     /// when the source-translator body for flowspace `neg(value)` is absent;
@@ -6605,17 +6600,18 @@ where
 }
 
 /// Lower the SET_FUNCTION_ATTRIBUTE pyre HLOp `set_function_attribute(func,
-/// attr, flag)` → `result: Ref` to `residual_call_ir_r(ConstInt(
-/// set_function_attribute_fn_idx), ListI([flag]), ListR([func, attr]), Descr)
-/// → reg`, the two-Ref-plus-one-Int LOAD_DEREF shape.  `func` is the popped
-/// TOS, `attr` the popped TOS1, `flag` the compile-time `MakeFunctionFlag`
-/// discriminant baked as an int constant.  The result is the same `func` the
-/// codewriter pushes back.  `jit_set_function_attribute` allocates and
-/// writes Function fields →
-/// [`pyre_jit_trace::descr::set_function_attribute_effect_info`]. The
-/// descr is interned in gccache before `compute_bitstrings`
-/// (`intern_set_function_attribute_call_descr`); this site reuses that
-/// interned cell.
+/// attr, flag)` → `result: Ref` to `inline_call_ir_r(JitCode, ListI([flag]),
+/// ListR([func, attr])) → reg` of `runtime_ops::set_function_attribute`.
+/// `pyopcode.py MAKE_FUNCTION` is `@jit.unroll_safe` and passes the same
+/// values to `Function.__init__`, so the stores belong to the trace.  `func`
+/// is the popped TOS, `attr` the popped TOS1, `flag` the compile-time
+/// `MakeFunctionFlag` discriminant baked as an int constant.  The result is
+/// the same `func` the codewriter pushes back.
+///
+/// A build whose body `fully_bound_callee_body` declines keeps the
+/// `residual_call_ir_r(ConstInt(set_function_attribute_fn_idx), ListI([flag]),
+/// ListR([func, attr]), Descr)` fallback.  `jit_set_function_attribute` has no
+/// analyzed read or write set → `Plain`.
 ///
 /// Returns `None` for a non-`set_function_attribute` opname or unexpected arity
 /// so the caller can fall through to other lowering arms.
@@ -6639,13 +6635,21 @@ where
         Some(super::flow::FlowValue::Variable(var)) => get_register(*var),
         _ => return None,
     };
-    // Refresh bitstrings from the field descrs' current `ei_index`
-    // (assigned by rehydrate's stamp pass). Rehydrate already interned
-    // this descr before `compute_bitstrings`; this call is a cache HIT
-    // plus `set_bitstrings` writeback, not a late mint.
-    let descr_operand = Operand::descr(DescrOperand::CallDescrStub(
-        pyre_jit_trace::descr::intern_set_function_attribute_call_descr(),
-    ));
+    if let Some(insn) = build_orthodox_inline_call_ir_r(
+        inline_call_targets::SET_FUNCTION_ATTRIBUTE,
+        vec![Operand::ConstInt(flag)],
+        vec![func.clone(), attr.clone()],
+        dst_reg,
+    ) {
+        return Some(insn);
+    }
+    let mut effect_info = effect_info_for_call_flavor(CallFlavor::Plain);
+    effect_info.runtime_helper = majit_ir::RuntimeHelperKind::SetFunctionAttribute;
+    let descr_operand = residual_call_descr_operand(
+        effect_info,
+        vec![Kind::Ref, Kind::Ref, Kind::Int],
+        Some(Kind::Ref),
+    );
     Some(Insn::op_with_result(
         "residual_call_ir_r",
         vec![
@@ -6714,6 +6718,9 @@ pub(crate) mod inline_call_targets {
     pub const FORMAT_SIMPLE_W: &str = "pyre_interpreter::type_methods::format_simple_w";
     /// CONVERT_VALUE — `lower_convert_value_hlop_to_insn`.
     pub const CONVERT_VALUE: &str = "pyre_interpreter::runtime_ops::convert_value";
+    /// SET_FUNCTION_ATTRIBUTE — `lower_set_function_attribute_hlop_to_insn`.
+    pub const SET_FUNCTION_ATTRIBUTE: &str =
+        "pyre_interpreter::runtime_ops::set_function_attribute";
     /// LOAD_GLOBAL — `pyopcode.py LOAD_GLOBAL` → `_load_global`.
     pub const LOAD_GLOBAL_VALUE: &str = "pyframe::PyFrame::<impl pyre_interpreter::pyopcode::NamespaceOpcodeHandler<pyre_interpreter::pyframe::PyFrame>>::load_global_value";
     /// LOAD_NAME — `pyopcode.py LOAD_NAME` (w_locals probe, then `_load_global`).
@@ -14088,14 +14095,14 @@ mod tests {
     }
 
     #[test]
-    fn lower_set_function_attribute_hlop_emits_set_function_attribute_fn_residual() {
+    fn lower_set_function_attribute_hlop_emits_inline_call_or_residual() {
         let _test_gil = crate::TestGilGuard::acquire();
         // `set_function_attribute(func, attr, flag)` →
-        // `residual_call_ir_r(ConstInt(set_function_attribute_fn_idx),
-        // ListI([flag]), ListR([func, attr]), Descr) → reg` (CanRaise plus
-        // write_descrs_fields — allocates, stamps a typed field).  `func` is
-        // the popped TOS, `attr` the popped TOS1, `flag` the
-        // `MakeFunctionFlag` discriminant int constant.
+        // `inline_call_ir_r(set_function_attribute, ListI([flag]),
+        // ListR([func, attr])) → reg` when the body is fully bound, else
+        // `residual_call_ir_r(ConstInt(set_function_attribute_fn_idx), ...)`
+        // with the same two lists.  `func` is the popped TOS, `attr` the
+        // popped TOS1, `flag` the `MakeFunctionFlag` discriminant constant.
         let func_var = Variable::new(VariableId(8), Kind::Ref);
         let attr_var = Variable::new(VariableId(9), Kind::Ref);
         let result_var = Variable::new(VariableId(10), Kind::Ref);
@@ -14137,12 +14144,16 @@ mod tests {
                 args,
                 result,
             } => {
-                assert_eq!(opname, "residual_call_ir_r");
-                assert!(
-                    matches!(args[0], Operand::ConstInt(132)),
-                    "set_function_attribute_fn pool index, got {:?}",
-                    args[0]
-                );
+                if bound_inline_call_target(super::inline_call_targets::SET_FUNCTION_ATTRIBUTE) {
+                    assert_eq!(opname, "inline_call_ir_r");
+                } else {
+                    assert_eq!(opname, "residual_call_ir_r");
+                    assert!(
+                        matches!(args[0], Operand::ConstInt(132)),
+                        "set_function_attribute_fn pool index, got {:?}",
+                        args[0]
+                    );
+                }
                 match &args[1] {
                     Operand::ListOfKind(list) => {
                         assert_eq!(list.kind, Kind::Int);
@@ -14179,45 +14190,6 @@ mod tests {
                         index: 103
                     }),
                 );
-                match &args[3] {
-                    Operand::Descr(rc) => match &**rc {
-                        DescrOperand::CallDescrStub(stub) => {
-                            let ei = stub.as_call_descr().unwrap().get_extra_info();
-                            assert_eq!(ei.extraeffect, majit_ir::ExtraEffect::CanRaise);
-                            assert!(
-                                !ei.check_forces_virtual_or_virtualizable(),
-                                "SET_FUNCTION_ATTRIBUTE must be CALL_*, not CALL_MAY_FORCE"
-                            );
-                            assert!(ei.can_invalidate);
-                            assert_eq!(
-                                ei.runtime_helper,
-                                majit_ir::RuntimeHelperKind::SetFunctionAttribute
-                            );
-                            assert!(ei.writes_field_descr_by_identity(
-                                &pyre_jit_trace::descr::function_defs_w_descr()
-                            ));
-                            assert!(ei.writes_field_descr_by_identity(
-                                &pyre_jit_trace::descr::function_closure_descr()
-                            ));
-                            // `effectinfo.py` `__new__`: raw set and bitstrings
-                            // agree. Members whose `ei_index` is still MAX
-                            // were not in the translator partition.
-                            if let Some(fields) = ei._write_descrs_fields.as_ref() {
-                                for d in fields {
-                                    let idx = d.get_ei_index();
-                                    if idx != u32::MAX {
-                                        assert!(
-                                            ei.check_write_descr_field(idx),
-                                            "write bitstring must include raw-set member ei_index {idx}"
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                        other => panic!("expected CallDescrStub, got {other:?}"),
-                    },
-                    other => panic!("expected Operand::Descr, got {other:?}"),
-                }
             }
             _ => panic!("expected Insn::Op, got {insn:?}"),
         }
