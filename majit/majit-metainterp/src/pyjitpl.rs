@@ -33434,6 +33434,115 @@ mod tests {
         );
     }
 
+    /// `pyjitpl.py opimpl_virtual_ref` appends `virtualbox` after
+    /// `virtual_ref_during_tracing` and `record2` have allocated, so
+    /// `virtualref_boxes` and `JitVirtualRef.forced` name the frame where a
+    /// minor collection in either call moved it.
+    ///
+    /// `store_singleton` is process-global, so the body runs in a child of
+    /// this libtest process.
+    #[test]
+    fn opimpl_virtual_ref_stores_the_frame_a_minor_collection_moved() {
+        const CHILD: &str = "MAJIT_OPIMPL_VIRTUAL_REF_CHILD";
+        const TEST_NAME: &str =
+            "pyjitpl::tests::opimpl_virtual_ref_stores_the_frame_a_minor_collection_moved";
+        if std::env::var_os(CHILD).is_none() {
+            let exe = std::env::current_exe().expect("test executable");
+            let out = std::process::Command::new(exe)
+                .args(["--exact", TEST_NAME, "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .expect("spawn virtual_ref child");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                out.status.success() && stdout.contains("1 passed"),
+                "child status {:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                out.status
+            );
+            return;
+        }
+
+        use crate::virtualref::JitVirtualRef;
+        use majit_gc::GcAllocator;
+        use majit_gc::collector::{GcConfig, MiniMarkGC};
+        use majit_gc::gc_sync;
+        use majit_gc::trace::TypeInfo;
+
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                majit_gc::shadow_stack::unregister_mutator();
+                gc_sync::unregister_thread();
+            }
+        }
+
+        // `collect_and_reserve` leaves 2048 free bytes: the frame fits, and
+        // the 4096-byte `Trace._ops` the first recorded op allocates collects.
+        let config = GcConfig::default();
+        gc_sync::store_singleton(Box::new(MiniMarkGC::with_config(GcConfig {
+            nursery_size: 2 * config.large_object_threshold,
+            debug_tiny_nursery: Some(2048),
+            ..config
+        })));
+        majit_gc::shadow_stack::register_mutator();
+        gc_sync::register_thread();
+        let _guard = Guard;
+        let frame_tid = gc_sync::gc_op(|gc| {
+            super::register_active_backend_jitframe_gc_type(gc);
+            let vref_tid = gc.register_type(TypeInfo::with_gc_ptrs(
+                std::mem::size_of::<JitVirtualRef>(),
+                vec![
+                    std::mem::offset_of!(JitVirtualRef, virtual_token),
+                    std::mem::offset_of!(JitVirtualRef, forced),
+                ],
+            ));
+            crate::virtualref::set_vref_gc_type_id(vref_tid);
+            gc.register_type(TypeInfo::simple(16))
+        });
+        super::install_active_backend_gc_standalone();
+        // The budget applies from the first nursery overflow on.
+        gc_sync::gc_op(|gc| {
+            while gc.collection_counts().0 == 0 {
+                gc.alloc_with_type(frame_tid, 16);
+            }
+        });
+
+        let mut ctx = crate::trace_ctx::TraceCtx::for_test_types(&[Type::Ref]);
+        let input = ctx.recorder.inputargs()[0].opref();
+        let mut check = |collects_in: &str| {
+            let frame = gc_sync::gc_op(|gc| gc.alloc_with_type(frame_tid, 16));
+            assert!(majit_gc::gc_is_nursery_object(frame.0));
+            // The interpreter's own root on the frame.
+            let live = majit_gc::shadow_stack::OwnerRootGuard::new(frame);
+            let pair = ctx.virtualref_boxes.len();
+            let (_, vref) = ctx.opimpl_virtual_ref(input, frame.0);
+            let moved = live.get().0;
+            assert_ne!(moved, frame.0, "no minor collection in {collects_in}");
+            assert_eq!(
+                ctx.virtualref_boxes[pair].1, moved,
+                "virtualref_boxes, collection in {collects_in}"
+            );
+            assert_eq!(
+                unsafe { crate::virtualref::vref_forced(vref) } as usize,
+                moved,
+                "JitVirtualRef.forced, collection in {collects_in}"
+            );
+        };
+
+        check("record2(VIRTUAL_REF)");
+
+        // `MiniMarkGC::alloc_oldgen_typed` does not collect by itself, so run
+        // the minor that `lltype.malloc(JIT_VIRTUAL_REF)` may run.
+        majit_gc::set_active_alloc_oldgen_typed(Some(|type_id, size| {
+            gc_sync::gc_op(|gc| {
+                gc.do_collect_nursery();
+                gc.alloc_oldgen_typed(type_id, size)
+            })
+        }));
+        check("virtual_ref_during_tracing");
+    }
+
     #[test]
     fn walk_active_trace_refs_noop_when_not_tracing() {
         let _test_gil = crate::test_gil();
