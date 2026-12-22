@@ -202,6 +202,9 @@ pub(crate) mod modules {
     /// `majit_gc::gc_rawrefcount_next_dead` — `rawrefcount.next_dead`
     /// (`rawrefcount.py` `Entry(next_dead)`).
     pub(crate) const GC_RAWREFCOUNT_NEXT_DEAD: &str = "majit_gc.gc_rawrefcount_next_dead";
+    /// `majit_gc::gc_rawrefcount_init` — `rawrefcount.init`
+    /// (`rawrefcount.py` `Entry(init)`).
+    pub(crate) const GC_RAWREFCOUNT_INIT: &str = "majit_gc.gc_rawrefcount_init";
     /// `majit_gc::header` varsize helpers (`init_gc_object_immortal` /
     /// `malloc_varsize` analogue). Concrete, so they need the same HOST_ENV
     /// residual as `malloc_typed` rather than a look-inside graph.

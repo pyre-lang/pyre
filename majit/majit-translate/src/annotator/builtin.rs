@@ -946,6 +946,11 @@ fn register_builtins() -> HashMap<String, BuiltinAnalyzer> {
     );
     analyzer_for(
         &mut reg,
+        crate::runtime_names::modules::GC_RAWREFCOUNT_INIT,
+        crate::rlib::rawrefcount::init_compute_result_annotation,
+    );
+    analyzer_for(
+        &mut reg,
         "objectmodel.free_non_gc_object",
         robjmodel_free_non_gc_object,
     );

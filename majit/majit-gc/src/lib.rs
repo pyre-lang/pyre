@@ -5475,12 +5475,17 @@ pub fn gc_fq_next_dead(fq_index: usize) -> Option<GcRef> {
 // ── rawrefcount ───────────────────────────────────────────────
 //
 // `rpython/rlib/rawrefcount.py`'s module-level surface.  Upstream's
-// `ExtRegistryEntry`s (`rawrefcount.py:237-322`) lower each public name to a
-// `gc_rawrefcount_*` operation, and `gctransform/framework.py:491-516` binds
-// those to the collector's method of the same name — and binds them only for a
-// collector that has one.  These wrappers are that binding, spelled directly.
+// `ExtRegistryEntry`s (`Entry(init)`, `Entry(from_obj)`, `Entry(to_obj)`,
+// `Entry(create_link_pypy)`, `Entry(create_link_pyobj)`,
+// `Entry(mark_deallocating)`, `Entry(next_dead)`) lower each public name to a
+// `gc_rawrefcount_*` operation, and `gctransform/framework.py`
+// `gct_gc_rawrefcount_*` binds those to the collector's method of the same
+// name — and binds them only for a collector that has one.  These wrappers are
+// that binding, spelled directly.  `::<T>` is the constant type argument
+// (`from_obj(OB_PTR_TYPE, p)`, `to_obj(Class, ob)`, `next_dead(OB_PTR_TYPE)`).
+// Collector methods keep word signatures.
 
-/// `rawrefcount.py:init` — hand the collector the callback it fires when the
+/// `rawrefcount.py init` — hand the collector the callback it fires when the
 /// dead queue becomes non-empty.  Idempotent.
 pub fn gc_rawrefcount_init(dealloc_trigger: rawrefcount::DeallocTriggerFn) {
     gc_sync::gc_op(|gc| gc.rawrefcount_init(dealloc_trigger));
@@ -5511,30 +5516,30 @@ pub fn gc_rawrefcount_set_light_free(free: rawrefcount::LightFreeFn) {
     gc_sync::gc_op(|gc| gc.rawrefcount_set_light_free(free));
 }
 
-/// `rawrefcount.py:create_link_pypy` — `mirror` is a mirror of `obj`, and
-/// `obj` owns it: the mirror lives as long as the interpreter object does, plus
-/// as long afterwards as the C side still holds a reference.
+/// `rawrefcount.py create_link_pypy` — `ob` is a mirror of `p`, and `p` owns
+/// it: the mirror lives as long as the interpreter object does, plus as long
+/// afterwards as the C side still holds a reference.
 ///
 /// The caller must already have added [`rawrefcount::REFCNT_FROM_PYPY`] to the
 /// mirror's count; that share is what this link is worth.
-pub fn gc_rawrefcount_create_link_pypy(obj: GcRef, mirror: usize) {
-    gc_sync::gc_op(|gc| gc.rawrefcount_create_link_pypy(obj.0, mirror));
+pub fn gc_rawrefcount_create_link_pypy<P, OB>(p: *mut P, ob: *mut OB) {
+    gc_sync::gc_op(|gc| gc.rawrefcount_create_link_pypy(p as usize, ob as usize));
 }
 
-/// `rawrefcount.py:create_link_pyobj` — the other direction: `mirror` owns
-/// `obj`, so no trace pass roots `obj` on the mirror's behalf.
-pub fn gc_rawrefcount_create_link_pyobj(obj: GcRef, mirror: usize) {
-    gc_sync::gc_op(|gc| gc.rawrefcount_create_link_pyobj(obj.0, mirror));
+/// `rawrefcount.py create_link_pyobj` — the other direction: `ob` owns `p`, so
+/// no trace pass roots `p` on the mirror's behalf.
+pub fn gc_rawrefcount_create_link_pyobj<P, OB>(p: *mut P, ob: *mut OB) {
+    gc_sync::gc_op(|gc| gc.rawrefcount_create_link_pyobj(p as usize, ob as usize));
 }
 
-/// `rawrefcount.py:mark_deallocating` — park `marker` in the link slot for the
+/// `rawrefcount.py mark_deallocating` — park `marker` in the link slot for the
 /// duration of a mirror's deallocator, so re-entrant C code asking for the
 /// interpreter object gets the sentinel rather than a freed address.
-pub fn gc_rawrefcount_mark_deallocating(marker: usize, mirror: usize) {
-    gc_sync::gc_op(|gc| gc.rawrefcount_mark_deallocating(marker, mirror));
+pub fn gc_rawrefcount_mark_deallocating<P, OB>(marker: *mut P, ob: *mut OB) {
+    gc_sync::gc_op(|gc| gc.rawrefcount_mark_deallocating(marker as usize, ob as usize));
 }
 
-/// `rawrefcount.py:from_obj` — `obj`'s mirror, or 0.
+/// `rawrefcount.py from_obj` — `p`'s mirror, or null.
 ///
 /// The collector owns this table because it is keyed by an address the
 /// collector moves: a caller-side table would have to be rebuilt after every
@@ -5544,25 +5549,27 @@ pub fn gc_rawrefcount_mark_deallocating(marker: usize, mirror: usize) {
 /// through one, so the answer is "no mirror" without a query.  That is the
 /// state a host that has not started the runtime is in -- an object built
 /// directly, outside any frame, whose type is then asked for a C slot.
-pub fn gc_rawrefcount_from_obj(obj: GcRef) -> usize {
+pub fn gc_rawrefcount_from_obj<OB, P>(p: *mut P) -> *mut OB {
     if !gc_sync::is_initialized() {
-        return 0;
+        return std::ptr::null_mut();
     }
-    gc_sync::gc_query_reentrant(|gc| gc.rawrefcount_from_obj(obj.0))
+    gc_sync::gc_query_reentrant(|gc| gc.rawrefcount_from_obj(p as usize)) as *mut OB
 }
 
-/// `rawrefcount.py:to_obj` — the interpreter object `mirror` links to, null
-/// once the link has been cleared.
-pub fn gc_rawrefcount_to_obj(mirror: usize) -> GcRef {
-    GcRef(gc_sync::gc_query_reentrant(|gc| {
-        gc.rawrefcount_to_obj(mirror)
-    }))
+/// `rawrefcount.py to_obj` — the interpreter object `ob` links to, null once
+/// the link has been cleared.
+///
+/// `incminimark.py rawrefcount_to_obj` reads only the mirror's link word and
+/// touches no collector state, so this goes through `rawrefcount::pyobj`
+/// rather than `gc_sync`: `from_ref` calls it on every C API call.
+pub fn gc_rawrefcount_to_obj<Class, OB>(ob: *mut OB) -> *mut Class {
+    unsafe { (*rawrefcount::pyobj(ob as usize)).ob_link as *mut Class }
 }
 
-/// `rawrefcount.py:next_dead` — pop one mirror whose linked object has died, or
-/// 0 when the queue is empty.
-pub fn gc_rawrefcount_next_dead() -> usize {
-    gc_sync::gc_op(|gc| gc.rawrefcount_next_dead())
+/// `rawrefcount.py next_dead` — pop one mirror whose linked object has died,
+/// or null when the queue is empty.
+pub fn gc_rawrefcount_next_dead<OB>() -> *mut OB {
+    gc_sync::gc_op(|gc| gc.rawrefcount_next_dead()) as *mut OB
 }
 
 /// The next mirror whose finalizer the drain owes a call, or zero.

@@ -57,7 +57,8 @@ pub use rawrefcount::REFCNT_IMMORTAL;
 #[repr(C)]
 pub struct CPyObject {
     pub ob_refcnt: isize,
-    pub ob_pyre_link: PyObjectRef,
+    /// Interpreter object as a word (`rawrefcount.to_obj` recovers it).
+    pub ob_pyre_link: usize,
     pub ob_pyre_pad: usize,
     pub ob_type: *mut CPyTypeObject,
 }
@@ -191,9 +192,9 @@ pub(super) fn ensure_mirror(w_obj: PyObjectRef) -> *mut CPyObject {
             return direct as *mut CPyObject;
         }
     }
-    let existing = majit_gc::gc_rawrefcount_from_obj(majit_ir::GcRef(w_obj as usize));
-    if existing != 0 {
-        return existing as *mut CPyObject;
+    let existing = majit_gc::gc_rawrefcount_from_obj::<CPyObject, _>(w_obj);
+    if !existing.is_null() {
+        return existing;
     }
     if unsafe { pyre_object::is_type(w_obj) } {
         // A type is an instance of its own metatype, so resolving `ob_type`
@@ -219,17 +220,17 @@ pub(super) fn ensure_mirror(w_obj: PyObjectRef) -> *mut CPyObject {
         }
         // Read the link into a local before each allocating call. A
         // closure that borrows `mirror` cannot live across `set_ob_type`.
-        let w_type = unsafe { (*(mirror as *mut CPyObject)).ob_pyre_link };
+        let w_type = unsafe { (*(mirror as *mut CPyObject)).ob_pyre_link as PyObjectRef };
         super::typeobject::describe_interpreter_type(mirror, w_type);
         // `typeobject.py` `type_setup`: the metatype is referenced from
         // here only when it is itself a heap type.
-        let w_type = unsafe { (*(mirror as *mut CPyObject)).ob_pyre_link };
+        let w_type = unsafe { (*(mirror as *mut CPyObject)).ob_pyre_link as PyObjectRef };
         let of_type = type_mirror(w_type);
         unsafe { set_ob_type(&raw mut (*mirror).ob_base.ob_base, of_type) };
         // Only the startup table has a reason to defer this: every base a
         // mirror reached from here can name already has its own mirror, or
         // gets one from this same call a level down.
-        let w_type = unsafe { (*(mirror as *mut CPyObject)).ob_pyre_link };
+        let w_type = unsafe { (*(mirror as *mut CPyObject)).ob_pyre_link as PyObjectRef };
         super::typeobject::finish_interpreter_type(mirror, w_type);
         return mirror as *mut CPyObject;
     }
@@ -245,7 +246,7 @@ pub(super) fn ensure_mirror(w_obj: PyObjectRef) -> *mut CPyObject {
     // before the next one rather than kept in a local: the block's address
     // does not move and the object's does, and the link is what the collector
     // updates.
-    let linked = || unsafe { (*raw).ob_pyre_link };
+    let linked = || unsafe { (*raw).ob_pyre_link as PyObjectRef };
     unsafe { super::typeobject::stamp_ob_size(raw, linked(), size) };
     // The types whose blocks carry fields past the header; every other block
     // this runtime hands out is exactly its header.
@@ -324,7 +325,7 @@ pub(super) fn attach(
     }
     unsafe {
         (*raw).ob_refcnt = refcnt;
-        (*raw).ob_pyre_link = w_obj;
+        (*raw).ob_pyre_link = w_obj as usize;
         (*raw).ob_type = ob_type;
     }
     own_heap_type(ob_type);
@@ -335,7 +336,7 @@ pub(super) fn attach(
 /// Enter a block this layer did not allocate — a `static` here or in the loaded
 /// extension — as `w_obj`'s mirror.  Its header must already be filled.
 pub(super) fn attach_foreign(w_obj: PyObjectRef, raw: *mut CPyObject) {
-    unsafe { (*raw).ob_pyre_link = w_obj };
+    unsafe { (*raw).ob_pyre_link = w_obj as usize };
     enter(w_obj, raw, 0);
 }
 
@@ -354,11 +355,11 @@ pub(super) fn attach_foreign_pyobj(w_obj: PyObjectRef, raw: *mut CPyObject) {
     );
     unsafe {
         (*raw).ob_refcnt += REFCNT_FROM_PYPY;
-        (*raw).ob_pyre_link = w_obj;
+        (*raw).ob_pyre_link = w_obj as usize;
         pyre_object::w_type_set_cpy_ref(w_obj, raw.cast());
     }
     record_block(raw as usize, 0);
-    majit_gc::gc_rawrefcount_create_link_pyobj(majit_ir::GcRef(w_obj as usize), raw as usize);
+    majit_gc::gc_rawrefcount_create_link_pyobj(w_obj, raw);
 }
 
 /// Link a block that already exists to a fresh interpreter object.
@@ -374,9 +375,9 @@ pub(super) fn link_allocated(w_obj: PyObjectRef, raw: *mut CPyObject, refcnt: is
     );
     unsafe {
         (*raw).ob_refcnt = refcnt;
-        (*raw).ob_pyre_link = w_obj;
+        (*raw).ob_pyre_link = w_obj as usize;
     }
-    majit_gc::gc_rawrefcount_create_link_pypy(majit_ir::GcRef(w_obj as usize), raw as usize);
+    majit_gc::gc_rawrefcount_create_link_pypy(w_obj, raw);
 }
 
 /// `pyobject.py:track_reference` — hand the collector the P-link.
@@ -393,7 +394,7 @@ fn enter(w_obj: PyObjectRef, raw: *mut CPyObject, size: usize) {
         unsafe { pyre_object::w_type_set_cpy_ref(w_obj, raw.cast()) };
     }
     record_block(raw as usize, size);
-    majit_gc::gc_rawrefcount_create_link_pypy(majit_ir::GcRef(w_obj as usize), raw as usize);
+    majit_gc::gc_rawrefcount_create_link_pypy(w_obj, raw);
 }
 
 /// How large a mirror of `ob_type` has to be.
@@ -477,9 +478,9 @@ pub(super) fn as_pyobj_existing(w_obj: PyObjectRef) -> *mut CPyObject {
             return direct.cast();
         }
     }
-    let existing = majit_gc::gc_rawrefcount_from_obj(majit_ir::GcRef(w_obj as usize));
-    if existing != 0 {
-        return existing as *mut CPyObject;
+    let existing = majit_gc::gc_rawrefcount_from_obj::<CPyObject, _>(w_obj);
+    if !existing.is_null() {
+        return existing;
     }
     std::ptr::null_mut()
 }
@@ -526,27 +527,49 @@ pub(super) fn weakref_lifeline(raw: *mut CPyObject) -> Option<PyObjectRef> {
     (!object.is_null()).then_some(object)
 }
 
-/// The address parked in a dying mirror's link slot while its deallocator runs
-/// — `pyobject.py w_marker_deallocating`, written by
-/// `cpyext/src/object.c:77` before it calls `tp_dealloc`.
-///
-/// Upstream's marker is a real `W_Root` so that `from_ref` can compare against
-/// it and report a specific fatal error.  Nothing here needs an object: the
-/// address only has to be recognisable and never equal to a live one, and an
-/// address inside this module's own image is both.
-fn deallocating_marker() -> usize {
-    static MARKER: u8 = 0;
-    &raw const MARKER as usize
+/// `pyobject.py w_marker_deallocating` — a real interpreter object allocated
+/// once, never exposed to Python. `from_ref` compares by identity.
+#[repr(C)]
+struct WMarkerDeallocating {
+    header: pyre_object::PyObject,
+}
+
+impl pyre_object::lltype::GcType for WMarkerDeallocating {
+    fn type_id() -> u32 {
+        pyre_object::lltype::TypeIdCell::UNASSIGNED
+    }
+    const SIZE: usize = std::mem::size_of::<Self>();
+}
+
+static DEALLOCATING_MARKER: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
+fn w_marker_deallocating() -> PyObjectRef {
+    *DEALLOCATING_MARKER.get_or_init(|| {
+        pyre_object::lltype::malloc_typed_immortal(WMarkerDeallocating {
+            header: pyre_object::PyObject::EMPTY,
+        }) as usize
+    }) as PyObjectRef
 }
 
 /// Whether `raw`'s deallocator is running -- its link slot holds the marker
 /// [`dealloc`] parks there for the duration.
 ///
 /// An entry point a deallocator is written to call is handed a mirror in
-/// exactly this state, and has to tell it apart from a NULL: reading the
-/// object out of it through [`from_ref`] answers null for both.
+/// exactly this state, and has to tell it apart from a NULL: [`from_ref`]
+/// fatals on the marker, so callers that only need the presence test use
+/// [`pyobj_has_w_obj`] or this predicate.
 pub(super) fn is_deallocating(raw: *mut CPyObject) -> bool {
-    !raw.is_null() && unsafe { (*raw).ob_pyre_link } as usize == deallocating_marker()
+    !raw.is_null() && unsafe { (*raw).ob_pyre_link } == w_marker_deallocating() as usize
+}
+
+/// `pyobject.py pyobj_has_w_obj` — a live interpreter object is linked, and
+/// it is not the deallocating marker.
+pub(super) fn pyobj_has_w_obj(pyobj: *mut CPyObject) -> bool {
+    if pyobj.is_null() {
+        return false;
+    }
+    let w_obj = majit_gc::gc_rawrefcount_to_obj::<pyre_object::PyObject, _>(pyobj);
+    !w_obj.is_null() && w_obj != w_marker_deallocating()
 }
 
 /// `pyobject.py:330-337` — build the interpreter object of a mirror that has
@@ -563,7 +586,7 @@ pub(super) fn is_deallocating(raw: *mut CPyObject) -> bool {
 /// `raw` must be null or a live mirror.  Building the object allocates, so no
 /// unpinned interpreter object may be held across this.
 pub(super) unsafe fn realize(raw: *mut CPyObject) {
-    if raw.is_null() || !unsafe { (*raw).ob_pyre_link }.is_null() {
+    if raw.is_null() || unsafe { (*raw).ob_pyre_link } != 0 {
         return;
     }
     super::unicodeobject::realize_pending(raw);
@@ -574,11 +597,9 @@ pub(super) unsafe fn realize(raw: *mut CPyObject) {
 /// `pyobject.py:from_ref` — the interpreter object a mirror links to,
 /// [`realize`]d first if it has none yet.
 ///
-/// Null once the collector has cleared the link, and null while the mirror's
-/// deallocator runs: `tp_dealloc` calling back into an API that would rebuild
-/// the interpreter object is what upstream fatally errors on
-/// (`pyobject.py`), because the object it would hand back is being
-/// freed.  Returning null makes the caller take its own not-found path instead.
+/// A dying mirror (link slot holds [`w_marker_deallocating`]) is a fatal
+/// error: `tp_dealloc` calling back into an API that would rebuild the
+/// interpreter object is what `pyobject.py from_ref` aborts on.
 ///
 /// # Safety
 /// `raw` must be null or a live mirror.  The result is only valid until the
@@ -592,15 +613,52 @@ pub unsafe fn from_ref(raw: *mut CPyObject) -> PyObjectRef {
     if raw.is_null() {
         return PY_NULL;
     }
-    let link = unsafe { (*raw).ob_pyre_link };
-    if link.is_null() {
-        unsafe { realize(raw) };
-        return unsafe { (*raw).ob_pyre_link };
+    let w_obj = majit_gc::gc_rawrefcount_to_obj::<pyre_object::PyObject, _>(raw);
+    if !w_obj.is_null() {
+        if w_obj != w_marker_deallocating() {
+            return w_obj;
+        }
+        let type_name = ob_type_tp_name(raw);
+        super::pyerrors::fatal_error(
+            None,
+            &format!(
+                "*** Invalid usage of a dying CPython object ***\n\
+                 \n\
+                 cpyext, the emulation layer, detected that while it is calling\n\
+                 an object's tp_dealloc, the C code calls back a function that\n\
+                 tries to recreate the PyPy version of the object.  Usually it\n\
+                 means that tp_dealloc calls some general PyXxx() API.  It is\n\
+                 a dangerous and potentially buggy thing to do: even in CPython\n\
+                 the PyXxx() function could, in theory, cause a reference to the\n\
+                 object to be taken and stored somewhere, for an amount of time\n\
+                 exceeding tp_dealloc itself.  Afterwards, the object will be\n\
+                 freed, making that reference point to garbage.\n\
+                 >>> PyPy could contain some workaround to still work if\n\
+                 you are lucky, but it is not done so far; better fix the bug in\n\
+                 the CPython extension.\n\
+                 >>> This object is of type '{type_name}'"
+            ),
+        );
     }
-    if link as usize == deallocating_marker() {
-        return PY_NULL;
+    unsafe { realize(raw) };
+    majit_gc::gc_rawrefcount_to_obj(raw)
+}
+
+fn ob_type_tp_name(raw: *mut CPyObject) -> String {
+    if raw.is_null() {
+        return String::new();
     }
-    link
+    let ob_type = unsafe { (*raw).ob_type };
+    if ob_type.is_null() {
+        return String::new();
+    }
+    let tp_name = unsafe { (*ob_type).tp_name };
+    if tp_name.is_null() {
+        return String::new();
+    }
+    unsafe { std::ffi::CStr::from_ptr(tp_name) }
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// `pyobject.py incref`.
@@ -642,7 +700,7 @@ pub unsafe fn decref(raw: *mut CPyObject) {
         "decref of a mirror with no references left"
     );
     debug_assert!(
-        unsafe { (*raw).ob_pyre_link.is_null() } || unsafe { (*raw).ob_refcnt } > REFCNT_FROM_PYPY,
+        unsafe { (*raw).ob_pyre_link == 0 } || unsafe { (*raw).ob_refcnt } > REFCNT_FROM_PYPY,
         "a linked mirror must not be decrefed below the link share"
     );
     unsafe { (*raw).ob_refcnt -= 1 };
@@ -668,7 +726,7 @@ unsafe fn dealloc(raw: *mut CPyObject) {
     // out and leave the object alive; the marker is only in force for the
     // duration of the deallocator.
     let link = unsafe { (*raw).ob_pyre_link };
-    majit_gc::gc_rawrefcount_mark_deallocating(deallocating_marker(), address);
+    majit_gc::gc_rawrefcount_mark_deallocating(w_marker_deallocating(), raw);
     // Everything this layer holds on the mirror's behalf goes before
     // `tp_dealloc` can free the block out from under it.  A borrow it owns may
     // be the last reference to its own container, so that recursion runs here.
@@ -773,7 +831,7 @@ pub(super) fn allocate_raw(size: usize, zeroed: bool) -> *mut std::ffi::c_void {
         unsafe {
             (raw as *mut CPyObject).write(CPyObject {
                 ob_refcnt: 0,
-                ob_pyre_link: PY_NULL,
+                ob_pyre_link: 0,
                 ob_pyre_pad: 0,
                 ob_type: std::ptr::null_mut(),
             })
@@ -838,7 +896,7 @@ pub(super) unsafe fn free_block(raw: *mut CPyObject) {
         return;
     };
     unsafe {
-        (*raw).ob_pyre_link = PY_NULL;
+        (*raw).ob_pyre_link = 0;
         (*raw).ob_refcnt = 0;
     }
     if block.size != 0 {
@@ -874,7 +932,7 @@ pub fn drain_dead() {
     // all.
     super::gc::clear_garbage();
     loop {
-        let raw = majit_gc::gc_rawrefcount_next_dead() as *mut CPyObject;
+        let raw = majit_gc::gc_rawrefcount_next_dead::<CPyObject>();
         if raw.is_null() {
             return;
         }
@@ -1227,7 +1285,7 @@ fn schedule_drain() {
 const fn immortal() -> CPyObject {
     CPyObject {
         ob_refcnt: REFCNT_IMMORTAL,
-        ob_pyre_link: PY_NULL,
+        ob_pyre_link: 0,
         ob_pyre_pad: 0,
         ob_type: std::ptr::null_mut(),
     }
@@ -1276,7 +1334,7 @@ pub fn init_singletons() {
         (&raw mut _Py_EllipsisObject, pyre_object::w_ellipsis()),
     ];
     for (raw, w_obj) in bound {
-        if unsafe { !(*raw).ob_pyre_link.is_null() } {
+        if unsafe { (*raw).ob_pyre_link != 0 } {
             continue;
         }
         attach_foreign(w_obj, raw);
@@ -1285,7 +1343,7 @@ pub fn init_singletons() {
     // lock, and a singleton's type mirror is an ordinary synthesized mirror.
     for (raw, _) in bound {
         if unsafe { (*raw).ob_type.is_null() } {
-            let of_type = type_mirror(unsafe { (*raw).ob_pyre_link });
+            let of_type = type_mirror(unsafe { (*raw).ob_pyre_link as PyObjectRef });
             unsafe { set_ob_type(raw, of_type) };
         }
     }

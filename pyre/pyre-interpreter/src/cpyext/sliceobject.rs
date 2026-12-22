@@ -92,7 +92,7 @@ pub(super) fn attach(raw: *mut CPyObject, w_obj: PyObjectRef) {
     // `make_ref` allocates, so the slice is read back through the mirror
     // before each bound rather than kept in a local: the block's address does
     // not move and the slice's does.
-    let slice = || unsafe { (*raw).ob_pyre_link };
+    let slice = || unsafe { (*raw).ob_pyre_link as PyObjectRef };
     let start = pyobject::make_ref(unsafe { pyre_object::sliceobject::w_slice_get_start(slice()) });
     let stop = pyobject::make_ref(unsafe { pyre_object::sliceobject::w_slice_get_stop(slice()) });
     let step = pyobject::make_ref(unsafe { pyre_object::sliceobject::w_slice_get_step(slice()) });

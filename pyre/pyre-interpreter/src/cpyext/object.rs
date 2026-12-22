@@ -1138,6 +1138,9 @@ pub unsafe extern "C" fn PyObject_VisitManagedDict(
 /// void, so an error recorded here would be found by whoever calls next.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PyObject_ClearManagedDict(object: *mut CPyObject) {
+    if !pyobject::pyobj_has_w_obj(object) {
+        return;
+    }
     let object = unsafe { pyobject::from_ref(object) };
     if object.is_null() {
         return;

@@ -5044,12 +5044,12 @@ impl MiniMarkGC {
 
     /// incminimark.py `rawrefcount_mark_deallocating`.
     ///
-    /// `marker` is not a GC object: it is the sentinel
-    /// [`Self::rawrefcount_to_obj`] hands back while a mirror's deallocator
-    /// runs, so C code that re-enters and asks for the interpreter object gets
-    /// something it can recognise instead of a freed address.  A mirror is off
+    /// `marker` is the immortal object [`Self::rawrefcount_to_obj`] hands back
+    /// while a mirror's deallocator runs, so C code that re-enters and asks for
+    /// the interpreter object gets something it can recognise instead of a
+    /// freed address.  A mirror is off
     /// every list by the time this is called, so no trace pass can mistake the
-    /// sentinel for a reference.
+    /// marker for a reference.
     pub fn rawrefcount_mark_deallocating(&mut self, marker: usize, mirror: usize) {
         debug_assert!(self.rrc.enabled, "rawrefcount.init not called");
         unsafe { (*rawrefcount::pyobj(mirror)).ob_link = marker };

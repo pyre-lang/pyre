@@ -6601,10 +6601,10 @@ fn analyze_pipeline_from_module_paths(
         // `gc_rawrefcount_enabled` is the port's query for whether
         // `rawrefcount.init` has run, which `pyobject.py as_pyobj` does
         // not need upstream. `gc_rawrefcount_next_finalize` is the
-        // port's finalizer queue beside `next_dead`. The six upstream
+        // port's finalizer queue beside `next_dead`. The seven upstream
         // wrappers (`from_obj`, `to_obj`, `create_link_pypy`,
-        // `create_link_pyobj`, `mark_deallocating`, `next_dead`) go
-        // through the ExtRegistryEntry shape
+        // `create_link_pyobj`, `mark_deallocating`, `next_dead`, `init`)
+        // go through the ExtRegistryEntry shape
         // (`rawrefcount.py Entry.specialize_call`) to the
         // `gc_rawrefcount_*` llops. Mirror addresses on these two
         // remaining stubs are native words (`u64`, as for

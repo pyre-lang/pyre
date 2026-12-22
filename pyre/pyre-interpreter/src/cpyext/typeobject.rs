@@ -318,7 +318,7 @@ const fn immortal_type() -> CPyTypeObject {
         ob_base: CPyVarObject {
             ob_base: CPyObject {
                 ob_refcnt: REFCNT_IMMORTAL,
-                ob_pyre_link: pyre_object::PY_NULL,
+                ob_pyre_link: 0,
                 ob_pyre_pad: 0,
                 ob_type: std::ptr::null_mut(),
             },
@@ -429,7 +429,7 @@ macro_rules! type_mirrors {
             // otherwise have a second block synthesized for it.
             for &(mirror, w_type) in bound {
                 let header = unsafe { &raw mut (*mirror).ob_base.ob_base };
-                if w_type.is_null() || unsafe { !(*header).ob_pyre_link.is_null() } {
+                if w_type.is_null() || unsafe { (*header).ob_pyre_link != 0 } {
                     continue;
                 }
                 pyobject::attach_foreign(w_type, header);
@@ -445,7 +445,7 @@ macro_rules! type_mirrors {
             // synthesize a block for a type that is about to be bound here.
             for &(mirror, _) in bound {
                 let header = unsafe { &raw mut (*mirror).ob_base.ob_base };
-                let w_type = unsafe { (*header).ob_pyre_link };
+                let w_type = unsafe { (*header).ob_pyre_link as PyObjectRef };
                 if w_type.is_null() || unsafe { !(*header).ob_type.is_null() } {
                     continue;
                 }
@@ -7450,7 +7450,7 @@ pub unsafe extern "C" fn PyObject_Init(
         std::ptr::null_mut()
     };
     unsafe { pyobject::exchange_ob_type(object, tp, previous) };
-    if stamped && unsafe { !(*object).ob_pyre_link.is_null() } {
+    if stamped && unsafe { (*object).ob_pyre_link != 0 } {
         return object;
     }
     let w_type = interpreter_type(tp);

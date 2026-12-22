@@ -73,7 +73,7 @@ pub unsafe extern "C" fn PyBytes_FromStringAndSize(
         // One reference, the caller's; no link share, because there is nothing
         // linked yet.
         (*raw).ob_refcnt = 1;
-        (*raw).ob_pyre_link = pyre_object::PY_NULL;
+        (*raw).ob_pyre_link = 0;
         (*raw).ob_type = ob_type;
         // `pyobject.py` sets `c_ob_size` as it allocates, so `Py_SIZE`
         // answers the requested length while C is still writing the buffer.
@@ -155,7 +155,7 @@ pub unsafe extern "C" fn _PyBytes_Resize(pv: *mut *mut CPyObject, newsize: isize
     let pending = pending_buffer(raw).map(|(_, length)| length);
     let current = match pending {
         Some(length) => Some(length),
-        None if raw.is_null() => None,
+        None if raw.is_null() || pyobject::is_deallocating(raw) => None,
         None => argument(raw)
             .filter(|&value| unsafe { pyre_object::bytesobject::is_bytes(value) })
             .map(|value| unsafe { pyre_object::bytesobject::w_bytes_len(value) }),
@@ -489,7 +489,13 @@ pub unsafe extern "C" fn PyBytes_FromObject(object: *mut CPyObject) -> *mut CPyO
 /// `object` must be a live `bytes` mirror.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PyBytes_AS_STRING(object: *mut std::ffi::c_void) -> *mut c_char {
-    unsafe { PyBytes_AsString(object as *mut CPyObject) }
+    let raw = object as *mut CPyObject;
+    // The buffer is dropped with the mirror's other entries before
+    // `tp_dealloc` runs, so a dying mirror has none left to answer with.
+    if pyobject::is_deallocating(raw) {
+        return std::ptr::null_mut();
+    }
+    unsafe { PyBytes_AsString(raw) }
 }
 
 #[unsafe(no_mangle)]

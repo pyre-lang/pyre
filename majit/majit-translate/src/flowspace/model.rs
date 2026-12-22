@@ -2940,7 +2940,7 @@ impl HostEnv {
             "add_memory_pressure",
             HostObject::new_builtin_callable(crate::runtime_names::modules::ADD_MEMORY_PRESSURE),
         );
-        // `rawrefcount.py Entry.specialize_call` for the six upstream
+        // `rawrefcount.py Entry.specialize_call` for the seven upstream
         // wrappers. `canonical_dedup_key` keeps the `majit_gc` crate
         // root (this `gc_module` overwrites the earlier
         // `HostObject::new_module("majit_gc")` insert), so Layer-3b
@@ -2978,6 +2978,10 @@ impl HostEnv {
             HostObject::new_builtin_callable(
                 crate::runtime_names::modules::GC_RAWREFCOUNT_NEXT_DEAD,
             ),
+        );
+        gc_module.module_set(
+            "gc_rawrefcount_init",
+            HostObject::new_builtin_callable(crate::runtime_names::modules::GC_RAWREFCOUNT_INIT),
         );
 
         // `majit_gc::header::alloc_varsize_with_gc_header[_immortal][_zeroed]`

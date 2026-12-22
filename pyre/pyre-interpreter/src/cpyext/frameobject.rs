@@ -305,7 +305,7 @@ pub unsafe extern "C" fn PyFrame_New(
         // One reference, the caller's; no link share, because there is nothing
         // linked yet.
         (*raw).ob_refcnt = 1;
-        (*raw).ob_pyre_link = PY_NULL;
+        (*raw).ob_pyre_link = 0;
         (*raw).ob_type = ob_type;
     }
     PENDING.lock().insert(hold(raw as usize));

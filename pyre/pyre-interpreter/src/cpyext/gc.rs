@@ -131,7 +131,7 @@ pub(super) fn track(raw: *mut CPyObject) {
     // reach here -- `PyType_GenericAlloc` and `PyObject_Init` -- link the block
     // first; the test is what keeps [`clear_garbage`] able to read a cleared
     // link as "the collector freed this one's object".
-    if unsafe { (*raw).ob_pyre_link }.is_null() {
+    if unsafe { (*raw).ob_pyre_link } == 0 {
         return;
     }
     TRACKED.lock().insert(hold(raw as usize));
@@ -308,7 +308,7 @@ pub(super) fn clear_garbage() {
     let garbage: Vec<*mut CPyObject> = tracked_blocks()
         .into_iter()
         .map(|block| block as *mut CPyObject)
-        .filter(|&raw| unsafe { (*raw).ob_pyre_link }.is_null() && tp_clear_of(raw).is_some())
+        .filter(|&raw| unsafe { (*raw).ob_pyre_link } == 0 && tp_clear_of(raw).is_some())
         .collect();
     if garbage.is_empty() {
         return;

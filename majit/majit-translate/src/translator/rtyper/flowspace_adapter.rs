@@ -3385,6 +3385,11 @@ enum FunctionPathHighLevel<'a> {
     IterNext,
     CoreMinMax(&'static str),
     CastPointer,
+    /// `gc_rawrefcount_{from_obj,to_obj,next_dead}` — one variant for the
+    /// three typed wrappers (`rawrefcount.py` `Entry`). Payload is the
+    /// `runtime_names` qualname so the emit arm can tell `to_obj`
+    /// (class PBC) from `from_obj` / `next_dead` (raw Ptr LowLevelType).
+    RawrefcountTyped(&'static str),
     CastInstance,
     CastAddress,
     BuiltinShim(&'static str),
@@ -3442,6 +3447,20 @@ fn gc_root_reload_analyser(segments: &[String]) -> Option<&'static str> {
 
 fn is_single_segment(segments: &[String], name: &str) -> bool {
     segments.len() == 1 && segments[0] == name
+}
+
+fn rawrefcount_typed_qualname(segments: &[String]) -> Option<&'static str> {
+    use crate::runtime_names::modules;
+    let path = segments.join(".").replace("::", ".");
+    if path == modules::GC_RAWREFCOUNT_FROM_OBJ {
+        Some(modules::GC_RAWREFCOUNT_FROM_OBJ)
+    } else if path == modules::GC_RAWREFCOUNT_TO_OBJ {
+        Some(modules::GC_RAWREFCOUNT_TO_OBJ)
+    } else if path == modules::GC_RAWREFCOUNT_NEXT_DEAD {
+        Some(modules::GC_RAWREFCOUNT_NEXT_DEAD)
+    } else {
+        None
+    }
 }
 
 fn is_jit_force_virtualizable_segments(segments: &[String]) -> bool {
@@ -3588,6 +3607,9 @@ fn function_path_high_level_kind<'a>(
     }
     if is_single_segment(segments, "__cast_pointer") {
         return Some(FunctionPathHighLevel::CastPointer);
+    }
+    if let Some(qualname) = rawrefcount_typed_qualname(segments) {
+        return Some(FunctionPathHighLevel::RawrefcountTyped(qualname));
     }
     if is_single_segment(segments, shims::CAST_INSTANCE) {
         return Some(FunctionPathHighLevel::CastInstance);
@@ -3830,6 +3852,58 @@ fn emit_function_path_high_level_op(
                 class_host,
             ))));
             call_args.push(arg_hls[0].clone());
+            Ok(vec![FlowspaceOp::new("simple_call", call_args, result)])
+        }
+        FunctionPathHighLevel::RawrefcountTyped(qualname) => {
+            use crate::annotator::model::SomeValue;
+            use crate::runtime_names::modules;
+            let Some((root_hl, operands)) = arg_hls.split_last() else {
+                return Err(TyperError::message(format!(
+                    "{qualname} requires a trailing constant type root"
+                )));
+            };
+            let root = match root_hl {
+                Hlvalue::Constant(c) => c.value.as_pystr().ok_or_else(|| {
+                    TyperError::message(format!("{qualname} type root must be a constant string"))
+                })?,
+                _ => {
+                    return Err(TyperError::message(format!(
+                        "{qualname} type root must be a Constant"
+                    )));
+                }
+            };
+            let type_const = if qualname == modules::GC_RAWREFCOUNT_TO_OBJ {
+                let class_host = call_registry.bookkeeper().intern_class_by_qualname(root);
+                ConstValue::HostObject(class_host)
+            } else {
+                let s_ptr = call_registry
+                    .bookkeeper()
+                    .raw_struct_ptr_annotation(root)
+                    .ok_or_else(|| {
+                        TyperError::message(format!(
+                            "raw_struct_ptr_annotation has no Ptr for {root}"
+                        ))
+                    })?;
+                let SomeValue::Ptr(s_ptr) = s_ptr else {
+                    return Err(TyperError::message(format!(
+                        "raw_struct_ptr_annotation({root}) is not a SomePtr"
+                    )));
+                };
+                ConstValue::LowLevelType(Box::new(LowLevelType::Ptr(Box::new(s_ptr.ll_ptrtype))))
+            };
+            let leaf = qualname.rsplit('.').next().unwrap_or(qualname);
+            let callable_host = HOST_ENV
+                .import_module(modules::GC)
+                .and_then(|m| m.module_get(leaf))
+                .ok_or_else(|| {
+                    TyperError::message(format!("HOST_ENV majit_gc must expose {leaf}"))
+                })?;
+            let mut call_args = Vec::with_capacity(operands.len() + 2);
+            call_args.push(Hlvalue::Constant(Constant::new(ConstValue::HostObject(
+                callable_host,
+            ))));
+            call_args.push(Hlvalue::Constant(Constant::new(type_const)));
+            call_args.extend(operands.iter().cloned());
             Ok(vec![FlowspaceOp::new("simple_call", call_args, result)])
         }
         FunctionPathHighLevel::CastInstance => {
@@ -16465,6 +16539,155 @@ mod tests {
             .bookkeeper()
             .intern_class_by_qualname("W_CastTarget");
         assert_eq!(class_host, &interned);
+        assert!(matches!(lowered.args[2], Hlvalue::Variable(ref v) if *v == operand));
+    }
+
+    #[test]
+    fn translate_op_rawrefcount_to_obj_emits_constant_first_simple_call() {
+        // Trailing ByteStr root rebuilds `simple_call(callable, Class, operand)`
+        // (`rawrefcount.py` `Entry(to_obj)` argument order).
+        let mut value_map: HashMap<Variable, Hlvalue> = HashMap::new();
+        let mut graph = LegacyGraph::new("translate_op_fixture");
+        let vars = mint_vars(&mut graph, 10);
+        let operand = Variable::new();
+        value_map.insert(vars[1].clone(), Hlvalue::Variable(operand.clone()));
+        value_map.insert(vars[2].clone(), Hlvalue::Variable(Variable::new()));
+        let op = SpaceOperation {
+            result: Some(vars[2].clone()),
+            kind: OpKind::Call {
+                target: crate::model::CallTarget::function_path([
+                    "majit_gc",
+                    "gc_rawrefcount_to_obj",
+                ]),
+                args: vec![
+                    crate::model::LinkArg::from(vars[1].clone()),
+                    crate::model::LinkArg::from(ConstValue::byte_str("W_ToObjTarget")),
+                ],
+                result_ty: ValueType::Ref(Some("W_ToObjTarget".into())),
+            },
+        };
+        let registry = empty_call_registry();
+        let translated = translate_op(&op, &value_map, &registry)
+            .expect("gc_rawrefcount_to_obj must lower to simple_call");
+        assert_eq!(translated.len(), 1);
+        let lowered = &translated[0];
+        assert_eq!(lowered.opname, "simple_call");
+        assert_eq!(lowered.args.len(), 3);
+        let Hlvalue::Constant(ref callable) = lowered.args[0] else {
+            panic!("simple_call callable must be a Constant");
+        };
+        let ConstValue::HostObject(ref host) = callable.value else {
+            panic!("callable must be ConstValue::HostObject");
+        };
+        let expected = HOST_ENV
+            .import_module(crate::runtime_names::modules::GC)
+            .and_then(|m| m.module_get("gc_rawrefcount_to_obj"))
+            .expect("populate_host_env must register gc_rawrefcount_to_obj");
+        assert_eq!(host, &expected);
+        let Hlvalue::Constant(ref class_const) = lowered.args[1] else {
+            panic!("TYPE must be a Constant");
+        };
+        let ConstValue::HostObject(ref class_host) = class_const.value else {
+            panic!("to_obj TYPE must be ConstValue::HostObject");
+        };
+        let interned = registry
+            .bookkeeper()
+            .intern_class_by_qualname("W_ToObjTarget");
+        assert_eq!(class_host, &interned);
+        assert!(matches!(lowered.args[2], Hlvalue::Variable(ref v) if *v == operand));
+    }
+
+    #[test]
+    fn translate_op_rawrefcount_from_obj_emits_constant_first_simple_call() {
+        // Trailing ByteStr root rebuilds `simple_call(callable, OB_PTR_TYPE, p)`
+        // (`rawrefcount.py` `Entry(from_obj)` argument order).
+        use crate::translator::rtyper::lltypesystem::lltype::GcKind;
+        let owner = "CPyObject";
+        let owner_id = majit_ir::descr::StructId::from_canonical(owner);
+        let _ids =
+            crate::test_support::register_struct_ids_serialized(std::collections::HashMap::from([
+                (owner.to_string(), Some(owner_id)),
+            ]));
+        let bk = Rc::new(Bookkeeper::new());
+        let mut fields = crate::front::StructFieldRegistry::default();
+        fields.fields.insert(
+            owner.to_string(),
+            vec![("ob_refcnt".into(), "isize".into())],
+        );
+        bk.set_struct_fields(Rc::new(fields));
+        let mut cc = crate::call::CallControl::new();
+        cc.set_struct_layout(
+            owner_id,
+            crate::call::StructLayout {
+                size: 16,
+                align: 8,
+                gckind: GcKind::Raw,
+                repr_transparent: false,
+                fields: vec![],
+                host: None,
+                ll_struct: std::cell::RefCell::new(None),
+                ll_struct_by_args: std::cell::RefCell::new(std::collections::HashMap::new()),
+            },
+        );
+        bk.set_struct_layouts(cc.struct_layouts_handle());
+        let registry = CallRegistry::new(bk);
+
+        let mut value_map: HashMap<Variable, Hlvalue> = HashMap::new();
+        let mut graph = LegacyGraph::new("translate_op_fixture");
+        let vars = mint_vars(&mut graph, 10);
+        let operand = Variable::new();
+        value_map.insert(vars[1].clone(), Hlvalue::Variable(operand.clone()));
+        value_map.insert(vars[2].clone(), Hlvalue::Variable(Variable::new()));
+        let op = SpaceOperation {
+            result: Some(vars[2].clone()),
+            kind: OpKind::Call {
+                target: crate::model::CallTarget::function_path([
+                    "majit_gc",
+                    "gc_rawrefcount_from_obj",
+                ]),
+                args: vec![
+                    crate::model::LinkArg::from(vars[1].clone()),
+                    crate::model::LinkArg::from(ConstValue::byte_str(owner)),
+                ],
+                result_ty: ValueType::Int,
+            },
+        };
+        let translated = translate_op(&op, &value_map, &registry)
+            .expect("gc_rawrefcount_from_obj must lower to simple_call");
+        assert_eq!(translated.len(), 1);
+        let lowered = &translated[0];
+        assert_eq!(lowered.opname, "simple_call");
+        assert_eq!(lowered.args.len(), 3);
+        let Hlvalue::Constant(ref callable) = lowered.args[0] else {
+            panic!("simple_call callable must be a Constant");
+        };
+        let ConstValue::HostObject(ref host) = callable.value else {
+            panic!("callable must be ConstValue::HostObject");
+        };
+        let expected = HOST_ENV
+            .import_module(crate::runtime_names::modules::GC)
+            .and_then(|m| m.module_get("gc_rawrefcount_from_obj"))
+            .expect("populate_host_env must register gc_rawrefcount_from_obj");
+        assert_eq!(host, &expected);
+        let Hlvalue::Constant(ref type_const) = lowered.args[1] else {
+            panic!("TYPE must be a Constant");
+        };
+        let ConstValue::LowLevelType(ll) = &type_const.value else {
+            panic!("from_obj TYPE must be ConstValue::LowLevelType");
+        };
+        let s_ptr = registry
+            .bookkeeper()
+            .raw_struct_ptr_annotation(owner)
+            .expect("raw CPyObject layout yields SomePtr");
+        let crate::annotator::model::SomeValue::Ptr(s_ptr) = s_ptr else {
+            panic!("raw_struct_ptr_annotation must be SomePtr");
+        };
+        assert_eq!(
+            **ll,
+            crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Ptr(Box::new(
+                s_ptr.ll_ptrtype
+            ))
+        );
         assert!(matches!(lowered.args[2], Hlvalue::Variable(ref v) if *v == operand));
     }
 

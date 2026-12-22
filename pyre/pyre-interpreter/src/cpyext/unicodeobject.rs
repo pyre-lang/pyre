@@ -305,7 +305,7 @@ pub unsafe extern "C" fn PyUnicode_New(size: isize, maxchar: Py_UCS4) -> *mut CP
         // One reference, the caller's; no link share, because there is nothing
         // linked yet.
         (*raw).ob_refcnt = 1;
-        (*raw).ob_pyre_link = pyre_object::PY_NULL;
+        (*raw).ob_pyre_link = 0;
         (*raw).ob_type = ob_type;
     }
     BLOCKS.lock().insert(
