@@ -7582,6 +7582,18 @@ impl<S: JitState> JitDriver<S> {
         }
         // No blackhole runs before this entry, so its replay is the one that
         // owes the guard's deferred writes to the heap.
+        //
+        // A false return here means no pending field reached a
+        // pre-existing heap object: `start_bridge_tracing` declined
+        // before `_prepare_pendingfields`, or
+        // `apply_state_independent_bridge_resume` returned false after
+        // `replay_pending_fields` phase 1. The executing
+        // `BridgeVirtualCache` does not allocate virtuals at construction;
+        // `materialize_bridge_virtual` writes only the object `allocate`
+        // / `bh_new` just returned. A fresh allocation the deadframe
+        // reader repeats is not a double apply of an observable write.
+        // The deadframe blackhole is then the only applier of the
+        // guard's deferred stores.
         if !self.start_bridge_tracing(descr_arc, state, env, raw_values, target_pc, true, &[]) {
             return None;
         }
@@ -12652,9 +12664,9 @@ impl<S: JitState> JitDriver<S> {
     /// The function-entry door's whole answer, from one walk of the cell chain.
     ///
     /// `resolved` is the one `JitCell.get_jitcell` / `lookup_chain` walk
-    /// [`Self::resolve_jit_cell`] already did. `green_key_hash` on
-    /// that value reconstructs structured greens only when the optional veto
-    /// is installed.
+    /// [`Self::resolve_jit_cell`] already did. `greenargs` is this
+    /// invocation's greens (`warmspot.py ll_portal_runner` →
+    /// `warmstate.py maybe_compile_and_run` → `confirm_enter_jit(*args)`).
     ///
     /// `warmstate.py maybe_compile_and_run` with
     /// `increment_function_threshold` is bound on this driver's
@@ -12664,6 +12676,7 @@ impl<S: JitState> JitDriver<S> {
         resolved: ResolvedJitCell,
         code_slot: usize,
         pc: usize,
+        greenargs: (&[i64], &[majit_ir::GreenType]),
         reds: &[Value],
     ) -> FunctionEntryStep {
         self.meta_shared.function_entry_step_on_driver(
@@ -12671,7 +12684,7 @@ impl<S: JitState> JitDriver<S> {
             resolved,
             code_slot,
             pc,
-            None,
+            Some(greenargs),
             reds,
         )
     }
@@ -14461,6 +14474,12 @@ impl<S: JitState> JitDriver<S> {
                     .meta
                     .apply_state_independent_bridge_resume(descr_arc, bfm, &mut reader)
                 {
+                    // False means `replay_pending_fields` phase 1 declined:
+                    // no pending field reached a pre-existing heap object.
+                    // Virtual materialization may have allocated; those
+                    // `setfields` write only a freshly allocated object
+                    // (`VirtualInfo.allocate` / `VStructInfo.allocate` /
+                    // `AbstractVArrayInfo.allocate`).
                     drop(reader);
                     attempt
                         .meta
@@ -23077,6 +23096,369 @@ mod tests {
              last={last}"
         );
         assert_eq!(last, 42);
+    }
+
+    /// Copies the guard's `fail_arg_types` so a TAGBOX pending operand can
+    /// decode. `IncompletePendingState` asserts the vector is empty.
+    struct RuntimeIncompletePendingState;
+    impl JitState for RuntimeIncompletePendingState {
+        type Meta = ();
+        type Sym = ();
+        type Env = ();
+        fn build_meta(&self, _: usize, _: &()) {}
+        fn extract_live(&mut self, _: &()) -> Vec<i64> {
+            vec![0]
+        }
+        fn create_sym(_: &(), _: usize) {}
+        fn is_compatible(&self, _: &()) -> bool {
+            true
+        }
+        fn restore(&mut self, _: &(), _: &[i64]) {}
+        fn collect_jump_args(_: &()) -> Vec<OpRef> {
+            vec![]
+        }
+        fn validate_close(_: &(), _: &()) -> bool {
+            true
+        }
+        fn rebuild_from_resumedata(
+            _: &mut (),
+            fail_arg_types: &[Type],
+            storage: Option<&Arc<crate::resume::ResumeStorage>>,
+        ) -> Option<crate::ResumeDataResult> {
+            Some(crate::ResumeDataResult {
+                frames: vec![majit_ir::resumedata::RebuiltFrame {
+                    jitcode_index: 0,
+                    pc: 0,
+                    values: vec![],
+                }]
+                .into(),
+                virtualizable_boxes: vec![].into(),
+                virtualref_values: vec![].into(),
+                storage: storage.cloned(),
+                num_failargs: fail_arg_types.len() as i32,
+                fail_arg_types: fail_arg_types.to_vec().into(),
+            })
+        }
+    }
+
+    /// Two Int setfields on one heap struct. The first is TAGCONST/TAGCONST
+    /// and resolves. The second's value is a `VRawSliceInfo` of TAGBOX 0:
+    /// type-correct (`Int`) so `pending_field_can_apply` admits the guard,
+    /// but `operand_concrete` of the unstamped `INT_ADD` is `None`.
+    fn attach_runtime_incomplete_pending_setfields(
+        descr: &std::sync::Arc<dyn majit_ir::Descr>,
+        heap_ptr: i64,
+        value: i64,
+    ) {
+        let fd = descr
+            .as_fail_descr()
+            .expect("compiled guard is a FailDescr");
+        let field0 = std::sync::Arc::new(majit_ir::descr::SimpleFieldDescr::new(
+            0,
+            0,
+            8,
+            Type::Int,
+            false,
+        )) as majit_ir::DescrRef;
+        let field1 = std::sync::Arc::new(majit_ir::descr::SimpleFieldDescr::new(
+            1,
+            8,
+            8,
+            Type::Int,
+            false,
+        )) as majit_ir::DescrRef;
+        let mut consts = fd.rd_consts().unwrap_or(&[]).to_vec();
+        let target_i = consts.len() as i32;
+        consts.push(majit_ir::Const::from_gcref(GcRef(heap_ptr as usize)));
+        let value_i = consts.len() as i32;
+        consts.push(majit_ir::Const::Int(value));
+        fd.set_rd_consts(Some(consts));
+        fd.set_rd_virtuals(Some(vec![std::rc::Rc::new(
+            majit_ir::RdVirtualInfo::VRawSliceInfo {
+                offset: 0,
+                fieldnums: vec![crate::resume::tag(0, crate::resume::TAGBOX).unwrap()],
+            },
+        )]));
+        let target_tagged = crate::resume::tag(target_i, crate::resume::TAGCONST).unwrap();
+        let value_tagged = crate::resume::tag(value_i, crate::resume::TAGCONST).unwrap();
+        let virt_tagged = crate::resume::tag(0, crate::resume::TAGVIRTUAL).unwrap();
+        fd.set_rd_pendingfields(Some(vec![
+            majit_ir::GuardPendingFieldEntry {
+                descr: Some(field0),
+                item_index: -1,
+                target: Operand::None,
+                value: Operand::None,
+                target_tagged,
+                value_tagged,
+            },
+            majit_ir::GuardPendingFieldEntry {
+                descr: Some(field1),
+                item_index: -1,
+                target: Operand::None,
+                value: Operand::None,
+                target_tagged,
+                value_tagged: virt_tagged,
+            },
+        ]));
+    }
+
+    fn count_runtime_incomplete_pending_setfield_applies() -> (usize, usize, Option<PortalResume>) {
+        use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+
+        let writes = Arc::new(AtomicUsize::new(0));
+        let last_value = Arc::new(AtomicI64::new(0));
+        let heap: &'static mut [i64; 2] = Box::leak(Box::new([0i64; 2]));
+        let heap_ptr = heap.as_mut_ptr() as i64;
+        const STORED: i64 = 42;
+
+        let mut driver = JitDriver::<RuntimeIncompletePendingState>::new(1);
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
+        driver.register_descriptor(JitDriverStaticData::new(vec![], vec![("value", Type::Int)]));
+        driver.register_blackhole_allocator(PendingSetfieldCounter {
+            writes: Arc::clone(&writes),
+            last_value: Arc::clone(&last_value),
+        });
+
+        let mut asm = crate::Assembler::new();
+        let dispatch = {
+            let mut b = crate::jitcode::JitCodeBuilder::new();
+            b.live(&mut asm, &[], &[], &[]);
+            b.void_return();
+            let jc = b.finish();
+            jc.set_index(0);
+            Arc::new(jc)
+        };
+        {
+            driver
+                .attempt()
+                .meta
+                .staticdata
+                .set_op_live(i32::from(majit_jitcode::insns::BC_LIVE));
+            driver
+                .attempt()
+                .meta
+                .staticdata
+                .liveness_info()
+                .set(asm.all_liveness().to_vec());
+            driver
+                .attempt()
+                .meta
+                .staticdata
+                .push_jitcode(dispatch.clone());
+        }
+        driver.install_extracted_portal_jitcode(dispatch);
+
+        let green_key = gk(441);
+        let key = green_key.clone();
+        assert!(matches!(
+            {
+                let _zbh_pin = crate::warmstate::GreenRefPin::pin_slices(&key.values, &key.types);
+                driver.attempt_mut().meta.force_start_tracing(
+                    green_key.get_uhash(),
+                    _zbh_pin.save(),
+                    0,
+                    Some((&key.values, &key.types)),
+                    None,
+                    &[Value::Int(0)],
+                )
+            },
+            BackEdgeAction::StartedTracing
+        ));
+        {
+            let ctx = driver.attempt_mut().meta.trace_ctx().unwrap();
+            let guard = ctx.record_guard(OpCode::GuardTrue, &[OpRef::input_arg_int(0)]);
+            ctx.capture_snapshot_for_last_guard(&[], 0, 0);
+            ctx.set_fail_args(guard, &[OpRef::input_arg_int(0)]);
+        }
+        let jump_boxes =
+            jump_boxes_from_recorder(&mut driver.attempt_mut().meta, &[OpRef::input_arg_int(0)]);
+        driver.attempt_mut().meta.compile_loop(&jump_boxes);
+        let failure = driver
+            .attempt_mut()
+            .meta
+            .run_compiled_detailed(green_key.get_uhash(), &[0])
+            .expect("guard should fail");
+        let descr = failure.descr_arc.clone().unwrap();
+        descr
+            .as_fail_descr()
+            .expect("compiled guard is a FailDescr")
+            .set_fail_arg_types(vec![Type::Int]);
+
+        attach_runtime_incomplete_pending_setfields(&descr, heap_ptr, STORED);
+
+        let mut state = RuntimeIncompletePendingState;
+        let resume = driver.bridge_from_guard_resume_position(&descr, &mut state, &(), &[0], 0);
+        let writes_during_bridge = writes.load(Ordering::SeqCst);
+        if resume.is_none() {
+            let fd = descr
+                .as_fail_descr()
+                .expect("compiled guard is a FailDescr");
+            let _ = driver.resume_in_blackhole_control(
+                fd,
+                None,
+                failure.deadframe.as_ref(),
+                None,
+                0,
+                &mut state,
+                &(),
+            );
+        }
+        (writes_during_bridge, writes.load(Ordering::SeqCst), resume)
+    }
+
+    #[test]
+    fn runtime_incomplete_pending_replay_writes_nothing_then_applies_once() {
+        let _test_gil = crate::test_gil();
+        let (during, total, resume) = count_runtime_incomplete_pending_setfield_applies();
+        assert!(
+            resume.is_none(),
+            "a pending value whose apply concrete is missing must decline \
+             the bridge entry; got {resume:?}"
+        );
+        assert_eq!(
+            during, 0,
+            "phase 1 of replay_pending_fields must write nothing when a later \
+             pending setfield has no concrete; got {during} writes during \
+             bridge_from_guard_resume_position"
+        );
+        assert_eq!(
+            total, 2,
+            "the deadframe blackhole must apply each pending setfield once; \
+             got {total} writes"
+        );
+    }
+
+    /// `AbstractResumeDataReader._prepare_pendingfields` records each
+    /// pending store before decoding the next entry. A later virtual
+    /// value's NEW therefore sits between the two SETFIELD_GC ops.
+    #[test]
+    fn applying_pending_replay_records_each_store_before_the_next_entry() {
+        let _test_gil = crate::test_gil();
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct ReplayAllocator {
+            writes: AtomicUsize,
+        }
+        impl crate::resume::BlackholeAllocator for ReplayAllocator {
+            fn allocate_with_vtable(&self, _descr: &majit_ir::DescrRef, _vtable: usize) -> i64 {
+                Box::leak(Box::new([0u8; 32])).as_mut_ptr() as i64
+            }
+            fn bh_setfield_gc_i(
+                &self,
+                struct_ptr: i64,
+                _value: i64,
+                _descr_info: &majit_ir::FieldDescrInfo,
+            ) {
+                if struct_ptr != 0 {
+                    self.writes.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            fn bh_setfield_gc_r(
+                &self,
+                struct_ptr: i64,
+                _value: i64,
+                _descr_info: &majit_ir::FieldDescrInfo,
+            ) {
+                if struct_ptr != 0 {
+                    self.writes.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+
+        let heap: &'static mut [i64; 2] = Box::leak(Box::new([0i64; 2]));
+        let heap_ptr = heap.as_mut_ptr() as i64;
+        let field0 = std::sync::Arc::new(majit_ir::descr::SimpleFieldDescr::new(
+            0,
+            0,
+            8,
+            Type::Int,
+            false,
+        )) as majit_ir::DescrRef;
+        let field1 = std::sync::Arc::new(majit_ir::descr::SimpleFieldDescr::new(
+            1,
+            8,
+            8,
+            Type::Ref,
+            false,
+        )) as majit_ir::DescrRef;
+        let size: majit_ir::DescrRef =
+            std::sync::Arc::new(majit_ir::descr::SimpleSizeDescr::new(0, 32, 1));
+        let consts = vec![
+            majit_ir::Const::from_gcref(GcRef(heap_ptr as usize)),
+            majit_ir::Const::Int(42),
+        ];
+        let target_tagged = crate::resume::tag(0, crate::resume::TAGCONST).unwrap();
+        let value_tagged = crate::resume::tag(1, crate::resume::TAGCONST).unwrap();
+        let virt_tagged = crate::resume::tag(0, crate::resume::TAGVIRTUAL).unwrap();
+        let storage = crate::resume::new_resume_storage(
+            majit_ir::NumberingRef::from_bytes(&[]),
+            consts,
+            vec![std::rc::Rc::new(majit_ir::RdVirtualInfo::VirtualInfo {
+                descr: Some(size),
+                type_id: 1,
+                known_class: None,
+                fielddescrs: vec![],
+                fieldnums: vec![],
+                descr_size: 32,
+            })],
+            vec![
+                majit_ir::GuardPendingFieldEntry {
+                    descr: Some(field0),
+                    item_index: -1,
+                    target: Operand::None,
+                    value: Operand::None,
+                    target_tagged,
+                    value_tagged,
+                },
+                majit_ir::GuardPendingFieldEntry {
+                    descr: Some(field1),
+                    item_index: -1,
+                    target: Operand::None,
+                    value: Operand::None,
+                    target_tagged,
+                    value_tagged: virt_tagged,
+                },
+            ],
+        );
+        let resume_data = crate::ResumeDataResult {
+            frames: Vec::new().into(),
+            virtualizable_boxes: Vec::new().into(),
+            virtualref_values: Vec::new().into(),
+            storage: Some(storage),
+            num_failargs: 0,
+            fail_arg_types: Vec::new().into(),
+        };
+        let alloc = ReplayAllocator {
+            writes: AtomicUsize::new(0),
+        };
+        let mut ctx = crate::TraceCtx::for_test_types(&[]);
+        let mut cache = crate::BridgeVirtualCache::executing(1, &alloc, &[], &[]);
+        let rd_virtuals = resume_data.storage.as_deref().and_then(|s| s.rd_virtuals());
+        let ok = crate::replay_pending_fields(&mut ctx, &resume_data, rd_virtuals, &mut cache);
+        assert!(ok, "both pending fields must resolve");
+        assert_eq!(
+            alloc.writes.load(Ordering::SeqCst),
+            2,
+            "phase 2 writes each resolved pending field"
+        );
+        let ops: Vec<OpCode> = ctx
+            .into_recorder()
+            .ops()
+            .iter()
+            .map(|op| op.opcode)
+            .collect();
+        assert_eq!(
+            ops,
+            vec![
+                OpCode::SetfieldGc,
+                OpCode::NewWithVtable,
+                OpCode::SetfieldGc
+            ],
+            "entry1 SETFIELD_GC, then entry2 NEW_WITH_VTABLE, then entry2 SETFIELD_GC; got {ops:?}"
+        );
     }
 
     #[test]

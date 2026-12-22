@@ -1910,11 +1910,28 @@ unsafe fn load_attr_slowpath(
                 // The type/descriptor lookup above can execute Python. Re-lock
                 // only for the direct map/storage observation and abandon the
                 // cache path if another thread changed the instance map.
+                //
+                // `PlainAttribute.delete` rebuilds storage (`copy` + `add_attr`)
+                // and `_set_mapdict_storage_and_map` publishes the new block
+                // then the new map.  `fill_cache` takes `code_cache_lock` and
+                // may park in `before_external_block`, so the instance stripe
+                // cannot be held across it (`load_attr_caching` acquires code
+                // then instance).  Read the slot before dropping the stripe;
+                // fill the cache afterwards.  `STORE_ATTR_slowpath` already
+                // re-takes the stripe around `_direct_write`.
+                // `_PyObject_GenericGetAttrWithDict` / `Py_BEGIN_CRITICAL_SECTION`
+                // holds the object lock across the managed-dict values load.
+                // mapdict.py `LOAD_ATTR_slowpath` fills then `_direct_read`
+                // under the GIL.
                 let _roots = pyre_object::gc_roots::push_roots();
                 let base =
                     pyre_object::gc_roots::pin_roots(&[pycode, w_obj, w_type, map as PyObjectRef]);
                 let map_slot = base + 3;
-                let direct = {
+                let extra =
+                    pyre_object::gc_roots::pin_roots(&[pyre_object::PY_NULL, pyre_object::PY_NULL]);
+                let attr_slot = extra;
+                let value_slot = extra + 1;
+                let found = {
                     let (_instance_guard, _) =
                         instance_lock(pyre_object::gc_roots::shadow_stack_get(base + 1));
                     // Reload `map` after `instance_lock` (`LOAD_ATTR_slowpath`).
@@ -1923,22 +1940,31 @@ unsafe fn load_attr_slowpath(
                         mapdict_map_or_null(pyre_object::gc_roots::shadow_stack_get(base + 1))
                     };
                     if std::ptr::eq(current_map, map) {
-                        unsafe { find_map_attr(map, Wtf8::new(attrname), attrkind) }
+                        if let Some(attr) =
+                            unsafe { find_map_attr(map, Wtf8::new(attrname), attrkind) }
+                        {
+                            pyre_object::gc_roots::shadow_stack_set(attr_slot, attr as PyObjectRef);
+                            let mut inst = unsafe {
+                                mapdict_carrier(pyre_object::gc_roots::shadow_stack_get(base + 1))
+                            };
+                            // `PlainAttribute._direct_read` may `_convert_to_boxed`
+                            // through `PlainAttribute.copy` / `_copy_attr`.
+                            let w = unsafe { direct_read(attr, &mut inst) };
+                            pyre_object::gc_roots::shadow_stack_set(value_slot, w);
+                            true
+                        } else {
+                            false
+                        }
                     } else {
-                        None
+                        false
                     }
                 };
                 pycode = pyre_object::gc_roots::shadow_stack_get(base);
                 w_obj = pyre_object::gc_roots::shadow_stack_get(base + 1);
                 w_type = pyre_object::gc_roots::shadow_stack_get(base + 2);
-                if let Some(attr) = direct {
+                if found {
                     // Reload `map` before `fill_cache` (`LOAD_ATTR_slowpath`).
                     map = pyre_object::gc_roots::shadow_stack_get(map_slot) as MapRef;
-                    // `map` / `attr` are GCREFs (`mapdict.py AbstractAttribute`).
-                    let node_base = pyre_object::gc_roots::pin_roots(&[
-                        map as PyObjectRef,
-                        attr as PyObjectRef,
-                    ]);
                     // mapdict.py `_fill_cache(...,
                     // valid_for_store=w_type.setattr_if_not_from_object() is None)`.
                     let valid_for_store =
@@ -1948,25 +1974,15 @@ unsafe fn load_attr_slowpath(
                         fill_cache(
                             pycode,
                             nameindex,
-                            pyre_object::gc_roots::shadow_stack_get(node_base) as MapRef,
+                            map,
                             version_tag,
-                            pyre_object::gc_roots::shadow_stack_get(node_base + 1) as MapRef,
+                            pyre_object::gc_roots::shadow_stack_get(attr_slot) as MapRef,
                             std::ptr::null_mut(),
                             valid_for_store,
                         );
                     }
-                    // `fill_cache` may park in `code_cache_lock` /
-                    // `before_external_block`.  mapdict.py
-                    // `LOAD_ATTR_slowpath` fills first, then
-                    // `return attr._direct_read(w_obj)`.
-                    let attr = pyre_object::gc_roots::shadow_stack_get(node_base + 1) as MapRef;
-                    let w_obj = pyre_object::gc_roots::shadow_stack_get(base + 1);
-                    let mut inst = unsafe { mapdict_carrier(w_obj) };
-                    // `PlainAttribute._direct_read` may `_convert_to_boxed`
-                    // through `PlainAttribute.copy` / `_copy_attr`.
-                    let w = unsafe { direct_read(attr, &mut inst) };
                     memory_error_if_pending()?;
-                    return Ok(w);
+                    return Ok(pyre_object::gc_roots::shadow_stack_get(value_slot));
                 }
             }
         }
