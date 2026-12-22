@@ -1,14 +1,16 @@
 //! Interpreter-path GC integration (`PYRE_GC_INTERP`).
 //!
 //! The `PYRE_GC_INTERP=0` rollback path creates interpreter boxes through
-//! [`crate::lltype::malloc_typed`] (`w_int_new` / `w_float_new`), whose
+//! [`crate::lltype::malloc_typed`] (`w_int_new` / `w_float_new` /
+//! `w_complex_new`), whose
 //! `alloc_with_gc_header` is a bare `std::alloc::alloc` that is never tracked by
 //! the collector and never freed — a permanent leak. The default path below
 //! instead makes those boxes collector-owned. JIT-compiled boxing already uses
 //! the managed nursery.
 //!
-//! Interpreter ints and floats allocate young through
-//! [`crate::lltype::malloc_typed_managed`] (`w_int_new` / `w_float_new`): a
+//! Interpreter ints, floats, and complexes allocate young through
+//! [`crate::lltype::malloc_typed_managed`] (`w_int_new` / `w_float_new` /
+//! `w_complex_new`): a
 //! no-collect nursery bump that spills to old-gen when the nursery is full and
 //! arms `EB_GC`. The allocator itself does not collect; the dispatch-loop
 //! safepoint does, and only when that bit is armed — incminimark.py has no

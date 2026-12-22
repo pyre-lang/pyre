@@ -79,11 +79,25 @@ impl crate::lltype::GcType for W_ComplexObjectUser {
 
 /// Allocate a new W_ComplexObject on the heap.
 ///
-/// Routes through [`newcomplex`], the typed unified allocation lowering,
-/// mirroring `complexobject.c complex_subtype_from_doubles` /
-/// `PyComplex_FromCComplex`.
+/// Both arms are `malloc_typed*` clusters `fuse_boxing_alloc` (`model.rs`)
+/// rewrites into `new_with_vtable` + payload `setfield_gc`. The
+/// `gc_interp::enabled` arm uses [`crate::lltype::malloc_typed_managed`]
+/// (no-collect nursery); the `PYRE_GC_INTERP=0` arm is [`newcomplex`].
+/// `complexobject.py descr__new__`.
 #[inline]
 pub fn w_complex_new(real: f64, imag: f64) -> PyObjectRef {
+    if crate::gc_interp::enabled() {
+        // `GCBase.malloc` / `ExceptionTransformer.gen_exc_check`: a failed
+        // collector allocation raises; a second allocator is not a fallback.
+        return crate::lltype::malloc_typed_managed(W_ComplexObject {
+            ob_header: PyObject {
+                ob_type: &COMPLEX_TYPE as *const PyType,
+                w_class: get_instantiate(&COMPLEX_TYPE),
+            },
+            real,
+            imag,
+        }) as PyObjectRef;
+    }
     newcomplex(real, imag)
 }
 
@@ -175,6 +189,42 @@ mod tests {
             ));
             assert!(crate::pyobject::is_complex(obj));
             assert!(!crate::pyobject::is_exact_type(obj, &COMPLEX_TYPE));
+        }
+    }
+
+    #[test]
+    fn w_complex_new_routes_through_managed_gc_alloc() {
+        use std::cell::Cell;
+
+        thread_local! {
+            static LAST_ALLOC: Cell<(u32, usize)> = const { Cell::new((0, 0)) };
+        }
+        fn record_alloc_hook(type_id: u32, payload_size: usize) -> crate::gc_hook::GCREF {
+            LAST_ALLOC.with(|cell| cell.set((type_id, payload_size)));
+            let layout = std::alloc::Layout::from_size_align(payload_size, 8).unwrap();
+            unsafe { std::alloc::alloc_zeroed(layout) as crate::gc_hook::GCREF }
+        }
+        struct ResetHook;
+        impl Drop for ResetHook {
+            fn drop(&mut self) {
+                crate::gc_hook::clear_gc_alloc_hook();
+            }
+        }
+
+        let _hook_lock = crate::gc_hook::hook_test_guard();
+        let _reset = ResetHook;
+        crate::gc_hook::register_gc_alloc_hook(record_alloc_hook);
+        assert!(crate::gc_interp::enabled());
+
+        let obj = w_complex_new(1.5, -2.5);
+        assert_eq!(
+            LAST_ALLOC.with(|cell| cell.get()),
+            (W_COMPLEX_GC_TYPE_ID, W_COMPLEX_OBJECT_SIZE)
+        );
+        unsafe {
+            assert!(crate::pyobject::is_exact_type(obj, &COMPLEX_TYPE));
+            assert_eq!(w_complex_get_real(obj), 1.5);
+            assert_eq!(w_complex_get_imag(obj), -2.5);
         }
     }
 }

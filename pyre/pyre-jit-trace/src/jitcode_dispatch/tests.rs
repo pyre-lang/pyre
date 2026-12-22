@@ -16503,6 +16503,7 @@ fn int_and_float_constructors_lower_to_new_with_vtable() {
     for (path, payload) in [
         ("pyre_object::intobject::w_int_new", "setfield_gc_i"),
         ("pyre_object::floatobject::w_float_new", "setfield_gc_f"),
+        ("pyre_object::complexobject::w_complex_new", "setfield_gc_f"),
     ] {
         let jc = crate::jitcode_runtime::pathed_jitcode(path)
             .or_else(|| crate::jitcode_runtime::named_jitcode(path.rsplit("::").next().unwrap()))

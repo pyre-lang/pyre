@@ -270,7 +270,6 @@ charter §3.9 instead).
   `Layout::dict_data_slot` stand-in (`typeobject.rs`; the legacy
   `DictStorage` type is gone and only stale comments name it); missing `jsondict`
   strategy and `_pickle_support` (frame/generator/cell pickling);
-  `w_complex_new` (`complexobject.rs`) leaks via unmanaged `lltype::malloc_typed`;
   provisional `cpyext` (`pyre/docs/cpyext.md`) is missing `CPythonListStrategy`
   (`PySequence_Fast_ITEMS`), keeps a leaked address-keyed `PyType_FromSpec`
   side table (`TypeSideTable`), is macOS/Linux-only, and stays off by default until `_testsinglephase` /
