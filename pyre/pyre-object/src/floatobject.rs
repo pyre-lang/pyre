@@ -76,42 +76,23 @@ impl crate::lltype::GcType for W_FloatObjectUser {
 
 /// Allocate a new W_FloatObject on the heap.
 ///
-/// Routes through [`crate::lltype::malloc_typed`], the
-/// typed unified allocation lowering that mirrors RPython's
-/// `lltype.malloc(W_FloatObject)`
-/// (`rpython/rtyper/lltypesystem/lltype.py`). PyPy's
-/// `pypy/objspace/std/floatobject.py newfloat` produces the
-/// same shape: a single allocation call that the GC transform stage
-/// eventually rewrites into managed alloc + push/pop_roots
-/// (`rpython/memory/gctransform/framework.py`). The typed
-/// variant carries `W_FLOAT_GC_TYPE_ID` and `W_FLOAT_OBJECT_SIZE`
-/// via the [`crate::lltype::GcType`] impl so the future managed
-/// allocator can read them without a runtime registry lookup,
-/// matching `gct_fv_gc_malloc`'s `c_type_id` / `c_size` constants
-/// (`framework.py:807-811`).
-///
-/// `lltype::malloc_typed` prepends a `GcHeader` (`alloc_with_gc_header`)
-/// but allocates outside the collector's heap, so the box carries a
-/// readable type id while staying off the sweep set. Future GC
-/// integration replaces only that body; this constructor stays
-/// unchanged.
-///
-/// The collector-heap arm is [`w_float_gc_alloc`], residualised like
-/// [`crate::intobject::w_int_gc_alloc`]. Exact-int `/` goes through
-/// [`newfloat`] so a helper walk records the `malloc_typed` cluster
-/// `fuse_boxing_alloc` rewrites, not this residual.
+/// Both arms are `malloc_typed*` clusters `fuse_boxing_alloc` (`model.rs`)
+/// rewrites into `new_with_vtable` + payload `setfield_gc`. The
+/// `gc_interp::enabled` arm uses [`crate::lltype::malloc_typed_managed`]
+/// (no-collect nursery); the `PYRE_GC_INTERP=0` arm is [`newfloat`].
+/// `floatobject.py newfloat`.
 #[inline]
 pub fn w_float_new(value: f64) -> PyObjectRef {
     if crate::gc_interp::enabled() {
-        let boxed = w_float_gc_alloc(value);
         // `GCBase.malloc` / `ExceptionTransformer.gen_exc_check`: a failed
         // collector allocation raises; a second allocator is not a fallback.
-        if crate::gc_hook::gc_alloc_failed_pending() && boxed.is_null() {
-            return crate::PY_NULL;
-        }
-        if !boxed.is_null() {
-            return boxed;
-        }
+        return crate::lltype::malloc_typed_managed(W_FloatObject {
+            ob_header: PyObject {
+                ob_type: &FLOAT_TYPE as *const PyType,
+                w_class: get_instantiate(&FLOAT_TYPE),
+            },
+            floatval: value,
+        }) as PyObjectRef;
     }
     newfloat(value)
 }
@@ -132,38 +113,6 @@ pub fn newfloat(value: f64) -> PyObjectRef {
         },
         floatval: value,
     }) as PyObjectRef
-}
-
-/// Collector-heap arm of [`w_float_new`]. Same residual boundary as
-/// [`crate::intobject::w_int_gc_alloc`]: the write-into-block shape is
-/// not the `malloc_typed(%agg)` cluster `fuse_boxing_alloc` rewrites,
-/// and looking inside it is what hung a `truediv` helper subwalk.
-#[majit_macros::dont_look_inside]
-pub fn w_float_gc_alloc(value: f64) -> *mut PyObject {
-    let raw = crate::gc_hook::try_gc_alloc_nursery_raw(W_FLOAT_GC_TYPE_ID, W_FLOAT_OBJECT_SIZE);
-    if raw.is_null() {
-        return crate::PY_NULL;
-    }
-    unsafe {
-        let p = raw as *mut W_FloatObject;
-        (*p).ob_header.ob_type = &FLOAT_TYPE as *const PyType;
-        (*p).ob_header.w_class = get_instantiate(&FLOAT_TYPE);
-        (*p).floatval = value;
-    }
-    raw as PyObjectRef
-}
-
-/// Residual word ABI for [`w_float_gc_alloc`].
-///
-/// The `dont_look_inside` trampoline bitcasts every argument to `i64`.
-/// A residual of this helper is `residual_call_fr_r` (float bank in,
-/// word-sized ref out), so the argument must stay `f64`. The result is
-/// widened to a word for the same reason `__majit_call_target_w_int_gc_alloc`
-/// widens `*mut PyObject`: that pointer is `i32` on wasm32 while the
-/// descr returns `i64`.
-#[doc(hidden)]
-pub extern "C" fn w_float_gc_alloc_word(value: f64) -> i64 {
-    w_float_gc_alloc(value) as usize as i64
 }
 
 /// Allocate a `W_FloatObject` for a `float` subclass instance, on the
@@ -241,10 +190,7 @@ mod tests {
         unsafe {
             assert_eq!(w_float_get_value(box_float_constant(6.25)), 6.25);
         }
-        let obj = w_float_gc_alloc_word(3.25) as PyObjectRef;
-        if obj.is_null() {
-            return;
-        }
+        let obj = w_float_new(3.25);
         unsafe {
             assert!(is_float(obj));
             assert_eq!(w_float_get_value(obj), 3.25);

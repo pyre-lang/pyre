@@ -150,33 +150,14 @@ static SMALL_INTS: LazyLock<PrebuiltInts> = LazyLock::new(|| {
 /// Traced, not residualised, and `#[inline]` — `wrapint` carries no
 /// `@dont_look_inside` and its own comment reads "this whole function is
 /// getting inlined into every caller so keeping the branching to a minimum
-/// is a good idea" (intobject.py). The allocation upstream is
-/// `instantiate(W_IntObject)` followed by `w_res.intval = x`
-/// (intobject.py): alloc-then-init, which the rtyper lowers to the
-/// `new_with_vtable` + payload `setfield_gc` pair the optimizer can
-/// virtualize where the box does not escape. The stack-built
-/// `malloc_typed(W_IntObject { .. })` spelling below is the Rust form of the
-/// same thing: `fuse_boxing_alloc` (`majit-translate` `model.rs`) rewrites
-/// that cluster into exactly that pair, and it does fire here — its walk
-/// resolves the header pointers across the block boundary each call ends.
-///
-/// `bench/synth/list_pop_append` reads the same either way, and its negative
-/// control (boundary removed with the fusion reverted) failed to reproduce
-/// the regression that motivated the boundary, so that bench does not
-/// discriminate this mechanism in either direction. What decides it is the
-/// shape: a residual call can never be virtualized and `new_with_vtable`
-/// can, and the boundary's own stated blocker — the fusion not resolving a
-/// vtable here — is gone.
-///
-/// The allocation path goes through [`crate::lltype::malloc_typed`]
-/// which carries `W_INT_GC_TYPE_ID` +
-/// `W_INT_OBJECT_SIZE` via the [`crate::lltype::GcType`] impl above —
-/// the Rust analog of `gct_fv_gc_malloc`'s compile-time `c_type_id`
-/// / `c_size` (`rpython/memory/gctransform/framework.py`).
-/// `malloc_typed` prepends a `GcHeader` (`alloc_with_gc_header`) but
-/// allocates outside the collector's heap, so the box carries a readable
-/// type id while staying off the sweep set; future GC integration
-/// replaces only that body, this constructor stays unchanged.
+/// is a good idea" (intobject.py). Both heap arms are `malloc_typed*`
+/// clusters `fuse_boxing_alloc` (`model.rs`) rewrites into
+/// `new_with_vtable` + payload `setfield_gc` — `instantiate(W_IntObject)`
+/// then `w_res.intval = x` (`intobject.py wrapint`), which
+/// `Transformer.rewrite_op_malloc` (`jtransform.py`) lowers to
+/// `new_with_vtable`. The `gc_interp::enabled` arm uses
+/// [`crate::lltype::malloc_typed_managed`] (no-collect nursery); the
+/// `PYRE_GC_INTERP=0` arm uses [`crate::lltype::malloc_typed`].
 #[inline]
 pub fn w_int_new(value: i64) -> PyObjectRef {
     // `ll_int_box`: a value that fits the immediate range is returned as a
@@ -193,15 +174,15 @@ pub fn w_int_new(value: i64) -> PyObjectRef {
         return (&SMALL_INTS.0[idx] as *const W_IntObject).cast_mut() as PyObjectRef;
     }
     if crate::gc_interp::enabled() {
-        let boxed = w_int_gc_alloc(value);
         // `GCBase.malloc` / `ExceptionTransformer.gen_exc_check`: a failed
         // collector allocation raises; a second allocator is not a fallback.
-        if crate::gc_hook::gc_alloc_failed_pending() && boxed.is_null() {
-            return crate::PY_NULL;
-        }
-        if !boxed.is_null() {
-            return boxed;
-        }
+        return crate::lltype::malloc_typed_managed(W_IntObject {
+            ob_header: PyObject {
+                ob_type: &INT_TYPE as *const PyType,
+                w_class: get_instantiate(&INT_TYPE),
+            },
+            intval: value,
+        }) as PyObjectRef;
     }
     crate::lltype::malloc_typed(W_IntObject {
         ob_header: PyObject {
@@ -210,58 +191,6 @@ pub fn w_int_new(value: i64) -> PyObjectRef {
         },
         intval: value,
     }) as PyObjectRef
-}
-
-/// The collector-heap arm of [`w_int_new`]: the `gct_fv_gc_malloc` bracket
-/// (`rpython/memory/gctransform/framework.py`) in its alloc-then-init form —
-/// take the block, then write the header and payload into it, rather than
-/// copying a stack-built struct over it. Returns null when the nursery
-/// allocator has no route or refused. [`w_int_new`] takes `malloc_typed`
-/// only for the no-route case; a pending collector failure stays null
-/// (`GCBase.malloc`, `ExceptionTransformer.gen_exc_check`).
-///
-/// Residualised (`rlib/jit.py @dont_look_inside`) rather than traced,
-/// which [`w_int_new`] is not — a deviation this arm alone carries, because
-/// neither spelling of it reaches the trace intact. Writing the fields into
-/// the collector's block, as below, lands the header's own `ob_type` slot at
-/// offset 0, which the wasm backend does not lower faithfully. Building the
-/// struct on the stack and copying it in instead is not the
-/// `malloc_typed(%agg)` route `fuse_boxing_alloc` rewrites, so its
-/// `SyntheticTransparentCtor` for the `PyObject` header survives lowering as
-/// a call to a `symbolic_fnaddr` hash, which a descending sub-jitcode walk
-/// cannot record and declines on. The boundary keeps both shapes out of the
-/// trace. It is not free anywhere: `gc_interp::enabled()` reads
-/// `PYRE_GC_INTERP` and answers true for every value except exactly `0`
-/// (`gc_interp.rs` `enabled_from_env`), so it is on by default on every
-/// target and this arm — not the `malloc_typed` one `fuse_boxing_alloc`
-/// rewrites into a `NewWithVtable` — is the arm [`w_int_new`] takes. Drop the
-/// boundary once the wasm backend lowers an offset-0 field store faithfully.
-///
-/// Spelled `*mut PyObject` rather than `PyObjectRef` so the attribute emits
-/// its `extern "C"` call trampoline: the macro recognises raw pointers
-/// syntactically and declines to emit one for an aliased return type.
-#[majit_macros::dont_look_inside]
-pub fn w_int_gc_alloc(value: i64) -> *mut PyObject {
-    w_int_gc_alloc_in(value)
-}
-
-fn w_int_gc_alloc_in(value: i64) -> *mut PyObject {
-    // `get_instantiate` is a plain load of the class word. The residual
-    // return is a GCREF (`*mut PyObject`), so the bump is
-    // `malloc_fixedsize` — same as `w_tuple_new`.
-    let w_class = get_instantiate(&INT_TYPE);
-    let raw = crate::gc_hook::try_gc_alloc_nursery_raw(W_INT_GC_TYPE_ID, W_INT_OBJECT_SIZE);
-    if raw.is_null() {
-        return crate::PY_NULL;
-    }
-    unsafe {
-        let p = raw as *mut W_IntObject;
-        (*p).ob_header.ob_type = &INT_TYPE as *const PyType;
-        (*p).ob_header.w_class = w_class;
-        (*p).intval = value;
-    }
-    crate::gc_hook::try_gc_write_barrier_managed(raw);
-    raw as PyObjectRef
 }
 
 /// Create a W_IntObject bypassing the small-int cache.

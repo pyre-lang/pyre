@@ -8,11 +8,11 @@
 //! the managed nursery.
 //!
 //! Interpreter ints and floats allocate young through
-//! [`crate::gc_hook::try_gc_alloc_nursery_raw`] (`w_int_gc_alloc`): a no-collect
-//! nursery bump that spills to old-gen when the nursery is full and arms
-//! `EB_GC`. The allocator itself does not collect; the dispatch-loop safepoint
-//! does, and only when that bit is armed — incminimark.py has no bytecode-loop
-//! poll on `threshold_reached(0)`.
+//! [`crate::lltype::malloc_typed_managed`] (`w_int_new` / `w_float_new`): a
+//! no-collect nursery bump that spills to old-gen when the nursery is full and
+//! arms `EB_GC`. The allocator itself does not collect; the dispatch-loop
+//! safepoint does, and only when that bit is armed — incminimark.py has no
+//! bytecode-loop poll on `threshold_reached(0)`.
 //!
 //! Automatic collection at that safepoint is `incminimark.py`
 //! `minor_collection_with_major_progress` with `force_enabled=False`

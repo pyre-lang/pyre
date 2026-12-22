@@ -10341,53 +10341,6 @@ pub(crate) fn try_walker_inline_int_subclass_new<Sym: WalkSym>(
     Ok(Some((DispatchOutcome::Continue, op.next_pc)))
 }
 
-/// Exact int `+` inside a binop-rewind inline. `binary_value_from_tag`
-/// reaches `int_add`, and that body's collector allocation is a residual
-/// the rewind refuses. Unbox the two exact builtins (their `w_class` may
-/// be pinned: they are not the slot operands) and descend `_int_add`.
-fn try_walker_rewind_int_add<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    op_pc: usize,
-    operands: &[(OpRef, pyre_object::PyObjectRef); 2],
-    dst: usize,
-    dst_bank: char,
-) -> Result<Option<DispatchOutcome>, DispatchError> {
-    let x = unsafe { pyre_object::w_int_get_value(operands[0].1) };
-    let y = unsafe { pyre_object::w_int_get_value(operands[1].1) };
-    if x.checked_add(y).is_none() {
-        return Ok(None);
-    }
-    let pre_fold_pos = ctx.trace_ctx.get_trace_position();
-    let unbox = |ctx: &mut WalkContext<'_, '_, Sym>,
-                 slot: (OpRef, pyre_object::PyObjectRef),
-                 value: i64|
-     -> Result<OpRef, DispatchError> {
-        let (type_addr, descr) = crate::state::int_or_bool_unbox_type_descr(slot.1);
-        let raw = walker_unbox_int_typed(ctx, op_pc, slot.0, type_addr, descr)?;
-        ctx.trace_ctx
-            .set_opref_concrete(raw, majit_ir::Value::Int(value));
-        walker_guard_exact_w_class(ctx, op_pc, slot.0, walker_numeric_builtin_class(slot.1))?;
-        Ok(raw)
-    };
-    let xa = unbox(ctx, operands[0], x)?;
-    let ya = unbox(ctx, operands[1], y)?;
-    let outcome = try_walker_orthodox_descent(
-        ctx,
-        op_pc,
-        &[(xa, x), (ya, y)],
-        &[],
-        &[],
-        dst,
-        dst_bank,
-        &INT_ADD_DESCENT,
-    )?;
-    if outcome.is_none() {
-        ctx.trace_ctx.cut_trace_with_snapshots(pre_fold_pos);
-        return Ok(None);
-    }
-    Ok(outcome)
-}
-
 /// `a OP b`: descend `binary_value_from_tag` with the operator tag as a
 /// constant.  See [`try_walker_orthodox_descent`].
 ///
@@ -10507,12 +10460,6 @@ pub(crate) fn try_walker_orthodox_binary_op<Sym: WalkSym>(
         && unsafe { pyre_object::w_int_get_value(operands[1].1) } == 0
     {
         return Ok(None);
-    }
-    // A binop-rewind inline refuses `w_int_gc_alloc`. Exact int `+` in that
-    // region descends `_int_add` (`malloc_typed_managed`) instead of
-    // `binary_value_from_tag`.
-    if all_int && matches!(plain, B::Add) && ctx.session.borrow().binop_rewind_depth > 0 {
-        return try_walker_rewind_int_add(ctx, op_pc, &operands, dst, dst_bank);
     }
     // floatobject.py `descr_{add,sub,mul,div}` after `_to_float`: coerce
     // each operand (float unbox, or int/bool `cast_int_to_float`), then

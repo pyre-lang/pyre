@@ -1235,6 +1235,13 @@ pub enum VableArrayStore {
 /// override) matches the RPython baseline.
 pub const DEFAULT_TRACE_LIMIT: usize = 6000;
 
+/// Collector refused a `bh_new` / `bh_new_with_vtable` (null pointer).
+/// Upstream `pyjitpl.py` `execute_and_record` is interrupted by
+/// `transform.py` `_ll_malloc_fixedsize` raising MemoryError, so nothing
+/// is recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NewAllocationFailed;
+
 impl TraceCtx {
     /// opencoder.py:472 `self.metainterp_sd` — shared static data the
     /// recorder was constructed with. Read-only handle for callers that
@@ -1630,18 +1637,34 @@ impl TraceCtx {
     /// A side list of executed allocations is NOT the way to widen that
     /// window: it duplicates a root the op graph already owns, and it hands
     /// the collector shapes the op graph never exposes it to.
-    pub fn execute_new_allocation(&self, descr: &DescrRef, with_vtable: bool) -> Option<Value> {
-        let cpu = unsafe { &*self.cpu? };
-        let bh_descr = descr_to_bh_size_descr(descr)?;
+    ///
+    /// A refused allocation (`bh_new*` returning 0) is
+    /// `Err(NewAllocationFailed)`. Upstream `pyjitpl.py`
+    /// `execute_and_record` never records that op: `transform.py`
+    /// `_ll_malloc_fixedsize` raises MemoryError, which interrupts
+    /// `execute_and_record` before `_record_helper`. Missing CPU or a
+    /// descr that does not convert stay `Ok(None)` (record-only).
+    pub fn execute_new_allocation(
+        &self,
+        descr: &DescrRef,
+        with_vtable: bool,
+    ) -> Result<Option<Value>, NewAllocationFailed> {
+        let Some(cpu) = self.cpu else {
+            return Ok(None);
+        };
+        let cpu = unsafe { &*cpu };
+        let Some(bh_descr) = descr_to_bh_size_descr(descr) else {
+            return Ok(None);
+        };
         let ptr = if with_vtable {
             cpu.bh_new_with_vtable(&bh_descr)
         } else {
             cpu.bh_new(&bh_descr)
         };
         if ptr == 0 {
-            return None;
+            return Err(NewAllocationFailed);
         }
-        Some(Value::Ref(majit_ir::GcRef(ptr as usize)))
+        Ok(Some(Value::Ref(majit_ir::GcRef(ptr as usize))))
     }
 
     /// `executor.py` `do_newstr` concrete execution for `pyjitpl.py

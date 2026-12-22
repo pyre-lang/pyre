@@ -1047,9 +1047,9 @@ unsafe fn int_add(a: PyObjectRef, b: PyObjectRef) -> PyResult {
 ///
 /// The success arm boxes with `malloc_typed_managed`, the constructor
 /// [`_float_add`] uses, so `fuse_boxing_alloc` rewrites it to
-/// `new_with_vtable`. [`w_int_new`]'s collector allocation is
-/// [`w_int_gc_alloc`] (`dont_look_inside`); a binop-rewind inline refuses
-/// that residual. The overflow arm is [`_int_add_ovf`].
+/// `new_with_vtable`. [`w_int_new`] uses the same cluster. A binop-rewind
+/// inline descends this leaf rather than `binary_value_from_tag`. The
+/// overflow arm is [`_int_add_ovf`].
 #[inline(never)]
 pub(crate) fn _int_add(x: i64, y: i64) -> PyResult {
     let Some(r) = x.checked_add(y) else {
@@ -1080,9 +1080,8 @@ unsafe fn int_sub(a: PyObjectRef, b: PyObjectRef) -> PyResult {
 
 /// intobject.py `descr_sub` after the two `intval` reads: `ovfcheck` then
 /// `wrapint`, or `_make_ovf2long` on overflow. Same split as [`_int_add`].
-/// The constructor stays in this leaf: a binop-rewind inline refuses
-/// [`w_int_new`]'s [`w_int_gc_alloc`], and `fuse_boxing_alloc` only rewrites
-/// a `malloc_typed_managed` it can see in the descended body.
+/// The constructor stays in this leaf: `fuse_boxing_alloc` rewrites the
+/// `malloc_typed_managed` cluster it can see in the descended body.
 #[inline(never)]
 pub(crate) fn _int_sub(x: i64, y: i64) -> PyResult {
     let Some(r) = x.checked_sub(y) else {

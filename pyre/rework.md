@@ -16,9 +16,9 @@ The verdict has not changed shape: **the skeleton is right, the JIT spine and
 hot-path execution overhead are where the violations live.** The layer map of
 charter §1 is real in the tree and none of the anti-roadmap (§3.5) items have
 been rebuilt. Open work comprises structural parity findings **F3, F5–F15, F17–F30**
-(F4, F16 closed) and performance parity impediments **P1–P7, P9–P10** (P8 closed): the translator
+(F4, F16 closed) and performance parity impediments **P2–P7, P9–P10** (P8 closed): the translator
 spine (F5) is the deepest structural dependency, the rooting discipline (F17)
-gates F18 and F3's exit test, and P1–P7, P9–P10 capture the concrete hot-path barriers
+gates F18 and F3's exit test, and P2–P7, P9–P10 capture the concrete hot-path barriers
 standing between pyre and PyPy-class performance.
 
 | group | findings | waits on |
@@ -29,7 +29,7 @@ standing between pyre and PyPy-class performance.
 | majit internals | F12, F13, F14, F15, F28 | — (F13 feeds F12) |
 | interpreter & object model | F22, F23, F29 | — (F23 tied to §3.3 / gh#396) |
 | threading, backends & platform | F20, F21, F30 | §3.3 decision settled (F20) |
-| performance parity | P1–P7, P9–P10 | P1/P5/P7 unblocked; P3/P6 track F5/§3.8 |
+| performance parity | P2–P7, P9–P10 | P5/P7 unblocked; P3/P6 track F5/§3.8 |
 
 ---
 
@@ -282,24 +282,12 @@ charter §3.9 instead).
 
 ---
 
-## Performance parity gaps (P1–P7, P9–P10, audited 2026-12-07)
+## Performance parity gaps (P2–P7, P9–P10, audited 2026-12-07)
 
 Concrete runtime, object-layout, GC, optimizer, and codegen bottlenecks
 impeding PyPy-class performance across native (`dynasm`, `cranelift`) and
 `wasm` targets (on top of the architectural debt in F3–F30).
 
-- **P1 — `w_int_gc_alloc` & `w_float_gc_alloc` are `#[dont_look_inside]`. [v]**
-  (`pyre-object/src/intobject.rs`, `floatobject.rs`). Because `PYRE_GC_INTERP`
-  defaults ON, every traced helper calling `w_int_new` / `w_float_new` takes
-  the opaque `#[dont_look_inside]` GC-alloc arm instead of `new_with_vtable` +
-  `setfield_gc`, defeating `OptVirtualize` allocation removal for ints and
-  floats across the traced interpreter. The attributes are a recorded
-  lowering gap, not an oversight: the comments at both sites name the wasm
-  offset-0 store / `fuse_boxing_alloc` shape and a `truediv` sub-walk that
-  hung when the body was looked inside. *Exit:* fix that lowering (AGENTS.md
-  "a descent wall is a lowering gap") so both paths record as
-  `new_with_vtable` + `setfield_gc` and `OptVirtualize` eliminates
-  non-escaping int/float boxes.
 - **P2 — Core object size bloat vs PyPy (including `PyObject.w_class`). [v]**
   Sizes below are GC header (8 B) plus payload.
   - `PyObject.w_class` (`pyre-object/src/pyobject.rs`): adds **+8 B** and an
@@ -379,9 +367,10 @@ impeding PyPy-class performance across native (`dynasm`, `cranelift`) and
     (`oldgen.rs`), paying `std::alloc::alloc` + **`AddressSet::insert` on every
     birth** and per-object `AddressSet::remove` + `dealloc` at minor GC instead
     of O(1) nursery bump/reset.
-  - `w_int_gc_alloc`/`w_float_gc_alloc` use no-collect allocs and
-    `at_outermost_activation()` (`EVAL_NESTING <= 2`) disables interpreter
-    minor GC at Python call depth ≥ 3, spilling allocations straight to oldgen.
+  - `malloc_typed_managed` (`w_int_new`/`w_float_new`) uses the no-collect
+    nursery allocator, and `at_outermost_activation()` (`EVAL_NESTING <= 2`)
+    disables interpreter minor GC at Python call depth ≥ 3, spilling
+    allocations straight to oldgen.
   - Hybrid-heap `is_managed_heap_object` checks (`collector.rs`) and per-pin
     `normalize_published_slot` atomics (`gc_roots.rs`) tax every native op.
 - **P6 — 100×–1420× OOP / descriptor / slice / closure cliffs & 102 `bh_*` residuals. [v]**
@@ -479,7 +468,7 @@ impeding PyPy-class performance across native (`dynasm`, `cranelift`) and
 - **Performance fast-wins (parallel to structural chains):**
   1. *Quick wins:* P7 remaining AArch64 items (`RegisterHints`, `flush_loop`),
      F30 (`wasm_float_tol`).
-  2. *Medium-term:* P1 (`w_int_gc_alloc`/`w_float_gc_alloc` lowering), P2
+  2. *Medium-term:* P2
      (`W_ListObject` 112 B → 32 B; the `PyObject.w_class` census),
      P6 (top 100×–1420× OOP/descriptor/slice/closure cliffs).
   3. *Longer-term:* P3 (auxiliary `JitDriver`s), P5 (`#[pyre_class]` off
@@ -521,6 +510,6 @@ Close every item via N4/N5/N7, **then delete its section here.**
 - If removing `PyObject.w_class` (P2) regresses a benchmark in `pyre/check.py`
   even after PyPy-faithful `ob_type`/`mapdict` class lookup is in place, keep
   the measurement and re-evaluate under charter §6.
-- If any item in P1–P10 shows no measurable gain on `pyre/check.py` or its
+- If any item in P2–P10 shows no measurable gain on `pyre/check.py` or its
   targeted `synth/` fixtures after a faithful prototype, record the negative
   result (N5) and drop the item rather than retaining speculative complexity.

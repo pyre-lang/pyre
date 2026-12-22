@@ -222,7 +222,7 @@ impl<T: AsRef<[DescrRef]> + ?Sized> DescrRefTable for T {
         self.as_ref().len()
     }
 }
-use majit_metainterp::{TraceCtx, VableArrayStore, default_effect_info};
+use majit_metainterp::{NewAllocationFailed, TraceCtx, VableArrayStore, default_effect_info};
 
 // jitcode_dispatch submodules (extracted from this file). Their `pub`
 // items are re-exported so `crate::jitcode_dispatch::` paths stay stable.
@@ -3468,7 +3468,9 @@ pub enum DispatchError {
     /// sites which mirror `MetaInterp.execute_and_record` raise this before
     /// appending their allocation op; later shadow allocations may use it after a
     /// specialization prologue.  In either case the walk aborts rather than
-    /// recording or residualizing an execution which failed.
+    /// recording or residualizing an execution which failed.  The `new` /
+    /// `new_with_vtable` arms raise it when `TraceCtx::execute_new_allocation`
+    /// reports `NewAllocationFailed` (the backend `bh_new*` returned null).
     ConcreteShadowAllocationFailed { pc: usize },
     /// `abort_permanent/` (BC_ABORT_PERMANENT) reached. pyre's codegen
     /// emits this for fail-paths that must always terminate the frame
@@ -17172,7 +17174,12 @@ fn handle<Sym: WalkSym>(
                         .map_or(0, |size| size.type_id() as u64),
                 });
             }
-            let concrete = ctx.trace_ctx.execute_new_allocation(&descr, false);
+            let concrete = match ctx.trace_ctx.execute_new_allocation(&descr, false) {
+                Ok(v) => v,
+                Err(NewAllocationFailed) => {
+                    return Err(DispatchError::ConcreteShadowAllocationFailed { pc: op.pc });
+                }
+            };
             // pyjitpl.py `execute_new` → `execute_and_record(rop.NEW, typedescr)`.
             // `_record_helper` pins the allocation across the Trace-pool
             // append (`opencoder.py Trace._ops`) and stamps the forwarded
@@ -17211,7 +17218,12 @@ fn handle<Sym: WalkSym>(
                         .map_or(0, |size| size.type_id() as u64),
                 });
             }
-            let concrete = ctx.trace_ctx.execute_new_allocation(&descr, true);
+            let concrete = match ctx.trace_ctx.execute_new_allocation(&descr, true) {
+                Ok(v) => v,
+                Err(NewAllocationFailed) => {
+                    return Err(DispatchError::ConcreteShadowAllocationFailed { pc: op.pc });
+                }
+            };
             let alloc_pin = match concrete {
                 Some(Value::Ref(r)) if r.0 != 0 && majit_gc::gc_owns_object(r.0) => {
                     Some(majit_gc::shadow_stack::OwnerRootGuard::new(r))
