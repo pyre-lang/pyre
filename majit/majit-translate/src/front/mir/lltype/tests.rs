@@ -91,19 +91,19 @@ use majit_charon_reader::{
 };
 
 use crate::front::mir::tests::{
-    adt_node, adt_ty, as_usize_cast_fixture, assert_cast_ptr_to_int_then_r_uint, c_layout,
-    call_leafs, code_struct, empty_generics, empty_llbc, fixture_item_meta, fixture_llbc,
-    fixture_span, fixture_ty, graph_ops, i64_field, i64_ty, ident_path, interior_c_struct,
-    interior_i64, interior_meta, item_meta_json, kwargs_unerase_cast_llbc, kwargs_unerase_ptr_tys,
-    llbc_with_trait_impls, llbc_with_types, mut_ref_value_field, mut_u8_ty_json, named_adt,
-    opaque_type_decl, option_adt_node, option_adt_node_from_types, option_enum, option_int_arg,
-    option_shared_ref, range_contains_fixture, result_adt_node, result_enum, span_json,
-    struct_decl, trait_clone_call_fixture, trait_clone_kind_payload, transparent_layout,
-    type_decl_alias, type_decl_c_struct, type_decl_meta, type_decl_struct,
-    tyref_to_attr_value_type, unit_fn_ptr, usize_ty, vec_decl_json, vec_of, vec_type_decls,
-    vec_usize_ty_json, window_const_slice_ptr, window_empty_generics, window_llbc, window_local,
-    window_meta, window_mut_slice, window_opaque_fun, window_place, window_shared_slice,
-    window_slice, window_span, window_unwind_and_return_blocks, window_usize,
+    adt_node, adt_ty, as_usize_cast_fixture, c_layout, call_leafs, code_struct, empty_generics,
+    empty_llbc, fixture_item_meta, fixture_llbc, fixture_span, fixture_ty, graph_ops, i64_field,
+    i64_ty, ident_path, interior_c_struct, interior_i64, interior_meta, item_meta_json,
+    kwargs_unerase_cast_llbc, kwargs_unerase_ptr_tys, llbc_with_trait_impls, llbc_with_types,
+    mut_ref_value_field, mut_u8_ty_json, named_adt, opaque_type_decl, option_adt_node,
+    option_adt_node_from_types, option_enum, option_int_arg, option_shared_ref,
+    range_contains_fixture, result_adt_node, result_enum, span_json, struct_decl,
+    trait_clone_call_fixture, trait_clone_kind_payload, transparent_layout, type_decl_alias,
+    type_decl_c_struct, type_decl_meta, type_decl_struct, tyref_to_attr_value_type, unit_fn_ptr,
+    usize_ty, vec_decl_json, vec_of, vec_type_decls, vec_usize_ty_json, window_const_slice_ptr,
+    window_empty_generics, window_llbc, window_local, window_meta, window_mut_slice,
+    window_opaque_fun, window_place, window_shared_slice, window_slice, window_span,
+    window_unwind_and_return_blocks, window_usize,
 };
 
 #[test]
@@ -12053,14 +12053,14 @@ fn enum_payload_of_ref_to_raw_storage_is_int() {
     );
     assert_eq!(
         adt_field_read_value_type(
-            &mut_ref, &mut_ref, true, false, None, &llbc, tomb, &gc, &flavors, None
+            &mut_ref, &mut_ref, true, false, &llbc, tomb, &gc, &flavors, None
         ),
         ValueType::Int,
         "enum payload FieldRead of &mut Raw follows intern ROW Int"
     );
     assert_eq!(
         adt_field_read_value_type(
-            &mut_ref, &mut_ref, false, true, None, &llbc, tomb, &gc, &flavors, None
+            &mut_ref, &mut_ref, false, true, &llbc, tomb, &gc, &flavors, None
         ),
         ValueType::Int,
         "closure-env capture of &mut Raw is the interior pointer word"
@@ -24776,7 +24776,6 @@ fn adt_field_read_peels_shared_borrow_of_usize_to_unsigned() {
             &ref_u8,
             false,
             false,
-            None,
             &llbc,
             no_tombstoned_leaves(),
             &super::harvest_declared_gc_facts(&llbc).gc_struct_ids(),
@@ -24792,7 +24791,6 @@ fn adt_field_read_peels_shared_borrow_of_usize_to_unsigned() {
             &ref_usize,
             false,
             true,
-            None,
             &llbc,
             no_tombstoned_leaves(),
             &super::harvest_declared_gc_facts(&llbc).gc_struct_ids(),
@@ -24970,7 +24968,7 @@ fn closure_env_capture_of_borrowed_transparent_scalar_is_the_inner_word() {
     );
     assert_eq!(
         adt_field_read_value_type(
-            &borrowed, &borrowed, false, true, None, &llbc, tomb, &gc_ids, &raw, None
+            &borrowed, &borrowed, false, true, &llbc, tomb, &gc_ids, &raw, None
         ),
         ValueType::Unsigned,
         "closure-env getfield of a captured &Wrapper is the inner word"
@@ -24998,9 +24996,8 @@ fn raw_mut_i8() -> TyRef {
 #[test]
 fn adt_field_read_raw_byte_ptr_bank() {
     // `rffi.py` `CCHARP`: a raw `*mut u8` field is CCHARP (Unsigned bank) in
-    // any owner. `history.py` `getkind` of a raw `Ptr` is `'int'`: a raw
-    // owner's `*mut i8` is the address word; a GC owner's stays the erased
-    // GCREF.
+    // any owner. `history.py` `getkind` of a raw `Ptr` is `'int'`: a
+    // `*mut i8` field is the address word in any owner.
     let llbc = llbc_with_ordinary_and_closure_env();
     let gc_ids = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
     let tomb = no_tombstoned_leaves();
@@ -25012,7 +25009,6 @@ fn adt_field_read_raw_byte_ptr_bank() {
             &raw_u8,
             false,
             false,
-            Some(true),
             &llbc,
             tomb,
             &gc_ids,
@@ -25020,39 +25016,7 @@ fn adt_field_read_raw_byte_ptr_bank() {
             None
         ),
         ValueType::Unsigned,
-        "a GC owner's *mut u8 is CCHARP"
-    );
-    assert_eq!(
-        adt_field_read_value_type(
-            &raw_u8,
-            &raw_u8,
-            false,
-            false,
-            None,
-            &llbc,
-            tomb,
-            &gc_ids,
-            &std::collections::HashSet::<String>::new(),
-            None
-        ),
-        ValueType::Unsigned,
-        "an unknown owner's *mut u8 is CCHARP"
-    );
-    assert_eq!(
-        adt_field_read_value_type(
-            &raw_u8,
-            &raw_u8,
-            false,
-            false,
-            Some(false),
-            &llbc,
-            tomb,
-            &gc_ids,
-            &std::collections::HashSet::<String>::new(),
-            None
-        ),
-        ValueType::Unsigned,
-        "a raw owner's *mut u8 is CCHARP"
+        "a *mut u8 field is CCHARP in any owner"
     );
     assert_eq!(
         adt_field_read_value_type(
@@ -25060,7 +25024,6 @@ fn adt_field_read_raw_byte_ptr_bank() {
             &raw_i8,
             false,
             false,
-            Some(false),
             &llbc,
             tomb,
             &gc_ids,
@@ -25068,23 +25031,31 @@ fn adt_field_read_raw_byte_ptr_bank() {
             None
         ),
         ValueType::Int,
-        "a raw owner's *mut i8 is the address word"
+        "a *mut i8 field is the address word in any owner"
+    );
+}
+
+#[test]
+fn raw_byte_ptr_banks_int_gcref_stays_ref() {
+    // `history.py` `getkind`: a raw `Ptr` (`rffi.CCHARP`) is `'int'`;
+    // `llmemory.GCREF = Ptr(GcOpaqueType('GCREF'))` is `'ref'`.
+    let empty = empty_llbc();
+    assert_eq!(
+        tyref_to_value_type(&raw_mut_u8(), &empty),
+        ValueType::Int,
+        "*mut u8 is the int-kinded address"
     );
     assert_eq!(
-        adt_field_read_value_type(
-            &raw_i8,
-            &raw_i8,
-            false,
-            false,
-            Some(true),
-            &llbc,
-            tomb,
-            &gc_ids,
-            &std::collections::HashSet::<String>::new(),
-            None
-        ),
+        tyref_to_value_type(&raw_mut_i8(), &empty),
+        ValueType::Int,
+        "*mut i8 is the int-kinded address"
+    );
+    let llbc = kwargs_unerase_cast_llbc(true);
+    let (gcref_ptr, _) = kwargs_unerase_ptr_tys();
+    assert_eq!(
+        tyref_to_value_type(&fixture_ty(gcref_ptr), &llbc),
         ValueType::Ref(None),
-        "a GC owner's *mut i8 stays the erased GCREF"
+        "*mut GCREFOpaque stays Ref"
     );
 }
 
@@ -25093,32 +25064,35 @@ fn raw_field_address_value_type_matches_field_read() {
     let llbc = llbc_with_ordinary_and_closure_env();
     let raw_u8 = raw_mut_u8();
     assert_eq!(
-        raw_field_address_value_type(&raw_u8, &raw_u8, Some(false), &llbc),
+        raw_field_address_value_type(&raw_u8, &raw_u8, &llbc),
         Some(ValueType::Unsigned),
         "a raw owner's *mut u8 is CCHARP in any owner"
     );
     assert_eq!(
-        raw_field_address_value_type(&raw_u8, &raw_u8, Some(true), &llbc),
-        Some(ValueType::Unsigned),
-        "a GC owner's *mut u8 is CCHARP in any owner"
-    );
-    assert_eq!(
-        raw_field_address_value_type(&raw_mut_i8(), &raw_mut_i8(), Some(true), &llbc),
-        None,
-        "a GC owner's *mut i8 is not the raw-address bank"
+        raw_field_address_value_type(&raw_mut_i8(), &raw_mut_i8(), &llbc),
+        Some(ValueType::Int),
+        "a GC owner's *mut i8 is the address word"
     );
 }
 
-/// `*mut u8 as usize` is the type-erased address (`tyref_is_raw_byte_ptr`);
-/// it is not a Vec header and must not take the Int-banked pointer arm's
-/// predicate. The Ref → Unsigned sequence is unchanged.
+/// `*mut u8 as usize` is already the int-kinded address (`rffi.CCHARP`,
+/// `history.py` `getkind` `'int'`). `p as usize` is `r_uint`
+/// (`IntegerRepr.convert_from_to`), not `cast_ptr_to_int`.
 #[test]
-fn mut_u8_as_usize_emits_cast_ptr_to_int_then_r_uint() {
+fn mut_u8_as_usize_emits_r_uint() {
     let src = mut_u8_ty_json();
     let llbc = as_usize_cast_fixture("u8_as_usize", src, vec![], None);
     let graph =
         crate::test_support::lower_function(&llbc, "u8_as_usize").expect("lower *mut u8 as usize");
-    assert_cast_ptr_to_int_then_r_uint(&graph, "*mut u8 as usize");
+    let leaves = call_leafs(&graph_ops(&graph));
+    assert!(
+        leaves.iter().any(|leaf| leaf == "r_uint"),
+        "*mut u8 as usize emits r_uint, got {leaves:?}"
+    );
+    assert!(
+        leaves.iter().all(|leaf| leaf != "cast_ptr_to_int"),
+        "*mut u8 as usize stays in the int bank, got {leaves:?}"
+    );
     assert!(!tyref_is_ptr_to_int_cast_origin(
         &TyRef::Other(mut_u8_ty_json().into()),
         &llbc
@@ -35512,8 +35486,8 @@ fn foreign_byte_pointer_stub_keeps_the_c_address_bank() {
     assert_eq!(token("f1"), Some("i64"));
     assert_eq!(
         token("f2"),
-        Some("ref"),
-        "Rust's erased managed-byte pointer is unchanged"
+        Some("i64"),
+        "a raw byte pointer is the int-kinded address (`history.py` `getkind`)"
     );
 }
 

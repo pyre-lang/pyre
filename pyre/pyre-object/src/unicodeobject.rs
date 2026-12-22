@@ -71,7 +71,12 @@ fn fill_utf8_payload_chars(p: i64, bytes: &[u8]) -> *mut UnicodeValueStorage {
         std::alloc::handle_alloc_error(std::alloc::Layout::new::<Utf8Str>());
     }
     unsafe {
-        crate::lowlevel_string::copy_raw_to_string(bytes.as_ptr(), p as *mut u8, 0, bytes.len());
+        crate::lowlevel_string::copy_raw_to_string(
+            bytes.as_ptr(),
+            p as crate::gc_hook::GCREF,
+            0,
+            bytes.len(),
+        );
     }
     p as *mut UnicodeValueStorage
 }
@@ -110,19 +115,21 @@ fn alloc_raw_utf8_payload(len: usize) -> i64 {
         return 0;
     };
     // `rstr.STR` is a `GcStruct`; a prebuilt `rpy_string` carries
-    // `init_gc_object_immortal`. The pointer handed out is the address after
-    // the header, so `{hash, len, chars}` readers stay unchanged.
-    let ptr =
+    // `init_gc_object_immortal`. `malloc_varsize` returns a GC `Ptr`
+    // (`history.py` `getkind` `'ref'`), so identity is `llmemory.GCREF`.
+    // Payload writes are `rffi.CCHARP` / `llmemory.cast_ptr_to_adr`.
+    let gc =
         majit_gc::header::alloc_varsize_with_gc_header_immortal(total, lowlevel_str_gc_type_id());
-    if ptr.is_null() {
+    if gc.is_null() {
         return 0;
     }
+    let ptr = gc as *mut u8;
     unsafe {
         (ptr as *mut usize).write(0);
         (ptr.add(LOWLEVEL_STRING_LEN_OFFSET) as *mut usize).write(len);
         ptr.add(LOWLEVEL_STRING_CHARS_OFFSET + len).write(0);
     }
-    ptr as i64
+    gc as i64
 }
 
 /// Borrow the `chars` array of an rstr `STR` payload.

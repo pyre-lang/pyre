@@ -3280,8 +3280,8 @@ fn infer_op_type(kind: &OpKind) -> ValueType {
         // Fixed-size `lltype.malloc(T, flavor='raw')` returns a Signed
         // address except str-family TYPE/owner (`mallocstr`). Immortal
         // `alloc_varsize_with_gc_header_immortal` of a STR is dest-Str
-        // after the Call (`GCRefRepr.convert_from_to`). `lltype.free`
-        // returns nothing.
+        // after the Call (`malloc_varsize` → `llmemory.GCREF`, then
+        // `GCRefRepr.convert_from_to`). `lltype.free` returns nothing.
         OpKind::RawMalloc { owner, TYPE, .. } => {
             if malloc_owner_is_str(owner, TYPE.as_ref()) {
                 ValueType::Str

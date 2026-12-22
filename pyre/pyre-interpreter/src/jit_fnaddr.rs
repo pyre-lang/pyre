@@ -13686,7 +13686,6 @@ mod tests {
 
     fn rtyped_test_gc_alloc(type_id: u32, payload_size: usize) -> pyre_object::GCREF {
         majit_gc::header::alloc_varsize_with_gc_header_zeroed(payload_size, type_id)
-            as pyre_object::GCREF
     }
 
     fn rtyped_alloc_guard() -> pyre_object::gc_hook::HookTestGuard {

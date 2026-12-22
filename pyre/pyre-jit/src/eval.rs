@@ -2911,7 +2911,7 @@ fn build_gc() -> Box<MiniMarkGC> {
         w_dict_tid,
     );
     pytype_to_tid.insert(&pyre_object::DICT_TYPE as *const _ as usize, w_dict_tid);
-    // W_SetObject carries `sstorage: *mut u8` (the SetItemsStorage box). The
+    // W_SetObject carries `sstorage: GCREF` (the SetItemsStorage box). The
     // trace forwards `w_class` and that pointer; the box tid traces the keys. Both `set`
     // and `frozenset` PyTypes share this Rust struct/tid.
     let w_set_tid = gc.get_type_id(

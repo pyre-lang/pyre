@@ -2943,7 +2943,8 @@ impl<'a> Lowering<'a> {
     /// `ll_dict_lookup` / `ll_keyhash` take the key itself
     /// (`residual_shared_integer_key_is_word`).
     /// A callee with an `oopspec:jit.*` hint is skipped: jtransform
-    /// rewrites that call to a box query. A byte pointer stays `Ref`.
+    /// rewrites that call to a box query. A byte pointer is the
+    /// int-kinded address (`rffi.CCHARP` / `history.py` `getkind`).
     pub(in crate::front::mir) fn raw_scalar_borrow_spills(
         &self,
         func: &CallFunc,
@@ -3582,10 +3583,11 @@ impl<'a> Lowering<'a> {
                 continue;
             }
             if tyref_is_raw_pointer(&ty, self.llbc) {
-                // A thin scalar raw pointer (`*mut i64`) can be the
-                // relocated slot (`rffi.scoped_alloc` of Signed). A GC
-                // / byte pointer (`*mut PyObject`, `GCREF`, `*mut u8` /
-                // `rffi.py` `CCHARP`) is not this slot.
+                // A thin scalar raw pointer (`*mut i64`) and a raw
+                // byte pointer (`rffi.CCHARP`) can be the relocated
+                // slot (`rffi.scoped_alloc` of Signed; `history.py`
+                // `getkind` of a raw `Ptr` is `'int'`). A GC pointer
+                // (`*mut PyObject`, `llmemory.GCREF`) is not this slot.
                 if raw_scalar_address_value_type(&ty, self.llbc).is_some() {
                     return true;
                 }
@@ -3752,7 +3754,9 @@ impl<'a> Lowering<'a> {
                 continue;
             };
             if raw {
-                // A slice or a byte pointer carries more than this word.
+                // A slice or a GC pointer carries more than this word.
+                // A raw byte pointer (`rffi.CCHARP`) is the int-kinded
+                // address (`history.py` `getkind`).
                 if raw_scalar_address_value_type(declared, self.llbc).is_none() {
                     return Err(self.unspilled_raw_argument(mir_bb));
                 }

@@ -1647,7 +1647,7 @@ fn gcref_cast_to_utf8str_emits_cast_instance_str() {
     );
 }
 
-/// Immortal `alloc_varsize_with_gc_header_immortal` `*mut u8` recast onto
+/// Immortal `alloc_varsize_with_gc_header_immortal` `GCREF` recast onto
 /// rstr `STR` (`rstr.py` `mallocstr`). UnaryOp Cast and Rvalue RawPtr both
 /// emit `__cast_instance_intrinsic` with a Utf8Str-family root and
 /// `result_ty == ValueType::Str`.
@@ -26218,11 +26218,11 @@ fn null_or_offset_pointer_return_arms_share_one_value_type() {
     );
 }
 
-/// `typed_items_block_items_base` returns `*mut u8` (`rlist.py` `ll_items`
-/// is `l.items`). The translator collapses that body onto the GC block,
-/// so both return arms and a caller's result stay `Ref`, not `CCHARP`.
+/// `typed_items_block_items_base` returns `*mut u8`. `history.py`
+/// `getkind` of a raw `Ptr` is `'int'`. The accessor body is
+/// `llmemory.cast_ptr_to_adr` (Address), not `rffi.CCHARP`.
 #[test]
-fn typed_items_block_items_base_stays_ref_bank() {
+fn typed_items_block_items_base_is_int_bank() {
     use crate::model::{CallTarget, LinkArg};
 
     let path = crate::runtime_names::artifacts::MAJIT_RLIB_ULLBC;
@@ -26236,8 +26236,10 @@ fn typed_items_block_items_base_stays_ref_bank() {
         "typed_items_block_items_base returns through two arms; got {arm_tys:?}"
     );
     assert!(
-        arm_tys.iter().all(|ty| matches!(ty, ValueType::Ref(_))),
-        "both return arms must be Ref; got {arm_tys:?} graph={}",
+        arm_tys
+            .iter()
+            .all(|ty| matches!(ty, ValueType::Int | ValueType::Unsigned)),
+        "both return arms must be int-kinded; got {arm_tys:?} graph={}",
         graph.dump()
     );
     let returnblock = graph.returnblock;
@@ -26335,8 +26337,8 @@ fn typed_items_block_items_base_stays_ref_bank() {
         }
         found = true;
         assert!(
-            matches!(result_ty, ValueType::Ref(_)),
-            "call result_ty is Ref; result_ty={result_ty:?} graph={}",
+            matches!(result_ty, ValueType::Int | ValueType::Unsigned),
+            "call result_ty is int-kinded; result_ty={result_ty:?} graph={}",
             caller_graph.dump()
         );
         let Some(var) = op.result.as_ref() else {
@@ -29848,12 +29850,11 @@ fn equal_size_int_to_float_transmute_stays_residual() {
 }
 
 #[test]
-fn equal_size_rawptr_to_fnptr_transmute_lowers_to_cast_ptr_to_int() {
+fn equal_size_rawptr_to_fnptr_transmute_aliases() {
     // `_cffi_backend::cglob` transmutes a data pointer (`*mut u8`) to
-    // `unsafe extern "C" fn`. `history.getkind` banks a pointer to a
-    // GC container as `ref` and a pointer to a raw container (and
-    // `Ptr(FuncType)`) as `int`. The lowering is
-    // `lltype.cast_ptr_to_int` (`rbuiltin.py` `rtype_cast_ptr_to_int`).
+    // `unsafe extern "C" fn`. `history.getkind` banks both a raw `Ptr`
+    // (`rffi.CCHARP`) and `Ptr(FuncType)` as `'int'`. Same-bank equal-size
+    // transmute aliases the input.
     let llbc = transmute_lowering_fixture();
     let graph = crate::test_support::lower_function(&llbc, "transmute_rawptr_to_fnptr")
         .expect("lower rawptr-to-fnptr transmute");
@@ -29873,27 +29874,39 @@ fn equal_size_rawptr_to_fnptr_transmute_lowers_to_cast_ptr_to_int() {
                 } if segments == &["core", "intrinsics", "transmute"]
             )
         }),
-        "ptr↔int transmute must not stay a residual intrinsic: {ops:?}"
+        "same-bank transmute must not stay a residual intrinsic: {ops:?}"
     );
     assert!(
-        ops.iter().any(|op| {
+        !ops.iter().any(|op| {
             matches!(
                 &op.kind,
                 OpKind::Call {
                     target: CallTarget::FunctionPath { segments, .. },
                     ..
-                } if segments
-                    == &[
-                        "rpython",
-                        "rtyper",
-                        "lltypesystem",
-                        "lltype",
-                        "cast_ptr_to_int",
-                    ]
+                } if segments.last().map(String::as_str) == Some("cast_ptr_to_int")
             )
         }),
-        "expected cast_ptr_to_int host call, ops={ops:?}"
+        "same-bank *mut u8 → fn ptr aliases; ops={ops:?}"
     );
+    let input = ops
+        .iter()
+        .find_map(|op| match (&op.result, &op.kind) {
+            (Some(result), OpKind::Input { name, .. }) if name == "value" => Some(result),
+            _ => None,
+        })
+        .expect("value input");
+    let returned = graph
+        .blocks
+        .iter()
+        .find_map(|block| {
+            block
+                .exits
+                .iter()
+                .find_map(|link| (link.target == graph.returnblock).then(|| link.args.first()))
+        })
+        .flatten()
+        .and_then(LinkArg::as_variable);
+    assert_eq!(returned, Some(input));
 }
 
 #[test]
@@ -65736,15 +65749,14 @@ fn raw_i8_cast_to_u8_emits_rffi_cast() {
     let llbc = llbc_with_types("fixture", vec![vec_decl], vec![caller, f, cast, h]);
     let graph = lower_interior(&llbc, "g");
     assert_h_call_actual_is_ccharp(&graph);
-    assert_h_actual_from_rffi_cast_not_f_result(&graph);
 }
 
-/// `fn f(p: *mut i8) -> *mut u8 { p.cast::<u8>() }`: the return is
-/// CCHARP produced by `rffi.cast` (`cast_ptr_to_int` then
-/// `cast_int_to_ptr`), not a Ref alias of `p`.
+/// `fn f(p: *mut i8) -> *mut u8 { p.cast::<u8>() }`: both are the
+/// int-kinded address (`history.py` `getkind` of a raw `Ptr`). The
+/// return aliases `p` and stamps CCHARP (`rffi.py` `CCHARP`).
 #[test]
 fn raw_i8_method_cast_to_u8_returns_ccharp() {
-    use crate::model::{CallTarget, ConcreteType, LinkArg, OpKind, getkind};
+    use crate::model::{ConcreteType, LinkArg, getkind};
     let i8_ty = mut_i8_ty_json();
     let u8_ty = mut_u8_ty_json();
     let f = interior_caller(
@@ -65794,10 +65806,10 @@ fn raw_i8_method_cast_to_u8_returns_ccharp() {
         .and_then(LinkArg::as_variable)
         .cloned()
         .unwrap_or_else(|| panic!("f returns a value; graph={}", graph.dump()));
-    assert_ne!(
+    assert_eq!(
         returned,
         input,
-        "return is not a ref alias of p; graph={}",
+        "return aliases the int-kinded address; graph={}",
         graph.dump()
     );
     let ct = returned.concretetype();
@@ -65810,47 +65822,6 @@ fn raw_i8_method_cast_to_u8_returns_ccharp() {
         ct.as_ref().map(getkind),
         Some(ConcreteType::Signed),
         "CCHARP getkind is int; graph={}",
-        graph.dump()
-    );
-    let produced_by_rffi_cast = super::resolve_to_producer_op(&graph, &returned)
-        .and_then(|(block_id, idx)| {
-            graph
-                .blocks
-                .iter()
-                .find(|block| block.id == block_id)
-                .and_then(|block| block.operations.get(idx))
-        })
-        .is_some_and(|op| match &op.kind {
-            OpKind::Call {
-                target: CallTarget::FunctionPath { segments, .. },
-                result_ty,
-                ..
-            } => {
-                let leaf = segments.last().map(String::as_str);
-                (leaf == Some("cast_int_to_ptr") || leaf == Some("cast"))
-                    && value_type_is_ccharp_bank(result_ty)
-            }
-            _ => false,
-        });
-    assert!(
-        produced_by_rffi_cast,
-        "return is rffi.cast / cast_int_to_ptr onto CCHARP; graph={}",
-        graph.dump()
-    );
-    let saw_cast_ptr_to_int = graph
-        .blocks
-        .iter()
-        .flat_map(|block| &block.operations)
-        .any(|op| match &op.kind {
-            OpKind::Call {
-                target: CallTarget::FunctionPath { segments, .. },
-                ..
-            } => segments.last().map(String::as_str) == Some("cast_ptr_to_int"),
-            _ => false,
-        });
-    assert!(
-        saw_cast_ptr_to_int,
-        "cast_ptr_to_int in f (p is a Ref *mut i8); graph={}",
         graph.dump()
     );
 }
@@ -65941,78 +65912,6 @@ fn tuple_ctor_of_cast_ccharp_writes_field_type() {
         [&ValueType::Int],
         "tuple (p as *mut usize, 0) writes __pos_0 as Int; graph={}",
         g_graph.dump()
-    );
-}
-
-fn assert_h_actual_from_rffi_cast_not_f_result(graph: &FunctionGraph) {
-    use crate::model::{CallTarget, LinkArg, OpKind};
-    let mut f_result = None;
-    let mut h_actual = None;
-    for op in graph.blocks.iter().flat_map(|block| &block.operations) {
-        let OpKind::Call {
-            target: CallTarget::FunctionPath { segments, .. },
-            args,
-            ..
-        } = &op.kind
-        else {
-            continue;
-        };
-        match segments.last().map(String::as_str) {
-            Some("f") => f_result = op.result.clone(),
-            Some("h") => {
-                h_actual = args.first().and_then(LinkArg::as_variable).cloned();
-            }
-            _ => {}
-        }
-    }
-    let f_result = f_result.unwrap_or_else(|| panic!("g calls f; graph={}", graph.dump()));
-    let h_actual = h_actual.unwrap_or_else(|| panic!("g calls h; graph={}", graph.dump()));
-    assert_ne!(
-        f_result,
-        h_actual,
-        "h actual is not a stamp on f's result; graph={}",
-        graph.dump()
-    );
-    // Identity-cast dest conversion emits `rffi.cast` in the cast block;
-    // `h`'s actual may be that result threaded as the next block's inputarg.
-    let produced_by_rffi_cast = super::resolve_to_producer_op(graph, &h_actual)
-        .and_then(|(block_id, idx)| {
-            graph
-                .blocks
-                .iter()
-                .find(|block| block.id == block_id)
-                .and_then(|block| block.operations.get(idx))
-        })
-        .is_some_and(|op| match &op.kind {
-            OpKind::Call {
-                target: CallTarget::FunctionPath { segments, .. },
-                ..
-            } => {
-                let leaf = segments.last().map(String::as_str);
-                leaf == Some("cast_int_to_ptr") || leaf == Some("cast")
-            }
-            _ => false,
-        });
-    assert!(
-        produced_by_rffi_cast,
-        "h actual is rffi.cast / cast_int_to_ptr; graph={}",
-        graph.dump()
-    );
-    let saw_cast_ptr_to_int = graph
-        .blocks
-        .iter()
-        .flat_map(|block| &block.operations)
-        .any(|op| match &op.kind {
-            OpKind::Call {
-                target: CallTarget::FunctionPath { segments, .. },
-                ..
-            } => segments.last().map(String::as_str) == Some("cast_ptr_to_int"),
-            _ => false,
-        });
-    assert!(
-        saw_cast_ptr_to_int,
-        "cast_ptr_to_int in g (f's Ref result may be a block inputarg); graph={}",
-        graph.dump()
     );
 }
 
@@ -99880,6 +99779,466 @@ fn raw_byte_ptr_rvalue_cast_to_str_layout_restores_str() {
     assert!(
         ops.iter().copied().any(op_restores_str_ptr),
         "*mut u8 Rvalue::Cast onto an rstr STR layout must dest-Str restore or cast_int_to_ptr; ops={ops:?}"
+    );
+}
+
+fn gcref_opaque_decl(id: u64) -> serde_json::Value {
+    type_decl_struct(id, &["majit_gc", "header", "GCREFOpaque"], vec![])
+}
+
+/// Production Charon spelling: `GCREFOpaque` is `TypeDeclKind::Opaque`.
+fn gcref_opaque_opaque_decl(id: u64) -> serde_json::Value {
+    serde_json::json!({
+        "def_id": id,
+        "item_meta": interior_meta(&["majit_gc", "header", "GCREFOpaque"], false),
+        "kind": "Opaque"
+    })
+}
+
+fn dest_only_raw_ptr_unary(
+    src: serde_json::Value,
+    dest_ty: serde_json::Value,
+) -> serde_json::Value {
+    serde_json::json!({"UnaryOp": [{"Cast": {"RawPtr": dest_ty}}, src]})
+}
+
+fn op_recasts_to_gcref(op: &crate::model::SpaceOperation) -> bool {
+    crate::model::cast_instance_root(&op.kind) == Some("GCREF") || is_rffi_cast_to_gcref(&op.kind)
+}
+
+/// `(*mut GCREFOpaque).cast::<STR>()` is dest-Str restore
+/// (`GCRefRepr.convert_from_to` / `lltype.py` `ann_cast_opaque_ptr`).
+/// Aliasing keeps `SomePtr(GCREF)` on a `SomeString` dest.
+#[test]
+fn gcref_identity_cast_to_str_layout_restores_str() {
+    let header = str_layout_header_block();
+    let header_ptr = interior_raw_mut(interior_adt(0));
+    let gcref = gcref_opaque_decl(1);
+    let gcref_ptr = interior_raw_mut(interior_adt(1));
+    let caller = interior_caller(
+        "cast_gcref_to_header",
+        1,
+        vec![gcref_ptr.clone()],
+        header_ptr.clone(),
+        vec![
+            interior_local(0, None, &header_ptr),
+            interior_local(1, Some("p"), &gcref_ptr),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call(
+                    1,
+                    vec![interior_copy(interior_place(1, &gcref_ptr))],
+                    interior_place(0, &header_ptr),
+                    2,
+                    1,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(vec![], interior_return()),
+        ],
+    );
+    let cast = interior_opaque(
+        1,
+        &["core", "ptr", "mut_ptr", "<Impl>", "cast"],
+        vec![gcref_ptr],
+        header_ptr,
+    );
+    let llbc = llbc_with_types("fixture", vec![header, gcref], vec![caller, cast]);
+    let graph = lower_interior(&llbc, "cast_gcref_to_header");
+    let ops = graph_ops(&graph);
+    assert!(
+        ops.iter().copied().any(op_restores_str_ptr),
+        "GCREF identity-cast onto an rstr STR layout must dest-Str restore; ops={ops:?}"
+    );
+}
+
+/// `p as *mut STR` of a GCREF is the same dest-Str path as the identity-cast
+/// method (`lltype.py` `ann_cast_opaque_ptr`).
+#[test]
+fn gcref_rvalue_cast_to_str_layout_restores_str() {
+    let header = str_layout_header_block();
+    let header_ptr = interior_raw_mut(interior_adt(0));
+    let gcref = gcref_opaque_decl(1);
+    let gcref_ptr = interior_raw_mut(interior_adt(1));
+    let caller = interior_caller(
+        "rvalue_gcref_to_header",
+        1,
+        vec![gcref_ptr.clone()],
+        header_ptr.clone(),
+        vec![
+            interior_local(0, None, &header_ptr),
+            interior_local(1, Some("p"), &gcref_ptr),
+        ],
+        vec![interior_bb(
+            vec![interior_assign(
+                interior_place(0, &header_ptr),
+                serde_json::json!({"Cast": [
+                    "RawPtr",
+                    {"Move": interior_place(1, &gcref_ptr)},
+                    header_ptr.clone()
+                ]}),
+            )],
+            interior_return(),
+        )],
+    );
+    let llbc = llbc_with_types("fixture", vec![header, gcref], vec![caller]);
+    let graph = lower_interior(&llbc, "rvalue_gcref_to_header");
+    let ops = graph_ops(&graph);
+    assert!(
+        ops.iter().copied().any(op_restores_str_ptr),
+        "GCREF Rvalue::Cast onto an rstr STR layout must dest-Str restore; ops={ops:?}"
+    );
+}
+
+/// `(*mut STR).cast::<GCREFOpaque>()` is dest-GCREF
+/// (`rgc.cast_instance_to_gcref` / `lltype.py` `ann_cast_opaque_ptr`).
+#[test]
+fn str_layout_identity_cast_to_gcref_emits_cast_instance() {
+    let header = str_layout_header_block();
+    let header_ptr = interior_raw_mut(interior_adt(0));
+    let gcref = gcref_opaque_decl(1);
+    let gcref_ptr = interior_raw_mut(interior_adt(1));
+    let caller = interior_caller(
+        "cast_header_to_gcref",
+        1,
+        vec![header_ptr.clone()],
+        gcref_ptr.clone(),
+        vec![
+            interior_local(0, None, &gcref_ptr),
+            interior_local(1, Some("p"), &header_ptr),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call(
+                    1,
+                    vec![interior_copy(interior_place(1, &header_ptr))],
+                    interior_place(0, &gcref_ptr),
+                    2,
+                    1,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(vec![], interior_return()),
+        ],
+    );
+    let cast = interior_opaque(
+        1,
+        &["core", "ptr", "mut_ptr", "<Impl>", "cast"],
+        vec![header_ptr],
+        gcref_ptr,
+    );
+    let llbc = llbc_with_types("fixture", vec![header, gcref], vec![caller, cast]);
+    let graph = lower_interior(&llbc, "cast_header_to_gcref");
+    let ops = graph_ops(&graph);
+    assert!(
+        ops.iter().copied().any(op_recasts_to_gcref),
+        "STR identity-cast onto GCREF must dest-GCREF recast; ops={ops:?}"
+    );
+}
+
+/// `p as GCREF` of an rstr `STR` pointer is the same dest-GCREF path as
+/// the identity-cast method (`lltype.py` `ann_cast_opaque_ptr`).
+#[test]
+fn str_layout_rvalue_cast_to_gcref_emits_cast_instance() {
+    let header = str_layout_header_block();
+    let header_ptr = interior_raw_mut(interior_adt(0));
+    let gcref = gcref_opaque_decl(1);
+    let gcref_ptr = interior_raw_mut(interior_adt(1));
+    let caller = interior_caller(
+        "rvalue_header_to_gcref",
+        1,
+        vec![header_ptr.clone()],
+        gcref_ptr.clone(),
+        vec![
+            interior_local(0, None, &gcref_ptr),
+            interior_local(1, Some("p"), &header_ptr),
+        ],
+        vec![interior_bb(
+            vec![interior_assign(
+                interior_place(0, &gcref_ptr),
+                serde_json::json!({"Cast": [
+                    "RawPtr",
+                    {"Move": interior_place(1, &header_ptr)},
+                    gcref_ptr.clone()
+                ]}),
+            )],
+            interior_return(),
+        )],
+    );
+    let llbc = llbc_with_types("fixture", vec![header, gcref], vec![caller]);
+    let graph = lower_interior(&llbc, "rvalue_header_to_gcref");
+    let ops = graph_ops(&graph);
+    assert!(
+        ops.iter().copied().any(op_recasts_to_gcref),
+        "STR Rvalue::Cast onto GCREF must dest-GCREF recast; ops={ops:?}"
+    );
+}
+
+/// Dest-only `UnaryOp` `{"Cast": {"RawPtr": dest}}` of Opaque `GCREFOpaque`
+/// (`block as GCREF`). Pair encoding and Struct `GCREFOpaque` are the
+/// existing fixtures; production Charon uses dest-only + Opaque.
+#[test]
+fn str_layout_unary_dest_only_cast_to_gcref_emits_cast_instance() {
+    let header = str_layout_header_block();
+    let header_ptr = interior_raw_mut(interior_adt(0));
+    let gcref = gcref_opaque_opaque_decl(1);
+    let gcref_ptr = interior_raw_mut(interior_adt(1));
+    let caller = interior_caller(
+        "unary_dest_only_header_to_gcref",
+        1,
+        vec![header_ptr.clone()],
+        gcref_ptr.clone(),
+        vec![
+            interior_local(0, None, &gcref_ptr),
+            interior_local(1, Some("p"), &header_ptr),
+        ],
+        vec![interior_bb(
+            vec![interior_assign(
+                interior_place(0, &gcref_ptr),
+                dest_only_raw_ptr_unary(
+                    serde_json::json!({"Move": interior_place(1, &header_ptr)}),
+                    gcref_ptr.clone(),
+                ),
+            )],
+            interior_return(),
+        )],
+    );
+    let llbc = llbc_with_types("fixture", vec![header, gcref], vec![caller]);
+    let graph = lower_interior(&llbc, "unary_dest_only_header_to_gcref");
+    let ops = graph_ops(&graph);
+    assert!(
+        ops.iter().copied().any(op_recasts_to_gcref),
+        "dest-only UnaryOp STR as GCREF must dest-GCREF recast; ops={ops:?}"
+    );
+}
+
+/// Dest-only `UnaryOp` GCREF → rstr `STR` (`<*mut GCREFOpaque>::cast` twin).
+#[test]
+fn gcref_unary_dest_only_cast_to_str_layout_restores_str() {
+    let header = str_layout_header_block();
+    let header_ptr = interior_raw_mut(interior_adt(0));
+    let gcref = gcref_opaque_opaque_decl(1);
+    let gcref_ptr = interior_raw_mut(interior_adt(1));
+    let caller = interior_caller(
+        "unary_dest_only_gcref_to_header",
+        1,
+        vec![gcref_ptr.clone()],
+        header_ptr.clone(),
+        vec![
+            interior_local(0, None, &header_ptr),
+            interior_local(1, Some("p"), &gcref_ptr),
+        ],
+        vec![interior_bb(
+            vec![interior_assign(
+                interior_place(0, &header_ptr),
+                dest_only_raw_ptr_unary(
+                    serde_json::json!({"Move": interior_place(1, &gcref_ptr)}),
+                    header_ptr.clone(),
+                ),
+            )],
+            interior_return(),
+        )],
+    );
+    let llbc = llbc_with_types("fixture", vec![header, gcref], vec![caller]);
+    let graph = lower_interior(&llbc, "unary_dest_only_gcref_to_header");
+    let ops = graph_ops(&graph);
+    assert!(
+        ops.iter().copied().any(op_restores_str_ptr),
+        "dest-only UnaryOp GCREF as STR must dest-Str restore; ops={ops:?}"
+    );
+}
+
+/// Residual GCREF formal (`copy_raw_to_string` `dst`): convertvar recasts
+/// a classed actual even when `p as GCREF` dest-only UnaryOp aliases.
+#[test]
+fn residual_gcref_formal_recasts_str_layout_actual() {
+    let header = str_layout_header_block();
+    let header_ptr = interior_raw_mut(interior_adt(0));
+    let gcref = gcref_opaque_opaque_decl(1);
+    let gcref_ptr = interior_raw_mut(interior_adt(1));
+    let unit = interior_unit_ty();
+    let take = interior_opaque(
+        1,
+        &["fixture", "take_gcref"],
+        vec![gcref_ptr.clone()],
+        unit.clone(),
+    );
+    let caller = interior_caller(
+        "call_take_gcref",
+        1,
+        vec![header_ptr.clone()],
+        unit.clone(),
+        vec![
+            interior_local(0, None, &unit),
+            interior_local(1, Some("p"), &header_ptr),
+            interior_local(2, Some("dst"), &gcref_ptr),
+        ],
+        vec![
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(2, &gcref_ptr),
+                    dest_only_raw_ptr_unary(
+                        serde_json::json!({"Move": interior_place(1, &header_ptr)}),
+                        gcref_ptr.clone(),
+                    ),
+                )],
+                interior_call(
+                    1,
+                    vec![interior_copy(interior_place(2, &gcref_ptr))],
+                    interior_place(0, &unit),
+                    2,
+                    1,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(vec![], interior_return()),
+        ],
+    );
+    let llbc = llbc_with_types("fixture", vec![header, gcref], vec![caller, take]);
+    let graph = lower_interior(&llbc, "call_take_gcref");
+    let ops = graph_ops(&graph);
+    assert!(
+        ops.iter().copied().any(op_recasts_to_gcref),
+        "GCREF formal must dest-GCREF recast a STR actual; ops={ops:?}"
+    );
+}
+
+/// Production `try_alloc_bytes_block`: `block as GCREF` into
+/// `copy_raw_to_string` dest-GCREF recasts (`ann_cast_opaque_ptr`).
+#[test]
+fn try_alloc_bytes_block_recasts_copy_raw_dst_to_gcref() {
+    use crate::model::{CallTarget, OpKind};
+    let llbc = crate::test_support::load_ullbc(crate::runtime_names::artifacts::OBJECT_ULLBC);
+    let graph = crate::test_support::lower_function(llbc, "try_alloc_bytes_block")
+        .unwrap_or_else(|err| panic!("lower try_alloc_bytes_block: {err}"));
+    let ops = graph_ops(&graph);
+    let calls_copy = ops.iter().any(|op| {
+        matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments.last().map(String::as_str) == Some("copy_raw_to_string")
+        )
+    });
+    assert!(
+        calls_copy,
+        "try_alloc_bytes_block must call copy_raw_to_string"
+    );
+    let recast_results: Vec<_> = ops
+        .iter()
+        .filter(|op| op_recasts_to_gcref(op))
+        .filter_map(|op| op.result.clone())
+        .collect();
+    let mut dst_flows_from_recast = false;
+    for op in &ops {
+        let OpKind::Call {
+            target: CallTarget::FunctionPath { segments, .. },
+            args,
+            ..
+        } = &op.kind
+        else {
+            continue;
+        };
+        if segments.last().map(String::as_str) != Some("copy_raw_to_string") {
+            continue;
+        }
+        let Some(dst) = args.get(1).and_then(LinkArg::as_variable) else {
+            panic!("copy_raw_to_string dst is not a Variable; args={args:?}");
+        };
+        if recast_results.iter().any(|res| res == dst) {
+            dst_flows_from_recast = true;
+            continue;
+        }
+        let recast_reaches_dst = graph.blocks.iter().any(|block| {
+            let recasts_here: Vec<_> = block
+                .operations
+                .iter()
+                .filter(|op| op_recasts_to_gcref(op))
+                .filter_map(|op| op.result.clone())
+                .collect();
+            if recasts_here.is_empty() {
+                return false;
+            }
+            block.exits.iter().any(|link| {
+                recasts_here.iter().any(|recast| {
+                    link.args
+                        .iter()
+                        .any(|arg| arg.as_variable() == Some(recast))
+                        && graph
+                            .block(link.target)
+                            .inputargs
+                            .iter()
+                            .zip(link.args.iter())
+                            .any(|(input, arg)| input == dst && arg.as_variable() == Some(recast))
+                })
+            })
+        });
+        dst_flows_from_recast = recast_reaches_dst;
+        if !dst_flows_from_recast {
+            let recast_edges: Vec<String> = graph
+                .blocks
+                .iter()
+                .filter(|block| block.operations.iter().any(|op| op_recasts_to_gcref(op)))
+                .map(|block| {
+                    format!(
+                        "block {} recasts={:?} exits={:?}",
+                        block.id.0,
+                        block
+                            .operations
+                            .iter()
+                            .filter(|op| op_recasts_to_gcref(op))
+                            .filter_map(|op| op.result.as_ref().map(|v| v.name()))
+                            .collect::<Vec<_>>(),
+                        block
+                            .exits
+                            .iter()
+                            .map(|link| {
+                                (
+                                    link.target.0,
+                                    link.args
+                                        .iter()
+                                        .map(|a| {
+                                            a.as_variable()
+                                                .map(|v| v.name())
+                                                .unwrap_or_else(|| format!("{a:?}"))
+                                        })
+                                        .collect::<Vec<_>>(),
+                                )
+                            })
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect();
+            panic!(
+                "copy_raw_to_string dst does not receive the dest-GCREF recast\n\
+                 dst={} ct={:?}\nrecast_edges={recast_edges:?}\ncall_block_inputs={:?}",
+                dst.name(),
+                dst.concretetype(),
+                graph
+                    .blocks
+                    .iter()
+                    .find(|b| b.operations.iter().any(|op| matches!(
+                        &op.kind,
+                        OpKind::Call {
+                            target: CallTarget::FunctionPath { segments, .. },
+                            ..
+                        } if segments.last().map(String::as_str) == Some("copy_raw_to_string")
+                    )))
+                    .map(|b| b
+                        .inputargs
+                        .iter()
+                        .map(|v| format!("{} ct={:?}", v.name(), v.concretetype()))
+                        .collect::<Vec<_>>()),
+            );
+        }
+    }
+    assert!(
+        dst_flows_from_recast,
+        "copy_raw_to_string dst must dest-GCREF recast"
     );
 }
 

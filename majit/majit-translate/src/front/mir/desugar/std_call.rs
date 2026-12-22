@@ -6072,6 +6072,12 @@ impl<'a> Lowering<'a> {
             if !*should {
                 continue;
             }
+            // An items-base accessor keeps `llmemory.cast_ptr_to_adr`
+            // (Address), including after dest `*mut u8` banks `int`.
+            // CCHARP overlay would recast the collapsed header.
+            if !convert_window && graph_is_items_block_base_accessor(&self.graph.name) {
+                continue;
+            }
             // Stamp only an int-kind source (`rffi.py` `CCHARP`). A
             // declared raw pointer that is not `*u8` is one `rffi.cast`
             // (`ll2ctypes.py` `ForceCastEntry`). A Ref-banked GC start
@@ -6085,7 +6091,7 @@ impl<'a> Lowering<'a> {
                 let coerced = self.ensure_window_ccharp(mir_bb, args[i].clone());
                 stamp_as_ccharp(&coerced);
                 args[i] = coerced;
-            } else if convert_window || !graph_is_items_block_base_accessor(&self.graph.name) {
+            } else {
                 args[i] = self.emit_gc_ref_as_ccharp(mir_bb, args[i].clone());
             }
         }

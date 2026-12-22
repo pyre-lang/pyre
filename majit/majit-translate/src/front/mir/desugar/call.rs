@@ -342,8 +342,8 @@ impl<'a> Lowering<'a> {
         // `Int`. The call that produced the pointer uses the same bank.
         // `std::alloc::alloc` / `alloc_zeroed` is that same Address
         // (`llmemory.raw_malloc`); its `*mut u8` dest is CCHARP, not
-        // a GC reference. A GC malloc erased to `*mut u8` stays the
-        // `Ref` erasure of [`tyref_to_value_type_with`]. A reference
+        // a GC reference. A raw byte pointer is the int-kinded address
+        // of [`tyref_to_value_type_with`]. A reference
         // stays an address. Naming its pointee here would retype a
         // call-returned `&T` to the scalar, and `*dest` is
         // `rewrite_op_raw_load`.
@@ -1172,6 +1172,31 @@ impl<'a> Lowering<'a> {
                 .as_variable()
                 .expect("cast_instance of a Variable stays a Variable")
                 .clone();
+        }
+        // `pairtype(Repr, GCRefRepr).convert_from_to` (`rgcref.py`):
+        // a residual GCREF formal (`llmemory.GCREF`) recasts at the
+        // call edge (`cast_instance_to_gcref` /
+        // `lltype.py` `ann_cast_opaque_ptr`). The formal list is the
+        // FunDecl signature (`call_formals`); a stored fn-ptr /
+        // harvested field family has none and keeps the source
+        // annotation until `FunctionReprBase.call` (`rpbc.py`). A
+        // GCREF-typed place can still intern as a classed GC pointer,
+        // so the recast keys off the formal, not the actual's place
+        // type. GCREF→GCREF is identity at consider
+        // (`ann_cast_opaque_ptr` dest) and rtype (same `lowleveltype`).
+        for (index, formal) in call_formals.iter().enumerate() {
+            if !tyref_is_gcref_spelling(formal, self.llbc) {
+                continue;
+            }
+            let Some(actual) = args.get(index).cloned() else {
+                continue;
+            };
+            let (kind, res) = self.recast_instance_to_gcref(&actual);
+            self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                result: Some(res.clone()),
+                kind,
+            });
+            args[index] = res;
         }
         let resolved_call_args = args.clone();
         // Unit dest + unique `&mut` IntegerRepr argument: callee returns
@@ -4739,30 +4764,30 @@ impl<'a> Lowering<'a> {
                 // the method name never reaches the rtyper as a
                 // `ptr.getattr`.
                 if args.len() == 1 && self.is_ptr_identity_cast(&reg) {
-                    // Dest-Str restore (`op_gc_restore_root` /
-                    // `GCRefRepr.convert_from_to`) before aliasing
-                    // immortal `*mut u8` (`alloc_varsize_with_gc_header_immortal`)
-                    // onto rstr `STR` (`rstr.py` `mallocstr`). `<*mut u8>::cast::<BytesBlock>()`
-                    // is the method twin of `CastKind::RawPtr`; dest
-                    // layout is rstr even when dest_kind is `Str`.
-                    // `__cast_instance_intrinsic` of a string root
-                    // (`builtin.py`) requires a pointer operand. The
-                    // receiver of `<*mut T>::cast` is always RawPtr, so
-                    // dest-Str only when the word is a GC ref or a
-                    // stamped CCHARP (`ann_cast_int_to_ptr`). An i64
-                    // aliased onto that RawPtr (`alloc_utf8_payload`)
-                    // stays the identity alias.
+                    // Dest-Str / dest-GCREF (`lltype.py` `ann_cast_opaque_ptr`
+                    // / `GCRefRepr.convert_from_to`) before aliasing.
+                    // `<*mut GCREFOpaque>::cast::<BytesBlock>()` and
+                    // `p.cast::<GCREFOpaque>()` are the method twins of
+                    // `CastKind::RawPtr`. A GCREF source is `Ref`
+                    // (`history.py` `getkind` of `Ptr(GcOpaqueType)`); a
+                    // raw byte pointer is the int-kinded CCHARP intern.
+                    // [`Lowering::cast_src_is_pointer`] counts both, so a
+                    // chained `alloc_varsize_with_gc_header_immortal`
+                    // result stamped `llmemory.GCREF` still dest-Str
+                    // restores (`rstr.py` `mallocstr`). An i64 aliased
+                    // onto that RawPtr (`alloc_utf8_payload`) stays the
+                    // identity alias.
                     let src_kind = first_arg_ty.as_ref().map(|ty| self.value_type_of(ty));
                     let src_root = first_arg_ty.as_ref().and_then(|ty| {
                         tyref_class_root_with(ty, self.llbc, self.tombstoned_leaves)
                     });
-                    let src_is_pointer_operand = matches!(src_kind, Some(ValueType::Ref(_)))
-                        || args[0]
-                            .concretetype()
-                            .as_ref()
-                            .is_some_and(lltype_is_ccharp);
-                    if self.dest_ty_is_rstr_str(&call.dest.ty)
-                        && src_is_pointer_operand
+                    let src_is_pointer_operand = self.cast_src_is_pointer(
+                        first_arg_ty.as_ref(),
+                        src_kind.as_ref(),
+                        &args[0],
+                    );
+                    if (self.dest_ty_is_rstr_str(&call.dest.ty)
+                        || tyref_is_gcref_spelling(&call.dest.ty, self.llbc))
                         && let Some((kind, res)) = self.ptr_cast_marker(
                             src_kind.as_ref(),
                             src_root.as_deref(),
@@ -4811,9 +4836,9 @@ impl<'a> Lowering<'a> {
                     let dest_kind = self.value_type_of(&call.dest.ty);
                     let dest_is_ref = matches!(dest_kind, ValueType::Ref(_));
                     // Dest rstr `STR` (`is_rstr_str_layout_declaration`).
-                    // Aliasing keeps the source annotation (GCREF or the
-                    // CCHARP `Ptr(Array)` `alloc_varsize_with_gc_header_immortal`
-                    // returns) on a `SomeString` dest;
+                    // Aliasing keeps the source annotation (`llmemory.GCREF`
+                    // `alloc_varsize_with_gc_header_immortal` returns) on a
+                    // `SomeString` dest;
                     // `mergeinputargs` panics `String ∪ Ptr(Array)`
                     // (`llannotation.py` has no arm). Same dest-Str restore
                     // / `cast_int_to_ptr(Ptr(STR))` the `Rvalue::Cast` arm
@@ -4916,8 +4941,8 @@ impl<'a> Lowering<'a> {
                     ) {
                         // `index_words_ptr` is `typed_items_block_items_base
                         // as *mut i64` and returns that address. The source
-                        // is the `*mut u8` Ref erasure. Aliasing keeps
-                        // `__cast_address_intrinsic`'s Instance, and the
+                        // is the int-kinded `*mut u8` address. Aliasing
+                        // would keep a GC instance on that word, and the
                         // caller's `direct_ptradd` (`rffi.py` `ptradd`) then
                         // fails `ann_direct_ptradd`. `rffi.cast` onto the
                         // raw `CArrayPtr` is `cast_ptr_to_int` then

@@ -459,10 +459,10 @@ fn register_builtins() -> HashMap<String, BuiltinAnalyzer> {
     // `majit_gc::header::alloc_varsize_with_gc_header[_immortal][_zeroed]` —
     // `malloc_varsize` + `init_gc_object_immortal`. Concrete helpers, so a
     // look-inside graph would poison `alloc_lowlevel_string` /
-    // `alloc_utf8_payload`. Result is `*mut u8`, the same `SomePtr`
-    // shell `alloc_zeroed` uses (`raw_alloc_ptr_somevalue`). A
-    // classdef-less `SomeInstance` here unions with every other
-    // instance and poisons field classdefs (`dstrategy`).
+    // `alloc_utf8_payload`. Result is `llmemory.GCREF` (`history.py`
+    // `getkind` of `Ptr(GcOpaqueType)` is `'ref'`). A classdef-less
+    // `SomeInstance` here unions with every other instance and poisons
+    // field classdefs (`dstrategy`).
     analyzer_for(
         &mut reg,
         crate::runtime_names::modules::ALLOC_VARSIZE_GC_HEADER,
@@ -4269,13 +4269,12 @@ fn box_into_raw(
 }
 
 /// Analyzer for `majit_gc::header::alloc_varsize_with_gc_header`
-/// / `_immortal` / `_zeroed` — `(payload_size, type_id) -> *mut u8`.
+/// / `_immortal` / `_zeroed` — `(payload_size, type_id) -> GCREF`.
 ///
 /// `lltype.malloc_varsize` analogue: residualised so the annotator does
 /// not walk `std::alloc::Layout` / `GcHeader::write`. Overflow and
-/// allocation failure return null. The `*mut u8` shell is the same
-/// `SomePtr` `alloc_zeroed` uses (`raw_alloc_ptr_somevalue`); a
-/// classdef-less `SomeInstance` would union with typed instances.
+/// allocation failure return null. The result is `llmemory.GCREF`
+/// (`history.py` `getkind` of `Ptr(GcOpaqueType)` is `'ref'`).
 fn alloc_varsize_gc_header(
     _bk: &Rc<Bookkeeper>,
     args_s: &[Option<SomeValue>],
@@ -4288,7 +4287,7 @@ fn alloc_varsize_gc_header(
     }
     let _ = arg_at(args_s, 0, "alloc_varsize_with_gc_header");
     let _ = arg_at(args_s, 1, "alloc_varsize_with_gc_header");
-    Ok(raw_alloc_ptr_somevalue())
+    Ok(crate::annotator::bookkeeper::gcref_ptr_annotation())
 }
 
 /// Analyzer for `majit_gc::header::dealloc_varsize_with_gc_header` —
@@ -6010,7 +6009,7 @@ mod tests {
     }
 
     #[test]
-    fn alloc_varsize_gc_header_is_nullable_byte_ptr() {
+    fn alloc_varsize_gc_header_is_gcref() {
         let out = alloc_varsize_gc_header(
             &bk(),
             &[
@@ -6020,10 +6019,7 @@ mod tests {
             &no_kwds(),
         )
         .expect("varsize immortal alloc annotates");
-        match out {
-            SomeValue::Ptr(_) => {}
-            other => panic!("expected SomePtr *mut u8 shell, got {other:?}"),
-        }
+        assert_eq!(out, crate::annotator::bookkeeper::gcref_ptr_annotation());
         let none = dealloc_varsize_gc_header(
             &bk(),
             &[

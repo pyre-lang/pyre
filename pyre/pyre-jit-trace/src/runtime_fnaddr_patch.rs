@@ -842,11 +842,12 @@ fn materialize_prebuilt_unicode(bytes: &[u8], precomputed_hash: i64) -> i64 {
         .checked_add(items)
         .expect("Ptr(UNICODE) block overflow");
     let tid = pyre_object::lowlevel_string::lowlevel_unicode_gc_type_id();
-    let ptr = majit_gc::header::alloc_varsize_with_gc_header_immortal(total, tid);
+    let gc = majit_gc::header::alloc_varsize_with_gc_header_immortal(total, tid);
     assert!(
-        !ptr.is_null(),
+        !gc.is_null(),
         "materialize_prebuilt_unicode: immortal allocation failed"
     );
+    let ptr = gc as *mut u8;
     unsafe {
         ptr.cast::<isize>().write(precomputed_hash as isize);
         ptr.add(pyre_object::lowlevel_string::LOWLEVEL_STRING_LEN_OFFSET)
@@ -859,7 +860,7 @@ fn materialize_prebuilt_unicode(bytes: &[u8], precomputed_hash: i64) -> i64 {
             n,
         );
     }
-    ptr as i64
+    gc as i64
 }
 
 /// Intern table for one assembly's jitcode set (`assembler.py`
