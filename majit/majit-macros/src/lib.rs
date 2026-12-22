@@ -45,6 +45,17 @@ pub fn llexternal(input: TokenStream) -> TokenStream {
     }
 }
 
+/// `extfunc.py` `register_external`: register an existing function as a graphless external
+/// funcptr. Calls to it are residual; `elidable` and `canraise = false` add the effect markers.
+/// No wrapper or body is generated.
+#[proc_macro]
+pub fn register_external(input: TokenStream) -> TokenStream {
+    match rffi_expand::expand_register_external(input.into()) {
+        Ok(tokens) => tokens.into(),
+        Err(err) => err.to_compile_error().into(),
+    }
+}
+
 /// `rffi.CExternVariable`: getter (and setter) `llexternal`s for a C global.
 #[proc_macro]
 pub fn cextern_variable(input: TokenStream) -> TokenStream {

@@ -3383,6 +3383,8 @@ mod tests {
             impl_type_argc: 0,
             owner_source_file: None,
             owner_module_path: None,
+            registered_external: false,
+            registered_external_owner: None,
         }
     }
 
@@ -5633,6 +5635,8 @@ mod tests {
             impl_type_argc,
             owner_source_file: None,
             owner_module_path: None,
+            registered_external: false,
+            registered_external_owner: None,
         }
     }
 

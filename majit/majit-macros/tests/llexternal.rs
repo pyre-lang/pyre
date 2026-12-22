@@ -111,3 +111,45 @@ fn win_calling_conv_is_extern_system() {
     assert_eq!(unsafe { c_win_getpid() }, std::process::id());
     assert_eq!(unsafe { nowrapper() }, std::process::id());
 }
+
+mod register_external_fixture {
+    pub fn sample_pred(c: char) -> bool {
+        c == '0'
+    }
+
+    pub fn sample_plain(c: char) -> bool {
+        c == '1'
+    }
+}
+
+majit_macros::register_external!(
+    register_external_fixture::sample_pred,
+    elidable,
+    canraise = false
+);
+
+majit_macros::register_external!(register_external_fixture::sample_plain);
+
+#[test]
+fn register_external_marks_an_existing_function() {
+    assert_eq!(
+        _register_external_function_register_external_fixture__sample_pred,
+        register_external_fixture::sample_pred as *const ()
+    );
+    assert_eq!(
+        _callable_elidable_function_register_external_fixture__sample_pred,
+        register_external_fixture::sample_pred as *const ()
+    );
+    assert_eq!(
+        _funcptr_canraise_false_register_external_fixture__sample_pred,
+        register_external_fixture::sample_pred as *const ()
+    );
+}
+
+#[test]
+fn register_external_bare_emits_only_the_registration_const() {
+    assert_eq!(
+        _register_external_function_register_external_fixture__sample_plain,
+        register_external_fixture::sample_plain as *const ()
+    );
+}

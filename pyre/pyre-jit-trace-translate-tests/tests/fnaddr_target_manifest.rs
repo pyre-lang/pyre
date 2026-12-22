@@ -42,6 +42,8 @@ fn target_decl_emits_adapter_and_absent_host_decl_is_skipped() {
             impl_type_argc: 0,
             owner_source_file: None,
             owner_module_path: None,
+            registered_external: false,
+            registered_external_owner: None,
         }),
         decl_path: Some("pyre_object::portable".to_string()),
         cell_args: Vec::new(),
@@ -112,6 +114,8 @@ fn pyerror_pin_adapter_opens_no_root_bracket() {
             impl_type_argc: 0,
             owner_source_file: Some("pyre/pyre-interpreter/src/error.rs".to_string()),
             owner_module_path: Some(vec!["pyre_interpreter".to_string(), "error".to_string()]),
+            registered_external: false,
+            registered_external_owner: None,
         }),
         decl_path: Some("pyre_interpreter::error::PyError::pin".to_string()),
         cell_args: Vec::new(),
@@ -170,6 +174,8 @@ fn public_target(
             impl_type_argc: 0,
             owner_source_file: None,
             owner_module_path: None,
+            registered_external: false,
+            registered_external_owner: None,
         }),
         decl_path: Some(path.to_string()),
         cell_args: Vec::new(),
@@ -439,5 +445,101 @@ fn owned_word_vec_result_emits_native_header_conversion() {
     assert!(
         summary.contains("native_slice_copy ret-shape vec-non-object"),
         "{summary}"
+    );
+}
+
+fn registered_external_target(
+    path: &str,
+    inputs: Vec<TyShape>,
+    output: TyShape,
+    registered: bool,
+) -> SymbolicFnaddrTarget {
+    SymbolicFnaddrTarget {
+        path: path.to_string(),
+        abi: Some("w>w".to_string()),
+        exception_transformed: false,
+        decl: Some(SymbolicTargetDecl {
+            public: true,
+            is_local: false,
+            is_generic: false,
+            is_method: false,
+            is_unsafe: false,
+            inputs,
+            inputs_copy: Vec::new(),
+            output,
+            impl_self_ty: None,
+            impl_trait: None,
+            impl_type_argc: 0,
+            owner_source_file: None,
+            owner_module_path: None,
+            registered_external: registered,
+            registered_external_owner: registered.then(|| "pyre_interpreter".to_string()),
+        }),
+        decl_path: Some(path.to_string()),
+        cell_args: Vec::new(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn registered_external_is_decimal_emits_absolute_call_in_interpreter() {
+    let target = registered_external_target(
+        "rustpython_unicode::classify::is_decimal",
+        vec![TyShape::Char],
+        TyShape::Bool,
+        true,
+    );
+    let summary = write_summary(&[target.clone()]);
+    assert!(summary.contains("1 emitted, 0 skipped"), "{summary}");
+    let src = fnaddr_adapters::emit_adapter_source(
+        &target,
+        "::rustpython_unicode::classify::is_decimal",
+        "pyre_interpreter",
+        &[],
+    );
+    assert!(
+        src.contains("::rustpython_unicode::classify::is_decimal("),
+        "{src}"
+    );
+}
+
+#[test]
+fn unmarked_foreign_is_decimal_skips_not_local() {
+    let target = registered_external_target(
+        "rustpython_unicode::classify::is_decimal",
+        vec![TyShape::Char],
+        TyShape::Bool,
+        false,
+    );
+    let summary = write_summary(&[target]);
+    assert!(
+        summary.contains("0 emitted, 1 skipped (not-local=1)"),
+        "{summary}"
+    );
+    assert!(
+        summary.contains("rustpython_unicode::classify::is_decimal not-local"),
+        "{summary}"
+    );
+}
+
+#[test]
+fn registered_external_simple_lowercase_emits_absolute_call() {
+    let target = registered_external_target(
+        "rustpython_unicode::case::simple_lowercase",
+        vec![TyShape::Char],
+        TyShape::Char,
+        true,
+    );
+    let summary = write_summary(&[target.clone()]);
+    assert!(summary.contains("1 emitted, 0 skipped"), "{summary}");
+    let src = fnaddr_adapters::emit_adapter_source(
+        &target,
+        "::rustpython_unicode::case::simple_lowercase",
+        "pyre_interpreter",
+        &[],
+    );
+    assert!(
+        src.contains("::rustpython_unicode::case::simple_lowercase("),
+        "{src}"
     );
 }

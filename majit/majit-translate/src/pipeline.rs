@@ -244,6 +244,17 @@ pub struct SymbolicTargetDecl {
     /// Crate-qualified defining module segments (`fundecl_module`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_module_path: Option<Vec<String>>,
+    /// The declaration is foreign and named by a harvested funcptr marker
+    /// (`register_external!`), so its adapter is published by the crate
+    /// holding the marker.
+    ///
+    /// `extfunc.py` `register_external`; `lltype.functionptr`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub registered_external: bool,
+    /// Artefact crate that holds the harvested funcptr marker
+    /// (`Llbc::crate_name`) when [`Self::registered_external`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registered_external_owner: Option<String>,
 }
 
 /// The shape of one LLBC type, enough to choose a word conversion.

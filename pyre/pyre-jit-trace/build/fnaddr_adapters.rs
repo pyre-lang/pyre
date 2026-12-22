@@ -19,12 +19,14 @@ use majit_translate::fnaddr_publication::{
     unnameable_call_reason,
 };
 use majit_translate::jitcode::{BhFieldSpec, BhSizeSpec};
-use majit_translate::pipeline::{GraphIdentity, SourceParamSlot, SymbolicFnaddrTarget, TyShape};
+use majit_translate::pipeline::{
+    GraphIdentity, SourceParamSlot, SymbolicFnaddrTarget, SymbolicTargetDecl, TyShape,
+};
 use serde::Serialize;
 
 /// Generator schema hashed into the extraction-owned publication key.
 /// Bump when `manifest.json` / `targets.json` fields change meaning.
-pub const FNADDR_PUBLICATION_SCHEMA: &str = "11";
+pub const FNADDR_PUBLICATION_SCHEMA: &str = "12";
 
 /// Crate stamps whose `source=`/config identity lines join the combined key.
 /// Order matches `scripts/llbc_extract.py` `FNADDR_PUBLICATION_CRATES`.
@@ -239,6 +241,24 @@ fn is_real_owner_module(repo: &Path, source: &str, module: &[String]) -> bool {
 fn is_owner_crate_item(target: &SymbolicFnaddrTarget) -> bool {
     let rust_decl_path = target.decl_path.as_deref().unwrap_or(&target.path);
     crate_head(rust_decl_path).is_some_and(|head| ALLOWED_CRATES.contains(&head))
+}
+
+/// Marker crate that publishes a `register_external!` adapter. Generic and
+/// method targets keep the ordinary skip path.
+fn registered_external_owner(decl: &SymbolicTargetDecl) -> Option<&str> {
+    if !decl.registered_external || decl.is_generic || decl.is_method {
+        return None;
+    }
+    decl.registered_external_owner
+        .as_deref()
+        .filter(|owner| ALLOWED_CRATES.contains(owner))
+}
+
+fn crate_src_for_rust(rust_name: &str) -> Option<(&'static str, &'static str, &'static str)> {
+    CRATE_SRC
+        .iter()
+        .copied()
+        .find(|(_, rust, _)| *rust == rust_name)
 }
 
 fn crate_src_prefix(rust_name: &str) -> Option<&'static str> {
@@ -681,7 +701,7 @@ struct SelectedAdapter<'a> {
     crate_head: &'a str,
     cargo_dir: &'static str,
     owner_source_file: std::borrow::Cow<'a, str>,
-    owner_module: &'a [String],
+    owner_module: Vec<String>,
     file_module: Vec<String>,
     instance_args: &'a [String],
     layouts: &'a [Arc<BhSizeSpec>],
@@ -734,7 +754,8 @@ fn select_target<'a>(
     let Some(decl) = target.decl.as_ref() else {
         return Err(Skip::from("no-decl"));
     };
-    if !decl.is_local && !is_owner_crate_item(target) {
+    let registered_owner = registered_external_owner(decl);
+    if !decl.is_local && !is_owner_crate_item(target) && registered_owner.is_none() {
         return Err(Skip::from("not-local"));
     }
     // A nonempty `identity.instance_args` names a concrete graph
@@ -755,12 +776,17 @@ fn select_target<'a>(
         }
     }
     let rust_decl_path = target.decl_path.as_deref().unwrap_or(&target.path);
-    let Some(head) = crate_head(rust_decl_path) else {
-        return Err(Skip::from("crate"));
+    let head = if let Some(owner) = registered_owner {
+        owner
+    } else {
+        let Some(head) = crate_head(rust_decl_path) else {
+            return Err(Skip::from("crate"));
+        };
+        if !ALLOWED_CRATES.contains(&head) {
+            return Err(Skip::from("crate"));
+        }
+        head
     };
-    if !ALLOWED_CRATES.contains(&head) {
-        return Err(Skip::from("crate"));
-    }
     if record_result_is_drop_unowned(&decl.output) {
         return Err(skip_detailed("ret-shape", "rtyped-drop-unowned"));
     }
@@ -833,30 +859,47 @@ fn select_target<'a>(
     if target.identity.synthetic.is_some() {
         return Err(path_identity_skip(target));
     }
-    let Some(source) = target.identity.owner_source_file.as_deref() else {
-        return Err(path_identity_skip(target));
-    };
-    let source = normalize_source_path(source);
-    let Some(module) = target.identity.owner_module_path.as_deref() else {
-        return Err(path_identity_skip(target));
-    };
-    let Some((cargo_dir, file_module)) = file_module_path(source.as_ref()) else {
-        return Err(Skip::from("path"));
-    };
-    if !is_real_owner_module(repo, source.as_ref(), module) {
-        return Err(Skip::from("path"));
-    }
-    let rust_path = adapter_call_path(
-        head,
-        module,
-        rust_decl_path,
-        &target.path,
-        decl,
-        &target.identity.instance_args,
-        target.identity.instance_type_argc,
-    )
-    .map_err(skip_from_call_path)?;
-    if call_path_names_private_sibling(&rust_path, head, module, private_types) {
+    let (cargo_dir, source, owner_module, file_module, rust_path) =
+        if let Some(owner) = registered_owner {
+            let Some((cargo, _, prefix)) = crate_src_for_rust(owner) else {
+                return Err(Skip::from("crate"));
+            };
+            let source = format!("{prefix}lib.rs");
+            let module = vec![owner.to_string()];
+            (
+                cargo,
+                std::borrow::Cow::Owned(source),
+                module.clone(),
+                module,
+                format!("::{rust_decl_path}"),
+            )
+        } else {
+            let Some(source) = target.identity.owner_source_file.as_deref() else {
+                return Err(path_identity_skip(target));
+            };
+            let source = normalize_source_path(source);
+            let Some(module) = target.identity.owner_module_path.as_deref() else {
+                return Err(path_identity_skip(target));
+            };
+            let Some((cargo_dir, file_module)) = file_module_path(source.as_ref()) else {
+                return Err(Skip::from("path"));
+            };
+            if !is_real_owner_module(repo, source.as_ref(), module) {
+                return Err(Skip::from("path"));
+            }
+            let rust_path = adapter_call_path(
+                head,
+                module,
+                rust_decl_path,
+                &target.path,
+                decl,
+                &target.identity.instance_args,
+                target.identity.instance_type_argc,
+            )
+            .map_err(skip_from_call_path)?;
+            (cargo_dir, source, module.to_vec(), file_module, rust_path)
+        };
+    if call_path_names_private_sibling(&rust_path, head, &owner_module, private_types) {
         return Err(skip_detailed("generic", "private-type"));
     }
     let cells = if target.cell_args.is_empty() {
@@ -881,7 +924,7 @@ fn select_target<'a>(
         crate_head: head,
         cargo_dir,
         owner_source_file: source,
-        owner_module: module,
+        owner_module,
         file_module,
         instance_args: &target.identity.instance_args,
         layouts,
@@ -3453,7 +3496,7 @@ impl<'a> FnaddrPublicationWriter<'a> {
         let mut crates_needed = BTreeSet::new();
         for adapter in &self.selected {
             crates_needed.insert(adapter.cargo_dir);
-            let owner_key = module_key(adapter.owner_module);
+            let owner_key = module_key(&adapter.owner_module);
             if !anchors.contains_key(&(adapter.owner_source_file.to_string(), owner_key)) {
                 missing.push(format!(
                     "  {} :: {}",
@@ -3497,7 +3540,7 @@ impl<'a> FnaddrPublicationWriter<'a> {
         for adapter in &self.selected {
             let key = (
                 adapter.cargo_dir.to_string(),
-                module_key(adapter.owner_module),
+                module_key(&adapter.owner_module),
             );
             by_key.entry(key).or_default().push(adapter);
         }
@@ -3792,7 +3835,6 @@ pub fn emit_adapter_source(
     layouts: &[Arc<BhSizeSpec>],
 ) -> String {
     let plan = plan_adapter(target).expect("plan");
-    let owner_module: &[String] = &[];
     let instance_args: &[String] = &[];
     let cells = if target.cell_args.is_empty() {
         vec![false; plan.args.len()]
@@ -3807,7 +3849,7 @@ pub fn emit_adapter_source(
         crate_head,
         cargo_dir: "pyre-object",
         owner_source_file: std::borrow::Cow::Borrowed("pyre/pyre-object/src/bytesobject.rs"),
-        owner_module,
+        owner_module: Vec::new(),
         file_module: Vec::new(),
         instance_args,
         layouts,
@@ -3862,6 +3904,8 @@ mod tests {
                 impl_type_argc: 0,
                 owner_source_file: Some("pyre/pyre-object/src/lltype.rs".to_string()),
                 owner_module_path: Some(vec!["pyre_object".to_string(), "lltype".to_string()]),
+                registered_external: false,
+                registered_external_owner: None,
             }),
             decl_path: Some("pyre_object::lltype::TypeIdCell::get".to_string()),
             identity,
@@ -3939,6 +3983,8 @@ mod tests {
                     "pyre_interpreter".to_string(),
                     "pyframe".to_string(),
                 ]),
+                registered_external: false,
+                registered_external_owner: None,
             }),
             decl_path: Some("pyre_interpreter::pyframe::FrameBox::new".to_string()),
             ..Default::default()
@@ -4029,6 +4075,8 @@ mod tests {
                 impl_type_argc: 0,
                 owner_source_file: Some("pyre/pyre-object/src/bytesobject.rs".to_string()),
                 owner_module_path: Some(vec!["pyre_object".to_string(), "bytesobject".to_string()]),
+                registered_external: false,
+                registered_external_owner: None,
             }),
             decl_path: Some("pyre_object::bytesobject::bytes_like_data".to_string()),
             ..Default::default()
@@ -4072,6 +4120,8 @@ mod tests {
                 impl_type_argc: 0,
                 owner_source_file: Some("pyre/pyre-interpreter/src/error.rs".to_string()),
                 owner_module_path: Some(vec!["pyre_interpreter".to_string(), "error".to_string()]),
+                registered_external: false,
+                registered_external_owner: None,
             }),
             decl_path: Some("pyre_interpreter::error::PyError::get_w_value".to_string()),
             cell_args: vec![true, false],
@@ -4162,6 +4212,8 @@ mod tests {
                     "pyre_object".to_string(),
                     "unicodeobject".to_string(),
                 ]),
+                registered_external: false,
+                registered_external_owner: None,
             }),
             decl_path: Some(path.to_string()),
             ..Default::default()
@@ -4251,6 +4303,8 @@ mod tests {
                 impl_type_argc: 0,
                 owner_source_file: None,
                 owner_module_path: None,
+                registered_external: false,
+                registered_external_owner: None,
             }),
             decl_path: Some(
                 "pyre_interpreter::interp_generators::generatorentry_portal".to_string(),
@@ -4318,6 +4372,8 @@ mod tests {
                     "pyre_object".to_string(),
                     "dictmultiobject".to_string(),
                 ]),
+                registered_external: false,
+                registered_external_owner: None,
             }),
             decl_path: Some("pyre_object::dictmultiobject::w_dict_next_slot".to_string()),
             ..Default::default()
@@ -4461,6 +4517,8 @@ mod tests {
                     "pyre_object".to_string(),
                     "rordereddict".to_string(),
                 ]),
+                registered_external: false,
+                registered_external_owner: None,
             }),
             decl_path: Some("pyre_object::rordereddict::RDict::setitem_lookup_done".to_string()),
             ..Default::default()
@@ -4510,6 +4568,8 @@ mod tests {
                     "objspace".to_string(),
                     "descroperation".to_string(),
                 ]),
+                registered_external: false,
+                registered_external_owner: None,
             }),
             decl_path: Some("pyre_interpreter::objspace::descroperation::compare".to_string()),
             ..Default::default()
@@ -4544,6 +4604,8 @@ mod tests {
                     "pyre_object".to_string(),
                     "rordereddict".to_string(),
                 ]),
+                registered_external: false,
+                registered_external_owner: None,
             }),
             decl_path: Some("pyre_object::rordereddict::RDict::insert_with_hash".to_string()),
             ..Default::default()
@@ -4647,6 +4709,8 @@ mod tests {
                     "pyre_object".to_string(),
                     "rordereddict".to_string(),
                 ]),
+                registered_external: false,
+                registered_external_owner: None,
             }),
             decl_path: Some("pyre_object::rordereddict::RDict::take_ptr".to_string()),
             ..Default::default()
@@ -4730,6 +4794,8 @@ mod tests {
                     "pyre_interpreter".to_string(),
                     "baseobjspace".to_string(),
                 ]),
+                registered_external: false,
+                registered_external_owner: None,
             }),
             decl_path: Some(format!("pyre_interpreter::{path}")),
             ..Default::default()
@@ -4864,6 +4930,8 @@ mod tests {
                 impl_type_argc: 0,
                 owner_source_file: Some("pyre/pyre-interpreter/src/call.rs".to_string()),
                 owner_module_path: Some(vec!["pyre_interpreter".to_string(), "call".to_string()]),
+                registered_external: false,
+                registered_external_owner: None,
             }),
             decl_path: Some(path.to_string()),
             ..Default::default()
@@ -5286,6 +5354,8 @@ mod tests {
                 impl_type_argc: 0,
                 owner_source_file: None,
                 owner_module_path: None,
+                registered_external: false,
+                registered_external_owner: None,
             }),
             decl_path: Some(path.to_string()),
             cell_args: Vec::new(),
@@ -5326,6 +5396,8 @@ mod tests {
                 impl_type_argc: 0,
                 owner_source_file: None,
                 owner_module_path: None,
+                registered_external: false,
+                registered_external_owner: None,
             }),
             decl_path: None,
             cell_args: vec![true, true],
@@ -5673,6 +5745,8 @@ mod tests {
                 impl_type_argc: 0,
                 owner_source_file: Some("pyre/pyre-interpreter/src/eval.rs".to_string()),
                 owner_module_path: Some(vec!["pyre_interpreter".to_string(), "eval".to_string()]),
+                registered_external: false,
+                registered_external_owner: None,
             }),
             decl_path: Some("pyre_interpreter::eval::push_anchored".to_string()),
             ..Default::default()
@@ -5807,7 +5881,7 @@ pub mod cpyext;
             owner_source_file: std::borrow::Cow::Borrowed(
                 "pyre/pyre-object/src/dictmultiobject.rs",
             ),
-            owner_module: empty,
+            owner_module: Vec::new(),
             file_module: Vec::new(),
             instance_args: empty,
             layouts: &layouts,
@@ -5821,7 +5895,7 @@ pub mod cpyext;
             crate_head: "pyre_object",
             cargo_dir: "pyre-object",
             owner_source_file: std::borrow::Cow::Borrowed("pyre/pyre-object/src/intobject.rs"),
-            owner_module: empty,
+            owner_module: Vec::new(),
             file_module: Vec::new(),
             instance_args: empty,
             layouts: &layouts,
@@ -5884,5 +5958,124 @@ pub mod cpyext;
             "pyre/pyre-object/src/lltype.rs"
         );
         assert_eq!(selected.file_module, ["pyre_object", "lltype"]);
+    }
+
+    fn registered_external_target(
+        path: &str,
+        inputs: Vec<TyShape>,
+        output: TyShape,
+        registered: bool,
+    ) -> SymbolicFnaddrTarget {
+        SymbolicFnaddrTarget {
+            path: path.to_string(),
+            abi: Some("w>w".to_string()),
+            exception_transformed: false,
+            decl: Some(SymbolicTargetDecl {
+                public: true,
+                is_local: false,
+                is_generic: false,
+                is_method: false,
+                is_unsafe: false,
+                inputs,
+                inputs_copy: Vec::new(),
+                output,
+                impl_self_ty: None,
+                impl_trait: None,
+                impl_type_argc: 0,
+                owner_source_file: None,
+                owner_module_path: None,
+                registered_external: registered,
+                registered_external_owner: registered.then(|| "pyre_interpreter".to_string()),
+            }),
+            decl_path: Some(path.to_string()),
+            cell_args: Vec::new(),
+            ..Default::default()
+        }
+    }
+
+    fn select_registered(target: &SymbolicFnaddrTarget) -> Result<SelectedAdapter<'_>, Skip> {
+        let manifest_dir = env!("CARGO_MANIFEST_DIR");
+        let repo = PathBuf::from(format!("{manifest_dir}/../.."));
+        select_target(0, target, &repo, &BTreeSet::new(), &[])
+    }
+
+    #[test]
+    fn registered_external_char_to_bool_selects_owner_crate_root() {
+        let target = registered_external_target(
+            "rustpython_unicode::classify::is_decimal",
+            vec![TyShape::Char],
+            TyShape::Bool,
+            true,
+        );
+        let selected = match select_registered(&target) {
+            Ok(selected) => selected,
+            Err(skip) => panic!(
+                "registered external should select, skipped: {} ({:?})",
+                skip.reason, skip.detail
+            ),
+        };
+        assert_eq!(selected.crate_head, "pyre_interpreter");
+        assert_eq!(selected.cargo_dir, "pyre-interpreter");
+        assert_eq!(selected.owner_module, ["pyre_interpreter"]);
+        assert_eq!(
+            selected.owner_source_file.as_ref(),
+            "pyre/pyre-interpreter/src/lib.rs"
+        );
+        assert_eq!(
+            selected.rust_path,
+            "::rustpython_unicode::classify::is_decimal"
+        );
+        let mut src = String::new();
+        emit_adapter(&mut src, &selected);
+        assert!(
+            src.contains("::rustpython_unicode::classify::is_decimal("),
+            "{src}"
+        );
+    }
+
+    #[test]
+    fn unmarked_foreign_char_to_bool_skips_not_local() {
+        let target = registered_external_target(
+            "rustpython_unicode::classify::is_decimal",
+            vec![TyShape::Char],
+            TyShape::Bool,
+            false,
+        );
+        match select_registered(&target) {
+            Err(skip) => assert_eq!(skip.reason, "not-local"),
+            Ok(selected) => panic!(
+                "unmarked foreign should skip, selected {}",
+                selected.rust_path
+            ),
+        }
+    }
+
+    #[test]
+    fn registered_external_char_to_char_selects_owner_crate_root() {
+        let target = registered_external_target(
+            "rustpython_unicode::case::simple_lowercase",
+            vec![TyShape::Char],
+            TyShape::Char,
+            true,
+        );
+        let selected = match select_registered(&target) {
+            Ok(selected) => selected,
+            Err(skip) => panic!(
+                "registered external should select, skipped: {} ({:?})",
+                skip.reason, skip.detail
+            ),
+        };
+        assert_eq!(selected.crate_head, "pyre_interpreter");
+        assert_eq!(selected.cargo_dir, "pyre-interpreter");
+        assert_eq!(
+            selected.rust_path,
+            "::rustpython_unicode::case::simple_lowercase"
+        );
+        let mut src = String::new();
+        emit_adapter(&mut src, &selected);
+        assert!(
+            src.contains("::rustpython_unicode::case::simple_lowercase("),
+            "{src}"
+        );
     }
 }

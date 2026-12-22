@@ -620,12 +620,61 @@ fn build_semantic_program_via_active_frontend(
     );
 }
 
+#[derive(Clone)]
 struct CollectedSymbolicDecl {
     path: String,
     artifact: String,
     def_id: u64,
     decl: pipeline::SymbolicTargetDecl,
     is_local: bool,
+}
+
+/// Prefer a harvested `register_external!` marker (`extfunc.py`
+/// `register_external`) over a unique local when several artefacts name
+/// the same path. Duplicate registrations across artefacts are rejected
+/// (`extregistry.py` `AutoRegisteringType._register`).
+fn pick_merged_symbolic_decl_idx(group: &[(u32, bool, bool)]) -> Option<u32> {
+    if group.len() == 1 {
+        return Some(group[0].0);
+    }
+    if let Some((idx, _, _)) = group
+        .iter()
+        .copied()
+        .find(|(_, _, registered_external)| *registered_external)
+    {
+        return Some(idx);
+    }
+    let mut locals = group.iter().copied().filter(|(_, is_local, _)| *is_local);
+    if let Some((local_idx, _, _)) = locals.next()
+        && locals.next().is_none()
+    {
+        return Some(local_idx);
+    }
+    None
+}
+
+/// `extregistry.py` `AutoRegisteringType._register` raises `ValueError`
+/// on a duplicate. Same-owner rows are the same registration (one marker
+/// per artefact is enforced by the harvester).
+fn reject_duplicate_register_external_owners<'a>(
+    path: &str,
+    owners: impl IntoIterator<Item = Option<&'a str>>,
+) {
+    let mut first: Option<Option<&str>> = None;
+    for owner in owners {
+        match first {
+            None => first = Some(owner),
+            Some(existing) if existing != owner => {
+                let a = existing.unwrap_or("");
+                let b = owner.unwrap_or("");
+                panic!(
+                    "register_external: `{path}` is registered by both `{a}` and `{b}` \
+                     (extregistry duplicate)"
+                );
+            }
+            Some(_) => {}
+        }
+    }
 }
 
 struct SymbolicTargetDeclIndexes {
@@ -674,7 +723,7 @@ impl SymbolicTargetDeclIndexes {
         let mut entries: Vec<(String, pipeline::SymbolicTargetDecl)> =
             Vec::with_capacity(rows.len());
         let mut by_id: Vec<(u16, u64, u32)> = Vec::with_capacity(rows.len());
-        let mut path_rows: Vec<(u32, bool)> = Vec::with_capacity(rows.len());
+        let mut path_rows: Vec<(u32, bool, bool)> = Vec::with_capacity(rows.len());
         for row in rows {
             let artifact_idx = artifacts
                 .iter()
@@ -684,13 +733,14 @@ impl SymbolicTargetDeclIndexes {
                     artifacts.len() - 1
                 });
             let entry_idx = u32::try_from(entries.len()).expect("too many symbolic target decls");
+            let registered_external = row.decl.registered_external;
             entries.push((row.path, row.decl));
             by_id.push((
                 u16::try_from(artifact_idx).expect("too many LLBC artifacts"),
                 row.def_id,
                 entry_idx,
             ));
-            path_rows.push((entry_idx, row.is_local));
+            path_rows.push((entry_idx, row.is_local, registered_external));
         }
         by_id.sort_by(|a, b| {
             artifacts[a.0 as usize]
@@ -701,24 +751,24 @@ impl SymbolicTargetDeclIndexes {
         path_rows.sort_by(|a, b| entries[a.0 as usize].0.cmp(&entries[b.0 as usize].0));
         let mut by_path = Vec::with_capacity(path_rows.len());
         let mut rest = path_rows.into_iter().peekable();
-        while let Some((idx, is_local)) = rest.next() {
+        while let Some((idx, is_local, registered_external)) = rest.next() {
             let path = entries[idx as usize].0.as_str();
-            let mut group = vec![(idx, is_local)];
+            let mut group = vec![(idx, is_local, registered_external)];
             while rest
                 .peek()
-                .is_some_and(|&(next_idx, _)| entries[next_idx as usize].0.as_str() == path)
+                .is_some_and(|&(next_idx, _, _)| entries[next_idx as usize].0.as_str() == path)
             {
                 group.push(rest.next().expect("peeked"));
             }
-            if group.len() == 1 {
-                by_path.push(group[0].0);
-                continue;
-            }
-            let mut locals = group.into_iter().filter(|(_, local)| *local);
-            if let Some((local_idx, _)) = locals.next()
-                && locals.next().is_none()
-            {
-                by_path.push(local_idx);
+            reject_duplicate_register_external_owners(
+                path,
+                group.iter().filter_map(|&(idx, _, registered_external)| {
+                    registered_external
+                        .then(|| entries[idx as usize].1.registered_external_owner.as_deref())
+                }),
+            );
+            if let Some(picked) = pick_merged_symbolic_decl_idx(&group) {
+                by_path.push(picked);
             }
         }
         Self {
@@ -793,6 +843,26 @@ fn copy_path_fallback_decl_identity(
     }
 }
 
+/// `extfunc.py` `register_external`: a registered function is always a
+/// graphless external funcptr (`ExternalFunctionRepr.get_funcptr`).
+/// `registered_external` is set only on the artefact that holds the marker;
+/// a call from another artefact joins its own unmarked foreign row by id.
+fn prefer_registered_external_decl<'a>(
+    decls: &'a SymbolicTargetDeclIndexes,
+    hit: (&'a str, &'a pipeline::SymbolicTargetDecl),
+) -> (&'a str, &'a pipeline::SymbolicTargetDecl) {
+    if !hit.1.is_local
+        && !hit.1.registered_external
+        && let Some(path_hit) = decls.lookup_by_path(hit.0)
+        && path_hit.1.registered_external
+        && path_hit.1.inputs == hit.1.inputs
+        && path_hit.1.output == hit.1.output
+    {
+        return path_hit;
+    }
+    hit
+}
+
 fn symbolic_fnaddr_targets_from(
     paths: &[(i64, String)],
     call_control: &call::CallControl,
@@ -842,7 +912,10 @@ fn symbolic_fnaddr_targets_from(
                 .filter(|_| !identity.owner_artifact.is_empty())
             {
                 match decls.lookup_by_id(&identity.owner_artifact, def_id) {
-                    Some(hit) => (Some(hit.0), Some(hit.1)),
+                    Some(hit) => {
+                        let hit = prefer_registered_external_decl(decls, hit);
+                        (Some(hit.0), Some(hit.1))
+                    }
                     None => match decls.lookup_by_path(path) {
                         Some(hit) => {
                             decl_by_path_fallback = true;
@@ -1010,14 +1083,33 @@ fn collect_symbolic_target_decls_with_gc(
         .collect();
     type_public.sort_by(|a, b| a.0.cmp(&b.0));
     let copy_owners = explicit_copy_owners(llbc);
+    // `extfunc.py` `register_external` / `lltype.functionptr`: a harvested
+    // `_register_external_function_` marker names a foreign residual whose
+    // adapter is published by this artefact.
+    #[cfg(any(test, feature = "mir-frontend"))]
+    let registered_external = crate::front::mir::registered_external_fn_set_of(llbc);
+    let artifact = llbc.crate_name().to_string();
     for fd in declarations {
         let path = inherent_method_decl_path(llbc, fd, &type_public)
             .unwrap_or_else(|| fd.item_meta.name_path());
+        let mut decl = symbolic_target_decl_from(fd, llbc, &copy_owners, gc_struct_ids);
+        #[cfg(any(test, feature = "mir-frontend"))]
+        {
+            decl.registered_external = !fd.item_meta.is_local
+                && crate::front::llbc_hints::fun_decl_has_harvested_hint(
+                    llbc,
+                    fd,
+                    &registered_external,
+                );
+            if decl.registered_external {
+                decl.registered_external_owner = Some(artifact.clone());
+            }
+        }
         out.push(CollectedSymbolicDecl {
             path,
-            artifact: llbc.crate_name().to_string(),
+            artifact: artifact.clone(),
             def_id: fd.def_id,
-            decl: symbolic_target_decl_from(fd, llbc, &copy_owners, gc_struct_ids),
+            decl,
             is_local: fd.item_meta.is_local,
         });
     }
@@ -1635,6 +1727,329 @@ mod target_fnaddr_manifest_tests {
         let llbc = majit_charon_reader::Llbc::from_slice(&bytes).unwrap();
         let _ = llbc.target_fun_decls();
     }
+
+    fn foreign_is_decimal_llbc(funcptr_marker: Option<&str>) -> majit_charon_reader::Llbc {
+        foreign_is_decimal_llbc_for(
+            "fixture",
+            funcptr_marker,
+            serde_json::json!({"Scalar": "Bool"}),
+        )
+    }
+
+    fn foreign_is_decimal_llbc_for(
+        crate_name: &str,
+        funcptr_marker: Option<&str>,
+        output: serde_json::Value,
+    ) -> majit_charon_reader::Llbc {
+        fn meta(path: &[&str], is_local: bool) -> serde_json::Value {
+            serde_json::json!({
+                "name": path.iter().map(|segment| serde_json::json!({"Ident": [segment, 0]})).collect::<Vec<_>>(),
+                "span": {"data": {
+                    "file_id": 0,
+                    "beg": {"line": 1, "col": 0},
+                    "end": {"line": 1, "col": 1}
+                }},
+                "source_text": null,
+                "attr_info": {
+                    "attributes": [], "inline": null, "rename": null, "public": true
+                },
+                "is_local": is_local
+            })
+        }
+        let empty_generics = serde_json::json!({
+            "regions": [], "types": [], "const_generics": [], "trait_refs": []
+        });
+        let span = serde_json::json!({"data": {
+            "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
+        }});
+        let fun = serde_json::json!({
+            "def_id": 0,
+            "item_meta": meta(&["rustpython_unicode", "classify", "is_decimal"], false),
+            "signature": {
+                "is_unsafe": false,
+                "inputs": [{"Scalar": "Char"}],
+                "output": output
+            },
+            "body": "Opaque"
+        });
+        let Some(funcptr_marker) = funcptr_marker else {
+            let bytes = serde_json::to_vec(&serde_json::json!({
+                "charon_version": "0.1.201",
+                "has_errors": false,
+                "translated": {
+                    "crate_name": crate_name,
+                    "type_decls": [],
+                    "fun_decls": [fun],
+                    "global_decls": [],
+                    "trait_decls": [],
+                    "trait_impls": []
+                }
+            }))
+            .unwrap();
+            return majit_charon_reader::Llbc::from_slice(&bytes).unwrap();
+        };
+        let fn_ty = serde_json::json!({
+            "FnDef": {
+                "kind": {"Fun": 0},
+                "generics": empty_generics.clone()
+            }
+        });
+        let unit_ptr = serde_json::json!({"RawPtr": [{"Tuple": []}, "Const"]});
+        let init = serde_json::json!({
+            "def_id": 1,
+            "item_meta": meta(&[crate_name, "init_elidable_x"], true),
+            "signature": {"is_unsafe": false, "inputs": [], "output": unit_ptr.clone()},
+            "src": {"GlobalInitializer": {"id": 0}},
+            "body": {
+                "Unstructured": {
+                    "span": span.clone(),
+                    "locals": {
+                        "arg_count": 0,
+                        "locals": [{
+                            "index": 0,
+                            "name": null,
+                            "span": span.clone(),
+                            "ty": fn_ty.clone()
+                        }]
+                    },
+                    "body": [{
+                        "statements": [{
+                            "kind": {"Assign": [
+                                {"kind": {"Local": 0}, "ty": fn_ty.clone()},
+                                {"Use": [{"Const": [{
+                                    "FnDef": {
+                                        "kind": {"Fun": 0},
+                                        "generics": empty_generics.clone()
+                                    }
+                                }, fn_ty.clone()]}, "No"]}
+                            ]},
+                            "span": span.clone()
+                        }],
+                        "terminator": {"span": span, "kind": "Return"}
+                    }]
+                }
+            }
+        });
+        let global = serde_json::json!({
+            "def_id": 0,
+            "item_meta": meta(&[crate_name, funcptr_marker], true),
+            "global_kind": "NamedConst",
+            "ty": unit_ptr.clone(),
+            "value": {"Value": [0, [{"Call": [
+                {"kind": {"Fun": 1}, "generics": empty_generics},
+                []
+            ]}, unit_ptr]]}
+        });
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "charon_version": "0.1.201",
+            "has_errors": false,
+            "translated": {
+                "crate_name": crate_name,
+                "type_decls": [],
+                "fun_decls": [fun, init],
+                "global_decls": [global],
+                "trait_decls": [],
+                "trait_impls": []
+            }
+        }))
+        .unwrap();
+        majit_charon_reader::Llbc::from_slice(&bytes).unwrap()
+    }
+
+    fn registered_row(path: &str) -> Option<(String, pipeline::SymbolicTargetDecl)> {
+        let llbc = foreign_is_decimal_llbc(Some("_register_external_function_x"));
+        let mut rows = Vec::new();
+        collect_symbolic_target_decls(&llbc, &mut rows, false);
+        unique_symbolic_target_decls(rows)
+            .into_iter()
+            .find(|(p, _)| p == path)
+    }
+
+    #[test]
+    fn marked_foreign_fun_decl_is_registered_external_with_fixture_owner() {
+        let (path, decl) = registered_row("rustpython_unicode::classify::is_decimal")
+            .expect("foreign FunDecl row");
+        assert_eq!(path, "rustpython_unicode::classify::is_decimal");
+        assert!(!decl.is_local);
+        assert!(decl.registered_external);
+        assert_eq!(decl.registered_external_owner.as_deref(), Some("fixture"));
+    }
+
+    #[test]
+    fn unmarked_foreign_fun_decl_is_not_registered_external() {
+        let llbc = foreign_is_decimal_llbc(None);
+        let mut rows = Vec::new();
+        collect_symbolic_target_decls(&llbc, &mut rows, false);
+        let decl = unique_symbolic_target_decls(rows)
+            .into_iter()
+            .find(|(path, _)| path == "rustpython_unicode::classify::is_decimal")
+            .expect("foreign FunDecl row")
+            .1;
+        assert!(!decl.is_local);
+        assert!(!decl.registered_external);
+        assert_eq!(decl.registered_external_owner, None);
+    }
+
+    #[test]
+    fn elidable_only_foreign_fun_decl_is_not_registered_external() {
+        let llbc = foreign_is_decimal_llbc(Some("_callable_elidable_function_x"));
+        let mut rows = Vec::new();
+        collect_symbolic_target_decls(&llbc, &mut rows, false);
+        let decl = unique_symbolic_target_decls(rows)
+            .into_iter()
+            .find(|(path, _)| path == "rustpython_unicode::classify::is_decimal")
+            .expect("foreign FunDecl row")
+            .1;
+        assert!(!decl.is_local);
+        assert!(!decl.registered_external);
+        assert_eq!(decl.registered_external_owner, None);
+    }
+
+    #[test]
+    fn merge_keeps_registered_external_from_first_marked_artefact() {
+        fn decl(registered: bool, owner: Option<&str>) -> pipeline::SymbolicTargetDecl {
+            pipeline::SymbolicTargetDecl {
+                public: true,
+                is_local: false,
+                is_generic: false,
+                is_method: false,
+                is_unsafe: false,
+                inputs: vec![pipeline::TyShape::Char],
+                inputs_copy: Vec::new(),
+                output: pipeline::TyShape::Bool,
+                impl_self_ty: None,
+                impl_trait: None,
+                impl_type_argc: 0,
+                owner_source_file: None,
+                owner_module_path: None,
+                registered_external: registered,
+                registered_external_owner: owner.map(str::to_string),
+            }
+        }
+        let path = "rustpython_unicode::classify::is_decimal";
+        let rows = vec![
+            CollectedSymbolicDecl {
+                path: path.to_string(),
+                artifact: "aaa_other".to_string(),
+                def_id: 0,
+                decl: decl(false, None),
+                is_local: false,
+            },
+            CollectedSymbolicDecl {
+                path: path.to_string(),
+                artifact: "zzz_holder".to_string(),
+                def_id: 1,
+                decl: decl(true, Some("zzz_holder")),
+                is_local: false,
+            },
+        ];
+        let unique = unique_symbolic_target_decls(rows.clone());
+        assert_eq!(unique.len(), 1);
+        assert!(unique[0].1.registered_external);
+        assert_eq!(
+            unique[0].1.registered_external_owner.as_deref(),
+            Some("zzz_holder")
+        );
+        let indexes = SymbolicTargetDeclIndexes::from_rows(
+            rows,
+            std::collections::BTreeSet::new(),
+            std::collections::BTreeSet::new(),
+        );
+        let hit = indexes.lookup_by_path(path).expect("merged path");
+        assert!(hit.1.registered_external);
+        assert_eq!(
+            hit.1.registered_external_owner.as_deref(),
+            Some("zzz_holder")
+        );
+    }
+
+    #[test]
+    fn id_hit_prefers_registered_external_row_of_matching_path() {
+        let path = "rustpython_unicode::classify::is_decimal";
+        let bool_out = serde_json::json!({"Scalar": "Bool"});
+        let llbc_a = foreign_is_decimal_llbc_for(
+            "A",
+            Some("_register_external_function_x"),
+            bool_out.clone(),
+        );
+        let llbc_b = foreign_is_decimal_llbc_for("B", None, bool_out);
+        let mut rows = Vec::new();
+        collect_symbolic_target_decls(&llbc_a, &mut rows, false);
+        collect_symbolic_target_decls(&llbc_b, &mut rows, false);
+        let decls = SymbolicTargetDeclIndexes::from_rows(
+            rows,
+            std::collections::BTreeSet::new(),
+            std::collections::BTreeSet::new(),
+        );
+        let id_hit = decls.lookup_by_id("B", 0).expect("B id-hit");
+        assert_eq!(id_hit.0, path);
+        assert!(!id_hit.1.registered_external);
+        let preferred = prefer_registered_external_decl(&decls, id_hit);
+        assert!(preferred.1.registered_external);
+        assert_eq!(preferred.1.registered_external_owner.as_deref(), Some("A"));
+
+        let llbc_b_mismatch =
+            foreign_is_decimal_llbc_for("B", None, serde_json::json!({"Scalar": "U32"}));
+        let mut mismatch_rows = Vec::new();
+        collect_symbolic_target_decls(&llbc_a, &mut mismatch_rows, false);
+        collect_symbolic_target_decls(&llbc_b_mismatch, &mut mismatch_rows, false);
+        let mismatch_decls = SymbolicTargetDeclIndexes::from_rows(
+            mismatch_rows,
+            std::collections::BTreeSet::new(),
+            std::collections::BTreeSet::new(),
+        );
+        let mismatch_hit = mismatch_decls
+            .lookup_by_id("B", 0)
+            .expect("B mismatch id-hit");
+        let kept = prefer_registered_external_decl(&mismatch_decls, mismatch_hit);
+        assert!(!kept.1.registered_external);
+        assert_eq!(kept.1.registered_external_owner, None);
+        assert_eq!(
+            kept.1.output,
+            pipeline::TyShape::Int {
+                signed: false,
+                bits: 32
+            }
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "registered by both")]
+    fn from_rows_rejects_register_external_duplicate_across_artefacts() {
+        let bool_out = serde_json::json!({"Scalar": "Bool"});
+        let llbc_a = foreign_is_decimal_llbc_for(
+            "A",
+            Some("_register_external_function_x"),
+            bool_out.clone(),
+        );
+        let llbc_b =
+            foreign_is_decimal_llbc_for("B", Some("_register_external_function_x"), bool_out);
+        let mut rows = Vec::new();
+        collect_symbolic_target_decls(&llbc_a, &mut rows, false);
+        collect_symbolic_target_decls(&llbc_b, &mut rows, false);
+        let _ = SymbolicTargetDeclIndexes::from_rows(
+            rows,
+            std::collections::BTreeSet::new(),
+            std::collections::BTreeSet::new(),
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "registered by both")]
+    fn unique_symbolic_target_decls_rejects_register_external_duplicate_across_artefacts() {
+        let bool_out = serde_json::json!({"Scalar": "Bool"});
+        let llbc_a = foreign_is_decimal_llbc_for(
+            "A",
+            Some("_register_external_function_x"),
+            bool_out.clone(),
+        );
+        let llbc_b =
+            foreign_is_decimal_llbc_for("B", Some("_register_external_function_x"), bool_out);
+        let mut rows = Vec::new();
+        collect_symbolic_target_decls(&llbc_a, &mut rows, false);
+        collect_symbolic_target_decls(&llbc_b, &mut rows, false);
+        let _ = unique_symbolic_target_decls(rows);
+    }
 }
 
 /// Crate-qualified `Type::method` path when the owner ADT is public.
@@ -1671,21 +2086,36 @@ fn inherent_method_decl_path(
 fn unique_symbolic_target_decls(
     rows: Vec<CollectedSymbolicDecl>,
 ) -> Vec<(String, pipeline::SymbolicTargetDecl)> {
-    let mut rows: Vec<(String, pipeline::SymbolicTargetDecl, bool)> = rows
+    let mut rows: Vec<(String, pipeline::SymbolicTargetDecl, bool, String)> = rows
         .into_iter()
-        .map(|row| (row.path, row.decl, row.is_local))
+        .map(|row| (row.path, row.decl, row.is_local, row.artifact))
         .collect();
-    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    rows.sort_by(|a, b| a.0.cmp(&b.0).then(a.3.cmp(&b.3)));
     let mut out = Vec::new();
     let mut rest = rows.into_iter().peekable();
-    while let Some((path, decl, is_local)) = rest.next() {
+    while let Some((path, decl, is_local, _)) = rest.next() {
         let mut group = vec![(decl, is_local)];
-        while rest.peek().is_some_and(|(p, _, _)| *p == path) {
-            let (_, next_decl, next_local) = rest.next().expect("peeked");
+        while rest.peek().is_some_and(|(p, _, _, _)| *p == path) {
+            let (_, next_decl, next_local, _) = rest.next().expect("peeked");
             group.push((next_decl, next_local));
         }
         if group.len() == 1 {
             let (decl, _) = group.pop().expect("one row");
+            out.push((path, decl));
+            continue;
+        }
+        reject_duplicate_register_external_owners(
+            &path,
+            group.iter().filter_map(|(decl, _)| {
+                decl.registered_external
+                    .then(|| decl.registered_external_owner.as_deref())
+            }),
+        );
+        if let Some((decl, _)) = group
+            .iter()
+            .find(|(decl, _)| decl.registered_external)
+            .cloned()
+        {
             out.push((path, decl));
             continue;
         }
@@ -1747,6 +2177,8 @@ fn symbolic_target_decl_from(
         impl_type_argc: impl_meta.impl_type_argc,
         owner_source_file: identity.owner_source_file,
         owner_module_path: identity.owner_module_path,
+        registered_external: false,
+        registered_external_owner: None,
     }
 }
 
@@ -3606,6 +4038,8 @@ mod ty_shape_tests {
                 impl_type_argc: 3,
                 owner_source_file: None,
                 owner_module_path: None,
+                registered_external: false,
+                registered_external_owner: None,
             }
         }
         let mut paths = std::collections::BTreeSet::new();

@@ -65186,6 +65186,7 @@ fn both_opaque_markers_reject_a_body_and_the_override_admits_it() {
     let hint = |s: &str| vec![s.to_string()];
     assert!(super::hints_reject_body(&hint("dont_look_inside")));
     assert!(super::hints_reject_body(&hint("elidable")));
+    assert!(super::hints_reject_body(&hint("register_external")));
     assert!(!super::hints_reject_body(&hint("jit_look_inside")));
     assert!(!super::hints_reject_body(&hint("unroll_safe")));
     assert!(!super::hints_reject_body(&[]));
@@ -65193,6 +65194,14 @@ fn both_opaque_markers_reject_a_body_and_the_override_admits_it() {
     assert!(!super::hints_reject_body(&[
         "elidable".to_string(),
         "jit_look_inside".to_string(),
+    ]));
+    assert!(super::hints_reject_body(&[
+        "jit_look_inside".into(),
+        "register_external".into()
+    ]));
+    assert!(!super::hints_reject_body(&[
+        "jit_look_inside".into(),
+        "elidable".into()
     ]));
 }
 

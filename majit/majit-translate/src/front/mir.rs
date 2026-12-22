@@ -11969,12 +11969,17 @@ pub(crate) fn empty_hint_set() -> &'static std::collections::HashSet<String> {
 ///
 /// This is the function-level half of `JitPolicy.look_inside_graph`
 /// (`rpython/jit/codewriter/policy.py`): `_jit_look_inside_` overrides
-/// everything, and otherwise `_reject_function` rejects an
+/// `_reject_function`, and otherwise `_reject_function` rejects an
 /// `_elidable_function_` callee unconditionally — "explicitly elidable
 /// functions are always opaque".  `call.py find_all_graphs` then never makes
 /// the rejected graph a candidate, so its call sites stay residual.
 ///
-/// The two spellings differ only in how the rejection was written down, so
+/// `extfunc.py` `register_external` is the same residual boundary: the
+/// registered function is a graphless external funcptr
+/// (`ExternalFunctionRepr.get_funcptr`), so `"register_external"` rejects
+/// the body here too and wins over `jit_look_inside`.
+///
+/// The spellings differ only in how the rejection was written down, so
 /// everything that exists to serve a body-less residual boundary — above all
 /// the declaration-sourced stub in
 /// [`collect_policy_opaque_fn_stubs_from_llbc`] — reads them as one set.
@@ -11988,6 +11993,9 @@ pub(crate) fn empty_hint_set() -> &'static std::collections::HashSet<String> {
 /// token covers all three.
 #[cfg(any(test, feature = "mir-frontend"))]
 pub(crate) fn hints_reject_body(hints: &[String]) -> bool {
+    if hints.iter().any(|h| h == "register_external") {
+        return true;
+    }
     if hints.iter().any(|h| h == "jit_look_inside") {
         return false;
     }
@@ -12000,10 +12008,21 @@ pub(crate) fn hints_reject_body(hints: &[String]) -> bool {
 /// of the JitCode closure, keyed the same way [`dont_look_inside_set_of`]
 /// keys its narrower question.
 #[cfg(any(test, feature = "mir-frontend"))]
-fn policy_opaque_fn_set_of(llbc: &Llbc) -> std::collections::HashSet<String> {
+pub(crate) fn policy_opaque_fn_set_of(llbc: &Llbc) -> std::collections::HashSet<String> {
     crate::front::llbc_hints::harvest_hints_from_llbcs(std::slice::from_ref(llbc))
         .into_iter()
         .filter(|(_, hints)| hints_reject_body(hints))
+        .map(|(path, _)| path)
+        .collect()
+}
+
+/// Paths named by a `_register_external_function_` marker
+/// (`extfunc.py` `register_external`).
+#[cfg(any(test, feature = "mir-frontend"))]
+pub(crate) fn registered_external_fn_set_of(llbc: &Llbc) -> std::collections::HashSet<String> {
+    crate::front::llbc_hints::harvest_hints_from_llbcs(std::slice::from_ref(llbc))
+        .into_iter()
+        .filter(|(_, hints)| hints.iter().any(|h| h == "register_external"))
         .map(|(path, _)| path)
         .collect()
 }

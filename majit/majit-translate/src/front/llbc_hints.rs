@@ -7,6 +7,7 @@
 //! `_random_effects_on_gcobjs_<NAME>`,
 //! `_callable_elidable_function_<NAME>`,
 //! `_funcptr_canraise_false_<NAME>`,
+//! `_register_external_function_<NAME>`,
 //! `_jit_llop_<NAME>`,
 //! `_MAJIT_MAY_FORCE_<NAME>`,
 //! `_annspecialcase_ll_<NAME>`).
@@ -28,7 +29,7 @@ use majit_charon_reader::{
     ullbc::{FunDecl, GlobalDecl, Operand, PlaceKind, Rvalue, StmtKind, TypeDeclKind},
 };
 use std::borrow::Borrow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::flowspace::model::{HOST_ENV, HostObject};
 
@@ -88,6 +89,9 @@ pub fn harvest_hints_from_llbcs<L: Borrow<Llbc>>(llbcs: &[L]) -> HashMap<String,
         let marker_keys = |gd: &GlobalDecl, prefix: &str| {
             harvest_marker_fn_keys(llbc, gd, prefix, &function_paths)
         };
+        // `extregistry.py` `AutoRegisteringType._register` raises
+        // `ValueError` on a second registration of the same function.
+        let mut register_external_first: BTreeMap<String, String> = BTreeMap::new();
         for gd in llbc.iter_global_decls() {
             let path = gd.item_meta.name_path_str();
             // Charon emits a crate-less duplicate Ident for some
@@ -271,6 +275,29 @@ pub fn harvest_hints_from_llbcs<L: Borrow<Llbc>>(llbcs: &[L]) -> HashMap<String,
                     funcptr_marker_call_path_key(fd),
                     "funcptr_canraise_false",
                 );
+                continue;
+            }
+            // `extfunc.py` `register_external`: the registered function is a graphless
+            // external funcptr (`ExternalFunctionRepr.get_funcptr`).
+            if leaf.starts_with("_register_external_function_") {
+                let fd = decode_funcptr_marker_fun_decl(llbc, gd).unwrap_or_else(|| {
+                    panic!(
+                        "_register_external_function_ marker `{path}` has an \
+                         undecodable initializer; the macro emits a funcptr, \
+                         so this signals a Charon encoding change"
+                    )
+                });
+                let key = funcptr_marker_call_path_key(fd);
+                if let Some(first) = register_external_first.get(&key) {
+                    if first != path {
+                        panic!(
+                            "register_external: `{key}` is registered twice (`{first}` and `{path}`) (extregistry duplicate)"
+                        );
+                    }
+                } else {
+                    register_external_first.insert(key.clone(), path.to_string());
+                }
+                push_hint(&mut out, key, "register_external");
                 continue;
             }
             // `#[specialize_argtype(N, …)]` emits the body-local
@@ -1590,7 +1617,8 @@ fn pick_hint_key_decl<'a>(a: &'a FunDecl, b: &'a FunDecl) -> &'a FunDecl {
 /// Whether `fd` carries a harvested hint in `set`.
 ///
 /// Membership is the owner-qualified key and, when that `name_path` is
-/// unique in its LLBC, the `name_path` itself.
+/// unique in its LLBC, the `name_path` itself. A non-local declaration also
+/// matches its crate-qualified path (`funcptr_marker_call_path_key`).
 pub(crate) fn fun_decl_has_harvested_hint(
     llbc: &Llbc,
     fd: &FunDecl,
@@ -1605,6 +1633,7 @@ pub(crate) fn fun_decl_has_harvested_hint(
         }
     }
     set.contains(fd.item_meta.name_path_stripped())
+        || (!fd.item_meta.is_local && set.contains(fd.item_meta.name_path_str()))
 }
 
 fn harvest_marker_fn_keys(

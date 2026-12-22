@@ -10424,7 +10424,9 @@ impl FuncEffects {
     /// `"elidable"` and `"unroll_safe"` stick. `_jit_look_inside_`
     /// is first-wins: a later `dont_look_inside` or `jit_look_inside`
     /// does not replace a value already written, matching the hint scan
-    /// that returns the first override.
+    /// that returns the first override. `register_external` overwrites
+    /// to `Some(false)` so no look-inside hint gives a registered
+    /// function a graph (`extfunc.py` `register_external`).
     pub fn apply_policy_hint(&mut self, hint: &str) {
         if let Some(spec) = hint.strip_prefix("oopspec:") {
             if !spec.is_empty() {
@@ -10463,6 +10465,9 @@ impl FuncEffects {
                     self.jit_look_inside = Some(false);
                 }
             }
+            // `extfunc.py` `register_external`: a registered function is a graphless
+            // external funcptr; no look-inside hint gives it a graph.
+            "register_external" => self.jit_look_inside = Some(false),
             _ => {
                 if let Some(rest) = hint.strip_prefix("jit_look_inside") {
                     let flag = match rest.trim_start_matches('=').trim() {
@@ -10470,6 +10475,8 @@ impl FuncEffects {
                         "false" | "False" => false,
                         _ => true,
                     };
+                    // `is_none()` skips a later look-inside after
+                    // `register_external` overwrote to `Some(false)`.
                     if self.jit_look_inside.is_none() {
                         self.jit_look_inside = Some(flag);
                     }
@@ -13788,6 +13795,29 @@ mod tests {
         first.merge_from(&later);
         assert_eq!(first.jit_look_inside, Some(false));
         assert!(first.unroll_safe);
+    }
+
+    #[test]
+    fn register_external_wins_over_jit_look_inside_in_either_order() {
+        fn apply(hints: &[&str]) -> FuncEffects {
+            let mut effects = FuncEffects::default();
+            for hint in hints {
+                effects.apply_policy_hint(hint);
+            }
+            effects
+        }
+        assert_eq!(
+            apply(&["jit_look_inside", "register_external"]).jit_look_inside,
+            Some(false)
+        );
+        assert_eq!(
+            apply(&["register_external", "jit_look_inside"]).jit_look_inside,
+            Some(false)
+        );
+        assert_eq!(
+            apply(&["jit_look_inside", "elidable"]).jit_look_inside,
+            Some(true)
+        );
     }
 
     #[test]

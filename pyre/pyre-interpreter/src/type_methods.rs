@@ -5525,6 +5525,35 @@ pub fn str_method_isdigit(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::Py
     Ok(w_bool_from(result))
 }
 
+// The `rustpython_unicode` character predicates and simple case maps that
+// the sre engine calls are third-party lookups over the Unicode tables;
+// calls to them stay residual and are elidable.
+majit_macros::register_external!(
+    rustpython_unicode::classify::is_decimal,
+    elidable,
+    canraise = false
+);
+majit_macros::register_external!(
+    rustpython_unicode::classify::is_space,
+    elidable,
+    canraise = false
+);
+majit_macros::register_external!(
+    rustpython_unicode::classify::is_alnum,
+    elidable,
+    canraise = false
+);
+majit_macros::register_external!(
+    rustpython_unicode::case::simple_lowercase,
+    elidable,
+    canraise = false
+);
+majit_macros::register_external!(
+    rustpython_unicode::case::simple_uppercase,
+    elidable,
+    canraise = false
+);
+
 pub fn str_method_isdecimal(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
     require_no_args(args, "isdecimal")?;
     let s = unsafe { w_str_get_wtf8(args[0]) };

@@ -1,5 +1,5 @@
-//! Expansion of `llexternal`, `cextern_variable`, `copaque_ptr`,
-//! `llexternal_use_eci`, and `external_compilation_info`.
+//! Expansion of `llexternal`, `register_external`, `cextern_variable`,
+//! `copaque_ptr`, `llexternal_use_eci`, and `external_compilation_info`.
 //!
 //! `llexternal` (`rffi.py`) builds the funcptr, then `call_external_function`,
 //! then the forwarding wrapper. The derivations below follow that function's
@@ -12,12 +12,17 @@ use quote::{format_ident, quote};
 use syn::ext::IdentExt;
 use syn::punctuated::Punctuated;
 use syn::{
-    Attribute, Expr, Ident, LitBool, LitInt, LitStr, Meta, Token, Type, Visibility, bracketed,
-    parse::Parse, parse::ParseStream,
+    Attribute, Expr, Ident, LitBool, LitInt, LitStr, Meta, Path, Token, Type, Visibility,
+    bracketed, parse::Parse, parse::ParseStream,
 };
 
 pub fn expand_llexternal(input: TokenStream) -> syn::Result<TokenStream> {
     let parsed: LlexternalInput = syn::parse2(input)?;
+    Ok(parsed.expand())
+}
+
+pub fn expand_register_external(input: TokenStream) -> syn::Result<TokenStream> {
+    let parsed: RegisterExternalInput = syn::parse2(input)?;
     Ok(parsed.expand())
 }
 
@@ -215,6 +220,13 @@ struct LlexternalInput {
     save_err: Expr,
     natural_arity: i64,
     compilation_info: Option<Expr>,
+}
+
+/// `extfunc.py` `register_external`: path plus effect flags, no wrapper.
+struct RegisterExternalInput {
+    path: Path,
+    elidable: bool,
+    canraise_false: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -522,6 +534,127 @@ fn rffi_flag(expr: &Expr) -> Option<i64> {
         Expr::Group(group) => rffi_flag(&group.expr),
         Expr::Paren(paren) => rffi_flag(&paren.expr),
         _ => None,
+    }
+}
+
+/// `rffi.py` `llexternal` funcptr marker: a hidden `*const ()` const whose
+/// initializer is the named function item.
+fn funcptr_marker_const(vis: &Visibility, marker: Ident, leaf: TokenStream) -> TokenStream {
+    quote! {
+        #[doc(hidden)]
+        #[allow(non_upper_case_globals)]
+        #vis const #marker: *const () = #leaf as *const ();
+    }
+}
+
+fn elidable_funcptr_marker_tokens(
+    vis: &Visibility,
+    name: &Ident,
+    leaf: TokenStream,
+) -> TokenStream {
+    let marker = format_ident!("_callable_elidable_function_{}", name);
+    funcptr_marker_const(vis, marker, leaf)
+}
+
+fn canraise_false_funcptr_marker_tokens(
+    vis: &Visibility,
+    name: &Ident,
+    leaf: TokenStream,
+) -> TokenStream {
+    let marker = format_ident!("_funcptr_canraise_false_{}", name);
+    funcptr_marker_const(vis, marker, leaf)
+}
+
+fn register_external_funcptr_marker_tokens(
+    vis: &Visibility,
+    name: &Ident,
+    leaf: TokenStream,
+) -> TokenStream {
+    let marker = format_ident!("_register_external_function_{}", name);
+    funcptr_marker_const(vis, marker, leaf)
+}
+
+impl Parse for RegisterExternalInput {
+    fn parse(input: ParseStream) -> syn::Result<Self> {
+        let path: Path = input.parse()?;
+        for segment in &path.segments {
+            if !matches!(segment.arguments, syn::PathArguments::None) {
+                return Err(syn::Error::new_spanned(
+                    &segment.arguments,
+                    "register_external path cannot have generic arguments",
+                ));
+            }
+        }
+        if !input.is_empty() {
+            input.parse::<Token![,]>()?;
+        }
+        let mut elidable = false;
+        let mut canraise_false = false;
+        while !input.is_empty() {
+            let key: Ident = input.parse()?;
+            match key.to_string().as_str() {
+                "elidable" => {
+                    if input.peek(Token![=]) {
+                        return Err(syn::Error::new(
+                            key.span(),
+                            "register_external takes `elidable`, not `elidable = ...`",
+                        ));
+                    }
+                    elidable = true;
+                }
+                "canraise" => {
+                    input.parse::<Token![=]>()?;
+                    let lit: LitBool = input.parse()?;
+                    if lit.value() {
+                        return Err(syn::Error::new(
+                            lit.span(),
+                            "register_external accepts `canraise = false` only",
+                        ));
+                    }
+                    canraise_false = true;
+                }
+                _ => {
+                    return Err(syn::Error::new(
+                        key.span(),
+                        format!("unknown register_external flag `{key}`"),
+                    ));
+                }
+            }
+            if input.peek(Token![,]) {
+                input.parse::<Token![,]>()?;
+            } else if !input.is_empty() {
+                return Err(input.error("expected `,` between register_external flags"));
+            }
+        }
+        Ok(RegisterExternalInput {
+            path,
+            elidable,
+            canraise_false,
+        })
+    }
+}
+
+impl RegisterExternalInput {
+    fn expand(&self) -> TokenStream {
+        let name_str = self
+            .path
+            .segments
+            .iter()
+            .map(|segment| segment.ident.to_string())
+            .collect::<Vec<_>>()
+            .join("__");
+        let name = format_ident!("{}", name_str);
+        let vis = Visibility::Inherited;
+        let path = &self.path;
+        let leaf = quote! { #path };
+        let mut out = register_external_funcptr_marker_tokens(&vis, &name, leaf.clone());
+        if self.elidable {
+            out.extend(elidable_funcptr_marker_tokens(&vis, &name, leaf.clone()));
+        }
+        if self.canraise_false {
+            out.extend(canraise_false_funcptr_marker_tokens(&vis, &name, leaf));
+        }
+        out
     }
 }
 
@@ -953,14 +1086,8 @@ impl LlexternalInput {
         if !random_effects {
             return quote! {};
         }
-        let vis = &self.vis;
         let marker = format_ident!("_random_effects_on_gcobjs_{}", self.name);
-        let leaf = self.graphless_leaf();
-        quote! {
-            #[doc(hidden)]
-            #[allow(non_upper_case_globals)]
-            #vis const #marker: *const () = #leaf as *const ();
-        }
+        funcptr_marker_const(&self.vis, marker, self.graphless_leaf())
     }
 
     /// `rffi.py llexternal` sets `_callable._elidable_function_` on the
@@ -971,28 +1098,14 @@ impl LlexternalInput {
         if !self.elidable {
             return quote! {};
         }
-        let vis = &self.vis;
-        let marker = format_ident!("_callable_elidable_function_{}", self.name);
-        let leaf = self.graphless_leaf();
-        quote! {
-            #[doc(hidden)]
-            #[allow(non_upper_case_globals)]
-            #vis const #marker: *const () = #leaf as *const ();
-        }
+        elidable_funcptr_marker_tokens(&self.vis, &self.name, self.graphless_leaf())
     }
 
     /// `rffi.py llexternal` creates the C function with `canraise=False`;
     /// `canraise.py analyze_external_call` reads it off the funcobj. Named
     /// after the llexternal `{name}`; the initializer is that leaf.
     fn canraise_funcptr_marker(&self) -> TokenStream {
-        let vis = &self.vis;
-        let marker = format_ident!("_funcptr_canraise_false_{}", self.name);
-        let leaf = self.graphless_leaf();
-        quote! {
-            #[doc(hidden)]
-            #[allow(non_upper_case_globals)]
-            #vis const #marker: *const () = #leaf as *const ();
-        }
+        canraise_false_funcptr_marker_tokens(&self.vis, &self.name, self.graphless_leaf())
     }
 
     fn params(&self) -> (Vec<TokenStream>, Vec<Ident>) {
