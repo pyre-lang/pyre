@@ -8,6 +8,7 @@
 # to `args`.
 # parity-env: MAJIT_GC_STRESS_TRACE_ALLOC=1
 # parity-env: MAJIT_GC_NURSERY_POISON=1
+# parity-env: PYPY_GC_NURSERY=256K
 import sys
 import types
 

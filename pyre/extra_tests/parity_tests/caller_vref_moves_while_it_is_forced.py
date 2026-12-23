@@ -7,6 +7,7 @@
 # `forced` has to be read at the new address.
 # parity-env: MAJIT_GC_STRESS_TRACE_ALLOC=1
 # parity-env: MAJIT_GC_NURSERY_POISON=1
+# parity-env: PYPY_GC_NURSERY=256K
 try:
     from pypyjit import set_param
 except ImportError:
