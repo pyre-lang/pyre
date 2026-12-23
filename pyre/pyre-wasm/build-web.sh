@@ -34,8 +34,11 @@ fi
 # exposes __indirect_function_table for the JIT glue (jit_set_table) and
 # `--growable-table` drops its fixed maximum so the glue can append compiled
 # trace functions; unlike the wasm-host build, web does not use getrandom's
-# `custom` backend.
-RUSTFLAGS='-C link-arg=--export-table -C link-arg=--growable-table -C link-arg=-zstack-size=8388608' \
+# `custom` backend. `majit_no_mergefunc` and the two llvm-args are one switch
+# (`majit_ir::icf`): published helpers keep distinct table slots because LLVM's
+# MergeFunctions pass is off, not because each carries a token. `check.py` asks
+# the wasm-host build, made with the same flags, whether the slots are distinct.
+RUSTFLAGS='-C link-arg=--export-table -C link-arg=--growable-table -C link-arg=-zstack-size=8388608 --cfg majit_no_mergefunc -C llvm-args=-opt-disable=mergefunc -C llvm-args=-opt-bisect-verbose=0' \
     cargo build --release -p pyre-wasm \
     --target wasm32-unknown-unknown \
     --no-default-features --features web
@@ -51,7 +54,9 @@ cp "$raw_wasm" "$web_wasm"
 wasm-bindgen --target web --keep-lld-exports --remove-name-section --out-dir "$www_dir" --out-name pyre_wasm "$web_wasm"
 
 # Run wasm-opt when installed (binaryen) to shrink code size and improve V8
-# baseline/TurboFan throughput. Keep all features rustc emits for wasm32.
+# baseline/TurboFan throughput. Keep all features rustc emits for wasm32. It
+# may merge equal bodies: a function's address is its table slot, fixed at link
+# time, so two slots stay distinct when they come to hold one function.
 if command -v wasm-opt >/dev/null 2>&1; then
     bg_wasm="$www_dir/pyre_wasm_bg.wasm"
     before_bytes="$(wc -c < "$bg_wasm")"

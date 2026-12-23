@@ -469,11 +469,19 @@ WASM_MODULE_PATH = "target/wasm32-unknown-unknown/release/pyre_wasm.wasm-host.wa
 # re-entry; `--growable-table` drops its fixed maximum so the host can append
 # compiled trace functions for inter-trace call_indirect chaining;
 # `-zstack-size=8388608` raises the 1 MiB default shadow stack (see `.cargo/config.toml`);
-# `getrandom_backend="custom"` selects the no-import getrandom backend.
+# `getrandom_backend="custom"` selects the no-import getrandom backend;
+# `-opt-disable=mergefunc` keeps LLVM from folding published helpers with equal
+# bodies onto one table slot, and `majit_no_mergefunc` tells `majit_ir::icf` so,
+# which then plants no token in them. The two go together: with the cfg alone the
+# helpers fold. `-opt-bisect-verbose=0` silences the per-pass log the switch turns
+# on. A pass name LLVM does not know is accepted in silence, so the linked module
+# is asked after each build (`check_wasm_fnaddrs`).
 WASM_RUSTFLAGS = (
     '-C link-arg=--export-table -C link-arg=--growable-table '
     '-C link-arg=-zstack-size=8388608 '
-    '--cfg getrandom_backend="custom"'
+    '--cfg getrandom_backend="custom" '
+    '--cfg majit_no_mergefunc '
+    '-C llvm-args=-opt-disable=mergefunc -C llvm-args=-opt-bisect-verbose=0'
 )
 # Stable toolchain, no build-std. Kept as a (possibly empty) arg list so the
 # build invocation can splat it uniformly.
@@ -5044,9 +5052,30 @@ class Check:
         invalidate_build_inputs_fingerprint()
         stamp_artefact_inputs(WASM_MODULE_PATH)
         stamp_artefact_inputs(default_binary("wasm"))
+        self.check_wasm_fnaddrs()
 
         if WASM_ENGINE == "wasmtime":
             self._warm_wasm_cache()
+
+    def check_wasm_fnaddrs(self):
+        """Fail unless every published helper of the built module has its own slot.
+
+        Function merging is a property of the module's own code generation, so
+        no host test can stand in for this (`WASM_RUSTFLAGS`).
+        """
+        proc = subprocess.run(
+            [
+                default_binary("wasm"), "--engine", "wasmtime",
+                "--module", WASM_MODULE_PATH, "--check-fnaddrs",
+            ],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
+        print("  " + proc.stdout.rstrip().replace("\n", "\n  "), flush=True)
+        if proc.returncode != 0:
+            print("ERROR: published helpers of the wasm module do not have distinct addresses")
+            if proc.stderr:
+                print(proc.stderr.rstrip())
+            sys.exit(1)
 
     def _warm_wasm_cache(self):
         """Compile the wasmtime `.cwasm` cache once here, untimed.

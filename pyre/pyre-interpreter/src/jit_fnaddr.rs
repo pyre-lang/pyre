@@ -10016,6 +10016,327 @@ pub fn jit_static_int_values() -> Vec<(&'static str, i64)> {
     ]
 }
 
+/// Which published paths share an address without naming one item.
+///
+/// Only the linked wasm32 module and the tests ask, so a native build and the
+/// host LLBC do not carry it.
+#[cfg(any(test, target_arch = "wasm32"))]
+mod fnaddr_alias {
+    /// `(crate, libc symbol)` for an `llexternal` funcptr path.
+    ///
+    /// The registered leaf is `__rffi_fp_<binding>` or `ccall_<binding>`.
+    /// A binding is either the libc symbol (`dup`) or `c_` plus that
+    /// symbol (`c_dup`). `__rffi_fp_*` is the funcptr spelling; `ccall_*`
+    /// is the descr-word adapter (`CallDescr.create_call_stub`) for the
+    /// same `extern "C"` symbol. `rposix`, `rmmap`, and `_rsocket_rffi`
+    /// therefore publish one address for `dup`.
+    fn rffi_extern_symbol(path: &str) -> Option<(&str, &str)> {
+        let (crate_seg, rest) = path.split_once("::")?;
+        let leaf = rest.rsplit_once("::").map(|(_, leaf)| leaf).unwrap_or(rest);
+        let mut name = leaf
+            .strip_prefix("__rffi_fp_")
+            .or_else(|| leaf.strip_prefix("ccall_"))?;
+        if let Some(stripped) = name.strip_prefix("c_") {
+            name = stripped;
+        }
+        if name.is_empty() {
+            return None;
+        }
+        Some((crate_seg, name))
+    }
+
+    /// rustc `type_name` omits default type arguments; Charon `spec_type_name`
+    /// writes them. After `residual_inst_suffix` those two renderer spellings
+    /// of one type differ by the encoded `,alloc::alloc::Global` of `Vec`'s
+    /// default allocator — the kwargs payload is `KwargsDictStorage` =
+    /// `(Vec<PyObjectRef>, Vec<PyObjectRef>)`. Stripping that default leaves
+    /// one residual-inst leaf, so `extends` accepts the pair as two spellings
+    /// of the same monomorph.
+    fn residual_inst_spelling(path: &str) -> std::borrow::Cow<'_, str> {
+        const GLOBAL: &str = "_Malloc_Calloc_CGlobal";
+        if !path.contains(GLOBAL) {
+            return std::borrow::Cow::Borrowed(path);
+        }
+        std::borrow::Cow::Owned(path.replace(GLOBAL, ""))
+    }
+
+    /// `elidable_promote` renames the body to `_orig_<name>_unlikely_name`
+    /// and publishes that spelling on the same trampoline as `<name>`
+    /// (`rlib/jit.py` `_orig_func_unlikely_name`).
+    fn elidable_body_spelling(path: &str) -> std::borrow::Cow<'_, str> {
+        let Some((parent, leaf)) = path.rsplit_once("::") else {
+            return std::borrow::Cow::Borrowed(path);
+        };
+        let Some(rest) = leaf.strip_prefix("_orig_") else {
+            return std::borrow::Cow::Borrowed(path);
+        };
+        let Some(name) = rest.strip_suffix("_unlikely_name") else {
+            return std::borrow::Cow::Borrowed(path);
+        };
+        if name.is_empty() {
+            return std::borrow::Cow::Borrowed(path);
+        }
+        std::borrow::Cow::Owned(format!("{parent}::{name}"))
+    }
+
+    /// Crate-root glob re-exports in `lib.rs`: a top-level `pub use <module>::*;`
+    /// after trimming whitespace and dropping comments. `gateway::{...}` and
+    /// `majit_rlib::…` are not globs of a first-level module.
+    pub(super) fn crate_root_glob_reexport_modules() -> Vec<&'static str> {
+        const LIB: &str = include_str!("lib.rs");
+        let mut modules = Vec::new();
+        let mut block_depth = 0usize;
+        for line in LIB.lines() {
+            let mut code = String::new();
+            let bytes = line.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                if block_depth > 0 {
+                    if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                        block_depth += 1;
+                        i += 2;
+                    } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                        block_depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                    break;
+                }
+                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    block_depth += 1;
+                    i += 2;
+                    continue;
+                }
+                code.push(bytes[i] as char);
+                i += 1;
+            }
+            let code = code.trim();
+            let Some(name) = code.strip_prefix("pub use ") else {
+                continue;
+            };
+            let Some(name) = name.strip_suffix("::*;") else {
+                continue;
+            };
+            if name.is_empty()
+                || name.contains("::")
+                || !name.starts_with(|c: char| c == '_' || c.is_ascii_alphabetic())
+                || !name.chars().all(|c| c == '_' || c.is_ascii_alphanumeric())
+            {
+                continue;
+            }
+            let Some(pos) = line.find(name) else {
+                continue;
+            };
+            modules.push(&line[pos..pos + name.len()]);
+        }
+        modules
+    }
+
+    fn pyre_interpreter_crate_root_glob_reexport(module: &str) -> bool {
+        crate_root_glob_reexport_modules().contains(&module)
+    }
+
+    /// Whether two registered paths are two spellings of one item, which is
+    /// the only legitimate reason for them to share an address.
+    pub(super) fn are_alias_spellings(a: &str, b: &str) -> bool {
+        let a_elidable = elidable_body_spelling(a);
+        let b_elidable = elidable_body_spelling(b);
+        let a_norm = residual_inst_spelling(a_elidable.as_ref());
+        let b_norm = residual_inst_spelling(b_elidable.as_ref());
+        let a = a_norm.as_ref();
+        let b = b_norm.as_ref();
+        if let (Some((crate_a, sym_a)), Some((crate_b, sym_b))) =
+            (rffi_extern_symbol(a), rffi_extern_symbol(b))
+        {
+            if crate_a == crate_b && sym_a == sym_b {
+                return true;
+            }
+        }
+        /// One path is the other with more leading segments, on a `::`
+        /// boundary — the shape a registry entry recorded with its crate
+        /// segment has against the same entry recorded without one.
+        fn extends(a: &str, b: &str) -> bool {
+            let (short, long) = if a.len() > b.len() { (b, a) } else { (a, b) };
+            long == short
+                || long
+                    .strip_suffix(short)
+                    .is_some_and(|prefix| prefix.ends_with("::"))
+        }
+        /// One path is the other with a single interior segment removed —
+        /// the shape an inner module's own path has against the re-export
+        /// from the module that publishes it.  A one-segment deletion cannot
+        /// relate two paths of equal length, so a substitution like
+        /// `module::a::f` against `module::b::f` stays two functions.
+        fn drops_one_segment(a: &str, b: &str) -> bool {
+            // A path with a segment removed is strictly shorter in bytes, so
+            // byte length orders the pair the same way segment count does.
+            let (short, long) = if a.len() > b.len() { (b, a) } else { (a, b) };
+            let short: Vec<&str> = short.split("::").collect();
+            let long: Vec<&str> = long.split("::").collect();
+            if long.len() != short.len() + 1 {
+                return false;
+            }
+            (0..long.len()).any(|i| {
+                let mut without = long.clone();
+                without.remove(i);
+                without == short
+            })
+        }
+        fn split_head(path: &str) -> Option<(&str, &str)> {
+            path.split_once("::")
+        }
+        /// The word-ABI wrapper published next to the source path it
+        /// residualizes — `…::jit_bigint_mul` and `…::bigint_mul` share
+        /// one address because the registry binds both to the wrapper.
+        fn jit_wrapper_leaf(a: &str, b: &str) -> bool {
+            let Some((parent_a, leaf_a)) = a.rsplit_once("::") else {
+                return false;
+            };
+            let Some((parent_b, leaf_b)) = b.rsplit_once("::") else {
+                return false;
+            };
+            parent_a == parent_b
+                && (leaf_a
+                    .strip_prefix("jit_")
+                    .is_some_and(|rest| rest == leaf_b)
+                    || leaf_b
+                        .strip_prefix("jit_")
+                        .is_some_and(|rest| rest == leaf_a))
+        }
+        /// Two instantiations of one generic item (`<path>__inst_<type args>`).
+        /// Instantiations whose bodies do not depend on the differing type
+        /// argument compile to identical code, and the compiler's function
+        /// merging gives them one address — `ll_dict_hash_of` never reads `V`.
+        fn instantiations_of_one_generic(a: &str, b: &str) -> bool {
+            match (a.split_once("__inst_"), b.split_once("__inst_")) {
+                (Some((generic_a, _)), Some((generic_b, _))) => generic_a == generic_b,
+                _ => false,
+            }
+        }
+        // A crate-root re-export (`pyre_interpreter::PyFrame::clear_references`)
+        // beside the crate-stripped defining module (`pyframe::PyFrame::
+        // clear_references`) shares a tail after different first segments.
+        // `getfunctionptr` ties a pointer to one graph, so the pair is an
+        // alias only when that crate-root path is a re-export of the same
+        // item: `lib.rs` glob-`pub use`s the defining module. An unrelated
+        // `{head}::{tail}` next to `pyre_interpreter::{tail}` is a second
+        // function; a deny-list of other crate names would still accept
+        // `other::x::f`.
+        fn crate_root_and_defining_module(a: &str, b: &str) -> bool {
+            let Some((head_a, rest_a)) = split_head(a) else {
+                return false;
+            };
+            let Some((head_b, rest_b)) = split_head(b) else {
+                return false;
+            };
+            if rest_a != rest_b {
+                return false;
+            }
+            let module_head = if head_a == "pyre_interpreter" {
+                head_b
+            } else if head_b == "pyre_interpreter" {
+                head_a
+            } else {
+                return false;
+            };
+            module_head != "pyre_interpreter"
+                && pyre_interpreter_crate_root_glob_reexport(module_head)
+        }
+        /// A builtin module lives in one of the two crates that together mirror
+        /// `pypy/module/` (`module/pypyjit/policy.rs` `PYPY_MODULE_ROOTS`), so a
+        /// path below both roots names one item: the spelling a module that
+        /// moved to `pyre-module` is still published under beside its own.
+        fn one_builtin_module_under_both_roots(a: &str, b: &str) -> bool {
+            fn below_root(path: &str) -> Option<&str> {
+                path.strip_prefix("pyre_interpreter::module::")
+                    .or_else(|| path.strip_prefix("pyre_module::module::"))
+            }
+            matches!((below_root(a), below_root(b)), (Some(a), Some(b)) if a == b)
+        }
+        if extends(a, b)
+            || one_builtin_module_under_both_roots(a, b)
+            || drops_one_segment(a, b)
+            || jit_wrapper_leaf(a, b)
+            || crate_root_and_defining_module(a, b)
+            || instantiations_of_one_generic(a, b)
+        {
+            return true;
+        }
+        match (split_head(a), split_head(b)) {
+            (Some((head_a, rest_a)), Some((head_b, rest_b))) => {
+                head_a == head_b && extends(rest_a, rest_b)
+            }
+            _ => false,
+        }
+    }
+
+    /// Pairs of `rows` that name two functions and share one address, as
+    /// `(address, path, path)`, sorted.
+    ///
+    /// Two registered functions must never share an address.
+    ///
+    /// `pyre-jit-trace`'s `patch_constants_i_fnaddrs` rewrites residual-call
+    /// constants through a build-address → runtime-address map, so an address
+    /// standing for two functions sends one callee's call to the other.  Its
+    /// runtime assertion only fires once the patch path executes; this covers
+    /// the registry itself.
+    ///
+    /// Several path spellings for one function are deliberate — the module
+    /// path and the crate-root re-export both appear — and those agree on the
+    /// leaf name.  Two distinct leaf names on one address means the toolchain
+    /// folded unrelated functions together, which is the collision that
+    /// matters.  That is not hypothetical: MSVC links with `/OPT:ICF` by
+    /// default, and once `drain_list_append` lost `#[inline(never)]` its body
+    /// became byte-identical to `w_list_append` and the two folded.
+    ///
+    /// An answer covers only the image the rows were read in.  The Windows fold
+    /// happened in the build-script binary while the test binary kept the two
+    /// apart, so a registry that passes in one image can still feed
+    /// `runtime_fnaddr_patch` an ambiguous build address — that direction is
+    /// what its own assertion catches.
+    ///
+    /// On wasm32 the linked guest is the only image that can answer for itself:
+    /// its build may turn the function merge off and empty the ICF token
+    /// (`majit_ir::icf`), which no host test sees.  `pyre-wasm` therefore exports
+    /// this answer for the rows its own [`super::jit_trace_fnaddr_rows`] holds, the
+    /// generated adapter rows included.
+    ///
+    /// Every colliding address is collected before the caller fails, so one run
+    /// names all of them.
+    pub fn fnaddr_collisions(
+        rows: &[(&'static str, i64)],
+    ) -> Vec<(i64, &'static str, &'static str)> {
+        let mut by_addr: Vec<(i64, &'static str)> =
+            rows.iter().map(|&(path, addr)| (addr, path)).collect();
+        by_addr.sort_unstable();
+        by_addr.dedup();
+        // `are_alias_spellings` is pairwise. A chain can connect two paths
+        // that the predicate itself rejects: `crate::a::f` drops one segment
+        // to `crate::a::b::f`, and that drops another to `crate::b::f`, while
+        // the endpoints are two functions. A union of accepted pairs would
+        // hide that. Every pair on one address has to be a spelling of the
+        // same item.
+        let mut collisions = Vec::new();
+        for group in by_addr.chunk_by(|a, b| a.0 == b.0) {
+            for (i, &(addr, a)) in group.iter().enumerate() {
+                for &(_, b) in &group[i + 1..] {
+                    if !are_alias_spellings(a, b) {
+                        collisions.push((addr, a, b));
+                    }
+                }
+            }
+        }
+        collisions
+    }
+}
+
+#[cfg(any(test, target_arch = "wasm32"))]
+pub use fnaddr_alias::fnaddr_collisions;
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -10042,6 +10363,7 @@ mod tests {
             && *addr == super::copy_object_slice_word as *const () as usize as i64));
     }
 
+    use super::fnaddr_alias::{are_alias_spellings, crate_root_glob_reexport_modules};
     use super::*;
     use std::collections::HashMap;
 
@@ -11995,267 +12317,6 @@ mod tests {
         }
     }
 
-    /// Two registered functions must never share an address.
-    ///
-    /// `pyre-jit-trace`'s `patch_constants_i_fnaddrs` rewrites residual-call
-    /// constants through a build-address → runtime-address map, so an address
-    /// standing for two functions sends one callee's call to the other.  Its
-    /// runtime assertion only fires once the patch path executes; this covers
-    /// the registry itself.
-    ///
-    /// Several path spellings for one function are deliberate — the module
-    /// path and the crate-root re-export both appear — and those agree on the
-    /// leaf name.  Two distinct leaf names on one address means the toolchain
-    /// folded unrelated functions together, which is the collision that
-    /// matters.  That is not hypothetical: MSVC links with `/OPT:ICF` by
-    /// default, and once `drain_list_append` lost `#[inline(never)]` its body
-    /// became byte-identical to `w_list_append` and the two folded.
-    ///
-    /// This covers only the address space it runs in.  The Windows fold
-    /// happened in the build-script binary while the test binary kept the two
-    /// apart, so a registry that passes here can still feed
-    /// `runtime_fnaddr_patch` an ambiguous build address — that direction is
-    /// what its own assertion catches.
-    /// `(crate, libc symbol)` for an `llexternal` funcptr path.
-    ///
-    /// The registered leaf is `__rffi_fp_<binding>` or `ccall_<binding>`.
-    /// A binding is either the libc symbol (`dup`) or `c_` plus that
-    /// symbol (`c_dup`). `__rffi_fp_*` is the funcptr spelling; `ccall_*`
-    /// is the descr-word adapter (`CallDescr.create_call_stub`) for the
-    /// same `extern "C"` symbol. `rposix`, `rmmap`, and `_rsocket_rffi`
-    /// therefore publish one address for `dup`.
-    fn rffi_extern_symbol(path: &str) -> Option<(&str, &str)> {
-        let (crate_seg, rest) = path.split_once("::")?;
-        let leaf = rest.rsplit_once("::").map(|(_, leaf)| leaf).unwrap_or(rest);
-        let mut name = leaf
-            .strip_prefix("__rffi_fp_")
-            .or_else(|| leaf.strip_prefix("ccall_"))?;
-        if let Some(stripped) = name.strip_prefix("c_") {
-            name = stripped;
-        }
-        if name.is_empty() {
-            return None;
-        }
-        Some((crate_seg, name))
-    }
-
-    /// rustc `type_name` omits default type arguments; Charon `spec_type_name`
-    /// writes them. After `residual_inst_suffix` those two renderer spellings
-    /// of one type differ by the encoded `,alloc::alloc::Global` of `Vec`'s
-    /// default allocator — the kwargs payload is `KwargsDictStorage` =
-    /// `(Vec<PyObjectRef>, Vec<PyObjectRef>)`. Stripping that default leaves
-    /// one residual-inst leaf, so `extends` accepts the pair as two spellings
-    /// of the same monomorph.
-    fn residual_inst_spelling(path: &str) -> std::borrow::Cow<'_, str> {
-        const GLOBAL: &str = "_Malloc_Calloc_CGlobal";
-        if !path.contains(GLOBAL) {
-            return std::borrow::Cow::Borrowed(path);
-        }
-        std::borrow::Cow::Owned(path.replace(GLOBAL, ""))
-    }
-
-    /// `elidable_promote` renames the body to `_orig_<name>_unlikely_name`
-    /// and publishes that spelling on the same trampoline as `<name>`
-    /// (`rlib/jit.py` `_orig_func_unlikely_name`).
-    fn elidable_body_spelling(path: &str) -> std::borrow::Cow<'_, str> {
-        let Some((parent, leaf)) = path.rsplit_once("::") else {
-            return std::borrow::Cow::Borrowed(path);
-        };
-        let Some(rest) = leaf.strip_prefix("_orig_") else {
-            return std::borrow::Cow::Borrowed(path);
-        };
-        let Some(name) = rest.strip_suffix("_unlikely_name") else {
-            return std::borrow::Cow::Borrowed(path);
-        };
-        if name.is_empty() {
-            return std::borrow::Cow::Borrowed(path);
-        }
-        std::borrow::Cow::Owned(format!("{parent}::{name}"))
-    }
-
-    /// Crate-root glob re-exports in `lib.rs`: a top-level `pub use <module>::*;`
-    /// after trimming whitespace and dropping comments. `gateway::{...}` and
-    /// `majit_rlib::…` are not globs of a first-level module.
-    fn crate_root_glob_reexport_modules() -> Vec<&'static str> {
-        const LIB: &str = include_str!("lib.rs");
-        let mut modules = Vec::new();
-        let mut block_depth = 0usize;
-        for line in LIB.lines() {
-            let mut code = String::new();
-            let bytes = line.as_bytes();
-            let mut i = 0;
-            while i < bytes.len() {
-                if block_depth > 0 {
-                    if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                        block_depth += 1;
-                        i += 2;
-                    } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                        block_depth -= 1;
-                        i += 2;
-                    } else {
-                        i += 1;
-                    }
-                    continue;
-                }
-                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-                    break;
-                }
-                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                    block_depth += 1;
-                    i += 2;
-                    continue;
-                }
-                code.push(bytes[i] as char);
-                i += 1;
-            }
-            let code = code.trim();
-            let Some(name) = code.strip_prefix("pub use ") else {
-                continue;
-            };
-            let Some(name) = name.strip_suffix("::*;") else {
-                continue;
-            };
-            if name.is_empty()
-                || name.contains("::")
-                || !name.starts_with(|c: char| c == '_' || c.is_ascii_alphabetic())
-                || !name.chars().all(|c| c == '_' || c.is_ascii_alphanumeric())
-            {
-                continue;
-            }
-            let Some(pos) = line.find(name) else {
-                continue;
-            };
-            modules.push(&line[pos..pos + name.len()]);
-        }
-        modules
-    }
-
-    fn pyre_interpreter_crate_root_glob_reexport(module: &str) -> bool {
-        crate_root_glob_reexport_modules().contains(&module)
-    }
-
-    /// Whether two registered paths are two spellings of one item, which is
-    /// the only legitimate reason for them to share an address.
-    fn are_alias_spellings(a: &str, b: &str) -> bool {
-        let a_elidable = elidable_body_spelling(a);
-        let b_elidable = elidable_body_spelling(b);
-        let a_norm = residual_inst_spelling(a_elidable.as_ref());
-        let b_norm = residual_inst_spelling(b_elidable.as_ref());
-        let a = a_norm.as_ref();
-        let b = b_norm.as_ref();
-        if let (Some((crate_a, sym_a)), Some((crate_b, sym_b))) =
-            (rffi_extern_symbol(a), rffi_extern_symbol(b))
-        {
-            if crate_a == crate_b && sym_a == sym_b {
-                return true;
-            }
-        }
-        /// One path is the other with more leading segments, on a `::`
-        /// boundary — the shape a registry entry recorded with its crate
-        /// segment has against the same entry recorded without one.
-        fn extends(a: &str, b: &str) -> bool {
-            let (short, long) = if a.len() > b.len() { (b, a) } else { (a, b) };
-            long == short
-                || long
-                    .strip_suffix(short)
-                    .is_some_and(|prefix| prefix.ends_with("::"))
-        }
-        /// One path is the other with a single interior segment removed —
-        /// the shape an inner module's own path has against the re-export
-        /// from the module that publishes it.  A one-segment deletion cannot
-        /// relate two paths of equal length, so a substitution like
-        /// `module::a::f` against `module::b::f` stays two functions.
-        fn drops_one_segment(a: &str, b: &str) -> bool {
-            // A path with a segment removed is strictly shorter in bytes, so
-            // byte length orders the pair the same way segment count does.
-            let (short, long) = if a.len() > b.len() { (b, a) } else { (a, b) };
-            let short: Vec<&str> = short.split("::").collect();
-            let long: Vec<&str> = long.split("::").collect();
-            if long.len() != short.len() + 1 {
-                return false;
-            }
-            (0..long.len()).any(|i| {
-                let mut without = long.clone();
-                without.remove(i);
-                without == short
-            })
-        }
-        fn split_head(path: &str) -> Option<(&str, &str)> {
-            path.split_once("::")
-        }
-        /// The word-ABI wrapper published next to the source path it
-        /// residualizes — `…::jit_bigint_mul` and `…::bigint_mul` share
-        /// one address because the registry binds both to the wrapper.
-        fn jit_wrapper_leaf(a: &str, b: &str) -> bool {
-            let Some((parent_a, leaf_a)) = a.rsplit_once("::") else {
-                return false;
-            };
-            let Some((parent_b, leaf_b)) = b.rsplit_once("::") else {
-                return false;
-            };
-            parent_a == parent_b
-                && (leaf_a
-                    .strip_prefix("jit_")
-                    .is_some_and(|rest| rest == leaf_b)
-                    || leaf_b
-                        .strip_prefix("jit_")
-                        .is_some_and(|rest| rest == leaf_a))
-        }
-        /// Two instantiations of one generic item (`<path>__inst_<type args>`).
-        /// Instantiations whose bodies do not depend on the differing type
-        /// argument compile to identical code, and the compiler's function
-        /// merging gives them one address — `ll_dict_hash_of` never reads `V`.
-        fn instantiations_of_one_generic(a: &str, b: &str) -> bool {
-            match (a.split_once("__inst_"), b.split_once("__inst_")) {
-                (Some((generic_a, _)), Some((generic_b, _))) => generic_a == generic_b,
-                _ => false,
-            }
-        }
-        // A crate-root re-export (`pyre_interpreter::PyFrame::clear_references`)
-        // beside the crate-stripped defining module (`pyframe::PyFrame::
-        // clear_references`) shares a tail after different first segments.
-        // `getfunctionptr` ties a pointer to one graph, so the pair is an
-        // alias only when that crate-root path is a re-export of the same
-        // item: `lib.rs` glob-`pub use`s the defining module. An unrelated
-        // `{head}::{tail}` next to `pyre_interpreter::{tail}` is a second
-        // function; a deny-list of other crate names would still accept
-        // `other::x::f`.
-        fn crate_root_and_defining_module(a: &str, b: &str) -> bool {
-            let Some((head_a, rest_a)) = split_head(a) else {
-                return false;
-            };
-            let Some((head_b, rest_b)) = split_head(b) else {
-                return false;
-            };
-            if rest_a != rest_b {
-                return false;
-            }
-            let module_head = if head_a == "pyre_interpreter" {
-                head_b
-            } else if head_b == "pyre_interpreter" {
-                head_a
-            } else {
-                return false;
-            };
-            module_head != "pyre_interpreter"
-                && pyre_interpreter_crate_root_glob_reexport(module_head)
-        }
-        if extends(a, b)
-            || drops_one_segment(a, b)
-            || jit_wrapper_leaf(a, b)
-            || crate_root_and_defining_module(a, b)
-            || instantiations_of_one_generic(a, b)
-        {
-            return true;
-        }
-        match (split_head(a), split_head(b)) {
-            (Some((head_a, rest_a)), Some((head_b, rest_b))) => {
-                head_a == head_b && extends(rest_a, rest_b)
-            }
-            _ => false,
-        }
-    }
-
     #[test]
     fn two_distinct_items_sharing_an_address_are_not_alias_spellings() {
         // The pair the leaf-name grouping used to accept.
@@ -12329,6 +12390,20 @@ mod tests {
             "pyre_object::module::x::type_object",
             "pyre_interpreter::module::x::type_object",
         ));
+        // `pyre_interpreter::module` and `pyre_module::module` are the two
+        // halves of one tree, and a builtin module is in one of them.
+        assert!(are_alias_spellings(
+            "pyre_interpreter::module::_random::Random::genrand32",
+            "pyre_module::module::_random::Random::genrand32",
+        ));
+        assert!(!are_alias_spellings(
+            "pyre_interpreter::module::_random::Random::genrand32",
+            "pyre_module::module::_random::Random::random",
+        ));
+        assert!(!are_alias_spellings(
+            "pyre_interpreter::x::f",
+            "pyre_module::x::f",
+        ));
         // A shared tail is not identity. `other::x::f` is not a crate-root
         // glob re-export of `pyre_interpreter`, so an ICF collision with
         // `pyre_interpreter::x::f` must not hide behind this rule.
@@ -12350,46 +12425,15 @@ mod tests {
 
     #[test]
     fn registered_paths_sharing_an_address_are_alias_spellings() {
-        let mut by_addr: HashMap<i64, Vec<&'static str>> = HashMap::new();
-        for (path, addr) in jit_trace_fnaddrs() {
-            by_addr.entry(addr).or_default().push(path);
-        }
-        // Collect every colliding address before failing. Asserting inside
-        // the loop reports whichever collision the hash order reached first
-        // and hides the rest, so each repair looks complete and the next run
-        // names a different pair.
-        //
-        // `are_alias_spellings` is pairwise. A chain can connect two paths
-        // that the predicate itself rejects: `crate::a::f` drops one segment
-        // to `crate::a::b::f`, and that drops another to `crate::b::f`, while
-        // the endpoints are two functions. A union of accepted pairs would
-        // hide that. Every pair on one address has to be a spelling of the
-        // same item.
-        let mut collisions: Vec<String> = Vec::new();
-        for (addr, paths) in &by_addr {
-            let n = paths.len();
-            if n < 2 {
-                continue;
-            }
-            let mut unrelated: Vec<(&str, &str)> = Vec::new();
-            for i in 0..n {
-                for j in (i + 1)..n {
-                    if !are_alias_spellings(paths[i], paths[j]) {
-                        let mut pair = [paths[i], paths[j]];
-                        pair.sort_unstable();
-                        unrelated.push((pair[0], pair[1]));
-                    }
-                }
-            }
-            if !unrelated.is_empty() {
-                unrelated.sort_unstable();
-                collisions.push(format!("{addr:#x} {unrelated:?}"));
-            }
-        }
-        collisions.sort();
+        let rows = jit_trace_fnaddrs();
+        assert!(!rows.is_empty());
+        let collisions: Vec<String> = fnaddr_collisions(&rows)
+            .iter()
+            .map(|(addr, a, b)| format!("{addr:#x} {a} {b}"))
+            .collect();
         assert!(
             collisions.is_empty(),
-            "{} fnaddr(s) claimed by unrelated functions:\n  {}",
+            "{} pair(s) of unrelated functions on one fnaddr:\n  {}",
             collisions.len(),
             collisions.join("\n  "),
         );
