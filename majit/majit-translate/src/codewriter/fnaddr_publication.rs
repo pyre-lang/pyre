@@ -676,6 +676,24 @@ fn try_rtyped_arg(ty: &TyShape, is_copy: bool) -> Option<Result<ArgConversion, &
     None
 }
 
+/// Rust name of a [`TyShape::Int`]. `usize`/`isize` are named by the
+/// declaration, not by the width they have on the artefact's target.
+fn int_spelling(signed: bool, bits: u32, pointer_sized: bool) -> Option<&'static str> {
+    Some(match (signed, pointer_sized, bits) {
+        (true, true, _) => "isize",
+        (false, true, _) => "usize",
+        (true, false, 8) => "i8",
+        (false, false, 8) => "u8",
+        (true, false, 16) => "i16",
+        (false, false, 16) => "u16",
+        (true, false, 32) => "i32",
+        (false, false, 32) => "u32",
+        (true, false, 64) => "i64",
+        (false, false, 64) => "u64",
+        _ => return None,
+    })
+}
+
 fn intern_arg_spelling(ty: &TyShape) -> Option<String> {
     match ty {
         TyShape::Unit => Some("()".to_string()),
@@ -683,42 +701,10 @@ fn intern_arg_spelling(ty: &TyShape) -> Option<String> {
         TyShape::Char => Some("char".to_string()),
         TyShape::Str => Some("str".to_string()),
         TyShape::Int {
-            signed: false,
+            signed,
             bits,
-        } if *bits == usize::BITS => Some("usize".to_string()),
-        TyShape::Int {
-            signed: true,
-            bits: 64,
-        } => Some("i64".to_string()),
-        TyShape::Int { signed: true, bits } if *bits == usize::BITS => Some("isize".to_string()),
-        TyShape::Int {
-            signed: false,
-            bits: 64,
-        } => Some("u64".to_string()),
-        TyShape::Int {
-            signed: false,
-            bits: 32,
-        } => Some("u32".to_string()),
-        TyShape::Int {
-            signed: true,
-            bits: 32,
-        } => Some("i32".to_string()),
-        TyShape::Int {
-            signed: false,
-            bits: 16,
-        } => Some("u16".to_string()),
-        TyShape::Int {
-            signed: true,
-            bits: 16,
-        } => Some("i16".to_string()),
-        TyShape::Int {
-            signed: false,
-            bits: 8,
-        } => Some("u8".to_string()),
-        TyShape::Int {
-            signed: true,
-            bits: 8,
-        } => Some("i8".to_string()),
+            pointer_sized,
+        } => int_spelling(*signed, *bits, *pointer_sized).map(str::to_string),
         TyShape::Float { bits: 64 } => Some("f64".to_string()),
         TyShape::Float { bits: 32 } => Some("f32".to_string()),
         TyShape::RawPtr {
@@ -1477,20 +1463,13 @@ fn slice_elem(ty: &TyShape) -> Result<SliceElem, &'static str> {
     }
     match ty {
         TyShape::Bool => Ok(SliceElem::Primitive("bool")),
-        TyShape::Int { signed, bits } => {
-            let name = match (*signed, *bits) {
-                (true, 8) => "i8",
-                (false, 8) => "u8",
-                (true, 16) => "i16",
-                (false, 16) => "u16",
-                (true, 32) => "i32",
-                (false, 32) => "u32",
-                (true, 64) => "i64",
-                (false, 64) => "u64",
-                _ => return Err("arg-slice-elem"),
-            };
-            Ok(SliceElem::Primitive(name))
-        }
+        TyShape::Int {
+            signed,
+            bits,
+            pointer_sized,
+        } => int_spelling(*signed, *bits, *pointer_sized)
+            .map(SliceElem::Primitive)
+            .ok_or("arg-slice-elem"),
         TyShape::Float { bits: 64 } => Ok(SliceElem::Primitive("f64")),
         TyShape::RawPtr { sized: true, .. } | TyShape::Ref { sized: true, .. } => {
             Ok(SliceElem::Primitive("*const ()"))
@@ -3278,6 +3257,7 @@ mod tests {
         TyShape::Int {
             signed: true,
             bits: 64,
+            pointer_sized: false,
         }
     }
 
@@ -3297,6 +3277,7 @@ mod tests {
         TyShape::Int {
             signed: false,
             bits: 8,
+            pointer_sized: false,
         }
     }
 
@@ -3342,6 +3323,7 @@ mod tests {
         TyShape::Int {
             signed: false,
             bits: 64,
+            pointer_sized: true,
         }
     }
 
@@ -3750,6 +3732,7 @@ mod tests {
         TyShape::Int {
             signed: false,
             bits: 32,
+            pointer_sized: false,
         }
     }
 
@@ -4292,6 +4275,7 @@ mod tests {
             pointee: Box::new(TyShape::Int {
                 signed: false,
                 bits: 64,
+                pointer_sized: false,
             }),
         };
         assert_ne!(
@@ -5180,6 +5164,42 @@ mod tests {
         reject_drop_unowned_record("pyre_object::gc_roots::RootScope", "gc_roots::RootScope");
     }
 
+    fn word_ints() -> [(&'static str, TyShape); 4] {
+        let int = |signed, pointer_sized| TyShape::Int {
+            signed,
+            bits: 64,
+            pointer_sized,
+        };
+        [
+            ("usize", int(false, true)),
+            ("u64", int(false, false)),
+            ("isize", int(true, true)),
+            ("i64", int(true, false)),
+        ]
+    }
+
+    #[test]
+    fn intern_owner_of_names_the_declared_integer() {
+        for (name, int) in word_ints() {
+            assert_eq!(
+                intern_owner_of(&option_of(TyShape::Tuple {
+                    elems: vec![raw_ptr(), int.clone(), raw_ptr()],
+                })),
+                Some(format!(
+                    "option::Option<(*mut PyObject,{name},*mut PyObject)>"
+                ))
+            );
+            assert_eq!(rust_ty_path(&int).as_deref(), Some(name));
+        }
+    }
+
+    #[test]
+    fn slice_element_is_the_declared_integer() {
+        for (name, int) in word_ints() {
+            assert_eq!(slice_elem(&int), Ok(SliceElem::Primitive(name)));
+        }
+    }
+
     #[test]
     fn intern_owner_of_option_tuple_uses_paren_spelling() {
         let ty = option_of(TyShape::Tuple {
@@ -5385,6 +5405,7 @@ mod tests {
                 TyShape::Int {
                     signed: true,
                     bits: 32,
+                    pointer_sized: false,
                 },
             ),
             "result::Result<i64,i32>",

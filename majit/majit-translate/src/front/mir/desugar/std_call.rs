@@ -4997,7 +4997,7 @@ impl<'a> Lowering<'a> {
 
     /// The predecessors of each block, over the blocks reached from the
     /// entry. Built once per body.
-    fn block_predecessors(&self) -> &[Vec<usize>] {
+    pub(in crate::front::mir) fn block_predecessors(&self) -> &[Vec<usize>] {
         self.block_predecessors.get_or_init(|| {
             let n = self.body.body().len();
             let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];

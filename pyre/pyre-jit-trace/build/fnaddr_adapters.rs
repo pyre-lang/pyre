@@ -1830,46 +1830,132 @@ fn tuple_shell_type_args(owner: &str) -> Vec<&str> {
         .unwrap_or_default()
 }
 
-/// Target width `field_metadata` / `get_type_flag` assign `type_str`.
+/// Storage of one tuple shell field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShellFieldWidth {
+    /// `lltype.Void`: the field keeps the current offset and has no bytes.
+    Zero,
+    /// `size_of` of this Rust type on the target the adapter compiles for.
+    SizeOf(&'static str),
+}
+
+/// One word: a GC reference, a thin pointer, or a word-sized integer.
+const SHELL_WORD: ShellFieldWidth = ShellFieldWidth::SizeOf("usize");
+
+fn option_spelling_payload(type_str: &str) -> Option<&str> {
+    type_str.strip_prefix("Option<")?.strip_suffix('>')
+}
+
+/// `Option` spellings whose field is `{tag, payload}` on some target:
+/// a raw pointer has no null niche, and `option_of_word_integer_payload_ty`
+/// takes the 64-bit integers on a 64-bit target and the 32-bit ones on
+/// wasm32. One adapter source serves both.
+fn option_payload_may_be_tagged(payload: &str) -> bool {
+    payload.starts_with('*') || matches!(payload, "usize" | "isize" | "u64" | "i64" | "u32" | "i32")
+}
+
+/// Width `StructLayout::from_type_strings_for_owner` gives a tuple field
+/// spelled `type_str` whose element converts by `conv`.
 ///
-/// GCREF and every pointer/unknown-name arm is `size_of::<usize>()` (WORD).
-/// `isize`/`usize` follow WORD; `i64`/`u64` stay 8 (`get_type_flag`).
-fn shell_field_size_expr(type_str: &str) -> String {
-    match type_str.trim() {
-        "u8" | "i8" | "bool" => "core::mem::size_of::<u8>()".to_string(),
-        "u16" | "i16" => "core::mem::size_of::<u16>()".to_string(),
-        "u32" | "i32" => "core::mem::size_of::<u32>()".to_string(),
-        "f32" => "core::mem::size_of::<f32>()".to_string(),
-        "char" => "core::mem::size_of::<char>()".to_string(),
-        "u64" | "i64" => "core::mem::size_of::<i64>()".to_string(),
-        "f64" => "core::mem::size_of::<f64>()".to_string(),
-        "usize" | "isize" | "GCREF" => "core::mem::size_of::<usize>()".to_string(),
-        _ => "core::mem::size_of::<usize>()".to_string(),
+/// `isize`/`usize` follow the target word; `i64`/`u64` stay 8
+/// (`get_type_flag_known`). `None` is every spelling whose width the
+/// conversion does not settle; such a tuple is not published.
+fn shell_field_width(type_str: &str, conv: &ResultConversion) -> Option<ShellFieldWidth> {
+    let type_str = type_str.trim();
+    match conv {
+        // `type_str_leaf_is_void_zst`. Any other argument-less ADT also
+        // converts as Void, and its field is not empty.
+        ResultConversion::Void => {
+            matches!(type_str, "()" | "Infallible").then_some(ShellFieldWidth::Zero)
+        }
+        ResultConversion::Word => Some(match type_str {
+            "u8" | "i8" | "bool" => ShellFieldWidth::SizeOf("u8"),
+            "u16" | "i16" => ShellFieldWidth::SizeOf("u16"),
+            "u32" | "i32" => ShellFieldWidth::SizeOf("u32"),
+            "char" => ShellFieldWidth::SizeOf("char"),
+            "u64" | "i64" => ShellFieldWidth::SizeOf("i64"),
+            "usize" | "isize" | "PyError" => SHELL_WORD,
+            _ => return None,
+        }),
+        ResultConversion::F64 => (type_str == "f64").then_some(ShellFieldWidth::SizeOf("f64")),
+        ResultConversion::GcRef => (type_str.starts_with("*mut ")
+            || type_str.starts_with("NonNull<"))
+        .then_some(SHELL_WORD),
+        ResultConversion::OptionNiche => option_spelling_payload(type_str)
+            .is_some_and(|payload| payload == "PyError" || payload.starts_with("NonNull<"))
+            .then_some(SHELL_WORD),
+        ResultConversion::StringToStr { .. } => {
+            matches!(type_str, "String" | "Wtf8Buf").then_some(SHELL_WORD)
+        }
+        ResultConversion::OptionScalar { .. } => {
+            matches!(type_str, "Option<String>" | "Option<Wtf8Buf>").then_some(SHELL_WORD)
+        }
+        ResultConversion::RtypedInstance { shape, .. } => match shape {
+            RtypedShape::Option { .. } => option_spelling_payload(type_str)
+                .is_some_and(|payload| !option_payload_may_be_tagged(payload))
+                .then_some(SHELL_WORD),
+            RtypedShape::Result { .. } => type_str.starts_with("Result<").then_some(SHELL_WORD),
+            RtypedShape::Tuple { .. } => type_str.starts_with("Tuple<").then_some(SHELL_WORD),
+            RtypedShape::Record => None,
+        },
+        ResultConversion::VecToGcList { .. }
+        | ResultConversion::ArcHandle
+        | ResultConversion::SliceOut { .. }
+        | ResultConversion::FatDynOut
+        | ResultConversion::ExceptionTransformed { .. } => None,
     }
 }
 
+/// Field widths of the tuple shell `owner`, or `None` when one is unknown.
+fn tuple_field_widths(owner: &str, elems: &[ResultConversion]) -> Option<Vec<ShellFieldWidth>> {
+    let type_args = tuple_shell_type_args(owner);
+    if type_args.len() != elems.len() {
+        return None;
+    }
+    type_args
+        .iter()
+        .zip(elems)
+        .map(|(type_str, conv)| shell_field_width(type_str, conv))
+        .collect()
+}
+
 /// `StructLayout::from_type_strings`: `off_0 = 0`,
-/// `off_i = round_up(off_{i-1} + sz_{i-1}, min(sz_i, WORD))`.
-fn emit_decl_order_shell_lets(out: &mut String, type_args: &[&str]) {
-    if type_args.len() > 1 {
+/// `off_i = round_up(off_{i-1} + sz_{i-1}, min(sz_i, WORD))`. A Void field
+/// takes the running offset as it is.
+fn emit_decl_order_shell_lets(out: &mut String, widths: &[ShellFieldWidth]) {
+    if widths.len() > 1 {
         out.push_str("            let __word = core::mem::size_of::<usize>();\n");
     }
-    for (i, ty) in type_args.iter().enumerate() {
-        let sz = shell_field_size_expr(ty);
-        let _ = write!(out, "            let __sz{i} = {sz};\n");
+    for (i, width) in widths.iter().enumerate() {
+        let _ = match width {
+            ShellFieldWidth::Zero => write!(out, "            let __sz{i} = 0usize;\n"),
+            ShellFieldWidth::SizeOf(ty) => {
+                write!(
+                    out,
+                    "            let __sz{i} = core::mem::size_of::<{ty}>();\n"
+                )
+            }
+        };
         if i == 0 {
             out.push_str("            let __off0 = 0usize;\n");
-        } else {
-            let prev = i - 1;
-            let _ = write!(out, "            let __off{i} = {{\n");
+            continue;
+        }
+        let prev = i - 1;
+        if *width == ShellFieldWidth::Zero {
             let _ = write!(
                 out,
-                "                let __al = if __sz{i} < __word {{ __sz{i} }} else {{ __word }};\n"
+                "            let __off{i} = __off{prev} + __sz{prev};\n"
             );
-            let _ = write!(out, "                let __o = __off{prev} + __sz{prev};\n");
-            out.push_str("                (__o + __al - 1) & !(__al - 1)\n");
-            out.push_str("            };\n");
+            continue;
         }
+        let _ = write!(out, "            let __off{i} = {{\n");
+        let _ = write!(
+            out,
+            "                let __al = if __sz{i} < __word {{ __sz{i} }} else {{ __word }};\n"
+        );
+        let _ = write!(out, "                let __o = __off{prev} + __sz{prev};\n");
+        out.push_str("                (__o + __al - 1) & !(__al - 1)\n");
+        out.push_str("            };\n");
     }
 }
 
@@ -1987,18 +2073,6 @@ fn spelling_candidates(owner: &str) -> Vec<String> {
             out.push(s);
         }
     };
-    if owner.contains("usize") {
-        push(owner.replace("usize", "u64"));
-    }
-    if owner.contains("u64") {
-        push(owner.replace("u64", "usize"));
-    }
-    if owner.contains("isize") {
-        push(owner.replace("isize", "i64"));
-    }
-    if owner.contains("i64") {
-        push(owner.replace("i64", "isize"));
-    }
     // Graphs intern crate-stripped `option::` / `result::`; descr_layouts.bin
     // also holds a second `core::option::` / `core::result::` intern.
     if let Some(rest) = owner.strip_prefix("core::option::") {
@@ -2079,7 +2153,10 @@ fn variant_spec_for<'a>(
     None
 }
 
-fn shell_from_spec(spec: &BhSizeSpec) -> Result<ShellLayout, &'static str> {
+/// Discriminant row and the `__pos_N` rows sorted by `N`.
+fn shell_rows(
+    spec: &BhSizeSpec,
+) -> Result<(Option<RtypedFieldLayout>, Vec<(usize, RtypedFieldLayout)>), &'static str> {
     let mut disc = None;
     let mut payloads = Vec::new();
     for field in &spec.all_fielddescrs {
@@ -2101,6 +2178,11 @@ fn shell_from_spec(spec: &BhSizeSpec) -> Result<ShellLayout, &'static str> {
         }
     }
     payloads.sort_by_key(|(idx, _)| *idx);
+    Ok((disc, payloads))
+}
+
+fn shell_from_spec(spec: &BhSizeSpec) -> Result<ShellLayout, &'static str> {
+    let (disc, payloads) = shell_rows(spec)?;
     for (i, (idx, _)) in payloads.iter().enumerate() {
         if *idx != i {
             return Err("rtyped-layout-missing");
@@ -2240,6 +2322,7 @@ fn arg_layout_detail(detail: &'static str) -> &'static str {
         "rtyped-layout-missing" => "arg-rtyped-layout-missing",
         "rtyped-owned-field" => "arg-owned-heap",
         "rtyped-inline-struct" => "arg-record-by-value",
+        "rtyped-tuple-width" => "arg-rtyped-tuple-width",
         other => other,
     }
 }
@@ -2253,7 +2336,17 @@ fn attach_rtyped_arg_conversion(
             intern_owner,
             shape,
             ..
-        } => attach_rtyped_shape(intern_owner, shape, layouts).map_err(arg_layout_detail),
+        } => {
+            attach_rtyped_shape(intern_owner, shape, layouts).map_err(arg_layout_detail)?;
+            // The rebuild copies field bits. A converted element's field is
+            // a GCREF, which is not the native element's bits.
+            match shape {
+                RtypedShape::Tuple { elems } if !elems.iter().all(tuple_elem_keeps_native) => {
+                    Err("arg-rtyped-tuple-width")
+                }
+                _ => Ok(()),
+            }
+        }
         ArgConversion::Receiver { inner, .. } => attach_rtyped_arg_conversion(inner, layouts),
         _ => Ok(()),
     }
@@ -2290,12 +2383,17 @@ fn attach_rtyped_shape(
                 attach_rtyped_layouts(elem, layouts)?;
             }
             let spec = size_spec_for(layouts, owner).ok_or("rtyped-layout-missing")?;
-            let shell = shell_from_spec(spec)?;
-            if shell.disc.is_some() || shell.payloads.len() != elems.len() {
+            let (disc, rows) = shell_rows(spec)?;
+            let widths = tuple_field_widths(owner, elems).ok_or("rtyped-tuple-width")?;
+            // `all_fielddescrs` skips Void, so only sized fields have a row.
+            let stored: Vec<usize> = (0..elems.len())
+                .filter(|&i| widths[i] != ShellFieldWidth::Zero)
+                .collect();
+            if disc.is_some() || !rows.iter().map(|(idx, _)| *idx).eq(stored) {
                 return Err("rtyped-layout-missing");
             }
-            for (elem, field) in elems.iter().zip(shell.payloads.iter()) {
-                if !payload_fields_ok(elem, std::slice::from_ref(field)) {
+            for (idx, field) in &rows {
+                if !payload_fields_ok(&elems[*idx], std::slice::from_ref(field)) {
                     return Err("rtyped-layout-missing");
                 }
             }
@@ -2544,21 +2642,14 @@ fn emit_tuple_fields(
     layouts: &[Arc<BhSizeSpec>],
     pinned: bool,
 ) {
-    let type_args = tuple_shell_type_args(intern_owner);
-    if type_args.len() != elems.len() {
-        panic!(
-            "rtyped tuple intern_owner {intern_owner} arity {} != {}",
-            type_args.len(),
-            elems.len()
-        );
-    }
+    let widths = tuple_field_widths(intern_owner, elems).expect("rtyped Tuple field widths");
     // `CallControl::layout_of` → `StructLayout::from_type_strings`:
     // declaration-order offsets, align = min(field_size, WORD). Native
     // `addr_of!(value.N)` is rustc layout and can disagree (wasm32 i64
     // align 8 vs shell align 4).
-    emit_decl_order_shell_lets(out, &type_args);
+    emit_decl_order_shell_lets(out, &widths);
     for (i, conv) in elems.iter().enumerate() {
-        if !tuple_elem_keeps_native(conv) {
+        if widths[i] == ShellFieldWidth::Zero || !tuple_elem_keeps_native(conv) {
             continue;
         }
         let access = format!("value.{i}");
@@ -2639,7 +2730,7 @@ fn emit_rtyped_arg_record(
     );
     match shape {
         RtypedShape::Tuple { elems } => {
-            emit_tuple_arg_fields(out, intern_owner, elems.len());
+            emit_tuple_arg_fields(out, intern_owner, elems);
         }
         _ => {
             let spec = size_spec_for(layouts, intern_owner).expect("rtyped Record arg layout");
@@ -2649,16 +2740,14 @@ fn emit_rtyped_arg_record(
     out.push_str("        }) }");
 }
 
-fn emit_tuple_arg_fields(out: &mut String, intern_owner: &str, n: usize) {
-    let type_args = tuple_shell_type_args(intern_owner);
-    if type_args.len() != n {
-        panic!(
-            "rtyped tuple intern_owner {intern_owner} arity {} != {n}",
-            type_args.len()
-        );
-    }
-    emit_decl_order_shell_lets(out, &type_args);
-    for i in 0..n {
+fn emit_tuple_arg_fields(out: &mut String, intern_owner: &str, elems: &[ResultConversion]) {
+    let widths = tuple_field_widths(intern_owner, elems).expect("rtyped Tuple arg field widths");
+    emit_decl_order_shell_lets(out, &widths);
+    for (i, width) in widths.iter().enumerate() {
+        // A Void element has no bytes to initialize.
+        if *width == ShellFieldWidth::Zero {
+            continue;
+        }
         let _ = write!(
             out,
             "            unsafe {{ pyre_object::rtyped_load_bits(__shell, __off{i}, core::ptr::addr_of_mut!((*__p).{i}) as *mut u8, __sz{i}, __sz{i}); }}\n"
@@ -4221,6 +4310,7 @@ mod tests {
                 output: TyShape::Int {
                     signed: false,
                     bits: 32,
+                    pointer_sized: false,
                 },
                 impl_self_ty: None,
                 impl_trait: None,
@@ -4362,6 +4452,7 @@ mod tests {
                 elem: Box::new(TyShape::Int {
                     signed: false,
                     bits: 8,
+                    pointer_sized: false,
                 }),
             }),
         }
@@ -4673,6 +4764,7 @@ mod tests {
         TyShape::Int {
             signed: false,
             bits: usize::BITS,
+            pointer_sized: true,
         }
     }
 
@@ -5171,6 +5263,7 @@ mod tests {
                 output: TyShape::Int {
                     signed: true,
                     bits: 64,
+                    pointer_sized: false,
                 },
                 impl_self_ty: None,
                 impl_trait: None,
@@ -5486,6 +5579,7 @@ mod tests {
                 TyShape::Int {
                     signed: false,
                     bits: 64,
+                    pointer_sized: true,
                 },
                 raw_ptr(),
                 raw_ptr(),
@@ -5661,10 +5755,12 @@ mod tests {
                     TyShape::Int {
                         signed: false,
                         bits: 64,
+                        pointer_sized: true,
                     },
                     TyShape::Int {
                         signed: true,
                         bits: 64,
+                        pointer_sized: false,
                     },
                 ],
             },
@@ -5727,6 +5823,572 @@ mod tests {
             "{src}"
         );
         assert!(!src.contains("addr_of!(value.N)"), "{src}");
+    }
+
+    fn tuple_of(elems: Vec<TyShape>) -> TyShape {
+        TyShape::Tuple { elems }
+    }
+
+    fn u8_ty() -> TyShape {
+        TyShape::Int {
+            signed: false,
+            bits: 8,
+            pointer_sized: false,
+        }
+    }
+
+    /// One Copy argument, no result.
+    fn copy_arg_target(input: TyShape) -> SymbolicFnaddrTarget {
+        let mut target = option_usize_arg_target();
+        let decl = target.decl.as_mut().unwrap();
+        decl.inputs = vec![input];
+        decl.inputs_copy = vec![true];
+        target
+    }
+
+    fn void_then_usize_layouts() -> Vec<Arc<BhSizeSpec>> {
+        vec![size_spec(
+            0x7001,
+            8,
+            vec![field_spec(
+                "Tuple<(),usize>.__pos_1",
+                0,
+                8,
+                ArrayFlag::Unsigned,
+                false,
+            )],
+        )]
+    }
+
+    fn usize_void_u8_layouts() -> Vec<Arc<BhSizeSpec>> {
+        vec![size_spec(
+            0x7002,
+            16,
+            vec![
+                field_spec(
+                    "Tuple<usize,(),u8>.__pos_0",
+                    0,
+                    8,
+                    ArrayFlag::Unsigned,
+                    false,
+                ),
+                field_spec(
+                    "Tuple<usize,(),u8>.__pos_2",
+                    8,
+                    1,
+                    ArrayFlag::Unsigned,
+                    false,
+                ),
+            ],
+        )]
+    }
+
+    const VOID_THEN_USIZE_LETS: &str = "            let __word = core::mem::size_of::<usize>();
+            let __sz0 = 0usize;
+            let __off0 = 0usize;
+            let __sz1 = core::mem::size_of::<usize>();
+            let __off1 = {
+                let __al = if __sz1 < __word { __sz1 } else { __word };
+                let __o = __off0 + __sz0;
+                (__o + __al - 1) & !(__al - 1)
+            };
+";
+
+    const USIZE_VOID_U8_LETS: &str = "            let __word = core::mem::size_of::<usize>();
+            let __sz0 = core::mem::size_of::<usize>();
+            let __off0 = 0usize;
+            let __sz1 = 0usize;
+            let __off1 = __off0 + __sz0;
+            let __sz2 = core::mem::size_of::<u8>();
+            let __off2 = {
+                let __al = if __sz2 < __word { __sz2 } else { __word };
+                let __o = __off1 + __sz1;
+                (__o + __al - 1) & !(__al - 1)
+            };
+";
+
+    #[test]
+    fn rtyped_tuple_void_element_result_has_no_bytes_and_no_store() {
+        for (ty, layouts, lets, stores) in [
+            (
+                tuple_of(vec![TyShape::Unit, usize_ty()]),
+                void_then_usize_layouts(),
+                VOID_THEN_USIZE_LETS,
+                "            unsafe { pyre_object::rtyped_store_bits(__obj as *mut u8, __off1, core::ptr::addr_of!(value.1) as *const u8, __sz1, __sz1); }
+",
+            ),
+            (
+                tuple_of(vec![usize_ty(), TyShape::Unit, u8_ty()]),
+                usize_void_u8_layouts(),
+                USIZE_VOID_U8_LETS,
+                "            unsafe { pyre_object::rtyped_store_bits(__obj as *mut u8, __off0, core::ptr::addr_of!(value.0) as *const u8, __sz0, __sz0); }
+            unsafe { pyre_object::rtyped_store_bits(__obj as *mut u8, __off2, core::ptr::addr_of!(value.2) as *const u8, __sz2, __sz2); }
+",
+            ),
+        ] {
+            let target = record_target("pyre_interpreter::call::void_tuple", ty);
+            let plan = plan_adapter(&target).expect("plan");
+            assert_eq!(attach_rtyped_layouts(&plan.result, &layouts), Ok(()));
+            let src = emit_plan(&target, "super::void_tuple", "pyre_interpreter", &layouts);
+            let body = format!("{lets}{stores}            __obj as usize as i64\n");
+            assert!(src.contains(&body), "{src}");
+        }
+    }
+
+    #[test]
+    fn rtyped_tuple_void_element_arg_has_no_bytes_and_no_load() {
+        for (ty, layouts, lets, loads) in [
+            (
+                tuple_of(vec![TyShape::Unit, usize_ty()]),
+                void_then_usize_layouts(),
+                VOID_THEN_USIZE_LETS,
+                "            unsafe { pyre_object::rtyped_load_bits(__shell, __off1, core::ptr::addr_of_mut!((*__p).1) as *mut u8, __sz1, __sz1); }
+",
+            ),
+            (
+                tuple_of(vec![usize_ty(), TyShape::Unit, u8_ty()]),
+                usize_void_u8_layouts(),
+                USIZE_VOID_U8_LETS,
+                "            unsafe { pyre_object::rtyped_load_bits(__shell, __off0, core::ptr::addr_of_mut!((*__p).0) as *mut u8, __sz0, __sz0); }
+            unsafe { pyre_object::rtyped_load_bits(__shell, __off2, core::ptr::addr_of_mut!((*__p).2) as *mut u8, __sz2, __sz2); }
+",
+            ),
+        ] {
+            let target = copy_arg_target(ty);
+            let plan = plan_adapter(&target).expect("plan");
+            assert_eq!(attach_rtyped_arg_layouts(&plan.args, &layouts), Ok(()));
+            assert_eq!(spell_rtyped_arg_paths(&plan.args, "pyre_object"), Ok(()));
+            let src = emit_plan(&target, "super::void_tuple_arg", "pyre_object", &layouts);
+            let body = format!("{lets}{loads}        }}) }}");
+            assert!(src.contains(&body), "{src}");
+        }
+    }
+
+    fn skip_summary(target: SymbolicFnaddrTarget, layouts: &[Arc<BhSizeSpec>]) -> String {
+        static SEQUENCE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let directory = std::env::temp_dir().join(format!(
+            "fnaddr-tuple-width-{}-{}",
+            std::process::id(),
+            SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        write_generated_fnaddr_adapters(directory.to_str().unwrap(), &[target], layouts);
+        let summary =
+            std::fs::read_to_string(directory.join("generated_fnaddr_adapters.summary.txt"))
+                .unwrap();
+        std::fs::remove_dir_all(&directory).unwrap();
+        summary
+    }
+
+    /// `(elem, usize)` whose first field is a one-word pointer row.
+    fn ptr_row_then_usize_layouts(elem: &str) -> Vec<Arc<BhSizeSpec>> {
+        vec![size_spec(
+            0x7003,
+            16,
+            vec![
+                field_spec(
+                    &format!("Tuple<{elem},usize>.__pos_0"),
+                    0,
+                    8,
+                    ArrayFlag::Pointer,
+                    false,
+                ),
+                field_spec(
+                    &format!("Tuple<{elem},usize>.__pos_1"),
+                    8,
+                    8,
+                    ArrayFlag::Unsigned,
+                    false,
+                ),
+            ],
+        )]
+    }
+
+    #[test]
+    fn rtyped_tuple_unknown_width_element_is_skipped() {
+        // An argument-less ADT converts as Void but is not `()`;
+        // `Option<*mut T>` is tagged.
+        for (elem, spelling) in [
+            (adt_ty("pyre_interpreter::call::Mode"), "Mode"),
+            (option_of(raw_ptr()), "Option<*mut PyObject>"),
+        ] {
+            let layouts = ptr_row_then_usize_layouts(spelling);
+            let ty = tuple_of(vec![elem, usize_ty()]);
+            let result = record_target("pyre_interpreter::call::unknown_width", ty.clone());
+            let summary = skip_summary(result, &layouts);
+            assert!(
+                summary
+                    .contains("pyre_interpreter::call::unknown_width ret-shape rtyped-tuple-width"),
+                "{spelling}: {summary}"
+            );
+        }
+        let layouts = ptr_row_then_usize_layouts("Mode");
+        let ty = tuple_of(vec![adt_ty("pyre_interpreter::call::Mode"), usize_ty()]);
+        let summary = skip_summary(copy_arg_target(ty), &layouts);
+        assert!(
+            summary.contains("setitem_lookup_done arg-shape arg-rtyped-tuple-width"),
+            "{summary}"
+        );
+    }
+
+    #[test]
+    fn rtyped_tuple_converted_element_arg_is_skipped() {
+        // The field is a GCREF to an Option shell; the native element is an
+        // inline `Option<bool>`.
+        let mut layouts = ptr_row_then_usize_layouts("Option<bool>");
+        layouts.push(size_spec(
+            0x7004,
+            8,
+            vec![field_spec(
+                "option::Option<bool>.__discriminant",
+                0,
+                8,
+                ArrayFlag::Signed,
+                true,
+            )],
+        ));
+        layouts.push(size_spec(
+            0x7005,
+            16,
+            vec![
+                field_spec(
+                    "option::Option<bool>::Some.__discriminant",
+                    0,
+                    8,
+                    ArrayFlag::Signed,
+                    true,
+                ),
+                field_spec(
+                    "option::Option<bool>::Some.__pos_0",
+                    8,
+                    1,
+                    ArrayFlag::Unsigned,
+                    false,
+                ),
+            ],
+        ));
+        let ty = tuple_of(vec![option_of(TyShape::Bool), usize_ty()]);
+        let result = record_target("pyre_interpreter::call::option_pair", ty.clone());
+        let plan = plan_adapter(&result).expect("plan");
+        assert_eq!(attach_rtyped_layouts(&plan.result, &layouts), Ok(()));
+        let summary = skip_summary(copy_arg_target(ty), &layouts);
+        assert!(
+            summary.contains("setitem_lookup_done arg-shape arg-rtyped-tuple-width"),
+            "{summary}"
+        );
+    }
+
+    #[test]
+    fn shell_field_width_is_closed() {
+        let word = Some(SHELL_WORD);
+        let shell = |shape| ResultConversion::RtypedInstance {
+            intern_owner: String::new(),
+            shape,
+        };
+        let option = || {
+            shell(RtypedShape::Option {
+                some: Box::new(ResultConversion::Word),
+            })
+        };
+        let str_conv = || ResultConversion::StringToStr {
+            wtf8: true,
+            owned: true,
+        };
+        for (spelling, conv, expected) in [
+            ("()", ResultConversion::Void, Some(ShellFieldWidth::Zero)),
+            ("Mode", ResultConversion::Void, None),
+            (
+                "bool",
+                ResultConversion::Word,
+                Some(ShellFieldWidth::SizeOf("u8")),
+            ),
+            (
+                "i64",
+                ResultConversion::Word,
+                Some(ShellFieldWidth::SizeOf("i64")),
+            ),
+            ("usize", ResultConversion::Word, word),
+            ("Mode", ResultConversion::Word, None),
+            ("*mut PyObject", ResultConversion::GcRef, word),
+            ("&[u8]", ResultConversion::GcRef, None),
+            (
+                "Option<NonNull<PyObject>>",
+                ResultConversion::OptionNiche,
+                word,
+            ),
+            ("Option<*mut PyObject>", ResultConversion::OptionNiche, None),
+            ("Wtf8Buf", str_conv(), word),
+            (
+                "Option<Wtf8Buf>",
+                ResultConversion::OptionScalar {
+                    none_word: 0,
+                    some: Box::new(str_conv()),
+                },
+                word,
+            ),
+            ("Option<bool>", option(), word),
+            ("Option<usize>", option(), None),
+            ("Option<i64>", option(), None),
+            // Two words on wasm32, one GCREF on a 64-bit host.
+            ("Option<u32>", option(), None),
+            ("PlainRecord", shell(RtypedShape::Record), None),
+        ] {
+            assert_eq!(shell_field_width(spelling, &conv), expected, "{spelling}");
+        }
+    }
+
+    fn word_int(signed: bool, pointer_sized: bool) -> TyShape {
+        TyShape::Int {
+            signed,
+            bits: 64,
+            pointer_sized,
+        }
+    }
+
+    /// `Option<(PyObjectRef, T, PyObjectRef)>` rows, spelled with `int`.
+    fn option_ptr_int_ptr_layouts(int: &str) -> Vec<Arc<BhSizeSpec>> {
+        let option = format!("option::Option<(*mut PyObject,{int},*mut PyObject)>");
+        let tuple = format!("Tuple<*mut PyObject,{int},*mut PyObject>");
+        let disc = |owner: &str| {
+            field_spec(
+                &format!("{owner}.__discriminant"),
+                0,
+                8,
+                ArrayFlag::Signed,
+                true,
+            )
+        };
+        let ptr = |name: String, offset| field_spec(&name, offset, 8, ArrayFlag::Pointer, false);
+        let (flag, signed) = if int.starts_with('i') {
+            (ArrayFlag::Signed, true)
+        } else {
+            (ArrayFlag::Unsigned, false)
+        };
+        vec![
+            size_spec(0x7101, 8, vec![disc(&option)]),
+            size_spec(
+                0x7102,
+                16,
+                vec![
+                    disc(&format!("{option}::Some")),
+                    ptr(format!("{option}::Some.__pos_0"), 8),
+                ],
+            ),
+            size_spec(
+                0x7103,
+                24,
+                vec![
+                    ptr(format!("{tuple}.__pos_0"), 0),
+                    field_spec(&format!("{tuple}.__pos_1"), 8, 8, flag, signed),
+                    ptr(format!("{tuple}.__pos_2"), 16),
+                ],
+            ),
+        ]
+    }
+
+    const WORD_INTS: [(&str, bool, bool); 4] = [
+        ("usize", false, true),
+        ("u64", false, false),
+        ("isize", true, true),
+        ("i64", true, false),
+    ];
+
+    #[test]
+    fn rtyped_tuple_int_field_width_follows_the_declared_type() {
+        for (int, signed, pointer_sized) in WORD_INTS {
+            let target = record_target(
+                "pyre_interpreter::baseobjspace::load_method_fast_path",
+                option_of(tuple_of(vec![
+                    raw_ptr(),
+                    word_int(signed, pointer_sized),
+                    raw_ptr(),
+                ])),
+            );
+            let layouts = option_ptr_int_ptr_layouts(int);
+            let plan = plan_adapter(&target).expect("plan");
+            assert_eq!(
+                attach_rtyped_layouts(&plan.result, &layouts),
+                Ok(()),
+                "{int}"
+            );
+            let src = emit_plan(
+                &target,
+                "super::load_method_fast_path",
+                "pyre_interpreter",
+                &layouts,
+            );
+            let width = if pointer_sized { "usize" } else { "i64" };
+            assert!(
+                src.contains(&format!("let __sz1 = core::mem::size_of::<{width}>();")),
+                "{int}: {src}"
+            );
+            for ptr in ["__sz0", "__sz2"] {
+                assert!(
+                    src.contains(&format!("let {ptr} = core::mem::size_of::<usize>();")),
+                    "{int}: {src}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rtyped_tuple_layout_is_not_borrowed_from_another_integer_spelling() {
+        for (int, signed, pointer_sized) in WORD_INTS {
+            let target = record_target(
+                "pyre_interpreter::baseobjspace::load_method_fast_path",
+                option_of(tuple_of(vec![
+                    raw_ptr(),
+                    word_int(signed, pointer_sized),
+                    raw_ptr(),
+                ])),
+            );
+            let plan = plan_adapter(&target).expect("plan");
+            for (other, ..) in WORD_INTS {
+                let expected = if other == int {
+                    Ok(())
+                } else {
+                    Err("rtyped-layout-missing")
+                };
+                assert_eq!(
+                    attach_rtyped_layouts(&plan.result, &option_ptr_int_ptr_layouts(other)),
+                    expected,
+                    "{int} against {other}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rtyped_tuple_without_its_exact_layout_is_skipped() {
+        for (int, signed, pointer_sized) in WORD_INTS {
+            let tuple = tuple_of(vec![raw_ptr(), word_int(signed, pointer_sized), raw_ptr()]);
+            let path = "pyre_interpreter::call::tuple_layout";
+            for (other, ..) in WORD_INTS {
+                if other == int {
+                    continue;
+                }
+                let other_rows = option_ptr_int_ptr_layouts(other);
+                // The Option shells are found, the tuple they hold is not.
+                let mut option_rows = option_ptr_int_ptr_layouts(int);
+                option_rows[2] = other_rows[2].clone();
+                for (target, layouts, reason) in [
+                    (
+                        record_target(path, tuple.clone()),
+                        &other_rows,
+                        "tuple_layout ret-shape rtyped-layout-missing",
+                    ),
+                    (
+                        record_target(path, option_of(tuple.clone())),
+                        &option_rows,
+                        "tuple_layout ret-shape rtyped-layout-missing",
+                    ),
+                    (
+                        copy_arg_target(tuple.clone()),
+                        &other_rows,
+                        "setitem_lookup_done arg-shape arg-rtyped-layout-missing",
+                    ),
+                ] {
+                    let summary = skip_summary(target, layouts);
+                    assert!(summary.contains(reason), "{int} against {other}: {summary}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rtyped_tuple_with_usize_and_u64_finds_its_layout() {
+        let target = record_target(
+            "pyre_interpreter::pyopcode::decode_instruction_forward_dispatch",
+            tuple_of(vec![word_int(false, true), word_int(false, false)]),
+        );
+        let layouts = vec![size_spec(
+            0x7104,
+            16,
+            vec![
+                field_spec("Tuple<usize,u64>.__pos_0", 0, 8, ArrayFlag::Unsigned, false),
+                field_spec("Tuple<usize,u64>.__pos_1", 8, 8, ArrayFlag::Unsigned, false),
+            ],
+        )];
+        let plan = plan_adapter(&target).expect("plan");
+        assert_eq!(attach_rtyped_layouts(&plan.result, &layouts), Ok(()));
+        let src = emit_plan(
+            &target,
+            "super::decode_instruction_forward_dispatch",
+            "pyre_interpreter",
+            &layouts,
+        );
+        assert!(
+            src.contains("let __sz0 = core::mem::size_of::<usize>();"),
+            "{src}"
+        );
+        assert!(
+            src.contains("let __sz1 = core::mem::size_of::<i64>();"),
+            "{src}"
+        );
+    }
+
+    #[test]
+    fn slice_param_element_is_the_declared_integer() {
+        for (int, signed, pointer_sized) in WORD_INTS {
+            let target = public_target(
+                "pyre_interpreter::takes_ints",
+                "w>v",
+                vec![shared_slice(word_int(signed, pointer_sized))],
+                TyShape::Unit,
+            );
+            let src = emit_plan(
+                &target,
+                "::pyre_interpreter::takes_ints",
+                "pyre_interpreter",
+                &[],
+            );
+            assert!(
+                src.contains(&format!("object_gcarray_slice::<{int}>(a0)")),
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn rtyped_tuple_scalar_only_adapter_body_is_fixed() {
+        let i64_ty = || word_int(true, false);
+        let target = record_target(
+            "pyre_interpreter::type_methods::prefix_byte_window",
+            tuple_of(vec![i64_ty(), i64_ty()]),
+        );
+        let layouts = vec![size_spec(
+            0x70a462803f53984c,
+            16,
+            vec![
+                field_spec("Tuple<i64,i64>.__pos_0", 0, 8, ArrayFlag::Signed, true),
+                field_spec("Tuple<i64,i64>.__pos_1", 8, 8, ArrayFlag::Signed, true),
+            ],
+        )];
+        let plan = plan_adapter(&target).expect("plan");
+        assert_eq!(attach_rtyped_layouts(&plan.result, &layouts), Ok(()));
+        let src = emit_plan(
+            &target,
+            "super::prefix_byte_window",
+            "pyre_interpreter",
+            &layouts,
+        );
+        let body = "    {
+            let __obj = pyre_object::rtyped_alloc(0x70a462803f53984c);
+            let __word = core::mem::size_of::<usize>();
+            let __sz0 = core::mem::size_of::<i64>();
+            let __off0 = 0usize;
+            let __sz1 = core::mem::size_of::<i64>();
+            let __off1 = {
+                let __al = if __sz1 < __word { __sz1 } else { __word };
+                let __o = __off0 + __sz0;
+                (__o + __al - 1) & !(__al - 1)
+            };
+            unsafe { pyre_object::rtyped_store_bits(__obj as *mut u8, __off0, core::ptr::addr_of!(value.0) as *const u8, __sz0, __sz0); }
+            unsafe { pyre_object::rtyped_store_bits(__obj as *mut u8, __off1, core::ptr::addr_of!(value.1) as *const u8, __sz1, __sz1); }
+            __obj as usize as i64
+        }
+";
+        assert!(src.contains(body), "{src}");
     }
 
     #[test]
@@ -6270,6 +6932,7 @@ mod tests {
             TyShape::Int {
                 signed: false,
                 bits: 64,
+                pointer_sized: true,
             },
         );
         let exclusive = public_target(
@@ -6341,6 +7004,7 @@ mod tests {
             TyShape::Int {
                 signed: false,
                 bits: 64,
+                pointer_sized: true,
             },
         );
         target.lowered = Some(LoweredSignature {
@@ -6390,6 +7054,7 @@ mod tests {
             TyShape::Int {
                 signed: false,
                 bits: 64,
+                pointer_sized: false,
             },
         );
         target.lowered = Some(LoweredSignature {
@@ -6572,6 +7237,7 @@ pub mod cpyext;
             TyShape::Int {
                 signed: true,
                 bits: 64,
+                pointer_sized: false,
             },
         );
         let rtyped_plan = plan_adapter(&rtyped).expect("rtyped plan");
@@ -6644,10 +7310,12 @@ pub mod cpyext;
             vec![TyShape::Int {
                 signed: false,
                 bits: 64,
+                pointer_sized: false,
             }],
             TyShape::Int {
                 signed: false,
                 bits: 64,
+                pointer_sized: false,
             },
         );
         target.identity.owner_source_file = Some("pyre\\pyre-object\\src\\lltype.rs".to_string());

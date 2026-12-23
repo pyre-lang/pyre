@@ -274,9 +274,13 @@ pub enum TyShape {
     /// Builtin `str` (`rstr.py` `STR`).
     Str,
     /// `signed`, width in bits (`isize`/`usize` report the target pointer width).
+    /// `pointer_sized` marks `isize`/`usize`: `bits` alone cannot tell them
+    /// from the fixed-width type of the artefact's target, and an adapter
+    /// compiled for another pointer width needs the declared type.
     Int {
         signed: bool,
         bits: u32,
+        pointer_sized: bool,
     },
     Float {
         bits: u32,

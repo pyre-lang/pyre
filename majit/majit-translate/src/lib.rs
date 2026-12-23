@@ -1216,7 +1216,8 @@ mod target_fnaddr_manifest_tests {
             rows[0].1.output,
             pipeline::TyShape::Int {
                 signed: true,
-                bits: 64
+                bits: 64,
+                pointer_sized: false
             }
         ));
     }
@@ -2059,7 +2060,8 @@ mod target_fnaddr_manifest_tests {
             kept.1.output,
             pipeline::TyShape::Int {
                 signed: false,
-                bits: 32
+                bits: 32,
+                pointer_sized: false
             }
         );
     }
@@ -2680,14 +2682,19 @@ fn int_shape(kind: &str, signed_hint: bool, ptr_bits: u32) -> pipeline::TyShape 
     } else {
         (signed_hint, lower.as_str())
     };
-    let bits = if width == "size" {
+    let pointer_sized = width == "size";
+    let bits = if pointer_sized {
         ptr_bits
     } else if let Ok(n) = width.parse::<u32>() {
         n
     } else {
         return pipeline::TyShape::Other;
     };
-    pipeline::TyShape::Int { signed, bits }
+    pipeline::TyShape::Int {
+        signed,
+        bits,
+        pointer_sized,
+    }
 }
 
 #[cfg(feature = "mir-frontend")]
@@ -3541,23 +3548,80 @@ mod ty_shape_tests {
             shape_of(int_ty(true, "I64")),
             TyShape::Int {
                 signed: true,
-                bits: 64
+                bits: 64,
+                pointer_sized: false
             }
         ));
         assert!(matches!(
             shape_of(int_ty(true, "I128")),
             TyShape::Int {
                 signed: true,
-                bits: 128
+                bits: 128,
+                pointer_sized: false
             }
         ));
         assert!(matches!(
             shape_of(int_ty(false, "U128")),
             TyShape::Int {
                 signed: false,
-                bits: 128
+                bits: 128,
+                pointer_sized: false
             }
         ));
+    }
+
+    fn llbc_with_pointer_size(bytes: u8) -> majit_charon_reader::Llbc {
+        llbc_from_json(json!({
+            "charon_version": "t",
+            "has_errors": false,
+            "translated": {
+                "crate_name": "c",
+                "fun_decls": [],
+                "target_information": [{
+                    "key": "fixture-target",
+                    "value": {
+                        "target_pointer_size": bytes,
+                        "is_little_endian": true
+                    }
+                }]
+            }
+        }))
+    }
+
+    /// The width of `usize` on the artefact's target does not make it the
+    /// fixed-width type of that width.
+    #[test]
+    fn ty_shape_keeps_pointer_sized_ints_apart_from_fixed_width_ones() {
+        for (pointer_bytes, fixed) in [(8u8, ["U64", "I64"]), (4, ["U32", "I32"])] {
+            let llbc = llbc_with_pointer_size(pointer_bytes);
+            let shapes: Vec<TyShape> = [
+                (false, "Usize"),
+                (false, fixed[0]),
+                (true, "Isize"),
+                (true, fixed[1]),
+            ]
+            .into_iter()
+            .map(|(signed, kind)| {
+                let shape = ty_shape_from_json(Some(&int_ty(signed, kind)), &llbc, 0);
+                assert_eq!(
+                    crate::codewriter::fnaddr_publication::intern_owner_of(&TyShape::Tuple {
+                        elems: vec![shape.clone()],
+                    }),
+                    Some(format!("Tuple<{}>", kind.to_ascii_lowercase()))
+                );
+                assert!(
+                    matches!(shape, TyShape::Int { bits, .. } if bits == u32::from(pointer_bytes) * 8),
+                    "{shape:?}"
+                );
+                shape
+            })
+            .collect();
+            for (i, a) in shapes.iter().enumerate() {
+                for b in &shapes[i + 1..] {
+                    assert_ne!(a, b);
+                }
+            }
+        }
     }
 
     #[test]
@@ -3576,7 +3640,8 @@ mod ty_shape_tests {
                 *pointee,
                 TyShape::Int {
                     signed: false,
-                    bits: 8
+                    bits: 8,
+                    pointer_sized: false
                 }
             )),
             other => panic!("expected Ref, got {other:?}"),
@@ -3638,7 +3703,8 @@ mod ty_shape_tests {
                         elem.as_ref(),
                         TyShape::Int {
                             signed: false,
-                            bits: 64
+                            bits: 64,
+                            pointer_sized: false
                         }
                     )
             )
@@ -4298,7 +4364,8 @@ mod ty_shape_tests {
                                args.as_slice(),
                                [TyShape::Int {
                                    signed: false,
-                                   bits: 8
+                                   bits: 8,
+                                   pointer_sized: false
                                }]
                            )
                ));
@@ -4316,7 +4383,8 @@ mod ty_shape_tests {
                                            inner_args.as_slice(),
                                            [TyShape::Int {
                                                signed: false,
-                                               bits: 8
+                                               bits: 8,
+                                               pointer_sized: false
                                            }]
                                        )
                            )
@@ -4336,7 +4404,8 @@ mod ty_shape_tests {
                                        elem.as_ref(),
                                        TyShape::Int {
                                            signed: false,
-                                           bits: 8
+                                           bits: 8,
+                                           pointer_sized: false
                                        }
                                    )
                            )

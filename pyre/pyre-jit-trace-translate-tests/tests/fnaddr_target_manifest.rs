@@ -109,6 +109,7 @@ fn pyerror_pin_adapter_opens_no_root_bracket() {
             output: TyShape::Int {
                 signed: false,
                 bits: 64,
+                pointer_sized: true,
             },
             impl_self_ty: None,
             impl_trait: None,
@@ -350,6 +351,7 @@ fn byte_slice_param_is_skipped() {
         vec![shared_slice(TyShape::Int {
             signed: false,
             bits: 8,
+            pointer_sized: false,
         })],
         TyShape::Bool,
     );
@@ -377,6 +379,7 @@ fn borrowed_scalar_adt_reconstructs_from_the_payload_word() {
         TyShape::Int {
             signed: false,
             bits: 64,
+            pointer_sized: true,
         },
     );
     let exclusive = public_target(
