@@ -3539,11 +3539,11 @@ unsafe fn complex_add(a: PyObjectRef, b: PyObjectRef) -> PyResult {
     // untouched.  Besides matching C11 Annex G mixed-mode arithmetic, this
     // preserves the sign of an imaginary zero.
     if a_complex && b_complex {
-        Ok(w_complex_new(ar + br, ai + bi))
+        crate::runtime_ops::fresh_alloc_or_memory_error!(w_complex_new(ar + br, ai + bi))
     } else if a_complex {
-        Ok(w_complex_new(ar + br, ai))
+        crate::runtime_ops::fresh_alloc_or_memory_error!(w_complex_new(ar + br, ai))
     } else {
-        Ok(w_complex_new(ar + br, bi))
+        crate::runtime_ops::fresh_alloc_or_memory_error!(w_complex_new(ar + br, bi))
     }
 }
 
@@ -3553,31 +3553,36 @@ unsafe fn complex_sub(a: PyObjectRef, b: PyObjectRef) -> PyResult {
     // only the real lane is combined; real-complex negates the complex
     // imaginary lane directly instead of subtracting it from +0.0.
     if a_complex && b_complex {
-        Ok(w_complex_new(ar - br, ai - bi))
+        crate::runtime_ops::fresh_alloc_or_memory_error!(w_complex_new(ar - br, ai - bi))
     } else if a_complex {
-        Ok(w_complex_new(ar - br, ai))
+        crate::runtime_ops::fresh_alloc_or_memory_error!(w_complex_new(ar - br, ai))
     } else {
-        Ok(w_complex_new(ar - br, -bi))
+        crate::runtime_ops::fresh_alloc_or_memory_error!(w_complex_new(ar - br, -bi))
     }
 }
 
 unsafe fn complex_mul(a: PyObjectRef, b: PyObjectRef) -> PyResult {
     let ((ar, ai, a_complex), (br, bi, b_complex)) = complex_operands(a, b)?;
     if a_complex && b_complex {
-        Ok(complex_prod(ar, ai, br, bi))
+        let (real, imag) = complex_prod_components(ar, ai, br, bi);
+        crate::runtime_ops::fresh_alloc_or_memory_error!(w_complex_new(real, imag))
     } else if a_complex {
         // `_Py_cr_prod`: multiply each existing complex lane by the real
         // operand, without manufacturing a zero imaginary lane.
-        Ok(w_complex_new(ar * br, ai * br))
+        crate::runtime_ops::fresh_alloc_or_memory_error!(w_complex_new(ar * br, ai * br))
     } else {
         // `_Py_rc_prod(a, b)` delegates to `_Py_cr_prod(b, a)`.
-        Ok(w_complex_new(br * ar, bi * ar))
+        crate::runtime_ops::fresh_alloc_or_memory_error!(w_complex_new(br * ar, bi * ar))
     }
 }
 
 /// CPython 3.14 `complexobject.c _Py_c_prod`, including the C11 Annex G.5.1
 /// recovery for infinities that first produce `nan+nanj`.
-unsafe fn complex_prod(mut a: f64, mut b: f64, mut c: f64, mut d: f64) -> PyObjectRef {
+///
+/// Returns unboxed `(real, imag)` components (`complexobject.py`
+/// `W_ComplexObject.mul_components`) so callers such as `complex_powi` do not
+/// allocate intermediate `W_ComplexObject` values.
+unsafe fn complex_prod_components(mut a: f64, mut b: f64, mut c: f64, mut d: f64) -> (f64, f64) {
     let ac = a * c;
     let bd = b * d;
     let ad = a * d;
@@ -3629,12 +3634,15 @@ unsafe fn complex_prod(mut a: f64, mut b: f64, mut c: f64, mut d: f64) -> PyObje
             imag = f64::INFINITY * (a * d + b * c);
         }
     }
-    w_complex_new(real, imag)
+    (real, imag)
 }
 
 /// CPython 3.14 `complexobject.c _Py_c_quot`: Smith's stable division plus
 /// the C11 Annex G.5.2 recovery for infinite numerators and denominators.
-unsafe fn complex_quot(ar: f64, ai: f64, br: f64, bi: f64) -> PyObjectRef {
+///
+/// Returns unboxed `(real, imag)` components (`complexobject.py` `div` /
+/// `rcomplex.c_div`).
+unsafe fn complex_quot_components(ar: f64, ai: f64, br: f64, bi: f64) -> (f64, f64) {
     let abs_br = br.abs();
     let abs_bi = bi.abs();
     let mut real: f64;
@@ -3643,7 +3651,7 @@ unsafe fn complex_quot(ar: f64, ai: f64, br: f64, bi: f64) -> PyObjectRef {
         if abs_br == 0.0 {
             // `_Py_c_quot` writes 0+0j and signals EDOM through errno.  The
             // caller performs that side-channel check before using the pair.
-            return w_complex_new(0.0, 0.0);
+            return (0.0, 0.0);
         }
         let ratio = bi / br;
         let denom = br + bi * ratio;
@@ -3672,19 +3680,19 @@ unsafe fn complex_quot(ar: f64, ai: f64, br: f64, bi: f64) -> PyObjectRef {
             imag = 0.0 * (ai * x - ar * y);
         }
     }
-    w_complex_new(real, imag)
+    (real, imag)
 }
 
 /// CPython 3.14 `_Py_rc_quot`: real divided by complex, with its distinct
 /// signed-zero recovery when the denominator contains an infinity.
-unsafe fn real_complex_quot(a: f64, br: f64, bi: f64) -> PyObjectRef {
+unsafe fn real_complex_quot_components(a: f64, br: f64, bi: f64) -> (f64, f64) {
     let abs_br = br.abs();
     let abs_bi = bi.abs();
     let mut real: f64;
     let mut imag: f64;
     if abs_br >= abs_bi {
         if abs_br == 0.0 {
-            return w_complex_new(0.0, 0.0);
+            return (0.0, 0.0);
         }
         let ratio = bi / br;
         let denom = br + bi * ratio;
@@ -3709,7 +3717,7 @@ unsafe fn real_complex_quot(a: f64, br: f64, bi: f64) -> PyObjectRef {
         real = 0.0 * (a * x);
         imag = 0.0 * (-a * y);
     }
-    w_complex_new(real, imag)
+    (real, imag)
 }
 
 unsafe fn complex_truediv(a: PyObjectRef, b: PyObjectRef) -> PyResult {
@@ -3718,43 +3726,46 @@ unsafe fn complex_truediv(a: PyObjectRef, b: PyObjectRef) -> PyResult {
         return Err(PyError::zero_division(ZERO_DIVISION_MSG));
     }
     if a_complex && b_complex {
-        Ok(complex_quot(ar, ai, br, bi))
+        let (real, imag) = complex_quot_components(ar, ai, br, bi);
+        crate::runtime_ops::fresh_alloc_or_memory_error!(w_complex_new(real, imag))
     } else if a_complex {
         // `_Py_cr_quot`.
-        Ok(w_complex_new(ar / br, ai / br))
+        crate::runtime_ops::fresh_alloc_or_memory_error!(w_complex_new(ar / br, ai / br))
     } else {
-        Ok(real_complex_quot(ar, br, bi))
+        let (real, imag) = real_complex_quot_components(ar, br, bi);
+        crate::runtime_ops::fresh_alloc_or_memory_error!(w_complex_new(real, imag))
     }
 }
 
 unsafe fn complex_powi(mut base_real: f64, mut base_imag: f64, exponent: i64) -> PyResult {
     let mut result_real = 1.0;
     let mut result_imag = 0.0;
-    // `complexobject.py` `pow_small_int`: `pow_positive_int(..., -n)` for a
-    // negative exponent; the caller bounds it to [-100, 100].
+    // `complexobject.py` `pow_small_int` / `pow_positive_int`: keep the
+    // exponentiation loop unboxed in `(f64, f64)` components.
     let mut n = if exponent < 0 { -exponent } else { exponent };
     while n != 0 {
         if n & 1 != 0 {
             // CPython 3.14 c_powu calls _Py_c_prod for every multiply, so
             // the Annex G infinity recovery is shared with ordinary `*`.
-            let product = complex_prod(result_real, result_imag, base_real, base_imag);
-            result_real = w_complex_get_real(product);
-            result_imag = w_complex_get_imag(product);
+            (result_real, result_imag) =
+                complex_prod_components(result_real, result_imag, base_real, base_imag);
         }
         n >>= 1;
         if n != 0 {
-            let square = complex_prod(base_real, base_imag, base_real, base_imag);
-            base_real = w_complex_get_real(square);
-            base_imag = w_complex_get_imag(square);
+            (base_real, base_imag) =
+                complex_prod_components(base_real, base_imag, base_real, base_imag);
         }
     }
     let result = if exponent < 0 {
-        complex_truediv(
-            w_complex_new(1.0, 0.0),
-            w_complex_new(result_real, result_imag),
-        )?
+        // `complexobject.py` `pow_small_int`: `w_one.div(pow_positive_int(..., -n))`.
+        let w_one = crate::runtime_ops::fresh_alloc_or_memory_error!(w_complex_new(1.0, 0.0))?;
+        let w_pos = crate::runtime_ops::fresh_alloc_or_memory_error!(w_complex_new(
+            result_real,
+            result_imag
+        ))?;
+        complex_truediv(w_one, w_pos)?
     } else {
-        w_complex_new(result_real, result_imag)
+        crate::runtime_ops::fresh_alloc_or_memory_error!(w_complex_new(result_real, result_imag))?
     };
     // complexobject.c complex_pow: `_Py_ADJUST_ERANGE2` forces ERANGE when
     // either component is infinite; the numeric slot reports that as
@@ -3795,13 +3806,13 @@ unsafe fn complex_pow(a: PyObjectRef, b: PyObjectRef) -> PyResult {
     if real.is_infinite() || imag.is_infinite() {
         Err(PyError::overflow_error("complex exponentiation"))
     } else {
-        Ok(w_complex_new(real, imag))
+        crate::runtime_ops::fresh_alloc_or_memory_error!(w_complex_new(real, imag))
     }
 }
 
 unsafe fn complex_neg(a: PyObjectRef) -> PyResult {
     let (ar, ai) = complex_val(a).unwrap();
-    Ok(w_complex_new(-ar, -ai))
+    crate::runtime_ops::fresh_alloc_or_memory_error!(w_complex_new(-ar, -ai))
 }
 
 /// `abs(complex)` → the float magnitude `hypot(real, imag)`.
@@ -6705,9 +6716,12 @@ pub(crate) fn float_pow_impl(x: f64, y: f64) -> PyResult {
                 floatval: z,
             }) as PyObjectRef
         ),
-        // Negative numbers raised to fractional powers become complex.
+        // Negative numbers raised to fractional powers become complex
+        // (`floatobject.py` `W_FloatObject.descr_pow`).
         Err(FloatPowError::Domain) => unsafe {
-            complex_pow(w_complex_new(x, 0.0), w_complex_new(y, 0.0))
+            let wx = crate::runtime_ops::fresh_alloc_or_memory_error!(w_complex_new(x, 0.0))?;
+            let wy = crate::runtime_ops::fresh_alloc_or_memory_error!(w_complex_new(y, 0.0))?;
+            complex_pow(wx, wy)
         },
         Err(FloatPowError::ZeroDivision) => Err(PyError::zero_division("zero to a negative power")),
         Err(FloatPowError::Overflow) => Err(float_pow_overflow_error()),
@@ -7879,7 +7893,7 @@ pub fn pos_inner(mut a: PyObjectRef) -> PyResult {
         }
         if is_complex(a) {
             let (ar, ai) = complex_val(a).unwrap();
-            return Ok(w_complex_new(ar, ai));
+            return crate::runtime_ops::fresh_alloc_or_memory_error!(w_complex_new(ar, ai));
         }
         if let Some(result) = pyre_object::with_roots!(a => try_lookup_unaryop(a, "__pos__"))? {
             return Ok(result);
@@ -9448,6 +9462,151 @@ mod tests {
             write_bytes_ll_len(b_block, orig_b);
             assert_eq!(err.kind, PyErrorKind::MemoryError);
         }
+    }
+
+    #[test]
+    fn test_complex_powi_arithmetic_and_errors() {
+        unsafe {
+            let z = w_complex_new(1.0, 1.0);
+            let r1 = pow(z, w_int_new(1)).unwrap();
+            assert_eq!(w_complex_get_real(r1), 1.0);
+            assert_eq!(w_complex_get_imag(r1), 1.0);
+
+            let r5 = pow(z, w_int_new(5)).unwrap();
+            assert_eq!(w_complex_get_real(r5), -4.0);
+            assert_eq!(w_complex_get_imag(r5), -4.0);
+
+            let z2 = w_complex_new(2.0, -3.0);
+            let r4 = pow(z2, w_int_new(4)).unwrap();
+            assert_eq!(w_complex_get_real(r4), -119.0);
+            assert_eq!(w_complex_get_imag(r4), 120.0);
+
+            let r0 = pow(z2, w_int_new(0)).unwrap();
+            assert_eq!(w_complex_get_real(r0), 1.0);
+            assert_eq!(w_complex_get_imag(r0), 0.0);
+
+            let rn1 = pow(z, w_int_new(-1)).unwrap();
+            assert_eq!(w_complex_get_real(rn1), 0.5);
+            assert_eq!(w_complex_get_imag(rn1), -0.5);
+
+            let rn3 = pow(w_complex_new(2.0, 0.0), w_int_new(-3)).unwrap();
+            assert_eq!(w_complex_get_real(rn3), 0.125);
+            assert_eq!(w_complex_get_imag(rn3), 0.0);
+
+            let root = float_pow_impl(-2.0, 0.5).unwrap();
+            assert!(is_complex(root));
+            assert!(w_complex_get_real(root).abs() < 1e-12);
+            assert!((w_complex_get_imag(root) - 2.0_f64.sqrt()).abs() < 1e-12);
+
+            let ovf = pow(w_complex_new(1e200, 0.0), w_int_new(2)).unwrap_err();
+            assert_eq!(ovf.kind, PyErrorKind::OverflowError);
+
+            let zdiv = pow(w_complex_new(0.0, 0.0), w_int_new(-1)).unwrap_err();
+            assert_eq!(zdiv.kind, PyErrorKind::ZeroDivisionError);
+        }
+    }
+
+    #[test]
+    fn test_complex_ops_propagate_memory_error_on_alloc_failure() {
+        use std::cell::Cell;
+
+        let _hook_lock = pyre_object::gc_hook::hook_test_guard();
+        let _ctx = crate::PyExecutionContext::default();
+
+        thread_local! {
+            static REFUSE_COMPLEX: Cell<bool> = const { Cell::new(false) };
+            static FAIL_ON_CALL: Cell<u32> = const { Cell::new(0) };
+            static PENDING: Cell<bool> = const { Cell::new(false) };
+        }
+        fn raise() {
+            PENDING.with(|p| p.set(true));
+        }
+        fn occurred() -> bool {
+            PENDING.with(Cell::get)
+        }
+        fn refuse_complex(type_id: u32, payload_size: usize) -> pyre_object::gc_hook::GCREF {
+            if REFUSE_COMPLEX.with(Cell::get)
+                && type_id == pyre_object::complexobject::W_COMPLEX_GC_TYPE_ID
+            {
+                let remaining = FAIL_ON_CALL.with(Cell::get);
+                if remaining == 0 {
+                    return std::ptr::null_mut();
+                }
+                FAIL_ON_CALL.with(|c| c.set(remaining - 1));
+            }
+            let header = majit_gc::header::GcHeader::SIZE;
+            let total = header.saturating_add(payload_size.max(1));
+            let layout =
+                std::alloc::Layout::from_size_align(total, majit_gc::header::GcHeader::ALIGN)
+                    .expect("complex refuse-hook host layout");
+            unsafe {
+                let raw = std::alloc::alloc_zeroed(layout);
+                if raw.is_null() {
+                    std::alloc::handle_alloc_error(layout);
+                }
+                *(raw as *mut majit_gc::header::GcHeader) =
+                    majit_gc::header::GcHeader::new(type_id);
+                raw.add(header) as pyre_object::gc_hook::GCREF
+            }
+        }
+        struct RestoreHooks;
+        impl Drop for RestoreHooks {
+            fn drop(&mut self) {
+                REFUSE_COMPLEX.with(|f| f.set(false));
+                FAIL_ON_CALL.with(|c| c.set(0));
+                PENDING.with(|p| p.set(false));
+                pyre_object::gc_hook::clear_gc_alloc_hook();
+                majit_gc::set_active_raise_memory_error(None);
+                majit_gc::set_active_exception_occurred(None);
+            }
+        }
+
+        let z1 = w_complex_new(1.0, 1.0);
+        let z2 = w_complex_new(2.0, -3.0);
+        let int_1 = w_int_new(1);
+        let int_5 = w_int_new(5);
+        let int_neg3 = w_int_new(-3);
+
+        PENDING.with(|p| p.set(false));
+        FAIL_ON_CALL.with(|c| c.set(0));
+        REFUSE_COMPLEX.with(|f| f.set(true));
+        majit_gc::set_active_raise_memory_error(Some(raise));
+        majit_gc::set_active_exception_occurred(Some(occurred));
+        pyre_object::gc_hook::register_gc_alloc_hook(refuse_complex);
+        let _restore = RestoreHooks;
+
+        let check = |label: &str, res: PyResult| {
+            let err = match res {
+                Err(err) => err,
+                Ok(_) => panic!("{label} must propagate MemoryError"),
+            };
+            assert_eq!(err.kind, PyErrorKind::MemoryError, "{label}");
+            assert!(
+                PENDING.with(Cell::get),
+                "{label} must trigger managed alloc failure"
+            );
+            PENDING.with(|p| p.set(false));
+            assert!(!majit_gc::gc_alloc_failed_pending(), "{label}");
+        };
+
+        for skip in 0..3 {
+            FAIL_ON_CALL.with(|c| c.set(skip));
+            check(&format!("powi(-3) fail#{skip}"), pow(z1, int_neg3));
+            FAIL_ON_CALL.with(|c| c.set(skip));
+            check(
+                &format!("float_pow_impl(-2.0, 0.5) fail#{skip}"),
+                float_pow_impl(-2.0, 0.5),
+            );
+        }
+        FAIL_ON_CALL.with(|c| c.set(0));
+        check("powi(1)", pow(z1, int_1));
+        check("powi(5)", pow(z1, int_5));
+        check("add", add(z1, z2));
+        check("sub", sub(z1, z2));
+        check("mul", mul(z1, z2));
+        check("truediv", truediv(z1, z2));
+        check("neg", neg(z1));
+        check("pos", pos(z1));
     }
 }
 
