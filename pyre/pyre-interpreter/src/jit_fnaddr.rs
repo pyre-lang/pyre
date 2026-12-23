@@ -14098,7 +14098,7 @@ mod tests {
             majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|cell| cell.set(0));
             // The calldescr result is an Int: the address of the raw `Vec`
             // header, which `ll_vec_free_r` releases.
-            let header = f(tup as i64) as usize as *mut Vec<majit_ir::GcRef>;
+            let header = f(tup as i64) as usize as *mut Vec<majit_gc::GCREF>;
             assert!(!header.is_null());
             assert_eq!(
                 majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|cell| cell.get()),
@@ -14107,7 +14107,7 @@ mod tests {
             let items = unsafe { &mut *header };
             assert_eq!(items.len(), direct_items.len());
             for (item, direct) in items.iter().zip(&direct_items) {
-                assert_eq!(item.0, *direct as usize);
+                assert_eq!(*item as usize, *direct as usize);
             }
             majit_rlib::lltypesystem::rvec::ll_vec_free_r(items);
         }
