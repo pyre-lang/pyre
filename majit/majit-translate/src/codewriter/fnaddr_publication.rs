@@ -997,11 +997,12 @@ fn classify_rtyped_payload(ty: &TyShape) -> Result<ResultConversion, &'static st
     Err("ret-shape")
 }
 
-/// Word-sized calldescr class. `'i'` is what an unlowered `String` graph
-/// records (`getkind` of the native owner); the adapter still allocates the
-/// STR/`TUPLE` (`rstr.py` / `rtuple.py`) and the result is a Ref word. A
-/// `Vec` under `'i'` is the address of its raw header instead
-/// ([`ResultConversion::VecHeader`]).
+/// Word-sized calldescr class. `'i'` is what an unlowered `Vec`/`String`
+/// graph records (`getkind` of the native owner): its callers read the word
+/// as the address of the native header. A `Vec` under `'i'` is moved into
+/// that raw header ([`ResultConversion::VecHeader`]); [`gc_result_class`]
+/// admits no GC list/STR/`TUPLE` (`rlist.py` / `rstr.py` / `rtuple.py`) for
+/// it.
 fn is_word_result_class(class: char) -> bool {
     matches!(class, 'i' | 'r' | 'S')
 }
@@ -1014,6 +1015,24 @@ fn result_allocates_gc_object(result: &ResultConversion) -> bool {
         ResultConversion::OptionScalar { some, .. } => result_allocates_gc_object(some),
         ResultConversion::ExceptionTransformed { ok, .. } => result_allocates_gc_object(ok),
         _ => false,
+    }
+}
+
+/// The class of the register that receives `result`. A GC object goes to a
+/// Ref register only: `getkind` of a GC pointer is `'ref'`, and an int
+/// register is neither forwarded nor kept alive by a collection.
+fn gc_result_class(
+    result: &ResultConversion,
+    lowered: Option<&LoweredSignature>,
+    inferred: char,
+) -> Result<char, &'static str> {
+    let gc = result_allocates_gc_object(result);
+    match lowered.map(|signature| signature.result) {
+        Some('r') => Ok('r'),
+        Some(_) if gc => Err("ret-shape"),
+        Some(class) => Ok(class),
+        None if gc => Ok('r'),
+        None => Ok(inferred),
     }
 }
 
@@ -2113,7 +2132,7 @@ fn plan_result(
             return Err("ret-shape");
         }
         ret = ok;
-        let mut class = lowered
+        let class = lowered
             .map(|signature| signature.result)
             .unwrap_or_else(|| infer_result_class(ret));
         let ok = if fat_pair {
@@ -2121,9 +2140,7 @@ fn plan_result(
         } else {
             classify_result(ret, class)?
         };
-        if result_allocates_gc_object(&ok) {
-            class = 'r';
-        }
+        let class = gc_result_class(&ok, lowered, class)?;
         let result = ResultConversion::ExceptionTransformed {
             ok: Box::new(ok),
             class,
@@ -2151,6 +2168,7 @@ fn plan_result(
             return Err("ret-shape");
         }
         let result = classify_rtyped_payload(ret)?;
+        gc_result_class(&result, lowered, class)?;
         if result_abi_char(&result) != result_abi {
             return Err("ret-shape");
         }
@@ -2160,6 +2178,7 @@ fn plan_result(
         .map(|signature| signature.result)
         .unwrap_or_else(|| infer_result_class(ret));
     let result = classify_result(ret, class)?;
+    gc_result_class(&result, lowered, class)?;
     if result_abi_char(&result) != result_abi {
         return Err("ret-shape");
     }
@@ -5098,7 +5117,7 @@ mod tests {
             decl(Vec::new(), option_of(int64()), false),
             LoweredSignature {
                 args: Vec::new(),
-                result: 'i',
+                result: 'r',
                 exception_transformed: false,
                 source_params: Some(Vec::new()),
             },
@@ -5359,6 +5378,51 @@ mod tests {
         );
     }
 
+    /// An int register is not a GC root, so a collection between the call and
+    /// the next use of the word would leave it naming moved memory.
+    #[test]
+    fn gc_object_result_needs_a_ref_register() {
+        let list = || ResultConversion::VecToGcList {
+            elem: SliceElem::Object,
+        };
+        let plan = |output: TyShape, result: char, exception_transformed: bool| {
+            plan_adapter(&target(
+                "w>w",
+                decl(vec![raw_ptr()], output, false),
+                LoweredSignature {
+                    args: vec!['r'],
+                    result,
+                    exception_transformed,
+                    source_params: Some(vec![SourceParamSlot::Word { class: 'r' }]),
+                },
+                exception_transformed,
+            ))
+            .map(|plan| plan.result)
+        };
+        assert_eq!(plan(vec_of(raw_ptr()), 'r', false), Ok(list()));
+        assert_eq!(
+            plan(result_of(vec_of(raw_ptr())), 'r', true),
+            Ok(ResultConversion::ExceptionTransformed {
+                ok: Box::new(list()),
+                class: 'r',
+            })
+        );
+        let string = TyShape::adt("alloc::string::String", Vec::new());
+        for output in [option_of(int64()), string] {
+            assert!(plan(output.clone(), 'r', false).is_ok(), "{output:?}");
+            assert_eq!(
+                plan(output.clone(), 'i', false),
+                Err("ret-shape"),
+                "{output:?}"
+            );
+            assert_eq!(
+                plan(result_of(output.clone()), 'i', true),
+                Err("ret-shape"),
+                "{output:?}"
+            );
+        }
+    }
+
     #[test]
     fn wtf8buf_result_is_string_to_str() {
         let plan = plan_adapter(&target(
@@ -5404,7 +5468,7 @@ mod tests {
             decl(Vec::new(), ty.clone(), false),
             LoweredSignature {
                 args: Vec::new(),
-                result: 'i',
+                result: 'r',
                 exception_transformed: false,
                 source_params: Some(Vec::new()),
             },

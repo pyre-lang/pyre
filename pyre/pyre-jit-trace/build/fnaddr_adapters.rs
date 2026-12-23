@@ -26,7 +26,7 @@ use serde::Serialize;
 
 /// Generator schema hashed into the extraction-owned publication key.
 /// Bump when `manifest.json` / `targets.json` fields change meaning.
-pub const FNADDR_PUBLICATION_SCHEMA: &str = "14";
+pub const FNADDR_PUBLICATION_SCHEMA: &str = "15";
 
 /// Crate stamps whose `source=`/config identity lines join the combined key.
 /// Order matches `scripts/llbc_extract.py` `FNADDR_PUBLICATION_CRATES`.
