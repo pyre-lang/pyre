@@ -5598,7 +5598,10 @@ impl Optimizer {
                             (pf_op.arg(0), pf_op.arg(1), -1i32)
                         };
                         majit_ir::GuardPendingFieldEntry {
-                            descr: pf_op.getdescr(),
+                            descr: pf_op.getdescr().expect(
+                                "resume.py `_add_pending_fields`: SETFIELD_GC / \
+                                 SETARRAYITEM_GC always carry a descr",
+                            ),
                             item_index,
                             target: ctx.resolve_operand_operand(&target),
                             value: ctx.resolve_operand_operand(&value),

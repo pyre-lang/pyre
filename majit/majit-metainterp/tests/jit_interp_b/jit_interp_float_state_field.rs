@@ -408,7 +408,7 @@ mod scalar_float_slot_reserve {
 // `live_arg_boxes += self.virtualizable_boxes; live_arg_boxes.pop()`
 // (pyjitpl.py:2981-2989). `+=` appends, so no element can precede a red.
 //
-// The entry contract is built the same way — `JitDriver::extend_compiled_live_values`
+// The entry contract is built the same way — `JitDriver::extend_compiled_live_values_into`
 // does `live_values.extend(extra_values)` after every red. The closing JUMP
 // spliced the elements between the vable identity and the ref/float scalars, so
 // for a state declaring BOTH a `[.. ; virt]` array and a ref or float scalar the
@@ -617,7 +617,7 @@ mod virt_array_with_float_scalar {
     }
 
     /// The entry contract this suffix has to match: `live_value_types` is the
-    /// reds only, and `JitDriver::extend_compiled_live_values` appends the
+    /// reds only, and `JitDriver::extend_compiled_live_values_into` appends the
     /// elements after all of them.
     #[test]
     fn the_entry_contract_carries_no_element_in_its_red_block() {

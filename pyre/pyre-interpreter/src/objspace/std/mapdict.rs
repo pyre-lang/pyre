@@ -6046,45 +6046,22 @@ pub unsafe fn setattr_would_force_quasi_immut(
     }
 }
 
-/// First `?` flip of `PlainAttribute._copy_attr` → `add_attr` → `pick_attr`
-/// against `onto`, the map `back.copy` leaves before this node is re-added.
+/// Return the `ever_mutated` field `PlainAttribute.delete` would flip on the
+/// attribute it removes, without applying the deletion.
 ///
-/// `pick_attr` writes `CachedAttributeHolder.typ` when the unbox type
-/// disagrees; that assignment is the quasi-immut invalidation
-/// (`CachedAttributeHolder.pick_attr`). `find_branch_to_move_into_readonly`
-/// returning `None` is the `get_new_attr` arm, which builds a holder whose
-/// `typ` already matches and so does not force.
-unsafe fn copy_attr_would_force_quasi_immut<O: MapdictObject>(
-    onto: MapRef,
-    attr: MapRef,
-    obj: &O,
-) -> Option<MapdictQmutTarget> {
-    if onto.is_null() {
-        return None;
-    }
-    let p = unsafe { (*attr).as_plain() };
-    let w_value = unsafe { plain_direct_read(attr, obj) };
-    let unbox_type = unsafe { pick_unbox_type(onto, w_value) };
-    let (_, holder) =
-        unsafe { find_branch_to_move_into_readonly(onto, &p.name, p.attrkind, unbox_type) }?;
-    let typ = unsafe { (*holder).typ.get() };
-    if typ.is_some() && typ != unbox_type {
-        Some(MapdictQmutTarget::HolderTyp(holder))
-    } else {
-        None
-    }
-}
-
-/// Return the first `?` field `PlainAttribute.delete` would flip, without
-/// applying the deletion.
+/// The attributes that survive are re-added through `PlainAttribute._copy_attr`,
+/// and `CachedAttributeHolder.pick_attr` can clear a holder's `typ` there. That
+/// flip is not predicted: each re-add moves the map the next one looks up, so
+/// the holder is known only by running the copy. It is left to the residual
+/// delete, whose [`CachedAttributeHolder::set_typ`] sweeps the watchers, and to
+/// `QuasiImmutDescr.is_still_valid_for`, which discards a trace that recorded
+/// the old value. A missed flip costs at most that trace. A wrongly named holder
+/// is never changed by the delete, so every retrace would abort on it again.
 ///
-/// Matching node: `ever_mutated` (`PlainAttribute.delete`). Newer nodes
-/// that the recursive walk `_copy_attr`s onto `back.copy` run
-/// `add_attr` → `pick_attr`; each is checked against `deleted.back`, which
-/// is exact for the first re-add. Watcher installation belongs to the
-/// tracer; this predicate reads no `*_qmut_installed` flag and takes no
-/// `QuasiImmutField` lock while a `cache_attrs` mutex or an `INSTANCE_LOCKS`
-/// stripe is held.
+/// Only the map chain is read, never the storage: the walk allocates nothing
+/// and takes no lock, so the raw map pointers stay valid without roots or the
+/// instance stripe. Watcher installation belongs to the tracer; this predicate
+/// reads no `*_qmut_installed` flag.
 ///
 /// # Safety
 /// `w_obj` must be a live object.
@@ -6093,41 +6070,17 @@ pub unsafe fn delattr_would_force_quasi_immut(
     name: &Wtf8,
     attrkind: u16,
 ) -> Option<MapdictQmutTarget> {
-    // `copy_attr_would_force_quasi_immut` `_prim_direct_read`s each newer
-    // attribute to pick an unbox type. `PlainAttribute.delete` can compact
-    // storage in between map walk and that read; hold the instance stripe
-    // across both (`MapdictSlotsSupport` / `LOAD_ATTR_slowpath` shape).
-    // `instance_lock` may park in `before_external_block`.
-    let _roots = pyre_object::gc_roots::push_roots();
-    let base = pyre_object::gc_roots::pin_roots(&[w_obj]);
-    let (_instance_guard, _) = instance_lock(pyre_object::gc_roots::shadow_stack_get(base));
-    let w_obj = pyre_object::gc_roots::shadow_stack_get(base);
-    let mut current = unsafe { mapdict_map_or_null(w_obj) };
-    // Newest first; `_copy_attr` re-adds closest-to-deleted first.
-    let mut newer: Vec<MapRef> = Vec::new();
-    while !current.is_null() && unsafe { (*current).is_plain() } {
-        let p = unsafe { (*current).as_plain() };
-        if p.attrkind == attrkind && &*p.name == name {
-            if !p.ever_mutated.get() {
-                return Some(MapdictQmutTarget::PlainEverMutated(p));
-            }
-            let back = p.back;
-            for &newer_map in newer.iter().rev() {
-                // `plain_direct_read` may box and collect; reload the carrier.
-                let carrier =
-                    unsafe { mapdict_carrier(pyre_object::gc_roots::shadow_stack_get(base)) };
-                if let Some(target) =
-                    unsafe { copy_attr_would_force_quasi_immut(back, newer_map, &carrier) }
-                {
-                    return Some(target);
-                }
-            }
-            return None;
-        }
-        newer.push(current);
-        current = p.back;
+    let map = unsafe { mapdict_map_or_null(w_obj) };
+    if map.is_null() {
+        return None;
     }
-    None
+    let attr = unsafe { find_map_attr_chain(map, name, attrkind) }?;
+    let p = unsafe { (*attr).as_plain() };
+    if p.ever_mutated.get() {
+        None
+    } else {
+        Some(MapdictQmutTarget::PlainEverMutated(p))
+    }
 }
 
 /// mapdict.py `AbstractAttribute._pick_unbox_type`.
@@ -8388,6 +8341,45 @@ mod tests {
             );
             // deleting again reports the attribute is gone
             assert!(!instance_node_deldictvalue(obj_ref, wn("x")));
+        }
+    }
+
+    #[test]
+    fn delattr_predicate_ignores_a_holder_the_readd_skips() {
+        unsafe {
+            let term = new_dict_terminator(std::ptr::null_mut());
+            let new_instance = || {
+                let obj_ref = pyre_object::w_instance_new(pyre_object::PY_NULL);
+                (*(obj_ref as *mut pyre_object::W_ObjectObject))._set_mapdict_map(term);
+                obj_ref
+            };
+            let set = |obj_ref, name, w_value| {
+                assert!(instance_node_setdictvalue(obj_ref, wn(name), w_value));
+            };
+            let int = pyre_object::w_int_new;
+            let y = new_instance();
+            set(y, "a", int(1));
+            // `PlainAttribute.delete` flips `ever_mutated` on a fresh attribute.
+            assert!(matches!(
+                delattr_would_force_quasi_immut(y, wn("a"), DICT),
+                Some(MapdictQmutTarget::PlainEverMutated(_))
+            ));
+            assert!(delattr_would_force_quasi_immut(y, wn("zzz"), DICT).is_none());
+
+            set(y, "b", int(1));
+            set(y, "c", pyre_object::w_str_new("s"));
+            // The terminator gets an int holder for "b", then one for "c".
+            set(new_instance(), "b", int(1));
+            set(new_instance(), "c", int(1));
+            set(y, "a", int(2));
+
+            // Deleting "a" re-adds "b" on the terminator and "c" on "b". The
+            // terminator's "c" holder has a higher order than "b", so
+            // `_find_branch_to_move_into` skips it and nothing flips.
+            assert!(delattr_would_force_quasi_immut(y, wn("a"), DICT).is_none());
+            assert!(instance_node_deldictvalue(y, wn("a")));
+            assert!((*term).as_terminator().allow_unboxing.get());
+            assert_eq!(instance_node_getdictvalue(y, wn("a")), None);
         }
     }
 

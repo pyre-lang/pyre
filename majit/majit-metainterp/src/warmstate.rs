@@ -1029,33 +1029,6 @@ pub fn call_confirm_enter_jit(
     hook(&args)
 }
 
-/// Consult the compiled-entry veto for a resolved cell.
-///
-/// `live_greens` is this invocation's arguments when the caller holds them
-/// (`warmstate.py` `maybe_compile_and_run` `confirm_enter_jit(*args)`).
-/// A hash-only door never had that tuple; `None` then uses `stored_greens`
-/// (`JitCell.__init__` `setattr`, [`WarmEnterState::cell_confirm_greens`]).
-/// `stored_greens` returns owned words, so a caller's borrow of the warm
-/// state ends before the hook runs. A missing stored tuple with a
-/// non-empty spec refuses (`mc_diag` 95); an empty spec is just the reds.
-pub(crate) fn confirm_compiled_entry(
-    hook: ConfirmEnterJitFn,
-    live_greens: Option<&[i64]>,
-    stored_greens: impl FnOnce() -> Option<SmallVec<[i64; GREEN_INLINE]>>,
-    green_types: &[GreenType],
-    reds: &[Value],
-) -> bool {
-    let stored;
-    let greens = match live_greens {
-        Some(values) => Some(values),
-        None => {
-            stored = stored_greens();
-            stored.as_deref()
-        }
-    };
-    call_confirm_enter_jit_with(hook, greens, green_types, reds)
-}
-
 /// [`call_confirm_enter_jit`] when this invocation's greens may be absent.
 ///
 /// `green_types` is the driver's `_green_args_spec`. `None` greens with
@@ -1467,35 +1440,6 @@ impl WarmEnterState {
         let _ = self.counter.tick(bucket, self.increment_threshold);
     }
 
-    pub fn counter_tick_checked(
-        &mut self,
-        cell_key: u64,
-        green_types: &[GreenType],
-        reds: &[Value],
-    ) -> bool {
-        let cell = self.cell_by_key(cell_key);
-        let hash = self.bucket_of(cell_key);
-        let greens = if self.has_confirm_enter_jit() {
-            cell.as_ref().map(|c| c.current_greens())
-        } else {
-            None
-        };
-        matches!(
-            self.maybe_compile_and_run_decision(
-                cell.as_deref(),
-                hash,
-                self.increment_threshold,
-                greens.as_deref(),
-                green_types,
-                reds,
-                WarmEntryDoor::BackEdge,
-                ConfirmAt::Here,
-            )
-            .0,
-            HotResult::StartTracing
-        )
-    }
-
     /// `warmstate.py maybe_compile_and_run` `:465-469`: the chain walk found
     /// no cell, so `jitcounter.tick(hash, increment_threshold)` and nothing
     /// else. The hash is the bucket itself — there is no minted cell key to
@@ -1515,50 +1459,7 @@ impl WarmEnterState {
         self.counter.tick(hash, self.increment_function_threshold)
     }
 
-    /// Hash-form door of `warmstate.py maybe_compile_and_run`.
-    pub(crate) fn maybe_compile_decision_with_meta(
-        &mut self,
-        cell_key: u64,
-        green_types: &[GreenType],
-        reds: &[Value],
-    ) -> HotResult {
-        let cell = self.cell_by_key(cell_key);
-        let hash = self.bucket_of(cell_key);
-        let greens = if self.has_confirm_enter_jit() {
-            cell.as_ref().map(|c| c.current_greens())
-        } else {
-            None
-        };
-        self.maybe_compile_and_run_decision(
-            cell.as_deref(),
-            hash,
-            self.increment_threshold,
-            greens.as_deref(),
-            green_types,
-            reds,
-            WarmEntryDoor::BackEdge,
-            ConfirmAt::Here,
-        )
-        .0
-    }
-
-    /// Compatibility form for callers whose compiled-loop metadata is wholly
-    /// represented by the warm cell itself.
-    ///
-    /// `green_types` is the driver's `_green_args_spec` (`warmstate.py`
-    /// `confirm_enter_jit(*args)`). A hook packs one type per stored green;
-    /// this wrapper does not invent a spec. Callers that install no hook
-    /// may pass `&[]` — confirm is not consulted.
-    #[inline]
-    pub fn maybe_compile_decision(
-        &mut self,
-        cell_key: u64,
-        green_types: &[GreenType],
-    ) -> HotResult {
-        self.maybe_compile_decision_with_meta(cell_key, green_types, &[])
-    }
-
-    /// [`Self::maybe_compile_decision`] followed by the mark
+    /// `warmstate.py maybe_compile_and_run`'s decision followed by the mark
     /// `warmstate.py bound_reached` makes once the decision is taken:
     /// `cell.flags |= JC_TRACING | JC_TRACING_OCCURRED`, immediately before
     /// the `try:` that runs the trace.
@@ -2782,15 +2683,6 @@ impl WarmEnterState {
         }
     }
 
-    /// The greens `JitCell.__init__` stored on the cell `cell_key`, which a
-    /// key-only door hands `confirm_enter_jit(*args)`.
-    pub(crate) fn cell_confirm_greens(
-        &self,
-        cell_key: u64,
-    ) -> Option<SmallVec<[i64; GREEN_INLINE]>> {
-        self.cell_by_key(cell_key).map(|c| c.current_greens())
-    }
-
     /// `warmspot.py` `make_driverhook_graphs` —
     /// `jd._confirm_enter_jit_ptr = self._make_hook_graph(...)`.
     ///
@@ -3690,6 +3582,18 @@ mod tests {
             ws.attach_procedure_to_interp_for_key(__p, __l, Arc::clone(&token))
         });
         token
+    }
+
+    /// `warmstate.py maybe_compile_and_run(increment_threshold, *args)` with
+    /// `key` as `*greenargs`: one comparekey walk, then the back-edge step.
+    fn back_edge_step_for_key(ws: &mut WarmEnterState, key: &GreenKey) -> HotResult {
+        GreenRefPin::with(key, |pin, live| {
+            let resolved = ResolvedJitCell {
+                cell: ws.lookup_chain_with_key(pin, live),
+                hash: key.get_uhash(),
+            };
+            ws.back_edge_step(resolved, Some((pin, live)), &[]).0
+        })
     }
 
     fn fe_resolved(ws: &WarmEnterState, cell_key: u64) -> ResolvedJitCell {
@@ -5820,21 +5724,19 @@ mod tests {
     }
 
     #[test]
-    fn test_counter_tick_checked_rearms_after_quasiimmut_invalidation() {
+    fn back_edge_step_rearms_after_quasiimmut_invalidation() {
         let _test_gil = crate::test_gil();
         let mut ws = WarmEnterState::new(2);
         let key = 0xD00E;
         let qmut = 0xFA12;
 
-        assert!(!ws.counter_tick_checked(
-            GreenRefPin::with(&gk(key as i64), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell"),
-            &[GreenType::Int],
-            &[],
+        assert!(!matches!(
+            back_edge_step_for_key(&mut ws, &gk(key as i64)),
+            HotResult::StartTracing
         ));
-        assert!(ws.counter_tick_checked(
-            GreenRefPin::with(&gk(key as i64), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell"),
-            &[GreenType::Int],
-            &[],
+        assert!(matches!(
+            back_edge_step_for_key(&mut ws, &gk(key as i64)),
+            HotResult::StartTracing
         ));
         GreenRefPin::with(&gk(key as i64), |__p, __l| {
             force_start_for_key(&mut ws, __p, __l)
@@ -5859,10 +5761,9 @@ mod tests {
             BaseJitCellState::Invalidated
         );
 
-        assert!(!ws.counter_tick_checked(
-            GreenRefPin::with(&gk(key as i64), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell"),
-            &[GreenType::Int],
-            &[],
+        assert!(!matches!(
+            back_edge_step_for_key(&mut ws, &gk(key as i64)),
+            HotResult::StartTracing
         ));
         assert!(
             ws.get_cell(
@@ -5871,15 +5772,13 @@ mod tests {
             )
             .is_none()
         );
-        assert!(!ws.counter_tick_checked(
-            GreenRefPin::with(&gk(key as i64), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell"),
-            &[GreenType::Int],
-            &[],
+        assert!(!matches!(
+            back_edge_step_for_key(&mut ws, &gk(key as i64)),
+            HotResult::StartTracing
         ));
-        assert!(ws.counter_tick_checked(
-            GreenRefPin::with(&gk(key as i64), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell"),
-            &[GreenType::Int],
-            &[],
+        assert!(matches!(
+            back_edge_step_for_key(&mut ws, &gk(key as i64)),
+            HotResult::StartTracing
         ));
     }
 
@@ -6401,7 +6300,7 @@ mod tests {
             HotResult::AlreadyTracing
         ));
         assert!(matches!(
-            ws.maybe_compile_decision(cell_key, &key.types),
+            back_edge_step_for_key(&mut ws, &key),
             HotResult::AlreadyTracing
         ));
         assert!(matches!(
@@ -7697,12 +7596,10 @@ mod tests {
         );
     }
 
-    /// A permissive hook must preserve both compiled-entry answers even when
-    /// the compatibility API names the typed cell by hash. This also proves
-    /// those doors recover and pass the cell's structured `comparekey` rather
-    /// than treating an installed hook as an unconditional refusal.
+    /// A permissive hook preserves the compiled-entry answer and runs once
+    /// for it; the mark `bound_reached` makes does not consult the hook.
     #[test]
-    fn a_permissive_confirm_enter_jit_preserves_hash_compiled_entry() {
+    fn a_permissive_confirm_enter_jit_preserves_compiled_entry() {
         let _test_gil = crate::test_gil();
         static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         fn allow(_args: &[Value]) -> bool {
@@ -7718,7 +7615,7 @@ mod tests {
         ws.set_confirm_enter_jit(Some(allow));
 
         assert!(matches!(
-            ws.maybe_compile_decision_with_meta(hash, &key.types, &[]),
+            back_edge_step_for_key(&mut ws, &key),
             HotResult::RunCompiled
         ));
         let cell = ws.cell_by_key(hash);
@@ -7859,7 +7756,7 @@ mod tests {
     ///
     /// Upstream has a single `bound_reached` and calls it there
     /// (`warmstate.py`). Here the decision, the prelude, and the mark are
-    /// separate: `maybe_compile_decision` answers, `bound_reached_prelude`
+    /// separate: `back_edge_step` answers, `bound_reached_prelude`
     /// is steps 1-3, and `force_start_tracing_for_key` is steps 4-5.
     #[test]
     fn the_confirm_enter_jit_hook_fires_once_per_tracing_start() {
@@ -7872,19 +7769,18 @@ mod tests {
         let mut ws = WarmEnterState::new(3);
         ws.set_confirm_enter_jit(Some(allow));
         let key = GreenKey::new(vec![31, 33]);
-        let hash = key.get_uhash();
 
         assert!(matches!(
-            ws.maybe_compile_decision(hash, &key.types),
+            back_edge_step_for_key(&mut ws, &key),
             HotResult::NotHot
         ));
         assert!(matches!(
-            ws.maybe_compile_decision(hash, &key.types),
+            back_edge_step_for_key(&mut ws, &key),
             HotResult::NotHot
         ));
         assert!(
             matches!(
-                ws.maybe_compile_decision(hash, &key.types),
+                back_edge_step_for_key(&mut ws, &key),
                 HotResult::StartTracing
             ),
             "the decision alone answers, and it is not a veto position",
@@ -7972,64 +7868,6 @@ mod tests {
                 Value::Float(1.5),
                 Value::Ref(GcRef(0x2000)),
             ]
-        );
-    }
-
-    /// `confirm_enter_jit(*args)` receives this invocation's greens when
-    /// the caller holds them (`warmstate.py` `maybe_compile_and_run`).
-    ///
-    /// `equal_whatever(Float)` is `f64 ==`, so +0.0 stored and -0.0 live
-    /// share a cell; the hook still sees the live bits.
-    #[test]
-    fn confirm_compiled_entry_prefers_live_greens_over_the_cells_stored_word() {
-        let _test_gil = crate::test_gil();
-        static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        fn record(args: &[Value]) -> bool {
-            SEEN.store(
-                args[0].as_float().to_bits(),
-                std::sync::atomic::Ordering::Relaxed,
-            );
-            true
-        }
-
-        let pos_bits = 0.0f64.to_bits();
-        let neg_bits = (-0.0f64).to_bits();
-        assert_ne!(pos_bits, neg_bits);
-        let pos = GreenKey::with_types(vec![pos_bits as i64], vec![GreenType::Float]);
-        let mut ws = WarmEnterState::new(3);
-        let token = token_with_compiled_code();
-        let _token = attach_alive_for_key(&mut ws, &pos, token);
-        let cell_key = GreenRefPin::with(&pos, |__p, __l| ws.cell_key_for(__p, __l))
-            .expect("fixture installed the cell");
-        ws.set_confirm_enter_jit(Some(record));
-
-        SEEN.store(0, std::sync::atomic::Ordering::Relaxed);
-        let hook = ws.confirm_enter_jit_hook().expect("hook installed");
-        assert!(confirm_compiled_entry(
-            hook,
-            Some(&[neg_bits as i64]),
-            || ws.cell_confirm_greens(cell_key),
-            &[GreenType::Float],
-            &[],
-        ));
-        assert_eq!(
-            SEEN.load(std::sync::atomic::Ordering::Relaxed),
-            neg_bits,
-            "Some(live) packs the invocation's greens, not the cell's +0.0"
-        );
-
-        SEEN.store(0, std::sync::atomic::Ordering::Relaxed);
-        assert!(confirm_compiled_entry(
-            hook,
-            None,
-            || ws.cell_confirm_greens(cell_key),
-            &[GreenType::Float],
-            &[],
-        ));
-        assert_eq!(
-            SEEN.load(std::sync::atomic::Ordering::Relaxed),
-            pos_bits,
-            "None falls back to the cell's stored greens"
         );
     }
 
@@ -9419,10 +9257,7 @@ mod tests {
         );
 
         assert!(matches!(
-            ws.maybe_compile_decision(
-                GreenRefPin::with(&gk(42), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell"),
-                &gk(42).types
-            ),
+            back_edge_step_for_key(&mut ws, &gk(42)),
             HotResult::NotHot
         ));
         assert!(

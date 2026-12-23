@@ -27,7 +27,7 @@ use std::borrow::Cow;
 ///   `PendingFieldLayoutSummary` (`majit-ir/src/resumedata.rs`) use
 ///   the canonical `resumedata::opt_descr_arc_ptr_eq`.
 /// * `GuardPendingFieldEntry` (resoperation.rs) carries
-///   `Option<DescrRef>` directly and intentionally has no `PartialEq`
+///   `DescrRef` directly and intentionally has no `PartialEq`
 ///   impl: `PENDINGFIELDSTRUCT` (`resume.py`) is write-only
 ///   resume data that RPython never compares by value.
 /// * The `descr_index: u32` retained on individual descriptors

@@ -180,8 +180,9 @@ struct TimingState {
 /// `opimpl_jit_force_quasi_immutable` (`pyjitpl.py`) carries on the
 /// `SwitchToBlackhole` instance it raises.
 ///
-/// The mapdict producer mirrors `opimpl_jit_force_quasi_immutable` and runs
-/// whenever a traced mapdict write changes a quasi-immutable attribute.  The
+/// The mapdict producer mirrors `opimpl_jit_force_quasi_immutable` for the
+/// first quasi-immutable field a traced attribute store changes, and for the
+/// `ever_mutated` a traced delete sets on the attribute it removes.  The
 /// namespace producer remains independently live; for example,
 /// `MAJIT_STATS=1 PYRE_MC_DIAG=1` on
 /// `bench/synth/trace_too_long_effect_replay.py` reaches its

@@ -1044,13 +1044,11 @@ pub struct TraceCtx {
     /// [`Self::consume_bridge_exception_resume`]: the op is a pre-cut
     /// producer, and only `live_arg_boxes` survive `cut_trace_from`.
     pub(crate) bridge_saved_exc_op: Option<OpRef>,
-    /// Set when a bridge-entry resume replay ran as the applying reader and
-    /// met a write it could not apply. The trace then holds recorded writes
-    /// whose heap half did not happen, so the entry that asked for that reader
-    /// must decline rather than resume against a heap it half-described.
-    ///
-    /// Only `resume.py`'s box reader can raise it: the recording-only walk has
-    /// nothing to apply and leaves it false.
+    /// Set when a bridge-entry resume replay met a pending write it could not
+    /// replay. The applying reader then holds recorded writes whose heap half
+    /// did not happen; the recording-only reader is missing the recorded write
+    /// itself. `JitDriver::start_bridge_tracing` reads it and declines rather
+    /// than trace against a heap the resume data does not describe.
     pub(crate) bridge_replay_incomplete: bool,
     /// Set while this tracing session runs a residual or rebuilt callee that
     /// re-enters the portal. `JitDriver::jit_merge_point_keyed` must not start
@@ -3299,8 +3297,7 @@ impl TraceCtx {
         self.recorder.box_for_operand(opref)
     }
 
-    /// Report that the applying half of the bridge-entry replay could not
-    /// finish. See [`TraceCtx::bridge_replay_incomplete`].
+    /// Report that the bridge-entry replay could not finish. See [`TraceCtx::bridge_replay_incomplete`].
     pub fn mark_bridge_replay_incomplete(&mut self) {
         self.bridge_replay_incomplete = true;
     }

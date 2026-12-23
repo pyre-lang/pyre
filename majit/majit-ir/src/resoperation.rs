@@ -1132,10 +1132,10 @@ impl RdVirtualInfo {
 /// Fields mirror PENDINGFIELDSTRUCT (lldescr / num / fieldnum / itemindex).
 #[derive(Clone, Debug)]
 pub struct GuardPendingFieldEntry {
-    /// resume.py:88 `lldescr`: the field/array descriptor itself. Carries
-    /// `field_offset` / `field_size` / `field_type` via the trait, so the
-    /// consumer never needs a precomputed cache.
-    pub descr: Option<DescrRef>,
+    /// resume.py `PENDINGFIELDSTRUCT.lldescr`: the field/array descriptor
+    /// itself. Carries `field_offset` / `field_size` / `field_type` via the
+    /// trait, so the consumer never needs a precomputed cache.
+    pub descr: DescrRef,
     /// resume.py:91 `itemindex` — for SETARRAYITEM_GC the constant array
     /// index, -1 for SETFIELD_GC.
     pub item_index: i32,

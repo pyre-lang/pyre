@@ -8051,9 +8051,15 @@ impl PyPyJitDriver {
         } else {
             frame
         };
-        let Some(loop_result) =
-            maybe_compile_and_run(frame, resolved, next_instr, driver, info, &env)
-        else {
+        let Some(loop_result) = maybe_compile_and_run(
+            frame,
+            resolved,
+            next_instr,
+            is_being_profiled,
+            driver,
+            info,
+            &env,
+        ) else {
             return false;
         };
         set_pending_loop_exit(ec, loop_result);
@@ -9468,9 +9474,17 @@ fn unpack_merge_point_jit(
         );
         let matched_cell = Some(resolved.clone());
         let green_key = resolved.cell_key().unwrap_or(hash);
+        let greenargs = majit_ir::pypyjit_greenargs(0, false, pin.get() as u64);
         let hot = driver
             .meta_interp_mut()
-            .maybe_compile_and_run_step_on_driver(jd_no, resolved, pin.save(), 0, &reds)
+            .maybe_compile_and_run_step_on_driver(
+                jd_no,
+                resolved,
+                pin.save(),
+                0,
+                Some((&greenargs, majit_ir::PYPYJIT_GREEN_TYPES.as_slice())),
+                &reds,
+            )
             .0;
         (hot, green_key, matched_cell)
     };
@@ -9555,7 +9569,9 @@ fn list_extend_merge_point_jit(
         w_iterator,
         "jd3 root_base must name the pinned iterator"
     );
-    let resolved = list_extend_resolve_jit_cell(strategy_type, greenkey);
+    let pin = majit_metainterp::GreenRefPin::pin_one(greenkey as usize);
+    let resolved =
+        list_extend_resolve_jit_cell(strategy_type, pin.get() as pyre_object::PyObjectRef);
     let matched_cell = Some(resolved.clone());
     let cell_key = resolved.cell_key().unwrap_or(resolved.hash);
     let (hot, compiled_key, procedure_token) = {
@@ -9566,10 +9582,25 @@ fn list_extend_merge_point_jit(
             jd_no,
             pyre_jit_trace::extend_state::jd3_live_values_at(root_base, i),
         );
+        let greenargs = [strategy_type, pin.get() as i64];
         driver
             .meta_interp_mut()
-            .maybe_compile_and_run_step_on_driver(jd_no, resolved, 0, 0, &reds)
+            .maybe_compile_and_run_step_on_driver(
+                jd_no,
+                resolved,
+                pin.save(),
+                0,
+                Some((
+                    &greenargs,
+                    pyre_jit_trace::extend_state::LIST_EXTEND_GREEN_TYPES.as_slice(),
+                )),
+                &reds,
+            )
     };
+    // The portal's `RootScope` pops the shadow stack to its `save_point`,
+    // which is below this pin, so release the pin before driving it.
+    let greenkey = pin.get() as pyre_object::PyObjectRef;
+    drop(pin);
     // `warmstate.py maybe_compile_and_run`: `RunCompiled` enters the
     // procedure token the decision read; `StartTracing` is `bound_reached`
     // on the cell the one `lookup_chain` walk matched.
@@ -9650,7 +9681,20 @@ fn filter_merge_point_jit(
         w_iterable,
         "jd4 root_base must name the pinned iterator"
     );
-    let resolved = filter_resolve_jit_cell(reverse, callable_greenkey, greenkey);
+    let pin = majit_metainterp::GreenRefPin::pin_slices(
+        &[reverse, callable_greenkey as i64, greenkey as i64],
+        pyre_jit_trace::filter_state::FILTER_GREEN_TYPES.as_slice(),
+    );
+    let mut live = majit_ir::GreenKey::with_types(
+        vec![reverse, callable_greenkey as i64, greenkey as i64],
+        pyre_jit_trace::filter_state::FILTER_GREEN_TYPES.to_vec(),
+    );
+    pin.reload(&mut live);
+    let resolved = filter_resolve_jit_cell(
+        live.values[0],
+        live.values[1] as pyre_object::PyObjectRef,
+        live.values[2] as pyre_object::PyObjectRef,
+    );
     let matched_cell = Some(resolved.clone());
     let cell_key = resolved.cell_key().unwrap_or(resolved.hash);
     let (hot, compiled_key, procedure_token) = {
@@ -9661,10 +9705,24 @@ fn filter_merge_point_jit(
             jd_no,
             pyre_jit_trace::filter_state::jd4_live_values_at(root_base),
         );
+        pin.reload(&mut live);
         driver
             .meta_interp_mut()
-            .maybe_compile_and_run_step_on_driver(jd_no, resolved, 0, 0, &reds)
+            .maybe_compile_and_run_step_on_driver(
+                jd_no,
+                resolved,
+                pin.save(),
+                0,
+                Some((live.values.as_slice(), live.types.as_slice())),
+                &reds,
+            )
     };
+    // The portal's `RootScope` pops the shadow stack to its `save_point`,
+    // which is below this pin, so release the pin before driving it.
+    pin.reload(&mut live);
+    let callable_greenkey = live.values[1] as pyre_object::PyObjectRef;
+    let greenkey = live.values[2] as pyre_object::PyObjectRef;
+    drop(pin);
     // `warmstate.py maybe_compile_and_run`: `RunCompiled` enters the
     // procedure token the decision read; `StartTracing` is `bound_reached`
     // on the cell the one `lookup_chain` walk matched.
@@ -9728,7 +9786,8 @@ fn unpack_into_merge_point_jit(
         w_gen,
         "jd6 root_base must name the pinned generator"
     );
-    let resolved = unpack_into_resolve_jit_cell(pycode);
+    let pin = majit_metainterp::GreenRefPin::pin_one(pycode as usize);
+    let resolved = unpack_into_resolve_jit_cell(pin.get() as pyre_object::PyObjectRef);
     let matched_cell = Some(resolved.clone());
     let cell_key = resolved.cell_key().unwrap_or(resolved.hash);
     let (hot, compiled_key, procedure_token) = {
@@ -9739,10 +9798,25 @@ fn unpack_into_merge_point_jit(
             jd_no,
             pyre_jit_trace::unpack_into_state::unpack_into_live_values_at(root_base),
         );
+        let greenargs = [pin.get() as i64];
         driver
             .meta_interp_mut()
-            .maybe_compile_and_run_step_on_driver(jd_no, resolved, 0, 0, &reds)
+            .maybe_compile_and_run_step_on_driver(
+                jd_no,
+                resolved,
+                pin.save(),
+                0,
+                Some((
+                    &greenargs,
+                    pyre_jit_trace::unpack_into_state::UNPACK_INTO_GREEN_TYPES.as_slice(),
+                )),
+                &reds,
+            )
     };
+    // The portal's `RootScope` pops the shadow stack to its `save_point`,
+    // which is below this pin, so release the pin before driving it.
+    let pycode = pin.get() as pyre_object::PyObjectRef;
+    drop(pin);
     // `warmstate.py maybe_compile_and_run`: `RunCompiled` enters the
     // procedure token the decision read; `StartTracing` is `bound_reached`
     // on the cell the one `lookup_chain` walk matched.
@@ -9796,15 +9870,6 @@ fn sortkey_merge_point_jit(
     let (hot, compiled_key, matched_cell) = {
         let (driver, _) = driver_pair();
         let jd_no = pyre_jit_trace::sortkey_state::SORTKEY_JD_INDEX;
-        let reds = confirm_reds_if_installed(
-            driver,
-            jd_no,
-            pyre_jit_trace::sortkey_state::sortkey_live_values(
-                i,
-                roots.get(base + 2),
-                roots.get(base + 3),
-            ),
-        );
         // Two Ref greens: `live_clone` walks consecutive shadow-stack slots.
         // `hash_whatever(Ref)` may collect (`incminimark.py _find_shadow`).
         // Re-read the pin for `*greenargs` after hashing
@@ -9833,12 +9898,31 @@ fn sortkey_merge_point_jit(
                 get_printable_location_sortkey(roots.get(base), roots.get(base + 1)),
             );
         }
+        // Hashing and the cell lookup above can collect: read the Ref reds
+        // from their pins after both (`gctransform/shadowstack.py`).
+        let reds = confirm_reds_if_installed(
+            driver,
+            jd_no,
+            pyre_jit_trace::sortkey_state::sortkey_live_values(
+                i,
+                roots.get(base + 2),
+                roots.get(base + 3),
+            ),
+        );
         // `back_edge_step` key equals `green_key`: RunCompiled is
         // `cell_key()`, else `cell_key().unwrap_or(resolved.hash)` and
         // `resolved.hash` is the hash passed to `resolve_jit_cell`.
+        pin.reload(&mut live_gk);
         let (hot, compiled_key, _) = driver
             .meta_interp_mut()
-            .maybe_compile_and_run_step_on_driver(jd_no, resolved, pin.save(), 0, &reds);
+            .maybe_compile_and_run_step_on_driver(
+                jd_no,
+                resolved,
+                pin.save(),
+                0,
+                Some((live_gk.values.as_slice(), live_gk.types.as_slice())),
+                &reds,
+            );
         (hot, compiled_key, matched_cell)
     };
     match hot {
@@ -10087,8 +10171,14 @@ fn genentry_maybe_compile_and_run(
                 FunctionEntryStep::NotHot => return GenentryStep::NotEntered,
             }
         } else {
-            match driver.maybe_compile_and_run_step_on_driver(jd_no, resolved, pin.save(), 0, &reds)
-            {
+            match driver.maybe_compile_and_run_step_on_driver(
+                jd_no,
+                resolved,
+                pin.save(),
+                0,
+                Some((live.values.as_slice(), live.types.as_slice())),
+                &reds,
+            ) {
                 (majit_metainterp::warmstate::HotResult::StartTracing, _, _) => (true, None),
                 (majit_metainterp::warmstate::HotResult::RunCompiled, _, token) => (false, token),
                 (
@@ -10899,10 +10989,21 @@ fn tuple_hash_merge_point_jit(
     // `_find_shadow`). Re-read every w_type/w_tuple from the pins.
     let matched_cell = Some(resolved.clone());
     let cell_key = resolved.cell_key().unwrap_or(hash);
+    let greenargs = [pin.get() as i64];
     // No confirm_enter_jit on `hash_driver` (`pypyjit_confirm_reds`).
     let (hot, compiled_key, procedure_token) = driver
         .meta_interp_mut()
-        .maybe_compile_and_run_step_on_driver(jd_no, resolved, pin.save(), 0, &[]);
+        .maybe_compile_and_run_step_on_driver(
+            jd_no,
+            resolved,
+            pin.save(),
+            0,
+            Some((
+                greenargs.as_slice(),
+                pyre_jit_trace::tuplehash_state::TUPLE_HASH_GREEN_TYPES.as_slice(),
+            )),
+            &[],
+        );
     let w_type = pin.get() as pyre_object::PyObjectRef;
     let w_tuple = roots.get(base + 1);
     match hot {
@@ -17908,6 +18009,7 @@ fn maybe_compile_and_run(
     frame: &mut PyFrame,
     resolved: majit_metainterp::warmstate::ResolvedJitCell,
     loop_header_pc: usize,
+    is_being_profiled: bool,
     driver: &mut JitDriver<PyreJitState>,
     info: &majit_metainterp::virtualizable::VirtualizableInfo,
     env: &PyreEnv,
@@ -17929,12 +18031,27 @@ fn maybe_compile_and_run(
     // `confirm_enter_jit` is not installed (`interp_jit.py` omits the kwarg).
     // NotHot is `JitCounter.tick` and does not collect, so the eval loop's
     // existing frame root is enough until `bound_reached` / `EnterJitAssembler`.
-    // `code_slot` is unused when the hook is absent
-    // (`maybe_compile_and_run_step_on_driver`).
+    // `confirm_enter_jit(*args)` reloads the pycode green from this pin
+    // (`gctransform/shadowstack.py`); it is released with the decision, and
+    // the arms below root the frame and pycode they use.
     // `warmstate.py maybe_compile_and_run` passes the cell it matched to
     // `bound_reached(hash, cell, *args)`. Clone is one `Rc` bump on
     // `ResolvedJitCell`; the original is the StartTracing arm's cell.
-    let step = driver.maybe_compile_and_run_step(resolved.clone(), 0, loop_header_pc, &[]);
+    let step = {
+        let pycode_root = PortalPycodeRoot::pin(frame.pycode);
+        let greenargs = majit_ir::pypyjit_greenargs(
+            loop_header_pc,
+            is_being_profiled,
+            pycode_root.get() as u64,
+        );
+        driver.maybe_compile_and_run_step(
+            resolved.clone(),
+            pycode_root.save(),
+            loop_header_pc,
+            (&greenargs, majit_ir::PYPYJIT_GREEN_TYPES.as_slice()),
+            &[],
+        )
+    };
     match step {
         (majit_metainterp::warmstate::HotResult::NotHot, _, _)
         | (majit_metainterp::warmstate::HotResult::AlreadyTracing, _, _) => None,
@@ -22444,10 +22561,7 @@ fn replay_pending_fields(
         // resume.py PENDINGFIELDSTRUCT.lldescr is always present —
         // captured off the Setfield_gc / Setarrayitem_gc that produced
         // the pending field (heap.py force_lazy_sets_for_guard).
-        let field_descr = pf
-            .descr
-            .as_ref()
-            .expect("resume.py `_prepare_pendingfields`: PENDINGFIELDSTRUCT.lldescr must be set");
+        let field_descr = &pf.descr;
         assert!(
             pf.target_tagged != majit_ir::resumedata::UNASSIGNED
                 && pf.value_tagged != majit_ir::resumedata::UNASSIGNED,
@@ -23287,7 +23401,7 @@ mod tests {
         };
         let pending = vec![
             majit_ir::GuardPendingFieldEntry {
-                descr: Some(field_descr),
+                descr: field_descr,
                 item_index: -1,
                 target: majit_ir::operand::Operand::None,
                 value: majit_ir::operand::Operand::None,
@@ -23295,7 +23409,7 @@ mod tests {
                 value_tagged: tagged(1),
             },
             majit_ir::GuardPendingFieldEntry {
-                descr: Some(array_descr),
+                descr: array_descr,
                 item_index: 1,
                 target: majit_ir::operand::Operand::None,
                 value: majit_ir::operand::Operand::None,
@@ -23354,7 +23468,7 @@ mod tests {
                 .expect("small fail-argument index is taggable")
         };
         let pending = vec![majit_ir::GuardPendingFieldEntry {
-            descr: Some(field_descr),
+            descr: field_descr,
             item_index: -1,
             target: majit_ir::operand::Operand::None,
             value: majit_ir::operand::Operand::None,
@@ -23493,7 +23607,7 @@ mod tests {
                 .expect("small virtual index is taggable")
         };
         let pending = vec![majit_ir::GuardPendingFieldEntry {
-            descr: Some(field_descr),
+            descr: field_descr,
             item_index: -1,
             target: majit_ir::operand::Operand::None,
             value: majit_ir::operand::Operand::None,
@@ -23560,7 +23674,7 @@ mod tests {
                 .expect("small virtual index is taggable")
         };
         let pending = vec![majit_ir::GuardPendingFieldEntry {
-            descr: Some(field_descr),
+            descr: field_descr,
             item_index: -1,
             target: majit_ir::operand::Operand::None,
             value: majit_ir::operand::Operand::None,

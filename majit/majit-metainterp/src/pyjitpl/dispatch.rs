@@ -11932,10 +11932,10 @@ mod tests {
     /// `run_blackhole_interp_to_cancel_tracing`).
     #[test]
     fn committed_residual_then_indirect_symbolic_refusal_publishes_the_blackhole_handoff() {
+        let _test_gil = crate::test_gil();
         let _counter_guard = SYMBOLIC_RESIDUAL_COUNTER_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _test_gil = crate::test_gil();
         let before = RESIDUAL_PREFIX_CALLS.load(std::sync::atomic::Ordering::Relaxed);
         let mut asm = majit_jitcode::codewriter::assembler::Assembler::new();
         let mut builder = JitCodeBuilder::new();

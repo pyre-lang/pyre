@@ -1118,19 +1118,15 @@ fn runtime_driver_preserves_structured_green_key_and_descriptor_on_trace_start()
 }
 
 #[test]
-fn runtime_driver_attaches_descriptor_on_keyed_trace_start_without_structured_green_key() {
+fn runtime_driver_attaches_descriptor_on_trace_start_with_a_preinstalled_cell() {
     let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
-    // Hash-only `back_edge_keyed` is lookup-only: production creates cells
-    // from greens (`JitCell(*greenargs)`). This fixture keeps the descriptor
-    // assertion on the structured door that still starts a trace.
     let descriptor =
         DeclarativeDriver::descriptor(&[Type::Int, Type::Int], &[Type::Ref, Type::Int])
             .expect("descriptor should build");
     let green_key = GreenKey::new(vec![11, 22]);
     let mut driver = JitDriver::<TestState>::with_descriptor(2, descriptor.clone());
-    // Hash-form `back_edge_keyed` names an installed cell (`warmstate.py`
-    // `bound_reached` `JitCell(*greenargs)`). Install the typed cell first;
-    // the door itself still passes no structured greens.
+    // The cell exists before the first back edge, so the door ticks a matched
+    // cell instead of an empty chain.
     {
         let pin = majit_metainterp::GreenRefPin::pin(&green_key);
         let mut live = pin.live_clone(&green_key);
@@ -1384,15 +1380,34 @@ fn declarative_driver_can_reject_virtualizable_sync_after_the_counter_fires() {
         after_sync_calls: 0,
         reject_sync: true,
     };
+    let green_key = GreenKey::new(vec![77, 0]);
 
     assert!(
         driver
-            .back_edge_keyed(77, 77, &mut state, &(), || {})
+            .back_edge_structured(
+                green_key.hash_u64(),
+                &green_key.values,
+                (GreenSlotInt, GreenSlotInt),
+                77,
+                &mut state,
+                &(),
+                || {},
+                None,
+            )
             .is_none()
     );
     assert!(
         driver
-            .back_edge_keyed(77, 77, &mut state, &(), || {})
+            .back_edge_structured(
+                green_key.hash_u64(),
+                &green_key.values,
+                (GreenSlotInt, GreenSlotInt),
+                77,
+                &mut state,
+                &(),
+                || {},
+                None,
+            )
             .is_none()
     );
     // `warmstate.py maybe_compile_and_run` ticks before `bound_reached`: the
