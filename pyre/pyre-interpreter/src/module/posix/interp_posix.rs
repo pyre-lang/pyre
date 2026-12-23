@@ -6766,7 +6766,7 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
                     ] {
                         unsafe {
                             pyre_object::dictmultiobject::w_dict_setitem_str_no_proxy(
-                                ns,
+                                pyre_object::gc_roots::shadow_stack_get(ns_slot),
                                 name,
                                 with_posix_kwonly_defaults(
                                     crate::make_builtin_function_with_signature(

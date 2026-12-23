@@ -782,9 +782,9 @@ pub(in crate::front::mir) struct Lowering<'a> {
     /// [`crate::front::slice_ascii::SliceIsAsciiSite`]).
     pub(in crate::front::mir) slice_is_ascii_sites:
         Vec<crate::front::slice_ascii::SliceIsAsciiSite>,
-    /// Word-sized `{u64,usize}::saturating_mul(a, b)` call results recorded
-    /// for the unsigned high-word clamp diamond `front::saturating_mul`
-    /// synthesizes after body lowering.
+    /// `{u64,usize}::saturating_mul` (unsigned high-word clamp) and
+    /// `{i64,isize}::saturating_mul` (`mul_ovf` + sign-xor clamp) call
+    /// results recorded for `front::saturating_mul` after body lowering.
     pub(in crate::front::mir) saturating_mul_sites: Vec<Variable>,
     /// `core::intrinsics::saturating_add` sites recorded for the clamp
     /// diamond `front::saturating_intrinsic` synthesizes after body

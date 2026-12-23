@@ -4064,23 +4064,39 @@ unsafe fn try_compare_override(
             (Some(at), Some(bt)) => at != bt && issubtype_cached(bt.as_ptr(), at.as_ptr()),
             _ => false,
         };
-    // Methods and `w_type`s are live across the first `invoke_comparison`
-    // and used by the second; a function born in a class body is
+    // The first side's method and `w_type` stay pinned until
+    // `invoke_comparison` reads them; a function born in a class body is
     // nursery-allocated and moves too.  Absent overrides pin `PY_NULL` so
     // the slot layout stays fixed.
     let (a_method, a_w_type) = a_ov.unwrap_or((pyre_object::PY_NULL, pyre_object::PY_NULL));
     let (b_method, b_w_type) = b_ov.unwrap_or((pyre_object::PY_NULL, pyre_object::PY_NULL));
     let ov_base = pyre_object::gc_roots::pin_roots(&[a_method, a_w_type, b_method, b_w_type]);
-    let ov_get = |i: usize| pyre_object::gc_roots::shadow_stack_get(ov_base + i);
     // `_make_comparison_impl` swaps the two values; swapping the *index*
     // keeps the pinned copies authoritative across a collection.
     let (first, second) = if b_first { (1, 0) } else { (0, 1) };
+    let mut invoked = false;
     for (recv_i, other_i) in [(first, second), (second, first)] {
-        let method = ov_get(recv_i * 2);
+        let call_base = if invoked {
+            // [3.15-spec] The second implementation is looked up after the
+            // first call returned NotImplemented (`do_richcompare` reaches
+            // `slot_tp_richcompare` of the other operand only then) <->
+            // `_make_comparison_impl` retrieves both before either call.
+            // Observable when the first method rebinds or deletes the other
+            // type's method.
+            let name = if recv_i == 0 { dunder } else { rdunder };
+            let Some((method, w_type)) = comparison_method(operand(recv_i), name) else {
+                continue;
+            };
+            pyre_object::gc_roots::pin_roots(&[method, w_type])
+        } else {
+            ov_base + recv_i * 2
+        };
+        let method = pyre_object::gc_roots::shadow_stack_get(call_base);
         if method.is_null() {
             continue;
         }
-        let w_type = ov_get(recv_i * 2 + 1);
+        invoked = true;
+        let w_type = pyre_object::gc_roots::shadow_stack_get(call_base + 1);
         if let Some(result) =
             unsafe { invoke_comparison(method, operand(recv_i), w_type, operand(other_i)) }?
         {
