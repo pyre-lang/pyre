@@ -15000,7 +15000,7 @@ impl<M: Clone> MetaInterp<M> {
 
     /// `cpu.invalidate_loop` on the token filed on that driver's
     /// `WarmEnterState` (`warmstate.py get_procedure_token`).
-    pub fn invalidate_loop_on_driver(&mut self, jd_no: usize, green_key: u64) {
+    pub fn invalidate_loop_on_driver(&self, jd_no: usize, green_key: u64) {
         if let Some(token) = self.get_procedure_token_on_driver(jd_no, green_key) {
             token.invalidate();
             if crate::debug::have_debug_prints() {

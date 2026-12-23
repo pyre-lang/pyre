@@ -9791,7 +9791,7 @@ impl<S: JitState> JitDriver<S> {
     /// `_run_forever`. Propagate the original exception and its bottom-frame
     /// image to the generated portal (`warmspot.py handle_jitexception`).
     fn resume_in_blackhole_control(
-        &mut self,
+        &self,
         fd: &dyn majit_ir::FailDescr,
         rgd: Option<&crate::compile::ResumeGuardDescr>,
         deadframe: Option<&majit_backend::DeadFrame>,
@@ -9869,17 +9869,24 @@ impl<S: JitState> JitDriver<S> {
         // deopt of that loop has to do before it reads the fields.
         let seed_vinfo_ptr = unsafe { &*attempt }.meta.virtualizable_info_ptr();
         let (mut bh, vable_ptr) = {
-            let attempt = unsafe { &mut *attempt };
+            // `cpu` and `metainterp_sd` are the objects every attempt shares
+            // with the template, so no attempt is borrowed while
+            // `blackhole_from_resumedata` allocates.
+            let staticdata = &self.meta_shared.staticdata;
             #[cfg(debug_assertions)]
-            let cpu = attempt.meta.blackhole_cpu();
-            let all_liveness = attempt
-                .meta
-                .staticdata
-                .with_liveness_info(|shared| attempt.liveness_cache.slice(shared));
-            let builder_cell = &attempt.meta.staticdata.blackholeinterpbuilder
-                as *const crate::pyjitpl::SharedBlackholeInterpBuilder;
-            // SAFETY: GIL held; builder_cell is disjoint from the bh_jitdrivers_sd GilCell; the guard is dropped before resume_in_blackhole and no other builder guard is live.
-            let mut bh_builder = unsafe { (*builder_cell).borrow_mut() };
+            let cpu = self.meta_shared.blackhole_cpu();
+            // SAFETY: this thread owns `attempt`, and nothing since it was
+            // last resolved could free it. The borrow of its cache ends with
+            // this statement, which only compares the generation and may
+            // clone an `Arc`. The slice points into that `Arc`'s bytes, not
+            // into the attempt, and only another `slice` call on this cache
+            // or the end of the attempt drops them;
+            // `blackhole_from_resumedata` causes neither.
+            let all_liveness = staticdata.with_liveness_info(|shared| {
+                unsafe { &mut (*attempt).liveness_cache }.slice(shared)
+            });
+            // SAFETY: GIL held; the builder is disjoint from the bh_jitdrivers_sd GilCell; the guard is dropped before resume_in_blackhole and no other builder guard is live.
+            let mut bh_builder = unsafe { staticdata.blackholeinterpbuilder.borrow_mut() };
             #[cfg(debug_assertions)]
             bh_builder.debug_assert_cpu(cpu);
             // SAFETY: the closure only compares Arc identity of the
@@ -9889,22 +9896,19 @@ impl<S: JitState> JitDriver<S> {
             // `finish_setup_descrs_for_jitdrivers`, write `bh_jitdrivers_sd`,
             // run Python, release the GIL, or re-enter the JIT.
             unsafe {
-                attempt
-                    .meta
-                    .staticdata
-                    .with_bh_jitdrivers_sd(|jitdrivers_sd| {
-                        if !std::sync::Arc::ptr_eq(&bh_builder.jitdrivers_sd, jitdrivers_sd) {
-                            Self::sync_bh_builder_jitdrivers_sd(&mut bh_builder, jitdrivers_sd);
-                        }
-                    });
+                staticdata.with_bh_jitdrivers_sd(|jitdrivers_sd| {
+                    if !std::sync::Arc::ptr_eq(&bh_builder.jitdrivers_sd, jitdrivers_sd) {
+                        Self::sync_bh_builder_jitdrivers_sd(&mut bh_builder, jitdrivers_sd);
+                    }
+                });
             }
             // SAFETY: `finish_setup` runs before any compiled code exists, so
             // no guard failure can be resumed while it runs.
-            let vrefinfo = unsafe { attempt.meta.staticdata.virtualref_info_ref() };
+            let vrefinfo = unsafe { staticdata.virtualref_info_ref() };
             // `resume.py blackhole_from_resumedata` decodes and allocates
             // virtuals only: no Python, no `push_jitcode`, no liveness
             // publication.
-            attempt.meta.staticdata.with_jitcodes(|jitcodes| {
+            staticdata.with_jitcodes(|jitcodes| {
                 crate::resume::blackhole_from_resumedata(
                     &mut bh_builder,
                     jitcodes,
@@ -10080,7 +10084,7 @@ impl<S: JitState> JitDriver<S> {
 
     #[cold]
     #[inline(never)]
-    fn restore_crn_from_terminal(&mut self, state: &mut S, compiled_meta: &S::Meta) {
+    fn restore_crn_from_terminal(&self, state: &mut S, compiled_meta: &S::Meta) {
         let layout = state.state_field_layout();
         let (jitcode_index, position, op_live) = {
             let Some(terminal) = self.attempt().meta.blackhole_terminal_scratch.as_ref() else {
@@ -10103,18 +10107,23 @@ impl<S: JitState> JitDriver<S> {
             }
             (terminal.jitcode_index, terminal.position, terminal.op_live)
         };
-        let attempt = self.attempt_mut();
-        let jc = attempt
+        let jc = self
+            .attempt()
             .meta
             .jitcode(jitcode_index)
             .expect("terminal jitcode_index");
-        let terminal = attempt
+        let liveness_info = self.attempt().meta.staticdata.liveness_info();
+        // SAFETY: this thread owns the attempt. The borrow of its cache ends
+        // with this statement, which only compares the generation and may
+        // clone an `Arc`; the slice points into that `Arc`'s bytes.
+        let all_liveness =
+            unsafe { &mut (*self.ensure_attempt()).liveness_cache }.slice(&liveness_info);
+        let terminal = self
+            .attempt()
             .meta
             .blackhole_terminal_scratch
             .as_ref()
             .expect("published terminal image");
-        let liveness_info = attempt.meta.staticdata.liveness_info();
-        let all_liveness = attempt.liveness_cache.slice(&liveness_info);
         writeback_live_state_scalars_from_blackhole(
             state,
             &layout,
@@ -10156,7 +10165,7 @@ impl<S: JitState> JitDriver<S> {
 
     #[cold]
     #[inline(never)]
-    fn fail_blackhole_resume(&mut self, green_key: u64, state: &mut S) -> ! {
+    fn fail_blackhole_resume(&self, green_key: u64, state: &mut S) -> ! {
         state.recover_after_compiled_run();
         self.invalidate_loop(green_key);
         panic!(
@@ -10176,7 +10185,7 @@ impl<S: JitState> JitDriver<S> {
     /// (`restore_crn_from_terminal`).
     #[inline(always)]
     pub fn apply_portal_crn(
-        &mut self,
+        &self,
         state: &mut S,
         compiled_meta: &S::Meta,
         args: &mut ContinueRunningNormallyArgs,
@@ -10222,7 +10231,7 @@ impl<S: JitState> JitDriver<S> {
     #[cold]
     #[inline(never)]
     fn apply_portal_crn_rooted(
-        &mut self,
+        &self,
         state: &mut S,
         compiled_meta: &S::Meta,
         args: &mut ContinueRunningNormallyArgs,
@@ -10236,13 +10245,8 @@ impl<S: JitState> JitDriver<S> {
         } else {
             0
         };
-        if needs_roots
-            && published
-            && let Some(image) = self.attempt_mut().meta.blackhole_terminal_scratch.as_mut()
-        {
-            unsafe {
-                majit_gc::shadow_stack::push_resume_ref_roots(image.registers_r.as_mut_slice());
-            }
+        if needs_roots && published {
+            self.push_terminal_ref_roots();
         }
         if portal_rca_enabled() || crate::has_portal_crn_hooks() {
             self.note_compiled_guard_crn(target_pc, args);
@@ -10279,8 +10283,25 @@ impl<S: JitState> JitDriver<S> {
         }
     }
 
+    /// Root the published terminal image's Ref bank until the caller pops
+    /// the resume roots back to the depth it read before this call. The
+    /// caller leaves the image in `blackhole_terminal_scratch` until then.
+    fn push_terminal_ref_roots(&self) {
+        // SAFETY: this thread owns the attempt. The block registers the
+        // bank's address on the shadow stack and runs nothing else.
+        unsafe {
+            if let Some(image) = (&mut *self.ensure_attempt())
+                .meta
+                .blackhole_terminal_scratch
+                .as_mut()
+            {
+                majit_gc::shadow_stack::push_resume_ref_roots(image.registers_r.as_mut_slice());
+            }
+        }
+    }
+
     pub fn consume_terminal_portal_control(
-        &mut self,
+        &self,
         control: PortalControl,
         state: &mut S,
         compiled_meta: &S::Meta,
@@ -10307,14 +10328,8 @@ impl<S: JitState> JitDriver<S> {
                 terminal: published,
             } => {
                 let terminal_root_depth = majit_gc::shadow_stack::resume_ref_roots_depth();
-                if published
-                    && let Some(image) = self.attempt_mut().meta.blackhole_terminal_scratch.as_mut()
-                {
-                    unsafe {
-                        majit_gc::shadow_stack::push_resume_ref_roots(
-                            image.registers_r.as_mut_slice(),
-                        );
-                    }
+                if published {
+                    self.push_terminal_ref_roots();
                 }
                 let mut finish_word: [i64; 1] = [0];
                 let finish = match &outcome {
@@ -10341,9 +10356,16 @@ impl<S: JitState> JitDriver<S> {
                 }
                 majit_gc::shadow_stack::pop_resume_ref_roots_to(finish_root_depth);
                 if let crate::jitexc::JitException::DoneWithThisFrameRef(_) = &outcome {
-                    self.attempt_mut().meta.back_edge_finish_word = Some(finish_word[0]);
+                    // SAFETY: this thread owns the attempt, resolved here
+                    // after `restore_banked3` ran; one word is stored.
+                    unsafe { &mut *self.ensure_attempt() }
+                        .meta
+                        .back_edge_finish_word = Some(finish_word[0]);
                 } else if let Some(word) = finish {
-                    self.attempt_mut().meta.back_edge_finish_word = Some(word);
+                    // SAFETY: as in the arm above.
+                    unsafe { &mut *self.ensure_attempt() }
+                        .meta
+                        .back_edge_finish_word = Some(word);
                 }
                 let resume = PortalResume::DoneWithThisFrame(Some(
                     self.banks_from_published_terminal(published),
@@ -10356,14 +10378,8 @@ impl<S: JitState> JitDriver<S> {
                 terminal: published,
             } => {
                 let terminal_root_depth = majit_gc::shadow_stack::resume_ref_roots_depth();
-                if published
-                    && let Some(image) = self.attempt_mut().meta.blackhole_terminal_scratch.as_mut()
-                {
-                    unsafe {
-                        majit_gc::shadow_stack::push_resume_ref_roots(
-                            image.registers_r.as_mut_slice(),
-                        );
-                    }
+                if published {
+                    self.push_terminal_ref_roots();
                 }
                 if published
                     && let Some(terminal) = self
@@ -10386,14 +10402,8 @@ impl<S: JitState> JitDriver<S> {
                 terminal: published,
             } => {
                 let terminal_root_depth = majit_gc::shadow_stack::resume_ref_roots_depth();
-                if published
-                    && let Some(image) = self.attempt_mut().meta.blackhole_terminal_scratch.as_mut()
-                {
-                    unsafe {
-                        majit_gc::shadow_stack::push_resume_ref_roots(
-                            image.registers_r.as_mut_slice(),
-                        );
-                    }
+                if published {
+                    self.push_terminal_ref_roots();
                 }
                 let args = Some(self.banks_from_published_terminal(published));
                 let resume = state
@@ -10409,7 +10419,7 @@ impl<S: JitState> JitDriver<S> {
     }
 
     fn finish_portal_control(
-        &mut self,
+        &self,
         control: PortalControl,
         state: &mut S,
         compiled_meta: &S::Meta,
@@ -10433,7 +10443,7 @@ impl<S: JitState> JitDriver<S> {
     /// `warmspot.py` `handle_jitexception` mapping of the raised exception
     /// (`PortalResume` stands in for the raise).
     fn resume_in_blackhole(
-        &mut self,
+        &self,
         fd: &dyn majit_ir::FailDescr,
         rgd: Option<&crate::compile::ResumeGuardDescr>,
         deadframe: Option<&majit_backend::DeadFrame>,
@@ -10451,16 +10461,21 @@ impl<S: JitState> JitDriver<S> {
         self.finish_portal_control(control, state, compiled_meta, target_pc, green_key)
     }
 
+    fn take_portal_resume_scratch(&self) -> Box<ContinueRunningNormallyArgs> {
+        // SAFETY: this thread owns the attempt; the call takes one field or
+        // boxes empty lists, neither on the GC heap.
+        unsafe { &mut *self.ensure_attempt() }
+            .meta
+            .take_portal_resume_scratch()
+    }
+
     /// Fill portal greens from a published terminal image. A
     /// `jitdriver_sd is None` walk (`_handle_jitexception`) publishes
     /// nothing; the old loop kept that raising frame live, so the mapping
     /// still returns with empty green banks.
-    fn banks_from_published_terminal(
-        &mut self,
-        published: bool,
-    ) -> Box<ContinueRunningNormallyArgs> {
+    fn banks_from_published_terminal(&self, published: bool) -> Box<ContinueRunningNormallyArgs> {
         if !published {
-            let mut args = self.attempt_mut().meta.take_portal_resume_scratch();
+            let mut args = self.take_portal_resume_scratch();
             args.copy_green_banks_from(&[], &[], &[]);
             return args;
         }
@@ -10484,13 +10499,13 @@ impl<S: JitState> JitDriver<S> {
                     jc_fallback.as_ref()
                 }
                 None => {
-                    let mut args = self.attempt_mut().meta.take_portal_resume_scratch();
+                    let mut args = self.take_portal_resume_scratch();
                     args.copy_green_banks_from(&[], &[], &[]);
                     return args;
                 }
             },
         };
-        let mut args = self.attempt_mut().meta.take_portal_resume_scratch();
+        let mut args = self.take_portal_resume_scratch();
         match (
             jc.merge_point_green_regs(),
             self.attempt().meta.blackhole_terminal_scratch.as_ref(),
@@ -11359,7 +11374,7 @@ impl<S: JitState> JitDriver<S> {
     }
 
     fn sync_before(
-        &mut self,
+        &self,
         state: &mut S,
         meta: &S::Meta,
         virtualizable: Option<&JitDriverVar>,
@@ -11396,8 +11411,12 @@ impl<S: JitState> JitDriver<S> {
         recording: *mut TraceAttempt<S>,
         info: Option<&VirtualizableInfo>,
     ) -> bool {
-        let attempt = unsafe { &mut *recording };
-        if attempt.meta.tracing.is_none() {
+        // SAFETY: this and the blocks below. `recording` is this thread's own
+        // attempt with an open trace, whose recorder is a suspended caller;
+        // see `restore_trace_vable_ptr_at_recording` for why it stays
+        // allocated. Each block reads or stores fields of it and ends before
+        // the next `state` hook runs.
+        if unsafe { &*recording }.meta.tracing.is_none() {
             return true;
         }
 
@@ -11407,8 +11426,11 @@ impl<S: JitState> JitDriver<S> {
         // `VirtualizableInfo.name` is the canonical identifier declared via
         // `virtualizable!(name = "...")`, so we can feed it straight to the
         // interpreter hooks without going through the descriptor.
-        attempt.meta.set_vable_ptr(std::ptr::null());
-        attempt.meta.set_vable_array_lengths(Vec::new());
+        unsafe {
+            let attempt = &mut *recording;
+            attempt.meta.set_vable_ptr(std::ptr::null());
+            attempt.meta.set_vable_array_lengths(Vec::new());
+        }
         if let Some(info) = info {
             if let Some(ptr) = state.virtualizable_heap_ptr(meta, &info.name, info) {
                 // The compiled entry's own vable (`compile.py`
@@ -11417,7 +11439,9 @@ impl<S: JitState> JitDriver<S> {
                 // box (`virtualizable.py` `tracing_before_residual_call` /
                 // `tracing_after_residual_call`); entering compiled code for
                 // another frame must not retarget `TraceCtx.virtualizable_heap_ptr`.
-                attempt.meta.set_vable_ptr(ptr.cast_const());
+                unsafe { &mut *recording }
+                    .meta
+                    .set_vable_ptr(ptr.cast_const());
             }
             // Fallback cache for layouts that cannot expose array length on
             // the heap object alone (header-less embedded arrays). Unused in
@@ -11427,7 +11451,9 @@ impl<S: JitState> JitDriver<S> {
             let fallback_lengths = state
                 .virtualizable_array_lengths(meta, &info.name, info)
                 .unwrap_or_default();
-            attempt.meta.set_vable_array_lengths(fallback_lengths);
+            unsafe { &mut *recording }
+                .meta
+                .set_vable_array_lengths(fallback_lengths);
         }
         true
     }
@@ -11478,6 +11504,12 @@ impl<S: JitState> JitDriver<S> {
         recording: *mut TraceAttempt<S>,
         saved: &SavedVablePtr,
     ) {
+        // SAFETY: a compiled entry carries `recording` across its run. The
+        // attempt had an open trace when the pointer was read, and the recorder
+        // that closes the trace is a caller of that entry. A nested trace parks
+        // this attempt and restores it, and `drop_idle_base_attempt` skips one
+        // that is recording, so it is still allocated. The block stores the
+        // vable pointer and its root, and allocates nothing on the GC heap.
         let attempt = unsafe { &mut *recording };
         match saved.current() {
             Some(ptr) => {
@@ -11493,7 +11525,7 @@ impl<S: JitState> JitDriver<S> {
         }
     }
 
-    fn restore_trace_vable_ptr(&mut self, saved: &SavedVablePtr) {
+    fn restore_trace_vable_ptr(&self, saved: &SavedVablePtr) {
         Self::restore_trace_vable_ptr_at(self.recording_attempt_ptr(), saved);
     }
 
@@ -11501,7 +11533,7 @@ impl<S: JitState> JitDriver<S> {
     /// virtualizable red, and for the same reason. Restores the recording
     /// context's virtualizable pointer saved before that `sync_before`.
     fn sync_after(
-        &mut self,
+        &self,
         state: &mut S,
         meta: &S::Meta,
         virtualizable: Option<&JitDriverVar>,
@@ -11741,7 +11773,7 @@ impl<S: JitState> JitDriver<S> {
     /// loops live on `jitdrivers_sd`; this does not mint a MetaInterp.
     #[inline]
     pub fn run_compiled_detailed_with_values_on_driver(
-        &mut self,
+        &self,
         jd_no: usize,
         green_key: u64,
         live_values: &[crate::Value],
@@ -11761,7 +11793,7 @@ impl<S: JitState> JitDriver<S> {
     /// not mint a MetaInterp.
     #[inline]
     pub fn run_compiled_detailed_with_token_on_driver(
-        &mut self,
+        &self,
         green_key: u64,
         token: &std::sync::Arc<majit_backend::JitCellToken>,
         live_values: &[crate::Value],
@@ -11787,7 +11819,7 @@ impl<S: JitState> JitDriver<S> {
     /// Does not mint a MetaInterp.
     #[inline]
     pub fn handle_executed_frame_detailed(
-        &mut self,
+        &self,
         green_key: u64,
         frame: majit_backend::DeadFrame,
     ) -> crate::pyjitpl::CompileResult {
@@ -11799,7 +11831,7 @@ impl<S: JitState> JitDriver<S> {
     /// shared `jitdrivers_sd`; the thread's MetaInterp is not allocated
     /// (`bound_reached` constructs it only after confirm).
     pub fn bound_reached_prelude(
-        &mut self,
+        &self,
         jd_no: usize,
         greens: &[i64],
         green_types: &[majit_ir::GreenType],
@@ -11944,7 +11976,7 @@ impl<S: JitState> JitDriver<S> {
     /// the outcome. For guard failures, returns raw exit data without any
     /// state restoration — the caller processes it via handle_fail().
     pub fn run_compiled_detailed_with_bridge_keyed(
-        &mut self,
+        &self,
         green_key: u64,
         target_pc: usize,
         state: &mut S,
@@ -11982,7 +12014,7 @@ impl<S: JitState> JitDriver<S> {
     /// `EnterJitAssembler(procedure_token, *args)`, and `execute_assembler`
     /// runs it and keeps it alive without asking the cell again.
     pub fn run_compiled_detailed_with_bridge_token(
-        &mut self,
+        &self,
         green_key: u64,
         procedure_token: &std::sync::Arc<majit_backend::JitCellToken>,
         target_pc: usize,
@@ -12269,7 +12301,7 @@ impl<S: JitState> JitDriver<S> {
     /// `cpu.invalidate_loop` runs on the token filed on this driver's
     /// WarmEnterState (`JitDriver::index`). Compile-time
     /// `MetaInterp::invalidate_loop` still reads `get_procedure_token`.
-    pub fn invalidate_loop(&mut self, green_key: u64) {
+    pub fn invalidate_loop(&self, green_key: u64) {
         self.meta_shared
             .invalidate_loop_on_driver(self.index().unwrap_or(0), green_key);
     }
@@ -12531,7 +12563,7 @@ impl<S: JitState> JitDriver<S> {
     /// bound on this driver's WarmEnterState (`JitDriver::index`).
     #[inline]
     pub fn maybe_compile_and_run_step(
-        &mut self,
+        &self,
         resolved: ResolvedJitCell,
         code_slot: usize,
         pc: usize,
@@ -12556,7 +12588,7 @@ impl<S: JitState> JitDriver<S> {
     /// `jd_no`. WarmEnterState is shared; this does not mint a MetaInterp.
     #[inline]
     pub fn maybe_compile_and_run_step_on_driver(
-        &mut self,
+        &self,
         jd_no: usize,
         resolved: ResolvedJitCell,
         code_slot: usize,
@@ -12583,7 +12615,7 @@ impl<S: JitState> JitDriver<S> {
     /// `increment_function_threshold` is bound on this driver's
     /// WarmEnterState (`JitDriver::index`).
     pub fn function_entry_step(
-        &mut self,
+        &self,
         resolved: ResolvedJitCell,
         code_slot: usize,
         pc: usize,
@@ -12605,7 +12637,7 @@ impl<S: JitState> JitDriver<S> {
     /// `jd_no`. WarmEnterState is shared; this does not mint a MetaInterp.
     #[inline]
     pub fn function_entry_step_on_driver(
-        &mut self,
+        &self,
         jd_no: usize,
         resolved: ResolvedJitCell,
         code_slot: usize,
@@ -19079,7 +19111,7 @@ mod tests {
     #[test]
     fn run_compiled_detailed_with_bridge_token_skips_build_meta_once_descriptor_cached() {
         let _test_gil = crate::test_gil();
-        let (mut driver, hash, _key) = confirm_enter_jit_hook_compiled_loop(10);
+        let (driver, hash, _key) = confirm_enter_jit_hook_compiled_loop(10);
         let token = driver
             .runnable_procedure_token(hash)
             .expect("the cell still holds a this-driver token");
