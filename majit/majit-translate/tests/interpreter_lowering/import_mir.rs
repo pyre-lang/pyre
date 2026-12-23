@@ -945,7 +945,7 @@ fn raising_op_result_does_not_flow_into_exception_link() {
     );
 }
 
-/// `oefmt` calls `expected_fmt_arg` with `'T'` and with
+/// `oefmt` calls `expected_fmt_arg` with
 /// `formats[i].chars().next().unwrap()`. A Rust `char` is `UniChar`
 /// (`builtin_unichr` / `IntegerRepr.rtype_unichr`); an int code point from
 /// `Utf8StringIterator.next` (`rutf8.py`) is not. Call-site arguments
@@ -1008,7 +1008,8 @@ fn oefmt_expected_fmt_arg_args_come_from_unichr_or_char_const() {
             }
         }
     }
-    assert!(calls >= 2, "oefmt must call expected_fmt_arg, got {calls}");
+    // The one site is the mismatch panic of the format walk.
+    assert_eq!(calls, 1, "oefmt must call expected_fmt_arg once");
     assert!(
         bad.is_empty(),
         "expected_fmt_arg args must be unichr or a char constant: {bad:#?}"

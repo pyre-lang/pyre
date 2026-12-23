@@ -1005,7 +1005,7 @@ pub fn ll_strhash_bytes(bytes: &[u8]) -> isize {
 /// real zero digest becomes `29872897` and is stored in `STR.hash`.
 #[inline(never)]
 #[majit_macros::dont_look_inside]
-fn _ll_strhash(s: *mut crate::unicodeobject::Utf8Str) -> isize {
+pub(crate) fn _ll_strhash(s: *mut crate::unicodeobject::Utf8Str) -> isize {
     let bytes = unsafe { crate::unicodeobject::utf8_payload_bytes(s) };
     let x = ll_strhash_bytes(bytes);
     str_hash_slot(s).store(x, std::sync::atomic::Ordering::Relaxed);

@@ -1264,7 +1264,9 @@ pub fn prebuilt_str_storage_bytes(bytes: &[u8]) -> *mut UnicodeValueStorage {
         return p as *mut UnicodeValueStorage;
     }
     let p = alloc_utf8_payload_immortal(bytes);
-    let _ = crate::lowlevel_string::ll_strhash(p);
+    // Precompute the hash. A fresh block's memo reads 0, so this is the arm
+    // `ll_strhash` takes, without its function-pointer operand.
+    let _ = crate::lowlevel_string::_ll_strhash(p);
     cache.insert(bytes.to_vec(), p as usize);
     p
 }

@@ -2385,34 +2385,28 @@ pub(crate) unsafe fn w_code_fill_wrapped_consts(obj: PyObjectRef, constants: &[P
     }
 }
 
+/// Copy the slots of one `PyCode` table into the same table of another. A null
+/// source slot leaves the destination slot alone. `FixedObjectArray::set_ref`'s
+/// barrier is not a collection point, so neither table needs a root.
+unsafe fn copy_code_slots(dst: *mut FixedObjectArray, src: *mut FixedObjectArray) {
+    let (dst, src) = unsafe { (&mut *dst, &*src) };
+    for index in 0..dst.len().min(src.len()) {
+        let value = src.load_atomic(index, std::sync::atomic::Ordering::Acquire);
+        if !value.is_null() {
+            dst.set_ref(index, value);
+        }
+    }
+}
+
 /// Preserve the existing wrapped constant array when `code.replace()` changes
 /// fields other than `co_consts`. PyPy copies its already-wrapped list; pyre
 /// copies those same eager slot identities into the newly built wrapper.
 unsafe fn w_code_copy_const_slots(dst: PyObjectRef, src: PyObjectRef) {
-    let roots = pyre_object::gc_roots::push_roots();
-    let root_base = roots.publish(&[dst, src]);
-    roots.normalize(root_base, 2);
-    let dst = roots.get(root_base);
-    let src = roots.get(root_base + 1);
-    let dst_code = unsafe { &*(dst as *const PyCode) };
-    let src_code = unsafe { &*(src as *const PyCode) };
-    if dst_code.co_consts_w.is_null() || src_code.co_consts_w.is_null() {
+    let (dst, src) = unsafe { (&*(dst as *const PyCode), &*(src as *const PyCode)) };
+    if dst.co_consts_w.is_null() || src.co_consts_w.is_null() {
         return;
     }
-    let n = unsafe {
-        (&*dst_code.co_consts_w)
-            .len()
-            .min((&*src_code.co_consts_w).len())
-    };
-    for index in 0..n {
-        let src_table = unsafe { (*(roots.get(root_base + 1) as *const PyCode)).co_consts_w };
-        let value =
-            unsafe { (&*src_table).load_atomic(index, std::sync::atomic::Ordering::Acquire) };
-        if !value.is_null() {
-            let dst_table = unsafe { (*(roots.get(root_base) as *const PyCode)).co_consts_w };
-            unsafe { (&mut *dst_table).set_ref(index, value) };
-        }
-    }
+    unsafe { copy_code_slots(dst.co_consts_w, src.co_consts_w) };
 }
 
 /// Preserve interned `co_names_w` identities when `code.replace()` leaves
@@ -2423,27 +2417,8 @@ unsafe fn w_code_copy_const_slots(dst: PyObjectRef, src: PyObjectRef) {
 /// A null source slot is not installed over the destination's constructor
 /// intern.
 unsafe fn w_code_copy_name_slots(dst: PyObjectRef, src: PyObjectRef) {
-    let roots = pyre_object::gc_roots::push_roots();
-    let root_base = roots.publish(&[dst, src]);
-    roots.normalize(root_base, 2);
-    let dst = roots.get(root_base);
-    let src = roots.get(root_base + 1);
-    let dst_code = unsafe { &*(dst as *const PyCode) };
-    let src_code = unsafe { &*(src as *const PyCode) };
-    let n = unsafe {
-        (&*dst_code.co_names_w)
-            .len()
-            .min((&*src_code.co_names_w).len())
-    };
-    for index in 0..n {
-        let src_table = unsafe { (*(roots.get(root_base + 1) as *const PyCode)).co_names_w };
-        let value =
-            unsafe { (&*src_table).load_atomic(index, std::sync::atomic::Ordering::Acquire) };
-        if !value.is_null() {
-            let dst_table = unsafe { (*(roots.get(root_base) as *const PyCode)).co_names_w };
-            unsafe { (&mut *dst_table).set_ref(index, value) };
-        }
-    }
+    let (dst, src) = unsafe { (&*(dst as *const PyCode), &*(src as *const PyCode)) };
+    unsafe { copy_code_slots(dst.co_names_w, src.co_names_w) };
 }
 
 /// `space.new_interned_w_str(w_u)` / `space.new_interned_str(aname)` for one
@@ -2498,30 +2473,10 @@ unsafe fn w_code_fill_names_from_tuple(obj: PyObjectRef, names: PyObjectRef) {
 
 /// Share the `co_varnames` payloads when `code.replace()` leaves
 /// `co_varnames` alone: `PyCode.__init__` is handed the same list. The slots
-/// are `STR` pointers; the copy itself is the one of
-/// [`w_code_copy_name_slots`].
+/// are `STR` pointers.
 unsafe fn w_code_copy_varname_slots(dst: PyObjectRef, src: PyObjectRef) {
-    let roots = pyre_object::gc_roots::push_roots();
-    let root_base = roots.publish(&[dst, src]);
-    roots.normalize(root_base, 2);
-    let dst = roots.get(root_base);
-    let src = roots.get(root_base + 1);
-    let dst_code = unsafe { &*(dst as *const PyCode) };
-    let src_code = unsafe { &*(src as *const PyCode) };
-    let n = unsafe {
-        (&*dst_code.co_varnames)
-            .len()
-            .min((&*src_code.co_varnames).len())
-    };
-    for index in 0..n {
-        let src_table = unsafe { (*(roots.get(root_base + 1) as *const PyCode)).co_varnames };
-        let value =
-            unsafe { (&*src_table).load_atomic(index, std::sync::atomic::Ordering::Acquire) };
-        if !value.is_null() {
-            let dst_table = unsafe { (*(roots.get(root_base) as *const PyCode)).co_varnames };
-            unsafe { (&mut *dst_table).set_ref(index, value) };
-        }
-    }
+    let (dst, src) = unsafe { (&*(dst as *const PyCode), &*(src as *const PyCode)) };
+    unsafe { copy_code_slots(dst.co_varnames, src.co_varnames) };
 }
 
 /// Install `co_varnames` from the tuple `CodeType.__new__` / `code.replace`
