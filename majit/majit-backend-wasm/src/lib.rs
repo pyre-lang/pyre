@@ -395,19 +395,23 @@ fn classify_inline_install_error(error: &BackendError) {
     }
 }
 
-/// Above this many exits, duplicating a parameter bridge arm at every guard is
-/// larger and slower to compile than the shared frame-entry epilogue.
-///
-/// The parameter arm is the right shape for the small hot loops it was added
-/// for: once a bridge exists it tail-calls it without spilling through the
-/// frame.  Large application-level traces are different.  Each guard carries
-/// a cell load, an indirect-call arm containing every live fail argument, and
-/// the ordinary spill fallback; the two ~850-guard modules in
-/// `pickle_terminal_raise_resume` grew by 78KB and made host Cranelift spend
-/// about 100ms more compiling paths which acquired no bridge. Keep the fast
-/// arm for ordinary traces and use the one shared frame dispatch once that
-/// replication is no longer bounded.
+/// Above this many exits, a merge into an owner whose guards carry parameter
+/// arms is refused. The arms repeat every live fail argument at every guard:
+/// the two ~850-guard modules in `pickle_terminal_raise_resume` grew by 78KB
+/// and made host Cranelift spend about 100ms more compiling paths which
+/// acquired no bridge.
 const MAX_BRIDGE_PARAM_GUARDS: usize = 256;
+
+/// A trace born with more exits than this enters its guards' bridges through
+/// the frame and one shared epilogue instead of a parameter arm per guard.
+///
+/// The arm is for small hot loops, where a bridge crossing skips the frame
+/// spill. In a larger trace most arms acquire no bridge and only add code for
+/// the host to compile. Retired instructions over the 662 wasm fixtures,
+/// against a limit of 256: mean -0.2%, best -6.2%, and no loss above 1%.
+/// Limits of 32, 48 and 64 have a lower mean but slow
+/// `foriter_exempt_nested_foriter` down by 8.8%.
+const MAX_PARAM_DISPATCH_BIRTH_GUARDS: usize = 96;
 static TRACE_ENTRY_CENSUS_FORCED: AtomicBool = AtomicBool::new(false);
 
 /// One compiled trace's guest-memory entry counters.  The generated module
@@ -547,7 +551,7 @@ fn bridge_param_dispatch_profitable(guard_count: usize) -> bool {
 }
 
 fn bridge_param_dispatch_for(guard_count: usize) -> bool {
-    bridge_param_dispatch_profitable(guard_count)
+    guard_count <= MAX_PARAM_DISPATCH_BIRTH_GUARDS
 }
 
 /// Read a `BRIDGE_DIAG` tally (saturating index). Surfaced to the host through
@@ -4431,10 +4435,10 @@ impl WasmBackend {
             .collect();
         let merged_guard_count = own_guard_count + region_guard_counts.iter().sum::<usize>();
         if inputs.bridge_param_dispatch && !bridge_param_dispatch_profitable(merged_guard_count) {
-            // compile_bridge has already published functions with the source
-            // guards' parameter ABI. Flipping this flag would call those
-            // functions with the frame-only type and trap. Retain the existing
-            // owner and out-of-line bridge instead of growing past the bound.
+            // compile_bridge has already published functions with the owner
+            // guards' parameter ABI, so those arms cannot move to the shared
+            // frame-entry epilogue. Retain the existing owner and out-of-line
+            // bridge instead of growing past the bound.
             return Err(BackendError::Unsupported(
                 "wasm backend: merged owner exceeds parameter-bridge guard limit".into(),
             ));
@@ -4550,16 +4554,16 @@ impl WasmBackend {
             .enumerate()
             .map(|(index, g)| {
                 let mut region_start = own_guard_count;
-                let trace_id = inputs
+                let (trace_id, param_dispatch) = inputs
                     .inlined_bridges
                     .iter()
                     .zip(&region_guard_counts)
                     .find_map(|(region, &count)| {
                         let contains = (region_start..region_start + count).contains(&index);
                         region_start += count;
-                        contains.then_some(region.trace_id)
+                        contains.then_some((region.trace_id, region.param_dispatch))
                     })
-                    .unwrap_or(compiled.trace_id);
+                    .unwrap_or((compiled.trace_id, inputs.bridge_param_dispatch));
                 let previous = compiled.fail_descrs.borrow().iter().find_map(|descr| {
                     descr
                         .meta_descr
@@ -4601,7 +4605,7 @@ impl WasmBackend {
                     param_dispatch: previous
                         .as_ref()
                         .map(|descr| descr.param_dispatch)
-                        .unwrap_or(inputs.bridge_param_dispatch),
+                        .unwrap_or(param_dispatch),
                     bridge_slot: std::sync::atomic::AtomicU32::new(
                         previous
                             .as_ref()
@@ -6465,6 +6469,10 @@ impl majit_backend::Backend for WasmBackend {
                 wide_slot: external_jump_wide_slot,
                 wide_arity: external_jump_wide_arity,
             });
+        let guard_exit_count = codegen::guard_exit_count(inputargs, ops);
+        // This trace's guards keep this convention for life, in a module of
+        // their own or merged into the owner's.
+        let bridge_param_dispatch = bridge_param_dispatch_for(guard_exit_count);
         // Set by the inline block below to the owner of a merge candidate whose
         // merge waits on `INLINE_TRIP_THRESHOLD` entries into this bridge.
         let mut defer_inline: Option<(Arc<JitCellToken>, u32, bool, Option<majit_ir::DescrRef>)> =
@@ -6674,6 +6682,7 @@ impl majit_backend::Backend for WasmBackend {
                             source_fail_index: merged_fail_index,
                             external_jump: region_external.clone(),
                             outside_loop,
+                            param_dispatch: bridge_param_dispatch,
                             trace_id: self.trace_counter.load(Ordering::Relaxed),
                             inputargs: inputargs.iter().cloned().collect(),
                             ops: ops_owned.clone(),
@@ -6781,6 +6790,7 @@ impl majit_backend::Backend for WasmBackend {
                 // preamble) cannot change later. Install still ORs in any
                 // outside sibling that landed first.
                 outside_loop,
+                param_dispatch: bridge_param_dispatch,
                 trace_id,
                 inputargs: inputargs.iter().cloned().collect(),
                 ops: ops_owned.clone(),
@@ -6796,14 +6806,12 @@ impl majit_backend::Backend for WasmBackend {
             register_pending_inline(&mut asm_resources, owner, region, owner_module_bytes, remap)
         });
 
-        let guard_exit_count = codegen::guard_exit_count(inputargs, ops);
         let base = 0u32;
         // `rpython/jit/backend/model.py invalidate_loop`: a bridge compiled after an
         // invalidation starts valid; only a later invalidation may kill its
         // `GUARD_NOT_INVALIDATED` operations.
         let bridge_flag = original_token.mint_bridge_invalidation_flag();
         let (bridge_cells_base, bridge_cells_owner) = codegen::alloc_bridge_cells(guard_exit_count);
-        let bridge_param_dispatch = bridge_param_dispatch_for(guard_exit_count);
         let mut module_inputs = codegen::ModuleBuildInputs {
             inputargs: inputargs.iter().cloned().collect(),
             ops: ops_owned.clone(),
@@ -7824,6 +7832,7 @@ mod tests {
                 source_fail_index: 0,
                 external_jump: None,
                 outside_loop: false,
+                param_dispatch: false,
                 trace_id: 1,
                 inputargs: Vec::new(),
                 ops: Vec::new(),
@@ -8301,6 +8310,10 @@ mod tests {
         assert!(bridge_param_dispatch_profitable(MAX_BRIDGE_PARAM_GUARDS));
         assert!(!bridge_param_dispatch_profitable(
             MAX_BRIDGE_PARAM_GUARDS + 1
+        ));
+        assert!(bridge_param_dispatch_for(MAX_PARAM_DISPATCH_BIRTH_GUARDS));
+        assert!(!bridge_param_dispatch_for(
+            MAX_PARAM_DISPATCH_BIRTH_GUARDS + 1
         ));
     }
 

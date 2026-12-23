@@ -1508,8 +1508,10 @@ pub struct CompiledWasmLoop {
     pub guard_fail_arg_advanced: Vec<Vec<bool>>,
     /// Number of fail arguments for every guard/finish exit in this trace.
     pub guard_fail_arg_counts: Vec<usize>,
-    /// Whether this module transfers a compiled bridge's fail arguments as
-    /// wasm call parameters instead of reloading their positional frame slots.
+    /// Whether this loop's own guards transfer a compiled bridge's fail
+    /// arguments as wasm call parameters instead of reloading their positional
+    /// frame slots. A merged region's guards keep their
+    /// [`WasmFailDescr::param_dispatch`].
     pub bridge_param_dispatch: bool,
     /// Post-intern module inputs retained for a loop re-emission. Entry
     /// bridges store `None` because they tail-call another loop.
