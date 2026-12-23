@@ -49,7 +49,8 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 BASELINE = ROOT / "majit" / "gc-root-brackets.baseline.json"
-EXAMPLE = ROOT / "target" / "release" / "examples" / "gc-root-reachability"
+EXE_SUFFIX = ".exe" if os.name == "nt" else ""
+EXAMPLE = ROOT / "target" / "release" / "examples" / f"gc-root-reachability{EXE_SUFFIX}"
 
 # Every production LLBC crate. Donors join the call graph; only subject
 # bodies are walked. `gc_ptr_type_ids` now also reads `register_module` /
