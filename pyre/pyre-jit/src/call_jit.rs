@@ -1786,6 +1786,11 @@ fn run_python_portal_abort_blackhole(
         }
         replaced
     };
+    let root_brackets = driver
+        .pending_abort_blackhole_mut()
+        .map(|pending| std::mem::take(&mut pending.root_brackets))
+        .unwrap_or_default();
+    let reopened = pyre_jit_trace::trace::ReopenedRootBrackets::reopen(root_brackets);
     let resume = driver.run_pending_abort_blackhole_configured(
         jit_state,
         env,
@@ -1794,6 +1799,7 @@ fn run_python_portal_abort_blackhole(
         Some(&set_topframeref as &dyn Fn(i64)),
         Some(&finish_level as &dyn Fn(i64, majit_metainterp::blackhole::LevelExit) -> Option<i64>),
     );
+    drop(reopened);
     reload_live_topframeref_after_blackhole_drive(ec);
     resume
 }

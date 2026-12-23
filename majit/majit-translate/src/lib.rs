@@ -1974,6 +1974,7 @@ mod target_fnaddr_manifest_tests {
                 owner_module_path: None,
                 registered_external: registered,
                 registered_external_owner: owner.map(str::to_string),
+                leaves_caller_roots: false,
             }
         }
         let path = "rustpython_unicode::classify::is_decimal";
@@ -2297,6 +2298,10 @@ fn symbolic_target_decl_from(
         owner_module_path: identity.owner_module_path,
         registered_external: false,
         registered_external_owner: None,
+        leaves_caller_roots: {
+            let identity = crate::front::mir::scope_owner_identity(llbc, fd);
+            llbc.is_stack_leaves_above_fn(&identity) || llbc.is_stack_returns_index_fn(&identity)
+        },
     }
 }
 
@@ -4158,6 +4163,7 @@ mod ty_shape_tests {
                 owner_module_path: None,
                 registered_external: false,
                 registered_external_owner: None,
+                leaves_caller_roots: false,
             }
         }
         let mut paths = std::collections::BTreeSet::new();

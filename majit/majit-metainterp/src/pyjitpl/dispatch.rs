@@ -3320,6 +3320,23 @@ where
         }
     }
 
+    /// `metainterp.last_exc_value` at the end of a walk. The field is a copy
+    /// the collector does not see; `last_exception_box` is the same exception
+    /// and is forwarded. `clear_exception` nulls only the field, so a null
+    /// field means there is no exception, whatever the box holds.
+    pub(super) fn live_last_exc_value(&self, ctx: &TraceCtx) -> i64 {
+        if self.last_exception_value == 0 {
+            return 0;
+        }
+        match self
+            .last_exception_box
+            .and_then(|exc_box| ctx.concrete_of_opref(exc_box))
+        {
+            Some(Value::Ref(majit_ir::GcRef(ptr))) if ptr != 0 => ptr as i64,
+            _ => self.last_exception_value,
+        }
+    }
+
     fn unwind_to_exception_handler(&mut self, ctx: &mut TraceCtx) -> TraceAction {
         const SIZE_LIVE_OP: usize = majit_jitcode::liveness::OFFSET_SIZE + 1;
 
@@ -5789,9 +5806,10 @@ where
     let mut machine = JitCodeMachine::<S, _>::with_framestack(&mut standalone.frames, &[], &[]);
     machine.set_outer_program_pc(outer_pc);
     let action = machine.run_to_end(ctx, sym, runtime);
+    let last_exc_value = machine.live_last_exc_value(ctx);
     drop(machine);
 
-    publish_walk_abort_handoff(ctx, &action, &mut standalone);
+    publish_walk_abort_handoff(ctx, &action, &mut standalone, last_exc_value);
     action
 }
 
@@ -5840,14 +5858,16 @@ pub fn publish_walk_abort_handoff(
     ctx: &mut TraceCtx,
     action: &TraceAction,
     standalone: &mut StandaloneFrameStack,
+    last_exc_value: i64,
 ) {
-    publish_walk_abort_handoff_from_frames(ctx, action, &mut standalone.frames);
+    publish_walk_abort_handoff_from_frames(ctx, action, &mut standalone.frames, last_exc_value);
 }
 
 fn publish_walk_abort_handoff_from_frames(
     ctx: &mut TraceCtx,
     action: &TraceAction,
     frames: &mut MIFrameStack,
+    last_exc_value: i64,
 ) {
     if matches!(
         action,
@@ -5988,6 +6008,7 @@ fn publish_walk_abort_handoff_from_frames(
                 }
             }
             ctx.aborted_framestack = Some(std::mem::take(frames));
+            ctx.aborted_last_exc_value = last_exc_value;
         }
     }
 }
@@ -6121,8 +6142,9 @@ where
     let mut machine = JitCodeMachine::<S, _>::with_framestack(&mut standalone.frames, &[], &[]);
     machine.set_outer_program_pc(outer_program_pc);
     let action = machine.run_to_end(ctx, sym, runtime);
+    let last_exc_value = machine.live_last_exc_value(ctx);
     drop(machine);
-    publish_walk_abort_handoff(ctx, &action, &mut standalone);
+    publish_walk_abort_handoff(ctx, &action, &mut standalone, last_exc_value);
     action
 }
 
@@ -6206,8 +6228,9 @@ where
     let mut machine = JitCodeMachine::<S, _>::with_framestack(frames, &[], &[]);
     machine.set_outer_program_pc(header_pc);
     let action = machine.run_to_end(ctx, sym, runtime);
+    let last_exc_value = machine.live_last_exc_value(ctx);
     drop(machine);
-    publish_walk_abort_handoff_from_frames(ctx, &action, frames);
+    publish_walk_abort_handoff_from_frames(ctx, &action, frames, last_exc_value);
     action
 }
 
@@ -6970,7 +6993,7 @@ mod tests {
         frame.pc = 0;
         standalone.frames.push(frame);
 
-        publish_walk_abort_handoff(&mut ctx, &TraceAction::Abort, &mut standalone);
+        publish_walk_abort_handoff(&mut ctx, &TraceAction::Abort, &mut standalone, 0);
         let resumed = ctx
             .aborted_framestack
             .expect("abort publishes the framestack");
@@ -11779,6 +11802,42 @@ mod tests {
                 .any(|op| op.opcode == OpCode::GuardValue),
             "catch handler must see last_exc_value after residual-call unwind"
         );
+    }
+
+    /// `blackhole.py convert_and_run_from_pyjitpl` puts `last_exc_value` on the
+    /// first blackhole frame: a walk that stops between `catch_exception` and
+    /// `last_exc_value/>r` resumes at an opcode that reads it.
+    #[test]
+    fn abort_after_a_caught_exception_publishes_the_exception() {
+        let _test_gil = crate::test_gil();
+        let mut asm = majit_jitcode::codewriter::assembler::Assembler::new();
+        let mut builder = JitCodeBuilder::new();
+        let handler = builder.new_label();
+        let fn_idx = builder.add_fn_ptr(residual_void_raises as *const ());
+        builder.residual_call_void_canonical_via_target_with_effect_info(
+            fn_idx,
+            &[],
+            residual_effect(majit_ir::descr::ExtraEffect::CanRaise),
+        );
+        builder.live(&mut asm, &[], &[], &[]);
+        builder.catch_exception(handler);
+        builder.mark_label(handler);
+        let handler_pc = builder.current_pos();
+        builder.last_exc_value(0);
+        builder.live(&mut asm, &[], &[0], &[]);
+        builder.ref_guard_value(0);
+        let jitcode = builder.finish();
+
+        let mut ctx = context_with_liveness(&[], &asm);
+        ctx.trace_limit = 1;
+        let action = trace_jitcode(&mut ctx, &mut DummySym, &jitcode, 0, |_pc| 0);
+        crate::blackhole::BH_LAST_EXC_VALUE.with(|c| c.set(0));
+        assert!(matches!(action, TraceAction::Abort), "got {action:?}");
+        let frames = ctx.aborted_framestack.as_ref().expect("live frames");
+        assert_eq!(frames.frames.last().unwrap().pc, handler_pc);
+        let exc = ctx.aborted_last_exc_value;
+        assert_ne!(exc, 0, "the caught exception goes with the frames");
+        assert_eq!(unsafe { *(exc as *const usize) }, 0xc1a55);
     }
 
     /// A funcptr read from a runtime register cannot be found by the static

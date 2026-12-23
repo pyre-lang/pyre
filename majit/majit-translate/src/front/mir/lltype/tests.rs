@@ -7987,6 +7987,94 @@ fn ensure_enum_variant_instance_layout_pair_slice_has_len() {
     );
 }
 
+/// `Option<Kind>` of a fieldless `Kind` stores the tag: the instance layout's
+/// `__pos_0` is an integer of the tag's width, not a pointer word the GC
+/// would trace.
+#[test]
+fn ensure_enum_variant_instance_layout_fieldless_enum_payload_is_the_tag() {
+    use crate::codewriter::call::StructLayoutTable;
+    use majit_ir::descr::ArrayFlag;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::rc::Rc;
+
+    let tvar = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
+    let option_decl = serde_json::json!({
+        "def_id": 0,
+        "item_meta": item_meta_json(&["core", "option", "Option"], "", false),
+        "kind": {"Enum": [
+            {"name": "None", "fields": [],
+             "discriminant": {"Scalar": {"Signed": ["Isize", "0"]}}},
+            {"name": "Some", "fields": [{"name": null, "ty": tvar, "attr_info": null}],
+             "discriminant": {"Scalar": {"Signed": ["Isize", "1"]}}}
+        ]}
+    });
+    let kind_decl = serde_json::json!({
+        "def_id": 1,
+        "item_meta": item_meta_json(&["engine", "e", "Kind"], "", false),
+        "kind": {"Enum": [
+            {"name": "A", "fields": [],
+             "discriminant": {"Scalar": {"Unsigned": ["U8", "0"]}}},
+            {"name": "B", "fields": [],
+             "discriminant": {"Scalar": {"Unsigned": ["U8", "1"]}}}
+        ]},
+        "layout": [{
+            "key": "fixture-target",
+            "value": {
+                "size": 1,
+                "align": 1,
+                "discriminator": {"Branch": {"offset": 0, "int_ty": {"Unsigned": "U8"}}},
+                "variant_layouts": [{"field_offsets": []}, {"field_offsets": []}],
+                "repr": {"transparent": false}
+            }
+        }]
+    });
+    let llbc = llbc_with_types("fixture", vec![option_decl, kind_decl], vec![]);
+    let adt = |id: u64, types: Vec<serde_json::Value>| {
+        serde_json::json!({"Adt": {
+            "id": id,
+            "generics": {
+                "regions": [], "types": types, "const_generics": [], "trait_refs": []
+            }
+        }})
+    };
+    let node = adt(0, vec![adt(1, vec![])]);
+    let inst_adt = node["Adt"].as_object().cloned().expect("Adt");
+    let tombstoned = std::collections::HashSet::new();
+    let gc = std::collections::HashSet::new();
+    let raw = std::collections::HashSet::<String>::new();
+    let layouts: StructLayoutTable = Rc::new(RefCell::new(HashMap::new()));
+    let inst_args = super::render_adt_type_args(&inst_adt, &llbc, 0, &tombstoned);
+    let template = majit_ir::descr::StructId::from_canonical("option::Option::Some");
+    let vsid = super::concrete_adt_struct_id(template, Some(&inst_adt), &llbc, &tombstoned);
+    super::ensure_enum_variant_instance_layout(
+        &llbc,
+        llbc.type_by_id(0).expect("Option"),
+        1,
+        &inst_args,
+        Some(&inst_adt),
+        None,
+        vsid,
+        &tombstoned,
+        &gc,
+        &raw,
+        &layouts,
+    )
+    .expect("ensure enum variant layout");
+    let table = layouts.borrow();
+    let layout = table.get(&vsid).expect("Option<Kind>::Some registers");
+    let payload = layout
+        .fields
+        .iter()
+        .find(|field| field.name == "__pos_0")
+        .expect("payload row");
+    assert_eq!(
+        (payload.field_type, payload.flag, payload.size),
+        (majit_ir::value::Type::Int, ArrayFlag::Unsigned, 1),
+        "{payload:?}"
+    );
+}
+
 #[test]
 fn range_inclusive_self_after_subst_paints_instantiation_class() {
     // Product `start_bound` encodes `&self` as Dedup → Ref → Adt
@@ -25447,24 +25535,18 @@ fn raw_field_address_value_type_matches_field_read() {
     );
 }
 
-/// `*mut u8 as usize` is already the int-kinded address (`rffi.CCHARP`,
-/// `history.py` `getkind` `'int'`). `p as usize` is `r_uint`
-/// (`IntegerRepr.convert_from_to`), not `cast_ptr_to_int`.
+/// `*mut u8 as usize` of an `rffi.CCHARP` value. `history.py` `getkind` of
+/// that `Ptr` is `'int'`, but it annotates as `SomePtr`, which `r_uint` does
+/// not take: `rbuiltin.py` `gen_cast` emits `cast_ptr_to_int`, and `r_uint`
+/// then makes the word unsigned.
 #[test]
-fn mut_u8_as_usize_emits_r_uint() {
+fn mut_u8_as_usize_casts_the_pointer_before_r_uint() {
     let src = mut_u8_ty_json();
     let llbc = as_usize_cast_fixture("u8_as_usize", src, vec![], None);
     let graph =
         crate::test_support::lower_function(&llbc, "u8_as_usize").expect("lower *mut u8 as usize");
     let leaves = call_leafs(&graph_ops(&graph));
-    assert!(
-        leaves.iter().any(|leaf| leaf == "r_uint"),
-        "*mut u8 as usize emits r_uint, got {leaves:?}"
-    );
-    assert!(
-        leaves.iter().all(|leaf| leaf != "cast_ptr_to_int"),
-        "*mut u8 as usize stays in the int bank, got {leaves:?}"
-    );
+    assert_eq!(leaves, ["cast_ptr_to_int", "r_uint"]);
     assert!(!tyref_is_ptr_to_int_cast_origin(
         &TyRef::Other(mut_u8_ty_json().into()),
         &llbc

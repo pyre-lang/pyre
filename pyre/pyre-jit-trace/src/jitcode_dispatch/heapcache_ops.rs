@@ -1579,8 +1579,10 @@ pub(crate) fn setfield_gc_via_heapcache<Sym: WalkSym>(
                     residual_call::opref_allocated_after(obj, frame.entry_trace_index)
                 }));
         if local_allocation {
+            let mut stored = false;
             if let Some(majit_ir::Value::Ref(struct_ref)) = ctx.trace_ctx.box_value(obj)
-                && let Some(value) = ctx.trace_ctx.box_value(valuebox)
+                && let Some(value) =
+                    concrete_store_value_operand(code, op, 1, value_bank, valuebox, ctx)
             {
                 let struct_ptr = struct_ref.0 as i64;
                 if struct_ref != majit_ir::GcRef::NO_CONCRETE
@@ -1601,8 +1603,19 @@ pub(crate) fn setfield_gc_via_heapcache<Sym: WalkSym>(
                         Some(pin) => majit_ir::Value::Ref(pin.get()),
                         None => value,
                     };
-                    ctx.trace_ctx.field_store(struct_ptr, &descr, value);
+                    stored = ctx.trace_ctx.field_store(struct_ptr, &descr, value);
                 }
+            }
+            // An abort hands this object to the blackhole, which reads the
+            // word back.
+            if !stored && ctx.trace_ctx.has_cpu() {
+                if fbw_debug_abort_enabled() {
+                    eprintln!(
+                        "[fbw-gc-store] not executed pc={} new object descr={descr:?}",
+                        op.pc
+                    );
+                }
+                walker_gc_store_not_executed(ctx, op.pc)?;
             }
         } else if let Some(fd) = descr.as_field_descr() {
             let is_vable = ctx.trace_ctx.standard_virtualizable_box() == Some(obj);

@@ -1,0 +1,83 @@
+# CPython-suite gap: the trace has to end between two particular jitcode
+# positions, which only a sweep of short trace limits arranges.
+# parity-tests reason: pins the state a trace abort hands to the blackhole.
+# A builtin call the trace inlined is complete once its result is written, so
+# an abort in the next opcode must not run it again. A helper whose native
+# result is wider than one register must run from its jitcode body. An object the
+# trace allocated must hold every field already stored into it: the operator
+# BINARY_OP decoded, for one. An exception the trace caught must still be there
+# for the handler that reads it next.
+"""A trace abort hands over finished calls, stored fields and the caught exception."""
+
+try:
+    import pypyjit
+except ImportError:
+    pypyjit = None
+
+
+SOURCE = """
+def repeat(seq):
+    table = [0] * len(seq)
+    return table
+
+def delete(d, key):
+    del d[key]
+    return len(d)
+
+def store(d, key):
+    d[key] = key
+    return d[key], key in d
+
+def build(cls, seq):
+    obj = cls(seq)
+    return obj + obj
+
+def pull(seq):
+    out = []
+    for item in (x for x in seq):
+        out.append(item)
+    return out
+
+def drain(n):
+    return list(map(abs, range(n)))
+"""
+
+OPERATORS = {
+    "+": 7, "-": 3, "*": 10, "//": 2, "%": 1, "/": 2.5, "**": 25,
+    "<<": 20, ">>": 1, "&": 0, "|": 7, "^": 7,
+}
+OPERATOR_SOURCE = "".join(
+    "def op%d(a, b):\n    return a %s b\n" % (i, op)
+    for i, op in enumerate(OPERATORS)
+)
+
+
+def run(limit):
+    if pypyjit is not None:
+        pypyjit.set_param(
+            "trace_limit=%d,threshold=1,function_threshold=1" % limit
+        )
+    ns = {}
+    exec(SOURCE, ns)
+    exec(OPERATOR_SOURCE, ns)
+    for i, (op, expected) in enumerate(OPERATORS.items()):
+        for _ in range(3):
+            assert ns["op%d" % i](5, 2) == expected, (limit, op)
+    for i in range(8):
+        assert ns["drain"](i) == [0, 1, 2, 3, 4, 5, 6, 7][:i], (limit, i)
+    for i in range(4):
+        seq = [limit, i, 3]
+        key = (limit, i)
+        assert ns["repeat"](seq) == [0, 0, 0], (limit, i)
+        d = {key: 1, "other": 2, 3: 4}
+        assert ns["delete"](d, key) == 2, (limit, i)
+        assert ns["store"](d, key) == (key, True), (limit, i)
+        assert ns["build"](list, seq) == seq + seq, (limit, i)
+        assert ns["pull"](seq) == seq, (limit, i)
+
+
+for limit in range(4, 260, 2):
+    run(limit)
+if pypyjit is not None:
+    pypyjit.set_param("default")
+print("OK")
