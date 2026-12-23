@@ -8143,26 +8143,35 @@ impl<M: Clone> MetaInterp<M> {
         // `JC_DONT_TRACE_HERE` a second time.
         let vinfo = self.virtualizable_info();
         let last_exc_value = self.last_exc_value;
-        self.stage_abort_reason(reason);
+        self.pending_abort_reason = None;
         // This is the runner: `convert_and_run_from_pyjitpl` below consumes
-        // `self.framestack`, so `abort_trace` must not stage it for another.
+        // the framestack, so no later abort may stage it for another.
         self.interpret_framestack_for_abort = false;
         self.interpret_abort_virtualizable = None;
         // Rewrite non-const register boxes to inline Consts while the
         // recorder is still alive so `_copy_data_from_miframe` can read
-        // `getint()` / `getref_base()` after `abort_trace` drops it.
+        // `getint()` / `getref_base()` after `abort_trace_history` drops it.
         if let Some(ctx) = self.tracing.as_ref() {
             for frame in self.framestack.frames.iter_mut() {
                 frame.freeze_values_into_const_boxes(ctx);
             }
         }
+        // The blackhole below runs residual calls, and one of them may reach
+        // `warmstate.py bound_reached`, whose MetaInterp is another object.
+        // `compile_and_run_once` / `handle_guard_failure` close the profiler
+        // in `finally`, after the blackhole: leave the session open so
+        // `has_live_metainterp_attempt` parks this attempt for that nested
+        // one instead of handing it this MetaInterp.
+        self.abort_trace_history(false);
+        self.aborted_tracing(reason);
         // `blackhole.py convert_and_run_from_pyjitpl` copies every live
         // frame (`perform_call` has already run `setup_call`).
-        self.abort_trace(false);
+        let mut framestack =
+            std::mem::replace(&mut self.framestack, crate::pyjitpl::MIFrameStack::empty());
         builder.with_builder(|builder| builder.set_cpu(self.blackhole_cpu()));
         let result = crate::jitdriver::drive_multi_frame_blackhole(
             builder,
-            &mut self.framestack,
+            &mut framestack,
             crate::blackhole::StateFieldLayout::default(),
             vinfo.as_ref().map_or(std::ptr::null(), Arc::as_ptr),
             vable,
@@ -8176,7 +8185,7 @@ impl<M: Clone> MetaInterp<M> {
             None,
             None,
         );
-        self.framestack.frames.clear();
+        self.clear_trace_session();
         self.interpret_bail_residual = result.terminal.and_then(|image| image.bail_residual);
         result.outcome
     }
@@ -27394,7 +27403,14 @@ mod metainterp_static_data_tests {
 
         let entered = RefCell::new(Vec::new());
         let left = RefCell::new(Vec::new());
-        let on_enter = |frame_ptr: i64| entered.borrow_mut().push(frame_ptr);
+        let tracing_events = RefCell::new(Vec::new());
+        let staticdata = Arc::clone(&meta.staticdata);
+        let on_enter = |frame_ptr: i64| {
+            entered.borrow_mut().push(frame_ptr);
+            tracing_events
+                .borrow_mut()
+                .push(staticdata.profiler.is_tracing_open());
+        };
         let on_leave = |frame_ptr: i64, _exit: crate::blackhole::LevelExit| -> Option<i64> {
             left.borrow_mut().push(frame_ptr);
             None
@@ -27415,6 +27431,11 @@ mod metainterp_static_data_tests {
         // Sharing the portal frame would enter/leave 0x1000 for that level.
         assert_eq!(entered.borrow()[0], 0x2000);
         assert!(left.borrow().contains(&0x2000));
+        // `compile_and_run_once`'s `finally` runs after the blackhole, so a
+        // `bound_reached` inside it finds this attempt live and parks it.
+        assert!(tracing_events.borrow().iter().all(|&open| open));
+        assert!(!meta.has_live_metainterp_attempt());
+        assert!(meta.framestack.is_empty());
     }
 
     #[test]
