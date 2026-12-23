@@ -25,6 +25,17 @@
 //! `TermKind::Unknown`. wasm32 has no stable inline `asm!`; a volatile
 //! read of the const local is a single-location load.
 //!
+//! That read is not free: the constant is stored to the shadow stack and
+//! loaded back at every inlined copy. `--cfg majit_no_mergefunc` leaves the
+//! token empty on wasm32. The cfg is a promise by the build that LLVM's
+//! MergeFunctions pass does not run, so it must only be passed together with
+//! `-C llvm-args=-opt-disable=mergefunc`; `wasm-ld` folds no functions
+//! itself. A build that passes neither keeps the volatile read. With the cfg
+//! alone published helpers fold, and nothing at compile time says so: the
+//! linked guest has to be asked whether two published addresses are equal. A
+//! pass over the linked module may merge equal bodies: an address there is a
+//! table slot, and the slots are fixed by then. Native targets ignore the cfg.
+//!
 //! The translator erases that Call (`Lowering::is_icf_identity_token`):
 //! upstream `dont_look_inside` (`rpython/rlib/jit.py`) is metadata only, and
 //! `Transformer.rewrite_op_debug_assert` (`jtransform.py`) returns `[]` for
@@ -75,7 +86,7 @@ pub fn icf_identity_token<const ID: u64>() {
             );
         }
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", not(majit_no_mergefunc)))]
     {
         let id = ID;
         let _ = unsafe { core::ptr::read_volatile(&raw const id) };
@@ -99,7 +110,7 @@ pub fn icf_identity_token_of<T: ?Sized>() {
             );
         }
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", not(majit_no_mergefunc)))]
     {
         let f: fn() = icf_type_marker::<T>;
         let _ = unsafe { core::ptr::read_volatile(&raw const f) };
@@ -124,7 +135,7 @@ pub fn icf_type_marker<T: ?Sized>() {
             );
         }
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", not(majit_no_mergefunc)))]
     {
         let f: fn() = icf_type_marker::<T>;
         let _ = unsafe { core::ptr::read_volatile(&raw const f) };

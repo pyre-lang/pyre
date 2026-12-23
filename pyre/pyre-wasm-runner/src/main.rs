@@ -19,6 +19,10 @@
 //! stdout, matching the `pyrex` backend interface `pyre/check.py` drives. The
 //! wasm module is located via `$PYRE_WASM_MODULE` or `--module <path>`, else the
 //! default release artifact path.
+//!
+//! `pyre-wasm-runner --check-fnaddrs` runs no script. It asks the module
+//! whether two published helpers share a table slot, prints the rows examined
+//! and every such pair, and fails if there is one or if no row was examined.
 
 mod host_path;
 mod memory_ceiling;
@@ -232,6 +236,7 @@ fn main() {
     let mut module_path: Option<PathBuf> = None;
     let mut script: Option<PathBuf> = None;
     let mut inspect = false;
+    let mut check_fnaddrs = false;
     let mut engine: Option<WasmEngine> = None;
 
     // `args_os`, not `args`: the latter unwraps the UTF-8 conversion, so a
@@ -243,6 +248,7 @@ fn main() {
         let flag = arg.to_str().map(str::to_owned);
         match flag.as_deref() {
             Some("--inspect") => inspect = true,
+            Some("--check-fnaddrs") => check_fnaddrs = true,
             Some("--module") => {
                 module_path = Some(PathBuf::from(
                     argv.next()
@@ -261,7 +267,7 @@ fn main() {
             Some("-h") | Some("--help") => {
                 eprintln!(
                     "usage: pyre-wasm-runner [--module <pyre_wasm.wasm>] \
-                     [--engine wasmtime|wasmi] [--inspect] <script.py>"
+                     [--engine wasmtime|wasmi] [--inspect] [--check-fnaddrs] <script.py>"
                 );
                 std::process::exit(2);
             }
@@ -296,6 +302,12 @@ fn main() {
                         inspect_module(&module_path).map(|()| 0).map_err(fmt_err)
                     }
                     WasmEngine::Wasmi => wasmi_host::inspect(&module_path),
+                };
+            }
+            if check_fnaddrs {
+                return match engine {
+                    WasmEngine::Wasmtime => check_module_fnaddrs(&module_path).map_err(fmt_err),
+                    WasmEngine::Wasmi => Err("--check-fnaddrs needs --engine wasmtime".to_string()),
                 };
             }
             let script = script.ok_or_else(|| "no script given".to_string())?;
@@ -2358,6 +2370,40 @@ fn read_u32(mem: &Memory, store: impl AsContext, off: usize) -> u32 {
     let mut b = [0u8; 4];
     let _ = mem.read(store, off, &mut b);
     u32::from_le_bytes(b)
+}
+
+/// Ask the module for published helpers that share a table slot. Returns the
+/// exit status: 0 only when rows were examined and no pair was found.
+fn check_module_fnaddrs(module_path: &Path) -> Result<i32> {
+    let mut config = Config::new();
+    // The answer needs one call, so skip the optimizing compile `run` caches.
+    config.cranelift_opt_level(OptLevel::None);
+    config.wasm_tail_call(true);
+    let engine = Engine::new(&config)?;
+    let module = Module::from_file(&engine, module_path)
+        .with_context(|| format!("load wasm module {}", module_path.display()))?;
+    let mut store = Store::new(&engine, Host::default());
+    let instance = build_linker(&engine)?
+        .instantiate(&mut store, &module)
+        .context("instantiate main module")?;
+    let memory = instance
+        .get_memory(&mut store, "memory")
+        .context("main module is missing its `memory` export")?;
+    let rows = instance
+        .get_typed_func::<(), u32>(&mut store, "pyre_fnaddr_row_count")?
+        .call(&mut store, ())?;
+    let packed = instance
+        .get_typed_func::<(), u64>(&mut store, "pyre_fnaddr_collisions")?
+        .call(&mut store, ())?;
+    let mut report = vec![0u8; packed as u32 as usize];
+    memory.read(&store, (packed >> 32) as usize, &mut report)?;
+    let report = String::from_utf8_lossy(&report);
+    let pairs = report.lines().count();
+    println!("[fnaddr-check] rows={rows} pairs={pairs}");
+    for pair in report.lines() {
+        println!("[fnaddr-check] {pair}");
+    }
+    Ok(i32::from(rows == 0 || pairs != 0))
 }
 
 /// Dump the module's imports and exports, for debugging the host contract.

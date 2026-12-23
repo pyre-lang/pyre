@@ -7475,13 +7475,13 @@ fn build_function(
         .compute_home_gcmap
         .then_some(resume_key_local + u32::from(resume_dispatch));
     // One i32 for the `_check_frame_depth` result. That pointer must not
-    // reuse `bridge_slot_local`; the epilogue loads a table index through
-    // it, and a frame address is out of range.
+    // reuse `bridge_slot_local`; the epilogue calls the table slot in it,
+    // and a frame address is out of range.
     let realloc_result_local =
         resume_key_local + u32::from(resume_dispatch) + u32::from(gcmap_frame_local.is_some());
-    // Frame-entry dispatch loads the cell in the shared epilogue. The descr
-    // pair (`exit_table_base`) is a different word from the dispatch cell
-    // (`cells_base` / `bridge_slot_local`), so the pair address — and the
+    // Frame-entry dispatch tests for a bridge in the shared epilogue. The
+    // descr pair (`exit_table_base`) is a different word from the bridge's
+    // table slot (`bridge_slot_local`), so the pair address — and the
     // `must_save_exception` bit — rides here until that test.
     let exit_ident_local =
         (has_frame_guards && ca.exit_table_base != 0).then_some(realloc_result_local + 1);
@@ -11741,18 +11741,9 @@ fn build_function(
     // arm knows the fixed failure arity and therefore the fixed wasm type.
     // The shared epilogue remains only for the established frame-entry form.
     if has_frame_guards {
-        // slot = *(bridge_slot_local), where the local holds a cell address.
-        // Address 0 is a guard with no cell or a parameter-entry guard; do not
-        // load guest address 0.
+        // The guard arm left its bridge's table slot in the local, 0 when no
+        // bridge is attached (`emit_guard_exit`).
         sink.local_get(bridge_slot_local);
-        sink.i32_eqz();
-        sink.if_(BlockType::Result(ValType::I32));
-        sink.i32_const(0);
-        sink.else_();
-        sink.local_get(bridge_slot_local);
-        sink.i32_load(memarg(0, 2));
-        sink.end();
-        sink.local_tee(bridge_slot_local);
         sink.if_(BlockType::Empty);
         // `patch_jump_for_descr`: jump to the attached bridge without writing
         // `jf_descr` / `jf_gcmap` / `jf_guard_exc`.
@@ -13036,6 +13027,25 @@ fn emit_guard_exit(
         // bridge crossing performs no frame spill.
         emit_guard_param_tail_call(sink, value_types, guard_idx, op, dispatch);
     }
+    if dispatch.has_frame_guards {
+        // The arm loads its own cell, before the spill, and hands the shared
+        // epilogue the table slot. Were the epilogue the first to read linear
+        // memory, the memory base would stay live and unused through every
+        // arm; the register allocator then ranks it below the loop's other
+        // values and reloads it at each use on the hot path. The epilogue
+        // calls the slot with the frame-entry type, so a parameter-entry
+        // guard hands it 0, as does a guard with no cell.
+        let cell_addr = if param_guard {
+            0
+        } else {
+            dispatch_cell_addr(dispatch, guard_idx)
+        };
+        sink.i32_const(cell_addr as i32);
+        if cell_addr != 0 {
+            sink.i32_load(memarg(0, 2));
+        }
+        sink.local_set(dispatch.bridge_slot_local);
+    }
     emit_guard_spill(
         sink,
         value_types,
@@ -13050,17 +13060,6 @@ fn emit_guard_exit(
         dispatch.const_table_base,
         dispatch,
     );
-    if dispatch.has_frame_guards {
-        // The epilogue calls the cell's function with the frame-entry type, so
-        // a parameter-entry guard hands it no cell.
-        let cell_addr = if param_guard {
-            0
-        } else {
-            dispatch_cell_addr(dispatch, guard_idx)
-        };
-        sink.i32_const(cell_addr as i32);
-        sink.local_set(dispatch.bridge_slot_local);
-    }
     sink.br(block_exit_depth);
 }
 

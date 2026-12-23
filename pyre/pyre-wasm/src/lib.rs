@@ -1629,6 +1629,28 @@ mod host_abi {
         pack_into_guest(majit_backend_wasm::compile_loop_last_error().into_bytes())
     }
 
+    /// Number of published `(path, address)` rows this module holds, the
+    /// generated adapter rows included. What [`pyre_fnaddr_collisions`]
+    /// examines; zero means it examined nothing.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn pyre_fnaddr_row_count() -> u32 {
+        pyre_interpreter::jit_trace_fnaddr_rows().len() as u32
+    }
+
+    /// Pairs of published paths that name two functions and share one table
+    /// slot, one `<slot> <path> <path>` line each, as the packed pair. Empty
+    /// when every helper has its own slot. Only the linked module can answer:
+    /// the fold this looks for happens in its own code generation.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn pyre_fnaddr_collisions() -> u64 {
+        let rows = pyre_interpreter::jit_trace_fnaddr_rows();
+        let report: String = pyre_interpreter::fnaddr_collisions(rows)
+            .iter()
+            .map(|(slot, a, b)| format!("{slot} {a} {b}\n"))
+            .collect();
+        pack_into_guest(report.into_bytes())
+    }
+
     /// Status the last `pyre_run_python` ended with: `SystemExit`'s code, 1 for
     /// an uncaught exception or a `SyntaxError`, else 0. The host exits with
     /// it, as `pyrex` does with `targetpypystandalone.py entry_point`'s
