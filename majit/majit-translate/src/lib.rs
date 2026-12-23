@@ -8211,6 +8211,23 @@ fn register_configured_jitdrivers(
              must share one JitDriverStaticData",
             spec.portal.canonical_key(),
         );
+    }
+    let mut split_portal_roots: Vec<crate::parse::CallPath> = specs
+        .iter()
+        .filter(|spec| spec.split_portal)
+        .map(|spec| spec.portal.clone())
+        .collect();
+    if !split_portal_roots.is_empty() {
+        // `warmspot.py split_graph_and_record_jitdriver` copies each portal
+        // after the annotator has already flagged merge-point reds. Run the
+        // annotator analog once across all original split-portal graphs so
+        // inherit reads converged `access_directly_call_results`
+        // (`annrpython.py recursivecall`) without re-walking shared callees per
+        // driver. Reversing preserves first-driver-first `todo.pop()` order.
+        split_portal_roots.reverse();
+        call_control.annotate_access_directly(&split_portal_roots);
+    }
+    for (index, spec) in specs.iter().enumerate() {
         // `warmspot.py find_portals` runs
         // `support.autodetect_jit_markers_redvars(graph)` on the original
         // (`op.args.extend(reds_v)`), then `split_graph_and_record_jitdriver`
@@ -8225,13 +8242,6 @@ fn register_configured_jitdrivers(
         let portal_path = if !spec.split_portal {
             spec.portal.clone()
         } else {
-            // `warmspot.py split_graph_and_record_jitdriver` copies the portal
-            // after the annotator has already flagged the merge-point reds.
-            // Run the annotator analog on the original graph first so
-            // inherit reads converged `access_directly_call_results`
-            // (`annrpython.py recursivecall`), not the pre-fixpoint set.
-            drop(portal_graph);
-            call_control.annotate_access_directly(std::slice::from_ref(&spec.portal));
             // `warmspot.py find_portals` mutates the original marker before
             // `copygraph`, so the portal copy and `rewrite_jit_merge_point`
             // (`jd._jit_merge_point_in`) see the same greens+reds.
@@ -10740,6 +10750,120 @@ mod portal_driver_tests {
                 .contains(&ec_red.id()),
             "unhinted ec red must not inherit access_directly"
         );
+    }
+
+    #[test]
+    fn split_portal_batch_annotate_propagates_across_multiple_drivers() {
+        use crate::codewriter::type_state::ConcreteType;
+
+        let mut call_control = call::CallControl::new();
+        let mut shared = FunctionGraph::new("shared_passthrough");
+        let shared_in = shared.alloc_value_var_with_type(ConcreteType::GcRef);
+        shared.blocks[shared.startblock.0].inputargs = vec![shared_in.clone()];
+        let shared_out = shared.alloc_value_var_with_type(ConcreteType::GcRef);
+        shared.blocks[shared.startblock.0]
+            .operations
+            .push(SpaceOperation {
+                result: Some(shared_out.clone()),
+                kind: OpKind::Call {
+                    target: CallTarget::function_path(["gc_roots", "reload_top_root"]),
+                    args: crate::model::call_args(vec![shared_in]),
+                    result_ty: ValueType::Ref(None),
+                },
+            });
+        shared.set_return(shared.startblock, Some(shared_out));
+        let shared_path = CallPath::from_segments(["shared_passthrough"]);
+        call_control.register_function_graph(shared_path.clone(), shared);
+
+        let build_driver_graph = |name: &str| {
+            let mut graph = FunctionGraph::new(name);
+            let green = graph.alloc_value_var_with_type(ConcreteType::Signed);
+            let red = graph.alloc_value_var_with_type(ConcreteType::GcRef);
+            graph.blocks[graph.startblock.0].inputargs = vec![green.clone(), red.clone()];
+            let hinted = graph.alloc_value_var_with_type(ConcreteType::GcRef);
+            graph.blocks[graph.startblock.0]
+                .operations
+                .push(SpaceOperation {
+                    result: Some(hinted.clone()),
+                    kind: OpKind::Call {
+                        target: CallTarget::function_path(["hint_access_directly"]),
+                        args: crate::model::call_args(vec![red]),
+                        result_ty: ValueType::Ref(None),
+                    },
+                });
+            let forwarded = graph.alloc_value_var_with_type(ConcreteType::GcRef);
+            graph.blocks[graph.startblock.0]
+                .operations
+                .push(SpaceOperation {
+                    result: Some(forwarded.clone()),
+                    kind: OpKind::Call {
+                        target: CallTarget::function_path(["shared_passthrough"]),
+                        args: crate::model::call_args(vec![hinted]),
+                        result_ty: ValueType::Ref(None),
+                    },
+                });
+            graph.blocks[graph.startblock.0]
+                .operations
+                .push(SpaceOperation {
+                    result: None,
+                    kind: OpKind::Call {
+                        target: CallTarget::method("jit_merge_point", Some("PyPyJitDriver".into())),
+                        args: crate::model::call_args(vec![forwarded.clone(), green, forwarded]),
+                        result_ty: ValueType::Void,
+                    },
+                });
+            graph.set_return(graph.startblock, None);
+            graph
+        };
+
+        let portal_a = CallPath::from_segments(["fixture", "portal_a"]);
+        let portal_b = CallPath::from_segments(["fixture", "portal_b"]);
+        call_control.register_function_graph(portal_a.clone(), build_driver_graph("portal_a"));
+        call_control.register_function_graph(portal_b.clone(), build_driver_graph("portal_b"));
+
+        let make_spec = |portal: CallPath, runner: &str| pipeline::JitDriverSpec {
+            portal,
+            portal_runner: Some(CallPath::from_segments(["fixture", runner])),
+            greens: vec!["green".into()],
+            reds: vec!["red".into()],
+            green_kinds: Vec::new(),
+            red_kinds: Vec::new(),
+            autoreds: false,
+            virtualizables: vec!["red".into()],
+            red_types: vec!["Frame".into()],
+            split_portal: true,
+            extends: None,
+        };
+        let specs = vec![
+            make_spec(portal_a, "runner_a"),
+            make_spec(portal_b, "runner_b"),
+        ];
+        register_configured_jitdrivers(
+            &mut call_control,
+            &specs,
+            &GraphTransformConfig::default().jitdriver_receiver_roots,
+        );
+
+        let shared_ad = call::access_directly_path(&shared_path);
+        let shared_ad_graph = call_control
+            .function_graphs()
+            .get(&shared_ad)
+            .expect("batched annotate must mint shared AccessDirect copy");
+        assert!(shared_ad_graph.access_directly);
+
+        for split_name in ["portal_a_portal", "portal_b_portal"] {
+            let split_path = CallPath::from_segments(["fixture", split_name]);
+            let split_graph = call_control
+                .function_graphs()
+                .get(&split_path)
+                .expect("split portal must be registered");
+            let red_formal = &split_graph.block(split_graph.startblock).inputargs[1];
+            assert_eq!(
+                split_graph.access_directly_inputs.as_deref(),
+                Some([red_formal.id()].as_slice()),
+                "{split_name} must inherit access_directly through shared callee"
+            );
+        }
     }
 
     /// `warmspot.py rewrite_jit_merge_point` leaves

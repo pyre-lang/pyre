@@ -743,12 +743,14 @@ pub(crate) fn vec_inherent_index_mut_segments(segments: &[String]) -> bool {
 }
 
 fn vec_inherent_index_leaf_segments(segments: &[String], leaf: &str) -> bool {
-    let segs: Vec<&str> = segments
+    let mut rev = segments
         .iter()
+        .rev()
         .map(String::as_str)
-        .filter(|seg| !crate::front::mir::is_trait_impl_identity_segment(seg))
-        .collect();
-    vec_inherent_index_from_leafs(&segs, leaf)
+        .filter(|seg| !crate::front::mir::is_trait_impl_identity_segment(seg));
+    rev.next() == Some(leaf)
+        && matches!(rev.next(), Some("Vec" | "<Impl>"))
+        && rev.next() == Some("vec")
 }
 
 fn vec_inherent_index_from_leafs(segs: &[&str], leaf: &str) -> bool {

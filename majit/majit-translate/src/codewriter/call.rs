@@ -118,39 +118,6 @@ pub(crate) fn access_directly_identity_origin(origin: &CallPath, aliases: &[Call
 /// rewrite_op_same_as` folds the origin call, and `annrpython.py
 /// setbinding` keeps one Variable.
 fn call_is_access_directly_identity(kind: &OpKind) -> bool {
-    if call_kind_is_access_directly_identity(kind) {
-        return true;
-    }
-    let OpKind::Call {
-        target:
-            CallTarget::FunctionPath {
-                segments,
-                specialization,
-                ..
-            },
-        ..
-    } = kind
-    else {
-        return false;
-    };
-    if *specialization != GraphSpecialization::AccessDirect {
-        return false;
-    }
-    let origin_kind = OpKind::Call {
-        target: CallTarget::FunctionPath {
-            segments: segments.clone(),
-            resolved_path: None,
-            fun_decl_id: None,
-            specialization: GraphSpecialization::Regular,
-            is_closure_body: false,
-        },
-        args: Vec::new(),
-        result_ty: crate::model::ValueType::Void,
-    };
-    call_kind_is_access_directly_identity(&origin_kind)
-}
-
-fn call_kind_is_access_directly_identity(kind: &OpKind) -> bool {
     if crate::front::result_exc::is_recast_narrow(kind)
         || crate::front::result_exc::is_gc_erasure_root_identity(kind)
     {
@@ -3141,7 +3108,11 @@ impl StoredBody {
     /// The funcobj's graph; `None` when its build produced no graph.
     pub(crate) fn graph(&self) -> Option<std::rc::Rc<FunctionGraph>> {
         let slot = self.store.graphs.borrow().get(&self.key).cloned()?;
-        let graph = self.store.slot_graph(&slot)?.graph.clone();
+        let graph = self
+            .store
+            .slot_graph_with_key(&self.key, &slot)?
+            .graph
+            .clone();
         Some(graph)
     }
 }
@@ -3152,6 +3123,9 @@ pub(crate) struct StoreCore {
     /// Slots are shared with the copies of the store a pending lift holds
     /// ([`GraphStore`]); a write copies the one slot it changes.
     graphs: std::cell::RefCell<HashMap<GraphKey, std::rc::Rc<GraphSlot>>>,
+    /// Keys whose `GraphSlot::graph` holds `Some(BuiltGraph)`, recorded on
+    /// transition to built so whole-store passes skip unbuilt slots.
+    built_keys: std::cell::RefCell<Vec<GraphKey>>,
     /// Whole-store rewrites that have run, in order, with the inputs each
     /// read. A slot built after a rewrite ran gets it when it is built, the
     /// way `rtyper.py specialize_more_blocks` hands the graphs that appear
@@ -3174,47 +3148,58 @@ pub(crate) struct DeclaredFuncObj {
     pub(crate) transform: GraphTransform,
 }
 
+#[derive(Default)]
+struct FuncObjDeclarationsInner {
+    items: std::cell::RefCell<Vec<DeclaredFuncObj>>,
+    len: std::cell::Cell<usize>,
+    release_mmap_hook: std::cell::RefCell<Option<Box<dyn Fn()>>>,
+}
+
 /// The funcobjs the front end has declared, in order. Shared by every copy
 /// of the store, each registering the ones it has not seen yet.
 /// Also holds an optional weak-backed hook to re-advise clean `.ullbc` mmap pages
 /// across major phases.
 #[derive(Clone, Default)]
-pub(crate) struct FuncObjDeclarations(
-    std::rc::Rc<std::cell::RefCell<Vec<DeclaredFuncObj>>>,
-    std::rc::Rc<std::cell::RefCell<Option<Box<dyn Fn()>>>>,
-);
+pub(crate) struct FuncObjDeclarations(std::rc::Rc<FuncObjDeclarationsInner>);
 
 impl FuncObjDeclarations {
     #[cfg(any(test, feature = "mir-frontend"))]
     pub(crate) fn push(&self, declared: DeclaredFuncObj) {
-        self.0.borrow_mut().push(declared);
+        let mut items = self.0.items.borrow_mut();
+        items.push(declared);
+        self.0.len.set(items.len());
     }
 
     pub(crate) fn get(&self, index: usize) -> Option<DeclaredFuncObj> {
-        self.0.borrow().get(index).cloned()
+        self.0.items.borrow().get(index).cloned()
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.0.len.get()
     }
 
     #[cfg(any(test, feature = "mir-frontend"))]
     pub(crate) fn set_release_mmap_hook(&self, hook: impl Fn() + 'static) {
-        *self.1.borrow_mut() = Some(Box::new(hook));
+        *self.0.release_mmap_hook.borrow_mut() = Some(Box::new(hook));
     }
 
     pub(crate) fn release_clean_mmap_pages(&self) {
-        if let Some(hook) = self.1.borrow().as_ref() {
+        if let Some(hook) = self.0.release_mmap_hook.borrow().as_ref() {
             hook();
         }
     }
 
     pub(crate) fn clear(&self) {
-        for decl in self.0.borrow_mut().drain(..) {
+        for decl in self.0.items.borrow_mut().drain(..) {
             decl.graph.release_builder();
         }
-        *self.1.borrow_mut() = None;
+        self.0.len.set(0);
+        *self.0.release_mmap_hook.borrow_mut() = None;
     }
 
     #[cfg(test)]
     pub(crate) fn snapshot(&self) -> Vec<DeclaredFuncObj> {
-        self.0.borrow().clone()
+        self.0.items.borrow().clone()
     }
 }
 
@@ -3754,7 +3739,7 @@ impl StoreCore {
     pub(crate) fn use_declarations(&mut self, declarations: FuncObjDeclarations) {
         assert_eq!(
             self.declared_upto.get(),
-            self.declarations.0.borrow().len(),
+            self.declarations.len(),
             "the store switches declarations with some unregistered"
         );
         self.declarations = declarations;
@@ -3777,6 +3762,9 @@ impl StoreCore {
 
     /// Register the funcobjs declared since the last lookup.
     fn register_declared(&self) {
+        if self.declared_upto.get() >= self.declarations.len() {
+            return;
+        }
         loop {
             let upto = self.declared_upto.get();
             let Some(declared) = self.declarations.get(upto) else {
@@ -3847,6 +3835,22 @@ impl StoreCore {
         graphs.get(map.get(&path.with_segments(stripped))?).cloned()
     }
 
+    /// Borrow the slot of `path` without cloning `GraphKey` or `Rc<GraphSlot>`.
+    fn with_slot_for<R>(&self, path: &CallPath, f: impl FnOnce(&GraphSlot) -> R) -> Option<R> {
+        self.register_declared();
+        let map = self.path_to_key.borrow();
+        let graphs = self.graphs.borrow();
+        if let Some(key) = map.get(path) {
+            return graphs.get(key).map(|slot| f(slot));
+        }
+        let stripped = crate::local_crates::strip_alias_crate_prefix(&path.segments)?;
+        if stripped.is_empty() {
+            return None;
+        }
+        let key = map.get(&path.with_segments(stripped))?;
+        graphs.get(key).map(|slot| f(slot))
+    }
+
     /// The slot registered under `key`, for writing. A slot a copy of the
     /// store still shares is copied first.
     fn slot_mut(&mut self, key: &GraphKey) -> Option<&mut GraphSlot> {
@@ -3859,11 +3863,20 @@ impl StoreCore {
     /// The slot's graph, built and caught up with every store pass on
     /// first demand. `None` when the build produced no graph, or while the
     /// slot's own build is running.
-    fn slot_graph<'s>(&self, slot: &'s GraphSlot) -> Option<&'s BuiltGraph> {
+    fn slot_graph_with_key<'s>(
+        &self,
+        key: &GraphKey,
+        slot: &'s GraphSlot,
+    ) -> Option<&'s BuiltGraph> {
         if slot.building.get() {
             return None;
         }
-        slot.graph
+        if let Some(built) = slot.graph.get() {
+            return built.as_ref();
+        }
+        let mut just_built = false;
+        let out = slot
+            .graph
             .get_or_init(|| {
                 let source = slot.source.as_ref()?;
                 slot.building.set(true);
@@ -3880,12 +3893,17 @@ impl StoreCore {
                         graph
                     });
                 slot.building.set(false);
+                just_built = built.is_some();
                 built.map(|graph| BuiltGraph {
                     signature: Self::signature_from_graph(&graph),
                     graph: std::rc::Rc::new(graph),
                 })
             })
-            .as_ref()
+            .as_ref();
+        if just_built {
+            self.built_keys.borrow_mut().push(key.clone());
+        }
+        out
     }
 
     /// What the slot's funcobj declares, read without building its graph:
@@ -3970,13 +3988,19 @@ impl StoreCore {
     /// builds on the way (reading another funcobj) catches up on it there.
     fn run_pass(&mut self, pass: StorePass) {
         self.register_declared();
-        let keys: Vec<GraphKey> = self
-            .graphs
-            .get_mut()
-            .iter()
-            .filter(|(_, slot)| slot.graph.get().is_some_and(Option::is_some))
-            .map(|(key, _)| key.clone())
-            .collect();
+        let keys: Vec<GraphKey> = {
+            let graphs = self.graphs.get_mut();
+            self.built_keys
+                .get_mut()
+                .iter()
+                .filter(|key| {
+                    graphs
+                        .get(*key)
+                        .is_some_and(|slot| slot.graph.get().is_some_and(Option::is_some))
+                })
+                .cloned()
+                .collect()
+        };
         self.passes.push(pass.clone());
         for key in keys {
             let Some((mut graph, paths, declared, identity, canonical)) = self.take_graph(&key)
@@ -4002,7 +4026,7 @@ impl StoreCore {
         let identity = graph.func_identity_path.clone();
         self.register_declared();
         if let Some(slot) = self.graphs.get_mut().get(&key).cloned() {
-            self.slot_graph(&slot);
+            self.slot_graph_with_key(&key, &slot);
         }
         match self.slot_mut(&key).and_then(|slot| slot.graph.get_mut()) {
             // Another alias of the very graph object already stored: the
@@ -4048,6 +4072,7 @@ impl StoreCore {
                 self.graphs
                     .get_mut()
                     .insert(key.clone(), std::rc::Rc::new(GraphSlot::built(graph)));
+                self.built_keys.get_mut().push(key.clone());
             }
         }
         self.bind_path(path.clone(), key);
@@ -4306,8 +4331,30 @@ impl StoreCore {
 
     /// The graph of the funcobj `path` names, built on first demand.
     pub(crate) fn get(&self, path: &CallPath) -> Option<std::rc::Rc<FunctionGraph>> {
-        let slot = self.slot_for(path)?;
-        Some(self.slot_graph(&slot)?.graph.clone())
+        self.register_declared();
+        let (key, slot) = {
+            let map = self.path_to_key.borrow();
+            let graphs = self.graphs.borrow();
+            let found = if let Some(key) = map.get(path) {
+                graphs.get(key).map(|slot| (key, slot))
+            } else {
+                let stripped = crate::local_crates::strip_alias_crate_prefix(&path.segments)?;
+                if stripped.is_empty() {
+                    return None;
+                }
+                let key = map.get(&path.with_segments(stripped))?;
+                graphs.get(key).map(|slot| (key, slot))
+            };
+            let (key, slot) = found?;
+            if slot.building.get() {
+                return None;
+            }
+            if let Some(built) = slot.graph.get() {
+                return built.as_ref().map(|built| built.graph.clone());
+            }
+            (key.clone(), std::rc::Rc::clone(slot))
+        };
+        Some(self.slot_graph_with_key(&key, &slot)?.graph.clone())
     }
 
     pub(crate) fn get_mut(&mut self, path: &CallPath) -> Option<&mut FunctionGraph> {
@@ -4333,7 +4380,18 @@ impl StoreCore {
     /// builds: a funcobj whose build later produces no graph still answers
     /// `true`, as the external funcobj it then is.
     pub(crate) fn names_funcobj(&self, path: &CallPath) -> bool {
-        self.key_for(path).is_some()
+        self.register_declared();
+        let map = self.path_to_key.borrow();
+        if map.contains_key(path) {
+            return true;
+        }
+        let Some(stripped) = crate::local_crates::strip_alias_crate_prefix(&path.segments) else {
+            return false;
+        };
+        if stripped.is_empty() {
+            return false;
+        }
+        map.contains_key(&path.with_segments(stripped))
     }
 
     /// Whether `path` names a graphless external funcobj
@@ -4364,8 +4422,9 @@ impl StoreCore {
         let mut built = Vec::new();
         {
             let graphs = self.graphs.borrow();
-            for slot in graphs.values() {
-                let Some(Some(built_slot)) = slot.graph.get() else {
+            for key in self.built_keys.borrow().iter() {
+                let Some(Some(built_slot)) = graphs.get(key).and_then(|slot| slot.graph.get())
+                else {
                     continue;
                 };
                 let ptr = std::rc::Rc::as_ptr(&built_slot.graph) as usize;
@@ -4417,18 +4476,24 @@ impl StoreCore {
     /// (`call.py graphs_from`).
     pub(crate) fn contains_key(&self, path: &CallPath) -> bool {
         self.register_declared();
-        let slot = {
+        let (key, slot) = {
             let map = self.path_to_key.borrow();
             let Some(key) = map.get(path) else {
                 return false;
             };
             let graphs = self.graphs.borrow();
-            match graphs.get(key) {
-                Some(slot) => std::rc::Rc::clone(slot),
-                None => return false,
+            let Some(slot) = graphs.get(key) else {
+                return false;
+            };
+            if slot.building.get() {
+                return false;
             }
+            if let Some(built) = slot.graph.get() {
+                return built.is_some();
+            }
+            (key.clone(), std::rc::Rc::clone(slot))
         };
-        self.slot_graph(&slot).is_some()
+        self.slot_graph_with_key(&key, &slot).is_some()
     }
 
     /// `funcobj.graph` for a direct-call target (`call.py graphs_from`).
@@ -4683,28 +4748,24 @@ impl StoreCore {
     /// `bind_unique_alias_proposals` later unbound is not a drain key
     /// (`function_graphs.get`).
     pub(crate) fn canonical_path(&self, path: &CallPath) -> CallPath {
-        let Some(key) = self.key_for(path) else {
-            return path.clone();
-        };
-        let graphs = self.graphs.borrow();
-        let Some(slot) = graphs.get(&key) else {
-            return path.clone();
-        };
-        let stored = |candidate: &CallPath| slot.paths.iter().any(|p| **p == *candidate);
-        if let Some(canonical) = &slot.canonical
-            && stored(canonical)
-        {
-            return CallPath::clone(canonical);
-        }
-        if let Some(identity) = &slot.identity
-            && stored(identity)
-        {
-            return CallPath::clone(identity);
-        }
-        slot.paths
-            .first()
-            .map(|p| CallPath::clone(p))
-            .unwrap_or_else(|| path.clone())
+        self.with_slot_for(path, |slot| {
+            let stored = |candidate: &CallPath| slot.paths.iter().any(|p| **p == *candidate);
+            if let Some(canonical) = &slot.canonical
+                && stored(canonical)
+            {
+                return CallPath::clone(canonical);
+            }
+            if let Some(identity) = &slot.identity
+                && stored(identity)
+            {
+                return CallPath::clone(identity);
+            }
+            slot.paths
+                .first()
+                .map(|p| CallPath::clone(p))
+                .unwrap_or_else(|| path.clone())
+        })
+        .unwrap_or_else(|| path.clone())
     }
 
     /// Stamp `path` as the DISPLAY/harvest representative of its GraphKey
@@ -4760,13 +4821,10 @@ impl StoreCore {
     /// key owns the sorted spellings (`bookkeeper.py getdesc`). A path
     /// with no graph key returns `[path]` immediately.
     pub(crate) fn alias_paths(&self, path: &CallPath) -> Vec<CallPath> {
-        let Some(key) = self.key_for(path) else {
-            return vec![path.clone()];
-        };
-        match self.graphs.borrow().get(&key) {
-            Some(slot) => slot.paths.iter().map(|p| CallPath::clone(p)).collect(),
-            None => vec![path.clone()],
-        }
+        self.with_slot_for(path, |slot| {
+            slot.paths.iter().map(|p| CallPath::clone(p)).collect()
+        })
+        .unwrap_or_else(|| vec![path.clone()])
     }
 
     /// Declared identity path of the funcobj `path` names, when insert
@@ -15327,9 +15385,10 @@ impl CallControl {
 
     fn has_callable_graph(&self, path: &CallPath) -> bool {
         self.function_graphs.contains_key(path)
-            || self
-                .opname_helper_paths
-                .contains(&self.function_graphs.canonical_path(path))
+            || (!self.opname_helper_paths.is_empty()
+                && self
+                    .opname_helper_paths
+                    .contains(&self.function_graphs.canonical_path(path)))
     }
 
     /// Harvest `…::closure::<impl FnOnce<…>>::call_once` to the inherent
@@ -49642,5 +49701,99 @@ mod tests {
         cc.find_all_graphs(&mut policy);
 
         assert!(!cc.is_candidate(&CallPath::from_segments(["m", "dont_build"])));
+    }
+
+    #[test]
+    fn store_run_pass_tracks_lazy_and_eager_built_keys() {
+        let mut cc = handler_call_control();
+        let eager = CallPath::from_segments(["eager_handler"]);
+        let built_lazy = CallPath::from_segments(["built_lazy_handler"]);
+        let unbuilt_lazy = CallPath::from_segments(["unbuilt_lazy_handler"]);
+
+        cc.register_function_graph(eager.clone(), deferred_family_caller("eager"));
+        cc.function_graphs.insert_deferred(
+            built_lazy.clone(),
+            (None, "built_lazy".to_string(), GraphSpecialization::Regular),
+            Box::new(|| Some(deferred_family_caller("built_lazy"))),
+        );
+        cc.function_graphs.insert_deferred(
+            unbuilt_lazy.clone(),
+            (
+                None,
+                "unbuilt_lazy".to_string(),
+                GraphSpecialization::Regular,
+            ),
+            Box::new(|| Some(deferred_family_caller("unbuilt_lazy"))),
+        );
+
+        assert!(cc.function_graphs.get(&built_lazy).is_some());
+        cc.materialize_deferred_indirect_families();
+
+        let eager_kind = first_op_kind(&cc, &eager);
+        let built_lazy_kind = first_op_kind(&cc, &built_lazy);
+        assert!(eager_kind.contains("[\"A\", \"run\"]"), "{eager_kind}");
+        assert!(
+            built_lazy_kind.contains("[\"A\", \"run\"]"),
+            "{built_lazy_kind}"
+        );
+        assert!(
+            cc.function_graphs.graphs.borrow()[&(
+                None,
+                "unbuilt_lazy".to_string(),
+                GraphSpecialization::Regular
+            )]
+                .graph
+                .get()
+                .is_none(),
+            "run_pass must not demand unbuilt slots"
+        );
+    }
+
+    #[test]
+    fn canonical_path_and_alias_paths_match_for_direct_and_crate_prefixed() {
+        let mut store = GraphStore::new();
+        let primary = CallPath::from_segments(["mod", "helper"]);
+        let alias = CallPath::from_segments(["mod", "helper_alias"]);
+        let crate_prefixed = CallPath::from_segments(["crate", "mod", "helper"]);
+
+        store.insert(primary.clone(), FunctionGraph::new("mod::helper"));
+        store.share_path(alias.clone(), &primary);
+        assert!(store.names_funcobj(&primary));
+        assert!(store.names_funcobj(&alias));
+        assert!(store.names_funcobj(&crate_prefixed));
+        assert_eq!(store.canonical_path(&alias), primary);
+        assert_eq!(store.canonical_path(&crate_prefixed), primary);
+        assert_eq!(store.alias_paths(&crate_prefixed), vec![primary, alias]);
+    }
+
+    #[test]
+    fn call_is_access_directly_identity_matches_specialized_identity_calls() {
+        let ad_cast = OpKind::Call {
+            target: CallTarget::FunctionPath {
+                segments: vec![crate::runtime_names::shims::CAST_INSTANCE.to_string()],
+                resolved_path: None,
+                fun_decl_id: None,
+                specialization: GraphSpecialization::AccessDirect,
+                is_closure_body: false,
+            },
+            args: vec![LinkArg::Const(crate::flowspace::model::Constant::new(
+                ConstValue::Int(0),
+            ))],
+            result_ty: ValueType::Ref(None),
+        };
+        assert!(call_is_access_directly_identity(&ad_cast));
+
+        let ad_reload = OpKind::Call {
+            target: CallTarget::FunctionPath {
+                segments: vec!["gc_roots".to_string(), "reload_top_root".to_string()],
+                resolved_path: None,
+                fun_decl_id: None,
+                specialization: GraphSpecialization::AccessDirect,
+                is_closure_body: false,
+            },
+            args: Vec::new(),
+            result_ty: ValueType::Ref(None),
+        };
+        assert!(call_is_access_directly_identity(&ad_reload));
     }
 }

@@ -2057,15 +2057,12 @@ fn is_slice_reverse_segments(segments: &[String]) -> bool {
 /// locked payload (`unaryop.py` `SomeInstance.getattr` of a
 /// transparent wrapper).
 fn is_mutex_guard_deref_segments(segments: &[String]) -> bool {
-    let segs: Vec<&str> = segments
+    let mut rev = segments
         .iter()
+        .rev()
         .map(String::as_str)
-        .filter(|seg| !crate::front::mir::is_trait_impl_identity_segment(seg))
-        .collect();
-    let n = segs.len();
-    n >= 2
-        && (segs[n - 1] == "deref" || segs[n - 1] == "deref_mut")
-        && segs.iter().any(|s| *s == "MutexGuard")
+        .filter(|seg| !crate::front::mir::is_trait_impl_identity_segment(seg));
+    matches!(rev.next(), Some("deref" | "deref_mut")) && rev.any(|s| s == "MutexGuard")
 }
 
 /// `Vec::with_capacity(n)` / `Vec::new()` (Rust MIR `vec::Vec::{with_capacity,
@@ -2159,11 +2156,13 @@ fn is_vec_push_segments(segments: &[String]) -> bool {
 /// the same header. `same_as` keeps the receiver's list / RustVec
 /// annotation so a following `<[T]>::to_vec` sees that lattice value.
 fn is_vec_deref_segments(segments: &[String]) -> bool {
-    let leaf = segments
-        .last()
-        .map(|s| crate::front::clause_spec::template_callable_leaf(s));
-    (segments.len() == 3 && segments[0] == "vec" && segments[1] == "Vec" && leaf == Some("deref"))
-        || (segments.len() == 2 && segments[0] == "Vec" && leaf == Some("deref"))
+    match segments {
+        [a, b, c] if a == "vec" && b == "Vec" => {
+            crate::front::clause_spec::template_callable_leaf(c) == "deref"
+        }
+        [a, b] if a == "Vec" => crate::front::clause_spec::template_callable_leaf(b) == "deref",
+        _ => false,
+    }
 }
 
 /// `RDict::insert` / `RDict::get` / `RDict::get_value` (`rordereddict.py`
@@ -3432,15 +3431,19 @@ pub(crate) fn function_path_is_high_level_op(
 }
 
 fn gc_root_reload_analyser(segments: &[String]) -> Option<&'static str> {
-    if crate::front::result_exc::is_try_gc_current_object_address_path(segments) {
-        return Some("pyre_object.gc_hook.try_gc_current_object_address");
-    }
-    if !segments.iter().any(|segment| segment == "gc_roots") {
-        return None;
-    }
-    match segments.last().map(String::as_str) {
-        Some("reload_top_root_at") => Some("pyre_object.gc_roots.reload_top_root_at"),
-        Some("reload_top_root") => Some("pyre_object.gc_roots.reload_top_root"),
+    let leaf = segments.last().map(String::as_str)?;
+    match leaf {
+        "try_gc_current_object_address"
+            if crate::front::result_exc::is_try_gc_current_object_address_path(segments) =>
+        {
+            Some("pyre_object.gc_hook.try_gc_current_object_address")
+        }
+        "reload_top_root_at" if segments.iter().any(|segment| segment == "gc_roots") => {
+            Some("pyre_object.gc_roots.reload_top_root_at")
+        }
+        "reload_top_root" if segments.iter().any(|segment| segment == "gc_roots") => {
+            Some("pyre_object.gc_roots.reload_top_root")
+        }
         _ => None,
     }
 }
@@ -3471,19 +3474,22 @@ fn is_jit_force_virtualizable_segments(segments: &[String]) -> bool {
 }
 
 fn is_len_op_segments(segments: &[String]) -> bool {
-    let last = segments
-        .last()
-        .map(|s| crate::front::clause_spec::template_callable_leaf(s));
-    (segments.len() == 1 && matches!(last, Some("__len") | Some("__strlen")))
-        || (segments.len() == 4
-            && segments[0] == "core"
-            && segments[1] == "slice"
-            && segments[2] == "<Impl>"
-            && last == Some("len"))
-        || (segments.len() >= 3
-            && segments[segments.len() - 3] == "str"
-            && segments[segments.len() - 2] == "<Impl>"
-            && last == Some("len"))
+    match segments {
+        [leaf] => matches!(
+            crate::front::clause_spec::template_callable_leaf(leaf),
+            "__len" | "__strlen"
+        ),
+        [a, b, c, d] if a == "core" && b == "slice" && c == "<Impl>" => {
+            crate::front::clause_spec::template_callable_leaf(d) == "len"
+        }
+        _ => {
+            let n = segments.len();
+            n >= 3
+                && segments[n - 3] == "str"
+                && segments[n - 2] == "<Impl>"
+                && crate::front::clause_spec::template_callable_leaf(&segments[n - 1]) == "len"
+        }
+    }
 }
 
 fn function_path_builtin_shim(segments: &[String]) -> Option<&'static str> {
@@ -3535,16 +3541,14 @@ fn core_minmax_leaf(segments: &[String], nargs: usize) -> Option<&'static str> {
 /// [`vec_inherent_index_mut_segments`] (`rlist.py`
 /// `pairtype(AbstractBaseListRepr, IntegerRepr).rtype_getitem`).
 fn core_array_index_segments(segments: &[String]) -> bool {
-    let segs: Vec<&str> = segments
+    let mut rev = segments
         .iter()
+        .rev()
         .map(String::as_str)
-        .filter(|seg| !crate::front::mir::is_trait_impl_identity_segment(seg))
-        .collect();
-    let n = segs.len();
-    n >= 3
-        && segs[n - 3] == "array"
-        && segs[n - 2] == "<Impl>"
-        && (segs[n - 1] == "index" || segs[n - 1] == "index_mut")
+        .filter(|seg| !crate::front::mir::is_trait_impl_identity_segment(seg));
+    matches!(rev.next(), Some("index" | "index_mut"))
+        && rev.next() == Some("<Impl>")
+        && rev.next() == Some("array")
 }
 
 /// The high-level op [`translate_op`] emits for this FunctionPath, if any.
@@ -3555,7 +3559,11 @@ fn function_path_high_level_kind<'a>(
     nargs: usize,
 ) -> Option<FunctionPathHighLevel<'a>> {
     use crate::runtime_names::shims;
-    if let Some((vec_op, kind)) = majit_ir::rvec::vec_helper_for_path(&segments.join("::")) {
+    if segments
+        .first()
+        .is_some_and(|s| s.starts_with("majit_rlib"))
+        && let Some((vec_op, kind)) = majit_ir::rvec::vec_helper_for_path(&segments.join("::"))
+    {
         return Some(FunctionPathHighLevel::VecHelper(vec_op, kind));
     }
     if let Some(kind) = crate::hints::classify_hint_segments(segments.iter().map(String::as_str))

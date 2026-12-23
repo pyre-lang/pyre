@@ -18723,20 +18723,18 @@ pub(crate) fn is_gc_root_reload(kind: &OpKind) -> bool {
     // `reload_top_root`: the gctransformer inserts these reloads after
     // the codewriter (`rpython/memory/gctransform/shadowstack.py`,
     // `framework.py push_roots/pop_roots`). pyre writes them in source.
-    if segments.iter().any(|segment| segment == "gc_roots")
-        && matches!(
-            segments.last().map(String::as_str),
-            Some("get" | "shadow_stack_get" | "reload_top_root" | "reload_top_root_at")
-        )
-    {
-        return true;
-    }
     // `PyFrame::live_mut` spells `self as GCREF` →
     // `gc_hook::try_gc_current_object_address` → `as *mut Self`. That
     // round trip is the forwarding-address lookup of the same object;
     // a moving GC's references are already current after gctransform,
     // so the annotated graph must see the original `self`.
-    is_try_gc_current_object_address_path(segments)
+    match segments.last().map(String::as_str) {
+        Some("get" | "shadow_stack_get" | "reload_top_root" | "reload_top_root_at") => {
+            segments.iter().any(|segment| segment == "gc_roots")
+        }
+        Some("try_gc_current_object_address") => is_try_gc_current_object_address_path(segments),
+        _ => false,
+    }
 }
 
 /// Owner path of `pyre_object::gc_hook::try_gc_current_object_address`
@@ -18837,11 +18835,13 @@ pub(crate) fn is_gc_erasure_root_identity(kind: &OpKind) -> bool {
     else {
         return false;
     };
-    is_gc_root_reload(kind)
-        && (matches!(
-            segments.last().map(String::as_str),
-            Some("reload_top_root" | "reload_top_root_at")
-        ) || is_try_gc_current_object_address_path(segments))
+    match segments.last().map(String::as_str) {
+        Some("reload_top_root" | "reload_top_root_at") => {
+            segments.iter().any(|segment| segment == "gc_roots")
+        }
+        Some("try_gc_current_object_address") => is_try_gc_current_object_address_path(segments),
+        _ => false,
+    }
 }
 
 /// Peel only `__cast_instance_intrinsic` wrappers of `arg`.
