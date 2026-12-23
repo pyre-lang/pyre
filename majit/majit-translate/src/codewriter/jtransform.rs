@@ -2364,6 +2364,18 @@ fn rewrite_symmetric(
     if !is_symmetric_binop(binop_name) {
         return op;
     }
+    // Upstream binds the arithmetic names `int_add` / `float_add` /
+    // `int_mul` / `float_mul`. `rstr.py rtype_add` and `rtype_mul` have
+    // left as `ll_strconcat` / `ll_str_mul` calls by then, and a string
+    // `add` is not commutative.
+    let is_ref = |v: &crate::flowspace::model::Variable| {
+        FunctionGraph::concretetype_of(v) == crate::codewriter::type_state::ConcreteType::GcRef
+    };
+    if matches!(binop_name.as_str(), "add" | "mul")
+        && (*result_ty == ValueType::Str || is_ref(lhs) || is_ref(rhs))
+    {
+        return op;
+    }
     // `isinstance(op.args[0], Constant) and isinstance(op.args[1], Variable)`
     if !is_renamed_source_constant(graph, lhs, aliases, constants)
         || is_renamed_source_constant(graph, rhs, aliases, constants)
@@ -32144,6 +32156,46 @@ mod tests {
         lhs.set_concretetype(Some(STRPTR.clone()));
         rhs.set_concretetype(Some(STRPTR.clone()));
         graph
+    }
+
+    /// `"literal" + s` keeps its operand order: `_rewrite_symmetric` moves a
+    /// constant to the right for `int_add` and `float_add` only.
+    #[test]
+    fn a_constant_left_operand_of_a_string_add_stays_on_the_left() {
+        let mut graph = str_concat_graph();
+        let start = graph.startblock;
+        let (lhs, rhs) = graph
+            .block(start)
+            .operations
+            .iter()
+            .find_map(|op| match &op.kind {
+                OpKind::BinOp { lhs, rhs, .. } => Some((lhs.clone(), rhs.clone())),
+                _ => None,
+            })
+            .expect("the graph adds two strings");
+        let constants = std::collections::HashMap::from([(
+            lhs.clone(),
+            crate::flowspace::model::Constant::new(crate::flowspace::model::ConstValue::byte_str(
+                "literal",
+            )),
+        )]);
+        let add = graph
+            .block_mut(start)
+            .operations
+            .iter()
+            .find(|op| matches!(op.kind, OpKind::BinOp { .. }))
+            .cloned()
+            .unwrap();
+        let rewritten =
+            rewrite_symmetric(&graph, add, &std::collections::HashMap::new(), &constants);
+        match rewritten.kind {
+            OpKind::BinOp {
+                lhs: left,
+                rhs: right,
+                ..
+            } => assert_eq!((left, right), (lhs, rhs)),
+            other => panic!("the add must survive: {other:?}"),
+        }
     }
 
     /// Two GcRef operands that are not `Ptr(STR)` must not become `ll_strconcat`.
