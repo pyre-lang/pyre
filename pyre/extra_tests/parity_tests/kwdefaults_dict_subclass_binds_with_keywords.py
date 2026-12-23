@@ -5,6 +5,8 @@
 # different path from one that passes none. Both have to find an omitted
 # keyword-only default in a dict subclass, and both read the stored entries
 # without calling the subclass's `__getitem__`.
+#
+# pyre-check: pypy-diverges: reads a missing default with `space.getitem`, which calls the subclass's `__getitem__`, and looks defaults up before it reports a missing positional argument.
 
 
 class Plain(dict):
@@ -61,3 +63,5 @@ for call in (lambda: f(0, a=1), lambda: f(0, **{"a": 1})):
         print(call())
     except RuntimeError as e:
         print("RuntimeError", e)
+
+print("OK")
