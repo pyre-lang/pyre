@@ -10841,7 +10841,7 @@ fn run_compiled_generatorentry(
                 None,
                 &values,
                 guard_exc_root.get(),
-                true,
+                false,
             );
             match resolution {
                 crate::call_jit::BridgeResolution::CompiledContinueLive(live) => {
@@ -11837,7 +11837,7 @@ fn run_compiled_tuple_hash_from_frame(
                 None,
                 &values,
                 guard_exc_root.get(),
-                true,
+                false,
             );
             match resolution {
                 crate::call_jit::BridgeResolution::CompiledContinueLive(live) => {
@@ -13508,7 +13508,7 @@ fn novable_guard_bridge(
     };
     let _guard = GuardCompilingScope::new(descr_arc);
     Some(crate::call_jit::trace_and_compile_from_bridge(
-        descr_arc, None, values, guard_exc, true,
+        descr_arc, None, values, guard_exc, false,
     ))
 }
 
@@ -14686,7 +14686,7 @@ fn run_compiled_sortkey(
                     None,
                     &values,
                     guard_exc_root.get(),
-                    true,
+                    false,
                 );
                 match resolution {
                     crate::call_jit::BridgeResolution::CompiledContinueLive(live) => {
@@ -18401,14 +18401,12 @@ fn handle_fail(
         // force_plain_eval prevents concrete calls during bridge
         // tracing from re-entering compiled code.
         let _plain = pyre_interpreter::call::force_plain_eval();
-        // `allow_finish_direct_return = true`: the general guard path
-        // can hand a concrete `Finish` result back to its portal.
         crate::call_jit::trace_and_compile_from_bridge(
             descr_arc,
             Some(frame),
             raw_values,
             guard_exc_root.get(),
-            true,
+            false,
         )
     };
     let savedata = savedata.map(|_| majit_ir::GcRef(savedata_slot[0] as usize));
