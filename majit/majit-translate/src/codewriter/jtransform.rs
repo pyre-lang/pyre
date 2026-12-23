@@ -18190,17 +18190,40 @@ impl<'a> Transformer<'a> {
                 }])
             }
             // jtransform.py:1744-1747
-            "jit.force_virtual" => self._handle_oopspec_call(
-                graph,
-                op,
-                target,
-                args,
-                result_ty,
-                graph_name,
-                OopSpecIndex::JitForceVirtual,
-                Some(majit_ir::descr::ExtraEffect::ForcesVirtualOrVirtualizable),
-                None,
-            ),
+            "jit.force_virtual" => {
+                let rewritten = self._handle_oopspec_call(
+                    graph,
+                    op,
+                    target,
+                    args,
+                    result_ty,
+                    graph_name,
+                    OopSpecIndex::JitForceVirtual,
+                    Some(majit_ir::descr::ExtraEffect::ForcesVirtualOrVirtualizable),
+                    None,
+                );
+                let RewriteResult::Replace(mut ops) = rewritten else {
+                    unreachable!("_handle_oopspec_call emits a residual call");
+                };
+                // `rewrite_op_jit_force_virtual` puts a `-live-` before the
+                // call: `_do_jit_force_virtual` promotes its `PTR_EQ` with
+                // `implement_guard_value(eqbox, orgpc)`, and that guard
+                // resumes at the `-live-` adjacent to the call. It goes after
+                // the `ConstFnAddr`, which assembles to an `int_copy` of its
+                // own.
+                let call = ops
+                    .iter()
+                    .position(|op| matches!(op.kind, OpKind::CallResidual { .. }))
+                    .expect("_handle_oopspec_call emits a residual call");
+                ops.insert(
+                    call,
+                    SpaceOperation {
+                        result: None,
+                        kind: OpKind::Live { forced: Vec::new() },
+                    },
+                );
+                RewriteResult::Replace(ops)
+            }
             // jtransform.py:1748-1755
             "jit.not_in_trace" => {
                 // jtransform.py:1750-1753: not_in_trace must return void
@@ -39097,6 +39120,52 @@ mod tests {
             })
             .expect("not_in_trace must lower to a residual call");
         assert_eq!(args_i, vec![x, y]);
+    }
+
+    /// `jtransform.py rewrite_op_jit_force_virtual`: a `-live-` before the
+    /// residual call, for the guard `_do_jit_force_virtual` records at the
+    /// call's own pc, and one after it, for `GUARD_NOT_FORCED`.
+    #[test]
+    fn force_virtual_residual_call_is_led_by_a_live_marker() {
+        let path = crate::parse::CallPath::from_segments(["helper", "force_vref"]);
+        let target = CallTarget::function_path(["helper", "force_vref"]);
+
+        let mut cc = crate::call::CallControl::new();
+        cc.mark_oopspec(path.clone(), "jit.force_virtual(inst)".to_string());
+        cc.mark_oopspec_argnames(path, vec!["inst".into()]);
+
+        let mut graph = FunctionGraph::new("get_f_back");
+        let vref = graph.alloc_value_var();
+        FunctionGraph::set_concretetype_of_inline(&vref, ConcreteType::GcRef);
+        let startblock = graph.startblock;
+        graph.push_op_var(
+            startblock,
+            OpKind::Call {
+                target,
+                args: crate::model::call_args(vec![vref]),
+                result_ty: ValueType::Ref(None),
+            },
+            true,
+        );
+
+        let config = GraphTransformConfig::default();
+        let transformed = Transformer::new(&config)
+            .with_callcontrol(&mut cc)
+            .transform(&graph);
+
+        let ops = &transformed.graph.block(startblock).operations;
+        let call = ops
+            .iter()
+            .position(|op| matches!(op.kind, OpKind::CallResidual { .. }))
+            .expect("force_virtual must lower to a residual call");
+        assert!(
+            call > 0 && matches!(ops[call - 1].kind, OpKind::Live { .. }),
+            "no -live- before the call: {ops:?}"
+        );
+        assert!(
+            matches!(ops[call + 1].kind, OpKind::Live { .. }),
+            "no -live- after the call: {ops:?}"
+        );
     }
 
     /// `rlib/jit.py conditional_call` harvested as
