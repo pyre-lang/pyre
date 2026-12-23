@@ -1148,12 +1148,6 @@ fn host_object_own_getattr(pyobj: &HostObject, name: &str) -> Option<ConstValue>
             _ => None,
         },
         "__globals__" => match &pyobj.inner.kind {
-            // `live_globals()` returns the static `self.globals.value`
-            // snapshot frozen at construction (`flowcontext.py:284
-            // self.w_globals = Constant(func.__globals__)`). Upstream only
-            // reads the globals dict during flow analysis (`flowcontext.py:847`)
-            // and never mutates it, so the snapshot is observationally
-            // identical to upstream's live dict reference.
             HostObjectKind::UserFunction { graph_func } => Some(graph_func.live_globals()),
             _ => None,
         },
@@ -1440,6 +1434,13 @@ pub(crate) fn const_runtime_getattr(
                 name
             )),
             Err(HostGetAttrError::Unsupported) => Ok(None),
+        },
+        // `Ptr.TO` (`lltype.py`).
+        ConstValue::LowLevelType(lltype) if name == "TO" => match &**lltype {
+            ConcretetypePlaceholder::Ptr(ptr) => Ok(Some(ConstValue::LowLevelType(Box::new(
+                ptr.TO.clone().into(),
+            )))),
+            _ => Ok(None),
         },
         ConstValue::Function(func) => match name {
             "__name__" => {
@@ -6002,6 +6003,10 @@ pub struct GraphFunc {
     /// Python function `__globals__`, wrapped as a flow-space
     /// constant.
     pub globals: Constant,
+    /// The module dict `__globals__` refers to, for a function defined by
+    /// executing a module's source. `None` for a function that carries its
+    /// globals in [`Self::globals`] alone.
+    pub module_dict: Option<ModuleDict>,
     /// Python function `__closure__`.
     pub closure: Vec<Constant>,
     /// Python function `__defaults__`.
@@ -6066,6 +6071,7 @@ impl GraphFunc {
             _llfnobjattrs_: HashMap::new(),
             _llhelper_error_value_: None,
             globals,
+            module_dict: None,
             closure: Vec::new(),
             defaults: Vec::new(),
             code: None,
@@ -6079,11 +6085,15 @@ impl GraphFunc {
         }
     }
 
-    /// Snapshot accessor for `func.__globals__`: returns a clone of
-    /// the static `self.globals.value` snapshot frozen at construction
-    /// (`flowcontext.py self.w_globals = Constant(func.__globals__)`).
+    /// `func.__globals__` (`flowcontext.py self.w_globals =
+    /// Constant(func.__globals__)`): the current contents of the module
+    /// dict the function was defined in, or the `globals` constant of a
+    /// function that has none.
     pub fn live_globals(&self) -> ConstValue {
-        self.globals.value.clone()
+        match &self.module_dict {
+            Some(module_dict) => module_dict.value(),
+            None => self.globals.value.clone(),
+        }
     }
 
     /// RPython `func_with_new_name(func, newname)` copies the function
@@ -6123,6 +6133,34 @@ impl GraphFunc {
         func.defaults = defaults;
         func.code = Some(Box::new(code));
         func
+    }
+}
+
+/// A module's `__dict__`, shared by the module and every function defined
+/// in it.
+#[derive(Clone, Default)]
+pub struct ModuleDict(Arc<Mutex<IndexMap<ConstValue, ConstValue>>>);
+
+impl ModuleDict {
+    pub fn set(&self, name: &str, value: ConstValue) {
+        self.0.lock().insert(ConstValue::byte_str(name), value);
+    }
+
+    pub fn get(&self, name: &str) -> Option<ConstValue> {
+        self.0.lock().get(&ConstValue::byte_str(name)).cloned()
+    }
+
+    /// The dict as a constant holding its current contents.
+    pub fn value(&self) -> ConstValue {
+        ConstValue::Dict(Arc::new(self.0.lock().clone()))
+    }
+}
+
+/// The functions in the dict refer back to it, so the contents are not
+/// printed.
+impl std::fmt::Debug for ModuleDict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "<module dict {:p}>", Arc::as_ptr(&self.0))
     }
 }
 

@@ -1075,7 +1075,11 @@ pub struct HLOperation {
 
 impl HLOperation {
     /// RPython `HLOperation.__init__(*args)` (operation.py:73-76).
-    pub fn new(kind: OpKind, args: Vec<Hlvalue>) -> Self {
+    pub fn new(kind: OpKind, mut args: Vec<Hlvalue>) -> Self {
+        // `Pow.__init__(self, w_base, w_exponent, w_mod=const(None))`.
+        if kind == OpKind::Pow && args.len() == 2 {
+            args.push(Hlvalue::Constant(Constant::new(ConstValue::None)));
+        }
         HLOperation {
             kind,
             args,

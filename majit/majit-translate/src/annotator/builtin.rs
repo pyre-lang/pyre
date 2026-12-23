@@ -197,6 +197,18 @@ fn allowed_kwds(qualname: &str) -> &'static [&'static str] {
         "rpython.rlib.objectmodel.r_dict" | "rpython.rlib.objectmodel.r_ordereddict" => {
             &["s_force_non_null", "s_simple_hash_eq"]
         }
+        // BaseEntry.compute_result_annotation(self, s_init_size=None)
+        "rstring.StringBuilder" | "rstring.UnicodeBuilder" => &["s_init_size"],
+        // ann_malloc(s_T, s_n=None, s_flavor=None, ...)
+        "lltype.malloc" => &[
+            "s_n",
+            "s_flavor",
+            "s_immortal",
+            "s_zero",
+            "s_track_allocation",
+            "s_add_memory_pressure",
+            "s_nonmovable",
+        ],
         _ => &[],
     }
 }
@@ -359,7 +371,8 @@ fn register_builtins() -> HashMap<String, BuiltinAnalyzer> {
     analyzer_for(&mut reg, "annlowlevel.llstr", llstr);
     analyzer_for(&mut reg, "annlowlevel.hlunicode", hlunicode);
     analyzer_for(&mut reg, "annlowlevel.llunicode", llunicode);
-    analyzer_for(&mut reg, "objectmodel.we_are_translated", we_are_translated);
+    analyzer_for(&mut reg, "lltype.typeOf", lltype_type_of);
+    analyzer_for(&mut reg, "lltype.malloc", lltype_malloc);
     // `StringBuilderEntry` / `UnicodeBuilderEntry` (`rlib/rstring.py`).
     analyzer_for(&mut reg, "rstring.StringBuilder", rstring_string_builder);
     analyzer_for(&mut reg, "rstring.UnicodeBuilder", rstring_unicode_builder);
@@ -3509,15 +3522,6 @@ fn gc_alloc_failed_pending_const(
     bk.immutablevalue(&ConstValue::Bool(false))
 }
 
-/// `objectmodel.py we_are_translated` `Entry.compute_result_annotation`.
-fn we_are_translated(
-    bk: &Rc<Bookkeeper>,
-    _args_s: &[Option<SomeValue>],
-    _kwds: &HashMap<String, Option<SomeValue>>,
-) -> Result<SomeValue, AnnotatorError> {
-    bk.immutablevalue(&ConstValue::Bool(true))
-}
-
 /// `rlib/nonconst.py EntryNonConstant.compute_result_annotation`:
 ///
 /// ```python
@@ -3873,6 +3877,76 @@ fn lltype_cast_int_to_ptr(
     Ok(somevalue_from_constant_ptrtype(ptr_ty.as_ref()))
 }
 
+/// RPython `ann_typeOf(s_val)` (`lltype.py`).
+fn lltype_type_of(
+    bk: &Rc<Bookkeeper>,
+    args_s: &[Option<SomeValue>],
+    _kwds: &HashMap<String, Option<SomeValue>>,
+) -> Result<SomeValue, AnnotatorError> {
+    let [Some(s_val)] = args_s else {
+        return Err(AnnotatorError::new("ann_typeOf: expected (s_val)"));
+    };
+    let lltype = crate::translator::rtyper::llannotation::annotation_to_lltype(
+        s_val,
+        Some("in typeOf(): "),
+    )?;
+    bk.immutablevalue(&ConstValue::LowLevelType(Box::new(lltype)))
+}
+
+/// RPython `ann_malloc(s_T, s_n=None, s_flavor=None, s_immortal=None,
+/// s_zero=None, s_track_allocation=None, s_add_memory_pressure=None,
+/// s_nonmovable=None)` (`lltype.py`).
+fn lltype_malloc(
+    _bk: &Rc<Bookkeeper>,
+    args_s: &[Option<SomeValue>],
+    kwds: &HashMap<String, Option<SomeValue>>,
+) -> Result<SomeValue, AnnotatorError> {
+    use crate::translator::rtyper::lltypesystem::lltype;
+
+    let argument = |index: usize, name: &str| {
+        args_s
+            .get(index)
+            .and_then(Option::as_ref)
+            .or_else(|| kwds.get(name).and_then(Option::as_ref))
+    };
+    let s_n = argument(1, "s_n");
+    if s_n.is_some_and(|s_n| !matches!(s_n, SomeValue::Integer(_) | SomeValue::Bool(_))) {
+        return Err(AnnotatorError::new("ann_malloc: n is not an integer"));
+    }
+    let s_flavor = argument(2, "s_flavor");
+    for (index, name) in [
+        (2, "s_flavor"),
+        (4, "s_zero"),
+        (5, "s_track_allocation"),
+        (6, "s_add_memory_pressure"),
+        (7, "s_nonmovable"),
+    ] {
+        if argument(index, name).is_some_and(|s| !s.is_constant()) {
+            return Err(AnnotatorError::new(format!(
+                "ann_malloc: {name} is not constant"
+            )));
+        }
+    }
+    let Some(ConstValue::LowLevelType(t)) = arg_at(args_s, 0, "lltype.malloc").const_() else {
+        return Err(AnnotatorError::new(
+            "ann_malloc: T is not a constant LowLevelType",
+        ));
+    };
+    let ptrtype = if s_flavor.is_none() {
+        let p = lltype::malloc(
+            (**t).clone(),
+            s_n.map(|_| 1),
+            lltype::MallocFlavor::Gc,
+            false,
+        )
+        .map_err(AnnotatorError::new)?;
+        lltype::typeOf(&p)
+    } else {
+        lltype::Ptr::from_container_type((**t).clone()).map_err(AnnotatorError::new)?
+    };
+    Ok(SomeValue::Ptr(lltype::SomePtr::new(ptrtype)))
+}
+
 /// `ForceCastEntry.compute_result_annotation` (`ll2ctypes.py`):
 /// `lltype_to_annotation(RESTYPE)` for a constant LowLevelType RESTYPE.
 /// `rffi.cast = ll2ctypes.force_cast` (`rffi.py`).
@@ -4162,8 +4236,18 @@ fn check_builder_init_size(
     args_s: &[Option<SomeValue>],
     kwds: &HashMap<String, Option<SomeValue>>,
 ) -> Result<(), AnnotatorError> {
-    match args_s {
-        [] | [Some(SomeValue::Integer(_))] if kwds.is_empty() => Ok(()),
+    let s_init_size = match (args_s, kwds.get("s_init_size")) {
+        ([], None) => return Ok(()),
+        ([s], None) | ([], Some(s)) => s.as_ref(),
+        _ => {
+            return Err(AnnotatorError::new(
+                "string builder: expected at most one init_size",
+            ));
+        }
+    };
+    // `SomeBool` derives from `SomeInteger`.
+    match s_init_size {
+        Some(SomeValue::Integer(_) | SomeValue::Bool(_)) => Ok(()),
         _ => Err(AnnotatorError::new(
             "string builder: init_size must be an integer",
         )),
@@ -6589,7 +6673,7 @@ mod tests {
         // `ann_cast_pointer(PtrT, s_p)` (lltype.py) for a constant
         // `LowLevelType` Ptr — the same SomePtr `ann_cast_int_to_ptr`
         // returns for that PTRTYPE (`Bookkeeper.immutablevalue` annotates
-        // `ConstValue::LowLevelType` as SomeType with `.const_`).
+        // `ConstValue::LowLevelType` as a constant SomePBC).
         use crate::annotator::model::SomeObjectTrait;
         use crate::flowspace::model::ConstValue;
         use crate::translator::rtyper::lltypesystem::lltype::{GcKind, LowLevelType, Ptr, Struct};

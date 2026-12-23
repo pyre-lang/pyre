@@ -768,6 +768,7 @@ impl Replayer {
             let w_exc_cls = self
                 .last_exception
                 .clone()
+                .filter(|w_exc_cls| matches!(w_exc_cls, Hlvalue::Constant(_)))
                 .unwrap_or_else(|| self.inputargs[self.inputargs.len() - 2].clone());
             let w_exc_value = self.inputargs[self.inputargs.len() - 1].clone();
             return Err(FlowContextError::from_signal(FlowSignal::RaiseImplicit {
@@ -903,7 +904,7 @@ impl FlowContext {
         let w_globals = graph
             .func
             .as_ref()
-            .map(|func| func.globals.clone())
+            .map(|func| Constant::new(func.live_globals()))
             .unwrap_or_else(empty_globals_constant);
         let closure = graph
             .func
@@ -1709,7 +1710,9 @@ impl FlowContext {
         }
     }
 
-    fn host_const_value(constant: &ConstantData) -> Result<ConstValue, FlowContextError> {
+    pub(crate) fn host_const_value(
+        constant: &ConstantData,
+    ) -> Result<ConstValue, FlowContextError> {
         match constant {
             ConstantData::Boolean { value } => Ok(ConstValue::Bool(*value)),
             ConstantData::Integer { value } => {
@@ -1754,8 +1757,7 @@ impl FlowContext {
         // snapshot. The lookup at `flowcontext.py:847
         // w_globals.value[varname]` therefore observes any module-
         // import-time write performed after FlowContext construction.
-        // Mirror by routing through `GraphFunc::live_globals()`, which
-        // returns the func's statically-attached `globals` Constant.
+        // Mirror by routing through `GraphFunc::live_globals()`.
         let live = self
             .graph
             .func
@@ -2816,9 +2818,7 @@ impl FlowContext {
                     //
                     // `self.w_globals.value` upstream is the
                     // `func.__globals__` dict, read (never written) during
-                    // flow analysis. Route through `live_globals()` for the
-                    // function's own frozen globals snapshot
-                    // (`flowcontext.py`).
+                    // flow analysis (`GraphFunc::live_globals()`).
                     let w_fromlist = self.pop_hlvalue()?;
                     let w_level = self.pop_hlvalue()?;
                     let w_modulename = self.getname_w(import_name_name_index(oparg))?;
@@ -4405,6 +4405,52 @@ mod test {
             }
             other => panic!("expected FlowingError(sc_locals), got {other:?}"),
         }
+    }
+
+    #[test]
+    fn special_cases_we_are_translated_is_true() {
+        let we_are_translated = HOST_ENV
+            .import_module("rpython.rlib.objectmodel")
+            .and_then(|module| module.module_get("we_are_translated"))
+            .map(|func| Hlvalue::Constant(Constant::new(ConstValue::HostObject(func))))
+            .expect("we_are_translated");
+        let mut ctx = flow_context("def f():\n    return 0\n");
+        let result = ctx
+            .call_function(
+                we_are_translated.clone(),
+                Vec::new(),
+                HashMap::new(),
+                None,
+                None,
+            )
+            .expect("we_are_translated()");
+        assert_eq!(
+            result,
+            Hlvalue::Constant(Constant::new(ConstValue::Bool(true)))
+        );
+        assert!(ctx.graph.iterblockops().is_empty());
+        assert!(
+            ctx.call_function(
+                we_are_translated,
+                vec![iconst(1)],
+                HashMap::new(),
+                None,
+                None
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn special_cases_pow_defaults_its_modulus() {
+        let pow = Hlvalue::Constant(Constant::new(ConstValue::HostObject(
+            HOST_ENV.lookup_builtin("pow").expect("pow"),
+        )));
+        let mut ctx = flow_context("def f():\n    return 0\n");
+        let result = ctx
+            .call_function(pow, vec![iconst(2), iconst(3)], HashMap::new(), None, None)
+            .expect("pow(2, 3)");
+        assert_eq!(result, iconst(8));
     }
 
     #[test]

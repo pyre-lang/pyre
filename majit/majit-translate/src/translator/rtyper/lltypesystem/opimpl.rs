@@ -47,7 +47,7 @@ use std::sync::OnceLock;
 
 use crate::flowspace::model::ConstValue;
 use crate::translator::rtyper::lltypesystem::llmemory::{cast_adr_to_ptr, cast_int_to_adr};
-use crate::translator::rtyper::lltypesystem::lltype::{_address, LowLevelType};
+use crate::translator::rtyper::lltypesystem::lltype::{_address, LowLevelType, LowLevelValue};
 
 /// Fold callable signature. `None` mirrors upstream's "exception →
 /// no fold" path (`constfold.py`).
@@ -1852,13 +1852,12 @@ pub fn op_cast_char_to_int(args: &[ConstValue]) -> Option<ConstValue> {
 
 /// RPython `op_cast_int_to_unichar` (`opimpl.py`) —
 /// `unichr(b)`. The Rust carrier for `unichar` is a length-1
-/// [`ConstValue::UniStr`].
+/// [`ConstValue::UniStr`], or [`ConstValue::UniChar`] for a surrogate.
 pub fn op_cast_int_to_unichar(args: &[ConstValue]) -> Option<ConstValue> {
     match args {
         [ConstValue::Int(n)] => {
             let cp = u32::try_from(*n).ok()?;
-            let ch = char::from_u32(cp)?;
-            Some(ConstValue::UniStr(ch.to_string()))
+            (cp <= u32::from(char::MAX)).then(|| LowLevelValue::unichar_constvalue(cp))
         }
         _ => None,
     }
@@ -1867,6 +1866,7 @@ pub fn op_cast_int_to_unichar(args: &[ConstValue]) -> Option<ConstValue> {
 /// RPython `op_cast_unichar_to_int` (`opimpl.py`) — `ord(b)`.
 pub fn op_cast_unichar_to_int(args: &[ConstValue]) -> Option<ConstValue> {
     match args {
+        [ConstValue::UniChar(cp)] => Some(ConstValue::Int(i64::from(*cp))),
         [ConstValue::UniStr(s)] => {
             let mut chars = s.chars();
             let first = chars.next()?;
@@ -2750,8 +2750,15 @@ mod tests {
             op_cast_int_to_unichar(&[i('가' as i64)]),
             Some(ConstValue::UniStr("가".to_string()))
         );
-        // Surrogate code points are invalid → no fold.
-        assert_eq!(op_cast_int_to_unichar(&[i(0xD800)]), None);
+        assert_eq!(
+            op_cast_int_to_unichar(&[i(0xD800)]),
+            Some(ConstValue::UniChar(0xD800))
+        );
+        assert_eq!(
+            op_cast_unichar_to_int(&[ConstValue::UniChar(0xD800)]),
+            Some(i(0xD800))
+        );
+        assert_eq!(op_cast_int_to_unichar(&[i(0x11_0000)]), None);
         assert_eq!(op_cast_int_to_unichar(&[i(-1)]), None);
         assert_eq!(
             op_cast_unichar_to_int(&[ConstValue::UniStr("가".to_string())]),

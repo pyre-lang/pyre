@@ -191,8 +191,7 @@ def ll_encode_utf8(ll_s):
 /// `rpython/rtyper/rstr.py`, holding `str_decode_utf8` and the UTF-8
 /// helpers of `AbstractStringRepr` / `AbstractUnicodeRepr`.
 static UTF8_HELPERS: LazyLock<HostObject> = LazyLock::new(|| {
-    let mut source =
-        SourceModule::new("rpython.rtyper.rstr", "rtyper/rstr.py", UTF8_HELPERS_SOURCE);
+    let source = SourceModule::new("rpython.rtyper.rstr", "rtyper/rstr.py", UTF8_HELPERS_SOURCE);
     source.bind(
         "runicode",
         ConstValue::HostObject(runicode::module().clone()),
@@ -4781,19 +4780,24 @@ mod tests {
             .initialize_exceptiondata()
             .expect("initialize_exceptiondata");
         rtyper.finish_exceptiondata().expect("finish_exceptiondata");
-        let source =
-            "def f(s):\n    n = 7\n    for c in s:\n        n = n * 3 + ord(c)\n    return n\n";
-        for (s_arg, r_arg, text, expected) in [
-            (some_string(), string_repr() as Arc<dyn Repr>, "", 7),
-            (some_string(), string_repr(), "ab", (7 * 3 + 97) * 3 + 98),
-            (some_unicode(), unicode_repr(), "", 7),
-            (
-                some_unicode(),
-                unicode_repr(),
-                "a\u{10ffff}",
-                (7 * 3 + 97) * 3 + 0x10ffff,
-            ),
-        ] {
+        let weight = |enumerated: bool, i: usize| if enumerated { i as i64 + 2 } else { 1 };
+        for (enumerated, text, s_arg, r_arg) in [false, true].into_iter().flat_map(|enumerated| {
+            [
+                ("", some_string(), string_repr() as Arc<dyn Repr>),
+                ("ab", some_string(), string_repr()),
+                ("", some_unicode(), unicode_repr()),
+                ("a\u{10ffff}", some_unicode(), unicode_repr()),
+            ]
+            .map(|(text, s_arg, r_arg)| (enumerated, text, s_arg, r_arg))
+        }) {
+            let source = if enumerated {
+                "def f(s):\n    n = 7\n    for i, c in enumerate(s):\n        n = n * 3 + ord(c) * (i + 2)\n    return n\n"
+            } else {
+                "def f(s):\n    n = 7\n    for c in s:\n        n = n * 3 + ord(c)\n    return n\n"
+            };
+            let expected = text.chars().enumerate().fold(7, |n, (i, c)| {
+                n * 3 + i64::from(u32::from(c)) * weight(enumerated, i)
+            });
             let f = SourceModule::new("test", "test.py", source).def("f", |_| ());
             let graph = rtyper
                 .annotate_helper(&f, vec![s_arg.into()])
@@ -5047,7 +5051,7 @@ mod tests {
     ) -> Result<CodePoints, String> {
         use crate::translator::rtyper::lltypesystem::lltype::{self, LowLevelValue, MallocFlavor};
         use crate::translator::rtyper::lltypesystem::rstr::{
-            prebuilt_str_bytes_and_hash, prebuilt_unicode_bytes_and_hash,
+            prebuilt_str_bytes_and_hash, prebuilt_unicode_chars_and_hash,
         };
         use CodePoints::{Builder, Chars, Int, Ptr};
 
@@ -5083,10 +5087,8 @@ mod tests {
                     ConstValue::LLPtr(p) => {
                         if let Some((bytes, _)) = prebuilt_str_bytes_and_hash(p) {
                             Chars(std::rc::Rc::new(bytes.into_iter().map(i64::from).collect()))
-                        } else if let Some((text, _)) = prebuilt_unicode_bytes_and_hash(p) {
-                            Chars(std::rc::Rc::new(unichars(
-                                std::str::from_utf8(&text).expect("UTF-8 text"),
-                            )))
+                        } else if let Some((cells, _)) = prebuilt_unicode_chars_and_hash(p) {
+                            Chars(std::rc::Rc::new(cells.into_iter().map(i64::from).collect()))
                         } else {
                             Ptr(p.clone())
                         }

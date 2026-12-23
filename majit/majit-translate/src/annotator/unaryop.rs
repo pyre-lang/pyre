@@ -2424,19 +2424,7 @@ fn init_somestring_overrides(
         SomeValueTag::String,
         Specialization {
             apply: pure(|ann, hl| {
-                let s = match ann.annotation(&hl.args[0]) {
-                    Some(SomeValue::String(s)) => s,
-                    _ => panic!("string.len: arg 0 not SomeString"),
-                };
-                if s.is_constant()
-                    && let Some(c) = &s.inner.base.const_box
-                    && let ConstValue::ByteStr(v) = &c.value
-                {
-                    let mut i = SomeInteger::new(true, false);
-                    i.base.const_box = Some(Constant::new(ConstValue::Int(v.len() as i64)));
-                    return SomeValue::Integer(i);
-                }
-                SomeValue::Integer(SomeInteger::new(true, false))
+                string_len(&ann.annotation(&hl.args[0]).expect("string.len: unbound"))
             }),
             can_only_throw: CanOnlyThrow::Absent,
         },
@@ -2561,10 +2549,8 @@ fn init_somechar_overrides(
         OpKind::Len,
         SomeValueTag::Char,
         Specialization {
-            apply: pure(|_ann, _hl| {
-                let mut i = SomeInteger::new(true, false);
-                i.base.const_box = Some(Constant::new(ConstValue::Int(1)));
-                SomeValue::Integer(i)
+            apply: pure(|ann, hl| {
+                string_len(&ann.annotation(&hl.args[0]).expect("char.len: unbound"))
             }),
             can_only_throw: CanOnlyThrow::Absent,
         },
@@ -2593,10 +2579,8 @@ fn init_someunicodecp_overrides(
         OpKind::Len,
         SomeValueTag::UnicodeCodePoint,
         Specialization {
-            apply: pure(|_ann, _hl| {
-                let mut i = SomeInteger::new(true, false);
-                i.base.const_box = Some(Constant::new(ConstValue::Int(1)));
-                SomeValue::Integer(i)
+            apply: pure(|ann, hl| {
+                string_len(&ann.annotation(&hl.args[0]).expect("char.len: unbound"))
             }),
             can_only_throw: CanOnlyThrow::Absent,
         },
@@ -2956,6 +2940,26 @@ fn emulate_codec_call(
     Ok(())
 }
 
+/// `self.len()` of a string annotation (`unaryop.py`): `SomeString.len`,
+/// the `SomeChar` / `SomeUnicodeCodePoint` override, and `SomeObject.len`,
+/// which `SomeUnicodeString` inherits.
+fn string_len(s_self: &SomeValue) -> SomeValue {
+    let length = match s_self {
+        SomeValue::Char(_) | SomeValue::UnicodeCodePoint(_) => Some(1),
+        SomeValue::String(s) => match &s.inner.base.const_box {
+            Some(Constant {
+                value: ConstValue::ByteStr(v),
+                ..
+            }) => Some(v.len() as i64),
+            _ => None,
+        },
+        _ => None,
+    };
+    let mut s_len = SomeInteger::new(true, false);
+    s_len.base.const_box = length.map(|n| Constant::new(ConstValue::Int(n)));
+    SomeValue::Integer(s_len)
+}
+
 /// `SomeUnicodeString.method_encode(self, s_enc)` (`unaryop.py`).
 fn unicode_method_encode(
     ann: &RPythonAnnotator,
@@ -2978,7 +2982,7 @@ fn unicode_method_encode(
             "unicode_encode_utf_8_elidable",
             &[
                 s_self.clone(),
-                SomeValue::Integer(SomeInteger::new(true, false)),
+                string_len(s_self),
                 bookkeeper.immutablevalue(&ConstValue::byte_str("strict"))?,
                 s_errorhandler,
                 bookkeeper.immutablevalue(&ConstValue::Bool(true))?,
@@ -3010,7 +3014,7 @@ fn str_method_decode(
             "str_decode_utf_8_elidable",
             &[
                 s_self.clone(),
-                SomeValue::Integer(SomeInteger::new(true, false)),
+                string_len(s_self),
                 bookkeeper.immutablevalue(&ConstValue::byte_str("strict"))?,
                 bookkeeper.immutablevalue(&ConstValue::Bool(true))?,
                 s_errorhandler,
@@ -3040,29 +3044,25 @@ fn char_method_isupper(_ann: &RPythonAnnotator, _s_self: &SomeValue) -> SomeValu
     SomeValue::Bool(SomeBool::new())
 }
 
-/// `StringBuilder.append(self, s_str)` (rstring.py) — void; the
-/// model asserts the arg is str/char and the call binds Impossible.
+/// `StringBuilder.append(self, s_str)` (rstring.py) → `s_None`.
 fn stringbuilder_method_append(
     _ann: &RPythonAnnotator,
     s_self: &super::model::SomeStringBuilder,
     s_str: &SomeValue,
-) -> Option<SomeValue> {
-    let _ = s_self.method_append(s_str);
-    None
+) -> SomeValue {
+    s_self.method_append(s_str)
 }
 
-/// `StringBuilder.append_slice(self, s_str, s_start, s_end)` (rstring.py) —
-/// void; the model asserts a str arg with integer bounds and the call binds
-/// Impossible.
+/// `StringBuilder.append_slice(self, s_str, s_start, s_end)` (rstring.py)
+/// → `s_None`.
 fn stringbuilder_method_append_slice(
     _ann: &RPythonAnnotator,
     s_self: &super::model::SomeStringBuilder,
     s_str: &SomeValue,
     s_start: &SomeValue,
     s_end: &SomeValue,
-) -> Option<SomeValue> {
-    let _ = s_self.method_append_slice(s_str, s_start, s_end);
-    None
+) -> SomeValue {
+    s_self.method_append_slice(s_str, s_start, s_end)
 }
 
 /// `StringBuilder.build(self)` (rstring.py) → `SomeString`.
@@ -4111,9 +4111,7 @@ pub(crate) fn call_builtin_method(
             let [s_str] = scope.as_slice() else {
                 unreachable!();
             };
-            // Void analyser (None = no result): early-return the threaded
-            // Option so the simple_call binds Impossible without blocking.
-            return Ok(stringbuilder_method_append(ann, s_self, s_str));
+            stringbuilder_method_append(ann, s_self, s_str)
         }
         "stringbuilder_method_append_slice" => {
             let SomeValue::StringBuilder(s_self) = &*method.s_self else {
@@ -4129,10 +4127,7 @@ pub(crate) fn call_builtin_method(
             let [s_str, s_start, s_end] = scope.as_slice() else {
                 unreachable!();
             };
-            // Void analyser: early-return the threaded Option (see append).
-            return Ok(stringbuilder_method_append_slice(
-                ann, s_self, s_str, s_start, s_end,
-            ));
+            stringbuilder_method_append_slice(ann, s_self, s_str, s_start, s_end)
         }
         "stringbuilder_method_build" => {
             let SomeValue::StringBuilder(s_self) = &*method.s_self else {
@@ -4163,9 +4158,7 @@ pub(crate) fn call_builtin_method(
             let [s_str] = scope.as_slice() else {
                 unreachable!();
             };
-            // Void analyser: `None`, as for `stringbuilder_method_append`.
-            let _ = s_self.method_append(s_str);
-            return Ok(None);
+            s_self.method_append(s_str)
         }
         "unicodebuilder_method_append_slice" => {
             let SomeValue::UnicodeBuilder(s_self) = &*method.s_self else {
@@ -4181,8 +4174,7 @@ pub(crate) fn call_builtin_method(
             let [s_str, s_start, s_end] = scope.as_slice() else {
                 unreachable!();
             };
-            let _ = s_self.method_append_slice(s_str, s_start, s_end);
-            return Ok(None);
+            s_self.method_append_slice(s_str, s_start, s_end)
         }
         "unicodebuilder_method_build" => {
             let SomeValue::UnicodeBuilder(s_self) = &*method.s_self else {
@@ -7877,7 +7869,7 @@ mod tests {
             Some(SomeValue::Integer(_))
         ));
 
-        // append(str) → void (None).
+        // append(str) → s_None.
         let append =
             SomeBuiltinMethod::new("stringbuilder_method_append", s_builder.clone(), "append");
         let str_arg = super::super::argument::ArgumentsForTranslation::new(
@@ -7885,12 +7877,10 @@ mod tests {
             None,
             None,
         );
-        assert!(
-            call_builtin_method(&ann, &append, &str_arg)
-                .expect("append call")
-                .is_none(),
-            "append is a void analyser → None"
-        );
+        assert!(matches!(
+            call_builtin_method(&ann, &append, &str_arg).expect("append call"),
+            Some(SomeValue::None_(_))
+        ));
     }
 
     #[test]

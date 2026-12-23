@@ -313,11 +313,6 @@ fn install_default_typers(map: &mut HashMap<HostObject, BuiltinTyperFn>) {
             "free_non_gc_object",
             rtype_free_non_gc_object,
         ),
-        (
-            "rpython.rlib.objectmodel",
-            "we_are_translated",
-            rtype_we_are_translated,
-        ),
         // rbuiltin.py
         ("rpython.rlib.objectmodel", "instantiate", rtype_instantiate),
         // rbuiltin.py `typer_for(objectmodel.hlinvoke)`
@@ -1677,15 +1672,6 @@ pub(super) fn rtype_we_are_jitted(
         result_lltype,
     );
     Ok(Some(Hlvalue::Constant(c)))
-}
-
-/// `objectmodel.py we_are_translated` `Entry.specialize_call`.
-fn rtype_we_are_translated(hop: &HighLevelOp, _kwds_i: &HashMap<String, usize>) -> RTypeResult {
-    hop.exception_cannot_occur()?;
-    Ok(Some(Hlvalue::Constant(HighLevelOp::inputconst(
-        &LowLevelType::Bool,
-        &ConstValue::Bool(true),
-    )?)))
 }
 
 /// `objectmodel.py we_are_translated` `Entry.specialize_call`:

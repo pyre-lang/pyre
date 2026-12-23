@@ -52,9 +52,11 @@ use std::sync::{Arc, LazyLock};
 use crate::annotator::annrpython::RPythonAnnotator;
 use crate::flowspace::model::{
     AlwaysInline, Block, BlockRef, BlockRefExt, ConstValue, Constant, FunctionGraph, GraphFunc,
-    GraphKey, GraphRef, Hlvalue, Link, SpaceOperation, Variable, c_last_exception,
+    GraphKey, GraphRef, HOST_ENV, Hlvalue, HostObject, Link, SpaceOperation, Variable,
+    c_last_exception,
 };
 use crate::flowspace::pygraph::PyGraph;
+use crate::tool::sourcetools::SourceModule;
 use crate::translator::backendopt::constfold::{MALLOC_ZERO_FILLED_TAG_ID, WE_ARE_JITTED_TAG_ID};
 use crate::translator::rtyper::error::TyperError;
 use crate::translator::rtyper::lltypesystem::llmemory;
@@ -67,6 +69,7 @@ use crate::translator::rtyper::pairtype::ReprClassId;
 use crate::translator::rtyper::rmodel::{
     RTypeResult, Repr, ReprState, gc_flavor_const, lowlevel_type_const,
 };
+use crate::translator::rtyper::rrange::NextIndexIterator;
 use crate::translator::rtyper::rtyper::{
     ConvertedTo, GenopResult, HighLevelOp, LowLevelFunction, RPythonTyper, constant_with_lltype,
     exception_args, functionptr_const, helper_pygraph_from_graph, variable_with_lltype,
@@ -457,15 +460,12 @@ pub(crate) fn prebuilt_str_bytes_and_hash(p: &_ptr) -> Option<(Vec<u8>, i64)> {
     Some((bytes, hash))
 }
 
-/// Inverse of `alloc_array_unicode`: read back the UTF-8 payload and
-/// `hash`-slot value of a prebuilt `Ptr(UNICODE)` container.  Mirror of
-/// [`prebuilt_str_bytes_and_hash`] with `chars` as `UniChar` instead of
-/// `Char`; the codewriter routes the pair through `emit_str_const_r`
-/// with `as_unicode_object`.
+/// Inverse of `alloc_array_unicode`: read back the `UniChar` cells and
+/// the `hash`-slot value of a prebuilt `Ptr(UNICODE)` container.
 ///
 /// Returns `None` for null, a non-struct target, a missing/empty-typed
 /// `chars` field, or a non-`UniChar` element (a `Ptr(STR)` container).
-pub(crate) fn prebuilt_unicode_bytes_and_hash(p: &_ptr) -> Option<(Vec<u8>, i64)> {
+pub(crate) fn prebuilt_unicode_chars_and_hash(p: &_ptr) -> Option<(Vec<u32>, Option<i64>)> {
     if !p.nonzero() {
         return None;
     }
@@ -479,18 +479,29 @@ pub(crate) fn prebuilt_unicode_bytes_and_hash(p: &_ptr) -> Option<(Vec<u8>, i64)
     let Some((_, LowLevelValue::Array(chars))) = fields.iter().find(|(n, _)| n == "chars") else {
         return None;
     };
-    let mut text = Wtf8Buf::new();
-    for i in 0..chars.getlength() {
-        match chars.getitem(i) {
-            Some(LowLevelValue::UniChar(c)) => text.push(CodePoint::from_u32(c)?),
-            _ => return None,
-        }
-    }
-    let bytes = text.into_bytes();
+    let cells = (0..chars.getlength())
+        .map(|i| match chars.getitem(i) {
+            Some(LowLevelValue::UniChar(c)) => Some(c),
+            _ => None,
+        })
+        .collect::<Option<_>>()?;
     let hash = match fields.iter().find(|(n, _)| n == "hash") {
-        Some((_, LowLevelValue::Signed(h))) => *h,
-        _ => ll_strhash_value(&bytes),
+        Some((_, LowLevelValue::Signed(h))) => Some(*h),
+        _ => None,
     };
+    Some((cells, hash))
+}
+
+/// [`prebuilt_unicode_chars_and_hash`] with the cells as (W)UTF-8 text.
+/// Mirror of [`prebuilt_str_bytes_and_hash`].
+pub(crate) fn prebuilt_unicode_bytes_and_hash(p: &_ptr) -> Option<(Vec<u8>, i64)> {
+    let (cells, hash) = prebuilt_unicode_chars_and_hash(p)?;
+    let text: Wtf8Buf = cells
+        .into_iter()
+        .map(CodePoint::from_u32)
+        .collect::<Option<_>>()?;
+    let bytes = text.into_bytes();
+    let hash = hash.unwrap_or_else(|| ll_strhash_value(&bytes));
     Some((bytes, hash))
 }
 
@@ -976,6 +987,44 @@ impl BaseStringIteratorRepr {
             class_id,
         }
     }
+
+    /// `hop.gendirectcall(self.<name>, *args_v)` of a one-argument helper
+    /// with the low-level `signature` (argument, result).
+    fn gendirectcall(
+        &self,
+        hop: &HighLevelOp,
+        name: &str,
+        (arg, result): (&LowLevelType, &LowLevelType),
+        args_v: Vec<Hlvalue>,
+    ) -> RTypeResult {
+        let function = ITERATOR_HELPERS
+            .module_get(name)
+            .unwrap_or_else(|| panic!("no rstr.{name}"));
+        let graph = hop
+            .rtyper
+            .annotate_helper(&function, vec![arg.clone().into()])?;
+        let helper = LowLevelFunction::from_pygraph(name, vec![arg.clone()], result.clone(), graph);
+        hop.gendirectcall(&helper, args_v)
+    }
+}
+
+impl NextIndexIterator for BaseStringIteratorRepr {
+    /// `external_item_repr = char_repr` / `unichar_repr`.
+    fn external_item_repr(&self) -> Arc<dyn Repr> {
+        match self.class_id {
+            ReprClassId::UnicodeIteratorRepr => crate::translator::rtyper::rstr::unichar_repr(),
+            _ => crate::translator::rtyper::rstr::char_repr(),
+        }
+    }
+
+    fn gen_ll_getnextindex(&self, hop: &HighLevelOp, v_iter: Hlvalue) -> RTypeResult {
+        self.gendirectcall(
+            hop,
+            "ll_getnextindex",
+            (&self.lltype, &LowLevelType::Signed),
+            vec![v_iter],
+        )
+    }
 }
 
 /// RPython `string_repr.iterator_repr = StringIteratorRepr()`.
@@ -1051,15 +1100,12 @@ impl Repr for BaseStringIteratorRepr {
             _ => crate::translator::rtyper::rstr::string_repr(),
         };
         let v_str = hop.inputargs(vec![ConvertedTo::Repr(string_repr.as_ref())])?;
-        let name = format!("ll_striter_{}", self.class_name);
-        let (string, iter) = (self.string_lltype.clone(), self.lltype.clone());
-        let helper = hop.rtyper.lowlevel_helper_function_with_builder(
-            name.clone(),
-            vec![string.clone()],
-            iter.clone(),
-            move |_rtyper, _args, _result| build_ll_striter_helper_graph(&name, &string, &iter),
-        )?;
-        hop.gendirectcall(&helper, v_str)
+        self.gendirectcall(
+            hop,
+            "ll_striter",
+            (&self.string_lltype, &self.lltype),
+            v_str,
+        )
     }
 
     /// RPython `AbstractStringIteratorRepr.rtype_next(self, hop)` (`rstr.py`).
@@ -1068,168 +1114,86 @@ impl Repr for BaseStringIteratorRepr {
         // record that we know about it
         hop.has_implicit_exception("StopIteration");
         hop.exception_is_here()?;
-        let name = format!("ll_strnext_{}", self.class_name);
-        let string = self.string_lltype.clone();
-        let (iter, item) = (self.lltype.clone(), self.item_lltype.clone());
-        let helper = hop.rtyper.lowlevel_helper_function_with_builder(
-            name.clone(),
-            vec![iter.clone()],
-            item.clone(),
-            move |_rtyper, _args, _result| {
-                build_ll_strnext_helper_graph(&name, &iter, &string, &item)
-            },
-        )?;
-        hop.gendirectcall(&helper, v_iter)
+        self.gendirectcall(hop, "ll_strnext", (&self.lltype, &self.item_lltype), v_iter)
     }
 }
 
-/// Synthesise `ll_striter` (`lltypesystem/rstr.py`):
-///
-/// ```python
-/// def ll_striter(string):
-///     iter = malloc(TP)
-///     iter.string = string
-///     iter.length = len(string.chars)    # load this value only once
-///     iter.index = 0
-///     return iter
-/// ```
-fn build_ll_striter_helper_graph(
-    name: &str,
-    string_lltype: &LowLevelType,
-    iter_lltype: &LowLevelType,
-) -> Result<PyGraph, TyperError> {
-    use crate::rlib::rstring::{finish_named_graph, new_graph};
+/// `ll_striter`, `ll_strnext` and `ll_getnextindex` of
+/// `rpython/rtyper/lltypesystem/rstr.py`. The error message formats a bare
+/// value: the compiler turns `%` with a tuple display into an f-string.
+const ITERATOR_HELPERS_SOURCE: &str = r#"
+def ll_striter(string):
+    if typeOf(string) == string_repr.lowleveltype:
+        TP = string_repr.iterator_repr.lowleveltype.TO
+    elif typeOf(string) == unicode_repr.lowleveltype:
+        TP = unicode_repr.iterator_repr.lowleveltype.TO
+    else:
+        raise TypeError("Unknown string type %s" % typeOf(string))
+    iter = malloc(TP)
+    iter.string = string
+    iter.length = len(string.chars)    # load this value only once
+    iter.index = 0
+    return iter
 
-    let LowLevelType::Ptr(ptr) = iter_lltype else {
-        return Err(TyperError::message("ll_striter: iterator is not a Ptr"));
-    };
-    let PtrTarget::Struct(iter_struct) = &ptr.TO else {
-        return Err(TyperError::message("ll_striter: iterator is not a Struct"));
-    };
-    let string = variable_with_lltype("string", string_lltype.clone());
-    let (graph, startblock) = new_graph(name, vec![string.clone()], iter_lltype.clone());
-    let iter = variable_with_lltype("iter", iter_lltype.clone());
-    let c_type = Constant::with_concretetype(
-        ConstValue::LowLevelType(Box::new(LowLevelType::Struct(Box::new(
-            iter_struct.clone(),
-        )))),
-        LowLevelType::Void,
+def ll_strnext(iter):
+    index = iter.index
+    if index >= iter.length:
+        raise StopIteration
+    iter.index = index + 1
+    return iter.string.chars[index]
+
+def ll_getnextindex(iter):
+    return iter.index
+"#;
+
+static ITERATOR_HELPERS: LazyLock<HostObject> = LazyLock::new(|| {
+    let name = "rpython.rtyper.lltypesystem.rstr";
+    let source = SourceModule::new(name, "lltypesystem/rstr.py", ITERATOR_HELPERS_SOURCE);
+    let lltype = HOST_ENV
+        .import_module("rpython.rtyper.lltypesystem.lltype")
+        .expect("lltype");
+    for name in ["typeOf", "malloc"] {
+        let value = lltype.module_get(name).expect("lltype function");
+        source.bind(name, ConstValue::HostObject(value));
+    }
+    // The reprs, with the attributes the helpers read. `Repr._freeze_`
+    // returns True.
+    let repr_class = HostObject::new_class("rpython.rtyper.rmodel.Repr", vec![]);
+    repr_class.class_set(
+        "_freeze_",
+        ConstValue::HostObject(HostObject::new_native_callable(
+            "rpython.rtyper.rmodel.Repr._freeze_",
+            Arc::new(|_| Ok(ConstValue::Bool(true))),
+        )),
     );
-    startblock.borrow_mut().operations.push(SpaceOperation::new(
-        "malloc",
-        vec![Hlvalue::Constant(c_type), gc_flavor_const()?],
-        Hlvalue::Variable(iter.clone()),
-    ));
-    let setfield = |field: &str, value: Hlvalue| {
-        startblock.borrow_mut().operations.push(SpaceOperation::new(
-            "setfield",
-            vec![
-                Hlvalue::Variable(iter.clone()),
-                void_field_const(field),
-                value,
-            ],
-            Hlvalue::Variable(variable_with_lltype("v", LowLevelType::Void)),
-        ));
+    let new_repr = |lowleveltype: &LowLevelType, iterator_repr: Option<HostObject>| {
+        let repr = HostObject::new_instance(repr_class.clone(), vec![]);
+        let lowleveltype = ConstValue::LowLevelType(Box::new(lowleveltype.clone()));
+        let iterator_repr = iterator_repr.map(ConstValue::HostObject);
+        for (name, value) in [
+            ("lowleveltype", Some(lowleveltype)),
+            ("iterator_repr", iterator_repr),
+        ] {
+            if let Some(value) = value {
+                repr.instance_set(name, value).expect("a plain instance");
+            }
+        }
+        repr
     };
-    setfield("string", Hlvalue::Variable(string.clone()));
-    let length = emit_chars_length_ops(
-        &startblock,
-        Hlvalue::Variable(string),
-        chars_array_ptr_lltype_from_strptr(string_lltype)?,
-    );
-    setfield("length", length);
-    setfield(
-        "index",
-        constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed),
-    );
-    startblock.closeblock(vec![
-        Link::new(
-            vec![Hlvalue::Variable(iter.clone())],
-            Some(graph.returnblock.clone()),
-            None,
-        )
-        .into_ref(),
-    ]);
-    Ok(finish_named_graph(graph, name, &["string"], false))
-}
-
-/// Synthesise `ll_strnext` (`lltypesystem/rstr.py`):
-///
-/// ```python
-/// def ll_strnext(iter):
-///     index = iter.index
-///     if index >= iter.length:
-///         raise StopIteration
-///     iter.index = index + 1
-///     return iter.string.chars[index]
-/// ```
-fn build_ll_strnext_helper_graph(
-    name: &str,
-    iter_lltype: &LowLevelType,
-    string_lltype: &LowLevelType,
-    item_lltype: &LowLevelType,
-) -> Result<PyGraph, TyperError> {
-    use crate::rlib::rstring::{emit_int, finish_named_graph, hls, new_graph};
-
-    let iter = variable_with_lltype("iter", iter_lltype.clone());
-    let index = variable_with_lltype("index", LowLevelType::Signed);
-    let (graph, startblock) = new_graph(name, vec![iter.clone()], item_lltype.clone());
-    let emit = |block: &BlockRef, opname: &str, args: Vec<Hlvalue>, result: &Variable| {
-        block.borrow_mut().operations.push(SpaceOperation::new(
-            opname,
-            args,
-            Hlvalue::Variable(result.clone()),
-        ));
-    };
-    let field = |name: &str| vec![Hlvalue::Variable(iter.clone()), void_field_const(name)];
-
-    let length = variable_with_lltype("length", LowLevelType::Signed);
-    let at_end = variable_with_lltype("at_end", LowLevelType::Bool);
-    emit(&startblock, "getfield", field("index"), &index);
-    emit(&startblock, "getfield", field("length"), &length);
-    let operands = hls(&[index.clone(), length]);
-    emit(&startblock, "int_ge", operands, &at_end);
-
-    let body = Block::shared(hls(&[iter.clone(), index.clone()]));
-    let case = |b: bool| {
-        Some(constant_with_lltype(
-            ConstValue::Bool(b),
-            LowLevelType::Bool,
-        ))
-    };
-    startblock.borrow_mut().exitswitch = Some(Hlvalue::Variable(at_end));
-    startblock.closeblock(vec![
-        Link::new(
-            hls(&[iter.clone(), index.clone()]),
-            Some(body.clone()),
-            case(false),
-        )
-        .into_ref(),
-        Link::new(
-            exception_args("StopIteration")?,
-            Some(graph.exceptblock.clone()),
-            case(true),
-        )
-        .into_ref(),
-    ]);
-
-    let next_index = emit_int(&body, "int_add", Hlvalue::Variable(index.clone()), 1);
-    let mut set_index = field("index");
-    set_index.push(Hlvalue::Variable(next_index));
-    let nothing = variable_with_lltype("v", LowLevelType::Void);
-    emit(&body, "setfield", set_index, &nothing);
-    let string = variable_with_lltype("string", string_lltype.clone());
-    emit(&body, "getfield", field("string"), &string);
-    let chars = variable_with_lltype("chars", chars_array_ptr_lltype_from_strptr(string_lltype)?);
-    let chars_field = vec![Hlvalue::Variable(string), void_field_const("chars")];
-    emit(&body, "getsubstruct", chars_field, &chars);
-    let item = variable_with_lltype("item", item_lltype.clone());
-    emit(&body, "getarrayitem", hls(&[chars, index]), &item);
-    body.closeblock(vec![
-        Link::new(hls(&[item]), Some(graph.returnblock.clone()), None).into_ref(),
-    ]);
-    Ok(finish_named_graph(graph, name, &["iter"], false))
-}
+    for (name, string_lltype, iterator_repr) in [
+        ("string_repr", &*STRPTR, string_iterator_repr()),
+        ("unicode_repr", &*UNICODEPTR, unicode_iterator_repr()),
+    ] {
+        let iterator_repr = new_repr(&iterator_repr.lltype, None);
+        let repr = new_repr(string_lltype, Some(iterator_repr));
+        source.bind(name, ConstValue::HostObject(repr));
+    }
+    let module = HostObject::new_module(name);
+    for name in ["ll_striter", "ll_strnext", "ll_getnextindex"] {
+        module.module_set(name, source.def(name, |_| ()));
+    }
+    module
+});
 
 /// Translator-synthesised `Utf8StringIterator` (`rutf8.py`):
 ///
@@ -2381,18 +2345,6 @@ pub(crate) fn build_ll_unichr_as_utf8_helper_graph(
         vec!["code".to_string()],
         func,
     ))
-}
-
-pub fn ll_striter() -> Result<(), TyperError> {
-    Err(rstr_deferred("ll_striter"))
-}
-
-pub fn ll_strnext() -> Result<(), TyperError> {
-    Err(rstr_deferred("ll_strnext"))
-}
-
-pub fn ll_getnextindex() -> Result<(), TyperError> {
-    Err(rstr_deferred("ll_getnextindex"))
 }
 
 // LLHelpers — `lltypesystem/rstr.py` `class LLHelpers(AbstractLLHelpers)`.
@@ -15895,6 +15847,10 @@ mod tests {
             prebuilt_unicode_bytes_and_hash(&p).expect("prebuilt UNICODE must decode");
         assert_eq!(got_bytes, "αβγ".as_bytes());
         assert_eq!(got_hash, 0, "alloc_array_unicode leaves hash at 0");
+        assert_eq!(
+            prebuilt_unicode_chars_and_hash(&p),
+            Some((vec![0x3b1, 0x3b2, 0x3b3], Some(0)))
+        );
         let empty = alloc_array_unicode("").expect("empty unicode");
         assert_eq!(
             prebuilt_unicode_bytes_and_hash(&empty),
@@ -20170,10 +20126,6 @@ mod tests {
         let ann = RPythonAnnotator::new(None, None, None, false);
         let rtyper = RPythonTyper::new(&ann);
         ll_join(&rtyper).expect("ll_join");
-
-        let err = ll_striter().expect_err("iterator helper is deferred");
-        assert!(err.is_missing_rtype_operation());
-        assert!(err.to_string().contains("ll_striter"));
     }
 
     #[test]

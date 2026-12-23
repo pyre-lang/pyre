@@ -101,6 +101,12 @@ pub(crate) static SPECIAL_CASES: LazyLock<HashMap<HostObject, SpecialCaseDispatc
         cases.insert(builtin("locals"), SpecialCaseDispatch::Handler(sc_locals));
         // @register_flow_sc(getattr) / sc_getattr
         cases.insert(builtin("getattr"), SpecialCaseDispatch::Handler(sc_getattr));
+        // @register_flow_sc(we_are_translated) / sc_we_are_translated
+        // (rlib/objectmodel.py)
+        cases.insert(
+            module_attr("rpython.rlib.objectmodel", "we_are_translated"),
+            SpecialCaseDispatch::Handler(sc_we_are_translated),
+        );
         // redirect_function(open,       'rpython.rlib.rfile.create_file')
         cases.insert(
             builtin("open"),
@@ -214,6 +220,20 @@ pub fn sc_import(ctx: &mut FlowContext, args_w: &[Hlvalue]) -> Result<Hlvalue, F
         }
     }
     ctx.import_name(&args)
+}
+
+/// RPython `@register_flow_sc(we_are_translated) def
+/// sc_we_are_translated(ctx)` (`rlib/objectmodel.py`).
+pub fn sc_we_are_translated(
+    _ctx: &mut FlowContext,
+    args_w: &[Hlvalue],
+) -> Result<Hlvalue, FlowContextError> {
+    if !args_w.is_empty() {
+        return Err(FlowContextError::Flowing(FlowingError::new(
+            "we_are_translated() takes no arguments",
+        )));
+    }
+    Ok(Hlvalue::Constant(Constant::new(ConstValue::Bool(true))))
 }
 
 /// RPython `@register_flow_sc(locals) def sc_locals(_, *args)`

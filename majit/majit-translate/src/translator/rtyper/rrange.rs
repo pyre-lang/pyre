@@ -33,7 +33,9 @@ use crate::flowspace::model::{
 use crate::flowspace::pygraph::PyGraph;
 use crate::translator::rtyper::error::TyperError;
 use crate::translator::rtyper::lltypesystem::lltype::{LowLevelType, Ptr, PtrTarget, Struct};
-use crate::translator::rtyper::lltypesystem::rstr::sub_helper_funcptr_constant;
+use crate::translator::rtyper::lltypesystem::rstr::{
+    BaseStringIteratorRepr, sub_helper_funcptr_constant,
+};
 use crate::translator::rtyper::rlist::{
     ListIteratorRepr, ListLayout, ListRepr, build_ll_newlist_helper_graph,
     build_ll_setitem_fast_helper_graph,
@@ -600,6 +602,16 @@ pub fn ll_rangenext_updown(iter: &mut RangeIter) -> Result<i64, TyperError> {
     }
 }
 
+/// The iterator reprs with an `ll_getnextindex`, which `enumerate()` can
+/// wrap (`EnumerateIteratorRepr`, `rrange.py`).
+pub(crate) trait NextIndexIterator {
+    /// `self.external_item_repr`: the repr `rtype_next` returns an item in.
+    fn external_item_repr(&self) -> Arc<dyn Repr>;
+
+    /// `hop.gendirectcall(self.ll_getnextindex, v_iter)`.
+    fn gen_ll_getnextindex(&self, hop: &HighLevelOp, v_iter: Hlvalue) -> RTypeResult;
+}
+
 /// RPython `class EnumerateIteratorRepr(IteratorRepr)` (`rrange.py`):
 ///
 /// ```python
@@ -614,8 +626,8 @@ pub fn ll_rangenext_updown(iter: &mut RangeIter) -> Result<i64, TyperError> {
 ///         self.const_startindex = const_startindex
 /// ```
 ///
-/// Only [`ListIteratorRepr`] carries `ll_getnextindex`, so the `hasattr`
-/// test is a downcast to it.
+/// The `hasattr` test asks whether the base iterator is one of the
+/// [`NextIndexIterator`]s.
 #[derive(Debug)]
 pub struct EnumerateIteratorRepr {
     state: ReprState,
@@ -629,8 +641,7 @@ impl EnumerateIteratorRepr {
         r_baseiter: Arc<dyn Repr>,
         const_startindex: Option<i64>,
     ) -> Result<Self, TyperError> {
-        let any_r: &dyn std::any::Any = r_baseiter.as_ref();
-        if any_r.downcast_ref::<ListIteratorRepr>().is_none() {
+        if Self::next_index_iterator(r_baseiter.as_ref()).is_none() {
             return Err(TyperError::message(format!(
                 "not implemented for now: enumerate(x) where x is not a regular list (got {})",
                 r_baseiter.class_name()
@@ -645,11 +656,14 @@ impl EnumerateIteratorRepr {
         })
     }
 
-    fn base_list_iter(&self) -> &ListIteratorRepr {
-        let any_r: &dyn std::any::Any = self.r_baseiter.as_ref();
+    fn next_index_iterator(r_baseiter: &dyn Repr) -> Option<&dyn NextIndexIterator> {
+        let any_r: &dyn std::any::Any = r_baseiter;
+        if let Some(r) = any_r.downcast_ref::<ListIteratorRepr>() {
+            return Some(r);
+        }
         any_r
-            .downcast_ref::<ListIteratorRepr>()
-            .expect("checked in EnumerateIteratorRepr::new")
+            .downcast_ref::<BaseStringIteratorRepr>()
+            .map(|r| r as &dyn NextIndexIterator)
     }
 }
 
@@ -709,8 +723,11 @@ impl Repr for EnumerateIteratorRepr {
     /// ```
     fn rtype_next(&self, hop: &HighLevelOp) -> RTypeResult {
         let v_enumerate = hop.inputargs(vec![ConvertedTo::Repr(self)])?;
-        let r_baseiter = self.base_list_iter();
-        let mut v_index = r_baseiter.gen_ll_getnextindex(hop, v_enumerate[0].clone())?;
+        let r_baseiter = Self::next_index_iterator(self.r_baseiter.as_ref())
+            .expect("checked in EnumerateIteratorRepr::new");
+        let mut v_index = r_baseiter
+            .gen_ll_getnextindex(hop, v_enumerate[0].clone())?
+            .ok_or_else(|| TyperError::message("ll_getnextindex returned Void"))?;
         if let Some(start) = self.const_startindex {
             v_index = hop
                 .genop(
@@ -722,7 +739,7 @@ impl Repr for EnumerateIteratorRepr {
         }
         let hop2 = hop.copy();
         *hop2.args_r.borrow_mut() = vec![Some(self.r_baseiter.clone())];
-        let r_item_src = r_baseiter.external_item_repr().clone();
+        let r_item_src = r_baseiter.external_item_repr();
         let r_result = hop.r_result.borrow().clone().ok_or_else(|| {
             TyperError::message("EnumerateIteratorRepr.rtype_next: r_result missing")
         })?;

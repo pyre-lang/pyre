@@ -6568,7 +6568,7 @@ impl _ptr_obj {
     /// `_container._free()` for variants that carry `_parentable` storage.
     /// Plain `_container` values (`_func`, `_wref`) have no storage slot to
     /// clear; tagged integer carriers are not freeable containers.
-    fn _free(&self) -> Result<(), String> {
+    pub(crate) fn _free(&self) -> Result<(), String> {
         match self {
             _ptr_obj::Struct(s) => {
                 s._free();

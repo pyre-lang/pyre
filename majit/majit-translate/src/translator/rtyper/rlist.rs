@@ -12536,22 +12536,18 @@ impl ListIteratorRepr {
     }
 }
 
-impl ListIteratorRepr {
+impl crate::translator::rtyper::rrange::NextIndexIterator for ListIteratorRepr {
     /// `self.r_list.external_item_repr` — the item repr `rtype_next`
     /// hands back, read by `EnumerateIteratorRepr.rtype_next` (`rrange.py`)
     /// as `r_item_src`.
-    pub(crate) fn external_item_repr(&self) -> &Arc<dyn Repr> {
-        &self.external_item_repr
+    fn external_item_repr(&self) -> Arc<dyn Repr> {
+        self.external_item_repr.clone()
     }
 
     /// `hop.gendirectcall(self.ll_getnextindex, v_iter)` — the call
     /// `EnumerateIteratorRepr.rtype_next` (`rrange.py`) makes through
     /// `self.ll_getnextindex = r_baseiter.ll_getnextindex`.
-    pub(crate) fn gen_ll_getnextindex(
-        &self,
-        hop: &HighLevelOp,
-        v_iter: Hlvalue,
-    ) -> Result<Hlvalue, TyperError> {
+    fn gen_ll_getnextindex(&self, hop: &HighLevelOp, v_iter: Hlvalue) -> RTypeResult {
         let iter_lltype = self.lltype.clone();
         let iter_for_builder = iter_lltype.clone();
         let helper = hop.rtyper.lowlevel_helper_function_with_builder(
@@ -12562,8 +12558,7 @@ impl ListIteratorRepr {
                 build_ll_getnextindex_helper_graph("ll_getnextindex", iter_for_builder.clone())
             },
         )?;
-        hop.gendirectcall(&helper, vec![v_iter])?
-            .ok_or_else(|| TyperError::message("ll_getnextindex returned Void"))
+        hop.gendirectcall(&helper, vec![v_iter])
     }
 }
 

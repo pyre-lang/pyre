@@ -1378,7 +1378,7 @@ pub struct LLFrame {
     bindings: HashMap<Variable, LLValue>,
     pub curr_block: Option<BlockRef>,
     pub curr_operation_index: usize,
-    pub alloca_objects: Vec<Rc<dyn Any>>,
+    pub alloca_objects: Vec<_ptr>,
     /// `(etype, evalue)` pair of a pending `LLException`.
     /// `LLFrame.make_llexception` and a raising `LLFrame.perform_call`
     /// store it here; `LLFrame.eval_block` consumes it on a `canraise`
@@ -1604,6 +1604,9 @@ impl LLFrame {
                     args = values;
                 }
                 None => {
+                    if let Err(message) = self.free_alloca_objects() {
+                        break Err(TaskError { message }.into());
+                    }
                     break match values.into_iter().next() {
                         Some(v) => Ok(v),
                         None => Err(TaskError {
@@ -1627,6 +1630,16 @@ impl LLFrame {
                 .is_some_and(|frame| Rc::ptr_eq(frame, &self_ref))
         );
         result
+    }
+
+    /// `for obj in self.alloca_objects: obj._obj._free()` (`LLFrame.eval`).
+    fn free_alloca_objects(&mut self) -> Result<(), String> {
+        for ptr in std::mem::take(&mut self.alloca_objects) {
+            ptr._obj()
+                .map_err(|_| "stack allocation is a delayed pointer".to_string())?
+                ._free()?;
+        }
+        Ok(())
     }
 
     /// `LLFrame.eval_block`: run ops, then pick the next block. An
@@ -2139,20 +2152,13 @@ impl LLFrame {
                     }
                     .into());
                 };
-                // `flavor='gc'` unless the flags dict spells `'raw'`
-                // (rmodel gc_flavor_const: `Dict{"flavor": "gc"}`).
-                let flavor = match &vals[1] {
-                    LLValue::Const(ConstValue::Dict(flags))
-                        if matches!(
-                            flags.get(&ConstValue::byte_str("flavor")),
-                            Some(ConstValue::ByteStr(f)) if f.as_slice() == b"raw"
-                        ) =>
-                    {
-                        MallocFlavor::Raw
+                let LLValue::Const(ConstValue::Dict(flags)) = &vals[1] else {
+                    return Err(TaskError {
+                        message: format!("{opname}: arg1 must be the flags dict"),
                     }
-                    _ => MallocFlavor::Gc,
+                    .into());
                 };
-                let n = if opname == "malloc" {
+                let size = if opname == "malloc" {
                     None
                 } else {
                     let n_signed = vals[2].as_i64(opname)?;
@@ -2160,9 +2166,31 @@ impl LLFrame {
                         message: format!("{opname}: negative varsize length {n_signed}"),
                     })?)
                 };
-                let ptr = malloc((**t).clone(), n, flavor, false).map_err(|e| TaskError {
+                // The `zero` and `track_allocation` flags select nothing
+                // here: `lltype.malloc` fills every container with its
+                // defaults and has no leak finder.
+                let flavor = flags
+                    .get(&ConstValue::byte_str("flavor"))
+                    .and_then(ConstValue::as_byte_str);
+                let (flavor, on_stack) = match flavor {
+                    Some(b"gc") => (MallocFlavor::Gc, false),
+                    Some(b"raw") => (MallocFlavor::Raw, false),
+                    // `op_malloc` alone has a `'stack'` flavor: raw memory
+                    // freed when the frame returns.
+                    Some(b"stack") if size.is_none() => (MallocFlavor::Raw, true),
+                    other => {
+                        return Err(TaskError {
+                            message: format!("{opname}: unknown flavor {other:?}"),
+                        }
+                        .into());
+                    }
+                };
+                let ptr = malloc((**t).clone(), size, flavor, false).map_err(|e| TaskError {
                     message: format!("{opname}: {e}"),
                 })?;
+                if on_stack {
+                    self.alloca_objects.push(ptr.clone());
+                }
                 Ok(LLValue::Ptr(Box::new(ptr)))
             }
             "setfield" => {
@@ -2268,6 +2296,7 @@ impl LLFrame {
             }
             "cast_pointer" => return self.op_cast_pointer(vals),
             "cast_opaque_ptr" => return self.op_cast_opaque_ptr(vals),
+            "getinteriorarraysize" => self.op_getinteriorarraysize(vals),
             "getinteriorfield" => self.op_getinteriorfield(vals),
             "direct_call" => return self.op_direct_call(vals),
             "int_xor" => Ok(LLValue::Int(
@@ -2748,51 +2777,51 @@ impl LLFrame {
         Ok(LLValue::Ptr(Box::new(result)))
     }
 
-    /// `op_getinteriorfield` (`llinterp.py`): walk field names / indices.
-    fn op_getinteriorfield(&self, vals: &[LLValue]) -> Result<LLValue, TaskError> {
-        checkptr_ll(&vals[0], "getinteriorfield")?;
-        let mut current = llvalue_to_lowlevel(&vals[0], "getinteriorfield")?;
+    /// Walk field names / indices from the pointer `vals[0]`: the loop
+    /// `op_getinteriorfield` (`llinterp.py`) and `op_getinteriorarraysize`
+    /// (`opimpl.py`) share.
+    fn walk_interior(vals: &[LLValue], opname: &str) -> Result<LowLevelValue, TaskError> {
+        checkptr_ll(&vals[0], opname)?;
+        let mut current = llvalue_to_lowlevel(&vals[0], opname)?;
         for offset in &vals[1..] {
             current = match offset {
                 LLValue::Int(i) => {
                     if *i < 0 {
                         return Err(TaskError {
-                            message: format!("getinteriorfield: negative index {i}"),
+                            message: format!("{opname}: negative index {i}"),
                         });
                     }
                     match current {
                         LowLevelValue::Ptr(p) => p.getitem(*i as usize).map_err(|e| TaskError {
-                            message: format!("getinteriorfield: {e}"),
+                            message: format!("{opname}: {e}"),
                         })?,
                         LowLevelValue::InteriorPtr(ip) => {
                             ip.getitem(*i as usize).map_err(|e| TaskError {
-                                message: format!("getinteriorfield: {e}"),
+                                message: format!("{opname}: {e}"),
                             })?
                         }
                         other => {
                             return Err(TaskError {
-                                message: format!(
-                                    "getinteriorfield: not an array at index: {other:?}"
-                                ),
+                                message: format!("{opname}: not an array at index: {other:?}"),
                             });
                         }
                     }
                 }
                 other => {
-                    let field = field_name(other, "getinteriorfield")?;
+                    let field = field_name(other, opname)?;
                     match current {
                         LowLevelValue::Ptr(p) => p.getattr(&field).map_err(|e| TaskError {
-                            message: format!("getinteriorfield: {e}"),
+                            message: format!("{opname}: {e}"),
                         })?,
                         LowLevelValue::InteriorPtr(ip) => {
                             ip.getattr(&field).map_err(|e| TaskError {
-                                message: format!("getinteriorfield: {e}"),
+                                message: format!("{opname}: {e}"),
                             })?
                         }
                         other => {
                             return Err(TaskError {
                                 message: format!(
-                                    "getinteriorfield: not a struct at field {field}: {other:?}"
+                                    "{opname}: not a struct at field {field}: {other:?}"
                                 ),
                             });
                         }
@@ -2800,6 +2829,26 @@ impl LLFrame {
                 }
             };
         }
+        Ok(current)
+    }
+
+    /// `op_getinteriorarraysize` (`opimpl.py`): `len(ob)`.
+    fn op_getinteriorarraysize(&self, vals: &[LLValue]) -> Result<LLValue, TaskError> {
+        let opname = "getinteriorarraysize";
+        let len = match Self::walk_interior(vals, opname)? {
+            LowLevelValue::Ptr(p) => p.len(),
+            LowLevelValue::InteriorPtr(ip) => ip.len(),
+            other => Err(format!("not an array: {other:?}")),
+        };
+        let n = len.map_err(|e| TaskError {
+            message: format!("{opname}: {e}"),
+        })?;
+        Ok(LLValue::Int(n as i64))
+    }
+
+    /// `op_getinteriorfield` (`llinterp.py`).
+    fn op_getinteriorfield(&self, vals: &[LLValue]) -> Result<LLValue, TaskError> {
+        let current = Self::walk_interior(vals, "getinteriorfield")?;
         // `LLFrame.op_getinteriorfield`: `assert not isinstance(ob, _interior_ptr)`
         // after walking offsets, before materialising the value.
         if matches!(current, LowLevelValue::InteriorPtr(_)) {
@@ -4133,11 +4182,7 @@ mod tests {
                 char_array.clone(),
             ))))
         };
-        let flavor_c = || {
-            Hlvalue::Constant(FlowConstant::new(ConstValue::Dict(std::sync::Arc::new(
-                indexmap::IndexMap::new(),
-            ))))
-        };
+        let flavor_c = || crate::translator::rtyper::rmodel::gc_flavor_const().expect("gc flavor");
         let int_c = |n: i64| Hlvalue::Constant(FlowConstant::new(ConstValue::Int(n)));
 
         let arr = Variable::named("arr");

@@ -320,7 +320,7 @@ static MODULE: LazyLock<HostObject> = LazyLock::new(|| {
         .import_module("rpython.rlib.nonconst")
         .expect("rpython.rlib.nonconst");
 
-    let mut source = SourceModule::new("rpython.rlib.runicode", "rlib/runicode.py", SOURCE);
+    let source = SourceModule::new("rpython.rlib.runicode", "rlib/runicode.py", SOURCE);
     source.bind("SYS_MAXUNICODE", maxunicode.clone());
     source.bind("nonconst", ConstValue::HostObject(nonconst));
     source.bind(

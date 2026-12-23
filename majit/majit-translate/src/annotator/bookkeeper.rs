@@ -42,7 +42,7 @@ use super::dictdef::{DictDef, DictKey};
 use super::listdef::ListDef;
 use super::model::{
     AnnotatorError, SomeBool, SomeBuiltin, SomeChar, SomeDict, SomeFloat, SomeInteger, SomeList,
-    SomeLongFloat, SomeOrderedDict, SomePBC, SomeSingleFloat, SomeString, SomeTuple, SomeType,
+    SomeLongFloat, SomeOrderedDict, SomePBC, SomeSingleFloat, SomeString, SomeTuple,
     SomeUnicodeCodePoint, SomeUnicodeString, SomeValue, s_impossible_value, s_none, union,
 };
 use super::policy::AnnotatorPolicy;
@@ -5475,8 +5475,8 @@ impl Bookkeeper {
 
     /// `Bookkeeper.getdesc` for a [`ConstValue`] key (`bookkeeper.py`
     /// `obj_key = Constant(pyobj)`). HostObject constants reuse
-    /// [`Self::getdesc`]; a `Repr` constant (`Repr._freeze_`) is the
-    /// frozen-PBC fallback, cached under `ConstValue::Repr`.
+    /// [`Self::getdesc`]; a `Repr` or `LowLevelType` constant (their
+    /// `_freeze_`) is the frozen-PBC fallback, cached under the constant.
     /// `ConstValue::Function` is cached under that same `descs` map
     /// keyed by the Function constant (`GraphFunc.id` via
     /// `_hashable_identity`). A Charon `__fn_const` must reuse
@@ -5507,7 +5507,7 @@ impl Bookkeeper {
                     .insert_const(x.clone(), entry.clone());
                 Ok(entry)
             }
-            ConstValue::Repr(_) => {
+            ConstValue::Repr(_) | ConstValue::LowLevelType(_) => {
                 if let Some(existing) = self.descs.borrow().get_const(x) {
                     return Ok(existing.clone());
                 }
@@ -9620,21 +9620,14 @@ impl Bookkeeper {
                 s.base.const_box = Some(Constant::new(x.clone()));
                 Ok(SomeValue::Address(s))
             }
-            ConstValue::Repr(_) => {
-                // `Repr._freeze_` returns true, so this is the `_freeze_`
-                // arm: `SomePBC([getdesc(x)])` (bookkeeper.py
-                // immutablevalue). getdesc caches one FrozenDesc per
-                // object; Repr identity is the carrier's Arc data pointer.
+            ConstValue::Repr(_) | ConstValue::LowLevelType(_) => {
+                // `Repr._freeze_` and `LowLevelType._freeze_` return true,
+                // so this is the `_freeze_` arm: `SomePBC([getdesc(x)])`
+                // (bookkeeper.py immutablevalue). getdesc caches one
+                // FrozenDesc per object; Repr identity is the carrier's Arc
+                // data pointer, LowLevelType compares by structure.
                 let entry = self.getdesc_for_const(x)?;
                 Ok(SomeValue::PBC(SomePBC::new(vec![entry], false)))
-            }
-            ConstValue::LowLevelType(_) => {
-                // `LowLevelType._freeze_()` (`lltype.py`). `ann_cast_int_to_ptr`
-                // reads `PtrT.const` (`lltype.py`). SomeType so `is_constant()`
-                // holds and `getrepr` is `get_type_repr` (`rclass.py`).
-                let mut s = SomeType::new();
-                s.base.const_box = Some(Constant::new(x.clone()));
-                Ok(SomeValue::Type(s))
             }
             ConstValue::Code(_)
             | ConstValue::Graphs(_)

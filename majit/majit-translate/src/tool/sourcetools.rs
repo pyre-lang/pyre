@@ -8,12 +8,11 @@
 //! translator can carry equivalent metadata. [`SourceModule`] compiles
 //! RPython source and binds its `def`s one by one.
 
-use std::sync::Arc;
+use rustpython_compiler_core::bytecode::oparg::CommonConstant;
 
-use indexmap::IndexMap;
-
-use crate::flowspace::bytecode::{CoFlags, ConstantData, HostCode};
-use crate::flowspace::model::{ConstValue, Constant, GraphFunc, HostObject};
+use crate::flowspace::bytecode::{CoFlags, ConstantData, HostCode, Instruction, MakeFunctionFlag};
+use crate::flowspace::flowcontext::FlowContext;
+use crate::flowspace::model::{ConstValue, Constant, GraphFunc, HostObject, ModuleDict};
 
 /// RPython `sourcetools.render_docstr(func, indent_str='',
 /// closing_str='')` (`sourcetools.py`), specialised to an
@@ -205,53 +204,122 @@ pub fn host_func_with_new_name(func: &HostObject, newname: &str) -> Option<HostO
 /// request. Decorators and every other module-level statement are the
 /// caller's: it binds their results with [`SourceModule::bind`].
 pub struct SourceModule {
-    defs: Vec<HostCode>,
-    globals: IndexMap<ConstValue, ConstValue>,
+    filename: String,
+    /// Each function's code and `__defaults__`.
+    defs: Vec<(HostCode, Vec<Constant>)>,
+    globals: ModuleDict,
 }
 
 impl SourceModule {
     /// Compile `source`. The text is a compile-time constant of this crate,
     /// so a syntax error is a bug here.
     pub fn new(name: &str, filename: &str, source: &str) -> Self {
-        let module = rustpython_compiler::compile(
+        let code = rustpython_compiler::compile(
             source,
             rustpython_compiler::Mode::Exec,
             filename,
             Default::default(),
         )
         .unwrap_or_else(|e| panic!("{filename}: {e}"));
-        let defs = module
-            .constants
-            .iter()
-            .filter_map(|c| match c {
-                ConstantData::Code { code } => Some(HostCode::from_code(code)),
-                _ => None,
-            })
-            .collect();
-        let mut module = SourceModule {
-            defs,
-            globals: IndexMap::new(),
+        let module = SourceModule {
+            filename: filename.to_string(),
+            defs: Self::functions(&HostCode::from_code(&code))
+                .unwrap_or_else(|e| panic!("{filename}: {e}")),
+            globals: ModuleDict::default(),
         };
         module.bind("__name__", ConstValue::byte_str(name));
         module
     }
 
-    /// `name = value` at module level.
-    pub fn bind(&mut self, name: &str, value: ConstValue) {
-        self.globals.insert(ConstValue::byte_str(name), value);
+    /// The functions the module's `def` statements make. A default value is
+    /// a constant expression.
+    fn functions(module: &HostCode) -> Result<Vec<(HostCode, Vec<Constant>)>, String> {
+        enum Value {
+            Const(ConstValue),
+            Code(HostCode),
+            Function(HostCode, Vec<Constant>),
+        }
+        let mut functions = Vec::new();
+        let mut stack = Vec::new();
+        let mut offset = 0;
+        loop {
+            let (next, instruction, oparg) = module.read(offset).map_err(|e| format!("{e:?}"))?;
+            offset = next;
+            match instruction.deoptimize() {
+                Instruction::Resume { .. } | Instruction::Cache | Instruction::Nop => {}
+                Instruction::LoadConst { .. } => stack.push(match &module.consts[oparg as usize] {
+                    ConstantData::Code { code } => Value::Code(HostCode::from_code(code)),
+                    constant => Value::Const(
+                        FlowContext::host_const_value(constant).map_err(|e| format!("{e:?}"))?,
+                    ),
+                }),
+                Instruction::LoadSmallInt { .. } => {
+                    stack.push(Value::Const(ConstValue::Int(i64::from(oparg))));
+                }
+                Instruction::LoadCommonConstant { .. } => {
+                    stack.push(Value::Const(match CommonConstant::try_from(oparg) {
+                        Ok(CommonConstant::None) => ConstValue::None,
+                        Ok(CommonConstant::True) => ConstValue::Bool(true),
+                        Ok(CommonConstant::False) => ConstValue::Bool(false),
+                        Ok(CommonConstant::MinusOne) => ConstValue::Int(-1),
+                        _ => return Err(format!("LOAD_COMMON_CONSTANT {oparg}")),
+                    }));
+                }
+                Instruction::BuildTuple { .. } => {
+                    let items = stack
+                        .split_off(stack.len() - oparg as usize)
+                        .into_iter()
+                        .map(|item| match item {
+                            Value::Const(value) => Ok(value),
+                            _ => Err("a default value is not a constant"),
+                        })
+                        .collect::<Result<_, _>>()?;
+                    stack.push(Value::Const(ConstValue::Tuple(items)));
+                }
+                Instruction::MakeFunction => match stack.pop() {
+                    Some(Value::Code(code)) => stack.push(Value::Function(code, Vec::new())),
+                    _ => return Err("MAKE_FUNCTION without a code object".to_string()),
+                },
+                Instruction::SetFunctionAttribute { .. }
+                    if oparg == u32::from(MakeFunctionFlag::Defaults) =>
+                {
+                    let (Some(Value::Function(code, _)), Some(Value::Const(defaults))) =
+                        (stack.pop(), stack.pop())
+                    else {
+                        return Err("SET_FUNCTION_ATTRIBUTE without a function".to_string());
+                    };
+                    let ConstValue::Tuple(defaults) = defaults else {
+                        return Err("__defaults__ is not a tuple".to_string());
+                    };
+                    let defaults = defaults.into_iter().map(Constant::new).collect();
+                    stack.push(Value::Function(code, defaults));
+                }
+                Instruction::StoreName { .. } => match stack.pop() {
+                    Some(Value::Function(code, defaults)) => functions.push((code, defaults)),
+                    _ => return Err("a module-level statement is not a `def`".to_string()),
+                },
+                Instruction::ReturnValue => return Ok(functions),
+                other => return Err(format!("unsupported module-level {other:?}")),
+            }
+        }
     }
 
-    /// Execute `def name(...)`. The function sees the globals bound so far;
-    /// `decorate` sets its attributes.
-    pub fn def(&mut self, name: &str, decorate: impl FnOnce(&mut GraphFunc)) -> HostObject {
-        let code = self
+    /// `name = value` at module level.
+    pub fn bind(&self, name: &str, value: ConstValue) {
+        self.globals.set(name, value);
+    }
+
+    /// Execute `def name(...)`; `decorate` sets the function's attributes.
+    pub fn def(&self, name: &str, decorate: impl FnOnce(&mut GraphFunc)) -> HostObject {
+        let (code, defaults) = self
             .defs
             .iter()
-            .find(|code| code.co_name == name)
-            .unwrap_or_else(|| panic!("no `def {name}` in the module"))
+            .find(|(code, _)| code.co_name == name)
+            .unwrap_or_else(|| panic!("{}: no `def {name}`", self.filename))
             .clone();
-        let globals = Constant::new(ConstValue::Dict(Arc::new(self.globals.clone())));
-        let mut func = GraphFunc::from_host_code(code, globals, Vec::new());
+        let mut func =
+            GraphFunc::from_host_code(code, Constant::new(self.globals.value()), defaults);
+        func.module_dict = Some(self.globals.clone());
         decorate(&mut func);
         let func = HostObject::new_user_function(func);
         self.bind(name, ConstValue::HostObject(func.clone()));
@@ -263,6 +331,42 @@ impl SourceModule {
 mod tests {
     use super::*;
     use crate::flowspace::model::{ConstValue, Constant};
+
+    #[test]
+    fn source_functions_share_the_module_dict_and_keep_their_defaults() {
+        let module = SourceModule::new(
+            "m",
+            "m.py",
+            "def f(a, b=False, c=3):\n    return g(a)\ndef g(x):\n    return g(x)\n",
+        );
+        let f = module.def("f", |_| ());
+        let g = module.def("g", |_| ());
+        let f = f.user_function().expect("f is a function");
+        assert_eq!(
+            f.defaults.iter().map(|c| &c.value).collect::<Vec<_>>(),
+            [&ConstValue::Bool(false), &ConstValue::Int(3)]
+        );
+        assert_eq!(f.module.as_deref(), Some("m"));
+        // `f` sees the later definition, `g` itself, and a rebinding.
+        for func in [f, g.user_function().expect("g is a function")] {
+            let globals = func.live_globals();
+            assert_eq!(
+                globals
+                    .dict_items()
+                    .unwrap()
+                    .get(&ConstValue::byte_str("g")),
+                Some(&ConstValue::HostObject(g.clone()))
+            );
+        }
+        module.bind("g", ConstValue::Int(1));
+        assert_eq!(
+            f.live_globals()
+                .dict_items()
+                .unwrap()
+                .get(&ConstValue::byte_str("g")),
+            Some(&ConstValue::Int(1))
+        );
+    }
 
     #[test]
     fn alphanumeric_passes_through() {
