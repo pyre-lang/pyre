@@ -1116,7 +1116,6 @@ fn collect_symbolic_target_decls_with_gc(
         #[cfg(any(test, feature = "mir-frontend"))]
         {
             let registered = crate::front::llbc_hints::fun_decl_has_registered_external(
-                llbc,
                 fd,
                 &registered_external_set,
             );
@@ -2139,6 +2138,90 @@ mod target_fnaddr_manifest_tests {
         );
         assert!(!unmarked.1.registered_external);
         assert_eq!(unmarked.1.registered_external_owner, None);
+    }
+
+    /// Artefact `fixture` registering foreign
+    /// `rustpython_unicode::classify::is_decimal` beside the unmarked local
+    /// `fixture::rustpython_unicode::classify::is_decimal`.
+    fn foreign_registration_beside_local_same_stripped_path_llbc() -> majit_charon_reader::Llbc {
+        let bool_out = serde_json::json!({"Scalar": "Bool"});
+        let local = opaque_fun(
+            2,
+            &["fixture", "rustpython_unicode", "classify", "is_decimal"],
+            true,
+            bool_out.clone(),
+        );
+        fun_decl_llbc_for(
+            "fixture",
+            &["rustpython_unicode", "classify", "is_decimal"],
+            false,
+            Some("_register_external_function_x"),
+            bool_out,
+            &[local],
+        )
+    }
+
+    #[test]
+    fn foreign_registration_does_not_own_local_fn_with_same_stripped_path() {
+        let llbc = foreign_registration_beside_local_same_stripped_path_llbc();
+        let mut rows = Vec::new();
+        collect_symbolic_target_decls(&llbc, &mut rows, false);
+        let row = |path: &str| {
+            rows.iter()
+                .find(|row| row.path == path)
+                .unwrap_or_else(|| panic!("no row for {path}"))
+        };
+        let local = row("fixture::rustpython_unicode::classify::is_decimal");
+        assert!(local.is_local);
+        assert_eq!(local.decl.registered_external_owner, None);
+        assert!(!local.decl.registered_external);
+        let foreign = row("rustpython_unicode::classify::is_decimal");
+        assert!(!foreign.is_local);
+        assert!(foreign.decl.registered_external);
+        assert_eq!(
+            foreign.decl.registered_external_owner.as_deref(),
+            Some("fixture")
+        );
+    }
+
+    #[test]
+    fn same_suffix_registrations_in_two_artefacts_are_distinct() {
+        let llbc_a = foreign_registration_beside_local_same_stripped_path_llbc();
+        let llbc_b = fun_decl_llbc_for(
+            "B",
+            &["fixture", "rustpython_unicode", "classify", "is_decimal"],
+            false,
+            Some("_register_external_function_x"),
+            serde_json::json!({"Scalar": "Bool"}),
+            &[],
+        );
+        let mut rows = Vec::new();
+        collect_symbolic_target_decls(&llbc_a, &mut rows, false);
+        collect_symbolic_target_decls(&llbc_b, &mut rows, false);
+        let indexes = SymbolicTargetDeclIndexes::from_rows(
+            rows,
+            std::collections::BTreeSet::new(),
+            std::collections::BTreeSet::new(),
+        );
+        let owner = |path: &str| {
+            indexes
+                .by_path
+                .iter()
+                .map(|&idx| &indexes.entries[idx as usize])
+                .find(|(p, _)| p == path)
+                .unwrap_or_else(|| panic!("no entry for {path}"))
+                .1
+                .registered_external_owner
+                .as_deref()
+        };
+        assert_eq!(
+            owner("rustpython_unicode::classify::is_decimal"),
+            Some("fixture")
+        );
+        assert_eq!(
+            owner("fixture::rustpython_unicode::classify::is_decimal"),
+            Some("B")
+        );
     }
 
     #[test]

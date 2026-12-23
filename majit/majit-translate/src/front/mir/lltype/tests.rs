@@ -36417,16 +36417,42 @@ fn foreign_is_decimal_llbc_with_extra(
     crate::front::mir::tests::llbc_with_types_funs_globals("fixture", vec![], funs, vec![global])
 }
 
+/// Local `fixture::rustpython_unicode::classify::is_decimal`: its
+/// crate-stripped path spells [`foreign_is_decimal_fun`]'s full path.
+fn local_is_decimal_fun(def_id: u64) -> serde_json::Value {
+    let mut fun = foreign_is_decimal_fun();
+    fun["def_id"] = serde_json::json!(def_id);
+    fun["item_meta"] = interior_meta(
+        &["fixture", "rustpython_unicode", "classify", "is_decimal"],
+        true,
+    );
+    fun
+}
+
 fn foreign_is_decimal_duplicate_register_llbc() -> Llbc {
-    let fun = foreign_is_decimal_fun();
-    let fn_ty = serde_json::json!({
-        "FnDef": {
-            "kind": {"Fun": 0},
-            "generics": empty_generics()
-        }
-    });
+    register_external_markers_llbc(
+        vec![foreign_is_decimal_fun()],
+        &[("a", 0), ("b", 0)],
+        Vec::new(),
+    )
+}
+
+/// Artefact `fixture` with one `fixture::<module>::_register_external_function_x`
+/// marker per `(module, target def_id)`. `funs` occupy def_ids from 0 and the
+/// marker globals come before `extra_globals`.
+fn register_external_markers_llbc(
+    mut funs: Vec<serde_json::Value>,
+    markers: &[(&str, u64)],
+    extra_globals: Vec<serde_json::Value>,
+) -> Llbc {
     let unit_ptr = serde_json::json!({"RawPtr": [{"Tuple": []}, "Const"]});
-    let init = |def_id: u64, path: &[&str], global_id: u64| {
+    let init = |def_id: u64, path: &[&str], global_id: u64, target: u64| {
+        let fn_ty = serde_json::json!({
+            "FnDef": {
+                "kind": {"Fun": target},
+                "generics": empty_generics()
+            }
+        });
         serde_json::json!({
             "def_id": def_id,
             "item_meta": interior_meta(path, true),
@@ -36444,7 +36470,7 @@ fn foreign_is_decimal_duplicate_register_llbc() -> Llbc {
                             interior_place(0, &fn_ty),
                             serde_json::json!({"Use": [{"Const": [{
                                 "FnDef": {
-                                    "kind": {"Fun": 0},
+                                    "kind": {"Fun": target},
                                     "generics": empty_generics()
                                 }
                             }, fn_ty.clone()]}, "No"]}),
@@ -36467,19 +36493,24 @@ fn foreign_is_decimal_duplicate_register_llbc() -> Llbc {
             ]}, unit_ptr.clone()]]}
         })
     };
-    crate::front::mir::tests::llbc_with_types_funs_globals(
-        "fixture",
-        vec![],
-        vec![
-            fun,
-            init(1, &["fixture", "a", "init_elidable_x"], 0),
-            init(2, &["fixture", "b", "init_elidable_x"], 1),
-        ],
-        vec![
-            global(0, &["fixture", "a", "_register_external_function_x"], 1),
-            global(1, &["fixture", "b", "_register_external_function_x"], 2),
-        ],
-    )
+    let mut globals = Vec::new();
+    for &(module, target) in markers {
+        let init_id = funs.len() as u64;
+        let global_id = globals.len() as u64;
+        funs.push(init(
+            init_id,
+            &["fixture", module, "init_elidable_x"],
+            global_id,
+            target,
+        ));
+        globals.push(global(
+            global_id,
+            &["fixture", module, "_register_external_function_x"],
+            init_id,
+        ));
+    }
+    globals.extend(extra_globals);
+    crate::front::mir::tests::llbc_with_types_funs_globals("fixture", vec![], funs, globals)
 }
 
 fn stub_keys_contain(
@@ -36528,6 +36559,69 @@ fn policy_stub_admits_register_external_foreign_bodyless_fn() {
 fn harvest_rejects_register_external_duplicate_inside_one_llbc() {
     let llbc = foreign_is_decimal_duplicate_register_llbc();
     let _ = crate::front::llbc_hints::harvest_hints_from_llbcs(&[llbc]);
+}
+
+#[test]
+fn same_artefact_registrations_with_same_stripped_path_are_distinct() {
+    let llbc = register_external_markers_llbc(
+        vec![foreign_is_decimal_fun(), local_is_decimal_fun(1)],
+        &[("a", 0), ("b", 1)],
+        Vec::new(),
+    );
+    let _ = crate::front::llbc_hints::harvest_hints_from_llbcs(std::slice::from_ref(&llbc));
+    assert_eq!(
+        crate::front::mir::registered_external_fn_set_of(&llbc),
+        std::collections::HashSet::from([
+            "rustpython_unicode::classify::is_decimal".to_string(),
+            "fixture::rustpython_unicode::classify::is_decimal".to_string(),
+        ])
+    );
+}
+
+#[test]
+fn registered_key_keeps_ordinary_hint_of_same_stripped_path() {
+    let elidable_marker = serde_json::json!({
+        "def_id": 1,
+        "item_meta": interior_meta(
+            &[
+                "fixture",
+                "rustpython_unicode",
+                "classify",
+                "_elidable_function_is_decimal",
+            ],
+            true,
+        ),
+        "global_kind": "NamedConst"
+    });
+    let llbc = register_external_markers_llbc(
+        vec![foreign_is_decimal_fun(), local_is_decimal_fun(1)],
+        &[("a", 0)],
+        vec![elidable_marker],
+    );
+    let specs = super::collect_policy_opaque_fn_stubs_from_llbc(
+        &llbc,
+        &std::collections::HashSet::new(),
+        crate::ErrorCarrierSpec::default(),
+        &std::collections::HashSet::new(),
+        None,
+    );
+    // The local row also publishes its crate-stripped spelling, which is the
+    // foreign path, so only the FunDecl identity tells the two apart.
+    let admitted = |path: &str| {
+        specs.iter().any(|(_, _, _, _, _, identity, _)| {
+            identity
+                .as_ref()
+                .is_some_and(|(identity, _)| identity.segments.join("::") == path)
+        })
+    };
+    assert!(
+        admitted("rustpython_unicode::classify::is_decimal"),
+        "registered foreign FunDecl must be a policy stub, got {specs:?}"
+    );
+    assert!(
+        admitted("fixture::rustpython_unicode::classify::is_decimal"),
+        "elidable local FunDecl must be a policy stub, got {specs:?}"
+    );
 }
 
 #[test]

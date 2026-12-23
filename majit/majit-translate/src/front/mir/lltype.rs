@@ -1411,16 +1411,13 @@ pub(crate) fn collect_policy_opaque_fn_stubs_from_llbc(
     struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
 ) -> Vec<crate::translator::rtyper::cutover::ResidualStubSpec> {
     let registered = crate::front::mir::registered_external_fn_set_of(llbc);
-    let marked: std::collections::HashSet<String> = policy_opaque_fn_set_of(llbc)
-        .into_iter()
-        .filter(|k| !registered.contains(k))
-        .collect();
+    let marked = policy_opaque_fn_set_of(llbc);
     collect_fn_stubs_from_llbc_if(
         llbc,
         gc_struct_ids,
         error_carrier,
         |fd| {
-            crate::front::llbc_hints::fun_decl_has_registered_external(llbc, fd, &registered)
+            crate::front::llbc_hints::fun_decl_has_registered_external(fd, &registered)
                 || crate::front::llbc_hints::fun_decl_has_harvested_hint(llbc, fd, &marked)
         },
         true,

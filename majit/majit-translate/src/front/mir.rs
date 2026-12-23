@@ -12540,26 +12540,30 @@ pub(crate) fn hints_reject_body(hints: &[String]) -> bool {
         .any(|h| h == "dont_look_inside" || h == "elidable")
 }
 
-/// The set of paths in this LLBC whose bodies [`hints_reject_body`] keeps out
-/// of the JitCode closure, keyed the same way [`dont_look_inside_set_of`]
-/// keys its narrower question.
+/// The set of paths in this LLBC whose bodies an ordinary hint
+/// (`dont_look_inside`, `elidable`) keeps out of the JitCode closure
+/// ([`hints_reject_body`]), keyed the same way [`dont_look_inside_set_of`]
+/// keys its narrower question. Registered externals are tested by identity
+/// through [`registered_external_fn_set_of`] instead.
 #[cfg(any(test, feature = "mir-frontend"))]
 pub(crate) fn policy_opaque_fn_set_of(llbc: &Llbc) -> std::collections::HashSet<String> {
     crate::front::llbc_hints::harvest_hints_from_llbcs(std::slice::from_ref(llbc))
         .into_iter()
-        .filter(|(_, hints)| hints_reject_body(hints))
-        .map(|(path, _)| path)
+        .filter_map(|(path, mut hints)| {
+            hints.retain(|h| h != "register_external");
+            hints_reject_body(&hints).then_some(path)
+        })
         .collect()
 }
 
-/// Paths named by a `_register_external_function_` marker
-/// (`extfunc.py` `register_external`).
+/// Crate-qualified paths of the declarations the
+/// `_register_external_function_` markers name (`extfunc.py`
+/// `register_external`).
 #[cfg(any(test, feature = "mir-frontend"))]
 pub(crate) fn registered_external_fn_set_of(llbc: &Llbc) -> std::collections::HashSet<String> {
-    crate::front::llbc_hints::harvest_hints_from_llbcs(std::slice::from_ref(llbc))
-        .into_iter()
-        .filter(|(_, hints)| hints.iter().any(|h| h == "register_external"))
-        .map(|(path, _)| path)
+    llbc.iter_global_decls()
+        .filter_map(|gd| crate::front::llbc_hints::register_external_marker_target(llbc, gd))
+        .map(|fd| fd.item_meta.name_path_str().to_string())
         .collect()
 }
 

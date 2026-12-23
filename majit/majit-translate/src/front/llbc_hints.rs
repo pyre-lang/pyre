@@ -279,25 +279,22 @@ pub fn harvest_hints_from_llbcs<L: Borrow<Llbc>>(llbcs: &[L]) -> HashMap<String,
             }
             // `extfunc.py` `register_external`: the registered function is a graphless
             // external funcptr (`ExternalFunctionRepr.get_funcptr`).
-            if leaf.starts_with("_register_external_function_") {
-                let fd = decode_funcptr_marker_fun_decl(llbc, gd).unwrap_or_else(|| {
-                    panic!(
-                        "_register_external_function_ marker `{path}` has an \
-                         undecodable initializer; the macro emits a funcptr, \
-                         so this signals a Charon encoding change"
-                    )
-                });
-                let key = funcptr_marker_call_path_key(fd);
-                if let Some(first) = register_external_first.get(&key) {
+            if let Some(fd) = register_external_marker_target(llbc, gd) {
+                let target = fd.item_meta.name_path_str();
+                if let Some(first) = register_external_first.get(target) {
                     if first != path {
                         panic!(
-                            "register_external: `{key}` is registered twice (`{first}` and `{path}`) (extregistry duplicate)"
+                            "register_external: `{target}` is registered twice (`{first}` and `{path}`) (extregistry duplicate)"
                         );
                     }
                 } else {
-                    register_external_first.insert(key.clone(), path.to_string());
+                    register_external_first.insert(target.to_string(), path.to_string());
                 }
-                push_hint(&mut out, key, "register_external");
+                push_hint(
+                    &mut out,
+                    funcptr_marker_call_path_key(fd),
+                    "register_external",
+                );
                 continue;
             }
             // `#[specialize_argtype(N, …)]` emits the body-local
@@ -1642,21 +1639,14 @@ pub(crate) fn fun_decl_has_harvested_hint(
         || (!fd.item_meta.is_local && set.contains(fd.item_meta.name_path_str()))
 }
 
-/// Whether `fd` is named by a `register_external` key in `registered`.
-/// A registration key is the crate-qualified path of a non-local
-/// declaration (`funcptr_marker_call_path_key`), so a non-local
-/// declaration matches only its crate-qualified path; a local one goes
-/// through [`fun_decl_has_harvested_hint`].
-pub(crate) fn fun_decl_has_registered_external(
-    llbc: &Llbc,
-    fd: &FunDecl,
-    registered: &HashSet<String>,
-) -> bool {
-    if fd.item_meta.is_local {
-        fun_decl_has_harvested_hint(llbc, fd, registered)
-    } else {
-        registered.contains(fd.item_meta.name_path_str())
-    }
+/// Whether `fd` is a function a `_register_external_function_` marker
+/// registers. A registration names one function: `registered` holds the
+/// crate-qualified paths of the declarations the markers point to
+/// (`registered_external_fn_set_of`), so a function sharing only a path
+/// suffix does not match (`extregistry.py` `AutoRegisteringType._register`
+/// keys by the function object).
+pub(crate) fn fun_decl_has_registered_external(fd: &FunDecl, registered: &HashSet<String>) -> bool {
+    registered.contains(fd.item_meta.name_path_str())
 }
 
 fn harvest_marker_fn_keys(
@@ -1897,6 +1887,28 @@ fn decode_funcptr_marker_fun_decl<'a>(llbc: &'a Llbc, gd: &GlobalDecl) -> Option
         return None;
     }
     llbc.fn_by_id(fn_id?)
+}
+
+/// FunDecl a `_register_external_function_` marker registers, or `None`
+/// when `gd` is not such a marker. A crate-less single-segment global is
+/// not a marker (`harvest_hints_from_llbcs`).
+pub(crate) fn register_external_marker_target<'a>(
+    llbc: &'a Llbc,
+    gd: &GlobalDecl,
+) -> Option<&'a FunDecl> {
+    let path = gd.item_meta.name_path_str();
+    let (_, leaf) = path.rsplit_once("::")?;
+    if !leaf.starts_with("_register_external_function_") {
+        return None;
+    }
+    let fd = decode_funcptr_marker_fun_decl(llbc, gd).unwrap_or_else(|| {
+        panic!(
+            "_register_external_function_ marker `{path}` has an \
+             undecodable initializer; the macro emits a funcptr, \
+             so this signals a Charon encoding change"
+        )
+    });
+    Some(fd)
 }
 
 /// CallPath key the funcptr markers harvest under.
