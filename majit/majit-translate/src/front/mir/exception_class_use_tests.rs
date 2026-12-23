@@ -6,6 +6,7 @@ use std::panic::AssertUnwindSafe;
 use crate::flowspace::model::Variable;
 use crate::model::{
     BlockId, CallTarget, ExitCase, FunctionGraph, LinkArg, OpKind, SpaceOperation, ValueType,
+    VecFieldPart,
 };
 use majit_charon_reader::ullbc::TyRef;
 use serde_json::{Value, json};
@@ -1958,6 +1959,23 @@ fn box_string_index_as_str_is_interior_ptr_then_rtype_str() {
     );
     let llbc = super::window_llbc(vec![holder, opaque_string_decl(1)], vec![as_str, viewer]);
     let graph = lower(&llbc, "view_index_as_str");
+    let varnames_reads: Vec<_> = super::window_graph_ops(&graph)
+        .into_iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::FieldRead { field, ty, .. } if field.name == "varnames" => {
+                Some((field.vec_part, ty.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        varnames_reads
+            .iter()
+            .any(|(part, ty)| *part == Some(VecFieldPart::FatData)
+                && !matches!(ty, ValueType::Unsigned | ValueType::Int)),
+        "list-interned Box<[String]> FieldRead is FatData of the list, not Address; reads={varnames_reads:?}; graph={}",
+        graph.dump()
+    );
     let array_reads: Vec<&crate::model::SpaceOperation> = super::window_graph_ops(&graph)
         .into_iter()
         .filter(|op| matches!(&op.kind, OpKind::ArrayRead { .. }))

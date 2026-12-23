@@ -766,6 +766,9 @@ pub(in crate::front::mir) struct Lowering<'a> {
     /// `Layout::size` / `Layout::align` field accessors on a virtualized Layout.
     pub(in crate::front::mir) layout_accessor_sites:
         Vec<crate::front::from_size_align::LayoutAccessorSite>,
+    /// `cast_ptr_to_int` results of [`Self::leftover_f1_array_unsize_source`],
+    /// checked by [`Self::check_f1_array_storage`] on the finished graph.
+    pub(in crate::front::mir) f1_array_addresses: Vec<Variable>,
     /// `<[T]>::first(slice)` call sites recorded for the length-checked
     /// `Option<&T>` diamond the `front::slice_first` post-pass synthesizes
     /// after the body lowering completes (see
@@ -1347,7 +1350,7 @@ pub(in crate::front::mir) fn pygraph_initial_block(
                 name,
                 ty: ValueType::Unsigned,
                 class_root: None,
-                param: None,
+                param: Some(crate::model::InputParam::ReturnLen),
             },
         });
         startblock_args.push(var);
@@ -2034,7 +2037,13 @@ impl<'a> Lowering<'a> {
         let item_addr = item_addr_locals(body, llbc, &slice_next_iter, &repeat_view);
         let length_only = length_only_locals(body, llbc);
         let owner_start = n_locals + len_shadow.iter().flatten().count();
-        let owner_shadow = pair_owner_shadows_of(&len_shadow, owner_start);
+        let owner_shadow = pair_owner_shadows_of(
+            &body.locals,
+            llbc,
+            &len_shadow,
+            static_addrs.error_carrier,
+            owner_start,
+        );
         let owner_end = owner_start + owner_shadow.iter().flatten().count();
         // `pair_owner_shadows_of` numbers the owner shadows consecutively
         // from `owner_start`. Repeat start shadows follow, then atomic
@@ -2440,7 +2449,7 @@ impl<'a> Lowering<'a> {
                     name,
                     ty: ValueType::Unsigned,
                     class_root: None,
-                    param: None,
+                    param: Some(crate::model::InputParam::ReturnLen),
                 },
             });
             startblock_args.push(var.clone());
@@ -3019,6 +3028,7 @@ impl<'a> Lowering<'a> {
             from_size_align_expect_sites: Vec::new(),
             from_size_align_call_sites: Vec::new(),
             layout_accessor_sites: Vec::new(),
+            f1_array_addresses: Vec::new(),
             slice_first_sites: Vec::new(),
             slice_get_sites: Vec::new(),
             slice_is_ascii_sites: Vec::new(),
@@ -6237,6 +6247,11 @@ impl<'a> Lowering<'a> {
                         }
                     };
                 }
+                if tyref_is_f1_two_word_field(&dest_ty, self.llbc)
+                    && let Some((ptr, len)) = self.f1_rvalue_parts(mir_bb, &rvalue, &dest_ty)?
+                {
+                    return self.emit_f1_field_write(mir_bb, *inner, elem, ptr, len, &dest_ty);
+                }
                 let stored_ty = projection_assign_value_ty(&rvalue, &dest_ty, self.llbc);
                 let value = match self.field_write_inline_const(&inner, &elem, &rvalue, &dest_ty)? {
                     // An int / bool / float field write keeps its constant
@@ -6424,6 +6439,20 @@ impl<'a> Lowering<'a> {
                     return Ok(());
                 }
                 if let Some(ret_slot) = self.ret_len_slot_local {
+                    let result_shell =
+                        self.body.locals.locals.first().is_some_and(|local| {
+                            self.result_pair_slice_kind(&local.ty).is_some()
+                                || tyref_result_ok_is_leftover_f1(
+                                    &local.ty,
+                                    self.llbc,
+                                    self.static_addrs.error_carrier,
+                                )
+                        }) && matches!(self.local_var[0].as_ref(), Some(LocalValue::One(_)));
+                    if result_shell {
+                        let ret = self.defined_local(mir_bb, 0)?;
+                        self.graph.set_return(bb_id, Some(ret));
+                        return Ok(());
+                    }
                     let ret_src = self.local_var[0].clone();
                     let (ptr, len, owner) = match ret_src {
                         Some(LocalValue::One(header) | LocalValue::Impossible(header))

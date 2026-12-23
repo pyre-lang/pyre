@@ -2256,6 +2256,12 @@ pub(crate) fn raw_owner_boxed_slice_annotation(spelling: &str) -> Option<SomeVal
     let data = crate::translator::rtyper::llannotation::lltype_to_annotation(
         crate::translator::rtyper::rlist::rust_vec_items_array_ptr_lltype(&item),
     );
+    Some(data_len_pair_annotation(data))
+}
+
+/// `SomeTuple` of a data word and its non-negative length, in
+/// `fat_ptr_layout::probe()` order (`rtuple.py` `TupleRepr`).
+fn data_len_pair_annotation(data: SomeValue) -> SomeValue {
     let len = SomeValue::Integer(SomeInteger::new(true, false));
     let layout = crate::fat_ptr_layout::probe();
     let items = if layout.len_offset < layout.data_offset {
@@ -2263,7 +2269,23 @@ pub(crate) fn raw_owner_boxed_slice_annotation(spelling: &str) -> Option<SomeVal
     } else {
         vec![data, len]
     };
-    Some(SomeValue::Tuple(super::model::SomeTuple::new(items)))
+    SomeValue::Tuple(SomeTuple::new(items))
+}
+
+/// Annotation of a slice slot whose declared type is
+/// [`crate::fat_ptr_layout::SliceRepr::AddressPair`]. The data word is the
+/// shell of the value type the front stores and passes it as
+/// (`f1_stored_data_value_type`), so a field read unions with the formal
+/// it is passed to. `None` for every other type.
+pub(crate) fn address_pair_annotation(spelling: &str) -> Option<SomeValue> {
+    use crate::fat_ptr_layout::{SliceRepr, spelling_slice_repr};
+    if spelling_slice_repr(spelling)? != SliceRepr::AddressPair {
+        return None;
+    }
+    crate::codewriter::annotation_state::valuetype_to_someshell(
+        &crate::front::mir::f1_stored_data_value_type(),
+    )
+    .map(data_len_pair_annotation)
 }
 
 /// `*mut dyn Trait` / `*const [T]` / `&dyn Trait` / `Option<*mut dyn ..>`:
@@ -2310,14 +2332,7 @@ pub(crate) fn dyn_fat_window_annotation() -> SomeValue {
     let data = crate::translator::rtyper::llannotation::lltype_to_annotation(
         crate::translator::rtyper::lltypesystem::rffi::CCHARP.clone(),
     );
-    let len = SomeValue::Integer(SomeInteger::new(true, false));
-    let layout = crate::fat_ptr_layout::probe();
-    let items = if layout.len_offset < layout.data_offset {
-        vec![len, data]
-    } else {
-        vec![data, len]
-    };
-    SomeValue::Tuple(SomeTuple::new(items))
+    data_len_pair_annotation(data)
 }
 
 /// Inner `dyn Trait` spelling of a fat dyn pointer field, after stripping
@@ -6801,12 +6816,14 @@ impl Bookkeeper {
             } else {
                 self.project_struct_field_type(&row.ty)
             };
-            // A raw owner's `Box<[T]>` is the raw two-word pair, not a list
-            // (`raw_owner_boxed_slice_annotation`).
+            // A slice slot that is data and length words is that pair, not
+            // a list (`raw_owner_boxed_slice_annotation` for a scalar item
+            // of a raw owner, else `address_pair_annotation`).
             let raw_owner_boxed_slice = !row.is_positional && self.is_raw_alloc_flavor(n);
             let (s_value, substituted_pair) = match raw_owner_boxed_slice
                 .then(|| raw_owner_boxed_slice_annotation(&row.ty))
                 .flatten()
+                .or_else(|| address_pair_annotation(&row.ty))
             {
                 Some(s_pair) => (s_pair, true),
                 None => (s_value, false),
@@ -6898,12 +6915,11 @@ impl Bookkeeper {
                     && matches!(&attr.s_value, SomeValue::Integer(_))
                     && (majit_ir::descr::is_shared_u8_slice_spelling(&row.ty)
                         || majit_ir::descr::is_option_of_u8_window_spelling(&row.ty));
-                // `tyref_to_attr_value_type` banks a raw owner's `Box<[T]>`
-                // data word as Int, so FORCE may shell the field as the
-                // Int-bank shell. Replace ONLY that recorded shell with the pair.
-                let is_raw_boxed_slice_integer_force_shell = holds_force
-                    && matches!(&attr.s_value, SomeValue::Integer(_))
-                    && matches!(&s_value, SomeValue::Tuple(_))
+                // FORCE may shell a two-word slice slot as its Int-bank data
+                // word, or as the address pair of a raw owner's scalar
+                // items. Replace ONLY that recorded shell with the pair.
+                let is_slice_pair_force_shell = holds_force
+                    && matches!(&attr.s_value, SomeValue::Integer(_) | SomeValue::Tuple(_))
                     && substituted_pair;
                 // `tyref_to_attr_value_type` banks `[T; N]` / `Vec<T>` as
                 // Int, so FORCE shells the field SomeInteger. Intern is
@@ -6974,7 +6990,7 @@ impl Bookkeeper {
                     || is_classed_instance_integer_force_shell
                     || is_profilefunc_force_shell
                     || is_window_integer_force_shell
-                    || is_raw_boxed_slice_integer_force_shell
+                    || is_slice_pair_force_shell
                     || is_transparent_scalar_instance_shell
                 {
                     attr.s_value = s_value;
@@ -8511,7 +8527,10 @@ impl Bookkeeper {
             if !parts.is_empty() {
                 let items: Vec<SomeValue> = parts
                     .iter()
-                    .map(|p| self.project_struct_field_type(p))
+                    .map(|p| {
+                        address_pair_annotation(p)
+                            .unwrap_or_else(|| self.project_struct_field_type(p))
+                    })
                     .collect();
                 return SomeValue::Tuple(super::model::SomeTuple::new(items));
             }
@@ -26359,6 +26378,67 @@ mod tests {
         assert!(
             matches!(varnames.s_value, SomeValue::List(_)),
             "a String item keeps the list projection"
+        );
+    }
+
+    /// A slice field of multi-byte items is `{data: Address, len}` in a GC
+    /// owner too; a string item keeps the list.
+    #[test]
+    fn address_pair_slice_field_is_the_word_pair() {
+        let bk = bk();
+        crate::annotator::classdesc::register_struct_fields(
+            "CodeUnits",
+            &[
+                ("units".to_string(), crate::model::ValueType::Ref(None)),
+                ("names".to_string(), crate::model::ValueType::Ref(None)),
+            ],
+        );
+        let mut reg = crate::front::StructFieldRegistry::default();
+        reg.fields.insert(
+            "PyFrame".to_string(),
+            vec![("units".to_string(), "CodeUnits".to_string())],
+        );
+        reg.fields.insert(
+            "CodeUnits".to_string(),
+            vec![
+                (
+                    "units".to_string(),
+                    "UnsafeCell<Box<[bytecode::CodeUnit]>>".to_string(),
+                ),
+                ("names".to_string(), "Box<[String]>".to_string()),
+            ],
+        );
+        bk.set_struct_fields(Rc::new(reg));
+        let _root = bk
+            .getuniqueclassdef_for_struct_root("PyFrame")
+            .expect("PyFrame registers");
+        let cd = bk
+            .getuniqueclassdef_for_struct_root("CodeUnits")
+            .expect("CodeUnits registered");
+        let g = cd.borrow();
+        let units = &g.attrs.get("units").expect("units attr").s_value;
+        let SomeValue::Tuple(pair) = units else {
+            panic!("units must be the data/len pair, got {units:?}");
+        };
+        let layout = crate::fat_ptr_layout::probe();
+        let data = &pair.items[layout.word_index(false) as usize];
+        let len = &pair.items[layout.word_index(true) as usize];
+        assert!(
+            matches!(data, SomeValue::Integer(i) if i.unsigned),
+            "data word is an address, got {data:?}"
+        );
+        assert!(
+            matches!(len, SomeValue::Integer(i) if i.nonneg && !i.unsigned),
+            "length word is a non-negative Signed, got {len:?}"
+        );
+        assert!(
+            !g.attrs.contains_key("units.len"),
+            "the length is a word of the pair, not a list header field"
+        );
+        let names = &g.attrs.get("names").expect("names attr").s_value;
+        assert!(
+            matches!(names, SomeValue::List(_)),
+            "a String item keeps the list, got {names:?}"
         );
     }
 

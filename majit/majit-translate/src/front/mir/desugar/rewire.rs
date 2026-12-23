@@ -589,11 +589,22 @@ pub(in crate::front::mir) struct AggregateField {
     /// vtable as a prebuilt constant. The dest type of an `Unsize` to
     /// `dyn` decides this shape (`tyref_is_fat_dyn`).
     pub(in crate::front::mir) dyn_fat: bool,
-    /// One-level `&[T]` / `*const [T]` pair field: store `{ptr, len}`
-    /// under `{field}` and `{field}.len`. `&&[T]` / `&mut &[T]` is one
-    /// pointer word (`tyref_pair_field_kind`; `rclass.py`
-    /// `InstanceRepr.getfield` / `setfield`; `symbolic.py` `get_size`).
+    /// Harvested one-level `&[T]` / `*const [T]` pair field: pointer
+    /// under `{field}` and length under `{field}.len`
+    /// (`pair_len_field_name` / `register_ref_enum_instantiation_rows`).
+    /// `&&[T]` / `&mut &[T]` is one pointer word (`tyref_pair_field_kind`;
+    /// `rclass.py` `InstanceRepr.getfield` / `setfield`; `symbolic.py`
+    /// `get_size`).
     pub(in crate::front::mir) pair_slice: bool,
+    /// F1 `two_word_fat_struct` field that is not a u8 window
+    /// (`Box<[T]>`, `UnsafeCell<Box<[T]>>`, FLAG_STRUCT `Option<&str>`).
+    /// Length is `FatLen` of the same name (`rtuple.py` `rtype_getitem`).
+    pub(in crate::front::mir) fat_struct: bool,
+    /// Fat field whose representation is the retained list reference
+    /// (`Box<[String]>`, `tyref_f1_fat_data_keeps_list_ref`). Length
+    /// lives on that list (`rlist.py` `FixedSizeListRepr`); ctor and
+    /// store write the list word and must not demand a separate length.
+    pub(in crate::front::mir) list_ref: bool,
     /// Host-tagged `Option<*mut T>` field: store `{disc, payload}` as
     /// `{field}.__discriminant` at +0 and `{field}` at +word.
     pub(in crate::front::mir) tagged_raw_option: bool,
@@ -655,6 +666,15 @@ pub(in crate::front::mir) struct AggregateField {
     pub(in crate::front::mir) declared_value_type: Option<ValueType>,
 }
 
+impl AggregateField {
+    /// Dest stores `{ptr, len}` as two words: a u8 window, a harvested
+    /// pair-slice, or an F1 `two_word_fat_struct` that is not the
+    /// retained list (`rlist.py` `FixedSizeListRepr`).
+    pub(in crate::front::mir) fn stores_ptr_len_pair(&self) -> bool {
+        self.window || self.pair_slice || (self.fat_struct && !self.list_ref)
+    }
+}
+
 /// Owner of a constructor `setfield`.
 ///
 /// `InstanceRepr.setfield` resolves the attribute in the class that
@@ -670,6 +690,33 @@ fn ctor_field_write_owner(
         Some(owner) if owner != ctor.result_owner.as_str() => (owner.to_string(), None),
         Some(owner) => (owner.to_string(), ctor.owner_id),
         None => (ctor.result_owner.clone(), ctor.owner_id),
+    }
+}
+
+/// One-word ctor store: scalars, and the list word of a list-interned
+/// `fat_struct` (`Box<[String]>`, `rlist.py` `FixedSizeListRepr`).
+/// That list lives on FatData of `two_word_fat_struct`; a whole-value
+/// STRUCT store is not a jitcode op (`history.py` `getkind`).
+fn ctor_plain_field_desc(
+    ctor: &AggregateCtor,
+    field: &AggregateField,
+) -> crate::model::FieldDescriptor {
+    let (field_owner, field_owner_id) = ctor_field_write_owner(ctor, field);
+    crate::model::FieldDescriptor {
+        name: field.name.clone(),
+        owner_root: Some(field_owner),
+        owner_id: field_owner_id,
+        // Built by value: the store is not a dereference of a
+        // live container (`base_is_local_aggregate`).
+        base_is_deref: Some(false),
+        taken_by_address: false,
+        inline_vec: false,
+        vec_part: (field.fat_struct && field.list_ref)
+            .then_some(crate::model::VecFieldPart::FatData),
+        owner_declared_gc: None,
+        owner_typeptr_hint: false,
+        host_index: None,
+        scalar_word: None,
     }
 }
 
@@ -782,42 +829,27 @@ pub(in crate::front::mir) fn emit_aggregate_ctor_with_pairs(
                 }
                 continue;
             }
-            if field.window {
-                for (part, stored, ty) in [
-                    (
-                        crate::model::VecFieldPart::FatData,
-                        value.clone(),
-                        ValueType::Unsigned,
-                    ),
-                    (
-                        crate::model::VecFieldPart::FatLen,
-                        len.clone(),
-                        ValueType::Int,
-                    ),
-                ] {
-                    let (field_owner, field_owner_id) = ctor_field_write_owner(ctor, field);
-                    graph.block_mut(block).operations.push(SpaceOperation {
-                        result: None,
-                        kind: OpKind::FieldWrite {
-                            base: res.clone(),
-                            field: crate::model::FieldDescriptor::new(
-                                field.name.clone(),
-                                Some(field_owner),
-                            )
-                            .with_owner_id(field_owner_id)
-                            .with_base_is_deref(false)
-                            .with_vec_part(part)
-                            .with_owner_declared_gc(Some(false)),
-                            value: crate::model::LinkArg::Value(stored),
-                            ty,
-                        },
-                    });
-                }
+            if field.stores_ptr_len_pair() {
+                let data = crate::model::LinkArg::Value(value.clone());
+                let len = f1_len_or_null(
+                    graph,
+                    &data,
+                    Some(crate::model::LinkArg::Value(len.clone())),
+                )?;
+                ctor_emit_fat_pair_field(
+                    graph,
+                    block,
+                    ctor,
+                    field,
+                    res.clone(),
+                    value.clone(),
+                    len,
+                );
                 continue;
             }
             let len_name = pair_len_field_name(&field.name);
             let (field_owner, field_owner_id) = ctor_field_write_owner(ctor, field);
-            for (name, value) in [(field.name.clone(), value.clone()), (len_name, len.clone())] {
+            for (name, stored) in [(field.name.clone(), value.clone()), (len_name, len.clone())] {
                 graph.block_mut(block).operations.push(SpaceOperation {
                     result: None,
                     kind: OpKind::FieldWrite {
@@ -825,30 +857,26 @@ pub(in crate::front::mir) fn emit_aggregate_ctor_with_pairs(
                         field: crate::model::FieldDescriptor::new(name, Some(field_owner.clone()))
                             .with_owner_id(field_owner_id)
                             .with_base_is_deref(false),
-                        value: crate::model::LinkArg::Value(value),
+                        value: crate::model::LinkArg::Value(stored),
                         ty: ValueType::Unsigned,
                     },
                 });
             }
             continue;
         }
+        if field.stores_ptr_len_pair() {
+            let data = crate::model::LinkArg::Value(value.clone());
+            let len = f1_len_or_null(graph, &data, None).map_err(|err| {
+                LowerError::Unsupported(format!(
+                    "{err}; ctor {} field={} window={} pair_slice={} fat_struct={}",
+                    ctor.result_owner, field.name, field.window, field.pair_slice, field.fat_struct
+                ))
+            })?;
+            ctor_emit_fat_pair_field(graph, block, ctor, field, res.clone(), value.clone(), len);
+            continue;
+        }
         let (value, ty) = ctor_ccharp_field_store(graph, block, ctor, field, value)?;
-        let (field_owner, field_owner_id) = ctor_field_write_owner(ctor, field);
-        let field_desc = crate::model::FieldDescriptor {
-            name: field.name.clone(),
-            owner_root: Some(field_owner),
-            owner_id: field_owner_id,
-            // Built by value: the store is not a dereference of a
-            // live container (`base_is_local_aggregate`).
-            base_is_deref: Some(false),
-            taken_by_address: false,
-            inline_vec: false,
-            vec_part: None,
-            owner_declared_gc: None,
-            owner_typeptr_hint: false,
-            host_index: None,
-            scalar_word: None,
-        };
+        let field_desc = ctor_plain_field_desc(ctor, field);
         if field.tagged_raw_option {
             emit_tagged_raw_option_field_writes(
                 graph,
@@ -901,6 +929,8 @@ fn emit_two_word_tuple(
         window: false,
         dyn_fat: false,
         pair_slice: false,
+        fat_struct: false,
+        list_ref: false,
         tagged_raw_option: false,
         tagged_int_option: None,
         raw_u8: false,
@@ -944,23 +974,19 @@ pub(in crate::front::mir) fn emit_aggregate_ctor(
         if field.void {
             continue;
         }
+        if field.stores_ptr_len_pair() {
+            let data = crate::model::LinkArg::Value(value.clone());
+            let len = f1_len_or_null(graph, &data, None).map_err(|err| {
+                LowerError::Unsupported(format!(
+                    "{err}; ctor {} field={} window={} pair_slice={} fat_struct={}",
+                    ctor.result_owner, field.name, field.window, field.pair_slice, field.fat_struct
+                ))
+            })?;
+            ctor_emit_fat_pair_field(graph, block, ctor, field, res.clone(), value.clone(), len);
+            continue;
+        }
         let (value, ty) = ctor_ccharp_field_store(graph, block, ctor, field, value)?;
-        let (field_owner, field_owner_id) = ctor_field_write_owner(ctor, field);
-        let field_desc = crate::model::FieldDescriptor {
-            name: field.name.clone(),
-            owner_root: Some(field_owner),
-            owner_id: field_owner_id,
-            // Built by value: the store is not a dereference of a
-            // live container (`base_is_local_aggregate`).
-            base_is_deref: Some(false),
-            taken_by_address: false,
-            inline_vec: false,
-            vec_part: None,
-            owner_declared_gc: None,
-            owner_typeptr_hint: false,
-            host_index: None,
-            scalar_word: None,
-        };
+        let field_desc = ctor_plain_field_desc(ctor, field);
         if field.tagged_raw_option {
             emit_tagged_raw_option_field_writes(
                 graph,
@@ -993,6 +1019,189 @@ pub(in crate::front::mir) fn emit_aggregate_ctor(
         });
     }
     Ok(res)
+}
+
+/// Two-word store of an F1 fat field: `FatData` then `FatLen` of the same
+/// field name (`rtuple.py` `TupleRepr` items of `two_word_fat_struct`).
+pub(in crate::front::mir) fn emit_fat_data_len_field_writes(
+    graph: &mut FunctionGraph,
+    block: BlockId,
+    base: Variable,
+    field: crate::model::FieldDescriptor,
+    data: crate::model::LinkArg,
+    len: crate::model::LinkArg,
+    data_ty: ValueType,
+) {
+    let data = fat_data_store_arg(graph, data, &data_ty);
+    graph.block_mut(block).operations.push(SpaceOperation {
+        result: None,
+        kind: OpKind::FieldWrite {
+            base: base.clone(),
+            field: field
+                .clone()
+                .with_vec_part(crate::model::VecFieldPart::FatData),
+            value: data,
+            ty: data_ty,
+        },
+    });
+    graph.block_mut(block).operations.push(SpaceOperation {
+        result: None,
+        kind: OpKind::FieldWrite {
+            base,
+            field: field.with_vec_part(crate::model::VecFieldPart::FatLen),
+            value: len,
+            ty: ValueType::Int,
+        },
+    });
+}
+
+pub(in crate::front::mir) fn zero_len_link_arg() -> crate::model::LinkArg {
+    crate::model::LinkArg::Const(crate::flowspace::model::Constant::new(
+        crate::flowspace::model::ConstValue::Int(0),
+    ))
+}
+
+/// Length of an F1 field write. Use `supplied` when the producer carried
+/// both words (`rtuple.py` `TupleRepr.newtuple` / `rclass.py`
+/// `InstanceRepr.setfield`). Zero only when the data operand is the
+/// null/empty value. Otherwise fail rather than invent a length.
+pub(crate) fn f1_len_or_null(
+    graph: &FunctionGraph,
+    data: &crate::model::LinkArg,
+    supplied: Option<crate::model::LinkArg>,
+) -> Result<crate::model::LinkArg, LowerError> {
+    if let Some(len) = supplied {
+        return Ok(len);
+    }
+    if operand_is_null_word(graph, data) {
+        return Ok(zero_len_link_arg());
+    }
+    Err(LowerError::Unsupported(
+        "F1 field write missing length of a nonempty fat pointer \
+         (rtuple.py TupleRepr.newtuple / rclass.py InstanceRepr.setfield)"
+            .to_string(),
+    ))
+}
+
+pub(crate) fn operand_is_null_word(graph: &FunctionGraph, value: &crate::model::LinkArg) -> bool {
+    match value {
+        crate::model::LinkArg::Const(_) => link_arg_is_zero_word(value),
+        crate::model::LinkArg::Value(var) => var_is_zero_word(graph, var),
+    }
+}
+
+/// FatData of a Ref-kind F1 field (`Option<&str>`) is a pointer. A
+/// ConstInt 0 operand is the null word (`ConstNone`), not an int-bank
+/// store the optimizer would forward onto `GetfieldGcR`.
+fn fat_data_store_arg(
+    graph: &FunctionGraph,
+    data: crate::model::LinkArg,
+    data_ty: &ValueType,
+) -> crate::model::LinkArg {
+    if !matches!(data_ty, ValueType::Ref(_)) {
+        return data;
+    }
+    let zero = match &data {
+        crate::model::LinkArg::Const(_) => link_arg_is_zero_word(&data),
+        crate::model::LinkArg::Value(var) => var_is_zero_word(graph, var),
+    };
+    if zero {
+        crate::model::LinkArg::Const(crate::flowspace::model::Constant::new(
+            crate::flowspace::model::ConstValue::None,
+        ))
+    } else {
+        data
+    }
+}
+
+pub(crate) fn var_is_zero_word(graph: &FunctionGraph, var: &Variable) -> bool {
+    let var = peel_copy_var(graph, var);
+    graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .any(|op| {
+            op.result.as_ref() == Some(&var)
+                && matches!(
+                    &op.kind,
+                    OpKind::ConstInt(0)
+                        | OpKind::ConstUInt(0)
+                        | OpKind::ConstNone
+                        | OpKind::ConstBool(false)
+                        | OpKind::ConstRefNull
+                )
+        })
+}
+
+pub(crate) fn link_arg_is_zero_word(value: &crate::model::LinkArg) -> bool {
+    match value {
+        crate::model::LinkArg::Const(constant) => matches!(
+            &constant.value,
+            crate::flowspace::model::ConstValue::Int(0)
+                | crate::flowspace::model::ConstValue::UInt(0)
+                | crate::flowspace::model::ConstValue::None
+                | crate::flowspace::model::ConstValue::Bool(false)
+        ),
+        _ => false,
+    }
+}
+
+fn ctor_emit_fat_pair_field(
+    graph: &mut FunctionGraph,
+    block: BlockId,
+    ctor: &AggregateCtor,
+    field: &AggregateField,
+    base: Variable,
+    data: Variable,
+    len: crate::model::LinkArg,
+) {
+    let (field_owner, field_owner_id) = ctor_field_write_owner(ctor, field);
+    let mut field_desc = crate::model::FieldDescriptor::new(field.name.clone(), Some(field_owner))
+        .with_owner_id(field_owner_id)
+        .with_base_is_deref(false);
+    if field.window {
+        field_desc = field_desc.with_owner_declared_gc(Some(false));
+    }
+    let data_ty = f1_field_fat_data_value_type(field.list_ref);
+    // Window and F1 `two_word_fat_struct` length live inside the same
+    // field (`FatLen`; `rtuple.py` `rtype_getitem` of item1). Harvested
+    // pair-slice length is the sibling `{field}.len` row.
+    if field.window || field.fat_struct {
+        emit_fat_data_len_field_writes(
+            graph,
+            block,
+            base,
+            field_desc,
+            crate::model::LinkArg::Value(data),
+            len,
+            data_ty,
+        );
+        return;
+    }
+    let data = fat_data_store_arg(graph, crate::model::LinkArg::Value(data), &data_ty);
+    graph.block_mut(block).operations.push(SpaceOperation {
+        result: None,
+        kind: OpKind::FieldWrite {
+            base: base.clone(),
+            field: field_desc
+                .clone()
+                .with_vec_part(crate::model::VecFieldPart::FatData),
+            value: data,
+            ty: data_ty,
+        },
+    });
+    let len_name = pair_len_field_name(&field.name);
+    graph.block_mut(block).operations.push(SpaceOperation {
+        result: None,
+        kind: OpKind::FieldWrite {
+            base,
+            field: crate::model::FieldDescriptor::new(len_name, field_desc.owner_root.clone())
+                .with_owner_id(field_desc.owner_id)
+                .with_base_is_deref(false),
+            value: len,
+            ty: ValueType::Int,
+        },
+    });
 }
 
 /// Write a host-tagged `Option<*mut T>` field as two word stores: the
@@ -1602,6 +1811,10 @@ fn ctor_ccharp_field_store(
     }
     if field.str_value {
         return Ok((value.clone(), ValueType::Str));
+    }
+    if field.fat_struct && field.list_ref {
+        // Interned list word (`rlist.py` `FixedSizeListRepr`).
+        return Ok((value.clone(), f1_field_fat_data_value_type(true)));
     }
     if field.raw_owned_root.is_some() {
         // The operand stays the moved by-value struct. `jtransform`
@@ -2461,6 +2674,7 @@ fn close_disc_arm(
             &site.result_payload0_ty,
             site.result_tag0_vsid,
             site.result_tag1_vsid,
+            None,
         )?;
     }
     Ok(())
@@ -2564,6 +2778,7 @@ fn anchor_stored_scoped_result(
         &info.payload_ty,
         info.ok_vsid,
         info.err_vsid,
+        None,
     )?;
     Ok(())
 }

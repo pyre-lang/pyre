@@ -431,6 +431,22 @@ pub(crate) fn slice_len_op(
     }
 }
 
+/// Emit [`slice_len_op`] in `block` and return the length.
+pub(crate) fn emit_slice_len_op(
+    graph: &mut FunctionGraph,
+    block: BlockId,
+    base: Variable,
+    object_array_type_id: Option<&str>,
+    string_byte_view: bool,
+) -> Variable {
+    let len = graph.alloc_value_var();
+    graph.block_mut(block).operations.push(SpaceOperation {
+        result: Some(len.clone()),
+        kind: slice_len_op(base, object_array_type_id, string_byte_view),
+    });
+    len
+}
+
 /// Re-emit the `__cast_instance_intrinsic` pointee-class narrowing in `block` on
 /// `value`, returning the narrowed value — the same cast `result_narrow_root`
 /// appends after a `*mut <registered ADT>` call result.  `value` unchanged when

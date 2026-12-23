@@ -391,6 +391,33 @@ fn os_path_family_tuple_field_is_owned_header_ref() {
     majit_ir::descr::register_struct_origins(std::collections::HashMap::new());
 }
 
+/// Bare `&str` / `&'static str` is one `Ptr(STR)` word (`rstr.py` `STR`).
+/// `Tuple<&str>` FieldRead intern may stay `Ref(None)`; the shape item is Str.
+#[test]
+fn shared_str_ref_tuple_field_is_rstr_str() {
+    use crate::model::ValueType;
+    for spelling in ["&str", "&'static str", "&'a str"] {
+        assert_eq!(
+            super::tuple_field_value_type(spelling),
+            ValueType::Str,
+            "{spelling}"
+        );
+        assert_eq!(
+            super::positional_item_value_type("Tuple<&str>", "__pos_0"),
+            Some(ValueType::Str),
+        );
+    }
+    assert_eq!(
+        super::positional_item_value_type("Tuple<String>", "__pos_0"),
+        Some(ValueType::Ref(Some("String".into()))),
+    );
+    assert_eq!(
+        super::tuple_field_value_type("Box<str>"),
+        ValueType::Ref(None),
+        "Box<str> is two-word F1, not W1 STR"
+    );
+}
+
 use super::{no_tombstoned_leaves, scalar_replace_named_struct_aggregates};
 
 use crate::flowspace::model::{ConstValue, Variable};
@@ -4509,6 +4536,3480 @@ fn window_f1_const_u8_slice_field_read_is_fat_window() {
     );
 }
 
+fn f1_field_has_no_whole_value_op(ops: &[&crate::model::SpaceOperation], name: &str) -> bool {
+    use crate::model::OpKind;
+    !ops.iter().any(|op| match &op.kind {
+        OpKind::FieldRead { field, .. } | OpKind::FieldWrite { field, .. } => {
+            field.name == name && field.vec_part.is_none()
+        }
+        _ => false,
+    })
+}
+
+fn f1_field_has_part(
+    ops: &[&crate::model::SpaceOperation],
+    name: &str,
+    part: crate::model::VecFieldPart,
+) -> bool {
+    use crate::model::OpKind;
+    ops.iter().any(|op| match &op.kind {
+        OpKind::FieldRead { field, .. } | OpKind::FieldWrite { field, .. } => {
+            field.name == name && field.vec_part == Some(part)
+        }
+        _ => false,
+    })
+}
+
+/// F1: a `&[u8]` field read into a pair dest is `FatData` + `FatLen`.
+#[test]
+fn f1_u8_slice_field_read_into_pair_is_data_and_len() {
+    use crate::model::VecFieldPart;
+
+    let holder_adt = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": window_empty_generics()}
+    });
+    let holder_ref = serde_json::json!({"Ref": ["Erased", holder_adt, "Shared"]});
+    let field_ty = window_shared_slice();
+    let holder = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "Holder"], true),
+        "kind": {"Struct": [{
+            "name": "key",
+            "ty": field_ty,
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}
+        }]}
+    });
+    let slot_place = window_place(
+        serde_json::json!({"Projection": [
+            window_place(serde_json::json!({"Projection": [
+                window_place(serde_json::json!({"Local": 1}), &holder_ref),
+                "Deref"
+            ]}), &holder_adt),
+            {"Field": [null, 0]}
+        ]}),
+        &field_ty,
+    );
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "f1_u8_slice_field_read"], true),
+        "signature": {"is_unsafe": false, "inputs": [holder_ref], "output": field_ty},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 1, "locals": [
+                window_local(0, &field_ty),
+                window_local(1, &holder_ref)
+            ]},
+            "body": [{
+                "statements": [{
+                    "span": window_span(),
+                    "kind": {"Assign": [
+                        window_place(serde_json::json!({"Local": 0}), &field_ty),
+                        {"Use": [{"Read": slot_place}, "No"]}
+                    ]}
+                }],
+                "kind": "Regular",
+                "terminator": {"span": window_span(), "kind": "Return"}
+            }]
+        }}
+    });
+    let llbc = window_llbc(vec![holder], vec![caller]);
+    let graph = crate::test_support::lower_function(&llbc, "f1_u8_slice_field_read")
+        .expect("lower &[u8] field");
+    let ops = window_graph_ops(&graph);
+    assert!(
+        f1_field_has_part(&ops, "key", VecFieldPart::FatData)
+            && f1_field_has_part(&ops, "key", VecFieldPart::FatLen),
+        "&[u8] field read is FatData/FatLen; graph={}",
+        graph.dump()
+    );
+    assert!(
+        f1_field_has_no_whole_value_op(&ops, "key"),
+        "&[u8] field is not one two-word FieldRead; graph={}",
+        graph.dump()
+    );
+}
+
+/// F1: a `Box<[u64]>` field reborrowed as `&[u64]` is `FatData` + `FatLen`.
+#[test]
+fn f1_box_slice_field_returned_as_pair_is_data_and_len() {
+    use crate::model::VecFieldPart;
+
+    let u64_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U64"}}});
+    let slice_ty = serde_json::json!({"Slice": [u64_ty, null]});
+    let shared = serde_json::json!({"Ref": ["Erased", slice_ty, "Shared"]});
+    let box_ty = serde_json::json!({
+        "Adt": {
+            "id": 1,
+            "builtin": "Box",
+            "generics": {
+                "regions": [],
+                "types": [slice_ty],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let holder_adt = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": window_empty_generics()}
+    });
+    let holder_ref = serde_json::json!({"Ref": ["Erased", holder_adt, "Shared"]});
+    let holder = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "Names"], true),
+        "kind": {"Struct": [{
+            "name": "__pos_0",
+            "ty": box_ty,
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}
+        }]}
+    });
+    let box_decl = serde_json::json!({
+        "def_id": 1,
+        "item_meta": window_meta(&["alloc", "boxed", "Box"], false),
+        "kind": "Opaque"
+    });
+    let field_place = window_place(
+        serde_json::json!({"Projection": [
+            window_place(serde_json::json!({"Projection": [
+                window_place(serde_json::json!({"Local": 1}), &holder_ref),
+                "Deref"
+            ]}), &holder_adt),
+            {"Field": [null, 0]}
+        ]}),
+        &box_ty,
+    );
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "as_slice"], true),
+        "signature": {"is_unsafe": false, "inputs": [holder_ref], "output": shared},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 1, "locals": [
+                window_local(0, &shared),
+                window_local(1, &holder_ref)
+            ]},
+            "body": [{
+                "statements": [{
+                    "span": window_span(),
+                    "kind": {"Assign": [
+                        window_place(serde_json::json!({"Local": 0}), &shared),
+                        {"Ref": {"place": field_place, "kind": "Shared", "ptr_metadata": null}}
+                    ]}
+                }],
+                "kind": "Regular",
+                "terminator": {"span": window_span(), "kind": "Return"}
+            }]
+        }}
+    });
+    let llbc = window_llbc(vec![holder, box_decl], vec![caller]);
+    let graph =
+        crate::test_support::lower_function(&llbc, "as_slice").expect("lower Box<[u64]> as_slice");
+    let ops = window_graph_ops(&graph);
+    assert!(
+        f1_field_has_part(&ops, "__pos_0", VecFieldPart::FatData)
+            && f1_field_has_part(&ops, "__pos_0", VecFieldPart::FatLen),
+        "Box<[u64]> field returned as &[u64] is FatData/FatLen; graph={}",
+        graph.dump()
+    );
+    assert!(
+        f1_field_has_no_whole_value_op(&ops, "__pos_0"),
+        "Box<[u64]> field is not one two-word FieldRead; graph={}",
+        graph.dump()
+    );
+}
+
+/// `Option<&str>` field read is one `Ptr(STR)` word (`rstr.py` `STR`).
+#[test]
+fn f1_option_str_field_read_is_one_word() {
+    use crate::model::VecFieldPart;
+
+    let str_ty = serde_json::json!({
+        "Adt": {"builtin": "Str", "generics": window_empty_generics()}
+    });
+    let str_ref = serde_json::json!({"Ref": ["static", str_ty, "Shared"]});
+    let option_generics = serde_json::json!({
+        "regions": [],
+        "types": [str_ref],
+        "const_generics": [],
+        "trait_refs": []
+    });
+    let option_adt = serde_json::json!({
+        "Adt": {"id": 1, "builtin": null, "generics": option_generics}
+    });
+    let holder_adt = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": window_empty_generics()}
+    });
+    let holder_ref = serde_json::json!({"Ref": ["Erased", holder_adt, "Shared"]});
+    let holder = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "BuiltinCode"], true),
+        "kind": {"Struct": [{
+            "name": "docstring",
+            "ty": option_adt,
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}
+        }]}
+    });
+    let option_decl = serde_json::json!({
+        "def_id": 1,
+        "item_meta": window_meta(&["core", "option", "Option"], false),
+        "kind": {"Enum": [
+            {
+                "name": "None",
+                "fields": [],
+                "discriminant": {"Scalar": {"Unsigned": ["Usize", "0"]}}
+            },
+            {
+                "name": "Some",
+                "fields": [{
+                    "name": null,
+                    "ty": str_ref,
+                    "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}
+                }],
+                "discriminant": {"Scalar": {"Unsigned": ["Usize", "1"]}}
+            }
+        ]}
+    });
+    let slot_place = window_place(
+        serde_json::json!({"Projection": [
+            window_place(serde_json::json!({"Projection": [
+                window_place(serde_json::json!({"Local": 1}), &holder_ref),
+                "Deref"
+            ]}), &holder_adt),
+            {"Field": [null, 0]}
+        ]}),
+        &option_adt,
+    );
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "f1_option_str_field_read"], true),
+        "signature": {"is_unsafe": false, "inputs": [holder_ref], "output": option_adt},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 1, "locals": [
+                window_local(0, &option_adt),
+                window_local(1, &holder_ref)
+            ]},
+            "body": [{
+                "statements": [{
+                    "span": window_span(),
+                    "kind": {"Assign": [
+                        window_place(serde_json::json!({"Local": 0}), &option_adt),
+                        {"Use": [{"Read": slot_place}, "No"]}
+                    ]}
+                }],
+                "kind": "Regular",
+                "terminator": {"span": window_span(), "kind": "Return"}
+            }]
+        }}
+    });
+    let llbc = window_llbc(vec![holder, option_decl], vec![caller]);
+    let graph = crate::test_support::lower_function(&llbc, "f1_option_str_field_read")
+        .expect("lower Option<&str> field");
+    let ops = window_graph_ops(&graph);
+    assert!(
+        !f1_field_has_part(&ops, "docstring", VecFieldPart::FatData)
+            && !f1_field_has_part(&ops, "docstring", VecFieldPart::FatLen),
+        "Option<&str> field is one Ptr(STR) word; graph={}",
+        graph.dump()
+    );
+    assert!(
+        !f1_field_has_no_whole_value_op(&ops, "docstring"),
+        "Option<&str> field read is one whole-value FieldRead; graph={}",
+        graph.dump()
+    );
+}
+
+/// F1: storing integer 0 into a `&[u8]` payload writes `FatData` and `FatLen`.
+#[test]
+fn f1_u8_slice_payload_const_zero_store_is_data_and_len() {
+    use crate::model::VecFieldPart;
+
+    let holder_adt = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": window_empty_generics()}
+    });
+    let holder_ref = serde_json::json!({"Ref": ["Erased", holder_adt, "Mut"]});
+    let field_ty = window_shared_slice();
+    let usize_ty = window_usize();
+    let holder = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "OkPayload"], true),
+        "kind": {"Struct": [{
+            "name": "__pos_0",
+            "ty": field_ty,
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}
+        }]}
+    });
+    let field_place = window_place(
+        serde_json::json!({"Projection": [
+            window_place(serde_json::json!({"Projection": [
+                window_place(serde_json::json!({"Local": 1}), &holder_ref),
+                "Deref"
+            ]}), &holder_adt),
+            {"Field": [null, 0]}
+        ]}),
+        &field_ty,
+    );
+    let zero = serde_json::json!({"Const": [
+        {"Integer": {"Unsigned": ["Usize", "0"]}},
+        usize_ty
+    ]});
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "f1_u8_slice_const_zero_store"], true),
+        "signature": {"is_unsafe": false, "inputs": [holder_ref], "output": {"Tuple": []}},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 1, "locals": [
+                window_local(0, &serde_json::json!({"Tuple": []})),
+                window_local(1, &holder_ref)
+            ]},
+            "body": [{
+                "statements": [{
+                    "span": window_span(),
+                    "kind": {"Assign": [
+                        field_place,
+                        {"Use": [zero, "No"]}
+                    ]}
+                }],
+                "kind": "Regular",
+                "terminator": {"span": window_span(), "kind": "Return"}
+            }]
+        }}
+    });
+    let llbc = window_llbc(vec![holder], vec![caller]);
+    let graph = crate::test_support::lower_function(&llbc, "f1_u8_slice_const_zero_store")
+        .expect("lower Const 0 into &[u8] field");
+    let ops = window_graph_ops(&graph);
+    assert!(
+        f1_field_has_part(&ops, "__pos_0", VecFieldPart::FatData)
+            && f1_field_has_part(&ops, "__pos_0", VecFieldPart::FatLen),
+        "Const 0 into &[u8] payload is FatData/FatLen; graph={}",
+        graph.dump()
+    );
+    assert!(
+        f1_field_has_no_whole_value_op(&ops, "__pos_0"),
+        "&[u8] payload store is not one two-word FieldWrite; graph={}",
+        graph.dump()
+    );
+}
+
+/// F1: `Result<&[u8], ()>::Ok(0)` stores FatData/FatLen of the TypeVar
+/// payload (`rtuple.py` `rtype_getitem` of `two_word_fat_struct`).
+#[test]
+fn f1_result_u8_slice_ok_const_zero_store_is_data_and_len() {
+    use crate::model::VecFieldPart;
+
+    let field_ty = window_shared_slice();
+    let unit = serde_json::json!({"Tuple": []});
+    let result_generics = serde_json::json!({
+        "regions": [],
+        "types": [field_ty, unit],
+        "const_generics": [],
+        "trait_refs": []
+    });
+    let result_adt = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": result_generics.clone()}
+    });
+    let typevar_t = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
+    let typevar_e = serde_json::json!({"TypeVar": {"Bound": [0, 1]}});
+    let result_decl = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["core", "result", "Result"], false),
+        "kind": {"Enum": [
+            {
+                "name": "Ok",
+                "fields": [{
+                    "name": null,
+                    "ty": typevar_t,
+                    "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}
+                }],
+                "discriminant": {"Scalar": {"Signed": ["Isize", "0"]}}
+            },
+            {
+                "name": "Err",
+                "fields": [{
+                    "name": null,
+                    "ty": typevar_e,
+                    "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}
+                }],
+                "discriminant": {"Scalar": {"Signed": ["Isize", "1"]}}
+            }
+        ]}
+    });
+    let usize_ty = window_usize();
+    let zero = serde_json::json!({"Const": [
+        {"Integer": {"Unsigned": ["Usize", "0"]}},
+        usize_ty
+    ]});
+    let dest = window_place(serde_json::json!({"Local": 0}), &result_adt);
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "f1_result_ok_const_zero"], true),
+        "signature": {"is_unsafe": false, "inputs": [], "output": result_adt},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 0, "locals": [
+                window_local(0, &result_adt)
+            ]},
+            "body": [{
+                "statements": [{
+                    "span": window_span(),
+                    "kind": {"Assign": [
+                        dest,
+                        {"Aggregate": [
+                            {"Adt": [
+                                {"id": 0, "generics": result_generics},
+                                0,
+                                null
+                            ]},
+                            [zero]
+                        ]}
+                    ]}
+                }],
+                "kind": "Regular",
+                "terminator": {"span": window_span(), "kind": "Return"}
+            }]
+        }}
+    });
+    let llbc = window_llbc(vec![result_decl], vec![caller]);
+    let graph = crate::test_support::lower_function(&llbc, "f1_result_ok_const_zero")
+        .expect("lower Result<&[u8]>::Ok(0)");
+    let ops = window_graph_ops(&graph);
+    assert!(
+        f1_field_has_part(&ops, "__pos_0", VecFieldPart::FatData)
+            && f1_field_has_part(&ops, "__pos_0", VecFieldPart::FatLen),
+        "Result<&[u8]>::Ok Const 0 is FatData/FatLen; graph={}",
+        graph.dump()
+    );
+    assert!(
+        f1_field_has_no_whole_value_op(&ops, "__pos_0"),
+        "Result<&[u8]>::Ok payload is not one two-word FieldWrite; graph={}",
+        graph.dump()
+    );
+}
+
+/// F1: Charon peels `Result<&[u8], E>::Ok.__pos_0` to the unsized
+/// referent `[u8]`. The dest generics keep `&[u8]`; the field is still
+/// `FatData`/`FatLen` (`spelling_pair_field_kind`: no field holds an
+/// unsized slice by value).
+#[test]
+fn f1_result_ok_peeled_slice_payload_const_zero_is_data_and_len() {
+    use crate::model::VecFieldPart;
+
+    let peeled = window_slice();
+    let shared = window_shared_slice();
+    let unit = serde_json::json!({"Tuple": []});
+    let result_generics = serde_json::json!({
+        "regions": [],
+        "types": [shared, unit],
+        "const_generics": [],
+        "trait_refs": []
+    });
+    let result_adt = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": result_generics.clone()}
+    });
+    let result_decl = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["core", "result", "Result"], false),
+        "kind": {"Enum": [
+            {
+                "name": "Ok",
+                "fields": [{
+                    "name": null,
+                    "ty": peeled,
+                    "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}
+                }],
+                "discriminant": {"Scalar": {"Signed": ["Isize", "0"]}}
+            },
+            {
+                "name": "Err",
+                "fields": [],
+                "discriminant": {"Scalar": {"Signed": ["Isize", "1"]}}
+            }
+        ]}
+    });
+    let usize_ty = window_usize();
+    let zero = serde_json::json!({"Const": [
+        {"Integer": {"Unsigned": ["Usize", "0"]}},
+        usize_ty
+    ]});
+    let dest = window_place(serde_json::json!({"Local": 0}), &result_adt);
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "f1_result_ok_peeled_slice"], true),
+        "signature": {"is_unsafe": false, "inputs": [], "output": result_adt},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 0, "locals": [
+                window_local(0, &result_adt)
+            ]},
+            "body": [{
+                "statements": [{
+                    "span": window_span(),
+                    "kind": {"Assign": [
+                        dest,
+                        {"Aggregate": [
+                            {"Adt": [
+                                {"id": 0, "generics": result_generics},
+                                0,
+                                null
+                            ]},
+                            [zero]
+                        ]}
+                    ]}
+                }],
+                "kind": "Regular",
+                "terminator": {"span": window_span(), "kind": "Return"}
+            }]
+        }}
+    });
+    let llbc = window_llbc(vec![result_decl], vec![caller]);
+    let graph = crate::test_support::lower_function(&llbc, "f1_result_ok_peeled_slice")
+        .expect("lower Result Ok of peeled [u8]");
+    let ops = window_graph_ops(&graph);
+    assert!(
+        f1_field_has_part(&ops, "__pos_0", VecFieldPart::FatData)
+            && f1_field_has_part(&ops, "__pos_0", VecFieldPart::FatLen),
+        "peeled [u8] Ok payload is FatData/FatLen; graph={}",
+        graph.dump()
+    );
+    assert!(
+        f1_field_has_no_whole_value_op(&ops, "__pos_0"),
+        "peeled [u8] Ok payload is not one two-word FieldWrite; graph={}",
+        graph.dump()
+    );
+}
+
+/// F1: `Result<&[u8], ()>::Ok` with a Value-wrapped TypeVar at binder
+/// depth 1 still stores FatData/FatLen (`typevar_bound_index` uses the
+/// index only).
+#[test]
+fn f1_result_ok_value_wrapped_binder1_typevar_is_data_and_len() {
+    use crate::model::VecFieldPart;
+
+    let field_ty = window_shared_slice();
+    let unit = serde_json::json!({"Tuple": []});
+    let result_generics = serde_json::json!({
+        "regions": [],
+        "types": [field_ty, unit],
+        "const_generics": [],
+        "trait_refs": []
+    });
+    let result_adt = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": result_generics.clone()}
+    });
+    let typevar_t = serde_json::json!({"Value": [0, {"TypeVar": {"Bound": [1, 0]}}]});
+    let typevar_e = serde_json::json!({"Value": [1, {"TypeVar": {"Bound": [1, 1]}}]});
+    let result_decl = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["core", "result", "Result"], false),
+        "kind": {"Enum": [
+            {
+                "name": "Ok",
+                "fields": [{
+                    "name": null,
+                    "ty": typevar_t,
+                    "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}
+                }],
+                "discriminant": {"Scalar": {"Signed": ["Isize", "0"]}}
+            },
+            {
+                "name": "Err",
+                "fields": [{
+                    "name": null,
+                    "ty": typevar_e,
+                    "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}
+                }],
+                "discriminant": {"Scalar": {"Signed": ["Isize", "1"]}}
+            }
+        ]}
+    });
+    let usize_ty = window_usize();
+    let zero = serde_json::json!({"Const": [
+        {"Integer": {"Unsigned": ["Usize", "0"]}},
+        usize_ty
+    ]});
+    let dest = window_place(serde_json::json!({"Local": 0}), &result_adt);
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "f1_result_ok_binder1"], true),
+        "signature": {"is_unsafe": false, "inputs": [], "output": result_adt},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 0, "locals": [
+                window_local(0, &result_adt)
+            ]},
+            "body": [{
+                "statements": [{
+                    "span": window_span(),
+                    "kind": {"Assign": [
+                        dest,
+                        {"Aggregate": [
+                            {"Adt": [
+                                {"id": 0, "generics": result_generics},
+                                0,
+                                null
+                            ]},
+                            [zero]
+                        ]}
+                    ]}
+                }],
+                "kind": "Regular",
+                "terminator": {"span": window_span(), "kind": "Return"}
+            }]
+        }}
+    });
+    let llbc = window_llbc(vec![result_decl], vec![caller]);
+    let graph = crate::test_support::lower_function(&llbc, "f1_result_ok_binder1")
+        .expect("lower Result Ok TypeVar binder 1");
+    let ops = window_graph_ops(&graph);
+    assert!(
+        f1_field_has_part(&ops, "__pos_0", VecFieldPart::FatData)
+            && f1_field_has_part(&ops, "__pos_0", VecFieldPart::FatLen),
+        "binder-1 TypeVar Ok payload is FatData/FatLen; graph={}",
+        graph.dump()
+    );
+    assert!(
+        f1_field_has_no_whole_value_op(&ops, "__pos_0"),
+        "binder-1 TypeVar Ok payload is not one two-word FieldWrite; graph={}",
+        graph.dump()
+    );
+}
+
+/// F1: `Tuple<&[u8]>` construction from a slice local writes FatData/FatLen.
+#[test]
+fn f1_tuple_u8_slice_ctor_is_data_and_len() {
+    use crate::model::VecFieldPart;
+
+    let field_ty = window_shared_slice();
+    let tuple_ty = serde_json::json!({
+        "Adt": {
+            "builtin": "Tuple",
+            "generics": {
+                "regions": [],
+                "types": [field_ty.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let dest = window_place(serde_json::json!({"Local": 0}), &tuple_ty);
+    let src = window_place(serde_json::json!({"Local": 1}), &field_ty);
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "f1_tuple_u8_slice_ctor"], true),
+        "signature": {"is_unsafe": false, "inputs": [field_ty], "output": tuple_ty},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 1, "locals": [
+                window_local(0, &tuple_ty),
+                window_local(1, &field_ty)
+            ]},
+            "body": [{
+                "statements": [{
+                    "span": window_span(),
+                    "kind": {"Assign": [
+                        dest,
+                        {"Aggregate": ["Tuple", [{"Read": src}]]}
+                    ]}
+                }],
+                "kind": "Regular",
+                "terminator": {"span": window_span(), "kind": "Return"}
+            }]
+        }}
+    });
+    let llbc = window_llbc(vec![], vec![caller]);
+    let graph = crate::test_support::lower_function(&llbc, "f1_tuple_u8_slice_ctor")
+        .expect("lower Tuple<&[u8]> ctor");
+    let ops = window_graph_ops(&graph);
+    assert!(
+        f1_field_has_part(&ops, "__pos_0", VecFieldPart::FatData)
+            && f1_field_has_part(&ops, "__pos_0", VecFieldPart::FatLen),
+        "Tuple<&[u8]> ctor is FatData/FatLen; graph={}",
+        graph.dump()
+    );
+    assert!(
+        f1_field_has_no_whole_value_op(&ops, "__pos_0"),
+        "Tuple<&[u8]> field is not one two-word FieldWrite; graph={}",
+        graph.dump()
+    );
+}
+
+/// `&T` for a TypeVar is one pointer word. TypeVar is not an unsized
+/// Slice/Str/Dyn node (`symbolic.py` `get_size`).
+#[test]
+fn f1_ref_to_type_var_is_not_two_word_field() {
+    let llbc = window_llbc(vec![], vec![]);
+    let typevar = serde_json::json!({"TypeVar": {"Bound": [0, 1]}});
+    let thin = majit_charon_reader::ullbc::TyRef::Other(
+        serde_json::json!({"Ref": ["Erased", typevar.clone(), "Shared"]}).into(),
+    );
+    let bare = majit_charon_reader::ullbc::TyRef::Other(typevar.into());
+    assert!(
+        !super::tyref_is_f1_fat_field(&bare, &llbc),
+        "bare TypeVar is not F1 storage"
+    );
+    assert!(
+        !super::tyref_is_f1_fat_field(&thin, &llbc),
+        "&TypeVar is one pointer word"
+    );
+}
+
+/// A thin `&Box<[T]>` is one pointer word (`type_node_box_pointee` does
+/// not peel `Ref`; `symbolic.py` `get_size`).
+#[test]
+fn f1_ref_to_box_slice_is_not_two_word_field() {
+    let box_adt = serde_json::json!({
+        "Adt": {
+            "builtin": "Box",
+            "generics": {
+                "regions": [],
+                "types": [{"Slice": [{"Scalar": {"Integer": {"Signed": "I64"}}}, null]}],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let llbc = window_llbc(vec![], vec![]);
+    let thin = majit_charon_reader::ullbc::TyRef::Other(
+        serde_json::json!({"Ref": ["Erased", box_adt.clone(), "Shared"]}).into(),
+    );
+    let owned = majit_charon_reader::ullbc::TyRef::Other(box_adt.into());
+    assert!(
+        super::tyref_is_f1_two_word_field(&owned, &llbc),
+        "Box<[i64]> is two-word F1 storage"
+    );
+    assert!(
+        !super::tyref_is_f1_fat_field(&thin, &llbc),
+        "&Box<[i64]> is one pointer word"
+    );
+}
+
+/// Body-local `Box<[u32]>` is leftover-F1 two-word storage. `Box<[T; N]>`
+/// and `Box<str>` stay out.
+#[test]
+fn f1_box_u32_is_leftover_f1_fat_box() {
+    let u32_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
+    let box_adt = serde_json::json!({
+        "Adt": {
+            "builtin": "Box",
+            "generics": {
+                "regions": [],
+                "types": [{"Slice": [u32_ty, null]}],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let llbc = window_llbc(vec![], vec![]);
+    let owned = majit_charon_reader::ullbc::TyRef::Other(box_adt.into());
+    assert!(
+        super::tyref_is_leftover_f1_fat_box(&owned, &llbc),
+        "Box<[u32]> of leftover F1 items is a leftover fat box"
+    );
+}
+
+/// `Box<item>` and `UnsafeCell<Box<item>>` with the cell's declaration at
+/// type id 1.
+fn f1_boxed_slice_and_cell(item: serde_json::Value) -> (serde_json::Value, serde_json::Value) {
+    let generics = |ty: serde_json::Value| {
+        serde_json::json!({
+            "regions": [], "types": [ty], "const_generics": [], "trait_refs": []
+        })
+    };
+    let box_ty = serde_json::json!({
+        "Adt": {"builtin": "Box", "generics": generics(serde_json::json!({"Slice": [item, null]}))}
+    });
+    let cell_ty = serde_json::json!({
+        "Adt": {"id": 1, "builtin": null, "generics": generics(box_ty.clone())}
+    });
+    (box_ty, cell_ty)
+}
+
+fn f1_unsafecell_decl() -> serde_json::Value {
+    serde_json::json!({
+        "def_id": 1,
+        "item_meta": window_meta(&["core", "cell", "UnsafeCell"], false),
+        "kind": {"Struct": [{
+            "name": "value",
+            "ty": {"TypeVar": {"Bound": [0, 0]}},
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}
+        }]}
+    })
+}
+
+/// A cell has the storage of its payload; a reference to that cell is one
+/// pointer word (`symbolic.py` `get_size`), like the reference to the box.
+#[test]
+fn f1_ref_to_cell_of_box_slice_is_not_fat_storage() {
+    use majit_charon_reader::ullbc::TyRef;
+
+    let holder = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "Holder"], true),
+        "kind": {"Struct": []}
+    });
+    let string = serde_json::json!({
+        "def_id": 2,
+        "item_meta": window_meta(&["alloc", "string", "String"], false),
+        "kind": {"Struct": []}
+    });
+    let llbc = window_llbc(vec![holder, f1_unsafecell_decl(), string], vec![]);
+    let by_value = |ty: &serde_json::Value| TyRef::Other(ty.clone().into());
+    let by_ref = |ty: &serde_json::Value, kind: &str| {
+        TyRef::Other(serde_json::json!({"Ref": ["Erased", ty, kind]}).into())
+    };
+    let u32_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
+    let (box_ty, cell_ty) = f1_boxed_slice_and_cell(u32_ty);
+    for owner in [&box_ty, &cell_ty] {
+        assert!(
+            super::tyref_is_leftover_f1_fat_box(&by_value(owner), &llbc)
+                && super::tyref_is_f1_two_word_field(&by_value(owner), &llbc),
+            "{owner} is two-word storage"
+        );
+        for kind in ["Shared", "Mut"] {
+            assert!(
+                !super::tyref_is_leftover_f1_fat_box(&by_ref(owner, kind), &llbc)
+                    && !super::tyref_is_f1_two_word_field(&by_ref(owner, kind), &llbc)
+                    && !super::tyref_leftover_f1_address_data(&by_ref(owner, kind), &llbc),
+                "{kind} reference to {owner} is one pointer word"
+            );
+        }
+    }
+    let string_ty = serde_json::json!({
+        "Adt": {"id": 2, "builtin": null, "generics": window_empty_generics()}
+    });
+    let (_, string_cell) = f1_boxed_slice_and_cell(string_ty);
+    assert!(
+        super::tyref_f1_fat_data_keeps_list_ref(&by_value(&string_cell), &llbc)
+            && super::tyref_f1_slice_item_is_str_repr(&by_value(&string_cell), &llbc),
+        "a cell of Box<[String]> holds the interned list"
+    );
+    assert!(
+        !super::tyref_f1_fat_data_keeps_list_ref(&by_ref(&string_cell, "Mut"), &llbc)
+            && !super::tyref_f1_slice_item_is_str_repr(&by_ref(&string_cell, "Mut"), &llbc),
+        "a reference to that cell is not the list"
+    );
+}
+
+/// `fn f(s: &mut CodeUnits) { s.units.get_mut(); }` with
+/// `units: UnsafeCell<Box<[u32]>>`: receiver and result are one word each,
+/// so the call is the cell-word identity and not a pair call.
+#[test]
+fn f1_unsafecell_get_mut_of_a_box_slice_is_one_word() {
+    let u32_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
+    let (box_ty, cell_ty) = f1_boxed_slice_and_cell(u32_ty);
+    let mut_ref = |ty: &serde_json::Value| serde_json::json!({"Ref": ["Erased", ty, "Mut"]});
+    let (box_ref, cell_ref) = (mut_ref(&box_ty), mut_ref(&cell_ty));
+    let holder_adt = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": window_empty_generics()}
+    });
+    let holder_ref = mut_ref(&holder_adt);
+    let usize_ty = window_usize();
+    let holder = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "CodeUnits"], true),
+        "kind": {"Struct": [{
+            "name": "units",
+            "ty": cell_ty,
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}
+        }]}
+    });
+    let units = window_place(
+        serde_json::json!({"Projection": [
+            window_place(serde_json::json!({"Projection": [
+                window_place(serde_json::json!({"Local": 1}), &holder_ref),
+                "Deref"
+            ]}), &holder_adt),
+            {"Field": [null, 0]}
+        ]}),
+        &cell_ty,
+    );
+    let get_mut = window_opaque_fun(
+        1,
+        &["core", "cell", "UnsafeCell", "get_mut"],
+        vec![cell_ref.clone()],
+        box_ref.clone(),
+    );
+    let (unwind, ret) = window_unwind_and_return_blocks();
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "units_mut"], true),
+        "signature": {"is_unsafe": false, "inputs": [holder_ref, usize_ty], "output": usize_ty},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 2, "locals": [
+                window_local(0, &usize_ty),
+                window_local(1, &holder_ref),
+                window_local(2, &usize_ty),
+                window_local(3, &cell_ref),
+                window_local(4, &box_ref)
+            ]},
+            "body": [
+                {
+                    "statements": [
+                        {"span": window_span(), "kind": {"Assign": [
+                            window_place(serde_json::json!({"Local": 0}), &usize_ty),
+                            {"Use": [{"Read": window_place(
+                                serde_json::json!({"Local": 2}), &usize_ty)}, "No"]}
+                        ]}},
+                        {"span": window_span(), "kind": {"Assign": [
+                            window_place(serde_json::json!({"Local": 3}), &cell_ref),
+                            {"Ref": {"place": units, "kind": "Mut", "ptr_metadata": null}}
+                        ]}}
+                    ],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Call": {
+                        "call": {
+                            "func": {"Regular": {
+                                "kind": {"Fun": 1},
+                                "generics": window_empty_generics()
+                            }},
+                            "args": [{"Move": window_place(
+                                serde_json::json!({"Local": 3}), &cell_ref)}]
+                        },
+                        "dest": window_place(serde_json::json!({"Local": 4}), &box_ref),
+                        "target": 2,
+                        "on_unwind": 1
+                    }}}
+                },
+                unwind,
+                ret
+            ]
+        }}
+    });
+    let llbc = window_llbc(vec![holder, f1_unsafecell_decl()], vec![caller, get_mut]);
+    let graph = crate::test_support::lower_function(&llbc, "units_mut")
+        .expect("a reference to the cell takes no length slot");
+    assert!(
+        !window_call_leafs(&graph)
+            .iter()
+            .any(|leaf| leaf == "get_mut"),
+        "UnsafeCell::get_mut is the cell word; graph={}",
+        graph.dump()
+    );
+}
+
+/// A box of a sized array is one word (`lltype.py` `FixedSizeArray`).
+#[test]
+fn box_fixed_array_is_thin_box() {
+    let item = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
+    let array_ty = serde_json::json!({
+        "Array": [item, [{"Integer": {"Unsigned": ["Usize", "4"]}}, {"Scalar": {"Integer": {"Unsigned": "Usize"}}}], null]
+    });
+    let box_adt = serde_json::json!({
+        "Adt": {
+            "builtin": "Box",
+            "generics": {
+                "regions": [],
+                "types": [array_ty],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let llbc = window_llbc(vec![], vec![]);
+    assert!(
+        super::type_node_is_thin_box(&box_adt, &llbc),
+        "Box<[u32; 4]> is a thin box"
+    );
+    let owned = majit_charon_reader::ullbc::TyRef::Other(box_adt.into());
+    assert!(
+        !super::tyref_is_inline_fat_box(&owned, &llbc),
+        "Box<[u32; 4]> is not an inline fat box"
+    );
+}
+
+/// Sized `Box<[T; N]>` is not leftover-F1 pair storage. `Box::new_uninit`
+/// of an array stays a one-word dest (`callparse.py` `getrresult`).
+#[test]
+fn f1_box_array_is_not_leftover_f1_fat_box() {
+    let item = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
+    let array_ty = serde_json::json!({
+        "Array": [item, [{"Integer": {"Unsigned": ["Usize", "2"]}}, {"Scalar": {"Integer": {"Unsigned": "Usize"}}}], null]
+    });
+    let box_adt = serde_json::json!({
+        "Adt": {
+            "builtin": "Box",
+            "generics": {
+                "regions": [],
+                "types": [array_ty],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let llbc = window_llbc(vec![], vec![]);
+    let owned = majit_charon_reader::ullbc::TyRef::Other(box_adt.into());
+    assert!(
+        !super::tyref_is_leftover_f1_fat_box(&owned, &llbc),
+        "Box<[i64; 2]> is a sized array, not leftover F1 Box<[T]>"
+    );
+}
+
+/// `Box<str>` is F1 storage of STR, not leftover-F1 `&[T]` pair ABI.
+#[test]
+fn f1_box_str_is_not_leftover_f1_fat_box() {
+    let str_ty = serde_json::json!({"Adt": {"builtin": "Str", "generics": {
+        "regions": [], "types": [], "const_generics": [], "trait_refs": []
+    }}});
+    let box_adt = serde_json::json!({
+        "Adt": {
+            "builtin": "Box",
+            "generics": {
+                "regions": [],
+                "types": [str_ty],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let llbc = window_llbc(vec![], vec![]);
+    let owned = majit_charon_reader::ullbc::TyRef::Other(box_adt.into());
+    assert!(
+        !super::tyref_is_leftover_f1_fat_box(&owned, &llbc),
+        "Box<str> is not leftover F1 Box<[T]>"
+    );
+}
+
+/// `Option<&mut [T]>` is not F1: the mut payload is a list header
+/// (`rlist.py` `ll_length`), and the `tyref_strips_to_slice` fallback
+/// must not accept it after that rejection.
+#[test]
+fn f1_option_mut_slice_is_not_two_word_field() {
+    let item = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
+    let slice = serde_json::json!({"Slice": [item, null]});
+    let mut_ref = serde_json::json!({"Ref": ["Erased", slice, "Mut"]});
+    let option_generics = serde_json::json!({
+        "regions": [],
+        "types": [mut_ref],
+        "const_generics": [],
+        "trait_refs": []
+    });
+    let option_adt = serde_json::json!({
+        "Adt": {"id": 1, "builtin": null, "generics": option_generics}
+    });
+    let option_decl = serde_json::json!({
+        "def_id": 1,
+        "item_meta": window_meta(&["core", "option", "Option"], false),
+        "kind": {"Enum": [
+            {
+                "name": "None",
+                "fields": [],
+                "discriminant": {"Scalar": {"Unsigned": ["Usize", "0"]}}
+            },
+            {
+                "name": "Some",
+                "fields": [{
+                    "name": null,
+                    "ty": mut_ref,
+                    "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}
+                }],
+                "discriminant": {"Scalar": {"Unsigned": ["Usize", "1"]}}
+            }
+        ]}
+    });
+    let llbc = window_llbc(vec![option_decl], vec![]);
+    let ty = majit_charon_reader::ullbc::TyRef::Other(option_adt.into());
+    assert!(
+        !super::tyref_is_f1_fat_field(&ty, &llbc),
+        "Option<&mut [i64]> is not F1"
+    );
+}
+
+/// Shared `&[u32]` is two-word F1 storage (`two_word_fat_struct`). A
+/// word-item `&[usize]` is the pair-slice ABI, not this leftover.
+#[test]
+fn f1_shared_u32_slice_is_two_word_field() {
+    let u32_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
+    let slice = serde_json::json!({"Slice": [u32_ty, null]});
+    let shared = majit_charon_reader::ullbc::TyRef::Other(
+        serde_json::json!({"Ref": ["Erased", slice, "Shared"]}).into(),
+    );
+    let llbc = window_llbc(vec![], vec![]);
+    assert!(
+        super::tyref_is_f1_two_word_field(&shared, &llbc),
+        "&[u32] is two-word F1"
+    );
+    assert!(
+        super::tyref_is_f1_shared_fat_slice(&shared, &llbc),
+        "&[u32] is the leftover fat_ref pair"
+    );
+    assert_eq!(
+        super::tyref_f1_shared_slice_item_bytes(&shared, &llbc),
+        Some(4),
+        "&[u32] item stride is 4 (`json_ty_byte_size`)"
+    );
+    let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
+    let word_slice = serde_json::json!({"Slice": [usize_ty, null]});
+    let word = majit_charon_reader::ullbc::TyRef::Other(
+        serde_json::json!({"Ref": ["Erased", word_slice, "Shared"]}).into(),
+    );
+    assert!(
+        super::tyref_pair_slice_item_kind(&word, &llbc).is_some(),
+        "&[usize] stays the word-item pair slice"
+    );
+    let tuple = majit_charon_reader::ullbc::TyRef::Other(
+        serde_json::json!({
+            "Ref": ["Erased", {
+                "Adt": {"builtin": "Tuple", "generics": {"types": [u32_ty, u32_ty]}}
+            }, "Shared"]
+        })
+        .into(),
+    );
+    assert!(
+        !super::tyref_is_f1_shared_fat_slice(&tuple, &llbc),
+        "&Tuple is one pointer word (`symbolic.py` get_size)"
+    );
+}
+
+/// Charon peels a tuple item `&[usize]` to `[usize]`. `&[usize]` is the
+/// harvested pair; the peeled field is still `two_word_fat_struct`
+/// Address data (`rtuple.py` `TupleRepr.getitem_internal`).
+#[test]
+fn f1_bare_usize_slice_field_is_address_data() {
+    let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
+    let slice = serde_json::json!({"Slice": [usize_ty, null]});
+    let llbc = window_llbc(vec![], vec![]);
+    let shared = majit_charon_reader::ullbc::TyRef::Other(
+        serde_json::json!({"Ref": ["Erased", slice.clone(), "Shared"]}).into(),
+    );
+    let bare = majit_charon_reader::ullbc::TyRef::Other(slice.into());
+    assert_eq!(
+        super::tyref_pair_slice_item_kind(&shared, &llbc),
+        Some(majit_ir::rvec::VecItemKind::Int),
+        "&[usize] is the harvested pair"
+    );
+    assert!(
+        !super::tyref_is_leftover_f1_pair(&shared, &llbc),
+        "&[usize] is not leftover F1"
+    );
+    assert!(
+        super::tyref_leftover_f1_address_data(&bare, &llbc),
+        "peeled [usize] field data word is Address"
+    );
+    assert!(
+        super::tyref_is_f1_two_word_field(&shared, &llbc),
+        "harvested-pair &[usize] is still two_word_fat_struct"
+    );
+    assert!(
+        !super::tyref_leftover_f1_address_data(&shared, &llbc),
+        "&[usize] itself is the harvested pair, not leftover F1"
+    );
+    assert!(
+        !super::tyref_f1_fat_data_keeps_list_ref(&shared, &llbc)
+            && !super::tyref_f1_fat_data_keeps_list_ref(&bare, &llbc),
+        "FatData of harvested-pair &[usize] / peeled [usize] is Address"
+    );
+}
+
+/// Harvested-pair `&[usize]` field store uses Address FatData
+/// (`rtuple.py` `TupleRepr`; `descr.py` `get_field_descr`). The same
+/// helper as the ctor and the reader (`f1_field_fat_data_value_type`).
+#[test]
+fn f1_usize_slice_field_store_data_is_unsigned() {
+    use crate::model::{OpKind, ValueType, VecFieldPart};
+
+    let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
+    let slice_ty = serde_json::json!({"Slice": [usize_ty, null]});
+    let field_ty = serde_json::json!({"Ref": ["Erased", slice_ty, "Shared"]});
+    let holder_adt = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": window_empty_generics()}
+    });
+    let holder_ref = serde_json::json!({"Ref": ["Erased", holder_adt, "Mut"]});
+    let unit = serde_json::json!({
+        "Adt": {"builtin": "Tuple", "generics": window_empty_generics()}
+    });
+    let holder = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "Holder"], true),
+        "kind": {"Struct": [{
+            "name": "items",
+            "ty": field_ty.clone(),
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}
+        }]}
+    });
+    let dest = window_place(
+        serde_json::json!({"Projection": [
+            window_place(serde_json::json!({"Projection": [
+                window_place(serde_json::json!({"Local": 1}), &holder_ref),
+                "Deref"
+            ]}), &holder_adt),
+            {"Field": [null, 0]}
+        ]}),
+        &field_ty,
+    );
+    let src = window_place(serde_json::json!({"Local": 2}), &field_ty);
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "f1_usize_slice_field_store"], true),
+        "signature": {"is_unsafe": false, "inputs": [holder_ref, field_ty], "output": unit},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 2, "locals": [
+                window_local(0, &unit),
+                window_local(1, &holder_ref),
+                window_local(2, &field_ty)
+            ]},
+            "body": [{
+                "statements": [{
+                    "span": window_span(),
+                    "kind": {"Assign": [
+                        dest,
+                        {"Use": [{"Read": src}, "No"]}
+                    ]}
+                }],
+                "kind": "Regular",
+                "terminator": {"span": window_span(), "kind": "Return"}
+            }]
+        }}
+    });
+    let llbc = window_llbc(vec![holder], vec![caller]);
+    let graph = crate::test_support::lower_function(&llbc, "f1_usize_slice_field_store")
+        .expect("lower &[usize] field store");
+    let tys: Vec<_> = window_graph_ops(&graph)
+        .into_iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::FieldWrite { field, ty, .. }
+                if field.name == "items" && field.vec_part == Some(VecFieldPart::FatData) =>
+            {
+                Some(ty.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        tys.as_slice(),
+        [ValueType::Unsigned],
+        "harvested-pair FatData store is Address; graph={}",
+        graph.dump()
+    );
+}
+
+/// Charon-peeled `[u32]` is leftover F1: `u32` is not
+/// `PAIR_SLICE_ITEM_KINDS`. Both words of that field
+/// (`rtuple.py` `TupleRepr.getitem_internal`).
+#[test]
+fn f1_bare_u32_slice_is_leftover_address_data() {
+    let u32_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
+    let slice = serde_json::json!({"Slice": [u32_ty, null]});
+    let llbc = window_llbc(vec![], vec![]);
+    let shared = majit_charon_reader::ullbc::TyRef::Other(
+        serde_json::json!({"Ref": ["Erased", slice.clone(), "Shared"]}).into(),
+    );
+    let bare = majit_charon_reader::ullbc::TyRef::Other(slice.into());
+    assert!(
+        super::tyref_is_leftover_f1_pair(&shared, &llbc),
+        "&[u32] is leftover F1 pair"
+    );
+    assert!(
+        super::tyref_is_leftover_f1_slice_value(&bare, &llbc),
+        "peeled [u32] is leftover F1"
+    );
+    assert!(
+        super::tyref_leftover_f1_address_data(&bare, &llbc),
+        "peeled [u32] data word is Address"
+    );
+}
+
+/// Shared `&[CodePair]` of a harvested 2-byte `repr(C)` item is leftover
+/// F1 `{data, len}` (`json_ty_byte_size` of the ADT item).
+/// `rffi.ptradd` stride is 2 (`item_lltype_for_size`).
+#[test]
+fn f1_shared_c_repr_two_byte_struct_slice_is_leftover_pair() {
+    let u8_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U8"}}});
+    let pair = interior_c_struct(
+        0,
+        &["fixture", "CodePair"],
+        &[("op", u8_ty.clone()), ("arg", u8_ty)],
+        2,
+        &[0, 1],
+        false,
+    );
+    let item = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": window_empty_generics()}
+    });
+    let slice = serde_json::json!({"Slice": [item, null]});
+    let shared = majit_charon_reader::ullbc::TyRef::Other(
+        serde_json::json!({"Ref": ["Erased", slice, "Shared"]}).into(),
+    );
+    let llbc = window_llbc(vec![pair], vec![]);
+    assert_eq!(
+        super::tyref_f1_shared_slice_item_bytes(&shared, &llbc),
+        Some(2),
+        "&[CodePair] item stride is the harvested ADT size"
+    );
+    assert!(
+        super::tyref_is_leftover_f1_pair(&shared, &llbc),
+        "&[CodePair] is leftover F1 pair"
+    );
+    assert!(
+        super::tyref_pair_slice_item_kind(&shared, &llbc).is_none(),
+        "CodePair is not PAIR_SLICE_ITEM_KINDS"
+    );
+}
+
+/// Unsubstituted `&[T]` has no harvested item size, so it is not leftover
+/// F1 pair ABI (`rmodel.py` `Repr` of an unknown item).
+#[test]
+fn f1_shared_typevar_slice_is_not_leftover_pair() {
+    let item = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
+    let slice = serde_json::json!({"Slice": [item, null]});
+    let shared = majit_charon_reader::ullbc::TyRef::Other(
+        serde_json::json!({"Ref": ["Erased", slice, "Shared"]}).into(),
+    );
+    let llbc = window_llbc(vec![], vec![]);
+    assert!(
+        super::tyref_f1_shared_slice_item_bytes(&shared, &llbc).is_none(),
+        "type-var slice item has no layout size"
+    );
+    assert!(
+        !super::tyref_is_leftover_f1_pair(&shared, &llbc),
+        "unsubstituted &[T] is not leftover F1 pair"
+    );
+}
+
+/// `&[String]` / `&[Wtf8Buf]` items are `StringRepr` (`rlist.py` GcArray of
+/// `Ptr(STR)`). Leftover F1 would load them as raw Address words and
+/// `str()` of that Ref aborts (`abort_unwired_ref_result`).
+#[test]
+fn f1_shared_string_slice_is_not_leftover_pair() {
+    let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
+    let string_decl = interior_struct(
+        0,
+        &["alloc", "string", "String"],
+        &[
+            ("ptr", usize_ty.clone()),
+            ("len", usize_ty.clone()),
+            ("cap", usize_ty.clone()),
+        ],
+        24,
+        &[0, 8, 16],
+        false,
+    );
+    let item = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": window_empty_generics()}
+    });
+    let slice = serde_json::json!({"Slice": [item, null]});
+    let shared = majit_charon_reader::ullbc::TyRef::Other(
+        serde_json::json!({"Ref": ["Erased", slice, "Shared"]}).into(),
+    );
+    let llbc = window_llbc(vec![string_decl], vec![]);
+    assert_eq!(
+        super::tyref_f1_shared_slice_item_bytes(&shared, &llbc),
+        Some(24),
+        "&[String] item has a harvested size"
+    );
+    assert!(
+        super::tyref_f1_slice_item_is_str_repr(&shared, &llbc),
+        "String items are StringRepr"
+    );
+    assert!(
+        !super::tyref_is_leftover_f1_pair(&shared, &llbc),
+        "&[String] stays a GcArray of Ptr(STR)"
+    );
+
+    let wtf8_decl = interior_struct(
+        0,
+        &["rustpython_wtf8", "Wtf8Buf"],
+        &[("ptr", usize_ty.clone()), ("len", usize_ty)],
+        16,
+        &[0, 8],
+        false,
+    );
+    let wtf8_item = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": window_empty_generics()}
+    });
+    let wtf8_slice = serde_json::json!({"Slice": [wtf8_item, null]});
+    let wtf8_shared = majit_charon_reader::ullbc::TyRef::Other(
+        serde_json::json!({"Ref": ["Erased", wtf8_slice, "Shared"]}).into(),
+    );
+    let wtf8_llbc = window_llbc(vec![wtf8_decl], vec![]);
+    assert!(
+        super::tyref_f1_slice_item_is_str_repr(&wtf8_shared, &wtf8_llbc),
+        "Wtf8Buf items are StringRepr"
+    );
+    assert!(
+        !super::tyref_is_leftover_f1_pair(&wtf8_shared, &wtf8_llbc),
+        "&[Wtf8Buf] stays a GcArray of Ptr(STR)"
+    );
+}
+
+/// `Box<[String]>` is two-word F1 layout and interned as `SomeList` of
+/// `Ptr(STR)` (`rlist.py`). Leftover F1 Address data would load items as
+/// raw Int and `str()` of that Ref aborts.
+#[test]
+fn f1_box_string_is_not_leftover_address_data() {
+    let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
+    let string_decl = interior_struct(
+        0,
+        &["alloc", "string", "String"],
+        &[
+            ("ptr", usize_ty.clone()),
+            ("len", usize_ty.clone()),
+            ("cap", usize_ty),
+        ],
+        24,
+        &[0, 8, 16],
+        false,
+    );
+    let item = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": window_empty_generics()}
+    });
+    let box_adt = serde_json::json!({
+        "Adt": {
+            "builtin": "Box",
+            "generics": {
+                "regions": [],
+                "types": [{"Slice": [item, null]}],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let llbc = window_llbc(vec![string_decl], vec![]);
+    let owned = majit_charon_reader::ullbc::TyRef::Other(box_adt.into());
+    assert!(
+        super::tyref_is_f1_two_word_field(&owned, &llbc),
+        "Box<[String]> is two-word F1 layout"
+    );
+    assert!(
+        !super::tyref_is_leftover_f1_fat_box(&owned, &llbc),
+        "String items are StringRepr, not leftover F1"
+    );
+    assert!(
+        !super::tyref_leftover_f1_address_data(&owned, &llbc),
+        "Box<[String]> data word stays interned Ref"
+    );
+    assert!(
+        super::tyref_f1_fat_data_keeps_list_ref(&owned, &llbc),
+        "Box<[String]> FatData keeps the interned list Ref"
+    );
+}
+
+/// TyRef list-ref peels the same wrappers as the F1 classifier
+/// (`tyref_is_f1_fat_field_from_node`): `Option` payload, then `Box`.
+/// A boxed object-pointer slice and `Option<Box<[String]>>` keep the
+/// interned list (`rlist.py` `FixedSizeListRepr`).
+#[test]
+fn f1_list_ref_tyref_peels_option_and_boxed_object_pointer() {
+    let object_decl = type_decl_struct(0, &["pyre_object", "pyobject", "PyObject"], vec![]);
+    let objptr = serde_json::json!({
+        "RawPtr": [{
+            "Adt": {"id": 0, "builtin": null, "generics": window_empty_generics()}
+        }, "Mut"]
+    });
+    let boxed_obj = serde_json::json!({
+        "Adt": {
+            "builtin": "Box",
+            "generics": {
+                "regions": [],
+                "types": [{"Slice": [objptr, null]}],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
+    let string_decl = interior_struct(
+        1,
+        &["alloc", "string", "String"],
+        &[
+            ("ptr", usize_ty.clone()),
+            ("len", usize_ty.clone()),
+            ("cap", usize_ty),
+        ],
+        24,
+        &[0, 8, 16],
+        false,
+    );
+    let string_item = serde_json::json!({
+        "Adt": {"id": 1, "builtin": null, "generics": window_empty_generics()}
+    });
+    let boxed_string = serde_json::json!({
+        "Adt": {
+            "builtin": "Box",
+            "generics": {
+                "regions": [],
+                "types": [{"Slice": [string_item, null]}],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let option_generics = serde_json::json!({
+        "regions": [],
+        "types": [boxed_string.clone()],
+        "const_generics": [],
+        "trait_refs": []
+    });
+    let option_adt = serde_json::json!({
+        "Adt": {"id": 2, "builtin": null, "generics": option_generics}
+    });
+    let option_decl = serde_json::json!({
+        "def_id": 2,
+        "item_meta": window_meta(&["core", "option", "Option"], false),
+        "kind": {"Enum": [
+            {
+                "name": "None",
+                "fields": [],
+                "discriminant": {"Scalar": {"Unsigned": ["Usize", "0"]}}
+            },
+            {
+                "name": "Some",
+                "fields": [{
+                    "name": null,
+                    "ty": boxed_string,
+                    "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}
+                }],
+                "discriminant": {"Scalar": {"Unsigned": ["Usize", "1"]}}
+            }
+        ]}
+    });
+    let llbc = window_llbc(vec![object_decl, string_decl, option_decl], vec![]);
+    let boxed_obj_ty = majit_charon_reader::ullbc::TyRef::Other(boxed_obj.into());
+    let option_ty = majit_charon_reader::ullbc::TyRef::Other(option_adt.into());
+    assert!(
+        super::tyref_is_f1_two_word_field(&boxed_obj_ty, &llbc),
+        "Box<[*mut PyObject]> is two-word F1 layout"
+    );
+    assert!(
+        super::tyref_f1_fat_data_keeps_list_ref(&boxed_obj_ty, &llbc),
+        "Box of an object-pointer slice keeps the interned list Ref"
+    );
+    assert!(
+        super::tyref_is_f1_two_word_field(&option_ty, &llbc),
+        "Option<Box<[String]>> is two-word F1 layout"
+    );
+    assert!(
+        super::tyref_f1_fat_data_keeps_list_ref(&option_ty, &llbc),
+        "Option<Box<[String]>> peels Option then Box and keeps the list Ref"
+    );
+}
+
+/// Body-local `&[u32]` copied from a field then packed into a Tuple
+/// stores both words (`rtuple.py` `TupleRepr.newtuple`).
+#[test]
+fn f1_tuple_u32_slice_from_body_local_is_data_and_len() {
+    use crate::model::VecFieldPart;
+
+    let u32_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
+    let slice_ty = serde_json::json!({"Slice": [u32_ty.clone(), null]});
+    let field_ty = serde_json::json!({"Ref": ["Erased", slice_ty, "Shared"]});
+    let holder_adt = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": window_empty_generics()}
+    });
+    let holder_ref = serde_json::json!({"Ref": ["Erased", holder_adt, "Shared"]});
+    let tuple_ty = serde_json::json!({
+        "Adt": {
+            "builtin": "Tuple",
+            "generics": {
+                "regions": [],
+                "types": [field_ty.clone(), u32_ty.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let holder = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "Codes"], true),
+        "kind": {"Struct": [{
+            "name": "pattern_codes",
+            "ty": field_ty,
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}
+        }]}
+    });
+    let field_place = window_place(
+        serde_json::json!({"Projection": [
+            window_place(serde_json::json!({"Projection": [
+                window_place(serde_json::json!({"Local": 1}), &holder_ref),
+                "Deref"
+            ]}), &holder_adt),
+            {"Field": [null, 0]}
+        ]}),
+        &field_ty,
+    );
+    let zero = serde_json::json!({"Const": [
+        {"Integer": {"Unsigned": ["U32", "0"]}},
+        u32_ty
+    ]});
+    let dest = window_place(serde_json::json!({"Local": 0}), &tuple_ty);
+    let tmp = window_place(serde_json::json!({"Local": 2}), &field_ty);
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "f1_tuple_u32_from_local"], true),
+        "signature": {"is_unsafe": false, "inputs": [holder_ref], "output": tuple_ty},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 1, "locals": [
+                window_local(0, &tuple_ty),
+                window_local(1, &holder_ref),
+                window_local(2, &field_ty)
+            ]},
+            "body": [{
+                "statements": [
+                    {
+                        "span": window_span(),
+                        "kind": {"Assign": [
+                            tmp,
+                            {"Use": [{"Read": field_place}, "No"]}
+                        ]}
+                    },
+                    {
+                        "span": window_span(),
+                        "kind": {"Assign": [
+                            dest,
+                            {"Aggregate": ["Tuple", [
+                                {"Read": window_place(serde_json::json!({"Local": 2}), &field_ty)},
+                                zero
+                            ]]}
+                        ]}
+                    }
+                ],
+                "kind": "Regular",
+                "terminator": {"span": window_span(), "kind": "Return"}
+            }]
+        }}
+    });
+    let llbc = window_llbc(vec![holder], vec![caller]);
+    let graph = crate::test_support::lower_function(&llbc, "f1_tuple_u32_from_local")
+        .expect("lower Tuple<&[u32], u32> from a body-local field copy");
+    let ops = window_graph_ops(&graph);
+    assert!(
+        f1_field_has_part(&ops, "__pos_0", VecFieldPart::FatData)
+            && f1_field_has_part(&ops, "__pos_0", VecFieldPart::FatLen),
+        "Tuple<&[u32], u32> ctor from a body local is FatData/FatLen; graph={}",
+        graph.dump()
+    );
+    assert!(
+        f1_field_has_no_whole_value_op(&ops, "__pos_0"),
+        "Tuple<&[u32], u32> field is not one two-word FieldWrite; graph={}",
+        graph.dump()
+    );
+}
+
+/// Copy of a list-interned `Box<[String]>` field into a Tuple is one
+/// FatData word (`rlist.py` `FixedSizeListRepr`). `pair_value_operand`
+/// must not split a `FatLen` the ctor never wrote.
+#[test]
+fn f1_list_ref_field_copy_into_tuple_is_one_fat_data() {
+    use crate::model::VecFieldPart;
+
+    let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
+    let string_decl = interior_struct(
+        1,
+        &["alloc", "string", "String"],
+        &[
+            ("ptr", usize_ty.clone()),
+            ("len", usize_ty.clone()),
+            ("cap", usize_ty),
+        ],
+        24,
+        &[0, 8, 16],
+        false,
+    );
+    let item = serde_json::json!({
+        "Adt": {"id": 1, "builtin": null, "generics": window_empty_generics()}
+    });
+    let field_ty = serde_json::json!({
+        "Adt": {
+            "builtin": "Box",
+            "generics": {
+                "regions": [],
+                "types": [{"Slice": [item, null]}],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let holder_adt = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": window_empty_generics()}
+    });
+    let holder_ref = serde_json::json!({"Ref": ["Erased", holder_adt, "Shared"]});
+    let tuple_ty = serde_json::json!({
+        "Adt": {
+            "builtin": "Tuple",
+            "generics": {
+                "regions": [],
+                "types": [field_ty.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let holder = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "Names"], true),
+        "kind": {"Struct": [{
+            "name": "items",
+            "ty": field_ty.clone(),
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}
+        }]}
+    });
+    let field_place = window_place(
+        serde_json::json!({"Projection": [
+            window_place(serde_json::json!({"Projection": [
+                window_place(serde_json::json!({"Local": 1}), &holder_ref),
+                "Deref"
+            ]}), &holder_adt),
+            {"Field": [null, 0]}
+        ]}),
+        &field_ty,
+    );
+    let dest = window_place(serde_json::json!({"Local": 0}), &tuple_ty);
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "f1_list_ref_field_into_tuple"], true),
+        "signature": {"is_unsafe": false, "inputs": [holder_ref], "output": tuple_ty},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 1, "locals": [
+                window_local(0, &tuple_ty),
+                window_local(1, &holder_ref)
+            ]},
+            "body": [{
+                "statements": [{
+                    "span": window_span(),
+                    "kind": {"Assign": [
+                        dest,
+                        {"Aggregate": ["Tuple", [
+                            {"Read": field_place}
+                        ]]}
+                    ]}
+                }],
+                "kind": "Regular",
+                "terminator": {"span": window_span(), "kind": "Return"}
+            }]
+        }}
+    });
+    let llbc = window_llbc(vec![holder, string_decl], vec![caller]);
+    let graph = crate::test_support::lower_function(&llbc, "f1_list_ref_field_into_tuple")
+        .expect("lower Tuple<Box<[String]>> from a list-ref field");
+    let ops = window_graph_ops(&graph);
+    assert!(
+        f1_field_has_part(&ops, "items", VecFieldPart::FatData)
+            && !f1_field_has_part(&ops, "items", VecFieldPart::FatLen),
+        "list-ref field copy is FatData only; graph={}",
+        graph.dump()
+    );
+    assert!(
+        f1_field_has_part(&ops, "__pos_0", VecFieldPart::FatData)
+            && !f1_field_has_part(&ops, "__pos_0", VecFieldPart::FatLen),
+        "Tuple list-ref item is one FatData word; graph={}",
+        graph.dump()
+    );
+}
+
+/// `*field` reborrow of leftover `&[u32]` (`Rvalue::Ref` of `Deref` of
+/// the field, with `PtrMetadata`) is the field's pair
+/// (`rtuple.py` `TupleRepr.getitem_internal`).
+#[test]
+fn f1_tuple_u32_from_field_deref_reborrow_is_data_and_len() {
+    use crate::model::VecFieldPart;
+
+    let u32_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
+    let slice_ty = serde_json::json!({"Slice": [u32_ty.clone(), null]});
+    let field_ty = serde_json::json!({"Ref": ["Erased", slice_ty.clone(), "Shared"]});
+    let n = window_usize();
+    let holder_adt = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": window_empty_generics()}
+    });
+    let holder_ref = serde_json::json!({"Ref": ["Erased", holder_adt, "Shared"]});
+    let tuple_ty = serde_json::json!({
+        "Adt": {
+            "builtin": "Tuple",
+            "generics": {
+                "regions": [],
+                "types": [field_ty.clone(), u32_ty.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let holder = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "Codes"], true),
+        "kind": {"Struct": [{
+            "name": "pattern_codes",
+            "ty": field_ty,
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}
+        }]}
+    });
+    let field_place = window_place(
+        serde_json::json!({"Projection": [
+            window_place(serde_json::json!({"Projection": [
+                window_place(serde_json::json!({"Local": 1}), &holder_ref),
+                "Deref"
+            ]}), &holder_adt),
+            {"Field": [null, 0]}
+        ]}),
+        &field_ty,
+    );
+    let deref_field = window_place(
+        serde_json::json!({"Projection": [field_place.clone(), "Deref"]}),
+        &slice_ty,
+    );
+    let meta_place = window_place(
+        serde_json::json!({"Projection": [field_place, "PtrMetadata"]}),
+        &n,
+    );
+    let zero = serde_json::json!({"Const": [
+        {"Integer": {"Unsigned": ["U32", "0"]}},
+        u32_ty
+    ]});
+    let dest = window_place(serde_json::json!({"Local": 0}), &tuple_ty);
+    let tmp = window_place(serde_json::json!({"Local": 2}), &field_ty);
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "f1_tuple_u32_from_field_deref"], true),
+        "signature": {"is_unsafe": false, "inputs": [holder_ref], "output": tuple_ty},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 1, "locals": [
+                window_local(0, &tuple_ty),
+                window_local(1, &holder_ref),
+                window_local(2, &field_ty)
+            ]},
+            "body": [{
+                "statements": [
+                    {
+                        "span": window_span(),
+                        "kind": {"Assign": [
+                            tmp,
+                            {"Ref": {
+                                "place": deref_field,
+                                "kind": "Shared",
+                                "ptr_metadata": {"Read": meta_place}
+                            }}
+                        ]}
+                    },
+                    {
+                        "span": window_span(),
+                        "kind": {"Assign": [
+                            dest,
+                            {"Aggregate": ["Tuple", [
+                                {"Read": window_place(serde_json::json!({"Local": 2}), &field_ty)},
+                                zero
+                            ]]}
+                        ]}
+                    }
+                ],
+                "kind": "Regular",
+                "terminator": {"span": window_span(), "kind": "Return"}
+            }]
+        }}
+    });
+    let llbc = window_llbc(vec![holder], vec![caller]);
+    let graph = crate::test_support::lower_function(&llbc, "f1_tuple_u32_from_field_deref")
+        .expect("lower Tuple<&[u32], u32> from a Deref reborrow of a leftover F1 field");
+    let ops = window_graph_ops(&graph);
+    assert!(
+        f1_field_has_part(&ops, "__pos_0", VecFieldPart::FatData)
+            && f1_field_has_part(&ops, "__pos_0", VecFieldPart::FatLen),
+        "Tuple<&[u32], u32> from Deref reborrow of a leftover F1 field is FatData/FatLen; graph={}",
+        graph.dump()
+    );
+}
+
+/// `Box<[u32]>` field Deref then `PtrMetadata` is `FatLen` of the field
+/// (`rtuple.py` `TupleRepr.getitem_internal`). Address data is not
+/// `arraylen_gc` (`jtransform.py` `rewrite_op_getarraysize`).
+#[test]
+fn f1_box_u32_field_deref_len_is_fat_len() {
+    use crate::model::{OpKind, VecFieldPart};
+
+    let u32_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
+    let slice_ty = serde_json::json!({"Slice": [u32_ty.clone(), null]});
+    let box_ty = serde_json::json!({
+        "Adt": {
+            "id": 1,
+            "builtin": "Box",
+            "generics": {
+                "regions": [],
+                "types": [slice_ty.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let holder_adt = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": window_empty_generics()}
+    });
+    let holder_ref = serde_json::json!({"Ref": ["Erased", holder_adt, "Shared"]});
+    let n = window_usize();
+    let holder = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "CodeUnits"], true),
+        "kind": {"Struct": [{
+            "name": "units",
+            "ty": box_ty,
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}
+        }]}
+    });
+    let units_place = window_place(
+        serde_json::json!({"Projection": [
+            window_place(serde_json::json!({"Projection": [
+                window_place(serde_json::json!({"Local": 1}), &holder_ref),
+                "Deref"
+            ]}), &holder_adt),
+            {"Field": [null, 0]}
+        ]}),
+        &box_ty,
+    );
+    let deref_box = window_place(
+        serde_json::json!({"Projection": [
+            window_place(serde_json::json!({"Local": 2}), &box_ty),
+            "Deref"
+        ]}),
+        &slice_ty,
+    );
+    let meta_place = window_place(
+        serde_json::json!({"Projection": [deref_box, "PtrMetadata"]}),
+        &n,
+    );
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "f1_box_u32_field_len"], true),
+        "signature": {"is_unsafe": false, "inputs": [holder_ref], "output": n},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 1, "locals": [
+                window_local(0, &n),
+                window_local(1, &holder_ref),
+                window_local(2, &box_ty)
+            ]},
+            "body": [{
+                "statements": [
+                    {
+                        "span": window_span(),
+                        "kind": {"Assign": [
+                            window_place(serde_json::json!({"Local": 2}), &box_ty),
+                            {"Use": [{"Read": units_place}, "No"]}
+                        ]}
+                    },
+                    {
+                        "span": window_span(),
+                        "kind": {"Assign": [
+                            window_place(serde_json::json!({"Local": 0}), &n),
+                            {"Use": [{"Read": meta_place}, "No"]}
+                        ]}
+                    }
+                ],
+                "kind": "Regular",
+                "terminator": {"span": window_span(), "kind": "Return"}
+            }]
+        }}
+    });
+    let llbc = window_llbc(vec![holder], vec![caller]);
+    let graph = crate::test_support::lower_function(&llbc, "f1_box_u32_field_len")
+        .expect("lower PtrMetadata of Deref(Box<[u32]>) field");
+    let ops = window_graph_ops(&graph);
+    let fat_len = ops.iter().any(|op| match &op.kind {
+        OpKind::FieldRead { field, .. } => {
+            field.name == "units" && field.vec_part == Some(VecFieldPart::FatLen)
+        }
+        _ => false,
+    });
+    assert!(
+        fat_len,
+        "Deref(Box<[u32]>) PtrMetadata is FatLen of units; graph={}",
+        graph.dump()
+    );
+    let arraylen = ops
+        .iter()
+        .any(|op| matches!(&op.kind, OpKind::ArrayLen { .. }));
+    assert!(
+        !arraylen,
+        "leftover F1 Box<[u32]> len is not ArrayLen; graph={}",
+        graph.dump()
+    );
+}
+
+/// `CodeUnits::deref` of `UnsafeCell<Box<[CodePair]>>` binds `{data, len}`;
+/// `PtrMetadata` is `FatLen` of `units` (`rtuple.py`
+/// `TupleRepr.getitem_internal`). Address data is not `arraylen_gc`.
+#[test]
+fn f1_unsafecell_c_repr_two_byte_slice_deref_len_is_fat_len() {
+    use crate::model::{OpKind, VecFieldPart};
+
+    let u8_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U8"}}});
+    let pair = interior_c_struct(
+        0,
+        &["fixture", "CodePair"],
+        &[("op", u8_ty.clone()), ("arg", u8_ty.clone())],
+        2,
+        &[0, 1],
+        false,
+    );
+    let typevar = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
+    let unsafecell = type_decl_struct(
+        1,
+        &["core", "cell", "UnsafeCell"],
+        vec![serde_json::json!({
+            "name": "value",
+            "ty": typevar,
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}
+        })],
+    );
+    let box_slice = serde_json::json!({
+        "Adt": {
+            "id": 0,
+            "builtin": "Box",
+            "generics": {
+                "regions": [],
+                "types": [{"Slice": [adt_node(0), null]}],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let cell_ty = serde_json::json!({
+        "Adt": {
+            "id": 1,
+            "generics": {
+                "regions": [],
+                "types": [box_slice],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let holder = type_decl_struct(
+        2,
+        &["fixture", "CellPairUnits"],
+        vec![serde_json::json!({
+            "name": "units",
+            "ty": cell_ty,
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}
+        })],
+    );
+    let holder_adt = adt_node(2);
+    let holder_ref = serde_json::json!({"Ref": ["Erased", holder_adt.clone(), "Shared"]});
+    let slice_ty = serde_json::json!({"Slice": [adt_node(0), null]});
+    let shared = serde_json::json!({"Ref": ["Erased", slice_ty, "Shared"]});
+    let n = window_usize();
+    let deref_fd = serde_json::json!({
+        "def_id": 1,
+        "item_meta": {
+            "name": [
+                {"Ident": ["fixture", 0]},
+                {"Ident": ["CellPairUnits", 0]},
+                {"Impl": {
+                    "Ty": {"skip_binder": {"Value": [0, holder_adt.clone()]}},
+                    "Trait": 0
+                }},
+                {"Ident": ["deref", 0]}
+            ],
+            "span": window_span(),
+            "source_text": null,
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
+            "is_local": false
+        },
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [holder_ref.clone()],
+            "output": shared.clone()
+        },
+        "body": "Opaque"
+    });
+    let (unwind, _) = window_unwind_and_return_blocks();
+    let meta_place = window_place(
+        serde_json::json!({"Projection": [
+            window_place(serde_json::json!({"Local": 2}), &shared),
+            "PtrMetadata"
+        ]}),
+        &n,
+    );
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "f1_unsafecell_deref_len"], true),
+        "signature": {"is_unsafe": false, "inputs": [holder_ref.clone()], "output": n},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 1, "locals": [
+                window_local(0, &n),
+                window_local(1, &holder_ref),
+                window_local(2, &shared)
+            ]},
+            "body": [
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 1},
+                            "generics": window_empty_generics()
+                        }},
+                        "args": [{"Read": window_place(serde_json::json!({"Local": 1}), &holder_ref)}]
+                    }, "dest": window_place(serde_json::json!({"Local": 2}), &shared), "target": 2, "on_unwind": 1}}}
+                },
+                unwind,
+                {
+                    "statements": [{
+                        "span": window_span(),
+                        "kind": {"Assign": [
+                            window_place(serde_json::json!({"Local": 0}), &n),
+                            {"Use": [{"Read": meta_place}, "No"]}
+                        ]}
+                    }],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": "Return"}
+                }
+            ]
+        }}
+    });
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [pair, unsafecell, holder],
+            "fun_decls": [caller, deref_fd],
+            "global_decls": [],
+            "trait_decls": [{
+                "def_id": 0,
+                "item_meta": window_meta(&["core", "ops", "deref", "Deref"], false),
+                "methods": [{"skip_binder": {"name": "deref"}}]
+            }],
+            "trait_impls": [{
+                "impl_trait": {"id": 0, "generics": {"types": [holder_adt]}},
+                "generics": window_empty_generics(),
+                "methods": [{
+                    "kind": {"TraitMethod": [0, 0]},
+                    "skip_binder": {"id": 1}
+                }]
+            }]
+        }
+    });
+    let llbc = majit_charon_reader::Llbc::from_slice(file.to_string().as_bytes())
+        .expect("unsafecell leftover F1 deref fixture parses");
+    let graph = crate::test_support::lower_function(&llbc, "f1_unsafecell_deref_len")
+        .expect("lower PtrMetadata of UnsafeCell Deref(&[CodePair])");
+    let ops = window_graph_ops(&graph);
+    let fat_len = ops.iter().any(|op| match &op.kind {
+        OpKind::FieldRead { field, .. } => {
+            field.name == "units" && field.vec_part == Some(VecFieldPart::FatLen)
+        }
+        _ => false,
+    });
+    assert!(
+        fat_len,
+        "UnsafeCell Deref(&[CodePair]) PtrMetadata is FatLen of units; graph={}",
+        graph.dump()
+    );
+    let arraylen = ops
+        .iter()
+        .any(|op| matches!(&op.kind, OpKind::ArrayLen { .. }));
+    assert!(
+        !arraylen,
+        "leftover F1 UnsafeCell Deref len is not ArrayLen; graph={}",
+        graph.dump()
+    );
+}
+
+/// `DualGateOutcome` of `subject`, with every function of `program` in the
+/// call registry.
+fn two_phase_outcome_in(
+    program: &crate::front::semantic::SemanticProgram,
+    subject: &str,
+) -> crate::translator::rtyper::cutover::DualGateOutcome {
+    use std::rc::Rc;
+
+    use crate::translator::rtyper::call_registry::CallRegistry;
+    use crate::translator::rtyper::cutover::{
+        dual_gate_outcome_from_cache, populate_call_registry_from_call_graphs,
+        run_two_phase_prepass,
+    };
+
+    let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
+    ann.bookkeeper
+        .set_struct_fields(Rc::new(program.struct_fields.clone()));
+    let registry = Rc::new(CallRegistry::new(ann.bookkeeper.clone()));
+    // A raw STRUCT is `SomePtr` only once its layout is known
+    // (`raw_struct_ptr_from_layout`).
+    let provider = crate::layout::HeuristicLayoutProvider::from_struct_fields(
+        &crate::layout::provider_pair_fields(&program.struct_fields),
+        &program.known_struct_names,
+        &Default::default(),
+        &program.raw_alloc_flavor_structs,
+    );
+    let mut layouts = crate::call::CallControl::new();
+    for entry in crate::layout::program_struct_layouts(
+        &program.struct_fields,
+        &program.exact_layouts,
+        &provider,
+    ) {
+        use crate::translator::rtyper::lltypesystem::lltype::GcKind;
+        let mut layout = entry.layout;
+        let declared_gc = crate::front::mir::struct_id_is_declared_gc(
+            &program.struct_fields.gc_struct_ids,
+            entry.sid,
+            &entry.spelling,
+        );
+        layout.gckind = if declared_gc || layout.holds_gc_pointer() {
+            GcKind::Gc
+        } else {
+            GcKind::Raw
+        };
+        layouts.set_struct_layout(entry.sid, layout);
+    }
+    registry.set_struct_layouts(layouts.struct_layouts_handle());
+    let mut graphs = crate::codewriter::call::GraphStore::default();
+    let mut path = None;
+    for function in &program.functions {
+        let mut segments = function.call_segments.clone();
+        if segments.is_empty() {
+            segments = function.harvest_segments.clone();
+        }
+        let key = crate::parse::CallPath::from_segments(segments);
+        graphs.insert(key.clone(), function.graph().clone());
+        if !function.harvest_segments.is_empty() {
+            let harvest = crate::parse::CallPath::from_segments(function.harvest_segments.clone());
+            if harvest != key {
+                graphs.insert(harvest, function.graph().clone());
+            }
+        }
+        if function.name == subject {
+            path = Some((key, function));
+        }
+    }
+    let (path, function) = path.unwrap_or_else(|| panic!("no function named {subject}"));
+    populate_call_registry_from_call_graphs(&graphs, &[], &[], &[], &[], &registry)
+        .expect("populate the call registry");
+    run_two_phase_prepass(
+        &registry,
+        &std::collections::HashSet::from([path.clone()]),
+        &graphs,
+        &[],
+    );
+    dual_gate_outcome_from_cache(function.graph(), &registry, &graphs, &path)
+        .expect("publish reads the cache")
+}
+
+/// `fn exec(h: &Units, pos: usize) -> usize { owning(&*h.units, pos) }` with
+/// `units: Box<[CodePair]>` and `owning(&[CodePair], usize)`: the field's
+/// data word is the callee's `Address` formal in both paths
+/// (`callparse.py` `getrinputs`; `rmodel.py` `getrepr`).
+#[test]
+fn f1_field_passed_to_slice_formal_has_one_type_in_both_paths() {
+    let u8_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U8"}}});
+    let pair = interior_c_struct(
+        0,
+        &["fixture", "CodePair"],
+        &[("op", u8_ty.clone()), ("arg", u8_ty)],
+        2,
+        &[0, 1],
+        false,
+    );
+    let slice_ty = serde_json::json!({"Slice": [adt_node(0), null]});
+    let shared = serde_json::json!({"Ref": ["Erased", slice_ty.clone(), "Shared"]});
+    let box_ty = serde_json::json!({
+        "Adt": {
+            "id": 0,
+            "builtin": "Box",
+            "generics": {
+                "regions": [],
+                "types": [slice_ty.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let holder = type_decl_struct(
+        1,
+        &["fixture", "PairUnits"],
+        vec![serde_json::json!({
+            "name": "units",
+            "ty": box_ty,
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}
+        })],
+    );
+    let holder_ref = serde_json::json!({"Ref": ["Erased", adt_node(1), "Shared"]});
+    let n = window_usize();
+    let local =
+        |index: u64, ty: &serde_json::Value| window_place(serde_json::json!({"Local": index}), ty);
+    let units_place = window_place(
+        serde_json::json!({"Projection": [
+            window_place(
+                serde_json::json!({"Projection": [local(1, &holder_ref), "Deref"]}),
+                &adt_node(1),
+            ),
+            {"Field": [null, 0]}
+        ]}),
+        &box_ty,
+    );
+    let deref_units = window_place(
+        serde_json::json!({"Projection": [units_place, "Deref"]}),
+        &slice_ty,
+    );
+    let units_len = window_place(
+        serde_json::json!({"Projection": [deref_units.clone(), "PtrMetadata"]}),
+        &n,
+    );
+    let (unwind, ret) = window_unwind_and_return_blocks();
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "exec_pair_units"], true),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [holder_ref.clone(), n.clone()],
+            "output": n.clone()
+        },
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 2, "locals": [
+                window_local(0, &n),
+                window_local(1, &holder_ref),
+                window_local(2, &n),
+                window_local(3, &shared)
+            ]},
+            "body": [
+                {
+                    "statements": [{
+                        "span": window_span(),
+                        "kind": {"Assign": [
+                            local(3, &shared),
+                            {"Ref": {
+                                "place": deref_units,
+                                "kind": "Shared",
+                                "ptr_metadata": {"Read": units_len}
+                            }}
+                        ]}
+                    }],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 1},
+                            "generics": window_empty_generics()
+                        }},
+                        "args": [
+                            {"Read": local(3, &shared)},
+                            {"Read": local(2, &n)}
+                        ]
+                    }, "dest": local(0, &n), "target": 2, "on_unwind": 1}}}
+                },
+                unwind,
+                ret
+            ]
+        }}
+    });
+    let callee = serde_json::json!({
+        "def_id": 1,
+        "item_meta": window_meta(&["fixture", "owning_pair_unit"], true),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [shared.clone(), n.clone()],
+            "output": n.clone()
+        },
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 2, "locals": [
+                window_local(0, &n),
+                window_local(1, &shared),
+                window_local(2, &n)
+            ]},
+            "body": [{
+                "statements": [{
+                    "span": window_span(),
+                    "kind": {"Assign": [
+                        local(0, &n),
+                        {"Use": [{"Read": local(2, &n)}, "No"]}
+                    ]}
+                }],
+                "kind": "Regular",
+                "terminator": {"span": window_span(), "kind": "Return"}
+            }]
+        }}
+    });
+    let llbc = window_llbc(vec![pair, holder], vec![caller, callee]);
+    let program = crate::test_support::build_semantic_program_from_llbc(&llbc)
+        .expect("lower exec_pair_units");
+    let outcome = two_phase_outcome_in(&program, "exec_pair_units");
+    assert!(
+        matches!(
+            outcome,
+            crate::translator::rtyper::cutover::DualGateOutcome::Match { .. }
+        ),
+        "the field's data word has one type, got {outcome:?}"
+    );
+}
+
+/// An item that contains a GC pointer cannot lie in raw memory, so its
+/// slice is a list (`rlist.py` `FixedSizeListRepr`). An item that only
+/// points to other storage stays an address pair.
+#[test]
+fn slice_of_items_containing_a_gc_pointer_is_a_list() {
+    let object = interior_raw_mut(adt_node(0));
+    let word = i64_ty();
+    let variant = |name: &str, ty: serde_json::Value, tag: &str| {
+        serde_json::json!({
+            "name": name,
+            "fields": [{"name": null, "ty": ty, "attr_info": {
+                "attributes": [], "inline": null, "rename": null, "public": true
+            }}],
+            "discriminant": {"Scalar": {"Unsigned": ["Usize", tag]}}
+        })
+    };
+    let arg_enum = |def_id: u64, name: &str, payload: serde_json::Value| {
+        serde_json::json!({
+            "def_id": def_id,
+            "item_meta": window_meta(&["fixture", name], true),
+            "kind": {"Enum": [variant("Obj", payload, "0"), variant("Int", word.clone(), "1")]}
+        })
+    };
+    let llbc = window_llbc(
+        vec![
+            type_decl_struct(0, &["pyre_object", "pyobject", "PyObject"], vec![]),
+            arg_enum(1, "ObjArg", object.clone()),
+            interior_struct(
+                2,
+                &["fixture", "BorrowedArg"],
+                &[("tag", i64_ty()), ("arg", interior_shared(adt_node(1)))],
+                16,
+                &[0, 8],
+                false,
+            ),
+            interior_struct(
+                3,
+                &["fixture", "Nested"],
+                &[("tag", i64_ty()), ("arg", adt_node(1))],
+                24,
+                &[0, 8],
+                false,
+            ),
+        ],
+        vec![],
+    );
+    for (item, is_list) in [(1, true), (3, true), (2, false)] {
+        for ty in [
+            interior_shared(serde_json::json!({"Slice": [adt_node(item), null]})),
+            serde_json::json!({"Slice": [adt_node(item), null]}),
+        ] {
+            assert_eq!(
+                super::views::tyref_is_leftover_f1_slice_value(
+                    &TyRef::Other(ty.clone().into()),
+                    &llbc
+                ),
+                !is_list,
+                "type {item} as {ty}"
+            );
+        }
+    }
+}
+
+/// `xs[i]` of a `{data: Address, len}` slice: a struct item is
+/// `getarraysubstruct` (`rptr.py` `PtrRepr.rtype_getitem`), read by field
+/// or passed on by value; a `u32` item is a four-byte `raw_load`.
+#[test]
+fn address_pair_slice_item_has_one_type_in_both_paths() {
+    use crate::model::OpKind;
+    use crate::translator::rtyper::cutover::DualGateOutcome;
+
+    let u8_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U8"}}});
+    let u32_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
+    let pair_decl = interior_c_struct(
+        0,
+        &["fixture", "CodePair"],
+        &[("op", u8_ty.clone()), ("arg", u8_ty.clone())],
+        2,
+        &[0, 1],
+        false,
+    );
+    let pair = adt_node(0);
+    let n = window_usize();
+    let slice_of = |item: &serde_json::Value| serde_json::json!({"Slice": [item, null]});
+    let shared_of =
+        |item: &serde_json::Value| serde_json::json!({"Ref": ["Erased", slice_of(item), "Shared"]});
+    let local =
+        |index: u64, ty: &serde_json::Value| window_place(serde_json::json!({"Local": index}), ty);
+    let item_place = |item: &serde_json::Value| {
+        let slice = window_place(
+            serde_json::json!({"Projection": [local(1, &shared_of(item)), "Deref"]}),
+            &slice_of(item),
+        );
+        window_place(
+            serde_json::json!({"Projection": [slice, {"Index": {
+                "offset": {"Read": local(2, &n)},
+                "from_end": false
+            }}]}),
+            item,
+        )
+    };
+    let arg_of = |place: serde_json::Value| {
+        window_place(
+            serde_json::json!({"Projection": [place, {"Field": [null, 1]}]}),
+            &u8_ty,
+        )
+    };
+    let assign = |dest: serde_json::Value, src: serde_json::Value| {
+        serde_json::json!({
+            "span": window_span(),
+            "kind": {"Assign": [dest, {"Use": [{"Read": src}, "No"]}]}
+        })
+    };
+    let function = |def_id: u64,
+                    name: &str,
+                    inputs: Vec<serde_json::Value>,
+                    output: &serde_json::Value,
+                    temps: Vec<serde_json::Value>,
+                    blocks: serde_json::Value| {
+        let locals: Vec<_> = std::iter::once(output)
+            .chain(&inputs)
+            .chain(&temps)
+            .enumerate()
+            .map(|(index, ty)| window_local(index as u64, ty))
+            .collect();
+        serde_json::json!({
+            "def_id": def_id,
+            "item_meta": window_meta(&["fixture", name], true),
+            "signature": {"is_unsafe": false, "inputs": inputs, "output": output},
+            "body": {"Unstructured": {
+                "span": window_span(),
+                "locals": {"arg_count": inputs.len(), "locals": locals},
+                "body": blocks
+            }}
+        })
+    };
+    let returning = |statement: serde_json::Value| {
+        serde_json::json!([{
+            "statements": [statement],
+            "kind": "Regular",
+            "terminator": {"span": window_span(), "kind": "Return"}
+        }])
+    };
+    let (unwind, ret) = window_unwind_and_return_blocks();
+    let funs = vec![
+        function(
+            0,
+            "pair_field_at",
+            vec![shared_of(&pair), n.clone()],
+            &u8_ty,
+            vec![],
+            returning(assign(local(0, &u8_ty), arg_of(item_place(&pair)))),
+        ),
+        function(
+            1,
+            "pass_pair_at",
+            vec![shared_of(&pair), n.clone()],
+            &u8_ty,
+            vec![pair.clone()],
+            serde_json::json!([
+                {
+                    "statements": [assign(local(3, &pair), item_place(&pair))],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 2},
+                            "generics": window_empty_generics()
+                        }},
+                        "args": [{"Read": local(3, &pair)}]
+                    }, "dest": local(0, &u8_ty), "target": 2, "on_unwind": 1}}}
+                },
+                unwind,
+                ret
+            ]),
+        ),
+        function(
+            2,
+            "pair_arg",
+            vec![pair.clone()],
+            &u8_ty,
+            vec![],
+            returning(assign(local(0, &u8_ty), arg_of(local(1, &pair)))),
+        ),
+        function(
+            3,
+            "word_at",
+            vec![shared_of(&u32_ty), n.clone()],
+            &u32_ty,
+            vec![],
+            returning(assign(local(0, &u32_ty), item_place(&u32_ty))),
+        ),
+    ];
+    let llbc = window_llbc(vec![pair_decl], funs);
+    let program =
+        crate::test_support::build_semantic_program_from_llbc(&llbc).expect("lower the item reads");
+    let failures: Vec<_> = ["pair_field_at", "pass_pair_at", "word_at"]
+        .into_iter()
+        .map(|name| (name, two_phase_outcome_in(&program, name)))
+        .filter(|(_, outcome)| !matches!(outcome, DualGateOutcome::Match { .. }))
+        .collect();
+    assert!(
+        failures.is_empty(),
+        "an item read has one type, got {failures:?}"
+    );
+    let word_at = program
+        .functions
+        .iter()
+        .find(|function| function.name == "word_at")
+        .expect("word_at lowers");
+    assert!(
+        window_graph_ops(word_at.graph())
+            .iter()
+            .any(|op| matches!(op.kind, OpKind::RawLoad { itemsize: 4, .. })),
+        "a u32 item is read at its own width"
+    );
+}
+
+/// The variable the links forward into `var`, following the first incoming
+/// link of each block.
+fn through_links(graph: &FunctionGraph, var: &Variable) -> Variable {
+    let mut var = var.clone();
+    while let Some((block, index)) = graph.blocks.iter().find_map(|block| {
+        let index = block.inputargs.iter().position(|arg| *arg == var)?;
+        Some((block, index))
+    }) {
+        let link = graph
+            .blocks
+            .iter()
+            .flat_map(|source| &source.exits)
+            .find(|link| link.target == block.id)
+            .unwrap_or_else(|| panic!("{var:?} enters {:?} without a link", block.id));
+        let crate::model::LinkArg::Value(source) = &link.args[index] else {
+            panic!("{var:?} is a link constant: {:?}", link.args[index]);
+        };
+        var = source.clone();
+    }
+    var
+}
+
+/// `w_list_getslice` copies `i64`, `f64`, byte string, text string and
+/// object items through `copy_unwrapped_range<T>(&[T], ..)`. Each call
+/// passes the word its own instance declares (`callparse.py`
+/// `getrinputs`): an address is annotated as an integer, a GcArray as the
+/// list of its items.
+#[test]
+fn w_list_getslice_passes_each_instance_its_declared_slice() {
+    use crate::front::mir::value_type_bank;
+    use crate::model::{CallTarget, LinkArg, OpKind};
+
+    let Some(object) =
+        crate::test_support::load_ullbc_if_present(crate::runtime_names::artifacts::OBJECT_ULLBC)
+    else {
+        return;
+    };
+    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
+        &[object],
+        crate::HostStaticAddrs::default(),
+        &["listobject"],
+        &["w_list_getslice"],
+    )
+    .expect("lower w_list_getslice");
+    let bookkeeper = std::rc::Rc::new(crate::annotator::bookkeeper::Bookkeeper::new());
+    bookkeeper.set_struct_fields(std::rc::Rc::new(program.struct_fields.clone()));
+    let graph = program
+        .functions
+        .iter()
+        .find(|function| function.name == "w_list_getslice")
+        .expect("w_list_getslice lowers")
+        .graph();
+    let ops = window_graph_ops(graph);
+    let mut lowered = 0;
+    let mut address = 0;
+    for op in &ops {
+        let OpKind::Call {
+            target: CallTarget::FunctionPath { segments, .. },
+            args,
+            ..
+        } = &op.kind
+        else {
+            continue;
+        };
+        let Some(leaf) = segments
+            .last()
+            .filter(|leaf| leaf.starts_with("copy_unwrapped_range"))
+        else {
+            continue;
+        };
+        let Some(LinkArg::Value(src)) = args.first() else {
+            panic!("{leaf} takes the slice first; graph={}", graph.dump());
+        };
+        let passed = map_or_producer_ty(graph, &through_links(graph, src));
+        // An instance the front rejects has no graph to compare with.
+        let Some(callee) = program
+            .functions
+            .iter()
+            .find(|function| function.name == *leaf)
+        else {
+            continue;
+        };
+        lowered += 1;
+        let cells = crate::translator::rtyper::flowspace_adapter::derive_subject_inputcells(
+            callee.graph(),
+            Some(&bookkeeper),
+        )
+        .unwrap_or_else(|error| panic!("{leaf} formals: {error:?}"));
+        let is_address = value_type_bank(&passed) == value_type_bank(&ValueType::Unsigned);
+        address += usize::from(is_address);
+        assert!(
+            match &cells[0] {
+                crate::annotator::model::SomeValue::Integer(_) => is_address,
+                crate::annotator::model::SomeValue::List(_) => !is_address,
+                _ => false,
+            },
+            "{leaf} declares {:?} and receives {passed:?}",
+            cells[0]
+        );
+    }
+    assert!(
+        address > 0 && lowered > address,
+        "an address instance and a list instance lower, got {address} of {lowered}; graph={}",
+        graph.dump()
+    );
+}
+
+/// `Rvalue::Len` of leftover `&[u32]` is the pair length word.
+#[test]
+fn f1_u32_rvalue_len_uses_length_word() {
+    use crate::model::OpKind;
+
+    let u32_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
+    let slice_ty = serde_json::json!({"Slice": [u32_ty, null]});
+    let field_ty = serde_json::json!({"Ref": ["Erased", slice_ty.clone(), "Shared"]});
+    let n = window_usize();
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "f1_u32_rvalue_len"], true),
+        "signature": {"is_unsafe": false, "inputs": [field_ty.clone()], "output": n},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 1, "locals": [
+                window_local(0, &n),
+                window_local(1, &field_ty)
+            ]},
+            "body": [{
+                "statements": [{
+                    "span": window_span(),
+                    "kind": {"Assign": [
+                        window_place(serde_json::json!({"Local": 0}), &n),
+                        {"Len": window_place(serde_json::json!({"Local": 1}), &field_ty)}
+                    ]}
+                }],
+                "kind": "Regular",
+                "terminator": {"span": window_span(), "kind": "Return"}
+            }]
+        }}
+    });
+    let llbc = window_llbc(vec![], vec![caller]);
+    let graph = crate::test_support::lower_function(&llbc, "f1_u32_rvalue_len")
+        .expect("lower Rvalue::Len of leftover &[u32]");
+    let ops = window_graph_ops(&graph);
+    let arraylen = ops
+        .iter()
+        .any(|op| matches!(&op.kind, OpKind::ArrayLen { .. }));
+    assert!(
+        !arraylen,
+        "Rvalue::Len of leftover &[u32] is not ArrayLen; graph={}",
+        graph.dump()
+    );
+}
+
+/// Option payload unwrap of leftover `&[u32]` carries both words
+/// (`rtuple.py` `TupleRepr.getitem_internal`).
+#[test]
+fn f1_tuple_u32_from_option_payload_is_data_and_len() {
+    use crate::model::VecFieldPart;
+
+    let u32_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
+    let slice_ty = serde_json::json!({"Slice": [u32_ty.clone(), null]});
+    let field_ty = serde_json::json!({"Ref": ["Erased", slice_ty, "Shared"]});
+    let option_generics = serde_json::json!({
+        "regions": [],
+        "types": [field_ty.clone()],
+        "const_generics": [],
+        "trait_refs": []
+    });
+    let option_adt = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": option_generics}
+    });
+    let tuple_ty = serde_json::json!({
+        "Adt": {
+            "builtin": "Tuple",
+            "generics": {
+                "regions": [],
+                "types": [field_ty.clone(), u32_ty.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let option_decl = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["core", "option", "Option"], false),
+        "kind": {"Enum": [
+            {
+                "name": "None",
+                "fields": [],
+                "discriminant": {"Scalar": {"Unsigned": ["Usize", "0"]}}
+            },
+            {
+                "name": "Some",
+                "fields": [{
+                    "name": null,
+                    "ty": field_ty,
+                    "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}
+                }],
+                "discriminant": {"Scalar": {"Unsigned": ["Usize", "1"]}}
+            }
+        ]}
+    });
+    let field_place = window_place(
+        serde_json::json!({"Projection": [
+            window_place(serde_json::json!({"Local": 1}), &option_adt),
+            {"Field": [null, 0]}
+        ]}),
+        &field_ty,
+    );
+    let zero = serde_json::json!({"Const": [
+        {"Integer": {"Unsigned": ["U32", "0"]}},
+        u32_ty
+    ]});
+    let dest = window_place(serde_json::json!({"Local": 0}), &tuple_ty);
+    let tmp = window_place(serde_json::json!({"Local": 2}), &field_ty);
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "f1_tuple_u32_from_option"], true),
+        "signature": {"is_unsafe": false, "inputs": [option_adt], "output": tuple_ty},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 1, "locals": [
+                window_local(0, &tuple_ty),
+                window_local(1, &option_adt),
+                window_local(2, &field_ty)
+            ]},
+            "body": [{
+                "statements": [
+                    {
+                        "span": window_span(),
+                        "kind": {"Assign": [
+                            tmp,
+                            {"Use": [{"Read": field_place}, "No"]}
+                        ]}
+                    },
+                    {
+                        "span": window_span(),
+                        "kind": {"Assign": [
+                            dest,
+                            {"Aggregate": ["Tuple", [
+                                {"Read": window_place(serde_json::json!({"Local": 2}), &field_ty)},
+                                zero
+                            ]]}
+                        ]}
+                    }
+                ],
+                "kind": "Regular",
+                "terminator": {"span": window_span(), "kind": "Return"}
+            }]
+        }}
+    });
+    let llbc = window_llbc(vec![option_decl], vec![caller]);
+    let graph = crate::test_support::lower_function(&llbc, "f1_tuple_u32_from_option")
+        .expect("lower Tuple<&[u32], u32> from an Option leftover F1 payload");
+    let ops = window_graph_ops(&graph);
+    assert!(
+        f1_field_has_part(&ops, "__pos_0", VecFieldPart::FatData)
+            && f1_field_has_part(&ops, "__pos_0", VecFieldPart::FatLen),
+        "Tuple<&[u32], u32> from Option payload is FatData/FatLen; graph={}",
+        graph.dump()
+    );
+}
+
+/// ControlFlow Continue payload unwrap of leftover `&[u32]` carries
+/// both words (`rtuple.py` `TupleRepr.getitem_internal`).
+#[test]
+fn f1_tuple_u32_from_control_flow_payload_is_data_and_len() {
+    use crate::model::VecFieldPart;
+
+    let u32_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
+    let slice_ty = serde_json::json!({"Slice": [u32_ty.clone(), null]});
+    let field_ty = serde_json::json!({"Ref": ["Erased", slice_ty, "Shared"]});
+    let cf_generics = serde_json::json!({
+        "regions": [],
+        "types": [u32_ty.clone(), field_ty.clone()],
+        "const_generics": [],
+        "trait_refs": []
+    });
+    let cf_adt = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": cf_generics}
+    });
+    let tuple_ty = serde_json::json!({
+        "Adt": {
+            "builtin": "Tuple",
+            "generics": {
+                "regions": [],
+                "types": [field_ty.clone(), u32_ty.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let cf_decl = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["core", "ops", "control_flow", "ControlFlow"], false),
+        "kind": {"Enum": [
+            {
+                "name": "Continue",
+                "fields": [{
+                    "name": null,
+                    "ty": field_ty,
+                    "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}
+                }],
+                "discriminant": {"Scalar": {"Unsigned": ["Usize", "0"]}}
+            },
+            {
+                "name": "Break",
+                "fields": [{
+                    "name": null,
+                    "ty": u32_ty,
+                    "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}
+                }],
+                "discriminant": {"Scalar": {"Unsigned": ["Usize", "1"]}}
+            }
+        ]}
+    });
+    let field_place = window_place(
+        serde_json::json!({"Projection": [
+            window_place(serde_json::json!({"Local": 1}), &cf_adt),
+            {"Field": [null, 0]}
+        ]}),
+        &field_ty,
+    );
+    let zero = serde_json::json!({"Const": [
+        {"Integer": {"Unsigned": ["U32", "0"]}},
+        u32_ty
+    ]});
+    let dest = window_place(serde_json::json!({"Local": 0}), &tuple_ty);
+    let tmp = window_place(serde_json::json!({"Local": 2}), &field_ty);
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "f1_tuple_u32_from_control_flow"], true),
+        "signature": {"is_unsafe": false, "inputs": [cf_adt], "output": tuple_ty},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 1, "locals": [
+                window_local(0, &tuple_ty),
+                window_local(1, &cf_adt),
+                window_local(2, &field_ty)
+            ]},
+            "body": [{
+                "statements": [
+                    {
+                        "span": window_span(),
+                        "kind": {"Assign": [
+                            tmp,
+                            {"Use": [{"Read": field_place}, "No"]}
+                        ]}
+                    },
+                    {
+                        "span": window_span(),
+                        "kind": {"Assign": [
+                            dest,
+                            {"Aggregate": ["Tuple", [
+                                {"Read": window_place(serde_json::json!({"Local": 2}), &field_ty)},
+                                zero
+                            ]]}
+                        ]}
+                    }
+                ],
+                "kind": "Regular",
+                "terminator": {"span": window_span(), "kind": "Return"}
+            }]
+        }}
+    });
+    let llbc = window_llbc(vec![cf_decl], vec![caller]);
+    let graph = crate::test_support::lower_function(&llbc, "f1_tuple_u32_from_control_flow")
+        .expect("lower Tuple<&[u32], u32> from a ControlFlow leftover F1 payload");
+    let ops = window_graph_ops(&graph);
+    assert!(
+        f1_field_has_part(&ops, "__pos_0", VecFieldPart::FatData)
+            && f1_field_has_part(&ops, "__pos_0", VecFieldPart::FatLen),
+        "Tuple<&[u32], u32> from ControlFlow payload is FatData/FatLen; graph={}",
+        graph.dump()
+    );
+}
+
+/// `slice::index` of a leftover `&[u32]` field threads `{data, len}` into
+/// a Tuple (`rtuple.py` `TupleRepr.newtuple`). The receiver is the field
+/// itself, not a residual helper dest.
+#[test]
+fn f1_index_of_u32_field_is_data_and_len() {
+    use crate::model::VecFieldPart;
+
+    let u32_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
+    let slice_ty = serde_json::json!({"Slice": [u32_ty.clone(), null]});
+    let field_ty = serde_json::json!({"Ref": ["Erased", slice_ty, "Shared"]});
+    let n = window_usize();
+    let holder_adt = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": window_empty_generics()}
+    });
+    let holder_ref = serde_json::json!({"Ref": ["Erased", holder_adt, "Shared"]});
+    let range_generics = serde_json::json!({
+        "regions": [],
+        "types": [n.clone()],
+        "const_generics": [],
+        "trait_refs": []
+    });
+    let range_adt = serde_json::json!({
+        "Adt": {"id": 1, "builtin": null, "generics": range_generics.clone()}
+    });
+    let tuple_ty = serde_json::json!({
+        "Adt": {
+            "builtin": "Tuple",
+            "generics": {
+                "regions": [],
+                "types": [field_ty.clone(), u32_ty.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let holder = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "Codes"], true),
+        "kind": {"Struct": [{
+            "name": "pattern_codes",
+            "ty": field_ty,
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}
+        }]}
+    });
+    let range = serde_json::json!({
+        "def_id": 1,
+        "item_meta": window_meta(&["core", "ops", "range", "Range"], true),
+        "kind": {"Struct": [
+            {"name": "start", "ty": n, "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}},
+            {"name": "end", "ty": n, "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}}
+        ]}
+    });
+    let generic_slice = serde_json::json!({
+        "Ref": ["Erased", {"Slice": [{"TypeVar": {"Bound": [0, 0]}}, null]}, "Shared"]
+    });
+    let index = window_opaque_fun(
+        1,
+        &["core", "slice", "index", "<Impl>", "index"],
+        vec![generic_slice, range_adt.clone()],
+        field_ty.clone(),
+    );
+    let field_place = window_place(
+        serde_json::json!({"Projection": [
+            window_place(serde_json::json!({"Projection": [
+                window_place(serde_json::json!({"Local": 1}), &holder_ref),
+                "Deref"
+            ]}), &holder_adt),
+            {"Field": [null, 0]}
+        ]}),
+        &field_ty,
+    );
+    let range_place = window_place(serde_json::json!({"Local": 4}), &range_adt);
+    let slice_dest = window_place(serde_json::json!({"Local": 5}), &field_ty);
+    let dest = window_place(serde_json::json!({"Local": 0}), &tuple_ty);
+    let zero = serde_json::json!({"Const": [
+        {"Integer": {"Unsigned": ["U32", "0"]}},
+        u32_ty
+    ]});
+    let (unwind, ret) = window_unwind_and_return_blocks();
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "f1_index_of_u32_field"], true),
+        "signature": {"is_unsafe": false, "inputs": [holder_ref, n.clone(), n.clone()], "output": tuple_ty},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 3, "locals": [
+                window_local(0, &tuple_ty),
+                window_local(1, &holder_ref),
+                window_local(2, &n),
+                window_local(3, &n),
+                window_local(4, &range_adt),
+                window_local(5, &field_ty)
+            ]},
+            "body": [
+                {
+                    "statements": [{
+                        "span": window_span(),
+                        "kind": {"Assign": [
+                            range_place,
+                            {"Aggregate": [
+                                {"Adt": [
+                                    {"id": 1, "generics": range_generics.clone()},
+                                    0,
+                                    null
+                                ]},
+                                [
+                                    {"Read": window_place(serde_json::json!({"Local": 2}), &n)},
+                                    {"Read": window_place(serde_json::json!({"Local": 3}), &n)}
+                                ]
+                            ]}
+                        ]}
+                    }],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 1},
+                            "generics": window_empty_generics()
+                        }},
+                        "args": [
+                            {"Read": field_place},
+                            {"Move": window_place(serde_json::json!({"Local": 4}), &range_adt)}
+                        ]}, "dest": slice_dest, "target": 2, "on_unwind": 1}}}
+                },
+                unwind,
+                {
+                    "statements": [{
+                        "span": window_span(),
+                        "kind": {"Assign": [
+                            dest,
+                            {"Aggregate": ["Tuple", [
+                                {"Read": window_place(serde_json::json!({"Local": 5}), &field_ty)},
+                                zero
+                            ]]}
+                        ]}
+                    }],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": "Return"}
+                },
+                ret
+            ]
+        }}
+    });
+    let llbc = window_llbc(vec![holder, range], vec![caller, index]);
+    let graph = crate::test_support::lower_function(&llbc, "f1_index_of_u32_field")
+        .expect("lower slice::index of a leftover &[u32] field");
+    let ops = window_graph_ops(&graph);
+    assert!(
+        f1_field_has_part(&ops, "__pos_0", VecFieldPart::FatData)
+            && f1_field_has_part(&ops, "__pos_0", VecFieldPart::FatLen),
+        "Tuple<&[u32], u32> from slice::index of a field is FatData/FatLen; graph={}",
+        graph.dump()
+    );
+}
+
+/// A Call dest whose callee returns leftover `&[u32]` threads `{data, len}`
+/// (`ret_len_slot_index`; `callparse.py` `getrresult`).
+#[test]
+fn f1_tuple_u32_from_pair_call_dest_is_data_and_len() {
+    use crate::model::VecFieldPart;
+
+    let u32_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
+    let slice_ty = serde_json::json!({"Slice": [u32_ty.clone(), null]});
+    let field_ty = serde_json::json!({"Ref": ["Erased", slice_ty, "Shared"]});
+    let holder_adt = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": window_empty_generics()}
+    });
+    let holder_ref = serde_json::json!({"Ref": ["Erased", holder_adt, "Shared"]});
+    let tuple_ty = serde_json::json!({
+        "Adt": {
+            "builtin": "Tuple",
+            "generics": {
+                "regions": [],
+                "types": [field_ty.clone(), u32_ty.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let holder = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "Codes"], true),
+        "kind": {"Struct": [{
+            "name": "pattern_codes",
+            "ty": field_ty,
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}
+        }]}
+    });
+    let field_place = window_place(
+        serde_json::json!({"Projection": [
+            window_place(serde_json::json!({"Projection": [
+                window_place(serde_json::json!({"Local": 1}), &holder_ref),
+                "Deref"
+            ]}), &holder_adt),
+            {"Field": [null, 0]}
+        ]}),
+        &field_ty,
+    );
+    let callee = serde_json::json!({
+        "def_id": 1,
+        "item_meta": window_meta(&["fixture", "f1_pattern_codes"], true),
+        "signature": {"is_unsafe": false, "inputs": [holder_ref.clone()], "output": field_ty.clone()},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 1, "locals": [
+                window_local(0, &field_ty),
+                window_local(1, &holder_ref)
+            ]},
+            "body": [{
+                "statements": [{
+                    "span": window_span(),
+                    "kind": {"Assign": [
+                        window_place(serde_json::json!({"Local": 0}), &field_ty),
+                        {"Use": [{"Read": field_place}, "No"]}
+                    ]}
+                }],
+                "kind": "Regular",
+                "terminator": {"span": window_span(), "kind": "Return"}
+            }]
+        }}
+    });
+    let zero = serde_json::json!({"Const": [
+        {"Integer": {"Unsigned": ["U32", "0"]}},
+        u32_ty
+    ]});
+    let dest = window_place(serde_json::json!({"Local": 0}), &tuple_ty);
+    let call_dest = window_place(serde_json::json!({"Local": 2}), &field_ty);
+    let (unwind, ret) = window_unwind_and_return_blocks();
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "f1_tuple_u32_from_pair_call"], true),
+        "signature": {"is_unsafe": false, "inputs": [holder_ref], "output": tuple_ty},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 1, "locals": [
+                window_local(0, &tuple_ty),
+                window_local(1, &holder_ref),
+                window_local(2, &field_ty)
+            ]},
+            "body": [
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 1},
+                            "generics": window_empty_generics()
+                        }},
+                        "args": [
+                            {"Read": window_place(serde_json::json!({"Local": 1}), &holder_ref)}
+                        ]}, "dest": call_dest, "target": 2, "on_unwind": 1}}}
+                },
+                unwind,
+                {
+                    "statements": [{
+                        "span": window_span(),
+                        "kind": {"Assign": [
+                            dest,
+                            {"Aggregate": ["Tuple", [
+                                {"Read": window_place(serde_json::json!({"Local": 2}), &field_ty)},
+                                zero
+                            ]]}
+                        ]}
+                    }],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": "Return"}
+                },
+                ret
+            ]
+        }}
+    });
+    let llbc = window_llbc(vec![holder], vec![caller, callee]);
+    let graph = crate::test_support::lower_function(&llbc, "f1_tuple_u32_from_pair_call")
+        .expect("lower Tuple<&[u32], u32> from a leftover F1 pair Call dest");
+    let ops = window_graph_ops(&graph);
+    assert!(
+        f1_field_has_part(&ops, "__pos_0", VecFieldPart::FatData)
+            && f1_field_has_part(&ops, "__pos_0", VecFieldPart::FatLen),
+        "Tuple<&[u32], u32> from a pair-returning leftover F1 Call is FatData/FatLen; graph={}",
+        graph.dump()
+    );
+}
+
+/// `Option<&str>` in a Tuple is one `Ptr(STR)` word (`rstr.py` `STR`,
+/// `get_type_flag` `Option<` arm). A FatLen store at +word would overlay
+/// `__pos_1`. None is a one-word field write, not `two_word_fat_struct`.
+#[test]
+fn f1_tuple_option_str_none_ctor_is_one_word() {
+    use crate::model::VecFieldPart;
+
+    let str_ty = serde_json::json!({
+        "Adt": {"builtin": "Str", "generics": window_empty_generics()}
+    });
+    let str_ref = serde_json::json!({"Ref": ["static", str_ty, "Shared"]});
+    let option_generics = serde_json::json!({
+        "regions": [],
+        "types": [str_ref],
+        "const_generics": [],
+        "trait_refs": []
+    });
+    let option_adt = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": option_generics.clone()}
+    });
+    let bool_ty = serde_json::json!({"Scalar": "Bool"});
+    let tuple_ty = serde_json::json!({
+        "Adt": {
+            "builtin": "Tuple",
+            "generics": {
+                "regions": [],
+                "types": [option_adt, bool_ty.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let option_decl = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["core", "option", "Option"], false),
+        "kind": {"Enum": [
+            {
+                "name": "None",
+                "fields": [],
+                "discriminant": {"Scalar": {"Unsigned": ["Usize", "0"]}}
+            },
+            {
+                "name": "Some",
+                "fields": [{
+                    "name": null,
+                    "ty": str_ref,
+                    "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}
+                }],
+                "discriminant": {"Scalar": {"Unsigned": ["Usize", "1"]}}
+            }
+        ]}
+    });
+    let zero = serde_json::json!({"Const": [
+        {"Integer": {"Unsigned": ["Usize", "0"]}},
+        window_usize()
+    ]});
+    let false_c = serde_json::json!({"Const": [{"Bool": false}, bool_ty]});
+    let dest = window_place(serde_json::json!({"Local": 0}), &tuple_ty);
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "f1_tuple_option_str_none"], true),
+        "signature": {"is_unsafe": false, "inputs": [], "output": tuple_ty},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 0, "locals": [
+                window_local(0, &tuple_ty)
+            ]},
+            "body": [{
+                "statements": [{
+                    "span": window_span(),
+                    "kind": {"Assign": [
+                        dest,
+                        {"Aggregate": ["Tuple", [zero, false_c]]}
+                    ]}
+                }],
+                "kind": "Regular",
+                "terminator": {"span": window_span(), "kind": "Return"}
+            }]
+        }}
+    });
+    let llbc = window_llbc(vec![option_decl], vec![caller]);
+    let graph = crate::test_support::lower_function(&llbc, "f1_tuple_option_str_none")
+        .expect("lower Tuple<Option<&str>, bool> None ctor");
+    let ops = window_graph_ops(&graph);
+    assert!(
+        !f1_field_has_part(&ops, "__pos_0", VecFieldPart::FatData)
+            && !f1_field_has_part(&ops, "__pos_0", VecFieldPart::FatLen),
+        "Option<&str> tuple item is not two-word FatData/FatLen; graph={}",
+        graph.dump()
+    );
+    assert!(
+        ops.iter().any(|op| match &op.kind {
+            crate::model::OpKind::FieldWrite { field, .. } => {
+                field.name == "__pos_0" && field.vec_part.is_none()
+            }
+            _ => false,
+        }),
+        "Option<&str> tuple item is one FieldWrite; graph={}",
+        graph.dump()
+    );
+}
+
+/// `Option<fn(...)>` is one thin word, not F1 `two_word_fat_struct`.
+#[test]
+fn option_fn_ptr_field_read_is_one_word() {
+    use crate::model::VecFieldPart;
+
+    let fn_ptr = serde_json::json!({"FnPtr": {"inputs": [], "output": {"Tuple": []}}});
+    let option_generics = serde_json::json!({
+        "regions": [],
+        "types": [fn_ptr.clone()],
+        "const_generics": [],
+        "trait_refs": []
+    });
+    let option_adt = serde_json::json!({
+        "Adt": {"id": 1, "builtin": null, "generics": option_generics}
+    });
+    let holder_adt = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": window_empty_generics()}
+    });
+    let holder_ref = serde_json::json!({"Ref": ["Erased", holder_adt, "Shared"]});
+    let holder = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "Profile"], true),
+        "kind": {"Struct": [{
+            "name": "profilefunc",
+            "ty": option_adt,
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}
+        }]}
+    });
+    let option_decl = serde_json::json!({
+        "def_id": 1,
+        "item_meta": window_meta(&["core", "option", "Option"], false),
+        "kind": {"Enum": [
+            {
+                "name": "None",
+                "fields": [],
+                "discriminant": {"Scalar": {"Unsigned": ["Usize", "0"]}}
+            },
+            {
+                "name": "Some",
+                "fields": [{
+                    "name": null,
+                    "ty": fn_ptr,
+                    "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}
+                }],
+                "discriminant": {"Scalar": {"Unsigned": ["Usize", "1"]}}
+            }
+        ]}
+    });
+    let slot_place = window_place(
+        serde_json::json!({"Projection": [
+            window_place(serde_json::json!({"Projection": [
+                window_place(serde_json::json!({"Local": 1}), &holder_ref),
+                "Deref"
+            ]}), &holder_adt),
+            {"Field": [null, 0]}
+        ]}),
+        &option_adt,
+    );
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "option_fn_ptr_field_read"], true),
+        "signature": {"is_unsafe": false, "inputs": [holder_ref], "output": option_adt},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 1, "locals": [
+                window_local(0, &option_adt),
+                window_local(1, &holder_ref)
+            ]},
+            "body": [{
+                "statements": [{
+                    "span": window_span(),
+                    "kind": {"Assign": [
+                        window_place(serde_json::json!({"Local": 0}), &option_adt),
+                        {"Use": [{"Read": slot_place}, "No"]}
+                    ]}
+                }],
+                "kind": "Regular",
+                "terminator": {"span": window_span(), "kind": "Return"}
+            }]
+        }}
+    });
+    let llbc = window_llbc(vec![holder, option_decl], vec![caller]);
+    let graph = crate::test_support::lower_function(&llbc, "option_fn_ptr_field_read")
+        .expect("lower Option<fn> field");
+    let ops = window_graph_ops(&graph);
+    assert!(
+        !f1_field_has_part(&ops, "profilefunc", VecFieldPart::FatData)
+            && !f1_field_has_part(&ops, "profilefunc", VecFieldPart::FatLen),
+        "Option<fn> field is not FatData/FatLen; graph={}",
+        graph.dump()
+    );
+    assert!(
+        !f1_field_has_no_whole_value_op(&ops, "profilefunc"),
+        "Option<fn> field is one-word FieldRead; graph={}",
+        graph.dump()
+    );
+}
+
 /// F3: `&*m` of `m: &mut [u8]` into a `&[u8]` dest is LIST→WINDOW.
 #[test]
 fn window_f3_mut_slice_reborrow_is_list_to_window() {
@@ -6617,6 +10118,1088 @@ fn mut_u8_scalar_index_emits_bounds_check() {
     assert!(
         panic_succ && load_succ,
         "false arm panics, true arm offsets; graph={}",
+        graph.dump()
+    );
+}
+
+/// Scalar `s[i]` of leftover `&[u32]` is `data + i*sizeof(u32)` with
+/// item lltype `UniChar` (`jtransform.py` `rewrite_op_direct_ptradd`;
+/// `rlist.py` `ll_getitem_fast`).
+#[test]
+fn f1_u32_scalar_index_uses_item_stride() {
+    use crate::model::OpKind;
+    use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+
+    let u32_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
+    let slice_ty = serde_json::json!({"Slice": [u32_ty.clone(), null]});
+    let field_ty = serde_json::json!({"Ref": ["Erased", slice_ty, "Shared"]});
+    let u32_ref = serde_json::json!({"Ref": ["Erased", u32_ty.clone(), "Shared"]});
+    let n = window_usize();
+    let generic_slice = serde_json::json!({
+        "Ref": ["Erased", {"Slice": [{"TypeVar": {"Bound": [0, 0]}}, null]}, "Shared"]
+    });
+    let index = window_opaque_fun(
+        1,
+        &["core", "slice", "index", "<Impl>", "index"],
+        vec![generic_slice, n.clone()],
+        u32_ref.clone(),
+    );
+    let (unwind, ret) = window_unwind_and_return_blocks();
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "f1_u32_scalar_index"], true),
+        "signature": {"is_unsafe": false, "inputs": [field_ty.clone(), n.clone()], "output": u32_ref},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 2, "locals": [
+                window_local(0, &u32_ref),
+                window_local(1, &field_ty),
+                window_local(2, &n)
+            ]},
+            "body": [
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 1},
+                            "generics": window_empty_generics()
+                        }},
+                        "args": [
+                            {"Read": window_place(serde_json::json!({"Local": 1}), &field_ty)},
+                            {"Read": window_place(serde_json::json!({"Local": 2}), &n)}
+                        ]}, "dest": window_place(serde_json::json!({"Local": 0}), &u32_ref), "target": 2, "on_unwind": 1}}}
+                },
+                unwind,
+                ret
+            ]
+        }}
+    });
+    let llbc = window_llbc(vec![], vec![caller, index]);
+    let graph = crate::test_support::lower_function(&llbc, "f1_u32_scalar_index")
+        .expect("lower scalar s[i] of leftover &[u32]");
+    let item = leftover_f1_index_item_lltype(&graph);
+    assert!(
+        matches!(item, Some(LowLevelType::UniChar)),
+        "leftover F1 &[u32] index is UniChar (4-byte item), not Char; item={item:?} graph={}",
+        graph.dump()
+    );
+    let leafs = window_call_leafs(&graph);
+    assert!(
+        leafs.iter().any(|leaf| leaf == "direct_ptradd"),
+        "scalar &[u32] index is direct_ptradd; leafs={leafs:?} graph={}",
+        graph.dump()
+    );
+    let compare = graph.blocks.iter().any(|block| {
+        block
+            .operations
+            .iter()
+            .any(|op| matches!(&op.kind, OpKind::BinOp { op: name, .. } if name == "lt"))
+    });
+    assert!(
+        compare,
+        "scalar &[u32] index checks index < len; graph={}",
+        graph.dump()
+    );
+}
+
+/// Residual `from_raw_parts` of leftover `&[u32]` is the two arguments
+/// (`callparse.py` `getrresult`).
+#[test]
+fn f1_from_raw_parts_u32_is_data_and_len() {
+    use crate::model::VecFieldPart;
+
+    let u32_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
+    let slice_ty = serde_json::json!({"Slice": [u32_ty.clone(), null]});
+    let field_ty = serde_json::json!({"Ref": ["Erased", slice_ty, "Shared"]});
+    let ptr = serde_json::json!({"RawPtr": [u32_ty.clone(), "Const"]});
+    let n = window_usize();
+    let tuple_ty = serde_json::json!({
+        "Adt": {
+            "builtin": "Tuple",
+            "generics": {
+                "regions": [],
+                "types": [field_ty.clone(), u32_ty.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let from_raw = window_opaque_fun(
+        1,
+        &["core", "slice", "raw", "from_raw_parts"],
+        vec![ptr.clone(), n.clone()],
+        field_ty.clone(),
+    );
+    let (unwind, ret) = window_unwind_and_return_blocks();
+    let dest = window_place(serde_json::json!({"Local": 0}), &tuple_ty);
+    let tmp = window_place(serde_json::json!({"Local": 3}), &field_ty);
+    let zero = serde_json::json!({"Const": [
+        {"Integer": {"Unsigned": ["U32", "0"]}},
+        u32_ty
+    ]});
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "f1_from_raw_parts_u32"], true),
+        "signature": {"is_unsafe": true, "inputs": [ptr.clone(), n.clone()], "output": tuple_ty},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 2, "locals": [
+                window_local(0, &tuple_ty),
+                window_local(1, &ptr),
+                window_local(2, &n),
+                window_local(3, &field_ty)
+            ]},
+            "body": [
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 1},
+                            "generics": window_empty_generics()
+                        }},
+                        "args": [
+                            {"Read": window_place(serde_json::json!({"Local": 1}), &ptr)},
+                            {"Read": window_place(serde_json::json!({"Local": 2}), &n)}
+                        ]}, "dest": tmp, "target": 2, "on_unwind": 1}}}
+                },
+                unwind,
+                {
+                    "statements": [{
+                        "span": window_span(),
+                        "kind": {"Assign": [
+                            dest,
+                            {"Aggregate": ["Tuple", [
+                                {"Read": window_place(serde_json::json!({"Local": 3}), &field_ty)},
+                                zero
+                            ]]}
+                        ]}
+                    }],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": "Return"}
+                },
+                ret
+            ]
+        }}
+    });
+    let llbc = window_llbc(vec![], vec![caller, from_raw]);
+    let graph = crate::test_support::lower_function(&llbc, "f1_from_raw_parts_u32")
+        .expect("lower from_raw_parts of leftover &[u32]");
+    let ops = window_graph_ops(&graph);
+    assert!(
+        f1_field_has_part(&ops, "__pos_0", VecFieldPart::FatData)
+            && f1_field_has_part(&ops, "__pos_0", VecFieldPart::FatLen),
+        "from_raw_parts(&[u32]) is FatData/FatLen; graph={}",
+        graph.dump()
+    );
+}
+
+/// Residual call taking leftover `&[u32]` passes both words
+/// (`callparse.py` `getrinputs`).
+#[test]
+fn f1_residual_taking_u32_slice_passes_both_words() {
+    let u32_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
+    let slice_ty = serde_json::json!({"Slice": [u32_ty, null]});
+    let field_ty = serde_json::json!({"Ref": ["Erased", slice_ty, "Shared"]});
+    let n = window_usize();
+    let helper = window_opaque_fun(
+        1,
+        &["fixture", "use_u32_slice"],
+        vec![field_ty.clone()],
+        n.clone(),
+    );
+    let (unwind, ret) = window_unwind_and_return_blocks();
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "f1_residual_taking_u32"], true),
+        "signature": {"is_unsafe": false, "inputs": [field_ty.clone()], "output": n},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 1, "locals": [
+                window_local(0, &n),
+                window_local(1, &field_ty)
+            ]},
+            "body": [
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 1},
+                            "generics": window_empty_generics()
+                        }},
+                        "args": [
+                            {"Read": window_place(serde_json::json!({"Local": 1}), &field_ty)}
+                        ]}, "dest": window_place(serde_json::json!({"Local": 0}), &n), "target": 2, "on_unwind": 1}}}
+                },
+                unwind,
+                ret
+            ]
+        }}
+    });
+    let llbc = window_llbc(vec![], vec![caller, helper]);
+    let graph = crate::test_support::lower_function(&llbc, "f1_residual_taking_u32")
+        .expect("lower residual taking leftover &[u32]");
+    let two_word = window_graph_ops(&graph).iter().any(|op| match &op.kind {
+        crate::model::OpKind::Call {
+            target: crate::model::CallTarget::FunctionPath { segments, .. },
+            args,
+            ..
+        } if segments.last().map(String::as_str) == Some("use_u32_slice") => args.len() == 2,
+        _ => false,
+    });
+    assert!(
+        two_word,
+        "residual taking &[u32] is (data, len); graph={}",
+        graph.dump()
+    );
+}
+
+/// `s.{method}(..)` of `&[item]`, with `method` an opaque generic
+/// `core::slice::<Impl>` method returning `Option<payload>`. `index_ty` is
+/// the type of the second argument of `get`.
+fn lower_f1_slice_option_method(
+    mutability: &str,
+    mut types: Vec<serde_json::Value>,
+    item: serde_json::Value,
+    method: &str,
+    index_ty: Option<serde_json::Value>,
+    payload: serde_json::Value,
+) -> Result<FunctionGraph, super::LowerError> {
+    let type_var = |i: u64| serde_json::json!({"TypeVar": {"Bound": [0, i]}});
+    let slice_ref = |item: serde_json::Value| serde_json::json!({"Ref": ["Erased", {"Slice": [item, null]}, mutability]});
+    let slice_ty = slice_ref(item.clone());
+    let option_id = types.len() as u64;
+    let option_ty = named_adt(option_id, vec![payload]);
+    let public = serde_json::json!({
+        "attributes": [], "inline": null, "rename": null, "public": true
+    });
+    types.push(serde_json::json!({
+        "def_id": option_id,
+        "item_meta": window_meta(&["core", "option", "Option"], false),
+        "kind": {"Enum": [
+            {"name": "None", "fields": [],
+             "discriminant": {"Scalar": {"Unsigned": ["Usize", "0"]}}},
+            {"name": "Some",
+             "fields": [{"name": null, "ty": type_var(0), "attr_info": public}],
+             "discriminant": {"Scalar": {"Unsigned": ["Usize", "1"]}}}
+        ]}
+    }));
+    let mut inputs = vec![slice_ty.clone()];
+    let mut formals = vec![slice_ref(type_var(0))];
+    let mut type_args = vec![item];
+    if let Some(index_ty) = index_ty {
+        inputs.push(index_ty.clone());
+        formals.push(type_var(1));
+        type_args.push(index_ty);
+    }
+    lower_opaque_slice_call(types, inputs, formals, type_args, method, option_ty)
+}
+
+/// `fn f(inputs..) -> output { core::slice::<Impl>::method(inputs..) }`
+/// over a bodyless generic callee.
+fn lower_opaque_slice_call(
+    types: Vec<serde_json::Value>,
+    inputs: Vec<serde_json::Value>,
+    formals: Vec<serde_json::Value>,
+    type_args: Vec<serde_json::Value>,
+    method: &str,
+    output: serde_json::Value,
+) -> Result<FunctionGraph, super::LowerError> {
+    let mut locals = vec![window_local(0, &output)];
+    let mut args = Vec::new();
+    for (i, ty) in inputs.iter().enumerate() {
+        let local = i as u64 + 1;
+        locals.push(window_local(local, ty));
+        args.push(
+            serde_json::json!({"Read": window_place(serde_json::json!({"Local": local}), ty)}),
+        );
+    }
+    let (unwind, ret) = window_unwind_and_return_blocks();
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "f1_slice_option_method"], true),
+        "signature": {"is_unsafe": false, "inputs": inputs.clone(), "output": output.clone()},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": inputs.len(), "locals": locals},
+            "body": [
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 1},
+                            "generics": {
+                                "regions": [],
+                                "types": type_args,
+                                "const_generics": [],
+                                "trait_refs": []
+                            }
+                        }},
+                        "args": args
+                    }, "dest": window_place(serde_json::json!({"Local": 0}), &output), "target": 2, "on_unwind": 1}}}
+                },
+                unwind,
+                ret
+            ]
+        }}
+    });
+    let callee = window_opaque_fun(1, &["core", "slice", "<Impl>", method], formals, output);
+    let llbc = window_llbc(types, vec![caller, callee]);
+    crate::test_support::lower_function(&llbc, "f1_slice_option_method")
+}
+
+/// Argument counts of the residual `core::slice::<Impl>::{method}` calls.
+fn residual_slice_method_arities(graph: &FunctionGraph, method: &str) -> Vec<usize> {
+    window_graph_ops(graph)
+        .iter()
+        .filter_map(|op| match &op.kind {
+            crate::model::OpKind::Call {
+                target: crate::model::CallTarget::FunctionPath { segments, .. },
+                args,
+                ..
+            } if segments.last().map(String::as_str) == Some(method) => Some(args.len()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `first` / `last` / `get` of a primitive item of an address pair
+/// (`fat_ptr_layout::slice_repr`) are bounded by the length word and read the
+/// item at its own width from the data word (`rffi.py` `CArrayPtr`).
+#[test]
+fn f1_scalar_slice_option_methods_are_bounded_by_the_length_word() {
+    use crate::model::OpKind;
+
+    let u32_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
+    let u16_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U16"}}});
+    for (item, width) in [(u32_ty, 4), (u16_ty, 2)] {
+        let item_ref = serde_json::json!({"Ref": ["Erased", item.clone(), "Shared"]});
+        for (method, index_ty) in [
+            ("first", None),
+            ("last", None),
+            ("get", Some(window_usize())),
+        ] {
+            let graph = lower_f1_slice_option_method(
+                "Shared",
+                vec![],
+                item.clone(),
+                method,
+                index_ty,
+                item_ref.clone(),
+            )
+            .unwrap_or_else(|err| panic!("lower {method} of &[{item}]: {err:?}"));
+            assert_eq!(
+                residual_slice_method_arities(&graph, method),
+                Vec::<usize>::new(),
+                "{method} is a bounds-checked item read; graph={}",
+                graph.dump()
+            );
+            let ops = window_graph_ops(&graph);
+            assert!(
+                !window_call_leafs(&graph).iter().any(|leaf| leaf == "__len")
+                    && !ops.iter().any(|op| matches!(
+                        op.kind,
+                        OpKind::ArrayLen { .. } | OpKind::ArrayRead { .. }
+                    )),
+                "{method} reads the data word as an address; graph={}",
+                graph.dump()
+            );
+            assert!(
+                ops.iter().any(|op| matches!(
+                    &op.kind,
+                    OpKind::RawLoad { itemsize, .. } if *itemsize == width
+                )),
+                "{method} reads one {width}-byte item; graph={}",
+                graph.dump()
+            );
+        }
+    }
+}
+
+/// An aggregate item has no element read, so the call stays residual and
+/// takes both words of `&[Wide]` (`callparse.py` `getrinputs`).
+#[test]
+fn f1_aggregate_slice_option_methods_pass_both_words() {
+    let wide = interior_c_struct(
+        0,
+        &["fixture", "Wide"],
+        &[("lhs", i64_ty()), ("rhs", i64_ty())],
+        16,
+        &[0, 8],
+        false,
+    );
+    let item = named_adt(0, vec![]);
+    let item_ref = serde_json::json!({"Ref": ["Erased", item.clone(), "Shared"]});
+    for (method, index_ty, arity) in [
+        ("first", None, 2),
+        ("last", None, 2),
+        ("get", Some(window_usize()), 3),
+    ] {
+        let graph = lower_f1_slice_option_method(
+            "Shared",
+            vec![wide.clone()],
+            item.clone(),
+            method,
+            index_ty,
+            item_ref.clone(),
+        )
+        .unwrap_or_else(|err| panic!("lower {method} of &[Wide]: {err:?}"));
+        assert_eq!(
+            residual_slice_method_arities(&graph, method),
+            vec![arity],
+            "{method} of an aggregate is residual over (data, len); graph={}",
+            graph.dump()
+        );
+        assert!(
+            !window_graph_ops(&graph)
+                .iter()
+                .any(|op| matches!(op.kind, crate::model::OpKind::ArrayRead { .. })),
+            "{method} does not stride the aggregate by one word; graph={}",
+            graph.dump()
+        );
+    }
+}
+
+/// `get` of `&[Counter]` is a place: the caller may write through the
+/// reference (`AtomicU64::fetch_add`). A packed `Copy` struct has no typed
+/// element address, so the call is rejected, not read as its one field.
+#[test]
+fn f1_wrapped_scalar_get_is_not_a_value_read() {
+    let counter = interior_c_struct(
+        0,
+        &["fixture", "Counter"],
+        &[("value", u64_ty())],
+        8,
+        &[0],
+        true,
+    );
+    let item = named_adt(0, vec![]);
+    let lowered = lower_f1_slice_option_method(
+        "Shared",
+        vec![counter],
+        item.clone(),
+        "get",
+        Some(window_usize()),
+        serde_json::json!({"Ref": ["Erased", item, "Shared"]}),
+    );
+    match lowered {
+        Err(super::LowerError::Unsupported(msg)) => {
+            assert!(msg.contains("get of an address-pair slice"), "{msg}");
+        }
+        other => panic!(
+            "expected Unsupported, got {:?}",
+            other.map(|graph| graph.dump())
+        ),
+    }
+}
+
+/// `last_mut` of `&mut [u32]` is a place. `&mut [T]` is not a pair of
+/// this kind, so the item is never loaded through a data word.
+#[test]
+fn mut_slice_last_mut_loads_no_item_value() {
+    let u32_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
+    for (method, index_ty) in [("last_mut", None), ("get_mut", Some(window_usize()))] {
+        let lowered = lower_f1_slice_option_method(
+            "Mut",
+            vec![],
+            u32_ty.clone(),
+            method,
+            index_ty,
+            serde_json::json!({"Ref": ["Erased", u32_ty, "Mut"]}),
+        );
+        if let Ok(graph) = lowered {
+            assert!(
+                !window_graph_ops(&graph)
+                    .iter()
+                    .any(|op| matches!(op.kind, crate::model::OpKind::RawLoad { .. })),
+                "{method}; graph={}",
+                graph.dump()
+            );
+        }
+    }
+}
+
+/// `get(range)` of a leftover F1 receiver is rejected: `ll_slice_offset`
+/// strides by one word.
+#[test]
+fn f1_slice_get_range_is_rejected() {
+    let u32_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
+    let public = serde_json::json!({
+        "attributes": [], "inline": null, "rename": null, "public": true
+    });
+    let range = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["core", "ops", "range", "Range"], true),
+        "kind": {"Struct": [
+            {"name": "start", "ty": window_usize(), "attr_info": public},
+            {"name": "end", "ty": window_usize(), "attr_info": public}
+        ]}
+    });
+    let subslice = serde_json::json!({"Ref": ["Erased", {"Slice": [u32_ty, null]}, "Shared"]});
+    let lowered = lower_f1_slice_option_method(
+        "Shared",
+        vec![range],
+        u32_ty,
+        "get",
+        Some(named_adt(0, vec![])),
+        subslice,
+    );
+    match lowered {
+        Err(super::LowerError::Unsupported(msg)) => assert!(
+            msg.contains("pair slice passed to or returned from core::slice::<Impl>::get"),
+            "{msg}"
+        ),
+        other => panic!("expected Unsupported, got {:?}", other.map(|g| g.dump())),
+    }
+}
+
+/// `[u32; 4]`, `&[u32; 4]` and `&[u32]`.
+fn f1_array_types() -> (serde_json::Value, serde_json::Value, serde_json::Value) {
+    let u32_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
+    let array = serde_json::json!({"Array": [
+        u32_ty,
+        [{"Integer": {"Unsigned": ["Usize", "4"]}}, {"Scalar": {"Integer": {"Unsigned": "Usize"}}}],
+        null
+    ]});
+    let array_ref = serde_json::json!({"Ref": ["Erased", array, "Shared"]});
+    let slice_ref = serde_json::json!({"Ref": ["Erased", {"Slice": [u32_ty, null]}, "Shared"]});
+    (array, array_ref, slice_ref)
+}
+
+/// `static TABLE: [u32; 4]` as global 1, with its address registered.
+fn f1_static_array() -> (Vec<serde_json::Value>, crate::HostStaticAddrs<'static>) {
+    let (array, _, _) = f1_array_types();
+    let globals = vec![
+        serde_json::Value::Null,
+        serde_json::json!({
+            "def_id": 1,
+            "item_meta": window_meta(&["fixture", "TABLE"], true),
+            "global_kind": "Static",
+            "ty": array
+        }),
+    ];
+    let addrs = crate::HostStaticAddrs {
+        refs: &[("fixture::TABLE", 0x1110)],
+        ..Default::default()
+    };
+    (globals, addrs)
+}
+
+fn f1_borrow(place: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"Ref": {"place": place, "kind": "Shared", "ptr_metadata": null}})
+}
+
+/// `array as &[u32]` passes the array's address as an integer, so the array
+/// has to stay where it is: a static, or the heap array a `Box` field holds.
+/// An array built in the frame is a GC object, and a `&[u32; 4]` parameter
+/// may be the array its caller built.
+#[test]
+fn f1_array_unsize_takes_only_storage_the_gc_does_not_move() {
+    use crate::model::OpKind;
+
+    let u32_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
+    let bool_ty = serde_json::json!({"Scalar": "Bool"});
+    let (array, array_ref, slice_ref) = f1_array_types();
+    let box_ty = serde_json::json!({"Adt": {"builtin": "Box", "generics": {
+        "regions": [], "types": [array], "const_generics": [], "trait_refs": []
+    }}});
+    let holder = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "Holder"], true),
+        "kind": {"Struct": [{
+            "name": "items",
+            "ty": box_ty,
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}
+        }]}
+    });
+    let holder_adt = named_adt(0, vec![]);
+    let holder_ref = serde_json::json!({"Ref": ["Erased", holder_adt, "Shared"]});
+    let local = |i: u64, ty: &serde_json::Value| window_place(serde_json::json!({"Local": i}), ty);
+    let project = |place: serde_json::Value, elem: serde_json::Value, ty: &serde_json::Value| {
+        window_place(serde_json::json!({"Projection": [place, elem]}), ty)
+    };
+    let assign = |dest: serde_json::Value, rvalue: serde_json::Value| {
+        let kind = serde_json::json!({"Assign": [dest, rvalue]});
+        serde_json::json!({"span": window_span(), "kind": kind})
+    };
+    let block = |statements: Vec<serde_json::Value>, terminator: serde_json::Value| {
+        serde_json::json!({
+            "statements": statements,
+            "kind": "Regular",
+            "terminator": {"span": window_span(), "kind": terminator}
+        })
+    };
+    let goto = |target: u64| serde_json::json!({"Goto": {"target": target}});
+    let lower = |arg: &serde_json::Value, mut blocks: Vec<serde_json::Value>, registered: bool| {
+        blocks.push(block(
+            vec![assign(
+                local(0, &slice_ref),
+                serde_json::json!({"UnaryOp": [
+                    {"Cast": {"Unsize": [array_ref, slice_ref, {"Length": null}]}},
+                    {"Move": local(2, &array_ref)}
+                ]}),
+            )],
+            serde_json::json!("Return"),
+        ));
+        let caller = serde_json::json!({
+            "def_id": 0,
+            "item_meta": window_meta(&["fixture", "f1_array_unsize"], true),
+            "signature": {"is_unsafe": false, "inputs": [arg], "output": slice_ref},
+            "body": {"Unstructured": {
+                "span": window_span(),
+                "locals": {"arg_count": 1, "locals": [
+                    window_local(0, &slice_ref),
+                    window_local(1, arg),
+                    window_local(2, &array_ref),
+                    window_local(3, &array)
+                ]},
+                "body": blocks
+            }}
+        });
+        let (globals, mut addrs) = f1_static_array();
+        if !registered {
+            addrs = crate::HostStaticAddrs::default();
+        }
+        let llbc = window_llbc_with_globals(vec![holder.clone()], vec![caller], globals);
+        crate::test_support::lower_function_with_static_addrs(&llbc, "f1_array_unsize", addrs)
+    };
+    let table = || {
+        let global = serde_json::json!({"Global": {"generics": window_empty_generics(), "id": 1}});
+        assign(
+            local(2, &array_ref),
+            f1_borrow(window_place(global, &array)),
+        )
+    };
+    let literal = || {
+        let items: Vec<_> = (0..4)
+            .map(|i: u32| {
+                serde_json::json!({"Const": [
+                    {"Integer": {"Unsigned": ["U32", i.to_string()]}}, u32_ty
+                ]})
+            })
+            .collect();
+        let ctor = serde_json::json!({"Aggregate": [array, items]});
+        vec![
+            assign(local(3, &array), ctor),
+            assign(local(2, &array_ref), f1_borrow(local(3, &array))),
+        ]
+    };
+    let boxed = {
+        let owner = project(
+            local(1, &holder_ref),
+            serde_json::json!("Deref"),
+            &holder_adt,
+        );
+        let field = project(owner, serde_json::json!({"Field": [null, 0]}), &box_ty);
+        let items = project(field, serde_json::json!("Deref"), &array);
+        assign(local(2, &array_ref), f1_borrow(items))
+    };
+    for (what, arg, statement, registered) in [
+        ("static", &bool_ty, table(), true),
+        (
+            "static with no registered address",
+            &bool_ty,
+            table(),
+            false,
+        ),
+        ("Box field", &holder_ref, boxed, true),
+    ] {
+        let graph = lower(arg, vec![block(vec![statement], goto(1))], registered)
+            .unwrap_or_else(|err| panic!("lower {what}: {err:?}"));
+        assert!(
+            window_graph_ops(&graph)
+                .iter()
+                .any(|op| matches!(op.kind, OpKind::ConstUInt(4)))
+                && window_call_leafs(&graph)
+                    .iter()
+                    .any(|leaf| leaf == "cast_ptr_to_int"),
+            "{what}: the array address and N; graph={}",
+            graph.dump()
+        );
+    }
+
+    let parameter = assign(
+        local(2, &array_ref),
+        serde_json::json!({"Use": [{"Read": local(1, &array_ref)}, "No"]}),
+    );
+    let branch = serde_json::json!({"Switch": {
+        "discr": {"Read": local(1, &bool_ty)}, "targets": {"If": [1, 2]}
+    }});
+    for (what, arg, blocks) in [
+        ("literal", &bool_ty, vec![block(literal(), goto(1))]),
+        (
+            "parameter",
+            &array_ref,
+            vec![block(vec![parameter], goto(1))],
+        ),
+        (
+            "literal on one path",
+            &bool_ty,
+            vec![
+                block(vec![], branch),
+                block(vec![table()], goto(3)),
+                block(literal(), goto(3)),
+            ],
+        ),
+    ] {
+        match lower(arg, blocks, true) {
+            Err(super::LowerError::Unsupported(msg)) => {
+                assert!(msg.contains("an array the GC may move"), "{what}: {msg}");
+            }
+            other => panic!(
+                "{what}: expected Unsupported, got {:?}",
+                other.map(|graph| graph.dump())
+            ),
+        }
+    }
+}
+
+/// The slot of a returned length is uninitialised memory, so a bodyless
+/// callee is callable only when its residual entry stores that word:
+/// `&[u32]` has such an entry, `&[Wide]` and `Option<&[u32]>` have none.
+#[test]
+fn a_bodyless_callee_that_never_stores_the_length_is_rejected() {
+    let wide = interior_c_struct(
+        0,
+        &["fixture", "Wide"],
+        &[("lhs", i64_ty()), ("rhs", i64_ty())],
+        16,
+        &[0, 8],
+        false,
+    );
+    let option = serde_json::json!({
+        "def_id": 1,
+        "item_meta": window_meta(&["core", "option", "Option"], false),
+        "kind": {"Enum": [
+            {
+                "name": "None",
+                "fields": [],
+                "discriminant": {"Scalar": {"Unsigned": ["Usize", "0"]}}
+            },
+            {
+                "name": "Some",
+                "fields": [{
+                    "name": null,
+                    "ty": {"TypeVar": {"Bound": [0, 0]}},
+                    "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}
+                }],
+                "discriminant": {"Scalar": {"Unsigned": ["Usize", "1"]}}
+            }
+        ]}
+    });
+    let shared = |item: serde_json::Value| serde_json::json!({"Ref": ["Erased", {"Slice": [item, null]}, "Shared"]});
+    let u32_slice = shared(serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}}));
+    let wide_slice = shared(named_adt(0, vec![]));
+    let option_slice = serde_json::json!({"Adt": {
+        "id": 1,
+        "builtin": null,
+        "generics": {
+            "regions": [],
+            "types": [u32_slice.clone()],
+            "const_generics": [],
+            "trait_refs": []
+        }
+    }});
+    let lower = |input: &serde_json::Value, output: serde_json::Value| {
+        lower_opaque_slice_call(
+            vec![wide.clone(), option.clone()],
+            vec![input.clone()],
+            vec![input.clone()],
+            vec![],
+            "opaque_tail",
+            output,
+        )
+    };
+    let graph = lower(&u32_slice, u32_slice.clone())
+        .unwrap_or_else(|err| panic!("&[u32] has a residual entry: {err:?}"));
+    let leafs = window_call_leafs(&graph);
+    assert!(
+        leafs.iter().any(|leaf| leaf == "ll_slice_len_slot_new"),
+        "the returned length comes back through a slot; leafs={leafs:?}"
+    );
+    for (input, output) in [
+        (&wide_slice, wide_slice.clone()),
+        (&u32_slice, option_slice),
+    ] {
+        match lower(input, output.clone()) {
+            Err(super::LowerError::Unsupported(msg)) => assert!(
+                msg.contains(
+                    "no residual entry of core::slice::<Impl>::opaque_tail stores the returned length"
+                ),
+                "{output}: {msg}"
+            ),
+            other => panic!(
+                "{output}: expected Unsupported, got {:?}",
+                other.map(|graph| graph.dump())
+            ),
+        }
+    }
+}
+
+/// `align_to` returns a tuple of slices. A residual call returns one word,
+/// so the lengths have nowhere to go.
+#[test]
+fn f1_slice_align_to_is_rejected() {
+    let u32_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
+    let u8_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U8"}}});
+    let slice = |item: serde_json::Value| serde_json::json!({"Ref": ["Erased", {"Slice": [item, null]}, "Shared"]});
+    let output = serde_json::json!({"Adt": {
+        "builtin": "Tuple",
+        "generics": {
+            "regions": [],
+            "types": [slice(u32_ty.clone()), slice(u8_ty.clone()), slice(u32_ty.clone())],
+            "const_generics": [],
+            "trait_refs": []
+        }
+    }});
+    let lowered = lower_opaque_slice_call(
+        vec![],
+        vec![slice(u32_ty.clone())],
+        vec![slice(serde_json::json!({"TypeVar": {"Bound": [0, 0]}}))],
+        vec![u32_ty, u8_ty],
+        "align_to",
+        output,
+    );
+    match lowered {
+        Err(super::LowerError::Unsupported(msg)) => assert!(
+            msg.contains("pair slice passed to or returned from core::slice::<Impl>::align_to"),
+            "{msg}"
+        ),
+        other => panic!("expected Unsupported, got {:?}", other.map(|g| g.dump())),
+    }
+}
+
+/// `s.iter().{adapter}(..)`, with `adapter` the path of an opaque method
+/// whose first formal is an unsubstituted `Self`.
+fn lower_slice_iter_into_adapter(
+    item: serde_json::Value,
+    adapter: &[&str],
+    adapter_takes_closure: bool,
+) -> Result<FunctionGraph, super::LowerError> {
+    let slice_ty =
+        serde_json::json!({"Ref": ["Erased", {"Slice": [item.clone(), null]}, "Shared"]});
+    let generic_slice = serde_json::json!({
+        "Ref": ["Erased", {"Slice": [{"TypeVar": {"Bound": [0, 0]}}, null]}, "Shared"]
+    });
+    let iter_ty = named_adt(0, vec![item]);
+    let closure_ty = named_adt(1, vec![]);
+    let dest_ty = named_adt(2, vec![]);
+    let type_var = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
+    let mut adapter_inputs = vec![type_var];
+    let mut adapter_args =
+        vec![serde_json::json!({"Read": window_place(serde_json::json!({"Local": 3}), &iter_ty)})];
+    if adapter_takes_closure {
+        adapter_inputs.push(serde_json::json!({"TypeVar": {"Bound": [0, 1]}}));
+        adapter_args.push(
+            serde_json::json!({"Read": window_place(serde_json::json!({"Local": 2}), &closure_ty)}),
+        );
+    }
+    let (unwind, ret) = window_unwind_and_return_blocks();
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "slice_iter_into_adapter"], true),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [slice_ty.clone(), closure_ty.clone()],
+            "output": dest_ty.clone()
+        },
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 2, "locals": [
+                window_local(0, &dest_ty),
+                window_local(1, &slice_ty),
+                window_local(2, &closure_ty),
+                window_local(3, &iter_ty)
+            ]},
+            "body": [
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 1},
+                            "generics": window_empty_generics()
+                        }},
+                        "args": [{"Read": window_place(serde_json::json!({"Local": 1}), &slice_ty)}]
+                    }, "dest": window_place(serde_json::json!({"Local": 3}), &iter_ty), "target": 2, "on_unwind": 1}}}
+                },
+                unwind,
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 2},
+                            "generics": window_empty_generics()
+                        }},
+                        "args": adapter_args
+                    }, "dest": window_place(serde_json::json!({"Local": 0}), &dest_ty), "target": 3, "on_unwind": 1}}}
+                },
+                ret
+            ]
+        }}
+    });
+    let slice_iter = window_opaque_fun(
+        1,
+        &["core", "slice", "<Impl>", "iter"],
+        vec![generic_slice],
+        named_adt(0, vec![serde_json::json!({"TypeVar": {"Bound": [0, 0]}})]),
+    );
+    let adapter_fn = window_opaque_fun(2, adapter, adapter_inputs, dest_ty);
+    let llbc = window_llbc(
+        vec![
+            type_decl_struct(0, &["core", "slice", "iter", "Iter"], vec![]),
+            type_decl_struct(1, &["fixture", "Closure"], vec![]),
+            type_decl_struct(2, &["fixture", "Adapted"], vec![]),
+        ],
+        vec![caller, slice_iter, adapter_fn],
+    );
+    crate::test_support::lower_function(&llbc, "slice_iter_into_adapter")
+}
+
+/// The refusal of a slice iterator passed to `Iterator::{adapter}`.
+fn slice_iter_into_adapter_error(
+    item: serde_json::Value,
+    adapter: &str,
+    adapter_takes_closure: bool,
+) -> String {
+    let path = ["core", "iter", "traits", "iterator", "Iterator", adapter];
+    match lower_slice_iter_into_adapter(item, &path, adapter_takes_closure) {
+        Ok(graph) => panic!(
+            "a pair reached generic Iterator::{adapter}; graph={}",
+            graph.dump()
+        ),
+        Err(super::LowerError::Unsupported(msg)) => msg,
+        Err(other) => panic!("expected Unsupported, got {other:?}"),
+    }
+}
+
+/// `Iterator::product(Iter<i64>)`: the generic formal is one word
+/// (`callparse.py` `getrinputs` converts to the callee's own Repr), so
+/// the item pointer beside the iterator has nowhere to go.
+#[test]
+fn pair_slice_iter_into_product_is_rejected() {
+    let msg = slice_iter_into_adapter_error(i64_ty(), "product", false);
+    assert!(
+        msg.contains(
+            "pair slice passed to or returned from core::iter::traits::iterator::Iterator::product"
+        ),
+        "{msg}"
+    );
+}
+
+#[test]
+fn pair_slice_iter_into_map_is_rejected() {
+    let msg = slice_iter_into_adapter_error(i64_ty(), "map", true);
+    assert!(
+        msg.contains(
+            "pair slice passed to or returned from core::iter::traits::iterator::Iterator::map"
+        ),
+        "{msg}"
+    );
+}
+
+#[test]
+fn pair_slice_iter_into_copied_is_rejected() {
+    let msg = slice_iter_into_adapter_error(i64_ty(), "copied", false);
+    assert!(
+        msg.contains(
+            "pair slice passed to or returned from core::iter::traits::iterator::Iterator::copied"
+        ),
+        "{msg}"
+    );
+}
+
+/// A leftover F1 `&[u32]` is the same `{data, len}` pair.
+#[test]
+fn f1_slice_iter_into_rev_is_rejected() {
+    let u32_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
+    let msg = slice_iter_into_adapter_error(u32_ty, "rev", false);
+    assert!(
+        msg.contains(
+            "pair slice passed to or returned from core::iter::traits::iterator::Iterator::rev"
+        ),
+        "{msg}"
+    );
+}
+
+/// `slice::Iter::enumerate` has its own lowering (`builtin.py`
+/// `builtin_enumerate`), so the F1 iterator reaches it.
+#[test]
+fn f1_slice_iter_into_enumerate_keeps_its_lowering() {
+    let u32_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
+    let path = ["core", "slice", "iter", "Iter", "enumerate"];
+    let graph = lower_slice_iter_into_adapter(u32_ty, &path, false)
+        .expect("lower slice::Iter<u32>::enumerate");
+    let enumerated = window_graph_ops(&graph).iter().any(|op| match &op.kind {
+        crate::model::OpKind::Call {
+            target: crate::model::CallTarget::FunctionPath { segments, .. },
+            args,
+            ..
+        } => args.len() == 1 && crate::front::iter_next::is_slice_iter_enumerate_segments(segments),
+        _ => false,
+    });
+    assert!(enumerated, "graph={}", graph.dump());
+}
+
+/// A callee that declares `&[i64]` takes both words
+/// (`callparse.py` `getrinputs`).
+#[test]
+fn residual_taking_i64_slice_passes_both_words() {
+    let slice_ty = serde_json::json!({"Ref": ["Erased", {"Slice": [i64_ty(), null]}, "Shared"]});
+    let n = window_usize();
+    let helper = window_opaque_fun(
+        1,
+        &["fixture", "use_i64_slice"],
+        vec![slice_ty.clone()],
+        n.clone(),
+    );
+    let (unwind, ret) = window_unwind_and_return_blocks();
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "residual_taking_i64_slice"], true),
+        "signature": {"is_unsafe": false, "inputs": [slice_ty.clone()], "output": n},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 1, "locals": [
+                window_local(0, &n),
+                window_local(1, &slice_ty)
+            ]},
+            "body": [
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 1},
+                            "generics": window_empty_generics()
+                        }},
+                        "args": [
+                            {"Read": window_place(serde_json::json!({"Local": 1}), &slice_ty)}
+                        ]}, "dest": window_place(serde_json::json!({"Local": 0}), &n), "target": 2, "on_unwind": 1}}}
+                },
+                unwind,
+                ret
+            ]
+        }}
+    });
+    let llbc = window_llbc(vec![], vec![caller, helper]);
+    let graph = crate::test_support::lower_function(&llbc, "residual_taking_i64_slice")
+        .expect("lower residual taking &[i64]");
+    let two_word = window_graph_ops(&graph).iter().any(|op| match &op.kind {
+        crate::model::OpKind::Call {
+            target: crate::model::CallTarget::FunctionPath { segments, .. },
+            args,
+            ..
+        } if segments.last().map(String::as_str) == Some("use_i64_slice") => args.len() == 2,
+        _ => false,
+    });
+    assert!(
+        two_word,
+        "residual taking &[i64] is (ptr, len); graph={}",
         graph.dump()
     );
 }
@@ -37153,6 +41736,37 @@ fn scalar_same_width_signedness_cast_emits_convert_from_to_ops() {
         "i32 as i64 keeps the widening alias; graph={}",
         i32_as_i64.dump()
     );
+}
+
+fn leftover_f1_index_item_lltype(
+    graph: &crate::model::FunctionGraph,
+) -> Option<crate::translator::rtyper::lltypesystem::lltype::LowLevelType> {
+    use crate::flowspace::model::ConstValue;
+    use crate::translator::rtyper::lltypesystem::lltype::{LowLevelType, PtrTarget};
+    graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .find_map(|op| {
+            let OpKind::Call { args, .. } = &op.kind else {
+                return None;
+            };
+            args.iter().find_map(|arg| {
+                let crate::model::LinkArg::Const(c) = arg else {
+                    return None;
+                };
+                let ConstValue::LowLevelType(ty) = &c.value else {
+                    return None;
+                };
+                match ty.as_ref() {
+                    LowLevelType::Ptr(ptr) => match &ptr.TO {
+                        PtrTarget::Array(arr) => Some(arr.OF.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            })
+        })
 }
 
 fn rffi_cast_restype(
@@ -68599,6 +73213,8 @@ pub(in crate::front::mir) fn some_ctor_shape() -> super::AggregateShape {
             window: false,
             dyn_fat: false,
             pair_slice: false,
+            fat_struct: false,
+            list_ref: false,
             tagged_raw_option: false,
             tagged_int_option: None,
             raw_u8: false,
@@ -68660,6 +73276,8 @@ pub(in crate::front::mir) fn ok_ctor_shape() -> super::AggregateShape {
             window: false,
             dyn_fat: false,
             pair_slice: false,
+            fat_struct: false,
+            list_ref: false,
             tagged_raw_option: false,
             tagged_int_option: None,
             raw_u8: false,
@@ -83036,6 +87654,7 @@ fn mut_raw_pointer_field_borrow_cleanup_runs_on_the_exception_edge() {
         &r,
         "<u8,PyError>",
         &ValueType::Int,
+        None,
         None,
         None,
     )

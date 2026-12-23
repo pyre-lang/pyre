@@ -845,7 +845,7 @@ pub(in crate::front::mir) fn extract_fmt_chain(
 /// Mark `var` as rstr `STR` (`Ptr(STR)` / `rpy_string`). `__str_const`,
 /// `str` (`ll_str`) and `add` (`ll_strconcat`) produce that struct, not a
 /// Rust-heap `String`.
-pub(in crate::front::mir) fn stamp_as_rstr_str(var: &Variable) {
+pub(crate) fn stamp_as_rstr_str(var: &Variable) {
     use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
     FunctionGraph::set_concretetype_of_inline(var, crate::model::ConcreteType::GcRef);
     var.set_concretetype(Some(STRPTR.clone()));
@@ -1057,6 +1057,73 @@ fn value_type_is_rust_heap_vec_string(ty: &crate::model::ValueType) -> bool {
     matches!(ty, crate::model::ValueType::Ref(Some(root)) if class_root_is_rust_heap_vec_string(root))
 }
 
+/// Residual `String` return (`rmodel.py` `Repr.rtype_str`).
+/// `CallResidual` has no `result_ty`; the dest annotation is the
+/// declared return. `valuetype_to_someshell` of a rust-heap `String`
+/// `Ref` is `SomeString` (`str_family_ref_shell`;
+/// `annotator/model.py` `SomeString`), not `SomeInstance`.
+/// Stamp `Ptr(Struct("String"))` so residual matching peels `_name`
+/// (`is_rust_heap_string_root`); a naked `Struct` is not a register
+/// kind (`history.py` `getkind`). `SomeString` alone is `Ptr(STR)`.
+pub(crate) fn stamp_rust_heap_string_dest_annotation(
+    dest: &crate::flowspace::model::Variable,
+    result_ty: &crate::model::ValueType,
+) {
+    if !value_type_is_rust_heap_string(result_ty) {
+        return;
+    }
+    if residual_result_is_rust_heap_string(dest) {
+        return;
+    }
+    if let Some(shell) = crate::codewriter::annotation_state::valuetype_to_someshell(result_ty) {
+        *dest.annotation.borrow_mut() = Some(std::rc::Rc::new(shell));
+    }
+    dest.set_concretetype(Some(rust_heap_string_ptr_lltype()));
+}
+
+fn rust_heap_string_ptr_lltype() -> crate::translator::rtyper::lltypesystem::lltype::LowLevelType {
+    use crate::translator::rtyper::lltypesystem::lltype::{LowLevelType, Ptr, PtrTarget, Struct};
+    LowLevelType::Ptr(Box::new(Ptr {
+        TO: PtrTarget::Struct(Struct::gc("String", vec![])),
+    }))
+}
+
+/// Rust-heap `{cap, ptr, len}` `String` from the lowleveltype STRUCT
+/// `_name` (`StringRepr.lowleveltype` is `Ptr(STR)`, not this struct).
+fn lltype_is_rust_heap_string(
+    ll: Option<&crate::translator::rtyper::lltypesystem::lltype::LowLevelType>,
+) -> bool {
+    use crate::translator::rtyper::lltypesystem::lltype::{LowLevelType, PtrTarget};
+    match ll {
+        Some(LowLevelType::Ptr(p)) => match &p.TO {
+            PtrTarget::Struct(st) => is_rust_heap_string_root(&st._name),
+            PtrTarget::ForwardReference(fwd) => fwd.resolved().is_some_and(|resolved| {
+                matches!(resolved, LowLevelType::Struct(st) if is_rust_heap_string_root(&st._name))
+            }),
+            _ => false,
+        },
+        Some(LowLevelType::Struct(st)) => is_rust_heap_string_root(&st._name),
+        _ => false,
+    }
+}
+
+fn residual_result_is_rust_heap_string(result: &crate::flowspace::model::Variable) -> bool {
+    if lltype_is_rust_heap_string(result.concretetype().as_ref()) {
+        return true;
+    }
+    result
+        .annotation
+        .borrow()
+        .as_ref()
+        .is_some_and(|ann| match &**ann {
+            crate::annotator::model::SomeValue::Instance(inst) => inst
+                .classdef
+                .as_ref()
+                .is_some_and(|cd| is_rust_heap_string_root(&cd.borrow().name)),
+            _ => false,
+        })
+}
+
 pub(in crate::front::mir) fn producer_is_rust_heap_string(
     graph: &FunctionGraph,
     var: &crate::flowspace::model::Variable,
@@ -1079,7 +1146,20 @@ pub(in crate::front::mir) fn producer_is_rust_heap_string(
         OpKind::UnaryOp { result_ty, .. }
         | OpKind::BinOp { result_ty, .. }
         | OpKind::Call { result_ty, .. } => value_type_is_rust_heap_string(result_ty),
-        OpKind::FieldRead { ty, .. } => value_type_is_rust_heap_string(ty),
+        OpKind::FieldRead { ty, field, .. } => {
+            value_type_is_rust_heap_string(ty)
+                || field.owner_root.as_deref().is_some_and(|owner| {
+                    crate::front::mir::positional_item_value_type(owner, &field.name)
+                        .as_ref()
+                        .is_some_and(value_type_is_rust_heap_string)
+                })
+        }
+        OpKind::CallResidual {
+            result_kind: 'r', ..
+        } => op
+            .result
+            .as_ref()
+            .is_some_and(residual_result_is_rust_heap_string),
         _ => false,
     }
 }
@@ -1091,7 +1171,7 @@ pub(crate) fn interpolant_is_rust_heap_string(
     var: &crate::flowspace::model::Variable,
 ) -> bool {
     use crate::model::LinkArg;
-    if producer_is_rust_heap_string(graph, var) {
+    if residual_result_is_rust_heap_string(var) || producer_is_rust_heap_string(graph, var) {
         return true;
     }
     let Some((owner, pos)) = graph.blocks.iter().find_map(|block| {

@@ -4861,7 +4861,8 @@ pub fn translate_op(
             // `getattr` then the same word `getitem`
             // (`rclass.py` `InstanceRepr.getfield`).
             let dyn_fat_or_raw_slice = field_spelling_is_dyn_fat(call_registry, field)
-                || field_is_raw_owner_boxed_slice(call_registry, field);
+                || field_is_raw_owner_boxed_slice(call_registry, field)
+                || field_is_address_pair(call_registry, field);
             let extract_fat_word = match field.vec_part {
                 Some(crate::model::VecFieldPart::FatMeta) => Some(true),
                 Some(crate::model::VecFieldPart::FatLen)
@@ -8034,6 +8035,18 @@ fn field_spelling_is_dyn_fat(
         || majit_ir::descr::is_option_of_u8_window_spelling(&ty)
 }
 
+/// A slice field that is a data word and a length word
+/// (`bookkeeper::address_pair_annotation`), so FatData / FatLen are
+/// `getitem` of that pair (`rtuple.py` `rtype_getitem`) and a store of
+/// both is one `newtuple`.
+fn field_is_address_pair(
+    call_registry: &crate::translator::rtyper::call_registry::CallRegistry,
+    field: &crate::model::FieldDescriptor,
+) -> bool {
+    projected_owner_field_spelling(call_registry, field)
+        .is_some_and(|ty| crate::annotator::bookkeeper::address_pair_annotation(&ty).is_some())
+}
+
 /// A `Box<[T]>` field of an `_alloc_flavor_ = "raw"` owner: the bookkeeper
 /// annotates it as the raw two-word pair
 /// (`bookkeeper::raw_owner_boxed_slice_annotation`), so its FatData /
@@ -8661,6 +8674,7 @@ fn function_graph_to_flowspace_inner(
             .collect();
         let is_window_field = |field: &crate::model::FieldDescriptor| -> bool {
             field_spelling_is_dyn_fat(call_registry, field)
+                || field_is_address_pair(call_registry, field)
         };
         let window_pairs = window_field_write_pairs(&legacy_block.operations, &is_window_field);
         let vec_header_writes = vec_header_field_writes(&legacy_block.operations);
@@ -18909,6 +18923,39 @@ mod tests {
                     .all(|op| getattr_attr_bytes(op) != Some(b"__pos_1".as_slice())),
                 "SomeTuple has no __pos_1 attribute: {translated:?}"
             );
+        }
+    }
+
+    /// Both words of a `Box<[CodeUnit]>` field are `getitem` of the
+    /// attribute's pair (`rtuple.py` `rtype_getitem`), and so are those of
+    /// a tuple item of that class.
+    #[test]
+    fn translate_op_address_pair_field_words_are_getitem() {
+        let fields = call_registry_with_struct_field(
+            "CodeUnits",
+            "units",
+            "UnsafeCell<Box<[bytecode::CodeUnit]>>",
+        );
+        let tuples = call_registry_with_live_struct_fields();
+        for (registry, owner, name, first) in [
+            (&fields, "CodeUnits", "units", "getattr"),
+            (&tuples, "Tuple<u64,&[u32]>", "__pos_1", "getitem"),
+        ] {
+            for (part, ty, metadata) in [
+                (
+                    crate::model::VecFieldPart::FatData,
+                    ValueType::Unsigned,
+                    false,
+                ),
+                (crate::model::VecFieldPart::FatLen, ValueType::Int, true),
+            ] {
+                let field = crate::model::FieldDescriptor::new(name, Some(owner.into()))
+                    .with_vec_part(part);
+                let translated = translate_field_read(field, ty, registry);
+                let names: Vec<&str> = translated.iter().map(|op| op.opname.as_str()).collect();
+                assert_eq!(names, vec![first, "getitem"], "{owner}.{name}");
+                assert_eq!(getitem_index(&translated[1]), fat_dyn_word_index(metadata));
+            }
         }
     }
 

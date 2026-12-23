@@ -13207,6 +13207,153 @@ fn window_local_len_shadow(block_u8: bool, str_view: bool, list_view: bool) -> O
     )[0]
 }
 
+fn u32_shared_slice() -> serde_json::Value {
+    let u32_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
+    serde_json::json!({"Ref": ["Erased", {"Slice": [u32_ty, null]}, "Shared"]})
+}
+
+fn u32_slice_local_len_shadow(arg_count: u64, n_locals: usize, index: usize) -> Option<usize> {
+    let slice = u32_shared_slice();
+    let usize_ty = window_usize();
+    let mut locals = Vec::new();
+    for i in 0..n_locals {
+        let ty = if i == index {
+            slice.clone()
+        } else {
+            usize_ty.clone()
+        };
+        locals.push(window_local(i as u64, &ty));
+    }
+    let locals: majit_charon_reader::ullbc::Locals = serde_json::from_value(serde_json::json!({
+        "arg_count": arg_count,
+        "locals": locals
+    }))
+    .expect("u32 slice Locals");
+    let llbc = window_llbc(vec![], vec![]);
+    let none = vec![false; n_locals];
+    super::pair_len_shadows_of(
+        &locals,
+        &llbc,
+        &none,
+        &none,
+        &none,
+        &[],
+        &none,
+        &none,
+        crate::ErrorCarrierSpec::default(),
+    )[index]
+}
+
+/// Leftover F1 `&[u32]` is `{data, len}` from the declared type
+/// (`rmodel.py` `Repr`; `callparse.py` `getrinputs` / `getrresult`):
+/// parameters, return local 0, and body locals.
+#[test]
+fn f1_u32_slice_body_local_has_length_shadow() {
+    assert!(
+        u32_slice_local_len_shadow(1, 3, 2).is_some(),
+        "body-local &[u32] has a length shadow"
+    );
+    assert!(
+        u32_slice_local_len_shadow(1, 2, 1).is_some(),
+        "parameter &[u32] has a length shadow"
+    );
+    assert!(
+        u32_slice_local_len_shadow(1, 2, 0).is_some(),
+        "leftover F1 return local takes the length slot"
+    );
+}
+
+/// Leftover F1 `{data, len}` is Address data (`two_word_fat_struct`),
+/// not a GC window owner (`objectmodel.keepalive_until_here`).
+#[test]
+fn f1_u32_slice_body_local_has_no_owner_shadow() {
+    let slice = u32_shared_slice();
+    let usize_ty = window_usize();
+    let n_locals = 3;
+    let index = 2;
+    let mut locals = Vec::new();
+    for i in 0..n_locals {
+        let ty = if i == index {
+            slice.clone()
+        } else {
+            usize_ty.clone()
+        };
+        locals.push(window_local(i as u64, &ty));
+    }
+    let locals: majit_charon_reader::ullbc::Locals = serde_json::from_value(serde_json::json!({
+        "arg_count": 1,
+        "locals": locals
+    }))
+    .expect("u32 slice Locals");
+    let llbc = window_llbc(vec![], vec![]);
+    let none = vec![false; n_locals];
+    let spec = crate::ErrorCarrierSpec::default();
+    let len_shadow =
+        super::pair_len_shadows_of(&locals, &llbc, &none, &none, &none, &[], &none, &none, spec);
+    assert!(
+        len_shadow[index].is_some(),
+        "body-local &[u32] has a length shadow"
+    );
+    let owner_start = n_locals + len_shadow.iter().flatten().count();
+    let owner_shadow = super::pair_owner_shadows_of(&locals, &llbc, &len_shadow, spec, owner_start);
+    assert_eq!(
+        owner_shadow[index], None,
+        "leftover F1 &[u32] has no GC owner shadow"
+    );
+}
+
+fn option_u32_slice_local_len_shadow() -> Option<usize> {
+    let slice = u32_shared_slice();
+    let option_ty = option_adt_node(0, slice.clone());
+    let locals: majit_charon_reader::ullbc::Locals = serde_json::from_value(serde_json::json!({
+        "arg_count": 1,
+        "locals": [window_local(0, &option_ty), window_local(1, &option_ty)]
+    }))
+    .expect("Option<&[u32]> Locals");
+    let option_decl = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["core", "option", "Option"], false),
+        "kind": {"Enum": [
+            {
+                "name": "None",
+                "fields": [],
+                "discriminant": {"Scalar": {"Unsigned": ["Usize", "0"]}}
+            },
+            {
+                "name": "Some",
+                "fields": [{
+                    "name": null,
+                    "ty": slice,
+                    "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}
+                }],
+                "discriminant": {"Scalar": {"Unsigned": ["Usize", "1"]}}
+            }
+        ]}
+    });
+    let llbc = window_llbc(vec![option_decl], vec![]);
+    super::pair_len_shadows_of(
+        &locals,
+        &llbc,
+        &[false, false],
+        &[false, false],
+        &[false, false],
+        &[],
+        &[false, false],
+        &[false, false],
+        crate::ErrorCarrierSpec::default(),
+    )[1]
+}
+
+/// `Option<&[u32]>` is `{data, len}` from the payload type
+/// (`rtuple.py` `TupleRepr.getitem_internal`).
+#[test]
+fn f1_option_u32_slice_param_has_length_shadow() {
+    assert!(
+        option_u32_slice_local_len_shadow().is_some(),
+        "parameter Option<&[u32]> has a length shadow"
+    );
+}
+
 /// A `&[u8]` window that is also a BytesBlock / STR `as_bytes` view
 /// stays one `Ptr(STR)` word (`rstr.py` `STR`): no length shadow.
 #[test]
@@ -35593,6 +35740,53 @@ fn registered_gc_ptr_gcrefopaque_has_no_class_root() {
             None,
         ),
         None
+    );
+}
+
+/// A residual `&[u32]` / `Option<&[u32]>` result is its data address, so the
+/// stub is the `"u64"` integer and names no list. A string item keeps the
+/// list container root.
+#[test]
+fn residual_address_pair_result_is_an_integer_stub() {
+    let llbc = kwargs_unerase_cast_llbc(true);
+    let gc = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
+    let empty = std::collections::HashSet::<String>::new();
+    let slice_of = |item: serde_json::Value| {
+        serde_json::from_value::<TyRef>(serde_json::json!({
+            "Value": [0, {"Ref": ["Erased", {"Slice": [item, null]}, "Shared"]}]
+        }))
+        .expect("fixture TyRef")
+    };
+    let stub = |ty: &TyRef| {
+        (
+            dont_look_inside_return_token(
+                ty,
+                &llbc,
+                crate::ErrorCarrierSpec::default(),
+                &gc,
+                &empty,
+                None,
+            ),
+            super::dont_look_inside_return_container_root(
+                ty,
+                &llbc,
+                crate::ErrorCarrierSpec::default(),
+                &gc,
+                None,
+            ),
+        )
+    };
+    let words = slice_of(serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}}));
+    assert_eq!(stub(&words), (Some("u64".to_string()), None));
+    let strs = slice_of(serde_json::json!({"Ref": [
+        "Erased",
+        {"Adt": {"builtin": "Str", "generics": empty_generics()}},
+        "Shared"
+    ]}));
+    assert!(
+        stub(&strs).1.is_some(),
+        "a list of strings keeps its container root, got {:?}",
+        stub(&strs)
     );
 }
 

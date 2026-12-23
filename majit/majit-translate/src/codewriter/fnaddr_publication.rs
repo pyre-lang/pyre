@@ -989,6 +989,14 @@ fn peeled_result_ty(ty: &TyShape) -> &TyShape {
     }
 }
 
+/// Whether the residual entry of a callee returning `output` stores the
+/// length (or vtable) word through the caller's `ret_len_slot`. The other
+/// two-word results have no conversion ([`plan_adapter`] refuses them), so
+/// no residual entry writes the slot.
+pub fn residual_result_stores_ret_len(output: &TyShape) -> bool {
+    fat_pair_result(peeled_result_ty(output)).is_ok()
+}
+
 /// GC list/tuple/STR constructors live in `pyre_object`.
 pub fn result_needs_gc_ctor(result: &ResultConversion) -> bool {
     match result {
@@ -1351,7 +1359,7 @@ fn fat_pair_result(ty: &TyShape) -> Result<ResultConversion, &'static str> {
         t if is_wtf8_adt(t) => Ok(ResultConversion::SliceOut {
             elem: SliceElem::Wtf8,
         }),
-        TyShape::Other | TyShape::Adt { .. } => Ok(ResultConversion::FatDynOut),
+        TyShape::Dyn | TyShape::Other | TyShape::Adt { .. } => Ok(ResultConversion::FatDynOut),
         _ => Err("ret-shape"),
     }
 }
@@ -3897,6 +3905,54 @@ mod tests {
         );
         assert_eq!(plan.arg_abi, "ww");
         assert_eq!(plan.result_abi, 'w');
+    }
+
+    /// [`residual_result_stores_ret_len`] and [`plan_adapter`] answer from
+    /// one conversion: a result the first refuses gets no adapter.
+    #[test]
+    fn a_result_without_a_length_store_has_no_adapter() {
+        let option_slice = TyShape::Adt {
+            path: "core::option::Option".to_string(),
+            args: vec![slice_ref(u8_ty())],
+            unsized_pointee_field: false,
+        };
+        let aggregate_slice = slice_ref(TyShape::Adt {
+            path: "example::Wide".to_string(),
+            args: Vec::new(),
+            unsized_pointee_field: false,
+        });
+        for (output, stores) in [
+            (slice_ref(u8_ty()), true),
+            (dyn_ref(), true),
+            (
+                TyShape::Ref {
+                    mutable: false,
+                    sized: false,
+                    pointee: Box::new(TyShape::Dyn),
+                },
+                true,
+            ),
+            (option_slice, false),
+            (aggregate_slice, false),
+        ] {
+            assert_eq!(
+                residual_result_stores_ret_len(&output),
+                stores,
+                "{output:?}"
+            );
+            let plan = plan_adapter(&target(
+                "ww>w",
+                decl(vec![raw_ptr()], output.clone(), false),
+                LoweredSignature {
+                    args: vec!['r', 'i'],
+                    result: 'i',
+                    exception_transformed: false,
+                    source_params: Some(vec![SourceParamSlot::Word { class: 'r' }]),
+                },
+                false,
+            ));
+            assert_eq!(plan.is_ok(), stores, "{output:?}: {plan:?}");
+        }
     }
 
     #[test]

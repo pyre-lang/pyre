@@ -6732,6 +6732,21 @@ impl<'a> Lowering<'a> {
         self.ensure_window_ccharp(mir_bb, addr)
     }
 
+    /// Item-stride `data + i*sizeof(T)` of leftover F1 `&[T]`
+    /// (`jtransform.py` `rewrite_op_direct_ptradd`; `rlist.py`
+    /// `ll_getitem_fast`).
+    pub(in crate::front::mir) fn leftover_f1_item_ptr_add(
+        &mut self,
+        mir_bb: usize,
+        ptr: Variable,
+        count: Variable,
+        item_bytes: i64,
+    ) -> Variable {
+        let bb_id = self.emit_bb(mir_bb);
+        let item = item_lltype_for_size(item_bytes);
+        push_direct_ptradd(&mut self.graph, bb_id, ptr, count, &item)
+    }
+
     /// Base of `xs[i]` whose item is a window byte (`s[i]` or `(*s)[i]`).
     pub(in crate::front::mir) fn place_is_window_index_base(&self, place: &Place) -> bool {
         if self.place_is_list_view(place) {
@@ -7150,6 +7165,69 @@ impl<'a> Lowering<'a> {
         Ok((ptr, len))
     }
 
+    /// Subslice of a shared F1 fat `&[T]`: `{data + start, end - start}`
+    /// with item stride `item_bytes` (`rffi.ptradd` / `item_lltype_for_size`;
+    /// `rtuple.py` `TupleRepr` keeps both words).
+    pub(in crate::front::mir) fn fat_ref_subslice(
+        &mut self,
+        mir_bb: usize,
+        ptr: Variable,
+        len: Variable,
+        range: &Variable,
+        range_is_full: bool,
+        checked: bool,
+        item_bytes: i64,
+    ) -> Result<(Variable, Variable), LowerError> {
+        if range_is_full {
+            return Ok((ptr, len));
+        }
+        let (start, end) = if let Some(site) = self
+            .slice_index_range_sites
+            .iter()
+            .find(|site| site.range_result == *range)
+        {
+            (Some(site.start.clone()), site.end.clone())
+        } else if let Some(site) = self
+            .slice_index_rangefrom_sites
+            .iter()
+            .find(|site| site.range_result == *range)
+        {
+            (Some(site.start.clone()), len.clone())
+        } else if let Some(site) = self
+            .slice_index_rangeto_sites
+            .iter()
+            .find(|site| site.range_result == *range)
+        {
+            (None, site.end.clone())
+        } else {
+            return Err(LowerError::Unsupported(format!(
+                "bb{mir_bb}: F1 fat slice subslice by a range this body did not build"
+            )));
+        };
+        let Some(start) = start else {
+            if !checked {
+                return Ok((ptr, end));
+            }
+            let in_bounds = self.emit_uint_binop(mir_bb, "le", end.clone(), len);
+            let carried = self.fork_in_bounds(mir_bb, in_bounds, &[ptr, end])?;
+            return Ok((carried[0].clone(), carried[1].clone()));
+        };
+        let (ptr, start, end) = if checked {
+            let start_le_end = self.emit_uint_binop(mir_bb, "le", start.clone(), end.clone());
+            let end_le_len = self.emit_uint_binop(mir_bb, "le", end.clone(), len);
+            let in_bounds = self.emit_uint_binop(mir_bb, "bitand", start_le_end, end_le_len);
+            let carried = self.fork_in_bounds(mir_bb, in_bounds, &[ptr, start, end])?;
+            (carried[0].clone(), carried[1].clone(), carried[2].clone())
+        } else {
+            (ptr, start, end)
+        };
+        let bb_id = self.emit_bb(mir_bb);
+        let item = item_lltype_for_size(item_bytes);
+        let ptr = push_direct_ptradd(&mut self.graph, bb_id, ptr, start.clone(), &item);
+        let len = self.emit_uint_binop(mir_bb, "sub", end, start);
+        Ok((ptr, len))
+    }
+
     /// True when `range` is a `Range` / `RangeFrom` / `RangeTo` this
     /// body constructed (`slice_index.py` records the bounds at the
     /// constructor, then `ll_stringslice` consumes them).
@@ -7341,16 +7419,11 @@ impl<'a> Lowering<'a> {
         // the caller allocates `ret_len_slot_local` (`SLICE_LEN_SLOT_NEW`),
         // passes it, and reads the length (`SLICE_LEN_SLOT_TAKE`). Same
         // path as `lower_pair_call` residual pair-return.
-        if regular_call_fun_decl_id(&reg.kind)
+        if let Some(fd) = regular_call_fun_decl_id(&reg.kind)
             .and_then(|id| self.llbc.fn_by_id(id))
-            .is_some_and(|fd| self.pair_or_window_fun_inputs(fd, &reg.generics).1)
+            .filter(|fd| self.pair_or_window_fun_inputs(fd, &reg.generics).1)
         {
-            let slot = self.emit_path_call(
-                mir_bb,
-                majit_ir::rvec::SLICE_LEN_SLOT_NEW,
-                vec![],
-                ValueType::Unsigned,
-            );
+            let slot = self.emit_return_len_slot(mir_bb, fd)?;
             let target_op = self.pair_call_target(
                 mir_bb,
                 reg,
@@ -7428,6 +7501,38 @@ impl<'a> Lowering<'a> {
             ValueType::Unsigned,
             ValueType::Int,
             Some(false),
+        )
+    }
+
+    /// Two `FieldWrite`s of an F1 fat pair into `{data, len}` of the same
+    /// field (`rtuple.py` `TupleRepr` items of `two_word_fat_struct`).
+    pub(in crate::front::mir) fn emit_f1_field_write(
+        &mut self,
+        mir_bb: usize,
+        inner: Place,
+        elem: ProjectionElem,
+        ptr: Variable,
+        len: Variable,
+        dest_ty: &TyRef,
+    ) -> Result<(), LowerError> {
+        let owner_gc = if tyref_is_u8_window(dest_ty, self.llbc) {
+            Some(false)
+        } else {
+            None
+        };
+        let data_ty =
+            f1_field_fat_data_value_type(tyref_f1_fat_data_keeps_list_ref(dest_ty, self.llbc));
+        self.emit_fat_pair_field_write(
+            mir_bb,
+            inner,
+            elem,
+            ptr,
+            len,
+            crate::model::VecFieldPart::FatData,
+            crate::model::VecFieldPart::FatLen,
+            data_ty,
+            ValueType::Int,
+            owner_gc,
         )
     }
 
@@ -13087,7 +13192,11 @@ impl<'a> Lowering<'a> {
     /// FatLen sibling of the FatData / `cast_int_to_ptr` producer.
     /// Window length is `rffi.get_nonmovingbuffer`'s integer
     /// (`jtransform.py` `rewrite_op_getarraysize` is the GcArray rewrite).
-    fn window_len_of_data_word(&mut self, bb_id: BlockId, data: &Variable) -> Option<Variable> {
+    pub(in crate::front::mir) fn window_len_of_data_word(
+        &mut self,
+        bb_id: BlockId,
+        data: &Variable,
+    ) -> Option<Variable> {
         if let Some(len) = self.window_len_companion(data) {
             return Some(len);
         }
@@ -13199,14 +13308,24 @@ impl<'a> Lowering<'a> {
         is_string_byte_view: bool,
         is_list_view: bool,
         array_type_id: Option<String>,
-    ) -> Variable {
+    ) -> Result<Variable, LowerError> {
         self.release_declared_vable_array_address(base);
         // Object-pointer slices keep `ArrayLen` of the `[PyObject]`
         // GcArray (`slice_object_array_type_id`). A CCHARP / FatData
         // receiver is the window data word.
         if !is_string_byte_view && !is_list_view && array_type_id.is_none() {
             if let Some(len) = self.window_len_of_data_word(bb_id, base) {
-                return len;
+                return Ok(len);
+            }
+            // Leftover F1 data is Address (`history.py` `getkind` →
+            // `'int'`). `arraylen_gc` is a GcArray header read
+            // (`jtransform.py` `rewrite_op_getarraysize`).
+            if crate::model::FunctionGraph::concretetype_of(base)
+                == crate::model::ConcreteType::Signed
+            {
+                return Err(LowerError::Unsupported(format!(
+                    "block {bb_id:?}: leftover F1 length without a length word"
+                )));
             }
         }
         let res = self
@@ -13263,7 +13382,7 @@ impl<'a> Lowering<'a> {
             result: Some(res.clone()),
             kind,
         });
-        res
+        Ok(res)
     }
 
     /// ARRAY identity of a `<[T]>::len` / `is_empty` receiver whose `T` is

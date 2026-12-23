@@ -307,6 +307,27 @@ impl<'a> Lowering<'a> {
                 return Ok(());
             }
         }
+        // Leftover-F1 dest of `UnsafeCell<Box<[T]>>::deref` is the field
+        // `{data, len}` (`rtuple.py` `TupleRepr.getitem_internal`). Take
+        // that arm before `is_pair_call` residualizes the Deref.
+        if let CallFunc::Regular(reg) = &call.func {
+            let first_arg_ty = call.args.first().and_then(operand_tyref);
+            let arg_locals: Vec<Option<usize>> =
+                call.args.iter().map(|op| operand_local(Some(op))).collect();
+            if call.args.len() == 1
+                && self.try_lower_unsafecell_slice_deref(
+                    mir_bb,
+                    reg,
+                    &arg_locals,
+                    first_arg_ty,
+                    &call.dest.ty,
+                    dest_local,
+                    target,
+                )?
+            {
+                return Ok(());
+            }
+        }
         if self.is_pair_call(&call, dest_local) {
             return self.lower_pair_call(mir_bb, call, dest_local, target);
         }
@@ -399,6 +420,17 @@ impl<'a> Lowering<'a> {
         // (`lowlevel_string.rs` `jit_ll_str_from_rust_string`).
         let string_return_is_ll_str = tyref_is_rust_heap_string(dest_class_ty, self.llbc)
             && callee_fd.is_some_and(|fd| fun_decl_string_return_is_ll_str_identity(self.llbc, fd));
+        // Declared `&str` / `Option<&str>` is one `Ptr(STR)` word
+        // (`rstr.py` `StringRepr.lowleveltype`). Stamp from the dest
+        // type, not from whether the Call later inlines: `InlineCall`
+        // has no `result_ty`, so leftover `str` reads the dest lltype.
+        let dest_is_rstr_str = string_return_is_ll_str
+            || tyref_is_w1_str(dest_class_ty, self.llbc)
+            || dont_look_inside_return_is_str(
+                dest_class_ty,
+                self.llbc,
+                self.static_addrs.error_carrier,
+            );
         let result_ty = if is_unit_type(&call.dest.ty, self.llbc) {
             ValueType::Void
         } else if callee_is_std_alloc_raw {
@@ -417,7 +449,7 @@ impl<'a> Lowering<'a> {
             && let Some(raw) = raw_scalar_address_value_type(&call.dest.ty, self.llbc)
         {
             raw
-        } else if string_return_is_ll_str {
+        } else if dest_is_rstr_str {
             ValueType::Str
         } else {
             self.value_type_of(dest_class_ty)
@@ -920,32 +952,46 @@ impl<'a> Lowering<'a> {
         // `ClassRepr.getvtable`). A generic translation subject is
         // substituted with the call's `generics.types` (`hash_of<Q>` with
         // `Q = [u8]` → `&[u8]`). Generic `core::slice::<Impl>::get` is
-        // opaque (no unstructured body) and still spells `&[T]`; splicing
-        // the window length there makes `pair_callee_decl` reject the
-        // call. Those sites keep the data word as the receiver and leave
-        // the length in the frame (`slice_get` reads it via FatLen / the
-        // recorded diamond). A trait-method receiver is the data word
+        // opaque (no unstructured body) and still spells `&[T]`: a u8
+        // window keeps the data word as the receiver there, and a leftover
+        // F1 slice passes both words (`pair_callee_decl` reads the formal at
+        // the call's type arguments). A trait-method receiver is the data word
         // even when the call-site operand is fat dyn: the vtable word
         // selects the function (`MethodsPBCRepr` / `indirect_call`).
         let dest_is_fat_dyn = tyref_is_fat_dyn(&call.dest.ty, self.llbc);
-        let (pair_input_is_pair_or_window, callee_output_is_pair): (Vec<bool>, bool) =
-            match &call.func {
-                CallFunc::Regular(reg) => regular_call_fun_decl_id(&reg.kind)
-                    .and_then(|id| self.llbc.fn_by_id(id))
-                    .map(|fd| {
-                        let (inputs, output) = self.pair_or_window_fun_inputs(fd, &reg.generics);
-                        (
-                            inputs,
-                            output
-                                && fd.is_global_initializer().is_none()
-                                && !fundecl_is_promoted_const(fd),
-                        )
-                    })
-                    .unwrap_or_default(),
-                _ => (Vec::new(), false),
-            };
+        let dest_is_leftover_f1 = tyref_is_leftover_f1_slice_value(&call.dest.ty, self.llbc)
+            || tyref_option_payload_is_leftover_f1(&call.dest.ty, self.llbc)
+            || tyref_result_ok_is_leftover_f1(
+                &call.dest.ty,
+                self.llbc,
+                self.static_addrs.error_carrier,
+            );
+        let callee_decl = match &call.func {
+            CallFunc::Regular(reg) => regular_call_fun_decl_id(&reg.kind)
+                .and_then(|id| self.llbc.fn_by_id(id))
+                .map(|fd| (fd, &reg.generics)),
+            _ => None,
+        };
+        let (pair_input_is_pair_or_window, callee_output_is_pair): (Vec<bool>, bool) = callee_decl
+            .map(|(fd, generics)| {
+                let (inputs, output) = self.pair_or_window_fun_inputs(fd, generics);
+                (
+                    inputs,
+                    output
+                        && fd.is_global_initializer().is_none()
+                        && !fundecl_is_promoted_const(fd),
+                )
+            })
+            .unwrap_or_default();
+        let ret_len_callee = callee_decl
+            .map(|(fd, _)| fd)
+            .filter(|_| callee_output_is_pair);
         let callee_output_is_fat_dyn = callee_output_is_pair && dest_is_fat_dyn;
-        let callee_output_is_window = callee_output_is_pair && !dest_is_fat_dyn;
+        // Leftover F1 `{data, len}` is not a CCHARP window
+        // (`callparse.py` `getrresult` from the callee signature).
+        let callee_output_is_f1_pair = callee_output_is_pair && dest_is_leftover_f1;
+        let callee_output_is_window =
+            callee_output_is_pair && !dest_is_fat_dyn && !dest_is_leftover_f1;
         let tagged_option_inputs: Vec<bool> = match &call.func {
             CallFunc::Regular(reg) => regular_call_fun_decl_id(&reg.kind)
                 .and_then(|id| self.llbc.fn_by_id(id))
@@ -1015,7 +1061,21 @@ impl<'a> Lowering<'a> {
                 }
                 let src_is_window =
                     operand_tyref(&op).is_some_and(|ty| tyref_is_u8_window(ty, self.llbc));
-                if decl_wants_pair || !src_is_window || slice_len_or_is_empty {
+                // `callparse.py` `getrinputs` converts every argument to
+                // the callee's own Repr. The length travels with the
+                // pointer unless this front lowers the callee from the
+                // data word, so `pair_callee_decl` refuses a callee that
+                // declares no pair here: a generic `&[T]` is one word
+                // for every `T`.
+                let lowered_from_data_word = matches!(
+                    &call.func,
+                    CallFunc::Regular(reg)
+                        if self.f1_callee_lowers_from_data_word(reg, operand_tyref(&op))
+                );
+                if decl_wants_pair
+                    || slice_len_or_is_empty
+                    || !(src_is_window || lowered_from_data_word)
+                {
                     pair_lens.push((index, len));
                 }
                 let ptr = if src_is_window {
@@ -1276,6 +1336,35 @@ impl<'a> Lowering<'a> {
             .iter()
             .find(|(index, _)| *index == 0)
             .map(|(_, len)| len.clone());
+        // `first` / `last` / `get` of a leftover F1 receiver is
+        // `(data, len, ..)`. Their recorded diamonds bound by that length.
+        let f1_recv_words = usize::from(
+            window_recv_len.is_some()
+                && first_arg_ty
+                    .as_ref()
+                    .is_some_and(|ty| tyref_is_leftover_f1_slice_value(ty, self.llbc)),
+        );
+        // Their item is read at the descr of `T` (`rffi.py` `CArrayPtr`).
+        // Only a scalar is read: the referent of a cell or an atomic stays a
+        // place, so its call stays residual and returns the item address.
+        let f1_raw_item = first_arg_ty
+            .as_ref()
+            .filter(|_| f1_recv_words == 1)
+            .and_then(|ty| tyref_slice_elem(ty, self.llbc))
+            .and_then(|elem| {
+                primitive_scalar_cell_descr(
+                    &TyRef::Other(elem.clone().into()),
+                    self.llbc,
+                    self.gc_struct_ids,
+                )
+            })
+            .map(
+                |(item_ty, itemsize, is_item_signed)| crate::model::RawWordDescr {
+                    item_ty,
+                    itemsize,
+                    is_item_signed,
+                },
+            );
         // Full `name_path()` of a `CallKind::Fun` callee, captured for the
         // `Result<T, PyError>` scope decision at the `?`-diamond capture
         // site below: the built `CallTarget::Method` keeps only the leaf,
@@ -2498,10 +2587,9 @@ impl<'a> Lowering<'a> {
                     self.graph.set_goto(bb_id, target_bb, link_args);
                     return Ok(());
                 }
-                // `UnsafeCell<Box<[T]>>` (and the same cell wrapping a
-                // slice) has no runtime class. Deref is `getfield` of
-                // that unique field — the GC array Place `Index` already
-                // reads (`rclass.py` `getfield`, `rlist.py` `ll_len`).
+                // `UnsafeCell<Box<[T]>>` Deref of leftover F1 dest is
+                // handled before `is_pair_call`. Other dests keep this
+                // one-word field projection (`rclass.py` `getfield`).
                 if args.len() == 1
                     && self.try_lower_unsafecell_slice_deref(
                         mir_bb,
@@ -6353,6 +6441,11 @@ impl<'a> Lowering<'a> {
                 if args.len() == 1 && self.is_slice_is_empty(&reg) {
                     let str_family_len = first_arg_is_string_byte_view
                         || self.var_is_str_family_len_receiver(&args[0], first_arg_ty.as_ref());
+                    let leftover_f1_recv = first_arg_ty.as_ref().is_some_and(|ty| {
+                        tyref_is_leftover_f1_slice_value(ty, self.llbc)
+                            || tyref_is_leftover_f1_pair(ty, self.llbc)
+                            || tyref_is_leftover_f1_fat_box(ty, self.llbc)
+                    });
                     let fat_len = if str_family_len {
                         None
                     } else {
@@ -6362,6 +6455,13 @@ impl<'a> Lowering<'a> {
                         self.bind_array_view_len_in_block(bb_id, len_var)
                     } else if let Some(len_var) = fat_len {
                         len_var
+                    } else if leftover_f1_recv {
+                        self.window_len_of_data_word(bb_id, &args[0])
+                            .ok_or_else(|| {
+                                LowerError::Unsupported(format!(
+                                    "bb{mir_bb}: leftover F1 is_empty without a length word"
+                                ))
+                            })?
                     } else {
                         self.emit_slice_len(
                             bb_id,
@@ -6369,7 +6469,7 @@ impl<'a> Lowering<'a> {
                             str_family_len,
                             first_arg_is_list_view,
                             self.slice_object_array_type_id(&reg),
-                        )
+                        )?
                     };
                     self.emit_int_eq_zero(bb_id, dest_local, len);
                     let target_bb = self.block_id[target];
@@ -6391,6 +6491,11 @@ impl<'a> Lowering<'a> {
                     // a list view with no fat word in the graph (a parameter, a `Vec`) keeps `__len`.
                     let str_family_len = first_arg_is_string_byte_view
                         || self.var_is_str_family_len_receiver(&args[0], first_arg_ty.as_ref());
+                    let leftover_f1_recv = first_arg_ty.as_ref().is_some_and(|ty| {
+                        tyref_is_leftover_f1_slice_value(ty, self.llbc)
+                            || tyref_is_leftover_f1_pair(ty, self.llbc)
+                            || tyref_is_leftover_f1_fat_box(ty, self.llbc)
+                    });
                     let fat_len = if str_family_len {
                         None
                     } else {
@@ -6400,6 +6505,13 @@ impl<'a> Lowering<'a> {
                         self.bind_array_view_len_in_block(bb_id, len_var)
                     } else if let Some(len_var) = fat_len {
                         len_var
+                    } else if leftover_f1_recv {
+                        self.window_len_of_data_word(bb_id, &args[0])
+                            .ok_or_else(|| {
+                                LowerError::Unsupported(format!(
+                                    "bb{mir_bb}: leftover F1 slice::len without a length word"
+                                ))
+                            })?
                     } else {
                         self.emit_slice_len(
                             bb_id,
@@ -6407,7 +6519,7 @@ impl<'a> Lowering<'a> {
                             str_family_len,
                             first_arg_is_list_view,
                             self.slice_object_array_type_id(&reg),
-                        )
+                        )?
                     };
                     self.local_var[dest_local] = Some(LocalValue::One(res));
                     let target_bb = self.block_id[target];
@@ -8392,6 +8504,13 @@ impl<'a> Lowering<'a> {
                 }
                 {
                     self.refuse_borrowed_transparent_scalar_residual(mir_bb, &reg, &call_arg_tys)?;
+                    self.refuse_f1_slice_iter_residual(
+                        mir_bb,
+                        &reg,
+                        &segments,
+                        &call_arg_tys,
+                        &call_formals,
+                    )?;
                     // `jit::promote(x)` (and its `promote_string` /
                     // `promote_unicode` siblings) rewrites to the synthesised
                     // `hint_promote*` marker so the residual `OpKind::Call`
@@ -9955,8 +10074,17 @@ impl<'a> Lowering<'a> {
                 crate::model::ConcreteType::Unknown
             },
         );
-        if string_return_is_ll_str {
+        if dest_is_rstr_str {
             stamp_as_rstr_str(&result_var);
+        } else if tyref_is_rust_heap_string(dest_class_ty, self.llbc) {
+            crate::front::mir::stamp_rust_heap_string_dest_annotation(
+                &result_var,
+                &ValueType::Ref(tyref_class_root_with(
+                    dest_class_ty,
+                    self.llbc,
+                    self.tombstoned_leaves,
+                )),
+            );
         }
         // `*mut TypedItemsBlock` is `GcArray(Signed)` storage. Keep that
         // ARRAY layout on the call result so `do_fixed_newlist` reads
@@ -10136,6 +10264,31 @@ impl<'a> Lowering<'a> {
         } else {
             false
         };
+        // The Option of a leftover F1 slice is a nullable data word and a
+        // length word, with no tag and no payload field. Only the fused `?`
+        // reads it that way; the call takes both words for it.
+        let f1_option_len = if first_arg_ty
+            .as_ref()
+            .is_some_and(|ty| tyref_option_payload_is_leftover_f1(ty, self.llbc))
+            && let CallFunc::Regular(reg) = &call.func
+            && self.is_option_ok_or(reg)
+        {
+            let len = match arg_operands.first() {
+                Some(Operand::Copy(place) | Operand::Move(place))
+                    if captured_option_ok_or_else_try =>
+                {
+                    self.leftover_f1_len_word(mir_bb, place)?
+                }
+                _ => None,
+            };
+            Some(len.ok_or_else(|| {
+                LowerError::Unsupported(format!(
+                    "bb{mir_bb}: ok_or on an Option of an address-pair slice without `?`"
+                ))
+            })?)
+        } else {
+            None
+        };
         // `Option::ok_or_else` is a combinator (`DiscCombinator::OptionOkOrElse`),
         // not a transformed `Result<T, PyError>` callee.  Capturing it as a
         // scoped call remints the residual Method / FunctionPath as a payload
@@ -10249,6 +10402,7 @@ impl<'a> Lowering<'a> {
                         ),
                         ok_vsid: self.stamp_variant_vsid(&call.dest.ty, "Ok")?,
                         err_vsid: self.stamp_variant_vsid(&call.dest.ty, "Err")?,
+                        ok_len: None,
                     });
             }
         }
@@ -11124,7 +11278,7 @@ impl<'a> Lowering<'a> {
             args,
             ..
         } = &op_kind
-            && args.len() == 1
+            && args.len() == 1 + f1_recv_words
             && call_path_ends_with(segments, &["slice", "<Impl>", "first"])
             && let Some(mut site) = self.recognize_slice_first_site(&call.dest.ty, &result_var)?
         {
@@ -11135,6 +11289,7 @@ impl<'a> Lowering<'a> {
                 slice_first_element.clone(),
             );
             site.object_array_type_id = slice_object_array_type_id.clone();
+            site.raw_item = f1_raw_item.clone();
             self.slice_first_sites.push(site);
         }
         // `<[T]>::last(slice)` is `first` with index `len-1` and the
@@ -11144,7 +11299,7 @@ impl<'a> Lowering<'a> {
             args,
             ..
         } = &op_kind
-            && args.len() == 1
+            && args.len() == 1 + f1_recv_words
             && call_path_ends_with(segments, &["slice", "<Impl>", "last"])
             && let Some(mut site) = self.recognize_slice_first_site(&call.dest.ty, &result_var)?
         {
@@ -11156,6 +11311,7 @@ impl<'a> Lowering<'a> {
                 slice_first_element.clone(),
             );
             site.object_array_type_id = slice_object_array_type_id.clone();
+            site.raw_item = f1_raw_item.clone();
             self.slice_first_sites.push(site);
         }
         // `<[T]>::last_mut(slice)` is `last` for a GC-ref element: the
@@ -11198,7 +11354,7 @@ impl<'a> Lowering<'a> {
             args,
             ..
         } = &op_kind
-            && args.len() == 2
+            && args.len() == 2 + f1_recv_words
             && crate::front::slice_get::is_slice_get_segments(
                 &call_segments_with_template_leaf(segments),
             )
@@ -11226,7 +11382,15 @@ impl<'a> Lowering<'a> {
                     array_type_id,
                 )?
             {
+                // An item read of an address pair is `Ptr(ITEM)`; the integer
+                // element address would join it as another type.
+                if payload_is_element_addr && f1_recv_words == 1 {
+                    return Err(LowerError::Unsupported(format!(
+                        "bb{mir_bb}: get of an address-pair slice of structs"
+                    )));
+                }
                 site.object_array_type_id = slice_object_array_type_id.clone();
+                site.raw_item = f1_raw_item.clone();
                 if payload_is_element_addr {
                     site.payload_is_element_addr = true;
                     site.element_byte_size = element_byte_size;
@@ -11730,17 +11894,12 @@ impl<'a> Lowering<'a> {
                 return Ok(());
             }
         }
-        let window_ret_slot = if (callee_output_is_window || callee_output_is_fat_dyn)
+        let window_ret_slot = if let Some(fd) = ret_len_callee
             && !first_arg_is_string_byte_view
             && !range_index_consumer
         {
             if let OpKind::Call { args, .. } = &mut op_kind {
-                let slot = self.emit_path_call(
-                    mir_bb,
-                    majit_ir::rvec::SLICE_LEN_SLOT_NEW,
-                    vec![],
-                    ValueType::Unsigned,
-                );
+                let slot = self.emit_return_len_slot(mir_bb, fd)?;
                 args.push(crate::model::LinkArg::from(slot.clone()));
                 Some(slot)
             } else {
@@ -11795,6 +11954,11 @@ impl<'a> Lowering<'a> {
             &call_formals,
             result_var.id(),
         );
+        if let Some(len) = f1_option_len
+            && let OpKind::Call { args, .. } = &mut op_kind
+        {
+            args.push(crate::model::LinkArg::Value(len));
+        }
         self.graph.block_mut(bb_id).operations.push(SpaceOperation {
             result: Some(result_var.clone()),
             kind: op_kind,
@@ -11810,11 +11974,22 @@ impl<'a> Lowering<'a> {
                 vec![slot],
                 pair_len_input_value_type(&call.dest.ty, self.llbc),
             );
+            if let Some(last) = self.result_exc_call_results.last_mut()
+                && last.result == result_var
+            {
+                last.ok_len = Some(len.clone());
+            }
             self.string_byte_view_locals
                 .retain(|&local| local != dest_local);
             if callee_output_is_fat_dyn {
                 if self.len_shadow.get(dest_local).copied().flatten().is_some() {
                     self.bind_fat_dyn_pair(dest_local, result_var.clone(), len);
+                } else {
+                    self.local_var[dest_local] = Some(LocalValue::One(result_var.clone()));
+                }
+            } else if callee_output_is_f1_pair {
+                if self.len_shadow.get(dest_local).copied().flatten().is_some() {
+                    self.bind_pair_local(mir_bb, dest_local, result_var.clone(), len, None, None);
                 } else {
                     self.local_var[dest_local] = Some(LocalValue::One(result_var.clone()));
                 }

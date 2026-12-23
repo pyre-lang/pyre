@@ -707,7 +707,9 @@ mod tests {
             ValueType::Ref(None),
             "<i64,Error>",
             None,
-        );
+            None,
+        )
+        .expect("i64 Err shell");
         let (downstream, _) = graph.create_block_with_arg_vars(2);
         graph.set_return(downstream, None);
         graph.set_goto(catch, downstream, vec![catch_inputs[0].clone(), old_shell]);

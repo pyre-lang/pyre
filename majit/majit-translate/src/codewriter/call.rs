@@ -8458,13 +8458,15 @@ impl CallControl {
         self.struct_fields.field_type(owner, field_name)
     }
 
-    /// Fat-pointer field storage (`two_word_fat_struct` /
-    /// [`crate::fat_ptr_layout::spelling_is_fat_ptr`]): a two-word VALUE
-    /// (shared `&[T]` / `&str`, fat `Box<[T]>` / `Box<str>`), not an
-    /// inline nested STRUCT. `jtransform` `inline_aggregate_offset` and
-    /// `assembler` `inline_substruct_field_layout` both consult this so
-    /// a whole-value read of that shape stays `getfield`, the path a
-    /// shared-slice field already takes.
+    /// Fat-pointer field storage (`two_word_fat_struct`): a two-word
+    /// VALUE (shared `&[T]` / fat `Box<[T]>` / Charon-peeled `[T]`),
+    /// not an inline nested STRUCT. `spelling_is_fat_ptr` is the pointer
+    /// spelling; `spelling_is_f1_item_ops` is the peeled field
+    /// (`rtuple.py` `TupleRepr.getitem_internal`). `jtransform`
+    /// `inline_aggregate_offset` and `assembler`
+    /// `inline_substruct_field_layout` both consult this so a
+    /// whole-value read of that shape stays `getfield`. A `Cell` /
+    /// `UnsafeCell` wrapper is `repr(transparent)` over that payload.
     pub(crate) fn field_is_two_word_fat_storage(
         &self,
         field: &crate::model::FieldDescriptor,
@@ -8472,8 +8474,11 @@ impl CallControl {
         let Some(owner) = field.owner_root.as_deref() else {
             return false;
         };
-        self.field_type(owner, &field.name)
-            .is_some_and(crate::fat_ptr_layout::spelling_is_fat_ptr)
+        self.field_type(owner, &field.name).is_some_and(|ty| {
+            let ty = crate::fat_ptr_layout::peel_transparent_cell_spelling(ty);
+            crate::fat_ptr_layout::spelling_is_fat_ptr(ty)
+                || crate::fat_ptr_layout::spelling_is_f1_item_ops(ty)
+        })
     }
 
     /// Native storage reserved for a by-value RustVec header. The source
@@ -14665,8 +14670,8 @@ pub(crate) fn lowered_signature_abi(signature: &LoweredSignature) -> String {
 }
 
 /// Per-source-parameter slot map. `Data`/`Length` of one MIR local become
-/// one [`SourceParamSlot::Fat`]. A `ret_len_slot` Input (`param: None`)
-/// is not a source parameter.
+/// one [`SourceParamSlot::Fat`]. A `ret_len_slot` Input
+/// ([`InputParam::ReturnLen`]) is not a source parameter.
 fn cheap_source_params(
     graph: &FunctionGraph,
     raw_alloc_flavor_structs: &HashSet<String>,
@@ -14726,7 +14731,7 @@ fn cheap_source_params(
                 | InputParam::TaggedOptionPayload(i)
                 | InputParam::TaggedOptionDisc(i),
             ) => *i,
-            None => continue,
+            Some(InputParam::ReturnLen) | None => continue,
         };
         max_local = max_local.max(local + 1);
     }
@@ -14739,7 +14744,7 @@ fn cheap_source_params(
             Some(InputParam::Whole(i)) => (i, 0u8),
             Some(InputParam::Data(i) | InputParam::TaggedOptionPayload(i)) => (i, 1u8),
             Some(InputParam::Length(i) | InputParam::TaggedOptionDisc(i)) => (i, 2u8),
-            None => continue,
+            Some(InputParam::ReturnLen) | None => continue,
         };
         let slot = acc[local].get_or_insert(ParamAcc {
             whole: None,
@@ -21605,13 +21610,17 @@ pub(crate) fn get_type_flag_known(
                 2 * crate::layout::target_word_size(),
             )
         }
-        // A shared `&[T]` / `*const [T]` / `Option<&[u8]>` is the
+        // A shared `&[T]` / `*const [T]` / `Option<&[T]>` is the
         // two-word fat window `{data: Address, len: Signed}`. Data is
-        // `CCHARP`, not a GC pointer. `&mut [T]` stays the list arm
-        // below.
+        // Address, not a GC pointer (`two_word_fat_struct`). `&mut [T]`
+        // stays the list arm below. `Option<&str>` is one `Ptr(STR)`
+        // word (`spelling_is_option_of_shared_str_ref`) and misses this
+        // arm.
         s if majit_ir::descr::is_shared_u8_slice_spelling(s)
             || majit_ir::descr::is_option_of_u8_window_spelling(s)
-            || majit_ir::descr::is_shared_slice_spelling(s) =>
+            || majit_ir::descr::is_shared_slice_spelling(s)
+            || (crate::fat_ptr_layout::wrapper_inner(s, &["Option"]).is_some()
+                && crate::fat_ptr_layout::spelling_is_f1_fat_field(s)) =>
         {
             (
                 ArrayFlag::Struct,
@@ -21619,6 +21628,14 @@ pub(crate) fn get_type_flag_known(
                 2 * crate::layout::target_word_size(),
             )
         }
+        // `Option<&str>` / Charon-peeled `Option<str>` is one `Ptr(STR)`
+        // word (`rstr.py` `STR`). Qualified `core::option::Option<&str>`
+        // misses the `Option<` prefix of the pointer arm below.
+        s if crate::fat_ptr_layout::spelling_is_option_of_shared_str_ref(s) => (
+            ArrayFlag::Pointer,
+            majit_ir::value::Type::Ref,
+            crate::layout::target_word_size(),
+        ),
         // Zero-sized types occupy no storage (`_names_without_voids`).
         // Before the `Option<` pointer arm so `Option<!>` /
         // `Option<Never>` / `Option<Infallible>` is Void; a pointer to
@@ -21688,6 +21705,18 @@ pub(crate) fn get_type_flag_known(
             && let Some(flag) = get_type_flag_known(payload, raw_alloc_flavor_structs) =>
         {
             flag
+        }
+        // `Option<Vec<T>>` of a `FLAG_STRUCT` item is the three-word header with
+        // the Option tag in the cap niche, the same storage as the bare `Vec<T>`
+        // arm below. It is not `lltype.Ptr` to a gc container.
+        s if let Some(payload) = crate::front::result_exc::option_spelling_payload(s)
+            && crate::vec_layout::field_layout_is_inline_vec(payload)
+            && let Some(item) = majit_ir::rvec::vec_item_spelling(payload)
+            && get_type_flag_known(item, raw_alloc_flavor_structs)
+                .is_some_and(|(flag, _, _)| flag == ArrayFlag::Struct)
+            && !s.starts_with(['&', '*']) =>
+        {
+            return get_type_flag_known(payload, raw_alloc_flavor_structs);
         }
         // Any other `Option<T>` field holds the materialized enum object: one GCREF
         // word (`rtuple.py` `TupleRepr` stores each item's lowtype; the Option object
@@ -25663,6 +25692,30 @@ mod tests {
         assert_eq!(size_u32, 2 * word);
         assert_eq!(flag_u32, majit_ir::descr::ArrayFlag::Struct);
         assert_ne!(ty_u32, majit_ir::value::Type::Ref);
+        let (flag_opt_u32, _, size_opt_u32) = get_type_flag("Option<&[u32]>", &HashSet::new());
+        assert_eq!(size_opt_u32, 2 * word);
+        assert_eq!(flag_opt_u32, majit_ir::descr::ArrayFlag::Struct);
+        let (flag_q_u32, _, size_q_u32) =
+            get_type_flag("core::option::Option<&[u32]>", &HashSet::new());
+        assert_eq!(size_q_u32, 2 * word);
+        assert_eq!(flag_q_u32, majit_ir::descr::ArrayFlag::Struct);
+        let str_one = (
+            majit_ir::descr::ArrayFlag::Pointer,
+            majit_ir::value::Type::Ref,
+            word,
+        );
+        assert_eq!(
+            get_type_flag("Option<&'static str>", &HashSet::new()),
+            str_one
+        );
+        assert_eq!(
+            get_type_flag("core::option::Option<&'static str>", &HashSet::new()),
+            str_one
+        );
+        assert_eq!(get_type_flag("Option<str>", &HashSet::new()), str_one);
+        let (flag_box_str, _, size_box_str) = get_type_flag("Option<Box<str>>", &HashSet::new());
+        assert_eq!(size_box_str, 2 * word);
+        assert_eq!(flag_box_str, majit_ir::descr::ArrayFlag::Struct);
     }
 
     /// A fat `Box<[T]>` / `Box<str>` field is two words (`two_word_fat_struct`).
@@ -41321,6 +41374,42 @@ mod tests {
         }
         assert_eq!(
             get_type_flag_known("Option<Vec<ObjectRef>>", &empty),
+            Some((ArrayFlag::Pointer, Type::Ref, word))
+        );
+    }
+
+    /// A qualified `Option` of a three-word `Vec` is not a GC pointer
+    /// (`descr.py` `get_type_flag`: `FLAG_POINTER` is `lltype.Ptr` to a
+    /// gc container). `W_TextIOWrapper.pending_bytes` reads its niche
+    /// from the native layout; one Ref word made `is_none` test the
+    /// data word.
+    #[test]
+    fn qualified_option_of_vec_of_bytes_is_not_one_gc_pointer() {
+        use majit_ir::descr::ArrayFlag;
+        use majit_ir::value::Type;
+
+        let word = crate::layout::target_word_size();
+        let empty = HashSet::new();
+        assert_ne!(
+            get_type_flag_known(
+                "core::option::Option<alloc::vec::Vec<alloc::vec::Vec<u8>>>",
+                &empty
+            ),
+            Some((ArrayFlag::Pointer, Type::Ref, word))
+        );
+        for spelling in [
+            "Option<Vec<Vec<u8>>>",
+            "core::option::Option<alloc::vec::Vec<alloc::vec::Vec<u8>>>",
+        ] {
+            assert_eq!(
+                get_type_flag_known(spelling, &empty),
+                get_type_flag_known("Vec<Vec<u8>>", &empty),
+                "{spelling}"
+            );
+            assert_eq!(get_type_flag(spelling, &empty).2, 3 * word, "{spelling}");
+        }
+        assert_eq!(
+            get_type_flag_known("&core::option::Option<Vec<Vec<u8>>>", &empty),
             Some((ArrayFlag::Pointer, Type::Ref, word))
         );
     }

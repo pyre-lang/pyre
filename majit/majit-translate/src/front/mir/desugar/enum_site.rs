@@ -842,6 +842,7 @@ impl<'a> Lowering<'a> {
             array_type_id: None,
             object_array_type_id: None,
             string_byte_view: false,
+            raw_item: None,
             some_vsid: self.stamp_variant_vsid(dest_ty, "Some")?,
             none_vsid: self.stamp_variant_vsid(dest_ty, "None")?,
         }))
@@ -971,6 +972,7 @@ impl<'a> Lowering<'a> {
             payload_narrow_root,
             payload_is_element_addr: false,
             element_byte_size: 0,
+            raw_item: None,
             some_vsid: self.stamp_variant_vsid(dest_ty, "Some")?,
             none_vsid: self.stamp_variant_vsid(dest_ty, "None")?,
         }))
@@ -1647,14 +1649,18 @@ impl<'a> Lowering<'a> {
             result_owner,
             ok_owner,
             err_owner,
-            tyref_enum_payload_value_type(
-                &ok_tyref,
-                self.llbc,
-                self.tombstoned_leaves,
-                self.gc_struct_ids,
-                &self.raw_alloc_flavor_structs,
-                self.struct_fields,
-            ),
+            if tyref_is_leftover_f1_slice_value(&ok_tyref, self.llbc) {
+                f1_stored_data_value_type()
+            } else {
+                tyref_enum_payload_value_type(
+                    &ok_tyref,
+                    self.llbc,
+                    self.tombstoned_leaves,
+                    self.gc_struct_ids,
+                    &self.raw_alloc_flavor_structs,
+                    self.struct_fields,
+                )
+            },
             tyref_enum_payload_value_type(
                 &err_tyref,
                 self.llbc,
@@ -2142,7 +2148,9 @@ impl<'a> Lowering<'a> {
         }
         let payload_ty = if crate::front::result_exc::tyref_result_ok_is_unit(&stored, self.llbc) {
             ValueType::Void
-        } else if self.result_pair_slice_kind(&stored).is_some() {
+        } else if self.result_pair_slice_kind(&stored).is_some()
+            || tyref_result_ok_is_leftover_f1(&stored, self.llbc, self.static_addrs.error_carrier)
+        {
             ValueType::Unsigned
         } else {
             crate::front::result_exc::tyref_result_ok(&stored, self.llbc)
@@ -2208,6 +2216,10 @@ impl<'a> Lowering<'a> {
         if let Some(kind) = scalar_kind {
             payload_ty = kind;
         }
+        let f1_payload = tyref_option_payload_is_leftover_f1(recv_ty, self.llbc);
+        if f1_payload {
+            payload_ty = f1_stored_data_value_type();
+        }
         let Some(env_ty) = env_ty else {
             return Ok(None);
         };
@@ -2230,7 +2242,9 @@ impl<'a> Lowering<'a> {
             error_ty,
             niche: self.tyref_is_niche_option_ptr(recv_ty),
             pair_slice_niche: self.option_pair_slice_kind(recv_ty).is_some()
-                || self.option_nullable_list_slice(recv_ty),
+                || self.option_nullable_list_slice(recv_ty)
+                || f1_payload,
+            f1_payload,
             scalar_niche,
             niche_int_null: self.option_niche_int_null(recv_ty),
             niche_null_cast: self.option_niche_null_cast(recv_ty),

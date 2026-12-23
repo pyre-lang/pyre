@@ -1,6 +1,7 @@
 //! Charon type → lltype / rtyper type mapping, and trait/impl resolution.
 
 use super::*;
+use crate::fat_ptr_layout::object_pointer_item_spelling;
 use crate::front::semantic::LayoutKind;
 
 /// Free-function version of [`Lowering::impl_method_owner`] for callers
@@ -7380,7 +7381,10 @@ pub(in crate::front::mir) fn dont_look_inside_return_token(
     // `pair_len_shadow` leaves it without a length slot, so FUNC.RESULT
     // follows the CFG GcRef. A `BytesBlock.chars` view is one STR Ref;
     // `arraylen_gc` reads length.
-    if tyref_pair_slice_item_kind(kind_src, llbc).is_some() {
+    // A leftover F1 slice returns its data word the same way.
+    if tyref_pair_slice_item_kind(kind_src, llbc).is_some()
+        || tyref_returns_address_pair(kind_src, llbc)
+    {
         return Some("u64".to_string());
     }
     // A function-return tuple is `model.py SomeTuple` (`rtuple.py`).
@@ -7982,6 +7986,12 @@ pub(in crate::front::mir) fn dont_look_inside_return_container_root(
     {
         return Some(spelling);
     }
+    // The result word is the data address; the length goes through the
+    // caller's slot. The stub is the integer of the `"u64"` token
+    // [`dont_look_inside_return_token`] answers, not a list.
+    if tyref_returns_address_pair(ty, llbc) {
+        return None;
+    }
     slice_or_vec_container_root_spelling(&spelling).map(str::to_string)
 }
 
@@ -8503,9 +8513,13 @@ pub(in crate::front::mir) fn tyref_is_wtf8buf(ty: &TyRef, llbc: &Llbc) -> bool {
 pub(in crate::front::mir) fn tyref_is_string_adt(ty: &TyRef, llbc: &Llbc) -> bool {
     tyref_node(ty, llbc)
         .and_then(|n| strip_ty_wrappers(n, llbc))
+        .and_then(|n| type_node_peel_aliases(n, llbc))
         .and_then(adt_node_def_id)
         .and_then(|id| llbc.type_by_id(id))
-        .is_some_and(|td| td.item_meta.name_path_str() == "alloc::string::String")
+        .is_some_and(|td| {
+            let path = td.item_meta.name_path_str();
+            path == "alloc::string::String"
+        })
 }
 
 /// A by-value or exactly-one-raw-pointer `alloc::string::String`.
@@ -8533,7 +8547,7 @@ pub(in crate::front::mir) fn tyref_is_rust_heap_string(ty: &TyRef, llbc: &Llbc) 
 /// identity `string::String`; the bare `String` spelling is still
 /// produced by synthesized roots).
 pub(crate) fn is_rust_heap_string_root(root: &str) -> bool {
-    matches!(root, "String" | "string::String")
+    matches!(root, "String" | "string::String" | "alloc::string::String")
 }
 
 /// Leaf spellings of the rstr `STR` family (`ValueType::Str`).
@@ -14632,25 +14646,67 @@ fn tyref_u8_slice_ref_kind<'a>(ty: &'a TyRef, llbc: &'a Llbc) -> Option<&'a str>
     (json_ty_scalar_element_spelling(item, llbc).as_deref() == Some("u8")).then_some(kind)
 }
 
+/// After Dedup/Value peel, the type is a `Ref` or `RawPtr` wrapper.
+///
+/// `&&[T]` is this (`symbolic.py` `get_size`: one pointer word). A
+/// Charon-peeled field `[T]` is not. `tyref_to_ast_string` peels every
+/// `Ref`, so a spelling of `[T]` cannot tell the two apart; field
+/// window / pair_slice spelling fallbacks apply only when this is false.
+pub(in crate::front::mir) fn tyref_is_ref_or_raw_ptr(ty: &TyRef, llbc: &Llbc) -> bool {
+    tyref_node(ty, llbc)
+        .and_then(|n| strip_ty_indirections(n, llbc))
+        .is_some_and(|n| n.get("Ref").is_some() || n.get("RawPtr").is_some())
+}
+
+/// Item of a bare unsized slice (`{"Slice":[item,…]}` or Adt builtin
+/// `Slice`), with no `Ref`/`RawPtr` wrapper. Charon peels a field
+/// `&[T]` to this referent (`spelling_pair_field_kind`: no field holds
+/// an unsized slice by value).
+pub(in crate::front::mir) fn tyref_bare_slice_item<'l>(
+    ty: &'l TyRef,
+    llbc: &'l Llbc,
+) -> Option<&'l serde_json::Value> {
+    let node = tyref_node(ty, llbc).and_then(|node| strip_ty_indirections(node, llbc))?;
+    if node.get("Ref").is_some() || node.get("RawPtr").is_some() {
+        return None;
+    }
+    if let Some(item) = node
+        .get("Slice")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|arr| arr.first())
+    {
+        return Some(item);
+    }
+    let adt = node.get("Adt")?.as_object()?;
+    if type_decl_ref_builtin(node.get("Adt")?) != Some("Slice") {
+        return None;
+    }
+    type_decl_ref_generics(adt, llbc)?
+        .get("types")?
+        .as_array()?
+        .first()
+}
+
+/// Bare unsized `[T]` / Charon `Slice<T>` (no `Ref`/`RawPtr` wrapper).
+pub(in crate::front::mir) fn tyref_is_bare_unsized_slice(ty: &TyRef, llbc: &Llbc) -> bool {
+    tyref_bare_slice_item(ty, llbc).is_some()
+}
+
 /// Bare unsized `[u8]` / Charon `Slice<u8>` (no `Ref`/`RawPtr` wrapper).
 /// Charon spells `Option<&[u8]>` as `Option<[u8]>`; the payload is the
 /// fat shared slice's referent, not already-STR. A window is the
 /// `Ref`/`RawPtr` wrapper (`tyref_is_shared_u8_slice`).
 pub(in crate::front::mir) fn tyref_is_bare_u8_slice(ty: &TyRef, llbc: &Llbc) -> bool {
-    let Some(node) = tyref_node(ty, llbc).and_then(|node| strip_ty_indirections(node, llbc)) else {
-        return false;
-    };
-    if node.get("Ref").is_some() || node.get("RawPtr").is_some() {
-        return false;
-    }
-    let Some(item) = node
-        .get("Slice")
-        .and_then(serde_json::Value::as_array)
-        .and_then(|arr| arr.first())
-    else {
-        return false;
-    };
-    json_ty_scalar_element_spelling(item, llbc).as_deref() == Some("u8")
+    tyref_bare_slice_item(ty, llbc)
+        .is_some_and(|item| json_ty_scalar_element_spelling(item, llbc).as_deref() == Some("u8"))
+}
+
+/// Field storage of a shared `&[u8]` window, including Charon's peeled
+/// referent `[u8]` (`tyref_is_bare_u8_slice`). Locals keep
+/// [`tyref_is_u8_window`] (the `Ref` wrapper); a field never holds the
+/// unsized slice by value.
+pub(in crate::front::mir) fn tyref_is_u8_window_field(ty: &TyRef, llbc: &Llbc) -> bool {
+    tyref_is_u8_window(ty, llbc) || tyref_is_bare_u8_slice(ty, llbc)
 }
 
 /// Charon's `Option<[PyObject]>` spelling of `Option<&[PyObjectRef]>`:
@@ -14691,6 +14747,22 @@ pub(in crate::front::mir) fn tyref_is_option_of_object_pointer_slice(
         tyref_is_object_pointer_gcarray_slice(&payload, llbc)
             || tyref_is_bare_object_pointer_slice(&payload, llbc)
     })
+}
+
+/// Object-pointer slice storage that is one GcArray word, not F1
+/// `two_word_fat_struct`: a bare `[PyObject]` / `[*mut PyObject]`, a
+/// shared/const `&[PyObjectRef]`, or `Option` of those.
+///
+/// `Box<[PyObjectRef]>` stays F1 (`fat_box_field_lltype`). Exclusive
+/// `&mut [PyObjectRef]` is the `{ptr, len}` view and is already out of
+/// F1 (`spelling_is_mut_unsized_ref`).
+pub(in crate::front::mir) fn tyref_is_object_pointer_slice_storage(
+    ty: &TyRef,
+    llbc: &Llbc,
+) -> bool {
+    tyref_is_bare_object_pointer_slice(ty, llbc)
+        || tyref_is_object_pointer_gcarray_slice(ty, llbc)
+        || tyref_is_option_of_object_pointer_slice(ty, llbc)
 }
 
 /// `Option` of an rstr `STR` value: a nullable `SomeString`.
@@ -16152,13 +16224,20 @@ pub(in crate::front::mir) fn type_node_is_thin_box(node: &serde_json::Value, llb
     if json_ty_literal_byte_size(peeled).is_some() {
         return true;
     }
-    adt_node_def_id(peeled)
+    if adt_node_def_id(peeled)
         .and_then(|def_id| llbc.type_by_id(def_id))
         .and_then(|td| {
             harvest_layout_for_target(td, llbc, &std::env::var("TARGET").unwrap_or_default())
         })
         .and_then(|layout| layout.size)
         .is_some()
+    {
+        return true;
+    }
+    // A box of a sized structural type is one word (`lltype.py`
+    // `FixedSizeArray`). `json_ty_literal_byte_size` is scalar-only and
+    // harvest needs a named ADT; `Box<[u32; 4]>` is an Array node.
+    json_ty_is_statically_sized(peeled, llbc)
 }
 
 /// `&dyn Trait` / `*const dyn Trait`: the pointee is unsized, so the
@@ -16192,6 +16271,211 @@ pub(in crate::front::mir) fn tyref_is_inline_fat_ptr(ty: &TyRef, llbc: &Llbc) ->
     tyref_is_inline_fat_box(ty, llbc) || tyref_is_fat_ref(ty, llbc)
 }
 
+/// `T` of a `Cell<T>` / `UnsafeCell<T>` held by value: the cell has the
+/// storage of its payload. A reference to the cell is one pointer word
+/// (`symbolic.py` `get_size`), so it answers `None`;
+/// [`adt_path_of_tyref`] peels that `Ref`.
+pub(in crate::front::mir) fn tyref_cell_payload(ty: &TyRef, llbc: &Llbc) -> Option<TyRef> {
+    let node = strip_ty_indirections(tyref_node(ty, llbc)?, llbc)?;
+    if node.get("Ref").is_some() {
+        return None;
+    }
+    let path = adt_path_of_tyref(ty, llbc)?;
+    if !crate::fat_ptr_layout::is_transparent_cell_path(&path) {
+        return None;
+    }
+    tyref_adt_generics_type_arg(ty, 0, llbc)
+}
+
+/// F1 fat-pointer field: two-word slice/str storage, including `Option`
+/// and a transparent cell wrapper. Dyn fat is F2. `&&[T]` is one pointer
+/// word. Decided from the type node so a thin `&Box<[T]>` stays one word
+/// (`type_node_box_pointee` does not peel `Ref`; `symbolic.py` `get_size`).
+pub(in crate::front::mir) fn tyref_is_f1_fat_field(ty: &TyRef, llbc: &Llbc) -> bool {
+    tyref_is_f1_fat_field_from_node(ty, llbc)
+}
+
+/// Two-word F1 field storage. `Option<&str>` is one `Ptr(STR)` word
+/// (`tyref_is_option_of_w1_str`; `rstr.py` `STR`).
+pub(in crate::front::mir) fn tyref_is_f1_two_word_field(ty: &TyRef, llbc: &Llbc) -> bool {
+    tyref_is_f1_fat_field(ty, llbc) && !tyref_is_option_of_w1_str(ty, llbc)
+}
+
+/// Shared fat `&[T]` that is two-word F1 storage and not a u8 window.
+/// A u8 window and a word-item pair slice already have `{data, len}`
+/// locals; this is the leftover fat_ref (`&[u32]`) whose field layout
+/// is `two_word_fat_struct` (`rtuple.py` `TupleRepr.newtuple`).
+/// The pointee must be a Slice with a known item stride: `tyref_is_fat_ref`
+/// is also true for a fixture Tuple whose layout is missing
+/// (`json_ty_is_statically_sized`), and that reference stays one word
+/// (`symbolic.py` `get_size`).
+pub(in crate::front::mir) fn tyref_is_f1_shared_fat_slice(ty: &TyRef, llbc: &Llbc) -> bool {
+    tyref_is_fat_ref(ty, llbc)
+        && tyref_is_f1_two_word_field(ty, llbc)
+        && !tyref_is_u8_window(ty, llbc)
+        && tyref_f1_shared_slice_item_bytes(ty, llbc).is_some()
+        && !tyref_f1_slice_item_is_str_repr(ty, llbc)
+}
+
+/// Slice item whose Repr is `StringRepr` (`rstr.py` `STR` / rust-heap
+/// `String` interned as that word). A list of those items is a GcArray of
+/// `Ptr(STR)` (`rlist.py`), not leftover F1 Address items.
+pub(in crate::front::mir) fn tyref_f1_slice_item_is_str_repr(ty: &TyRef, llbc: &Llbc) -> bool {
+    if let Some(item) = tyref_f1_shared_slice_item_node(ty, llbc)
+        .or_else(|| tyref_bare_slice_item(ty, llbc).map(std::borrow::Cow::Borrowed))
+    {
+        return node_is_str_repr_item(&item, llbc);
+    }
+    if let Some(inner) = tyref_cell_payload(ty, llbc) {
+        return tyref_f1_slice_item_is_str_repr(&inner, llbc);
+    }
+    let Some(node) = tyref_node(ty, llbc) else {
+        return false;
+    };
+    let Some(pointee) = type_node_box_pointee(node, llbc) else {
+        return false;
+    };
+    let peeled = strip_ty_indirections(pointee, llbc).unwrap_or(pointee);
+    tyref_f1_slice_item_is_str_repr(&TyRef::Other(peeled.clone().into()), llbc)
+}
+
+/// Item of `&[T]` / `[T]` whose Repr is `StringRepr` (`rstr.py` /
+/// rust-heap `String`). Peels a `type T = String` alias and a resolved
+/// trait associated type (`C::Name` on `CodeObject`).
+pub(in crate::front::mir) fn node_is_str_repr_item(item: &serde_json::Value, llbc: &Llbc) -> bool {
+    let peeled = type_node_peel_aliases(item, llbc).unwrap_or(item);
+    let item_ty = trait_assoc_projection_target(peeled, llbc)
+        .unwrap_or_else(|| TyRef::Other(peeled.clone().into()));
+    if tyref_is_string_value(&item_ty, llbc)
+        || tyref_is_rust_heap_string(&item_ty, llbc)
+        || tyref_strips_to_str(&item_ty, llbc)
+        || tyref_is_cow_str(&item_ty, llbc)
+    {
+        return true;
+    }
+    tyref_class_root_with(&item_ty, llbc, no_tombstoned_leaves())
+        .as_deref()
+        .is_some_and(is_rust_heap_string_root)
+}
+
+/// Byte stride of a [`tyref_is_f1_shared_fat_slice`] item, from the
+/// item's low-level size (`json_ty_byte_size`: Scalar then harvested
+/// Charon layout). `rffi.ptradd` uses that width as
+/// `item_lltype_for_size`. An unsubstituted type-var item stays `None`.
+pub(in crate::front::mir) fn tyref_f1_shared_slice_item_node<'l>(
+    ty: &'l TyRef,
+    llbc: &'l Llbc,
+) -> Option<std::borrow::Cow<'l, serde_json::Value>> {
+    use std::borrow::Cow;
+    let node = strip_ty_indirections(tyref_node(ty, llbc)?, llbc)?;
+    match pointer_subst_hop(node, llbc)? {
+        Cow::Borrowed(pointee) => pointee.get("Slice")?.as_array()?.first().map(Cow::Borrowed),
+        Cow::Owned(pointee) => pointee
+            .get("Slice")?
+            .as_array()?
+            .first()
+            .cloned()
+            .map(Cow::Owned),
+    }
+}
+
+pub(in crate::front::mir) fn tyref_f1_shared_slice_item_bytes(
+    ty: &TyRef,
+    llbc: &Llbc,
+) -> Option<i64> {
+    let item = tyref_f1_shared_slice_item_node(ty, llbc)?;
+    json_ty_byte_size(&item, llbc)
+}
+
+fn tyref_is_f1_fat_field_from_node(ty: &TyRef, llbc: &Llbc) -> bool {
+    if tyref_is_object_pointer_slice_storage(ty, llbc) {
+        return false;
+    }
+    if tyref_is_fat_dyn(ty, llbc) {
+        return false;
+    }
+    // Exclusive `&mut [T]` / `&mut str` is the list header (`rlist.py`),
+    // not the F1 pair ABI. `*mut [T]` stays F1 (`spelling_is_fat_ptr`).
+    if tyref_is_fat_ref(ty, llbc) && ref_kind_is_mut(ty, llbc) {
+        return false;
+    }
+    if tyref_is_mut_u8_slice(ty, llbc) {
+        return false;
+    }
+    // Bare `&str` is one `Ptr(STR)` word (`rstr.py` `STR`). `Box<str>`
+    // and `Option<&str>` stay F1 below.
+    if tyref_strips_to_str(ty, llbc) {
+        return false;
+    }
+    if let Some(inner) = tyref_cell_payload(ty, llbc) {
+        return tyref_is_f1_fat_field_from_node(&inner, llbc);
+    }
+    if tyref_is_inline_fat_box(ty, llbc) {
+        return true;
+    }
+    if tyref_is_fat_ref(ty, llbc) {
+        return true;
+    }
+    if tyref_is_u8_window(ty, llbc) {
+        return true;
+    }
+    // Charon peels a field `&[T]` to the unsized referent. No field
+    // holds that slice by value (`spelling_pair_field_kind`). A bare
+    // object-pointer slice is one GcArray word.
+    if tyref_is_bare_unsized_slice(ty, llbc) && !tyref_is_bare_object_pointer_slice(ty, llbc) {
+        return true;
+    }
+    if let Some(node) = tyref_node(ty, llbc).and_then(|n| strip_ty_indirections(n, llbc))
+        && let Some(inner) = one_level_pointer_pointee(node, llbc)
+        && node
+            .as_object()
+            .is_some_and(|obj| obj.contains_key("RawPtr"))
+        && !node_is_dyn_trait(&inner, llbc)
+        && type_node_box_pointee(&inner, llbc).is_none()
+        && !strip_ty_indirections(&inner, llbc).is_some_and(|n| n.get("TypeVar").is_some())
+        && !json_ty_is_statically_sized(&inner, llbc)
+    {
+        return true;
+    }
+    if let Some(payload) = crate::front::result_exc::tyref_option_payload(ty, llbc) {
+        // Exclusive `&mut [T]` / `&mut str` is the list header
+        // (`rlist.py` `ll_length`). Wrapping that pointer in Option
+        // does not add an adjacent length field. Reject before the
+        // `tyref_strips_to_slice` fallback, which would peel the mut
+        // reference and accept the unsized referent.
+        if tyref_is_fat_ref(&payload, llbc) && ref_kind_is_mut(&payload, llbc) {
+            return false;
+        }
+        if tyref_is_mut_u8_slice(&payload, llbc) {
+            return false;
+        }
+        if tyref_is_f1_fat_field_from_node(&payload, llbc) {
+            return true;
+        }
+        // Shared fat `&[T]` / `&str` payload. `Option<&str>` is still
+        // F1 here; one-word storage is [`tyref_is_option_of_w1_str`].
+        if tyref_is_fat_ref(&payload, llbc) && !ref_kind_is_mut(&payload, llbc) {
+            return true;
+        }
+        // Charon `Option<&str>` / `Option<&[T]>` as Option of the unsized
+        // referent (`Option<str>`, `Option<[u8]>`). A peeled object-pointer
+        // slice is one GcArray word (`spelling_is_f1_item_ops`).
+        if tyref_strips_to_slice(&payload, llbc) || tyref_strips_to_str(&payload, llbc) {
+            return !tyref_is_bare_object_pointer_slice(&payload, llbc);
+        }
+    }
+    false
+}
+
+/// `Option<&str>` / `Option<str>` is one `Ptr(STR)` word with a null
+/// niche (`rstr.py` `STR`; `get_type_flag` `Option<` arm is
+/// `FLAG_POINTER` of one word). FatLen of that field would land on the
+/// next tuple item. Two-word sites use [`tyref_is_f1_two_word_field`].
+pub(in crate::front::mir) fn tyref_is_option_of_w1_str(ty: &TyRef, llbc: &Llbc) -> bool {
+    crate::front::result_exc::tyref_option_payload(ty, llbc)
+        .is_some_and(|payload| tyref_strips_to_str(&payload, llbc))
+}
+
 pub(in crate::front::mir) fn tyref_is_fat_ref(ty: &TyRef, llbc: &Llbc) -> bool {
     let Some(node) = tyref_node(ty, llbc) else {
         return false;
@@ -16206,6 +16490,17 @@ pub(in crate::front::mir) fn tyref_is_fat_ref(ty: &TyRef, llbc: &Llbc) -> bool {
     else {
         return false;
     };
+    // `&Box<[T]>` is one pointer word (`type_node_box_pointee` does not
+    // peel `Ref`; `symbolic.py` `get_size`). The Box itself may be fat.
+    if type_node_box_pointee(pointee, llbc).is_some() {
+        return false;
+    }
+    // `&T` for an unresolved TypeVar is a thin pointer. TypeVar is not
+    // an unsized Slice/Str/Dyn node; `json_ty_is_statically_sized` is
+    // false for it, which must not make the reference fat.
+    if strip_ty_indirections(pointee, llbc).is_some_and(|n| n.get("TypeVar").is_some()) {
+        return false;
+    }
     !json_ty_is_statically_sized(pointee, llbc)
 }
 
@@ -16844,12 +17139,14 @@ pub(in crate::front::mir) fn json_ty_is_statically_sized(
     let Some(obj) = strip_ty_indirections(node, llbc).and_then(serde_json::Value::as_object) else {
         return false;
     };
-    // A scalar, a fixed-length array, and any pointer (thin or fat) are all
+    // A scalar, a fixed-length array, any pointer (thin or fat), and a
+    // function pointer (`lltype.Ptr(FuncType)`, one address word) are all
     // sized values.
     if obj.contains_key("Scalar")
         || obj.contains_key("Array")
         || obj.contains_key("Ref")
         || obj.contains_key("RawPtr")
+        || obj.contains_key("FnPtr")
     {
         return true;
     }

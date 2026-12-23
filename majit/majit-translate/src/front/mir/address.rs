@@ -977,7 +977,7 @@ fn bind_cell_scalar_local(
     descr[id] = Some(cell_descr);
 }
 
-fn primitive_scalar_cell_descr(
+pub(in crate::front::mir) fn primitive_scalar_cell_descr(
     ty: &TyRef,
     llbc: &Llbc,
     gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,

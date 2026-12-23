@@ -7400,6 +7400,19 @@ pub(crate) fn positional_shape_metadata(
     }
 }
 
+/// Item `ValueType` of one `__pos_N` on a shaped tuple/array.
+///
+/// `StructFieldRegistry::lookup_fields` strips `Tuple<String>` to `Tuple`,
+/// so a FieldRead intern may stay `Ref(None)`. The full shape still names
+/// the item (`rtuple.py` `TupleRepr`); leftover `str` / `add` read that.
+pub(crate) fn positional_item_value_type(owner: &str, field_name: &str) -> Option<ValueType> {
+    let (_, attrs) = positional_shape_metadata(owner)?;
+    attrs
+        .into_iter()
+        .find(|(name, _)| name == field_name)
+        .map(|(_, ty)| ty)
+}
+
 /// [`positional_shape_metadata`]'s rows, made once per shape for the
 /// process: a pure function of the spelling, so the memo cannot change
 /// what any reader sees.
@@ -7767,6 +7780,10 @@ pub(crate) fn tuple_field_value_type(type_name: &str) -> ValueType {
             };
             ValueType::Ref(Some(root))
         }
+        // Bare `&str` / `&'a str` is one `Ptr(STR)` word (`rstr.py` `STR`).
+        // `tuple_field_value_type("str")` already maps the peeled leaf;
+        // format_args tuples keep the borrow (`Tuple<&str>`).
+        s if crate::fat_ptr_layout::spelling_is_w1_str_ref(s) => ValueType::Str,
         s if is_rstr_str_family_spelling(s) => ValueType::Str,
         _ => {
             if majit_ir::descr::is_shared_u8_slice_spelling(type_name)
@@ -12827,8 +12844,9 @@ pub(crate) use self::desugar::callee::{
 };
 pub use self::desugar::callee::{harvest_path_for_fun_decl, registered_path_for_fun_decl};
 pub(crate) use self::desugar::rewire::{
-    AggregateCtor, AggregateShape, emit_aggregate_value, is_core_clone_impls_clone_path,
-    is_core_default_path,
+    AggregateCtor, AggregateShape, emit_aggregate_value, f1_len_or_null,
+    is_core_clone_impls_clone_path, is_core_default_path, link_arg_is_zero_word,
+    operand_is_null_word,
 };
 #[cfg(test)]
 pub(crate) use self::frame_box::{ErasedTyRef, erased_tyref_lowering};
@@ -12883,12 +12901,14 @@ pub(crate) use self::operation::{
 };
 pub(crate) use self::removeassert::bind_array_view_len_in_block;
 pub(crate) use self::strformat::{
-    interpolant_is_rust_heap_string, interpolant_is_rust_heap_vec_string,
+    interpolant_is_rust_heap_string, interpolant_is_rust_heap_vec_string, stamp_as_rstr_str,
+    stamp_rust_heap_string_dest_annotation,
 };
 #[cfg(feature = "mir-frontend")]
 pub(crate) use self::views::tagged_formals_from_dont_look_inside_trampoline;
 pub(crate) use self::views::{
-    fat_part_concretetype, fat_part_value_type, pair_len_field_name,
+    f1_field_fat_data_value_type, f1_stored_data_value_type, fat_part_concretetype,
+    fat_part_value_type, pair_len_field_name, spelling_f1_fat_data_keeps_list_ref,
     tagged_raw_option_disc_field_name,
 };
 
@@ -13655,6 +13675,22 @@ fn lower_unstructured_body(
                 result_exc_callee,
             )
         };
+        // The combinator below reads a tag and a payload field, which the
+        // two words of a leftover F1 Option do not have.
+        if lo.option_ok_or_else_try_sites.iter().any(|site| {
+            site.f1_payload
+                && lo.graph.blocks.iter().any(|block| {
+                    block
+                        .operations
+                        .iter()
+                        .any(|op| op.result.as_ref() == Some(&site.result_var))
+                })
+        }) {
+            return Err(LowerError::Unsupported(format!(
+                "{}: `?` on ok_or_else of an address-pair slice is not fused",
+                lo.graph.name
+            )));
+        }
         let (option_ok_or_else_sites, disc_combinator_sites): (Vec<_>, Vec<_>) =
             disc_combinator_sites
                 .into_iter()
@@ -14164,6 +14200,8 @@ fn lower_unstructured_body(
             )
             .map_err(LowerError::Unsupported)?;
         }
+        crate::front::result_exc::check_return_len_is_stored(&lo.graph)
+            .map_err(LowerError::Unsupported)?;
         if !lo.result_exc_call_results.is_empty()
             || !lo.toint_call_results.is_empty()
             || result_exc_callee
@@ -14280,6 +14318,7 @@ fn lower_unstructured_body(
         lo.graph.thread_undefined_field_bases();
         // `flowcontext.py` `fixeggblocks`, once the body is a finished graph.
         lo.graph.fixeggblocks();
+        lo.check_f1_array_storage()?;
         reject_rust_heap_string_attr_call(lo)?;
         // `binding(graph.getreturnvar())` after the body (`recursivecall`).
         lo.finish_return_binding();

@@ -28,6 +28,11 @@
 //! [`crate::front::slice_first`], of which `get` is the general case: `first`
 //! is `get` at a fixed index 0, where `i < len` collapses to `len > 0`.
 //!
+//! A receiver that travels as the pair `{data, len}` arrives as two
+//! arguments, `get(data, len, i)` (`callparse.py` `getrinputs`). `data` is
+//! the address of item 0 and has no length header, so the guard reads the
+//! length word instead of `len(slice)`.
+//!
 //! Only the upper bound is tested.  The index is a `usize` — the scalar
 //! `SliceIndex` instantiation is the only one this pass fires for (see below)
 //! — so it is non-negative by type and needs no lower-bound compare.
@@ -277,6 +282,9 @@ pub(crate) struct SliceGetSite {
     pub payload_is_element_addr: bool,
     /// Byte size of `T` when [`Self::payload_is_element_addr`]. 0 otherwise.
     pub element_byte_size: usize,
+    /// Item descr of a pair receiver's `CArrayPtr` data word (`rffi.py`).
+    /// `None` when the receiver is a list or the item is not a primitive.
+    pub raw_item: Option<crate::model::RawWordDescr>,
     /// Instance STRUCT of the built `Some`, when the dest TyRef is concrete.
     pub some_vsid: Option<majit_ir::descr::StructId>,
     /// Instance STRUCT of the built `None`.
@@ -370,15 +378,22 @@ fn rewire_one_slice_get_site(graph: &mut FunctionGraph, site: &SliceGetSite) -> 
         ));
     };
 
-    // Capture the slice receiver and the index operand.
-    let (slice, index) = match &graph.blocks[a].operations[ci].kind {
+    // Capture the slice receiver, the length word of a pair receiver, and
+    // the index operand.
+    let (slice, recv_len, index) = match &graph.blocks[a].operations[ci].kind {
         OpKind::Call { args, .. } if args.len() == 2 => (
             args[0].clone().into_variable(),
+            None,
             args[1].clone().into_variable(),
+        ),
+        OpKind::Call { args, .. } if args.len() == 3 => (
+            args[0].clone().into_variable(),
+            Some(args[1].clone().into_variable()),
+            args[2].clone().into_variable(),
         ),
         other => {
             return Err(format!(
-                "{name}: slice::get producer op is not a 2-arg call: {other:?}"
+                "{name}: slice::get producer op is not a receiver and an index: {other:?}"
             ));
         }
     };
@@ -411,6 +426,15 @@ fn rewire_one_slice_get_site(graph: &mut FunctionGraph, site: &SliceGetSite) -> 
         return Err(format!(
             "{name}: slice::get call block {a} exit is not a plain goto"
         ));
+    }
+    // The data word of a pair receiver is an address: an item is read at its
+    // own descr, and `Some` holds the value. A niche `Some` holds the item
+    // address instead, which only the packed read below produces.
+    if recv_len.is_some()
+        && !site.payload_is_element_addr
+        && (site.raw_item.is_none() || site.niche)
+    {
+        return Err(format!("{name}: pair receiver has no raw item read"));
     }
     let saved_exit = exit.clone();
     let b_target = saved_exit.target;
@@ -460,6 +484,10 @@ fn rewire_one_slice_get_site(graph: &mut FunctionGraph, site: &SliceGetSite) -> 
             index_in_then,
             site.element_byte_size,
         )
+    } else if recv_len.is_some()
+        && let Some(raw) = &site.raw_item
+    {
+        emit_raw_item_load(graph, then_bb, slice_in_then, index_in_then, raw)
     } else {
         let elem = graph.alloc_value_var();
         graph.block_mut(then_bb).operations.push(SpaceOperation {
@@ -542,18 +570,18 @@ fn rewire_one_slice_get_site(graph: &mut FunctionGraph, site: &SliceGetSite) -> 
     for _ in ci..=remove_upto {
         graph.blocks[a].operations.remove(ci);
     }
-    let len = graph.alloc_value_var();
-    let len_kind = crate::front::option_variant::slice_len_op(
-        slice,
-        site.object_array_type_id.as_deref(),
-        // A byte-view receiver never reaches here: the site capture in
-        // `front::mir` declines one, because this rewriter's element read is
-        // always an `ArrayRead` while `first`/`last` also serve `as_bytes()`.
-        false,
-    );
-    graph.block_mut(a_id).operations.push(SpaceOperation {
-        result: Some(len.clone()),
-        kind: len_kind,
+    let len = recv_len.unwrap_or_else(|| {
+        crate::front::option_variant::emit_slice_len_op(
+            graph,
+            a_id,
+            slice,
+            site.object_array_type_id.as_deref(),
+            // A byte-view receiver never reaches here: the site capture in
+            // `front::mir` declines one, because this rewriter's element read
+            // is always an `ArrayRead` while `first`/`last` also serve
+            // `as_bytes()`.
+            false,
+        )
     });
     let cond = graph.alloc_value_var();
     graph.block_mut(a_id).operations.push(SpaceOperation {
@@ -569,20 +597,43 @@ fn rewire_one_slice_get_site(graph: &mut FunctionGraph, site: &SliceGetSite) -> 
     Ok(())
 }
 
-fn emit_packed_element_addr(
+/// `raw_load(T, data, index * sizeof(T))`, the item read of a `CArrayPtr`
+/// (`rffi.py`; `jtransform.py` `rewrite_op_raw_load`).
+pub(crate) fn emit_raw_item_load(
     graph: &mut FunctionGraph,
-    then_bb: crate::model::BlockId,
-    slice: Variable,
+    block: crate::model::BlockId,
+    data: Variable,
+    index: Variable,
+    raw: &crate::model::RawWordDescr,
+) -> Variable {
+    let offset = emit_item_offset(graph, block, index, raw.itemsize);
+    let elem = graph.alloc_value_var();
+    graph.block_mut(block).operations.push(SpaceOperation {
+        result: Some(elem.clone()),
+        kind: OpKind::RawLoad {
+            base: data,
+            offset,
+            item_ty: raw.item_ty.clone(),
+            itemsize: raw.itemsize,
+            is_item_signed: raw.is_item_signed,
+        },
+    });
+    elem
+}
+
+fn emit_item_offset(
+    graph: &mut FunctionGraph,
+    block: crate::model::BlockId,
     index: Variable,
     itemsize: usize,
 ) -> Variable {
     let size = graph.alloc_value_var();
-    graph.block_mut(then_bb).operations.push(SpaceOperation {
+    graph.block_mut(block).operations.push(SpaceOperation {
         result: Some(size.clone()),
         kind: OpKind::ConstInt(itemsize as i64),
     });
     let offset = graph.alloc_value_var();
-    graph.block_mut(then_bb).operations.push(SpaceOperation {
+    graph.block_mut(block).operations.push(SpaceOperation {
         result: Some(offset.clone()),
         kind: OpKind::BinOp {
             op: "mul".to_string(),
@@ -591,6 +642,17 @@ fn emit_packed_element_addr(
             result_ty: ValueType::Int,
         },
     });
+    offset
+}
+
+fn emit_packed_element_addr(
+    graph: &mut FunctionGraph,
+    then_bb: crate::model::BlockId,
+    slice: Variable,
+    index: Variable,
+    itemsize: usize,
+) -> Variable {
+    let offset = emit_item_offset(graph, then_bb, index, itemsize);
     let addr = graph.alloc_value_var();
     graph.block_mut(then_bb).operations.push(SpaceOperation {
         result: Some(addr.clone()),
@@ -621,6 +683,7 @@ mod tests {
             payload_narrow_root: None,
             payload_is_element_addr: false,
             element_byte_size: 0,
+            raw_item: None,
             some_vsid: None,
             none_vsid: None,
         }
@@ -1117,6 +1180,50 @@ mod tests {
         );
         assert_eq!(packed_copy_array_type_id(2).as_deref(), Some("[u16]"));
         assert_eq!(packed_copy_array_type_id(3), None);
+    }
+
+    /// `get(data, len, i)`: the guard is `i < len` on the length word, and
+    /// no length is read through the data word.
+    #[test]
+    fn rewrite_bounds_a_pair_receiver_by_its_length_word() {
+        let mut g = FunctionGraph::new("test_slice_get_pair");
+        let a = g.startblock;
+        let data = g.push_op_var(a, OpKind::ConstInt(0), true).unwrap();
+        let len = g.push_op_var(a, OpKind::ConstInt(5), true).unwrap();
+        let index = g.push_op_var(a, OpKind::ConstInt(3), true).unwrap();
+        let opt = emit_call(&mut g, a, vec![data.clone(), len.clone(), index.clone()]);
+        let (b, _) = g.create_block_with_arg_vars(1);
+        g.set_return(b, None);
+        g.set_goto(a, b, vec![opt.clone()]);
+
+        let mut site = scalar_slice_get_site(opt);
+        site.array_type_id = Some("[u32]".into());
+        // Without an item descr the address word is not read as an array.
+        assert_eq!(rewire_slice_get_call_sites(&mut g, &[site.clone()]), 0);
+        site.raw_item = Some(crate::model::RawWordDescr {
+            item_ty: ValueType::Unsigned,
+            itemsize: 4,
+            is_item_signed: false,
+        });
+        assert_eq!(rewire_slice_get_call_sites(&mut g, &[site]), 1);
+        assert!(!residual_get_survives(&g, a));
+        let ops = || g.blocks.iter().flat_map(|block| &block.operations);
+        assert!(
+            ops().any(|op| matches!(&op.kind,
+                OpKind::BinOp { op, lhs, rhs, .. }
+                    if op == "lt" && *lhs == index && *rhs == len)),
+            "guard is index < len; graph={}",
+            g.dump()
+        );
+        assert!(
+            !ops().any(|op| matches!(&op.kind, OpKind::ArrayLen { .. })
+                || matches!(&op.kind,
+                    OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, .. }
+                        if segments.first().is_some_and(|s| s == "__len"))),
+            "no length read through the data word; graph={}",
+            g.dump()
+        );
+        assert!(ops().any(|op| matches!(&op.kind, OpKind::RawLoad { itemsize: 4, .. })));
     }
 
     /// A packed site with no itemsize declines (fail-safe).

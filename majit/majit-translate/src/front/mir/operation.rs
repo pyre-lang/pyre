@@ -1156,6 +1156,12 @@ impl<'a> Lowering<'a> {
         let Some((_, _, field_ty, _, _)) = self.resolve_adt_field(&pointee, &field_payload)? else {
             return Ok(false);
         };
+        // Dest type decides the pair (`rmodel.py` `Repr`). The field
+        // `Box<[T]>` is the producer; a dest that is not leftover F1
+        // stays one word (`copy_struct` fixture `&[T]` without a
+        // length slot).
+        let dest_leftover = tyref_is_leftover_f1_slice_value(dest_ty, self.llbc)
+            || tyref_is_leftover_f1_fat_box(dest_ty, self.llbc);
         let place = Place {
             kind: PlaceKind::Projection(
                 Box::new(Place {
@@ -1172,8 +1178,25 @@ impl<'a> Lowering<'a> {
             ),
             ty: field_ty,
         };
-        let res = self.resolve_place(mir_bb, place)?;
-        self.local_var[dest_local] = Some(LocalValue::One(res));
+        if dest_leftover {
+            let Some((ptr, len)) = self.f1_fat_field_parts(mir_bb, &place)? else {
+                return Err(LowerError::Unsupported(format!(
+                    "bb{mir_bb}: leftover F1 UnsafeCell Deref without a length word"
+                )));
+            };
+            if self.len_shadow.get(dest_local).copied().flatten().is_none() {
+                return Err(LowerError::Unsupported(format!(
+                    "bb{mir_bb}: leftover F1 UnsafeCell Deref dest has no length slot"
+                )));
+            }
+            self.bind_pair_local(mir_bb, dest_local, ptr, len, None, None);
+        } else if self.len_shadow.get(dest_local).copied().flatten().is_some() {
+            // Window / harvested-pair dest keeps `is_pair_call`.
+            return Ok(false);
+        } else {
+            let res = self.resolve_place(mir_bb, place)?;
+            self.local_var[dest_local] = Some(LocalValue::One(res));
+        }
         let bb_id = self.emit_bb(mir_bb);
         let target_bb = self.block_id[target];
         let link_args = self.edge_args(mir_bb, target)?;
@@ -7474,6 +7497,9 @@ impl<'a> Lowering<'a> {
                 {
                     return Ok((None, len));
                 }
+                if let Some(len) = self.leftover_f1_len_word(mir_bb, &place)? {
+                    return Ok((None, len));
+                }
                 if let Some(seq) = self.item_seq_of_place(&place) {
                     return Ok((None, self.item_seq_len(mir_bb, seq)?));
                 }
@@ -7872,10 +7898,24 @@ impl<'a> Lowering<'a> {
                             // `setfield`). `&&[T]` is one pointer word
                             // (`symbolic.py` `get_size`); a body-local pair
                             // shadow does not change the dest.
-                            let dest_is_pair_field = ctor
+                            let dest_is_pair_field = ctor.fields.get(i).is_some_and(|field| {
+                                field.pair_slice || field.fat_struct || field.dyn_fat
+                            });
+                            // A zero word into F1 / window / pair-slice
+                            // storage is both words zero
+                            // (`emit_resolved_adt_field_write`
+                            // `link_arg_is_zero_word`). `owner_to_window`
+                            // of that integer is not an owner.
+                            if ctor
                                 .fields
                                 .get(i)
-                                .is_some_and(|field| field.pair_slice || field.dyn_fat);
+                                .is_some_and(AggregateField::stores_ptr_len_pair)
+                                && const_operand_is_zero(&op, self.llbc)
+                            {
+                                arg_vars.push(self.resolve_operand(mir_bb, op)?);
+                                pair_lens.push(None);
+                                continue;
+                            }
                             let src_is_nested_slice_ref = operand_tyref(&op).is_some_and(|ty| {
                                 tyref_ref_to_pair_slice_item_kind(ty, self.llbc).is_some()
                             });
@@ -7992,6 +8032,12 @@ impl<'a> Lowering<'a> {
                                 continue;
                             }
                             let op_ty = operand_tyref(&op).map(clone_tyref);
+                            let place_len = match &op {
+                                Operand::Copy(place) | Operand::Move(place) => {
+                                    self.array_view_logical_len_for_place(place)
+                                }
+                                Operand::Const(_) => None,
+                            };
                             let mut var = self.resolve_operand(mir_bb, op)?;
                             // Field of an aggregate. Same `UnionError`
                             // adaptation as [`Self::emit_projection_write`].
@@ -8000,6 +8046,32 @@ impl<'a> Lowering<'a> {
                                     self.materialize_shared_interior_borrow(mir_bb, &var, ty)?
                             {
                                 var = copied;
+                            }
+                            // Dest is F1 `two_word_fat_struct`. Recover the
+                            // length the producer already holds (`rtuple.py`
+                            // `TupleRepr.newtuple`): a FatLen sibling of a
+                            // marked field read, or a numeric-array view
+                            // length recorded with the data word.
+                            if ctor
+                                .fields
+                                .get(i)
+                                .is_some_and(AggregateField::stores_ptr_len_pair)
+                            {
+                                let bb_id = self.emit_bb(mir_bb);
+                                let len = place_len
+                                    .or_else(|| self.array_view_logical_len_for_var(&var))
+                                    .or_else(|| {
+                                        self.fat_component(
+                                            bb_id,
+                                            &var,
+                                            crate::model::VecFieldPart::FatLen,
+                                        )
+                                    });
+                                if let Some(len) = len {
+                                    arg_vars.push(var);
+                                    pair_lens.push(Some(len));
+                                    continue;
+                                }
                             }
                             arg_vars.push(var);
                             pair_lens.push(None);
@@ -8235,7 +8307,12 @@ impl<'a> Lowering<'a> {
                         .copied()
                         .flatten()
                         .is_some()
-                    && self.result_pair_slice_kind(&place.ty).is_some()
+                    && (self.result_pair_slice_kind(&place.ty).is_some()
+                        || tyref_result_ok_is_leftover_f1(
+                            &place.ty,
+                            self.llbc,
+                            self.static_addrs.error_carrier,
+                        ))
                 {
                     let res = self
                         .graph
@@ -8277,7 +8354,8 @@ impl<'a> Lowering<'a> {
                 // niche-pointer Discriminant arm emits (`push_niche_is_some`).
                 // `Constant(None)` is Void (`pairtype(Repr, VoidRepr)`);
                 // integer 0 is not a pointer null (`lltype.nullptr`).
-                if tyref_is_u8_window(&place.ty, self.llbc)
+                if (tyref_is_u8_window(&place.ty, self.llbc)
+                    || tyref_option_payload_is_leftover_f1(&place.ty, self.llbc))
                     && let Some((data, _)) = self.pair_place_parts(mir_bb, &place)?
                 {
                     let res = self
@@ -11516,7 +11594,9 @@ impl<'a> Lowering<'a> {
         var: &Variable,
     ) -> Option<InputCcharpKind> {
         match self.input_param_origin(var)? {
-            crate::model::InputParam::Length(_) => Some(InputCcharpKind::CastIntToPtr),
+            crate::model::InputParam::Length(_) | crate::model::InputParam::ReturnLen => {
+                Some(InputCcharpKind::CastIntToPtr)
+            }
             crate::model::InputParam::TaggedOptionDisc(_) => None,
             crate::model::InputParam::Data(local) => {
                 let ty = clone_tyref(&self.body.locals.locals.get(local)?.ty);
@@ -13384,6 +13464,24 @@ impl<'a> Lowering<'a> {
         if dyn_vtable {
             field = field.with_vec_part(crate::model::VecFieldPart::FatVtable);
         }
+        let f1_field = field.vec_part.is_none()
+            && (tyref_is_f1_two_word_field(&field_ty, self.llbc)
+                || tyref_is_f1_two_word_field(&place_ty, self.llbc));
+        let leftover_f1_data = tyref_leftover_f1_address_data(&field_ty, self.llbc)
+            || tyref_leftover_f1_address_data(&place_ty, self.llbc);
+        let list_ref = tyref_f1_fat_data_keeps_list_ref(&field_ty, self.llbc)
+            || tyref_f1_fat_data_keeps_list_ref(&place_ty, self.llbc);
+        if f1_field {
+            // `rtuple.py` `TupleRepr.getitem_internal`: the data word of
+            // `two_word_fat_struct`, never the STRUCT as one value
+            // (`history.py` `getkind`). Item 0 of leftover F1 / a
+            // harvested pair `&[usize]` is Address. A list-interned
+            // `Box<[String]>` (`rlist.py` `FixedSizeListRepr`) keeps
+            // that interned list Ref on the same data word.
+            field = field.with_vec_part(crate::model::VecFieldPart::FatData);
+            ty = f1_field_fat_data_value_type(list_ref);
+            FunctionGraph::set_concretetype_of_inline(&res, concretetype_for_field(&ty));
+        }
         let field_base = base.clone();
         let field_name_for_ann = field.name.clone();
         self.graph.block_mut(bb_id).operations.push(SpaceOperation {
@@ -13421,7 +13519,8 @@ impl<'a> Lowering<'a> {
         );
         stamp_cell_pointer(&res, &place_ty, self.llbc);
         stamp_cell_pointer(&res, &field_ty, self.llbc);
-        if tyref_is_inline_fat_ptr(&field_ty, self.llbc)
+        if f1_field
+            || tyref_is_inline_fat_ptr(&field_ty, self.llbc)
             || tyref_is_inline_fat_ptr(&place_ty, self.llbc)
             || tyref_is_u8_window(&field_ty, self.llbc)
             || tyref_is_u8_window(&place_ty, self.llbc)
@@ -13430,6 +13529,9 @@ impl<'a> Lowering<'a> {
             || peel_unsafecell_box_to_slice_spelling(&place_ty, self.llbc).is_some()
         {
             self.fat_box_vars.push(res.clone());
+        }
+        if f1_field && leftover_f1_data {
+            return Ok(res);
         }
         // The option (or the guard itself) is the reference
         // `OwnerRootGuard::new` stored. A later `.0 as *mut T`
@@ -13890,6 +13992,52 @@ impl<'a> Lowering<'a> {
         } else {
             (value, ty)
         };
+        if field.vec_part.is_none() && tyref_is_f1_two_word_field(dest_ty, self.llbc) {
+            let list_ref = tyref_f1_fat_data_keeps_list_ref(dest_ty, self.llbc);
+            if tyref_is_u8_window_field(dest_ty, self.llbc) {
+                field = field.with_owner_declared_gc(Some(false));
+            }
+            let data_ty = f1_field_fat_data_value_type(list_ref);
+            if list_ref {
+                // List-interned `Box<[String]>` (`rlist.py`
+                // `FixedSizeListRepr`): store the list on the data word.
+                // Length lives on that list; do not demand FatLen.
+                field = field.with_vec_part(crate::model::VecFieldPart::FatData);
+                self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                    result: None,
+                    kind: OpKind::FieldWrite {
+                        base,
+                        field,
+                        value,
+                        ty: data_ty,
+                    },
+                });
+                return Ok(());
+            }
+            let supplied = match &value {
+                LinkArg::Value(var) => self
+                    .fat_component(bb_id, var, crate::model::VecFieldPart::FatLen)
+                    .map(LinkArg::Value),
+                _ => None,
+            };
+            let len = f1_len_or_null(&self.graph, &value, supplied).map_err(|err| {
+                LowerError::Unsupported(format!(
+                    "{err}; field={} ty={}",
+                    field.name,
+                    tyref_to_ast_string(dest_ty, self.llbc)
+                ))
+            })?;
+            emit_fat_data_len_field_writes(
+                &mut self.graph,
+                bb_id,
+                base,
+                field,
+                value,
+                len,
+                data_ty,
+            );
+            return Ok(());
+        }
         self.graph.block_mut(bb_id).operations.push(SpaceOperation {
             result: None,
             kind: OpKind::FieldWrite {
@@ -14420,6 +14568,140 @@ impl<'a> Lowering<'a> {
         res
     }
 
+    /// Base of `xs[i]` whose data word is the raw address of its items
+    /// ([`crate::fat_ptr_layout::SliceRepr::AddressPair`]). The declared
+    /// type is the pointer's: a bare `[T]` behind `&mut` is a list.
+    fn place_is_address_pair_index_base(&self, place: &Place) -> bool {
+        let ty = match &place.kind {
+            PlaceKind::Projection(inner, _) if place.is_deref_projection() => &inner.ty,
+            _ => &place.ty,
+        };
+        tyref_is_leftover_f1_slice_value(ty, self.llbc)
+            || tyref_is_leftover_f1_fat_box(ty, self.llbc)
+    }
+
+    /// `p[i]` of a `rffi.CArrayPtr(ITEM)`.
+    ///
+    /// A struct or enum item is `getarraysubstruct` (`rptr.py`
+    /// `PtrRepr.rtype_getitem`), which `rewrite_op_getarraysubstruct`
+    /// turns into `direct_ptradd`: the item's own address, recast to its
+    /// class. A primitive or thin-pointer item is `getarrayitem_raw` at
+    /// its own width (`rewrite_op_raw_load`). `None` for any other item;
+    /// the caller rejects the body, because `getitem` has no annotation on
+    /// an address.
+    fn emit_address_pair_item_read(
+        &mut self,
+        mir_bb: usize,
+        data: Variable,
+        index: Variable,
+        item_ty: &TyRef,
+    ) -> Option<Variable> {
+        let is_struct = tyref_by_value_struct_decl(
+            item_ty,
+            self.llbc,
+            self.tombstoned_leaves,
+            self.gc_struct_ids,
+            &self.raw_alloc_flavor_structs,
+            self.struct_fields,
+        )
+        .is_some();
+        // A payload enum is inline like a struct; its variants are
+        // subclasses of the root (`rclass.py` `InstanceRepr`).
+        let enum_root = (!is_struct)
+            .then(|| tyref_payload_enum_class_root_with(item_ty, self.llbc, self.tombstoned_leaves))
+            .flatten();
+        if is_struct || enum_root.is_some() {
+            let size = json_ty_byte_size(tyref_node(item_ty, self.llbc)?, self.llbc)
+                .filter(|size| *size > 0)?;
+            let root = match enum_root {
+                Some(root) => root,
+                None => tyref_class_root_with(item_ty, self.llbc, self.tombstoned_leaves)?,
+            };
+            let bb_id = self.emit_bb(mir_bb);
+            let item = item_lltype_for_size(size);
+            let array_ty = lltype_for_direct_ptradd_pointer(None, &item);
+            let array = emit_rffi_cast(&mut self.graph, bb_id, data, array_ty);
+            let item_ptr = push_direct_ptradd(&mut self.graph, bb_id, array, index, &item);
+            // A raw STRUCT is `Ptr(STRUCT)` itself (`rffi.py` `CStruct`);
+            // it has no GC instance to recast onto.
+            let node = tyref_node(item_ty, self.llbc)?;
+            let item_pointer = TyRef::Other(serde_json::json!({"RawPtr": [node, "Const"]}).into());
+            if let Some(raw_root) = raw_address_owner_root(
+                &item_pointer,
+                self.llbc,
+                self.tombstoned_leaves,
+                self.gc_struct_ids,
+                &self.raw_alloc_flavor_structs,
+            ) {
+                let struct_ptr = self
+                    .graph
+                    .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+                let kind = crate::model::cast_instance_call_result(
+                    raw_root,
+                    item_ptr,
+                    self.value_type_of(item_ty),
+                );
+                self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                    result: Some(struct_ptr.clone()),
+                    kind,
+                });
+                return Some(struct_ptr);
+            }
+            let addr = push_cast_ptr_to_int(&mut self.graph, bb_id, item_ptr);
+            let pointer = self
+                .graph
+                .alloc_value_var_with_type(crate::model::ConcreteType::GcRef);
+            self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                result: Some(pointer.clone()),
+                kind: OpKind::Call {
+                    target: CallTarget::function_path([
+                        "rpython",
+                        "rtyper",
+                        "lltypesystem",
+                        "lltype",
+                        "cast_int_to_ptr",
+                    ]),
+                    args: crate::model::call_args(vec![addr]),
+                    result_ty: ValueType::Ref(None),
+                },
+            });
+            return self
+                .narrow_value_to_instance_root(bb_id, LinkArg::Value(pointer), &root)
+                .as_variable()
+                .cloned();
+        }
+        let (word_ty, itemsize, is_item_signed) = self.raw_word_descr(item_ty)?;
+        // A pointer item in the ref bank needs a pointer result, which
+        // `raw_load` of an address word is not.
+        if matches!(
+            self.value_type_of(item_ty),
+            ValueType::Ref(_) | ValueType::Str
+        ) {
+            return None;
+        }
+        let size = self.emit_const_uint(mir_bb, itemsize as u64);
+        let offset = self.emit_uint_binop(mir_bb, "mul", index, size);
+        let bb_id = self.emit_bb(mir_bb);
+        let bank = match word_ty {
+            ValueType::Int | ValueType::Unsigned | ValueType::Bool => {
+                crate::model::ConcreteType::Signed
+            }
+            _ => crate::model::ConcreteType::Unknown,
+        };
+        let loaded = self.graph.alloc_value_var_with_type(bank);
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: Some(loaded.clone()),
+            kind: OpKind::RawLoad {
+                base: data,
+                offset,
+                item_ty: word_ty,
+                itemsize,
+                is_item_signed,
+            },
+        });
+        Some(loaded)
+    }
+
     pub(in crate::front::mir) fn resolve_place(
         &mut self,
         mir_bb: usize,
@@ -14462,13 +14744,16 @@ impl<'a> Lowering<'a> {
             copy_inlined_struct && self.place_is_gcarray_item_inlined_struct(&place);
         // A pair slice's `PtrMetadata` is its length word. A window's is
         // the same length word (`FatLen`). A fat `&dyn Trait` pair's is
-        // the vtable word (`FatMeta`).
+        // the vtable word (`FatMeta`). Leftover F1 `&[T]` is `FatLen`
+        // of `two_word_fat_struct` (`rtuple.py` `TupleRepr`).
         if let PlaceKind::Projection(inner, ProjectionElem::Atom(atom)) = &place.kind
             && atom == "PtrMetadata"
             && (self.pair_slice_kind(&inner.ty).is_some()
                 || tyref_is_u8_window(&inner.ty, self.llbc)
                 || tyref_is_mut_u8_slice(&inner.ty, self.llbc)
-                || tyref_is_fat_dyn(&inner.ty, self.llbc))
+                || tyref_is_fat_dyn(&inner.ty, self.llbc)
+                || (tyref_is_f1_shared_fat_slice(&inner.ty, self.llbc)
+                    && self.pair_slice_kind(&inner.ty).is_none()))
             && let Some((_, len)) = self.pair_place_parts(mir_bb, inner)?
         {
             return Ok(len);
@@ -14624,6 +14909,13 @@ impl<'a> Lowering<'a> {
                     tyref_is_u8_window(&loc.ty, self.llbc)
                         || tyref_is_fat_dyn(&loc.ty, self.llbc)
                         || self.result_pair_slice_kind(&loc.ty).is_some()
+                        || tyref_is_leftover_f1_slice_value(&loc.ty, self.llbc)
+                        || tyref_option_payload_is_leftover_f1(&loc.ty, self.llbc)
+                        || tyref_result_ok_is_leftover_f1(
+                            &loc.ty,
+                            self.llbc,
+                            self.static_addrs.error_carrier,
+                        )
                 }) {
                     Ok(self.local_var[local]
                         .as_ref()
@@ -15364,6 +15656,10 @@ impl<'a> Lowering<'a> {
                         .string_array_view_locals
                         .iter()
                         .any(|(local, _)| place_references_local(&inner, *local));
+                    let address_pair = !string_byte_view
+                        && !list_view
+                        && !string_array_view
+                        && self.place_is_address_pair_index_base(&inner);
                     let (value_local, index_spelling) = index_identity_inputs(&inner, self.llbc);
                     let (mut array_type_id, mut nolength) =
                         fixed_array_index_identity(value_local, &index_spelling);
@@ -15461,6 +15757,15 @@ impl<'a> Lowering<'a> {
                     {
                         return Ok(self
                             .emit_rust_heap_string_interior_ptr(bb_id, base, idx_var, &place_ty));
+                    }
+                    if address_pair {
+                        return self
+                            .emit_address_pair_item_read(mir_bb, base, idx_var, &place_ty)
+                            .ok_or_else(|| {
+                                LowerError::Unsupported(format!(
+                                    "bb{mir_bb}: item read of an address-pair slice: {place_ty:?}"
+                                ))
+                            });
                     }
                     let kind = if string_byte_view {
                         OpKind::Call {
@@ -16011,6 +16316,12 @@ impl<'a> Lowering<'a> {
                         })
                     });
                     let is_slice = slice_elem.is_some();
+                    if !is_string_byte_view
+                        && !is_list_view
+                        && let Some(len) = self.leftover_f1_len_word(mir_bb, inner.as_ref())?
+                    {
+                        return Ok(len);
+                    }
                     let base = self.resolve_place(mir_bb, *inner)?;
                     let bb_id = self.emit_bb(mir_bb);
                     if let Some(meta) =
@@ -16019,13 +16330,13 @@ impl<'a> Lowering<'a> {
                         return Ok(meta);
                     }
                     if is_slice {
-                        return Ok(self.emit_slice_len(
+                        return self.emit_slice_len(
                             bb_id,
                             &base,
                             is_string_byte_view,
                             is_list_view,
                             array_type_id,
-                        ));
+                        );
                     }
                     return Ok(base);
                 }
@@ -17094,6 +17405,15 @@ impl<'a> Lowering<'a> {
                     .map(|(name, field_ty, _)| (name.clone(), field_ty.clone()))
                     .unwrap_or_else(|| (format!("__pos_{i}"), String::new()));
                 let declared_ty = field_rows.get(i).and_then(|(_, _, ty)| ty.as_ref());
+                // `FieldDecl.ty` may still be a TypeVar (`Result<T>::Ok`
+                // `__pos_0: T`). Window / pair_slice / F1 classify the
+                // substituted dest place. A Tuple builtin has no field
+                // TyRef; `tyref_tuple_element` is that place. Other flags
+                // (`tagged_raw_option`) keep the unresolved row so a
+                // Tuple of `Option<*mut T>` stays one word.
+                let field_place_ty = declared_ty
+                    .map(|ty| tyref_subst_bound_typevar(ty, dest_ty, self.llbc))
+                    .or_else(|| tyref_tuple_element(dest_ty, i, self.llbc));
                 // `_names_without_voids()` (`lltype.py`) /
                 // `heaptracker.py get_fielddescr_index_in`: a
                 // zero-sized field occupies no storage and gets no slot,
@@ -17136,6 +17456,45 @@ impl<'a> Lowering<'a> {
                     declared_ty.and_then(|ty| self.harvested_llptr_kind(field_owner, ty));
                 let list_store_root =
                     self.list_row_typed_items_store_root(field_owner, &name, declared_ty);
+                // `tyref_to_ast_string` peels every `Ref` (`&&[T]` →
+                // `[T]`). Spelling of that referent is the F1/window
+                // field only when the TyRef itself is not already a
+                // pointer wrapper (`symbolic.py` `get_size`).
+                let spelling_of_peeled_referent = !field_place_ty
+                    .as_ref()
+                    .is_some_and(|ty| tyref_is_ref_or_raw_ptr(ty, self.llbc));
+                let window = field_place_ty
+                    .as_ref()
+                    .is_some_and(|ty| tyref_is_u8_window_field(ty, self.llbc))
+                    || (spelling_of_peeled_referent
+                        && (majit_ir::descr::is_shared_u8_slice_spelling(&field_ty)
+                            || majit_ir::descr::is_option_of_u8_window_spelling(&field_ty)
+                            || crate::fat_ptr_layout::spelling_is_peeled_u8_window(&field_ty)));
+                // Harvested pair-slice is two one-word rows (`{field}`
+                // and `{field}.len`). F1 `two_word_fat_struct` is
+                // `FatData` / `FatLen` of the same name (`rtuple.py`
+                // `TupleRepr.getitem_internal`). `Option<&str>` interned
+                // as `Ptr(STR)` is one word (`tyref_is_option_of_w1_str`).
+                let option_of_w1_str = field_place_ty
+                    .as_ref()
+                    .is_some_and(|ty| tyref_is_option_of_w1_str(ty, self.llbc));
+                let pair_slice = !window
+                    && !option_of_w1_str
+                    && (field_place_ty
+                        .as_ref()
+                        .is_some_and(|ty| tyref_pair_field_kind(ty, self.llbc).is_some())
+                        || (spelling_of_peeled_referent
+                            && spelling_pair_field_kind(&field_ty).is_some()
+                            && !peeled_slice_item_is_object_pointer(&field_ty)));
+                let fat_struct = !window
+                    && !option_of_w1_str
+                    && !pair_slice
+                    && (field_place_ty
+                        .as_ref()
+                        .is_some_and(|ty| tyref_is_f1_two_word_field(ty, self.llbc))
+                        || (spelling_of_peeled_referent
+                            && crate::fat_ptr_layout::spelling_is_f1_item_ops(&field_ty)
+                            && !peeled_slice_item_is_object_pointer(&field_ty)));
                 AggregateField {
                     name,
                     void,
@@ -17148,13 +17507,16 @@ impl<'a> Lowering<'a> {
                             .or_else(|| self.error_carrier_inner_class_root(dest_ty))
                             .or_else(|| self.typed_ref_field_narrow_root(declared_ty))
                     },
-                    window: declared_ty.is_some_and(|ty| tyref_is_u8_window(ty, self.llbc))
-                        || majit_ir::descr::is_shared_u8_slice_spelling(&field_ty)
-                        || majit_ir::descr::is_option_of_u8_window_spelling(&field_ty),
+                    window,
                     dyn_fat: declared_ty.is_some_and(|ty| tyref_is_fat_dyn(ty, self.llbc))
                         || crate::fat_ptr_layout::spelling_is_dyn_fat_ptr(&field_ty),
-                    pair_slice: declared_ty
-                        .is_some_and(|ty| tyref_pair_field_kind(ty, self.llbc).is_some()),
+                    pair_slice,
+                    fat_struct,
+                    list_ref: field_place_ty
+                        .as_ref()
+                        .is_some_and(|ty| tyref_f1_fat_data_keeps_list_ref(ty, self.llbc))
+                        || (spelling_of_peeled_referent
+                            && spelling_f1_fat_data_keeps_list_ref(&field_ty)),
                     tagged_raw_option: declared_ty
                         .is_some_and(|ty| tyref_is_charon_tagged_option_of_raw_ptr(ty, self.llbc)),
                     tagged_int_option: if adt_is_struct {
@@ -17528,9 +17890,10 @@ impl<'a> Lowering<'a> {
                 // Instantiated field type (`collect_by_value_struct_leaves`
                 // `substitute_spill_typevars`): `_names_without_voids` sees
                 // a user ZST via `tyref_is_void_zst`, not the type-var `T`.
-                let owner_node = dest_ty
-                    .and_then(|ty| tyref_node(ty, self.llbc))
-                    .and_then(|n| strip_ty_wrappers(n, self.llbc));
+                // Same dest/head owner as the Struct arm: `inst_adt`
+                // wrapped as `{Adt: …}` so a TypeVar field sees the
+                // concrete args even when `dest_ty`'s node is a bare id.
+                let subst_owner = inst_adt.map(|h| serde_json::json!({ "Adt": h.clone() }));
                 let field_rows: Vec<(String, String, Option<TyRef>)> = v
                     .fields
                     .iter()
@@ -17549,7 +17912,8 @@ impl<'a> Lowering<'a> {
                                 self.tombstoned_leaves,
                             )
                         };
-                        let declared_ty = owner_node
+                        let declared_ty = subst_owner
+                            .as_ref()
                             .and_then(|owner| substitute_spill_typevars(&f.ty, owner, self.llbc))
                             .unwrap_or_else(|| clone_tyref(&f.ty));
                         (

@@ -540,7 +540,7 @@ pub static CODE_TYPE: PyType =
 /// this const's bare leaf `CodeObject`; `expand_immutable_fields_to_all_spellings`
 /// copies it onto `bytecode::CodeObject`. `source_path` stays mutable
 /// (`fix_code_filenames`). `names` and `constants` are wrapper structs; the
-/// `[*]` of `co_names_w` / `co_consts_w` sits on the list each one wraps
+/// hint for `co_names_w` / `co_consts_w` sits on the field each one wraps
 /// ([`_immutable_fields_Names`], [`_immutable_fields_Constants`]).
 #[doc(hidden)]
 #[allow(non_upper_case_globals)]
@@ -552,11 +552,13 @@ pub const _immutable_fields_CodeObject: &str = "obj_name,qualname,names,varnames
 #[allow(non_upper_case_globals)]
 pub const _immutable_fields_Names: &str = "__pos_0[*]";
 
-/// `pycode.py` `PyCode._immutable_fields_` `co_consts_w[*]`, for the list a
-/// `bytecode::Constants` wraps.
+/// `pycode.py` `PyCode._immutable_fields_` `co_consts_w`, for the items a
+/// `bytecode::Constants` wraps. They are a raw `(address, length)` pair,
+/// not a list, so the field takes no `[*]` (`rclass.py`
+/// `InstanceRepr._parse_field_list`).
 #[doc(hidden)]
 #[allow(non_upper_case_globals)]
-pub const _immutable_fields_Constants: &str = "__pos_0[*]";
+pub const _immutable_fields_Constants: &str = "__pos_0";
 
 /// Host `bytecode::CodeObject` is `Box::into_raw`'d host memory, never a
 /// GC object. `rclass.py getgcflavor` reads `_alloc_flavor_` off the

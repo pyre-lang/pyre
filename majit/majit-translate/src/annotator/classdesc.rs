@@ -641,6 +641,10 @@ fn register_struct_fields_with_layout_impl(
                 );
                 continue;
             }
+            if let Some(s_pair) = crate::annotator::bookkeeper::address_pair_annotation(ty) {
+                entry.insert(name.clone(), force_annotation_from_shell(&s_pair));
+                continue;
+            }
             // `Option` of a string-family payload is
             // `SomeString(can_be_None=True)` (`bookkeeper`
             // `project_struct_field_type` `unionof([s_inner, s_none])`).

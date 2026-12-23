@@ -9,7 +9,7 @@ use crate::model::{CallTarget, OpKind, PrebuiltConst, PrebuiltGlobalKey};
 
 use majit_charon_reader::{
     Llbc,
-    ullbc::{CallFunc, CallKind, FunId, NameSeg, TermKind},
+    ullbc::{CallFunc, CallKind, FunId, NameSeg, TermKind, TyRef},
 };
 
 use crate::front::mir::tests::{
@@ -6153,6 +6153,252 @@ fn foreign_instantiation_repr_c_nested_slice_ref_is_one_word() {
         super::super::foreign_instantiation_exact_layout(&resolved, td, &[scalar_ty("U64")], &[])
             .expect("Charon layout of nested slice ref");
     assert_one_word(&exact, "record_exact_field_offset");
+}
+
+/// `#[repr(C)] S<T> { view: *const Bytes, tail: T }` where `Bytes` is a
+/// nominal DST ADT (`ptr_metadata = "Length"`) lays `view` out as two words
+/// so `tail` lands at `2 * word` (`symbolic.py` `get_size`; `llmemory.sizeof`).
+/// Outer references `&&Bytes` and `*const *const Bytes` remain one word.
+#[test]
+fn foreign_instantiation_repr_c_nominal_dst_rawptr_is_two_words() {
+    let tvar = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
+    let c_repr = serde_json::json!({"repr_algo": "C", "align_modif": null, "transparent": false});
+    let word = crate::layout::target_word_size() as u64;
+    let bytes_adt = serde_json::json!({
+        "Adt": {"id": 1, "builtin": null, "generics": empty_generics()}
+    });
+    let bytes_alias_adt = serde_json::json!({
+        "Adt": {"id": 2, "builtin": null, "generics": empty_generics()}
+    });
+    let vtable_adt = serde_json::json!({
+        "Adt": {"id": 3, "builtin": null, "generics": empty_generics()}
+    });
+    let bytes_decl = serde_json::json!({
+        "def_id": 1,
+        "item_meta": item_meta_json(&["fixture", "Bytes"], "", true),
+        "kind": "Opaque",
+        "ptr_metadata": "Length"
+    });
+    let alias_decl = serde_json::json!({
+        "def_id": 2,
+        "item_meta": item_meta_json(&["fixture", "BytesAlias"], "", true),
+        "kind": {"Alias": bytes_adt},
+        "ptr_metadata": "None"
+    });
+    let vtable_decl = serde_json::json!({
+        "def_id": 3,
+        "item_meta": item_meta_json(&["fixture", "VTableDst"], "", true),
+        "kind": "Opaque",
+        "ptr_metadata": {"VTable": {"id": 99, "builtin": null, "generics": empty_generics()}}
+    });
+    let make_llbc = |view_ty: serde_json::Value| {
+        let pair_decl = serde_json::json!({
+            "def_id": 0,
+            "item_meta": item_meta_json(&["fixture", "Pair"], "", true),
+            "kind": {"Struct": [
+                {"name": "view", "ty": view_ty, "attr_info": null},
+                {"name": "tail", "ty": tvar, "attr_info": null}
+            ]},
+            "layout": [{
+                "key": charon_layout_key(),
+                "value": {
+                    "repr": c_repr,
+                    "variant_layouts": [{
+                        "field_offsets": [
+                            {"chosen": null},
+                            {"chosen": null}
+                        ]
+                    }]
+                }
+            }]
+        });
+        llbc_with_types(
+            "fixture",
+            vec![
+                pair_decl,
+                bytes_decl.clone(),
+                alias_decl.clone(),
+                vtable_decl.clone(),
+            ],
+            vec![],
+        )
+    };
+
+    for (label, pointee) in [
+        ("*const Bytes", bytes_adt.clone()),
+        ("*const BytesAlias", bytes_alias_adt),
+        ("*const VTableDst", vtable_adt),
+    ] {
+        let raw_ptr = serde_json::json!({"RawPtr": [pointee, "Shared"]});
+        let llbc = make_llbc(raw_ptr.clone());
+        let td = llbc.type_by_id(0).expect("Pair");
+        let exact = super::super::foreign_instantiation_exact_layout(&llbc, td, &[usize_ty()], &[])
+            .expect("repr(C) nominal DST raw pointer walks declaration order");
+        assert_eq!(exact.field_offsets.get("view").copied(), Some(0), "{label}");
+        assert_eq!(
+            exact.field_offsets.type_size("view"),
+            Some(2 * word),
+            "{label} occupies two pointer words"
+        );
+        assert_eq!(
+            exact.field_offsets.get("tail").copied(),
+            Some(2 * word),
+            "{label}: tail follows two-word fat pointer"
+        );
+        assert_eq!(exact.size, Some(3 * word), "{label}: total size");
+        assert_eq!(exact.align, Some(word), "{label}: align");
+        if word == 8 {
+            assert_eq!(
+                exact.field_offsets.get("tail").copied(),
+                Some(16),
+                "{label}"
+            );
+            assert_eq!(exact.size, Some(24), "{label}");
+        }
+        assert_eq!(
+            super::mem_size_align(&llbc, &raw_ptr, &[], 0),
+            None,
+            "{label}: mem_size_align declines guessing one word for a fat pointer"
+        );
+    }
+
+    for (label, outer_ptr) in [
+        (
+            "&&Bytes",
+            serde_json::json!({
+                "Ref": ["Erased", {"Ref": ["Erased", bytes_adt.clone(), "Shared"]}, "Shared"]
+            }),
+        ),
+        (
+            "*const *const Bytes",
+            serde_json::json!({
+                "RawPtr": [{"RawPtr": [bytes_adt, "Shared"]}, "Shared"]
+            }),
+        ),
+    ] {
+        let llbc = make_llbc(outer_ptr.clone());
+        let td = llbc.type_by_id(0).expect("Pair");
+        let exact = super::super::foreign_instantiation_exact_layout(&llbc, td, &[usize_ty()], &[])
+            .expect("repr(C) outer pointer to fat pointer walks declaration order");
+        assert_eq!(exact.field_offsets.get("view").copied(), Some(0), "{label}");
+        assert_eq!(
+            exact.field_offsets.get("tail").copied(),
+            Some(word),
+            "{label}: outer pointer to fat pointer is one word"
+        );
+        assert_eq!(exact.size, Some(2 * word), "{label}: total size");
+        assert_eq!(
+            super::mem_size_align(&llbc, &outer_ptr, &[], 0),
+            Some((word, word)),
+            "{label}: thin pointer is one target word"
+        );
+    }
+}
+
+/// `InheritFrom` pointer metadata (used by `Cell<T>`, `Mutex<R, T>`, tuples)
+/// resolves through the ADT's substituted generic arguments so `*const Wrap<usize>`
+/// stays one word while `*const Wrap<[u8]>`, `*const Wrap<Bytes>`, and `Box<Bytes>`
+/// classify as fat pointers (`llmemory.sizeof`; `symbolic.py` `get_size`).
+#[test]
+fn json_ty_pointee_is_unsized_resolves_inherit_from_and_box() {
+    let tvar0 = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
+    let word = crate::layout::target_word_size() as u64;
+    let bytes_decl = serde_json::json!({
+        "def_id": 0,
+        "item_meta": item_meta_json(&["fixture", "Bytes"], "", true),
+        "kind": "Opaque",
+        "ptr_metadata": "Length"
+    });
+    let wrap_decl = serde_json::json!({
+        "def_id": 1,
+        "item_meta": item_meta_json(&["fixture", "Wrap"], "", true),
+        "kind": "Opaque",
+        "ptr_metadata": {"InheritFrom": tvar0}
+    });
+    let llbc = llbc_with_types("fixture", vec![bytes_decl, wrap_decl], vec![]);
+
+    let bytes_adt = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": empty_generics()}
+    });
+    let slice_ty = serde_json::json!({"Slice": [scalar_ty("U8"), null]});
+    let wrap_of = |inner: serde_json::Value| {
+        serde_json::json!({
+            "Adt": {
+                "id": 1,
+                "builtin": null,
+                "generics": {"regions": [], "types": [inner], "const_generics": [], "trait_refs": []}
+            }
+        })
+    };
+    let raw_ptr = |pointee: serde_json::Value| serde_json::json!({"RawPtr": [pointee, "Shared"]});
+    let box_of = |pointee: serde_json::Value| {
+        serde_json::json!({
+            "Adt": {
+                "id": null,
+                "builtin": "Box",
+                "generics": {"regions": [], "types": [pointee], "const_generics": [], "trait_refs": []}
+            }
+        })
+    };
+
+    let thin_wrap = raw_ptr(wrap_of(usize_ty()));
+    assert!(!super::tyref_is_fat_pointer_storage(
+        &TyRef::Other(thin_wrap.clone().into()),
+        &llbc
+    ));
+    assert_eq!(
+        super::mem_size_align(&llbc, &thin_wrap, &[], 0),
+        Some((word, word))
+    );
+
+    for fat_ty in [
+        raw_ptr(wrap_of(slice_ty.clone())),
+        raw_ptr(wrap_of(bytes_adt.clone())),
+        raw_ptr(wrap_of(wrap_of(bytes_adt.clone()))),
+        box_of(bytes_adt.clone()),
+        box_of(wrap_of(slice_ty.clone())),
+    ] {
+        assert!(
+            super::tyref_is_fat_pointer_storage(&TyRef::Other(fat_ty.clone().into()), &llbc),
+            "expected fat pointer storage for {fat_ty}"
+        );
+    }
+    assert!(!super::tyref_is_fat_pointer_storage(
+        &TyRef::Other(box_of(wrap_of(usize_ty())).into()),
+        &llbc
+    ));
+
+    // Nested generic substitution through `mem_size_align`: `*const Wrap<Wrap<T>>`.
+    let nested_generic_ptr = raw_ptr(wrap_of(wrap_of(tvar0)));
+    assert_eq!(
+        super::mem_size_align(&llbc, &nested_generic_ptr, &[usize_ty()], 0),
+        Some((word, word)),
+        "T = usize keeps *const Wrap<Wrap<T>> one word"
+    );
+    assert_eq!(
+        super::mem_size_align(&llbc, &nested_generic_ptr, &[bytes_adt], 0),
+        None,
+        "T = Bytes makes *const Wrap<Wrap<T>> a fat pointer"
+    );
+
+    // Builtin Tuple without a TypeDecl inherits unsizedness from its last element.
+    let tuple_of = |elems: Vec<serde_json::Value>| {
+        serde_json::json!({
+            "Adt": {
+                "id": null,
+                "builtin": "Tuple",
+                "generics": {"regions": [], "types": elems, "const_generics": [], "trait_refs": []}
+            }
+        })
+    };
+    assert!(!super::tyref_is_fat_pointer_storage(
+        &TyRef::Other(raw_ptr(tuple_of(vec![scalar_ty("U64"), scalar_ty("U64")])).into()),
+        &llbc
+    ));
+    assert!(super::tyref_is_fat_pointer_storage(
+        &TyRef::Other(raw_ptr(tuple_of(vec![scalar_ty("U64"), slice_ty])).into()),
+        &llbc
+    ));
 }
 
 /// `#[repr(C, align(32))]` with one `u64` is size 32 align 32

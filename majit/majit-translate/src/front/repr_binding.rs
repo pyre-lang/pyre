@@ -169,7 +169,9 @@ pub(crate) fn apply_binding_key_to_graph_inputs(graph: &mut FunctionGraph, key: 
             crate::model::InputParam::Whole(i)
             | crate::model::InputParam::Data(i)
             | crate::model::InputParam::TaggedOptionPayload(i) => i,
-            crate::model::InputParam::Length(_) | crate::model::InputParam::TaggedOptionDisc(_) => {
+            crate::model::InputParam::Length(_)
+            | crate::model::InputParam::TaggedOptionDisc(_)
+            | crate::model::InputParam::ReturnLen => {
                 continue;
             }
         };

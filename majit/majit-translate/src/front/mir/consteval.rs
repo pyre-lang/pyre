@@ -4786,13 +4786,13 @@ pub(in crate::front::mir) fn mem_size_align(
     if body.get("Ref").is_some() || body.get("RawPtr").is_some() {
         // `llmemory.sizeof` reads a recorded layout. A `Ref` / `RawPtr`
         // whose pointee is unsized (`Slice`, builtin `Str`, `Dyn` /
-        // trait object) is two words; guessing one word is worse than
-        // leaving `size_of` residual. Thin pointees stay one target word.
-        if let Some(pointee) = ref_or_rawptr_pointee(body) {
-            let pointee = subst_type_args(llbc, pointee, subst);
-            if json_ty_pointee_is_unsized(llbc, &pointee) {
-                return None;
-            }
+        // trait object, or a nominal DST ADT) is two words; guessing one
+        // word is worse than leaving `size_of` residual. Thin pointees
+        // stay one target word.
+        if let Some(pointee) = ref_or_rawptr_pointee(body)
+            && json_ty_pointee_is_unsized(llbc, pointee, subst, 0)
+        {
+            return None;
         }
         let word = crate::layout::target_word_size() as u64;
         return Some((word, word));
@@ -4867,12 +4867,27 @@ fn ref_or_rawptr_pointee(body: &serde_json::Value) -> Option<&serde_json::Value>
 }
 
 /// True when `ty` is an unsized pointee: `[T]` (`Slice`), builtin `str`,
-/// or a `dyn` / trait object. A guessed fat-pointer size is worse than
-/// a residual (`llmemory.sizeof` reads a recorded layout).
-fn json_ty_pointee_is_unsized(llbc: &Llbc, ty: &serde_json::Value) -> bool {
+/// a `dyn` / trait object, or a nominal DST ADT whose Charon
+/// `TypeDecl.ptr_metadata` resolves to non-`None` (`"Length"`, `VTable`,
+/// or `InheritFrom` of an unsized type). A guessed fat-pointer size is
+/// worse than a residual (`llmemory.sizeof` reads a recorded layout).
+fn json_ty_pointee_is_unsized(
+    llbc: &Llbc,
+    ty: &serde_json::Value,
+    subst: &[serde_json::Value],
+    depth: u8,
+) -> bool {
+    if depth > 32 {
+        return false;
+    }
     let Some(body) = tyexpr_body(llbc, ty) else {
         return false;
     };
+    if let Some(slot) = typevar_slot(body) {
+        return subst
+            .get(slot)
+            .is_some_and(|repl| json_ty_pointee_is_unsized(llbc, repl, &[], depth + 1));
+    }
     if body.get("Slice").is_some()
         || body.get("Dyn").is_some()
         || body.get("DynTrait").is_some()
@@ -4883,25 +4898,80 @@ fn json_ty_pointee_is_unsized(llbc: &Llbc, ty: &serde_json::Value) -> bool {
     let Some(adt) = body.get("Adt") else {
         return false;
     };
-    adt.get("builtin")
-        .and_then(serde_json::Value::as_str)
-        .is_some_and(|builtin| builtin == "Str" || builtin == "Slice")
+    let builtin = adt.get("builtin").and_then(serde_json::Value::as_str);
+    if matches!(builtin, Some("Str" | "Slice")) {
+        return true;
+    }
+    let resolve_adt_args = || -> Vec<serde_json::Value> {
+        adt.get("generics")
+            .and_then(|g| g.get("types"))
+            .and_then(serde_json::Value::as_array)
+            .map(|args| {
+                if subst.is_empty() {
+                    args.clone()
+                } else {
+                    args.iter()
+                        .map(|arg| {
+                            let substituted = crate::front::clause_spec::subst_tyref(
+                                &TyRef::Other(arg.clone().into()),
+                                llbc,
+                                subst,
+                                &[],
+                            );
+                            tyref_json(&substituted)
+                        })
+                        .collect()
+                }
+            })
+            .unwrap_or_default()
+    };
+    if let Some(id) = adt.get("id").and_then(serde_json::Value::as_u64)
+        && let Some(decl) = llbc.type_by_id(id)
+    {
+        if let TypeDeclKind::Alias(aliased) = &decl.kind {
+            let target_ty = aliased.get("aliased_ty").unwrap_or(aliased);
+            let inner_args = resolve_adt_args();
+            return json_ty_pointee_is_unsized(llbc, target_ty, &inner_args, depth + 1);
+        }
+        return match &decl.ptr_metadata {
+            serde_json::Value::Null => false,
+            serde_json::Value::String(s) => s != "None",
+            serde_json::Value::Object(map) => {
+                if let Some(inherited) = map.get("InheritFrom") {
+                    let inner_args = resolve_adt_args();
+                    json_ty_pointee_is_unsized(llbc, inherited, &inner_args, depth + 1)
+                } else {
+                    // `VTable`, `Length`, or any other non-`None` pointer metadata.
+                    true
+                }
+            }
+            _ => false,
+        };
+    }
+    if builtin == Some("Tuple") {
+        let inner_args = resolve_adt_args();
+        return inner_args
+            .last()
+            .is_some_and(|last| json_ty_pointee_is_unsized(llbc, last, &[], depth + 1));
+    }
+    false
 }
 
 /// True when `ty` occupies two pointer words in the field's own storage.
 /// A `Ref` / `RawPtr` whose pointee is unsized ([`json_ty_pointee_is_unsized`]),
-/// or `Box<[T]>` / `Box<str>` ([`type_node_box_pointee`]). `&&[T]` is one
-/// pointer word: the pointee `&[T]` is sized (`symbolic.py` `get_size`).
+/// or `Box<T>` for an unsized `T` ([`type_node_box_pointee`]). `&&[T]` and
+/// `&&Dst` are one pointer word: the pointee `&[T]` / `&Dst` is sized
+/// (`symbolic.py` `get_size`).
 pub(in crate::front::mir) fn tyref_is_fat_pointer_storage(ty: &TyRef, llbc: &Llbc) -> bool {
     let json = tyref_json(ty);
-    let Some(body) = tyexpr_body(llbc, &json) else {
+    let Some(body) = type_node_peel_aliases(&json, llbc) else {
         return false;
     };
     if let Some(pointee) = ref_or_rawptr_pointee(body) {
-        return json_ty_pointee_is_unsized(llbc, pointee);
+        return json_ty_pointee_is_unsized(llbc, pointee, &[], 0);
     }
     type_node_box_pointee(body, llbc)
-        .is_some_and(|pointee| json_ty_pointee_is_unsized(llbc, pointee))
+        .is_some_and(|pointee| json_ty_pointee_is_unsized(llbc, pointee, &[], 0))
 }
 
 /// `Align(n)` from the recorded `repr`, if any. `Pack` is not an Align.
