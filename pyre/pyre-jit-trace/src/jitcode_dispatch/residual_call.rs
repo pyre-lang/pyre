@@ -12835,6 +12835,18 @@ pub(crate) fn dispatch_residual_call_iRd_kind_at<Sym: WalkSym>(
     if ctx.is_authoritative_executor
         && foldable_runtime_helper == majit_ir::RuntimeHelperKind::ForIterNext
     {
+        // `next` moves the cursor of a sequence or range iterator, and the
+        // routes below keep that move out of the journals a rewind region
+        // rolls back (`fbw_gc_store_journal_keep_since`). Generators and
+        // instances refuse inside their own routes.
+        if let Some(&iter_op) = r_args.first()
+            && walker_concrete_ref_object(ctx, iter_op).is_some_and(|iter| {
+                fbw_bridge_iter_journalable(iter)
+                    || unsafe { pyre_object::functional::is_range_iter(iter) }
+            })
+        {
+            fbw_binop_rewind_refuse_commit(ctx, op.pc, Some(iter_op))?;
+        }
         if let Some(item_op) = spec_gate(SpecFold::ForIterNext, || {
             try_walker_specialize_for_iter_next(ctx, op.pc, op.next_pc, &r_args, dst, dst_bank)
         })? {
@@ -15359,6 +15371,34 @@ pub(crate) fn dispatch_conditional_call_ir_v<Sym: WalkSym>(
         !ei.check_forces_virtual_or_virtualizable(),
         "conditional_call target must not force virtualizable"
     );
+    let cond_concrete: Option<bool> = match ctx.trace_ctx.box_value(cond) {
+        Some(majit_ir::Value::Int(n)) => Some(n != 0),
+        _ => match read_int_reg_concrete(code, op, 0, ctx) {
+            ConcreteValue::Int(n) => Some(n != 0),
+            ConcreteValue::Bool(b) => Some(b),
+            _ => None,
+        },
+    };
+    // `_ll_list_resize_hint_really` (`rlist.py`) replaces the item block of
+    // the list it is given and drops the items past the new size. No journal
+    // undoes that, so a rewind region admits it only for a list the region
+    // allocated.
+    if cond_concrete == Some(true)
+        && ctx.is_authoritative_executor
+        && !ei.check_is_elidable()
+        && ei.extraeffect != majit_ir::ExtraEffect::LoopInvariant
+    {
+        let mut written = argboxes
+            .iter()
+            .zip(&argbox_types)
+            .filter(|(_, ty)| **ty == Type::Ref)
+            .map(|(arg, _)| *arg);
+        let receiver = match (written.next(), written.next()) {
+            (Some(only), None) => Some(only),
+            _ => None,
+        };
+        fbw_binop_rewind_refuse_commit(ctx, op.pc, receiver)?;
+    }
     ctx.trace_ctx
         .profiler()
         .count_ops(OpCode::CondCallN, majit_metainterp::counters::OPS);
@@ -15373,14 +15413,6 @@ pub(crate) fn dispatch_conditional_call_ir_v<Sym: WalkSym>(
     // the same way residual_call does.
     ctx.trace_ctx
         .heapcache_invalidate_caches_varargs(OpCode::CondCallN, Some(&ei), &allboxes);
-    let cond_concrete: Option<bool> = match ctx.trace_ctx.box_value(cond) {
-        Some(majit_ir::Value::Int(n)) => Some(n != 0),
-        _ => match read_int_reg_concrete(code, op, 0, ctx) {
-            ConcreteValue::Int(n) => Some(n != 0),
-            ConcreteValue::Bool(b) => Some(b),
-            _ => None,
-        },
-    };
     ctx.clear_last_exc_value();
     majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|c| c.set(0));
     // `do_conditional_call` always has a concrete BoxInt (`execute_varargs`).

@@ -24490,6 +24490,8 @@ enum ParkedProtocolCont<'a> {
         journal_mark: FbwEffectJournalMark,
         pre_fold_pos: majit_metainterp::recorder::TracePosition,
         pre_fold_virtualrefs: Vec<(OpRef, usize)>,
+        /// `dst` as of `pre_fold_pos`; every cut writes it back.
+        pre_fold_dst: OpRef,
         effects_before: usize,
         unjournaled_before: bool,
     },
@@ -24942,6 +24944,10 @@ fn walk_generator_resume<Sym: WalkSym>(
     if let Some(parked) = take_completed_generator_resume_subreturn(ctx, op.pc) {
         return finish_parked_generator_resume_subreturn(ctx, op, dst, iter_op, parked);
     }
+    // Resuming moves the generator's frame, which the region's cut does not
+    // restore. A generator the region allocated goes away with the cut.
+    // The parked `SubReturn` above belongs to a resume this check admitted.
+    fbw_binop_rewind_refuse_commit(ctx, op.pc, Some(iter_op))?;
     let Some(shape) =
         (unsafe { pyre_interpreter::baseobjspace::generator_resume_fast_path(iter_obj) })
     else {
@@ -26568,6 +26574,7 @@ pub(crate) fn try_walker_inline_user_compareop<Sym: WalkSym>(
     // Rewind point for the `NotImplemented` arm below.  Nothing above this
     // line records IR or touches the heap cache.
     let pre_fold_pos = ctx.trace_ctx.get_trace_position();
+    let pre_fold_dst = ctx.registers_r.get(dst).expect("ref register in range");
     // Keep the `MetaInterp.virtualref_boxes` side state at the same boundary
     // as the history: the attempted compare dunder can open a virtual-ref
     // scope before returning `NotImplemented` and being discarded.
@@ -26597,6 +26604,7 @@ pub(crate) fn try_walker_inline_user_compareop<Sym: WalkSym>(
             journal_mark,
             pre_fold_pos,
             pre_fold_virtualrefs: pre_fold_virtualrefs.clone(),
+            pre_fold_dst,
             effects_before,
             unjournaled_before,
         });
@@ -26653,6 +26661,7 @@ pub(crate) fn try_walker_inline_user_compareop<Sym: WalkSym>(
         journal_mark,
         pre_fold_pos,
         pre_fold_virtualrefs,
+        pre_fold_dst,
         effects_before,
         unjournaled_before,
         descent,
@@ -26670,6 +26679,7 @@ fn finish_compareop_ni_after_inline<Sym: WalkSym>(
     journal_mark: FbwEffectJournalMark,
     pre_fold_pos: majit_metainterp::recorder::TracePosition,
     pre_fold_virtualrefs: Vec<(OpRef, usize)>,
+    pre_fold_dst: OpRef,
     effects_before: usize,
     unjournaled_before: bool,
     descent: Result<Option<(DispatchOutcome, usize)>, DispatchError>,
@@ -26696,10 +26706,15 @@ fn finish_compareop_ni_after_inline<Sym: WalkSym>(
         .is_some_and(BinopRewindInlineGuard::is_outermost);
     drop(rewind);
     if matches!(descent, Err(DispatchError::BinopRewindCommitRefused { .. })) {
-        fbw_effect_journal_rollback_since(journal_mark);
-        ctx.trace_ctx.cut_trace_with_snapshots(pre_fold_pos);
-        ctx.trace_ctx
-            .restore_virtualref_boxes(pre_fold_virtualrefs.clone());
+        rewind_operator_dunder(
+            ctx,
+            op.pc,
+            dst,
+            journal_mark,
+            pre_fold_pos,
+            pre_fold_virtualrefs,
+            pre_fold_dst,
+        )?;
         if !rewind_outermost {
             return descent;
         }
@@ -26733,9 +26748,15 @@ fn finish_compareop_ni_after_inline<Sym: WalkSym>(
                 && !unjournaled_before
                 && !fbw_has_unjournaled_effect()
             {
-                fbw_effect_journal_rollback_since(journal_mark);
-                ctx.trace_ctx.cut_trace_with_snapshots(pre_fold_pos);
-                ctx.trace_ctx.restore_virtualref_boxes(pre_fold_virtualrefs);
+                rewind_operator_dunder(
+                    ctx,
+                    op.pc,
+                    dst,
+                    journal_mark,
+                    pre_fold_pos,
+                    pre_fold_virtualrefs,
+                    pre_fold_dst,
+                )?;
                 return Ok(None);
             }
             return Err(DispatchError::callee_inline_unsupported(op.pc));
@@ -32167,7 +32188,7 @@ fn emit_binop_not_implemented_guard<Sym: WalkSym>(
 /// A cut back to `pre_fold_pos` drops the forward dunder's result box, but
 /// `dst` still names it; the replayed operator and any snapshot taken before
 /// it would encode a dead box.  Write back the box `dst` held at the cut point.
-fn restore_binop_dst<Sym: WalkSym>(
+fn restore_operator_dst<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     pc: usize,
     dst: usize,
@@ -32175,6 +32196,31 @@ fn restore_binop_dst<Sym: WalkSym>(
 ) -> Result<(), DispatchError> {
     let concrete = concrete_from_recorded_opref(ctx, pre_fold_dst);
     super::write_ref_reg(ctx, pc, dst, pre_fold_dst, concrete)
+}
+
+/// Put the walk back at the start of a speculative dunder, so the residual
+/// operator applies it once.
+///
+/// Only for a dunder with no effect left outside the region it opened: a
+/// refused commit, or a `NotImplemented` result with an unmoved effect count.
+/// `fbw_binop_rewind_refuse_commit` admits an unjournaled effect only on an
+/// object the region allocated, and the cut drops that object. Every other
+/// effect is journaled and undone here, so the count goes back to the mark.
+fn rewind_operator_dunder<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    pc: usize,
+    dst: usize,
+    journal_mark: FbwEffectJournalMark,
+    pre_fold_pos: majit_metainterp::recorder::TracePosition,
+    pre_fold_virtualrefs: Vec<(OpRef, usize)>,
+    pre_fold_dst: OpRef,
+) -> Result<(), DispatchError> {
+    fbw_effect_journal_rollback_since(journal_mark);
+    fbw_restore_executed_effects(journal_mark);
+    ctx.trace_ctx.cut_trace_with_snapshots(pre_fold_pos);
+    restore_operator_dst(ctx, pc, dst, pre_fold_dst)?;
+    ctx.trace_ctx.restore_virtualref_boxes(pre_fold_virtualrefs);
+    Ok(())
 }
 
 /// Post-descent of [`try_walker_inline_user_binop_dunder`]: refuse / decline /
@@ -32205,11 +32251,15 @@ fn finish_user_binop_dunder_after_descent<Sym: WalkSym>(
         .is_some_and(BinopRewindInlineGuard::is_outermost);
     drop(rewind_guard);
     if matches!(descent, Err(DispatchError::BinopRewindCommitRefused { .. })) {
-        fbw_effect_journal_rollback_since(journal_mark);
-        ctx.trace_ctx.cut_trace_with_snapshots(pre_fold_pos);
-        restore_binop_dst(ctx, op.pc, dst, pre_fold_dst)?;
-        ctx.trace_ctx
-            .restore_virtualref_boxes(pre_fold_virtualrefs.clone());
+        rewind_operator_dunder(
+            ctx,
+            op.pc,
+            dst,
+            journal_mark,
+            pre_fold_pos,
+            pre_fold_virtualrefs,
+            pre_fold_dst,
+        )?;
         // A nested refuse belongs to the enclosing rewind region.
         // Residualizing this BINARY_OP would apply the commit, and the
         // outermost cut would then residualize the operator and apply it
@@ -32237,7 +32287,7 @@ fn finish_user_binop_dunder_after_descent<Sym: WalkSym>(
             }
             fbw_effect_journal_rollback_since(journal_mark);
             ctx.trace_ctx.cut_trace_with_snapshots(pre_fold_pos);
-            restore_binop_dst(ctx, op.pc, dst, pre_fold_dst)?;
+            restore_operator_dst(ctx, op.pc, dst, pre_fold_dst)?;
             ctx.trace_ctx.restore_virtualref_boxes(pre_fold_virtualrefs);
             if fbw_inline_diag_enabled() {
                 eprintln!(
@@ -32252,7 +32302,7 @@ fn finish_user_binop_dunder_after_descent<Sym: WalkSym>(
         fbw_effect_journal_rollback_since(journal_mark);
         if last_arm {
             cut_declined_subwalk(ctx, pre_fold_pos);
-            restore_binop_dst(ctx, op.pc, dst, pre_fold_dst)?;
+            restore_operator_dst(ctx, op.pc, dst, pre_fold_dst)?;
         }
         if fbw_inline_diag_enabled() {
             eprintln!(
@@ -32338,10 +32388,15 @@ fn finish_user_binop_dunder_after_descent<Sym: WalkSym>(
                 && !unjournaled_before
                 && !fbw_has_unjournaled_effect()
             {
-                fbw_effect_journal_rollback_since(journal_mark);
-                ctx.trace_ctx.cut_trace_with_snapshots(pre_fold_pos);
-                restore_binop_dst(ctx, op.pc, dst, pre_fold_dst)?;
-                ctx.trace_ctx.restore_virtualref_boxes(pre_fold_virtualrefs);
+                rewind_operator_dunder(
+                    ctx,
+                    op.pc,
+                    dst,
+                    journal_mark,
+                    pre_fold_pos,
+                    pre_fold_virtualrefs,
+                    pre_fold_dst,
+                )?;
                 return Ok(None);
             }
             return Err(DispatchError::callee_inline_unsupported(op.pc));
@@ -32609,6 +32664,7 @@ fn finish_resolved_call_route_cont<Sym: WalkSym>(
             journal_mark,
             pre_fold_pos,
             pre_fold_virtualrefs,
+            pre_fold_dst,
             effects_before,
             unjournaled_before,
             ..
@@ -32620,6 +32676,7 @@ fn finish_resolved_call_route_cont<Sym: WalkSym>(
             journal_mark,
             pre_fold_pos,
             pre_fold_virtualrefs,
+            pre_fold_dst,
             effects_before,
             unjournaled_before,
             after,
@@ -33488,6 +33545,61 @@ mod subwalk_checkpoint_tests {
                 position_before._index
             )
         );
+    }
+
+    /// A refused rich comparison leaves the executed-effect count where the
+    /// region found it, the same as a refused binary operator: its effects on
+    /// objects it allocated go with the cut.
+    #[test]
+    fn a_refused_operator_returns_the_effect_count_to_the_region_start() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        let inline_byte = *crate::jitcode_runtime::insns_opname_to_byte()
+            .get("inline_call_ir_v/dIR")
+            .expect("`inline_call_ir_v/dIR` must be in insns table");
+        let code: &'static [u8] = Box::leak(Box::new([inline_byte, 0, 0, 0, 0]));
+        let lookup = |_index: usize| None;
+        for compare in [false, true] {
+            fbw_store_journal_reset();
+            reset_single_frame_blackhole();
+            let session = std::cell::RefCell::new(WalkSession::default());
+            let mut trace_ctx = TraceCtx::for_test_types(&[Type::Ref]);
+            fbw_bump_executed_effect("before-the-region");
+            let region = BinopRewindInlineGuard::enter(&session, 0);
+            let cont = if compare {
+                ParkedProtocolCont::CompareopNi {
+                    park_pc: 0,
+                    dst: 0,
+                    rewind: Some(region),
+                    journal_mark: fbw_effect_journal_mark(),
+                    pre_fold_pos: trace_ctx.get_trace_position(),
+                    pre_fold_virtualrefs: trace_ctx.snapshot_virtualref_boxes(),
+                    pre_fold_dst: OpRef::input_arg_ref(0),
+                    effects_before: 1,
+                    unjournaled_before: false,
+                }
+            } else {
+                parked_binop(&trace_ctx, region)
+            };
+            let mut operator = paused_frame(&session, &lookup, code, None);
+            operator.protocol_cont = Some(cont);
+            let mut driver = SubWalkDriver::new(operator);
+            driver.push_frame(paused_frame(
+                &session,
+                &lookup,
+                code,
+                Some(resolved_tail(&session, code)),
+            ));
+            fbw_bump_executed_effect("store-into-an-object-of-the-region");
+            driver
+                .unwind_failed_step(
+                    &mut trace_ctx,
+                    DispatchError::BinopRewindCommitRefused { pc: 7 },
+                )
+                .expect("the operator takes the refusal");
+            assert_eq!(fbw_executed_effect_count(), 1, "compare={compare}");
+            assert_eq!(driver.exchange.operator_residual_pc, Some(0));
+        }
+        fbw_store_journal_reset();
     }
 
     /// Without a parked region every frame goes and the refusal is the

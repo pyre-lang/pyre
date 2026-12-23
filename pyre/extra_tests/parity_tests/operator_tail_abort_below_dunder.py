@@ -22,6 +22,15 @@
 # calls while a generator is resumed by the hot loop. The store ends the inlining
 # of the operator below the `__getitem__` helper frame; the operator must then run
 # once, from its start, with every frame of the abandoned attempt left.
+#
+# operator_dunder_advances_existing_iterator, operator_dunder_iterates_new_instance,
+# operator_dunder_refuses_inside_handler, operator_dunder_shrinks_existing_list:
+# no suite test makes the hot loop drop an operator it had started to inline. What the
+# dunder did until then (an iterator moved, an exception handled, a list reallocated)
+# must be undone before the operator runs again.
+#
+# generator_body_builds_zip:
+# no suite test builds a `zip` in a generator body the hot loop resumes.
 
 """An abort below an effectful operator dunder does not re-run the effect."""
 
@@ -420,4 +429,226 @@ def operator_dunder_calls_effectful_getitem():
             assert counter.n == N, (run.__name__, answer, counter.n)
             print(run.__name__, total, counter.n)
 operator_dunder_calls_effectful_getitem()
+def operator_dunder_advances_existing_iterator():
+    """An operator dunder takes one item from an iterator made before the loop.
+
+    The dunder then calls a `__getitem__` that stores, so the operator is not
+    inlined after all. The item taken while finding that out is not lost.
+    """
+
+    N = 3000
+
+    class Counter:
+        def __init__(self):
+            self.n = 0
+
+        def __getitem__(self, key):
+            self.n += 1
+            return key
+
+    class Left:
+        def __init__(self, counter, items):
+            self.counter = counter
+            self.items = items
+
+        def __add__(self, other):
+            for value in self.items:
+                break
+            self.counter[3]
+            return value
+
+    def numbers(count):
+        for value in range(count):
+            yield value
+
+    def generate(left, count):
+        for _ in range(count):
+            yield left + 1
+
+    def generated(left):
+        last = -1
+        for value in generate(left, N):
+            assert value == last + 1, (value, last)
+            last = value
+        return last
+
+    def direct(left):
+        last = -1
+        for _ in range(N):
+            value = left + 1
+            assert value == last + 1, (value, last)
+            last = value
+        return last
+
+    count = N + 10
+    makers = (
+        ("generator", lambda: numbers(count)),
+        ("list", lambda: iter(list(range(count)))),
+        ("tuple", lambda: iter(tuple(range(count)))),
+        ("range", lambda: iter(range(count))),
+        ("reversed", lambda: reversed([count - 1 - i for i in range(count)])),
+    )
+    for run in (generated, direct):
+        for name, make in makers:
+            counter = Counter()
+            items = make()
+            assert run(Left(counter, items)) == N - 1, (run.__name__, name)
+            assert next(items) == N, (run.__name__, name)
+            assert counter.n == N, (run.__name__, name, counter.n)
+            print(run.__name__, name, counter.n)
+operator_dunder_advances_existing_iterator()
+
+def operator_dunder_iterates_new_instance():
+    """An operator dunder loops over an instance it creates."""
+
+    class Two:
+        def __init__(self):
+            self.i = 0
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            self.i += 1
+            if self.i > 2:
+                raise StopIteration
+            return self.i
+
+    class Left:
+        def __add__(self, other):
+            total = 0
+            for value in Two():
+                total += value
+            return total
+
+    def direct(left, count):
+        total = 0
+        for _ in range(count):
+            total += left + 1
+        return total
+
+    print(direct(Left(), 3000))
+operator_dunder_iterates_new_instance()
+
+def operator_dunder_refuses_inside_handler():
+    """An operator dunder calls a storing `__getitem__` in an `except` body.
+
+    The exception it handles is not the caller's current exception.
+    """
+
+    import sys
+
+    class Counter:
+        def __init__(self):
+            self.n = 0
+
+        def __getitem__(self, key):
+            self.n += 1
+            return key
+
+    class Left:
+        def __init__(self, counter):
+            self.counter = counter
+
+        def __add__(self, other):
+            try:
+                raise ValueError(1)
+            except ValueError:
+                self.counter[3]
+            return 7
+
+    def idle(left, count):
+        total = 0
+        for _ in range(count):
+            total += left + 1
+            assert sys.exc_info() == (None, None, None), sys.exc_info()
+            try:
+                raise KeyError(1)
+            except KeyError as error:
+                assert error.__context__ is None, error.__context__
+        return total
+
+    def handling(left, count):
+        total = 0
+        for _ in range(count):
+            try:
+                raise KeyError(1)
+            except KeyError as error:
+                total += left + 1
+                assert sys.exc_info()[1] is error, sys.exc_info()
+        return total
+
+    for run in (idle, handling):
+        counter = Counter()
+        assert run(Left(counter), 3000) == 21000, run.__name__
+        assert counter.n == 3000, (run.__name__, counter.n)
+        print(run.__name__, counter.n)
+operator_dunder_refuses_inside_handler()
+
+def operator_dunder_shrinks_existing_list():
+    """An operator dunder pops an item its caller put in a list.
+
+    The pop reallocates the list, and the dunder then calls a `__getitem__`
+    that stores, so the operator is not inlined after all.
+    """
+
+    class Counter:
+        def __init__(self):
+            self.n = 0
+
+        def __getitem__(self, key):
+            self.n += 1
+            return key
+
+    class Left:
+        def __init__(self, counter):
+            self.counter = counter
+            self.items = []
+
+        def __add__(self, other):
+            value = self.items.pop()
+            self.counter[3]
+            return value
+
+    def emptied(left, count):
+        for i in range(count):
+            left.items.append(i)
+            assert left + 1 == i, i
+            assert left.items == [], (i, left.items)
+
+    def halved(left, count):
+        for i in range(count):
+            left.items = [i] * 40
+            del left.items[20:]
+            assert left + 1 == i, i
+            assert left.items == [i] * 19, (i, left.items)
+
+    for run in (emptied, halved):
+        counter = Counter()
+        run(Left(counter), 3000)
+        assert counter.n == 3000, (run.__name__, counter.n)
+        print(run.__name__, counter.n)
+operator_dunder_shrinks_existing_list()
+
+def generator_body_builds_zip():
+    """A resumed generator body builds a `zip`.
+
+    The list is an argument: a generator with free variables is not resumed
+    in the trace.
+    """
+
+    def with_zip(items, count):
+        for i in range(count):
+            for left, right in zip(items, items):
+                break
+            yield left + i
+
+    def total(values):
+        result = 0
+        for value in values:
+            result += value
+        return result
+
+    print(total(with_zip([3, 1, 2], 3000)))
+generator_body_builds_zip()
 print("OK")
