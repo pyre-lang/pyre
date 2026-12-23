@@ -1,3 +1,7 @@
+# CPython-suite gap: `test_builtin` drains `filter` into a list, but never with
+# a trace that is given up while the drain is running.
+# parity-tests reason: the blackhole that finishes the abandoned trace starts a
+# second one for the inner drain, and the two must not share frames.
 """An abort finishes its frames in the blackhole while another trace runs.
 
 `list(filter(k, items))` drains one native loop from inside another, and

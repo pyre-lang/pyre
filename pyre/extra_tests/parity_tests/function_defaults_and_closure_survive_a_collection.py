@@ -1,3 +1,7 @@
+# CPython-suite gap: `test_funcattrs` sets defaults and builds functions from
+# cells, but too few times for a collection to land inside the allocation.
+# parity-tests reason: the list the defaults or the closure is copied into can
+# collect, and the function, code and globals move under the pending store.
 """Building the defaults or closure list allocates, and the function moves.
 
 `f.__defaults__ = t` copies the tuple's items into a new list and stores it on
