@@ -2531,7 +2531,7 @@ impl<S: JitState> JitDriver<S> {
     /// frontend that traces there parks the enclosing attempt first
     /// ([`Self::park_nested_trace`]), so the two resolve different attempts.
     #[inline(always)]
-    pub(crate) fn tracing_session(&self) -> TracingSession<'_, S> {
+    pub fn tracing_session(&self) -> TracingSession<'_, S> {
         TracingSession { driver: self }
     }
 
@@ -2730,7 +2730,7 @@ impl<S: JitState> JitDriver<S> {
 ///
 /// `ActiveTraceSession` is a different thing: the per-trace metadata a
 /// `MetaInterp` holds.
-pub(crate) struct TracingSession<'d, S: JitState> {
+pub struct TracingSession<'d, S: JitState> {
     driver: &'d JitDriver<S>,
 }
 
@@ -2751,6 +2751,13 @@ impl<S: JitState> TracingSession<'_, S> {
         // no other session borrows the same attempt is the caller contract
         // stated at `JitDriver::tracing_session`.
         unsafe { &mut *self.driver.ensure_attempt() }
+    }
+
+    /// The attempt's MetaInterp (`warmstate.py bound_reached` constructs one
+    /// and keeps it as a local).
+    #[inline(always)]
+    pub fn meta_mut(&mut self) -> &mut MetaInterp<S::Meta> {
+        &mut self.attempt_mut().meta
     }
 
     /// This thread's attempt and the driver's blackhole allocator at once. The

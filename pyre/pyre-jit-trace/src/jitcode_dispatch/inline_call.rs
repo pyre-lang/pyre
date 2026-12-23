@@ -5524,7 +5524,7 @@ pub(crate) fn try_walker_call_assembler_self_recursive<Sym: WalkSym>(
             return Ok(None);
         };
         let warm_state = driver
-            .meta_interp_mut()
+            .meta_interp()
             .warm_state_for_driver(crate::state::PyreJitState::PYPYJIT_JD_INDEX);
         warm_state.inlining() && !warm_state.can_inline_callable_for_key(&pin, &callee_green_key)
     };
@@ -6269,7 +6269,10 @@ pub(crate) fn record_deferred_portal_leave(jd_no: Option<usize>) {
     let Some((driver, _)) = crate::driver::try_driver_pair() else {
         return;
     };
-    driver.meta_interp_mut().leave_portal_frame(jd_no);
+    driver
+        .tracing_session()
+        .meta_mut()
+        .leave_portal_frame(jd_no);
 }
 
 /// Writes the caller's result register and returns `Continue` or `SubRaise`
@@ -13844,7 +13847,8 @@ fn finish_resolved_user_call_after_walk<'sess, Sym: WalkSym>(
             Ok((DispatchOutcome::SubLoopCalleeCallAssembler { .. }, _))
         ) {
             if let Some((driver, _)) = crate::driver::try_driver_pair() {
-                let meta = driver.meta_interp_mut();
+                let mut tracing_session = driver.tracing_session();
+                let meta = tracing_session.meta_mut();
                 assert!(
                     meta.framestack.frames.len() >= 2,
                     "opimpl_jit_merge_point: recursive portal call needs a caller frame"
@@ -15192,7 +15196,7 @@ fn resolved_user_call_inline_eligible<Sym: WalkSym>(
     pin.reload(&mut callee_green_key);
     if let Some((driver, _)) = crate::driver::try_driver_pair()
         && !driver
-            .meta_interp_mut()
+            .meta_interp()
             .warm_state_for_driver(crate::state::PyreJitState::PYPYJIT_JD_INDEX)
             .can_inline_callable_for_key(&pin, &mut callee_green_key)
     {
@@ -15221,7 +15225,7 @@ fn resolved_user_call_inline_eligible<Sym: WalkSym>(
         if let Some((driver, _)) = crate::driver::try_driver_pair() {
             pin.reload(&mut callee_green_key);
             driver
-                .meta_interp_mut()
+                .meta_interp()
                 .warm_state_for_driver(crate::state::PyreJitState::PYPYJIT_JD_INDEX)
                 .disable_noninlinable_function_for_key(&pin, &mut callee_green_key);
         }
@@ -23307,7 +23311,7 @@ fn descend_generatorentry<Sym: WalkSym>(
     let green_key = {
         let (driver, _) = crate::driver::driver_pair();
         let mut warm = driver
-            .meta_interp_mut()
+            .meta_interp()
             .warm_state_for_driver(crate::genentry_state::GENERATORENTRY_JD_INDEX);
         pin.reload(&mut live);
         match crate::genentry_state::genentry_resolved_cell_key(
@@ -23329,7 +23333,7 @@ fn descend_generatorentry<Sym: WalkSym>(
     let red_types = [majit_ir::Type::Ref, majit_ir::Type::Ref];
     // `jitdrivers_sd[GENERATORENTRY_JD_INDEX]` is `generatorentry`.
     let Some(token) = driver
-        .meta_interp_mut()
+        .meta_interp()
         .get_or_make_jitdriver_assembler_token_arc(
             crate::genentry_state::GENERATORENTRY_JD_INDEX,
             green_key,
@@ -25026,7 +25030,7 @@ fn walk_generator_resume<Sym: WalkSym>(
     // `jit_next` would drop the caller body.
     let cannot_inline = if let Some((driver, _)) = crate::driver::try_driver_pair() {
         !driver
-            .meta_interp_mut()
+            .meta_interp()
             .warm_state_for_driver(crate::state::PyreJitState::PYPYJIT_JD_INDEX)
             .can_inline_callable_for_key(&pin, &mut callee_green_key)
     } else {
@@ -25446,7 +25450,8 @@ fn walk_generator_resume<Sym: WalkSym>(
                     }
                     Ok(DispatchOutcome::SubLoopCalleeCallAssembler { .. }) => {
                         if let Some((driver, _)) = crate::driver::try_driver_pair() {
-                            let meta = driver.meta_interp_mut();
+                            let mut tracing_session = driver.tracing_session();
+                            let meta = tracing_session.meta_mut();
                             assert!(
                                 meta.framestack.frames.len() >= 2,
                                 "opimpl_jit_merge_point: recursive portal call needs a caller frame"
@@ -29701,7 +29706,8 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
             DispatchOutcome::SubLoopCalleeCallAssembler { token, target_pc } => {
                 if portal_jd_no.is_some() {
                     if let Some((driver, _)) = crate::driver::try_driver_pair() {
-                        let meta = driver.meta_interp_mut();
+                        let mut tracing_session = driver.tracing_session();
+                        let meta = tracing_session.meta_mut();
                         assert!(
                             meta.framestack.frames.len() >= 2,
                             "opimpl_jit_merge_point: recursive portal call needs a caller frame"

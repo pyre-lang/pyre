@@ -4334,7 +4334,7 @@ fn recursive_call_inline_or_assembler<Sym: WalkSym>(
     // `_opimpl_recursive_call` reads `targetjitdriver_sd.warmstate`, not the
     // driver that is currently tracing.
     if !driver
-        .meta_interp_mut()
+        .meta_interp()
         .warm_state_for_driver(jd_index)
         .inlining()
     {
@@ -4348,7 +4348,7 @@ fn recursive_call_inline_or_assembler<Sym: WalkSym>(
         .max_unroll_recursion() as usize;
     pin.reload(&mut live);
     let can_inline = driver
-        .meta_interp_mut()
+        .meta_interp()
         .warm_state_for_driver(jd_index)
         .can_inline_callable_for_key(&pin, &live);
     let portal_index = portal_mainjitcode_index(jd_index);
@@ -4370,7 +4370,7 @@ fn recursive_call_inline_or_assembler<Sym: WalkSym>(
     if can_inline && count >= max_unroll {
         pin.reload(&mut live);
         driver
-            .meta_interp_mut()
+            .meta_interp()
             .warm_state_for_driver(jd_index)
             .disable_noninlinable_function_for_key(&pin, &mut live);
     }
@@ -4574,7 +4574,7 @@ fn recursive_call_inline_or_assembler<Sym: WalkSym>(
         })
         .collect();
     let Some(token) = driver
-        .meta_interp_mut()
+        .meta_interp()
         .get_or_make_jitdriver_assembler_token_arc(
             jd_index,
             hash,
@@ -4829,7 +4829,8 @@ pub(crate) fn close_nested_recursive_portal(leave_portal_frame: bool) {
     let Some((driver, _)) = crate::driver::try_driver_pair() else {
         return;
     };
-    let meta = driver.meta_interp_mut();
+    let mut tracing_session = driver.tracing_session();
+    let meta = tracing_session.meta_mut();
     if meta.framestack.frames.len() >= 2 {
         if leave_portal_frame {
             meta.popframe(true);
@@ -15008,20 +15009,23 @@ fn reached_loop_header<Sym: WalkSym>(
                 .copied()
                 .map(|r| ctx.trace_ctx.operand_for(r))
                 .collect();
-            let outcome =
-                if from_guard {
-                    driver.meta_interp_mut().compile_trace(key, &boxes, true)
-                } else {
-                    match driver.compile_trace_entry_data() {
-                        Some(original_green_key) => driver
-                            .meta_interp_mut()
-                            .compile_trace_from_interp(key, &boxes, original_green_key),
-                        // No `ResumeFromInterpDescr` payload: `compile_trace` with
-                        // `from_guard=false` and no entry data answers `Cancelled`
-                        // after cloning the trace. Decline here instead.
-                        None => majit_metainterp::CompileOutcome::Cancelled,
-                    }
-                };
+            let outcome = if from_guard {
+                driver
+                    .tracing_session()
+                    .meta_mut()
+                    .compile_trace(key, &boxes, true)
+            } else {
+                match driver.compile_trace_entry_data() {
+                    Some(original_green_key) => driver
+                        .tracing_session()
+                        .meta_mut()
+                        .compile_trace_from_interp(key, &boxes, original_green_key),
+                    // No `ResumeFromInterpDescr` payload: `compile_trace` with
+                    // `from_guard=false` and no entry data answers `Cancelled`
+                    // after cloning the trace. Decline here instead.
+                    None => majit_metainterp::CompileOutcome::Cancelled,
+                }
+            };
             match driver.meta_interp().classify_compile_outcome(outcome) {
                 majit_metainterp::BridgeCompileResult::Compiled => {
                     if majit_metainterp::majit_log_enabled() {
@@ -15115,7 +15119,7 @@ fn generatorentry_assembler_token(
     let red_types = [Type::Ref, Type::Ref];
     let hash = live.get_uhash();
     driver
-        .meta_interp_mut()
+        .meta_interp()
         .get_or_make_jitdriver_assembler_token_arc(
             crate::genentry_state::GENERATORENTRY_JD_INDEX,
             hash,
@@ -15230,7 +15234,8 @@ fn inlined_should_unroll_one_iteration(code: &pyre_interpreter::CodeObject) -> b
     let Some((driver, _)) = crate::driver::try_driver_pair() else {
         return false;
     };
-    let meta = driver.meta_interp_mut();
+    let mut tracing_session = driver.tracing_session();
+    let meta = tracing_session.meta_mut();
     if meta.portal_call_depth <= 0 {
         return false;
     }

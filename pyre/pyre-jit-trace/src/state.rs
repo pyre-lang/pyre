@@ -5486,7 +5486,8 @@ pub(crate) fn note_root_trace_too_long(
     // and the token half below is reached, which is all a driverless walk could
     // ever do here.
     let huge_fn = crate::driver::try_driver_pair().and_then(|(driver, _)| {
-        let meta = driver.meta_interp_mut();
+        let mut tracing_session = driver.tracing_session();
+        let meta = tracing_session.meta_mut();
         // pyjitpl.py `raise SwitchToBlackhole(ABORT_TOO_LONG)`: the caller's
         // DispatchError::TraceTooLong becomes TraceAction::SwitchToBlackhole.
         // The reason travels with the unwind, never in MetaInterp staging.
@@ -5636,7 +5637,8 @@ pub(crate) fn note_inline_subwalk_start(
         None => crate::jitcode_runtime::portal_jitcode()?.index(),
     };
     let canonical = crate::jitcode_runtime::get_jitcode_by_index(index)?;
-    let meta = driver.meta_interp_mut();
+    let mut tracing_session = driver.tracing_session();
+    let meta = tracing_session.meta_mut();
     let jd_no = canonical.jitdriver_sd()?;
     let jitcode = crate::jitcode_runtime::get_runtime_jitcode_by_index(index)?;
     // pyjitpl.py `_opimpl_recursive_call`: `frame.pc = code_cursor` after
@@ -5661,7 +5663,7 @@ pub(crate) fn note_inline_subwalk_end() {
         return;
     };
     majit_metainterp::mc_diag_bump(59);
-    driver.meta_interp_mut().popframe(true);
+    driver.tracing_session().meta_mut().popframe(true);
 }
 
 /// resume.py `rebuild_from_resumedata`: `f = metainterp.newframe(jitcode)`
@@ -5681,7 +5683,8 @@ pub(crate) fn note_resume_inline_frames_to_depth(target_depth: i32) -> usize {
         return 0;
     };
     let index = canonical.index();
-    let meta = driver.meta_interp_mut();
+    let mut tracing_session = driver.tracing_session();
+    let meta = tracing_session.meta_mut();
     if !meta.is_main_jitcode(&canonical) {
         return 0;
     }
@@ -5722,7 +5725,7 @@ pub(crate) fn note_carrier_finishframe(already_left: bool) {
         return;
     };
     majit_metainterp::mc_diag_bump(59);
-    driver.meta_interp_mut().popframe(!already_left);
+    driver.tracing_session().meta_mut().popframe(!already_left);
 }
 
 /// Stage `reason` as the abort the walker is returning, so the single
@@ -5737,7 +5740,10 @@ fn stage_walker_abort_reason(reason: i32) {
     let Some((driver, _)) = crate::driver::try_driver_pair() else {
         return;
     };
-    driver.meta_interp_mut().stage_abort_reason(reason);
+    driver
+        .tracing_session()
+        .meta_mut()
+        .stage_abort_reason(reason);
 }
 
 /// Name `Counters.ABORT_FORCE_QUASIIMMUT` as the reason for the abort the
@@ -15089,16 +15095,15 @@ fn value_to_usize(value: &Value) -> usize {
 /// that needs a driver goes through this function so a second leaked table
 /// cannot trip that assert.
 #[cfg(test)]
-pub(crate) fn ensure_trace_test_driver() -> &'static mut crate::driver::JitDriverPair {
-    use std::cell::UnsafeCell;
+pub(crate) fn ensure_trace_test_driver() -> &'static crate::driver::JitDriverPair {
     static INIT: std::sync::Once = std::sync::Once::new();
     thread_local! {
-        static TEST_JIT_DRIVER: UnsafeCell<crate::driver::JitDriverPair> = UnsafeCell::new({
+        static TEST_JIT_DRIVER: crate::driver::JitDriverPair = {
             let info = crate::frame_layout::build_pyframe_virtualizable_info();
             let mut driver = majit_metainterp::JitDriver::new(1);
             driver.set_virtualizable_info(info.clone());
             (driver, info)
-        });
+        };
     }
     INIT.call_once(|| {
         let cb = Box::leak(Box::new(crate::callbacks::CallJitCallbacks {
@@ -15113,14 +15118,16 @@ pub(crate) fn ensure_trace_test_driver() -> &'static mut crate::driver::JitDrive
             jit_create_callee_frame_1_raw_int: std::ptr::null(),
             jit_create_self_recursive_callee_frame_1: std::ptr::null(),
             jit_create_self_recursive_callee_frame_1_raw_int: std::ptr::null(),
-            driver_pair: || TEST_JIT_DRIVER.with(|cell| cell.get() as *mut u8),
+            driver_pair: || TEST_JIT_DRIVER.with(|pair| std::ptr::from_ref(pair).cast()),
             ensure_majit_jitcode: |_, _| false,
             drain_backend_jit_exc: || {},
             walk_writer_jitcode_code_roots: |_| {},
         }));
         crate::callbacks::init(cb);
     });
-    TEST_JIT_DRIVER.with(|cell| unsafe { &mut *cell.get() })
+    // SAFETY: the thread's driver lives until the thread exits, and libtest
+    // runs each test on its own thread.
+    TEST_JIT_DRIVER.with(|pair| unsafe { &*std::ptr::from_ref(pair) })
 }
 
 #[cfg(test)]
@@ -15791,7 +15798,8 @@ mod tests {
         );
         let idx1;
         {
-            let meta = pair.0.meta_interp_mut();
+            let mut tracing_session = pair.0.tracing_session();
+            let meta = tracing_session.meta_mut();
             let mut first = JitDriverStaticData::new(vec![], vec![]);
             first.portal_runner_adr = portal_runner_helper as *const () as i64;
             first.index = Some(0);
@@ -15846,7 +15854,8 @@ mod tests {
         note_root_trace_too_long(Some((portal_hash, portal.clone())), None);
 
         {
-            let meta = pair.0.meta_interp_mut();
+            let mut tracing_session = pair.0.tracing_session();
+            let meta = tracing_session.meta_mut();
             let callee_cell = {
                 let pin = majit_metainterp::GreenRefPin::pin(&callee);
                 let live = pin.live_clone(&callee);
@@ -15912,7 +15921,8 @@ mod tests {
             "fixture: portal and names() must not share a cell key"
         );
         {
-            let meta = pair.0.meta_interp_mut();
+            let mut tracing_session = pair.0.tracing_session();
+            let meta = tracing_session.meta_mut();
             let mut first = JitDriverStaticData::new(vec![], vec![]);
             first.portal_runner_adr = portal_runner_helper as *const () as i64;
             first.index = Some(0);
@@ -15973,7 +15983,8 @@ mod tests {
         note_root_trace_too_long(Some((portal_hash, portal.clone())), None);
 
         {
-            let meta = pair.0.meta_interp_mut();
+            let mut tracing_session = pair.0.tracing_session();
+            let meta = tracing_session.meta_mut();
             meta.abort_trace_live(false);
             let (step, _, _) = {
                 let _zbh_pin = majit_metainterp::GreenRefPin::pin_one((0xC0DE) as usize);
@@ -16017,7 +16028,8 @@ mod tests {
             "fixture: portal and names() must not share a cell key"
         );
         {
-            let meta = pair.0.meta_interp_mut();
+            let mut tracing_session = pair.0.tracing_session();
+            let meta = tracing_session.meta_mut();
             let mut first = JitDriverStaticData::new(vec![], vec![]);
             first.portal_runner_adr = portal_runner_helper as *const () as i64;
             first.index = Some(0);
@@ -16066,7 +16078,8 @@ mod tests {
             "note_inline_subwalk_start logs names() through the portal jitcode"
         );
         {
-            let meta = pair.0.meta_interp_mut();
+            let mut tracing_session = pair.0.tracing_session();
+            let meta = tracing_session.meta_mut();
             // pyjitpl.py `find_biggest_function`: an open frame is sized
             // `self.history.length() - pos`, so the inlined body records
             // one op after `newframe` logged its start.
@@ -16083,7 +16096,8 @@ mod tests {
         note_root_trace_too_long(Some((portal_hash, portal.clone())), None);
 
         {
-            let meta = pair.0.meta_interp_mut();
+            let mut tracing_session = pair.0.tracing_session();
+            let meta = tracing_session.meta_mut();
             let names_cell = {
                 let pin = majit_metainterp::GreenRefPin::pin(&names);
                 let live = pin.live_clone(&names);

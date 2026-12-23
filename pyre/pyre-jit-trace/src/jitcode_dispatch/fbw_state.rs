@@ -4325,7 +4325,7 @@ pub(crate) fn fbw_mark_callee_dont_trace<Sym: WalkSym>(
         );
         pin.reload(&mut live);
         driver
-            .meta_interp_mut()
+            .meta_interp()
             .warm_state_for_driver(crate::state::PyreJitState::PYPYJIT_JD_INDEX)
             .disable_noninlinable_function_for_key(&pin, &mut live);
     }

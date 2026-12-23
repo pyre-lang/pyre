@@ -1346,7 +1346,8 @@ pub(crate) fn pop_reconstructed_portal_callee(ctx: &mut TraceCtx, leave_portal_f
         return;
     };
     {
-        let meta = driver.meta_interp_mut();
+        let mut tracing_session = driver.tracing_session();
+        let meta = tracing_session.meta_mut();
         if meta.portal_call_depth <= 0 || meta.framestack.frames.len() < 2 {
             return;
         }

@@ -6676,7 +6676,8 @@ fn portal_may_force_records_the_callee_execution_context() {
 
     let pair = crate::state::ensure_trace_test_driver();
     {
-        let meta = pair.0.meta_interp_mut();
+        let mut tracing_session = pair.0.tracing_session();
+        let meta = tracing_session.meta_mut();
         let wired = meta.staticdata.with_jitdrivers_sd(|jds| {
             jds.iter().any(|jd| {
                 jd.num_greens() > 0 && jd.portal_runner_adr != 0 && jd.portal_calldescr.is_some()
@@ -6834,7 +6835,8 @@ fn loop_callee_portal_guard_not_forced_snapshot_abort_leaves_callee_ec() {
 
     let pair = crate::state::ensure_trace_test_driver();
     {
-        let meta = pair.0.meta_interp_mut();
+        let mut tracing_session = pair.0.tracing_session();
+        let meta = tracing_session.meta_mut();
         let wired = meta.staticdata.with_jitdrivers_sd(|jds| {
             jds.iter().any(|jd| {
                 jd.num_greens() > 0 && jd.portal_runner_adr != 0 && jd.portal_calldescr.is_some()
@@ -7005,7 +7007,8 @@ fn loop_callee_portal_call_assembler_guard_not_forced_snapshot_carries_send_ex_t
 
     let pair = crate::state::ensure_trace_test_driver();
     {
-        let meta = pair.0.meta_interp_mut();
+        let mut tracing_session = pair.0.tracing_session();
+        let meta = tracing_session.meta_mut();
         let wired = meta.staticdata.with_jitdrivers_sd(|jds| {
             jds.iter().any(|jd| {
                 jd.num_greens() > 0 && jd.portal_runner_adr != 0 && jd.portal_calldescr.is_some()
@@ -7170,7 +7173,8 @@ fn loop_callee_portal_call_assembler_guard_no_exception_snapshot_is_assembler_re
 
     let pair = crate::state::ensure_trace_test_driver();
     {
-        let meta = pair.0.meta_interp_mut();
+        let mut tracing_session = pair.0.tracing_session();
+        let meta = tracing_session.meta_mut();
         let wired = meta.staticdata.with_jitdrivers_sd(|jds| {
             jds.iter().any(|jd| {
                 jd.num_greens() > 0 && jd.portal_runner_adr != 0 && jd.portal_calldescr.is_some()
@@ -8358,7 +8362,8 @@ fn loop_callee_portal_non_none_init_raises_without_aborting() {
     let pair = crate::state::ensure_trace_test_driver();
     let mut saved_runners: Vec<(usize, i64)> = Vec::new();
     {
-        let meta = pair.0.meta_interp_mut();
+        let mut tracing_session = pair.0.tracing_session();
+        let meta = tracing_session.meta_mut();
         let wired = meta.staticdata.with_jitdrivers_sd(|jds| {
             jds.iter().any(|jd| {
                 jd.num_greens() > 0 && jd.portal_runner_adr != 0 && jd.portal_calldescr.is_some()
@@ -8399,7 +8404,7 @@ fn loop_callee_portal_non_none_init_raises_without_aborting() {
                 return;
             }
             let pair = crate::state::ensure_trace_test_driver();
-            let meta = pair.0.meta_interp_mut();
+            let meta = pair.0.meta_interp();
             for (i, adr) in self.0.drain(..) {
                 meta.jitdriver_sd_mut(i, |jd| {
                     jd.portal_runner_adr = adr;
@@ -8409,7 +8414,7 @@ fn loop_callee_portal_non_none_init_raises_without_aborting() {
     }
     let _restore = RestorePortal(saved_runners);
     {
-        let meta = pair.0.meta_interp_mut();
+        let meta = pair.0.meta_interp();
         let expected = portal_returns_int as *const () as i64;
         let adrs: Vec<i64> = meta
             .staticdata
@@ -8560,7 +8565,8 @@ fn loop_callee_portal_none_init_records_the_none_check() {
     let pair = crate::state::ensure_trace_test_driver();
     let mut saved_runners: Vec<(usize, i64)> = Vec::new();
     {
-        let meta = pair.0.meta_interp_mut();
+        let mut tracing_session = pair.0.tracing_session();
+        let meta = tracing_session.meta_mut();
         let wired = meta.staticdata.with_jitdrivers_sd(|jds| {
             jds.iter().any(|jd| {
                 jd.num_greens() > 0 && jd.portal_runner_adr != 0 && jd.portal_calldescr.is_some()
@@ -8601,7 +8607,7 @@ fn loop_callee_portal_none_init_records_the_none_check() {
                 return;
             }
             let pair = crate::state::ensure_trace_test_driver();
-            let meta = pair.0.meta_interp_mut();
+            let meta = pair.0.meta_interp();
             for (i, adr) in self.0.drain(..) {
                 meta.jitdriver_sd_mut(i, |jd| {
                     jd.portal_runner_adr = adr;
@@ -8611,7 +8617,7 @@ fn loop_callee_portal_none_init_records_the_none_check() {
     }
     let _restore = RestorePortal(saved_runners);
     {
-        let meta = pair.0.meta_interp_mut();
+        let meta = pair.0.meta_interp();
         let expected = portal_returns_none as *const () as i64;
         let adrs: Vec<i64> = meta
             .staticdata
@@ -8768,7 +8774,8 @@ fn constructor_call_assembler_guard_snapshot_keeps_the_immediate_caller() {
     let pair = crate::state::ensure_trace_test_driver();
     let mut saved_runners: Vec<(usize, i64)> = Vec::new();
     {
-        let meta = pair.0.meta_interp_mut();
+        let mut tracing_session = pair.0.tracing_session();
+        let meta = tracing_session.meta_mut();
         let wired = meta.staticdata.with_jitdrivers_sd(|jds| {
             jds.iter().any(|jd| {
                 jd.num_greens() > 0 && jd.portal_runner_adr != 0 && jd.portal_calldescr.is_some()
@@ -8809,7 +8816,7 @@ fn constructor_call_assembler_guard_snapshot_keeps_the_immediate_caller() {
                 return;
             }
             let pair = crate::state::ensure_trace_test_driver();
-            let meta = pair.0.meta_interp_mut();
+            let meta = pair.0.meta_interp();
             for (i, adr) in self.0.drain(..) {
                 meta.jitdriver_sd_mut(i, |jd| {
                     jd.portal_runner_adr = adr;
@@ -41310,7 +41317,8 @@ fn inlined_should_unroll_one_iteration_follows_once_then_cuts() {
     let pair = crate::state::ensure_trace_test_driver();
     let jitcode = std::sync::Arc::new(majit_metainterp::JitCodeBuilder::default().finish());
     {
-        let meta = pair.0.meta_interp_mut();
+        let mut tracing_session = pair.0.tracing_session();
+        let meta = tracing_session.meta_mut();
         meta.framestack.frames.clear();
         meta.framestack
             .push(majit_metainterp::MIFrame::new(jitcode, 0));
@@ -41323,7 +41331,8 @@ fn inlined_should_unroll_one_iteration_follows_once_then_cuts() {
         "depth 0 never consumes"
     );
     {
-        let meta = pair.0.meta_interp_mut();
+        let mut tracing_session = pair.0.tracing_session();
+        let meta = tracing_session.meta_mut();
         assert_eq!(
             meta.framestack.frames.last().unwrap().unroll_iterations,
             1,
@@ -41337,7 +41346,7 @@ fn inlined_should_unroll_one_iteration_follows_once_then_cuts() {
         "plain function cuts immediately"
     );
     {
-        let meta = pair.0.meta_interp_mut();
+        let meta = pair.0.meta_interp();
         assert_eq!(
             meta.framestack.frames.last().unwrap().unroll_iterations,
             1,
@@ -41350,7 +41359,7 @@ fn inlined_should_unroll_one_iteration_follows_once_then_cuts() {
         "generator at portal_call_depth > 0 follows once"
     );
     {
-        let meta = pair.0.meta_interp_mut();
+        let meta = pair.0.meta_interp();
         assert_eq!(meta.framestack.frames.last().unwrap().unroll_iterations, 0);
     }
     assert!(
@@ -41358,7 +41367,8 @@ fn inlined_should_unroll_one_iteration_follows_once_then_cuts() {
         "second generator crossing cuts"
     );
     {
-        let meta = pair.0.meta_interp_mut();
+        let mut tracing_session = pair.0.tracing_session();
+        let meta = tracing_session.meta_mut();
         assert_eq!(meta.framestack.frames.last().unwrap().unroll_iterations, 0);
         meta.portal_call_depth = 0;
         meta.framestack.frames.clear();
@@ -41752,7 +41762,8 @@ fn jit_merge_point_int_form_resolves_jdindex_from_the_int_bank() {
 fn install_generatorentry_driver_descriptor() {
     crate::state::ensure_trace_test_driver();
     let (driver, _) = crate::driver::driver_pair();
-    let meta = driver.meta_interp_mut();
+    let mut tracing_session = driver.tracing_session();
+    let meta = tracing_session.meta_mut();
     let _ = meta.warm_state_for_driver(crate::genentry_state::GENERATORENTRY_JD_INDEX);
     let slot_ok = meta
         .staticdata
@@ -41863,7 +41874,7 @@ fn jit_merge_point_nested_novable_filter_driver_surfaces_call_assembler() {
     let jd_index = crate::filter_state::FILTER_JD_INDEX;
     {
         let (driver, _) = crate::driver::driver_pair();
-        let meta = driver.meta_interp_mut();
+        let meta = driver.meta_interp();
         let _ = meta.warm_state_for_driver(jd_index);
         let slot_ok = meta
             .staticdata
@@ -42257,7 +42268,7 @@ fn nested_generatorentry_merge_point_records_call_assembler_with_own_reds() {
     );
     {
         let (driver, _) = crate::driver::driver_pair();
-        let meta = driver.meta_interp_mut();
+        let meta = driver.meta_interp();
         meta.jitdriver_sd_mut(jd_index, |slot| {
             slot.portal_runner_adr = generatorentry_portal_runner_stub as *const () as i64;
         });
@@ -42348,7 +42359,7 @@ fn nested_generatorentry_merge_point_records_call_assembler_with_own_reds() {
     token.set_compiled(Box::new(()));
     {
         let (driver, _) = crate::driver::driver_pair();
-        let meta = driver.meta_interp_mut();
+        let meta = driver.meta_interp();
         let green_key =
             crate::genentry_state::genentry_green_key(pycode_ptr as pyre_object::PyObjectRef);
         let pin = majit_metainterp::GreenRefPin::pin(&green_key);

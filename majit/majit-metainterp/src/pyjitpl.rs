@@ -4942,7 +4942,7 @@ impl<M: Clone> MetaInterp<M> {
     /// at `pyjitpl.py` + `liveness_info = "".join(asm.all_liveness)` at
     /// `pyjitpl.py`). Shared staticdata is mutated in place.
     pub fn install_liveness_from_build_parts(
-        &mut self,
+        &self,
         insns: &indexmap::IndexMap<String, u8>,
         all_liveness: &[u8],
     ) {
@@ -4957,7 +4957,7 @@ impl<M: Clone> MetaInterp<M> {
     /// `install_wired` drops the previous cpu; rebind it the way
     /// `BlackholeInterpBuilder.__init__` copies `codewriter.cpu`.
     pub fn install_blackhole_builder_constructor(
-        &mut self,
+        &self,
         wire: fn() -> crate::blackhole::BlackholeInterpBuilder,
     ) {
         self.staticdata
@@ -4970,7 +4970,7 @@ impl<M: Clone> MetaInterp<M> {
     /// publishes. Call once, before any clone of `staticdata`.
     /// `resume.py` `rebuild_from_resumedata` and `get_list_of_active_boxes`
     /// then read one table.
-    pub fn adopt_published_liveness(&mut self, published: SharedLiveness) {
+    pub fn adopt_published_liveness(&self, published: SharedLiveness) {
         self.staticdata.set_liveness_info(published);
     }
 
@@ -5306,7 +5306,7 @@ impl<M: Clone> MetaInterp<M> {
     }
 
     /// rlib/jit.py `set_param(None, ...)`: every `jitdriver_sd.warmstate`.
-    fn for_each_warmstate(&mut self, mut f: impl FnMut(&mut WarmEnterState)) {
+    fn for_each_warmstate(&self, mut f: impl FnMut(&mut WarmEnterState)) {
         for jd_no in 0..self.staticdata.jitdrivers_sd_len() {
             f(&mut self.warm_state_for_driver(jd_no));
         }
@@ -6063,19 +6063,19 @@ impl<M: Clone> MetaInterp<M> {
     }
 
     /// rlib/jit.py `set_param(None, name, value)` — every `jitdriver_sd.warmstate`.
-    pub fn set_param_all_drivers(&mut self, name: &str, value: i64) {
+    pub fn set_param_all_drivers(&self, name: &str, value: i64) {
         self.for_each_warmstate(|ws| ws.set_param(name, value));
     }
 
     /// rlib/jit.py `set_user_param(None, text)` — each parsed token
     /// calls `set_param(None, ...)`, so a valid prefix reaches every
     /// `jitdriver_sd.warmstate` before a later `ValueError`.
-    pub fn set_user_param_all_drivers(&mut self, text: &str) -> Result<(), ()> {
-        crate::jit::set_user_param(self, text).map_err(|_| ())
+    pub fn set_user_param_all_drivers(&self, text: &str) -> Result<(), ()> {
+        crate::jit::set_user_param(&mut &*self, text).map_err(|_| ())
     }
 
     /// rlib/jit.py `set_param(None, 'enable_opts', value)`.
-    pub fn set_param_enable_opts_all_drivers(&mut self, value: &str) {
+    pub fn set_param_enable_opts_all_drivers(&self, value: &str) {
         self.for_each_warmstate(|ws| ws.set_param_enable_opts(value));
     }
 
@@ -7730,6 +7730,11 @@ impl<M: Clone> MetaInterp<M> {
     /// Access the active TraceCtx (if currently tracing).
     pub fn trace_ctx(&mut self) -> Option<&mut TraceCtx> {
         self.tracing.as_deref_mut()
+    }
+
+    /// Shared counterpart of [`Self::trace_ctx`].
+    pub fn trace_ctx_ref(&self) -> Option<&TraceCtx> {
+        self.tracing.as_deref()
     }
 
     /// Header-revisit CloseLoop: publish the greens `bhimpl_jit_merge_point`
@@ -16029,7 +16034,7 @@ impl<M: Clone> MetaInterp<M> {
     }
 }
 
-impl<M: Clone> crate::jit::JitParameterTarget for MetaInterp<M> {
+impl<M: Clone> crate::jit::JitParameterTarget for &MetaInterp<M> {
     fn set_param(&mut self, name: &str, value: i64) -> Result<(), crate::jit::JitHintError> {
         self.set_param_all_drivers(name, value);
         Ok(())
@@ -21247,7 +21252,7 @@ impl<M: Clone> MetaInterp<M> {
 
     /// `warmstate.py` `get_assembler_token` for one registered driver.
     pub fn get_or_make_jitdriver_assembler_token_arc(
-        &mut self,
+        &self,
         jd_index: usize,
         green_key: u64,
         pin_live: Option<(&crate::warmstate::GreenRefPin, &mut majit_ir::GreenKey)>,
