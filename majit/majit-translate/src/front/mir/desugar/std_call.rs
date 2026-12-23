@@ -1672,7 +1672,11 @@ impl<'a> Lowering<'a> {
     /// header to an int so the typed cast has an int operand. When that
     /// `Ptr` cannot be built, the 1-arg cast stays. A root that is not
     /// the inlined item still takes `cast_instance`. Offset 0 of that
-    /// root is the header itself (`GcArray` items at byte 0).
+    /// root is the header itself (`GcArray` items at byte 0). A root with
+    /// `_alloc_flavor_ = "raw"` (`rclass.py` `getgcflavor`) narrows the int:
+    /// `gen_cast` of `Signed` onto a raw `Ptr` is `cast_int_to_ptr`, while
+    /// the 1-arg form answers a GCREF, which has no raw destination
+    /// (`rgcref.py` `pairtype(GCRefRepr, Repr)`).
     pub(in crate::front::mir) fn emit_array_tail_item_ptr(
         &mut self,
         bb_id: BlockId,
@@ -1698,7 +1702,14 @@ impl<'a> Lowering<'a> {
             if keep_int {
                 return sum; // int address of the first item
             }
-            self.emit_untyped_cast_int_to_ptr(bb_id, sum)
+            if crate::front::llbc_hints::alloc_flavor_raw_contains(
+                &self.raw_alloc_flavor_structs,
+                root,
+            ) {
+                sum
+            } else {
+                self.emit_untyped_cast_int_to_ptr(bb_id, sum)
+            }
         } else {
             base
         };

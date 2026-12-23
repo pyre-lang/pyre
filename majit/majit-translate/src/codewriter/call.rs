@@ -39318,6 +39318,7 @@ mod tests {
             args_pack_instance_bits: Vec::new(),
             borrows_a_word: false,
             ret_lacks_instance_word: false,
+            trait_type_argc: 0,
             path: key.clone(),
             lookup_path: key.clone(),
             callable_path: key.clone(),

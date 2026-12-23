@@ -14204,6 +14204,14 @@ impl<'a> Lowering<'a> {
                 let leaf = path.rsplit("::").next().unwrap_or("fn");
                 return Some((spec_segments(self.llbc, fd, leaf), None));
             }
+            // The override a provided method reaches through `self` when the
+            // impl is in a crate that depends on this one
+            // (`apply_published_trait_impls`). That crate registers its body
+            // under this path.
+            if fd.published_impl_method {
+                let leaf = crate::front::clause_spec::harvest_leaf(fd);
+                return Some((spec_segments(self.llbc, fd, &leaf), None));
+            }
             return self.opaque_nullary_impl_target(fd);
         }
         if let Some(segments) = self.enqueue_spec(fd, &generics, bindings.clone()) {

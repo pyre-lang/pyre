@@ -6552,17 +6552,7 @@ pub fn apply_published_structs(llbc: &mut Llbc, rows: &[PublishedStructBody]) {
         .iter_type_decls()
         .map(|td| (td.def_id, type_decl_identity(llbc, td)))
         .collect();
-    let mut exact: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
-    let mut stripped_ids: std::collections::HashMap<String, Vec<u64>> =
-        std::collections::HashMap::new();
-    for (id, key) in &dest_identities {
-        exact.entry(key.clone()).or_insert(*id);
-        stripped_ids
-            .entry(strip_identity_crate_prefix(key))
-            .or_default()
-            .push(*id);
-    }
-    let stripped_unique = unique_stripped_values(stripped_ids);
+    let (exact, stripped_unique) = type_ids_by_identity(&dest_identities);
     let mut by_identity: std::collections::HashMap<&str, &PublishedStructBody> =
         std::collections::HashMap::new();
     for row in rows {
@@ -6627,6 +6617,27 @@ pub fn apply_published_structs(llbc: &mut Llbc, rows: &[PublishedStructBody]) {
         td.published_struct_copy = true;
         td.kind = TypeDeclKind::Struct(fields);
     }
+}
+
+/// Def ids of `identities` by whole identity, and by crate-stripped identity
+/// when exactly one declaration has it ([`remap_portable_type_ids`]).
+pub(in crate::front::mir) fn type_ids_by_identity(
+    identities: &[(u64, String)],
+) -> (
+    std::collections::HashMap<String, u64>,
+    std::collections::HashMap<String, u64>,
+) {
+    let mut exact: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+    let mut stripped_ids: std::collections::HashMap<String, Vec<u64>> =
+        std::collections::HashMap::new();
+    for (id, key) in identities {
+        exact.entry(key.clone()).or_insert(*id);
+        stripped_ids
+            .entry(strip_identity_crate_prefix(key))
+            .or_default()
+            .push(*id);
+    }
+    (exact, unique_stripped_values(stripped_ids))
 }
 
 pub(in crate::front::mir) fn unique_stripped_values<T>(

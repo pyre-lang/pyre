@@ -461,7 +461,7 @@ impl GraphBodyProvider {
     }
 
     #[cfg(test)]
-    fn declared_funcobjs(&self) -> Vec<DeclaredFuncObj> {
+    pub(crate) fn declared_funcobjs(&self) -> Vec<DeclaredFuncObj> {
         self.tables.declarations.snapshot()
     }
 
@@ -4260,6 +4260,172 @@ mod tests {
             let function = program_function(&program, "dictstrategy::<Impl>", method);
             assert_class_slot_indirect_call(function.graph(), method);
         }
+    }
+
+    /// `ClassDictStrategy` inherits these from the trait's crate. The class
+    /// slot names a specialized graph of the provided body
+    /// (`classdesc.py ClassDesc.lookup`).
+    #[test]
+    fn class_dict_slots_call_inherited_defaults_in_the_trait_crate() {
+        let Some(mut object) = load_llbc_if_present(OBJECT_LLBC) else {
+            return;
+        };
+        let Some(interpreter) = load_llbc_if_present(INTERP_LLBC) else {
+            return;
+        };
+        let impls = crate::front::mir::harvest_published_trait_impls(&interpreter);
+        crate::front::mir::apply_published_trait_impls(&mut object, &impls);
+        let mut provider = GraphBodyProvider::new(
+            crate::HostStaticAddrs::default(),
+            &[],
+            HashMap::new(),
+            FuncObjDeclarations::default(),
+            Default::default(),
+        );
+        provider.lower_named_for_test(object, &[]);
+        let slots = ["getitem_str_hashed", "copy"];
+        let program = provider.lower_named_for_test(interpreter, &slots);
+        for (slot, callee) in [("getitem_str_hashed", "getitem_str"), ("copy", "items")] {
+            let function =
+                program_function(&program, "objspace::std::classdict::class_dict_class", slot);
+            let calls = call_paths(function.graph());
+            let leaf = format!("{slot}__spec_ClassDictStrategy");
+            let path = calls
+                .iter()
+                .find(|path| path.contains(&leaf))
+                .unwrap_or_else(|| panic!("{slot} calls {calls:?}"));
+            let declared = provider.declared_funcobjs();
+            let spec = declared
+                .iter()
+                .find(|declared| declared.path.segments.join("::") == *path)
+                .unwrap_or_else(|| panic!("no graph for {path}"));
+            let calls = call_paths(spec.graph.get().expect("the specialized graph"));
+            assert!(
+                calls.iter().any(|path| {
+                    path.starts_with("objspace::std::classdict::ClassDictStrategy::")
+                        && path.ends_with(&format!("::{callee}"))
+                }),
+                "{path} calls {calls:?}"
+            );
+        }
+    }
+
+    /// The adapter rewrites `RDict::get_value` to dict `get`, so its receiver
+    /// is narrowed to the dict like the receivers of `get` and `insert`.
+    #[test]
+    fn typed_dict_lookup_narrows_the_get_value_receiver_to_its_dict() {
+        let Some(object) = load_llbc_if_present(OBJECT_LLBC) else {
+            return;
+        };
+        let mut provider = GraphBodyProvider::new(
+            crate::HostStaticAddrs::default(),
+            &[],
+            HashMap::new(),
+            FuncObjDeclarations::default(),
+            Default::default(),
+        );
+        let names = ["w_dict_lookup_int_strategy", "w_dict_lookup_bytes_strategy"];
+        let program = provider.lower_named_for_test(object, &names);
+        for name in names {
+            let graph = program_function(&program, "dictmultiobject", name).graph();
+            let (block, call) = graph
+                .blocks
+                .iter()
+                .flat_map(|block| block.operations.iter().map(move |op| (block.id, op)))
+                .find(|(_, op)| {
+                    matches!(&op.kind, OpKind::Call { target, .. }
+                    if call_leaf_name(target).is_some_and(|leaf| {
+                        crate::front::clause_spec::template_callable_leaf(leaf) == "get_value"
+                    }))
+                })
+                .unwrap_or_else(|| panic!("{name} calls {:?}", call_paths(graph)));
+            let OpKind::Call { args, .. } = &call.kind else {
+                unreachable!()
+            };
+            let recv = args[0].as_variable().expect("the receiver");
+            let (cast_block, cast) = producer(graph, recv.id())
+                .unwrap_or_else(|| panic!("{name}: receiver has no producer"));
+            assert_eq!(cast_block, block, "{name}");
+            let OpKind::Call { target, args, .. } = &cast.kind else {
+                panic!("{name}: {:?}", cast.kind);
+            };
+            assert_eq!(
+                call_leaf_name(target),
+                Some(crate::runtime_names::shims::CAST_INSTANCE),
+                "{name}"
+            );
+            let crate::model::LinkArg::Const(root) = &args[1] else {
+                panic!("{name}: the cast root is a constant");
+            };
+            assert!(
+                root.value
+                    .as_pystr()
+                    .is_some_and(|root| root.starts_with("RDict<")),
+                "{name}: {:?}",
+                root.value
+            );
+        }
+    }
+
+    /// `Arc::deref` of a flavor-raw class narrows the interior address itself
+    /// (`lltype.py cast_int_to_ptr`), with no GCREF in between.
+    #[test]
+    fn arc_deref_of_a_raw_flavor_class_casts_the_address_word() {
+        let Some(interpreter) = load_llbc_if_present(INTERP_LLBC) else {
+            return;
+        };
+        let mut provider = GraphBodyProvider::new(
+            crate::HostStaticAddrs::default(),
+            &[],
+            HashMap::new(),
+            FuncObjDeclarations::default(),
+            Default::default(),
+        );
+        let program = provider.lower_named_for_test(interpreter, &["class_dict_strategy_ref"]);
+        let function = program_function(
+            &program,
+            "objspace::std::classdict",
+            "class_dict_strategy_ref",
+        );
+        // Building the caller declares the specialization it calls.
+        let calls = call_paths(function.graph());
+        let path = calls
+            .iter()
+            .find(|path| path.contains("deref__spec_ClassDictStrategyCache"))
+            .unwrap_or_else(|| panic!("no deref call in {calls:?}"));
+        let declared = provider.declared_funcobjs();
+        let deref = declared
+            .iter()
+            .find(|declared| declared.path.segments.join("::") == *path)
+            .unwrap_or_else(|| panic!("no graph for {path}"));
+        let graph = deref.graph.get().expect("the deref graph");
+        let ops: Vec<&SpaceOperation> = graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .collect();
+        let sum = ops
+            .iter()
+            .find(|op| matches!(&op.kind, OpKind::BinOp { op, .. } if op == "add"))
+            .and_then(|op| op.result.as_ref())
+            .expect("the address of ArcInner.data");
+        let casts: Vec<_> = ops
+            .iter()
+            .filter_map(|op| match &op.kind {
+                OpKind::Call { target, args, .. } => {
+                    Some((call_leaf_name(target)?, args.first()?.as_variable()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            casts.contains(&(crate::runtime_names::shims::CAST_INSTANCE, Some(sum))),
+            "{casts:?}"
+        );
+        assert!(
+            casts.iter().all(|(leaf, _)| *leaf != "cast_int_to_ptr"),
+            "{casts:?}"
+        );
     }
 
     #[test]

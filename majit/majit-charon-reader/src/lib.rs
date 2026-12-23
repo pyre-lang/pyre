@@ -1552,6 +1552,42 @@ impl Llbc {
         self.type_flag_memo.get_mut().unwrap().clear();
     }
 
+    /// Append the declarations and `trait_impls` rows of `extra`, one
+    /// `translated` object, to this artefact's tables. The tables are indexed
+    /// by `def_id`, so each entry carries the id of the slot it lands in, and
+    /// ids inside the entries name this artefact's tables. The appended
+    /// functions are marked [`FunDecl::published_impl_method`].
+    ///
+    /// Drops the [`Llbc::derived`] value and every index built from the
+    /// extended tables.
+    pub fn append_foreign_decls(&mut self, extra: &str) -> Result<(), SchemaError> {
+        let extra: schema::Translated = serde_json::from_str(extra).map_err(SchemaError::Parse)?;
+        let tables = &mut self.file.translated;
+        tables.type_decls.extend(extra.type_decls);
+        tables
+            .fun_decls
+            .extend(extra.fun_decls.into_iter().map(|fd| {
+                fd.map(|mut fd| {
+                    fd.published_impl_method = true;
+                    fd
+                })
+            }));
+        tables.trait_impls.extend(extra.trait_impls);
+        tables.trait_impl_methods.extend(extra.trait_impl_methods);
+        tables.trait_impl_generics.extend(extra.trait_impl_generics);
+        tables.trait_impl_types.extend(extra.trait_impl_types);
+        self.reset_derived();
+        self.trait_assoc_index = std::sync::OnceLock::new();
+        self.trait_impl_rows_by_trait = std::sync::OnceLock::new();
+        self.drop_impl_owners = std::sync::OnceLock::new();
+        self.fun_decl_ids_by_name = std::sync::OnceLock::new();
+        self.type_decl_ids_by_name = std::sync::OnceLock::new();
+        self.eval_fn_type_id = std::sync::OnceLock::new();
+        self.body_crate_roots = std::sync::OnceLock::new();
+        self.call_target_trampolines_by_leaf = std::sync::OnceLock::new();
+        Ok(())
+    }
+
     /// Caches one caller-defined boolean per hash-consed type id.
     /// The single user is the rbigint root-exposure test.
     pub fn type_flag_memo_get(&self, id: u64) -> Option<bool> {

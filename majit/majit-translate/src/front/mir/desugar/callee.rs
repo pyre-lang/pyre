@@ -6211,9 +6211,11 @@ pub(in crate::front::mir) fn regular_call_fun_decl_id(kind: &CallKind) -> Option
     }
 }
 
-/// `RDict::insert` / `RDict::get` / `RDict::get_value` receiver spelling for
-/// `__cast_instance_intrinsic`. The same leaves are rewritten to the dict
-/// methods by `rdict_insert_or_get_leaf`.
+/// `RDict::insert` / `RDict::get` / `RDict::get_value` receiver spelling
+/// for `__cast_instance_intrinsic`. The calls are the ones
+/// [`rdict_insert_or_get_leaf`](crate::translator::rtyper::flowspace_adapter::rdict_insert_or_get_leaf)
+/// rewrites to a dict method, so each rewritten call has a `SomeDict`
+/// receiver.
 ///
 /// `ll_dict_setitem` / `ll_dict_lookup` (`rordereddict.py`) see an ordered
 /// dict. The cast root is the instantiated `RDict<K,V,S>` (references and
@@ -6225,13 +6227,7 @@ pub(in crate::front::mir) fn rdict_insert_get_cast_root(
     recv_ty: Option<&TyRef>,
     llbc: &Llbc,
 ) -> Option<String> {
-    if segments.len() < 3 || segments[segments.len() - 2] != "RDict" {
-        return None;
-    }
-    let leaf = crate::front::clause_spec::template_callable_leaf(segments.last()?);
-    if !matches!(leaf, "insert" | "get" | "get_value") {
-        return None;
-    }
+    crate::translator::rtyper::flowspace_adapter::rdict_insert_or_get_leaf(segments)?;
     let spelled = tyref_to_ast_string(recv_ty?, llbc);
     let spelled = if let Some(rest) = spelled.strip_prefix("*const ") {
         rest.to_string()

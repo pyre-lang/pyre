@@ -319,6 +319,7 @@ fn build_semantic_program_via_active_frontend(
             let mut published_structs: Vec<front::mir::PublishedStructBody> = Vec::new();
             let mut loaded_llbcs: Vec<majit_charon_reader::Llbc> = Vec::with_capacity(paths.len());
             let mut host_only_functions = HostOnlyFunctions::default();
+            let mut published_impls: Vec<front::mir::PublishedTraitImpl> = Vec::new();
             for p in &paths {
                 let mut llbc = majit_charon_reader::Llbc::load(p)
                     .unwrap_or_else(|e| panic!("Step 4.4 cutover: load {p}: {e}"));
@@ -386,6 +387,7 @@ fn build_semantic_program_via_active_frontend(
                 }
                 rooted_value_producers.extend(front::mir::harvest_rooted_value_producers(&llbc));
                 published_structs.extend(front::mir::harvest_published_structs(&llbc));
+                published_impls.extend(front::mir::harvest_published_trait_impls(&llbc));
                 root_stack_crates.push(llbc.crate_name().to_string());
                 discovered.extend(front::mir::discover_transparent_scalar_kinds(&llbc));
                 // `_alloc_flavor_` is program-wide (`rclass.py` `getgcflavor`).
@@ -520,6 +522,9 @@ fn build_semantic_program_via_active_frontend(
                 llbc.register_transparent_scalar_kinds(discovered.iter().cloned());
                 llbc.register_raw_struct_paths(raw_structs.iter().cloned());
                 llbc.register_raw_alloc_flavor_paths(raw_alloc_flavor_structs.iter().cloned());
+                // Before the struct bodies: an imported `Self` declaration is
+                // one of the opaque declarations they fill in.
+                front::mir::apply_published_trait_impls(&mut llbc, &published_impls);
                 front::mir::apply_published_structs(&mut llbc, &published_structs);
                 // Clear Loop-1 derived caches and type-flag memos unconditionally
                 // (even when `apply_published_structs` had no rows to apply) so

@@ -13272,6 +13272,7 @@ mod host_tag;
 mod lltype;
 mod malloc;
 mod operation;
+mod published_impls;
 mod removeassert;
 mod simplify;
 mod strformat;
@@ -13296,6 +13297,9 @@ pub(in crate::front::mir) use self::lltype::*;
 use self::malloc::*;
 pub(crate) use self::operation::signedness_retype_op;
 use self::operation::*;
+pub use self::published_impls::{
+    PublishedTraitImpl, apply_published_trait_impls, harvest_published_trait_impls,
+};
 use self::removeassert::*;
 use self::simplify::*;
 use self::strformat::*;
