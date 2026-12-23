@@ -2169,6 +2169,8 @@ pub struct AttemptHeader {
     /// attempt sits on. A driver dropped on another thread unlinks the
     /// attempt through it.
     chain_word: *mut usize,
+    /// The extra-root walkers enter the attempt by address.
+    _gc_aliased: majit_ir::GcAliased,
 }
 
 pub struct JitDriver<S: JitState> {
@@ -2337,6 +2339,22 @@ unsafe fn unlink_live_attempt<S: JitState>(ptr: *mut TraceAttempt<S>) {
     }
 }
 
+// Every struct an extra-root walker enters by address. `TraceAttempt` holds
+// `AttemptHeader` inline.
+majit_ir::assert_gc_aliased!(
+    AttemptHeader,
+    MetaInterp<()>,
+    crate::TraceCtx,
+    crate::recorder::Trace,
+    crate::opencoder::Trace,
+    crate::heapcache::HeapCache,
+    crate::pyjitpl::MIFrame,
+    crate::pyjitpl::MIFrameStack,
+    crate::resume::ResumeDataLoopMemo,
+    crate::optimizeopt::OptContext,
+    crate::optimizeopt::shortpreamble::ExtendedShortPreambleBuilder,
+);
+
 impl<S: JitState> TraceAttempt<S> {
     fn new_empty(
         meta: Box<MetaInterp<S::Meta>>,
@@ -2350,6 +2368,7 @@ impl<S: JitState> TraceAttempt<S> {
                 outer: std::ptr::null_mut(),
                 owner,
                 chain_word: std::ptr::null_mut(),
+                _gc_aliased: majit_ir::GcAliased::new(),
             },
             meta,
             sym: None,
@@ -2600,11 +2619,19 @@ impl<S: JitState> JitDriver<S> {
         }
     }
 
+    /// Visit every attempt linked to this driver, on any thread.
+    ///
+    /// The collector calls this while an attempt's own methods are suspended
+    /// under an allocation, so `f` gets a second `&mut` to that attempt.
+    /// `TraceAttempt`, `MetaInterp` and the structs the walkers enter below
+    /// them carry `GcAliased`, which lets the two overlap.
     fn for_each_live_attempt(&self, mut f: impl FnMut(&mut TraceAttempt<S>)) {
         // GilCell read; this scope must not run Python, release the GIL, or re-enter the JIT.
         let mut p = unsafe { *self.live_attempts.get() };
         while !p.is_null() {
             let next = unsafe { (*p).next_live };
+            // SAFETY: a linked attempt is live. See above for the overlap with
+            // a suspended borrow.
             f(unsafe { &mut *p });
             p = next;
         }
@@ -5190,7 +5217,7 @@ impl<S: JitState> TracingSession<'_, S> {
         let mut aborted = self.attempt_mut().meta.tracing.as_mut().and_then(|ctx| {
             ctx.aborted_framestack.take().map(|stack| {
                 aborted_walk = ctx.aborted_walk.take();
-                aborted_last_exc_value = Some(std::mem::take(&mut ctx.aborted_last_exc_value));
+                aborted_last_exc_value = Some(ctx.aborted_last_exc_value.take());
                 stack
             })
         });
@@ -5270,7 +5297,7 @@ impl<S: JitState> TracingSession<'_, S> {
                     image.root_brackets,
                 ),
                 None => (
-                    aborted_last_exc_value.unwrap_or(self.attempt().meta.last_exc_value),
+                    aborted_last_exc_value.unwrap_or(self.attempt().meta.last_exc_value.get()),
                     abort_raising_exception,
                     None,
                     Default::default(),
@@ -6703,8 +6730,8 @@ impl<S: JitState> TracingSession<'_, S> {
                     // reopen `BH_LAST_EXC_VALUE` during compile (residual-call
                     // re-raise) and do not read `GUARD_EXC_VALUE`
                     // (`GuardExcRoot`).
-                    if exit_with_exception && self.attempt().meta.last_exc_value == 0 {
-                        self.attempt_mut().meta.last_exc_value = exc_value;
+                    if exit_with_exception && self.attempt().meta.last_exc_value.get() == 0 {
+                        self.attempt_mut().meta.last_exc_value.set(exc_value);
                     }
                     // pyjitpl.py:3198-3220 + 3238-3245 parity — upstream's
                     // `compile_done_with_this_frame` and
@@ -6734,7 +6761,7 @@ impl<S: JitState> TracingSession<'_, S> {
                         // `finish_with_exception_republishes_the_escaping_exception`).
                         // Compile saw the cell closed; publish the forwarded
                         // MetaInterp field (`walk_last_exc_refs`).
-                        let live = self.attempt().meta.last_exc_value;
+                        let live = self.attempt().meta.last_exc_value.get();
                         if live != 0 {
                             crate::blackhole::BH_LAST_EXC_VALUE.with(|c| c.set(live));
                         }
@@ -12090,7 +12117,7 @@ impl<S: JitState> JitDriver<S> {
     /// entry in every live compiled trace's `rd_consts` pool so the minor
     /// collector can forward them. See `MetaInterp::walk_rd_consts_refs`
     /// for the full rationale.
-    pub fn walk_rd_consts_refs(&mut self, mut visitor: impl FnMut(&mut majit_ir::GcRef)) {
+    pub fn walk_rd_consts_refs(&self, mut visitor: impl FnMut(&mut majit_ir::GcRef)) {
         // Published pools live on shared staticdata; walk them once from
         // the template, rooting each attempt's bridge source token. Each
         // live attempt still holds in-flight compile slots
@@ -12106,7 +12133,7 @@ impl<S: JitState> JitDriver<S> {
     /// `NUMBERING` payloads only. `walk_rd_consts_refs` includes this walk
     /// and also stamps `ConstPtr` indexes (`ResumeGuardDescr.rd_consts`,
     /// compiled-loop ops, descr tracers).
-    pub fn walk_rd_numb_refs(&mut self, mut visitor: impl FnMut(&mut majit_ir::GcRef)) {
+    pub fn walk_rd_numb_refs(&self, mut visitor: impl FnMut(&mut majit_ir::GcRef)) {
         let sources = self.attempt_source_loop_tokens();
         self.meta_shared
             .walk_rd_numb_refs_rooting(&sources, &mut visitor);
@@ -12132,7 +12159,7 @@ impl<S: JitState> JitDriver<S> {
     /// holder. `walk_rd_numb_refs` visits only `NUMBERING`. This walk
     /// is `walk_rd_consts_refs` plus the in-flight recorder, partial
     /// trace, and compile-snapshot walks.
-    pub fn walk_const_ptr_holders(&mut self, mut visitor: impl FnMut(&mut majit_ir::GcRef)) {
+    pub fn walk_const_ptr_holders(&self, mut visitor: impl FnMut(&mut majit_ir::GcRef)) {
         let sources = self.attempt_source_loop_tokens();
         self.meta_shared
             .walk_rd_consts_refs_rooting(&sources, &mut visitor);
@@ -12148,7 +12175,7 @@ impl<S: JitState> JitDriver<S> {
     /// inline `OpRef::ConstPtr(GcRef)` slot in the stashed
     /// `partial_trace.ops` op-graph (history.py `ConstPtr.value`).
     /// See `MetaInterp::walk_partial_trace_refs`.
-    pub fn walk_partial_trace_refs(&mut self, mut visitor: impl FnMut(&mut majit_ir::GcRef)) {
+    pub fn walk_partial_trace_refs(&self, mut visitor: impl FnMut(&mut majit_ir::GcRef)) {
         self.for_each_live_attempt(|attempt| {
             attempt.meta.walk_partial_trace_refs(&mut visitor);
         });
@@ -12156,7 +12183,7 @@ impl<S: JitState> JitDriver<S> {
 
     /// See `MetaInterp::settle_young_active_trace_concrete_refs`.
     pub fn settle_young_active_trace_concrete_refs(
-        &mut self,
+        &self,
         classify: &mut dyn FnMut(usize) -> Option<usize>,
         in_nursery: &dyn Fn(usize) -> bool,
     ) {
@@ -12169,7 +12196,7 @@ impl<S: JitState> JitDriver<S> {
 
     /// See `MetaInterp::settle_active_trace_concrete_refs`.
     pub fn settle_active_trace_concrete_refs(
-        &mut self,
+        &self,
         classify: &mut dyn FnMut(usize) -> Option<usize>,
     ) {
         self.for_each_live_attempt(|attempt| {
@@ -12180,7 +12207,7 @@ impl<S: JitState> JitDriver<S> {
     /// framework.py `root_walker.walk_roots` parity: visit every
     /// inline `ConstPtr.value` slot in the active recorder's op-graph
     /// (history.py `ConstPtr`). See `MetaInterp::walk_active_trace_refs`.
-    pub fn walk_active_trace_refs(&mut self, mut visitor: impl FnMut(&mut majit_ir::GcRef)) {
+    pub fn walk_active_trace_refs(&self, mut visitor: impl FnMut(&mut majit_ir::GcRef)) {
         self.for_each_live_attempt(|attempt| {
             attempt.meta.walk_active_trace_refs(&mut visitor);
         });
@@ -12188,7 +12215,7 @@ impl<S: JitState> JitDriver<S> {
 
     /// GC walker for ConstPtr GcRefs in snapshot maps that are
     /// live during compilation. See `MetaInterp::walk_compile_snapshot_refs`.
-    pub fn walk_compile_snapshot_refs(&mut self, mut visitor: impl FnMut(&mut majit_ir::GcRef)) {
+    pub fn walk_compile_snapshot_refs(&self, mut visitor: impl FnMut(&mut majit_ir::GcRef)) {
         self.for_each_live_attempt(|attempt| {
             attempt.meta.walk_compile_snapshot_refs(&mut visitor);
         });
@@ -15655,7 +15682,7 @@ mod tests {
         assert!(driver.is_tracing());
         driver.note_compile_trace_success();
         driver.attempt_mut().last_bridge_is_exception_guard = true;
-        driver.attempt_mut().meta.last_exc_value = 0xA000;
+        driver.attempt_mut().meta.last_exc_value.set(0xA000);
         driver.attempt_mut().meta.portal_call_depth = 3;
 
         driver.park_nested_trace();
@@ -15685,12 +15712,12 @@ mod tests {
         assert!(!driver.is_tracing());
         assert!(!driver.compile_trace_success_pending());
         assert!(!driver.attempt().last_bridge_is_exception_guard);
-        assert_eq!(driver.attempt().meta.last_exc_value, 0);
+        assert_eq!(driver.attempt().meta.last_exc_value.get(), 0);
         assert_eq!(driver.attempt().meta.portal_call_depth, 0);
 
         driver.note_compile_trace_success();
         driver.attempt_mut().last_bridge_is_exception_guard = true;
-        driver.attempt_mut().meta.last_exc_value = 0xDEAD;
+        driver.attempt_mut().meta.last_exc_value.set(0xDEAD);
         driver.attempt_mut().meta.portal_call_depth = 9;
 
         driver.restore_nested_trace();
@@ -15705,7 +15732,7 @@ mod tests {
         assert!(driver.is_tracing());
         assert!(driver.compile_trace_success_pending());
         assert!(driver.attempt().last_bridge_is_exception_guard);
-        assert_eq!(driver.attempt().meta.last_exc_value, 0xA000);
+        assert_eq!(driver.attempt().meta.last_exc_value.get(), 0xA000);
         assert_eq!(driver.attempt().meta.portal_call_depth, 3);
     }
 
@@ -15810,17 +15837,28 @@ mod tests {
         driver.attempt_mut().meta.compile_tracing = driver.attempt_mut().meta.tracing.take();
         assert!(!driver.is_tracing());
         assert!(driver.trace_attempt_in_progress());
-        driver.attempt_mut().meta.pending_vable_ptr = 0x5eed as *const u8;
+        driver
+            .attempt_mut()
+            .meta
+            .pending_vable_ptr
+            .set(0x5eed as *const u8);
 
         driver.park_nested_trace();
         assert!(!driver.trace_attempt_in_progress());
-        assert!(driver.attempt().meta.pending_vable_ptr.is_null());
-        driver.attempt_mut().meta.pending_vable_ptr = 0xbeef as *const u8;
+        assert!(driver.attempt().meta.pending_vable_ptr.get().is_null());
+        driver
+            .attempt_mut()
+            .meta
+            .pending_vable_ptr
+            .set(0xbeef as *const u8);
 
         driver.restore_nested_trace();
         assert!(driver.attempt().meta.compile_tracing.is_some());
         assert!(driver.trace_attempt_in_progress());
-        assert_eq!(driver.attempt().meta.pending_vable_ptr, 0x5eed as *const u8);
+        assert_eq!(
+            driver.attempt().meta.pending_vable_ptr.get(),
+            0x5eed as *const u8
+        );
     }
 
     /// `execute_assembler` keeps `virtualizable` live across
@@ -15882,7 +15920,7 @@ mod tests {
             driver.ensure_attempt(),
             &SavedVablePtr::absent(),
         );
-        assert!(driver.attempt().meta.pending_vable_ptr.is_null());
+        assert!(driver.attempt().meta.pending_vable_ptr.get().is_null());
         assert!(
             driver.attempt().meta.vable_array_lengths.is_empty(),
             "absent capture clears array lengths"
@@ -15893,7 +15931,7 @@ mod tests {
             driver.ensure_attempt(),
             &SavedVablePtr::from_optional(Some(std::ptr::null())),
         );
-        assert!(driver.attempt().meta.pending_vable_ptr.is_null());
+        assert!(driver.attempt().meta.pending_vable_ptr.get().is_null());
         assert_eq!(
             driver.attempt().meta.vable_array_lengths,
             &[4],
@@ -15907,7 +15945,10 @@ mod tests {
         );
         assert_eq!(fake.current(), Some(0x5eed as *const u8));
         JitDriver::<CountingDoorState>::restore_trace_vable_ptr_at(driver.ensure_attempt(), &fake);
-        assert_eq!(driver.attempt().meta.pending_vable_ptr, 0x5eed as *const u8);
+        assert_eq!(
+            driver.attempt().meta.pending_vable_ptr.get(),
+            0x5eed as *const u8
+        );
         assert_eq!(driver.attempt().meta.vable_array_lengths, &[4]);
 
         const MAGIC: u64 = 0x5A7E_D00D_11C0;
@@ -15961,7 +16002,10 @@ mod tests {
         assert_eq!(unsafe { std::ptr::read(promoted as *const u64) }, MAGIC);
 
         JitDriver::<CountingDoorState>::restore_trace_vable_ptr_at(driver.ensure_attempt(), &saved);
-        assert_eq!(driver.attempt().meta.pending_vable_ptr as usize, promoted);
+        assert_eq!(
+            driver.attempt().meta.pending_vable_ptr.get() as usize,
+            promoted
+        );
         assert_eq!(driver.attempt().meta.vable_array_lengths, &[4]);
     }
 
@@ -16011,7 +16055,7 @@ mod tests {
                 root_brackets: Default::default(),
             });
             ctx.aborted_framestack = Some(stack);
-            meta.last_exc_value = 0xFEED;
+            meta.last_exc_value.set(0xFEED);
             TraceAction::SwitchToBlackhole(crate::SwitchToBlackhole {
                 reason: crate::counters::ABORT_ESCAPE,
                 raising_exception: true,
@@ -16054,7 +16098,7 @@ mod tests {
             // frames on `MetaInterp.framestack`.
             meta.interpret_framestack_for_abort = true;
             meta.framestack = dummy_abort_framestack();
-            meta.last_exc_value = 0xFEED;
+            meta.last_exc_value.set(0xFEED);
             TraceAction::SwitchToBlackhole(crate::SwitchToBlackhole {
                 reason: crate::counters::ABORT_ESCAPE,
                 raising_exception: true,
@@ -16230,8 +16274,8 @@ mod tests {
     fn suspended_metainterp_compile_and_exception_roots_are_forwarded() {
         let _test_gil = crate::test_gil();
         let mut driver = JitDriver::<CountingDoorState>::new(1);
-        driver.attempt_mut().meta.last_exc_value = 0xA000;
-        driver.attempt_mut().meta.forced_virtualizable = 0xA000;
+        driver.attempt_mut().meta.last_exc_value.set(0xA000);
+        driver.attempt_mut().meta.forced_virtualizable.set(0xA000);
         let mut snapshot = OpRef::const_ptr(GcRef(0xB000));
         driver
             .attempt_mut()
@@ -16240,7 +16284,7 @@ mod tests {
             .push((&raw mut snapshot) as usize);
 
         driver.park_nested_trace();
-        assert_eq!(driver.attempt().meta.last_exc_value, 0);
+        assert_eq!(driver.attempt().meta.last_exc_value.get(), 0);
         driver.walk_active_trace_refs(|slot| {
             if slot.0 == 0xA000 {
                 slot.0 = 0xA100;
@@ -16253,8 +16297,8 @@ mod tests {
         });
         driver.restore_nested_trace();
 
-        assert_eq!(driver.attempt().meta.last_exc_value, 0xA100);
-        assert_eq!(driver.attempt().meta.forced_virtualizable, 0xA100);
+        assert_eq!(driver.attempt().meta.last_exc_value.get(), 0xA100);
+        assert_eq!(driver.attempt().meta.forced_virtualizable.get(), 0xA100);
         assert_eq!(snapshot.as_const_ptr(), Some(GcRef(0xB100)));
     }
 
@@ -16513,7 +16557,7 @@ mod tests {
         };
         assert!(!driver.is_tracing());
         assert!(
-            driver.attempt().meta.pending_vable_ptr.is_null(),
+            driver.attempt().meta.pending_vable_ptr.get().is_null(),
             "pending_vable_ptr must not outlive a portal entry that did not start tracing"
         );
         let mut after = 0usize;
@@ -25418,7 +25462,7 @@ mod tests {
             "empty live values decline after sync_before"
         );
         assert_eq!(
-            driver.attempt().meta.pending_vable_ptr,
+            driver.attempt().meta.pending_vable_ptr.get(),
             p_outer,
             "the compiled door must have run sync_before and restored the outer pointer"
         );

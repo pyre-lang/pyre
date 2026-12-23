@@ -2445,6 +2445,8 @@ impl ShortPreambleBuilder {
 /// `use_box()` pops JUMP, appends deps/guards/op, re-appends JUMP.
 #[derive(Clone, Debug)]
 pub struct ExtendedShortPreambleBuilder {
+    /// The extra-root walkers enter this struct by address.
+    _gc_aliased: majit_ir::GcAliased,
     /// Keyed by the replay result box (`Operand::from_bound_op` of
     /// `produced.preamble_op`), matching `ShortPreambleBuilder` box identity
     /// (`shortpreamble.py` `op in self.produced_short_boxes`).
@@ -2523,6 +2525,7 @@ impl ExtendedShortPreambleBuilder {
 
     pub fn new(target_token: majit_ir::DescrRef, sb: &ShortPreambleBuilder) -> Self {
         ExtendedShortPreambleBuilder {
+            _gc_aliased: majit_ir::GcAliased::new(),
             produced_short_boxes: {
                 let mut map = FxIndexMap::with_capacity_and_hasher(
                     sb.produced_short_boxes.len(),

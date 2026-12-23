@@ -19,6 +19,8 @@
 //! `meta.trace_ctx` to `meta.history` + `meta.trace` (upstream
 //! parity); that cascades into every call site of `TraceCtx::*`.
 
+use std::cell::Cell;
+
 use crate::heapcache::{HeapCache, HeapCacheView, HeapCacheViewMut};
 #[cfg(test)]
 use crate::opencoder::Box as OcBox;
@@ -394,6 +396,8 @@ pub(crate) struct TraceMetaHooks {
 /// - Record guards (with auto-generated FailDescr)
 /// - Record function calls (with auto-generated CallDescr)
 pub struct TraceCtx {
+    /// The extra-root walkers enter this struct by address.
+    _gc_aliased: majit_ir::GcAliased,
     pub(crate) recorder: Trace,
     /// opencoder.py:472 `self.metainterp_sd = metainterp_sd` — the trace
     /// recorder holds a shared reference to the JIT's static data so
@@ -473,7 +477,7 @@ pub struct TraceCtx {
     /// recover it. [`Self::virtualizable_heap_ptr`] reads
     /// [`Self::virtualizable_heap_root`] first, matching
     /// `PyreSym::current_live_vable_frame`.
-    virtualizable_heap_ptr: Option<*const u8>,
+    virtualizable_heap_ptr: Cell<Option<*const u8>>,
     /// Forwards [`Self::virtualizable_heap_ptr`] across a minor.
     ///
     /// `walk_virtualizable_value_refs` updates the raw cell only when the
@@ -804,7 +808,7 @@ pub struct TraceCtx {
     /// `aborted_framestack`, 0 when none was caught. `blackhole.py
     /// convert_and_run_from_pyjitpl` stores it on the first blackhole frame,
     /// which may resume at `last_exc_value/>r`.
-    pub aborted_last_exc_value: i64,
+    pub aborted_last_exc_value: Cell<i64>,
     /// `metainterp.last_exc_value`, `SwitchToBlackhole.raising_exception` and
     /// the register words (`_copy_data_from_miframe`) of the frames a portal
     /// walker published in `aborted_framestack`
@@ -2725,6 +2729,7 @@ impl TraceCtx {
         // prior visit and forced a length filter in
         // `same_greenkey`.
         Box::new(TraceCtx {
+            _gc_aliased: majit_ir::GcAliased::new(),
             recorder,
             metainterp_sd,
             green_key,
@@ -2744,7 +2749,7 @@ impl TraceCtx {
             virtualizable_info: None,
             embedded_array_parent_descrs: Vec::new(),
             virtualizable_array_lengths: None,
-            virtualizable_heap_ptr: None,
+            virtualizable_heap_ptr: Cell::new(None),
             virtualizable_heap_root: None,
             raw_vable_base_escape_pending: false,
             header_pc: 0,
@@ -2777,7 +2782,7 @@ impl TraceCtx {
             residual_refused_before_call: false,
             deterministic_bridge_abort: false,
             aborted_framestack: None,
-            aborted_last_exc_value: 0,
+            aborted_last_exc_value: Cell::new(0),
             aborted_walk: None,
             walk_final_reds: Vec::new(),
             close_jump_boxes: None,
@@ -4435,10 +4440,10 @@ impl TraceCtx {
     /// (`gc_varsize_item_const_shape` under `PYPY_GC_NURSERY=4096`).
     fn store_forwarded_virtualizable_heap_ptr(&mut self, addr: usize) {
         if addr == 0 {
-            self.virtualizable_heap_ptr = None;
+            self.virtualizable_heap_ptr.set(None);
             return;
         }
-        self.virtualizable_heap_ptr = Some(addr as *const u8);
+        self.virtualizable_heap_ptr.set(Some(addr as *const u8));
         if let Some(root) = self.virtualizable_heap_root.as_ref() {
             root.set(majit_ir::GcRef(addr));
         }
@@ -4446,7 +4451,7 @@ impl TraceCtx {
 
     fn install_virtualizable_heap_ptr(&mut self, addr: usize) {
         if addr == 0 {
-            self.virtualizable_heap_ptr = None;
+            self.virtualizable_heap_ptr.set(None);
             self.virtualizable_heap_root = None;
             return;
         }
@@ -5197,7 +5202,7 @@ impl TraceCtx {
         value: OpRef,
         concrete: Value,
     ) {
-        let Some(heap_ptr) = self.virtualizable_heap_ptr else {
+        let Some(heap_ptr) = self.virtualizable_heap_ptr.get() else {
             return;
         };
         if struct_ptr == 0 || struct_ptr as usize != heap_ptr as usize {
@@ -5736,7 +5741,7 @@ impl TraceCtx {
         if let Some(root) = self.virtualizable_heap_root.as_ref() {
             let now = root.get().0;
             if now != 0 {
-                self.virtualizable_heap_ptr = Some(now as *const u8);
+                self.virtualizable_heap_ptr.set(Some(now as *const u8));
                 return;
             }
         }
@@ -6170,7 +6175,7 @@ impl TraceCtx {
                 return Some(now as *const u8);
             }
         }
-        self.virtualizable_heap_ptr
+        self.virtualizable_heap_ptr.get()
     }
 
     /// pyjitpl.py:2394 `forced_virtualizable` accessor.
@@ -6903,7 +6908,7 @@ impl TraceCtx {
             // still the standard virtualizable: `_opimpl_setarrayitem_vable`
             // must write `virtualizable_boxes[index]`, not fall through to
             // `SETARRAYITEM_GC` and leave the seed InputArg in the slot.
-            if let Some(heap) = self.virtualizable_heap_ptr {
+            if let Some(heap) = self.virtualizable_heap_ptr.get() {
                 let heap_addr = heap as usize;
                 if heap_addr != 0
                     && matches!(
@@ -7528,7 +7533,7 @@ impl TraceCtx {
             };
             if let (Some(info), Some(heap_ptr)) = (
                 self.virtualizable_info.as_ref(),
-                self.virtualizable_heap_ptr,
+                self.virtualizable_heap_ptr.get(),
             ) && heap != 0
                 && heap as usize == heap_ptr as usize
                 && let Some(idx) = info.static_field_by_descr(&fielddescr)

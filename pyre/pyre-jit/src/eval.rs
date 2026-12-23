@@ -7773,23 +7773,19 @@ fn active_trace_root_walker_area(visitor: &mut dyn FnMut(&mut majit_ir::GcRef)) 
 /// Settle the active recorder's young `RefFrontendOp` values after a minor
 /// collection forwarded its live boxes.
 fn settle_young_jit_driver_trace_refs(classify: &mut dyn FnMut(usize) -> Option<usize>) {
-    JIT_DRIVER.with(|cell| unsafe {
-        if let Some(pair) = (&mut *cell.get()).as_mut() {
-            pair.0
-                .settle_young_active_trace_concrete_refs(classify, &|addr| {
-                    majit_gc::gc_is_nursery_object(addr)
-                });
-        }
-    });
+    if let Some(pair) = unsafe { jit_driver_pair_from_root_area() } {
+        pair.0
+            .settle_young_active_trace_concrete_refs(classify, &|addr| {
+                majit_gc::gc_is_nursery_object(addr)
+            });
+    }
 }
 
 /// Settle every active-recorder `RefFrontendOp` before a major sweep.
 fn settle_jit_driver_trace_refs(classify: &mut dyn FnMut(usize) -> Option<usize>) {
-    JIT_DRIVER.with(|cell| unsafe {
-        if let Some(pair) = (&mut *cell.get()).as_mut() {
-            pair.0.settle_active_trace_concrete_refs(classify);
-        }
-    });
+    if let Some(pair) = unsafe { jit_driver_pair_from_root_area() } {
+        pair.0.settle_active_trace_concrete_refs(classify);
+    }
 }
 
 /// Forward a recorded reference and the managed children of an immortal value.
@@ -7823,38 +7819,24 @@ fn compile_snapshot_root_walker_area(visitor: &mut dyn FnMut(&mut majit_ir::GcRe
     }
 }
 
-/// Re-derives the process-global `JitDriverPair` for a GC root walk from the
-/// `JIT_DRIVER` static cell.
+/// The process-global `JitDriverPair` for a GC root walk or settle.
 ///
-/// # Safety / aliasing
+/// # Safety
 ///
-/// This mints a second `&mut JitDriverPair` from the `JIT_DRIVER` cell. A
-/// collection triggered by an allocation under a live `driver_pair()` `&mut`
-/// arrives here on the *same* thread — the allocating thread becomes the
-/// collector and walks the global registered areas — so the outer borrow is a
-/// suspended frame on this stack, not another thread's. Two live `&mut` to one
-/// cell is undefined under stacked/tree borrows.
+/// The collector calls this while mutators are stopped. The thread that
+/// allocated may hold a `driver_pair()` borrow in a suspended frame, so the
+/// result overlaps it.
 ///
-/// It has not been observed to miscompile: the walker only rewrites `GcRef`
-/// slots in place (moving-GC forwarding) and the outer borrow re-reads them as
-/// forwarded pointers when it resumes. That explains why it survives; it does
-/// not license the aliasing.
+/// The walkers read two words of the pair, the live-attempt list and the
+/// template MetaInterp. Setup writes both before the pair is published and
+/// nothing writes them afterwards, so the suspended frame cannot observe the
+/// overlap. What the walkers rewrite lives in the attempts, whose structs
+/// carry `majit_ir::GcAliased`.
 ///
-/// The minimum sound configuration is a load-bearing triple — dropping any one
-/// leg leaves the aliasing intact:
-///   1. this walker stops forming a `&mut` (or `&`) to the pair;
-///   2. `driver_pair()` stops returning `&'static mut` — the exclusivity is
-///      minted there, and that is what invalidates every other access;
-///   3. the GC-visible root fields (`partial_trace` / `exported_state` /
-///      `framestack` / `tracing`) move behind interior mutability.
-///
-/// Wrapping the fields alone does NOT help: `UnsafeCell` only opts out of the
-/// immutability of `&T`, while a `&mut T` retag is `Unique` over the whole
-/// pointee, UnsafeCell bytes included. Nor does switching this walker to raw
-/// pointers: a pointer derived before the allocation has a tag below the
-/// outer `&mut`'s on the borrow stack and even a read through it pops that tag.
-unsafe fn jit_driver_pair_from_root_area() -> Option<&'static mut JitDriverPair> {
-    JIT_DRIVER.with(|cell| unsafe { (&mut *cell.get()).as_mut() })
+/// `driver_pair()` still returns `&'static mut`, which claims the whole pair;
+/// the overlap ends when it returns a shared reference.
+unsafe fn jit_driver_pair_from_root_area() -> Option<&'static JitDriverPair> {
+    JIT_DRIVER.with(|cell| unsafe { (*cell.get()).as_ref() })
 }
 
 unsafe fn pyre_object_root_walker_area(
@@ -9198,7 +9180,7 @@ pub(crate) fn interpret_abort_switch_to_blackhole(
         .unwrap_or(majit_metainterp::counters::ABORT_BAD_LOOP);
     majit_metainterp::SwitchToBlackhole {
         reason,
-        raising_exception: meta.last_exc_value != 0
+        raising_exception: meta.last_exc_value.get() != 0
             && reason == majit_metainterp::counters::ABORT_ESCAPE,
     }
 }
@@ -9488,10 +9470,10 @@ fn drive_portal_metatrace(
                 let word = match from_box {
                     Some(majit_ir::Value::Ref(majit_ir::GcRef(ptr))) if ptr != 0 => ptr as i64,
                     _ if exc_value != 0 => exc_value,
-                    _ => meta.last_exc_value,
+                    _ => meta.last_exc_value.get(),
                 };
                 if word != 0 {
-                    meta.last_exc_value = word;
+                    meta.last_exc_value.set(word);
                 }
                 // Pin before `finish_trace_live`, which may collect
                 // (`warmspot.py handle_jitexception` still holds the GCREF).
@@ -10624,7 +10606,7 @@ fn drive_generatorentry_trace(
                     _ => *exc_value,
                 };
                 if word != 0 {
-                    meta.last_exc_value = word;
+                    meta.last_exc_value.set(word);
                 }
                 Some(Err(portal_error_from_exc_ref(word).unwrap_or_else(
                     // The walk already ran the resume; `None` would run the
@@ -11530,7 +11512,7 @@ fn drive_tuple_hash_trace(
                     _ => *exc_value,
                 };
                 if word != 0 {
-                    meta.last_exc_value = word;
+                    meta.last_exc_value.set(word);
                 }
                 Some(Box::new(pyre_interpreter::call::TupleHashJitExit::Done(
                     Err(portal_error_from_exc_ref(word)
@@ -12563,7 +12545,7 @@ fn drive_unpack_iterable_trace(
                 _ => exc_value,
             };
             if word != 0 {
-                meta.last_exc_value = word;
+                meta.last_exc_value.set(word);
             }
             if let Some(err) = drain_error_from_exc_ref(word) {
                 pyre_interpreter::stack_check::park_jit_pending_error(err);
@@ -24576,7 +24558,7 @@ mod tests {
         assert!(driver.is_tracing());
         assert!(driver.cell_is_tracing(outer));
         assert!(!driver.cell_is_tracing(inner));
-        driver.meta_interp_mut().last_exc_value = 0xA000;
+        driver.meta_interp_mut().last_exc_value.set(0xA000);
         driver.meta_interp_mut().portal_call_depth = 3;
 
         {
@@ -24607,7 +24589,7 @@ mod tests {
             );
             assert!(driver.is_tracing());
             assert!(driver.cell_is_tracing(inner));
-            driver.meta_interp_mut().last_exc_value = 0xDEAD;
+            driver.meta_interp_mut().last_exc_value.set(0xDEAD);
             driver.meta_interp_mut().portal_call_depth = 9;
             driver.arm_close_on_drop();
         }
@@ -24621,7 +24603,7 @@ mod tests {
             !driver.cell_is_tracing(inner),
             "inner close_bound_reached_attempt clears JC_TRACING"
         );
-        assert_eq!(driver.meta_interp().last_exc_value, 0xA000);
+        assert_eq!(driver.meta_interp().last_exc_value.get(), 0xA000);
         assert_eq!(driver.meta_interp().portal_call_depth, 3);
     }
 

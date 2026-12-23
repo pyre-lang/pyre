@@ -62,6 +62,8 @@ fn grow_reg_file<T>(regs: &mut Vec<Option<T>>, n: usize) {
 /// matches the upstream model where frames live as long as
 /// `MetaInterp.framestack` keeps them alive.
 pub struct MIFrame {
+    /// The extra-root walkers enter this struct by address.
+    _gc_aliased: majit_ir::GcAliased,
     pub jitcode: Arc<JitCode>,
     /// pyjitpl.py `MIFrame.setup`: `self.bytecode = jitcode.code`, the
     /// code the opcode and operand readers index. It points into the body
@@ -188,6 +190,7 @@ impl MIFrame {
             pushed_box: None,
             parent_snapshot: -1,
             unroll_iterations: 1,
+            _gc_aliased: majit_ir::GcAliased::new(),
         }
     }
 
@@ -1463,6 +1466,8 @@ impl MIFrame {
 /// RPython pyjitpl.py: MetaInterp.framestack
 #[derive(Default)]
 pub struct MIFrameStack {
+    /// The extra-root walkers enter this struct by address.
+    _gc_aliased: majit_ir::GcAliased,
     pub frames: Vec<MIFrame>,
     /// `pyjitpl.py MetaInterp.free_frames_list` for the generated
     /// `JitCodeMachine` adapter.  The machine borrows this wrapper instead of
@@ -1478,6 +1483,7 @@ impl MIFrameStack {
     /// `rebuild_state_after_failure` (pyjitpl.py).
     pub fn empty() -> Self {
         Self {
+            _gc_aliased: majit_ir::GcAliased::new(),
             frames: Vec::new(),
             free_frames: Vec::new(),
         }
@@ -1489,6 +1495,7 @@ impl MIFrameStack {
     /// `Arc<JitCode>` migration.
     pub fn new(root: MIFrame) -> Self {
         Self {
+            _gc_aliased: majit_ir::GcAliased::new(),
             frames: vec![root],
             free_frames: Vec::new(),
         }

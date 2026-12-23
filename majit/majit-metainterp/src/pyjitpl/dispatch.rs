@@ -6500,7 +6500,7 @@ fn publish_walk_abort_handoff_from_frames(
                 }
             }
             ctx.aborted_framestack = Some(std::mem::take(frames));
-            ctx.aborted_last_exc_value = last_exc_value;
+            ctx.aborted_last_exc_value.set(last_exc_value);
         }
     }
 }
@@ -12559,7 +12559,7 @@ mod tests {
         assert!(matches!(action, TraceAction::Abort), "got {action:?}");
         let frames = ctx.aborted_framestack.as_ref().expect("live frames");
         assert_eq!(frames.frames.last().unwrap().pc, handler_pc);
-        let exc = ctx.aborted_last_exc_value;
+        let exc = ctx.aborted_last_exc_value.get();
         assert_ne!(exc, 0, "the caught exception goes with the frames");
         assert_eq!(unsafe { *(exc as *const usize) }, 0xc1a55);
     }

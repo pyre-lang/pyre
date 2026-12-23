@@ -20,6 +20,7 @@ pub use dispatch::{eval_binop_f, eval_binop_i, eval_float_cmp, eval_unary_f, eva
 pub use frame::{MIFrame, MIFrameStack};
 
 use majit_gc::rgil::GilCell;
+use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::{
     Arc,
@@ -723,7 +724,7 @@ pub(crate) struct CompileSnapshotRootsGuard {
     short_preamble_producer: *mut Option<usize>,
     resume_memos: *mut Vec<crate::resume::LiveResumeMemo>,
     vable_index: *mut Option<u32>,
-    vable_root: *mut GcRef,
+    vable_root: *const Cell<GcRef>,
     live_ops: *mut crate::optimizeopt::CompileLiveOpRoots,
 }
 
@@ -733,7 +734,7 @@ impl CompileSnapshotRootsGuard {
         short_preamble_producer: &mut Option<usize>,
         resume_memos: &mut Vec<crate::resume::LiveResumeMemo>,
         vable_index: &mut Option<u32>,
-        vable_root: &mut GcRef,
+        vable_root: &Cell<GcRef>,
         live_ops: &mut crate::optimizeopt::CompileLiveOpRoots,
     ) -> Self {
         Self {
@@ -741,7 +742,7 @@ impl CompileSnapshotRootsGuard {
             short_preamble_producer: short_preamble_producer as *mut _,
             resume_memos: resume_memos as *mut _,
             vable_index: vable_index as *mut _,
-            vable_root: vable_root as *mut _,
+            vable_root: vable_root as *const _,
             live_ops: live_ops as *mut _,
         }
     }
@@ -761,7 +762,7 @@ impl Drop for CompileSnapshotRootsGuard {
             *self.short_preamble_producer = None;
             (*self.resume_memos).clear();
             *self.vable_index = None;
-            *self.vable_root = GcRef::NULL;
+            (*self.vable_root).set(GcRef::NULL);
             (*self.live_ops).clear();
         }
     }
@@ -2463,6 +2464,8 @@ impl std::ops::DerefMut for WarmStateMut<'_> {
 }
 
 pub struct MetaInterp<M: Clone> {
+    /// The extra-root walkers enter this struct by address.
+    _gc_aliased: majit_ir::GcAliased,
     /// warmspot.py creates one `cpu` and hands the same object to
     /// `codewriter` / `metainterp_sd`. `pyjitpl.py MetaInterp.__init__`
     /// `self.cpu = staticdata.cpu`: one shared CPU, cloned as
@@ -2596,7 +2599,7 @@ pub struct MetaInterp<M: Clone> {
     /// Lifetime is the portal entry that seeded it (`warmstate.py`
     /// `maybe_compile_and_run` `*args`): cleared when that door returns
     /// without an attempt taking it over, and at attempt end.
-    pub(crate) pending_vable_ptr: *const u8,
+    pub(crate) pending_vable_ptr: Cell<*const u8>,
     /// Virtualizable array lengths for trace-entry box layout.
     pub(crate) vable_array_lengths: Vec<usize>,
     /// warmspot.py:449 jd.result_type — per-driver static result type.
@@ -2681,7 +2684,7 @@ pub struct MetaInterp<M: Clone> {
     /// Concrete virtualizable address for that same window, when the frame
     /// is not a `ConstPtr` (merge-point `vable_ptr`, or the trace `Value::Ref`).
     /// The snapshot walker forwards this word in place.
-    compile_vable_root: GcRef,
+    compile_vable_root: Cell<GcRef>,
     /// Prepared ops, optimizer context, and the emitted op vec for the
     /// in-flight compile. `walk_compile_snapshot_refs` traces them.
     /// [`CompileSnapshotRootsGuard`] clears the lists on every exit.
@@ -2806,7 +2809,7 @@ pub struct MetaInterp<M: Clone> {
     /// (pyjitpl.py) and `assert_no_exception` (pyjitpl.py).
     /// Stored as a raw `i64` pointer in pyre — `0` is the upstream
     /// `nullptr(OBJECT)` sentinel.
-    pub last_exc_value: i64,
+    pub last_exc_value: Cell<i64>,
 
     /// `pyjitpl.py _prepare_exception_resumption` result, held until
     /// `prepare_resume_from_failure` records `RESTORE_EXCEPTION`.
@@ -2903,7 +2906,7 @@ pub struct MetaInterp<M: Clone> {
     /// `do_residual_call` (CALL_MAY_FORCE).  pyjitpl.py
     /// `vable_after_residual_call(funcbox)` consumes it on the next
     /// call boundary.  Stored as a raw `i64` GC pointer in pyre.
-    pub forced_virtualizable: i64,
+    pub forced_virtualizable: Cell<i64>,
 
     /// pyjitpl.py: `self.ovf_flag` — set by overflow-detecting
     /// opimpls (`int_add_ovf`, `int_sub_ovf`, `int_mul_ovf`,
@@ -3348,14 +3351,16 @@ fn walk_compile_snapshot_ref_slots(slots: &[usize], visitor: &mut dyn FnMut(&mut
 /// while a nested attempt runs.
 fn walk_compile_vable_anchor(
     compile_vable_index: Option<u32>,
-    compile_vable_root: &mut GcRef,
+    compile_vable_root: &Cell<GcRef>,
     visitor: &mut dyn FnMut(&mut GcRef),
 ) {
     if let Some(index) = compile_vable_index {
         majit_ir::const_ptr_table::trace_index(index, visitor);
     }
-    if !compile_vable_root.is_null() {
-        visitor(compile_vable_root);
+    let mut root = compile_vable_root.get();
+    if !root.is_null() {
+        visitor(&mut root);
+        compile_vable_root.set(root);
     }
 }
 
@@ -3378,6 +3383,22 @@ fn walk_compile_short_preamble_producer_slot(
     };
     if let Some(builder) = producer.as_mut() {
         builder.walk_const_ptr_refs_mut(visitor);
+    }
+}
+
+fn walk_target_token_const_ptrs(
+    tt: &crate::history::TargetToken,
+    visitor: &mut dyn FnMut(&mut GcRef),
+) {
+    let mut attrs = tt.attrs();
+    if let Some(virtual_state) = attrs.virtual_state.as_mut() {
+        // Node intern is `NotVirtualStateInfo.constbox`. The retained
+        // list is short-preamble intern the node does not hold.
+        virtual_state.walk_const_ptr_refs_mut(visitor);
+        virtual_state.trace_const_ptr_indexes(visitor);
+    }
+    if let Some(sp) = attrs.short_preamble.as_mut() {
+        sp.walk_const_ptr_refs_mut(visitor);
     }
 }
 
@@ -3417,6 +3438,12 @@ fn walk_raw_gcref_i64(slot: &mut i64, visitor: &mut dyn FnMut(&mut GcRef)) {
     }
 }
 
+fn walk_raw_gcref_cell(slot: &Cell<i64>, visitor: &mut dyn FnMut(&mut GcRef)) {
+    let mut word = slot.get();
+    walk_raw_gcref_i64(&mut word, visitor);
+    slot.set(word);
+}
+
 /// `history.py RefFrontendOp`: a snapshot value that is a reference is
 /// a GC root until its consumer reads it.
 fn walk_value_refs(values: &mut [Value], visitor: &mut dyn FnMut(&mut GcRef)) {
@@ -3430,21 +3457,21 @@ fn walk_value_refs(values: &mut [Value], visitor: &mut dyn FnMut(&mut GcRef)) {
     }
 }
 
-fn walk_raw_gcref_ptr(slot: &mut *const u8, visitor: &mut dyn FnMut(&mut GcRef)) {
-    if slot.is_null() {
+fn walk_raw_gcref_ptr(slot: &Cell<*const u8>, visitor: &mut dyn FnMut(&mut GcRef)) {
+    if slot.get().is_null() {
         return;
     }
-    let mut gcref = GcRef(*slot as usize);
+    let mut gcref = GcRef(slot.get() as usize);
     visitor(&mut gcref);
-    *slot = gcref.0 as *const u8;
+    slot.set(gcref.0 as *const u8);
 }
 
 fn walk_last_exc_refs(
-    last_exc_value: &mut i64,
+    last_exc_value: &Cell<i64>,
     last_exc_box: &mut Option<OpRef>,
     visitor: &mut dyn FnMut(&mut GcRef),
 ) {
-    walk_raw_gcref_i64(last_exc_value, visitor);
+    walk_raw_gcref_cell(last_exc_value, visitor);
     if let Some(exc_box) = last_exc_box.as_mut() {
         exc_box.walk_const_ptr_refs_mut(visitor);
     }
@@ -3671,7 +3698,7 @@ impl<M: Clone> MetaInterp<M> {
     /// object; the reused one has to empty them at every attempt end.
     fn drop_leftover_active_trace_roots(&mut self) {
         self.framestack = crate::pyjitpl::MIFrameStack::empty();
-        self.pending_vable_ptr = std::ptr::null();
+        self.pending_vable_ptr.set(std::ptr::null());
         self.vable_array_lengths.clear();
     }
 
@@ -3693,14 +3720,14 @@ impl<M: Clone> MetaInterp<M> {
     /// once updates the pool for every observer.
     /// `NUMBERING` payload addresses. A minor moves the array until it is
     /// promoted, so this walk is not gated on the const-pool scan bit.
-    pub fn walk_rd_numb_refs(&mut self, visitor: impl FnMut(&mut GcRef)) {
+    pub fn walk_rd_numb_refs(&self, visitor: impl FnMut(&mut GcRef)) {
         self.walk_rd_numb_refs_rooting(&[], visitor);
     }
 
     /// [`Self::walk_rd_numb_refs`] that also roots `sources`, the bridge
     /// source tokens other MetaInterps hold (see `live_jitcell_tokens`).
     pub fn walk_rd_numb_refs_rooting(
-        &mut self,
+        &self,
         sources: &[Arc<JitCellToken>],
         mut visitor: impl FnMut(&mut GcRef),
     ) {
@@ -3740,162 +3767,134 @@ impl<M: Clone> MetaInterp<M> {
     /// Extra-root walk for in-flight resume pools, numbering cells, and
     /// `OptUnroll.finalize_short_preamble` / `TargetToken.virtual_state`
     /// ConstPtr fields that MiniMark would trace as ordinary GC fields.
-    pub fn walk_rd_consts_refs(&mut self, visitor: impl FnMut(&mut GcRef)) {
-        self.walk_rd_consts_refs_kind(visitor, Some(&[]));
+    pub fn walk_rd_consts_refs(&mut self, mut visitor: impl FnMut(&mut GcRef)) {
+        self.walk_rd_consts_refs_rooting(&[], &mut visitor);
+        self.walk_in_flight_compile_const_ptrs(visitor);
     }
 
-    /// [`Self::walk_rd_consts_refs`] that also roots `sources`, the bridge
-    /// source tokens other MetaInterps hold (see `live_jitcell_tokens`).
-    pub fn walk_rd_consts_refs_rooting(
-        &mut self,
-        sources: &[Arc<JitCellToken>],
-        visitor: impl FnMut(&mut GcRef),
-    ) {
-        self.walk_rd_consts_refs_kind(visitor, Some(sources));
-    }
-
-    /// In-flight compile slots on this MetaInterp.
+    /// The published half of [`Self::walk_rd_consts_refs`]: compiled-loop
+    /// pools on the shared `staticdata`, plus `sources`, the bridge source
+    /// tokens other MetaInterps hold (see `live_jitcell_tokens`).
     ///
-    /// Published compiled-loop pools live on shared `staticdata` and are
-    /// walked from the driver template. `RD_CONSTS_WALK_GENERATION` is per
-    /// call, so walking those pools again from every live attempt would
-    /// visit the same graph once per attempt.
-    pub fn walk_in_flight_compile_const_ptrs(&mut self, visitor: impl FnMut(&mut GcRef)) {
-        self.walk_rd_consts_refs_kind(visitor, None);
-    }
-
-    fn walk_rd_consts_refs_kind(
-        &mut self,
+    /// The driver calls this once on its template. `RD_CONSTS_WALK_GENERATION`
+    /// is per call, so calling it on every live attempt would visit the same
+    /// graph once per attempt.
+    pub fn walk_rd_consts_refs_rooting(
+        &self,
+        sources: &[Arc<JitCellToken>],
         mut visitor: impl FnMut(&mut GcRef),
-        published_sources: Option<&[Arc<JitCellToken>]>,
     ) {
-        let scan_published = published_sources.is_some();
-        if let Some(sources) = published_sources {
-            self.walk_rd_numb_refs_rooting(sources, &mut visitor);
-        }
-        fn walk_target_token_const_ptrs(
-            tt: &crate::history::TargetToken,
+        self.walk_rd_numb_refs_rooting(sources, &mut visitor);
+        fn visit_pool(
+            pool: Option<&majit_ir::SharedConstPool>,
+            generation: u64,
             visitor: &mut dyn FnMut(&mut GcRef),
         ) {
-            let mut attrs = tt.attrs();
-            if let Some(virtual_state) = attrs.virtual_state.as_mut() {
-                // Node intern is `NotVirtualStateInfo.constbox`. The retained
-                // list is short-preamble intern the node does not hold.
-                virtual_state.walk_const_ptr_refs_mut(visitor);
-                virtual_state.trace_const_ptr_indexes(visitor);
+            let Some(pool) = pool else { return };
+            // `compile.py ResumeGuardDescr._attrs_` traces `rd_consts` as an
+            // ordinary GC field. A minor visit of a published pool comes from
+            // the remembered set (`remember_const_pool` /
+            // `gcreftracer.py` `llop.gc_writebarrier(tr)`); majors walk every
+            // pool here.
+            // Each pool records the generation of the walk that last visited
+            // it, so a pool reached twice in one walk is visited once without
+            // a visit set.  The counter is process-global because
+            // `register_thread_root_areas` registers this walker per mutator:
+            // per-`MetaInterp` counters would advance independently and
+            // collide, and a collision skips a pool whose slots then never
+            // reach the visitor.
+            if !pool.mark_visited_generation(generation) {
+                return;
             }
-            if let Some(sp) = attrs.short_preamble.as_mut() {
-                sp.walk_const_ptr_refs_mut(visitor);
+            // SAFETY: pyre is single-threaded and the minor-collection
+            // walker is the only writer; concurrent readers run outside
+            // GC cycles.
+            // history.py ConstPtr.value is the field; this pool is the
+            // holder, so the walk writes it. ResumeGuardDescr.rd_consts is
+            // a GC list of Const; a constant that no descr still names is
+            // not a root.
+            let consts = unsafe { pool.as_mut_vec_for_gc() };
+            for c in consts.iter_mut() {
+                if let Const::Ref(gcref) = c {
+                    visitor(gcref);
+                }
             }
         }
 
-        if scan_published {
-            fn visit_pool(
-                pool: Option<&majit_ir::SharedConstPool>,
-                generation: u64,
-                visitor: &mut dyn FnMut(&mut GcRef),
-            ) {
-                let Some(pool) = pool else { return };
-                // `compile.py ResumeGuardDescr._attrs_` traces `rd_consts` as an
-                // ordinary GC field. A minor visit of a published pool comes from
-                // the remembered set (`remember_const_pool` /
-                // `gcreftracer.py` `llop.gc_writebarrier(tr)`); majors walk every
-                // pool here.
-                // Each pool records the generation of the walk that last visited
-                // it, so a pool reached twice in one walk is visited once without
-                // a visit set.  The counter is process-global because
-                // `register_thread_root_areas` registers this walker per mutator:
-                // per-`MetaInterp` counters would advance independently and
-                // collide, and a collision skips a pool whose slots then never
-                // reach the visitor.
-                if !pool.mark_visited_generation(generation) {
-                    return;
-                }
-                // SAFETY: pyre is single-threaded and the minor-collection
-                // walker is the only writer; concurrent readers run outside
-                // GC cycles.
-                // history.py ConstPtr.value is the field; this pool is the
-                // holder, so the walk writes it. ResumeGuardDescr.rd_consts is
-                // a GC list of Const; a constant that no descr still names is
-                // not a root.
-                let consts = unsafe { pool.as_mut_vec_for_gc() };
-                for c in consts.iter_mut() {
-                    if let Const::Ref(gcref) = c {
-                        visitor(gcref);
-                    }
-                }
-            }
-
-            let generation = RD_CONSTS_WALK_GENERATION.fetch_add(1, Ordering::Relaxed);
-            let is_minor = majit_gc::shadow_stack::extra_root_walk_kind()
-                == majit_gc::shadow_stack::ExtraRootWalkKind::Minor;
-            // MiniMark enters `old_objects_pointing_to_young` directly; it does
-            // not traverse the complete old object graph to inspect each owner's
-            // dirty flag. `compiled_graph_minor_scan_pending` is the off-GC owner
-            // bit for TargetToken graphs, armed at every compilation boundary.
-            // A TargetToken traced-field store also arms the walk: it bumps the
-            // process-global store epoch, and this MetaInterp scans when the
-            // epoch moved since its last walk.
-            let epoch = crate::history::target_token_store_epoch();
-            let token_store_seen = epoch != self.staticdata.seen_target_token_store_epoch();
-            self.staticdata.set_seen_target_token_store_epoch(epoch);
-            let scan_compiled_graph = !is_minor
-                || self.staticdata.take_compiled_graph_minor_scan_pending() | token_store_seen;
-            if scan_compiled_graph {
-                let tokens = self.live_jitcell_tokens(published_sources.unwrap_or(&[]));
-                if !is_minor {
-                    // `compile.py ResumeGuardDescr._attrs_` traces `rd_consts` on
-                    // every guard descr, and a bridge's descrs are reachable only
-                    // through the backend: `assembler.py gcreftracers.append(tracer)`
-                    // pins them on the loop token's `asmmemmgr_gcreftracers`
-                    // (`model.py CompiledLoopToken`). Majors walk those tracers so
-                    // root and bridge guard pools are roots for the token's
-                    // lifetime. A minor visit of a published pool comes from the
-                    // remembered set (`remember_const_pool`).
-                    // Every backend registers `FailDescrCells`: host cells are
-                    // walked here, GC cells and the other tracer kind
-                    // (GcTables) are traced from the token's GC object.
-                    for token in &tokens {
-                        let Some(clt) = token.compiled_loop_token() else {
-                            continue;
+        let generation = RD_CONSTS_WALK_GENERATION.fetch_add(1, Ordering::Relaxed);
+        let is_minor = majit_gc::shadow_stack::extra_root_walk_kind()
+            == majit_gc::shadow_stack::ExtraRootWalkKind::Minor;
+        // MiniMark enters `old_objects_pointing_to_young` directly; it does
+        // not traverse the complete old object graph to inspect each owner's
+        // dirty flag. `compiled_graph_minor_scan_pending` is the off-GC owner
+        // bit for TargetToken graphs, armed at every compilation boundary.
+        // A TargetToken traced-field store also arms the walk: it bumps the
+        // process-global store epoch, and this MetaInterp scans when the
+        // epoch moved since its last walk.
+        let epoch = crate::history::target_token_store_epoch();
+        let token_store_seen = epoch != self.staticdata.seen_target_token_store_epoch();
+        self.staticdata.set_seen_target_token_store_epoch(epoch);
+        let scan_compiled_graph = !is_minor
+            || self.staticdata.take_compiled_graph_minor_scan_pending() | token_store_seen;
+        if scan_compiled_graph {
+            let tokens = self.live_jitcell_tokens(sources);
+            if !is_minor {
+                // `compile.py ResumeGuardDescr._attrs_` traces `rd_consts` on
+                // every guard descr, and a bridge's descrs are reachable only
+                // through the backend: `assembler.py gcreftracers.append(tracer)`
+                // pins them on the loop token's `asmmemmgr_gcreftracers`
+                // (`model.py CompiledLoopToken`). Majors walk those tracers so
+                // root and bridge guard pools are roots for the token's
+                // lifetime. A minor visit of a published pool comes from the
+                // remembered set (`remember_const_pool`).
+                // Every backend registers `FailDescrCells`: host cells are
+                // walked here, GC cells and the other tracer kind
+                // (GcTables) are traced from the token's GC object.
+                for token in &tokens {
+                    let Some(clt) = token.compiled_loop_token() else {
+                        continue;
+                    };
+                    for tracer in clt.asmmemmgr_gcreftracers.lock().iter() {
+                        let mut visit_descr = |descr: &dyn majit_ir::Descr| {
+                            let pool = descr.as_fail_descr().and_then(|fd| fd.rd_consts_pool());
+                            visit_pool(pool, generation, &mut visitor);
                         };
-                        for tracer in clt.asmmemmgr_gcreftracers.lock().iter() {
-                            let mut visit_descr = |descr: &dyn majit_ir::Descr| {
-                                let pool = descr.as_fail_descr().and_then(|fd| fd.rd_consts_pool());
-                                visit_pool(pool, generation, &mut visitor);
-                            };
-                            // GC cells are NOT visited here: the token's GC object traces them, and their own trace visits `rd_numb` / `rd_consts`.
-                            if let Some(store) = tracer
-                                .downcast_ref::<majit_backend::fail_descr_cell::FailDescrCells>()
-                                .and_then(|c| c.host_store())
-                            {
-                                for cell in store.iter() {
-                                    visit_descr(&*cell.descr);
-                                }
+                        // GC cells are NOT visited here: the token's GC object traces them, and their own trace visits `rd_numb` / `rd_consts`.
+                        if let Some(store) = tracer
+                            .downcast_ref::<majit_backend::fail_descr_cell::FailDescrCells>()
+                            .and_then(|c| c.host_store())
+                        {
+                            for cell in store.iter() {
+                                visit_descr(&*cell.descr);
                             }
                         }
                     }
                 }
-                // A displaced token stays alive while a JUMP still enters it
-                // (`history.py JitCellToken.record_jump_to`), and its
-                // `TargetToken.virtual_state` / `short_preamble` graphs with
-                // it, so the walk covers the same alive_loops + keepalive set
-                // as the descr pools above.
-                let target_tokens = tokens
-                    .iter()
-                    .flat_map(|token| crate::history::target_tokens_of(token));
-                for tt in target_tokens {
-                    // `history.TargetToken` is a GC object upstream. MiniMark
-                    // visits it in a minor only while its write barrier is
-                    // dirty; after forwarding its graph, clean tokens stay out
-                    // of later minor walks until another traced-field store. A
-                    // major must still see every token graph.
-                    if !is_minor || tt.take_minor_scan_pending() {
-                        walk_target_token_const_ptrs(&tt, &mut visitor);
-                    }
+            }
+            // A displaced token stays alive while a JUMP still enters it
+            // (`history.py JitCellToken.record_jump_to`), and its
+            // `TargetToken.virtual_state` / `short_preamble` graphs with
+            // it, so the walk covers the same alive_loops + keepalive set
+            // as the descr pools above.
+            let target_tokens = tokens
+                .iter()
+                .flat_map(|token| crate::history::target_tokens_of(token));
+            for tt in target_tokens {
+                // `history.TargetToken` is a GC object upstream. MiniMark
+                // visits it in a minor only while its write barrier is
+                // dirty; after forwarding its graph, clean tokens stay out
+                // of later minor walks until another traced-field store. A
+                // major must still see every token graph.
+                if !is_minor || tt.take_minor_scan_pending() {
+                    walk_target_token_const_ptrs(&tt, &mut visitor);
                 }
             }
         }
+    }
+
+    /// In-flight compile slots on this MetaInterp. The published pools are
+    /// [`Self::walk_rd_consts_refs_rooting`].
+    pub fn walk_in_flight_compile_const_ptrs(&mut self, mut visitor: impl FnMut(&mut GcRef)) {
         fn walk_compile_target_tokens_slot(
             slot_addr: Option<usize>,
             visitor: &mut dyn FnMut(&mut GcRef),
@@ -4029,7 +4028,7 @@ impl<M: Clone> MetaInterp<M> {
     ) {
         if let Some(stack) = trace_ctx.aborted_framestack.as_mut() {
             walk_framestack_ref_regs(&mut stack.frames, &mut visitor);
-            walk_raw_gcref_i64(&mut trace_ctx.aborted_last_exc_value, &mut visitor);
+            walk_raw_gcref_cell(&trace_ctx.aborted_last_exc_value, &mut visitor);
         }
         if let Some(walk) = trace_ctx.aborted_walk.as_mut() {
             walk_raw_gcref_i64(&mut walk.last_exc_value, &mut visitor);
@@ -4306,13 +4305,13 @@ impl<M: Clone> MetaInterp<M> {
 
     fn walk_attempt_trace_refs(
         framestack: &mut MIFrameStack,
-        last_exc_value: &mut i64,
+        last_exc_value: &Cell<i64>,
         last_exc_box: &mut Option<OpRef>,
         exc_resume: &mut Option<(OpRef, OpRef)>,
         pending_frontend_boxes: Option<&mut Vec<i64>>,
         pending_frontend_box_types: Option<&[Type]>,
-        forced_virtualizable: &mut i64,
-        pending_vable_ptr: &mut *const u8,
+        forced_virtualizable: &Cell<i64>,
+        pending_vable_ptr: &Cell<*const u8>,
         single_pass_ref_scalar_values: Option<&mut Vec<i64>>,
         single_pass_virt_array_values: Option<&mut Vec<Value>>,
         interpret_abort_virtualizable: Option<&mut (Option<Vec<Value>>, i64)>,
@@ -4351,7 +4350,7 @@ impl<M: Clone> MetaInterp<M> {
                 }
             }
         }
-        walk_raw_gcref_i64(forced_virtualizable, visitor);
+        walk_raw_gcref_cell(forced_virtualizable, visitor);
         walk_raw_gcref_ptr(pending_vable_ptr, visitor);
         if let Some(values) = single_pass_ref_scalar_values {
             for value in values.iter_mut() {
@@ -4397,13 +4396,13 @@ impl<M: Clone> MetaInterp<M> {
         );
         {
             let framestack = &mut self.framestack;
-            let last_exc_value = &mut self.last_exc_value;
+            let last_exc_value = &self.last_exc_value;
             let last_exc_box = &mut self.last_exc_box;
             let exc_resume = &mut self.exc_resume;
             let pending_frontend_boxes = self.pending_frontend_boxes.as_mut();
             let pending_frontend_box_types = self.pending_frontend_box_types.as_deref();
-            let forced_virtualizable = &mut self.forced_virtualizable;
-            let pending_vable_ptr = &mut self.pending_vable_ptr;
+            let forced_virtualizable = &self.forced_virtualizable;
+            let pending_vable_ptr = &self.pending_vable_ptr;
             let single_pass_ref_scalar_values = self.single_pass_ref_scalar_values.as_mut();
             let single_pass_virt_array_values = self.single_pass_virt_array_values.as_mut();
             let interpret_abort_virtualizable = self.interpret_abort_virtualizable.as_mut();
@@ -4469,7 +4468,7 @@ impl<M: Clone> MetaInterp<M> {
         walk_compile_snapshot_ref_slots(&self.compile_snapshot_refs, &mut visitor);
         walk_compile_vable_anchor(
             self.compile_vable_index,
-            &mut self.compile_vable_root,
+            &self.compile_vable_root,
             &mut visitor,
         );
         self.compile_live_op_roots.walk(&mut visitor);
@@ -4616,6 +4615,7 @@ impl<M: Clone> MetaInterp<M> {
         cpu: std::sync::Arc<dyn crate::cpu::Cpu>,
     ) -> Self {
         MetaInterp {
+            _gc_aliased: majit_ir::GcAliased::new(),
             backend,
             portal_resume_scratch: Some(Box::new(
                 crate::jitexc::ContinueRunningNormallyArgs::default(),
@@ -4638,7 +4638,7 @@ impl<M: Clone> MetaInterp<M> {
                 || crate::debug::debug_prints_configured()
                 || crate::guard_census_enabled(),
             pending_green_key: None,
-            pending_vable_ptr: std::ptr::null(),
+            pending_vable_ptr: Cell::new(std::ptr::null()),
             vable_array_lengths: Vec::new(),
             result_type: Type::Ref,
             force_finish_trace: false,
@@ -4656,7 +4656,7 @@ impl<M: Clone> MetaInterp<M> {
             compile_target_tokens: None,
             compile_resume_memos: Vec::new(),
             compile_vable_index: None,
-            compile_vable_root: GcRef::NULL,
+            compile_vable_root: Cell::new(GcRef::NULL),
             compile_live_op_roots: crate::optimizeopt::CompileLiveOpRoots::default(),
             retrace_after_bridge: false,
             keep_tracing_after_close: false,
@@ -4671,7 +4671,7 @@ impl<M: Clone> MetaInterp<M> {
             call_ids: Vec::new(),
             current_call_id: 0,
             portal_trace_positions: Some(Vec::new()),
-            last_exc_value: 0,
+            last_exc_value: Cell::new(0),
             exc_resume: None,
             aborted_tracing_jitdriver: None,
             active_jitdriver_sd: None,
@@ -4686,7 +4686,7 @@ impl<M: Clone> MetaInterp<M> {
             interpret_bail_residual: None,
             last_exc_box: None,
             class_of_last_exc_is_const: false,
-            forced_virtualizable: 0,
+            forced_virtualizable: Cell::new(0),
             ovf_flag: false,
             box_names_memo: crate::FxIndexMap::default(),
             trace_length_at_last_tco: -1,
@@ -5491,7 +5491,7 @@ impl<M: Clone> MetaInterp<M> {
     /// an already-active trace keeps the pointer its own boxes name
     /// (`virtualizable.py write_boxes`).
     pub(crate) fn set_vable_ptr(&mut self, ptr: *const u8) {
-        self.pending_vable_ptr = ptr;
+        self.pending_vable_ptr.set(ptr);
     }
 
     /// `vinfo.unwrap_virtualizable_box(self.virtualizable_boxes[-1])`
@@ -5520,7 +5520,7 @@ impl<M: Clone> MetaInterp<M> {
                 {
                     return ptr as *const u8;
                 }
-                self.pending_vable_ptr
+                self.pending_vable_ptr.get()
             })
     }
 
@@ -5742,7 +5742,7 @@ impl<M: Clone> MetaInterp<M> {
             original_boxes.get(index).copied(),
         ) as *mut u8;
         let mut virtualizable_ptr = if unwrapped.is_null() {
-            self.pending_vable_ptr as *mut u8
+            self.pending_vable_ptr.get() as *mut u8
         } else {
             unwrapped
         };
@@ -7475,8 +7475,8 @@ impl<M: Clone> MetaInterp<M> {
         // pyjitpl.py MetaInterp.__init__
         self.portal_trace_positions = Some(Vec::new());
         self.free_frames_list.clear();
-        self.last_exc_value = 0;
-        self.forced_virtualizable = 0;
+        self.last_exc_value.set(0);
+        self.forced_virtualizable.set(0);
         self.partial_trace = None;
         self.retracing_from = None;
         self.call_ids.clear();
@@ -8072,7 +8072,7 @@ impl<M: Clone> MetaInterp<M> {
         let cpu = self.cpu.clone();
         let issubclass = self.issubclass;
         let pending_exc_box = self.last_exc_box;
-        let pending_exc_value = self.last_exc_value;
+        let pending_exc_value = self.last_exc_value.get();
         let pending_exc_class_is_const = self.class_of_last_exc_is_const;
         let portals: Vec<Option<std::sync::Arc<crate::jitcode::JitCode>>> =
             (0..self.staticdata.jitdrivers_sd_len())
@@ -8115,7 +8115,7 @@ impl<M: Clone> MetaInterp<M> {
         // (`walk_last_exc_refs`). Unwind refreshed the machine field from
         // `last_exception_box`; copy that word onto this owner. Do not
         // consult other cells.
-        self.last_exc_value = last_exc_value;
+        self.last_exc_value.set(last_exc_value);
         self.class_of_last_exc_is_const = last_exc_class_is_const;
         // pyjitpl.py `_interpret`:
         //
@@ -8177,12 +8177,12 @@ impl<M: Clone> MetaInterp<M> {
         let Some(ctx) = self.trace_ctx() else {
             return false;
         };
-        let last_exc_value = std::mem::take(&mut ctx.aborted_last_exc_value);
+        let last_exc_value = ctx.aborted_last_exc_value.take();
         let Some(stack) = ctx.aborted_framestack.take().filter(|s| !s.is_empty()) else {
             return false;
         };
         self.framestack = stack;
-        self.last_exc_value = last_exc_value;
+        self.last_exc_value.set(last_exc_value);
         true
     }
 
@@ -8254,7 +8254,7 @@ impl<M: Clone> MetaInterp<M> {
         // the limit; calling it again bumps `trace_next_iteration` and
         // `JC_DONT_TRACE_HERE` a second time.
         let vinfo = self.virtualizable_info();
-        let last_exc_value = self.last_exc_value;
+        let last_exc_value = self.last_exc_value.get();
         self.pending_abort_reason = None;
         // This is the runner: `convert_and_run_from_pyjitpl` below consumes
         // the framestack, so no later abort may stage it for another.
@@ -9334,15 +9334,15 @@ impl<M: Clone> MetaInterp<M> {
         match vable {
             OrigVable::Index(index) => {
                 self.compile_vable_index = Some(index);
-                self.compile_vable_root = GcRef::NULL;
+                self.compile_vable_root.set(GcRef::NULL);
             }
             OrigVable::Addr(addr) => {
                 self.compile_vable_index = None;
-                self.compile_vable_root = addr;
+                self.compile_vable_root.set(addr);
             }
             OrigVable::Missing => {
                 self.compile_vable_index = None;
-                self.compile_vable_root = GcRef::NULL;
+                self.compile_vable_root.set(GcRef::NULL);
             }
         }
     }
@@ -9352,7 +9352,7 @@ impl<M: Clone> MetaInterp<M> {
         if let Some(index) = self.compile_vable_index {
             return majit_ir::const_ptr_table::resolve(index).0 as *const u8;
         }
-        self.compile_vable_root.0 as *const u8
+        self.compile_vable_root.get().0 as *const u8
     }
 
     /// compile.py:168 / pyjitpl.py direct_call_may_force parity: every real loop token must  allow-line-citation
@@ -9458,7 +9458,7 @@ impl<M: Clone> MetaInterp<M> {
             &mut self.compile_short_preamble_producer,
             &mut self.compile_resume_memos,
             &mut self.compile_vable_index,
-            &mut self.compile_vable_root,
+            &self.compile_vable_root,
             &mut self.compile_live_op_roots,
         );
         // Only this call's own give-up decides the reason the caller accounts.
@@ -11257,7 +11257,7 @@ impl<M: Clone> MetaInterp<M> {
             &mut self.compile_short_preamble_producer,
             &mut self.compile_resume_memos,
             &mut self.compile_vable_index,
-            &mut self.compile_vable_root,
+            &self.compile_vable_root,
             &mut self.compile_live_op_roots,
         );
         let ends_with_jump = finish_descr.is_none();
@@ -11607,7 +11607,7 @@ impl<M: Clone> MetaInterp<M> {
             &mut self.compile_short_preamble_producer,
             &mut self.compile_resume_memos,
             &mut self.compile_vable_index,
-            &mut self.compile_vable_root,
+            &self.compile_vable_root,
             &mut self.compile_live_op_roots,
         );
         // compile.py:355-359: resolve `loop_jitcell_token` before recording
@@ -12704,8 +12704,8 @@ impl<M: Clone> MetaInterp<M> {
                 frame.freeze_values_into_const_boxes(ctx);
             }
         }
-        let raising_exception =
-            self.last_exc_value != 0 && self.pending_abort_reason == Some(counters::ABORT_ESCAPE);
+        let raising_exception = self.last_exc_value.get() != 0
+            && self.pending_abort_reason == Some(counters::ABORT_ESCAPE);
         let captured = self.interpret_abort_virtualizable.take();
         let (virt_array_values, virtualizable_ptr) = self
             .tracing
@@ -12755,7 +12755,7 @@ impl<M: Clone> MetaInterp<M> {
             ref_scalar_values: Vec::new(),
             virt_array_values,
             virtualizable_ptr,
-            last_exc_value: self.last_exc_value,
+            last_exc_value: self.last_exc_value.get(),
             raising_exception,
             abort_banks: None,
             root_brackets: Default::default(),
@@ -12988,7 +12988,7 @@ impl<M: Clone> MetaInterp<M> {
             &mut self.compile_short_preamble_producer,
             &mut self.compile_resume_memos,
             &mut self.compile_vable_index,
-            &mut self.compile_vable_root,
+            &self.compile_vable_root,
             &mut self.compile_live_op_roots,
         );
         // Cache vable_config before take() clears self.tracing.
@@ -13534,7 +13534,7 @@ impl<M: Clone> MetaInterp<M> {
             &mut self.compile_short_preamble_producer,
             &mut self.compile_resume_memos,
             &mut self.compile_vable_index,
-            &mut self.compile_vable_root,
+            &self.compile_vable_root,
             &mut self.compile_live_op_roots,
         );
         let vable_config = self.current_virtualizable_optimizer_config();
@@ -17858,7 +17858,7 @@ impl<M: Clone> MetaInterp<M> {
                 } else {
                     stale
                 };
-                self.last_exc_value = exc.0 as i64;
+                self.last_exc_value.set(exc.0 as i64);
                 PrepareResumeFromFailure::ExitFrameWithExceptionRef(exc)
             }
         };
@@ -18441,7 +18441,7 @@ impl<M: Clone> MetaInterp<M> {
         //         descr, patch_pos, opnum)
         let mut op_was_constant_folded = false;
         if pure
-            && self.last_exc_value == 0
+            && self.last_exc_value.get() == 0
             && let (Some((opref, resvalue)), Some(patch_pos)) = (op, patch_pos)
         {
             let result_value = match descr_view.result_type() {
@@ -18657,7 +18657,7 @@ impl<M: Clone> MetaInterp<M> {
     /// ```
     pub fn execute_ll_raised(&mut self, llexception: i64, constant: bool) {
         // pyjitpl.py:2751: self.last_exc_value = llexception
-        self.last_exc_value = llexception;
+        self.last_exc_value.set(llexception);
         // pyjitpl.py execute_raw_store: self.class_of_last_exc_is_const = constant
         self.class_of_last_exc_is_const = constant;
     }
@@ -18764,7 +18764,7 @@ impl<M: Clone> MetaInterp<M> {
     ///     self.last_exc_value = lltype.nullptr(rclass.OBJECT)
     /// ```
     pub fn clear_exception(&mut self) {
-        self.last_exc_value = 0;
+        self.last_exc_value.set(0);
     }
 
     /// pyjitpl.py `MetaInterp.do_not_in_trace_call(allboxes, descr)`.
@@ -18814,7 +18814,7 @@ impl<M: Clone> MetaInterp<M> {
         // `self.last_exc_value` automatically.
         let _ = crate::executor::execute_varargs(self, OpCode::CallN, allboxes, descr);
         // pyjitpl.py:3687-3692: if self.last_exc_value: raise SwitchToBlackhole(ABORT_ESCAPE)
-        if self.last_exc_value != 0 {
+        if self.last_exc_value.get() != 0 {
             return Err(SwitchToBlackhole::abort_escape());
         }
         // pyjitpl.py:3693: return None
@@ -18829,9 +18829,9 @@ impl<M: Clone> MetaInterp<M> {
     /// ```
     pub fn assert_no_exception(&self) {
         debug_assert!(
-            self.last_exc_value == 0,
+            self.last_exc_value.get() == 0,
             "MetaInterp.assert_no_exception: last_exc_value = {:#x}",
-            self.last_exc_value
+            self.last_exc_value.get()
         );
     }
 
@@ -18868,17 +18868,17 @@ impl<M: Clone> MetaInterp<M> {
     /// `Err(FinishframeExceptionSignal::ExitFrameWithExceptionRef(_))`,
     /// matching RPython's `raise jitexc.ExitFrameWithExceptionRef`.
     pub fn handle_possible_exception(&mut self) -> Result<(), FinishframeExceptionSignal> {
-        if self.last_exc_value != 0 {
+        if self.last_exc_value.get() != 0 {
             let typeptr = match self.tracing.as_ref() {
                 Some(ctx) => {
-                    self.read_typeptr_from_exception(self.last_exc_value, &ctx.recorder.arena)
+                    self.read_typeptr_from_exception(self.last_exc_value.get(), &ctx.recorder.arena)
                 }
                 None => {
                     let arena = majit_ir::CompileArena::new();
-                    self.read_typeptr_from_exception(self.last_exc_value, &arena)
+                    self.read_typeptr_from_exception(self.last_exc_value.get(), &arena)
                 }
             };
-            let exception_value = self.last_exc_value;
+            let exception_value = self.last_exc_value.get();
             let class_is_const = self.class_of_last_exc_is_const;
             // pyjitpl.py `generate_guard(GUARD_EXCEPTION)` records the
             // guard and then `capture_resumedata(resumepc=-1,
@@ -19148,7 +19148,7 @@ impl<M: Clone> MetaInterp<M> {
             self.aborted_tracing(stb.reason);
         }
         Err(FinishframeExceptionSignal::ExitFrameWithExceptionRef(
-            majit_ir::GcRef(self.last_exc_value as usize),
+            majit_ir::GcRef(self.last_exc_value.get() as usize),
         ))
     }
 
@@ -20239,7 +20239,7 @@ impl<M: Clone> MetaInterp<M> {
         leave_portal_frame: bool,
     ) -> Result<(), FinishFrameSignal> {
         // pyjitpl.py:2481: self.last_exc_value = lltype.nullptr(...)
-        self.last_exc_value = 0;
+        self.last_exc_value.set(0);
         // Capture the popping frame's jitdriver_sd index BEFORE
         // popframe takes the frame: pyjitpl.py reads
         // `self.jitdriver_sd.result_type` from the active jitdriver,
@@ -21541,7 +21541,7 @@ impl<M: Clone> MetaInterp<M> {
         // is recorded. `PTR_EQ` reads no memory, so the fold does not depend
         // on which backend `self.cpu` is.
         let cpu = self.cpu.clone();
-        let last_exc_value = self.last_exc_value;
+        let last_exc_value = self.last_exc_value.get();
         let eqbox_opref = {
             let ctx = self.tracing.as_mut()?;
             ctx.execute_and_record(
@@ -27596,7 +27596,7 @@ mod metainterp_static_data_tests {
                     (JitArgKind::Int, OpRef::input_arg_int(1), 2),
                 ],
             );
-            meta.last_exc_value = 0xfeed;
+            meta.last_exc_value.set(0xfeed);
             meta.last_exc_box = Some(OpRef::const_ptr(majit_ir::GcRef(0xfeed)));
             meta.trace_ctx().unwrap().set_trace_limit(0);
             struct Sym;
@@ -27842,8 +27842,8 @@ mod metainterp_static_data_tests {
         meta.portal_call_depth = 4;
         meta.current_call_id = 9;
         meta.call_ids = vec![1, 2];
-        meta.last_exc_value = 0xabc;
-        meta.forced_virtualizable = 0xdef;
+        meta.last_exc_value.set(0xabc);
+        meta.forced_virtualizable.set(0xdef);
         meta.single_pass_ref_scalar_values = Some(vec![0x111, 0x222]);
         meta.ovf_flag = true;
         meta.trace_length_at_last_tco = 12;
@@ -27859,8 +27859,8 @@ mod metainterp_static_data_tests {
         assert_eq!(meta.portal_call_depth, 0);
         assert_eq!(meta.current_call_id, 0);
         assert!(meta.call_ids.is_empty());
-        assert_eq!(meta.last_exc_value, 0);
-        assert_eq!(meta.forced_virtualizable, 0);
+        assert_eq!(meta.last_exc_value.get(), 0);
+        assert_eq!(meta.forced_virtualizable.get(), 0);
         assert!(!meta.ovf_flag);
         assert_eq!(meta.trace_length_at_last_tco, -1);
         assert!(meta.framestack.is_empty());
@@ -28373,12 +28373,16 @@ mod metainterp_static_data_tests {
         let allboxes = [funcbox, argbox];
 
         // Pre-populate last_exc_value to verify clear_exception runs.
-        meta.last_exc_value = 0xbad;
+        meta.last_exc_value.set(0xbad);
         NOT_IN_TRACE_LAST_ARG.store(0, std::sync::atomic::Ordering::SeqCst);
 
         let result = meta.do_not_in_trace_call(&allboxes, &descr);
         assert!(matches!(result, Ok(None)));
-        assert_eq!(meta.last_exc_value, 0, "clear_exception must have run");
+        assert_eq!(
+            meta.last_exc_value.get(),
+            0,
+            "clear_exception must have run"
+        );
         assert_eq!(
             NOT_IN_TRACE_LAST_ARG.load(std::sync::atomic::Ordering::SeqCst),
             0xc0ffee,
@@ -28461,7 +28465,8 @@ mod metainterp_static_data_tests {
             })
         );
         assert_eq!(
-            meta.last_exc_value, 0xfeed,
+            meta.last_exc_value.get(),
+            0xfeed,
             "helper exception must be transcribed into last_exc_value"
         );
         // BH_LAST_EXC_VALUE must be cleared so the next call site starts
@@ -28528,7 +28533,7 @@ mod metainterp_static_data_tests {
         // raw i64 unmodified so the caller can `f64::from_bits` it.
         assert_eq!(raw, 3.0_f64.to_bits() as i64);
         assert_eq!(f64::from_bits(raw as u64), 3.0);
-        assert_eq!(meta.last_exc_value, 0);
+        assert_eq!(meta.last_exc_value.get(), 0);
     }
 
     extern "C" fn execute_varargs_raising_int_helper(_a: i64) -> i64 {
@@ -28577,7 +28582,7 @@ mod metainterp_static_data_tests {
             "executor must override the helper's return value with 0 on exception",
         );
         // Exception state mirrored onto the metainterp.
-        assert_eq!(meta.last_exc_value, 0xfeed);
+        assert_eq!(meta.last_exc_value.get(), 0xfeed);
         // class_of_last_exc_is_const cleared (execute_ll_raised sets
         // constant=False per pyjitpl.py).
         assert!(
@@ -28773,15 +28778,15 @@ mod metainterp_static_data_tests {
         //                       class_of_last_exc_is_const = constant.
         let mut meta = MetaInterp::<()>::new(0);
         meta.finish_setup_descrs_for_jitdrivers();
-        assert_eq!(meta.last_exc_value, 0);
+        assert_eq!(meta.last_exc_value.get(), 0);
         assert!(!meta.class_of_last_exc_is_const);
 
         meta.execute_ll_raised(0xfeed, true);
-        assert_eq!(meta.last_exc_value, 0xfeed);
+        assert_eq!(meta.last_exc_value.get(), 0xfeed);
         assert!(meta.class_of_last_exc_is_const);
 
         meta.execute_ll_raised(0x42, false);
-        assert_eq!(meta.last_exc_value, 0x42);
+        assert_eq!(meta.last_exc_value.get(), 0x42);
         assert!(!meta.class_of_last_exc_is_const);
     }
 
@@ -28793,7 +28798,7 @@ mod metainterp_static_data_tests {
         let mut meta = MetaInterp::<()>::new(0);
         meta.finish_setup_descrs_for_jitdrivers();
         meta.execute_raised(0xc0ffee, false);
-        assert_eq!(meta.last_exc_value, 0xc0ffee);
+        assert_eq!(meta.last_exc_value.get(), 0xc0ffee);
         assert!(!meta.class_of_last_exc_is_const);
     }
 
@@ -31097,7 +31102,7 @@ mod metainterp_static_data_tests {
             .record_input_arg(majit_ir::Type::Int);
         let argboxes = [funcbox, (JitArgKind::Int, a0, 5), (JitArgKind::Int, a1, 9)];
         // Pre-set last_exc_value to verify clear_exception runs.
-        meta.last_exc_value = 0xdead;
+        meta.last_exc_value.set(0xdead);
         let result = meta.miframe_execute_varargs(
             OpCode::CallI,
             &argboxes,
@@ -31109,7 +31114,11 @@ mod metainterp_static_data_tests {
         );
         let op = result.expect("Ok(...)").expect("non-void must return Some");
         assert_eq!(op.1, 5 + 9 * 1000);
-        assert_eq!(meta.last_exc_value, 0, "clear_exception must run first");
+        assert_eq!(
+            meta.last_exc_value.get(),
+            0,
+            "clear_exception must run first"
+        );
     }
 
     #[test]
@@ -31241,9 +31250,9 @@ mod metainterp_static_data_tests {
         // pyjitpl.py attach_debug_info — `self.last_exc_value = lltype.nullptr(...)`
         let mut meta = MetaInterp::<()>::new(0);
         meta.finish_setup_descrs_for_jitdrivers();
-        meta.last_exc_value = 0xbeef;
+        meta.last_exc_value.set(0xbeef);
         meta.clear_exception();
-        assert_eq!(meta.last_exc_value, 0);
+        assert_eq!(meta.last_exc_value.get(), 0);
     }
 
     #[test]
@@ -31252,9 +31261,9 @@ mod metainterp_static_data_tests {
         // pyjitpl.py:2481 — `self.last_exc_value = lltype.nullptr(...)`.
         let mut meta = MetaInterp::<()>::new(0);
         meta.finish_setup_descrs_for_jitdrivers();
-        meta.last_exc_value = 0xc0ffee;
+        meta.last_exc_value.set(0xc0ffee);
         let _ = meta.finishframe(None, true);
-        assert_eq!(meta.last_exc_value, 0);
+        assert_eq!(meta.last_exc_value.get(), 0);
     }
 
     #[test]
@@ -31356,7 +31365,7 @@ mod metainterp_static_data_tests {
         use crate::BackEdgeAction;
         let mut meta = MetaInterp::<()>::new(0);
         meta.finish_setup_descrs_for_jitdrivers();
-        meta.last_exc_value = 0;
+        meta.last_exc_value.set(0);
         let key = gk(0);
         let action = {
             let _zbh_pin = crate::warmstate::GreenRefPin::pin_slices(&key.values, &key.types);
@@ -31425,7 +31434,7 @@ mod metainterp_static_data_tests {
         assert!(matches!(action, BackEdgeAction::StartedTracing));
         // Attempt fields belong to this MetaInterp instance, so they
         // are written after `__init__` / `begin_attempt`.
-        meta.last_exc_value = 0xfeed;
+        meta.last_exc_value.set(0xfeed);
         // pyjitpl.py:2533-2538: with an empty framestack the exception
         // unwind drains immediately and surfaces
         // `ExitFrameWithExceptionRef`. The GUARD_EXCEPTION op + the
@@ -31495,7 +31504,7 @@ mod metainterp_static_data_tests {
             )
         };
         assert!(matches!(action, BackEdgeAction::StartedTracing));
-        meta.last_exc_value = 0xfeed;
+        meta.last_exc_value.set(0xfeed);
         meta.class_of_last_exc_is_const = true;
         let result = meta.handle_possible_exception();
         assert!(matches!(
@@ -31740,7 +31749,7 @@ mod metainterp_static_data_tests {
         // signal variant.
         let mut meta = MetaInterp::<()>::new(0);
         meta.finish_setup_descrs_for_jitdrivers();
-        meta.last_exc_value = 0xfeed;
+        meta.last_exc_value.set(0xfeed);
         let jitcode = std::sync::Arc::new(crate::jitcode::JitCodeBuilder::new().finish());
         meta.framestack
             .push(crate::pyjitpl::MIFrame::new(jitcode, 0));
@@ -31848,7 +31857,7 @@ mod metainterp_static_data_tests {
             )
         };
         assert!(matches!(action, BackEdgeAction::StartedTracing));
-        meta.last_exc_value = 0xbeef;
+        meta.last_exc_value.set(0xbeef);
 
         meta.framestack
             .push(crate::pyjitpl::MIFrame::new(caller_jitcode, 1));
@@ -31899,9 +31908,9 @@ mod metainterp_static_data_tests {
     #[should_panic(expected = "MetaInterp.assert_no_exception")]
     fn assert_no_exception_panics_when_value_set() {
         let _test_gil = crate::test_gil();
-        let mut meta = MetaInterp::<()>::new(0);
+        let meta = MetaInterp::<()>::new(0);
         meta.finish_setup_descrs_for_jitdrivers();
-        meta.last_exc_value = 0xdead;
+        meta.last_exc_value.set(0xdead);
         meta.assert_no_exception();
     }
 
@@ -34356,7 +34365,7 @@ mod tests {
                 &mut meta.compile_short_preamble_producer,
                 &mut meta.compile_resume_memos,
                 &mut meta.compile_vable_index,
-                &mut meta.compile_vable_root,
+                &meta.compile_vable_root,
                 &mut meta.compile_live_op_roots,
             );
             meta.publish_orig_vable(vable);
@@ -34376,7 +34385,7 @@ mod tests {
             assert_eq!(meta.current_orig_vable_ptr(), live.0 as *const u8);
         }
         assert!(meta.compile_vable_index.is_none());
-        assert!(meta.compile_vable_root.is_null());
+        assert!(meta.compile_vable_root.get().is_null());
         assert!(meta.current_orig_vable_ptr().is_null());
     }
 
@@ -34403,7 +34412,7 @@ mod tests {
                 &mut meta.compile_short_preamble_producer,
                 &mut meta.compile_resume_memos,
                 &mut meta.compile_vable_index,
-                &mut meta.compile_vable_root,
+                &meta.compile_vable_root,
                 &mut meta.compile_live_op_roots,
             );
             let _published = meta.compile_live_op_roots.publish_vec(&ops);
@@ -34478,7 +34487,7 @@ mod tests {
                 &mut meta.compile_short_preamble_producer,
                 &mut meta.compile_resume_memos,
                 &mut meta.compile_vable_index,
-                &mut meta.compile_vable_root,
+                &meta.compile_vable_root,
                 &mut meta.compile_live_op_roots,
             );
             let _published = meta.compile_live_op_roots.publish_vec(&ops);
@@ -34781,9 +34790,9 @@ mod tests {
         // ordinary `OBJECTPTR` GC field; `handle_possible_exception`
         // stores `last_exc_box = ConstPtr(val)` of the same object.
         let mut meta = MetaInterp::<()>::new(0);
-        meta.last_exc_value = 0xA000;
+        meta.last_exc_value.set(0xA000);
         meta.last_exc_box = Some(OpRef::const_ptr(GcRef(0xA000)));
-        meta.forced_virtualizable = 0xA000;
+        meta.forced_virtualizable.set(0xA000);
 
         meta.walk_active_trace_refs(|slot| {
             if slot.0 == 0xA000 {
@@ -34791,12 +34800,12 @@ mod tests {
             }
         });
 
-        assert_eq!(meta.last_exc_value, 0xB000);
+        assert_eq!(meta.last_exc_value.get(), 0xB000);
         assert_eq!(
             meta.last_exc_box.and_then(OpRef::as_const_ptr),
             Some(GcRef(0xB000))
         );
-        assert_eq!(meta.forced_virtualizable, 0xB000);
+        assert_eq!(meta.forced_virtualizable.get(), 0xB000);
     }
 
     #[test]
@@ -40268,7 +40277,7 @@ mod loop_side_table_tests {
     fn discard_unfinished_compile_and_run_once_drops_leftover_active_trace_roots() {
         let _test_gil = crate::test_gil();
         let mut meta = MetaInterp::<()>::new(1);
-        meta.pending_vable_ptr = 0xBEEF as *const u8;
+        meta.pending_vable_ptr.set(0xBEEF as *const u8);
         let mut b = crate::jitcode::JitCodeBuilder::default();
         b.ref_return(0);
         let mut frame = crate::pyjitpl::MIFrame::new(Arc::new(b.finish()), 0);
@@ -40290,7 +40299,7 @@ mod loop_side_table_tests {
             after, 0,
             "attempt end drops leftover walk_active_trace_refs slots"
         );
-        assert!(meta.pending_vable_ptr.is_null());
+        assert!(meta.pending_vable_ptr.get().is_null());
         assert_eq!(meta.framestack.len(), 0);
     }
 
@@ -40302,7 +40311,7 @@ mod loop_side_table_tests {
         let _test_gil = crate::test_gil();
         let mut meta = MetaInterp::<()>::new(1);
         meta.tracing = Some(Box::new(crate::trace_ctx::TraceCtx::for_test(1)));
-        meta.pending_vable_ptr = 0xBEEF as *const u8;
+        meta.pending_vable_ptr.set(0xBEEF as *const u8);
         let mut b = crate::jitcode::JitCodeBuilder::default();
         b.ref_return(0);
         let mut frame = crate::pyjitpl::MIFrame::new(Arc::new(b.finish()), 0);
@@ -40313,7 +40322,7 @@ mod loop_side_table_tests {
 
         assert!(meta.tracing.is_some(), "releaseall leaves History");
         assert_eq!(meta.framestack.len(), 1);
-        assert_eq!(meta.pending_vable_ptr, 0xBEEF as *const u8);
+        assert_eq!(meta.pending_vable_ptr.get(), 0xBEEF as *const u8);
         let mut after = 0usize;
         meta.walk_active_trace_refs(|_| after += 1);
         assert!(

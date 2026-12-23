@@ -7050,7 +7050,7 @@ fn cancel_novable_bridge_walk_with(
         (
             empty || panicked,
             empty,
-            meta.last_exc_value,
+            meta.last_exc_value.get(),
             panicked,
             residual_committed,
             finish_ir,
