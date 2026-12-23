@@ -363,6 +363,7 @@ two-phase-annotate-skipped	pyre_interpreter::builtins::w_range_new
 two-phase-annotate-skipped	pyre_interpreter::builtins::w_range_new_start_stop
 two-phase-annotate-skipped	pyre_interpreter::builtins::w_range_new_start_stop_step
 two-phase-annotate-skipped	pyre_interpreter::builtins::w_range_new_stop
+two-phase-annotate-skipped	pyre_interpreter::builtins::w_zip_new_from_args
 two-phase-annotate-skipped	pyre_interpreter::call::__majit_wrap_type_descr_call
 two-phase-annotate-skipped	pyre_interpreter::call::arguments_from_call_kw
 two-phase-annotate-skipped	pyre_interpreter::call::arguments_from_funcrun_pins
