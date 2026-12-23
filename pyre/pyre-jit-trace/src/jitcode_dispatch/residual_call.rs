@@ -12701,8 +12701,7 @@ pub(crate) fn dispatch_residual_call_iRd_kind_at<Sym: WalkSym>(
     // `NewWithVtable` + SetField shape instead of the opaque `bh_call_fn`
     // constructor call (mirrors the retired trait-side constructor fold); the
     // raise fold (`try_walker_trace_raise_builtin`) then skips the residual
-    // publish for a freshly-built exception with no `from` cause, emitting
-    // `__context__` as a `SetfieldGc` on the still-virtual exception.
+    // publish for a freshly-built exception with no `from` cause.
     // Together they drop the two may-force calls (construct + normalize) so
     // the exception virtualizes and DCEs.  Any non-matching shape falls
     // through to the generic residual (SAFE).

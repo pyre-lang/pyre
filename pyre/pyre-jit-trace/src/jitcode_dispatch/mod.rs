@@ -10256,10 +10256,9 @@ thread_local! {
     /// [`try_walker_trace_exception_new`] (the virtualizable `NewWithVtable`
     /// exception). The immediately-following `RaiseVarargs` residual consults
     /// it to take the instance fast path — skipping the
-    /// residual `normalize_raise_varargs_jit` publish + `GUARD_EXCEPTION`
-    /// and emitting `__context__` as a `SetfieldGc` on the (still virtual)
-    /// exception.  Reset at each FBW walk entry via `fbw_store_journal_reset`
-    /// so a stale OpRef key from a prior recorder cannot leak across walks.
+    /// residual `normalize_raise_varargs_jit` publish + `GUARD_EXCEPTION`.
+    /// Reset at each FBW walk entry via `fbw_store_journal_reset` so a stale
+    /// OpRef key from a prior recorder cannot leak across walks.
     static FBW_BUILT_EXC: std::cell::RefCell<std::collections::HashSet<OpRef>> =
         std::cell::RefCell::new(std::collections::HashSet::new());
 }
