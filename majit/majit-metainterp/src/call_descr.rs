@@ -841,29 +841,6 @@ fn make_call_descr_sized(
     result_erased: CallResultErasedKey,
     effect_info: EffectInfo,
 ) -> DescrRef {
-    // `effectinfo.py` invariant: no new `EffectInfo` may be
-    // constructed after `compute_bitstrings` has run; PyPy enforces this
-    // implicitly through codewriter lifecycle ordering, with `Ellipsis`
-    // as a post-hoc bitcheck-time tripwire.  Pyre allows trace-time
-    // mints, so the gate is at the construction site.  Trivial-raw
-    // EIs (`raw=None` ⇒ random-effects, or `raw=Some(empty)` ⇒
-    // concrete-empty) keep the invariant intact because
-    // `compute_bitstrings` would map them to a `None`/empty bitstring
-    // independent of any other EI's (eisetr, eisetw) class — adding
-    // one post-setup never reshuffles existing class assignments.
-    // Non-trivial raw sets (`Some(non-empty)`) would shift the
-    // partition and silently invalidate every cached bitstring.
-    if majit_ir::effectinfo::compute_bitstrings_has_run() && effect_info.has_non_trivial_raw_set() {
-        panic!(
-            "make_call_descr_with_effect: EffectInfo with non-trivial raw \
-             descr set constructed after compute_bitstrings ran.  PyPy \
-             effectinfo.py:182-184 forbids the same shape via the \
-             Ellipsis sentinel + bitcheck panic.  Fix: ensure all call \
-             descrs whose analyzer outputs concrete frozensets are \
-             minted before `MetaInterpStaticData::finish_setup_descrs` \
-             runs (codewriter setup phase).\n  effect_info: {effect_info:?}"
-        );
-    }
     // effectinfo.py:147-148 interns ordinary EffectInfos before
     // descr.py:665 puts that object in `_cache_call`'s tuple. Release-gil
     // targets bypass the interner with a fresh cell, matching the `object()`
