@@ -23,8 +23,8 @@
 //!   bookkeeper `memory_pressure_types`. `_check_for_immutable_hints`
 //!   copies `classdesc.immutable_fields` onto `immutable_field_set` and
 //!   installs an uninitialized `FieldListAccessor` under STRUCT
-//!   `_hints['immutable_fields']`. `_setup_repr_final` calls
-//!   `_setup_immutable_field_list` then `_check_for_immutable_conflicts`.
+//!   `_hints['immutable_fields']`. `_setup_repr_final` fills it, then
+//!   attaches the destructor and the runtime type info query.
 //!   `_setup_repr` appends `mutate_<name>` `OBJECTPTR` fields for
 //!   quasi-immutable attrs. A native `mutate_<q>` is that watcher slot
 //!   only when it is not readonly, `<q>` is a non-readonly
@@ -4028,6 +4028,106 @@ impl InstanceRepr {
         Ok(())
     }
 
+    /// The `__del__` half of `InstanceRepr._setup_repr_final`: the
+    /// destructor pointer of the nearest class in the MRO that defines
+    /// `__del__`, typed on that class's `object_type`.
+    fn destructor_funcptr(&self, rtyper: &Rc<RPythonTyper>) -> Result<Option<_ptr>, TyperError> {
+        let Some(classdef) = self.classdef.as_ref() else {
+            return Ok(None);
+        };
+        let classdesc = classdef.borrow().classdesc.clone();
+        let Some(source_desc) = ClassDesc::lookup(&classdesc, "__del__") else {
+            return Ok(None);
+        };
+        let annotator_err =
+            |e: crate::annotator::model::AnnotatorError| TyperError::message(e.to_string());
+        let s_func = ClassDesc::s_read_attribute(&classdesc, "__del__").map_err(annotator_err)?;
+        let source_classdef = ClassDesc::getclassdef(&source_desc, ()).map_err(annotator_err)?;
+        let source_repr = getinstancerepr(rtyper, Some(&source_classdef), Flavor::Gc)?;
+        let SomeValue::PBC(s_pbc) = &s_func else {
+            return Err(TyperError::message(format!(
+                "InstanceRepr._setup_repr_final: __del__ is not a PBC: {s_func:?}"
+            )));
+        };
+        assert_eq!(s_pbc.descriptions.len(), 1);
+        let funcdesc = s_pbc
+            .descriptions
+            .values()
+            .next()
+            .and_then(|desc| desc.as_function())
+            .ok_or_else(|| {
+                TyperError::message("InstanceRepr._setup_repr_final: __del__ is not a function")
+            })?;
+        let graph = funcdesc.borrow().getuniquegraph().map_err(annotator_err)?;
+        Self::check_graph_of_del_does_not_call_too_much(rtyper, &graph.graph)?;
+        Ok(Some(lltype::functionptr_for_graph_with_type(
+            &graph.graph,
+            lltype::FuncType {
+                args: vec![source_repr.lowleveltype().clone()],
+                result: LowLevelType::Void,
+            },
+        )))
+    }
+
+    /// RPython `InstanceRepr.check_graph_of_del_does_not_call_too_much`
+    /// (rclass.py).
+    ///
+    /// An RPython-level `__del__` should not do "too much": from no
+    /// `__del__` graph may a JitDriver be reachable.
+    fn check_graph_of_del_does_not_call_too_much(
+        rtyper: &RPythonTyper,
+        graph: &crate::flowspace::model::GraphRef,
+    ) -> Result<(), TyperError> {
+        let annotator = rtyper
+            .annotator
+            .upgrade()
+            .ok_or_else(|| TyperError::message("RPythonTyper.annotator weak reference dropped"))?;
+        let callgraph = annotator.translator.callgraph.borrow();
+        // `seen = {graph: None}` in insertion order: each reached graph with
+        // the index of the caller it was reached from.
+        let mut seen: Vec<(crate::flowspace::model::GraphRef, Option<usize>)> =
+            vec![(graph.clone(), None)];
+        let position = |seen: &[(crate::flowspace::model::GraphRef, Option<usize>)],
+                        g: &crate::flowspace::model::GraphRef| {
+            seen.iter().position(|(other, _)| Rc::ptr_eq(other, g))
+        };
+        loop {
+            let oldlength = seen.len();
+            for edge in callgraph.values() {
+                let Some(caller) = position(&seen, &edge.caller) else {
+                    continue;
+                };
+                if position(&seen, &edge.callee).is_some() {
+                    continue;
+                }
+                let callee = edge.callee.borrow();
+                let func = callee.func.as_ref();
+                if func.is_some_and(|func| func._dont_reach_me_in_del_) {
+                    let mut lst = vec![callee.name.clone()];
+                    let mut next = Some(caller);
+                    while let Some(index) = next {
+                        lst.push(seen[index].0.borrow().name.clone());
+                        next = seen[index].1;
+                    }
+                    lst.push(String::new());
+                    lst.reverse();
+                    return Err(TyperError::message(format!(
+                        "the RPython-level __del__() method in {} calls:{}",
+                        graph.borrow().name,
+                        lst.join("\n\t")
+                    )));
+                }
+                if func.is_some_and(|func| func._cannot_really_call_random_things_) {
+                    continue;
+                }
+                seen.push((edge.callee.clone(), Some(caller)));
+            }
+            if seen.len() == oldlength {
+                return Ok(());
+            }
+        }
+    }
+
     /// RPython `InstanceRepr._check_for_immutable_conflicts`.
     fn _check_for_immutable_conflicts(&self) -> Result<(), TyperError> {
         let is_self_immutable = object_type_as_struct(self.object_type())
@@ -6306,11 +6406,51 @@ impl Repr for InstanceRepr {
         Ok(())
     }
 
-    /// RPython `InstanceRepr._setup_repr_final` — first two calls only
-    /// (`_setup_immutable_field_list`, `_check_for_immutable_conflicts`).
+    /// RPython `InstanceRepr._setup_repr_final` (rclass.py).
+    ///
+    /// Upstream ends with `rtyper.set_type_for_typeptr(vtable,
+    /// self.lowleveltype.TO)`. Its two tables are read by `ll2ctypes.py`
+    /// and by `gctypelayout.py TypeLayoutBuilder`, neither of which is
+    /// ported, so nothing is recorded here.
     fn _setup_repr_final(&self) -> Result<(), TyperError> {
         self._setup_immutable_field_list()?;
         self._check_for_immutable_conflicts()?;
+        if self.gcflavor != Flavor::Gc {
+            return Ok(());
+        }
+        let rtyper = self.rtyper.upgrade().ok_or_else(|| {
+            TyperError::message("InstanceRepr._setup_repr_final: RPythonTyper weak ref expired")
+        })?;
+        let destrptr = self.destructor_funcptr(&rtyper)?;
+        // compute ForwardReferences now
+        rtyper.call_all_setups()?;
+        let object_struct = object_type_as_struct(self.object_type()).ok_or_else(|| {
+            TyperError::message("InstanceRepr._setup_repr_final: object_type is unresolved")
+        })?;
+        // `ll_runtime_type_info` reads `typeptr`. Every upstream `object_type`
+        // starts with `OBJECT`; a Rust enum root or plain struct does not and
+        // is attached without a query function, as
+        // `attachRuntimeTypeInfo(GCSTRUCT)` allows.
+        let funcptr = if struct_starts_with_object(&object_struct) {
+            let rtti_ptr = Ptr::from_container_type(RUNTIME_TYPE_INFO.clone())
+                .map(|ptr| LowLevelType::Ptr(Box::new(ptr)))
+                .map_err(TyperError::message)?;
+            let ll_function = rtyper.lowlevel_helper_function(
+                "ll_runtime_type_info",
+                vec![OBJECTPTR.clone()],
+                rtti_ptr,
+            )?;
+            let graph = ll_function
+                .graph
+                .as_ref()
+                .expect("lowlevel_helper_function builds the helper graph");
+            Some(rtyper.getcallable(graph)?)
+        } else {
+            None
+        };
+        let mut object_type = LowLevelType::Struct(Box::new(object_struct));
+        lltype::attachRuntimeTypeInfo_with_ptrs(&mut object_type, funcptr, destrptr)
+            .map_err(TyperError::message)?;
         Ok(())
     }
 }
@@ -6738,6 +6878,19 @@ fn has_special_memory_pressure(tp: &LowLevelType) -> bool {
         Some(sup) => has_special_memory_pressure(sup),
         None => false,
     }
+}
+
+/// Whether the inlined first-field chain of `object_type` ends in `OBJECT`,
+/// the struct that holds `typeptr`.
+fn struct_starts_with_object(object_type: &Struct) -> bool {
+    if object_type._flds.get("typeptr").is_some() {
+        return true;
+    }
+    object_type
+        ._flds
+        .get("super")
+        .and_then(object_type_as_struct)
+        .is_some_and(|parent| struct_starts_with_object(&parent))
 }
 
 /// RPython `pairtype(InstanceRepr, InstanceRepr).convert_from_to((r_ins1,
@@ -9286,6 +9439,175 @@ pub(crate) mod tests {
 
     // R2-A — ClassRepr scaffold + getclassrepr(classdef != None).
 
+    /// `fresh_rtyper` with the annotator kept alive: `_setup_repr_final`
+    /// builds a helper graph, which lands on `annotator.translator.graphs`.
+    fn live_rtyper() -> (
+        Rc<crate::annotator::annrpython::RPythonAnnotator>,
+        Rc<RPythonTyper>,
+    ) {
+        let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
+        let rtyper = Rc::new(RPythonTyper::new(&ann));
+        rtyper
+            .initialize_exceptiondata()
+            .expect("initialize_exceptiondata");
+        (ann, rtyper)
+    }
+
+    fn rtti_of(
+        repr: &InstanceRepr,
+    ) -> Box<crate::translator::rtyper::lltypesystem::lltype::_opaque> {
+        object_struct(repr)
+            ._runtime_type_info
+            .expect("gc object_type carries _runtime_type_info")
+    }
+
+    fn class_with_del(
+        ann: &Rc<crate::annotator::annrpython::RPythonAnnotator>,
+        name: &str,
+    ) -> Rc<RefCell<ClassDef>> {
+        use rustpython_compiler::{Mode, compile};
+        let code = compile(
+            "def __del__(self):
+    return None
+",
+            Mode::Exec,
+            "<test>",
+            Default::default(),
+        )
+        .expect("compile");
+        let inner = code
+            .constants
+            .iter()
+            .find_map(|c| match c {
+                rustpython_compiler_core::bytecode::ConstantData::Code { code } => Some(&**code),
+                _ => None,
+            })
+            .expect("function body");
+        let func = crate::flowspace::model::GraphFunc::from_host_code(
+            crate::flowspace::bytecode::HostCode::from_code(inner),
+            Constant::new(ConstValue::Dict(Default::default())),
+            vec![],
+        );
+        let cls = HostObject::new_class(name, vec![]);
+        cls.class_set(
+            "__del__",
+            ConstValue::HostObject(HostObject::new_user_function(func)),
+        );
+        let desc = ClassDesc::new(&ann.bookkeeper, cls, None, None, None).expect("ClassDesc");
+        let classdef = ClassDesc::getuniqueclassdef(&desc).expect("classdef");
+        ann.complete().expect("annotate __del__");
+        classdef
+    }
+
+    /// `InstanceRepr._setup_repr_final`: `attachRuntimeTypeInfo(object_type,
+    /// funcptr, destrptr)` with `destrptr = None` without a `__del__`.
+    #[test]
+    fn setup_repr_final_attaches_the_runtime_type_info_query() {
+        let (_ann, rtyper) = live_rtyper();
+        let classdef = ClassDef::new_standalone("pkg.A", None);
+        let repr = getinstancerepr(&rtyper, Some(&classdef), Flavor::Gc).expect("repr");
+        setup_instance_repr_final(repr.as_ref());
+        let rtti = rtti_of(repr.as_ref());
+        let query = rtti.query_funcptr.lock().clone().expect("query_funcptr");
+        let PtrTarget::Func(func) = &query._TYPE.TO else {
+            panic!("query_funcptr is a function pointer");
+        };
+        assert_eq!(func.args, vec![OBJECTPTR.clone()]);
+        assert!(rtti.destructor_funcptr.lock().is_none());
+    }
+
+    /// An `object_type` without `typeptr` is attached with no query function.
+    #[test]
+    fn setup_repr_final_attaches_no_query_without_a_typeptr() {
+        let (_ann, _rtyper, _base, _variant_cd, base_repr, variant_repr, _tag) =
+            fixture_choice_enum("Yes");
+        for repr in [&base_repr, &variant_repr] {
+            setup_instance_repr_final(repr.as_ref());
+            assert!(rtti_of(repr.as_ref()).query_funcptr.lock().is_none());
+        }
+    }
+
+    /// `test_rclass.py test_del_basic` / `test_del_inheritance`: the
+    /// destructor is typed on the class that defines `__del__`, and a
+    /// subclass without its own `__del__` gets the same graph.
+    #[test]
+    fn setup_repr_final_attaches_the_inherited_del_as_destructor() {
+        let (ann, rtyper) = live_rtyper();
+        let base = class_with_del(&ann, "pkg.HasDel");
+        let child = ClassDef::new_standalone("pkg.Child", Some(&base));
+        child.borrow().classdesc.borrow_mut().basedesc = Some(base.borrow().classdesc.clone());
+        let base_repr = getinstancerepr(&rtyper, Some(&base), Flavor::Gc).expect("base repr");
+        let child_repr = getinstancerepr(&rtyper, Some(&child), Flavor::Gc).expect("child repr");
+        for repr in [&base_repr, &child_repr] {
+            setup_instance_repr_final(repr.as_ref());
+            let rtti = rtti_of(repr.as_ref());
+            let destr = rtti.destructor_funcptr.lock().clone().expect("destructor");
+            let PtrTarget::Func(func) = &destr._TYPE.TO else {
+                panic!("destructor_funcptr is a function pointer");
+            };
+            assert_eq!(func.args, vec![base_repr.lowleveltype().clone()]);
+            assert_eq!(func.result, LowLevelType::Void);
+        }
+    }
+
+    /// `test_rclass.py test_del_forbidden`: a JitDriver reachable from
+    /// `__del__` is a TyperError naming the call path.
+    #[test]
+    fn setup_repr_final_rejects_a_del_that_reaches_a_jitdriver() {
+        let (ann, rtyper) = live_rtyper();
+        let classdef = class_with_del(&ann, "pkg.BadDel");
+        let classdesc = classdef.borrow().classdesc.clone();
+        let SomeValue::PBC(s_del) =
+            ClassDesc::s_read_attribute(&classdesc, "__del__").expect("__del__")
+        else {
+            panic!("__del__ is a PBC");
+        };
+        let del_graph = s_del
+            .descriptions
+            .values()
+            .next()
+            .and_then(|desc| desc.as_function())
+            .expect("function")
+            .borrow()
+            .getuniquegraph()
+            .expect("graph")
+            .graph
+            .clone();
+        let graph_named = |name: &str, is_portal: bool| {
+            let mut func = crate::flowspace::model::GraphFunc::new(
+                name,
+                Constant::new(ConstValue::Dict(Default::default())),
+            );
+            func._dont_reach_me_in_del_ = is_portal;
+            let mut graph = crate::flowspace::model::FunctionGraph::new(
+                name.to_string(),
+                crate::flowspace::model::Block::shared(vec![]),
+            );
+            graph.func = Some(func);
+            Rc::new(RefCell::new(graph))
+        };
+        let middle = graph_named("middle", false);
+        let portal = graph_named("portal", true);
+        for (caller, callee) in [(&del_graph, &middle), (&middle, &portal)] {
+            let block = caller.borrow().startblock.clone();
+            let tag = (crate::flowspace::model::BlockKey::of(&block), 0);
+            ann.translator.update_call_graph(caller, callee, tag);
+        }
+        let repr = getinstancerepr(&rtyper, Some(&classdef), Flavor::Gc).expect("repr");
+        Repr::setup(repr.as_ref()).expect("setup");
+        let text = Repr::setup_final(repr.as_ref())
+            .expect_err("a JitDriver is reachable")
+            .to_string();
+        assert!(text.contains("__del__"), "{text}");
+        assert!(
+            text.contains(
+                "middle
+	portal"
+            ),
+            "{text}"
+        );
+    }
+
     fn fresh_rtyper() -> Rc<RPythonTyper> {
         use crate::annotator::annrpython::RPythonAnnotator;
         let ann = RPythonAnnotator::new(None, None, None, false);
@@ -10310,7 +10632,7 @@ pub(crate) mod tests {
         use crate::annotator::bookkeeper::raw_owner_boxed_slice_annotation;
         use crate::annotator::model::SomeTuple;
 
-        let rtyper = fresh_rtyper();
+        let (_ann, rtyper) = live_rtyper();
         let classdef = ClassDef::new_standalone("pkg.RawCode", None);
         stamp_immutable_fields(&classdef, &["kinds[*]"]);
         let pair = raw_owner_boxed_slice_annotation("Box<[u8]>").expect("raw pair");
@@ -10463,7 +10785,7 @@ pub(crate) mod tests {
     fn immutable_fields_stamp_accessor_ranking_on_struct_hints() {
         use crate::translator::rtyper::lltypesystem::lltype::ImmutableField;
 
-        let rtyper = fresh_rtyper();
+        let (_ann, rtyper) = live_rtyper();
         let classdef = ClassDef::new_standalone("pkg.A", None);
         stamp_immutable_fields(&classdef, &["x", "y?", "lst[*]"]);
         attach_attr(&classdef, "x", s_int(), false);
@@ -10525,7 +10847,7 @@ pub(crate) mod tests {
     /// `rclass.py test_immutable_fields_subclass_2`: child accessor unions rbase sets.
     #[test]
     fn immutable_fields_subclass_unions_parent_set() {
-        let rtyper = fresh_rtyper();
+        let (_ann, rtyper) = live_rtyper();
         let parent = ClassDef::new_standalone("pkg.A", None);
         stamp_immutable_fields(&parent, &["x"]);
         let child = ClassDef::new_standalone("pkg.B", Some(&parent));
@@ -10550,7 +10872,7 @@ pub(crate) mod tests {
     /// `rclass.py test_immutable_fields_subclass_1`: child has no own set.
     #[test]
     fn immutable_fields_subclass_inherits_parent_accessor() {
-        let rtyper = fresh_rtyper();
+        let (_ann, rtyper) = live_rtyper();
         let parent = ClassDef::new_standalone("pkg.A", None);
         stamp_immutable_fields(&parent, &["x"]);
         let child = ClassDef::new_standalone("pkg.B", Some(&parent));
@@ -10573,7 +10895,7 @@ pub(crate) mod tests {
     /// `rclass.py test_immutable_forbidden_inheritance_1`.
     #[test]
     fn immutable_fields_forbidden_when_parent_field_is_mutable() {
-        let rtyper = fresh_rtyper();
+        let (_ann, rtyper) = live_rtyper();
         let parent = ClassDef::new_standalone("pkg.A", None);
         attach_attr(&parent, "v", s_int(), false);
         let child = ClassDef::new_standalone("pkg.B", Some(&parent));
@@ -10593,7 +10915,7 @@ pub(crate) mod tests {
     /// `rclass.py test_immutable_forbidden_inheritance_2`.
     #[test]
     fn immutable_true_forbidden_when_parent_field_is_mutable() {
-        let rtyper = fresh_rtyper();
+        let (_ann, rtyper) = live_rtyper();
         let parent = ClassDef::new_standalone("pkg.A", None);
         attach_attr(&parent, "v", s_int(), false);
         let child = ClassDef::new_standalone("pkg.B", Some(&parent));
