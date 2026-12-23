@@ -2158,17 +2158,18 @@ pub fn op_char_ge(args: &[ConstValue]) -> Option<ConstValue> {
 }
 
 /// RPython `op_unichar_eq`/`op_unichar_ne` (`opimpl.py`).
-fn unichar_pair(args: &[ConstValue]) -> Option<(char, char)> {
-    match args {
-        [ConstValue::UniStr(a), ConstValue::UniStr(b)] => {
-            let mut ai = a.chars();
-            let mut bi = b.chars();
-            let (a0, b0) = (ai.next()?, bi.next()?);
-            if ai.next().is_some() || bi.next().is_some() {
-                return None;
-            }
-            Some((a0, b0))
+fn unichar_pair(args: &[ConstValue]) -> Option<(u32, u32)> {
+    let ord = |value: &ConstValue| match value {
+        ConstValue::UniStr(s) => {
+            let mut chars = s.chars();
+            let c = chars.next()?;
+            chars.next().is_none().then_some(u32::from(c))
         }
+        ConstValue::UniChar(cp) => Some(*cp),
+        _ => None,
+    };
+    match args {
+        [a, b] => Some((ord(a)?, ord(b)?)),
         _ => None,
     }
 }
@@ -2782,6 +2783,13 @@ mod tests {
         let b_ = ConstValue::UniStr("나".to_string());
         assert_eq!(op_unichar_eq(&[a.clone(), a.clone()]), Some(b(true)));
         assert_eq!(op_unichar_ne(&[a.clone(), b_]), Some(b(true)));
+        // A surrogate is its bare code point.
+        let surrogate = ConstValue::UniChar(0xD800);
+        assert_eq!(
+            op_unichar_eq(&[surrogate.clone(), surrogate.clone()]),
+            Some(b(true))
+        );
+        assert_eq!(op_unichar_ne(&[surrogate, a.clone()]), Some(b(true)));
         // Multi-char unistrings refuse to fold.
         assert_eq!(op_unichar_eq(&[ConstValue::UniStr("ab".into()), a]), None);
     }

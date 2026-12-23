@@ -357,6 +357,12 @@ fn register_builtins() -> HashMap<String, BuiltinAnalyzer> {
     // `HLStrEntry` / `LLStrEntry` (`annlowlevel.py` `make_string_entries`).
     analyzer_for(&mut reg, "annlowlevel.hlstr", hlstr);
     analyzer_for(&mut reg, "annlowlevel.llstr", llstr);
+    analyzer_for(&mut reg, "annlowlevel.hlunicode", hlunicode);
+    analyzer_for(&mut reg, "annlowlevel.llunicode", llunicode);
+    analyzer_for(&mut reg, "objectmodel.we_are_translated", we_are_translated);
+    // `StringBuilderEntry` / `UnicodeBuilderEntry` (`rlib/rstring.py`).
+    analyzer_for(&mut reg, "rstring.StringBuilder", rstring_string_builder);
+    analyzer_for(&mut reg, "rstring.UnicodeBuilder", rstring_unicode_builder);
     // `pyre_object::lltype::malloc[_typed]` — GC allocation intrinsics.
     // Keyed by the qualname the HOST_ENV `pyre_object.lltype` module assigns
     // (`flowspace/model.rs`); recognising it as a builtin keeps its body out
@@ -3503,6 +3509,15 @@ fn gc_alloc_failed_pending_const(
     bk.immutablevalue(&ConstValue::Bool(false))
 }
 
+/// `objectmodel.py we_are_translated` `Entry.compute_result_annotation`.
+fn we_are_translated(
+    bk: &Rc<Bookkeeper>,
+    _args_s: &[Option<SomeValue>],
+    _kwds: &HashMap<String, Option<SomeValue>>,
+) -> Result<SomeValue, AnnotatorError> {
+    bk.immutablevalue(&ConstValue::Bool(true))
+}
+
 /// `rlib/nonconst.py EntryNonConstant.compute_result_annotation`:
 ///
 /// ```python
@@ -4105,6 +4120,78 @@ fn llstr(
         ));
     }
     Ok(lltype_to_annotation(STRPTR.clone()))
+}
+
+/// `HLStrEntry.compute_result_annotation` (`annlowlevel.py`) for
+/// `hlunicode(ll_s)` → `SomeUnicodeString(can_be_None=True)`.
+fn hlunicode(
+    _bk: &Rc<Bookkeeper>,
+    args_s: &[Option<SomeValue>],
+    kwds: &HashMap<String, Option<SomeValue>>,
+) -> Result<SomeValue, AnnotatorError> {
+    if !kwds.is_empty() || args_s.len() != 1 {
+        return Err(AnnotatorError::new(
+            "hlunicode() expects one positional argument",
+        ));
+    }
+    Ok(SomeValue::UnicodeString(SomeUnicodeString::new(
+        true, false,
+    )))
+}
+
+/// `LLStrEntry.compute_result_annotation` (`annlowlevel.py`) for
+/// `llunicode(u)` → `lltype_to_annotation(Ptr(UNICODE))`.
+fn llunicode(
+    _bk: &Rc<Bookkeeper>,
+    args_s: &[Option<SomeValue>],
+    kwds: &HashMap<String, Option<SomeValue>>,
+) -> Result<SomeValue, AnnotatorError> {
+    use crate::translator::rtyper::lltypesystem::rstr::UNICODEPTR;
+
+    if !kwds.is_empty() || args_s.len() != 1 {
+        return Err(AnnotatorError::new(
+            "llunicode() expects one positional argument",
+        ));
+    }
+    Ok(lltype_to_annotation(UNICODEPTR.clone()))
+}
+
+/// The argument check of `BaseEntry.compute_result_annotation`
+/// (`rlib/rstring.py`): `s_init_size` is absent or a `SomeInteger`.
+fn check_builder_init_size(
+    args_s: &[Option<SomeValue>],
+    kwds: &HashMap<String, Option<SomeValue>>,
+) -> Result<(), AnnotatorError> {
+    match args_s {
+        [] | [Some(SomeValue::Integer(_))] if kwds.is_empty() => Ok(()),
+        _ => Err(AnnotatorError::new(
+            "string builder: init_size must be an integer",
+        )),
+    }
+}
+
+/// `StringBuilderEntry` (`rlib/rstring.py`).
+fn rstring_string_builder(
+    _bk: &Rc<Bookkeeper>,
+    args_s: &[Option<SomeValue>],
+    kwds: &HashMap<String, Option<SomeValue>>,
+) -> Result<SomeValue, AnnotatorError> {
+    check_builder_init_size(args_s, kwds)?;
+    Ok(SomeValue::StringBuilder(
+        super::model::SomeStringBuilder::new(),
+    ))
+}
+
+/// `UnicodeBuilderEntry` (`rlib/rstring.py`).
+fn rstring_unicode_builder(
+    _bk: &Rc<Bookkeeper>,
+    args_s: &[Option<SomeValue>],
+    kwds: &HashMap<String, Option<SomeValue>>,
+) -> Result<SomeValue, AnnotatorError> {
+    check_builder_init_size(args_s, kwds)?;
+    Ok(SomeValue::UnicodeBuilder(
+        super::model::SomeUnicodeBuilder::new(),
+    ))
 }
 
 /// Analyzer for `pyre_object::lltype::malloc[_typed]::<T>(value: T) -> *mut T`

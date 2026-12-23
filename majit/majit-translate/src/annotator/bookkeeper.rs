@@ -5600,6 +5600,21 @@ impl Bookkeeper {
             defaults,
             Some(specializer),
         )));
+        // `FunctionDesc.normalize_args`: `Sig(*self.pyobj._annenforceargs_)`.
+        if let Some(types) = &gf._annenforceargs_ {
+            let argtypes = types
+                .iter()
+                .map(|t| match t {
+                    ConstValue::None => Ok(super::signature::SigArgType::PassThrough),
+                    t => super::binaryop::host_to_annotation_spec(t)
+                        .map(super::signature::SigArgType::Spec)
+                        .ok_or_else(|| {
+                            AnnotatorError::new(format!("enforceargs: not a type: {t:?}"))
+                        }),
+                })
+                .collect::<Result<_, _>>()?;
+            fd.borrow_mut().annenforceargs = Some(Rc::new(super::signature::Sig::new(argtypes)));
+        }
         // upstream: `if specializer is memo: return MemoDesc(...) else:
         // return FunctionDesc(...)`.
         if fd.borrow().is_memo() {

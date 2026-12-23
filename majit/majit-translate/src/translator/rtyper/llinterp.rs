@@ -481,10 +481,12 @@ fn llvalue_to_lowlevel_of_type(
 ) -> Result<LowLevelValue, TaskError> {
     match (RESULT, value) {
         (LowLevelType::UniChar, LLValue::Int(n)) => {
-            let c = char::from_u32(*n as u32).ok_or_else(|| TaskError {
-                message: format!("{opname}: {n} is not a valid UniChar"),
-            })?;
-            Ok(LowLevelValue::UniChar(c))
+            if !(0..=0x10_FFFF).contains(n) {
+                return Err(TaskError {
+                    message: format!("{opname}: {n} is not a valid UniChar"),
+                });
+            }
+            Ok(LowLevelValue::UniChar(*n as u32))
         }
         (LowLevelType::Char, LLValue::Int(n)) => {
             let c = char::from_u32(*n as u32).ok_or_else(|| TaskError {
@@ -527,7 +529,11 @@ fn llvalue_to_lowlevel_matching_carrier(
         (LowLevelType::UniChar, LLValue::Str(s) | LLValue::Const(ConstValue::UniStr(s)))
             if s.chars().count() == 1 =>
         {
-            Ok(LowLevelValue::UniChar(s.chars().next().expect("one char")))
+            let c = s.chars().next().expect("one char");
+            Ok(LowLevelValue::UniChar(u32::from(c)))
+        }
+        (LowLevelType::UniChar, LLValue::Const(ConstValue::UniChar(cp))) => {
+            Ok(LowLevelValue::UniChar(*cp))
         }
         (LowLevelType::Char, LLValue::Str(s)) if s.chars().count() == 1 => {
             Ok(LowLevelValue::Char(s.chars().next().expect("one char")))
@@ -576,7 +582,7 @@ fn lowlevel_value_to_constvalue(
         LowLevelValue::SingleFloat(bits) => Ok(ConstValue::SingleFloat(*bits)),
         LowLevelValue::LongFloat(bits) => Ok(ConstValue::LongFloat(*bits)),
         LowLevelValue::Char(c) => Ok(ConstValue::ByteStr(vec![*c as u8])),
-        LowLevelValue::UniChar(c) => Ok(ConstValue::uni_str(c.to_string())),
+        LowLevelValue::UniChar(c) => Ok(LowLevelValue::unichar_constvalue(*c)),
         LowLevelValue::Ptr(p) => Ok(ConstValue::LLPtr(p.clone())),
         LowLevelValue::Address(a) => Ok(ConstValue::LLAddress(a.clone())),
         other => Err(TaskError {
@@ -608,7 +614,8 @@ fn any_to_llvalue(value: &Rc<dyn Any>) -> Result<LLValue, TaskError> {
             // (`llvalue_to_lowlevel_of_type`) narrows back to the same bits.
             LowLevelValue::SingleFloat(bits) => Ok(singlefloat_to_llvalue(*bits)),
             LowLevelValue::LongFloat(bits) => Ok(longfloat_to_llvalue(*bits)),
-            LowLevelValue::Char(c) | LowLevelValue::UniChar(c) => Ok(LLValue::Str(c.to_string())),
+            LowLevelValue::Char(c) => Ok(LLValue::Str(c.to_string())),
+            LowLevelValue::UniChar(c) => unichr_from_i128(i128::from(*c)),
             LowLevelValue::Address(a) => Ok(LLValue::Address(a.clone())),
             LowLevelValue::Ptr(p) => Ok(LLValue::Ptr(p.clone())),
             LowLevelValue::InteriorPtr(ip) => {
@@ -759,10 +766,7 @@ fn llvalue_to_constvalue(v: &LLValue, ty: Option<&LowLevelType>) -> ConstValue {
             ConstValue::UniStr(s.clone())
         }
         (Some(&LowLevelType::UniChar), LLValue::Const(ConstValue::UniChar(cp))) => {
-            match char::from_u32(*cp) {
-                Some(ch) => ConstValue::uni_str(ch.to_string()),
-                None => ConstValue::UniChar(*cp),
-            }
+            LowLevelValue::unichar_constvalue(*cp)
         }
         (Some(&LowLevelType::Number(_)), LLValue::Number(c, n)) => ConstValue::rint(*c, *n),
         _ => match v {
@@ -1541,7 +1545,11 @@ impl LLFrame {
                 }),
             },
             // `typeOf(u"x")` is UniChar: a one-char unicode Constant.
-            Some(LowLevelType::UniChar) if matches!(&val, LLValue::Const(ConstValue::UniStr(s)) if s.chars().count() == 1) => {
+            // A surrogate is the bare code point.
+            Some(LowLevelType::UniChar)
+                if matches!(&val, LLValue::Const(ConstValue::UniChar(_)))
+                    || matches!(&val, LLValue::Const(ConstValue::UniStr(s)) if s.chars().count() == 1) =>
+            {
                 Ok(val)
             }
             Some(LowLevelType::Char) | Some(LowLevelType::UniChar) => match val {
@@ -2124,7 +2132,7 @@ impl LLFrame {
             // Heap ops: `_struct`/`_array` are Arc-shared with interior
             // mutability, so writes through the cloned `_ptr` carrier persist
             // on the original allocation (pointer semantics).
-            "malloc_varsize" => {
+            "malloc" | "malloc_varsize" => {
                 let LLValue::Const(ConstValue::LowLevelType(t)) = &vals[0] else {
                     return Err(TaskError {
                         message: format!("{opname}: arg0 must be a LowLevelType constant"),
@@ -2144,11 +2152,15 @@ impl LLFrame {
                     }
                     _ => MallocFlavor::Gc,
                 };
-                let n_signed = vals[2].as_i64(opname)?;
-                let n = usize::try_from(n_signed).map_err(|_| TaskError {
-                    message: format!("{opname}: negative varsize length {n_signed}"),
-                })?;
-                let ptr = malloc((**t).clone(), Some(n), flavor, false).map_err(|e| TaskError {
+                let n = if opname == "malloc" {
+                    None
+                } else {
+                    let n_signed = vals[2].as_i64(opname)?;
+                    Some(usize::try_from(n_signed).map_err(|_| TaskError {
+                        message: format!("{opname}: negative varsize length {n_signed}"),
+                    })?)
+                };
+                let ptr = malloc((**t).clone(), n, flavor, false).map_err(|e| TaskError {
                     message: format!("{opname}: {e}"),
                 })?;
                 Ok(LLValue::Ptr(Box::new(ptr)))
@@ -2355,10 +2367,17 @@ impl LLFrame {
                 vals[0].as_f64(opname)? < vals[1].as_f64(opname)?,
             )),
             "float_is_true" => Ok(LLValue::Bool(vals[0].as_f64(opname)? != 0.0)),
-            "char_eq" | "unichar_eq" => {
+            // `get_primitive_op_src` `op_unichar_eq` requires two length-1
+            // unicode values.
+            "unichar_eq" => match (unichar_ord(&vals[0]), unichar_ord(&vals[1])) {
+                (Some(a), Some(b)) => Ok(LLValue::Bool(a == b)),
+                _ => Err(TaskError {
+                    message: format!("TypeError: {opname} expects two characters"),
+                }),
+            },
+            "char_eq" => {
                 // `get_primitive_op_src` `op_char_eq` raises `TypeError` unless
-                // both args are length-1 `str`; `op_unichar_eq` requires two
-                // length-1 unicode values.
+                // both args are length-1 `str`.
                 match (&vals[0], &vals[1]) {
                     (LLValue::Str(a), LLValue::Str(b))
                         if a.chars().count() == 1 && b.chars().count() == 1 =>
@@ -2370,7 +2389,13 @@ impl LLFrame {
                     }),
                 }
             }
-            "cast_char_to_int" | "cast_unichar_to_int" => {
+            "cast_unichar_to_int" => match unichar_ord(&vals[0]) {
+                Some(cp) => Ok(LLValue::Int(i64::from(cp))),
+                None => Err(TaskError {
+                    message: format!("{opname}: expected UniChar, got {:?}", vals[0]),
+                }),
+            },
+            "cast_char_to_int" => {
                 let LLValue::Str(s) = &vals[0] else {
                     return Err(TaskError {
                         message: format!("{opname}: expected Char, got {:?}", vals[0]),
@@ -3108,6 +3133,21 @@ fn chr_from_i128(v: i128) -> Result<LLValue, TaskError> {
     Ok(LLValue::Str((v as u8 as char).to_string()))
 }
 
+/// `ord` of a one-character unicode value.
+fn unichar_ord(value: &LLValue) -> Option<u32> {
+    match value {
+        LLValue::Str(s) | LLValue::Const(ConstValue::UniStr(s)) => {
+            let mut chars = s.chars();
+            let c = chars.next()?;
+            chars.next().is_none().then_some(u32::from(c))
+        }
+        LLValue::Const(ConstValue::UniChar(cp)) => Some(*cp),
+        _ => None,
+    }
+}
+
+/// `unichr`. A surrogate has no one-character `String`, so it stays a
+/// `ConstValue::UniChar`.
 fn unichr_from_i128(v: i128) -> Result<LLValue, TaskError> {
     if !(0..=0x10_FFFF).contains(&v) {
         return Err(TaskError {
@@ -3117,11 +3157,7 @@ fn unichr_from_i128(v: i128) -> Result<LLValue, TaskError> {
     let cp = v as u32;
     match char::from_u32(cp) {
         Some(ch) => Ok(LLValue::Str(ch.to_string())),
-        None => Err(TaskError {
-            message: format!(
-                "cast_primitive: UniChar carrier cannot hold surrogate code point 0x{cp:X}"
-            ),
-        }),
+        None => Ok(LLValue::Const(ConstValue::UniChar(cp))),
     }
 }
 
@@ -3240,6 +3276,9 @@ fn cast_primitive(
                     message: format!("{opname}: empty char"),
                 })?;
                 u32::from(ch) as i128
+            }
+            LLValue::Const(ConstValue::UniChar(cp)) if *ORIG == LowLevelType::UniChar => {
+                i128::from(*cp)
             }
             LLValue::Const(ConstValue::ByteStr(b)) if *ORIG == LowLevelType::Char => {
                 let byte = b.first().copied().ok_or_else(|| TaskError {
@@ -6672,18 +6711,17 @@ mod tests {
             LLValue::UInt128(u128::MAX)
         );
 
-        let err = run(
+        // A surrogate is a valid UniChar, and `ord` reads it back.
+        let surrogate = run(
             LowLevelType::Signed,
             LowLevelType::UniChar,
             LLValue::Int(0xD800),
         )
-        .expect_err("UniChar surrogate");
-        assert!(
-            err.message.contains(
-                "cast_primitive: UniChar carrier cannot hold surrogate code point 0xD800"
-            ),
-            "{}",
-            err.message
+        .unwrap();
+        assert_eq!(surrogate, LLValue::Const(ConstValue::UniChar(0xD800)));
+        assert_eq!(
+            run(LowLevelType::UniChar, LowLevelType::Signed, surrogate).unwrap(),
+            LLValue::Int(0xD800)
         );
     }
 

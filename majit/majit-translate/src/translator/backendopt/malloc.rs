@@ -1125,7 +1125,7 @@ fn const_value_from_defl(ll: &LowLevelType) -> ConstValue {
         LowLevelValue::SingleFloat(bits) => ConstValue::SingleFloat(bits),
         LowLevelValue::LongFloat(bits) => ConstValue::LongFloat(bits),
         LowLevelValue::Char(c) => ConstValue::ByteStr(vec![c as u8]),
-        LowLevelValue::UniChar(c) => ConstValue::uni_str(c.to_string()),
+        LowLevelValue::UniChar(c) => LowLevelValue::unichar_constvalue(c),
         LowLevelValue::Address(a) => ConstValue::LLAddress(a),
         LowLevelValue::Number(n, v) => ConstValue::rint(n._type, v),
         LowLevelValue::Ptr(p) => ConstValue::LLPtr(p),

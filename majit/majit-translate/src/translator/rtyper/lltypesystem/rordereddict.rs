@@ -18122,7 +18122,7 @@ mod tests {
             panic!("UNICODE has no chars array");
         };
         for (i, ch) in text.chars().enumerate() {
-            chars.setitem(i, LowLevelValue::UniChar(ch));
+            chars.setitem(i, LowLevelValue::UniChar(u32::from(ch)));
         }
         ptr
     }

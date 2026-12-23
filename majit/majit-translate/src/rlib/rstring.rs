@@ -6633,6 +6633,86 @@ fn search_transduce_op(out: &mut ModelGraph, block: BlockId, op: &SpaceOperation
     }
 }
 
+/// `op(lhs, n)` with a Signed result.
+pub(crate) fn emit_int(block: &BlockRef, opname: &str, lhs: Hlvalue, n: i64) -> Variable {
+    emit_bin(
+        block,
+        opname,
+        lhs,
+        signed_const(n),
+        "n",
+        LowLevelType::Signed,
+    )
+}
+
+/// `op(lhs, n)` with a Bool result.
+pub(crate) fn emit_cmp(block: &BlockRef, opname: &str, lhs: &Variable, n: i64) -> Variable {
+    emit_bin(
+        block,
+        opname,
+        hl(lhs),
+        signed_const(n),
+        "c",
+        LowLevelType::Bool,
+    )
+}
+
+pub(crate) fn hls(vars: &[Variable]) -> Vec<Hlvalue> {
+    vars.iter().map(hl).collect()
+}
+
+/// `vars` followed by the extra link arguments.
+pub(crate) fn with_args(vars: &[Variable], extra: &[&Variable]) -> Vec<Hlvalue> {
+    vars.iter().chain(extra.iter().copied()).map(hl).collect()
+}
+
+/// [`finish_graph`] for a graph whose blocks were written with shared names:
+/// gives every block its own copy of the variables it defines, as
+/// `checkgraph` requires.
+pub(crate) fn finish_named_graph(
+    graph: FunctionGraph,
+    name: &str,
+    argnames: &[&str],
+    elidable: bool,
+) -> PyGraph {
+    for block in graph.iterblocks() {
+        #[expect(
+            clippy::mutable_key_type,
+            reason = "Variable hashes by identity, as `Block.renamevariables` keys it"
+        )]
+        let mapping: HashMap<Variable, Hlvalue> = {
+            let block = block.borrow();
+            let results = block.operations.iter().map(|op| &op.result);
+            block
+                .inputargs
+                .iter()
+                .chain(results)
+                .filter_map(|value| match value {
+                    Hlvalue::Variable(var) => Some((var.clone(), hl(&var.copy()))),
+                    Hlvalue::Constant(_) => None,
+                })
+                .collect()
+        };
+        block.borrow_mut().renamevariables(&mapping);
+    }
+    let argnames = argnames.iter().map(|arg| (*arg).to_string()).collect();
+    finish_graph(graph, name, argnames, elidable)
+}
+
+pub(crate) fn new_graph(
+    name: &str,
+    args: Vec<Variable>,
+    result: LowLevelType,
+) -> (FunctionGraph, BlockRef) {
+    let startblock = blk(args);
+    let graph = FunctionGraph::with_return_var(
+        name.to_string(),
+        startblock.clone(),
+        hl(&v("result", result)),
+    );
+    (graph, startblock)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

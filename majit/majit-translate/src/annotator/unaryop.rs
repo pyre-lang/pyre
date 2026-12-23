@@ -2912,29 +2912,53 @@ fn str_method_splitlines(ann: &RPythonAnnotator, s_self: &SomeValue) -> SomeValu
 /// `SomeString.method_decode` (`unaryop.py`), checked against the
 /// encodings both accept. `receiver` is the word each puts in its
 /// message.
-fn check_constant_encoding(s_enc: &SomeValue, receiver: &str) -> Result<(), AnnotatorError> {
+fn check_constant_encoding<'a>(
+    s_enc: &'a SomeValue,
+    receiver: &str,
+) -> Result<&'a str, AnnotatorError> {
     let Some(enc) = s_enc.const_() else {
         return Err(AnnotatorError::new("Non-constant encoding not supported"));
     };
-    if !matches!(enc.as_text(), Some("ascii" | "latin-1" | "utf-8" | "utf8")) {
-        let enc = enc
-            .as_text()
-            .map_or_else(|| format!("{enc:?}"), str::to_string);
-        return Err(AnnotatorError::new(format!(
-            "Encoding {enc} not supported for {receiver}"
-        )));
+    match enc.as_text() {
+        Some(enc @ ("ascii" | "latin-1" | "utf-8" | "utf8")) => Ok(enc),
+        text => {
+            let enc = text.map_or_else(|| format!("{enc:?}"), str::to_string);
+            Err(AnnotatorError::new(format!(
+                "Encoding {enc} not supported for {receiver}"
+            )))
+        }
     }
+}
+
+/// The `'utf-8'` arm of `SomeUnicodeString.method_encode` and
+/// `SomeString.method_decode` (`unaryop.py`): `bookkeeper.emulate_pbc_call`
+/// on the codec function that the rtyper's helper calls, so that it is
+/// annotated like any other function of the program.
+fn emulate_codec_call(
+    ann: &RPythonAnnotator,
+    codec: &str,
+    args_s: &[SomeValue],
+) -> Result<(), AnnotatorError> {
+    let bookkeeper = &ann.bookkeeper;
+    let s_codec = bookkeeper.immutablevalue(&ConstValue::HostObject(
+        crate::rlib::runicode::function(codec),
+    ))?;
+    let position = bookkeeper
+        .current_position_key()
+        .ok_or_else(|| AnnotatorError::new(format!("{codec}: no position")))?;
+    bookkeeper.emulate_pbc_call(
+        super::bookkeeper::EmulatedPbcCallKey::Position(position),
+        &s_codec,
+        args_s,
+        &[],
+        None,
+    )?;
     Ok(())
 }
 
 /// `SomeUnicodeString.method_encode(self, s_enc)` (`unaryop.py`).
-///
-/// For `'utf-8'` upstream also runs `emulate_pbc_call` on
-/// `runicode.unicode_encode_utf_8_elidable`, so that the function is
-/// annotated by the time `AbstractUnicodeRepr.ll_encode_utf8` calls it.
-/// `rlib/runicode.rs` synthesises that function as an already typed graph,
-/// which leaves no flow graph to annotate here.
 fn unicode_method_encode(
+    ann: &RPythonAnnotator,
     s_self: &SomeValue,
     s_enc: &SomeValue,
 ) -> Result<SomeValue, AnnotatorError> {
@@ -2943,20 +2967,57 @@ fn unicode_method_encode(
         SomeValue::UnicodeCodePoint(s) => s.inner.no_nul,
         other => panic!("method_encode: unexpected {other:?}"),
     };
-    check_constant_encoding(s_enc, "unicode")?;
+    if check_constant_encoding(s_enc, "unicode")? == "utf-8" {
+        let bookkeeper = &ann.bookkeeper;
+        let s_errorhandler = bookkeeper.immutablevalue(&ConstValue::HostObject(
+            crate::rlib::runicode::function("default_unicode_error_encode"),
+        ))?;
+        // NB. keep the arguments in sync with `ll_encode_utf8` (rtyper/rstr.py).
+        emulate_codec_call(
+            ann,
+            "unicode_encode_utf_8_elidable",
+            &[
+                s_self.clone(),
+                SomeValue::Integer(SomeInteger::new(true, false)),
+                bookkeeper.immutablevalue(&ConstValue::byte_str("strict"))?,
+                s_errorhandler,
+                bookkeeper.immutablevalue(&ConstValue::Bool(true))?,
+            ],
+        )?;
+    }
     Ok(SomeValue::String(SomeString::new(false, no_nul)))
 }
 
-/// `SomeString.method_decode(self, s_enc)` (`unaryop.py`). The `'utf-8'`
-/// `emulate_pbc_call` on `runicode.str_decode_utf_8_elidable` has no
-/// counterpart, for the reason given on [`unicode_method_encode`].
-fn str_method_decode(s_self: &SomeValue, s_enc: &SomeValue) -> Result<SomeValue, AnnotatorError> {
+/// `SomeString.method_decode(self, s_enc)` (`unaryop.py`).
+fn str_method_decode(
+    ann: &RPythonAnnotator,
+    s_self: &SomeValue,
+    s_enc: &SomeValue,
+) -> Result<SomeValue, AnnotatorError> {
     let no_nul = match s_self {
         SomeValue::String(s) => s.inner.no_nul,
         SomeValue::Char(s) => s.inner.no_nul,
         other => panic!("method_decode: unexpected {other:?}"),
     };
-    check_constant_encoding(s_enc, "strings")?;
+    if check_constant_encoding(s_enc, "strings")? == "utf-8" {
+        let bookkeeper = &ann.bookkeeper;
+        let s_errorhandler = bookkeeper.immutablevalue(&ConstValue::HostObject(
+            crate::rlib::runicode::function("default_unicode_error_decode"),
+        ))?;
+        // NB. keep the arguments in sync with `ll_decode_utf8` (rtyper/rstr.py).
+        emulate_codec_call(
+            ann,
+            "str_decode_utf_8_elidable",
+            &[
+                s_self.clone(),
+                SomeValue::Integer(SomeInteger::new(true, false)),
+                bookkeeper.immutablevalue(&ConstValue::byte_str("strict"))?,
+                bookkeeper.immutablevalue(&ConstValue::Bool(true))?,
+                s_errorhandler,
+                bookkeeper.immutablevalue(&ConstValue::Bool(true))?,
+            ],
+        )?;
+    }
     Ok(SomeValue::UnicodeString(SomeUnicodeString::new(
         false, no_nul,
     )))
@@ -3147,9 +3208,12 @@ pub(crate) fn find_method(s_self: &SomeValue, name: &str) -> Option<SomeBuiltinM
             "clone_from" => "rustvec_method_clone_from",
             _ => return None,
         },
-        // rstring.py — the `UnicodeBuilder` surface the rtyper
-        // lowers so far (`UnicodeBuilderRepr::rtype_method`): getlength.
+        // rstring.py — the `UnicodeBuilder` call surface, the methods
+        // `UnicodeBuilderRepr::rtype_method` lowers.
         SomeValue::UnicodeBuilder(_) => match name {
+            "append" => "unicodebuilder_method_append",
+            "append_slice" => "unicodebuilder_method_append_slice",
+            "build" => "unicodebuilder_method_build",
             "getlength" => "unicodebuilder_method_getlength",
             _ => return None,
         },
@@ -3896,7 +3960,7 @@ pub(crate) fn call_builtin_method(
             let [s_enc] = scope.as_slice() else {
                 unreachable!();
             };
-            str_method_decode(&method.s_self, s_enc)?
+            str_method_decode(ann, &method.s_self, s_enc)?
         }
         "unicode_method_encode" => {
             let scope =
@@ -3904,7 +3968,7 @@ pub(crate) fn call_builtin_method(
             let [s_enc] = scope.as_slice() else {
                 unreachable!();
             };
-            unicode_method_encode(&method.s_self, s_enc)?
+            unicode_method_encode(ann, &method.s_self, s_enc)?
         }
         "method_format" => {
             if !kwds.is_empty() {
@@ -4089,6 +4153,46 @@ pub(crate) fn call_builtin_method(
                 unreachable!();
             };
             stringbuilder_method_getlength(ann, s_self)
+        }
+        "unicodebuilder_method_append" => {
+            let SomeValue::UnicodeBuilder(s_self) = &*method.s_self else {
+                return Err(builtin_method_receiver_error(method));
+            };
+            let scope =
+                bind_builtin_method_args(args_s, kwds, &["s_str"], None, &method.analyser_name)?;
+            let [s_str] = scope.as_slice() else {
+                unreachable!();
+            };
+            // Void analyser: `None`, as for `stringbuilder_method_append`.
+            let _ = s_self.method_append(s_str);
+            return Ok(None);
+        }
+        "unicodebuilder_method_append_slice" => {
+            let SomeValue::UnicodeBuilder(s_self) = &*method.s_self else {
+                return Err(builtin_method_receiver_error(method));
+            };
+            let scope = bind_builtin_method_args(
+                args_s,
+                kwds,
+                &["s_str", "s_start", "s_end"],
+                None,
+                &method.analyser_name,
+            )?;
+            let [s_str, s_start, s_end] = scope.as_slice() else {
+                unreachable!();
+            };
+            let _ = s_self.method_append_slice(s_str, s_start, s_end);
+            return Ok(None);
+        }
+        "unicodebuilder_method_build" => {
+            let SomeValue::UnicodeBuilder(s_self) = &*method.s_self else {
+                return Err(builtin_method_receiver_error(method));
+            };
+            let scope = bind_builtin_method_args(args_s, kwds, &[], None, &method.analyser_name)?;
+            let [] = scope.as_slice() else {
+                unreachable!();
+            };
+            s_self.method_build()
         }
         "unicodebuilder_method_getlength" => {
             let SomeValue::UnicodeBuilder(s_self) = &*method.s_self else {
@@ -6946,8 +7050,13 @@ mod tests {
             call_builtin_method(&ann, &method, &args)
         };
         let string = SomeValue::String(SomeString::new(true, true));
-        let unicode = SomeValue::UnicodeString(SomeUnicodeString::new(true, false));
+        // `enforceargs(s=unicode)` on the encoder rejects a nullable receiver.
+        let unicode = SomeValue::UnicodeString(SomeUnicodeString::new(false, false));
 
+        // `emulate_pbc_call` keys the codec call by the current position.
+        let _position = ann
+            .bookkeeper
+            .at_position(Some(super::super::bookkeeper::PositionKey::new(1, 2, 3)));
         for enc in ["ascii", "latin-1", "utf-8", "utf8"] {
             for (s_self, no_nul) in [
                 (string.clone(), true),

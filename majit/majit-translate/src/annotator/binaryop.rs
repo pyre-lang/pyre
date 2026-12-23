@@ -281,7 +281,7 @@ pub fn is__default(annotator: &RPythonAnnotator, hlop: &HLOperation) -> SomeValu
 /// dispatch: builtin primitive types dispatch by qualname, everything
 /// else (user classes, exception types) routes through
 /// `AnnotationSpec::UserClass`.
-fn host_to_annotation_spec(cv: &ConstValue) -> Option<super::signature::AnnotationSpec> {
+pub(super) fn host_to_annotation_spec(cv: &ConstValue) -> Option<super::signature::AnnotationSpec> {
     use super::signature::AnnotationSpec;
     let obj = match cv {
         ConstValue::HostObject(obj) => obj,

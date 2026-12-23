@@ -729,7 +729,8 @@ pub enum LowLevelValue {
     SingleFloat(u32),
     LongFloat(u64),
     Char(char),
-    UniChar(char),
+    /// The code point. A surrogate is a valid `UniChar`, so it is no `char`.
+    UniChar(u32),
     /// Heap cell of a [`LowLevelType::Number`]: the `build_int` class
     /// constructor applied to 0 (`Primitive._defl` is `_type()`).
     Number(Box<Number>, i128),
@@ -4313,7 +4314,7 @@ impl LowLevelType {
             LowLevelType::SingleFloat => LowLevelValue::SingleFloat(0.0f32.to_bits()),
             LowLevelType::LongFloat => LowLevelValue::LongFloat(0.0f64.to_bits()),
             LowLevelType::Char => LowLevelValue::Char('\0'),
-            LowLevelType::UniChar => LowLevelValue::UniChar('\0'),
+            LowLevelType::UniChar => LowLevelValue::UniChar(0),
             // upstream `Address = Primitive("Address", NULL)` with
             // `NULL = fakeaddress(None)` — `_defl` returns the NULL
             // sentinel.
@@ -4375,6 +4376,17 @@ pub fn free(p: &_ptr, flavor: &str, _track_allocation: bool) -> Result<(), Strin
         ._obj()
         .map_err(|_| "free(): delayed pointer has no concrete container".to_string())?;
     obj._free()
+}
+
+impl LowLevelValue {
+    /// The unicode `Constant` value of a `UniChar`: one-character text, or
+    /// the bare code point for a surrogate, which no `String` holds.
+    pub(crate) fn unichar_constvalue(cp: u32) -> ConstValue {
+        match char::from_u32(cp) {
+            Some(ch) => ConstValue::uni_str(ch.to_string()),
+            None => ConstValue::UniChar(cp),
+        }
+    }
 }
 
 pub fn typeOf_value(value: &LowLevelValue) -> ConcretetypePlaceholder {

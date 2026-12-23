@@ -5,10 +5,15 @@
 //! `types.CodeType`, frame locals, and `exec`. The Rust host model does
 //! not execute Python source, so this module ports the same observable
 //! helper surface onto `GraphFunc` / `HostObject` where the surrounding
-//! translator can carry equivalent metadata.
+//! translator can carry equivalent metadata. [`SourceModule`] compiles
+//! RPython source and binds its `def`s one by one.
 
-use crate::flowspace::bytecode::{CoFlags, HostCode};
-use crate::flowspace::model::{Constant, GraphFunc, HostObject};
+use std::sync::Arc;
+
+use indexmap::IndexMap;
+
+use crate::flowspace::bytecode::{CoFlags, ConstantData, HostCode};
+use crate::flowspace::model::{ConstValue, Constant, GraphFunc, HostObject};
 
 /// RPython `sourcetools.render_docstr(func, indent_str='',
 /// closing_str='')` (`sourcetools.py`), specialised to an
@@ -194,6 +199,64 @@ fn module_from_globals(globals: &Constant) -> Option<String> {
 /// function as `HostObject`.
 pub fn host_func_with_new_name(func: &HostObject, newname: &str) -> Option<HostObject> {
     func.renamed_user_function(newname)
+}
+
+/// A module of RPython source whose `def` statements are executed on
+/// request. Decorators and every other module-level statement are the
+/// caller's: it binds their results with [`SourceModule::bind`].
+pub struct SourceModule {
+    defs: Vec<HostCode>,
+    globals: IndexMap<ConstValue, ConstValue>,
+}
+
+impl SourceModule {
+    /// Compile `source`. The text is a compile-time constant of this crate,
+    /// so a syntax error is a bug here.
+    pub fn new(name: &str, filename: &str, source: &str) -> Self {
+        let module = rustpython_compiler::compile(
+            source,
+            rustpython_compiler::Mode::Exec,
+            filename,
+            Default::default(),
+        )
+        .unwrap_or_else(|e| panic!("{filename}: {e}"));
+        let defs = module
+            .constants
+            .iter()
+            .filter_map(|c| match c {
+                ConstantData::Code { code } => Some(HostCode::from_code(code)),
+                _ => None,
+            })
+            .collect();
+        let mut module = SourceModule {
+            defs,
+            globals: IndexMap::new(),
+        };
+        module.bind("__name__", ConstValue::byte_str(name));
+        module
+    }
+
+    /// `name = value` at module level.
+    pub fn bind(&mut self, name: &str, value: ConstValue) {
+        self.globals.insert(ConstValue::byte_str(name), value);
+    }
+
+    /// Execute `def name(...)`. The function sees the globals bound so far;
+    /// `decorate` sets its attributes.
+    pub fn def(&mut self, name: &str, decorate: impl FnOnce(&mut GraphFunc)) -> HostObject {
+        let code = self
+            .defs
+            .iter()
+            .find(|code| code.co_name == name)
+            .unwrap_or_else(|| panic!("no `def {name}` in the module"))
+            .clone();
+        let globals = Constant::new(ConstValue::Dict(Arc::new(self.globals.clone())));
+        let mut func = GraphFunc::from_host_code(code, globals, Vec::new());
+        decorate(&mut func);
+        let func = HostObject::new_user_function(func);
+        self.bind(name, ConstValue::HostObject(func.clone()));
+        func
+    }
 }
 
 #[cfg(test)]

@@ -313,6 +313,11 @@ fn install_default_typers(map: &mut HashMap<HostObject, BuiltinTyperFn>) {
             "free_non_gc_object",
             rtype_free_non_gc_object,
         ),
+        (
+            "rpython.rlib.objectmodel",
+            "we_are_translated",
+            rtype_we_are_translated,
+        ),
         // rbuiltin.py
         ("rpython.rlib.objectmodel", "instantiate", rtype_instantiate),
         // rbuiltin.py `typer_for(objectmodel.hlinvoke)`
@@ -410,6 +415,15 @@ fn install_default_typers(map: &mut HashMap<HostObject, BuiltinTyperFn>) {
         // (`annlowlevel.py` `make_string_entries`).
         ("rpython.rtyper.annlowlevel", "hlstr", rtype_hlstr),
         ("rpython.rtyper.annlowlevel", "llstr", rtype_llstr),
+        ("rpython.rtyper.annlowlevel", "hlunicode", rtype_hlstr),
+        ("rpython.rtyper.annlowlevel", "llunicode", rtype_llunicode),
+        // `BaseEntry.specialize_call` (`rlib/rstring.py`).
+        ("rpython.rlib.rstring", "StringBuilder", rtype_builder_entry),
+        (
+            "rpython.rlib.rstring",
+            "UnicodeBuilder",
+            rtype_builder_entry,
+        ),
         // rbuiltin.py:471-477
         (
             "rpython.rtyper.lltypesystem.lltype",
@@ -1663,6 +1677,15 @@ pub(super) fn rtype_we_are_jitted(
         result_lltype,
     );
     Ok(Some(Hlvalue::Constant(c)))
+}
+
+/// `objectmodel.py we_are_translated` `Entry.specialize_call`.
+fn rtype_we_are_translated(hop: &HighLevelOp, _kwds_i: &HashMap<String, usize>) -> RTypeResult {
+    hop.exception_cannot_occur()?;
+    Ok(Some(Hlvalue::Constant(HighLevelOp::inputconst(
+        &LowLevelType::Bool,
+        &ConstValue::Bool(true),
+    )?)))
 }
 
 /// `objectmodel.py we_are_translated` `Entry.specialize_call`:
@@ -3846,7 +3869,8 @@ pub fn rtype_cast_instance_to_base_ptr(
 
 /// `HLStrEntry.specialize_call` (`annlowlevel.py`): `exception_cannot_occur`
 /// then `same_as` of `hop.inputargs(*hop.args_r)` onto
-/// `hop.r_result.lowleveltype`. Both reprs are `Ptr(STR)`.
+/// `hop.r_result.lowleveltype`. Both reprs are `Ptr(STR)`, or `Ptr(UNICODE)`
+/// for `hlunicode`.
 pub fn rtype_hlstr(hop: &HighLevelOp, _kwds_i: &HashMap<String, usize>) -> RTypeResult {
     use crate::translator::rtyper::rtyper::GenopResult;
 
@@ -3880,27 +3904,37 @@ pub fn rtype_hlstr(hop: &HighLevelOp, _kwds_i: &HashMap<String, usize>) -> RType
 /// `LLStrEntry.specialize_call` (`annlowlevel.py`): `exception_cannot_occur`
 /// then `same_as` of `hop.inputarg(string_repr, 0)` onto
 /// `hop.r_result.lowleveltype`. Both reprs are `Ptr(STR)`.
-/// `NoneRepr` is `string_repr.convert_const(None)` — a null `STRPTR`.
 pub fn rtype_llstr(hop: &HighLevelOp, _kwds_i: &HashMap<String, usize>) -> RTypeResult {
-    use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
-    use crate::translator::rtyper::rstr::string_repr;
+    rtype_llstr_entry(hop, crate::translator::rtyper::rstr::string_repr().as_ref())
+}
+
+/// `LLStrEntry.specialize_call` (`annlowlevel.py`) of `llunicode`, which
+/// reads its argument through `unicode_repr`.
+fn rtype_llunicode(hop: &HighLevelOp, _kwds_i: &HashMap<String, usize>) -> RTypeResult {
+    rtype_llstr_entry(
+        hop,
+        crate::translator::rtyper::rstr::unicode_repr().as_ref(),
+    )
+}
+
+/// `BaseEntry.specialize_call` (`rlib/rstring.py`):
+/// `hop.r_result.rtyper_new(hop)`.
+fn rtype_builder_entry(hop: &HighLevelOp, _kwds_i: &HashMap<String, usize>) -> RTypeResult {
+    crate::translator::rtyper::lltypesystem::rbuilder::rtype_newstringbuilder(hop)
+}
+
+fn rtype_llstr_entry(hop: &HighLevelOp, r_str: &dyn Repr) -> RTypeResult {
     use crate::translator::rtyper::rtyper::GenopResult;
 
     hop.exception_cannot_occur()?;
-    let r_arg = arg_repr(hop, 0)?;
-    if r_arg.repr_class_id() == ReprClassId::NoneRepr {
-        let LowLevelType::Ptr(ptr) = &*STRPTR else {
-            return Err(TyperError::message(
-                "rtype_llstr: STRPTR is not a Ptr".to_string(),
-            ));
-        };
-        return Ok(Some(Hlvalue::Constant(Constant::with_concretetype(
-            ConstValue::LLPtr(Box::new(ptr._defl())),
-            STRPTR.clone(),
-        ))));
+    // `inputarg` of a `None` argument is `r_str.convert_const(None)`, a null
+    // string pointer.
+    if arg_repr(hop, 0)?.repr_class_id() == ReprClassId::NoneRepr {
+        return Ok(Some(Hlvalue::Constant(
+            r_str.convert_const(&ConstValue::None)?,
+        )));
     }
-    let r_str = string_repr();
-    let v_ll_str = hop.inputarg(r_str.as_ref(), 0)?;
+    let v_ll_str = hop.inputarg(r_str, 0)?;
     let lltype = {
         let r_result_borrow = hop.r_result.borrow();
         r_result_borrow

@@ -43,7 +43,9 @@
 //!   `enum PendingBlock { Spam(SpamBlock), Egg(EggBlock) }`.
 
 use indexmap::IndexMap;
+use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
+use std::rc::Rc;
 
 use rustpython_compiler_core::bytecode::oparg::VarNums;
 
@@ -477,7 +479,8 @@ impl FrameBlock {
                     }
                 };
                 if ctx.exception_match(&w_exc.w_type, &exception_class_value("StopIteration"))? {
-                    ctx.popvalue();
+                    // `ctx.popvalue()` of the iterator is the POP_ITER at the
+                    // handler position.
                     Ok(self.handlerposition)
                 } else {
                     ctx.unroll(FlowSignal::Raise { w_exc })
@@ -496,7 +499,9 @@ impl FrameBlock {
 pub struct SpamBlock {
     pub block: BlockRef,
     pub framestate: FrameState,
-    pub dead: bool,
+    /// `SpamBlock.dead`. Every clone names the same upstream object, so
+    /// the flag `mergeblock` sets is shared between them.
+    pub dead: Rc<Cell<bool>>,
 }
 
 impl SpamBlock {
@@ -509,7 +514,7 @@ impl SpamBlock {
         SpamBlock {
             block: Block::shared(inputargs),
             framestate,
-            dead: false,
+            dead: Rc::new(Cell::new(false)),
         }
     }
 
@@ -517,37 +522,20 @@ impl SpamBlock {
         SpamBlock {
             block,
             framestate,
-            dead: false,
+            dead: Rc::new(Cell::new(false)),
         }
     }
 
     pub fn make_recorder(&self) -> Recorder {
-        Recorder::Block(BlockRecorder::new(
-            self.block.clone(),
-            self.framestate.clone(),
-        ))
+        Recorder::Block(BlockRecorder::new(PendingBlock::spam(self.clone())))
     }
 }
 
 /// RPython `flowcontext.py` — `class EggBlock(Block)`.
-///
-/// Deviation from upstream (parity rule #1):
-///
-/// * Upstream exposes `EggBlock.framestate` and `EggBlock.dead` as
-///   `@property` methods that walk `prevblock` back to the ancestor
-///   `SpamBlock`. The Rust port caches them as owned fields because
-///   `EggBlock` instances are always constructed from a
-///   `BlockRecorder` whose `entry_state` is already the ancestor's
-///   framestate, so the walked value equals the cached field at
-///   construction time. Cache coherence is preserved because
-///   `fixeggblocks` (upstream `flowcontext.py`) only *deletes*
-///   `SpamBlock.framestate` after graph finalization — it never
-///   mutates it — and Rust finalization runs after all `EggBlock`s are
-///   created.
 #[derive(Clone, Debug)]
 pub struct EggBlock {
     pub block: BlockRef,
-    pub prevblock: BlockRef,
+    pub prevblock: PendingBlock,
     /// RPython `EggBlock.booloutcome`. Upstream stores a Python duck-
     /// typed value here: `guessbool` assigns a `bool`
     /// (`flowcontext.py`), while `guessexception` assigns
@@ -559,28 +547,30 @@ pub struct EggBlock {
     /// `guessexception` class case.
     pub booloutcome: Option<Hlvalue>,
     pub last_exception: Option<Hlvalue>,
-    /// Mirrors `EggBlock.framestate` @property's walked result. See
-    /// type-level comment for cache-coherence argument.
-    pub framestate: FrameState,
-    /// Mirrors `EggBlock.dead` @property's walked result.
-    pub dead: bool,
 }
 
 impl EggBlock {
     pub fn new(
         inputargs: Vec<Hlvalue>,
-        prevblock: BlockRef,
+        prevblock: PendingBlock,
         booloutcome: Option<Hlvalue>,
-        framestate: FrameState,
-        dead: bool,
     ) -> Self {
         EggBlock {
             block: Block::shared(inputargs),
             prevblock,
             booloutcome,
             last_exception: None,
-            framestate,
-            dead,
+        }
+    }
+
+    /// `EggBlock.ancestor`: the `SpamBlock` this one forked from.
+    pub fn ancestor(&self) -> &SpamBlock {
+        let mut parent = &self.prevblock;
+        loop {
+            match parent {
+                PendingBlock::Spam(block) => return block,
+                PendingBlock::Egg(block) => parent = &block.prevblock,
+            }
         }
     }
 
@@ -588,38 +578,49 @@ impl EggBlock {
         self.last_exception = last_exception;
     }
 
+    /// Replays every block between `ancestor` and this one, then records
+    /// into this one.
     pub fn make_recorder(&self) -> Recorder {
-        Recorder::Replay(Replayer::new(
-            self.prevblock.clone(),
-            self.booloutcome.clone(),
-            Recorder::Block(BlockRecorder::new(
-                self.block.clone(),
-                self.framestate.clone(),
-            )),
-            self.last_exception.clone(),
-            self.block.borrow().inputargs.clone(),
-        ))
+        let mut recorder = Recorder::Block(BlockRecorder::new(PendingBlock::Egg(Box::new(
+            self.clone(),
+        ))));
+        let mut curr = self;
+        loop {
+            recorder = Recorder::Replay(Replayer::new(
+                curr.prevblock.block(),
+                curr.booloutcome.clone(),
+                recorder,
+                curr.last_exception.clone(),
+                curr.block.borrow().inputargs.clone(),
+            ));
+            match &curr.prevblock {
+                PendingBlock::Spam(_) => return recorder,
+                PendingBlock::Egg(prev) => curr = prev,
+            }
+        }
     }
 }
 
 #[derive(Clone, Debug)]
 pub struct BlockRecorder {
-    pub crnt_block: BlockRef,
+    pub crnt_block: PendingBlock,
     pub final_state: Option<FrameState>,
-    pub entry_state: FrameState,
 }
 
 impl BlockRecorder {
-    pub fn new(block: BlockRef, entry_state: FrameState) -> Self {
+    pub fn new(block: PendingBlock) -> Self {
         BlockRecorder {
             crnt_block: block,
             final_state: None,
-            entry_state,
         }
     }
 
     pub fn append(&mut self, operation: SpaceOperation) {
-        self.crnt_block.borrow_mut().operations.push(operation);
+        self.crnt_block
+            .block()
+            .borrow_mut()
+            .operations
+            .push(operation);
     }
 
     pub fn guessbool(
@@ -633,8 +634,6 @@ impl BlockRecorder {
                 Vec::new(),
                 self.crnt_block.clone(),
                 Some(Hlvalue::Constant(Constant::new(ConstValue::Bool(case)))),
-                self.entry_state.clone(),
-                false,
             );
             ctx.pendingblocks
                 .push_back(PendingBlock::Egg(Box::new(egg.clone())));
@@ -647,8 +646,9 @@ impl BlockRecorder {
                 .into_ref(),
             );
         }
-        self.crnt_block.borrow_mut().exitswitch = Some(w_condition);
-        self.crnt_block.closeblock(links);
+        let block = self.crnt_block.block();
+        block.borrow_mut().exitswitch = Some(w_condition);
+        block.closeblock(links);
         Err(FlowContextError::StopFlowing)
     }
 
@@ -679,13 +679,7 @@ impl BlockRecorder {
                 } else {
                     (Vec::new(), Vec::new(), None, None)
                 };
-            let mut egg = EggBlock::new(
-                inputargs,
-                self.crnt_block.clone(),
-                case.clone(),
-                self.entry_state.clone(),
-                false,
-            );
+            let mut egg = EggBlock::new(inputargs, self.crnt_block.clone(), case.clone());
             egg.extravars(last_exception.clone());
             ctx.pendingblocks
                 .push_back(PendingBlock::Egg(Box::new(egg.clone())));
@@ -697,8 +691,9 @@ impl BlockRecorder {
             }
             links.push(link.into_ref());
         }
-        self.crnt_block.borrow_mut().exitswitch = Some(Hlvalue::Constant(c_last_exception()));
-        self.crnt_block.closeblock(links);
+        let block = self.crnt_block.block();
+        block.borrow_mut().exitswitch = Some(Hlvalue::Constant(c_last_exception()));
+        block.closeblock(links);
         Err(FlowContextError::StopFlowing)
     }
 }
@@ -740,11 +735,11 @@ impl Replayer {
         }
     }
 
-    pub fn append(&mut self, operation: SpaceOperation) {
+    /// Gives `operation` the result it was recorded with.
+    pub fn append(&mut self, operation: &mut SpaceOperation) {
         let expected = &self.listtoreplay[self.index];
-        let mut operation = operation;
         operation.result = expected.result.clone();
-        assert_eq!(operation, *expected, "operation replay diverged");
+        assert_eq!(operation, expected, "operation replay diverged");
         self.index += 1;
     }
 
@@ -792,7 +787,7 @@ pub enum Recorder {
 impl Recorder {
     pub fn current_block(&self) -> BlockRef {
         match self {
-            Recorder::Block(rec) => rec.crnt_block.clone(),
+            Recorder::Block(rec) => rec.crnt_block.block(),
             Recorder::Replay(rep) => rep.crnt_block.clone(),
         }
     }
@@ -833,14 +828,14 @@ impl PendingBlock {
     pub fn framestate(&self) -> FrameState {
         match self {
             PendingBlock::Spam(block) => block.framestate.clone(),
-            PendingBlock::Egg(block) => block.framestate.clone(),
+            PendingBlock::Egg(block) => block.ancestor().framestate.clone(),
         }
     }
 
     pub fn dead(&self) -> bool {
         match self {
-            PendingBlock::Spam(block) => block.dead,
-            PendingBlock::Egg(block) => block.dead,
+            PendingBlock::Spam(block) => block.dead.get(),
+            PendingBlock::Egg(block) => block.ancestor().dead.get(),
         }
     }
 
@@ -1049,13 +1044,21 @@ impl FlowContext {
         Ok(())
     }
 
-    pub fn record(&mut self, mut spaceop: SpaceOperation) -> Result<(), FlowContextError> {
+    /// Returns `spaceop.result`, which a replay takes from the recorded
+    /// operation.
+    pub fn record(&mut self, mut spaceop: SpaceOperation) -> Hlvalue {
         spaceop.offset = self.last_offset;
         match self.recorder.as_mut().expect("recorder not installed") {
-            Recorder::Block(rec) => rec.append(spaceop),
-            Recorder::Replay(rep) => rep.append(spaceop),
+            Recorder::Block(rec) => {
+                let result = spaceop.result.clone();
+                rec.append(spaceop);
+                result
+            }
+            Recorder::Replay(rep) => {
+                rep.append(&mut spaceop);
+                spaceop.result
+            }
         }
-        Ok(())
     }
 
     /// upstream `ctx.appcall(func, *args_w)` — `op.simple_call(const(func), *args_w)`
@@ -1377,7 +1380,18 @@ impl FlowContext {
         let w_value = if check_not_none {
             // upstream: w_value = op.simple_call(const(ll_assert_not_none),
             //                                    w_value).eval(self)
-            self.record_pure_op("ll_assert_not_none", vec![w_value])?
+            let ll_assert_not_none = HOST_ENV
+                .import_module("majit_rlib.debug")
+                .and_then(|module| module.module_get("ll_assert_not_none"))
+                .expect("majit_rlib.debug.ll_assert_not_none");
+            self.record_maybe_raise_op(
+                "simple_call",
+                vec![
+                    Hlvalue::Constant(Constant::new(ConstValue::HostObject(ll_assert_not_none))),
+                    w_value,
+                ],
+                Self::common_exception_cases(),
+            )?
         } else {
             w_value
         };
@@ -1596,6 +1610,7 @@ impl FlowContext {
                 return match dispatch {
                     SpecialCaseDispatch::Handler(handler) => handler(self, &args_w),
                     SpecialCaseDispatch::Redirect(target) => self.appcall(target, args_w),
+                    SpecialCaseDispatch::Operator(kind) => self.eval_hlop(kind, args_w),
                 };
             }
         } else if let Some(_dispatch) = lookup_special_case(&w_function) {
@@ -1708,6 +1723,7 @@ impl FlowContext {
             ConstantData::Float { value } => Ok(ConstValue::float(*value)),
             ConstantData::None => Ok(ConstValue::None),
             ConstantData::Str { value } => Ok(ConstValue::uni_str(value.to_string())),
+            ConstantData::Bytes { value } => Ok(ConstValue::byte_str(value)),
             ConstantData::Tuple { elements } => {
                 let mut out = Vec::with_capacity(elements.len());
                 for element in elements {
@@ -1720,7 +1736,7 @@ impl FlowContext {
             }
             // upstream `Constant.value` can hold an arbitrary Python object.
             // In the Rust port, variants other than bool / int / float / None /
-            // str / tuple / code (bytes, frozenset, complex, and so on) are
+            // str / bytes / tuple / code (frozenset, complex, and so on) are
             // not structurally converted yet, but the value must be kept, so
             // it is wrapped with `HostObject::new_opaque`. Flowspace's
             // structural-analysis path leaves the opaque object in the
@@ -1782,8 +1798,7 @@ impl FlowContext {
             }
         }
         let result = Hlvalue::Variable(Variable::new());
-        self.record(SpaceOperation::new(opname, args, result.clone()))?;
-        Ok(result)
+        Ok(self.record(SpaceOperation::new(opname, args, result)))
     }
 
     pub(crate) fn record_maybe_raise_op(
@@ -1794,7 +1809,7 @@ impl FlowContext {
     ) -> Result<Hlvalue, FlowContextError> {
         self.maybe_merge()?;
         let result = Hlvalue::Variable(Variable::new());
-        self.record(SpaceOperation::new(opname, args, result.clone()))?;
+        let result = self.record(SpaceOperation::new(opname, args, result));
         self.guessexception(&exceptions)?;
         Ok(result)
     }
@@ -1809,8 +1824,7 @@ impl FlowContext {
         if let Some(folded) = hlop.constfold()? {
             return Ok(folded);
         }
-        let result = Hlvalue::Variable(hlop.result.clone());
-        self.record(hlop.into_space_operation())?;
+        let result = self.record(hlop.into_space_operation());
         let exceptions = Self::builtin_exception_cases(kind.canraise());
         if !exceptions.is_empty() {
             self.guessexception(&exceptions)?;
@@ -1826,6 +1840,35 @@ impl FlowContext {
     ) -> Result<(), FlowContextError> {
         let _ = self.record_maybe_raise_op(opname, args, exceptions)?;
         Ok(())
+    }
+
+    /// RPython `FlowContext.not_`.
+    fn not_(&mut self, w_obj: Hlvalue) -> Result<Hlvalue, FlowContextError> {
+        let w_bool = self.bool_operand(w_obj)?;
+        let outcome = self.guessbool(w_bool)?;
+        Ok(Hlvalue::Constant(Constant::new(ConstValue::Bool(!outcome))))
+    }
+
+    /// The `cmp_not_in` / `cmp_is_not` form of a comparison when its opcode
+    /// has the invert bit.
+    fn inverted(
+        &mut self,
+        w_result: Hlvalue,
+        invert: rustpython_compiler_core::bytecode::Invert,
+    ) -> Result<Hlvalue, FlowContextError> {
+        match invert {
+            rustpython_compiler_core::bytecode::Invert::No => Ok(w_result),
+            rustpython_compiler_core::bytecode::Invert::Yes => self.not_(w_result),
+        }
+    }
+
+    /// The test of `POP_JUMP_IF_NONE` / `POP_JUMP_IF_NOT_NONE`, one opcode for
+    /// `COMPARE_OP is` against None and the conditional jump on its result:
+    /// `self.guessbool(op.is_(w_value, w_None).eval(self))`.
+    fn guess_is_none(&mut self, w_value: Hlvalue) -> Result<bool, FlowContextError> {
+        let w_none = Hlvalue::Constant(Constant::new(ConstValue::None));
+        let w_is = self.eval_hlop(OpKind::Is, vec![w_value, w_none])?;
+        self.guessbool(w_is)
     }
 
     fn bool_operand(&mut self, value: Hlvalue) -> Result<Hlvalue, FlowContextError> {
@@ -1962,10 +2005,15 @@ impl FlowContext {
     }
 
     pub fn has_exc_handler(&self) -> bool {
-        self.blockstack
-            .iter()
-            .any(|block| matches!(block.kind, FrameBlockKind::Except | FrameBlockKind::Finally))
-            || self.current_exception_table_handler().is_some()
+        // `isinstance(block, (ExceptBlock, FinallyBlock))`: `IterBlock` derives
+        // from the first and `WithBlock` from the second.
+        self.blockstack.iter().any(|block| match block.kind {
+            FrameBlockKind::Except
+            | FrameBlockKind::Iter
+            | FrameBlockKind::Finally
+            | FrameBlockKind::With => true,
+            FrameBlockKind::Loop => false,
+        }) || self.current_exception_table_handler().is_some()
     }
 
     pub fn guessexception(&mut self, cases: &[Hlvalue]) -> Result<(), FlowContextError> {
@@ -2006,28 +2054,32 @@ impl FlowContext {
                     ]);
                     return;
                 }
-                let replacement = SpamBlock::new(newstate.clone());
-                let old_block = self.joinpoints.get(&next_offset).unwrap()[idx]
-                    .block
-                    .clone();
-                let old_framestate = self.joinpoints.get(&next_offset).unwrap()[idx]
-                    .framestate
-                    .clone();
+                let newblock = SpamBlock::new(newstate.clone());
+                for (name, w_value) in self.pycode.co_varnames.iter().zip(&newstate.locals_w) {
+                    if let Some(Hlvalue::Variable(w_value)) = w_value {
+                        w_value.clone().rename(name);
+                    }
+                }
+                // unconditionally link the current block to the newblock
                 let outputargs = currentstate.getoutputargs(&newstate);
                 currentblock.closeblock(vec![
-                    Link::new_mergeable(outputargs, Some(replacement.block.clone()), None)
-                        .into_ref(),
+                    Link::new_mergeable(outputargs, Some(newblock.block.clone()), None).into_ref(),
                 ]);
-                old_block.borrow_mut().operations.clear();
-                old_block.borrow_mut().exitswitch = None;
-                let old_outputargs = old_framestate.getoutputargs(&newstate);
-                old_block.recloseblock(vec![
-                    Link::new_mergeable(old_outputargs, Some(replacement.block.clone()), None)
-                        .into_ref(),
+
+                // to simplify the graph, we patch the old block to point
+                // directly at the new block which is its generalization
+                let candidates = self.joinpoints.get_mut(&next_offset).unwrap();
+                let old = candidates.remove(idx);
+                old.dead.set(true);
+                old.block.borrow_mut().operations.clear();
+                old.block.borrow_mut().exitswitch = None;
+                let outputargs = old.framestate.getoutputargs(&newstate);
+                old.block.recloseblock(vec![
+                    Link::new_mergeable(outputargs, Some(newblock.block.clone()), None).into_ref(),
                 ]);
-                self.pendingblocks
-                    .push_back(PendingBlock::spam(replacement.clone()));
-                self.joinpoints.get_mut(&next_offset).unwrap()[idx] = replacement;
+
+                candidates.insert(0, newblock.clone());
+                self.pendingblocks.push_back(PendingBlock::spam(newblock));
                 return;
             }
         }
@@ -2340,11 +2392,11 @@ impl FlowContext {
                         }
                         _ => (oparg as usize, false),
                     };
+                    let value = self.find_global(self.getname_u(name_index)?)?;
+                    self.pushvalue(StackElem::Value(value));
                     if push_null {
                         self.pushvalue(StackElem::Value(null_value()));
                     }
-                    let value = self.find_global(self.getname_u(name_index)?)?;
-                    self.pushvalue(StackElem::Value(value));
                     Ok(None)
                 }
                 Instruction::StoreGlobal { .. } | Instruction::StoreName { .. } => {
@@ -2363,10 +2415,10 @@ impl FlowContext {
                     let w_obj = self.pop_hlvalue()?;
                     let w_name = self.getname_w(load_attr_name_index(oparg))?;
                     let w_value = self.eval_hlop(OpKind::GetAttr, vec![w_obj, w_name])?;
+                    self.pushvalue(StackElem::Value(w_value));
                     if (oparg & 1) != 0 {
                         self.pushvalue(StackElem::Value(null_value()));
                     }
-                    self.pushvalue(StackElem::Value(w_value));
                     Ok(None)
                 }
                 Instruction::StoreAttr { .. } => {
@@ -2509,16 +2561,7 @@ impl FlowContext {
                 }
                 Instruction::UnaryNot => {
                     let value = self.pop_hlvalue()?;
-                    let result = match value {
-                        Hlvalue::Constant(constant) => Hlvalue::Constant(Constant::new(
-                            ConstValue::Bool(!constant.value.truthy().ok_or_else(|| {
-                                FlowContextError::Flowing(FlowingError::new(
-                                    "cannot determine truthiness of constant",
-                                ))
-                            })?),
-                        )),
-                        other => self.record_pure_op("not_", vec![other])?,
-                    };
+                    let result = self.not_(value)?;
                     self.pushvalue(StackElem::Value(result));
                     Ok(None)
                 }
@@ -2547,38 +2590,21 @@ impl FlowContext {
                     self.pushvalue(StackElem::Value(result));
                     Ok(None)
                 }
-                Instruction::ContainsOp { invert: _ } => {
-                    let container = self.pop_hlvalue()?;
-                    let item = self.pop_hlvalue()?;
-                    let opname = if matches!(
-                        rustpython_compiler_core::bytecode::Invert::try_from(oparg)
-                            .expect("invalid ContainsOp invert"),
-                        rustpython_compiler_core::bytecode::Invert::Yes
-                    ) {
-                        "not_contains"
-                    } else {
-                        "contains"
-                    };
-                    let result = self.record_pure_op(opname, vec![item, container])?;
+                Instruction::ContainsOp { invert } => {
+                    // cmp_in / cmp_not_in
+                    let w_2 = self.pop_hlvalue()?;
+                    let w_1 = self.pop_hlvalue()?;
+                    let w_in = self.eval_hlop(OpKind::Contains, vec![w_2, w_1])?;
+                    let result = self.inverted(w_in, invert.get(oparg.into()))?;
                     self.pushvalue(StackElem::Value(result));
                     Ok(None)
                 }
-                Instruction::IsOp { invert: _ } => {
-                    let right = self.pop_hlvalue()?;
-                    let left = self.pop_hlvalue()?;
-                    let result = self.record_pure_op("is_", vec![left, right])?;
-                    let invert = rustpython_compiler_core::bytecode::Invert::try_from(oparg)
-                        .map_err(|_| {
-                            FlowContextError::BytecodeCorruption(BytecodeCorruption::new(format!(
-                                "invalid IS_OP invert {oparg}"
-                            )))
-                        })?;
-                    let result =
-                        if matches!(invert, rustpython_compiler_core::bytecode::Invert::Yes) {
-                            self.record_pure_op("not_", vec![result])?
-                        } else {
-                            result
-                        };
+                Instruction::IsOp { invert } => {
+                    // cmp_is / cmp_is_not
+                    let w_2 = self.pop_hlvalue()?;
+                    let w_1 = self.pop_hlvalue()?;
+                    let w_is = self.eval_hlop(OpKind::Is, vec![w_1, w_2])?;
+                    let result = self.inverted(w_is, invert.get(oparg.into()))?;
                     self.pushvalue(StackElem::Value(result));
                     Ok(None)
                 }
@@ -2765,14 +2791,7 @@ impl FlowContext {
                 }
                 Instruction::PopJumpIfNone { .. } => {
                     let value = self.pop_hlvalue()?;
-                    let is_none = matches!(
-                        value,
-                        Hlvalue::Constant(Constant {
-                            value: ConstValue::None,
-                            ..
-                        })
-                    );
-                    if is_none {
+                    if self.guess_is_none(value)? {
                         Ok(Some(oparg as i64))
                     } else {
                         Ok(None)
@@ -2780,14 +2799,7 @@ impl FlowContext {
                 }
                 Instruction::PopJumpIfNotNone { .. } => {
                     let value = self.pop_hlvalue()?;
-                    let is_none = matches!(
-                        value,
-                        Hlvalue::Constant(Constant {
-                            value: ConstValue::None,
-                            ..
-                        })
-                    );
-                    if !is_none {
+                    if !self.guess_is_none(value)? {
                         Ok(Some(oparg as i64))
                     } else {
                         Ok(None)
@@ -2892,8 +2904,8 @@ impl FlowContext {
                 }
                 Instruction::Call { .. } => {
                     let mut arguments = self.pop_hlvalues(oparg as usize)?;
-                    let w_function = self.pop_hlvalue()?;
                     let w_self_or_null = self.pop_hlvalue()?;
+                    let w_function = self.pop_hlvalue()?;
                     if !is_null_value(&w_self_or_null) {
                         arguments.insert(0, w_self_or_null);
                     }
@@ -2920,8 +2932,8 @@ impl FlowContext {
                     for (name, value) in keyword_names.into_iter().zip(keyword_values) {
                         keywords.insert(name, value);
                     }
-                    let w_function = self.pop_hlvalue()?;
                     let w_self_or_null = self.pop_hlvalue()?;
+                    let w_function = self.pop_hlvalue()?;
                     if !is_null_value(&w_self_or_null) {
                         positional.insert(0, w_self_or_null);
                     }
@@ -3252,8 +3264,8 @@ impl FlowContext {
                         vec![w_obj, w_name],
                         Self::common_exception_cases(),
                     )?;
-                    self.pushvalue(StackElem::Value(null_value()));
                     self.pushvalue(StackElem::Value(w_method));
+                    self.pushvalue(StackElem::Value(null_value()));
                     Ok(None)
                 }
                 Instruction::LoadSuperAttr { .. } => {
@@ -3563,7 +3575,6 @@ mod test {
     use super::*;
     use rustpython_compiler::{Mode, compile as rp_compile};
     use rustpython_compiler_core::bytecode::CodeObject;
-    use std::rc::Rc;
 
     fn var() -> Hlvalue {
         Hlvalue::Variable(Variable::new())
@@ -3594,10 +3605,13 @@ mod test {
         let startblock = Block::shared(inputargs);
         let graph = FunctionGraph::new(host.co_name.clone(), startblock.clone());
         let mut ctx = FlowContext::new(graph, host);
-        ctx.recorder = Some(Recorder::Block(BlockRecorder::new(
-            startblock,
-            FrameState::new(vec![None; ctx.nlocals], Vec::new(), None, Vec::new(), 0),
-        )));
+        ctx.recorder = Some(
+            SpamBlock::from_block(
+                startblock,
+                FrameState::new(vec![None; ctx.nlocals], Vec::new(), None, Vec::new(), 0),
+            )
+            .make_recorder(),
+        );
         ctx
     }
 
@@ -3620,10 +3634,13 @@ mod test {
         func.firstlineno = Some(host.co_firstlineno);
         graph.func = Some(func);
         let mut ctx = FlowContext::new(graph, host);
-        ctx.recorder = Some(Recorder::Block(BlockRecorder::new(
-            startblock,
-            FrameState::new(vec![None; ctx.nlocals], Vec::new(), None, Vec::new(), 0),
-        )));
+        ctx.recorder = Some(
+            SpamBlock::from_block(
+                startblock,
+                FrameState::new(vec![None; ctx.nlocals], Vec::new(), None, Vec::new(), 0),
+            )
+            .make_recorder(),
+        );
         ctx
     }
 
@@ -3733,7 +3750,7 @@ mod test {
             recorder.guessexception(&mut ctx, &cases),
             Err(FlowContextError::StopFlowing)
         );
-        let exits = recorder.crnt_block.borrow().exits.clone();
+        let exits = recorder.crnt_block.block().borrow().exits.clone();
         assert_eq!(exits.len(), 3);
         assert!(exits[0].borrow().args.is_empty());
         assert!(exits[0].borrow().last_exception.is_none());
@@ -4035,6 +4052,41 @@ mod test {
             ops.iter().any(|op| op == "add"),
             "expected loop body add op in built graph: {ops:?}"
         );
+        // The exhausted iterator leaves the loop.
+        let next = ctx
+            .graph
+            .iterblocks()
+            .into_iter()
+            .find(|block| {
+                let block = block.borrow();
+                block
+                    .operations
+                    .last()
+                    .is_some_and(|op| op.opname == "next")
+            })
+            .expect("next block");
+        assert!(next.borrow().canraise());
+        let cases: Vec<_> = next
+            .borrow()
+            .exits
+            .iter()
+            .map(|exit| exit.borrow().exitcase.clone())
+            .collect();
+        assert_eq!(
+            cases,
+            [
+                None,
+                Some(exception_class_value("StopIteration")),
+                Some(exception_class_value("RuntimeError")),
+            ]
+        );
+        assert!(
+            ctx.graph
+                .iterblocks()
+                .iter()
+                .any(|block| std::rc::Rc::ptr_eq(block, &ctx.graph.returnblock)),
+            "the function must return"
+        );
     }
 
     #[test]
@@ -4230,6 +4282,87 @@ mod test {
             ops.iter().any(|op| op == "simple_call"),
             "expected simple_call(Type, msg); got {ops:?}"
         );
+    }
+
+    #[test]
+    fn call_takes_the_callable_from_below_the_self_or_null_slot() {
+        for (source, args) in [
+            // PUSH_NULL over a local callable.
+            ("def f(g):\n    return g(1)\n", 2),
+            // LOAD_COMMON_CONSTANT AssertionError; LOAD_CONST; CALL 0.
+            ("def f(x):\n    assert x, 'message'\n    return x\n", 2),
+        ] {
+            let mut ctx = flow_context(source);
+            let inputargs = ctx.graph.startblock.borrow().inputargs.clone();
+            ctx.locals_w[0] = Some(inputargs[0].clone());
+            ctx.recorder = None;
+            ctx.build_flow().expect("build_flow should succeed");
+            let (_, call) = ctx
+                .graph
+                .iterblockops()
+                .into_iter()
+                .find(|(_, op)| op.opname == "simple_call")
+                .expect("simple_call");
+            assert_eq!(call.args.len(), args, "{source}");
+            assert!(!call.args.iter().any(is_null_value), "{source}");
+            let assertion_error = Hlvalue::Constant(Constant::new(ConstValue::HostObject(
+                HOST_ENV.lookup_builtin("AssertionError").unwrap(),
+            )));
+            assert_eq!(
+                call.args[0] == assertion_error,
+                source.contains("assert"),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn negations_branch_on_the_positive_operation() {
+        for (expr, opname) in [
+            ("not x", "bool"),
+            ("x is not 1", "is_"),
+            ("1 not in x", "contains"),
+        ] {
+            let mut ctx = flow_context(&format!("def f(x):\n    return {expr}\n"));
+            let args = ctx.graph.startblock.borrow().inputargs.clone();
+            ctx.locals_w[0] = Some(args[0].clone());
+            ctx.recorder = None;
+            ctx.build_flow().expect("build_flow should succeed");
+            let ops = ctx.graph.iterblockops();
+            let (_, op) = ops
+                .iter()
+                .find(|(_, op)| op.opname == opname)
+                .unwrap_or_else(|| panic!("{expr}: no {opname}"));
+            assert!(matches!(op.args[0], Hlvalue::Variable(_)), "{expr}");
+            for (_, op) in &ops {
+                assert!(OpKind::from_opname(&op.opname).is_some(), "{}", op.opname);
+            }
+        }
+    }
+
+    #[test]
+    fn none_jumps_test_a_variable() {
+        for test in ["x is None", "x is not None"] {
+            let mut ctx = flow_context(&format!("def f(x):\n    assert {test}\n    return x\n"));
+            let args = ctx.graph.startblock.borrow().inputargs.clone();
+            ctx.locals_w[0] = Some(args[0].clone());
+            ctx.recorder = None;
+            ctx.build_flow().expect("build_flow should succeed");
+            let is_ops = ctx
+                .graph
+                .iterblockops()
+                .into_iter()
+                .filter(|(_, op)| op.opname == "is_")
+                .count();
+            assert_eq!(is_ops, 1, "{test}");
+            let switches = ctx
+                .graph
+                .iterblocks()
+                .iter()
+                .filter(|block| block.borrow().exitswitch.is_some() && !block.borrow().canraise())
+                .count();
+            assert_eq!(switches, 1, "{test}");
+        }
     }
 
     #[test]

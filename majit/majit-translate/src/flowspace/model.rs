@@ -2065,6 +2065,10 @@ impl HostEnv {
             "instantiate",
             HostObject::new_builtin_callable("rpython.rlib.objectmodel.instantiate"),
         );
+        objectmodel.module_set(
+            "we_are_translated",
+            HostObject::new_builtin_callable("objectmodel.we_are_translated"),
+        );
         // `rbuiltin.py typer_for(objectmodel.hlinvoke)` /
         // `typer_for(objectmodel.r_dict)` /
         // `typer_for(objectmodel.r_ordereddict)`.  Qualnames match the
@@ -2215,6 +2219,27 @@ impl HostEnv {
         annlowlevel.module_set(
             "llstr",
             HostObject::new_builtin_callable("annlowlevel.llstr"),
+        );
+        annlowlevel.module_set(
+            "hlunicode",
+            HostObject::new_builtin_callable("annlowlevel.hlunicode"),
+        );
+        annlowlevel.module_set(
+            "llunicode",
+            HostObject::new_builtin_callable("annlowlevel.llunicode"),
+        );
+
+        // `StringBuilderEntry` / `UnicodeBuilderEntry` (`rlib/rstring.py`):
+        // the classes are `ExtRegistryEntry`s, so calling one is a builtin
+        // call and never a class instantiation.
+        let rstring = HostObject::new_module("rpython.rlib.rstring");
+        rstring.module_set(
+            "StringBuilder",
+            HostObject::new_builtin_callable("rstring.StringBuilder"),
+        );
+        rstring.module_set(
+            "UnicodeBuilder",
+            HostObject::new_builtin_callable("rstring.UnicodeBuilder"),
         );
 
         // `rpython.rtyper.lltypesystem.llmemory` — address-arithmetic
@@ -2572,6 +2597,13 @@ impl HostEnv {
         let nonconst = HostObject::new_module("nonconst");
         nonconst.module_set(
             "non_constant",
+            majit_rlib_nonconst
+                .module_get("non_constant")
+                .expect("majit_rlib.nonconst.non_constant bound above"),
+        );
+        let rpython_nonconst = HostObject::new_module("rpython.rlib.nonconst");
+        rpython_nonconst.module_set(
+            "NonConstant",
             majit_rlib_nonconst
                 .module_get("non_constant")
                 .expect("majit_rlib.nonconst.non_constant bound above"),
@@ -3049,6 +3081,7 @@ impl HostEnv {
         mods.insert("collections".into(), collections);
         mods.insert("rpython.rtyper.lltypesystem.lltype".into(), lltype);
         mods.insert("rpython.rtyper.annlowlevel".into(), annlowlevel);
+        mods.insert("rpython.rlib.rstring".into(), rstring);
         mods.insert("rpython.rtyper.lltypesystem.llmemory".into(), llmemory);
         mods.insert("rpython.rtyper.lltypesystem.rffi".into(), rffi);
         mods.insert("rpython.rtyper.lltypesystem.ll2ctypes".into(), ll2ctypes);
@@ -3080,6 +3113,7 @@ impl HostEnv {
         mods.insert("majit_rlib.jit".into(), majit_rlib_jit);
         mods.insert("majit_gc".into(), majit_gc);
         mods.insert("majit_rlib.nonconst".into(), majit_rlib_nonconst);
+        mods.insert("rpython.rlib.nonconst".into(), rpython_nonconst);
         mods.insert("nonconst".into(), nonconst);
         mods.insert("majit_rlib.debug".into(), majit_rlib_debug);
         mods.insert("debug".into(), debug);
@@ -5850,6 +5884,10 @@ pub struct GraphFunc {
     /// it to pick `EF_ELIDABLE_*`. `false` mirrors the "attribute absent"
     /// default (`getattr(func, '_elidable_function_', False)`).
     pub _elidable_function_: bool,
+    /// Upstream `func._annenforceargs_`, set by `rlib/objectmodel.py`
+    /// `enforceargs`: one type object per argument, `None` where the
+    /// argument is not enforced.
+    pub _annenforceargs_: Option<Vec<ConstValue>>,
     /// Upstream `func.oopspec` set by `rlib/jit.py oopspec`. `None`
     /// mirrors the attribute-absent case (`hasattr(func, 'oopspec')`
     /// is false). `look_inside_iff` moves this onto the trampoline
@@ -6012,6 +6050,7 @@ impl GraphFunc {
             _jit_unroll_safe_: false,
             _jit_llop_: None,
             _elidable_function_: false,
+            _annenforceargs_: None,
             oopspec: None,
             relax_sig_check: None,
             _dont_reach_me_in_del_: false,
