@@ -1352,6 +1352,114 @@ fn assert_graph_return_is_someptr_gcref(graph: &crate::model::FunctionGraph, lab
     );
 }
 
+/// `framestate.py union` of the addresses of two different pointers stands
+/// for neither pointer: the round trip after the join is a real
+/// `cast_int_to_ptr` of the merged word, not one predecessor's pointer.
+#[test]
+fn joined_pointer_addresses_do_not_recover_one_predecessor() {
+    use crate::model::OpKind;
+
+    let span = fixture_span();
+    let storage_adt = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": empty_generics()}
+    });
+    let ptr_ty = serde_json::json!({"RawPtr": [storage_adt, "Mut"]});
+    let word_ty = usize_ty();
+    let bool_ty = serde_json::json!({"Scalar": "Bool"});
+    let storage = type_decl_struct(0, &["fixture", "GcStorage"], vec![]);
+    let place = |index: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": index}, "ty": ty});
+    let address_of = |source: u64| {
+        serde_json::json!({
+            "statements": [{
+                "span": span,
+                "kind": {"Assign": [
+                    place(4, &word_ty),
+                    {"UnaryOp": [
+                        {"Cast": {"Scalar": [ptr_ty.clone(), word_ty.clone()]}},
+                        {"Read": place(source, &ptr_ty)}
+                    ]}
+                ]}
+            }],
+            "terminator": {"span": span, "kind": {"Goto": {"target": 3}}}
+        })
+    };
+    let pick_either = serde_json::json!({
+        "def_id": 0,
+        "item_meta": fixture_item_meta(ident_path(&["fixture", "pick_either"])),
+        "signature": {
+            "is_unsafe": true,
+            "inputs": [bool_ty.clone(), ptr_ty.clone(), ptr_ty.clone()],
+            "output": ptr_ty.clone()
+        },
+        "body": {"Unstructured": {
+            "span": span,
+            "locals": {"arg_count": 3, "locals": [
+                {"index": 0, "name": null, "span": span, "ty": ptr_ty.clone()},
+                {"index": 1, "name": "c", "span": span, "ty": bool_ty.clone()},
+                {"index": 2, "name": "p", "span": span, "ty": ptr_ty.clone()},
+                {"index": 3, "name": "q", "span": span, "ty": ptr_ty.clone()},
+                {"index": 4, "name": "addr", "span": span, "ty": word_ty.clone()}
+            ]},
+            "body": [
+                {
+                    "statements": [],
+                    "terminator": {"span": span, "kind": {"Switch": {
+                        "discr": {"Read": place(1, &bool_ty)},
+                        "targets": {"If": [1, 2]}
+                    }}}
+                },
+                address_of(2),
+                address_of(3),
+                {
+                    "statements": [{
+                        "span": span,
+                        "kind": {"Assign": [
+                            place(0, &ptr_ty),
+                            {"UnaryOp": [
+                                {"Cast": {"PtrWithExposedProvenance": ptr_ty.clone()}},
+                                {"Move": place(4, &word_ty)}
+                            ]}
+                        ]}
+                    }],
+                    "terminator": {"span": span, "kind": {"Switch": {
+                        "discr": {"Read": place(1, &bool_ty)},
+                        "targets": {"If": [4, 5]}
+                    }}}
+                },
+                {"statements": [], "terminator": {"span": span, "kind": "Return"}},
+                {"statements": [], "terminator": {"span": span, "kind": "Return"}}
+            ]
+        }}
+    });
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [storage],
+            "fun_decls": [pick_either],
+            "global_decls": [],
+            "trait_decls": [gctype_trait_decl()],
+            "trait_impls": [gctype_impl_row(0)]
+        }
+    });
+    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
+    let graph = crate::test_support::lower_function(&llbc, "pick_either").expect("lower the join");
+    let casts_back = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .filter(|op| {
+            matches!(
+                &op.kind,
+                OpKind::Call { target: crate::model::CallTarget::FunctionPath { segments, .. }, .. }
+                    if segments.last().map(String::as_str) == Some("cast_int_to_ptr")
+            )
+        })
+        .count();
+    assert_eq!(casts_back, 1, "graph={}", graph.dump());
+}
+
 /// `p as usize as *mut GCREFOpaque` is `annlowlevel.py`
 /// `cast_instance_to_gcref`: recovery folds the int round-trip back to
 /// the classed orig, and dest-GCREF erase keys that orig's type.
@@ -25544,7 +25652,7 @@ fn tagged_option_as_ref_of_raw_struct_is_disc_payload_diamond() {
 /// (`call.py guess_call_kind`). A tagged `Option<RawStruct>` still takes
 /// the disc / payload / null diamond (`tagged_option_as_ref_of_raw_struct_is_disc_payload_diamond`).
 #[test]
-fn niche_option_as_mut_of_mut_ref_is_identity() {
+fn niche_option_as_mut_of_transparent_mut_ref_is_identity() {
     use crate::model::{CallTarget, OpKind};
 
     let thin_adt = serde_json::json!({
@@ -25641,6 +25749,114 @@ fn niche_option_as_mut_of_mut_ref_is_identity() {
         disc_reads,
         0,
         "niche Option::as_mut is identity, not a disc diamond; graph={}",
+        graph.dump()
+    );
+}
+
+/// Pointer-niche `Option<&mut T>::as_mut` is identity in the lifted
+/// value model: `&mut T` and `T` are one word and the Option tag is
+/// unchanged. Residual `option::Option::as_mut` has no graph.
+#[test]
+fn niche_option_as_mut_of_mut_ref_is_identity() {
+    use crate::model::OpKind;
+
+    let raw_adt = serde_json::json!({
+        "Adt": {
+            "id": 1,
+            "builtin": null,
+            "generics": window_empty_generics()
+        }
+    });
+    let mut raw = struct_decl(
+        1,
+        ident_path(&["fixture", "RawPins"]),
+        serde_json::json!([
+            {
+                "name": "save_point",
+                "ty": {"Scalar": {"Integer": {"Unsigned": "Usize"}}},
+                "attr_info": null
+            },
+            {
+                "name": "arg_slot",
+                "ty": {"Scalar": {"Integer": {"Unsigned": "Usize"}}},
+                "attr_info": null
+            }
+        ]),
+        false,
+    );
+    raw["layout"] = serde_json::json!([{
+        "key": "fixture-target",
+        "value": {
+            "size": 16,
+            "align": 8,
+            "variant_layouts": [{"field_offsets": [0, 8]}],
+            "repr": {"repr_algo": "C", "transparent": false}
+        }
+    }]);
+    let mut_raw = serde_json::json!({"Ref": ["Erased", raw_adt.clone(), "Mut"]});
+    let option_ty = option_adt_node(0, mut_raw.clone());
+    let option_mut_ref = serde_json::json!({"Ref": ["Erased", option_ty.clone(), "Mut"]});
+    let dest_ty = option_adt_node(
+        0,
+        serde_json::json!({"Ref": ["Erased", mut_raw.clone(), "Mut"]}),
+    );
+    let (unwind, ret) = window_unwind_and_return_blocks();
+    let as_mut = window_opaque_fun(
+        1,
+        &["core", "option", "<Impl>", "as_mut"],
+        vec![option_mut_ref.clone()],
+        dest_ty.clone(),
+    );
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "niche_option_as_mut"], true),
+        "signature": {"is_unsafe": false, "inputs": [option_mut_ref.clone()], "output": dest_ty.clone()},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 1, "locals": [
+                window_local(0, &dest_ty),
+                window_local(1, &option_mut_ref)
+            ]},
+            "body": [
+                {
+                    "statements": [],
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 1},
+                            "generics": window_empty_generics()
+                        }},
+                        "args": [{"Read": window_place(serde_json::json!({"Local": 1}), &option_mut_ref)}]}, "dest": window_place(serde_json::json!({"Local": 0}), &dest_ty), "target": 2, "on_unwind": 1}}}
+                },
+                unwind,
+                ret
+            ]
+        }}
+    });
+    let llbc = window_llbc(vec![option_enum(0), raw], vec![caller, as_mut]);
+    let graph = crate::test_support::lower_function(&llbc, "niche_option_as_mut")
+        .expect("lower niche Option::as_mut");
+    let as_mut_calls: Vec<String> = window_graph_ops(&graph)
+        .into_iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::Call { target, .. } => {
+                let segs = target.path_segments()?;
+                let path = segs.join("::");
+                if path.ends_with("Option::as_mut")
+                    || path.ends_with("option::Option::as_mut")
+                    || path.ends_with("::as_mut")
+                    || path == "as_mut"
+                {
+                    Some(path)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        as_mut_calls.is_empty(),
+        "niche Option::as_mut is identity; leftover={as_mut_calls:?} graph={}",
         graph.dump()
     );
 }
@@ -33023,11 +33239,11 @@ fn null_or_offset_pointer_return_arms_share_one_value_type() {
     );
 }
 
-/// `typed_items_block_items_base` returns `*mut u8`. `history.py`
-/// `getkind` of a raw `Ptr` is `'int'`. The accessor body is
-/// `llmemory.cast_ptr_to_adr` (Address), not `rffi.CCHARP`.
+/// `typed_items_block_items_base` returns `*mut u8` (`rlist.py` `ll_items`
+/// is `l.items`). The translator collapses that body onto the GC block,
+/// so both return arms and a caller's result stay `Ref`, not `CCHARP`.
 #[test]
-fn typed_items_block_items_base_is_int_bank() {
+fn typed_items_block_items_base_stays_ref_bank() {
     use crate::model::{CallTarget, LinkArg};
 
     let path = crate::runtime_names::artifacts::MAJIT_RLIB_ULLBC;
@@ -33041,10 +33257,8 @@ fn typed_items_block_items_base_is_int_bank() {
         "typed_items_block_items_base returns through two arms; got {arm_tys:?}"
     );
     assert!(
-        arm_tys
-            .iter()
-            .all(|ty| matches!(ty, ValueType::Int | ValueType::Unsigned)),
-        "both return arms must be int-kinded; got {arm_tys:?} graph={}",
+        arm_tys.iter().all(|ty| matches!(ty, ValueType::Ref(_))),
+        "both return arms must be Ref; got {arm_tys:?} graph={}",
         graph.dump()
     );
     let returnblock = graph.returnblock;
@@ -33142,8 +33356,8 @@ fn typed_items_block_items_base_is_int_bank() {
         }
         found = true;
         assert!(
-            matches!(result_ty, ValueType::Int | ValueType::Unsigned),
-            "call result_ty is int-kinded; result_ty={result_ty:?} graph={}",
+            matches!(result_ty, ValueType::Ref(_)),
+            "call result_ty is Ref; result_ty={result_ty:?} graph={}",
             caller_graph.dump()
         );
         let Some(var) = op.result.as_ref() else {
@@ -36867,6 +37081,66 @@ fn equal_size_int_to_float_transmute_stays_residual() {
         1,
         "bank-crossing transmute must retain the residual intrinsic call"
     );
+}
+
+#[test]
+fn equal_size_rawptr_to_fnptr_transmute_aliases() {
+    // `_cffi_backend::cglob` transmutes a data pointer (`*mut u8`) to
+    // `unsafe extern "C" fn`. `history.getkind` banks both a raw `Ptr`
+    // (`rffi.CCHARP`) and `Ptr(FuncType)` as `'int'`. Same-bank equal-size
+    // transmute aliases the input.
+    let llbc = transmute_lowering_fixture();
+    let graph = crate::test_support::lower_function(&llbc, "transmute_rawptr_to_fnptr")
+        .expect("lower rawptr-to-fnptr transmute");
+    let ops: Vec<_> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| block.operations.iter())
+        .collect();
+
+    assert!(
+        !ops.iter().any(|op| {
+            matches!(
+                &op.kind,
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } if segments == &["core", "intrinsics", "transmute"]
+            )
+        }),
+        "same-bank transmute must not stay a residual intrinsic: {ops:?}"
+    );
+    assert!(
+        !ops.iter().any(|op| {
+            matches!(
+                &op.kind,
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } if segments.last().map(String::as_str) == Some("cast_ptr_to_int")
+            )
+        }),
+        "same-bank *mut u8 → fn ptr aliases; ops={ops:?}"
+    );
+    let input = ops
+        .iter()
+        .find_map(|op| match (&op.result, &op.kind) {
+            (Some(result), OpKind::Input { name, .. }) if name == "value" => Some(result),
+            _ => None,
+        })
+        .expect("value input");
+    let returned = graph
+        .blocks
+        .iter()
+        .find_map(|block| {
+            block
+                .exits
+                .iter()
+                .find_map(|link| (link.target == graph.returnblock).then(|| link.args.first()))
+        })
+        .flatten()
+        .and_then(LinkArg::as_variable);
+    assert_eq!(returned, Some(input));
 }
 
 #[test]
@@ -42812,13 +43086,16 @@ fn leftover_f1_index_item_lltype(
                 return None;
             };
             args.iter().find_map(|arg| {
-                let crate::model::LinkArg::Const(c) = arg else {
-                    return None;
+                // The ARRAY is the type argument of an `rffi.cast`, or the
+                // type of the pointer operand of the `direct_ptradd`.
+                let ty = match arg {
+                    crate::model::LinkArg::Const(c) => match &c.value {
+                        ConstValue::LowLevelType(ty) => ty.as_ref().clone(),
+                        _ => return None,
+                    },
+                    crate::model::LinkArg::Value(v) => v.concretetype()?,
                 };
-                let ConstValue::LowLevelType(ty) = &c.value else {
-                    return None;
-                };
-                match ty.as_ref() {
+                match &ty {
                     LowLevelType::Ptr(ptr) => match &ptr.TO {
                         PtrTarget::Array(arr) => Some(arr.OF.clone()),
                         _ => None,
@@ -73072,8 +73349,9 @@ fn raw_u8_call_result_is_ccharp() {
 }
 
 /// `f() -> *mut i8`, `.cast::<u8>()`, then `h(p: *mut u8) -> Vec<u8>`:
-/// the `h` actual is CCHARP produced by `rffi.cast` (`cast_ptr_to_int`
-/// then `cast_int_to_ptr`), not a stamp on `f`'s Ref-banked result.
+/// `f`'s result is the int-kinded address (`history.py` `getkind` of a
+/// raw `Ptr`). The `h` actual is a separate CCHARP result of
+/// `cast_int_to_ptr`, not a stamp on `f`'s result.
 #[test]
 fn raw_i8_cast_to_u8_emits_rffi_cast() {
     let i8_ty = mut_i8_ty_json();
@@ -73134,14 +73412,16 @@ fn raw_i8_cast_to_u8_emits_rffi_cast() {
     let llbc = llbc_with_types("fixture", vec![vec_decl], vec![caller, f, cast, h]);
     let graph = lower_interior(&llbc, "g");
     assert_h_call_actual_is_ccharp(&graph);
+    assert_h_actual_from_rffi_cast_not_f_result(&graph);
 }
 
 /// `fn f(p: *mut i8) -> *mut u8 { p.cast::<u8>() }`: both are the
-/// int-kinded address (`history.py` `getkind` of a raw `Ptr`). The
-/// return aliases `p` and stamps CCHARP (`rffi.py` `CCHARP`).
+/// int-kinded address (`history.py` `getkind` of a raw `Ptr`). The return
+/// is a separate CCHARP result of `cast_int_to_ptr`, so `p` keeps its own
+/// lltype (`rbuiltin.py` `gen_cast`).
 #[test]
 fn raw_i8_method_cast_to_u8_returns_ccharp() {
-    use crate::model::{ConcreteType, LinkArg, getkind};
+    use crate::model::{CallTarget, ConcreteType, LinkArg, OpKind, getkind};
     let i8_ty = mut_i8_ty_json();
     let u8_ty = mut_u8_ty_json();
     let f = interior_caller(
@@ -73191,10 +73471,10 @@ fn raw_i8_method_cast_to_u8_returns_ccharp() {
         .and_then(LinkArg::as_variable)
         .cloned()
         .unwrap_or_else(|| panic!("f returns a value; graph={}", graph.dump()));
-    assert_eq!(
+    assert_ne!(
         returned,
         input,
-        "return aliases the int-kinded address; graph={}",
+        "return is not a ref alias of p; graph={}",
         graph.dump()
     );
     let ct = returned.concretetype();
@@ -73207,6 +73487,119 @@ fn raw_i8_method_cast_to_u8_returns_ccharp() {
         ct.as_ref().map(getkind),
         Some(ConcreteType::Signed),
         "CCHARP getkind is int; graph={}",
+        graph.dump()
+    );
+    let produced_by_rffi_cast = super::resolve_to_producer_op(&graph, &returned)
+        .and_then(|(block_id, idx)| {
+            graph
+                .blocks
+                .iter()
+                .find(|block| block.id == block_id)
+                .and_then(|block| block.operations.get(idx))
+        })
+        .is_some_and(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                result_ty,
+                ..
+            } => {
+                let leaf = segments.last().map(String::as_str);
+                (leaf == Some("cast_int_to_ptr") || leaf == Some("cast"))
+                    && value_type_is_ccharp_bank(result_ty)
+            }
+            _ => false,
+        });
+    assert!(
+        produced_by_rffi_cast,
+        "return is rffi.cast / cast_int_to_ptr onto CCHARP; graph={}",
+        graph.dump()
+    );
+    let saw_cast_ptr_to_int = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .any(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } => segments.last().map(String::as_str) == Some("cast_ptr_to_int"),
+            _ => false,
+        });
+    assert!(
+        !saw_cast_ptr_to_int,
+        "p is already the int-kinded address; graph={}",
+        graph.dump()
+    );
+}
+
+fn assert_h_actual_from_rffi_cast_not_f_result(graph: &FunctionGraph) {
+    use crate::model::{CallTarget, LinkArg, OpKind};
+    let mut f_result = None;
+    let mut h_actual = None;
+    for op in graph.blocks.iter().flat_map(|block| &block.operations) {
+        let OpKind::Call {
+            target: CallTarget::FunctionPath { segments, .. },
+            args,
+            ..
+        } = &op.kind
+        else {
+            continue;
+        };
+        match segments.last().map(String::as_str) {
+            Some("f") => f_result = op.result.clone(),
+            Some("h") => {
+                h_actual = args.first().and_then(LinkArg::as_variable).cloned();
+            }
+            _ => {}
+        }
+    }
+    let f_result = f_result.unwrap_or_else(|| panic!("g calls f; graph={}", graph.dump()));
+    let h_actual = h_actual.unwrap_or_else(|| panic!("g calls h; graph={}", graph.dump()));
+    assert_ne!(
+        f_result,
+        h_actual,
+        "h actual is not a stamp on f's result; graph={}",
+        graph.dump()
+    );
+    // Identity-cast dest conversion emits `rffi.cast` in the cast block;
+    // `h`'s actual may be that result threaded as the next block's inputarg.
+    let produced_by_rffi_cast = super::resolve_to_producer_op(graph, &h_actual)
+        .and_then(|(block_id, idx)| {
+            graph
+                .blocks
+                .iter()
+                .find(|block| block.id == block_id)
+                .and_then(|block| block.operations.get(idx))
+        })
+        .is_some_and(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } => {
+                let leaf = segments.last().map(String::as_str);
+                leaf == Some("cast_int_to_ptr") || leaf == Some("cast")
+            }
+            _ => false,
+        });
+    assert!(
+        produced_by_rffi_cast,
+        "h actual is rffi.cast / cast_int_to_ptr; graph={}",
+        graph.dump()
+    );
+    let saw_cast_ptr_to_int = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .any(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } => segments.last().map(String::as_str) == Some("cast_ptr_to_int"),
+            _ => false,
+        });
+    assert!(
+        !saw_cast_ptr_to_int,
+        "f's result is already the int-kinded address; graph={}",
         graph.dump()
     );
 }
@@ -111463,6 +111856,95 @@ fn setitem_value_reads_enum_payload_option_usize_unflattened() {
         flattened.is_empty(),
         "enum payload Option<usize> must not flatten into int leaves: {flattened:?}; graph={}",
         graph.dump()
+    );
+}
+
+/// Real-LLBC layout: the `__pos_0` seat of `ControlFlow<..., Option<usize>>::Continue`
+/// / `Result<Option<usize>, _>::Ok` is one-word Ref (`descr.py get_type_flag`
+/// FLAG_POINTER). `heaptracker.all_fielddescrs` does not split that seat.
+/// `#[ignore]`d (loads the interpreter ULLBC); run with `--ignored`.
+#[test]
+#[ignore]
+fn setitem_value_enum_payload_option_usize_layout_is_one_word_ref() {
+    use crate::layout::{HeuristicLayoutProvider, LayoutProvider};
+    use majit_ir::descr::ArrayFlag;
+    use majit_ir::value::Type;
+    use std::collections::HashMap;
+
+    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
+    let llbc = crate::test_support::load_ullbc(path);
+    let program = crate::test_support::build_semantic_program_from_llbc(&llbc)
+        .expect("semantic program for interpreter ULLBC");
+    let owners: Vec<String> = program
+        .struct_fields
+        .fields
+        .keys()
+        .filter(|k| {
+            let k = k.as_str();
+            k.contains("Option<usize>") && (k.contains("::Continue") || k.contains("::Ok"))
+        })
+        .cloned()
+        .collect();
+    assert!(
+        !owners.is_empty(),
+        "expected ControlFlow::Continue or Result::Ok intern keys with Option<usize>; sample={:?}",
+        program
+            .struct_fields
+            .fields
+            .keys()
+            .filter(|k| k.contains("Option<usize>"))
+            .take(16)
+            .collect::<Vec<_>>()
+    );
+    let pair_fields = crate::layout::provider_pair_fields(&program.struct_fields);
+    let provider = HeuristicLayoutProvider::from_struct_fields(
+        &pair_fields,
+        &program.known_struct_names,
+        &HashMap::new(),
+        &program.raw_alloc_flavor_structs,
+    );
+    let word = crate::layout::target_word_size();
+    let mut saw_ref_seat = false;
+    for owner in &owners {
+        let Some(layout) = provider.get_struct_layout(owner) else {
+            continue;
+        };
+        let Some(pos0) = layout.fields.iter().find(|field| field.name == "__pos_0") else {
+            continue;
+        };
+        let intern_ty = program
+            .struct_fields
+            .intern_field_rows(owner)
+            .and_then(|rows| rows.iter().find(|row| row.name == "__pos_0"))
+            .map(|row| row.ty.as_str());
+        let option_usize_seat = intern_ty.is_some_and(|ty| {
+            crate::front::result_exc::option_of_word_integer_spelling(ty)
+                || ty.contains("Option<usize>")
+        });
+        if !option_usize_seat {
+            continue;
+        }
+        assert_eq!(
+            pos0.flag,
+            ArrayFlag::Pointer,
+            "owner={owner} intern={intern_ty:?} layout={:?}",
+            layout.fields
+        );
+        assert_eq!(pos0.field_type, Type::Ref);
+        assert_eq!(pos0.size, word);
+        assert!(
+            layout
+                .fields
+                .iter()
+                .all(|field| field.name != "__pos_0.__discriminant"),
+            "owner={owner} flattened disc leaf: {:?}",
+            layout.fields
+        );
+        saw_ref_seat = true;
+    }
+    assert!(
+        saw_ref_seat,
+        "no one-word Ref __pos_0 Option<usize> seat on {owners:?}"
     );
 }
 

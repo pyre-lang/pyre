@@ -3402,14 +3402,6 @@ pub(crate) fn const_ref_slots_from_pc_exact(jitcode_index: i32, pc: i32) -> Vec<
     })
 }
 
-/// Return the post-regalloc Ref-bank colors of the portal red args
-/// (`pypy/module/pypyjit/interp_jit.py reds = ['frame', 'ec']`) for
-/// the registered jitcode at `jitcode_index`. Both are `u16::MAX` for skeletons.
-///
-/// Used by per-code dispatch and reconstructed inline callees to seed the
-/// frame/ec colors from the current MIFrame's own red inputs. Root bridge
-/// setup keeps `ec` in its second root inputarg, outside the resumed
-/// MIFrame's semantic register bank.
 /// Recover the portal `ec` red for a bridge.
 ///
 /// The translated portal jitcode is installed with degenerate
@@ -3417,9 +3409,9 @@ pub(crate) fn const_ref_slots_from_pc_exact(jitcode_index: i32, pc: i32) -> Vec<
 /// lookup below is usually empty. The peel still carries `ec` as a
 /// loop-carried red; when the failing guard snapshotted that box it
 /// sits in `fail_values` and must be rebound as the matching bridge
-/// inputarg. A residual `getexecutioncontext` would leave a Call after
-/// opt; a missing box becomes `OpRef::NONE` and `close_bridge` panics
-/// in `arg_to_box`.
+/// inputarg. Without one the bridge reads its own thread's context; a
+/// missing box would become `OpRef::NONE` and `close_bridge` panics in
+/// `arg_to_box`.
 fn recover_bridge_execution_context(
     ctx: &mut majit_metainterp::TraceCtx,
     portal_ec_reg: u16,
@@ -3452,9 +3444,22 @@ fn recover_bridge_execution_context(
             return op;
         }
     }
-    ctx.const_ref(ec_ptr)
+    // `reds = ['frame', 'ec']`: the bridge runs on whichever thread fails the
+    // guard, so an `ec` the resume data does not carry is read when the bridge
+    // runs, not folded to the recording thread's.
+    let ec = crate::helpers::emit_current_execution_context(ctx, "ExecutionContext::Bridge");
+    ctx.try_set_opref_concrete(ec, majit_ir::Value::Ref(majit_ir::GcRef(ec_ptr as usize)));
+    ec
 }
 
+/// Return the post-regalloc Ref-bank colors of the portal red args
+/// (`pypy/module/pypyjit/interp_jit.py reds = ['frame', 'ec']`) for
+/// the registered jitcode at `jitcode_index`. Both are `u16::MAX` for skeletons.
+///
+/// Used by per-code dispatch and reconstructed inline callees to seed the
+/// frame/ec colors from the current MIFrame's own red inputs. Root bridge
+/// setup keeps `ec` in its second root inputarg, outside the resumed
+/// MIFrame's semantic register bank.
 pub fn portal_red_regs_at(jitcode_index: i32) -> (u16, u16) {
     ensure_finish_setup();
     METAINTERP_SD.with(|r| {
@@ -9383,8 +9388,8 @@ impl PyreSym {
                 // Static fields inputargs at FIRST_VABLE_SCALAR_IDX..+NUM_VABLE_SCALARS.
                 // virtualizable_boxes carries vable static fields only — non-vable
                 // extra reds (e.g. `ec`) sit between frame and vable scalars in the
-                // inputarg space (`pyjitpl.py:2957 redboxes` then `:2964
-                // + virtualizable_boxes`) and never enter the shadow. Per-slot
+                // inputarg space (`pyjitpl.py reached_loop_header`: `redboxes`
+                // then `+ virtualizable_boxes`) and never enter the shadow. Per-slot
                 // type follows `info.static_fields[i].field_type` so the OpRef
                 // variant matches RPython's BoxInt/BoxRef inputarg classes.
                 let scalar_oprefs: Vec<OpRef> = (0..num_vable_scalars)

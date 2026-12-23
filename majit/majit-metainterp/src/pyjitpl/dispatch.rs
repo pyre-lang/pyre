@@ -3711,6 +3711,23 @@ where
         }
     }
 
+    /// `metainterp.last_exc_value` at the end of a walk. The field is a copy
+    /// the collector does not see; `last_exception_box` is the same exception
+    /// and is forwarded. `clear_exception` nulls only the field, so a null
+    /// field means there is no exception, whatever the box holds.
+    pub(super) fn live_last_exc_value(&self, ctx: &TraceCtx) -> i64 {
+        if self.last_exception_value == 0 {
+            return 0;
+        }
+        match self
+            .last_exception_box
+            .and_then(|exc_box| ctx.concrete_of_opref(exc_box))
+        {
+            Some(Value::Ref(majit_ir::GcRef(ptr))) if ptr != 0 => ptr as i64,
+            _ => self.last_exception_value,
+        }
+    }
+
     fn unwind_to_exception_handler(&mut self, ctx: &mut TraceCtx) -> TraceAction {
         const SIZE_LIVE_OP: usize = majit_jitcode::liveness::OFFSET_SIZE + 1;
 
@@ -6386,9 +6403,11 @@ fn publish_walk_abort_handoff_from_frames(
         // Leave `symbolic_residual_abort` set when declining conversion:
         // `stage_switch_to_blackhole` must not convert a leftover
         // `MetaInterp.framestack` (`reject_unresolved_call` LeaveFrame).
+        let refused_before_call = std::mem::replace(&mut ctx.residual_refused_before_call, false);
         if ctx.symbolic_residual_abort && !crate::take_residual_committed() {
             return;
         }
+        ctx.symbolic_residual_abort = false;
         // `pyjitpl.py run_blackhole_interp_to_cancel_tracing` CRNs from
         // the merge the blackhole reaches, not the aborted walk's start
         // `greenboxes` (`last_mp_green_pc` / `current_merge_points[0]`).
@@ -6493,7 +6512,21 @@ fn publish_walk_abort_handoff_from_frames(
         let abort_after_panic = std::mem::replace(&mut ctx.abort_after_panic, false);
         if !abort_after_panic && stub_resume_pc.is_none() {
             if let Some(top) = frames.frames.last_mut() {
-                top.pc = snap_pc_to_instruction_start(top);
+                // A residual call refused before it ran left its result
+                // register unwritten, so the decoded continuation is not a
+                // resume position: `blackhole.py setposition` there reads
+                // the stale register. Resume at the call itself, as
+                // `refuse_unexecuted_recursive_call` does; the blackhole's
+                // `reject_unresolved_call` then declines the same target.
+                if refused_before_call {
+                    // `run_blackhole_interp_to_cancel_tracing` resumes at `code_cursor`;
+                    // both must name the call that never ran, as in
+                    // `refuse_unexecuted_recursive_call`.
+                    top.pc = top.last_opcode_position;
+                    top.code_cursor = top.last_opcode_position;
+                } else {
+                    top.pc = snap_pc_to_instruction_start(top);
+                }
             }
             ctx.aborted_framestack = Some(std::mem::take(frames));
             ctx.aborted_last_exc_value = last_exc_value;
@@ -6685,6 +6718,7 @@ where
         TraceAction::Continue => machine.run_to_end(ctx, sym, runtime),
         other => other,
     };
+    let last_exc_value = machine.live_last_exc_value(ctx);
     drop(machine);
     publish_walk_abort_handoff(ctx, &action, &mut standalone, last_exc_value);
     action
@@ -7589,7 +7623,7 @@ mod tests {
         frame.pc = 0;
         standalone.frames.push(frame);
 
-        publish_walk_abort_handoff(&mut ctx, &TraceAction::Abort, &mut standalone);
+        publish_walk_abort_handoff(&mut ctx, &TraceAction::Abort, &mut standalone, 0);
         assert!(
             ctx.aborted_framestack.is_none(),
             "a refused residual must not convert the live framestack",

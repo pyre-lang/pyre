@@ -7,11 +7,11 @@
 //! types for the generic LLBC meta-tracer, via [`ExtendJitState`]'s
 //! [`JitState`] implementation.
 //!
-//! * [`ExtendSym`] — the extracted `reds='auto'` of the split portal, in
-//!   merge-point Int order: `save_point`, `items_slot`, `root_base`,
-//!   count `i`. The source pins `[w_iterator, w_list, greenkey]` matching
-//!   [`crate::unpack_state::UnpackSym`]. `split_portal` copies the loop to
-//!   `list_extend_portal_portal`.
+//! * [`ExtendSym`] — the extracted `reds='auto'` of the split portal:
+//!   `root_base`, `items_slot`, the loop-carried append count `i`, and
+//!   `RootScope.save_point`. The source pins `[w_iterator, w_list, greenkey]`
+//!   matching [`crate::unpack_state::UnpackSym`]. `split_portal` copies the
+//!   loop to `list_extend_portal_portal`.
 //! * [`ExtendJitState`] — `Meta = PyreMeta`, `Sym = ExtendSym`, `Env = PyreEnv`.
 //!
 //! `strategy_type` is an Int green. Upstream `type(w_list.strategy)` is the
@@ -37,8 +37,8 @@ pub const LIST_EXTEND_JD_INDEX: usize = 4;
 /// `listobject.py` `reds='auto'` names the Python objects `w_list` and
 /// `w_iterator` and the count `i`. The extracted Rust portal cannot keep
 /// those objects as traced locals, so they live on the shadow stack and
-/// `reds='auto'` names `save_point`, `items_slot`, `root_base`, and `i`
-/// in that extracted merge-point order. JUMP / enter must match those banks.
+/// `reds='auto'` names `root_base`, `items_slot`, `i`, and
+/// `RootScope.save_point`. JUMP / enter must match the extracted banks.
 pub struct ExtendSym {
     /// `listobject.py` `jit_merge_point(strategy_type=type(w_list.strategy))`.
     pub strategy_type: i64,
@@ -75,10 +75,10 @@ impl JitCodeSym for ExtendSym {
             self.save_point = op;
         }
         if let Some(&(op, _)) = redboxes.get(1) {
-            self.items_slot = op;
+            self.root_base = op;
         }
         if let Some(&(op, _)) = redboxes.get(2) {
-            self.root_base = op;
+            self.items_slot = op;
         }
         if let Some(&(op, _)) = redboxes.get(3) {
             self.count = op;
@@ -106,15 +106,15 @@ pub fn jd3_root_base() -> i64 {
 
 /// Loop-carried reds in merge-point bank order (four Ints).
 ///
-/// Extracted `list_extend_portal_portal` Ints are save_point, items_slot
-/// (`root_base + 1`), root_base, count. `reds='auto'` live-in after the
-/// root-bracket strip emits that order; `save_point == root_base` because
-/// `pin_roots` follows `push_roots` with nothing in between.
+/// `jtransform.py` `sort_vars` keeps declaration order when every red is
+/// the int bank. The portal declares `_roots` / `root_base` / `list_slot`
+/// / `i`, so the extracted registers are save_point, root_base, list_slot,
+/// count.
 pub fn jd3_live_values_at(root_base: i64, count: i64) -> Vec<Value> {
     vec![
         Value::Int(root_base),
-        Value::Int(root_base + 1),
         Value::Int(root_base),
+        Value::Int(root_base + 1),
         Value::Int(count),
     ]
 }
@@ -158,15 +158,15 @@ pub fn list_extend_resolve_jit_cell(
 impl ExtendJitState {
     /// jd4 (`_do_extend_jitdriver`) portal descriptor.
     /// `listobject.py` `greens=['strategy_type', 'greenkey'], reds='auto'`.
-    /// The extracted body names `save_point`, `items_slot`, `root_base`,
-    /// and `i`.
+    /// The extracted body names `root_base`, `items_slot`, `i`, and
+    /// `RootScope.save_point`.
     pub fn list_extend_driver_descriptor() -> JitDriverStaticData {
         let mut sd = JitDriverStaticData::new(
             vec![("strategy_type", Type::Int), ("greenkey", Type::Ref)],
             vec![
                 ("save_point", Type::Int),
-                ("items_slot", Type::Int),
                 ("root_base", Type::Int),
+                ("items_slot", Type::Int),
                 ("count", Type::Int),
             ],
         );
@@ -213,8 +213,8 @@ impl JitState for ExtendJitState {
             strategy_type: 0,
             greenkey: PY_NULL,
             save_point: OpRef::input_arg_typed(0, Type::Int),
-            items_slot: OpRef::input_arg_typed(1, Type::Int),
-            root_base: OpRef::input_arg_typed(2, Type::Int),
+            root_base: OpRef::input_arg_typed(1, Type::Int),
+            items_slot: OpRef::input_arg_typed(2, Type::Int),
             count: OpRef::input_arg_typed(3, Type::Int),
         }
     }
@@ -229,7 +229,7 @@ impl JitState for ExtendJitState {
     }
 
     fn collect_jump_args(sym: &Self::Sym) -> Vec<OpRef> {
-        vec![sym.save_point, sym.items_slot, sym.root_base, sym.count]
+        vec![sym.save_point, sym.root_base, sym.items_slot, sym.count]
     }
 
     fn validate_close(sym: &Self::Sym, meta: &Self::Meta) -> bool {

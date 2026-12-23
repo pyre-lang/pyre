@@ -12413,15 +12413,7 @@ impl FunctionGraph {
             target,
             self.name,
         );
-        // A Call is a MIR terminator; the successor Discriminant reads
-        // these inputargs. Stamp an empty `concretetype` from the link
-        // arg (`rtyper.py` `setconcretetype` on the merge Variable).
-        let inputargs = self.block(target).inputargs.clone();
-        for (dst, src) in inputargs.iter().zip(args.iter()) {
-            if dst.concretetype().is_none() {
-                dst.set_concretetype(src.concretetype());
-            }
-        }
+        self.inherit_inputarg_concretetypes_from_vars(target, &args);
         let link = Link::from_variables(self, args, target, None);
         self.set_control_flow_metadata(block, None, vec![link]);
     }
@@ -28955,6 +28947,34 @@ mod tests {
             FunctionGraph::concretetype_of(&phi),
             ConcreteType::Signed,
             "successor inputarg carries the link arg's Signed bindingrepr"
+        );
+    }
+
+    /// `create_block_with_arg_vars` mints Unknown; `set_goto` fills the
+    /// matching inputarg from a Signed source and does not overwrite a
+    /// cell that is already set.
+    #[test]
+    fn set_goto_inherits_concretetype_onto_unknown_inputargs() {
+        let mut graph = FunctionGraph::new("inherit_inputarg");
+        let pred = graph.create_block();
+        let src = graph.alloc_value_var_with_type(ConcreteType::Signed);
+        let (succ, inputs) = graph.create_block_with_arg_vars(1);
+        assert_eq!(
+            FunctionGraph::concretetype_of(&inputs[0]),
+            ConcreteType::Unknown
+        );
+        graph.set_goto(pred, succ, vec![src]);
+        assert_eq!(
+            FunctionGraph::concretetype_of(&graph.block(succ).inputargs[0]),
+            ConcreteType::Signed
+        );
+        let pred2 = graph.create_block();
+        let other = graph.alloc_value_var_with_type(ConcreteType::Float);
+        graph.set_goto(pred2, succ, vec![other]);
+        assert_eq!(
+            FunctionGraph::concretetype_of(&graph.block(succ).inputargs[0]),
+            ConcreteType::Signed,
+            "fill-only inherit must not overwrite a stamped inputarg"
         );
     }
 

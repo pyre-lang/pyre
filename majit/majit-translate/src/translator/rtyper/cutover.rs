@@ -6724,30 +6724,6 @@ const RUNTIME_RESIDUAL_EXTERNALS: &[(&[&str], &[&str], Option<&[LowLevelType]>, 
         Some(&[]),
         LowLevelType::Address,
     ),
-    // Compiled-loop CRN park helpers (`pyjitpl.py` `_establish_nullity`).
-    // They live in `pyre-jit-trace`, outside the interpreter minting
-    // closure, so `eval_loop_jit` residualizes them
-    // (`extfunc.py` `register_external` / `rlib/jit.py` `dont_look_inside`).
-    (
-        &[
-            "pyre_jit_trace",
-            "jitcode_dispatch",
-            "rewind_foriter_cache_park",
-        ],
-        &["frame"],
-        None,
-        LowLevelType::Bool,
-    ),
-    (
-        &[
-            "pyre_jit_trace",
-            "jitcode_dispatch",
-            "push_resume_send_none_if_parked",
-        ],
-        &["frame"],
-        None,
-        LowLevelType::Bool,
-    ),
 ];
 
 /// True when `segments` is a [`NO_EFFECT_EXTERNALS`] path.
@@ -10634,6 +10610,7 @@ fn run_two_phase_prepass_inner(
         call_registry,
         function_graphs,
         builtin_wrapper_graphs,
+        fastfunc_2_graphs,
         &mut lazy_regular.phase_a_reasons.borrow_mut(),
     );
 
@@ -29962,18 +29939,6 @@ mod tests {
             ["majit_gc", "shadow_stack", "slot_from_cached"].as_slice(),
             ["majit_gc", "shadow_stack", "cache_root_stack_slot"].as_slice(),
             ["majit_gc", "shadow_stack", "shadow_stack_slot"].as_slice(),
-            [
-                "pyre_jit_trace",
-                "jitcode_dispatch",
-                "rewind_foriter_cache_park",
-            ]
-            .as_slice(),
-            [
-                "pyre_jit_trace",
-                "jitcode_dispatch",
-                "push_resume_send_none_if_parked",
-            ]
-            .as_slice(),
         ] {
             assert!(
                 registry

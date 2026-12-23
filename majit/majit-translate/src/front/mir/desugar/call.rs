@@ -413,7 +413,7 @@ impl<'a> Lowering<'a> {
         self.owner_root_reroot = self.owner_root_reroot_call(mir_bb, &call, dest_local)?;
         let rerooted = self.owner_root_reroot.is_some();
 
-        // The call result kind is `FUNC.RESULT` (`call.py:222`): the
+        // The call result kind is `FUNC.RESULT` (`call.py getcalldescr`): the
         // callee FunDecl output after substitution (`dest_class_ty`).
         // An unused dest can be the unit dummy while the callee still
         // returns `usize`; RPython still carries a typed `op.result`
@@ -3633,10 +3633,10 @@ impl<'a> Lowering<'a> {
                 }
                 // `Option::as_ref` / `Option::as_mut` / `Option::<&T>::copied` /
                 // `Option::<T>::cloned` on an `Option` receiver are identities
-                // in the lifted value model: `T` and `&T` / `&mut T` are the same
-                // value word and the Option tag is unchanged.  Alias the destination
-                // instead of emitting a method call the rtyper cannot route on
-                // the foreign Option receiver.
+                // in the lifted value model: `T` and `&T` / `&mut T` are the
+                // same value word and the Option tag is unchanged.  Alias the
+                // destination instead of emitting a method call the rtyper
+                // cannot route on the foreign Option receiver.
                 if args.len() == 1
                     && self.is_option_value_identity(&reg, first_arg_ty.as_ref(), &call.dest.ty)
                 {
@@ -8376,12 +8376,16 @@ impl<'a> Lowering<'a> {
                 // `core::slice::<Impl>::reverse` — `[T]` has no classdef.
                 let (segments, method_hint) =
                     if args.len() == 1 && is_core_slice_reverse(&original_matcher_segments) {
-                        match arg_locals
-                            .first()
-                            .copied()
-                            .flatten()
-                            .and_then(|local| local_is_rust_vec_deref(self.body, self.llbc, local))
-                        {
+                        match arg_locals.first().copied().flatten().and_then(|local| {
+                            local_is_rust_vec_deref(self.body, self.llbc, local).or_else(|| {
+                                // A whole-list view already lowered to an
+                                // object-Vec header has no Rust-typed deref
+                                // provenance; it is the Ref instance of the
+                                // same `ll_reverse`.
+                                self.local_is_object_vec_header(local)
+                                    .then_some(majit_ir::rvec::VecItemKind::Ref)
+                            })
+                        }) {
                             Some(kind) => (
                                 rust_vec_helper_segments(majit_ir::rvec::VecOp::Reverse, kind),
                                 None,

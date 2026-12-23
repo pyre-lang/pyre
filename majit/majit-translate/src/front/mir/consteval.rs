@@ -1858,53 +1858,6 @@ pub(in crate::front::mir) fn local_assigned_operand(
     None
 }
 
-/// Fields of a type that only materialises as immutable statics, and whose
-/// every field is a prebuilt scalar (fnptr / `Option<fnptr>` / integer /
-/// fieldless enum / `Option<fieldless enum>`), are class-level
-/// `_immutable_fields_` (`rclass.py _parse_field_list`). A type tree that
-/// contains `UnsafeCell` / `Cell` / `sync::atomic` is interior-mutable and
-/// stays off this harvest.
-pub(crate) fn harvest_immutable_fields_from_immutable_statics(
-    llbc: &Llbc,
-) -> std::collections::HashMap<String, Vec<(String, crate::model::ImmutableRank)>> {
-    let mut out = std::collections::HashMap::new();
-    for g in llbc.iter_global_decls() {
-        if !immutable_static_is_prebuilt_table(llbc, g) {
-            continue;
-        }
-        let Some(type_id) = global_decl_adt_id(llbc, g) else {
-            continue;
-        };
-        let Some(td) = llbc.type_by_id(type_id) else {
-            continue;
-        };
-        let TypeDeclKind::Struct(fields) = &td.kind else {
-            continue;
-        };
-        let entries: Vec<(String, crate::model::ImmutableRank)> = fields
-            .iter()
-            .enumerate()
-            .map(|(index, field)| {
-                let name = field
-                    .name
-                    .clone()
-                    .unwrap_or_else(|| majit_charon_reader::ullbc::positional_field_name(index));
-                (name, crate::model::ImmutableRank::Immutable)
-            })
-            .collect();
-        let path = td.item_meta.name_path();
-        let stripped = strip_crate_prefix(&path);
-        let leaf = stripped
-            .rsplit("::")
-            .next()
-            .unwrap_or(stripped.as_str())
-            .to_string();
-        out.entry(leaf).or_insert_with(|| entries.clone());
-        out.entry(stripped).or_insert(entries);
-    }
-    out
-}
-
 pub(in crate::front::mir) fn field_ty_is_prebuilt_immutable(ty: &TyRef, llbc: &Llbc) -> bool {
     if tyref_option_payload_is_fn_ptr(ty, llbc) || tyref_option_fieldless_niche(ty, llbc).is_some()
     {

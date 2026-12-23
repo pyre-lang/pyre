@@ -2340,8 +2340,24 @@ fn emit_helper_call_target_fn(
             continue;
         }
         if let FnArg::Receiver(recv) = arg {
-            let Some(converted) = helper_arg_from_i64(&arg_ident, &recv.ty) else {
-                return Ok(None);
+            // `&mut self` is the address of the caller's `MutRef` cell, which
+            // `helper_arg_from_i64` dereferences for every type.
+            let converted = if let Type::Reference(reference) = recv.ty.as_ref()
+                && reference.mutability.is_none()
+            {
+                let elem = &reference.elem;
+                quote! {{
+                    use ::majit_ir::helper_fnaddr::BorrowResidualReceiver as _;
+                    let __majit_receiver = ::majit_ir::helper_fnaddr::ResidualReceiver::<#elem>(
+                        ::core::marker::PhantomData,
+                    );
+                    unsafe { (&__majit_receiver).borrow_receiver(&#arg_ident) }
+                }}
+            } else {
+                let Some(converted) = helper_arg_from_i64(&arg_ident, &recv.ty) else {
+                    return Ok(None);
+                };
+                converted
             };
             wrapper_params.push(quote! { #arg_ident: i64 });
             converted_args.push(converted.clone());
@@ -6799,7 +6815,11 @@ mod tests {
             ),
             "{text}"
         );
-        assert!(text.contains("* const Self"), "{text}");
+        assert!(
+            text.contains("ResidualReceiver :: < Self >"),
+            "`Self` decides whether the word is the handle or the object address: {text}"
+        );
+        assert!(text.contains("borrow_receiver (& __majit_arg_0)"), "{text}");
         assert!(text.contains("Self :: _orig_leaf_unlikely_name"), "{text}");
         assert!(
             text.contains("((__majit_arg_1) as usize) as * mut VersionTag"),

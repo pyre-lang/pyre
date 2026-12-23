@@ -12244,14 +12244,40 @@ impl<'a> LowerContext<'a> {
             &raw_alloc_flavor_structs,
         ));
         llbc.register_raw_alloc_flavor_paths(raw_alloc_flavor_structs.iter().cloned());
-        let (_, _, mut struct_fields, enum_variant_by_discriminant, _, struct_field_attrs, _, _) =
-            derive_program_metadata(
-                llbc,
-                &gc_struct_ids,
-                &immutable_fields,
-                &raw_alloc_flavor_structs,
-                llbc_exception_class_hints(llbc),
-            );
+        let exception_class_hints = llbc_exception_class_hints(llbc);
+        let (
+            _,
+            _,
+            mut struct_fields,
+            enum_variant_by_discriminant,
+            _,
+            struct_field_attrs,
+            mut exact_layouts,
+            mut struct_ids,
+        ) = derive_program_metadata(
+            llbc,
+            &gc_struct_ids,
+            &immutable_fields,
+            &raw_alloc_flavor_structs,
+            exception_class_hints,
+        );
+        let tombstoned_leaves = tombstoned_leaves_of(llbc);
+        let ref_enum_insts =
+            collect_ref_enum_instantiations(llbc, &gc_struct_ids, None, None, &tombstoned_leaves);
+        let mut inline_variant_fields = Vec::new();
+        register_ref_enum_instantiation_rows(
+            llbc,
+            &ref_enum_insts,
+            &enum_variant_by_discriminant,
+            &mut struct_fields,
+            &mut struct_ids,
+            &gc_struct_ids,
+            exception_class_hints,
+            &mut exact_layouts,
+            &mut inline_variant_fields,
+            &tombstoned_leaves,
+            &raw_alloc_flavor_structs,
+        );
         // Same harvest `CrateLoweringState::new` runs, so a stand-alone
         // lowering sees this artefact's bodies before
         // `refuse_borrowed_transparent_scalar_residual`.
@@ -12964,9 +12990,9 @@ pub use self::consteval::link_transparent_scalar_types;
 pub(crate) use self::consteval::register_ambiguous_impl_foldable_const_lits;
 pub(crate) use self::consteval::{
     attach_foldable_const_lits, discover_foldable_const_lits, discover_raw_struct_paths,
-    discover_transparent_scalar_kinds, harvest_immutable_fields_from_immutable_statics,
-    harvest_named_const_folds, push_named_const_folds, register_foldable_const_lits,
-    transparent_scalar_inner_value_for_path, type_flag_for_external_transparent_scalar,
+    discover_transparent_scalar_kinds, harvest_named_const_folds, push_named_const_folds,
+    register_foldable_const_lits, transparent_scalar_inner_value_for_path,
+    type_flag_for_external_transparent_scalar,
 };
 pub use self::desugar::callee::discover_fnptr_field_families;
 pub(crate) use self::desugar::callee::{
@@ -13750,7 +13776,7 @@ fn lower_unstructured_body(
                 &mut lo.graph,
                 struct_field_attrs,
                 false,
-                &expand_inline_struct,
+                &expand_inline_field_before_result_exc,
                 func_hints,
             )?;
         }
@@ -14370,7 +14396,7 @@ fn lower_unstructured_body(
             &mut lo.graph,
             struct_field_attrs,
             true,
-            &expand_inline_struct,
+            &expand_inline_field,
             func_hints,
         )?;
         // `removeassert.py` melt of abort-bound `format!` / `assert_eq!`
@@ -14440,7 +14466,7 @@ fn lower_unstructured_body(
                 &mut lo.graph,
                 struct_field_attrs,
                 true,
-                &expand_inline_struct,
+                &expand_inline_field,
                 func_hints,
             )?;
         }

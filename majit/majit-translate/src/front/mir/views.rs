@@ -9662,6 +9662,50 @@ pub(in crate::front::mir) fn tyref_is_rust_vec_header(ty: &TyRef, llbc: &Llbc) -
     tyref_rust_vec_layout(ty, llbc).is_some()
 }
 
+/// By-value `alloc::vec::Vec<_>`. `tyref_is_vec_value` peels `Ref` via
+/// `strip_ty_wrappers` / `adt_path_of_tyref`; this checks the node's own
+/// top-level Adt (`vec_layout::field_layout_is_inline_vec`). A borrowed
+/// Vec is a one-word nullable pointer, not the inline header.
+fn tyref_is_by_value_vec_adt(ty: &TyRef, llbc: &Llbc) -> bool {
+    let Some(node) = tyref_node(ty, llbc).and_then(|n| strip_ty_indirections(n, llbc)) else {
+        return false;
+    };
+    if node
+        .as_object()
+        .is_some_and(|obj| obj.contains_key("Ref") || obj.contains_key("RawPtr"))
+    {
+        return false;
+    }
+    adt_node_def_id(node)
+        .and_then(|id| llbc.type_by_id(id))
+        .is_some_and(|td| td.item_meta.name_path_str() == "alloc::vec::Vec")
+}
+
+/// `Option<Cow<str-family>>` or by-value `Option<Vec<T>>` of any item:
+/// native residual ABI is the payload's 24-byte header with a scalar
+/// niche in word 0 (`host_tag.rs` / `vec_header_layout` cap niche;
+/// `GcRef::NO_CONCRETE` for Cow). JIT-local `Option<Vec<T>>` stays a
+/// tagged enum (`tyref_is_niche_option` is false). Discriminant of a GC
+/// field peels to the parent first word as Int (`signature.py`
+/// `has_kwarg`). The Option tag is the cap niche
+/// (`vec_layout::option_none_cap_niche`). A borrowed Vec is a one-word
+/// nullable pointer, not the inline header.
+pub(in crate::front::mir) fn tyref_is_option_of_header_niche(ty: &TyRef, llbc: &Llbc) -> bool {
+    crate::front::result_exc::tyref_option_payload(ty, llbc).is_some_and(|payload| {
+        tyref_is_cow_str(&payload, llbc) || tyref_is_by_value_vec_adt(&payload, llbc)
+    })
+}
+
+/// By-value `Option<Vec<T>>` of any item. Native layout is the Vec
+/// header itself (`field_layout_is_inline_vec` of the payload); the
+/// Option tag is the cap niche (`vec_layout::option_none_cap_niche`),
+/// not a separate `__discriminant` word. A borrowed Vec is a one-word
+/// nullable pointer, not the inline header.
+pub(in crate::front::mir) fn tyref_is_option_of_inline_vec(ty: &TyRef, llbc: &Llbc) -> bool {
+    crate::front::result_exc::tyref_option_payload(ty, llbc)
+        .is_some_and(|payload| tyref_is_by_value_vec_adt(&payload, llbc))
+}
+
 /// Item kind of an `alloc::vec::Vec<T>` whose items are one word — by value,
 /// behind a borrow, or behind a raw pointer, all of which the translator
 /// represents as the address of the raw `{ptr, len, cap}` header
@@ -9980,6 +10024,20 @@ pub(in crate::front::mir) fn rust_vec_item_kind_of_item_node(
         };
     }
     majit_ir::rvec::vec_item_kind_for_spelling(&spelling, crate::layout::target_word_size())
+}
+
+/// [`tyref_rust_vec_item_kind`] for a `Vec` held by value, whose three
+/// header words live inline in the owner. A borrowed or raw-pointer `Vec`
+/// is one pointer word.
+pub(in crate::front::mir) fn tyref_inline_rust_vec_item_kind(
+    ty: &TyRef,
+    llbc: &Llbc,
+) -> Option<majit_ir::rvec::VecItemKind> {
+    let obj = tyref_node(ty, llbc)?.as_object()?;
+    if obj.contains_key("Ref") || obj.contains_key("RawPtr") {
+        return None;
+    }
+    tyref_rust_vec_item_kind(ty, llbc)
 }
 
 /// Item spelling of [`tyref_rust_vec_projection`]'s `Vec` (`usize`, `i64`,

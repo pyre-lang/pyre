@@ -100,6 +100,11 @@ pub struct LlbcFnCatalogEntry {
     /// the Impl item could not be named in Rust.
     pub impl_callable: bool,
     pub(crate) nullable_str_enum_args: Vec<Option<crate::front::mir::NullableStrEnum>>,
+    /// Parallel to the signature inputs: [`tyref_packs_instance_bits`].
+    pub(crate) args_pack_instance_bits: Vec<bool>,
+    /// [`tyref_packs_instance_bits`] of the result (`Ok` payload of a
+    /// `Result`).
+    pub(crate) ret_packs_instance_bits: bool,
 }
 
 /// Return side of a catalogued FunDecl.
@@ -148,6 +153,16 @@ pub fn catalog_from_llbc(llbc: &Llbc) -> Vec<LlbcFnCatalogEntry> {
             .collect();
         let ret_rust_type = shim_return_ty(&fd.signature.output, llbc)
             .filter(|ret| rust_ty_catalog_ok(&ret.rust_type) || ret.rust_type == "()");
+        let args_pack_instance_bits = fd
+            .signature
+            .inputs
+            .iter()
+            .map(|ty| tyref_packs_instance_bits(ty, llbc))
+            .collect();
+        let ret_packs_instance_bits = match tyref_result_args(&fd.signature.output, llbc) {
+            Some((ok, _)) => tyref_packs_instance_bits(&ok, llbc),
+            None => tyref_packs_instance_bits(&fd.signature.output, llbc),
+        };
         entries.push(LlbcFnCatalogEntry {
             path,
             lookup_path,
@@ -161,6 +176,8 @@ pub fn catalog_from_llbc(llbc: &Llbc) -> Vec<LlbcFnCatalogEntry> {
             ret_rust_type,
             impl_callable,
             nullable_str_enum_args,
+            args_pack_instance_bits,
+            ret_packs_instance_bits,
         });
     }
     entries
@@ -279,6 +296,138 @@ fn alias_inner(body: &serde_json::Value) -> &serde_json::Value {
     body.get("aliased_ty").unwrap_or(body)
 }
 
+/// Whether the residual converters would move the native bits of `ty` where
+/// an `'r'` word names an instance.
+///
+/// `residual_value_to_word` / `residual_word_to_value` copy a value of at
+/// most one word into the ABI word. For a pointer newtype those bits are
+/// the instance address. A struct, tuple or payload enum that holds no
+/// pointer is a `malloc`ed `GcStruct` on the translated side (`rclass.py`
+/// `InstanceRepr`, `rtuple.py` `TupleRepr`), so its field bits are not an
+/// address: `EvalActivationGuard { armed: true }` would reach
+/// `getfield(armed)` as the pointer `1`.
+fn tyref_packs_instance_bits(ty: &TyRef, llbc: &Llbc) -> bool {
+    let Some(body) = tyref_body(ty, llbc).and_then(|body| peel_tyexpr(body, llbc)) else {
+        return false;
+    };
+    let Some(adt) = body.get("Adt").and_then(serde_json::Value::as_object) else {
+        return false;
+    };
+    if let Some(td) = adt
+        .get("id")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|id| llbc.type_by_id(id))
+    {
+        // A transparent wrapper is its field: `GcRef(usize)` is the GCREF.
+        if td.is_repr_transparent() {
+            return false;
+        }
+        if let TypeDeclKind::Alias(aliased) = &td.kind {
+            return alias_tyref(aliased).is_some_and(|ty| tyref_packs_instance_bits(&ty, llbc));
+        }
+    }
+    pointer_free_size_align(body, llbc, 0).is_some_and(|(size, _)| (1..=8).contains(&size))
+}
+
+/// Follow `Deduplicated` / `Value` wrappers to the type expression itself.
+fn peel_tyexpr<'a>(mut v: &'a serde_json::Value, llbc: &'a Llbc) -> Option<&'a serde_json::Value> {
+    for _ in 0..24 {
+        if let Some(id) = v.get("Deduplicated").and_then(serde_json::Value::as_u64) {
+            v = llbc.dedup_body(id)?;
+        } else if let Some([_, body]) = v
+            .get("Value")
+            .and_then(serde_json::Value::as_array)
+            .map(Vec::as_slice)
+        {
+            v = body;
+        } else {
+            return Some(v);
+        }
+    }
+    None
+}
+
+/// Byte size and alignment of a type whose every leaf is a scalar literal.
+/// `None` when a leaf is a pointer, a type variable or an opaque type.
+fn pointer_free_size_align(v: &serde_json::Value, llbc: &Llbc, depth: usize) -> Option<(u64, u64)> {
+    if depth > 24 {
+        return None;
+    }
+    let v = peel_tyexpr(v, llbc)?;
+    if let Some(lit) = v.get("Literal").or_else(|| v.get("Scalar")) {
+        let size = match crate::front::mir::charon_literal_to_ast_string(lit).as_str() {
+            "bool" | "i8" | "u8" => 1,
+            "i16" | "u16" | "f16" => 2,
+            "i32" | "u32" | "f32" | "char" => 4,
+            "i64" | "u64" | "isize" | "usize" | "f64" => 8,
+            "i128" | "u128" | "f128" => 16,
+            _ => return None,
+        };
+        return Some((size, size));
+    }
+    let adt = v.get("Adt")?.as_object()?;
+    if adt.get("builtin").and_then(serde_json::Value::as_str) == Some("Tuple") {
+        let elems = adt.get("generics")?.get("types")?.as_array()?;
+        return aggregate_size_align(
+            elems
+                .iter()
+                .map(|elem| pointer_free_size_align(elem, llbc, depth + 1)),
+        );
+    }
+    let td = llbc.type_by_id(adt.get("id")?.as_u64()?)?;
+    let field = |field: &majit_charon_reader::ullbc::FieldDecl| {
+        pointer_free_size_align(tyref_body(&field.ty, llbc)?, llbc, depth + 1)
+    };
+    match &td.kind {
+        TypeDeclKind::Struct(fields) => aggregate_size_align(fields.iter().map(field)),
+        TypeDeclKind::Enum(variants) => {
+            for payload in variants.iter().flat_map(|variant| &variant.fields) {
+                field(payload)?;
+            }
+            // The tag's place depends on niches, so the size is the one
+            // Charon recorded. An empty target names this artefact's host.
+            match td.size_align_for_target(llbc, "") {
+                Ok(Some((Some(size), Some(align)))) => Some((size, align)),
+                _ => None,
+            }
+        }
+        TypeDeclKind::Alias(aliased) => {
+            pointer_free_size_align(alias_inner(aliased), llbc, depth + 1)
+        }
+        _ => None,
+    }
+}
+
+/// `repr(Rust)` orders fields by alignment, so only the tail is padded.
+fn aggregate_size_align(fields: impl Iterator<Item = Option<(u64, u64)>>) -> Option<(u64, u64)> {
+    let (mut size, mut align) = (0u64, 1u64);
+    for field in fields {
+        let (field_size, field_align) = field?;
+        size += field_size;
+        align = align.max(field_align);
+    }
+    Some((size.next_multiple_of(align), align))
+}
+
+/// Whether an `'r'` slot of `descriptor` would carry the native bits of an
+/// aggregate instead of its instance address.
+fn instance_bits_cross_ref_word(entry: &LlbcFnCatalogEntry, descriptor: &CallDescriptor) -> bool {
+    if descriptor.result_type == 'r' && entry.ret_packs_instance_bits {
+        return true;
+    }
+    let Some(args) = &entry.arg_rust_types else {
+        return false;
+    };
+    let mut classes = descriptor.arg_classes.chars().filter(|c| *c != 'v');
+    args.iter().enumerate().any(|(i, ty)| {
+        let class = classes.next();
+        for _ in 1..rust_ty_abi_words(ty) {
+            classes.next();
+        }
+        class == Some('r') && entry.args_pack_instance_bits.get(i) == Some(&true)
+    })
+}
+
 /// Collect residual shim targets from policy-declined residual calls.
 pub(crate) fn collect_residual_shim_targets(
     policy_declined: &HashSet<CallPath>,
@@ -333,7 +482,10 @@ pub(crate) fn collect_residual_shim_targets(
             rust_type: subst(&ret.rust_type),
             is_exc: ret.is_exc,
         });
-        let unsupported_type = arg_rust_types_subst.is_none()
+        // Refused here, the call keeps its symbolic address and the callee's
+        // own JitCode runs, which `malloc`s the instance.
+        let unsupported_type = instance_bits_cross_ref_word(entry, descriptor)
+            || arg_rust_types_subst.is_none()
             || ret_rust_type_subst.is_none()
             || arg_rust_types_subst.as_ref().is_some_and(|args| {
                 args.iter()
@@ -2194,6 +2346,8 @@ mod tests {
             ),
         );
         let catalog = vec![LlbcFnCatalogEntry {
+            args_pack_instance_bits: Vec::new(),
+            ret_packs_instance_bits: false,
             path: "pyre_object::function::w_method_new".into(),
             lookup_path: "pyre_object::function::w_method_new".into(),
             callable_path: "pyre_object::function::w_method_new".into(),
@@ -2239,6 +2393,8 @@ mod tests {
         let mut fnaddrs = HashMap::<CallPath, BoundFnAddr>::new();
         fnaddrs.insert(path, BoundFnAddr { addr: 1, abi: "" });
         let catalog = vec![LlbcFnCatalogEntry {
+            args_pack_instance_bits: Vec::new(),
+            ret_packs_instance_bits: false,
             path: "pyre_object::function::w_method_new".into(),
             lookup_path: "pyre_object::function::w_method_new".into(),
             callable_path: "pyre_object::function::w_method_new".into(),
@@ -2296,6 +2452,8 @@ mod tests {
             ),
         );
         let catalog = vec![LlbcFnCatalogEntry {
+            args_pack_instance_bits: Vec::new(),
+            ret_packs_instance_bits: false,
             path: "pyre_interpreter::pyopcode::NamespaceOpcodeHandler::load_global_value".into(),
             lookup_path: "pyre_interpreter::eval::<Impl>::<impl pyre_interpreter::pyopcode::NamespaceOpcodeHandler<pyre_interpreter::pyframe::PyFrame>>::load_global_value".into(),
             callable_path: "<pyre_interpreter::pyframe::PyFrame as pyre_interpreter::pyopcode::NamespaceOpcodeHandler>::load_global_value".into(),
@@ -2347,6 +2505,8 @@ mod tests {
             ),
         );
         let catalog = vec![LlbcFnCatalogEntry {
+            args_pack_instance_bits: Vec::new(),
+            ret_packs_instance_bits: false,
             path: "pyre_interpreter::error::PyError::async".into(),
             lookup_path: "pyre_interpreter::error::PyError::async".into(),
             callable_path: "pyre_interpreter::error::PyError::async".into(),
@@ -2485,6 +2645,8 @@ mod tests {
             ),
         );
         let catalog = vec![LlbcFnCatalogEntry {
+            args_pack_instance_bits: Vec::new(),
+            ret_packs_instance_bits: false,
             path: "pyre_object::function::w_method_new".into(),
             lookup_path: "pyre_object::function::w_method_new".into(),
             callable_path: "pyre_object::function::w_method_new".into(),
@@ -2529,6 +2691,8 @@ mod tests {
             ),
         );
         let catalog = vec![LlbcFnCatalogEntry {
+            args_pack_instance_bits: Vec::new(),
+            ret_packs_instance_bits: false,
             path: "majit_rlib::lltypesystem::rvec::ll_slice_copy".into(),
             lookup_path: "majit_rlib::lltypesystem::rvec::ll_slice_copy".into(),
             callable_path: "majit_rlib::lltypesystem::rvec::ll_slice_copy".into(),
@@ -2573,6 +2737,8 @@ mod tests {
             ),
         );
         let catalog = vec![LlbcFnCatalogEntry {
+            args_pack_instance_bits: Vec::new(),
+            ret_packs_instance_bits: false,
             path: "pyre_interpreter::call::builtin_code_call_positional".into(),
             lookup_path: "pyre_interpreter::call::builtin_code_call_positional".into(),
             callable_path: "pyre_interpreter::call::builtin_code_call_positional".into(),
@@ -2659,6 +2825,8 @@ mod tests {
             ),
         );
         let catalog = vec![LlbcFnCatalogEntry {
+            args_pack_instance_bits: Vec::new(),
+            ret_packs_instance_bits: false,
             path: "pyre_interpreter::pyopcode::decode_instruction_forward_dispatch".into(),
             lookup_path: "pyre_interpreter::pyopcode::decode_instruction_forward_dispatch".into(),
             callable_path: "pyre_interpreter::pyopcode::decode_instruction_forward_dispatch".into(),
@@ -2722,6 +2890,8 @@ mod tests {
         );
         let catalog = vec![
             LlbcFnCatalogEntry {
+                args_pack_instance_bits: Vec::new(),
+                ret_packs_instance_bits: false,
                 path: "owner::one_elem_tuple_result".into(),
                 lookup_path: "owner::one_elem_tuple_result".into(),
                 callable_path: "owner::one_elem_tuple_result".into(),
@@ -2739,6 +2909,8 @@ mod tests {
                 nullable_str_enum_args: Vec::new(),
             },
             LlbcFnCatalogEntry {
+                args_pack_instance_bits: Vec::new(),
+                ret_packs_instance_bits: false,
                 path: "owner::one_elem_tuple_arg".into(),
                 lookup_path: "owner::one_elem_tuple_arg".into(),
                 callable_path: "owner::one_elem_tuple_arg".into(),
@@ -2769,6 +2941,71 @@ mod tests {
                 "one-element tuple must be unsupported_type: {target:?}"
             );
         }
+    }
+
+    /// `EvalActivationGuard::enter` returns one `bool` in the word while the
+    /// caller's `armed(&self)` dereferences it (`rclass.py` `InstanceRepr`).
+    /// The same bits behind an `'i'` result are the value itself.
+    #[test]
+    fn collect_refuses_instance_bits_in_a_ref_word() {
+        let path = CallPath::from_segments(["owner", "Guard", "enter"]);
+        let entry = |ret, arg| LlbcFnCatalogEntry {
+            path: "owner::Guard::enter".into(),
+            lookup_path: "owner::Guard::enter".into(),
+            callable_path: "owner::Guard::enter".into(),
+            crate_name: "owner".into(),
+            public: true,
+            is_generic: false,
+            is_method: false,
+            is_unsafe: false,
+            arg_rust_types: Some(vec!["owner::Guard".into()]),
+            ret_rust_type: Some(ShimReturn {
+                rust_type: "owner::Guard".into(),
+                is_exc: false,
+            }),
+            impl_callable: true,
+            nullable_str_enum_args: vec![None],
+            args_pack_instance_bits: vec![arg],
+            ret_packs_instance_bits: ret,
+        };
+        let unsupported = |arg_ty, ret_ty, entry| {
+            let descrs = HashMap::from([(
+                path.clone(),
+                CallDescriptor::from_signature(&[arg_ty], ret_ty, EffectInfo::default()),
+            )]);
+            let targets = collect_residual_shim_targets(
+                &HashSet::from([path.clone()]),
+                &descrs,
+                &HashMap::<CallPath, BoundFnAddr>::new(),
+                &[entry],
+            );
+            assert_eq!(targets.len(), 1);
+            targets[0].unsupported_type
+        };
+        assert!(unsupported(Type::Int, Type::Ref, entry(true, false)));
+        assert!(unsupported(Type::Ref, Type::Int, entry(false, true)));
+        assert!(!unsupported(Type::Int, Type::Int, entry(true, true)));
+        assert!(!unsupported(Type::Ref, Type::Ref, entry(false, false)));
+    }
+
+    #[test]
+    fn catalog_marks_pointer_free_results_that_fit_a_word() {
+        let path = crate::runtime_names::artifacts::OBJECT_ULLBC;
+        let llbc = majit_charon_reader::Llbc::load(path)
+            .unwrap_or_else(|err| panic!("load {path}: {err}"));
+        let catalog = catalog_from_llbc(&llbc);
+        let packs = |leaf: &str| {
+            catalog
+                .iter()
+                .find(|entry| entry.lookup_path.ends_with(leaf))
+                .unwrap_or_else(|| panic!("catalog missing {leaf}"))
+                .ret_packs_instance_bits
+        };
+        assert!(packs("EvalActivationGuard::enter"));
+        // Three pointers: `residual_value_to_word` stores the tuple.
+        assert!(!packs("functional::w_range_fields"));
+        // `GCREF` is a raw pointer: the word is the reference.
+        assert!(!packs("gc_hook::rtyped_alloc"));
     }
 
     /// The shim crate names the function; rustc infers `&CodeObject` from
@@ -3256,6 +3493,8 @@ mod tests {
             ),
         );
         let catalog = vec![LlbcFnCatalogEntry {
+            args_pack_instance_bits: Vec::new(),
+            ret_packs_instance_bits: false,
             path: "pyre_interpreter::eval::<Impl>::call_kw".into(),
             lookup_path: path.canonical_key(),
             callable_path:
@@ -3307,6 +3546,8 @@ mod tests {
             ),
         );
         let catalog = vec![LlbcFnCatalogEntry {
+            args_pack_instance_bits: Vec::new(),
+            ret_packs_instance_bits: false,
             path: "pyre_interpreter::shared_opcode::pop_n".into(),
             lookup_path: "shared_opcode::pop_n".into(),
             callable_path: "pyre_interpreter::shared_opcode::pop_n".into(),

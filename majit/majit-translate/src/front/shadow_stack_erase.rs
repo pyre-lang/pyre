@@ -3665,6 +3665,10 @@ struct EraseWalk<'a> {
     published_slice_sites: &'a mut Vec<PublishedSliceSite>,
     /// `CopyRange` restores dropped by this rewrite.
     copy_range_sites: &'a mut Vec<CopyRangeSite>,
+    /// Locals that hold a nested owned guard this body drops. A leftover
+    /// from constructing or reading that dest is not this body's slots
+    /// (`_fix_graph_after_inlining`).
+    owned_scope_locals: &'a HashSet<usize>,
     /// Value-cells of a paired raw owned-root-guard (`RawPush` dest /
     /// Drop field). Empty when this body is not that shape.
     raw_value: &'a RawValueErase,
@@ -5741,20 +5745,7 @@ fn analyze_in(
                 if call_is_slot_getter(call, llbc, &mut getter_cache) {
                     continue;
                 }
-                let effect = resolved_callee_effect(call, llbc, &|id| callee_effect_of(llbc, id));
-                if effect.refuses_erase()
-                    && !callee_leftover_is_owned_scope(call, llbc, &owned_scope_locals)
-                    && !call_is_root_slot_getter(call, llbc, &mut getter_cache)
-                {
-                    if crate::decline::enabled() {
-                        eprintln!(
-                            "[erase] refuses_erase {} as {}",
-                            callee_path(call, llbc).as_deref().unwrap_or(""),
-                            effect.as_str()
-                        );
-                    }
-                    return Err("calls-stack-sensitive-fn".into());
-                }
+                // Leftover refuses in `run_erase_walk` (`open > 0 && refuses_erase()`).
             }
         }
     }
@@ -5869,6 +5860,7 @@ fn analyze_in(
             slice_set_sites: &mut slice_set_sites,
             published_slice_sites: &mut published_slice_sites,
             copy_range_sites: &mut copy_range_sites,
+            owned_scope_locals: &owned_scope_locals,
             raw_value: &raw_value,
             publishes,
         };
@@ -5947,6 +5939,7 @@ fn analyze_in(
             slice_set_sites: &mut slice_set_sites,
             published_slice_sites: &mut published_slice_sites,
             copy_range_sites: &mut copy_range_sites,
+            owned_scope_locals: &owned_scope_locals,
             raw_value: &raw_value,
             publishes,
         };

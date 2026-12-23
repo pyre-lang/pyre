@@ -509,10 +509,9 @@ pub struct PendingAbortBlackhole {
     /// Register words of a walker-published framestack; `None` when the frames
     /// carry Const boxes.
     pub abort_banks: Option<Vec<crate::blackhole::BlackholeAbortBanks>>,
-    /// pyre-object `ROOT_STACK` prefix `[0, len)` captured at latch.
-    /// Restored before the first blackhole instruction
-    /// (`blackhole.py` `convert_and_run_from_pyjitpl`).
-    pub shadow_stack: Vec<i64>,
+    /// Root brackets a walker-published framestack left open. The drive's
+    /// caller owns the root stack they belong to and reopens them.
+    pub root_brackets: crate::blackhole::OpenRootBrackets,
 }
 
 /// Run a tracing MIFrame chain through the structured multi-frame blackhole
@@ -4244,7 +4243,7 @@ impl<S: JitState> JitDriver<S> {
             last_exc_value,
             raising_exception,
             mut abort_banks,
-            shadow_stack: _,
+            root_brackets,
         } = pending;
         debug_assert!(
             root_brackets.is_empty(),
@@ -5127,19 +5126,19 @@ impl<S: JitState> JitDriver<S> {
                 } else {
                     (scalar_values, ref_scalar_values)
                 };
-            let (last_exc_value, raising_exception, abort_banks, shadow_stack) = match aborted_walk
+            let (last_exc_value, raising_exception, abort_banks, root_brackets) = match aborted_walk
             {
                 Some(image) => (
                     image.last_exc_value,
                     image.raising_exception,
                     Some(image.banks),
-                    image.shadow_stack,
+                    image.root_brackets,
                 ),
                 None => (
                     aborted_last_exc_value.unwrap_or(self.attempt().meta.last_exc_value),
                     abort_raising_exception,
                     None,
-                    Vec::new(),
+                    Default::default(),
                 ),
             };
             self.attempt_mut().meta.pending_abort_blackhole = Some(PendingAbortBlackhole {
@@ -5151,7 +5150,7 @@ impl<S: JitState> JitDriver<S> {
                 last_exc_value,
                 raising_exception,
                 abort_banks,
-                shadow_stack,
+                root_brackets,
             });
         }
     }
@@ -6614,7 +6613,7 @@ impl<S: JitState> JitDriver<S> {
                         TraceAction::SegmentedBridge { exception_box } => Some(exception_box),
                         _ => None,
                     };
-                    // pyjitpl.py:1671-1673 raises SwitchToBlackhole
+                    // pyjitpl.py `_create_segmented_trace_and_blackhole` raises SwitchToBlackhole
                     // (ABORT_SEGMENTED_TRACE) and convert_and_run_from_pyjitpl
                     // CRNs from the merge the blackhole reaches. A #[jit_interp]
                     // walk already executed the prefix, so a primary trace still
@@ -15803,7 +15802,7 @@ mod tests {
                 last_exc_value: 0,
                 raising_exception: false,
                 banks,
-                shadow_stack: Vec::new(),
+                root_brackets: Default::default(),
             });
             ctx.aborted_framestack = Some(stack);
             meta.last_exc_value = 0xFEED;

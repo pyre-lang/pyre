@@ -8,9 +8,8 @@
 //! GC block is `IntArray.block` / `FloatArray.block`. An integer cast
 //! to a non-byte raw scalar stays in the int bank.
 //!
-//! A byte pointer is `int`: `*mut u8` is `rffi.CCHARP`, and
-//! `history.py` `getkind` banks every raw `Ptr` as `int`.
-//! `llmemory.GCREF` (`*mut GCREFOpaque`) is `ref`.
+//! A byte pointer is the int-kinded address (`rffi.CCHARP` /
+//! `history.py` `getkind` of a raw `Ptr`).
 //!
 //! A call that passes `&` / `&mut` of a function-local primitive into a
 //! raw scalar-pointer parameter uses one Char-varsize cell for that
@@ -465,7 +464,7 @@ fn call_returned_gcref_stays_ref() {
     );
     assert!(
         gcref_calls.iter().all(|ty| matches!(ty, ValueType::Ref(_))),
-        "GCREF call result is ref (`llmemory.GCREF`), got {gcref_calls:?} in {}",
+        "GCREF (`*mut GCREFOpaque`) call result stays Ref, got {gcref_calls:?} in {}",
         graph.name
     );
 }

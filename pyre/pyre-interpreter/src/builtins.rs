@@ -2278,6 +2278,9 @@ pub unsafe fn memoryview_is_native_release_descr(descr: PyObjectRef) -> bool {
             crate::typedef::gettypeobject(&pyre_object::memoryview::MEMORYVIEW_TYPE),
             crate::typedef::gettypeobject(&pyre_object::interp_array::ARRAY_TYPE),
         ] {
+            if base.is_null() {
+                continue;
+            }
             if crate::baseobjspace::lookup_in_type(base, "__release_buffer__")
                 .is_some_and(|native| std::ptr::eq(native, descr))
             {
@@ -22581,129 +22584,18 @@ pub fn try_hash_value(obj: PyObjectRef) -> Result<i64, crate::PyError> {
             return Ok(hash_value(obj));
         }
     }
-    unsafe {
-        // `frozenset` is hashable per setobject.py _hash_frozenset.
-        // `dictmultiobject.py _is_set_like` — only the keys and items
-        // views are set-like: they define `__eq__` and so are unhashable.  The
-        // values view keeps `object.__hash__`.
-        let unhashable_kind = pyre_object::is_dict(obj)
-            || pyre_object::is_list(obj)
-            || pyre_object::is_set(obj)
-            || pyre_object::is_bytearray(obj)
-            || pyre_object::dictmultiobject::is_dict_view_keys(obj)
-            || pyre_object::dictmultiobject::is_dict_view_items(obj);
-        if unhashable_kind {
-            // The concrete builtin advertises `__hash__ = None`, but a user
-            // subclass may replace that slot.  PyPy's normal special-method
-            // lookup reaches the subclass entry before the inherited typedef
-            // value (`descroperation.py:556-565`), so only reject the object
-            // after giving a non-None override the call.
-            if let Some(w_type) = crate::typedef::r#type(obj)
-                && let Some(method) =
-                    crate::baseobjspace::lookup_in_type(w_type.as_ptr(), "__hash__")
-                && !pyre_object::is_none(method)
-            {
-                return hash_call_normalize(method, obj, w_type.as_ptr());
-            }
-            // The concrete kind decides that the object is unhashable; the
-            // refusal names the receiver's own type, which for a subclass is
-            // not the builtin base.
-            return Err(unhashable_type_error(obj));
-        }
-        if pyre_object::sliceobject::is_slice(obj) {
-            return slice_hash_value(obj);
-        }
-        if pyre_object::memoryview::is_w_memoryview(obj) {
-            // `descr_hash` — released and writable views are unhashable; a
-            // read-only view hashes its raw bytes, cached in `_hash`.
-            return memoryview_hash_value(obj);
-        }
-        // A tuple/frozenset *subclass* can set `__hash__ = None` to become
-        // unhashable, or override `__hash__` with its own method; the
-        // structural fast paths below hash by contents and would ignore both.
-        // For a non-exact receiver consult the `__hash__` slot: `None` raises,
-        // a genuine override dispatches, and the inherited structural hash
-        // falls through to the fast path.
-        let is_tuple_recv = is_tuple(obj);
-        let is_frozenset_recv = pyre_object::is_frozenset(obj);
-        if ((is_tuple_recv && !is_exact_type(obj, &TUPLE_TYPE))
-            || (is_frozenset_recv && !is_exact_type(obj, &pyre_object::setobject::FROZENSET_TYPE)))
-            && let Some(w_type) = crate::typedef::r#type(obj)
-            && let Some(method) = crate::baseobjspace::lookup_in_type(w_type.as_ptr(), "__hash__")
-        {
-            if pyre_object::is_none(method) {
-                return Err(unhashable_type_error(obj));
-            }
-            let base = if is_tuple_recv {
-                crate::typedef::gettypefor(&TUPLE_TYPE)
-            } else {
-                crate::typedef::gettypefor(&pyre_object::setobject::FROZENSET_TYPE)
-            };
-            let base_hash =
-                base.and_then(|b| crate::baseobjspace::lookup_in_type(b.as_ptr(), "__hash__"));
-            if Some(method) != base_hash {
-                return hash_call_normalize(method, obj, w_type.as_ptr());
-            }
-        }
-        if is_tuple(obj) {
-            return tuple_structural_hash(obj);
-        }
-        if pyre_object::is_frozenset(obj) {
-            return Ok(frozenset_hash_from_storage(obj));
-        }
-        if pyre_object::is_frozendict(obj) {
-            return frozendict_structural_hash(obj);
-        }
-        if pyre_object::is_generic_alias(obj) {
-            // GenericAlias.__hash__ (`_pypy_generic_alias.py`) —
-            // `hash(self.__origin__) ^ hash(self.__args__)`.  Routed through
-            // `try_hash_value` so an unhashable element in `__args__`
-            // surfaces its TypeError instead of being swallowed.
-            let origin = pyre_object::w_generic_alias_get_origin(obj);
-            let args = pyre_object::w_generic_alias_get_args(obj);
-            // `try_hash_value(origin)` may collect; `args` is a raw local read
-            // afterward, so pin it across the first hash.
-            let _roots = pyre_object::gc_roots::push_roots();
-            let args_slot = pyre_object::gc_roots::shadow_stack_len();
-            let _ = pyre_object::gc_roots::pin_root(args);
-            let origin_hash = try_hash_value(origin)?;
-            let args_hash = try_hash_value(pyre_object::gc_roots::shadow_stack_get(args_slot))?;
-            return Ok(origin_hash ^ args_hash);
-        }
-        if pyre_object::is_union(obj) {
-            return crate::_pypy_generic_alias::union_hash_value(obj);
-        }
-        if pyre_object::is_instance(obj) {
-            let w_type = crate::objspace::std::mapdict::instance_getclass(obj);
-            if let Some(method) = crate::baseobjspace::lookup_in_type(w_type, "__hash__") {
-                if pyre_object::is_none(method) {
-                    return Err(unhashable_type_error(obj));
-                }
-                return hash_call_normalize(method, obj, w_type);
-            }
-        }
-        // A type may declare itself unhashable via `__hash__ = None`
-        // (a typed-payload `#[pyre_methods(unhashable)]` layout such as
-        // `deque`); the `is_instance` arm above covers user classes, this
-        // covers the builtin/typed-payload layouts before the identity-hash
-        // fallback.
-        if let Some(w_type) = crate::typedef::r#type(obj)
-            && let Some(method) = crate::baseobjspace::lookup_in_type(w_type.as_ptr(), "__hash__")
-        {
-            if pyre_object::is_none(method) {
-                return Err(unhashable_type_error(obj));
-            }
-            // A subclass may override `__hash__` (e.g. `class D(deque)`);
-            // honor the override.  The inherited default `object.__hash__`
-            // (identity) is left to the `hash_value` fallback below, which
-            // computes the correct per-type builtin hash for the base
-            // payload rather than a pointer identity.
-            let default_hash =
-                crate::baseobjspace::lookup_in_type(crate::typedef::w_object(), "__hash__");
-            if default_hash != Some(method) {
-                return hash_call_normalize(method, obj, w_type.as_ptr());
-            }
-        }
+    // descroperation.py hash_w — lookup `__hash__`, call it, normalize.
+    // Per-type digests live on that type's `descr_hash`, not in this
+    // graph: a type ladder here is a CFG the JIT records as guards
+    // before it can reach a user `__hash__`.
+    let Some(w_type) = crate::typedef::r#type(obj) else {
+        return Ok(crate::typedef::default_identity_hash_value(obj));
+    };
+    let w_hash = unsafe { crate::baseobjspace::lookup_in_type(w_type.as_ptr(), "__hash__") };
+    match w_hash {
+        None => Ok(crate::typedef::default_identity_hash_value(obj)),
+        Some(method) if unsafe { pyre_object::is_none(method) } => Err(unhashable_type_error(obj)),
+        Some(method) => hash_call_normalize(method, obj, w_type.as_ptr()),
     }
 }
 

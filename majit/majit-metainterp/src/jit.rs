@@ -246,7 +246,7 @@ pub fn loop_unrolling_heuristic<T>(lst: &[T], size: usize, cutoff: usize) -> boo
 /// Considered as true during tracing and blackholing,
 /// so its consequences are reflected into jitted code.
 ///
-/// rlib/jit.py:355. `inline(never)` + `dont_look_inside` so the
+/// `rlib/jit.py` `we_are_jitted`. `inline(never)` + `dont_look_inside` so the
 /// call survives to `fold_we_are_jitted_calls` and the hook body
 /// cannot fold to const false.
 #[inline(never)]

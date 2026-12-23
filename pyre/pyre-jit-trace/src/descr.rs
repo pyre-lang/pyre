@@ -19597,6 +19597,23 @@ fn publish_pyre_class_vtables_inner() {
         };
         rows.push((majit_ir::descr::path_hash(stripped), vtable, tid));
     });
+    // `listobject.py class KeyContainer(W_Root)` is an internal W_Root with no
+    // `#[pyre_class]` app-level typedef. Register its typeptr and collector tid
+    // in `_cache_gcstruct2vtable` (`heaptracker.py setup_cache_gcstruct2vtable`)
+    // so kind-0 `get_size_descr` for `listobject::KeyContainer` stamps
+    // `ob_type = &KEY_CONTAINER_TYPE` and `KEY_CONTAINER_GC_TYPE_ID` instead of
+    // `vtable = 0`.
+    let key_container_tid = pyre_object::listobject::KEY_CONTAINER_GC_TYPE_ID.get();
+    let key_container_tid = if key_container_tid == pyre_object::lltype::TypeIdCell::UNASSIGNED {
+        0
+    } else {
+        key_container_tid
+    };
+    rows.push((
+        majit_ir::descr::path_hash("listobject::KeyContainer"),
+        &pyre_object::listobject::KEY_CONTAINER_TYPE as *const _ as usize,
+        key_container_tid,
+    ));
     let mut gc = majit_ir::descr::gc_cache().lock();
     for (hash, vtable, tid) in rows {
         gc.register_gcstruct_vtable(hash, vtable, tid);

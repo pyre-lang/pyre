@@ -1763,13 +1763,11 @@ fn run_python_portal_abort_blackhole(
         }
         replaced
     };
-    let _restored_shadow = if let Some(pending) = driver.pending_abort_blackhole_mut() {
-        Some(pyre_jit_trace::trace::restore_latched_shadow_stack(
-            &mut pending.shadow_stack,
-        ))
-    } else {
-        None
-    };
+    let root_brackets = driver
+        .pending_abort_blackhole_mut()
+        .map(|pending| std::mem::take(&mut pending.root_brackets))
+        .unwrap_or_default();
+    let reopened = pyre_jit_trace::trace::ReopenedRootBrackets::reopen(root_brackets);
     let resume = driver.run_pending_abort_blackhole_configured(
         jit_state,
         env,
@@ -4081,26 +4079,8 @@ pub enum BridgeResolution {
     FinishedException(pyre_jit_trace::state::ConcreteValue),
 }
 
-/// `pyjitpl.py run_blackhole_interp_to_cancel_tracing` →
-/// `convert_and_run_from_pyjitpl` on the live framestack. `compile.py
-/// handle_fail`'s `must_compile` arm never falls through to
-/// `resume_in_blackhole` from the deadframe; this mapping is that raise.
-/// True when `pc` is an instruction that pops TOS. ContinueRunningNormally
-/// at that pc with extra=0 cannot re-enter `eval_loop_jit`.
-fn crn_pc_is_tos_pop(frame: &PyFrame, pc: usize) -> bool {
-    let code = unsafe { &*pyre_interpreter::pyframe::pyframe_get_pycode(frame) };
-    matches!(
-        code.instructions.get(pc).map(|unit| unit.op),
-        Some(
-            Instruction::PopJumpIfFalse { .. }
-                | Instruction::PopJumpIfTrue { .. }
-                | Instruction::PopJumpIfNone { .. }
-                | Instruction::PopJumpIfNotNone { .. }
-                | Instruction::PopTop
-        )
-    )
-}
-
+/// Map the legacy bool bridge outcome (`true` = continue in compiled code,
+/// `false` = resume in the blackhole) onto [`BridgeResolution`].
 fn bridge_resolution_from_bool(compiled_continue: bool) -> BridgeResolution {
     if compiled_continue {
         BridgeResolution::CompiledContinue
@@ -4151,15 +4131,7 @@ fn bridge_resolution_from_abort_blackhole(
             if let Some(&ni) = args.green_int.first()
                 && let Some(pc) = crate::eval::green_pc_position(ni)
             {
-                // `eval_loop_jit` reads `last_instr`, so a portal next_instr
-                // green has to land there. A pop-jump with extra=0 is the
-                // compiled pop already consumed; rewriting last_instr onto
-                // that opcode underflows. Destination merges (RETURN extra=0)
-                // still rewrite.
-                let extra = frame.valuestackdepth.saturating_sub(frame.stack_base());
-                if extra > 0 || !crn_pc_is_tos_pop(frame, pc) {
-                    frame.set_last_instr_from_next_instr(pc);
-                }
+                frame.set_last_instr_from_next_instr(pc);
             }
             BridgeResolution::CompiledContinue
         }

@@ -1776,6 +1776,7 @@ pub(crate) unsafe fn alloc_frame_locals_array_clear(count: i64) -> *mut FixedObj
 /// `rlist.py` `_ll_alloc_and_set_jit`: `_ll_zero_or_null(item)` then
 /// `_ll_alloc_and_clear`. The dispatcher is loop-free; the NULL nursery
 /// fill lives in [`alloc_frame_locals_array_clear`].
+
 unsafe fn alloc_frame_locals_array(
     len: usize,
     fill: pyre_object::PyObjectRef,
@@ -6919,13 +6920,28 @@ impl PyFrame {
         methodcall: bool,
         w_function: PyObjectRef,
     ) -> Result<crate::argument::Arguments, crate::PyError> {
-        let args_w = self.peekvalues(nargs);
         let w_function = if w_function.is_null() {
             None
         } else {
             Some(w_function)
         };
-        crate::argument::Arguments::new(args_w, None, None, None, None, methodcall, w_function)
+        // The words of a native Vec are not roots, so the `Arguments` struct
+        // is allocated before the values are peeked. `new` passes it to a
+        // residual call, which keeps a trace from sinking that allocation
+        // below the peek. The value stack roots the arguments until then, and
+        // `freeze_gc_arrays` publishes them before it allocates.
+        let mut arguments = crate::argument::Arguments::new(
+            Vec::new(),
+            None,
+            None,
+            None,
+            None,
+            methodcall,
+            w_function,
+        )?;
+        arguments.arguments_w = self.peekvalues(nargs);
+        arguments.freeze_gc_arrays()?;
+        Ok(arguments)
     }
 
     /// PyPy-compatible argument list builder.
@@ -7032,15 +7048,8 @@ impl PyFrame {
     /// pyframe.py `Frame.__init__` resolves `self.builtin` through
     /// `pick_builtin(w_globals)`, which raises a non-KeyError
     /// `OperationError` straight out of `__init__`.  Fallible frame builder
-    /// mirroring that path.
-    ///
-    /// `function.py _flat_pycall` is `@jit.unroll_safe`: the argument
-    /// copy into `locals_cells_stack_w` is over a length fixed per call
-    /// site.  This builder's `args` loop is that copy (plus the live-set
-    /// reload around `pick_builtin`).  Without the hint
-    /// `look_inside_graph` residualizes the whole frame construction,
-    /// so `funccall` never reaches `new_frame.run`.
-    #[majit_macros::unroll_safe]
+    /// mirroring that path. `baseobjspace.py createframe` takes no argument
+    /// list; locals stay `[None] * size` until the caller writes them.
     pub fn try_new_for_call_with_closure_and_globals_obj(
         code: *const (),
         w_globals: PyObjectRef,
@@ -7085,12 +7094,16 @@ impl PyFrame {
     /// Common tail of the frame builders: everything in `Frame.__init__`
     /// except the `pick_builtin` resolution, which is lifted to the callers
     /// so the fallible variant can propagate its error.
+    /// Locals start empty (`pyframe.py Frame.__init__`
+    /// `locals_cells_stack_w = [None] * size`); callers bind positionals
+    /// afterwards (`function.py` `new_frame.locals_cells_stack_w[i] = args_w[i]`).
     ///
     /// `pyframe.py initialize_frame_scopes` is `@jit.unroll_safe`.  The
-    /// cellvar / freevar / positional-arg loops below are that body
-    /// fused into `Frame.__init__`; without the hint
-    /// `look_inside_graph` residualizes the constructor and the
-    /// FLATPYCALL path never looks inside to `new_frame.run`.
+    /// cellvar / freevar loops below are that body fused into
+    /// `Frame.__init__`; without the hint `look_inside_graph` residualizes
+    /// the constructor and the FLATPYCALL path never looks inside to
+    /// `new_frame.run`.
+
     #[majit_macros::unroll_safe]
     fn finish_for_call_with_globals_obj(
         code: *const (),

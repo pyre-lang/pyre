@@ -1887,18 +1887,6 @@ fn immutable_static_fnptr_call_carries_field_family() {
         families[0],
         &crate::model::IndirectFamilyKey::fnptr_field("Vtable", "slot")
     );
-    let harvested = super::harvest_immutable_fields_from_immutable_statics(&llbc);
-    let slot = harvested
-        .get("Vtable")
-        .or_else(|| harvested.get("fixture::Vtable"));
-    assert_eq!(
-        slot.map(|fields| fields
-            .iter()
-            .map(|(name, rank)| (name.as_str(), *rank))
-            .collect::<Vec<_>>()),
-        Some(vec![("slot", crate::model::ImmutableRank::Immutable)]),
-        "harvested {harvested:?}"
-    );
 }
 
 /// A Const `FnDef` dynamic call is `direct_call`
@@ -2551,6 +2539,7 @@ fn spec_body_align_of_generic_struct_folds_from_instantiation() {
         &empty_gc_struct_ids,
         super::no_immutable_fields(),
         &empty_set,
+        &[],
         accum.has_builder,
         &accum,
         &root_stack,
@@ -2906,6 +2895,7 @@ fn nonspec_call_with_concrete_types_enqueues_cachedgraph() {
         &empty_gc_struct_ids,
         super::no_immutable_fields(),
         &empty_set,
+        &[],
         accum.has_builder,
         &accum,
         &root_stack,
@@ -3133,6 +3123,7 @@ fn opaque_local_crate_generic_call_names_the_cachedgraph() {
             &empty_gc_struct_ids,
             super::no_immutable_fields(),
             &empty_set,
+            &[],
             accum.has_builder,
             &accum,
             &root_stack,
@@ -3308,6 +3299,7 @@ fn leftover_clause_trait_ref_still_enqueues_cachedgraph() {
         &empty_gc_struct_ids,
         super::no_immutable_fields(),
         &empty_set,
+        &[],
         accum.has_builder,
         &accum,
         &root_stack,
@@ -3456,6 +3448,7 @@ fn leftover_clause_local_crate_opaque_still_enqueues_cachedgraph() {
             &empty_gc_struct_ids,
             super::no_immutable_fields(),
             &empty_set,
+            &[],
             accum.has_builder,
             &accum,
             &root_stack,
@@ -3633,6 +3626,7 @@ fn nonspec_trait_call_with_concrete_impl_enqueues_cachedgraph() {
         &empty_gc_struct_ids,
         super::no_immutable_fields(),
         &empty_set,
+        &[],
         accum.has_builder,
         &accum,
         &root_stack,
@@ -3844,6 +3838,7 @@ fn nonspec_trait_call_without_override_enqueues_default_cachedgraph() {
         &empty_gc_struct_ids,
         super::no_immutable_fields(),
         &empty_set,
+        &[],
         accum.has_builder,
         &accum,
         &root_stack,

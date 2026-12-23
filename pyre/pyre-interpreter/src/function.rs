@@ -4856,7 +4856,7 @@ pub fn register_sys_exc_info_path(code: PyObjectRef, direct_fn: ExcInfoDirectFn)
 /// dereferenced through, so the read is a plain `Relaxed` load of the
 /// space-wide attribute (`space._code_of_sys_exc_info`).
 #[inline]
-fn sys_exc_info_code() -> PyObjectRef {
+pub(crate) fn sys_exc_info_code() -> PyObjectRef {
     SYS_EXC_INFO_CODE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -5282,7 +5282,7 @@ fn _flat_pycall_defaults(
     // that list to RootScope, which skips `funccall_valuestack` and leaves
     // `funcrun_obj`'s Vec argument typed Ref.
     let _roots = pyre_object::gc_roots::push_roots();
-    let inputs_base = pyre_object::gc_roots::pin_roots(&[func, code, defs]);
+    let inputs_base = pyre_object::gc_roots::pin_roots(&[func, code, defs as PyObjectRef]);
     let func = _roots.get(inputs_base);
     let code = _roots.get(inputs_base + 1);
     let defs_idx = inputs_base + 2;

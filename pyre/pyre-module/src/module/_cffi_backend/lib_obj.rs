@@ -381,25 +381,8 @@ pub fn get_attr_miss(
     let roots = pyre_object::gc_roots::push_roots();
     let lib_slot = roots.pin_roots(&[w_lib, w_attr]);
     let attr_slot = lib_slot + 1;
-    // `_get_attr` does `space.text_w` then `_get_attr_elidable`. The type
-    // check is `isinstance` (`expect_str`); `text_w`'s UTF-8 scan
-    // (`w_str_first_surrogate`, `@jit.dont_look_inside`) stays off this
-    // hit — interned attr names are already `str`.
-    if !unsafe { pyre_object::is_str(roots.get(attr_slot)) } {
-        return Err(unsafe {
-            PyError::from_exc_object(pyerror_expected_str_to_exc_object(roots.get(attr_slot)))
-        });
-    }
-    // `_get_attr`: `return self._get_attr_elidable(attr)` on the try hit;
-    // `_build_attr` only on KeyError (`lib_obj.py`).
-    match get_attr_elidable(lib_arg(roots.get(lib_slot))?, roots.get(attr_slot)) {
-        Ok(value) => return Ok(value),
-        Err(e) if e.kind == PyErrorKind::KeyError => {
-            if let Some(value) = build_attr(roots.get(lib_slot), roots.get(attr_slot))? {
-                return Ok(value);
-            }
-        }
-        Err(e) => return Err(e),
+    if let Some(value) = build_attr(roots.get(lib_slot), roots.get(attr_slot))? {
+        return Ok(value);
     }
     let attr =
         unsafe { pyre_object::as_str_unchecked(pyre_object::w_str_get_wtf8(roots.get(attr_slot))) };
@@ -440,6 +423,15 @@ fn get_attr(
     let _ = roots.pin_root(w_lib);
     let attr_slot = lib_slot + 1;
     let _ = roots.pin_root(w_attr);
+    // `_get_attr` does `space.text_w` then `_get_attr_elidable`. The type
+    // check is `isinstance` (`expect_str`); `text_w`'s UTF-8 scan
+    // (`w_str_first_surrogate`, `@jit.dont_look_inside`) stays off this
+    // hit — interned attr names are already `str`.
+    if !unsafe { pyre_object::is_str(roots.get(attr_slot)) } {
+        return Err(unsafe {
+            PyError::from_exc_object(pyerror_expected_str_to_exc_object(roots.get(attr_slot)))
+        });
+    }
     // `_get_attr`: `_get_attr_elidable` first, `_build_attr` on KeyError.
     match get_attr_elidable(lib_arg(roots.get(lib_slot))?, roots.get(attr_slot)) {
         Ok(value) => Ok(value),

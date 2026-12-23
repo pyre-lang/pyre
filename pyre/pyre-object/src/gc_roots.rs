@@ -1311,37 +1311,6 @@ pub fn shadow_stack_copy_range_into_vec(base: usize, dst: &mut Vec<PyObjectRef>)
     shadow_stack_copy_range(base, dst.as_mut_slice());
 }
 
-/// Copy every live slot `[0, len)` of this thread's shadow stack.
-///
-/// Cold: a latched abort image holds this prefix until the blackhole
-/// adopts it (`resume.py` boxes stay reachable until
-/// `blackhole_from_resumedata` copies them).
-pub fn copy_shadow_stack_slots() -> Vec<PyObjectRef> {
-    copy_shadow_stack_slots_from(0)
-}
-
-/// Copy live slots `[base, len)` of this thread's shadow stack.
-///
-/// Abort latch uses the walker host `RootScope` save_point as `base` so
-/// the image is the suffix Drop will truncate, not the whole root stack.
-pub fn copy_shadow_stack_slots_from(base: usize) -> Vec<PyObjectRef> {
-    let len = shadow_stack_len();
-    if base >= len {
-        return Vec::new();
-    }
-    let mut slots = vec![std::ptr::null_mut(); len - base];
-    shadow_stack_copy_range(base, &mut slots);
-    slots
-}
-
-/// Push `root` as the next shadow-stack slot. The absolute index is the
-/// length before the push. Cold: abort-image adoption restores a captured
-/// prefix the walker truncated (`blackhole.py` `convert_and_run_from_pyjitpl`).
-#[must_use = "a pinned root may have been normalized; use the returned live word or bind it to `let _ =` for liveness-only pins"]
-pub fn push_shadow_stack_slot(root: PyObjectRef) -> PyObjectRef {
-    pin_root(root)
-}
-
 /// Copy `src[start..start + dst.len()]` into `dst`.
 ///
 /// The erased form of [`shadow_stack_copy_range`] when the slots were an

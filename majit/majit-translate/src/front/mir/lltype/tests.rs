@@ -13240,11 +13240,13 @@ fn u32_slice_local_len_shadow(arg_count: u64, n_locals: usize, index: usize) -> 
     let llbc = window_llbc(vec![], vec![]);
     let none = vec![false; n_locals];
     super::pair_len_shadows_of(
+        "test",
         &locals,
         &llbc,
         &none,
         &none,
         &none,
+        &[],
         &[],
         &none,
         &none,
@@ -13296,8 +13298,19 @@ fn f1_u32_slice_body_local_has_no_owner_shadow() {
     let llbc = window_llbc(vec![], vec![]);
     let none = vec![false; n_locals];
     let spec = crate::ErrorCarrierSpec::default();
-    let len_shadow =
-        super::pair_len_shadows_of(&locals, &llbc, &none, &none, &none, &[], &none, &none, spec);
+    let len_shadow = super::pair_len_shadows_of(
+        "test",
+        &locals,
+        &llbc,
+        &none,
+        &none,
+        &none,
+        &[],
+        &[],
+        &none,
+        &none,
+        spec,
+    );
     assert!(
         len_shadow[index].is_some(),
         "body-local &[u32] has a length shadow"
@@ -13340,11 +13353,13 @@ fn option_u32_slice_local_len_shadow() -> Option<usize> {
     });
     let llbc = window_llbc(vec![option_decl], vec![]);
     super::pair_len_shadows_of(
+        "test",
         &locals,
         &llbc,
         &[false, false],
         &[false, false],
         &[false, false],
+        &[],
         &[],
         &[false, false],
         &[false, false],
@@ -14041,8 +14056,8 @@ fn positional_tuple_raw_ptr_fields_take_int_kind_from_getkind() {
     );
     assert_eq!(
         tyref_aggregate_field_value_type(&byte, &llbc, ""),
-        ValueType::Ref(None),
-        "*mut u8 stays the GC-erasure Ref"
+        ValueType::Int,
+        "getkind of a raw byte pointer is 'int'"
     );
 }
 
@@ -26238,9 +26253,8 @@ fn raw_mut_i8() -> TyRef {
 #[test]
 fn adt_field_read_raw_byte_ptr_bank() {
     // `rffi.py` `CCHARP`: a raw `*mut u8` field is CCHARP (Unsigned bank) in
-    // any owner. `history.py` `getkind` of a raw `Ptr` is `'int'`: a raw
-    // owner's `*mut i8` is the address word; a GC owner's stays the erased
-    // GCREF.
+    // any owner. `history.py` `getkind` of a raw `Ptr` is `'int'`: a
+    // `*mut i8` field is the address word in any owner.
     let llbc = llbc_with_ordinary_and_closure_env();
     let gc_ids = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
     let tomb = no_tombstoned_leaves();
@@ -26289,20 +26303,16 @@ fn raw_byte_ptr_banks_int_gcref_stays_ref() {
         "*mut u8 is the int-kinded address"
     );
     assert_eq!(
-        adt_field_read_value_type(
-            &raw_i8,
-            &raw_i8,
-            false,
-            false,
-            Some(true),
-            &llbc,
-            tomb,
-            &gc_ids,
-            &std::collections::HashSet::<String>::new(),
-            None
-        ),
+        tyref_to_value_type(&raw_mut_i8(), &empty),
+        ValueType::Int,
+        "*mut i8 is the int-kinded address"
+    );
+    let llbc = kwargs_unerase_cast_llbc(true);
+    let (gcref_ptr, _) = kwargs_unerase_ptr_tys();
+    assert_eq!(
+        tyref_to_value_type(&fixture_ty(gcref_ptr), &llbc),
         ValueType::Ref(None),
-        "a GC owner's *mut i8 stays the erased GCREF"
+        "*mut GCREFOpaque stays Ref"
     );
 }
 
@@ -26316,14 +26326,9 @@ fn raw_field_address_value_type_matches_field_read() {
         "a raw owner's *mut u8 is CCHARP in any owner"
     );
     assert_eq!(
-        raw_field_address_value_type(&raw_u8, &raw_u8, Some(true), &llbc),
-        Some(ValueType::Unsigned),
-        "a GC owner's *mut u8 is CCHARP in any owner"
-    );
-    assert_eq!(
-        raw_field_address_value_type(&raw_mut_i8(), &raw_mut_i8(), Some(true), &llbc),
-        None,
-        "a GC owner's *mut i8 is not the raw-address bank"
+        raw_field_address_value_type(&raw_mut_i8(), &raw_mut_i8(), &llbc),
+        Some(ValueType::Int),
+        "a GC owner's *mut i8 is the address word"
     );
 }
 
@@ -37413,14 +37418,24 @@ fn result_exception_lowering_precedes_inline_leaf_writes() {
 }
 
 /// `rordereddict.py` `DICTENTRY` inlines `ObjectKey` as field 0
-/// (`lltype.py` `_first_struct`). Missing Charon layout of that field
-/// is still offset 0 (`type_decl_field_at_offset_zero`): the inner
-/// leaf keeps `hash` on `ObjectKey`, not a dotted `key.hash` on Entry
+/// (`lltype.py` `_first_struct`): the inner leaf keeps `hash` on
+/// `ObjectKey`, not a dotted `key.hash` on Entry
 /// (`lltype.py` `_nofield` of `"key.hash"`).
 #[test]
-fn collect_by_value_struct_leaves_unknown_offset_field0_keeps_inner_names() {
+fn collect_by_value_struct_leaves_offset_zero_field0_keeps_inner_names() {
     let field = |name: &str, ty: serde_json::Value| serde_json::json!({"name": name, "ty": ty, "attr_info": null});
-    let decls = vec![
+    let layout = |size: u64, offsets: &[u64]| {
+        serde_json::json!([{
+            "key": "fixture-target",
+            "value": {
+                "size": size,
+                "align": 8,
+                "variant_layouts": [{"field_offsets": offsets}],
+                "repr": {"repr_algo": "C", "transparent": false}
+            }
+        }])
+    };
+    let mut decls = vec![
         type_decl_struct(
             0,
             &["dictmultiobject", "ObjectKey"],
@@ -37437,6 +37452,8 @@ fn collect_by_value_struct_leaves_unknown_offset_field0_keeps_inner_names() {
             ],
         ),
     ];
+    decls[0]["layout"] = layout(16, &[0, 8]);
+    decls[1]["layout"] = layout(40, &[0, 16, 24, 32]);
     let llbc = window_llbc(decls, vec![]);
     let entry = llbc.type_by_id(1).expect("Entry decl");
     let entry_ty = TyRef::Other(named_adt(1, vec![]).into());
@@ -37460,16 +37477,27 @@ fn collect_by_value_struct_leaves_unknown_offset_field0_keeps_inner_names() {
     );
     assert!(
         leaves.iter().all(|leaf| leaf.field.name != "key.hash"),
-        "unknown field-0 offset must not spell key.hash, got {leaves:?}"
+        "an offset-0 field 0 must not spell key.hash, got {leaves:?}"
     );
 }
 
 /// A nested by-value field that is not declaration-order field 0 stays a
-/// hop when Charon layout is missing (`type_decl_field_at_offset_zero`).
+/// hop.
 #[test]
-fn collect_by_value_struct_leaves_unknown_offset_later_field_stays_dotted() {
+fn collect_by_value_struct_leaves_later_field_stays_dotted() {
     let field = |name: &str, ty: serde_json::Value| serde_json::json!({"name": name, "ty": ty, "attr_info": null});
-    let decls = vec![
+    let layout = |size: u64, offsets: &[u64]| {
+        serde_json::json!([{
+            "key": "fixture-target",
+            "value": {
+                "size": size,
+                "align": 8,
+                "variant_layouts": [{"field_offsets": offsets}],
+                "repr": {"repr_algo": "C", "transparent": false}
+            }
+        }])
+    };
+    let mut decls = vec![
         type_decl_struct(
             0,
             &["dictmultiobject", "ObjectKey"],
@@ -37484,6 +37512,8 @@ fn collect_by_value_struct_leaves_unknown_offset_later_field_stays_dotted() {
             ],
         ),
     ];
+    decls[0]["layout"] = layout(8, &[0]);
+    decls[1]["layout"] = layout(16, &[0, 8]);
     let llbc = window_llbc(decls, vec![]);
     let holder = llbc.type_by_id(1).expect("Holder decl");
     let holder_ty = TyRef::Other(named_adt(1, vec![]).into());

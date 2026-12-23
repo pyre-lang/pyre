@@ -118,11 +118,6 @@ pub const BC_INT_SIGNEXT: u8 = 248;
 pub const BC_SETFIELD_RAW_I: u8 = 252;
 pub const BC_SETFIELD_RAW_F: u8 = 250;
 pub const BC_GETFIELD_RAW_F: u8 = 251;
-/// `blackhole.py` `bhimpl_getfield_raw_r` (`@arguments("cpu", "i", "d",
-/// returns="r")`). Pure-only sibling of [`BC_GETFIELD_RAW_I`]. Slot 44 is
-/// the next unused byte after [`BC_JIT_FORCE_QUASI_IMMUTABLE_I`] (42) and
-/// the absent `BC_CALL_RELEASE_GIL_REF` hole (43).
-pub const BC_GETFIELD_RAW_R: u8 = 44;
 /// `blackhole.py` `bhimpl_int_force_ge_zero(i)`: `0` if `i < 0` else `i`.
 /// `pyjitpl.py` generates `opimpl_int_force_ge_zero` beside `int_neg`.
 /// `rlist.py ll_alloc_and_set` clamps `count` with this unary.
@@ -705,12 +700,6 @@ pub const BC_ABORT_RESULT_I: u8 = 249;
 // `QUASIIMMUT_FIELD` guard before the corresponding `getfield_gc_*`.
 // Argcodes: `rdd` (struct ref + fielddescr + mutatefielddescr).
 pub const BC_RECORD_QUASIIMMUT_FIELD: u8 = 199;
-/// `record_quasiimmut_field/idd` — headerless twin of
-/// [`BC_RECORD_QUASIIMMUT_FIELD`]: the owner is a raw address in the int
-/// bank (`jtransform.py rewrite_op_getfield`, same pattern as
-/// `jit_force_quasi_immutable/id`). Slot 45 continues the unused run
-/// after [`BC_GETFIELD_RAW_R`].
-pub const BC_RECORD_QUASIIMMUT_FIELD_I: u8 = 45;
 
 // `jit_force_quasi_immutable/rd` — RPython `blackhole.py
 // bhimpl_jit_force_quasi_immutable`.  Argcodes `rd`: struct ref +

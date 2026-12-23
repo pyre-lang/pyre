@@ -1089,8 +1089,9 @@ override_enum_arg!(
 );
 
 /// Residual ABI for `eval::handle_bytecode_record_context`.
-/// `dont_look_inside` (`pyopcode.py PyFrame.handle_bytecode`) residual-calls
-/// it from `eval_loop_jit`. The lowered caller passes the `PyError` GC
+/// `dont_look_inside`, and the plain interpreter's half of `pyopcode.py
+/// PyFrame.handle_bytecode` (`handle_exception_with_context`); the portal runs
+/// `handle_bytecode_except_operation_error`. A lowered caller passes the `PyError` GC
 /// handle word directly (`address.rs` `unwrap_residual_gc_mut_ref`), not a
 /// stack-slot pointer; `ContextSource` is a fieldless enum word and the
 /// result is `bool` widened to `i64` (`descr.py CallDescr.create_call_stub`).
@@ -1391,25 +1392,13 @@ pub mod word_publish {
         /// # Safety
         /// See [`WordAbi::from_reg`].
         unsafe fn from_reg(reg: i64) -> Self {
-            super::context_source_arg(reg)
-        }
-        fn into_reg(self) -> i64 {
-            self.0 as usize as i64
-        }
-    }
-    impl WordAbi for pyre_object::identitydict::IdentityKey {
-        type Reg = i64;
-        const IS_WORD: bool = false;
-        /// # Safety
-        /// See [`WordAbi::from_reg`].
-        unsafe fn from_reg(reg: i64) -> Self {
             Self(reg as usize as pyre_object::PyObjectRef)
         }
         fn into_reg(self) -> i64 {
             self.0 as usize as i64
         }
     }
-    impl WordAbi for pyre_object::dictmultiobject::ObjectKey {
+    impl WordAbi for pyre_object::identitydict::IdentityKey {
         type Reg = i64;
         const IS_WORD: bool = false;
         /// # Safety
@@ -3100,10 +3089,18 @@ fn jit_stringbuilder_append(
     pyre_object::rbuilder::rbuilder_runtime::jit_ll_append_res0(builder, piece);
 }
 
+fn fnaddr_path_index(rows: &[(&'static str, i64)]) -> std::collections::HashMap<&'static str, i64> {
+    let mut by_path = std::collections::HashMap::with_capacity(rows.len());
+    for &(path, addr) in rows {
+        by_path.insert(path, addr);
+    }
+    by_path
+}
+
 /// [`jit_trace_fnaddrs`] and the [`is_abi_unsound_argument_residual`] /
 /// [`is_abi_unsound_result_residual`] sets, which the publication sites fill
 /// in one pass.
-fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
+fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
     let mut entries = Vec::new();
     let mut abi_unsound_arguments = Vec::new();
     let mut abi_unsound_results = Vec::new();
@@ -5442,6 +5439,21 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         "eval::handle_bytecode_record_context",
         "pyre_interpreter::eval::handle_bytecode_record_context",
         eval_handle_bytecode_record_context_word,
+    );
+    // `dont_look_inside` residuals of `pyopcode.py handle_operation_error`.
+    // Every argument and the result are already one word
+    // (`descr.py CallDescr.create_call_stub`).
+    pa3!(
+        &mut entries,
+        "eval::handle_operation_error_unwind",
+        "pyre_interpreter::eval::handle_operation_error_unwind",
+        crate::eval::handle_operation_error_unwind,
+    );
+    pa3!(
+        &mut entries,
+        "eval::handle_exception_with_context",
+        "pyre_interpreter::eval::handle_exception_with_context",
+        crate::eval::handle_exception_with_context,
     );
     // `mmap_type` / `cdata_bytes_object` residuals live on the optional-module
     // hook after those modules moved.
@@ -8370,12 +8382,6 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         "pyre_interpreter::raise_prepared_exc",
         crate::eval::raise_prepared_exc,
     );
-    pa3!(
-        &mut entries,
-        "pyre_interpreter::eval::handle_exception_with_context",
-        "pyre_interpreter::handle_exception_with_context",
-        crate::eval::handle_exception_with_context,
-    );
 
     cpa2!(
         &mut entries,
@@ -9187,15 +9193,20 @@ fn merge_macro_helper_fnaddrs(
         if let Some((crate_seg, rest)) = full_path.split_once("::") {
             let leaf = rest.rsplit("::").next().unwrap_or(rest);
             if rest != leaf {
-                let short = format!("{crate_seg}::{leaf}");
-                if unique_short_aliases.contains(&short) {
-                    paths.push(intern_fnaddr_path(short));
+                if matches!(short_alias_owner.get(&(crate_seg, leaf)), Some(Some(_))) {
+                    let path = intern_fnaddr_path(format!("{crate_seg}::{leaf}"));
+                    #[cfg(debug_assertions)]
+                    check_arity(&mut arities, path, arity);
+                    publish(&mut *entries, &mut entry_pos, &abi_unsound, path, addr);
                 }
                 // Crate-stripped `module::name` is the FunctionPath a residual
                 // in another crate records (`eval::leaf`). Unique short
                 // `{crate}::{leaf}` does not replace that spelling.
-                if unique_remainders.contains(rest) && addr_row_counts.get(&addr) == Some(&1) {
-                    paths.push(rest);
+                if matches!(remainder_owner.get(rest), Some(Some(_))) && addr_row_counts[&addr] == 1
+                {
+                    #[cfg(debug_assertions)]
+                    check_arity(&mut arities, rest, arity);
+                    publish(&mut *entries, &mut entry_pos, &abi_unsound, rest, addr);
                 }
             }
         }
@@ -12905,10 +12916,10 @@ mod tests {
     }
 
     #[test]
-    fn handle_exception_with_context_residual_is_the_word_adapter() {
+    fn handle_exception_with_context_residual_is_the_word_function() {
         let bindings: std::collections::HashMap<&'static str, i64> =
             jit_trace_fnaddrs().into_iter().collect();
-        let handle = handle_exception_with_context_word as *const () as usize as i64;
+        let handle = crate::eval::handle_exception_with_context as *const () as usize as i64;
         for path in [
             "eval::handle_exception_with_context",
             "pyre_interpreter::eval::handle_exception_with_context",
@@ -12931,10 +12942,10 @@ mod tests {
     }
 
     #[test]
-    fn handle_operation_error_unwind_residual_is_the_word_adapter() {
+    fn handle_operation_error_unwind_residual_is_the_word_function() {
         let bindings: std::collections::HashMap<&'static str, i64> =
             jit_trace_fnaddrs().into_iter().collect();
-        let handle = eval_handle_operation_error_unwind_word as *const () as usize as i64;
+        let handle = crate::eval::handle_operation_error_unwind as *const () as usize as i64;
         for path in [
             "eval::handle_operation_error_unwind",
             "pyre_interpreter::eval::handle_operation_error_unwind",
@@ -14430,11 +14441,9 @@ mod tests {
             sys_exc_info_code
         );
 
-        let push_roots: fn() -> pyre_object::gc_roots::RootScope =
-            pyre_object::gc_roots::push_roots;
         let push_roots = occupied_published_addr(
             "pyre_object::gc_roots::push_roots",
-            push_roots as *const () as usize as i64,
+            pyre_object::gc_roots::push_roots_jit_abi as *const () as usize as i64,
         );
         assert_eq!(bindings["pyre_object::gc_roots::push_roots"], push_roots);
         assert_eq!(bindings["pyre_object::push_roots"], push_roots);

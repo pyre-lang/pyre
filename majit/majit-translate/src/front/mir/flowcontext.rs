@@ -1142,10 +1142,11 @@ pub(in crate::front::mir) fn pygraph_initial_block(
         // so `&i64` is not a GC ref: `Rvalue::Ref` aliases the scalar
         // and `history.py` `getkind` banks it as `int`. Recording
         // `Ref(None)` makes `FUNC.ARGS` disagree with that caller.
-        // A raw pointer to a scalar is `int` (`getkind` of a raw
-        // `Ptr`), including `*mut u8` (`rffi.CCHARP`). A nested `Ref`
-        // of a primitive (`&&i64`, `PartialOrd<&B> for &A`) is the same
-        // scalar. See [`tyref_scalar_pointee_value_type`] /
+        // A raw pointer to a primitive is `int` (`getkind` of a raw
+        // `Ptr`), including a byte pointer (`rffi.CCHARP`). A nested
+        // `Ref` of a primitive (`&&i64`,
+        // `PartialOrd<&B> for &A`) is the same scalar. See
+        // [`tyref_scalar_pointee_value_type`] /
         // [`tyref_nested_ref_to_scalar_value_type`].
         //
         // An `indirectcalltarget` trait impl keeps ZST `&self` as Ref
@@ -2270,8 +2271,8 @@ impl<'a> Lowering<'a> {
             // `Arg<T>` stays Void (`tyref_is_bytecode_arg_marker`).
             // Same banks as [`pygraph_initial_block`]: a reference to a
             // primitive is the scalar word (`history.py` `getkind` of
-            // `&i64` is `int`), and a raw pointer to a scalar is
-            // `int`, including `*mut u8` (`rffi.CCHARP`).
+            // `&i64` is `int`), and a raw pointer to a primitive is
+            // `int`, including a byte pointer (`rffi.CCHARP`).
             //
             // An `indirectcalltarget` trait impl keeps ZST `&self` as Ref
             // (the same kind as a GC impl in the family). See
@@ -3912,7 +3913,7 @@ impl<'a> Lowering<'a> {
         }
     }
 
-    /// `FrameState.copy` / `union` mint a fresh Variable per slot
+    /// `FrameState.copy` mints a fresh Variable per slot
     /// (`framestate.py` `_copy`). Provenance that lives on the source
     /// Variable has to follow that rename: the successor body reads the
     /// copy, not the predecessor's identity.
@@ -3938,6 +3939,54 @@ impl<'a> Lowering<'a> {
         for site in &mut self.range_iter_new_sites {
             site.note_alias(src, dst);
         }
+    }
+
+    /// `framestate.py union` of two different values is a fresh Variable that
+    /// stands for neither of them, so a fact about `dst` holds only when it
+    /// holds for the value on both edges.
+    pub(in crate::front::mir) fn join_copied_var(
+        &mut self,
+        a: &Variable,
+        b: &Variable,
+        dst: &Variable,
+    ) {
+        if dst.id() == a.id() || dst.id() == b.id() {
+            return;
+        }
+        if let Some(origin) = self.common_copy_origin(a.id(), b.id()) {
+            self.input_copied_from.insert(dst.id(), origin);
+        }
+        let agreed = |table: &std::collections::HashMap<Variable, Variable>| {
+            let orig = table.get(a)?;
+            (table.get(b)?.id() == orig.id()).then(|| orig.clone())
+        };
+        let ptr_src = agreed(&self.cast_ptr_to_int_src);
+        let raw_src = agreed(&self.raw_address_uint_src);
+        if let Some(orig) = ptr_src {
+            self.cast_ptr_to_int_src.insert(dst.clone(), orig);
+        }
+        if let Some(orig) = raw_src {
+            self.raw_address_uint_src.insert(dst.clone(), orig);
+        }
+        if self.var_is_object_vec_header(a) && self.var_is_object_vec_header(b) {
+            self.object_vec_headers.insert(dst.id());
+        }
+        if self.guard_word_vars.contains(a) && self.guard_word_vars.contains(b) {
+            self.guard_word_vars.insert(dst.clone());
+        }
+        for site in &mut self.range_iter_new_sites {
+            if site.names(a) && site.names(b) {
+                site.note_alias(a, dst);
+            }
+        }
+    }
+
+    /// The nearest Variable both `a` and `b` are `FrameState.copy` renames of.
+    fn common_copy_origin(&self, a: u64, b: u64) -> Option<u64> {
+        let chain = |start: u64| {
+            std::iter::successors(Some(start), |id| self.input_copied_from.get(*id)).take(65)
+        };
+        chain(a).find(|id| chain(b).any(|other| other == *id))
     }
 
     /// `header` is the address of a `Vec<PyObjectRef>`.
@@ -4483,11 +4532,11 @@ impl<'a> Lowering<'a> {
                             ))
                         })?;
                         copy_agreed_concretetypes(&prev_fs, &ex, &merged);
-                        for source in [&prev_fs, &ex] {
-                            for (src, dst) in source.entries.iter().zip(&merged.entries) {
-                                if let (Some(src), Some(dst)) = (src, dst) {
-                                    self.inherit_copied_var(src, dst);
-                                }
+                        for ((a, b), dst) in
+                            prev_fs.entries.iter().zip(&ex.entries).zip(&merged.entries)
+                        {
+                            if let (Some(a), Some(b), Some(dst)) = (a, b, dst) {
+                                self.join_copied_var(a, b, dst);
                             }
                         }
                         let interiors = prev

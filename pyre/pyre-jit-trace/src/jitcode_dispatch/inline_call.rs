@@ -19505,6 +19505,7 @@ pub(crate) fn try_walker_inline_super_property_get<Sym: WalkSym>(
         return Ok(None);
     }
 
+    let code_pin = residual_call::owner_root_if_gc(w_code as usize);
     let fget_const = ctx.trace_ctx.const_ref(fget as i64);
     let super_const = ctx.trace_ctx.const_ref(concrete_super as i64);
     let w_descr_const = ctx.trace_ctx.const_ref(w_descr as i64);
@@ -19575,10 +19576,11 @@ pub(crate) fn try_walker_inline_super_property_get<Sym: WalkSym>(
             class_mode,
         )?;
     }
-    let concrete_self = super::specialize::live_box_ref(ctx, self_const, concrete_self);
     let w_descr = super::specialize::live_box_ref(ctx, w_descr_const, w_descr);
-    let fget = super::specialize::live_box_ref(ctx, fget_const, fget);
     walker_pin_descriptor_slot(ctx, op.pc, w_descr, crate::descr::property_fget_descr())?;
+    let concrete_self = super::specialize::live_box_ref(ctx, self_const, concrete_self);
+    let fget = super::specialize::live_box_ref(ctx, fget_const, fget);
+    let w_code = pinned_obj(&code_pin, w_code as pyre_object::PyObjectRef) as *const ();
     let arg_concretes = vec![
         ConcreteValue::Ref(fget),
         ConcreteValue::Null,
@@ -19673,6 +19675,7 @@ pub(crate) fn try_walker_inline_super_proxy_property_get<Sym: WalkSym>(
         return Ok(None);
     }
 
+    let code_pin = residual_call::owner_root_if_gc(w_code as usize);
     let fget_const = ctx.trace_ctx.const_ref(fget as i64);
     let objtype_const = ctx.trace_ctx.const_ref(objtype as i64);
     let w_descr_const = ctx.trace_ctx.const_ref(w_descr as i64);
@@ -19703,10 +19706,11 @@ pub(crate) fn try_walker_inline_super_proxy_property_get<Sym: WalkSym>(
         objtype,
         false,
     )?;
-    let concrete_self = super::specialize::live_box_ref(ctx, self_const, concrete_self);
     let w_descr = super::specialize::live_box_ref(ctx, w_descr_const, w_descr);
-    let fget = super::specialize::live_box_ref(ctx, fget_const, fget);
     walker_pin_descriptor_slot(ctx, op.pc, w_descr, crate::descr::property_fget_descr())?;
+    let concrete_self = super::specialize::live_box_ref(ctx, self_const, concrete_self);
+    let fget = super::specialize::live_box_ref(ctx, fget_const, fget);
+    let w_code = pinned_obj(&code_pin, w_code as pyre_object::PyObjectRef) as *const ();
     let arg_concretes = vec![
         ConcreteValue::Ref(fget),
         ConcreteValue::Null,

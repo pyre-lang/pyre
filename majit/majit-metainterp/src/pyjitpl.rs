@@ -3498,9 +3498,6 @@ fn walk_pending_abort_blackhole_refs(
             }
         }
     }
-    for slot in pending.shadow_stack.iter_mut() {
-        walk_raw_gcref_i64(slot, visitor);
-    }
 }
 
 /// Values produced by the collection-capable half of
@@ -4052,9 +4049,6 @@ impl<M: Clone> MetaInterp<M> {
                         walk_raw_gcref_i64(value, &mut visitor);
                     }
                 }
-            }
-            for slot in walk.shadow_stack.iter_mut() {
-                walk_raw_gcref_i64(slot, &mut visitor);
             }
         }
         for value in trace_ctx.walk_finish_values.iter_mut() {
@@ -8116,10 +8110,11 @@ impl<M: Clone> MetaInterp<M> {
                     machine.class_of_last_exc_is_const = pending_exc_class_is_const;
                     machine.set_outer_program_pc(portal_pc);
                     let action = machine.run_to_end(ctx, sym, &runtime);
+                    let last_exc_value = machine.live_last_exc_value(ctx);
                     (
                         action,
                         machine.last_exception_box,
-                        machine.last_exception_value,
+                        last_exc_value,
                         machine.class_of_last_exc_is_const,
                     )
                 },
@@ -12754,7 +12749,7 @@ impl<M: Clone> MetaInterp<M> {
             last_exc_value: self.last_exc_value,
             raising_exception,
             abort_banks: None,
-            shadow_stack: Vec::new(),
+            root_brackets: Default::default(),
         });
     }
 

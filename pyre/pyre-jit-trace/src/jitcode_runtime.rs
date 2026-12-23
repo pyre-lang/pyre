@@ -1151,90 +1151,13 @@ pub(crate) fn compute_pathed_jitcode_index(canonical_path: &str) -> Option<usize
     if canonical_path.is_empty() {
         return None;
     }
-    lookup_pathed_index(&PATHED_JITCODE_INDEX, canonical_path)
+    [
+        GraphSpecialization::Regular,
+        GraphSpecialization::AccessDirect,
+    ]
+    .into_iter()
+    .find_map(|spec| lookup_pathed_jitcode_index(pathed_jitcode_table(spec), canonical_path))
 }
-
-/// Reverse map of frozen `JitCodeIndex.paths` plus `alias_groups`, one
-/// `IndexMap` per `GraphSpecialization`. Keys are `CallPath::canonical_key()`.
-struct PathedJitcodeIndex {
-    regular: indexmap::IndexMap<String, usize>,
-    /// Split from `regular` the way `FunctionDesc._cache[key]` splits
-    /// `(AccessDirect, None)` from every other key. This map keeps the
-    /// AccessDirect copy of `owner::f` from colliding with a Regular last
-    /// segment of the same spelling. [`lookup_pathed_index`] reads it only
-    /// when Regular is absent.
-    access_directly: indexmap::IndexMap<String, usize>,
-}
-
-fn lookup_pathed_index(index: &PathedJitcodeIndex, canonical_path: &str) -> Option<usize> {
-    index
-        .regular
-        .get(canonical_path)
-        .or_else(|| index.access_directly.get(canonical_path))
-        .copied()
-}
-
-fn insert_pathed_path(index: &mut PathedJitcodeIndex, path: &CallPath, jitcode_index: usize) {
-    let map = match path.specialization {
-        GraphSpecialization::Regular => &mut index.regular,
-        GraphSpecialization::AccessDirect => &mut index.access_directly,
-    };
-    match map.entry(path.canonical_key()) {
-        indexmap::map::Entry::Vacant(slot) => {
-            slot.insert(jitcode_index);
-        }
-        indexmap::map::Entry::Occupied(existing) => {
-            // Same graph, another GraphStore spelling (`get_jitcode` keys
-            // by graph object). A second JitCode under one path is the
-            // broken `CallControl.jitcodes` invariant.
-            if *existing.get() != jitcode_index {
-                panic!(
-                    "pyre-jit-trace: build-time pipeline has more than one jitcode \
-                     under path `{}`; CallControl.jitcodes keys each graph once",
-                    path.display_name()
-                );
-            }
-        }
-    }
-}
-
-fn build_pathed_jitcode_index(
-    paths: &[Option<CallPath>],
-    alias_groups: &[Vec<CallPath>],
-) -> PathedJitcodeIndex {
-    let mut index = PathedJitcodeIndex {
-        regular: indexmap::IndexMap::with_capacity(paths.len()),
-        access_directly: indexmap::IndexMap::with_capacity(paths.len()),
-    };
-    for (jitcode_index, path) in paths.iter().enumerate() {
-        if let Some(path) = path {
-            insert_pathed_path(&mut index, path, jitcode_index);
-        }
-        if let Some(aliases) = alias_groups.get(jitcode_index) {
-            for alias in aliases {
-                insert_pathed_path(&mut index, alias, jitcode_index);
-            }
-        }
-    }
-    index
-}
-
-/// Process-wide reverse lookup of `CallControl.jitcodes`.
-///
-/// RPython keeps one dict on `CallControl` (`call.py get_jitcode`);
-/// `description.py FunctionDesc.cachedgraph` splits the same segments under
-/// different specialization keys. Frozen `jitcode_index().paths` is the
-/// canonical harvest DISPLAY key, allocation-aligned with `ALL_JITCODES`.
-/// `alias_groups` are the other GraphStore spellings of that same graph so
-/// a host-published identity path still finds the one JitCode. This map is
-/// the reverse lookup, built once, shared by every thread. `None` paths are
-/// omitted: those jitcodes were minted without a graph key. Two different
-/// jitcodes under one path in one specialization map is a broken `IndexMap`
-/// invariant.
-static PATHED_JITCODE_INDEX: LazyLock<PathedJitcodeIndex> = LazyLock::new(|| {
-    let index = jitcode_index();
-    build_pathed_jitcode_index(&index.paths, &index.alias_groups)
-});
 
 /// The JitCode allocated under `canonical_path`, or `None` when the build-time
 /// pipeline does not contain that graph. See [`compute_pathed_jitcode_index`].
@@ -1634,9 +1557,10 @@ struct DecodeInsn {
     key: &'static str,
     opname: &'static str,
     argcodes: &'static str,
-    /// Fixed instruction byte length (including the opcode byte), or `0` when
-    /// `argcodes` contains a variable-length register list (`I`, `R`, `F`).
-    fixed_len: u8,
+    /// Extra bytes after the opcode when `argcodes` has no variable-length
+    /// field (`I`/`R`/`F`/`P`). `None` means `decode_op_at` must walk
+    /// `argcodes`. `live/` stores `OFFSET_SIZE` here (`bhimpl_live`).
+    fixed_extra: Option<u8>,
 }
 
 pub(crate) struct DecodeSnap {
@@ -1672,46 +1596,16 @@ fn fixed_argcodes_extra(argcodes: &str) -> Option<u8> {
 
 fn decode_insn_from_key(key: &'static str) -> DecodeInsn {
     let (opname, argcodes) = split_key(key);
-    let fixed_len = if opname == "live" {
-        (1 + majit_jitcode::liveness::OFFSET_SIZE) as u8
+    let fixed_extra = if opname == "live" {
+        Some(majit_jitcode::liveness::OFFSET_SIZE as u8)
     } else {
-        let mut len: usize = 1;
-        let mut bytes = argcodes.as_bytes().iter().copied();
-        let mut variable = false;
-        while let Some(b) = bytes.next() {
-            match b {
-                b'i' | b'c' | b'r' | b'f' => len += 1,
-                b'L' => len += majit_jitcode::jitcode::LABEL_OPERAND_SIZE,
-                b'd' | b'j' => len += 2,
-                b'I' | b'R' | b'F' => {
-                    variable = true;
-                    break;
-                }
-                b'>' => {
-                    if matches!(bytes.next(), Some(b'i' | b'r' | b'f')) {
-                        len += 1;
-                    } else {
-                        variable = true;
-                        break;
-                    }
-                }
-                _ => {
-                    variable = true;
-                    break;
-                }
-            }
-        }
-        if variable || len > u8::MAX as usize {
-            0
-        } else {
-            len as u8
-        }
+        fixed_argcodes_extra(argcodes)
     };
     DecodeInsn {
         key,
         opname,
         argcodes,
-        fixed_len,
+        fixed_extra,
     }
 }
 
@@ -3692,19 +3586,13 @@ pub fn build_pyre_production_bh_builder() -> majit_metainterp::blackhole::Blackh
     install_global_build_descr_pool();
     // `setup_insns(asm.insns)`: keys the production builder already pins at
     // `BC_*` in `wellknown_bh_insns()` (`recursive_call_*`,
-    // `record_quasiimmut_field/idd`) may still appear in this build's
+    // `record_quasiimmut_field/idd`, `getfield_raw_r/id>r`,
+    // `current_trace_length/>i`) may still appear in this build's
     // `asm.insns`; overlaying the emitted byte is a no-op when it matches.
-    // `getfield_raw_r/id>r` is still overlay-only. A mismatch is the overlay
+    // A mismatch is the overlay
     // assert in `INSNS_OPNAME_TO_BYTE`. `int_isvirtual/i>i` is already in
     // the curated list; keep it here so a build that emitted it before the
     // pin still binds.
-    // `getfield_raw_r/id>r` has no `BC_*` (`assembler.py setdefault`);
-    // `wire_bhimpl_handlers` binds `handler_getfield_raw_r`
-    // (`blackhole.py bhimpl_getfield_raw_r`).
-    // `record_quasiimmut_field/idd` is pinned as
-    // `BC_RECORD_QUASIIMMUT_FIELD_I`.
-    // `_get_adapted_tick_counter` (`interp_jit.py`) emits
-    // `current_trace_length/>i`; pinned as `BC_CURRENT_TRACE_LENGTH`.
     const DYNAMIC_INSN_KEYS: &[&str] = &[
         "recursive_call_i/iIRFIRF>i",
         "recursive_call_r/iIRFIRF>r",
@@ -3993,8 +3881,7 @@ fn pyre_p_payload_len(opname: &str, code: &[u8], cursor: usize) -> Option<usize>
 ///   '>' + ('i'|'r'|'f') -> 1 byte (result destination register)
 /// ```
 ///
-/// `live/` is special-cased to advance by `liveness::OFFSET_SIZE` per
-/// `blackhole.py` (`bhimpl_live(pc): return pc + OFFSET_SIZE`).
+/// `live/` advances by `liveness::OFFSET_SIZE` (`bhimpl_live`).
 #[inline]
 pub fn decode_op_at(code: &[u8], pc: usize) -> Option<DecodedOp> {
     let snap = current_decode_snap()?;
@@ -4013,9 +3900,10 @@ pub(crate) fn decode_op_at_with_snap(
     let opname = insn.opname;
     let argcodes = insn.argcodes;
 
-    if insn.fixed_len != 0 {
-        let next_pc = pc + insn.fixed_len as usize;
-        if next_pc > code.len() {
+    let mut cursor = pc + 1;
+    if let Some(extra) = insn.fixed_extra {
+        cursor += extra as usize;
+        if cursor > code.len() {
             return None;
         }
         return Some(DecodedOp {
@@ -4023,11 +3911,10 @@ pub(crate) fn decode_op_at_with_snap(
             opname,
             argcodes,
             pc,
-            next_pc,
+            next_pc: cursor,
         });
     }
 
-    let mut cursor = pc + 1;
     let mut bytes = argcodes.as_bytes().iter().copied();
     while let Some(c) = bytes.next() {
         match c {
@@ -6185,9 +6072,7 @@ mod tests {
                     return None;
                 }
                 let key = path.canonical_key();
-                PATHED_JITCODE_INDEX
-                    .regular
-                    .get(&key)
+                lookup_pathed_jitcode_index(PATHED_JITCODE_REGULAR, &key)
                     .is_none()
                     .then_some((key, i))
             });
@@ -6734,42 +6619,12 @@ mod tests {
     }
 
     #[test]
-    fn pathed_index_keeps_a_regular_access_direct_suffix_name_apart_from_the_access_direct_copy() {
-        let _test_gil = crate::TestGilGuard::acquire();
-        let regular_suffix = CallPath::from_segments(["owner", "f__AccessDirect_None"]);
-        let mut access_direct = CallPath::from_segments(["owner", "f"]);
-        access_direct.specialization = GraphSpecialization::AccessDirect;
-        let regular = CallPath::from_segments(["owner", "f"]);
-        let index = build_pathed_jitcode_index(
-            &[
-                Some(regular_suffix),
-                Some(access_direct),
-                None,
-                Some(regular),
-            ],
-            &[],
-        );
-        assert_eq!(index.regular.get("owner::f__AccessDirect_None"), Some(&0));
-        assert_eq!(index.regular.get("owner::f"), Some(&3));
-        assert_eq!(index.access_directly.get("owner::f"), Some(&1));
-        assert_eq!(lookup_pathed_index(&index, "owner::f"), Some(3));
-        assert_eq!(
-            lookup_pathed_index(&index, "owner::f__AccessDirect_None"),
-            Some(0)
-        );
-    }
-
-    #[test]
-    fn pathed_lookup_takes_access_direct_when_regular_is_absent() {
-        let mut access_direct = CallPath::from_segments(["owner", "f"]);
-        access_direct.specialization = GraphSpecialization::AccessDirect;
-        let only_ad = build_pathed_jitcode_index(&[Some(access_direct)], &[]);
-        assert_eq!(lookup_pathed_index(&only_ad, "owner::f"), Some(0));
-        let regular = CallPath::from_segments(["owner", "g"]);
-        let mut both_ad = regular.clone();
-        both_ad.specialization = GraphSpecialization::AccessDirect;
-        let both = build_pathed_jitcode_index(&[Some(regular), Some(both_ad)], &[]);
-        assert_eq!(lookup_pathed_index(&both, "owner::g"), Some(0));
+    fn pathed_tables_are_sorted_with_unique_keys() {
+        for table in [PATHED_JITCODE_REGULAR, PATHED_JITCODE_ACCESS_DIRECT] {
+            for pair in table.windows(2) {
+                assert!(pair[0].0 < pair[1].0, "{} vs {}", pair[0].0, pair[1].0);
+            }
+        }
     }
 
     #[test]
@@ -6780,6 +6635,8 @@ mod tests {
             if let Some(regular_i) = lookup_pathed_jitcode_index(PATHED_JITCODE_REGULAR, key) {
                 assert_ne!(regular_i, access_i as usize, "{key}");
                 assert_eq!(compute_pathed_jitcode_index(key), Some(regular_i));
+            } else {
+                assert_eq!(compute_pathed_jitcode_index(key), Some(access_i as usize));
             }
             let suffix = format!("{key}{}", majit_jitcode::parse::ACCESS_DIRECT_ALT_SUFFIX);
             if let Some(suffix_i) = lookup_pathed_jitcode_index(PATHED_JITCODE_REGULAR, &suffix) {

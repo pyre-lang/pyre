@@ -5159,7 +5159,7 @@ fn stack_base_code_call_result_is_raw_ptr_int_kind() {
 
 /// `walk_depth` uses `stack_base`'s `usize`. The assembled caller must
 /// encode `inline_call_*_i` with a resulttypes `'i'` dest
-/// (`jtransform.py:434` `reskind`, `assembler.py` `>` argcode).
+/// (`jtransform.py rewrite_call` `reskind`, `assembler.py` `>` argcode).
 #[test]
 fn stack_base_walk_depth_assembler_encodes_int_dest() {
     use majit_translate::codewriter::codewriter::CodeWriter;

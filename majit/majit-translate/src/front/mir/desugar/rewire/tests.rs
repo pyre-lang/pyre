@@ -2752,6 +2752,7 @@ fn tagged_int_option_field_from_tuple_item_none_is_tag_zero() {
         owner_path: vec!["eval".into()],
         ctor_name: "ResumePins".into(),
         fields: vec![scalar_aggregate_field("roots"), arg_slot],
+        raw: false,
     };
     super::emit_aggregate_ctor(&mut graph, block, &ctor, &[roots, item]).expect("ctor");
     let is_const_int_zero =
@@ -3255,6 +3256,7 @@ fn ctor_with_fields(fields: Vec<super::AggregateField>) -> super::AggregateCtor 
         owner_path: vec!["fixture".into()],
         ctor_name: "Holder".into(),
         fields,
+        raw: false,
     }
 }
 

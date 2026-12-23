@@ -286,8 +286,9 @@ pub(in crate::front::mir) fn refuse_inlined_struct_field_writes(
     Ok(())
 }
 
-/// Whether `target` is `lltype::malloc` / `malloc_typed` / the managed and
-/// stable flavors — the boxing-cluster allocator `fuse_boxing_alloc` keys on.
+/// Whether `target` is `lltype::malloc` / `malloc_typed` / the managed,
+/// stable, and young-nonmoving flavors — the boxing-cluster allocator
+/// `fuse_boxing_alloc` keys on.
 pub(in crate::front::mir) fn call_target_is_gc_malloc(target: &CallTarget) -> bool {
     crate::model::lltype_fixed_malloc_flavor(target).is_some()
 }

@@ -2956,19 +2956,24 @@ pub(crate) fn eval_frame_plain_with_resume(
     // `FrameRoot`, and this interpreter entry does the same with `FrameAnchor`
     // (`shadowstack.py` `push_roots` / `pop_roots`).
     let frame_anchor = FrameAnchor::new(frame);
-    // Snapshot the heap budget, then re-fetch the displaced claim through
-    // `FrameAnchor` (`from_raw` / `live`). The raw snapshot word is the
-    // abandoned copy after `enter_recursive_frame`'s write barrier.
-    let (recursion_home, saved_depth, accounted_anchor) = {
-        let (home, depth, accounted) = crate::call::recursion_charge_snapshot();
-        (home, depth, unsafe { FrameAnchor::from_raw(accounted) })
-    };
-    let _recursion_depth = crate::call::enter_recursive_frame(frame_anchor.live());
-    let frame = unsafe { &mut *frame_anchor.live() };
-    frame.fix_array_ptrs();
-    crate::reload_resume_args!(pins, resume);
-    let ec = crate::call::getexecutioncontext() as *mut crate::PyExecutionContext;
-    if ec.is_null() {
+    // `executioncontext.py ExecutionContext.enter` / `leave` keep the
+    // previous value in a frame-local; no restore record, no stack index.
+    // `FrameAnchor` is identity in the jitcode (`front/frame_anchor.rs`) and
+    // a shadow-stack slot in native rustc, so one body serves both jitted and
+    // native runs without duplicating `return_trace` / `leave` root brackets.
+    let saved_depth = crate::call::recursion_saved_depth();
+    let accounted = crate::call::recursion_accounted_activation();
+    let accounted_anchor = unsafe { FrameAnchor::from_raw(accounted) };
+    crate::call::charge_recursive_frame(frame_anchor.live(), saved_depth, accounted_anchor.live());
+    let mut w_exitvalue: PyObjectRef;
+    let mut err: Option<crate::PyError>;
+    // `'body` ensures `restore_recursive_frame` runs after every exit,
+    // including the raise edge `finally_cleanups_to_returnblock` replays.
+    // `dispatch_frame` stays a direct call here so it remains an InlineCall of
+    // `eval_frame_plain_with_resume` (`interp_jit.py PyFrame.dispatch`).
+    'body: {
+        let frame = unsafe { &mut *frame_anchor.live() };
+        frame.fix_array_ptrs();
         crate::reload_resume_args!(pins, resume);
         let ec = crate::call::getexecutioncontext() as *mut crate::PyExecutionContext;
         if ec.is_null() {
@@ -3145,39 +3150,9 @@ pub(crate) fn eval_frame_plain_with_resume(
         }
         break 'body;
     }
-    {
-        let roots = pyre_object::gc_roots::push_roots();
-        match &mut operr {
-            Some(err) => {
-                let err_slot = err.pin(&roots);
-                let result =
-                    execution_context.leave(frame_anchor.live(), w_exitvalue, got_exception);
-                err.reload(&roots, err_slot);
-                if let Err(leave_err) = result {
-                    operr = Some(leave_err);
-                }
-            }
-            None => {
-                let exit_slot = roots.base();
-                let exit = roots.pin_root(w_exitvalue);
-                match execution_context.leave(frame_anchor.live(), exit, got_exception) {
-                    Err(leave_err) => {
-                        w_exitvalue = roots.get(exit_slot);
-                        operr = Some(leave_err);
-                    }
-                    Ok(live) => w_exitvalue = live,
-                }
-            }
-        }
-    }
-    // `pyframe.py execute_frame` `finally: ec.leave(...)`. The heap budget
-    // `enter_recursive_frame` charged is restored here as ordinary stores
-    // (`FinallyBlock.handle`), matching `leave`. The displaced claim is
-    // re-read from its `FrameAnchor` (`shadowstack.py` `pop_roots`). Host
-    // `?` edges still run [`RecursionDepthGuard`] Drop.
-    crate::call::leave_recursive_frame(recursion_home, saved_depth, accounted_anchor.live());
-    match operr {
-        Some(err) => Err(err),
+    crate::call::restore_recursive_frame(saved_depth, accounted_anchor.live());
+    match err {
+        Some(e) => Err(e),
         None => Ok(w_exitvalue),
     }
 }
@@ -3661,7 +3636,7 @@ impl NamespaceOpcodeHandler for PyFrame {
         // before `is_w(w_locals, w_globals)` (`pyopcode.py LOAD_NAME`).
         let w_globals = self.get_w_globals();
         if !std::ptr::eq(w_locals, w_globals) && !w_locals.is_null() {
-            // pyopcode.py:967-968 `w_value = space.finditem_str(
+            // `pyopcode.py LOAD_NAME`: `w_value = space.finditem_str(
             // self.getorcreatedebug().w_locals, varname)`. The probe is
             // `finditem_str`, not `getitem`: an exact dict answers from its
             // strategy with the borrowed key, so neither the wrapped key nor
@@ -5513,6 +5488,32 @@ impl PyFrame {
     }
 }
 
+/// Jitted `LOAD_ATTR` value path (`pyopcode.py LOAD_ATTR` `space.getattr`).
+/// Own Open (`zip_two_tuple_next`) so `shadow_stack_erase` can rewrite
+/// the pins. Unique look-inside of `getattr_str` with a rust `&str`
+/// identity-aliases `prebuilt_wtf8_storage` onto a non-STR pointer; the
+/// wrapped name's `_utf8` is a real STR (`w_str_get_wtf8`). Does not
+/// take `&mut PyFrame`: `defer_failed_attr_until_pop_except` on a helper
+/// graph is an `access_directly` copy outside `jit_graphs`
+/// (`warmspot.py WarmRunnerDesc.check_access_directly_sanity`). PyPy's
+/// jitted arm has no failed-attr flag; the native cache arm still writes
+/// it.
+#[inline(never)]
+fn load_attr_getattr(obj: PyObjectRef, w_name: PyObjectRef) -> PyResult {
+    let _roots = pyre_object::gc_roots::push_roots();
+    let obj_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(obj);
+    let name_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(w_name);
+    match crate::baseobjspace::getattr(
+        pyre_object::gc_roots::shadow_stack_get(obj_slot),
+        pyre_object::gc_roots::shadow_stack_get(name_slot),
+    ) {
+        Ok(value) => Ok(value),
+        Err(error) => Err(error),
+    }
+}
+
 impl OpcodeStepExecutor for PyFrame {
     fn pycode(&self) -> pyre_object::PyObjectRef {
         self.pycode as pyre_object::PyObjectRef
@@ -7088,7 +7089,13 @@ impl OpcodeStepExecutor for PyFrame {
         // slot (`framework.py` `gct_direct_call`, `shadowstack.py`
         // `push_roots`/`pop_roots`) reloads the moved frame after getattr.
         if majit_metainterp::jit::we_are_jitted() {
-            return OpcodeStepExecutor::load_attr(self, name);
+            let obj = self.pop_value()?;
+            let w_name = unsafe { crate::pycode::w_code_getname_w(self.getcode_w(), nameindex) };
+            // Frame is a GCREF across the call (`pyopcode.py LOAD_ATTR`,
+            // `shadowstack.py push_roots`/`pop_roots`).
+            let mut self_ref = self as *mut PyFrame as PyObjectRef;
+            let value = pyre_object::with_roots!(self_ref => load_attr_getattr(obj, w_name))?;
+            return unsafe { &mut *(self_ref as *mut PyFrame) }.push_value(value);
         }
         // Graceful underflow (`shared_opcode.rs`'s `opcode_load_attr` →
         // `pop_value()?`): a corrupted concrete-execution stack during

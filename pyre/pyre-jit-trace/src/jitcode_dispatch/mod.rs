@@ -1059,17 +1059,6 @@ pub struct WalkSession {
     pub(crate) snapshot_stack_sync: Vec<(usize, OpRef)>,
     pub(crate) snapshot_saved_shadow: Vec<(usize, Option<OpRef>)>,
     pub(crate) snapshot_live_ref: Vec<u32>,
-    /// Walker-host `RootScope` save_point (`_trace` when nested, else
-    /// `_perfn`). Abort latch copies `[host_root_save_point, len)` when
-    /// the walk pinned past `walk_pin_base`; host Drop truncates to this
-    /// index. `0` copies the whole stack.
-    pub(crate) host_root_save_point: usize,
-    /// First `ROOT_STACK` index after the walker-host pins. Abort latch
-    /// keeps an empty suffix when `len <= walk_pin_base` (host brackets
-    /// only); jitcode pins past this index stay in the image so restore
-    /// can put them back at the same absolute indexes. `0` means unset
-    /// and the latch copies `[host_root_save_point, len)`.
-    pub(crate) walk_pin_base: usize,
 }
 
 /// Copy the root-stack words from `base` to the top.
@@ -1118,8 +1107,6 @@ impl Default for WalkSession {
             snapshot_stack_sync: Vec::new(),
             snapshot_saved_shadow: Vec::new(),
             snapshot_live_ref: Vec::new(),
-            host_root_save_point: 0,
-            walk_pin_base: 0,
         }
     }
 }
@@ -1687,19 +1674,6 @@ fn commit_top_level_frame_unwound<Sym: WalkSym>(ctx: &WalkContext<'_, '_, Sym>) 
     unsafe {
         (*(frame as *mut pyre_interpreter::PyFrame)).set_frame_finished_execution(true);
     }
-}
-
-fn recording_raise_keeps_existing_traceback<Sym: WalkSym>(
-    ctx: &WalkContext<'_, '_, Sym>,
-    opcode_position: usize,
-) -> bool {
-    let jitcode_index = if ctx.is_top_level {
-        ctx.session.borrow().recording_jitcode_index
-    } else {
-        ctx.inline_callee_consts
-            .map_or(-1, |consts| consts.jitcode_index)
-    };
-    crate::state::jitcode_pc_raise_keeps_existing_traceback(jitcode_index, opcode_position as i32)
 }
 
 /// Compile-time-constant frame fields of an inlined callee.
@@ -10511,231 +10485,6 @@ pub fn foriter_body_pc_at(frame: usize, resume_py_pc: usize) -> Option<usize> {
     Some(crate::pyjitpl::semantic_fallthrough_pc(code, unit))
 }
 
-/// True when the code unit at `pc` is an inline-cache pad.
-pub fn py_unit_is_cache(frame: usize, pc: usize) -> bool {
-    let Some(raw_code) = frame_raw_code(frame) else {
-        return false;
-    };
-    matches!(
-        pyre_interpreter::decode_instruction_at(unsafe { &*raw_code }, pc),
-        Some((pyre_interpreter::Instruction::Cache, _))
-    )
-}
-
-/// Park a live frame that is sitting on a `CACHE` unit of a header `FOR_ITER`,
-/// on that `FOR_ITER`'s semantic fallthrough (`STORE_FAST` / `STORE_NAME`),
-/// or on the `LOAD_FAST` / `LOAD_FAST_BORROW` that reads the stored name,
-/// back at the `FOR_ITER`.
-///
-/// `close_loop_restart_pc` uses `loop_header_pc + 1` when the merge marker's
-/// Python pc equals the header. That +1 assumes the walk already advanced
-/// `valuestackdepth` through a super-instruction. A virtualized `FOR_ITER`
-/// leaves the GET_ITER index-or-NULL slot on TOS, so dispatch then no-ops
-/// `CACHE` onto the fallthrough store and writes that NULL.
-///
-/// A generator `FOR_ITER` has a one-unit `CACHE` pad. GuardNonnull of the
-/// dest is recorded after the store/load DebugMergePoints (`pyjitpl.py`
-/// `_establish_nullity` / `opimpl_goto_if_not_ptr_nonzero` resumepc is the
-/// goto, but the compiled loop's last DMP before that guard is already the
-/// load). CRN then parks on `LOAD_FAST_BORROW` with the GET_ITER
-/// index-or-NULL still on TOS. Dispatch would load the name the store
-/// either wrote as NULL or never wrote.
-///
-/// The success-path push of that dest sits above GET_ITER's two slots; pop
-/// it so the rewound `FOR_ITER` still peeks the iterator.
-///
-/// Residual (`rlib/jit.py` `dont_look_inside`): compiled-loop CRN park
-/// (`pyjitpl.py` `_establish_nullity`) is JIT-dispatch, and the helper
-/// lives outside the interpreter minting closure.
-#[inline(never)]
-#[majit_macros::dont_look_inside]
-pub fn rewind_foriter_cache_park(frame: &mut pyre_interpreter::pyframe::PyFrame) -> bool {
-    let next = frame.next_instr();
-    let extra = frame.valuestackdepth.saturating_sub(frame.stack_base());
-    // `valuestackdepth` is absolute (`stack_base + extra`). GET_ITER
-    // leaves iterator + index-or-NULL (`extra >= 2`). `extra < 2` is
-    // either empty (`peek` would read a local) or a single leftover
-    // null, not that pair.
-    if next == 0 || extra < 2 || !frame.peek().is_null() {
-        return false;
-    }
-    let frame_addr = frame as *const pyre_interpreter::pyframe::PyFrame as usize;
-    let Some(raw_code) = frame_raw_code(frame_addr) else {
-        return false;
-    };
-    let code = unsafe { &*raw_code };
-    let Some(owner) = foriter_header_for_null_tos_park(code, next) else {
-        return false;
-    };
-    let fallthrough = crate::pyjitpl::semantic_fallthrough_pc(code, owner);
-    if next == fallthrough && extra > 2 {
-        let _ = frame.popvalue_maybe_none();
-    }
-    frame.set_last_instr_from_next_instr(owner);
-    true
-}
-
-/// `FOR_ITER` that owns a null-TOS park at `next`: the `CACHE` pad of that
-/// header, its `semantic_fallthrough_pc` (the store of the item), or the
-/// load of that stored name.
-fn foriter_header_for_null_tos_park(
-    code: &pyre_interpreter::CodeObject,
-    next: usize,
-) -> Option<usize> {
-    let owner = pyre_interpreter::pyopcode::owning_instruction(&code.instructions, next - 1);
-    let owner_is_foriter = matches!(
-        pyre_interpreter::decode_instruction_at(code, owner).map(|pair| pair.0),
-        Some(pyre_interpreter::Instruction::ForIter { .. })
-    );
-    if owner_is_foriter {
-        let next_is_cache = matches!(
-            pyre_interpreter::decode_instruction_at(code, next).map(|pair| pair.0),
-            Some(pyre_interpreter::Instruction::Cache)
-        );
-        let next_is_fallthrough = crate::pyjitpl::semantic_fallthrough_pc(code, owner) == next;
-        if next_is_cache || next_is_fallthrough {
-            return Some(owner);
-        }
-    }
-    let mut pc = 0;
-    while pc < next {
-        if matches!(
-            pyre_interpreter::decode_instruction_at(code, pc).map(|pair| pair.0),
-            Some(pyre_interpreter::Instruction::ForIter { .. })
-        ) && crate::pyjitpl::semantic_fallthrough_pc(code, pc) == next
-        {
-            return Some(pc);
-        }
-        pc += 1;
-    }
-    foriter_header_for_load_after_store(code, next)
-}
-
-/// `resume_execute_frame` for a CRN that parked after `YIELD_VALUE`
-/// without pushing the sent value. `next()` sends `w_None`; GET_ITER's
-/// index-or-NULL is still TOS. Rewinding that park to `FOR_ITER` re-runs
-/// the iterator and can yield a RETURN's implicit None. Push the sent
-/// value so `POP_TOP` consumes it and the GET_ITER slot stays.
-///
-/// `YIELD_VALUE` has a one-unit CACHE pad. Compiled-loop CRN parks on
-/// that CACHE (`next` is not `RESUME`); `owning_instruction` walks it
-/// back to the yield. A specialised `RESUME_CHECK` is the same park.
-///
-/// Residual (`rlib/jit.py` `dont_look_inside`): same JIT-dispatch
-/// boundary as [`rewind_foriter_cache_park`].
-#[inline(never)]
-#[majit_macros::dont_look_inside]
-pub fn push_resume_send_none_if_parked(frame: &mut pyre_interpreter::pyframe::PyFrame) -> bool {
-    let next = frame.next_instr();
-    let extra = frame.valuestackdepth.saturating_sub(frame.stack_base());
-    if next == 0 || extra < 2 || !frame.peek().is_null() {
-        return false;
-    }
-    let frame_addr = frame as *const pyre_interpreter::pyframe::PyFrame as usize;
-    let Some(raw_code) = frame_raw_code(frame_addr) else {
-        return false;
-    };
-    let code = unsafe { &*raw_code };
-    if !resume_send_park_after_yield(code, next) {
-        return false;
-    }
-    frame.pushvalue(pyre_object::w_none());
-    true
-}
-
-/// GuardNonnull of a generator `FOR_ITER` dest can sit after the store and
-/// the load DebugMergePoints. CRN then parks on `LOAD_FAST` /
-/// `LOAD_FAST_BORROW` of the name that store wrote. The GET_ITER
-/// index-or-NULL is still TOS (the store already popped the dest).
-fn foriter_header_for_load_after_store(
-    code: &pyre_interpreter::CodeObject,
-    next: usize,
-) -> Option<usize> {
-    let next_is_load = matches!(
-        pyre_interpreter::decode_instruction_at(code, next).map(|pair| pair.0),
-        Some(
-            pyre_interpreter::Instruction::LoadFast { .. }
-                | pyre_interpreter::Instruction::LoadFastBorrow { .. }
-        )
-    );
-    if !next_is_load {
-        return None;
-    }
-    let store = pyre_interpreter::pyopcode::owning_instruction(&code.instructions, next - 1);
-    let store_is_store = matches!(
-        pyre_interpreter::decode_instruction_at(code, store).map(|pair| pair.0),
-        Some(
-            pyre_interpreter::Instruction::StoreFast { .. }
-                | pyre_interpreter::Instruction::StoreName { .. }
-        )
-    );
-    if !store_is_store {
-        return None;
-    }
-    foriter_whose_store_is(code, store)
-}
-
-/// CRN after `YIELD_VALUE` with the sent value not yet pushed: the
-/// yield's CACHE pad, the following `RESUME` / `RESUME_CHECK`, or a
-/// CACHE of that resume. The FOR_ITER/STORE/LOAD chain is not required;
-/// `POP_TOP` of the sent `None` is what keeps GET_ITER's index-or-NULL.
-fn resume_send_park_after_yield(code: &pyre_interpreter::CodeObject, next: usize) -> bool {
-    let Some((instr, _)) = pyre_interpreter::decode_instruction_at(code, next) else {
-        return false;
-    };
-    if instruction_is_resume(&instr) {
-        return next > 0 && owning_is_yield_value(code, next - 1);
-    }
-    if !matches!(instr, pyre_interpreter::Instruction::Cache) || next == 0 {
-        return false;
-    }
-    let owner = pyre_interpreter::pyopcode::owning_instruction(&code.instructions, next - 1);
-    if owning_is_yield_value(code, owner) {
-        return true;
-    }
-    matches!(
-        pyre_interpreter::decode_instruction_at(code, owner).map(|pair| pair.0),
-        Some(instr) if instruction_is_resume(&instr)
-    ) && owner > 0
-        && owning_is_yield_value(code, owner - 1)
-}
-
-fn instruction_is_resume(instr: &pyre_interpreter::Instruction) -> bool {
-    matches!(
-        instr,
-        pyre_interpreter::Instruction::Resume { .. }
-            | pyre_interpreter::Instruction::ResumeCheck
-            | pyre_interpreter::Instruction::ResumeCheckJit
-            | pyre_interpreter::Instruction::InstrumentedResume
-    )
-}
-
-fn owning_is_yield_value(code: &pyre_interpreter::CodeObject, pos: usize) -> bool {
-    let owner = pyre_interpreter::pyopcode::owning_instruction(&code.instructions, pos);
-    matches!(
-        pyre_interpreter::decode_instruction_at(code, owner).map(|pair| pair.0),
-        Some(
-            pyre_interpreter::Instruction::YieldValue { .. }
-                | pyre_interpreter::Instruction::InstrumentedYieldValue
-        )
-    )
-}
-
-fn foriter_whose_store_is(code: &pyre_interpreter::CodeObject, store: usize) -> Option<usize> {
-    let mut pc = 0;
-    while pc < store {
-        if matches!(
-            pyre_interpreter::decode_instruction_at(code, pc).map(|pair| pair.0),
-            Some(pyre_interpreter::Instruction::ForIter { .. })
-        ) && crate::pyjitpl::semantic_fallthrough_pc(code, pc) == store
-        {
-            return Some(pc);
-        }
-        pc += 1;
-    }
-    None
-}
-
 /// Whether an in-flight FOR_ITER continuation belongs to `frame` at this
 /// exact body coordinate.  PyPy's in-flight iterator state lives on the
 /// corresponding MIFrame; matching only the Python pc collapses equally
@@ -11146,11 +10895,6 @@ pub unsafe fn fbw_store_journal_root_walker_area(
                 visitor(unsafe { &mut *(slot as *mut pyre_object::PyObjectRef).cast() });
             }
         }
-        for slot in latched.shadow_stack.iter_mut() {
-            if *slot != 0 {
-                visitor(unsafe { &mut *(slot as *mut i64).cast() });
-            }
-        }
     }
     let multi_frame_blackhole = unsafe { &mut *(*area.multi_frame_blackhole).as_ptr() };
     if let Some(latched) = multi_frame_blackhole.as_mut() {
@@ -11173,11 +10917,6 @@ pub unsafe fn fbw_store_journal_root_walker_area(
         if let Some(mirror) = latched.mirror_stack.as_mut() {
             for slot in mirror.slots.iter_mut() {
                 visitor(unsafe { &mut *(slot as *mut pyre_object::PyObjectRef).cast() });
-            }
-        }
-        for slot in latched.shadow_stack.iter_mut() {
-            if *slot != 0 {
-                visitor(unsafe { &mut *(slot as *mut i64).cast() });
             }
         }
     }

@@ -513,7 +513,6 @@ pub fn clear_gc_alloc_young_nonmoving_hook() {
 /// Frames themselves do not move, which is why a live `&mut PyFrame`
 /// across this allocation stays valid.
 ///
-
 /// With no young hook installed this answers exactly as the stable twin.
 ///
 /// Declared llop is `malloc` (`lloperation.py malloc`, flavor `'gc'`).

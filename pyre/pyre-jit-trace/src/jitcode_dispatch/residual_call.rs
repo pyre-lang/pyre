@@ -697,16 +697,6 @@ pub(crate) struct LatchedSingleFrameBlackhole {
     /// coordinate the jitcode cannot dispatch is only attributable once the
     /// adopter can name its producer.
     pub(crate) origin: &'static str,
-    /// First absolute `ROOT_STACK` index of `shadow_stack`. Walker host
-    /// `RootScope` Drop truncates to this save_point; restore re-pushes
-    /// the suffix so jitcode `shadow_stack_get` indexes match.
-    pub(crate) shadow_stack_base: usize,
-    /// Live `ROOT_STACK` suffix `[shadow_stack_base, len)` at latch, each
-    /// slot one GCREF word. The walker may `pop_roots` host brackets below
-    /// the jitcode's still-open pins (`gctransform/shadowstack.py`); the
-    /// blackhole restores this suffix before the first instruction
-    /// (`resume.py` boxes until `blackhole_from_resumedata`).
-    pub(crate) shadow_stack: Vec<i64>,
 }
 
 pub(crate) struct LatchedMultiFrameBlackhole {
@@ -719,49 +709,6 @@ pub(crate) struct LatchedMultiFrameBlackhole {
     pub(crate) root_brackets: majit_metainterp::blackhole::OpenRootBrackets,
     /// Which latch published this image — see the single-frame counterpart.
     pub(crate) origin: &'static str,
-    /// First absolute `ROOT_STACK` index of `shadow_stack`. See the
-    /// single-frame counterpart.
-    pub(crate) shadow_stack_base: usize,
-    /// Live `ROOT_STACK` suffix `[shadow_stack_base, len)` at latch. See
-    /// the single-frame counterpart.
-    pub(crate) shadow_stack: Vec<i64>,
-}
-
-fn copy_shadow_stack_slots_as_i64(base: usize) -> Vec<i64> {
-    let len = pyre_object::gc_roots::shadow_stack_len();
-    if base >= len {
-        return Vec::new();
-    }
-    let n = len - base;
-    const INLINE: usize = 16;
-    if n <= INLINE {
-        let mut refs = [std::ptr::null_mut(); INLINE];
-        pyre_object::gc_roots::shadow_stack_copy_range(base, &mut refs[..n]);
-        return refs[..n].iter().map(|&slot| slot as i64).collect();
-    }
-    let mut slots = Vec::with_capacity(n);
-    for i in 0..n {
-        slots.push(pyre_object::gc_roots::shadow_stack_get(base + i) as i64);
-    }
-    slots
-}
-
-fn capture_shadow_stack_for_latch<Sym: WalkSym>(
-    ctx: &WalkContext<'_, '_, Sym>,
-) -> (usize, Vec<i64>) {
-    let len = pyre_object::gc_roots::shadow_stack_len();
-    let session = ctx.session.borrow();
-    let base = session.host_root_save_point.min(len);
-    let walk_pin_base = session.walk_pin_base.min(len);
-    // Host brackets occupy `[base, walk_pin_base)`. Drop truncates them;
-    // Path B restore at the live length puts a captured suffix back at
-    // those indexes. When the walk itself pinned nothing, the blackhole
-    // only reads indexes below `base` (they survive Drop), so the image
-    // stays empty (`resume.py` `_copy_data_from_miframe`).
-    if walk_pin_base > base && len <= walk_pin_base {
-        return (base, Vec::new());
-    }
-    (base, copy_shadow_stack_slots_as_i64(base))
 }
 
 pub(crate) fn single_frame_blackhole_cell_ptr()
@@ -879,7 +826,7 @@ struct LatchedAbortImage {
     banks: Vec<majit_metainterp::BlackholeAbortBanks>,
     last_exc_value: i64,
     raising_exception: bool,
-    shadow_stack: Vec<i64>,
+    root_brackets: majit_metainterp::blackhole::OpenRootBrackets,
 }
 
 fn take_latched_abort_framestack() -> Option<LatchedAbortImage> {
@@ -889,7 +836,7 @@ fn take_latched_abort_framestack() -> Option<LatchedAbortImage> {
             banks: latched.banks,
             last_exc_value: latched.last_exc_value,
             raising_exception: latched.raising_exception,
-            shadow_stack: latched.shadow_stack,
+            root_brackets: latched.root_brackets,
         });
     }
     let latched = take_single_frame_blackhole()?;
@@ -898,7 +845,7 @@ fn take_latched_abort_framestack() -> Option<LatchedAbortImage> {
         banks: vec![latched.banks],
         last_exc_value: latched.last_exc_value,
         raising_exception: latched.raising_exception,
-        shadow_stack: latched.shadow_stack,
+        root_brackets: latched.root_brackets,
     })
 }
 
@@ -922,7 +869,7 @@ pub(crate) fn publish_latched_abort_framestack(ctx: &mut majit_metainterp::Trace
         banks: image.banks,
         last_exc_value: image.last_exc_value,
         raising_exception: image.raising_exception,
-        shadow_stack: image.shadow_stack,
+        root_brackets: image.root_brackets,
     });
     for frame in image.framestack.frames.iter_mut() {
         // Stamp `box_bits` onto Const boxes so `_copy_data_from_miframe` /
@@ -1073,8 +1020,6 @@ pub(crate) fn stage_test_helper_abort_image() {
             mirror_stack: None,
             root_brackets: Default::default(),
             origin: "test-splice-fail",
-            shadow_stack_base: 0,
-            shadow_stack: Vec::new(),
         });
     });
 }
@@ -1095,8 +1040,6 @@ pub(crate) fn stage_test_multi_frame_stack(framestack: majit_metainterp::MIFrame
             mirror_stack: None,
             root_brackets: Default::default(),
             origin: "test-splice-dedup",
-            shadow_stack_base: 0,
-            shadow_stack: Vec::new(),
         });
     });
 }
@@ -1151,8 +1094,6 @@ pub(crate) fn stage_test_helper_abort_image_at(
             mirror_stack: None,
             root_brackets: Default::default(),
             origin,
-            shadow_stack_base: 0,
-            shadow_stack: Vec::new(),
         });
     });
 }
@@ -1888,7 +1829,6 @@ fn latch_test_helper_without_snapshot<Sym: WalkSym>(
     };
     let mut framestack = majit_metainterp::MIFrameStack::empty();
     framestack.push(miframe);
-    let (shadow_stack_base, shadow_stack) = capture_shadow_stack_for_latch(ctx);
     FBW_MULTI_FRAME_BLACKHOLE.with(|slot| {
         *slot.borrow_mut() = Some(LatchedMultiFrameBlackhole {
             framestack,
@@ -1898,8 +1838,6 @@ fn latch_test_helper_without_snapshot<Sym: WalkSym>(
             mirror_stack: None,
             root_brackets: Default::default(),
             origin,
-            shadow_stack_base,
-            shadow_stack,
         });
     });
     true
@@ -2193,7 +2131,6 @@ pub(crate) fn latch_abort_blackhole<Sym: WalkSym>(
                 miframe.jitcode.try_index(),
             );
         }
-        let (shadow_stack_base, shadow_stack) = capture_shadow_stack_for_latch(ctx);
         FBW_SINGLE_FRAME_BLACKHOLE.with(|slot| {
             *slot.borrow_mut() = Some(LatchedSingleFrameBlackhole {
                 miframe,
@@ -2208,8 +2145,6 @@ pub(crate) fn latch_abort_blackhole<Sym: WalkSym>(
                 mirror_stack,
                 root_brackets: ctx.session.borrow().open_root_brackets(),
                 origin,
-                shadow_stack_base,
-                shadow_stack,
             });
         });
         true
@@ -2272,7 +2207,6 @@ pub(crate) fn latch_abort_blackhole<Sym: WalkSym>(
                 resume_pc,
             );
         }
-        let (shadow_stack_base, shadow_stack) = capture_shadow_stack_for_latch(ctx);
         FBW_MULTI_FRAME_BLACKHOLE.with(|slot| {
             *slot.borrow_mut() = Some(LatchedMultiFrameBlackhole {
                 framestack,
@@ -2284,8 +2218,6 @@ pub(crate) fn latch_abort_blackhole<Sym: WalkSym>(
                 mirror_stack,
                 root_brackets: ctx.session.borrow().open_root_brackets(),
                 origin,
-                shadow_stack_base,
-                shadow_stack,
             });
         });
         true
@@ -3358,7 +3290,6 @@ pub(crate) fn latch_finished_callee_escape<Sym: WalkSym>(
         return false;
     }
     let last_exc_value = latched_last_exc_value(ctx);
-    let (shadow_stack_base, shadow_stack) = capture_shadow_stack_for_latch(ctx);
     FBW_MULTI_FRAME_BLACKHOLE.with(|slot| {
         *slot.borrow_mut() = Some(LatchedMultiFrameBlackhole {
             framestack,
@@ -3368,8 +3299,6 @@ pub(crate) fn latch_finished_callee_escape<Sym: WalkSym>(
             mirror_stack: Some(mirror_stack),
             root_brackets: ctx.session.borrow().open_root_brackets(),
             origin,
-            shadow_stack_base,
-            shadow_stack,
         });
     });
     true
@@ -3735,7 +3664,6 @@ fn prepare_operator_tail_latch<Sym: WalkSym>(
         return None;
     }
     let last_exc_value = latched_last_exc_value(ctx);
-    let (shadow_stack_base, shadow_stack) = capture_shadow_stack_for_latch(ctx);
     let image = LatchedMultiFrameBlackhole {
         framestack,
         banks,
@@ -3746,8 +3674,6 @@ fn prepare_operator_tail_latch<Sym: WalkSym>(
         mirror_stack: Some(mirror_stack),
         root_brackets: ctx.session.borrow().open_root_brackets(),
         origin,
-        shadow_stack_base,
-        shadow_stack,
     };
     drop(result_pins);
     Some(image)
@@ -3918,7 +3844,6 @@ fn latch_assembler_continuation_escape<Sym: WalkSym>(
         );
     }
     census_record(census);
-    let (shadow_stack_base, shadow_stack) = capture_shadow_stack_for_latch(ctx);
     FBW_MULTI_FRAME_BLACKHOLE.with(|slot| {
         *slot.borrow_mut() = Some(LatchedMultiFrameBlackhole {
             framestack,
@@ -3928,8 +3853,6 @@ fn latch_assembler_continuation_escape<Sym: WalkSym>(
             mirror_stack: Some(mirror_stack),
             root_brackets: ctx.session.borrow().open_root_brackets(),
             origin,
-            shadow_stack_base,
-            shadow_stack,
         });
     });
     true
@@ -8073,7 +7996,6 @@ pub(crate) fn try_execute_residual_call_via_executor_inner<Sym: WalkSym>(
                                 handoff.miframe.jitcode.try_index(),
                             );
                         }
-                        let (shadow_stack_base, shadow_stack) = capture_shadow_stack_for_latch(ctx);
                         FBW_SINGLE_FRAME_BLACKHOLE.with(|slot| {
                             *slot.borrow_mut() = Some(LatchedSingleFrameBlackhole {
                                 miframe: handoff.miframe,
@@ -8083,8 +8005,6 @@ pub(crate) fn try_execute_residual_call_via_executor_inner<Sym: WalkSym>(
                                 mirror_stack,
                                 root_brackets: ctx.session.borrow().open_root_brackets(),
                                 origin: "escape-flush",
-                                shadow_stack_base,
-                                shadow_stack,
                             });
                         });
                     }
@@ -8138,7 +8058,6 @@ pub(crate) fn try_execute_residual_call_via_executor_inner<Sym: WalkSym>(
                     // exhausted iterator on TOS, and the inner loop ends one
                     // iteration in — leaving every later `i` one pass ahead of
                     // the values the body reads.
-                    let (shadow_stack_base, shadow_stack) = capture_shadow_stack_for_latch(ctx);
                     FBW_MULTI_FRAME_BLACKHOLE.with(|slot| {
                         *slot.borrow_mut() = Some(LatchedMultiFrameBlackhole {
                             framestack,
@@ -8148,8 +8067,6 @@ pub(crate) fn try_execute_residual_call_via_executor_inner<Sym: WalkSym>(
                             mirror_stack: capture_root_vable_stack_image(ctx, "escape-flush"),
                             root_brackets: ctx.session.borrow().open_root_brackets(),
                             origin: "escape-flush",
-                            shadow_stack_base,
-                            shadow_stack,
                         });
                     });
                 }
@@ -15707,8 +15624,6 @@ mod tests {
             mirror_stack: None,
             root_brackets: Default::default(),
             origin: "test-publish-raw-banks",
-            shadow_stack_base: 0,
-            shadow_stack: Vec::new(),
         });
 
         let mut ctx = TraceCtx::for_test(0);

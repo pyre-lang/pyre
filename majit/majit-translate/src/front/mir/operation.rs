@@ -6304,6 +6304,24 @@ impl<'a> Lowering<'a> {
                     {
                         return Ok((Some(op), res));
                     }
+                    // Dest-GCREF (`llmemory.GCREF`): a pointer source is
+                    // `rffi.cast` / [`Self::recast_raw_ptr_to_gcref`]. Twin of
+                    // dest-Str so a raw byte pointer (`rffi.CCHARP`) is not
+                    // stolen into 1-arg `cast_int_to_ptr`. A genuine integer
+                    // (`i64 as GCREF`) has `src_is_pointer` false and the
+                    // marker returns None; `cast_int_to_ptr` runs below.
+                    if tyref_is_gcref_spelling(dest_ty, self.llbc)
+                        && let Some((op, res)) = self.ptr_cast_marker(
+                            src_kind.as_ref(),
+                            src_root.as_deref(),
+                            dest_ty,
+                            &arg,
+                            src_is_pointer,
+                            operand_tyref(&operand),
+                        )
+                    {
+                        return Ok((Some(op), res));
+                    }
                     // `get().0 as *mut T` of an erased `OwnerRootGuard` is the
                     // loaded GCREF word (`owner_root_guard.rs`). Recast onto
                     // the registered dest (`rgc.cast_gcref_to_instance` /
@@ -6901,6 +6919,12 @@ impl<'a> Lowering<'a> {
                     // block inputarg has no defining op, so the offset
                     // arm of `items_block_items_base` would drop out of
                     // the return merge.
+                    // `gc as *mut u8 as *mut usize` stays the address word:
+                    // the dest is `rffi.CArrayPtr`, and `raw_store` /
+                    // `raw_load` take an address, not the GC pointer.
+                    let raw_scalar_of_byte_ptr = operand_tyref(&operand)
+                        .is_some_and(|ty| tyref_is_raw_u8_ptr(ty, self.llbc))
+                        && raw_scalar_address_value_type(dest_ty, self.llbc).is_some();
                     if matches!(dst_kind, ValueType::Ref(_) | ValueType::Str)
                         && !raw_scalar_of_byte_ptr
                         && flavor_raw_pointer_class_root(
@@ -10650,6 +10674,8 @@ impl<'a> Lowering<'a> {
             .get(dest_local)
             .and_then(|slot| slot.as_ref().and_then(|value| value.one().ok()));
         if let Some(var) = dest_var {
+            // An items-base accessor keeps `llmemory.cast_ptr_to_adr`
+            // (Address). Stamping CCHARP would recast the collapsed header.
             if graph_is_items_block_base_accessor(&self.graph.name)
                 || var.concretetype().as_ref().is_some_and(lltype_is_ccharp)
             {
@@ -11067,37 +11093,25 @@ impl<'a> Lowering<'a> {
         if !matches!(dest_kind, ValueType::Ref(_)) {
             return None;
         }
-        let (segments, result_ty) =
-            if src_root.is_some() && tyref_is_raw_byte_ptr(dest_ty, self.llbc) {
-                (
-                    vec![crate::runtime_names::shims::CAST_ADDRESS.to_string()],
-                    ValueType::Ref(None),
-                )
-            } else {
-                let kind = self.instance_narrow_for_type(dest_ty, arg, src_root)?;
-                let res_ty = match &kind {
-                    OpKind::Call { result_ty, .. } => result_ty.clone(),
-                    _ => tyref_to_value_type_with(
-                        dest_ty,
-                        self.llbc,
-                        self.tombstoned_leaves,
-                        self.gc_struct_ids,
-                        &self.raw_alloc_flavor_structs,
-                        self.struct_fields,
-                    ),
-                };
-                let res = self.alloc_legacy_result(&res_ty);
-                return Some((kind, res));
-            };
-        let res = self.alloc_legacy_result(&result_ty);
-        Some((
-            OpKind::Call {
-                target: CallTarget::function_path(segments),
-                args: crate::model::call_args(vec![arg.clone()]),
-                result_ty,
-            },
-            res,
-        ))
+        // Classed-GC → raw byte pointer is not this arm: dest_kind of a
+        // byte pointer is Int (`history.py` `getkind` of a raw `Ptr`).
+        // `*mut u8` uses [`Self::emit_gc_ref_as_ccharp`] (`rffi.cast` onto
+        // `CCHARP`); remaining classed-GC → byte ptr is UnaryOp
+        // `cast_ptr_to_int` (`llmemory.cast_ptr_to_adr` / Address).
+        let kind = self.instance_narrow_for_type(dest_ty, arg, src_root)?;
+        let res_ty = match &kind {
+            OpKind::Call { result_ty, .. } => result_ty.clone(),
+            _ => tyref_to_value_type_with(
+                dest_ty,
+                self.llbc,
+                self.tombstoned_leaves,
+                self.gc_struct_ids,
+                &self.raw_alloc_flavor_structs,
+                self.struct_fields,
+            ),
+        };
+        let res = self.alloc_legacy_result(&res_ty);
+        Some((kind, res))
     }
 
     /// `*mut A as *mut B` when both owners are declared Raw. Both words are
@@ -14327,23 +14341,18 @@ impl<'a> Lowering<'a> {
                 let overlaid = crate::virtualizable_decl::overlay_virtualizable_llfield_value_type(
                     &owner_root,
                     &field_name,
-                    raw_field_address_value_type(
-                        &field_dest_ty,
-                        &field_dest_ty,
-                        owner_declared_gc,
-                        self.llbc,
-                    )
-                    .or_else(|| {
-                        tyref_positional_aggregate_root(dest_ty, self.llbc)
-                            .map(|root| ValueType::Ref(Some(root)))
-                    })
-                    .unwrap_or_else(|| {
-                        // Annotator SomePtr on overlay
-                        // FieldWrites. `history.py` getkind
-                        // `'int'` is FUNC.RESULT / stamp,
-                        // not this lltype.
-                        self.value_type_of(&field_dest_ty)
-                    }),
+                    raw_field_address_value_type(&field_dest_ty, &field_dest_ty, self.llbc)
+                        .or_else(|| {
+                            tyref_positional_aggregate_root(dest_ty, self.llbc)
+                                .map(|root| ValueType::Ref(Some(root)))
+                        })
+                        .unwrap_or_else(|| {
+                            // Annotator SomePtr on overlay
+                            // FieldWrites. `history.py` getkind
+                            // `'int'` is FUNC.RESULT / stamp,
+                            // not this lltype.
+                            self.value_type_of(&field_dest_ty)
+                        }),
                 );
                 let ty = if store_rstr_attr {
                     ValueType::Str
@@ -14863,6 +14872,13 @@ impl<'a> Lowering<'a> {
             return BorrowAddress::None;
         }
         if self.tyref_is_fieldless_enum(&place.ty) {
+            return BorrowAddress::None;
+        }
+        // Field-only `InteriorPtrRepr` (`rptr.py` `numitemoffsets == 0`,
+        // `lowleveltype = parentptrtype`). A GC `Vec` / `Option<Vec>`
+        // field is the in-object header; `&field` is the parent, not
+        // `rewrite_op_getsubstruct` (raw only).
+        if self.place_is_gc_inline_vec_or_option_vec_field(place) {
             return BorrowAddress::None;
         }
         let raw_enum_field = ty_is_raw_address(
@@ -16070,27 +16086,6 @@ impl<'a> Lowering<'a> {
                     // storage-raw struct overlay stay identity.
                     // Promoting the Address to Instance is the
                     // `Ptr ∪ Instance` union `project_struct_rows` refuses.
-                    // Inverse of `option_rust_vec_store_operand`. `rlist.py`
-                    // `AbstractBaseListRepr.convert_const` of None is
-                    // `null_const` (`lltypesystem/rlist.py`
-                    // `BaseListRepr.null_const` / `nullptr(self.LIST)`).
-                    // `annotator/model.py` `SomeList` is that nullable list
-                    // pointer. A one-word-item `Option<Vec<T>>` overlay is
-                    // the header address as Signed; `Some.__pos_0` recasts
-                    // it to the `SomeRustVec` header so `VecOp::Items` can
-                    // read `items`.
-                    if field_name == "__pos_0"
-                        && let Some(proj) =
-                            tyref_option_of_rust_vec_projection(&inner.ty, self.llbc)
-                    {
-                        let base = self.resolve_place(mir_bb, *inner)?;
-                        let ptr_ty = rust_vec_header_lltype(proj.kind, Some(&proj.annotation_item));
-                        let bb_id = self.emit_bb(mir_bb);
-                        let ptr =
-                            emit_dest_typed_cast_int_to_ptr(&mut self.graph, bb_id, base, ptr_ty);
-                        let root = format!("Vec<{}>", proj.annotation_item);
-                        return Ok(self.cast_ref_word(mir_bb, ptr, &root));
-                    }
                     if field_name == majit_charon_reader::ullbc::positional_field_name(0)
                         && self.tyref_is_niche_option_ptr(&inner.ty)
                     {
@@ -18342,13 +18337,6 @@ impl<'a> Lowering<'a> {
                 })
                 .and_then(|id| self.llbc.type_by_id(id))
                 .is_some_and(type_decl_is_closure_env);
-        let owner_declared_gc = container_declared_gc(
-            dest_ty,
-            self.llbc,
-            self.gc_struct_ids,
-            self.immutable_fields,
-            &self.raw_alloc_flavor_structs,
-        );
         let fields: Vec<AggregateField> = (0..n_operands)
             .map(|i| {
                 let (name, field_ty) = field_rows
@@ -18417,7 +18405,6 @@ impl<'a> Lowering<'a> {
                                 declared,
                                 false,
                                 true,
-                                owner_declared_gc,
                                 self.llbc,
                                 self.tombstoned_leaves,
                                 self.gc_struct_ids,

@@ -2981,8 +2981,8 @@ impl<'a> Lowering<'a> {
     /// `ll_dict_lookup` / `ll_keyhash` take the key itself
     /// (`residual_shared_integer_key_is_word`).
     /// A callee with an `oopspec:jit.*` hint is skipped: jtransform
-    /// rewrites that call to a box query. A byte pointer (`*mut u8`,
-    /// `rffi.CCHARP`) is `int`.
+    /// rewrites that call to a box query. A byte pointer is the
+    /// int-kinded address (`rffi.CCHARP` / `history.py` `getkind`).
     pub(in crate::front::mir) fn raw_scalar_borrow_spills(
         &self,
         func: &CallFunc,

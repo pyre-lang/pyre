@@ -1298,7 +1298,6 @@ fn enum_variant_instance_layout_stamps_by_value_struct_dotted_leaves() {
         &mut graph,
         &std::collections::HashMap::new(),
         true,
-        &std::collections::HashSet::new(),
         &expand,
         &std::collections::HashMap::new(),
     )

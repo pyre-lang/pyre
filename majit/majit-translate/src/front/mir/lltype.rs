@@ -1688,9 +1688,6 @@ pub(in crate::front::mir) fn pointer_elem_pointee_is_gc(
 
 /// `getkind` of a raw `Ptr` whose pointee is a primitive.
 ///
-/// A raw pointer is the address word (`history.py` `getkind` of a raw
-/// `Ptr` is `'int'`), including `*mut u8` (`rffi.CCHARP`).
-///
 /// References return `None`. Inside a looked-inside graph `Rvalue::Ref`
 /// of a primitive aliases the scalar word; [`tyref_scalar_pointee_value_type`]
 /// names the pointee for a parameter or a `Rvalue::Ref`, not for a call
@@ -6074,11 +6071,14 @@ pub(in crate::front::mir) fn tyref_to_value_type_with(
     if raw_c_void_ptr_bank(ty, llbc).is_some() {
         return ValueType::Int;
     }
+    // `rffi.py` `CCHARP` / a raw `Ptr` to `i8`. `history.py` `getkind` of
+    // a raw `Ptr` is `'int'`. A byte pointer is that address, not a GC
+    // reference. `llmemory.GCREF` already returned above.
+    if tyref_is_raw_byte_ptr(ty, llbc) {
+        return ValueType::Int;
+    }
     // Flavor-raw class root (`rclass.py getgcflavor`) before the
     // storage-raw word, the same order [`ty_is_raw_address`] uses.
-    // `raw_scalar_address_value_type` stays out of this function: an
-    // items-base / sizehint `*mut u8` / `*mut i64` is the GcArray
-    // header (`typed_array_base_call_stays_ref`).
     if let Some(root) =
         flavor_raw_pointer_class_root(ty, llbc, tombstoned, raw_alloc_flavor_structs)
     {
@@ -6157,7 +6157,7 @@ pub(in crate::front::mir) fn tyref_to_value_type_with(
     // A `RawPtr` / `Ref` of a named ADT is `SomePtr` of that classdef
     // (`rclass.py` `getinstancerepr`). `ty_is_raw_address` already
     // returned Int for a declared-Raw / primitive address. A
-    // class-root-less GC word (`GCREFOpaque`, `*mut u8`) stays `Ref(None)`.
+    // class-root-less GC word (`GCREFOpaque`) stays `Ref(None)`.
     if let Some(root) = registered_gc_ptr_class_root_with(
         ty,
         llbc,
@@ -8231,9 +8231,10 @@ pub(in crate::front::mir) fn dont_look_inside_return_token(
     // Remaining-pointer `Option<&mut *mut T>` falls through to `"ref"`:
     // leftover intern is `InteriorPtrRepr` / parentptrtype
     // (`rptr.py` `InteriorPtrRepr.__init__`), not `llmemory.GCREF`.
-    // `history.py` `getkind` of a raw `Ptr` is `int`, including `*mut u8`
-    // (`rffi.CCHARP`) and `*mut f64`.
-    // `return_type_string_to_value_type` reads the `i64` token as that int.
+    // `history.py` `getkind` of a raw `Ptr` is `int`, including `*mut f64`
+    // and a byte pointer (`rffi.CCHARP`). `return_type_string_to_value_type`
+    // reads the `i64` token as that int. `llmemory.GCREF` already returned
+    // above.
     if raw_scalar_address_value_type(kind_src, llbc).is_some() {
         return Some("i64".to_string());
     }
@@ -10537,12 +10538,20 @@ enum ByValueStructShape<'l> {
 /// word and not a type the rtyper already represents as one value.
 ///
 /// `heaptracker.all_fielddescrs` recurses on `isinstance(FIELD,
-/// lltype.Struct)` and emits one descr per leaf; a `Ptr`, `Box`,
-/// `Vec`, or interior-mutability constructor (`Cell`, `UnsafeCell`,
-/// `Atomic*`) stays a single stored word. `Transformer.zero_contents` is the
-/// same split: a Struct field is walked, a Ptr is one `setfield` of the
-/// STRUCT's own name (`get_field_descr`). A transparent GC handle's
-/// field-row spelling is that pointer
+/// lltype.Struct)` and emits one descr per leaf; a whole-substructure
+/// getfield/setfield never exists. A `Ptr`, `Box`, `Vec`, or
+/// interior-mutability constructor (`Cell`, `UnsafeCell`, `Atomic*`)
+/// stays a single stored word. `Transformer.zero_contents` is the same split:
+/// a Struct field is walked, a Ptr is one `setfield` of the STRUCT's
+/// own name (`get_field_descr`).
+///
+/// The "materialize, do not inline" rule (`backendopt/malloc.py`) applies
+/// only where a by-value struct is a separate value — an enum variant
+/// payload passed by reference to a call ([`expand_inline_field`]'s
+/// variant-payload branch). A declared `lltype.GcStruct` still inlines
+/// as the first field of another GcStruct (`rclass` `super`).
+///
+/// A transparent GC handle's field-row spelling is that pointer
 /// ([`transparent_handle_field_spelling`]). A one-word std handle that
 /// is not `repr(transparent)` (unique sized pointer plus ZST markers:
 /// `Rc`, `Arc`) is `lltype.Ptr` too
@@ -11104,6 +11113,52 @@ pub(in crate::front::mir) fn type_decl_field_at_offset_zero(
         None => field_idx == 0,
     }
 }
+fn usize_tyref() -> TyRef {
+    serde_json::from_value(serde_json::json!({
+        "Scalar": {"Integer": {"Unsigned": "Usize"}}
+    }))
+    .expect("the canonical usize TyRef is valid")
+}
+
+fn inline_leaf_size_align(
+    ty: &TyRef,
+    llbc: &Llbc,
+    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
+    raw_alloc_flavor_structs: &std::collections::HashSet<String>,
+) -> Option<(u64, u64)> {
+    let word = u64::try_from(crate::layout::target_word_size()).ok()?;
+    // Scalar size/align from `primitive_size_align`; a sized Ref/RawPtr is
+    // one address word. `get_type_flag` still classifies remaining leaves.
+    if let Some(node) = tyref_node(ty, llbc) {
+        let body = tyexpr_body(llbc, node).unwrap_or(node);
+        if let Some(lit) = body.get("Scalar") {
+            let size = primitive_size_align(false, lit)?;
+            let align = primitive_size_align(true, lit)?;
+            return Some((size, align));
+        }
+        if body.get("Ref").is_some() || body.get("RawPtr").is_some() {
+            if let Some(size) = size_align_of_tyexpr(llbc, false, node) {
+                let align = size_align_of_tyexpr(llbc, true, node).unwrap_or(word);
+                return Some((size, align));
+            }
+        }
+    }
+    let spelling =
+        tyref_to_field_layout_string(ty, llbc, gc_struct_ids, raw_alloc_flavor_structs, None);
+    let (_, ir_type, size) =
+        crate::codewriter::call::get_type_flag(&spelling, raw_alloc_flavor_structs);
+    if ir_type == majit_ir::value::Type::Void || size == 0 {
+        return None;
+    }
+    let size = u64::try_from(size).ok()?;
+    Some((size, size.min(word)))
+}
+
+fn type_decl_size_align(td: &TypeDecl, llbc: &Llbc) -> Option<(u64, u64)> {
+    let layout = harvest_layout_for_target(td, llbc, &std::env::var("TARGET").unwrap_or_default())?;
+    Some((layout.size?, layout.align?))
+}
+
 /// Leaves of by-value struct `td`, relative to `td`.
 ///
 /// `instantiated` is the use-site type of `td` (generic arguments
@@ -11130,9 +11185,8 @@ pub(in crate::front::mir) fn type_decl_field_at_offset_zero(
 /// chain and the inner descr stays (`heaptracker.all_fielddescrs` /
 /// `Transformer.zero_contents` use the inner struct's descr on the outer
 /// object); a later nested field (whatever its ABI offset) or a field 0
-/// that moved off offset 0 spells the remaining path on `td`. An unknown
-/// Charon offset of declaration-order field 0 is treated as offset 0
-/// (`type_decl_field_at_offset_zero` / `lltype.py` `Struct._first_struct`).
+/// that moved off offset 0 spells the remaining path on `td`. A field
+/// whose Charon offset, size or alignment is unknown yields no leaves.
 /// Pair-field (`pair_len_field_name`) leaves of a nested struct go
 /// through the same composition.
 pub(in crate::front::mir) fn collect_by_value_struct_leaves(
@@ -11319,17 +11373,27 @@ pub(in crate::front::mir) fn collect_by_value_struct_leaves(
                 }
                 continue;
             }
-            // `lltype.py` `Struct._first_struct`: declared index 0 and ABI
-            // offset 0 (or unknown offset on field 0). A later field at
-            // offset 0 is composition.
-            let is_first_struct = type_decl_field_at_offset_zero(td, llbc, i);
-            let container_field = FieldDescriptor::new(name, Some(owner_root.clone()))
-                .with_owner_id(Some(owner_id))
-                .with_base_is_deref(false);
-            for leaf in nested_leaves {
-                leaves.push(nest_inline_leaf(&container_field, is_first_struct, &leaf));
-            }
-            continue;
+            let (size, align) =
+                inline_leaf_size_align(&field_ty, llbc, gc_struct_ids, raw_alloc_flavor_structs)?;
+            leaves.push(InlineLeaf {
+                field: FieldDescriptor::new(name, Some(owner_root.clone()))
+                    .with_owner_id(Some(owner_id))
+                    .with_base_is_deref(false)
+                    .with_inline_vec(field_ty_is_inline_vec(&field_ty, llbc)),
+                super_path: String::new(),
+                ty: tyref_to_attr_value_type_for_struct_field(
+                    &field_ty,
+                    td,
+                    llbc,
+                    gc_struct_ids,
+                    raw_alloc_flavor_structs,
+                    struct_fields,
+                ),
+                source_ty: field_ty,
+                offset: field_offset,
+                size,
+                align,
+            });
         }
         Some(leaves)
     }
@@ -11626,6 +11690,39 @@ pub(in crate::front::mir) fn inline_struct_field_leaves_for_ty(
             let offset_zero = match offset {
                 Some(off) => Some(is_first_struct_field(field_idx, Some(off))),
                 None => (field_idx == 0).then_some(true),
+            };
+            let owner_id = struct_id_for_type_decl(td);
+            let owner_is_gc = struct_id_is_declared_gc(gc_struct_ids, owner_id, owner);
+            let leaves = collect_by_value_struct_leaves(
+                nested,
+                field_ty,
+                llbc,
+                tombstoned,
+                gc_struct_ids,
+                raw_alloc_flavor_structs,
+                struct_fields,
+            );
+            // Missing nested size/align is fail-closed, except a generic
+            // instantiation already published by
+            // `register_foreign_generic_struct_instantiation_rows`: the
+            // suffix is a class-root paint (`type_decl_by_owner_root` /
+            // `strip_generic_args`), and Charon records layout on the
+            // unsuffixed template.
+            let registered_instantiation = majit_ir::descr::strip_generic_args(owner).as_ref()
+                != owner
+                && struct_fields.is_some_and(|reg| reg.fields.contains_key(owner));
+            let (size, align) = match type_decl_size_align(nested, llbc) {
+                Some(pair) => pair,
+                None if registered_instantiation => {
+                    let size = leaves
+                        .iter()
+                        .map(|leaf| leaf.offset + leaf.size)
+                        .max()
+                        .unwrap_or(0);
+                    let align = leaves.iter().map(|leaf| leaf.align).max().unwrap_or(1);
+                    (size, align)
+                }
+                None => return crate::model::InlineFieldShape::Unknown,
             };
             crate::model::InlineFieldShape::Inline(crate::model::InlineStructExpansion {
                 offset_zero,
@@ -16465,10 +16562,10 @@ pub(in crate::front::mir) fn tyref_is_niche_option(ty: &TyRef, llbc: &Llbc) -> b
     let payload_path = llbc
         .type_by_id(def_id)
         .map(|td| td.item_meta.name_path_str());
-    // `Option<Vec<T>>` of a multi-word item is the header address
-    // (`RustVecRepr`). Retaining Rust's enum tag would split that Int
-    // word from a tagged Option field. A `Vec` of one-word items is
-    // never null, so its `Option` keeps the tagged aggregate.
+    // A GC-inline `Option<Vec<T>>` is the three-word Vec header niched on
+    // `cap` (`vec_layout::option_none_cap_niche`) for every `T`, read as
+    // an interior header (`rptr.py` `InteriorPtrRepr`) by
+    // `finish_gc_header_views`, never a one-word nullable list pointer.
     match payload_path {
         Some("core::ptr::non_null::NonNull") => true,
         Some("alloc::vec::Vec") => false,
@@ -16632,7 +16729,7 @@ pub(crate) fn nullable_str_enum_from_variants(
             fieldless = Some(variant.name.as_str());
             continue;
         }
-        if variant.fields.len() == 1 && tyref_is_string_family(&variant.fields[0].ty, llbc) {
+        if variant.fields.len() == 1 && tyref_is_owned_wtf8buf(&variant.fields[0].ty, llbc) {
             if payload.is_some() {
                 return None;
             }
@@ -16646,6 +16743,17 @@ pub(crate) fn nullable_str_enum_from_variants(
         fieldless_variant: fieldless?.to_string(),
         payload_variant: payload?.to_string(),
     })
+}
+
+/// `Wtf8Buf` by value, the payload `wtf8buf_from_residual_str` rebuilds.
+fn tyref_is_owned_wtf8buf(ty: &TyRef, llbc: &Llbc) -> bool {
+    tyref_node(ty, llbc)
+        .and_then(|node| strip_ty_indirections(node, llbc))
+        .and_then(|node| adt_node_name_path(node, llbc))
+        .is_some_and(|path| {
+            is_declared_wtf8buf_owner(&path)
+                || is_declared_wtf8buf_owner(&strip_crate_prefix(&path))
+        })
 }
 
 pub(crate) fn tyref_nullable_str_enum(ty: &TyRef, llbc: &Llbc) -> Option<NullableStrEnum> {
@@ -17564,12 +17672,16 @@ pub(in crate::front::mir) fn tyref_f1_shared_slice_item_node<'l>(
     }
 }
 
+/// Harvested item size of a shared `&[T]`. A size that only
+/// [`json_ty_byte_size`] computes from the field declarations does not make
+/// the slice a leftover F1 pair: that value stays the one-word list
+/// (`rlist.py` `FixedSizeListRepr`).
 pub(in crate::front::mir) fn tyref_f1_shared_slice_item_bytes(
     ty: &TyRef,
     llbc: &Llbc,
 ) -> Option<i64> {
     let item = tyref_f1_shared_slice_item_node(ty, llbc)?;
-    json_ty_byte_size(&item, llbc)
+    json_ty_adt_byte_size(&item, llbc)
 }
 
 fn tyref_is_f1_fat_field_from_node(ty: &TyRef, llbc: &Llbc) -> bool {

@@ -16630,7 +16630,7 @@ mod tests {
         owners: &[&str],
     ) -> (
         crate::call::CallControl,
-        parking_lot::MutexGuard<'static, ()>,
+        crate::test_support::StructRegistryTestGuard,
     ) {
         use crate::call::{CallControl, StructLayout};
         use std::collections::HashMap;

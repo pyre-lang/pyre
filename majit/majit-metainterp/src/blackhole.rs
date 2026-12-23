@@ -13701,6 +13701,9 @@ pub fn build_inline_call_only_bh_builder(dynamic_insns: &[(&str, u8)]) -> Blackh
             "record_quasiimmut_field/rdd",
             majit_jitcode::insns::BC_RECORD_QUASIIMMUT_FIELD,
         ),
+        // Same op when `v_inst` is a raw address (`history.py getkind` of
+        // a Ptr with `_gckind == 'raw'` is int). Sibling of
+        // `jit_force_quasi_immutable/id`.
         (
             "record_quasiimmut_field/idd",
             majit_jitcode::insns::BC_RECORD_QUASIIMMUT_FIELD_I,
@@ -14368,7 +14371,6 @@ pub fn wire_bhimpl_handlers(builder: &mut BlackholeInterpBuilder) {
     builder.wire_handler("setarrayitem_gc_f/rifd", handler_setarrayitem_gc_f);
     builder.wire_handler("getarrayitem_raw_f/iid>f", handler_getarrayitem_raw_f);
     builder.wire_handler("setarrayitem_raw_f/iifd", handler_setarrayitem_raw_f);
-    builder.wire_handler("getfield_raw_r/id>r", handler_getfield_raw_r);
     builder.wire_handler("getinteriorfield_gc_f/rid>f", handler_getinteriorfield_gc_f);
     builder.wire_handler("getinteriorfield_gc_r/rid>r", handler_getinteriorfield_gc_r);
     builder.wire_handler("setinteriorfield_gc_f/rifd", handler_setinteriorfield_gc_f);

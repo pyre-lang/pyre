@@ -994,6 +994,16 @@ fn real_main() {
                     "error",
                     "exc_cell_w_value",
                 ]),
+                // `pyframe.py execute_frame` calls `ec.call_trace` after
+                // `enter`. The inline walker walks this body
+                // (`walker_walk_call_trace` /
+                // `pyjitpl.py _opimpl_inline_call1`), so seed it like
+                // the other walker-descended helpers.
+                majit_translate::CallPath::from_segments([
+                    "executioncontext",
+                    "ExecutionContext",
+                    "call_trace",
+                ]),
                 // LOAD_FAST_CHECK / DELETE_FAST unbound arm
                 // (`codewriter.rs emit_load_fast_failed_inline_call`).
                 // `pyopcode.py _load_fast_failed` is `@dont_inline` and the

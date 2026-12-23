@@ -6937,7 +6937,7 @@ impl<'a> Lowering<'a> {
                 let coerced = self.ensure_window_ccharp(mir_bb, args[i].clone());
                 stamp_as_ccharp(&coerced);
                 args[i] = coerced;
-            } else if convert_window || !accessor {
+            } else {
                 args[i] = self.emit_gc_ref_as_ccharp(mir_bb, args[i].clone());
             }
         }
@@ -12021,10 +12021,11 @@ impl<'a> Lowering<'a> {
     /// payload is borrowed or read through that borrow.  In the lifted value
     /// model a `&T` / `&mut T` and a pointer-shaped `T` are the same one GC
     /// pointer word (`slice_first`'s payload note: the front has no
-    /// pointer-to-slot op, so a `.first()` payload is already the element VALUE,
-    /// and `Option<&T>` / `Option<T>` share the niche discriminant + one-word
-    /// representation), so all four are identities on the receiver.  All four
-    /// are gated to a
+    /// pointer-to-slot op, so a `.first()` payload is already the element
+    /// VALUE, and `Option<&T>` / `Option<T>` share the niche discriminant +
+    /// one-word representation), so all four are identities on the receiver.
+    /// `as_mut` sits beside `as_ref` for the same reason: `&mut T` and `T`
+    /// are one word and the Option tag is unchanged.  All four are gated to a
     /// pointer-niche receiver and destination: an arbitrary `Option<T>` can be
     /// wider than `Option<&T>` and must keep its real projection.  A nominal
     /// `Copy`/`Clone` struct is what separates the two for `copied` / `cloned`
@@ -12032,9 +12033,9 @@ impl<'a> Lowering<'a> {
     /// discriminant plus the fields, so aliasing the destination to the
     /// receiver would have later projections read the payload at the wrong
     /// representation.  Without the intercept the call keeps a
-    /// `CallTarget::Method` (`as_ref`/`as_mut`/`copied`/`cloned`) getattr the rtyper
-    /// cannot route on the classdef-less `Option` receiver (the `getattr
-    /// (opt, "copied")` census wall — e.g. `_codecs::lookup_codec`'s
+    /// `CallTarget::Method` (`as_ref`/`as_mut`/`copied`/`cloned`) getattr the
+    /// rtyper cannot route on the classdef-less `Option` receiver (the
+    /// `getattr (opt, "copied")` census wall — e.g. `_codecs::lookup_codec`'s
     /// `args.first().copied()`).  Bind the destination to the receiver
     /// instead, the same alias shape as `NonNull::as_ptr`.
     ///
@@ -12044,10 +12045,9 @@ impl<'a> Lowering<'a> {
     /// first line, and keeps its ordinary lowering.  (`Option::clone` on a
     /// `Copy` payload is itself an identity, so the `cloned` arm is sound for
     /// the `Option` family.)  The receiver is peeled first because `as_ref` /
-    /// `as_mut` take `&Option<T>` / `&mut Option<T>` while `copied` / `cloned`
-    /// take the `Option<&T>` by value; [`Self::tyref_peel_ref_to_pointee`]
-    /// returns a non-reference unchanged.  `as_mut` is the same nullable
-    /// word as `as_ref` (`PtrRepr.rtype_method` / `InstanceRepr.rtype_method`).
+    /// `as_mut` take `&Option<T>` / `&mut Option<T>` while `copied` /
+    /// `cloned` take the `Option<&T>` by value;
+    /// [`Self::tyref_peel_ref_to_pointee`] returns a non-reference unchanged.
     pub(in crate::front::mir) fn is_option_value_identity(
         &self,
         reg: &RegularCall,
@@ -12188,6 +12188,13 @@ impl<'a> Lowering<'a> {
             &option_owner,
             none_vsid.or(some_vsid),
         );
+        // A GC parent's inline `Option<Vec<_>>` stores the host cap-niched
+        // header, and `finish_gc_header_views` rewrites a registered tag
+        // read to `cap != None niche` (`rptr.py` `InteriorPtrRepr`).
+        if tyref_is_option_of_inline_vec(&receiver_ty, self.llbc) {
+            self.native_header_tag_sites
+                .push((disc.clone(), clone_tyref(&receiver_ty)));
+        }
         self.close_call_diamond(
             mir_bb,
             target,
@@ -12278,7 +12285,9 @@ impl<'a> Lowering<'a> {
     /// field's value). A remaining Ref receiver whose producer is that
     /// FieldRead is the same overlay word. Any other Ref is the address
     /// of the overlay (`RawLoad` of `WORD` bytes). Disc is
-    /// `ne(header, 0)` (`rint.py` `IntegerRepr.rtype_bool`). A tagged
+    /// `ne(header, 0)` (`rint.py` `IntegerRepr.rtype_bool`). On a GC
+    /// parent's inline field `finish_gc_header_views` rewrites it to
+    /// the cap-niche test, as for `__discriminant`. A tagged
     /// `__discriminant` / `__pos_0` diamond would read a two-word Option
     /// the overlay does not store.
     ///
@@ -12395,6 +12404,13 @@ impl<'a> Lowering<'a> {
                 result_ty: ValueType::Int,
             },
         });
+        // A GC parent's inline `Option<Vec>` stores the host cap-niched header;
+        // `finish_gc_header_views` rewrites this disc to `cap != None niche`
+        // (`rptr.py` `InteriorPtrRepr`: the field follows its parent's storage).
+        if tyref_is_option_of_inline_vec(&receiver_ty, self.llbc) {
+            self.native_header_tag_sites
+                .push((disc.clone(), clone_tyref(&receiver_ty)));
+        }
         self.close_call_diamond(
             mir_bb,
             target,

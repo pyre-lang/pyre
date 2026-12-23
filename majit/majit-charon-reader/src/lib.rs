@@ -495,7 +495,8 @@ impl Llbc {
         let _ = map.advise(memmap2::Advice::Sequential);
         let file = std::sync::Arc::new(file);
         let backing = std::sync::Arc::new(raw_body::Backing::Mapped(map));
-        let llbc = raw_body::with_parse_backing(&file, &backing, || Self::from_slice(&backing))?;
+        let mut llbc =
+            raw_body::with_parse_backing(&file, &backing, || Self::from_slice(&backing))?;
         backing.advise_dont_need();
         llbc.backing = Some(backing);
         Ok(llbc)

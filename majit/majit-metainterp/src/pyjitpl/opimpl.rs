@@ -53,7 +53,6 @@ where
         table[jitcode::insns::BC_GETFIELD_RAW_I as usize] = Self::opimpl_getfield_raw_i;
         table[jitcode::insns::BC_GETFIELD_RAW_R as usize] = Self::opimpl_getfield_raw_r;
         table[jitcode::insns::BC_GETFIELD_RAW_F as usize] = Self::opimpl_getfield_raw_f;
-        table[jitcode::insns::BC_GETFIELD_RAW_R as usize] = Self::opimpl_getfield_raw_r;
         table[jitcode::insns::BC_SETFIELD_VABLE_I_IMM as usize] = Self::opimpl_setfield_vable_i_imm;
         table[jitcode::insns::BC_SETFIELD_VABLE_I as usize] = Self::opimpl_setfield_vable_i;
         table[jitcode::insns::BC_SETFIELD_VABLE_R as usize] = Self::opimpl_setfield_vable_r;
@@ -605,15 +604,13 @@ where
         } else {
             bh_vtable
         };
-        // A `headerless` descr means the interpreter owns this struct in
-        // its own collected pool (`headerless_structs`), which is what
-        // compiled code allocates it from, through
-        // `call_malloc_nursery_headerless`. Putting it on the host heap
-        // instead hands the interpreter an object its collector cannot
-        // see: a moving collector range-checks its own pool, so it
-        // neither traces through the object nor forwards the references
-        // hanging off it, and the reachable graph below it is lost on
-        // the next collection.
+        // `TraceCtx::execute_new_allocation` is that execute step when a
+        // cpu is attached: `cpu.bh_new` / `cpu.bh_new_with_vtable`.
+        // `bh_new_with_vtable` writes the type word and the class word
+        // (`write_new_with_vtable_header`). A headerless descr is
+        // allocated from the headerless nursery pool; a headered GC
+        // descr goes to the non-moving old generation; neither path
+        // collects (the register bank is not a root set).
         //
         // No cpu, or `descr_to_bh_size_descr` declining, is the
         // unit-test shape. The hand allocation below keeps the same
@@ -655,53 +652,25 @@ where
                     return TraceAction::Abort;
                 }
                 if with_vtable && vtable != 0 {
-                    unsafe { *(ptr as *mut usize) = vtable };
+                    // An unconfigured `vtable_offset` keeps the offset-0
+                    // type word; the class word is written only when the
+                    // backend was given one.
+                    let (vtable_offset, w_class_offset) = match ctx.blackhole_cpu() {
+                        Some(cpu) => (cpu.vtable_offset().or(Some(0)), cpu.w_class_offset()),
+                        None => (Some(0), None),
+                    };
+                    unsafe {
+                        majit_backend::write_new_with_vtable_header(
+                            ptr as *mut u8,
+                            vtable,
+                            vtable_offset,
+                            w_class_offset,
+                        );
+                    }
                 }
                 ptr
             }
         };
-        let ptr = if gc_ptr != 0 {
-            gc_ptr as i64
-        } else if let Some(ptr) = host_malloc_fixedsize(size) {
-            // `GcLLDescr_boehm.malloc_fixedsize`, same arm as
-            // `llmodel_alloc` / `bh_new_with_vtable`. A raw
-            // `alloc_zeroed` block is not in the heap that hook owns.
-            ptr as i64
-        } else {
-            let layout = std::alloc::Layout::from_size_align(size, 8)
-                .expect("BC_NEW: invalid struct layout");
-            unsafe { std::alloc::alloc_zeroed(layout) as i64 }
-        };
-        // A null from the hook or from `alloc_zeroed` is the same
-        // failure `BC_NEW_ARRAY` aborts on. The vtable store must not
-        // run against that pointer.
-        if ptr == 0 {
-            return TraceAction::Abort;
-        }
-        if with_vtable && vtable != 0 {
-            // Allocation stays in this arm. `cpu.bh_new_with_vtable`
-            // refuses a raw fallback once a collector is installed,
-            // and cranelift's copy skips a headerless descr. Tests
-            // trace with no backend installed
-            // (`TraceCtx::for_test`), so there is no cpu to call.
-            // The header stores are still the one helper the
-            // backends use. An unconfigured `vtable_offset` keeps
-            // the offset-0 type word this arm has always written;
-            // a configured offset replaces it. The class word is
-            // written only when the backend was given one.
-            let (vtable_offset, w_class_offset) = match ctx.blackhole_cpu() {
-                Some(cpu) => (cpu.vtable_offset().or(Some(0)), cpu.w_class_offset()),
-                None => (Some(0), None),
-            };
-            unsafe {
-                majit_backend::write_new_with_vtable_header(
-                    ptr as *mut u8,
-                    vtable,
-                    vtable_offset,
-                    w_class_offset,
-                );
-            }
-        }
         let kind = if with_vtable {
             OpCode::NewWithVtable
         } else {
@@ -1808,25 +1777,35 @@ where
         };
         let (bh, fielddescr) = {
             let frame = self.frames.current_mut();
-            let bh = frame.runtime_bh_descr(descr_idx).unwrap_or_else(|| {
-                panic!("getfield_raw_r: descrs[{descr_idx}] is not a BhDescr entry")
-            });
-            let offset = field_offset_from_bh(bh, "getfield_raw_r");
+            let bh = frame
+                .runtime_bh_descr(descr_idx)
+                .cloned()
+                .unwrap_or_else(|| {
+                    panic!("BC_GETFIELD_RAW_R: descrs[{descr_idx}] is not a BhDescr entry")
+                });
             let fielddescr = frame
                 .runtime_optimizer_descr(descr_idx)
                 .unwrap_or_else(|| field_descr_ref_from_bh(&bh).1);
             (bh, fielddescr)
         };
         let (struct_opref, struct_ptr) = self.read_int_reg(ctx, struct_reg);
+        // `MIFrame.opimpl_getfield_raw_r` is `execute_with_descr(rop.GETFIELD_RAW_R)`.
+        // `executor.do_getfield_raw_r` / `Backend.bh_getfield_raw_r` load a
+        // pointer-width GCREF (`read_ref_at_mem`). The Cpu sibling is the
+        // same `bh_getfield_gc_r` default when the executor cpu is unwired.
         let loaded = if struct_ptr == 0 {
             0
-        } else if let Some(fd) = fielddescr.as_field_descr() {
-            self.cpu
-                .bh_getfield_gc_r(struct_ptr as usize, fd)
-                .0 as i64
+        } else if let Some(cpu) = ctx.blackhole_cpu() {
+            crate::executor::do_getfield_raw_r(cpu, (), struct_ptr, &bh).0 as i64
         } else {
-            let addr = (struct_ptr as usize).wrapping_add(offset);
-            unsafe { core::ptr::read_unaligned(addr as *const usize) as i64 }
+            self.cpu
+                .bh_getfield_gc_r(
+                    struct_ptr as usize,
+                    fielddescr
+                        .as_field_descr()
+                        .expect("GETFIELD_RAW_R field descriptor"),
+                )
+                .0 as i64
         };
         // `execute_and_record` / `_record_helper` (`pyjitpl.py`): the
         // loaded GCREF is live across recording. Pin the Rust-local
@@ -2723,8 +2702,10 @@ where
             // A ref store adds a heap edge array→value; notify the GC on
             // the container so a young value survives a minor collection
             // triggered later in the walk (mirrors bh_setarrayitem_gc_r).
-            if bytecode == jitcode::insns::BC_SETARRAYITEM_GC_R
-                && majit_gc::gc_owns_object(array_addr as usize)
+            if matches!(
+                bytecode,
+                jitcode::insns::BC_SETARRAYITEM_GC_R | jitcode::insns::BC_SETARRAYITEM_GC_R_C
+            ) && majit_gc::gc_owns_object(array_addr as usize)
             {
                 majit_gc::gc_write_barrier(majit_ir::GcRef(array_addr as usize));
             }
@@ -2760,32 +2741,6 @@ where
         // descr index the getarrayitem read path uses), not the raw
         // bytecode operand descr_idx.
         ctx.heapcache_setarrayitem(array_opref, index_opref, descr_index, value_opref);
-        if array_addr != 0 {
-            let item_addr = (array_addr as usize)
-                .wrapping_add(base_size)
-                .wrapping_add((index_value as usize).wrapping_mul(itemsize));
-            unsafe {
-                match itemsize {
-                    1 => *(item_addr as *mut u8) = value_concrete as u8,
-                    2 => *(item_addr as *mut u16) = value_concrete as u16,
-                    4 => *(item_addr as *mut u32) = value_concrete as u32,
-                    8 => *(item_addr as *mut i64) = value_concrete,
-                    other => {
-                        panic!("BC_SETARRAYITEM_GC: unsupported itemsize {other}")
-                    }
-                }
-            }
-            // A ref store adds a heap edge array→value; notify the GC on
-            // the container so a young value survives a minor collection
-            // triggered later in the walk (mirrors bh_setarrayitem_gc_r).
-            if matches!(
-                bytecode,
-                jitcode::insns::BC_SETARRAYITEM_GC_R | jitcode::insns::BC_SETARRAYITEM_GC_R_C
-            ) && majit_gc::gc_owns_object(array_addr as usize)
-            {
-                majit_gc::gc_write_barrier(majit_ir::GcRef(array_addr as usize));
-            }
-        }
         TraceAction::Continue
     }
 
@@ -5177,7 +5132,7 @@ where
                         return TraceAction::Continue;
                     }
                 }
-                // pyjitpl.py:1616
+                // pyjitpl.py `opimpl_jit_merge_point`
                 // `frame.do_recursive_call(jitdriver_sd, greenboxes + redboxes, orgpc,
                 //                          assembler_call=True)`.
                 // The reds live on this inlined callee frame. `finishframe`
@@ -5402,10 +5357,10 @@ where
             // A bridge with no parent-loop pc must not treat `header_pc`
             // (`resume_pc`, the failing opcode) as a close target: that
             // bakes a degenerate empty bridge at the guard's Python pc.
-            let pc_matches = match close_target_pc {
-                Some(target) => mp_green_pc.is_none_or(|pc| pc == target as i64),
-                None => false,
-            };
+            // A driver with no pc green has nothing to compare, so its
+            // bridge closes into the loop its greens own (`compile_trace`).
+            let pc_matches = mp_green_pc
+                .is_none_or(|pc| close_target_pc.is_some_and(|target| pc == target as i64));
             // pyjitpl.py/3912 same_greenkey: beyond the pc, close
             // only when EVERY green — the scalars and the ref the
             // consumer declares — equals the trace-start header's.  Compare

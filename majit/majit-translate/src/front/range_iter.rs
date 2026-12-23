@@ -147,13 +147,16 @@ impl RangeNewSite {
         }
     }
 
+    /// `var` is the range value or a recorded rename of it.
+    pub(crate) fn names(&self, var: &Variable) -> bool {
+        var.id() == self.result_var.id() || self.aliases.iter().any(|alias| alias.id() == var.id())
+    }
+
     pub(crate) fn note_alias(&mut self, src: &Variable, dst: &Variable) {
         if dst.id() == self.result_var.id() {
             return;
         }
-        let src_known = src.id() == self.result_var.id()
-            || self.aliases.iter().any(|alias| alias.id() == src.id());
-        if src_known && self.aliases.iter().all(|alias| alias.id() != dst.id()) {
+        if self.names(src) && self.aliases.iter().all(|alias| alias.id() != dst.id()) {
             self.aliases.push(dst.clone());
         }
     }

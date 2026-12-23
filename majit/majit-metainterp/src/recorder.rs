@@ -747,9 +747,7 @@ impl Trace {
         );
         trb.set_inputargs(inputargs);
         self.trb = Some(Box::new(trb));
-        if !self.const_ptr_indexes.borrow().is_empty() {
-            self.ensure_const_ptr_area();
-        }
+        self.attach_const_ptr_roots();
     }
 
     fn byte_mode(&self) -> bool {
@@ -3124,7 +3122,7 @@ impl Trace {
         let b0 = self.const_ptr_bloom[w0].get();
         let b1 = self.const_ptr_bloom[w1].get();
         let definitely_absent = (b0 & m0) == 0 || (b1 & m1) == 0;
-        let first_push = {
+        {
             let mut list = self.const_ptr_indexes.borrow_mut();
             // `VirtualState::retain_const_ptr_indexes` dedups. `box_for_operand`
             // hits the same ConstPtr on every use; a push-only list would
@@ -3141,11 +3139,8 @@ impl Trace {
                 self.const_ptr_bloom[w1].set(b1 | m1);
             }
             list.push(index);
-            list.len() == 1
-        };
-        if first_push {
-            self.ensure_const_ptr_area();
         }
+        self.attach_const_ptr_roots();
         self.const_ptr_cache[slot].set(index);
     }
 

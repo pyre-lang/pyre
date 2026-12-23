@@ -231,6 +231,38 @@ pub trait ResidualRefResult {
     fn into_residual_ref(self) -> i64;
 }
 
+/// The `&self` of a residual method, rebuilt from its one ABI word.
+///
+/// The word is the instance GCREF. For a type that *is* that reference
+/// ([`ResidualRefResult`]), `&T` points at the word; for any other type the
+/// word is the address of the object. A method trampoline sees only `Self`,
+/// so the two are told apart by method lookup on `&ResidualReceiver<T>`: the
+/// implementation on `ResidualReceiver<T>` is found first, and the one on
+/// `&ResidualReceiver<T>` when its bound does not hold.
+pub struct ResidualReceiver<T>(pub core::marker::PhantomData<T>);
+
+pub trait BorrowResidualReceiver<T> {
+    /// # Safety
+    /// `word` holds the residual-call ABI bits of a live `T` receiver.
+    unsafe fn borrow_receiver<'a>(&self, word: &'a i64) -> &'a T;
+}
+
+impl<T: ResidualRefResult> BorrowResidualReceiver<T> for ResidualReceiver<T> {
+    unsafe fn borrow_receiver<'a>(&self, word: &'a i64) -> &'a T {
+        const {
+            assert!(core::mem::size_of::<T>() <= core::mem::size_of::<i64>());
+            assert!(core::mem::align_of::<T>() <= core::mem::align_of::<i64>());
+        }
+        unsafe { &*(word as *const i64).cast::<T>() }
+    }
+}
+
+impl<T> BorrowResidualReceiver<T> for &ResidualReceiver<T> {
+    unsafe fn borrow_receiver<'a>(&self, word: &'a i64) -> &'a T {
+        unsafe { &*(*word as usize as *const T) }
+    }
+}
+
 /// Rebuild a residual-call argument from one ABI int/ref word.
 ///
 /// Macro trampolines and generated genc-analogue shims both call this so

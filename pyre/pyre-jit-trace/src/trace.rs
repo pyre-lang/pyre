@@ -93,117 +93,6 @@ impl Drop for ResumeRefSliceRoots {
     }
 }
 
-/// Rewinds `ROOT_STACK` to the length observed before restore. Keep this
-/// alive across the blackhole drive; Drop is `pop_roots` of the restored
-/// suffix.
-#[must_use]
-pub struct LatchedShadowStackRestore {
-    saved: usize,
-}
-
-impl Drop for LatchedShadowStackRestore {
-    fn drop(&mut self) {
-        pyre_object::gc_roots::root_scope_close_word(self.saved);
-    }
-}
-
-/// Push captured slots at absolute indexes `[base, base + len)` so jitcode
-/// `shadow_stack_get` matches (`resume.py` `blackhole_from_resumedata`).
-/// Slots below `base` stay. `pin_roots` publishes the whole suffix before
-/// any forwarding query, so the source slice does not need a second root
-/// buffer (`_copy_data_from_miframe` `setarg_r` / `box.getref_base()`).
-fn restore_shadow_suffix(
-    base: usize,
-    slots: &mut [pyre_object::PyObjectRef],
-) -> LatchedShadowStackRestore {
-    let saved = pyre_object::gc_roots::shadow_stack_len();
-    let n = slots.len();
-    let target = base.saturating_add(n);
-    if saved >= target {
-        return LatchedShadowStackRestore { saved };
-    }
-    while pyre_object::gc_roots::shadow_stack_len() < base {
-        let _ = pyre_object::gc_roots::push_shadow_stack_slot(std::ptr::null_mut());
-    }
-    let start = pyre_object::gc_roots::shadow_stack_len().saturating_sub(base);
-    if start < n {
-        let _ = pyre_object::gc_roots::pin_roots(&slots[start..]);
-    }
-    for (i, slot) in slots.iter_mut().enumerate() {
-        *slot = pyre_object::gc_roots::shadow_stack_get(base + i);
-    }
-    LatchedShadowStackRestore { saved }
-}
-
-/// Restore a suffix-only encoded image.
-/// Host Drop has already truncated to the capture base, so the live length
-/// is that base (`resume.py` `blackhole_from_resumedata`).
-///
-/// Each GCREF word is copied elementwise into a stack buffer so wasm32's
-/// 4-byte `PyObjectRef` is not read as an i64, then `pin_roots` publishes
-/// the suffix as one livevar set.
-#[must_use]
-pub fn restore_latched_shadow_stack(slots: &mut [i64]) -> LatchedShadowStackRestore {
-    restore_latched_shadow_stack_at(slots, pyre_object::gc_roots::shadow_stack_len())
-}
-
-#[must_use]
-fn restore_latched_shadow_stack_at(slots: &mut [i64], base: usize) -> LatchedShadowStackRestore {
-    let saved = pyre_object::gc_roots::shadow_stack_len();
-    let n = slots.len();
-    if n == 0 {
-        return LatchedShadowStackRestore { saved };
-    }
-    let target = base.saturating_add(n);
-    if saved >= target {
-        return LatchedShadowStackRestore { saved };
-    }
-    const INLINE: usize = 16;
-    if n <= INLINE {
-        let mut refs = [std::ptr::null_mut(); INLINE];
-        for (i, &word) in slots.iter().enumerate() {
-            refs[i] = word as pyre_object::PyObjectRef;
-        }
-        while pyre_object::gc_roots::shadow_stack_len() < base {
-            let _ = pyre_object::gc_roots::push_shadow_stack_slot(std::ptr::null_mut());
-        }
-        let start = pyre_object::gc_roots::shadow_stack_len().saturating_sub(base);
-        if start < n {
-            let _ = pyre_object::gc_roots::pin_roots(&refs[start..n]);
-        }
-        for (i, word) in slots.iter_mut().enumerate() {
-            *word = pyre_object::gc_roots::shadow_stack_get(base + i) as i64;
-        }
-        return LatchedShadowStackRestore { saved };
-    }
-    let mut refs: Vec<pyre_object::PyObjectRef> = slots
-        .iter()
-        .map(|&word| word as pyre_object::PyObjectRef)
-        .collect();
-    let restore = restore_shadow_suffix(base, &mut refs);
-    for (word, &slot) in slots.iter_mut().zip(refs.iter()) {
-        *word = slot as i64;
-    }
-    restore
-}
-
-/// Restore a `PyObjectRef` suffix captured at `base`.
-#[must_use]
-#[cfg(test)]
-pub(crate) fn restore_latched_pyobject_shadow_stack(
-    slots: &mut [pyre_object::PyObjectRef],
-    base: usize,
-) -> LatchedShadowStackRestore {
-    restore_shadow_suffix(base, slots)
-}
-
-fn copy_forwarded_shadow_stack(shadow_stack: &mut [i64], image_ref_roots: &[i64], start: usize) {
-    if shadow_stack.is_empty() {
-        return;
-    }
-    shadow_stack.copy_from_slice(&image_ref_roots[start..start + shadow_stack.len()]);
-}
-
 thread_local! {
     /// Which flush leg committed the walk-end flush, recorded so the
     /// per-walk census can name it (the legs differ in what they resume at,
@@ -1657,7 +1546,6 @@ pub fn trace_bytecode<Sym: WalkSym>(
             cf_addr,
             WalkJournals::Reset,
             None,
-            _trace_code_roots.base(),
         );
         finish_trace_namespace_dependency(meta);
         return (action, flush_committed.get());
@@ -2256,7 +2144,6 @@ fn drive_bridge_carrier_walk<Sym: WalkSym>(
     let pre_pos = ctx.get_trace_position();
     let is_being_profiled = crate::driver::frame_is_being_profiled(cf_addr);
     let session = std::cell::RefCell::new(crate::jitcode_dispatch::WalkSession {
-        host_root_save_point: code_slot,
         ..Default::default()
     });
     let _session_roots = crate::jitcode_dispatch::WalkSessionRoots::new(&session);
@@ -2291,7 +2178,6 @@ fn drive_bridge_carrier_walk<Sym: WalkSym>(
         );
         slot
     });
-    session.borrow_mut().walk_pin_base = pyre_object::gc_roots::shadow_stack_len();
     let Some(recipe) = carrier.recipes.last() else {
         crate::jitcode_dispatch::census_record("P2Drain::NoRecipes");
         discard_bridge_carrier_walk(ctx, sym, entry_depth, pre_pos, &pre_virtualref_boxes, true);
@@ -3131,7 +3017,6 @@ fn drive_carrier_finishframe_exception<Sym: WalkSym>(
             exc_concrete,
             catch_target,
         }),
-        code_slot,
     );
     crate::jitcode_dispatch::fbw_store_journal_rollback();
     Some(action)
@@ -3170,7 +3055,6 @@ fn compile_root_from_carrier_result<Sym: WalkSym>(
         cf_addr,
         WalkJournals::Keep,
         None,
-        code_slot,
     );
     crate::jitcode_dispatch::fbw_store_journal_rollback();
     Some(action)
@@ -4094,8 +3978,6 @@ struct SingleFrameBlackholeCash {
     cpu: *const dyn majit_backend::Backend,
     metainterp_sd: std::sync::Arc<MetaInterpStaticData>,
     jitcode_index: i32,
-    shadow_stack_base: usize,
-    shadow_stack: Vec<i64>,
 }
 
 struct MultiFrameBlackholeCash {
@@ -4110,8 +3992,6 @@ struct MultiFrameBlackholeCash {
     root_brackets: majit_metainterp::blackhole::OpenRootBrackets,
     cpu: *const dyn majit_backend::Backend,
     metainterp_sd: std::sync::Arc<MetaInterpStaticData>,
-    shadow_stack_base: usize,
-    shadow_stack: Vec<i64>,
 }
 
 /// Drive a staged single-frame blackhole and publish its outcome.
@@ -4138,8 +4018,6 @@ fn cash_single_frame_blackhole(
     // `MetaInterp.backend` outlives `abort_trace_live`.
     let cpu = unsafe { &*staged.cpu };
     let virtualizable_info = std::sync::Arc::as_ptr(&staged.virtualizable_info);
-    let _restore =
-        restore_latched_shadow_stack_at(&mut staged.shadow_stack, staged.shadow_stack_base);
     WALK_HANDED_TO_BLACKHOLE.with(|c| c.set(true));
     let reopened = ReopenedRootBrackets::reopen(std::mem::take(&mut staged.root_brackets));
     let terminal = majit_metainterp::drive_single_frame_blackhole(
@@ -4491,8 +4369,6 @@ fn cash_multi_frame_blackhole(
     };
     let virtualizable_info = std::sync::Arc::as_ptr(&staged.virtualizable_info);
     let drive_vable = cf_addr.unwrap_or(live_root_addr) as i64;
-    let _restore =
-        restore_latched_shadow_stack_at(&mut staged.shadow_stack, staged.shadow_stack_base);
     WALK_HANDED_TO_BLACKHOLE.with(|c| c.set(true));
     let reopened = ReopenedRootBrackets::reopen(std::mem::take(&mut staged.root_brackets));
     let majit_metainterp::MultiFrameBlackholeResult {
@@ -4807,13 +4683,9 @@ pub fn run_staged_walker_blackhole(
         last_exc_value,
         raising_exception,
         abort_banks,
-        mut shadow_stack,
+        root_brackets,
         ..
     } = pending;
-    // Host Drop already truncated to the capture base; restore the suffix
-    // here so cash's pyobject restore is a no-op (`resume.py`
-    // `blackhole_from_resumedata`).
-    let _restore = restore_latched_shadow_stack(&mut shadow_stack);
     match framestack.len() {
         0 => false,
         1 => {
@@ -4851,8 +4723,6 @@ pub fn run_staged_walker_blackhole(
                     cpu,
                     metainterp_sd,
                     jitcode_index,
-                    shadow_stack_base: 0,
-                    shadow_stack: Vec::new(),
                 },
                 live_frame,
                 None,
@@ -4877,8 +4747,6 @@ pub fn run_staged_walker_blackhole(
                     root_brackets,
                     cpu,
                     metainterp_sd,
-                    shadow_stack_base: 0,
-                    shadow_stack: Vec::new(),
                 },
                 live_frame,
                 None,
@@ -4900,7 +4768,7 @@ fn publish_portal_abort_image(
     last_exc_value: i64,
     raising_exception: bool,
     banks: Vec<majit_metainterp::BlackholeAbortBanks>,
-    shadow_stack: Vec<i64>,
+    root_brackets: majit_metainterp::blackhole::OpenRootBrackets,
 ) {
     assert!(
         ctx.aborted_framestack.is_none(),
@@ -4910,7 +4778,7 @@ fn publish_portal_abort_image(
         last_exc_value,
         raising_exception,
         banks,
-        shadow_stack,
+        root_brackets,
     });
     ctx.aborted_framestack = Some(stack);
     // The blackhole holds in-flight FOR_ITER items in registers
@@ -5257,8 +5125,6 @@ fn try_adopt_single_frame_blackhole(
         image_ref_roots.push(latched.last_exc_value);
         index
     });
-    let shadow_root_start = image_ref_roots.len();
-    image_ref_roots.extend_from_slice(&latched.shadow_stack);
     let root_depth = majit_gc::shadow_stack::resume_ref_roots_depth();
     unsafe {
         majit_gc::shadow_stack::push_resume_ref_roots(image_ref_roots.as_mut_slice());
@@ -5269,11 +5135,6 @@ fn try_adopt_single_frame_blackhole(
     }
     if !already_on_live && !crate::state::write_back_outer_locals(live_trace_ctx(meta), vable_frame)
     {
-        copy_forwarded_shadow_stack(
-            &mut latched.shadow_stack,
-            &image_ref_roots,
-            shadow_root_start,
-        );
         crate::state::restore_frame_locals(vable_frame, &locals_undo);
         majit_gc::shadow_stack::pop_resume_ref_roots_to(root_depth);
         assert!(
@@ -5292,11 +5153,6 @@ fn try_adopt_single_frame_blackhole(
     if let Some(index) = image_exception_root {
         latched.last_exc_value = image_ref_roots[index];
     }
-    copy_forwarded_shadow_stack(
-        &mut latched.shadow_stack,
-        &image_ref_roots,
-        shadow_root_start,
-    );
     let mut committed_root_addr = latched
         .banks
         .ref_word(frame_reg as usize)
@@ -5304,11 +5160,6 @@ fn try_adopt_single_frame_blackhole(
         as usize;
     if let Some(stack) = captured_stack.as_ref() {
         if !crate::state::publish_captured_frame_stack(committed_root_addr, stack) {
-            copy_forwarded_shadow_stack(
-                &mut latched.shadow_stack,
-                &image_ref_roots,
-                shadow_root_start,
-            );
             crate::state::restore_frame_locals(committed_root_addr, &locals_undo);
             majit_gc::shadow_stack::pop_resume_ref_roots_to(root_depth);
             assert!(
@@ -5325,11 +5176,6 @@ fn try_adopt_single_frame_blackhole(
     if let Some(index) = image_exception_root {
         latched.last_exc_value = image_ref_roots[index];
     }
-    copy_forwarded_shadow_stack(
-        &mut latched.shadow_stack,
-        &image_ref_roots,
-        shadow_root_start,
-    );
     // Locals plus the no-allocation stack publication are the last recoverable
     // adoption gates. Their undo image only needs rooting through this point,
     // including the abort; after it the blackhole may execute irreversible
@@ -5346,7 +5192,7 @@ fn try_adopt_single_frame_blackhole(
             latched.last_exc_value,
             latched.raising_exception,
             vec![latched.banks],
-            latched.shadow_stack,
+            latched.root_brackets,
         );
         let _ = commit_walk_end(flush_committed, commit_leg, WalkEndResume::Terminal);
         return true;
@@ -5362,11 +5208,6 @@ fn try_adopt_single_frame_blackhole(
     if let Some(index) = image_exception_root {
         latched.last_exc_value = image_ref_roots[index];
     }
-    copy_forwarded_shadow_stack(
-        &mut latched.shadow_stack,
-        &image_ref_roots,
-        shadow_root_start,
-    );
     committed_root_addr = latched
         .banks
         .ref_word(frame_reg as usize)
@@ -5388,8 +5229,6 @@ fn try_adopt_single_frame_blackhole(
         cpu,
         metainterp_sd,
         jitcode_index,
-        shadow_stack_base: latched.shadow_stack_base,
-        shadow_stack: latched.shadow_stack,
     };
     cash_single_frame_blackhole(
         staged,
@@ -5835,8 +5674,6 @@ fn try_adopt_multi_frame_blackhole(
         image_ref_roots.push(latched.last_exc_value);
         index
     });
-    let shadow_root_start = image_ref_roots.len();
-    image_ref_roots.extend_from_slice(&latched.shadow_stack);
     let undo_depth = majit_gc::shadow_stack::resume_ref_roots_depth();
     unsafe {
         majit_gc::shadow_stack::push_resume_ref_roots(image_ref_roots.as_mut_slice());
@@ -5844,11 +5681,6 @@ fn try_adopt_multi_frame_blackhole(
         majit_gc::shadow_stack::push_resume_ref_roots(root_stack.roots_mut());
     }
     if !crate::state::write_back_outer_locals(live_trace_ctx(meta), frame_ptrs[0] as usize) {
-        copy_forwarded_shadow_stack(
-            &mut latched.shadow_stack,
-            &image_ref_roots,
-            shadow_root_start,
-        );
         crate::state::restore_frame_locals(frame_ptrs[0] as usize, &locals_undo);
         majit_gc::shadow_stack::pop_resume_ref_roots_to(undo_depth);
         restore_links(&saved_links);
@@ -5857,11 +5689,6 @@ fn try_adopt_multi_frame_blackhole(
         return false;
     }
     if !crate::state::publish_captured_frame_stack(frame_ptrs[0] as usize, &root_stack) {
-        copy_forwarded_shadow_stack(
-            &mut latched.shadow_stack,
-            &image_ref_roots,
-            shadow_root_start,
-        );
         crate::state::restore_frame_locals(frame_ptrs[0] as usize, &locals_undo);
         majit_gc::shadow_stack::pop_resume_ref_roots_to(undo_depth);
         restore_links(&saved_links);
@@ -5882,11 +5709,6 @@ fn try_adopt_multi_frame_blackhole(
     if let Some(index) = image_exception_root {
         latched.last_exc_value = image_ref_roots[index];
     }
-    copy_forwarded_shadow_stack(
-        &mut latched.shadow_stack,
-        &image_ref_roots,
-        shadow_root_start,
-    );
     // As in the single-frame path, locals publication is the final recoverable
     // gate. Once the roots are released and the chain starts running, adoption
     // is irrevocable.
@@ -5901,7 +5723,7 @@ fn try_adopt_multi_frame_blackhole(
             latched.last_exc_value,
             latched.raising_exception,
             latched.banks,
-            latched.shadow_stack,
+            latched.root_brackets,
         );
         let _ = commit_walk_end(flush_committed, commit_leg, WalkEndResume::Terminal);
         return true;
@@ -5918,11 +5740,6 @@ fn try_adopt_multi_frame_blackhole(
     if let Some(index) = image_exception_root {
         latched.last_exc_value = image_ref_roots[index];
     }
-    copy_forwarded_shadow_stack(
-        &mut latched.shadow_stack,
-        &image_ref_roots,
-        shadow_root_start,
-    );
     for (slot, &ptr) in per_frame.iter_mut().zip(frame_ptrs.iter()) {
         slot.0 = ptr;
     }
@@ -5942,8 +5759,6 @@ fn try_adopt_multi_frame_blackhole(
         root_brackets: latched.root_brackets,
         cpu,
         metainterp_sd,
-        shadow_stack_base: latched.shadow_stack_base,
-        shadow_stack: latched.shadow_stack,
     };
     cash_multi_frame_blackhole(
         staged,
@@ -6158,7 +5973,6 @@ fn run_perfn_walk<Sym: WalkSym>(
     is_being_profiled: bool,
     authoritative: bool,
     carrier_raise_seed: Option<crate::jitcode_dispatch::CarrierRaiseSeed>,
-    host_root_save_point: usize,
 ) -> Option<(usize, usize, PerfnWalkResult)> {
     // Extra-area, not `GreenRefPin`: this walk can `compile_trace` /
     // `compile_retrace`, and a `majit_gc` pin `pop_to(save)` would
@@ -6177,8 +5991,6 @@ fn run_perfn_walk<Sym: WalkSym>(
     let ctx = live_trace_ctx(meta);
     let session = std::cell::RefCell::new(crate::jitcode_dispatch::WalkSession {
         carrier_raise_seed,
-        host_root_save_point: host_root_save_point.min(_perfn_code_roots.base()),
-        walk_pin_base: pyre_object::gc_roots::shadow_stack_len(),
         ..Default::default()
     });
     let _session_roots = crate::jitcode_dispatch::WalkSessionRoots::new(&session);
@@ -7744,7 +7556,6 @@ fn probe_walk_perfn_jitcode<Sym: WalkSym>(
         is_being_profiled,
         false,
         None,
-        usize::MAX,
     ) else {
         return;
     };
@@ -8513,7 +8324,6 @@ fn full_body_walk_trace<Sym: WalkSym>(
     cf_addr: usize,
     journals: WalkJournals,
     carrier_raise_seed: Option<crate::jitcode_dispatch::CarrierRaiseSeed>,
-    host_root_save_point: usize,
 ) -> TraceAction {
     let is_being_profiled = crate::driver::frame_is_being_profiled(cf_addr);
     // Nursery-born `W_Code` must sit on the extra-area shadow stack
@@ -8667,7 +8477,6 @@ fn full_body_walk_trace<Sym: WalkSym>(
         is_being_profiled,
         true,
         carrier_raise_seed,
-        host_root_save_point,
     );
     // A guard snapshot emitted during the walk may have hit a resume
     // coordinate the jitcode resume markers cannot encode (#124/#130) and requested
@@ -9577,8 +9386,6 @@ mod tests {
                 mirror_stack: None,
                 root_brackets: Default::default(),
                 origin: "test-abort-publish",
-                shadow_stack_base: 0,
-                shadow_stack: Vec::new(),
             });
         } else {
             reset_single_frame_blackhole();
@@ -9596,7 +9403,6 @@ mod tests {
             false,
             false,
             None,
-            usize::MAX,
         );
         assert!(
             walk.is_some(),
@@ -9726,8 +9532,6 @@ mod tests {
                 mirror_stack: None,
                 root_brackets: Default::default(),
                 origin: "test-carrier-abort-gc-store",
-                shadow_stack_base: 0,
-                shadow_stack: Vec::new(),
             });
             assert!(
                 publish_latched_abort_framestack(&mut ctx),
@@ -9810,8 +9614,6 @@ mod tests {
             mirror_stack: None,
             root_brackets: Default::default(),
             origin: "test-crossed-inline-drop",
-            shadow_stack_base: 0,
-            shadow_stack: Vec::new(),
         });
         assert!(
             abort_blackhole_latched(),
@@ -9836,45 +9638,6 @@ mod tests {
             !abort_blackhole_latched(),
             "the declined CALL image must be dropped so convert cannot copy it"
         );
-    }
-
-    /// A latched image owns the `ROOT_STACK` suffix above the walker host
-    /// save_point. Walker host `RootScope` Drop truncates those slots
-    /// (`pop_roots`); adoption pushes them back at the same absolute
-    /// indexes so jitcode `shadow_stack_get` matches
-    /// (`resume.py` `blackhole_from_resumedata`).
-    #[test]
-    fn latched_shadow_stack_restore_puts_truncated_slots_back() {
-        let _test_gil = crate::TestGilGuard::acquire();
-        pyre_interpreter::module::thread::ensure_runtime_thread();
-        use pyre_object::gc_roots::{
-            copy_shadow_stack_slots_from, pin_root, push_roots, shadow_stack_get, shadow_stack_len,
-        };
-        use pyre_object::w_int_new;
-
-        let base = shadow_stack_len();
-        let scope = push_roots();
-        let _ = pin_root(w_int_new(221));
-        let _ = pin_root(w_int_new(222));
-        let _ = pin_root(w_int_new(223));
-        let captured_len = shadow_stack_len();
-        assert!(captured_len >= base + 3);
-        let first_index = captured_len - 3;
-        let second_index = captured_len - 2;
-        let third_index = captured_len - 1;
-        let mut captured = copy_shadow_stack_slots_from(scope.base());
-        assert_eq!(captured.len(), captured_len - base);
-        drop(scope);
-        assert_eq!(shadow_stack_len(), base);
-
-        let _restore = super::restore_latched_pyobject_shadow_stack(&mut captured, base);
-        assert_eq!(shadow_stack_len(), captured_len);
-        assert_eq!(shadow_stack_get(first_index), captured[0]);
-        assert_eq!(shadow_stack_get(second_index), captured[1]);
-        assert_eq!(shadow_stack_get(third_index), captured[2]);
-
-        drop(_restore);
-        assert_eq!(shadow_stack_len(), base);
     }
 
     #[test]
@@ -10267,7 +10030,6 @@ mod tests {
             false,
             false,
             None,
-            usize::MAX,
         );
         assert!(
             !super::fbw_declined(key),

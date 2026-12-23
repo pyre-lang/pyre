@@ -19158,9 +19158,7 @@ impl CodeWriter {
         let mut continuation_entries = Vec::new();
         for entry in inline_call_continuations {
             let mut call_index = None;
-            for (start, end) in
-                labeled_block_insn_ranges(&ssarepr, std::slice::from_ref(&entry.block))
-            {
+            for (start, end) in label_index.ranges_for(std::slice::from_ref(&entry.block)) {
                 for idx in start..end.unwrap_or(ssarepr.insns.len()) {
                     if matches!(&ssarepr.insns[idx], super::flatten::Insn::Op {
                         opname, result: Some(result), ..

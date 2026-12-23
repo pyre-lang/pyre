@@ -1109,8 +1109,9 @@ fn root_producers(
 
 /// `charpsize2str` residual-calls `rstr.py` `copy_raw_to_string`
 /// (`rffi.py` `charpsize2str`). `str2charp` residual-calls
-/// `rstr.py` `copy_string_to_raw`. `raw_malloc` is `libc::malloc`
-/// then `cast_int_to_ptr(CCHARP)` (`lltype.py` `ann_cast_int_to_ptr`).
+/// `rstr.py` `copy_string_to_raw`. `raw_malloc` is `libc::malloc`,
+/// `cast_ptr_to_int`, then `cast_int_to_ptr(CCHARP)` (`rbuiltin.py`
+/// `gen_cast` / `lltype.py` `ann_cast_int_to_ptr`).
 #[test]
 fn charpsize2str_and_str2charp_copy_through_rstr_raw() {
     use majit_translate::translator::rtyper::lltypesystem::rffi::CCHARP;
@@ -1957,9 +1958,9 @@ fn execute_store_name_names_index_is_raw_item_address() {
 
 /// `w_code_const` indexes `code_constants` (`from_raw_parts` of
 /// `Constants` FatData / FatLen) as `&constants[idx]`. rustc does not
-/// inline `code_constants`, so the Index is of that Call dest: a raw
-/// `nolength` ArrayRead of `[ConstantData]` (headerless slice spelling)
-/// with `taken_by_address`. jtransform rewrites it as `getarraysubstruct`
+/// inline `code_constants`, so the Index is of that Call dest: the item
+/// address is `direct_ptradd` of the slice's data word, recast to
+/// `ConstantData`. `rewrite_op_direct_ptradd` scales the index
 /// (`int_mul` sizeof(ConstantData) + `int_add`, kind `'i'`).
 ///
 /// `co_consts_w` is a `FixedObjectArray`; `load_atomic` is
@@ -2068,45 +2069,41 @@ fn w_code_const_constants_index_is_raw_item_address() {
                 .collect()
         })
         .unwrap_or_else(|| vec!["<no code_constants graph>".to_string()]);
-    let mut saw_constants = false;
-    for op in function
-        .graph()
-        .blocks
-        .iter()
-        .flat_map(|block| &block.operations)
-    {
-        let OpKind::ArrayRead {
-            array_type_id,
-            nolength,
-            taken_by_address,
-            item_ty,
-            ..
-        } = &op.kind
-        else {
-            continue;
-        };
-        let id = array_type_id.as_deref().unwrap_or("");
-        if id != "[ConstantData]" && id != "Vec<ConstantData>" {
-            continue;
-        }
-        saw_constants = true;
-        assert!(
-            *nolength,
-            "constants items region is headerless. dump={array_dump:?}"
-        );
-        assert!(
-            *taken_by_address,
-            "`&constants[idx]` is the item address. dump={array_dump:?}"
-        );
-        assert!(
-            matches!(item_ty, ValueType::Ref(Some(name)) if name == "bytecode::ConstantData"),
-            "borrowed ConstantData item. dump={array_dump:?}"
-        );
-    }
-    assert!(
-        saw_constants,
-        "w_code_const must ArrayRead [ConstantData] or Vec<ConstantData>. \
+    let front_ops = || {
+        function
+            .graph()
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+    };
+    let item_addresses = front_ops()
+        .filter(|op| {
+            matches!(
+                &op.kind,
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } if segments.last().is_some_and(|leaf| leaf == "direct_ptradd")
+            )
+        })
+        .count();
+    assert_eq!(
+        item_addresses, 1,
+        "`&constants[idx]` is one `direct_ptradd`. \
          dump={array_dump:?} code_constants={code_constants_dump:?}"
+    );
+    assert!(
+        !front_ops().any(|op| matches!(
+            &op.kind,
+            OpKind::ArrayRead { array_type_id: Some(id), .. } if id.contains("ConstantData")
+        )),
+        "the borrowed item is an address, not a load. dump={array_dump:?}"
+    );
+    assert!(
+        front_ops().any(|op| {
+            majit_translate::model::cast_instance_root(&op.kind) == Some("bytecode::ConstantData")
+        }),
+        "borrowed ConstantData item. dump={array_dump:?}"
     );
 
     let mut callcontrol = CallControl::new();
@@ -2115,9 +2112,12 @@ fn w_code_const_constants_index_is_raw_item_address() {
     callcontrol.raw_alloc_flavor_structs = program.raw_alloc_flavor_structs.clone();
     install_semantic_layouts(&mut callcontrol, &program);
 
-    let item_bytes = callcontrol
-        .struct_layout_for("ConstantData")
-        .map(|layout| layout.size as i64)
+    // The slice holds Rust values, so the stride is the host size. The
+    // STRUCT size is that of the `{tag, payload}` GcStruct.
+    let item_bytes = majit_ir::descr::struct_id_for_name("bytecode::ConstantData")
+        .and_then(|sid| program.exact_layouts.get(&sid))
+        .and_then(|exact| exact.host.as_ref())
+        .map(|host| host.size as i64)
         .expect("ConstantData Charon layout after --include");
 
     let config = GraphTransformConfig::default();

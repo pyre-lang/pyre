@@ -6497,6 +6497,35 @@ fn layout_metric<'a, T>(map: &'a HashMap<String, T>, type_str: &str) -> Option<&
     })
 }
 
+/// Leaf spellings this registry dual-published as a qualified copy of the
+/// same STRUCT (`derive_program_metadata` clones the field rows onto the
+/// leaf and the `module::Leaf` key). `consider_struct` keys on that STRUCT;
+/// the leaf alias is not a second identity.
+fn dual_published_leaf_aliases(
+    registry: &crate::front::semantic::StructFieldRegistry,
+) -> std::collections::HashSet<String> {
+    let fields = &registry.fields;
+    let mut aliases = std::collections::HashSet::new();
+    for (key, rows) in fields {
+        let Some((_, leaf)) = key.rsplit_once("::") else {
+            continue;
+        };
+        // `heaptracker.py all_fielddescrs` follows lltype STRUCT identity.
+        // Equal layouts alone do not make two declarations aliases.
+        let same_identity = match (
+            registry.class_identity.get(key).and_then(Option::as_ref),
+            registry.class_identity.get(leaf).and_then(Option::as_ref),
+        ) {
+            (Some(qualified), Some(bare)) => qualified.id == bare.id,
+            _ => false,
+        };
+        if same_identity && fields.get(leaf).is_some_and(|leaf_rows| leaf_rows == rows) {
+            aliases.insert(leaf.to_string());
+        }
+    }
+    aliases
+}
+
 /// Balanced `<…>` with no unsubstituted `??` — a `get_ll_dict` DICTENTRY
 /// instantiation, not the TypeDecl template.
 fn spelling_is_concrete_instantiation(name: &str) -> bool {
@@ -7170,7 +7199,9 @@ impl StructLayout {
         let max_align = fields
             .iter()
             .map(|(_, ty)| {
-                if is_known_by_value_struct(known_structs, ty) {
+                if enum_variant_owner && enum_variant_word_int_option_seat(ty).is_some() {
+                    crate::layout::target_word_size()
+                } else if is_known_by_value_struct(known_structs, ty) {
                     if let Some(&align) = layout_metric(known_struct_aligns, ty) {
                         align
                     } else {
@@ -12506,12 +12537,11 @@ impl CallControl {
                     resolved_path,
                     ..
                 } => {
-                    // Harvest spelling (`function_path_matches`) or the
-                    // FunDecl identity stamped on `resolved_path` both
-                    // name this funcobj. Rewrite segments, spec, and
-                    // `resolved_path` together so `function_call_path`
-                    // and `target_to_path` follow the same copy
-                    // (`FunctionDesc.cachedgraph`).
+                    // `call_op_callees` already resolved this op to `from`.
+                    // `default_specialize` replaces `funcobj.graph` with the
+                    // specialized copy; stamp the whole CallPath so emit
+                    // `graphs_from` / `guess_call_kind` read that graph even
+                    // when harvest `segments` were not an alias of `from`.
                     if function_path_matches || resolved_matches {
                         *segments = to.segments.clone();
                         *specialization = to.specialization;
@@ -21894,7 +21924,8 @@ pub(crate) fn get_type_flag_known(
         // raw Ptr is FLAG_UNSIGNED. Qualified
         // `core::option::Option<Vec<…>>` misses the `Option<` prefix the
         // same way `core::option::Option<*mut T>` did, and must not fall
-        // through to FLAG_STRUCT of the host 24-byte niche.
+        // through to FLAG_STRUCT of the host 24-byte niche. A borrow of
+        // that Option stays FLAG_POINTER (`rtuple.py` `TUPLE_TYPE`).
         s if majit_ir::rvec::option_of_rust_vec_item_kind_for_spelling(
             s,
             crate::layout::target_word_size(),
@@ -22007,8 +22038,7 @@ pub(crate) fn get_type_flag_known(
         s if s.starts_with('&')
             || s.starts_with("Box<")
             || s.starts_with("Arc<")
-            || s.starts_with("Rc<")
-            || s.starts_with("Option<") =>
+            || s.starts_with("Rc<") =>
         {
             (
                 ArrayFlag::Pointer,
@@ -31933,6 +31963,7 @@ mod tests {
                     segments: template.segments.clone(),
                     resolved_path: Some(spec.clone()),
                     fun_decl_id: None,
+                    generic_rust_args: Vec::new(),
                     specialization: GraphSpecialization::Regular,
                     is_closure_body: false,
                 },
@@ -35994,6 +36025,7 @@ mod tests {
             segments: rordered_inst.segments.clone(),
             resolved_path: Some(rordered_inst),
             fun_decl_id: None,
+            generic_rust_args: Vec::new(),
             specialization: GraphSpecialization::Regular,
             is_closure_body: false,
         });
@@ -37995,6 +38027,8 @@ mod tests {
 
         let key = origin.canonical_key();
         let catalog = vec![crate::residual_shim::LlbcFnCatalogEntry {
+            args_pack_instance_bits: Vec::new(),
+            ret_packs_instance_bits: false,
             path: key.clone(),
             lookup_path: key.clone(),
             callable_path: key.clone(),
@@ -50459,6 +50493,7 @@ mod tests {
                 segments: vec![crate::runtime_names::shims::CAST_INSTANCE.to_string()],
                 resolved_path: None,
                 fun_decl_id: None,
+                generic_rust_args: Vec::new(),
                 specialization: GraphSpecialization::AccessDirect,
                 is_closure_body: false,
             },
@@ -50474,6 +50509,7 @@ mod tests {
                 segments: vec!["gc_roots".to_string(), "reload_top_root".to_string()],
                 resolved_path: None,
                 fun_decl_id: None,
+                generic_rust_args: Vec::new(),
                 specialization: GraphSpecialization::AccessDirect,
                 is_closure_body: false,
             },

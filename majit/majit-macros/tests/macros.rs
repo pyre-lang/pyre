@@ -1177,6 +1177,13 @@ mod helper_fnaddr_registry {
         if flag == 0 { None } else { Some(PyError(flag)) }
     }
 
+    impl PyError {
+        #[dont_look_inside]
+        fn peek_receiver(&self) -> i64 {
+            self.0
+        }
+    }
+
     #[dont_look_inside]
     fn peek_error(err: &mut PyError) -> i64 {
         err.0
@@ -1476,6 +1483,22 @@ mod helper_fnaddr_registry {
         let mut recv = ProbeRecv(4);
         assert_eq!(recv.add_mut(3), 7);
         assert_eq!(recv.value(), 7);
+    }
+
+    /// The one word of a `&self` method is the instance GCREF. `PyError` is
+    /// that reference; `ProbeRecv` is the object the word points at.
+    #[test]
+    fn shared_receiver_word_is_the_handle_or_the_object_address() {
+        let error = PyError(41);
+        assert_eq!(error.peek_receiver(), 41);
+        assert_eq!(PyError::__majit_call_target_peek_receiver(error.0), 41);
+        let probe = ProbeRecv(43);
+        assert_eq!(
+            ProbeRecv::__majit_call_target__orig_value_unlikely_name(
+                &probe as *const ProbeRecv as i64
+            ),
+            43
+        );
     }
 
     #[test]

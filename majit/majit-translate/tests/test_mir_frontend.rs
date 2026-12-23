@@ -4846,19 +4846,15 @@ fn flat_pycall_frame_comes_from_deref_mut() {
             .collect()
     }
 
-    fn is_frame_box_new(llbc: &Llbc, kind: &OpKind) -> bool {
-        let OpKind::Call { target, .. } = kind else {
+    fn is_frame_box_new(kind: &OpKind) -> bool {
+        let OpKind::Call {
+            target: CallTarget::FunctionPath { segments, .. },
+            ..
+        } = kind
+        else {
             return false;
         };
-        let Some(id) = target.fun_decl_id() else {
-            return false;
-        };
-        llbc.fn_by_id(id).is_some_and(|fd| {
-            fd.item_meta
-                .source_text
-                .as_deref()
-                .is_some_and(|text| text.starts_with("pub fn new(frame: PyFrame)"))
-        })
+        matches!(segments.as_slice(), [.., owner, name] if owner == "FrameBox" && name == "new")
     }
 
     fn receiver_id(kind: &OpKind) -> Option<u64> {
@@ -4874,7 +4870,7 @@ fn flat_pycall_frame_comes_from_deref_mut() {
             continue;
         }
         for op in &block.operations {
-            if is_frame_box_new(&llbc, &op.kind)
+            if is_frame_box_new(&op.kind)
                 && let Some(var) = &op.result
             {
                 frame_boxes.insert(var.id());

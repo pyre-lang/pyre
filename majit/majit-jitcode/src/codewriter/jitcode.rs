@@ -706,6 +706,11 @@ pub struct DerivedBodyFacts {
     /// guard-capture checks test one bit instead of SipHash-probing the
     /// `IndexSet<usize>`.
     startpoints_bits: OnceLock<Box<[u64]>>,
+    /// Whether a resume at a given instruction start, with a known entry
+    /// argument-array length, can reach a blocker. Indexed by that length;
+    /// each slot holds one `OnceLock` per bytecode offset. Read through
+    /// [`JitCode::descent_resume_blocker_for_entry_len`].
+    descent_resume_blocker_by_entry_len: [OnceLock<Box<[OnceLock<bool>]>>; DESCENT_ENTRY_LEN_SLOTS],
 }
 
 /// How many distinct entry argument-array lengths

@@ -363,10 +363,7 @@ pub struct AbortedWalkImage {
     pub last_exc_value: i64,
     pub raising_exception: bool,
     pub banks: Vec<crate::BlackholeAbortBanks>,
-    /// pyre-object `ROOT_STACK` prefix `[0, len)` captured at latch.
-    /// Walked with the abort banks until `blackhole_from_resumedata`
-    /// (`resume.py`) copies the image.
-    pub shadow_stack: Vec<i64>,
+    pub root_brackets: crate::blackhole::OpenRootBrackets,
 }
 
 /// Fn-pointer view of `pyjitpl.py` `self.metainterp` for a walker that
@@ -11184,7 +11181,7 @@ mod tests {
     fn nonstandard_vable_setfield_writes_live_then_getfield_matches() {
         let mut storage = [-1i64; 4];
         let ptr = storage.as_mut_ptr() as i64;
-        let cpu = LiveFieldCpu;
+        let cpu = LiveMemTestCpu;
         let mut recorder = Trace::new();
         let vable = recorder.record_input_arg(Type::Ref);
         let mut ctx = TraceCtx::new(
@@ -11232,7 +11229,7 @@ mod tests {
         let mut vable = [0usize; 1];
         vable[0] = array.as_mut_ptr() as usize;
         let vable_ptr = vable.as_mut_ptr() as i64;
-        let cpu = LiveFieldCpu;
+        let cpu = LiveMemTestCpu;
         let mut recorder = Trace::new();
         let vable_op = recorder.record_input_arg(Type::Ref);
         let mut ctx = TraceCtx::new(
