@@ -2190,8 +2190,9 @@ pub enum ContextSource {
 }
 
 /// `pyopcode.py PyFrame.handle_bytecode`: `operr.record_context(self.space,
-/// ec)` ahead of `handle_operation_error`. Answers `false` for the internal
-/// `BytecodeCorruption` marker, which is never dispatched to a handler.
+/// ec)` ahead of `handle_operation_error`. Answers `false` when this frame
+/// searches no handler: for the internal `BytecodeCorruption` marker, and for
+/// a MemoryError raised by the materialisation, which replaces `err`.
 #[inline(never)]
 #[majit_macros::dont_look_inside]
 pub fn handle_bytecode_record_context(err: &mut PyError, context_source: ContextSource) -> bool {
@@ -2200,13 +2201,16 @@ pub fn handle_bytecode_record_context(err: &mut PyError, context_source: Context
     if err.kind == crate::PyErrorKind::BytecodeCorruption {
         return false;
     }
-    let mut exc_obj = err.to_exc_object();
+    let exc_obj = err.to_exc_object();
     if exc_obj.is_null() {
-        // `get_w_value` raised MemoryError inside the handler:
-        // `pyopcode.py PyFrame.handle_bytecode` hands it to
-        // `handle_asynchronous_error`, so it replaces `operr`.
+        // The materialisation raised MemoryError. In `pyopcode.py
+        // PyFrame.handle_bytecode` the `except MemoryError` clause is a
+        // sibling of `except OperationError`, so it does not catch an
+        // exception raised inside that handler: MemoryError leaves this
+        // frame without a handler search, and the caller's
+        // `handle_bytecode` catches it.
         *err = crate::runtime_ops::fetch_memory_error();
-        exc_obj = err.to_exc_object();
+        return false;
     }
     if err.exc_object.is_null() {
         err.set_exc_object(exc_obj);

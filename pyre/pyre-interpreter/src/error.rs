@@ -1215,7 +1215,7 @@ pub fn for_each_prebuilt_exception_carrier(mut visit: impl FnMut(PyObjectRef)) {
 /// stores, and an unused `RootScope` would residualise as a symbolic
 /// `gc_roots::push_roots` the descent scan treats as a helper.
 #[inline(never)]
-fn make_pyerror_deferred_t(
+pub(crate) fn make_pyerror_deferred_t(
     kind: PyErrorKind,
     w_type: pyre_object::PyObjectRef,
     fmt_x0: pyre_object::gc_hook::GCREF,
@@ -1638,17 +1638,7 @@ pub unsafe fn pyerror_normalize_exception(
     let space_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(space);
     this.reload(&_roots, handle_slot);
-    // `get_w_value` runs `_compute_value`, whose MemoryError propagates out
-    // of `normalize_exception`. `PyError::get_w_value` has no error channel,
-    // so the computation runs here first.
-    if this.has_deferred_fmt() {
-        let computed = this.ensure_deferred_computed();
-        this.reload(&_roots, handle_slot);
-        if !computed {
-            return Err(crate::runtime_ops::fetch_memory_error());
-        }
-    }
-    let w_value = this.get_w_value(pyre_object::gc_roots::shadow_stack_get(space_slot));
+    let w_value = this.get_w_value(pyre_object::gc_roots::shadow_stack_get(space_slot))?;
     w_type = pyre_object::gc_roots::shadow_stack_get(type_slot);
     // The traceback is attached once, after the constructor ran, by
     // `copy_application_traceback_to_w` below: it reads the carrier's
@@ -3356,28 +3346,33 @@ impl PyError {
     /// message when the field is still null (`space.newtext`). Does not
     /// instantiate `w_type`; that is [`Self::normalize_exception`].
     ///
-    /// No error channel: when `_compute_value` cannot allocate, MemoryError
-    /// stays published, `_w_value` stays unset and this answers `None`.
-    pub fn get_w_value(&mut self, _space: PyObjectRef) -> PyObjectRef {
+    /// A MemoryError of `_compute_value` or `space.newtext` propagates and
+    /// `_w_value` stays unset. An error with neither a value nor a message
+    /// answers `None`.
+    pub fn get_w_value(&mut self, _space: PyObjectRef) -> Result<PyObjectRef, PyError> {
         let _ = _space;
         if !self.exc_object.is_null() {
-            return self.exc_object;
+            return Ok(self.exc_object);
         }
         // `error.py OperationError.get_w_value`: `_compute_value` then
         // `space.newtext`. A deferred `%T` fills `message` on this first read.
         let _roots = pyre_object::gc_roots::push_roots();
         let handle_slot = self.pin(&_roots);
-        if self.has_deferred_fmt() {
-            let _ = self.ensure_deferred_computed();
-        }
+        let computed = !self.has_deferred_fmt() || self.ensure_deferred_computed();
         self.reload(&_roots, handle_slot);
+        if !computed {
+            return Err(crate::runtime_ops::fetch_memory_error());
+        }
         if !self.has_stored_message() {
-            return pyre_object::w_none();
+            return Ok(pyre_object::w_none());
         }
         let w_value = self.wrap_display_message_str();
         self.reload(&_roots, handle_slot);
+        if w_value.is_null() {
+            return Err(crate::runtime_ops::fetch_memory_error());
+        }
         self.set_exc_object(w_value);
-        self.exc_object
+        Ok(self.exc_object)
     }
 
     /// Convert to a W_BaseException for pushing onto the value stack.
@@ -8066,7 +8061,7 @@ mod tests {
             "100%% of %T is 50%%",
             "%%%s%%",
             "%s leads",
-            "trails %R",
+            "trails %T",
             "%T",
             "caf\u{e9} \"%s\" \\ tail",
             // The formats of the converted sites.
@@ -8180,7 +8175,7 @@ mod tests {
         let computed = err.message;
         assert_eq!(err.message_text(), want);
         let exc = err.to_exc_object();
-        let w_value = err.get_w_value(pyre_object::PY_NULL);
+        let w_value = err.get_w_value(pyre_object::PY_NULL).expect("get_w_value");
         assert_eq!(w_value, exc);
         assert_eq!(err.render_exception(), format!("TypeError: {want}"));
         assert_eq!(err.message, computed);
@@ -8245,7 +8240,16 @@ mod tests {
             assert_eq!(raised.kind, PyErrorKind::MemoryError);
             assert!(!published());
 
-            // A caller that returns `Result` raises it.
+            // `get_w_value` raises it and leaves `_w_value` unset.
+            let raised = err
+                .get_w_value(pyre_object::PY_NULL)
+                .expect_err("_compute_value raised MemoryError");
+            assert_eq!(raised.kind, PyErrorKind::MemoryError);
+            assert!(!published());
+            assert!(err.exc_object.is_null());
+            assert!(err.has_deferred_fmt());
+
+            // So does its caller.
             let raised = err
                 .normalize_exception(pyre_object::PY_NULL)
                 .expect_err("_compute_value raised MemoryError");
@@ -8258,6 +8262,19 @@ mod tests {
             assert!(err.has_deferred_fmt());
             assert!(err.to_exc_object().is_null());
             assert!(published());
+            assert!(err.has_deferred_fmt());
+            let _ = crate::runtime_ops::rpyexc_fetch_exception();
+
+            // `pyopcode.py PyFrame.handle_bytecode`: MemoryError raised inside
+            // the `except OperationError` handler leaves this frame.
+            let mut in_flight = err.clone();
+            assert!(!crate::eval::handle_bytecode_record_context(
+                &mut in_flight,
+                crate::eval::ContextSource::GeneratorChain,
+            ));
+            assert_eq!(in_flight.kind, PyErrorKind::MemoryError);
+            assert_ne!(in_flight.as_raw(), err.as_raw());
+            assert!(!published());
             assert!(err.has_deferred_fmt());
         }
         assert_eq!(err.message_text(), "expected a nonnegative input, got -1.1");
@@ -8698,7 +8715,7 @@ mod tests {
             "type name must not contain null characters",
         );
         let message = err.message;
-        let w_value = err.get_w_value(pyre_object::PY_NULL);
+        let w_value = err.get_w_value(pyre_object::PY_NULL).expect("get_w_value");
         assert_eq!(
             unsafe { pyre_object::unicodeobject::w_str_storage(w_value) }
                 as pyre_object::gc_hook::GCREF,
@@ -8752,7 +8769,7 @@ mod tests {
             rustpython_wtf8::Wtf8Buf::from_string(want.to_string())
         );
         assert_eq!(err.render_exception(), format!("TypeError: {want}"));
-        let w_value = err.get_w_value(pyre_object::PY_NULL);
+        let w_value = err.get_w_value(pyre_object::PY_NULL).expect("get_w_value");
         let text = crate::baseobjspace::text_w(w_value).expect("text_w");
         assert_eq!(text, want);
     }

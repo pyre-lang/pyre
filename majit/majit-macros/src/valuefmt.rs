@@ -13,8 +13,8 @@ use syn::{Expr, ExprCall, LitStr, Token};
 /// `error.py _FMTS`.
 const FMTS: &str = "8NRSTds";
 
-/// The conversions a carrier with one stored operand computes from it.
-const DEFERRED_FMTS: &str = "RTs";
+/// The conversions a call site defers through its format literal.
+const DEFERRED_FMTS: &str = "Ts";
 
 /// `callee(leading, ...), "format", operand, ...`
 struct SplitValuefmt {
@@ -98,7 +98,7 @@ pub(crate) fn expand_split_valuefmt(
     };
     if !DEFERRED_FMTS.contains(*format) {
         return Err(error(format!(
-            "%{format} is not computed from a stored operand (only %R, %T and %s are)"
+            "%{format} is not a deferred conversion (only %T and %s are)"
         )));
     }
     let code = proc_macro2::Literal::byte_character(*format as u8);
@@ -133,8 +133,8 @@ mod tests {
                 quote!(f(x, b's', "", " leads")),
             ),
             (
-                quote!(f(a), "trails %R", x),
-                quote!(f(a, x, b'R', "trails ", "")),
+                quote!(f(a), "trails %T", x),
+                quote!(f(a, x, b'T', "trails ", "")),
             ),
             (
                 quote!(f(a), "100%% of %T is 50%%", x),
@@ -168,7 +168,11 @@ mod tests {
             ),
             (
                 quote!(f(a), "%d", x),
-                "%d is not computed from a stored operand (only %R, %T and %s are)",
+                "%d is not a deferred conversion (only %T and %s are)",
+            ),
+            (
+                quote!(f(a), "%R", x),
+                "%R is not a deferred conversion (only %T and %s are)",
             ),
         ];
         for (input, want) in cases {

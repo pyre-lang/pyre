@@ -1555,7 +1555,9 @@ mod tests {
             )
         };
         assert_eq!(
-            from_cell.get_w_value(pyre_object::PY_NULL) as usize,
+            from_cell
+                .get_w_value(pyre_object::PY_NULL)
+                .expect("a stored message needs no computation") as usize,
             via_adapter as usize
         );
     }

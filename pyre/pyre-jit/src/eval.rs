@@ -10674,15 +10674,17 @@ fn finish_generatorentry_after_walk_abort(
 /// Exception word from a jd2 FINISH, including `StopIteration`.
 fn portal_error_from_exc_ref(exc: i64) -> Option<pyre_interpreter::error::PyError> {
     // `warmspot.py handle_jitexception` raises the GCREF the producer
-    // still holds. Pin the argument before `from_exc_cell` (it
-    // allocates). Do not read `BH_LAST_EXC_VALUE` or `GUARD_EXC_VALUE`:
-    // those cells may hold a different pending exception.
+    // still holds. Pin the argument before `pyerror_from_rpyexc_value` (it
+    // allocates; the low-level MemoryError becomes a fresh
+    // `OperationError(w_MemoryError, w_None)`). Do not read
+    // `BH_LAST_EXC_VALUE` or `GUARD_EXC_VALUE`: those cells may hold a
+    // different pending exception.
     if exc == 0 {
         return None;
     }
     let _roots = pyre_object::gc_roots::push_roots();
     let live = pyre_object::gc_roots::pin_root(exc as pyre_object::PyObjectRef);
-    Some(unsafe { pyre_interpreter::error::PyError::from_exc_cell(live) })
+    Some(pyre_interpreter::pyerror_from_rpyexc_value(live))
 }
 
 /// `warmstate.py maybe_compile_and_run` at the portal's merge point: the
@@ -12494,9 +12496,9 @@ fn unpack_result_from_blackhole(
     match outcome {
         JitException::DoneWithThisFrameRef(value) => Ok(value.0 as pyre_object::PyObjectRef),
         JitException::DoneWithThisFrameVoid => Ok(items),
-        JitException::ExitFrameWithExceptionRef(value) => Err(unsafe {
-            pyre_interpreter::error::PyError::from_exc_object(value.0 as pyre_object::PyObjectRef)
-        }),
+        JitException::ExitFrameWithExceptionRef(value) => Err(
+            pyre_interpreter::pyerror_from_rpyexc_value(value.0 as pyre_object::PyObjectRef),
+        ),
         JitException::ContinueRunningNormally(_) => {
             pyre_interpreter::unpackiterable_portal(greenkey, w_iterator, items)
         }
@@ -13114,20 +13116,20 @@ fn drive_list_extend_trace(
                 Ok((majit_metainterp::blackhole::BhReturnType::Int, result)) => Some(Ok(result)),
                 Ok(_) => None,
                 Err(failure) => match failure.into_exception() {
-                    JitException::ExitFrameWithExceptionRef(value) => Some(Err(unsafe {
-                        pyre_interpreter::PyError::from_exc_object(
+                    JitException::ExitFrameWithExceptionRef(value) => {
+                        Some(Err(pyre_interpreter::pyerror_from_rpyexc_value(
                             value.0 as pyre_object::PyObjectRef,
-                        )
-                    })),
+                        )))
+                    }
                     other => {
                         panic!("jd3 cancel_tracing CRN re-entry: unexpected portal exit {other:?}")
                     }
                 },
             },
             JitException::DoneWithThisFrameInt(i) => Some(Ok(*i)),
-            JitException::ExitFrameWithExceptionRef(value) => Some(Err(unsafe {
-                pyre_interpreter::PyError::from_exc_object(value.0 as pyre_object::PyObjectRef)
-            })),
+            JitException::ExitFrameWithExceptionRef(value) => Some(Err(
+                pyre_interpreter::pyerror_from_rpyexc_value(value.0 as pyre_object::PyObjectRef),
+            )),
             other => panic!("jd3 cancel_tracing: unexpected portal exit {other:?}"),
         }
     } else {
@@ -13421,11 +13423,9 @@ fn drive_filter_trace(
                 Ok(_) => {}
                 Err(failure) => match failure.into_exception() {
                     JitException::ExitFrameWithExceptionRef(value) => {
-                        produced = Some(Err(unsafe {
-                            pyre_interpreter::error::PyError::from_exc_object(
-                                value.0 as pyre_object::PyObjectRef,
-                            )
-                        }));
+                        produced = Some(Err(pyre_interpreter::pyerror_from_rpyexc_value(
+                            value.0 as pyre_object::PyObjectRef,
+                        )));
                     }
                     other => {
                         panic!("jd5 cancel_tracing CRN re-entry: unexpected portal exit {other:?}")
@@ -13438,11 +13438,9 @@ fn drive_filter_trace(
                 }
             }
             JitException::ExitFrameWithExceptionRef(value) => {
-                produced = Some(Err(unsafe {
-                    pyre_interpreter::error::PyError::from_exc_object(
-                        value.0 as pyre_object::PyObjectRef,
-                    )
-                }));
+                produced = Some(Err(pyre_interpreter::pyerror_from_rpyexc_value(
+                    value.0 as pyre_object::PyObjectRef,
+                )));
             }
             other => panic!(
                 "jd5 cancel_tracing: unexpected portal exit {other:?} residual {}",
@@ -14072,11 +14070,11 @@ fn drive_unpack_into_trace(
                     Ok((majit_metainterp::blackhole::BhReturnType::Void, _)) => Some(Ok(())),
                     Ok(_) => None,
                     Err(failure) => match failure.into_exception() {
-                        JitException::ExitFrameWithExceptionRef(value) => Some(Err(unsafe {
-                            pyre_interpreter::PyError::from_exc_object(
+                        JitException::ExitFrameWithExceptionRef(value) => {
+                            Some(Err(pyre_interpreter::pyerror_from_rpyexc_value(
                                 value.0 as pyre_object::PyObjectRef,
-                            )
-                        })),
+                            )))
+                        }
                         other => panic!(
                             "jd6 cancel_tracing CRN re-entry: unexpected portal exit {other:?}"
                         ),
@@ -14084,9 +14082,9 @@ fn drive_unpack_into_trace(
                 }
             }
             JitException::DoneWithThisFrameVoid => Some(Ok(())),
-            JitException::ExitFrameWithExceptionRef(value) => Some(Err(unsafe {
-                pyre_interpreter::PyError::from_exc_object(value.0 as pyre_object::PyObjectRef)
-            })),
+            JitException::ExitFrameWithExceptionRef(value) => Some(Err(
+                pyre_interpreter::pyerror_from_rpyexc_value(value.0 as pyre_object::PyObjectRef),
+            )),
             other => panic!("jd6 cancel_tracing: unexpected portal exit {other:?}"),
         }
     } else {
@@ -14525,11 +14523,9 @@ fn sortkey_result_from_blackhole(
             pyre_interpreter::call::SortkeyMergeOutcome::Finished(Ok(0))
         }
         JitException::ExitFrameWithExceptionRef(value) => {
-            pyre_interpreter::call::SortkeyMergeOutcome::Finished(Err(unsafe {
-                pyre_interpreter::error::PyError::from_exc_object(
-                    value.0 as pyre_object::PyObjectRef,
-                )
-            }))
+            pyre_interpreter::call::SortkeyMergeOutcome::Finished(Err(
+                pyre_interpreter::pyerror_from_rpyexc_value(value.0 as pyre_object::PyObjectRef),
+            ))
         }
         JitException::ContinueRunningNormally(args) => {
             sortkey_continue_reds_outcome(&args.red_int, &args.red_ref)
@@ -18212,9 +18208,10 @@ fn finish_concrete_raise_error(value: pyre_jit_trace::state::ConcreteValue) -> P
         unreachable!("FinishConcrete::Raise must hold a concrete Ref")
     };
     debug_assert!(!exc_ref.is_null());
-    // `ConcreteValue` is a Copy of a walked holder. `from_exc_cell`
-    // allocates (`error.rs` carrier construction); pin the live address
-    // (`shadowstack.py` `push_roots`, `portal_error_from_exc_ref`).
+    // `ConcreteValue` is a Copy of a walked holder.
+    // `pyerror_from_rpyexc_value` allocates (`error.rs` carrier
+    // construction); pin the live address (`shadowstack.py` `push_roots`,
+    // `portal_error_from_exc_ref`).
     // Prefer `FBW_FINISH_CONCRETE` (the walk's rooted Raise); otherwise
     // the carried exception. `GUARD_EXC_VALUE` is the guard's grab and
     // can name an exception that a resumed except-body already replaced
@@ -18230,7 +18227,7 @@ fn finish_concrete_raise_error(value: pyre_jit_trace::state::ConcreteValue) -> P
     let live = from_fbw.unwrap_or(exc_ref);
     let _roots = pyre_object::gc_roots::push_roots();
     let pinned = pyre_object::gc_roots::pin_root(live);
-    let err = unsafe { PyError::from_exc_cell(pinned) };
+    let err = pyre_interpreter::pyerror_from_rpyexc_value(pinned);
     if from_fbw.is_some() {
         pyre_jit_trace::jitcode_dispatch::fbw_finish_concrete_reset();
     }
@@ -18998,7 +18995,7 @@ fn execute_assembler(
                         )));
                     }
                 };
-                let err = unsafe { pyre_interpreter::PyError::from_exc_cell(exc_ref) };
+                let err = pyre_interpreter::pyerror_from_rpyexc_value(exc_ref);
                 // warmspot.py:998-1005 — hand the compiled-code exception to
                 // this frame's exception table before propagating it out, so a
                 // same-frame `try`/`except` (e.g. around an allocating loop that
@@ -20188,7 +20185,7 @@ fn handle_jit_outcome(
                         )));
                     }
                 };
-                let err = unsafe { pyre_interpreter::PyError::from_exc_cell(exc_ref) };
+                let err = pyre_interpreter::pyerror_from_rpyexc_value(exc_ref);
                 // warmspot.py:998-1005 — deliver to this frame's exception table
                 // (resume at the handler on a match) rather than propagating
                 // straight out, so a same-frame try/except catches a
@@ -23220,6 +23217,29 @@ mod tests {
             filter_finish_ref(pyre_jit_trace::state::ConcreteValue::Ref(ptr)),
             Some(ptr)
         );
+    }
+
+    /// `pyopcode.py handle_asynchronous_error`: the interpreter never holds
+    /// the low-level MemoryError instance; any other carrier is unchanged.
+    #[test]
+    fn exit_frame_words_reach_the_interpreter_without_the_ll_memory_error() {
+        use pyre_interpreter::error::memory_error_carrier_for_raise;
+        use pyre_interpreter::{PyError, PyErrorKind};
+        let _test_gil = crate::TestGilGuard::acquire();
+        pyre_interpreter::typedef::init_typeobjects();
+        pyre_interpreter::test_hooks::install_hash_hook();
+        let carrier = memory_error_carrier_for_raise();
+        let singleton = pyre_object::interp_exceptions::memory_error_singleton();
+        let err = portal_error_from_exc_ref(carrier as i64).expect("a live exception word");
+        assert_eq!(err.kind, PyErrorKind::MemoryError);
+        assert_ne!(err.as_gc_ref(), carrier);
+        assert_ne!(err.exc_object, singleton);
+
+        let mut ordinary = PyError::new(PyErrorKind::ValueError, "x");
+        let _ = ordinary.to_exc_object();
+        let word = ordinary.as_gc_ref();
+        let err = portal_error_from_exc_ref(word as i64).expect("a live exception word");
+        assert_eq!(err.as_gc_ref(), word);
     }
 
     #[test]

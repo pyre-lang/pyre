@@ -3862,7 +3862,13 @@ pub fn blackhole_resume_via_rd_numb<'df>(
                 release_bh_rd(bh);
                 let Some(mut caller_bh) = caller else {
                     drain_backend_jit_exc();
-                    return BlackholeResult::ExitFrameWithExceptionRef(err);
+                    // The interpreter takes this error. `pyopcode.py
+                    // handle_asynchronous_error`: the low-level MemoryError
+                    // becomes a fresh `OperationError(w_MemoryError,
+                    // w_None)`; an ordinary carrier is the same object.
+                    return BlackholeResult::ExitFrameWithExceptionRef(
+                        pyre_interpreter::pyerror_from_rpyexc_value(roots.get(exc_slot)),
+                    );
                 };
                 caller_bh.last_opcode_position = caller_bh.position;
                 if caller_bh.handle_exception_in_frame(exc_value) {
