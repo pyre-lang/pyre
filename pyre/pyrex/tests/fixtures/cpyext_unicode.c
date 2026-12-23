@@ -335,7 +335,186 @@ static PyObject *u_join(PyObject *self, PyObject *arg)
     return joined;
 }
 
+/* Everything C can read off a `str`, each value by its field and by the
+   exported function of the same name: `(kind, ascii, points, utf8)`. */
+static PyObject *u_view(PyObject *self, PyObject *arg)
+{
+    (void)self;
+    if (!PyUnicode_Check(arg)) {
+        PyErr_SetString(PyExc_TypeError, "view() wants a str");
+        return NULL;
+    }
+    Py_ssize_t length = PyUnicode_GET_LENGTH(arg);
+    int kind = PyUnicode_KIND(arg);
+    void *data = PyUnicode_DATA(arg);
+    if ((PyUnicode_GetLength)(arg) != length || (PyUnicode_KIND)(arg) != kind
+        || (PyUnicode_DATA)(arg) != data
+        || (PyUnicode_IS_ASCII)(arg) != PyUnicode_IS_ASCII(arg)
+        || (PyUnicode_MAX_CHAR_VALUE)(arg) != PyUnicode_MAX_CHAR_VALUE(arg)
+        || PyUnicode_READ(kind, data, length) != 0) {
+        PyErr_SetString(PyExc_SystemError, "the fields and the calls do not agree");
+        return NULL;
+    }
+    Py_ssize_t size = -1;
+    const char *utf8 = PyUnicode_AsUTF8AndSize(arg, &size);
+    if (utf8 == NULL) {
+        return NULL;
+    }
+    if (PyUnicode_AsUTF8(arg) != utf8 || utf8[size] != '\0'
+        || (PyUnicode_IS_ASCII(arg) && (const void *)utf8 != data)) {
+        PyErr_SetString(PyExc_SystemError, "the UTF-8 form is not one buffer");
+        return NULL;
+    }
+    PyObject *points = PyList_New(length);
+    if (points == NULL) {
+        return NULL;
+    }
+    for (Py_ssize_t index = 0; index < length; index++) {
+        PyObject *point = PyLong_FromUnsignedLong(PyUnicode_READ(kind, data, index));
+        if (point == NULL) {
+            Py_DECREF(points);
+            return NULL;
+        }
+        PyList_SET_ITEM(points, index, point);
+    }
+    return Py_BuildValue("(iINy#)", kind, PyUnicode_IS_ASCII(arg), points, utf8, size);
+}
+
+/* Where the code points and the UTF-8 form sit, and whether the first are in
+   the object's own block. */
+static PyObject *u_addresses(PyObject *self, PyObject *arg)
+{
+    (void)self;
+    const char *utf8 = PyUnicode_AsUTF8(arg);
+    if (utf8 == NULL) {
+        return NULL;
+    }
+    return Py_BuildValue("(NNi)", PyLong_FromVoidPtr(PyUnicode_DATA(arg)),
+                         PyLong_FromVoidPtr((void *)utf8),
+                         (int)PyUnicode_IS_COMPACT(arg));
+}
+
+/* `tp_alloc` for `str` or a type derived from it: empty, or given a one-byte
+   buffer of its own.  `init` stamps it again with `PyObject_Init`. */
+static PyObject *u_alloc(PyObject *self, PyObject *args)
+{
+    (void)self;
+    PyTypeObject *tp;
+    const char *text;
+    Py_ssize_t size;
+    int init;
+    if (!PyArg_ParseTuple(args, "O!y#i", &PyType_Type, &tp, &text, &size, &init)) {
+        return NULL;
+    }
+    PyObject *out = tp->tp_alloc(tp, 0);
+    if (out == NULL) {
+        return NULL;
+    }
+    if (init) {
+        out = PyObject_Init(out, tp);
+    }
+    if (!PyUnicode_Check(out) || PyUnicode_CheckExact(out) != (tp == &PyUnicode_Type)
+        || PyUnicode_GET_LENGTH(out) != 0) {
+        Py_DECREF(out);
+        PyErr_SetString(PyExc_SystemError, "an allocated str reads as something else");
+        return NULL;
+    }
+    if (size != 0) {
+        char *data = PyMem_Malloc((size_t)size + 1);
+        if (data == NULL) {
+            Py_DECREF(out);
+            return PyErr_NoMemory();
+        }
+        memcpy(data, text, (size_t)size + 1);
+        ((PyUnicodeObject *)out)->data.any = data;
+        ((PyASCIIObject *)out)->length = size;
+        ((PyASCIIObject *)out)->state.ascii = 0;
+    }
+    return out;
+}
+
+/* A type derived from `str` whose deallocator reads the string it is taking
+   down, and the last one a deallocator read. */
+static char dying_utf8[64];
+static Py_ssize_t dying_size = -1;
+static Py_UCS4 dying_first;
+
+static void dying_dealloc(PyObject *self)
+{
+    PyTypeObject *tp = Py_TYPE(self);
+    Py_ssize_t size = 0;
+    const char *utf8 = PyUnicode_AsUTF8AndSize(self, &size);
+    dying_size = -1;
+    if (utf8 == NULL) {
+        PyErr_Clear();
+    } else if (size <= (Py_ssize_t)sizeof(dying_utf8)) {
+        memcpy(dying_utf8, utf8, (size_t)size);
+        dying_size = size;
+    }
+    dying_first = PyUnicode_GET_LENGTH(self) == 0 ? 0 : PyUnicode_READ_CHAR(self, 0);
+    tp->tp_free(self);
+}
+
+static PyType_Slot dying_slots[] = {
+    {Py_tp_base, (void *)&PyUnicode_Type},
+    {Py_tp_dealloc, (void *)dying_dealloc},
+    {0, NULL},
+};
+
+static PyType_Spec dying_spec = {
+    "cpyext_unicode.DyingStr",
+    0,
+    0,
+    Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
+    dying_slots,
+};
+
+static PyObject *u_dying_type(PyObject *self, PyObject *unused)
+{
+    (void)self; (void)unused;
+    return PyType_FromSpec(&dying_spec);
+}
+
+/* `(utf8, first code point)`, taken so the next one is told apart. */
+static PyObject *u_dying_seen(PyObject *self, PyObject *unused)
+{
+    (void)self; (void)unused;
+    if (dying_size < 0) {
+        Py_RETURN_NONE;
+    }
+    PyObject *seen = Py_BuildValue("(y#I)", dying_utf8, dying_size, dying_first);
+    dying_size = -1;
+    return seen;
+}
+
+/* A string dropped before anything read it as a value, of each width. */
+static PyObject *u_unread(PyObject *self, PyObject *unused)
+{
+    (void)self; (void)unused;
+    static const Py_UCS4 widths[] = {0x7f, 0xff, 0xffff, 0x10ffff};
+    for (int index = 0; index < 4; index++) {
+        PyObject *out = PyUnicode_New(3, widths[index]);
+        if (out == NULL) {
+            return NULL;
+        }
+        Py_DECREF(out);
+    }
+    if (PyUnicode_New(PY_SSIZE_T_MAX, 0x10ffff) != NULL
+        || !PyErr_ExceptionMatches(PyExc_MemoryError)) {
+        PyErr_SetString(PyExc_SystemError, "PyUnicode_New made a string of any size");
+        return NULL;
+    }
+    PyErr_Clear();
+    Py_RETURN_NONE;
+}
+
 static PyMethodDef methods[] = {
+    {"view", u_view, METH_O, "a str by its fields, its calls and its UTF-8 form"},
+    {"addresses", u_addresses, METH_O, "where the code points and the UTF-8 form sit"},
+    {"alloc", u_alloc, METH_VARARGS, "tp_alloc of a str"},
+    {"dying_type", u_dying_type, METH_NOARGS, "a str subtype that reads itself as it dies"},
+    {"dying_seen", u_dying_seen, METH_NOARGS, "what the last deallocator read"},
+    {"unread", u_unread, METH_NOARGS, "strings dropped before they are values"},
     {"pairs", u_pairs, METH_NOARGS, "a new string as a dict key and value"},
     {"join", u_join, METH_O, "a new string as the right operand of +"},
     {"escape", u_escape, METH_O, "escape '<' through the canonical representation"},

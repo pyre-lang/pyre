@@ -519,6 +519,26 @@ for kind in (bytes, BytesKind):
         payload, size, terminated, back = m.bytes_view(value)
         assert (payload, size, terminated) == (text, len(text), 1), (kind, payload, size)
         assert back is value, (kind, text)
+# A buffer a class defines itself is the one that is asked for.
+class OwnBuffer(bytes):
+    released = 0
+    def __buffer__(self, flags):
+        return memoryview(b'its own')
+    def __release_buffer__(self, view):
+        OwnBuffer.released += 1
+class NoBuffer(bytes):
+    def __buffer__(self, flags):
+        raise ValueError('not now')
+assert m.bytes_buffer(b'pay\0load') == (b'pay\0load', 1)
+assert m.bytes_buffer(BytesKind(b'pay\0load')) == (b'pay\0load', 1)
+assert m.bytes_buffer(OwnBuffer(b'payload')) == (b'its own', 0)
+assert OwnBuffer.released == 1, OwnBuffer.released
+try:
+    m.bytes_buffer(NoBuffer(b'payload'))
+except ValueError as error:
+    assert str(error) == 'not now'
+else:
+    raise AssertionError('the class was not asked for its buffer')
 for other in ('text', bytearray(b'abc'), 7):
     try:
         m.bytes_view(other)

@@ -101,4 +101,65 @@ rows, refused_kind = u.from_nothing()
 assert rows == ['', '', '', ''], rows
 assert refused_kind == ('SystemError', 'invalid kind'), refused_kind
 
+# ── the fields a mirror carries ─────────────────────────────────────────
+import gc
+
+class Kind(str):
+    pass
+
+texts = ['', 'abc', 'a\0b', 'na\xefve', '\xff' * 40, '\u3053\u3093', '\uffff\0x',
+         'a\U0001f363', 'x' * 5000, '\u3042' * 3000]
+for text in texts:
+    width = max(map(ord, text), default=0)
+    kind = 1 if width < 0x100 else 2 if width < 0x10000 else 4
+    expected = (kind, int(width < 0x80), [ord(c) for c in text], text.encode())
+    for value in (text, Kind(text)):
+        assert u.view(value) == expected, (type(value), text[:9])
+        assert u.shape(value)[3] == len(text)
+        assert u.view(value) == expected
+for bad in ('\ud800', 'ab\udfff\U0001f363'):
+    # A lone surrogate is a code point like any other and has no UTF-8 form.
+    assert u.shape(bad)[3] == len(bad) and u.first_point(bad) == ord(bad[0])
+    for _ in range(2):
+        try:
+            u.view(bad)
+        except UnicodeEncodeError:
+            pass
+        else:
+            raise AssertionError('a surrogate was encoded')
+
+# Both addresses hold for as long as the object does, whatever the collector
+# moves meanwhile.
+held = ['held by the list', 'h\xe9ld', '\u3053\u3093', Kind('held too'), Kind('h\xe9ld')]
+before = [u.addresses(value) for value in held]
+assert [entry[2] for entry in before] == [1, 1, 0, 0, 0], before
+for _ in range(3):
+    junk = ['%d junk' % i for i in range(2000)]
+    gc.collect()
+    assert [u.addresses(value) for value in held] == before
+del junk
+
+# ── a string tp_alloc hands out ─────────────────────────────────────────
+for init in (0, 1):
+    for tp in (str, Kind):
+        for data in (b'', b'plain', b'caf\xe9'):
+            made = u.alloc(tp, data, init)
+            assert type(made) is tp, (tp, type(made))
+            assert made == data.decode('latin-1'), (tp, made)
+            assert hash(made) == hash(data.decode('latin-1'))
+            assert u.view(made)[2] == list(data), made
+made.note = 'kept'
+assert made.note == 'kept'
+
+# ── a string read by its own deallocator, and one never read ───────────
+Dying = u.dying_type()
+for text in ('payload', 'p\xe9y', '\u3053\u3093'):
+    gone = Dying(text)
+    assert u.view(gone)[3] == text.encode()
+    del gone
+    for _ in range(3):
+        gc.collect()
+    assert u.dying_seen() == (text.encode(), ord(text[0])), text
+u.unread()
+
 print('cpyext-unicode-ok')

@@ -38,11 +38,9 @@ typedef struct PyType_Slot PyType_Slot;
 typedef struct PyType_Spec PyType_Spec;
 typedef struct PySlot PySlot;
 typedef struct Py_buffer Py_buffer;
-/* Neither an `int` nor a `str` is a distinct object here, so the reference
-   header's `PyLongObject` and `PyUnicodeObject` are the ordinary mirror under
-   their upstream names. */
+/* An `int` is not a distinct object here, so the reference header's
+   `PyLongObject` is the ordinary mirror under its upstream name. */
 typedef PyObject PyLongObject;
-typedef PyObject PyUnicodeObject;
 typedef void (*PyCapsule_Destructor)(PyObject *);
 /* The buffer a `str` is written into piece by piece.  Opaque: only this
    runtime ever looks inside one. */

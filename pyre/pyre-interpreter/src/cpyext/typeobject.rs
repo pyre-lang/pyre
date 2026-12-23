@@ -755,6 +755,7 @@ fn mirror_basicsize(w_type: PyObjectRef) -> isize {
         super::cdatetime::basicsize(w_type),
         super::complexobject::basicsize(w_type),
         super::bytesobject::basicsize(w_type),
+        super::unicodeobject::basicsize(w_type),
         super::methodobject::basicsize(w_type),
         super::structobject::basicsize(w_type),
         descriptor_basicsize(w_type),
@@ -2234,7 +2235,13 @@ fn fill_interpreter_slots(mirror: *mut CPyTypeObject, w_type: PyObjectRef) {
             .is_some_and(|(owner, _)| owner == w_type),
         false => super::buffer::declares_buffer(w_type),
     };
-    if exports_buffer {
+    if std::ptr::eq(mirror, &raw mut PyBytes_Type) {
+        (buffer_entry!(bf_getbuffer).write)(
+            mirror,
+            w_type,
+            super::buffer::bytes_getbuffer as *const c_void,
+        );
+    } else if exports_buffer {
         for (function, access) in [
             (
                 super::buffer::interp_bf_getbuffer as *const c_void,
@@ -7332,6 +7339,14 @@ pub unsafe extern "C" fn PyType_GenericAlloc(
         }
         return raw;
     }
+    if super::unicodeobject::is_str_type(tp) {
+        // So is a `str`'s value, which the caller puts in the block's fields.
+        let raw = super::unicodeobject::allocate(tp, 0);
+        if raw.is_null() {
+            return unsafe { super::pyerrors::PyErr_NoMemory() };
+        }
+        return raw;
+    }
     let roots = pyre_object::gc_roots::push_roots();
     let type_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = roots.pin_root(w_type);
@@ -7440,7 +7455,7 @@ unsafe extern "C" fn object_dealloc(object: *mut CPyObject) {
 /// is the other supported spelling of the same allocation, so the interpreter
 /// object it stands for is created here and linked to it: the count it leaves
 /// with is the link share plus the one reference the caller now owns.  A `bytes`
-/// block stays unlinked until it is read as a value.
+/// or `str` block stays unlinked until it is read as a value.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PyObject_Init(
     object: *mut CPyObject,
@@ -7466,6 +7481,10 @@ pub unsafe extern "C" fn PyObject_Init(
     if super::bytesobject::is_bytes_type(tp) {
         // As in `PyType_GenericAlloc`: the payload is still to be written.
         unsafe { super::bytesobject::init_unlinked(object) };
+        return object;
+    }
+    if super::unicodeobject::is_str_type(tp) {
+        unsafe { super::unicodeobject::init_unlinked(object) };
         return object;
     }
     let w_type = interpreter_type(tp);

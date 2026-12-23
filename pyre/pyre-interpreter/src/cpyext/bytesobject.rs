@@ -42,9 +42,9 @@ const _: () = {
 };
 
 /// The payload may still be written: nothing has read the block as a value.
-const SSTATE_NOT_INTERNED: c_int = 0;
+const SSTATE_NOT_INTERNED: c_int = pyobject::UNREALIZED as c_int;
 /// The payload is what the interpreter object holds.
-const SSTATE_INTERNED_MORTAL: c_int = 1;
+const SSTATE_INTERNED_MORTAL: c_int = pyobject::REALIZED as c_int;
 
 /// What `tp_basicsize` a synthesized mirror of `w_type` carries --
 /// `bytesobject.py init_bytesobject`'s `basestruct=PyBytesObject.TO` for
@@ -182,7 +182,9 @@ pub(super) fn attach(raw: *mut CPyObject, w_obj: PyObjectRef) {
     let data = unsafe { pyre_object::bytesobject::w_bytes_data(w_obj) };
     let py_str = raw as *mut CPyBytesObject;
     unsafe {
-        debug_assert_eq!((*py_str).ob_base.ob_size, data.len() as isize);
+        // `bytes_attach`'s "bytes_attach called on object with ob_size %d but
+        // trying to store %d": what follows writes that much of the block.
+        assert!((*py_str).ob_base.ob_size >= data.len() as isize);
         let sval = ob_sval(raw);
         std::ptr::copy_nonoverlapping(data.as_ptr() as *const c_char, sval, data.len());
         *sval.add(data.len()) = 0;
@@ -240,18 +242,16 @@ pub(super) fn realize_pending(raw: *mut CPyObject) {
     };
     let py_str = raw as *mut CPyBytesObject;
     let sstate = unsafe { AtomicI32::from_ptr(&raw mut (*py_str).ob_sstate) };
-    // Of two threads reading the block as a value at once, one builds. A block
-    // whose object the collector has freed is past this state too, and is not
-    // given a second one.
-    if sstate
-        .compare_exchange(
-            SSTATE_NOT_INTERNED,
-            SSTATE_INTERNED_MORTAL,
+    let claimed = pyobject::claim_realize(|| {
+        let found = sstate.compare_exchange(
+            pyobject::UNREALIZED as c_int,
+            pyobject::REALIZING as c_int,
             Ordering::AcqRel,
             Ordering::Acquire,
-        )
-        .is_err()
-    {
+        );
+        found.unwrap_or_else(|found| found) as u8
+    });
+    if !claimed {
         return;
     }
     // The block does not move, so the payload is read where it lies across the
@@ -271,6 +271,7 @@ pub(super) fn realize_pending(raw: *mut CPyObject) {
     unsafe { (*py_str).ob_shash = crate::builtins::hash_buffer(data) as isize };
     let refcnt = unsafe { (*raw).ob_refcnt };
     pyobject::link_allocated(w_obj, raw, pyobject::REFCNT_FROM_PYPY + refcnt);
+    sstate.store(SSTATE_INTERNED_MORTAL, Ordering::Release);
     // `tp_alloc` tracks a block it hands out linked; this one is linked now.
     super::gc::track(raw);
 }

@@ -235,10 +235,16 @@ fn fortran_contiguous(shape: &[i64], strides: &[i64], itemsize: i64, length: i64
 ///
 /// A slot filled with [`interp_bf_getbuffer`] is not one: that trampoline
 /// answers by acquiring a `memoryview`, which is where this lookup is made
-/// from, so following it would call straight back into the caller.
+/// from, so following it would call straight back into the caller.  Neither is
+/// [`bytes_getbuffer`], which exports the mirror's copy of an object the
+/// interpreter reads directly.
 fn c_getbuffer_of(w_obj: PyObjectRef) -> *const c_void {
     let slot = slot_of(w_obj, getbuffer_of);
-    match std::ptr::eq(slot, interp_bf_getbuffer as *const c_void) {
+    let own = [
+        interp_bf_getbuffer as *const c_void,
+        bytes_getbuffer as *const c_void,
+    ];
+    match own.contains(&slot) {
         true => std::ptr::null(),
         false => slot,
     }
@@ -665,6 +671,24 @@ fn contiguity_refusal(
     None
 }
 
+/// `slotdefs.py bytes_getbuffer` -- the `bf_getbuffer` of `bytes`, which the
+/// types derived from it inherit: the payload of the mirror's own block, so the
+/// address is good for as long as the object is.
+///
+/// The length is the payload's.  `space.len_w` would run a subclass's
+/// `__len__`, whose answer need not be how much there is to read.
+pub(super) unsafe extern "C" fn bytes_getbuffer(
+    object: *mut CPyObject,
+    view: *mut CPyBuffer,
+    flags: c_int,
+) -> c_int {
+    let Some((sval, length)) = super::bytesobject::payload(object) else {
+        unsafe { super::pyerrors::PyErr_BadInternalCall() };
+        return -1;
+    };
+    unsafe { PyBuffer_FillInfo(view, object, sval.cast(), length as isize, 1, flags) }
+}
+
 /// `slotdefs.py slot_from_buffer_w` -- the `bf_getbuffer` of a type this
 /// runtime defines, and of a class written in Python that defines
 /// `__buffer__`.
@@ -948,8 +972,13 @@ unsafe fn fill_info(
     readonly: c_int,
     flags: BufFlags,
 ) -> c_int {
+    // `Objects/abstract.c PyBuffer_FillInfo` raises BufferError here, where
+    // `buffer.py PyBuffer_FillInfo` raises ValueError; the caller sees which.
     if flags.contains(BufFlags::PYBUF_WRITABLE) && readonly != 0 {
-        super::pyerrors::set_pending_error(crate::PyError::value_error("Object is not writable"));
+        super::pyerrors::set_pending_error(crate::PyError::new(
+            crate::PyErrorKind::BufferError,
+            "Object is not writable.",
+        ));
         return -1;
     }
     unsafe {
@@ -1337,21 +1366,10 @@ pub unsafe extern "C" fn PyObject_AsCharBuffer(
     let Some(w_obj) = argument(object) else {
         return -1;
     };
-    // Each slot lookup below may collect.
+    // The slot lookup below may collect.
     let roots = pyre_object::gc_roots::push_roots();
     let obj_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = roots.pin_root(w_obj);
-    // `slotdefs.py bytes_getbuffer`: a `bytes` exports the payload of its own
-    // block, which is still there once the view is released.
-    if !exports_buffer(roots.get(obj_slot))
-        && let Some((sval, length)) = super::bytesobject::payload(object)
-    {
-        unsafe {
-            *buffer = sval;
-            *size = length as isize;
-        }
-        return 0;
-    }
     if !slot_of(roots.get(obj_slot), getbuffer_of).is_null() {
         let mut view = unsafe { std::mem::zeroed::<CPyBuffer>() };
         if unsafe { PyObject_GetBuffer(object, &raw mut view, 0) } < 0 {

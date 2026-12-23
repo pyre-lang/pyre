@@ -1449,6 +1449,27 @@ static PyObject *m_bytes_view(PyObject *self, PyObject *arg)
     return Py_BuildValue("(y#niO)", data, size, size, data[size] == '\0', arg);
 }
 
+/* The buffer of a `bytes`, and whether it is the payload of its block.  It is
+   read while the view is held. */
+static PyObject *m_bytes_buffer(PyObject *self, PyObject *arg)
+{
+    (void)self;
+    Py_buffer view;
+    if (PyObject_GetBuffer(arg, &view, PyBUF_SIMPLE) < 0) {
+        return NULL;
+    }
+    PyObject *out = Py_BuildValue("(y#i)", (const char *)view.buf, view.len,
+                                  view.buf == ((PyBytesObject *)arg)->ob_sval);
+    int readonly = view.readonly;
+    PyBuffer_Release(&view);
+    if (out != NULL && !readonly) {
+        Py_DECREF(out);
+        PyErr_SetString(PyExc_SystemError, "a bytes was exported for writing");
+        return NULL;
+    }
+    return out;
+}
+
 /* Where the payload sits, whether that is inside the object's own block, and
    the hash the block carries. */
 static PyObject *m_bytes_address(PyObject *self, PyObject *arg)
@@ -1867,6 +1888,7 @@ static PyMethodDef methods[] = {
     {"bytes_empty", m_bytes_empty, METH_NOARGS, "the empty allocation and the size check"},
     {"bytes_alloc", m_bytes_alloc, METH_VARARGS, "tp_alloc of a bytes, filled in place"},
     {"bytes_view", m_bytes_view, METH_O, "the payload every bytes accessor reads"},
+    {"bytes_buffer", m_bytes_buffer, METH_O, "the buffer a bytes exports"},
     {"bytes_address", m_bytes_address, METH_O, "where a bytes payload sits"},
     {"dying_type", m_dying_type, METH_NOARGS, "a bytes subtype that reads itself as it dies"},
     {"dying_seen", m_dying_seen, METH_NOARGS, "what the last deallocator read"},

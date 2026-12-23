@@ -148,8 +148,7 @@ header declaring it wrongly.
   `_imp.exec_dynamic()`;
 - `dlopen`/`dlsym` of `PyInit_<name>` with the library handle retained;
 - the raw mirror layer (`cpyext/pyobject.rs`): the identity table, borrowed
-  references owned by their container, the per-mirror byte cache behind
-  `PyUnicode_AsUTF8` / `PyBytes_AsString`, and the immortal singletons
+  references owned by their container, and the immortal singletons
   `Py_None` / `Py_True` / `Py_False` / `Py_Ellipsis` / `Py_NotImplemented`;
 - the type mirror `Py_TYPE(x)` answers with. A type an extension defined is its
   own `PyTypeObject` static, which `PyType_Ready` links in place and which is
@@ -173,8 +172,8 @@ header declaring it wrongly.
   `PyObject_TypeCheck`, the `O!` argument format and `Py_tp_base` work;
 - the two forms a mirror is handed out in before its interpreter object exists
   (`cpyext/unicodeobject.rs`, `cpyext/bytesobject.rs`): `PyUnicode_New(size,
-  maxchar)`, and `PyBytes_FromStringAndSize(NULL, size)` with the `tp_alloc` of
-  `bytes` or a type derived from it, return an unlinked mirror over a buffer
+  maxchar)`, `PyBytes_FromStringAndSize(NULL, size)` and the `tp_alloc` of
+  `str`, `bytes` or a type derived from one return an unlinked mirror over a buffer
   the caller fills, and `pyobject::realize` builds the
   `str` or `bytes` the first time it is read as a value, which is where
   `pyobject.py:330-337` reaches the type descriptor's `realize`. The type tests
@@ -565,10 +564,11 @@ Known divergences, each documented at its definition:
   `bytearray`;
 - `PyBytes_AS_STRING` and `PyBytes_GET_SIZE` are the calls their checked
   spellings make, as they are upstream, and answer from the `ob_sval` and
-  `ob_size` of the mirror's own block. `PyUnicode_GET_LENGTH` is
-  `PyUnicode_GetLength`: a `str` mirror does not carry the field the reference
-  header reads, its storage being a cached copy rather than a tail allocated
-  with the object;
+  `ob_size` of the mirror's own block. A `str` mirror is a
+  `PyUnicodeObject` whose `state` is a byte per field rather than bit fields,
+  and `PyUnicode_GET_LENGTH`, `PyUnicode_KIND`, `PyUnicode_DATA` and
+  `PyUnicode_IS_ASCII` read it. An exact `str` keeps its code points in its own
+  block when one byte holds each, and in a buffer of their own otherwise;
 - a C exporter's view keeps whatever geometry it declares -- strided,
   multi-dimensional, or indirect through `suboffsets`. Where a contiguous
   one-dimensional export becomes the same `RawBufferView` any in-heap exporter

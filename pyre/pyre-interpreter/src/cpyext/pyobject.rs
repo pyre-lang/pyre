@@ -239,18 +239,21 @@ pub(super) fn ensure_mirror(w_obj: PyObjectRef) -> *mut CPyObject {
     w_obj = roots.get(obj_slot);
     // `allocate`'s `size += itemcount * itemsize`: a tuple's items are part of
     // its block, which is what lets `PyTuple_GET_ITEM` read one as a field.
-    // So is a `bytes`'s payload.
-    let size = match super::bytesobject::mirror_size(w_obj, ob_type) {
+    // So are a `bytes`'s payload and the code points of a `str`.
+    let size = match super::bytesobject::mirror_size(w_obj, ob_type)
+        .or_else(|| super::unicodeobject::mirror_size(w_obj, ob_type))
+    {
         Some(size) => size,
         None => mirror_size(ob_type) + super::tupleobject::item_bytes(w_obj, ob_type),
     };
     w_obj = roots.get(obj_slot);
     let raw = allocate(REFCNT_FROM_PYPY, ob_type, size);
-    // `allocate`'s `c_ob_size`, and `bytes_attach`. Another thread can find the
-    // mirror once it is linked and reads both without asking further, so they
-    // are written first. Neither collects.
+    // `allocate`'s `c_ob_size`, `bytes_attach` and `unicode_attach`. Another
+    // thread can find the mirror once it is linked and reads them without
+    // asking further, so they are written first. None of them collects.
     unsafe { super::typeobject::stamp_ob_size(raw, w_obj, size) };
     super::bytesobject::attach(raw, w_obj);
+    super::unicodeobject::attach(raw, w_obj);
     enter(w_obj, raw, size);
     // Each fill allocates, so the object is read back through the mirror
     // before the next one rather than kept in a local: the block's address
@@ -592,7 +595,7 @@ pub(super) fn pyobj_has_w_obj(pyobj: *mut CPyObject) -> bool {
 ///
 /// Upstream reaches the `realize` of the mirror's own type descriptor; the two
 /// forms pyre hands out unrealized are the `str`
-/// [`super::unicodeobject::PyUnicode_New`] allocates and the `bytes`
+/// [`super::unicodeobject::allocate`] hands out and the `bytes`
 /// [`super::bytesobject::allocate`] does, whose contents C is still writing
 /// when they are handed over.  Each call below returns at once for a mirror
 /// that is not its own.
@@ -607,6 +610,34 @@ pub(super) unsafe fn realize(raw: *mut CPyObject) {
     super::unicodeobject::realize_pending(raw);
     super::bytesobject::realize_pending(raw);
     super::frameobject::realize_pending(raw);
+}
+
+/// The states of a mirror handed out before its interpreter object exists, in
+/// whichever field its own layout keeps one: the contents may still be written,
+/// a thread is building the object, the two are linked.
+pub(super) const UNREALIZED: u8 = 0;
+pub(super) const REALIZED: u8 = 1;
+pub(super) const REALIZING: u8 = 2;
+
+/// Whether the caller is to build the object of an unrealized mirror.
+///
+/// `exchange` moves the state from [`UNREALIZED`] to [`REALIZING`] and answers
+/// what it found.  Of two threads reading the mirror as a value at once one
+/// builds, and the other comes back only once there is an object to read:
+/// building allocates, so a collector asking the threads to stop is answered
+/// while waiting.  A mirror whose object the collector has freed is past these
+/// states and is not given a second one.
+pub(super) fn claim_realize(exchange: impl Fn() -> u8) -> bool {
+    loop {
+        match exchange() {
+            UNREALIZED => return true,
+            REALIZING => {
+                majit_gc::gc_sync::safepoint_poll();
+                std::thread::yield_now();
+            }
+            _ => return false,
+        }
+    }
 }
 
 /// `pyobject.py:from_ref` — the interpreter object a mirror links to,
@@ -757,7 +788,6 @@ unsafe fn dealloc(raw: *mut CPyObject) {
         forget_items(address);
         super::dictobject::forget_iteration(address);
         super::modsupport::forget_module_fields(address);
-        super::unicodeobject::forget_block(address);
         super::frameobject::forget_pending(raw);
         super::pyerrors::forget_block(raw);
         super::typeobject::forget_descriptor_block(raw);
@@ -771,6 +801,7 @@ unsafe fn dealloc(raw: *mut CPyObject) {
     super::sliceobject::forget_block(raw);
     super::methodobject::forget_block(raw);
     super::cdatetime::forget_block(raw);
+    let text_buffers = super::unicodeobject::buffers(raw);
     let block = block_at(address);
     let returned = if let Some(tp_dealloc) = unsafe { super::typeobject::tp_dealloc_of(raw) } {
         let call: unsafe extern "C" fn(*mut CPyObject) = unsafe { std::mem::transmute(tp_dealloc) };
@@ -801,6 +832,7 @@ unsafe fn dealloc(raw: *mut CPyObject) {
         super::gc::track(raw);
         return;
     }
+    unsafe { super::unicodeobject::free_buffers(text_buffers) };
     if !returned {
         unsafe { free_block(raw) };
     } else {
@@ -1145,14 +1177,12 @@ fn forget_items(raw: usize) {
     release_item_array(array);
 }
 
-/// The NUL-terminated byte view of a mirror, filled on first use.
+/// The NUL-terminated copy `PyObject_AsCharBuffer` hands out for an object that
+/// is not a `bytes`, filled on first use.
 ///
-/// This is the counterpart of the `c_utf8` field PyPy fills on its
-/// `PyUnicodeObject` mirror: `PyUnicode_AsUTF8` must hand out a stable,
-/// NUL-terminated address, and the interpreter's own storage is neither
-/// NUL-terminated nor at a fixed address.  `PyObject_AsCharBuffer` keeps the
-/// copy it hands out here too, for an object that is not a `bytes`: a `bytes`
-/// mirror carries its payload in its own block ([`super::bytesobject`]).
+/// The entry point has no release call, so the copy is kept for as long as the
+/// mirror is.  A `bytes` and a `str` have no entry: their mirrors carry their
+/// contents ([`super::bytesobject`], [`super::unicodeobject`]).
 ///
 /// The payload is kept with the terminator appended after it.
 type ByteCache = super::address_table::HeldMap<Box<[u8]>>;
@@ -1163,8 +1193,7 @@ static BYTE_CACHE: AddressTable<ByteCache> =
 ///
 /// The `bytes` the producer returns is the payload; the terminator is appended
 /// here, so the address is usable as a C string whenever the payload has no
-/// interior NUL, and `PyUnicode_AsUTF8AndSize`-style callers get the length
-/// separately either way.
+/// interior NUL, and the caller gets the length separately either way.
 ///
 /// # Safety
 /// `raw` must be a live mirror.
