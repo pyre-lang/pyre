@@ -3675,19 +3675,21 @@ pub unsafe fn store_attr_add_commit(
     })
 }
 
-/// mapdict.py `_mapdict_read_storage(storageindex)` for a
-/// `W_ObjectObject` — the boxed-slot read the JIT LOAD_ATTR fast path folds
-/// to. `load_attr_fast_path` already established that the resolved attribute
-/// is a boxed plain slot (not unboxed), so this is a straight
-/// `storage[storageindex]` fetch with no conversion.
+/// mapdict.py `MapdictStorageMixin._mapdict_read_storage`:
+/// `self.storage[storageindex]`, with the instance itself as `self`. The
+/// slot is returned as stored; an unboxed attribute's slot is its erased
+/// longlong block.
 ///
 /// # Safety
-/// `w_obj` must be a live `W_ObjectObject` whose `storage` holds at least
+/// `w_obj` must be a live mapdict instance whose `storage` holds at least
 /// `storageindex + 1` slots — guaranteed when `storageindex` came from this
-/// instance's map via `load_attr_fast_path`.
+/// instance's map.
 pub unsafe fn read_boxed_storage(w_obj: PyObjectRef, storageindex: usize) -> PyObjectRef {
-    let inst = unsafe { mapdict_carrier(w_obj) };
-    inst._mapdict_read_storage(storageindex)
+    unsafe {
+        let storage = pyre_object::mapdict::mapdict_typed_load_storage(w_obj);
+        let base = pyre_object::object_array::items_block_items_base(storage);
+        *base.add(storageindex)
+    }
 }
 
 /// Write a boxed attribute value directly to an existing storage slot,
@@ -4640,10 +4642,7 @@ impl MapdictObject for MapdictCarrier {
     }
 
     fn _mapdict_read_storage(&self, storageindex: usize) -> PyObjectRef {
-        unsafe {
-            let base = pyre_object::object_array::items_block_items_base(self.storage());
-            *base.add(storageindex)
-        }
+        unsafe { read_boxed_storage(self.obj, storageindex) }
     }
 
     fn _mapdict_write_storage(&mut self, storageindex: usize, value: PyObjectRef) {
@@ -5168,9 +5167,8 @@ unsafe fn value_has_unbox_type(typ: UnboxType, w_value: PyObjectRef) -> bool {
 /// `attr` must point to a live boxed `PlainAttribute`; `obj` to its live carrier.
 #[majit_macros::elidable]
 pub unsafe fn pure_direct_read(attr: *const AbstractAttribute, obj: PyObjectRef) -> PyObjectRef {
-    let inst = unsafe { mapdict_carrier(obj) };
     let p = unsafe { (*attr).as_plain() };
-    inst._mapdict_read_storage(p.storageindex)
+    unsafe { read_boxed_storage(obj, p.storageindex) }
 }
 
 /// mapdict.py `UnboxedPlainAttribute._pure_unboxed_read` (`@jit.elidable`).
@@ -5180,16 +5178,15 @@ pub unsafe fn pure_direct_read(attr: *const AbstractAttribute, obj: PyObjectRef)
 /// `attr` must point to a live `UnboxedPlainAttribute`; `obj` to its live carrier.
 #[majit_macros::elidable]
 pub unsafe fn pure_unboxed_read(attr: *const AbstractAttribute, obj: PyObjectRef) -> i64 {
-    let inst = unsafe { mapdict_carrier(obj) };
     let u = unsafe { (*attr).as_unboxed_plain() };
-    let slot = inst._mapdict_read_storage(u.base.storageindex);
+    let slot = unsafe { read_boxed_storage(obj, u.base.storageindex) };
     unsafe { unboxed_getitem(slot, u.listindex) }
 }
 
 /// mapdict.py `AbstractAttribute.read` after `find_map_attr` has found a
 /// boxed `PlainAttribute`. The `jit.isconstant` tests, `_pure_direct_read`
 /// arm, and `_prim_direct_read` arm, monomorphised for the LOAD_ATTR boxed
-/// site (`PyObjectRef` / `MapdictCarrier`). Runtime `isconstant` is false,
+/// site, whose receiver is the instance itself. Runtime `isconstant` is false,
 /// so the interpreter takes the prim arm; the annotator keeps both and
 /// `jtransform` rewrites the tests to `*_isconstant`.
 ///
@@ -5222,8 +5219,7 @@ pub unsafe fn attribute_read_unboxed(attr: MapRef, obj: PyObjectRef) -> PyObject
         box_value(typ, unsafe { pure_unboxed_read(attr, obj) })
     } else {
         let u = unsafe { (*attr).as_unboxed_plain() };
-        let inst = unsafe { mapdict_carrier(obj) };
-        let slot = inst._mapdict_read_storage(u.base.storageindex);
+        let slot = unsafe { read_boxed_storage(obj, u.base.storageindex) };
         let raw = unsafe { unboxed_getitem(slot, u.listindex) };
         box_value(u.typ, raw)
     }

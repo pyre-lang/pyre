@@ -15935,30 +15935,6 @@ fn unboxed_float_attr_store_and_read_share_the_longlong_array_descr() {
     // `newfloat`'s `new_with_vtable` resolves its tid from the
     // `W_FloatObject` STRUCT.
     let _ = crate::descr::w_float_size_descr();
-    // `mapdict_carrier` returns a struct by value, a `new` whose tid
-    // `register_unresolved_struct_tids` stamps once a collector exists. This
-    // process has none, so leave the tid at its unstamped placeholder.
-    let carrier = crate::jitcode_runtime::pathed_jitcode(
-        "pyre_interpreter::objspace::std::mapdict::mapdict_carrier",
-    )
-    .expect("mapdict_carrier must be a discovered jitcode");
-    for op in crate::jitcode_runtime::decoded_ops(&carrier.code) {
-        if op.key != "new/d>r" {
-            continue;
-        }
-        let bh = crate::jitcode_runtime::decoded_op_descr_index(&carrier.code, &op)
-            .and_then(|index| crate::jitcode_runtime::get_descr_by_index(usize::from(index)))
-            .expect("new carries its size descr");
-        let descr = crate::descr::make_descr_from_bh(bh);
-        let size = descr
-            .as_any()
-            .and_then(|descr| descr.downcast_ref::<majit_ir::descr::SimpleSizeDescr>())
-            .expect("a synthetic STRUCT has a SimpleSizeDescr");
-        use majit_ir::SizeDescr as _;
-        if majit_ir::descr::struct_tid_is_unresolved(size.cache_key(), size.type_id()) {
-            size.set_type_id(0);
-        }
-    }
     let inst = pyre_object::w_instance_new(w_type);
     assert!(
         unsafe {
@@ -15995,8 +15971,7 @@ fn unboxed_float_attr_store_and_read_share_the_longlong_array_descr() {
         value,
         majit_ir::Value::Ref(majit_ir::GcRef(stored as usize)),
     );
-    // One zeroed block backs each `new` the read executes: the carrier is
-    // dead before the float is allocated.
+    // One zeroed block backs the float each read boxes.
     let block_storage: Box<[usize; 8]> = Box::new([0; 8]);
     let block = block_storage.as_ref().as_ptr() as pyre_object::PyObjectRef;
     let read = |tc: &mut majit_metainterp::TraceCtx| {
@@ -16049,6 +16024,14 @@ fn unboxed_float_attr_store_and_read_share_the_longlong_array_descr() {
         })
         .collect();
     assert!(!reads.is_empty(), "LOAD_ATTR must read the longlong list");
+    // `_mapdict_read_storage` takes the instance itself as `self`; the two
+    // recorded `new`s are the receiver and the stored value above.
+    let news = recorder
+        .ops()
+        .iter()
+        .filter(|op| op.opcode == majit_ir::OpCode::New)
+        .count();
+    assert_eq!(news, 2, "the attribute read must not allocate a struct");
     for read in &reads {
         let read_descr = read.getdescr().expect("getarrayitem_gc carries its descr");
         assert!(
