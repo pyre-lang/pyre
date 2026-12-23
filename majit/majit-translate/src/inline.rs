@@ -1714,9 +1714,15 @@ fn rarithmetic_mask_call_has_no_sideeffects(segments: &[String]) -> bool {
     // `rbuiltin.py` `rtype_intmask` / `rtype_r_uint`: identity retype,
     // `exception_cannot_occur`. An unread `r_uint` of `p as usize` pins
     // the `cast_ptr_to_int` producer unless this Call is CanRemove.
+    // `CAST_SIGNED_TO_UNSIGNED` is a pure cast of its operand too.
     matches!(
         segments.last().map(String::as_str),
-        Some("r_uint") | Some("intmask") | Some("longlongmask")
+        Some(
+            "r_uint"
+                | "intmask"
+                | "longlongmask"
+                | crate::runtime_names::shims::CAST_SIGNED_TO_UNSIGNED
+        )
     ) && segments.len() >= 4
         && segments[segments.len() - 4..segments.len() - 1]
             .iter()
@@ -1969,6 +1975,18 @@ mod tests {
             can_remove_op(&r_uint),
             "rbuiltin.py rtype_r_uint is identity, exception_cannot_occur"
         );
+        let word = graph.alloc_value_var_with_type(crate::model::ConcreteType::Signed);
+        let cast = OpKind::Call {
+            target: CallTarget::function_path([
+                "rpython",
+                "rlib",
+                "rarithmetic",
+                crate::runtime_names::shims::CAST_SIGNED_TO_UNSIGNED,
+            ]),
+            args: crate::model::call_args(vec![word]),
+            result_ty: ValueType::Unsigned,
+        };
+        assert!(can_remove_op(&cast), "the cast only reads its operand");
     }
 
     #[test]

@@ -6061,20 +6061,20 @@ impl<'a> Lowering<'a> {
                     {
                         return Ok((Some(op), res));
                     }
+                    let dst_int = int_cast_size_and_sign(dest_ty, self.llbc);
+                    if let (Some(src), Some(dst)) = (src_int, dst_int)
+                        && let Some((op, res)) = self.cast_signed_to_unsigned(src, dst, arg.clone())
+                    {
+                        return Ok((Some(op), res));
+                    }
                     // An integer cast to a narrower unsigned type keeps only
                     // the low bytes. The JIT carries every integer in one
                     // machine word, so the truncation has to be an explicit
                     // `int_and` (`jtransform.py _int_to_int_cast`); aliasing
                     // the operand would leave the high bits in place.
-                    // `isize as usize` comes here too where a pointer is
-                    // narrower than `lltype.Signed` (wasm32). A same-width
-                    // source a branch proves non-negative has no high bits:
-                    // it is the retype below.
-                    if let (Some(src), Some(dst)) =
-                        (src_int, int_cast_size_and_sign(dest_ty, self.llbc))
+                    if let (Some(src), Some(dst)) = (src_int, dst_int)
                         && let Some(IntToIntCast::And(mask)) =
                             int_to_int_cast(src, dst, crate::layout::target_signed_size() as u64)
-                        && !(src.0 == dst.0 && self.cast_source_is_nonneg(mir_bb, &operand))
                     {
                         let bb_id = self.emit_bb(mir_bb);
                         // `and_(r_uint, r_uint)` keeps the Unsigned
@@ -6215,9 +6215,7 @@ impl<'a> Lowering<'a> {
                     // `IntegerRepr.convert_from_to` (`rint.py`):
                     // `cast_int_to_uint` / `cast_uint_to_int`. A narrower
                     // same-width flip keeps `_int_to_int_cast`
-                    // (`And` / `SignExt`), except that the `And` of a
-                    // source a branch proves non-negative is an identity
-                    // and takes the same retype.
+                    // (`And` / `SignExt`).
                     if cast_kind_is_scalar(&op_json) {
                         let payload = op_json
                             .as_object()
@@ -6229,13 +6227,10 @@ impl<'a> Lowering<'a> {
                             (src_width, dst_width)
                             && src_bits == dst_bits
                             && let Some(name) = same_width_signedness_cast_label(src_u, dst_u)
-                            && match int_cast_action(src_bits, src_u, dst_bits, dst_u) {
-                                Some(IntCastAction::RUint | IntCastAction::IntMask) => true,
-                                Some(IntCastAction::And(_)) => {
-                                    self.cast_source_is_nonneg(mir_bb, &operand)
-                                }
-                                _ => false,
-                            } {
+                            && matches!(
+                                int_cast_action(src_bits, src_u, dst_bits, dst_u),
+                                Some(IntCastAction::RUint | IntCastAction::IntMask)
+                            ) {
                             name.to_string()
                         } else {
                             default_label
@@ -18934,6 +18929,56 @@ impl<'a> Lowering<'a> {
         None
     }
 
+    /// A signed to unsigned cast of equal width, narrower than
+    /// `lltype.Signed`, as [`crate::runtime_names::shims::CAST_SIGNED_TO_UNSIGNED`].
+    /// The rtyper knows whether `arg` can be negative and picks the operation.
+    /// `src` and `dst` are [`int_cast_size_and_sign`] pairs; `None` for every
+    /// other cast.
+    fn cast_signed_to_unsigned(
+        &mut self,
+        src: (u64, bool),
+        dst: (u64, bool),
+        arg: Variable,
+    ) -> Option<(OpKind, Variable)> {
+        use crate::flowspace::model::ConstValue;
+        use crate::translator::rtyper::lltypesystem::rffi;
+        let ((src_size, false), (dst_size, true)) = (src, dst) else {
+            return None;
+        };
+        if src_size != dst_size || src_size >= crate::layout::target_signed_size() as u64 {
+            return None;
+        }
+        let (src_ty, dst_ty) = match src_size {
+            1 => (&rffi::SIGNEDCHAR, &rffi::UCHAR),
+            2 => (&rffi::SHORT, &rffi::USHORT),
+            4 => (&rffi::INT, &rffi::UINT),
+            _ => return None,
+        };
+        let restype = |ty: &crate::translator::rtyper::lltypesystem::lltype::LowLevelType| {
+            crate::model::LinkArg::from(ConstValue::LowLevelType(Box::new(ty.clone())))
+        };
+        let res = self
+            .graph
+            .alloc_value_var_with_type(crate::model::ConcreteType::Signed);
+        Some((
+            OpKind::Call {
+                target: CallTarget::function_path([
+                    "rpython",
+                    "rlib",
+                    "rarithmetic",
+                    crate::runtime_names::shims::CAST_SIGNED_TO_UNSIGNED,
+                ]),
+                args: vec![
+                    restype(src_ty),
+                    restype(dst_ty),
+                    crate::model::LinkArg::from(arg),
+                ],
+                result_ty: ValueType::Unsigned,
+            },
+            res,
+        ))
+    }
+
     /// `jtransform.py` `_int_to_int_cast` / `rewrite_op_cast_primitive`.
     /// A word-sized target is an identity retype (`r_uint` / `intmask`).
     /// A narrower unsigned target is `int_and` with the low-byte mask; a
@@ -18945,6 +18990,10 @@ impl<'a> Lowering<'a> {
         dst: (u32, bool),
         arg: Variable,
     ) -> Option<(Option<OpKind>, Variable)> {
+        let bytes = |(bits, unsigned): (u32, bool)| (u64::from(bits / 8), unsigned);
+        if let Some((op, res)) = self.cast_signed_to_unsigned(bytes(src), bytes(dst), arg.clone()) {
+            return Some((Some(op), res));
+        }
         let action = int_cast_action(src.0, src.1, dst.0, dst.1)?;
         let bb_id = self.emit_bb(mir_bb);
         Some(match action {
@@ -19000,189 +19049,6 @@ impl<'a> Lowering<'a> {
                 )
             }
         })
-    }
-
-    /// Whether a branch every path to the cast takes proves the signed
-    /// `operand` of a cast in `mir_bb` to be `>= 0`.
-    ///
-    /// A non-negative value of a signed type has the same bits, inside the
-    /// 64-bit Int box, as its same-width unsigned cast, so the zero-extending
-    /// `int_and` of [`int_cast_action`] is an identity. The annotator derives
-    /// the same fact from the comparison: `binaryop.py`
-    /// `_compare_helper` calls `add_knowntypedata` with
-    /// `SomeInteger(nonneg=True)` for the exit where the test holds.
-    ///
-    /// The walk goes back from the cast through blocks with exactly one
-    /// predecessor, so the blocks it visits are the ones control has just
-    /// run through, in order. It follows whole-local copies, and stops with
-    /// no proof at any other write of the value and at a value whose address
-    /// is taken. The statement being lowered is not known here: every cast
-    /// of `operand`'s local in the block has to be proven.
-    fn cast_source_is_nonneg(&self, mir_bb: usize, operand: &Operand) -> bool {
-        let Some(source) = operand_local(Some(operand)) else {
-            return false;
-        };
-        let mut casts = self.body.body()[mir_bb]
-            .statements
-            .iter()
-            .enumerate()
-            .filter(|(_, stmt)| {
-                matches!(
-                    stmt.stmt_kind_ref(),
-                    Ok(StmtKind::Assign(_, Rvalue::UnaryOp(op, arg)))
-                        if unary_op_is_cast(op) && operand_local(Some(arg)) == Some(source)
-                )
-            })
-            .map(|(idx, _)| idx)
-            .peekable();
-        casts.peek().is_some() && casts.all(|idx| self.local_is_nonneg_before(mir_bb, idx, source))
-    }
-
-    /// [`Self::cast_source_is_nonneg`] of `local` just before statement
-    /// `stmt` of `bb`.
-    fn local_is_nonneg_before(&self, mut bb: usize, mut stmt: usize, mut local: usize) -> bool {
-        loop {
-            let Some((entry_local, None)) = self.block_value_origin(bb, stmt, local) else {
-                return false;
-            };
-            // The entry block is also reached from the caller.
-            if bb == 0 {
-                return false;
-            }
-            let [pred] = self.block_predecessors()[bb][..] else {
-                return false;
-            };
-            let block = &self.body.body()[pred];
-            match block.term_ref(self.llbc) {
-                Ok(TermKind::Call { call, .. })
-                    if place_references_local(&call.dest, entry_local) =>
-                {
-                    return false;
-                }
-                Ok(TermKind::Switch { discr, targets }) => {
-                    if self.switch_edge_proves_nonneg(pred, discr, targets, bb, entry_local) {
-                        return true;
-                    }
-                }
-                Ok(_) => {}
-                Err(_) => return false,
-            }
-            (bb, stmt, local) = (pred, block.statements.len(), entry_local);
-        }
-    }
-
-    /// Whether the bool switch ending `pred` compares `local` with a
-    /// non-negative constant and goes to `succ` only on the outcome that
-    /// makes `local` non-negative: `x >= k`, `x > k`, `x == k`, and the
-    /// mirrored spellings.
-    fn switch_edge_proves_nonneg(
-        &self,
-        pred: usize,
-        discr: &Operand,
-        targets: &SwitchTargets,
-        succ: usize,
-        local: usize,
-    ) -> bool {
-        let Some(taken) = bool_switch_outcome(targets, succ) else {
-            return false;
-        };
-        let statements = &self.body.body()[pred].statements;
-        let end = statements.len();
-        let Some((_, Some(cmp))) =
-            operand_local(Some(discr)).and_then(|cond| self.block_value_origin(pred, end, cond))
-        else {
-            return false;
-        };
-        let Ok(StmtKind::Assign(_, Rvalue::BinaryOp(op, lhs, rhs))) =
-            statements[cmp].stmt_kind_ref()
-        else {
-            return false;
-        };
-        let nonneg_const = |operand: &Operand| match operand {
-            Operand::Const(expr) => const_operand_index(self.llbc, expr).is_some(),
-            _ => false,
-        };
-        let (tested, nonneg_when) = match op.as_str() {
-            Some("Gt" | "Ge" | "Eq") if nonneg_const(rhs) => (lhs, true),
-            Some("Lt" | "Le" | "Ne") if nonneg_const(rhs) => (lhs, false),
-            Some("Lt" | "Le" | "Eq") if nonneg_const(lhs) => (rhs, true),
-            Some("Gt" | "Ge" | "Ne") if nonneg_const(lhs) => (rhs, false),
-            _ => return false,
-        };
-        let Some(tested) =
-            operand_local(Some(tested)).and_then(|t| self.block_value_origin(pred, cmp, t))
-        else {
-            return false;
-        };
-        taken == nonneg_when && self.block_value_origin(pred, end, local) == Some(tested)
-    }
-
-    /// Where `local`, read just before statement `stmt` of `bb`, got its
-    /// value, following whole-local copies back to the block entry: a local
-    /// and the statement assigning it, or `None` for the value that local
-    /// entered the block with. No answer when the address of a local on the
-    /// way is taken, since a store through it names no local, nor past a
-    /// statement that may write a local without naming it here.
-    fn block_value_origin(
-        &self,
-        bb: usize,
-        stmt: usize,
-        mut local: usize,
-    ) -> Option<(usize, Option<usize>)> {
-        if self.local_address_is_taken(local) {
-            return None;
-        }
-        for (idx, st) in self.body.body()[bb].statements[..stmt]
-            .iter()
-            .enumerate()
-            .rev()
-        {
-            let (dest, rvalue) = match st.stmt_kind_ref() {
-                Ok(StmtKind::Assign(dest, rvalue)) => (dest, rvalue),
-                // None of these gives a local a new value.
-                Ok(
-                    StmtKind::StorageLive(_)
-                    | StmtKind::StorageDead(_)
-                    | StmtKind::Borrowck(_)
-                    | StmtKind::Assert(_)
-                    | StmtKind::PlaceMention(_),
-                ) => continue,
-                // `Unknown` stands for every other statement, writes
-                // such as `SetDiscriminant` and `Deinit` included.
-                Ok(StmtKind::Unknown) | Err(_) => return None,
-            };
-            if !place_references_local(dest, local) {
-                continue;
-            }
-            // A store into a part of `local` is a write, not a copy of it.
-            let copied = match dest.kind {
-                PlaceKind::Local(_) => whole_local_copy_source(rvalue),
-                _ => None,
-            };
-            let Some(src) = copied else {
-                return Some((local, Some(idx)));
-            };
-            local = src;
-            if self.local_address_is_taken(local) {
-                return None;
-            }
-        }
-        Some((local, None))
-    }
-
-    /// Whether any `&local` / `&raw local` occurs in the body, or may: a
-    /// statement or rvalue that does not decode counts as one.
-    fn local_address_is_taken(&self, local: usize) -> bool {
-        self.body
-            .body()
-            .iter()
-            .flat_map(|block| &block.statements)
-            .any(|stmt| match stmt.stmt_kind_ref() {
-                Ok(StmtKind::Assign(_, Rvalue::Unknown)) | Err(_) => true,
-                Ok(StmtKind::Assign(_, rvalue)) => borrowed_place_referent(rvalue)
-                    .is_some_and(|place| place_references_local(&place, local)),
-                Ok(_) => false,
-            })
     }
 
     /// The `UInt` width atom (`"U8"` / `"U32"` / `"Usize"` …) of a
@@ -19530,20 +19396,6 @@ pub(in crate::front::mir) fn unary_op_label(v: &serde_json::Value) -> Result<Str
             let suffix = payload.as_str();
             Ok(canonical_binop_label(tag, suffix))
         }
-    }
-}
-
-/// The value of the condition on the edge from a bool switch to `succ`.
-/// `None` when both outcomes go to `succ`, or neither does: the edge then
-/// says nothing about the condition.
-fn bool_switch_outcome(targets: &SwitchTargets, succ: usize) -> Option<bool> {
-    let SwitchTargets::If(then_bb, else_bb) = targets else {
-        return None;
-    };
-    match (*then_bb as usize == succ, *else_bb as usize == succ) {
-        (true, false) => Some(true),
-        (false, true) => Some(false),
-        _ => None,
     }
 }
 

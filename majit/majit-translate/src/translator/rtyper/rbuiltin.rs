@@ -269,6 +269,11 @@ fn install_default_typers(map: &mut HashMap<HostObject, BuiltinTyperFn>) {
     let module_entries: &[(&str, &str, BuiltinTyperFn)] = &[
         // rbuiltin.py:220-225
         ("rpython.rlib.rarithmetic", "intmask", rtype_intmask),
+        (
+            "rpython.rlib.rarithmetic",
+            crate::runtime_names::shims::CAST_SIGNED_TO_UNSIGNED,
+            rtype_cast_signed_to_unsigned,
+        ),
         // rbuiltin.py:227-231
         (
             "rpython.rlib.rarithmetic",
@@ -6023,31 +6028,91 @@ pub fn rtype_cast_int_to_ptr(hop: &HighLevelOp, _kwds_i: &HashMap<String, usize>
 /// `exception_cannot_occur`, `inputarg(args_r[1], 1)`,
 /// `genop('force_cast', [v_arg], RESTYPE)`.
 pub fn rtype_force_cast(hop: &HighLevelOp, _kwds_i: &HashMap<String, usize>) -> RTypeResult {
-    use crate::annotator::model::SomeObjectTrait;
     use crate::translator::rtyper::rtyper::GenopResult;
 
     hop.exception_cannot_occur()?;
-    let s_restype = hop
-        .args_s
-        .borrow()
-        .first()
-        .cloned()
-        .ok_or_else(|| TyperError::message("force_cast: missing RESTYPE"))?;
-    if !s_restype.is_constant() {
-        return Err(TyperError::message("force_cast: RESTYPE is not constant"));
-    }
-    let Some(ConstValue::LowLevelType(restype)) = s_restype.const_() else {
-        return Err(TyperError::message(
-            "force_cast: RESTYPE.const is not a LowLevelType",
-        ));
-    };
+    let restype = lowleveltype_const_arg(hop, 0, "force_cast: RESTYPE")?;
     let r_arg = arg_repr(hop, 1)?;
     let v_arg = hop.inputarg(&r_arg, 1)?;
-    Ok(hop.genop(
-        "force_cast",
-        vec![v_arg],
-        GenopResult::LLType((**restype).clone()),
-    ))
+    Ok(hop.genop("force_cast", vec![v_arg], GenopResult::LLType(restype)))
+}
+
+/// The `LowLevelType` that argument `index` is annotated as a constant of.
+fn lowleveltype_const_arg(
+    hop: &HighLevelOp,
+    index: usize,
+    what: &str,
+) -> Result<LowLevelType, TyperError> {
+    use crate::annotator::model::SomeObjectTrait;
+
+    let args_s = hop.args_s.borrow();
+    let s_type = args_s
+        .get(index)
+        .ok_or_else(|| TyperError::message(format!("{what} is missing")))?;
+    if !s_type.is_constant() {
+        return Err(TyperError::message(format!("{what} is not constant")));
+    }
+    let Some(ConstValue::LowLevelType(ty)) = s_type.const_() else {
+        return Err(TyperError::message(format!(
+            "{what}.const is not a LowLevelType"
+        )));
+    };
+    Ok((**ty).clone())
+}
+
+/// [`crate::runtime_names::shims::CAST_SIGNED_TO_UNSIGNED`]`(SRC, DST, x)`.
+///
+/// `rlist.py` `rtype_getitem` picks its helper on `hop.args_s[1].nonneg`, and
+/// this picks the operation the same way. A non-negative `x` has no bit set
+/// above `DST`, so it is `cast_int_to_uint`. Any other `x` goes through a `DST`
+/// value: `jtransform.py` `Transformer._int_to_int_cast` turns that
+/// `force_cast` into `int_and` with the mask of `DST`.
+///
+/// An unsigned annotation is always nonneg and says nothing about the `SRC`
+/// value in the word, so it does not count.
+fn rtype_cast_signed_to_unsigned(
+    hop: &HighLevelOp,
+    _kwds_i: &HashMap<String, usize>,
+) -> RTypeResult {
+    use crate::translator::rtyper::lltypesystem::rffi::size_and_sign;
+    use crate::translator::rtyper::rint::getintegerrepr;
+    use crate::translator::rtyper::rtyper::GenopResult;
+
+    hop.exception_cannot_occur()?;
+    let src = lowleveltype_const_arg(hop, 0, "cast_signed_to_unsigned: SRC")?;
+    let dst = lowleveltype_const_arg(hop, 1, "cast_signed_to_unsigned: DST")?;
+    let (src_size, src_unsigned) = size_and_sign(&src)?;
+    let (dst_size, dst_unsigned) = size_and_sign(&dst)?;
+    let (signed_size, _) = size_and_sign(&LowLevelType::Signed)?;
+    if src_unsigned || !dst_unsigned || src_size != dst_size || src_size >= signed_size {
+        return Err(TyperError::message(format!(
+            "cast_signed_to_unsigned: {src:?} -> {dst:?} is not a same-width \
+             signed to unsigned cast narrower than Signed"
+        )));
+    }
+    let nonneg = matches!(
+        hop.args_s.borrow().get(2),
+        Some(crate::annotator::model::SomeValue::Integer(s_x)) if s_x.nonneg && !s_x.unsigned
+    );
+    let v_x = hop.inputarg(ConvertedTo::LowLevelType(&LowLevelType::Signed), 2)?;
+    if nonneg {
+        return Ok(hop.genop(
+            "cast_int_to_uint",
+            vec![v_x],
+            GenopResult::LLType(LowLevelType::Unsigned),
+        ));
+    }
+    let v_dst = hop
+        .genop("force_cast", vec![v_x], GenopResult::LLType(dst.clone()))
+        .ok_or_else(|| TyperError::message("cast_signed_to_unsigned: DST is Void"))?;
+    hop.llops
+        .borrow_mut()
+        .convertvar(
+            v_dst,
+            getintegerrepr(&dst).as_ref(),
+            getintegerrepr(&LowLevelType::Unsigned).as_ref(),
+        )
+        .map(Some)
 }
 
 /// Typer for both front-end pointer-cast markers — the

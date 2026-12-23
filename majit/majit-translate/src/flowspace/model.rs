@@ -1987,6 +1987,10 @@ impl HostEnv {
         let r_uint_host = HostObject::new_builtin_callable("rarithmetic.r_uint");
         rarithmetic.module_set("r_uint", r_uint_host.clone());
         crate::translator::rtyper::extregistry::register_r_uint(r_uint_host);
+        rarithmetic.module_set(
+            crate::runtime_names::shims::CAST_SIGNED_TO_UNSIGNED,
+            HostObject::new_builtin_callable(crate::runtime_names::shims::CAST_SIGNED_TO_UNSIGNED),
+        );
 
         os.module_set("fdopen", HostObject::new_builtin_callable("os.fdopen"));
         os.module_set("tmpfile", HostObject::new_builtin_callable("os.tmpfile"));

@@ -21559,7 +21559,7 @@ fn typevar_field_ty() -> serde_json::Value {
     serde_json::json!({"Value": [0, {"TypeVar": {"Bound": [0, 0]}}]})
 }
 
-pub(in crate::front::mir) fn isize_ty() -> serde_json::Value {
+fn isize_ty() -> serde_json::Value {
     serde_json::json!({"Scalar": {"Integer": {"Signed": "Isize"}}})
 }
 

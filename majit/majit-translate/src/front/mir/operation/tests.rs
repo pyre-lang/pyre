@@ -33,14 +33,13 @@ fn int_cast_action_narrows_inside_the_64_bit_int_box() {
     assert_eq!(super::int_cast_action(128, false, 64, false), None);
 }
 
-/// Runs `test` in a child process per target whose pointer is 4 bytes, and
-/// says whether this process is such a child. The target is read once per
-/// process, so the test binary itself cannot switch. `lltype.Signed` is 4
-/// bytes on x86 and 8 on wasm32 (`signed_size_for`), and an `isize as usize`
-/// is lowered by a different arm on each.
-fn at_word_size_4(test: &str) -> bool {
+/// Runs `test` once per target word model. The model is read once per process,
+/// so the two whose pointer is 4 bytes run in child processes: x86, where
+/// `lltype.Signed` is 4 bytes, and wasm32, where it is 8 (`signed_size_for`).
+/// The caller goes on with the model of its own process.
+fn at_every_word_model(test: &str) {
     if crate::layout::target_word_size() == 4 {
-        return true;
+        return;
     }
     for arch in ["x86", "wasm32"] {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -60,36 +59,44 @@ fn at_word_size_4(test: &str) -> bool {
             String::from_utf8_lossy(&output.stderr),
         );
     }
-    false
 }
 
-/// Bodies of `fn(i: src, j: src, c: bool, arr: &mut [src]) -> usize` around
-/// `i as usize`. rustc copies every operand into a temporary first:
+fn int_ty(sign: &str, atom: &str) -> serde_json::Value {
+    serde_json::json!({"Scalar": {"Integer": {sign: atom}}})
+}
+
+/// Bodies of `fn(i: Src, j: Src, c: bool) -> Dst` around `i as Dst`. rustc
+/// copies every operand into a temporary first:
 /// `compared = copy i; cond = compared < 0; switch cond` and
-/// `cast = copy i; _0 = cast as usize`.
+/// `cast = copy i; _0 = cast as Dst`.
 struct CastBody {
     src: serde_json::Value,
+    dst: serde_json::Value,
+    /// `Rvalue::Cast` instead of `Rvalue::UnaryOp(Cast)`: the two spellings
+    /// have an arm each.
+    rvalue_cast: bool,
 }
 
 const I: u64 = 1;
 const J: u64 = 2;
 const C: u64 = 3;
-const ARR: u64 = 4;
-const COND: u64 = 5;
-const COMPARED: u64 = 6;
-const CAST: u64 = 7;
-const BORROW: u64 = 8;
+const COND: u64 = 4;
+const COMPARED: u64 = 5;
+const CAST: u64 = 6;
 
 impl CastBody {
+    fn new(src: &str, dst: &str) -> Self {
+        CastBody {
+            src: int_ty("Signed", src),
+            dst: int_ty("Unsigned", dst),
+            rvalue_cast: false,
+        }
+    }
+
     fn ty(&self, local: u64) -> serde_json::Value {
-        use crate::front::mir::tests::{interior_bool, interior_raw_mut, usize_ty};
         match local {
-            0 => usize_ty(),
-            C | COND => interior_bool(),
-            BORROW => interior_raw_mut(self.src.clone()),
-            ARR => serde_json::json!({
-                "Ref": ["Erased", {"Slice": [self.src, null]}, "Mut"]
-            }),
+            0 => self.dst.clone(),
+            C | COND => crate::front::mir::tests::interior_bool(),
             _ => self.src.clone(),
         }
     }
@@ -119,69 +126,37 @@ impl CastBody {
         serde_json::json!({"Const": [literal, ty]})
     }
 
-    /// `cond = i <op> literal`.
-    fn compare_with(&self, op: &str, literal: serde_json::Value) -> Vec<serde_json::Value> {
+    /// `cond = local <op> value`, or `cond = value <op> local` when `mirrored`.
+    fn compare(&self, local: u64, op: &str, value: &str, mirrored: bool) -> Vec<serde_json::Value> {
         let tested = serde_json::json!({"Move": self.place(COMPARED)});
+        let value = self.literal(&self.src, value);
+        let operands = if mirrored {
+            serde_json::json!([op, value, tested])
+        } else {
+            serde_json::json!([op, tested, value])
+        };
         vec![
-            self.copy(COMPARED, I),
-            self.assign(COND, serde_json::json!({"BinaryOp": [op, tested, literal]})),
+            self.copy(COMPARED, local),
+            self.assign(COND, serde_json::json!({"BinaryOp": operands})),
         ]
     }
 
-    /// `cond = i <op> 0`.
-    fn compare(&self, op: &str) -> Vec<serde_json::Value> {
-        self.compare_with(op, self.literal(&self.src, "0"))
-    }
-
-    /// `cond = 0 <op> i`.
-    fn compare_mirrored(&self, op: &str) -> Vec<serde_json::Value> {
-        let tested = serde_json::json!({"Move": self.place(COMPARED)});
-        let zero = self.literal(&self.src, "0");
-        vec![
-            self.copy(COMPARED, I),
-            self.assign(COND, serde_json::json!({"BinaryOp": [op, zero, tested]})),
-        ]
-    }
-
-    /// `(*arr)[i] = j`.
-    fn store_item(&self) -> serde_json::Value {
-        let slice = serde_json::json!({"Slice": [self.src, null]});
-        let place = serde_json::json!({
-            "kind": {"Projection": [
-                {"kind": {"Projection": [self.place(ARR), "Deref"]}, "ty": slice},
-                {"Index": {"offset": {"Read": self.place(I)}, "from_end": false}}
-            ]},
-            "ty": self.src
-        });
-        crate::front::mir::tests::interior_assign(
-            place,
-            crate::front::mir::tests::interior_use(self.place(J)),
-        )
-    }
-
-    /// `_0 = i as usize`.
+    /// `_0 = i as Dst`.
     fn cast(&self) -> Vec<serde_json::Value> {
-        vec![
-            self.copy(CAST, I),
-            self.assign(
-                0,
-                serde_json::json!({"UnaryOp": [
-                    {"Cast": {"Scalar": {"Integer": {"Unsigned": "Usize"}}}},
-                    {"Move": self.place(CAST)}
-                ]}),
-            ),
-        ]
+        let kind = serde_json::json!({"Scalar": self.dst["Scalar"]});
+        let operand = serde_json::json!({"Move": self.place(CAST)});
+        let rvalue = if self.rvalue_cast {
+            serde_json::json!({"Cast": [kind, operand, self.dst]})
+        } else {
+            serde_json::json!({"UnaryOp": [{"Cast": kind}, operand]})
+        };
+        vec![self.copy(CAST, I), self.assign(0, rvalue)]
     }
 
     /// `_0 = 0`.
     fn return_zero(&self) -> Vec<serde_json::Value> {
-        vec![self.set(0, "0")]
-    }
-
-    /// `dest = <value>`.
-    fn set(&self, dest: u64, value: &str) -> serde_json::Value {
-        let literal = self.literal(&self.ty(dest), value);
-        self.assign(dest, serde_json::json!({"Use": [literal, "No"]}))
+        let zero = self.literal(&self.dst, "0");
+        vec![self.assign(0, serde_json::json!({"Use": [zero, "No"]}))]
     }
 
     fn switch(&self, cond: u64, then_bb: u64, else_bb: u64) -> serde_json::Value {
@@ -192,14 +167,15 @@ impl CastBody {
         )
     }
 
-    /// `head; if cond { then_arm } else { else_arm }`.
-    fn lower_if(
-        &self,
-        head: Vec<serde_json::Value>,
-        then_arm: Vec<serde_json::Value>,
-        else_arm: Vec<serde_json::Value>,
-    ) -> FunctionGraph {
+    /// `head; if cond { 0 } else { i as Dst }`, or with the arms swapped when
+    /// the cast is on the true side.
+    fn lower_if(&self, head: Vec<serde_json::Value>, cast_when: bool) -> FunctionGraph {
         use crate::front::mir::tests::{interior_bb, interior_goto, interior_trailing_return};
+        let (then_arm, else_arm) = if cast_when {
+            (self.cast(), self.return_zero())
+        } else {
+            (self.return_zero(), self.cast())
+        };
         self.lower(vec![
             interior_bb(head, self.switch(COND, 1, 2)),
             interior_bb(then_arm, interior_goto(3)),
@@ -208,390 +184,378 @@ impl CastBody {
         ])
     }
 
+    /// `if i < 0 { 0 } else { i as Dst }`.
+    fn proven(&self) -> FunctionGraph {
+        self.lower_if(self.compare(I, "Lt", "0", false), false)
+    }
+
+    /// `i as Dst`.
+    fn unproven(&self) -> FunctionGraph {
+        use crate::front::mir::tests::{interior_bb, interior_return};
+        self.lower(vec![interior_bb(self.cast(), interior_return())])
+    }
+
     fn lower(&self, blocks: Vec<serde_json::Value>) -> FunctionGraph {
-        use crate::front::mir::tests::{
-            interior_caller, interior_local, interior_opaque, llbc_with_types,
-        };
-        let names = [
-            None,
-            Some("i"),
-            Some("j"),
-            Some("c"),
-            Some("arr"),
-            None,
-            None,
-            None,
-            None,
-        ];
+        use crate::front::mir::tests::{interior_caller, interior_local, llbc_with_types};
+        let names = [None, Some("i"), Some("j"), Some("c"), None, None, None];
         let locals = (0u64..)
             .zip(names)
             .map(|(index, name)| interior_local(index, name, &self.ty(index)))
             .collect();
         let fun = interior_caller(
             "cast_it",
-            4,
-            vec![self.ty(I), self.ty(J), self.ty(C), self.ty(ARR)],
+            3,
+            vec![self.ty(I), self.ty(J), self.ty(C)],
             self.ty(0),
             locals,
             blocks,
         );
-        let next = interior_opaque(1, &["fixture", "next"], vec![], self.src.clone());
-        let llbc = llbc_with_types("fixture", vec![], vec![fun, next]);
+        let llbc = llbc_with_types("fixture", vec![], vec![fun]);
         crate::test_support::lower_function(&llbc, "cast_it").expect("lower cast_it")
     }
 }
 
-/// `(int_and count, cast_int_to_uint count)`. Every `int_and` has to be the
-/// 32-bit mask.
-fn count_casts(graph: &FunctionGraph) -> (usize, usize) {
-    let ops = || graph.blocks.iter().flat_map(|block| &block.operations);
-    let masks: Vec<_> = ops()
-        .filter_map(|op| match &op.kind {
-            OpKind::BinOp { op, rhs, .. } if op == "and" => Some(rhs),
+/// The `(SRC, DST, x)` arguments of every marker in `graph`.
+fn cast_markers(graph: &mut FunctionGraph) -> Vec<&mut Vec<crate::model::LinkArg>> {
+    graph
+        .blocks
+        .iter_mut()
+        .flat_map(|block| &mut block.operations)
+        .filter_map(|op| match &mut op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                args,
+                ..
+            } if crate::codewriter::jtransform::is_cast_signed_to_unsigned_path(segments) => {
+                Some(args)
+            }
             _ => None,
         })
-        .collect();
-    for rhs in &masks {
-        assert!(
-            ops().any(|op| op.result.as_ref() == Some(*rhs)
-                && matches!(op.kind, OpKind::ConstUInt(0xffff_ffff))),
-            "the mask is 0xffff_ffff; graph={}",
-            graph.dump()
-        );
-    }
-    let retypes = ops()
-        .filter(|op| matches!(&op.kind, OpKind::UnaryOp { op, .. } if op == "cast_int_to_uint"))
-        .count();
-    (masks.len(), retypes)
+        .collect()
 }
 
-const MASKED: (usize, usize) = (1, 0);
-const RETYPED: (usize, usize) = (0, 1);
+/// The JitCode of `graph` off the rtyped graph (Spine B) and off the graph the
+/// front end built (Spine A).
+struct Jitcodes {
+    rtyped: std::sync::Arc<crate::jitcode::JitCode>,
+    front: std::sync::Arc<crate::jitcode::JitCode>,
+}
 
-/// `if i < 0 { .. } else { i as usize }` and the other comparisons with 0
-/// that `_compare_helper` (`binaryop.py`) derives `nonneg` from.
+fn assemble(graph: &FunctionGraph) -> Jitcodes {
+    let _lock = crate::translator::rtyper::cutover::specialize_test_lock();
+    let config = crate::codewriter::jtransform::GraphTransformConfig::default();
+    let path = crate::parse::CallPath::from_segments(["fixture", "cast_it"]);
+    let mut callcontrol = crate::codewriter::call::CallControl::new();
+    callcontrol.register_function_graph(path.clone(), graph.clone());
+    callcontrol.find_all_graphs_for_tests();
+    let mut codewriter = crate::codewriter::codewriter::CodeWriter::new();
+    codewriter.run_two_phase_prepass(&callcontrol);
+    let rtyped = codewriter
+        .opname_spine_jitcode_for_two_phase_subject(&path, &mut callcontrol, &config, 0)
+        .unwrap_or_else(|| panic!("cast_it is not rtyped; graph={}", graph.dump()));
+    let front = std::sync::Arc::new(crate::jitcode::JitCode::new("cast_it"));
+    codewriter.transform_graph_to_jitcode(
+        graph,
+        &path,
+        &mut callcontrol,
+        &config,
+        &front,
+        false,
+        0,
+    );
+    Jitcodes { rtyped, front }
+}
+
+/// How often `jitcode` masks with the low `size` bytes. The bodies here have
+/// no other binary operation.
+fn count_masks(jitcode: &crate::jitcode::JitCode, size: u32) -> usize {
+    let dump = jitcode.dump();
+    let mask = format!("${} ->", (1u64 << (8 * size)) - 1);
+    let masks = dump.lines().filter(|line| line.contains(&mask)).count();
+    let binops = dump.lines().filter(|line| line.contains(" binop ")).count();
+    assert_eq!(masks, binops, "every binop is a mask; dump:\n{dump}");
+    masks
+}
+
+/// Same-width casts, with their size on this target.
+fn same_width_casts() -> Vec<(CastBody, u32)> {
+    vec![
+        (
+            CastBody::new("Isize", "Usize"),
+            crate::layout::target_word_size() as u32,
+        ),
+        (CastBody::new("I32", "U32"), 4),
+        (CastBody::new("I16", "U16"), 2),
+        (CastBody::new("I8", "U8"), 1),
+    ]
+}
+
+/// The front end does not look at ranges: each signed to unsigned cast of
+/// equal width below `Signed` is one marker, from both cast arms and on both
+/// sides of a branch. A cast as wide as `Signed` has none.
 #[test]
-fn nonneg_branch_drops_the_same_width_cast_mask() {
-    if !at_word_size_4("nonneg_branch_drops_the_same_width_cast_mask") {
+fn same_width_cast_below_signed_is_a_marker() {
+    use crate::flowspace::model::ConstValue;
+    use crate::translator::rtyper::lltypesystem::rffi::size_and_sign;
+    at_every_word_model("same_width_cast_below_signed_is_a_marker");
+    let signed = crate::layout::target_signed_size() as u32;
+    for (mut body, size) in same_width_casts() {
+        for rvalue_cast in [false, true] {
+            body.rvalue_cast = rvalue_cast;
+            for mut graph in [body.proven(), body.unproven()] {
+                let dump = graph.dump();
+                let types: Vec<Vec<_>> = cast_markers(&mut graph)
+                    .into_iter()
+                    .map(|args| {
+                        args[..2]
+                            .iter()
+                            .map(|arg| match arg {
+                                crate::model::LinkArg::Const(c) => match &c.value {
+                                    ConstValue::LowLevelType(ty) => size_and_sign(ty).unwrap(),
+                                    other => panic!("{other:?} is not a type"),
+                                },
+                                other => panic!("{other:?} is not a Constant"),
+                            })
+                            .collect()
+                    })
+                    .collect();
+                let expected = if size < signed {
+                    vec![vec![(size as usize, false), (size as usize, true)]]
+                } else {
+                    vec![]
+                };
+                assert_eq!(types, expected, "{} bytes; graph={dump}", size);
+            }
+        }
+    }
+}
+
+/// `_compare_helper` (`binaryop.py`) makes `i` nonneg on one side of every
+/// comparison with 0. The cast there has no mask, and the same cast on the
+/// other side has one.
+#[test]
+fn a_branch_that_proves_nonneg_drops_the_mask() {
+    at_every_word_model("a_branch_that_proves_nonneg_drops_the_mask");
+    let signed = crate::layout::target_signed_size() as u32;
+    for (body, size) in same_width_casts() {
+        if size >= signed {
+            continue;
+        }
+        for (op, mirrored_op, holds_when) in [
+            ("Lt", "Gt", false),
+            ("Le", "Ge", false),
+            ("Ne", "Ne", false),
+            ("Ge", "Le", true),
+            ("Gt", "Lt", true),
+            ("Eq", "Eq", true),
+        ] {
+            for (op, mirrored) in [(op, false), (mirrored_op, true)] {
+                for cast_when in [true, false] {
+                    let graph = body.lower_if(body.compare(I, op, "0", mirrored), cast_when);
+                    let jitcodes = assemble(&graph);
+                    assert_eq!(
+                        count_masks(&jitcodes.rtyped, size),
+                        usize::from(cast_when != holds_when),
+                        "{size} bytes, {op} 0, mirrored {mirrored}, cast when {cast_when}; dump:\n{}",
+                        jitcodes.rtyped.dump()
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn an_unproven_same_width_cast_keeps_the_mask() {
+    use crate::front::mir::tests::{interior_bb, interior_goto, interior_trailing_return};
+    at_every_word_model("an_unproven_same_width_cast_keeps_the_mask");
+    let signed = crate::layout::target_signed_size() as u32;
+    for (body, size) in same_width_casts() {
+        if size >= signed {
+            continue;
+        }
+        let masked = |graph: FunctionGraph, what: &str| {
+            let jitcodes = assemble(&graph);
+            assert_eq!(
+                count_masks(&jitcodes.rtyped, size),
+                1,
+                "{size} bytes, {what}; dump:\n{}",
+                jitcodes.rtyped.dump()
+            );
+        };
+        masked(body.unproven(), "no branch");
+        masked(
+            body.lower_if(body.compare(I, "Lt", "0", false), true),
+            "the negative side",
+        );
+        // `i < -1` is false for -1.
+        masked(
+            body.lower_if(body.compare(I, "Lt", "-1", false), false),
+            "compared with -1",
+        );
+        masked(
+            body.lower_if(body.compare(J, "Lt", "0", false), false),
+            "another value compared",
+        );
+        // `if c { if i < 0 { return 0 } } i as Dst`.
+        masked(
+            body.lower(vec![
+                interior_bb(vec![], body.switch(C, 1, 3)),
+                interior_bb(body.compare(I, "Lt", "0", false), body.switch(COND, 2, 3)),
+                interior_bb(body.return_zero(), interior_goto(4)),
+                interior_bb(body.cast(), interior_goto(4)),
+                interior_trailing_return(),
+            ]),
+            "a proven and an unproven path merge",
+        );
+    }
+}
+
+/// `if c || i < 0 { 0 } else { i as Dst }`, the shape around the cast in
+/// `ll_dict_setitem_lookup_done_orig`: only the second test proves anything,
+/// and every path to the cast goes through it.
+#[test]
+fn a_branch_after_another_test_drops_the_mask() {
+    use crate::front::mir::tests::{interior_bb, interior_goto, interior_trailing_return};
+    at_every_word_model("a_branch_after_another_test_drops_the_mask");
+    let signed = crate::layout::target_signed_size() as u32;
+    for (body, size) in same_width_casts() {
+        if size >= signed {
+            continue;
+        }
+        let graph = body.lower(vec![
+            interior_bb(vec![], body.switch(C, 2, 1)),
+            interior_bb(body.compare(I, "Lt", "0", false), body.switch(COND, 2, 3)),
+            interior_bb(body.return_zero(), interior_goto(4)),
+            interior_bb(body.cast(), interior_goto(4)),
+            interior_trailing_return(),
+        ]);
+        let jitcodes = assemble(&graph);
+        assert_eq!(
+            count_masks(&jitcodes.rtyped, size),
+            0,
+            "{size} bytes; dump:\n{}",
+            jitcodes.rtyped.dump()
+        );
+    }
+}
+
+/// An unsigned annotation is always nonneg. It is not a proof about the signed
+/// value the word holds.
+#[test]
+fn an_unsigned_operand_keeps_the_mask() {
+    let mut graph = CastBody::new("I32", "U32").unproven();
+    for op in graph
+        .blocks
+        .iter_mut()
+        .flat_map(|block| &mut block.operations)
+    {
+        if let OpKind::Input { name, ty, .. } = &mut op.kind
+            && name == "i"
+        {
+            *ty = ValueType::Unsigned;
+        }
+    }
+    let jitcodes = assemble(&graph);
+    assert_eq!(
+        count_masks(&jitcodes.rtyped, 4),
+        1,
+        "dump:\n{}",
+        jitcodes.rtyped.dump()
+    );
+}
+
+/// An `i64` does not fit the 4-byte `usize` of wasm32: the mask truncates a
+/// non-negative source too.
+#[test]
+fn a_truncating_cast_keeps_the_mask_of_a_nonneg_source() {
+    at_every_word_model("a_truncating_cast_keeps_the_mask_of_a_nonneg_source");
+    if crate::layout::target_word_size() >= crate::layout::target_signed_size() {
         return;
     }
-    let body = CastBody {
-        src: crate::front::mir::tests::isize_ty(),
-    };
-    for (op, holds_when) in [
-        ("Lt", false),
-        ("Le", false),
-        ("Ne", false),
-        ("Ge", true),
-        ("Gt", true),
-        ("Eq", true),
-    ] {
-        let mirrored = match op {
-            "Lt" => "Gt",
-            "Le" => "Ge",
-            "Gt" => "Lt",
-            "Ge" => "Le",
-            _ => op,
-        };
-        for head in [body.compare(op), body.compare_mirrored(mirrored)] {
-            for cast_when in [true, false] {
-                let (then_arm, else_arm) = if cast_when {
-                    (body.cast(), body.return_zero())
-                } else {
-                    (body.return_zero(), body.cast())
-                };
-                let graph = body.lower_if(head.clone(), then_arm, else_arm);
-                let expected = if cast_when == holds_when {
-                    RETYPED
-                } else {
-                    MASKED
-                };
+    let body = CastBody::new("I64", "Usize");
+    for mut graph in [body.proven(), body.unproven()] {
+        assert!(cast_markers(&mut graph).is_empty(), "{}", graph.dump());
+        let jitcodes = assemble(&graph);
+        for jitcode in [&jitcodes.rtyped, &jitcodes.front] {
+            assert_eq!(count_masks(jitcode, 4), 1, "dump:\n{}", jitcode.dump());
+        }
+    }
+}
+
+/// A graph the rtyper skipped goes to the codewriter as the front end built
+/// it. Nothing there proves the operand non-negative, and the width of the
+/// mask does not depend on what the result was stamped with.
+#[test]
+fn a_front_graph_keeps_the_mask_whatever_the_stamp() {
+    use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+    at_every_word_model("a_front_graph_keeps_the_mask_whatever_the_stamp");
+    let signed = crate::layout::target_signed_size() as u32;
+    for (body, size) in same_width_casts() {
+        if size >= signed {
+            continue;
+        }
+        for graph in [body.proven(), body.unproven()] {
+            for stamp in [
+                None,
+                Some(LowLevelType::Signed),
+                Some(LowLevelType::Unsigned),
+            ] {
+                for op in graph.blocks.iter().flat_map(|block| &block.operations) {
+                    if let OpKind::Call { .. } = &op.kind {
+                        op.result
+                            .as_ref()
+                            .expect("the marker has a result")
+                            .set_concretetype(stamp.clone());
+                    }
+                }
+                let jitcodes = assemble(&graph);
                 assert_eq!(
-                    count_casts(&graph),
-                    expected,
-                    "i {op} 0, cast when {cast_when}; graph={}",
-                    graph.dump()
+                    count_masks(&jitcodes.front, size),
+                    1,
+                    "{size} bytes, stamped {stamp:?}; dump:\n{}",
+                    jitcodes.front.dump()
                 );
             }
         }
     }
 }
 
-/// `RDict::lookup`: `let i = next(); if i < 0 { None } else { Some(i as usize) }`,
-/// and the same body with the arms swapped.
+/// The marker names both types so the rtyper can refuse a pair it does not
+/// mean anything for.
 #[test]
-fn nonneg_branch_drops_the_mask_of_an_option_payload_cast() {
-    use crate::front::mir::tests::{
-        interior_assign, interior_bb, interior_bool, interior_call_with_types, interior_caller,
-        interior_goto, interior_local, interior_opaque, interior_place, interior_return,
-        interior_switch_if, interior_unwind, interior_use, isize_ty, llbc_with_types,
-        option_adt_node, option_enum, usize_ty,
-    };
-    if !at_word_size_4("nonneg_branch_drops_the_mask_of_an_option_payload_cast") {
-        return;
-    }
-    let option = option_adt_node(0, usize_ty());
-    let [i, cond, compared, cast, payload] = [1, 2, 3, 4, 5];
-    let tys = [
-        option.clone(),
-        isize_ty(),
-        interior_bool(),
-        isize_ty(),
-        isize_ty(),
-        usize_ty(),
-    ];
-    let place = |local: u64| interior_place(local, &tys[local as usize]);
-    let zero = serde_json::json!({"Const": [
-        {"Integer": {"Signed": ["Isize", "0"]}}, isize_ty()
-    ]});
-    for (none_bb, some_bb, expected) in [(2, 3, RETYPED), (3, 2, MASKED)] {
-        let mut blocks = vec![
-            interior_bb(
-                vec![],
-                interior_call_with_types(1, vec![], place(i), 1, 5, vec![]),
-            ),
-            interior_bb(
-                vec![
-                    interior_assign(place(compared), interior_use(place(i))),
-                    interior_assign(
-                        place(cond),
-                        serde_json::json!({"BinaryOp": ["Lt", {"Move": place(compared)}, zero]}),
-                    ),
-                ],
-                interior_switch_if(serde_json::json!({"Move": place(cond)}), 2, 3),
-            ),
-        ];
-        let none = interior_bb(
-            vec![interior_assign(
-                place(0),
-                serde_json::json!({"Aggregate": [{"Adt": [0, 0, null]}, []]}),
-            )],
-            interior_goto(4),
-        );
-        let some = interior_bb(
-            vec![
-                interior_assign(place(cast), interior_use(place(i))),
-                interior_assign(
-                    place(payload),
-                    serde_json::json!({"UnaryOp": [
-                        {"Cast": {"Scalar": {"Integer": {"Unsigned": "Usize"}}}},
-                        {"Move": place(cast)}
-                    ]}),
-                ),
-                interior_assign(
-                    place(0),
-                    serde_json::json!({"Aggregate": [
-                        {"Adt": [0, 1, null]}, [{"Move": place(payload)}]
-                    ]}),
-                ),
-            ],
-            interior_goto(4),
-        );
-        blocks.extend(if none_bb < some_bb {
-            [none, some]
-        } else {
-            [some, none]
-        });
-        blocks.push(interior_bb(vec![], interior_return()));
-        blocks.push(interior_bb(vec![], interior_unwind()));
-        let locals = (0u64..)
-            .zip(&tys)
-            .map(|(index, ty)| interior_local(index, (index == i).then_some("i"), ty))
-            .collect();
-        let fun = interior_caller("lookup", 0, vec![], option.clone(), locals, blocks);
-        let next = interior_opaque(1, &["fixture", "next"], vec![], isize_ty());
-        let llbc = llbc_with_types("fixture", vec![option_enum(0)], vec![fun, next]);
-        let graph = crate::test_support::lower_function(&llbc, "lookup").expect("lower lookup");
-        assert_eq!(count_casts(&graph), expected, "graph={}", graph.dump());
-    }
-}
-
-#[test]
-fn unproven_same_width_cast_keeps_the_mask() {
-    use crate::front::mir::tests::{
-        interior_bb, interior_call_with_types, interior_goto, interior_return,
-        interior_trailing_return, interior_unwind, isize_ty,
-    };
-    if !at_word_size_4("unproven_same_width_cast_keeps_the_mask") {
-        return;
-    }
-    let body = CastBody { src: isize_ty() };
-    let masked = |graph: FunctionGraph, what: &str| {
-        assert_eq!(
-            count_casts(&graph),
-            MASKED,
-            "{what}; graph={}",
-            graph.dump()
-        );
-    };
-
-    masked(
-        body.lower(vec![interior_bb(body.cast(), interior_return())]),
-        "no branch",
-    );
-
-    // `i` is rebound between the branch and the cast.
-    let mut rebound = vec![body.copy(I, J)];
-    rebound.extend(body.cast());
-    masked(
-        body.lower_if(body.compare("Lt"), body.return_zero(), rebound),
-        "rebound in the cast block",
-    );
-    let mut rebound = vec![body.set(I, "-1")];
-    rebound.extend(body.cast());
-    masked(
-        body.lower_if(body.compare("Lt"), body.return_zero(), rebound),
-        "set to -1 in the cast block",
-    );
-
-    // `if i < 0 { return 0 } i = next(); i as usize`.
-    masked(
-        body.lower(vec![
-            interior_bb(body.compare("Lt"), body.switch(COND, 1, 2)),
-            interior_bb(body.return_zero(), interior_goto(4)),
-            interior_bb(
-                vec![],
-                interior_call_with_types(1, vec![], body.place(I), 3, 5, vec![]),
-            ),
-            interior_bb(body.cast(), interior_goto(4)),
-            interior_trailing_return(),
-            interior_bb(vec![], interior_unwind()),
-        ]),
-        "rebound by a call",
-    );
-
-    // `i` is rebound between the comparison and the switch on it.
-    let mut stale = body.compare("Lt");
-    stale.push(body.copy(I, J));
-    masked(
-        body.lower_if(stale, body.return_zero(), body.cast()),
-        "rebound after the comparison",
-    );
-
-    // `i < -1` is false for -1.
-    masked(
-        body.lower_if(
-            body.compare_with("Lt", body.literal(&body.src, "-1")),
-            body.return_zero(),
-            body.cast(),
-        ),
-        "negative constant",
-    );
-
-    // The comparison is of another local.
-    let mut other = body.compare("Lt");
-    other[0] = body.copy(COMPARED, J);
-    masked(
-        body.lower_if(other, body.return_zero(), body.cast()),
-        "another local compared",
-    );
-
-    // `i` can be written through a pointer.
-    let mut borrowed = body.compare("Lt");
-    borrowed.insert(
-        0,
-        body.assign(
-            BORROW,
-            serde_json::json!({"RawPtr": {
-                "place": body.place(I), "kind": "Mut", "ptr_metadata": null
-            }}),
-        ),
-    );
-    masked(
-        body.lower_if(borrowed, body.return_zero(), body.cast()),
-        "address taken",
-    );
-
-    // `if c { if i < 0 { return 0 } } i as usize`.
-    masked(
-        body.lower(vec![
-            interior_bb(vec![], body.switch(C, 1, 3)),
-            interior_bb(body.compare("Lt"), body.switch(COND, 2, 3)),
-            interior_bb(body.return_zero(), interior_goto(4)),
-            interior_bb(body.cast(), interior_goto(4)),
-            interior_trailing_return(),
-        ]),
-        "the cast block has a second predecessor",
-    );
-
-    // `do { arr[i] = j; cond = c; _0 = i as usize } while i >= 0`: the
-    // caller enters block 0 without the test. The loop reads every
-    // parameter, so each is live on the back edge.
-    let mut entry = vec![body.store_item(), body.copy(COND, C)];
-    entry.extend(body.cast());
-    masked(
-        body.lower(vec![
-            interior_bb(entry, interior_goto(1)),
-            interior_bb(body.compare("Ge"), body.switch(COND, 0, 2)),
-            interior_trailing_return(),
-        ]),
-        "the entry block",
-    );
-}
-
-/// `(*arr)[i] = j` reads `i` and writes neither `i` nor `j`: the proof is
-/// still the one of `i`, and a branch on `j` gives none.
-#[test]
-fn item_store_between_the_branch_and_the_cast_keeps_the_proof() {
-    if !at_word_size_4("item_store_between_the_branch_and_the_cast_keeps_the_proof") {
-        return;
-    }
-    let body = CastBody {
-        src: crate::front::mir::tests::isize_ty(),
-    };
-    let mut cast = vec![body.store_item()];
-    cast.extend(body.cast());
-    let mut other = body.compare("Lt");
-    other[0] = body.copy(COMPARED, J);
-    for (head, expected) in [(body.compare("Lt"), RETYPED), (other, MASKED)] {
-        let graph = body.lower_if(head, body.return_zero(), cast.clone());
-        assert_eq!(count_casts(&graph), expected, "graph={}", graph.dump());
-    }
-}
-
-/// An edge both outcomes take says nothing about the condition.
-#[test]
-fn bool_switch_outcome_needs_distinct_targets() {
-    use majit_charon_reader::ullbc::SwitchTargets;
-    let outcome = |then_bb, else_bb, succ| {
-        super::bool_switch_outcome(&SwitchTargets::If(then_bb, else_bb), succ)
-    };
-    assert_eq!(outcome(1, 2, 1), Some(true));
-    assert_eq!(outcome(1, 2, 2), Some(false));
-    assert_eq!(outcome(1, 2, 3), None);
-    assert_eq!(outcome(1, 1, 1), None);
-}
-
-/// An `i64` does not fit a 4-byte `usize`: the mask truncates a non-negative
-/// source too.
-#[test]
-fn nonneg_branch_keeps_the_mask_of_a_truncating_cast() {
-    if !at_word_size_4("nonneg_branch_keeps_the_mask_of_a_truncating_cast") {
-        return;
-    }
-    let body = CastBody {
-        src: crate::front::mir::tests::i64_ty(),
-    };
-    let graph = body.lower_if(body.compare("Lt"), body.return_zero(), body.cast());
-    assert_eq!(count_casts(&graph), MASKED, "graph={}", graph.dump());
-}
-
-/// A word that fills the Int box has no mask, with or without a branch.
-#[test]
-fn word_sized_cast_is_a_retype_at_word_size_8() {
-    use crate::front::mir::tests::{i64_ty, interior_bb, interior_return, isize_ty};
-    if crate::layout::target_word_size() != 8 {
-        return;
-    }
-    for src in [isize_ty(), i64_ty()] {
-        let body = CastBody { src };
-        for graph in [
-            body.lower(vec![interior_bb(body.cast(), interior_return())]),
-            body.lower_if(body.compare("Lt"), body.return_zero(), body.cast()),
-            body.lower_if(body.compare("Lt"), body.cast(), body.return_zero()),
-        ] {
-            assert_eq!(count_casts(&graph), RETYPED, "graph={}", graph.dump());
+fn a_marker_with_other_widths_is_a_typer_error() {
+    use crate::flowspace::model::ConstValue;
+    use crate::translator::rtyper::cutover::{specialize_legacy_graph, specialize_test_lock};
+    use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+    use crate::translator::rtyper::lltypesystem::rffi;
+    let _lock = specialize_test_lock();
+    let body = CastBody::new("I32", "U32");
+    let rtype = |src: &LowLevelType, dst: &LowLevelType| {
+        let mut graph = body.unproven();
+        let constant = |ty: &LowLevelType| {
+            crate::model::LinkArg::from(ConstValue::LowLevelType(Box::new(ty.clone())))
+        };
+        for args in cast_markers(&mut graph) {
+            args[0] = constant(src);
+            args[1] = constant(dst);
         }
+        specialize_legacy_graph(&graph).map(|_| ())
+    };
+    rtype(&rffi::INT, &rffi::UINT).expect("INT -> UINT is the cast the marker is for");
+    for (src, dst) in [
+        (&*rffi::SHORT, &*rffi::UINT),
+        (&*rffi::INT, &*rffi::USHORT),
+        (&*rffi::UINT, &*rffi::UINT),
+        (&*rffi::INT, &*rffi::INT),
+        (&LowLevelType::Signed, &LowLevelType::Unsigned),
+    ] {
+        let err = rtype(src, dst).expect_err("not a same-width cast below Signed");
+        assert!(
+            err.to_string()
+                .contains("is not a same-width signed to unsigned cast"),
+            "{src:?} -> {dst:?}: {err}"
+        );
     }
 }
 

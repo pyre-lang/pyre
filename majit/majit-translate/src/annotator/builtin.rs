@@ -310,6 +310,11 @@ fn register_builtins() -> HashMap<String, BuiltinAnalyzer> {
     // etc., which is the source-of-truth for the per-callable
     // semantics.
     analyzer_for(&mut reg, "rarithmetic.intmask", rarith_intmask);
+    analyzer_for(
+        &mut reg,
+        crate::runtime_names::shims::CAST_SIGNED_TO_UNSIGNED,
+        cast_signed_to_unsigned,
+    );
     analyzer_for(&mut reg, "rarithmetic.longlongmask", rarith_longlongmask);
     analyzer_for(&mut reg, "rarithmetic.ulonglongmask", rarith_ulonglongmask);
     analyzer_for(
@@ -1892,6 +1897,25 @@ pub fn rarith_intmask(
     _kwds: &HashMap<String, Option<SomeValue>>,
 ) -> Result<SomeValue, AnnotatorError> {
     Ok(SomeValue::Integer(SomeInteger::default()))
+}
+
+/// [`crate::runtime_names::shims::CAST_SIGNED_TO_UNSIGNED`]: the result is an
+/// `r_uint` word (`rarithmetic.py` `ForTypeEntry.compute_result_annotation`).
+/// The rtyper checks `SRC` and `DST`.
+fn cast_signed_to_unsigned(
+    _bk: &Rc<Bookkeeper>,
+    args_s: &[Option<SomeValue>],
+    kwds: &HashMap<String, Option<SomeValue>>,
+) -> Result<SomeValue, AnnotatorError> {
+    if !kwds.is_empty() || args_s.len() != 3 {
+        return Err(AnnotatorError::new(
+            "cast_signed_to_unsigned() expects (SRC, DST, value) positional arguments",
+        ));
+    }
+    Ok(SomeValue::Integer(SomeInteger::new_with_knowntype(
+        true,
+        crate::annotator::model::KnownType::Ruint,
+    )))
 }
 
 /// Upstream `rarith_longlongmask(s_obj)` (builtin.py).

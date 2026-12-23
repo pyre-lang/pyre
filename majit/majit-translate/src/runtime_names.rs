@@ -142,6 +142,14 @@ pub(crate) mod shims {
     pub(crate) const STRINGBUILDER_NEW: &str = "__majit_stringbuilder_new";
     pub(crate) const STRINGBUILDER_APPEND: &str = "__majit_stringbuilder_append";
     pub(crate) const STRINGBUILDER_BUILD: &str = "__majit_stringbuilder_build";
+    /// `__majit_cast_signed_to_unsigned(SRC, DST, x)`, an attribute of
+    /// `rpython.rlib.rarithmetic`: `x` holds a value of the signed type `SRC`,
+    /// and the result is that value converted to the unsigned type `DST`. Both
+    /// are `n` bytes, `n < sizeof(Signed)`, so a negative `x` leaves bits set
+    /// above `DST` that the conversion has to clear.
+    /// Upstream has no such case for a pointer-sized integer, because no
+    /// target there has a `Signed` wider than a pointer.
+    pub(crate) const CAST_SIGNED_TO_UNSIGNED: &str = "__majit_cast_signed_to_unsigned";
     /// Prefix, not a whole name: the wrapping arithmetic shims are
     /// `__majit_wrap_<op>`, matched by prefix where the op is not known.
     pub(crate) const WRAP_PREFIX: &str = "__majit_wrap_";

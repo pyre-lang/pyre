@@ -255,3 +255,109 @@ fn module_dict_len_reads_num_live_items() {
         );
     });
 }
+
+/// `RDict::lookup`, `next_valid_slot` and `prev_valid_slot` cast an `isize`
+/// slot to `usize` after testing `i < 0`. The annotator makes the slot nonneg
+/// there, so on wasm32, where an `isize` is narrower than `Signed`, the cast is
+/// `cast_int_to_uint` and the JitCode has no `0xffff_ffff` mask. The one in
+/// `lookup` stays when the graph is not rtyped (`Transformer` always masks), so
+/// this also checks that these bodies reach the rtyped spine.
+///
+/// The target is read once per process, so the pipeline runs in a child. No
+/// helper address is bound.
+#[test]
+#[ignore = "runs the helper pipeline over two LLBC artifacts as wasm32"]
+fn wasm32_slot_casts_after_a_sign_test_have_no_mask() {
+    use majit_translate::{AnalyzeConfig, CallPath, GraphTransformConfig, PipelineConfig};
+
+    const TARGET: &str = "wasm32-unknown-unknown";
+    if std::env::var("TARGET").as_deref() != Ok(TARGET) {
+        let sidecar = |llbc: &str| llbc.replace(".ullbc", &format!(".{TARGET}.layouts.ullbc"));
+        let llbcs = [
+            common::RLIB_LLBC.to_string(),
+            OBJECT_LLBC.to_string(),
+            sidecar(common::RLIB_LLBC),
+            sidecar(OBJECT_LLBC),
+        ];
+        for path in &llbcs {
+            assert!(std::path::Path::new(path).is_file(), "{path} is missing");
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "rdict_len_field::wasm32_slot_casts_after_a_sign_test_have_no_mask",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("TARGET", TARGET)
+            // Anything but TARGET: the pair decides whether this is a cross target.
+            .env("HOST", "host")
+            .env("CARGO_CFG_TARGET_POINTER_WIDTH", "32")
+            .env("CARGO_CFG_TARGET_ARCH", "wasm32")
+            .env("CARGO_CFG_TARGET_OS", "unknown")
+            .env("CARGO_CFG_TARGET_ENV", "")
+            .env(
+                "MAJIT_MIR_FRONTEND_LLBC",
+                std::env::join_paths(&llbcs).expect("LLBC path list"),
+            )
+            .output()
+            .expect("run the pipeline as wasm32");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "the wasm32 run failed:\n{stdout}{}",
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return;
+    }
+
+    let check = || {
+        let roots = [
+            ["dictmultiobject", "w_dict_lookup_int_strategy"].as_slice(),
+            &["dictmultiobject", "w_dict_lookup_bytes_strategy"],
+            &["dictmultiobject", "w_dict_items_int_strategy"],
+            &["celldict", "ModuleDictStrategy", "prev_entry_slot"],
+        ]
+        .map(|segments| CallPath::from_segments(segments.iter().map(|s| (*s).to_string())));
+        let config = AnalyzeConfig {
+            pipeline: PipelineConfig {
+                transform: GraphTransformConfig::default(),
+                jit_drivers: vec![],
+                helper_graphs: vec![],
+                register_trait_families: vec![],
+                builtin_graphs: vec![],
+            },
+        };
+        let result = majit_translate::analyze_helper_pipeline_with_modules(
+            &["rordereddict", "dictmultiobject", "celldict"],
+            &roots,
+            &config,
+            &[],
+            &[],
+            HostStaticAddrs::default(),
+        );
+        for name in [
+            "RDict::lookup__spec_i64_",
+            "RDict::lookup__spec_BytesKey_",
+            "RDict::next_valid_slot__spec_",
+            "RDict::prev_valid_slot__spec_",
+        ] {
+            let dumps: Vec<_> = result
+                .jitcodes_by_path
+                .iter()
+                .filter(|(path, _)| path.segments.join("::").contains(name))
+                .map(|(_, jitcode)| jitcode.dump())
+                .collect();
+            assert!(!dumps.is_empty(), "no JitCode of {name}");
+            for dump in dumps {
+                assert!(!dump.contains("$4294967295"), "{name} masks:\n{dump}");
+            }
+        }
+    };
+    std::thread::Builder::new()
+        .stack_size(1 << 30)
+        .spawn(check)
+        .expect("spawn the pipeline thread")
+        .join()
+        .expect("the pipeline thread");
+}

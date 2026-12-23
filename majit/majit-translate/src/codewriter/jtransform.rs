@@ -6083,24 +6083,38 @@ impl<'a> Transformer<'a> {
                 },
             ])
         } else {
-            let mask = (1_i64 << (8 * size2)) - 1;
-            let c_mask = self.varoftype(graph, LowLevelType::Signed);
-            RewriteResult::Replace(vec![
-                SpaceOperation {
-                    result: Some(c_mask.clone()),
-                    kind: OpKind::ConstInt(mask),
-                },
-                SpaceOperation {
-                    result: Some(v_result.clone()),
-                    kind: OpKind::BinOp {
-                        op: "int_and".into(),
-                        lhs: v_arg.clone(),
-                        rhs: c_mask,
-                        result_ty: ValueType::Int,
-                    },
-                },
-            ])
+            self.int_and_low_bytes(v_arg, v_result, size2, graph)
         }
+    }
+
+    /// `int_and(v_arg, (1 << (8 * size)) - 1)`, the unsigned leg of
+    /// `jtransform.py` `_int_to_int_cast`.
+    fn int_and_low_bytes(
+        &mut self,
+        v_arg: &crate::flowspace::model::Variable,
+        v_result: &crate::flowspace::model::Variable,
+        size: usize,
+        graph: &mut FunctionGraph,
+    ) -> RewriteResult {
+        use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+
+        let mask = (1_i64 << (8 * size)) - 1;
+        let c_mask = self.varoftype(graph, LowLevelType::Signed);
+        RewriteResult::Replace(vec![
+            SpaceOperation {
+                result: Some(c_mask.clone()),
+                kind: OpKind::ConstInt(mask),
+            },
+            SpaceOperation {
+                result: Some(v_result.clone()),
+                kind: OpKind::BinOp {
+                    op: "int_and".into(),
+                    lhs: v_arg.clone(),
+                    rhs: c_mask,
+                    result_ty: ValueType::Int,
+                },
+            },
+        ])
     }
 
     /// `jtransform.py _float_to_float_cast`.
@@ -13633,11 +13647,38 @@ impl<'a> Transformer<'a> {
             // transform's livevar reload (`rgc` rewrites the same box
             // in place) and folds the same way.
             // `rffi.cast` / `ll2ctypes.force_cast` (`ForceCastEntry` →
-            // `force_cast`). `call_arg_vars` drops the RESTYPE Constant,
-            // so the Call reaches here with one operand.
+            // `genop('force_cast', [v_arg], RESTYPE)`). `call_arg_vars` drops
+            // the RESTYPE Constant, so the Call reaches here with one operand.
+            // The result type is RESTYPE whatever the result was stamped with:
+            // a `Signed` stamp on a narrower RESTYPE would make the cast an
+            // identity. `_int_to_int_cast` has no int128 leg.
             if is_rffi_cast_path(segments) && args.len() == 1 {
+                use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+                if let Some(result) = &op.result
+                    && let Some(restype) = call_lowleveltype_arg(&op.kind, 0)
+                    && !matches!(
+                        restype,
+                        LowLevelType::SignedLongLongLong | LowLevelType::UnsignedLongLongLong
+                    )
+                {
+                    result.set_concretetype(Some(restype.clone()));
+                }
                 let src = resolve_alias(&args[0], &self.aliases);
                 return self.rewrite_op_force_cast(&src, op.result.as_ref(), graph_name, graph);
+            }
+            // The rtyper did not type this graph, so nothing proved the operand
+            // non-negative and the mask always stays. Its width is that of the
+            // DST Constant; the result itself is an `Unsigned` word.
+            if is_cast_signed_to_unsigned_path(segments)
+                && let [arg] = args
+                && let Some(result) = &op.result
+            {
+                let dst = call_lowleveltype_arg(&op.kind, 1)
+                    .expect("cast_signed_to_unsigned: DST is not a LowLevelType constant");
+                let (size, _) = crate::translator::rtyper::lltypesystem::rffi::size_and_sign(dst)
+                    .unwrap_or_else(|e| panic!("cast_signed_to_unsigned DST: {e}"));
+                let src = resolve_alias(arg, &self.aliases);
+                return self.int_and_low_bytes(&src, result, size, graph);
             }
             // `CastObjectToPtrEntry.specialize_call` (`annlowlevel.py`):
             // `NoneRepr` is `hop.inputconst(PTR, lltype.nullptr(PTR.TO))`.
@@ -22134,6 +22175,35 @@ pub(crate) fn is_lltype_cast_path(segments: &[String], name: &str) -> bool {
 fn is_rffi_cast_path(segments: &[String]) -> bool {
     path_segments_end_with(segments, &["rffi", "cast"])
         || path_segments_end_with(segments, &["ll2ctypes", "force_cast"])
+}
+
+/// `rarithmetic.__majit_cast_signed_to_unsigned`
+/// ([`crate::runtime_names::shims::CAST_SIGNED_TO_UNSIGNED`]).
+pub(crate) fn is_cast_signed_to_unsigned_path(segments: &[String]) -> bool {
+    segments.iter().map(String::as_str).eq([
+        "rpython",
+        "rlib",
+        "rarithmetic",
+        crate::runtime_names::shims::CAST_SIGNED_TO_UNSIGNED,
+    ])
+}
+
+/// The `LowLevelType` Constant a Call passes as argument `index`.
+/// [`crate::model::call_arg_vars`] drops these.
+fn call_lowleveltype_arg(
+    kind: &OpKind,
+    index: usize,
+) -> Option<&crate::translator::rtyper::lltypesystem::lltype::LowLevelType> {
+    let OpKind::Call { args, .. } = kind else {
+        return None;
+    };
+    match args.get(index)? {
+        LinkArg::Const(c) => match &c.value {
+            crate::flowspace::model::ConstValue::LowLevelType(ty) => Some(ty),
+            _ => None,
+        },
+        LinkArg::Value(_) => None,
+    }
 }
 
 /// `rgc.lltype_is_gc` / `jtransform.py Transformer._is_gc`.
@@ -52648,6 +52718,65 @@ mod tests {
         ) {
             RewriteResult::Identity(alias) => assert_eq!(alias, arg),
             _ => panic!("expected Identity alias to the operand"),
+        }
+    }
+
+    /// `genop('force_cast', [v_arg], RESTYPE)`: the result of `rffi.cast` has
+    /// the type RESTYPE names. A result nobody stamped, or one stamped with
+    /// the `Signed` word that holds it, does not turn a narrowing cast into an
+    /// identity.
+    #[test]
+    fn rffi_cast_takes_its_result_type_from_restype() {
+        use crate::flowspace::model::ConstValue;
+        use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+        use crate::translator::rtyper::lltypesystem::rffi;
+
+        let ushort: LowLevelType = (*rffi::USHORT).clone();
+        for stamp in [None, Some(LowLevelType::Signed), Some(ushort.clone())] {
+            let config = GraphTransformConfig::default();
+            let mut transformer = Transformer::new(&config);
+            let mut graph = FunctionGraph::new("rffi_cast_ushort");
+            let arg = graph.alloc_value_var_with_type(ConcreteType::Signed);
+            let result = graph.alloc_value_var_with_type(ConcreteType::Signed);
+            result.set_concretetype(stamp.clone());
+            let target =
+                CallTarget::function_path(["rpython", "rtyper", "lltypesystem", "rffi", "cast"]);
+            let result_ty = ValueType::Unsigned;
+            let op = SpaceOperation {
+                result: Some(result.clone()),
+                kind: OpKind::Call {
+                    target: target.clone(),
+                    args: vec![
+                        LinkArg::from(ConstValue::LowLevelType(Box::new(ushort.clone()))),
+                        LinkArg::from(arg.clone()),
+                    ],
+                    result_ty: result_ty.clone(),
+                },
+            };
+            let RewriteResult::Replace(ops) = transformer.rewrite_op_direct_call(
+                &op,
+                &target,
+                std::slice::from_ref(&arg),
+                &result_ty,
+                "rffi_cast_ushort",
+                &mut graph,
+            ) else {
+                panic!("stamped {stamp:?}: a cast to USHORT is an int_and");
+            };
+            assert!(
+                matches!(
+                    ops.as_slice(),
+                    [
+                        SpaceOperation { result: Some(mask), kind: OpKind::ConstInt(0xffff) },
+                        SpaceOperation {
+                            result: Some(masked),
+                            kind: OpKind::BinOp { op, lhs, rhs, .. },
+                        },
+                    ] if op == "int_and" && lhs == &arg && rhs == mask && masked == &result
+                ),
+                "stamped {stamp:?}: {ops:?}"
+            );
+            assert_eq!(result.concretetype(), Some(ushort.clone()));
         }
     }
 
