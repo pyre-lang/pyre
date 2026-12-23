@@ -1,5 +1,6 @@
 use majit_backend::Backend;
 
+use crate::blackhole::BlackholeInterpPool;
 use crate::jitexc::{ContinueRunningNormallyArgs, PortalResume};
 
 /// Return-value spelling of `warmspot.py handle_jitexception`'s `raise`.
@@ -2192,12 +2193,12 @@ pub struct JitDriver<S: JitState> {
     /// them again. Entering compiled code consults it, so a call-heavy program
     /// paid that malloc/free pair per entry.
     ///
-    /// The outer `Option` is "already resolved", the inner one is the answer.
-    /// Both producers are configuration-time constants: `descriptor` is only
-    /// written by `declare_schema`, `declare_schema_typed` and
-    /// `register_descriptor` (each of which clears this cache), and no
-    /// `JitState::driver_descriptor` implementation reads its `meta` argument.
-    descriptor_cache: Option<Option<std::sync::Arc<JitDriverStaticData>>>,
+    /// The cell is set once the answer is resolved; the `Option` in it is the
+    /// answer. Both producers are configuration-time constants: `descriptor`
+    /// is only written by setup methods, each of which takes `&mut self` and
+    /// clears this cache, and no `JitState::driver_descriptor` implementation
+    /// reads its `meta` argument.
+    descriptor_cache: std::sync::OnceLock<Option<std::sync::Arc<JitDriverStaticData>>>,
     /// Identity reds the lowerer lists on `jit_merge_point` after the
     /// named portal reds (`identity_slot_registers`). A plain `[int]` is
     /// ptr then len. Not `JitDriverStaticData::vars`: those
@@ -2242,10 +2243,6 @@ pub struct JitDriver<S: JitState> {
     /// This driver's payload for the process-global `frame_value_count` store,
     /// built once by `register_dispatch_jitcode`. `None` until then.
     state_field_fvc: Option<StateFieldFvcData>,
-    /// Portal `JitState::state_field_layout`, seeded once on first
-    /// `resume_in_blackhole`. Copied onto the builder so
-    /// `blackhole_from_resumedata` does not walk the chain per failure.
-    state_field_layout: crate::blackhole::StateFieldLayout,
     /// `warmstate.py make_entry_point` closure captures.
     portal_entry: PortalEntryCaptures,
     /// Reusable buffers for the compiled-entry argument walk.
@@ -2275,12 +2272,13 @@ pub struct JitDriver<S: JitState> {
     /// twenty bytes out of this field and the same back into it on every entry,
     /// for buffers whose contents never move at all. `None` is the window
     /// between the two, which is what a nested entry finds.
-    entry_scratch: Option<Box<EntryScratch>>,
+    entry_scratch: std::cell::Cell<Option<Box<EntryScratch>>>,
     /// Machine-word projection of one guard exit's typed deadframe values.
     /// Kept separate from `entry_scratch`: bridge tracing can re-enter this
     /// driver while the outer guard is still consuming these words, and that
     /// nested entry should still be able to reuse the ordinary entry buffers.
-    exit_raw_scratch: Option<Vec<i64>>,
+    /// Empty and without capacity while an exit holds the buffer.
+    exit_raw_scratch: std::cell::Cell<Vec<i64>>,
 }
 
 unsafe fn release_thread_trace_attempt_chain(raw: *mut u8) {
@@ -3066,7 +3064,7 @@ impl<S: JitState> JitDriver<S> {
             meta_shared: Box::new(meta),
             live_attempts: Box::new(majit_gc::rgil::GilCell::new(std::ptr::null_mut())),
             descriptor: None,
-            descriptor_cache: None,
+            descriptor_cache: std::sync::OnceLock::new(),
             merge_point_identity_reds: (0, 0, 0),
             entry_points: Vec::new(),
             is_recursive: false,
@@ -3077,14 +3075,13 @@ impl<S: JitState> JitDriver<S> {
             blackhole_allocator: Some(Box::new(crate::resume::LlmodelBlackholeAllocator)),
             portal_jd_index: None,
             state_field_fvc: None,
-            state_field_layout: crate::blackhole::StateFieldLayout::default(),
             portal_entry: PortalEntryCaptures {
                 confirm_enter_jit_ptr,
                 vinfo: std::ptr::null(),
                 jd_index: 0,
             },
-            entry_scratch: Some(Box::default()),
-            exit_raw_scratch: Some(Vec::new()),
+            entry_scratch: std::cell::Cell::new(Some(Box::default())),
+            exit_raw_scratch: std::cell::Cell::new(Vec::new()),
             #[expect(
                 clippy::arc_with_non_send_sync,
                 reason = "Arc preserves shared JitCode/descriptor identity across compiled artifacts; the non-Send translator payload is confined to the single-threaded build phase and is never transferred between threads"
@@ -3449,7 +3446,7 @@ impl<S: JitState> JitDriver<S> {
             return;
         }
         self.descriptor = Some(JitDriverStaticData::new(greens, reds));
-        self.descriptor_cache = None;
+        self.descriptor_cache.take();
         self.recapture_portal_vinfo();
     }
 
@@ -3470,7 +3467,7 @@ impl<S: JitState> JitDriver<S> {
             return;
         }
         self.descriptor = Some(JitDriverStaticData::with_green_types(greens, reds));
-        self.descriptor_cache = None;
+        self.descriptor_cache.take();
         self.recapture_portal_vinfo();
     }
 
@@ -3511,7 +3508,7 @@ impl<S: JitState> JitDriver<S> {
         // not the red list.
         descriptor.index_of_virtualizable = contract.index_of_virtualizable as i32;
         let registered_index = descriptor.index;
-        self.descriptor_cache = None;
+        self.descriptor_cache.take();
         // Registration files a CLONE of the descriptor, so after it there are
         // two copies and the consumers are split between them: a trace start
         // reads the driver's, while `initialize_virtualizable` reads the
@@ -3728,7 +3725,7 @@ impl<S: JitState> JitDriver<S> {
                 .jitdriver_sd(idx)
                 .expect("register_descriptor: slot just written"),
         );
-        self.descriptor_cache = None;
+        self.descriptor_cache.take();
         // warmspot.py `make_enter_functions`: the driver's `warmstate`
         // exists from registration on.
         self.attempt_mut().meta.make_enter_function(idx);
@@ -3852,7 +3849,7 @@ impl<S: JitState> JitDriver<S> {
         if let Some(d) = self.descriptor.as_mut() {
             d.stack_resident_reds = value;
         }
-        self.descriptor_cache = None;
+        self.descriptor_cache.take();
         if let Some(idx) = self.index() {
             self.meta_shared
                 .jitdriver_sd_mut(idx, |d| d.stack_resident_reds = value);
@@ -9833,14 +9830,11 @@ impl<S: JitState> JitDriver<S> {
         // `blackhole_from_resumedata`, and `resume_in_blackhole` re-resolve
         // after those calls. The allocator borrow is of a different field
         // (`blackhole_allocator`) and does not alias the attempt.
-        if self.state_field_layout.total_live_values() == 0 {
-            self.state_field_layout = Self::seed_state_field_layout_slow(
-                &unsafe { &mut *attempt }
-                    .meta
-                    .staticdata
-                    .blackholeinterpbuilder,
-                state,
-            );
+        let bh_builder_cell = &self.meta_shared.staticdata.blackholeinterpbuilder;
+        let layout_unseeded = crate::pyjitpl::SharedBlackholeInterpPool::new(bh_builder_cell)
+            .with_builder(|builder| builder.state_field_layout.total_live_values() == 0);
+        if layout_unseeded {
+            Self::seed_state_field_layout_slow(bh_builder_cell, state);
             // SAFETY: see `resume_in_blackhole_control`.
             // `seed_state_field_layout_slow` calls `state.state_field_layout`.
             attempt = self.ensure_attempt();
@@ -10015,11 +10009,10 @@ impl<S: JitState> JitDriver<S> {
     fn seed_state_field_layout_slow(
         bh_builder_cell: &crate::pyjitpl::SharedBlackholeInterpBuilder,
         state: &S,
-    ) -> crate::blackhole::StateFieldLayout {
+    ) {
         let layout = state.state_field_layout();
         // SAFETY: GIL held; the guard is a statement temporary that writes state_field_layout and no other builder guard is live.
-        unsafe { bh_builder_cell.borrow_mut() }.state_field_layout = layout.clone();
-        layout
+        unsafe { bh_builder_cell.borrow_mut() }.state_field_layout = layout;
     }
 
     #[cold]
@@ -11092,7 +11085,7 @@ impl<S: JitState> JitDriver<S> {
     /// A nested entry finds the slot empty and builds its own set, which is the
     /// `unwrap_or_default` arm; the allocation it costs is the price of nesting
     /// and not of the ordinary entry, which finds the box the last one returned.
-    fn take_entry_scratch(&mut self) -> Box<EntryScratch> {
+    fn take_entry_scratch(&self) -> Box<EntryScratch> {
         let mut scratch = self.entry_scratch.take().unwrap_or_default();
         scratch.live_values.clear();
         scratch.raw.clear();
@@ -11116,7 +11109,7 @@ impl<S: JitState> JitDriver<S> {
     }
 
     #[inline(always)]
-    fn take_entry_scratch_raw(&mut self) -> Box<EntryScratch> {
+    fn take_entry_scratch_raw(&self) -> Box<EntryScratch> {
         let mut scratch = self
             .entry_scratch
             .take()
@@ -11126,18 +11119,18 @@ impl<S: JitState> JitDriver<S> {
     }
 
     /// Return the buffers [`Self::take_entry_scratch`] handed out.
-    fn entry_scratch_out(&mut self, scratch: Box<EntryScratch>) {
-        self.entry_scratch = Some(scratch);
+    fn entry_scratch_out(&self, scratch: Box<EntryScratch>) {
+        self.entry_scratch.set(Some(scratch));
     }
 
-    fn take_exit_raw_scratch(&mut self) -> Vec<i64> {
-        let mut raw = self.exit_raw_scratch.take().unwrap_or_default();
+    fn take_exit_raw_scratch(&self) -> Vec<i64> {
+        let mut raw = self.exit_raw_scratch.take();
         raw.clear();
         raw
     }
 
-    fn exit_raw_scratch_out(&mut self, raw: Vec<i64>) {
-        self.exit_raw_scratch = Some(raw);
+    fn exit_raw_scratch_out(&self, raw: Vec<i64>) {
+        self.exit_raw_scratch.set(raw);
     }
 
     /// The driver's static data, resolved once and then shared.
@@ -11150,11 +11143,11 @@ impl<S: JitState> JitDriver<S> {
     /// [`Self::descriptor_cache`] keeps it alive for the driver's life.
     #[inline(always)]
     fn driver_descriptor_ptr(
-        &mut self,
+        &self,
         state: &S,
         meta: &S::Meta,
     ) -> Option<*const JitDriverStaticData> {
-        if let Some(cached) = self.descriptor_cache.as_ref() {
+        if let Some(cached) = self.descriptor_cache.get() {
             return cached.as_ref().map(std::sync::Arc::as_ptr);
         }
         self.init_driver_descriptor_ptr(state, meta)
@@ -11163,7 +11156,7 @@ impl<S: JitState> JitDriver<S> {
     #[cold]
     #[inline(never)]
     fn init_driver_descriptor_ptr(
-        &mut self,
+        &self,
         state: &S,
         meta: &S::Meta,
     ) -> Option<*const JitDriverStaticData> {
@@ -11174,30 +11167,24 @@ impl<S: JitState> JitDriver<S> {
         if let Some(descriptor) = resolved.as_mut() {
             self.hydrate_descriptor_virtualizable_info(descriptor);
         }
-        self.descriptor_cache = Some(resolved.map(std::sync::Arc::new));
+        // `JitState::driver_descriptor` ran above, outside the cell: it is
+        // foreign code and may consult this driver itself. The pointer comes
+        // from the stored `Arc`, whichever consultation stored it.
         self.descriptor_cache
+            .get_or_init(|| resolved.map(std::sync::Arc::new))
             .as_ref()
-            .and_then(|cached| cached.as_ref().map(std::sync::Arc::as_ptr))
+            .map(std::sync::Arc::as_ptr)
     }
 
     fn driver_descriptor_for(
-        &mut self,
+        &self,
         state: &S,
         meta: &S::Meta,
     ) -> Option<std::sync::Arc<JitDriverStaticData>> {
-        if let Some(cached) = &self.descriptor_cache {
-            return cached.clone();
+        if self.descriptor_cache.get().is_none() {
+            self.init_driver_descriptor_ptr(state, meta);
         }
-        let mut resolved = self
-            .descriptor
-            .clone()
-            .or_else(|| state.driver_descriptor(meta));
-        if let Some(descriptor) = resolved.as_mut() {
-            self.hydrate_descriptor_virtualizable_info(descriptor);
-        }
-        let resolved = resolved.map(std::sync::Arc::new);
-        self.descriptor_cache = Some(resolved.clone());
-        resolved
+        self.descriptor_cache.get().cloned().flatten()
     }
 
     /// `warmspot.py jd.virtualizable_info` onto the driver-local descriptor
@@ -11220,7 +11207,7 @@ impl<S: JitState> JitDriver<S> {
     /// `MetaInterp::virtualizable_info` would scan `jitdrivers_sd`.
     #[inline(always)]
     fn this_driver_virtualizable_info(&self) -> Option<&VirtualizableInfo> {
-        if let Some(Some(d)) = self.descriptor_cache.as_ref() {
+        if let Some(Some(d)) = self.descriptor_cache.get() {
             if let Some(info) = d.virtualizable_info.as_deref() {
                 return Some(info);
             }
@@ -11569,7 +11556,7 @@ impl<S: JitState> JitDriver<S> {
         if let Some(descriptor) = self.descriptor.as_mut() {
             descriptor.virtualizable_info = Some(info.clone());
         }
-        self.descriptor_cache = None;
+        self.descriptor_cache.take();
         // `jitdrivers_sd` is shared staticdata, so one MetaInterp writes it.
         // The current attempt's elected `active_jitdriver_sd` names the one
         // driver slot (`warmspot.py jd.virtualizable_info = ...`); the
@@ -12013,7 +12000,7 @@ impl<S: JitState> JitDriver<S> {
         // The cached descriptor's `Arc` stays on the driver, as on the
         // back-edge entry: cloning it here bumped and dropped the count on
         // every call.
-        let descriptor_ptr = if let Some(cached) = self.descriptor_cache.as_ref() {
+        let descriptor_ptr = if let Some(cached) = self.descriptor_cache.get() {
             cached.as_ref().map(std::sync::Arc::as_ptr)
         } else {
             let meta = live_meta.get_or_insert_with(|| state.build_meta(target_pc, env));
