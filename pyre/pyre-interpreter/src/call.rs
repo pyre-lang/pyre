@@ -4730,14 +4730,21 @@ pub(crate) fn call_with_kwargs_in_ctx_impl(
             let nkwonly = code.kwonlyarg_count as usize;
             if nkwonly > 0 {
                 let kwdefaults = unsafe { crate::function_get_kwdefaults(current_callable()) };
-                let kwdefaults_slot = pyre_object::gc_roots::shadow_stack_len();
-                let _ = pyre_object::gc_roots::pin_root(kwdefaults);
-                if !pyre_object::gc_roots::shadow_stack_get(kwdefaults_slot).is_null()
-                    && unsafe {
-                        pyre_object::is_dict(pyre_object::gc_roots::shadow_stack_get(
-                            kwdefaults_slot,
-                        ))
-                    }
+                // A dict subclass keeps its entries in a backing dict; read that
+                // storage, so its `__getitem__` / `__missing__` never runs.
+                let backing = if kwdefaults.is_null() {
+                    kwdefaults
+                } else {
+                    crate::type_methods::resolve_dict_backing(kwdefaults)
+                };
+                let backing_slot = pyre_object::gc_roots::shadow_stack_len();
+                let _ = pyre_object::gc_roots::pin_root(backing);
+                // A missing positional is reported before `func_kwdefaults` is
+                // read, so a colliding key's `__eq__` cannot preempt it.
+                let missing_pos = (0..n_pos_params).any(|pi| {
+                    pyre_object::gc_roots::shadow_stack_get(bound_root_base + pi).is_null()
+                });
+                if !missing_pos && !pyre_object::gc_roots::shadow_stack_get(backing_slot).is_null()
                 {
                     for ki in 0..nkwonly {
                         let slot = n_pos_params + ki;
@@ -4745,19 +4752,17 @@ pub(crate) fn call_with_kwargs_in_ctx_impl(
                             && pyre_object::gc_roots::shadow_stack_get(bound_root_base + slot)
                                 .is_null()
                         {
-                            let param_name = &code.varnames[slot];
-                            let _key_roots = pyre_object::gc_roots::push_roots();
-                            let key_slot = pyre_object::gc_roots::shadow_stack_len();
-                            let _ = pyre_object::gc_roots::pin_root(
-                                pyre_object::w_str_new_managed(param_name),
-                            );
-                            if let Some(v) = unsafe {
-                                pyre_object::w_dict_lookup(
-                                    pyre_object::gc_roots::shadow_stack_get(kwdefaults_slot),
-                                    pyre_object::gc_roots::shadow_stack_get(key_slot),
+                            match unsafe {
+                                pyre_object::dictmultiobject::w_dict_getitem_str_checked(
+                                    pyre_object::gc_roots::shadow_stack_get(backing_slot),
+                                    code.varnames[slot].as_str(),
                                 )
                             } {
-                                set_bound(slot, v);
+                                Ok(Some(v)) => set_bound(slot, v),
+                                Ok(None) => {}
+                                Err(_) => {
+                                    return Err(crate::baseobjspace::take_pending_hash_error());
+                                }
                             }
                         }
                     }
