@@ -328,6 +328,39 @@ fn raw_scalar_pointer_tuple_field_is_int_banked() {
     }
 }
 
+/// `rtuple.py` `TupleRepr` derives an item's storage and its annotation
+/// from one `item_repr`: a function pointer or a `void *` is an int-banked
+/// address word in both the attribute and the field descriptor.
+#[test]
+fn address_word_tuple_items_agree_with_their_field_descr() {
+    use crate::model::ValueType;
+    use majit_ir::descr::ArrayFlag;
+    use majit_ir::value::Type;
+    let word = crate::layout::target_word_size();
+    for item in [
+        "fn() -> bool",
+        "unsafe fn(usize) -> usize",
+        "Option<fn() -> bool>",
+        "core::option::Option<fn(usize) -> bool>",
+        "*mut c_void",
+        "*const core::ffi::c_void",
+    ] {
+        let (rows, attrs) = super::positional_shape_metadata(&format!("Tuple<{item},f64>"))
+            .expect("a shaped tuple has metadata");
+        assert_eq!(
+            attrs[0],
+            ("__pos_0".to_string(), ValueType::Int),
+            "{item} attribute"
+        );
+        assert_eq!(
+            crate::codewriter::call::get_type_flag(&rows[0].ty, &std::collections::HashSet::new()),
+            (ArrayFlag::Unsigned, Type::Int, word),
+            "{item} field descriptor"
+        );
+        assert_eq!(attrs[1].1, ValueType::Float, "{item} neighbour");
+    }
+}
+
 /// `rpath.py` `_posix_rnormpath` `s_Str0`: PathBuf/OsString paint the
 /// same owned-header `Ref` as rust-heap `String`, and a tuple item is
 /// that word rather than `&PathBuf`.
