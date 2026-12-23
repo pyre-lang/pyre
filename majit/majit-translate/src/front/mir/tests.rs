@@ -16366,8 +16366,9 @@ fn str_view_ptr_add_getitem_keeps_str_ref_kind() {
     assert_str_view_ptr_add_getitem(None);
 }
 
-/// The same read through `let q = p` or `p as *const u8`: `STORE_FAST`
-/// (`flowcontext.py`) binds the value unchanged, so `q` is the STR too.
+/// The same read through `let q = p`, `p as *const u8` or `&raw const *p`:
+/// `STORE_FAST` (`flowcontext.py`) binds the value unchanged, so `q` is the
+/// STR too.
 #[test]
 fn copied_str_view_ptr_add_getitem_keeps_str_ref_kind() {
     let dest = window_const_u8_ptr();
@@ -16376,6 +16377,14 @@ fn copied_str_view_ptr_add_getitem_keeps_str_ref_kind() {
             as fn(serde_json::Value, serde_json::Value) -> serde_json::Value,
         |value, dest| serde_json::json!({"UnaryOp": [{"Cast": {"RawPtr": [dest, dest]}}, value]}),
         |value, dest| serde_json::json!({"Cast": [{"RawPtr": [dest, dest]}, value, dest]}),
+        |value, _| {
+            let pointee = serde_json::json!({"Projection": [value["Read"], "Deref"]});
+            serde_json::json!({"RawPtr": {
+                "place": window_place(pointee, &window_u8()),
+                "kind": "Const",
+                "ptr_metadata": null
+            }})
+        },
     ] {
         assert_str_view_ptr_add_getitem(Some(&|value| copy(value, dest.clone())));
     }

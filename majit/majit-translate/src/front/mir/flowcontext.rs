@@ -6577,6 +6577,9 @@ impl<'a> Lowering<'a> {
                     Rvalue::UnaryOp(kind, op) if unary_op_is_cast(kind) => {
                         self.is_string_view_byte_ptr_copy(op, &dest_ty)
                     }
+                    Rvalue::RawPtr { place, .. } => {
+                        self.is_string_view_byte_ptr_reborrow(place, &dest_ty)
+                    }
                     _ => false,
                 };
                 let inherit_byte_view = match &rvalue {
