@@ -246,10 +246,10 @@ pub fn loop_unrolling_heuristic<T>(lst: &[T], size: usize, cutoff: usize) -> boo
 /// Considered as true during tracing and blackholing,
 /// so its consequences are reflected into jitted code.
 ///
-/// `rlib/jit.py` `we_are_jitted`. `inline(never)` + `dont_look_inside` so the
-/// call survives to `fold_we_are_jitted_calls` and the hook body
-/// cannot fold to const false.
-#[inline(never)]
+/// `rlib/jit.py` `we_are_jitted`. `dont_look_inside` so the translator cannot
+/// fold the native body to const false; `fold_we_are_jitted_calls` rewrites
+/// the call (`jtransform.py` `_we_are_jitted`).
+#[inline]
 #[majit_macros::dont_look_inside]
 pub fn we_are_jitted() -> bool {
     majit_backend::we_are_jitted()

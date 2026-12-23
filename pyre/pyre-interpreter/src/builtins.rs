@@ -23065,7 +23065,7 @@ pub(crate) fn hash_buffer(bytes: &[u8]) -> i64 {
     _hash_bytes(bytes)
 }
 
-#[inline(never)]
+#[inline]
 #[majit_macros::dont_look_inside]
 fn _hash_bytes(bytes: &[u8]) -> i64 {
     _hash_bytes_with_key(bytes, hash_secret())

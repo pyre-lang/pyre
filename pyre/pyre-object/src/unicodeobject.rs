@@ -137,7 +137,7 @@ fn alloc_raw_utf8_payload(len: usize) -> i64 {
 /// # Safety
 /// `value` must be a live `STR` allocated by [`alloc_utf8_payload`] or
 /// [`crate::lowlevel_string::bh_alloc_lowlevel_string`].
-#[inline(never)]
+#[inline]
 #[majit_macros::dont_look_inside]
 pub unsafe fn utf8_payload_bytes(value: *const UnicodeValueStorage) -> &'static [u8] {
     if value.is_null() {
