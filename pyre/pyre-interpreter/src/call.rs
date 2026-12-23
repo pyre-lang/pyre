@@ -4728,6 +4728,10 @@ pub(crate) fn call_with_kwargs_in_ctx_impl(
             // function.py Function._apply_defaults — kw-only args take their
             // defaults from the kwdefaults dict by name lookup.
             let nkwonly = code.kwonlyarg_count as usize;
+            // The defaults lookup can run a key's `__eq__`, and `w_tuple_new` /
+            // `store_collected_keyword` allocate; pin `w_code` across them.
+            let w_code_slot = pyre_object::gc_roots::shadow_stack_len();
+            let _ = pyre_object::gc_roots::pin_root(w_code);
             if nkwonly > 0 {
                 let kwdefaults = unsafe { crate::function_get_kwdefaults(current_callable()) };
                 // A dict subclass keeps its entries in a backing dict; read that
@@ -4796,10 +4800,6 @@ pub(crate) fn call_with_kwargs_in_ctx_impl(
 
             // `result` was published before the defaults fill. The tail
             // objects below are the allocations still ahead of the frame.
-            // `w_tuple_new` / `store_collected_keyword` can collect; pin
-            // `w_code` before those allocations.
-            let w_code_slot = pyre_object::gc_roots::shadow_stack_len();
-            let _ = pyre_object::gc_roots::pin_root(w_code);
             let mut packed_tail_slots = Vec::new();
             if has_varargs {
                 let extra_pos: Vec<PyObjectRef> = if npos > n_pos_params {
