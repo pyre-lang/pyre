@@ -1,10 +1,195 @@
 //! `bytes` -- PyPy `cpyext/bytesobject.py`.
+//!
+//! `PyBytesObject` has its own `ob_sval` buffer, so there are two copies of a
+//! `bytes`: one in the mirror and one in the interpreter object.
+//!
+//! [`PyBytes_FromStringAndSize`] with a NULL text and `tp_alloc` create a
+//! mirror with no interpreter object behind it. Its `ob_sval` may be written
+//! until [`realize_pending`] builds one, so the accessors below answer from the
+//! type and the block, and none of them forces the object into being.
 
 use super::object::argument;
 use super::pyobject::{self, CPyObject};
-use super::typeobject::CPyVarObject;
+use super::typeobject::{CPyTypeObject, CPyVarObject, TpFlags};
 use pyre_object::PyObjectRef;
 use std::ffi::{CStr, c_char, c_int};
+use std::sync::atomic::{AtomicI32, Ordering};
+
+/// `PyBytesObject` -- the header, the hash, and the payload with the NUL that
+/// ends it.
+///
+/// `ob_sval` is declared at one element and has room for `ob_size + 1`.
+#[repr(C)]
+pub struct CPyBytesObject {
+    pub ob_base: CPyVarObject,
+    /// The hash of the payload, or -1 while there is no interpreter object.
+    pub ob_shash: isize,
+    pub ob_sstate: c_int,
+    pub ob_sval: [c_char; 1],
+}
+
+const _: () = {
+    use std::mem::offset_of;
+    assert!(offset_of!(CPyBytesObject, ob_shash) == size_of::<CPyVarObject>());
+    assert!(
+        offset_of!(CPyBytesObject, ob_sstate)
+            == offset_of!(CPyBytesObject, ob_shash) + size_of::<isize>()
+    );
+    assert!(
+        offset_of!(CPyBytesObject, ob_sval)
+            == offset_of!(CPyBytesObject, ob_sstate) + size_of::<c_int>()
+    );
+};
+
+/// The payload may still be written: nothing has read the block as a value.
+const SSTATE_NOT_INTERNED: c_int = 0;
+/// The payload is what the interpreter object holds.
+const SSTATE_INTERNED_MORTAL: c_int = 1;
+
+/// What `tp_basicsize` a synthesized mirror of `w_type` carries --
+/// `bytesobject.py init_bytesobject`'s `basestruct=PyBytesObject.TO` for
+/// `bytes` and the classes derived from it, and 0 for every other type.
+pub(super) fn basicsize(w_type: PyObjectRef) -> isize {
+    let class = crate::typedef::gettypefor(&pyre_object::bytesobject::BYTES_TYPE);
+    let derived = !w_type.is_null()
+        && class.is_some_and(|class| unsafe {
+            crate::baseobjspace::issubtype_w(w_type, class.as_ptr())
+        });
+    match derived {
+        true => size_of::<CPyBytesObject>() as isize,
+        false => 0,
+    }
+}
+
+/// `pyobject.py allocate`'s size for a block of `ob_type` holding `length`
+/// payload bytes, or `None` for one that does not fit an address.
+///
+/// The declared element of `ob_sval` is the room the NUL takes. A type an
+/// extension declared smaller than `PyBytesObject` is given the whole struct
+/// all the same, `ob_sval` being written on every block of the family.
+fn block_size(ob_type: *mut CPyTypeObject, length: usize) -> Option<usize> {
+    let (basicsize, itemsize) = match ob_type.is_null() {
+        true => (0, 0),
+        false => unsafe { ((*ob_type).tp_basicsize, (*ob_type).tp_itemsize) },
+    };
+    let basicsize = (basicsize.max(0) as usize).max(size_of::<CPyBytesObject>());
+    length
+        .checked_mul(itemsize.max(1) as usize)?
+        .checked_add(basicsize)
+}
+
+/// How large the mirror of `w_obj` has to be, or `None` when it is no `bytes`.
+///
+/// The object decides it rather than the type mirror's flags: another thread
+/// may still be filling that mirror, and the block has to have the room by the
+/// time the flag says it does.
+pub(super) fn mirror_size(w_obj: PyObjectRef, ob_type: *mut CPyTypeObject) -> Option<usize> {
+    if !unsafe { pyre_object::bytesobject::is_bytes(w_obj) } {
+        return None;
+    }
+    block_size(ob_type, unsafe {
+        pyre_object::bytesobject::w_bytes_len(w_obj)
+    })
+}
+
+/// Whether instances of `ob_type` are laid out as a [`CPyBytesObject`] --
+/// `PyType_FastSubclass(ob_type, Py_TPFLAGS_BYTES_SUBCLASS)`.
+pub(super) fn is_bytes_type(ob_type: *mut CPyTypeObject) -> bool {
+    !ob_type.is_null()
+        && unsafe { (*ob_type).tp_flags }.contains(TpFlags::PY_TPFLAGS_BYTES_SUBCLASS)
+}
+
+/// `PyBytes_Check`, off the block's own type.
+fn is_bytes_mirror(raw: *mut CPyObject) -> bool {
+    !raw.is_null() && is_bytes_type(unsafe { (*raw).ob_type })
+}
+
+/// Where a block's payload starts. The address is a field's, so it holds for as
+/// long as the block does.
+fn ob_sval(raw: *mut CPyObject) -> *mut c_char {
+    unsafe { &raw mut (*(raw as *mut CPyBytesObject)).ob_sval as *mut c_char }
+}
+
+/// The payload of a `bytes` mirror and its length, whether or not there is an
+/// interpreter object behind it; `None` for a mirror of anything else.
+pub(super) fn payload(raw: *mut CPyObject) -> Option<(*mut c_char, usize)> {
+    if !is_bytes_mirror(raw) {
+        return None;
+    }
+    let length = unsafe { (*(raw as *mut CPyVarObject)).ob_size }.max(0) as usize;
+    Some((ob_sval(raw), length))
+}
+
+/// `typedescr.allocate` for `bytes` and the types derived from it: a zeroed
+/// block with one reference and no interpreter object, whose `ob_sval` the
+/// caller may write. NULL, with nothing recorded, when there is no memory.
+pub(super) fn allocate(ob_type: *mut CPyTypeObject, length: usize) -> *mut CPyObject {
+    let Some(size) = block_size(ob_type, length) else {
+        return std::ptr::null_mut();
+    };
+    let raw = pyobject::allocate_raw(size, true) as *mut CPyObject;
+    if raw.is_null() {
+        return raw;
+    }
+    pyobject::own_heap_type(ob_type);
+    unsafe {
+        (*raw).ob_type = ob_type;
+        (*(raw as *mut CPyVarObject)).ob_size = length as isize;
+        init_unlinked(raw);
+    }
+    raw
+}
+
+/// The state of a block whose `ob_sval` the caller has yet to write: one
+/// reference, no interpreter object, and no hash.
+///
+/// # Safety
+/// `raw` must be an unlinked block of at least `size_of::<CPyBytesObject>()`
+/// bytes.
+pub(super) unsafe fn init_unlinked(raw: *mut CPyObject) {
+    let py_str = raw as *mut CPyBytesObject;
+    unsafe {
+        (*raw).ob_refcnt = 1;
+        (*raw).ob_pyre_link = 0;
+        (*py_str).ob_shash = -1;
+        (*py_str).ob_sstate = SSTATE_NOT_INTERNED;
+    }
+}
+
+/// `bytesobject.py new_empty_str`. NULL, with nothing recorded, when there is
+/// no memory.
+fn new_empty_str(length: usize) -> *mut CPyObject {
+    let w_bytes = crate::typedef::gettypeobject(&pyre_object::bytesobject::BYTES_TYPE);
+    if w_bytes.is_null() {
+        return std::ptr::null_mut();
+    }
+    allocate(
+        pyobject::borrow_mirror(w_bytes) as *mut CPyTypeObject,
+        length,
+    )
+}
+
+/// Copy the payload of `w_obj` into its mirror -- `bytesobject.py
+/// bytes_attach`.
+///
+/// Runs before the mirror is linked: from then on another thread can find it,
+/// and has to find it whole. Nothing here collects, so the payload is read in
+/// place.
+pub(super) fn attach(raw: *mut CPyObject, w_obj: PyObjectRef) {
+    if !unsafe { pyre_object::bytesobject::is_bytes(w_obj) } {
+        return;
+    }
+    let data = unsafe { pyre_object::bytesobject::w_bytes_data(w_obj) };
+    let py_str = raw as *mut CPyBytesObject;
+    unsafe {
+        debug_assert_eq!((*py_str).ob_base.ob_size, data.len() as isize);
+        let sval = ob_sval(raw);
+        std::ptr::copy_nonoverlapping(data.as_ptr() as *const c_char, sval, data.len());
+        *sval.add(data.len()) = 0;
+        (*py_str).ob_shash = crate::builtins::hash_buffer(data) as isize;
+        (*py_str).ob_sstate = SSTATE_INTERNED_MORTAL;
+    }
+}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PyBytes_FromString(text: *const c_char) -> *mut CPyObject {
@@ -16,26 +201,11 @@ pub unsafe extern "C" fn PyBytes_FromString(text: *const c_char) -> *mut CPyObje
     pyobject::make_ref(pyre_object::bytesobject::w_bytes_from_bytes(bytes))
 }
 
-/// The buffer such a mirror hands out and its length, or `None` for a mirror
-/// that already has its `bytes`.
-///
-/// `bytesobject.py _PyBytes_AsString` answers the accessors from the
-/// buffer rather than the object, so reading one does not decide the contents
-/// early.  The producer below is unreachable: a pending mirror is entered in
-/// the cache when it is allocated.
-fn pending_buffer(raw: *mut CPyObject) -> Option<(*mut c_char, usize)> {
-    if !pyobject::bytes_pending(raw) {
-        return None;
-    }
-    let (pointer, length) = unsafe { pyobject::cached_bytes(raw, Vec::new) };
-    Some((pointer as *mut c_char, length))
-}
-
-/// A NULL `text` asks for an uninitialized buffer of `size` bytes the caller
-/// then fills through `PyBytes_AS_STRING` — `bytesobject.py new_empty_str`.
+/// A NULL `text` asks for a buffer of `size` bytes the caller then fills
+/// through `PyBytes_AS_STRING` -- [`new_empty_str`].
 ///
 /// There is no interpreter object yet: what the `bytes` will hold is not
-/// decided until C stops writing.  The mirror is handed out unlinked, and
+/// decided until C stops writing. The mirror is handed out unlinked, and
 /// [`realize_pending`] builds the `bytes` at the one point where it crosses
 /// back into the interpreter.
 #[unsafe(no_mangle)]
@@ -51,66 +221,58 @@ pub unsafe extern "C" fn PyBytes_FromStringAndSize(
         let bytes = unsafe { std::slice::from_raw_parts(text as *const u8, size as usize) };
         return pyobject::make_ref(pyre_object::bytesobject::w_bytes_from_bytes(bytes));
     }
-    let w_bytes_type = crate::typedef::gettypeobject(&pyre_object::bytesobject::BYTES_TYPE);
-    if w_bytes_type.is_null() {
-        return unsafe { super::pyerrors::PyErr_NoMemory() };
-    }
-    let mut data: Vec<u8> = Vec::new();
-    if data.try_reserve_exact(size as usize).is_err() {
-        return unsafe { super::pyerrors::PyErr_NoMemory() };
-    }
-    data.resize(size as usize, 0);
-    let ob_type = pyobject::borrow_mirror(w_bytes_type) as *mut super::typeobject::CPyTypeObject;
-    // Wide enough for `ob_size`: this block becomes the `bytes`'s own mirror
-    // when `realize_pending` links it, and from then on every `make_ref` of
-    // that `bytes` republishes the length into this field.  A block that
-    // stopped at the header would take that write past its own end.
-    let raw = pyobject::allocate_raw(size_of::<CPyVarObject>(), true) as *mut CPyObject;
+    let raw = new_empty_str(size as usize);
     if raw.is_null() {
         return unsafe { super::pyerrors::PyErr_NoMemory() };
     }
-    unsafe {
-        // One reference, the caller's; no link share, because there is nothing
-        // linked yet.
-        (*raw).ob_refcnt = 1;
-        (*raw).ob_pyre_link = 0;
-        (*raw).ob_type = ob_type;
-        // `pyobject.py` sets `c_ob_size` as it allocates, so `Py_SIZE`
-        // answers the requested length while C is still writing the buffer.
-        (*(raw as *mut CPyVarObject)).ob_size = size;
-    }
-    // The terminator the cache appends is the NUL upstream's `ob_sval` carries
-    // past `ob_size`; the entry is what records that nothing has read this
-    // mirror as a value yet.
-    unsafe { pyobject::cache_pending_bytes(raw, || data) };
     raw
 }
 
-/// Give a mirror [`PyBytes_FromStringAndSize`] handed out the `bytes` its
-/// buffer now holds, and link the two — `bytesobject.py bytes_realize`.
+/// Build the interpreter object of a block [`allocate`] handed out, of the type
+/// the block names, and link the two -- `bytesobject.py bytes_realize`.
 ///
-/// Reached from [`super::pyobject::realize`], so the `bytes` is built the first
-/// time the mirror is read as a value.  What C wrote up to that point is what
-/// it holds; a later write reaches the buffer alone, as upstream's "the
-/// `ob_sval` must not be modified after this call" says.
+/// Reached from [`super::pyobject::realize`], so the object is built the first
+/// time the mirror is read as a value. What C wrote up to that point is what it
+/// holds; `ob_sval` must not be modified after this.
 pub(super) fn realize_pending(raw: *mut CPyObject) {
-    if raw.is_null() {
-        return;
-    }
-    // Copied out, and the lock released, before the allocation below: it is a
-    // collection point, and the deallocator takes it.
-    let Some(data) = pyobject::claim_pending_bytes(raw) else {
+    let Some((sval, length)) = payload(raw) else {
         return;
     };
-    let roots = pyre_object::gc_roots::push_roots();
-    let slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = roots.pin_root(pyre_object::bytesobject::w_bytes_from_bytes(&data));
+    let py_str = raw as *mut CPyBytesObject;
+    let sstate = unsafe { AtomicI32::from_ptr(&raw mut (*py_str).ob_sstate) };
+    // Of two threads reading the block as a value at once, one builds. A block
+    // whose object the collector has freed is past this state too, and is not
+    // given a second one.
+    if sstate
+        .compare_exchange(
+            SSTATE_NOT_INTERNED,
+            SSTATE_INTERNED_MORTAL,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return;
+    }
+    // The block does not move, so the payload is read where it lies across the
+    // allocation.
+    let data = unsafe { std::slice::from_raw_parts(sval as *const u8, length) };
+    let w_type = super::typeobject::interpreter_type(unsafe { (*raw).ob_type });
+    let w_bytes = crate::typedef::gettypeobject(&pyre_object::bytesobject::BYTES_TYPE);
+    let w_obj = match w_type.is_null() || std::ptr::eq(w_type, w_bytes) {
+        true => pyre_object::bytesobject::w_bytes_from_bytes(data),
+        false => pyre_object::bytesobject::w_bytes_subclass_from_bytes(data, w_type),
+    };
+    if w_obj.is_null() {
+        // No memory for the object: the block is as it was.
+        sstate.store(SSTATE_NOT_INTERNED, Ordering::Release);
+        return;
+    }
+    unsafe { (*py_str).ob_shash = crate::builtins::hash_buffer(data) as isize };
     let refcnt = unsafe { (*raw).ob_refcnt };
-    pyobject::link_allocated(
-        pyre_object::gc_roots::shadow_stack_get(slot),
-        raw,
-        pyobject::REFCNT_FROM_PYPY + refcnt,
-    );
+    pyobject::link_allocated(w_obj, raw, pyobject::REFCNT_FROM_PYPY + refcnt);
+    // `tp_alloc` tracks a block it hands out linked; this one is linked now.
+    super::gc::track(raw);
 }
 
 /// Give up the reference `pv` holds and leave it naming nothing, which every
@@ -128,19 +290,11 @@ unsafe fn release_resized(pv: *mut *mut CPyObject) {
     }
 }
 
-/// `_PyBytes_Resize(&v, newsize)` — give what `*pv` names the new length,
-/// writing back whatever object answers it now.
+/// `_PyBytes_Resize(&v, newsize)` -- give what `*pv` names the new length,
+/// writing back the block that answers it now.
 ///
-/// A mirror [`PyBytes_FromStringAndSize`] handed out with a NULL text is still
-/// a buffer its caller is filling, and this is how that caller cuts it down to
-/// the length it actually wrote: the buffer is resized where it lies and the
-/// same block is written back, there being no `bytes` yet to replace.  For a
-/// mirror that already has one, the object is immutable, so the answer is a
-/// new `bytes` and the old reference is released.
-///
-/// Bytes past the old length are zero.  Upstream leaves them holding whatever
-/// the allocator had when it can resize in place, and zeroes them when it
-/// cannot; the caller writes them before reading them either way.
+/// Always a new block from [`new_empty_str`], holding what still fits, with the
+/// reference to the old one released. Bytes past the old length are zero.
 ///
 /// # Safety
 /// `pv` must be a writable `PyObject *` holding a reference this call takes
@@ -152,15 +306,11 @@ pub unsafe extern "C" fn _PyBytes_Resize(pv: *mut *mut CPyObject, newsize: isize
         return -1;
     }
     let raw = unsafe { *pv };
-    let pending = pending_buffer(raw).map(|(_, length)| length);
-    let current = match pending {
-        Some(length) => Some(length),
-        None if raw.is_null() || pyobject::is_deallocating(raw) => None,
-        None => argument(raw)
-            .filter(|&value| unsafe { pyre_object::bytesobject::is_bytes(value) })
-            .map(|value| unsafe { pyre_object::bytesobject::w_bytes_len(value) }),
+    let current = match pyobject::is_deallocating(raw) {
+        true => None,
+        false => payload(raw),
     };
-    let (Some(current), true) = (current, newsize >= 0) else {
+    let (Some((sval, oldsize)), true) = (current, newsize >= 0) else {
         unsafe {
             release_resized(pv);
             super::pyerrors::PyErr_BadInternalCall();
@@ -168,70 +318,49 @@ pub unsafe extern "C" fn _PyBytes_Resize(pv: *mut *mut CPyObject, newsize: isize
         return -1;
     };
     let newsize = newsize as usize;
-    if current == newsize {
+    if oldsize == newsize {
         return 0;
     }
-    if pending.is_some() {
-        // No object exists yet, so there is nothing to replace: the block
-        // stays and only what C is writing into changes size.
-        if unsafe { pyobject::resize_cached_bytes(raw, newsize) }.is_none() {
-            unsafe {
-                release_resized(pv);
-                super::pyerrors::PyErr_NoMemory();
-            }
-            return -1;
-        }
-        unsafe { (*(raw as *mut CPyVarObject)).ob_size = newsize as isize };
-        return 0;
-    }
-    let Some(value) = argument(raw) else {
-        unsafe { release_resized(pv) };
-        return -1;
-    };
-    let data = unsafe { pyre_object::bytesobject::w_bytes_data(value) };
-    let mut resized: Vec<u8> = Vec::new();
-    if resized.try_reserve_exact(newsize).is_err() {
+    // `bytesobject.py _PyBytes_Resize` raises `SystemError` for a mirror that
+    // already has its object; `test_capi/test_bytes.py test_resize` asks for a
+    // resized copy (`new=False`), which is what the new block is.
+    let resized = new_empty_str(newsize);
+    if resized.is_null() {
         unsafe {
             release_resized(pv);
             super::pyerrors::PyErr_NoMemory();
         }
         return -1;
     }
-    resized.extend_from_slice(&data[..current.min(newsize)]);
-    resized.resize(newsize, 0);
-    let replacement = pyobject::make_ref(pyre_object::bytesobject::w_bytes_from_bytes(&resized));
     unsafe {
-        *pv = replacement;
+        std::ptr::copy_nonoverlapping(sval, ob_sval(resized), oldsize.min(newsize));
+        *pv = resized;
         pyobject::decref(raw);
     }
-    if replacement.is_null() { -1 } else { 0 }
+    0
 }
 
-fn bytes_argument(object: *mut CPyObject, function: &str) -> Option<pyre_object::PyObjectRef> {
-    let value = argument(object)?;
-    if !unsafe { pyre_object::bytesobject::is_bytes(value) } {
+/// `bytesobject.py _PyBytes_AsString` -- `ob_sval`, for a mirror whose type says
+/// it is a `bytes`.
+fn as_string(object: *mut CPyObject) -> Option<(*mut c_char, usize)> {
+    let answer = payload(object);
+    if answer.is_none()
+        && let Some(value) = argument(object)
+    {
         super::pyerrors::set_pending_error(crate::PyError::type_error(format!(
-            "{function}(): bytes expected"
+            "expected bytes, {} found",
+            crate::type_methods::arg_type_name(value)
         )));
-        return None;
     }
-    Some(value)
+    answer
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PyBytes_AsString(object: *mut CPyObject) -> *mut c_char {
-    if let Some((pointer, _)) = pending_buffer(object) {
-        return pointer;
+    match as_string(object) {
+        Some((sval, _)) => sval,
+        None => std::ptr::null_mut(),
     }
-    let Some(value) = bytes_argument(object, "PyBytes_AsString") else {
-        return std::ptr::null_mut();
-    };
-    let (pointer, _) = unsafe {
-        pyobject::cached_bytes(object, || {
-            pyre_object::bytesobject::w_bytes_data(value).to_vec()
-        })
-    };
-    pointer as *mut c_char
 }
 
 #[unsafe(no_mangle)]
@@ -240,29 +369,18 @@ pub unsafe extern "C" fn PyBytes_AsStringAndSize(
     buffer: *mut *mut c_char,
     size: *mut isize,
 ) -> c_int {
-    let (pointer, length) = match pending_buffer(object) {
-        Some(pending) => pending,
-        None => {
-            let Some(value) = bytes_argument(object, "PyBytes_AsStringAndSize") else {
-                return -1;
-            };
-            let (pointer, length) = unsafe {
-                pyobject::cached_bytes(object, || {
-                    pyre_object::bytesobject::w_bytes_data(value).to_vec()
-                })
-            };
-            (pointer as *mut c_char, length)
-        }
+    let Some((sval, length)) = as_string(object) else {
+        return -1;
     };
     if buffer.is_null() {
         unsafe { super::pyerrors::PyErr_BadInternalCall() };
         return -1;
     }
     unsafe {
-        *buffer = pointer;
+        *buffer = sval;
         if !size.is_null() {
             *size = length as isize;
-        } else if std::slice::from_raw_parts(pointer as *const u8, length).contains(&0) {
+        } else if std::slice::from_raw_parts(sval as *const u8, length).contains(&0) {
             super::pyerrors::set_pending_error(crate::PyError::value_error("embedded null byte"));
             return -1;
         }
@@ -272,13 +390,10 @@ pub unsafe extern "C" fn PyBytes_AsStringAndSize(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PyBytes_Size(object: *mut CPyObject) -> isize {
-    if let Some((_, length)) = pending_buffer(object) {
-        return length as isize;
+    match as_string(object) {
+        Some((_, length)) => length as isize,
+        None => -1,
     }
-    let Some(value) = bytes_argument(object, "PyBytes_Size") else {
-        return -1;
-    };
-    unsafe { pyre_object::bytesobject::w_bytes_len(value) as isize }
 }
 
 /// `bytesobject.py PyBytes_FromObject` — the `bytes` an object's buffer
@@ -485,39 +600,32 @@ pub unsafe extern "C" fn PyBytes_FromObject(object: *mut CPyObject) -> *mut CPyO
 /// [`PyBytes_AsString`], which takes `void *` so a caller may hand it a
 /// `PyBytesObject *` without a cast.
 ///
+/// A mirror with no object behind it answers with its `ob_sval`, one whose
+/// deallocator is running included.
+///
 /// # Safety
-/// `object` must be a live `bytes` mirror.
+/// `object` must be null or a live `bytes` mirror.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PyBytes_AS_STRING(object: *mut std::ffi::c_void) -> *mut c_char {
     let raw = object as *mut CPyObject;
-    // The buffer is dropped with the mirror's other entries before
-    // `tp_dealloc` runs, so a dying mirror has none left to answer with.
-    if pyobject::is_deallocating(raw) {
+    if raw.is_null() {
         return std::ptr::null_mut();
+    }
+    if !pyobject::pyobj_has_w_obj(raw) {
+        return ob_sval(raw);
     }
     unsafe { PyBytes_AsString(raw) }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PyBytes_Check(object: *mut CPyObject) -> c_int {
-    // A pending mirror is a `bytes` by construction, and answering from its
-    // type rather than from an object it does not have yet is what lets a
-    // caller ask mid-fill -- `bytesobject.py:145-146`.
-    if pyobject::bytes_pending(object) {
-        return 1;
-    }
-    let object = unsafe { pyobject::from_ref(object) };
-    (!object.is_null() && unsafe { pyre_object::bytesobject::is_bytes(object) }) as c_int
+    is_bytes_mirror(object) as c_int
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PyBytes_CheckExact(object: *mut CPyObject) -> c_int {
-    if pyobject::bytes_pending(object) {
-        return 1;
-    }
-    let object = unsafe { pyobject::from_ref(object) };
-    (!object.is_null() && super::object::is_exactly(object, &pyre_object::bytesobject::BYTES_TYPE))
-        as c_int
+    let exact = &raw mut super::typeobject::PyBytes_Type;
+    (!object.is_null() && std::ptr::eq(unsafe { (*object).ob_type }, exact)) as c_int
 }
 
 pub(super) fn ensure_linked() {

@@ -1337,7 +1337,22 @@ pub unsafe extern "C" fn PyObject_AsCharBuffer(
     let Some(w_obj) = argument(object) else {
         return -1;
     };
-    if !slot_of(w_obj, getbuffer_of).is_null() {
+    // Each slot lookup below may collect.
+    let roots = pyre_object::gc_roots::push_roots();
+    let obj_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = roots.pin_root(w_obj);
+    // `slotdefs.py bytes_getbuffer`: a `bytes` exports the payload of its own
+    // block, which is still there once the view is released.
+    if !exports_buffer(roots.get(obj_slot))
+        && let Some((sval, length)) = super::bytesobject::payload(object)
+    {
+        unsafe {
+            *buffer = sval;
+            *size = length as isize;
+        }
+        return 0;
+    }
+    if !slot_of(roots.get(obj_slot), getbuffer_of).is_null() {
         let mut view = unsafe { std::mem::zeroed::<CPyBuffer>() };
         if unsafe { PyObject_GetBuffer(object, &raw mut view, 0) } < 0 {
             return -1;
@@ -1353,7 +1368,7 @@ pub unsafe extern "C" fn PyObject_AsCharBuffer(
     // bytes C reads are this layer's own copy.  With no release call to free it
     // by, the copy is the mirror's cached one, which dies with the mirror -- a
     // per-call snapshot would have no owner at all.
-    let acquired = crate::baseobjspace::full_ro_buffer_bytes(w_obj);
+    let acquired = crate::baseobjspace::full_ro_buffer_bytes(roots.get(obj_slot));
     let bytes = match super::pyerrors::trap(acquired) {
         Some(Some(acquired)) => {
             let bytes = acquired.as_bytes().to_vec();

@@ -173,8 +173,9 @@ header declaring it wrongly.
   `PyObject_TypeCheck`, the `O!` argument format and `Py_tp_base` work;
 - the two forms a mirror is handed out in before its interpreter object exists
   (`cpyext/unicodeobject.rs`, `cpyext/bytesobject.rs`): `PyUnicode_New(size,
-  maxchar)` and `PyBytes_FromStringAndSize(NULL, size)` return an unlinked
-  mirror over a buffer the caller fills, and `pyobject::realize` builds the
+  maxchar)`, and `PyBytes_FromStringAndSize(NULL, size)` with the `tp_alloc` of
+  `bytes` or a type derived from it, return an unlinked mirror over a buffer
+  the caller fills, and `pyobject::realize` builds the
   `str` or `bytes` the first time it is read as a value, which is where
   `pyobject.py:330-337` reaches the type descriptor's `realize`. The type tests
   and the length are answered from the buffer, so asking them mid-fill does not
@@ -225,10 +226,10 @@ header declaring it wrongly.
 - `_PyBytes_Resize` (`cpyext/bytesobject.rs`), which is how a caller that took
   a buffer for an upper bound cuts it down to what it wrote. A mirror
   `PyBytes_FromStringAndSize(NULL, n)` handed out has no `bytes` behind it
-  yet, so its buffer is resized where it lies and the same block is written
-  back; a mirror that has one gets a new `bytes`, the object being immutable.
-  Bytes past the old length are zero, where upstream leaves them holding
-  whatever the allocator had if it can resize in place;
+  yet; the answer is a new block of the same kind, holding what still fits, and
+  the old one is released. A mirror that already has its `bytes` is answered the
+  same way, where upstream raises `SystemError`. Bytes past the old length are
+  zero;
 - `_PyErr_ChainExceptions1` (`cpyext/pyerrors.rs`), which makes what a caller
   just caught the context of whatever is already pending rather than letting
   one hide the other, and `Py_FatalError` over the exported
@@ -563,10 +564,11 @@ Known divergences, each documented at its definition:
   only a C exporter's own `bf_getbuffer`, and raises `BufferError` for a
   `bytearray`;
 - `PyBytes_AS_STRING` and `PyBytes_GET_SIZE` are the calls their checked
-  spellings make, and `PyUnicode_GET_LENGTH` is `PyUnicode_GetLength`: neither
-  a `bytes` nor a `str` mirror carries the field the reference header reads,
-  the storage being a cached copy rather than a tail allocated with the
-  object;
+  spellings make, as they are upstream, and answer from the `ob_sval` and
+  `ob_size` of the mirror's own block. `PyUnicode_GET_LENGTH` is
+  `PyUnicode_GetLength`: a `str` mirror does not carry the field the reference
+  header reads, its storage being a cached copy rather than a tail allocated
+  with the object;
 - a C exporter's view keeps whatever geometry it declares -- strided,
   multi-dimensional, or indirect through `suboffsets`. Where a contiguous
   one-dimensional export becomes the same `RawBufferView` any in-heap exporter

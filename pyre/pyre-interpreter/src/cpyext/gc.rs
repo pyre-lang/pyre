@@ -127,10 +127,11 @@ pub(super) fn track(raw: *mut CPyObject) {
         return;
     }
     // A block with no interpreter object behind it is one the collector knows
-    // nothing about, so there is nothing for it to be asked. Both routes that
-    // reach here -- `PyType_GenericAlloc` and `PyObject_Init` -- link the block
-    // first; the test is what keeps [`clear_garbage`] able to read a cleared
-    // link as "the collector freed this one's object".
+    // nothing about, so there is nothing for it to be asked. The routes that
+    // reach here -- `PyType_GenericAlloc`, `PyObject_Init` and
+    // `bytesobject.rs realize_pending` -- link the block first; the test is
+    // what keeps [`clear_garbage`] able to read a cleared link as "the
+    // collector freed this one's object".
     if unsafe { (*raw).ob_pyre_link } == 0 {
         return;
     }

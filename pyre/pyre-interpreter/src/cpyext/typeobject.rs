@@ -661,10 +661,8 @@ fn heap_type_basicsize(w_type: PyObjectRef) -> isize {
 /// What `tp_itemsize` a synthesized mirror of `w_type` carries --
 /// `typeobject.py type_attach`.
 ///
-/// It is the number a caller sizing an allocation of its own multiplies by,
-/// not a statement about where the items are: a block this runtime hands out
-/// carries none of them, and no header here spells a struct that could reach
-/// past the fields it declares.
+/// It is the number a caller sizing an allocation of its own multiplies by, and
+/// what the blocks of a `tuple` and a `bytes` are sized with here.
 fn mirror_itemsize(w_type: PyObjectRef) -> isize {
     if w_type.is_null() {
         return 0;
@@ -756,6 +754,7 @@ fn mirror_basicsize(w_type: PyObjectRef) -> isize {
         super::pyerrors::basicsize(w_type),
         super::cdatetime::basicsize(w_type),
         super::complexobject::basicsize(w_type),
+        super::bytesobject::basicsize(w_type),
         super::methodobject::basicsize(w_type),
         super::structobject::basicsize(w_type),
         descriptor_basicsize(w_type),
@@ -7323,6 +7322,16 @@ pub unsafe extern "C" fn PyType_GenericAlloc(
         ));
         return std::ptr::null_mut();
     }
+    if super::bytesobject::is_bytes_type(tp) {
+        // The items are the object's value, and the caller has yet to write
+        // them: the block goes out unlinked, and `from_ref` builds the object
+        // out of what it holds by then.
+        let raw = super::bytesobject::allocate(tp, nitems.max(0) as usize);
+        if raw.is_null() {
+            return unsafe { super::pyerrors::PyErr_NoMemory() };
+        }
+        return raw;
+    }
     let roots = pyre_object::gc_roots::push_roots();
     let type_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = roots.pin_root(w_type);
@@ -7430,7 +7439,8 @@ unsafe extern "C" fn object_dealloc(object: *mut CPyObject) {
 /// is (re)written.  A block from `PyObject_Malloc` arrives as raw bytes, which
 /// is the other supported spelling of the same allocation, so the interpreter
 /// object it stands for is created here and linked to it: the count it leaves
-/// with is the link share plus the one reference the caller now owns.
+/// with is the link share plus the one reference the caller now owns.  A `bytes`
+/// block stays unlinked until it is read as a value.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PyObject_Init(
     object: *mut CPyObject,
@@ -7451,6 +7461,11 @@ pub unsafe extern "C" fn PyObject_Init(
     };
     unsafe { pyobject::exchange_ob_type(object, tp, previous) };
     if stamped && unsafe { (*object).ob_pyre_link != 0 } {
+        return object;
+    }
+    if super::bytesobject::is_bytes_type(tp) {
+        // As in `PyType_GenericAlloc`: the payload is still to be written.
+        unsafe { super::bytesobject::init_unlinked(object) };
         return object;
     }
     let w_type = interpreter_type(tp);

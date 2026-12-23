@@ -480,6 +480,80 @@ assert {m.bytes_fill(2): 1}[b'ab'] == 1
 assert m.bytes_pairs() == {b'kk': b'vv\x00'}, m.bytes_pairs()
 assert m.bytes_empty() == b''
 
+# A length no allocator can meet is refused, on either side of the point where
+# adding the header to it wraps.
+for size in (sys.maxsize, sys.maxsize - 48, sys.maxsize - 56, sys.maxsize - 64,
+             sys.maxsize - 128):
+    for allocate in (m.bytes_fill, lambda n: m.bytes_alloc(bytes, n)):
+        try:
+            allocate(size)
+        except MemoryError:
+            pass
+        else:
+            raise AssertionError('bytes of %d were allocated' % size)
+
+# tp_alloc hands out the same kind of buffer, and what it becomes is the type
+# it was asked of.  PyObject_Init leaves it one, and makes one of a plain block.
+for how in (0, 1, 2):
+    for count in (0, 1, 3, 30, 5000):
+        made = m.bytes_alloc(bytes, count, how)
+        assert type(made) is bytes, (how, type(made))
+        assert made == bytes(ord('a') + i % 26 for i in range(count)), (how, made)
+        assert hash(made) == hash(bytes(bytearray(made)))
+        assert m.bytes_view(made)[:3] == (made, count, 1), (how, made)
+
+class BytesKind(bytes):
+    pass
+
+for how in (0, 1, 2):
+    made = m.bytes_alloc(BytesKind, 4, how)
+    assert type(made) is BytesKind and made == b'abcd', (how, type(made), made)
+made.note = 'kept'
+assert m.bytes_view(made)[3] is made and made.note == 'kept'
+
+# The payload, its size and its NUL, read off an exact bytes and off a
+# subclass alike; the object C hands back is the one it was given.
+for kind in (bytes, BytesKind):
+    for text in (b'', b'abc', b'a\0b', b'\0', bytes(range(256)) * 20):
+        value = kind(text)
+        payload, size, terminated, back = m.bytes_view(value)
+        assert (payload, size, terminated) == (text, len(text), 1), (kind, payload, size)
+        assert back is value, (kind, text)
+for other in ('text', bytearray(b'abc'), 7):
+    try:
+        m.bytes_view(other)
+    except TypeError:
+        pass
+    else:
+        raise AssertionError('PyBytes_AsString accepted %r' % (other,))
+
+# The payload is part of the block, so its address holds for as long as the
+# object does, whatever the collector moves meanwhile.
+import gc
+held = [b'held by the list', BytesKind(b'held too')]
+before = [m.bytes_address(value) for value in held]
+assert [entry[1:] for entry in before] == [(1, hash(bytes(value))) for value in held], before
+for _ in range(3):
+    junk = [bytes([i % 256]) * 40 for i in range(2000)]
+    gc.collect()
+    assert [m.bytes_address(value) for value in held] == before
+del junk
+
+# A deallocator still finds the payload of the object it is taking down.
+Dying = m.dying_type()
+assert m.dying_seen() is None
+gone = Dying(b'pay\0load')
+assert m.bytes_view(gone)[0] == b'pay\0load'
+del gone
+for _ in range(3):
+    gc.collect()
+assert m.dying_seen() == b'pay\0load'
+# One that never became a value is taken down with its reference.
+m.dying_unread(Dying)
+assert m.dying_seen() == b'un\0red'
+made = m.bytes_alloc(Dying, 5)
+assert type(made) is Dying and made == b'abcde', (type(made), made)
+
 # Py_NewRef / Py_XNewRef.
 marker = ['kept']
 assert m.new_ref(marker) == (True, marker)

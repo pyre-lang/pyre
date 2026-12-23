@@ -1378,6 +1378,154 @@ static PyObject *m_bytes_empty(PyObject *self, PyObject *unused)
     return out;
 }
 
+/* A block for `bytes` or a type derived from it: `count` items the caller fills
+   before anything reads it as a value. `how` is the allocation: 0 is
+   `tp_alloc`, 1 is `tp_alloc` with `PyObject_Init` after it, and 2 is a plain
+   block stamped by `PyObject_InitVar`. */
+static PyObject *m_bytes_alloc(PyObject *self, PyObject *args)
+{
+    (void)self;
+    PyTypeObject *tp;
+    Py_ssize_t count;
+    int how = 0;
+    if (!PyArg_ParseTuple(args, "O!n|i", &PyType_Type, &tp, &count, &how)) {
+        return NULL;
+    }
+    PyObject *out;
+    if (how == 2) {
+        size_t size = (size_t)(tp->tp_basicsize + count * tp->tp_itemsize);
+        out = (PyObject *)PyObject_Malloc(size);
+        if (out == NULL) {
+            return PyErr_NoMemory();
+        }
+        /* Nothing the allocator left behind may be read as part of the object. */
+        memset((char *)out + sizeof(PyObject), 0x5a, size - sizeof(PyObject));
+        out = (PyObject *)PyObject_InitVar((PyVarObject *)out, tp, count);
+    } else {
+        out = tp->tp_alloc(tp, count);
+        if (out != NULL && how == 1) {
+            out = PyObject_Init(out, tp);
+        }
+    }
+    if (out == NULL) {
+        return NULL;
+    }
+    if (!PyBytes_Check(out) || PyBytes_CheckExact(out) != (tp == &PyBytes_Type)
+        || PyBytes_GET_SIZE(out) != count || Py_SIZE(out) != count) {
+        Py_DECREF(out);
+        PyErr_SetString(PyExc_SystemError, "an allocated bytes reads as something else");
+        return NULL;
+    }
+    char *data = PyBytes_AS_STRING(out);
+    for (Py_ssize_t index = 0; index < count; index++) {
+        data[index] = (char)('a' + (index % 26));
+    }
+    data[count] = '\0';
+    return out;
+}
+
+/* A `bytes` as C reads it: the payload, the size, the NUL past the end, and
+   the object itself. */
+static PyObject *m_bytes_view(PyObject *self, PyObject *arg)
+{
+    (void)self;
+    char *data = PyBytes_AsString(arg);
+    if (data == NULL) {
+        return NULL;
+    }
+    char *again = NULL;
+    const char *readable = NULL;
+    Py_ssize_t size = -1;
+    Py_ssize_t length = -1;
+    if (PyBytes_AsStringAndSize(arg, &again, &size) < 0
+        || PyObject_AsCharBuffer(arg, &readable, &length) < 0) {
+        return NULL;
+    }
+    if (again != data || readable != data || PyBytes_AS_STRING(arg) != data
+        || length != size || PyBytes_Size(arg) != size || Py_SIZE(arg) != size) {
+        PyErr_SetString(PyExc_SystemError, "the accessors do not agree");
+        return NULL;
+    }
+    return Py_BuildValue("(y#niO)", data, size, size, data[size] == '\0', arg);
+}
+
+/* Where the payload sits, whether that is inside the object's own block, and
+   the hash the block carries. */
+static PyObject *m_bytes_address(PyObject *self, PyObject *arg)
+{
+    (void)self;
+    char *data = PyBytes_AsString(arg);
+    if (data == NULL) {
+        return NULL;
+    }
+    return Py_BuildValue("(Nin)", PyLong_FromVoidPtr(data),
+                         data == ((PyBytesObject *)arg)->ob_sval,
+                         (Py_ssize_t)((PyBytesObject *)arg)->ob_shash);
+}
+
+/* A type derived from `bytes` whose deallocator reads the payload of the
+   object it is taking down, and the last payload one saw. */
+static char dying_payload[32];
+static Py_ssize_t dying_size = -1;
+
+static void dying_dealloc(PyObject *self)
+{
+    PyTypeObject *tp = Py_TYPE(self);
+    const char *data = PyBytes_AS_STRING(self);
+    dying_size = -1;
+    if (data != NULL && Py_SIZE(self) <= (Py_ssize_t)sizeof(dying_payload)) {
+        dying_size = Py_SIZE(self);
+        memcpy(dying_payload, data, (size_t)dying_size);
+    }
+    tp->tp_free(self);
+}
+
+static PyType_Slot dying_slots[] = {
+    {Py_tp_base, (void *)&PyBytes_Type},
+    {Py_tp_dealloc, (void *)dying_dealloc},
+    {0, NULL},
+};
+
+static PyType_Spec dying_spec = {
+    "cpyext_methods.DyingBytes",
+    0,
+    0,
+    Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
+    dying_slots,
+};
+
+static PyObject *m_dying_type(PyObject *self, PyObject *unused)
+{
+    (void)self; (void)unused;
+    return PyType_FromSpec(&dying_spec);
+}
+
+/* What the last deallocator read, taken so the next one is told apart. */
+static PyObject *m_dying_seen(PyObject *self, PyObject *unused)
+{
+    (void)self; (void)unused;
+    if (dying_size < 0) {
+        Py_RETURN_NONE;
+    }
+    PyObject *seen = PyBytes_FromStringAndSize(dying_payload, dying_size);
+    dying_size = -1;
+    return seen;
+}
+
+/* The same deallocator over a block no interpreter object ever stood behind. */
+static PyObject *m_dying_unread(PyObject *self, PyObject *type)
+{
+    (void)self;
+    PyTypeObject *tp = (PyTypeObject *)type;
+    PyObject *out = tp->tp_alloc(tp, 6);
+    if (out == NULL) {
+        return NULL;
+    }
+    memcpy(PyBytes_AS_STRING(out), "un\0red", 6);
+    Py_DECREF(out);
+    Py_RETURN_NONE;
+}
+
 /* `Py_NewRef` and `Py_XNewRef` -- a reference taken and handed back in one
    expression, including the NULL the `X` spelling admits. */
 static PyObject *m_new_ref(PyObject *self, PyObject *arg)
@@ -1717,6 +1865,12 @@ static PyMethodDef methods[] = {
     {"bytes_fill", m_bytes_fill, METH_O, "PyBytes_FromStringAndSize(NULL, size)"},
     {"bytes_pairs", m_bytes_pairs, METH_NOARGS, "a filled buffer as a dict key and value"},
     {"bytes_empty", m_bytes_empty, METH_NOARGS, "the empty allocation and the size check"},
+    {"bytes_alloc", m_bytes_alloc, METH_VARARGS, "tp_alloc of a bytes, filled in place"},
+    {"bytes_view", m_bytes_view, METH_O, "the payload every bytes accessor reads"},
+    {"bytes_address", m_bytes_address, METH_O, "where a bytes payload sits"},
+    {"dying_type", m_dying_type, METH_NOARGS, "a bytes subtype that reads itself as it dies"},
+    {"dying_seen", m_dying_seen, METH_NOARGS, "what the last deallocator read"},
+    {"dying_unread", m_dying_unread, METH_O, "a subtype block dropped before it is a value"},
     {"new_ref", m_new_ref, METH_O, "Py_NewRef and Py_XNewRef"},
     {"type_mirror", m_type_mirror, METH_O, "Py_TYPE's name and heap-type flag"},
     {"object_blocks", m_object_blocks, METH_NOARGS, "the object allocator"},

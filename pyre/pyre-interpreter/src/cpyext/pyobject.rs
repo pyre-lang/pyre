@@ -239,15 +239,24 @@ pub(super) fn ensure_mirror(w_obj: PyObjectRef) -> *mut CPyObject {
     w_obj = roots.get(obj_slot);
     // `allocate`'s `size += itemcount * itemsize`: a tuple's items are part of
     // its block, which is what lets `PyTuple_GET_ITEM` read one as a field.
-    let size = mirror_size(ob_type) + super::tupleobject::item_bytes(w_obj, ob_type);
+    // So is a `bytes`'s payload.
+    let size = match super::bytesobject::mirror_size(w_obj, ob_type) {
+        Some(size) => size,
+        None => mirror_size(ob_type) + super::tupleobject::item_bytes(w_obj, ob_type),
+    };
     w_obj = roots.get(obj_slot);
-    let raw = attach(w_obj, REFCNT_FROM_PYPY, ob_type, size);
+    let raw = allocate(REFCNT_FROM_PYPY, ob_type, size);
+    // `allocate`'s `c_ob_size`, and `bytes_attach`. Another thread can find the
+    // mirror once it is linked and reads both without asking further, so they
+    // are written first. Neither collects.
+    unsafe { super::typeobject::stamp_ob_size(raw, w_obj, size) };
+    super::bytesobject::attach(raw, w_obj);
+    enter(w_obj, raw, size);
     // Each fill allocates, so the object is read back through the mirror
     // before the next one rather than kept in a local: the block's address
     // does not move and the object's does, and the link is what the collector
     // updates.
     let linked = || unsafe { (*raw).ob_pyre_link as PyObjectRef };
-    unsafe { super::typeobject::stamp_ob_size(raw, linked(), size) };
     // The types whose blocks carry fields past the header; every other block
     // this runtime hands out is exactly its header.
     super::frameobject::attach(raw, linked());
@@ -319,24 +328,29 @@ pub(super) fn attach(
     size: usize,
 ) -> *mut CPyObject {
     let size = size.max(size_of::<CPyObject>());
+    let raw = allocate(refcnt, ob_type, size);
+    enter(w_obj, raw, size);
+    raw
+}
+
+/// `pyobject.py allocate` — the block of a mirror, which nothing can find until
+/// [`enter`] links it.
+fn allocate(refcnt: isize, ob_type: *mut CPyTypeObject, size: usize) -> *mut CPyObject {
     let raw = unsafe { std::alloc::alloc_zeroed(block_layout(size)) } as *mut CPyObject;
     if raw.is_null() {
         std::alloc::handle_alloc_error(block_layout(size));
     }
     unsafe {
         (*raw).ob_refcnt = refcnt;
-        (*raw).ob_pyre_link = w_obj as usize;
         (*raw).ob_type = ob_type;
     }
     own_heap_type(ob_type);
-    enter(w_obj, raw, size);
     raw
 }
 
 /// Enter a block this layer did not allocate — a `static` here or in the loaded
 /// extension — as `w_obj`'s mirror.  Its header must already be filled.
 pub(super) fn attach_foreign(w_obj: PyObjectRef, raw: *mut CPyObject) {
-    unsafe { (*raw).ob_pyre_link = w_obj as usize };
     enter(w_obj, raw, 0);
 }
 
@@ -390,6 +404,7 @@ fn enter(w_obj: PyObjectRef, raw: *mut CPyObject, size: usize) {
         unsafe { (*raw).ob_refcnt } >= REFCNT_FROM_PYPY,
         "a linked mirror carries the link share"
     );
+    unsafe { (*raw).ob_pyre_link = w_obj as usize };
     if unsafe { pyre_object::is_type(w_obj) } {
         unsafe { pyre_object::w_type_set_cpy_ref(w_obj, raw.cast()) };
     }
@@ -578,9 +593,9 @@ pub(super) fn pyobj_has_w_obj(pyobj: *mut CPyObject) -> bool {
 /// Upstream reaches the `realize` of the mirror's own type descriptor; the two
 /// forms pyre hands out unrealized are the `str`
 /// [`super::unicodeobject::PyUnicode_New`] allocates and the `bytes`
-/// [`super::bytesobject::PyBytes_FromStringAndSize`] allocates for a NULL
-/// `text`, whose contents C is still writing when they are handed over.  Each
-/// call below returns at once for a mirror that is not its own.
+/// [`super::bytesobject::allocate`] does, whose contents C is still writing
+/// when they are handed over.  Each call below returns at once for a mirror
+/// that is not its own.
 ///
 /// # Safety
 /// `raw` must be null or a live mirror.  Building the object allocates, so no
@@ -812,7 +827,8 @@ unsafe fn dealloc(raw: *mut CPyObject) {
 /// object from one that is still bytes, so the header has to mean something
 /// before anything is stamped into it.
 pub(super) fn allocate_raw(size: usize, zeroed: bool) -> *mut std::ffi::c_void {
-    if size > isize::MAX as usize {
+    // Rounded up to the alignment, a size has to stay a `Layout`'s.
+    if size > isize::MAX as usize - (BLOCK_ALIGN - 1) {
         return std::ptr::null_mut();
     }
     let size = size.max(size_of::<CPyObject>());
@@ -1132,24 +1148,14 @@ fn forget_items(raw: usize) {
 /// The NUL-terminated byte view of a mirror, filled on first use.
 ///
 /// This is the counterpart of the `c_utf8` field PyPy fills on its
-/// `PyUnicodeObject` mirror: `PyUnicode_AsUTF8` and `PyBytes_AsString` must
-/// hand out a stable, NUL-terminated address, and the interpreter's own storage
-/// is neither NUL-terminated nor at a fixed address.  It is a side table rather
-/// than a field so that a mirror block is exactly what its type declares.
+/// `PyUnicodeObject` mirror: `PyUnicode_AsUTF8` must hand out a stable,
+/// NUL-terminated address, and the interpreter's own storage is neither
+/// NUL-terminated nor at a fixed address.  `PyObject_AsCharBuffer` keeps the
+/// copy it hands out here too, for an object that is not a `bytes`: a `bytes`
+/// mirror carries its payload in its own block ([`super::bytesobject`]).
 ///
-/// The entry says whether the mirror is still only this buffer -- one
-/// `PyBytes_FromStringAndSize` handed out with no `bytes` behind it, that
-/// nothing has read as a value yet.  Held here rather than in a set of
-/// addresses beside it, so that the lock which answers the question is the one
-/// that settles the race to answer it; `unicodeobject` carries its own such
-/// flag in its own entry the same way.
-struct CachedBytes {
-    /// The payload, with the terminator appended after it.
-    bytes: Box<[u8]>,
-    pending: bool,
-}
-
-type ByteCache = super::address_table::HeldMap<CachedBytes>;
+/// The payload is kept with the terminator appended after it.
+type ByteCache = super::address_table::HeldMap<Box<[u8]>>;
 static BYTE_CACHE: AddressTable<ByteCache> =
     AddressTable::new(HashMap::with_hasher(BuildHasherDefault::new()));
 
@@ -1157,7 +1163,7 @@ static BYTE_CACHE: AddressTable<ByteCache> =
 ///
 /// The `bytes` the producer returns is the payload; the terminator is appended
 /// here, so the address is usable as a C string whenever the payload has no
-/// interior NUL, and `PyBytes_AsStringAndSize`-style callers get the length
+/// interior NUL, and `PyUnicode_AsUTF8AndSize`-style callers get the length
 /// separately either way.
 ///
 /// # Safety
@@ -1166,93 +1172,14 @@ pub(super) unsafe fn cached_bytes(
     raw: *mut CPyObject,
     produce: impl FnOnce() -> Vec<u8>,
 ) -> (*const c_char, usize) {
-    unsafe { cache_bytes(raw, produce, false) }
-}
-
-/// [`cached_bytes`] for a mirror that is still only the buffer it fills.
-///
-/// # Safety
-/// `raw` must be a live mirror.
-pub(super) unsafe fn cache_pending_bytes(
-    raw: *mut CPyObject,
-    produce: impl FnOnce() -> Vec<u8>,
-) -> (*const c_char, usize) {
-    unsafe { cache_bytes(raw, produce, true) }
-}
-
-/// # Safety
-/// `raw` must be a live mirror.
-unsafe fn cache_bytes(
-    raw: *mut CPyObject,
-    produce: impl FnOnce() -> Vec<u8>,
-    pending: bool,
-) -> (*const c_char, usize) {
     let mut cache = BYTE_CACHE.lock();
-    let entry = cache.entry(hold(raw as usize)).or_insert_with(|| {
+    let bytes = cache.entry(hold(raw as usize)).or_insert_with(|| {
         let mut bytes = produce();
         bytes.push(0);
-        CachedBytes {
-            bytes: bytes.into_boxed_slice(),
-            pending,
-        }
+        bytes.into_boxed_slice()
     });
     // The box owns its bytes, so the address stays put as the map rehashes.
-    (entry.bytes.as_ptr() as *const c_char, entry.bytes.len() - 1)
-}
-
-/// Whether `raw` is a mirror that is still only the buffer it was handed out
-/// as, so C may still be writing it.
-pub(super) fn bytes_pending(raw: *mut CPyObject) -> bool {
-    !raw.is_null()
-        && BYTE_CACHE
-            .lock()
-            .get(&(raw as usize))
-            .is_some_and(|entry| entry.pending)
-}
-
-/// Take a copy of such a mirror's buffer, and record that it is no longer only
-/// one.
-///
-/// The flag is cleared under the lock that answered it, so of two threads
-/// reading the same mirror as a value at once exactly one is told to build the
-/// `bytes`.  The copy is taken here for the same reason the caller would take
-/// it: building allocates, and this lock is one a deallocator takes.
-pub(super) fn claim_pending_bytes(raw: *mut CPyObject) -> Option<Vec<u8>> {
-    let mut cache = BYTE_CACHE.lock();
-    let entry = cache.get_mut(&(raw as usize))?;
-    if !std::mem::replace(&mut entry.pending, false) {
-        return None;
-    }
-    Some(entry.bytes[..entry.bytes.len() - 1].to_vec())
-}
-
-/// Give a mirror's cached bytes a new length, keeping what still fits and
-/// zeroing what is new, and answer the address the caller reads from now.
-///
-/// The address moves, the box being replaced.  That is what resizing the tail
-/// an object carries does upstream too, and the caller re-reads it through
-/// `PyBytes_AS_STRING(*pv)` afterwards either way.
-///
-/// `None` is a request there was no room for; a mirror with nothing cached
-/// cannot reach this, the only caller being a resize of a buffer it handed
-/// out.
-///
-/// # Safety
-/// `raw` must be a live mirror whose bytes are already cached.
-pub(super) unsafe fn resize_cached_bytes(
-    raw: *mut CPyObject,
-    size: usize,
-) -> Option<*const c_char> {
-    let mut cache = BYTE_CACHE.lock();
-    let entry = cache.get_mut(&(raw as usize))?;
-    let mut bytes: Vec<u8> = Vec::new();
-    if bytes.try_reserve_exact(size + 1).is_err() {
-        return None;
-    }
-    bytes.extend_from_slice(&entry.bytes[..(entry.bytes.len() - 1).min(size)]);
-    bytes.resize(size + 1, 0);
-    entry.bytes = bytes.into_boxed_slice();
-    Some(entry.bytes.as_ptr() as *const c_char)
+    (bytes.as_ptr() as *const c_char, bytes.len() - 1)
 }
 
 /// `state.py:106-107` — give the collector the callback it fires when it has

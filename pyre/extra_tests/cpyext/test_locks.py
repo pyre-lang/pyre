@@ -37,6 +37,11 @@ eq('existing grow', m.resize_existing(b'abcdefgh', 12), (12, b'abcdefgh', None))
 eq('existing empty', m.resize_existing(b'', 4), (4, b'', None))
 eq('existing to empty', m.resize_existing(b'abc', 0), (0, b'', None))
 
+# A length no allocator can meet leaves nothing behind but the error.
+import sys
+eq('shrink refused', m.build_then_shrink(b'hello', 16, sys.maxsize)[1][0], 'MemoryError')
+eq('existing refused', m.resize_existing(b'abc', sys.maxsize)[2][0], 'MemoryError')
+
 # The reference is given up whatever went wrong, which is what lets a caller
 # write `if (_PyBytes_Resize(&v, n) < 0) return NULL;`.  Only the class: the
 # report names the source of whoever made the call, and the runtime's own
