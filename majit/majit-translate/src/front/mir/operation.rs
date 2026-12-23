@@ -11059,6 +11059,18 @@ impl<'a> Lowering<'a> {
             && self.operand_is_string_byte_view(operand)
     }
 
+    /// `&raw const *p` of the same `p`: the address is the value of `p`, so
+    /// it is the copy that [`Self::is_string_view_byte_ptr_copy`] describes.
+    pub(in crate::front::mir) fn is_string_view_byte_ptr_reborrow(
+        &self,
+        place: &Place,
+        dest_ty: &TyRef,
+    ) -> bool {
+        tyref_is_raw_u8_ptr(dest_ty, self.llbc)
+            && place_immediate_deref_local(place)
+                .is_some_and(|local| self.string_byte_view_locals.contains(&local))
+    }
+
     /// `rbuiltin.py` `gen_cast` ORIG of a `*u8` place is the live word's
     /// lltype. The place banks `'int'` (`history.py` `getkind` of a raw
     /// `Ptr`); a word that is still a GC reference is `'ref'`.
