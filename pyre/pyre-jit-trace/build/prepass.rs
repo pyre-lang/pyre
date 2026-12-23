@@ -674,6 +674,11 @@ fn real_main() {
                 majit_translate::CallPath::from_segments([
                     "pyre_interpreter",
                     "builtins",
+                    "w_zip_new_from_args",
+                ]),
+                majit_translate::CallPath::from_segments([
+                    "pyre_interpreter",
+                    "builtins",
                     "build_iterators_from_args",
                 ]),
                 majit_translate::CallPath::from_segments([

@@ -7392,7 +7392,7 @@ pub(crate) fn positional_shape_metadata(
                 }
                 vec![crate::front::semantic::FieldRow::positional(
                     name,
-                    positional_field_type(ty),
+                    shape_item_field_type(ty),
                 )]
             })
             .collect();
@@ -7690,6 +7690,11 @@ pub(crate) fn positional_field_type(ty: &str) -> String {
     if let Some(payload) = positional_nullable_pointer_type(ty) {
         return payload;
     }
+    // A function pointer, nullable or not, is its own address word.
+    if majit_ir::descr::is_fn_ptr_spelling(ty) || majit_ir::descr::is_option_of_fn_ptr_spelling(ty)
+    {
+        return ty.to_string();
+    }
     let value_type = tuple_field_value_type(ty);
     let inline_array = ty.starts_with('[') && ty.ends_with(']');
     if matches!(value_type, ValueType::Ref(_))
@@ -7709,6 +7714,24 @@ pub(crate) fn positional_field_type(ty: &str) -> String {
         format!("&{ty}")
     } else {
         ty.to_string()
+    }
+}
+
+/// [`positional_field_type`] of an item of a shaped tuple or array.
+///
+/// `Option<usize>` is a boxed instance here, one GC pointer: the two-word
+/// host layout belongs to a declared Rust field. `*mut u8` is
+/// `rffi.CCHARP` ([`tuple_field_value_type`]); `*const u8` is the spelling
+/// `get_type_flag` reads as that address, where a declared `*mut u8` field
+/// can be an erased GC pointer.
+fn shape_item_field_type(ty: &str) -> String {
+    let ty = ty.trim();
+    if crate::front::result_exc::option_of_word_integer_spelling(ty) {
+        format!("&{ty}")
+    } else if ty == "*mut u8" {
+        "*const u8".to_string()
+    } else {
+        positional_field_type(ty)
     }
 }
 

@@ -452,6 +452,12 @@ impl JitProfiler {
         self.end_event(counters::TRACING);
     }
 
+    /// The innermost open event is `Counters.TRACING`.
+    #[cfg(test)]
+    pub(crate) fn is_tracing_open(&self) -> bool {
+        self.timing.lock().current.last() == Some(&counters::TRACING)
+    }
+
     /// jitprof.py `Profiler.start_backend`.
     pub fn start_backend(&self) {
         self.start_event(counters::BACKEND);

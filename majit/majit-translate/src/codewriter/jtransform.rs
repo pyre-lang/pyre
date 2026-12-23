@@ -2364,6 +2364,18 @@ fn rewrite_symmetric(
     if !is_symmetric_binop(binop_name) {
         return op;
     }
+    // Upstream binds the arithmetic names `int_add` / `float_add` /
+    // `int_mul` / `float_mul`. `rstr.py rtype_add` and `rtype_mul` have
+    // left as `ll_strconcat` / `ll_str_mul` calls by then, and a string
+    // `add` is not commutative.
+    let is_ref = |v: &crate::flowspace::model::Variable| {
+        FunctionGraph::concretetype_of(v) == crate::codewriter::type_state::ConcreteType::GcRef
+    };
+    if matches!(binop_name.as_str(), "add" | "mul")
+        && (*result_ty == ValueType::Str || is_ref(lhs) || is_ref(rhs))
+    {
+        return op;
+    }
     // `isinstance(op.args[0], Constant) and isinstance(op.args[1], Variable)`
     if !is_renamed_source_constant(graph, lhs, aliases, constants)
         || is_renamed_source_constant(graph, rhs, aliases, constants)
@@ -18281,17 +18293,40 @@ impl<'a> Transformer<'a> {
                 }])
             }
             // jtransform.py:1744-1747
-            "jit.force_virtual" => self._handle_oopspec_call(
-                graph,
-                op,
-                target,
-                args,
-                result_ty,
-                graph_name,
-                OopSpecIndex::JitForceVirtual,
-                Some(majit_ir::descr::ExtraEffect::ForcesVirtualOrVirtualizable),
-                None,
-            ),
+            "jit.force_virtual" => {
+                let rewritten = self._handle_oopspec_call(
+                    graph,
+                    op,
+                    target,
+                    args,
+                    result_ty,
+                    graph_name,
+                    OopSpecIndex::JitForceVirtual,
+                    Some(majit_ir::descr::ExtraEffect::ForcesVirtualOrVirtualizable),
+                    None,
+                );
+                let RewriteResult::Replace(mut ops) = rewritten else {
+                    unreachable!("_handle_oopspec_call emits a residual call");
+                };
+                // `rewrite_op_jit_force_virtual` puts a `-live-` before the
+                // call: `_do_jit_force_virtual` promotes its `PTR_EQ` with
+                // `implement_guard_value(eqbox, orgpc)`, and that guard
+                // resumes at the `-live-` adjacent to the call. It goes after
+                // the `ConstFnAddr`, which assembles to an `int_copy` of its
+                // own.
+                let call = ops
+                    .iter()
+                    .position(|op| matches!(op.kind, OpKind::CallResidual { .. }))
+                    .expect("_handle_oopspec_call emits a residual call");
+                ops.insert(
+                    call,
+                    SpaceOperation {
+                        result: None,
+                        kind: OpKind::Live { forced: Vec::new() },
+                    },
+                );
+                RewriteResult::Replace(ops)
+            }
             // jtransform.py:1748-1755
             "jit.not_in_trace" => {
                 // jtransform.py:1750-1753: not_in_trace must return void
@@ -33401,6 +33436,46 @@ mod tests {
         graph
     }
 
+    /// `"literal" + s` keeps its operand order: `_rewrite_symmetric` moves a
+    /// constant to the right for `int_add` and `float_add` only.
+    #[test]
+    fn a_constant_left_operand_of_a_string_add_stays_on_the_left() {
+        let mut graph = str_concat_graph();
+        let start = graph.startblock;
+        let (lhs, rhs) = graph
+            .block(start)
+            .operations
+            .iter()
+            .find_map(|op| match &op.kind {
+                OpKind::BinOp { lhs, rhs, .. } => Some((lhs.clone(), rhs.clone())),
+                _ => None,
+            })
+            .expect("the graph adds two strings");
+        let constants = std::collections::HashMap::from([(
+            lhs.clone(),
+            crate::flowspace::model::Constant::new(crate::flowspace::model::ConstValue::byte_str(
+                "literal",
+            )),
+        )]);
+        let add = graph
+            .block_mut(start)
+            .operations
+            .iter()
+            .find(|op| matches!(op.kind, OpKind::BinOp { .. }))
+            .cloned()
+            .unwrap();
+        let rewritten =
+            rewrite_symmetric(&graph, add, &std::collections::HashMap::new(), &constants);
+        match rewritten.kind {
+            OpKind::BinOp {
+                lhs: left,
+                rhs: right,
+                ..
+            } => assert_eq!((left, right), (lhs, rhs)),
+            other => panic!("the add must survive: {other:?}"),
+        }
+    }
+
     /// Two GcRef operands that are not `Ptr(STR)` must not become `ll_strconcat`.
     #[test]
     fn a_ref_add_that_is_not_ptr_str_is_not_strconcat() {
@@ -40300,6 +40375,52 @@ mod tests {
             })
             .expect("not_in_trace must lower to a residual call");
         assert_eq!(args_i, vec![x, y]);
+    }
+
+    /// `jtransform.py rewrite_op_jit_force_virtual`: a `-live-` before the
+    /// residual call, for the guard `_do_jit_force_virtual` records at the
+    /// call's own pc, and one after it, for `GUARD_NOT_FORCED`.
+    #[test]
+    fn force_virtual_residual_call_is_led_by_a_live_marker() {
+        let path = crate::parse::CallPath::from_segments(["helper", "force_vref"]);
+        let target = CallTarget::function_path(["helper", "force_vref"]);
+
+        let mut cc = crate::call::CallControl::new();
+        cc.mark_oopspec(path.clone(), "jit.force_virtual(inst)".to_string());
+        cc.mark_oopspec_argnames(path, vec!["inst".into()]);
+
+        let mut graph = FunctionGraph::new("get_f_back");
+        let vref = graph.alloc_value_var();
+        FunctionGraph::set_concretetype_of_inline(&vref, ConcreteType::GcRef);
+        let startblock = graph.startblock;
+        graph.push_op_var(
+            startblock,
+            OpKind::Call {
+                target,
+                args: crate::model::call_args(vec![vref]),
+                result_ty: ValueType::Ref(None),
+            },
+            true,
+        );
+
+        let config = GraphTransformConfig::default();
+        let transformed = Transformer::new(&config)
+            .with_callcontrol(&mut cc)
+            .transform(&graph);
+
+        let ops = &transformed.graph.block(startblock).operations;
+        let call = ops
+            .iter()
+            .position(|op| matches!(op.kind, OpKind::CallResidual { .. }))
+            .expect("force_virtual must lower to a residual call");
+        assert!(
+            call > 0 && matches!(ops[call - 1].kind, OpKind::Live { .. }),
+            "no -live- before the call: {ops:?}"
+        );
+        assert!(
+            matches!(ops[call + 1].kind, OpKind::Live { .. }),
+            "no -live- after the call: {ops:?}"
+        );
     }
 
     /// `rlib/jit.py conditional_call` harvested as

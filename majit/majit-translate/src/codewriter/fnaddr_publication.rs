@@ -151,10 +151,15 @@ pub enum ResultConversion {
         none_word: i64,
         some: Box<ResultConversion>,
     },
-    /// Owned `Vec<T>` boxed as a GC list (`rlist.py`).
+    /// Owned `Vec<T>` boxed as a GC list (`rlist.py`), for a graph whose
+    /// calldescr result is a Ref.
     VecToGcList {
         elem: SliceElem,
     },
+    /// Owned `Vec<T>` moved into a raw three-word header, for a graph whose
+    /// calldescr result is an Int: `RustVecRepr` represents the vector by
+    /// that header's address, and `ll_vec_free_*` releases it.
+    VecHeader,
     /// Owned `String` / `Wtf8Buf` / `&str` / `&Wtf8` boxed as `STR`.
     StringToStr {
         wtf8: bool,
@@ -963,10 +968,11 @@ fn classify_rtyped_payload(ty: &TyShape) -> Result<ResultConversion, &'static st
     Err("ret-shape")
 }
 
-/// Word-sized calldescr class. `'i'` is what an unlowered `Vec`/`String`
-/// graph records (`getkind` of the native owner); the adapter still
-/// allocates the GC list/STR/`TUPLE` (`rlist.py` / `rstr.py` / `rtuple.py`)
-/// and the result is a Ref word.
+/// Word-sized calldescr class. `'i'` is what an unlowered `String` graph
+/// records (`getkind` of the native owner); the adapter still allocates the
+/// STR/`TUPLE` (`rstr.py` / `rtuple.py`) and the result is a Ref word. A
+/// `Vec` under `'i'` is the address of its raw header instead
+/// ([`ResultConversion::VecHeader`]).
 fn is_word_result_class(class: char) -> bool {
     matches!(class, 'i' | 'r' | 'S')
 }
@@ -1904,6 +1910,7 @@ fn result_abi_char(result: &ResultConversion) -> char {
         | ResultConversion::OptionNiche
         | ResultConversion::OptionScalar { .. }
         | ResultConversion::VecToGcList { .. }
+        | ResultConversion::VecHeader
         | ResultConversion::StringToStr { .. }
         | ResultConversion::ArcHandle
         | ResultConversion::SliceOut { .. }
@@ -1933,7 +1940,6 @@ fn infer_result_class(ty: &TyShape) -> char {
         t if option_inner(t).is_some_and(is_option_niche_payload) => 'r',
         t if option_inner(t).is_some_and(is_option_str_payload) => 'r',
         t if is_string_adt(t) || is_wtf8buf_adt(t) || is_str_ref(t) => 'r',
-        t if vec_elem(t).is_some_and(is_gc_tuple_elem) => 'r',
         TyShape::Tuple { elems } if !elems.is_empty() && elems.iter().all(is_gc_tuple_elem) => 'r',
         t if is_arc_adt(t) => 'i',
         _ => 'i',
@@ -1997,10 +2003,15 @@ fn classify_result(ty: &TyShape, class: char) -> Result<ResultConversion, &'stat
         return Ok(ResultConversion::StringToStr { wtf8, owned: false });
     }
     if let Some(elem) = vec_elem(ty) {
-        if is_gc_tuple_elem(elem) && is_word_result_class(class) {
-            return Ok(ResultConversion::VecToGcList {
-                elem: SliceElem::Object,
-            });
+        if is_gc_tuple_elem(elem) {
+            if class == 'i' {
+                return Ok(ResultConversion::VecHeader);
+            }
+            if is_word_result_class(class) {
+                return Ok(ResultConversion::VecToGcList {
+                    elem: SliceElem::Object,
+                });
+            }
         }
         return Err("ret-shape");
     }
@@ -5031,7 +5042,7 @@ mod tests {
     }
 
     #[test]
-    fn vec_of_objects_i_word_is_gc_list() {
+    fn vec_of_objects_i_word_is_a_raw_header() {
         let plan = plan_adapter(&target(
             "w>w",
             decl(vec![raw_ptr()], vec_of(raw_ptr()), false),
@@ -5043,17 +5054,12 @@ mod tests {
             },
             false,
         ))
-        .expect("native Vec word still boxes as a GC list");
-        assert_eq!(
-            plan.result,
-            ResultConversion::VecToGcList {
-                elem: SliceElem::Object,
-            }
-        );
+        .expect("Vec<PyObjectRef> moves into a raw header");
+        assert_eq!(plan.result, ResultConversion::VecHeader);
     }
 
     #[test]
-    fn result_vec_of_objects_i_word_is_gc_list_ref_exc() {
+    fn result_vec_of_objects_i_word_is_a_raw_header() {
         let plan = plan_adapter(&target(
             "w>w",
             decl(vec![raw_ptr()], result_of(vec_of(raw_ptr())), false),
@@ -5065,14 +5071,12 @@ mod tests {
             },
             true,
         ))
-        .expect("Result<Vec<PyObjectRef>, PyError> boxes as a GC list");
+        .expect("Result<Vec<PyObjectRef>, PyError> moves into a raw header");
         assert_eq!(
             plan.result,
             ResultConversion::ExceptionTransformed {
-                ok: Box::new(ResultConversion::VecToGcList {
-                    elem: SliceElem::Object,
-                }),
-                class: 'r',
+                ok: Box::new(ResultConversion::VecHeader),
+                class: 'i',
             }
         );
     }

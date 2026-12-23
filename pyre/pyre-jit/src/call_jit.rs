@@ -36,17 +36,6 @@ thread_local! {
     /// the guard-state resume over already-applied effects.
     static CA_WALK_ADOPTED_FRAME: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
-    /// Callee PyFrame address whose CALL_ASSEMBLER bridge walk terminated
-    /// with a kept finish-concrete stash (the walked callee ran to its
-    /// return/uncaught raise concretely).  The CA bridge hook returns a
-    /// bare bool and cannot carry the concrete result itself, so it sets
-    /// this handshake and the back-to-back blackhole hook consumes the
-    /// stash to complete the callee — the retrace-reaches-finishframe
-    /// `DoneWithThisFrame`/`ExitFrameWithExceptionRef` the assembler
-    /// caller catches (pyjitpl.py, jitexc.py) — instead of
-    /// re-running the resumed region over already-applied effects.
-    static CA_WALK_FINISHED_FRAME: std::cell::Cell<usize> =
-        const { std::cell::Cell::new(0) };
     static CA_WALK_RESUME_FRAME: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
     static SELF_RECURSIVE_DISPATCH_CACHE: UnsafeCell<Option<(u64, bool)>> =
@@ -60,7 +49,6 @@ thread_local! {
 /// next guard failure of the same frame as if its own walk had adopted state.
 fn reset_ca_walk_handshake() {
     CA_WALK_ADOPTED_FRAME.with(|c| c.set(0));
-    CA_WALK_FINISHED_FRAME.with(|c| c.set(0));
     CA_WALK_RESUME_FRAME.with(|c| c.set(0));
 }
 
@@ -2477,34 +2465,7 @@ fn ca_finish_raise_word(cv: pyre_jit_trace::state::ConcreteValue) -> i64 {
 /// blackhole hook below and the wasm in-guest deopt helper
 /// (`wasm_ca_resume_deopt`) — so the two cannot drift apart on which walk
 /// outcomes are replay-safe.
-fn ca_complete_after_bridge_walk(
-    ca_finished_frame: usize,
-    ca_adopted_frame: usize,
-    callee_frame: usize,
-) -> Option<i64> {
-    // The CA bridge walk ran the callee to its finishframe concretely and
-    // kept the finish-concrete stash (`CA_WALK_FINISHED_FRAME` handshake set
-    // by `trace_and_compile_from_bridge`); a guard-state resume would re-run
-    // the resumed region over the already-applied effects.  Complete the
-    // callee with the stashed concrete instead.
-    if ca_finished_frame != 0 && ca_finished_frame == callee_frame {
-        match pyre_jit_trace::jitcode_dispatch::fbw_finish_concrete_take() {
-            Some(pyre_jit_trace::jitcode_dispatch::FinishConcrete::Return(cv)) => {
-                return Some(ca_finish_return_word(cv));
-            }
-            Some(pyre_jit_trace::jitcode_dispatch::FinishConcrete::Raise(cv)) => {
-                return Some(ca_finish_raise_word(cv));
-            }
-            // The epilogue reset the stash between the hook calls; fall
-            // through to the guard-state resume.
-            None => {}
-        }
-    } else {
-        // A kept stash without a matching frame must not leak into a later
-        // top-level portal `fbw_finish_concrete_take`.
-        pyre_jit_trace::jitcode_dispatch::fbw_finish_concrete_reset();
-    }
-
+fn ca_complete_after_bridge_walk(ca_adopted_frame: usize, callee_frame: usize) -> Option<i64> {
     // raise_continue_running_normally parity (pyjitpl.py +
     // warmspot.py:970-983): the CA bridge walk committed its end-of-walk
     // state into the live callee frame and the frame adopted it. The walk
@@ -2550,7 +2511,6 @@ fn jit_blackhole_resume_from_guard(
     deadframe: *mut majit_backend::jitframe::JitFrame,
 ) -> Option<i64> {
     let ca_adopted_frame = CA_WALK_ADOPTED_FRAME.with(|c| c.replace(0));
-    let ca_finished_frame = CA_WALK_FINISHED_FRAME.with(|c| c.replace(0));
     let ca_resume_frame = CA_WALK_RESUME_FRAME.with(|c| c.replace(0));
 
     // Drain the exception `park_jit_pending_error` parked
@@ -2622,9 +2582,7 @@ fn jit_blackhole_resume_from_guard(
         }
     };
 
-    if let Some(result) =
-        ca_complete_after_bridge_walk(ca_finished_frame, ca_adopted_frame, fail0 as usize)
-    {
+    if let Some(result) = ca_complete_after_bridge_walk(ca_adopted_frame, fail0 as usize) {
         return Some(result);
     }
 
@@ -4252,14 +4210,12 @@ fn consume_bridge_attempt_state(
 /// or `Finished(cv)` when a single-frame walk ran forward to a `Finish`
 /// (`interpret()` raising `DoneWithThisFrame`).
 ///
-/// `allow_finish_direct_return` gates the walk's `Finished` shortcut:
-/// only the general guard path (`eval::handle_fail`) consumes a concrete
-/// walk result directly. The CALL_ASSEMBLER callback passes `false`, and
-/// a walk that reaches `Terminate` with a finish-concrete stash returns
-/// `ResumeBlackhole` after publishing `CA_WALK_FINISHED_FRAME`.
-/// `prepare_resume_from_failure`'s `ExitFrameWithExceptionRef` is not
-/// that shortcut: it returns `FinishedException` on every caller, before
-/// the walk, and the caller propagates `jitexc.ExitFrameWithExceptionRef`.
+/// `call_assembler` is set by the CALL_ASSEMBLER callback, whose blackhole hook
+/// runs next and reads the `CA_WALK_*` stamps. It does not change how a
+/// finished walk is reported: every caller gets `Finished` or
+/// `FinishedException` as the return value. The walk state that holds the
+/// concrete belongs to this attempt, and `BridgeNestedTraceGuard` puts the
+/// outer attempt's state back before the caller runs.
 /// The exception-table byte offset a `next_instr`-style resume coordinate
 /// maps to, mirroring the live-frame form `frame.last_instr * 2` (where
 /// `last_instr` is `next_instr - 1`).
@@ -4315,7 +4271,7 @@ pub fn trace_and_compile_from_bridge(
     frame: Option<&mut PyFrame>,
     raw_values: &[i64],
     guard_exc: i64,
-    allow_finish_direct_return: bool,
+    call_assembler: bool,
 ) -> BridgeResolution {
     // gct_direct_call: incoming GC refs are rooted before a collecting park.
     // The park is this outer `BridgeNestedTraceGuard` (`compile.py`
@@ -4323,13 +4279,8 @@ pub fn trace_and_compile_from_bridge(
     let mut incoming_frame_root = frame.map(FrameRoot::new);
     let _nested = BridgeNestedTraceGuard::enter();
     let frame = incoming_frame_root.as_mut().map(|r| r.frame());
-    let resolution = trace_and_compile_from_bridge_body(
-        descr_arc,
-        frame,
-        raw_values,
-        guard_exc,
-        allow_finish_direct_return,
-    );
+    let resolution =
+        trace_and_compile_from_bridge_body(descr_arc, frame, raw_values, guard_exc, call_assembler);
     consume_bridge_attempt_state(descr_arc, &resolution);
     resolution
 }
@@ -4361,12 +4312,8 @@ fn trace_and_compile_from_bridge_body(
     // tracer can decline a pending-exception resume at a non-exception
     // guard (the `pending_exc` decline below).
     guard_exc: i64,
-    // Whether the caller can consume a walk `Finished(cv)` directly (the
-    // general guard path can; the CALL_ASSEMBLER callback cannot, and
-    // leaves that stash for `ca_complete_after_bridge_walk`). Does not
-    // gate `prepare_resume_from_failure`'s `ExitFrameWithExceptionRef`,
-    // which returns `FinishedException` before the walk.
-    allow_finish_direct_return: bool,
+    // Stamp the `CA_WALK_*` cells for the blackhole hook of a CALL_ASSEMBLER.
+    call_assembler: bool,
 ) -> BridgeResolution {
     // `compile.py _trace_and_compile_from_bridge` traces each bridge on a
     // fresh `MetaInterp`, so a guard that fails inside a residual call while
@@ -4829,9 +4776,8 @@ fn trace_and_compile_from_bridge_body(
     // epilogue (`run_perfn_walk` in trace.rs) reads this flag: only when armed
     // does a bridge `Terminate` walk keep its finish-concrete stash + commit
     // the store journal, so the three decisions (epilogue predicate, journal
-    // commit, the `!allow_finish_direct_return` consume-vs-rewind branch
-    // below) stay in agreement and a committed journal never strands into a
-    // blackhole re-run.
+    // commit, the consume-vs-rewind branch below) stay in agreement and a
+    // committed journal never strands into a blackhole re-run.
     //
     // `pyjitpl.py` `interpret()` "should always raise": a resumed trace
     // that runs its frames forward to a return raises `DoneWithThisFrame`
@@ -4844,15 +4790,6 @@ fn trace_and_compile_from_bridge_body(
     // double-applies its callee-internal side effects (`Counter.bump()`'s
     // `self.pos += 1` counted twice in
     // `bench/synth/nested_callee_chain_mutation_abort.py`).
-    //
-    // The CALL_ASSEMBLER callback (`allow_finish_direct_return == false`)
-    // cannot carry the concrete itself, so it hands a kept stash to its
-    // back-to-back blackhole hook through `CA_WALK_FINISHED_FRAME`.  That hook
-    // does not rebuild a framestack — it returns the stashed value as the CA
-    // callee's result once `ca_finished_frame == fail_values[0]` proves the
-    // walk's live frame IS the frame whose guard failed — so it takes the same
-    // any-frame-count arming.  Only the guard-state blackhole fallback below it
-    // rebuilds frames, and a kept stash never reaches that path.
     pyre_jit_trace::jitcode_dispatch::fbw_bridge_noreplay_arm(true);
     // `pyjitpl.py handle_guard_failure` walks from the guard, so
     // `SwitchToBlackhole` converts the live framestack
@@ -4939,36 +4876,10 @@ fn trace_and_compile_from_bridge_body(
     // post-walk state.  Always take (not peek) so a kept stash cannot leak
     // into a later top-level portal `fbw_finish_concrete_take`.
     //
-    // CALL_ASSEMBLER callback: this caller returns a bare bool and cannot
-    // carry the concrete result itself.  Leave the stash in its GC-rooted
-    // cell, record the callee frame in `CA_WALK_FINISHED_FRAME`, and let the
-    // CA slow path's back-to-back blackhole hook
-    // (`jit_blackhole_resume_from_guard`) take the stash and complete the
-    // callee with it — the finishframe `DoneWithThisFrame` /
-    // `ExitFrameWithExceptionRef` the assembler caller catches
-    // (pyjitpl.py, jitexc.py).  `Terminate` is the LIVE frame's
-    // return at any resume frame count, and the live frame here IS the CA
-    // callee, so the hook's `ca_finished_frame == fail_values[0]` handshake
-    // matches for a multi-frame resume exactly as for a single-frame one.
-    if !allow_finish_direct_return {
-        if pyre_jit_trace::jitcode_dispatch::fbw_finish_concrete_peek().is_some() {
-            let finished_frame = bridge_frame_root.frame() as *mut PyFrame as usize;
-            CA_WALK_FINISHED_FRAME.with(|c| c.set(finished_frame));
-            // This return site predates the four below, so it needs the
-            // adopted stamp too: the finished cell only answers the hook's
-            // first question, and a walk that both committed its end state and
-            // kept a finish-concrete stash still has to answer the second one
-            // if the first handshake does not match.
-            stamp_ca_walk_frames(bridge_frame_root, false, adopted_walk_end_state);
-            if majit_metainterp::majit_log_enabled() {
-                eprintln!(
-                    "[jit][bridge-trace] ca-finish-noreplay at resume_pc={} key={}",
-                    resume_pc, green_key
-                );
-            }
-            return BridgeResolution::ResumeBlackhole;
-        }
-    }
+    // The CALL_ASSEMBLER callback takes the same return value. A stash left in
+    // the cell would not reach it: when this guard failed inside a residual
+    // call of another recording walk, `BridgeNestedTraceGuard` restores that
+    // walk's cell on the way out.
     match pyre_jit_trace::jitcode_dispatch::fbw_finish_concrete_peek() {
         Some(pyre_jit_trace::jitcode_dispatch::FinishConcrete::Return(cv)) => {
             // `Terminate` is the LIVE frame's function return, about to be
@@ -5063,8 +4974,8 @@ fn trace_and_compile_from_bridge_body(
         }
         stamp_ca_walk_frames(
             bridge_frame_root,
-            !allow_finish_direct_return && resume_via_blackhole,
-            !allow_finish_direct_return && adopted_walk_end_state,
+            call_assembler && resume_via_blackhole,
+            call_assembler && adopted_walk_end_state,
         );
         return bridge_resolution_from_bool(!resume_via_blackhole);
     }
@@ -5093,8 +5004,8 @@ fn trace_and_compile_from_bridge_body(
         }
         stamp_ca_walk_frames(
             bridge_frame_root,
-            !allow_finish_direct_return && resume_via_blackhole,
-            !allow_finish_direct_return && adopted_walk_end_state,
+            call_assembler && resume_via_blackhole,
+            call_assembler && adopted_walk_end_state,
         );
         return bridge_resolution_from_bool(!resume_via_blackhole);
     }
@@ -5126,8 +5037,8 @@ fn trace_and_compile_from_bridge_body(
         let continue_compiled = compiled || adopted_walk_end_state;
         stamp_ca_walk_frames(
             bridge_frame_root,
-            !allow_finish_direct_return && !continue_compiled,
-            !allow_finish_direct_return && adopted_walk_end_state,
+            call_assembler && !continue_compiled,
+            call_assembler && adopted_walk_end_state,
         );
         return bridge_resolution_from_bool(continue_compiled);
     }
@@ -5148,8 +5059,8 @@ fn trace_and_compile_from_bridge_body(
     // frame; the blackhole replay must not run even on this abort path.
     stamp_ca_walk_frames(
         bridge_frame_root,
-        !allow_finish_direct_return && !adopted_walk_end_state,
-        !allow_finish_direct_return && adopted_walk_end_state,
+        call_assembler && !adopted_walk_end_state,
+        call_assembler && adopted_walk_end_state,
     );
     bridge_resolution_from_bool(adopted_walk_end_state)
 }
@@ -7199,12 +7110,9 @@ fn jit_ca_handle_guard_failure(
     // with the matching `start_compiling` even on panic.
     let resolution = {
         let _guard = crate::eval::GuardCompilingScope::new(&descr_arc);
-        // `allow_finish_direct_return = false`: a Finish walk still
-        // hands its stash to the blackhole hook via `CA_WALK_FINISHED_FRAME`
-        // (`ResumeBlackhole`). A JUMP attach returns `CompiledContinue`
-        // and re-enters the portal. `ExitFrameWithExceptionRef` from
-        // `prepare_resume_from_failure` returns `FinishedException`
-        // before that stash exists.
+        // `call_assembler = true`: a committed walk stamps the callee frame for
+        // the blackhole hook. A JUMP attach returns `CompiledContinue` and
+        // re-enters the portal; a finished walk returns its concrete.
         reread_deadframe!();
         let mut raw_values: Vec<i64> = (0..n_fail_args)
             .map(|i| unsafe { majit_backend::get_int_value(deadframe, descr_fd, i) })
@@ -7231,7 +7139,7 @@ fn jit_ca_handle_guard_failure(
             frame_root.as_mut().map(|root| root.frame()),
             &raw_values,
             _guard_exc_root.get(),
-            false,
+            true,
         )
     };
     // The blackhole hook re-reads `jf_guard_exc` (`llmodel.py grab_exc_value`).
@@ -7255,8 +7163,10 @@ fn jit_ca_handle_guard_failure(
     }
 
     if !matches!(resolution, BridgeResolution::ResumeBlackhole) {
-        // The callee completes here; no blackhole hook reads the stamp.
+        // The callee completes here; no blackhole hook reads the stamp, and
+        // the raise a finished walk leaves in its cell is delivered below.
         reset_ca_walk_handshake();
+        pyre_jit_trace::jitcode_dispatch::fbw_finish_concrete_reset();
     }
     match resolution {
         BridgeResolution::CompiledContinue => {
@@ -7290,20 +7200,17 @@ fn jit_ca_handle_guard_failure(
         BridgeResolution::ResumeBlackhole => None,
         // `blackhole.py` `_exit_frame_with_exception` /
         // `jitexc.py` `ExitFrameWithExceptionRef`: the exception leaves
-        // the assembler-called frame. Same delivery as
-        // `ca_complete_after_bridge_walk`'s `FinishConcrete::Raise`.
+        // the assembler-called frame.
         BridgeResolution::FinishedException(cv) => Some(ca_finish_raise_word(cv)),
-        // `interpret()` raising `DoneWithThisFrame`. The walk's own
-        // finish still takes the `CA_WALK_FINISHED_FRAME` stash; this
-        // arm is the direct return when that handshake did not fire.
+        // `interpret()` raising `DoneWithThisFrame`.
         BridgeResolution::Finished(cv) => Some(ca_finish_return_word(cv)),
     }
 }
 
-/// Concrete completion of the assembler-called frame that did not go
-/// through the `CA_WALK_FINISHED_FRAME` stash: `prepare_resume_from_failure`
-/// returned `ExitFrameWithExceptionRef` before the walk, or the walk
-/// finished the frame (`interpret()` raising `DoneWithThisFrame`).
+/// Concrete completion of the assembler-called frame:
+/// `prepare_resume_from_failure` returned `ExitFrameWithExceptionRef` before
+/// the walk, or the walk finished the frame (`interpret()` raising
+/// `DoneWithThisFrame` or `ExitFrameWithExceptionRef`).
 #[cfg(target_arch = "wasm32")]
 enum CaFrameCompletion {
     Returned(pyre_jit_trace::state::ConcreteValue),
@@ -7357,7 +7264,7 @@ fn try_compile_ca_bridge(
     let resolution = {
         let _guard = crate::eval::GuardCompilingScope::new(descr_arc);
         if no_vinfo {
-            trace_and_compile_from_bridge(descr_arc, None, raw_values, guard_exc_root.get(), false)
+            trace_and_compile_from_bridge(descr_arc, None, raw_values, guard_exc_root.get(), true)
         } else {
             let frame_ptr = raw_values.first().copied().unwrap_or(0) as *mut PyFrame;
             if frame_ptr.is_null() {
@@ -7370,15 +7277,14 @@ fn try_compile_ca_bridge(
                 Some(frame),
                 raw_values,
                 guard_exc_root.get(),
-                false,
+                true,
             )
         }
     };
     *guard_exc = guard_exc_root.get();
     // `blackhole.py` `_exit_frame_with_exception` /
     // `jitexc.py` `ExitFrameWithExceptionRef` leaves the assembler-called
-    // frame. The walk's own `FinishConcrete::Raise` still stashes and
-    // returns `ResumeBlackhole`; this is the pre-walk escape.
+    // frame.
     match resolution {
         BridgeResolution::FinishedException(cv) => Some(CaFrameCompletion::Raised(cv)),
         BridgeResolution::Finished(cv) => Some(CaFrameCompletion::Returned(cv)),
@@ -7568,9 +7474,7 @@ pub extern "C" fn wasm_ca_resume_deopt(frame_ptr: i64, compiled_ptr: i64) -> i64
             if let Some(completion) =
                 try_compile_ca_bridge(&descr_arc, &raw_values, guard_value_operand, &mut guard_exc)
             {
-                // `prepare_resume_from_failure` returned
-                // `ExitFrameWithExceptionRef` before the walk.
-                // `blackhole.py` `_exit_frame_with_exception` /
+                // The callee is complete. `blackhole.py` `_exit_frame_with_exception` /
                 // `jitexc.py` `ExitFrameWithExceptionRef`: deliver it
                 // ahead of the guard-state blackhole, which would resume
                 // the frame the exception already left.
@@ -7590,16 +7494,13 @@ pub extern "C" fn wasm_ca_resume_deopt(frame_ptr: i64, compiled_ptr: i64) -> i64
             // the wasm side of the `CA_WALK_*` handshake: nothing else on this
             // target reads those cells, so an unconsumed completion is silently
             // dropped into a replay.
-            let ca_finished_frame = CA_WALK_FINISHED_FRAME.with(|c| c.replace(0));
             let ca_adopted_frame = CA_WALK_ADOPTED_FRAME.with(|c| c.replace(0));
             let callee_frame = if no_vinfo {
                 0
             } else {
                 raw_values.first().copied().unwrap_or(0) as usize
             };
-            if let Some(result) =
-                ca_complete_after_bridge_walk(ca_finished_frame, ca_adopted_frame, callee_frame)
-            {
+            if let Some(result) = ca_complete_after_bridge_walk(ca_adopted_frame, callee_frame) {
                 return result;
             }
             let savedata = savedata.map(|_| majit_ir::GcRef(savedata_slot[0] as usize));

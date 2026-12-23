@@ -1135,6 +1135,13 @@ pub(crate) fn frame_box_is_being_profiled(
 }
 
 impl WalkSession {
+    /// Whether a speculative dunder inline is descending, so that the walk
+    /// can only leave through the record-time cut
+    /// ([`WalkSession::binop_rewind_depth`]).
+    pub(crate) fn in_rewind_region(&self) -> bool {
+        self.binop_rewind_depth != 0
+    }
+
     /// Root brackets open at this point of the walk, for an abort image.
     pub(crate) fn open_root_brackets(&self) -> majit_metainterp::blackhole::OpenRootBrackets {
         copy_root_stack_from(self.root_stack_base)
@@ -2986,6 +2993,15 @@ fn try_surface_inline_subloop_for_pycode<Sym: WalkSym>(
 
 fn trace_too_long_blackhole_snapshot_safe(outcome: &DispatchOutcome) -> bool {
     matches!(outcome, DispatchOutcome::Continue)
+}
+
+/// Whether `blackhole_if_trace_too_long` cuts the walk at this step.
+///
+/// A rewind region has no image to resume from
+/// ([`residual_call::latch_abort_blackhole`]). The check waits for the
+/// operator to finish, and the step after it aborts.
+pub(crate) fn trace_too_long_to_continue<Sym: WalkSym>(ctx: &WalkContext<'_, '_, Sym>) -> bool {
+    ctx.trace_ctx.is_too_long() && !ctx.session.borrow().in_rewind_region()
 }
 
 fn trace_too_long_abort_safe(
@@ -5509,7 +5525,7 @@ pub(crate) fn helper_blackhole_after_run_one_step<Sym: WalkSym>(
     latch_pc: usize,
     error_pc: usize,
 ) -> Result<(), DispatchError> {
-    if !ctx.fbw_mode.transparent_helper_subwalk || !ctx.trace_ctx.is_too_long() {
+    if !ctx.fbw_mode.transparent_helper_subwalk || !trace_too_long_to_continue(ctx) {
         return Ok(());
     }
     let mut blackhole_latched = latch_abort_blackhole(ctx, latch_pc, "run_one_step");
@@ -5994,7 +6010,7 @@ pub fn walk<Sym: WalkSym>(
             if matches!(outcome, DispatchOutcome::Continue) && helper_child_returned {
                 helper_blackhole_after_run_one_step(ctx, pc, opcode_position)?;
             }
-        } else if ctx.trace_ctx.is_too_long() {
+        } else if trace_too_long_to_continue(ctx) {
             // `step` has advanced the register banks for `Continue`. The
             // other outcomes still need the match below to perform their
             // frame transition: in particular, `SubRaise` may enter this
@@ -14341,7 +14357,9 @@ fn emit_namespace_cell_fold<Sym: WalkSym>(
         return Ok(false);
     }
     let stored = ctx.trace_ctx.const_value(stored_box).unwrap() as pyre_object::PyObjectRef;
-    let Some((result_opref, _)) = emit_namespace_cell_value(ctx, op_pc, stored)? else {
+    let Some((result_opref, _)) =
+        emit_namespace_cell_value(ctx, op_pc, stored, HelperReturn::CallResult)?
+    else {
         return Ok(false);
     };
     write_residual_call_result_to_dst(ctx, op_pc, dst, dst_bank, result_opref)?;
@@ -14367,14 +14385,20 @@ fn emit_namespace_cell_fold<Sym: WalkSym>(
 /// namespace version — that marker is what revokes the constant this emits.
 /// Writing a destination is deliberately left out: the caller is not standing
 /// in for a residual and has no jitcode dest register.
+///
+/// A caller filling a parameter of the callee it is about to enter is still
+/// inside the CALL at `op_pc` and passes [`HelperReturn::Converted`]: the
+/// value is not that CALL's result, so an abort inside `unwrap_cell` resumes
+/// at the CALL entry.
 fn emit_namespace_cell_value<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     op_pc: usize,
     stored: pyre_object::PyObjectRef,
+    ret: HelperReturn,
 ) -> Result<Option<(OpRef, pyre_object::PyObjectRef)>, DispatchError> {
     // The value half is `typeobject.py unwrap_cell`, generated.  A
     // hand-written getfield/box here was the fold this descent replaces.
-    specialize::try_walker_orthodox_unwrap_cell(ctx, op_pc, stored)
+    specialize::try_walker_orthodox_unwrap_cell(ctx, op_pc, stored, ret)
 }
 
 /// pyjitpl.py `reached_loop_header`: `live_arg_boxes += virtualizable_boxes;

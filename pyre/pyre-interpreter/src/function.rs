@@ -775,19 +775,23 @@ pub fn function_new_with_closure(
     w_func_globals_obj: PyObjectRef,
     closure: PyObjectRef,
 ) -> PyObjectRef {
-    let closure_list = unsafe { function_closure_from_tuple(closure) };
+    // The closure list is a collecting allocation; the code object and the
+    // globals are read back from their roots after it.
+    let roots = pyre_object::gc_roots::push_roots();
+    let base = roots.pin_roots(&[code as PyObjectRef, w_func_globals_obj, closure]);
+    let closure_list = unsafe { function_closure_from_tuple(roots.get(base + 2)) };
     if closure_list.is_null()
-        && !closure.is_null()
-        && !unsafe { pyre_object::is_none(closure) }
+        && !roots.get(base + 2).is_null()
+        && !unsafe { pyre_object::is_none(roots.get(base + 2)) }
         && pyre_object::gc_hook::gc_alloc_failed_pending()
     {
         return PY_NULL;
     }
     function_new_impl_from_host_name(
         &FUNCTION_TYPE,
-        code,
+        roots.get(base) as *const (),
         &name,
-        w_func_globals_obj,
+        roots.get(base + 1),
         closure_list,
         true,
     )
@@ -2865,11 +2869,15 @@ pub unsafe fn fset_func_defaults(
                 "__defaults__ must be set to a tuple object or None",
             ));
         }
+        // The defaults list is a collecting allocation; the function is read
+        // back from its root before the store.
+        let roots = pyre_object::gc_roots::push_roots();
+        let obj_slot = roots.pin_roots(&[obj]);
         let defs_w = function_fixedview(value);
         if defs_w.is_null() && pyre_object::gc_hook::gc_alloc_failed_pending() {
             return Err(crate::runtime_ops::fetch_memory_error());
         }
-        function_set_defaults(obj, defs_w);
+        function_set_defaults(roots.get(obj_slot), defs_w);
         Ok(())
     }
 }

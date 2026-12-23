@@ -5735,7 +5735,8 @@ pub(crate) fn try_walker_call_assembler_self_recursive<Sym: WalkSym>(
                 {
                     return Err(DispatchError::KwonlyDefaultsMappingRacedRecord { pc: op.pc });
                 }
-                let Some((value_op, _)) = emit_namespace_cell_value(ctx, op.pc, kwonly.stored)?
+                let Some((value_op, _)) =
+                    emit_namespace_cell_value(ctx, op.pc, kwonly.stored, HelperReturn::Converted)?
                 else {
                     cut_declined_subwalk(ctx, pre_fold_pos);
                     return Ok(None);
@@ -9556,6 +9557,11 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
     // (`run_codewriter_helper_inline_call`) and keep the frameless refusal.
     let saved_allow_may_force = ctx.fbw_mode.allow_numbered_may_force;
     ctx.fbw_mode.allow_numbered_may_force = true;
+    // The binder returns to this walk, which then enters the callee: no
+    // `MIFrame` holds the code between the two, and its outcome word is not
+    // the CALL's result. An abort inside it resumes at the CALL entry.
+    let saved_call_entry_helper_chain = ctx.fbw_mode.call_entry_helper_chain;
+    ctx.fbw_mode.call_entry_helper_chain = true;
     let walk = super::specialize::run_orthodox_helper_subwalk(
         ctx,
         op.pc,
@@ -9569,6 +9575,7 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
         &float_args,
     );
     ctx.fbw_mode.allow_numbered_may_force = saved_allow_may_force;
+    ctx.fbw_mode.call_entry_helper_chain = saved_call_entry_helper_chain;
     match walk {
         Ok((DispatchOutcome::SubReturn { result, .. }, _)) => {
             if !match_signature_outcome_is_ok(ctx, result) {
@@ -10775,7 +10782,7 @@ pub(crate) fn walker_ec_leave(
 /// while leaving that copy behind.
 pub(crate) fn abandon_entered_frame(
     ctx: &mut TraceCtx,
-    concrete_frame: *mut pyre_interpreter::PyFrame,
+    mut concrete_frame: *mut pyre_interpreter::PyFrame,
     concrete_ec: *mut pyre_interpreter::PyExecutionContext,
 ) {
     if concrete_frame.is_null() || concrete_ec.is_null() {
@@ -10786,11 +10793,17 @@ pub(crate) fn abandon_entered_frame(
         let concrete_f_backref = (*concrete_frame).f_backref;
         (*concrete_ec).set_topframeref(concrete_f_backref);
         if (*concrete_frame).escaped() {
+            // Each force can materialize a frame, which allocates and can move
+            // the leaving frame and its vref.
+            let pinned_frame = pin_frame_chain_ptr(concrete_frame);
+            let pinned_frame_vref = pin_frame_chain_ptr(frame_vref);
             let f_back = (*concrete_frame).get_f_back();
             if !f_back.is_null() {
                 (*f_back).mark_as_escaped();
             }
+            let frame_vref = live_frame_chain_ptr(pinned_frame_vref.as_ref(), frame_vref);
             let _ = pyre_interpreter::executioncontext::force_vref(frame_vref);
+            concrete_frame = live_frame_chain_ptr(pinned_frame.as_ref(), concrete_frame);
         }
     }
     ctx.discard_innermost_virtualref_if_frame(concrete_frame as usize);
@@ -14421,7 +14434,14 @@ fn finish_resolved_user_call_after_walk<'sess, Sym: WalkSym>(
                         }
                         return Err(DispatchError::callee_inline_unsupported(op.pc));
                     };
-                    match truth_bool_result_int(ctx, op.pc, value, concrete_for_shadow, caller)? {
+                    match bool_result_int(
+                        ctx,
+                        op.pc,
+                        crate::operator_continuation::OperatorTail::Truth,
+                        value,
+                        concrete_for_shadow,
+                        caller,
+                    )? {
                         Some(pair) => pair,
                         None => {
                             if fbw_executed_effect_count() != state.executed_effects_before {
@@ -14430,6 +14450,66 @@ fn finish_resolved_user_call_after_walk<'sess, Sym: WalkSym>(
                                     op.pc,
                                     Some(caller),
                                     crate::operator_continuation::OperatorTail::Truth,
+                                    value,
+                                    state.format_receiver,
+                                );
+                            }
+                            return resolved_inline_decline(op.pc, line!());
+                        }
+                    }
+                } else {
+                    (value, concrete_for_shadow)
+                };
+                // `contains` / `isinstance` answer `space.is_true` of the
+                // dunder's result. A bool is its own answer under the class
+                // guard; anything else records `bh_bool_tail` on it.
+                let (value, concrete_for_shadow) = if state.operator_tail
+                    == Some(crate::operator_continuation::OperatorTail::Bool)
+                {
+                    let is_bool = match operator_tail_caller.as_ref() {
+                        Some(caller) => bool_result_int(
+                            ctx,
+                            op.pc,
+                            crate::operator_continuation::OperatorTail::Bool,
+                            value,
+                            concrete_for_shadow,
+                            caller,
+                        )?
+                        .is_some(),
+                        None => false,
+                    };
+                    let residual = match operator_tail_caller.as_ref() {
+                        Some(caller) if !is_bool => {
+                            super::residual_call::record_operator_tail_residual_r(
+                                ctx,
+                                op,
+                                state.dst,
+                                state.dst_bank,
+                                crate::operator_continuation::OperatorTail::Bool,
+                                value,
+                                caller,
+                            )?
+                        }
+                        Some(_) => super::residual_call::OperatorTailResidual::Returned(value),
+                        None => super::residual_call::OperatorTailResidual::NotRun,
+                    };
+                    match residual {
+                        super::residual_call::OperatorTailResidual::Raised(raised) => {
+                            return Ok(Some(raised));
+                        }
+                        super::residual_call::OperatorTailResidual::Returned(_) if is_bool => {
+                            (value, concrete_for_shadow)
+                        }
+                        super::residual_call::OperatorTailResidual::Returned(result) => {
+                            (result, concrete_from_recorded_opref(ctx, result))
+                        }
+                        super::residual_call::OperatorTailResidual::NotRun => {
+                            if fbw_executed_effect_count() != state.executed_effects_before {
+                                return abort_operator_tail_after_return(
+                                    ctx,
+                                    op.pc,
+                                    operator_tail_caller.as_ref(),
+                                    crate::operator_continuation::OperatorTail::Bool,
                                     value,
                                     state.format_receiver,
                                 );
@@ -15939,6 +16019,9 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
             star.starargs_op,
             defaults_repr_class_addr(star.repr),
         )?;
+        // The guard's snapshot can minor-collect; the element reads below
+        // take their concretes from this copy.
+        refresh_rooted_refs(&mut callee_arg_concretes, &arg_root_slots);
         if star.repr == DefaultsRepr::ItemsBlock {
             let items = crate::state::opimpl_getfield_gc_r(
                 ctx.trace_ctx,
@@ -16573,8 +16656,24 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
                 cut_declined_subwalk(ctx, kwonly_emit_pos);
                 return resolved_inline_decline(op.pc, line!());
             };
+            // The placeholders were pushed without a value. The callee's
+            // concrete frame is built from `callee_arg_concretes`, so it has
+            // to hold what the lookup found.
             for (offset, hit) in hits.into_iter().enumerate() {
+                let Some(found) = walker_concrete_ref_object(ctx, hit) else {
+                    cut_declined_subwalk(ctx, kwonly_emit_pos);
+                    return resolved_inline_decline(op.pc, line!());
+                };
                 callee_args.set(nparams + offset, hit);
+                adopt_rooted_ref(
+                    &_arg_roots,
+                    &mut callee_arg_concretes,
+                    &mut arg_root_slots,
+                    &mut varkw_extra,
+                    &varkw_root_slots,
+                    nparams + offset,
+                    found,
+                );
             }
         } else {
             // `walker_pin_namespace_version`'s body, opened up: the resolve already
@@ -16604,7 +16703,9 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
                 {
                     return Err(DispatchError::KwonlyDefaultsMappingRacedRecord { pc: op.pc });
                 }
-                let Some((value_op, _)) = emit_namespace_cell_value(ctx, op.pc, stored)? else {
+                let Some((value_op, _)) =
+                    emit_namespace_cell_value(ctx, op.pc, stored, HelperReturn::Converted)?
+                else {
                     cut_declined_subwalk(ctx, kwonly_emit_pos);
                     return resolved_inline_decline(op.pc, line!());
                 };
@@ -17886,7 +17987,7 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
         // `run_one_step` that `newframe`s, before the callee's first
         // instruction. A zero-size just-opened frame does not win
         // `find_biggest_function` (`size > max_size`).
-        if sub_wc.trace_ctx.is_too_long() {
+        if trace_too_long_to_continue(&sub_wc) {
             // `blackhole_if_trace_too_long` after the `newframe` step.
             // `trace_too_long_abort_safe`: latch the live framestack, and
             // keep recording when that image cannot be built once effects
@@ -21628,13 +21729,15 @@ fn apply_binop_last_arm_after_return<Sym: WalkSym>(
 ///
 /// `descroperation.py is_true` accepts only `w_False` and `w_True`. The
 /// unbox guards that class and reads `intval`, so a later iteration that
-/// returns the other singleton or a non-bool resumes the Truth residual
-/// with its result slot still pending. `None` is a decline: the caller cuts
-/// the emission and the residual runs `is_true_lookup`, or latches the
-/// Truth tail when an effect has already run.
-fn truth_bool_result_int<Sym: WalkSym>(
+/// returns the other singleton or a non-bool resumes in `tail` with its
+/// result slot still pending. `None` means the result is not a bool:
+/// `Truth` cuts the emission and the residual runs `is_true_lookup`, or
+/// latches its tail when an effect has already run; `Bool` records its
+/// tail's residual.
+fn bool_result_int<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     op_pc: usize,
+    tail: crate::operator_continuation::OperatorTail,
     value: OpRef,
     concrete_for_shadow: ConcreteValue,
     caller: &InlineParentFrame,
@@ -21647,7 +21750,7 @@ fn truth_bool_result_int<Sym: WalkSym>(
     let (int_type, intval_descr) = crate::state::int_or_bool_unbox_type_descr(obj);
     // Same decision as the typed-unbox path: no `GuardClass` when the
     // class is already known, and the tag test (when `CAN_BE_TAGGED`)
-    // before that class guard, both carrying the Truth tail snapshot.
+    // before that class guard, both carrying the tail's snapshot.
     let raw = walker_unbox_int_typed_with_guard(
         ctx,
         op_pc,
@@ -21656,14 +21759,7 @@ fn truth_bool_result_int<Sym: WalkSym>(
         intval_descr,
         |ctx, op_pc, opcode, args| {
             walker_emit_operator_tail_result_guard(
-                ctx,
-                op_pc,
-                crate::operator_continuation::OperatorTail::Truth,
-                caller,
-                value,
-                opcode,
-                args,
-                None,
+                ctx, op_pc, tail, caller, value, opcode, args, None,
             )
         },
     )?;
@@ -23882,12 +23978,6 @@ enum ParkedProtocolCont<'a> {
         park_pc: usize,
         dst: usize,
     },
-    ContainsBool {
-        park_pc: usize,
-        dst: usize,
-        rewind: ProtocolBoolRewind,
-        label: &'static str,
-    },
     CompareopNi {
         park_pc: usize,
         dst: usize,
@@ -23909,7 +23999,6 @@ impl ParkedProtocolCont<'_> {
             | Self::ThroughGet { park_pc, .. }
             | Self::HashNormalize { park_pc, .. }
             | Self::ExceptionStrGuard { park_pc, .. }
-            | Self::ContainsBool { park_pc, .. }
             | Self::CompareopNi { park_pc, .. } => *park_pc,
         }
     }
@@ -24806,7 +24895,7 @@ fn walk_generator_resume<Sym: WalkSym>(
             ctx.walk_jitcode_index(),
             op.next_pc,
         );
-        if ctx.trace_ctx.is_too_long() {
+        if trace_too_long_to_continue(ctx) {
             let ops = ctx.trace_ctx.num_recorded_ops();
             (Err(DispatchError::TraceTooLong { pc: op.pc, ops }), None)
         } else {
@@ -26330,12 +26419,8 @@ pub(crate) fn try_walker_inline_format<Sym: WalkSym>(
     Ok(inlined)
 }
 
-/// State taken before a protocol-dunder inline so a non-bool result can be
-/// cut back to the residual.  [`try_walker_inline_format`] declines a bad
-/// result from inside the walk (`require_str_result`); `__contains__` and
-/// `__instancecheck__` have no such flag, and `contains()` / `isinstance()`
-/// bool-check the method's return after the call.
-#[derive(Clone)]
+/// State taken before the `type.__instancecheck__` wrapper descent so a
+/// result that is not a bool can be cut back to the residual.
 struct ProtocolBoolRewind {
     pre_fold_pos: majit_metainterp::recorder::TracePosition,
     virtualrefs: Vec<(OpRef, usize)>,
@@ -26416,8 +26501,9 @@ fn finish_inlined_bool<Sym: WalkSym>(
 /// `COMPARE_OP_NOT_CONTAINS` stays residual: the helper inverts the
 /// method's answer, and publishing that answer raw would flip `not in`.
 ///
-/// No `NotImplemented` arm and no [`BinopRewindInlineGuard`].  The method
-/// returns a bool or raises, the same shape as [`try_walker_inline_format`].
+/// No `NotImplemented` arm and no [`BinopRewindInlineGuard`].  The operator
+/// answers `space.is_true` of the method's return, which `OperatorTail::Bool`
+/// runs when the method leaves through the blackhole or returns a non-bool.
 /// `entry_is_call_boundary` is [`binop_rewind_enabled`]: that flag names this
 /// opcode as a resume coordinate a seeded callee can convert at.
 #[allow(clippy::too_many_arguments)]
@@ -26483,6 +26569,13 @@ pub(crate) fn try_walker_inline_contains_dunder<Sym: WalkSym>(
     if nparams != 2 {
         decline!("__contains__ arity is not 2");
     }
+    if !super::residual_call::operator_tail_resume_image_capturable(
+        ctx,
+        crate::operator_continuation::OperatorTail::Bool,
+        None,
+    ) {
+        decline!("operator-tail resume image not capturable");
+    }
     if take_operator_residual_decline::<Sym>(op.pc) {
         return Ok(None);
     }
@@ -26494,16 +26587,8 @@ pub(crate) fn try_walker_inline_contains_dunder<Sym: WalkSym>(
         ConcreteValue::Ref(concrete_haystack),
         ConcreteValue::Ref(concrete_needle),
     ];
-    let rewind = protocol_bool_rewind(ctx, dst);
-    if subwalk_driver_is_active() {
-        park_protocol_cont::<Sym>(ParkedProtocolCont::ContainsBool {
-            park_pc: op.pc,
-            dst,
-            rewind: rewind.clone(),
-            label: "contains",
-        });
-    }
-    let inlined = match try_walker_inline_resolved_user_call(
+    let pre_fold_pos = ctx.trace_ctx.get_trace_position();
+    let inlined = try_walker_inline_resolved_user_call_inner(
         ctx,
         op,
         code,
@@ -26529,17 +26614,21 @@ pub(crate) fn try_walker_inline_contains_dunder<Sym: WalkSym>(
         binop_rewind_enabled(),
         false,
         None,
-    ) {
-        Err(error @ DispatchError::SubWalkSuspended { .. }) => return Err(error),
-        other => {
-            let _ = take_protocol_cont::<Sym>();
-            other
-        }
-    };
-    let Some(inlined) = inlined? else {
-        return Ok(None);
-    };
-    finish_inlined_bool(ctx, op, dst, "contains", inlined, rewind)
+        None,
+        false,
+        false,
+        None,
+        Some(crate::operator_continuation::OperatorTail::Bool),
+        None,
+        Vec::new(),
+        None,
+        None,
+        false,
+    )?;
+    if inlined.is_none() {
+        cut_declined_subwalk(ctx, pre_fold_pos);
+    }
+    Ok(inlined)
 }
 
 /// Walk `type.__instancecheck__`'s generated wrapper.
@@ -26859,6 +26948,13 @@ pub(crate) fn try_walker_inline_isinstance_dunder<Sym: WalkSym>(
     if nparams != 2 {
         decline!("__instancecheck__ arity is not 2");
     }
+    if !super::residual_call::operator_tail_resume_image_capturable(
+        ctx,
+        crate::operator_continuation::OperatorTail::Bool,
+        None,
+    ) {
+        decline!("operator-tail resume image not capturable");
+    }
     if take_operator_residual_decline::<Sym>(op.pc) {
         return Ok(None);
     }
@@ -26870,16 +26966,8 @@ pub(crate) fn try_walker_inline_isinstance_dunder<Sym: WalkSym>(
         ConcreteValue::Ref(concrete_classinfo),
         ConcreteValue::Ref(concrete_obj),
     ];
-    let rewind = protocol_bool_rewind(ctx, dst);
-    if subwalk_driver_is_active() {
-        park_protocol_cont::<Sym>(ParkedProtocolCont::ContainsBool {
-            park_pc: op.pc,
-            dst,
-            rewind: rewind.clone(),
-            label: "isinstance",
-        });
-    }
-    let inlined = match try_walker_inline_resolved_user_call(
+    let pre_fold_pos = ctx.trace_ctx.get_trace_position();
+    let inlined = try_walker_inline_resolved_user_call_inner(
         ctx,
         op,
         code,
@@ -26909,17 +26997,21 @@ pub(crate) fn try_walker_inline_isinstance_dunder<Sym: WalkSym>(
         true,
         false,
         None,
-    ) {
-        Err(error @ DispatchError::SubWalkSuspended { .. }) => return Err(error),
-        other => {
-            let _ = take_protocol_cont::<Sym>();
-            other
-        }
-    };
-    let Some(inlined) = inlined? else {
-        return Ok(None);
-    };
-    finish_inlined_bool(ctx, op, dst, "isinstance", inlined, rewind)
+        None,
+        false,
+        false,
+        None,
+        Some(crate::operator_continuation::OperatorTail::Bool),
+        None,
+        Vec::new(),
+        None,
+        None,
+        false,
+    )?;
+    if inlined.is_none() {
+        cut_declined_subwalk(ctx, pre_fold_pos);
+    }
+    Ok(inlined)
 }
 
 /// Allocate the callee's three symbolic register banks for a sub-walk
@@ -31758,14 +31850,6 @@ fn finish_resolved_call_route_cont<Sym: WalkSym>(
             };
             finish_exception_str_guard_after_inline(ctx, op, dst, inlined)
         }
-        ParkedProtocolCont::ContainsBool {
-            dst, rewind, label, ..
-        } => {
-            let Some(inlined) = after? else {
-                return Ok(None);
-            };
-            finish_inlined_bool(ctx, op, dst, label, inlined, rewind)
-        }
         ParkedProtocolCont::CompareopNi {
             dst,
             rewind,
@@ -34417,7 +34501,9 @@ pub(crate) fn dispatch_inline_call_dir_kind<Sym: WalkSym>(
                     super::residual_call::clear_residual_pc_advanced(ctx);
                     return Ok((outcome, op.next_pc));
                 }
-                Ok(None) => super::residual_call::clear_residual_pc_advanced(ctx),
+                // Nothing ran. The descent below writes the result of this op
+                // itself, so no call is left for a later abort to run again.
+                Ok(None) => super::residual_call::withdraw_residual_pc_advanced(ctx),
                 Err(error) => return Err(error),
             }
         }

@@ -336,9 +336,7 @@ pub(crate) fn fbw_finish_raise_set(value: ConcreteValue) {
 
 /// Peek at the stashed terminal disposition without consuming it (the
 /// `run_perfn_walk` epilogue uses this to decide whether to commit the
-/// store journal and keep the no-replay shortcut; the CALL_ASSEMBLER
-/// bridge callback uses it to leave a kept stash in its rooted cell for
-/// the back-to-back blackhole hook).
+/// store journal and keep the no-replay shortcut).
 pub fn fbw_finish_concrete_peek() -> Option<FinishConcrete> {
     FBW_FINISH_CONCRETE.with(|c| c.get())
 }
@@ -347,8 +345,8 @@ pub fn fbw_finish_concrete_peek() -> Option<FinishConcrete> {
 /// epilogue calls this when the no-replay shortcut is declined (not a
 /// `Terminate` walk, or an unjournaled effect only the replay applies) so
 /// the portal degrades to `ContinueRunningNormally`; the CALL_ASSEMBLER
-/// blackhole hook calls it so a kept stash that cannot be consumed does
-/// not leak into a later portal take.
+/// callback calls it so a raise it delivers itself does not leak into a
+/// later portal take.
 pub fn fbw_finish_concrete_reset() {
     FBW_FINISH_CONCRETE.with(|c| c.set(None));
 }

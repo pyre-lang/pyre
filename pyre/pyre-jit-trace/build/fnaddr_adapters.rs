@@ -26,7 +26,7 @@ use serde::Serialize;
 
 /// Generator schema hashed into the extraction-owned publication key.
 /// Bump when `manifest.json` / `targets.json` fields change meaning.
-pub const FNADDR_PUBLICATION_SCHEMA: &str = "13";
+pub const FNADDR_PUBLICATION_SCHEMA: &str = "14";
 
 /// Crate stamps whose `source=`/config identity lines join the combined key.
 /// Order matches `scripts/llbc_extract.py` `FNADDR_PUBLICATION_CRATES`.
@@ -1899,6 +1899,7 @@ fn shell_field_width(type_str: &str, conv: &ResultConversion) -> Option<ShellFie
             RtypedShape::Record => None,
         },
         ResultConversion::VecToGcList { .. }
+        | ResultConversion::VecHeader
         | ResultConversion::ArcHandle
         | ResultConversion::SliceOut { .. }
         | ResultConversion::FatDynOut
@@ -3277,6 +3278,9 @@ fn emit_result_reg(
         }
         ResultConversion::VecToGcList { .. } => {
             emit_vec_box(out, crate_head);
+        }
+        ResultConversion::VecHeader => {
+            out.push_str("::majit_rlib::lltypesystem::rffi::write_raw_owned_header(value) as i64");
         }
         ResultConversion::RtypedInstance {
             intern_owner,

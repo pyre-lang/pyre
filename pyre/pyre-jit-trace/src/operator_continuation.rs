@@ -105,15 +105,20 @@ pub(crate) enum OperatorTail {
     /// `descroperation.py binop_impl` after the last-arm `_invoke_binop`:
     /// NotImplemented becomes the unsupported-operand TypeError.
     BinopLast,
+    /// `descroperation.py contains` after `__contains__` and `abstractinst.py
+    /// object_isinstance_allow_override` after `__instancecheck__`:
+    /// `space.is_true` of what the dunder returned, answered as a bool object.
+    Bool,
 }
 
 impl OperatorTail {
-    const ALL: [OperatorTail; 5] = [
+    const ALL: [OperatorTail; 6] = [
         OperatorTail::Len,
         OperatorTail::Truth,
         OperatorTail::Format,
         OperatorTail::TypeCallNew,
         OperatorTail::BinopLast,
+        OperatorTail::Bool,
     ];
 
     fn slot(self) -> usize {
@@ -123,6 +128,7 @@ impl OperatorTail {
             OperatorTail::Format => 2,
             OperatorTail::TypeCallNew => 3,
             OperatorTail::BinopLast => 4,
+            OperatorTail::Bool => 5,
         }
     }
 
@@ -133,6 +139,7 @@ impl OperatorTail {
             OperatorTail::Format => "format_tail",
             OperatorTail::TypeCallNew => "type_call_new_tail",
             OperatorTail::BinopLast => "binop_last_tail",
+            OperatorTail::Bool => "bool_tail",
         }
     }
 
@@ -170,17 +177,23 @@ impl OperatorTail {
                 pyre_interpreter::residual_word_addr!(2, bh_binop_last_tail) as i64,
                 'r',
             ),
+            OperatorTail::Bool => (
+                pyre_interpreter::residual_word_addr!(1, bh_bool_tail) as i64,
+                'r',
+            ),
         }
     }
 
     /// `call.py getcalldescr`: the effects of the tail's helper call. An
-    /// initializer and `DescrOperation.len`'s `index` can call arbitrary Python
-    /// (`descroperation.py`). Both tails can force frames and read or write any
-    /// field, as `CallControl.getcalldescr`'s random-effects analysis records.
+    /// initializer, `DescrOperation.len`'s `index` and `Bool`'s `is_true` can
+    /// call arbitrary Python (`descroperation.py`). These tails can force frames
+    /// and read or write any field, as `CallControl.getcalldescr`'s random-effects analysis records.
     /// The other tails only validate their result or raise an error.
     pub(crate) fn effect_info(self) -> majit_ir::EffectInfo {
         match self {
-            OperatorTail::Len | OperatorTail::TypeCallNew => majit_ir::EffectInfo::MOST_GENERAL,
+            OperatorTail::Len | OperatorTail::TypeCallNew | OperatorTail::Bool => {
+                majit_ir::EffectInfo::MOST_GENERAL
+            }
             _ => majit_ir::EffectInfo::new(
                 majit_ir::ExtraEffect::CanRaise,
                 majit_ir::OopSpecIndex::None,
@@ -252,6 +265,22 @@ pub extern "C" fn bh_truth_bool_tail(w_res: pyre_object::PyObjectRef) -> i64 {
         return unsafe { pyre_object::w_bool_get_value(w_res) } as i64;
     }
     pyre_interpreter::bool_must_return_bool_jit_abi(w_res)
+}
+
+/// `space.is_true` on what `__contains__` or `__instancecheck__` returned,
+/// answered as `w_True` / `w_False`.
+///
+/// The dunder may return any object, so the truth value can run its
+/// `__bool__` / `__len__` and raise.
+pub extern "C" fn bh_bool_tail(w_res: pyre_object::PyObjectRef) -> i64 {
+    match pyre_interpreter::baseobjspace::is_true(w_res) {
+        Ok(value) => pyre_object::w_bool_from(value) as i64,
+        Err(err) => {
+            use majit_ir::helper_fnaddr::ResidualError;
+            err.publish_residual();
+            0
+        }
+    }
 }
 
 /// `descroperation.py format` after `get_and_call_function` of `__format__`.
@@ -458,7 +487,7 @@ fn build(tail: OperatorTail) -> Option<(i32, usize, usize)> {
         )
     };
     let calldescr = majit_jitcode::codewriter::jitcode::BhCallDescr {
-        // Len / Truth: one `Ref` argument, the box the dunder returned.
+        // Len / Truth / Bool: one `Ref` argument, the box the dunder returned.
         // Format: that box and the formatted receiver (`descroperation.py
         // format`). TypeCallNew: that box and the `(w_type, *args)` tuple
         // (`typeobject.py descr_call`). BinopLast: that box and the
@@ -692,6 +721,27 @@ mod tests {
              `handler_residual_call_r_r` reads it",
         );
         cell.with(|c| c.set(0));
+    }
+
+    /// `__contains__` / `__instancecheck__` may return any object; the answer
+    /// is its truth value as a bool object.
+    #[test]
+    fn the_bool_tail_answers_a_bool_object() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        let cell = &majit_metainterp::blackhole::BH_LAST_EXC_VALUE;
+        cell.with(|c| c.set(0));
+        for (value, expected) in [
+            (pyre_object::w_int_new(2), true),
+            (pyre_object::w_int_new(0), false),
+            (pyre_object::w_none(), false),
+            (pyre_object::w_bool_from(true), true),
+        ] {
+            assert_eq!(
+                bh_bool_tail(value) as pyre_object::PyObjectRef,
+                pyre_object::w_bool_from(expected),
+            );
+        }
+        assert_eq!(cell.with(|c| c.get()), 0);
     }
 
     /// `__bool__` answering `True` / `False` is 1 / 0. Anything else publishes

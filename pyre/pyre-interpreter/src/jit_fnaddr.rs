@@ -14096,19 +14096,20 @@ mod tests {
         {
             let f: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(addr as usize) };
             majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|cell| cell.set(0));
-            let list = f(tup as i64) as usize as pyre_object::PyObjectRef;
-            assert!(!list.is_null());
+            // The calldescr result is an Int: the address of the raw `Vec`
+            // header, which `ll_vec_free_r` releases.
+            let header = f(tup as i64) as usize as *mut Vec<majit_gc::GCREF>;
+            assert!(!header.is_null());
             assert_eq!(
                 majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|cell| cell.get()),
                 0
             );
-            let n = unsafe { pyre_object::w_list_len(list) };
-            assert_eq!(n, direct_items.len());
-            for i in 0..n {
-                let item =
-                    unsafe { pyre_object::w_list_getitem(list, i as i64) }.expect("list item");
-                assert_eq!(item, direct_items[i]);
+            let items = unsafe { &mut *header };
+            assert_eq!(items.len(), direct_items.len());
+            for (item, direct) in items.iter().zip(&direct_items) {
+                assert_eq!(*item as usize, *direct as usize);
             }
+            majit_rlib::lltypesystem::rvec::ll_vec_free_r(items);
         }
 
         let dict = pyre_object::w_dict_new();

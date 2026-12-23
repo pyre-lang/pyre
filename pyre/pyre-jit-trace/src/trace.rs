@@ -7067,10 +7067,9 @@ fn run_perfn_walk<Sym: WalkSym>(
     // single- or multi-frame — `Terminate` is always the LIVE frame's return
     // (an inlined callee's return is a `SubReturn` inside the walk), so its
     // concrete result is what that frame hands its caller either way.  The
-    // general guard path consumes the kept stash as a terminal
-    // `BridgeResolution`; the CALL_ASSEMBLER callback routes it through a
-    // back-to-back blackhole hook that returns it as the CA callee's result
-    // under a live-frame identity check, without rebuilding a framestack.
+    // bridge launcher returns the kept stash as a terminal
+    // `BridgeResolution` to the general guard path and to the CALL_ASSEMBLER
+    // callback alike.
     // A committed journal therefore never strands into a guard-state re-run:
     // the three decisions (this predicate, the journal commit below, and the
     // caller's consume-vs-rewind) stay in agreement.
