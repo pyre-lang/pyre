@@ -48,14 +48,14 @@ while i < N:
 # guest has Signed = 8 bytes and isize/usize = 4, so `_int_to_int_cast`
 # records `int_signext`/`int_and` that are the identity on 64-bit native;
 # traces are a few ops longer on wasm and a tiny `trace_limit` cuts one frame
-# earlier or later. 77..82 take the same snapshot on dynasm, cranelift and
-# wasm; use 80 within that shared interval.
+# earlier or later. 83..86 take the same snapshot on dynasm, cranelift and
+# wasm; use 84 within that shared interval.
 # Phase B — the same shape with the limit raised past the body's own length,
 # so the check lands mid-body, and with one effect per rollback class: a list
 # slot store is journaled, a dict store and a list append historically were
 # not. Each counter must read exactly N; a replayed iteration shows up as
 # N + 1.
-set_trace_limit(80)
+set_trace_limit(84)
 
 box = [0]
 d = {"k": 0}

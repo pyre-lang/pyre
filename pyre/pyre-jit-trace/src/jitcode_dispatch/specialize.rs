@@ -6530,6 +6530,14 @@ fn try_walker_orthodox_attribute_read<Sym: WalkSym>(
     orthodox_descent_unit(ctx, op_pc, walked, Some(pre_guard_pos))
 }
 
+/// `dictmultiobject.py W_DictMultiObject.descr_setitem` — the builtin
+/// `__setitem__` slot body. `AbstractTypedStrategy.setitem` records
+/// `ll_dict_setitem`.
+const SETITEM_SLOT_DESCENT: HelperDescent = HelperDescent {
+    path: "pyre_interpreter::baseobjspace::setitem_slot",
+    decline_tag: "SETITEM-SLOT-SUBWALK",
+};
+
 /// `argument.py` `_match_signature` `space.newdict(kwargs=True)` —
 /// `dictmultiobject.py allocate_and_init_instance` kwargs branch.
 const W_DICT_NEW_KWARGS_DESCENT: HelperDescent = HelperDescent {
@@ -9011,6 +9019,143 @@ fn decline_frame_locals_setitem<Sym: WalkSym>(
     ctx.restore_last_exc_value(exc_before.0, exc_before.1);
     let _ = pyre_interpreter::call::take_call_error();
     Ok(None)
+}
+
+/// Admission for [`try_walker_orthodox_dict_setitem`]: exact builtin dict
+/// whose strategy and key class match `AbstractTypedStrategy.setitem`'s
+/// `is_correct_type` arm (`IntDictStrategy` + plain int, or
+/// `UnicodeDictStrategy` + exact str). Returns `(strategy_ref, key type
+/// addr, key w_class)` for the pins the walk records first.
+fn exact_typed_dict_setitem_pins(
+    dict: pyre_object::PyObjectRef,
+    key: pyre_object::PyObjectRef,
+) -> Option<(i64, i64, pyre_object::PyObjectRef)> {
+    unsafe {
+        if !std::ptr::eq((*dict).ob_type, &pyre_object::pyobject::DICT_TYPE) {
+            return None;
+        }
+        if walker_exact_builtin_class(dict).is_none() {
+            return None;
+        }
+        let kind = pyre_object::dictmultiobject::w_dict_get_strategy(dict).strategy_kind();
+        match kind {
+            pyre_object::dictmultiobject::StrategyKind::Int
+                if pyre_object::listobject::is_plain_int1(key) && pyre_object::is_int(key) =>
+            {
+                Some((
+                    pyre_object::dictmultiobject::int_dict_strategy_ref() as *const _ as i64,
+                    &pyre_object::pyobject::INT_TYPE as *const _ as i64,
+                    pyre_object::get_instantiate(&pyre_object::pyobject::INT_TYPE),
+                ))
+            }
+            pyre_object::dictmultiobject::StrategyKind::Unicode
+                if pyre_object::is_exact_type(key, &pyre_object::pyobject::STR_TYPE) =>
+            {
+                Some((
+                    pyre_object::dictmultiobject::unicode_dict_strategy_ref() as *const _ as i64,
+                    &pyre_object::pyobject::STR_TYPE as *const _ as i64,
+                    pyre_object::get_instantiate(&pyre_object::pyobject::STR_TYPE),
+                ))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Walk `setitem_slot` for an exact typed-strategy dict (`descr_setitem`).
+/// `strategy_ref` / `key_type_addr` / `key_w_class` are the pins of
+/// [`exact_typed_dict_setitem_pins`]. A walk that cannot finish declines to
+/// the generic residual when the cut undoes every effect the descent
+/// applied, as [`try_walker_orthodox_frame_locals_setitem`].
+fn try_walker_orthodox_dict_setitem<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    op_pc: usize,
+    ops: [OpRef; 3],
+    objs: [pyre_object::PyObjectRef; 3],
+    strategy_ref: i64,
+    key_type_addr: i64,
+    key_w_class: pyre_object::PyObjectRef,
+) -> Result<Option<()>, DispatchError> {
+    let Some(prep) = prepare_orthodox_descent_with_return(
+        ctx,
+        op_pc,
+        &SETITEM_SLOT_DESCENT,
+        HelperReturn::CallResult,
+    ) else {
+        return Ok(None);
+    };
+    if take_operator_residual_decline::<Sym>(op_pc) {
+        return Ok(None);
+    }
+    let [dict_op, key_op, value_op] = ops;
+    let pre_fold_pos = ctx.trace_ctx.get_trace_position();
+    let rewind = super::inline_call::SubWalkRewind::new(
+        pre_fold_pos,
+        fbw_executed_effect_count(),
+        fbw_unjournaled_counts(),
+        ctx.session.borrow().crossed_inline_subwalk,
+    );
+    let exc_before = (ctx.last_exc_value(), ctx.last_exc_value_concrete());
+    let pins = objs.map(|obj| residual_call::owner_root_if_gc(obj as usize));
+    let canonical_dict = pyre_object::get_instantiate(&pyre_object::pyobject::DICT_TYPE);
+    walker_guard_exact_instance(
+        ctx,
+        op_pc,
+        dict_op,
+        &pyre_object::pyobject::DICT_TYPE as *const _ as i64,
+        canonical_dict,
+    )?;
+    walker_guard_stamped_dict_strategy(ctx, op_pc, dict_op, strategy_ref)?;
+    walker_guard_exact_instance(ctx, op_pc, key_op, key_type_addr, key_w_class)?;
+    let objs = [0, 1, 2].map(|i| pinned_obj(&pins[i], objs[i]));
+    for (op, obj) in ops.iter().zip(objs) {
+        ctx.trace_ctx
+            .set_opref_concrete(*op, majit_ir::Value::Ref(majit_ir::GcRef(obj as usize)));
+    }
+    keep_residual_recordings_across_suspend::<Sym>();
+    resume_residual_caller_by_dest_write::<Sym>();
+    let sym = unsafe { &*prep.sym_ptr };
+    let walk = run_orthodox_helper_subwalk(
+        ctx,
+        op_pc,
+        sym,
+        &prep.body,
+        prep.nested,
+        HelperResultUse::OpcodeResult,
+        &[],
+        &[],
+        &[dict_op, key_op, value_op],
+        &objs.map(ConcreteValue::Ref),
+        &[],
+    );
+    let (walk_outcome, _) = match walk {
+        Ok(pair) => pair,
+        Err(error @ DispatchError::OrthodoxSubWalkTraceUnsupported { pc, .. }) => {
+            if abort_blackhole_latched() {
+                return Err(error);
+            }
+            if fbw_debug_abort_enabled() {
+                eprintln!("[decline-why] {} pc={pc}", SETITEM_SLOT_DESCENT.decline_tag);
+            }
+            if rewind.nothing_unrewindable_applied() {
+                return decline_frame_locals_setitem(ctx, rewind, exc_before);
+            }
+            return Err(error);
+        }
+        Err(error) => return Err(error),
+    };
+    match walk_outcome {
+        DispatchOutcome::SubReturn { result, .. } => {
+            let _ = finish_inline_callee_return(ctx, result);
+        }
+        DispatchOutcome::Continue => {}
+        _ if rewind.nothing_unrewindable_applied() && !abort_blackhole_latched() => {
+            return decline_frame_locals_setitem(ctx, rewind, exc_before);
+        }
+        _ => return Err(DispatchError::callee_inline_abort(op_pc, true)),
+    }
+    ctx.restore_last_exc_value(exc_before.0, exc_before.1);
+    Ok(Some(()))
 }
 
 /// Descend `FrameLocalsProxy.__setitem__` for an exact proxy.
@@ -17381,6 +17526,22 @@ pub(crate) fn try_walker_orthodox_store_subscr<Sym: WalkSym>(
     let list_obj = live_box_ref(ctx, list_op, list_obj);
     let key_obj = live_box_ref(ctx, key_op, key_obj);
     let value_obj = live_box_ref(ctx, value_op, value_obj);
+
+    // Exact typed-strategy dict: descend `setitem_slot`. A decline keeps the
+    // generic residual.
+    if let Some((strategy_ref, key_type_addr, key_w_class)) =
+        exact_typed_dict_setitem_pins(list_obj, key_obj)
+    {
+        return try_walker_orthodox_dict_setitem(
+            ctx,
+            op_pc,
+            [list_op, key_op, value_op],
+            [list_obj, key_obj, value_obj],
+            strategy_ref,
+            key_type_addr,
+            key_w_class,
+        );
+    }
 
     // Gate: list[int] = value, non-negative index in bounds. Object storage
     // accepts every reference; the unboxed strategies additionally require a
