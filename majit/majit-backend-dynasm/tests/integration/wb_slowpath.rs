@@ -59,8 +59,7 @@ fn cond_call_gc_wb_slowpath_reaches_the_gc_and_keeps_live_registers() {
     backend.set_gc_allocator(Box::new(majit_backend::jitframe::HostHeapGc));
     backend.attach_default_test_descrs();
     // jitframe.py — a collector with a type table carries JITFRAME before install.
-    let jitframe_tid = gc.register_type(majit_backend::jitframe::jitframe_type_info());
-    majit_gc::GcAllocator::set_jitframe_type_id(&mut gc, jitframe_tid);
+    majit_backend::jitframe::register_jitframe_gc_types(&mut gc);
     backend.set_gc_allocator(Box::new(gc));
     let card_page_shift = majit_gc::WriteBarrierDescr::for_current_gc().jit_wb_card_page_shift;
 

@@ -943,8 +943,7 @@ fn test_gc_typeinfo_guards_use_dynasm_emit() {
     let backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     // jitframe.py — a collector with a type table carries JITFRAME before install.
-    let jitframe_tid = gc.register_type(majit_backend::jitframe::jitframe_type_info());
-    majit_gc::GcAllocator::set_jitframe_type_id(&mut gc, jitframe_tid);
+    majit_backend::jitframe::register_jitframe_gc_types(&mut gc);
     backend.set_gc_allocator(Box::new(gc));
     let token = JitCellToken::new(41);
 
@@ -1001,8 +1000,7 @@ fn test_gc_typeinfo_guards_side_exit_on_mismatch() {
         let backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
         // jitframe.py — a collector with a type table carries JITFRAME before install.
-        let jitframe_tid = gc.register_type(majit_backend::jitframe::jitframe_type_info());
-        majit_gc::GcAllocator::set_jitframe_type_id(&mut gc, jitframe_tid);
+        majit_backend::jitframe::register_jitframe_gc_types(&mut gc);
         backend.set_gc_allocator(Box::new(gc));
         let token = JitCellToken::new(45);
 
@@ -1042,8 +1040,7 @@ fn test_gc_typeinfo_guards_side_exit_on_mismatch() {
         let backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
         // jitframe.py — a collector with a type table carries JITFRAME before install.
-        let jitframe_tid = gc.register_type(majit_backend::jitframe::jitframe_type_info());
-        majit_gc::GcAllocator::set_jitframe_type_id(&mut gc, jitframe_tid);
+        majit_backend::jitframe::register_jitframe_gc_types(&mut gc);
         backend.set_gc_allocator(Box::new(gc));
         let token = JitCellToken::new(46);
 
@@ -1086,8 +1083,7 @@ fn test_gc_typeinfo_guards_side_exit_on_mismatch() {
         let backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
         // jitframe.py — a collector with a type table carries JITFRAME before install.
-        let jitframe_tid = gc.register_type(majit_backend::jitframe::jitframe_type_info());
-        majit_gc::GcAllocator::set_jitframe_type_id(&mut gc, jitframe_tid);
+        majit_backend::jitframe::register_jitframe_gc_types(&mut gc);
         backend.set_gc_allocator(Box::new(gc));
         let token = JitCellToken::new(47);
 
@@ -1620,8 +1616,7 @@ fn test_aarch64_varsize_nursery_alloc_single_tls_load_and_alignment() {
         large_object_threshold: 1 << 20,
         ..majit_gc::collector::GcConfig::default()
     });
-    let jitframe_tid = gc.register_type(majit_backend::jitframe::jitframe_type_info());
-    majit_gc::GcAllocator::set_jitframe_type_id(&mut gc, jitframe_tid);
+    majit_backend::jitframe::register_jitframe_gc_types(&mut gc);
 
     let cases = [
         (1usize, 13i64, 32usize), // 8 + 8 + 13 = 29 -> 32
@@ -1726,4 +1721,126 @@ fn test_aarch64_varsize_nursery_alloc_single_tls_load_and_alignment() {
             ptr2.0 - ptr1.0
         );
     }
+}
+
+/// Collector whose old generation is exhausted: every fail-descr cell
+/// allocation returns NULL. It counts the attempts and serves nothing else.
+struct ExhaustedOldgenGc {
+    cell_allocs: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl majit_gc::GcAllocator for ExhaustedOldgenGc {
+    fn jitframe_type_id(&self) -> Option<u32> {
+        Some(0)
+    }
+    fn fail_descr_cell_type_id(&self) -> Option<u32> {
+        Some(1)
+    }
+    fn alloc_oldgen_typed(&mut self, type_id: u32, _size: usize) -> GcRef {
+        assert_eq!(type_id, 1);
+        self.cell_allocs
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        GcRef(0)
+    }
+    fn alloc_nursery(&mut self, _size: usize) -> GcRef {
+        GcRef(0)
+    }
+    fn alloc_nursery_no_collect(&mut self, _size: usize) -> GcRef {
+        GcRef(0)
+    }
+    fn alloc_varsize(&mut self, _base_size: usize, _item_size: usize, _length: usize) -> GcRef {
+        GcRef(0)
+    }
+    fn alloc_varsize_no_collect(
+        &mut self,
+        _base_size: usize,
+        _item_size: usize,
+        _length: usize,
+    ) -> GcRef {
+        GcRef(0)
+    }
+    fn write_barrier(&mut self, _obj: GcRef) {
+        panic!("no object exists to barrier");
+    }
+    fn jit_remember_young_pointer_from_array(&mut self, _obj: GcRef) {}
+    fn remember_young_pointer_from_array2(&mut self, _obj: GcRef, _index: usize, _shift: u32) {}
+    fn collect_nursery(&mut self) {}
+    fn collect_full(&mut self) {}
+    fn nursery_free(&self) -> *mut u8 {
+        std::ptr::null_mut()
+    }
+    fn nursery_free_addr(&self) -> usize {
+        0
+    }
+    fn nursery_top(&self) -> *const u8 {
+        std::ptr::null()
+    }
+    fn nursery_top_addr(&self) -> usize {
+        0
+    }
+    fn max_nursery_object_size(&self) -> usize {
+        0
+    }
+}
+
+#[test]
+fn failed_fail_descr_cell_allocation_fails_compile_loop() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
+    let backend = DynasmBackend::new();
+    backend.attach_default_test_descrs();
+    let cell_allocs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    backend.set_gc_allocator(Box::new(ExhaustedOldgenGc {
+        cell_allocs: cell_allocs.clone(),
+    }));
+
+    let token = JitCellToken::new(9400);
+    let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
+    let i0 = inputargs[0].opref();
+    let loop_descr = make_loop_target_descr(token.number() as u64, false);
+    let guard_descr = make_resume_guard_descr_typed(vec![Type::Int]);
+
+    let label = Op::new(OpCode::Label, &[rb(i0)]);
+    label.pos().set(OpRef::void_op(100));
+    label.setdescr(loop_descr.clone());
+    let guard = Op::new(OpCode::GuardTrue, &[rb(i0)]);
+    guard.pos().set(OpRef::void_op(1));
+    guard.set_fail_arg_types(vec![Type::Int]);
+    guard.setfailargs(vec![rb(i0)].into());
+    guard.setdescr(guard_descr.clone());
+    let finish = Op::new(OpCode::Finish, &[rb(i0)]);
+    finish.pos().set(OpRef::void_op(2));
+    finish.set_fail_arg_types(vec![Type::Int]);
+    finish.setfailargs(vec![rb(i0)].into());
+    finish.setdescr(majit_ir::descr::make_finish_descr(0, vec![Type::Int]));
+
+    let ops_rc = [OpRc::new(label), OpRc::new(guard), OpRc::new(finish)];
+    common::rebind_trace_arg_boxes(&inputargs, &ops_rc);
+    let result = backend.compile_loop(&inputargs, &ops_rc, &token);
+    // The next test on this thread must not inherit the exhausted collector.
+    majit_backend_dynasm::runner::clear_gc_allocator();
+
+    assert!(
+        matches!(
+            result,
+            Err(majit_backend::BackendError::CompilationFailed(_))
+        ),
+        "expected CompilationFailed, got {result:?}"
+    );
+    // The guard's cell fails; the FINISH's is not attempted.
+    assert_eq!(cell_allocs.load(std::sync::atomic::Ordering::Relaxed), 1);
+    // Nothing names the discarded code.
+    assert!(token.compiled.get().is_none());
+    assert_eq!(token.ll_function_addr(), 0);
+    assert_eq!(guard_descr.as_fail_descr().unwrap().adr_jump_offset(), 0);
+    assert_eq!(
+        loop_descr
+            .as_loop_target_descr()
+            .unwrap()
+            .target_frame_depth(),
+        0
+    );
+    let clt = token.compiled_loop_token_expect();
+    assert!(clt.asmmemmgr_gcreftracers.lock().is_empty());
 }

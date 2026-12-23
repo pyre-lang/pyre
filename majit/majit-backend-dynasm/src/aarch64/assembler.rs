@@ -21,14 +21,13 @@ use std::sync::Arc;
 pub(crate) type Assembler = dynasmrt::VecAssembler<dynasmrt::aarch64::Aarch64Relocation>;
 use dynasmrt::{AssemblyOffset, DynamicLabel, DynasmApi, DynasmLabelApi, dynasm};
 
+use majit_backend::fail_descr_cell::FailDescrCells;
 use majit_backend::regalloc::LifetimeScratch;
 use majit_backend::{
     AsmMemoryBlock, AsmMemoryManager, BackendError, JitCellToken, MachineDataBlockWrapper,
     ResumeGuardDescr,
 };
-use majit_ir::{
-    FailDescr, FailDescrStore, InputArgRc, Op, OpCode, OpRc, OpRef, TargetArgLoc, Type,
-};
+use majit_ir::{FailDescr, InputArgRc, Op, OpCode, OpRc, OpRef, TargetArgLoc, Type};
 
 use crate::arch::*;
 use crate::codebuf;
@@ -986,8 +985,10 @@ pub struct AssemblerARM64<'a> {
     /// `frame_depth` to fit so a bridge's prologue `_check_frame_depth`
     /// reallocs the in-flight JITFRAME large enough before the `br`.
     jump_target_frame_depth: usize,
-    /// Fail descriptors built during assembly.
-    fail_descrs: FailDescrStore,
+    /// Fail descriptors built during assembly. Cells are `FailDescrCells`
+    /// (MiniMark cells under a collector, host cells otherwise).
+    fail_descrs: majit_backend::fail_descr_cell::FailDescrCells,
+    pub(crate) fail_descr_cell_type_id: Option<u32>,
     /// trace_id for this compilation.
     trace_id: u64,
     /// header_pc (green_key) for this compilation.
@@ -1205,7 +1206,7 @@ pub struct CompiledCode {
     /// contract (`compile.py` `record_loop_or_bridge`). A guard is
     /// identified by the descr object (`compute_unique_id(faildescr)` /
     /// `descr_identity`).
-    pub fail_descrs: std::sync::Arc<FailDescrStore>,
+    pub fail_descrs: std::sync::Arc<majit_backend::fail_descr_cell::FailDescrCells>,
     /// Input argument types.
     pub input_types: Vec<Type>,
     /// `compile.py` parity: `Arc` clone of the owning cpu's
@@ -1289,7 +1290,8 @@ impl<'a> AssemblerARM64<'a> {
             previous_rd_locs: majit_ir::RdLocs::new(),
             frame_depth_to_patch: Vec::new(),
             jump_target_frame_depth: 0,
-            fail_descrs: FailDescrStore::default(),
+            fail_descrs: FailDescrCells::default(),
+            fail_descr_cell_type_id: None,
             trace_id,
             header_pc,
             input_types: Vec::new(),
@@ -2424,6 +2426,10 @@ impl<'a> AssemblerARM64<'a> {
         self.self_entry_label = Some(entry_label);
         let entry = self.mc.offset();
         self._assemble(true)?;
+        // Every cell is pushed during `_assemble`. A failed cell allocation
+        // returns here, before `patch_pending_failure_recoveries` and
+        // `fixup_target_tokens` publish addresses of this code.
+        self.fail_descrs.seal()?;
         self.check_unrelocated_jump_target()?;
 
         // regalloc sets fail_arg_locs in append_guard_token_with_faillocs,
@@ -2571,6 +2577,8 @@ impl<'a> AssemblerARM64<'a> {
         // assembler.py:641 prepare_bridge
         let entry = self.mc.offset();
         self._assemble(false)?;
+        // As in `assemble_loop`: before any address is published.
+        self.fail_descrs.seal()?;
         self.check_unrelocated_jump_target()?;
         let stub_offsets = self.write_pending_failure_recoveries();
         self.check_guard_reach()?;
@@ -2689,7 +2697,8 @@ impl<'a> AssemblerARM64<'a> {
         // assembler op by op (`regalloc_perform*`). The VFP manager reaches
         // `assembler.datablockwrapper` during it, so the wrapper leaves
         // `self` for the walk instead of being reachable two ways.
-        self.fail_descrs = FailDescrStore::with_capacity(fail_cell_capacity(ops));
+        self.fail_descrs =
+            FailDescrCells::new(self.fail_descr_cell_type_id, fail_cell_capacity(ops));
         self.fail_index = 0;
         // assembler.py pending_guard_tokens — one token per guard.
         self.pending_guard_tokens
@@ -3891,7 +3900,15 @@ impl<'a> AssemblerARM64<'a> {
                 let descr = op
                     .getdescr()
                     .expect("genop_finish: FINISH always carries a descr (`op.getdescr`)");
-                let descr_ptr = majit_ir::descr_instance_ptr(&descr);
+                // Attached singletons keep `descr_instance_ptr`
+                // (`compile.py make_and_attach_done_descrs`,
+                // `propagate_exception_descr`); any other FINISH descr is a
+                // loop-owned cell (`rewrite.py GcRewriterAssembler.rewrite`).
+                let attached = self.cpu_handle.read().attached_descr_ptr(&descr);
+                let descr_ptr = match attached {
+                    Some(ptr) => ptr,
+                    None => self.fail_descrs.push(descr),
+                };
 
                 // Store result to jf_frame[0]
                 if let Some(result) = arglocs.first() {
@@ -3922,7 +3939,6 @@ impl<'a> AssemblerARM64<'a> {
                 }
 
                 self._call_footer();
-                self.fail_descrs.push(descr);
             }
             OpCode::Label => {
                 let label = self.mc.new_dynamic_label();
@@ -8933,8 +8949,7 @@ mod tests {
     #[test]
     fn varsize_nursery_alloc_uses_single_tls_load_and_mul_const_scaled() {
         let mut gc = majit_gc::collector::MiniMarkGC::new();
-        let jitframe_tid = gc.register_type(majit_backend::jitframe::jitframe_type_info());
-        majit_gc::GcAllocator::set_jitframe_type_id(&mut gc, jitframe_tid);
+        majit_backend::jitframe::register_jitframe_gc_types(&mut gc);
         let backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
 
@@ -9007,8 +9022,7 @@ mod tests {
                 .expect("compile CallMallocNurseryVarsize");
             // Keep gc alive across remaining iterations without resetting jitframe_tid.
             gc = majit_gc::collector::MiniMarkGC::new();
-            let jtid = gc.register_type(majit_backend::jitframe::jitframe_type_info());
-            majit_gc::GcAllocator::set_jitframe_type_id(&mut gc, jtid);
+            majit_backend::jitframe::register_jitframe_gc_types(&mut gc);
 
             let compiled = token
                 .compiled

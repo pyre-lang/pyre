@@ -145,6 +145,50 @@ fn rebind_trace_arg_boxes(inputargs: &[InputArgRc], operations: &[OpRc]) {
     }
 }
 
+/// Three majors: one may finish a cycle already in progress, one runs the
+/// cell's old-style finalizer, one frees the finalized block.
+fn collect_majors() {
+    for _ in 0..3 {
+        majit_gc::collect_full();
+    }
+}
+
+fn collector_backend() -> CraneliftBackend {
+    use majit_backend_cranelift::{JitFrameLayoutInfo, register_jitframe_layout};
+    use majit_gc::GcAllocator;
+    use majit_gc::collector::{GcConfig, MiniMarkGC};
+    use majit_gc::trace::TypeInfo;
+
+    let mut gc = MiniMarkGC::with_config(GcConfig {
+        nursery_size: 1 << 20,
+        large_object_threshold: 1 << 20,
+        ..GcConfig::default()
+    });
+    gc.register_type(TypeInfo::simple(16));
+    let tid = majit_backend::jitframe::register_jitframe_gc_types(&mut gc);
+    let backend = CraneliftBackend::with_gc_allocator(Box::new(gc));
+    backend.attach_default_test_descrs();
+    register_jitframe_layout(JitFrameLayoutInfo {
+        jitframe_descrs: Some(majit_gc::rewrite::JitFrameDescrs {
+            jitframe_tid: tid,
+            jitframe_fixed_size: majit_backend::jitframe::JITFRAME_FIXED_SIZE,
+            jf_frame_info_ofs: majit_backend::jitframe::JF_FRAME_INFO_OFS,
+            jf_descr_ofs: majit_backend::jitframe::JF_DESCR_OFS,
+            jf_force_descr_ofs: majit_backend::jitframe::JF_FORCE_DESCR_OFS,
+            jf_savedata_ofs: majit_backend::jitframe::JF_SAVEDATA_OFS,
+            jf_guard_exc_ofs: majit_backend::jitframe::JF_GUARD_EXC_OFS,
+            jf_forward_ofs: majit_backend::jitframe::JF_FORWARD_OFS,
+            jf_frame_ofs: majit_backend::jitframe::JF_FRAME_OFS,
+            jf_frame_baseitemofs: majit_backend::jitframe::FIRST_ITEM_OFFSET,
+            jf_frame_lengthofs: majit_backend::jitframe::JF_FRAME_OFS
+                + majit_backend::jitframe::LENGTHOFS,
+            sign_size: majit_backend::jitframe::SIGN_SIZE,
+            jf_frame_itemsize: majit_backend::jitframe::SIGN_SIZE,
+        }),
+    });
+    backend
+}
+
 // Test 1: Simple arithmetic (trace -> optimize -> compile -> execute)
 
 #[test]
@@ -2499,44 +2543,7 @@ fn test_call_assembler_follows_redirect_after_caller_compiled() {
             .expect("callee compilation should succeed");
     }
 
-    fn make_call_assembler_backend() -> CraneliftBackend {
-        use majit_backend_cranelift::{JitFrameLayoutInfo, register_jitframe_layout};
-        use majit_gc::GcAllocator;
-        use majit_gc::collector::{GcConfig, MiniMarkGC};
-        use majit_gc::trace::TypeInfo;
-
-        let mut gc = MiniMarkGC::with_config(GcConfig {
-            nursery_size: 1 << 20,
-            large_object_threshold: 1 << 20,
-            ..GcConfig::default()
-        });
-        gc.register_type(TypeInfo::simple(16));
-        let tid = gc.register_type(majit_backend::jitframe::jitframe_type_info());
-        gc.set_jitframe_type_id(tid);
-        let backend = CraneliftBackend::with_gc_allocator(Box::new(gc));
-        backend.attach_default_test_descrs();
-        register_jitframe_layout(JitFrameLayoutInfo {
-            jitframe_descrs: Some(majit_gc::rewrite::JitFrameDescrs {
-                jitframe_tid: tid,
-                jitframe_fixed_size: majit_backend::jitframe::JITFRAME_FIXED_SIZE,
-                jf_frame_info_ofs: majit_backend::jitframe::JF_FRAME_INFO_OFS,
-                jf_descr_ofs: majit_backend::jitframe::JF_DESCR_OFS,
-                jf_force_descr_ofs: majit_backend::jitframe::JF_FORCE_DESCR_OFS,
-                jf_savedata_ofs: majit_backend::jitframe::JF_SAVEDATA_OFS,
-                jf_guard_exc_ofs: majit_backend::jitframe::JF_GUARD_EXC_OFS,
-                jf_forward_ofs: majit_backend::jitframe::JF_FORWARD_OFS,
-                jf_frame_ofs: majit_backend::jitframe::JF_FRAME_OFS,
-                jf_frame_baseitemofs: majit_backend::jitframe::FIRST_ITEM_OFFSET,
-                jf_frame_lengthofs: majit_backend::jitframe::JF_FRAME_OFS
-                    + majit_backend::jitframe::LENGTHOFS,
-                sign_size: majit_backend::jitframe::SIGN_SIZE,
-                jf_frame_itemsize: majit_backend::jitframe::SIGN_SIZE,
-            }),
-        });
-        backend
-    }
-
-    let backend = make_call_assembler_backend();
+    let backend = collector_backend();
     let callee = Arc::new(JitCellToken::new(1_500_600));
     compile_add(&backend, callee.as_ref(), 1);
 
@@ -2604,4 +2611,144 @@ fn finish_plain_final_descr_without_attached_singletons() {
         "get_latest_descr must be the FINISH op's own descr"
     );
     assert_eq!(backend.get_int_value(&frame, 0), 42);
+}
+
+/// `jitframe.py jitframe_trace` keeps `jf_descr` alive after
+/// `llmodel.py free_loop_and_bridges` released the loop, and the descr is
+/// released once the frame is gone too.
+#[test]
+fn guard_deadframe_outlives_its_token_under_a_collector() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
+    let backend = collector_backend();
+    let descr = majit_backend::make_resume_guard_descr_typed(vec![Type::Int, Type::Int]);
+    let weak = Arc::downgrade(&descr);
+    let descr_id = majit_ir::descr_identity(&descr);
+    let token = JitCellToken::new(1_700_001);
+    {
+        let mut rec = Trace::new();
+        let i0 = rec.record_input_arg(Type::Int);
+        let i1 = rec.record_input_arg(Type::Int);
+        let guard = rec.record_guard(OpCode::GuardTrue, &[i0], Some(descr));
+        let done = backend
+            .attached_done_with_this_frame_descr(Type::Int)
+            .expect("attached DoneWithThisFrameDescrInt");
+        rec.finish(&[i1], done);
+        let trace = rec.get_trace();
+        set_guard_failargs(&trace, guard, &[i0, i1]);
+        backend
+            .compile_loop(&inputargs_view(&trace), &trace.ops, &token)
+            .expect("compilation should succeed");
+    }
+    let frame = backend.execute_token(&token, &[Value::Int(0), Value::Int(7777)]);
+    assert!(
+        frame.as_jitframe().is_some(),
+        "the frame must be a GC frame"
+    );
+
+    drop(token);
+    collect_majors();
+    assert_eq!(
+        majit_ir::descr_identity(&backend.get_latest_descr_arc(&frame)),
+        descr_id,
+        "the deadframe must still name its guard's descr after the loop is freed"
+    );
+    assert_eq!(backend.get_int_value(&frame, 1), 7777);
+
+    drop(frame);
+    collect_majors();
+    assert!(
+        weak.upgrade().is_none(),
+        "the finalized cell must release the guard descr"
+    );
+}
+
+/// A FINISH descr that is not an attached singleton is still a fail-descr
+/// cell. `llmodel.py free_loop_and_bridges` releases it once the deadframe
+/// is gone too.
+#[test]
+fn plain_finish_descr_is_released_with_its_loop() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
+    let backend = collector_backend();
+    let descr = majit_ir::descr::make_finish_descr(0, vec![Type::Int]);
+    let weak = Arc::downgrade(&descr);
+    let descr_id = majit_ir::descr_identity(&descr);
+    let token = JitCellToken::new(1_700_002);
+    {
+        let mut rec = Trace::new();
+        let i0 = rec.record_input_arg(Type::Int);
+        let result = rec.record_op(OpCode::IntAdd, &[i0, OpRef::const_int(1)]);
+        rec.finish(&[result], descr);
+        let trace = rec.get_trace();
+        backend
+            .compile_loop(&inputargs_view(&trace), &trace.ops, &token)
+            .expect("compilation should succeed");
+    }
+    let frame = backend.execute_token(&token, &[Value::Int(41)]);
+    assert!(
+        frame.as_jitframe().is_some(),
+        "the frame must be a GC frame"
+    );
+
+    drop(token);
+    collect_majors();
+    assert_eq!(
+        majit_ir::descr_identity(&backend.get_latest_descr_arc(&frame)),
+        descr_id,
+        "the deadframe must still name its finish descr after the loop is freed"
+    );
+    assert_eq!(backend.get_int_value(&frame, 0), 42);
+
+    drop(frame);
+    collect_majors();
+    assert!(
+        weak.upgrade().is_none(),
+        "the finalized cell must release the finish descr"
+    );
+}
+
+/// Without a collector the host cell is freed with the loop, and the
+/// owning `LibcJitFrameDeadFrame` keeps its own `DescrRef` (`minted_descr`).
+#[test]
+fn guard_deadframe_outlives_its_token_without_a_collector() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
+    let backend = CraneliftBackend::new();
+    backend.attach_default_test_descrs();
+    let descr = majit_backend::make_resume_guard_descr_typed(vec![Type::Int, Type::Int]);
+    let weak = Arc::downgrade(&descr);
+    let descr_id = majit_ir::descr_identity(&descr);
+    let token = JitCellToken::new(1_700_003);
+    {
+        let mut rec = Trace::new();
+        let i0 = rec.record_input_arg(Type::Int);
+        let i1 = rec.record_input_arg(Type::Int);
+        let guard = rec.record_guard(OpCode::GuardTrue, &[i0], Some(descr));
+        let done = backend
+            .attached_done_with_this_frame_descr(Type::Int)
+            .expect("attached DoneWithThisFrameDescrInt");
+        rec.finish(&[i1], done);
+        let trace = rec.get_trace();
+        set_guard_failargs(&trace, guard, &[i0, i1]);
+        backend
+            .compile_loop(&inputargs_view(&trace), &trace.ops, &token)
+            .expect("compilation should succeed");
+    }
+    let frame = backend.execute_token(&token, &[Value::Int(0), Value::Int(7777)]);
+    assert!(
+        frame.as_libc_jitframe().is_some(),
+        "the frame must be a host jitframe"
+    );
+
+    drop(token);
+    assert_eq!(
+        majit_ir::descr_identity(&backend.get_latest_descr_arc(&frame)),
+        descr_id,
+        "the deadframe must still name its guard's descr after the loop is freed"
+    );
+    assert_eq!(backend.get_int_value(&frame, 1), 7777);
+
+    drop(frame);
+    assert!(
+        weak.upgrade().is_none(),
+        "the owning deadframe must release the guard descr"
+    );
 }

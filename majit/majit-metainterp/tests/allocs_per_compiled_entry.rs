@@ -310,9 +310,7 @@ fn install_gc() {
     // file meters. Registering the shape on the singleton and telling the
     // descr its id is what `eval.rs build_gc` does.
     majit_gc::gc_sync::gc_op(|gc| {
-        let jitframe_tid =
-            majit_gc::GcAllocator::register_type(gc, majit_backend::jitframe::jitframe_type_info());
-        majit_gc::GcAllocator::set_jitframe_type_id(gc, jitframe_tid);
+        majit_backend::jitframe::register_jitframe_gc_types(gc);
         majit_metainterp::opencoder::register_trace_ops_gc_type(gc);
     });
     #[cfg(feature = "cranelift")]

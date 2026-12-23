@@ -564,6 +564,8 @@ pub struct Optimizer {
     /// Mirror of `OptContext.phase1_emit_ops`; populated at the end of
     /// `optimize_with_constants_and_inputs_at` from `ctx.new_operations`,
     /// and propagated into the Phase 2 `OptContext` via `setup_optimizations`.
+    /// A bridge leaves it empty there; `optimize_bridge` populates it in the
+    /// retrace arm, right before `export_state`.
     /// `OptContext::op_at` resolves Phase 1 emit OpRefs through `op.type_`
     /// directly — single source of truth for cross-phase Box.type
     /// (history.py:220 parity).
@@ -2914,6 +2916,87 @@ impl Optimizer {
         Ok(())
     }
 
+    /// Rebuild `phase1_emit_ops`, the list `OptUnroll.export_state` carries as
+    /// `partial_trace.operations`: the non-void `emitted` ops, the `input_ops`
+    /// whose positions were not emitted, and `live_synthetics`.
+    ///
+    /// Each Box carries its type intrinsically (resoperation.py
+    /// `opclasses[opnum].type` for ResOps, history.py
+    /// `InputArg{Int,Ref,Float}.type` for inputargs). Phase 1 emit ops carry
+    /// their own `op.type_`; Phase 1 inputarg slot OpRefs are resolved through
+    /// `OptContext::inputarg_type` (which falls back to the shared
+    /// `inputarg_types` Vec for low OpRefs in `[0, num_inputs)`).
+    /// ExportedState carries boundary input types explicitly, matching
+    /// RPython's typed Box objects without a phase-wide OpRef→Type side table.
+    fn record_partial_trace_operations(
+        &mut self,
+        emitted: &[OpRc],
+        input_ops: &[OpRc],
+        live_synthetics: &[OpRc],
+    ) {
+        #[inline]
+        fn opref_membership_key(pos: OpRef) -> (u8, u32) {
+            match pos {
+                OpRef::None => (0, 0),
+                OpRef::ConstInt(v) => (1, v as u32),
+                OpRef::ConstFloat(v) => (2, v.to_bits() as u32),
+                OpRef::ConstPtr(v) => (3, v),
+                OpRef::InputArgInt(x) => (4, x),
+                OpRef::InputArgFloat(x) => (5, x),
+                OpRef::InputArgRef(x) => (6, x),
+                OpRef::IntOp(x) => (7, x),
+                OpRef::FloatOp(x) => (8, x),
+                OpRef::RefOp(x) => (9, x),
+                OpRef::VoidOp(x) => (10, x),
+                OpRef::TempVar(x) => (11, x),
+            }
+        }
+        self.phase1_emit_ops.clear();
+        for op in emitted {
+            if !op.pos().get().is_none() && op.type_ != majit_ir::Type::Void {
+                self.phase1_emit_ops.push(op.clone());
+            }
+        }
+        // A folded `ResOperation` keeps its identity through `_forwarded`
+        // links; the `UnrollOptimizer.optimize_peeled_loop` chain walk
+        // reaches it via `partial_trace.operations`.
+        //
+        // Never-emitted recorder ops come from the iterator's op list
+        // (`opencoder.py TraceIterator._cache`), not a side map. Skip
+        // positions already in `emitted`; replacements from
+        // `install_canonical_producer` / `mint_synthetic_resop` live in
+        // `live_synthetics` below.
+        // The sorted list is the membership test over `emitted`, built once
+        // per walk.
+        let mut emitted_pos: Vec<(u8, u32)> = emitted
+            .iter()
+            .map(|e| opref_membership_key(e.pos().get()))
+            .collect();
+        emitted_pos.sort_unstable();
+        for op in input_ops {
+            let pos = op.pos().get();
+            if pos.is_none() || pos.is_constant() {
+                continue;
+            }
+            if matches!(
+                pos,
+                OpRef::InputArgInt(_) | OpRef::InputArgFloat(_) | OpRef::InputArgRef(_)
+            ) {
+                continue;
+            }
+            if emitted_pos
+                .binary_search(&opref_membership_key(pos))
+                .is_ok()
+            {
+                continue;
+            }
+            self.phase1_emit_ops.push(op.clone());
+        }
+        // Remaining `mint_synthetic_resop` / extra-producer stand-ins
+        // that were never superseded by an emit.
+        self.phase1_emit_ops.extend(live_synthetics.iter().cloned());
+    }
+
     /// opencoder.py `_index` parity entry point.
     ///
     /// Optimizes a slice of ops whose `pos`/`args` reference OpRefs in a
@@ -3441,78 +3524,13 @@ impl Optimizer {
         // RPython parity: store_final_boxes_in_guard in ctx.emit() handles
         // virtual tagging inline at each guard emit. No post-pass rescan.
 
-        // RPython Box type parity: each Box carries its type intrinsically
-        // (resoperation.py `opclasses[opnum].type` for ResOps,
-        // history.py:220 `InputArg{Int,Ref,Float}.type` for inputargs).
-        // Phase 1 emit ops carry their own `op.type_`; Phase 1 inputarg slot
-        // OpRefs are resolved through `OptContext::inputarg_type` (which
-        // falls back to the shared `inputarg_types` Vec for low OpRefs in
-        // `[0, num_inputs)`). ExportedState carries boundary input types
-        // explicitly, matching RPython's typed Box objects without a
-        // phase-wide OpRef→Type side table.
+        // Emitted ops and never-emitted recorder ops for cross-phase lookup and
+        // `OptUnroll.export_state`. `UnrollOptimizer.optimize_bridge` exports
+        // only from its retrace arm, so a bridge records them there.
         self.phase1_emit_ops.clear();
-        for op in &ctx.new_operations {
-            if !op.pos().get().is_none() && op.type_ != majit_ir::Type::Void {
-                self.phase1_emit_ops.push(op.clone());
-            }
+        if !self.building_bridge {
+            self.record_partial_trace_operations(&ctx.new_operations, ops, &ctx.live_synthetics);
         }
-        // PyPy parity: a folded `ResOperation` keeps its Python identity
-        // through `_forwarded` links (resoperation.py); the
-        // `optimize_peeled_loop` (compile.py) chain walk reaches it
-        // via `partial_trace.operations`.
-        //
-        // Never-emitted recorder ops come from the iterator's op list
-        // (`opencoder.py TraceIterator._cache`), not a side map. Skip
-        // positions already in `new_operations`; replacements from
-        // `install_canonical_producer` / `mint_synthetic_resop` live in
-        // `live_synthetics` below.
-        // Sorted list is the membership test of the original new_operations scan, built once per walk.
-        #[inline]
-        fn opref_membership_key(pos: OpRef) -> (u8, u32) {
-            match pos {
-                OpRef::None => (0, 0),
-                OpRef::ConstInt(v) => (1, v as u32),
-                OpRef::ConstFloat(v) => (2, v.to_bits() as u32),
-                OpRef::ConstPtr(v) => (3, v),
-                OpRef::InputArgInt(x) => (4, x),
-                OpRef::InputArgFloat(x) => (5, x),
-                OpRef::InputArgRef(x) => (6, x),
-                OpRef::IntOp(x) => (7, x),
-                OpRef::FloatOp(x) => (8, x),
-                OpRef::RefOp(x) => (9, x),
-                OpRef::VoidOp(x) => (10, x),
-                OpRef::TempVar(x) => (11, x),
-            }
-        }
-        let mut emitted_pos: Vec<(u8, u32)> = ctx
-            .new_operations
-            .iter()
-            .map(|e| opref_membership_key(e.pos().get()))
-            .collect();
-        emitted_pos.sort_unstable();
-        for op in ops {
-            let pos = op.pos().get();
-            if pos.is_none() || pos.is_constant() {
-                continue;
-            }
-            if matches!(
-                pos,
-                OpRef::InputArgInt(_) | OpRef::InputArgFloat(_) | OpRef::InputArgRef(_)
-            ) {
-                continue;
-            }
-            if emitted_pos
-                .binary_search(&opref_membership_key(pos))
-                .is_ok()
-            {
-                continue;
-            }
-            self.phase1_emit_ops.push(op.clone());
-        }
-        // Remaining `mint_synthetic_resop` / extra-producer stand-ins
-        // that were never superseded by an emit.
-        self.phase1_emit_ops
-            .extend(ctx.live_synthetics.iter().cloned());
         // Transfer exported virtual state from context to optimizer
         // RPython BasicLoopInfo: quasi_immutable_deps collected during optimization
         self.quasi_immutable_deps = std::mem::take(&mut ctx.quasi_immutable_deps);
@@ -4305,6 +4323,10 @@ impl Optimizer {
         self.building_bridge = building_bridge_saved;
         self.skip_flush = skip_flush_saved;
         let mut optimized_ops = optimized_ops?;
+        // The retrace arm reads the input ops again for
+        // `partial_trace.operations`, after calls that can collect. The
+        // caller's slice does not reallocate during this call.
+        let _input_span = self.publish_live_op_span(ops);
         // `optimize_with_constants_and_inputs_at` drops its context and
         // emitted-vec guards before returning. This tail still runs `flush`,
         // `force_box_for_end_of_preamble`, `export_state`, and
@@ -4603,6 +4625,15 @@ impl Optimizer {
                 .map(|arg| arg.get_box_replacement(false))
                 .collect();
             self.publish_preview_short_state(&mut ctx, &preview_args)?;
+            // `partial_trace.operations` is `self._newoperations` whole: the
+            // bridge body plus what the flush, the end-of-preamble force and
+            // the failed match appended. It is the list this arm returns.
+            let emitted: Vec<OpRc> = optimized_ops
+                .iter()
+                .chain(&ctx.new_operations)
+                .cloned()
+                .collect();
+            self.record_partial_trace_operations(&emitted, ops, &ctx.live_synthetics);
             let mut state = crate::optimizeopt::unroll::export_state(
                 &jump_boxes,
                 &renamed_inputargs,
@@ -8501,5 +8532,136 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![OpRef::ref_op(0)]
         );
+    }
+
+    /// `UnrollOptimizer.optimize_bridge` retrace arm: the exported
+    /// `partial_trace.operations` holds the ops emitted by the main pass and
+    /// by the later flush, plus the recorder ops that were never emitted.
+    #[test]
+    fn optimize_bridge_retrace_exports_emitted_and_folded_ops() {
+        use crate::history::TargetToken;
+        use crate::history::test_support::TraceBuilder;
+        use crate::optimizeopt::virtualstate::{VirtualState, VirtualStateInfo};
+
+        let mut b = TraceBuilder::new();
+        let i0 = b.input(Type::Int, 0);
+        let p1 = b.input(Type::Ref, 1);
+        let one = b.const_int(1);
+        // Emitted by the main pass.
+        let sum = b.op(OpCode::IntAdd, &[i0.clone(), one.clone()]);
+        // Folded into `sum`, so never emitted.
+        let dup = b.op(OpCode::IntAdd, &[i0, one]);
+        // The field descr holds its parent weakly.
+        let parent = make_size_descr(16);
+        let field_descr: DescrRef = Arc::new(
+            majit_ir::descr::SimpleFieldDescr::new(77, 8, 8, Type::Ref, false)
+                .with_parent_descr(parent.clone(), 0),
+        );
+        // A virtual stored by a lazy setfield: `flush` forces and emits it.
+        let p_new = b.op_with_descr(OpCode::New, &[], make_size_descr(16));
+        b.op_with_descr(
+            OpCode::SetfieldGc,
+            &[p1.clone(), p_new.clone()],
+            field_descr,
+        );
+        b.op(OpCode::Jump, &[dup.clone(), p1]);
+        let (ops, inputs, arena) = b.build();
+
+        let mut opt = Optimizer::default_pipeline();
+        opt.arena = Rc::clone(&arena);
+        let mut constants = majit_ir::ConstMap::default();
+        // The target wants the constant 7 where the runtime box holds 8, so no
+        // guard can bridge the states and the match fails.
+        let target = TargetToken::new_loop(1);
+        target.attrs().virtual_state = Some(VirtualState::new(vec![
+            VirtualStateInfo::Constant(majit_ir::Value::Int(7)),
+            VirtualStateInfo::Unknown(Type::Ref),
+        ]));
+        let target_tokens = vec![TargetToken::new_preamble(0), target];
+        let runtime_boxes = [
+            Operand::const_from_value_in(majit_ir::Value::Int(8), &arena),
+            Operand::const_from_value_in(majit_ir::Value::Ref(majit_ir::GcRef(0x1000)), &arena),
+        ];
+        let mut retraced_count = 0u32;
+        let (result, retrace) = opt
+            .optimize_bridge(
+                &ops,
+                &mut constants,
+                inputs.len(),
+                &target_tokens,
+                &runtime_boxes,
+                true,
+                &mut retraced_count,
+                1,
+                None,
+                0,
+            )
+            .expect("optimize_bridge");
+        assert!(retrace);
+        assert_eq!(retraced_count, 1);
+
+        let state = opt.exported_loop_state.take().expect("exported state");
+        let partial = &state.partial_trace_operations;
+        let at = |opref: OpRef| -> Vec<&OpRc> {
+            partial
+                .iter()
+                .filter(|op| op.pos().get() == opref)
+                .collect()
+        };
+        for emitted in [&sum, &p_new] {
+            let pos = emitted.to_opref();
+            let returned = result
+                .iter()
+                .find(|op| op.pos().get() == pos)
+                .expect("the bridge returns the emitted op");
+            let carried = at(pos);
+            assert_eq!(carried.len(), 1, "one entry at {pos:?}");
+            assert!(OpRc::ptr_eq(carried[0], returned));
+        }
+        for op in result.iter().filter(|op| op.type_ != Type::Void) {
+            assert!(partial.iter().any(|carried| OpRc::ptr_eq(carried, op)));
+        }
+        let folded = dup.to_opref();
+        assert!(result.iter().all(|op| op.pos().get() != folded));
+        let carried = at(folded);
+        assert_eq!(carried.len(), 1);
+        assert!(OpRc::ptr_eq(carried[0], &ops[1]));
+    }
+
+    /// A bridge that does not retrace leaves `phase1_emit_ops` empty, and
+    /// drops whatever the list held before.
+    #[test]
+    fn optimize_bridge_without_retrace_records_no_partial_trace() {
+        use crate::history::TargetToken;
+        use crate::history::test_support::TraceBuilder;
+
+        let mut b = TraceBuilder::new();
+        let i0 = b.input(Type::Int, 0);
+        let one = b.const_int(1);
+        let sum = b.op(OpCode::IntAdd, &[i0, one]);
+        b.op(OpCode::Jump, std::slice::from_ref(&sum));
+        let (ops, inputs, _arena) = b.build();
+
+        let mut opt = Optimizer::default_pipeline();
+        opt.phase1_emit_ops.push(ops[0].clone());
+        let mut constants = majit_ir::ConstMap::default();
+        let mut retraced_count = 0u32;
+        let (result, retrace) = opt
+            .optimize_bridge(
+                &ops,
+                &mut constants,
+                inputs.len(),
+                &[TargetToken::new_preamble(0)],
+                &[],
+                true,
+                &mut retraced_count,
+                1,
+                None,
+                0,
+            )
+            .expect("optimize_bridge");
+        assert!(!retrace);
+        assert_eq!(result.len(), 2);
+        assert!(opt.phase1_emit_ops.is_empty());
     }
 }

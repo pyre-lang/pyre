@@ -6264,6 +6264,15 @@ fn build_gc() -> Box<MiniMarkGC> {
         },
     );
     pyre_object::listobject::KEY_CONTAINER_GC_TYPE_ID.set(key_container_tid);
+    // Fail-descr MiniMark cell (`assembler.py get_gcref_from_faildescr`).
+    // Absolute tail so the JITFRAME census ids and later `TypeIdCell::auto`
+    // registrations do not move.
+    let fail_descr_cell_tid = gc.get_type_id(
+        GcTypeKey::of(&crate::jit::descr::FAIL_DESCR_CELL_GC_TYPE_ID_CELL),
+        majit_backend::fail_descr_cell::fail_descr_cell_type_info,
+    );
+    crate::jit::descr::FAIL_DESCR_CELL_GC_TYPE_ID_CELL.set(fail_descr_cell_tid);
+    gc.set_fail_descr_cell_type_id(fail_descr_cell_tid);
     gc.assign_inheritance_ids_now();
     pyre_interpreter::typedef::init_subclass_ranges();
     assert_subclass_ranges(

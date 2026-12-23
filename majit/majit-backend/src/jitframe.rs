@@ -663,6 +663,9 @@ pub struct JitframeDescrFacts {
     /// The GC rewriter fills `max_nursery_size` from the same answer
     /// (`GcAllocator::max_nursery_object_size`). [`Self::HOST`] is 0.
     max_size_of_young_obj: usize,
+    /// `assembler.py get_gcref_from_faildescr`: the type a guard's fail descr is
+    /// allocated as; `None` on a descr without a type table.
+    fail_descr_cell_type_id: Option<u32>,
 }
 
 impl JitframeDescrFacts {
@@ -675,6 +678,7 @@ impl JitframeDescrFacts {
         nursery_top_addr: 0,
         chases_forwarding_stubs: false,
         max_size_of_young_obj: 0,
+        fail_descr_cell_type_id: None,
     };
 
     /// Snapshot of `gc`'s `JITFRAME` answers, including this thread's nursery
@@ -689,6 +693,7 @@ impl JitframeDescrFacts {
                 nursery_top_addr: gc.nursery_top_addr(),
                 chases_forwarding_stubs: gc.has_gcrootmap(),
                 max_size_of_young_obj: gc.max_nursery_object_size(),
+                fail_descr_cell_type_id: gc.fail_descr_cell_type_id(),
             },
             None => Self::HOST,
         }
@@ -698,6 +703,12 @@ impl JitframeDescrFacts {
     #[inline]
     pub fn type_id(self) -> u32 {
         self.type_id
+    }
+
+    /// `assembler.py get_gcref_from_faildescr` cell type id of this descr.
+    #[inline]
+    pub fn fail_descr_cell_type_id(self) -> Option<u32> {
+        self.fail_descr_cell_type_id
     }
 
     /// Frame the compiled run returned, ready for `jf_descr` and slot 0.
@@ -736,6 +747,8 @@ static STANDALONE_CHASES_FORWARDING_STUBS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 static STANDALONE_MAX_SIZE_OF_YOUNG_OBJ: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
+static STANDALONE_FAIL_DESCR_CELL_TYPE_ID: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(u32::MAX);
 
 /// Publish the standalone descr's facts. Always writes the full set.
 pub fn publish_standalone_jitframe_facts(facts: JitframeDescrFacts) {
@@ -751,6 +764,10 @@ pub fn publish_standalone_jitframe_facts(facts: JitframeDescrFacts) {
     );
     STANDALONE_MAX_SIZE_OF_YOUNG_OBJ.store(
         facts.max_size_of_young_obj,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    STANDALONE_FAIL_DESCR_CELL_TYPE_ID.store(
+        facts.fail_descr_cell_type_id.unwrap_or(u32::MAX),
         std::sync::atomic::Ordering::Relaxed,
     );
     STANDALONE_DESCR_JITFRAME_IS_GC_OBJECT
@@ -785,6 +802,10 @@ pub fn standalone_jitframe_facts() -> JitframeDescrFacts {
             .load(std::sync::atomic::Ordering::Relaxed),
         max_size_of_young_obj: STANDALONE_MAX_SIZE_OF_YOUNG_OBJ
             .load(std::sync::atomic::Ordering::Relaxed),
+        fail_descr_cell_type_id: {
+            let id = STANDALONE_FAIL_DESCR_CELL_TYPE_ID.load(std::sync::atomic::Ordering::Relaxed);
+            (id != u32::MAX).then_some(id)
+        },
     }
 }
 
@@ -937,14 +958,20 @@ pub fn check_jitframe_descr(gc: &dyn majit_gc::GcAllocator) -> JitframeDescrFact
         let Some(id) = jitframe_tid else {
             panic!(
                 "installing a collector with a type registry requires the JITFRAME type id: \
-                 register majit_backend::jitframe::jitframe_type_info() on that collector \
-                 and pass the id to GcAllocator::set_jitframe_type_id() BEFORE the install"
+                 call majit_backend::jitframe::register_jitframe_gc_types() on that collector \
+                 BEFORE the install"
             );
         };
         assert_eq!(
             gc.type_size(id),
             Some(jitframe_type_info().size),
             "JITFRAME type id {id} does not name a JITFRAME in the collector being installed"
+        );
+        assert!(
+            gc.fail_descr_cell_type_id().is_some(),
+            "installing a collector with a type registry requires the fail-descr cell type id: \
+             call majit_backend::jitframe::register_jitframe_gc_types() on that collector \
+             BEFORE the install"
         );
     }
     // Always a complete snapshot: `HostHeapGc` / no type id is HOST, never
@@ -1286,6 +1313,17 @@ pub fn jitframe_type_info() -> majit_gc::trace::TypeInfo {
     )
 }
 
+/// Register `JITFRAME` and the fail-descr cell type, then tell the descr
+/// both ids. Every collector that traces jitframes registers both before
+/// freeze / `check_jitframe_descr`.
+pub fn register_jitframe_gc_types(gc: &mut dyn majit_gc::GcAllocator) -> u32 {
+    let jitframe_tid = gc.register_type(jitframe_type_info());
+    gc.set_jitframe_type_id(jitframe_tid);
+    let cell_tid = gc.register_type(crate::fail_descr_cell::fail_descr_cell_type_info());
+    gc.set_fail_descr_cell_type_id(cell_tid);
+    jitframe_tid
+}
+
 /// Whether a GC-managed JITFRAME should be born in the old generation.
 ///
 /// `jitframe_allocate` is `lltype.malloc(JITFRAME, depth)` — a regular
@@ -1383,7 +1421,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use majit_gc::GcAllocator;
 
     #[test]
     fn entry_init_clears_the_header_without_touching_frame_slots() {
@@ -1447,9 +1484,8 @@ mod tests {
     #[test]
     fn jitframe_is_off_gc_host_rejects_type_id_zero_gc_frame() {
         let mut gc = majit_gc::collector::MiniMarkGC::new();
-        let tid = gc.register_type(jitframe_type_info());
+        let tid = register_jitframe_gc_types(&mut gc);
         assert_eq!(tid, 0, "this case is the first registered type");
-        gc.set_jitframe_type_id(tid);
         let bytes = JitFrame::alloc_size(4);
         let host = alloc_off_gc_jitframe(bytes);
         let gc_frame = malloc_jitframe(&mut gc, bytes);
@@ -1474,8 +1510,7 @@ mod tests {
             "lltype.malloc(JITFRAME) is a nursery GcStruct malloc"
         );
         let mut gc = majit_gc::collector::MiniMarkGC::new();
-        let tid = gc.register_type(jitframe_type_info());
-        gc.set_jitframe_type_id(tid);
+        register_jitframe_gc_types(&mut gc);
         let frame = malloc_jitframe(&mut gc, JitFrame::alloc_size(8));
         assert!(!frame.is_null());
         assert!(
@@ -1582,8 +1617,7 @@ mod tests {
             "a published nursery window would hide the test hook"
         );
         let mut gc = majit_gc::collector::MiniMarkGC::new();
-        let tid = gc.register_type(jitframe_type_info());
-        gc.set_jitframe_type_id(tid);
+        register_jitframe_gc_types(&mut gc);
         let bytes = JitFrame::alloc_size(8);
         let corpse = malloc_jitframe_no_collect(&mut gc, bytes);
         let live = malloc_jitframe_no_collect(&mut gc, bytes);

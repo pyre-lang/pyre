@@ -462,6 +462,21 @@ impl RecentPureOpTable {
         })
     }
 
+    /// `getrecentops` reads the limit when it creates a ring, so a ring made
+    /// under another limit is dropped and created again on its next use.
+    /// That loses no operation: the limit is set while an optimizer is being
+    /// initialised, before its run records one. Upstream each run has a new
+    /// `OptPure`, whose rings `getrecentops` creates under the current limit.
+    fn set_history_length(&mut self, limit: usize) {
+        if self.history_length == limit {
+            return;
+        }
+        self.history_length = limit;
+        for slot in &mut self.buckets {
+            *slot = None;
+        }
+    }
+
     /// Drop ring entries, keep the bucket `Vec` and each ring's allocation.
     /// `pure.py OptPure.__init__` builds `_pure_operations` once; `setup`
     /// does not reallocate it.
@@ -487,7 +502,7 @@ impl RecentPureOpTable {
 pub struct OptPureState {
     /// The per-opnum recent-ops ring. Shared with `OptRewrite` through
     /// `OptContext::pure_ops` (one `Rc`, not a copy). `setup` clears the
-    /// ring in place; `set_pureop_historylength` replaces it.
+    /// ring in place; `set_pureop_historylength` updates the same table.
     cache: SharedPureOps,
     /// Postponed OVF operation: INT_ADD_OVF, INT_SUB_OVF, INT_MUL_OVF.
     /// pure.py: postponed_op — deferred until GUARD_NO_OVERFLOW is seen.
@@ -599,10 +614,9 @@ impl OptPureState {
             .insert(key, Operand::from_bound_op(op_rc));
     }
 
-    /// Point `ctx` at this pass's ring. A history-length reset replaces the
-    /// `Rc`, so a stale handle is overwritten rather than aliased. Reverse-pure
-    /// facts registered before the first publish land on `ctx.pure_ops`; adopt
-    /// that ring so they are not dropped (`Optimization.pure_from_args*`).
+    /// Point `ctx` at this pass's ring. Reverse-pure facts registered before
+    /// the first publish land on `ctx.pure_ops`; adopt that ring so they are
+    /// not dropped (`Optimization.pure_from_args*`).
     fn publish_pure_ops(&mut self, ctx: &mut OptContext) {
         if let Some(existing) = ctx.pure_ops.as_ref() {
             if !Rc::ptr_eq(existing, &self.cache) {
@@ -1434,7 +1448,7 @@ fn propagate_shared(
 
 impl OptPureState {
     fn set_pureop_historylength(&mut self, limit: usize) {
-        self.cache = Rc::new(RefCell::new(RecentPureOpTable::new(limit)));
+        self.cache.borrow_mut().set_history_length(limit);
     }
 
     fn setup(&mut self) {
@@ -2065,6 +2079,31 @@ mod tests {
         // later pyre pass Removes it (RPython emits from OptPure before later
         // passes run). The second IntNeg CSEs away, so nothing is emitted.
         assert_eq!(result.len(), 0);
+    }
+
+    #[test]
+    fn history_length_change_keeps_the_shared_table() {
+        let mut ctx = OptContext::new(8);
+        let pass = OptPure::new();
+        pass.state.borrow_mut().publish_pure_ops(&mut ctx);
+        let shared = ctx.pure_ops.clone().unwrap();
+        let ring_len = |opcode| {
+            let mut table = shared.borrow_mut();
+            table.getrecentops(opcode, true).unwrap().lst.len()
+        };
+        let default_limit = crate::jit::PARAMETERS.pureop_historylength as usize;
+        assert_eq!(ring_len(OpCode::IntNeg), default_limit);
+
+        // An unchanged limit keeps the rings already made.
+        pass.set_pureop_historylength(default_limit);
+        assert!(shared.borrow().bucket(OpCode::IntNeg).is_some());
+
+        let limit = default_limit + 3;
+        pass.set_pureop_historylength(limit);
+        assert!(Rc::ptr_eq(&shared, &pass.state.borrow().cache));
+        assert!(shared.borrow().bucket(OpCode::IntNeg).is_none());
+        assert_eq!(ring_len(OpCode::IntNeg), limit);
+        assert_eq!(ring_len(OpCode::IntInvert), limit);
     }
 
     #[test]

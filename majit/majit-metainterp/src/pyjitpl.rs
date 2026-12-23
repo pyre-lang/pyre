@@ -50,8 +50,7 @@ use majit_ir::operand::Operand;
 /// table.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn register_active_backend_jitframe_gc_type(gc: &mut dyn majit_gc::GcAllocator) -> u32 {
-    let id = gc.register_type(majit_backend::jitframe::jitframe_type_info());
-    gc.set_jitframe_type_id(id);
+    let id = majit_backend::jitframe::register_jitframe_gc_types(gc);
     // `opencoder.py` `Trace._ops`, same registration pass as `JITFRAME`.
     crate::opencoder::register_trace_ops_gc_type(gc);
     id
@@ -3716,7 +3715,11 @@ impl<M: Clone> MetaInterp<M> {
                         fd.visit_rd_numb(&mut visitor);
                     }
                 };
-                if let Some(store) = tracer.downcast_ref::<majit_ir::FailDescrStore>() {
+                // GC cells are NOT visited here: their type's custom trace visits `rd_numb` / `rd_consts` when the GcTable roots them.
+                if let Some(store) = tracer
+                    .downcast_ref::<majit_backend::fail_descr_cell::FailDescrCells>()
+                    .and_then(|c| c.host_store())
+                {
                     for cell in store.iter() {
                         visit_descr(&*cell.descr);
                     }
@@ -3844,8 +3847,9 @@ impl<M: Clone> MetaInterp<M> {
                     // root and bridge guard pools are roots for the token's
                     // lifetime. A minor visit of a published pool comes from the
                     // remembered set (`remember_const_pool`).
-                    // Dynasm registers `FailDescrStore` (shared via
-                    // `Arc`, not cloned), cranelift and wasm `Vec<DescrRef>`;
+                    // Dynasm registers `FailDescrCells` (host cells walked
+                    // here, GC cells traced by `fail_descr_cell_type_info`'s
+                    // custom trace), cranelift and wasm `Vec<DescrRef>`;
                     // the other tracer kinds (GcTables) are rooted through
                     // the gcreftracer registry.
                     for token in &tokens {
@@ -3857,7 +3861,11 @@ impl<M: Clone> MetaInterp<M> {
                                 let pool = descr.as_fail_descr().and_then(|fd| fd.rd_consts_pool());
                                 visit_pool(pool, generation, &mut visitor);
                             };
-                            if let Some(store) = tracer.downcast_ref::<majit_ir::FailDescrStore>() {
+                            // GC cells are NOT visited here: their type's custom trace visits `rd_numb` / `rd_consts` when the GcTable roots them.
+                            if let Some(store) = tracer
+                                .downcast_ref::<majit_backend::fail_descr_cell::FailDescrCells>()
+                                .and_then(|c| c.host_store())
+                            {
                                 for cell in store.iter() {
                                     visit_descr(&*cell.descr);
                                 }
@@ -34405,9 +34413,9 @@ mod tests {
         let clt = token.compiled_loop_token_expect();
         let mut store = majit_ir::FailDescrStore::with_capacity(1);
         store.push(descr.clone());
-        clt.asmmemmgr_gcreftracers
-            .lock()
-            .push(Arc::new(store) as Arc<dyn std::any::Any + Send + Sync>);
+        clt.asmmemmgr_gcreftracers.lock().push(Arc::new(
+            majit_backend::fail_descr_cell::FailDescrCells::Host(store),
+        ) as Arc<dyn std::any::Any + Send + Sync>);
         let mut meta = MetaInterp::<()>::new(1);
         meta.staticdata.memory_manager.keep_loop_alive(&token);
 
@@ -34474,9 +34482,9 @@ mod tests {
         let clt = source.compiled_loop_token_expect();
         let mut store = majit_ir::FailDescrStore::with_capacity(1);
         store.push(descr.clone());
-        clt.asmmemmgr_gcreftracers
-            .lock()
-            .push(Arc::new(store) as Arc<dyn std::any::Any + Send + Sync>);
+        clt.asmmemmgr_gcreftracers.lock().push(Arc::new(
+            majit_backend::fail_descr_cell::FailDescrCells::Host(store),
+        ) as Arc<dyn std::any::Any + Send + Sync>);
         let mut template = MetaInterp::<()>::new(1);
 
         set_extra_root_walk_kind(ExtraRootWalkKind::Major);
@@ -34756,9 +34764,9 @@ mod tests {
         let clt = token.compiled_loop_token_expect();
         let mut store = majit_ir::FailDescrStore::with_capacity(1);
         store.push(descr.clone());
-        clt.asmmemmgr_gcreftracers
-            .lock()
-            .push(Arc::new(store) as Arc<dyn std::any::Any + Send + Sync>);
+        clt.asmmemmgr_gcreftracers.lock().push(Arc::new(
+            majit_backend::fail_descr_cell::FailDescrCells::Host(store),
+        ) as Arc<dyn std::any::Any + Send + Sync>);
         let mut meta = MetaInterp::<()>::new(1);
         meta.staticdata.memory_manager.keep_loop_alive(&token);
 

@@ -5,7 +5,6 @@
 //! descr is a `compile.py` `ResumeGuardDescr.rd_numb` holder still
 //! marks the payload.
 
-use majit_backend::jitframe::jitframe_type_info;
 use majit_gc::GcAllocator;
 use majit_gc::collector::MiniMarkGC;
 use majit_gc::gc_sync;
@@ -17,8 +16,7 @@ fn install() {
     majit_gc::shadow_stack::register_mutator();
     gc_sync::register_thread();
     gc_sync::gc_op(|gc| {
-        let jitframe_tid = gc.register_type(jitframe_type_info());
-        gc.set_jitframe_type_id(jitframe_tid);
+        majit_backend::jitframe::register_jitframe_gc_types(gc);
         register_trace_ops_gc_type(gc);
     });
     majit_metainterp::install_active_backend_gc_standalone();

@@ -1153,6 +1153,9 @@ pub struct MiniMarkGC {
     /// The registered `JITFRAME` type, once the frontend has named it
     /// (`GcAllocator::set_jitframe_type_id`).
     jitframe_type_id: Option<u32>,
+    /// The registered fail-descr cell type, once the frontend has named it
+    /// (`GcAllocator::set_fail_descr_cell_type_id`).
+    fail_descr_cell_type_id: Option<u32>,
     /// Root set.
     pub roots: RootSet,
     /// incminimark.py:344 `old_objects_pointing_to_young = AddressStack()`.
@@ -1549,6 +1552,7 @@ impl MiniMarkGC {
             oldgen: OldGen::new(),
             types: TypeRegistry::new(),
             jitframe_type_id: None,
+            fail_descr_cell_type_id: None,
             roots: RootSet::new(),
             old_objects_pointing_to_young: Vec::new(),
             pending_gc_tables: Vec::new(),
@@ -11825,6 +11829,18 @@ impl GcAllocator for MiniMarkGC {
         self.jitframe_type_id
     }
 
+    fn set_fail_descr_cell_type_id(&mut self, id: u32) {
+        assert!(
+            (id as usize) < self.types.len(),
+            "fail-descr-cell type id {id} is not registered on this collector"
+        );
+        self.fail_descr_cell_type_id = Some(id);
+    }
+
+    fn fail_descr_cell_type_id(&self) -> Option<u32> {
+        self.fail_descr_cell_type_id
+    }
+
     /// gc.py `GcLLDescr_framework.supports_guard_gc_type = True`.
     /// MiniMarkGC owns a `TypeRegistry` that materializes a `TYPE_INFO`
     /// table on demand, so the framework-equivalent flag is always
@@ -19978,6 +19994,54 @@ cache size\t: 8192 kB\n";
 
         gc.do_collect_oldgen_nonmoving();
         assert_eq!(RUNS.load(Ordering::Relaxed), 1);
+        assert_eq!(gc.oldgen.object_count(), 0);
+    }
+
+    /// `encode_type_shape` / `special_funcptr_for_type`: a type may carry both
+    /// `custom_trace` and `old_style_finalizer`. `deal_with_objects_with_finalizers`
+    /// keeps children reachable through the hook until the finalizer has run.
+    #[test]
+    fn old_style_finalizer_with_custom_trace_keeps_children_until_finalized() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static RUNS: AtomicUsize = AtomicUsize::new(0);
+        unsafe fn finalizer(_obj_addr: usize) {
+            RUNS.fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe fn custom_trace(obj_addr: usize, f: &mut dyn FnMut(*mut GcRef)) {
+            f(obj_addr as *mut GcRef);
+        }
+
+        RUNS.store(0, Ordering::Relaxed);
+        let mut gc = test_gc(4096);
+        let word = std::mem::size_of::<GcRef>();
+        let parent_tid = gc.register_type(
+            TypeInfo::with_custom_trace(word, custom_trace).with_old_style_finalizer_fn(finalizer),
+        );
+        let child_tid = gc.register_type(TypeInfo::simple(16));
+        assert!(gc.types.get(parent_tid).gc_ptr_offsets.is_empty());
+        assert!(gc.types.get(parent_tid).custom_trace.is_some());
+        assert!(gc.types.get(parent_tid).old_style_finalizer.is_some());
+
+        let parent = gc.alloc_with_type(parent_tid, word);
+        assert!(!gc.is_in_nursery(parent.0));
+        let child = gc.alloc_with_type(child_tid, 16);
+        unsafe {
+            *(parent.0 as *mut GcRef) = child;
+        }
+        gc.do_write_barrier(parent);
+
+        gc.do_collect_full();
+        assert_eq!(RUNS.load(Ordering::Relaxed), 1);
+        assert!(gc.is_managed_heap_object(parent.0));
+        let child_after = unsafe { *(parent.0 as *const GcRef) };
+        assert!(gc.is_managed_heap_object(child_after.0));
+        assert_eq!(gc.oldgen.object_count(), 2);
+
+        gc.do_collect_full();
+        assert_eq!(RUNS.load(Ordering::Relaxed), 1);
+        assert!(!gc.is_managed_heap_object(parent.0));
+        assert!(!gc.is_managed_heap_object(child_after.0));
         assert_eq!(gc.oldgen.object_count(), 0);
     }
 

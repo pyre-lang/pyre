@@ -14491,7 +14491,7 @@ fn abort_blackhole_restore_banks<'a>(
 /// First non-finish fail descr at `fail_index` on the compiled token.
 /// Walks `asmmemmgr_gcreftracers` the way `assembler.py
 /// get_asmmemmgr_gcreftracers` keeps the descrs: dynasm registers a
-/// `FailDescrStore`, cranelift a `Vec<DescrRef>`.
+/// `FailDescrCells`, cranelift a `Vec<DescrRef>`.
 #[cfg(test)]
 pub(crate) fn compiled_token_guard_descr(
     token: &majit_backend::JitCellToken,
@@ -14500,12 +14500,20 @@ pub(crate) fn compiled_token_guard_descr(
     let clt = token.compiled_loop_token_expect();
     let tracers = clt.asmmemmgr_gcreftracers.lock();
     for tracer in tracers.iter() {
-        if let Some(store) = tracer.downcast_ref::<majit_ir::FailDescrStore>() {
-            if let Some(descr) = store.iter().enumerate().find_map(|(idx, cell)| {
-                (idx as u32 == fail_index
-                    && cell.descr.as_fail_descr().is_some_and(|fd| !fd.is_finish()))
-                .then(|| cell.descr.clone())
-            }) {
+        if let Some(cells) = tracer.downcast_ref::<majit_backend::fail_descr_cell::FailDescrCells>()
+        {
+            let mut idx = 0u32;
+            let mut found = None;
+            cells.for_each_descr(|descr| {
+                if found.is_none()
+                    && idx == fail_index
+                    && descr.as_fail_descr().is_some_and(|fd| !fd.is_finish())
+                {
+                    found = Some(descr.clone());
+                }
+                idx += 1;
+            });
+            if let Some(descr) = found {
                 return descr;
             }
         } else if let Some(descrs) = tracer.downcast_ref::<Vec<majit_ir::DescrRef>>()

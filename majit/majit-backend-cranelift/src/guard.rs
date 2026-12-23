@@ -88,11 +88,11 @@ pub struct BridgeData {
     /// pairs each GuardInfo with this vector; runtime identity is the
     /// `jf_descr` descr (`llmodel.py get_latest_descr`).
     pub fail_descrs: Box<[DescrRef]>,
-    /// Position-aligned `FailDescrCell` wrappers (see
+    /// The `FailDescrCells` this function's guards bake (see
     /// `CompiledLoop::fail_descr_cells`).  Each cell pins the strong
     /// refcount the JIT-baked `jf_descr` address relies on for
     /// `Arc::from_raw` recovery (`majit_ir::recover_fail_descr_cell`).
-    pub fail_descr_cells: Arc<[Box<majit_ir::FailDescrCell>]>,
+    pub fail_descr_cells: Arc<majit_backend::fail_descr_cell::FailDescrCells>,
     /// Number of input arguments the bridge expects.
     /// Set to parent guard's fail_arg count (not optimizer-reduced count)
     /// so execute_bridge passes all parent outputs and indices align.

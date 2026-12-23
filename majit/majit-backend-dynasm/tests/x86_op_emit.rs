@@ -119,8 +119,7 @@ fn gc_world(token_id: u64) -> (GcWorld, JitCellToken) {
 
     let mut backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
-    let jitframe_tid = gc.register_type(majit_backend::jitframe::jitframe_type_info());
-    majit_gc::GcAllocator::set_jitframe_type_id(&mut gc, jitframe_tid);
+    majit_backend::jitframe::register_jitframe_gc_types(&mut gc);
     backend.set_gc_allocator(Box::new(gc));
     let token = JitCellToken::new(token_id as i64);
     (
@@ -2502,8 +2501,7 @@ fn backend_with_call_assembler_layout() -> DynasmBackend {
         JF_FRAME_OFS, JF_GUARD_EXC_OFS, JF_SAVEDATA_OFS, JITFRAME_FIXED_SIZE, LENGTHOFS, SIGN_SIZE,
     };
     let mut gc = majit_gc::collector::MiniMarkGC::new();
-    let jitframe_tid = gc.register_type(majit_backend_dynasm::jitframe::jitframe_type_info());
-    majit_gc::GcAllocator::set_jitframe_type_id(&mut gc, jitframe_tid);
+    let jitframe_tid = majit_backend::jitframe::register_jitframe_gc_types(&mut gc);
     let mut backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     backend.set_gc_allocator(Box::new(gc));
@@ -2929,8 +2927,7 @@ fn wb_backend(mut gc: MiniMarkGC) -> DynasmBackend {
     // is installed, so the helpers are built again at `compile_loop`.
     backend.set_gc_allocator(Box::new(majit_backend::jitframe::HostHeapGc));
     backend.attach_default_test_descrs();
-    let jitframe_tid = gc.register_type(majit_backend::jitframe::jitframe_type_info());
-    majit_gc::GcAllocator::set_jitframe_type_id(&mut gc, jitframe_tid);
+    majit_backend::jitframe::register_jitframe_gc_types(&mut gc);
     backend.set_gc_allocator(Box::new(gc));
     backend
 }

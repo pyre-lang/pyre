@@ -727,6 +727,11 @@ pub const JITFRAME_GC_TYPE_ID: u32 = 3;
 /// The struct lives in `majit_backend`, which cannot depend on `pyre_object`.
 pub static JITFRAME_GC_TYPE_ID_CELL: pyre_object::lltype::TypeIdCell =
     pyre_object::lltype::TypeIdCell::with(JITFRAME_GC_TYPE_ID);
+/// `gctypelayout.py` `TypeLayoutBuilder.get_type_id` identity for the
+/// fail-descr MiniMark cell (`assembler.py get_gcref_from_faildescr`).
+/// The struct lives in `majit_backend`, which cannot depend on `pyre_object`.
+pub static FAIL_DESCR_CELL_GC_TYPE_ID_CELL: pyre_object::lltype::TypeIdCell =
+    pyre_object::lltype::TypeIdCell::auto();
 /// GC type id for JitVirtualRef (virtualref.py — JIT_VIRTUAL_REF).
 pub const VREF_GC_TYPE_ID: u32 = 4;
 /// `gctypelayout.py` `TypeLayoutBuilder.get_type_id` identity for JIT_VIRTUAL_REF.

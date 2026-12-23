@@ -291,8 +291,7 @@ impl Fixture {
         let probe_tid = gc.register_type(majit_gc::TypeInfo::simple(PROBE_SIZE));
         // jitframe.py — the frame is a nursery object traced through
         // `jf_gcmap`; a collector with a type table must carry JITFRAME.
-        let jitframe_tid = gc.register_type(majit_backend::jitframe::jitframe_type_info());
-        majit_gc::GcAllocator::set_jitframe_type_id(&mut gc, jitframe_tid);
+        majit_backend::jitframe::register_jitframe_gc_types(&mut gc);
         let mut allocated = [GcRef(0); PROBE_COUNT];
         for (index, slot) in allocated.iter_mut().enumerate() {
             let obj = gc.alloc_with_type(probe_tid, PROBE_SIZE);
@@ -574,8 +573,7 @@ struct CollectorBackend {
 impl CollectorBackend {
     fn new() -> Self {
         let mut gc = majit_gc::collector::MiniMarkGC::new();
-        let jitframe_tid = gc.register_type(majit_backend::jitframe::jitframe_type_info());
-        majit_gc::GcAllocator::set_jitframe_type_id(&mut gc, jitframe_tid);
+        majit_backend::jitframe::register_jitframe_gc_types(&mut gc);
         let backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
         backend.set_gc_allocator(Box::new(gc));
@@ -700,5 +698,130 @@ fn raw_guard_exit_word_slot_root() {
         majit_gc::shadow_stack::depth(),
         depth0,
         "dropping the raw-guard DeadFrame must pop its word-stack slot"
+    );
+}
+
+/// Three majors: one may finish a cycle already in progress, one runs the
+/// cell's old-style finalizer, one frees the finalized block.
+fn collect_majors() {
+    for _ in 0..3 {
+        majit_gc::collect_full();
+    }
+}
+
+/// `jitframe.py jitframe_trace` keeps `jf_descr` alive after
+/// `llmodel.py free_loop_and_bridges` released the loop, and the descr is
+/// released once the frame is gone too.
+#[test]
+fn guard_deadframe_outlives_its_token_under_a_collector() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
+    let _serial = SERIAL.lock();
+    let cpu = CollectorBackend::new();
+    let descr = majit_backend::make_resume_guard_descr_typed(vec![Type::Int, Type::Int]);
+    let weak = Arc::downgrade(&descr);
+    let descr_id = majit_ir::descr_identity(&descr);
+    let token = JitCellToken::new(5103);
+    {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
+        let inputargs = vec![
+            InputArg::from_type_rc(Type::Int, 0),
+            InputArg::from_type_rc(Type::Int, 1),
+        ];
+        let guard = Op::new(OpCode::GuardTrue, &[rb(OpRef::input_arg_int(0))]);
+        guard.pos().set(OpRef::void_op(2));
+        guard.set_fail_arg_types(vec![Type::Int, Type::Int]);
+        guard.setfailargs(vec![rb(OpRef::input_arg_int(0)), rb(OpRef::input_arg_int(1))].into());
+        guard.setdescr(descr);
+        let finish = Op::new(OpCode::Finish, &[rb(OpRef::const_int(1))]);
+        finish.pos().set(OpRef::void_op(3));
+        finish.setdescr(
+            cpu.backend
+                .attached_done_with_this_frame_descr(Type::Int)
+                .expect("attached DoneWithThisFrameDescrInt"),
+        );
+        let ops: Vec<OpRc> = vec![guard, finish].into_iter().map(OpRc::new).collect();
+        common::rebind_trace_arg_boxes(&inputargs, &ops);
+        cpu.backend
+            .compile_loop(&inputargs, &ops, &token)
+            .expect("compile_loop");
+    }
+    let frame = cpu
+        .backend
+        .execute_token(&token, &[Value::Int(0), Value::Int(7777)]);
+    assert!(
+        frame.as_jitframe().is_some(),
+        "the frame must be a GC frame"
+    );
+
+    drop(token);
+    collect_majors();
+    assert_eq!(
+        majit_ir::descr_identity(&cpu.backend.get_latest_descr_arc(&frame)),
+        descr_id,
+        "the deadframe must still name its guard's descr after the loop is freed"
+    );
+    assert_eq!(cpu.backend.get_int_value(&frame, 1), 7777);
+
+    drop(frame);
+    collect_majors();
+    assert!(
+        weak.upgrade().is_none(),
+        "the finalized cell must release the guard descr"
+    );
+}
+
+/// A FINISH descr that is not an attached singleton is still a fail-descr
+/// cell. `llmodel.py free_loop_and_bridges` releases it once the deadframe
+/// is gone too.
+#[test]
+fn plain_finish_descr_is_released_with_its_loop() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
+    let _serial = SERIAL.lock();
+    let cpu = CollectorBackend::new();
+    let descr = majit_ir::descr::make_finish_descr(0, vec![Type::Int]);
+    let weak = Arc::downgrade(&descr);
+    let descr_id = majit_ir::descr_identity(&descr);
+    let token = JitCellToken::new(5104);
+    {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
+        let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
+        let add_op = Op::new(
+            OpCode::IntAdd,
+            &[rb(OpRef::input_arg_int(0)), rb(OpRef::const_int(1))],
+        );
+        add_op.pos().set(OpRef::int_op(1));
+        let finish = Op::new(OpCode::Finish, &[rb(OpRef::int_op(1))]);
+        finish.pos().set(OpRef::void_op(2));
+        finish.set_fail_arg_types(vec![Type::Int]);
+        finish.setfailargs(vec![rb(OpRef::int_op(1))].into());
+        finish.setdescr(descr);
+        let ops: Vec<OpRc> = vec![add_op, finish].into_iter().map(OpRc::new).collect();
+        common::rebind_trace_arg_boxes(&inputargs, &ops);
+        cpu.backend
+            .compile_loop(&inputargs, &ops, &token)
+            .expect("compile_loop");
+    }
+    let frame = cpu.backend.execute_token(&token, &[Value::Int(41)]);
+    assert!(
+        frame.as_jitframe().is_some(),
+        "the frame must be a GC frame"
+    );
+
+    drop(token);
+    collect_majors();
+    assert_eq!(
+        majit_ir::descr_identity(&cpu.backend.get_latest_descr_arc(&frame)),
+        descr_id,
+        "the deadframe must still name its finish descr after the loop is freed"
+    );
+    assert_eq!(cpu.backend.get_int_value(&frame, 0), 42);
+
+    drop(frame);
+    collect_majors();
+    assert!(
+        weak.upgrade().is_none(),
+        "the finalized cell must release the finish descr"
     );
 }

@@ -2571,7 +2571,7 @@ impl DynasmBackend {
         Arc::clone(&self.descr_attachments)
     }
 
-    /// Pin a newly compiled loop/bridge's baked `FailDescrCell`s on the
+    /// Pin a newly compiled loop/bridge's baked fail-descr cells on the
     /// owning CLT.  Called after every `compile_loop` / `compile_bridge`
     /// returns so `recover_fail_descr_cell` can safely recover a descr
     /// even when a bridge JUMPs into another compiled loop and that
@@ -2579,17 +2579,17 @@ impl DynasmBackend {
     /// token.
     ///
     /// Lifetime root: `token.compiled_loop_token.asmmemmgr_gcreftracers`
-    /// (`model.py:294`, `llsupport/assembler.py get_asmmemmgr_gcreftracers`  allow-line-citation
-    /// `get_asmmemmgr_gcreftracers`).  Pushes one tracer per
-    /// `register_fail_descrs` call mirroring
-    /// `assembler.py:822 gcreftracers.append(tracer)`; the tracer owns
-    /// the cell `Arc`s for the lifetime of the compiled loop so the
-    /// `FailDescrCell` addresses baked into machine code stay live until
+    /// (`model.py`, `llsupport/assembler.py get_asmmemmgr_gcreftracers`).
+    /// Pushes one tracer per `register_fail_descrs` call mirroring
+    /// `assembler.py gcreftracers.append(tracer)`. Under a collector the
+    /// tracer owns the sealed `GcTable` that roots the MiniMark cells
+    /// (`gcreftracer.py`); without one it owns the host cells. The
+    /// addresses baked into machine code stay live until
     /// `free_loop_and_bridges` drops the CLT (`llmodel.py`).
     pub fn register_fail_descrs(
         &self,
         token: &majit_backend::JitCellToken,
-        cells: &Arc<majit_ir::FailDescrStore>,
+        cells: &Arc<majit_backend::fail_descr_cell::FailDescrCells>,
     ) {
         // `assembler.py:820-823` parity: each call appends one tracer.
         // `clt.asmmemmgr_gcreftracers` is the sole lifetime root for the
@@ -3654,6 +3654,7 @@ impl Backend for DynasmBackend {
             &prepared_ops,
         );
         asm.lifetime_scratch = self.take_lifetime_scratch();
+        asm.fail_descr_cell_type_id = self.facts().fail_descr_cell_type_id();
         // `assembler.py assemble_loop`: `reserve_gcref_table(allgcrefs)`
         // opens the code block with one word per reference constant, and
         // `patch_gcref_table` fills them in once the block is materialized.
@@ -3695,15 +3696,15 @@ impl Backend for DynasmBackend {
         // guard op (unified descr), so the write lands on the
         // same `ResumeGuardDescr` Arc upstream targets.
         if let Some(clt) = token.compiled_loop_token() {
-            for descr in compiled.fail_descrs.iter() {
+            compiled.fail_descrs.for_each_descr(|descr| {
                 if !descr.is_resume_guard() {
-                    continue;
+                    return;
                 }
                 if let Some(fd) = descr.as_fail_descr() {
                     fd.set_rd_loop_token_clt(std::sync::Arc::clone(&clt)
                         as std::sync::Arc<dyn std::any::Any + Send + Sync>);
                 }
-            }
+            });
         }
 
         // `rpython/jit/backend/x86/assembler.py:513-526` initializes the
@@ -3993,6 +3994,7 @@ impl Backend for DynasmBackend {
             &prepared_ops,
         );
         asm.lifetime_scratch = self.take_lifetime_scratch();
+        asm.fail_descr_cell_type_id = self.facts().fail_descr_cell_type_id();
         // `assembler.py assemble_bridge`: `reserve_gcref_table(allgcrefs)`
         // opens the bridge's own code block (same as compile_loop).
         asm.reserve_gcref_table(gcrefs.len());
@@ -4106,15 +4108,15 @@ impl Backend for DynasmBackend {
         // sibling `compile_loop` site for the parity rationale on the
         // `is_resume_guard()` predicate (`compile.py:185`).
         if let Some(clt) = original_token.compiled_loop_token() {
-            for descr in compiled.fail_descrs.iter() {
+            compiled.fail_descrs.for_each_descr(|descr| {
                 if !descr.is_resume_guard() {
-                    continue;
+                    return;
                 }
                 if let Some(fd) = descr.as_fail_descr() {
                     fd.set_rd_loop_token_clt(std::sync::Arc::clone(&clt)
                         as std::sync::Arc<dyn std::any::Any + Send + Sync>);
                 }
-            }
+            });
         }
 
         let clt = original_token.compiled_loop_token_expect();
@@ -5392,9 +5394,7 @@ mod tests {
     /// `jitframe.py` — the `JITFRAME` shape a collector with a type table must
     /// carry before `check_jitframe_descr` lets it be installed.
     fn register_jitframe_type(gc: &mut MiniMarkGC) -> u32 {
-        let id = gc.register_type(majit_backend::jitframe::jitframe_type_info());
-        majit_gc::GcAllocator::set_jitframe_type_id(gc, id);
-        id
+        majit_backend::jitframe::register_jitframe_gc_types(gc)
     }
 
     fn install_call_assembler_test_layout(jitframe_tid: u32) {
@@ -6248,7 +6248,7 @@ mod tests {
             ..GcConfig::default()
         });
         gc.register_type(TypeInfo::simple(16));
-        let jitframe_tid = gc.register_type(majit_backend::jitframe::jitframe_type_info());
+        let jitframe_tid = majit_backend::jitframe::register_jitframe_gc_types(&mut gc);
         let payload_tid = gc.register_type(TypeInfo::simple(16));
         let wrong_tid = gc.register_type(TypeInfo::simple(16));
         let payload = gc.alloc_with_type(payload_tid, 16);
@@ -6256,8 +6256,6 @@ mod tests {
 
         let payload_vtable: usize = 0x4444_6600;
         majit_gc::GcAllocator::register_vtable_for_type(&mut gc, payload_vtable, payload_tid);
-
-        majit_gc::GcAllocator::set_jitframe_type_id(&mut gc, jitframe_tid);
         install_call_assembler_test_layout(jitframe_tid);
         install_test_libc_jitframe_tracer();
 
@@ -6357,7 +6355,7 @@ mod tests {
             ..GcConfig::default()
         });
         gc.register_type(TypeInfo::simple(16));
-        let jitframe_tid = gc.register_type(majit_backend::jitframe::jitframe_type_info());
+        let jitframe_tid = majit_backend::jitframe::register_jitframe_gc_types(&mut gc);
         let payload_tid = gc.register_type(TypeInfo::simple(16));
         let wrong_tid = gc.register_type(TypeInfo::simple(16));
         let payload = gc.alloc_with_type(payload_tid, 16);
@@ -6365,7 +6363,6 @@ mod tests {
         let wrong_vtable: usize = 0x2222_4400;
         majit_gc::GcAllocator::register_vtable_for_type(&mut gc, wrong_vtable, wrong_tid);
 
-        majit_gc::GcAllocator::set_jitframe_type_id(&mut gc, jitframe_tid);
         install_call_assembler_test_layout(jitframe_tid);
         install_test_libc_jitframe_tracer();
 
@@ -6462,7 +6459,7 @@ mod tests {
             ..GcConfig::default()
         });
         gc.register_type(TypeInfo::simple(16));
-        let jitframe_tid = gc.register_type(majit_backend::jitframe::jitframe_type_info());
+        let jitframe_tid = majit_backend::jitframe::register_jitframe_gc_types(&mut gc);
         let frame_tid = gc.register_type(TypeInfo::simple(24));
         let other_tid = gc.register_type(TypeInfo::simple(16));
         let wrong_tid = gc.register_type(TypeInfo::simple(16));
@@ -6477,7 +6474,6 @@ mod tests {
         let wrong_vtable: usize = 0x3333_5500;
         majit_gc::GcAllocator::register_vtable_for_type(&mut gc, wrong_vtable, wrong_tid);
 
-        majit_gc::GcAllocator::set_jitframe_type_id(&mut gc, jitframe_tid);
         install_call_assembler_test_layout(jitframe_tid);
         install_test_libc_jitframe_tracer();
 
@@ -6834,11 +6830,10 @@ mod tests {
             ..GcConfig::default()
         });
         gc.register_type(TypeInfo::simple(16));
-        let jitframe_tid = gc.register_type(majit_backend::jitframe::jitframe_type_info());
+        let jitframe_tid = majit_backend::jitframe::register_jitframe_gc_types(&mut gc);
         let payload_tid = gc.register_type(TypeInfo::simple(16));
         let payload = gc.alloc_with_type(payload_tid, 16);
 
-        majit_gc::GcAllocator::set_jitframe_type_id(&mut gc, jitframe_tid);
         install_call_assembler_test_layout(jitframe_tid);
         install_test_libc_jitframe_tracer();
 
@@ -6892,10 +6887,9 @@ mod tests {
             large_object_threshold: 1024,
             ..GcConfig::default()
         });
-        let jitframe_tid = gc.register_type(majit_backend::jitframe::jitframe_type_info());
+        let jitframe_tid = majit_backend::jitframe::register_jitframe_gc_types(&mut gc);
         let payload_tid = gc.register_type(TypeInfo::simple(16));
 
-        majit_gc::GcAllocator::set_jitframe_type_id(&mut gc, jitframe_tid);
         install_call_assembler_test_layout(jitframe_tid);
         TEST_HELPER_ALLOC_TYPE_ID.store(payload_tid, Ordering::Relaxed);
 
@@ -6944,10 +6938,9 @@ mod tests {
             large_object_threshold: 1024,
             ..GcConfig::default()
         });
-        let jitframe_tid = gc.register_type(majit_backend::jitframe::jitframe_type_info());
+        let jitframe_tid = majit_backend::jitframe::register_jitframe_gc_types(&mut gc);
         let payload_tid = gc.register_type(TypeInfo::simple(16));
 
-        majit_gc::GcAllocator::set_jitframe_type_id(&mut gc, jitframe_tid);
         install_call_assembler_test_layout(jitframe_tid);
         TEST_HELPER_ALLOC_TYPE_ID.store(payload_tid, Ordering::Relaxed);
 

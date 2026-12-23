@@ -30,6 +30,12 @@ pub struct TypeInfoLayout {
 
 /// `GCData.CUSTOM_DATA_STRUCT` materialized behind
 /// [`TypeInfoLayout::customdata`].
+///
+/// `encode_type_shape` writes `special_funcptr_for_type`'s `destructor` into
+/// `customfunc`, then overwrites it with `old_style_finalizer` when present.
+/// `custom_trace` is not stored here: `_has_got_custom_trace` only ORs
+/// `T_HAS_CUSTOM_TRACE | T_HAS_GCPTR`, and the collector dispatches the hook
+/// from `TypeInfo.custom_trace`.
 #[repr(C)]
 #[derive(Copy, Clone, Default)]
 pub struct CustomDataLayout {
@@ -244,7 +250,8 @@ impl TypeEntry {
 /// ```python
 ///   infobits = index
 ///   if len(offsets) > 0: infobits |= T_HAS_GCPTR
-///   if has custom trace: infobits |= T_HAS_CUSTOM_TRACE / T_HAS_OLDSTYLE_FINALIZER
+///   if has custom trace: infobits |= T_HAS_CUSTOM_TRACE | T_HAS_GCPTR
+///   if old_style_finalizer: infobits |= T_HAS_OLDSTYLE_FINALIZER
 ///   if varsize: infobits |= T_IS_VARSIZE
 ///   if varsize array of gc ptrs: infobits |= T_IS_GCARRAY_OF_GCPTR
 ///   if varsize has gc ptrs: infobits |= T_HAS_GCPTR_IN_VARSIZE | T_HAS_GCPTR
@@ -261,9 +268,9 @@ pub fn encode_type_shape(info: &TypeInfo, index: u32) -> usize {
         infobits |= TypeInfoLayout::T_HAS_GCPTR;
     }
     // `encode_type_shape` customdata / destructor / oldstyle finalizer /
-    // memory pressure. `custom_trace` selects T_HAS_CUSTOM_TRACE
-    // (info.py `q_has_custom_trace`); `old_style_finalizer` selects its own
-    // mutually-exclusive bit below.
+    // memory pressure. `_has_got_custom_trace` ORs T_HAS_CUSTOM_TRACE |
+    // T_HAS_GCPTR; `old_style_finalizer` is a separate infobit and may
+    // coexist (`special_funcptr_for_type` returns both keys).
     if info.custom_trace.is_some() {
         infobits |= TypeInfoLayout::T_HAS_CUSTOM_TRACE;
         // jitframe.py registers JITFRAME via custom_trace and is also
@@ -441,9 +448,11 @@ pub struct TypeInfo {
     /// inside one variable-size item.  A plain `GcArray(GcRef)` is `[0]`; an
     /// array of structs may contain several entries at non-zero offsets.
     pub var_gc_ptr_offsets: Vec<usize>,
-    /// RPython `rgc.register_custom_trace_hook` parity.
-    /// `GCBase._trace_slow_path` runs this when `has_custom_trace`;
-    /// `GCBase.trace` still walks `offsets_to_gc_pointers` afterwards.
+    /// `rgc.register_custom_trace_hook` / `special_funcptr_for_type`'s
+    /// `custom_trace` key. `GCBase._trace_slow_path` runs this when
+    /// `has_custom_trace`; `GCBase.trace` still walks
+    /// `offsets_to_gc_pointers` afterwards. Not stored in `customfunc`
+    /// (`encode_type_shape`).
     pub custom_trace: Option<CustomTraceFn>,
     /// `TypeRegistry::register` merges the parent's fixed
     /// `gc_ptr_offsets` into this object subclass even when
@@ -526,10 +535,12 @@ pub struct TypeInfo {
     /// payloads owning non-GC heap memory get their drop glue run. See
     /// [`DestructorFn`].
     pub destructor: Option<DestructorFn>,
-    /// `gctypelayout.py`'s `old_style_finalizer` custom function. Unlike a
-    /// lightweight destructor, this may run arbitrary code and resurrect its
-    /// object. IncrementalMiniMark therefore allocates the object old and
-    /// queues the callback until `GCBase.execute_finalizers`.
+    /// `special_funcptr_for_type`'s `old_style_finalizer` key, stored in
+    /// `customfunc` by `encode_type_shape` (overwriting a light destructor).
+    /// Unlike a lightweight destructor, this may run arbitrary code and
+    /// resurrect its object. IncrementalMiniMark therefore allocates the
+    /// object old and queues the callback until `GCBase.execute_finalizers`.
+    /// May coexist with `custom_trace`.
     pub old_style_finalizer: Option<DestructorFn>,
     /// `gctypelayout.get_memory_pressure_ofs(TYPE)` parity. `Some(offset)`
     /// marks a fixed-size type carrying the inherited
@@ -619,13 +630,14 @@ impl TypeInfo {
     }
 
     /// Attach an old-style finalizer to another fixed-size type layout.
+    ///
+    /// `gctypelayout.encode_type_shape` / `special_funcptr_for_type` keep
+    /// `old_style_finalizer` and `custom_trace` under separate keys, so a type
+    /// may carry both. `customfunc` holds only the destructor / old-style
+    /// finalizer (old-style wins).
     pub fn with_old_style_finalizer_fn(mut self, finalizer: DestructorFn) -> Self {
         assert_eq!(self.item_size, 0, "finalizer types must be fixed-size");
         assert!(!self.is_weakref, "a finalizer type cannot be a weakref");
-        assert!(
-            self.custom_trace.is_none(),
-            "an old-style finalizer cannot share the custom function slot"
-        );
         assert!(
             self.destructor.is_none(),
             "a type cannot have both a light and an old-style finalizer"
@@ -861,6 +873,8 @@ impl TypeInfo {
 
     /// `object_subclass` variant for instances whose GC references are
     /// discovered by a custom trace hook rather than fixed inline offsets.
+    /// The hook is the `special_funcptr_for_type` `custom_trace` key, not
+    /// `customfunc`.
     pub fn object_subclass_with_custom_trace(
         size: usize,
         parent_typeid: u32,
@@ -1048,7 +1062,11 @@ impl TypeInfo {
 
     /// Create a type info with a custom trace hook (fixed-size).
     ///
-    /// RPython parity: `rgc.register_custom_trace_hook(TYPE, trace_fn)`.
+    /// `rgc.register_custom_trace_hook` / `special_funcptr_for_type` record
+    /// the hook under the `custom_trace` key; `encode_type_shape` does not
+    /// store it in `customfunc`. Compose with
+    /// [`Self::with_old_style_finalizer_fn`] when the type also has an
+    /// old-style finalizer.
     pub fn with_custom_trace(size: usize, trace_fn: CustomTraceFn) -> Self {
         TypeInfo {
             size,
@@ -1077,8 +1095,9 @@ impl TypeInfo {
 
     /// Create a varsize type info with a custom trace hook.
     ///
-    /// RPython parity: `rgc.register_custom_trace_hook` on a
-    /// `GcStruct(..., Array(Signed))` — e.g. JITFRAME.
+    /// `rgc.register_custom_trace_hook` / `special_funcptr_for_type` on a
+    /// `GcStruct(..., Array(Signed))` — e.g. JITFRAME. The hook is not stored
+    /// in `customfunc` (`encode_type_shape`).
     pub fn varsize_with_custom_trace(
         base_size: usize,
         item_size: usize,
@@ -1330,14 +1349,14 @@ impl TypeRegistry {
                 || info.old_style_finalizer.is_some()
                 || info.memory_pressure_offset.is_some()
             {
-                // Pyre permits its Rust-side custom tracer and lightweight
-                // destructor side channels to coexist.  Upstream has one
-                // CUSTOM_FUNC slot; when T_HAS_CUSTOM_TRACE is set, materialize
-                // that function and retain destructor dispatch on TypeInfo.
+                // `encode_type_shape`: `customdata.customfunc = fptrs["destructor"]`,
+                // then overwritten by `fptrs["old_style_finalizer"]`.
+                // `special_funcptr_for_type` returns `custom_trace` under a
+                // separate key; `_has_got_custom_trace` only ORs
+                // `T_HAS_CUSTOM_TRACE | T_HAS_GCPTR`.
                 let customfunc = info
-                    .custom_trace
+                    .old_style_finalizer
                     .map(|f| f as usize)
-                    .or_else(|| info.old_style_finalizer.map(|f| f as usize))
                     .or_else(|| info.destructor.map(|f| f as usize))
                     .unwrap_or(0);
                 let data = Box::new(CustomDataLayout {
@@ -1757,6 +1776,36 @@ mod tests {
             custom.customfunc,
             materialized_old_style_finalizer as *const () as usize
         );
+    }
+
+    #[test]
+    fn freeze_types_does_not_store_custom_trace_in_customfunc() {
+        unsafe fn dummy_trace(_obj_addr: usize, _f: &mut dyn FnMut(*mut GcRef)) {}
+        let mut reg = TypeRegistry::new();
+        let trace_only = reg.register(TypeInfo::with_custom_trace(16, dummy_trace));
+        let both = reg.register(
+            TypeInfo::with_custom_trace(16, dummy_trace)
+                .with_old_style_finalizer_fn(materialized_old_style_finalizer),
+        );
+        let bits_only = encode_type_shape(reg.get(trace_only), trace_only);
+        let bits_both = encode_type_shape(reg.get(both), both);
+        assert_ne!(bits_only & TypeInfoLayout::T_HAS_CUSTOM_TRACE, 0);
+        assert_eq!(bits_only & TypeInfoLayout::T_HAS_OLDSTYLE_FINALIZER, 0);
+        assert_ne!(bits_both & TypeInfoLayout::T_HAS_CUSTOM_TRACE, 0);
+        assert_ne!(bits_both & TypeInfoLayout::T_HAS_OLDSTYLE_FINALIZER, 0);
+
+        reg.freeze_types();
+        let only_row = &reg.type_info_table()[trace_only as usize];
+        let only_custom = unsafe { &*(only_row.type_info.customdata as *const CustomDataLayout) };
+        assert_eq!(only_custom.customfunc, 0);
+
+        let both_row = &reg.type_info_table()[both as usize];
+        let both_custom = unsafe { &*(both_row.type_info.customdata as *const CustomDataLayout) };
+        assert_eq!(
+            both_custom.customfunc,
+            materialized_old_style_finalizer as *const () as usize
+        );
+        assert_ne!(both_custom.customfunc, dummy_trace as *const () as usize);
     }
 
     #[test]

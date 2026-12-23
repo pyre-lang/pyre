@@ -1077,15 +1077,13 @@ mod tests {
     #[test]
     fn free_off_gc_host_done_entry_chain_leaves_type0_gc_replacement() {
         use crate::jitframe::{
-            JitFrameInfo, jitframe_is_off_gc_host, jitframe_type_info, malloc_host_jitframe,
-            malloc_jitframe,
+            JitFrameInfo, jitframe_is_off_gc_host, malloc_host_jitframe, malloc_jitframe,
+            register_jitframe_gc_types,
         };
-        use majit_gc::GcAllocator;
 
         let mut gc = majit_gc::collector::MiniMarkGC::new();
-        let tid = gc.register_type(jitframe_type_info());
+        let tid = register_jitframe_gc_types(&mut gc);
         assert_eq!(tid, 0, "this case is the first registered type");
-        gc.set_jitframe_type_id(tid);
 
         let depth = 4;
         let bytes = JitFrame::alloc_size(depth);

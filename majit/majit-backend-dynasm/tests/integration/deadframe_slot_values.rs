@@ -17,6 +17,8 @@
 //! two it is actually indexing by — the comparison would pass with the
 //! `rd_locs` decode removed entirely, and would be no control at all.
 use crate::common;
+use std::sync::Arc;
+
 use majit_backend::{Backend, JitCellToken};
 use majit_ir::forwarding::bound_operand_from_opref;
 use majit_ir::{
@@ -430,5 +432,64 @@ fn unmapped_fail_arg_reads_zero() {
         case.backend.get_int_value(&frame, 2),
         10,
         "mapped fail arg 2 (rd_locs={rd_locs:?})"
+    );
+}
+
+/// A deadframe may outlive its `JitCellToken`. Without a collector the
+/// host cell is freed with the loop, and the owning `LibcJitFrameDeadFrame`
+/// keeps its own `DescrRef` (`minted_descr`) so the post-drop reads stay
+/// valid; dropping the frame then releases the descr.
+#[test]
+fn guard_deadframe_outlives_its_token_without_a_collector() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
+    let backend = DynasmBackend::new();
+    backend.attach_default_test_descrs();
+    let descr = majit_backend::make_resume_guard_descr_typed(vec![Type::Int, Type::Int]);
+    let weak = Arc::downgrade(&descr);
+    let descr_id = majit_ir::descr_identity(&descr);
+    let token = JitCellToken::new(5);
+    {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
+        let inputargs = vec![
+            InputArg::from_type_rc(Type::Int, 0),
+            InputArg::from_type_rc(Type::Int, 1),
+        ];
+        let guard = Op::new(OpCode::GuardTrue, &[rb(OpRef::input_arg_int(0))]);
+        guard.pos().set(OpRef::void_op(2));
+        guard.set_fail_arg_types(vec![Type::Int, Type::Int]);
+        guard.setfailargs(vec![rb(OpRef::input_arg_int(0)), rb(OpRef::input_arg_int(1))].into());
+        guard.setdescr(descr);
+        let finish = Op::new(OpCode::Finish, &[rb(OpRef::const_int(1))]);
+        finish.pos().set(OpRef::void_op(3));
+        finish.setdescr(
+            backend
+                .attached_done_with_this_frame_descr(Type::Int)
+                .expect("attached DoneWithThisFrameDescrInt"),
+        );
+        let ops: Vec<OpRc> = vec![guard, finish].into_iter().map(OpRc::new).collect();
+        common::rebind_trace_arg_boxes(&inputargs, &ops);
+        backend
+            .compile_loop(&inputargs, &ops, &token)
+            .expect("compile_loop");
+    }
+    let frame = backend.execute_token(&token, &[Value::Int(0), Value::Int(7777)]);
+    assert!(
+        frame.as_libc_jitframe().is_some(),
+        "the frame must be a host jitframe"
+    );
+
+    drop(token);
+    assert_eq!(
+        majit_ir::descr_identity(&backend.get_latest_descr_arc(&frame)),
+        descr_id,
+        "the deadframe must still name its guard's descr after the loop is freed"
+    );
+    assert_eq!(backend.get_int_value(&frame, 1), 7777);
+
+    drop(frame);
+    assert!(
+        weak.upgrade().is_none(),
+        "the owning deadframe must release the guard descr"
     );
 }

@@ -1680,6 +1680,19 @@ pub trait GcAllocator: Send {
         None
     }
 
+    /// Tell the descr which registered type is the fail-descr MiniMark cell.
+    ///
+    /// Same pass as [`Self::set_jitframe_type_id`]: a collector that traces
+    /// jitframes also traces `jf_descr` as a GCREF (`jitframe_trace`), and the
+    /// cell type must already be in the table (`register_jitframe_gc_types`).
+    fn set_fail_descr_cell_type_id(&mut self, _id: u32) {}
+
+    /// The fail-descr cell type id, or `None` for an allocator with no type
+    /// table.
+    fn fail_descr_cell_type_id(&self) -> Option<u32> {
+        None
+    }
+
     /// Whether this descr has a `gcrootmap`.
     ///
     /// `GcLLDescr_boehm.gcrootmap` is `None`; `GcLLDescr_framework` builds
@@ -2359,6 +2372,12 @@ impl GcAllocator for GcHandle {
     }
     fn jitframe_type_id(&self) -> Option<u32> {
         gc_sync::gc_query_reentrant(|gc| gc.jitframe_type_id())
+    }
+    fn set_fail_descr_cell_type_id(&mut self, id: u32) {
+        gc_sync::gc_op(|gc| gc.set_fail_descr_cell_type_id(id))
+    }
+    fn fail_descr_cell_type_id(&self) -> Option<u32> {
+        gc_sync::gc_query_reentrant(|gc| gc.fail_descr_cell_type_id())
     }
     fn supports_guard_gc_type(&self) -> bool {
         gc_sync::gc_query_reentrant(|gc| gc.supports_guard_gc_type())
