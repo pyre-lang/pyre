@@ -358,15 +358,14 @@ static MODULE: LazyLock<HostObject> = LazyLock::new(|| {
     source.def("_invalid_byte_2_of_4", |_| ());
     source.def("_encodeUCS4", |_| ());
     // jit.elidable(func_with_new_name(str_decode_utf_8_impl, ...))
-    let decode = source.def("str_decode_utf_8_impl", |func| {
-        func.name = "str_decode_utf_8_elidable".to_string();
+    let decode = source.def("str_decode_utf_8_impl", |_| ());
+    source.bind_copy(&decode, "str_decode_utf_8_elidable", |func| {
         func._elidable_function_ = true;
     });
-    source.bind("str_decode_utf_8_elidable", ConstValue::HostObject(decode));
     // jit.elidable(enforceargs(s=unicode, allow_surrogates=bool)(
     //     func_with_new_name(unicode_encode_utf_8_impl, ...)))
-    let encode = source.def("unicode_encode_utf_8_impl", |func| {
-        func.name = "unicode_encode_utf_8_elidable".to_string();
+    let encode = source.def("unicode_encode_utf_8_impl", |_| ());
+    source.bind_copy(&encode, "unicode_encode_utf_8_elidable", |func| {
         func._elidable_function_ = true;
         func._annenforceargs_ = Some(vec![
             builtin("unicode"),
@@ -376,10 +375,6 @@ static MODULE: LazyLock<HostObject> = LazyLock::new(|| {
             builtin("bool"),
         ]);
     });
-    source.bind(
-        "unicode_encode_utf_8_elidable",
-        ConstValue::HostObject(encode),
-    );
     source.module().clone()
 });
 

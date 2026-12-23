@@ -1175,6 +1175,17 @@ impl HLOperation {
         if let Some(arity) = self.kind.arity()
             && args.len() != arity
         {
+            // `PureOperation1.constfold` hands another argument count to
+            // `PureOperation.constfold`, which calls `pyfunc(*args)`:
+            // `bool()` and `str()` are valid.
+            let empty = match (self.kind, args.as_slice()) {
+                (OpKind::Bool, []) => Some(ConstValue::Bool(false)),
+                (OpKind::Str, []) => Some(ConstValue::byte_str("")),
+                _ => None,
+            };
+            if let Some(empty) = empty {
+                return Ok(Some(Hlvalue::Constant(Constant::new(empty))));
+            }
             return Err(FlowingError::new(format!(
                 "{}{args:?} always raises TypeError: takes {arity} arguments ({} given)",
                 self.kind.opname(),
@@ -1456,6 +1467,7 @@ pub(crate) fn pyfunc(kind: OpKind, args: &[&ConstValue]) -> Option<ConstValue> {
         (OpKind::Len, [ConstValue::Tuple(items)]) => Some(ConstValue::Int(items.len() as i64)),
         (OpKind::Len, [ConstValue::List(items)]) => Some(ConstValue::Int(items.len() as i64)),
         (OpKind::Len, [ConstValue::Dict(items)]) => Some(ConstValue::Int(items.len() as i64)),
+        (OpKind::Len, [ConstValue::ModuleDict(dict)]) => Some(ConstValue::Int(dict.len() as i64)),
 
         // binary identity
         // `operator.is_` compares Python identity. For the value set
@@ -1463,6 +1475,13 @@ pub(crate) fn pyfunc(kind: OpKind, args: &[&ConstValue]) -> Option<ConstValue> {
         // `ConstValue` is a safe proxy: two `ConstValue::Int(3)` do
         // compare `==` in Python via small-int cache and we never
         // synthesise two distinct wrappers for the same primitive.
+        // A list or a dict is the object its handle refers to.
+        (OpKind::Is, [ConstValue::List(a), ConstValue::List(b)]) => {
+            Some(ConstValue::Bool(std::sync::Arc::ptr_eq(a, b)))
+        }
+        (OpKind::Is, [ConstValue::Dict(a), ConstValue::Dict(b)]) => {
+            Some(ConstValue::Bool(std::sync::Arc::ptr_eq(a, b)))
+        }
         (OpKind::Is, [a, b]) => Some(ConstValue::Bool(a == b)),
 
         // binary concat (str / tuple / list)
@@ -2422,8 +2441,41 @@ pub(crate) fn python_eq_const(a: &ConstValue, b: &ConstValue) -> bool {
         (C::List(xs), C::List(ys)) => {
             xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(x, y)| python_eq_const(x, y))
         }
+        (C::Dict(xs), C::Dict(ys)) => {
+            dict_items_eq_const(xs.iter(), xs.len(), || ys.iter(), ys.len())
+        }
+        (C::ModuleDict(x), C::ModuleDict(y)) => {
+            x == y || {
+                let (xs, ys) = (x.items(), y.items());
+                let pairs = || ys.iter().map(|(k, v)| (k, v));
+                dict_items_eq_const(xs.iter().map(|(k, v)| (k, v)), xs.len(), pairs, ys.len())
+            }
+        }
+        (C::ModuleDict(m), C::Dict(d)) | (C::Dict(d), C::ModuleDict(m)) => {
+            let items = m.items();
+            let pairs = items.iter().map(|(k, v)| (k, v));
+            dict_items_eq_const(pairs, items.len(), || d.iter(), d.len())
+        }
         _ => a == b,
     }
+}
+
+/// `dict.__eq__`: the same length, and every key of `xs` is in `ys` with an
+/// equal value. The order of the entries does not matter.
+fn dict_items_eq_const<'a, 'b, Y>(
+    mut xs: impl Iterator<Item = (&'a ConstValue, &'a ConstValue)>,
+    xs_len: usize,
+    ys: impl Fn() -> Y,
+    ys_len: usize,
+) -> bool
+where
+    Y: Iterator<Item = (&'b ConstValue, &'b ConstValue)>,
+{
+    xs_len == ys_len
+        && xs.all(|(key, value)| {
+            ys().find(|(other, _)| python_eq_const(key, other))
+                .is_some_and(|(_, other)| python_eq_const(value, other))
+        })
 }
 
 /// Detect operation/argument combinations that RPython's
@@ -2649,6 +2701,7 @@ fn shift_type_error(lhs: &ConstValue, rhs: &ConstValue) -> bool {
                 | ConstValue::Tuple(_)
                 | ConstValue::List(_)
                 | ConstValue::Dict(_)
+                | ConstValue::ModuleDict(_)
                 | ConstValue::None
         )
     }
@@ -3359,6 +3412,35 @@ mod tests {
             HLOperation::new(OpKind::Bool, vec![one(), one()])
                 .constfold()
                 .is_err()
+        );
+        let fold = |kind, args| match HLOperation::new(kind, args).constfold() {
+            Ok(Some(Hlvalue::Constant(c))) => Some(c.value),
+            _ => None,
+        };
+        assert_eq!(
+            fold(OpKind::Bool, Vec::new()),
+            Some(ConstValue::Bool(false))
+        );
+        assert_eq!(
+            fold(OpKind::Str, Vec::new()),
+            Some(ConstValue::byte_str(""))
+        );
+        assert!(
+            HLOperation::new(OpKind::Len, Vec::new())
+                .constfold()
+                .is_err()
+        );
+        // `operator.is_`: equal lists are two objects.
+        let list = ConstValue::List(std::sync::Arc::new(vec![ConstValue::Int(1)]));
+        let other = ConstValue::List(std::sync::Arc::new(vec![ConstValue::Int(1)]));
+        let constant = |value: &ConstValue| Hlvalue::Constant(Constant::new(value.clone()));
+        assert_eq!(
+            fold(OpKind::Is, vec![constant(&list), constant(&list)]),
+            Some(ConstValue::Bool(true))
+        );
+        assert_eq!(
+            fold(OpKind::Is, vec![constant(&list), constant(&other)]),
+            Some(ConstValue::Bool(false))
         );
     }
 
@@ -5360,6 +5442,41 @@ mod tests {
         assert_eq!(
             fold(OpKind::Is, vec![ci(3), ci(4)]),
             Some(ConstValue::Bool(false))
+        );
+    }
+
+    /// `==` on dicts compares the entries; `is` compares the objects.
+    #[test]
+    fn constfold_dict_equality() {
+        let module_dict = |value| {
+            let dict = crate::flowspace::model::ModuleDict::default();
+            dict.set("x", ConstValue::Int(value));
+            ConstValue::ModuleDict(dict)
+        };
+        let plain_dict = |entries: Vec<(ConstValue, ConstValue)>| {
+            ConstValue::Dict(std::sync::Arc::new(entries.into_iter().collect()))
+        };
+        let x = || ConstValue::byte_str("x");
+        let eq =
+            |a: &ConstValue, b: &ConstValue| fold(OpKind::Eq, vec![c(a.clone()), c(b.clone())]);
+        let t = Some(ConstValue::Bool(true));
+        let f = Some(ConstValue::Bool(false));
+
+        let one = module_dict(1);
+        assert_eq!(eq(&one, &one), t);
+        assert_eq!(eq(&one, &module_dict(1)), t);
+        assert_eq!(eq(&one, &module_dict(2)), f);
+        assert_eq!(fold(OpKind::Is, vec![c(one.clone()), c(module_dict(1))]), f);
+        let same = plain_dict(vec![(x(), ConstValue::Int(1))]);
+        assert_eq!(eq(&one, &same), t);
+        assert_eq!(eq(&same, &one), t);
+        assert_eq!(eq(&one, &plain_dict(Vec::new())), f);
+        assert_eq!(
+            eq(
+                &plain_dict(vec![(ConstValue::Bool(true), ConstValue::Int(1))]),
+                &plain_dict(vec![(ConstValue::Int(1), ConstValue::Bool(true))]),
+            ),
+            t
         );
     }
 

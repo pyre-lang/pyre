@@ -509,6 +509,7 @@ pub(crate) fn const_truthy(value: &ConstValue) -> bool {
         ConstValue::Tuple(items) => !items.is_empty(),
         ConstValue::List(items) => !items.is_empty(),
         ConstValue::Dict(items) => !items.is_empty(),
+        ConstValue::ModuleDict(dict) => dict.len() != 0,
         ConstValue::LLAddress(addr) | ConstValue::AddressAsInt(addr) => addr.nonzero(),
         ConstValue::Atom(_)
         | ConstValue::Code(_)

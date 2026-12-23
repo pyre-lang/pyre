@@ -1764,14 +1764,14 @@ impl FlowContext {
             .as_ref()
             .map(|func| func.live_globals())
             .unwrap_or_else(|| self.w_globals.value.clone());
-        if let Some(globals) = live.dict_items() {
-            if let Some(value) = globals.get(&ConstValue::byte_str(varname)) {
-                return Ok(Hlvalue::Constant(Constant::new(value.clone())));
+        match live.globals_get(varname) {
+            Ok(Some(value)) => return Ok(Hlvalue::Constant(Constant::new(value))),
+            Ok(None) => {}
+            Err(_) => {
+                return Err(FlowContextError::Flowing(FlowingError::new(
+                    "function globals must be a dict constant",
+                )));
             }
-        } else {
-            return Err(FlowContextError::Flowing(FlowingError::new(
-                "function globals must be a dict constant",
-            )));
         }
         lookup_builtin(varname)
             .map(|value| Hlvalue::Constant(Constant::new(value)))

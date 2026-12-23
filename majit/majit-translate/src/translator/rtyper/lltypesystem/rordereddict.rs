@@ -18,7 +18,7 @@ use crate::annotator::bookkeeper::is_objectmodel_r_dict_instance;
 use crate::annotator::dictdef::DictDef;
 use crate::flowspace::model::{
     Block, BlockRef, BlockRefExt, ConstValue, Constant, FunctionGraph, GraphFunc, Hlvalue,
-    HostObject, Link, ReprConst, SpaceOperation, Variable, c_last_exception,
+    HostObject, Link, ModuleDict, ReprConst, SpaceOperation, Variable, c_last_exception,
 };
 use crate::flowspace::pygraph::PyGraph;
 use crate::rlib::jit::{LookInsidePred, mint_look_inside_iff};
@@ -1521,6 +1521,9 @@ enum DictCacheKey {
     Dict {
         items: Arc<indexmap::IndexMap<ConstValue, ConstValue>>,
     },
+    ModuleDict {
+        dict: ModuleDict,
+    },
     RDict {
         obj: HostObject,
     },
@@ -1530,6 +1533,7 @@ impl PartialEq for DictCacheKey {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Dict { items: a }, Self::Dict { items: b }) => Arc::ptr_eq(a, b),
+            (Self::ModuleDict { dict: a }, Self::ModuleDict { dict: b }) => a == b,
             (Self::RDict { obj: a }, Self::RDict { obj: b }) => a == b,
             _ => false,
         }
@@ -1543,6 +1547,7 @@ impl Hash for DictCacheKey {
         std::mem::discriminant(self).hash(state);
         match self {
             Self::Dict { items } => (Arc::as_ptr(items) as usize).hash(state),
+            Self::ModuleDict { dict } => dict.hash(state),
             Self::RDict { obj } => obj.hash(state),
         }
     }
@@ -1553,6 +1558,7 @@ fn dict_cache_key(value: &ConstValue) -> Result<DictCacheKey, TyperError> {
         ConstValue::Dict(items) => Ok(DictCacheKey::Dict {
             items: Arc::clone(items),
         }),
+        ConstValue::ModuleDict(dict) => Ok(DictCacheKey::ModuleDict { dict: dict.clone() }),
         ConstValue::HostObject(obj) if is_objectmodel_r_dict_instance(obj) => {
             Ok(DictCacheKey::RDict { obj: obj.clone() })
         }
@@ -1565,6 +1571,7 @@ fn dict_cache_key(value: &ConstValue) -> Result<DictCacheKey, TyperError> {
 fn dict_const_len(value: &ConstValue) -> Result<usize, TyperError> {
     match value {
         ConstValue::Dict(items) => Ok(items.len()),
+        ConstValue::ModuleDict(dict) => Ok(dict.len()),
         ConstValue::HostObject(obj) if is_objectmodel_r_dict_instance(obj) => {
             match host_instance_attr(obj, "_dict")? {
                 ConstValue::Dict(items) => Ok(items.len()),
@@ -1809,16 +1816,23 @@ impl OrderedDictRepr {
         if matches!(self.base.key_repr.lowleveltype(), LowLevelType::Address) {
             return Err(TyperError::message("No prebuilt dicts of address keys"));
         }
+        let mut insert = |dictkey: &ConstValue, dictvalue: &ConstValue| {
+            let llkey = convert_dict_item_const(self.base.key_repr.as_ref(), dictkey)?;
+            let llvalue = convert_dict_item_const(self.base.value_repr.as_ref(), dictvalue)?;
+            _ll_dict_insert_no_index(&mut l_dict, llkey, llvalue)
+        };
         match dictobj {
             ConstValue::HostObject(obj) if is_objectmodel_r_dict_instance(obj) => {
                 self.convert_const_r_dict(obj, &mut l_dict)?;
             }
             ConstValue::Dict(items) => {
                 for (dictkey, dictvalue) in items.iter() {
-                    let llkey = convert_dict_item_const(self.base.key_repr.as_ref(), dictkey)?;
-                    let llvalue =
-                        convert_dict_item_const(self.base.value_repr.as_ref(), dictvalue)?;
-                    _ll_dict_insert_no_index(&mut l_dict, llkey, llvalue)?;
+                    insert(dictkey, dictvalue)?;
+                }
+            }
+            ConstValue::ModuleDict(dict) => {
+                for (dictkey, dictvalue) in &dict.items() {
+                    insert(dictkey, dictvalue)?;
                 }
             }
             other => {
@@ -2845,7 +2859,9 @@ impl Repr for OrderedDictRepr {
                     self.lowleveltype.clone(),
                 ))
             }
-            ConstValue::Dict(_) => self.convert_const_prebuilt_dict(value),
+            ConstValue::Dict(_) | ConstValue::ModuleDict(_) => {
+                self.convert_const_prebuilt_dict(value)
+            }
             ConstValue::HostObject(obj) if is_objectmodel_r_dict_instance(obj) => {
                 self.convert_const_prebuilt_dict(value)
             }
@@ -16419,7 +16435,7 @@ mod tests {
     ) -> &Arc<indexmap::IndexMap<ConstValue, ConstValue>> {
         match key {
             DictCacheKey::Dict { items } => items,
-            DictCacheKey::RDict { .. } => panic!("expected Dict cache key"),
+            _ => panic!("expected Dict cache key"),
         }
     }
 
@@ -17890,6 +17906,27 @@ mod tests {
             false,
         )
         .expect("str signed ordered dict repr")
+    }
+
+    /// A module's `__dict__` converts like any other dict, once per object.
+    #[test]
+    fn convert_const_module_dict() {
+        let repr = str_signed_ordered_dict_repr();
+        let dict = ModuleDict::default();
+        dict.set("b", ConstValue::Int(2));
+        dict.set("a", ConstValue::Int(1));
+        let value = ConstValue::ModuleDict(dict);
+        let c = repr.convert_const(&value).expect("module dict");
+        let ptr = as_dict_ptr(&c);
+        assert_eq!(
+            dict_signed_field(ptr, "num_ever_used_items").expect("ever"),
+            2
+        );
+        let again = repr.convert_const(&value).expect("cached");
+        assert_eq!(
+            ptr._hashable_identity(),
+            as_dict_ptr(&again)._hashable_identity()
+        );
     }
 
     /// STR-keyed dict: equal-but-distinct STR finds the entry via `ll_streq`.

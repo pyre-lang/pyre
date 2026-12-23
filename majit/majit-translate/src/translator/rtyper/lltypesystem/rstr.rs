@@ -248,10 +248,10 @@ pub(crate) fn ll_strhash_value(s: &[u8]) -> i64 {
 /// `LLHelpers._ll_strhash` (`lltypesystem/rstr.py`) over UNICODE
 /// `chars`: `_hash_string` on the code points, then the `x == 0`
 /// replacement with `29872897`. Empty is `-1`.
-pub(crate) fn ll_unicodehash_value(chars: &[char]) -> i64 {
+pub(crate) fn ll_unicodehash_value<C: Copy + Into<u32>>(chars: &[C]) -> i64 {
     substitute_uncomputed_hash(hash_string(
         chars.len(),
-        |i| u32::from(chars[i]),
+        |i| chars[i].into(),
         crate::layout::target_signed_size(),
     ))
 }
@@ -267,12 +267,22 @@ pub(crate) fn ll_unicodehash_value(chars: &[char]) -> i64 {
 pub(crate) enum ConstUnicodeCacheKey {
     Unicode(String),
     Bytes(Vec<u8>),
+    /// A one-character `unicode` that a Rust string cannot hold.
+    Surrogate(u32),
 }
 
 impl ConstUnicodeCacheKey {
     /// Host `unicode` value, kept as given.
     pub(crate) fn from_unicode(text: &str) -> Self {
         ConstUnicodeCacheKey::Unicode(text.to_string())
+    }
+
+    /// `unichr(code)`.
+    pub(crate) fn from_unichar(code: u32) -> Self {
+        match char::from_u32(code) {
+            Some(ch) => ConstUnicodeCacheKey::Unicode(ch.to_string()),
+            None => ConstUnicodeCacheKey::Surrogate(code),
+        }
     }
 
     /// Host `str` value. ASCII bytes decode to the equal `unicode` key
@@ -648,7 +658,7 @@ fn alloc_array_unicode(value: &str) -> Result<_ptr, String> {
     alloc_array_unicode_chars(&chars)
 }
 
-fn alloc_array_unicode_chars(chars_in: &[char]) -> Result<_ptr, String> {
+fn alloc_array_unicode_chars<C: Copy + Into<u32>>(chars_in: &[C]) -> Result<_ptr, String> {
     let unicode_body = match UNICODE.clone() {
         LowLevelType::ForwardReference(fwd) => fwd.resolved().ok_or_else(|| {
             "alloc_array_unicode: UNICODE ForwardReference is not resolved".to_string()
@@ -673,7 +683,7 @@ fn alloc_array_unicode_chars(chars_in: &[char]) -> Result<_ptr, String> {
         return Err("alloc_array_unicode: UNICODE struct chars field is not an Array".to_string());
     };
     for (i, ch) in chars_in.iter().copied().enumerate() {
-        chars.setitem(i, LowLevelValue::UniChar(u32::from(ch)));
+        chars.setitem(i, LowLevelValue::UniChar(ch.into()));
     }
     Ok(ptr)
 }
@@ -681,10 +691,11 @@ fn alloc_array_unicode_chars(chars_in: &[char]) -> Result<_ptr, String> {
 /// Code points written into `chars` for a `CONST_UNICODE_CACHE` key.
 /// A `unicode` character is stored as itself. A byte is
 /// `cast_primitive(UniChar, ch)` (the same ordinal).
-fn unicode_cache_chars(key: &ConstUnicodeCacheKey) -> Vec<char> {
+fn unicode_cache_chars(key: &ConstUnicodeCacheKey) -> Vec<u32> {
     match key {
-        ConstUnicodeCacheKey::Unicode(text) => text.chars().collect(),
-        ConstUnicodeCacheKey::Bytes(bytes) => bytes.iter().copied().map(char::from).collect(),
+        ConstUnicodeCacheKey::Unicode(text) => text.chars().map(u32::from).collect(),
+        ConstUnicodeCacheKey::Bytes(bytes) => bytes.iter().copied().map(u32::from).collect(),
+        ConstUnicodeCacheKey::Surrogate(code) => vec![*code],
     }
 }
 
@@ -15634,10 +15645,20 @@ mod tests {
             const_unicode_cache_llunicode(&ConstUnicodeCacheKey::from_unicode("")).expect("empty");
         assert_eq!(
             prebuilt_unicode_bytes_and_hash(&empty),
-            Some((Vec::new(), ll_unicodehash_value(&[])))
+            Some((Vec::new(), ll_unicodehash_value::<char>(&[])))
         );
-        assert_eq!(ll_unicodehash_value(&[]), -1);
+        assert_eq!(ll_unicodehash_value::<char>(&[]), -1);
         assert_eq!(ll_unicodehash_value(&['a']), ll_strhash_value(b"a"));
+        let surrogate = const_unicode_cache_llunicode(&ConstUnicodeCacheKey::from_unichar(0xD800))
+            .expect("a surrogate character");
+        assert_eq!(
+            prebuilt_unicode_chars_and_hash(&surrogate),
+            Some((vec![0xD800], Some(ll_unicodehash_value(&[0xD800u32]))))
+        );
+        assert_eq!(
+            ConstUnicodeCacheKey::from_unichar(u32::from('α')),
+            ConstUnicodeCacheKey::from_unicode("α")
+        );
     }
 
     /// `CONST_STR_CACHE` (rstr.py / `StringRepr.CACHE`): repeated
@@ -15729,7 +15750,7 @@ mod tests {
             const_unicode_cache_llunicode(&empty_key).expect("empty unicode cache")
         );
         assert_eq!(prebuilt_unicode_bytes_and_hash(&u1), Some((Vec::new(), -1)));
-        assert_eq!(ll_unicodehash_value(&[]), -1);
+        assert_eq!(ll_unicodehash_value::<char>(&[]), -1);
     }
 
     /// A live `WeakValueDictionary` hit (`BaseLLStringRepr.convert_const`)

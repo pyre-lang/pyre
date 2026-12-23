@@ -2255,11 +2255,11 @@ impl HostEnv {
         let rstring = HostObject::new_module("rpython.rlib.rstring");
         rstring.module_set(
             "StringBuilder",
-            HostObject::new_builtin_callable("rstring.StringBuilder"),
+            HostObject::new_class("rstring.StringBuilder", vec![]),
         );
         rstring.module_set(
             "UnicodeBuilder",
-            HostObject::new_builtin_callable("rstring.UnicodeBuilder"),
+            HostObject::new_class("rstring.UnicodeBuilder", vec![]),
         );
 
         // `rpython.rtyper.lltypesystem.llmemory` — address-arithmetic
@@ -3470,6 +3470,10 @@ pub enum ConstValue {
     /// `IndexMap` keeps insertion order so `OrderedDictRepr.convert_const`
     /// (`rordereddict.py`) walks keys in the source dict's iteration order.
     Dict(Arc<IndexMap<ConstValue, ConstValue>>),
+    /// The `__dict__` of a module: the one host dict that is still written
+    /// while constants refer to it. `func.__globals__` of a function defined
+    /// by executing the module's source is this object.
+    ModuleDict(ModuleDict),
     /// Python 2 byte string constant (`str`).
     ///
     /// RPython keeps the byte/unicode distinction in the concrete
@@ -3923,6 +3927,7 @@ impl PartialEq for ConstValue {
                 f64::from_bits(*a) == f64::from_bits(*b)
             }
             (ConstValue::Dict(a), ConstValue::Dict(b)) => a == b,
+            (ConstValue::ModuleDict(a), ConstValue::ModuleDict(b)) => a == b,
             (ConstValue::ByteStr(a), ConstValue::ByteStr(b)) => a == b,
             (ConstValue::UniStr(a), ConstValue::UniStr(b)) => a == b,
             (ConstValue::UniChar(a), ConstValue::UniChar(b)) => a == b,
@@ -4017,6 +4022,7 @@ impl std::fmt::Display for ConstValue {
             ConstValue::Repr(repr) => write!(f, "<repr {:#x}>", repr.data_ptr),
             ConstValue::Desc(desc) => write!(f, "<desc {:?}>", desc.key),
             ConstValue::Dict(_)
+            | ConstValue::ModuleDict(_)
             | ConstValue::Tuple(_)
             | ConstValue::List(_)
             | ConstValue::Code(_)
@@ -4089,6 +4095,7 @@ impl Hash for ConstValue {
                     entry_hash.hash(state);
                 }
             }
+            ConstValue::ModuleDict(dict) => dict.hash(state),
             ConstValue::ByteStr(value) => value.hash(state),
             ConstValue::UniStr(value) => value.hash(state),
             ConstValue::UniChar(_) => {}
@@ -4650,7 +4657,10 @@ impl Constant {
     /// unhashable `Tuple`.
     fn uses_hashable_identity_fallback(value: &ConstValue) -> bool {
         match value {
-            ConstValue::List(_) | ConstValue::Dict(_) | ConstValue::Graphs(_) => true,
+            ConstValue::List(_)
+            | ConstValue::Dict(_)
+            | ConstValue::ModuleDict(_)
+            | ConstValue::Graphs(_) => true,
             // `AddressAsInt` is a `Symbolic` (`objectmodel.py`);
             // `Hashable.__init__` falls back to `id(self.value)`.
             ConstValue::AddressAsInt(_) => true,
@@ -4754,6 +4764,7 @@ fn const_value_variant_name(value: &ConstValue) -> &'static str {
         ConstValue::SingleFloat(_) => "SingleFloat",
         ConstValue::LongFloat(_) => "LongFloat",
         ConstValue::Dict(_) => "Dict",
+        ConstValue::ModuleDict(_) => "ModuleDict",
         ConstValue::ByteStr(_) => "ByteStr",
         ConstValue::UniStr(_) => "UniStr",
         ConstValue::UniChar(_) => "UniChar",
@@ -4796,6 +4807,7 @@ impl PartialEq for Constant {
             match (&self.value, &other.value) {
                 (ConstValue::List(a), ConstValue::List(b)) => Arc::ptr_eq(a, b),
                 (ConstValue::Dict(a), ConstValue::Dict(b)) => Arc::ptr_eq(a, b),
+                (ConstValue::ModuleDict(a), ConstValue::ModuleDict(b)) => a == b,
                 // Vec-backed `Tuple` / `Graphs(Vec<usize>)` carry no shared object identity.
                 // `AddressAsInt` is a `Symbolic` (unhashable), keyed by `id(value)`.
                 (ConstValue::Graphs(_), ConstValue::Graphs(_))
@@ -4821,6 +4833,7 @@ impl Hash for Constant {
             match &self.value {
                 ConstValue::List(a) => (Arc::as_ptr(a) as *const () as usize).hash(state),
                 ConstValue::Dict(d) => (Arc::as_ptr(d) as *const () as usize).hash(state),
+                ConstValue::ModuleDict(d) => d.hash(state),
                 _ => self.id.hash(state),
             }
         } else {
@@ -5065,6 +5078,7 @@ impl ConstValue {
             // TypeError; there is no boolean value.
             ConstValue::SingleFloat(_) | ConstValue::LongFloat(_) => None,
             ConstValue::Dict(items) => Some(!items.is_empty()),
+            ConstValue::ModuleDict(dict) => Some(dict.len() != 0),
             ConstValue::ByteStr(s) => Some(!s.is_empty()),
             ConstValue::UniStr(s) => Some(!s.is_empty()),
             // `unichr` result is a length-1 unicode; always true.
@@ -5093,6 +5107,15 @@ impl ConstValue {
             | ConstValue::Repr(_)
             | ConstValue::Desc(_)
             | ConstValue::ErrorCarrierClass => Some(true),
+        }
+    }
+
+    /// `func.__globals__.get(name)`; `Err` when `self` is not a dict.
+    pub fn globals_get(&self, name: &str) -> Result<Option<ConstValue>, &Self> {
+        match self {
+            ConstValue::Dict(items) => Ok(items.get(&ConstValue::byte_str(name)).cloned()),
+            ConstValue::ModuleDict(dict) => Ok(dict.get(name)),
+            _ => Err(self),
         }
     }
 
@@ -5142,6 +5165,9 @@ impl ConstValue {
                     .collect(),
             ),
             ConstValue::Dict(items) => Some(items.keys().cloned().collect()),
+            ConstValue::ModuleDict(dict) => {
+                Some(dict.items().into_iter().map(|(key, _)| key).collect())
+            }
             _ => None,
         }
     }
@@ -5175,7 +5201,7 @@ impl ConstValue {
             ConstValue::UniStr(_) | ConstValue::UniChar(_) => HOST_ENV.lookup_builtin("unicode"),
             ConstValue::Tuple(_) => HOST_ENV.lookup_builtin("tuple"),
             ConstValue::List(_) => HOST_ENV.lookup_builtin("list"),
-            ConstValue::Dict(_) => HOST_ENV.lookup_builtin("dict"),
+            ConstValue::Dict(_) | ConstValue::ModuleDict(_) => HOST_ENV.lookup_builtin("dict"),
             ConstValue::None => HOST_ENV.lookup_builtin("NoneType"),
             ConstValue::Code(_) => HOST_ENV.lookup_builtin("code"),
             ConstValue::Function(_) => HOST_ENV.lookup_builtin("function"),
@@ -6071,10 +6097,6 @@ pub struct GraphFunc {
     /// Python function `__globals__`, wrapped as a flow-space
     /// constant.
     pub globals: Constant,
-    /// The module dict `__globals__` refers to, for a function defined by
-    /// executing a module's source. `None` for a function that carries its
-    /// globals in [`Self::globals`] alone.
-    pub module_dict: Option<ModuleDict>,
     /// Python function `__closure__`.
     pub closure: Vec<Constant>,
     /// Python function `__defaults__`.
@@ -6139,7 +6161,6 @@ impl GraphFunc {
             _llfnobjattrs_: HashMap::new(),
             _llhelper_error_value_: None,
             globals,
-            module_dict: None,
             closure: Vec::new(),
             defaults: Vec::new(),
             code: None,
@@ -6154,14 +6175,9 @@ impl GraphFunc {
     }
 
     /// `func.__globals__` (`flowcontext.py self.w_globals =
-    /// Constant(func.__globals__)`): the current contents of the module
-    /// dict the function was defined in, or the `globals` constant of a
-    /// function that has none.
+    /// Constant(func.__globals__)`): the dict object, not a copy of it.
     pub fn live_globals(&self) -> ConstValue {
-        match &self.module_dict {
-            Some(module_dict) => module_dict.value(),
-            None => self.globals.value.clone(),
-        }
+        self.globals.value.clone()
     }
 
     /// RPython `func_with_new_name(func, newname)` copies the function
@@ -6187,13 +6203,14 @@ impl GraphFunc {
         // when present. Synthetic callers that pass an empty Dict get
         // `module = None`, which keeps the existing fallback path in
         // [`crate::tool::sourcetools::nice_repr_for_func`].
-        let module = match &globals.value {
-            ConstValue::Dict(items) => items
-                .get(&ConstValue::byte_str(b"__name__"))
-                .and_then(ConstValue::as_byte_str)
-                .map(|bytes| String::from_utf8_lossy(bytes).into_owned()),
-            _ => None,
-        };
+        let module = globals
+            .value
+            .globals_get("__name__")
+            .ok()
+            .flatten()
+            .as_ref()
+            .and_then(ConstValue::as_byte_str)
+            .map(|bytes| String::from_utf8_lossy(bytes).into_owned());
         let mut func = GraphFunc::new(code.co_name.clone(), globals);
         func.filename = Some(code.co_filename.clone());
         func.firstlineno = Some(code.co_firstlineno);
@@ -6205,7 +6222,7 @@ impl GraphFunc {
 }
 
 /// A module's `__dict__`, shared by the module and every function defined
-/// in it.
+/// in it. Two values are equal when they are the same dict object.
 #[derive(Clone, Default)]
 pub struct ModuleDict(Arc<Mutex<IndexMap<String, ConstValue>>>);
 
@@ -6218,17 +6235,31 @@ impl ModuleDict {
         self.0.lock().get(name).cloned()
     }
 
-    /// The dict as a constant holding its current contents. A
-    /// `ConstValue::Dict` is immutable, so a reader takes the value each
-    /// time it looks a name up instead of keeping it.
-    pub fn value(&self) -> ConstValue {
+    pub fn len(&self) -> usize {
+        self.0.lock().len()
+    }
+
+    /// `dict.items()`.
+    pub fn items(&self) -> Vec<(ConstValue, ConstValue)> {
         let items = self.0.lock();
-        ConstValue::Dict(Arc::new(
-            items
-                .iter()
-                .map(|(name, value)| (ConstValue::byte_str(name), value.clone()))
-                .collect(),
-        ))
+        items
+            .iter()
+            .map(|(name, value)| (ConstValue::byte_str(name), value.clone()))
+            .collect()
+    }
+}
+
+impl PartialEq for ModuleDict {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for ModuleDict {}
+
+impl Hash for ModuleDict {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        (Arc::as_ptr(&self.0) as usize).hash(state);
     }
 }
 

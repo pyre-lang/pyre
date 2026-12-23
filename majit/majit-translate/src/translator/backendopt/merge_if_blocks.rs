@@ -71,7 +71,7 @@ fn is_chain_block(block: &BlockRef, first: bool) -> bool {
 /// merged.
 fn is_hashable_const(value: &ConstValue) -> bool {
     match value {
-        ConstValue::Dict(_) | ConstValue::List(_) => false,
+        ConstValue::Dict(_) | ConstValue::ModuleDict(_) | ConstValue::List(_) => false,
         ConstValue::Tuple(items) => items.iter().all(is_hashable_const),
         _ => true,
     }
@@ -95,6 +95,7 @@ fn is_falsy(value: &ConstValue) -> bool {
         ConstValue::Tuple(items) => items.is_empty(),
         ConstValue::List(items) => items.is_empty(),
         ConstValue::Dict(d) => d.is_empty(),
+        ConstValue::ModuleDict(d) => d.len() == 0,
         // Truthy in Python: non-zero numbers, non-empty containers,
         // and every other carrier (Atom, Code, Function, Graphs,
         // LowLevelType, etc.). Returning `false` here mirrors

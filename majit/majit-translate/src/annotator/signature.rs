@@ -47,7 +47,7 @@ use super::model::{
     AnnotatorError, SomeBool, SomeDict, SomeFloat, SomeInstance, SomeInteger, SomeList,
     SomeObjectTrait, SomeString, SomeTuple, SomeType, SomeUnicodeString, SomeValue, s_none, union,
 };
-use crate::flowspace::model::{ConstValue, HostObject};
+use crate::flowspace::model::{ConstValue, HOST_ENV, HostObject};
 use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
 
 /// Polymorphic input to [`annotation`] / [`annotationoftype`].
@@ -93,17 +93,23 @@ pub enum AnnotationSpec {
     /// Already-computed `SomeValue` — upstream `isinstance(t,
     /// SomeObject)` short-circuit (signature.py:57-58).
     Already(Box<SomeValue>),
+    /// `extregistry.is_registered(t)`: the entry's
+    /// `compute_result_annotation()`.
+    Registered(ConstValue),
 }
 
 impl AnnotationSpec {
     /// The `t` argument of `annotation(t)` (`_compute_annotation`,
     /// signature.py) as a constant.
-    pub fn from_const(t: &ConstValue) -> Result<Self, SignatureError> {
-        // `_validate_annotation_size`; an empty list or dict has no `t[0]`.
-        let one = |len: usize| match len {
+    pub fn from_const(t: &ConstValue) -> Result<Self, AnnotatorError> {
+        // `_validate_annotation_size`, then the read of `t[0]`.
+        let one = |len: usize, type_: &str| match len {
+            0 => Err(AnnotatorError::new(format!(
+                "IndexError: {type_} index out of range"
+            ))),
             1 => Ok(()),
-            _ => Err(SignatureError(format!(
-                "Cannot specify multiple types in {t:?} (try using tuple)"
+            _ => Err(AnnotatorError::new(format!(
+                "TypeError: Cannot specify multiple types in a {type_} (try using tuple)"
             ))),
         };
         match t {
@@ -111,7 +117,7 @@ impl AnnotationSpec {
                 crate::translator::rtyper::llannotation::lltype_to_annotation((**t).clone()),
             ))),
             ConstValue::List(items) => {
-                one(items.len())?;
+                one(items.len(), "list")?;
                 Ok(AnnotationSpec::List(Box::new(Self::from_const(&items[0])?)))
             }
             ConstValue::Tuple(items) => items
@@ -120,7 +126,7 @@ impl AnnotationSpec {
                 .collect::<Result<_, _>>()
                 .map(AnnotationSpec::Tuple),
             ConstValue::Dict(items) => {
-                one(items.len())?;
+                one(items.len(), "dict")?;
                 let (key, value) = items.get_index(0).expect("one item");
                 Ok(AnnotationSpec::Dict(
                     Box::new(Self::from_const(key)?),
@@ -128,8 +134,12 @@ impl AnnotationSpec {
                 ))
             }
             ConstValue::None => Ok(AnnotationSpec::NoneType),
-            t => super::binaryop::host_to_annotation_spec(t)
-                .ok_or_else(|| SignatureError(format!("Annotation of type {t:?} not supported"))),
+            t if super::builtin::has_result_annotation_entry(t) => {
+                Ok(AnnotationSpec::Registered(t.clone()))
+            }
+            t => super::binaryop::host_to_annotation_spec(t).ok_or_else(|| {
+                AnnotatorError::new(format!("TypeError: Annotation of type {t:?} not supported"))
+            }),
         }
     }
 }
@@ -226,8 +236,12 @@ fn compute_annotation(
         }
         // upstream: `elif type(t) is types.NoneType: return s_None`.
         AnnotationSpec::NoneType => Ok(s_none()),
+        // upstream: `elif extregistry.is_registered(t): entry =
+        //     extregistry.lookup(t); entry.bookkeeper = bookkeeper;
+        //     return entry.compute_result_annotation()`.
+        AnnotationSpec::Registered(t) => super::builtin::compute_result_annotation(t, bookkeeper)
+            .map_err(|e| SignatureError(e.to_string())),
         // upstream: everything else delegates to annotationoftype.
-        // extregistry / lltype branches remain rtyper-phase deps.
         _ => annotationoftype(spec, bookkeeper),
     }
 }
@@ -403,17 +417,23 @@ pub struct Sig {
     pub argtypes: Vec<SigArgType>,
 }
 
+/// `rpython.rlib.objectmodel.NOT_CONSTANT`.
+fn not_constant() -> HostObject {
+    HOST_ENV
+        .import_module("rpython.rlib.objectmodel")
+        .and_then(|module| module.module_get("NOT_CONSTANT"))
+        .expect("objectmodel.NOT_CONSTANT")
+}
+
 impl SigArgType {
     /// An `argtype` of `Sig(*argtypes)` as a constant. A function
     /// (`argtype(*inputcells)`) is a closure here, not a host function, so
     /// it is refused.
-    pub fn from_const(argtype: &ConstValue) -> Result<Self, SignatureError> {
+    pub fn from_const(argtype: &ConstValue) -> Result<Self, AnnotatorError> {
         match argtype {
             ConstValue::None => Ok(SigArgType::PassThrough),
             ConstValue::LowLevelType(t) if **t == LowLevelType::Void => Ok(SigArgType::Void),
-            ConstValue::HostObject(obj) if obj.qualname() == "objectmodel.NOT_CONSTANT" => {
-                Ok(SigArgType::NotConstant)
-            }
+            ConstValue::HostObject(obj) if *obj == not_constant() => Ok(SigArgType::NotConstant),
             argtype => AnnotationSpec::from_const(argtype).map(SigArgType::Spec),
         }
     }
@@ -698,11 +718,7 @@ mod tests {
     fn sig_argtypes_from_constants() {
         let class = |name: &str| ConstValue::HostObject(HostObject::new_class(name, vec![]));
         let lltype = |t| ConstValue::LowLevelType(Box::new(t));
-        let not_constant = crate::flowspace::model::HOST_ENV
-            .import_module("rpython.rlib.objectmodel")
-            .and_then(|module| module.module_get("NOT_CONSTANT"))
-            .map(ConstValue::HostObject)
-            .expect("NOT_CONSTANT");
+        let not_constant = ConstValue::HostObject(not_constant());
         let list = |items| ConstValue::List(std::sync::Arc::new(items));
         for (argtype, expected) in [
             (ConstValue::None, SigArgType::PassThrough),
@@ -731,8 +747,41 @@ mod tests {
         ] {
             assert_eq!(SigArgType::from_const(&argtype), Ok(expected));
         }
-        assert!(SigArgType::from_const(&list(vec![class("int"), class("str")])).is_err());
-        assert!(SigArgType::from_const(&ConstValue::Int(3)).is_err());
+        for (argtype, error) in [
+            (list(vec![class("int"), class("str")]), "TypeError"),
+            (list(Vec::new()), "IndexError"),
+            (ConstValue::Int(3), "TypeError"),
+            // Only `objectmodel.NOT_CONSTANT` itself is the marker.
+            (
+                ConstValue::HostObject(HostObject::new_opaque("objectmodel.NOT_CONSTANT")),
+                "TypeError",
+            ),
+        ] {
+            let err = SigArgType::from_const(&argtype).expect_err("not an argtype");
+            assert!(
+                err.msg.as_deref().unwrap_or("").starts_with(error),
+                "{err:?}"
+            );
+        }
+        // `extregistry.lookup(StringBuilder).compute_result_annotation()`.
+        let builder = HOST_ENV
+            .import_module("rpython.rlib.rstring")
+            .and_then(|module| module.module_get("StringBuilder"))
+            .expect("rstring.StringBuilder");
+        assert!(builder.is_class());
+        let Ok(SigArgType::Spec(spec)) = SigArgType::from_const(&ConstValue::HostObject(builder))
+        else {
+            panic!("StringBuilder is an annotation");
+        };
+        for bookkeeper in [None, Some(&bk())] {
+            assert!(matches!(
+                annotation(&spec, bookkeeper),
+                Ok(SomeValue::StringBuilder(_))
+            ));
+        }
+        // An unrelated object of the same name has no entry.
+        let namesake = HostObject::new_opaque("rstring.StringBuilder");
+        assert!(SigArgType::from_const(&ConstValue::HostObject(namesake)).is_err());
     }
 
     #[test]

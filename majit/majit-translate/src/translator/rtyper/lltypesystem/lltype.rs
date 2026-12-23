@@ -5910,7 +5910,7 @@ fn const_value_type_name(value: &ConstValue) -> &'static str {
     match value {
         ConstValue::Placeholder => "Placeholder",
         ConstValue::Atom(_) => "Atom",
-        ConstValue::Dict(_) => "dict",
+        ConstValue::Dict(_) | ConstValue::ModuleDict(_) => "dict",
         ConstValue::Tuple(_) => "tuple",
         ConstValue::List(_) => "list",
         ConstValue::Code(_) => "code",

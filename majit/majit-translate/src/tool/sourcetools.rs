@@ -179,19 +179,13 @@ pub fn func_with_new_name(
 /// post-construction `f.__module__ = globals.get('__name__')` rule
 /// (`Objects/funcobject.c:func_new_impl`).
 fn module_from_globals(globals: &Constant) -> Option<String> {
-    let dict = match &globals.value {
-        crate::flowspace::model::ConstValue::Dict(d) => d,
-        _ => return None,
-    };
-    use crate::flowspace::model::ConstValue;
     let key_uni = ConstValue::UniStr("__name__".to_string());
-    let key_byte = ConstValue::ByteStr(b"__name__".to_vec());
-    let entry = dict.get(&key_uni).or_else(|| dict.get(&key_byte))?;
-    match entry {
-        ConstValue::UniStr(s) => Some(s.clone()),
-        ConstValue::ByteStr(b) => std::str::from_utf8(b).ok().map(str::to_string),
-        _ => None,
-    }
+    let entry = globals
+        .value
+        .dict_items()
+        .and_then(|dict| dict.get(&key_uni).cloned())
+        .or_else(|| globals.value.globals_get("__name__").ok().flatten())?;
+    entry.as_text().map(str::to_string)
 }
 
 /// Host-object counterpart for callers that still hold a Python
@@ -327,13 +321,26 @@ impl SourceModule {
             .find(|(code, _)| code.co_name == name)
             .unwrap_or_else(|| panic!("{}: no `def {name}`", self.filename))
             .clone();
-        let mut func =
-            GraphFunc::from_host_code(code, Constant::new(self.globals().value()), defaults);
-        func.module_dict = Some(self.globals().clone());
+        let globals = Constant::new(ConstValue::ModuleDict(self.globals().clone()));
+        let mut func = GraphFunc::from_host_code(code, globals, defaults);
         decorate(&mut func);
         let func = HostObject::new_user_function(func);
         self.bind(name, ConstValue::HostObject(func.clone()));
         func
+    }
+
+    /// `newname = decorate(func_with_new_name(func, newname))`.
+    pub fn bind_copy(
+        &self,
+        func: &HostObject,
+        newname: &str,
+        decorate: impl FnOnce(&mut GraphFunc),
+    ) {
+        let func = func.user_function().expect("a function");
+        let mut copy = func_with_new_name(func, newname, None);
+        decorate(&mut copy);
+        let copy = HostObject::new_user_function(copy);
+        self.bind(newname, ConstValue::HostObject(copy));
     }
 }
 
@@ -359,24 +366,36 @@ mod tests {
         assert_eq!(f.module.as_deref(), Some("m"));
         // `f` sees the later definition, `g` itself, and a rebinding.
         for func in [f, g.user_function().expect("g is a function")] {
-            let globals = func.live_globals();
             assert_eq!(
-                globals
-                    .dict_items()
-                    .unwrap()
-                    .get(&ConstValue::byte_str("g")),
-                Some(&ConstValue::HostObject(g.clone()))
+                func.live_globals().globals_get("g"),
+                Ok(Some(ConstValue::HostObject(g.clone())))
             );
         }
         assert_eq!(module.module().module_get("g"), Some(g));
+        // A globals value that was read before is the same dict.
+        let globals = f.live_globals();
         module.bind("g", ConstValue::Int(1));
+        assert_eq!(globals.globals_get("g"), Ok(Some(ConstValue::Int(1))));
         assert_eq!(
-            f.live_globals()
-                .dict_items()
-                .unwrap()
-                .get(&ConstValue::byte_str("g")),
-            Some(&ConstValue::Int(1))
+            Constant::new(globals),
+            Constant::new(f.live_globals()),
+            "one dict object"
         );
+        // `func_with_new_name(func, newname, globals)` reads the new dict.
+        let other = Constant::new(ConstValue::Dict(std::sync::Arc::new(
+            [
+                (ConstValue::byte_str("__name__"), ConstValue::byte_str("n")),
+                (ConstValue::byte_str("g"), ConstValue::Int(2)),
+            ]
+            .into_iter()
+            .collect(),
+        )));
+        let copy = func_with_new_name(f, "h", Some(&other));
+        assert_eq!(
+            copy.live_globals().globals_get("g"),
+            Ok(Some(ConstValue::Int(2)))
+        );
+        assert_eq!(copy.module.as_deref(), Some("n"));
     }
 
     #[test]

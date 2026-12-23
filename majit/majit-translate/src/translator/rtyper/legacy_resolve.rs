@@ -577,6 +577,7 @@ fn const_value_to_concrete(value: &ConstValue) -> ConcreteType {
         ConstValue::Placeholder => ConcreteType::Unknown,
         ConstValue::Atom(_)
         | ConstValue::Dict(_)
+        | ConstValue::ModuleDict(_)
         | ConstValue::ByteStr(_)
         | ConstValue::UniStr(_)
         | ConstValue::Tuple(_)

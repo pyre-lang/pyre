@@ -59,7 +59,7 @@ use super::model::{
     SomeUnicodeCodePoint, SomeUnicodeString, SomeValue, SomeWeakRef, s_impossible_value, s_none,
     union, unionof,
 };
-use crate::flowspace::model::ConstValue;
+use crate::flowspace::model::{ConstValue, HOST_ENV};
 use crate::translator::rtyper::llannotation::lltype_to_annotation;
 use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
 use crate::translator::rtyper::rclass::OBJECTPTR;
@@ -168,6 +168,52 @@ fn lookup(qualname: &str) -> Option<BuiltinAnalyzer> {
     analyzers().get(qualname).copied()
 }
 
+/// `extregistry.is_registered(t)`. The entries of the string builders are
+/// analysers of this table.
+pub(super) fn has_result_annotation_entry(t: &ConstValue) -> bool {
+    crate::translator::rtyper::extregistry::is_registered(t) || builder_entry(t).is_some()
+}
+
+/// The entry whose `_about_` is `t`: `StringBuilderEntry` or
+/// `UnicodeBuilderEntry` (`rlib/rstring.py`).
+fn builder_entry(t: &ConstValue) -> Option<fn() -> SomeValue> {
+    let ConstValue::HostObject(obj) = t else {
+        return None;
+    };
+    let rstring = HOST_ENV.import_module("rpython.rlib.rstring")?;
+    let entries: [(&str, fn() -> SomeValue); 2] = [
+        ("StringBuilder", some_string_builder),
+        ("UnicodeBuilder", some_unicode_builder),
+    ];
+    entries
+        .into_iter()
+        .find(|(name, _)| rstring.module_get(name).as_ref() == Some(obj))
+        .map(|(_, result)| result)
+}
+
+fn some_string_builder() -> SomeValue {
+    SomeValue::StringBuilder(super::model::SomeStringBuilder::new())
+}
+
+fn some_unicode_builder() -> SomeValue {
+    SomeValue::UnicodeBuilder(super::model::SomeUnicodeBuilder::new())
+}
+
+/// `extregistry.lookup(t).compute_result_annotation()`.
+pub(super) fn compute_result_annotation(
+    t: &ConstValue,
+    bk: Option<&Rc<Bookkeeper>>,
+) -> Result<SomeValue, AnnotatorError> {
+    if let Some(result) = builder_entry(t) {
+        return Ok(result());
+    }
+    let entry = crate::translator::rtyper::extregistry::lookup(t)
+        .ok_or_else(|| AnnotatorError::new(format!("KeyError: no entry for {t:?}")))?;
+    let bk =
+        bk.ok_or_else(|| AnnotatorError::new(format!("annotation({t:?}) needs a bookkeeper")))?;
+    entry.compute_annotation_with_kwds(bk, &HashMap::new())
+}
+
 /// Per-analyser allow-list of `s_`-prefixed keyword argument names.
 ///
 /// Upstream's dispatch is `self.analyser(*args_s, **kwds_s)`, which
@@ -199,6 +245,8 @@ fn allowed_kwds(qualname: &str) -> &'static [&'static str] {
         }
         // BaseEntry.compute_result_annotation(self, s_init_size=None)
         "rstring.StringBuilder" | "rstring.UnicodeBuilder" => &["s_init_size"],
+        // ann_typeOf(s_val)
+        "lltype.typeOf" => &["s_val"],
         // ann_malloc(s_T, s_n=None, s_flavor=None, ...)
         "lltype.malloc" => &[
             "s_T",
@@ -1438,6 +1486,7 @@ pub fn builtin_bool(
             ConstValue::List(items) => !items.is_empty(),
             ConstValue::Graphs(graphs) => !graphs.is_empty(),
             ConstValue::Dict(m) => !m.is_empty(),
+            ConstValue::ModuleDict(m) => m.len() != 0,
             // HostObject / Function / Code etc. have no `__bool__`
             // override metadata in the Rust port, so take Python's
             // default `True`.
@@ -3882,9 +3931,9 @@ fn lltype_cast_int_to_ptr(
 fn lltype_type_of(
     bk: &Rc<Bookkeeper>,
     args_s: &[Option<SomeValue>],
-    _kwds: &HashMap<String, Option<SomeValue>>,
+    kwds: &HashMap<String, Option<SomeValue>>,
 ) -> Result<SomeValue, AnnotatorError> {
-    let [Some(s_val)] = args_s else {
+    let (([Some(s_val)], None) | ([], Some(Some(s_val)))) = (args_s, kwds.get("s_val")) else {
         return Err(AnnotatorError::new("ann_typeOf: expected (s_val)"));
     };
     let lltype = crate::translator::rtyper::llannotation::annotation_to_lltype(
@@ -4295,9 +4344,7 @@ fn rstring_string_builder(
     kwds: &HashMap<String, Option<SomeValue>>,
 ) -> Result<SomeValue, AnnotatorError> {
     check_builder_init_size(args_s, kwds)?;
-    Ok(SomeValue::StringBuilder(
-        super::model::SomeStringBuilder::new(),
-    ))
+    Ok(some_string_builder())
 }
 
 /// `UnicodeBuilderEntry` (`rlib/rstring.py`).
@@ -4307,9 +4354,7 @@ fn rstring_unicode_builder(
     kwds: &HashMap<String, Option<SomeValue>>,
 ) -> Result<SomeValue, AnnotatorError> {
     check_builder_init_size(args_s, kwds)?;
-    Ok(SomeValue::UnicodeBuilder(
-        super::model::SomeUnicodeBuilder::new(),
-    ))
+    Ok(some_unicode_builder())
 }
 
 /// Analyzer for `pyre_object::lltype::malloc[_typed]::<T>(value: T) -> *mut T`
@@ -11118,6 +11163,25 @@ mod tests {
         let err = call_builtin(&bk(), "std.alloc.alloc_zeroed", &[], &no_kwds())
             .expect_err("Layout argument is required");
         assert!(err.to_string().contains("expects a Layout"), "got {err}");
+    }
+
+    /// `ann_typeOf(s_val)` binds a positional or a `val=` argument.
+    #[test]
+    fn type_of_accepts_the_val_keyword() {
+        let bk = bk();
+        let s_int = || {
+            Some(SomeValue::Integer(
+                super::super::model::SomeInteger::default(),
+            ))
+        };
+        let keyword = HashMap::from([("s_val".to_string(), s_int())]);
+        let positional = call_builtin(&bk, "lltype.typeOf", &[s_int()], &no_kwds()).unwrap();
+        assert_eq!(
+            call_builtin(&bk, "lltype.typeOf", &[], &keyword).unwrap(),
+            positional
+        );
+        assert!(call_builtin(&bk, "lltype.typeOf", &[s_int()], &keyword).is_err());
+        assert!(call_builtin(&bk, "lltype.typeOf", &[], &no_kwds()).is_err());
     }
 
     #[test]

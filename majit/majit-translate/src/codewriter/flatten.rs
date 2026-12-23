@@ -1722,6 +1722,7 @@ pub(crate) fn constvalue_kind(cv: &ConstValue) -> char {
         | ConstValue::Tuple(_)
         | ConstValue::List(_)
         | ConstValue::Dict(_)
+        | ConstValue::ModuleDict(_)
         | ConstValue::Graphs(_)
         | ConstValue::LowLevelType(_)
         | ConstValue::Code(_)

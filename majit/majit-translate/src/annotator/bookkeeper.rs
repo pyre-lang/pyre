@@ -50,7 +50,7 @@ use crate::flowspace::argument::CallShape;
 use crate::flowspace::argument::Signature;
 use crate::flowspace::bytecode::cpython_code_signature;
 use crate::flowspace::model::{
-    BlockRef, ConstValue, Constant, GraphKey, GraphRef, HostGetAttrError, HostObject,
+    BlockRef, ConstValue, Constant, GraphKey, GraphRef, HostGetAttrError, HostObject, ModuleDict,
     NativeInstanceDict,
 };
 use crate::model::IndirectFamilyKey;
@@ -69,6 +69,7 @@ use crate::tool::algo::unionfind::UnionFind;
 pub enum ImmutableCacheKey {
     HostObject(HostObject),
     PrebuiltDict(ArcIdentity),
+    ModuleDict(ModuleDict),
     PrebuiltList(ListArcIdentity),
 }
 
@@ -5608,8 +5609,7 @@ impl Bookkeeper {
             let argtypes = types
                 .iter()
                 .map(super::signature::SigArgType::from_const)
-                .collect::<Result<_, _>>()
-                .map_err(|e| AnnotatorError::new(e.0))?;
+                .collect::<Result<_, _>>()?;
             fd.borrow_mut().annenforceargs = Some(Rc::new(super::signature::Sig::new(argtypes)));
         }
         // upstream: `if specializer is memo: return MemoDesc(...) else:
@@ -9390,7 +9390,9 @@ impl Bookkeeper {
             ConstValue::List(items) => {
                 self.immutable_list_with_key(Some(c), &c.value, items.as_slice())
             }
-            ConstValue::Dict(_) => self.immutable_dict_with_key(Some(c), &c.value),
+            ConstValue::Dict(_) | ConstValue::ModuleDict(_) => {
+                self.immutable_dict_with_key(Some(c), &c.value)
+            }
             // Legacy `ConstUInt` stored as `ConstValue::Int` with
             // `concretetype = Unsigned`. Prefer `ConstValue::UInt`; this
             // arm still annotates leftover Int+Unsigned stamps as
@@ -9552,7 +9554,9 @@ impl Bookkeeper {
                 Ok(SomeValue::Tuple(SomeTuple::new(items_s)))
             }
             ConstValue::List(items) => self.immutable_list_with_key(None, x, items.as_slice()),
-            ConstValue::Dict(_) => self.immutable_dict_with_key(None, x),
+            ConstValue::Dict(_) | ConstValue::ModuleDict(_) => {
+                self.immutable_dict_with_key(None, x)
+            }
             ConstValue::HostObject(obj) => self.immutablevalue_hostobject(obj, x),
             ConstValue::Function(_) => {
                 // Same `descs` cache as `getdesc_for_const` (`bookkeeper.py`
@@ -12009,6 +12013,7 @@ fn prebuilt_dict_cache_key(x: &ConstValue) -> Option<ImmutableCacheKey> {
     match x {
         ConstValue::List(l) => Some(ImmutableCacheKey::PrebuiltList(ListArcIdentity(l.clone()))),
         ConstValue::Dict(d) => Some(ImmutableCacheKey::PrebuiltDict(ArcIdentity(d.clone()))),
+        ConstValue::ModuleDict(d) => Some(ImmutableCacheKey::ModuleDict(d.clone())),
         ConstValue::HostObject(obj) => Some(ImmutableCacheKey::HostObject(obj.clone())),
         _ => None,
     }
@@ -12034,6 +12039,7 @@ fn r_dict_item_key(dictkeycontainer: &ConstValue) -> Result<ConstValue, Annotato
 fn prebuilt_dict_len(x: &ConstValue) -> Result<usize, AnnotatorError> {
     match x {
         ConstValue::Dict(items) => Ok(items.len()),
+        ConstValue::ModuleDict(dict) => Ok(dict.len()),
         ConstValue::HostObject(obj) if is_objectmodel_r_dict_instance(obj) => {
             match host_instance_attr(obj, "_dict")? {
                 ConstValue::Dict(items) => Ok(items.len()),
@@ -12051,6 +12057,7 @@ fn prebuilt_dict_len(x: &ConstValue) -> Result<usize, AnnotatorError> {
 fn prebuilt_dict_items(x: &ConstValue) -> Result<Vec<(ConstValue, ConstValue)>, AnnotatorError> {
     match x {
         ConstValue::Dict(items) => Ok(items.iter().map(|(k, v)| (k.clone(), v.clone())).collect()),
+        ConstValue::ModuleDict(dict) => Ok(dict.items()),
         ConstValue::HostObject(obj) if is_objectmodel_r_dict_instance(obj) => {
             let inner = host_instance_attr(obj, "_dict")?;
             let ConstValue::Dict(items) = inner else {

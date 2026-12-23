@@ -922,6 +922,7 @@ impl Repr for UnicodeRepr {
                 ));
             }
             ConstValue::UniStr(s) => ConstUnicodeCacheKey::from_unicode(s),
+            ConstValue::UniChar(code) => ConstUnicodeCacheKey::from_unichar(*code),
             ConstValue::ByteStr(bytes) => ConstUnicodeCacheKey::from_bytes(bytes),
             other => {
                 return Err(TyperError::message(format!("not a str: {other:?}")));
@@ -5656,7 +5657,7 @@ mod tests {
         assert_eq!(first.concretetype.as_ref(), Some(r.lowleveltype()));
         assert_eq!(
             prebuilt_unicode_bytes_and_hash(first_ptr),
-            Some((Vec::new(), ll_unicodehash_value(&[])))
+            Some((Vec::new(), ll_unicodehash_value::<char>(&[])))
         );
 
         let latin = r.convert_const(&ConstValue::byte_str([0xff])).unwrap();
