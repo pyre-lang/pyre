@@ -6569,6 +6569,16 @@ impl<'a> Lowering<'a> {
                 // assign must keep the mark so `slice::len` / `Rvalue::Len`
                 // still emit `__strlen` rather than `arraylen_gc`.
                 let dest_local = i as usize;
+                // The `STR` word of a copied `as_ptr` view, not a `CCHARP`.
+                let string_view_byte_ptr_copy = match &rvalue {
+                    Rvalue::Use(op, _) | Rvalue::Cast(_, op, _) => {
+                        self.is_string_view_byte_ptr_copy(op, &dest_ty)
+                    }
+                    Rvalue::UnaryOp(kind, op) if unary_op_is_cast(kind) => {
+                        self.is_string_view_byte_ptr_copy(op, &dest_ty)
+                    }
+                    _ => false,
+                };
                 let inherit_byte_view = match &rvalue {
                     Rvalue::Use(op, _) | Rvalue::Cast(_, op, _) => {
                         self.operand_is_string_byte_view(op)
@@ -6813,7 +6823,9 @@ impl<'a> Lowering<'a> {
                 // Dest `*u8` is CCHARP (`rffi.py` `CCHARP`). `rbuiltin.py`
                 // `gen_cast`: a GCREF source is a new dest-typed word, not
                 // an alias (`llmemory.cast_ptr_to_adr` / `rffi.cast`).
-                self.bind_raw_u8_dest(mir_bb, i as usize, &dest_ty);
+                if !string_view_byte_ptr_copy {
+                    self.bind_raw_u8_dest(mir_bb, i as usize, &dest_ty);
+                }
                 if let Some(src) = inherit_interior_src {
                     self.inherit_interior_elem_alias(dest_local, src);
                 }

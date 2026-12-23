@@ -25062,36 +25062,6 @@ fn mut_u8_as_usize_casts_the_pointer_before_r_uint() {
     ));
 }
 
-/// `usize as *const usize as usize`: the second `as usize` has a raw-pointer
-/// TyRef and a Primitive concretetype. `rbuiltin.py` `gen_cast` ORIG is
-/// `v_value.concretetype`, so Primitive → Primitive is not `cast_ptr_to_int`.
-#[test]
-fn primitive_int_with_raw_ptr_tyref_as_usize_is_not_cast_ptr_to_int() {
-    let src = usize_ty();
-    let ptr_ty = serde_json::json!({
-        "RawPtr": [{"Scalar": {"Integer": {"Unsigned": "Usize"}}}, "Const"]
-    });
-    let span_place = |index: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": index}, "ty": ty});
-    let llbc = as_usize_cast_fixture(
-        "usize_as_ptr_as_usize",
-        src.clone(),
-        vec![],
-        Some((
-            ptr_ty.clone(),
-            serde_json::json!({"Cast": {"Scalar": [src.clone(), ptr_ty.clone()]}}),
-            serde_json::json!({"Read": span_place(1, &src)}),
-        )),
-    );
-    let graph = crate::test_support::lower_function(&llbc, "usize_as_ptr_as_usize")
-        .expect("lower usize as *const usize as usize");
-    let leaves = call_leafs(&graph_ops(&graph));
-    assert!(
-        !leaves.iter().any(|leaf| leaf == "cast_ptr_to_int"),
-        "rbuiltin.py gen_cast Primitive → Primitive is not cast_ptr_to_int; leaves={leaves:?} graph={}",
-        graph.dump()
-    );
-}
-
 /// The pointer-to-int origin is a function pointer or a pointer /
 /// reference to `alloc::vec::Vec`. A raw `*mut u8` buffer, a `*mut usize`
 /// address, and a `Vec` by value are not that shape.

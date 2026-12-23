@@ -16363,6 +16363,29 @@ fn str_view_index_is_strgetitem() {
 /// (ref-kind). A one-word view has no owner (`ll_stritem_nonneg`).
 #[test]
 fn str_view_ptr_add_getitem_keeps_str_ref_kind() {
+    assert_str_view_ptr_add_getitem(None);
+}
+
+/// The same read through `let q = p` or `p as *const u8`: `STORE_FAST`
+/// (`flowcontext.py`) binds the value unchanged, so `q` is the STR too.
+#[test]
+fn copied_str_view_ptr_add_getitem_keeps_str_ref_kind() {
+    let dest = window_const_u8_ptr();
+    for copy in [
+        (|value, _| serde_json::json!({"Use": [value, "No"]}))
+            as fn(serde_json::Value, serde_json::Value) -> serde_json::Value,
+        |value, dest| serde_json::json!({"UnaryOp": [{"Cast": {"RawPtr": [dest, dest]}}, value]}),
+        |value, dest| serde_json::json!({"Cast": [{"RawPtr": [dest, dest]}, value, dest]}),
+    ] {
+        assert_str_view_ptr_add_getitem(Some(&|value| copy(value, dest.clone())));
+    }
+}
+
+/// `ptr_copy` is an rvalue of the read `as_ptr` result, assigned to the
+/// local that `add` then takes.
+fn assert_str_view_ptr_add_getitem(
+    ptr_copy: Option<&dyn Fn(serde_json::Value) -> serde_json::Value>,
+) {
     use crate::model::{CallTarget, ConcreteType, OpKind};
 
     let utf8_adt = serde_json::json!({
@@ -16433,6 +16456,20 @@ fn str_view_ptr_add_getitem_keeps_str_ref_kind() {
         vec![ptr_ty.clone(), n.clone()],
         ptr_ty.clone(),
     );
+    let as_ptr_local = window_place(serde_json::json!({"Local": 5}), &ptr_ty);
+    let copy_statements: Vec<serde_json::Value> = ptr_copy
+        .iter()
+        .map(|copy| {
+            serde_json::json!({
+                "span": window_span(),
+                "kind": {"Assign": [
+                    window_place(serde_json::json!({"Local": 7}), &ptr_ty),
+                    copy(serde_json::json!({"Read": as_ptr_local}))
+                ]}
+            })
+        })
+        .collect();
+    let base_local = if ptr_copy.is_some() { 7 } else { 5 };
     let caller = serde_json::json!({
         "def_id": 0,
         "item_meta": window_meta(&["fixture", "ascii_codepoint_at"], true),
@@ -16446,7 +16483,8 @@ fn str_view_ptr_add_getitem_keeps_str_ref_kind() {
                 window_local(3, &utf8_ref),
                 window_local(4, &shared),
                 window_local(5, &ptr_ty),
-                window_local(6, &ptr_ty)
+                window_local(6, &ptr_ty),
+                window_local(7, &ptr_ty)
             ]},
             "body": [
                 {
@@ -16477,7 +16515,7 @@ fn str_view_ptr_add_getitem_keeps_str_ref_kind() {
                         "args": [{"Read": window_place(serde_json::json!({"Local": 4}), &shared)}]}, "dest": window_place(serde_json::json!({"Local": 5}), &ptr_ty), "target": 3, "on_unwind": 1}}}
                 },
                 {
-                    "statements": [],
+                    "statements": copy_statements,
                     "kind": "Regular",
                     "terminator": {"span": window_span(), "kind": {"Call": {"call": {
                         "func": {"Regular": {
@@ -16485,7 +16523,7 @@ fn str_view_ptr_add_getitem_keeps_str_ref_kind() {
                             "generics": window_empty_generics()
                         }},
                         "args": [
-                            {"Read": window_place(serde_json::json!({"Local": 5}), &ptr_ty)},
+                            {"Read": window_place(serde_json::json!({"Local": base_local}), &ptr_ty)},
                             {"Read": window_place(serde_json::json!({"Local": 2}), &n)}
                         ]}, "dest": window_place(serde_json::json!({"Local": 6}), &ptr_ty), "target": 4, "on_unwind": 1}}}
                 },
@@ -43712,6 +43750,51 @@ fn char_as_i8_emits_ord_then_int_signext() {
     );
 }
 
+/// `p as u8` / `p as i8` of a pointer is `cast_ptr_to_int`, then
+/// `gen_cast(..., TGT)` (`rbuiltin.py`): `jtransform.py`
+/// `_int_to_int_cast` masks or sign-extends the address word. Both MIR
+/// spellings of the cast.
+#[test]
+fn pointer_as_narrow_int_converts_the_address_word() {
+    let rvalues: [fn(serde_json::Value, serde_json::Value) -> serde_json::Value; 2] = [
+        |value, dest| serde_json::json!({"UnaryOp": [{"Cast": dest}, value]}),
+        |value, dest| serde_json::json!({"Cast": [{"Scalar": [null, dest]}, value, dest]}),
+    ];
+    for rvalue in rvalues {
+        for (dest, unsigned) in [(u8_ty(), true), (i8_ty(), false)] {
+            let src = mut_u8_ty_json();
+            let llbc = cast_rvalue_fixture("p_as_narrow", &src, &dest, |value| {
+                rvalue(value, dest.clone())
+            });
+            let graph = crate::test_support::lower_function(&llbc, "p_as_narrow")
+                .expect("lower pointer as narrow int");
+            let result_of = |leaf: &str| {
+                graph_ops(&graph).iter().find_map(|op| match &op.kind {
+                    OpKind::Call {
+                        target: CallTarget::FunctionPath { segments, .. },
+                        ..
+                    } if segments.last().map(String::as_str) == Some(leaf) => op.result.clone(),
+                    _ => None,
+                })
+            };
+            let address = result_of("cast_ptr_to_int")
+                .unwrap_or_else(|| panic!("the address is taken; graph={}", graph.dump()));
+            let converted = if unsigned {
+                let word = result_of("r_uint")
+                    .unwrap_or_else(|| panic!("the word is unsigned; graph={}", graph.dump()));
+                graph_has_and_of(&graph, &word, 0xFF)
+            } else {
+                graph_has_signext_of(&graph, &address, 1)
+            };
+            assert!(
+                converted,
+                "the address keeps one byte; graph={}",
+                graph.dump()
+            );
+        }
+    }
+}
+
 /// `c as u32` is `ord(c)` then `r_uint` (`rstr.py`
 /// `AbstractUniCharRepr.rtype_ord`, then `rarithmetic.r_uint`).
 #[test]
@@ -44466,6 +44549,17 @@ fn scalar_int_cast_fixture(
     src_ty: serde_json::Value,
     dest_ty: serde_json::Value,
 ) -> Llbc {
+    let rvalue = |value: serde_json::Value| serde_json::json!({"UnaryOp": [{"Cast": dest_ty.clone()}, value]});
+    cast_rvalue_fixture(name, &src_ty, &dest_ty, rvalue)
+}
+
+/// `fn name(value: src) -> dest` whose body is `rvalue` of the read argument.
+fn cast_rvalue_fixture(
+    name: &str,
+    src_ty: &serde_json::Value,
+    dest_ty: &serde_json::Value,
+    rvalue: impl Fn(serde_json::Value) -> serde_json::Value,
+) -> Llbc {
     let span = span_json();
     let caller = serde_json::json!({
         "def_id": 0,
@@ -44482,11 +44576,8 @@ fn scalar_int_cast_fixture(
                 "statements": [{
                     "span": span,
                     "kind": {"Assign": [
-                        place(0, &dest_ty),
-                        {"UnaryOp": [
-                            {"Cast": dest_ty.clone()},
-                            {"Read": place(1, &src_ty)}
-                        ]}
+                        place(0, dest_ty),
+                        rvalue(serde_json::json!({"Read": place(1, src_ty)}))
                     ]}
                 }],
                 "terminator": {"span": span, "kind": "Return"}
