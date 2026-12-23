@@ -3758,7 +3758,7 @@ pub fn install_default_builtins(mut ns: PyObjectRef) {
             // `w_object` -> argname `object` (`UnwrapSpec_Check.visit__W_Root`).
             crate::gateway::make_module_builtin_function_with_signature_posonly_marker(
                 "id",
-                builtin_id,
+                __majit_wrap_builtin_id,
                 crate::gateway::Signature::new(vec!["object"], None, None, 0, 1),
             )
         },
@@ -21958,17 +21958,18 @@ fn dir_names_update(names_slot: usize, keys: Vec<PyObjectRef>) {
 /// sorts them afterwards; `object.__dir__` / `type.__dir__` hand them back as
 /// they stand.
 fn dir_names_list(names_slot: usize) -> PyObjectRef {
-    let _roots = pyre_object::gc_roots::push_roots();
     let names = pyre_object::gc_roots::shadow_stack_get(names_slot);
-    let collected: Vec<PyObjectRef> = unsafe { pyre_object::w_dict_items(names) }
-        .into_iter()
-        .map(|(key, _)| key)
-        .collect();
-    let keys_slot = pyre_object::gc_roots::pin_roots(&collected);
-    let keys = (0..collected.len())
-        .map(|index| pyre_object::gc_roots::shadow_stack_get(keys_slot + index))
-        .collect();
-    w_list_new(keys)
+    w_list_new(unsafe { pyre_object::w_dict_keys(names) })
+}
+
+/// Sort a freshly created, unaliased `W_ListObject` in place (matches
+/// `app_inspect.py` `sorted(dir_meth())` without copying the brand-new list a
+/// second time through `builtin_list_ctor`).
+fn sort_fresh_list_in_place(w_list: PyObjectRef) -> Result<PyObjectRef, crate::PyError> {
+    let _roots = pyre_object::gc_roots::push_roots();
+    let list_slot = pyre_object::gc_roots::pin_roots(&[w_list]);
+    sort_list_in_place(list_slot, None, false)?;
+    Ok(pyre_object::gc_roots::shadow_stack_get(list_slot))
 }
 
 /// util.py `_classdir` / `merge_class_dict` — union `getattr(klass,
@@ -21986,11 +21987,28 @@ unsafe fn classdir_recurse(w_cls: PyObjectRef, names_slot: usize) -> Result<(), 
     let _roots = pyre_object::gc_roots::push_roots();
     let cls_slot = pyre_object::gc_roots::shadow_stack_len();
     let w_cls = pyre_object::gc_roots::pin_root(w_cls);
-    // getattr(klass, '__dict__', None): names.update(ns).  This is deliberately
-    // iterable-driven, not dict-only: app-level PyPy accepts any iterable here.
+    // getattr(klass, '__dict__', None): names.update(ns).  When `__dict__` is a
+    // plain `mappingproxy` wrapping an exact `dict` (or an exact `dict`), read
+    // its keys directly without allocating an intermediate `iter` / pair list.
     match crate::baseobjspace::getattr_str(w_cls, "__dict__") {
         Ok(w_ns) if !w_ns.is_null() && !unsafe { pyre_object::is_none(w_ns) } => {
-            dir_names_update(names_slot, collect_iterable(w_ns)?);
+            let keys = if unsafe {
+                pyre_object::is_exact_type(w_ns, &pyre_object::MAPPING_PROXY_TYPE)
+            } {
+                let inner = unsafe { pyre_object::dictproxyobject::w_dict_proxy_get_mapping(w_ns) };
+                if !inner.is_null()
+                    && unsafe { pyre_object::is_exact_type(inner, &pyre_object::DICT_TYPE) }
+                {
+                    unsafe { pyre_object::w_dict_keys(inner) }
+                } else {
+                    collect_iterable(w_ns)?
+                }
+            } else if unsafe { pyre_object::is_exact_type(w_ns, &pyre_object::DICT_TYPE) } {
+                unsafe { pyre_object::w_dict_keys(w_ns) }
+            } else {
+                collect_iterable(w_ns)?
+            };
+            dir_names_update(names_slot, keys);
         }
         Ok(_) => {}
         Err(e) if e.kind == crate::PyErrorKind::AttributeError => {}
@@ -22001,7 +22019,18 @@ unsafe fn classdir_recurse(w_cls: PyObjectRef, names_slot: usize) -> Result<(), 
     let w_cls = pyre_object::gc_roots::shadow_stack_get(cls_slot);
     match crate::baseobjspace::getattr_str(w_cls, "__bases__") {
         Ok(bases) if !bases.is_null() && !unsafe { pyre_object::is_none(bases) } => {
-            let bases = collect_iterable(bases)?;
+            let bases = if unsafe { pyre_object::is_exact_type(bases, &pyre_object::TUPLE_TYPE) } {
+                let len = unsafe { pyre_object::w_tuple_len(bases) };
+                let mut vec = Vec::with_capacity(len);
+                for i in 0..len {
+                    if let Some(item) = unsafe { pyre_object::w_tuple_getitem(bases, i as i64) } {
+                        vec.push(item);
+                    }
+                }
+                vec
+            } else {
+                collect_iterable(bases)?
+            };
             let _base_roots = pyre_object::gc_roots::push_roots();
             let bases_slot = pyre_object::gc_roots::pin_roots(&bases);
             for index in 0..bases.len() {
@@ -22045,13 +22074,7 @@ pub(crate) fn object_dir_default(obj: PyObjectRef) -> Result<PyObjectRef, crate:
             }
         }
         if !w_dict.is_null() && pyre_object::is_dict(w_dict) {
-            dir_names_update(
-                names_slot,
-                pyre_object::w_dict_items(w_dict)
-                    .into_iter()
-                    .map(|(key, _)| key)
-                    .collect(),
-            );
+            dir_names_update(names_slot, pyre_object::w_dict_keys(w_dict));
         }
         if let Some(w_type) =
             crate::typedef::r#type(pyre_object::gc_roots::shadow_stack_get(obj_slot))
@@ -22189,7 +22212,6 @@ pub(crate) fn builtin_dir(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::Py
     // Python. The receiver is reloaded from this slot after each of them.
     let obj_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(obj);
-    let names_slot = dir_names_new();
     unsafe {
         if pyre_object::is_module(pyre_object::gc_roots::shadow_stack_get(obj_slot)) {
             // Route through `w_module.w_dict` so dict-subclass-backed
@@ -22199,59 +22221,62 @@ pub(crate) fn builtin_dir(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::Py
             // `pypy/interpreter/module.py Module.getdict()` returns
             // the dict directly regardless of subclass; pyre branches
             // on the underlying shape:
-            //   - exact `W_DictObject` → `w_dict_items` returns the
-            //     storage-proxy union view in one call, keeping
-            //     lone-surrogate global names.
+            //   - exact `dict` (including `W_ModuleDictObject`) →
+            //     `w_dict_keys` returns the keys directly, matching
+            //     `descr_module__dir__`'s `list(w_dict)` without allocating
+            //     an intermediate `W_DictObject`, re-hashing every key, or
+            //     copying the list again in `sorted()`.
             //   - dict subclass instance → iterate keys via the
             //     standard `iter()` protocol so the subclass's
             //     `__iter__` override participates (PyPy's
             //     `space.iter(w_dict)` would do the same).
             let w_dict =
                 pyre_object::w_module_get_w_dict(pyre_object::gc_roots::shadow_stack_get(obj_slot));
-            if !w_dict.is_null() {
-                // module.py descr_module__dir__ — a `__dir__` stored in the
-                // module's own dict drives dir() (called with no arguments);
-                // otherwise the dict keys are listed. `finditem_str` may run
-                // Python, so the dict is reloaded for the key walk after it.
-                let dict_slot = pyre_object::gc_roots::shadow_stack_len();
-                let _ = pyre_object::gc_roots::pin_root(w_dict);
-                if let Some(mod_dir) = crate::baseobjspace::finditem_str(
-                    pyre_object::gc_roots::shadow_stack_get(dict_slot),
-                    "__dir__",
-                )? && !mod_dir.is_null()
-                {
-                    let result = crate::call::call_function_impl_result(mod_dir, &[])?;
-                    return builtin_sorted(&[result]);
-                }
-                let w_dict = pyre_object::gc_roots::shadow_stack_get(dict_slot);
-                if pyre_object::is_dict(w_dict) {
-                    dir_names_update(
-                        names_slot,
-                        pyre_object::w_dict_items(w_dict)
-                            .into_iter()
-                            .map(|(key, _)| key)
-                            .collect(),
-                    );
-                } else if let Ok(keys_iter) = crate::baseobjspace::iter(w_dict)
-                    && let Ok(keys) = crate::builtins::collect_iterable(keys_iter)
-                {
-                    dir_names_update(names_slot, keys);
-                }
+            if w_dict.is_null() {
+                return Ok(w_list_new(Vec::new()));
             }
+            // module.py descr_module__dir__ — a `__dir__` stored in the
+            // module's own dict drives dir() (called with no arguments);
+            // otherwise the dict keys are listed. `finditem_str` may run
+            // Python, so the dict is reloaded for the key walk after it.
+            let dict_slot = pyre_object::gc_roots::shadow_stack_len();
+            let _ = pyre_object::gc_roots::pin_root(w_dict);
+            if let Some(mod_dir) = crate::baseobjspace::finditem_str(
+                pyre_object::gc_roots::shadow_stack_get(dict_slot),
+                "__dir__",
+            )? && !mod_dir.is_null()
+            {
+                let result = crate::call::call_function_impl_result(mod_dir, &[])?;
+                return builtin_sorted(&[result]);
+            }
+            let w_dict = pyre_object::gc_roots::shadow_stack_get(dict_slot);
+            if pyre_object::is_exact_type(w_dict, &pyre_object::DICT_TYPE) {
+                return sort_fresh_list_in_place(w_list_new(pyre_object::w_dict_keys(w_dict)));
+            }
+            let names_slot = dir_names_new();
+            if let Ok(keys_iter) = crate::baseobjspace::iter(w_dict)
+                && let Ok(keys) = crate::builtins::collect_iterable(keys_iter)
+            {
+                dir_names_update(names_slot, keys);
+            }
+            return sort_fresh_list_in_place(dir_names_list(names_slot));
         } else if pyre_object::is_type(pyre_object::gc_roots::shadow_stack_get(obj_slot)) {
             // util.py `_classdir` (`type.__dir__`, typeobject.py:1234) —
             // the class's `__dict__` keys unioned with `_classdir` of each
             // base, recursively.
+            let names_slot = dir_names_new();
             classdir_into(
                 pyre_object::gc_roots::shadow_stack_get(obj_slot),
                 names_slot,
             )?;
+            return sort_fresh_list_in_place(dir_names_list(names_slot));
         } else if pyre_object::is_instance(pyre_object::gc_roots::shadow_stack_get(obj_slot)) {
             // util.py `_objectdir` (`object.__dir__`) — use ordinary
             // `getattr(obj, '__dict__'/'__class__', None)`, not raw layout
             // fields.  A class may shadow either name with a slot/descriptor;
             // in particular an uninitialised `__class__` slot suppresses the
             // recursive class namespace while the live `__dict__` remains.
+            let names_slot = dir_names_new();
             let w_dict = match crate::baseobjspace::getattr_str(
                 pyre_object::gc_roots::shadow_stack_get(obj_slot),
                 "__dict__",
@@ -22262,13 +22287,7 @@ pub(crate) fn builtin_dir(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::Py
                 Err(e) => return Err(e),
             };
             if let Some(w_dict) = w_dict {
-                dir_names_update(
-                    names_slot,
-                    pyre_object::w_dict_items(w_dict)
-                        .into_iter()
-                        .map(|(key, _)| key)
-                        .collect(),
-                );
+                dir_names_update(names_slot, pyre_object::w_dict_keys(w_dict));
             }
             let w_class = match crate::baseobjspace::getattr_str(
                 pyre_object::gc_roots::shadow_stack_get(obj_slot),
@@ -22283,21 +22302,18 @@ pub(crate) fn builtin_dir(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::Py
             {
                 classdir_into(w_class, names_slot)?;
             }
+            return sort_fresh_list_in_place(dir_names_list(names_slot));
         } else {
             // Fallback `_objectdir` (util.py) for builtin W_Root types
             // (Function, StaticMethod, PyTraceback, dict views, etc.).  Some
             // W_Root subclasses own a typed dictionary field even though
             // `is_instance()` is false, so use W_Root.getdict + _classdir
             // rather than assuming this whole branch has no instance dict.
-            return builtin_sorted(&[object_dir_default(
+            return sort_fresh_list_in_place(object_dir_default(
                 pyre_object::gc_roots::shadow_stack_get(obj_slot),
-            )?]);
+            )?);
         }
     }
-    // `_dir_object` sorts what `__dir__` returned, so a namespace holding a
-    // key that does not order against a `str` raises from the comparison
-    // rather than being filtered away.
-    builtin_sorted(&[dir_names_list(names_slot)])
 }
 
 /// `operation.py id(space, w_object)` — `space.id`, then the
@@ -22338,6 +22354,30 @@ fn builtin_id(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
     }
     Ok(w_res)
 }
+
+#[majit_macros::dont_look_inside]
+fn builtin_id_slow(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
+    builtin_id(args)
+}
+
+/// `operation.py id(space, w_object)` — fast path for objects whose exact type
+/// has no `immutable_unique_id` override (and when no audit hooks are armed):
+/// calls `gc_id_raw` (matching PyPy's `_ll_1_gc_id`) and boxes via `w_int_new`
+/// so the optimizer can virtualize the `W_IntObject`.
+pub fn __majit_wrap_builtin_id(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
+    if args.len() == 1 {
+        let w_obj = args[0];
+        if !w_obj.is_null()
+            && !unsafe { crate::baseobjspace::has_immutable_unique_id_type(w_obj) }
+            && !crate::module::sys::vm::audit_hooks_armed_raw()
+        {
+            return Ok(w_int_new(pyre_object::gc_hook::gc_id_raw(w_obj)));
+        }
+    }
+    builtin_id_slow(args)
+}
+
+crate::builtin_wrapper_descriptor!(__majit_wrap_builtin_id_target, __majit_wrap_builtin_id);
 
 /// `hash(obj)` — PyPy: `descroperation.py hash`.
 ///
@@ -24185,7 +24225,10 @@ pub fn sort_list_without_key_native(list: PyObjectRef, reverse: bool) -> bool {
         if sort_bytes_list_storage(list, reverse) {
             return true;
         }
-        sort_ascii_list_storage(list, reverse)
+        if sort_ascii_list_storage(list, reverse) {
+            return true;
+        }
+        sort_exact_str_object_list_storage(list, reverse)
     }
 }
 
@@ -24262,6 +24305,9 @@ pub fn sort_list_in_place(
                 return Ok(());
             }
             if sort_ascii_list_storage(list, reverse) {
+                return Ok(());
+            }
+            if sort_exact_str_object_list_storage(list, reverse) {
                 return Ok(());
             }
         }
@@ -24383,44 +24429,113 @@ unsafe fn sort_float_list_storage(list: PyObjectRef, reverse: bool) -> bool {
 
 /// `BytesListStrategy.sort` / `StringSort` (`listobject.py` / `miscutils.py`).
 ///
-/// `StringSort(l, len(l))` over the unerased bytes storage. `StringSort.lt`
-/// is `a < b` — `object_array::ll_chars_strcmp` over `bytes_block_chars`.
-/// Comparisons allocate nothing, so nothing collects during the sort.
-/// `sorter.sort()` then `l.reverse()` when `reverse` (`BytesListStrategy.sort`).
+/// Sorts the unerased `BytesBlock` slice directly: comparisons allocate nothing
+/// and introduce no new GC pointers, so one write barrier on the block replaces
+/// the per-swap `write_barrier_from_array` calls inside `TimSort`.
 #[inline(never)]
 unsafe fn sort_bytes_list_storage(list: PyObjectRef, reverse: bool) -> bool {
     if !pyre_object::listobject::w_list_uses_bytes_storage(list) {
         return false;
     }
-    let mut storage = BytesListStorage {
-        list: &mut *(list as *mut pyre_object::listobject::W_ListObject),
-    };
-    crate::listsort::sort_storage(&mut storage, &mut StringLt).unwrap_or_else(|_| unreachable!());
-    if reverse {
-        crate::listsort::reverse_storage(&mut storage);
+    let w_list = &mut *(list as *mut pyre_object::listobject::W_ListObject);
+    let len = pyre_object::listobject::ll_list_bytes_length(w_list);
+    if len <= 1 {
+        return true;
     }
+    let block = pyre_object::listobject::ll_list_bytes_items(w_list);
+    if block.is_null() {
+        return true;
+    }
+    let slice = std::slice::from_raw_parts_mut(
+        pyre_object::object_array::items_block_items_base(block)
+            as *mut *const pyre_object::bytesobject::BytesBlock,
+        len,
+    );
+    crate::listsort::sort_with(slice, &mut StringLt).unwrap_or_else(|_| unreachable!());
+    if reverse {
+        slice.reverse();
+    }
+    pyre_object::gc_hook::try_gc_write_barrier(block as pyre_object::gc_hook::GCREF);
     true
 }
 
 /// `AsciiListStrategy.sort` / `StringSort` (`listobject.py` / `miscutils.py`).
 ///
-/// Same `StringSort` as bytes, over the unerased ascii `STR` storage, through
-/// `list.ascii_getitem` / `list.ascii_setitem`. Comparisons allocate nothing,
-/// so nothing collects during the sort. `sorter.sort()` then `l.reverse()`
-/// when `reverse` (`AsciiListStrategy.sort`).
+/// Same `StringSort` as bytes, over the unerased ascii `STR` slice directly.
 #[inline(never)]
 unsafe fn sort_ascii_list_storage(list: PyObjectRef, reverse: bool) -> bool {
     if !pyre_object::listobject::w_list_uses_ascii_storage(list) {
         return false;
     }
-    let mut storage = AsciiListStorage {
-        list: &mut *(list as *mut pyre_object::listobject::W_ListObject),
-    };
-    crate::listsort::sort_storage(&mut storage, &mut StringLt).unwrap_or_else(|_| unreachable!());
-    if reverse {
-        crate::listsort::reverse_storage(&mut storage);
+    let w_list = &mut *(list as *mut pyre_object::listobject::W_ListObject);
+    let len = pyre_object::listobject::ll_list_ascii_length(w_list);
+    if len <= 1 {
+        return true;
     }
+    let block = pyre_object::listobject::ll_list_ascii_items(w_list);
+    if block.is_null() {
+        return true;
+    }
+    let slice = std::slice::from_raw_parts_mut(
+        pyre_object::object_array::items_block_items_base(block)
+            as *mut *const pyre_object::unicodeobject::UnicodeValueStorage,
+        len,
+    );
+    crate::listsort::sort_with(slice, &mut StringLt).unwrap_or_else(|_| unreachable!());
+    if reverse {
+        slice.reverse();
+    }
+    pyre_object::gc_hook::try_gc_write_barrier(block as pyre_object::gc_hook::GCREF);
     true
+}
+
+/// Exact-`str` fast path for `ObjectListStrategy` (e.g. lists containing lone
+/// surrogates from `dir()` or `sorted(dt)`). Comparisons allocate nothing and
+/// never run user code, so the backing `ItemsBlock` is sorted in place without
+/// detaching to the shadow stack; `reverse` uses the reverse/sort/reverse pair
+/// to preserve stability across equal distinct `str` objects.
+#[inline(never)]
+unsafe fn sort_exact_str_object_list_storage(list: PyObjectRef, reverse: bool) -> bool {
+    if !pyre_object::listobject::w_list_uses_object_storage(list) {
+        return false;
+    }
+    let w_list = &mut *(list as *mut pyre_object::listobject::W_ListObject);
+    let len = pyre_object::listobject::ll_list_obj_length(w_list);
+    if len <= 1 {
+        return true;
+    }
+    let block = w_list.items;
+    if block.is_null() {
+        return false;
+    }
+    let slice = std::slice::from_raw_parts_mut(
+        pyre_object::object_array::items_block_items_base(block),
+        len,
+    );
+    if !slice
+        .iter()
+        .all(|&item| pyre_object::is_exact_type(item, &pyre_object::STR_TYPE))
+    {
+        return false;
+    }
+    if reverse {
+        slice.reverse();
+    }
+    crate::listsort::sort_with(slice, &mut ExactStrObjLt).unwrap_or_else(|_| unreachable!());
+    if reverse {
+        slice.reverse();
+    }
+    pyre_object::gc_hook::try_gc_write_barrier(block as pyre_object::gc_hook::GCREF);
+    true
+}
+
+struct ExactStrObjLt;
+
+impl crate::listsort::SortLt<PyObjectRef> for ExactStrObjLt {
+    #[inline(always)]
+    fn lt(&mut self, a: PyObjectRef, b: PyObjectRef) -> Result<bool, crate::PyError> {
+        Ok(unsafe { w_str_get_wtf8(a).as_bytes() < w_str_get_wtf8(b).as_bytes() })
+    }
 }
 
 /// Unerased Integer-strategy storage `TimSort.list`.
@@ -24472,63 +24587,6 @@ impl crate::listsort::SortStorage<f64> for FloatListStorage<'_> {
     }
 }
 
-/// Unerased Bytes-strategy storage `TimSort.list`.
-///
-/// `getitem` / `setitem` / `len` are `ll_list_bytes_{getitem,setitem}_fast` /
-/// `ll_list_bytes_length` (`list.bytes_getitem` / `list.bytes_setitem` /
-/// `list.bytes_len`).
-struct BytesListStorage<'a> {
-    list: &'a mut pyre_object::listobject::W_ListObject,
-}
-
-impl crate::listsort::SortStorage<*const pyre_object::bytesobject::BytesBlock>
-    for BytesListStorage<'_>
-{
-    #[inline(always)]
-    fn len(&self) -> usize {
-        bytes_list_storage_len(self.list)
-    }
-
-    #[inline(always)]
-    fn getitem(&self, index: usize) -> *const pyre_object::bytesobject::BytesBlock {
-        bytes_list_storage_getitem(self.list, index)
-    }
-
-    #[inline(always)]
-    fn setitem(&mut self, index: usize, value: *const pyre_object::bytesobject::BytesBlock) {
-        bytes_list_storage_setitem(self.list, index, value)
-    }
-}
-
-/// Unerased Ascii-strategy storage `TimSort.list`, the STR twin of
-/// [`BytesListStorage`].
-struct AsciiListStorage<'a> {
-    list: &'a mut pyre_object::listobject::W_ListObject,
-}
-
-impl crate::listsort::SortStorage<*const pyre_object::unicodeobject::UnicodeValueStorage>
-    for AsciiListStorage<'_>
-{
-    #[inline(always)]
-    fn len(&self) -> usize {
-        ascii_list_storage_len(self.list)
-    }
-
-    #[inline(always)]
-    fn getitem(&self, index: usize) -> *const pyre_object::unicodeobject::UnicodeValueStorage {
-        ascii_list_storage_getitem(self.list, index)
-    }
-
-    #[inline(always)]
-    fn setitem(
-        &mut self,
-        index: usize,
-        value: *const pyre_object::unicodeobject::UnicodeValueStorage,
-    ) {
-        ascii_list_storage_setitem(self.list, index, value)
-    }
-}
-
 /// `list.int_len` (`ll_list_int_length`).
 #[inline(always)]
 fn int_list_storage_len(list: &pyre_object::listobject::W_ListObject) -> usize {
@@ -24575,60 +24633,6 @@ fn float_list_storage_setitem(
     item: f64,
 ) {
     pyre_object::listobject::ll_list_float_setitem_fast(list, index, item);
-}
-
-/// `list.bytes_len` (`ll_list_bytes_length`).
-#[inline(always)]
-fn bytes_list_storage_len(list: &pyre_object::listobject::W_ListObject) -> usize {
-    pyre_object::listobject::ll_list_bytes_length(list)
-}
-
-/// `list.bytes_getitem` (`ll_list_bytes_getitem_fast`) — `TimSort`'s
-/// `self.list[i]` on Bytes storage.
-#[inline(always)]
-fn bytes_list_storage_getitem(
-    list: &pyre_object::listobject::W_ListObject,
-    index: usize,
-) -> *const pyre_object::bytesobject::BytesBlock {
-    pyre_object::listobject::ll_list_bytes_getitem_fast(list, index)
-}
-
-/// `list.bytes_setitem` (`ll_list_bytes_setitem_fast`) — `TimSort`'s
-/// `self.list[i] = x` on Bytes storage. Indexed `write_barrier_from_array`.
-#[inline(always)]
-fn bytes_list_storage_setitem(
-    list: &mut pyre_object::listobject::W_ListObject,
-    index: usize,
-    item: *const pyre_object::bytesobject::BytesBlock,
-) {
-    pyre_object::listobject::ll_list_bytes_setitem_fast(list, index, item);
-}
-
-/// `list.ascii_len` (`ll_list_ascii_length`).
-#[inline(always)]
-fn ascii_list_storage_len(list: &pyre_object::listobject::W_ListObject) -> usize {
-    pyre_object::listobject::ll_list_ascii_length(list)
-}
-
-/// `list.ascii_getitem` (`ll_list_ascii_getitem_fast`) — `TimSort`'s
-/// `self.list[i]` on Ascii storage.
-#[inline(always)]
-fn ascii_list_storage_getitem(
-    list: &pyre_object::listobject::W_ListObject,
-    index: usize,
-) -> *const pyre_object::unicodeobject::UnicodeValueStorage {
-    pyre_object::listobject::ll_list_ascii_getitem_fast(list, index)
-}
-
-/// `list.ascii_setitem` (`ll_list_ascii_setitem_fast`) — `TimSort`'s
-/// `self.list[i] = x` on Ascii storage. Indexed `write_barrier_from_array`.
-#[inline(always)]
-fn ascii_list_storage_setitem(
-    list: &mut pyre_object::listobject::W_ListObject,
-    index: usize,
-    item: *const pyre_object::unicodeobject::UnicodeValueStorage,
-) {
-    pyre_object::listobject::ll_list_ascii_setitem_fast(list, index, item);
 }
 
 /// `IntegerListStrategy.sort` / `FloatListStrategy.sort` on the unwrapped
@@ -32434,6 +32438,52 @@ mod tests {
         let hit = unsafe { w_type_dict_getitem_bytes(type_dict, b"GLOBAL") }
             .expect("kwargs namespace name");
         assert_eq!(unsafe { w_str_get_wtf8(hit) }, "g");
+    }
+
+    #[test]
+    fn builtin_id_preserves_immutable_unique_ids() {
+        crate::typedef::init_typeobjects();
+        let immutable_cases = [
+            w_str_new(""),
+            w_str_new("a"),
+            w_str_new("ab"),
+            pyre_object::bytesobject::w_bytes_from_bytes(b""),
+            pyre_object::bytesobject::w_bytes_from_bytes(b"a"),
+            pyre_object::bytesobject::w_bytes_from_bytes(b"ab"),
+            w_tuple_new(vec![]),
+            pyre_object::setobject::w_frozenset_new(),
+            w_int_new(42),
+            pyre_object::floatobject::w_float_new(1.5),
+        ];
+        for obj in immutable_cases {
+            let expected = crate::function::immutable_unique_id(obj)
+                .expect("expected immutable_unique_id for exact immutable case");
+            let from_space = crate::baseobjspace::id(obj);
+            let from_wrap = __majit_wrap_builtin_id(&[obj]).expect("__majit_wrap_builtin_id");
+            let exp_val = unsafe { pyre_object::range_obj_to_bigint(expected) };
+            assert_eq!(
+                unsafe { pyre_object::range_obj_to_bigint(from_space) },
+                exp_val
+            );
+            assert_eq!(
+                unsafe { pyre_object::range_obj_to_bigint(from_wrap) },
+                exp_val
+            );
+        }
+
+        let one = w_int_new(1);
+        let fallback_cases = [
+            w_tuple_new(vec![one]),
+            pyre_object::setobject::w_frozenset_from_items(&[one]),
+            pyre_object::w_set_new(),
+        ];
+        for obj in fallback_cases {
+            let expected = pyre_object::gc_hook::gc_id(obj as usize) as i64;
+            let from_space = crate::baseobjspace::id(obj);
+            let from_wrap = __majit_wrap_builtin_id(&[obj]).expect("__majit_wrap_builtin_id");
+            assert_eq!(unsafe { crate::int_value(from_space) }, expected);
+            assert_eq!(unsafe { crate::int_value(from_wrap) }, expected);
+        }
     }
 }
 

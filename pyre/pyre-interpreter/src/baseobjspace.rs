@@ -6884,6 +6884,19 @@ pub fn is_(w_one: PyObjectRef, w_two: PyObjectRef) -> PyObjectRef {
     w_bool_from(is_w(w_one, w_two))
 }
 
+/// Exact builtin types whose `immutable_unique_id` (`intobject.py`,
+/// `floatobject.py`, `tupleobject.py`, `bytesobject.py`, `unicodeobject.py`,
+/// `setobject.py`) can override address-based `gc_id`.
+#[majit_macros::always_inline]
+pub(crate) unsafe fn has_immutable_unique_id_type(w_obj: PyObjectRef) -> bool {
+    pyre_object::is_exact_type(w_obj, &pyre_object::INT_TYPE)
+        || pyre_object::is_exact_type(w_obj, &pyre_object::FLOAT_TYPE)
+        || pyre_object::is_exact_type(w_obj, &pyre_object::TUPLE_TYPE)
+        || pyre_object::is_exact_type(w_obj, &pyre_object::bytesobject::BYTES_TYPE)
+        || pyre_object::is_exact_type(w_obj, &pyre_object::STR_TYPE)
+        || pyre_object::is_exact_type(w_obj, &pyre_object::setobject::FROZENSET_TYPE)
+}
+
 /// `ObjSpace.id` (`baseobjspace.py`): ask the object for its immutable unique
 /// id first, then use the moving collector's stable identity hash.
 ///
@@ -6891,10 +6904,13 @@ pub fn is_(w_one: PyObjectRef, w_two: PyObjectRef) -> PyObjectRef {
 /// internal users such as `pycode._convert_const` call this layer directly in
 /// PyPy too.
 pub fn id(mut w_obj: PyObjectRef) -> PyObjectRef {
-    match pyre_object::with_roots!(w_obj => crate::function::immutable_unique_id(w_obj)) {
-        Some(w_id) => w_id,
-        None => w_int_new(pyre_object::gc_hook::gc_id(w_obj as usize) as i64),
+    if unsafe { has_immutable_unique_id_type(w_obj) }
+        && let Some(w_id) =
+            pyre_object::with_roots!(w_obj => crate::function::immutable_unique_id(w_obj))
+    {
+        return w_id;
     }
+    w_int_new(pyre_object::gc_hook::gc_id(w_obj as usize) as i64)
 }
 
 /// `W_TypeObject.flag_sequence_bug_compat` — set on exactly the builtin

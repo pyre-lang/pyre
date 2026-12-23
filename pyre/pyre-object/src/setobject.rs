@@ -1039,11 +1039,15 @@ pub trait AbstractUnwrappedSetStrategy: Sized {
     unsafe fn storage_key_at(&self, set: &W_SetObject, slot: usize) -> Option<Self::Key>;
 
     /// `get_empty_storage` — `erase(get_empty_dict())`.
+    ///
+    /// Born young (`gc_alloc_young_storage_box`) like dict strategies so
+    /// short-lived sets do not accumulate tables in old gen; callers install
+    /// the returned box directly on the set and fire `set_write_barrier`.
     fn get_empty_storage(&self) -> GCREF
     where
         (Self::Key, ()): crate::rordereddict::GcEntriesType,
     {
-        crate::gc_storage::gc_alloc_storage_box(
+        crate::gc_storage::gc_alloc_young_storage_box(
             crate::rordereddict::RDict::<Self::Key, (), Self::Hasher>::new(),
             self.storage_gc_type_id(),
         ) as GCREF
@@ -2857,8 +2861,8 @@ unsafe fn switch_to_empty_strategy(obj: PyObjectRef) {
 /// `IdentitySetStrategy`.
 ///
 /// Storage is published before the kind, so the word is never
-/// `ObjectSetStrategy` over null. `try_gc_alloc_stable_raw` does not collect;
-/// the pin matches `install_empty_strategy`.
+/// `ObjectSetStrategy` over null. `try_gc_alloc_young_nonmoving_no_collect_raw`
+/// does not collect; the pin matches `install_empty_strategy`.
 ///
 /// # Safety
 /// `obj` must point at a valid `W_SetObject` whose strategy is
@@ -3519,6 +3523,18 @@ pub unsafe fn w_set_discard_checked(
         crate::gc_roots::shadow_stack_get(item_slot),
     )?;
     w_set_discard_key_checked(crate::gc_roots::shadow_stack_get(obj_slot), key, hash)
+}
+
+/// True when `obj` is still on `EmptySetStrategy` (`set.strategy.kind == Empty`).
+///
+/// Reads `strategy.kind` directly without taking `w_set_lock` (the twin of
+/// `listobject::w_list_uses_empty_storage`), so `set.__init__` can skip
+/// `w_set_clear` on a fresh `w_set_new()` instance.
+///
+/// # Safety
+/// `obj` must point to a valid `W_SetObject`.
+pub unsafe fn w_set_uses_empty_storage(obj: PyObjectRef) -> bool {
+    (*(obj as *const W_SetObject)).strategy.kind == SetStrategyKind::Empty
 }
 
 /// Remove every element.
@@ -4535,8 +4551,10 @@ impl SetStrategy for ObjectSetStrategy {
 
     /// `ObjectSetStrategy.get_empty_storage` — `erase(newset)`.
     fn get_empty_storage(&self) -> GCREF {
-        crate::gc_storage::gc_alloc_storage_box(SetItemsStorage::default(), set_items_gc_type_id())
-            as GCREF
+        crate::gc_storage::gc_alloc_young_storage_box(
+            SetItemsStorage::default(),
+            set_items_gc_type_id(),
+        ) as GCREF
     }
 
     unsafe fn length(&self, w_set: PyObjectRef) -> usize {

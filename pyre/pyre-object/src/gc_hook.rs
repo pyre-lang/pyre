@@ -1283,6 +1283,14 @@ pub fn gc_id(obj_addr: usize) -> usize {
     id_or_identityhash(obj_addr)
 }
 
+/// `objectmodel.compute_unique_id` / `llop.gc_id` residual (`CANNOT_RAISE`).
+/// Takes `*mut PyObject` (not the `PyObjectRef` alias) so the macro emits the
+/// word-ABI trampoline for wasm `call_indirect`.
+#[majit_macros::dont_look_inside_cannot_raise]
+pub fn gc_id_raw(obj: *mut crate::PyObject) -> i64 {
+    id_or_identityhash(obj as usize) as i64
+}
+
 /// MiniMark `identityhash`. `objectmodel.compute_identity_hash` /
 /// `lltype.identityhash`.
 // `dont_look_inside`: host hook dispatch, as for [`gc_id`].

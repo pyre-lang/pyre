@@ -7273,9 +7273,30 @@ fn set_alloc_for_class(
 /// arguments, so gateway.py sets `maxargs = sys.maxint`; the body
 /// ignores everything past `w_settype`. The actual argument count check
 /// lives on `descr_init`, which type.__call__ runs after `__new__`.
-fn set_descr_new(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
+///
+/// Published via `builtin_wrapper_descriptor!` so a traced `set(...)` type
+/// call descends directly into `w_set_new()` instead of staying a residual
+/// `CallMayForceR`.
+pub fn __majit_wrap_set_descr_new(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
+    if !args.is_empty() {
+        let cls = args[0];
+        let set_type = crate::typedef::gettypeobject(&pyre_object::setobject::SET_TYPE);
+        if std::ptr::eq(cls, set_type) {
+            return Ok(pyre_object::w_set_new());
+        }
+    }
+    set_new_slow(args)
+}
+
+#[majit_macros::dont_look_inside]
+fn set_new_slow(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
     set_descr_new_from(args.first().copied().unwrap_or(pyre_object::PY_NULL), false)
 }
+
+crate::builtin_wrapper_descriptor!(
+    __majit_builtin_wrapper_target_set_descr_new,
+    __majit_wrap_set_descr_new
+);
 
 fn set_descr_new_args(
     w_type: PyObjectRef,
@@ -7605,10 +7626,57 @@ fn set_init_from_iterable_impl(
 /// PyPy parses `__args__` against `init_signature = Signature(['some_iterable'])`
 /// so anything beyond `(self, iterable)` raises TypeError; pyre enforces the
 /// same maxargs explicitly here.
-fn set_descr_init(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
+///
+/// Published via `builtin_wrapper_descriptor!` mirroring
+/// `__majit_wrap_list_descr_init`: a traced `set()` enters with 1 arg and
+/// skips `clear` when already on `EmptySetStrategy`; a fresh `set(iterable)`
+/// descends to `set_init_iterable_slow`; anything else takes `set_init_slow`.
+pub fn __majit_wrap_set_descr_init(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
+    if args.len() > 2 || args.is_empty() || args[0].is_null() {
+        return set_init_slow(args);
+    }
+    let mut set_obj = args[0];
+    if !unsafe { pyre_object::is_exact_type(set_obj, &pyre_object::setobject::SET_TYPE) } {
+        return set_init_slow(args);
+    }
+    let has_iterable = args.len() > 1;
+    let mut iterable = if has_iterable {
+        args[1]
+    } else {
+        pyre_object::PY_NULL
+    };
+    if !unsafe { pyre_object::setobject::w_set_uses_empty_storage(set_obj) } {
+        pyre_object::with_roots!(set_obj, iterable => set_init_clear(set_obj));
+    }
+    if has_iterable {
+        set_init_iterable_slow(set_obj, iterable)?;
+    }
+    Ok(pyre_object::w_none())
+}
+
+#[majit_macros::dont_look_inside]
+fn set_init_clear(set_obj: PyObjectRef) {
+    unsafe { pyre_object::w_set_clear(set_obj) };
+}
+
+#[majit_macros::dont_look_inside]
+fn set_init_iterable_slow(
+    set_obj: PyObjectRef,
+    iterable: PyObjectRef,
+) -> Result<(), crate::PyError> {
+    set_init_from_iterable(set_obj, iterable)
+}
+
+#[majit_macros::dont_look_inside]
+fn set_init_slow(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
     let set_obj = crate::type_methods::require_set_receiver(args, "__init__", false)?;
     set_descr_init_from_peel(set_obj, &args[1..], None)
 }
+
+crate::builtin_wrapper_descriptor!(
+    __majit_builtin_wrapper_target_set_descr_init,
+    __majit_wrap_set_descr_init
+);
 
 fn set_descr_init_args(
     w_self: PyObjectRef,
@@ -7623,6 +7691,28 @@ fn set_descr_init_from_peel(
     positional: &[PyObjectRef],
     kwargs: Option<PyObjectRef>,
 ) -> Result<PyObjectRef, crate::PyError> {
+    if kwargs.is_none() && positional.len() <= 1 {
+        if positional.is_empty() {
+            if !unsafe { pyre_object::setobject::w_set_uses_empty_storage(set_obj) } {
+                unsafe { pyre_object::w_set_clear(set_obj) };
+            }
+            return Ok(pyre_object::w_none());
+        }
+        let _roots = pyre_object::gc_roots::push_roots();
+        let set_slot = pyre_object::gc_roots::pin_roots(&[set_obj, positional[0]]);
+        if !unsafe {
+            pyre_object::setobject::w_set_uses_empty_storage(
+                pyre_object::gc_roots::shadow_stack_get(set_slot),
+            )
+        } {
+            unsafe { pyre_object::w_set_clear(pyre_object::gc_roots::shadow_stack_get(set_slot)) };
+        }
+        set_init_from_iterable(
+            pyre_object::gc_roots::shadow_stack_get(set_slot),
+            pyre_object::gc_roots::shadow_stack_get(set_slot + 1),
+        )?;
+        return Ok(pyre_object::w_none());
+    }
     // setobject.py `descr_init(self, space, w_iterable=None, __posonly__=None)`
     // — `iterable` is a single positional-only optional argument.  Parse the
     // gateway args against that signature (gateway interp2app `parse_into_scope`)
@@ -7661,7 +7751,7 @@ fn set_descr_init_from_peel(
         None => (0, 0, 0),
     };
     let signature = crate::gateway::Signature::new(vec!["self", "iterable"], None, None, 0, 2);
-    let defaults = [pyre_object::w_none()];
+    let defaults = [pyre_object::PY_NULL];
     let scope_w = crate::argument::alloc_scope_array(signature.scope_length())?;
     let scope_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(scope_w as PyObjectRef);
@@ -7688,12 +7778,12 @@ fn set_descr_init_from_peel(
     let _ = pyre_object::gc_roots::pin_root(crate::argument::scope_load!(scope_slot, 1));
 
     // setobject.py `_initialize_set` — `w_obj.clear()` drops the
-    // storage in one go, then the iterable populates it when it is not None
-    // (the parsed default).  Dropping the storage allocates the empty
-    // replacement, so the iterable is read back after it.
+    // storage in one go, then the iterable populates it when supplied.
+    // Dropping the storage allocates the empty replacement, so the iterable is
+    // read back after it.
     unsafe { pyre_object::w_set_clear(pyre_object::gc_roots::shadow_stack_get(set_obj_slot)) };
     let w_iterable = pyre_object::gc_roots::shadow_stack_get(iterable_slot);
-    if !w_iterable.is_null() && !unsafe { pyre_object::is_none(w_iterable) } {
+    if !w_iterable.is_null() {
         set_init_from_iterable(
             pyre_object::gc_roots::shadow_stack_get(set_obj_slot),
             w_iterable,
@@ -7706,6 +7796,13 @@ fn set_descr_init_bind(
     set_obj: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
+    if args
+        .keyword_names_w
+        .as_deref()
+        .is_none_or(|names| names.is_empty())
+    {
+        return set_descr_init_from_peel(set_obj, &args.arguments_w, None);
+    }
     let _roots = pyre_object::gc_roots::push_roots();
     let set_obj_slot = pyre_object::gc_roots::publish_roots(&[set_obj]);
     let names_w = args.keyword_names_w.as_deref().unwrap_or(&[]);
@@ -7721,7 +7818,7 @@ fn set_descr_init_bind(
     let n_values = values_w.len();
     let n_pos = args.arguments_w.len();
     let signature = crate::gateway::Signature::new(vec!["self", "iterable"], None, None, 0, 2);
-    let defaults = [pyre_object::w_none()];
+    let defaults = [pyre_object::PY_NULL];
     let scope_w = crate::argument::alloc_scope_array(signature.scope_length())?;
     let scope_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(scope_w as PyObjectRef);
@@ -7748,7 +7845,7 @@ fn set_descr_init_bind(
     let _ = pyre_object::gc_roots::pin_root(crate::argument::scope_load!(scope_slot, 1));
     unsafe { pyre_object::w_set_clear(pyre_object::gc_roots::shadow_stack_get(set_obj_slot)) };
     let w_iterable = pyre_object::gc_roots::shadow_stack_get(iterable_slot);
-    if !w_iterable.is_null() && !unsafe { pyre_object::is_none(w_iterable) } {
+    if !w_iterable.is_null() {
         set_init_from_iterable(
             pyre_object::gc_roots::shadow_stack_get(set_obj_slot),
             w_iterable,
@@ -34229,7 +34326,7 @@ fn init_set_type(ns: PyObjectRef) {
         crate::__pyre_put_new!(
             ns_slot,
             "__new__",
-            make_new_descr_passthrough1(set_descr_new, set_descr_new_args)
+            make_new_descr_passthrough1(__majit_wrap_set_descr_new, set_descr_new_args)
         )
     };
     set_type_callable_text_signature(
@@ -34262,7 +34359,7 @@ fn init_set_type(ns: PyObjectRef) {
             "__init__",
             crate::gateway::make_builtin_function_passthrough1(
                 "__init__",
-                set_descr_init,
+                __majit_wrap_set_descr_init,
                 set_descr_init_args,
             )
         )

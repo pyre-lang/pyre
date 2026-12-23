@@ -6179,6 +6179,16 @@ pub unsafe fn w_dict_items(obj: PyObjectRef) -> Vec<(PyObjectRef, PyObjectRef)> 
     w_dict_get_strategy(obj).items(obj)
 }
 
+/// Collect wrapped keys directly via the active dict strategy (`dictmultiobject.py
+/// W_DictMultiObject.w_keys`), avoiding value extraction and pair copying.
+///
+/// # Safety
+/// `obj` must be a valid `W_DictObject` or `W_ModuleDictObject`.
+pub unsafe fn w_dict_keys(obj: PyObjectRef) -> Vec<PyObjectRef> {
+    lock_dict_refs!(_dict_guard, obj);
+    w_dict_get_strategy(obj).w_keys(obj)
+}
+
 /// `dictmultiobject.py` `W_DictMultiObject.descr_popitem` delegates to
 /// `W_DictMultiObject.popitem`, which dispatches through the live strategy.
 ///
@@ -6972,7 +6982,7 @@ pub unsafe fn w_dict_items_object_strategy(obj: PyObjectRef) -> Vec<(PyObjectRef
     lock_dict_refs!(_dict_guard, obj);
     let dict = &*(obj as *const W_DictObject);
     let entries = &*(dict.dstorage as *const ObjectDictStorage);
-    let mut items = Vec::new();
+    let mut items = Vec::with_capacity(entries.len());
     let mut slot = 0;
     while let Some(i) = entries.next_valid_slot(slot) {
         let (k, v) = entries.get_slot(i).unwrap();
@@ -6980,6 +6990,25 @@ pub unsafe fn w_dict_items_object_strategy(obj: PyObjectRef) -> Vec<(PyObjectRef
         slot = i + 1;
     }
     items
+}
+
+/// Collect wrapped keys directly from an object- or unicode-strategy dict,
+/// mirroring [`w_dict_items_object_strategy`] without allocating/copying values.
+///
+/// # Safety
+/// `obj` must be a valid `W_DictObject` whose `dstorage` is `ObjectDictStorage`.
+pub unsafe fn w_dict_keys_object_strategy(obj: PyObjectRef) -> Vec<PyObjectRef> {
+    lock_dict_refs!(_dict_guard, obj);
+    let dict = &*(obj as *const W_DictObject);
+    let entries = &*(dict.dstorage as *const ObjectDictStorage);
+    let mut keys = Vec::with_capacity(entries.len());
+    let mut slot = 0;
+    while let Some(i) = entries.next_valid_slot(slot) {
+        let (k, _) = entries.get_slot(i).unwrap();
+        keys.push(k.0);
+        slot = i + 1;
+    }
+    keys
 }
 
 /// `rordereddict.py ll_call_lookup_function` — the `dict.lookup` oopspec
@@ -7196,6 +7225,58 @@ pub unsafe fn w_module_dict_items_inner(obj: PyObjectRef) -> Vec<(PyObjectRef, P
         }
         items
     }
+}
+
+/// `celldict.py ModuleDictStrategy.w_keys` — wrap stored key blocks without
+/// touching or unwrapping any cell values.
+///
+/// # Safety
+/// `obj` must point to a valid `W_ModuleDictObject`.
+pub unsafe fn w_module_dict_keys_inner(obj: PyObjectRef) -> Vec<PyObjectRef> {
+    lock_dict_refs!(_module_guard, obj);
+    if let Some(entries) = w_module_dict_object_storage(obj) {
+        let mut keys = Vec::with_capacity(entries.len());
+        let mut slot = 0;
+        while let Some(i) = entries.next_valid_slot(slot) {
+            let (k, _) = entries.get_slot(i).unwrap();
+            keys.push(k.0);
+            slot = i + 1;
+        }
+        return keys;
+    }
+    // Pin all stored key blocks first, then wrap each through `_wrapkey`
+    // (which returns a freshly allocated, already to-space object) into
+    // shadow-stack slots before building the Vec.
+    let roots = crate::gc_roots::push_roots();
+    let initial_cap = w_module_dict_module_storage(_module_guard.root(0)).len();
+    let mut key_blocks = Vec::with_capacity(initial_cap);
+    let mut slot = 0usize;
+    loop {
+        let obj = _module_guard.root(0);
+        let strategy = &*w_module_dict_get_strategy(obj);
+        let storage = w_module_dict_module_storage(obj);
+        let Some(i) = strategy.next_entry_slot(storage, slot) else {
+            break;
+        };
+        let block = storage.get_slot(i).map(|(k, _)| k.0).unwrap();
+        key_blocks.push(block as PyObjectRef);
+        slot = i + 1;
+    }
+    let n = key_blocks.len();
+    let blocks_base = roots.pin_roots(&key_blocks);
+    let mut keys_base = 0usize;
+    for i in 0..n {
+        let wrapped = crate::celldict::_wrapkey(roots.get(blocks_base + i) as *mut Utf8Str);
+        let slot = roots.publish(&[wrapped]);
+        if i == 0 {
+            keys_base = slot;
+        }
+    }
+    let mut keys = Vec::with_capacity(n);
+    for i in 0..n {
+        keys.push(roots.get(keys_base + i));
+    }
+    keys
 }
 
 /// [`w_module_dict_items_inner`] for one iteration key.
@@ -9291,12 +9372,7 @@ impl DictStrategy for ObjectDictStrategy {
     }
 
     unsafe fn w_keys(&self, w_dict: PyObjectRef) -> Vec<PyObjectRef> {
-        let items = crate::dictmultiobject::w_dict_items(w_dict);
-        let mut keys = Vec::with_capacity(items.len());
-        for (k, _) in items {
-            keys.push(k);
-        }
-        keys
+        crate::dictmultiobject::w_dict_keys_object_strategy(w_dict)
     }
 
     unsafe fn values(&self, w_dict: PyObjectRef) -> Vec<PyObjectRef> {
@@ -9767,12 +9843,7 @@ impl DictStrategy for UnicodeDictStrategy {
     }
 
     unsafe fn w_keys(&self, w_dict: PyObjectRef) -> Vec<PyObjectRef> {
-        let items = crate::dictmultiobject::w_dict_items_object_strategy(w_dict);
-        let mut keys = Vec::with_capacity(items.len());
-        for (k, _) in items {
-            keys.push(k);
-        }
-        keys
+        crate::dictmultiobject::w_dict_keys_object_strategy(w_dict)
     }
 
     unsafe fn values(&self, w_dict: PyObjectRef) -> Vec<PyObjectRef> {

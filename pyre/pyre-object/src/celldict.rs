@@ -1716,10 +1716,7 @@ impl crate::dictmultiobject::DictStrategy for ModuleDictStrategy {
     /// PyObjectRefs directly so callers can build whatever container
     /// they need.
     unsafe fn w_keys(&self, w_dict: PyObjectRef) -> Vec<PyObjectRef> {
-        crate::dictmultiobject::w_dict_items(w_dict)
-            .into_iter()
-            .map(|(k, _)| k)
-            .collect()
+        crate::dictmultiobject::w_module_dict_keys_inner(w_dict)
     }
 
     /// `celldict.py values` — reads the cells and nothing else.

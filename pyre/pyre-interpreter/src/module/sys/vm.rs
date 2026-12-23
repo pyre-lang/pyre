@@ -4532,6 +4532,13 @@ pub fn audit_hooks_armed() -> bool {
     !holder.is_null() && unsafe { (*holder).hooks_armed.get() }
 }
 
+/// Residual predicate for `__majit_wrap_builtin_id` so the `AtomicPtr` load
+/// stays out of the wrapper graph (`dont_look_inside_cannot_raise`).
+#[majit_macros::dont_look_inside_cannot_raise]
+pub fn audit_hooks_armed_raw() -> bool {
+    audit_hooks_armed()
+}
+
 /// `vm.py audit(space, event, args_w)` under `@unwrap_spec(event="text")`.
 ///
 /// The unwrap in front of the hook dispatch is observable on its own: the
