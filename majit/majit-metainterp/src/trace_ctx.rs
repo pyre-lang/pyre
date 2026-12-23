@@ -2261,7 +2261,7 @@ impl TraceCtx {
     /// keep the pushed copy only for an entry carrying no stamp at all.
     pub fn virtualref_entry_ptr(&self, entry: (OpRef, usize)) -> usize {
         match self.concrete_of_opref(entry.0) {
-            Some(Value::Ref(r)) => r.as_usize(),
+            Some(Value::Ref(r)) if r != GcRef::NO_CONCRETE => r.as_usize(),
             _ => entry.1,
         }
     }
@@ -2344,7 +2344,14 @@ impl TraceCtx {
     /// parent's still-open `virtual_ref` scopes, so the pairs the parent guard
     /// encoded are re-tracked before the bridge trace records anything —
     /// otherwise its own `virtual_ref_finish` would pop an empty stack.
-    pub fn restore_virtualref_boxes(&mut self, boxes: Vec<(OpRef, usize)>) {
+    ///
+    /// A rewind passes back a list it saved before a sub-walk. The walkers
+    /// forward the live list, not that copy, so each address is reread from
+    /// its box.
+    pub fn restore_virtualref_boxes(&mut self, mut boxes: Vec<(OpRef, usize)>) {
+        for entry in &mut boxes {
+            entry.1 = self.virtualref_entry_ptr(*entry);
+        }
         self.virtualref_boxes = boxes;
     }
 

@@ -33962,6 +33962,33 @@ mod tests {
         );
     }
 
+    /// `MetaInterp.virtualref_boxes` holds boxes upstream, so a list saved
+    /// before a sub-walk names the objects where a collection moved them. The
+    /// words of a saved copy are not walked; restoring has to reread them.
+    #[test]
+    fn restore_virtualref_boxes_rereads_the_addresses_a_collection_moved() {
+        let _test_gil = crate::test_gil();
+        let mut meta = MetaInterp::<()>::new(0);
+        let mut trace_ctx = crate::trace_ctx::TraceCtx::for_test_types(&[Type::Ref, Type::Ref]);
+        let virt = trace_ctx.recorder.inputargs()[0].opref();
+        let vref = trace_ctx.recorder.inputargs()[1].opref();
+        trace_ctx.recorder.inputargs()[0].set_value(Value::Ref(GcRef(0x7000)));
+        trace_ctx.recorder.inputargs()[1].set_value(Value::Ref(GcRef(0x9000)));
+        trace_ctx.virtualref_boxes = vec![(virt, 0x7000), (vref, 0x9000)];
+        let saved = trace_ctx.snapshot_virtualref_boxes();
+        meta.tracing = Some(Box::new(trace_ctx));
+
+        meta.walk_active_trace_refs(|slot| {
+            if slot.0 == 0x7000 || slot.0 == 0x9000 {
+                slot.0 += 0x100;
+            }
+        });
+
+        let ctx = meta.tracing.as_mut().unwrap();
+        ctx.restore_virtualref_boxes(saved);
+        assert_eq!(ctx.virtualref_boxes, vec![(virt, 0x7100), (vref, 0x9100)]);
+    }
+
     /// `pyjitpl.py opimpl_virtual_ref` appends `virtualbox` after
     /// `virtual_ref_during_tracing` and `record2` have allocated, so
     /// `virtualref_boxes` and `JitVirtualRef.forced` name the frame where a
