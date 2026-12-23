@@ -8646,15 +8646,70 @@ fn merge_macro_helper_fnaddrs(
 ) {
     use std::collections::{HashMap, HashSet};
 
-    let mut occupied: HashSet<&str> = entries.iter().map(|(path, _)| *path).collect();
-    let mut entry_pos: HashMap<&str, usize> = HashMap::with_capacity(entries.len());
+    fn claim<'a, K: Eq + std::hash::Hash>(
+        map: &mut HashMap<K, Option<&'a str>>,
+        key: K,
+        path: &'a str,
+    ) {
+        match map.entry(key) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(Some(path));
+            }
+            std::collections::hash_map::Entry::Occupied(mut existing) => {
+                if existing.get() != &Some(path) {
+                    existing.insert(None);
+                }
+            }
+        }
+    }
+
+    fn publish(
+        entries: &mut Vec<(&'static str, i64)>,
+        entry_pos: &mut HashMap<&'static str, usize>,
+        abi_unsound: &HashSet<i64>,
+        path: &'static str,
+        addr: i64,
+    ) {
+        match entry_pos.entry(path) {
+            std::collections::hash_map::Entry::Occupied(existing) => {
+                let idx = *existing.get();
+                let slot = &mut entries[idx];
+                if !abi_unsound.contains(&slot.1) {
+                    slot.1 = addr;
+                }
+            }
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(entries.len());
+                entries.push((path, addr));
+            }
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn check_arity<'a>(arities: &mut HashMap<&'a str, u8>, path: &'a str, arity: u8) {
+        match arities.entry(path) {
+            std::collections::hash_map::Entry::Occupied(existing) => {
+                debug_assert_eq!(
+                    *existing.get(),
+                    arity,
+                    "duplicate helper fnaddr arity mismatch for {path}"
+                );
+            }
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(arity);
+            }
+        }
+    }
+
+    let mut entry_pos: HashMap<&'static str, usize> = HashMap::with_capacity(entries.len());
     for (i, (path, _)) in entries.iter().enumerate() {
         entry_pos.entry(*path).or_insert(i);
     }
     let abi_unsound: HashSet<i64> = abi_unsound_arguments.iter().copied().collect();
+    #[cfg(debug_assertions)]
     let mut arities: HashMap<&str, u8> = HashMap::new();
 
-    let mut rows: Vec<(&str, i64, u8)> = Vec::new();
+    let mut rows: Vec<(&'static str, i64, u8)> = Vec::new();
     majit_ir::helper_fnaddr::for_each_helper_fnaddr(|desc| {
         let addr = desc.get() as i64;
         if addr == 0 || desc.is_impl_method() {
@@ -8663,15 +8718,18 @@ fn merge_macro_helper_fnaddrs(
         rows.push((desc.path, addr, desc.arity));
     });
 
-    let mut short_alias_owners: HashMap<String, HashSet<&str>> = HashMap::new();
-    for (path, _, _) in &rows {
+    // `Some(path)` while one full path owns the key, `None` once a second
+    // distinct path claims it.
+    let mut short_alias_owner: HashMap<(&str, &str), Option<&str>> = HashMap::new();
+    let mut remainder_owner: HashMap<&str, Option<&str>> = HashMap::new();
+    let mut addr_row_counts: HashMap<i64, usize> = HashMap::new();
+    for &(path, addr, _) in &rows {
+        *addr_row_counts.entry(addr).or_insert(0) += 1;
         if let Some((crate_seg, rest)) = path.split_once("::") {
             let leaf = rest.rsplit("::").next().unwrap_or(rest);
             if rest != leaf {
-                short_alias_owners
-                    .entry(format!("{crate_seg}::{leaf}"))
-                    .or_default()
-                    .insert(*path);
+                claim(&mut short_alias_owner, (crate_seg, leaf), path);
+                claim(&mut remainder_owner, rest, path);
             }
         }
     }
@@ -8681,85 +8739,40 @@ fn merge_macro_helper_fnaddrs(
     // under the same template leaf (e.g. `rweakkeydict` vs `rordereddict`
     // `ll_dict_lookup_trampoline`). Limit to `__inst_` rows because
     // non-generic `entries` already come from `rows` under another re-export.
-    for (path, _) in entries.iter() {
+    for &(path, _) in entries.iter() {
         if let Some((crate_seg, rest)) = path.split_once("::") {
             let leaf = rest.rsplit("::").next().unwrap_or(rest);
             if rest != leaf
                 && let Some((base_leaf, _)) = leaf.split_once("__inst_")
             {
-                let owner = path.split("__inst_").next().unwrap_or(*path);
-                short_alias_owners
-                    .entry(format!("{crate_seg}::{base_leaf}"))
-                    .or_default()
-                    .insert(owner);
+                let owner = path.split("__inst_").next().unwrap_or(path);
+                claim(&mut short_alias_owner, (crate_seg, base_leaf), owner);
             }
         }
     }
-    let unique_short_aliases: HashSet<String> = short_alias_owners
-        .into_iter()
-        .filter(|(_, owners)| owners.len() == 1)
-        .map(|(alias, _)| alias)
-        .collect();
 
-    let mut remainder_owners: HashMap<&str, HashSet<&str>> = HashMap::new();
-    for (path, _, _) in &rows {
-        if let Some((_, rest)) = path.split_once("::") {
-            let leaf = rest.rsplit("::").next().unwrap_or(rest);
-            if rest != leaf {
-                remainder_owners.entry(rest).or_default().insert(*path);
-            }
-        }
-    }
-    let unique_remainders: HashSet<&str> = remainder_owners
-        .into_iter()
-        .filter(|(_, owners)| owners.len() == 1)
-        .map(|(rest, _)| rest)
-        .collect();
-
-    let mut addr_row_counts: HashMap<i64, usize> = HashMap::new();
-    for (_, addr, _) in &rows {
-        *addr_row_counts.entry(*addr).or_insert(0) += 1;
-    }
-
-    for (full_path, addr, arity) in rows {
-        let mut paths: Vec<&str> = vec![full_path];
+    for &(full_path, addr, arity) in &rows {
+        #[cfg(not(debug_assertions))]
+        let _ = arity;
+        #[cfg(debug_assertions)]
+        check_arity(&mut arities, full_path, arity);
+        publish(&mut *entries, &mut entry_pos, &abi_unsound, full_path, addr);
         if let Some((crate_seg, rest)) = full_path.split_once("::") {
             let leaf = rest.rsplit("::").next().unwrap_or(rest);
             if rest != leaf {
-                let short = format!("{crate_seg}::{leaf}");
-                if unique_short_aliases.contains(&short) {
-                    paths.push(intern_fnaddr_path(short));
-                } else if unique_remainders.contains(rest) && addr_row_counts.get(&addr) == Some(&1)
+                if matches!(short_alias_owner.get(&(crate_seg, leaf)), Some(Some(_))) {
+                    let path = intern_fnaddr_path(format!("{crate_seg}::{leaf}"));
+                    #[cfg(debug_assertions)]
+                    check_arity(&mut arities, path, arity);
+                    publish(&mut *entries, &mut entry_pos, &abi_unsound, path, addr);
+                } else if matches!(remainder_owner.get(rest), Some(Some(_)))
+                    && addr_row_counts[&addr] == 1
                 {
-                    paths.push(rest);
+                    #[cfg(debug_assertions)]
+                    check_arity(&mut arities, rest, arity);
+                    publish(&mut *entries, &mut entry_pos, &abi_unsound, rest, addr);
                 }
             }
-        }
-        for path in paths {
-            match arities.entry(path) {
-                std::collections::hash_map::Entry::Occupied(existing) => {
-                    debug_assert_eq!(
-                        *existing.get(),
-                        arity,
-                        "duplicate helper fnaddr arity mismatch for {path}"
-                    );
-                }
-                std::collections::hash_map::Entry::Vacant(slot) => {
-                    slot.insert(arity);
-                }
-            }
-            if occupied.contains(path) {
-                if let Some(&idx) = entry_pos.get(path) {
-                    let slot = &mut entries[idx];
-                    if !abi_unsound.contains(&slot.1) {
-                        slot.1 = addr;
-                    }
-                }
-                continue;
-            }
-            entry_pos.insert(path, entries.len());
-            entries.push((path, addr));
-            occupied.insert(path);
         }
     }
 
@@ -8774,30 +8787,9 @@ fn merge_macro_helper_fnaddrs(
         }
         for path in desc.impl_method_fnaddr_paths() {
             let path = intern_fnaddr_path(path);
-            match arities.entry(path) {
-                std::collections::hash_map::Entry::Occupied(existing) => {
-                    debug_assert_eq!(
-                        *existing.get(),
-                        desc.arity,
-                        "duplicate helper fnaddr arity mismatch for {path}"
-                    );
-                }
-                std::collections::hash_map::Entry::Vacant(slot) => {
-                    slot.insert(desc.arity);
-                }
-            }
-            if occupied.contains(path) {
-                if let Some(&idx) = entry_pos.get(path) {
-                    let slot = &mut entries[idx];
-                    if !abi_unsound.contains(&slot.1) {
-                        slot.1 = addr;
-                    }
-                }
-                continue;
-            }
-            entry_pos.insert(path, entries.len());
-            entries.push((path, addr));
-            occupied.insert(path);
+            #[cfg(debug_assertions)]
+            check_arity(&mut arities, path, desc.arity);
+            publish(&mut *entries, &mut entry_pos, &abi_unsound, path, addr);
         }
     });
 }

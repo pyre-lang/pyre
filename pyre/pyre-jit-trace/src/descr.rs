@@ -22930,127 +22930,148 @@ fn adopt_field_from_published_size(
     }
 }
 
+/// STRUCT ids of the owner spellings a predicate below accepts.
+/// `descr.py` `get_field_descr` keys on the STRUCT object itself; the
+/// `path_hash` ids standing in for it are constant for the process.
+fn struct_ids<const N: usize>(owners: [&str; N]) -> [u64; N] {
+    owners.map(majit_ir::descr::path_hash)
+}
+
 /// The three spellings `make_descr_from_bh` and the descr pool use for
 /// the shared `PyObject` header. `path_hash` is the `LLType::Struct` key.
 fn is_shared_pyobject_header(struct_id: u64) -> bool {
-    struct_id == majit_ir::descr::path_hash("pyobject::PyObject")
-        || struct_id == majit_ir::descr::path_hash("PyObject")
-        || struct_id == majit_ir::descr::path_hash("pyre_object::pyobject::PyObject")
+    static IDS: LazyLock<[u64; 3]> = LazyLock::new(|| {
+        struct_ids([
+            "pyobject::PyObject",
+            "PyObject",
+            "pyre_object::pyobject::PyObject",
+        ])
+    });
+    IDS.contains(&struct_id)
 }
 
 /// Whether `struct_id` names `GilReadyState` under one of the owner spellings
 /// `make_descr_from_bh` bridges.
 fn is_gil_ready_struct(struct_id: u64) -> bool {
-    [
-        "GilReadyState",
-        "gil_ready::GilReadyState",
-        "pyre_object::gil_ready::GilReadyState",
-    ]
-    .into_iter()
-    .any(|owner| struct_id == majit_ir::descr::path_hash(owner))
+    static IDS: LazyLock<[u64; 3]> = LazyLock::new(|| {
+        struct_ids([
+            "GilReadyState",
+            "gil_ready::GilReadyState",
+            "pyre_object::gil_ready::GilReadyState",
+        ])
+    });
+    IDS.contains(&struct_id)
 }
 
 /// Whether `struct_id` names `DictStrategyRef` under one of the owner
 /// spellings `make_descr_from_bh` bridges.
 fn is_dict_strategy_ref_struct(struct_id: u64) -> bool {
-    [
-        "DictStrategyRef",
-        "dictmultiobject::DictStrategyRef",
-        "pyre_object::dictmultiobject::DictStrategyRef",
-    ]
-    .into_iter()
-    .any(|owner| struct_id == majit_ir::descr::path_hash(owner))
+    static IDS: LazyLock<[u64; 3]> = LazyLock::new(|| {
+        struct_ids([
+            "DictStrategyRef",
+            "dictmultiobject::DictStrategyRef",
+            "pyre_object::dictmultiobject::DictStrategyRef",
+        ])
+    });
+    IDS.contains(&struct_id)
 }
 
 /// Whether `struct_id` names `ModuleDictStrategy` under one of the owner
 /// spellings `make_descr_from_bh` bridges.
 fn is_module_dict_strategy_struct(struct_id: u64) -> bool {
-    [
-        "ModuleDictStrategy",
-        "celldict::ModuleDictStrategy",
-        "pyre_object::celldict::ModuleDictStrategy",
-    ]
-    .into_iter()
-    .any(|owner| struct_id == majit_ir::descr::path_hash(owner))
+    static IDS: LazyLock<[u64; 3]> = LazyLock::new(|| {
+        struct_ids([
+            "ModuleDictStrategy",
+            "celldict::ModuleDictStrategy",
+            "pyre_object::celldict::ModuleDictStrategy",
+        ])
+    });
+    IDS.contains(&struct_id)
 }
 
 /// Whether `struct_id` names `module::Module` under one of the owner
 /// spellings `make_descr_from_bh` bridges.
 fn is_module_struct(struct_id: u64) -> bool {
-    ["Module", "module::Module", "pyre_object::module::Module"]
-        .into_iter()
-        .any(|owner| struct_id == majit_ir::descr::path_hash(owner))
+    static IDS: LazyLock<[u64; 3]> =
+        LazyLock::new(|| struct_ids(["Module", "module::Module", "pyre_object::module::Module"]));
+    IDS.contains(&struct_id)
 }
 
 /// Whether `struct_id` names `W_ModuleDictObject` under one of the owner
 /// spellings `make_descr_from_bh` bridges.
 fn is_w_module_dict_object_struct(struct_id: u64) -> bool {
-    [
-        "W_ModuleDictObject",
-        "dictmultiobject::W_ModuleDictObject",
-        "pyre_object::dictmultiobject::W_ModuleDictObject",
-    ]
-    .into_iter()
-    .any(|owner| struct_id == majit_ir::descr::path_hash(owner))
+    static IDS: LazyLock<[u64; 3]> = LazyLock::new(|| {
+        struct_ids([
+            "W_ModuleDictObject",
+            "dictmultiobject::W_ModuleDictObject",
+            "pyre_object::dictmultiobject::W_ModuleDictObject",
+        ])
+    });
+    IDS.contains(&struct_id)
 }
 
 /// Whether `struct_id` names `W_TypeObject` under one of the owner
 /// spellings `make_descr_from_bh` bridges.
 fn is_w_type_object_struct(struct_id: u64) -> bool {
-    [
-        "W_TypeObject",
-        "typeobject::W_TypeObject",
-        "pyre_object::typeobject::W_TypeObject",
-    ]
-    .into_iter()
-    .any(|owner| struct_id == majit_ir::descr::path_hash(owner))
+    static IDS: LazyLock<[u64; 3]> = LazyLock::new(|| {
+        struct_ids([
+            "W_TypeObject",
+            "typeobject::W_TypeObject",
+            "pyre_object::typeobject::W_TypeObject",
+        ])
+    });
+    IDS.contains(&struct_id)
 }
 
 /// Analyzer `canonical_struct_name` of crate-stripped
 /// `pyre_object::mapdict::<Struct>` is `mapdict::<Struct>`. Never the
 /// bare leaf: `ullbc::Terminator` is a different STRUCT.
 fn is_mapdict_terminator_struct(struct_id: u64) -> bool {
-    [
-        "mapdict::Terminator",
-        "pyre_object::mapdict::Terminator",
-        "objspace::std::mapdict::Terminator",
-        "pyre_interpreter::objspace::std::mapdict::Terminator",
-    ]
-    .into_iter()
-    .any(|owner| struct_id == majit_ir::descr::path_hash(owner))
+    static IDS: LazyLock<[u64; 4]> = LazyLock::new(|| {
+        struct_ids([
+            "mapdict::Terminator",
+            "pyre_object::mapdict::Terminator",
+            "objspace::std::mapdict::Terminator",
+            "pyre_interpreter::objspace::std::mapdict::Terminator",
+        ])
+    });
+    IDS.contains(&struct_id)
 }
 
 fn is_mapdict_plain_attribute_struct(struct_id: u64) -> bool {
-    [
-        "mapdict::PlainAttribute",
-        "pyre_object::mapdict::PlainAttribute",
-        "objspace::std::mapdict::PlainAttribute",
-        "pyre_interpreter::objspace::std::mapdict::PlainAttribute",
-    ]
-    .into_iter()
-    .any(|owner| struct_id == majit_ir::descr::path_hash(owner))
+    static IDS: LazyLock<[u64; 4]> = LazyLock::new(|| {
+        struct_ids([
+            "mapdict::PlainAttribute",
+            "pyre_object::mapdict::PlainAttribute",
+            "objspace::std::mapdict::PlainAttribute",
+            "pyre_interpreter::objspace::std::mapdict::PlainAttribute",
+        ])
+    });
+    IDS.contains(&struct_id)
 }
 
 fn is_mapdict_unboxed_plain_attribute_struct(struct_id: u64) -> bool {
-    [
-        "mapdict::UnboxedPlainAttribute",
-        "pyre_object::mapdict::UnboxedPlainAttribute",
-        "objspace::std::mapdict::UnboxedPlainAttribute",
-        "pyre_interpreter::objspace::std::mapdict::UnboxedPlainAttribute",
-    ]
-    .into_iter()
-    .any(|owner| struct_id == majit_ir::descr::path_hash(owner))
+    static IDS: LazyLock<[u64; 4]> = LazyLock::new(|| {
+        struct_ids([
+            "mapdict::UnboxedPlainAttribute",
+            "pyre_object::mapdict::UnboxedPlainAttribute",
+            "objspace::std::mapdict::UnboxedPlainAttribute",
+            "pyre_interpreter::objspace::std::mapdict::UnboxedPlainAttribute",
+        ])
+    });
+    IDS.contains(&struct_id)
 }
 
 fn is_mapdict_holder_struct(struct_id: u64) -> bool {
-    [
-        "mapdict::CachedAttributeHolder",
-        "pyre_object::mapdict::CachedAttributeHolder",
-        "objspace::std::mapdict::CachedAttributeHolder",
-        "pyre_interpreter::objspace::std::mapdict::CachedAttributeHolder",
-    ]
-    .into_iter()
-    .any(|owner| struct_id == majit_ir::descr::path_hash(owner))
+    static IDS: LazyLock<[u64; 4]> = LazyLock::new(|| {
+        struct_ids([
+            "mapdict::CachedAttributeHolder",
+            "pyre_object::mapdict::CachedAttributeHolder",
+            "objspace::std::mapdict::CachedAttributeHolder",
+            "pyre_interpreter::objspace::std::mapdict::CachedAttributeHolder",
+        ])
+    });
+    IDS.contains(&struct_id)
 }
 
 fn mapdict_group_for_owner(owner: &str) -> Option<&'static majit_ir::descr::SimpleDescrGroup> {
@@ -23110,37 +23131,40 @@ fn dict_strategy_ref_group_for_struct_id(
 /// Analyzer `canonical_struct_name` of crate-stripped
 /// `pyre_object::nestedscope::CellFamily` is `nestedscope::CellFamily`.
 fn is_cell_family_struct(struct_id: u64) -> bool {
-    [
-        "nestedscope::CellFamily",
-        "pyre_object::nestedscope::CellFamily",
-    ]
-    .into_iter()
-    .any(|owner| struct_id == majit_ir::descr::path_hash(owner))
+    static IDS: LazyLock<[u64; 2]> = LazyLock::new(|| {
+        struct_ids([
+            "nestedscope::CellFamily",
+            "pyre_object::nestedscope::CellFamily",
+        ])
+    });
+    IDS.contains(&struct_id)
 }
 
 /// Analyzer `canonical_struct_name` of crate-stripped
 /// `pyre_interpreter::module::sys::vm::AuditHolder` is
 /// `module::sys::vm::AuditHolder`.
 fn is_audit_holder_struct(struct_id: u64) -> bool {
-    [
-        "module::sys::vm::AuditHolder",
-        "pyre_interpreter::module::sys::vm::AuditHolder",
-        "sys::vm::AuditHolder",
-        "vm::AuditHolder",
-        "AuditHolder",
-    ]
-    .into_iter()
-    .any(|owner| struct_id == majit_ir::descr::path_hash(owner))
+    static IDS: LazyLock<[u64; 5]> = LazyLock::new(|| {
+        struct_ids([
+            "module::sys::vm::AuditHolder",
+            "pyre_interpreter::module::sys::vm::AuditHolder",
+            "sys::vm::AuditHolder",
+            "vm::AuditHolder",
+            "AuditHolder",
+        ])
+    });
+    IDS.contains(&struct_id)
 }
 
 fn is_w_property_struct(struct_id: u64) -> bool {
-    [
-        "W_Property",
-        "descriptor::W_Property",
-        "pyre_object::descriptor::W_Property",
-    ]
-    .into_iter()
-    .any(|owner| struct_id == majit_ir::descr::path_hash(owner))
+    static IDS: LazyLock<[u64; 3]> = LazyLock::new(|| {
+        struct_ids([
+            "W_Property",
+            "descriptor::W_Property",
+            "pyre_object::descriptor::W_Property",
+        ])
+    });
+    IDS.contains(&struct_id)
 }
 
 fn is_function_struct(struct_id: u64) -> bool {
@@ -23154,23 +23178,25 @@ fn is_function_struct(struct_id: u64) -> bool {
 }
 
 fn is_staticmethod_struct(struct_id: u64) -> bool {
-    [
-        "StaticMethod",
-        "function::StaticMethod",
-        "pyre_object::function::StaticMethod",
-    ]
-    .into_iter()
-    .any(|owner| struct_id == majit_ir::descr::path_hash(owner))
+    static IDS: LazyLock<[u64; 3]> = LazyLock::new(|| {
+        struct_ids([
+            "StaticMethod",
+            "function::StaticMethod",
+            "pyre_object::function::StaticMethod",
+        ])
+    });
+    IDS.contains(&struct_id)
 }
 
 fn is_classmethod_struct(struct_id: u64) -> bool {
-    [
-        "ClassMethod",
-        "function::ClassMethod",
-        "pyre_object::function::ClassMethod",
-    ]
-    .into_iter()
-    .any(|owner| struct_id == majit_ir::descr::path_hash(owner))
+    static IDS: LazyLock<[u64; 3]> = LazyLock::new(|| {
+        struct_ids([
+            "ClassMethod",
+            "function::ClassMethod",
+            "pyre_object::function::ClassMethod",
+        ])
+    });
+    IDS.contains(&struct_id)
 }
 
 fn d24_headerless_group_for_owner(
