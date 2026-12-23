@@ -717,4 +717,57 @@ mod tests {
             assert_findbltintyper(host, typer, qualname);
         }
     }
+
+    /// `extregistry.py` hands `SomeBuiltin.call` the bound
+    /// `Entry.compute_result_annotation`, which receives the call's
+    /// positional annotations.
+    #[test]
+    fn registry_entries_annotate_from_positional_args() {
+        use crate::flowspace::model::HostObject;
+        use crate::runtime_names::modules;
+        use crate::translator::rtyper::extregistry::lookup;
+
+        let bk = Rc::new(Bookkeeper::new());
+        let annotate = |qualname: &str, args_s: &[Option<SomeValue>]| {
+            let host = HostObject::new_builtin_callable(qualname);
+            lookup(&ConstValue::HostObject(host))
+                .unwrap_or_else(|| panic!("{qualname} must surface an entry"))
+                .compute_result_annotation(&bk, args_s, &HashMap::new())
+        };
+        let s_ob_ptr_type = bk
+            .immutablevalue(&ConstValue::LowLevelType(Box::new(raw_ob_ptr())))
+            .expect("OB_PTR_TYPE constant");
+        let s_class = bk
+            .immutablevalue(&ConstValue::HostObject(HostObject::new_class(
+                "W_Root",
+                vec![],
+            )))
+            .expect("Class constant");
+        let s_ob = lltype_to_annotation(raw_ob_ptr());
+
+        let s_from = annotate(
+            modules::GC_RAWREFCOUNT_FROM_OBJ,
+            &[Some(s_ob_ptr_type.clone()), Some(s_none())],
+        )
+        .expect("from_obj");
+        assert_eq!(s_from, s_ob);
+        let s_dead =
+            annotate(modules::GC_RAWREFCOUNT_NEXT_DEAD, &[Some(s_ob_ptr_type)]).expect("next_dead");
+        assert_eq!(s_dead, s_ob);
+        let s_to = annotate(
+            modules::GC_RAWREFCOUNT_TO_OBJ,
+            &[Some(s_class), Some(s_ob.clone())],
+        )
+        .expect("to_obj");
+        assert!(
+            matches!(s_to, SomeValue::Instance(ref i) if i.can_be_none && i.classdef.is_some())
+        );
+        let s_init = annotate(
+            modules::GC_RAWREFCOUNT_INIT,
+            &[Some(lltype_to_annotation(dealloc_trigger_ptr()))],
+        )
+        .expect("init");
+        assert!(matches!(s_init, SomeValue::None_(_)));
+        assert!(annotate(modules::GC_RAWREFCOUNT_INIT, &[Some(s_none())]).is_err());
+    }
 }
