@@ -312,16 +312,6 @@ impl<K, V> DoubleEndedIterator for LiveValuesMut<'_, K, V> {
     }
 }
 
-/// Residual `mem::replace` of an entry value (`ll_dict_setitem` overwrite).
-/// `objectmodel.py` `specialize.ll`: distinct InteriorPtr parents
-/// (`ENTRIES` arrays) must not share a graph (`annlowlevel.py`
-/// `LowLevelAnnotatorPolicy.lowlevelspecialize`).
-#[majit_macros::dont_look_inside]
-#[majit_macros::specialize_ll]
-pub(crate) fn replace_value<V>(slot: &mut V, value: V) -> V {
-    std::mem::replace(slot, value)
-}
-
 /// A borrowed key that can be compared against a `K` without building one.
 ///
 /// The lookup-key trait for [`ll_dict_lookup`]: `direct_compare` is
@@ -1204,9 +1194,19 @@ impl<K, V, S> RDict<K, V, S> {
         unsafe { (*self.entry_ptr().add(slot)).value }
     }
 
-    /// Overwrite `entries[slot].value`. The caller already proved `slot`.
-    pub fn set_slot_value(&mut self, slot: usize, value: V) {
-        self.entry_at_mut(slot).value = value;
+    /// `d.entries[i].value = value`: one interior-field write of the entries
+    /// array. The caller already proved `slot`.
+    ///
+    /// The entry address stays inside this body. `bhimpl_inline_call_*` runs
+    /// a callee through its native address, so an entry reference returned by
+    /// a call is a raw address there and not the `{ptr, index}` pair of
+    /// `InteriorPtrRepr`.
+    pub fn set_slot_value(&mut self, slot: usize, value: V)
+    where
+        V: Copy,
+    {
+        self.barrier_entries();
+        unsafe { (*self.entry_ptr().add(slot)).value = value };
     }
 
     pub fn iter(&self) -> LiveIter<'_, K, V> {
@@ -2171,8 +2171,10 @@ where
                 self.reload_table_and_entries(entries_slot);
                 reload_gcrefs(&_roots, &mut value, value_slot);
                 assert!(self.entry_valid(slot), "valid slot");
-                let e = self.entry_at_mut(slot);
-                return Some(replace_value(&mut e.value, value));
+                // `_ll_dict_setitem_lookup_done`: `entry.value = value`.
+                let old = self.slot_value(slot);
+                self.set_slot_value(slot, value);
+                return Some(old);
             }
             Err(index_slot) => index_slot,
         };

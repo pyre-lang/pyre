@@ -6209,7 +6209,7 @@ pub fn translate_op(
 /// Stable variant name for fail-loud messages. Matches the RPython
 /// convention of identifying ops by their opname stem so dual-gate
 /// failures are immediately greppable.
-fn opkind_variant_name(kind: &OpKind) -> &'static str {
+pub(crate) fn opkind_variant_name(kind: &OpKind) -> &'static str {
     #[allow(unreachable_patterns)]
     match kind {
         OpKind::Input { .. } => "Input",

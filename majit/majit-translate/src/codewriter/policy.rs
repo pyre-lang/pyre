@@ -45,6 +45,9 @@ use crate::model::{Block, BlockId, FunctionGraph, LinkArg, OpKind, ValueType};
 #[derive(Debug, Clone, Default)]
 pub struct JitPolicyState {
     pub unsafe_loopy_graphs: HashSet<String>,
+    /// Graphs refused by `interior_ptr::escaping_field_address`. Each one is
+    /// reported once.
+    pub escaping_field_address_graphs: HashSet<String>,
     pub supports_floats: bool,
     pub supports_longlong: bool,
     pub supports_singlefloats: bool,
@@ -202,6 +205,23 @@ pub trait JitPolicy {
             .any(|note| note == crate::decline::UNLOWERED_USER_DROP)
         {
             record_look_inside_decline("unlowered-user-drop", graph);
+            return false;
+        }
+        // The address of an element field that leaves the graph has no
+        // word for the field (`InteriorPtrRepr.lowleveltype`). Refuse the
+        // graph so the compiled body runs as a residual call.
+        if let Some(escape) = crate::codewriter::interior_ptr::escaping_field_address(graph) {
+            record_look_inside_decline("escaping-field-address", graph);
+            if self
+                .state_mut()
+                .escaping_field_address_graphs
+                .insert(graph.name.clone())
+            {
+                eprintln!(
+                    "[escaping-field-address] graph={} field={} use={}",
+                    graph.name, escape.field, escape.used_by
+                );
+            }
             return false;
         }
         // A `Drop::drop` body is an ordinary graph. `FinallyBlock.handle`
@@ -1001,6 +1021,94 @@ mod tests {
             true,
         );
         assert!(!policy.look_inside_graph(&g));
+    }
+
+    /// `&mut entries[i].value` is the `{ptr, index}` pair of
+    /// `InteriorPtrRepr.lowleveltype`. A store through it names the field in
+    /// `setinteriorfield`; a callee that receives the pair cannot name it, so
+    /// the graph is refused. The address is followed through `same_as` and a
+    /// link argument.
+    #[test]
+    fn look_inside_graph_declines_a_field_address_passed_to_a_call() {
+        use crate::flowspace::model::Variable;
+        use crate::model::{ArrayGcKind, CallTarget, FieldDescriptor};
+
+        let store_value = |use_address: &dyn Fn(Variable, Variable) -> OpKind| {
+            let mut g = FunctionGraph::new("store_value");
+            let entry = g.startblock;
+            let input = |g: &mut FunctionGraph, name: &str, ty: ValueType| {
+                g.push_op_var(
+                    entry,
+                    OpKind::Input {
+                        name: name.into(),
+                        ty,
+                        class_root: None,
+                        param: None,
+                    },
+                    true,
+                )
+                .unwrap()
+            };
+            let entries = input(&mut g, "entries", ValueType::Ref(None));
+            let index = input(&mut g, "i", ValueType::Int);
+            let value = input(&mut g, "v", ValueType::Ref(None));
+            let element = g
+                .push_op_var(
+                    entry,
+                    OpKind::ArrayRead {
+                        base: entries,
+                        index,
+                        item_ty: ValueType::Ref(None),
+                        array_type_id: None,
+                        array: None,
+                        nolength: false,
+                        gckind: ArrayGcKind::Gc,
+                        pure: false,
+                    },
+                    true,
+                )
+                .unwrap();
+            let address = g
+                .push_op_var(
+                    entry,
+                    OpKind::InteriorPtrExpose {
+                        base: element,
+                        field: FieldDescriptor::new("value", Some("Entry".into())),
+                        ty: ValueType::Ref(None),
+                    },
+                    true,
+                )
+                .unwrap();
+            let renamed = g
+                .push_op_var(
+                    entry,
+                    OpKind::UnaryOp {
+                        op: "same_as".into(),
+                        operand: address,
+                        result_ty: ValueType::Ref(None),
+                    },
+                    true,
+                )
+                .unwrap();
+            let (next, args) = g.create_block_with_arg_vars(2);
+            g.set_goto(entry, next, vec![renamed, value]);
+            g.push_op_var(next, use_address(args[0].clone(), args[1].clone()), false);
+            g.set_return(next, None);
+            g
+        };
+        let stored = store_value(&|ptr, value| OpKind::StoreThroughPtr {
+            ptr,
+            value,
+            raw: None,
+        });
+        let passed = store_value(&|ptr, value| OpKind::Call {
+            target: CallTarget::function_path(["replace"]),
+            args: vec![ptr.into(), value.into()],
+            result_ty: ValueType::Void,
+        });
+        let mut policy = DefaultJitPolicy::new();
+        assert!(policy.look_inside_graph(&stored));
+        assert!(!policy.look_inside_graph(&passed));
     }
 
     #[test]

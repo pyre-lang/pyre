@@ -202,22 +202,6 @@ extern "C" fn majit_stringbuilder_append_jit_abi(builder: i64, ll_str: i64) {
     pyre_object::rbuilder::rbuilder_runtime::ll_append(builder, ll_str);
 }
 
-/// Residual ABI for `rordereddict::replace_value`. Generic DLI free
-/// function; residual path is `replace_value__inst_<V>`. `V` is one
-/// residual word (`PyObjectRef`).
-extern "C" fn replace_value_word_jit_abi<V: Copy>(slot: i64, value: i64) -> i64 {
-    majit_ir::icf_identity!("jit_fnaddr::replace_value_word_jit_abi");
-    debug_assert!(std::mem::size_of::<V>() <= std::mem::size_of::<i64>());
-    let slot = unsafe { &mut *(slot as *mut V) };
-    let value: V = unsafe { std::ptr::read(&value as *const i64 as *const V) };
-    let old = std::mem::replace(slot, value);
-    let mut out = 0i64;
-    unsafe {
-        std::ptr::write(&mut out as *mut i64 as *mut V, old);
-    }
-    out
-}
-
 /// Residual ABI for `core::ptr::write_bytes`. HELPER_FNADDRS skips the
 /// generic item; residual CALL is three words (dest, fill, count).
 extern "C" fn write_bytes_word_jit_abi(ptr: i64, val: i64, n: i64) {
@@ -2290,16 +2274,6 @@ macro_rules! p4_inst {
 macro_rules! p5_inst {
     ($e:expr, $template:expr, $f:path, $types:expr $(,)?) => {
         p5!($e, interned_residual_inst_path($template, $types), $f);
-    };
-}
-macro_rules! cpa2_inst {
-    ($e:expr, $template:expr, $alias:expr, $f:path, $types:expr $(,)?) => {
-        cpa2!(
-            $e,
-            interned_residual_inst_path($template, $types),
-            interned_residual_inst_path($alias, $types),
-            $f,
-        );
     };
 }
 macro_rules! cpa3_inst {
@@ -8383,7 +8357,6 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         pyre_object::PyObjectRef,
         pyre_object::dictmultiobject::ObjectKeyBuildHasher,
     >(&mut entries);
-    register_replace_value_inst(&mut entries);
     register_rdict_key_by_address_inst::<
         pyre_object::setobject::IdentitySetKey,
         (),
@@ -8436,17 +8409,6 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         abi_unsound_results,
         by_path,
     }
-}
-
-fn register_replace_value_inst(entries: &mut Vec<(&'static str, i64)>) {
-    let types = [std::any::type_name::<pyre_object::PyObjectRef>()];
-    cpa2_inst!(
-        entries,
-        "pyre_object::rordereddict::replace_value",
-        "rordereddict::replace_value",
-        replace_value_word_jit_abi::<pyre_object::PyObjectRef>,
-        &types,
-    );
 }
 
 fn register_rdict_dont_look_inside_inst<K, V, S>(entries: &mut Vec<(&'static str, i64)>)
@@ -13789,21 +13751,6 @@ mod tests {
             bindings[allocate_full], bindings[stable_full],
             "distinct icf_identity strings must keep the two constructors from folding"
         );
-    }
-
-    /// DLI `replace_value` residualizes at `leaf__inst_<V>`.
-    #[test]
-    fn jit_trace_fnaddrs_covers_replace_value_pyobject() {
-        let bindings: HashMap<&'static str, i64> = jit_trace_fnaddrs().into_iter().collect();
-        let types = [std::any::type_name::<pyre_object::PyObjectRef>()];
-        let short = interned_residual_inst_path("rordereddict::replace_value", &types);
-        assert!(
-            short.contains("_Pmut_Spyre__object_Cpyobject_CPyObject"),
-            "PyObjectRef token, got {short}"
-        );
-        let expected =
-            replace_value_word_jit_abi::<pyre_object::PyObjectRef> as *const () as usize as i64;
-        assert_eq!(bindings[short], expected, "short {short}");
     }
 
     /// `w_bytes_from_bytes` is a slice entry; residual calls pass the

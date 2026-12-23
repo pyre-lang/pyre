@@ -19,7 +19,7 @@ use crate::model::{
     ConcreteType, ExitSwitch, FieldDescriptor, FunctionGraph, LinkArg, OpKind, RawWordDescr,
     SpaceOperation, ValueType,
 };
-use crate::translator::rtyper::flowspace_adapter::LegacyToTyped;
+use crate::translator::rtyper::flowspace_adapter::{LegacyToTyped, opkind_variant_name};
 use crate::translator::rtyper::llannotation::SomeInteriorPtr;
 use crate::translator::rtyper::lltypesystem::lltype::{
     GcKind, InteriorOffset, InteriorPtr, LowLevelType, Ptr, PtrTarget, Struct,
@@ -980,6 +980,95 @@ fn producer_is_interior_object(graph: &FunctionGraph, var: &Variable) -> bool {
         };
     }
     concretetype_is_interior_struct(var)
+}
+
+/// A use of an `InteriorPtrExpose` result that needs the field address
+/// itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EscapingFieldAddress {
+    pub(crate) field: String,
+    pub(crate) used_by: String,
+}
+
+/// The first exposed field address of `graph` that reaches a use other than
+/// `StoreThroughPtr.ptr`, `LoadThroughPtr.ptr` or a nested expose.
+///
+/// `InteriorPtrRepr.lowleveltype` is the `{ptr, index}` object. The field
+/// name is in the static type, `getinteriorfieldargs` reads it there, and no
+/// word of the object carries it. A load or store through the address keeps
+/// the name; a call argument, a returned value, a stored value or a
+/// comparison gets the element pair in place of `&entries[i].field`, and a
+/// callee entered through its native address reads that pair as the field.
+/// `same_as` results and link arguments are followed.
+pub(crate) fn escaping_field_address(graph: &FunctionGraph) -> Option<EscapingFieldAddress> {
+    for (_, op) in graph.iter_block_ops() {
+        let (OpKind::InteriorPtrExpose { field, .. }, Some(result)) =
+            (&op.kind, op.result.as_ref())
+        else {
+            continue;
+        };
+        if let Some(used_by) = field_address_escape(graph, result) {
+            return Some(EscapingFieldAddress {
+                field: field.name.clone(),
+                used_by,
+            });
+        }
+    }
+    None
+}
+
+fn field_address_escape(graph: &FunctionGraph, address: &Variable) -> Option<String> {
+    let mut aliases = vec![address.clone()];
+    let mut next = 0;
+    while next < aliases.len() {
+        let alias = aliases[next].clone();
+        next += 1;
+        let mut reached = Vec::new();
+        for (_, op) in graph.iter_block_ops() {
+            if !crate::inline::op_variable_refs(&op.kind).contains(&alias) {
+                continue;
+            }
+            match &op.kind {
+                OpKind::LoadThroughPtr { .. } | OpKind::InteriorPtrExpose { .. } => {}
+                OpKind::StoreThroughPtr { value, .. } if *value != alias => {}
+                OpKind::UnaryOp { op: name, .. } if name == "same_as" => {
+                    reached.extend(op.result.clone());
+                }
+                OpKind::Call { target, .. } => return Some(format!("argument of {target}")),
+                kind => return Some(opkind_variant_name(kind).to_string()),
+            }
+        }
+        for block in graph.iter_blocks() {
+            let switched = match &block.exitswitch {
+                Some(ExitSwitch::Value(var)) => *var == alias,
+                Some(ExitSwitch::Fused { args, .. }) => args.contains(&alias),
+                Some(ExitSwitch::LastException) | None => false,
+            };
+            if switched {
+                return Some("exitswitch".to_string());
+            }
+            for link in &block.exits {
+                for (position, arg) in link.args.iter().enumerate() {
+                    if arg.as_variable() != Some(&alias) {
+                        continue;
+                    }
+                    if link.target == graph.returnblock {
+                        return Some("return value".to_string());
+                    }
+                    if link.target == graph.exceptblock {
+                        return Some("raised value".to_string());
+                    }
+                    reached.extend(graph.block(link.target).inputargs.get(position).cloned());
+                }
+            }
+        }
+        for var in reached {
+            if !aliases.contains(&var) {
+                aliases.push(var);
+            }
+        }
+    }
+    None
 }
 
 fn identity_exposes_after_stores(graph: &mut FunctionGraph) {

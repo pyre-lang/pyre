@@ -661,8 +661,10 @@ pub fn module_dict_entries_insert(
 ) -> Option<PyObjectRef> {
     // An existing name keeps its block. Allocating before the probe would
     // mint a `STR` the overwrite then drops.
-    if let Some(slot) = entries.get_mut(&Wtf8Chars(key)) {
-        return Some(crate::rordereddict::replace_value(slot, w_value));
+    if let Some(slot) = entries.index_of(&Wtf8Chars(key)) {
+        let old = entries.slot_value(slot);
+        entries.set_slot_value(slot, w_value);
+        return Some(old);
     }
     // `module_dict_key_block` may allocate (`alloc_utf8_payload`). Pin the
     // value (a nursery Function on STORE_NAME) first, then share the
@@ -693,8 +695,10 @@ pub fn module_dict_entries_insert_storage(
     key_block: *mut crate::unicodeobject::Utf8Str,
     w_value: PyObjectRef,
 ) -> Option<PyObjectRef> {
-    if let Some(slot) = entries.get_mut(&Wtf8Chars(key)) {
-        return Some(crate::rordereddict::replace_value(slot, w_value));
+    if let Some(slot) = entries.index_of(&Wtf8Chars(key)) {
+        let old = entries.slot_value(slot);
+        entries.set_slot_value(slot, w_value);
+        return Some(old);
     }
     module_dict_entries_insert_block(entries, key_block, w_value)
 }
