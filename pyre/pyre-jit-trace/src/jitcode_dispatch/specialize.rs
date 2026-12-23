@@ -8632,6 +8632,8 @@ fn try_walker_orthodox_list_getitem<Sym: WalkSym>(
     ctx.trace_ctx
         .set_opref_concrete(raw_index, majit_ir::Value::Int(index));
     let list_obj = pinned_obj(&list_pin, list_obj);
+    // The unbox appended after the read above, so the key moves too.
+    let key_obj = pinned_obj(&key_pin, key_obj);
     ctx.trace_ctx.set_opref_concrete(
         list_op,
         majit_ir::Value::Ref(majit_ir::GcRef(list_obj as usize)),
