@@ -15037,7 +15037,7 @@ impl<M: Clone> MetaInterp<M> {
     /// belong to `warmstate.py bound_reached` dropping the throwaway
     /// MetaInterp, which pyre runs as
     /// [`Self::discard_unfinished_compile_and_run_once`].
-    pub fn release_all_driver_loops(&mut self) {
+    pub fn release_all_driver_loops(&self) {
         // memmgr.py `release_all_loops`: `self.alive_loops.clear()` only.
         // No compiled/Python execution is reachable while this short shared
         // MemoryManager handle mutates its RefCell.
@@ -17513,7 +17513,7 @@ impl<M: Clone> MetaInterp<M> {
     /// matching `compile.py handle_async_forcing`. Tests read the same
     /// return value.
     pub fn handle_async_forcing(
-        &mut self,
+        &self,
         descr: &majit_ir::DescrRef,
         green_key: u64,
         fail_values: &[i64],
@@ -17531,7 +17531,7 @@ impl<M: Clone> MetaInterp<M> {
     /// `self`). Resume payload is `get_resumestorage`; the cell token is
     /// not consulted.
     fn handle_async_forcing_with_allocator(
-        &mut self,
+        &self,
         descr: &majit_ir::DescrRef,
         green_key: u64,
         fail_values: FailArgSource<'_>,
@@ -17647,7 +17647,7 @@ impl<M: Clone> MetaInterp<M> {
     /// Like `force_now`, this returns nothing: `handle_async_forcing` attaches
     /// the materialized virtuals itself (compile.py:999-1000).
     pub fn force_virtualizable_token_with_allocator(
-        &mut self,
+        &self,
         token: u64,
         allocator: &dyn crate::resume::BlackholeAllocator,
     ) {
@@ -21123,7 +21123,7 @@ impl<M: Clone> MetaInterp<M> {
     /// then installed on the typed cell (`JitCell.get_jitcell(*greenargs)`),
     /// which also returns an installed token, temporary or compiled, as-is.
     fn assembler_token_arc_for_driver(
-        &mut self,
+        &self,
         jd_index: usize,
         target_sd: &crate::jitdriver::JitDriverStaticData,
         green_key: u64,
@@ -21216,7 +21216,7 @@ impl<M: Clone> MetaInterp<M> {
     }
 
     pub fn get_or_make_portal_assembler_token_arc(
-        &mut self,
+        &self,
         pin: &crate::warmstate::GreenRefPin,
         live: &mut majit_ir::GreenKey,
         greenboxes: &[Value],
@@ -35797,7 +35797,7 @@ mod tests {
     #[test]
     fn test_handle_async_forcing_prepares_rd_virtuals_from_descr() {
         let _test_gil = crate::test_gil();
-        let mut meta = MetaInterp::<()>::new(1);
+        let meta = MetaInterp::<()>::new(1);
         meta.finish_setup_descrs_for_jitdrivers();
         let green_key = gk(29);
 

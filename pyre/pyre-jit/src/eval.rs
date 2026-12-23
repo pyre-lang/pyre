@@ -19776,10 +19776,7 @@ fn compile_and_run_once(
     // is what makes `ContinueRunningNormally` safe. Returning to the
     // interpreter at the same `last_instr` replays the opcode.
     if interpret {
-        let root_brackets = driver
-            .pending_abort_blackhole_mut()
-            .map(|pending| std::mem::take(&mut pending.root_brackets))
-            .unwrap_or_default();
+        let root_brackets = driver.take_pending_abort_root_brackets();
         let reopened = pyre_jit_trace::trace::ReopenedRootBrackets::reopen(root_brackets);
         let resume = driver.run_pending_abort_blackhole(&mut jit_state, env);
         drop(reopened);

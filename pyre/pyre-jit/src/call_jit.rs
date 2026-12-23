@@ -1729,7 +1729,7 @@ fn run_python_portal_abort_blackhole(
     env: &pyre_jit_trace::state::PyreEnv,
 ) -> Option<majit_metainterp::jitexc::PortalResume> {
     let mut per_frame = {
-        let pending = driver.pending_abort_blackhole_mut()?;
+        let pending = driver.pending_abort_blackhole()?;
         if let Some(banks) = pending.abort_banks.as_deref() {
             pyre_jit_trace::state::per_frame_vables_from_abort_banks(&pending.framestack, banks)
         } else {
@@ -1794,10 +1794,7 @@ fn run_python_portal_abort_blackhole(
         }
         replaced
     };
-    let root_brackets = driver
-        .pending_abort_blackhole_mut()
-        .map(|pending| std::mem::take(&mut pending.root_brackets))
-        .unwrap_or_default();
+    let root_brackets = driver.take_pending_abort_root_brackets();
     let reopened = pyre_jit_trace::trace::ReopenedRootBrackets::reopen(root_brackets);
     let resume = driver.run_pending_abort_blackhole_configured(
         jit_state,
@@ -4803,12 +4800,8 @@ fn trace_and_compile_from_bridge_body(
     // site only consumes the flag.
     let last_bridge_is_exception_guard = {
         let (driver, _) = crate::eval::driver_pair();
-        driver.attempt().last_bridge_is_exception_guard
+        driver.take_last_bridge_is_exception_guard()
     };
-    if last_bridge_is_exception_guard {
-        let (driver, _) = crate::eval::driver_pair();
-        driver.attempt_mut().last_bridge_is_exception_guard = false;
-    }
 
     // `pyjitpl.py _prepare_exception_resumption`: `exception` is
     // `cpu.grab_exc_value(deadframe)`, and only a `ResumeGuardExcDescr` /
