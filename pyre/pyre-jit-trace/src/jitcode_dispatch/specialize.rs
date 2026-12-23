@@ -18894,9 +18894,9 @@ fn raise_varargs_cause_is_absent<Sym: WalkSym>(
 ///
 /// `except E as e: raise e` raises the instance already being handled.
 /// `normalize_raise_varargs_jit` is `MayForce` because its other arm calls
-/// the exception class; this arm never does. Guard `sys_exc_value` against
-/// the raised box so a later iteration that chains a different exception
-/// side-exits to that residual.
+/// the exception class; this arm never does. `sys_exc_value` only ever holds
+/// an exception instance, so guarding it against the raised box proves the
+/// class call is not needed; any other operand side-exits to that residual.
 fn try_trace_reraise_of_handled_instance<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     code: &[u8],
@@ -18915,10 +18915,8 @@ fn try_trace_reraise_of_handled_instance<Sym: WalkSym>(
     if exc.is_null() || unsafe { !pyre_object::is_exception(exc) } {
         return Ok(None);
     }
-    // `chain_context` reads `get_sys_exception`. `sys_exc_info` returns the
-    // `sys_exc_value` slot whenever that slot is set, which is the field
-    // the guard below reads. A null slot whose logical exception lives on
-    // a generator stays on the residual.
+    // The guard below reads the flat `sys_exc_value` slot. A null slot whose
+    // logical exception lives on a generator stays on the residual.
     let active = pyre_interpreter::eval::get_current_exception();
     if active.is_null() || !std::ptr::eq(active, exc) {
         return Ok(None);

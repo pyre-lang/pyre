@@ -290,6 +290,29 @@ for _contexts in ([None] * 3000 + [_marker] * 3000, [_marker] * 3000 + [None] * 
     assert built_context_alone(_contexts) == 6000, built_context_alone(_contexts)
 
 
+# A cause that `raise x from cause` rejects: the TypeError chains the active
+# exception, and the value that was never raised keeps no context.
+def rejected_cause(n):
+    count = 0
+    for _ in range(n):
+        built = ValueError("built")
+        try:
+            raise KeyError("active")
+        except KeyError as active:
+            try:
+                raise built from 42
+            except TypeError as e:
+                count += (
+                    e.__context__ is active
+                    and built.__context__ is None
+                    and built.__cause__ is None
+                )
+    return count
+
+
+assert rejected_cause(3000) == 3000, rejected_cause(3000)
+
+
 def swallow():
     try:
         raise ValueError("inner")
