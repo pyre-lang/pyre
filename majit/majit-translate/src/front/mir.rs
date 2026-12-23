@@ -7935,6 +7935,13 @@ pub(crate) fn tuple_field_value_type(type_name: &str) -> ValueType {
     if let Some(raw) = spelling_raw_scalar_address_value_type(type_name) {
         return raw;
     }
+    // `Ptr(FuncType)` is a raw pointer: the address word `get_type_flag`
+    // stores, null for `None`.
+    if majit_ir::descr::is_fn_ptr_spelling(type_name)
+        || majit_ir::descr::is_option_of_fn_ptr_spelling(type_name)
+    {
+        return ValueType::Int;
+    }
     match type_name {
         "()" => ValueType::Void,
         "f64" => ValueType::Float,
@@ -7988,8 +7995,9 @@ pub(crate) fn tuple_field_value_type(type_name: &str) -> ValueType {
     }
 }
 
-/// `getkind` of a raw `Ptr` whose pointee is a primitive, keyed off the
-/// rendered spelling [`tuple_field_value_type`] sees.
+/// `getkind` of a raw `Ptr` whose pointee is a primitive or `c_void`
+/// (`rffi.VOIDP`), keyed off the rendered spelling
+/// [`tuple_field_value_type`] sees.
 ///
 /// Same bank [`raw_scalar_address_value_type`] reads off a `TyRef`. A
 /// pointer to a pointer or an ADT stays `None`. `*mut u8` / `*const u8`
@@ -8005,7 +8013,8 @@ fn spelling_raw_scalar_address_value_type(type_name: &str) -> Option<ValueType> 
     }
     match pointee {
         "bool" | "char" | "i8" | "i16" | "i32" | "i64" | "isize" | "u8" | "u16" | "u32" | "u64"
-        | "usize" | "f32" | "f64" => Some(ValueType::Int),
+        | "usize" | "f32" | "f64" | "c_void" => Some(ValueType::Int),
+        _ if pointee.ends_with("::c_void") => Some(ValueType::Int),
         _ => None,
     }
 }
