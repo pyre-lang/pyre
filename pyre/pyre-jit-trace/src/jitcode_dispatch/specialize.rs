@@ -2754,7 +2754,13 @@ pub(crate) fn try_walker_specialize_load_attr<Sym: WalkSym>(
                         // Pin the receiver to THIS module so the baked dict
                         // address is correct: a constant receiver is already
                         // pinned; a non-constant one gets a `guard_value`.
+                        // Its snapshot can minor-collect, so the dict and the
+                        // value are read back from their pins after it.
+                        let dict_pin = residual_call::owner_root_if_gc(w_dict as usize);
+                        let stored_pin = residual_call::owner_root_if_gc(stored as usize);
                         walker_guard_fold_callable(ctx, op_pc, obj, concrete_obj)?;
+                        let w_dict = pinned_obj(&dict_pin, w_dict);
+                        let stored = pinned_obj(&stored_pin, stored);
                         // `guard_frame_globals=false`: the receiver pin above
                         // (not a frame-globals-identity guard) proves the dict.
                         if !emit_namespace_cell_fold(
@@ -5221,6 +5227,8 @@ pub(crate) fn try_walker_specialize_store_attr<Sym: WalkSym>(
         // Mint before the shape guard (`history.py` `ConstPtr`); that guard
         // can minor-collect. `const_ref` only interns.
         let attr_const = ctx.trace_ctx.const_ref(attr as i64);
+        // Read the value's class here for the same reason.
+        let value_class = walker_numeric_builtin_class(concrete_value);
         let shape =
             walker_guard_mapdict_instance_shape(ctx, op_pc, obj, concrete_obj, w_type, map)?;
         let concrete_obj = shape.concrete_obj;
@@ -5254,7 +5262,7 @@ pub(crate) fn try_walker_specialize_store_attr<Sym: WalkSym>(
                     value,
                     int_type_addr,
                     crate::descr::int_intval_descr(),
-                    walker_numeric_builtin_class(concrete_value),
+                    value_class,
                 )?;
                 crate::state::trace_int_block_setitem_value(
                     ctx.trace_ctx,
@@ -5273,12 +5281,7 @@ pub(crate) fn try_walker_specialize_store_attr<Sym: WalkSym>(
                 let raw = walker_unbox_float(ctx, op_pc, value, float_type_addr)?;
                 // A subclass shares the builtin's `ob_type`, which is all the unbox
                 // guard proves; the operand gate read `w_class`, so pin that too.
-                walker_guard_exact_w_class(
-                    ctx,
-                    op_pc,
-                    value,
-                    walker_numeric_builtin_class(concrete_value),
-                )?;
+                walker_guard_exact_w_class(ctx, op_pc, value, value_class)?;
                 // The unbox and `w_class` pin can minor-collect. The value box
                 // is `value` (`RefFrontendOp` / `getref_base`).
                 let concrete_value =
@@ -5344,6 +5347,7 @@ pub(crate) fn try_walker_specialize_store_attr<Sym: WalkSym>(
                     value,
                     crate::descr::tuple_wrappeditems_descr(),
                 );
+                let concrete_value = pinned_obj(&value_pin, concrete_value);
                 let len = unsafe { pyre_object::w_tuple_len(concrete_value) };
                 let length = crate::state::opimpl_arraylen_gc(
                     ctx.trace_ctx,
@@ -12314,13 +12318,9 @@ pub(crate) fn try_walker_orthodox_zip_new<Sym: WalkSym>(
     let pre_guard = ctx.trace_ctx.get_trace_position();
     let mut item_pins = Vec::with_capacity(bound_refs.len());
     let mut item_ops = Vec::with_capacity(bound_refs.len());
-    let mut item_objs = Vec::with_capacity(bound_refs.len());
     for &(arg_op, arg_obj) in &bound_refs {
-        let pin = residual_call::owner_root_if_gc(arg_obj as usize);
-        let arg_obj = pinned_obj(&pin, arg_obj);
         item_ops.push(arg_op);
-        item_objs.push(arg_obj);
-        item_pins.push(pin);
+        item_pins.push(residual_call::owner_root_if_gc(arg_obj as usize));
     }
     // `walker_guard_fold_callable`: GuardValue vs `const_ref` when the
     // box is not already that constant. Applied to the CALL callable
@@ -12329,6 +12329,12 @@ pub(crate) fn try_walker_orthodox_zip_new<Sym: WalkSym>(
     walker_guard_fold_callable(ctx, op.pc, r_args[0], concrete_callable)?;
     walker_guard_fold_callable(ctx, op.pc, r_args[1], pyre_object::PY_NULL)?;
 
+    // The two guards can minor-collect, so the addresses come from the pins.
+    let item_objs = item_pins
+        .iter()
+        .zip(&bound_refs)
+        .map(|(pin, &(_, arg_obj))| pinned_obj(pin, arg_obj))
+        .collect();
     let concrete_args = pyre_object::interp_exceptions::rlist_new(item_objs);
     let args_pin = residual_call::owner_root_if_gc(concrete_args as usize);
     let args_op = crate::helpers::emit_rlist_inline(ctx.trace_ctx, &item_ops);

@@ -16013,6 +16013,9 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
             star.starargs_op,
             defaults_repr_class_addr(star.repr),
         )?;
+        // The guard's snapshot can minor-collect; the element reads below
+        // take their concretes from this copy.
+        refresh_rooted_refs(&mut callee_arg_concretes, &arg_root_slots);
         if star.repr == DefaultsRepr::ItemsBlock {
             let items = crate::state::opimpl_getfield_gc_r(
                 ctx.trace_ctx,
