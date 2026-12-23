@@ -15408,6 +15408,11 @@ pub(super) fn walker_walk_call_trace<Sym: WalkSym>(
     ];
     let _keep_call_trace_pins = (frame_pin, ec_pin);
     let sym = unsafe { &*sym_ptr };
+    // `execute_frame` calls this hook from the callee's own frame. With the
+    // enclosing driver installed, the hook would suspend the step that enters
+    // the callee, and its void return would be replayed as the result of that
+    // step's first descent (the `_match_signature` frame of a CALL_KW).
+    let _detached = inline_call::DetachedSubWalkDriver::detach();
     let (walk_outcome, _walk_start) = specialize::run_orthodox_helper_subwalk(
         ctx,
         op_pc,

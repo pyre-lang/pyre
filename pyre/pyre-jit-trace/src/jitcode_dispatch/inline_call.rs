@@ -8352,11 +8352,6 @@ const MATCH_SIGNATURE_DESCENT: super::specialize::HelperDescent =
         decline_tag: "MATCH-SIGNATURE-SUBWALK",
     };
 
-/// `calldescr.arg_classes` `rrrirri`: `Arguments.match_signature(self, first,
-/// scope, signature, defaults, kw_defs, blind)` — the scope ItemsBlock is
-/// the third Ref (`pyre-jit-trace` `match_signature_index_is_the_regular_binder_helper`).
-const MATCH_SIGNATURE_SCOPE_REF: usize = 2;
-
 /// Recorded box for the receiver `_match_signature` sees as `arguments_w[0]`.
 ///
 /// `function.py Method.call_args` does `space.call_obj_args(self.w_function,
@@ -8797,177 +8792,97 @@ fn recorded_ops_holding_const_ptr<Sym: WalkSym>(
     hits
 }
 
-/// Getarrayitem the bound `_match_signature` scope and inline the Python
-/// callee. `scope_slot` is the first-entry shadow-stack pin; replay pins
-/// the kept setup_call box (`MIFrame` argboxes).
-#[allow(clippy::too_many_arguments)]
-fn inline_user_call_from_matched_scope<'sess, Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, 'sess, Sym>,
-    op: &DecodedOp,
-    code: &[u8],
-    dst_bank: char,
-    dst: usize,
-    mut resolved_callable: pyre_object::PyObjectRef,
-    mut callable: pyre_object::PyObjectRef,
-    r_args: &[OpRef],
-    mut arg_concretes: Vec<ConcreteValue>,
-    mut bound_method: Option<BoundMethodInline>,
-    mut w_code: *const (),
-    nparams: usize,
-    has_closure: bool,
-    mut instance_call_pin: Option<ExceptionInlineReceiverGuard>,
-    seeded: usize,
-    array_descr: &majit_ir::descr::DescrRef,
-    scope_array: OpRef,
-    scope_slot: Option<usize>,
-    decline: impl FnOnce(
-        &mut WalkContext<'_, 'sess, Sym>,
-    ) -> Result<Option<(DispatchOutcome, usize)>, DispatchError>,
-) -> Result<Option<(DispatchOutcome, usize)>, DispatchError> {
-    let _replay_roots = pyre_object::gc_roots::push_roots();
-    // Each `record_op_with_descr` below can minor-collect. Publish every
-    // by-value object word of the call before the first one and read it back
-    // after the last (`shadowstack.py` `push_roots` / `pop_roots`).
-    let mut words: Vec<&mut pyre_object::PyObjectRef> = vec![&mut resolved_callable, &mut callable];
-    let mut w_code_word = w_code as pyre_object::PyObjectRef;
-    words.push(&mut w_code_word);
-    if let Some(bound) = bound_method.as_mut() {
-        words.push(&mut bound.function);
-        words.push(&mut bound.receiver);
-    }
-    if let Some((_, receiver, w_class, _, cells)) = instance_call_pin.as_mut() {
-        words.push(receiver);
-        words.push(w_class);
-        if let Some((cell, expected)) = cells.as_mut() {
-            words.push(cell);
-            words.push(expected);
-        }
-    }
-    words.extend(
-        arg_concretes
-            .iter_mut()
-            .filter_map(|concrete| match concrete {
-                ConcreteValue::Ref(obj) => Some(obj),
-                _ => None,
-            }),
-    );
-    let published: Vec<pyre_object::PyObjectRef> = words.iter().map(|word| **word).collect();
-    let words_base = _replay_roots.pin_roots(&published);
-    let scope_slot = match scope_slot {
-        Some(slot) => slot,
-        None => {
-            let Some(live) = walker_concrete_ref_object(ctx, scope_array) else {
-                return decline(ctx);
-            };
-            let slot = pyre_object::gc_roots::shadow_stack_len();
-            let _ = _replay_roots.pin_root(live);
-            slot
-        }
-    };
-    let callee_args = crate::jitcode_dispatch::RegisterList::from(Vec::with_capacity(seeded));
-    let _callee_args_guard = crate::trace::InlineRegisterListGuard::enter(&callee_args);
-    let mut callee_arg_concretes = Vec::with_capacity(seeded);
-    for index in 0..seeded {
-        // Binder walk / a prior iteration's `record_op_with_descr` can
-        // collect (`record_bytes` `reserve_ops_bytes` / `WordArray::push`).
-        // Stamp the live slot before GetarrayitemGcR records it
-        // (`shadowstack.py pop_roots`).
-        let mut scope_block = pyre_object::gc_roots::shadow_stack_get(scope_slot)
-            as *mut pyre_object::object_array::ItemsBlock;
-        ctx.trace_ctx.try_set_opref_concrete(
-            scope_array,
-            majit_ir::Value::Ref(majit_ir::GcRef(scope_block as usize)),
-        );
-        let index_op = ctx.trace_ctx.const_int(index as i64);
-        let item = ctx.trace_ctx.record_op_with_descr(
-            OpCode::GetarrayitemGcR,
-            &[scope_array, index_op],
-            array_descr.clone(),
-        );
-        // `record_op_with_descr` itself can minor-collect between the
-        // record and the fallback dereference (`record_bytes`).
-        scope_block = pyre_object::gc_roots::shadow_stack_get(scope_slot)
-            as *mut pyre_object::object_array::ItemsBlock;
-        ctx.trace_ctx.try_set_opref_concrete(
-            scope_array,
-            majit_ir::Value::Ref(majit_ir::GcRef(scope_block as usize)),
-        );
-        let concrete = match ctx.trace_ctx.box_value(item) {
-            Some(majit_ir::Value::Ref(gcref))
-                if gcref != majit_ir::GcRef::NO_CONCRETE && gcref.as_usize() != 0 =>
-            {
-                ConcreteValue::Ref(gcref.as_usize() as pyre_object::PyObjectRef)
+/// The objects a CALL_KW needs after its `_match_signature` frame returns.
+///
+/// The matcher runs and collects while they wait, so each one is held as an
+/// owner root and read back from it (`gctransform/shadowstack.py`
+/// `push_roots` / `pop_roots`).
+struct MatchSignatureRefs {
+    resolved_callable: pyre_object::PyObjectRef,
+    callable: pyre_object::PyObjectRef,
+    w_code: pyre_object::PyObjectRef,
+    /// The scope vector `_match_signature` fills (`argument.py` `scope_w`).
+    scope_block: pyre_object::PyObjectRef,
+    /// The arrays `Arguments` points to. Its fields do not root them.
+    arguments_w_gc: pyre_object::PyObjectRef,
+    keyword_names_w_gc: pyre_object::PyObjectRef,
+    keywords_w_gc: pyre_object::PyObjectRef,
+    arg_concretes: Vec<ConcreteValue>,
+    bound_method: Option<BoundMethodInline>,
+    instance_call_pin: Option<ExceptionInlineReceiverGuard>,
+    /// One entry per object of [`Self::objects`], in its order.
+    roots: Vec<Option<majit_gc::shadow_stack::OwnerRootGuard>>,
+}
+
+impl MatchSignatureRefs {
+    fn objects(&mut self) -> Vec<&mut pyre_object::PyObjectRef> {
+        let mut objects = vec![
+            &mut self.resolved_callable,
+            &mut self.callable,
+            &mut self.w_code,
+            &mut self.scope_block,
+            &mut self.arguments_w_gc,
+            &mut self.keyword_names_w_gc,
+            &mut self.keywords_w_gc,
+        ];
+        for concrete in &mut self.arg_concretes {
+            if let ConcreteValue::Ref(obj) = concrete {
+                objects.push(obj);
             }
-            _ => {
-                let concrete = call_kw_scope_slot_concrete(scope_block, index);
-                if let ConcreteValue::Ref(obj) = concrete {
-                    ctx.trace_ctx.set_opref_concrete(
-                        item,
-                        majit_ir::Value::Ref(majit_ir::GcRef(obj as usize)),
-                    );
-                }
-                concrete
-            }
-        };
-        callee_args.push(item);
-        callee_arg_concretes.push(concrete);
-    }
-    for (index, concrete) in callee_arg_concretes.iter_mut().enumerate() {
-        if matches!(concrete, ConcreteValue::Ref(_))
-            && let Some(arg) = callee_args.get(index)
-            && let Some(live) = walker_concrete_ref_object(ctx, arg)
-        {
-            *concrete = ConcreteValue::Ref(live);
         }
+        if let Some(bound) = &mut self.bound_method {
+            objects.push(&mut bound.function);
+            objects.push(&mut bound.receiver);
+        }
+        if let Some((_, receiver, w_class, _, attr_cell)) = &mut self.instance_call_pin {
+            objects.push(receiver);
+            objects.push(w_class);
+            if let Some((cell, expected)) = attr_cell {
+                objects.push(cell);
+                objects.push(expected);
+            }
+        }
+        objects
     }
-    for (index, word) in words.into_iter().enumerate() {
-        *word = _replay_roots.get(words_base + index);
+
+    fn pin(&mut self) {
+        let roots = self
+            .objects()
+            .into_iter()
+            .map(|obj| residual_call::owner_root_if_gc(*obj as usize))
+            .collect();
+        self.roots = roots;
     }
-    w_code = w_code_word as *const ();
-    match try_walker_inline_resolved_user_call_inner(
-        ctx,
-        op,
-        code,
-        dst_bank,
-        dst,
-        resolved_callable,
-        r_args[0],
-        if instance_call_pin.is_some() {
-            callable
-        } else {
-            resolved_callable
-        },
-        arg_concretes,
-        callee_args.to_vec(),
-        callee_arg_concretes,
-        bound_method,
-        w_code,
-        nparams,
-        has_closure,
-        instance_call_pin,
-        None,
-        true,
-        false,
-        None,
-        None,
-        false,
-        false,
-        None,
-        None,
-        None,
-        Vec::new(),
-        None,
-        None,
-        true,
-    ) {
-        Ok(Some(outcome)) => Ok(Some(outcome)),
-        Ok(None) => decline(ctx),
-        Err(error) => Err(error),
+
+    fn refresh(&mut self) {
+        let roots = std::mem::take(&mut self.roots);
+        for (obj, root) in self.objects().into_iter().zip(&roots) {
+            *obj = pinned_obj(root, *obj);
+        }
+        self.roots = roots;
     }
 }
 
-fn match_signature_binder_unsupported(pc: usize) -> DispatchError {
-    DispatchError::OrthodoxSubWalkTraceUnsupported { pc, symbolic: 0 }
+/// Rest of a CALL_KW after its `_match_signature` frame returns.
+struct MatchSignatureTail {
+    park_pc: usize,
+    dst_bank: char,
+    dst: usize,
+    r_args: Vec<OpRef>,
+    /// Operand 1 is the receiver itself, not the null sentinel of a bound
+    /// method or an instance `__call__`.
+    self_operand: bool,
+    nparams: usize,
+    seeded: usize,
+    has_closure: bool,
+    refs: MatchSignatureRefs,
+    /// Named by `self_op`, a constant, for as long as the matcher runs.
+    args_box: std::rc::Rc<pyre_interpreter::argument::Arguments>,
+    self_op: OpRef,
+    /// The function `parse_into_scope` names when the matcher raises.
+    func_box: OpRef,
+    scope_array: OpRef,
+    rewind: SubWalkRewind,
 }
 
 /// An exception that leaves the binder. `pyjitpl.py finishframe_exception`
@@ -8996,7 +8911,10 @@ fn record_match_signature_raise<Sym: WalkSym>(
         // function's name, so the trace stops here.
         residual_call::OperatorTailResidual::Returned(_)
         | residual_call::OperatorTailResidual::NotRun => {
-            Err(match_signature_binder_unsupported(op.pc))
+            Err(DispatchError::OrthodoxSubWalkTraceUnsupported {
+                pc: op.pc,
+                symbolic: 0,
+            })
         }
     }
 }
@@ -9022,75 +8940,10 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
     has_closure: bool,
     mut instance_call_pin: Option<ExceptionInlineReceiverGuard>,
 ) -> Result<Option<(DispatchOutcome, usize)>, DispatchError> {
-    // Replay of this residual CALL after `_match_signature` `finishframe`.
-    // Consume the completed helper before recording a second preamble
-    // (`take_completed_nested_subwalk` / `MIFrame.setup_call` argboxes).
-    let completed_replay = take_completed_nested_subwalk_with_setup_refs(ctx, op.pc);
-    if r_args.len() < 3 || arg_concretes.len() != r_args.len() {
-        if completed_replay.is_some() {
-            return Err(match_signature_binder_unsupported(op.pc));
-        }
+    if live_frame_is_being_profiled(ctx) {
         return Ok(None);
     }
-    if let Some((completed, setup_refs)) = completed_replay {
-        return match completed {
-            Ok(DispatchOutcome::SubReturn { .. }) => {
-                if live_frame_is_being_profiled(ctx)
-                    || setup_refs.len() <= MATCH_SIGNATURE_SCOPE_REF
-                {
-                    return Err(match_signature_binder_unsupported(op.pc));
-                }
-                let Some(kwonly_count) = fbw_callee_kwonly_count(w_code) else {
-                    return Err(match_signature_binder_unsupported(op.pc));
-                };
-                let seeded = nparams
-                    + kwonly_count
-                    + usize::from(fbw_callee_vararg_slot(w_code).is_some())
-                    + usize::from(fbw_callee_has_varkeywords(w_code));
-                let array_descr = crate::state::pyobject_gcarray_descr();
-                inline_user_call_from_matched_scope(
-                    ctx,
-                    op,
-                    code,
-                    dst_bank,
-                    dst,
-                    resolved_callable,
-                    callable,
-                    r_args,
-                    arg_concretes,
-                    bound_method,
-                    w_code,
-                    nparams,
-                    has_closure,
-                    instance_call_pin,
-                    seeded,
-                    &array_descr,
-                    setup_refs[MATCH_SIGNATURE_SCOPE_REF],
-                    None,
-                    |_| Err(match_signature_binder_unsupported(op.pc)),
-                )
-            }
-            Ok(DispatchOutcome::SubRaise { exc, .. }) => {
-                let roots = pyre_object::gc_roots::push_roots();
-                let func_slot = roots.pin_roots(&[resolved_callable]);
-                let Some(func_box) = call_kw_recorded_function_box(
-                    ctx,
-                    op.pc,
-                    r_args[0],
-                    resolved_callable,
-                    bound_method.as_ref(),
-                    instance_call_pin.is_some(),
-                )?
-                else {
-                    return Err(match_signature_binder_unsupported(op.pc));
-                };
-                record_match_signature_raise(ctx, op, func_box, roots.get(func_slot), exc)
-            }
-            Ok(_) => Err(match_signature_binder_unsupported(op.pc)),
-            Err(error) => Err(error),
-        };
-    }
-    if live_frame_is_being_profiled(ctx) {
+    if r_args.len() < 3 || arg_concretes.len() != r_args.len() {
         return Ok(None);
     }
     if matches!(arg_concretes[2], ConcreteValue::Null)
@@ -9233,6 +9086,10 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
         }
     }
     residual_call::refresh_pinned_concretes(&mut arg_concretes, &arg_pins);
+    // The parked tail handed this CALL back to its residual.
+    if take_operator_residual_decline::<Sym>(op.pc) {
+        return Ok(None);
+    }
     let mut arguments_w = Vec::with_capacity(n_pos + usize::from(receiver_obj.is_some()));
     if let Some(receiver) = receiver_obj {
         arguments_w.push(receiver);
@@ -9482,7 +9339,6 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
     for i in 0..nkw {
         keyword_name_objs[i] = pyre_object::gc_roots::shadow_stack_get(pre_base + names_off + i);
     }
-    callable = pyre_object::gc_roots::shadow_stack_get(pre_base + callable_off);
     w_code = pyre_object::gc_roots::shadow_stack_get(pre_base + w_code_off) as *const ();
     if let (Some(bound), Some((fn_off, recv_off))) = (bound_method.as_mut(), pre_bound_offs) {
         bound.function = pyre_object::gc_roots::shadow_stack_get(pre_base + fn_off);
@@ -9948,7 +9804,84 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
     prep.nested.hold_native_arguments(args_box.clone());
     // SAFETY: `prepare_orthodox_descent` rejected a null sym.
     let sym = unsafe { &*prep.sym_ptr };
-    let binder_can_cut = || binder_rewind.nothing_unrewindable_applied();
+    // Recording the arrays above can collect; read every operand from its
+    // slot once more before it becomes an owner root.
+    arg_concretes[0] = ConcreteValue::Ref(pyre_object::gc_roots::shadow_stack_get(
+        pre_base + callable_off,
+    ));
+    let self_operand = method_form && bound_method.is_none() && instance_call_pin.is_none();
+    if self_operand {
+        arg_concretes[1] = ConcreteValue::Ref(pyre_object::gc_roots::shadow_stack_get(
+            pre_base + args_w_off,
+        ));
+    }
+    arg_concretes[2] = ConcreteValue::Ref(pyre_object::gc_roots::shadow_stack_get(
+        pre_base + kwnames_off,
+    ));
+    for i in 0..n_pos {
+        arg_concretes[3 + i] = ConcreteValue::Ref(pyre_object::gc_roots::shadow_stack_get(
+            pre_base + args_w_off + recv_in_args + i,
+        ));
+    }
+    for i in 0..nkw {
+        arg_concretes[3 + n_pos + i] = ConcreteValue::Ref(pyre_object::gc_roots::shadow_stack_get(
+            pre_base + keywords_w_off + i,
+        ));
+    }
+    let mut refs = MatchSignatureRefs {
+        resolved_callable: pyre_object::gc_roots::shadow_stack_get(pre_base + func_off),
+        callable: pyre_object::gc_roots::shadow_stack_get(pre_base + callable_off),
+        w_code: pyre_object::gc_roots::shadow_stack_get(pin_code_globals),
+        scope_block: pyre_object::gc_roots::shadow_stack_get(scope_slot),
+        arguments_w_gc: pyre_object::gc_roots::shadow_stack_get(twins_base),
+        keyword_names_w_gc: pyre_object::gc_roots::shadow_stack_get(twins_base + 1),
+        keywords_w_gc: pyre_object::gc_roots::shadow_stack_get(twins_base + 2),
+        arg_concretes,
+        bound_method,
+        instance_call_pin,
+        roots: Vec::new(),
+    };
+    if let (Some(bound), Some((fn_off, recv_off))) = (refs.bound_method.as_mut(), pre_bound_offs) {
+        bound.function = pyre_object::gc_roots::shadow_stack_get(pre_base + fn_off);
+        bound.receiver = pyre_object::gc_roots::shadow_stack_get(pre_base + recv_off);
+    }
+    if let (Some(inst), Some((recv_off, cls_off, cell_offs))) =
+        (refs.instance_call_pin.as_mut(), pre_inst_offs)
+    {
+        inst.1 = pyre_object::gc_roots::shadow_stack_get(pre_base + recv_off);
+        inst.2 = pyre_object::gc_roots::shadow_stack_get(pre_base + cls_off);
+        if let (Some(cell_pair), Some((cell_off, exp_off))) = (inst.4.as_mut(), cell_offs) {
+            cell_pair.0 = pyre_object::gc_roots::shadow_stack_get(pre_base + cell_off);
+            cell_pair.1 = pyre_object::gc_roots::shadow_stack_get(pre_base + exp_off);
+        }
+    }
+    refs.pin();
+    let mut tail = Some(Box::new(MatchSignatureTail {
+        park_pc: op.pc,
+        dst_bank,
+        dst,
+        r_args: r_args.to_vec(),
+        self_operand,
+        nparams,
+        seeded,
+        has_closure,
+        refs,
+        args_box,
+        self_op,
+        func_box,
+        scope_array,
+        rewind: binder_rewind,
+    }));
+    if subwalk_driver_is_active() {
+        // `perform_call` leaves the caller's MIFrame and its boxes as they
+        // are while the callee runs. The recorded arrays are the matcher's
+        // arguments and the scope is what the tail reads, so this step is
+        // neither cut nor replayed.
+        keep_residual_recordings_across_suspend::<Sym>();
+        if let Some(tail) = tail.take() {
+            park_protocol_cont::<Sym>(ParkedProtocolCont::MatchSignature(tail));
+        }
+    }
     // CallResult numbered binder is a real `MIFrame`. Nested finditem
     // inherits via `FbwWalkMode` clone on the Helper arm. Builtin wrappers
     // share `run_orthodox_helper_subwalk` with `HelperReturn::CallResult`
@@ -9956,12 +9889,6 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
     residual_call::refresh_pinned_concretes(&mut ref_concretes, &ref_concrete_pins);
     let saved_allow_may_force = ctx.fbw_mode.allow_numbered_may_force;
     ctx.fbw_mode.allow_numbered_may_force = true;
-    // `perform_call` leaves setup_call argboxes live on the child MIFrame.
-    // `cut_residual_preamble` would drop them (`history.py` `History.cut`).
-    // Same keep as `walk_translated_builtin_wrapper` after
-    // `emit_wrapper_args_array`. Dest-write of this residual CALL would skip
-    // Getarrayitem of the bound scope and the Python body (`parse_into_scope`).
-    keep_residual_recordings_across_suspend::<Sym>();
     // The binder returns to this walk, which then enters the callee: no
     // `MIFrame` holds the code between the two, and its outcome word is not
     // the CALL's result. An abort inside it resumes at the CALL entry.
@@ -9984,11 +9911,49 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
     );
     ctx.fbw_mode.allow_numbered_may_force = saved_allow_may_force;
     ctx.fbw_mode.call_entry_helper_chain = saved_call_entry_helper_chain;
+    let walk = match walk {
+        Err(error @ DispatchError::SubWalkSuspended { .. }) => return Err(error),
+        Ok((outcome, _)) => Ok(outcome),
+        Err(error) => Err(error),
+    };
+    if let Some(ParkedProtocolCont::MatchSignature(parked)) = take_protocol_cont::<Sym>() {
+        tail = Some(parked);
+    }
+    let Some(tail) = tail else {
+        return Err(DispatchError::callee_inline_unsupported(op.pc));
+    };
+    finish_match_signature_after_walk(ctx, op, code, *tail, walk)
+}
+
+/// `parse_into_scope` past `_match_signature`, then `funcrun`'s frame
+/// (`argument.py`, `pycode.py`): read the bound scope and inline the callee.
+fn finish_match_signature_after_walk<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    op: &DecodedOp,
+    code: &[u8],
+    tail: MatchSignatureTail,
+    walk: Result<DispatchOutcome, DispatchError>,
+) -> Result<Option<(DispatchOutcome, usize)>, DispatchError> {
+    let MatchSignatureTail {
+        dst_bank,
+        dst,
+        r_args,
+        self_operand,
+        nparams,
+        seeded,
+        has_closure,
+        mut refs,
+        args_box,
+        self_op,
+        func_box,
+        scope_array,
+        rewind: binder_rewind,
+        ..
+    } = tail;
+    let array_descr = crate::state::pyobject_gcarray_descr();
+    let binder_can_cut = || binder_rewind.nothing_unrewindable_applied();
     match walk {
-        Ok((
-            outcome @ (DispatchOutcome::SubReturn { .. } | DispatchOutcome::SubRaise { .. }),
-            _,
-        )) => {
+        Ok(outcome @ (DispatchOutcome::SubReturn { .. } | DispatchOutcome::SubRaise { .. })) => {
             // GETFIELDs of this native `Rc<Arguments>` were served from
             // the seeded heapcache (`seed_match_signature_argument_fields`);
             // compiled code does not read the box. `argument.py Arguments`
@@ -10019,11 +9984,12 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
             }
             drop(args_box);
             if let DispatchOutcome::SubRaise { exc, .. } = outcome {
+                refs.refresh();
                 return record_match_signature_raise(
                     ctx,
                     op,
                     func_box,
-                    pyre_object::gc_roots::shadow_stack_get(pin_code_globals + 2),
+                    refs.resolved_callable,
                     exc,
                 );
             }
@@ -10068,85 +10034,150 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
         Err(error) => return Err(error),
     }
 
-    let resolved_callable = pyre_object::gc_roots::shadow_stack_get(pre_base + func_off);
-    callable = pyre_object::gc_roots::shadow_stack_get(pre_base + callable_off);
-    w_code = pyre_object::gc_roots::shadow_stack_get(pin_code_globals) as *const ();
-    if let (Some(bound), Some((fn_off, recv_off))) = (bound_method.as_mut(), pre_bound_offs) {
-        bound.function = pyre_object::gc_roots::shadow_stack_get(pre_base + fn_off);
-        bound.receiver = pyre_object::gc_roots::shadow_stack_get(pre_base + recv_off);
+    let callee_args = crate::jitcode_dispatch::RegisterList::from(Vec::with_capacity(seeded));
+    let _callee_args_guard = crate::trace::InlineRegisterListGuard::enter(&callee_args);
+    let mut callee_arg_concretes = Vec::with_capacity(seeded);
+    for index in 0..seeded {
+        // Binder walk / a prior iteration's `record_op_with_descr` can
+        // collect (`record_bytes` `reserve_ops_bytes` / `WordArray::push`).
+        // Stamp the live slot before GetarrayitemGcR records it
+        // (`shadowstack.py pop_roots`).
+        refs.refresh();
+        ctx.trace_ctx.try_set_opref_concrete(
+            scope_array,
+            majit_ir::Value::Ref(majit_ir::GcRef(refs.scope_block as usize)),
+        );
+        let index_op = ctx.trace_ctx.const_int(index as i64);
+        let item = ctx.trace_ctx.record_op_with_descr(
+            OpCode::GetarrayitemGcR,
+            &[scope_array, index_op],
+            array_descr.clone(),
+        );
+        // `record_op_with_descr` itself can minor-collect between the
+        // record and the fallback dereference (`record_bytes`).
+        refs.refresh();
+        ctx.trace_ctx.try_set_opref_concrete(
+            scope_array,
+            majit_ir::Value::Ref(majit_ir::GcRef(refs.scope_block as usize)),
+        );
+        let concrete = match ctx.trace_ctx.box_value(item) {
+            Some(majit_ir::Value::Ref(gcref))
+                if gcref != majit_ir::GcRef::NO_CONCRETE && gcref.as_usize() != 0 =>
+            {
+                ConcreteValue::Ref(gcref.as_usize() as pyre_object::PyObjectRef)
+            }
+            _ => {
+                let scope_block = refs.scope_block as *mut pyre_object::object_array::ItemsBlock;
+                let concrete = call_kw_scope_slot_concrete(scope_block, index);
+                if let ConcreteValue::Ref(obj) = concrete {
+                    ctx.trace_ctx.set_opref_concrete(
+                        item,
+                        majit_ir::Value::Ref(majit_ir::GcRef(obj as usize)),
+                    );
+                }
+                concrete
+            }
+        };
+        callee_args.push(item);
+        callee_arg_concretes.push(concrete);
     }
-    if let (Some(inst), Some((recv_off, cls_off, cell_offs))) =
-        (instance_call_pin.as_mut(), pre_inst_offs)
-    {
-        inst.1 = pyre_object::gc_roots::shadow_stack_get(pre_base + recv_off);
-        inst.2 = pyre_object::gc_roots::shadow_stack_get(pre_base + cls_off);
-        if let (Some(cell_pair), Some((cell_off, exp_off))) = (inst.4.as_mut(), cell_offs) {
-            cell_pair.0 = pyre_object::gc_roots::shadow_stack_get(pre_base + cell_off);
-            cell_pair.1 = pyre_object::gc_roots::shadow_stack_get(pre_base + exp_off);
+    for (index, concrete) in callee_arg_concretes.iter_mut().enumerate() {
+        if matches!(concrete, ConcreteValue::Ref(_))
+            && let Some(arg) = callee_args.get(index)
+            && let Some(live) = walker_concrete_ref_object(ctx, arg)
+        {
+            *concrete = ConcreteValue::Ref(live);
         }
     }
-    arg_concretes[0] = walker_concrete_ref_object(ctx, r_args[0])
-        .map(ConcreteValue::Ref)
-        .unwrap_or(ConcreteValue::Ref(callable));
-    if method_form && bound_method.is_none() && instance_call_pin.is_none() {
-        arg_concretes[1] = walker_concrete_ref_object(ctx, r_args[1])
-            .map(ConcreteValue::Ref)
-            .unwrap_or_else(|| {
-                ConcreteValue::Ref(pyre_object::gc_roots::shadow_stack_get(
-                    pre_base + args_w_off,
-                ))
-            });
+    refs.refresh();
+    let MatchSignatureRefs {
+        resolved_callable,
+        callable,
+        w_code,
+        mut arg_concretes,
+        bound_method,
+        instance_call_pin,
+        ..
+    } = refs;
+    for (index, (&arg, concrete)) in r_args.iter().zip(&mut arg_concretes).enumerate() {
+        if index == 1 && !self_operand {
+            continue;
+        }
+        if let Some(live) = walker_concrete_ref_object(ctx, arg) {
+            *concrete = ConcreteValue::Ref(live);
+        }
     }
-    arg_concretes[2] = walker_concrete_ref_object(ctx, r_args[2])
-        .map(ConcreteValue::Ref)
-        .unwrap_or_else(|| {
-            ConcreteValue::Ref(pyre_object::gc_roots::shadow_stack_get(
-                pre_base + kwnames_off,
-            ))
+    if subwalk_driver_is_active() {
+        park_protocol_cont::<Sym>(ParkedProtocolCont::MatchSignatureCall {
+            park_pc: op.pc,
+            rewind: binder_rewind,
         });
-    for i in 0..n_pos {
-        let obj = walker_concrete_ref_object(ctx, r_args[3 + i]).unwrap_or_else(|| {
-            pyre_object::gc_roots::shadow_stack_get(pre_base + args_w_off + recv_in_args + i)
-        });
-        arg_concretes[3 + i] = ConcreteValue::Ref(obj);
     }
-    for i in 0..nkw {
-        let obj = walker_concrete_ref_object(ctx, r_args[3 + n_pos + i]).unwrap_or_else(|| {
-            pyre_object::gc_roots::shadow_stack_get(pre_base + keywords_w_off + i)
-        });
-        arg_concretes[3 + n_pos + i] = ConcreteValue::Ref(obj);
-    }
-    inline_user_call_from_matched_scope(
+    let inlined = try_walker_inline_resolved_user_call_inner(
         ctx,
         op,
         code,
         dst_bank,
         dst,
         resolved_callable,
-        callable,
-        r_args,
+        r_args[0],
+        if instance_call_pin.is_some() {
+            callable
+        } else {
+            resolved_callable
+        },
         arg_concretes,
+        callee_args.to_vec(),
+        callee_arg_concretes,
         bound_method,
-        w_code,
+        w_code as *const (),
         nparams,
         has_closure,
         instance_call_pin,
-        seeded,
-        &array_descr,
-        scope_array,
-        Some(scope_slot),
-        |ctx| {
-            if binder_rewind.nothing_unrewindable_applied() {
-                binder_rewind.cut(ctx);
-                Ok(None)
-            } else {
-                // The binder already executed an effect (a journaled store or an
-                // unjournaled residual), so a residual re-execution of the call would
-                // run it twice (`SubWalkRewind::nothing_applied`).
-                Err(match_signature_binder_unsupported(op.pc))
-            }
-        },
-    )
+        None,
+        true,
+        false,
+        None,
+        None,
+        false,
+        false,
+        None,
+        None,
+        None,
+        Vec::new(),
+        None,
+        None,
+        true,
+    );
+    if matches!(inlined, Err(DispatchError::SubWalkSuspended { .. })) {
+        return inlined;
+    }
+    let _ = take_protocol_cont::<Sym>();
+    finish_match_signature_call_after_inline(ctx, op, binder_rewind, inlined)
+}
+
+/// Hand a CALL whose callee declined after the bind back to its residual,
+/// which binds again. Not possible once the binder applied an effect the cut
+/// does not undo.
+fn finish_match_signature_call_after_inline<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    op: &DecodedOp,
+    binder_rewind: SubWalkRewind,
+    inlined: Result<Option<(DispatchOutcome, usize)>, DispatchError>,
+) -> Result<Option<(DispatchOutcome, usize)>, DispatchError> {
+    if !matches!(inlined, Ok(None)) {
+        return inlined;
+    }
+    if !binder_rewind.nothing_unrewindable_applied() {
+        // A residual re-execution of the call would apply the binder's
+        // effect twice (`SubWalkRewind::nothing_applied`).
+        return Err(DispatchError::OrthodoxSubWalkTraceUnsupported {
+            pc: op.pc,
+            symbolic: 0,
+        });
+    }
+    binder_rewind.cut(ctx);
+    Ok(None)
 }
 
 pub(crate) fn try_walker_inline_user_call<Sym: WalkSym>(
@@ -18329,7 +18360,6 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
                 pending_generator_bind: None,
                 portal_jd_no: None,
                 pending_raise: None,
-                setup_call_refs: Vec::new(),
                 protocol_cont: None,
                 resolved_tail: Some(Box::new(resolved_tail)),
                 resume_residual_by_dest_write: ResidualDestWrite::No,
@@ -24495,6 +24525,13 @@ enum ParkedProtocolCont<'a> {
         effects_before: usize,
         unjournaled_before: bool,
     },
+    /// CALL_KW waiting for its `_match_signature` helper frame.
+    MatchSignature(Box<MatchSignatureTail>),
+    /// CALL_KW waiting for the callee it bound the scope for.
+    MatchSignatureCall {
+        park_pc: usize,
+        rewind: SubWalkRewind,
+    },
 }
 
 impl ParkedProtocolCont<'_> {
@@ -24506,7 +24543,9 @@ impl ParkedProtocolCont<'_> {
             | Self::ThroughGet { park_pc, .. }
             | Self::HashNormalize { park_pc, .. }
             | Self::ExceptionStrGuard { park_pc, .. }
-            | Self::CompareopNi { park_pc, .. } => *park_pc,
+            | Self::CompareopNi { park_pc, .. }
+            | Self::MatchSignatureCall { park_pc, .. } => *park_pc,
+            Self::MatchSignature(tail) => tail.park_pc,
         }
     }
 }
@@ -28797,8 +28836,6 @@ struct SubWalkFrame<'a, Sym: WalkSym> {
     /// handles it like a CALL `SubRaise` (`try_catch_exception_at`) without
     /// replaying the resume preamble.
     pending_raise: Option<PendingSubRaise>,
-    /// `setup_call` Ref argboxes seeded into this frame (`run_sub_jitcode_walk_from`).
-    setup_call_refs: Vec<OpRef>,
     /// descroperation.py tail for a parked protocol dunder child.
     /// Copied from `SubWalkExchange.step_protocol_cont` at `SubWalkSuspended`.
     protocol_cont: Option<Box<ParkedProtocolCont<'a>>>,
@@ -29190,10 +29227,6 @@ struct CompletedSubWalk {
     caller_pc: usize,
     result: Result<DispatchOutcome, DispatchError>,
     class_of_last_exc_is_const: bool,
-    /// `MIFrame.setup_call` Ref argboxes of this child. A residual that
-    /// recorded those boxes as a keep-preamble (`keep_residual_recordings_across_suspend`)
-    /// reuses them on replay instead of minting a second array.
-    setup_call_refs: Vec<OpRef>,
     /// Set when the popped child was a generator-resume portal. The parent
     /// CALL replays into [`walk_generator_resume`], which binds through
     /// [`bind_generator_resume_foriter_item`] (`_send_ex`).
@@ -29680,6 +29713,63 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
         self.settle_parked_route(after, resume_cont, caller_pc)
     }
 
+    /// Whether the top frame parked a CALL_KW on the `_match_signature` frame
+    /// that just returned to `caller_pc`.
+    fn match_signature_parked_at(&self, caller_pc: usize) -> bool {
+        self.frames.last().is_some_and(|parent| {
+            matches!(
+                parent.protocol_cont.as_deref(),
+                Some(ParkedProtocolCont::MatchSignature(tail)) if tail.park_pc == caller_pc
+            )
+        })
+    }
+
+    /// `finishframe` of the `_match_signature` frame: the CALL_KW parked on
+    /// the top frame continues in that frame with the scope it bound.
+    fn finish_parked_match_signature(
+        &mut self,
+        trace_ctx: &mut TraceCtx,
+        result: Result<DispatchOutcome, DispatchError>,
+        class_state: bool,
+        caller_pc: usize,
+    ) -> Result<(), DispatchError> {
+        let (parent, ancestors) = self
+            .frames
+            .split_last_mut()
+            .expect("parked CALL_KW lost its caller");
+        let code = parent.body.code;
+        let (Some(op), Some(cont)) = (
+            crate::jitcode_runtime::decode_op_at(code, caller_pc),
+            parent.protocol_cont.take(),
+        ) else {
+            return Err(DispatchError::callee_inline_unsupported(caller_pc));
+        };
+        if result.is_ok() {
+            parent.fbw_mode.class_of_last_exc_is_const = class_state;
+        }
+        // The callee this opens numbers the paused frames below, as it does
+        // from a step of `parent`.
+        self.exchange.ancestor_frames = ancestors.as_ptr();
+        self.exchange.ancestor_len = ancestors.len();
+        self.exchange.active_caller_pc = parent.caller_pc;
+        self.exchange.active_frame_id = parent.id;
+        self.exchange.active_registers_r = &parent.registers_r as *const RegisterBank as *const ();
+        let mut walk_ctx = subwalk_frame_walk_ctx(parent, trace_ctx);
+        let after = finish_resolved_call_route_cont(
+            &mut walk_ctx,
+            &op,
+            code,
+            *cont,
+            result.map(|outcome| Some((outcome, op.next_pc))),
+            None,
+        );
+        let delta = take_walk_ctx_parent_delta(walk_ctx);
+        write_walk_ctx_parent_delta(parent, delta);
+        self.exchange.ancestor_len = 0;
+        self.exchange.ancestor_frames = std::ptr::null();
+        self.settle_parked_route(after, None, caller_pc)
+    }
+
     /// Resume the top frame with what its parked route returned for the CALL
     /// at `caller_pc`. `resume_cont` is the route a suspending tail parks
     /// again.
@@ -30034,7 +30124,6 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
             caller_pc: pending_caller_pc,
             result: helper_result,
             class_of_last_exc_is_const: helper_class_state,
-            setup_call_refs: Vec::new(),
             generator_resume: None,
             frame_pin: None,
             send_ex_caller_parent: None,
@@ -30333,7 +30422,6 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                     let caller_pc = frame.caller_pc;
                     let caller_exc_before = frame.caller_exc_before;
                     let portal_jd_no = frame.portal_jd_no;
-                    let setup_call_refs = frame.setup_call_refs.clone();
                     // Session-owned caller (`InlineFrame.parents`). A parked
                     // clone would miss `replace_box` (`MetaInterp.replace_box`).
                     let caller_from_session = frame
@@ -30452,6 +30540,17 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                                 }
                             }
                         }
+                    }
+                    if self.match_signature_parked_at(caller_pc) {
+                        if let Err(error) = self.finish_parked_match_signature(
+                            trace_ctx,
+                            result,
+                            class_state,
+                            caller_pc,
+                        ) {
+                            self.unwind_failed_step(trace_ctx, error)?;
+                        }
+                        continue;
                     }
                     // Helper `finishframe` (`pyjitpl.py`) is not the
                     // route invocation's `make_result_of_lastop`. A parent
@@ -30755,7 +30854,6 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                         caller_pc,
                         result,
                         class_of_last_exc_is_const: class_state,
-                        setup_call_refs,
                         generator_resume,
                         frame_pin,
                         send_ex_caller_parent: None,
@@ -32681,6 +32779,18 @@ fn finish_resolved_call_route_cont<Sym: WalkSym>(
             unjournaled_before,
             after,
         ),
+        ParkedProtocolCont::MatchSignature(tail) => {
+            let walk = match after {
+                Ok(Some((outcome, _))) => Ok(outcome),
+                Ok(None) => return Err(DispatchError::callee_inline_unsupported(op.pc)),
+                Err(error) => Err(error),
+            };
+            let walk = super::specialize::orthodox_helper_subwalk_result(walk);
+            finish_match_signature_after_walk(ctx, op, code, *tail, walk)
+        }
+        ParkedProtocolCont::MatchSignatureCall { rewind, .. } => {
+            finish_match_signature_call_after_inline(ctx, op, rewind, after)
+        }
     }
 }
 
@@ -32761,12 +32871,10 @@ fn live_completed_result(
 
 /// Consume the completed nested helper for `pc`, if this residual opcode is
 /// replaying it. Mirrors the completed-result arm of `run_sub_jitcode_walk_from`.
-/// Clones `setup_call_refs`: `replay_log` keeps the entry for later replays
-/// of this CALL (`MIFrame.setup_call` argboxes).
-fn take_completed_nested_subwalk_with_setup_refs<Sym: WalkSym>(
+pub(crate) fn take_completed_nested_subwalk<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     pc: usize,
-) -> Option<(Result<DispatchOutcome, DispatchError>, Vec<OpRef>)> {
+) -> Option<Result<DispatchOutcome, DispatchError>> {
     SUBWALK_DRIVER.with(|slot| {
         let pointer = slot.get();
         if pointer.is_null() {
@@ -32780,20 +32888,12 @@ fn take_completed_nested_subwalk_with_setup_refs<Sym: WalkSym>(
         }
         let class_of_last_exc_is_const = completed.class_of_last_exc_is_const;
         let result = live_completed_result(&*ctx.trace_ctx, &completed.result);
-        let setup_call_refs = completed.setup_call_refs.clone();
         exchange.completed_cursor += 1;
         if result.is_ok() {
             ctx.fbw_mode.class_of_last_exc_is_const = class_of_last_exc_is_const;
         }
-        Some((result, setup_call_refs))
+        Some(result)
     })
-}
-
-pub(crate) fn take_completed_nested_subwalk<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    pc: usize,
-) -> Option<Result<DispatchOutcome, DispatchError>> {
-    take_completed_nested_subwalk_with_setup_refs(ctx, pc).map(|(result, _)| result)
 }
 
 /// Peek whether this CALL already has a completed nested helper waiting
@@ -32901,7 +33001,6 @@ where
             caller_pc,
             result: Ok(outcome),
             class_of_last_exc_is_const: false,
-            setup_call_refs: Vec::new(),
             generator_resume: None,
             frame_pin: None,
             send_ex_caller_parent: None,
@@ -33078,7 +33177,6 @@ mod subwalk_checkpoint_tests {
             caller_pc,
             result: Err(DispatchError::UndecodableOpcode { pc: leaf_pc }),
             class_of_last_exc_is_const: false,
-            setup_call_refs: Vec::new(),
             generator_resume: None,
             frame_pin: None,
             send_ex_caller_parent: None,
@@ -33291,6 +33389,26 @@ mod subwalk_checkpoint_tests {
                 ..
             })
         ));
+        park_protocol_cont::<crate::state::PyreSym>(ParkedProtocolCont::MatchSignatureCall {
+            park_pc: 7,
+            rewind: SubWalkRewind::new(
+                majit_metainterp::recorder::TracePosition {
+                    _pos: 0,
+                    _count: 0,
+                    _index: 0,
+                    snapshot_data_len: 0,
+                    snapshot_array_data_len: 0,
+                    _box_id: 0,
+                },
+                0,
+                (0, 0),
+                false,
+            ),
+        });
+        assert!(matches!(
+            take_protocol_cont::<crate::state::PyreSym>(),
+            Some(cont @ ParkedProtocolCont::MatchSignatureCall { .. }) if cont.park_pc() == 7
+        ));
     }
 
     type TestSym = crate::state::PyreSym;
@@ -33360,7 +33478,6 @@ mod subwalk_checkpoint_tests {
             send_ex_caller: None,
             pending_generator_bind: None,
             portal_jd_no: None,
-            setup_call_refs: Vec::new(),
             pending_raise: None,
             protocol_cont: None,
             resolved_tail: resolved_tail.map(Box::new),
@@ -33581,7 +33698,7 @@ mod subwalk_checkpoint_tests {
                 parked_binop(&trace_ctx, region)
             };
             let mut operator = paused_frame(&session, &lookup, code, None);
-            operator.protocol_cont = Some(cont);
+            operator.protocol_cont = Some(Box::new(cont));
             let mut driver = SubWalkDriver::new(operator);
             driver.push_frame(paused_frame(
                 &session,
@@ -34816,7 +34933,6 @@ pub(crate) fn run_sub_jitcode_walk_from<'frame, 'a: 'frame, Sym: WalkSym>(
         pending_generator_bind: None,
         portal_jd_no: None,
         pending_raise: None,
-        setup_call_refs: ref_args.to_vec(),
         protocol_cont: None,
         resolved_tail: None,
         resume_residual_by_dest_write: ResidualDestWrite::No,

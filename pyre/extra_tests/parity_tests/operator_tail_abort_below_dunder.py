@@ -31,6 +31,10 @@
 #
 # generator_body_builds_zip:
 # no suite test builds a `zip` in a generator body the hot loop resumes.
+#
+# generator_body_binds_keywords:
+# no suite test calls with keywords from a generator body the hot loop resumes. The
+# binder runs as its own frame, and the caller's operands must still be live after it.
 
 """An abort below an effectful operator dunder does not re-run the effect."""
 
@@ -651,4 +655,43 @@ def generator_body_builds_zip():
 
     print(total(with_zip([3, 1, 2], 3000)))
 generator_body_builds_zip()
+
+def generator_body_binds_keywords():
+    """A resumed generator body calls with keywords."""
+
+    def add(a=1, b=2):
+        return a + b
+
+    def rest(a, *, b=1, **extra):
+        return a + b + len(extra)
+
+    class Scale:
+        def __init__(self, by):
+            self.by = by
+
+        def apply(self, value, *, plus=0):
+            return value * self.by + plus
+
+    def with_defaults(call, count):
+        for i in range(count):
+            yield call(b=i)
+
+    def with_extra(call, count):
+        for i in range(count):
+            yield call(i, b=2, c=3)
+
+    def with_receiver(scale, count):
+        for i in range(count):
+            yield scale.apply(i, plus=1)
+
+    def total(values):
+        result = 0
+        for value in values:
+            result += value
+        return result
+
+    print(total(with_defaults(add, 3000)))
+    print(total(with_extra(rest, 3000)))
+    print(total(with_receiver(Scale(3), 3000)))
+generator_body_binds_keywords()
 print("OK")
