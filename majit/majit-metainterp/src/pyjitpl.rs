@@ -3568,13 +3568,13 @@ impl<M: Clone> MetaInterp<M> {
 
     /// Push `token` as the innermost `warmstate.py execute_assembler`
     /// `loop_token` stack local.
-    fn enter_execute(&mut self, token: &Arc<JitCellToken>) {
+    fn enter_execute(&self, token: &Arc<JitCellToken>) {
         self.staticdata.push_executing_token(token);
     }
 
     /// Remove the matching executing token and record the run
     /// (`warmstate.py execute_assembler` `keep_loop_alive(loop_token)`).
-    fn leave_execute(&mut self, token: &Arc<JitCellToken>) {
+    fn leave_execute(&self, token: &Arc<JitCellToken>) {
         self.staticdata.remove_executing_token(token);
         self.staticdata.memory_manager.keep_loop_alive(token);
     }
@@ -4520,7 +4520,7 @@ impl<M: Clone> MetaInterp<M> {
     /// bridge's guards.
     #[inline]
     pub(crate) fn record_guard_failure_event(
-        &mut self,
+        &self,
         green_key: u64,
         descr: &dyn majit_ir::FailDescr,
         back_edge_poll: bool,
@@ -4821,7 +4821,7 @@ impl<M: Clone> MetaInterp<M> {
     /// surface for integration-test fixtures that build a
     /// `MetaInterp` without the registration plumbing.  Idempotent —
     /// re-running picks the same `Arc` by identity.
-    pub fn finish_setup_descrs_for_jitdrivers(&mut self) {
+    pub fn finish_setup_descrs_for_jitdrivers(&self) {
         let MetaInterp {
             staticdata,
             backend,
@@ -5246,7 +5246,7 @@ impl<M: Clone> MetaInterp<M> {
     /// that already has its state is left alone; missing shells up to
     /// `jd_no` are created so a driver index used without registration
     /// (tests) resolves too.
-    pub(crate) fn make_enter_function(&mut self, jd_no: usize) {
+    pub(crate) fn make_enter_function(&self, jd_no: usize) {
         #[cfg(test)]
         {
             self.staticdata.inc_make_enter_function_calls();
@@ -5290,7 +5290,7 @@ impl<M: Clone> MetaInterp<M> {
     }
 
     /// pyjitpl.py `jitdriver_sd.warmstate` for the driver at `jd_no`.
-    pub fn warm_state_for_driver(&mut self, jd_no: usize) -> WarmStateMut<'_> {
+    pub fn warm_state_for_driver(&self, jd_no: usize) -> WarmStateMut<'_> {
         self.make_enter_function(jd_no);
         Self::jd_warmstate(&self.staticdata, jd_no)
     }
@@ -6755,7 +6755,7 @@ impl<M: Clone> MetaInterp<M> {
 
     /// `warmstate.py bound_reached` steps 1-3 on this driver's warm state.
     pub fn bound_reached_prelude(
-        &mut self,
+        &self,
         jd_no: usize,
         greens: &[i64],
         green_types: &[majit_ir::GreenType],
@@ -6780,7 +6780,7 @@ impl<M: Clone> MetaInterp<M> {
     /// and the words `JitCell.__init__` stored are only `comparekey` input
     /// (`equal_whatever` matches +0.0 with -0.0).
     pub(crate) fn bound_reached_prelude_without_greenargs(
-        &mut self,
+        &self,
         jd_no: usize,
         reds: &[Value],
     ) -> bool {
@@ -14056,7 +14056,7 @@ impl<M: Clone> MetaInterp<M> {
     ///
     /// `greenargs` is this invocation's greens (`confirm_enter_jit(*args)`).
     pub fn maybe_compile_and_run_step_on_driver(
-        &mut self,
+        &self,
         jd_no: usize,
         resolved: crate::warmstate::ResolvedJitCell,
         code_slot: usize,
@@ -14120,7 +14120,7 @@ impl<M: Clone> MetaInterp<M> {
     /// `warmstate.py maybe_compile_and_run` with
     /// `increment_function_threshold`, bound on that driver's WarmEnterState.
     pub fn function_entry_step_on_driver(
-        &mut self,
+        &self,
         jd_no: usize,
         resolved: crate::warmstate::ResolvedJitCell,
         code_slot: usize,
@@ -14333,7 +14333,7 @@ impl<M: Clone> MetaInterp<M> {
     /// the failing descr, which allows the interpreter to handle different guard
     /// failures differently.
     pub fn run_compiled_detailed(
-        &mut self,
+        &self,
         green_key: u64,
         live_values: &[i64],
     ) -> Option<CompileResult> {
@@ -14434,7 +14434,7 @@ impl<M: Clone> MetaInterp<M> {
 
     /// Typed-input counterpart to [`Self::run_compiled_detailed`].
     pub fn run_compiled_detailed_with_values(
-        &mut self,
+        &self,
         green_key: u64,
         live_values: &[Value],
     ) -> Option<CompileResult> {
@@ -14447,7 +14447,7 @@ impl<M: Clone> MetaInterp<M> {
     /// Dispatch key `label_block_id + 1` enters the corresponding loop LABEL
     /// loader, matching PyPy's per-TargetToken `_ll_loop_code` entry.
     pub fn run_compiled_detailed_with_values_at_dispatch_key(
-        &mut self,
+        &self,
         green_key: u64,
         live_values: &[Value],
         dispatch_key: u32,
@@ -14457,7 +14457,7 @@ impl<M: Clone> MetaInterp<M> {
 
     /// `warmstate.py maybe_compile_and_run` on that driver's cell.
     pub fn run_compiled_detailed_with_values_on_driver(
-        &mut self,
+        &self,
         jd_no: usize,
         green_key: u64,
         live_values: &[Value],
@@ -14484,7 +14484,7 @@ impl<M: Clone> MetaInterp<M> {
     /// `warmstate.py maybe_compile_and_run` hands the token it read to
     /// `execute_assembler` without consulting the cell again.
     pub fn run_compiled_detailed_with_token_on_driver(
-        &mut self,
+        &self,
         green_key: u64,
         token: &Arc<JitCellToken>,
         live_values: &[Value],
@@ -14505,7 +14505,7 @@ impl<M: Clone> MetaInterp<M> {
     /// instead of `handle_executed_frame_detailed`). Finish exits still decode
     /// their return values.
     pub(crate) fn run_compiled_with_token_on_driver(
-        &mut self,
+        &self,
         green_key: u64,
         token: &Arc<JitCellToken>,
         live_values: &[Value],
@@ -14530,7 +14530,7 @@ impl<M: Clone> MetaInterp<M> {
     /// already wrote: an `exit_frame_with_exception` carries its
     /// exception there, not in a fail-arg slot.
     pub fn handle_executed_frame_detailed(
-        &mut self,
+        &self,
         green_key: u64,
         frame: majit_backend::DeadFrame,
     ) -> CompileResult {
@@ -14635,7 +14635,7 @@ impl<M: Clone> MetaInterp<M> {
     /// and `handle_fail` then resumes.
     #[inline(never)]
     pub fn execute_assembler_at_dispatch_key(
-        &mut self,
+        &self,
         procedure_token: &Arc<JitCellToken>,
         #[cfg(feature = "__execute-stage-probe")] green_key: u64,
         live_values: &[Value],
@@ -14697,7 +14697,7 @@ impl<M: Clone> MetaInterp<M> {
     /// [`Backend::execute_token_done_int`] lands here with the deadframe the
     /// general arm already expected.
     pub(crate) fn consume_executed_frame(
-        &mut self,
+        &self,
         green_key: u64,
         frame: majit_backend::DeadFrame,
     ) -> CompileResult {
@@ -14808,8 +14808,6 @@ impl<M: Clone> MetaInterp<M> {
 
         // The shared hold, taken only here: the result of a guard exit carries
         // the descr past this frame's life to the bridge and blackhole readers.
-        // The borrow above ends with the rebinding, which is what lets the
-        // counter tick below take `self` mutably.
         let descr_arc = self.backend.get_latest_descr_arc(&frame);
         let descr: &dyn majit_ir::FailDescr = descr_arc
             .as_fail_descr()
@@ -14890,7 +14888,7 @@ impl<M: Clone> MetaInterp<M> {
     /// `keep_loop_alive(loop_token)` runs in `leave_execute`
     /// (`warmstate.py execute_assembler`).
     pub fn poll_raw_int_finish(
-        &mut self,
+        &self,
         procedure_token: &std::sync::Arc<majit_backend::JitCellToken>,
         _green_key: u64,
         live_values: &[Value],
@@ -14916,7 +14914,7 @@ impl<M: Clone> MetaInterp<M> {
     /// [`Backend::execute_token_done_int_raw`] is that store.
     #[inline(always)]
     pub fn poll_raw_int_finish_raw(
-        &mut self,
+        &self,
         procedure_token: &std::sync::Arc<majit_backend::JitCellToken>,
         _green_key: u64,
         raw_reds: &[i64],
@@ -14945,7 +14943,7 @@ impl<M: Clone> MetaInterp<M> {
     /// `keep_loop_alive(loop_token)` runs in `leave_execute`
     /// (`warmstate.py execute_assembler`).
     pub fn poll_raw_ref_finish(
-        &mut self,
+        &self,
         procedure_token: &std::sync::Arc<majit_backend::JitCellToken>,
         _green_key: u64,
         live_values: &[Value],
@@ -14968,7 +14966,7 @@ impl<M: Clone> MetaInterp<M> {
     /// [`Self::poll_raw_ref_finish`] for `unspecialize_value` words.
     #[inline]
     pub fn poll_raw_ref_finish_raw(
-        &mut self,
+        &self,
         procedure_token: &std::sync::Arc<majit_backend::JitCellToken>,
         _green_key: u64,
         raw_reds: &[i64],
@@ -15724,7 +15722,7 @@ impl<M: Clone> MetaInterp<M> {
     /// `assembler_call_helper`. `AbstractResumeGuardDescr.must_compile`
     /// ticks that driver's `warmstate.increment_trace_eagerness`.
     pub fn must_compile_with_values(
-        &mut self,
+        &self,
         descr_arc: &std::sync::Arc<dyn majit_ir::Descr>,
         fail_values: &[i64],
         guard_value_operand: Option<i64>,
@@ -15804,7 +15802,7 @@ impl<M: Clone> MetaInterp<M> {
     /// `AbstractResumeGuardDescr.must_compile` ticks
     /// `jitdriver_sd.warmstate.increment_trace_eagerness`.
     pub fn must_compile_with_owning_key(
-        &mut self,
+        &self,
         descr_arc: &std::sync::Arc<dyn majit_ir::Descr>,
         fail_values: &[i64],
         guard_value_operand: Option<i64>,
@@ -15826,7 +15824,7 @@ impl<M: Clone> MetaInterp<M> {
     /// `AbstractResumeGuardDescr.must_compile` / `cpu.get_value_direct`) only
     /// when `status` has type bits set and `ST_BUSY_FLAG` clear.
     pub(crate) fn must_compile_with_owning_key_on_frame(
-        &mut self,
+        &self,
         descr_arc: &std::sync::Arc<dyn majit_ir::Descr>,
         fail_values: &[i64],
         guard_value_operand: Option<i64>,
@@ -40089,7 +40087,7 @@ mod loop_side_table_tests {
 
     fn meta_with_runnable_portal_cell()
     -> (MetaInterp<()>, majit_ir::GreenKey, u64, u64, (usize, usize)) {
-        let mut meta = MetaInterp::<()>::new(1);
+        let meta = MetaInterp::<()>::new(1);
         let raw = (0x1234usize, 17usize);
         let key = majit_ir::GreenKey::with_types(
             vec![raw.1 as i64, 0, raw.0 as i64],
