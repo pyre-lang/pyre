@@ -282,13 +282,16 @@ fn monomorphic_caller_specializes_by_value_type_only_generic() {
 }
 
 /// `dict_entries_value_set_at` is monomorphic (`ObjectDictStorage`) and
-/// calls type-only `set_slot_value<K,V,S>`. The spec copy is
-/// `entry_at_mut(slot).value = value`: `setinteriorfield`
-/// (`rptr.py` `InteriorPtrRepr.rtype_setattr`,
-/// `jtransform.py` `rewrite_op_setinteriorfield`). `entry_at_mut` stays
-/// a call, so this graph does not call `entries_item_ptr`.
+/// calls type-only `set_slot_value<K,V,S>`. The spec copy writes the
+/// entry's `value` in place, as `entry.value = value` does in
+/// `rordereddict.py` `_ll_dict_setitem_lookup_done`: one
+/// `setinteriorfield` (`rptr.py` `InteriorPtrRepr.rtype_setattr`,
+/// `jtransform.py` `rewrite_op_setinteriorfield`). An entry reference
+/// returned by a call is a raw address, not the `{ptr, index}` pair of
+/// `InteriorPtrRepr`, so the entry address is formed inside this body:
+/// the graph calls neither `entry_at_mut` nor `entries_item_ptr`.
 #[test]
-fn dict_entries_value_set_at_setfield_keeps_entry_at_mut() {
+fn dict_entries_value_set_at_writes_the_entry_value_in_place() {
     let llbc = load_llbc(OBJECT_LLBC);
     let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
         std::slice::from_ref(llbc),
@@ -350,8 +353,9 @@ fn dict_entries_value_set_at_setfield_keeps_entry_at_mut() {
             op_kinds(spec.graph())
         );
         assert!(
-            graph_calls_spec_leaf(spec.graph(), "entry_at_mut__spec_"),
-            "{} must keep entry_at_mut, ops {:?}",
+            !graph_calls_leaf(spec.graph(), "entry_at_mut")
+                && !graph_calls_spec_leaf(spec.graph(), "entry_at_mut__spec_"),
+            "{} must not call entry_at_mut, ops {:?}",
             spec.name,
             op_kinds(spec.graph())
         );
