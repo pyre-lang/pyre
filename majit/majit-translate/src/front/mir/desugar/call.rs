@@ -4770,6 +4770,7 @@ impl<'a> Lowering<'a> {
                 // → `same_as`).  Alias the destination to the receiver so
                 // the method name never reaches the rtyper as a
                 // `ptr.getattr`.
+                let rawrefcount_type_root = self.rawrefcount_typed_type_root(&reg)?;
                 if args.len() == 1 && self.is_ptr_identity_cast(&reg) {
                     // Dest-Str / dest-GCREF (`lltype.py` `ann_cast_opaque_ptr`
                     // / `GCRefRepr.convert_from_to`) before aliasing.
@@ -8734,14 +8735,20 @@ impl<'a> Lowering<'a> {
                             let args = splice_call_arg_words(args, pair_lens, tagged_discs.clone());
                             OpKind::Call {
                                 target,
-                                args: crate::model::call_args(args),
+                                args: call_args_with_rawrefcount_type_root(
+                                    args,
+                                    rawrefcount_type_root.as_deref(),
+                                ),
                                 result_ty,
                             }
                         } else {
                             let args = splice_tagged_option_discs(args, tagged_discs.clone());
                             OpKind::Call {
                                 target,
-                                args: crate::model::call_args(args),
+                                args: call_args_with_rawrefcount_type_root(
+                                    args,
+                                    rawrefcount_type_root.as_deref(),
+                                ),
                                 result_ty,
                             }
                         }
@@ -13511,6 +13518,34 @@ fn passes_attr_as_rust_heap(formal: Option<&TyRef>, place: Option<&TyRef>, llbc:
 }
 
 impl Lowering<'_> {
+    /// Class root of the first type argument of
+    /// `gc_rawrefcount_{from_obj,to_obj,next_dead}` (`rawrefcount.py`
+    /// `Entry` constant type argument). `None` when the callee is
+    /// another function. Open generics are [`LowerError::Unsupported`].
+    fn rawrefcount_typed_type_root(&self, reg: &RegularCall) -> Result<Option<String>, LowerError> {
+        let Some(path) = regular_call_name_path(reg, self.llbc) else {
+            return Ok(None);
+        };
+        if !is_rawrefcount_typed_path(&path) {
+            return Ok(None);
+        }
+        let Some((type_args, _)) =
+            crate::front::clause_spec::concrete_type_args(&*reg.generics, self.llbc)
+        else {
+            return Err(LowerError::Unsupported(format!(
+                "{path}: open type arguments"
+            )));
+        };
+        let first = type_args
+            .first()
+            .ok_or_else(|| LowerError::Unsupported(format!("{path}: missing type argument")))?;
+        let ty: TyRef = serde_json::from_value(first.clone())
+            .map_err(|err| LowerError::Unsupported(format!("{path}: type argument: {err}")))?;
+        tyref_class_root_with(&ty, self.llbc, self.tombstoned_leaves)
+            .map(Some)
+            .ok_or_else(|| LowerError::Unsupported(format!("{path}: no class root")))
+    }
+
     /// `Wtf8CodePoints::nth(s, n)` → look-inside `ll_wtf8_nth` then dest
     /// `Option` (`unicodeobject.py` `_index_to_byte`, `rutf8.py`
     /// `next_codepoint_pos` / `codepoint_at_pos`). `None` when `n` is at
@@ -13911,11 +13946,29 @@ fn dropped_vec_drain_range_bounds(
     })
 }
 
+fn is_rawrefcount_typed_path(path: &str) -> bool {
+    let dotted = path.replace("::", ".");
+    use crate::runtime_names::modules;
+    dotted == modules::GC_RAWREFCOUNT_FROM_OBJ
+        || dotted == modules::GC_RAWREFCOUNT_TO_OBJ
+        || dotted == modules::GC_RAWREFCOUNT_NEXT_DEAD
+}
+
+fn call_args_with_rawrefcount_type_root(args: Vec<Variable>, root: Option<&str>) -> Vec<LinkArg> {
+    let mut out = crate::model::call_args(args);
+    if let Some(root) = root {
+        out.push(LinkArg::from(ConstValue::byte_str(root)));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::dropped_vec_drain_range_bounds;
+    use super::{call_args_with_rawrefcount_type_root, is_rawrefcount_typed_path};
     use crate::flowspace::model::Variable;
     use crate::front::slice_index::SliceIndexRangeSite;
+    use crate::model::LinkArg;
 
     #[test]
     fn dropped_vec_drain_rewrites_only_range_start_end() {
@@ -13964,5 +14017,37 @@ mod tests {
             dropped_vec_drain_range_bounds(&[recv, other], &sites).is_none(),
             "a 2-arg drain whose operand is not the captured Range stays residual"
         );
+    }
+
+    #[test]
+    fn rawrefcount_typed_path_matches_runtime_names() {
+        assert!(is_rawrefcount_typed_path(
+            "majit_gc::gc_rawrefcount_from_obj"
+        ));
+        assert!(is_rawrefcount_typed_path(
+            crate::runtime_names::modules::GC_RAWREFCOUNT_FROM_OBJ
+        ));
+        assert!(is_rawrefcount_typed_path("majit_gc::gc_rawrefcount_to_obj"));
+        assert!(is_rawrefcount_typed_path(
+            "majit_gc::gc_rawrefcount_next_dead"
+        ));
+        assert!(!is_rawrefcount_typed_path(
+            crate::runtime_names::modules::GC_RAWREFCOUNT_CREATE_LINK_PYPY
+        ));
+    }
+
+    #[test]
+    fn rawrefcount_typed_call_appends_root_constant_last() {
+        let operand = Variable::new();
+        let args = call_args_with_rawrefcount_type_root(vec![operand.clone()], Some("CPyObject"));
+        assert_eq!(args.len(), 2);
+        assert_eq!(args[0].as_variable(), Some(&operand));
+        let LinkArg::Const(c) = &args[1] else {
+            panic!("last arg must be the type-root Constant");
+        };
+        assert_eq!(c.value.as_pystr(), Some("CPyObject"));
+        let untouched = call_args_with_rawrefcount_type_root(vec![operand.clone()], None);
+        assert_eq!(untouched.len(), 1);
+        assert_eq!(untouched[0].as_variable(), Some(&operand));
     }
 }

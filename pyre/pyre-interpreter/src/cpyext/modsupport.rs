@@ -572,7 +572,7 @@ pub unsafe extern "C" fn PyModuleDef_Init(def: *mut CPyModuleDef) -> *mut CPyObj
     unsafe {
         if (*def).m_base.m_index == 0 {
             (*def).m_base.ob_base.ob_refcnt = REFCNT_IMMORTAL;
-            (*def).m_base.ob_base.ob_pyre_link = PY_NULL;
+            (*def).m_base.ob_base.ob_pyre_link = 0;
             (*def).m_base.ob_base.ob_type = &raw mut super::typeobject::CPY_MODULE_DEF_TYPE;
             (*def).m_base.m_index = NEXT_MODULE_INDEX.fetch_add(1, Ordering::Relaxed);
         }
@@ -707,7 +707,7 @@ pub(super) fn create_module_from_export_slots(
         m_base: CPyModuleDefBase {
             ob_base: CPyObject {
                 ob_refcnt: 0,
-                ob_pyre_link: PY_NULL,
+                ob_pyre_link: 0,
                 ob_pyre_pad: 0,
                 ob_type: std::ptr::null_mut(),
             },

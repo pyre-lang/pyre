@@ -41,8 +41,8 @@ use crate::rlib::jit::{
 };
 use crate::rlib::rawrefcount::{
     create_link_pyobj_specialize_call, create_link_pypy_specialize_call,
-    from_obj_compute_result_annotation, from_obj_specialize_call,
-    link_entry_compute_result_annotation, mark_deallocating_specialize_call,
+    from_obj_compute_result_annotation, from_obj_specialize_call, init_compute_result_annotation,
+    init_specialize_call, link_entry_compute_result_annotation, mark_deallocating_specialize_call,
     next_dead_compute_result_annotation, next_dead_specialize_call,
     to_obj_compute_result_annotation, to_obj_specialize_call,
 };
@@ -338,6 +338,8 @@ pub enum ExtRegistryEntry {
     GcRawrefcountMarkDeallocating,
     /// `rawrefcount.py Entry(next_dead)`.
     GcRawrefcountNextDead,
+    /// `rawrefcount.py Entry(init)`.
+    GcRawrefcountInit,
 }
 
 /// Small Send-able annotation payload for static HostObject type
@@ -486,6 +488,7 @@ pub enum ExtRegistryEntryKey {
     GcRawrefcountCreateLinkPyobj,
     GcRawrefcountMarkDeallocating,
     GcRawrefcountNextDead,
+    GcRawrefcountInit,
 }
 
 impl ExtRegistryEntry {
@@ -563,6 +566,7 @@ impl ExtRegistryEntry {
                 ExtRegistryEntryKey::GcRawrefcountMarkDeallocating
             }
             ExtRegistryEntry::GcRawrefcountNextDead => ExtRegistryEntryKey::GcRawrefcountNextDead,
+            ExtRegistryEntry::GcRawrefcountInit => ExtRegistryEntryKey::GcRawrefcountInit,
         }
     }
 
@@ -859,6 +863,11 @@ impl ExtRegistryEntry {
                 None,
                 Some("gc_rawrefcount_next_dead".to_string()),
             ))),
+            ExtRegistryEntry::GcRawrefcountInit => Ok(SomeValue::Builtin(SomeBuiltin::new(
+                crate::runtime_names::modules::GC_RAWREFCOUNT_INIT,
+                None,
+                Some("gc_rawrefcount_init".to_string()),
+            ))),
         }
     }
 
@@ -910,6 +919,9 @@ impl ExtRegistryEntry {
             | ExtRegistryEntry::GcRawrefcountCreateLinkPyobj
             | ExtRegistryEntry::GcRawrefcountMarkDeallocating => {
                 link_entry_compute_result_annotation(bookkeeper, &[], kwds_s)
+            }
+            ExtRegistryEntry::GcRawrefcountInit => {
+                init_compute_result_annotation(bookkeeper, &[], kwds_s)
             }
             // `ForTypeEntry.compute_result_annotation(self, *args_s,
             // **kwds_s)` returns `SomeInteger(knowntype=int_type)`.
@@ -1120,6 +1132,7 @@ impl ExtRegistryEntry {
             ExtRegistryEntry::GcRawrefcountNextDead => {
                 Ok(next_dead_specialize_call as BuiltinTyperFn)
             }
+            ExtRegistryEntry::GcRawrefcountInit => Ok(init_specialize_call as BuiltinTyperFn),
         }
     }
 
@@ -1495,7 +1508,7 @@ fn lookup_host_object(host: &HostObject) -> Option<ExtRegistryEntry> {
     if host.qualname() == crate::runtime_names::modules::ADD_MEMORY_PRESSURE {
         return Some(ExtRegistryEntry::AddMemoryPressure);
     }
-    // `rawrefcount.py Entry._about_` for the six upstream wrappers.
+    // `rawrefcount.py Entry._about_` for the seven upstream wrappers.
     if host.qualname() == crate::runtime_names::modules::GC_RAWREFCOUNT_FROM_OBJ {
         return Some(ExtRegistryEntry::GcRawrefcountFromObj);
     }
@@ -1513,6 +1526,9 @@ fn lookup_host_object(host: &HostObject) -> Option<ExtRegistryEntry> {
     }
     if host.qualname() == crate::runtime_names::modules::GC_RAWREFCOUNT_NEXT_DEAD {
         return Some(ExtRegistryEntry::GcRawrefcountNextDead);
+    }
+    if host.qualname() == crate::runtime_names::modules::GC_RAWREFCOUNT_INIT {
+        return Some(ExtRegistryEntry::GcRawrefcountInit);
     }
     // `BigInt.from` residual external — keyed by the qualname the
     // `BigInt.from` `BUILTIN_ANALYZERS` annotation entry uses, so the
