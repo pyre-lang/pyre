@@ -407,10 +407,12 @@ pub mod loop_census {
         if !enabled() {
             return;
         }
-        let line = match (green_key_raw.0 != 0, PRINTER.get()) {
-            (true, Some(printer)) => printer(green_key_raw.1, false, green_key_raw.0),
-            _ => format!("<unnamed> key={green_key}"),
+        // A key with no code pointer may already be named by
+        // `note_formatted`; there is nothing better to replace that with.
+        let (true, Some(printer)) = (green_key_raw.0 != 0, PRINTER.get()) else {
+            return;
         };
+        let line = printer(green_key_raw.1, false, green_key_raw.0);
         KEYS.with(|keys| keys.borrow_mut().insert(green_key, line));
     }
 
