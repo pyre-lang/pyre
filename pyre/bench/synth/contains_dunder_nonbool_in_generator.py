@@ -1,6 +1,6 @@
 # A user `__contains__` returning a non-bool, inlined from a generator body
-# driven from the caller's loop; the decline must record the residual
-# CONTAINS_OP, not abort the trace after the generator's FOR_ITER advanced.
+# driven from the caller's loop. The operator converts the result to a bool in
+# the same trace, so `__contains__` never gets a trace of its own.
 
 class Bag:
     def __init__(self, k):
