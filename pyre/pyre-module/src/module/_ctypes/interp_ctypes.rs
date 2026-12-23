@@ -904,43 +904,42 @@ pub(super) fn comerror_type() -> Option<pyre_object::PyObjectRef> {
     COMERROR_TYPE_OBJ.get()
 }
 
-/// `comerror_init` — stamps the three slots and re-points `args` at the tail.
+/// `comerror_init` — sets `args` to the three arguments, then stamps the three
+/// slots from them.
 #[cfg(all(windows, feature = "host_env"))]
 fn comerror_init(
     args: &[pyre_object::PyObjectRef],
 ) -> Result<pyre_object::PyObjectRef, pyre_interpreter::PyError> {
-    let Some(&w_self) = args.first() else {
+    if args.is_empty() {
         return Err(pyre_interpreter::PyError::type_error(
             "__init__() missing 1 required positional argument: 'self'",
         ));
-    };
-    let positional = &args[1..];
-    let [hresult, text, details] = positional else {
+    }
+    let nargs = args.len() - 1;
+    if nargs != 3 {
         return Err(pyre_interpreter::PyError::type_error(format!(
-            "COMError expected 3 arguments, got {}",
-            positional.len()
+            "COMError() takes exactly 3 arguments ({nargs} given)"
         )));
-    };
+    }
     // Every `setattr_str` allocates its key string and may run a Python
     // `__setattr__`, and the argument slice is a plain array no root walker
-    // updates, so a `list` or `dict` argument in it goes stale after the first
-    // store.  Pin the three before that store and read them back at each use.
+    // updates, so `self` or an argument in it goes stale after the first
+    // store.  Pin all four before that store and read them back at each use.
     let roots = pyre_object::gc_roots::push_roots();
-    let args_slot = roots.base();
-    let _ = roots.pin_root(*hresult);
-    let _ = roots.pin_root(*text);
-    let _ = roots.pin_root(*details);
-    pyre_interpreter::baseobjspace::setattr_str(w_self, "hresult", roots.get(args_slot))?;
-    pyre_interpreter::baseobjspace::setattr_str(w_self, "text", roots.get(args_slot + 1))?;
-    pyre_interpreter::baseobjspace::setattr_str(w_self, "details", roots.get(args_slot + 2))?;
-    // `args` carries all three, hresult included, and `str()`/`repr()` show
-    // all three with it.
+    let self_slot = roots.pin_roots(args);
     let w_args = pyre_object::tupleobject::w_tuple_new(vec![
-        roots.get(args_slot),
-        roots.get(args_slot + 1),
-        roots.get(args_slot + 2),
+        roots.get(self_slot + 1),
+        roots.get(self_slot + 2),
+        roots.get(self_slot + 3),
     ]);
-    pyre_interpreter::baseobjspace::setattr_str(w_self, "args", w_args)?;
+    pyre_interpreter::baseobjspace::setattr_str(roots.get(self_slot), "args", w_args)?;
+    for (index, name) in ["hresult", "text", "details"].into_iter().enumerate() {
+        pyre_interpreter::baseobjspace::setattr_str(
+            roots.get(self_slot),
+            name,
+            roots.get(self_slot + 1 + index),
+        )?;
+    }
     Ok(pyre_object::w_none())
 }
 
