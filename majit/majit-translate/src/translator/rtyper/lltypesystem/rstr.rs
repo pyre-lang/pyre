@@ -52,7 +52,7 @@ use std::sync::{Arc, LazyLock};
 use crate::annotator::annrpython::RPythonAnnotator;
 use crate::flowspace::model::{
     AlwaysInline, Block, BlockRef, BlockRefExt, ConstValue, Constant, FunctionGraph, GraphFunc,
-    GraphKey, GraphRef, HOST_ENV, Hlvalue, HostObject, Link, SpaceOperation, Variable,
+    GraphKey, GraphRef, HOST_ENV, Hlvalue, HostObject, Link, ReprConst, SpaceOperation, Variable,
     c_last_exception,
 };
 use crate::flowspace::pygraph::PyGraph;
@@ -1156,43 +1156,22 @@ static ITERATOR_HELPERS: LazyLock<HostObject> = LazyLock::new(|| {
         let value = lltype.module_get(name).expect("lltype function");
         source.bind(name, ConstValue::HostObject(value));
     }
-    // The reprs, with the attributes the helpers read. `Repr._freeze_`
-    // returns True.
-    let repr_class = HostObject::new_class("rpython.rtyper.rmodel.Repr", vec![]);
-    repr_class.class_set(
-        "_freeze_",
-        ConstValue::HostObject(HostObject::new_native_callable(
-            "rpython.rtyper.rmodel.Repr._freeze_",
-            Arc::new(|_| Ok(ConstValue::Bool(true))),
+    source.bind(
+        "string_repr",
+        ConstValue::Repr(ReprConst::new_shared(
+            crate::translator::rtyper::rstr::string_repr(),
         )),
     );
-    let new_repr = |lowleveltype: &LowLevelType, iterator_repr: Option<HostObject>| {
-        let repr = HostObject::new_instance(repr_class.clone(), vec![]);
-        let lowleveltype = ConstValue::LowLevelType(Box::new(lowleveltype.clone()));
-        let iterator_repr = iterator_repr.map(ConstValue::HostObject);
-        for (name, value) in [
-            ("lowleveltype", Some(lowleveltype)),
-            ("iterator_repr", iterator_repr),
-        ] {
-            if let Some(value) = value {
-                repr.instance_set(name, value).expect("a plain instance");
-            }
-        }
-        repr
-    };
-    for (name, string_lltype, iterator_repr) in [
-        ("string_repr", &*STRPTR, string_iterator_repr()),
-        ("unicode_repr", &*UNICODEPTR, unicode_iterator_repr()),
-    ] {
-        let iterator_repr = new_repr(&iterator_repr.lltype, None);
-        let repr = new_repr(string_lltype, Some(iterator_repr));
-        source.bind(name, ConstValue::HostObject(repr));
-    }
-    let module = HostObject::new_module(name);
+    source.bind(
+        "unicode_repr",
+        ConstValue::Repr(ReprConst::new_shared(
+            crate::translator::rtyper::rstr::unicode_repr(),
+        )),
+    );
     for name in ["ll_striter", "ll_strnext", "ll_getnextindex"] {
-        module.module_set(name, source.def(name, |_| ()));
+        source.def(name, |_| ());
     }
-    module
+    source.module().clone()
 });
 
 /// Translator-synthesised `Utf8StringIterator` (`rutf8.py`):

@@ -207,7 +207,8 @@ pub struct SourceModule {
     filename: String,
     /// Each function's code and `__defaults__`.
     defs: Vec<(HostCode, Vec<Constant>)>,
-    globals: ModuleDict,
+    /// The module object; its dict is the functions' `__globals__`.
+    module: HostObject,
 }
 
 impl SourceModule {
@@ -225,7 +226,7 @@ impl SourceModule {
             filename: filename.to_string(),
             defs: Self::functions(&HostCode::from_code(&code))
                 .unwrap_or_else(|e| panic!("{filename}: {e}")),
-            globals: ModuleDict::default(),
+            module: HostObject::new_module(name),
         };
         module.bind("__name__", ConstValue::byte_str(name));
         module
@@ -306,7 +307,16 @@ impl SourceModule {
 
     /// `name = value` at module level.
     pub fn bind(&self, name: &str, value: ConstValue) {
-        self.globals.set(name, value);
+        self.globals().set(name, value);
+    }
+
+    /// The module object.
+    pub fn module(&self) -> &HostObject {
+        &self.module
+    }
+
+    fn globals(&self) -> &ModuleDict {
+        self.module.module_dict().expect("a module")
     }
 
     /// Execute `def name(...)`; `decorate` sets the function's attributes.
@@ -318,8 +328,8 @@ impl SourceModule {
             .unwrap_or_else(|| panic!("{}: no `def {name}`", self.filename))
             .clone();
         let mut func =
-            GraphFunc::from_host_code(code, Constant::new(self.globals.value()), defaults);
-        func.module_dict = Some(self.globals.clone());
+            GraphFunc::from_host_code(code, Constant::new(self.globals().value()), defaults);
+        func.module_dict = Some(self.globals().clone());
         decorate(&mut func);
         let func = HostObject::new_user_function(func);
         self.bind(name, ConstValue::HostObject(func.clone()));
@@ -358,6 +368,7 @@ mod tests {
                 Some(&ConstValue::HostObject(g.clone()))
             );
         }
+        assert_eq!(module.module().module_get("g"), Some(g));
         module.bind("g", ConstValue::Int(1));
         assert_eq!(
             f.live_globals()

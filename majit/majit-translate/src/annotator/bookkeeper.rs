@@ -5600,19 +5600,16 @@ impl Bookkeeper {
             defaults,
             Some(specializer),
         )));
-        // `FunctionDesc.normalize_args`: `Sig(*self.pyobj._annenforceargs_)`.
-        if let Some(types) = &gf._annenforceargs_ {
+        // `FunctionDesc.normalize_args`: `if enforceargs:`
+        // `Sig(*self.pyobj._annenforceargs_)`.
+        if let Some(types) = gf._annenforceargs_.as_deref()
+            && !types.is_empty()
+        {
             let argtypes = types
                 .iter()
-                .map(|t| match t {
-                    ConstValue::None => Ok(super::signature::SigArgType::PassThrough),
-                    t => super::binaryop::host_to_annotation_spec(t)
-                        .map(super::signature::SigArgType::Spec)
-                        .ok_or_else(|| {
-                            AnnotatorError::new(format!("enforceargs: not a type: {t:?}"))
-                        }),
-                })
-                .collect::<Result<_, _>>()?;
+                .map(super::signature::SigArgType::from_const)
+                .collect::<Result<_, _>>()
+                .map_err(|e| AnnotatorError::new(e.0))?;
             fd.borrow_mut().annenforceargs = Some(Rc::new(super::signature::Sig::new(argtypes)));
         }
         // upstream: `if specializer is memo: return MemoDesc(...) else:
@@ -24528,6 +24525,38 @@ mod tests {
                 assert_eq!(pbc.descriptions.len(), 1);
             }
             other => panic!("expected SomePBC, got {other:?}"),
+        }
+    }
+
+    /// `FrozenDesc._read_attribute` is `getattr(pyobj, attr)`.
+    #[test]
+    fn frozen_lltype_and_repr_constants_expose_their_attributes() {
+        use crate::flowspace::model::ReprConst;
+        use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+        use crate::translator::rtyper::lltypesystem::rstr::{STRPTR, string_iterator_repr};
+
+        let bk = bk();
+        let LowLevelType::Ptr(ptr) = &*STRPTR else {
+            panic!("STR is a pointer");
+        };
+        let lltype = |t: LowLevelType| ConstValue::LowLevelType(Box::new(t));
+        let string_repr = ConstValue::Repr(ReprConst::new_shared(
+            crate::translator::rtyper::rstr::string_repr(),
+        ));
+        for (pyobj, attr, expected) in [
+            (lltype(STRPTR.clone()), "TO", lltype(ptr.TO.clone().into())),
+            (string_repr.clone(), "lowleveltype", lltype(STRPTR.clone())),
+            (
+                string_repr.clone(),
+                "iterator_repr",
+                ConstValue::Repr(ReprConst::new_shared(string_iterator_repr())),
+            ),
+        ] {
+            let DescEntry::Frozen(desc) = bk.getdesc_for_const(&pyobj).expect("frozen") else {
+                panic!("expected a FrozenDesc");
+            };
+            assert_eq!(desc.borrow().read_attribute(attr), Ok(expected));
+            assert!(!desc.borrow().has_attribute("missing").expect("getattr"));
         }
     }
 

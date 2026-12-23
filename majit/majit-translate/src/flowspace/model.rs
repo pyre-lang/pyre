@@ -186,9 +186,7 @@ enum HostObjectKind {
     /// `getattr` lookup. Insertion order matches a Python `__dict__`
     /// (`enumerate_exceptions_top_down` walks `exceptions.__dict__.values()`).
     /// `Mutex` satisfies the `Sync` requirement of the `LazyLock` singleton.
-    Module {
-        members: Mutex<IndexMap<String, HostObject>>,
-    },
+    Module { members: ModuleDict },
     /// Python builtin callable (function, method). No structure beyond the name.
     BuiltinCallable,
     /// Python function object (user-defined). `graph_func` is the code + closure
@@ -597,7 +595,10 @@ impl HostObject {
     /// Module member lookup — upstream `getattr(module, name)`.
     pub fn module_get(&self, name: &str) -> Option<HostObject> {
         match &self.inner.kind {
-            HostObjectKind::Module { members } => members.lock().get(name).cloned(),
+            HostObjectKind::Module { members } => match members.get(name)? {
+                ConstValue::HostObject(value) => Some(value),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -605,7 +606,15 @@ impl HostObject {
     /// Module setter — used only while bootstrapping a module object.
     pub fn module_set(&self, name: impl Into<String>, value: HostObject) {
         if let HostObjectKind::Module { members } = &self.inner.kind {
-            members.lock().insert(name.into(), value);
+            members.set(name, ConstValue::HostObject(value));
+        }
+    }
+
+    /// `module.__dict__`.
+    pub fn module_dict(&self) -> Option<&ModuleDict> {
+        match &self.inner.kind {
+            HostObjectKind::Module { members } => Some(members),
+            _ => None,
         }
     }
 
@@ -613,7 +622,15 @@ impl HostObject {
     /// Empty for every other kind.
     pub fn module_values(&self) -> Vec<HostObject> {
         match &self.inner.kind {
-            HostObjectKind::Module { members } => members.lock().values().cloned().collect(),
+            HostObjectKind::Module { members } => members
+                .0
+                .lock()
+                .values()
+                .filter_map(|value| match value {
+                    ConstValue::HostObject(value) => Some(value.clone()),
+                    _ => None,
+                })
+                .collect(),
             _ => Vec::new(),
         }
     }
@@ -695,7 +712,7 @@ impl HostObject {
                 module_name: None,
                 qualname,
                 kind: HostObjectKind::Module {
-                    members: Mutex::new(IndexMap::new()),
+                    members: ModuleDict::default(),
                 },
             }),
         }
@@ -1442,6 +1459,7 @@ pub(crate) fn const_runtime_getattr(
             )))),
             _ => Ok(None),
         },
+        ConstValue::Repr(repr) => Ok(repr.getattr(name)),
         ConstValue::Function(func) => match name {
             "__name__" => {
                 let (simple_name, _) = split_attr_name_module(&func.name);
@@ -1520,11 +1538,8 @@ pub(crate) fn host_getattr(pyobj: &HostObject, name: &str) -> Result<ConstValue,
     if let Some(value) = host_object_own_getattr(pyobj, name) {
         return Ok(value);
     }
-    if pyobj.is_module() {
-        return pyobj
-            .module_get(name)
-            .map(ConstValue::HostObject)
-            .ok_or(HostGetAttrError::Missing);
+    if let Some(module_dict) = pyobj.module_dict() {
+        return module_dict.get(name).ok_or(HostGetAttrError::Missing);
     }
     if pyobj.is_class() {
         let Some((value, origin_class)) = host_class_mro_lookup(pyobj, name) else {
@@ -2054,6 +2069,10 @@ impl HostEnv {
         // helpers like `keepalive_until_here` (rbuiltin.py:643-648) whose
         // RPython decorators look up the callable by module attribute.
         let objectmodel = HostObject::new_module("rpython.rlib.objectmodel");
+        objectmodel.module_set(
+            "NOT_CONSTANT",
+            HostObject::new_opaque("objectmodel.NOT_CONSTANT"),
+        );
         objectmodel.module_set(
             "keepalive_until_here",
             HostObject::new_builtin_callable("objectmodel.keepalive_until_here"),
@@ -3579,13 +3598,23 @@ pub enum ConstValue {
 /// `Constant.value` (`rbuiltin.py` `rtype_hlinvoke`: `r_callable = s_repr.const`).
 /// Identity is the inner `Arc` data pointer.
 pub struct ReprConst {
-    /// `Rc::into_raw(Rc::new(Arc<dyn Repr>))` as an integer. Always
-    /// nonzero: only [`ReprConst::new`] constructs this type.
-    leaked: usize,
+    handle: ReprHandle,
     /// Data pointer of the inner `Arc`, captured at construction so
     /// `PartialEq` / `Hash` / `Debug` never dereference.
     data_ptr: usize,
-    thread: std::thread::ThreadId,
+}
+
+enum ReprHandle {
+    /// A repr of one rtyper, usable on the thread that made the handle.
+    Local {
+        /// `Rc::into_raw(Rc::new(Arc<dyn Repr>))` as an integer. Always
+        /// nonzero: only [`ReprConst::new`] constructs this variant.
+        leaked: usize,
+        thread: std::thread::ThreadId,
+    },
+    /// A module-global repr (`string_repr = StringRepr()`), which any
+    /// thread may read.
+    Shared(Arc<dyn crate::translator::rtyper::rmodel::Repr + Send + Sync>),
 }
 
 impl ReprConst {
@@ -3593,57 +3622,96 @@ impl ReprConst {
         let data_ptr = Arc::as_ptr(&repr) as *const () as usize;
         let leaked = Rc::into_raw(Rc::new(repr)) as usize;
         ReprConst {
-            leaked,
+            handle: ReprHandle::Local {
+                leaked,
+                thread: std::thread::current().id(),
+            },
             data_ptr,
-            thread: std::thread::current().id(),
+        }
+    }
+
+    /// A handle of a module-global repr. Equal to a [`Self::new`] handle of
+    /// the same repr.
+    pub fn new_shared(
+        repr: Arc<dyn crate::translator::rtyper::rmodel::Repr + Send + Sync>,
+    ) -> Self {
+        ReprConst {
+            data_ptr: Arc::as_ptr(&repr) as *const () as usize,
+            handle: ReprHandle::Shared(repr),
+        }
+    }
+
+    /// `getattr(repr, name)` for the attributes RPython helper source reads.
+    /// `None` when the attribute is not modelled.
+    pub fn getattr(&self, name: &str) -> Option<ConstValue> {
+        let repr = self.as_repr();
+        match name {
+            "lowleveltype" => Some(ConstValue::LowLevelType(Box::new(
+                repr.lowleveltype().clone(),
+            ))),
+            "iterator_repr" => repr.iterator_repr().map(ConstValue::Repr),
+            _ => None,
         }
     }
 
     pub fn as_repr(&self) -> Arc<dyn crate::translator::rtyper::rmodel::Repr> {
+        let (leaked, thread) = match &self.handle {
+            ReprHandle::Local { leaked, thread } => (*leaked, *thread),
+            ReprHandle::Shared(repr) => return repr.clone(),
+        };
         assert_eq!(
             std::thread::current().id(),
-            self.thread,
+            thread,
             "ReprConst::as_repr called off the creating thread"
         );
         // SAFETY: `leaked` is `Rc::into_raw` of `Rc<Arc<dyn Repr>>`;
         // Clone/Drop keep strong_count ≥ 1 while this handle lives;
         // only the owner thread dereferences.
-        unsafe {
-            Arc::clone(&*(self.leaked as *const Arc<dyn crate::translator::rtyper::rmodel::Repr>))
-        }
+        unsafe { Arc::clone(&*(leaked as *const Arc<dyn crate::translator::rtyper::rmodel::Repr>)) }
     }
 }
 
 impl Clone for ReprConst {
     fn clone(&self) -> Self {
-        assert_eq!(
-            std::thread::current().id(),
-            self.thread,
-            "ReprConst::clone called off the creating thread"
-        );
-        unsafe {
-            Rc::increment_strong_count(
-                self.leaked as *const Arc<dyn crate::translator::rtyper::rmodel::Repr>,
-            );
-        }
+        let handle = match &self.handle {
+            ReprHandle::Shared(repr) => ReprHandle::Shared(repr.clone()),
+            ReprHandle::Local { leaked, thread } => {
+                assert_eq!(
+                    std::thread::current().id(),
+                    *thread,
+                    "ReprConst::clone called off the creating thread"
+                );
+                unsafe {
+                    Rc::increment_strong_count(
+                        *leaked as *const Arc<dyn crate::translator::rtyper::rmodel::Repr>,
+                    );
+                }
+                ReprHandle::Local {
+                    leaked: *leaked,
+                    thread: *thread,
+                }
+            }
+        };
         ReprConst {
-            leaked: self.leaked,
+            handle,
             data_ptr: self.data_ptr,
-            thread: self.thread,
         }
     }
 }
 
 impl Drop for ReprConst {
     fn drop(&mut self) {
-        if std::thread::current().id() != self.thread {
+        let ReprHandle::Local { leaked, thread } = self.handle else {
+            return;
+        };
+        if std::thread::current().id() != thread {
             // Other thread: leak the Rc. Leaking is safe; a count race is not.
             // Same rule as lltype.rs OwnedGraph.
             return;
         }
         unsafe {
             drop(Rc::from_raw(
-                self.leaked as *const Arc<dyn crate::translator::rtyper::rmodel::Repr>,
+                leaked as *const Arc<dyn crate::translator::rtyper::rmodel::Repr>,
             ));
         }
     }
@@ -4553,9 +4621,9 @@ impl Constant {
         if let ConstValue::HostObject(obj) = to_check {
             return Self::call_foldable_freeze_method(obj);
         }
-        if matches!(to_check, ConstValue::LowLevelType(_)) {
-            // RPython lltype.LowLevelType implements `_freeze_()` and
-            // returns True, so Constant(TYPE).foldable() is True.
+        if matches!(to_check, ConstValue::LowLevelType(_) | ConstValue::Repr(_)) {
+            // `LowLevelType._freeze_` (`lltype.py`) and `Repr._freeze_`
+            // (`rmodel.py`) return True.
             return true;
         }
         false
@@ -6139,20 +6207,28 @@ impl GraphFunc {
 /// A module's `__dict__`, shared by the module and every function defined
 /// in it.
 #[derive(Clone, Default)]
-pub struct ModuleDict(Arc<Mutex<IndexMap<ConstValue, ConstValue>>>);
+pub struct ModuleDict(Arc<Mutex<IndexMap<String, ConstValue>>>);
 
 impl ModuleDict {
-    pub fn set(&self, name: &str, value: ConstValue) {
-        self.0.lock().insert(ConstValue::byte_str(name), value);
+    pub fn set(&self, name: impl Into<String>, value: ConstValue) {
+        self.0.lock().insert(name.into(), value);
     }
 
     pub fn get(&self, name: &str) -> Option<ConstValue> {
-        self.0.lock().get(&ConstValue::byte_str(name)).cloned()
+        self.0.lock().get(name).cloned()
     }
 
-    /// The dict as a constant holding its current contents.
+    /// The dict as a constant holding its current contents. A
+    /// `ConstValue::Dict` is immutable, so a reader takes the value each
+    /// time it looks a name up instead of keeping it.
     pub fn value(&self) -> ConstValue {
-        ConstValue::Dict(Arc::new(self.0.lock().clone()))
+        let items = self.0.lock();
+        ConstValue::Dict(Arc::new(
+            items
+                .iter()
+                .map(|(name, value)| (ConstValue::byte_str(name), value.clone()))
+                .collect(),
+        ))
     }
 }
 

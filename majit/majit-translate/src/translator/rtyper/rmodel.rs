@@ -482,6 +482,12 @@ pub trait Repr: Debug + std::any::Any {
     /// and return a reference here.
     fn state(&self) -> &ReprState;
 
+    /// The `iterator_repr` attribute of `string_repr` and `unicode_repr`
+    /// (`lltypesystem/rstr.py`).
+    fn iterator_repr(&self) -> Option<crate::flowspace::model::ReprConst> {
+        None
+    }
+
     /// RPython `Repr.__repr__` (`rmodel.py`):
     /// `return '<%s %s>' % (self.__class__.__name__, self.lowleveltype)`.
     fn repr_string(&self) -> String {

@@ -7538,10 +7538,14 @@ mod tests {
 
     #[test]
     fn consider_somenone_getattr_returns_impossible() {
-        let (hl, ann) = hl1(
+        let (mut hl, ann) = hl1(
             OpKind::GetAttr,
             SomeValue::None_(super::super::model::SomeNone::new()),
         );
+        hl.args
+            .push(Hlvalue::Constant(Constant::new(ConstValue::byte_str(
+                "attr",
+            ))));
         let r = hl.consider(&ann).unwrap().unwrap();
         assert!(matches!(r, SomeValue::Impossible), "got {:?}", r);
     }

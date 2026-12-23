@@ -215,13 +215,11 @@ static UTF8_HELPERS: LazyLock<HostObject> = LazyLock::new(|| {
         source.bind(name, ConstValue::HostObject(value));
     }
     source.def("str_decode_utf8", |_| ());
-    let module = HostObject::new_module("rpython.rtyper.rstr");
     for name in ["ll_decode_utf8", "ll_encode_utf8"] {
         // @jit.elidable
-        let function = source.def(name, |func| func._elidable_function_ = true);
-        module.module_set(name, function);
+        source.def(name, |func| func._elidable_function_ = true);
     }
-    module
+    source.module().clone()
 });
 
 /// `annotate_lowlevel_helper(rtyper.annotator, self.<name>, [arg])`, the
@@ -515,6 +513,12 @@ fn str_gcstruct_setattr_field_type(
 impl Repr for StringRepr {
     fn lowleveltype(&self) -> &LowLevelType {
         &self.lltype
+    }
+
+    fn iterator_repr(&self) -> Option<crate::flowspace::model::ReprConst> {
+        Some(crate::flowspace::model::ReprConst::new_shared(
+            crate::translator::rtyper::lltypesystem::rstr::string_iterator_repr(),
+        ))
     }
 
     fn state(&self) -> &ReprState {
@@ -871,6 +875,12 @@ impl Default for UnicodeRepr {
 impl Repr for UnicodeRepr {
     fn lowleveltype(&self) -> &LowLevelType {
         &self.lltype
+    }
+
+    fn iterator_repr(&self) -> Option<crate::flowspace::model::ReprConst> {
+        Some(crate::flowspace::model::ReprConst::new_shared(
+            crate::translator::rtyper::lltypesystem::rstr::unicode_iterator_repr(),
+        ))
     }
 
     fn state(&self) -> &ReprState {

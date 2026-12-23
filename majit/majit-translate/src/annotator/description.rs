@@ -3166,16 +3166,20 @@ impl FrozenDesc {
     }
 
     /// A frozen description for a non-HostObject prebuilt constant.
-    /// `Repr._freeze_` is true and has no attributes; attribute reads
-    /// miss. `const_value` is upstream `FrozenDesc.pyobj`.
+    /// `const_value` is upstream `FrozenDesc.pyobj`, the object the default
+    /// `lambda attr: getattr(pyobj, attr)` reads.
     pub fn prebuilt(bookkeeper: Rc<Bookkeeper>, const_value: ConstValue) -> Self {
+        let pyobj = const_value.clone();
         FrozenDesc {
             base: Desc::new(bookkeeper, None),
             attrcache: RefCell::new(HashMap::new()),
             knowntype: None,
             const_value: Some(const_value),
-            _read_attribute: Box::new(|_attr: &str| {
-                Err(crate::flowspace::model::HostGetAttrError::Missing)
+            _read_attribute: Box::new(move |attr: &str| {
+                match crate::flowspace::model::const_runtime_getattr(&pyobj, attr) {
+                    Ok(Some(value)) => Ok(value),
+                    _ => Err(crate::flowspace::model::HostGetAttrError::Missing),
+                }
             }),
         }
     }

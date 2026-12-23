@@ -335,14 +335,12 @@ static MODULE: LazyLock<HostObject> = LazyLock::new(|| {
     source.bind("UNICHR", builtin("unichr"));
     source.bind("_utf8_code_length", ConstValue::byte_str(UTF8_CODE_LENGTH));
 
-    let module = HostObject::new_module("rpython.rlib.runicode");
-    module.module_set("UNICHR", HOST_ENV.lookup_builtin("unichr").expect("unichr"));
     source.def("is_narrow_host", |_| ());
     for name in [
         "default_unicode_error_decode",
         "default_unicode_error_encode",
     ] {
-        module.module_set(name, source.def(name, |_| ()));
+        source.def(name, |_| ());
     }
     let invalid_cont_byte = source.def("_invalid_cont_byte", |_| ());
     for name in [
@@ -352,24 +350,19 @@ static MODULE: LazyLock<HostObject> = LazyLock::new(|| {
         "_invalid_byte_4_of_4",
     ] {
         source.bind(name, ConstValue::HostObject(invalid_cont_byte.clone()));
-        module.module_set(name, invalid_cont_byte.clone());
     }
     // @enforceargs(allow_surrogates=bool)
-    let invalid_byte_2_of_3 = source.def("_invalid_byte_2_of_3", |func| {
+    source.def("_invalid_byte_2_of_3", |func| {
         func._annenforceargs_ = Some(vec![ConstValue::None, ConstValue::None, builtin("bool")]);
     });
-    module.module_set("_invalid_byte_2_of_3", invalid_byte_2_of_3);
-    module.module_set(
-        "_invalid_byte_2_of_4",
-        source.def("_invalid_byte_2_of_4", |_| ()),
-    );
+    source.def("_invalid_byte_2_of_4", |_| ());
     source.def("_encodeUCS4", |_| ());
     // jit.elidable(func_with_new_name(str_decode_utf_8_impl, ...))
     let decode = source.def("str_decode_utf_8_impl", |func| {
         func.name = "str_decode_utf_8_elidable".to_string();
         func._elidable_function_ = true;
     });
-    module.module_set("str_decode_utf_8_elidable", decode);
+    source.bind("str_decode_utf_8_elidable", ConstValue::HostObject(decode));
     // jit.elidable(enforceargs(s=unicode, allow_surrogates=bool)(
     //     func_with_new_name(unicode_encode_utf_8_impl, ...)))
     let encode = source.def("unicode_encode_utf_8_impl", |func| {
@@ -383,8 +376,11 @@ static MODULE: LazyLock<HostObject> = LazyLock::new(|| {
             builtin("bool"),
         ]);
     });
-    module.module_set("unicode_encode_utf_8_elidable", encode);
-    module
+    source.bind(
+        "unicode_encode_utf_8_elidable",
+        ConstValue::HostObject(encode),
+    );
+    source.module().clone()
 });
 
 /// The `rpython.rlib.runicode` module object.

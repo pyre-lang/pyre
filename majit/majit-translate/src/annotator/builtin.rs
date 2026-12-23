@@ -201,6 +201,7 @@ fn allowed_kwds(qualname: &str) -> &'static [&'static str] {
         "rstring.StringBuilder" | "rstring.UnicodeBuilder" => &["s_init_size"],
         // ann_malloc(s_T, s_n=None, s_flavor=None, ...)
         "lltype.malloc" => &[
+            "s_T",
             "s_n",
             "s_flavor",
             "s_immortal",
@@ -3896,6 +3897,7 @@ fn lltype_type_of(
 /// RPython `ann_malloc(s_T, s_n=None, s_flavor=None, s_immortal=None,
 /// s_zero=None, s_track_allocation=None, s_add_memory_pressure=None,
 /// s_nonmovable=None)` (`lltype.py`).
+#[expect(non_snake_case, reason = "`s_T` is the upstream parameter name")]
 fn lltype_malloc(
     _bk: &Rc<Bookkeeper>,
     args_s: &[Option<SomeValue>],
@@ -3903,31 +3905,63 @@ fn lltype_malloc(
 ) -> Result<SomeValue, AnnotatorError> {
     use crate::translator::rtyper::lltypesystem::lltype;
 
-    let argument = |index: usize, name: &str| {
-        args_s
-            .get(index)
-            .and_then(Option::as_ref)
-            .or_else(|| kwds.get(name).and_then(Option::as_ref))
-    };
-    let s_n = argument(1, "s_n");
-    if s_n.is_some_and(|s_n| !matches!(s_n, SomeValue::Integer(_) | SomeValue::Bool(_))) {
+    // Python's signature binding.
+    const NAMES: [&str; 8] = [
+        "s_T",
+        "s_n",
+        "s_flavor",
+        "s_immortal",
+        "s_zero",
+        "s_track_allocation",
+        "s_add_memory_pressure",
+        "s_nonmovable",
+    ];
+    if args_s.len() > NAMES.len() {
+        return Err(AnnotatorError::new(format!(
+            "ann_malloc() takes at most {} arguments ({} given)",
+            NAMES.len(),
+            args_s.len()
+        )));
+    }
+    let mut bound: [Option<&SomeValue>; 8] = [None; 8];
+    for (index, name) in NAMES.into_iter().enumerate() {
+        bound[index] = match (args_s.get(index), kwds.get(name)) {
+            (Some(_), Some(_)) => {
+                return Err(AnnotatorError::new(format!(
+                    "ann_malloc() got multiple values for keyword argument {name:?}"
+                )));
+            }
+            (Some(s), None) | (None, Some(s)) => s.as_ref(),
+            (None, None) => None,
+        };
+    }
+    let [
+        s_T,
+        s_n,
+        s_flavor,
+        _s_immortal,
+        s_zero,
+        s_track_allocation,
+        s_add_memory_pressure,
+        s_nonmovable,
+    ] = bound;
+    if s_n.is_some_and(|s_n| !matches!(s_n, SomeValue::Integer(_))) {
         return Err(AnnotatorError::new("ann_malloc: n is not an integer"));
     }
-    let s_flavor = argument(2, "s_flavor");
-    for (index, name) in [
-        (2, "s_flavor"),
-        (4, "s_zero"),
-        (5, "s_track_allocation"),
-        (6, "s_add_memory_pressure"),
-        (7, "s_nonmovable"),
-    ] {
-        if argument(index, name).is_some_and(|s| !s.is_constant()) {
-            return Err(AnnotatorError::new(format!(
-                "ann_malloc: {name} is not constant"
-            )));
-        }
+    let assert_constant = |s: Option<&SomeValue>, name: &str| match s {
+        Some(s) if !s.is_constant() => Err(AnnotatorError::new(format!(
+            "ann_malloc: {name} is not constant"
+        ))),
+        _ => Ok(()),
+    };
+    assert_constant(s_zero, "s_zero")?;
+    if s_flavor.is_some() {
+        assert_constant(s_flavor, "s_flavor")?;
+        assert_constant(s_track_allocation, "s_track_allocation")?;
+        assert_constant(s_add_memory_pressure, "s_add_memory_pressure")?;
+        assert_constant(s_nonmovable, "s_nonmovable")?;
     }
-    let Some(ConstValue::LowLevelType(t)) = arg_at(args_s, 0, "lltype.malloc").const_() else {
+    let Some(ConstValue::LowLevelType(t)) = s_T.and_then(SomeValue::const_) else {
         return Err(AnnotatorError::new(
             "ann_malloc: T is not a constant LowLevelType",
         ));
@@ -6666,6 +6700,47 @@ mod tests {
             err.msg.as_deref().unwrap_or("").contains("not a Ptr"),
             "constant non-Ptr LowLevelType: {err}"
         );
+    }
+
+    /// `ann_malloc` binds its arguments as a Python call does.
+    #[test]
+    fn lltype_malloc_binds_its_signature() {
+        use crate::translator::rtyper::lltypesystem::lltype::{Array, LowLevelType};
+
+        let bk = bk();
+        let array = LowLevelType::Array(Box::new(Array::gc(LowLevelType::Signed)));
+        let s_t = bk
+            .immutablevalue(&ConstValue::LowLevelType(Box::new(array)))
+            .expect("a LowLevelType constant");
+        let s_n = SomeValue::Integer(SomeInteger::default());
+        let s_bool = SomeValue::Bool(crate::annotator::model::SomeBool::new());
+        let s_gc = bk
+            .immutablevalue(&ConstValue::byte_str("gc"))
+            .expect("a flavor");
+        let call = |args: &[&SomeValue], kwds: &[(&str, &SomeValue)]| {
+            let args: Vec<_> = args.iter().map(|s| Some((*s).clone())).collect();
+            let kwds = kwds
+                .iter()
+                .map(|(name, s)| (name.to_string(), Some((*s).clone())))
+                .collect();
+            call_builtin(&bk, "lltype.malloc", &args, &kwds)
+        };
+        for result in [
+            call(&[&s_t, &s_n], &[]),
+            call(&[], &[("s_T", &s_t), ("s_n", &s_n)]),
+            // A flag is asserted constant only beside a flavor.
+            call(&[&s_t, &s_n], &[("s_nonmovable", &s_bool)]),
+        ] {
+            assert!(matches!(result, Ok(SomeValue::Ptr(_))), "{result:?}");
+        }
+        for result in [
+            call(&[&s_t, &s_n], &[("s_n", &s_n)]),
+            call(&[&s_t, &s_bool], &[]),
+            call(&[&s_t, &s_n, &s_gc], &[("s_nonmovable", &s_bool)]),
+            call(&[&s_t; 9], &[]),
+        ] {
+            assert!(result.is_err(), "{result:?}");
+        }
     }
 
     #[test]

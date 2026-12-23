@@ -1172,6 +1172,15 @@ impl HLOperation {
         // upstream — record_pure_op consumers (build_flow / flowcontext)
         // see the FlowingError instead of silently emitting a runtime-
         // failing SpaceOperation.
+        if let Some(arity) = self.kind.arity()
+            && args.len() != arity
+        {
+            return Err(FlowingError::new(format!(
+                "{}{args:?} always raises TypeError: takes {arity} arguments ({} given)",
+                self.kind.opname(),
+                args.len()
+            )));
+        }
         if let Some(err) = constfold_always_raises(self.kind, &args) {
             return Err(err);
         }
@@ -2950,6 +2959,19 @@ impl HLOperation {
             })?;
             args_s.push(s);
         }
+        // `spec(annotator, *self.args)` raises TypeError for a wrong
+        // argument count. An operation without dispatch has its own
+        // `consider`.
+        if self.kind.dispatch() != Dispatch::None
+            && let Some(arity) = self.kind.arity()
+            && self.args.len() != arity
+        {
+            return Err(AnnotatorError::new(format!(
+                "{} takes {arity} arguments ({} given)",
+                self.kind.opname(),
+                self.args.len()
+            )));
+        }
         match self.kind.dispatch() {
             Dispatch::Single => {
                 let tag = args_s
@@ -3312,6 +3334,32 @@ mod tests {
         // `HLOperation.dispatch = None`.
         assert_eq!(OpKind::Pow.dispatch(), Dispatch::None);
         assert_eq!(OpKind::NewTuple.dispatch(), Dispatch::None);
+    }
+
+    #[test]
+    fn a_wrong_argument_count_is_a_type_error() {
+        let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
+        let mut args = Vec::new();
+        for _ in 0..2 {
+            let mut v = crate::flowspace::model::Variable::new();
+            ann.setbinding(
+                &mut v,
+                crate::annotator::model::SomeValue::Bool(crate::annotator::model::SomeBool::new()),
+            );
+            args.push(Hlvalue::Variable(v));
+        }
+        assert!(
+            HLOperation::new(OpKind::Bool, args[..1].to_vec())
+                .consider(&ann)
+                .is_ok()
+        );
+        assert!(HLOperation::new(OpKind::Bool, args).consider(&ann).is_err());
+        let one = || Hlvalue::Constant(Constant::new(ConstValue::Int(1)));
+        assert!(
+            HLOperation::new(OpKind::Bool, vec![one(), one()])
+                .constfold()
+                .is_err()
+        );
     }
 
     #[test]
