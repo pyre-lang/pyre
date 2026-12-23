@@ -5481,11 +5481,13 @@ impl<'a> Lowering<'a> {
         self.recast_gcref_word_to_registered_dest(bb_id, dest_ty, res)
     }
 
-    /// Int-banked source of a declared pointer dest (`rbuiltin.py` `gen_cast`).
-    /// ORIG is `v_value.concretetype`: a GC `'ref'` word is `ptr_cast_marker`
-    /// (or alias); a raw `Ptr` (`rffi.CCHARP`) is Ptr → Ptr (`rffi.cast` onto
-    /// GCREF, then a registered dest); a Primitive is
-    /// [`Self::emit_int_to_declared_ptr`].
+    /// Int-banked source of a declared GC pointer dest (`rbuiltin.py`
+    /// `gen_cast`). ORIG is `v_value.concretetype`: a GC `'ref'` word is
+    /// `ptr_cast_marker` (or alias); a raw `Ptr` (`rffi.CCHARP`) and a
+    /// Primitive are [`Self::emit_int_to_declared_ptr`]. The raw `Ptr` is
+    /// `'int'` (`history.py` `getkind`) and the dest is `'ref'`, so the
+    /// crossing is `cast_int_to_ptr` of the address: `jtransform.py`
+    /// `rewrite_op_force_cast` would alias the `'int'` register.
     fn emit_orig_to_declared_ptr(
         &mut self,
         mir_bb: usize,
@@ -5508,14 +5510,6 @@ impl<'a> Lowering<'a> {
                 Some((op, res)) => (Some(op), res),
                 None => (None, arg),
             };
-        }
-        if orig_lltype_is_ptr(&arg) {
-            let bb_id = self.emit_bb(mir_bb);
-            let (kind, gcref) = self.recast_raw_ptr_to_gcref(&arg);
-            self.graph
-                .push_op_with_result_var(bb_id, kind, gcref.clone());
-            let recast = self.recast_gcref_word_to_registered_dest(bb_id, dest_ty, gcref);
-            return (None, recast);
         }
         (
             None,
@@ -6514,6 +6508,9 @@ impl<'a> Lowering<'a> {
                         // constant vtable's TraitImpl id for Path B.
                         self.record_unsize_vtable_impl(&op_json, &arg);
                     }
+                    if self.is_string_view_byte_ptr_copy(&operand, dest_ty) {
+                        return Ok((None, arg));
+                    }
                     // A transparent address-cast word is a GCREF pointer even
                     // though its place type is the inner `usize`. Reading it
                     // back (`roots[i].0 as *mut _`) must not emit
@@ -6966,24 +6963,11 @@ impl<'a> Lowering<'a> {
                             && operand_tyref(&operand)
                                 .is_some_and(|ty| tyref_is_ptr_to_int_cast_origin(ty, self.llbc)));
                     if src_is_ptr_to_int_origin {
-                        let dest_int = int_cast_size_and_sign(dest_ty, self.llbc);
-                        let bb_id = self.emit_bb(mir_bb);
-                        if dest_int.is_some_and(|(_, unsigned)| unsigned) {
-                            let orig = arg.clone();
-                            let (retype, result) =
-                                push_ptr_to_unsigned_cast(&mut self.graph, bb_id, arg);
-                            if src_kind.as_ref().is_some_and(value_type_is_gc_ptr) {
-                                self.cast_ptr_to_int_src.insert(result.clone(), orig);
-                            }
-                            return Ok((Some(retype), result));
-                        }
-                        if dest_int.is_some() {
-                            let orig = arg.clone();
-                            let signed = push_cast_ptr_to_int(&mut self.graph, bb_id, arg);
-                            if src_kind.as_ref().is_some_and(value_type_is_gc_ptr) {
-                                self.cast_ptr_to_int_src.insert(signed.clone(), orig);
-                            }
-                            return Ok((None, signed));
+                        let record_src = src_kind.as_ref().is_some_and(value_type_is_gc_ptr);
+                        if let Some((kind, res)) =
+                            self.emit_ptr_to_int_cast(mir_bb, dest_ty, &arg, record_src)
+                        {
+                            return Ok((Some(kind), res));
                         }
                     }
                     // `*mut u8 as usize` is `rbuiltin.py gen_cast` of
@@ -7082,6 +7066,11 @@ impl<'a> Lowering<'a> {
                     if matches!(src_kind, Some(ValueType::Ref(_)))
                         && matches!(dst_kind, ValueType::Unsigned)
                     {
+                        if let Some((kind, res)) =
+                            self.emit_ptr_to_int_cast(mir_bb, dest_ty, &arg, true)
+                        {
+                            return Ok((Some(kind), res));
+                        }
                         let bb_id = self.emit_bb(mir_bb);
                         let orig = arg.clone();
                         let (retype, result) =
@@ -7151,6 +7140,11 @@ impl<'a> Lowering<'a> {
                     if gc_ptr_to_signed(src_kind.as_ref(), &dst_kind)
                         && self.dest_is_plain_signed_int(dest_ty)
                     {
+                        if let Some((kind, res)) =
+                            self.emit_ptr_to_int_cast(mir_bb, dest_ty, &arg, true)
+                        {
+                            return Ok((Some(kind), res));
+                        }
                         let bb_id = self.emit_bb(mir_bb);
                         let orig = arg.clone();
                         let signed = push_cast_ptr_to_int(&mut self.graph, bb_id, arg);
@@ -7865,8 +7859,12 @@ impl<'a> Lowering<'a> {
                 };
                 let unsize_const_byte_str =
                     cast_kind_is_unsize(&kind) && self.operand_is_string_byte_view(&operand);
+                let string_view_byte_ptr_copy = self.is_string_view_byte_ptr_copy(&operand, &ty);
 
                 let v = self.resolve_operand(mir_bb, operand)?;
+                if string_view_byte_ptr_copy {
+                    return Ok((None, v));
+                }
                 // `rbuiltin.py` `gen_cast` reads `v_value.concretetype`: a
                 // `*mut u8` place whose live word is a GC reference is a
                 // `'ref'` source.
@@ -8018,6 +8016,18 @@ impl<'a> Lowering<'a> {
                 {
                     return Ok((Some(op), res));
                 }
+                // `rbuiltin.py` `gen_cast` Ptr → Primitive, same as the
+                // `UnaryOp::Cast` twin: ORIG is the live lltype, so a
+                // `rffi.CCHARP` operand is a pointer although its place type
+                // is not a declared raw owner.
+                if orig_lltype_is_ptr(&v) {
+                    let record_src = src_kind.as_ref().is_some_and(value_type_is_gc_ptr);
+                    if let Some((kind, res)) =
+                        self.emit_ptr_to_int_cast(mir_bb, &ty, &v, record_src)
+                    {
+                        return Ok((Some(kind), res));
+                    }
+                }
                 if let (Some(src), Some(dst)) = (src_int, dst_int)
                     && let Some(lowered) = self.materialize_int_cast(mir_bb, src, dst, v.clone())
                 {
@@ -8068,6 +8078,9 @@ impl<'a> Lowering<'a> {
                 if gc_ptr_to_signed(src_kind.as_ref(), &dst_kind)
                     && self.dest_is_plain_signed_int(&ty)
                 {
+                    if let Some((kind, res)) = self.emit_ptr_to_int_cast(mir_bb, &ty, &v, true) {
+                        return Ok((Some(kind), res));
+                    }
                     let bb_id = self.emit_bb(mir_bb);
                     let orig = v.clone();
                     let signed = push_cast_ptr_to_int(&mut self.graph, bb_id, v);
@@ -11016,6 +11029,11 @@ impl<'a> Lowering<'a> {
     /// `ll_items` (`rlist.py`) of an int or float list is
     /// `Ptr(GcArray(Signed))` / `Ptr(GcArray(Float))`, and GCREF would
     /// erase that array type.
+    ///
+    /// The object header cannot alias the same way: `ItemsBlock` annotates
+    /// as `SomeList`, and the accessor's other return arm is `null_mut()`, a
+    /// classdef-less `SomeInstance`, which `binaryop.py` `union` does not
+    /// join with a list.
     fn items_base_header_as_byte_ptr(&mut self, header: Variable) -> (Option<OpKind>, Variable) {
         if !self
             .mir_local_ty(0)
@@ -11025,6 +11043,20 @@ impl<'a> Lowering<'a> {
         }
         let (kind, gcref) = self.recast_instance_to_gcref(&header);
         (Some(kind), gcref)
+    }
+
+    /// `q = p` / `p as *mut u8` of an `as_ptr` string view: both places are
+    /// `*u8`, and the word is still the `STR` that `ll_stritem_nonneg`
+    /// (`rstr.py`) indexes. `STORE_FAST` (`flowcontext.py`) binds that value
+    /// unchanged; a `CCHARP` of the header is not the first character.
+    pub(in crate::front::mir) fn is_string_view_byte_ptr_copy(
+        &self,
+        operand: &Operand,
+        dest_ty: &TyRef,
+    ) -> bool {
+        tyref_is_raw_u8_ptr(dest_ty, self.llbc)
+            && operand_tyref(operand).is_some_and(|ty| tyref_is_raw_u8_ptr(ty, self.llbc))
+            && self.operand_is_string_byte_view(operand)
     }
 
     /// `rbuiltin.py` `gen_cast` ORIG of a `*u8` place is the live word's
@@ -11581,27 +11613,7 @@ impl<'a> Lowering<'a> {
             .graph
             .alloc_value_var_with_type(crate::model::ConcreteType::Signed);
         self.cast_ptr_to_int_src.insert(word.clone(), arg.clone());
-        let word_op = OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: [
-                    "rpython",
-                    "rtyper",
-                    "lltypesystem",
-                    "lltype",
-                    "cast_ptr_to_int",
-                ]
-                .into_iter()
-                .map(str::to_string)
-                .collect(),
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
-            args: crate::model::call_args(vec![arg.clone()]),
-            result_ty: ValueType::Int,
-        };
+        let word_op = cast_ptr_to_int_kind(arg.clone());
         Some(self.narrow_raw_ptr_word(mir_bb, word_op, word, false, dest_ty))
     }
 
@@ -11661,6 +11673,42 @@ impl<'a> Lowering<'a> {
             result_ty: ValueType::Unsigned,
         };
         Some(self.narrow_raw_ptr_word(mir_bb, word_op, word, true, dest_ty))
+    }
+
+    /// `rbuiltin.py` `gen_cast` of a Ptr ORIG to an integer TGT:
+    /// `cast_ptr_to_int` (Signed), then `gen_cast(..., TGT)`, which is
+    /// `r_uint` for an unsigned word and [`Self::narrow_raw_ptr_word`] for
+    /// another width. `None` when `dest_ty` is not an integer.
+    ///
+    /// `record_src` is a GC source: the word, and a result that still holds
+    /// every address bit, fold back in `p as usize as *mut T`
+    /// (`jtransform.py` `rewrite_op_cast_opaque_ptr`).
+    fn emit_ptr_to_int_cast(
+        &mut self,
+        mir_bb: usize,
+        dest_ty: &TyRef,
+        arg: &Variable,
+        record_src: bool,
+    ) -> Option<(OpKind, Variable)> {
+        let (dst_bytes, unsigned) = int_cast_size_and_sign(dest_ty, self.llbc)?;
+        let (word_op, word) = if unsigned {
+            let bb_id = self.emit_bb(mir_bb);
+            push_ptr_to_unsigned_cast(&mut self.graph, bb_id, arg.clone())
+        } else {
+            let word = self
+                .graph
+                .alloc_value_var_with_type(crate::model::ConcreteType::Signed);
+            (cast_ptr_to_int_kind(arg.clone()), word)
+        };
+        let (kind, res) =
+            self.narrow_raw_ptr_word(mir_bb, word_op, word.clone(), unsigned, dest_ty);
+        if record_src {
+            self.cast_ptr_to_int_src.insert(word, arg.clone());
+            if dst_bytes >= crate::layout::target_word_size() as u64 {
+                self.cast_ptr_to_int_src.insert(res.clone(), arg.clone());
+            }
+        }
+        Some((kind, res))
     }
 
     /// A pointer-to-integer cast yields the machine word. A narrower
@@ -22697,6 +22745,21 @@ pub(in crate::front::mir) fn item_lltype_for_size(
     }
 }
 
+/// `lltype.cast_ptr_to_int(ptr)`, a Signed word.
+fn cast_ptr_to_int_kind(arg: Variable) -> OpKind {
+    OpKind::Call {
+        target: CallTarget::function_path([
+            "rpython",
+            "rtyper",
+            "lltypesystem",
+            "lltype",
+            "cast_ptr_to_int",
+        ]),
+        args: crate::model::call_args(vec![arg]),
+        result_ty: ValueType::Int,
+    }
+}
+
 /// The FunctionPath still names this FunDecl: the path's resolved
 /// `fun_decl_id` is that declaration. A rewritten helper (`ll_vec_*`,
 /// a blanket-`Into` `from`) has a different id, or none.
@@ -22826,33 +22889,13 @@ pub(in crate::front::mir) fn push_cast_ptr_to_int(
     let result = graph.alloc_value_var_with_type(crate::model::ConcreteType::Signed);
     graph.block_mut(bb_id).operations.push(SpaceOperation {
         result: Some(result.clone()),
-        kind: OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: [
-                    "rpython",
-                    "rtyper",
-                    "lltypesystem",
-                    "lltype",
-                    "cast_ptr_to_int",
-                ]
-                .into_iter()
-                .map(str::to_string)
-                .collect(),
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
-            args: crate::model::call_args(vec![arg]),
-            result_ty: ValueType::Int,
-        },
+        kind: cast_ptr_to_int_kind(arg),
     });
     result
 }
 
-/// The integer word of an int-banked value. `history.py` `getkind` of
-/// `rffi.CCHARP` is `'int'`, but its annotation is `SomePtr`, which `r_uint` /
+/// The integer word of an int-banked value. `history.py` `getkind` of a raw
+/// `Ptr` is `'int'`, but its annotation is `SomePtr`, which `r_uint` /
 /// `intmask` / `cast_int_to_ptr` do not take: `rbuiltin.py` `gen_cast` of a
 /// Ptr origin emits `cast_ptr_to_int` first. Any other value is returned as
 /// is.
@@ -22861,7 +22904,7 @@ pub(in crate::front::mir) fn address_word(
     bb_id: BlockId,
     v: Variable,
 ) -> Variable {
-    if v.concretetype().as_ref().is_some_and(lltype_is_ccharp) {
+    if orig_lltype_is_ptr(&v) {
         push_cast_ptr_to_int(graph, bb_id, v)
     } else {
         v

@@ -1,8 +1,7 @@
 //! A byte pointer whose value is `rffi.CCHARP` (or the `STR` an `as_ptr`
 //! returned) is annotated `SomePtr`. `rbuiltin.py` `gen_cast` turns it into
-//! an integer with `cast_ptr_to_int` before `r_uint` / `intmask`, and into
-//! another pointer without an integer. `raw_store` takes the address, not a
-//! GC pointer.
+//! an integer with `cast_ptr_to_int` before `r_uint` / `intmask` /
+//! `cast_int_to_ptr`, and `raw_store` takes that address, not a GC pointer.
 
 use crate::common::{MODULE_LLBC, OBJECT_LLBC, load_llbc, lower_named};
 use majit_translate::{
@@ -77,27 +76,10 @@ fn byte_pointer_parameter_as_usize_is_cast_ptr_to_int_first() {
 }
 
 #[test]
-fn zeroed_byte_allocation_as_struct_pointer_is_one_pointer_cast() {
+fn zeroed_byte_allocation_as_struct_pointer_is_cast_ptr_to_int_first() {
     let graph = lower_named(load_llbc(OBJECT_LLBC), "gc_storage::malloc_raw_zeroed")
         .expect("lower malloc_raw_zeroed");
-    let casts = path_calls(&graph, "cast");
-    let [args] = casts.as_slice() else {
-        panic!("expected one rffi.cast:\n{}", graph.dump());
-    };
-    assert!(
-        args.last()
-            .and_then(|arg| arg.as_variable())
-            .is_some_and(is_pointer),
-        "rffi.cast takes the byte pointer itself:\n{}",
-        graph.dump()
-    );
-    for leaf in ["cast_ptr_to_int", "cast_int_to_ptr"] {
-        assert!(
-            path_calls(&graph, leaf).is_empty(),
-            "Ptr -> Ptr passes through an integer:\n{}",
-            graph.dump()
-        );
-    }
+    assert_eq!(path_calls(&graph, "cast_int_to_ptr").len(), 1);
     assert_integer_casts_take_integers(&graph);
 }
 
