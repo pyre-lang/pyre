@@ -14212,6 +14212,22 @@ fn lower_unstructured_body(
             &lo.graph,
             &lo.lowlevel_payload_recasts,
         );
+        // The carrier rewrites below give a rewired call a fresh result, so tie each
+        // `map_err` site to its call first. Fused rbigint sites are gone; skip
+        // them so the generic rewrite does not bind a leftover `map_err` in
+        // the same body.
+        let remaining_map_err: Vec<_> = lo
+            .result_map_err_sites
+            .iter()
+            .filter(|site| {
+                fused_rbigint_map_err
+                    .iter()
+                    .all(|fused| fused != &site.result_var)
+            })
+            .cloned()
+            .collect();
+        let bound_map_err_sites =
+            crate::front::result_map_err::bind_result_map_err_sites(&lo.graph, remaining_map_err);
         // Carrier `unwrap_or` / `expect` / `unwrap` fuse onto the call's
         // `LastException` join (`try/except OperationError`, or the implicit
         // `AssertionError` panic for `core` `Result::expect`) before
@@ -14316,22 +14332,10 @@ fn lower_unstructured_body(
         }
         // After result_exc: the dest-is-carrier call block now has
         // LastException. Err calls the mapper and raises; a declined
-        // site stays the extracted helper graph. Fused rbigint map_err
-        // sites are gone; skip them so the generic rewrite does not
-        // bind a leftover `map_err` in the same body.
-        let remaining_map_err: Vec<_> = lo
-            .result_map_err_sites
-            .iter()
-            .filter(|site| {
-                fused_rbigint_map_err
-                    .iter()
-                    .all(|fused| fused != &site.result_var)
-            })
-            .cloned()
-            .collect();
+        // site stays the extracted helper graph.
         let result_map_err_rewritten = crate::front::result_map_err::rewire_result_map_err_sites(
             &mut lo.graph,
-            &remaining_map_err,
+            bound_map_err_sites,
         ) + rbigint_map_err_fused;
 
         if result_exc_callee {

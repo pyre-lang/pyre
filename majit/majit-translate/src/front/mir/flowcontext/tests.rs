@@ -616,6 +616,13 @@ fn branch_adt_ty(def_id: u64, args: &[serde_json::Value]) -> TyRef {
 }
 
 fn branch_graph(payloads: crate::model::ResultBranchPayloads) -> FunctionGraph {
+    branch_graph_on("core::result::Result", payloads)
+}
+
+fn branch_graph_on(
+    receiver_root: &str,
+    payloads: crate::model::ResultBranchPayloads,
+) -> FunctionGraph {
     let mut graph = FunctionGraph::new("result_branch_payload");
     let entry = graph.startblock;
     let operand = graph
@@ -625,7 +632,7 @@ fn branch_graph(payloads: crate::model::ResultBranchPayloads) -> FunctionGraph {
         .push_op_var(
             entry,
             OpKind::Call {
-                target: CallTarget::method("branch", Some("core::result::Result".into()))
+                target: CallTarget::method("branch", Some(receiver_root.into()))
                     .with_branch_payloads(payloads),
                 args: vec![LinkArg::Value(operand)],
                 result_ty: ValueType::Ref(Some("core::ops::control_flow::ControlFlow".into())),
@@ -1017,6 +1024,7 @@ fn result_branch_break_pos0_uses_ensured_variant_struct_id() {
         "Break layout {break_row:?}"
     );
     let payloads = crate::model::ResultBranchPayloads {
+        result_owner: None,
         ok: super::adt_variant_payload_type(&result_ty, "Ok", &llbc, &tombstoned, &gc, &raw, None),
         err: super::adt_variant_payload_type(
             &result_ty,
@@ -1649,6 +1657,7 @@ fn enum_variant_vec_u8_payload_gets_two_field_layout_and_owner_id() {
     );
 
     let payloads = crate::model::ResultBranchPayloads {
+        result_owner: None,
         ok: super::adt_variant_payload_type(&result_ty, "Ok", &llbc, &tombstoned, &gc, &raw, None),
         err: super::adt_variant_payload_type(
             &result_ty,
@@ -2034,6 +2043,47 @@ fn result_branch_break_of_infallible_result_builds_err() {
         err_owners.iter().any(|owner| owner == &write_owner),
         "Err ctor owner_path must be the Break payload Result, got {err_owners:?} want {write_owner}"
     );
+}
+
+/// A `?` on a local `Result` names its receiver by the bare leaf. The stamped
+/// owner identifies the type; without one the leaf could be any enum.
+#[test]
+fn result_branch_match_takes_the_owner_from_the_stamp() {
+    let owner = "core::result::Result<(),PyError>";
+    let is_branch = |op: &SpaceOperation| {
+        matches!(
+            &op.kind,
+            OpKind::Call { target: CallTarget::Method { name, .. }, .. } if name == "branch"
+        )
+    };
+    for (stamped, lowered) in [(Some(owner), true), (None, false)] {
+        let mut graph = branch_graph_on(
+            "Result",
+            crate::model::ResultBranchPayloads {
+                result_owner: stamped.map(str::to_string),
+                err: Some(ValueType::Ref(None)),
+                break_ty: Some(ValueType::Ref(None)),
+                ..Default::default()
+            },
+        );
+        super::lower_result_branch_to_control_flow(&mut graph);
+        let ops: Vec<&SpaceOperation> = graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .collect();
+        assert_eq!(!ops.iter().any(|op| is_branch(op)), lowered);
+        let discriminant_owners: Vec<Option<&str>> = ops
+            .iter()
+            .filter_map(|op| match &op.kind {
+                OpKind::FieldRead { field, .. } if field.name == "__discriminant" => {
+                    Some(field.owner_root.as_deref())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(discriminant_owners, stamped.map(Some).as_slice());
+    }
 }
 
 #[test]

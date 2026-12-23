@@ -3007,7 +3007,7 @@ pub(in crate::front::mir) fn is_str_builder_seed_owner(owner: Option<&str>) -> b
 /// [`owned_builder_dest_locals`] and [`is_fresh_str_builder`] admit any
 /// single definition of an owned `Wtf8Buf` / `String`.  Builder mode still
 /// requires the unique definition to be one of these leaves
-/// ([`single_def_is_str_builder_ctor`]), and the ctor rewrite arm reads the
+/// ([`single_def_str_builder_ctor`]), and the ctor rewrite arm reads the
 /// same leaf to choose the `StringBuilder` marker's arguments.  One set,
 /// so those two cannot disagree about which leaf constructs a buffer.
 pub(in crate::front::mir) fn is_str_builder_ctor(leaf: Option<&str>) -> bool {
@@ -4486,18 +4486,18 @@ pub(in crate::front::mir) fn accumulator_materialization_site_count(
     moves
 }
 
-/// Whether the unique definition of local `c` is an [`is_str_builder_ctor`]
-/// call.  [`is_fresh_str_builder`] no longer requires a constructor: a call
-/// result or a `?` payload move is one definition of an owned buffer.
-/// Builder mode still does, because the ctor rewrite arm replaces that
-/// defining call with `__majit_stringbuilder_new`.
-pub(in crate::front::mir) fn single_def_is_str_builder_ctor(
+/// The [`is_str_builder_ctor`] leaf that is the unique definition of local
+/// `c`, or `None`.  [`is_fresh_str_builder`] no longer requires a
+/// constructor: a call result or a `?` payload move is one definition of an
+/// owned buffer.  Builder mode still does, because the ctor rewrite arm
+/// replaces that defining call with `__majit_stringbuilder_new`.
+pub(in crate::front::mir) fn single_def_str_builder_ctor(
     body: &Unstructured,
     llbc: &Llbc,
     c: usize,
-) -> bool {
+) -> Option<&'static str> {
     let mut defs = 0usize;
-    let mut ctor = false;
+    let mut ctor = None;
     let forward_blocks = forward_reachable_mask(llbc, body);
     for (bb_idx, bb) in body.body().iter().enumerate() {
         if !forward_blocks[bb_idx] {
@@ -4507,7 +4507,7 @@ pub(in crate::front::mir) fn single_def_is_str_builder_ctor(
             if let Ok(StmtKind::Assign(place, _)) = st.stmt_kind_ref()
                 && matches!(place.kind, PlaceKind::Local(i) if i as usize == c)
             {
-                return false;
+                return None;
             }
         }
         if let Ok(TermKind::Call { call, .. }) = bb.term_ref(llbc)
@@ -4515,12 +4515,12 @@ pub(in crate::front::mir) fn single_def_is_str_builder_ctor(
         {
             defs += 1;
             if defs > 1 {
-                return false;
+                return None;
             }
-            ctor = is_str_builder_ctor(wtf8buf_method_leaf(llbc, call));
+            ctor = wtf8buf_method_leaf(llbc, call);
         }
     }
-    defs == 1 && ctor
+    ctor.filter(|_| is_str_builder_ctor(ctor))
 }
 
 /// Whether fresh accumulator local `c` should lift to a real RPython
@@ -4528,9 +4528,12 @@ pub(in crate::front::mir) fn single_def_is_str_builder_ctor(
 ///
 /// * an owned single-def `Wtf8Buf` / `String` ([`is_fresh_str_builder`]),
 /// * whose unique definition is a buffer constructor
-///   ([`single_def_is_str_builder_ctor`]) — a non-constructor definition is
+///   ([`single_def_str_builder_ctor`]) — a non-constructor definition is
 ///   an already-built string, and the ctor rewrite would replace that
 ///   producer with `__majit_stringbuilder_new`,
+/// * at least one append when that constructor carries the initial string
+///   (`from_string` / `to_wtf8_buf`): with none, the value is that string
+///   (`space.newtext(s)` wraps `s`), and no builder exists,
 /// * every borrow of `c` an append, a string-family identity view, or a
 ///   `mem::take` ([`clean_accumulator_ref_temps`]), and
 /// * at least one terminal consumption
@@ -4558,8 +4561,11 @@ pub(in crate::front::mir) fn is_builder_mode_accumulator(
         return hit;
     }
     let result = is_fresh_str_builder(cache, body, llbc, c)
-        && single_def_is_str_builder_ctor(body, llbc, c)
-        && clean_accumulator_ref_temps(cache, body, llbc, c).is_some()
+        && single_def_str_builder_ctor(body, llbc, c).is_some_and(|ctor| {
+            let seeded = matches!(ctor, "from_string" | "to_wtf8_buf");
+            clean_accumulator_ref_temps(cache, body, llbc, c)
+                .is_some_and(|appends| !seeded || !appends.is_empty())
+        })
         && accumulator_materialization_site_count(cache, body, llbc, c) >= 1;
     if c < cache.n() {
         cache.builder.borrow_mut()[c] = Some(result);

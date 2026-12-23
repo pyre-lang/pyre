@@ -265,8 +265,13 @@ pub use majit_jitcode::rclass::ImmutableRank;
 /// `ensure_enum_variant_instance_layout` registered for those variants
 /// (`rclass.py` `getinstancerepr`); the match writes every field op
 /// against that id.
+///
+/// `result_owner` is the receiver's own `Result` instantiation. The call's
+/// `receiver_root` can be the bare leaf `Result`, which names no type.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub struct ResultBranchPayloads {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_owner: Option<String>,
     pub ok: Option<ValueType>,
     pub err: Option<ValueType>,
     pub continue_ty: Option<ValueType>,

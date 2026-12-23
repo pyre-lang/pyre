@@ -5423,7 +5423,7 @@ impl<'a> Lowering<'a> {
                 }
                 // Builder-mode ctor. In the canonical builder-form lowering, the
                 // single definition of a builder-mode accumulator is a
-                // constructor call ([`single_def_is_str_builder_ctor`],
+                // constructor call ([`single_def_str_builder_ctor`],
                 // required on top of the owned single-def rule in
                 // [`is_fresh_str_builder`]).  That call mints the
                 // `StringBuilder` once via the `__majit_stringbuilder_new`

@@ -65466,6 +65466,100 @@ fn owned_ctor_push_str_move_paints_stringbuilder_and_str() {
     );
 }
 
+/// `let buf = Wtf8Buf::from_string(s); return buf` appends nothing, so `buf`
+/// is `s` itself. The same constructor followed by an append is a builder.
+#[test]
+fn a_seeded_buffer_is_a_builder_only_when_something_is_appended() {
+    let wtf8 = wtf8_adt();
+    let unit = unit_ty();
+    let borrow = ref_wtf8("Mut");
+    let from_string_decl = json!({
+        "def_id": 1,
+        "item_meta": str_builder_meta(vec![
+            ident_seg("rustpython_wtf8"),
+            ident_seg("Wtf8Buf"),
+            wtf8buf_impl_seg(),
+            ident_seg("from_string"),
+        ], false),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [wtf8.clone()],
+            "output": wtf8.clone()
+        },
+        "body": "Opaque"
+    });
+    let lower = |name: &str, appends: bool| {
+        let mut blocks = vec![bb(
+            vec![],
+            call_term(
+                1,
+                vec![move_op(place_of(1, &wtf8))],
+                place_of(2, &wtf8),
+                1,
+                if appends { 3 } else { 2 },
+            ),
+        )];
+        if appends {
+            blocks.push(bb(
+                vec![assign_stmt(
+                    place_of(3, &borrow),
+                    ref_rvalue(place_of(2, &wtf8), "Mut"),
+                )],
+                call_term(
+                    2,
+                    vec![move_op(place_of(3, &borrow)), const_char_op("%")],
+                    place_of(4, &unit),
+                    2,
+                    3,
+                ),
+            ));
+        }
+        blocks.push(bb(
+            vec![assign_stmt(
+                place_of(0, &wtf8),
+                use_move(place_of(2, &wtf8)),
+            )],
+            json!("Return"),
+        ));
+        blocks.push(bb(vec![], json!("UnwindResume")));
+        lower_owned_concat(
+            name,
+            vec![wtf8buf_decl()],
+            vec![
+                subject_decl(
+                    name,
+                    1,
+                    vec![wtf8.clone()],
+                    wtf8.clone(),
+                    vec![
+                        local_of(0, &wtf8),
+                        local_of(1, &wtf8),
+                        local_of(2, &wtf8),
+                        local_of(3, &borrow),
+                        local_of(4, &unit),
+                    ],
+                    blocks,
+                ),
+                from_string_decl.clone(),
+                push_char_decl(),
+            ],
+        )
+    };
+    let markers = [
+        crate::runtime_names::shims::STRINGBUILDER_NEW,
+        crate::runtime_names::shims::STRINGBUILDER_APPEND,
+        crate::runtime_names::shims::STRINGBUILDER_BUILD,
+    ];
+    let wrap = lower("seed_only", false);
+    for leaf in markers.into_iter().chain(["from_string"]) {
+        assert!(!has_path_leaf(&wrap, leaf), "{leaf}: {wrap:#?}");
+    }
+    let built = lower("seed_then_push", true);
+    for leaf in markers {
+        assert!(has_path_leaf(&built, leaf), "{leaf}: {built:#?}");
+    }
+}
+
 /// `Wtf8Buf::new(); buf.push_str(s); buf.as_bytes()` — a Shared identity
 /// view is `ll_build` (`AbstractStringBuilderRepr.rtype_method_build`),
 /// not an escape that residualizes `push_str`.

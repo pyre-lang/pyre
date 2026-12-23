@@ -1569,6 +1569,7 @@ impl<'a> Lowering<'a> {
         // `Ok(Infallible)` is uninhabited; the translator does not
         // collapse the kind to `E`.
         let payloads = crate::model::ResultBranchPayloads {
+            result_owner: self.resolve_result_owners(recv_ty).map(|owners| owners.0),
             ok: adt_variant_payload_type(
                 recv_ty,
                 "Ok",
