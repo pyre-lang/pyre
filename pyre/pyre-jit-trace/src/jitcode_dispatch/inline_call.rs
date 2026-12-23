@@ -10782,7 +10782,7 @@ pub(crate) fn walker_ec_leave(
 /// while leaving that copy behind.
 pub(crate) fn abandon_entered_frame(
     ctx: &mut TraceCtx,
-    concrete_frame: *mut pyre_interpreter::PyFrame,
+    mut concrete_frame: *mut pyre_interpreter::PyFrame,
     concrete_ec: *mut pyre_interpreter::PyExecutionContext,
 ) {
     if concrete_frame.is_null() || concrete_ec.is_null() {
@@ -10793,11 +10793,17 @@ pub(crate) fn abandon_entered_frame(
         let concrete_f_backref = (*concrete_frame).f_backref;
         (*concrete_ec).set_topframeref(concrete_f_backref);
         if (*concrete_frame).escaped() {
+            // Each force can materialize a frame, which allocates and can move
+            // the leaving frame and its vref.
+            let pinned_frame = pin_frame_chain_ptr(concrete_frame);
+            let pinned_frame_vref = pin_frame_chain_ptr(frame_vref);
             let f_back = (*concrete_frame).get_f_back();
             if !f_back.is_null() {
                 (*f_back).mark_as_escaped();
             }
+            let frame_vref = live_frame_chain_ptr(pinned_frame_vref.as_ref(), frame_vref);
             let _ = pyre_interpreter::executioncontext::force_vref(frame_vref);
+            concrete_frame = live_frame_chain_ptr(pinned_frame.as_ref(), concrete_frame);
         }
     }
     ctx.discard_innermost_virtualref_if_frame(concrete_frame as usize);

@@ -435,7 +435,7 @@ impl VirtualRefInfo {
         force_now: impl FnOnce(*mut JitVirtualRef),
     ) -> Result<GCREF, InvalidVirtualRef> {
         unsafe {
-            let vref = &mut *(vref_ptr as *mut JitVirtualRef);
+            let mut vref = &mut *(vref_ptr as *mut JitVirtualRef);
             let token = vref.virtual_token;
             if token != TOKEN_NONE {
                 if token == token_tracing_rescall() {
@@ -449,7 +449,12 @@ impl VirtualRefInfo {
                     // delegate to the cpu/descr force_now sequence,
                     // then assert post-conditions on the writeback.
                     debug_assert!(vref.forced.is_null());
+                    // `force_now` allocates the virtual it materialises, so it
+                    // can move the vref: hold it in a root and read the
+                    // writeback at its current address.
+                    let pin = pin_owned_gcref(vref_ptr);
                     force_now(vref);
+                    vref = &mut *(live_pinned_gcref(pin.as_ref(), vref_ptr) as *mut JitVirtualRef);
                     debug_assert_eq!(vref.virtual_token, TOKEN_NONE);
                     debug_assert!(!vref.forced.is_null());
                 }
