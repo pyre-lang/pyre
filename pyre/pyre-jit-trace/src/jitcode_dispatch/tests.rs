@@ -649,6 +649,7 @@ fn every_continuation_parent_carries_the_pending_result_placeholder() {
         crate::operator_continuation::OperatorTail::BinopLast,
         crate::operator_continuation::OperatorTail::Len,
         crate::operator_continuation::OperatorTail::Truth,
+        crate::operator_continuation::OperatorTail::Bool,
     ] {
         let parent = operator_continuation_parent_frame(tail, None).expect("tail installs");
         let expected = if tail.has_receiver() { 2 } else { 1 };
@@ -1303,6 +1304,7 @@ fn operator_tail_exception_snapshot_keeps_the_residual_answer() {
     for (tail, ty) in [
         (OperatorTail::Len, Type::Ref),
         (OperatorTail::Truth, Type::Int),
+        (OperatorTail::Bool, Type::Ref),
     ] {
         let mut tc = TraceCtx::for_test_types(&[ty]);
         let answer = match ty {
@@ -16980,8 +16982,24 @@ fn range_new_stop_jitcode_is_the_descr_new_leaf() {
 #[test]
 fn build_iterators_from_args_jitcode_is_the_descr_new_leaf() {
     // `functional.py build_iterators_from_args` (`@jit.look_inside_iff`
-    // length<=2). `specialize.rs ZIP_NEW_DESCENT` records this body;
-    // `space.iter` is the type dispatch, then `w_zip_allocate` boxes.
+    // length<=2). `specialize.rs ZIP_NEW_DESCENT` enters
+    // `w_zip_new_from_args`, which calls this body and then boxes through
+    // `w_zip_allocate`. `space.iter` is the type dispatch.
+    let new =
+        crate::jitcode_runtime::pathed_jitcode("pyre_interpreter::builtins::w_zip_new_from_args")
+            .expect("w_zip_new_from_args must be a discovered jitcode");
+    let new_ops: Vec<&str> = crate::jitcode_runtime::decoded_ops(&new.code)
+        .map(|op| op.opname)
+        .collect();
+    assert_eq!(new.calldescr().result_type, 'r', "ops={new_ops:?}");
+    assert!(
+        new_ops
+            .iter()
+            .filter(|op| op.starts_with("inline_call_"))
+            .count()
+            >= 2,
+        "w_zip_new_from_args must look inside both steps; ops={new_ops:?}"
+    );
     let zip = crate::jitcode_runtime::pathed_jitcode(
         "pyre_interpreter::builtins::_orig_build_iterators_from_args",
     )
