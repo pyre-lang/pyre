@@ -97,9 +97,10 @@ def _age_out_of_nursery():
     # moves a young object inside the failure burst splits the count, and
     # `decay_all_counters` (counter.py invoke_after_minor_collection) then
     # decides whether a TY_NONE guard's second `must_compile` compiles a
-    # bridge. cranelift core has no gc; 600 discarded ~16 KB tuples (below
-    # large_object_threshold) exceed an 8 MB nursery without compiling
-    # (loop threshold 1039).
+    # bridge. cranelift core has no gc; 2100 discarded ~16 KB tuples (below
+    # large_object_threshold) are the same eight minors at check.py's 4 MB
+    # nursery. 600 were two, and left `run_rec`'s failure burst on a decay
+    # boundary. Three per iteration keep the loop below the threshold of 1039.
     try:
         import gc as _gc
         # Eight minors: one leaves a 1 MB run's `run_rec` compile on a
@@ -113,7 +114,9 @@ def _age_out_of_nursery():
     except ImportError:
         pass
     i = 0
-    while i < 600:
+    while i < 700:
+        dropped = (None,) * 2000
+        dropped = (None,) * 2000
         dropped = (None,) * 2000
         i += 1
 

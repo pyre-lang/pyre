@@ -855,8 +855,15 @@ pub(crate) fn publish_residual_call_exception(obj: PyObjectRef) {
 fn memoise_error_carrier(error: &mut pyre_interpreter::PyError) -> PyObjectRef {
     let roots = pyre_object::gc_roots::push_roots();
     let slot = error.pin(&roots);
-    let _ = error.to_exc_object();
+    let w_value = error.to_exc_object();
     error.reload(&roots, slot);
+    // The materialisation raised MemoryError and published it. The caller
+    // propagates the returned carrier, so the published cell is consumed.
+    if w_value.is_null() {
+        let carrier = pyre_interpreter::runtime_ops::rpyexc_fetch_exception();
+        *error = pyre_interpreter::PyError::from_raw(carrier);
+        return carrier;
+    }
     debug_assert!(!unsafe { (*error.as_raw()).exc_object }.is_null());
     error.as_raw() as PyObjectRef
 }
@@ -3855,7 +3862,13 @@ pub fn blackhole_resume_via_rd_numb<'df>(
                 release_bh_rd(bh);
                 let Some(mut caller_bh) = caller else {
                     drain_backend_jit_exc();
-                    return BlackholeResult::ExitFrameWithExceptionRef(err);
+                    // The interpreter takes this error. `pyopcode.py
+                    // handle_asynchronous_error`: the low-level MemoryError
+                    // becomes a fresh `OperationError(w_MemoryError,
+                    // w_None)`; an ordinary carrier is the same object.
+                    return BlackholeResult::ExitFrameWithExceptionRef(
+                        pyre_interpreter::pyerror_from_rpyexc_value(roots.get(exc_slot)),
+                    );
                 };
                 caller_bh.last_opcode_position = caller_bh.position;
                 if caller_bh.handle_exception_in_frame(exc_value) {

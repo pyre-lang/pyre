@@ -121,9 +121,32 @@ pub fn raise_type_error(
     }
 }
 
+/// [`type_error_oefmt`] for a format literal with one `%T`: the deferred
+/// `OpErrFmt`, called through `majit_macros::split_valuefmt!`.
+pub(crate) fn type_error_oefmt_single_t(
+    w_obj: PyObjectRef,
+    fmt_code: u8,
+    xstring0: &'static str,
+    xstring1: &'static str,
+) -> crate::PyError {
+    let w_type =
+        crate::typedef::gettypeobject(&pyre_object::interp_exceptions::EXC_TYPE_ERROR_TYPE);
+    let mut err = crate::error::oefmt_single_t(
+        w_type,
+        w_obj as pyre_object::gc_hook::GCREF,
+        fmt_code,
+        xstring0,
+        xstring1,
+    );
+    if w_type.is_null() {
+        err.set_kind(crate::PyErrorKind::TypeError);
+    }
+    err
+}
+
 /// `oefmt` of the TypeError class. Before `init_typeobjects` the class is
 /// null and `oefmt` reports `RuntimeError`; the carrier stays `TypeError`.
-pub(crate) fn type_error_oefmt(valuefmt: &'static str, args: &[FmtArg<'_>]) -> crate::PyError {
+fn type_error_oefmt(valuefmt: &'static str, args: &[FmtArg<'_>]) -> crate::PyError {
     let w_type =
         crate::typedef::gettypeobject(&pyre_object::interp_exceptions::EXC_TYPE_ERROR_TYPE);
     let mut err = crate::error::oefmt(w_type, valuefmt, args);
@@ -469,11 +492,10 @@ pub fn combine_starargs_wrapped(
                     star_slot,
                 ))
             {
-                Err(type_error_oefmt(
+                Err(majit_macros::split_valuefmt!(
+                    type_error_oefmt_single_t(),
                     "Value after * must be an iterable, not %T",
-                    &[FmtArg::Obj(pyre_object::gc_roots::shadow_stack_get(
-                        star_slot,
-                    ))],
+                    pyre_object::gc_roots::shadow_stack_get(star_slot),
                 ))
             } else {
                 Err(e)
@@ -687,11 +709,10 @@ pub fn combine_starstarargs_wrapped(
                 // function-name prefix. `raise_type_error` in
                 // `argument.py` prefixes `"%s " + msg`. Evidence:
                 // `lib-python/3/test/pickletester.py` `test_bad_newobj_ex_args`.
-                return Err(type_error_oefmt(
+                return Err(majit_macros::split_valuefmt!(
+                    type_error_oefmt_single_t(),
                     "Value after ** must be a mapping, not %T",
-                    &[FmtArg::Obj(pyre_object::gc_roots::shadow_stack_get(
-                        root_base,
-                    ))],
+                    pyre_object::gc_roots::shadow_stack_get(root_base),
                 ));
             }
             Err(e) => return Err(e),
@@ -699,11 +720,10 @@ pub fn combine_starstarargs_wrapped(
         let w_keys = match crate::call::call_function_impl_result(w_keys_meth, &[]) {
             Ok(w) => w,
             Err(e) if e.kind == crate::PyErrorKind::AttributeError => {
-                return Err(type_error_oefmt(
+                return Err(majit_macros::split_valuefmt!(
+                    type_error_oefmt_single_t(),
                     "Value after ** must be a mapping, not %T",
-                    &[FmtArg::Obj(pyre_object::gc_roots::shadow_stack_get(
-                        root_base,
-                    ))],
+                    pyre_object::gc_roots::shadow_stack_get(root_base),
                 ));
             }
             Err(e) => return Err(e),

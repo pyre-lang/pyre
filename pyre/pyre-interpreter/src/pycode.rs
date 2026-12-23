@@ -590,7 +590,8 @@ pub const _immutable_fields_Signature: &str =
 /// promotes `self.pycode` and then reads that pointer; listing it here makes
 /// the read a constant, the same way `co_code` and `co_varnames` are
 /// immutable on `PyCode`. `co_names_w[*]` is the interned name table filled
-/// in `PyCode.__init__`; `getname_w` is a plain item read. The body's name
+/// in `PyCode.__init__`; `getname_w` is a plain item read. `co_varnames[*]`
+/// holds the unwrapped names. The body's name
 /// tables and kind bytes are [`_immutable_fields_CodeObject`]. `source_path`
 /// stays mutable (`fix_code_filenames`).
 ///
@@ -792,8 +793,13 @@ pub struct PyCode {
     /// co_varnames[*]`). `getlocalvarname(index)` (`pyopcode.py`) is
     /// `self.getcode().co_varnames[index]`.
     ///
-    /// Interned in `PyCode.__init__` the same way `co_names_w` is. An empty
-    /// `varnames` list still gets a zero-length array — never null.
+    /// Each slot is an rstr `STR` payload (`UnicodeValueStorage`), not a
+    /// wrapped object: `PyCode.__init__` wraps and interns `co_names_w` only,
+    /// and `co_varnames` is the plain list of interpreter strings. An
+    /// app-level reader wraps the names (`fget_co_varnames`). The array
+    /// has the item type of `co_names_w`; the collector finds the payload's
+    /// type in its own header. An empty `varnames` list still gets a
+    /// zero-length array — never null.
     pub co_varnames: *mut FixedObjectArray,
     /// `pycode.py self.co_qualname = qualname` realized as one shared
     /// wrapped object.
@@ -1569,9 +1575,9 @@ fn w_code_new_owned(
             .names
             .len()
     };
-    // `pycode.py` `PyCode.__init__` stores `co_varnames` as the interned
-    // locals table `getlocalvarname` indexes. Marshal already interned
-    // those strings in localsplus order after `co_names`.
+    // `pycode.py` `PyCode.__init__` stores `co_varnames` as the list of
+    // interpreter strings `getlocalvarname` indexes. Marshal hands the
+    // wrapped names in localsplus order after `co_names`.
     let varnames_len = if !code_ptr_aligned {
         0
     } else {
@@ -1812,8 +1818,8 @@ fn w_code_new_owned(
             pyre_object::gc_roots::shadow_stack_get(names_slot) as *mut FixedObjectArray;
         unsafe { (*names_table).set_ref(index, realized) };
     }
-    // `pycode.py` `co_varnames[*]`: interned locals, empty list → zero-length
-    // array, never null.
+    // `pycode.py` `self.co_varnames = varnames`: the names stay unwrapped.
+    // Empty list → zero-length array, never null.
     let varnames_table = unsafe { alloc_co_consts_array(varnames_len) };
     if varnames_table.is_null() {
         return Err(code_new_memory_error());
@@ -1823,21 +1829,23 @@ fn w_code_new_owned(
     for index in 0..varnames_len {
         let prebuilt =
             interned_varnames.map(|slots| pyre_object::gc_roots::shadow_stack_get(slots[index]));
-        let realized = match prebuilt {
+        let varname = match prebuilt {
+            // The wrapped string's own payload; no copy.
             Some(obj) if !obj.is_null() => unsafe {
-                pyre_object::unicodeobject::intern_existing_str(obj)
+                pyre_object::unicodeobject::w_str_storage(obj)
             },
             _ => {
                 let code_ref = unsafe { &*(code_ptr as *const crate::CodeObject) };
-                pyre_object::unicodeobject::intern_str_value(code_ref.varnames[index].as_ref())
+                let name: &str = code_ref.varnames[index].as_ref();
+                pyre_object::unicodeobject::alloc_utf8_payload(name.as_bytes(), true)
             }
         };
-        if realized.is_null() && pyre_object::gc_hook::gc_alloc_failed_pending() {
+        if varname.is_null() {
             return Err(code_new_memory_error());
         }
         let varnames_table =
             pyre_object::gc_roots::shadow_stack_get(varnames_slot) as *mut FixedObjectArray;
-        unsafe { (*varnames_table).set_ref(index, realized) };
+        unsafe { (*varnames_table).set_ref(index, varname as PyObjectRef) };
     }
     let table = unsafe { alloc_co_consts_array(consts_len) };
     if table.is_null() {
@@ -1918,14 +1926,15 @@ pub fn box_code_object(code: crate::CodeObject) -> crate::PyResult {
     box_code_object_with_hidden_applevel(code, false)
 }
 
-/// [`box_code_object`] when marshal already interned `co_names` (and,
-/// when the slice is long enough, `co_varnames`).
+/// [`box_code_object`] when marshal already produced the strings of
+/// `co_names` (and, when the slice is long enough, of `co_varnames`).
 ///
 /// `name_slots` are shadow-stack indices of those interned strings, in
 /// `co_names` order, then `co_varnames` when marshal produced localsplus
 /// after names. `pycode.py` `PyCode.__init__` would call
-/// `new_interned_str` on the same characters; a slot that is already that
-/// interned object is stored as-is. Compiler-boundary constants stay empty
+/// `new_interned_str` on the characters of `co_names`; a slot that is already
+/// that interned object is stored as-is. `co_varnames` takes the payload of
+/// each slot's string. Compiler-boundary constants stay empty
 /// so the caller can store the decoded objects (`w_code_fill_wrapped_consts`).
 pub fn box_code_object_with_interned_name_slots(
     code: crate::CodeObject,
@@ -2376,34 +2385,28 @@ pub(crate) unsafe fn w_code_fill_wrapped_consts(obj: PyObjectRef, constants: &[P
     }
 }
 
+/// Copy the slots of one `PyCode` table into the same table of another. A null
+/// source slot leaves the destination slot alone. `FixedObjectArray::set_ref`'s
+/// barrier is not a collection point, so neither table needs a root.
+unsafe fn copy_code_slots(dst: *mut FixedObjectArray, src: *mut FixedObjectArray) {
+    let (dst, src) = unsafe { (&mut *dst, &*src) };
+    for index in 0..dst.len().min(src.len()) {
+        let value = src.load_atomic(index, std::sync::atomic::Ordering::Acquire);
+        if !value.is_null() {
+            dst.set_ref(index, value);
+        }
+    }
+}
+
 /// Preserve the existing wrapped constant array when `code.replace()` changes
 /// fields other than `co_consts`. PyPy copies its already-wrapped list; pyre
 /// copies those same eager slot identities into the newly built wrapper.
 unsafe fn w_code_copy_const_slots(dst: PyObjectRef, src: PyObjectRef) {
-    let roots = pyre_object::gc_roots::push_roots();
-    let root_base = roots.publish(&[dst, src]);
-    roots.normalize(root_base, 2);
-    let dst = roots.get(root_base);
-    let src = roots.get(root_base + 1);
-    let dst_code = unsafe { &*(dst as *const PyCode) };
-    let src_code = unsafe { &*(src as *const PyCode) };
-    if dst_code.co_consts_w.is_null() || src_code.co_consts_w.is_null() {
+    let (dst, src) = unsafe { (&*(dst as *const PyCode), &*(src as *const PyCode)) };
+    if dst.co_consts_w.is_null() || src.co_consts_w.is_null() {
         return;
     }
-    let n = unsafe {
-        (&*dst_code.co_consts_w)
-            .len()
-            .min((&*src_code.co_consts_w).len())
-    };
-    for index in 0..n {
-        let src_table = unsafe { (*(roots.get(root_base + 1) as *const PyCode)).co_consts_w };
-        let value =
-            unsafe { (&*src_table).load_atomic(index, std::sync::atomic::Ordering::Acquire) };
-        if !value.is_null() {
-            let dst_table = unsafe { (*(roots.get(root_base) as *const PyCode)).co_consts_w };
-            unsafe { (&mut *dst_table).set_ref(index, value) };
-        }
-    }
+    unsafe { copy_code_slots(dst.co_consts_w, src.co_consts_w) };
 }
 
 /// Preserve interned `co_names_w` identities when `code.replace()` leaves
@@ -2414,27 +2417,8 @@ unsafe fn w_code_copy_const_slots(dst: PyObjectRef, src: PyObjectRef) {
 /// A null source slot is not installed over the destination's constructor
 /// intern.
 unsafe fn w_code_copy_name_slots(dst: PyObjectRef, src: PyObjectRef) {
-    let roots = pyre_object::gc_roots::push_roots();
-    let root_base = roots.publish(&[dst, src]);
-    roots.normalize(root_base, 2);
-    let dst = roots.get(root_base);
-    let src = roots.get(root_base + 1);
-    let dst_code = unsafe { &*(dst as *const PyCode) };
-    let src_code = unsafe { &*(src as *const PyCode) };
-    let n = unsafe {
-        (&*dst_code.co_names_w)
-            .len()
-            .min((&*src_code.co_names_w).len())
-    };
-    for index in 0..n {
-        let src_table = unsafe { (*(roots.get(root_base + 1) as *const PyCode)).co_names_w };
-        let value =
-            unsafe { (&*src_table).load_atomic(index, std::sync::atomic::Ordering::Acquire) };
-        if !value.is_null() {
-            let dst_table = unsafe { (*(roots.get(root_base) as *const PyCode)).co_names_w };
-            unsafe { (&mut *dst_table).set_ref(index, value) };
-        }
-    }
+    let (dst, src) = unsafe { (&*(dst as *const PyCode), &*(src as *const PyCode)) };
+    unsafe { copy_code_slots(dst.co_names_w, src.co_names_w) };
 }
 
 /// `space.new_interned_w_str(w_u)` / `space.new_interned_str(aname)` for one
@@ -2487,34 +2471,18 @@ unsafe fn w_code_fill_names_from_tuple(obj: PyObjectRef, names: PyObjectRef) {
     }
 }
 
-/// Preserve interned `co_varnames` identities when `code.replace()` leaves
-/// `co_varnames` alone. Twin of [`w_code_copy_name_slots`].
+/// Share the `co_varnames` payloads when `code.replace()` leaves
+/// `co_varnames` alone: `PyCode.__init__` is handed the same list. The slots
+/// are `STR` pointers.
 unsafe fn w_code_copy_varname_slots(dst: PyObjectRef, src: PyObjectRef) {
-    let roots = pyre_object::gc_roots::push_roots();
-    let root_base = roots.publish(&[dst, src]);
-    roots.normalize(root_base, 2);
-    let dst = roots.get(root_base);
-    let src = roots.get(root_base + 1);
-    let dst_code = unsafe { &*(dst as *const PyCode) };
-    let src_code = unsafe { &*(src as *const PyCode) };
-    let n = unsafe {
-        (&*dst_code.co_varnames)
-            .len()
-            .min((&*src_code.co_varnames).len())
-    };
-    for index in 0..n {
-        let src_table = unsafe { (*(roots.get(root_base + 1) as *const PyCode)).co_varnames };
-        let value =
-            unsafe { (&*src_table).load_atomic(index, std::sync::atomic::Ordering::Acquire) };
-        if !value.is_null() {
-            let dst_table = unsafe { (*(roots.get(root_base) as *const PyCode)).co_varnames };
-            unsafe { (&mut *dst_table).set_ref(index, value) };
-        }
-    }
+    let (dst, src) = unsafe { (&*(dst as *const PyCode), &*(src as *const PyCode)) };
+    unsafe { copy_code_slots(dst.co_varnames, src.co_varnames) };
 }
 
 /// Install `co_varnames` from the tuple `CodeType.__new__` / `code.replace`
-/// was given. Twin of [`w_code_fill_names_from_tuple`].
+/// was given: each slot is the `STR` payload of the tuple's own string
+/// (`unpack_text_tuple`). The names are not interned, unlike
+/// [`w_code_fill_names_from_tuple`].
 unsafe fn w_code_fill_varnames_from_tuple(obj: PyObjectRef, names: PyObjectRef) {
     if unsafe { !pyre_object::is_tuple(names) } {
         return;
@@ -2529,9 +2497,9 @@ unsafe fn w_code_fill_varnames_from_tuple(obj: PyObjectRef, names: PyObjectRef) 
     while index < count {
         if let Some(value) = unsafe { pyre_object::w_tuple_getitem(published.get(0), index as i64) }
         {
-            let interned = unsafe { interned_co_name(value) };
+            let varname = unsafe { pyre_object::unicodeobject::w_str_storage(value) };
             let table = unsafe { (*(published.owner() as *const PyCode)).co_varnames };
-            unsafe { (&mut *table).set_ref(index, interned) };
+            unsafe { (&mut *table).set_ref(index, varname as PyObjectRef) };
         }
         index += 1;
     }
@@ -4216,13 +4184,18 @@ pub unsafe fn w_code_getname_w(w_code_obj: PyObjectRef, idx: usize) -> PyObjectR
     unsafe { (&*table)[idx] }
 }
 
-/// `pyopcode.py getlocalvarname(index) -> self.getcode().co_varnames[index]`.
+/// `pyopcode.py getlocalvarname(index) -> self.getcode().co_varnames[index]`:
+/// the name's rstr `STR` payload (`UnicodeValueStorage`), as the GC word a
+/// `%s` operand (`OpErrFmt.x0`) takes. It is not a wrapped object.
 ///
 /// # Safety
 /// `w_code_obj` must point to a `PyCode` whose `co_varnames` covers `idx`.
-pub unsafe fn w_code_getlocalvarname(w_code_obj: PyObjectRef, idx: usize) -> PyObjectRef {
+pub unsafe fn w_code_getlocalvarname(
+    w_code_obj: PyObjectRef,
+    idx: usize,
+) -> pyre_object::gc_hook::GCREF {
     let table = unsafe { (*(w_code_obj as *const PyCode)).co_varnames };
-    unsafe { (&*table)[idx] }
+    unsafe { (&*table)[idx] as pyre_object::gc_hook::GCREF }
 }
 
 /// Whether `idx` names a slot of `w_code_obj`'s `co_names_w`.
@@ -6079,7 +6052,7 @@ mod tests {
             assert!(std::ptr::eq(stored, expected));
         }
         {
-            // interned_co_varnames_keep_the_marshal_object
+            // co_varnames_take_the_marshal_object_payload
             let module = compile_exec("def f(x):\n    return x\n").expect("compile");
             let code = module
                 .constants
@@ -6105,7 +6078,8 @@ mod tests {
                 let _ = pyre_object::gc_roots::pin_root(obj);
                 slots.push(slot);
                 if index == 0 {
-                    expected_var = obj;
+                    expected_var =
+                        unsafe { pyre_object::unicodeobject::w_str_storage(obj) } as PyObjectRef;
                 }
             }
             let w_code = box_code_object_with_interned_name_slots(code, &slots).unwrap();
@@ -6785,8 +6759,16 @@ mod tests {
     }
 
     #[test]
-    fn co_varnames_slots_are_interned_at_construction() {
-        let source = "def f(a):\n    return a\n";
+    fn co_varnames_slots_are_the_str_payloads_of_the_names() {
+        let payload_bytes = |slot: PyObjectRef| {
+            unsafe {
+                pyre_object::unicodeobject::utf8_payload_bytes(
+                    slot as *const pyre_object::unicodeobject::UnicodeValueStorage,
+                )
+            }
+            .to_vec()
+        };
+        let source = "def f(a, b):\n    return a\n";
         let w_code = box_code_object(nested_code(source)).unwrap();
         let w_code_again = box_code_object(nested_code(source)).unwrap();
         let table = co_varnames_table(w_code);
@@ -6794,11 +6776,16 @@ mod tests {
         let again = unsafe { &*co_varnames_table(w_code_again) };
         assert!(!slots.is_empty());
         assert_eq!(slots.len(), again.len());
-        for (index, (left, right)) in slots.as_slice().iter().zip(again.as_slice()).enumerate() {
-            assert!(!left.is_null());
-            assert_eq!(left, right);
-            assert!(unsafe { pyre_object::unicodeobject::is_interned_exact_str(*left) });
-            assert_eq!(unsafe { w_code_getlocalvarname(w_code, index) }, *left);
+        assert_eq!(slots.len(), 2);
+        for (index, name) in ["a", "b"].into_iter().enumerate() {
+            for slot in [slots[index], again[index]] {
+                assert!(!slot.is_null());
+                assert_eq!(payload_bytes(slot), name.as_bytes());
+            }
+            assert_eq!(
+                unsafe { w_code_getlocalvarname(w_code, index) } as PyObjectRef,
+                slots[index]
+            );
         }
         let replaced = unsafe { code_replace(&[w_code]).expect("replace") };
         let copied_table = co_varnames_table(replaced);
@@ -6832,6 +6819,10 @@ mod tests {
         let first = pyre_object::unicodeobject::intern_str_value("x");
         let second = pyre_object::unicodeobject::intern_str_value("y");
         let names = pyre_object::w_tuple_new(vec![first, second]);
+        let payload = |w_name: PyObjectRef| {
+            let storage = unsafe { pyre_object::unicodeobject::w_str_storage(w_name) };
+            storage as PyObjectRef
+        };
         unsafe { w_code_fill_varnames_from_tuple(named, names) };
         assert_eq!(
             co_varnames_table(named),
@@ -6839,15 +6830,15 @@ mod tests {
             "fill writes the existing GC table, it does not replace the allocation"
         );
         let slots = unsafe { &*named_table };
-        assert_eq!(slots[0], first);
-        assert_eq!(slots[1], second);
+        assert_eq!(slots[0], payload(first));
+        assert_eq!(slots[1], payload(second));
         let copy_dst = box_code_object(nested_code("def h(a, b):\n    return a + b\n")).unwrap();
         let copy_table = co_varnames_table(copy_dst);
         unsafe { w_code_copy_varname_slots(copy_dst, named) };
         assert_eq!(co_varnames_table(copy_dst), copy_table);
         let copied = unsafe { &*copy_table };
-        assert_eq!(copied[0], first);
-        assert_eq!(copied[1], second);
+        assert_eq!(copied[0], payload(first));
+        assert_eq!(copied[1], payload(second));
     }
 
     /// The collector the test's barrier hooks reach (hooks are plain fn

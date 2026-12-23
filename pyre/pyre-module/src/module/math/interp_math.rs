@@ -277,12 +277,6 @@ fn sqrt_from_double(x: f64) -> PyResult {
     pyre_interpreter::objspace::descroperation::_float_pos(y)
 }
 
-/// `decompose_valuefmt` of the [`sqrt_translate_ll_error`] format: the one
-/// conversion and the literal on each side of it.
-const SQRT_DOMAIN_FORMAT: u8 = b's';
-const SQRT_DOMAIN_XSTRING0: &str = "expected a nonnegative input, got ";
-const SQRT_DOMAIN_XSTRING1: &str = "";
-
 /// `math1`'s `except ValueError: raise oefmt(...)`. The message builder
 /// is the except body, not the recorded success path.
 ///
@@ -293,19 +287,16 @@ const SQRT_DOMAIN_XSTRING1: &str = "";
 ///
 /// `ll_math_sqrt`'s domain residual is already an effect, so a symbolic
 /// helper in this arm is `blocker_after_effect` on `__majit_wrap_math_sqrt`.
-/// `oefmt_single_t` pins across `kind_of_canonical_exc_class` and calls
-/// `decompose_valuefmt`; those are the helpers. `kind` is `ValueError` here,
-/// and the format pieces are interned `&str` literals (`__str_const`).
+/// `oefmt_single_t` pins across `kind_of_canonical_exc_class`; those are the
+/// helpers. `kind` is `ValueError` here, and `split_valuefmt!` leaves the
+/// format pieces as `&str` literals (`__str_const`).
 fn sqrt_translate_ll_error(x: f64) -> PyResult {
     let payload = pyre_interpreter::display::jit_format_float_repr_rstr(x);
     let w_type = pyre_object::interp_exceptions::lookup_exc_class_for_kind(ExcKind::ValueError);
-    Err(pyre_interpreter::error::oefmt_one(
-        pyre_interpreter::PyErrorKind::ValueError,
-        w_type,
+    Err(majit_macros::split_valuefmt!(
+        pyre_interpreter::error::oefmt_one(pyre_interpreter::PyErrorKind::ValueError, w_type),
+        "expected a nonnegative input, got %s",
         payload as pyre_object::gc_hook::GCREF,
-        SQRT_DOMAIN_FORMAT,
-        SQRT_DOMAIN_XSTRING0,
-        SQRT_DOMAIN_XSTRING1,
     ))
 }
 
@@ -2480,13 +2471,14 @@ mod tests {
     }
 
     #[test]
-    fn sqrt_domain_literals_are_decompose_valuefmt_of_the_format() {
-        let valuefmt = "expected a nonnegative input, got %s";
-        let (strings, formats) = pyre_interpreter::error::decompose_valuefmt(valuefmt);
-        assert_eq!(
-            strings,
-            [super::SQRT_DOMAIN_XSTRING0, super::SQRT_DOMAIN_XSTRING1]
-        );
-        assert_eq!(formats, [char::from(super::SQRT_DOMAIN_FORMAT).to_string()]);
+    fn sqrt_domain_error_names_the_value() {
+        for (value, shown) in [(-1.1, "-1.1"), (-2.0, "-2.0"), (f64::NEG_INFINITY, "-inf")] {
+            let err = super::sqrt_translate_ll_error(value).expect_err("the except arm raises");
+            assert_eq!(err.kind, pyre_interpreter::PyErrorKind::ValueError);
+            assert_eq!(
+                err.message_text(),
+                format!("expected a nonnegative input, got {shown}")
+            );
+        }
     }
 }

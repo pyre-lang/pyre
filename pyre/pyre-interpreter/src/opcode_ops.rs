@@ -1207,9 +1207,10 @@ fn _dict_merge_loop(
     let keys_method = match crate::baseobjspace::getattr_str(source(), "keys") {
         Ok(m) => m,
         Err(e) if e.kind == crate::PyErrorKind::AttributeError => {
-            return Err(crate::argument::type_error_oefmt(
+            return Err(majit_macros::split_valuefmt!(
+                crate::argument::type_error_oefmt_single_t(),
                 "Value after ** must be a mapping, not %T",
-                &[crate::error::FmtArg::Obj(source())],
+                source(),
             ));
         }
         Err(e) => return Err(e),
