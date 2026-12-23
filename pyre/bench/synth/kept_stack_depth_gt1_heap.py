@@ -25,6 +25,17 @@
 #
 # Asymmetric per-shape weighting makes any transposition or staleness change the
 # checksum.  Pure arithmetic -> deterministic checksum across runtimes.
+#
+# `decay=0` pins `JitCounter.decay_all_counters`, which runs after every 32
+# minor collections. A decay inside a guard's 200-tick window adds failures:
+# with it enabled, guard_failures is 1207 at a 4 MiB nursery and 1223 at 1 MiB.
+try:
+    import pypyjit
+
+    pypyjit.set_param("decay=0")
+except ImportError:
+    pass
+
 N = 36129033
 
 
