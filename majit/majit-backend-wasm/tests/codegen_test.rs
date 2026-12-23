@@ -5676,7 +5676,7 @@ fn parameter_entry_registers_distinct_guard_fail_arities() {
 enum GuardBridgeEntry {
     /// The guard's own arm tail-calls a function of this type.
     Param(Vec<wasmparser::ValType>),
-    /// The guard hands its cell to the shared epilogue.
+    /// The guard hands the table slot in its cell to the shared epilogue.
     Frame,
 }
 
@@ -5772,21 +5772,47 @@ fn merged_convention_module(owner_param: bool, region_param: bool, exit_table: u
 /// Reads the entry convention of the guard owning `cell` off the operators,
 /// or `None` when no instruction names that cell.
 fn guard_bridge_entry(bytes: &[u8], cell: u32) -> Option<GuardBridgeEntry> {
-    use wasmparser::Operator::{I32Const, I32Load, LocalSet, ReturnCallIndirect};
+    use wasmparser::Operator::{I32Const, I32Load, LocalSet, LocalTee, ReturnCallIndirect};
     let body = code_bodies(bytes).remove(0);
     let pos = body
         .iter()
         .position(|op| matches!(op, I32Const { value } if *value == cell as i32))?;
-    match body[pos + 1] {
-        I32Load { .. } => body[pos..].iter().find_map(|op| match op {
+    match &body[pos + 1..pos + 3] {
+        [I32Load { .. }, LocalTee { .. }] => body[pos..].iter().find_map(|op| match op {
             ReturnCallIndirect { type_index, .. } => Some(GuardBridgeEntry::Param(
                 function_type(bytes, *type_index as usize).0,
             )),
             _ => None,
         }),
-        LocalSet { .. } => Some(GuardBridgeEntry::Frame),
-        ref other => panic!("unexpected use of cell {cell}: {other:?}"),
+        [I32Load { .. }, LocalSet { .. }] => Some(GuardBridgeEntry::Frame),
+        other => panic!("unexpected use of cell {cell}: {other:?}"),
     }
+}
+
+/// `(cell, local)` of every guard arm that loads its cell for the epilogue.
+fn epilogue_slot_loads(bytes: &[u8]) -> Vec<(i32, u32)> {
+    use wasmparser::Operator::{I32Const, I32Load, LocalSet};
+    code_bodies(bytes)[0]
+        .windows(3)
+        .filter_map(|w| match w {
+            [I32Const { value }, I32Load { .. }, LocalSet { local_index }] => {
+                Some((*value, *local_index))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Locals a parameter-entry arm clears once its own bridge test fell through.
+fn cleared_after_param_test(bytes: &[u8]) -> Vec<u32> {
+    use wasmparser::Operator::{End, I32Const, LocalSet};
+    code_bodies(bytes)[0]
+        .windows(3)
+        .filter_map(|w| match w {
+            [End, I32Const { value: 0 }, LocalSet { local_index }] => Some(*local_index),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Parameter types of every bridge tail call, in emission order.
@@ -5808,7 +5834,6 @@ fn param_entry_type(arity: usize) -> Vec<wasmparser::ValType> {
 /// the owner's guards use.
 #[test]
 fn merged_region_guards_keep_the_entry_convention_of_their_own_module() {
-    use wasmparser::Operator::{Br, I32Const, LocalSet};
     let [source_cell, owner_cell, region_cell] = MERGED_CONVENTION_CELLS;
     for exit_table in [0, 8192] {
         let frame_owner = merged_convention_module(false, true, exit_table);
@@ -5843,20 +5868,15 @@ fn merged_region_guards_keep_the_entry_convention_of_their_own_module() {
             "the owner's arm, then the epilogue"
         );
 
-        // The epilogue must see no cell for the parameter guard: its exit
-        // branches right after clearing the slot the frame guard sets.
+        // The epilogue must see no bridge for the parameter guard: its arm
+        // clears the slot the frame guard loads.
         for (bytes, frame_cell) in [(&frame_owner, owner_cell), (&param_owner, region_cell)] {
-            let body = code_bodies(bytes).remove(0);
-            let slot_at_exit = |value: i32| {
-                body.windows(3).find_map(|w| match w {
-                    [I32Const { value: v }, LocalSet { local_index }, Br { .. }] if *v == value => {
-                        Some(*local_index)
-                    }
-                    _ => None,
-                })
+            let loads = epilogue_slot_loads(bytes);
+            let [(cell, slot)] = loads[..] else {
+                panic!("one frame guard, got {loads:?}");
             };
-            let slot = slot_at_exit(frame_cell as i32).expect("the frame guard sets its cell");
-            assert_eq!(slot_at_exit(0), Some(slot));
+            assert_eq!(cell, frame_cell as i32);
+            assert_eq!(cleared_after_param_test(bytes), [slot]);
         }
     }
 }
@@ -5866,7 +5886,7 @@ fn merged_region_guards_keep_the_entry_convention_of_their_own_module() {
 /// and a single tail call for frame entry.
 #[test]
 fn merged_module_with_one_entry_convention_has_no_trace_of_the_other() {
-    use wasmparser::Operator::{Br, I32Const, LocalSet};
+    use wasmparser::Operator::{If, LocalGet, ReturnCallIndirect};
     let [_, owner_cell, region_cell] = MERGED_CONVENTION_CELLS;
     for exit_table in [0, 8192] {
         let param = merged_convention_module(true, true, exit_table);
@@ -5882,18 +5902,28 @@ fn merged_module_with_one_entry_convention_has_no_trace_of_the_other() {
                 Some(GuardBridgeEntry::Frame)
             );
         }
-        // Constants a guard exit leaves in a local right before branching out.
-        let exit_locals = |bytes: &[u8]| {
-            code_bodies(bytes)[0]
-                .windows(3)
-                .filter_map(|w| match w {
-                    [I32Const { value }, LocalSet { .. }, Br { .. }] => Some(*value),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
+        assert!(epilogue_slot_loads(&param).is_empty());
+        assert!(cleared_after_param_test(&param).is_empty());
+        assert!(cleared_after_param_test(&frame).is_empty());
+
+        // Each arm loads its own cell, so the epilogue finds the bridge
+        // without reading linear memory.
+        let loads = epilogue_slot_loads(&frame);
+        let [(first, slot), (second, other)] = loads[..] else {
+            panic!("two frame guards, got {loads:?}");
         };
-        assert!(exit_locals(&param).is_empty());
-        assert_eq!(exit_locals(&frame), [owner_cell as i32, region_cell as i32]);
+        assert_eq!([first, second], [owner_cell as i32, region_cell as i32]);
+        assert_eq!(slot, other);
+        assert!(code_bodies(&frame)[0].windows(5).any(|w| matches!(
+            w,
+            [
+                LocalGet { local_index: test },
+                If { .. },
+                LocalGet { local_index: 0 },
+                LocalGet { local_index: target },
+                ReturnCallIndirect { .. },
+            ] if *test == slot && *target == slot
+        )));
     }
 }
 
