@@ -21401,6 +21401,8 @@ fn option_of_one_word_inline_vec_spelling(type_str: &str) -> bool {
 /// thin-pointer arm banks it as the Ref word. Slices (`*const [u8]`) and
 /// `[T; N]` do not match.
 fn raw_thin_pointer_spelling(s: &str) -> bool {
+    // `rffi.VOIDP`: `Ptr(Array(Char, nolength))`, a raw pointee.
+    let is_void = |pointee: &str| pointee == "c_void" || pointee.ends_with("::c_void");
     const SCALARS: &[&str] = &[
         "isize", "usize", "i64", "u64", "i32", "u32", "i16", "u16", "i8", "u8", "f64", "f32",
         "bool", "char",
@@ -21409,11 +21411,13 @@ fn raw_thin_pointer_spelling(s: &str) -> bool {
         rest.starts_with("*const ")
             || rest.starts_with("*mut ")
             || rest == "GCREF"
+            || is_void(rest)
             || SCALARS.contains(&rest)
     } else if let Some(rest) = s.strip_prefix("*mut ") {
         rest.starts_with("*const ")
             || rest.starts_with("*mut ")
             || rest == "GCREF"
+            || is_void(rest)
             || (rest != "u8" && SCALARS.contains(&rest))
     } else {
         false
@@ -21511,9 +21515,20 @@ pub(crate) fn get_type_flag_known(
                 crate::layout::target_word_size(),
             )
         }
+        // descr.py get_type_flag: `Ptr(FuncType)`, whose `_gckind` is
+        // 'raw'. `Option<fn(..)>` is the same word, null for `None`.
+        s if majit_ir::descr::is_fn_ptr_spelling(s)
+            || majit_ir::descr::is_option_of_fn_ptr_spelling(s) =>
+        {
+            (
+                ArrayFlag::Unsigned,
+                majit_ir::value::Type::Int,
+                crate::layout::target_word_size(),
+            )
+        }
         // descr.py get_type_flag: a Ptr whose TO._gckind == 'raw' is
         // FLAG_UNSIGNED. A thin `*const`/`*mut` spelling whose pointee is
-        // a scalar, a pointer word, or GCREF is raw. `*mut u8` is not raw;
+        // a scalar, `c_void`, a pointer word, or GCREF is raw. `*mut u8` is not raw;
         // the thin-pointer arm banks it as the Ref word.
         s if raw_thin_pointer_spelling(s) => (
             ArrayFlag::Unsigned,
@@ -26235,7 +26250,11 @@ mod tests {
             get_type_flag_known("*mut ItemsBlock", &empty),
             Some(pointer)
         );
-        assert!(get_type_flag_known("fn(usize) -> usize", &empty).is_none());
+        let address = (ArrayFlag::Unsigned, majit_ir::value::Type::Int, word);
+        assert_eq!(
+            get_type_flag_known("fn(usize) -> usize", &empty),
+            Some(address)
+        );
         assert!(get_type_flag_known("alloc::boxed::Box<u8, Global>", &empty).is_none());
 
         let header = field("header");
@@ -26266,9 +26285,9 @@ mod tests {
         assert_eq!(label.size, word);
         let callback = field("callback");
         assert_eq!(callback.offset, 136);
-        assert_eq!(callback.flag, ArrayFlag::Pointer);
+        assert_eq!(callback.flag, ArrayFlag::Unsigned);
         assert_eq!(callback.size, word);
-        assert_eq!(callback.field_type, majit_ir::value::Type::Ref);
+        assert_eq!(callback.field_type, majit_ir::value::Type::Int);
         let seen = field("seen");
         assert_eq!(seen.offset, 152);
         assert_eq!(seen.flag, ArrayFlag::Struct);
@@ -28232,6 +28251,16 @@ mod tests {
         assert_eq!(get_type_flag("*mut isize", &empty), expected);
         assert_eq!(get_type_flag("*mut *mut PyObject", &empty), expected);
         assert_eq!(get_type_flag("*mut Vec<usize>", &empty), expected);
+        for spelling in [
+            "*mut c_void",
+            "*const core::ffi::c_void",
+            "fn(*mut PyObject) -> bool",
+            "unsafe fn(usize) -> *mut PyObject",
+            "Option<fn() -> Result<*mut PyObject,PyError>>",
+            "core::option::Option<fn(*mut PyObject) -> bool>",
+        ] {
+            assert_eq!(get_type_flag(spelling, &empty), expected, "{spelling}");
+        }
         assert_eq!(get_type_flag("*mut u8", &empty), fallback);
         assert_eq!(get_type_flag_known("*mut u8", &empty), Some(fallback));
         assert_eq!(get_type_flag("*const PyObject", &empty), fallback);
@@ -41254,6 +41283,46 @@ mod tests {
         assert_eq!(
             get_type_flag_known(spelling, &empty),
             Some((ArrayFlag::Struct, Type::Int, 2 * word))
+        );
+    }
+
+    /// Each item of a shaped tuple is one word of the bank its value has:
+    /// a boxed `Option<usize>` is a GC pointer, a function pointer and a raw
+    /// byte pointer are addresses.
+    #[test]
+    fn tuple_items_lay_out_in_the_bank_of_their_value() {
+        use majit_ir::descr::ArrayFlag;
+        use majit_ir::value::Type;
+
+        let word = crate::layout::target_word_size();
+        let empty = HashSet::new();
+        let shape = "Tuple<Option<usize>,Option<fn() -> bool>,fn(usize) -> bool,*mut u8,usize>";
+        let (rows, _) = crate::front::mir::positional_shape_metadata(shape).unwrap();
+        let fields: Vec<_> = rows.into_iter().map(|row| (row.name, row.ty)).collect();
+        let layout = StructLayout::from_type_strings(
+            &fields,
+            &empty,
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+            &empty,
+            &Default::default(),
+        );
+        let got: Vec<_> = layout
+            .fields
+            .iter()
+            .map(|field| (field.offset, field.flag, field.field_type, field.size))
+            .collect();
+        let address = |index: usize| (index * word, ArrayFlag::Unsigned, Type::Int, word);
+        assert_eq!(
+            got,
+            [
+                (0, ArrayFlag::Pointer, Type::Ref, word),
+                address(1),
+                address(2),
+                address(3),
+                address(4),
+            ]
         );
     }
 
