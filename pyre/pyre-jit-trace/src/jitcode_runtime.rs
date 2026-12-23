@@ -1030,6 +1030,7 @@ static BYTECODE_ONLY_TRACE_AD_JITCODE_INDEX: OnceLock<Option<usize>> = OnceLock:
 static EXC_CELL_W_VALUE_JITCODE_INDEX: OnceLock<Option<usize>> = OnceLock::new();
 static FROM_EXC_OBJECT_JITCODE_INDEX: OnceLock<Option<usize>> = OnceLock::new();
 static FROM_RPYEXC_VALUE_JITCODE_INDEX: OnceLock<Option<usize>> = OnceLock::new();
+static LOAD_FAST_FAILED_JITCODE_INDEX: OnceLock<Option<usize>> = OnceLock::new();
 
 static OPERATION_ERROR_ATTACH_TB_AD_JITCODE_INDEX: OnceLock<Option<usize>> = OnceLock::new();
 static ERROR_FROM_EXC_OBJECT_JITCODE_INDEX: OnceLock<Option<usize>> = OnceLock::new();
@@ -1238,6 +1239,14 @@ pub fn from_exc_object_jitcode_index() -> Option<usize> {
         compute_pathed_jitcode_index("pyre_interpreter::error::pyerror_from_exc_object")
             .or_else(|| compute_named_jitcode_index("pyerror_from_exc_object"))
     })
+}
+
+/// `pyopcode.py _load_fast_failed`: look-inside UnboundLocalError constructor
+/// for LOAD_FAST_CHECK / DELETE_FAST. Seeded in `prepass.rs` helper_graphs
+/// because the portal never names it.
+pub fn load_fast_failed_jitcode_index() -> Option<usize> {
+    *LOAD_FAST_FAILED_JITCODE_INDEX
+        .get_or_init(|| compute_pathed_jitcode_index("pyframe::PyFrame::_load_fast_failed"))
 }
 
 /// `pyopcode.py handle_bytecode` `except MemoryError` then

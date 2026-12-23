@@ -3142,6 +3142,9 @@ pub(crate) fn try_walker_specialize_load_classmethod_attr<Sym: WalkSym>(
         return Ok(None);
     }
 
+    // The guards can minor-collect: box the descriptor and the function first.
+    let w_descr_const = ctx.trace_ctx.const_ref(w_descr as i64);
+    let func_const = ctx.trace_ctx.const_ref(w_func as i64);
     // Pin the exact class.  The receiver IS the type, so a single GuardValue
     // anchors both the metaclass (exact `type`, via `is_type`) and the MRO the
     // classmethod lookup walks; the version tag below covers method reassignment.
@@ -3155,6 +3158,7 @@ pub(crate) fn try_walker_specialize_load_classmethod_attr<Sym: WalkSym>(
     // tag alone while replacing the callable this fold is about to bake.
     // `function.py:720` declares that slot `w_function?` for exactly this, and
     // `w_classmethod_set_func` forces the invalidation.
+    let w_descr = live_box_ref(ctx, w_descr_const, w_descr);
     walker_pin_descriptor_slot(
         ctx,
         op_pc,
@@ -3162,7 +3166,6 @@ pub(crate) fn try_walker_specialize_load_classmethod_attr<Sym: WalkSym>(
         crate::descr::classmethod_w_function_quasi_descr(),
     )?;
 
-    let func_const = ctx.trace_ctx.const_ref(w_func as i64);
     write_residual_call_result_to_dst(ctx, op_pc, dst, dst_bank, func_const)?;
     Ok(Some(()))
 }

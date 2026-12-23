@@ -2110,6 +2110,8 @@ fn leftover_symbolic_oefmt_helpers(graph: &majit_translate::model::FunctionGraph
                     | "kind_of_canonical_exc_class"
                     | "FMT_PTR"
                     | "FMT_LEN"
+                    | "decompose_valuefmt"
+                    | "prebuilt_str_storage"
             ) || (unspecialized == "from" && path.contains("String"))
                 || (unspecialized == "as_ptr" && path.contains("str"))
                 || (unspecialized == "len" && path.contains("core::str"));

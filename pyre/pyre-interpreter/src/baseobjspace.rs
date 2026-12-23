@@ -19424,12 +19424,24 @@ pub unsafe fn index_fast_path(
     }
 }
 
+/// `decompose_valuefmt` of the two `%T` formats [`space_index`] raises with:
+/// the one conversion and the literal on each side of it.
+pub(crate) const INDEX_TYPE_ERROR_FORMAT: u8 = b'T';
+pub(crate) const INDEX_NOT_INTEGER_XSTRING0: &str = "'";
+pub(crate) const INDEX_NOT_INTEGER_XSTRING1: &str = "' object cannot be interpreted as an integer";
+pub(crate) const INDEX_RETURNED_NON_INT_XSTRING0: &str = "__index__ returned non-int (type ";
+pub(crate) const INDEX_RETURNED_NON_INT_XSTRING1: &str = ")";
+
 /// `descroperation.py _index`: `oefmt(space.w_TypeError, fmt, w_obj)`.
 /// Twin of [`not_iterable_type_error`]. `oefmt_one` is malloc + setfield
 /// (`make_pyerror_deferred_t`); `oefmt` / `oefmt_single_t` wrap that in
 /// `push_roots`, which residualizes as a nested helper inside a walked
 /// `space.index` (`RANGE_NEW` descent through `range_index_bound`).
-fn index_not_integer_type_error(obj: PyObjectRef, valuefmt: &'static str) -> PyError {
+fn index_not_integer_type_error(
+    obj: PyObjectRef,
+    xstring0: &'static str,
+    xstring1: &'static str,
+) -> PyError {
     let w_type = pyre_object::interp_exceptions::lookup_exc_class_for_kind(
         pyre_object::interp_exceptions::ExcKind::TypeError,
     );
@@ -19437,7 +19449,9 @@ fn index_not_integer_type_error(obj: PyObjectRef, valuefmt: &'static str) -> PyE
         crate::PyErrorKind::TypeError,
         w_type,
         obj as pyre_object::gc_hook::GCREF,
-        valuefmt,
+        INDEX_TYPE_ERROR_FORMAT,
+        xstring0,
+        xstring1,
     )
 }
 
@@ -19451,7 +19465,8 @@ pub fn space_index(obj: PyObjectRef) -> Result<PyObjectRef, PyError> {
     let Some(method) = (unsafe { lookup(obj, "__index__") }) else {
         return Err(index_not_integer_type_error(
             obj,
-            "'%T' object cannot be interpreted as an integer",
+            INDEX_NOT_INTEGER_XSTRING0,
+            INDEX_NOT_INTEGER_XSTRING1,
         ));
     };
     let w_type = crate::typedef::r#type(obj)
@@ -19469,7 +19484,8 @@ pub fn space_index(obj: PyObjectRef) -> Result<PyObjectRef, PyError> {
     }
     Err(index_not_integer_type_error(
         w_result,
-        "__index__ returned non-int (type %T)",
+        INDEX_RETURNED_NON_INT_XSTRING0,
+        INDEX_RETURNED_NON_INT_XSTRING1,
     ))
 }
 
@@ -20566,6 +20582,12 @@ unsafe fn obj_type_name(obj: PyObjectRef) -> &'static str {
     }
 }
 
+/// `decompose_valuefmt` of the [`not_iterable_type_error`] format: the one
+/// conversion and the literal on each side of it.
+pub(crate) const NOT_ITERABLE_FORMAT: u8 = b'T';
+pub(crate) const NOT_ITERABLE_XSTRING0: &str = "'";
+pub(crate) const NOT_ITERABLE_XSTRING1: &str = "' object is not iterable";
+
 /// `descroperation.py iter`: `oefmt(space.w_TypeError, "'%T' object is not iterable", w_obj)`.
 /// `oefmt_one` is malloc + setfield (`make_pyerror_deferred_t`); `oefmt` /
 /// `oefmt_single_t` wraps that in `push_roots`, which residualizes as a
@@ -20586,7 +20608,9 @@ fn not_iterable_type_error(obj: PyObjectRef) -> PyError {
         crate::PyErrorKind::TypeError,
         w_type,
         obj as pyre_object::gc_hook::GCREF,
-        "'%T' object is not iterable",
+        NOT_ITERABLE_FORMAT,
+        NOT_ITERABLE_XSTRING0,
+        NOT_ITERABLE_XSTRING1,
     )
 }
 
@@ -24499,8 +24523,9 @@ fn operation_error_setup(kind: PyErrorKind, w_type: PyObjectRef) -> PyError {
         w_name_context: std::ptr::null_mut(),
         w_obj_context: std::ptr::null_mut(),
         fmt_x0: std::ptr::null_mut(),
-        fmt_valuefmt_ptr: std::ptr::null(),
-        fmt_valuefmt_len: 0,
+        fmt_xstring0: std::ptr::null_mut(),
+        fmt_xstring1: std::ptr::null_mut(),
+        fmt_code: 0,
     });
     PyError::from_raw(obj as PyObjectRef)
 }

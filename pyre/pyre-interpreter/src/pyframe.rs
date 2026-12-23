@@ -51,6 +51,12 @@ macro_rules! locals_w_mut {
     };
 }
 
+/// `decompose_valuefmt` of the [`PyFrame::_load_fast_failed`] format: the one
+/// conversion and the literal on each side of it.
+pub(crate) const LOAD_FAST_FAILED_FORMAT: u8 = b's';
+pub(crate) const LOAD_FAST_FAILED_XSTRING0: &str = "cannot access local variable '";
+pub(crate) const LOAD_FAST_FAILED_XSTRING1: &str = "' where it is not associated with a value";
+
 /// `types.FrameType` — the PyType every `PyFrame`'s `ob_header` points at.
 /// pyframe.py `class PyFrame(W_Root)` with `typedef.py:736 PyFrame.typedef
 /// = TypeDef("frame", ...)`. The descriptors (`f_back`, `f_locals`, …) are
@@ -4509,31 +4515,33 @@ impl PyFrame {
 
     /// `pyopcode.py PyFrame.getlocalvarname`: `self.getcode().co_varnames[index]`.
     ///
-    /// An out-of-range index is the LOAD_FAST_CHECK cell-slot fallback the
-    /// residual `bh_unbound_local_error_fn` already spells as `"<cell>"`.
-    #[inline]
-    pub fn getlocalvarname(&self, index: usize) -> &str {
-        let code = self.getcode();
-        if index < code.varnames.len() {
-            code.varnames[index].as_str()
-        } else {
-            "<cell>"
-        }
+    /// [`Self::getcode_w`] promotes `self.pycode`, so the item of the
+    /// immutable `co_varnames[*]` is a constant.
+    #[inline(always)]
+    pub fn getlocalvarname(&self, index: usize) -> PyObjectRef {
+        unsafe { crate::pycode::w_code_getlocalvarname(self.getcode_w(), index) }
     }
 
-    /// `pyopcode.py PyFrame._load_fast_failed` — `@dont_inline`.
-    ///
-    /// The UnboundLocalError constructor stays out of the portal graph so
-    /// unique look-inside residualizes this call (`objectmodel.dont_inline`).
-    /// `format!` of a Rust `&str` varname otherwise lowers to `ll_strconcat`
-    /// of a non-`STR` pointer.
+    /// `pyopcode.py PyFrame._load_fast_failed` — `@dont_inline`, which is
+    /// `#[inline(never)]`; the JIT looks inside it and records `oefmt` as
+    /// malloc + setfield. The caller raises the returned error. `%s` takes
+    /// the UTF-8 payload of the interned name (`error.py`).
     #[inline(never)]
-    #[majit_macros::dont_look_inside]
     pub fn _load_fast_failed(&self, varindex: usize) -> crate::PyError {
         let varname = self.getlocalvarname(varindex);
-        crate::PyError::unbound_local_error(format!(
-            "cannot access local variable '{varname}' where it is not associated with a value"
-        ))
+        let payload = unsafe { pyre_object::unicodeobject::w_str_storage(varname) }
+            as pyre_object::gc_hook::GCREF;
+        let w_type = pyre_object::interp_exceptions::lookup_exc_class_for_kind(
+            pyre_object::interp_exceptions::ExcKind::UnboundLocalError,
+        );
+        crate::error::oefmt_one(
+            crate::error::PyErrorKind::UnboundLocalError,
+            w_type,
+            payload,
+            LOAD_FAST_FAILED_FORMAT,
+            LOAD_FAST_FAILED_XSTRING0,
+            LOAD_FAST_FAILED_XSTRING1,
+        )
     }
 
     /// PyPy-compatible `fget_code`.
@@ -7454,6 +7462,17 @@ impl PyFrame {
             value
         }
     }
+}
+
+/// Word-ABI entry for [`PyFrame::_load_fast_failed`]. The body is looked
+/// inside; the residual ABI still needs a published fnaddr
+/// (`bhimpl_inline_call_*`).
+#[doc(hidden)]
+pub extern "C" fn __majit_call_target__load_fast_failed(frame: i64, varindex: i64) -> i64 {
+    majit_ir::icf_identity!("pyframe::__majit_call_target__load_fast_failed");
+    unsafe { &*(frame as *const PyFrame) }
+        ._load_fast_failed(varindex as usize)
+        .as_raw() as i64
 }
 
 /// Run the compiler-inserted generator prefix before the generator

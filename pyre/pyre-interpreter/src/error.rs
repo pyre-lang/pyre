@@ -524,7 +524,7 @@ pub struct PyErrorObject {
     pub w_type: pyre_object::PyObjectRef,
     /// Nullable rstr `STR`. Null means the display text comes from
     /// `exc_object` ([`DisplayMessage::FromExcObject`]) or from a deferred
-    /// `OpErrFmt` payload (`fmt_x0` + `fmt_valuefmt_*`) that
+    /// `OpErrFmt` payload (`fmt_x0`, `fmt_xstring0/1`, `fmt_code`) that
     /// [`PyError::ensure_deferred_computed`] has not yet filled. Otherwise
     /// the pointer holds the WTF-8 bytes. The object does not own a `Wtf8Buf`.
     pub message: pyre_object::gc_hook::GCREF,
@@ -601,15 +601,17 @@ pub struct PyErrorObject {
     /// (Python 3.10+): the object whose attribute lookup failed.
     /// Carried and applied alongside `w_name_context`; `PY_NULL` = unset.
     pub w_obj_context: pyre_object::PyObjectRef,
-    /// `OpErrFmt.x0`, the single deferred operand: a W_Root for `%T`,
-    /// an rstr `STR` for `%s` (`error.py get_operrcls2.OpErrFmt.__init__`
+    /// `OpErrFmt.x0`, the single deferred operand: a W_Root for `%T` and
+    /// `%R`, an rstr `STR` for `%s` (`error.py get_operrcls2.OpErrFmt.__init__`
     /// stores it unconverted).
     pub fmt_x0: pyre_object::gc_hook::GCREF,
-    /// Call-site `valuefmt` bytes for that deferred `%T` (`oefmt` is
-    /// `@specialize.arg(1)`: a constant per call site). Not a GC edge.
-    /// `fmt_valuefmt_len == 0` means no deferred format is pending.
-    pub fmt_valuefmt_ptr: *const u8,
-    pub fmt_valuefmt_len: usize,
+    /// `OpErrFmt.xstrings`: the literal parts `decompose_valuefmt` leaves on
+    /// each side of the one conversion, as prebuilt rstr `STR`s.
+    pub fmt_xstring0: pyre_object::gc_hook::GCREF,
+    pub fmt_xstring1: pyre_object::gc_hook::GCREF,
+    /// The one entry of `get_operrcls2`'s `formats`: `b's'`, `b'T'` or `b'R'`.
+    /// 0 means no deferred format is pending.
+    pub fmt_code: u8,
 }
 
 /// RPython `Exception` (`HOST_ENV` / `standardexceptions`). Distinct from
@@ -696,6 +698,8 @@ pub const PYERROR_W_NAME_CONTEXT_OFFSET: usize =
     std::mem::offset_of!(PyErrorObject, w_name_context);
 pub const PYERROR_W_OBJ_CONTEXT_OFFSET: usize = std::mem::offset_of!(PyErrorObject, w_obj_context);
 pub const PYERROR_FMT_X0_OFFSET: usize = std::mem::offset_of!(PyErrorObject, fmt_x0);
+pub const PYERROR_FMT_XSTRING0_OFFSET: usize = std::mem::offset_of!(PyErrorObject, fmt_xstring0);
+pub const PYERROR_FMT_XSTRING1_OFFSET: usize = std::mem::offset_of!(PyErrorObject, fmt_xstring1);
 
 /// GC type id of [`HOST_EXCEPTION_TYPE`]: one past the module classes.
 pub fn host_exception_gc_type_id() -> u32 {
@@ -1012,8 +1016,9 @@ fn alloc_pyerror_object(
         w_name_context,
         w_obj_context,
         fmt_x0: std::ptr::null_mut(),
-        fmt_valuefmt_ptr: std::ptr::null(),
-        fmt_valuefmt_len: 0,
+        fmt_xstring0: std::ptr::null_mut(),
+        fmt_xstring1: std::ptr::null_mut(),
+        fmt_code: 0,
     });
     PyError(unsafe { std::ptr::NonNull::new_unchecked(obj as pyre_object::PyObjectRef) })
 }
@@ -1051,8 +1056,9 @@ fn alloc_prebuilt_exception_carrier(w_value: PyObjectRef, kind: ExcKind) -> PyOb
         w_name_context: std::ptr::null_mut(),
         w_obj_context: std::ptr::null_mut(),
         fmt_x0: std::ptr::null_mut(),
-        fmt_valuefmt_ptr: std::ptr::null(),
-        fmt_valuefmt_len: 0,
+        fmt_xstring0: std::ptr::null_mut(),
+        fmt_xstring1: std::ptr::null_mut(),
+        fmt_code: 0,
     }) as PyObjectRef
 }
 
@@ -1144,8 +1150,8 @@ pub fn for_each_prebuilt_exception_carrier(mut visit: impl FnMut(PyObjectRef)) {
     }
 }
 
-/// `error.py get_operrcls2.OpErrFmt.__init__` for a single operand (`%T` or
-/// `%s`): store `w_type`, `x0`, and the format-string constant. Does not call
+/// `error.py get_operrcls2.OpErrFmt.__init__` for a single operand (`%T`,
+/// `%s` or `%R`): store `xstrings`, `x0` and `w_type`. Does not call
 /// `_compute_value`.
 ///
 /// `#[inline(never)]` is load-bearing: rustc otherwise folds this body into
@@ -1162,8 +1168,9 @@ fn make_pyerror_deferred_t(
     kind: PyErrorKind,
     w_type: pyre_object::PyObjectRef,
     fmt_x0: pyre_object::gc_hook::GCREF,
-    fmt_valuefmt_ptr: *const u8,
-    fmt_valuefmt_len: usize,
+    fmt_code: u8,
+    fmt_xstring0: pyre_object::gc_hook::GCREF,
+    fmt_xstring1: pyre_object::gc_hook::GCREF,
 ) -> PyError {
     let obj = pyre_object::lltype::malloc_typed_managed(PyErrorObject {
         ob_header: pyre_object::PyObject {
@@ -1182,8 +1189,9 @@ fn make_pyerror_deferred_t(
         w_name_context: std::ptr::null_mut(),
         w_obj_context: std::ptr::null_mut(),
         fmt_x0,
-        fmt_valuefmt_ptr,
-        fmt_valuefmt_len,
+        fmt_xstring0,
+        fmt_xstring1,
+        fmt_code,
     });
     PyError(unsafe { std::ptr::NonNull::new_unchecked(obj as pyre_object::PyObjectRef) })
 }
@@ -1218,8 +1226,9 @@ fn make_pyerror_noargs(
         w_name_context: std::ptr::null_mut(),
         w_obj_context: std::ptr::null_mut(),
         fmt_x0: std::ptr::null_mut(),
-        fmt_valuefmt_ptr: std::ptr::null(),
-        fmt_valuefmt_len: 0,
+        fmt_xstring0: std::ptr::null_mut(),
+        fmt_xstring1: std::ptr::null_mut(),
+        fmt_code: 0,
     });
     PyError(unsafe { std::ptr::NonNull::new_unchecked(obj as pyre_object::PyObjectRef) })
 }
@@ -1467,7 +1476,7 @@ pub unsafe fn pyerror_to_exc_object(err: *mut PyErrorObject) -> *mut pyre_object
         // the constructor returns.
         if exc_object.is_null()
             && (*err).message.is_null()
-            && (*err).fmt_valuefmt_len == 0
+            && (*err).fmt_code == 0
             && !(*err).w_type.is_null()
         {
             // `err` is a young `PyErrorObject`. `normalize_exception` calls
@@ -1859,8 +1868,8 @@ pub unsafe fn pyerror_index_error_to_exc_object(
 impl PyError {
     /// Visit this handle by address so a moved [`PyErrorObject`] is relocated
     /// in place. The collector traces `w_type`, `message`, `exc_object`,
-    /// `application_traceback`, `w_name_context`, `w_obj_context` and
-    /// `fmt_x0` through the registered offsets.
+    /// `application_traceback`, `w_name_context`, `w_obj_context`, `fmt_x0`
+    /// and `fmt_xstring0/1` through the registered offsets.
     /// `walk_raw_exception_roots` stays: those offsets do not cover the
     /// off-GC `malloc_typed` children of the W exception.
     pub fn walk_gc_refs(&mut self, visitor: &mut dyn FnMut(&mut majit_ir::GcRef)) {
@@ -2095,21 +2104,12 @@ impl PyError {
     }
 
     fn has_deferred_fmt(&self) -> bool {
-        self.fmt_valuefmt_len != 0
-    }
-
-    fn deferred_valuefmt(&self) -> &str {
-        if self.fmt_valuefmt_len == 0 {
-            return "";
-        }
-        let bytes =
-            unsafe { std::slice::from_raw_parts(self.fmt_valuefmt_ptr, self.fmt_valuefmt_len) };
-        std::str::from_utf8(bytes).expect("oefmt valuefmt is UTF-8")
+        self.fmt_code != 0
     }
 
     /// `error.py OpErrFmt._compute_value` for a single `%T`, `%s`, or `%R`:
     /// `space.type(value).name`, the stored text, or `space.repr(value)`,
-    /// interpolated into the format pieces. First read fills `message` and
+    /// joined between the two `xstrings`. First read fills `message` and
     /// clears the pending latch; later readers use the rstr. The `%R` arm
     /// can collect, so a caller that reads the handle afterwards pins it
     /// across this call and reloads it (`shadowstack.py` restores roots in
@@ -2125,91 +2125,55 @@ impl PyError {
         let x0_pinned = !err.fmt_x0.is_null();
         let x0_slot = pyre_object::gc_roots::shadow_stack_len();
         if x0_pinned {
-            let _ = pyre_object::gc_roots::pin_root(err.fmt_x0 as pyre_object::PyObjectRef);
+            let _ = _roots.pin_root(err.fmt_x0 as PyObjectRef);
         }
+        // `pin_root` is a safepoint, so the handle and `x0` are read back from
+        // their slots before the conversion.
         err.reload(&_roots, handle_slot);
-        let fmt = err.deferred_valuefmt();
-        let x0 = if !x0_pinned {
-            std::ptr::null_mut()
+        let x0 = if x0_pinned {
+            _roots.get(x0_slot)
         } else {
-            pyre_object::gc_roots::shadow_stack_get(x0_slot) as pyre_object::gc_hook::GCREF
+            std::ptr::null_mut()
         };
-        let mut message = Wtf8Buf::new();
-        // Walk the parts in place, as `_compute_value` walks the `strings` / `formats` that `get_operrcls2` precomputed.
-        let bytes = fmt.as_bytes();
-        let mut start = 0;
-        let mut i = 0;
-        let mut count = 0;
-        while i < bytes.len() {
-            if bytes[i] == b'%' {
-                if i + 1 >= bytes.len() {
-                    panic!("{INVALID_FORMAT_STRING}");
+        let value = match err.fmt_code {
+            b'T' => type_name_storage(x0),
+            b's' => x0 as *mut pyre_object::unicodeobject::UnicodeValueStorage,
+            b'R' => {
+                // `py_repr_wtf8` allocates and may run Python; `x0` and the
+                // handle are not read again before the reload below.
+                let source_repr = unsafe { crate::display::py_repr_wtf8(x0) }
+                    .unwrap_or_else(|_| Wtf8Buf::from_string("<unprintable>".to_string()));
+                // [3.15-spec] `%.200R` precision the int-literal message
+                // uses: upstream `OpErrFmt` renders the full repr;
+                // CPython 3.15 `PyLong_FromUnicodeObject` /
+                // `_PyLong_FromBytes` format `%.200R`; the only deferred
+                // `%R` user is the int-literal message.
+                let mut end = 0;
+                let mut points = 0;
+                while points < 200 && end < source_repr.len() {
+                    end = pyre_object::rutf8::next_codepoint_pos(&source_repr, end);
+                    points += 1;
                 }
-                if bytes[i + 1] == b'%' {
-                    message.push_str(&fmt[start..i + 1]);
-                    i += 2;
-                    start = i;
-                    continue;
-                }
-                let c = bytes[i + 1];
-                message.push_str(&fmt[start..i]);
-                match c {
-                    b'T' => {
-                        message.push_str(type_name_str(x0 as PyObjectRef));
-                        count += 1;
-                    }
-                    b's' => {
-                        message.push_wtf8(unsafe {
-                            pyre_object::unicodeobject::utf8_payload_wtf8(
-                                x0 as *const pyre_object::unicodeobject::UnicodeValueStorage,
-                            )
-                        });
-                        count += 1;
-                    }
-                    b'R' => {
-                        // `py_repr_wtf8` allocates and may run Python: take `x0`
-                        // from its pinned slot immediately before the call.
-                        let x0 = if x0_pinned {
-                            pyre_object::gc_roots::shadow_stack_get(x0_slot)
-                                as pyre_object::gc_hook::GCREF
-                        } else {
-                            std::ptr::null_mut()
-                        };
-                        let source_repr =
-                            unsafe { crate::display::py_repr_wtf8(x0 as PyObjectRef) }
-                                .unwrap_or_else(|_| {
-                                    Wtf8Buf::from_string("<unprintable>".to_string())
-                                });
-                        // [3.15-spec] `%.200R` precision the int-literal message
-                        // uses: upstream `OpErrFmt` renders the full repr;
-                        // CPython 3.15 `PyLong_FromUnicodeObject` /
-                        // `_PyLong_FromBytes` format `%.200R`; the only deferred
-                        // `%R` user is the int-literal message.
-                        for point in source_repr.code_points().take(200) {
-                            message.push(point);
-                        }
-                        count += 1;
-                    }
-                    b'8' | b'N' | b'S' | b'd' => {
-                        panic!("deferred OpErrFmt fills one %T, %s or %R operand");
-                    }
-                    _ => panic!("{INVALID_FORMAT_STRING}"),
-                }
-                i += 2;
-                start = i;
-                continue;
+                pyre_object::unicodeobject::alloc_utf8_payload(&source_repr.as_bytes()[..end], true)
             }
-            i += 1;
-        }
-        message.push_str(&fmt[start..]);
+            _ => panic!("deferred OpErrFmt fills one %T, %s or %R operand"),
+        };
         err.reload(&_roots, handle_slot);
-        // `error.py decompose_valuefmt` / `get_operrcls2`: at least one
-        // conversion, and this carrier has one `x0`.
-        assert!(count > 0, "unsupported: no % command found");
-        assert!(count == 1, "deferred OpErrFmt has one x0 operand");
-        err.set_display_message(DisplayMessage::Text(message));
+        // `''.join(lst)`. `ll_join_strs` does not collect, so the operands
+        // and the handle keep their addresses across it.
+        let message = pyre_object::lowlevel_string::ll_join_strs(&[
+            err.fmt_xstring0 as *mut pyre_object::unicodeobject::UnicodeValueStorage,
+            value,
+            err.fmt_xstring1 as *mut pyre_object::unicodeobject::UnicodeValueStorage,
+        ]);
+        err.set_message_ptr(message as pyre_object::gc_hook::GCREF);
+        // Every reference write is a clear, so no write barrier is required.
         unsafe {
-            (*err.raw()).fmt_valuefmt_len = 0;
+            let raw = err.raw();
+            (*raw).fmt_x0 = std::ptr::null_mut();
+            (*raw).fmt_xstring0 = std::ptr::null_mut();
+            (*raw).fmt_xstring1 = std::ptr::null_mut();
+            (*raw).fmt_code = 0;
         }
     }
 
@@ -3319,7 +3283,7 @@ impl PyError {
         // `space.newtext`. A deferred `%T` fills `message` on this first read.
         let _roots = pyre_object::gc_roots::push_roots();
         let handle_slot = self.pin(&_roots);
-        if self.fmt_valuefmt_len != 0 {
+        if self.has_deferred_fmt() {
             self.ensure_deferred_computed();
         }
         self.reload(&_roots, handle_slot);
@@ -3380,7 +3344,7 @@ impl PyError {
             let _ = self.copy_application_traceback_to_w();
             return self.exc_object;
         }
-        if self.fmt_valuefmt_len != 0 {
+        if self.has_deferred_fmt() {
             let roots = pyre_object::gc_roots::push_roots();
             let slot = self.pin(&roots);
             self.ensure_deferred_computed();
@@ -6792,35 +6756,52 @@ fn oefmt_single_s(w_type: PyObjectRef, valuefmt: &'static str, text: &str) -> Op
     oefmt_single_t(w_type, valuefmt, payload as pyre_object::gc_hook::GCREF)
 }
 
-/// `error.py oefmt` at a `@specialize.arg(1)` site with one interned operand.
+/// `error.py oefmt` at a `@specialize.arg(1)` site with one operand.
 /// `get_operrcls2.OpErrFmt.__init__` stores `w_type`, `x0`, and the format
 /// pieces; `_compute_value` joins them on first read.
 ///
 /// `kind` is the carrier tag for `w_type` so this body does not call
-/// `kind_of_canonical_exc_class`. The format is a `&str` literal (`__str_const`);
-/// `as_bytes` / `<[u8]>::as_ptr` / `<[u8]>::len` are the STR byte-view
-/// identity (`rstr.py`), not `str::as_ptr` / `str::len` residuals.
+/// `kind_of_canonical_exc_class`. `fmt_code` is the one entry of
+/// `decompose_valuefmt`'s `formats`, and `xstring0` / `xstring1` are its two
+/// `strings`, spelled at the call site as literals: `prebuilt_str_storage`
+/// of a literal is the literal's own constant `STR`
+/// (`BaseLLStringRepr.convert_const`), and it does not collect.
 pub fn oefmt_one(
     kind: PyErrorKind,
     w_type: PyObjectRef,
     fmt_x0: pyre_object::gc_hook::GCREF,
-    valuefmt: &'static str,
+    fmt_code: u8,
+    xstring0: &'static str,
+    xstring1: &'static str,
 ) -> OperationError {
-    make_pyerror_deferred_t(kind, w_type, fmt_x0, valuefmt.as_ptr(), valuefmt.len())
+    let fmt_xstring0 = pyre_object::unicodeobject::prebuilt_str_storage(xstring0);
+    let fmt_xstring1 = pyre_object::unicodeobject::prebuilt_str_storage(xstring1);
+    make_pyerror_deferred_t(
+        kind,
+        w_type,
+        fmt_x0,
+        fmt_code,
+        fmt_xstring0 as pyre_object::gc_hook::GCREF,
+        fmt_xstring1 as pyre_object::gc_hook::GCREF,
+    )
 }
 
 /// `OpErrFmt.__init__` for one operand (`%T` or `%s`): pin `w_type` and `x0`,
 /// then the look-inside ctor. `kind_of_canonical_exc_class` stays outside
 /// [`make_pyerror_deferred_t`] so that body is malloc + setfield.
 ///
-/// `valuefmt` is `@specialize.arg(1)`: a call-site constant whose bytes
-/// must outlive [`PyError::ensure_deferred_computed`]. Production
-/// callers pass a string literal.
+/// `valuefmt` is `@specialize.arg(1)`: a call-site constant, split by
+/// `get_operrcls2` into the `strings` and `formats` the error stores.
 fn oefmt_single_t(
     w_type: PyObjectRef,
     valuefmt: &'static str,
     fmt_x0: pyre_object::gc_hook::GCREF,
 ) -> OperationError {
+    let (strings, formats) = decompose_valuefmt(valuefmt);
+    assert_eq!(formats.len(), 1, "deferred OpErrFmt has one x0 operand");
+    let fmt_code = formats[0].as_bytes()[0];
+    let fmt_xstring0 = pyre_object::unicodeobject::prebuilt_str_storage(&strings[0]);
+    let fmt_xstring1 = pyre_object::unicodeobject::prebuilt_str_storage(&strings[1]);
     let _roots = pyre_object::gc_roots::push_roots();
     let type_slot = pyre_object::gc_roots::shadow_stack_len();
     if !w_type.is_null() {
@@ -6852,7 +6833,14 @@ fn oefmt_single_t(
     } else {
         _roots.get(obj_slot) as pyre_object::gc_hook::GCREF
     };
-    make_pyerror_deferred_t(kind, w_type, fmt_x0, valuefmt.as_ptr(), valuefmt.len())
+    make_pyerror_deferred_t(
+        kind,
+        w_type,
+        fmt_x0,
+        fmt_code,
+        fmt_xstring0 as pyre_object::gc_hook::GCREF,
+        fmt_xstring1 as pyre_object::gc_hook::GCREF,
+    )
 }
 
 /// `OperationError(w_type, space.newtext(message))`. The instance is built
@@ -6904,7 +6892,7 @@ fn operation_error_from_class(w_type: PyObjectRef, message: Wtf8Buf) -> Operatio
 /// The two `OpErrFmt` classes exist so RPython can defer `%`-interleaving until
 /// something reads the message. `get_operrcls2` cannot mint a class here; a
 /// single `%T` or `%s` text stores the same payload on `PyErrorObject`
-/// (`fmt_x0` plus the format-string constant) and formats on first read.
+/// (`fmt_x0`, `fmt_xstring0/1`, `fmt_code`) and formats on first read.
 /// The other conversions still run up front. Both arms then build the error
 /// **from `w_type`**.
 ///
@@ -7016,6 +7004,20 @@ pub fn type_name_str(w_obj: PyObjectRef) -> &'static str {
     }
 }
 
+/// [`type_name_str`] as the rstr `STR` itself: `W_TypeObject.name`, or the
+/// prebuilt `STR` of a name that has no type object.
+fn type_name_storage(w_obj: PyObjectRef) -> *mut pyre_object::unicodeobject::UnicodeValueStorage {
+    if pyre_object::tagged_int::CAN_BE_TAGGED && pyre_object::tagged_int::is_tagged_int(w_obj) {
+        return pyre_object::unicodeobject::prebuilt_str_storage("int");
+    }
+    unsafe {
+        match crate::typedef::r#type(w_obj) {
+            Some(tp) => (*(tp.as_ptr() as *const pyre_object::typeobject::W_TypeObject)).name,
+            None => pyre_object::unicodeobject::prebuilt_str_storage((*(*w_obj).ob_type).name),
+        }
+    }
+}
+
 /// Owned copy of [`type_name_str`] for callers that format into a `String`.
 pub fn type_name_of(w_obj: PyObjectRef) -> String {
     type_name_str(w_obj).to_string()
@@ -7050,7 +7052,7 @@ pub fn oefmt_noargs(kind: PyErrorKind, valuefmt: &'static str) -> OperationError
 /// reads `space.type(value).name` or the stored text only from
 /// `OperationError.get_w_value`. pyre cannot mint that class (`get_operrcls2`
 /// already admits this), so the same payload sits on `PyErrorObject`
-/// (`fmt_x0`, the format-string constant) next to `w_name_context` /
+/// (`fmt_x0`, `fmt_xstring0/1`, `fmt_code`) next to `w_name_context` /
 /// `w_obj_context`. That carrier holds one object operand; `_properror`'s
 /// `"property %R of '%s' object has no %s"` has no extra slots and stays on
 /// the eager walk. The look-inside ctor is [`make_pyerror_deferred_t`], split
@@ -7880,13 +7882,15 @@ mod tests {
     #[test]
     fn oefmt_one_is_operrfmt_init_and_defers_until_message_read() {
         // `error.py get_operrcls2.OpErrFmt.__init__`: store w_type, x0, and
-        // the format constant. `_compute_value` runs on first read.
+        // the `xstrings`. `_compute_value` runs on first read.
         let payload = pyre_object::unicodeobject::alloc_utf8_payload(b"-1.1", true);
         let err = super::oefmt_one(
             super::PyErrorKind::ValueError,
             std::ptr::null_mut(),
             payload as pyre_object::gc_hook::GCREF,
-            "expected a nonnegative input, got %s",
+            b's',
+            "expected a nonnegative input, got ",
+            "",
         );
         assert!(
             err.has_deferred_fmt(),
@@ -7899,7 +7903,7 @@ mod tests {
     #[test]
     fn oefmt_one_percent_r_defers_until_message_read() {
         // `error.py get_operrcls2.OpErrFmt.__init__`: store w_type, x0, and
-        // the format constant. `_compute_value` runs `space.repr` on first read.
+        // the `xstrings`. `_compute_value` runs `space.repr` on first read.
         crate::typedef::init_typeobjects();
         crate::test_hooks::install_hash_hook();
         let _ = crate::builtins::new_builtin_module_dict();
@@ -7908,7 +7912,9 @@ mod tests {
             super::PyErrorKind::ValueError,
             std::ptr::null_mut(),
             w_src as pyre_object::gc_hook::GCREF,
-            "invalid literal for int() with base 10: %R",
+            b'R',
+            "invalid literal for int() with base 10: ",
+            "",
         );
         assert!(
             err.has_deferred_fmt(),
@@ -7922,30 +7928,144 @@ mod tests {
     }
 
     #[test]
-    fn oefmt_one_percent_t_folds_literal_percents_around_the_code() {
+    fn oefmt_single_t_folds_literal_percents_around_the_code() {
         crate::typedef::init_typeobjects();
         crate::test_hooks::install_hash_hook();
         let _ = crate::builtins::new_builtin_module_dict();
         let w_src = pyre_object::w_str_new_managed("x");
-        let err = super::oefmt_one(
-            super::PyErrorKind::ValueError,
+        let err = super::oefmt_single_t(
             std::ptr::null_mut(),
-            w_src as pyre_object::gc_hook::GCREF,
             "100%% of %T is 50%%",
+            w_src as pyre_object::gc_hook::GCREF,
         );
+        assert!(err.has_deferred_fmt());
         assert_eq!(err.message_text(), "100% of str is 50%");
 
-        for valuefmt in ["bad %Q", "bad %", "no conversion"] {
-            let err = super::oefmt_one(
-                super::PyErrorKind::ValueError,
-                std::ptr::null_mut(),
-                w_src as pyre_object::gc_hook::GCREF,
-                valuefmt,
-            );
+        // `get_operrcls2` splits the format before the error exists, so a
+        // malformed one is rejected there.
+        for valuefmt in ["bad %Q", "bad %", "no conversion", "two %T and %T"] {
             let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _ = err.message_text();
+                let _ = super::oefmt_single_t(
+                    std::ptr::null_mut(),
+                    valuefmt,
+                    w_src as pyre_object::gc_hook::GCREF,
+                );
             }));
             assert!(panicked.is_err(), "accepted {valuefmt:?}");
+        }
+    }
+
+    #[test]
+    fn oefmt_one_call_sites_pass_decompose_valuefmt_of_their_format() {
+        use crate::{baseobjspace, builtins, pyframe};
+        let check = |valuefmt: &str, code: u8, xstring0: &str, xstring1: &str| {
+            let (strings, formats) = super::decompose_valuefmt(valuefmt);
+            assert_eq!(strings, [xstring0, xstring1], "for {valuefmt:?}");
+            assert_eq!(formats, [char::from(code).to_string()], "for {valuefmt:?}");
+        };
+        check(
+            "cannot access local variable '%s' where it is not associated with a value",
+            pyframe::LOAD_FAST_FAILED_FORMAT,
+            pyframe::LOAD_FAST_FAILED_XSTRING0,
+            pyframe::LOAD_FAST_FAILED_XSTRING1,
+        );
+        check(
+            "'%T' object cannot be interpreted as an integer",
+            baseobjspace::INDEX_TYPE_ERROR_FORMAT,
+            baseobjspace::INDEX_NOT_INTEGER_XSTRING0,
+            baseobjspace::INDEX_NOT_INTEGER_XSTRING1,
+        );
+        check(
+            "__index__ returned non-int (type %T)",
+            baseobjspace::INDEX_TYPE_ERROR_FORMAT,
+            baseobjspace::INDEX_RETURNED_NON_INT_XSTRING0,
+            baseobjspace::INDEX_RETURNED_NON_INT_XSTRING1,
+        );
+        check(
+            "'%T' object is not iterable",
+            baseobjspace::NOT_ITERABLE_FORMAT,
+            baseobjspace::NOT_ITERABLE_XSTRING0,
+            baseobjspace::NOT_ITERABLE_XSTRING1,
+        );
+        for (base, xstring0) in builtins::INVALID_INT_LITERAL_XSTRING0.iter().enumerate() {
+            check(
+                &format!("invalid literal for int() with base {base}: %R"),
+                builtins::INVALID_INT_LITERAL_FORMAT,
+                xstring0,
+                builtins::INVALID_INT_LITERAL_XSTRING1,
+            );
+        }
+    }
+
+    #[test]
+    fn oefmt_one_message_bytes_are_the_xstrings_around_the_value() {
+        crate::typedef::init_typeobjects();
+        crate::test_hooks::install_hash_hook();
+        let _ = crate::builtins::new_builtin_module_dict();
+        // WTF-8 for a lone `U+D800`.
+        let surrogate: &[u8] = &[0xED, 0xA0, 0x80];
+        let text = |bytes: &[u8]| {
+            pyre_object::unicodeobject::alloc_utf8_payload(bytes, true)
+                as pyre_object::gc_hook::GCREF
+        };
+        let w_str = |s: &str| pyre_object::w_str_new_managed(s) as pyre_object::gc_hook::GCREF;
+        let w_surrogate = pyre_object::unicodeobject::w_str_from_wtf8_managed(
+            rustpython_wtf8::Wtf8::from_bytes(surrogate)
+                .expect("the encoding of a lone surrogate is WTF-8")
+                .to_owned(),
+        ) as pyre_object::gc_hook::GCREF;
+        let accents = "\u{e9}".repeat(300);
+        let clipped = format!("<'{}>", "\u{e9}".repeat(199));
+        let cases: &[(&str, u8, pyre_object::gc_hook::GCREF, &str, &str, &[u8])] = &[
+            ("s", b's', text(b"abc"), "<", ">", b"<abc>"),
+            ("s_empty_head", b's', text(b"abc"), "", ">", b"abc>"),
+            ("s_empty_tail", b's', text(b"abc"), "<", "", b"<abc"),
+            ("s_empty_value", b's', text(b""), "<", ">", b"<>"),
+            (
+                "s_surrogate",
+                b's',
+                text(surrogate),
+                "<",
+                ">",
+                b"<\xED\xA0\x80>",
+            ),
+            ("T", b'T', w_str("x"), "<", ">", b"<str>"),
+            ("T_empty_head", b'T', w_str("x"), "", ">", b"str>"),
+            ("T_empty_tail", b'T', w_str("x"), "<", "", b"<str"),
+            ("R", b'R', w_str("x"), "<", ">", b"<'x'>"),
+            ("R_empty_head", b'R', w_str("x"), "", ">", b"'x'>"),
+            ("R_empty_tail", b'R', w_str("x"), "<", "", b"<'x'"),
+            ("R_surrogate", b'R', w_surrogate, "<", ">", b"<'\\ud800'>"),
+            (
+                "R_clipped",
+                b'R',
+                w_str(&accents),
+                "<",
+                ">",
+                clipped.as_bytes(),
+            ),
+        ];
+        for &(name, code, x0, xstring0, xstring1, want) in cases {
+            let err = super::oefmt_one(
+                PyErrorKind::ValueError,
+                std::ptr::null_mut(),
+                x0,
+                code,
+                xstring0,
+                xstring1,
+            );
+            assert!(err.message.is_null(), "case {name}");
+            err.ensure_deferred_computed();
+            let message = err.message as *const pyre_object::unicodeobject::UnicodeValueStorage;
+            assert_eq!(
+                unsafe { pyre_object::unicodeobject::utf8_payload_bytes(message) },
+                want,
+                "case {name}"
+            );
+            assert_eq!(err.fmt_code, 0, "case {name}");
+            assert!(err.fmt_x0.is_null(), "case {name}");
+            assert!(err.fmt_xstring0.is_null(), "case {name}");
+            assert!(err.fmt_xstring1.is_null(), "case {name}");
         }
     }
 
@@ -8170,6 +8290,10 @@ mod tests {
         err.set_w_name_context(dummy(0x2000));
         err.set_w_obj_context(dummy(0x3000));
         err.set_fmt_x0(dummy(0x4000) as pyre_object::gc_hook::GCREF);
+        unsafe {
+            (*err.raw()).fmt_xstring0 = dummy(0x5000) as pyre_object::gc_hook::GCREF;
+            (*err.raw()).fmt_xstring1 = dummy(0x6000) as pyre_object::gc_hook::GCREF;
+        }
         let roots = pyre_object::gc_roots::push_roots();
         let base = err.pin(&roots);
         let handle = err.as_raw();
@@ -8190,6 +8314,8 @@ mod tests {
         assert_eq!(err.w_name_context as usize, 0x2000);
         assert_eq!(err.w_obj_context as usize, 0x3000);
         assert_eq!(err.fmt_x0 as usize, 0x4000);
+        assert_eq!(err.fmt_xstring0 as usize, 0x5000);
+        assert_eq!(err.fmt_xstring1 as usize, 0x6000);
     }
 
     #[test]
@@ -8222,9 +8348,17 @@ mod tests {
             "OpErrFmt.__init__ must not call _compute_value"
         );
         assert!(!err.fmt_x0.is_null());
+        assert_eq!(err.fmt_code, b'T');
+        // `OpErrFmt.xstrings` are the constants themselves, not copies.
         assert_eq!(
-            err.fmt_valuefmt_len,
-            "object of type '%T' has no len()".len()
+            err.fmt_xstring0,
+            pyre_object::unicodeobject::prebuilt_str_storage("object of type '")
+                as pyre_object::gc_hook::GCREF
+        );
+        assert_eq!(
+            err.fmt_xstring1,
+            pyre_object::unicodeobject::prebuilt_str_storage("' has no len()")
+                as pyre_object::gc_hook::GCREF
         );
         assert_eq!(err.kind, PyErrorKind::TypeError);
         drop(err);
@@ -8253,7 +8387,7 @@ mod tests {
             !err.message.is_null(),
             "mixed %R+%s cannot ride the single-%T deferred carrier"
         );
-        assert_eq!(err.fmt_valuefmt_len, 0);
+        assert_eq!(err.fmt_code, 0);
         assert_eq!(
             err.message_wtf8().as_str(),
             Ok("property 'foo' of 'C' object has no setter")
@@ -8292,7 +8426,7 @@ mod tests {
         assert_eq!(err.w_type, roots.get(type_slot));
         assert_eq!(err.message, message);
         assert!(err.exc_object.is_null());
-        assert_eq!(err.fmt_valuefmt_len, 0);
+        assert_eq!(err.fmt_code, 0);
         let again = super::oefmt_noargs(PyErrorKind::ZeroDivisionError, "division by zero");
         err.reload(&roots, err_slot);
         assert_eq!(err.message, again.message);

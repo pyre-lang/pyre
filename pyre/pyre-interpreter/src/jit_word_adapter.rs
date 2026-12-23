@@ -240,7 +240,7 @@ impl JitWordRet for Option<crate::PyError> {
 /// rebuilds the carrier (`exceptiontransform.py` `except OperationError
 /// as e`). Reading the word as `&*(word as *const PyError)` would take a
 /// `W`'s `ob_type` for the handle, and a bare `from_raw` on a `W` would
-/// load `PyErrorObject.fmt_valuefmt_*` off the instance layout.
+/// load `PyErrorObject.fmt_code` off the instance layout.
 ///
 /// Wrap only a live application exception. An unstamped carrier (class
 /// word not `PYERROR_TYPE`) stays `from_raw`: `from_exc_cell` would treat

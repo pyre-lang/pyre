@@ -575,6 +575,13 @@ pub unsafe fn walk_enrolled_code_roots(
             &mut *(&mut code.co_names_w as *mut *mut pyre_object::FixedObjectArray
                 as *mut majit_ir::GcRef),
         );
+        // `pycode.py _immutable_fields_ co_varnames[*]`. Same array family
+        // as `co_names_w`; missing this visit is a use-after-move of the
+        // interned locals `getlocalvarname` reads.
+        visitor(
+            &mut *(&mut code.co_varnames as *mut *mut pyre_object::FixedObjectArray
+                as *mut majit_ir::GcRef),
+        );
         // mapdict.py CacheEntry: `_fill_cache` stores `map_wref` /
         // `attr_wref` (`weakref.ref`) and `w_method`. The CacheEntry
         // hangs off `PyCode._mapdict_caches` as a raw Vec, so this
@@ -5879,17 +5886,8 @@ impl OpcodeStepExecutor for PyFrame {
 
     fn delete_fast(&mut self, idx: usize) -> Result<(), PyError> {
         if locals_w!(self)[idx].is_null() {
-            // `pyopcode.py DELETE_FAST` → `getlocalvarname` →
-            // `self.getcode().co_varnames[index]`.
-            let code = self.getcode();
-            let name = if idx < code.varnames.len() {
-                code.varnames[idx].as_str()
-            } else {
-                ""
-            };
-            return Err(PyError::unbound_local_error(format!(
-                "cannot access local variable '{name}' where it is not associated with a value"
-            )));
+            // `pyopcode.py DELETE_FAST` → `_load_fast_failed`.
+            return Err(self._load_fast_failed(idx));
         }
         self.set_locals_w(idx, PY_NULL);
         Ok(())

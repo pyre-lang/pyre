@@ -608,6 +608,7 @@ pub const _immutable_fields_Signature: &str =
     "code_ptr",
     "co_consts_w[*]",
     "co_names_w[*]",
+    "co_varnames[*]",
     "cell_families[*]",
     "co_nlocals",
     "co_stacksize",
@@ -787,6 +788,13 @@ pub struct PyCode {
     /// whose `co_names` is empty, holds a zero-length array — never null
     /// (`pycode.py PyCode.__init__` builds `[]` when `names` is empty).
     pub co_names_w: *mut FixedObjectArray,
+    /// `pycode.py self.co_varnames = varnames` (`_immutable_fields_
+    /// co_varnames[*]`). `getlocalvarname(index)` (`pyopcode.py`) is
+    /// `self.getcode().co_varnames[index]`.
+    ///
+    /// Interned in `PyCode.__init__` the same way `co_names_w` is. An empty
+    /// `varnames` list still gets a zero-length array — never null.
+    pub co_varnames: *mut FixedObjectArray,
     /// `pycode.py self.co_qualname = qualname` realized as one shared
     /// wrapped object.
     ///
@@ -1561,6 +1569,16 @@ fn w_code_new_owned(
             .names
             .len()
     };
+    // `pycode.py` `PyCode.__init__` stores `co_varnames` as the interned
+    // locals table `getlocalvarname` indexes. Marshal already interned
+    // those strings in localsplus order after `co_names`.
+    let varnames_len = if !code_ptr_aligned {
+        0
+    } else {
+        unsafe { &*(code_ptr as *const crate::CodeObject) }
+            .varnames
+            .len()
+    };
     let npure_cellvars = if !code_ptr_aligned {
         u32::MAX
     } else {
@@ -1622,6 +1640,7 @@ fn w_code_new_owned(
         mapdict_caches,
         co_consts_w: std::ptr::null_mut(),
         co_names_w: std::ptr::null_mut(),
+        co_varnames: std::ptr::null_mut(),
         w_qualname: pyre_object::PY_NULL,
         w_name: pyre_object::PY_NULL,
         w_filename: pyre_object::PY_NULL,
@@ -1760,6 +1779,12 @@ fn w_code_new_owned(
     let _ = pyre_object::gc_roots::pin_root(names_table as pyre_object::PyObjectRef);
     // `pycode.py self.co_names_w = [space.new_interned_str(aname) for aname in names]`.
     // Interning allocates, so each store reloads the table from its root slot.
+    // Marshal hands `co_names` then localsplus (varnames first); a slice
+    // shorter than `names_len + varnames_len` is names-only (compiler tests).
+    // `get` is None when the slice is too short; `then_some` would still
+    // evaluate the range and panic on the empty `&[]` compiler path.
+    let interned_names = interned_name_slots.get(..names_len);
+    let interned_varnames = interned_name_slots.get(names_len..names_len + varnames_len);
     for index in 0..names_len {
         // `pycode.py` `PyCode.__init__` stores `new_interned_str`.
         // Marshal already produced the `str` (`str_from_value`); one
@@ -1767,8 +1792,8 @@ fn w_code_new_owned(
         // publishes the immortal miss. Interning the copied `String`
         // after a separate interned-ness probe looked the same value
         // up a second time.
-        let prebuilt = (interned_name_slots.len() == names_len)
-            .then(|| pyre_object::gc_roots::shadow_stack_get(interned_name_slots[index]));
+        let prebuilt =
+            interned_names.map(|slots| pyre_object::gc_roots::shadow_stack_get(slots[index]));
         let realized = match prebuilt {
             Some(obj) if !obj.is_null() => unsafe {
                 pyre_object::unicodeobject::intern_existing_str(obj)
@@ -1786,6 +1811,33 @@ fn w_code_new_owned(
         let names_table =
             pyre_object::gc_roots::shadow_stack_get(names_slot) as *mut FixedObjectArray;
         unsafe { (*names_table).set_ref(index, realized) };
+    }
+    // `pycode.py` `co_varnames[*]`: interned locals, empty list → zero-length
+    // array, never null.
+    let varnames_table = unsafe { alloc_co_consts_array(varnames_len) };
+    if varnames_table.is_null() {
+        return Err(code_new_memory_error());
+    }
+    let varnames_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(varnames_table as pyre_object::PyObjectRef);
+    for index in 0..varnames_len {
+        let prebuilt =
+            interned_varnames.map(|slots| pyre_object::gc_roots::shadow_stack_get(slots[index]));
+        let realized = match prebuilt {
+            Some(obj) if !obj.is_null() => unsafe {
+                pyre_object::unicodeobject::intern_existing_str(obj)
+            },
+            _ => {
+                let code_ref = unsafe { &*(code_ptr as *const crate::CodeObject) };
+                pyre_object::unicodeobject::intern_str_value(code_ref.varnames[index].as_ref())
+            }
+        };
+        if realized.is_null() && pyre_object::gc_hook::gc_alloc_failed_pending() {
+            return Err(code_new_memory_error());
+        }
+        let varnames_table =
+            pyre_object::gc_roots::shadow_stack_get(varnames_slot) as *mut FixedObjectArray;
+        unsafe { (*varnames_table).set_ref(index, realized) };
     }
     let table = unsafe { alloc_co_consts_array(consts_len) };
     if table.is_null() {
@@ -1812,6 +1864,8 @@ fn w_code_new_owned(
             pyre_object::gc_roots::shadow_stack_get(table_slot) as *mut FixedObjectArray;
         (*owner).co_names_w =
             pyre_object::gc_roots::shadow_stack_get(names_slot) as *mut FixedObjectArray;
+        (*owner).co_varnames =
+            pyre_object::gc_roots::shadow_stack_get(varnames_slot) as *mut FixedObjectArray;
     }
     cleanup.disarm();
     Ok(pyre_object::gc_roots::shadow_stack_get(obj_slot))
@@ -1864,10 +1918,12 @@ pub fn box_code_object(code: crate::CodeObject) -> crate::PyResult {
     box_code_object_with_hidden_applevel(code, false)
 }
 
-/// [`box_code_object`] when marshal already interned `co_names`.
+/// [`box_code_object`] when marshal already interned `co_names` (and,
+/// when the slice is long enough, `co_varnames`).
 ///
 /// `name_slots` are shadow-stack indices of those interned strings, in
-/// `co_names` order. `pycode.py` `PyCode.__init__` would call
+/// `co_names` order, then `co_varnames` when marshal produced localsplus
+/// after names. `pycode.py` `PyCode.__init__` would call
 /// `new_interned_str` on the same characters; a slot that is already that
 /// interned object is stored as-is. Compiler-boundary constants stay empty
 /// so the caller can store the decoded objects (`w_code_fill_wrapped_consts`).
@@ -2431,6 +2487,56 @@ unsafe fn w_code_fill_names_from_tuple(obj: PyObjectRef, names: PyObjectRef) {
     }
 }
 
+/// Preserve interned `co_varnames` identities when `code.replace()` leaves
+/// `co_varnames` alone. Twin of [`w_code_copy_name_slots`].
+unsafe fn w_code_copy_varname_slots(dst: PyObjectRef, src: PyObjectRef) {
+    let roots = pyre_object::gc_roots::push_roots();
+    let root_base = roots.publish(&[dst, src]);
+    roots.normalize(root_base, 2);
+    let dst = roots.get(root_base);
+    let src = roots.get(root_base + 1);
+    let dst_code = unsafe { &*(dst as *const PyCode) };
+    let src_code = unsafe { &*(src as *const PyCode) };
+    let n = unsafe {
+        (&*dst_code.co_varnames)
+            .len()
+            .min((&*src_code.co_varnames).len())
+    };
+    for index in 0..n {
+        let src_table = unsafe { (*(roots.get(root_base + 1) as *const PyCode)).co_varnames };
+        let value =
+            unsafe { (&*src_table).load_atomic(index, std::sync::atomic::Ordering::Acquire) };
+        if !value.is_null() {
+            let dst_table = unsafe { (*(roots.get(root_base) as *const PyCode)).co_varnames };
+            unsafe { (&mut *dst_table).set_ref(index, value) };
+        }
+    }
+}
+
+/// Install `co_varnames` from the tuple `CodeType.__new__` / `code.replace`
+/// was given. Twin of [`w_code_fill_names_from_tuple`].
+unsafe fn w_code_fill_varnames_from_tuple(obj: PyObjectRef, names: PyObjectRef) {
+    if unsafe { !pyre_object::is_tuple(names) } {
+        return;
+    }
+    let code = unsafe { &*(obj as *const PyCode) };
+    let count = unsafe { (*code.co_varnames).len() }.min(pyre_object::w_tuple_len(names));
+    if count == 0 {
+        return;
+    }
+    let published = publish_code_slot_store_rooting(obj, &[names]);
+    let mut index = 0usize;
+    while index < count {
+        if let Some(value) = unsafe { pyre_object::w_tuple_getitem(published.get(0), index as i64) }
+        {
+            let interned = unsafe { interned_co_name(value) };
+            let table = unsafe { (*(published.owner() as *const PyCode)).co_varnames };
+            unsafe { (&mut *table).set_ref(index, interned) };
+        }
+        index += 1;
+    }
+}
+
 /// The keyword-only fields `code.replace` accepts, in the order
 /// `pypy/interpreter/pycode.py` reconstructs the code object.
 const REPLACE_KWARGS: [&str; 18] = [
@@ -2677,6 +2783,7 @@ pub unsafe fn code_new(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyErr
         unsafe { set_co_code_bytes(result, co_code_bytes) };
         unsafe { w_code_fill_consts_from_tuple(result, arg(8)) };
         unsafe { w_code_fill_names_from_tuple(result, arg(9)) };
+        unsafe { w_code_fill_varnames_from_tuple(result, arg(10)) };
     });
     Ok(result)
 }
@@ -3698,6 +3805,11 @@ pub unsafe fn code_replace(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::P
     } else {
         unsafe { w_code_copy_name_slots(result_roots.get(result_slot), w_self()) };
     }
+    if let Some(varnames) = get("co_varnames") {
+        unsafe { w_code_fill_varnames_from_tuple(result_roots.get(result_slot), varnames) };
+    } else {
+        unsafe { w_code_copy_varname_slots(result_roots.get(result_slot), w_self()) };
+    }
     Ok(result_roots.get(result_slot))
 }
 
@@ -4101,6 +4213,15 @@ pub unsafe fn w_code_const(w_code_obj: PyObjectRef, idx: usize) -> PyObjectRef {
 /// `w_code_obj` must point to a `PyCode` whose `co_names_w` covers `idx`.
 pub unsafe fn w_code_getname_w(w_code_obj: PyObjectRef, idx: usize) -> PyObjectRef {
     let table = unsafe { (*(w_code_obj as *const PyCode)).co_names_w };
+    unsafe { (&*table)[idx] }
+}
+
+/// `pyopcode.py getlocalvarname(index) -> self.getcode().co_varnames[index]`.
+///
+/// # Safety
+/// `w_code_obj` must point to a `PyCode` whose `co_varnames` covers `idx`.
+pub unsafe fn w_code_getlocalvarname(w_code_obj: PyObjectRef, idx: usize) -> PyObjectRef {
+    let table = unsafe { (*(w_code_obj as *const PyCode)).co_varnames };
     unsafe { (&*table)[idx] }
 }
 
@@ -5268,6 +5389,10 @@ pub unsafe fn pycode_destructor(obj_addr: usize) {
         unsafe { pyre_object::dealloc_mro_block(code.co_names_w) };
         code.co_names_w = std::ptr::null_mut();
     }
+    if !code.co_varnames.is_null() {
+        unsafe { pyre_object::dealloc_mro_block(code.co_varnames) };
+        code.co_varnames = std::ptr::null_mut();
+    }
     if !code.filename_bytes.is_null() {
         drop(unsafe { Box::from_raw(code.filename_bytes) });
         code.filename_bytes = std::ptr::null_mut();
@@ -5953,6 +6078,44 @@ mod tests {
             };
             assert!(std::ptr::eq(stored, expected));
         }
+        {
+            // interned_co_varnames_keep_the_marshal_object
+            let module = compile_exec("def f(x):\n    return x\n").expect("compile");
+            let code = module
+                .constants
+                .iter()
+                .find_map(|constant| match constant {
+                    crate::bytecode::ConstantData::Code { code } => Some((**code).clone()),
+                    _ => None,
+                })
+                .expect("function");
+            assert!(!code.varnames.is_empty(), "co_varnames");
+            let _roots = pyre_object::gc_roots::push_roots();
+            let mut slots = Vec::new();
+            for name in &code.names {
+                let obj = unsafe { pyre_object::unicodeobject::intern_str_value(name.as_ref()) };
+                let slot = pyre_object::gc_roots::shadow_stack_len();
+                let _ = pyre_object::gc_roots::pin_root(obj);
+                slots.push(slot);
+            }
+            let mut expected_var = pyre_object::PY_NULL;
+            for (index, name) in code.varnames.iter().enumerate() {
+                let obj = unsafe { pyre_object::unicodeobject::intern_str_value(name.as_ref()) };
+                let slot = pyre_object::gc_roots::shadow_stack_len();
+                let _ = pyre_object::gc_roots::pin_root(obj);
+                slots.push(slot);
+                if index == 0 {
+                    expected_var = obj;
+                }
+            }
+            let w_code = box_code_object_with_interned_name_slots(code, &slots).unwrap();
+            let stored = unsafe {
+                let py = &*(w_code as *const PyCode);
+                assert!(!py.co_varnames.is_null());
+                (*py.co_varnames).as_slice()[0]
+            };
+            assert!(std::ptr::eq(stored, expected_var));
+        }
     }
 
     /// The entry payload is peeked, not consumed: `advance` moves by the
@@ -6607,6 +6770,81 @@ mod tests {
         let copy_table = co_names_table(copy_dst);
         unsafe { w_code_copy_name_slots(copy_dst, named) };
         assert_eq!(co_names_table(copy_dst), copy_table);
+        let copied = unsafe { &*copy_table };
+        assert_eq!(copied[0], first);
+        assert_eq!(copied[1], second);
+    }
+
+    fn co_varnames_table(w_code: PyObjectRef) -> *mut FixedObjectArray {
+        let table = unsafe { (*(w_code as *const PyCode)).co_varnames };
+        assert!(
+            !table.is_null(),
+            "co_varnames is never null (pycode.py PyCode.__init__ empty list)"
+        );
+        table
+    }
+
+    #[test]
+    fn co_varnames_slots_are_interned_at_construction() {
+        let source = "def f(a):\n    return a\n";
+        let w_code = box_code_object(nested_code(source)).unwrap();
+        let w_code_again = box_code_object(nested_code(source)).unwrap();
+        let table = co_varnames_table(w_code);
+        let slots = unsafe { &*table };
+        let again = unsafe { &*co_varnames_table(w_code_again) };
+        assert!(!slots.is_empty());
+        assert_eq!(slots.len(), again.len());
+        for (index, (left, right)) in slots.as_slice().iter().zip(again.as_slice()).enumerate() {
+            assert!(!left.is_null());
+            assert_eq!(left, right);
+            assert!(unsafe { pyre_object::unicodeobject::is_interned_exact_str(*left) });
+            assert_eq!(unsafe { w_code_getlocalvarname(w_code, index) }, *left);
+        }
+        let replaced = unsafe { code_replace(&[w_code]).expect("replace") };
+        let copied_table = co_varnames_table(replaced);
+        let copied = unsafe { &*copied_table };
+        for (src, dst) in slots.as_slice().iter().zip(copied.as_slice()) {
+            assert_eq!(src, dst);
+        }
+        let stub = w_code_new(std::ptr::null()).unwrap();
+        assert_eq!(unsafe { (*co_varnames_table(stub)).len() }, 0);
+        let unaligned = w_code_new(0xDEAD_BEEF as *const ()).unwrap();
+        assert_eq!(unsafe { (*co_varnames_table(unaligned)).len() }, 0);
+    }
+
+    #[test]
+    fn co_varnames_empty_replace_and_fill_keep_the_gc_table() {
+        let empty = box_code_object(nested_code("def f():\n    return 1\n")).unwrap();
+        let empty_table = co_varnames_table(empty);
+        assert_eq!(unsafe { (*empty_table).len() }, 0);
+        let replaced = unsafe { code_replace(&[empty]).expect("replace empty varnames") };
+        let replaced_table = co_varnames_table(replaced);
+        assert_eq!(unsafe { (*replaced_table).len() }, 0);
+        let empty_tuple = pyre_object::w_tuple_new(Vec::new());
+        unsafe { w_code_fill_varnames_from_tuple(empty, empty_tuple) };
+        assert_eq!(co_varnames_table(empty), empty_table);
+        unsafe { w_code_copy_varname_slots(empty, replaced) };
+        assert_eq!(co_varnames_table(empty), empty_table);
+
+        let named = box_code_object(nested_code("def g(a, b):\n    return a + b\n")).unwrap();
+        let named_table = co_varnames_table(named);
+        assert_eq!(unsafe { (*named_table).len() }, 2);
+        let first = pyre_object::unicodeobject::intern_str_value("x");
+        let second = pyre_object::unicodeobject::intern_str_value("y");
+        let names = pyre_object::w_tuple_new(vec![first, second]);
+        unsafe { w_code_fill_varnames_from_tuple(named, names) };
+        assert_eq!(
+            co_varnames_table(named),
+            named_table,
+            "fill writes the existing GC table, it does not replace the allocation"
+        );
+        let slots = unsafe { &*named_table };
+        assert_eq!(slots[0], first);
+        assert_eq!(slots[1], second);
+        let copy_dst = box_code_object(nested_code("def h(a, b):\n    return a + b\n")).unwrap();
+        let copy_table = co_varnames_table(copy_dst);
+        unsafe { w_code_copy_varname_slots(copy_dst, named) };
+        assert_eq!(co_varnames_table(copy_dst), copy_table);
         let copied = unsafe { &*copy_table };
         assert_eq!(copied[0], first);
         assert_eq!(copied[1], second);

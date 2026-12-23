@@ -14780,6 +14780,51 @@ pub(crate) fn _string_to_int_or_long_unicode(
     parse_int_from_str(w_value(), &normalized, 10)
 }
 
+/// `decompose_valuefmt` of the [`invalid_int_literal`] format: the one
+/// conversion and the literal on each side of it. `XSTRING0` is indexed by
+/// `base` for 0..=36; `wrap_parsestringerror` names the base in `e.msg`.
+pub(crate) const INVALID_INT_LITERAL_FORMAT: u8 = b'R';
+pub(crate) const INVALID_INT_LITERAL_XSTRING0: [&str; 37] = [
+    "invalid literal for int() with base 0: ",
+    "invalid literal for int() with base 1: ",
+    "invalid literal for int() with base 2: ",
+    "invalid literal for int() with base 3: ",
+    "invalid literal for int() with base 4: ",
+    "invalid literal for int() with base 5: ",
+    "invalid literal for int() with base 6: ",
+    "invalid literal for int() with base 7: ",
+    "invalid literal for int() with base 8: ",
+    "invalid literal for int() with base 9: ",
+    "invalid literal for int() with base 10: ",
+    "invalid literal for int() with base 11: ",
+    "invalid literal for int() with base 12: ",
+    "invalid literal for int() with base 13: ",
+    "invalid literal for int() with base 14: ",
+    "invalid literal for int() with base 15: ",
+    "invalid literal for int() with base 16: ",
+    "invalid literal for int() with base 17: ",
+    "invalid literal for int() with base 18: ",
+    "invalid literal for int() with base 19: ",
+    "invalid literal for int() with base 20: ",
+    "invalid literal for int() with base 21: ",
+    "invalid literal for int() with base 22: ",
+    "invalid literal for int() with base 23: ",
+    "invalid literal for int() with base 24: ",
+    "invalid literal for int() with base 25: ",
+    "invalid literal for int() with base 26: ",
+    "invalid literal for int() with base 27: ",
+    "invalid literal for int() with base 28: ",
+    "invalid literal for int() with base 29: ",
+    "invalid literal for int() with base 30: ",
+    "invalid literal for int() with base 31: ",
+    "invalid literal for int() with base 32: ",
+    "invalid literal for int() with base 33: ",
+    "invalid literal for int() with base 34: ",
+    "invalid literal for int() with base 35: ",
+    "invalid literal for int() with base 36: ",
+];
+pub(crate) const INVALID_INT_LITERAL_XSTRING1: &str = "";
+
 /// `wrap_parsestringerror(space, e, w_source)` — report the original Python
 /// source object, not the whitespace-trimmed or Unicode-normalized buffer the
 /// number parser consumes internally.
@@ -14792,48 +14837,6 @@ fn invalid_int_literal(w_source: PyObjectRef, base: u32) -> crate::PyError {
     // source is the object stored as `x0`; the repr clip lives in
     // `PyError::ensure_deferred_computed`.
     const MAX_REPR_CODE_POINTS: usize = 200;
-    // `oefmt_one` stores the format pointer, so each entry is a `'static`
-    // literal. Indexed by `base` for 0..=36; `wrap_parsestringerror` names
-    // the base in `e.msg`.
-    const INVALID_INT_LITERAL_FMT: [&str; 37] = [
-        "invalid literal for int() with base 0: %R",
-        "invalid literal for int() with base 1: %R",
-        "invalid literal for int() with base 2: %R",
-        "invalid literal for int() with base 3: %R",
-        "invalid literal for int() with base 4: %R",
-        "invalid literal for int() with base 5: %R",
-        "invalid literal for int() with base 6: %R",
-        "invalid literal for int() with base 7: %R",
-        "invalid literal for int() with base 8: %R",
-        "invalid literal for int() with base 9: %R",
-        "invalid literal for int() with base 10: %R",
-        "invalid literal for int() with base 11: %R",
-        "invalid literal for int() with base 12: %R",
-        "invalid literal for int() with base 13: %R",
-        "invalid literal for int() with base 14: %R",
-        "invalid literal for int() with base 15: %R",
-        "invalid literal for int() with base 16: %R",
-        "invalid literal for int() with base 17: %R",
-        "invalid literal for int() with base 18: %R",
-        "invalid literal for int() with base 19: %R",
-        "invalid literal for int() with base 20: %R",
-        "invalid literal for int() with base 21: %R",
-        "invalid literal for int() with base 22: %R",
-        "invalid literal for int() with base 23: %R",
-        "invalid literal for int() with base 24: %R",
-        "invalid literal for int() with base 25: %R",
-        "invalid literal for int() with base 26: %R",
-        "invalid literal for int() with base 27: %R",
-        "invalid literal for int() with base 28: %R",
-        "invalid literal for int() with base 29: %R",
-        "invalid literal for int() with base 30: %R",
-        "invalid literal for int() with base 31: %R",
-        "invalid literal for int() with base 32: %R",
-        "invalid literal for int() with base 33: %R",
-        "invalid literal for int() with base 34: %R",
-        "invalid literal for int() with base 35: %R",
-        "invalid literal for int() with base 36: %R",
-    ];
     // `_PyLong_FromBytes` renders the buffer it was handed through a fresh
     // `PyBytes_FromStringAndSize`, so a `bytearray` — or a subclass of either
     // — reports its contents as `b'-'` rather than its own repr.
@@ -14857,7 +14860,9 @@ fn invalid_int_literal(w_source: PyObjectRef, base: u32) -> crate::PyError {
         crate::PyErrorKind::ValueError,
         w_type,
         rendered as pyre_object::gc_hook::GCREF,
-        INVALID_INT_LITERAL_FMT[base as usize],
+        INVALID_INT_LITERAL_FORMAT,
+        INVALID_INT_LITERAL_XSTRING0[base as usize],
+        INVALID_INT_LITERAL_XSTRING1,
     )
 }
 

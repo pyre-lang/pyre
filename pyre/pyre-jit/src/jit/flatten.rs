@@ -2848,8 +2848,8 @@ pub fn graph_op_can_raise(op: &super::flow::SpaceOperation) -> bool {
     if binary_op_tag_for_opname(opname).is_some() || compare_op_tag_for_opname(opname).is_some() {
         return true;
     }
-    // `load_method_self`, `store_deref_value`, `unbound_local_error`
-    // lower with `PlainCannotRaise` and are intentionally absent.
+    // `load_method_self`, `store_deref_value` lower with
+    // `PlainCannotRaise` and are intentionally absent.
     matches!(
         opname,
         "bool"
@@ -2867,7 +2867,6 @@ pub fn graph_op_can_raise(op: &super::flow::SpaceOperation) -> bool {
             | "simple_call"
             | "getattr"
             | "load_special"
-            | "load_fast_check"
             | "store_attr"
             | "binary_slice"
             | "newslice"
@@ -3948,22 +3947,6 @@ pub struct LoweringContext {
     /// `inline_call_r_r` of `baseobjspace::not_` when that body is fully
     /// bound, otherwise this residual (`bh_unary_not_fn`, MayForce).
     pub unary_not_fn_idx: u16,
-    /// `load_fast_check_fn` descrs-pool index.  LOAD_FAST_CHECK records the
-    /// `load_fast_check(value, code, name_idx)` HLOp lowered to
-    /// `residual_call_ir_r(ConstInt(fn_idx), ListR([value, code]),
-    /// ListI([name_idx]), Descr) → reg` via
-    /// [`lower_load_fast_check_hlop_to_insn`] (the two-Ref-plus-one-Int
-    /// LOAD_ATTR shape); `bh_load_fast_check_fn` returns the local when bound
-    /// or raises the unbound `UnboundLocalError` (reads only the code object's
-    /// immutable `co_varnames`, writes nothing, runs no user code →
-    /// `CanRaise`).
-    pub load_fast_check_fn_idx: u16,
-    /// `unbound_local_error_fn` descrs-pool index. DELETE_FAST records the
-    /// `unbound_local_error(code, name_idx)` HLOp only on its unbound arm,
-    /// lowered to `residual_call_ir_r(ConstInt(fn_idx), ListI([name_idx]),
-    /// ListR([code]), Descr) -> reg`. The helper constructs and returns the
-    /// exception value (`PlainCannotRaise`) for the explicit raise edge.
-    pub unbound_local_error_fn_idx: u16,
     /// `list_extend_fn` descrs-pool index.  LIST_EXTEND records the
     /// `list_extend(list, iterable)` HLOp lowered to
     /// `residual_call_r_v(ConstInt(fn_idx), ListR([list, iterable]), Descr)`
@@ -6074,14 +6057,6 @@ where
     if let Some(insn) = lower_unary_not_hlop_to_insn(op, ctx, get_register, lower_constant) {
         return Some(insn);
     }
-    if let Some(insn) = lower_load_fast_check_hlop_to_insn(op, ctx, get_register, lower_constant) {
-        return Some(insn);
-    }
-    if let Some(insn) =
-        lower_unbound_local_error_hlop_to_insn(op, ctx, get_register, lower_constant)
-    {
-        return Some(insn);
-    }
     None
 }
 
@@ -6232,105 +6207,6 @@ where
                 vec![Operand::ConstInt(method_kind)],
             )),
             Operand::ListOfKind(ListOfKind::new(Kind::Ref, vec![obj])),
-            descr_operand,
-        ],
-        dst_reg,
-    ))
-}
-
-/// Lower the LOAD_FAST_CHECK pyre HLOp `load_fast_check(value, code,
-/// name_idx)` → the unbound-local guard residual `residual_call_ir_r(
-/// ConstInt(load_fast_check_fn_idx), ListI([name_idx]), ListR([value,
-/// code]), Descr) → reg`.  The two-Ref-plus-one-Int shape of
-/// [`lower_getattr_hlop_to_insn`]; `bh_load_fast_check_fn(value, code,
-/// name_idx)` returns the local when bound or raises the unbound
-/// `UnboundLocalError` (reads only the code object's immutable `co_varnames`,
-/// writes nothing, runs no user code → `CanRaise`).  Returns `None` for a
-/// non-`load_fast_check` opname or unexpected arity so the caller can fall
-/// through.
-pub fn lower_load_fast_check_hlop_to_insn<F, LC>(
-    op: &super::flow::SpaceOperation,
-    ctx: &LoweringContext,
-    get_register: &mut F,
-    lower_constant: &mut LC,
-) -> Option<Insn>
-where
-    F: FnMut(super::flow::Variable) -> Register,
-    LC: FnMut(&Constant) -> Operand,
-{
-    if op.opname != "load_fast_check" || op.args.len() != 3 {
-        return None;
-    }
-    let value = operand_for_value_arg(&op.args[0], get_register, lower_constant)?;
-    let code = operand_for_value_arg(&op.args[1], get_register, lower_constant)?;
-    let name_idx = const_int_for_value_arg(&op.args[2])?;
-    let dst_reg = match &op.result {
-        Some(super::flow::FlowValue::Variable(var)) => get_register(*var),
-        _ => return None,
-    };
-    // The same `CanRaise` the helper is bound with: the stub's EffectInfo is
-    // what the recorded trace descr carries, and a descr that disagreed with
-    // the binding would dispatch through the other branch.
-    let mut effect_info = effect_info_for_call_flavor(CallFlavor::CanRaise);
-    // Tag the helper calldescr so the full-body walker recognizes the call and
-    // folds a bound local to `guard_nonnull` + the operand.  The tag is the
-    // recognition vehicle (the walker crate cannot match the helper by
-    // fnaddr); a decline falls back to this same residual.
-    effect_info.runtime_helper = majit_ir::RuntimeHelperKind::LoadFastCheck;
-    let descr_operand = residual_call_descr_operand(
-        effect_info,
-        vec![Kind::Ref, Kind::Ref, Kind::Int],
-        Some(Kind::Ref),
-    );
-    Some(Insn::op_with_result(
-        "residual_call_ir_r",
-        vec![
-            Operand::ConstInt(ctx.load_fast_check_fn_idx as i64),
-            Operand::ListOfKind(ListOfKind::new(
-                Kind::Int,
-                vec![Operand::ConstInt(name_idx)],
-            )),
-            Operand::ListOfKind(ListOfKind::new(Kind::Ref, vec![value, code])),
-            descr_operand,
-        ],
-        dst_reg,
-    ))
-}
-
-/// Lower DELETE_FAST's `unbound_local_error(code, name_idx)` HLOp to the
-/// construct-and-return residual used by its explicit raise arm.
-pub fn lower_unbound_local_error_hlop_to_insn<F, LC>(
-    op: &super::flow::SpaceOperation,
-    ctx: &LoweringContext,
-    get_register: &mut F,
-    lower_constant: &mut LC,
-) -> Option<Insn>
-where
-    F: FnMut(super::flow::Variable) -> Register,
-    LC: FnMut(&Constant) -> Operand,
-{
-    if op.opname != "unbound_local_error" || op.args.len() != 2 {
-        return None;
-    }
-    let code = operand_for_value_arg(&op.args[0], get_register, lower_constant)?;
-    let name_idx = const_int_for_value_arg(&op.args[1])?;
-    let dst_reg = match &op.result {
-        Some(super::flow::FlowValue::Variable(var)) => get_register(*var),
-        _ => return None,
-    };
-    let mut effect_info = effect_info_for_call_flavor(CallFlavor::PlainCannotRaise);
-    effect_info.runtime_helper = majit_ir::RuntimeHelperKind::UnboundLocalError;
-    let descr_operand =
-        residual_call_descr_operand(effect_info, vec![Kind::Ref, Kind::Int], Some(Kind::Ref));
-    Some(Insn::op_with_result(
-        "residual_call_ir_r",
-        vec![
-            Operand::ConstInt(ctx.unbound_local_error_fn_idx as i64),
-            Operand::ListOfKind(ListOfKind::new(
-                Kind::Int,
-                vec![Operand::ConstInt(name_idx)],
-            )),
-            Operand::ListOfKind(ListOfKind::new(Kind::Ref, vec![code])),
             descr_operand,
         ],
         dst_reg,
@@ -6536,7 +6412,7 @@ where
 /// Lower the LOAD_DEREF pyre HLOp `load_deref_value(cell, code, deref_idx)`
 /// → `result: Ref` to `residual_call_ir_r(ConstInt(load_deref_value_fn_idx),
 /// ListI([deref_idx]), ListR([cell, code]), Descr) → reg`, the two-Ref-plus-
-/// one-Int [`lower_load_fast_check_hlop_to_insn`] shape.  `cell` is the slot
+/// one-Int [`lower_getattr_hlop_to_insn`] shape.  `cell` is the slot
 /// read from `locals_cells_stack_w`; `bh_load_deref_value_fn(cell, code,
 /// deref_idx)` dereferences it and raises the named unbound-variable
 /// `NameError` resolved through `code` + `deref_idx`.  It reads mutable heap
@@ -12863,7 +12739,6 @@ mod tests {
             load_deref_value_fn_idx: 108,
             unary_invert_fn_idx: 109,
             unary_not_fn_idx: 110,
-            load_fast_check_fn_idx: 111,
             unary_negative_fn_idx: 112,
             list_extend_fn_idx: 113,
             store_deref_value_fn_idx: 114,
@@ -14690,90 +14565,6 @@ mod tests {
                 super::lower_unary_not_hlop_to_insn(op, ctx, &mut |v| gr(v), &mut |c| lc(c))
             },
         );
-    }
-
-    #[test]
-    fn lower_load_fast_check_hlop_emits_load_fast_check_fn_residual() {
-        let _test_gil = crate::TestGilGuard::acquire();
-        // `load_fast_check(value, code, name_idx)` →
-        // `residual_call_ir_r(ConstInt(load_fast_check_fn_idx),
-        // ListI([name_idx]), ListR([value, code]), Descr) → reg`, the
-        // two-Ref-plus-one-Int LOAD_ATTR shape (Plain — reads no heap, runs
-        // no user code).
-        let value_var = Variable::new(VariableId(8), Kind::Ref);
-        let result_var = Variable::new(VariableId(9), Kind::Ref);
-        let (ctx, code_const, name_idx_const) = load_attr_lowering_fixture();
-        let op = super::super::flow::SpaceOperation::new(
-            "load_fast_check",
-            vec![value_var.into(), code_const.into(), name_idx_const.into()],
-            Some(result_var.into()),
-            0,
-        );
-        let mut get_register = |var: Variable| match var.id {
-            VariableId(8) => Register {
-                kind: Kind::Ref,
-                index: 101,
-            },
-            VariableId(9) => Register {
-                kind: Kind::Ref,
-                index: 102,
-            },
-            _ => panic!("unexpected var id {:?}", var.id),
-        };
-        let mut lower_constant = super::flatten_constant_operand_for_test;
-        let insn = super::lower_load_fast_check_hlop_to_insn(
-            &op,
-            &ctx,
-            &mut get_register,
-            &mut lower_constant,
-        )
-        .expect("3-arg load_fast_check lowering must succeed");
-        match insn {
-            Insn::Op {
-                opname,
-                args,
-                result,
-            } => {
-                assert_eq!(opname, "residual_call_ir_r");
-                assert!(
-                    matches!(args[0], Operand::ConstInt(111)),
-                    "load_fast_check_fn pool index, got {:?}",
-                    args[0]
-                );
-                match &args[1] {
-                    Operand::ListOfKind(list) => {
-                        assert_eq!(list.kind, Kind::Int);
-                        assert!(
-                            matches!(&list.content[..], [Operand::ConstInt(5)]),
-                            "ListI = [name_idx], got {:?}",
-                            list.content
-                        );
-                    }
-                    other => panic!("expected ListI, got {other:?}"),
-                }
-                match &args[2] {
-                    Operand::ListOfKind(list) => {
-                        assert_eq!(list.kind, Kind::Ref);
-                        match &list.content[..] {
-                            [Operand::Register(r), Operand::ConstRef(0x2000)] => {
-                                assert_eq!(r.kind, Kind::Ref);
-                                assert_eq!(r.index, 101, "leading Ref operand must be value");
-                            }
-                            other => panic!("ListR must be [value, code], got {other:?}"),
-                        }
-                    }
-                    other => panic!("expected ListR, got {other:?}"),
-                }
-                assert_eq!(
-                    result,
-                    Some(Register {
-                        kind: Kind::Ref,
-                        index: 102
-                    }),
-                );
-            }
-            _ => panic!("expected Insn::Op, got {insn:?}"),
-        }
     }
 
     #[test]

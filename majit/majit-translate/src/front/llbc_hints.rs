@@ -2254,10 +2254,10 @@ mod tests {
         let harvested = crate::test_support::with_llbc_link_read(std::iter::once(llbc), || {
             super::harvest_hints_from_llbcs(std::slice::from_ref(llbc))
         });
-        let decorated = harvested.get("pyframe::PyFrame::_load_fast_failed");
+        let decorated = harvested.get("pyframe::PyFrame::clear_references");
         assert!(
             decorated.is_some_and(|hints| hints.iter().any(|h| h == "dont_look_inside")),
-            "PyFrame::_load_fast_failed is #[dont_look_inside]: {decorated:?}"
+            "PyFrame::clear_references is #[dont_look_inside]: {decorated:?}"
         );
         let frame_box = harvested.get("pyframe::FrameBox::new");
         assert!(

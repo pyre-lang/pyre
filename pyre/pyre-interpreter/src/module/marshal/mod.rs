@@ -952,7 +952,8 @@ impl PyreMarshalBag {
         let slots = unsafe { &*self.names };
         let interned_name_slots: &[usize] = if slots.len() >= name_count {
             let start = slots.len() - name_count;
-            &slots[start..start + code.names.len()]
+            // `co_names` then localsplus names (`varnames` first).
+            &slots[start..start + code.names.len() + code.varnames.len()]
         } else {
             &[]
         };

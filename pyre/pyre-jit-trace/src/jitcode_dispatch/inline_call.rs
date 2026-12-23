@@ -19244,6 +19244,7 @@ pub(crate) fn try_walker_inline_super_property_get<Sym: WalkSym>(
         return Ok(None);
     }
 
+    let code_pin = residual_call::owner_root_if_gc(w_code as usize);
     let fget_const = ctx.trace_ctx.const_ref(fget as i64);
     let super_const = ctx.trace_ctx.const_ref(concrete_super as i64);
     let w_descr_const = ctx.trace_ctx.const_ref(w_descr as i64);
@@ -19314,10 +19315,11 @@ pub(crate) fn try_walker_inline_super_property_get<Sym: WalkSym>(
             class_mode,
         )?;
     }
-    let concrete_self = super::specialize::live_box_ref(ctx, self_const, concrete_self);
     let w_descr = super::specialize::live_box_ref(ctx, w_descr_const, w_descr);
-    let fget = super::specialize::live_box_ref(ctx, fget_const, fget);
     walker_pin_descriptor_slot(ctx, op.pc, w_descr, crate::descr::property_fget_descr())?;
+    let concrete_self = super::specialize::live_box_ref(ctx, self_const, concrete_self);
+    let fget = super::specialize::live_box_ref(ctx, fget_const, fget);
+    let w_code = pinned_obj(&code_pin, w_code as pyre_object::PyObjectRef) as *const ();
     let arg_concretes = vec![
         ConcreteValue::Ref(fget),
         ConcreteValue::Null,
@@ -19412,6 +19414,7 @@ pub(crate) fn try_walker_inline_super_proxy_property_get<Sym: WalkSym>(
         return Ok(None);
     }
 
+    let code_pin = residual_call::owner_root_if_gc(w_code as usize);
     let fget_const = ctx.trace_ctx.const_ref(fget as i64);
     let objtype_const = ctx.trace_ctx.const_ref(objtype as i64);
     let w_descr_const = ctx.trace_ctx.const_ref(w_descr as i64);
@@ -19442,10 +19445,11 @@ pub(crate) fn try_walker_inline_super_proxy_property_get<Sym: WalkSym>(
         objtype,
         false,
     )?;
-    let concrete_self = super::specialize::live_box_ref(ctx, self_const, concrete_self);
     let w_descr = super::specialize::live_box_ref(ctx, w_descr_const, w_descr);
-    let fget = super::specialize::live_box_ref(ctx, fget_const, fget);
     walker_pin_descriptor_slot(ctx, op.pc, w_descr, crate::descr::property_fget_descr())?;
+    let concrete_self = super::specialize::live_box_ref(ctx, self_const, concrete_self);
+    let fget = super::specialize::live_box_ref(ctx, fget_const, fget);
+    let w_code = pinned_obj(&code_pin, w_code as pyre_object::PyObjectRef) as *const ();
     let arg_concretes = vec![
         ConcreteValue::Ref(fget),
         ConcreteValue::Null,
@@ -19630,13 +19634,14 @@ fn try_walker_inline_property_get_named<Sym: WalkSym>(
     if !body_facts.exc_override_straight_line {
         return Ok(None);
     }
-    // `[fget, <self-placeholder>, obj]`: the method-form call header the inline
-    // plumbing expects (`callable`, unused self slot, then the receiver).
-    let arg_concretes = vec![
-        ConcreteValue::Ref(fget),
-        ConcreteValue::Null,
-        ConcreteValue::Ref(concrete_obj),
-    ];
+    // Every guard and the slot pin below can minor-collect.
+    let obj_pin = residual_call::owner_root_if_gc(concrete_obj as usize);
+    let type_pin = residual_call::owner_root_if_gc(w_type as usize);
+    let descr_pin = residual_call::owner_root_if_gc(w_descr as usize);
+    let fget_pin = residual_call::owner_root_if_gc(fget as usize);
+    let code_pin = residual_call::owner_root_if_gc(w_code as usize);
+    let name_pin = builtin_guards
+        .and_then(|(.., concrete_name)| residual_call::owner_root_if_gc(concrete_name as usize));
     let fget_const = ctx.trace_ctx.const_ref(fget as i64);
     // Everything below emits, and the callee inline has decline paths of its
     // own past this point, so keep a rewind point the way the type-call fold
@@ -19656,7 +19661,9 @@ fn try_walker_inline_property_get_named<Sym: WalkSym>(
                 .replace_box(callable_op, expected);
         }
         if !name_op.is_constant() {
-            let expected = ctx.trace_ctx.const_ref(concrete_name as i64);
+            let expected = ctx
+                .trace_ctx
+                .const_ref(pinned_obj(&name_pin, concrete_name) as i64);
             walker_emit_fold_guard_with_snapshot(
                 ctx,
                 op.pc,
@@ -19665,7 +19672,23 @@ fn try_walker_inline_property_get_named<Sym: WalkSym>(
             )?;
         }
     }
-    walker_pin_descriptor_slot(ctx, op.pc, w_descr, crate::descr::property_fget_descr())?;
+    walker_pin_descriptor_slot(
+        ctx,
+        op.pc,
+        pinned_obj(&descr_pin, w_descr),
+        crate::descr::property_fget_descr(),
+    )?;
+    let concrete_obj = pinned_obj(&obj_pin, concrete_obj);
+    let w_type = pinned_obj(&type_pin, w_type);
+    let fget = pinned_obj(&fget_pin, fget);
+    let w_code = pinned_obj(&code_pin, w_code as pyre_object::PyObjectRef) as *const ();
+    // `[fget, <self-placeholder>, obj]`: the method-form call header the inline
+    // plumbing expects (`callable`, unused self slot, then the receiver).
+    let arg_concretes = vec![
+        ConcreteValue::Ref(fget),
+        ConcreteValue::Null,
+        ConcreteValue::Ref(concrete_obj),
+    ];
     let inlined = try_walker_inline_resolved_user_call(
         ctx,
         op,
@@ -21109,6 +21132,21 @@ pub(crate) fn try_walker_inline_property_set<Sym: WalkSym>(
         return Ok(None);
     }
 
+    // The slot pin below can minor-collect.
+    let obj_pin = residual_call::owner_root_if_gc(concrete_obj as usize);
+    let value_pin = residual_call::owner_root_if_gc(concrete_value as usize);
+    let type_pin = residual_call::owner_root_if_gc(w_type as usize);
+    let fset_pin = residual_call::owner_root_if_gc(fset as usize);
+    let code_pin = residual_call::owner_root_if_gc(w_code as usize);
+    let fset_const = ctx.trace_ctx.const_ref(fset as i64);
+    // Rewind point for the same reason as the getter twin.
+    let pre_fold_pos = ctx.trace_ctx.get_trace_position();
+    walker_pin_descriptor_slot(ctx, op.pc, w_descr, crate::descr::property_fset_descr())?;
+    let concrete_obj = pinned_obj(&obj_pin, concrete_obj);
+    let concrete_value = pinned_obj(&value_pin, concrete_value);
+    let w_type = pinned_obj(&type_pin, w_type);
+    let fset = pinned_obj(&fset_pin, fset);
+    let w_code = pinned_obj(&code_pin, w_code as pyre_object::PyObjectRef) as *const ();
     // `[fset, <self-placeholder>, obj, value]`: the method-form call header the
     // inline plumbing expects, then the two positional args (`self`, `value`).
     let arg_concretes = vec![
@@ -21117,10 +21155,6 @@ pub(crate) fn try_walker_inline_property_set<Sym: WalkSym>(
         ConcreteValue::Ref(concrete_obj),
         ConcreteValue::Ref(concrete_value),
     ];
-    let fset_const = ctx.trace_ctx.const_ref(fset as i64);
-    // Rewind point for the same reason as the getter twin.
-    let pre_fold_pos = ctx.trace_ctx.get_trace_position();
-    walker_pin_descriptor_slot(ctx, op.pc, w_descr, crate::descr::property_fset_descr())?;
     let inlined = try_walker_inline_resolved_user_call(
         ctx,
         op,

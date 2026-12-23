@@ -8939,9 +8939,9 @@ pub extern "C" fn bh_load_global_fn(
     }
 
     // pyopcode.py `_load_global_failed`: raise NameError.
-    let mut err = pyre_interpreter::PyError::new(
-        pyre_interpreter::PyErrorKind::NameError,
-        format!("name '{}' is not defined", varname),
+    let err = pyre_interpreter::PyError::oefmt_name_error_text(
+        format!("name '{varname}' is not defined"),
+        varname,
     );
     publish_residual_call_error(err);
     PY_NULL
@@ -10430,52 +10430,6 @@ pub extern "C" fn bh_unary_not_fn(value: PyObjectRef) -> PyObjectRef {
 /// _setup_return_value_i`) still boxes before `push_and_bump`.
 pub extern "C" fn bh_to_bool_fn(truth: i64) -> PyObjectRef {
     pyre_object::w_bool_from(truth != 0)
-}
-
-/// LOAD_FAST_CHECK residual (`load_fast_check` HLOp → `residual_call_ir_r`).
-/// The local slot is read from the vable exactly like LOAD_FAST and handed in
-/// as `value` (possibly `PY_NULL` for an unbound local).  Returns `value`
-/// unchanged when bound; on an unbound local raises `UnboundLocalError`,
-/// resolving the variable name from the resume frame's code object via the
-/// `co_varnames` index baked in by the codewriter.  Reads only that immutable
-/// `co_varnames`, writes nothing and runs no user code
-/// (`CallFlavor::CanRaise`); the exception is published through
-/// `BH_LAST_EXC_VALUE` for the trailing `GuardNoException` and the call returns
-/// 0.
-pub extern "C" fn bh_load_fast_check_fn(
-    value: PyObjectRef,
-    w_code_ptr: PyObjectRef,
-    name_idx: i64,
-) -> PyObjectRef {
-    if !value.is_null() {
-        return value;
-    }
-    let exc_obj = bh_unbound_local_error_fn(w_code_ptr, name_idx);
-    publish_residual_call_exception(exc_obj);
-    PY_NULL
-}
-
-/// Construct the value raised by DELETE_FAST when its local is unbound.
-/// Unlike `bh_load_fast_check_fn`, this returns the exception object without
-/// publishing it through the residual-exception channel. It allocates but
-/// runs no user code and never raises (`CallFlavor::PlainCannotRaise`).
-pub extern "C" fn bh_unbound_local_error_fn(w_code_ptr: PyObjectRef, name_idx: i64) -> PyObjectRef {
-    let code = unsafe { &*(pyre_interpreter::w_code_get_ptr(w_code_ptr)) };
-    // `name_idx` is a `co_varnames` index baked into the residual call by the
-    // codewriter from the originating LOAD_FAST_CHECK oparg.  An out-of-range
-    // index is a codegen invariant rather than a runtime-reachable error;
-    // mirror `execute_load_fast_check`'s `idx < code_varnames_len(code)` guard,
-    // falling back to the "<cell>" label rather than panicking in release.
-    let idx = name_idx as usize;
-    let name = if idx < code.varnames.len() {
-        code.varnames[idx].as_ref()
-    } else {
-        "<cell>"
-    };
-    pyre_interpreter::PyError::unbound_local_error(format!(
-        "cannot access local variable '{name}' where it is not associated with a value"
-    ))
-    .to_exc_object()
 }
 
 #[cfg(test)]
