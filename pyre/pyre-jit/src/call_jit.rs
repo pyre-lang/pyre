@@ -7655,22 +7655,14 @@ fn fill_positional_defaults_for_jit_call<'a>(
     args: &'a [PyObjectRef],
 ) -> Cow<'a, [PyObjectRef]> {
     let defaults = unsafe { function_get_defaults(callable) };
-    if defaults.is_null() {
+    let ndefaults = unsafe { pyre_interpreter::function::function_list_len(defaults) };
+    if ndefaults == 0 {
         return Cow::Borrowed(args);
     }
 
     let code = unsafe { &*(pyre_interpreter::w_code_get_ptr(w_code)) };
     let nparams = code.arg_count as usize;
     if args.len() >= nparams {
-        return Cow::Borrowed(args);
-    }
-
-    let ndefaults = if unsafe { pyre_object::is_tuple(defaults) } {
-        unsafe { pyre_object::w_tuple_len(defaults) }
-    } else {
-        0
-    };
-    if ndefaults == 0 {
         return Cow::Borrowed(args);
     }
     let first_default = nparams.saturating_sub(ndefaults);
@@ -7690,16 +7682,16 @@ fn fill_positional_defaults_for_jit_call<'a>(
     for i in args.len()..nparams {
         if i >= first_default {
             let default_idx = default_start + (i - first_default);
-            let Some(default) =
-                (unsafe { pyre_object::w_tuple_getitem(defaults, default_idx as i64) })
-            else {
+            let default =
+                unsafe { pyre_interpreter::function::function_list_getitem(defaults, default_idx) };
+            if default.is_null() {
                 if majit_metainterp::majit_log_enabled() {
                     eprintln!(
-                        "[jit][defaults] tuple access failed default_idx={default_idx} defaults={defaults:p}"
+                        "[jit][defaults] list access failed default_idx={default_idx} defaults={defaults:p}"
                     );
                 }
                 return Cow::Borrowed(args);
-            };
+            }
             full.push(default);
         } else {
             full.push(PY_NULL);

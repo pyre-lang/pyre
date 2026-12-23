@@ -1085,13 +1085,17 @@ fn function_type_matches(
         || ctype.ctitem != w_fresult
         || ctype.has(ctypeobj::CTypeFlags::ELLIPSIS) != ellipsis
         || ctype.abi != abi
-        || unsafe { pyre_object::w_tuple_len(ctype.fargs) } != fargs.len()
+        || {
+            let stored = ctype.fargs;
+            stored.is_null() || unsafe { (&*stored).len() } != fargs.len()
+        }
     {
         return false;
     }
-    fargs.iter().enumerate().all(|(index, &expected)| {
-        (unsafe { pyre_object::w_tuple_getitem(ctype.fargs, index as i64) }) == Some(expected)
-    })
+    fargs
+        .iter()
+        .enumerate()
+        .all(|(index, &expected)| unsafe { (&*ctype.fargs)[index] == expected })
 }
 
 /// `newtype.py new_function_type`.
@@ -1185,7 +1189,7 @@ pub fn build_function_type(
         },
     );
     // The argument slice is published with the new ctype and the result type
-    // before the tuple allocation.  Later reads rebuild it from those slots.
+    // before the list allocation.  Later reads rebuild it from those slots.
     pyre_object::gc_roots::shadow_stack_copy_range(fargs_base, &mut fargs_live);
     let n_fargs = fargs_live.len();
     let roots = pyre_object::gc_roots::push_roots();
@@ -1198,13 +1202,16 @@ pub fn build_function_type(
         pyre_object::gc_roots::shadow_stack_copy_range(fargs_base, &mut reloaded);
         reloaded
     };
-    let fargs_tuple_slot = roots.pin_roots(&[pyre_object::w_tuple_new(fargs_now())]);
+    let fargs_list = unsafe { super::ctypefunc::fargs_list_from_slice(&fargs_now())? };
+    let fargs_list_slot = roots.pin_roots(&[fargs_list as PyObjectRef]);
     let ct = ctypeobj::ctype_arg(roots.get(ctype_slot))?;
-    ct.fargs = roots.get(fargs_tuple_slot);
-    ct.abi = abi;
+    // `framework.py transform_generic_set` emits the write barrier before
+    // the `setfield` (`W_TypeObject.set_mro`).
     pyre_object::gc_hook::try_gc_write_barrier_managed(
         roots.get(ctype_slot) as pyre_object::gc_hook::GCREF
     );
+    ct.fargs = roots.get(fargs_list_slot) as *mut pyre_object::FixedObjectArray;
+    ct.abi = abi;
     if !ellipsis {
         // A function taking '...' is stored without a cif at all: its cif is
         // computed per call from the types actually passed.  For every other

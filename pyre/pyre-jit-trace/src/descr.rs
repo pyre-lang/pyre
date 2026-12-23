@@ -5159,7 +5159,7 @@ pub fn function_w_globals_descr() -> DescrRef {
     function_field_descr(pyre_interpreter::function::FUNCTION_W_FUNC_GLOBALS_OBJ_OFFSET)
 }
 
-/// Live `Function.closure` — the freevar cell tuple threaded into the inlined
+/// Live `Function.closure` — the freevar cell list threaded into the inlined
 /// callee's own frame.
 pub fn function_closure_descr() -> DescrRef {
     function_field_descr(pyre_interpreter::function::FUNCTION_CLOSURE_OFFSET)
@@ -5226,6 +5226,122 @@ pub fn function_mutate_descr_for_field(field: &DescrRef) -> Option<DescrRef> {
         field,
         &(FUNCTION_DESCR_GROUP.size_descr.clone() as DescrRef),
     )
+}
+
+/// `call.py getcalldescr` for `jit_set_function_attribute`.
+///
+/// The helper is `@dont_look_inside`, so there is no graph, but its body
+/// is known: it allocates a `FixedObjectArray` (`can_collect`, MemoryError)
+/// and writes one of `Function.defs_w` / `closure` / `w_kw_defs` / `w_ann`
+/// / `w_annotate` (the last two also clear the other) through
+/// `quasi_immut_store`.  That is `EF_CAN_RAISE` with a concrete write set
+/// and `can_invalidate=true`.
+///
+/// Bitstrings stay at the `EffectInfo` constructor empty default. They are
+/// installed by `intern_set_function_attribute_call_descr` through
+/// `EffectInfoCell::set_bitstrings`, the same writeback
+/// `compute_bitstrings` performs on every interned cell.
+pub fn set_function_attribute_effect_info() -> majit_ir::EffectInfo {
+    let defs_w = function_defs_w_descr();
+    let closure = function_closure_descr();
+    let w_kw_defs = function_w_kw_defs_descr();
+    let w_ann = function_w_ann_descr();
+    let w_annotate = function_w_annotate_descr();
+    let mut write_fields = vec![
+        defs_w.clone(),
+        closure.clone(),
+        w_kw_defs.clone(),
+        w_ann,
+        w_annotate,
+    ];
+    for field in [&defs_w, &closure, &w_kw_defs] {
+        if let Some(mutate) = function_mutate_descr_for_field(field) {
+            write_fields.push(mutate);
+        }
+    }
+    let write_fields = majit_ir::effectinfo::canonicalize_descr_set(write_fields);
+    majit_ir::EffectInfo {
+        extraeffect: majit_ir::ExtraEffect::CanRaise,
+        runtime_helper: majit_ir::RuntimeHelperKind::SetFunctionAttribute,
+        _write_descrs_fields: Some(write_fields),
+        can_invalidate: true,
+        can_collect: true,
+        ..majit_ir::EffectInfo::default()
+    }
+}
+
+/// Register the SET_FUNCTION_ATTRIBUTE residual in `GcCache._cache_call`
+/// after translated field descrs have their `ei_index` and before
+/// `finish_setup_descrs_frozen` marks `compute_bitstrings` as having run.
+///
+/// SET_FUNCTION_ATTRIBUTE is a Python-bytecode residual (flatten
+/// lowering), not a translator `getcalldescr` row, so it has no
+/// `translated_effect_info_id`. Interning it here is the analog of
+/// `call.py getcalldescr` publishing the descr into the gccache before
+/// `effectinfo.compute_bitstrings`. Production frozen setup does not
+/// re-run `compute_bitstrings` (it would RESET every non-call
+/// `ei_index`); `set_bitstrings` is that writeback for this one EI,
+/// derived from the raw write set's already-assigned `ei_index` values
+/// so the raw set and the bitstrings stay consistent.
+pub fn intern_set_function_attribute_call_descr() -> DescrRef {
+    let effect = set_function_attribute_effect_info();
+    let cell = majit_ir::effectinfo::intern_effect_info(effect);
+    let bitstring_from_raw = |raw: &Option<Vec<DescrRef>>| {
+        raw.as_ref().map(|descrs| {
+            let indices: Vec<u32> = descrs
+                .iter()
+                .map(|d| d.get_ei_index())
+                .filter(|&idx| idx != u32::MAX)
+                .collect();
+            majit_ir::bitstring::make_bitstring(&indices)
+        })
+    };
+    let (
+        readonly_fields,
+        write_fields,
+        readonly_arrays,
+        write_arrays,
+        readonly_interiorfields,
+        write_interiorfields,
+    ) = {
+        let ei = cell.get();
+        (
+            bitstring_from_raw(&ei._readonly_descrs_fields),
+            bitstring_from_raw(&ei._write_descrs_fields),
+            bitstring_from_raw(&ei._readonly_descrs_arrays),
+            bitstring_from_raw(&ei._write_descrs_arrays),
+            bitstring_from_raw(&ei._readonly_descrs_interiorfields),
+            bitstring_from_raw(&ei._write_descrs_interiorfields),
+        )
+    };
+    cell.set_bitstrings(
+        readonly_fields,
+        write_fields,
+        readonly_arrays,
+        write_arrays,
+        readonly_interiorfields,
+        write_interiorfields,
+    );
+    let arg_types = vec![Type::Ref, Type::Ref, Type::Int];
+    let result_type = Type::Ref;
+    let result_signed = false;
+    let result_size = 8;
+    majit_ir::descr::gc_cache()
+        .lock()
+        .get_call_descr_with_classes(
+            &majit_ir::descr::arg_classes_of(&arg_types),
+            arg_types,
+            result_type,
+            majit_ir::descr::result_class_of(result_type),
+            result_signed,
+            result_size,
+            majit_ir::descr::CallResultErasedKey::from_ir_layout(
+                result_type,
+                result_signed,
+                result_size,
+            ),
+            cell,
+        )
 }
 
 /// `function.py can_change_code = True` — a plain byte, so a fresh
@@ -17426,6 +17542,42 @@ mod tests {
     }
 
     #[test]
+    fn descr_from_set_member_bridges_function_defs_w_and_closure() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        for struct_path in [
+            "Function",
+            "function::Function",
+            "pyre_interpreter::function::Function",
+        ] {
+            for (field_name, canonical) in [
+                ("defs_w", function_defs_w_descr()),
+                ("Function.defs_w", function_defs_w_descr()),
+                ("closure", function_closure_descr()),
+                ("mutate_defs_w", {
+                    function_mutate_descr_for_field(&function_defs_w_descr())
+                        .expect("Function.defs_w has mutate_defs_w")
+                }),
+                ("mutate_closure", {
+                    function_mutate_descr_for_field(&function_closure_descr())
+                        .expect("Function.closure has mutate_closure")
+                }),
+            ] {
+                let lookup = descr_from_set_member(&majit_ir::effectinfo::DescrSetMember::Field {
+                    struct_id: majit_ir::descr::path_hash(struct_path),
+                    field_name: field_name.into(),
+                });
+                let SetMemberLookup::Resolved(descr) = lookup else {
+                    panic!("{struct_path}.{field_name} Field member must resolve");
+                };
+                assert!(
+                    std::sync::Arc::ptr_eq(&descr, &canonical),
+                    "{struct_path}.{field_name} Field member must bridge to the group row"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn make_descr_from_bh_bridges_mapdict_quasi_fields() {
         let _test_gil = crate::TestGilGuard::acquire();
         use majit_ir::descr::ArrayFlag;
@@ -22970,6 +23122,16 @@ fn is_w_property_struct(struct_id: u64) -> bool {
     .any(|owner| struct_id == majit_ir::descr::path_hash(owner))
 }
 
+fn is_function_struct(struct_id: u64) -> bool {
+    [
+        "Function",
+        "function::Function",
+        "pyre_interpreter::function::Function",
+    ]
+    .into_iter()
+    .any(|owner| struct_id == majit_ir::descr::path_hash(owner))
+}
+
 fn is_staticmethod_struct(struct_id: u64) -> bool {
     [
         "StaticMethod",
@@ -23108,6 +23270,20 @@ pub(crate) fn descr_from_set_member(m: &majit_ir::effectinfo::DescrSetMember) ->
                     .find(|descr| descr.field_key() == field_name.as_str())
             {
                 return SetMemberLookup::Resolved(canonical.clone() as DescrRef);
+            }
+            // `make_descr_from_bh` already bridges Function owner spellings
+            // onto `FUNCTION_DESCR_GROUP`. Stamp (`descr_from_set_member`)
+            // must hit the same Arcs so `set_ei_index` lands on the
+            // GETFIELD / SET_FUNCTION_ATTRIBUTE write-set descrs.
+            if is_function_struct(*struct_id) {
+                let leaf = field_name.rsplit('.').next().unwrap_or(field_name.as_str());
+                if let Some(canonical) = FUNCTION_DESCR_GROUP
+                    .field_descrs
+                    .iter()
+                    .find(|descr| descr.field_key() == leaf)
+                {
+                    return SetMemberLookup::Resolved(canonical.clone() as DescrRef);
+                }
             }
             if is_staticmethod_struct(*struct_id)
                 && let Some(canonical) = W_STATICMETHOD_DESCR_GROUP

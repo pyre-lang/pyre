@@ -2,10 +2,11 @@
 #![allow(non_snake_case)]
 //!
 //! Wraps a code object pointer, a function name, a pointer to the
-//! defining module's globals namespace, and an optional closure tuple.
+//! defining module's globals namespace, and an optional closure list.
 //! When called, the interpreter creates a new PyFrame that *shares*
 //! the globals pointer (no clone).
 
+use pyre_object::FixedObjectArray;
 use pyre_object::pyobject::*;
 use pyre_object::quasiimmut::{
     QuasiImmut, QuasiImmutField, QuasiImmutLock, null_mutate_lock, null_mutate_word,
@@ -16,6 +17,99 @@ use pyre_object::unicodeobject::{
 };
 use rustpython_wtf8::Wtf8Buf;
 use std::sync::atomic::AtomicPtr;
+
+/// `Function._empty_defs` — one shared empty `defs_w` list. Identity does
+/// not matter (`Function.__init__`).
+#[inline]
+pub fn empty_defs_w() -> *mut FixedObjectArray {
+    pyre_object::prebuilt_empty_object_array()
+}
+
+/// Length of a `Function.defs_w` / `Function.closure` list. Null is 0.
+#[inline]
+pub unsafe fn function_list_len(arr: *mut FixedObjectArray) -> usize {
+    if arr.is_null() {
+        0
+    } else {
+        unsafe { (&*arr).len() }
+    }
+}
+
+/// `self.defs_w[i]` / `self.closure[i]`. Null list yields `PY_NULL`.
+#[inline]
+pub unsafe fn function_list_getitem(arr: *mut FixedObjectArray, i: usize) -> PyObjectRef {
+    if arr.is_null() {
+        PY_NULL
+    } else {
+        unsafe { (&*arr)[i] }
+    }
+}
+
+/// `None in values_w` for interp-level `PY_NULL` slots (`fget_func_defaults`).
+#[inline]
+unsafe fn function_list_contains_null(arr: *mut FixedObjectArray) -> bool {
+    if arr.is_null() {
+        return false;
+    }
+    unsafe { (&*arr).as_slice().iter().any(|slot| slot.is_null()) }
+}
+
+/// `space.fixedview(w_seq)` as a young `GcArray(OBJECTPTR)`. Empty becomes
+/// [`empty_defs_w`]. `w_seq` is a tuple (MAKE_FUNCTION / `fset_func_defaults`).
+pub unsafe fn function_fixedview(w_seq: PyObjectRef) -> *mut FixedObjectArray {
+    unsafe {
+        if w_seq.is_null() || pyre_object::is_none(w_seq) {
+            return empty_defs_w();
+        }
+        let n = pyre_object::w_tuple_len(w_seq);
+        if n == 0 {
+            return empty_defs_w();
+        }
+        // `Cls_ii` / `Cls_ff` box each item; the copy roots the earlier boxes.
+        let items = pyre_object::w_tuple_items_copy_as_vec(w_seq);
+        pyre_object::alloc_mro_block_young_gc(&items)
+    }
+}
+
+/// `space.fixedview` of a slice already on the shadow stack (`interp2app`
+/// `_getdefaults` → `Function.defs_w`).
+pub unsafe fn function_fixedview_from_slice(values: &[PyObjectRef]) -> *mut FixedObjectArray {
+    if values.is_empty() {
+        return empty_defs_w();
+    }
+    unsafe { pyre_object::alloc_mro_block_young_gc(values) }
+}
+
+/// `space.newtuple(values_w[:])` from a `defs_w` / `closure` list.
+pub unsafe fn function_list_as_tuple(arr: *mut FixedObjectArray) -> PyObjectRef {
+    unsafe {
+        let n = function_list_len(arr);
+        if n == 0 {
+            return pyre_object::w_tuple_new(Vec::new());
+        }
+        let roots = pyre_object::gc_roots::push_roots();
+        let arr_slot = roots.pin_roots(&[arr as PyObjectRef]);
+        let mut items = Vec::with_capacity(n);
+        for i in 0..n {
+            items.push(function_list_getitem(
+                roots.get(arr_slot) as *mut FixedObjectArray,
+                i,
+            ));
+        }
+        pyre_object::w_tuple_new(items)
+    }
+}
+
+/// `Function.__init__` `closure`: `None` stays null; a tuple of cells becomes
+/// the list `MAKE_FUNCTION` stores (`space.fixedview` of the freevar tuple).
+pub unsafe fn function_closure_from_tuple(w_closure: PyObjectRef) -> *mut FixedObjectArray {
+    unsafe {
+        if w_closure.is_null() || pyre_object::is_none(w_closure) {
+            return std::ptr::null_mut();
+        }
+        function_fixedview(w_closure)
+    }
+}
 
 /// Type descriptor for user-defined functions.
 pub static FUNCTION_TYPE: PyType = pyre_object::pyobject::new_pytype_with_weakref(
@@ -66,11 +160,11 @@ pub static CLASSMETHOD_DESCRIPTOR_TYPE: PyType =
 ///
 /// Layout: `[ob_type | code | can_change_code | name_ptr | w_name | closure]`
 /// - `code`: pointer to a Code object (PyCode for user funcs, BuiltinCode for builtins).
-///   function.py:47 — `_immutable_fields_ = ['code?', ...]`
-/// - `can_change_code`: function.py:33 — True by default; False for
-///   `FunctionWithFixedCode` subclass (used by builtins).
-/// - `name_ptr`: rstr `STR` (`function.py self.name = forcename or code.co_name`)
-/// - `closure`:  tuple of cell objects, or PY_NULL if no closure
+///   `Function._immutable_fields_` `code?`
+/// - `can_change_code`: True by default; False for `FunctionWithFixedCode`
+///   (used by builtins).
+/// - `name_ptr`: rstr `STR` (`Function.name = forcename or code.co_name`)
+/// - `closure`: list of cell objects (`closure?[*]`), or null if no closure
 /// - `w_func_globals_obj`: the module namespace dict object (`__globals__`)
 ///
 /// `function.py Function._immutable_fields_` is declared here. Two pyre
@@ -106,12 +200,13 @@ pub struct Function {
     /// repeated `function.__name__` reads. `PY_NULL` means a legacy construction
     /// path has not stamped it yet.
     pub w_name: PyObjectRef,
-    /// Closure: tuple of cell objects from the enclosing scope,
-    /// or PY_NULL if this function has no free variables.
-    pub closure: PyObjectRef,
-    /// Default argument values.
-    /// PyPy: Function.defs_w
-    pub defs_w: PyObjectRef,
+    /// Closure: list of cell objects from the enclosing scope
+    /// (`Function.closure?[*]`), or null if this function has no free
+    /// variables (`Function.__init__` `closure=None`).
+    pub closure: *mut FixedObjectArray,
+    /// Default argument values (`Function.defs_w?[*]`). Empty is
+    /// [`empty_defs_w`], never null after construction.
+    pub defs_w: *mut FixedObjectArray,
     /// Keyword-only default values.
     /// PyPy: Function.w_kw_defs
     pub w_kw_defs: PyObjectRef,
@@ -669,23 +764,31 @@ pub fn function_new(code: *const (), name: String, w_func_globals_obj: PyObjectR
 
 /// Allocate a new `Function` with a closure.
 ///
-/// `pypy/interpreter/function.py Function.__init__` —
+/// `Function.__init__` —
 /// `self.w_func_globals = w_globals` stores the user-visible
 /// `__globals__` dict object directly, so the function's `__globals__`
 /// identity IS the supplied `PyObjectRef`.  `closure` is a tuple of cell
-/// objects, or PY_NULL if no closure.
+/// objects, or PY_NULL if no closure; stored as the `closure?[*]` list.
 pub fn function_new_with_closure(
     code: *const (),
     name: String,
     w_func_globals_obj: PyObjectRef,
     closure: PyObjectRef,
 ) -> PyObjectRef {
+    let closure_list = unsafe { function_closure_from_tuple(closure) };
+    if closure_list.is_null()
+        && !closure.is_null()
+        && !unsafe { pyre_object::is_none(closure) }
+        && pyre_object::gc_hook::gc_alloc_failed_pending()
+    {
+        return PY_NULL;
+    }
     function_new_impl_from_host_name(
         &FUNCTION_TYPE,
         code,
         &name,
         w_func_globals_obj,
-        closure,
+        closure_list,
         true,
     )
 }
@@ -702,12 +805,15 @@ fn function_new_impl_from_host_name(
     code: *const (),
     name: &str,
     w_func_globals_obj: PyObjectRef,
-    closure: PyObjectRef,
+    closure: *mut FixedObjectArray,
     can_change_code: bool,
 ) -> PyObjectRef {
     let _roots = pyre_object::gc_roots::push_roots();
-    let base =
-        pyre_object::gc_roots::pin_roots(&[code as PyObjectRef, w_func_globals_obj, closure]);
+    let base = pyre_object::gc_roots::pin_roots(&[
+        code as PyObjectRef,
+        w_func_globals_obj,
+        closure as PyObjectRef,
+    ]);
     let w_name = pyre_object::w_str_new_managed(name);
     if w_name.is_null() {
         return pyre_object::PY_NULL;
@@ -719,7 +825,7 @@ fn function_new_impl_from_host_name(
         pyre_object::gc_roots::shadow_stack_get(base) as *const (),
         unsafe { w_str_storage(pyre_object::gc_roots::shadow_stack_get(name_slot)) },
         pyre_object::gc_roots::shadow_stack_get(base + 1),
-        pyre_object::gc_roots::shadow_stack_get(base + 2),
+        pyre_object::gc_roots::shadow_stack_get(base + 2) as *mut FixedObjectArray,
         can_change_code,
     )
 }
@@ -785,7 +891,7 @@ pub fn function_new_from_code(w_code: PyObjectRef, w_func_globals_obj: PyObjectR
         roots.get(root_base) as *const (),
         name,
         roots.get(root_base + 1),
-        PY_NULL,
+        std::ptr::null_mut(),
         true,
     );
     if func.is_null() {
@@ -820,7 +926,7 @@ fn function_object_value(
     code: *const (),
     name: *mut UnicodeValueStorage,
     w_func_globals_obj: PyObjectRef,
-    closure: PyObjectRef,
+    closure: *mut FixedObjectArray,
     w_builtins: PyObjectRef,
     can_change_code: bool,
 ) -> Function {
@@ -834,7 +940,7 @@ fn function_object_value(
         name,
         w_name: PY_NULL,
         closure,
-        defs_w: PY_NULL,
+        defs_w: empty_defs_w(),
         w_kw_defs: PY_NULL,
         w_module: PY_NULL,
         w_func_globals_obj,
@@ -889,7 +995,7 @@ pub(crate) fn function_new_impl(
     code: *const (),
     name: *mut Utf8Str,
     w_func_globals_obj: PyObjectRef,
-    closure: PyObjectRef,
+    closure: *mut FixedObjectArray,
     can_change_code: bool,
 ) -> PyObjectRef {
     // `gct_fv_gc_malloc` bracket pattern (`framework.py`) for
@@ -906,7 +1012,7 @@ pub(crate) fn function_new_impl(
     let _roots = pyre_object::gc_roots::push_roots();
     let base = pyre_object::gc_roots::pin_roots(&[
         name as PyObjectRef,
-        closure,
+        closure as PyObjectRef,
         code as PyObjectRef,
         w_func_globals_obj,
     ]);
@@ -955,7 +1061,7 @@ pub(crate) fn function_new_impl(
     // embedding it in the new Function; the original raw locals are not
     // rewritten when the shadow-stack slots are forwarded.
     let name_ptr = pyre_object::gc_roots::shadow_stack_get(base) as *mut UnicodeValueStorage;
-    let closure = pyre_object::gc_roots::shadow_stack_get(base + 1);
+    let closure = pyre_object::gc_roots::shadow_stack_get(base + 1) as *mut FixedObjectArray;
     let code = pyre_object::gc_roots::shadow_stack_get(base + 2) as *const ();
     let w_func_globals_obj = pyre_object::gc_roots::shadow_stack_get(base + 3);
     let w_builtins = pyre_object::gc_roots::shadow_stack_get(builtins_slot);
@@ -981,7 +1087,8 @@ pub(crate) fn function_new_impl(
     unsafe {
         let func = obj as *mut Function;
         (*func).name = pyre_object::gc_roots::shadow_stack_get(base) as *mut UnicodeValueStorage;
-        (*func).closure = pyre_object::gc_roots::shadow_stack_get(base + 1);
+        (*func).closure =
+            pyre_object::gc_roots::shadow_stack_get(base + 1) as *mut FixedObjectArray;
         (*func).code = pyre_object::gc_roots::shadow_stack_get(base + 2) as *const ();
         (*func).w_func_globals_obj = pyre_object::gc_roots::shadow_stack_get(base + 3);
         (*func).w_builtins = pyre_object::gc_roots::shadow_stack_get(builtins_slot);
@@ -1007,7 +1114,7 @@ pub fn function_new_with_fixed_code(
         code,
         &name,
         w_func_globals_obj,
-        PY_NULL,
+        std::ptr::null_mut(),
         false,
     )
 }
@@ -1045,14 +1152,21 @@ pub fn function_new_builtin(
         code,
         &name,
         w_func_globals_obj,
-        PY_NULL,
+        std::ptr::null_mut(),
         false,
     )
 }
 
 /// Allocate an immutable slot-wrapper descriptor backed by `BuiltinCode`.
 pub fn function_new_slot_wrapper(code: *const (), name: String) -> PyObjectRef {
-    function_new_impl_from_host_name(&SLOT_WRAPPER_TYPE, code, &name, PY_NULL, PY_NULL, false)
+    function_new_impl_from_host_name(
+        &SLOT_WRAPPER_TYPE,
+        code,
+        &name,
+        PY_NULL,
+        std::ptr::null_mut(),
+        false,
+    )
 }
 
 /// Retag a freshly materialised `FunctionWithFixedCode` as the public
@@ -1088,7 +1202,7 @@ pub fn function_new_method_descriptor(code: *const (), name: String) -> PyObject
         code,
         &name,
         PY_NULL,
-        PY_NULL,
+        std::ptr::null_mut(),
         false,
     )
 }
@@ -2023,22 +2137,22 @@ pub unsafe fn function_get_builtins(obj: PyObjectRef) -> PyObjectRef {
     unsafe { (*(obj as *const Function)).w_builtins }
 }
 
-/// Get the closure tuple from a function object.
-/// Returns PY_NULL if the function has no closure.
+/// Get the closure list from a function object (`Function.closure?[*]`).
+/// Returns null if the function has no closure (`None`).
 ///
 /// # Safety
 /// `obj` must point to a valid `Function`.
 #[inline]
-pub unsafe fn function_get_closure(obj: PyObjectRef) -> PyObjectRef {
+pub unsafe fn function_get_closure(obj: PyObjectRef) -> *mut FixedObjectArray {
     unsafe { (*(obj as *const Function)).closure }
 }
 
-/// Set the closure on a function object.
+/// Set the closure list on a function object.
 ///
 /// # Safety
 /// `obj` must point to a valid `Function`.
 #[inline]
-pub unsafe fn function_set_closure(obj: PyObjectRef, closure: PyObjectRef) {
+pub unsafe fn function_set_closure(obj: PyObjectRef, closure: *mut FixedObjectArray) {
     unsafe {
         function_write_barrier(obj);
         pyre_object::quasi_immut_store!((*(obj as *const Function)).mutate_closure() =>
@@ -2047,21 +2161,21 @@ pub unsafe fn function_set_closure(obj: PyObjectRef, closure: PyObjectRef) {
     }
 }
 
-/// Get defaults tuple.
+/// Get the positional-defaults list (`Function.defs_w?[*]`).
 #[inline]
 /// # Safety
 /// The caller must uphold every validity, runtime-type, aliasing, and lifetime
 /// invariant required by the object and pointer arguments for the entire call.
-pub unsafe fn function_get_defaults(obj: PyObjectRef) -> PyObjectRef {
+pub unsafe fn function_get_defaults(obj: PyObjectRef) -> *mut FixedObjectArray {
     unsafe { (*(obj as *const Function)).defs_w }
 }
 
-/// Set defaults tuple.
+/// Set the positional-defaults list.
 #[inline]
 /// # Safety
 /// The caller must uphold every validity, runtime-type, aliasing, and lifetime
 /// invariant required by the object and pointer arguments for the entire call.
-pub unsafe fn function_set_defaults(obj: PyObjectRef, defaults: PyObjectRef) {
+pub unsafe fn function_set_defaults(obj: PyObjectRef, defaults: *mut FixedObjectArray) {
     unsafe {
         function_write_barrier(obj);
         pyre_object::quasi_immut_store!((*(obj as *const Function)).mutate_defs_w() =>
@@ -2702,23 +2816,24 @@ pub unsafe fn fdel_func_annotations(obj: PyObjectRef) -> Result<(), crate::PyErr
     }
 }
 
-/// PyPy `fget_func_defaults` accessor.
+/// `Function.fget_func_defaults`: empty list or a `None` slot hides
+/// interp-level defaults; otherwise `space.newtuple(values_w)`.
 #[inline]
 /// # Safety
 /// The caller must uphold every validity, runtime-type, aliasing, and lifetime
 /// invariant required by the object and pointer arguments for the entire call.
 pub unsafe fn fget_func_defaults(obj: PyObjectRef) -> PyObjectRef {
     unsafe {
-        let value = function_get_defaults(obj);
-        if value.is_null() {
+        let values_w = function_get_defaults(obj);
+        if function_list_len(values_w) == 0 || function_list_contains_null(values_w) {
             pyre_object::w_none()
         } else {
-            value
+            function_list_as_tuple(values_w)
         }
     }
 }
 
-/// `function.py fset_func_defaults` parity:
+/// `Function.fset_func_defaults`:
 ///
 /// ```python
 /// def fset_func_defaults(self, space, w_defaults):
@@ -2740,9 +2855,9 @@ pub unsafe fn fset_func_defaults(
     value: PyObjectRef,
 ) -> Result<(), crate::PyError> {
     unsafe {
-        _check_code_mutable(obj, "__defaults__")?; // function.py:409
+        _check_code_mutable(obj, "__defaults__")?;
         if value.is_null() || pyre_object::is_none(value) {
-            function_set_defaults(obj, pyre_object::PY_NULL);
+            function_set_defaults(obj, empty_defs_w());
             return Ok(());
         }
         if !pyre_object::is_tuple(value) {
@@ -2750,12 +2865,16 @@ pub unsafe fn fset_func_defaults(
                 "__defaults__ must be set to a tuple object or None",
             ));
         }
-        function_set_defaults(obj, value);
+        let defs_w = function_fixedview(value);
+        if defs_w.is_null() && pyre_object::gc_hook::gc_alloc_failed_pending() {
+            return Err(crate::runtime_ops::fetch_memory_error());
+        }
+        function_set_defaults(obj, defs_w);
         Ok(())
     }
 }
 
-/// `function.py fdel_func_defaults` parity:
+/// `Function.fdel_func_defaults`:
 ///
 /// ```python
 /// def fdel_func_defaults(self, space):
@@ -2768,8 +2887,8 @@ pub unsafe fn fset_func_defaults(
 /// invariant required by the object and pointer arguments for the entire call.
 pub unsafe fn fdel_func_defaults(obj: PyObjectRef) -> Result<(), crate::PyError> {
     unsafe {
-        _check_code_mutable(obj, "__defaults__")?; // function.py:419
-        function_set_defaults(obj, pyre_object::PY_NULL);
+        _check_code_mutable(obj, "__defaults__")?;
+        function_set_defaults(obj, empty_defs_w());
         Ok(())
     }
 }
@@ -3157,11 +3276,7 @@ pub unsafe fn fset_func_code(obj: PyObjectRef, w_code: PyObjectRef) -> Result<()
         // and the new code object declares M co_freevars with N != M;
         // mismatch leaves dangling cells / unbound freevars at runtime.
         let closure = function_get_closure(obj);
-        let closure_len = if closure.is_null() || pyre_object::is_none(closure) {
-            0
-        } else {
-            pyre_object::w_tuple_len(closure)
-        };
+        let closure_len = function_list_len(closure);
         let raw_code = crate::pycode::w_code_get_ptr(w_code);
         let freevars_len = if raw_code.is_null() {
             0
@@ -3213,11 +3328,12 @@ pub unsafe fn fset_func_code(obj: PyObjectRef, w_code: PyObjectRef) -> Result<()
 /// # Safety
 /// The caller must uphold every validity, runtime-type, aliasing, and lifetime
 /// invariant required by the object and pointer arguments for the entire call.
-pub unsafe fn function_get_func_closure(obj: PyObjectRef) -> PyObjectRef {
+pub unsafe fn function_get_func_closure(obj: PyObjectRef) -> *mut FixedObjectArray {
     unsafe { function_get_closure(obj) }
 }
 
-/// PyPy-compatible `fget_func_closure`.
+/// `Function.fget_func_closure`: `space.newtuple([cell for cell in self.closure])`
+/// or `None`.
 #[inline]
 /// # Safety
 /// The caller must uphold every validity, runtime-type, aliasing, and lifetime
@@ -3228,17 +3344,18 @@ pub unsafe fn fget_func_closure(obj: PyObjectRef) -> PyObjectRef {
         if value.is_null() {
             pyre_object::w_none()
         } else {
-            value
+            function_list_as_tuple(value)
         }
     }
 }
 
-/// PyPy-compatible `__closure__` setter alias.
+/// Store a `closure?[*]` list. Applevel `__closure__` is read-only; this is
+/// the MAKE_FUNCTION / constructor sink.
 #[inline]
 /// # Safety
 /// The caller must uphold every validity, runtime-type, aliasing, and lifetime
 /// invariant required by the object and pointer arguments for the entire call.
-pub unsafe fn fset_func_closure(obj: PyObjectRef, closure: PyObjectRef) {
+pub unsafe fn fset_func_closure(obj: PyObjectRef, closure: *mut FixedObjectArray) {
     unsafe {
         function_set_closure(obj, closure);
     }
@@ -3628,11 +3745,12 @@ pub fn descr_function_new(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::Py
     };
     let w_argdefs = pyre_object::gc_roots::shadow_stack_get(base + 3);
     if !w_argdefs.is_null() && !unsafe { pyre_object::is_none(w_argdefs) } {
+        let defs_w = unsafe { function_fixedview(w_argdefs) };
+        if defs_w.is_null() && unsafe { pyre_object::gc_hook::gc_alloc_failed_pending() } {
+            return Err(crate::runtime_ops::fetch_memory_error());
+        }
         unsafe {
-            function_set_defaults(
-                pyre_object::gc_roots::shadow_stack_get(func_slot),
-                w_argdefs,
-            )
+            function_set_defaults(pyre_object::gc_roots::shadow_stack_get(func_slot), defs_w)
         };
     }
     let w_kwdefaults = pyre_object::gc_roots::shadow_stack_get(base + 4);
@@ -4470,7 +4588,7 @@ fn funccall_flat_1(
         let func = _roots.get(root_base);
         let w_globals = unsafe { function_get_globals_obj(func) };
         let closure = unsafe { function_get_closure(func) };
-        let env_base = _roots.pin_roots(&[w_globals, closure]);
+        let env_base = _roots.pin_roots(&[w_globals, closure as PyObjectRef]);
 
         let mut new_frame =
             crate::pyframe::FrameBox::new(crate::pyframe::PyFrame::try_createframe(
@@ -4513,7 +4631,7 @@ fn funccall_flat_2(
         let func = _roots.get(root_base);
         let w_globals = unsafe { function_get_globals_obj(func) };
         let closure = unsafe { function_get_closure(func) };
-        let env_base = _roots.pin_roots(&[w_globals, closure]);
+        let env_base = _roots.pin_roots(&[w_globals, closure as PyObjectRef]);
 
         let mut new_frame =
             crate::pyframe::FrameBox::new(crate::pyframe::PyFrame::try_createframe(
@@ -4632,7 +4750,7 @@ fn funccall_flat_from_args(
     // `createframe` / `getexecutioncontext` / `FrameBox::new` /
     // `frame_into_generator_for_function` / `new_frame.run` stay under one
     // `push_roots`, matching `_flat_pycall_defaults`.
-    let env_base = _roots.pin_roots(&[w_globals, closure]);
+    let env_base = _roots.pin_roots(&[w_globals, closure as PyObjectRef]);
     let mut func = _roots.get(root_base);
 
     let mut new_frame = crate::pyframe::FrameBox::new(pyre_object::with_roots!(func => {
@@ -4939,13 +5057,8 @@ pub fn funccall_valuestack(
     {
         let natural_arity = fast_natural_arity & 0xff;
         if nargs < natural_arity {
-            let raw_defs = unsafe { crate::function_get_defaults(func) };
-            let defs = raw_defs;
-            let defs_len = if defs.is_null() || !unsafe { pyre_object::is_tuple(defs) } {
-                0
-            } else {
-                unsafe { pyre_object::w_tuple_len(defs) }
-            };
+            let defs = unsafe { crate::function_get_defaults(func) };
+            let defs_len = unsafe { function_list_len(defs) };
             if nargs >= natural_arity.saturating_sub(defs_len) {
                 return _flat_pycall_defaults(
                     func,
@@ -5070,7 +5183,7 @@ fn _flat_pycall(
             code as *const (),
             w_globals,
             crate::call::getexecutioncontext(),
-            closure,
+            closure as PyObjectRef,
             crate::pyframe::FrameLocalsArrayAllocation::NurseryGc,
         ) {
             Ok(f) => f,
@@ -5128,8 +5241,8 @@ fn _flat_pycall(
 ///
 /// Same as `_flat_pycall` but also fills missing positional args from
 /// `self.defs_w[ndefs - defs_to_load ..]`.
-/// `defs` is the pre-unwrapped defaults tuple (already null-checked and
-/// verified as a tuple by the caller in `funccall_valuestack`).
+/// `defs` is the `defs_w?[*]` list (`funccall_valuestack` already checked
+/// the live length against `natural_arity`).
 /// `function.py _flat_pycall_defaults` is `@jit.unroll_safe`.
 #[majit_macros::unroll_safe]
 fn _flat_pycall_defaults(
@@ -5137,7 +5250,7 @@ fn _flat_pycall_defaults(
     code: PyObjectRef,
     nargs: usize,
     frame: &mut crate::pyframe::PyFrame,
-    defs: PyObjectRef,
+    defs: *mut FixedObjectArray,
     defs_to_load: usize,
     dropvalues: usize,
 ) -> PyObjectRef {
@@ -5148,7 +5261,7 @@ fn _flat_pycall_defaults(
     // so every call input goes out in one publish and is read back from its
     // slot before use.
     let _roots = pyre_object::gc_roots::push_roots();
-    let inputs_base = _roots.publish(&[func, code, defs]);
+    let inputs_base = _roots.publish(&[func, code, defs as PyObjectRef]);
     _roots.normalize(inputs_base, 3);
     let func = _roots.get(inputs_base);
     let code = _roots.get(inputs_base + 1);
@@ -5161,7 +5274,7 @@ fn _flat_pycall_defaults(
         code as *const (),
         w_globals,
         crate::call::getexecutioncontext(),
-        closure,
+        closure as PyObjectRef,
         crate::pyframe::FrameLocalsArrayAllocation::NurseryGc,
     ) {
         Ok(f) => f,
@@ -5188,15 +5301,13 @@ fn _flat_pycall_defaults(
     }
 
     // function.py `_flat_pycall_defaults` — remaining slots from `self.defs_w`
-    let defs = pyre_object::gc_roots::shadow_stack_get(defs_idx);
-    if !defs.is_null() {
-        let ndefs = unsafe { pyre_object::w_tuple_len(defs) };
+    let defs = pyre_object::gc_roots::shadow_stack_get(defs_idx) as *mut FixedObjectArray;
+    let ndefs = unsafe { function_list_len(defs) };
+    if ndefs > 0 {
         let start = ndefs - defs_to_load;
         let mut i = nargs;
         for j in start..ndefs {
-            if let Some(val) = unsafe { pyre_object::w_tuple_getitem(defs, j as i64) } {
-                new_frame.set_locals_w(i, val);
-            }
+            new_frame.set_locals_w(i, unsafe { function_list_getitem(defs, j) });
             i += 1;
         }
     }

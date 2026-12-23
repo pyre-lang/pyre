@@ -17657,8 +17657,7 @@ fn init_function_type_common(ns: PyObjectRef) {
     //     return space.newint(len(self.defs_w))
     // ```
     //
-    // Pyre stores `defs_w` as either a tuple PyObjectRef or PY_NULL
-    // (the latter mirrors PyPy's empty-list `[]`).
+    // `Function.defs_w?[*]` is a list; empty is `_empty_defs`.
     unsafe {
         let defaults_count_getter = make_builtin_function_with_arity(
             "__defaults_count__",
@@ -17668,13 +17667,7 @@ fn init_function_type_common(ns: PyObjectRef) {
                     return Ok(pyre_object::w_int_new(0));
                 }
                 let defaults = unsafe { crate::function::function_get_defaults(func) };
-                let n = if defaults.is_null() {
-                    0
-                } else if unsafe { pyre_object::is_tuple(defaults) } {
-                    unsafe { pyre_object::w_tuple_len(defaults) as i64 }
-                } else {
-                    0
-                };
+                let n = unsafe { crate::function::function_list_len(defaults) } as i64;
                 Ok(pyre_object::w_int_new(n))
             },
             2,

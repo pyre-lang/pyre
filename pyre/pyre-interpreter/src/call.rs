@@ -1416,15 +1416,7 @@ fn user_function_too_many_error(
     let nparams = code_ref.arg_count as usize;
     let nargs = args.len();
     let fname = unsafe { crate::function_get_qualname(callable) };
-    let ndefaults = if !defaults.is_null() {
-        if unsafe { pyre_object::is_tuple(defaults) } {
-            unsafe { pyre_object::w_tuple_len(defaults) }
-        } else {
-            0
-        }
-    } else {
-        0
-    };
+    let ndefaults = unsafe { crate::function::function_list_len(defaults) };
     // Positional path: no keywords, so no keyword-only slots are filled.
     let kwonly_given = 0;
     // argument.py Arguments._match_signature — `self.methodcall` selects `ArgErrTooManyMethod`.
@@ -1510,7 +1502,7 @@ pub fn fill_user_function_args(
     // path.  `callable` supplies kwdefaults/error metadata later, `defaults`
     // is reread for every boxed tuple item, and positional overflow is copied
     // from `args` only after both allocating fills.
-    let header_base = roots.publish(&[callable, defaults]);
+    let header_base = roots.publish(&[callable, defaults as PyObjectRef]);
     let args_base = roots.publish(args);
     let extra_len = usize::from(nkwonly > 0);
     let extra = if nkwonly > 0 {
@@ -1542,10 +1534,10 @@ pub fn fill_user_function_args(
 
     // Fill positional defaults for slots [n_pos_copied..nparams).
     if n_pos_copied < nparams && !roots.get(header_base + 1).is_null() {
-        let ndefaults = if unsafe { pyre_object::is_tuple(roots.get(header_base + 1)) } {
-            unsafe { pyre_object::w_tuple_len(roots.get(header_base + 1)) }
-        } else {
-            0
+        let ndefaults = unsafe {
+            crate::function::function_list_len(
+                roots.get(header_base + 1) as *mut pyre_object::FixedObjectArray
+            )
         };
         // `argument.py:302-315` computes `def_first = co_argcount -
         // len(defaults_w)` in signed arithmetic and keeps `defaults_w[defnum]`
@@ -1557,12 +1549,16 @@ pub fn fill_user_function_args(
         let first_default = nparams as isize - ndefaults as isize;
         for i in n_pos_copied..nparams {
             let default_idx = i as isize - first_default;
-            if default_idx >= 0
-                && let Some(val) = unsafe {
-                    pyre_object::w_tuple_getitem(roots.get(header_base + 1), default_idx as i64)
+            if default_idx >= 0 {
+                let val = unsafe {
+                    crate::function::function_list_getitem(
+                        roots.get(header_base + 1) as *mut pyre_object::FixedObjectArray,
+                        default_idx as usize,
+                    )
+                };
+                if !val.is_null() {
+                    param_slots[i] = roots.pin_roots(&[val]);
                 }
-            {
-                param_slots[i] = roots.pin_roots(&[val]);
             }
         }
     }
@@ -1844,7 +1840,7 @@ fn prepare_user_call(
 ) -> Result<PreparedUserCall, crate::PyError> {
     let mut w_code = unsafe { crate::getcode(callable) };
     let mut w_globals = unsafe { function_get_globals_obj(callable) };
-    let mut closure = unsafe { function_get_closure(callable) };
+    let mut closure = unsafe { function_get_closure(callable) } as PyObjectRef;
     let func_code = unsafe { crate::w_code_get_ptr(w_code as pyre_object::PyObjectRef) };
     let code_ref = unsafe { &*func_code };
     let final_args = pyre_object::with_roots!(callable, closure, w_code, w_globals => fill_user_function_args(callable, code_ref, args, methodcall))?;
@@ -1963,7 +1959,7 @@ pub fn call_user_function_resolved(
 ) -> PyResult {
     let w_code = unsafe { crate::getcode(callable) };
     let w_globals = unsafe { function_get_globals_obj(callable) };
-    let closure = unsafe { function_get_closure(callable) };
+    let closure = unsafe { function_get_closure(callable) } as PyObjectRef;
     let func_code = unsafe { crate::w_code_get_ptr(w_code as pyre_object::PyObjectRef) };
     let code_ref = unsafe { &*func_code };
 
@@ -2681,15 +2677,16 @@ fn arguments_from_funcrun_pins(
     Ok(args)
 }
 
-/// Pin each item of a tuple already rooted at `tuple_slot`.
-/// Re-reads the tuple from the slot each iteration because `w_tuple_getitem`
+/// Pin each item of a `defs_w?[*]` list already rooted at `list_slot`.
+/// Re-reads the list from the slot each iteration because a later pin
 /// can collect. The loop lives here so `funcrun` stays loop-free.
 #[inline(never)]
-fn pin_tuple_items_from_slot(tuple_slot: usize, n: usize) -> usize {
+fn pin_tuple_items_from_slot(list_slot: usize, n: usize) -> usize {
     let base = pyre_object::gc_roots::shadow_stack_len();
     for i in 0..n {
-        let tuple = pyre_object::gc_roots::shadow_stack_get(tuple_slot);
-        let item = unsafe { pyre_object::w_tuple_getitem(tuple, i as i64) }.unwrap_or(PY_NULL);
+        let list = pyre_object::gc_roots::shadow_stack_get(list_slot)
+            as *mut pyre_object::FixedObjectArray;
+        let item = unsafe { crate::function::function_list_getitem(list, i) };
         let _ = pyre_object::gc_roots::pin_root(item);
     }
     base
@@ -2828,7 +2825,7 @@ pub(crate) fn funcrun_obj(
     let func_now = pyre_object::gc_roots::shadow_stack_get(func_slot);
     let defs_obj = unsafe { crate::function_get_defaults(func_now) };
     let defs_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(defs_obj);
+    let _ = pyre_object::gc_roots::pin_root(defs_obj as PyObjectRef);
     let func_now = pyre_object::gc_roots::shadow_stack_get(func_slot);
     let kw_defs_obj = unsafe { crate::function_get_kwdefaults(func_now) };
     let kw_defs_obj = if kw_defs_obj.is_null() || unsafe { pyre_object::is_none(kw_defs_obj) } {
@@ -2840,13 +2837,8 @@ pub(crate) fn funcrun_obj(
     let _ = pyre_object::gc_roots::pin_root(kw_defs_obj);
 
     let defs_obj = pyre_object::gc_roots::shadow_stack_get(defs_slot);
-    let ndef = if defs_obj.is_null()
-        || unsafe { pyre_object::is_none(defs_obj) }
-        || unsafe { !pyre_object::is_tuple(defs_obj) }
-    {
-        0
-    } else {
-        unsafe { pyre_object::w_tuple_len(defs_obj) }
+    let ndef = unsafe {
+        crate::function::function_list_len(defs_obj as *mut pyre_object::FixedObjectArray)
     };
     let defaults_base = pin_tuple_items_from_slot(defs_slot, ndef);
 
@@ -3447,7 +3439,7 @@ pub fn call_user_function_plain_with_ctx(
 ) -> PyResult {
     let mut w_code = unsafe { crate::getcode(callable) };
     let mut w_globals = unsafe { function_get_globals_obj(callable) };
-    let mut closure = unsafe { function_get_closure(callable) };
+    let mut closure = unsafe { function_get_closure(callable) } as PyObjectRef;
     let func_code = unsafe { crate::w_code_get_ptr(w_code as pyre_object::PyObjectRef) };
     let code_ref = unsafe { &*func_code };
     let final_args = pyre_object::with_roots!(callable, closure, w_code, w_globals => fill_user_function_args(callable, code_ref, args, false))?;
@@ -3546,16 +3538,13 @@ unsafe fn store_collected_keyword(
 
 fn function_defaults_vec(func: PyObjectRef) -> Option<Vec<PyObjectRef>> {
     let defaults = unsafe { crate::function_get_defaults(func) };
-    if defaults.is_null() || !unsafe { pyre_object::is_tuple(defaults) } {
+    let n = unsafe { crate::function::function_list_len(defaults) };
+    if n == 0 {
         return None;
     }
-    let n = unsafe { pyre_object::w_tuple_len(defaults) };
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
-        out.push(
-            unsafe { pyre_object::w_tuple_getitem(defaults, i as i64) }
-                .unwrap_or(pyre_object::PY_NULL),
-        );
+        out.push(unsafe { crate::function::function_list_getitem(defaults, i) });
     }
     Some(out)
 }
@@ -4656,17 +4645,10 @@ pub(crate) fn call_with_kwargs_in_ctx_impl(
             // `argument.py:289` — too-many-positionals raised here, after the
             // keyword-matching errors above.
             if too_many_args {
-                let ndefaults = {
-                    let defaults = unsafe { crate::function_get_defaults(current_callable()) };
-                    if !defaults.is_null() {
-                        if unsafe { pyre_object::is_tuple(defaults) } {
-                            unsafe { pyre_object::w_tuple_len(defaults) }
-                        } else {
-                            0
-                        }
-                    } else {
-                        0
-                    }
+                let ndefaults = unsafe {
+                    crate::function::function_list_len(crate::function_get_defaults(
+                        current_callable(),
+                    ))
                 };
                 // argument.py Arguments._match_signature — `self.methodcall` selects `ArgErrTooManyMethod`.
                 // Keyword-only slots are `result[n_pos_params .. n_pos_params + kwonlyarg_count]`;
@@ -4714,15 +4696,14 @@ pub(crate) fn call_with_kwargs_in_ctx_impl(
             // `argument.py:309`) rather than its head.
             let defaults = unsafe { crate::function_get_defaults(current_callable()) };
             let defaults_slot = pyre_object::gc_roots::shadow_stack_len();
-            let _ = pyre_object::gc_roots::pin_root(defaults);
-            if !pyre_object::gc_roots::shadow_stack_get(defaults_slot).is_null()
-                && unsafe {
-                    pyre_object::is_tuple(pyre_object::gc_roots::shadow_stack_get(defaults_slot))
-                }
-            {
-                let ndefaults = unsafe {
-                    pyre_object::w_tuple_len(pyre_object::gc_roots::shadow_stack_get(defaults_slot))
-                };
+            let _ = pyre_object::gc_roots::pin_root(defaults as PyObjectRef);
+            let ndefaults = unsafe {
+                crate::function::function_list_len(pyre_object::gc_roots::shadow_stack_get(
+                    defaults_slot,
+                )
+                    as *mut pyre_object::FixedObjectArray)
+            };
+            if ndefaults > 0 {
                 let def_first = n_pos_params as isize - ndefaults as isize;
                 for pi in 0..n_pos_params {
                     if pyre_object::gc_roots::shadow_stack_get(bound_root_base + pi).is_null() {
@@ -4730,12 +4711,14 @@ pub(crate) fn call_with_kwargs_in_ctx_impl(
                         if di < 0 {
                             continue;
                         }
-                        if let Some(v) = unsafe {
-                            pyre_object::w_tuple_getitem(
-                                pyre_object::gc_roots::shadow_stack_get(defaults_slot),
-                                di as i64,
+                        let v = unsafe {
+                            crate::function::function_list_getitem(
+                                pyre_object::gc_roots::shadow_stack_get(defaults_slot)
+                                    as *mut pyre_object::FixedObjectArray,
+                                di as usize,
                             )
-                        } {
+                        };
+                        if !v.is_null() {
                             set_bound(pi, v);
                         }
                     }
@@ -4848,7 +4831,7 @@ pub(crate) fn call_with_kwargs_in_ctx_impl(
             // Copy `CodeFlags` before `try_new_for_call_with_closure_and_globals_obj`
             // and pass that same word in; it is not read again afterwards.
             let w_globals = unsafe { function_get_globals_obj(current_callable()) };
-            let closure = unsafe { function_get_closure(current_callable()) };
+            let closure = unsafe { function_get_closure(current_callable()) } as PyObjectRef;
             let w_code_now = pyre_object::gc_roots::shadow_stack_get(w_code_slot);
             let code_flags = unsafe { (*(crate::w_code_get_ptr(w_code_now))).flags };
             let mut func_frame = crate::pyframe::FrameBox::new(
@@ -5963,7 +5946,7 @@ fn issubtype_ptr(w_type: PyObjectRef, cls: PyObjectRef) -> bool {
 fn call_user_function_with_args(mut func: PyObjectRef, args: &[PyObjectRef]) -> PyObjectRef {
     let mut w_code = unsafe { crate::getcode(func) };
     let mut w_globals = unsafe { function_get_globals_obj(func) };
-    let mut closure = unsafe { function_get_closure(func) };
+    let mut closure = unsafe { function_get_closure(func) } as PyObjectRef;
     let func_code = unsafe { crate::w_code_get_ptr(w_code as pyre_object::PyObjectRef) };
     let exec_ctx = take_last_exec_ctx();
 
@@ -7374,7 +7357,7 @@ fn build_class_inner(
     let body_fn = pyre_object::gc_roots::shadow_stack_get(body_fn_slot);
     let w_code = unsafe { crate::getcode(body_fn) };
     let w_globals = unsafe { function_get_globals_obj(body_fn) };
-    let closure = unsafe { function_get_closure(body_fn) };
+    let closure = unsafe { function_get_closure(body_fn) } as PyObjectRef;
 
     let mut frame =
         crate::pyframe::FrameBox::new(PyFrame::try_new_for_call_with_closure_and_globals_obj(

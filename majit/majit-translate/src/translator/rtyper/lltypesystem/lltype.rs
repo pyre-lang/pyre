@@ -37,6 +37,7 @@ use crate::rlib::rarithmetic::{
     signed_int_overflow_message,
 };
 use crate::translator::rtyper::error::TyperError;
+use crate::translator::rtyper::rclass::{FieldListAccessor, ImmutableRanking};
 use malachite_bigint::BigInt;
 
 thread_local! {
@@ -4443,6 +4444,41 @@ impl FuncType {
     }
 }
 
+/// Three-way answer of `lltype.py Struct._immutable_field`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImmutableField {
+    /// Python `False`.
+    False,
+    /// Python `True` (`_hints['immutable']`).
+    True,
+    /// `_hints['immutable_fields'].fields[field]` (`ImmutableRanking`).
+    Rank(ImmutableRanking),
+}
+
+impl ImmutableField {
+    /// Python 2 truthiness of the result (`rclass.py ImmutableRanking.__nonzero__`).
+    pub fn is_truthy(&self) -> bool {
+        match self {
+            Self::True => true,
+            Self::Rank(r) => r.is_immutable,
+            Self::False => false,
+        }
+    }
+
+    /// `descr.py get_field_descr`: `STRUCT._immutable_field(fieldname) != False`.
+    pub fn is_declared(&self) -> bool {
+        !matches!(self, Self::False)
+    }
+
+    /// `lltype.py Struct._immutable_field` ranking object for this field.
+    pub fn ranking(&self) -> Option<ImmutableRanking> {
+        match self {
+            Self::Rank(r) => Some(*r),
+            _ => None,
+        }
+    }
+}
+
 impl Struct {
     pub fn new(name: &str, fields: Vec<(String, ConcretetypePlaceholder)>) -> Self {
         Self::_build(name, fields, GcKind::Raw, vec![], vec![], true)
@@ -4725,18 +4761,46 @@ impl Struct {
     }
 
     /// RPython `Struct._immutable_field(field)` (`lltype.py`).
-    /// Returns `true` iff the struct carries `'immutable'` in `_hints`
-    /// or the field is named in `_hints['immutable_fields']`.
-    pub fn _immutable_field(&self, field: &str) -> bool {
+    /// `True` if `_hints['immutable']`, else the accessor ranking for
+    /// `field`, else `False`.
+    pub fn _immutable_field(&self, field: &str) -> ImmutableField {
         if matches!(self._hints.get("immutable"), Some(ConstValue::Bool(true))) {
-            return true;
+            return ImmutableField::True;
         }
-        if let Some(ConstValue::Dict(fields)) = self._hints.get("immutable_fields")
-            && fields.contains_key(&ConstValue::byte_str(field))
-        {
-            return true;
+        match self._hints.get("immutable_fields") {
+            Some(ConstValue::Opaque(opaque)) => {
+                if let Some(accessor) = opaque.downcast_ref::<Mutex<FieldListAccessor>>() {
+                    let accessor = accessor.lock();
+                    // `Struct._immutable_field` reads `accessor.fields[field]`
+                    // and catches `KeyError`. `FieldListAccessor.initialize`
+                    // has not run when `TYPE` is None (`AttributeError`).
+                    if accessor.TYPE.is_none() {
+                        panic!(
+                            "FieldListAccessor not initialized: STRUCT {} field {field}",
+                            self._name
+                        );
+                    }
+                    if let Some(rank) = accessor.fields.get(field) {
+                        return ImmutableField::Rank(*rank);
+                    }
+                }
+            }
+            Some(ConstValue::Dict(fields)) => {
+                if let Some(value) = fields.get(&ConstValue::byte_str(field)) {
+                    let Some(name) = value.as_pystr() else {
+                        panic!(
+                            "_hints['immutable_fields'][{field:?}] is not a rank name, got {value:?}"
+                        );
+                    };
+                    let Some(rank) = ImmutableRanking::by_name(name) else {
+                        panic!("unknown ImmutableRanking name {name:?}");
+                    };
+                    return ImmutableField::Rank(rank);
+                }
+            }
+            _ => {}
         }
-        false
+        ImmutableField::False
     }
 
     pub fn _container_example(&self) -> _struct {
@@ -10803,5 +10867,113 @@ mod tests {
                 "-340282366920938463463374607431768211456 does not fit in signed {bits}-bit integer"
             )
         );
+    }
+
+    #[test]
+    fn struct_immutable_field_returns_ranking_union() {
+        use crate::translator::rtyper::rclass::{
+            FieldListAccessor, IR_IMMUTABLE, IR_IMMUTABLE_ARRAY, IR_QUASIIMMUTABLE,
+        };
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        let mut body = Struct::gc(
+            "S",
+            vec![
+                ("a".into(), LowLevelType::Signed),
+                ("q".into(), LowLevelType::Signed),
+                ("arr".into(), LowLevelType::Signed),
+            ],
+        );
+        let mut fields = HashMap::new();
+        fields.insert("a".into(), IR_IMMUTABLE);
+        fields.insert("q".into(), IR_QUASIIMMUTABLE);
+        fields.insert("arr".into(), IR_IMMUTABLE_ARRAY);
+        let accessor = Arc::new(parking_lot::Mutex::new(FieldListAccessor::default()));
+        body._hints = frozendict::new(vec![(
+            "immutable_fields".into(),
+            ConstValue::Opaque(crate::flowspace::model::OpaqueConst::from_arc(Arc::clone(
+                &accessor,
+            ))),
+        )]);
+        accessor
+            .lock()
+            .initialize(LowLevelType::Struct(Box::new(body.clone())), fields);
+
+        let a = body._immutable_field("a");
+        assert!(a.is_truthy() && a.is_declared());
+        assert_eq!(a.ranking(), Some(IR_IMMUTABLE));
+
+        let q = body._immutable_field("q");
+        assert!(!q.is_truthy() && q.is_declared());
+        assert_eq!(q.ranking(), Some(IR_QUASIIMMUTABLE));
+
+        let arr = body._immutable_field("arr");
+        assert!(arr.is_truthy() && arr.is_declared());
+        assert_eq!(arr.ranking(), Some(IR_IMMUTABLE_ARRAY));
+
+        let missing = body._immutable_field("missing");
+        assert!(matches!(missing, ImmutableField::False));
+        assert!(!missing.is_truthy() && !missing.is_declared());
+    }
+
+    #[test]
+    fn struct_immutable_field_reads_dict_rank_names() {
+        use crate::translator::rtyper::rclass::{
+            IR_IMMUTABLE, IR_IMMUTABLE_ARRAY, IR_QUASIIMMUTABLE,
+        };
+
+        let mut body = Struct::gc(
+            "S",
+            vec![
+                ("a".into(), LowLevelType::Signed),
+                ("q".into(), LowLevelType::Signed),
+                ("arr".into(), LowLevelType::Signed),
+            ],
+        );
+        let mut dict = indexmap::IndexMap::new();
+        dict.insert(ConstValue::byte_str("a"), ConstValue::byte_str("immutable"));
+        dict.insert(
+            ConstValue::byte_str("q"),
+            ConstValue::byte_str("quasiimmutable"),
+        );
+        dict.insert(
+            ConstValue::byte_str("arr"),
+            ConstValue::byte_str("immutable_array"),
+        );
+        body._hints = frozendict::new(vec![(
+            "immutable_fields".into(),
+            ConstValue::Dict(std::sync::Arc::new(dict)),
+        )]);
+
+        let a = body._immutable_field("a");
+        assert!(a.is_truthy() && a.is_declared());
+        assert_eq!(a.ranking(), Some(IR_IMMUTABLE));
+
+        let q = body._immutable_field("q");
+        assert!(!q.is_truthy() && q.is_declared());
+        assert_eq!(q.ranking(), Some(IR_QUASIIMMUTABLE));
+
+        let arr = body._immutable_field("arr");
+        assert!(arr.is_truthy() && arr.is_declared());
+        assert_eq!(arr.ranking(), Some(IR_IMMUTABLE_ARRAY));
+
+        let missing = body._immutable_field("missing");
+        assert!(matches!(missing, ImmutableField::False));
+        assert!(!missing.is_truthy() && !missing.is_declared());
+    }
+
+    #[test]
+    fn struct_immutable_hint_is_true_for_any_field() {
+        let body = Struct::gc_with_hints(
+            "S",
+            vec![("x".into(), LowLevelType::Signed)],
+            vec![("immutable".into(), ConstValue::Bool(true))],
+        );
+        for name in ["x", "absent"] {
+            let answer = body._immutable_field(name);
+            assert!(matches!(answer, ImmutableField::True));
+            assert!(answer.is_truthy() && answer.is_declared());
+        }
     }
 }

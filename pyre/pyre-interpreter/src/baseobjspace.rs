@@ -11181,8 +11181,7 @@ pub(crate) fn object_getattr_miss(
                     return Ok(w_str_new_managed(&name));
                 }
                 "__closure__" => {
-                    let closure = crate::function_get_closure(obj);
-                    return Ok(if closure.is_null() { w_none() } else { closure });
+                    return Ok(unsafe { crate::function::fget_func_closure(obj) });
                 }
                 "__globals__" => {
                     // `function.py` `Function.w_func_globals` is the function's
@@ -11191,12 +11190,7 @@ pub(crate) fn object_getattr_miss(
                     return Ok(unsafe { crate::function_get_globals_obj(obj) });
                 }
                 "__defaults__" => {
-                    let defaults = crate::function_get_defaults(obj);
-                    return Ok(if defaults.is_null() {
-                        w_none()
-                    } else {
-                        defaults
-                    });
+                    return Ok(unsafe { crate::function::fget_func_defaults(obj) });
                 }
                 "__kwdefaults__" => {
                     let kwdefaults = crate::function_get_kwdefaults(obj);

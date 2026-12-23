@@ -3045,13 +3045,15 @@ fn opname_spine_defer_reason_in_graph(
                             if op.opname == "getfield"
                                 && hlv_ir_type(&op.result) == majit_ir::value::Type::Ref
                             {
+                                // `rewrite_op_getfield` computes `pure` from `if immut:` (`ImmutableRanking.__nonzero__`);
+                                // a quasi raw-r read raises `getfield_raw_r (without _pure) not supported` before `record_quasiimmut_field`.
                                 let is_pure = matches!(
                                     hlv_lltype(base),
                                     Some(LowLevelType::Ptr(p))
                                         if matches!(
                                             &p.TO,
                                             crate::translator::rtyper::lltypesystem::lltype::PtrTarget::Struct(st)
-                                                if st._immutable_field(&ll_fname)
+                                                if st._immutable_field(&ll_fname).is_truthy()
                                         )
                                 );
                                 if !is_pure {
@@ -6376,13 +6378,6 @@ mod opname_spine_prejit_tests {
         let mut cc = CallControl::new();
         for owner in owners {
             let id = majit_ir::descr::StructId::from_canonical(owner);
-            cc.immutable_fields_by_struct.insert(
-                (*owner).to_string(),
-                vec![(
-                    "version".to_string(),
-                    crate::model::ImmutableRank::QuasiImmutable,
-                )],
-            );
             cc.set_struct_layout(
                 id,
                 StructLayout {

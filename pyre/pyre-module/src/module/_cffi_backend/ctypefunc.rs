@@ -10,7 +10,7 @@
 //! call itself.
 
 use pyre_interpreter::PyError;
-use pyre_object::PyObjectRef;
+use pyre_object::{FixedObjectArray, PyObjectRef};
 
 use super::cdataobj::{self, W_CData};
 use super::ctypeobj::{self, W_CType};
@@ -88,7 +88,22 @@ pub fn fargs_of(ct: &W_CType) -> Vec<PyObjectRef> {
     if ct.fargs.is_null() {
         return Vec::new();
     }
-    unsafe { pyre_object::tupleobject::w_tuple_items_copy_as_vec(ct.fargs) }
+    unsafe { (&*ct.fargs).as_slice().to_vec() }
+}
+
+/// `W_CTypeFunc.fargs` as a never-resized list (`fargs[*]`). Empty is
+/// `prebuilt_empty_object_array`.
+pub(crate) unsafe fn fargs_list_from_slice(
+    values: &[PyObjectRef],
+) -> Result<*mut FixedObjectArray, PyError> {
+    if values.is_empty() {
+        return Ok(pyre_object::prebuilt_empty_object_array());
+    }
+    let arr = unsafe { pyre_object::alloc_mro_block_young_gc(values) };
+    if arr.is_null() && pyre_object::gc_hook::gc_alloc_failed_pending() {
+        return Err(pyre_interpreter::runtime_ops::fetch_memory_error());
+    }
+    Ok(arr)
 }
 
 /// `W_CTypeFunc.call` — the entry `W_CData.call` reaches.
@@ -140,18 +155,19 @@ pub(crate) fn wrong_nargs(ct: &W_CType, expected: usize, got: usize) -> PyObject
 }
 
 /// `len(self.fargs)` — the declared argument count of a function type.
-fn fargs_len(w_fargs: PyObjectRef) -> usize {
-    if w_fargs.is_null() {
+fn fargs_len(fargs: *mut FixedObjectArray) -> usize {
+    if fargs.is_null() {
         return 0;
     }
-    unsafe { pyre_object::tupleobject::w_tuple_len(w_fargs) }
+    unsafe { (&*fargs).len() }
 }
 
 /// `self.fargs[i]` — the declared ctype of argument `i`.
-fn farg(w_fargs: PyObjectRef, i: usize) -> PyObjectRef {
-    match unsafe { pyre_object::tupleobject::w_tuple_getitem(w_fargs, i as i64) } {
-        Some(w_farg) => w_farg,
-        None => pyre_object::PY_NULL,
+fn farg(fargs: *mut FixedObjectArray, i: usize) -> PyObjectRef {
+    if fargs.is_null() {
+        pyre_object::PY_NULL
+    } else {
+        unsafe { (&*fargs)[i] }
     }
 }
 
@@ -180,14 +196,21 @@ fn call_varargs(
     let fvarargs = complete_argtypes(&fargs, &roots, args_base, args_w.len())?;
     let cif = build_cif_descr(&fvarargs, ct.ctitem, ct.abi, Some(fargs.len()))?;
     // `new_ctypefunc_completing_argtypes` builds a fresh function type and
-    // calls `_call` on it. The completed tuple is young and is not a field
+    // calls `_call` on it. The completed list is young and is not a field
     // of `ct`, so this opaque arm pins it for the conversions below.
-    let fargs_slot = roots.pin_roots(&[pyre_object::tupleobject::w_tuple_new(fvarargs)]);
+    let completed = unsafe { fargs_list_from_slice(&fvarargs)? };
+    let fargs_slot = roots.pin_roots(&[completed as PyObjectRef]);
     let mut live_args = Vec::with_capacity(args_w.len());
     for i in 0..args_w.len() {
         live_args.push(roots.get(args_base + i));
     }
-    let result = do_call_fargs(roots.get(fargs_slot), ct.ctitem, cif, funcaddr, &live_args);
+    let result = do_call_fargs(
+        roots.get(fargs_slot) as *mut FixedObjectArray,
+        ct.ctitem,
+        cif,
+        funcaddr,
+        &live_args,
+    );
     unsafe { free_cif_descr(cif) };
     result
 }
@@ -223,7 +246,7 @@ fn complete_argtypes(
 ///
 /// Upstream reads `self.fargs[i]` off the promoted function type
 /// (`ctypefunc.py` `_call`). The ctype is `allocate_stable`, so `self` does
-/// not move and a collection rewrites the `fargs` field when the tuple does.
+/// not move and a collection rewrites the `fargs` field when the list does.
 /// Re-reading the field is that load; a second root bracket around a copy of
 /// the pointer was only there so the jitcode eraser could see a single pin.
 ///
@@ -315,10 +338,10 @@ fn do_call(ct: &W_CType, funcaddr: usize, args_w: &[PyObjectRef]) -> Result<PyOb
     }
 }
 
-/// Variadic `_call`: the completed `fargs` tuple is not a field of `ct`.
+/// Variadic `_call`: the completed `fargs` list is not a field of `ct`.
 #[majit_macros::dont_look_inside]
 fn do_call_fargs(
-    w_fargs: PyObjectRef,
+    fargs: *mut FixedObjectArray,
     w_fresult: PyObjectRef,
     cif: usize,
     funcaddr: usize,
@@ -327,7 +350,7 @@ fn do_call_fargs(
     let roots = pyre_object::gc_roots::push_roots();
     // `push_roots(hop)` publishes the whole livevar set before the first
     // forwarding query (`shadowstack.py`): two slices, one normalize.
-    let fargs_slot = roots.publish(&[w_fargs, w_fresult]);
+    let fargs_slot = roots.publish(&[fargs as PyObjectRef, w_fresult]);
     let fresult_slot = fargs_slot + 1;
     let args_slot = roots.publish(args_w);
     roots.normalize(fargs_slot, 2 + args_w.len());
@@ -344,7 +367,10 @@ fn do_call_fargs(
     let called = 'body: {
         for i in 0..args_w.len() {
             let data = cdataobj::raw_ptradd(buffer, unsafe { exchange_arg(cif, i) });
-            let argtype = match ctypeobj::ctype_arg(farg(roots.get(fargs_slot), i)) {
+            let argtype = match ctypeobj::ctype_arg(farg(
+                roots.get(fargs_slot) as *mut FixedObjectArray,
+                i,
+            )) {
                 Ok(argtype) => argtype,
                 Err(e) => break 'body Err(e),
             };
@@ -362,11 +388,21 @@ fn do_call_fargs(
     };
     match called {
         Ok(w_res) => {
-            release_arguments(roots.get(fargs_slot), cif, buffer, mustfree_max_plus_1);
+            release_arguments(
+                roots.get(fargs_slot) as *mut FixedObjectArray,
+                cif,
+                buffer,
+                mustfree_max_plus_1,
+            );
             Ok(w_res)
         }
         Err(e) => {
-            release_arguments(roots.get(fargs_slot), cif, buffer, mustfree_max_plus_1);
+            release_arguments(
+                roots.get(fargs_slot) as *mut FixedObjectArray,
+                cif,
+                buffer,
+                mustfree_max_plus_1,
+            );
             Err(e)
         }
     }
@@ -375,9 +411,14 @@ fn do_call_fargs(
 /// The `finally` of `W_CTypeFunc._call`: free what the converted pointer
 /// arguments allocated, then the exchange buffer itself.
 #[majit_macros::unroll_safe]
-fn release_arguments(w_fargs: PyObjectRef, cif: usize, buffer: usize, mustfree_max_plus_1: usize) {
+fn release_arguments(
+    fargs: *mut FixedObjectArray,
+    cif: usize,
+    buffer: usize,
+    mustfree_max_plus_1: usize,
+) {
     for i in 0..mustfree_max_plus_1 {
-        let Some(argtype) = ctypeobj::ctype_at(farg(w_fargs, i)) else {
+        let Some(argtype) = ctypeobj::ctype_at(farg(fargs, i)) else {
             continue;
         };
         if argtype.kind != ctypeobj::KIND_POINTER {

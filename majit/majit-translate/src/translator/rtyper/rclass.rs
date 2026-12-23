@@ -21,7 +21,10 @@
 //!
 //! * `special_memory_pressure` (rclass.py). Phase R2-D, gated on
 //!   bookkeeper `memory_pressure_types`. `_check_for_immutable_hints`
-//!   copies `classdesc.immutable_fields` onto `immutable_field_set`;
+//!   copies `classdesc.immutable_fields` onto `immutable_field_set` and
+//!   installs an uninitialized `FieldListAccessor` under STRUCT
+//!   `_hints['immutable_fields']`. `_setup_repr_final` calls
+//!   `_setup_immutable_field_list` then `_check_for_immutable_conflicts`.
 //!   `_setup_repr` appends `mutate_<name>` `OBJECTPTR` fields for
 //!   quasi-immutable attrs. A native `mutate_<q>` is that watcher slot
 //!   only when it is not readonly, `<q>` is a non-readonly
@@ -76,6 +79,7 @@ use crate::model::{BlockId, FunctionGraph, OpKind, SpaceOperation};
 use crate::translator::rtyper::error::TyperError;
 use crate::translator::rtyper::lltypesystem::lltype::{
     self, _ptr, ForwardReference, GcKind, LowLevelType, Ptr, PtrTarget, RUNTIME_TYPE_INFO, Struct,
+    frozendict,
 };
 use crate::translator::rtyper::pairtype::ReprClassId;
 use crate::translator::rtyper::rmodel::{DescOrConst, RTypeResult, Repr, ReprState, mangle};
@@ -127,6 +131,82 @@ pub const IR_QUASIIMMUTABLE_ARRAY: ImmutableRanking = ImmutableRanking {
     name: "quasiimmutable_array",
     is_immutable: false,
 };
+
+/// Whether `r` is the pair `raw_owner_boxed_slice_annotation` gives a
+/// `Box<[T]>` field of a raw owner: the nolength `Ptr(Array(T))` word and the
+/// Signed length, in `fat_ptr_layout::probe()` order.
+fn repr_is_raw_owner_boxed_slice(r: &dyn Repr) -> bool {
+    let Some(pair) =
+        (r as &dyn std::any::Any).downcast_ref::<crate::translator::rtyper::rtuple::TupleRepr>()
+    else {
+        return false;
+    };
+    let layout = crate::fat_ptr_layout::probe();
+    let word = |is_len| {
+        pair.items_r
+            .get(layout.word_index(is_len) as usize)
+            .map(|item| item.lowleveltype())
+    };
+    pair.items_r.len() == 2
+        && word(true) == Some(&LowLevelType::Signed)
+        && matches!(
+            word(false),
+            Some(LowLevelType::Ptr(ptr)) if matches!(
+                &ptr.TO,
+                PtrTarget::Array(array)
+                    if array._gckind == GcKind::Raw
+                        && array._hints.get("nolength") == Some(&ConstValue::Bool(true))
+            )
+        )
+}
+
+/// Harvest `ImmutableRank` → `IR_*` (`rclass.py _parse_field_list`).
+pub fn ranking_from_immutable_rank(rank: crate::model::ImmutableRank) -> ImmutableRanking {
+    match rank {
+        crate::model::ImmutableRank::Immutable => IR_IMMUTABLE,
+        crate::model::ImmutableRank::QuasiImmutable => IR_QUASIIMMUTABLE,
+        crate::model::ImmutableRank::ImmutableArray => IR_IMMUTABLE_ARRAY,
+        crate::model::ImmutableRank::QuasiImmutableArray => IR_QUASIIMMUTABLE_ARRAY,
+    }
+}
+
+/// Overlay STRUCT is rebuilt per op and compared by value, so its
+/// `FieldListAccessor` ranking is carried by value. The registry STRUCT
+/// is also rebuilt per (owner, gckind) and compared by value.
+pub(crate) fn stamp_immutable_fields_by_value(
+    body: &mut Struct,
+    ranks: &[(String, crate::model::ImmutableRank)],
+) {
+    if ranks.is_empty() {
+        return;
+    }
+    let mut dict = indexmap::IndexMap::new();
+    for (fname, rank) in ranks {
+        let ranking = ranking_from_immutable_rank(*rank);
+        dict.insert(
+            ConstValue::byte_str(fname),
+            ConstValue::byte_str(ranking.name),
+        );
+    }
+    body._hints = frozendict::new(vec![(
+        "immutable_fields".into(),
+        ConstValue::Dict(std::sync::Arc::new(dict)),
+    )]);
+}
+
+impl ImmutableRanking {
+    /// Look up an `IR_*` constant by `ImmutableRanking.name`.
+    pub fn by_name(name: &str) -> Option<Self> {
+        match name {
+            "mutable" => Some(IR_MUTABLE),
+            "immutable" => Some(IR_IMMUTABLE),
+            "immutable_array" => Some(IR_IMMUTABLE_ARRAY),
+            "quasiimmutable" => Some(IR_QUASIIMMUTABLE),
+            "quasiimmutable_array" => Some(IR_QUASIIMMUTABLE_ARRAY),
+            _ => None,
+        }
+    }
+}
 
 /// RPython `class FieldListAccessor(object)` (`rclass.py`).
 #[derive(Clone, Debug, Default)]
@@ -2411,10 +2491,10 @@ impl Repr for RootClassRepr {
 /// `rtyper.getrepr(attrdef.s_value)` + `mangled_name = 'inst_' + name`
 /// (rclass.py), and the `object_type` Struct body includes the
 /// `(mangled_name, r.lowleveltype)` pairs alongside `('super',
-/// rbase.object_type)`. `_setup_repr` copies
+/// rbase.object_type)`. `_check_for_immutable_hints` copies
 /// `classdesc.immutable_fields` onto `immutable_field_set` and
-/// appends `mutate_<name>` `OBJECTPTR` fields for quasi-immutable
-/// attrs (`InstanceRepr._setup_repr`). A native `mutate_<q>` occupies
+/// `_setup_repr` appends `mutate_<name>` `OBJECTPTR` fields for
+/// quasi-immutable attrs (`InstanceRepr._setup_repr`). A native `mutate_<q>` occupies
 /// that slot only when it is not readonly, `<q>` is a non-readonly
 /// quasi-immutable attr, and its type is a pointer to the
 /// `QuasiImmut` struct; every other `mutate_*` attr is mangled
@@ -3794,7 +3874,7 @@ impl InstanceRepr {
         &self,
         fields: &[String],
         accessor: &mut FieldListAccessor,
-        hints: &HashMap<String, ConstValue>,
+        hints: &frozendict<ConstValue>,
     ) -> Result<HashMap<String, ImmutableRanking>, TyperError> {
         let mut ranking = HashMap::new();
         for fullname in fields {
@@ -3810,29 +3890,32 @@ impl InstanceRepr {
             let Some((mangled_name, r)) = self._get_field(name) else {
                 continue;
             };
+            if quasi && hints.get("immutable") == Some(&ConstValue::Bool(true)) {
+                return Err(TyperError::message(format!(
+                    "can't have _immutable_ = True and a quasi-immutable field {name} \
+                     in class {:?}",
+                    self.classdef.as_ref().map(|cd| cd.borrow().name.clone())
+                )));
+            }
             // `rclass.py _parse_field_list`: `isinstance(r, AbstractBaseListRepr)`.
             // Both `ListRepr` and `FixedSizeListRepr` inherit that base
             // (`rlist.py AbstractFixedSizeListRepr(AbstractBaseListRepr)`);
             // `[*]` / `?[*]` therefore accepts a never-resized list
             // (`Ptr(GcArray)`), not only the resized `ListRepr` header.
+            // The never-resized list of a raw owner is the two-word pair
+            // `raw_owner_boxed_slice_annotation` lays out.
             if matches!(rank, IR_IMMUTABLE_ARRAY | IR_QUASIIMMUTABLE_ARRAY)
                 && !matches!(
                     r.repr_class_id(),
                     ReprClassId::ListRepr | ReprClassId::FixedSizeListRepr
                 )
+                && !repr_is_raw_owner_boxed_slice(r.as_ref())
             {
                 return Err(TyperError::message(format!(
                     "_immutable_fields_ = [{fullname:?}] in {:?}, but {name:?} is not a list \
                      (got {})",
                     self.classdef.as_ref().map(|cd| cd.borrow().name.clone()),
                     r.class_name(),
-                )));
-            }
-            if quasi && hints.get("immutable") == Some(&ConstValue::Bool(true)) {
-                return Err(TyperError::message(format!(
-                    "can't have _immutable_ = True and a quasi-immutable field {name} \
-                     in class {:?}",
-                    self.classdef.as_ref().map(|cd| cd.borrow().name.clone())
                 )));
             }
             ranking.insert(mangled_name, rank);
@@ -3849,6 +3932,156 @@ impl InstanceRepr {
         };
         accessor.initialize(type_for_accessor, ranking.clone());
         Ok(ranking)
+    }
+
+    /// RPython `InstanceRepr.__repr__` (`rclass.py`).
+    fn instance_repr_label(&self) -> String {
+        let clsname = self
+            .classdef
+            .as_ref()
+            .map(|cd| cd.borrow().name.clone())
+            .unwrap_or_else(|| "object".to_string());
+        format!("<InstanceRepr for {clsname}>")
+    }
+
+    /// RPython `InstanceRepr._check_for_immutable_hints`.
+    fn _check_for_immutable_hints(
+        &self,
+        mut hints: Vec<(String, ConstValue)>,
+    ) -> Result<Vec<(String, ConstValue)>, TyperError> {
+        let classdef = self.classdef.as_ref().ok_or_else(|| {
+            TyperError::message("InstanceRepr._check_for_immutable_hints: classdef is None")
+        })?;
+        let classdesc = classdef.borrow().classdesc.clone();
+        let (immut, inherited, classdesc_fields) = {
+            let desc = classdesc.borrow();
+            (
+                desc.get_param("_immutable_", None, false),
+                desc.get_param("_immutable_", None, true),
+                desc.immutable_fields.clone(),
+            )
+        };
+        if matches!(immut, ConstValue::None) {
+            if const_truthy(&inherited) {
+                return Err(TyperError::message(format!(
+                    "ImmutableConflictError: class {} inherits from its parent \
+                     _immutable_=True, so it should also declare _immutable_=True",
+                    classdef.borrow().repr_str(),
+                )));
+            }
+        } else if immut != ConstValue::Bool(true) {
+            return Err(TyperError::message(format!(
+                "class {}: _immutable_ = something else than True",
+                classdef.borrow().repr_str(),
+            )));
+        } else {
+            hints.push(("immutable".to_string(), ConstValue::Bool(true)));
+        }
+        *self.immutable_field_set.borrow_mut() = classdesc_fields.clone();
+        let parent_has_immutable_fields = self.rbase.borrow().as_ref().is_some_and(|rbase| {
+            object_type_as_struct(rbase.object_type())
+                .is_some_and(|s| s._hints.get("immutable_fields").is_some())
+        });
+        if !classdesc_fields.is_empty() || parent_has_immutable_fields {
+            let accessor =
+                std::sync::Arc::new(parking_lot::Mutex::new(FieldListAccessor::default()));
+            hints.push((
+                "immutable_fields".to_string(),
+                ConstValue::Opaque(crate::flowspace::model::OpaqueConst::from_arc(accessor)),
+            ));
+        }
+        Ok(hints)
+    }
+
+    /// RPython `InstanceRepr._setup_immutable_field_list`.
+    fn _setup_immutable_field_list(&self) -> Result<(), TyperError> {
+        let Some(struct_body) = object_type_as_struct(self.object_type()) else {
+            return Ok(());
+        };
+        let Some(ConstValue::Opaque(opaque)) = struct_body._hints.get("immutable_fields").cloned()
+        else {
+            return Ok(());
+        };
+        let Some(accessor) = opaque.downcast_ref::<parking_lot::Mutex<FieldListAccessor>>() else {
+            return Ok(());
+        };
+        let mut accessor = accessor.lock();
+        // Uninitialized: `TYPE` is None (`rclass.py`: `not hasattr(accessor, 'fields')`).
+        if accessor.TYPE.is_some() {
+            return Ok(());
+        }
+        let mut names = Vec::new();
+        if self.classdef.is_some() {
+            names.extend(self.immutable_field_set.borrow().iter().cloned());
+            let mut next = self.rbase.borrow().clone();
+            while let Some(rbase) = next {
+                if rbase.classdef.is_none() {
+                    break;
+                }
+                names.extend(rbase.immutable_field_set.borrow().iter().cloned());
+                next = rbase.rbase.borrow().clone();
+            }
+        }
+        names.sort();
+        names.dedup();
+        self._parse_field_list(&names, &mut accessor, &struct_body._hints)?;
+        Ok(())
+    }
+
+    /// RPython `InstanceRepr._check_for_immutable_conflicts`.
+    fn _check_for_immutable_conflicts(&self) -> Result<(), TyperError> {
+        let is_self_immutable = object_type_as_struct(self.object_type())
+            .is_some_and(|s| s._hints.get("immutable").is_some());
+        if self.classdef.is_none() {
+            return Ok(());
+        }
+        let mut base_arc = self.rbase.borrow().clone();
+        while let Some(base) = base_arc {
+            let fieldnames: Vec<String> = base.fields.borrow().keys().cloned().collect();
+            for fieldname in fieldnames {
+                if fieldname == "special_memory_pressure" {
+                    continue;
+                }
+                let Some((mangled, r)) = base._get_field(&fieldname) else {
+                    continue;
+                };
+                if r.lowleveltype() == &LowLevelType::Void {
+                    continue;
+                }
+                base._setup_immutable_field_list()?;
+                let Some(base_struct) = object_type_as_struct(base.object_type()) else {
+                    continue;
+                };
+                if base_struct._immutable_field(&mangled).is_truthy() {
+                    continue;
+                }
+                if is_self_immutable {
+                    return Err(TyperError::message(format!(
+                        "ImmutableConflictError: class {} has _immutable_=True, but parent \
+                         class {} defines (at least) the mutable field {fieldname:?}",
+                        self.instance_repr_label(),
+                        base.instance_repr_label(),
+                    )));
+                }
+                let listed = {
+                    let set = self.immutable_field_set.borrow();
+                    set.contains(&fieldname) || set.contains(&format!("{fieldname}?"))
+                };
+                if listed {
+                    return Err(TyperError::message(format!(
+                        "ImmutableConflictError: field {fieldname:?} is defined mutable in \
+                         class {}, but listed in _immutable_fields_ in subclass {}",
+                        base.instance_repr_label(),
+                        self.instance_repr_label(),
+                    )));
+                }
+            }
+            if base.classdef.is_none() {
+                break;
+            }
+            base_arc = base.rbase.borrow().clone();
+        }
+        Ok(())
     }
 
     fn finish_virtualizable_setup(&self) -> Result<(), TyperError> {
@@ -3870,8 +4103,11 @@ impl InstanceRepr {
             // `_parse_field_list` only consults `hints['immutable']`.
             // The accessor object itself is stamped on the struct type
             // as `virtualizable_accessor` — see `virtualizable_accessor_hint`.
-            let ranking =
-                self._parse_field_list(&names, &mut vable.accessor.lock(), &HashMap::new())?;
+            let ranking = self._parse_field_list(
+                &names,
+                &mut vable.accessor.lock(),
+                &frozendict::new(vec![]),
+            )?;
             vable.my_redirected_fields = ranking.into_keys().map(|name| (name, true)).collect();
         } else if let Some(base) = self.rbase.borrow().as_ref()
             && let Some(base_vable) = base.virtualizable.borrow().clone()
@@ -3899,6 +4135,19 @@ impl InstanceRepr {
                 std::sync::Arc::clone(&vable.accessor),
             )),
         )])
+    }
+}
+
+/// Resolved `GcStruct` / `Struct` body of an `InstanceRepr.object_type`
+/// (`ForwardReference` after `become`, or the root OBJECT struct).
+fn object_type_as_struct(object_type: &LowLevelType) -> Option<Struct> {
+    match object_type {
+        LowLevelType::Struct(body) => Some((**body).clone()),
+        LowLevelType::ForwardReference(fwd) => match fwd.resolved() {
+            Some(LowLevelType::Struct(body)) => Some(*body),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -5932,14 +6181,8 @@ impl Repr for InstanceRepr {
             Some(rbase)
         };
 
-        // rclass.py `_check_for_immutable_hints`:
-        // `self.immutable_field_set = classdesc.immutable_fields`.
-        *self.immutable_field_set.borrow_mut() = classdef_rc
-            .borrow()
-            .classdesc
-            .borrow()
-            .immutable_fields
-            .clone();
+        let mut struct_hints = self.virtualizable_accessor_hint()?;
+        struct_hints = self._check_for_immutable_hints(struct_hints)?;
 
         let arc_self = getinstancerepr(&rtyper, self.classdef.as_ref(), self.gcflavor)?;
         // q names whose native `mutate_<q>` is the watcher slot: not
@@ -6015,7 +6258,6 @@ impl Repr for InstanceRepr {
         // `MkStruct` so the `virtualizable_accessor` hint can name the
         // redirected fields the way `accessor.fields` does after setup.
         *self.fields.borrow_mut() = fields.clone();
-        let mut struct_hints = self.virtualizable_accessor_hint()?;
         // Binds the rtyper's mangled `inst_<attr>` STRUCT field to the
         // Rust layout's attribute name, in the shape of `rffi_platform`'s
         // layout hints (`_hints['fieldoffsets']`, `_hints['c_name']`) —
@@ -6061,6 +6303,14 @@ impl Repr for InstanceRepr {
         *self.fields.borrow_mut() = fields;
         *self.allinstancefields.borrow_mut() = allinstancefields;
         self.finish_virtualizable_setup()?;
+        Ok(())
+    }
+
+    /// RPython `InstanceRepr._setup_repr_final` — first two calls only
+    /// (`_setup_immutable_field_list`, `_check_for_immutable_conflicts`).
+    fn _setup_repr_final(&self) -> Result<(), TyperError> {
+        self._setup_immutable_field_list()?;
+        self._check_for_immutable_conflicts()?;
         Ok(())
     }
 }
@@ -10051,6 +10301,318 @@ pub(crate) mod tests {
             child_body._hints.get("virtualizable_accessor").is_none(),
             "test_rvirtualizable.py: subclass TYPE has no virtualizable_accessor"
         );
+    }
+
+    /// `[*]` names a list: a raw owner's `Box<[u8]>` pair is one, a plain
+    /// tuple of the same arity is not.
+    #[test]
+    fn immutable_array_field_accepts_raw_boxed_slice_pair_only() {
+        use crate::annotator::bookkeeper::raw_owner_boxed_slice_annotation;
+        use crate::annotator::model::SomeTuple;
+
+        let rtyper = fresh_rtyper();
+        let classdef = ClassDef::new_standalone("pkg.RawCode", None);
+        stamp_immutable_fields(&classdef, &["kinds[*]"]);
+        let pair = raw_owner_boxed_slice_annotation("Box<[u8]>").expect("raw pair");
+        attach_attr(&classdef, "kinds", pair, false);
+        let repr = getinstancerepr(&rtyper, Some(&classdef), Flavor::Raw).expect("repr");
+        setup_instance_repr_final(repr.as_ref());
+        assert_eq!(
+            object_struct(repr.as_ref())
+                ._immutable_field("inst_kinds")
+                .ranking(),
+            Some(IR_IMMUTABLE_ARRAY)
+        );
+
+        let classdef = ClassDef::new_standalone("pkg.TupleOwner", None);
+        stamp_immutable_fields(&classdef, &["kinds[*]"]);
+        let tuple = SomeValue::Tuple(SomeTuple::new(vec![s_int(), s_int()]));
+        attach_attr(&classdef, "kinds", tuple, false);
+        let repr = getinstancerepr(&rtyper, Some(&classdef), Flavor::Raw).expect("repr");
+        let err = Repr::setup(repr.as_ref())
+            .and_then(|()| Repr::setup_final(repr.as_ref()))
+            .expect_err("a tuple is not a list");
+        assert!(err.to_string().contains("is not a list"), "{err}");
+    }
+
+    /// Every `_immutable_fields_` list declared on an extracted class passes
+    /// `_parse_field_list`: a `[*]` names a list field, not a wrapper struct
+    /// around one.
+    #[test]
+    #[ignore = "loads target/llbc"]
+    fn real_llbc_immutable_fields_lists_parse() {
+        use crate::runtime_names::artifacts::{INTERPRETER_ULLBC, OBJECT_ULLBC};
+
+        let llbcs = [
+            crate::test_support::load_ullbc(OBJECT_ULLBC),
+            crate::test_support::load_ullbc(INTERPRETER_ULLBC),
+        ];
+        let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
+            &llbcs,
+            crate::HostStaticAddrs::default(),
+            &["pyframe"],
+            &["__metadata_only__"],
+        )
+        .expect("derive real interpreter metadata");
+        // The filtered builder leaves `immutable_fields` empty, and the
+        // spelling expansion resolves names through both struct registries.
+        let _registry = crate::test_support::register_struct_registries_serialized(
+            program.struct_ids.clone(),
+            program.struct_origins.clone(),
+        );
+        let mut declared = HashMap::new();
+        for llbc in llbcs {
+            for (name, entries) in crate::front::llbc_hints::harvest_immutable_fields_from_llbcs(
+                std::slice::from_ref(llbc),
+            ) {
+                declared.entry(name).or_insert(entries);
+            }
+        }
+        let immutable_fields =
+            crate::expand_immutable_fields_to_all_spellings(&declared, &program.struct_fields);
+        let mut owners: Vec<String> = program
+            .struct_fields
+            .fields
+            .keys()
+            .filter(|owner| {
+                immutable_fields.contains_key(*owner)
+                    || immutable_fields
+                        .contains_key(majit_ir::descr::strip_generic_args(owner).as_ref())
+            })
+            .cloned()
+            .collect();
+        owners.sort();
+        assert!(
+            owners
+                .iter()
+                .any(|owner| owner == "bytecode::CodeObject<ConstantData>"),
+            "{owners:?}"
+        );
+        for (qualified, fields) in &program.struct_field_attrs {
+            crate::annotator::classdesc::register_struct_fields(qualified, fields);
+        }
+
+        let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
+        let rtyper = Rc::new(RPythonTyper::new(&ann));
+        rtyper
+            .initialize_exceptiondata()
+            .expect("initialize_exceptiondata");
+        let bk = &ann.bookkeeper;
+        bk.set_struct_fields(Rc::new(program.struct_fields));
+        bk.set_raw_alloc_flavor_structs(program.raw_alloc_flavor_structs);
+        bk.set_immutable_fields_structs(immutable_fields);
+
+        let mut parsed = 0usize;
+        let mut errors = Vec::new();
+        for owner in owners {
+            let Ok(classdef) = bk.getuniqueclassdef_for_struct_root(&owner) else {
+                continue;
+            };
+            let flavor = getgcflavor(&classdef).expect("flavor");
+            let repr = getinstancerepr(&rtyper, Some(&classdef), flavor).expect("repr");
+            let result = Repr::setup(repr.as_ref()).and_then(|()| Repr::setup_final(repr.as_ref()));
+            match result {
+                Ok(()) => parsed += 1,
+                Err(err) => errors.push(format!("{owner}: {err}")),
+            }
+        }
+        assert!(errors.is_empty(), "{}", errors.join("\n"));
+        assert!(parsed > 0, "no declared class reached the parser");
+    }
+
+    fn stamp_immutable_fields(classdef: &Rc<RefCell<ClassDef>>, fields: &[&str]) {
+        let classdesc = classdef.borrow().classdesc.clone();
+        classdesc.borrow_mut().immutable_fields = fields.iter().map(|s| (*s).to_string()).collect();
+    }
+
+    fn setup_instance_repr_final(repr: &InstanceRepr) {
+        Repr::setup(repr).expect("InstanceRepr._setup_repr");
+        Repr::setup_final(repr).expect("InstanceRepr._setup_repr_final");
+    }
+
+    fn object_struct(repr: &InstanceRepr) -> Struct {
+        let LowLevelType::ForwardReference(fwd) = repr.object_type() else {
+            panic!("object_type must be ForwardReference");
+        };
+        let resolved = fwd.resolved().expect("object_type resolved");
+        let LowLevelType::Struct(body) = resolved else {
+            panic!("object_type must resolve to Struct");
+        };
+        *body
+    }
+
+    fn s_int() -> SomeValue {
+        use crate::annotator::model::SomeInteger;
+        SomeValue::Integer(SomeInteger::new(false, false))
+    }
+
+    fn s_list() -> SomeValue {
+        use crate::annotator::listdef::ListDef;
+        use crate::annotator::model::{SomeInteger, SomeList};
+        let listdef = ListDef::new(
+            None,
+            SomeValue::Integer(SomeInteger::new(false, false)),
+            false,
+            true,
+        );
+        SomeValue::List(SomeList::new(listdef))
+    }
+
+    /// `rclass.py test_immutable_fields` plus a quasi field and an unlisted field.
+    #[test]
+    fn immutable_fields_stamp_accessor_ranking_on_struct_hints() {
+        use crate::translator::rtyper::lltypesystem::lltype::ImmutableField;
+
+        let rtyper = fresh_rtyper();
+        let classdef = ClassDef::new_standalone("pkg.A", None);
+        stamp_immutable_fields(&classdef, &["x", "y?", "lst[*]"]);
+        attach_attr(&classdef, "x", s_int(), false);
+        attach_attr(&classdef, "y", s_int(), false);
+        attach_attr(&classdef, "lst", s_list(), false);
+        attach_attr(&classdef, "z", s_int(), false);
+
+        let repr = getinstancerepr(&rtyper, Some(&classdef), Flavor::Gc).expect("repr");
+        setup_instance_repr_final(repr.as_ref());
+        let body = object_struct(repr.as_ref());
+
+        assert_eq!(
+            body._immutable_field("inst_x").ranking(),
+            Some(IR_IMMUTABLE)
+        );
+        assert_eq!(
+            body._immutable_field("inst_y").ranking(),
+            Some(IR_QUASIIMMUTABLE)
+        );
+        assert_eq!(
+            body._immutable_field("inst_lst").ranking(),
+            Some(IR_IMMUTABLE_ARRAY)
+        );
+        assert!(matches!(
+            body._immutable_field("inst_z"),
+            ImmutableField::False
+        ));
+
+        let hint = body
+            ._hints
+            .get("immutable_fields")
+            .expect("A_TYPE._hints['immutable_fields']");
+        let ConstValue::Opaque(opaque) = hint else {
+            panic!("immutable_fields hint must be Opaque, got {hint:?}");
+        };
+        let accessor = opaque
+            .downcast_ref::<parking_lot::Mutex<FieldListAccessor>>()
+            .expect("hint is FieldListAccessor");
+        let accessor = accessor.lock();
+        assert_eq!(
+            accessor.fields.get("inst_x").map(|rank| rank.name),
+            Some("immutable")
+        );
+        assert_eq!(
+            accessor.fields.get("inst_y").map(|rank| rank.name),
+            Some("quasiimmutable")
+        );
+        assert_eq!(
+            accessor.fields.get("inst_lst").map(|rank| rank.name),
+            Some("immutable_array")
+        );
+        assert!(accessor.fields.get("inst_z").is_none());
+        assert!(
+            body._hints.get("virtualizable_accessor").is_none(),
+            "immutable_fields accessor is distinct from virtualizable_accessor"
+        );
+    }
+
+    /// `rclass.py test_immutable_fields_subclass_2`: child accessor unions rbase sets.
+    #[test]
+    fn immutable_fields_subclass_unions_parent_set() {
+        let rtyper = fresh_rtyper();
+        let parent = ClassDef::new_standalone("pkg.A", None);
+        stamp_immutable_fields(&parent, &["x"]);
+        let child = ClassDef::new_standalone("pkg.B", Some(&parent));
+        stamp_immutable_fields(&child, &["y"]);
+        // Only B is constructed in the upstream test, so x and y land on B.attrs.
+        attach_attr(&child, "x", s_int(), false);
+        attach_attr(&child, "y", s_int(), false);
+
+        let repr = getinstancerepr(&rtyper, Some(&child), Flavor::Gc).expect("child repr");
+        setup_instance_repr_final(repr.as_ref());
+        let body = object_struct(repr.as_ref());
+        assert_eq!(
+            body._immutable_field("inst_x").ranking(),
+            Some(IR_IMMUTABLE)
+        );
+        assert_eq!(
+            body._immutable_field("inst_y").ranking(),
+            Some(IR_IMMUTABLE)
+        );
+    }
+
+    /// `rclass.py test_immutable_fields_subclass_1`: child has no own set.
+    #[test]
+    fn immutable_fields_subclass_inherits_parent_accessor() {
+        let rtyper = fresh_rtyper();
+        let parent = ClassDef::new_standalone("pkg.A", None);
+        stamp_immutable_fields(&parent, &["x"]);
+        let child = ClassDef::new_standalone("pkg.B", Some(&parent));
+        attach_attr(&child, "x", s_int(), false);
+        attach_attr(&child, "y", s_int(), false);
+
+        let repr = getinstancerepr(&rtyper, Some(&child), Flavor::Gc).expect("child repr");
+        setup_instance_repr_final(repr.as_ref());
+        let body = object_struct(repr.as_ref());
+        assert_eq!(
+            body._immutable_field("inst_x").ranking(),
+            Some(IR_IMMUTABLE)
+        );
+        assert!(matches!(
+            body._immutable_field("inst_y"),
+            crate::translator::rtyper::lltypesystem::lltype::ImmutableField::False
+        ));
+    }
+
+    /// `rclass.py test_immutable_forbidden_inheritance_1`.
+    #[test]
+    fn immutable_fields_forbidden_when_parent_field_is_mutable() {
+        let rtyper = fresh_rtyper();
+        let parent = ClassDef::new_standalone("pkg.A", None);
+        attach_attr(&parent, "v", s_int(), false);
+        let child = ClassDef::new_standalone("pkg.B", Some(&parent));
+        stamp_immutable_fields(&child, &["v"]);
+
+        let repr = getinstancerepr(&rtyper, Some(&child), Flavor::Gc).expect("child repr");
+        Repr::setup(repr.as_ref()).expect("setup");
+        let err = Repr::setup_final(repr.as_ref()).expect_err("ImmutableConflictError");
+        let text = err.to_string();
+        assert!(
+            text.contains("ImmutableConflictError"),
+            "unexpected error: {text}"
+        );
+        assert!(text.contains("v"), "unexpected error: {text}");
+    }
+
+    /// `rclass.py test_immutable_forbidden_inheritance_2`.
+    #[test]
+    fn immutable_true_forbidden_when_parent_field_is_mutable() {
+        let rtyper = fresh_rtyper();
+        let parent = ClassDef::new_standalone("pkg.A", None);
+        attach_attr(&parent, "v", s_int(), false);
+        let child = ClassDef::new_standalone("pkg.B", Some(&parent));
+        child
+            .borrow()
+            .classdesc
+            .borrow()
+            .pyobj
+            .class_set("_immutable_", ConstValue::Bool(true));
+
+        let repr = getinstancerepr(&rtyper, Some(&child), Flavor::Gc).expect("child repr");
+        Repr::setup(repr.as_ref()).expect("setup");
+        let err = Repr::setup_final(repr.as_ref()).expect_err("ImmutableConflictError");
+        let text = err.to_string();
+        assert!(
+            text.contains("ImmutableConflictError"),
+            "unexpected error: {text}"
+        );
+        assert!(text.contains("v"), "unexpected error: {text}");
     }
 
     #[test]

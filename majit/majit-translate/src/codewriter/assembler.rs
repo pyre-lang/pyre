@@ -15619,10 +15619,6 @@ mod tests {
         }
 
         let mut cc = CallControl::new();
-        cc.immutable_fields_by_struct.insert(
-            owner.to_string(),
-            vec![("value".to_string(), ImmutableRank::QuasiImmutable)],
-        );
         cc.set_struct_layout(
             owner_id,
             StructLayout {
@@ -15736,9 +15732,43 @@ mod tests {
         let mut cc = CallControl::new();
         cc.set_struct_fields(struct_fields);
         cc.set_known_struct_names([embedded.to_string()].into_iter().collect());
-        cc.immutable_fields_by_struct.insert(
-            owner.to_string(),
-            vec![("value".to_string(), ImmutableRank::QuasiImmutable)],
+        cc.set_struct_layout(
+            owner_id,
+            StructLayout {
+                size: 24,
+                align: 8,
+                gckind: crate::translator::rtyper::lltypesystem::lltype::GcKind::Gc,
+                repr_transparent: false,
+                fields: vec![
+                    StructFieldLayout {
+                        name: "value".into(),
+                        offset: 0,
+                        size: 8,
+                        flag: majit_ir::descr::ArrayFlag::Signed,
+                        field_type: majit_ir::value::Type::Int,
+                        rank: Some(ImmutableRank::QuasiImmutable),
+                    },
+                    StructFieldLayout {
+                        name: "mutate_value.ptr".into(),
+                        offset: 8,
+                        size: 8,
+                        flag: majit_ir::descr::ArrayFlag::Pointer,
+                        field_type: majit_ir::value::Type::Ref,
+                        rank: None,
+                    },
+                    StructFieldLayout {
+                        name: "mutate_value.lock".into(),
+                        offset: 16,
+                        size: 8,
+                        flag: majit_ir::descr::ArrayFlag::Unsigned,
+                        field_type: majit_ir::value::Type::Int,
+                        rank: None,
+                    },
+                ],
+                host: None,
+                ll_struct: std::cell::RefCell::new(None),
+                ll_struct_by_args: std::cell::RefCell::new(std::collections::HashMap::new()),
+            },
         );
         cc.set_struct_layout(
             embedded_id,
@@ -15875,10 +15905,7 @@ mod tests {
         );
         let mut cc = CallControl::new();
         cc.set_struct_fields(struct_fields);
-        cc.immutable_fields_by_struct.insert(
-            owner.to_string(),
-            vec![("size".to_string(), ImmutableRank::QuasiImmutable)],
-        );
+        cc.set_layout_field_rank(owner, "size", ImmutableRank::QuasiImmutable);
         let _ = assemble_quasiimmut_field_read(owner, "size", cc);
     }
 
@@ -17025,13 +17052,8 @@ mod tests {
             vec![FieldRow::named("z", "u8")],
         );
         cc.set_struct_fields(fields);
-        cc.immutable_fields_by_struct.insert(
-            "synth::Q::Leaf".to_string(),
-            vec![
-                ("b".to_string(), ImmutableRank::QuasiImmutable),
-                ("a".to_string(), ImmutableRank::QuasiImmutable),
-            ],
-        );
+        cc.set_layout_field_rank("synth::Q::Leaf", "b", ImmutableRank::QuasiImmutable);
+        cc.set_layout_field_rank("synth::Q::Leaf", "a", ImmutableRank::QuasiImmutable);
         cc.exception_class_hints = vec![hint];
 
         let leaf = bh_size_spec_from_callcontrol(&cc, "synth::Q::Leaf").expect("leaf");

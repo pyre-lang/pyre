@@ -546,7 +546,11 @@ fn map_terminator_w_cls_is_gc_field_read_from_object_start() {
                     }
                 }
                 let mut cc = CallControl::new();
-                cc.immutable_fields_by_struct = ranks.clone();
+                for (owner, fields) in &ranks {
+                    for (name, rank) in fields {
+                        cc.set_layout_field_rank(owner, name, *rank);
+                    }
+                }
                 let out = Transformer::new(&GraphTransformConfig::default())
                     .with_callcontrol(&mut cc)
                     .transform(&graph);

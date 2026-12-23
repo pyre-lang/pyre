@@ -9821,10 +9821,7 @@ impl<'a> Lowering<'a> {
         decl: &TypeDecl,
         gckind: crate::translator::rtyper::lltypesystem::lltype::GcKind,
     ) -> Option<crate::translator::rtyper::lltypesystem::lltype::LowLevelType> {
-        use crate::flowspace::model::ConstValue;
-        use crate::translator::rtyper::lltypesystem::lltype::{
-            LowLevelType, Ptr, Struct, frozendict,
-        };
+        use crate::translator::rtyper::lltypesystem::lltype::{LowLevelType, Ptr, Struct};
         let TypeDeclKind::Struct(fields) = &decl.kind else {
             return None;
         };
@@ -9845,14 +9842,7 @@ impl<'a> Lowering<'a> {
         // source GC struct schemas use (`program.immutable_fields`).
         // `with_hints` rejects underscore names; overlay has `_discriminant`.
         if let Some(ranks) = type_decl_immutable_fields(decl, self.immutable_fields) {
-            let mut dict = indexmap::IndexMap::new();
-            for (fname, _) in ranks {
-                dict.insert(ConstValue::byte_str(fname), ConstValue::Bool(true));
-            }
-            body._hints = frozendict::new(vec![(
-                "immutable_fields".into(),
-                ConstValue::Dict(std::sync::Arc::new(dict)),
-            )]);
+            crate::translator::rtyper::rclass::stamp_immutable_fields_by_value(&mut body, ranks);
         }
         let ptr = Ptr::from_container_type(LowLevelType::Struct(Box::new(body))).ok()?;
         Some(LowLevelType::Ptr(Box::new(ptr)))
