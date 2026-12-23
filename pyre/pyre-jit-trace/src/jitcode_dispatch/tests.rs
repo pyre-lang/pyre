@@ -15907,6 +15907,176 @@ fn load_attr_unboxed_rereads_attr_after_terminator_pin_collects() {
 }
 
 #[test]
+fn unboxed_float_attr_store_and_read_share_the_longlong_array_descr() {
+    // mapdict.py `erase_unboxed` erases one longlong list for int and float
+    // attributes alike; `UnboxedPlainAttribute._unbox` / `_box` convert with
+    // `float2longlong` / `longlong2float`. A store under a second array descr
+    // would leave `heap.py` `OptHeap` a stale cached read of the slot.
+    use crate::state::ConcreteValue;
+    use pyre_interpreter::{compile_exec, w_code_new};
+
+    let _hook_guard = WalkerQmutHookGuard::install();
+    pyre_interpreter::typedef::init_typeobjects();
+    let w_type = pyre_object::typeobject::w_type_new(
+        "UnboxedFloatDescr",
+        pyre_object::PY_NULL,
+        std::ptr::null_mut(),
+    );
+    unsafe {
+        pyre_object::typeobject::w_type_set_uses_object_getattribute(w_type, true);
+    }
+    let term = pyre_interpreter::objspace::std::mapdict::new_terminator(
+        w_type,
+        pyre_object::mapdict::TerminatorKind::Dict,
+    );
+    unsafe {
+        pyre_object::typeobject::w_type_set_terminator(w_type, term);
+    }
+    // `newfloat`'s `new_with_vtable` resolves its tid from the
+    // `W_FloatObject` STRUCT.
+    let _ = crate::descr::w_float_size_descr();
+    // `mapdict_carrier` returns a struct by value, a `new` whose tid
+    // `register_unresolved_struct_tids` stamps once a collector exists. This
+    // process has none, so leave the tid at its unstamped placeholder.
+    let carrier = crate::jitcode_runtime::pathed_jitcode(
+        "pyre_interpreter::objspace::std::mapdict::mapdict_carrier",
+    )
+    .expect("mapdict_carrier must be a discovered jitcode");
+    for op in crate::jitcode_runtime::decoded_ops(&carrier.code) {
+        if op.key != "new/d>r" {
+            continue;
+        }
+        let bh = crate::jitcode_runtime::decoded_op_descr_index(&carrier.code, &op)
+            .and_then(|index| crate::jitcode_runtime::get_descr_by_index(usize::from(index)))
+            .expect("new carries its size descr");
+        let descr = crate::descr::make_descr_from_bh(bh);
+        let size = descr
+            .as_any()
+            .and_then(|descr| descr.downcast_ref::<majit_ir::descr::SimpleSizeDescr>())
+            .expect("a synthetic STRUCT has a SimpleSizeDescr");
+        use majit_ir::SizeDescr as _;
+        if majit_ir::descr::struct_tid_is_unresolved(size.cache_key(), size.type_id()) {
+            size.set_type_id(0);
+        }
+    }
+    let inst = pyre_object::w_instance_new(w_type);
+    assert!(
+        unsafe {
+            pyre_interpreter::objspace::std::mapdict::instance_node_setdictvalue(
+                inst,
+                rustpython_wtf8::Wtf8::new("obj"),
+                pyre_object::w_float_new(1.5),
+            )
+        },
+        "store an unboxable float onto the instance map"
+    );
+    let stored = pyre_object::w_float_new(2.5);
+    let py_code = compile_exec("x.obj = y").expect("test code should compile");
+    let name_idx = py_code
+        .names
+        .iter()
+        .position(|n| n.as_str() == "obj")
+        .expect("STORE_ATTR name is in co_names");
+    let w_code = w_code_new(Box::into_raw(Box::new(py_code)) as *const ()).unwrap();
+    let _restore = [
+        RestoreConstPtr::intern(inst as usize),
+        RestoreConstPtr::intern(w_type as usize),
+        RestoreConstPtr::intern(term as usize),
+        RestoreConstPtr::intern(stored as usize),
+    ];
+
+    let mut tc = fresh_trace_ctx();
+    // A receiver the trace allocated is red, so `AbstractAttribute.read`
+    // takes the `_direct_read` arm.
+    let obj = tc.record_op(majit_ir::OpCode::New, &[]);
+    tc.set_opref_concrete(obj, majit_ir::Value::Ref(majit_ir::GcRef(inst as usize)));
+    let value = tc.record_op(majit_ir::OpCode::New, &[]);
+    tc.set_opref_concrete(
+        value,
+        majit_ir::Value::Ref(majit_ir::GcRef(stored as usize)),
+    );
+    // One zeroed block backs each `new` the read executes: the carrier is
+    // dead before the float is allocated.
+    let block_storage: Box<[usize; 8]> = Box::new([0; 8]);
+    let block = block_storage.as_ref().as_ptr() as pyre_object::PyObjectRef;
+    let read = |tc: &mut majit_metainterp::TraceCtx| {
+        let folded = with_authoritative_descent_walk(tc, block, |wc| {
+            super::specialize::try_walker_specialize_load_attr(wc, 0, obj, "obj", 0, 'r')
+                .expect("fold")
+        });
+        assert_eq!(
+            folded,
+            Some(DispatchOutcome::Continue),
+            "unboxed LOAD_ATTR fold must accept this instance"
+        );
+    };
+    read(&mut tc);
+    let mut regs_r = [OpRef::NONE];
+    let mut concrete_r = [ConcreteValue::Null];
+    let folded = with_authoritative_hint_walk(&mut tc, &mut regs_r, &mut concrete_r, |wc| {
+        super::specialize::try_walker_specialize_store_attr(
+            wc,
+            0,
+            obj,
+            value,
+            w_code as usize,
+            name_idx,
+        )
+        .expect("fold")
+    });
+    assert_eq!(
+        folded,
+        Some(()),
+        "unboxed STORE_ATTR fold must accept this instance"
+    );
+    read(&mut tc);
+
+    let recorder = tc.into_recorder();
+    let store = recorder
+        .ops()
+        .iter()
+        .find(|op| op.opcode == majit_ir::OpCode::SetarrayitemGc)
+        .expect("STORE_ATTR must write the longlong list");
+    let store_descr = store.getdescr().expect("setarrayitem_gc carries its descr");
+    let reads: Vec<_> = recorder
+        .ops()
+        .iter()
+        .filter(|op| {
+            matches!(
+                op.opcode,
+                majit_ir::OpCode::GetarrayitemGcI | majit_ir::OpCode::GetarrayitemGcF
+            )
+        })
+        .collect();
+    assert!(!reads.is_empty(), "LOAD_ATTR must read the longlong list");
+    for read in &reads {
+        let read_descr = read.getdescr().expect("getarrayitem_gc carries its descr");
+        assert!(
+            std::sync::Arc::ptr_eq(&read_descr, &store_descr),
+            "store {store_descr:?} and read {read_descr:?} must share one array descr"
+        );
+    }
+    assert!(std::sync::Arc::ptr_eq(
+        &store_descr,
+        &crate::state::int_gcarray_descr()
+    ));
+    // The second read is answered by the heap cache the store updated.
+    assert_eq!(reads.len(), 1, "the stored slot must not be read again");
+    assert_eq!(reads[0].arg(0).to_opref(), store.arg(0).to_opref());
+    let read_back = recorder
+        .ops()
+        .iter()
+        .rev()
+        .find(|op| op.opcode == majit_ir::OpCode::ConvertLonglongBytesToFloat)
+        .expect("the read converts the longlong back to a float");
+    assert_eq!(
+        read_back.arg(0).to_opref(),
+        store.arg(2).to_opref(),
+        "the second read must see the stored longlong"
+    );
+}
+
+#[test]
 fn store_attr_add_rereads_receiver_after_terminator_pin_collects() {
     // `try_walker_specialize_store_attr` store-add refreshed the
     // receiver, then `walker_pin_terminator_allow_unboxing` can collect
@@ -16880,6 +17050,34 @@ fn attribute_read_jitcode_is_the_mapdict_read_helper() {
             !ops.iter()
                 .any(|op| matches!(*op, "residual_call_ir_i" | "residual_call_ir_v")),
             "{name} must not residualize a raw malloc / free; ops={ops:?}"
+        );
+    }
+    // mapdict.py `PlainAttribute._immutable_fields_` lists `storageindex`, so
+    // `jtransform.py rewrite_op_getfield` reads it with the `_pure` getfield
+    // and a constant map node folds it.
+    for (name, code) in [
+        ("attribute_read", &jc.code),
+        ("attribute_read_unboxed", &unboxed.code),
+    ] {
+        let reads: Vec<&str> = crate::jitcode_runtime::decoded_ops(code)
+            .filter(|op| {
+                crate::jitcode_runtime::decoded_op_descr_index(code, op)
+                    .and_then(|index| {
+                        crate::jitcode_runtime::get_descr_by_index(usize::from(index))
+                    })
+                    .is_some_and(|descr| {
+                        matches!(
+                            descr,
+                            majit_jitcode::jitcode::BhDescr::Field { name, .. }
+                                if name.rsplit('.').next() == Some("storageindex")
+                        )
+                    })
+            })
+            .map(|op| op.opname)
+            .collect();
+        assert!(
+            !reads.is_empty() && reads.iter().all(|op| *op == "getfield_gc_i_pure"),
+            "{name} must read storageindex with getfield_gc_i_pure; reads={reads:?}"
         );
     }
 }

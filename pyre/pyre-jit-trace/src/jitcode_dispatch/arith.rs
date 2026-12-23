@@ -773,6 +773,47 @@ pub(crate) fn record_float_cmp<Sym: WalkSym>(
     result
 }
 
+/// `pyjitpl.py` `opimpl_convert_float_bytes_to_longlong`: a constant operand
+/// folds, any other records the op with its executed value.
+pub(crate) fn record_convert_float_bytes_to_longlong<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    a: OpRef,
+) -> OpRef {
+    let opcode = OpCode::ConvertFloatBytesToLonglong;
+    if let Some(majit_ir::Value::Float(f)) = a.inline_const_to_value()
+        && let Some(majit_ir::Value::Int(n)) =
+            majit_metainterp::executor::execute_cast_const(opcode, majit_ir::Value::Float(f))
+    {
+        return ctx.trace_ctx.const_int(n);
+    }
+    count_ops_recorded(ctx, opcode);
+    let result = ctx.trace_ctx.record_op(opcode, &[a]);
+    if let Some(majit_ir::Value::Float(f)) = ctx.trace_ctx.box_value(a) {
+        ctx.trace_ctx
+            .set_opref_concrete(result, majit_ir::Value::Int(f.to_bits() as i64));
+    }
+    result
+}
+
+/// `pyjitpl.py` `opimpl_convert_longlong_bytes_to_float`, the inverse of
+/// [`record_convert_float_bytes_to_longlong`].
+pub(crate) fn record_convert_longlong_bytes_to_float<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    a: OpRef,
+) -> OpRef {
+    let opcode = OpCode::ConvertLonglongBytesToFloat;
+    if let Some(majit_ir::Value::Int(n)) = a.inline_const_to_value() {
+        return ctx.trace_ctx.const_float(n);
+    }
+    count_ops_recorded(ctx, opcode);
+    let result = ctx.trace_ctx.record_op(opcode, &[a]);
+    if let Some(majit_ir::Value::Int(n)) = ctx.trace_ctx.box_value(a) {
+        ctx.trace_ctx
+            .set_opref_concrete(result, majit_ir::Value::Float(f64::from_bits(n as u64)));
+    }
+    result
+}
+
 /// Bank-crossing unary cast family from the `pyjitpl.py`
 /// exec-generated unary loop (`cast_float_to_int` / `cast_int_to_float` /
 /// `cast_float_to_singlefloat` / `cast_singlefloat_to_float` /
@@ -797,41 +838,13 @@ pub(crate) fn unop_cast_record<Sym: WalkSym>(
         // `blackhole.py bhimpl_cast_float_to_int`.
         OpCode::ConvertFloatBytesToLonglong => {
             let a = read_float_reg(code, op, 0, ctx)?;
-            let result = if let Some(majit_ir::Value::Float(f)) = a.inline_const_to_value()
-                && let Some(majit_ir::Value::Int(n)) =
-                    majit_metainterp::executor::execute_cast_const(
-                        opcode,
-                        majit_ir::Value::Float(f),
-                    ) {
-                ctx.trace_ctx.const_int(n)
-            } else {
-                count_ops_recorded(ctx, opcode);
-                let result = ctx.trace_ctx.record_op(opcode, &[a]);
-                if let Some(majit_ir::Value::Float(f)) = ctx.trace_ctx.box_value(a) {
-                    ctx.trace_ctx
-                        .set_opref_concrete(result, majit_ir::Value::Int(f.to_bits() as i64));
-                }
-                result
-            };
+            let result = record_convert_float_bytes_to_longlong(ctx, a);
             let concrete_for_shadow = concrete_from_recorded_opref(ctx, result);
             write_int_reg(ctx, op.pc, dst, result, concrete_for_shadow)?;
         }
         OpCode::ConvertLonglongBytesToFloat => {
             let a = read_int_reg(code, op, 0, ctx)?;
-            let result = if let Some(majit_ir::Value::Int(n)) = a.inline_const_to_value() {
-                ctx.trace_ctx
-                    .const_float(f64::from_bits(n as u64).to_bits() as i64)
-            } else {
-                count_ops_recorded(ctx, opcode);
-                let result = ctx.trace_ctx.record_op(opcode, &[a]);
-                if let Some(majit_ir::Value::Int(n)) = ctx.trace_ctx.box_value(a) {
-                    ctx.trace_ctx.set_opref_concrete(
-                        result,
-                        majit_ir::Value::Float(f64::from_bits(n as u64)),
-                    );
-                }
-                result
-            };
+            let result = record_convert_longlong_bytes_to_float(ctx, a);
             let len = ctx.registers_f.len();
             let _ = ctx
                 .registers_f

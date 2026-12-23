@@ -2552,18 +2552,12 @@ pub(crate) fn try_walker_specialize_load_attr<Sym: WalkSym>(
     });
     let slot =
         crate::state::trace_mapdict_storage_getitem(ctx.trace_ctx, block, storageindex_const);
-    let raw = match unbox_type {
-        pyre_interpreter::objspace::std::mapdict::UnboxType::Int => {
-            crate::state::trace_int_block_getitem_value(ctx.trace_ctx, slot, listindex_const)
-        }
-        pyre_interpreter::objspace::std::mapdict::UnboxType::Float => {
-            crate::state::trace_float_block_getitem_value(ctx.trace_ctx, slot, listindex_const)
-        }
-    };
+    // `erase_unboxed` erases one longlong list for both unbox types.
+    let raw = crate::state::trace_int_block_getitem_value(ctx.trace_ctx, slot, listindex_const);
+    ctx.trace_ctx
+        .set_opref_concrete(raw, majit_ir::Value::Int(live));
     let boxed = match unbox_type {
         pyre_interpreter::objspace::std::mapdict::UnboxType::Int => {
-            ctx.trace_ctx
-                .set_opref_concrete(raw, majit_ir::Value::Int(live));
             let boxed = walker_box_int(ctx, op_pc, raw, live)?;
             // The `wrapint` op is a heap box, so its concrete must be a heap ptr too:
             // box the raw longlong through the same `w_int_new` the unboxed read uses
@@ -2578,9 +2572,9 @@ pub(crate) fn try_walker_specialize_load_attr<Sym: WalkSym>(
             boxed
         }
         pyre_interpreter::objspace::std::mapdict::UnboxType::Float => {
+            // mapdict.py `UnboxedPlainAttribute._box`: `longlong2float(val)`.
             let live_f = f64::from_bits(live as u64);
-            ctx.trace_ctx
-                .set_opref_concrete(raw, majit_ir::Value::Float(live_f));
+            let raw = record_convert_longlong_bytes_to_float(ctx, raw);
             let boxed = crate::state::wrapfloat(ctx.trace_ctx, raw);
             ctx.trace_ctx.set_opref_concrete(
                 boxed,
@@ -5024,7 +5018,10 @@ pub(crate) fn try_walker_specialize_store_attr<Sym: WalkSym>(
                 ctx.trace_ctx
                     .set_opref_concrete(raw, majit_ir::Value::Float(live_f));
                 walker_guard_float_not_nan(ctx, op_pc, raw)?;
-                crate::state::trace_float_block_setitem_value(
+                // mapdict.py `UnboxedPlainAttribute._unbox`:
+                // `float2longlong(space.float_w(w_value))`.
+                let raw = record_convert_float_bytes_to_longlong(ctx, raw);
+                crate::state::trace_int_block_setitem_value(
                     ctx.trace_ctx,
                     slot,
                     listindex_const,

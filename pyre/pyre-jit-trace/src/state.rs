@@ -6521,54 +6521,6 @@ pub(crate) fn trace_int_block_setitem_value(
     ctx.heapcache_setarrayitem(block, index, descr_idx, value);
 }
 
-/// `GetarrayitemGcF(block, index)` against `float_gcarray_descr` — the
-/// `FloatListStrategy` GC-array read (heap-cached). See
-/// [`trace_int_block_getitem_value`].
-pub(crate) fn trace_float_block_getitem_value(
-    ctx: &mut TraceCtx,
-    block: OpRef,
-    index: OpRef,
-) -> OpRef {
-    let descr = float_gcarray_descr();
-    let descr_idx = descr.index();
-    if let Some(cached) = ctx.heapcache_getarrayitem(block, index, descr_idx) {
-        return cached;
-    }
-    ctx.profiler()
-        .count_ops(OpCode::GetarrayitemGcF, majit_metainterp::counters::OPS);
-    ctx.profiler().count_ops(
-        OpCode::GetarrayitemGcF,
-        majit_metainterp::counters::RECORDED_OPS,
-    );
-    let result = ctx.record_op_with_descr(OpCode::GetarrayitemGcF, &[block, index], descr.clone());
-    if let Some(live_value) = array_load_for_cache(ctx, block, index, &descr, majit_ir::Type::Float)
-    {
-        ctx.set_opref_concrete(result, live_value);
-    }
-    ctx.heapcache_getarrayitem_now_known(block, index, descr_idx, result);
-    result
-}
-
-/// Companion of [`trace_float_block_getitem_value`] — `SetarrayitemGc(block,
-/// index, value)` against `float_gcarray_descr`.
-pub(crate) fn trace_float_block_setitem_value(
-    ctx: &mut TraceCtx,
-    block: OpRef,
-    index: OpRef,
-    value: OpRef,
-) {
-    let descr = float_gcarray_descr();
-    let descr_idx = descr.index();
-    ctx.profiler()
-        .count_ops(OpCode::SetarrayitemGc, majit_metainterp::counters::OPS);
-    ctx.profiler().count_ops(
-        OpCode::SetarrayitemGc,
-        majit_metainterp::counters::RECORDED_OPS,
-    );
-    ctx.record_op_with_descr(OpCode::SetarrayitemGc, &[block, index, value], descr);
-    ctx.heapcache_setarrayitem(block, index, descr_idx, value);
-}
-
 /// `PyFrame.get_w_globals`: `debugdata.w_globals` when the frame carries a
 /// payload, else `jit.promote(self.pycode).w_globals`.
 ///
