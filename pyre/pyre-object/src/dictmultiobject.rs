@@ -3082,13 +3082,11 @@ pub unsafe fn w_dict_lookup_str_keyed(
     if is_module_dict(obj) {
         return None;
     }
-    lock_dict_refs!(_dict_guard, obj, key, default);
-    let strategy = w_dict_get_strategy(obj);
-    if strategy.strategy_kind() != StrategyKind::Unicode {
+    let dstrategy = (*(obj as *const W_DictObject)).dstrategy;
+    if !strategy_is(dstrategy, StrategyKind::Unicode) {
         return None;
     }
-    let w = strategy.getitem(obj, key);
-    Some(if w.is_null() { default } else { w })
+    Some(w_dict_getitem_unicode_strategy(obj, key).unwrap_or(default))
 }
 
 /// Key-set mutation state captured by dict iterators.
@@ -3691,7 +3689,7 @@ pub unsafe fn w_dict_lookup_checked(
     }
     if strategy_is(dstrategy, StrategyKind::Unicode) {
         if crate::is_exact_type(key, &crate::STR_TYPE) {
-            return w_dict_lookup_object_strategy_checked(obj, key);
+            return Ok(w_dict_getitem_unicode_strategy(obj, key));
         }
         if _never_equal_to_string(key) {
             return Ok(None);
@@ -5249,6 +5247,28 @@ pub unsafe fn w_dict_getitem_str_unicode_strategy_hashed(
     let dict = &*(obj as *const W_DictObject);
     let entries = &*(dict.dstorage as *const ObjectDictStorage);
     dict_entries_get_unicode_str(entries, key, hash)
+}
+
+/// `AbstractTypedStrategy.getitem` (`dictmultiobject.py`) for a key
+/// `UnicodeDictStrategy.is_correct_type` accepts:
+/// `self.unerase(w_dict.dstorage).get(self.unwrap(w_key), None)`.
+///
+/// `unicode_hash` and `unicode_eq` read the two strings and nothing else, so
+/// no operand has to be rooted across the probe.
+///
+/// # Safety
+/// `obj` must point to a valid `W_DictObject` whose `dstrategy` is
+/// `UNICODE_DICT_STRATEGY`, and `w_key` to a live exact `str`.
+unsafe fn w_dict_getitem_unicode_strategy(
+    obj: PyObjectRef,
+    w_key: PyObjectRef,
+) -> Option<PyObjectRef> {
+    let hash = crate::unicodeobject::w_str_hash_memoized(w_key);
+    w_dict_getitem_str_unicode_strategy_hashed(
+        obj,
+        crate::unicodeobject::w_str_storage(w_key),
+        hash,
+    )
 }
 
 /// `W_DictMultiObject.setitem_str` — `w_dict.get_strategy().setitem_str(w_dict, key, value)`.
@@ -9910,8 +9930,7 @@ impl DictStrategy for UnicodeDictStrategy {
     /// `dictmultiobject.py AbstractTypedStrategy.getitem`.
     unsafe fn getitem(&self, w_dict: PyObjectRef, w_key: PyObjectRef) -> PyObjectRef {
         if crate::is_exact_type(w_key, &crate::STR_TYPE) {
-            return crate::dictmultiobject::w_dict_lookup_object_strategy(w_dict, w_key)
-                .unwrap_or(PY_NULL);
+            return w_dict_getitem_unicode_strategy(w_dict, w_key).unwrap_or(PY_NULL);
         }
         if crate::dictmultiobject::_never_equal_to_string(w_key) {
             return PY_NULL;
