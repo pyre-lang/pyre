@@ -318,7 +318,7 @@ fn _break_context_cycle(w_value: PyObjectRef, w_context: PyObjectRef) -> Result<
         if !unsafe { pyre_object::is_exception(w_rabbit) } {
             return Err(PyError::new(
                 crate::PyErrorKind::SystemError,
-                "not an instance of Exception".to_string(),
+                format!("not an instance of Exception: {}", type_name_str(w_rabbit)),
             ));
         }
         let w_next = unsafe { pyre_object::interp_exceptions::w_exception_get_context(w_rabbit) };
@@ -345,8 +345,11 @@ fn _break_context_cycle(w_value: PyObjectRef, w_context: PyObjectRef) -> Result<
         if update_tortoise_toggle {
             if !unsafe { pyre_object::is_exception(w_tortoise) } {
                 return Err(PyError::new(
-                    crate::PyErrorKind::RuntimeError,
-                    "not an instance of Exception".to_string(),
+                    crate::PyErrorKind::SystemError,
+                    format!(
+                        "not an instance of Exception: {}",
+                        type_name_str(w_tortoise)
+                    ),
                 ));
             }
             w_tortoise =
@@ -423,8 +426,8 @@ pub fn chain_context(exc: PyObjectRef, active: PyObjectRef) {
 /// (`policy.py contains_loop`) and [`record_context_on_exception`] stays
 /// the loop-free prefix, the `sys_exc_info` / `_get_topmost_exception` split.
 ///
-/// Pub so catch compensation can residual-call this graph when
-/// `current_gen_or_coroutine` is live (`record_inline_exception_context`).
+/// Pub so a walked `record_context_on_exception` residualises this loop
+/// when `current_gen_or_coroutine` is live (`executioncontext.py sys_exc_info`).
 #[inline(never)]
 pub fn sys_exc_info_from_generator_chain(ec: *const crate::PyExecutionContext) -> PyObjectRef {
     if ec.is_null() {
@@ -433,12 +436,33 @@ pub fn sys_exc_info_from_generator_chain(ec: *const crate::PyExecutionContext) -
     unsafe { (*ec)._get_topmost_exception() }
 }
 
-/// `error.py OperationError.record_context` on a normalized exception:
-/// `last = ec.sys_exc_info()` then `chain_exceptions`.
+/// `error.py OperationError.record_context` on a JIT exception-cell word:
+/// honour `_context_recorded`, then `last = ec.sys_exc_info()` and
+/// `chain_exceptions`.
 ///
-/// `handle_exception_with_context` runs [`PyError::record_context`]; an
-/// in-trace raise never enters that dispatch, so the catch compensation
-/// walks this body (`pyjitpl.py` helper subwalk). The `sys_exc_info`
+/// ```python
+/// def record_context(self, space, ec):
+///     if self._context_recorded:
+///         return
+///     last = ec.sys_exc_info()
+///     try:
+///         if last is not None:
+///             self.chain_exceptions(space, last)
+///     finally:
+///         self._context_recorded = True
+/// ```
+///
+/// The latch lives on the cell carrier ([`exc_cell_context_recorded`] /
+/// [`set_exc_cell_context_recorded`]). A carrier already recorded returns
+/// without chaining. Every later exit — including no active exception and
+/// a non-exception cell word — stores the latch (`finally`).
+/// `exc_cell_w_value` / `to_exc_object` can collect, so the carrier is
+/// rooted across those calls and reloaded before the latch store
+/// (`shadowcolor.py expand_pop_roots`).
+///
+/// Called by [`crate::eval::handle_bytecode_except_operation_error`], which
+/// the portal runs and the JIT inlines on every exception edge. The
+/// `sys_exc_info`
 /// prefix is inlined so a null `sys_exc_operror` records `GETFIELD_GC`
 /// plus `GUARD_ISNULL` rather than a residual TLS read; the generator
 /// chain is [`sys_exc_info_from_generator_chain`] (a loop, residual).
@@ -449,41 +473,46 @@ pub fn record_context_on_exception(exc: PyObjectRef, ec: *const crate::PyExecuti
     if exc.is_null() || ec.is_null() {
         return;
     }
+    if exc_cell_context_recorded(exc) {
+        return;
+    }
+    let mut carrier = exc;
     // `error.py OperationError.record_context` / `chain_exceptions` write
     // `__context__` on `get_w_value`, not on the JIT cell word
     // (`pyjitpl.py MetaInterp.last_exc_value`). `exc_cell_w_value` is
     // that read (`error.py OperationError.get_w_value`).
-    let mut exc = exc_cell_w_value(exc);
-    if !unsafe { pyre_object::is_exception(exc) } {
-        return;
-    }
-    // `executioncontext.py sys_exc_info`:
-    //   operr = self.sys_exc_operror
-    //   if operr is not None: return operr
-    //   if self.current_gen_or_coroutine:
-    //       return self._get_topmost_exception()
-    //   return None
-    let last = unsafe {
-        let operr = (*ec).current_exception();
-        if !operr.is_null() {
-            operr
-        } else if !(*ec).current_gen_or_coroutine().is_null() {
-            sys_exc_info_from_generator_chain(ec)
-        } else {
-            pyre_object::PY_NULL
+    let mut w_value = pyre_object::with_roots!(carrier => exc_cell_w_value(carrier));
+    if unsafe { pyre_object::is_exception(w_value) } {
+        // `executioncontext.py sys_exc_info`:
+        //   operr = self.sys_exc_operror
+        //   if operr is not None: return operr
+        //   if self.current_gen_or_coroutine:
+        //       return self._get_topmost_exception()
+        //   return None
+        let mut last = unsafe {
+            let operr = (*ec).current_exception();
+            if !operr.is_null() {
+                operr
+            } else if !(*ec).current_gen_or_coroutine().is_null() {
+                pyre_object::with_roots!(
+                    carrier,
+                    w_value => sys_exc_info_from_generator_chain(ec)
+                )
+            } else {
+                pyre_object::PY_NULL
+            }
+        };
+        if !last.is_null() {
+            // `error.py OperationError.chain_exceptions` / `get_w_value`.
+            // `exc_cell_w_value` on a carrier calls `to_exc_object` and can
+            // collect; `shadowcolor.py expand_pop_roots` reloads the live
+            // exception after that call. The bracket is the `RootBracketPlan`
+            // shape the codewriter erases from this looked-inside body.
+            last = pyre_object::with_roots!(carrier, w_value => exc_cell_w_value(last));
+            pyre_object::with_roots!(carrier, w_value => chain_context(w_value, last));
         }
-    };
-    let last = if last.is_null() {
-        last
-    } else {
-        // `error.py OperationError.chain_exceptions` / `get_w_value`.
-        // `exc_cell_w_value` on a carrier calls `to_exc_object` and can
-        // collect; `shadowcolor.py expand_pop_roots` reloads the live
-        // exception after that call. The bracket is the `RootBracketPlan`
-        // shape the codewriter erases from this looked-inside body.
-        pyre_object::with_roots!(exc => exc_cell_w_value(last))
-    };
-    chain_context(exc, last);
+    }
+    set_exc_cell_context_recorded(carrier, true);
 }
 
 #[derive(Debug, Clone)]
@@ -670,7 +699,27 @@ pub fn set_exc_cell_application_traceback(word: PyObjectRef, traceback: PyObject
     }
 }
 
+/// Read `error.py OperationError._context_recorded` on a carrier word.
+/// A [`PyErrorObject`] carrier yields its latch; anything else is unrecorded.
+///
+/// Inlined into [`record_context_on_exception`] so a walked catch preamble
+/// records the GETFIELD + guard of `context_recorded`.
+#[majit_macros::always_inline]
+#[inline(always)]
+pub fn exc_cell_context_recorded(word: PyObjectRef) -> bool {
+    if is_pyerror_object(word) {
+        PyError::from_raw(word).context_recorded
+    } else {
+        false
+    }
+}
+
 /// Set `error.py OperationError._context_recorded` on a carrier word.
+///
+/// Inlined into [`record_context_on_exception`] so a walked catch preamble
+/// records the SETFIELD of `context_recorded`.
+#[majit_macros::always_inline]
+#[inline(always)]
 pub fn set_exc_cell_context_recorded(word: PyObjectRef, recorded: bool) {
     if is_pyerror_object(word) {
         PyError::from_raw(word).set_context_recorded(recorded);
@@ -7590,7 +7639,10 @@ pub fn wrap_oserror(
 
 #[cfg(test)]
 mod tests {
-    use super::{PyError, PyErrorKind, exc_cell_w_value, write_exception};
+    use super::{
+        PyError, PyErrorKind, exc_cell_context_recorded, exc_cell_w_value,
+        record_context_on_exception, write_exception,
+    };
 
     #[test]
     fn from_exc_cell_preserves_carriers_and_wraps_exception_objects() {
@@ -7607,6 +7659,53 @@ mod tests {
         let rebuilt = unsafe { PyError::from_exc_cell(w_value) };
         assert_ne!(rebuilt.as_raw(), err.as_raw());
         assert_eq!(rebuilt.exc_object, w_value);
+    }
+
+    #[test]
+    fn record_context_on_exception_honours_context_recorded_latch() {
+        crate::typedef::init_typeobjects();
+        crate::test_hooks::install_hash_hook();
+
+        let mut ec = crate::PyExecutionContext::new();
+        let roots = pyre_object::gc_roots::push_roots();
+
+        // No active exception still stores the latch (`record_context` `finally`).
+        let mut unmarked = PyError::new(PyErrorKind::ValueError, "x");
+        assert!(!unmarked.context_recorded);
+        let unmarked_slot = unmarked.pin(&roots);
+        record_context_on_exception(roots.get(unmarked_slot), &ec);
+        unmarked.reload(&roots, unmarked_slot);
+        assert!(unmarked.context_recorded);
+        assert!(exc_cell_context_recorded(roots.get(unmarked_slot)));
+
+        // A carrier already recorded keeps `__context__` when a different
+        // exception is active (`error.py OperationError.record_context`).
+        let mut recorded = PyError::new(PyErrorKind::TypeError, "already");
+        recorded.set_context_recorded(true);
+        let recorded_slot = recorded.pin(&roots);
+        let w_value = recorded.to_exc_object();
+        recorded.reload(&roots, recorded_slot);
+        let w_value_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = roots.pin_root(w_value);
+        let original_ctx = unsafe {
+            pyre_object::interp_exceptions::w_exception_get_context(roots.get(w_value_slot))
+        };
+
+        let mut active = PyError::new(PyErrorKind::RuntimeError, "active");
+        let active_slot = active.pin(&roots);
+        let active_value = active.to_exc_object();
+        active.reload(&roots, active_slot);
+        let active_value_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = roots.pin_root(active_value);
+        ec.set_sys_exc_info(roots.get(active_value_slot));
+
+        record_context_on_exception(roots.get(recorded_slot), &ec);
+        recorded.reload(&roots, recorded_slot);
+        let ctx_after = unsafe {
+            pyre_object::interp_exceptions::w_exception_get_context(roots.get(w_value_slot))
+        };
+        assert_eq!(ctx_after, original_ctx);
+        assert!(recorded.context_recorded);
     }
 
     #[test]

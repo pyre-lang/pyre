@@ -17247,28 +17247,30 @@ macro_rules! reload_loop_frame {
     };
 }
 
-/// `pyopcode.py PyFrame.handle_bytecode`'s `except OperationError` arm on the
-/// portal frame: `operr.record_context(space, ec)`, then
-/// `handle_operation_error`'s `if attach_tb:` block and its unwind. The
-/// attach_tb block is called here on the `hint(self, access_directly=True)`
-/// frame, as `handle_bytecode` calls it on `self`, so the translator
-/// specializes it AccessDirect. Evaluates to whether a handler took the
-/// exception; `$next_instr` then names the handler.
+/// `pyopcode.py PyFrame.handle_bytecode`'s `except` arms on the portal frame.
+/// `except OperationError` is `operr.record_context(space, ec)` then
+/// `handle_operation_error`'s `if attach_tb:` block
+/// (`handle_bytecode_except_operation_error`); `except
+/// RaiseWithExplicitTraceback` (`attach_tb` false) skips both. Either then
+/// unwinds to the handler. The callee is called here on the
+/// `hint(self, access_directly=True)` frame, as `handle_bytecode` runs on
+/// `self`, so the translator specializes it AccessDirect. Evaluates to whether
+/// a handler took the exception; `$next_instr` then names the handler.
 macro_rules! portal_handle_operation_error {
-    ($f:ident, $root_slot:expr, $err:ident, $next_instr:ident) => {{
-        if !pyre_interpreter::eval::handle_bytecode_record_context(
-            &mut $err,
-            pyre_interpreter::eval::ContextSource::GeneratorChain,
-        ) {
+    ($f:ident, $root_slot:expr, $ec:expr, $err:ident, $next_instr:ident) => {{
+        // An internal corruption marker is not an application exception and
+        // is never dispatched to a bytecode handler.
+        if $err.kind == pyre_interpreter::PyErrorKind::BytecodeCorruption {
             false
         } else {
-            // `record_context` allocates; re-seed the frame.
+            // The step that raised may have collected; re-seed the frame.
             $f = reload_loop_frame!($f, $root_slot);
             let mut attach_ok = true;
             if $err.attach_tb {
-                match pyre_interpreter::eval::handle_operation_error_attach_tb(
+                match pyre_interpreter::eval::handle_bytecode_except_operation_error(
                     unsafe { &mut *$f },
                     $err.as_raw() as pyre_object::PyObjectRef,
+                    $ec,
                 ) {
                     Ok(cell) => $err = pyre_interpreter::PyError::from_raw(cell),
                     Err(trace_err) => {
@@ -17276,7 +17278,7 @@ macro_rules! portal_handle_operation_error {
                         attach_ok = false;
                     }
                 }
-                // The attach_tb block collects; re-seed the frame.
+                // The callee collects; re-seed the frame.
                 $f = reload_loop_frame!($f, $root_slot);
             }
             attach_ok
@@ -17589,7 +17591,9 @@ fn eval_loop_jit(frame: &mut PyFrame) -> PyResult {
                                 // `handle_exception` finds the covering handler.
                                 f = reload_loop_frame!(f, root_slot);
                                 let mut next_instr = unsafe { &*f }.next_instr();
-                                if portal_handle_operation_error!(f, root_slot, err, next_instr) {
+                                if portal_handle_operation_error!(
+                                    f, root_slot, marker_ec, err, next_instr
+                                ) {
                                     // handle_exception may allocate; re-seed before the
                                     // final frame write.
                                     f = reload_loop_frame!(f, root_slot);
@@ -17616,7 +17620,7 @@ fn eval_loop_jit(frame: &mut PyFrame) -> PyResult {
                     // the target frame's surrounding try/except.
                     f = reload_loop_frame!(f, root_slot);
                     let mut next_instr = unsafe { &*f }.next_instr();
-                    if portal_handle_operation_error!(f, root_slot, err, next_instr) {
+                    if portal_handle_operation_error!(f, root_slot, marker_ec, err, next_instr) {
                         f = reload_loop_frame!(f, root_slot);
                         unsafe { &mut *f }.set_last_instr_from_next_instr(next_instr);
                         continue 'dispatch;
@@ -17729,7 +17733,9 @@ fn eval_loop_jit(frame: &mut PyFrame) -> PyResult {
                                 unsafe { &mut *f }.set_frame_finished_execution(true);
                                 return Err(err);
                             }
-                            if portal_handle_operation_error!(f, root_slot, err, next_instr) {
+                            if portal_handle_operation_error!(
+                                f, root_slot, marker_ec, err, next_instr
+                            ) {
                                 // handle_exception may allocate → re-seed.
                                 f = reload_loop_frame!(f, root_slot);
                                 unsafe { &mut *f }.set_last_instr_from_next_instr(next_instr);
@@ -17766,7 +17772,7 @@ fn eval_loop_jit(frame: &mut PyFrame) -> PyResult {
                     // execute_opcode_step (above) is a collection point and this arm
                     // re-reads the frame; seed a fresh pointer.
                     f = reload_loop_frame!(f, root_slot);
-                    if portal_handle_operation_error!(f, root_slot, err, next_instr) {
+                    if portal_handle_operation_error!(f, root_slot, marker_ec, err, next_instr) {
                         // handle_exception may allocate → re-seed before the write.
                         f = reload_loop_frame!(f, root_slot);
                         unsafe { &mut *f }.set_last_instr_from_next_instr(next_instr);

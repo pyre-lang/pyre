@@ -2370,16 +2370,26 @@ impl TraceCtx {
             virtual_obj_ptr, 0,
             "opimpl_virtual_ref requires the tracing-time real object"
         );
+        // `virtual_ref_during_tracing` / `virtual_ref` allocate. Pin the
+        // frame so the sidecar is `box.getref_base()` after those calls
+        // (`history.py` `RefFrontendOp._resref`, `shadowcolor.py`
+        // `expand_pop_roots`), not the pre-malloc copy.
+        let pin = crate::virtualref::pin_owned_gcref(virtual_obj_ptr as GCREF);
         // pyjitpl.py:1804 `vref = vrefinfo.virtual_ref_during_tracing(box)`.
         let vref_ptr = self
             .metainterp_sd
             .virtualref_info()
-            .virtual_ref_during_tracing(virtual_obj_ptr as GCREF);
+            .virtual_ref_during_tracing(crate::virtualref::live_pinned_gcref(
+                pin.as_ref(),
+                virtual_obj_ptr as GCREF,
+            ));
         // pyjitpl.py:1805 `cindex = ConstInt(len(virtualref_boxes) // 2)`.
         let cindex = self.const_int((self.virtualref_boxes.len() / 2) as i64);
         // pyjitpl.py:1806-1807 `record2(VIRTUAL_REF, box, cindex)` +
         // `heapcache.new(resbox)`, bundled by `virtual_ref`.
         let vref = self.virtual_ref(virtual_obj, cindex);
+        let virtual_obj_ptr =
+            crate::virtualref::live_pinned_gcref(pin.as_ref(), virtual_obj_ptr as GCREF) as usize;
         // pyjitpl.py:1814 `virtualref_boxes += [virtualbox, vrefbox]`.
         self.virtualref_boxes.push((virtual_obj, virtual_obj_ptr));
         self.virtualref_boxes.push((vref, vref_ptr as usize));
@@ -2675,6 +2685,12 @@ impl TraceCtx {
         self.recorder.attach_byte_buffer(self.metainterp_sd.clone());
         #[cfg(test)]
         let _ = self;
+    }
+
+    /// Root `opencoder.Trace._refs` before initialization can collect.
+    /// The byte buffer itself remains delayed until the inputarg cap is final.
+    pub fn attach_live_recorder_roots(&self) {
+        self.recorder.attach_const_ptr_roots();
     }
 
     /// Take the recorder out of this context (consumes self).

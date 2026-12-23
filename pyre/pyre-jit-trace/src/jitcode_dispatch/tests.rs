@@ -3575,9 +3575,7 @@ fn numbered_helper_callee_must_residualize_gates_on_chain_effect_and_blocker() {
         else {
             continue;
         };
-        if crate::jitcode_runtime::operation_error_attach_tb_access_directly_jitcode_index()
-            == Some(index)
-        {
+        if crate::jitcode_runtime::is_operation_error_access_directly_jitcode(index) {
             continue;
         }
         let Some(jc) = crate::jitcode_runtime::get_jitcode_ref_by_index(index) else {
@@ -4999,7 +4997,7 @@ fn collapsed_parent_skips_catch_entry_last_exception() {
     );
 
     // Catch-everywhere plants `generate_last_exc` on the landing, then
-    // `handle_operation_error_attach_tb` with no intervening `-live-`.
+    // `handle_bytecode_except_operation_error` with no intervening `-live-`.
     // Guard capture at that landing keeps the decodable `-live-`
     // (`generate_guard(resumepc=orgpc)`); the CALL is not a live-vars
     // startpoint. Abort convert with a null latch uses
@@ -18243,6 +18241,10 @@ fn attach_tb_helpers_have_no_rooting_residuals() {
                 "pyre_interpreter::error::pyerror_from_exc_object",
             )
             .or_else(|| named_jitcode("pyerror_from_exc_object")),
+        ),
+        (
+            "handle_bytecode_except_operation_error",
+            named_jitcode("handle_bytecode_except_operation_error__AccessDirect_None"),
         ),
         (
             "handle_operation_error_attach_tb",
@@ -45977,6 +45979,144 @@ fn dict_delitem_post_checked_resume_is_blackhole_runnable() {
     );
 }
 
+/// Visit `root` then its `inline_call_*` callees transitively, bounded by `max_depth`.
+fn visit_reachable_inline_call_jitcodes(
+    root: &majit_jitcode::jitcode::JitCode,
+    max_depth: usize,
+    mut visit: impl FnMut(&majit_jitcode::jitcode::JitCode),
+) {
+    let mut seen = std::collections::HashSet::new();
+    visit(root);
+    if let Some(idx) = root.try_index() {
+        seen.insert(idx);
+    }
+    let mut work: Vec<(usize, usize)> = Vec::new();
+    for op in crate::jitcode_runtime::decoded_ops(&root.code) {
+        if let Some(idx) = inline_call_callee_index(&root.code, &op) {
+            if seen.insert(idx) {
+                work.push((idx, 1));
+            }
+        }
+    }
+    while let Some((idx, depth)) = work.pop() {
+        let Some(jc) = crate::jitcode_runtime::get_jitcode_ref_by_index(idx) else {
+            continue;
+        };
+        visit(jc);
+        if depth >= max_depth {
+            continue;
+        }
+        for op in crate::jitcode_runtime::decoded_ops(&jc.code) {
+            if let Some(callee) = inline_call_callee_index(&jc.code, &op) {
+                if seen.insert(callee) {
+                    work.push((callee, depth + 1));
+                }
+            }
+        }
+    }
+}
+
+/// True when a GETFIELD in this jitcode names `current_gen_or_coroutine`.
+fn jitcode_getfields_current_gen_or_coroutine(jc: &majit_jitcode::jitcode::JitCode) -> bool {
+    crate::jitcode_runtime::decoded_ops(&jc.code).any(|op| {
+        if !op.opname.contains("getfield") {
+            return false;
+        }
+        let Some(idx) = crate::jitcode_runtime::decoded_op_descr_index(&jc.code, &op) else {
+            return false;
+        };
+        let idx = idx as usize;
+        if let Some(descr) = crate::jitcode_runtime::descr_ref_table().at(idx) {
+            if descr
+                .as_field_descr()
+                .is_some_and(|f| f.field_name().contains("current_gen_or_coroutine"))
+            {
+                return true;
+            }
+        }
+        matches!(
+            crate::jitcode_runtime::get_descr_by_index(idx),
+            Some(majit_jitcode::codewriter::jitcode::BhDescr::Field { name, .. })
+                if name.contains("current_gen_or_coroutine")
+        )
+    })
+}
+
+/// Catch-side `record_context` is `record_context_on_exception`, which the
+/// generated preamble's `handle_bytecode_except_operation_error`
+/// `inline_call`s. The `current_gen_or_coroutine`
+/// GETFIELD and `sys_exc_info_from_generator_chain` residual live in
+/// its `inline_call_*` callee jitcodes, not the top-level
+/// dump. Those GETFIELDs intern onto the same EC field descrs
+/// PUSH_EXC_INFO stores (`descr.py get_field_descr`). The
+/// generator-chain arm is residual
+/// `sys_exc_info_from_generator_chain(ec)` (`contains_loop`).
+#[test]
+fn sys_exc_info_getters_are_walkable_field_reads() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    assert!(
+        crate::jitcode_runtime::named_jitcode("resolve_exception_context").is_none(),
+        "the retired exception-context residual must not be a jitcode"
+    );
+    let jc = named_jitcode("record_context_on_exception")
+        .expect("record_context_on_exception must be a discovered jitcode");
+    let mut found = false;
+    let mut diag = Vec::new();
+    visit_reachable_inline_call_jitcodes(&jc, 4, |callee| {
+        let dump = callee.dump();
+        let ops: Vec<_> = crate::jitcode_runtime::decoded_ops(&callee.code)
+            .map(|o| format!("{}@{}", o.key, o.pc))
+            .collect();
+        let relocs = jitcode_fnaddr_paths(callee);
+        let dump_has = !dump.starts_with("<no dump");
+        eprintln!(
+            "[record-context-jitcode] name={} len={} dump_has={} ops={ops:?} relocs={relocs:?}\n{dump}",
+            callee.name,
+            callee.code.len(),
+            dump_has,
+        );
+        let hit = dump.contains("current_gen_or_coroutine")
+            || jitcode_getfields_current_gen_or_coroutine(callee)
+            || relocs.iter().any(|p| {
+                p.contains("current_gen_or_coroutine")
+                    || p.contains("sys_exc_info_from_generator_chain")
+            });
+        found |= hit;
+        diag.push(format!(
+            "{} dump_has={dump_has} hit={hit} relocs={relocs:?} ops={ops:?}",
+            callee.name
+        ));
+    });
+    assert!(
+        found,
+        "record_context_on_exception must GETFIELD current_gen_or_coroutine or residual the generator chain in a reachable inline_call callee: {diag:?}"
+    );
+    let sys_exc = crate::descr::ec_sys_exc_value_descr();
+    let gen_descr = crate::descr::ec_current_gen_or_coroutine_descr();
+    let sys_field = sys_exc.as_field_descr().expect("sys_exc_value FieldDescr");
+    let gen_field = gen_descr
+        .as_field_descr()
+        .expect("current_gen_or_coroutine FieldDescr");
+    assert!(
+        sys_field.field_name().contains("sys_exc_value"),
+        "sys_exc_info first slot: {}",
+        sys_field.field_name()
+    );
+    assert!(
+        gen_field.field_name().contains("current_gen_or_coroutine"),
+        "sys_exc_info generator slot: {}",
+        gen_field.field_name()
+    );
+    let gen_chain = pyre_interpreter::residual_word_addr!(
+        fn 1,
+        pyre_interpreter::error::sys_exc_info_from_generator_chain,
+    );
+    assert!(
+        !gen_chain.is_null(),
+        "sys_exc_info generator residual must have a call target"
+    );
+}
+
 /// `pyjitpl.py capture_resumedata` must retain the normalization helper
 /// sections and the bytecode caller paused after the landing's inline call.
 /// A cold normalization branch must not collapse a hot-path class guard
@@ -45988,6 +46128,7 @@ fn exception_landing_normalization_sections_are_blackhole_runnable() {
         "exc_cell_w_value",
         "to_exc_object",
         "copy_application_traceback_to_w",
+        "record_context_on_exception",
     ] {
         let jc = named_jitcode(name).expect("normalization helper JitCode");
         let index = jc.try_index().expect("normalization helper index");

@@ -3072,23 +3072,6 @@ pub type RecordInlineApplicationTraceback = extern "C" fn(i64, i64, i64, i64, i6
 /// so this hook takes a PYTHON pc where the two above take a jitcode one.
 pub type RecordDiscardedLevelTraceback = extern "C" fn(i64, i64, i64);
 
-/// Runtime callback that answers the implicit `__context__` of an exception:
-/// the object its `__context__` slot must hold once the raise is recorded, or
-/// `0` when nothing is to be chained.
-///
-/// `pypy/interpreter/error.py record_context` runs inside the
-/// interpreter's exception dispatch, so an exception whose handler is part of
-/// the trace never reaches it — the same gap the traceback hooks above close
-/// for `record_application_traceback`.  The host owns the execution context
-/// the active exception is read from, so majit keeps only this ABI hook.
-///
-/// It **answers** the value in addition to chaining, because the trace records
-/// the store as a `SetfieldGc` of its own: a call cannot name `w_context` as
-/// its write set here — `make_call_descr_with_effect` rejects a non-trivial raw
-/// descr set minted after `compute_bitstrings` (`effectinfo.py`) — so
-/// without the explicit store the optimizer would answer a later `__context__`
-/// read from its pre-call cache.
-pub type ResolveExceptionContext = extern "C" fn(i64) -> i64;
 /// Runtime callback that names a symbolic residual-call target.
 ///
 /// The translation host owns the path table that minted symbolic function
@@ -3119,7 +3102,6 @@ pub struct HostHooks {
     pub record_application_traceback: Option<RecordApplicationTraceback>,
     pub record_inline_application_traceback: Option<RecordInlineApplicationTraceback>,
     pub record_discarded_level_traceback: Option<RecordDiscardedLevelTraceback>,
-    pub resolve_exception_context: Option<ResolveExceptionContext>,
     pub force_quasi_immutable: Option<crate::quasiimmut::ForceQuasiImmutable>,
     pub get_current_qmut_instance: Option<crate::quasiimmut::GetCurrentQmutInstance>,
     pub symbolic_fnaddr_path_resolver: Option<SymbolicFnaddrPathResolver>,
@@ -3146,7 +3128,6 @@ static HOST_HOOKS: parking_lot::Mutex<HostHooks> = parking_lot::const_mutex(Host
     record_application_traceback: None,
     record_inline_application_traceback: None,
     record_discarded_level_traceback: None,
-    resolve_exception_context: None,
     force_quasi_immutable: None,
     get_current_qmut_instance: None,
     symbolic_fnaddr_path_resolver: None,
@@ -3200,24 +3181,6 @@ pub fn resolve_symbolic_fnaddr_path(fnaddr: i64) -> Option<&'static str> {
     host_hooks()
         .symbolic_fnaddr_path_resolver
         .and_then(|f| f(fnaddr))
-}
-
-pub fn resolve_exception_context_hook_address() -> *const () {
-    host_hooks()
-        .resolve_exception_context
-        .map_or(std::ptr::null(), |f| f as *const ())
-}
-
-/// Chain `exc_value` through the same host hook the compiled run calls, so the
-/// one-shot recording iteration applies the same effect and reaches the same
-/// value its compiled successors will.  `0` when there is nothing to chain.
-pub fn resolve_exception_context_for_recording(exc_value: i64) -> i64 {
-    if exc_value == 0 {
-        return 0;
-    }
-    host_hooks()
-        .resolve_exception_context
-        .map_or(0, |f| f(exc_value))
 }
 
 pub fn record_application_traceback_hook_address() -> *const () {
@@ -7592,6 +7555,13 @@ impl<M: Clone> MetaInterp<M> {
         // `executor.execute` (`model.py AbstractCPU`).
         ctx.set_metainterp_cpu(self.cpu.clone());
         self.tracing = Some(ctx);
+        // `opencoder.py Trace._refs` are live GC fields from History creation.
+        // Register their walker now that Trace has its stable address; a
+        // minor in `initialize_virtualizable` must not drain the intern
+        // remembered set and leave the recorder detached for a later minor.
+        if let Some(ctx) = self.tracing.as_ref() {
+            ctx.attach_live_recorder_roots();
+        }
         self.initialize_virtualizable(live_values);
         if let Some(ctx) = self.tracing.as_mut() {
             ctx.attach_live_byte_recorder();
@@ -17321,6 +17291,9 @@ impl<M: Clone> MetaInterp<M> {
         ctx.set_trace_limit(self.warm_state_for_driver(jd_no).trace_limit() as usize);
         ctx.callinfocollection = self.callinfocollection();
         self.tracing = Some(ctx);
+        if let Some(ctx) = self.tracing.as_ref() {
+            ctx.attach_live_recorder_roots();
+        }
         self.arm_portal_trace_positions();
         let self_ptr = self as *const Self as *const ();
         let positions_ptr = std::ptr::addr_of_mut!(self.portal_trace_positions) as *mut ();
@@ -33622,6 +33595,115 @@ mod tests {
             majit_ir::const_ptr_table::resolve(index),
             GcRef(0x93_0000_B000)
         );
+    }
+
+    /// `pyjitpl.py opimpl_virtual_ref` appends `virtualbox` after
+    /// `virtual_ref_during_tracing` and `record2` have allocated, so
+    /// `virtualref_boxes` and `JitVirtualRef.forced` name the frame where a
+    /// minor collection in either call moved it.
+    ///
+    /// `store_singleton` is process-global, so the body runs in a child of
+    /// this libtest process.
+    #[test]
+    fn opimpl_virtual_ref_stores_the_frame_a_minor_collection_moved() {
+        const CHILD: &str = "MAJIT_OPIMPL_VIRTUAL_REF_CHILD";
+        const TEST_NAME: &str =
+            "pyjitpl::tests::opimpl_virtual_ref_stores_the_frame_a_minor_collection_moved";
+        if std::env::var_os(CHILD).is_none() {
+            let exe = std::env::current_exe().expect("test executable");
+            let out = std::process::Command::new(exe)
+                .args(["--exact", TEST_NAME, "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .expect("spawn virtual_ref child");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                out.status.success() && stdout.contains("1 passed"),
+                "child status {:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                out.status
+            );
+            return;
+        }
+
+        use crate::virtualref::JitVirtualRef;
+        use majit_gc::GcAllocator;
+        use majit_gc::collector::{GcConfig, MiniMarkGC};
+        use majit_gc::gc_sync;
+        use majit_gc::trace::TypeInfo;
+
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                majit_gc::shadow_stack::unregister_mutator();
+                gc_sync::unregister_thread();
+            }
+        }
+
+        // `collect_and_reserve` leaves 2048 free bytes: the frame fits, and
+        // the 4096-byte `Trace._ops` the first recorded op allocates collects.
+        let config = GcConfig::default();
+        gc_sync::store_singleton(Box::new(MiniMarkGC::with_config(GcConfig {
+            nursery_size: 2 * config.large_object_threshold,
+            debug_tiny_nursery: Some(2048),
+            ..config
+        })));
+        majit_gc::shadow_stack::register_mutator();
+        gc_sync::register_thread();
+        let _guard = Guard;
+        let frame_tid = gc_sync::gc_op(|gc| {
+            super::register_active_backend_jitframe_gc_type(gc);
+            let vref_tid = gc.register_type(TypeInfo::with_gc_ptrs(
+                std::mem::size_of::<JitVirtualRef>(),
+                vec![
+                    std::mem::offset_of!(JitVirtualRef, virtual_token),
+                    std::mem::offset_of!(JitVirtualRef, forced),
+                ],
+            ));
+            crate::virtualref::set_vref_gc_type_id(vref_tid);
+            gc.register_type(TypeInfo::simple(16))
+        });
+        super::install_active_backend_gc_standalone();
+        // The budget applies from the first nursery overflow on.
+        gc_sync::gc_op(|gc| {
+            while gc.collection_counts().0 == 0 {
+                gc.alloc_with_type(frame_tid, 16);
+            }
+        });
+
+        let mut ctx = crate::trace_ctx::TraceCtx::for_test_types(&[Type::Ref]);
+        let input = ctx.recorder.inputargs()[0].opref();
+        let mut check = |collects_in: &str| {
+            let frame = gc_sync::gc_op(|gc| gc.alloc_with_type(frame_tid, 16));
+            assert!(majit_gc::gc_is_nursery_object(frame.0));
+            // The interpreter's own root on the frame.
+            let live = majit_gc::shadow_stack::OwnerRootGuard::new(frame);
+            let pair = ctx.virtualref_boxes.len();
+            let (_, vref) = ctx.opimpl_virtual_ref(input, frame.0);
+            let moved = live.get().0;
+            assert_ne!(moved, frame.0, "no minor collection in {collects_in}");
+            assert_eq!(
+                ctx.virtualref_boxes[pair].1, moved,
+                "virtualref_boxes, collection in {collects_in}"
+            );
+            assert_eq!(
+                unsafe { crate::virtualref::vref_forced(vref) } as usize,
+                moved,
+                "JitVirtualRef.forced, collection in {collects_in}"
+            );
+        };
+
+        check("record2(VIRTUAL_REF)");
+
+        // `MiniMarkGC::alloc_oldgen_typed` does not collect by itself, so run
+        // the minor that `lltype.malloc(JIT_VIRTUAL_REF)` may run.
+        majit_gc::set_active_alloc_oldgen_typed(Some(|type_id, size| {
+            gc_sync::gc_op(|gc| {
+                gc.do_collect_nursery();
+                gc.alloc_oldgen_typed(type_id, size)
+            })
+        }));
+        check("virtual_ref_during_tracing");
     }
 
     #[test]

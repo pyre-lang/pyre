@@ -118,11 +118,31 @@ def _age_out_of_nursery():
         i += 1
 
 
+def _stop_counter_decay():
+    # `decay_all_counters` runs after every 32nd minor (counter.py
+    # `invoke_after_minor_collection`) and at every trace start (warmstate.py
+    # `bound_reached`). A decay from a minor that lands while `run_rec`'s
+    # guards are counting up to `trace_eagerness` moves guard_failures.
+    # Startup and the first `gen` pass allocate enough to bring the 32nd minor
+    # there, so the decay stops once that pass is over. `run_gen`'s guards reach
+    # `trace_eagerness` early in the pass, long before a 32nd minor at the 4 MB
+    # nursery check.py pins. It cannot stop earlier:
+    # the decay at the trace starts of the first `gen` pass keeps
+    # `run_gen`'s outer loop under the loop threshold, and with decay=0 from
+    # the start that loop compiles an eleventh trace.
+    try:
+        import pypyjit
+    except ImportError:
+        return
+    pypyjit.set_param("decay=0")
+
+
 def main():
     # `gen` first: with `rec` ahead of it no recording of `run_gen` meets the
     # force.
     _age_out_of_nursery()
     report('gen', run_gen)
+    _stop_counter_decay()
     report('rec', run_rec)
     # A second pass enters the loops and bridges the first one compiled.
     report('gen', run_gen)

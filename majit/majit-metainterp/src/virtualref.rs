@@ -162,6 +162,30 @@ pub use crate::jit::InvalidVirtualRef;
 /// allocation stays collector-owned or fails loudly — a host box past that
 /// point would silently drop the `forced` edge this object exists to hold.
 fn alloc_virtual_ref(real_object: GCREF) -> GCREF {
+    let type_id = vref_gc_type_id();
+    if type_id != VREF_GC_TYPE_ID_UNSET {
+        // `lltype.malloc` can collect. Pin `real_object` so `forced` is the
+        // live address (`history.py` `RefFrontendOp._resref`), not the
+        // pre-malloc copy.
+        let pin = pin_owned_gcref(real_object);
+        let gcref = majit_gc::alloc_oldgen_typed(type_id, std::mem::size_of::<JitVirtualRef>());
+        assert!(
+            gcref.0 != 0,
+            "JitVirtualRef old-gen allocation failed after the type was registered",
+        );
+        let live = live_pinned_gcref(pin.as_ref(), real_object);
+        let vref = JitVirtualRef {
+            super_: ObjectHeader {
+                typeptr: JIT_VIRTUAL_REF_VTABLE,
+            },
+            virtual_token: TOKEN_NONE,
+            forced: live,
+        };
+        unsafe { std::ptr::write(gcref.0 as *mut JitVirtualRef, vref) };
+        // Creation write barrier: an old-gen vref may point at a young frame.
+        majit_gc::gc_write_barrier(gcref);
+        return gcref.0 as GCREF;
+    }
     let vref = JitVirtualRef {
         super_: ObjectHeader {
             typeptr: JIT_VIRTUAL_REF_VTABLE,
@@ -169,19 +193,23 @@ fn alloc_virtual_ref(real_object: GCREF) -> GCREF {
         virtual_token: TOKEN_NONE,
         forced: real_object,
     };
-    let type_id = vref_gc_type_id();
-    if type_id != VREF_GC_TYPE_ID_UNSET {
-        let gcref = majit_gc::alloc_oldgen_typed(type_id, std::mem::size_of::<JitVirtualRef>());
-        assert!(
-            gcref.0 != 0,
-            "JitVirtualRef old-gen allocation failed after the type was registered",
-        );
-        unsafe { std::ptr::write(gcref.0 as *mut JitVirtualRef, vref) };
-        // Creation write barrier: an old-gen vref may point at a young frame.
-        majit_gc::gc_write_barrier(gcref);
-        return gcref.0 as GCREF;
-    }
     Box::into_raw(Box::new(vref)) as GCREF
+}
+
+/// Root a GCREF local across an allocating call. `shadowcolor.py`
+/// `expand_pop_roots` reloads the same word after malloc; a Rust `Copy`
+/// of the address is not that local.
+pub(crate) fn pin_owned_gcref(ptr: GCREF) -> Option<majit_gc::shadow_stack::OwnerRootGuard> {
+    let addr = majit_gc::gc_current_object_address(ptr as usize);
+    (addr != 0 && majit_gc::gc_owns_object(addr))
+        .then(|| majit_gc::shadow_stack::OwnerRootGuard::new(majit_ir::GcRef(addr)))
+}
+
+pub(crate) fn live_pinned_gcref(
+    pin: Option<&majit_gc::shadow_stack::OwnerRootGuard>,
+    fallback: GCREF,
+) -> GCREF {
+    pin.map(|p| p.get().0 as GCREF).unwrap_or(fallback)
 }
 
 /// Token value indicating no JIT frame is active.

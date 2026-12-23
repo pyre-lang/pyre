@@ -711,7 +711,7 @@ impl Trace {
         );
         trb.set_inputargs(inputargs);
         self.trb = Some(Box::new(trb));
-        self.ensure_const_ptr_area();
+        self.attach_const_ptr_roots();
     }
 
     fn byte_mode(&self) -> bool {
@@ -2992,10 +2992,15 @@ impl Trace {
             }
             list.push(index);
         }
-        self.ensure_const_ptr_area();
+        self.attach_const_ptr_roots();
     }
 
-    fn ensure_const_ptr_area(&self) {
+    /// Publish `opencoder.Trace._refs` as soon as the recorder reaches its
+    /// stable `MetaInterp.tracing` address. `TraceRecordBuffer` attachment is
+    /// later because `initialize_virtualizable` can still append inputargs.
+    /// RPython's `opencoder.Trace._refs` are ordinary GC fields throughout
+    /// that interval; they never spend a minor collection detached.
+    pub(crate) fn attach_const_ptr_roots(&self) {
         if self.const_ptr_area.borrow().is_some() {
             return;
         }
@@ -4083,6 +4088,30 @@ mod tests {
         // the collector forwards itself; this walk only moves the table.
         rec.materialize_into_ops();
         assert!(rec.ops()[1].guard_fail_args().is_none());
+    }
+
+    #[test]
+    fn recorder_refs_attach_before_byte_buffer() {
+        let _test_gil = crate::test_gil();
+        struct UnregisterMutator(bool);
+        impl Drop for UnregisterMutator {
+            fn drop(&mut self) {
+                if self.0 {
+                    majit_gc::shadow_stack::unregister_mutator();
+                }
+            }
+        }
+        let registered_here = !majit_gc::shadow_stack::mutator_is_registered();
+        if registered_here {
+            majit_gc::shadow_stack::register_mutator();
+        }
+        let _mutator = UnregisterMutator(registered_here);
+
+        let recorder = Box::new(Trace::new());
+        recorder.attach_const_ptr_roots();
+
+        assert!(recorder.const_ptr_area.borrow().is_some());
+        assert!(recorder.trb.is_none());
     }
 
     #[test]

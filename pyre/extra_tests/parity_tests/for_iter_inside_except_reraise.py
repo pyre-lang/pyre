@@ -140,4 +140,248 @@ try:
 except TypeError as e:
     assert context_name(e) == "IndexError", context_name(e)
 
+
+# Pre-set `__context__` kept vs unset filled at one catch site
+# (`error.py chain_exceptions` / `chain_context_would_write`).
+def catch_preset_vs_unset(n):
+    kept = 0
+    filled = 0
+    try:
+        raise KeyError("active")
+    except KeyError:
+        for _ in range(n):
+            preset = TypeError("preset")
+            preset.__context__ = ValueError("kept")
+            unset = TypeError("unset")
+            try:
+                raise preset
+            except TypeError as e:
+                if e.__context__ is not None:
+                    kept += 1
+            try:
+                raise unset
+            except TypeError as e:
+                if type(e.__context__).__name__ == "KeyError":
+                    filled += 1
+    return kept, filled
+
+
+# No active handler: a pre-set `__context__` is left as-is.
+_preset = TypeError("preset")
+_preset.__context__ = ValueError("kept")
+try:
+    raise _preset
+except TypeError as e:
+    assert type(e.__context__).__name__ == "ValueError", context_name(e)
+
+assert catch_preset_vs_unset(3000) == (3000, 3000), catch_preset_vs_unset(3000)
+
+
+# `raise e` of the active exception itself (`chain_exceptions` skips self).
+def raise_e_of_handled(n):
+    none_ctx = 0
+    for _ in range(n):
+        try:
+            raise ValueError("outer")
+        except ValueError as e:
+            try:
+                raise e
+            except ValueError as inner:
+                if inner.__context__ is None:
+                    none_ctx += 1
+    return none_ctx
+
+
+assert raise_e_of_handled(3000) == 3000, raise_e_of_handled(3000)
+
+
+# A context cycle is broken every iteration (`error.py _break_context_cycle`).
+def cycle_broken_every_iter(n):
+    broken = 0
+    for _ in range(n):
+        a = ValueError("a")
+        b = TypeError("b")
+        a.__context__ = b
+        try:
+            raise a
+        except ValueError:
+            try:
+                raise b
+            except TypeError as e:
+                if e.__context__ is a and a.__context__ is None:
+                    broken += 1
+    return broken
+
+
+assert cycle_broken_every_iter(3000) == 3000, cycle_broken_every_iter(3000)
+
+
+def swallow():
+    try:
+        raise ValueError("inner")
+    except ValueError as e:
+        return e
+
+
+def gen_handled_context(n):
+    """Yield swallowed exceptions while this generator's handler is live."""
+    try:
+        raise KeyError("outer")
+    except KeyError:
+        for _ in range(n):
+            yield swallow()
+
+
+# A raise caught while a generator's handler is live must chain that
+# handled exception (`executioncontext.py sys_exc_info` /
+# `_get_topmost_exception`).
+for _ in range(3000):
+    got = list(gen_handled_context(8))
+    assert len(got) == 8
+    for e in got:
+        assert type(e.__context__).__name__ == "KeyError", context_name(e)
+
+
+# The cases above need `threshold=1`. Defect 1 is `t143-ctx2`: a same-frame
+# `//` catch under a live generator must chain `_get_topmost_exception`
+# (`executioncontext.py sys_exc_info`). Default threshold, not a one-shot
+# trace: `plain` / `g` / `outer` / `drive` match that script.
+try:
+    pypyjit.set_param("default")
+except NameError:
+    pass
+
+
+def ctx2_f(i):
+    try:
+        1 // (i - i)
+    except ZeroDivisionError as z:
+        c = z.__context__
+        return 0 if c is None else 1
+
+
+def ctx2_plain(n):
+    s = 0
+    for i in range(n):
+        if i % 4 == 0:
+            try:
+                raise KeyError(i)
+            except KeyError:
+                s += ctx2_f(i) * 10
+        else:
+            s += ctx2_f(i)
+    return s
+
+
+def ctx2_g(n):
+    for i in range(n):
+        if i % 3 == 0:
+            try:
+                raise KeyError(i)
+            except KeyError:
+                yield ctx2_f(i)
+        else:
+            yield ctx2_f(i)
+
+
+def ctx2_outer(n):
+    try:
+        raise IndexError
+    except IndexError:
+        return sum(ctx2_g(n))
+
+
+def ctx2_h(i):
+    try:
+        1 // (i - i)
+    except ZeroDivisionError as z:
+        return type(z.__context__).__name__
+
+
+def ctx2_gen2(n):
+    try:
+        raise LookupError
+    except LookupError:
+        for i in range(n):
+            yield ctx2_h(i)
+
+
+def ctx2_drive(n):
+    out = {}
+    for i in range(n):
+        if i % 2:
+            v = ctx2_h(i)
+        else:
+            v = next(ctx2_gen2(1))
+        out[v] = out.get(v, 0) + 1
+    return sorted(out.items())
+
+
+assert ctx2_plain(20000) == 50000, ctx2_plain(20000)
+assert sum(ctx2_g(20000)) == 6667, sum(ctx2_g(20000))
+assert ctx2_outer(20000) == 20000, ctx2_outer(20000)
+assert ctx2_drive(20000) == [("LookupError", 10000), ("NoneType", 10000)], ctx2_drive(
+    20000
+)
+
+
+# t143-ctx3: compiled `f` must chain a later active handler
+# (`executioncontext.py sys_exc_info`) without baking the first-phase empty
+# GETFIELD.
+def ctx3_f(i):
+    try:
+        1 // (i - i)
+    except ZeroDivisionError as z:
+        c = z.__context__
+        return 0 if c is None else 1
+
+
+def ctx3_phase_empty_then_active(n):
+    s = 0
+    for i in range(n):
+        s += ctx3_f(i)
+    t = 0
+    try:
+        raise KeyError
+    except KeyError:
+        for i in range(n):
+            t += ctx3_f(i)
+    return s, t
+
+
+def ctx3_phase_active_then_empty(n):
+    t = 0
+    try:
+        raise KeyError
+    except KeyError:
+        for i in range(n):
+            t += ctx3_f(i)
+    s = 0
+    for i in range(n):
+        s += ctx3_f(i)
+    return t, s
+
+
+def ctx3_g(n):
+    for i in range(n):
+        yield ctx3_f(i)
+
+
+def ctx3_phase_gen(n):
+    a = sum(ctx3_g(n))
+    try:
+        raise KeyError
+    except KeyError:
+        b = sum(ctx3_g(n))
+    return a, b
+
+
+assert ctx3_phase_empty_then_active(20000) == (0, 20000), ctx3_phase_empty_then_active(
+    20000
+)
+assert ctx3_phase_active_then_empty(20000) == (20000, 0), ctx3_phase_active_then_empty(
+    20000
+)
+assert ctx3_phase_gen(20000) == (0, 20000), ctx3_phase_gen(20000)
+
 print("OK")

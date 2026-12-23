@@ -2,7 +2,7 @@
 # with no handled exception, then reused inside `except KeyError`. The
 # inner ValueError's `__context__` must be that KeyError
 # (`error.py record_context` / `chain_context`). A recording-time skip of
-# the chaining hook leaves `__context__` None on the reused body.
+# `record_context` leaves `__context__` None on the reused body.
 #
 # Warmup contribution is 1 when the first compile sees no context; reuse
 # contribution is 1 when the chain is the KeyError. A mismatch jumps by

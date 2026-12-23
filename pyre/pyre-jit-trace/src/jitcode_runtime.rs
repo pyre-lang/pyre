@@ -1029,17 +1029,40 @@ static BYTECODE_ONLY_TRACE_AD_JITCODE_INDEX: OnceLock<Option<usize>> = OnceLock:
 /// Leaf name is unique in the translated helper closure.
 static EXC_CELL_W_VALUE_JITCODE_INDEX: OnceLock<Option<usize>> = OnceLock::new();
 static FROM_EXC_OBJECT_JITCODE_INDEX: OnceLock<Option<usize>> = OnceLock::new();
-static FROM_RPYEXC_VALUE_JITCODE_INDEX: OnceLock<Option<usize>> = OnceLock::new();
 static LOAD_FAST_FAILED_JITCODE_INDEX: OnceLock<Option<usize>> = OnceLock::new();
 
+static HANDLE_BYTECODE_EXCEPT_OPERATION_ERROR_AD_JITCODE_INDEX: OnceLock<Option<usize>> =
+    OnceLock::new();
 static OPERATION_ERROR_ATTACH_TB_AD_JITCODE_INDEX: OnceLock<Option<usize>> = OnceLock::new();
 static ERROR_FROM_EXC_OBJECT_JITCODE_INDEX: OnceLock<Option<usize>> = OnceLock::new();
 static OPERATION_ERROR_NORMALIZE_JITCODE_INDEX: OnceLock<Option<usize>> = OnceLock::new();
 
+/// `pyopcode.py PyFrame.handle_bytecode`'s `except OperationError` body on the
+/// portal frame: the first `inline_call` of every generated catch preamble.
+pub fn handle_bytecode_except_operation_error_access_directly_jitcode_index() -> Option<usize> {
+    *HANDLE_BYTECODE_EXCEPT_OPERATION_ERROR_AD_JITCODE_INDEX.get_or_init(|| {
+        compute_named_jitcode_index("handle_bytecode_except_operation_error__AccessDirect_None")
+    })
+}
+
+/// The `if attach_tb:` block, nested in
+/// [`handle_bytecode_except_operation_error_access_directly_jitcode_index`].
 pub fn operation_error_attach_tb_access_directly_jitcode_index() -> Option<usize> {
     *OPERATION_ERROR_ATTACH_TB_AD_JITCODE_INDEX.get_or_init(|| {
         compute_named_jitcode_index("handle_operation_error_attach_tb__AccessDirect_None")
     })
+}
+
+/// Whether `index` is one of the exception-edge helpers specialized
+/// AccessDirect on the live virtualizable frame. A plain `fnaddr` call cannot
+/// pass or sync an unforced virtualizable, so a walk that declines one of
+/// them propagates instead of residualizing the call.
+pub fn is_operation_error_access_directly_jitcode(index: usize) -> bool {
+    [
+        handle_bytecode_except_operation_error_access_directly_jitcode_index(),
+        operation_error_attach_tb_access_directly_jitcode_index(),
+    ]
+    .contains(&Some(index))
 }
 
 pub fn error_from_exc_object_jitcode_index() -> Option<usize> {
@@ -1247,16 +1270,6 @@ pub fn from_exc_object_jitcode_index() -> Option<usize> {
 pub fn load_fast_failed_jitcode_index() -> Option<usize> {
     *LOAD_FAST_FAILED_JITCODE_INDEX
         .get_or_init(|| compute_pathed_jitcode_index("pyframe::PyFrame::_load_fast_failed"))
-}
-
-/// `pyopcode.py handle_bytecode` `except MemoryError` then
-/// `handle_asynchronous_error`, else the `except OperationError` wrap.
-/// Portal except landing of `last_exc_value`.
-pub fn from_rpyexc_value_jitcode_index() -> Option<usize> {
-    *FROM_RPYEXC_VALUE_JITCODE_INDEX.get_or_init(|| {
-        compute_pathed_jitcode_index("pyre_interpreter::error::pyerror_from_rpyexc_value_cell")
-            .or_else(|| compute_named_jitcode_index("pyerror_from_rpyexc_value_cell"))
-    })
 }
 
 /// Regular `executioncontext.py call_trace` (`pyframe.py execute_frame`
@@ -4755,6 +4768,21 @@ mod tests {
             Some(attach),
             compute_named_jitcode_index("handle_operation_error_attach_tb")
         );
+        let except = handle_bytecode_except_operation_error_access_directly_jitcode_index()
+            .expect("AD artifact");
+        assert_eq!(
+            Some(except),
+            compute_named_jitcode_index(
+                "handle_bytecode_except_operation_error__AccessDirect_None",
+            )
+        );
+        assert_ne!(
+            Some(except),
+            compute_named_jitcode_index("handle_bytecode_except_operation_error")
+        );
+        assert!(is_operation_error_access_directly_jitcode(except));
+        assert!(is_operation_error_access_directly_jitcode(attach));
+        assert!(!is_operation_error_access_directly_jitcode(from));
     }
 
     #[test]

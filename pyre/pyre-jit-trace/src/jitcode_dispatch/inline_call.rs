@@ -2400,9 +2400,7 @@ pub(crate) fn numbered_helper_callee_must_residualize(
     {
         return false;
     }
-    if crate::jitcode_runtime::operation_error_attach_tb_access_directly_jitcode_index()
-        == Some(callee_index)
-    {
+    if crate::jitcode_runtime::is_operation_error_access_directly_jitcode(callee_index) {
         return false;
     }
     let Some(jc) = crate::jitcode_runtime::get_jitcode_ref_by_index(callee_index) else {
@@ -12616,8 +12614,8 @@ pub(crate) fn walk_translated_builtin_wrapper<Sym: WalkSym>(
         DispatchOutcome::SubRaise { exc, exc_concrete } => {
             if let Some(target) = try_catch_exception_at(code, op.next_pc) {
                 latch_caught_handler_pc(ctx, target);
-                // The helper body's own `walk()` catch already emitted the
-                // context call (`resolve_exception_context`); a second call would duplicate it.
+                // The helper body's own `walk()` catch already recorded
+                // `exc.w_context`; a second store would duplicate it.
                 ctx.set_last_exc_value(exc, exc_concrete);
                 residual_call::discard_residual_pc_advanced(ctx);
                 Ok(Some(super::continue_after_no_driver_finishframe(
@@ -13022,8 +13020,8 @@ fn try_walker_inline_type_call_builtin_init<Sym: WalkSym>(
         DispatchOutcome::SubRaise { exc, exc_concrete } => {
             if let Some(target) = try_catch_exception_at(code, op.next_pc) {
                 latch_caught_handler_pc(ctx, target);
-                // The helper body's own `walk()` catch already emitted the
-                // context call (`resolve_exception_context`); a second call would duplicate it.
+                // The helper body's own `walk()` catch already recorded
+                // `exc.w_context`; a second store would duplicate it.
                 ctx.set_last_exc_value(exc, exc_concrete);
                 residual_call::discard_residual_pc_advanced(ctx);
                 Ok(Some(super::continue_after_no_driver_finishframe(
@@ -13175,8 +13173,8 @@ fn inline_caller_py_pc_from_snapshot<Sym: WalkSym>(
 ///
 /// The pair is written with `SetfieldGc` rather than by calling the enricher:
 /// a call takes the exception as an argument and so forces the allocation the
-/// optimizer had removed, the cost `record_inline_exception_context` records as
-/// doubling the loops that catch without touching the object.  Both slots sit at
+/// optimizer had removed, doubling the loops that catch without touching the
+/// object.  Both slots sit at
 /// one offset for every kind (`W_BaseException` is a single flattened struct), so
 /// the recording kind names the right bytes; only the descr identity the
 /// optimizer aliases on is narrower, as in other exception field stores.
@@ -14549,7 +14547,6 @@ fn finish_resolved_user_call_after_walk<'sess, Sym: WalkSym>(
                     )))
                 } else {
                     latch_caught_handler_pc(ctx, target);
-                    record_inline_exception_context(ctx.trace_ctx, exc, exc_concrete);
                     ctx.set_last_exc_value(exc, exc_concrete);
                     residual_call::discard_residual_pc_advanced(ctx);
                     Ok(Some((DispatchOutcome::Continue, target)))
@@ -27166,6 +27163,9 @@ fn run_inline_call_subwalk<Sym: WalkSym>(
     // before the residualize arms so `AbortMarkerReached` takes the same
     // whole-call residual as `OrthodoxSubWalkTraceUnsupported`.
     let walk = super::specialize::orthodox_helper_subwalk_result(walk);
+    let declines_by_propagating = sub_body
+        .jitcode_index
+        .is_some_and(crate::jitcode_runtime::is_operation_error_access_directly_jitcode);
     match walk {
         // `GuardResumeCoordinateUnavailable` is a decline:
         // `run_codewriter_helper_inline_call` cannot stamp the helper's
@@ -27173,14 +27173,14 @@ fn run_inline_call_subwalk<Sym: WalkSym>(
         // the helper (`do_residual_call`) the same way
         // `try_execute_residual_call_via_executor_inner` does.
         Err(error @ DispatchError::GuardResumeCoordinateUnavailable { .. }) => {
-            // `handle_operation_error_attach_tb__AccessDirect_None` operates on
-            // the live virtualizable frame (`AccessDirect`); cutting and
-            // residualizing it through a plain `fnaddr` call cannot pass or
+            // The exception-edge helpers
+            // (`handle_bytecode_except_operation_error` and its nested
+            // `handle_operation_error_attach_tb`) operate on the live
+            // virtualizable frame (`AccessDirect`); cutting and
+            // residualizing one through a plain `fnaddr` call cannot pass or
             // sync an unforced virtualizable, so a decline must propagate and
             // cancel to blackhole.
-            if sub_body.jitcode_index
-                == crate::jitcode_runtime::operation_error_attach_tb_access_directly_jitcode_index()
-            {
+            if declines_by_propagating {
                 return Err(error);
             }
             // Resume has no coordinate for this subwalk, so the call
@@ -27210,9 +27210,7 @@ fn run_inline_call_subwalk<Sym: WalkSym>(
         Err(error @ DispatchError::OrthodoxSubWalkTraceUnsupported { .. }) => {
             // See the `GuardResumeCoordinateUnavailable` arm above: this
             // `AccessDirect` helper must not be residualized via `fnaddr`.
-            if sub_body.jitcode_index
-                == crate::jitcode_runtime::operation_error_attach_tb_access_directly_jitcode_index()
-            {
+            if declines_by_propagating {
                 return Err(error);
             }
             // `SwitchToBlackhole` unwinds `_interpret`. A deeper helper
@@ -27327,13 +27325,8 @@ fn run_inline_call_subwalk<Sym: WalkSym>(
             {
                 // Same AccessDirect refusal as the decline arms above: a
                 // plain `fnaddr` residual cannot pass the virtualizable.
-                if sub_body.jitcode_index
-                    == crate::jitcode_runtime::operation_error_attach_tb_access_directly_jitcode_index()
-                {
-                    return Err(DispatchError::OrthodoxSubWalkTraceUnsupported {
-                        pc,
-                        symbolic: 0,
-                    });
+                if declines_by_propagating {
+                    return Err(DispatchError::OrthodoxSubWalkTraceUnsupported { pc, symbolic: 0 });
                 }
                 rewind.cut(ctx);
                 residualize_inline_call_via_fnaddr_if_callee(
@@ -29316,16 +29309,21 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                     return Err(error);
                 }
                 Err(DispatchError::SubWalkSuspended { pc }) => {
-                    assert_eq!(
-                        fbw_executed_effect_count(),
-                        self.exchange.step_effect_count,
-                        "sub-walk push occurred after a concrete effect"
-                    );
-                    assert_eq!(
-                        fbw_has_unjournaled_effect(),
-                        self.exchange.step_unjournaled,
-                        "sub-walk push occurred after an unjournaled effect"
-                    );
+                    // `MetaInterp.perform_call` / `newframe` / `ChangeFrame`
+                    // may follow ops already recorded in this `_interpret`
+                    // step (catch-side `record_context` after the raising
+                    // allocations; a nested `inline_call` after a GETFIELD).
+                    // Cutting would drop that IR. A residual CALL preamble
+                    // that asked to be cut is still illegal after an effect.
+                    let after_effect = fbw_executed_effect_count()
+                        != self.exchange.step_effect_count
+                        || fbw_has_unjournaled_effect() != self.exchange.step_unjournaled;
+                    if after_effect {
+                        assert!(
+                            !self.exchange.cut_residual_preamble,
+                            "sub-walk push occurred after a concrete effect"
+                        );
+                    }
                     // Residual first entries may have recorded before
                     // suspend; cut that preamble and reset the heap cache
                     // (`heapcache.py` `HeapCache.reset`: the version bump
@@ -34237,7 +34235,6 @@ pub(crate) fn dispatch_inline_call_dr_kind<Sym: WalkSym>(
         DispatchOutcome::SubRaise { exc, exc_concrete } => {
             if let Some(target) = try_catch_exception_at(code, op.next_pc) {
                 latch_caught_handler_pc(ctx, target);
-                record_inline_exception_context(ctx.trace_ctx, exc, exc_concrete);
                 // `finishframe_exception` hands the handler the exception
                 // the callee raised, concrete shadow included, so a
                 // downstream `raise/r` / `reraise/` in the caller's handler
@@ -34713,7 +34710,6 @@ pub(crate) fn dispatch_inline_call_dir_kind<Sym: WalkSym>(
         DispatchOutcome::SubRaise { exc, exc_concrete } => {
             if let Some(target) = try_catch_exception_at(code, op.next_pc) {
                 latch_caught_handler_pc(ctx, target);
-                record_inline_exception_context(ctx.trace_ctx, exc, exc_concrete);
                 // `finishframe_exception` hands the handler the exception
                 // the callee raised, concrete shadow included, so a
                 // downstream `raise/r` / `reraise/` in the caller's handler
@@ -34946,7 +34942,6 @@ pub(crate) fn dispatch_inline_call_dirf_kind<Sym: WalkSym>(
         DispatchOutcome::SubRaise { exc, exc_concrete } => {
             if let Some(target) = try_catch_exception_at(code, op.next_pc) {
                 latch_caught_handler_pc(ctx, target);
-                record_inline_exception_context(ctx.trace_ctx, exc, exc_concrete);
                 // `finishframe_exception` hands the handler the exception
                 // the callee raised, concrete shadow included, so a
                 // downstream `raise/r` / `reraise/` in the caller's handler

@@ -845,14 +845,17 @@ fn real_main() {
                     "generator_frame_is_finished",
                 ]),
                 // The dispatch jitcode's exception-edge `inline_call` target:
-                // `pyopcode.py PyFrame.handle_operation_error`'s `if attach_tb:`
-                // block. The portal reaches it only through the
-                // `dont_look_inside` `handle_exception_with_context`, so the
-                // portal closure never names this graph.
+                // `pyopcode.py PyFrame.handle_bytecode`'s `except
+                // OperationError` body. The portal calls it on its
+                // `access_directly` frame, so the AccessDirect copy comes from
+                // the portal closure; this seeds the Regular origin that
+                // `FunctionDesc.cachedgraph` copies.
+                // `record_context_on_exception` and
+                // `handle_operation_error_attach_tb` are its callees.
                 majit_translate::CallPath::from_segments([
                     "pyre_interpreter",
                     "eval",
-                    "handle_operation_error_attach_tb",
+                    "handle_bytecode_except_operation_error",
                 ]),
                 majit_translate::CallPath::from_segments([
                     "pyre_interpreter",
