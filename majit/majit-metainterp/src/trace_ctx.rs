@@ -3677,6 +3677,13 @@ impl TraceCtx {
         self.recorder.first_arg_of(opref)
     }
 
+    /// Ref box whose address the recorded `CAST_PTR_TO_INT` `opref` holds, or
+    /// `None` when `opref` is not such a cast.
+    pub fn cast_ptr_to_int_operand_of(&self, opref: OpRef) -> Option<OpRef> {
+        (self.opcode_of(opref)? == OpCode::CastPtrToInt).then_some(())?;
+        self.recorder.first_arg_of(opref)
+    }
+
     /// Number of guard operations recorded so far.  The walker compares
     /// this across a `vable_getfield_*` / `vable_setfield` call to detect
     /// the `_nonstandard_virtualizable` PTR_EQ promote guard those helpers
