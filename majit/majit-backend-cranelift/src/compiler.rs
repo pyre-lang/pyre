@@ -22964,8 +22964,13 @@ impl majit_backend::Backend for CraneliftBackend {
     /// llmodel.py bh_new_with_vtable(sizedescr).
     /// gc_malloc(sizedescr) + write vtable at vtable_offset.
     fn bh_new_with_vtable(&self, sizedescr: &majit_jitcode::jitcode::BhDescr) -> i64 {
-        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-        let inner = unsafe { &*self.inner.get() };
+        // Copy the offsets out and end the GilCell borrow before the
+        // allocation: a minor collection can run finalizers that re-enter
+        // this backend (`incminimark.py` `major_collection_step`).
+        let (vtable_offset, w_class_offset) = {
+            let inner = unsafe { &*self.inner.get() };
+            (inner.vtable_offset, inner.w_class_offset)
+        };
         let size = sizedescr.as_size();
         let vtable = sizedescr.get_vtable();
         let type_id = sizedescr.resolve_gc_tid();
@@ -22977,15 +22982,15 @@ impl majit_backend::Backend for CraneliftBackend {
                 .unwrap_or(std::alloc::Layout::new::<u8>());
             unsafe { std::alloc::alloc_zeroed(layout) }
         };
-        // llmodel.py:780-782 writes the type word at vtable_offset.
-        // The class word uses the same host-configured offset.
+        if ptr.is_null() {
+            // NULL is the fallible result consumed by blackhole.py
+            // `_get_method`; there is no object to stamp.
+            return 0;
+        }
+        // llmodel.py `bh_new_with_vtable` writes the type word at
+        // vtable_offset. The class word uses the same host-configured offset.
         unsafe {
-            majit_backend::write_new_with_vtable_header(
-                ptr,
-                vtable,
-                inner.vtable_offset,
-                inner.w_class_offset,
-            );
+            majit_backend::write_new_with_vtable_header(ptr, vtable, vtable_offset, w_class_offset);
         }
         ptr as i64
     }
