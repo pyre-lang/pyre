@@ -129,6 +129,19 @@ impl GcRefOffsets for crate::dictmultiobject::BytesKey {
     }
 }
 
+impl GcRefOffsets for crate::dictmultiobject::UnicodeKey {
+    const GC_REF_OFFSETS: &'static [usize] = &[0];
+    const NEEDS_WRITE_BARRIER: bool = true;
+
+    fn gc_word(self) -> crate::gc_hook::GCREF {
+        self.0 as crate::gc_hook::GCREF
+    }
+
+    fn with_gc_word(self, word: crate::gc_hook::GCREF) -> Self {
+        crate::dictmultiobject::UnicodeKey(word as crate::pyobject::PyObjectRef)
+    }
+}
+
 impl GcRefOffsets for crate::celldict::StrKey {
     const GC_REF_OFFSETS: &'static [usize] = &[0];
     const NEEDS_WRITE_BARRIER: bool = true;
@@ -234,6 +247,14 @@ entries_gc_type_id!(
     set_bytes_key_pyobject_entries_gc_type_id,
     bytes_key_pyobject_entries_gc_type_id,
     crate::dictmultiobject::BytesKey,
+    crate::pyobject::PyObjectRef
+);
+entries_gc_type_id!(
+    UNICODE_KEY_PYOBJECT_ENTRIES_GC_TYPE_ID,
+    UNICODE_KEY_PYOBJECT_ENTRIES_GC_TYPE_ID_CELL,
+    set_unicode_key_pyobject_entries_gc_type_id,
+    unicode_key_pyobject_entries_gc_type_id,
+    crate::dictmultiobject::UnicodeKey,
     crate::pyobject::PyObjectRef
 );
 entries_gc_type_id!(
@@ -517,6 +538,7 @@ mod tests {
         assert_dummy_is_zero::<crate::pyobject::PyObjectRef>();
         assert_dummy_is_zero::<crate::dictmultiobject::ObjectKey>();
         assert_dummy_is_zero::<crate::dictmultiobject::BytesKey>();
+        assert_dummy_is_zero::<crate::dictmultiobject::UnicodeKey>();
         assert_dummy_is_zero::<crate::identitydict::IdentityKey>();
         assert_dummy_is_zero::<crate::setobject::IdentitySetKey>();
         assert_dummy_is_zero::<crate::celldict::StrKey>();

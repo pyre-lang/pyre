@@ -638,7 +638,8 @@ fn module_dict_entries_get_iff(entries: &ModuleDictEntries, key: &Wtf8) -> bool 
 
 #[majit_macros::look_inside_iff(module_dict_entries_get_iff)]
 pub fn module_dict_entries_get(entries: &ModuleDictEntries, key: &Wtf8) -> Option<PyObjectRef> {
-    entries.get_value(&Wtf8Chars(key))
+    // `StrKey` equality runs no user code.
+    unsafe { entries.getitem(&Wtf8Chars(key)) }
 }
 
 /// `celldict.py _getdictvalue_no_unwrapping_pure` over the interned key.

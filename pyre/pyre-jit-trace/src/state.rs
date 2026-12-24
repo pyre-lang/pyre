@@ -5123,6 +5123,12 @@ fn entries_gcarray_descr_for_type_id(
             V,
         >(array_type_id, packed_cache_key));
     }
+    if is_entry_kv(array_type_id, "UnicodeKey", true) {
+        return Some(entries_gcarray_descr::<
+            pyre_object::dictmultiobject::UnicodeKey,
+            V,
+        >(array_type_id, packed_cache_key));
+    }
     if is_entry_kv(array_type_id, "IdentityKey", true) {
         return Some(entries_gcarray_descr::<
             pyre_object::identitydict::IdentityKey,

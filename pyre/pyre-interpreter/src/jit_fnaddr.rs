@@ -92,6 +92,7 @@ impl ResidualSlot for pyre_object::identitydict::IdentityKey {}
 impl ResidualSlot for pyre_object::setobject::IdentitySetKey {}
 impl ResidualSlot for pyre_object::dictmultiobject::ObjectKey {}
 impl ResidualSlot for pyre_object::dictmultiobject::BytesKey {}
+impl ResidualSlot for pyre_object::dictmultiobject::UnicodeKey {}
 impl ResidualSlot for pyre_object::celldict::StrKey {}
 /// `PyError` is `#[repr(transparent)]` over `NonNull<PyObject>` — one `'r'` word.
 impl ResidualSlot for crate::PyError {}
@@ -595,6 +596,17 @@ extern "C" fn w_module_dict_lookup_object_entries_word(obj: i64, key: i64) -> i6
 extern "C" fn w_dict_lookup_bytes_strategy_word(obj: i64, key: i64) -> i64 {
     unsafe {
         pyre_object::dictmultiobject::w_dict_lookup_bytes_strategy(
+            obj as usize as pyre_object::PyObjectRef,
+            key as usize as pyre_object::PyObjectRef,
+        )
+    }
+    .unwrap_or(pyre_object::PY_NULL) as usize as i64
+}
+
+/// One-word residual ABI for `w_dict_lookup_unicode_strategy`.
+extern "C" fn w_dict_lookup_unicode_strategy_word(obj: i64, key: i64) -> i64 {
+    unsafe {
+        pyre_object::dictmultiobject::w_dict_lookup_unicode_strategy(
             obj as usize as pyre_object::PyObjectRef,
             key as usize as pyre_object::PyObjectRef,
         )
@@ -1458,6 +1470,18 @@ pub mod word_publish {
         }
     }
     impl WordAbi for pyre_object::setobject::IdentitySetKey {
+        type Reg = i64;
+        const IS_WORD: bool = false;
+        /// # Safety
+        /// See [`WordAbi::from_reg`].
+        unsafe fn from_reg(reg: i64) -> Self {
+            Self(reg as usize as pyre_object::PyObjectRef)
+        }
+        fn into_reg(self) -> i64 {
+            self.0 as usize as i64
+        }
+    }
+    impl WordAbi for pyre_object::dictmultiobject::UnicodeKey {
         type Reg = i64;
         const IS_WORD: bool = false;
         /// # Safety
@@ -4834,6 +4858,12 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
     );
     upa1!(
         &mut entries,
+        "pyre_object::dictmultiobject::w_dict_length_unicode_strategy",
+        "pyre_object::w_dict_length_unicode_strategy",
+        pyre_object::dictmultiobject::w_dict_length_unicode_strategy,
+    );
+    upa1!(
+        &mut entries,
         "pyre_object::identitydict::w_dict_length_identity_strategy",
         "pyre_object::w_dict_length_identity_strategy",
         pyre_object::identitydict::w_dict_length_identity_strategy,
@@ -4900,6 +4930,18 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_object::dictmultiobject::w_dict_lookup_bytes_strategy",
         "pyre_object::w_dict_lookup_bytes_strategy",
         w_dict_lookup_bytes_strategy_word,
+    );
+    upa3!(
+        &mut entries,
+        "pyre_object::dictmultiobject::w_dict_store_unicode_strategy",
+        "pyre_object::w_dict_store_unicode_strategy",
+        pyre_object::dictmultiobject::w_dict_store_unicode_strategy,
+    );
+    cpa2!(
+        &mut entries,
+        "pyre_object::dictmultiobject::w_dict_lookup_unicode_strategy",
+        "pyre_object::w_dict_lookup_unicode_strategy",
+        w_dict_lookup_unicode_strategy_word,
     );
     pa0!(
         &mut entries,
@@ -8039,6 +8081,18 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_object::dict_entries_setitem_lookup_done_trampoline",
         pyre_object::dictmultiobject::__majit_call_target_dict_entries_setitem_lookup_done_trampoline,
     );
+    cpa4!(
+        &mut entries,
+        "pyre_object::dictmultiobject::dict_entries_unicode_setitem_lookup_done",
+        "pyre_object::dict_entries_unicode_setitem_lookup_done",
+        pyre_object::dictmultiobject::__majit_call_target_dict_entries_unicode_setitem_lookup_done,
+    );
+    cpa4!(
+        &mut entries,
+        "pyre_object::dictmultiobject::dict_entries_unicode_setitem_lookup_done_trampoline",
+        "pyre_object::dict_entries_unicode_setitem_lookup_done_trampoline",
+        pyre_object::dictmultiobject::__majit_call_target_dict_entries_unicode_setitem_lookup_done_trampoline,
+    );
     upa3!(
         &mut entries,
         "pyre_object::dictmultiobject::dict_entries_insert_object",
@@ -8082,7 +8136,7 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_object::sweep_quasi_immut_field",
         pyre_object::quasiimmut::sweep_quasi_immut_field,
     );
-    // The three typed-storage promotions: `IndexMap` construction and refill
+    // The typed-storage promotions: `IndexMap` construction and refill
     // end to end, so the residual boundary is the whole migration.
     upa1!(
         &mut entries,
@@ -8095,6 +8149,12 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_object::dictmultiobject::w_dict_switch_bytes_to_object_strategy",
         "pyre_object::w_dict_switch_bytes_to_object_strategy",
         pyre_object::dictmultiobject::w_dict_switch_bytes_to_object_strategy,
+    );
+    upa1!(
+        &mut entries,
+        "pyre_object::dictmultiobject::w_dict_switch_unicode_to_object_strategy",
+        "pyre_object::w_dict_switch_unicode_to_object_strategy",
+        pyre_object::dictmultiobject::w_dict_switch_unicode_to_object_strategy,
     );
     upa1!(
         &mut entries,
@@ -9211,6 +9271,21 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         pyre_object::dictmultiobject::BytesKey,
         pyre_object::PyObjectRef,
         pyre_object::dictmultiobject::BytesKeyHash,
+    >(&mut entries);
+    register_rdict_dont_look_inside_inst::<
+        pyre_object::dictmultiobject::UnicodeKey,
+        pyre_object::PyObjectRef,
+        pyre_object::dictmultiobject::UnicodeKeyHash,
+    >(&mut entries);
+    register_rdict_key_word_inst::<
+        pyre_object::dictmultiobject::UnicodeKey,
+        pyre_object::PyObjectRef,
+        pyre_object::dictmultiobject::UnicodeKeyHash,
+    >(&mut entries);
+    register_rdict_setitem_inst::<
+        pyre_object::dictmultiobject::UnicodeKey,
+        pyre_object::PyObjectRef,
+        pyre_object::dictmultiobject::UnicodeKeyHash,
     >(&mut entries);
     register_rdict_dont_look_inside_inst::<
         pyre_object::identitydict::IdentityKey,
@@ -10918,6 +10993,10 @@ pub fn jit_static_int_values() -> Vec<(&'static str, i64)> {
             pyre_object::dictmultiobject::BYTES_DICT_STORAGE_SIZE as i64,
         ),
         (
+            "dictmultiobject::UNICODE_DICT_STORAGE_SIZE",
+            pyre_object::dictmultiobject::UNICODE_DICT_STORAGE_SIZE as i64,
+        ),
+        (
             "identitydict::IDENTITY_DICT_STORAGE_SIZE",
             pyre_object::identitydict::IDENTITY_DICT_STORAGE_SIZE as i64,
         ),
@@ -10936,6 +11015,10 @@ pub fn jit_static_int_values() -> Vec<(&'static str, i64)> {
         (
             "dictmultiobject::BYTES_DICT_STORAGE_ALIGN",
             pyre_object::dictmultiobject::BYTES_DICT_STORAGE_ALIGN as i64,
+        ),
+        (
+            "dictmultiobject::UNICODE_DICT_STORAGE_ALIGN",
+            pyre_object::dictmultiobject::UNICODE_DICT_STORAGE_ALIGN as i64,
         ),
         (
             "identitydict::IDENTITY_DICT_STORAGE_ALIGN",
@@ -12596,15 +12679,27 @@ mod tests {
         let _ = roots.pin_root(pyre_object::w_dict_new());
         let _ = roots.pin_root(pyre_object::w_str_new("issue2506_probe"));
         let _ = roots.pin_root(pyre_object::w_str_new("issue2506_missing"));
+        // `dict_entries_probe_str` and `w_dict_getitem_str_object_strategy_hashed`
+        // read an `ObjectDictStrategy` table; `getitem_str` below reads the
+        // `UnicodeDictStrategy` one.
+        let object_slot = base + 3;
+        let _ = roots.pin_root(pyre_object::w_dict_new());
+        for slot in [base, object_slot] {
+            unsafe {
+                pyre_object::dictmultiobject::w_dict_setitem_str_no_proxy(
+                    roots.get(slot),
+                    "issue2506_probe",
+                    pyre_object::w_none(),
+                );
+            }
+        }
         unsafe {
-            pyre_object::dictmultiobject::w_dict_setitem_str_no_proxy(
-                roots.get(base),
-                "issue2506_probe",
-                pyre_object::w_none(),
+            pyre_object::dictmultiobject::w_dict_switch_unicode_to_object_strategy(
+                roots.get(object_slot),
             );
         }
         let entries =
-            unsafe { pyre_object::dictmultiobject::w_dict_object_storage(roots.get(base)) };
+            unsafe { pyre_object::dictmultiobject::w_dict_object_storage(roots.get(object_slot)) };
         for (slot, key, expected) in [
             (base + 1, "issue2506_probe", pyre_object::w_none()),
             (base + 2, "issue2506_missing", pyre_object::PY_NULL),
@@ -12666,7 +12761,7 @@ mod tests {
             pyre_object::w_none() as i64,
         );
         assert_eq!(
-            hashed_probe(roots.get(base) as i64, name as i64, digest),
+            hashed_probe(roots.get(object_slot) as i64, name as i64, digest),
             pyre_object::w_none() as i64,
         );
         let raw_hashed = pyre_object::dictmultiobject::w_dict_getitem_str_object_strategy_hashed
@@ -12737,6 +12832,14 @@ mod tests {
             (
                 "pyre_object::w_dict_lookup_bytes_strategy",
                 w_dict_lookup_bytes_strategy_word as *const () as usize as i64,
+            ),
+            (
+                "pyre_object::dictmultiobject::w_dict_lookup_unicode_strategy",
+                w_dict_lookup_unicode_strategy_word as *const () as usize as i64,
+            ),
+            (
+                "pyre_object::w_dict_lookup_unicode_strategy",
+                w_dict_lookup_unicode_strategy_word as *const () as usize as i64,
             ),
             (
                 "pyre_object::dictmultiobject::dict_entries_probe_object",
@@ -14399,7 +14502,7 @@ mod tests {
         );
     }
 
-    /// Direct object-key callback items (`space_*` / `unicode_object_key_*`)
+    /// Direct object-key callback items (`space_*`)
     /// bind at the FunDecl path and the crate-stripped alias, as the table
     /// field (`getfunctionptr` / `bytecode_for_address`).
     #[test]
@@ -14415,16 +14518,6 @@ mod tests {
                 "pyre_object::dict_callbacks::space_hash_w",
                 "dict_callbacks::space_hash_w",
                 pyre_object::dict_callbacks::space_hash_w as *const () as usize as i64,
-            ),
-            (
-                "pyre_object::dict_callbacks::unicode_object_key_eq",
-                "dict_callbacks::unicode_object_key_eq",
-                pyre_object::dict_callbacks::unicode_object_key_eq as *const () as usize as i64,
-            ),
-            (
-                "pyre_object::dict_callbacks::unicode_object_key_hash",
-                "dict_callbacks::unicode_object_key_hash",
-                pyre_object::dict_callbacks::unicode_object_key_hash as *const () as usize as i64,
             ),
         ];
         for (qualified, stripped, direct) in items {

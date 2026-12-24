@@ -142,7 +142,7 @@ pub unsafe fn w_dict_lookup_identity_strategy(
     obj: PyObjectRef,
     key: PyObjectRef,
 ) -> Option<PyObjectRef> {
-    identity_storage(obj).get_value(&IdentityKey(key))
+    identity_storage(obj).getitem(&IdentityKey(key))
 }
 
 /// `dictmultiobject.py delitem`'s identity-keyed remove — drop the

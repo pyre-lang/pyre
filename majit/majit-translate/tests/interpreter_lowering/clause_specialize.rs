@@ -45,8 +45,8 @@ fn dict_program_graphs() {
             "_orig_w_dict_lookup_identity_strategy",
             "dict_entries_insert_hashed",
             "dict_entries_value_set_at",
-            "get_value",
             "get_value_with_hash",
+            "getitem",
             "hash",
             "hash_of",
             "ll_dict_hash_of",
@@ -796,7 +796,7 @@ fn check_int_strategy_getitem_calls_hash_of_and_lookup(program: &SemanticProgram
     let mut calls = Vec::new();
     for f in &program.functions {
         if !(f.name.contains("w_dict_lookup_int_strategy")
-            || f.name.contains("get_value")
+            || f.name.contains("getitem")
             || f.name.contains("ll_dict_lookup"))
         {
             continue;
@@ -813,7 +813,7 @@ fn check_int_strategy_getitem_calls_hash_of_and_lookup(program: &SemanticProgram
             let leaf = segments.last().map(String::as_str).unwrap_or("");
             if leaf.contains("hash_of")
                 || leaf.contains("ll_dict_lookup")
-                || leaf.contains("get_value")
+                || leaf.contains("getitem")
             {
                 calls.push(format!(
                     "{} -> {} argc={}",

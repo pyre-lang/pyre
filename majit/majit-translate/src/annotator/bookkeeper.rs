@@ -1423,10 +1423,18 @@ fn constructor_tuple_item_is_object_key(s: &SomeValue) -> bool {
     somevalue_is_object_key_instance(s) || somevalue_is_object_key_ptr(s)
 }
 
-/// Classed `ObjectKey` intern (`rclass.py` `getinstancerepr`) of a
-/// constructor-tuple item. `RDict::get_slot` getattr of the same key
-/// off a GcArray entry is SomePtr; the two cannot union
-/// (`llannotation.py` `pairtype(SomePtr, SomeObject).union`).
+/// `W_Root`-pointer dict key newtypes: `ObjectDictStrategy` stores
+/// `ObjectKey`, `UnicodeDictStrategy` stores `UnicodeKey`. Both are one
+/// GC object pointer, so their items annotate as the same two kinds.
+fn is_object_key_name(name: &str) -> bool {
+    let leaf = name.rsplit("::").next().unwrap_or(name);
+    matches!(leaf, "ObjectKey" | "UnicodeKey")
+}
+
+/// Classed `ObjectKey` / `UnicodeKey` intern (`rclass.py`
+/// `getinstancerepr`) of a constructor-tuple item. `RDict::get_slot`
+/// getattr of the same key off a GcArray entry is SomePtr; the two
+/// cannot union (`llannotation.py` `pairtype(SomePtr, SomeObject).union`).
 fn somevalue_is_object_key_instance(s: &SomeValue) -> bool {
     let SomeValue::Instance(inst) = s else {
         return false;
@@ -1434,13 +1442,11 @@ fn somevalue_is_object_key_instance(s: &SomeValue) -> bool {
     let Some(cd) = inst.classdef.as_ref() else {
         return false;
     };
-    let name = &cd.borrow().name;
-    let leaf = name.rsplit("::").next().unwrap_or(name);
-    leaf == "ObjectKey"
+    is_object_key_name(&cd.borrow().name)
 }
 
-/// `raw_struct_ptr_annotation` intern of `ObjectKey` (`lltype.py`
-/// `Struct._name` leaf). Same two-kind pair as
+/// `raw_struct_ptr_annotation` intern of `ObjectKey` / `UnicodeKey`
+/// (`lltype.py` `Struct._name` leaf). Same two-kind pair as
 /// [`somevalue_is_object_key_instance`]: getattr of a GcArray-item key
 /// is this SomePtr, instantiate setattr is the classed Instance.
 fn somevalue_is_object_key_ptr(s: &SomeValue) -> bool {
@@ -1451,9 +1457,40 @@ fn somevalue_is_object_key_ptr(s: &SomeValue) -> bool {
     else {
         return false;
     };
-    let name = &st._name;
-    let leaf = name.rsplit("::").next().unwrap_or(name);
-    leaf == "ObjectKey"
+    is_object_key_name(&st._name)
+}
+
+/// The classed key newtype of `instance` and the struct `ptr` points at are
+/// the same Rust type. `ObjectKey` and `UnicodeKey` are both one object
+/// pointer, but `Ptr` types union only when they are identical
+/// (`llannotation.py` `pairtype(SomePtr, SomePtr).union`).
+fn object_key_instance_matches_ptr(instance: &SomeValue, ptr: &SomeValue) -> bool {
+    if !somevalue_is_object_key_instance(instance) || !somevalue_is_object_key_ptr(ptr) {
+        return false;
+    }
+    let (SomeValue::Instance(inst), SomeValue::Ptr(ptr)) = (instance, ptr) else {
+        return false;
+    };
+    let (Some(cd), crate::translator::rtyper::lltypesystem::lltype::PtrTarget::Struct(st)) =
+        (inst.classdef.as_ref(), &ptr.ll_ptrtype.TO)
+    else {
+        return false;
+    };
+    same_type_path(&cd.borrow().name, &st._name)
+}
+
+/// Two spellings of one Rust type: equal, or one is the other without its
+/// leading path segments (`dictkey::ObjectKey` and `ObjectKey`).
+fn same_type_path(a: &str, b: &str) -> bool {
+    let mut a = a.rsplit("::");
+    let mut b = b.rsplit("::");
+    loop {
+        match (a.next(), b.next()) {
+            (Some(x), Some(y)) if x == y => {}
+            (Some(_), Some(_)) => return false,
+            _ => return true,
+        }
+    }
 }
 
 /// Classed `PyObject` intern. `w_dict_lookup` setattr of
@@ -1545,7 +1582,7 @@ fn setattr_ptr_matches_intern_instance(intern: &SomeValue, s_obj: &SomeValue) ->
     if somevalue_is_owner_root_guard_instance(intern) {
         return somevalue_is_gcref_ptr(s_obj);
     }
-    somevalue_is_object_key_instance(intern) && somevalue_is_object_key_ptr(s_obj)
+    object_key_instance_matches_ptr(intern, s_obj)
 }
 
 fn somevalue_is_owner_root_guard_instance(s: &SomeValue) -> bool {
@@ -1582,7 +1619,7 @@ fn setattr_instance_matches_intern_ptr(intern: &SomeValue, s_obj: &SomeValue) ->
         return somevalue_is_w_root_instance(s_obj)
             || somevalue_is_owner_root_guard_instance(s_obj);
     }
-    somevalue_is_object_key_ptr(intern) && somevalue_is_object_key_instance(s_obj)
+    object_key_instance_matches_ptr(s_obj, intern)
 }
 
 fn instantiate_field_spelling(
@@ -27109,26 +27146,105 @@ mod tests {
     }
 
     #[test]
+    fn object_key_names_cover_both_object_pointer_dict_keys() {
+        for name in [
+            "ObjectKey",
+            "dictmultiobject::ObjectKey",
+            "UnicodeKey",
+            "pyre_object::dictmultiobject::UnicodeKey",
+        ] {
+            assert!(is_object_key_name(name), "{name}");
+        }
+        // Unwrapped keys are a STR block or an int, not a `W_Root`.
+        for name in [
+            "dictmultiobject::BytesKey",
+            "celldict::StrKey",
+            "dictmultiobject::UnicodeKeyHash",
+        ] {
+            assert!(!is_object_key_name(name), "{name}");
+        }
+    }
+
+    /// `ObjectKey` and `UnicodeKey` are distinct types over the same word, so
+    /// a setattr of one onto the other keeps its own annotation and the
+    /// union reports the mismatch.
+    #[test]
+    fn recast_setattr_pairs_an_object_key_only_with_its_own_struct() {
+        use crate::translator::rtyper::lltypesystem::lltype::{GCREF, LowLevelType, Struct};
+        let bk = bk();
+        let instance = |name: &str| {
+            let host = bk.intern_class_by_qualname(name);
+            SomeValue::Instance(crate::annotator::model::SomeInstance::new(
+                Some(bk.getuniqueclassdef(&host).expect("key classdef")),
+                false,
+                std::collections::BTreeMap::new(),
+            ))
+        };
+        let ptr = |name: &str| {
+            let st = Struct::gc(name, vec![("obj".into(), GCREF.clone())]);
+            crate::translator::rtyper::llannotation::lltype_to_annotation(LowLevelType::Ptr(
+                Box::new(
+                    crate::translator::rtyper::lltypesystem::lltype::Ptr::from_container_type(
+                        LowLevelType::Struct(Box::new(st)),
+                    )
+                    .expect("Ptr of a GcStruct"),
+                ),
+            ))
+        };
+        for key in ["ObjectKey", "UnicodeKey"] {
+            for other in ["ObjectKey", "UnicodeKey"] {
+                let s_instance = instance(&format!("dictmultiobject::{key}"));
+                let s_ptr = ptr(other);
+                assert_eq!(
+                    matches!(
+                        recast_setattr_to_intern_kind(&s_instance, s_ptr.clone()),
+                        SomeValue::Instance(_)
+                    ),
+                    key == other,
+                    "Ptr({other}) onto Instance({key})"
+                );
+                assert_eq!(
+                    matches!(
+                        recast_setattr_to_intern_kind(&s_ptr, s_instance),
+                        SomeValue::Ptr(_)
+                    ),
+                    key == other,
+                    "Instance({key}) onto Ptr({other})"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn struct_root_pass2_drops_force_shell_of_classed_ptr_payload() {
-        // `ObjectKey` intern is SomePtr; constructor setattr writes
+        // `ObjectKey` / `UnicodeKey` intern is SomePtr; constructor setattr writes
         // SomeInstance (`unaryop.py SomeInstance.setattr`). Both positional
         // rows and named rows with the harvested `&` prefix must leave
         // lattice bottom so that constructor setattr can generalize it.
         use crate::front::StructFieldRegistry;
         use crate::translator::rtyper::lltypesystem::lltype::GcKind;
 
-        let inner = "dictkey::ObjectKey";
-        let some = "Option<dictkey::ObjectKey>::Some";
-        for (case, payload_field) in [
-            (
-                "positional",
-                crate::front::semantic::FieldRow::positional("__pos_0", inner),
-            ),
-            (
-                "named reference",
-                crate::front::semantic::FieldRow::named("__pos_0", format!("&{inner}")),
-            ),
-        ] {
+        for (case, inner, some, payload_field) in
+            ["ObjectKey", "UnicodeKey"].into_iter().flat_map(|leaf| {
+                let inner = format!("dictkey::{leaf}");
+                let some = format!("Option<{inner}>::Some");
+                [
+                    (
+                        "positional",
+                        inner.clone(),
+                        some.clone(),
+                        crate::front::semantic::FieldRow::positional("__pos_0", inner.clone()),
+                    ),
+                    (
+                        "named reference",
+                        inner.clone(),
+                        some,
+                        crate::front::semantic::FieldRow::named("__pos_0", format!("&{inner}")),
+                    ),
+                ]
+            })
+        {
+            let (inner, some) = (inner.as_str(), some.as_str());
             let inner_id = majit_ir::descr::StructId::from_canonical(inner);
             let _ids = crate::test_support::register_struct_ids_serialized(
                 std::collections::HashMap::from([(inner.to_string(), Some(inner_id))]),
@@ -27200,10 +27316,10 @@ mod tests {
                 .clone();
             assert!(
                 matches!(payload, SomeValue::Impossible),
-                "{case}: intern Ptr of a classed payload stays lattice bottom, got {payload:?}"
+                "{case} {inner}: intern Ptr of a classed payload stays lattice bottom, got {payload:?}"
             );
             let host = bk.intern_class_by_qualname(inner);
-            let inner_cd = bk.getuniqueclassdef(&host).expect("ObjectKey classdef");
+            let inner_cd = bk.getuniqueclassdef(&host).expect("key newtype classdef");
             let s_inst = SomeValue::Instance(crate::annotator::model::SomeInstance::new(
                 Some(inner_cd),
                 false,

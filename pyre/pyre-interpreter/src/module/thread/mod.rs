@@ -1769,7 +1769,8 @@ mod local_class {
             // `__init__` and reenters this method.
             let existing = {
                 let _guard = self.state_lock.lock();
-                unsafe { dicts_table(self.dicts) }.get_value(&ec_key(ec))
+                // An `IdentityKey` comparison runs no user code.
+                unsafe { dicts_table(self.dicts).getitem(&ec_key(ec)) }
             };
             let w_dict = match existing {
                 Some(w_dict) => w_dict,
