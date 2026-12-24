@@ -7443,7 +7443,8 @@ fn build_jit_driver_pair() -> JitDriverPair {
     );
     // `warmstate.py bound_reached` drops the MetaInterp local; keep only the
     // driver template until the first attempt.
-    d.release_thread_attempts();
+    // SAFETY: `d` was built here and no reference to its attempt was kept.
+    unsafe { d.release_thread_attempts() };
     (d, info)
 }
 
@@ -19461,7 +19462,8 @@ impl<'a> NestedTraceGuard<'a> {
         if !self.parked {
             return;
         }
-        self.driver.restore_nested_trace();
+        // SAFETY: the nested trace is over, and its attempt borrows with it.
+        unsafe { self.driver.restore_nested_trace() };
         if self.restore_walk {
             pyre_jit_trace::trace::restore_walk_end();
             pyre_jit_trace::jitcode_dispatch::restore_walk_tls();
@@ -19486,7 +19488,9 @@ impl Drop for NestedTraceGuard<'_> {
         self.restore_parked_outer();
         // The nested MetaInterp local is gone; drop the idle base the park
         // allocated underneath it (`warmstate.py bound_reached` finally).
-        self.driver.drop_idle_base_attempt();
+        // SAFETY: a caller that runs a portal looks its attempt up again
+        // afterwards, because the base attempt may be gone.
+        unsafe { self.driver.drop_idle_base_attempt() };
     }
 }
 

@@ -4356,7 +4356,9 @@ impl BridgeNestedTraceGuard {
 impl Drop for BridgeNestedTraceGuard {
     fn drop(&mut self) {
         let (driver, _) = crate::eval::driver_pair();
-        driver.restore_nested_trace();
+        // SAFETY: this guard outlives every borrow of the attempt it parked
+        // the outer one for.
+        unsafe { driver.restore_nested_trace() };
         if self.restore_walk {
             pyre_jit_trace::trace::restore_walk_end();
             pyre_jit_trace::jitcode_dispatch::restore_walk_tls();
@@ -4364,7 +4366,9 @@ impl Drop for BridgeNestedTraceGuard {
         }
         // The nested MetaInterp local is gone; drop the idle base the park
         // allocated underneath it (`compile.py _trace_and_compile_from_bridge`).
-        driver.drop_idle_base_attempt();
+        // SAFETY: a caller that runs a portal looks its attempt up again
+        // afterwards, because the base attempt may be gone.
+        unsafe { driver.drop_idle_base_attempt() };
     }
 }
 

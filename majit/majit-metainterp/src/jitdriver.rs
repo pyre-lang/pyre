@@ -2520,11 +2520,14 @@ impl<S: JitState> JitDriver<S> {
         unsafe { &mut *self.ensure_attempt() }
     }
 
-    /// The exclusive token this thread's tracing methods run on.
+    /// The token this thread's tracing methods run on.
     ///
-    /// Make one per operation and never hold two. The borrow checker keeps
-    /// the attempt borrows of one session apart, but not those of two: `&self`
-    /// hands out as many as it is asked for.
+    /// Make one per operation and never use the borrows of two at once.
+    /// Nothing checks that: the borrow checker keeps the attempt borrows of one
+    /// session apart, but `&self` hands out as many sessions as it is asked
+    /// for, and all of them resolve the same attempt. The trace walker still
+    /// makes sessions of its own while its caller's attempt borrow is
+    /// suspended, so a run-time check would reject it.
     ///
     /// An operation that runs guest code can enter a nested portal, whose
     /// operations make sessions of their own below it on the stack. A
@@ -2638,8 +2641,16 @@ impl<S: JitState> JitDriver<S> {
     }
 
     /// Free this driver's attempts on this thread's chain, leaving other
-    /// drivers' attempts linked. Called from thread-exit and tests.
-    pub fn release_thread_attempts(&self) {
+    /// drivers' attempts linked. Driver setup ends with it, so that only the
+    /// shared template remains.
+    ///
+    /// # Safety
+    ///
+    /// The attempts are freed here, not when their last user is done with
+    /// them. No reference into one of this driver's attempts on this thread
+    /// ([`Self::attempt`], [`Self::meta_interp`], [`TracingSession::meta_mut`])
+    /// may be used after the call.
+    pub unsafe fn release_thread_attempts(&self) {
         loop {
             let own = self.find_own_attempt();
             if own.is_null() {
@@ -2658,7 +2669,12 @@ impl<S: JitState> JitDriver<S> {
     /// _trace_and_compile_from_bridge` drop the MetaInterp local when the
     /// attempt returns. Nested park leaves an idle base on the thread word;
     /// compiled run then has nothing for the extra-root walkers to visit.
-    pub fn drop_idle_base_attempt(&self) {
+    ///
+    /// # Safety
+    ///
+    /// No reference into this thread's current attempt of this driver may be
+    /// used after the call, as for [`Self::release_thread_attempts`].
+    pub unsafe fn drop_idle_base_attempt(&self) {
         let current = self.current_attempt_ptr_or_null();
         if current.is_null() {
             return;
@@ -2693,8 +2709,15 @@ impl<S: JitState> JitDriver<S> {
         majit_gc::threadlocal::set_current_trace_attempt(ptr as usize);
     }
 
-    /// Restore the outer attempt parked by [`Self::park_nested_trace`].
-    pub fn restore_nested_trace(&self) {
+    /// Restore the outer attempt parked by [`Self::park_nested_trace`] and
+    /// free the nested one.
+    ///
+    /// # Safety
+    ///
+    /// No reference into the nested attempt may be used after the call, as
+    /// for [`Self::release_thread_attempts`]. References into the outer
+    /// attempt stay valid.
+    pub unsafe fn restore_nested_trace(&self) {
         let current = self.current_attempt_ptr_or_null();
         if current.is_null() || unsafe { !(*current).nested } {
             return;
@@ -2717,8 +2740,8 @@ impl<S: JitState> JitDriver<S> {
     }
 }
 
-/// The trace this thread is recording, as the exclusive token its methods
-/// run on.
+/// The trace this thread is recording, as the token its methods run on.
+/// Exclusive use is the caller's duty, see [`JitDriver::tracing_session`].
 ///
 /// `compile.py _trace_and_compile_from_bridge` and `warmstate.py
 /// bound_reached` create a `MetaInterp` local, and `pyjitpl.py`
@@ -15568,17 +15591,17 @@ mod tests {
         a.park_nested_trace();
         assert_eq!(a.attempt().meta.portal_call_depth, 0);
         assert_eq!(b.attempt().meta.portal_call_depth, 7);
-        a.restore_nested_trace();
+        unsafe { a.restore_nested_trace() };
         assert_eq!(std::ptr::from_ref(a.attempt().meta.as_ref()), a_meta);
         assert_eq!(std::ptr::from_mut(b.attempt_mut()), b_ptr);
 
-        b.drop_idle_base_attempt();
+        unsafe { b.drop_idle_base_attempt() };
         assert_eq!(
             majit_gc::threadlocal::current_trace_attempt(),
             std::ptr::from_mut(a.attempt_mut()) as usize
         );
         drop(b);
-        a.release_thread_attempts();
+        unsafe { a.release_thread_attempts() };
         assert_eq!(majit_gc::threadlocal::current_trace_attempt(), 0);
     }
 
@@ -15727,7 +15750,7 @@ mod tests {
         driver.attempt_mut().meta.last_exc_value.set(0xDEAD);
         driver.attempt_mut().meta.portal_call_depth = 9;
 
-        driver.restore_nested_trace();
+        unsafe { driver.restore_nested_trace() };
         assert_eq!(
             std::ptr::from_ref(driver.attempt().meta.as_ref()),
             outer_metainterp
@@ -15778,7 +15801,7 @@ mod tests {
                     let _gil = majit_gc::rgil::GilGuard::acquire();
                     let d = unsafe { &mut *(driver.0 as *mut JitDriver<CountingDoorState>) };
                     assert_eq!(std::ptr::from_ref(d.meta_interp()) as usize, addr);
-                    d.restore_nested_trace();
+                    unsafe { d.restore_nested_trace() };
                 }
                 majit_gc::gc_sync::gc_thread_die();
                 assert_eq!(majit_gc::threadlocal::current_trace_attempt(), 0);
@@ -15801,7 +15824,7 @@ mod tests {
                     let nested = std::ptr::from_ref(d.meta_interp()) as usize;
                     assert_ne!(nested, b_addr);
                     assert_ne!(nested, a_addr);
-                    d.restore_nested_trace();
+                    unsafe { d.restore_nested_trace() };
                     assert_eq!(std::ptr::from_ref(d.meta_interp()) as usize, b_addr);
                 }
                 majit_gc::gc_sync::gc_thread_die();
@@ -15859,7 +15882,7 @@ mod tests {
             .pending_vable_ptr
             .set(0xbeef as *const u8);
 
-        driver.restore_nested_trace();
+        unsafe { driver.restore_nested_trace() };
         assert!(driver.attempt().meta.compile_tracing.is_some());
         assert!(driver.trace_attempt_in_progress());
         assert_eq!(
@@ -16269,7 +16292,7 @@ mod tests {
 
         driver.attempt_mut().meta.abort_trace_live(false);
         assert!(!driver.is_tracing());
-        driver.restore_nested_trace();
+        unsafe { driver.restore_nested_trace() };
         let mut seen_restored = Vec::new();
         owner.forward(outer_opref, &mut |r| seen_restored.push(*r));
         assert_eq!(seen_restored, vec![ref_a]);
@@ -16302,7 +16325,7 @@ mod tests {
                 slot.0 = 0xB100;
             }
         });
-        driver.restore_nested_trace();
+        unsafe { driver.restore_nested_trace() };
 
         assert_eq!(driver.attempt().meta.last_exc_value.get(), 0xA100);
         assert_eq!(driver.attempt().meta.forced_virtualizable.get(), 0xA100);
@@ -16362,7 +16385,7 @@ mod tests {
 
         let cell = driver.starting_jitcell().expect("attempt marked a cell");
         driver.close_bound_reached_attempt(&cell);
-        driver.restore_nested_trace();
+        unsafe { driver.restore_nested_trace() };
         assert!(driver.attempt().meta.compile_tracing.is_some());
         assert!(driver.attempt().meta.profiler_tracing_active);
         assert!(!driver.is_tracing());
@@ -16468,7 +16491,7 @@ mod tests {
         let cell = driver.starting_jitcell().expect("attempt marked a cell");
         driver.close_bound_reached_attempt(&cell);
         assert!(!driver.is_tracing());
-        driver.restore_nested_trace();
+        unsafe { driver.restore_nested_trace() };
         assert!(driver.is_tracing());
     }
 
@@ -16536,7 +16559,7 @@ mod tests {
         assert!(driver.is_tracing());
         driver.attempt_mut().meta.abort_trace_live(false);
         assert!(!driver.is_tracing());
-        driver.restore_nested_trace();
+        unsafe { driver.restore_nested_trace() };
         assert!(driver.is_tracing());
         assert_eq!(
             driver.attempt().meta.tracing.as_ref().unwrap().num_ops(),
