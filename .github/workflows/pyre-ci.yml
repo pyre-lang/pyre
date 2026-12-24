@@ -22,6 +22,12 @@ on:
       - "scripts/llbc_extract.py"
       - "scripts/prune-ci-target-cache.py"
       - "scripts/test_prune_ci_target_cache.py"
+      - "scripts/check-gc-root-brackets.py"
+      - "scripts/test_check_gc_root_brackets.py"
+      - "scripts/check-rtyper-skip-subjects.py"
+      - "scripts/test_check_rtyper_skip_subjects.py"
+      - "scripts/run-limited.py"
+      - "scripts/test_run_limited.py"
       - ".github/workflows/pyre-ci.yml"
       - ".pre-commit-config.yaml"
   pull_request:
@@ -47,6 +53,12 @@ on:
       - "scripts/llbc_extract.py"
       - "scripts/prune-ci-target-cache.py"
       - "scripts/test_prune_ci_target_cache.py"
+      - "scripts/check-gc-root-brackets.py"
+      - "scripts/test_check_gc_root_brackets.py"
+      - "scripts/check-rtyper-skip-subjects.py"
+      - "scripts/test_check_rtyper_skip_subjects.py"
+      - "scripts/run-limited.py"
+      - "scripts/test_run_limited.py"
       - ".github/workflows/pyre-ci.yml"
       - ".pre-commit-config.yaml"
   workflow_dispatch:
@@ -112,8 +124,12 @@ jobs:
       # synthetic suite cannot answer until the backend build it sits behind
       # has finished.
       run: python3 pyre/check.py --check-headers
-    - name: Test CI target cache pruner
-      run: python3 -m unittest scripts/test_prune_ci_target_cache.py
+    - name: Test the CI scripts
+      run: >-
+        python3 -m unittest
+        scripts/test_prune_ci_target_cache.py
+        scripts/test_check_gc_root_brackets.py
+        scripts/test_check_rtyper_skip_subjects.py
 
   cpyext-abi:
     name: cpyext ABI
@@ -972,6 +988,11 @@ jobs:
       run: |
         "${{ steps.build-dynasm.outputs.llbc-fingerprint-test-bin }}" --ignored
 
+    - name: Test the resource-limited runner (Linux only)
+      # `scripts/run-limited.py` reads `/proc` and needs Linux >= 4.7.
+      if: runner.os == 'Linux'
+      run: python3 -m unittest scripts/test_run_limited.py
+
     - name: Only frame construction accesses PyFrame virtualizable fields without a pointer (Linux only)
       # A red here means a virtualizable field of `PyFrame` is now reached off
       # a non-dereferenced local aggregate somewhere the census does not expect
@@ -1678,12 +1699,13 @@ jobs:
       run: ${{ steps.cpython.outputs.python-path }} pyre/check.py --backend ${{ (runner.os == 'Linux' && matrix.backend == 'dynasm') && 'dynasm,wasm' || matrix.backend }} ${{ runner.os == 'macOS' && '--cranelift-with-modules' || '' }} --build=no
     - name: Run pyre/extra_tests/parity_tests
       # Every script must exit 0 and print "OK" as its last line under CPython
-      # AND under each pyre backend, so a divergence from CPython observable
-      # semantics fails here. check.py has just built this leg's release
-      # binary, so this costs only the per-script process spawns. The `-only`
-      # flag is what holds the leg to that binary: the runner drives whatever
-      # it finds in `target/release`, and a restored Cargo cache can hold the
-      # other backend's binary from a build this job never ran.
+      # AND under each pyre backend, and both must print the same text, so a
+      # divergence from CPython observable semantics fails here. check.py has
+      # just built this leg's release binary, so this costs only the per-script
+      # process spawns. The `-only` flag is what holds the leg to that binary:
+      # the runner drives whatever it finds in `target/release`, and a restored
+      # Cargo cache can hold the other backend's binary from a build this job
+      # never ran.
       #
       # Run it even when check.py above failed. The two gates answer different
       # questions and check.py is the one that goes red on a jitstats drift
@@ -1738,13 +1760,12 @@ jobs:
             gh cache delete "$id" || true
           done
     - name: Run pyre/extra_tests/snippets (gated subset)
-      # The snippet corpus is mostly imported from RustPython and is not all
-      # green, so only the scripts declaring `# pyre-check: gate=1` run here —
-      # the pyre-authored language/builtin gaps, every one of which passes
-      # under CPython and both backends. They live here rather than as
-      # `#[cfg(test)]` cases because CPython is one of the runners: a snippet
-      # that drifts from CPython fails on its own reference, which a Rust test
-      # asserting the same thing cannot notice.
+      # Only the scripts declaring `# pyre-check: gate=1` run here; one that is
+      # not green yet says why with `# pyre-check: ungated: <reason>`. They live
+      # here rather than as `#[cfg(test)]` cases because CPython is one of the
+      # runners and both must print the same text: a snippet that drifts from
+      # CPython fails on its own reference, which a Rust test asserting the
+      # same thing cannot notice.
       #
       # Same `!cancelled()` reasoning as the parity step above.
       if: ${{ !cancelled() && contains(matrix.backend, 'dynasm') }}
@@ -1761,8 +1782,8 @@ jobs:
       # PyPy's own `extra_tests/` tree, run in place through a driver that
       # supplies the pytest names those files use. Only `run.py`'s ENABLED list
       # runs; the rest of the tree needs pytest surface, third-party packages,
-      # or PyPy modules that are not here. Windows selects nothing today and
-      # the runner exits 0 saying so.
+      # or PyPy modules that are not here. A file in which no test ran is a
+      # failure.
       if: contains(matrix.backend, 'dynasm')
       env:
         PYRE_CHECK_PYTHON3: ${{ steps.cpython.outputs.python-path }}
@@ -1934,7 +1955,9 @@ jobs:
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
       with:
         name: rtyper-skip-subjects-${{ runner.os }}-${{ runner.arch }}
-        path: majit/rtyper-skip-subjects.*.txt
+        path: |
+          majit/rtyper-skip-subjects.*.txt
+          majit/abort-markers.*.txt
         retention-days: 7
         if-no-files-found: error
     - name: Print macOS crash reports

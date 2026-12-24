@@ -531,6 +531,8 @@ fn module_gc_types() -> Vec<pyre_interpreter::importing::ModuleGcType> {
     ))]
     module::_cffi_backend::gc_types(&mut types);
     module::_csv::gc_types(&mut types);
+    #[cfg(all(any(unix, windows), feature = "host_env", not(feature = "sandbox")))]
+    module::_ctypes::gc_types(&mut types);
     types
 }
 

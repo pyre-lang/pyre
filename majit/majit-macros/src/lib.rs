@@ -1245,6 +1245,9 @@ fn project_error_handle_ref(ty: &Type) -> Option<(bool, &Type)> {
 /// `&mut []`, and a positive length is `from_raw_parts` / `from_raw_parts_mut`.
 /// A shared object-GcArray slice ([`object_gcarray_param`]) is one `Ref` word
 /// rebuilt here via [`majit_ir::helper_fnaddr::object_gcarray_slice`].
+/// `&[T; N]` / `&mut [T; N]` is one `Ref` word too, the address of a
+/// fixed-size list, rebuilt via [`majit_ir::helper_fnaddr::fixed_list_ref`] /
+/// [`majit_ir::helper_fnaddr::fixed_list_mut`].
 fn helper_arg_from_i64(arg_ident: &Ident, ty: &Type) -> Option<proc_macro2::TokenStream> {
     if is_gc_ref_type(ty) {
         return Some(quote! { #ty((#arg_ident) as usize) });
@@ -1264,6 +1267,17 @@ fn helper_arg_from_i64(arg_ident: &Ident, ty: &Type) -> Option<proc_macro2::Toke
         && let Type::Reference(reference) = ty
     {
         let elem = &reference.elem;
+        if let Type::Array(array) = elem.as_ref() {
+            let (item, len) = (&array.elem, &array.len);
+            let rebuild = if reference.mutability.is_some() {
+                quote! { fixed_list_mut }
+            } else {
+                quote! { fixed_list_ref }
+            };
+            return Some(quote! {
+                unsafe { ::majit_ir::helper_fnaddr::#rebuild::<#item, { #len }>(#arg_ident) }
+            });
+        }
         return if reference.mutability.is_some() {
             Some(quote! { unsafe { &mut *((#arg_ident) as usize as *mut #elem) } })
         } else {
@@ -6384,6 +6398,24 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("__majit_arg_0_len"), "{text}");
+    }
+
+    /// A `[T; N]` argument is the address of a fixed-size list, whose length
+    /// header is not item 0.
+    #[test]
+    fn fixed_array_trampoline_skips_the_length_header() {
+        let func = parse_fn("fn f(xs: &[i64; CAP], out: &mut [i64; CAP]) -> i64 { 0 }");
+        let (_, _, tokens) =
+            emit_helper_call_target_fn(&func, true, None, "dont_look_inside", &[], false)
+                .expect("emit")
+                .expect("trampoline");
+        let text = tokens.to_string();
+        for (rebuild, arg) in [("fixed_list_ref", 0), ("fixed_list_mut", 1)] {
+            let call = format!(
+                ":: majit_ir :: helper_fnaddr :: {rebuild} :: < i64 , {{ CAP }} > (__majit_arg_{arg})"
+            );
+            assert!(text.contains(&call), "{call} in {text}");
+        }
     }
 
     #[test]

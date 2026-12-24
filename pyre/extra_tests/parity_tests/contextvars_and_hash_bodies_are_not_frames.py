@@ -1,4 +1,4 @@
-# pyre-check: pypy-diverges: pins the frameless contextvars and blake2b of a C implementation; pypy3 writes both in Python and shows their frames
+# pyre-check: pypy-diverges[AssertionError]: pins the frameless contextvars and blake2b of a C implementation; pypy3 writes both in Python and shows their frames
 # CPython-suite gap: the suite never installs a tracer around a context switch
 # or a hash update, because on CPython there is nothing there to trace -- both
 # are extension modules in 3.11 and in 3.14 alike.

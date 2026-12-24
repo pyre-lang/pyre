@@ -26,6 +26,11 @@ gate's per-event lines in the channel.
 subjects off.  `--no-build` skips the build and reads the census already
 on disk, for a second look at a reading just taken.
 
+The same census names the graphs whose JitCode is assembled with an
+`abort` marker in place of an operation (`decline::gate::ABORT_MARKER`).
+That set has its own baseline under the same rules and is checked and
+updated by the same run.
+
 The set is read against the corpus it was measured on.  The prepass reads
 `target/llbc/*.ullbc`, and a re-extraction brings interpreter code the
 baseline never saw: its graphs land in this set exactly like a regression
@@ -44,6 +49,7 @@ import pathlib
 import re
 import subprocess
 import sys
+import typing
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 BUILD_DIR = ROOT / "target" / "release" / "build"
@@ -54,6 +60,54 @@ PACKAGE = "pyre-jit-trace"
 # matching would otherwise read as "no graph was skipped", which is the one
 # answer this file exists to make unforgeable.
 GATE = "codewriter::dual_gate_publish_concretetypes"
+
+
+class Ratchet(typing.NamedTuple):
+    """One census gate whose subjects are held to a shrinking list."""
+
+    gate: str
+    # `majit/{stem}.{platform}.txt`
+    stem: str
+    title: str
+    about: tuple[str, ...]
+    # What a listed graph is, after "subject(s) no longer" / "newly".
+    state: str
+    advice: str
+
+
+SKIPS = Ratchet(
+    gate=GATE,
+    stem="rtyper-skip-subjects",
+    title="rtyper skip-subject",
+    about=(
+        "The graphs the two-phase prepass still Skips to the legacy walker.",
+        "Ratcheted by scripts/check-rtyper-skip-subjects.py: a name may",
+        "leave this list, and may not join it.  Empty is the epic's",
+        "done-when.",
+    ),
+    state="Skipped to the legacy walker",
+    advice="Each name is a graph the real rtyper stopped handling. Fix "
+           "the class it landed in, or record it with --update if the "
+           "Skip is intended.",
+)
+
+MARKERS = Ratchet(
+    gate="codewriter::assembled_abort_marker",
+    stem="abort-markers",
+    title="abort-marker",
+    about=(
+        "The graphs whose JitCode holds an `abort` marker in place of an",
+        "operation.  Ratcheted by scripts/check-rtyper-skip-subjects.py: a",
+        "name may leave this list, and may not join it.  A listed graph is",
+        "unsafe: tracing into its marker panics, and a blackhole that reaches",
+        "the marker repeats effects.",
+    ),
+    state="assembled with an abort marker",
+    advice="Lower the operation the marker stands for. A marker is never "
+           "intended.",
+)
+
+RATCHETS = (SKIPS, MARKERS)
 
 # The corpus this set was measured on.  Each crate's `source=` is the hash
 # the STALE check itself compares, so naming the LLBC crates names the
@@ -75,15 +129,22 @@ CENSUS_BANNER = "=== majit decline census [analyze_pipeline]"
 # vocabulary of one hyphenated token, optionally followed by a parenthesised
 # note; a graph name may carry spaces (trait-impl names such as
 # `<impl Trait<..>>`) but not `": "`.
-DECLINE = re.compile(r"^\[decline\] " + re.escape(GATE) + r" (?P<body>.*?): ", re.M)
 CLASS_SUBJECT = re.compile(
     r"(?P<cls>[a-z][a-z0-9-]*(?: \([^)]*\))?) (?P<subject>.+)"
 )
 
+
+def decline_line(gate: str) -> re.Pattern[str]:
+    """Match one `[decline]` line of `gate`; `body` is `{class} {subject}`."""
+    return re.compile(r"^\[decline\] " + re.escape(gate) + r" (?P<body>.*?): ", re.M)
+
+
 # The summary prints a gate header even when its only row is the ACCEPT arm.
 # That makes a genuine zero-Skip run distinguishable from a stale `GATE`
 # spelling that matched no event at all.
-GATE_SUMMARY = re.compile(r"^  " + re.escape(GATE) + r"$", re.M)
+def gate_summary(gate: str) -> re.Pattern[str]:
+    return re.compile(r"^  " + re.escape(gate) + r"$", re.M)
+
 
 # `clause_spec.spec_leaf` names `{leaf}__spec_{readable}_{hash}` or
 # `{leaf}__spec_{hash}`. An AccessDirect copy appends
@@ -144,7 +205,7 @@ def platform_key() -> str:
     return sys.platform
 
 
-def baseline_path() -> pathlib.Path:
+def baseline_path(ratchet: Ratchet = SKIPS) -> pathlib.Path:
     """One file per platform, rather than one file with platform sections.
 
     The value of recording names instead of a count is that a pull request
@@ -153,7 +214,7 @@ def baseline_path() -> pathlib.Path:
     and a platform whose set is absent must read as "never measured here",
     not as an empty set some other platform's run satisfied.
     """
-    return ROOT / "majit" / f"rtyper-skip-subjects.{platform_key()}.txt"
+    return ROOT / "majit" / f"{ratchet.stem}.{platform_key()}.txt"
 
 
 # Where cargo keeps a build script's stderr, relative to BUILD_DIR.  Up to
@@ -235,14 +296,14 @@ def run_build() -> pathlib.Path:
     return stderr_beside(out_dirs[-1])
 
 
-def parse(text: str) -> dict[str, set[str]]:
-    """`class -> {subject}` for every Skip in the census.
+def parse(text: str, gate: str = GATE) -> dict[str, set[str]]:
+    """`class -> {subject}` for every decline of `gate` in the census.
 
-    The caller separately requires [`GATE_SUMMARY`] when this returns empty,
+    The caller separately requires [`gate_summary`] when this returns empty,
     distinguishing a terminal zero-Skip reading from a gate that never ran.
     """
     found: dict[str, set[str]] = {}
-    for m in DECLINE.finditer(text):
+    for m in decline_line(gate).finditer(text):
         body = m.group("body")
         split = CLASS_SUBJECT.fullmatch(body)
         if not split:
@@ -362,18 +423,19 @@ def diff_skip_subjects(
     return sorted(added), sorted(gone), relocated, digest_renamed
 
 
-def write_baseline(header: dict[str, str], got: dict[str, set[str]]) -> None:
+def write_baseline(
+    header: dict[str, str],
+    got: dict[str, set[str]],
+    ratchet: Ratchet = SKIPS,
+) -> None:
     lines = [
-        "# The graphs the two-phase prepass still Skips to the legacy walker.",
-        "# Ratcheted by scripts/check-rtyper-skip-subjects.py: a name may",
-        "# leave this list, and may not join it.  Empty is the epic's",
-        "# done-when.",
+        *(f"# {line}" for line in ratchet.about),
         "# " + " ".join(f"{k}={v}" for k, v in sorted(header.items()) if v),
     ]
     for cls in sorted(got):
         for subject in sorted(got[cls]):
             lines.append(f"{cls}\t{subject}")
-    baseline_path().write_text("\n".join(lines) + "\n")
+    baseline_path(ratchet).write_text("\n".join(lines) + "\n")
 
 
 def main() -> int:
@@ -399,30 +461,40 @@ def main() -> int:
             "  The build script ran with the census off, so this file records "
             "nothing about what was declined."
         )
-    got = parse(census)
-    if not got and not GATE_SUMMARY.search(census):
-        sys.exit(
-            f"error: {stderr_path.relative_to(ROOT)} holds no `[decline] {GATE}` "
-            "line and no summary row for that gate.\n"
-            "  The census ran, but it never observed the dual gate under the "
-            "spelling this checker pins; treating that as zero Skips would hide "
-            "a renamed or unreachable gate."
-        )
+    readings = []
+    for ratchet in RATCHETS:
+        got = parse(census, ratchet.gate)
+        if not got and not gate_summary(ratchet.gate).search(census):
+            sys.exit(
+                f"error: {stderr_path.relative_to(ROOT)} holds no "
+                f"`[decline] {ratchet.gate}` line and no summary row for that "
+                "gate.\n"
+                "  The census ran, but it never observed the gate under the "
+                "spelling this checker pins; treating that as an empty set "
+                "would hide a renamed or unreachable gate."
+            )
+        readings.append((ratchet, got))
+    # Every ratchet reports before the run fails.
+    return max([check(ratchet, got, args.update) for ratchet, got in readings])
 
+
+def check(ratchet: Ratchet, got: dict[str, set[str]], update: bool) -> int:
+    """Compare one reading with its baseline, or record it."""
     corpus, unstamped = corpus_key()
     header = {"corpus": corpus, "platform": platform_key()}
-    baseline_exists, recorded, want = read_baseline()
+    path = baseline_path(ratchet)
+    baseline_exists, recorded, want = read_baseline(path)
 
-    if args.update:
-        write_baseline(header, got)
+    if update:
+        write_baseline(header, got, ratchet)
         total = sum(len(s) for s in got.values())
-        print(f"wrote {baseline_path().relative_to(ROOT)}: {total} subjects in "
+        print(f"wrote {path.relative_to(ROOT)}: {total} subjects in "
               f"{len(got)} classes [{header['platform']}]")
         return 0
 
     if not baseline_exists:
         sys.exit(
-            f"error: {baseline_path().relative_to(ROOT)} does not exist.\n"
+            f"error: {path.relative_to(ROOT)} does not exist.\n"
             "  Seed it from a run on this platform: "
             "python3 scripts/check-rtyper-skip-subjects.py --update"
         )
@@ -441,7 +513,7 @@ def main() -> int:
     # a new subject.
     added, gone, relocated, digest_renamed = diff_skip_subjects(got, want)
 
-    print(f"rtyper skip-subject ratchet [{header['platform']}]: "
+    print(f"{ratchet.title} ratchet [{header['platform']}]: "
           f"{len(flat_got)} subjects, baseline {len(flat_want)}")
     for cls in sorted(set(got) | set(want)):
         now, before = len(got.get(cls, ())), len(want.get(cls, ()))
@@ -467,8 +539,8 @@ def main() -> int:
         )
 
     if relocated:
-        print(f"\n{len(relocated)} subject(s) changed Skip class — still "
-              f"skipped, so not an addition; record with --update:")
+        print(f"\n{len(relocated)} subject(s) changed class — still "
+              f"listed, so not an addition; record with --update:")
         for subject, before, now in relocated[:20]:
             print(f"  - {subject}: {before} -> {now}")
         if len(relocated) > 20:
@@ -476,15 +548,15 @@ def main() -> int:
 
     if digest_renamed:
         print(f"\n{len(digest_renamed)} specialized subject(s) changed digest "
-              f"— still skipped, so not an addition; record with --update:")
+              f"— still listed, so not an addition; record with --update:")
         for stem, (_gcls, gone_name), (_acls, added_name) in digest_renamed[:20]:
             print(f"  - {stem}: {gone_name} -> {added_name}")
         if len(digest_renamed) > 20:
             print(f"  ... and {len(digest_renamed) - 20} more")
 
     if gone:
-        print(f"\n{len(gone)} subject(s) no longer skipped — pay the baseline "
-              f"down with --update:")
+        print(f"\n{len(gone)} subject(s) no longer {ratchet.state} — pay the "
+              f"baseline down with --update:")
         for cls, subject in gone[:20]:
             print(f"  - {cls}: {subject}")
         if len(gone) > 20:
@@ -493,8 +565,7 @@ def main() -> int:
     if added:
         label = ("FAIL — additions this run cannot attribute"
                  if moved else "FAIL")
-        print(f"\n{label} — {len(added)} graph(s) newly Skipped to the legacy "
-              f"walker:")
+        print(f"\n{label} — {len(added)} graph(s) newly {ratchet.state}:")
         for cls, subject in added[:40]:
             print(f"  - {cls}: {subject}")
         if len(added) > 40:
@@ -504,12 +575,10 @@ def main() -> int:
                   "attribute these, or refresh the baseline: "
                   "python3 scripts/check-rtyper-skip-subjects.py --update")
             return 1
-        print("  Each name is a graph the real rtyper stopped handling. Fix "
-              "the class it landed in, or record it with --update if the "
-              "Skip is intended.")
+        print(f"  {ratchet.advice}")
         return 1
 
-    print("\nOK — no graph newly Skipped.")
+    print(f"\nOK — no graph newly {ratchet.state}.")
     return 0
 
 

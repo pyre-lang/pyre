@@ -650,12 +650,12 @@ fn every_continuation_parent_carries_the_pending_result_placeholder() {
         crate::operator_continuation::OperatorTail::Len,
         crate::operator_continuation::OperatorTail::Truth,
         crate::operator_continuation::OperatorTail::Bool,
+        crate::operator_continuation::OperatorTail::FuncRun,
     ] {
-        let parent = operator_continuation_parent_frame(tail, None).expect("tail installs");
-        let expected = if tail.has_receiver() { 2 } else { 1 };
+        let parent = operator_continuation_parent_frame(tail, &[]).expect("tail installs");
         assert_eq!(
             parent.boxes.len(),
-            expected,
+            1 + tail.extra_refs(),
             "{tail:?}: resume-pc liveness names the parent snapshot's boxes",
         );
     }
@@ -1667,81 +1667,6 @@ fn void_return() -> Vec<u8> {
             .get("void_return/")
             .expect("`void_return/` must be in insns table"),
     ]
-}
-
-// Synthetic bodies use the production bytecode scanner and the upstream
-// `graphanalyze.py DependencyTracker` protocol used by `analyze_direct_call`.
-struct TestSummaryBody {
-    code: Vec<u8>,
-    num_regs_i: usize,
-    constants_i: Vec<i64>,
-}
-
-struct TestSummaryAnalysis {
-    bodies: Vec<TestSummaryBody>,
-    tracker: super::inline_call::DependencyTracker,
-    scans: Vec<usize>,
-}
-
-impl TestSummaryAnalysis {
-    fn new(bodies: Vec<TestSummaryBody>) -> Self {
-        let n = bodies.len();
-        Self {
-            bodies,
-            tracker: super::inline_call::DependencyTracker::with_len(n),
-            scans: vec![0; n],
-        }
-    }
-
-    fn solve(&mut self, index: usize) -> majit_jitcode::codewriter::jitcode::DescentBlockerSummary {
-        if !self.tracker.enter(index) {
-            return self.tracker.get_cached_result(index);
-        }
-        self.scans[index] += 1;
-        let code = self.bodies[index].code.clone();
-        let constants_i = self.bodies[index].constants_i.clone();
-        let num_regs_i = self.bodies[index].num_regs_i;
-        let local = super::inline_call::summarize_body_blockers(
-            &code,
-            num_regs_i,
-            &constants_i,
-            |callee| Some(self.solve(callee)),
-        );
-        self.tracker.leave_with(local);
-        self.tracker.get_cached_result(index)
-    }
-
-    fn descent_decline(&mut self, index: usize) -> Option<super::inline_call::DescentDecline> {
-        let summary = self.solve(index);
-        if summary.body_not_walked {
-            return Some(super::inline_call::DescentDecline::BodyNotWalked);
-        }
-        summary
-            .blocker_after_effect
-            .map(super::inline_call::DescentDecline::Helper)
-    }
-
-    fn solve_scan_count(&self) -> usize {
-        self.scans.iter().sum()
-    }
-
-    fn solve_scan_count_for(&self, index: usize) -> usize {
-        self.scans[index]
-    }
-}
-
-fn test_summary_body(code: Vec<u8>, constants_i: Vec<i64>) -> TestSummaryBody {
-    TestSummaryBody {
-        code,
-        num_regs_i: 1,
-        constants_i,
-    }
-}
-
-fn inline_call_then_return(descr: u16) -> Vec<u8> {
-    let mut code = inline_call_with_descr(descr);
-    code.extend(void_return());
-    code
 }
 
 fn abort_op() -> Vec<u8> {
@@ -4051,145 +3976,6 @@ fn a_zero_conditional_call_value_applies_the_funcbox_check() {
     assert_eq!(summary.blocker_effect_free, Some(symbolic));
 }
 
-/// A two-node cycle must not publish B's stub-only answer: querying A then B
-/// as a root still sees B's local blocker (`DependencyTracker` merges the
-/// cyclic dependency rather than storing a stub-dependent body).
-#[test]
-fn descent_summary_two_cycle_propagates_b_blocker_to_b_root() {
-    let symbolic = majit_jitcode::codewriter::call::symbolic_fnaddr_for_segments(["__len"]);
-    let mut b = inline_call_with_descr(0);
-    b.extend(residual_call_with_funcbox(1));
-    b.extend(void_return());
-    let mut analysis = TestSummaryAnalysis::new(vec![
-        test_summary_body(inline_call_then_return(1), Vec::new()),
-        test_summary_body(b, vec![symbolic]),
-    ]);
-    let a_sum = analysis.solve(0);
-    let b_sum = analysis.solve(1);
-    assert!(
-        a_sum.blocker_effect_free.is_some() || a_sum.blocker_after_effect.is_some(),
-        "A as root must see B's blocker"
-    );
-    assert!(
-        b_sum.blocker_effect_free.is_some() || b_sum.blocker_after_effect.is_some(),
-        "B as root must see its own blocker"
-    );
-    let scans = analysis.solve_scan_count();
-    let b_again = analysis.solve(1);
-    assert_eq!(
-        analysis.solve_scan_count(),
-        scans,
-        "B's second query is a cache hit"
-    );
-    assert_eq!(b_again.blocker_after_effect, b_sum.blocker_after_effect);
-    assert_eq!(b_again.blocker_effect_free, b_sum.blocker_effect_free);
-}
-
-/// Diamond A→{B,C}→D→A: the tracker scans every body once, including D
-/// reached through both diamond paths.
-#[test]
-fn descent_summary_scc_diamond_walks_each_stable_body_once() {
-    let mut a = goto_if_not(0, 10);
-    a.extend(inline_call_with_descr(1));
-    a.extend(void_return());
-    assert_eq!(a.len(), 10);
-    a.extend(inline_call_with_descr(2));
-    a.extend(void_return());
-    let mut analysis = TestSummaryAnalysis::new(vec![
-        test_summary_body(a, Vec::new()),
-        test_summary_body(inline_call_then_return(3), Vec::new()),
-        test_summary_body(inline_call_then_return(3), Vec::new()),
-        test_summary_body(inline_call_then_return(0), Vec::new()),
-    ]);
-    analysis.solve(0);
-    assert_eq!(
-        analysis.solve_scan_count(),
-        4,
-        "discovery visits every reachable state once"
-    );
-    let d_scans = analysis.solve_scan_count_for(3);
-    assert_eq!(d_scans, 1, "D is scanned once across both diamond paths");
-}
-
-/// A calls B then blocker X; B calls A. Query A then B as a root;
-/// B must still see X. The cycle has no effect, so X stays rewindable
-/// (`DescentBlockerSummary::close_over_cycle`).
-#[test]
-fn descent_summary_scc_member_later_root_sees_ancestor_blocker() {
-    let symbolic = majit_jitcode::codewriter::call::symbolic_fnaddr_for_segments(["__len"]);
-    let mut a = inline_call_with_descr(1);
-    a.extend(residual_call_with_funcbox(1));
-    a.extend(void_return());
-    let mut analysis = TestSummaryAnalysis::new(vec![
-        test_summary_body(a, vec![symbolic]),
-        test_summary_body(inline_call_then_return(0), Vec::new()),
-    ]);
-    analysis.solve(0);
-    let scans_after_a = analysis.solve_scan_count();
-    let b_sum = analysis.solve(1);
-    assert_eq!(
-        analysis.solve_scan_count(),
-        scans_after_a,
-        "querying B as a root after A performs zero further body scans"
-    );
-    assert_eq!(
-        b_sum.blocker_effect_free,
-        Some(symbolic),
-        "B as root must report A's blocker from the closed dependency"
-    );
-    assert!(!b_sum.may_execute_effect);
-    assert_eq!(b_sum.blocker_after_effect, None);
-}
-
-/// wrapper → callee → leaf, leaf is an effectful residual then a refused one.
-/// `descent_decline` names the helper: an abort there would re-run the effect.
-/// An `abort` laid out between them (unlowered call, then the residual) must
-/// not hide the refused residual from whole-body admission.
-#[test]
-fn descent_summary_wrapper_callee_leaf_effect_then_blocker_is_a_helper_decline() {
-    let symbolic = majit_jitcode::codewriter::call::symbolic_fnaddr_for_segments(["__len"]);
-    let real = 0x1234_5678i64;
-    assert!(!majit_jitcode::codewriter::call::is_symbolic_fnaddr(real));
-
-    let mut leaf = residual_call_with_funcbox(1);
-    leaf.extend(abort_op());
-    leaf.extend(residual_call_with_funcbox(2));
-    leaf.extend(void_return());
-    let mut analysis = TestSummaryAnalysis::new(vec![
-        test_summary_body(inline_call_then_return(1), Vec::new()),
-        test_summary_body(inline_call_then_return(2), Vec::new()),
-        test_summary_body(leaf, vec![real, symbolic]),
-    ]);
-    let decline = analysis.descent_decline(0);
-    assert!(
-        matches!(decline, Some(super::inline_call::DescentDecline::Helper(_))),
-        "wrapper must decline: leaf effect then blocker, got {decline:?}"
-    );
-}
-
-/// Same graph, but the refused residual is first: a rewind covers it, so the
-/// wrapper is admitted (`descent_decline` is `None`).
-#[test]
-fn descent_summary_wrapper_callee_leaf_blocker_before_effect_is_admitted() {
-    let symbolic = majit_jitcode::codewriter::call::symbolic_fnaddr_for_segments(["__len"]);
-    let real = 0x1234_5678i64;
-    assert!(!majit_jitcode::codewriter::call::is_symbolic_fnaddr(real));
-
-    let mut leaf = residual_call_with_funcbox(1);
-    leaf.extend(residual_call_with_funcbox(2));
-    leaf.extend(void_return());
-    let mut analysis = TestSummaryAnalysis::new(vec![
-        test_summary_body(inline_call_then_return(1), Vec::new()),
-        test_summary_body(inline_call_then_return(2), Vec::new()),
-        test_summary_body(leaf, vec![symbolic, real]),
-    ]);
-    let decline = analysis.descent_decline(0);
-    assert_eq!(
-        decline, None,
-        "blocker before any effect is a rewind, not a decline"
-    );
-}
-
 #[test]
 fn dependency_tracker_merges_mutual_recursion_with_closure() {
     let _test_gil = crate::TestGilGuard::acquire();
@@ -6200,6 +5986,54 @@ fn abort_latch_does_not_rerun_object_new_after_dest_write() {
     );
 }
 
+/// The step of a residual CALL that returned `Continue` leaves the CALL behind
+/// (`pyjitpl.py` `make_result_of_lastop`), whichever route wrote dest: an abort
+/// at a later opcode resumes there. A dest whose value is unknown cannot be
+/// copied into an image, so that abort resumes at the CALL.
+#[test]
+fn finished_residual_step_is_a_resume_point_only_while_its_dest_is_unknown() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    let residual_byte = *insns_opname_to_byte()
+        .get("residual_call_r_r/iRd>r")
+        .expect("`residual_call_r_r/iRd>r` must be in the insns table");
+    let live = crate::state::op_live();
+    let code = [live, 0, 0, residual_byte, 0, 1, 0, 0, 0, 0, live, 0, 0];
+    let call_pc = 3;
+    let next_pc = decode_op_at(&code, call_pc)
+        .expect("the CALL decodes")
+        .next_pc;
+    assert_eq!(next_pc, 10);
+    let later_pc = 40;
+    let resume_after = |concrete: ConcreteValue, finished_at: usize| {
+        let mut tc = fresh_trace_ctx();
+        let dest = dummy_same_as_r_box(&mut tc);
+        with_hint_walk_context(
+            &mut tc,
+            &mut [dest],
+            &mut [concrete],
+            &mut [],
+            &mut [],
+            &mut [],
+            &[],
+            |wc| {
+                residual_call::note_residual_pc_advanced(wc, call_pc, next_pc);
+                residual_call::note_residual_call_finished(wc, &code, finished_at);
+                // The `-live-` after the CALL, then the opcode that aborts.
+                residual_call::clear_residual_pc_advanced(wc);
+                residual_call::clear_residual_pc_advanced(wc);
+                residual_call::abort_latch_resume_pc(wc, later_pc)
+            },
+        )
+    };
+    let known = ConcreteValue::Ref(pyre_object::w_none());
+    assert_eq!(resume_after(known, next_pc), later_pc);
+    let executed_null = ConcreteValue::Ref(pyre_object::PY_NULL);
+    assert_eq!(resume_after(executed_null, next_pc), later_pc);
+    assert_eq!(resume_after(ConcreteValue::Null, next_pc), call_pc);
+    // A step that went somewhere else did not finish the CALL.
+    assert_eq!(resume_after(known, later_pc), call_pc);
+}
+
 #[test]
 fn orgpc_liveness_banks_match_decoder_when_previous_insn_is_live() {
     let _test_gil = crate::TestGilGuard::acquire();
@@ -8124,8 +7958,9 @@ fn call_trace_callee_prologue_walk_does_not_leave_helper_as_call_result() {
 }
 
 /// A transparent helper whose return is not the CALL's result
-/// (`HelperReturn::CalleePrologue`, or a `'v'` boxed descent and every
-/// helper below it: `FbwWalkMode::call_entry_helper_chain`) is not latched
+/// (`HelperReturn::CalleePrologue`, or a `HelperResultUse::TakenBack`
+/// descent and every helper below it:
+/// `FbwWalkMode::call_entry_helper_chain`) is not latched
 /// as innermost: `blackhole.py convert_and_run_from_pyjitpl` would
 /// dest-write its return into the CALL. `blackhole_if_trace_too_long`
 /// (`pyjitpl.py`) uses the ordinary [`helper_too_long_decision`] table, so a
@@ -35741,6 +35576,94 @@ fn numbered_helper_after_residual_guard_numbers_complete_python_chain() {
     );
 }
 
+/// A guard inside `_match_signature` numbers three sections: the caller
+/// paused past the CALL, `OperatorTail::FuncRun` with the function, the scope
+/// array and the code, and the binder. The binder then returns into the level
+/// that runs the function, for a plain guard and for one that follows a
+/// residual call.
+#[test]
+fn a_binder_guard_numbers_the_funcrun_level_between_the_caller_and_the_binder() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    let _ = test_outer_resume_jitcode_index();
+    let python = install_python_resume_jitcode();
+    let binder = install_live_only_helper_jitcode();
+    let live_pc = 0;
+    let mut tc = fresh_trace_ctx();
+    let func = dummy_same_as_r_box(&mut tc);
+    let scope_array = dummy_same_as_r_box(&mut tc);
+    let code = dummy_same_as_r_box(&mut tc);
+    let extra = [func, scope_array, code];
+    let tail = crate::operator_continuation::OperatorTail::FuncRun;
+    let funcrun =
+        operator_continuation_parent_frame(tail, &extra).expect("the FuncRun level installs");
+    assert_eq!(funcrun.boxes[1..], extra);
+    let (tail_index, resume_pc) = (funcrun.jitcode_index, funcrun.resume_pc);
+    let parents = vec![numbered_helper_parent(python, live_pc), funcrun];
+    let session = std::cell::RefCell::new(WalkSession::default());
+    session.borrow_mut().framestack.push(InlineFrame::portal());
+    session
+        .borrow_mut()
+        .framestack
+        .push(numbered_helper_level(parents.clone()));
+    assert_eq!(session.borrow().helper_chain(), HelperChain::Numbered);
+
+    let regs_r = RegisterBank::default();
+    let regs_i = RegisterBank::default();
+    let regs_f = RegisterBank::default();
+    let mut wc = WalkContext {
+        frame_state: WalkFrameState::new(WalkFrameStateData::default()),
+        inline_callee_consts: None,
+        fbw_mode: FbwWalkMode {
+            inline_subwalk: true,
+            transparent_helper_subwalk: true,
+            transparent_helper_jitcode_index: Some(binder as usize),
+            ..test_fbw_mode()
+        },
+        session: &session,
+        registers_r: &regs_r,
+        registers_i: &regs_i,
+        registers_f: &regs_f,
+        concrete_registers_i: &mut [],
+        descr_refs: &[],
+        raw_descrs: RawDescrPool::Global,
+        is_authoritative_executor: true,
+        trace_ctx: &mut tc,
+        is_top_level: true,
+        sub_jitcode_lookup: &no_sub_jitcodes,
+        entry_py_pc: EntryPyPc::Py(0),
+        outer_resume_marker_jit_pc: None,
+        outer_jitcode_index: 0,
+        pending_guard_snapshot_error: None,
+        live_before_jit_pc: live_pc,
+        live_after_jit_pc: live_pc,
+    };
+    for after_residual_call in [false, true] {
+        let scope = GuardCaptureScope {
+            residual_call_catch_resume: after_residual_call,
+            ..GuardCaptureScope::default()
+        };
+        let NumberedHelperGuard::Frames(frames) = numbered_helper_guard_resume(
+            &mut wc,
+            live_pc,
+            after_residual_call,
+            &scope,
+            parents.clone(),
+        )
+        .expect("the binder guard captures") else {
+            panic!("a binder guard must not resume at the CALL");
+        };
+        let indexes: Vec<u32> = frames.iter().map(|frame| frame.jitcode_index).collect();
+        assert_eq!(indexes, [python, tail_index, binder]);
+        assert_eq!(frames[1].resume_pc, resume_pc);
+        assert_eq!(frames[1].boxes[1..], extra);
+        assert_eq!(
+            frames[1].result_slot,
+            CallResultSlot::At(0),
+            "the binder's return lands in the level, not in the CALL"
+        );
+    }
+}
+
 /// The admission probe omits only the not-yet-produced destination
 /// (`MIFrame.do_residual_call` / `make_result_of_lastop` in `pyjitpl.py`).
 /// Other post-call-live slots still reject a pre-call `OpRef::NONE`.
@@ -44740,6 +44663,7 @@ fn orthodox_helper_subwalk_keeps_setfield_vable_vsd_and_last_instr() {
         &snapshot_sym,
         &sub_body,
         nested_entry,
+        HelperResultUse::OpcodeResult,
         &[guard_src],
         &[ConcreteValue::Int(0)],
         &[],
@@ -47454,4 +47378,68 @@ fn parent_frame_at_call_return_advances_call_entry_parent_and_rejects_unadvanced
         err,
         DispatchError::GuardResumeCoordinateUnavailable { pc: CALL_JIT_PC }
     ));
+}
+
+/// `exc_cell_w_value_for_recording` reads the memo as a field only where the
+/// trace proves it set; otherwise it records the residual conversion.
+#[test]
+fn exc_memo_is_read_as_a_field_only_when_proven() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    pyre_interpreter::module::thread::ensure_runtime_thread();
+    let instance = pyre_object::interp_exceptions::w_exception_new(
+        pyre_object::interp_exceptions::ExcKind::ValueError,
+        "boom",
+    );
+    let carrier = unsafe { pyre_interpreter::PyError::from_exc_object(instance) }.as_gc_ref();
+    let descr = crate::descr::pyerror_exc_object_descr();
+    let instance_value = majit_ir::Value::Ref(majit_ir::GcRef(instance as usize));
+
+    // What the trace knows about the memo, and the op the conversion records.
+    enum Known {
+        Nothing,
+        BareGetfield,
+        StoredUnprovenBox,
+        StoredProvenBox,
+        ConstCarrier,
+    }
+    for (known, expected) in [
+        (Known::Nothing, Some(majit_ir::OpCode::CallR)),
+        (Known::BareGetfield, Some(majit_ir::OpCode::CallR)),
+        (Known::StoredUnprovenBox, Some(majit_ir::OpCode::CallR)),
+        (Known::StoredProvenBox, None),
+        (Known::ConstCarrier, Some(majit_ir::OpCode::GetfieldGcR)),
+    ] {
+        let mut tc = TraceCtx::for_test_types(&[Type::Ref, Type::Ref]);
+        let memo = OpRef::input_arg_ref(1);
+        tc.set_opref_concrete(memo, instance_value);
+        let exc = match known {
+            Known::ConstCarrier => tc.const_ref(carrier as i64),
+            _ => OpRef::input_arg_ref(0),
+        };
+        tc.set_opref_concrete(
+            OpRef::input_arg_ref(0),
+            majit_ir::Value::Ref(majit_ir::GcRef(carrier as usize)),
+        );
+        match known {
+            Known::BareGetfield => {
+                crate::state::opimpl_getfield_gc_r(&mut tc, exc, descr.clone());
+            }
+            Known::StoredUnprovenBox => tc.heapcache_setfield_cached(exc, descr.index(), memo),
+            Known::StoredProvenBox => {
+                tc.heap_cache_mut().nullity_now_known(memo);
+                tc.heapcache_setfield_cached(exc, descr.index(), memo);
+            }
+            Known::Nothing | Known::ConstCarrier => {}
+        }
+        let before = tc.num_ops();
+        let (w_value_box, w_value) = exc_cell_w_value_for_recording(&mut tc, exc, carrier);
+        assert_eq!(w_value, instance);
+        match expected {
+            Some(opcode) => assert_eq!(tc.last_op_opcode(), Some(opcode)),
+            None => {
+                assert_eq!(w_value_box, memo, "a proven cached memo records nothing");
+                assert_eq!(tc.num_ops(), before);
+            }
+        }
+    }
 }

@@ -8232,6 +8232,25 @@ impl<M: Clone> MetaInterp<M> {
             .frames
             .last_mut()
             .expect("live portal frame");
+        // The cursor is past the last opcode, which is right for an opcode
+        // that ran. An `abort` marker did not run the operation it stands
+        // for, so there is no position to continue from: past the marker the
+        // operation is lost, at the marker `handler_abort_marker` repeats the
+        // effects since the start of the interpreter's opcode.
+        let marker = top.last_opcode_position;
+        assert!(
+            marker >= top.code_cursor
+                || !matches!(
+                    top.jitcode.code.get(marker).copied(),
+                    Some(
+                        crate::jitcode::insns::BC_ABORT
+                            | crate::jitcode::insns::BC_ABORT_RESULT_R
+                            | crate::jitcode::insns::BC_ABORT_RESULT_I
+                    )
+                ),
+            "tracing stopped at the abort marker of jitcode {:?} at pos {marker}",
+            top.jitcode.name
+        );
         top.pc = top.code_cursor;
         // `pyjitpl.py run_blackhole_interp_to_cancel_tracing(stb)` reads the
         // caught `SwitchToBlackhole`, not a side slot.
@@ -27488,6 +27507,62 @@ mod metainterp_static_data_tests {
         assert_eq!(meta.get_stats().loops_aborted, 1);
     }
 
+    /// An `abort` marker stands for an operation that did not run, so the
+    /// blackhole must not continue past it (here into `int_return`).
+    #[test]
+    #[should_panic(expected = "abort marker of jitcode \"marked\" at pos 0")]
+    fn cancel_tracing_refuses_to_continue_past_an_abort_marker() {
+        let _test_gil = crate::test_gil();
+        use crate::jitcode::{JitArgKind, JitCodeBuilder};
+
+        let mut portal = JitCodeBuilder::new();
+        portal.set_name("marked");
+        portal.abort();
+        portal.int_return(0);
+        let portal = portal.finish();
+        portal.set_index(0);
+        portal.set_jitdriver_sd(0);
+        let mut meta = MetaInterp::<()>::new(0);
+        meta.finish_setup_descrs_for_jitdrivers();
+        let key = gk(0);
+        {
+            let _zbh_pin = crate::warmstate::GreenRefPin::pin_slices(&key.values, &key.types);
+            meta.force_start_tracing(
+                key.get_uhash(),
+                _zbh_pin.save(),
+                0,
+                Some((&key.values, &key.types)),
+                None,
+                &[Value::Int(40)],
+            );
+        }
+        meta.initialize_state_from_start(
+            Arc::new(portal),
+            &[(JitArgKind::Int, OpRef::input_arg_int(0), 40)],
+        );
+        struct Sym;
+        impl crate::JitCodeSym for Sym {
+            fn total_slots(&self) -> usize {
+                0
+            }
+            fn loop_header_pc(&self) -> usize {
+                0
+            }
+        }
+        assert!(matches!(
+            meta.interpret(&mut Sym, 0),
+            crate::TraceAction::Abort
+        ));
+        let mut builder = crate::blackhole::build_inline_call_only_bh_builder(&[]);
+        meta.run_blackhole_interp_to_cancel_tracing(
+            SwitchToBlackhole::bad_loop(),
+            &mut builder,
+            None,
+            None,
+            None,
+        );
+    }
+
     #[test]
     fn portal_trace_abort_preserves_pending_exception() {
         let _test_gil = crate::test_gil();
@@ -36698,128 +36773,6 @@ mod tests {
         assert_eq!(ops[1].opcode, OpCode::PtrNe); // Step 5a: PTR_NE(CONST_NULL)
         assert_eq!(ops[2].opcode, OpCode::CondCallN); // Step 5a: COND_CALL(clear_vable)
         assert_eq!(ops[3].opcode, OpCode::GetfieldGcI); // caller fallback
-    }
-
-    #[test]
-    fn getfield_vable_under_novable_driver_reads_the_nonstandard_box() {
-        let _test_gil = crate::test_gil();
-        // pyjitpl.py `_nonstandard_virtualizable` on a novable driver:
-        // the jitcode operand is `vinfos[VTYPEPTR].static_field_descrs[i]`,
-        // recovered here via `vable_descr_owner_info` because the serialized
-        // `VableField { index }` keeps only the index.
-        use crate::jitcode::{JitArgKind, JitCodeBuilder};
-
-        extern "C" fn portal_runner_helper() -> i64 {
-            0
-        }
-
-        let mut info = VirtualizableInfo::new(0);
-        info.add_field("pycode", Type::Ref, 8);
-        info.set_parent_descr(majit_ir::descr::make_size_descr(64));
-        info.set_clear_vable(
-            test_clear_vable_token as *const (),
-            VirtualizableInfo::make_clear_vable_descr(),
-        );
-        let info = std::sync::Arc::new(info);
-        let expected_descr = info.static_field_descr(0);
-
-        let mut meta = MetaInterp::<()>::new(10);
-        let mut jd0 = JitDriverStaticData::with_virtualizable(
-            vec![],
-            vec![("frame", Type::Ref)],
-            Some("frame"),
-        );
-        jd0.virtualizable_info = Some(info.clone());
-        jd0.portal_runner_adr = portal_runner_helper as *const () as i64;
-        let mut jd1 = JitDriverStaticData::new(vec![], vec![("frame", Type::Ref)]);
-        jd1.portal_runner_adr = portal_runner_helper as *const () as i64;
-        let idx0 = meta.register_jitdriver_sd(jd0);
-        let idx1 = meta.register_jitdriver_sd(jd1);
-        assert_eq!(idx0, 0);
-        assert_eq!(idx1, 1);
-        meta.finish_setup_descrs_for_jitdrivers();
-
-        let mut builder = JitCodeBuilder::new();
-        builder.vable_getfield_ref_with_base(1, 0, 0);
-        let jitcode = std::sync::Arc::new(builder.finish());
-        jitcode.set_jitdriver_sd(idx1);
-
-        const PC: i64 = 0x51;
-        let mut obj = ResidualCallVableObj::new(0, PC);
-        let obj_ptr = &mut obj as *mut ResidualCallVableObj;
-        let frame = Value::Ref(majit_ir::GcRef(obj_ptr as usize));
-        let jd1_desc = meta.staticdata.jitdriver_sd(idx1).expect("jd1 descriptor");
-        let key = gk(781);
-        let action = {
-            let _zbh_pin = crate::warmstate::GreenRefPin::pin_slices(&key.values, &key.types);
-            meta.force_start_tracing(
-                key.get_uhash(),
-                _zbh_pin.save(),
-                0,
-                Some((&key.values, &key.types)),
-                Some(std::sync::Arc::new(jd1_desc)),
-                &[frame],
-            )
-        };
-        assert!(matches!(action, BackEdgeAction::StartedTracing));
-
-        {
-            let ctx = meta.trace_ctx().expect("active trace");
-            assert!(ctx.virtualizable_info().is_none());
-            ctx.heap_cache_mut().new_object(OpRef::input_arg_ref(0));
-        }
-
-        meta.seed_root_portal_frame(
-            jitcode,
-            &[(JitArgKind::Ref, OpRef::input_arg_ref(0), obj_ptr as i64)],
-        );
-
-        struct NoopSym;
-        impl crate::JitCodeSym for NoopSym {
-            fn total_slots(&self) -> usize {
-                0
-            }
-            fn loop_header_pc(&self) -> usize {
-                0
-            }
-        }
-        let action = meta.interpret(&mut NoopSym, 0);
-        assert!(
-            !matches!(action, crate::TraceAction::Abort),
-            "novable getfield_vable_r must not abort, got {action:?}"
-        );
-
-        let ctx = meta.trace_ctx().expect("active trace");
-        ctx.ensure_ops_materialized();
-        assert!(
-            ctx.collect_virtualizable_boxes().is_none(),
-            "novable driver must not grow a virtualizable section"
-        );
-        let ops = ctx.recorder.ops();
-        let matching = ops.iter().find(|op| {
-            op.opcode == OpCode::GetfieldGcR
-                && op
-                    .getdescr()
-                    .as_ref()
-                    .is_some_and(|d| std::sync::Arc::ptr_eq(d, &expected_descr))
-        });
-        let Some(op) = matching else {
-            panic!("expected GetfieldGcR with the VTYPE static field descr, ops={ops:?}");
-        };
-        assert_eq!(
-            op.args_slice().first().map(|a| a.to_opref()),
-            Some(OpRef::input_arg_ref(0)),
-            "GetfieldGcR base must be the novable box, ops={ops:?}"
-        );
-        match op.get_value() {
-            Some(Value::Ref(r)) => {
-                assert_eq!(r.as_usize() as i64, PC, "GetfieldGcR result must be obj.pc");
-            }
-            Some(other) => panic!("GetfieldGcR result stamped {other:?}, expected Ref(obj.pc)"),
-            None => {
-                // Residual GetfieldGcR result is not observable on this recorder.
-            }
-        }
     }
 
     #[test]

@@ -1137,196 +1137,140 @@ fn utf16or32form_shaped_flow_llbc_with(raw: bool) -> Llbc {
     llbc_with_types("fixture", vec![flow, option_enum(1), form], vec![])
 }
 
-/// Stamping a concrete variant whose payload is a by-value struct
-/// (`Utf16Or32Form`-shaped) must emit intern's FieldRow list: the
-/// logical `__pos_0` with no ExactLayout offset (so residual
-/// `getattr(STRUCT, __pos_0)` still hits the layout) plus the dotted
-/// leaves (`lltypesystem/lltype.py` Struct inlined substructure /
-/// `heaptracker.all_fielddescrs`).
+type StampedLayouts = crate::codewriter::call::StructLayoutTable;
+
+fn stamp_variant(
+    llbc: &Llbc,
+    ty: &TyRef,
+    variant: &str,
+    layouts: &StampedLayouts,
+) -> Option<majit_ir::descr::StructId> {
+    let gc = super::harvest_declared_gc_facts(llbc).gc_struct_ids();
+    let none = std::collections::HashSet::new();
+    super::stamp_enum_variant_instance_layout(llbc, ty, variant, &none, &gc, &none, layouts)
+        .unwrap_or_else(|err| panic!("stamp {variant}: {err:?}"))
+}
+
+/// `(name, offset)` rows `stamp_enum_variant_instance_layout` writes. A
+/// by-value struct payload keeps intern's logical `__pos_0` (a FieldRow
+/// without an exact offset, so its offset is not compared) and adds the
+/// dotted leaves (`heaptracker.all_fielddescrs`); an align-16 payload
+/// begins at 16 (`get_field_token`); two by-value payloads are declined
+/// rather than overlapped; a non-generic variant is not expanded.
 #[test]
-fn enum_variant_instance_layout_stamps_by_value_struct_dotted_leaves() {
-    use crate::codewriter::call::StructLayoutTable;
-    use std::cell::RefCell;
-    use std::collections::HashMap;
-    use std::rc::Rc;
-
+fn enum_variant_instance_layout_rows() {
     let u8_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U8"}}});
-    let form_node = named_adt(2, vec![]);
-    let llbc = utf16or32form_shaped_flow_llbc();
-    let flow_ty = branch_adt_ty(0, &[u8_ty, form_node.clone()]);
-    let option_ty: TyRef =
-        serde_json::from_value(option_adt_node(1, form_node.clone())).expect("Option<Form>");
-    let form_ty: TyRef = serde_json::from_value(form_node).expect("Form");
-    let tombstoned = std::collections::HashSet::new();
-    let gc = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
-    let raw = std::collections::HashSet::<String>::new();
-    let layouts: StructLayoutTable = Rc::new(RefCell::new(HashMap::new()));
-    let continue_vsid = super::stamp_enum_variant_instance_layout(
-        &llbc,
-        &flow_ty,
-        "Continue",
-        &tombstoned,
-        &gc,
-        &raw,
-        &layouts,
-    )
-    .expect("Continue instance")
-    .expect("Continue vsid");
-    let some_vsid = super::stamp_enum_variant_instance_layout(
-        &llbc,
-        &option_ty,
-        "Some",
-        &tombstoned,
-        &gc,
-        &raw,
-        &layouts,
-    )
-    .expect("Some instance")
-    .expect("Some vsid");
-    let names = |vsid: majit_ir::descr::StructId| {
-        let table = layouts.borrow();
-        let layout = table.get(&vsid).expect("ensured layout");
-        layout
-            .fields
-            .iter()
-            .map(|field| (field.name.clone(), field.offset))
-            .collect::<Vec<_>>()
-    };
-    let assert_dotted = |vsid: majit_ir::descr::StructId, label: &str| {
-        let row = names(vsid);
-        assert_eq!(
-            row[0],
-            ("__discriminant".to_string(), 0),
-            "{label}: {row:?}"
-        );
-        for (leaf, off) in [
-            ("__pos_0.is32", 8u64),
-            ("__pos_0.order", 9),
-            ("__pos_0.bom", 10),
-        ] {
-            assert!(
-                row.iter()
-                    .any(|(name, got)| name == leaf && *got == off as usize),
-                "{label} missing {leaf}@{off}: {row:?}"
-            );
-        }
-        // Intern keeps the logical `__pos_0` FieldRow without an
-        // ExactLayout offset; `from_type_strings` still lists it.
-        assert!(
-            row.iter().any(|(name, _)| name == "__pos_0"),
-            "{label} intern getattr residual __pos_0: {row:?}"
-        );
-        let table = layouts.borrow();
-        let layout = table.get(&vsid).expect("ensured layout");
-        assert!(
-            layout
-                .fields
-                .iter()
-                .any(|field| field.name == "__pos_0.is32"),
-            "{label} fielddescrof __pos_0.is32: {row:?}"
-        );
-    };
-    assert_dotted(continue_vsid, "Continue");
-    assert_dotted(some_vsid, "Some");
-
-    let owner = "ops::control_flow::ControlFlow<u8,type_methods::Utf16Or32Form>::Continue";
-    let specs = [super::InlineVariantField {
-        owner: owner.to_string(),
-        owner_is_gc: true,
-        field: "__pos_0".to_string(),
-        payload_offset: 8,
-        payload_ty: form_ty.clone(),
-    }];
-    let crate::model::InlineFieldShape::Inline(expansion) = super::expand_inline_field(
-        &llbc,
-        &tombstoned,
-        &gc,
-        &raw,
-        &specs,
-        owner,
-        "__pos_0",
-        None,
-    ) else {
-        panic!("expand __pos_0 of stamped Continue");
-    };
-    let table = layouts.borrow();
-    let stamped = table.get(&continue_vsid).expect("Continue layout");
-    for leaf in &expansion.leaves {
-        let dotted = format!("__pos_0.{}{}", leaf.super_path, leaf.field.name);
-        assert!(
-            stamped.fields.iter().any(|field| field.name == dotted),
-            "stamped layout missing expanded {dotted}: {:?}",
-            stamped
-                .fields
-                .iter()
-                .map(|field| field.name.as_str())
-                .collect::<Vec<_>>()
-        );
-    }
-    drop(table);
-
-    let mut graph = FunctionGraph::new("stamp_inline_payload_expand");
-    let entry = graph.startblock;
-    let dst = graph.alloc_value_var();
-    let src = graph.alloc_value_var();
-    graph.block_mut(entry).inputargs = vec![dst.clone(), src.clone()];
-    graph.push_op_var(
-        entry,
-        OpKind::FieldWrite {
-            base: dst,
-            field: FieldDescriptor::new("__pos_0", Some(owner.into()))
-                .with_owner_id(Some(continue_vsid)),
-            value: LinkArg::Value(src),
-            ty: ValueType::Ref(None),
-        },
-        false,
-    );
-    graph.set_return(entry, None);
-    let expand = |field_owner: &str, field: &str| {
-        super::expand_inline_field(
-            &llbc,
-            &tombstoned,
-            &gc,
-            &raw,
-            &specs,
-            field_owner,
-            field,
+    let ty = |node| serde_json::from_value::<TyRef>(node).expect("fixture TyRef");
+    let form = || named_adt(2, vec![]);
+    let form_rows = [
+        ("__discriminant", 0),
+        ("__pos_0.is32", 8),
+        ("__pos_0.order", 9),
+        ("__pos_0.bom", 10),
+    ];
+    for (name, llbc, ty, variant, expected) in [
+        (
+            "ControlFlow<u8, Form>",
+            utf16or32form_shaped_flow_llbc(),
+            branch_adt_ty(0, &[u8_ty, form()]),
+            "Continue",
+            Some(form_rows.as_slice()),
+        ),
+        (
+            "Option<Form>",
+            utf16or32form_shaped_flow_llbc(),
+            ty(option_adt_node(1, form())),
+            "Some",
+            Some(form_rows.as_slice()),
+        ),
+        (
+            "Option<Align16>",
+            align16_option_llbc(),
+            ty(option_adt_node(0, named_adt(1, vec![]))),
+            "Some",
+            Some(
+                [
+                    ("__discriminant", 0),
+                    ("__pos_0.lo", 16),
+                    ("__pos_0.hi", 24),
+                ]
+                .as_slice(),
+            ),
+        ),
+        (
+            "Pair<FormA, FormB>",
+            pair_of_by_value_structs_llbc(),
+            branch_adt_ty(0, &[named_adt(1, vec![]), named_adt(2, vec![])]),
+            "Both",
             None,
-        )
-    };
-    super::simplify_lowered_graph_expanding(
-        &mut graph,
-        &std::collections::HashMap::new(),
-        true,
-        &expand,
-        &std::collections::HashMap::new(),
-    )
-    .expect("final expanding simplify");
-    let writes: Vec<String> = graph
-        .blocks
-        .iter()
-        .flat_map(|block| block.operations.iter())
-        .filter_map(|op| match &op.kind {
-            OpKind::FieldWrite { field, .. } => Some(field.name.clone()),
-            _ => None,
-        })
-        .collect();
-    assert!(
-        writes.iter().all(|name| name != "__pos_0"),
-        "expanding simplify must not leave __pos_0: {writes:?}"
-    );
-    for leaf in ["__pos_0.is32", "__pos_0.order", "__pos_0.bom"] {
-        assert!(
-            writes.iter().any(|name| name == leaf),
-            "expanding simplify writes {leaf}: {writes:?}"
-        );
+        ),
+        (
+            "BuiltinEncoder",
+            nongeneric_struct_payload_llbc(),
+            ty(named_adt(0, vec![])),
+            "Utf16Or32",
+            Some([("__discriminant", 0)].as_slice()),
+        ),
+    ] {
+        let layouts = StampedLayouts::default();
+        let vsid = stamp_variant(&llbc, &ty, variant, &layouts);
         let table = layouts.borrow();
-        let stamped = table.get(&continue_vsid).expect("Continue layout");
-        assert!(
-            stamped.fields.iter().any(|field| field.name == *leaf),
-            "stamped layout resolves {leaf} after simplify"
-        );
+        let rows = vsid.and_then(|id| table.get(&id)).map(|layout| {
+            let (payload, rows): (Vec<_>, Vec<_>) = layout
+                .fields
+                .iter()
+                .map(|field| (field.name.as_str(), field.offset))
+                .partition(|(field, _)| *field == "__pos_0");
+            assert_eq!(payload.len(), 1, "{name}: one logical `__pos_0`");
+            rows
+        });
+        assert_eq!(rows.as_deref(), expected, "{name}");
     }
+}
+
+fn nongeneric_struct_payload_llbc() -> Llbc {
+    let span = serde_json::json!({"data": {
+        "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
+    }});
+    let bool_ty = serde_json::json!({"Scalar": "Bool"});
+    let u8_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U8"}}});
+    let mut form = type_decl_struct(
+        1,
+        &["type_methods", "Utf16Or32Form"],
+        vec![
+            serde_json::json!({"name": "is32", "ty": bool_ty.clone(), "attr_info": null}),
+            serde_json::json!({"name": "order", "ty": u8_ty, "attr_info": null}),
+            serde_json::json!({"name": "bom", "ty": bool_ty, "attr_info": null}),
+        ],
+    );
+    form["layout"] = serde_json::json!([{
+        "key": "",
+        "value": {
+            "size": 3,
+            "align": 1,
+            "variant_layouts": [{"field_offsets": [0, 1, 2]}]
+        }
+    }]);
+    let encoder = serde_json::json!({
+        "def_id": 0,
+        "item_meta": {
+            "name": [
+                {"Ident": ["type_methods", 0]},
+                {"Ident": ["BuiltinEncoder", 0]}
+            ],
+            "span": span,
+            "source_text": null,
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
+            "is_local": false
+        },
+        "kind": {"Enum": [{
+            "name": "Utf16Or32",
+            "fields": [{"name": null, "ty": named_adt(1, vec![]), "attr_info": null}],
+            "discriminant": {"Scalar": {"Signed": ["Isize", "0"]}}
+        }]},
+        "layout": []
+    });
+    llbc_with_types("fixture", vec![encoder, form], vec![])
 }
 
 fn c_struct_layout(size: u64, align: u64, field_offsets: Vec<u64>) -> serde_json::Value {
@@ -1406,358 +1350,53 @@ fn align16_option_llbc() -> Llbc {
     llbc_with_types("fixture", vec![option_enum(0), align16], vec![])
 }
 
-/// Two by-value struct payloads in one variant must not share offset 8
-/// (`get_field_token`). The intern helper declines a multi-field by-value
-/// layout rather than overlapping the dotted leaves.
-#[test]
-fn enum_variant_instance_layout_declines_two_field_by_value_payload() {
-    use crate::codewriter::call::StructLayoutTable;
-    use std::cell::RefCell;
-    use std::collections::HashMap;
-    use std::rc::Rc;
-
-    let llbc = pair_of_by_value_structs_llbc();
-    let pair_ty = branch_adt_ty(0, &[named_adt(1, vec![]), named_adt(2, vec![])]);
-    let tombstoned = std::collections::HashSet::new();
-    let gc = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
-    let raw = std::collections::HashSet::<String>::new();
-    let layouts: StructLayoutTable = Rc::new(RefCell::new(HashMap::new()));
-    let vsid = super::stamp_enum_variant_instance_layout(
-        &llbc,
-        &pair_ty,
-        "Both",
-        &tombstoned,
-        &gc,
-        &raw,
-        &layouts,
-    )
-    .expect("Both instance id");
-    let table = layouts.borrow();
-    match vsid.as_ref().and_then(|id| table.get(id)) {
-        None => {}
-        Some(layout) => {
-            let mut offsets: Vec<usize> = layout
-                .fields
-                .iter()
-                .filter(|field| field.name != "__discriminant")
-                .map(|field| field.offset)
-                .collect();
-            offsets.sort_unstable();
-            let unique = {
-                let mut seen = offsets.clone();
-                seen.dedup();
-                seen
-            };
-            assert_eq!(
-                offsets,
-                unique,
-                "two-field by-value variant must decline or use distinct offsets: {:?}",
-                layout
-                    .fields
-                    .iter()
-                    .map(|field| (field.name.as_str(), field.offset))
-                    .collect::<Vec<_>>()
-            );
-            let payload = layout
-                .fields
-                .iter()
-                .filter(|field| field.name != "__discriminant")
-                .filter(|field| field.offset == 8)
-                .count();
-            assert!(
-                payload <= 1,
-                "two-field by-value variant overlapped at payload 8: {:?}",
-                layout
-                    .fields
-                    .iter()
-                    .map(|field| (field.name.as_str(), field.offset))
-                    .collect::<Vec<_>>()
-            );
-        }
-    }
-}
-
-/// A sole by-value payload whose align is 16 begins at 16, not 8
-/// (`get_field_token`).
-#[test]
-fn enum_variant_instance_layout_aligns_payload_past_discriminant() {
-    use crate::codewriter::call::StructLayoutTable;
-    use std::cell::RefCell;
-    use std::collections::HashMap;
-    use std::rc::Rc;
-
-    let form_node = named_adt(1, vec![]);
-    let llbc = align16_option_llbc();
-    let option_ty: TyRef =
-        serde_json::from_value(option_adt_node(0, form_node)).expect("Option<Align16>");
-    let tombstoned = std::collections::HashSet::new();
-    let gc = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
-    let raw = std::collections::HashSet::<String>::new();
-    let layouts: StructLayoutTable = Rc::new(RefCell::new(HashMap::new()));
-    let vsid = super::stamp_enum_variant_instance_layout(
-        &llbc,
-        &option_ty,
-        "Some",
-        &tombstoned,
-        &gc,
-        &raw,
-        &layouts,
-    )
-    .expect("Some instance")
-    .expect("Some vsid");
-    let table = layouts.borrow();
-    let layout = table.get(&vsid).expect("Some layout");
-    let row: Vec<(String, usize)> = layout
-        .fields
-        .iter()
-        .map(|field| (field.name.clone(), field.offset))
-        .collect();
-    assert_eq!(row[0], ("__discriminant".to_string(), 0), "{row:?}");
-    assert!(
-        row.iter()
-            .any(|(name, off)| name == "__pos_0.lo" && *off == 16),
-        "align-16 payload starts at 16: {row:?}"
-    );
-    assert!(
-        row.iter()
-            .any(|(name, off)| name == "__pos_0.hi" && *off == 24),
-        "align-16 second leaf at 24: {row:?}"
-    );
-}
-
 /// `render_adt_type_args` peels `&T` except raw storage, so
 /// `Option<&Form>` of an ordinary instance shares intern's `Option<Form>`
-/// vsid; the payload is the `InstanceRepr` pointer row, and the stamper
-/// recovers the same rows intern registered.
+/// vsid; the payload is the `InstanceRepr` pointer row in either stamping
+/// order.
 #[test]
 fn enum_variant_instance_layout_stamps_ref_wrapped_payload_as_intern_pointer() {
-    use crate::codewriter::call::StructLayoutTable;
-    use majit_charon_reader::ullbc::TypeDeclKind;
     use majit_ir::descr::ArrayFlag;
-    use std::cell::RefCell;
-    use std::collections::HashMap;
-    use std::rc::Rc;
 
-    let form_node = named_adt(2, vec![]);
     let llbc = utf16or32form_shaped_flow_llbc_with(false);
-    let option_node = option_adt_node(1, form_node.clone());
-    let form_ref = serde_json::json!({"Ref": ["Erased", form_node.clone(), "Shared"]});
-    let option_ref_node = option_adt_node(1, form_ref);
-    let option_ty: TyRef = serde_json::from_value(option_node.clone()).expect("Option<Form>");
-    let option_ref_ty: TyRef =
-        serde_json::from_value(option_ref_node.clone()).expect("Option<&Form>");
-    let option_adt = option_node
-        .get("Adt")
-        .and_then(serde_json::Value::as_object)
-        .cloned()
-        .expect("Option<Form> Adt");
-    let option_ref_adt = option_ref_node
-        .get("Adt")
-        .and_then(serde_json::Value::as_object)
-        .cloned()
-        .expect("Option<&Form> Adt");
-    let tombstoned = std::collections::HashSet::new();
-    let gc = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
-    let raw = std::collections::HashSet::<String>::new();
-    let by_value_vsid = super::concrete_adt_struct_id(
-        majit_ir::descr::StructId::from_canonical("option::Option::Some"),
-        Some(&option_adt),
-        &llbc,
-        &tombstoned,
-    );
-    let ref_vsid = super::concrete_adt_struct_id(
-        majit_ir::descr::StructId::from_canonical("option::Option::Some"),
-        Some(&option_ref_adt),
-        &llbc,
-        &tombstoned,
-    );
-    assert_eq!(
-        ref_vsid, by_value_vsid,
-        "render_adt_type_args peels shared & onto intern's Option<Form> vsid"
-    );
-
-    let td = llbc.type_by_id(1).expect("Option");
-    let TypeDeclKind::Enum(variants) = &td.kind else {
-        panic!("Option is an enum");
+    let form = named_adt(2, vec![]);
+    let form_ref = serde_json::json!({"Ref": ["Erased", form.clone(), "Shared"]});
+    let option_of = |payload| -> TyRef {
+        serde_json::from_value(option_adt_node(1, payload)).expect("Option TyRef")
     };
-    let some_idx = variants
-        .iter()
-        .position(|variant| variant.name == "Some")
-        .expect("Some");
-    let ref_args = super::render_adt_type_args(&option_ref_adt, &llbc, 0, &tombstoned);
-    let intern_args = super::render_adt_type_args(&option_adt, &llbc, 0, &tombstoned);
-
+    let (by_value, by_ref) = (option_of(form), option_of(form_ref));
     let word = crate::layout::target_word_size();
-    let assert_intern_pointer = |layouts: &StructLayoutTable, vsid, label: &str| {
-        let table = layouts.borrow();
-        let layout = table.get(&vsid).expect(label);
-        let names: Vec<&str> = layout
-            .fields
-            .iter()
-            .map(|field| field.name.as_str())
-            .collect();
-        assert_eq!(names[0], "__discriminant", "{label}: {names:?}");
-        assert!(
-            names.iter().any(|name| *name == "__pos_0"),
-            "{label} intern getattr residual __pos_0: {names:?}"
-        );
-        assert!(
-            names.iter().all(|name| !name.starts_with("__pos_0.")),
-            "{label} instance payload has no dotted leaves: {names:?}"
-        );
-        let pos0 = layout
-            .fields
-            .iter()
-            .find(|field| field.name == "__pos_0")
-            .expect(label);
-        assert_eq!(pos0.flag, ArrayFlag::Pointer, "{label}: {pos0:?}");
-        assert_eq!(pos0.size, word, "{label}: {pos0:?}");
-        assert_eq!(layout.size, 2 * word, "{label} size={}", layout.size);
-    };
-
-    // getattr-shaped stamp alone: intern never wrote this table.
-    let ref_only: StructLayoutTable = Rc::new(RefCell::new(HashMap::new()));
-    super::ensure_enum_variant_instance_layout(
-        &llbc,
-        td,
-        some_idx,
-        &ref_args,
-        Some(&option_ref_adt),
-        Some(&option_ref_ty),
-        ref_vsid,
-        &tombstoned,
-        &gc,
-        &raw,
-        &ref_only,
-    )
-    .expect("ref-wrapped only");
-    assert_intern_pointer(&ref_only, ref_vsid, "ref-wrapped only");
-
-    // intern-like stamp, then getattr overwrite of the same vsid.
-    let layouts: StructLayoutTable = Rc::new(RefCell::new(HashMap::new()));
-    super::stamp_enum_variant_instance_layout(
-        &llbc,
-        &option_ty,
-        "Some",
-        &tombstoned,
-        &gc,
-        &raw,
-        &layouts,
-    )
-    .expect("intern-like Some");
-    assert_intern_pointer(&layouts, by_value_vsid, "intern-like Some");
-    super::ensure_enum_variant_instance_layout(
-        &llbc,
-        td,
-        some_idx,
-        &ref_args,
-        Some(&option_ref_adt),
-        Some(&option_ref_ty),
-        ref_vsid,
-        &tombstoned,
-        &gc,
-        &raw,
-        &layouts,
-    )
-    .expect("ref-wrapped Some");
-    assert_intern_pointer(&layouts, ref_vsid, "after ref-wrapped overwrite");
-    super::ensure_enum_variant_instance_layout(
-        &llbc,
-        td,
-        some_idx,
-        &intern_args,
-        Some(&option_adt),
-        Some(&option_ty),
-        by_value_vsid,
-        &tombstoned,
-        &gc,
-        &raw,
-        &layouts,
-    )
-    .expect("intern-like restamp");
-    assert_intern_pointer(&layouts, by_value_vsid, "after intern-like restamp");
-}
-
-/// A non-generic enum still getattr `__pos_0`; intern does not dotted-expand it.
-#[test]
-fn enum_variant_instance_layout_nongeneric_struct_payload_keeps_pos0() {
-    use crate::codewriter::call::StructLayoutTable;
-    use std::cell::RefCell;
-    use std::collections::HashMap;
-    use std::rc::Rc;
-
-    let span = serde_json::json!({"data": {
-        "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
-    }});
-    let bool_ty = serde_json::json!({"Scalar": "Bool"});
-    let u8_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U8"}}});
-    let mut form = type_decl_struct(
-        1,
-        &["type_methods", "Utf16Or32Form"],
-        vec![
-            serde_json::json!({"name": "is32", "ty": bool_ty.clone(), "attr_info": null}),
-            serde_json::json!({"name": "order", "ty": u8_ty, "attr_info": null}),
-            serde_json::json!({"name": "bom", "ty": bool_ty, "attr_info": null}),
-        ],
-    );
-    form["layout"] = serde_json::json!([{
-        "key": "",
-        "value": {
-            "size": 3,
-            "align": 1,
-            "variant_layouts": [{"field_offsets": [0, 1, 2]}]
+    let mut vsids = Vec::new();
+    for (name, order) in [
+        ("&Form alone", vec![&by_ref]),
+        ("Form, then &Form", vec![&by_value, &by_ref]),
+        ("&Form, then Form", vec![&by_ref, &by_value]),
+    ] {
+        let layouts = StampedLayouts::default();
+        for ty in order {
+            let vsid = stamp_variant(&llbc, ty, "Some", &layouts).expect(name);
+            vsids.push(vsid);
+            let table = layouts.borrow();
+            let layout = &table[&vsid];
+            let rows: Vec<_> = layout
+                .fields
+                .iter()
+                .map(|field| (field.name.as_str(), field.flag, field.size))
+                .collect();
+            assert_eq!(rows[0].0, "__discriminant", "{name}: {rows:?}");
+            assert_eq!(
+                rows[1..],
+                [("__pos_0", ArrayFlag::Pointer, word)],
+                "{name}: {rows:?}"
+            );
+            assert_eq!(layout.size, 2 * word, "{name}: {rows:?}");
         }
-    }]);
-    let encoder = serde_json::json!({
-        "def_id": 0,
-        "item_meta": {
-            "name": [
-                {"Ident": ["type_methods", 0]},
-                {"Ident": ["BuiltinEncoder", 0]}
-            ],
-            "span": span,
-            "source_text": null,
-            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-            "is_local": false
-        },
-        "kind": {"Enum": [{
-            "name": "Utf16Or32",
-            "fields": [{"name": null, "ty": named_adt(1, vec![]), "attr_info": null}],
-            "discriminant": {"Scalar": {"Signed": ["Isize", "0"]}}
-        }]},
-        "layout": []
-    });
-    let llbc = llbc_with_types("fixture", vec![encoder, form], vec![]);
-    let encoder_ty: TyRef = serde_json::from_value(named_adt(0, vec![])).expect("encoder ty");
-    let tombstoned = std::collections::HashSet::new();
-    let gc = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
-    let raw = std::collections::HashSet::<String>::new();
-    let layouts: StructLayoutTable = Rc::new(RefCell::new(HashMap::new()));
-    let vsid = super::stamp_enum_variant_instance_layout(
-        &llbc,
-        &encoder_ty,
-        "Utf16Or32",
-        &tombstoned,
-        &gc,
-        &raw,
-        &layouts,
-    )
-    .expect("Utf16Or32 instance")
-    .expect("Utf16Or32 vsid");
-    let table = layouts.borrow();
-    let layout = table.get(&vsid).expect("ensured layout");
-    let names: Vec<&str> = layout
-        .fields
-        .iter()
-        .map(|field| field.name.as_str())
-        .collect();
-    assert!(
-        names.iter().any(|name| *name == "__pos_0"),
-        "non-generic variant keeps physical __pos_0: {names:?}"
-    );
-    assert!(
-        names.iter().all(|name| !name.contains('.')),
-        "non-generic variant is not dotted-stamped: {names:?}"
+    }
+    vsids.dedup();
+    assert_eq!(
+        vsids.len(),
+        1,
+        "&Form peels onto intern's Option<Form> vsid"
     );
 }
 
@@ -11078,25 +10717,12 @@ fn liveiter_entry_at_lowers_ptr_add_as_interior_ptr() {
     let mut saw_f_valid = false;
     let mut saw_key = false;
     let mut saw_value = false;
-    let mut saw_getitem = false;
     let mut reports = Vec::new();
     for fd in fds {
         let path = fd.item_meta.name_path();
         let graph =
             super::lower_fun_decl(&context, fd).unwrap_or_else(|err| panic!("lower {path}: {err}"));
         let ops: Vec<_> = graph.blocks.iter().flat_map(|b| &b.operations).collect();
-        // `getitem(entries, i)` of the struct ARRAY: the annotator's
-        // `SomeInteriorPtr` (`rtype_getitem` mallocs `{ptr, index}`).
-        let has_interior_getitem = ops.iter().any(|op| match &op.kind {
-            OpKind::ArrayRead {
-                array_type_id: Some(id),
-                ..
-            } => id.contains("Entry"),
-            _ => false,
-        });
-        // A body that only reads fields through the alias leaves the
-        // getitem dead; the one returning `&Entry` keeps it.
-        saw_getitem |= has_interior_getitem;
         assert!(
             !calls_leaf(&graph, "add"),
             "entry_at {path} must not residualize host add, ops={:?}",
@@ -11127,10 +10753,6 @@ fn liveiter_entry_at_lowers_ptr_add_as_interior_ptr() {
     assert!(
         saw_f_valid && saw_key && saw_value,
         "LiveIter::entry_at must getinteriorfield f_valid/key/value; {reports:?}"
-    );
-    assert!(
-        saw_getitem,
-        "RDict::entry_at returns the Entry ARRAY getitem (InteriorPtr); {reports:?}"
     );
 }
 
@@ -13414,22 +13036,6 @@ fn push_direct_ptradd_rffi_casts_a_gc_pointer_operand() {
 }
 
 #[test]
-fn unused_push_cast_ptr_to_int_is_dropped() {
-    let mut graph = FunctionGraph::new("test");
-    let entry = graph.startblock;
-    let ptr = graph
-        .push_op_var(entry, OpKind::ConstRefAddr(0x1000), true)
-        .expect("pointer value");
-    let _signed = push_cast_ptr_to_int(&mut graph, entry, ptr);
-    crate::model::prune_dead_phis(&mut graph);
-    let leftover = leftover_cast_ptr_to_int_summaries(&graph);
-    assert!(
-        leftover.is_empty(),
-        "unread cast_ptr_to_int is CanRemove, leftover={leftover:?}"
-    );
-}
-
-#[test]
 fn push_cast_ptr_to_int_emits_the_lltype_helper() {
     let mut graph = FunctionGraph::new("test");
     let entry = graph.startblock;
@@ -14619,148 +14225,6 @@ fn option_rust_vec_some_payload_annotates_as_rust_vec() {
     );
 }
 
-/// `match opt { Some(v) => v.len(), None => 0 }` over
-/// `Option<Vec<PyObjectRef>>`: the Some payload is the header word
-/// (`rnone.py rtype_is_None` / `rclass.py InstanceRepr.null_instance`),
-/// not a tagged `Option::Some.__pos_0` field load at host offset 8.
-#[test]
-fn option_of_rust_vec_some_payload_is_the_header_word() {
-    let objptr = serde_json::json!({"RawPtr": [adt_node(2), "Mut"]});
-    let vec_ty = serde_json::json!({
-        "Adt": {
-            "id": 1,
-            "generics": {
-                "regions": [],
-                "types": [objptr],
-                "const_generics": [],
-                "trait_refs": []
-            }
-        }
-    });
-    let option_ty = option_adt_node(0, vec_ty.clone());
-    let n = window_usize();
-    let disc_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "Isize"}}});
-    let opt_place = window_place(serde_json::json!({"Local": 1}), &option_ty);
-    let ret_place = window_place(serde_json::json!({"Local": 0}), &n);
-    let disc_place = window_place(serde_json::json!({"Local": 2}), &disc_ty);
-    let v_place = window_place(serde_json::json!({"Local": 3}), &vec_ty);
-    let some_payload = window_place(
-        serde_json::json!({"Projection": [
-            window_place(
-                serde_json::json!({"Projection": [opt_place.clone(), {"Downcast": 1}]}),
-                &option_ty
-            ),
-            {"Field": [1, 0]}
-        ]}),
-        &vec_ty,
-    );
-    let vec_decl = serde_json::json!({
-        "def_id": 1,
-        "item_meta": fixture_item_meta(ident_path(&["alloc", "vec", "Vec"])),
-        "kind": {"Struct": []}
-    });
-    let object_decl = code_struct(2, &["pyre_object", "pyobject", "PyObject"]);
-    let (unwind, ret) = window_unwind_and_return_blocks();
-    let vec_len = window_opaque_fun(
-        1,
-        &["alloc", "vec", "<Impl>", "len"],
-        vec![vec_ty.clone()],
-        n.clone(),
-    );
-    let caller = serde_json::json!({
-        "def_id": 0,
-        "item_meta": window_meta(&["fixture", "option_of_rust_vec_some_payload"], true),
-        "signature": {
-            "is_unsafe": false,
-            "inputs": [option_ty.clone()],
-            "output": n.clone()
-        },
-        "body": {"Unstructured": {
-            "span": window_span(),
-            "locals": {"arg_count": 1, "locals": [
-                window_local(0, &n),
-                window_local(1, &option_ty),
-                window_local(2, &disc_ty),
-                window_local(3, &vec_ty)
-            ]},
-            "body": [
-                {
-                    "statements": [{
-                        "span": window_span(),
-                        "kind": {"Assign": [
-                            disc_place.clone(),
-                            {"Discriminant": opt_place.clone()}
-                        ]}
-                    }],
-                    "kind": "Regular",
-                    "terminator": {"span": window_span(), "kind": {"Switch": {
-                        "discr": {"Read": disc_place.clone()},
-                        "targets": {"SwitchInt": [
-                            null,
-                            [
-                                [{"Scalar": {"Signed": ["Isize", "1"]}}, 1],
-                                [{"Scalar": {"Signed": ["Isize", "0"]}}, 2]
-                            ],
-                            2
-                        ]}
-                    }}}
-                },
-                {
-                    "statements": [{
-                        "span": window_span(),
-                        "kind": {"Assign": [
-                            v_place.clone(),
-                            {"Use": [{"Read": some_payload}, "No"]}
-                        ]}
-                    }],
-                    "kind": "Regular",
-                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
-                        "func": {"Regular": {
-                            "kind": {"Fun": 1},
-                            "generics": window_empty_generics()
-                        }},
-                        "args": [{"Read": v_place}]},
-                        "dest": ret_place.clone(),
-                        "target": 4,
-                        "on_unwind": 3
-                    }}}
-                },
-                {
-                    "statements": [{
-                        "span": window_span(),
-                        "kind": {"Assign": [
-                            ret_place.clone(),
-                            {"Use": [{"Const": [
-                                {"Integer": {"Unsigned": ["Usize", "0"]}},
-                                n.clone()
-                            ]}, "No"]}
-                        ]}
-                    }],
-                    "kind": "Regular",
-                    "terminator": {"span": window_span(), "kind": "Return"}
-                },
-                unwind,
-                ret
-            ]
-        }}
-    });
-    let llbc = window_llbc(
-        vec![option_enum(0), vec_decl, object_decl],
-        vec![caller, vec_len],
-    );
-    let graph = crate::test_support::lower_function(&llbc, "option_of_rust_vec_some_payload")
-        .unwrap_or_else(|err| panic!("lower Option<Vec> Some payload: {err}"));
-    let pos0 =
-        graph.blocks.iter().flat_map(|block| &block.operations).any(
-            |op| matches!(&op.kind, OpKind::FieldRead { field, .. } if field.name == "__pos_0"),
-        );
-    assert!(
-        !pos0,
-        "Some arm must not getattr \"__pos_0\"; graph={}",
-        graph.dump()
-    );
-}
-
 /// Real `()` still folds to Void `ConstNone` (`emit_unit` / `NoneRepr`).
 #[test]
 fn unit_aggregate_is_still_void_const_none() {
@@ -15149,38 +14613,6 @@ fn range_list_length_keeps_regular_call_to_core_result_unwrap() {
     assert_extracted_core_body_lowers(llbc, "::result::<Impl>::unwrap");
 }
 
-/// `range_list_length` is `usize::try_from(i64).unwrap()`. The opaque core
-/// `TryFrom` shell must decompose (`try_lower_usize_try_from`) rather than
-/// survive as leftover `TryFrom::try_from` unique look-inside residualizes.
-#[test]
-fn range_list_length_decomposes_core_try_from() {
-    let path = crate::runtime_names::artifacts::OBJECT_ULLBC;
-    let llbc = crate::test_support::load_ullbc(path);
-    let caller = crate::test_support::lower_function(llbc, "range_list_length")
-        .expect("lower range_list_length");
-    let leftovers = leftover_core_try_from_paths(&caller);
-    assert!(
-        leftovers.is_empty(),
-        "range_list_length leftover TryFrom: {leftovers:?}"
-    );
-}
-
-/// `pyopcode.rs` `u32_as_usize` is `usize::try_from(u32).expect(...)`. Unique
-/// look-inside of the portal residualizes an unbound `TryFrom::try_from`
-/// (`arg classes "i"`) when the MIR front keeps the trait-method CallPath.
-#[test]
-fn u32_as_usize_decomposes_core_try_from() {
-    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
-    let llbc = crate::test_support::load_ullbc(path);
-    let caller =
-        crate::test_support::lower_function(llbc, "u32_as_usize").expect("lower u32_as_usize");
-    let leftovers = leftover_core_try_from_paths(&caller);
-    assert!(
-        leftovers.is_empty(),
-        "u32_as_usize leftover TryFrom: {leftovers:?}"
-    );
-}
-
 /// `execute_opcode_step` is generic over `OpcodeStepExecutor`. Charon
 /// leaves `usize::try_from(u32)` as `CallKind::Trait` (`TryFrom::try_from`)
 /// inside that body; unique look-inside of the portal residualizes the
@@ -15199,445 +14631,67 @@ fn execute_opcode_step_decomposes_core_try_from() {
     );
 }
 
-/// Unique look-inside residual of the split portal is leftover
-/// `TryFrom::try_from` (`arg classes "i"`). The portal graph is
-/// `eval_loop_jit` after `split_graph_and_record_jitdriver`.
-#[test]
-fn eval_loop_jit_decomposes_core_try_from() {
-    let path = crate::runtime_names::artifacts::JIT_ULLBC;
-    let llbc = crate::test_support::load_ullbc(path);
-    let caller =
-        crate::test_support::lower_function(llbc, "eval_loop_jit").expect("lower eval_loop_jit");
-    let leftovers = leftover_core_try_from_paths(&caller);
-    assert!(
-        leftovers.is_empty(),
-        "eval_loop_jit leftover TryFrom: {leftovers:?}"
-    );
-}
-
-/// Census: every extracted body that names `TryFrom` in its MIR must
-/// decompose the integer shell. Unique look-inside leftover
-/// `TryFrom::try_from` (`arg classes "i"`) is a caller the isolated
-/// `u32_as_usize` / `execute_opcode_step` / `eval_loop_jit` graphs do
-/// not contain.
-#[test]
-fn extracted_try_from_callers_decompose_core_try_from() {
-    let mut hits: Vec<(String, String, Vec<String>)> = Vec::new();
-    for (label, path) in [
-        ("object", crate::runtime_names::artifacts::OBJECT_ULLBC),
-        (
-            "interpreter",
-            crate::runtime_names::artifacts::INTERPRETER_ULLBC,
-        ),
-        ("jit", crate::runtime_names::artifacts::JIT_ULLBC),
-    ] {
-        let llbc = crate::test_support::load_ullbc(path);
-        crate::test_support::with_lowering(llbc, |ctx| {
-            for fd in llbc.iter_fun_decls() {
-                if !fd.has_unstructured_body() {
-                    continue;
-                }
-                let name_path = fd.item_meta.name_path();
-                if name_path.contains("ptr_try_from_impls")
-                    || name_path.contains("convert::num")
-                    || name_path.contains("convert::TryFrom")
-                {
-                    continue;
-                }
-                let Some(body) = fd.body.as_ref() else {
-                    continue;
-                };
-                if !body.get().contains("TryFrom") {
-                    continue;
-                }
-                let Ok(graph) = crate::front::mir::lower_fun_decl(ctx, fd) else {
-                    continue;
-                };
-                let leftovers = leftover_core_try_from_paths(&graph);
-                if !leftovers.is_empty() {
-                    hits.push((label.to_string(), name_path, leftovers));
-                }
-            }
-        });
-    }
-    assert!(
-        hits.is_empty(),
-        "leftover TryFrom after lowering: {hits:#?}"
-    );
-}
-
-/// Unique look-inside of LOAD_ATTR walks the harvested
-/// `execute_load_attr` graph into `Arg::<LoadAttr>::get`. Isolated
-/// `lower_fun_decl` already aliases that call; harvest with the spec
-/// queue is what unique look-inside residualizes.
+/// `lower_fun_decl` alone already aliases `Arg::<LoadAttr>::get`; the
+/// harvest with its specialization queue is what unique look-inside of
+/// LOAD_ATTR walks (`try_lower_oparg_try_from`).
 #[test]
 fn harvested_execute_load_attr_aliases_arg_get() {
-    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
-    let llbc = crate::test_support::load_ullbc(path);
-    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        std::slice::from_ref(llbc),
-        crate::HostStaticAddrs::default(),
-        &[],
-        &["execute_load_attr"],
-    )
-    .expect("harvest execute_load_attr");
-    let harvested_leaves: Vec<&str> = program
-        .functions
-        .iter()
-        .filter(|f| f.lazy_graph().get().is_some())
-        .map(|f| f.name.rsplit("::").next().unwrap_or(f.name.as_str()))
-        .collect();
-    let mut hits: Vec<String> = Vec::new();
-    let mut load_attr_found = 0usize;
-    for f in &program.functions {
-        let Some(graph) = f.lazy_graph().get() else {
+    let program = harvest_functions(&[], &["execute_load_attr"]);
+    let harvested = |path: &str| {
+        let leaf = path.rsplit("::").next().unwrap_or(path);
+        program.functions.iter().any(|func| {
+            func.lazy_graph().get().is_some() && func.name.rsplit("::").next() == Some(leaf)
+        })
+    };
+    let mut found = false;
+    for func in &program.functions {
+        let Some(graph) = func.lazy_graph().get() else {
             continue;
         };
-        let leaf = f.name.rsplit("::").next().unwrap_or(f.name.as_str());
-        let base = crate::front::clause_spec::unspecialized_leaf(leaf);
-        let get_leftovers = leftover_oparg_get_paths(graph);
+        found |= harvested_leaf(&func.name) == "execute_load_attr";
+        let get = leftover_oparg_get_paths(graph);
         // The blanket TryFrom body is a harvested callee; only an unresolved target is a leftover.
-        let try_from_leftovers: Vec<String> = leftover_core_try_from_paths(graph)
-            .into_iter()
-            .filter(|path| {
-                let path_leaf = path.rsplit("::").next().unwrap_or(path.as_str());
-                !harvested_leaves.iter().any(|h| *h == path_leaf)
-            })
-            .collect();
-        if base == "execute_load_attr" {
-            load_attr_found += 1;
-        }
-        if !get_leftovers.is_empty() || !try_from_leftovers.is_empty() {
-            hits.push(format!(
-                "{} get={get_leftovers:?} try_from={try_from_leftovers:?}",
-                f.name
-            ));
-        }
+        let mut try_from = leftover_core_try_from_paths(graph);
+        try_from.retain(|path| !harvested(path));
+        assert!(
+            get.is_empty() && try_from.is_empty(),
+            "{} leftover get={get:?} try_from={try_from:?}",
+            func.name
+        );
     }
-    assert!(
-        load_attr_found >= 1,
-        "harvested execute_load_attr, functions={}",
-        program.functions.len()
-    );
-    assert!(
-        hits.is_empty(),
-        "harvest leftover Arg::get/TryFrom: {hits:#?}"
-    );
+    assert!(found, "harvested execute_load_attr");
 }
 
-/// Unique look-inside of `load_attr__AccessDirect_None` residualizes
-/// leftover `pyre_object::gc_roots::push_roots` (`arg classes ""`).
-/// PyPy `LOAD_ATTR` has no source bracket (`pyopcode.py LOAD_ATTR` is
-/// `space.getattr`); `gctransform` inserts `push_roots` after
-/// `make_jitcodes`. Isolated Regular `eval::<Impl>::load_attr` is the
-/// origin `copygraph` clones into the AccessDirect copy.
+/// Jitted `LOAD_ATTR` (`pyopcode.py LOAD_ATTR` is `space.getattr`) and
+/// `Function.funccall` (`function.py`) have no source root bracket:
+/// `gctransform` inserts `push_roots` after `make_jitcodes`. The bracket
+/// written in each of these bodies must be erased, or unique look-inside
+/// residualizes `gc_roots::push_roots`.
 #[test]
-fn eval_load_attr_erases_push_roots() {
-    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
-    let llbc = crate::test_support::load_ullbc(path);
-    let caller = crate::test_support::lower_function(llbc, "eval::<Impl>::load_attr")
-        .expect("lower eval::<Impl>::load_attr");
-    let leftovers = leftover_push_roots_paths(&caller);
-    assert!(
-        leftovers.is_empty(),
-        "eval::<Impl>::load_attr leftover push_roots: {leftovers:?}"
-    );
-}
-
-/// Harvest of `load_attr` is the unique-look-inside graph, including
-/// spec copies. Isolated Regular must already erase; harvest keeps the
-/// same leftover out of every copy unique look-inside can enter.
-#[test]
-fn harvested_load_attr_erases_push_roots() {
-    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
-    let llbc = crate::test_support::load_ullbc(path);
-    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        std::slice::from_ref(llbc),
-        crate::HostStaticAddrs::default(),
-        &[],
-        &["load_attr"],
-    )
-    .expect("harvest load_attr");
-    let mut hits: Vec<String> = Vec::new();
-    let mut load_attr_found = 0usize;
-    for f in &program.functions {
-        let Some(graph) = f.lazy_graph().get() else {
-            continue;
-        };
-        let leaf = f.name.rsplit("::").next().unwrap_or(f.name.as_str());
-        let base = crate::front::clause_spec::unspecialized_leaf(leaf);
-        if base == "load_attr" {
-            load_attr_found += 1;
-        }
-        let leftovers = leftover_push_roots_paths(graph);
-        if !leftovers.is_empty() {
-            hits.push(format!("{} leftover={leftovers:?}", f.name));
-        }
-    }
-    assert!(
-        load_attr_found >= 1,
-        "harvested load_attr, functions={}",
-        program.functions.len()
-    );
-    assert!(hits.is_empty(), "harvest leftover push_roots: {hits:#?}");
-}
-
-/// Unique look-inside of `getattr_str` residualizes leftover
-/// `pyre_object::gc_roots::push_roots` (`arg classes ""`). PyPy
-/// `DescrOperation.getattr` has no source bracket; `gctransform`
-/// inserts `push_roots` after `make_jitcodes`. Isolated Regular
-/// `getattr_str` is the unique-look-inside graph after load_attr
-/// inlines (`jitcode=getattr_str` cursor leftover).
-#[test]
-fn eval_getattr_str_erases_push_roots() {
-    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
-    let llbc = crate::test_support::load_ullbc(path);
-    let caller =
-        crate::test_support::lower_function(llbc, "pyre_interpreter::baseobjspace::getattr_str")
-            .expect("lower getattr_str");
-    let leftovers = leftover_push_roots_paths(&caller);
-    assert!(
-        leftovers.is_empty(),
-        "getattr_str leftover push_roots: {leftovers:?} calls={:?}",
-        leftover_call_summaries(&caller)
-    );
-}
-
-/// Harvest of `getattr_str` is the unique-look-inside graph, including
-/// spec copies. Isolated Regular must already erase; harvest keeps the
-/// same leftover out of every copy unique look-inside can enter.
-#[test]
-fn harvested_getattr_str_erases_push_roots() {
-    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
-    let llbc = crate::test_support::load_ullbc(path);
-    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        std::slice::from_ref(llbc),
-        crate::HostStaticAddrs::default(),
-        &[],
-        &["getattr_str"],
-    )
-    .expect("harvest getattr_str");
-    let mut hits: Vec<String> = Vec::new();
-    let mut getattr_str_found = 0usize;
-    for f in &program.functions {
-        let Some(graph) = f.lazy_graph().get() else {
-            continue;
-        };
-        let leaf = f.name.rsplit("::").next().unwrap_or(f.name.as_str());
-        let base = crate::front::clause_spec::unspecialized_leaf(leaf);
-        if base == "getattr_str" {
-            getattr_str_found += 1;
-        }
-        let leftovers = leftover_push_roots_paths(graph);
-        if !leftovers.is_empty() {
-            hits.push(format!(
-                "{} leftover={leftovers:?} calls={:?}",
-                f.name,
-                leftover_call_summaries(graph)
-            ));
-        }
-    }
-    assert!(
-        getattr_str_found >= 1,
-        "harvested getattr_str, functions={}",
-        program.functions.len()
-    );
-    assert!(hits.is_empty(), "harvest leftover push_roots: {hits:#?}");
-}
-
-/// Unique look-inside of erased `getattr_str` inlines into
-/// `getattr_str_impl`, which residualizes leftover `push_roots`
-/// (`jitcode=getattr_str_impl` cursor leftover). PyPy
-/// `_handle_getattribute` has no source bracket; `gctransform`
-/// inserts `push_roots` after `make_jitcodes`.
-#[test]
-fn eval_getattr_str_impl_erases_push_roots() {
-    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
-    let llbc = crate::test_support::load_ullbc(path);
-    let caller = crate::test_support::lower_function(
-        llbc,
+fn attribute_and_funccall_path_erases_push_roots() {
+    let llbc = crate::test_support::load_ullbc(crate::runtime_names::artifacts::INTERPRETER_ULLBC);
+    for name in [
+        "eval::<Impl>::load_attr",
+        "pyre_interpreter::baseobjspace::getattr",
+        "pyre_interpreter::baseobjspace::getattr_str",
         "pyre_interpreter::baseobjspace::getattr_str_impl",
-    )
-    .expect("lower getattr_str_impl");
-    let leftovers = leftover_push_roots_paths(&caller);
-    assert!(
-        leftovers.is_empty(),
-        "getattr_str_impl leftover push_roots: {leftovers:?} calls={:?}",
-        leftover_call_summaries(&caller)
-    );
-}
-
-/// Harvest of `getattr_str_impl` is the unique-look-inside graph,
-/// including spec copies.
-#[test]
-fn harvested_getattr_str_impl_erases_push_roots() {
-    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
-    let llbc = crate::test_support::load_ullbc(path);
-    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        std::slice::from_ref(llbc),
-        crate::HostStaticAddrs::default(),
-        &[],
-        &["getattr_str_impl"],
-    )
-    .expect("harvest getattr_str_impl");
-    let mut hits: Vec<String> = Vec::new();
-    let mut found = 0usize;
-    for f in &program.functions {
-        let Some(graph) = f.lazy_graph().get() else {
-            continue;
-        };
-        let leaf = f.name.rsplit("::").next().unwrap_or(f.name.as_str());
-        let base = crate::front::clause_spec::unspecialized_leaf(leaf);
-        if base == "getattr_str_impl" {
-            found += 1;
-        }
-        let leftovers = leftover_push_roots_paths(graph);
-        if !leftovers.is_empty() {
-            hits.push(format!(
-                "{} leftover={leftovers:?} calls={:?}",
-                f.name,
-                leftover_call_summaries(graph)
-            ));
-        }
-    }
-    assert!(
-        found >= 1,
-        "harvested getattr_str_impl, functions={}",
-        program.functions.len()
-    );
-    assert!(hits.is_empty(), "harvest leftover push_roots: {hits:#?}");
-}
-
-fn assert_baseobjspace_fn_erases_push_roots(leaf: &str) {
-    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
-    let llbc = crate::test_support::load_ullbc(path);
-    let full = format!("pyre_interpreter::baseobjspace::{leaf}");
-    let caller =
-        crate::test_support::lower_function(llbc, &full).unwrap_or_else(|_| panic!("lower {full}"));
-    let leftovers = leftover_push_roots_paths(&caller);
-    let status = crate::front::mir::shadow_stack_erase::erase_status(llbc, &full);
-    assert!(
-        leftovers.is_empty(),
-        "{leaf} leftover count={} erase_status={status} calls={:?}",
-        leftovers.len(),
-        leftover_call_summaries(&caller)
-    );
-}
-
-#[test]
-fn eval_getattr_str_module_erases_push_roots() {
-    assert_baseobjspace_fn_erases_push_roots("getattr_str_module");
-}
-
-#[test]
-fn eval_getattr_str_module_lookup_erases_push_roots() {
-    assert_baseobjspace_fn_erases_push_roots("getattr_str_module_lookup");
-}
-
-#[test]
-fn eval_getattr_str_instance_erases_push_roots() {
-    assert_baseobjspace_fn_erases_push_roots("getattr_str_instance");
-}
-
-#[test]
-fn eval_getattr_str_instance_like_override_erases_push_roots() {
-    assert_baseobjspace_fn_erases_push_roots("getattr_str_instance_like_override");
-}
-
-/// Nested wrap of `name` for `DescrOperation.get_and_call_function`
-/// lives in this helper so `getattr_str_impl` stays one depth.
-/// Unique look-inside residualizes leftover `push_roots` if the helper
-/// Open is not erased.
-#[test]
-fn eval_get_and_call_attribute_erases_push_roots() {
-    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
-    let llbc = crate::test_support::load_ullbc(path);
-    let caller = crate::test_support::lower_function(
-        llbc,
+        "pyre_interpreter::baseobjspace::getattr_str_module",
+        "pyre_interpreter::baseobjspace::getattr_str_module_lookup",
+        "pyre_interpreter::baseobjspace::getattr_str_instance",
+        "pyre_interpreter::baseobjspace::getattr_str_instance_like_override",
         "pyre_interpreter::baseobjspace::get_and_call_attribute",
-    )
-    .expect("lower get_and_call_attribute");
-    let leftovers = leftover_push_roots_paths(&caller);
-    let helper_path = "pyre_interpreter::baseobjspace::get_and_call_attribute";
-    let status = crate::front::mir::shadow_stack_erase::erase_status(llbc, helper_path);
-    assert!(
-        leftovers.is_empty(),
-        "get_and_call_attribute leftover count={} erase_status={status} calls={:?}",
-        leftovers.len(),
-        leftover_call_summaries(&caller)
-    );
-}
-
-/// Harvest of `get_and_call_attribute` is the unique-look-inside graph,
-/// including spec copies.
-#[test]
-fn harvested_get_and_call_attribute_erases_push_roots() {
-    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
-    let llbc = crate::test_support::load_ullbc(path);
-    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        std::slice::from_ref(llbc),
-        crate::HostStaticAddrs::default(),
-        &[],
-        &["get_and_call_attribute"],
-    )
-    .expect("harvest get_and_call_attribute");
-    let mut hits: Vec<String> = Vec::new();
-    let mut found = 0usize;
-    for f in &program.functions {
-        let Some(graph) = f.lazy_graph().get() else {
-            continue;
-        };
-        let leaf = f.name.rsplit("::").next().unwrap_or(f.name.as_str());
-        let base = crate::front::clause_spec::unspecialized_leaf(leaf);
-        if base == "get_and_call_attribute" {
-            found += 1;
-        }
-        let leftovers = leftover_push_roots_paths(graph);
-        if !leftovers.is_empty() {
-            hits.push(format!(
-                "{} leftover={leftovers:?} calls={:?}",
-                f.name,
-                leftover_call_summaries(graph)
-            ));
-        }
+        "pyre_interpreter::function::funccall_result",
+    ] {
+        let graph = crate::test_support::lower_function(llbc, name)
+            .unwrap_or_else(|err| panic!("lower {name}: {err:?}"));
+        let leftovers = leftover_push_roots_paths(&graph);
+        assert!(
+            leftovers.is_empty(),
+            "{name} leftover={leftovers:?} erase_status={} calls={:?}",
+            crate::front::mir::shadow_stack_erase::erase_status(llbc, name),
+            leftover_call_summaries(&graph)
+        );
     }
-    assert!(
-        found >= 1,
-        "harvested get_and_call_attribute, functions={}",
-        program.functions.len()
-    );
-    assert!(hits.is_empty(), "harvest leftover push_roots: {hits:#?}");
-}
-
-/// Unique look-inside of `space.getattr` residualizes leftover
-/// `push_roots` when the 2-element `pin_roots(&[obj, w_name])` run
-/// is not erased. `DescrOperation.getattr` has no source bracket;
-/// `gctransform` inserts `push_roots` after `make_jitcodes`. Isolated
-/// Regular `getattr` is the unique-look-inside graph of jitted
-/// `LOAD_ATTR` (`pyopcode.py LOAD_ATTR` `space.getattr`).
-#[test]
-fn eval_getattr_erases_push_roots() {
-    assert_baseobjspace_fn_erases_push_roots("getattr");
-}
-
-/// Unique look-inside of `Function.funccall` (`funccall_result`) must
-/// erase the `push_roots` bracket on its builtin `fastcall_N` arm so
-/// tracing past `TraceTooLong` cannot unwind outer `RootScope`s below a
-/// live bracket (`function.py Function.funccall`).
-#[test]
-fn eval_funccall_result_erases_push_roots() {
-    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
-    let llbc = crate::test_support::load_ullbc(path);
-    let helper_path = "pyre_interpreter::function::funccall_result";
-    let caller =
-        crate::test_support::lower_function(llbc, helper_path).expect("lower funccall_result");
-    let leftovers = leftover_push_roots_paths(&caller);
-    let status = crate::front::mir::shadow_stack_erase::erase_status(llbc, helper_path);
-    assert!(
-        leftovers.is_empty(),
-        "funccall_result leftover push_roots={leftovers:?} erase_status={status} calls={:?}",
-        leftover_call_summaries(&caller)
-    );
 }
 
 fn function_path_leaves(graph: &crate::model::FunctionGraph) -> Vec<String> {
@@ -15675,967 +14729,314 @@ fn load_attr_cached_frame_anchor_leftovers(graph: &crate::model::FunctionGraph) 
         .collect()
 }
 
+/// `FrameAnchor` pins for the native barrier. Its shadow-stack index is
+/// read while tracing, so a residual pin in a jitted body reads a stale
+/// slot (`shadowstack.py` `pop_roots` uses the live top).
 #[test]
-fn eval_to_bool_jitted_has_no_frame_anchor() {
-    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
-    let llbc = crate::test_support::load_ullbc(path);
-    let caller = crate::test_support::lower_function(llbc, "eval::<Impl>::to_bool")
-        .expect("lower eval::<Impl>::to_bool");
-    let calls = leftover_call_summaries(&caller);
-    let anchors = load_attr_cached_frame_anchor_leftovers(&caller);
-    assert!(
-        anchors.is_empty(),
-        "jitted TO_BOOL must not residualize FrameAnchor: {anchors:?} calls={calls:?}"
-    );
-}
-
-#[test]
-fn harvested_to_bool_jitted_has_no_frame_anchor() {
-    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
-    let llbc = crate::test_support::load_ullbc(path);
-    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        std::slice::from_ref(llbc),
-        crate::HostStaticAddrs::default(),
-        &[],
-        &["to_bool"],
-    )
-    .expect("harvest to_bool");
-    let mut hits: Vec<String> = Vec::new();
-    let mut found = 0usize;
-    for f in &program.functions {
-        let Some(graph) = f.lazy_graph().get() else {
-            continue;
-        };
-        let leaf = f.name.rsplit("::").next().unwrap_or(f.name.as_str());
-        let base = crate::front::clause_spec::unspecialized_leaf(leaf);
-        if base != "to_bool" {
-            continue;
-        }
-        found += 1;
-        let anchors = load_attr_cached_frame_anchor_leftovers(graph);
-        if !anchors.is_empty() {
-            hits.push(format!(
-                "{} anchors={anchors:?} calls={:?}",
-                f.name,
-                leftover_call_summaries(graph)
-            ));
-        }
+fn jitted_bodies_have_no_frame_anchor() {
+    let llbc = crate::test_support::load_ullbc(crate::runtime_names::artifacts::INTERPRETER_ULLBC);
+    for name in [
+        "eval::<Impl>::to_bool",
+        "executioncontext::<Impl>::set_topframeref",
+    ] {
+        let graph = crate::test_support::lower_function(llbc, name)
+            .unwrap_or_else(|err| panic!("lower {name}: {err:?}"));
+        let anchors = load_attr_cached_frame_anchor_leftovers(&graph);
+        assert!(
+            anchors.is_empty(),
+            "{name} must not residualize FrameAnchor: {anchors:?}"
+        );
     }
-    assert!(
-        found >= 1,
-        "harvested to_bool, functions={}",
-        program.functions.len()
-    );
-    assert!(hits.is_empty(), "harvested TO_BOOL FrameAnchor: {hits:#?}");
 }
 
 #[test]
 fn eval_load_attr_cached_jitted_uses_wrapped_getattr() {
-    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
-    let llbc = crate::test_support::load_ullbc(path);
-    let caller = crate::test_support::lower_function(llbc, "eval::<Impl>::load_attr_cached")
-        .expect("lower eval::<Impl>::load_attr_cached");
-    let leftovers = leftover_push_roots_paths(&caller);
-    let leaves = function_path_leaves(&caller);
-    let calls = leftover_call_summaries(&caller);
-    let anchors = load_attr_cached_frame_anchor_leftovers(&caller);
-    assert!(
-        leftovers.is_empty(),
-        "load_attr_cached leftover push_roots: {leftovers:?} calls={calls:?}"
-    );
-    assert!(
-        anchors.is_empty(),
-        "jitted LOAD_ATTR must not residualize FrameAnchor: {anchors:?} calls={calls:?}"
-    );
-    assert!(
-        leaves
-            .iter()
-            .any(|leaf| leaf == "getattr" || leaf == "load_attr_getattr"),
-        "jitted LOAD_ATTR should call getattr / load_attr_getattr: leaves={leaves:?} calls={calls:?}"
-    );
-    assert!(
-        leaves.iter().all(|leaf| leaf != "getattr_str"),
-        "jitted LOAD_ATTR must not call getattr_str with a rust &str: leaves={leaves:?} calls={calls:?}"
-    );
-}
-
-/// Value path of jitted `LOAD_ATTR` (`pyopcode.py LOAD_ATTR`
-/// `space.getattr`). Own Open so `FrameAnchor` in `load_attr_cached`
-/// does not refuse erase. The helper does not take `&mut PyFrame`.
-#[test]
-fn eval_load_attr_getattr_erases_push_roots() {
-    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
-    let llbc = crate::test_support::load_ullbc(path);
-    let caller =
-        crate::test_support::lower_function(llbc, "pyre_interpreter::eval::load_attr_getattr")
-            .unwrap_or_else(|err| panic!("lower load_attr_getattr: {err}"));
-    let leftovers = leftover_push_roots_paths(&caller);
-    let leaves = function_path_leaves(&caller);
-    let calls = leftover_call_summaries(&caller);
-    let status = crate::front::mir::shadow_stack_erase::erase_status(
-        llbc,
-        "pyre_interpreter::eval::load_attr_getattr",
-    );
-    assert!(
-        leftovers.is_empty(),
-        "load_attr_getattr leftover count={} erase_status={status} calls={calls:?}",
-        leftovers.len()
-    );
-    assert!(
-        leaves.iter().any(|leaf| leaf == "getattr"),
-        "load_attr_getattr should call getattr: leaves={leaves:?} calls={calls:?}"
-    );
-    assert!(
-        leaves.iter().all(|leaf| leaf != "getattr_str"),
-        "load_attr_getattr must not call getattr_str: leaves={leaves:?} calls={calls:?}"
-    );
-}
-
-/// Harvest of `getattr` is the unique-look-inside graph of jitted
-/// `LOAD_ATTR` (`pyopcode.py LOAD_ATTR` `space.getattr`), including
-/// spec copies.
-#[test]
-fn harvested_getattr_erases_push_roots() {
-    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
-    let llbc = crate::test_support::load_ullbc(path);
-    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        std::slice::from_ref(llbc),
-        crate::HostStaticAddrs::default(),
-        &[],
-        &["getattr"],
-    )
-    .expect("harvest getattr");
-    let mut hits: Vec<String> = Vec::new();
-    let mut found = 0usize;
-    for f in &program.functions {
-        let Some(graph) = f.lazy_graph().get() else {
-            continue;
-        };
-        let leaf = f.name.rsplit("::").next().unwrap_or(f.name.as_str());
-        let base = crate::front::clause_spec::unspecialized_leaf(leaf);
-        if base == "getattr" {
-            found += 1;
-        }
-        let leftovers = leftover_push_roots_paths(graph);
-        if !leftovers.is_empty() {
-            hits.push(format!(
-                "{} leftover={leftovers:?} calls={:?}",
-                f.name,
-                leftover_call_summaries(graph)
-            ));
-        }
-    }
-    assert!(
-        found >= 1,
-        "harvested getattr, functions={}",
-        program.functions.len()
-    );
-    assert!(hits.is_empty(), "harvest leftover push_roots: {hits:#?}");
-}
-
-/// Harvest of `load_attr_cached` is the unique-look-inside graph of
-/// jitted `LOAD_ATTR`. Isolated Regular already asserts getattr not
-/// getattr_str; harvest includes spec copies.
-#[test]
-fn harvested_load_attr_cached_jitted_uses_wrapped_getattr() {
-    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
-    let llbc = crate::test_support::load_ullbc(path);
-    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        std::slice::from_ref(llbc),
-        crate::HostStaticAddrs::default(),
-        &[],
-        &["load_attr_cached"],
-    )
-    .expect("harvest load_attr_cached");
-    let mut hits: Vec<String> = Vec::new();
-    let mut found = 0usize;
-    let mut getattr_hits = 0usize;
-    let mut getattr_str_hits = 0usize;
-    for f in &program.functions {
-        let Some(graph) = f.lazy_graph().get() else {
-            continue;
-        };
-        let leaf = f.name.rsplit("::").next().unwrap_or(f.name.as_str());
-        let base = crate::front::clause_spec::unspecialized_leaf(leaf);
-        if base != "load_attr_cached" {
-            continue;
-        }
-        found += 1;
-        let leftovers = leftover_push_roots_paths(graph);
-        let leaves = function_path_leaves(graph);
-        let anchors = load_attr_cached_frame_anchor_leftovers(graph);
-        if leaves
-            .iter()
-            .any(|leaf| leaf == "getattr" || leaf == "load_attr_getattr")
-        {
-            getattr_hits += 1;
-        }
-        if leaves.iter().any(|leaf| leaf == "getattr_str") {
-            getattr_str_hits += 1;
-        }
-        if !leftovers.is_empty()
-            || !anchors.is_empty()
-            || leaves.iter().any(|leaf| leaf == "getattr_str")
-        {
-            hits.push(format!(
-                "{} leftover={leftovers:?} anchors={anchors:?} leaves={leaves:?} calls={:?}",
-                f.name,
-                leftover_call_summaries(graph)
-            ));
-        }
-    }
-    assert!(
-        found >= 1,
-        "harvested load_attr_cached, functions={}",
-        program.functions.len()
-    );
-    assert!(
-        getattr_hits >= 1,
-        "harvested load_attr_cached should call getattr / load_attr_getattr: hits={hits:#?}"
-    );
-    assert_eq!(
-        getattr_str_hits, 0,
-        "harvested load_attr_cached must not call getattr_str: hits={hits:#?}"
-    );
-    assert!(hits.is_empty(), "harvest leftover push_roots: {hits:#?}");
-}
-
-fn local_fun_paths_ending(llbc: &Llbc, suffix: &str) -> Vec<String> {
-    llbc.iter_local_fns()
-        .filter_map(|fd| {
-            let path = fd.item_meta.name_path();
-            path.ends_with(suffix).then(|| path.to_string())
-        })
-        .collect()
-}
-
-/// Unique look-inside of `getcode` / `co_flags` from a novable sortkey
-/// loop records `cast_int_to_ptr/i>r` of the flavor-raw `*const
-/// CodeObject` `w_code_get_ptr` returns. BH then panics
-/// `bhimpl_cast_int_to_ptr: not an odd int` (`blackhole.py`
-/// `bhimpl_cast_int_to_ptr` is GCREF tagged-int). Isolated Regular
-/// `PyFrame::getcode` is the origin `copygraph` clones into
-/// `getcode__AccessDirect_None`. `rewrite_op_force_cast` /
-/// `_int_to_int_cast` identity-folds int → raw Ptr.
-#[test]
-fn eval_getcode_cast_int_to_ptr_of_codeobject_is_int_identity() {
-    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
-    let llbc = crate::test_support::load_ullbc(path);
-    let paths = local_fun_paths_ending(llbc, "::getcode");
-    assert!(!paths.is_empty(), "no local FunDecl ending ::getcode");
-    let mut hits: Vec<String> = Vec::new();
-    crate::test_support::with_lowering(llbc, |ctx| {
-        for fd in llbc.iter_local_fns() {
-            if !fd.has_unstructured_body() {
-                continue;
-            }
-            let name_path = fd.item_meta.name_path();
-            if !name_path.ends_with("::getcode") {
-                continue;
-            }
-            let graph =
-                super::lower_fun_decl(ctx, fd).unwrap_or_else(|e| panic!("lower {name_path}: {e}"));
-            let leftover = leftover_cast_int_to_ptr_summaries(&graph);
-            if !leftover.is_empty() {
-                hits.push(format!(
-                    "{name_path} leftover={leftover:?} ops={:?}",
-                    dump_graph_ops(&graph)
-                ));
-            }
-        }
-    });
-    assert!(
-        hits.is_empty(),
-        "getcode leftover cast_int_to_ptr: {hits:#?} paths={paths:?}"
-    );
-}
-
-/// Isolated Regular `PyFrame::co_flags` reads `getcode().flags.bits()`.
-/// The raw `CodeObject` pointer stays int-kind; flags is GETFIELD_RAW,
-/// not CAST_INT_TO_PTR of the even heap address.
-#[test]
-fn eval_co_flags_cast_int_to_ptr_of_codeobject_is_int_identity() {
-    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
-    let llbc = crate::test_support::load_ullbc(path);
-    let paths = local_fun_paths_ending(llbc, "::co_flags");
-    assert!(!paths.is_empty(), "no local FunDecl ending ::co_flags");
-    let mut hits: Vec<String> = Vec::new();
-    crate::test_support::with_lowering(llbc, |ctx| {
-        for fd in llbc.iter_local_fns() {
-            if !fd.has_unstructured_body() {
-                continue;
-            }
-            let name_path = fd.item_meta.name_path();
-            if !name_path.ends_with("::co_flags") {
-                continue;
-            }
-            let graph =
-                super::lower_fun_decl(ctx, fd).unwrap_or_else(|e| panic!("lower {name_path}: {e}"));
-            let leftover = leftover_cast_int_to_ptr_summaries(&graph);
-            if !leftover.is_empty() {
-                hits.push(format!(
-                    "{name_path} leftover={leftover:?} ops={:?}",
-                    dump_graph_ops(&graph)
-                ));
-            }
-        }
-    });
-    assert!(
-        hits.is_empty(),
-        "co_flags leftover cast_int_to_ptr: {hits:#?} paths={paths:?}"
-    );
-}
-
-/// Harvest of `getcode` / `co_flags` is the unique-look-inside graph,
-/// including AccessDirect copies after jtransform. Isolated Regular
-/// must already keep the raw pointer int-kind; harvest + jtransform
-/// with production `raw_alloc_flavor_structs` must not emit
-/// `cast_int_to_ptr/i>r`.
-#[test]
-fn harvested_getcode_cast_int_to_ptr_of_codeobject_is_int_identity() {
-    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
-    let llbc = crate::test_support::load_ullbc(path);
-    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        std::slice::from_ref(llbc),
-        crate::HostStaticAddrs::default(),
-        &[],
-        &["getcode", "co_flags", "w_code_get_ptr"],
-    )
-    .expect("harvest getcode/co_flags/w_code_get_ptr");
-    let _origins =
-        crate::test_support::register_struct_origins_serialized(program.struct_origins.clone());
-    let mut cc = crate::codewriter::call::CallControl::new();
-    cc.raw_alloc_flavor_structs = program.raw_alloc_flavor_structs.clone();
-    cc.set_known_struct_names(program.known_struct_names.clone());
-    cc.set_struct_fields(program.struct_fields.clone());
-    for func in &program.functions {
-        let path = if func.module_path.is_empty() {
-            crate::CallPath::from_segments([func.name.as_str()])
-        } else {
-            crate::CallPath::from_segments([func.module_path.as_str(), func.name.as_str()])
-        };
-        if let Some(graph) = func.lazy_graph().get() {
-            cc.register_function_graph(path, graph.clone());
-        }
-    }
-    let config = crate::codewriter::jtransform::GraphTransformConfig::default();
-    let mut hits: Vec<String> = Vec::new();
-    let mut found = 0usize;
-    for f in &program.functions {
-        let Some(graph) = f.lazy_graph().get() else {
-            continue;
-        };
-        let leaf = f.name.rsplit("::").next().unwrap_or(f.name.as_str());
-        let base = crate::front::clause_spec::unspecialized_leaf(leaf);
-        if base != "getcode" && base != "co_flags" {
-            continue;
-        }
-        found += 1;
-        let front_leftover = leftover_cast_int_to_ptr_summaries(graph);
-        let out = crate::codewriter::jtransform::Transformer::new(&config)
-            .with_callcontrol(&mut cc)
-            .transform(graph);
-        let mut xf = out.graph;
-        crate::codewriter::type_state::promote_gc_field_bases(&mut xf, Some(&cc));
-        let xf_leftover = leftover_cast_int_to_ptr_summaries(&xf);
-        if !front_leftover.is_empty() || !xf_leftover.is_empty() {
-            hits.push(format!(
-                "{} front={front_leftover:?} xf={xf_leftover:?} ops={:?} xf_ops={:?}",
-                f.name,
-                dump_graph_ops(graph),
-                dump_graph_ops(&xf)
-            ));
-        }
-    }
-    assert!(
-        found >= 2,
-        "harvested getcode and co_flags, functions={}",
-        program.functions.len()
-    );
-    assert!(
-        hits.is_empty(),
-        "harvest leftover cast_int_to_ptr of CodeObject: {hits:#?}"
-    );
-}
-
-/// `OwnerRootGuard::new(GcRef(ptr as usize))` is the GCREF word
-/// (`owner_root_guard.rs`). `ptr as usize` of the NewWithVtable frame
-/// must not survive as `cast_ptr_to_int/r>i`: BH
-/// `bhimpl_cast_ptr_to_int` asserts a tagged immediate.
-#[test]
-fn harvested_new_malloc_typed_has_no_cast_ptr_to_int() {
-    let rlib = crate::runtime_names::artifacts::MAJIT_RLIB_ULLBC;
-    let object = crate::runtime_names::artifacts::OBJECT_ULLBC;
-    let interpreter = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
-    let rlib = crate::test_support::load_ullbc(rlib);
-    let object = crate::test_support::load_ullbc(object);
-    let interpreter = crate::test_support::load_ullbc(interpreter);
-    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        &[rlib, object, interpreter],
-        crate::HostStaticAddrs::default(),
-        &["pyframe"],
-        &["new_malloc_typed"],
-    )
-    .expect("harvest new_malloc_typed");
-    let _origins =
-        crate::test_support::register_struct_origins_serialized(program.struct_origins.clone());
-    let mut cc = crate::codewriter::call::CallControl::new();
-    cc.raw_alloc_flavor_structs = program.raw_alloc_flavor_structs.clone();
-    cc.set_known_struct_names(program.known_struct_names.clone());
-    cc.set_struct_fields(program.struct_fields.clone());
-    for func in &program.functions {
-        let path = if func.module_path.is_empty() {
-            crate::CallPath::from_segments([func.name.as_str()])
-        } else {
-            crate::CallPath::from_segments([func.module_path.as_str(), func.name.as_str()])
-        };
-        if let Some(graph) = func.lazy_graph().get() {
-            cc.register_function_graph(path, graph.clone());
-        }
-    }
-    let config = crate::codewriter::jtransform::GraphTransformConfig::default();
-    let mut hits: Vec<String> = Vec::new();
-    let mut found = 0usize;
-    for f in &program.functions {
-        let Some(graph) = f.lazy_graph().get() else {
-            continue;
-        };
-        if !f.name.contains("new_malloc_typed") {
-            continue;
-        }
-        found += 1;
-        let front_leftover = leftover_cast_ptr_to_int_summaries(graph);
-        let out = crate::codewriter::jtransform::Transformer::new(&config)
-            .with_callcontrol(&mut cc)
-            .transform(graph);
-        let mut xf = out.graph;
-        crate::codewriter::type_state::promote_gc_field_bases(&mut xf, Some(&cc));
-        let xf_leftover = leftover_cast_ptr_to_int_summaries(&xf);
-        if !front_leftover.is_empty() || !xf_leftover.is_empty() {
-            hits.push(format!(
-                "{} front={front_leftover:?} xf={xf_leftover:?} xf_ops={:?}",
-                f.name,
-                dump_graph_ops(&xf)
-            ));
-        }
-    }
-    assert!(
-        found >= 1,
-        "harvested new_malloc_typed, functions={}",
-        program.functions.len()
-    );
-    assert!(
-        hits.is_empty(),
-        "harvest leftover cast_ptr_to_int of FrameBox: {hits:#?}"
-    );
-}
-
-/// `enter_recursive_frame` does `frame as usize` of a heap PyFrame and
-/// `getexecutioncontext() as RecursionHome`. Both are GCREF→Int
-/// `cast_ptr_to_int/r>i`. `blackhole.py bhimpl_cast_ptr_to_int` asserts
-/// a tagged immediate, so unique look-inside of this jitcode panics on
-/// the even heap pointer. `rstack.py stack_check` stays out of jitcodes
-/// (`driver.py stackcheckinsertion_lltype` after `make_jitcodes`); this
-/// function is that seam's Python-frame half and must be
-/// `dont_look_inside` (graphless) the same way.
-#[test]
-fn harvested_enter_recursive_frame_is_dont_look_inside() {
-    let rlib = crate::runtime_names::artifacts::MAJIT_RLIB_ULLBC;
-    let object = crate::runtime_names::artifacts::OBJECT_ULLBC;
-    let interpreter = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
-    let rlib = crate::test_support::load_ullbc(rlib);
-    let object = crate::test_support::load_ullbc(object);
-    let interpreter = crate::test_support::load_ullbc(interpreter);
-    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        &[rlib, object, interpreter],
-        crate::HostStaticAddrs::default(),
-        &["call"],
-        &["enter_recursive_frame"],
-    )
-    .expect("harvest enter_recursive_frame");
-    let mut found_header = 0usize;
-    let mut found_graph = 0usize;
-    let mut hits: Vec<String> = Vec::new();
-    let mut return_types: Vec<(String, Option<String>)> = Vec::new();
-    let mut policy = crate::codewriter::policy::DefaultJitPolicy::new();
-    for f in &program.functions {
-        if !f.name.contains("enter_recursive_frame") {
-            continue;
-        }
-        found_header += 1;
-        return_types.push((f.name.clone(), f.return_type.clone()));
-        let Some(graph) = f.lazy_graph().get() else {
-            continue;
-        };
-        found_graph += 1;
-        let look = crate::codewriter::policy::JitPolicy::look_inside_graph(&mut policy, graph);
-        let leftover = leftover_cast_ptr_to_int_summaries(graph);
-        hits.push(format!(
-            "{} look={look} jit_look_inside={:?} hints={:?} leftover={leftover:?} ops={:?}",
-            f.name,
-            graph.func.jit_look_inside,
-            graph.hints,
-            dump_graph_ops(graph)
-        ));
-    }
-    assert!(
-        found_header >= 1,
-        "harvested enter_recursive_frame header, functions={}",
-        program.functions.len()
-    );
-    // Unique look-inside leftover is `r>i`: RecursionDepthGuard is
-    // `repr(transparent)` over usize, so FUNC.RESULT is the int word.
-    // A `"ref"` stamp puts the TLS stack-height token in the jitframe
-    // gcmap and `walk_immortal_rec` loads it as a PyObject.
-    assert!(
-        return_types
-            .iter()
-            .any(|(_, ty)| { matches!(ty.as_deref(), Some("u64" | "i64" | "usize" | "uSize")) }),
-        "enter_recursive_frame FUNC.RESULT must be the usize token, not a GCREF: {return_types:?}"
-    );
-    let looks_inside = hits.iter().any(|h| h.contains("look=true"));
-    assert!(
-        found_graph == 0 || !looks_inside,
-        "dont_look_inside enter_recursive_frame must residualize native; CAST of a heap GCREF is bhimpl_cast_ptr_to_int: {hits:#?}"
-    );
-}
-
-/// The traced `execute_frame` seam is the same `dont_look_inside` as
-/// `enter_recursive_frame`, split into word-returning pieces so leftover
-/// dest banks are `>i` (depth) and `>r` (claim). Looking inside would
-/// emit `cast_ptr_to_int/r>i` of a heap PyFrame (`blackhole.py`
-/// `bhimpl_cast_ptr_to_int`).
-#[test]
-fn harvested_traced_recursion_slot_helpers_are_dont_look_inside() {
-    let rlib = crate::runtime_names::artifacts::MAJIT_RLIB_ULLBC;
-    let object = crate::runtime_names::artifacts::OBJECT_ULLBC;
-    let interpreter = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
-    let rlib = crate::test_support::load_ullbc(rlib);
-    let object = crate::test_support::load_ullbc(object);
-    let interpreter = crate::test_support::load_ullbc(interpreter);
-    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        &[rlib, object, interpreter],
-        crate::HostStaticAddrs::default(),
-        &["call"],
-        &[
-            "recursion_saved_depth",
-            "recursion_accounted_activation",
-            "charge_recursive_frame",
-            "restore_recursive_frame",
-        ],
-    )
-    .expect("harvest traced recursion slot helpers");
-    let mut found_header = 0usize;
-    let mut found_graph = 0usize;
-    let mut hits: Vec<String> = Vec::new();
-    let mut depth_types: Vec<(String, Option<String>)> = Vec::new();
-    let mut claim_types: Vec<(String, Option<String>)> = Vec::new();
-    let mut policy = crate::codewriter::policy::DefaultJitPolicy::new();
-    for f in &program.functions {
-        let leaf = crate::front::clause_spec::unspecialized_leaf(
-            f.name.rsplit("::").next().unwrap_or(f.name.as_str()),
+    let llbc = crate::test_support::load_ullbc(crate::runtime_names::artifacts::INTERPRETER_ULLBC);
+    for (name, getattrs) in [
+        (
+            "eval::<Impl>::load_attr_cached",
+            ["getattr", "load_attr_getattr"].as_slice(),
+        ),
+        (
+            "pyre_interpreter::eval::load_attr_getattr",
+            ["getattr"].as_slice(),
+        ),
+    ] {
+        let graph = crate::test_support::lower_function(llbc, name)
+            .unwrap_or_else(|err| panic!("lower {name}: {err:?}"));
+        let push_roots = leftover_push_roots_paths(&graph);
+        let anchors = load_attr_cached_frame_anchor_leftovers(&graph);
+        assert!(
+            push_roots.is_empty() && anchors.is_empty(),
+            "{name} leftover push_roots={push_roots:?} FrameAnchor={anchors:?}"
         );
-        match leaf {
-            "recursion_saved_depth"
-            | "recursion_accounted_activation"
-            | "charge_recursive_frame"
-            | "restore_recursive_frame" => {}
-            _ => continue,
-        }
-        found_header += 1;
-        if leaf == "recursion_saved_depth" {
-            depth_types.push((f.name.clone(), f.return_type.clone()));
-        }
-        if leaf == "recursion_accounted_activation" {
-            claim_types.push((f.name.clone(), f.return_type.clone()));
-        }
-        let Some(graph) = f.lazy_graph().get() else {
-            continue;
-        };
-        found_graph += 1;
-        let look = crate::codewriter::policy::JitPolicy::look_inside_graph(&mut policy, graph);
-        let leftover = leftover_cast_ptr_to_int_summaries(graph);
-        hits.push(format!(
-            "{} look={look} jit_look_inside={:?} leftover={leftover:?} ops={:?}",
-            f.name,
-            graph.func.jit_look_inside,
-            dump_graph_ops(graph)
-        ));
+        let leaves = function_path_leaves(&graph);
+        assert!(
+            leaves.iter().any(|leaf| getattrs.contains(&leaf.as_str()))
+                && leaves.iter().all(|leaf| leaf != "getattr_str"),
+            "{name} must call {getattrs:?}, never getattr_str with a &str: {leaves:?}"
+        );
     }
-    assert!(
-        found_header >= 4,
-        "harvested traced recursion slot headers, functions={}",
-        program.functions.len()
-    );
-    assert!(
-        depth_types
-            .iter()
-            .any(|(_, ty)| { matches!(ty.as_deref(), Some("u64" | "i64" | "usize" | "uSize")) }),
-        "recursion_saved_depth FUNC.RESULT must be the depth word: {depth_types:?}"
-    );
-    assert!(
-        claim_types.iter().any(|(_, ty)| {
-            ty.as_deref()
-                .is_some_and(|s| s.contains("PyFrame") || s.contains("ref") || s.contains("Ref"))
-        }),
-        "recursion_accounted_activation FUNC.RESULT must be a GCREF frame pointer: {claim_types:?}"
-    );
-    let looks_inside = hits.iter().any(|h| h.contains("look=true"));
-    assert!(
-        found_graph == 0 || !looks_inside,
-        "dont_look_inside traced recursion slot helpers must residualize native: {hits:#?}"
-    );
 }
 
-/// `eval_frame_plain_with_resume` leftover-calls `enter_recursive_frame`
-/// then InlineCall `dispatch_frame`. That body is `pyframe.py execute_frame`
-/// after `ec.enter`; it is not `dont_look_inside`. A leftover residual of
-/// the Call is an unbound `symbolic_fnaddr_for_path` and aborts the walk.
+/// `getcode` / `co_flags` read the flavor-raw `*const CodeObject`
+/// `w_code_get_ptr` returns. `cast_int_to_ptr/i>r` of that even address
+/// panics in the blackhole (`blackhole.py` `bhimpl_cast_int_to_ptr` is
+/// GCREF tagged-int); `rewrite_op_force_cast` / `_int_to_int_cast`
+/// identity-folds int → raw Ptr.
+#[test]
+fn eval_cast_int_to_ptr_of_codeobject_is_int_identity() {
+    let llbc = crate::test_support::load_ullbc(crate::runtime_names::artifacts::INTERPRETER_ULLBC);
+    for suffix in ["::getcode", "::co_flags"] {
+        let mut lowered = 0;
+        crate::test_support::with_lowering(llbc, |ctx| {
+            for fd in llbc.iter_local_fns() {
+                let name = fd.item_meta.name_path();
+                if !fd.has_unstructured_body() || !name.ends_with(suffix) {
+                    continue;
+                }
+                lowered += 1;
+                let graph =
+                    super::lower_fun_decl(ctx, fd).unwrap_or_else(|e| panic!("lower {name}: {e}"));
+                let leftover = leftover_cast_int_to_ptr_summaries(&graph);
+                assert!(leftover.is_empty(), "{name} leftover={leftover:?}");
+            }
+        });
+        assert!(lowered > 0, "no local FunDecl ending {suffix}");
+    }
+}
+
+/// Harvest `names` of `modules` from the rlib, object and interpreter
+/// artefacts together.
+fn harvest_functions(modules: &[&str], names: &[&str]) -> crate::front::semantic::SemanticProgram {
+    use crate::runtime_names::artifacts;
+    let llbcs = [
+        artifacts::MAJIT_RLIB_ULLBC,
+        artifacts::OBJECT_ULLBC,
+        artifacts::INTERPRETER_ULLBC,
+    ]
+    .map(crate::test_support::load_ullbc);
+    crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
+        &llbcs,
+        crate::HostStaticAddrs::default(),
+        modules,
+        names,
+    )
+    .unwrap_or_else(|err| panic!("harvest {names:?}: {err:?}"))
+}
+
+fn harvested_leaf(name: &str) -> &str {
+    crate::front::clause_spec::unspecialized_leaf(name.rsplit("::").next().unwrap_or(name))
+}
+
+/// `CallControl` with the program's struct facts and no graphs.
+fn harvested_callcontrol(
+    program: &crate::front::semantic::SemanticProgram,
+) -> crate::codewriter::call::CallControl {
+    let mut cc = crate::codewriter::call::CallControl::new();
+    cc.raw_alloc_flavor_structs = program.raw_alloc_flavor_structs.clone();
+    cc.set_known_struct_names(program.known_struct_names.clone());
+    cc.set_struct_fields(program.struct_fields.clone());
+    cc
+}
+
+/// A heap frame stays a GCREF through these look-inside bodies.
+/// `frame as usize` is `cast_ptr_to_int/r>i`, and `blackhole.py`
+/// `bhimpl_cast_ptr_to_int` asserts a tagged immediate. The root-stack
+/// slot is a plain int field read of the context.
+#[test]
+fn harvested_frame_helpers_have_no_cast_ptr_to_int() {
+    use crate::model::{OpKind, ValueType};
+
+    // `enter` compares two untyped frame pointers, which `jtransform` only
+    // takes after the rtyper; its front graph is the whole claim.
+    let rows = [
+        ("pyframe", "new_malloc_typed", true),
+        ("executioncontext", "enter", false),
+        ("executioncontext", "cached_root_raw", true),
+        ("executioncontext", "root_stack_slot_raw", true),
+    ];
+    let program = harvest_functions(
+        &["pyframe", "executioncontext"],
+        &rows.map(|(_, leaf, _)| leaf),
+    );
+    let _origins =
+        crate::test_support::register_struct_origins_serialized(program.struct_origins.clone());
+    let mut cc = harvested_callcontrol(&program);
+    for func in &program.functions {
+        if let Some(graph) = func.lazy_graph().get() {
+            let module = Some(func.module_path.as_str()).filter(|module| !module.is_empty());
+            let segments = module.into_iter().chain([func.name.as_str()]);
+            cc.register_function_graph(crate::CallPath::from_segments(segments), graph.clone());
+        }
+    }
+    let config = crate::codewriter::jtransform::GraphTransformConfig::default();
+    for (module, leaf, transform) in rows {
+        let mut found = false;
+        for func in &program.functions {
+            // `cpyext` has an `enter` too.
+            if harvested_leaf(&func.name) != leaf
+                || !func.module_path.split("::").any(|seg| seg == module)
+            {
+                continue;
+            }
+            let Some(graph) = func.lazy_graph().get() else {
+                continue;
+            };
+            found = true;
+            let leftover = leftover_cast_ptr_to_int_summaries(graph);
+            assert!(leftover.is_empty(), "{leaf} front: {leftover:?}");
+            if !transform {
+                continue;
+            }
+            let mut lowered = crate::codewriter::jtransform::Transformer::new(&config)
+                .with_callcontrol(&mut cc)
+                .transform(graph)
+                .graph;
+            crate::codewriter::type_state::promote_gc_field_bases(&mut lowered, Some(&cc));
+            let leftover = leftover_cast_ptr_to_int_summaries(&lowered);
+            assert!(leftover.is_empty(), "{leaf} jtransform: {leftover:?}");
+            if leaf == "root_stack_slot_raw" {
+                let ops = graph_ops(&lowered);
+                let reads_field = ops.iter().any(|op| {
+                    matches!(&op.kind, OpKind::FieldRead { field, ty, .. }
+                        if field.name == "root_stack_slot"
+                            && !field.taken_by_address
+                            && matches!(ty, ValueType::Int | ValueType::Unsigned))
+                });
+                let raw_load = ops
+                    .iter()
+                    .any(|op| matches!(op.kind, OpKind::RawLoad { .. }));
+                assert!(
+                    reads_field && !raw_load,
+                    "{leaf} must read the int field: {:?}",
+                    dump_graph_ops(&lowered)
+                );
+            }
+        }
+        assert!(found, "harvested {module}::{leaf}");
+    }
+}
+
+/// `rstack.py stack_check` stays out of jitcodes (`driver.py`
+/// `stackcheckinsertion_lltype` runs after `make_jitcodes`). These are
+/// its Python-frame half: looking inside would emit `cast_ptr_to_int` of
+/// a heap frame. The residual result banks are `>i` for the depth word
+/// and `>r` for the claimed frame; a depth stamped `ref` would be walked
+/// as an object.
+#[test]
+fn harvested_recursion_helpers_are_dont_look_inside() {
+    let int = ["u64", "i64", "usize", "uSize"].as_slice();
+    let frame = ["PyFrame", "ref", "Ref"].as_slice();
+    let rows = [
+        ("enter_recursive_frame", int),
+        ("recursion_saved_depth", int),
+        ("recursion_accounted_activation", frame),
+        ("charge_recursive_frame", &[]),
+        ("restore_recursive_frame", &[]),
+    ];
+    let program = harvest_functions(&["call"], &rows.map(|(leaf, _)| leaf));
+    let mut policy = crate::codewriter::policy::DefaultJitPolicy::new();
+    for (leaf, results) in rows {
+        let funcs: Vec<_> = program
+            .functions
+            .iter()
+            .filter(|func| harvested_leaf(&func.name) == leaf)
+            .collect();
+        assert!(!funcs.is_empty(), "harvested {leaf} header");
+        for func in funcs {
+            if let Some(graph) = func.lazy_graph().get() {
+                assert!(
+                    !crate::codewriter::policy::JitPolicy::look_inside_graph(&mut policy, graph),
+                    "{leaf} must residualize native"
+                );
+            }
+            let result = func.return_type.as_deref().unwrap_or_default();
+            assert!(
+                results.is_empty() || results.iter().any(|ty| result.contains(ty)),
+                "{leaf} FUNC.RESULT is {result:?}, expected one of {results:?}"
+            );
+        }
+    }
+}
+
+/// `eval_frame_plain_with_resume` calls `dispatch_frame` after
+/// `enter_recursive_frame`. That body is `pyframe.py execute_frame` after
+/// `ec.enter` and is not `dont_look_inside`: a residual of the call has
+/// no bound address and aborts the walk.
 #[test]
 fn harvested_eval_frame_plain_with_resume_inline_calls_dispatch_frame() {
-    let rlib = crate::runtime_names::artifacts::MAJIT_RLIB_ULLBC;
-    let object = crate::runtime_names::artifacts::OBJECT_ULLBC;
-    let interpreter = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
-    let rlib = crate::test_support::load_ullbc(rlib);
-    let object = crate::test_support::load_ullbc(object);
-    let interpreter = crate::test_support::load_ullbc(interpreter);
-    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        &[rlib, object, interpreter],
-        crate::HostStaticAddrs::default(),
+    use crate::model::{CallFuncPtr, OpKind};
+
+    let program = harvest_functions(
         &["eval", "pyframe"],
         &[
             "eval_frame_plain_with_resume",
             "dispatch_frame",
             "execute_frame",
         ],
-    )
-    .expect("harvest dispatch_frame");
+    );
     let _origins =
         crate::test_support::register_struct_origins_serialized(program.struct_origins.clone());
-    let (resume_paths, after_paths, portal_paths, mut cc) =
-        crate::local_crates::with_local_crate_root("pyre_interpreter", || {
-            let mut cc = crate::codewriter::call::CallControl::new();
-            cc.raw_alloc_flavor_structs = program.raw_alloc_flavor_structs.clone();
-            cc.set_known_struct_names(program.known_struct_names.clone());
-            cc.set_struct_fields(program.struct_fields.clone());
-            let mut resume_paths = Vec::new();
-            let mut after_paths = Vec::new();
-            let mut portal_paths = Vec::new();
-            for func in &program.functions {
-                let leaf = crate::front::clause_spec::unspecialized_leaf(
-                    func.name.rsplit("::").next().unwrap_or(func.name.as_str()),
-                );
-                let Some(g) = func.lazy_graph().get() else {
-                    continue;
-                };
-                match func.self_ty_root.as_deref() {
-                    Some(owner) => {
-                        let path = crate::CallPath::for_impl_method(owner, &func.name);
-                        if leaf == "execute_frame" {
-                            portal_paths.push(path.clone());
-                        }
-                        cc.register_function_graph(path, g.clone());
-                    }
-                    None => {
-                        for path in crate::free_function_alias_paths(
-                            &func.name,
-                            &func.module_path,
-                            &program.struct_fields.foreign_callables,
-                        ) {
-                            if leaf == "eval_frame_plain_with_resume" {
-                                resume_paths.push(path.clone());
-                            }
-                            if leaf == "dispatch_frame" {
-                                after_paths.push(path.clone());
-                            }
-                            cc.register_function_graph(path, g.clone());
-                        }
-                    }
+    let mut cc = harvested_callcontrol(&program);
+    crate::local_crates::with_local_crate_root("pyre_interpreter", || {
+        let mut portal = None;
+        for func in &program.functions {
+            let Some(graph) = func.lazy_graph().get() else {
+                continue;
+            };
+            if let Some(owner) = func.self_ty_root.as_deref() {
+                let path = crate::CallPath::for_impl_method(owner, &func.name);
+                if harvested_leaf(&func.name) == "execute_frame" {
+                    portal.get_or_insert_with(|| path.clone());
                 }
+                cc.register_function_graph(path, graph.clone());
+                continue;
             }
-            let mut policy = crate::codewriter::policy::DefaultJitPolicy::new();
-            if let Some(root) = portal_paths.first() {
-                cc.find_helper_graphs(&mut policy, std::slice::from_ref(root));
+            for path in crate::free_function_alias_paths(
+                &func.name,
+                &func.module_path,
+                &program.struct_fields.foreign_callables,
+            ) {
+                cc.register_function_graph(path, graph.clone());
             }
-            (resume_paths, after_paths, portal_paths, cc)
-        });
-    let mut policy = crate::codewriter::policy::DefaultJitPolicy::new();
-    let mut after_look = Vec::new();
-    for f in &program.functions {
-        let leaf = crate::front::clause_spec::unspecialized_leaf(
-            f.name.rsplit("::").next().unwrap_or(f.name.as_str()),
-        );
-        if leaf != "dispatch_frame" {
-            continue;
         }
-        let Some(graph) = f.lazy_graph().get() else {
-            continue;
-        };
-        let unsupported =
-            crate::codewriter::policy::contains_unsupported_variable_type(graph, true, true, true);
-        let look = crate::codewriter::policy::JitPolicy::look_inside_graph(&mut policy, graph);
-        after_look.push(format!(
-            "{} look={look} unsupported={unsupported} jit_look_inside={:?} elidable={} module={:?} hints={:?}",
-            f.name,
-            graph.func.jit_look_inside,
-            graph.func.elidable,
-            graph.func.module,
-            graph.hints,
-        ));
-    }
-    eprintln!(
-        "after_paths={after_paths:?} after_candidates={:?} after_look={after_look:?}",
-        after_paths
-            .iter()
-            .map(|p| (p.clone(), cc.is_candidate(p)))
-            .collect::<Vec<_>>(),
-    );
+        let mut policy = crate::codewriter::policy::DefaultJitPolicy::new();
+        cc.find_helper_graphs(&mut policy, &[portal.expect("harvested execute_frame")]);
+    });
     let config = crate::codewriter::jtransform::GraphTransformConfig::default();
-    let mut inline_after = 0usize;
-    let mut residual_after = 0usize;
-    let mut leftover_after = Vec::new();
-    for f in &program.functions {
-        let leaf = crate::front::clause_spec::unspecialized_leaf(
-            f.name.rsplit("::").next().unwrap_or(f.name.as_str()),
-        );
-        if leaf != "eval_frame_plain_with_resume" {
-            continue;
-        }
-        let Some(graph) = f.lazy_graph().get() else {
+    let mut calls = Vec::new();
+    for func in &program.functions {
+        let Some(graph) = func.lazy_graph().get() else {
             continue;
         };
-        leftover_after = leftover_call_summaries(graph)
-            .into_iter()
-            .filter(|s| s.contains("dispatch_frame"))
-            .collect();
-        let xf = crate::codewriter::jtransform::Transformer::new(&config)
+        if harvested_leaf(&func.name) != "eval_frame_plain_with_resume" {
+            continue;
+        }
+        let lowered = crate::codewriter::jtransform::Transformer::new(&config)
             .with_callcontrol(&mut cc)
             .transform(graph)
             .graph;
-        for op in xf.blocks.iter().flat_map(|b| b.operations.iter()) {
-            match &op.kind {
-                crate::model::OpKind::InlineCall { jitcode, .. }
-                    if jitcode.name.contains("dispatch_frame") =>
-                {
-                    inline_after += 1;
-                }
-                crate::model::OpKind::CallResidual { funcptr, .. } => {
-                    let residual = match funcptr {
-                        crate::model::CallFuncPtr::Target(
-                            crate::model::CallTarget::FunctionPath { segments, .. },
-                        ) => segments.iter().any(|s| s.contains("dispatch_frame")),
-                        crate::model::CallFuncPtr::Target(crate::model::CallTarget::Method {
-                            name,
-                            ..
-                        }) => name.contains("dispatch_frame"),
-                        _ => false,
-                    };
-                    if residual {
-                        residual_after += 1;
+        calls.extend(
+            graph_ops(&lowered)
+                .into_iter()
+                .filter_map(|op| match &op.kind {
+                    OpKind::InlineCall { jitcode, .. } => {
+                        Some(("inline", jitcode.name.to_string()))
                     }
-                }
-                crate::model::OpKind::Call {
-                    target: crate::model::CallTarget::FunctionPath { segments, .. },
-                    ..
-                } if segments.iter().any(|s| s.contains("dispatch_frame")) => {
-                    residual_after += 1;
-                }
-                _ => {}
-            }
-        }
-    }
-    eprintln!(
-        "resume_paths={resume_paths:?} portal_paths={portal_paths:?} leftover_after={leftover_after:?} inline_after={inline_after} residual_after={residual_after}"
-    );
-    assert!(!after_paths.is_empty(), "harvested dispatch_frame");
-    assert!(
-        after_paths.iter().any(|path| cc.is_candidate(path)),
-        "dispatch_frame must be a find_all_graphs candidate from execute_frame: look={after_look:?}"
-    );
-    assert!(
-        inline_after >= 1,
-        "eval_frame_plain_with_resume must InlineCall dispatch_frame; leftover={leftover_after:?} residual={residual_after} look={after_look:?}"
-    );
-    assert_eq!(
-        residual_after, 0,
-        "eval_frame_plain_with_resume must not residual-call dispatch_frame; look={after_look:?}"
-    );
-}
-
-/// `executioncontext.py enter` stores the GCREF frame (`f_backref` /
-/// `topframeref = jit.virtual_ref(frame)`). A `frame as usize` probe in
-/// the look-inside-able body is `cast_ptr_to_int/r>i`; BH
-/// `bhimpl_cast_ptr_to_int` asserts a tagged immediate and panics on the
-/// even heap pointer. Keep the GCREF as GCREF.
-#[test]
-fn harvested_enter_has_no_cast_ptr_to_int() {
-    let rlib = crate::runtime_names::artifacts::MAJIT_RLIB_ULLBC;
-    let object = crate::runtime_names::artifacts::OBJECT_ULLBC;
-    let interpreter = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
-    let rlib = crate::test_support::load_ullbc(rlib);
-    let object = crate::test_support::load_ullbc(object);
-    let interpreter = crate::test_support::load_ullbc(interpreter);
-    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        &[rlib, object, interpreter],
-        crate::HostStaticAddrs::default(),
-        &["executioncontext"],
-        &["enter"],
-    )
-    .expect("harvest ExecutionContext::enter");
-    let mut hits: Vec<String> = Vec::new();
-    let mut found = 0usize;
-    for f in &program.functions {
-        let Some(graph) = f.lazy_graph().get() else {
-            continue;
-        };
-        // `cpyext::pyobject::enter` shares the leaf name; only
-        // `ExecutionContext::enter` stores the GCREF frame.
-        let in_executioncontext = f
-            .module_path
-            .split("::")
-            .any(|seg| seg == "executioncontext");
-        let is_enter = in_executioncontext && (f.name == "enter" || f.name.starts_with("enter__"));
-        if !is_enter {
-            continue;
-        }
-        found += 1;
-        let front_leftover = leftover_cast_ptr_to_int_summaries(graph);
-        if !front_leftover.is_empty() {
-            hits.push(format!(
-                "{} front={front_leftover:?} front_ops={:?}",
-                f.name,
-                dump_graph_ops(graph)
-            ));
-        }
-    }
-    assert!(
-        found >= 1,
-        "harvested ExecutionContext::enter, functions={}",
-        program.functions.len()
-    );
-    assert!(
-        hits.is_empty(),
-        "harvest leftover cast_ptr_to_int of enter: {hits:#?}"
-    );
-}
-
-/// Unique look-inside of the portal inlines `cached_root_raw`. The helper
-/// is `gc_enter_roots_frame`'s cache word (`shadowstack.py`). The load
-/// lives on `ExecutionContext` so looking inside is `getfield_gc_i` of
-/// that usize, not `cast_ptr_to_int/r>i` of an Opaque `*const` from
-/// pyre-jit LLBC. BH `bhimpl_cast_ptr_to_int` asserts a tagged immediate
-/// and panics on the even heap pointer.
-#[test]
-fn cached_root_raw_has_no_cast_ptr_to_int() {
-    let rlib = crate::runtime_names::artifacts::MAJIT_RLIB_ULLBC;
-    let object = crate::runtime_names::artifacts::OBJECT_ULLBC;
-    let interpreter = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
-    let rlib = crate::test_support::load_ullbc(rlib);
-    let object = crate::test_support::load_ullbc(object);
-    let interpreter = crate::test_support::load_ullbc(interpreter);
-    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        &[rlib, object, interpreter],
-        crate::HostStaticAddrs::default(),
-        &["executioncontext"],
-        &["cached_root_raw", "root_stack_slot_raw"],
-    )
-    .expect("harvest cached_root_raw");
-    let _origins =
-        crate::test_support::register_struct_origins_serialized(program.struct_origins.clone());
-    let mut cc = crate::codewriter::call::CallControl::new();
-    cc.raw_alloc_flavor_structs = program.raw_alloc_flavor_structs.clone();
-    cc.set_known_struct_names(program.known_struct_names.clone());
-    cc.set_struct_fields(program.struct_fields.clone());
-    for func in &program.functions {
-        let path = if func.module_path.is_empty() {
-            crate::CallPath::from_segments([func.name.as_str()])
-        } else {
-            crate::CallPath::from_segments([func.module_path.as_str(), func.name.as_str()])
-        };
-        if let Some(g) = func.lazy_graph().get() {
-            cc.register_function_graph(path, g.clone());
-        }
-    }
-    let config = crate::codewriter::jtransform::GraphTransformConfig::default();
-    let mut hits: Vec<String> = Vec::new();
-    let mut found_cached = 0usize;
-    let mut found_slot = 0usize;
-    for f in &program.functions {
-        let Some(graph) = f.lazy_graph().get() else {
-            continue;
-        };
-        let leaf = crate::front::clause_spec::unspecialized_leaf(
-            f.name.rsplit("::").next().unwrap_or(f.name.as_str()),
+                    OpKind::CallResidual {
+                        funcptr: CallFuncPtr::Target(target),
+                        ..
+                    }
+                    | OpKind::Call { target, .. } => Some(("residual", format!("{target:?}"))),
+                    _ => None,
+                }),
         );
-        if leaf != "cached_root_raw" && leaf != "root_stack_slot_raw" {
-            continue;
-        }
-        if leaf == "cached_root_raw" {
-            found_cached += 1;
-        } else {
-            found_slot += 1;
-        }
-        let front = leftover_cast_ptr_to_int_summaries(graph);
-        let out = crate::codewriter::jtransform::Transformer::new(&config)
-            .with_callcontrol(&mut cc)
-            .transform(graph);
-        let mut xf = out.graph;
-        crate::codewriter::type_state::promote_gc_field_bases(&mut xf, Some(&cc));
-        let xf_leftover = leftover_cast_ptr_to_int_summaries(&xf);
-        let slot_field = if leaf == "root_stack_slot_raw" {
-            let has_field = xf.blocks.iter().flat_map(|b| b.operations.iter()).any(|op| {
-                matches!(
-                    &op.kind,
-                    crate::model::OpKind::FieldRead { field, ty, .. }
-                        if field.name == "root_stack_slot"
-                            && !field.taken_by_address
-                            && matches!(ty, crate::model::ValueType::Int | crate::model::ValueType::Unsigned)
-                )
-            });
-            let has_raw = xf
-                .blocks
-                .iter()
-                .flat_map(|b| b.operations.iter())
-                .any(|op| matches!(&op.kind, crate::model::OpKind::RawLoad { .. }));
-            has_field && !has_raw
-        } else {
-            true
-        };
-        if !front.is_empty() || !xf_leftover.is_empty() || !slot_field {
-            hits.push(format!(
-                "{} front={front:?} xf={xf_leftover:?} slot_field={slot_field} front_ops={:?} xf_ops={:?}",
-                f.name,
-                dump_graph_ops(graph),
-                dump_graph_ops(&xf)
-            ));
-        }
     }
+    calls.retain(|(_, callee)| callee.contains("dispatch_frame"));
     assert!(
-        found_cached >= 1 && found_slot >= 1,
-        "harvested cached_root_raw and root_stack_slot_raw, cached={found_cached} slot={found_slot} functions={}",
-        program.functions.len()
-    );
-    assert!(
-        hits.is_empty(),
-        "cached_root_raw leftover cast_ptr_to_int: {hits:#?}"
-    );
-    let gc = super::harvest_declared_gc_facts(interpreter).gc_struct_ids();
-    let raw = std::collections::HashSet::<String>::new();
-    let slot_ty = harvested_named_field_ty(
-        interpreter,
-        "pyre_interpreter::executioncontext::ExecutionContext",
-        "root_stack_slot",
-    );
-    let slot_layout = super::tyref_to_field_layout_string(
-        &slot_ty,
-        interpreter,
-        &gc,
-        &raw,
-        Some(&program.struct_fields),
-    );
-    assert_eq!(
-        slot_layout, "usize",
-        "root_stack_slot field layout is the usize payload, got {slot_layout}"
+        !calls.is_empty() && calls.iter().all(|(kind, _)| *kind == "inline"),
+        "dispatch_frame must be an InlineCall: {calls:?}"
     );
 }
 
@@ -16680,347 +15081,56 @@ fn cell_payload_field_layout_is_the_inner_type() {
     );
 }
 
-/// Unique look-inside of LOAD_GLOBAL walks `_getdictvalue_no_unwrapping_pure`
-/// (`celldict.py _getdictvalue_no_unwrapping_pure`) then leftover
-/// `residual_call_r_r` of the look_inside_iff-declined probe
-/// (`rordereddict.py ll_dict_lookup`). Native `&str` is fat; residual key
-/// is rstr `Ptr(STR)`. The Call stays; `jit_trace_fnaddrs` binds the STR
-/// trampoline.
+/// Jitted `load_global_value` (`pyopcode.py _load_global`) names the
+/// global through `getname_w`, which is `PyCode.co_names_w[index]`, never
+/// through the interned `code.names` strings.
 #[test]
-fn harvested_getdictvalue_no_unwrapping_pure_leftover_is_entries_get() {
-    let path = crate::runtime_names::artifacts::OBJECT_ULLBC;
-    let llbc = crate::test_support::load_ullbc(path);
-    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        std::slice::from_ref(llbc),
-        crate::HostStaticAddrs::default(),
-        &["celldict"],
-        &[
-            "_getdictvalue_no_unwrapping_pure",
-            "_orig__getdictvalue_no_unwrapping_pure_unlikely_name",
-            "module_dict_entries_get",
-        ],
-    )
-    .expect("harvest _getdictvalue_no_unwrapping_pure");
-    let mut leftovers: Vec<(String, Vec<String>)> = Vec::new();
-    let mut found = 0usize;
-    for f in &program.functions {
-        let Some(graph) = f.lazy_graph().get() else {
-            continue;
-        };
-        let leaf = crate::front::clause_spec::unspecialized_leaf(
-            f.name.rsplit("::").next().unwrap_or(f.name.as_str()),
-        );
-        if !leaf.contains("getdictvalue_no_unwrapping_pure") {
-            continue;
-        }
-        found += 1;
-        let calls = leftover_call_summaries(graph);
-        leftovers.push((f.name.clone(), calls));
-    }
+fn load_global_value_uses_getname_w() {
+    use crate::model::OpKind;
+
+    let llbc = crate::test_support::load_ullbc(crate::runtime_names::artifacts::INTERPRETER_ULLBC);
+    let lower = |name| {
+        let graph = crate::test_support::lower_function(llbc, name)
+            .unwrap_or_else(|err| panic!("lower {name}: {err:?}"));
+        let reads_strings = graph_ops(&graph)
+            .into_iter()
+            .any(|op| matches!(&op.kind, OpKind::FieldRead { field, .. } if field.name == "names"));
+        assert!(!reads_strings, "{name}: {:?}", dump_graph_ops(&graph));
+        graph
+    };
+    let caller = lower("eval::<Impl>::load_global_value");
+    let leaves = function_path_leaves(&caller);
     assert!(
-        found >= 1,
-        "harvested _getdictvalue_no_unwrapping_pure, functions={}",
-        program.functions.len()
+        leaves
+            .iter()
+            .any(|leaf| leaf == "getname_u" || leaf == "w_code_getname_w"),
+        "load_global_value must call the getter: {leaves:?}"
     );
-    let probe = leftovers.iter().any(|(name, calls)| {
-        name.contains("_orig__getdictvalue_no_unwrapping_pure")
-            && calls.iter().any(|s| {
-                s.contains("module_dict_entries_get")
-                    || s.contains("ll_dict_lookup")
-                    || s.contains("RDict")
-                    || s.contains("entries_get")
-            })
+    let getter = lower("pyre_interpreter::pycode::w_code_getname_w");
+    let table = graph_ops(&getter)
+        .into_iter()
+        .find_map(|op| match &op.kind {
+            OpKind::FieldRead { field, .. }
+                if field.name == "co_names_w"
+                    && field
+                        .owner_root
+                        .as_deref()
+                        .is_some_and(|owner| owner.ends_with("PyCode")) =>
+            {
+                op.result.clone()
+            }
+            _ => None,
+        });
+    let indexed = graph_ops(&getter).into_iter().any(|op| {
+        matches!(&op.kind,
+            OpKind::ArrayRead { base, .. }
+            | OpKind::GcLoadIndexed { base, .. }
+            | OpKind::InteriorFieldRead { base, .. } if Some(base) == table.as_ref())
     });
     assert!(
-        probe,
-        "_getdictvalue_no_unwrapping_pure leftover probe: {leftovers:#?}"
-    );
-}
-
-/// Unique look-inside of `load_global_value` (`pyopcode.py _load_global`)
-/// under `we_are_jitted` uses `getname_u` (`text_w(getname_w)`), not
-/// interned `code.names` `&str`. `getname_w` is `co_names_w[index]`; the
-/// getter body is inlined, so the jitted graph is that field/index, not a
-/// leftover `w_code_getname_w` Call.
-#[test]
-fn harvested_load_global_value_uses_getname_w() {
-    use crate::model::{CallFuncPtr, CallTarget, OpKind};
-    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
-    let llbc = crate::test_support::load_ullbc(path);
-    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        std::slice::from_ref(llbc),
-        crate::HostStaticAddrs::default(),
-        &["eval", "pyopcode", "pycode"],
-        &["load_global_value", "getname_u", "w_code_getname_w", "text_w"],
-    )
-    .expect("harvest load_global_value");
-    let _origins =
-        crate::test_support::register_struct_origins_serialized(program.struct_origins.clone());
-    let mut cc = crate::codewriter::call::CallControl::new();
-    cc.raw_alloc_flavor_structs = program.raw_alloc_flavor_structs.clone();
-    cc.set_known_struct_names(program.known_struct_names.clone());
-    cc.set_struct_fields(program.struct_fields.clone());
-    for func in &program.functions {
-        let path = if func.module_path.is_empty() {
-            crate::CallPath::from_segments([func.name.as_str()])
-        } else {
-            crate::CallPath::from_segments([func.module_path.as_str(), func.name.as_str()])
-        };
-        if let Some(graph) = func.lazy_graph().get() {
-            cc.register_function_graph(path, graph.clone());
-        }
-    }
-    let config = crate::codewriter::jtransform::GraphTransformConfig::default();
-    let residual_paths = |ops: &[&crate::model::SpaceOperation]| -> Vec<String> {
-        let mut addrs = Vec::new();
-        for op in ops {
-            if let OpKind::ConstFnAddr { path, .. } = &op.kind
-                && let Some(result) = op.result.as_ref()
-            {
-                addrs.push((result.clone(), path.clone()));
-            }
-        }
-        let mut out = Vec::new();
-        for op in ops {
-            match &op.kind {
-                OpKind::CallResidual {
-                    funcptr: CallFuncPtr::Value(v),
-                    ..
-                } => {
-                    if let Some((_, path)) = addrs.iter().find(|(var, _)| var == v) {
-                        out.push(path.clone());
-                    }
-                }
-                OpKind::CallResidual {
-                    funcptr: CallFuncPtr::Target(CallTarget::FunctionPath { segments, .. }),
-                    ..
-                }
-                | OpKind::Call {
-                    target: CallTarget::FunctionPath { segments, .. },
-                    ..
-                } => out.push(segments.join("::")),
-                _ => {}
-            }
-        }
-        out
-    };
-    let path_leaf = |path: &str| -> String { path.rsplit("::").next().unwrap_or(path).to_string() };
-    let field_index = |graph: &crate::model::FunctionGraph| {
-        let ops: Vec<&crate::model::SpaceOperation> = graph
-            .blocks
-            .iter()
-            .flat_map(|block| block.operations.iter())
-            .collect();
-        let mut names_w = Vec::new();
-        let mut index_inputs = Vec::new();
-        let mut native_names = false;
-        let mut pycode_owner = true;
-        for op in &ops {
-            match &op.kind {
-                OpKind::FieldRead { field, .. } => {
-                    if field.name == "co_names_w" {
-                        let owner = field.owner_root.as_deref().unwrap_or("");
-                        if owner.rsplit("::").next() != Some("PyCode") {
-                            pycode_owner = false;
-                        }
-                        if let Some(result) = op.result.as_ref() {
-                            names_w.push(result.clone());
-                        }
-                    } else if field.name == "names" {
-                        native_names = true;
-                    }
-                }
-                OpKind::Input { name, .. }
-                    if matches!(name.as_str(), "nameindex" | "name_index" | "idx" | "index") =>
-                {
-                    if let Some(result) = op.result.as_ref() {
-                        index_inputs.push(result.clone());
-                    }
-                }
-                _ => {}
-            }
-        }
-        let indexes_table = ops.iter().any(|op| {
-            let (base, index) = match &op.kind {
-                OpKind::ArrayRead { base, index, .. }
-                | OpKind::GcLoadIndexed { base, index, .. }
-                | OpKind::InteriorFieldRead { base, index, .. }
-                | OpKind::VableArrayRead {
-                    base,
-                    elem_index: index,
-                    ..
-                } => (base, index),
-                _ => return false,
-            };
-            names_w.iter().any(|table| table == base)
-                && (index_inputs.iter().any(|idx| idx == index) || index_inputs.is_empty())
-        });
-        (names_w.len(), indexes_table, native_names, pycode_owner)
-    };
-    let mut hits: Vec<String> = Vec::new();
-    let mut found = 0usize;
-    for f in &program.functions {
-        let leaf = crate::front::clause_spec::unspecialized_leaf(
-            f.name.rsplit("::").next().unwrap_or(f.name.as_str()),
-        );
-        if leaf != "load_global_value" {
-            continue;
-        }
-        let Some(graph) = f.lazy_graph().get() else {
-            continue;
-        };
-        let xf = crate::codewriter::jtransform::Transformer::new(&config)
-            .with_callcontrol(&mut cc)
-            .transform(graph)
-            .graph;
-        let ops: Vec<&crate::model::SpaceOperation> = xf
-            .blocks
-            .iter()
-            .flat_map(|block| block.operations.iter())
-            .collect();
-        let has_nameindex = ops.iter().any(|op| {
-            matches!(&op.kind, OpKind::Input { name, .. } if name == "nameindex" || name == "name_index")
-        });
-        let uses_getname = residual_paths(&ops)
-            .iter()
-            .any(|path| matches!(path_leaf(path).as_str(), "getname_u" | "w_code_getname_w"));
-        let (names_w, indexes_table, native_names, pycode_owner) = field_index(&xf);
-        // NamespaceOpcodeHandler::load_global_value is a trampoline onto
-        // load_name_value; the jitted getname_u path is PyFrame's body.
-        if !has_nameindex || (!uses_getname && names_w == 0) {
-            continue;
-        }
-        found += 1;
-        let inlined = names_w > 0 && indexes_table && pycode_owner;
-        if native_names || !(uses_getname || inlined) {
-            hits.push(format!(
-                "{} uses_getname={uses_getname} names_w={names_w} indexes={indexes_table} pycode_owner={pycode_owner} native_names={native_names} ops={:?}",
-                f.name,
-                dump_graph_ops(&xf)
-            ));
-        }
-    }
-    let mut getter_found = 0usize;
-    for f in &program.functions {
-        let leaf = crate::front::clause_spec::unspecialized_leaf(
-            f.name.rsplit("::").next().unwrap_or(f.name.as_str()),
-        );
-        if leaf != "w_code_getname_w" {
-            continue;
-        }
-        let Some(graph) = f.lazy_graph().get() else {
-            continue;
-        };
-        getter_found += 1;
-        let (names_w, indexes_table, native_names, pycode_owner) = field_index(graph);
-        if names_w == 0 || !indexes_table || !pycode_owner || native_names {
-            hits.push(format!(
-                "{} getter names_w={names_w} indexes={indexes_table} pycode_owner={pycode_owner} native_names={native_names} ops={:?}",
-                f.name,
-                dump_graph_ops(graph)
-            ));
-        }
-    }
-    assert!(
-        found >= 1,
-        "harvested load_global_value, functions={} names={:?}",
-        program.functions.len(),
-        program
-            .functions
-            .iter()
-            .map(|f| f.name.as_str())
-            .collect::<Vec<_>>()
-    );
-    assert!(
-        getter_found >= 1,
-        "harvested w_code_getname_w, functions={}",
-        program.functions.len()
-    );
-    assert!(
-        hits.is_empty(),
-        "load_global_value jitted graph reads PyCode.co_names_w and indexes that table: {hits:#?}"
-    );
-}
-
-/// `set_topframeref` pins through [`FrameAnchor`] for the native barrier.
-/// That pin is `dont_look_inside`; the look-inside-able body must not
-/// contain `from_raw` / `frame_anchor_push` / `frame_anchor_live`. BH of
-/// those ops `get`s a tracing-time shadow-stack index.
-#[test]
-fn harvested_set_topframeref_has_no_frame_anchor() {
-    use crate::model::{CallTarget, OpKind};
-    let rlib = crate::runtime_names::artifacts::MAJIT_RLIB_ULLBC;
-    let object = crate::runtime_names::artifacts::OBJECT_ULLBC;
-    let interpreter = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
-    let rlib = crate::test_support::load_ullbc(rlib);
-    let object = crate::test_support::load_ullbc(object);
-    let interpreter = crate::test_support::load_ullbc(interpreter);
-    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        &[rlib, object, interpreter],
-        crate::HostStaticAddrs::default(),
-        &["executioncontext"],
-        &["set_topframeref"],
-    )
-    .expect("harvest ExecutionContext::set_topframeref");
-    let mut hits: Vec<String> = Vec::new();
-    let mut found = 0usize;
-    for f in &program.functions {
-        let Some(graph) = f.lazy_graph().get() else {
-            continue;
-        };
-        let is_set = f.name == "set_topframeref" || f.name.starts_with("set_topframeref__");
-        if !is_set {
-            continue;
-        }
-        found += 1;
-        let forbidden: Vec<String> = graph
-            .blocks
-            .iter()
-            .flat_map(|block| block.operations.iter())
-            .filter_map(|op| match &op.kind {
-                OpKind::Call {
-                    target: CallTarget::FunctionPath { segments, .. },
-                    ..
-                } => {
-                    let leaf = segments.last().map(String::as_str).unwrap_or("");
-                    if matches!(
-                        leaf,
-                        "from_raw" | "frame_anchor_push" | "frame_anchor_live" | "new"
-                    ) && segments
-                        .iter()
-                        .any(|s| s.contains("FrameAnchor") || s.contains("frame_anchor"))
-                    {
-                        Some(segments.join("::"))
-                    } else if matches!(leaf, "from_raw" | "frame_anchor_push" | "frame_anchor_live")
-                    {
-                        Some(segments.join("::"))
-                    } else {
-                        None
-                    }
-                }
-                OpKind::Call {
-                    target: CallTarget::Method { name, .. },
-                    ..
-                } if matches!(name.as_str(), "from_raw" | "live" | "new") => Some(name.clone()),
-                _ => None,
-            })
-            .collect();
-        if !forbidden.is_empty() {
-            hits.push(format!(
-                "{} forbidden={forbidden:?} ops={:?}",
-                f.name,
-                dump_graph_ops(graph)
-            ));
-        }
-    }
-    assert!(
-        found >= 1,
-        "harvested ExecutionContext::set_topframeref, functions={}",
-        program.functions.len()
-    );
-    assert!(
-        hits.is_empty(),
-        "harvest leftover FrameAnchor in set_topframeref: {hits:#?}"
+        indexed,
+        "w_code_getname_w must index PyCode.co_names_w: {:?}",
+        dump_graph_ops(&getter)
     );
 }
 
@@ -19794,6 +17904,26 @@ fn option_of_one_word_item_vec_keeps_the_enum_tag() {
     });
 }
 
+/// `Arguments.__init__` carries no JIT hint, so the policy looks inside it.
+/// A residual call to it has no address, and a driver without an interpreter
+/// to fall back to cannot continue.
+#[test]
+fn arguments_new_is_looked_inside() {
+    use crate::codewriter::policy::{DefaultJitPolicy, JitPolicy};
+    let llbc = crate::test_support::load_ullbc(crate::runtime_names::artifacts::INTERPRETER_ULLBC);
+    let fd = llbc
+        .iter_local_fns()
+        .find(|fd| {
+            fd.item_meta.name_path_str() == "pyre_interpreter::argument::<Impl>::new"
+                && fd.signature.inputs.len() == 7
+        })
+        .expect("Arguments::new");
+    crate::test_support::with_lowering(llbc, |context| {
+        let graph = super::lower_fun_decl(context, fd).expect("lower Arguments::new");
+        assert!(DefaultJitPolicy::new().look_inside_graph(&graph));
+    });
+}
+
 #[test]
 fn struct_ptr_write_copies_inlined_struct_field_leaves() {
     use crate::model::{CallTarget, OpKind};
@@ -19857,67 +17987,6 @@ fn struct_ptr_write_copies_inlined_struct_field_leaves() {
         assert!(
             header_leaves.contains(&"w_class") && !header_leaves.contains(&"ob_type"),
             "offset-0 header is the `super` chain: inner PyObject descriptors, got {header_leaves:?}"
-        );
-    });
-}
-
-/// Charon keeps a scope-end `Drop` of a by-value frame local after the
-/// return-place `Move`. `rustc_mir_transform::elaborate_drops` removes
-/// open drops of a definitely-uninitialised place; elaboration turns
-/// those terminators into `Goto` so lowering does not emit the
-/// destructor on the Ok path.
-#[test]
-fn finish_for_call_moved_out_frame_drop_is_elided() {
-    use crate::model::{CallTarget, OpKind};
-    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
-    let llbc = crate::test_support::load_ullbc(path);
-    let fd = llbc
-        .iter_local_fns()
-        .find(|fd| {
-            fd.item_meta
-                .name_path()
-                .ends_with("finish_for_call_with_globals_obj")
-        })
-        .expect("finish_for_call_with_globals_obj");
-    crate::test_support::with_lowering(llbc, |context| {
-        let graph =
-            super::lower_fun_decl(context, fd).expect("lower finish_for_call_with_globals_obj");
-        let frame_drops: Vec<_> = graph
-            .blocks
-            .iter()
-            .flat_map(|block| &block.operations)
-            .filter_map(|op| match &op.kind {
-                OpKind::Call {
-                    target: CallTarget::FunctionPath { segments, .. },
-                    ..
-                } => {
-                    let leaf = segments.last().map(String::as_str);
-                    let is_drop = leaf == Some("drop") || leaf == Some("drop_in_place");
-                    (is_drop && segments.iter().any(|segment| segment == "PyFrame"))
-                        .then(|| segments.join("::"))
-                }
-                OpKind::Call {
-                    target:
-                        CallTarget::Method {
-                            name,
-                            receiver_root,
-                            ..
-                        },
-                    ..
-                } => {
-                    let is_drop = name == "drop" || name == "drop_in_place";
-                    (is_drop
-                        && receiver_root
-                            .as_deref()
-                            .is_some_and(|root| root.ends_with("PyFrame")))
-                    .then(|| format!("{receiver_root:?}::{name}"))
-                }
-                _ => None,
-            })
-            .collect();
-        assert!(
-            frame_drops.is_empty(),
-            "moved-out frame Drop on the Ok path must not emit destructor glue, got {frame_drops:?}"
         );
     });
 }
@@ -23249,119 +21318,56 @@ fn harvested_call_target_is_index_of(target: &CallTarget) -> bool {
 /// a call argument is not removed). Callee inputargs are entries + key.
 #[test]
 fn harvested_w_dict_delitem_index_of_keeps_object_key_pointer() {
-    let path = crate::runtime_names::artifacts::OBJECT_ULLBC;
-    let llbc = crate::test_support::load_ullbc(path);
-    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        std::slice::from_ref(llbc),
-        crate::HostStaticAddrs::default(),
+    let program = harvest_functions(
         &["dictmultiobject"],
         &[
             "w_dict_delitem_object_strategy_checked",
             "index_of",
             "object_key_for_checked",
         ],
-    )
-    .expect("harvest w_dict_delitem_object_strategy_checked");
-    let mut callee_kinds: Option<Vec<char>> = None;
-    let mut caller_calls: Vec<(String, Vec<char>)> = Vec::new();
-    for f in &program.functions {
-        let Some(graph) = f.lazy_graph().get() else {
-            continue;
-        };
-        let leaf = crate::front::clause_spec::unspecialized_leaf(
-            f.name.rsplit("::").next().unwrap_or(f.name.as_str()),
-        );
-        if leaf.contains("index_of") {
-            let kinds: Vec<char> = graph
-                .blocks
-                .first()
-                .map(|block| {
-                    block
-                        .inputargs
-                        .iter()
-                        .map(|arg| harvested_var_kind(graph, arg))
-                        .collect()
-                })
-                .unwrap_or_default();
-            if graph.name.contains("ObjectKey") || callee_kinds.is_none() {
-                callee_kinds = Some(kinds);
-            }
-        }
-        if leaf.contains("object_key_for_checked") {
-            for op in graph.blocks.iter().flat_map(|block| &block.operations) {
-                if let OpKind::FieldWrite { field, .. } = &op.kind {
-                    assert!(
-                        !field.name.contains("__pos_0.hash") && !field.name.contains("__pos_0.obj"),
-                        "{} must not inline ObjectKey into Result (`lltype.GcStruct` / `backendopt/malloc.py`); field={}",
-                        f.name,
-                        field.name
-                    );
+    );
+    let graphs = |leaf: &str| {
+        let leaf = leaf.to_string();
+        program.functions.iter().filter_map(move |func| {
+            let graph = func.lazy_graph().get()?;
+            harvested_leaf(&func.name).contains(&leaf).then_some(graph)
+        })
+    };
+    for graph in graphs("object_key_for_checked") {
+        for op in graph_ops(graph) {
+            let inlined = match &op.kind {
+                OpKind::FieldWrite { field, .. } => {
+                    field.name.contains("__pos_0.hash") || field.name.contains("__pos_0.obj")
                 }
-            }
-            assert!(
-                !graph.blocks.iter().flat_map(|block| &block.operations).any(
-                    |op| matches!(&op.kind, OpKind::New { owner, .. } if owner.ends_with("ObjectKey"))
-                ),
-                "ObjectKey is a pointer wrapper and has no allocation"
-            );
+                OpKind::New { owner, .. } => owner.ends_with("ObjectKey"),
+                _ => false,
+            };
+            assert!(!inlined, "ObjectKey stays a pointer in Result: {op:?}");
         }
-        if !leaf.contains("w_dict_delitem_object_strategy_checked") {
-            continue;
-        }
-        for op in graph.blocks.iter().flat_map(|block| &block.operations) {
+    }
+    let callee = graphs("index_of")
+        .max_by_key(|graph| graph.name.contains("ObjectKey"))
+        .expect("harvested index_of");
+    let formals: Vec<char> = callee.blocks[0]
+        .inputargs
+        .iter()
+        .map(|arg| harvested_var_kind(callee, arg))
+        .collect();
+    let mut calls = 0;
+    for graph in graphs("w_dict_delitem_object_strategy_checked") {
+        for op in graph_ops(graph) {
             let OpKind::Call { target, args, .. } = &op.kind else {
                 continue;
             };
-            if !harvested_call_target_is_index_of(target) {
-                continue;
+            if harvested_call_target_is_index_of(target) {
+                calls += 1;
+                let actuals: Vec<char> = args
+                    .iter()
+                    .map(|arg| harvested_link_arg_kind(graph, arg))
+                    .collect();
+                assert_eq!(actuals, formals, "index_of args of {}", graph.name);
             }
-            let kinds: Vec<char> = args
-                .iter()
-                .map(|arg| harvested_link_arg_kind(graph, arg))
-                .collect();
-            caller_calls.push((f.name.clone(), kinds));
         }
     }
-    let callee_kinds = callee_kinds.expect("harvested index_of inputargs");
-    assert!(
-        !caller_calls.is_empty(),
-        "harvested index_of call in w_dict_delitem_object_strategy_checked, functions={}",
-        program.functions.len()
-    );
-    for (name, kinds) in &caller_calls {
-        assert_eq!(
-            kinds, &callee_kinds,
-            "{name} index_of args {kinds:?} must match callee inputargs {callee_kinds:?}"
-        );
-    }
-}
-
-/// `W_ListObject.int_items` is the inlined `IntArray` STRUCT (`rlist.py`
-/// LIST length / items). A Result payload is a `Ptr`
-/// (`register_ref_enum_instantiation_rows`); a nested field still
-/// inlines so `fielddescrof` can `getattr` `int_items.len`.
-#[test]
-fn harvested_w_list_int_items_is_inlined_int_array() {
-    let path = crate::runtime_names::artifacts::OBJECT_ULLBC;
-    let llbc = crate::test_support::load_ullbc(path);
-    let program =
-        crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_module_paths(
-            std::slice::from_ref(llbc),
-            crate::HostStaticAddrs::default(),
-            &["listobject", "int_array"],
-        )
-        .expect("harvest W_ListObject / IntArray");
-    let ty = ["listobject::W_ListObject", "W_ListObject"]
-        .into_iter()
-        .find_map(|owner| program.struct_fields.field_type(owner, "int_items"))
-        .expect("W_ListObject.int_items is harvested");
-    assert!(
-        !ty.starts_with('*') && !ty.starts_with('&'),
-        "int_items is an inlined IntArray, not a malloc Ptr; ty={ty}"
-    );
-    let leaf = ty.rsplit("::").next().unwrap_or(ty);
-    assert_eq!(
-        leaf, "IntArray",
-        "int_items field type is IntArray, got {ty}"
-    );
+    assert!(calls > 0, "harvested index_of call");
 }

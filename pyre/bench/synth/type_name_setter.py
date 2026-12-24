@@ -7,9 +7,7 @@ N = 80000
 # Exercises the writable type.__name__ setter under the JIT: a successful
 # rename, the non-heap / non-str / null-char rejections, and an astral
 # (4-byte non-surrogate) name.  The lone-surrogate rejection is covered by
-# synth/type_name_surrogate_reject (the shared _check_surrogate path); it is
-# left out here because raising UnicodeEncodeError out of a JIT-compiled
-# function frame trips an unrelated resume bug.
+# synth/type_name_surrogate_reject (the shared _check_surrogate path).
 class C:
     pass
 

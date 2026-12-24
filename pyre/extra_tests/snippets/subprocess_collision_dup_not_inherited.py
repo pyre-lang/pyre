@@ -1,3 +1,4 @@
+# pyre-check: gate=1
 # pyre-check: platforms=darwin,linux
 """A collision-avoidance dup of stdout is not inherited with close_fds=False."""
 import os

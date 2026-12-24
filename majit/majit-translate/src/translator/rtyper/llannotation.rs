@@ -3203,43 +3203,26 @@ mod tests {
     fn some_rust_vec_getattr_ptr_is_someptr_array_nolength() {
         use majit_ir::rvec::VecItemKind;
 
-        let s_ptr_attr = attr_name("ptr");
-        let s_cap_attr = attr_name("cap");
+        let ptr = attr_name("ptr");
         for kind in [VecItemKind::Int, VecItemKind::Ref] {
             let s_vec = SomeRustVec::for_kind(kind);
-            let SomeValue::Ptr(got) = s_vec
-                .getattr(&s_ptr_attr)
-                .unwrap_or_else(|err| panic!("getattr ptr on {kind:?}: {err:?}"))
-            else {
-                panic!("getattr ptr is SomePtr (`lltype.py` `SomePtr.getattr`)");
-            };
-            let lltype::PtrTarget::Array(arr) = &got.ll_ptrtype.TO else {
-                panic!(
-                    "ptr field is Ptr(Array(...nolength)), got {:?}",
-                    got.ll_ptrtype.TO
-                );
-            };
-            assert_eq!(
-                arr._hints.get("nolength"),
-                Some(&ConstValue::Bool(true)),
-                "ptr array carries hints={{nolength}}"
-            );
+            // `lltype.py` `SomePtr.getattr`
+            let got = s_vec.getattr(&ptr).expect("getattr ptr");
             assert!(
-                matches!(s_vec.getattr(&s_cap_attr).unwrap(), SomeValue::Integer(_)),
-                "getattr cap is Signed"
+                matches!(&got, SomeValue::Ptr(got) if matches!(&got.ll_ptrtype.TO,
+                    lltype::PtrTarget::Array(items)
+                        if items._hints.get("nolength") == Some(&ConstValue::Bool(true)))),
+                "{kind:?} ptr is Ptr(Array(..., hints={{nolength}})): {got:?}"
             );
-            let err = s_vec
-                .setattr(
-                    &s_ptr_attr,
-                    &SomeValue::Integer(SomeInteger::new(false, false)),
-                )
-                .unwrap_err();
+            let cap = s_vec.getattr(&attr_name("cap")).expect("getattr cap");
+            assert!(matches!(cap, SomeValue::Integer(_)), "{kind:?}: {cap:?}");
+            let word = SomeValue::Integer(SomeInteger::new(false, false));
+            let refused = s_vec.setattr(&ptr, &word).expect_err("setattr ptr");
             assert!(
-                err.msg
-                    .as_deref()
-                    .unwrap_or("")
-                    .contains("no field \"ptr\""),
-                "setattr ptr stays refused, got {err:?}"
+                refused
+                    .msg
+                    .is_some_and(|msg| msg.contains("no field \"ptr\"")),
+                "{kind:?} setattr ptr stays refused"
             );
         }
     }

@@ -1,4 +1,4 @@
-# pyre-check: pypy-diverges: 3.15 `_PyEval_SliceIndex` dropped "or None"; pypy 3.11 still emits it; pypy3 has no list.__sizeof__ (AttributeError)
+# pyre-check: pypy-diverges[AssertionError]: 3.15 `_PyEval_SliceIndex` dropped "or None"; pypy 3.11 still emits it; pypy3 has no list.__sizeof__ (AttributeError)
 # CPython-suite gap: bound conversion (int subclass, bigint clamp, rewritten
 # TypeError) and lock-free conversion vs the copy stripe are not in the suite.
 # parity-tests reason: `_eval_slice_index` is `space.getindex_w`; the list copy

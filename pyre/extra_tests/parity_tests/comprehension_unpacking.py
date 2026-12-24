@@ -1,4 +1,4 @@
-# pyre-check: pypy-diverges: pypy3 implements 3.11, which rejects unpacking in comprehensions
+# pyre-check: pypy-diverges[SyntaxError]: pypy3 implements 3.11, which rejects unpacking in comprehensions
 # CPython-suite gap: test_unpack_ex covers these doctests but its row stays FAIL for
 # parser error messages, so nothing gates the runtime results.
 #

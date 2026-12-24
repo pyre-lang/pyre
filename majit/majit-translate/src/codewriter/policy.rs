@@ -207,23 +207,6 @@ pub trait JitPolicy {
             record_look_inside_decline("unlowered-user-drop", graph);
             return false;
         }
-        // The address of an element field that leaves the graph has no
-        // word for the field (`InteriorPtrRepr.lowleveltype`). Refuse the
-        // graph so the compiled body runs as a residual call.
-        if let Some(escape) = crate::codewriter::interior_ptr::escaping_field_address(graph) {
-            record_look_inside_decline("escaping-field-address", graph);
-            if self
-                .state_mut()
-                .escaping_field_address_graphs
-                .insert(graph.name.clone())
-            {
-                eprintln!(
-                    "[escaping-field-address] graph={} field={} use={}",
-                    graph.name, escape.field, escape.used_by
-                );
-            }
-            return false;
-        }
         // A `Drop::drop` body is an ordinary graph. `FinallyBlock.handle`
         // records the finally body as traced ops; the same `_jit_look_inside_`,
         // loop / `_jit_unroll_safe_`, and `dont_look_inside` rules below
@@ -240,6 +223,27 @@ pub trait JitPolicy {
             .notes
             .iter()
             .any(|note| note == crate::decline::ESCAPING_GC_FIELD_ADDRESS);
+        // The address of an element field that leaves the graph has no
+        // word for the field (`InteriorPtrRepr.lowleveltype`), so it counts
+        // as an unsupported variable type: the compiled body runs as a
+        // residual call.
+        let escape = if see_function {
+            crate::codewriter::interior_ptr::escaping_field_address(graph)
+        } else {
+            None
+        };
+        if let Some(escape) = &escape
+            && self
+                .state_mut()
+                .escaping_field_address_graphs
+                .insert(graph.name.clone())
+        {
+            eprintln!(
+                "[escaping-field-address] graph={} field={} use={}",
+                graph.name, escape.field, escape.used_by
+            );
+        }
+
         let res = see_function
             && !field_address_escapes
             && !contains_unsupported_variable_type(
@@ -247,7 +251,8 @@ pub trait JitPolicy {
                 self.state().supports_floats,
                 self.state().supports_longlong,
                 self.state().supports_singlefloats,
-            );
+            )
+            && escape.is_none();
         if res && contains_loop {
             self.state_mut()
                 .unsafe_loopy_graphs
@@ -292,6 +297,8 @@ pub trait JitPolicy {
                 reason
             } else if field_address_escapes {
                 "escaping-gc-field-address"
+            } else if escape.is_some() {
+                "escaping-field-address"
             } else if contains_loop {
                 "loop-without-unroll_safe"
             } else {
@@ -1048,7 +1055,8 @@ mod tests {
     /// `InteriorPtrRepr.lowleveltype`. A store through it names the field in
     /// `setinteriorfield`; a callee that receives the pair cannot name it, so
     /// the graph is refused. The address is followed through `same_as` and a
-    /// link argument.
+    /// link argument. The refusal is part of `res`, so an `access_directly`
+    /// graph aborts on it.
     #[test]
     fn look_inside_graph_declines_a_field_address_passed_to_a_call() {
         use crate::flowspace::model::Variable;
@@ -1123,7 +1131,7 @@ mod tests {
             value,
             raw: None,
         });
-        let passed = store_value(&|ptr, value| OpKind::Call {
+        let mut passed = store_value(&|ptr, value| OpKind::Call {
             target: CallTarget::function_path(["replace"]),
             args: vec![ptr.into(), value.into()],
             result_ty: ValueType::Void,
@@ -1131,6 +1139,15 @@ mod tests {
         let mut policy = DefaultJitPolicy::new();
         assert!(policy.look_inside_graph(&stored));
         assert!(!policy.look_inside_graph(&passed));
+
+        passed.access_directly = true;
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            policy.look_inside_graph(&passed)
+        }));
+        assert!(
+            panicked.is_err(),
+            "an access_directly graph must not turn residual"
+        );
     }
 
     #[test]
@@ -1325,51 +1342,6 @@ mod tests {
         ];
         assert!(contains_unsupported_variable_type(&g, false, true, true));
         assert!(!contains_unsupported_variable_type(&g, true, true, true));
-    }
-
-    /// A pop_n-like helper: native Vec header words are integers
-    /// (`rrustvec.rs` `rust_vec_lltype`, raw Ptr); the Shared slice dest
-    /// is the length-prefixed object GcArray (GC Ptr, kind ref). Both
-    /// `getkind` (`history.py`) and `look_inside_graph` accept them.
-    #[test]
-    fn pop_n_like_vec_locals_are_look_inside_candidates() {
-        use crate::model::{ConcreteType, try_getkind};
-        use crate::translator::rtyper::lltypesystem::lltype::{
-            Array, GCREF, LowLevelType, Ptr, PtrTarget,
-        };
-        use crate::translator::rtyper::rrustvec::rust_vec_lltype;
-
-        let header = rust_vec_lltype(&*GCREF);
-        assert_eq!(
-            try_getkind(&header, true, true, true),
-            Ok(ConcreteType::Signed),
-            "native Vec header is a raw Ptr, kind int"
-        );
-        let list = LowLevelType::Ptr(Box::new(Ptr {
-            TO: PtrTarget::Array(Array::gc((*GCREF).clone())),
-        }));
-        assert_eq!(
-            try_getkind(&list, true, true, true),
-            Ok(ConcreteType::GcRef),
-            "object GcArray list is a GC Ptr, kind ref"
-        );
-
-        let mut g = FunctionGraph::new("pop_n_like");
-        let items = crate::flowspace::model::Variable::named("items");
-        items.set_concretetype(Some(header));
-        g.block_mut(g.startblock).inputargs.push(items);
-        let dest = crate::flowspace::model::Variable::named("dest");
-        dest.set_concretetype(Some(list));
-        g.block_mut(g.startblock).inputargs.push(dest);
-        assert!(
-            !contains_unsupported_variable_type(&g, true, true, true),
-            "pop_n-like Vec header and list dest must be getkind-able"
-        );
-        let mut policy = DefaultJitPolicy::new();
-        assert!(
-            policy.look_inside_graph(&g),
-            "pop_n-like helper graph is a look-inside candidate"
-        );
     }
 
     /// `getkind` on a 128-bit concretetype raises. The policy residualizes

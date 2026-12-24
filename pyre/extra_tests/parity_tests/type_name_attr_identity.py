@@ -1,4 +1,4 @@
-# pyre-check: pypy-diverges: pypy3 copies a str subclass assigned to type.__name__
+# pyre-check: pypy-diverges[AssertionError]: pypy3 copies a str subclass assigned to type.__name__
 # CPython-suite gap: mutable-type-name tests omit str-subclass identity under hot reads.
 # parity-tests reason: this guards pyre's JIT fold of the metatype name slot.
 

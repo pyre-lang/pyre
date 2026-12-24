@@ -64,7 +64,7 @@ for first in (-8, -1, 0, 1):
     print("   co_positions:", list(code.co_positions())[:2])
     # `frame_getlineno` hides a negative line; `frame_repr` prints it.
     print("   f_lineno:", frame.f_lineno)
-    print("   repr:", re.sub(r"0x[0-9a-f]+", "0xADDR", repr(frame)))
+    print("   repr:", re.sub(r"0x[0-9a-fA-F]+", "0xADDR", repr(frame)))
     # `tb_lineno` resolves the stored `-1` sentinel against the same origin.
     resolved = [
         types.TracebackType(None, frame, lasti, -1).tb_lineno

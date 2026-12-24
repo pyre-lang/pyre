@@ -51,6 +51,25 @@
 //! `is_true` bool-ness). An in-dunder abort still fills that slot through
 //! `_setup_return_value_r` (`blackhole.py`).
 //!
+//! FuncRun's callee can raise an error the level has to handle, so a
+//! `catch_exception` follows its resume `-live-`:
+//!
+//! ```text
+//!   0:          inline_call_r_r <placeholder> -> r0
+//!   resume_pc:  -live-                        [r0, r1 = w_func, r2 = scope_w]
+//!               catch_exception    handler
+//!               residual_call_r_r  bh_funcrun_tail(r1, r2) -> r0
+//!               -live-                        [r0]
+//!               ref_return         r0
+//!   handler:    last_exc_value     -> r0
+//!               residual_call_r_r  bh_funcrun_argerr(r1, r0) -> r0
+//!               -live-                        [r0]
+//!               ref_return         r0
+//! ```
+//!
+//! `bh_funcrun_argerr` always raises, so the handler's `ref_return` is never
+//! reached.
+//!
 //! Pushed as a paused parent level under the caller (`InlineFrame::parents`,
 //! outermost-first), so the chain is `caller -> tail -> __len__ -> ...` and
 //! the tail keeps its own depth when the dunder body inlines a callee of its
@@ -74,7 +93,12 @@
 //! stays until the walker can enter that generated graph.  BinopLast is the
 //! same gap for `descroperation.py binop_impl` after the last-arm
 //! `_invoke_binop`: `bh_binop_last_tail` stays until the walker can enter
-//! that generated graph.  The blocker is
+//! that generated graph.  Bool is the same gap for `descroperation.py
+//! contains` and `abstractinst.py object_isinstance_allow_override`: `bh_bool_tail`
+//! stays until the walker can enter those generated graphs.  FuncRun is the
+//! same gap for `pycode.py PyCode.funcrun`: it stays until the walker can
+//! enter `call::funcrun_obj`'s generated graph, with `parse_into_scope` below
+//! it and the callee's own frame above it.  The blocker is
 //! documented on `try_walker_orthodox_descent`: a mid-descent decline does
 //! not rewind an effect the sub-walk already executed.
 
@@ -109,16 +133,26 @@ pub(crate) enum OperatorTail {
     /// object_isinstance_allow_override` after `__instancecheck__`:
     /// `space.is_true` of what the dunder returned, answered as a bool object.
     Bool,
+    /// `argument.py _match_signature` returned into a call of a Python
+    /// function. Two frames are left, and this level stands for both:
+    /// `Arguments.parse_into_scope`, whose `except ArgErr` adds the function
+    /// name to a shape error, and `PyCode.funcrun`, which runs the bound
+    /// frame (`init_cells`, `frame.run`).
+    ///
+    /// It retires when the walker enters `call::funcrun_obj`'s graph instead
+    /// of `_match_signature`'s.
+    FuncRun,
 }
 
 impl OperatorTail {
-    const ALL: [OperatorTail; 6] = [
+    const ALL: [OperatorTail; 7] = [
         OperatorTail::Len,
         OperatorTail::Truth,
         OperatorTail::Format,
         OperatorTail::TypeCallNew,
         OperatorTail::BinopLast,
         OperatorTail::Bool,
+        OperatorTail::FuncRun,
     ];
 
     fn slot(self) -> usize {
@@ -129,6 +163,7 @@ impl OperatorTail {
             OperatorTail::TypeCallNew => 3,
             OperatorTail::BinopLast => 4,
             OperatorTail::Bool => 5,
+            OperatorTail::FuncRun => 6,
         }
     }
 
@@ -140,17 +175,43 @@ impl OperatorTail {
             OperatorTail::TypeCallNew => "type_call_new_tail",
             OperatorTail::BinopLast => "binop_last_tail",
             OperatorTail::Bool => "bool_tail",
+            OperatorTail::FuncRun => "funcrun_tail",
         }
     }
 
-    /// Resume `-live-` names r1 next to the dunder result: Format's formatted
-    /// value, TypeCallNew's `(w_type, *args)` tuple, BinopLast's
-    /// `(lhs, rhs, w_op_tag)` operand tuple.
-    pub(crate) fn has_receiver(self) -> bool {
-        matches!(
-            self,
-            OperatorTail::Format | OperatorTail::TypeCallNew | OperatorTail::BinopLast
-        )
+    /// Refs the resume `-live-` names next to the returned value in r0. In r1:
+    /// Format's formatted value, TypeCallNew's `(w_type, *args)` tuple,
+    /// BinopLast's `(lhs, rhs, w_op_tag)` operand tuple. In r1 and r2:
+    /// FuncRun's function and its scope array. In r3: the function's code, read
+    /// before the arguments are bound.
+    pub(crate) fn extra_refs(self) -> usize {
+        match self {
+            OperatorTail::Len | OperatorTail::Truth | OperatorTail::Bool => 0,
+            OperatorTail::Format | OperatorTail::TypeCallNew | OperatorTail::BinopLast => 1,
+            OperatorTail::FuncRun => 3,
+        }
+    }
+
+    /// Argument registers of the tail's helper. FuncRun does not read r0: the
+    /// matcher's return says only that the scope is bound.
+    fn call_args(self) -> &'static [u16] {
+        match self {
+            OperatorTail::Len | OperatorTail::Truth | OperatorTail::Bool => &[DUNDER_RESULT_REG],
+            OperatorTail::Format | OperatorTail::TypeCallNew | OperatorTail::BinopLast => {
+                &[DUNDER_RESULT_REG, RECEIVER_REG]
+            }
+            OperatorTail::FuncRun => &[RECEIVER_REG, SCOPE_REG, CODE_REG],
+        }
+    }
+
+    /// The helper the level runs when its callee raised, with the function in
+    /// [`RECEIVER_REG`] and the exception as arguments, and its effects. It
+    /// always raises.
+    pub(crate) fn except_call(self) -> Option<(i64, majit_ir::EffectInfo)> {
+        (self == OperatorTail::FuncRun).then(|| {
+            let helper = pyre_interpreter::residual_word_addr!(2, bh_funcrun_argerr) as i64;
+            (helper, can_raise_effect())
+        })
     }
 
     /// The host function the level's residual call runs, and the result bank
@@ -181,25 +242,38 @@ impl OperatorTail {
                 pyre_interpreter::residual_word_addr!(1, bh_bool_tail) as i64,
                 'r',
             ),
+            OperatorTail::FuncRun => (
+                pyre_interpreter::residual_word_addr!(3, bh_funcrun_tail) as i64,
+                'r',
+            ),
         }
     }
 
     /// `call.py getcalldescr`: the effects of the tail's helper call. An
-    /// initializer, `DescrOperation.len`'s `index` and `Bool`'s `is_true` can
-    /// call arbitrary Python (`descroperation.py`). These tails can force frames
-    /// and read or write any field, as `CallControl.getcalldescr`'s random-effects analysis records.
+    /// initializer, `DescrOperation.len`'s `index`, `is_true`'s `__bool__` or
+    /// `__len__` (`descroperation.py`) and the function `PyCode.funcrun` runs
+    /// can call arbitrary Python. These tails can
+    /// force frames and read or write any field, as
+    /// `CallControl.getcalldescr`'s random-effects analysis records.
     /// The other tails only validate their result or raise an error.
     pub(crate) fn effect_info(self) -> majit_ir::EffectInfo {
         match self {
-            OperatorTail::Len | OperatorTail::TypeCallNew | OperatorTail::Bool => {
-                majit_ir::EffectInfo::MOST_GENERAL
-            }
-            _ => majit_ir::EffectInfo::new(
-                majit_ir::ExtraEffect::CanRaise,
-                majit_ir::OopSpecIndex::None,
-            ),
+            OperatorTail::Len
+            | OperatorTail::TypeCallNew
+            | OperatorTail::Bool
+            | OperatorTail::FuncRun => majit_ir::EffectInfo::MOST_GENERAL,
+            _ => can_raise_effect(),
         }
     }
+}
+
+/// `call.py getcalldescr` for a helper that builds and raises an error, and
+/// calls no Python.
+fn can_raise_effect() -> majit_ir::EffectInfo {
+    majit_ir::EffectInfo::new(
+        majit_ir::ExtraEffect::CanRaise,
+        majit_ir::OopSpecIndex::None,
+    )
 }
 
 /// Where the inlined dunder's return lands when it leaves the blackhole
@@ -212,7 +286,17 @@ const DUNDER_RESULT_REG: u16 = 0;
 /// not %T`. TypeCallNew: the `(w_type, *args)` tuple `descr_call` keeps
 /// across `__init__`. BinopLast: the `(lhs, rhs, w_op_tag)` tuple
 /// `descroperation.py binop_impl` keeps for the unsupported-operand TypeError.
+/// FuncRun: the function being called.
 const RECEIVER_REG: u16 = 1;
+
+/// FuncRun's second extra ref: the array `_match_signature` binds the
+/// arguments into (`fresh_frame.locals_cells_stack_w`).
+const SCOPE_REG: u16 = 2;
+
+/// FuncRun's code object. `pycode.py PyCode.funcrun` creates the frame before
+/// it binds the arguments, and a keyword-only default lookup can run an
+/// `__eq__` that assigns `func.__code__`.
+const CODE_REG: u16 = 3;
 
 /// The operator's finished answer, in whichever bank [`OperatorTail::tail_call`]
 /// names.
@@ -224,11 +308,12 @@ const PLACEHOLDER_CALLEE: u16 = 0;
 
 /// Live ref colors at the resume `-live-`, in the order `boxes` stores them.
 fn resume_live_r(tail: OperatorTail) -> &'static [u8] {
-    if tail.has_receiver() {
-        &[DUNDER_RESULT_REG as u8, RECEIVER_REG as u8]
-    } else {
-        &[DUNDER_RESULT_REG as u8]
-    }
+    &[
+        DUNDER_RESULT_REG as u8,
+        RECEIVER_REG as u8,
+        SCOPE_REG as u8,
+        CODE_REG as u8,
+    ][..1 + tail.extra_refs()]
 }
 
 /// `operation.py len` after `_len`: `space.index` on what `__len__` returned,
@@ -367,6 +452,55 @@ pub extern "C" fn bh_binop_last_tail(
     0
 }
 
+/// `pycode.py PyCode.funcrun` after `args.parse_into_scope(...)`: run the
+/// function's frame over the bound scope.
+///
+/// `scope_w` is the array `_match_signature` filled. The binder sizes it for
+/// every local, and only the first `signature.scope_length()` items are
+/// arguments. The rest are unbound locals.
+pub extern "C" fn bh_funcrun_tail(
+    w_func: pyre_object::PyObjectRef,
+    scope_w: pyre_object::PyObjectRef,
+    w_code: pyre_object::PyObjectRef,
+) -> i64 {
+    use pyre_object::object_array::{ItemsBlock, items_block_capacity, items_block_items_base};
+    let scope = scope_w as *mut ItemsBlock;
+    // SAFETY: the level's r2 and r3 are the scope array and the code the
+    // binder was entered with.
+    let args = unsafe {
+        let scope_length = (*pyre_interpreter::w_code_signature(w_code)).scope_length();
+        std::slice::from_raw_parts(items_block_items_base(scope), items_block_capacity(scope))
+            [..scope_length]
+            .to_vec()
+    };
+    let execution_context = pyre_interpreter::call::getexecutioncontext();
+    match pyre_interpreter::call::call_user_function_resolved(
+        execution_context,
+        w_func,
+        w_code,
+        &args,
+    ) {
+        Ok(value) => value as i64,
+        Err(err) => {
+            use majit_ir::helper_fnaddr::ResidualError;
+            err.publish_residual();
+            0
+        }
+    }
+}
+
+/// `argument.py parse_into_scope` `except ArgErr`
+/// ([`pyre_interpreter::call::funcrun_except_arg_err`]).
+pub extern "C" fn bh_funcrun_argerr(
+    w_func: pyre_object::PyObjectRef,
+    exc: pyre_object::PyObjectRef,
+) -> i64 {
+    use majit_ir::helper_fnaddr::ResidualError;
+    let err = pyre_interpreter::PyError::from_raw(exc);
+    pyre_interpreter::call::funcrun_except_arg_err(w_func, err).publish_residual();
+    0
+}
+
 static LEVELS: majit_gc::rgil::GilCell<
     std::cell::RefCell<[Option<Option<(i32, usize, usize)>>; OperatorTail::ALL.len()]>,
 > = majit_gc::rgil::GilCell::new(std::cell::RefCell::new([None; OperatorTail::ALL.len()]));
@@ -426,20 +560,25 @@ pub(crate) fn is_installed_level(index: i32) -> bool {
     })
 }
 
+fn ref_call_args(regs: &[u16]) -> Vec<JitCallArg> {
+    regs.iter()
+        .map(|&reg| JitCallArg {
+            kind: majit_metainterp::jitcode::JitArgKind::Ref,
+            reg,
+        })
+        .collect()
+}
+
 fn build(tail: OperatorTail) -> Option<(i32, usize, usize)> {
     let mut builder = JitCodeBuilder::new();
     builder.set_name(tail.name());
 
     // Never decoded; present so `_setup_return_value_r` can read
     // `code[position-1]` as the dest register. See the module doc.
-    // Format also names caller r1, the formatted receiver, as an argument
-    // so the shared jitcode allocates that register; the instruction never
-    // runs. The callee slot is positional 0 (`bhimpl_inline_call_*`).
-    let inline_args: &[(u16, u16)] = if tail.has_receiver() {
-        &[(RECEIVER_REG, 0)]
-    } else {
-        &[]
-    };
+    // The extra refs are arguments here so the shared jitcode allocates
+    // their registers; the instruction never runs. The callee slots are
+    // positional (`bhimpl_inline_call_*`).
+    let inline_args = &[(RECEIVER_REG, 0), (SCOPE_REG, 1), (CODE_REG, 2)][..tail.extra_refs()];
     builder.inline_call_r_r(PLACEHOLDER_CALLEE, inline_args, Some(DUNDER_RESULT_REG));
 
     let resume_pc = builder.current_pos();
@@ -454,46 +593,36 @@ fn build(tail: OperatorTail) -> Option<(i32, usize, usize)> {
     // keeps r1 live, the `(w_type, *args)` tuple `descr_call` names for
     // `__init__`. BinopLast keeps r1 live, the `(lhs, rhs, w_op_tag)` tuple
     // `descroperation.py binop_impl` names for the unsupported-operand
-    // TypeError. An in-dunder abort still fills r0 through
-    // `_setup_return_value_r` (`blackhole.py`). The residual's trailing
+    // TypeError. FuncRun keeps r1 to r3 live, the function, its scope and its
+    // code, for the call and the handler. An in-dunder abort still fills r0
+    // through `_setup_return_value_r` (`blackhole.py`). The residual's trailing
     // `-live-` keeps its answer for the return: `MIFrame.make_result_of_lastop`
     // writes it before `generate_guard` captures resumedata (pyjitpl.py).
     let live_at_resume = crate::state::intern_liveness(&[], resume_live_r(tail), &[])?;
     let live_patch = builder.live_placeholder();
     builder.patch_live_offset(live_patch, live_at_resume);
 
+    // `blackhole.py handle_exception_in_frame` looks for the handler right
+    // after the resume `-live-`.
+    let except_call = tail.except_call();
+    let handler = except_call.as_ref().map(|_| {
+        let label = builder.new_label();
+        builder.catch_exception(label);
+        label
+    });
+
     let (funcptr, result_type) = tail.tail_call();
-    let (arg_classes, args) = if tail.has_receiver() {
-        (
-            "rr",
-            vec![
-                JitCallArg {
-                    kind: majit_metainterp::jitcode::JitArgKind::Ref,
-                    reg: DUNDER_RESULT_REG,
-                },
-                JitCallArg {
-                    kind: majit_metainterp::jitcode::JitArgKind::Ref,
-                    reg: RECEIVER_REG,
-                },
-            ],
-        )
-    } else {
-        (
-            "r",
-            vec![JitCallArg {
-                kind: majit_metainterp::jitcode::JitArgKind::Ref,
-                reg: DUNDER_RESULT_REG,
-            }],
-        )
-    };
+    let args = ref_call_args(tail.call_args());
     let calldescr = majit_jitcode::codewriter::jitcode::BhCallDescr {
         // Len / Truth / Bool: one `Ref` argument, the box the dunder returned.
         // Format: that box and the formatted receiver (`descroperation.py
         // format`). TypeCallNew: that box and the `(w_type, *args)` tuple
         // (`typeobject.py descr_call`). BinopLast: that box and the
         // `(lhs, rhs, w_op_tag)` tuple (`descroperation.py binop_impl`).
+        // FuncRun: the function, the scope array and the code
+        // (`pycode.py funcrun`).
         // The result bank is the caller's own call-result register.
-        arg_classes: arg_classes.to_string(),
+        arg_classes: "r".repeat(args.len()),
         result_type,
         extra_info: tail.effect_info(),
         ..Default::default()
@@ -519,6 +648,23 @@ fn build(tail: OperatorTail) -> Option<(i32, usize, usize)> {
         }
         _ => return None,
     };
+
+    if let Some(((funcptr, extra_info), label)) = except_call.zip(handler) {
+        builder.mark_label(label);
+        builder.last_exc_value(ANSWER_REG);
+        let calldescr = majit_jitcode::codewriter::jitcode::BhCallDescr {
+            arg_classes: "rr".to_string(),
+            result_type: 'r',
+            extra_info,
+            ..Default::default()
+        };
+        let args = ref_call_args(&[RECEIVER_REG, ANSWER_REG]);
+        builder.residual_call_ref_canonical_typed_args(funcptr, &args, calldescr, ANSWER_REG);
+        let after_call = builder.live_placeholder();
+        let live_answer = crate::state::intern_liveness(&[], &[ANSWER_REG as u8], &[])?;
+        builder.patch_live_offset(after_call, live_answer);
+        builder.ref_return(ANSWER_REG);
+    }
 
     // `try_finish` carries the builder's own `startpoints`, which every emit
     // helper above has already populated through `start_instr`.  The set is
@@ -615,10 +761,13 @@ mod tests {
             );
             // `run_inner` asserts membership on every dispatched position,
             // not only the entry one: `inline_call`, `-live-`,
-            // `residual_call`, the guard's `-live-`, the return.
+            // `residual_call`, the guard's `-live-`, the return. A level with
+            // a handler adds `catch_exception`, `last_exc_value` and the
+            // handler's own call, `-live-` and return.
+            let ops = if tail.except_call().is_some() { 10 } else { 5 };
             assert_eq!(
                 startpoints.len(),
-                5,
+                ops,
                 "{tail:?}: startpoints must cover every op, got {startpoints:?}",
             );
         }
@@ -666,11 +815,33 @@ mod tests {
         }
     }
 
+    /// `blackhole.py handle_exception_in_frame` reads the handler behind the
+    /// `-live-` the level resumes at. Only FuncRun handles an exception of its
+    /// callee, and no level handles one of its own helper.
+    #[test]
+    fn only_funcrun_handles_an_exception_of_its_callee() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        for tail in OperatorTail::ALL {
+            let (index, resume_pc, after_call_pc) = level(tail).expect("tail jitcode");
+            let payload = crate::state::pyjitcode_for_jitcode_index(index)
+                .expect("the tail was just installed at this index");
+            let code = payload.jitcode.code.as_slice();
+            let handler = |pc: usize| crate::jitcode_dispatch::find_catch_for_exc_resume(code, pc);
+            assert_eq!(
+                handler(resume_pc).is_some(),
+                tail == OperatorTail::FuncRun,
+                "{tail:?}: handler behind the resume `-live-`",
+            );
+            assert_eq!(handler(after_call_pc), None, "{tail:?}: after its own call");
+        }
+    }
+
     /// Every tail's resume `-live-` names r0 so a post-return guard can
     /// carry the dunder result. Format also names r1, the formatted
     /// receiver. TypeCallNew names r1, the `(w_type, *args)` tuple.
-    /// BinopLast names r1, the `(lhs, rhs, w_op_tag)` operand tuple. An
-    /// in-dunder abort still fills r0 through `_setup_return_value_r`.
+    /// BinopLast names r1, the `(lhs, rhs, w_op_tag)` operand tuple. FuncRun
+    /// names r1 to r3, the function, its scope and its code. An in-dunder abort
+    /// still fills r0 through `_setup_return_value_r`.
     #[test]
     fn every_resume_pc_liveness_names_the_dunder_result() {
         let _test_gil = crate::TestGilGuard::acquire();

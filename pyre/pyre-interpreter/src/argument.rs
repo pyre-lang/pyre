@@ -42,7 +42,7 @@ pub(crate) fn alloc_scope_array(scopelen: usize) -> Result<*mut FixedObjectArray
 /// non-string TypeError ("expected str, got %T object"). Duplicate-keyword
 /// and non-string-keyword text still uses `raise_type_error` /
 /// `object_functionstr`.
-use crate::error::{FmtArg, type_name_of};
+use crate::error::{ArgErrClass, FmtArg, type_name_of};
 
 /// `raise_type_error!(w_function, "msg", args)`.
 ///
@@ -946,7 +946,7 @@ impl Arguments {
     /// the helpers when the star expansion fails (e.g. non-iterable
     /// `*` arg).
     pub fn new(
-        args_w: Vec<PyObjectRef>,
+        mut args_w: Vec<PyObjectRef>,
         keyword_names_w: Option<Vec<PyObjectRef>>,
         keywords_w: Option<Vec<PyObjectRef>>,
         w_stararg: Option<PyObjectRef>,
@@ -963,40 +963,75 @@ impl Arguments {
                 "keyword_names_w and keywords_w must agree on Some/None"
             );
         }
-        // argument.py `Arguments.__init__` stores its lists directly.
-        // `PyFrame::make_arguments` already owns the list from `peekvalues`.
-        // Allocate `Self` empty first (`shadowstack.py` `push_roots` /
-        // `pop_roots`) so `New(Arguments)` precedes populating the owned Vec
-        // fields.
+        let n_args = args_w.len();
+        let names_is_some = keyword_names_w.is_some();
         let jit_few_keywords = match &keyword_names_w {
             None => true,
             Some(names) => majit_rlib::jit::isconstant(&names.len()),
         };
+        // argument.py `Arguments.__init__` stores its lists directly. The
+        // words of an owned Vec are not roots, and a trace may allocate the
+        // struct only where it escapes, after the Vecs are filled. Publish
+        // them as one run (`shadowstack.py` `push_roots`) and fill the empty
+        // struct from the slots.
+        let _roots = pyre_object::gc_roots::push_roots();
+        if let Some(names) = &keyword_names_w {
+            args_w.extend_from_slice(names);
+        }
+        let n_kw = args_w.len() - n_args;
+        if let Some(values) = &keywords_w {
+            args_w.extend_from_slice(values);
+        }
+        let args_base = pyre_object::gc_roots::publish_roots(&args_w);
+        let star_base = args_base + args_w.len();
+        let has_star = w_stararg.is_some() || w_starstararg.is_some();
+        if has_star {
+            let _ = pyre_object::gc_roots::publish_roots(&[
+                w_stararg.unwrap_or(pyre_object::PY_NULL),
+                w_starstararg.unwrap_or(pyre_object::PY_NULL),
+                w_function.unwrap_or(pyre_object::PY_NULL),
+            ]);
+            pyre_object::gc_roots::normalize_roots(star_base, 3);
+        }
         let mut arguments = Self {
             arguments_w: Vec::new(),
             keyword_names_w: None,
             keywords_w: None,
-            // argument.py `__init__` writes `_jit_few_keywords` after
-            // `_combine_wrapped`; seed the same formula so the field is
-            // defined before that helper runs.
             jit_few_keywords,
             methodcall,
             arguments_w_gc: std::ptr::null_mut(),
             keyword_names_w_gc: std::ptr::null_mut(),
             keywords_w_gc: std::ptr::null_mut(),
         };
-        arguments.arguments_w = args_w;
-        arguments.keyword_names_w = keyword_names_w;
-        arguments.keywords_w = keywords_w;
-        let w_function = w_function.unwrap_or(pyre_object::PY_NULL);
-        arguments._combine_wrapped(w_stararg, w_starstararg, w_function)?;
-        // `_combine_wrapped` may grow `keyword_names_w`; recompute
-        // `_jit_few_keywords` as `None or jit.isconstant(len(...))`.
-        arguments.jit_few_keywords = match &arguments.keyword_names_w {
-            None => true,
-            Some(names) => majit_rlib::jit::isconstant(&names.len()),
-        };
-        arguments.freeze_gc_arrays()?;
+        arguments.fill_and_freeze_from_shadow_pins(
+            args_base,
+            n_args,
+            args_base + n_args,
+            args_base + n_args + n_kw,
+            n_kw,
+            names_is_some,
+        )?;
+        if has_star {
+            let w_stararg = if w_stararg.is_some() {
+                Some(pyre_object::gc_roots::shadow_stack_get(star_base))
+            } else {
+                None
+            };
+            let w_starstararg = if w_starstararg.is_some() {
+                Some(pyre_object::gc_roots::shadow_stack_get(star_base + 1))
+            } else {
+                None
+            };
+            let w_function = pyre_object::gc_roots::shadow_stack_get(star_base + 2);
+            arguments._combine_wrapped(w_stararg, w_starstararg, w_function)?;
+            // `_combine_wrapped` may grow `keyword_names_w`; recompute
+            // `_jit_few_keywords` as `None or jit.isconstant(len(...))`.
+            arguments.jit_few_keywords = match &arguments.keyword_names_w {
+                None => true,
+                Some(names) => majit_rlib::jit::isconstant(&names.len()),
+            };
+            arguments.freeze_gc_arrays()?;
+        }
         Ok(arguments)
     }
 
@@ -1105,18 +1140,6 @@ impl Arguments {
             names_is_some,
             names_is_some,
         )
-    }
-
-    /// Publish `self.arguments_w` onto the shadow stack as one normalized run
-    /// and return its base slot (`shadowstack.py` `push_roots`).
-    #[majit_macros::dont_look_inside]
-    pub fn pin_positional_to_shadow_stack(&self) -> usize {
-        let base = pyre_object::gc_roots::publish_roots(&self.arguments_w);
-        let n = self.arguments_w.len();
-        if n > 0 {
-            pyre_object::gc_roots::normalize_roots(base, n);
-        }
-        base
     }
 
     /// Dispatch keyword-bearing `Arguments` through `call_with_kwargs_in_ctx_impl`
@@ -1577,9 +1600,9 @@ impl Arguments {
     /// `scope_w` (`FixedObjectArray` of length `signature.scope_length()`,
     /// or the frame's `locals_cells_stack_w`). `_parse` allocates it;
     /// `parse_into_scope` may pass the frame array.
-    /// Returns [`MatchOutcome::Shape`] on shape mismatch. PyPy raises ArgErr
-    /// from the call site and converts to `oefmt(space.w_TypeError, ...)`
-    /// at `parse_obj` / `parse_into_scope`.
+    /// Raises `ArgErr` on a shape mismatch: a `PyError` whose
+    /// [`crate::error::PyErrorObject::arg_err`] names the class. `parse_obj` /
+    /// `parse_into_scope` catch it and raise `oefmt(space.w_TypeError, ...)`.
     ///
     /// Inputs (matching the upstream parameter names):
     /// - `w_firstarg`: optional implicit first arg (e.g. `self` for
@@ -1601,7 +1624,7 @@ impl Arguments {
         defaults_w: &[PyObjectRef],
         w_kw_defs: PyObjectRef,
         blindargs: usize,
-    ) -> MatchOutcome {
+    ) -> Result<(), crate::PyError> {
         let co_posonlyargcount = signature.posonlyargcount;
         let co_argcount = signature.num_argnames();
         let co_kwonlyargcount = signature.num_kwonlyargnames();
@@ -1701,7 +1724,7 @@ impl Arguments {
         }
 
         // argument.py:222-236 — *vararg collection.
-        let outcome = 'done: {
+        let outcome: Result<(), crate::PyError> = 'done: {
             if signature.has_vararg() {
                 let args_left = co_argcount - upfront;
                 // argument.py — `assert args_left >= 0` always holds in
@@ -1769,29 +1792,27 @@ impl Arguments {
                         keyword_names_w_gc,
                         &mut mapping,
                     ) {
-                        MatchKeywordsOutcome::Remaining(n) => n,
-                        MatchKeywordsOutcome::Shape(e) => break 'done MatchOutcome::Shape(e),
-                        MatchKeywordsOutcome::Py(e) => break 'done MatchOutcome::Py(e),
+                        Ok(n) => n,
+                        Err(e) => break 'done Err(e),
                     };
                     if num_remainingkwds > 0 {
                         if has_kwarg {
                             let w_kwds = pyre_object::gc_roots::shadow_stack_get(kwds_slot);
                             let names = unsafe { (&*keyword_names_w_gc).as_slice() };
                             let keywords = unsafe { (&*keywords_w_gc).as_slice() };
-                            match collect_keyword_args_vec(names, keywords, w_kwds, &mapping) {
-                                CollectKeywordArgsOutcome::Ok => {}
-                                CollectKeywordArgsOutcome::Py(e) => {
-                                    break 'done MatchOutcome::Py(e);
-                                }
+                            if let Err(e) =
+                                collect_keyword_args_vec(names, keywords, w_kwds, &mapping)
+                            {
+                                break 'done Err(e);
                             }
                             (_, keyword_names_w_gc, keywords_w_gc) =
                                 reload_gc_twins!(args_gc_slot, names_gc_slot, keywords_gc_slot);
                         } else {
-                            break 'done unknown_kwds_err_vec(
+                            break 'done Err(unknown_kwds_err_vec(
                                 keyword_names_w_gc,
                                 &mapping,
                                 num_remainingkwds,
-                            );
+                            ));
                         }
                     }
                     (_, keyword_names_w_gc, keywords_w_gc) =
@@ -1829,15 +1850,14 @@ impl Arguments {
                         mapping_len,
                         jit_few_keywords,
                     ) {
-                        MatchKeywordsOutcome::Remaining(n) => n,
-                        MatchKeywordsOutcome::Shape(e) => break 'done MatchOutcome::Shape(e),
-                        MatchKeywordsOutcome::Py(e) => break 'done MatchOutcome::Py(e),
+                        Ok(n) => n,
+                        Err(e) => break 'done Err(e),
                     };
                     if num_remainingkwds > 0 {
                         if has_kwarg {
                             // argument.py:266-268 — collect overflow into **kwarg.
                             let w_kwds = pyre_object::gc_roots::shadow_stack_get(kwds_slot);
-                            match collect_keyword_args(
+                            if let Err(e) = collect_keyword_args(
                                 keyword_names_w_gc,
                                 keywords_w_gc,
                                 w_kwds,
@@ -1845,21 +1865,18 @@ impl Arguments {
                                 mapping_len,
                                 jit_few_keywords,
                             ) {
-                                CollectKeywordArgsOutcome::Ok => {}
-                                CollectKeywordArgsOutcome::Py(e) => {
-                                    break 'done MatchOutcome::Py(e);
-                                }
+                                break 'done Err(e);
                             }
                             (_, keyword_names_w_gc, keywords_w_gc) =
                                 reload_gc_twins!(args_gc_slot, names_gc_slot, keywords_gc_slot);
                         } else {
                             // argument.py:270-271 — ArgErrUnknownKwds.
-                            break 'done unknown_kwds_err(
+                            break 'done Err(unknown_kwds_err(
                                 keyword_names_w_gc,
                                 &mapping,
                                 mapping_len,
                                 num_remainingkwds,
-                            );
+                            ));
                         }
                     }
                     // argument.py:273-287 — fill missing args from kwds.
@@ -1900,13 +1917,13 @@ impl Arguments {
                         kwonly_given += 1;
                     }
                 }
-                break 'done too_many_args_err(
+                break 'done Err(too_many_args_err(
                     signature,
                     defaults_len,
                     avail,
                     kwonly_given,
                     methodcall,
-                );
+                ));
             }
 
             // argument.py:302-338 — fill defaults + collect missing names.
@@ -1969,7 +1986,7 @@ impl Arguments {
                         // argument.py `_match_signature`:
                         // `w_def = self.space.finditem_str(w_kw_defs, name)`
                         // returns None on a miss and raises OperationError
-                        // otherwise. Map that raise onto `MatchOutcome::Py`.
+                        // otherwise.
                         match kwdefaults_finditem_str_at(
                             pyre_object::gc_roots::shadow_stack_get(kw_defs_slot),
                             signature,
@@ -1981,14 +1998,14 @@ impl Arguments {
                             Ok(None) => {
                                 missing_kw_n += 1;
                             }
-                            Err(err) => break 'done MatchOutcome::Py(err),
+                            Err(err) => break 'done Err(err),
                         }
                     }
                 }
                 if missing_pos_n > 0 {
                     let names_w = match alloc_scope_array(missing_pos_n) {
                         Ok(p) => p,
-                        Err(e) => break 'done MatchOutcome::Py(e),
+                        Err(e) => break 'done Err(e),
                     };
                     let names_slot = pyre_object::gc_roots::pin_roots(&[names_w as PyObjectRef]);
                     let mut n = 0usize;
@@ -2002,23 +2019,23 @@ impl Arguments {
                         }
                         let w_name = pyre_object::w_str_from_storage(signature.argname_at(i));
                         if pyre_object::gc_hook::gc_alloc_failed_pending() && w_name.is_null() {
-                            break 'done MatchOutcome::Py(crate::runtime_ops::fetch_memory_error());
+                            break 'done Err(crate::runtime_ops::fetch_memory_error());
                         }
                         let arr = pyre_object::gc_roots::shadow_stack_get(names_slot)
                             as *mut FixedObjectArray;
                         unsafe { (*arr).set_ref(n, w_name) };
                         n += 1;
                     }
-                    break 'done match_signature_missing_err(
+                    break 'done Err(match_signature_missing_err(
                         pyre_object::gc_roots::shadow_stack_get(names_slot)
                             as *mut FixedObjectArray,
                         true,
-                    );
+                    ));
                 }
                 if missing_kw_n > 0 {
                     let names_w = match alloc_scope_array(missing_kw_n) {
                         Ok(p) => p,
-                        Err(e) => break 'done MatchOutcome::Py(e),
+                        Err(e) => break 'done Err(e),
                     };
                     let names_slot = pyre_object::gc_roots::pin_roots(&[names_w as PyObjectRef]);
                     let mut n = 0usize;
@@ -2028,22 +2045,22 @@ impl Arguments {
                         }
                         let w_name = pyre_object::w_str_from_storage(signature.argname_at(i));
                         if pyre_object::gc_hook::gc_alloc_failed_pending() && w_name.is_null() {
-                            break 'done MatchOutcome::Py(crate::runtime_ops::fetch_memory_error());
+                            break 'done Err(crate::runtime_ops::fetch_memory_error());
                         }
                         let arr = pyre_object::gc_roots::shadow_stack_get(names_slot)
                             as *mut FixedObjectArray;
                         unsafe { (*arr).set_ref(n, w_name) };
                         n += 1;
                     }
-                    break 'done match_signature_missing_err(
+                    break 'done Err(match_signature_missing_err(
                         pyre_object::gc_roots::shadow_stack_get(names_slot)
                             as *mut FixedObjectArray,
                         false,
-                    );
+                    ));
                 }
             }
 
-            MatchOutcome::Ok
+            Ok(())
         };
         outcome
     }
@@ -2065,7 +2082,7 @@ impl Arguments {
         defaults_w: &[PyObjectRef],
         w_kw_defs: PyObjectRef,
         blindargs: usize,
-    ) -> Result<PyObjectRef, MatchSignatureError> {
+    ) -> Result<PyObjectRef, crate::PyError> {
         let _roots = pyre_object::gc_roots::push_roots();
         let base = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::publish_roots(&[
@@ -2081,24 +2098,21 @@ impl Arguments {
         let scopelen = signature.scope_length();
         // `newlist_clear` can collect. The twins are already published;
         // pin the array before `_match_signature`.
-        let scope_w = alloc_scope_array(scopelen).map_err(MatchSignatureError::Py)?;
+        let scope_w = alloc_scope_array(scopelen)?;
         let scope_slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::pin_root(scope_w as PyObjectRef);
         let defaults_now: Vec<PyObjectRef> = (0..ndef)
             .map(|i| pyre_object::gc_roots::shadow_stack_get(defaults_base + i))
             .collect();
-        match self.match_signature(
+        self.match_signature(
             pyre_object::gc_roots::shadow_stack_get(first_slot),
             pyre_object::gc_roots::shadow_stack_get(scope_slot) as *mut FixedObjectArray,
             signature,
             &defaults_now,
             pyre_object::gc_roots::shadow_stack_get(kw_defs_slot),
             blindargs,
-        ) {
-            MatchOutcome::Ok => Ok(pyre_object::gc_roots::shadow_stack_get(scope_slot)),
-            MatchOutcome::Shape(e) => Err(MatchSignatureError::Shape(e)),
-            MatchOutcome::Py(e) => Err(MatchSignatureError::Py(e)),
-        }
+        )?;
+        Ok(pyre_object::gc_roots::shadow_stack_get(scope_slot))
     }
 
     /// pypy/interpreter/argument.py `parse_into_scope`.
@@ -2116,10 +2130,7 @@ impl Arguments {
     ///     return signature.scope_length()
     /// ```
     /// `argument.py parse_into_scope` is look-inside: it calls
-    /// `_match_signature` then formats `ArgErr` as TypeError. A `Result<(),
-    /// MatchSignatureError>` return on `_match_signature` shares
-    /// `result::Result::Err` with `Result<_, PyError>` (`PyErrorObject ∪
-    /// MatchSignatureError`); the outcome enum is a distinct ClassDef.
+    /// `_match_signature` then names the function in an `ArgErr`.
     pub fn parse_into_scope(
         &self,
         w_firstarg: PyObjectRef,
@@ -2130,9 +2141,8 @@ impl Arguments {
         w_kw_defs: PyObjectRef,
     ) -> Result<usize, crate::PyError> {
         match self.match_signature(w_firstarg, scope_w, signature, defaults_w, w_kw_defs, 0) {
-            MatchOutcome::Ok => Ok(signature.scope_length()),
-            MatchOutcome::Shape(e) => Err(parse_into_scope_type_error(fnname, e)),
-            MatchOutcome::Py(e) => Err(e),
+            Ok(()) => Ok(signature.scope_length()),
+            Err(e) => Err(parse_into_scope_except_arg_err(fnname, e)),
         }
     }
 
@@ -2163,33 +2173,8 @@ impl Arguments {
         w_kw_defs: PyObjectRef,
         blindargs: usize,
     ) -> Result<PyObjectRef, crate::PyError> {
-        match self._parse(w_firstarg, signature, defaults_w, w_kw_defs, blindargs) {
-            Ok(scope_w) => Ok(scope_w),
-            Err(MatchSignatureError::Shape(ArgErr::UnknownKwds { num_kwds, kwd_name })) => {
-                // argument.py `parse_obj` — "takes no keyword arguments" when
-                // every positional name is positional-only and there are no
-                // keyword-only names (`Signature.num_posonlyargnames`).
-                if signature.num_posonlyargnames() == signature.num_argnames()
-                    && signature.num_kwonlyargnames() == 0
-                {
-                    return Err(crate::PyError::type_error(crate::display::wtf8_format!(
-                        fnname,
-                        "() takes no keyword arguments",
-                    )));
-                }
-                let msg = ArgErr::UnknownKwds { num_kwds, kwd_name }.getmsg_wtf8();
-                Err(crate::PyError::type_error(crate::display::wtf8_format!(
-                    fnname, "() ", msg
-                )))
-            }
-            Err(MatchSignatureError::Shape(e)) => {
-                let msg = e.getmsg_wtf8();
-                Err(crate::PyError::type_error(crate::display::wtf8_format!(
-                    fnname, "() ", msg
-                )))
-            }
-            Err(MatchSignatureError::Py(e)) => Err(e),
-        }
+        self._parse(w_firstarg, signature, defaults_w, w_kw_defs, blindargs)
+            .map_err(|e| parse_obj_except_arg_err(fnname, signature, e))
     }
 
     /// pypy/interpreter/argument.py `frompacked`.
@@ -2266,63 +2251,6 @@ impl Arguments {
             pyre_object::gc_roots::shadow_stack_get(args_slot),
             pyre_object::gc_roots::shadow_stack_get(kwds_slot),
         ))
-    }
-}
-
-/// `argument.py _match_signature` raises `ArgErr` or `OperationError`.
-/// This is not `result::Result`: that ClassDef is shared with
-/// `Result<_, PyError>` and unions `Err.__pos_0`.
-#[derive(Debug, Clone)]
-pub enum MatchOutcome {
-    Ok,
-    Shape(ArgErr),
-    Py(crate::PyError),
-}
-
-/// `_match_keywords` outcome. Not `result::Result`, for the same
-/// ClassDef reason as [`MatchOutcome`].
-#[derive(Debug, Clone)]
-pub enum MatchKeywordsOutcome {
-    Remaining(usize),
-    Shape(ArgErr),
-    Py(crate::PyError),
-}
-
-/// `_collect_keyword_args` outcome. Not `result::Result`: that ClassDef
-/// is shared with `Result<_, PyError>` and unions `Err.__pos_0`.
-#[derive(Debug, Clone)]
-pub enum CollectKeywordArgsOutcome {
-    Ok,
-    Py(crate::PyError),
-}
-
-/// pypy/interpreter/argument.py `_match_signature` raises
-/// either `ArgErr` (shape mismatch) or `OperationError` (PyError, from
-/// `space.setitem` in `_collect_keyword_args`).  Pyre keeps both
-/// exception types separate via this enum, so callers
-/// (`parse_obj` / `parse_into_scope` in Phase B) can match on the
-/// shape arm to reformat as `oefmt(space.w_TypeError, "%s() %8",
-/// fnname, e.getmsg())` and propagate the Py arm
-/// unchanged.
-#[derive(Debug, Clone)]
-pub enum MatchSignatureError {
-    /// `ArgErr*` raised from upstream `_match_signature` /
-    /// `_match_keywords`.
-    Shape(ArgErr),
-    /// `OperationError` raised from `space.setitem` /
-    /// `space.finditem_str` etc. (collect_keyword_args fallout).
-    Py(crate::PyError),
-}
-
-impl From<ArgErr> for MatchSignatureError {
-    fn from(e: ArgErr) -> Self {
-        MatchSignatureError::Shape(e)
-    }
-}
-
-impl From<crate::PyError> for MatchSignatureError {
-    fn from(e: crate::PyError) -> Self {
-        MatchSignatureError::Py(e)
     }
 }
 
@@ -2502,7 +2430,7 @@ pub fn match_keywords(
     kwds_mapping: &mut [i64; KWDS_MAPPING_CAP],
     _mapping_len: usize,
     _jiton: bool,
-) -> MatchKeywordsOutcome {
+) -> Result<usize, crate::PyError> {
     let names = unsafe { &*keyword_names_w_gc };
     let num_kwds = names.len();
     let mut num_remainingkwds = num_kwds;
@@ -2527,12 +2455,10 @@ pub fn match_keywords(
             // raises `ArgErrMultipleValues(space.text_w(w_name))`; if
             // `w_name` is non-string (hand-built `Arguments::with_kw`),
             // `text_w` raises a TypeError that propagates through the
-            // `_match_signature` caller as `OperationError`. Pyre
-            // mirrors that propagation via `MatchKeywordsOutcome::Py`
-            // rather than substituting an empty string
+            // `_match_signature` caller as `OperationError`
             // (`baseobjspace.py` `_typed_unwrap_error`).
             if (blindargs as isize) <= j {
-                return match_keywords_multiple_values_err(w_name);
+                return Err(match_keywords_multiple_values_err(w_name));
             }
         } else {
             kwds_mapping[(j - input_argcount as isize) as usize] = i as i64;
@@ -2541,9 +2467,13 @@ pub fn match_keywords(
         i += 1;
     }
     if wrong_posonly {
-        return match_keywords_posonly_err(signature, names.as_slice(), co_posonlyargcount);
+        return Err(match_keywords_posonly_err(
+            signature,
+            names.as_slice(),
+            co_posonlyargcount,
+        ));
     }
-    MatchKeywordsOutcome::Remaining(num_remainingkwds)
+    Ok(num_remainingkwds)
 }
 
 /// Residual `Vec<isize>` mapping for signatures longer than
@@ -2556,7 +2486,7 @@ fn match_keywords_vec(
     input_argcount: usize,
     keyword_names_w_gc: *mut pyre_object::FixedObjectArray,
     kwds_mapping: &mut Vec<isize>,
-) -> MatchKeywordsOutcome {
+) -> Result<usize, crate::PyError> {
     let names = unsafe { &*keyword_names_w_gc };
     let num_kwds = names.len();
     let mut num_remainingkwds = num_kwds;
@@ -2583,7 +2513,7 @@ fn match_keywords_vec(
         }
         if j < input_argcount as isize {
             if (blindargs as isize) <= j {
-                return match_keywords_multiple_values_err(w_name);
+                return Err(match_keywords_multiple_values_err(w_name));
             }
         } else {
             kwds_mapping[(j - input_argcount as isize) as usize] = i as isize;
@@ -2593,9 +2523,13 @@ fn match_keywords_vec(
     if wrong_posonly {
         let mut names_now = vec![pyre_object::PY_NULL; num_kwds];
         pyre_object::gc_roots::shadow_stack_copy_range(names_base, &mut names_now);
-        return match_keywords_posonly_err(signature, &names_now, co_posonlyargcount);
+        return Err(match_keywords_posonly_err(
+            signature,
+            &names_now,
+            co_posonlyargcount,
+        ));
     }
-    MatchKeywordsOutcome::Remaining(num_remainingkwds)
+    Ok(num_remainingkwds)
 }
 
 /// Residual: `str_utf8_w` / `w_str_from_wtf8_managed` hit unlowered
@@ -2605,7 +2539,7 @@ fn match_keywords_posonly_err(
     signature: &crate::gateway::Signature,
     keyword_names_w: &[PyObjectRef],
     co_posonlyargcount: usize,
-) -> MatchKeywordsOutcome {
+) -> crate::PyError {
     let mut posonly_kwds: Vec<String> = Vec::new();
     for &w_name in keyword_names_w {
         let j = signature.find_w_argname(w_name);
@@ -2613,30 +2547,30 @@ fn match_keywords_posonly_err(
             posonly_kwds.push(signature.argnames[j as usize].as_ref().to_string());
         }
     }
-    MatchKeywordsOutcome::Shape(ArgErr::PosonlyAsKwds { posonly_kwds })
+    arg_err(ArgErr::PosonlyAsKwds { posonly_kwds })
 }
 
 /// Residual: `text_wtf8_w` hits unlowered `is_ascii`. The happy path of
 /// `_match_keywords` does not take this arm.
 #[majit_macros::dont_look_inside]
-fn match_keywords_multiple_values_err(w_name: PyObjectRef) -> MatchKeywordsOutcome {
+fn match_keywords_multiple_values_err(w_name: PyObjectRef) -> crate::PyError {
     if !w_name.is_null() && unsafe { pyre_object::is_str(w_name) } {
         // `ArgErrMultipleValues(space.text_w(w_name))`. `text_w`
         // returns the raw buffer, so a lone surrogate stays in the
         // TypeError; `str_utf8_w` would raise first.
         match crate::baseobjspace::text_wtf8_w(w_name) {
-            Ok(name) => MatchKeywordsOutcome::Shape(ArgErr::MultipleValues {
+            Ok(name) => arg_err(ArgErr::MultipleValues {
                 argname: name.to_wtf8_buf(),
             }),
-            Err(err) => MatchKeywordsOutcome::Py(err),
+            Err(err) => err,
         }
     } else {
         let tp = type_name_of(w_name);
-        MatchKeywordsOutcome::Py(crate::PyError::type_error(crate::display::wtf8_format!(
+        crate::PyError::type_error(crate::display::wtf8_format!(
             "expected str, got ",
             tp,
             " object",
-        )))
+        ))
     }
 }
 
@@ -2679,7 +2613,7 @@ pub fn collect_keyword_args(
     kwds_mapping: &[i64; KWDS_MAPPING_CAP],
     mapping_len: usize,
     _jiton: bool,
-) -> CollectKeywordArgsOutcome {
+) -> Result<(), crate::PyError> {
     // Every `setitem` is a collection point, so the dictionary and the
     // lists it indexes are published before the first one and read back
     // at each turn.
@@ -2733,20 +2667,17 @@ pub fn collect_keyword_args(
         // kwargs / empty-kwargs stays on the parallel lists; otherwise
         // `switch_to_object_strategy` + `w_dict.setitem`.
         // argument.py `_collect_keyword_args`:
-        // `space.setitem(w_kwds, w_key, keywords_w[i])` raises
-        // OperationError. Map that raise onto `CollectKeywordArgsOutcome::Py`.
+        // `space.setitem(w_kwds, w_key, keywords_w[i])`.
         let stored = unsafe {
             pyre_object::kwargsdict::w_dict_is_kwargs_or_empty_kwargs(w_kwds)
                 && pyre_object::is_exact_type(w_key, &pyre_object::STR_TYPE)
         } && setitem_kwargs_dict(w_kwds, w_key, w_value);
         if !stored {
-            if let Err(err) = setitem_kwargs_dict_general(w_kwds, w_key, w_value) {
-                return CollectKeywordArgsOutcome::Py(err);
-            }
+            setitem_kwargs_dict_general(w_kwds, w_key, w_value)?;
         }
         i += 1;
     }
-    CollectKeywordArgsOutcome::Ok
+    Ok(())
 }
 
 /// Residual overflow collect for a `Vec` mapping longer than
@@ -2757,7 +2688,7 @@ fn collect_keyword_args_vec(
     keywords_w: &[PyObjectRef],
     w_kwds: PyObjectRef,
     kwds_mapping: &[isize],
-) -> CollectKeywordArgsOutcome {
+) -> Result<(), crate::PyError> {
     // Publish the dictionary and both lists before one `normalize_roots`
     // (`ShadowStackFrameworkGCTransformer.push_roots` writes the whole
     // livevar set before the safepoint).
@@ -2779,12 +2710,10 @@ fn collect_keyword_args_vec(
                 && pyre_object::is_exact_type(w_key, &pyre_object::STR_TYPE)
         } && setitem_kwargs_dict(w_kwds, w_key, w_value);
         if !stored {
-            if let Err(err) = setitem_kwargs_dict_general(w_kwds, w_key, w_value) {
-                return CollectKeywordArgsOutcome::Py(err);
-            }
+            setitem_kwargs_dict_general(w_kwds, w_key, w_value)?;
         }
     }
-    CollectKeywordArgsOutcome::Ok
+    Ok(())
 }
 
 /// `argument.py _collect_keyword_args` `space.setitem(w_kwds, w_key,
@@ -2880,12 +2809,57 @@ pub(crate) fn arguments_keyword_count(args: &Arguments) -> usize {
     option_vec_len(&args.keyword_names_w)
 }
 
-/// `argument.py parse_into_scope` `except ArgErr`: format `fnname() ` +
-/// `e.getmsg()`. Residual so the look-inside happy path does not format.
+/// `except ArgErr as e: raise oefmt(self.space.w_TypeError, "%s() %8", fnname,
+/// e.getmsg())` (`argument.py parse_into_scope`, `parse_obj`). Any other
+/// error is returned unchanged.
+pub fn parse_into_scope_except_arg_err(fnname: &Wtf8, err: crate::PyError) -> crate::PyError {
+    if err.arg_err == ArgErrClass::NotArgErr {
+        return err;
+    }
+    arg_err_type_error(fnname, err)
+}
+
+/// `parse_obj`'s `except ArgErr`: "takes no keyword arguments" when every
+/// positional name is positional-only and there are no keyword-only names
+/// (`Signature.num_posonlyargnames`).
+pub(crate) fn parse_obj_except_arg_err(
+    fnname: &str,
+    signature: &crate::gateway::Signature,
+    err: crate::PyError,
+) -> crate::PyError {
+    if err.arg_err == ArgErrClass::UnknownKwds
+        && signature.num_posonlyargnames() == signature.num_argnames()
+        && signature.num_kwonlyargnames() == 0
+    {
+        return crate::PyError::type_error(format!("{fnname}() takes no keyword arguments"));
+    }
+    parse_into_scope_except_arg_err(Wtf8::new(fnname), err)
+}
+
+/// Residual so the look-inside happy path does not format. The result is an
+/// ordinary TypeError: its [`crate::error::PyErrorObject::arg_err`] is clear.
 #[majit_macros::dont_look_inside]
-fn parse_into_scope_type_error(fnname: &Wtf8, e: ArgErr) -> crate::PyError {
-    let msg = e.getmsg_wtf8();
-    crate::PyError::type_error(crate::display::wtf8_format!(fnname, "() ", msg))
+fn arg_err_type_error(fnname: &Wtf8, err: crate::PyError) -> crate::PyError {
+    crate::PyError::type_error(crate::display::wtf8_format!(
+        fnname,
+        "() ",
+        arg_err_getmsg(&err)
+    ))
+}
+
+/// `e.getmsg()` of an error [`arg_err`] raised.
+fn arg_err_getmsg(err: &crate::PyError) -> Wtf8Buf {
+    match err.display_message() {
+        crate::error::DisplayMessage::Text(msg) => msg,
+        crate::error::DisplayMessage::FromExcObject => unreachable!("arg_err sets the message"),
+    }
+}
+
+/// The error `raise ArgErr...(...)` raises.
+fn arg_err(e: ArgErr) -> crate::PyError {
+    let mut err = crate::PyError::type_error(e.getmsg_wtf8());
+    err.set_arg_err(e.class());
+    err
 }
 
 /// `space.finditem_str(w_kw_defs, signature.argnames[i])`
@@ -2894,9 +2868,7 @@ fn parse_into_scope_type_error(fnname: &Wtf8, e: ArgErr) -> crate::PyError {
 ///
 /// Returns `Ok(Some(v))` on a hit, `Ok(None)` on a miss, `Err` when a
 /// colliding key `__eq__` raises — the same three outcomes as
-/// `baseobjspace::finditem_str` / `finditem_str_named`. `_match_signature`
-/// maps `Err` to `MatchOutcome::Py`, where `space.finditem_str`'s
-/// `OperationError` would leave the caller.
+/// `baseobjspace::finditem_str` / `finditem_str_named`.
 ///
 /// Calls, in order:
 /// - `type_methods::resolve_dict_backing` (`type_methods.rs`)
@@ -3036,7 +3008,7 @@ fn unknown_kwds_err(
     mapping: &[i64; KWDS_MAPPING_CAP],
     mapping_len: usize,
     num_remainingkwds: usize,
-) -> MatchOutcome {
+) -> crate::PyError {
     let keyword_names_w = unsafe { &*keyword_names_w_gc };
     let mut name = Wtf8Buf::new();
     if num_remainingkwds == 1 {
@@ -3048,8 +3020,10 @@ fn unknown_kwds_err(
                     name = unsafe { pyre_object::w_str_get_wtf8(w_n) }.to_wtf8_buf();
                 } else {
                     let tp = type_name_of(w_n);
-                    return MatchOutcome::Py(crate::PyError::type_error(
-                        crate::display::wtf8_format!("expected str, got ", tp, " object"),
+                    return crate::PyError::type_error(crate::display::wtf8_format!(
+                        "expected str, got ",
+                        tp,
+                        " object"
                     ));
                 }
                 break;
@@ -3057,7 +3031,7 @@ fn unknown_kwds_err(
             i += 1;
         }
     }
-    MatchOutcome::Shape(ArgErr::UnknownKwds {
+    arg_err(ArgErr::UnknownKwds {
         num_kwds: num_remainingkwds,
         kwd_name: name,
     })
@@ -3070,7 +3044,7 @@ fn unknown_kwds_err_vec(
     keyword_names_w_gc: *mut pyre_object::FixedObjectArray,
     mapping: &[isize],
     num_remainingkwds: usize,
-) -> MatchOutcome {
+) -> crate::PyError {
     let keyword_names_w = unsafe { (&*keyword_names_w_gc).as_slice() };
     let mut name = Wtf8Buf::new();
     if num_remainingkwds == 1 {
@@ -3081,15 +3055,17 @@ fn unknown_kwds_err_vec(
                     name = unsafe { pyre_object::w_str_get_wtf8(w_n) }.to_wtf8_buf();
                 } else {
                     let tp = type_name_of(w_n);
-                    return MatchOutcome::Py(crate::PyError::type_error(
-                        crate::display::wtf8_format!("expected str, got ", tp, " object"),
+                    return crate::PyError::type_error(crate::display::wtf8_format!(
+                        "expected str, got ",
+                        tp,
+                        " object"
                     ));
                 }
                 break;
             }
         }
     }
-    MatchOutcome::Shape(ArgErr::UnknownKwds {
+    arg_err(ArgErr::UnknownKwds {
         num_kwds: num_remainingkwds,
         kwd_name: name,
     })
@@ -3105,16 +3081,16 @@ fn too_many_args_err(
     given: usize,
     kwonly_given: usize,
     methodcall: bool,
-) -> MatchOutcome {
+) -> crate::PyError {
     if methodcall {
-        MatchOutcome::Shape(ArgErr::TooManyMethod {
+        arg_err(ArgErr::TooManyMethod {
             signature: signature.clone(),
             num_defaults,
             given,
             kwonly_given,
         })
     } else {
-        MatchOutcome::Shape(ArgErr::TooMany {
+        arg_err(ArgErr::TooMany {
             signature: signature.clone(),
             num_defaults,
             given,
@@ -3129,7 +3105,7 @@ fn too_many_args_err(
 /// This residual converts each boxed name (`w_str_get_value_opt` /
 /// `w_str_get_wtf8`) for `ArgErrMissing.__init__`.
 #[majit_macros::dont_look_inside]
-fn match_signature_missing_err(names_w: *mut FixedObjectArray, positional: bool) -> MatchOutcome {
+fn match_signature_missing_err(names_w: *mut FixedObjectArray, positional: bool) -> crate::PyError {
     let n = if names_w.is_null() {
         0
     } else {
@@ -3148,73 +3124,10 @@ fn match_signature_missing_err(names_w: *mut FixedObjectArray, positional: bool)
             missing.push(unsafe { pyre_object::w_str_get_wtf8(w_name) }.to_string());
         }
     }
-    MatchOutcome::Shape(ArgErr::Missing {
+    arg_err(ArgErr::Missing {
         missing,
         positional,
     })
-}
-
-fn publish_match_outcome_as_residual(outcome: MatchOutcome) -> i64 {
-    match outcome {
-        MatchOutcome::Ok => 0,
-        MatchOutcome::Shape(e) => crate::runtime_ops::jit_publish_residual_error(
-            crate::PyError::type_error(e.getmsg_wtf8()),
-        ),
-        MatchOutcome::Py(e) => crate::runtime_ops::jit_publish_residual_error(e),
-    }
-}
-
-/// One-word residual ABI for [`unknown_kwds_err`]. `MatchOutcome` is a
-/// payload enum; the residual executor records one result word and
-/// `GUARD_NO_EXCEPTION`.
-pub(crate) fn unknown_kwds_err_jit_abi(
-    keyword_names_w_gc: *mut pyre_object::FixedObjectArray,
-    mapping: &[i64; KWDS_MAPPING_CAP],
-    mapping_len: usize,
-    num_remainingkwds: usize,
-) -> i64 {
-    publish_match_outcome_as_residual(unknown_kwds_err(
-        keyword_names_w_gc,
-        mapping,
-        mapping_len,
-        num_remainingkwds,
-    ))
-}
-
-/// One-word residual ABI for [`too_many_args_err`].
-pub(crate) fn too_many_args_err_jit_abi(
-    signature: &crate::gateway::Signature,
-    num_defaults: usize,
-    given: usize,
-    kwonly_given: usize,
-    methodcall: bool,
-) -> i64 {
-    publish_match_outcome_as_residual(too_many_args_err(
-        signature,
-        num_defaults,
-        given,
-        kwonly_given,
-        methodcall,
-    ))
-}
-
-/// One-word residual ABI for [`match_signature_missing_err`].
-pub(crate) fn match_signature_missing_err_jit_abi(
-    names_w: *mut FixedObjectArray,
-    positional: bool,
-) -> i64 {
-    publish_match_outcome_as_residual(match_signature_missing_err(names_w, positional))
-}
-
-/// One-word residual ABI for [`match_keywords_multiple_values_err`].
-pub(crate) fn match_keywords_multiple_values_err_jit_abi(w_name: PyObjectRef) -> i64 {
-    match match_keywords_multiple_values_err(w_name) {
-        MatchKeywordsOutcome::Remaining(_) => 0,
-        MatchKeywordsOutcome::Shape(e) => crate::runtime_ops::jit_publish_residual_error(
-            crate::PyError::type_error(e.getmsg_wtf8()),
-        ),
-        MatchKeywordsOutcome::Py(e) => crate::runtime_ops::jit_publish_residual_error(e),
-    }
 }
 
 /// Copy `n` shadow-stack words starting at `base`. A for-loop, not an
@@ -3304,6 +3217,17 @@ pub enum ArgErr {
 }
 
 impl ArgErr {
+    fn class(&self) -> ArgErrClass {
+        match self {
+            ArgErr::Missing { .. } => ArgErrClass::Missing,
+            ArgErr::TooMany { .. } => ArgErrClass::TooMany,
+            ArgErr::TooManyMethod { .. } => ArgErrClass::TooManyMethod,
+            ArgErr::MultipleValues { .. } => ArgErrClass::MultipleValues,
+            ArgErr::UnknownKwds { .. } => ArgErrClass::UnknownKwds,
+            ArgErr::PosonlyAsKwds { .. } => ArgErrClass::PosonlyAsKwds,
+        }
+    }
+
     /// pypy/interpreter/argument.py `ArgErrMissing.getmsg`,
     /// :562-580 `ArgErrTooMany.getmsg`, :589-595
     /// `ArgErrTooManyMethod.getmsg`, :603-605
@@ -3776,12 +3700,18 @@ mod tests {
                 pyre_object::PY_NULL,
                 0,
             ),
-            MatchOutcome::Ok
+            Ok(())
         ));
         unsafe {
             assert_eq!(pyre_object::w_int_get_value(scope_item(scope, 0)), 1);
             assert_eq!(pyre_object::w_int_get_value(scope_item(scope, 1)), 2);
         }
+    }
+
+    fn assert_arg_err(err: &crate::PyError, class: ArgErrClass, msg: &str) {
+        assert_eq!(err.kind, crate::PyErrorKind::TypeError);
+        assert_eq!(err.arg_err, class);
+        assert_eq!(arg_err_getmsg(err), Wtf8Buf::from(msg));
     }
 
     /// pypy/interpreter/argument.py:289-300 `match_signature` raises
@@ -3804,10 +3734,12 @@ mod tests {
             pyre_object::PY_NULL,
             0,
         ) {
-            MatchOutcome::Shape(ArgErr::TooMany { given, .. }) => {
-                assert_eq!(given, 3);
-            }
-            other => panic!("expected TooMany, got {other:?}"),
+            Err(err) => assert_arg_err(
+                &err,
+                ArgErrClass::TooMany,
+                "takes 1 positional argument but 3 were given",
+            ),
+            Ok(()) => panic!("expected TooMany"),
         }
     }
 
@@ -3827,14 +3759,12 @@ mod tests {
             pyre_object::PY_NULL,
             0,
         ) {
-            MatchOutcome::Shape(ArgErr::Missing {
-                missing,
-                positional,
-            }) => {
-                assert_eq!(missing, vec!["b"]);
-                assert!(positional);
-            }
-            other => panic!("expected Missing, got {other:?}"),
+            Err(err) => assert_arg_err(
+                &err,
+                ArgErrClass::Missing,
+                "missing 1 required positional argument: 'b'",
+            ),
+            Ok(()) => panic!("expected Missing"),
         }
     }
 
@@ -3871,22 +3801,12 @@ mod tests {
             pyre_object::PY_NULL,
             0,
         ) {
-            MatchOutcome::Shape(ArgErr::Missing {
-                missing,
-                positional,
-            }) => {
-                assert_eq!(missing, vec!["a0".to_string(), "a68".to_string()]);
-                assert!(positional);
-                assert_eq!(
-                    ArgErr::Missing {
-                        missing: missing.clone(),
-                        positional,
-                    }
-                    .getmsg(),
-                    "missing 2 required positional arguments: 'a0' and 'a68'",
-                );
-            }
-            other => panic!("expected Missing, got {other:?}"),
+            Err(err) => assert_arg_err(
+                &err,
+                ArgErrClass::Missing,
+                "missing 2 required positional arguments: 'a0' and 'a68'",
+            ),
+            Ok(()) => panic!("expected Missing"),
         }
     }
 
@@ -3915,22 +3835,12 @@ mod tests {
             pyre_object::PY_NULL,
             0,
         ) {
-            MatchOutcome::Shape(ArgErr::Missing {
-                missing,
-                positional,
-            }) => {
-                assert_eq!(missing, vec!["k0".to_string(), "k68".to_string()]);
-                assert!(!positional);
-                assert_eq!(
-                    ArgErr::Missing {
-                        missing: missing.clone(),
-                        positional,
-                    }
-                    .getmsg(),
-                    "missing 2 required keyword-only arguments: 'k0' and 'k68'",
-                );
-            }
-            other => panic!("expected Missing, got {other:?}"),
+            Err(err) => assert_arg_err(
+                &err,
+                ArgErrClass::Missing,
+                "missing 2 required keyword-only arguments: 'k0' and 'k68'",
+            ),
+            Ok(()) => panic!("expected Missing"),
         }
     }
 
@@ -3955,7 +3865,7 @@ mod tests {
                 pyre_object::PY_NULL,
                 0,
             ),
-            MatchOutcome::Ok
+            Ok(())
         ));
         unsafe {
             assert_eq!(pyre_object::w_int_get_value(scope_item(scope, 0)), 1);
@@ -3983,7 +3893,7 @@ mod tests {
                 pyre_object::PY_NULL,
                 0,
             ),
-            MatchOutcome::Ok
+            Ok(())
         ));
         unsafe {
             assert_eq!(
@@ -4021,7 +3931,7 @@ mod tests {
                 pyre_object::PY_NULL,
                 0,
             ),
-            MatchOutcome::Ok
+            Ok(())
         ));
         let subclass = pyre_object::gc_roots::shadow_stack_get(subclass_slot);
         unsafe {
@@ -4047,8 +3957,8 @@ mod tests {
         };
         let mut mapping = [-1i64; KWDS_MAPPING_CAP];
         let remaining = match match_keywords(&sig, 0, 0, 0, names, &mut mapping, 2, true) {
-            MatchKeywordsOutcome::Remaining(n) => n,
-            other => panic!("kwarg name match should succeed, got {other:?}"),
+            Ok(n) => n,
+            Err(err) => panic!("kwarg name match should succeed, got {err:?}"),
         };
         assert_eq!(remaining, 0);
         // 'b' is signature index 1, slot 1 (= 1 - input_argcount=0)
@@ -4066,10 +3976,12 @@ mod tests {
         };
         let mut mapping = [-1i64; KWDS_MAPPING_CAP];
         match match_keywords(&sig, 0, 1, 0, names, &mut mapping, 2, true) {
-            MatchKeywordsOutcome::Shape(ArgErr::PosonlyAsKwds { posonly_kwds }) => {
-                assert_eq!(posonly_kwds, vec!["a"]);
-            }
-            other => panic!("expected Shape(PosonlyAsKwds), got {other:?}"),
+            Err(err) => assert_arg_err(
+                &err,
+                ArgErrClass::PosonlyAsKwds,
+                "got some positional-only arguments passed as keyword arguments: 'a'",
+            ),
+            Ok(n) => panic!("expected PosonlyAsKwds, got {n}"),
         }
     }
 
@@ -4202,7 +4114,7 @@ mod tests {
                 pyre_object::PY_NULL,
                 0,
             ),
-            MatchOutcome::Ok
+            Ok(())
         ));
         let subclass = pyre_object::gc_roots::shadow_stack_get(subclass_slot);
         unsafe {
@@ -4587,6 +4499,63 @@ mod tests {
         );
     }
 
+    /// `parse_into_scope`'s `except ArgErr` names the function in an error of
+    /// the residual builders, and leaves a TypeError of the program alone.
+    #[test]
+    fn except_arg_err_names_the_function_in_a_shape_error_only() {
+        crate::typedef::init_typeobjects();
+        crate::test_hooks::install_hash_hook();
+        let fnname = Wtf8::new("f");
+        let err = match_keywords_multiple_values_err(pyre_object::w_str_new("z"));
+        assert_arg_err(
+            &err,
+            ArgErrClass::MultipleValues,
+            "got multiple values for argument 'z'",
+        );
+        let named = parse_into_scope_except_arg_err(fnname, err);
+        // The renamed error is an ordinary TypeError.
+        assert_arg_err(
+            &named,
+            ArgErrClass::NotArgErr,
+            "f() got multiple values for argument 'z'",
+        );
+
+        let other = crate::PyError::type_error("no comparison");
+        let other = parse_into_scope_except_arg_err(fnname, other);
+        assert_arg_err(&other, ArgErrClass::NotArgErr, "no comparison");
+    }
+
+    /// The builtin path finds the parameter an `ArgErr` names from the call's
+    /// own arguments.
+    #[test]
+    fn builtin_arg_err_names_a_later_parameter() {
+        crate::typedef::init_typeobjects();
+        crate::test_hooks::install_hash_hook();
+        let sig = crate::gateway::Signature::new(vec!["a", "b", "c"], None, None, 0, 0);
+        let v = pyre_object::w_int_new(1);
+        for (pos, kw, defaults, msg) in [
+            (
+                &[v, v][..],
+                "b",
+                &[v][..],
+                "argument for f() given by name ('b') and position (2)",
+            ),
+            (&[v], "c", &[], "f() missing required argument 'b' (pos 2)"),
+        ] {
+            let err = crate::call::parse_builtin_signature(
+                &sig,
+                "f",
+                pos,
+                &[pyre_object::w_str_new(kw)],
+                &[v],
+                Some(defaults),
+                pyre_object::PY_NULL,
+            )
+            .expect_err("the call does not bind");
+            assert_arg_err(&err, ArgErrClass::NotArgErr, msg);
+        }
+    }
+
     /// pypy/interpreter/argument.py `frompacked` builds
     /// Arguments from packed star args.
     #[test]
@@ -4746,7 +4715,6 @@ mod tests {
         let fnaddrs = crate::jit_fnaddr::jit_trace_fnaddrs();
         for suffix in [
             "::Arguments::fill_and_freeze_from_shadow_pins",
-            "::Arguments::pin_positional_to_shadow_stack",
             "::Arguments::call_function_with_kwargs",
         ] {
             let entry = fnaddrs
@@ -4816,10 +4784,7 @@ mod tests {
         pyre_object::gc_hook::register_gc_alloc_stable_hook(refuse);
         pyre_object::gc_hook::register_gc_alloc_hook(refuse);
         let err = match arguments._parse(pyre_object::PY_NULL, sig, &[], pyre_object::PY_NULL, 0) {
-            Err(MatchSignatureError::Py(err)) => err,
-            Err(MatchSignatureError::Shape(e)) => {
-                panic!("malloc must fail with MemoryError, got shape {e:?}")
-            }
+            Err(err) => err,
             Ok(_) => panic!("malloc must fail with MemoryError"),
         };
         pyre_object::gc_hook::clear_gc_alloc_stable_hook();

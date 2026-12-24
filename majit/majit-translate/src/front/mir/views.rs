@@ -6882,26 +6882,26 @@ impl<'a> Lowering<'a> {
             let result = match name.as_str() {
                 "core::slice::<Impl>::len" | "core::slice::[v0]::len" => len,
                 "core::slice::<Impl>::is_empty" | "core::slice::[v0]::is_empty" => {
+                    // `operation.py` `PureOperation.constfold`: the length
+                    // of a constant is a constant, and so is its
+                    // comparison with 0.
+                    let kind = if let Some(items) = self.unique_int_const_of(&len) {
+                        OpKind::ConstBool(items == 0)
+                    } else {
+                        OpKind::BinOp {
+                            op: "eq".to_string(),
+                            lhs: len,
+                            rhs: self.emit_const_uint(mir_bb, 0),
+                            result_ty: self.value_type_of(&dest_ty),
+                        }
+                    };
                     let bb_id = self.emit_bb(mir_bb);
-                    let zero = self
-                        .graph
-                        .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
-                    self.graph.block_mut(bb_id).operations.push(SpaceOperation {
-                        result: Some(zero.clone()),
-                        kind: OpKind::ConstUInt(0),
-                    });
                     let res = self
                         .graph
                         .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
-                    let result_ty = self.value_type_of(&dest_ty);
                     self.graph.block_mut(bb_id).operations.push(SpaceOperation {
                         result: Some(res.clone()),
-                        kind: OpKind::BinOp {
-                            op: "eq".to_string(),
-                            lhs: len,
-                            rhs: zero,
-                            result_ty,
-                        },
+                        kind,
                     });
                     res
                 }

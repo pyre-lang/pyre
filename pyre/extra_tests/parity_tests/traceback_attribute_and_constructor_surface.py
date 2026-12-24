@@ -1,4 +1,4 @@
-# pyre-check: pypy-diverges: pins 3.14's read-only tb_lasti and its
+# pyre-check: pypy-diverges[AssertionError]: pins 3.14's read-only tb_lasti and its
 # keyword-taking constructor; pypy3 lets `tb.tb_lasti = 1` through and its
 # `descr_new` takes no keyword arguments at all.
 # CPython-suite gap: test_traceback covers tb_next's setter and the

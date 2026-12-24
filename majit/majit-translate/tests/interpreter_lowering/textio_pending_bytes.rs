@@ -1,10 +1,12 @@
-//! `W_TextIOWrapper::write_flush` must not residualize `Option::is_none`.
+//! `W_TextIOWrapper` must not residualize `Option::is_none`, `is_some` or
+//! `as_mut` of `pending_bytes`.
 //!
 //! The receiver `pending_bytes: Option<Vec<Vec<u8>>>` is the cap-niched
 //! Vec header (`tyref_is_niche_option` is false;
-//! `vec_layout::option_none_cap_niche`). `is_none` / `is_some` lower as
-//! a registered tag read; `finish_gc_header_views` rewrites it to
-//! `cap != None niche` (`rptr.py` `InteriorPtrRepr`).
+//! `vec_layout::option_none_cap_niche`). The predicates lower as a
+//! registered tag read and `as_mut` as a tagged diamond;
+//! `finish_gc_header_views` rewrites the tag to `cap != None niche`
+//! (`rptr.py` `InteriorPtrRepr`).
 
 use crate::common;
 
@@ -59,7 +61,7 @@ fn lower_textio_leaf(llbc: &Llbc, context: &LowerContext<'_>, leaf: &str) -> Fun
         .unwrap_or_else(|e| panic!("lower W_TextIOWrapper::{leaf}: {e:?}"))
 }
 
-fn option_predicate_call_paths(graph: &FunctionGraph, leaf: &str) -> Vec<String> {
+fn option_call_paths(graph: &FunctionGraph, leaf: &str) -> Vec<String> {
     let mut paths = Vec::new();
     for block in &graph.blocks {
         for op in &block.operations {
@@ -136,43 +138,26 @@ fn pending_bytes_raw_disc(graph: &FunctionGraph) -> bool {
 }
 
 #[test]
-fn textio_pending_bytes_write_flush_is_none_is_cap_niche() {
+fn textio_pending_bytes_option_calls_read_the_cap_niche() {
     let llbc = interpreter_llbc();
-    let graph = with_shared_lowering(llbc, |context| {
-        lower_textio_leaf(llbc, context, "write_flush")
-    });
-    let leftover = option_predicate_call_paths(&graph, "is_none");
-    assert!(
-        leftover.is_empty(),
-        "is_none of the cap-niched header must lower; leftover={leftover:?}"
-    );
-    assert!(
-        !pending_bytes_raw_disc(&graph),
-        "pending_bytes must not keep a raw __discriminant FieldRead on W_TextIOWrapper"
-    );
-    assert!(
-        pending_bytes_cap_ne_none_niche(&graph),
-        "write_flush is_none must be pending_bytes cap != option_none_cap_niche"
-    );
-}
-
-#[test]
-fn textio_pending_bytes_write_flush_loop_is_some_is_cap_niche() {
-    let llbc = interpreter_llbc();
-    let graph = with_shared_lowering(llbc, |context| {
-        lower_textio_leaf(llbc, context, "write_flush_loop")
-    });
-    let leftover = option_predicate_call_paths(&graph, "is_some");
-    assert!(
-        leftover.is_empty(),
-        "is_some of the cap-niched header must lower; leftover={leftover:?}"
-    );
-    assert!(
-        !pending_bytes_raw_disc(&graph),
-        "pending_bytes must not keep a raw __discriminant FieldRead on W_TextIOWrapper"
-    );
-    assert!(
-        pending_bytes_cap_ne_none_niche(&graph),
-        "write_flush_loop is_some must be pending_bytes cap != option_none_cap_niche"
-    );
+    for (method, option_call) in [
+        ("write", "as_mut"),
+        ("write_flush", "is_none"),
+        ("write_flush_loop", "is_some"),
+    ] {
+        let graph = with_shared_lowering(llbc, |context| lower_textio_leaf(llbc, context, method));
+        let leftover = option_call_paths(&graph, option_call);
+        assert!(
+            leftover.is_empty(),
+            "{method}: {option_call} of the cap-niched header must lower; leftover={leftover:?}"
+        );
+        assert!(
+            !pending_bytes_raw_disc(&graph),
+            "{method}: pending_bytes must not keep a raw __discriminant FieldRead on W_TextIOWrapper"
+        );
+        assert!(
+            pending_bytes_cap_ne_none_niche(&graph),
+            "{method}: {option_call} must be pending_bytes cap != option_none_cap_niche"
+        );
+    }
 }

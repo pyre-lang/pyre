@@ -316,6 +316,36 @@ for i in range(6):
 assert did_recurse[0]
 assert recursive_steps
 
+# With no hook installed, one step at a time walks a whole major collection.
+# `disable` stops the automatic steps that would advance the state in between.
+gc.hooks.reset()
+states = gc.GcCollectStepStats
+assert states.GC_STATES == ("SCANNING", "MARKING", "SWEEPING", "FINALIZING", "USERDEL")
+gc.disable()
+while not gc.collect_step().major_is_done:
+    pass
+transitions = []
+while True:
+    step = gc.collect_step()
+    transitions.append((step.oldstate, step.newstate))
+    assert step.count == 1
+    assert step.duration == -1.0
+    if step.major_is_done:
+        break
+assert transitions[0] == (states.STATE_SCANNING, states.STATE_MARKING), transitions
+assert transitions[-2:] == [
+    (states.STATE_FINALIZING, states.STATE_USERDEL),
+    (states.STATE_USERDEL, states.STATE_SCANNING),
+], transitions
+assert not gc.isenabled()
+gc.enable()
+try:
+    step.count = 2
+except AttributeError:
+    pass
+else:
+    raise AssertionError("GcCollectStepStats.count must be read-only")
+
 # Setters deliberately accept arbitrary objects; reset restores all three
 # slots to None.
 gc.hooks.on_gc_minor = 42

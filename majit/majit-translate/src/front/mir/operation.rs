@@ -16863,7 +16863,25 @@ impl<'a> Lowering<'a> {
                             // A local is the slot `mem::replace` writes. A projection
                             // stays the borrowed value: re-resolving it would emit a
                             // fresh field or index read for every borrow.
-                            if let PlaceKind::Local(_) = followed.kind {
+                            if let PlaceKind::Local(referent) = followed.kind {
+                                // The borrow's own word is the value of a
+                                // referent that is not live here: nothing
+                                // assigns a local while it is shared
+                                // (`framestate.py` `FrameState` links only
+                                // the live variables).
+                                if self
+                                    .local_var
+                                    .get(referent as usize)
+                                    .is_some_and(Option::is_none)
+                                    && let Some(var) = self.bound_local_var(local)
+                                    && self
+                                        .mir_local_ty(local)
+                                        .is_some_and(|ty| self.shared_ref_pointee(&ty).is_some())
+                                    && !adt_path_of_tyref(&place_ty, self.llbc)
+                                        .is_some_and(|path| adt_path_is_interior_mutable(&path))
+                                {
+                                    return Ok(var);
+                                }
                                 return self.resolve_place(mir_bb, followed);
                             }
                             if let Some(cell) = self.deref_cell_param_local(&followed) {

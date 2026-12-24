@@ -8,7 +8,7 @@
 # `_metadata` as a `T_OBJECT` member, None when omitted; `W_SyntaxError`
 # has no such slot.
 #
-# pyre-check: pypy-diverges: pypy3 answers `m (f.py, lines 1-3)` for a
+# pyre-check: pypy-diverges[AssertionError]: pypy3 answers `m (f.py, lines 1-3)` for a
 # six-field details tuple whose `end_lineno` is 3, and has no `_metadata`
 # attribute on SyntaxError.
 e = SyntaxError("m", ("f.py", 1, 2, "line", 3, 4))

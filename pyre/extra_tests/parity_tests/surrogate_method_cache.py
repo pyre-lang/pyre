@@ -106,13 +106,13 @@ def bases_assignment_rollback_restores_mro():
     try:
         fail = True
         B.__bases__ = (D,)
-    except RuntimeError:
-        pass
-    print(
-        "bases_assignment_rollback",
-        [c.__name__ for c in B.__bases__],
-        [c.__name__ for c in B.__mro__],
-    )
+    except RuntimeError as exc:
+        assert str(exc) == "mro fail", exc
+    else:
+        raise AssertionError("the failing mro() did not reach the assignment")
+    assert B.__bases__ == (A,), B.__bases__
+    assert B.__mro__ == (B, A, object), B.__mro__
+    assert C.__mro__ == (C, B, A, object), C.__mro__
     # Hosts disagree on whether `B.__mro__ is` the tuple captured before the
     # failed assignment, so identity is not asserted.
 

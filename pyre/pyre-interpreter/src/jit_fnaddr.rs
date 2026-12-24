@@ -502,20 +502,58 @@ where
 
 /// One-word residual ABI for [`pyre_object::rordereddict::ll_dict_lookup_trampoline`]
 /// (`ll_dict_lookup`). `rordereddict.py` `ll_dict_lookup(d, key, hash, store_flag, T)`.
-fn ll_dict_lookup_trampoline_word<K, V, S>(
-    d: &pyre_object::rordereddict::RDict<K, V, S>,
+///
+/// # Safety
+/// Same as [`pyre_object::rordereddict::ll_dict_lookup_orig`].
+unsafe fn ll_dict_lookup_trampoline_word<K, V, S>(
+    d: *mut pyre_object::rordereddict::RDict<K, V, S>,
     key: K,
     hash: u64,
     flag: i64,
 ) -> isize
 where
-    K: std::hash::Hash + Eq + Copy + pyre_object::rordereddict::EntryDummy,
-    V: Copy + pyre_object::rordereddict::EntryDummy,
+    K: std::hash::Hash
+        + Eq
+        + Copy
+        + pyre_object::rordereddict::EntryDummy
+        + pyre_object::rordereddict::GcRefOffsets,
+    V: Copy + pyre_object::rordereddict::EntryDummy + pyre_object::rordereddict::GcRefOffsets,
     S: std::hash::BuildHasher,
     (K, V): pyre_object::rordereddict::GcEntriesType,
     K: pyre_object::rordereddict::Equivalent<K>,
 {
-    pyre_object::rordereddict::ll_dict_lookup_trampoline::<K, V, S, K>(d, &key, hash, flag)
+    unsafe {
+        pyre_object::rordereddict::ll_dict_lookup_trampoline::<K, V, S, K>(d, &key, hash, flag)
+    }
+}
+
+/// One-word residual ABI for [`pyre_object::rordereddict::ll_dict_lookup_store_trampoline`]
+/// (`ll_dict_lookup` with `FLAG_STORE`).
+///
+/// # Safety
+/// Same as [`pyre_object::rordereddict::ll_dict_lookup_store_orig`].
+unsafe fn ll_dict_lookup_store_trampoline_word<K, V, S>(
+    d: *mut pyre_object::rordereddict::RDict<K, V, S>,
+    key: K,
+    hash: u64,
+    flag: i64,
+) -> isize
+where
+    K: std::hash::Hash
+        + Eq
+        + Copy
+        + pyre_object::rordereddict::EntryDummy
+        + pyre_object::rordereddict::GcRefOffsets,
+    V: Copy + pyre_object::rordereddict::EntryDummy + pyre_object::rordereddict::GcRefOffsets,
+    S: std::hash::BuildHasher,
+    (K, V): pyre_object::rordereddict::GcEntriesType,
+    K: pyre_object::rordereddict::Equivalent<K>,
+{
+    unsafe {
+        pyre_object::rordereddict::ll_dict_lookup_store_trampoline::<K, V, S, K>(
+            d, &key, hash, flag,
+        )
+    }
 }
 
 /// One-word residual ABI for [`pyre_object::rordereddict::ll_dict_contains_trampoline`].
@@ -525,8 +563,12 @@ fn ll_dict_contains_trampoline_word<K, V, S>(
     key: K,
 ) -> bool
 where
-    K: std::hash::Hash + Eq + Copy + pyre_object::rordereddict::EntryDummy,
-    V: Copy + pyre_object::rordereddict::EntryDummy,
+    K: std::hash::Hash
+        + Eq
+        + Copy
+        + pyre_object::rordereddict::EntryDummy
+        + pyre_object::rordereddict::GcRefOffsets,
+    V: Copy + pyre_object::rordereddict::EntryDummy + pyre_object::rordereddict::GcRefOffsets,
     S: std::hash::BuildHasher,
     (K, V): pyre_object::rordereddict::GcEntriesType,
     K: pyre_object::rordereddict::Equivalent<K>,
@@ -903,17 +945,6 @@ pub(crate) extern "C" fn w_bytes_from_bytes_word(ptr: i64, len: i64) -> i64 {
     majit_ir::icf_identity!("jit_fnaddr::w_bytes_from_bytes_word");
     let bytes = unsafe { core::slice::from_raw_parts(ptr as usize as *const u8, len as usize) };
     pyre_object::bytesobject::w_bytes_from_bytes(bytes) as usize as i64
-}
-
-/// One-word residual ABI for `dict_entries_insert_hashed`.
-fn dict_entries_insert_hashed_word(
-    entries: &mut pyre_object::ObjectDictStorage,
-    hash: i64,
-    obj: pyre_object::PyObjectRef,
-    value: pyre_object::PyObjectRef,
-) -> pyre_object::PyObjectRef {
-    unsafe { pyre_object::dictmultiobject::dict_entries_insert_hashed(entries, hash, obj, value) }
-        .unwrap_or(pyre_object::PY_NULL)
 }
 
 /// One-word residual ABI for `dict_entries_key_obj_at`.
@@ -2147,14 +2178,6 @@ macro_rules! p3 {
         publish_p3($e, $p, |a0, a1, a2| $f(a0, a1, a2), $f);
     };
 }
-macro_rules! p4 {
-    ($e:expr, $p:expr, $f:path $(,)?) => {
-        publish_p4($e, $p, $f, $f);
-    };
-    ($e:expr, $p:expr, $f:expr $(,)?) => {
-        publish_p4($e, $p, |a0, a1, a2, a3| $f(a0, a1, a2, a3), $f);
-    };
-}
 macro_rules! pa3 {
     ($e:expr, $m:expr, $r:expr, $f:path $(,)?) => {
         publish_pa3($e, $m, $r, $f, $f);
@@ -2183,11 +2206,6 @@ macro_rules! cpa3 {
 macro_rules! pa4 {
     ($e:expr, $m:expr, $r:expr, $f:path $(,)?) => {
         publish_pa4($e, $m, $r, $f, $f);
-    };
-}
-macro_rules! pa5 {
-    ($e:expr, $m:expr, $r:expr, $f:path $(,)?) => {
-        publish_pa5($e, $m, $r, |a0, a1, a2, a3, a4| $f(a0, a1, a2, a3, a4), $f);
     };
 }
 macro_rules! upa4 {
@@ -2272,9 +2290,14 @@ macro_rules! p3_inst {
         p3!($e, interned_residual_inst_path($template, $types), $f);
     };
 }
-macro_rules! p4_inst {
+macro_rules! up4_inst {
     ($e:expr, $template:expr, $f:path, $types:expr $(,)?) => {
-        p4!($e, interned_residual_inst_path($template, $types), $f);
+        publish_up4(
+            $e,
+            interned_residual_inst_path($template, $types),
+            |a0, a1, a2, a3| unsafe { $f(a0, a1, a2, a3) },
+            $f,
+        );
     };
 }
 macro_rules! p5_inst {
@@ -4740,7 +4763,8 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
     );
     // The typed int/bytes dict-storage leaves residualise their
     // `IndexMap::{insert,get}` (an external-crate heap store/lookup the tracer
-    // cannot model): the stores return `()`, the lookups `Option<PyObjectRef>`.
+    // cannot model): the stores return a status word, the lookups
+    // `Option<PyObjectRef>`.
     upa3!(
         &mut entries,
         "pyre_object::dictmultiobject::w_dict_store_int_strategy",
@@ -7469,11 +7493,11 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_object::scan_dict_key_reentrant",
         pyre_object::dictmultiobject::scan_dict_key_reentrant,
     );
-    pa4!(
+    upa4!(
         &mut entries,
         "pyre_object::dictmultiobject::dict_entries_insert_hashed",
         "pyre_object::dict_entries_insert_hashed",
-        dict_entries_insert_hashed_word,
+        pyre_object::dictmultiobject::dict_entries_insert_hashed,
     );
     // `rordereddict.py ll_dict_setitem` callback-free / reentrant probes
     // (`@jit.dont_look_inside`, `rlib/jit.py`).
@@ -8006,30 +8030,6 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_interpreter::argument::kwdefaults_storage_lookup_str_at",
         "argument::kwdefaults_storage_lookup_str_at",
         crate::argument::kwdefaults_storage_lookup_str_at_jit_abi,
-    );
-    pa4!(
-        &mut entries,
-        "pyre_interpreter::argument::unknown_kwds_err",
-        "argument::unknown_kwds_err",
-        crate::argument::unknown_kwds_err_jit_abi,
-    );
-    pa5!(
-        &mut entries,
-        "pyre_interpreter::argument::too_many_args_err",
-        "argument::too_many_args_err",
-        crate::argument::too_many_args_err_jit_abi,
-    );
-    pa2!(
-        &mut entries,
-        "pyre_interpreter::argument::match_signature_missing_err",
-        "argument::match_signature_missing_err",
-        crate::argument::match_signature_missing_err_jit_abi,
-    );
-    pa1!(
-        &mut entries,
-        "pyre_interpreter::argument::match_keywords_multiple_values_err",
-        "argument::match_keywords_multiple_values_err",
-        crate::argument::match_keywords_multiple_values_err_jit_abi,
     );
     upa4!(
         &mut entries,
@@ -8952,10 +8952,16 @@ where
         std::any::type_name::<S>(),
         std::any::type_name::<K>(),
     ];
-    p4_inst!(
+    up4_inst!(
         entries,
         "pyre_object::rordereddict::ll_dict_lookup_trampoline",
         pyre_object::rordereddict::ll_dict_lookup_trampoline::<K, V, S, K>,
+        &kvsk,
+    );
+    up4_inst!(
+        entries,
+        "pyre_object::rordereddict::ll_dict_lookup_store_trampoline",
+        pyre_object::rordereddict::ll_dict_lookup_store_trampoline::<K, V, S, K>,
         &kvsk,
     );
     p3_inst!(
@@ -8992,10 +8998,16 @@ where
         std::any::type_name::<S>(),
         std::any::type_name::<K>(),
     ];
-    p4_inst!(
+    up4_inst!(
         entries,
         "pyre_object::rordereddict::ll_dict_lookup_trampoline",
         ll_dict_lookup_trampoline_word::<K, V, S>,
+        &kvsk,
+    );
+    up4_inst!(
+        entries,
+        "pyre_object::rordereddict::ll_dict_lookup_store_trampoline",
+        ll_dict_lookup_store_trampoline_word::<K, V, S>,
         &kvsk,
     );
     p3_inst!(
@@ -12196,11 +12208,13 @@ mod tests {
             ),
             (
                 "pyre_object::dictmultiobject::dict_entries_insert_hashed",
-                dict_entries_insert_hashed_word as *const () as usize as i64,
+                pyre_object::dictmultiobject::dict_entries_insert_hashed as *const () as usize
+                    as i64,
             ),
             (
                 "pyre_object::dict_entries_insert_hashed",
-                dict_entries_insert_hashed_word as *const () as usize as i64,
+                pyre_object::dictmultiobject::dict_entries_insert_hashed as *const () as usize
+                    as i64,
             ),
             (
                 "pyre_object::dictmultiobject::dict_entries_key_obj_at",
@@ -12270,6 +12284,10 @@ mod tests {
                 super::ll_dict_lookup_trampoline_word::<K, V, S> as *const (),
             ),
             (
+                "pyre_object::rordereddict::ll_dict_lookup_store_trampoline",
+                super::ll_dict_lookup_store_trampoline_word::<K, V, S> as *const (),
+            ),
+            (
                 "pyre_object::rordereddict::ll_dict_contains_trampoline",
                 super::ll_dict_contains_trampoline_word::<K, V, S> as *const (),
             ),
@@ -12284,14 +12302,16 @@ mod tests {
 
         let mut d = pyre_object::dictmultiobject::IntDictStorage::new();
         d.insert(7, 1 as usize as pyre_object::PyObjectRef);
-        assert!(
+        let hash = super::ll_dict_hash_of_word(&d, 7);
+        let slot = unsafe {
             super::ll_dict_lookup_trampoline_word(
-                &d,
+                &mut d,
                 7,
-                super::ll_dict_hash_of_word(&d, 7),
+                hash,
                 pyre_object::rordereddict::FLAG_LOOKUP,
-            ) >= 0
-        );
+            )
+        };
+        assert_eq!(slot, 0);
         assert!(!super::ll_dict_contains_trampoline_word(
             &d,
             super::ll_dict_hash_of_word(&d, 8),
@@ -12321,6 +12341,10 @@ mod tests {
                 super::ll_dict_lookup_trampoline_word::<K, V, S> as *const (),
             ),
             (
+                "pyre_object::rordereddict::ll_dict_lookup_store_trampoline",
+                super::ll_dict_lookup_store_trampoline_word::<K, V, S> as *const (),
+            ),
+            (
                 "pyre_object::rordereddict::ll_dict_contains_trampoline",
                 super::ll_dict_contains_trampoline_word::<K, V, S> as *const (),
             ),
@@ -12341,14 +12365,16 @@ mod tests {
             pyre_object::bytesobject::alloc_bytes_block(b"B"),
         );
         d.insert(present, 1 as usize as pyre_object::PyObjectRef);
-        assert!(
+        let hash = super::ll_dict_hash_of_word(&d, present);
+        let slot = unsafe {
             super::ll_dict_lookup_trampoline_word(
-                &d,
+                &mut d,
                 present,
-                super::ll_dict_hash_of_word(&d, present),
-                pyre_object::rordereddict::FLAG_LOOKUP
-            ) >= 0
-        );
+                hash,
+                pyre_object::rordereddict::FLAG_LOOKUP,
+            )
+        };
+        assert_eq!(slot, 0);
         assert!(!super::ll_dict_contains_trampoline_word(
             &d,
             super::ll_dict_hash_of_word(&d, missing),
@@ -12463,23 +12489,6 @@ mod tests {
                     as i64,
             ),
             (
-                "pyre_interpreter::argument::unknown_kwds_err",
-                crate::argument::unknown_kwds_err_jit_abi as *const () as usize as i64,
-            ),
-            (
-                "pyre_interpreter::argument::too_many_args_err",
-                crate::argument::too_many_args_err_jit_abi as *const () as usize as i64,
-            ),
-            (
-                "pyre_interpreter::argument::match_signature_missing_err",
-                crate::argument::match_signature_missing_err_jit_abi as *const () as usize as i64,
-            ),
-            (
-                "pyre_interpreter::argument::match_keywords_multiple_values_err",
-                crate::argument::match_keywords_multiple_values_err_jit_abi as *const () as usize
-                    as i64,
-            ),
-            (
                 "pyre_interpreter::baseobjspace::tuple_copy_boxed_items",
                 crate::baseobjspace::tuple_copy_boxed_items as *const () as usize as i64,
             ),
@@ -12494,6 +12503,19 @@ mod tests {
                 !is_abi_unsound_result_residual(expected as usize),
                 "{path} must be a checked one-word result"
             );
+        }
+        // The `ArgErr` builders return the error, so the macro's word
+        // adapter publishes them.
+        for leaf in [
+            "match_keywords_posonly_err",
+            "match_keywords_multiple_values_err",
+            "unknown_kwds_err",
+            "unknown_kwds_err_vec",
+            "too_many_args_err",
+            "match_signature_missing_err",
+        ] {
+            let path = format!("pyre_interpreter::argument::{leaf}");
+            assert!(bindings.contains_key(path.as_str()), "missing {path}");
         }
     }
 
@@ -12896,76 +12918,64 @@ mod tests {
         }
     }
 
+    /// Each residual callee binds under its crate-relative and its full
+    /// path: the native function, or the word adapter where its signature
+    /// is not word-shaped.
     #[test]
-    fn enter_recursive_frame_residual_is_the_native_function() {
+    fn frame_residuals_bind_the_native_function_or_its_word_adapter() {
+        use crate::call::{
+            charge_recursive_frame, enter_native_dispatch, enter_recursive_frame,
+            recursion_accounted_activation, recursion_saved_depth, release_recursive_frame,
+            restore_recursive_frame,
+        };
+
         let bindings: std::collections::HashMap<&'static str, i64> =
             jit_trace_fnaddrs().into_iter().collect();
-        let enter = crate::call::enter_recursive_frame as *const () as usize as i64;
-        let native = crate::call::enter_native_dispatch as *const () as usize as i64;
-        let release = crate::call::release_recursive_frame as *const () as usize as i64;
-        let saved = crate::call::recursion_saved_depth as *const () as usize as i64;
-        let accounted = crate::call::recursion_accounted_activation as *const () as usize as i64;
-        let charge = crate::call::charge_recursive_frame as *const () as usize as i64;
-        let restore = crate::call::restore_recursive_frame as *const () as usize as i64;
-        for (path, fallback) in [
-            ("call::enter_recursive_frame", enter),
-            ("pyre_interpreter::call::enter_recursive_frame", enter),
-            ("call::enter_native_dispatch", native),
-            ("pyre_interpreter::call::enter_native_dispatch", native),
-            ("call::release_recursive_frame", release),
-            ("pyre_interpreter::call::release_recursive_frame", release),
-            ("call::recursion_saved_depth", saved),
-            ("pyre_interpreter::call::recursion_saved_depth", saved),
-            ("call::recursion_accounted_activation", accounted),
+        for (path, target) in [
             (
-                "pyre_interpreter::call::recursion_accounted_activation",
-                accounted,
+                "call::enter_recursive_frame",
+                enter_recursive_frame as *const (),
             ),
-            ("call::charge_recursive_frame", charge),
-            ("pyre_interpreter::call::charge_recursive_frame", charge),
-            ("call::restore_recursive_frame", restore),
-            ("pyre_interpreter::call::restore_recursive_frame", restore),
+            (
+                "call::enter_native_dispatch",
+                enter_native_dispatch as *const (),
+            ),
+            (
+                "call::release_recursive_frame",
+                release_recursive_frame as *const (),
+            ),
+            (
+                "call::recursion_saved_depth",
+                recursion_saved_depth as *const (),
+            ),
+            (
+                "call::recursion_accounted_activation",
+                recursion_accounted_activation as *const (),
+            ),
+            (
+                "call::charge_recursive_frame",
+                charge_recursive_frame as *const (),
+            ),
+            (
+                "call::restore_recursive_frame",
+                restore_recursive_frame as *const (),
+            ),
+            (
+                "eval::handle_exception_with_context",
+                crate::eval::handle_exception_with_context as *const (),
+            ),
+            (
+                "eval::handle_bytecode_record_context",
+                eval_handle_bytecode_record_context_word as *const (),
+            ),
+            (
+                "eval::handle_operation_error_unwind",
+                crate::eval::handle_operation_error_unwind as *const (),
+            ),
         ] {
-            assert_occupied_binding(&bindings, path, fallback);
-        }
-    }
-
-    #[test]
-    fn handle_exception_with_context_residual_is_the_word_function() {
-        let bindings: std::collections::HashMap<&'static str, i64> =
-            jit_trace_fnaddrs().into_iter().collect();
-        let handle = crate::eval::handle_exception_with_context as *const () as usize as i64;
-        for path in [
-            "eval::handle_exception_with_context",
-            "pyre_interpreter::eval::handle_exception_with_context",
-        ] {
-            assert_occupied_binding(&bindings, path, handle);
-        }
-    }
-
-    #[test]
-    fn handle_bytecode_record_context_residual_is_the_word_adapter() {
-        let bindings: std::collections::HashMap<&'static str, i64> =
-            jit_trace_fnaddrs().into_iter().collect();
-        let handle = eval_handle_bytecode_record_context_word as *const () as usize as i64;
-        for path in [
-            "eval::handle_bytecode_record_context",
-            "pyre_interpreter::eval::handle_bytecode_record_context",
-        ] {
-            assert_occupied_binding(&bindings, path, handle);
-        }
-    }
-
-    #[test]
-    fn handle_operation_error_unwind_residual_is_the_word_function() {
-        let bindings: std::collections::HashMap<&'static str, i64> =
-            jit_trace_fnaddrs().into_iter().collect();
-        let handle = crate::eval::handle_operation_error_unwind as *const () as usize as i64;
-        for path in [
-            "eval::handle_operation_error_unwind",
-            "pyre_interpreter::eval::handle_operation_error_unwind",
-        ] {
-            assert_occupied_binding(&bindings, path, handle);
+            let target = target as usize as i64;
+            assert_occupied_binding(&bindings, path, target);
+            assert_occupied_binding(&bindings, &format!("pyre_interpreter::{path}"), target);
         }
     }
 
@@ -13891,51 +13901,28 @@ mod tests {
     /// a residual `CallMayForce` and escaped, so the
     /// `jit_force_virtualizable` the gateway carries was never deleted from a
     /// looked-inside copy.
+    ///
+    /// `__majit_fastfunc_2_` is the same leaf for the `BuiltinCode.fastfunc_2`
+    /// family (`compute_builtin_fastfunc_2_indirect_graphs`).
     #[test]
     fn every_builtin_wrapper_descriptor_carries_the_family_prefix() {
-        let mut stray: Vec<&str> = Vec::new();
+        let mut paths: Vec<(&str, &str)> = Vec::new();
         crate::gateway::for_each_builtin_wrapper_descriptor(|wrapper| {
-            stray.push(wrapper.path);
+            paths.push(("__majit_wrap_", wrapper.path));
         });
-        let stray: Vec<&str> = stray
-            .into_iter()
-            .filter(|path| {
-                !path
-                    .rsplit("::")
-                    .next()
-                    .is_some_and(|leaf| leaf.starts_with("__majit_wrap_"))
-            })
-            .collect();
-        assert!(
-            stray.is_empty(),
-            "these wrapper descriptors cannot join the BuiltinCode.func PBC \
-             family, so they get no jitcode: {stray:?}",
-        );
-    }
-
-    /// Every `BUILTIN_FASTFUNC_2_DESCRIPTORS` member must carry the
-    /// `__majit_fastfunc_2_` leaf.  That prefix is how
-    /// `CallControl::compute_builtin_fastfunc_2_indirect_graphs` populates the
-    /// `BuiltinCode.fastfunc_2` PBC family.
-    #[test]
-    fn every_builtin_fastfunc_2_descriptor_carries_the_family_prefix() {
-        let mut stray: Vec<&str> = Vec::new();
         crate::gateway::for_each_builtin_fastfunc_2_descriptor(|descr| {
-            stray.push(descr.path);
+            paths.push(("__majit_fastfunc_2_", descr.path));
         });
-        let stray: Vec<&str> = stray
-            .into_iter()
-            .filter(|path| {
-                !path
-                    .rsplit("::")
-                    .next()
-                    .is_some_and(|leaf| leaf.starts_with("__majit_fastfunc_2_"))
-            })
-            .collect();
+        paths.retain(|(prefix, path)| {
+            !path
+                .rsplit("::")
+                .next()
+                .is_some_and(|leaf| leaf.starts_with(prefix))
+        });
         assert!(
-            stray.is_empty(),
-            "these fastfunc_2 descriptors cannot join the BuiltinCode.fastfunc_2 PBC \
-             family, so they get no jitcode: {stray:?}",
+            paths.is_empty(),
+            "these descriptors cannot join their BuiltinCode PBC family, so \
+             they get no jitcode; (family prefix, path): {paths:?}",
         );
     }
 
@@ -14995,8 +14982,10 @@ mod tests {
         }
     }
 
-    /// Generated adapters project Option/Vec/Wtf8Buf results onto the
-    /// calldescr word. Compare published addresses with a direct Rust call.
+    /// Generated adapters project Option/Wtf8Buf results onto the calldescr
+    /// word. Compare published addresses with a direct Rust call. An owned
+    /// `Vec` result has no such word: the graph carries the address of the
+    /// native header, so its producers are not published.
     #[test]
     fn generated_aggregate_result_adapters_round_trip() {
         crate::typedef::init_typeobjects();

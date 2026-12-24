@@ -40,15 +40,13 @@ def head(base, it):
 
 checked = 0
 for base, args in CASES:
-    try:
-        class Override(base):
-            def __next__(self):
-                return "override"
+    class Override(base):
+        def __next__(self):
+            return "override"
 
-        class Plain(base):
-            pass
-    except TypeError:
-        continue
+    class Plain(base):
+        pass
+
     it = Override(*args)
     assert next(it) == "override", base
     got = []
@@ -59,7 +57,7 @@ for base, args in CASES:
     assert got == ["override", "override"], (base, got)
     assert head(base, Plain(*args)) == head(base, base(*args)), base
     checked += 1
-assert checked >= 5, checked
+assert checked == len(CASES), checked
 
 
 class CallingSuper(enumerate):

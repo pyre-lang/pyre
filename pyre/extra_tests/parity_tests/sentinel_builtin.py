@@ -1,4 +1,4 @@
-# pyre-check: pypy-diverges: PyPy 3.11 has no builtin sentinel (PEP 661).
+# pyre-check: pypy-diverges[NameError]: PyPy 3.11 has no builtin sentinel (PEP 661).
 # CPython-suite gap: 3.15 has no Lib/test/test_sentinel.py; Objects/sentinelobject.c
 # is the spec.
 # parity-tests reason: pin constructor/repr/pickle/copy/unions/subclassing

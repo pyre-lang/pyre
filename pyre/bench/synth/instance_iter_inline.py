@@ -98,9 +98,8 @@ def in_callee():
 
 
 def main():
-    print("self_iter", self_iter())
-    print("nested_call", nested_call())
-    print("in_callee", in_callee())
+    totals = (self_iter(), nested_call(), in_callee())
+    assert totals == (N, 3 * N, N * (N - 1) // 2), totals
     print("PASS instance iter inline")
 
 

@@ -621,6 +621,11 @@ impl<K, V, S> RDict<K, V, S> {
     /// replace its arrays. Write the forwarded pinned addresses back
     /// (`framework.py` `push_roots` / `pop_roots` livevar reload).
     ///
+    /// A null `d.indexes` pin beside a live `d.indexes` means a `FLAG_STORE`
+    /// lookup created the first index after the pin
+    /// ([`ll_dict_create_initial_index`]). [`Self::install_index_block`] left
+    /// both fields current, and nothing collects between it and this reload.
+    ///
     /// The equality early-out keeps the ownership query off the common path.
     /// The receiver is `&mut self` so that write is a field store, not a
     /// store through a pointer derived from `&self`.
@@ -632,6 +637,9 @@ impl<K, V, S> RDict<K, V, S> {
             return;
         }
         if crate::gc_hook::try_gc_owns_object(self as *mut Self as crate::gc_hook::GCREF) {
+            return;
+        }
+        if indexes.is_null() && !self.indexes.is_null() {
             return;
         }
         self.entries = entries;
@@ -1007,37 +1015,26 @@ impl<K, V, S> RDict<K, V, S> {
         unsafe { (*self.entry_ptr().add(slot)).key }
     }
 
-    /// `ll_getitem_nonneg` / `ll_getitem_fast` on `d.entries`.
-    #[inline]
-    fn entry_at(&self, slot: usize) -> &Entry<K, V> {
-        unsafe { &*self.entry_ptr().add(slot) }
-    }
-
-    /// `ll_setitem_fast` on `d.entries`. The barrier runs before the
-    /// reference is handed out; the caller stores immediately.
-    #[inline]
-    fn entry_at_mut(&mut self, slot: usize) -> &mut Entry<K, V> {
-        self.barrier_entries();
-        unsafe { &mut *self.entry_ptr().add(slot) }
-    }
-
     /// `ll_mark_deleted_in_flag`, then `must_clear_key` / `must_clear_value`
     /// (`_ll_dict_del_entry`): `f_valid = False` and the key and value are
-    /// reset to [`EntryDummy::dummy`].
+    /// reset to [`EntryDummy::dummy`]. Each is an interior-field write, as in
+    /// [`Self::set_slot_value`].
     #[inline]
     fn mark_deleted(&mut self, slot: usize) -> (K, V)
     where
         K: EntryDummy + Copy,
         V: EntryDummy + Copy,
     {
-        let e = self.entry_at_mut(slot);
-        let key = e.key;
-        let value = e.value;
-        e.f_valid = false;
-        e.key = K::dummy();
-        e.value = V::dummy();
-        e.f_hash = 0;
-        (key, value)
+        self.barrier_entries();
+        unsafe {
+            let key = (*self.entry_ptr().add(slot)).key;
+            let value = (*self.entry_ptr().add(slot)).value;
+            (*self.entry_ptr().add(slot)).f_valid = false;
+            (*self.entry_ptr().add(slot)).key = K::dummy();
+            (*self.entry_ptr().add(slot)).value = V::dummy();
+            (*self.entry_ptr().add(slot)).f_hash = 0;
+            (key, value)
+        }
     }
 
     /// `ll_dict_lookup`'s `indexes[intmask(i)]` on the `DICTINDEX_LONG`
@@ -1093,8 +1090,10 @@ impl<K, V, S> RDict<K, V, S> {
         if !self.entry_valid(slot) {
             return None;
         }
-        let e = self.entry_at(slot);
-        Some((slot, &e.key, &e.value))
+        unsafe {
+            let e = self.entry_ptr().add(slot);
+            Some((slot, &(*e).key, &(*e).value))
+        }
     }
 
     pub fn entry_slots(&self) -> usize {
@@ -1153,8 +1152,12 @@ impl<K, V, S> RDict<K, V, S> {
         if !self.entry_valid(slot) {
             return None;
         }
-        let e = self.entry_at(slot);
-        Some((&e.key, &e.value))
+        // The entry address stays inside this body, as in
+        // [`Self::set_slot_value`].
+        unsafe {
+            let e = self.entry_ptr().add(slot);
+            Some((&(*e).key, &(*e).value))
+        }
     }
 
     /// `entries[i].key` without building the `(key, value)` pair.
@@ -1162,7 +1165,7 @@ impl<K, V, S> RDict<K, V, S> {
         if slot >= self.num_ever_used_items || !self.entry_valid(slot) {
             return None;
         }
-        Some(&self.entry_at(slot).key)
+        Some(unsafe { &(*self.entry_ptr().add(slot)).key })
     }
 
     /// `entries.entry_hash(d, i)` / `ll_hash_from_cache` (`rordereddict.py`).
@@ -1170,7 +1173,7 @@ impl<K, V, S> RDict<K, V, S> {
         if slot >= self.num_ever_used_items || !self.entry_valid(slot) {
             return None;
         }
-        Some(self.entry_at(slot).f_hash)
+        Some(self.hash_at(slot))
     }
 
     #[inline]
@@ -1181,8 +1184,13 @@ impl<K, V, S> RDict<K, V, S> {
         if !self.entry_valid(slot) {
             return None;
         }
-        let e = self.entry_at_mut(slot);
-        Some((&e.key, &mut e.value))
+        // The barrier runs before the reference is handed out; the caller
+        // stores immediately.
+        self.barrier_entries();
+        unsafe {
+            let e = self.entry_ptr().add(slot);
+            Some((&(*e).key, &mut (*e).value))
+        }
     }
 
     /// `ll_get_value`: `d.entries[i].value`. Same shape as [`Self::entry_valid`].
@@ -1313,83 +1321,201 @@ fn rdict_isvirtual_mut<K, V, S>(d: &mut RDict<K, V, S>) -> bool {
     majit_rlib::jit::isvirtual(d)
 }
 
-/// `ll_dict_lookup` FLAG_LOOKUP. Slot index, or `-1` when absent.
+/// `ll_dict_create_initial_index`: the index of a table that has none yet.
+/// `false` when the index block cannot be allocated.
+fn ll_dict_create_initial_index<K, V, S>(d: &mut RDict<K, V, S>) -> bool
+where
+    K: Copy + EntryDummy + GcRefOffsets,
+    V: Copy + EntryDummy + GcRefOffsets,
+    (K, V): GcEntriesType,
+{
+    d.reindex(DICT_INITSIZE)
+}
+
+/// `ll_dict_lookup`. The live entry index of `key`, or `-1` when it is absent.
+///
+/// A [`FLAG_STORE`] miss also claims the index slot the new entry goes into:
+/// the first [`DELETED`] one seen, else the [`FREE`] one that ended the probe,
+/// is written with `num_ever_used_items + VALID_OFFSET`. The caller must then
+/// run [`ll_dict_setitem_lookup_done`] with the answer; until it does, the
+/// index names an entry that does not exist. The claim follows the last key
+/// comparison, so no user code runs while it is outstanding.
+///
+/// A table without an index answers `-1` and claims nothing;
+/// [`ll_dict_lookup_store`] creates the index before it probes. So this
+/// function allocates nothing and a caller keeps its unrooted pointers.
 ///
 /// look_inside_iff(isvirtual(d)); `rlib/jit.py` moves `oopspec` onto the
 /// trampoline so a virtual dict inlines the probe and a residual call is
 /// `OS_DICT_LOOKUP`.
+///
+/// # Safety
+/// `d` must point to a live table. With [`FLAG_STORE`] it must be derived from
+/// a `&mut`; [`FLAG_LOOKUP`] writes nothing through it.
 #[majit_macros::unroll_safe]
-pub fn ll_dict_lookup_orig<K, V, S, Q>(d: &RDict<K, V, S>, hash: u64, key: &Q) -> isize
+pub unsafe fn ll_dict_lookup_orig<K, V, S, Q>(
+    d: *mut RDict<K, V, S>,
+    hash: u64,
+    key: &Q,
+    flag: i64,
+) -> isize
 where
-    K: Hash + Eq + Copy + EntryDummy,
-    V: Copy + EntryDummy,
+    K: Hash + Eq + Copy + EntryDummy + GcRefOffsets,
+    V: Copy + EntryDummy + GcRefOffsets,
     S: BuildHasher,
     (K, V): GcEntriesType,
     Q: Equivalent<K> + ?Sized,
 {
-    let n = d.index_len();
+    let table = unsafe { &*d };
+    let n = table.index_len();
     if n == 0 {
         return -1;
     }
     let mask = n - 1;
     let mut i = (hash as usize) & mask;
     let mut perturb = hash;
+    let mut deletedslot: isize = -1;
     loop {
-        if i >= n {
-            return -1;
-        }
-        let index = d.index_at(i);
+        let index = table.index_at(i);
         if index == FREE {
+            if flag == FLAG_STORE {
+                if deletedslot == -1 {
+                    deletedslot = i as isize;
+                }
+                let claim = table.next_slot() + VALID_OFFSET;
+                unsafe { (*d).set_index_at(deletedslot as usize, claim) };
+            }
             return -1;
         }
         if index >= VALID_OFFSET {
             let slot = (index - VALID_OFFSET) as usize;
-            if slot < d.num_ever_used_items && d.entry_valid(slot) {
-                if key.direct_compare(&d.key_at(slot)) {
+            if slot < table.num_ever_used_items && table.entry_valid(slot) {
+                if key.direct_compare(&table.key_at(slot)) {
                     return slot as isize;
                 }
-                if d.hash_at(slot) == hash && key.equivalent(&d.key_at(slot)) {
+                if table.hash_at(slot) == hash && key.equivalent(&table.key_at(slot)) {
                     return slot as isize;
                 }
             }
+        } else if deletedslot == -1 {
+            deletedslot = i as isize;
         }
         i = RDict::<K, V, S>::probe_next(i, perturb, mask);
         perturb >>= PERTURB_SHIFT;
     }
 }
 
+/// # Safety
+/// Same as [`ll_dict_lookup_orig`].
 #[inline(never)]
 #[majit_macros::dont_look_inside]
-#[majit_macros::oopspec("ordereddict.lookup(d, key, hash, 0)")]
-pub fn ll_dict_lookup_trampoline<K, V, S, Q>(
-    d: &RDict<K, V, S>,
+#[majit_macros::oopspec("ordereddict.lookup(d, key, hash, flag)")]
+pub unsafe fn ll_dict_lookup_trampoline<K, V, S, Q>(
+    d: *mut RDict<K, V, S>,
     key: &Q,
     hash: u64,
     flag: i64,
 ) -> isize
 where
-    K: Hash + Eq + Copy + EntryDummy,
-    V: Copy + EntryDummy,
+    K: Hash + Eq + Copy + EntryDummy + GcRefOffsets,
+    V: Copy + EntryDummy + GcRefOffsets,
     S: BuildHasher,
     (K, V): GcEntriesType,
     Q: Equivalent<K> + ?Sized,
 {
-    let _ = flag;
-    ll_dict_lookup_orig(d, hash, key)
+    unsafe { ll_dict_lookup_orig(d, hash, key, flag) }
 }
 
-pub fn ll_dict_lookup<K, V, S, Q>(d: &RDict<K, V, S>, hash: u64, key: &Q) -> isize
+/// `ll_dict_lookup(d, key, hash, FLAG_LOOKUP)`.
+///
+/// # Safety
+/// Same as [`ll_dict_lookup_orig`].
+pub unsafe fn ll_dict_lookup<K, V, S, Q>(d: *mut RDict<K, V, S>, hash: u64, key: &Q) -> isize
 where
-    K: Hash + Eq + Copy + EntryDummy,
-    V: Copy + EntryDummy,
+    K: Hash + Eq + Copy + EntryDummy + GcRefOffsets,
+    V: Copy + EntryDummy + GcRefOffsets,
     S: BuildHasher,
     (K, V): GcEntriesType,
     Q: Equivalent<K> + ?Sized,
 {
-    if !majit_rlib::jit::we_are_jitted() || rdict_lookup_iff(d, hash, key) {
-        ll_dict_lookup_orig(d, hash, key)
+    if !majit_rlib::jit::we_are_jitted() || rdict_lookup_iff(unsafe { &*d }, hash, key) {
+        unsafe { ll_dict_lookup_orig(d, hash, key, FLAG_LOOKUP) }
     } else {
-        ll_dict_lookup_trampoline(d, key, hash, FLAG_LOOKUP)
+        unsafe { ll_dict_lookup_trampoline(d, key, hash, FLAG_LOOKUP) }
+    }
+}
+
+/// `ll_call_lookup_function` for a store: a table without an index gets
+/// `ll_dict_create_initial_index` and the lookup is retried. That allocates, so
+/// the caller roots the table, the key and the value. The new index is empty:
+/// the retry ends on its first slot and never reads `key` again. When the
+/// allocation fails there is no index and no claim.
+///
+/// It is a function of its own because the root-bracket analysis reads a call
+/// graph, not the value of `flag`: an allocation in [`ll_dict_lookup_orig`]
+/// would make every plain lookup a collecting call.
+///
+/// # Safety
+/// `d` must be derived from a `&mut` to a live table.
+#[majit_macros::unroll_safe]
+pub unsafe fn ll_dict_lookup_store_orig<K, V, S, Q>(
+    d: *mut RDict<K, V, S>,
+    hash: u64,
+    key: &Q,
+) -> isize
+where
+    K: Hash + Eq + Copy + EntryDummy + GcRefOffsets,
+    V: Copy + EntryDummy + GcRefOffsets,
+    S: BuildHasher,
+    (K, V): GcEntriesType,
+    Q: Equivalent<K> + ?Sized,
+{
+    if unsafe { (*d).index_len() } == 0 && !ll_dict_create_initial_index(unsafe { &mut *d }) {
+        return -1;
+    }
+    unsafe { ll_dict_lookup_orig(d, hash, key, FLAG_STORE) }
+}
+
+/// `flag` is [`FLAG_STORE`]; the optimizer reads it off the residual call.
+///
+/// # Safety
+/// Same as [`ll_dict_lookup_store_orig`].
+#[inline(never)]
+#[majit_macros::dont_look_inside]
+#[majit_macros::oopspec("ordereddict.lookup(d, key, hash, flag)")]
+pub unsafe fn ll_dict_lookup_store_trampoline<K, V, S, Q>(
+    d: *mut RDict<K, V, S>,
+    key: &Q,
+    hash: u64,
+    flag: i64,
+) -> isize
+where
+    K: Hash + Eq + Copy + EntryDummy + GcRefOffsets,
+    V: Copy + EntryDummy + GcRefOffsets,
+    S: BuildHasher,
+    (K, V): GcEntriesType,
+    Q: Equivalent<K> + ?Sized,
+{
+    debug_assert_eq!(flag, FLAG_STORE);
+    unsafe { ll_dict_lookup_store_orig(d, hash, key) }
+}
+
+/// `ll_dict_lookup(d, key, hash, FLAG_STORE)`.
+///
+/// # Safety
+/// Same as [`ll_dict_lookup_store_orig`].
+pub unsafe fn ll_dict_lookup_store<K, V, S, Q>(d: *mut RDict<K, V, S>, hash: u64, key: &Q) -> isize
+where
+    K: Hash + Eq + Copy + EntryDummy + GcRefOffsets,
+    V: Copy + EntryDummy + GcRefOffsets,
+    S: BuildHasher,
+    (K, V): GcEntriesType,
+    Q: Equivalent<K> + ?Sized,
+{
+    if !majit_rlib::jit::we_are_jitted() || rdict_lookup_iff(unsafe { &*d }, hash, key) {
+        unsafe { ll_dict_lookup_store_orig(d, hash, key) }
+    } else {
+        unsafe { ll_dict_lookup_store_trampoline(d, key, hash, FLAG_STORE) }
     }
 }
 
@@ -1461,14 +1587,21 @@ fn ll_dictprev_orig<K, V, S>(d: &RDict<K, V, S>, before: usize) -> isize {
 /// `ll_dict_contains`. look_inside_iff(isvirtual(d)).
 pub fn ll_dict_contains<K, V, S, Q>(d: &RDict<K, V, S>, hash: u64, key: &Q) -> bool
 where
-    K: Hash + Eq + Copy + EntryDummy,
-    V: Copy + EntryDummy,
+    K: Hash + Eq + Copy + EntryDummy + GcRefOffsets,
+    V: Copy + EntryDummy + GcRefOffsets,
     S: BuildHasher,
     (K, V): GcEntriesType,
     Q: Equivalent<K> + ?Sized,
 {
     if !majit_rlib::jit::we_are_jitted() || rdict_lookup_iff(d, hash, key) {
-        ll_dict_lookup_orig(d, hash, key) >= 0
+        unsafe {
+            ll_dict_lookup_orig(
+                d as *const RDict<K, V, S> as *mut RDict<K, V, S>,
+                hash,
+                key,
+                FLAG_LOOKUP,
+            ) >= 0
+        }
     } else {
         ll_dict_contains_trampoline(d, hash, key)
     }
@@ -1478,13 +1611,20 @@ where
 #[majit_macros::dont_look_inside]
 pub fn ll_dict_contains_trampoline<K, V, S, Q>(d: &RDict<K, V, S>, hash: u64, key: &Q) -> bool
 where
-    K: Hash + Eq + Copy + EntryDummy,
-    V: Copy + EntryDummy,
+    K: Hash + Eq + Copy + EntryDummy + GcRefOffsets,
+    V: Copy + EntryDummy + GcRefOffsets,
     S: BuildHasher,
     (K, V): GcEntriesType,
     Q: Equivalent<K> + ?Sized,
 {
-    ll_dict_lookup_orig(d, hash, key) >= 0
+    unsafe {
+        ll_dict_lookup_orig(
+            d as *const RDict<K, V, S> as *mut RDict<K, V, S>,
+            hash,
+            key,
+            FLAG_LOOKUP,
+        ) >= 0
+    }
 }
 
 /// `d.keyhash` / `fnkeyhash` (`rordereddict.py`). Looked inside like the
@@ -1578,7 +1718,25 @@ where
     ll_dict_grow_orig(d)
 }
 
-/// `_ll_dict_setitem_lookup_done`. `i >= 0` is the live slot; `i < 0` inserts.
+/// `_ll_dict_rescue`. An allocation failed after a [`FLAG_STORE`] miss, so the
+/// index names an entry that was never written. Reindexing at the present size
+/// drops that claim and allocates nothing: [`RDict::reindex`] clears the
+/// existing block.
+#[inline(never)]
+#[majit_macros::dont_look_inside]
+fn ll_dict_rescue<K, V, S>(d: &mut RDict<K, V, S>)
+where
+    K: Copy + EntryDummy + GcRefOffsets,
+    V: Copy + EntryDummy + GcRefOffsets,
+    (K, V): GcEntriesType,
+{
+    let size = d.index_len();
+    d.reindex(size);
+}
+
+/// `_ll_dict_setitem_lookup_done`. `i` is a [`FLAG_STORE`] lookup's answer:
+/// `i >= 0` is the live entry index, whose value is replaced; `i < 0` appends
+/// the entry the index already names.
 /// look_inside_iff(isvirtual(d) and isconstant(key)).
 pub fn ll_dict_setitem_lookup_done<K, V, S>(
     d: &mut RDict<K, V, S>,
@@ -1611,6 +1769,15 @@ fn ll_dict_setitem_lookup_done_orig<K, V, S>(
     S: BuildHasher,
     (K, V): GcEntriesType,
 {
+    if i >= 0 {
+        debug_assert!(d.entry_valid(i as usize), "valid slot");
+        d.set_slot_value(i as usize, value);
+        return;
+    }
+    // The lookup could not allocate the first index and claimed nothing.
+    if d.index_len() == 0 {
+        return;
+    }
     // `_ll_dict_setitem_lookup_done` livevars: `key` and `value` survive
     // `ll_dict_grow` / `ll_dict_resize`. The transformer inserts
     // `push_roots` around `_ll_malloc_entries`; without that bracket the
@@ -1637,6 +1804,7 @@ fn ll_dict_setitem_lookup_done_orig<K, V, S>(
             reindexed = ll_dict_grow(d);
             if crate::gc_hook::gc_alloc_failed_pending() {
                 d.reload_table_and_entries(entries_slot);
+                ll_dict_rescue(d);
                 return;
             }
             d.publish_table_to_pin(entries_slot);
@@ -1646,6 +1814,7 @@ fn ll_dict_setitem_lookup_done_orig<K, V, S>(
             ll_dict_resize(d);
             if crate::gc_hook::gc_alloc_failed_pending() {
                 d.reload_table_and_entries(entries_slot);
+                ll_dict_rescue(d);
                 return;
             }
             d.publish_table_to_pin(entries_slot);
@@ -1655,11 +1824,10 @@ fn ll_dict_setitem_lookup_done_orig<K, V, S>(
         reload_gcrefs(&_roots, &mut value, value_slot);
         reload_gcrefs(&_roots, &mut key, key_slot);
     }
-    if reindexed || i < 0 {
+    // Otherwise the lookup already wrote the index slot.
+    if reindexed {
         let slot = d.next_slot();
         d.insert_clean(hash, slot);
-    } else {
-        d.set_index_at(i as usize, d.next_slot() + VALID_OFFSET);
     }
     d.resize_counter = rc;
     let key = reload_key_gc_refs(key, key_base);
@@ -1843,9 +2011,8 @@ where
     ///
     /// `@jit.oopspec('ordereddict.lookup(d, key, hash, flag)')` lives on
     /// the look_inside_iff trampoline (`ll_call_lookup_function`). The
-    /// residual ABI is `(d, key, hash, flag)`; the spec injects
-    /// `FLAG_LOOKUP` (`0`) so `parse_oopspec` emits the 4-arg
-    /// `OS_DICT_LOOKUP` OptHeap consumes.
+    /// residual ABI is `(d, key, hash, flag)`, the 4-arg `OS_DICT_LOOKUP`
+    /// OptHeap consumes.
     ///
     /// # A comparison that mutates this dict
     ///
@@ -1871,53 +2038,9 @@ where
     where
         Q: Equivalent<K> + ?Sized,
     {
-        let i = ll_dict_lookup(self, hash, key);
+        let d = self as *const Self as *mut Self;
+        let i = unsafe { ll_dict_lookup(d, hash, key) };
         if i < 0 { None } else { Some(i as usize) }
-    }
-
-    /// `ll_dict_lookup(d, key, hash, FLAG_STORE)`.
-    ///
-    /// `Ok` is the slot already holding the key, `Err` the index slot a new
-    /// entry should claim — the first [`DELETED`] one seen, else the [`FREE`]
-    /// one that ended the probe (rordereddict.py).
-    ///
-    /// Carries [`Self::lookup`]'s note on a comparison that mutates the dict.
-    fn lookup_for_store<Q>(&self, hash: u64, key: &Q) -> Result<usize, usize>
-    where
-        Q: Equivalent<K> + ?Sized,
-    {
-        let n = self.index_len();
-        debug_assert!(n != 0);
-        let mask = n - 1;
-        let mut i = (hash as usize) & mask;
-        let mut perturb = hash;
-        let mut deleted_slot: Option<usize> = None;
-        loop {
-            if i >= n {
-                return Err(deleted_slot.unwrap_or(0));
-            }
-            let index = self.index_at(i);
-            if index == FREE {
-                return Err(deleted_slot.unwrap_or(i));
-            }
-            if index == DELETED {
-                if deleted_slot.is_none() {
-                    deleted_slot = Some(i);
-                }
-            } else {
-                let slot = (index - VALID_OFFSET) as usize;
-                if slot < self.num_ever_used_items && self.entry_valid(slot) {
-                    if key.direct_compare(&self.key_at(slot)) {
-                        return Ok(slot);
-                    }
-                    if self.hash_at(slot) == hash && key.equivalent(&self.key_at(slot)) {
-                        return Ok(slot);
-                    }
-                }
-            }
-            i = Self::probe_next(i, perturb, mask);
-            perturb >>= PERTURB_SHIFT;
-        }
     }
 
     /// `rpython/rtyper/lltypesystem/rordereddict.py::ll_dict_remove_deleted_items`
@@ -2035,7 +2158,7 @@ where
         if slot >= self.num_ever_used_items || !self.entry_valid(slot) {
             return None;
         }
-        Some(&self.entry_at(slot).value)
+        Some(unsafe { &(*self.entry_ptr().add(slot)).value })
     }
 
     /// `ll_dict_get`: the found entry's value, `d.entries[index].value`,
@@ -2072,7 +2195,9 @@ where
         if slot >= self.num_ever_used_items || !self.entry_valid(slot) {
             return None;
         }
-        Some(&mut self.entry_at_mut(slot).value)
+        // Same barrier order as [`Self::get_slot_mut`].
+        self.barrier_entries();
+        Some(unsafe { &mut (*self.entry_ptr().add(slot)).value })
     }
 
     /// `ll_dict_contains` (rordereddict.py) — `d.keyhash(key)` then
@@ -2128,7 +2253,7 @@ where
     /// `gct_direct_call` (`framework.py`) roots every live GC value across
     /// `d.keyhash`; pin `key`, `value`, and the table so a collecting `Hash`
     /// (`__hash__`) cannot move an unrooted word.
-    pub fn insert(&mut self, key: K, value: V) -> Option<V>
+    pub fn insert(&mut self, key: K, value: V)
     where
         K: GcRefOffsets + DirectCompare,
         V: GcRefOffsets,
@@ -2143,12 +2268,15 @@ where
         self.reload_table_and_entries(entries_slot);
         reload_gcrefs(&_roots, &mut value, value_slot);
         reload_gcrefs(&_roots, &mut key, key_slot);
-        self.insert_with_hash(hash, key, value)
+        self.insert_with_hash(hash, key, value);
     }
 
-    /// `ll_dict_setitem_with_hash` (rordereddict.py) — probe, then hand the
-    /// probe's answer to [`Self::setitem_lookup_done`].
-    pub fn insert_with_hash(&mut self, hash: u64, key: K, value: V) -> Option<V>
+    /// `ll_dict_setitem_with_hash` (rordereddict.py): one `FLAG_STORE` lookup,
+    /// then `_ll_dict_setitem_lookup_done` on its answer. Hit and miss are told
+    /// apart only inside those two calls, so a trace of this function has one
+    /// path. A caller that must know whether the key was new compares
+    /// [`Self::len`] before and after.
+    pub fn insert_with_hash(&mut self, hash: u64, key: K, value: V)
     where
         K: GcRefOffsets + DirectCompare,
         V: GcRefOffsets,
@@ -2159,94 +2287,55 @@ where
         let value_slot = pin_gcrefs(&_roots, &value);
         let key_slot = pin_gcrefs(&_roots, &key);
         let entries_slot = self.pin_table_and_entries();
-        if self.index_len() == 0 {
-            if !self.reindex(DICT_INITSIZE) {
-                self.reload_table_and_entries(entries_slot);
-                return None;
-            }
-            self.publish_table_to_pin(entries_slot);
-        }
-        let index_slot = match self.lookup_for_store(hash, &key) {
-            Ok(slot) => {
-                self.reload_table_and_entries(entries_slot);
-                reload_gcrefs(&_roots, &mut value, value_slot);
-                assert!(self.entry_valid(slot), "valid slot");
-                // `_ll_dict_setitem_lookup_done`: `entry.value = value`.
-                let old = self.slot_value(slot);
-                self.set_slot_value(slot, value);
-                return Some(old);
-            }
-            Err(index_slot) => index_slot,
-        };
+        let i = unsafe { ll_dict_lookup_store(self, hash, &key) };
         self.reload_table_and_entries(entries_slot);
         reload_gcrefs(&_roots, &mut value, value_slot);
         reload_gcrefs(&_roots, &mut key, key_slot);
-        self.setitem_lookup_done(hash, Some(index_slot), key, value);
-        None
+        ll_dict_setitem_lookup_done(self, hash, i, key, value);
     }
 
     /// `ll_dict_setdefault` (rordereddict.py) — `d.keyhash(key)`, one
-    /// `FLAG_STORE` probe, then either the stored value or
+    /// `FLAG_STORE` lookup, then either the stored value or
     /// `_ll_dict_setitem_lookup_done` with the default.
     ///
     /// `Some` is the value already stored under `key`; `None` means `default`
     /// was stored.  `_ll_dict_setitem_lookup_done` can collect, so the caller
     /// answers `return default` with its own rooted copy.
     ///
-    /// The hash and the probe collect nothing: a `DirectCompare` key compares
-    /// without user code, and the keys that hash themselves (int, bytes,
-    /// identity) run no user code either; an `ObjectKey`'s digest is
-    /// `Entry.f_hash`.  So only the insert arm is a root bracket, as
-    /// `framework.py` roots a livevar across a collecting call alone.
+    /// The hash collects nothing: the keys that hash themselves (int, bytes,
+    /// identity) run no user code, and an `ObjectKey`'s digest is
+    /// `Entry.f_hash`.  The lookup can create the index, so the bracket opens
+    /// before it.
     pub fn setdefault(&mut self, key: K, default: V) -> Option<V>
     where
         K: GcRefOffsets + DirectCompare,
         V: GcRefOffsets + Copy,
     {
         let hash = self.hash_of(&key);
-        let probed = if self.index_len() == 0 {
-            None
-        } else {
-            match self.lookup_for_store(hash, &key) {
-                Ok(slot) => return Some(self.slot_value(slot)),
-                Err(index_slot) => Some(index_slot),
-            }
-        };
         let _roots = crate::gc_roots::push_roots();
         let mut key = key;
         let mut default = default;
         let value_slot = pin_gcrefs(&_roots, &default);
         let key_slot = pin_gcrefs(&_roots, &key);
         let entries_slot = self.pin_table_and_entries();
-        let index_slot = match probed {
-            Some(index_slot) => index_slot,
-            None => {
-                if !self.reindex(DICT_INITSIZE) {
-                    self.reload_table_and_entries(entries_slot);
-                    return None;
-                }
-                self.publish_table_to_pin(entries_slot);
-                reload_gcrefs(&_roots, &mut key, key_slot);
-                match self.lookup_for_store(hash, &key) {
-                    Ok(slot) => return Some(self.slot_value(slot)),
-                    Err(index_slot) => index_slot,
-                }
-            }
-        };
+        let index = unsafe { ll_dict_lookup_store(self, hash, &key) };
         self.reload_table_and_entries(entries_slot);
+        if index >= 0 {
+            return Some(self.slot_value(index as usize));
+        }
         reload_gcrefs(&_roots, &mut default, value_slot);
         reload_gcrefs(&_roots, &mut key, key_slot);
-        self.setitem_lookup_done(hash, Some(index_slot), key, default);
+        ll_dict_setitem_lookup_done(self, hash, -1, key, default);
         None
     }
 
     /// Place a key the caller has already proven absent, running no key
     /// comparison of its own.
     ///
-    /// The `i < 0` arm of `_ll_dict_setitem_lookup_done` entered without a
-    /// preceding `FLAG_STORE` probe: with no index slot to reuse, placement
-    /// goes through `ll_call_insert_clean_function` (rordereddict.py),
-    /// which probes on the digest alone.
+    /// `ll_call_insert_clean_function` (rordereddict.py) claims the index slot
+    /// on the digest alone, where a `FLAG_STORE` lookup would compare keys;
+    /// the `i < 0` arm of `_ll_dict_setitem_lookup_done` then appends the
+    /// entry. `ll_dict_move_to_last` pairs the two the same way.
     ///
     /// A caller that is wrong about absence gets a second entry under the same
     /// key, and lookups then answer with whichever the probe reaches first.
@@ -2273,8 +2362,7 @@ where
         self.insert_known_absent_with_hash(hash, key, value);
     }
 
-    /// `insert_known_absent` with a caller-held digest (`ll_dict_setitem_with_hash`
-    /// then the `i < 0` arm of `_ll_dict_setitem_lookup_done`).
+    /// `insert_known_absent` with a caller-held digest.
     pub fn insert_known_absent_with_hash(&mut self, hash: u64, key: K, value: V)
     where
         K: GcRefOffsets,
@@ -2287,7 +2375,7 @@ where
         let key_slot = pin_gcrefs(&_roots, &key);
         let entries_slot = self.pin_table_and_entries();
         if self.index_len() == 0 {
-            if !self.reindex(DICT_INITSIZE) {
+            if !ll_dict_create_initial_index(self) {
                 self.reload_table_and_entries(entries_slot);
                 return;
             }
@@ -2295,23 +2383,9 @@ where
         }
         reload_gcrefs(&_roots, &mut value, value_slot);
         reload_gcrefs(&_roots, &mut key, key_slot);
-        self.setitem_lookup_done(hash, None, key, value);
-    }
-
-    /// The `i < 0` arm of `_ll_dict_setitem_lookup_done` (rordereddict.py):
-    /// grow or compact, then claim an index slot for a fresh entry.
-    /// `index_slot` is the one a `FLAG_STORE` probe ended on, `None` when the
-    /// caller never probed.
-    fn setitem_lookup_done(&mut self, hash: u64, index_slot: Option<usize>, key: K, value: V)
-    where
-        K: GcRefOffsets,
-        V: GcRefOffsets,
-    {
-        let i = match index_slot {
-            Some(slot) => slot as isize,
-            None => -1,
-        };
-        ll_dict_setitem_lookup_done(self, hash, i, key, value);
+        let slot = self.next_slot();
+        self.insert_clean(hash, slot);
+        ll_dict_setitem_lookup_done(self, hash, -1, key, value);
     }
 
     /// `rordereddict.py::ll_dict_delete_by_entry_index` — re-probe from
@@ -2435,7 +2509,8 @@ where
     /// iterator-invalidation state for one.
     ///
     /// To the back: delete and re-insert, which appends — upstream's
-    /// `internal_delitem` + `setitem` pair.  To the front there is no cheap
+    /// `internal_delitem` + `setitem` pair.  The deleted key is known absent,
+    /// so neither direction compares keys.  To the front there is no cheap
     /// move; upstream calls its own path "a *very slow* fall-back" and rebuilds
     /// the dict, so this does too.
     pub fn move_slot_to_end(&mut self, slot: usize, last: bool) -> bool
@@ -2464,7 +2539,7 @@ where
             let _ = self.take_slot(hash, slot);
             let k = reload_key_gc_refs(k, k_slot);
             let v = reload_key_gc_refs(v, v_slot);
-            self.insert_with_hash(hash, k, v);
+            self.insert_known_absent_with_hash(hash, k, v);
         } else {
             if self.next_valid_slot(0) == Some(slot) {
                 return false;
@@ -2498,11 +2573,11 @@ where
             self.generation = self.generation.wrapping_add(1);
             let k = reload_key_gc_refs(k, first_k);
             let v = reload_key_gc_refs(v, first_v);
-            self.insert_with_hash(hash, k, v);
+            self.insert_known_absent_with_hash(hash, k, v);
             for (h, k, v, k_slot, v_slot) in rest {
                 let k = reload_key_gc_refs(k, k_slot);
                 let v = reload_key_gc_refs(v, v_slot);
-                self.insert_with_hash(h, k, v);
+                self.insert_known_absent_with_hash(h, k, v);
             }
         }
         true
@@ -3004,14 +3079,11 @@ mod tests {
         items: Vec<(u64, u64)>,
     }
     impl Model {
-        fn insert(&mut self, k: u64, v: u64) -> Option<u64> {
-            for e in self.items.iter_mut() {
-                if e.0 == k {
-                    return Some(std::mem::replace(&mut e.1, v));
-                }
+        fn insert(&mut self, k: u64, v: u64) {
+            match self.items.iter_mut().find(|e| e.0 == k) {
+                Some(e) => e.1 = v,
+                None => self.items.push((k, v)),
             }
-            self.items.push((k, v));
-            None
         }
         fn remove(&mut self, k: u64) -> Option<u64> {
             let i = self.items.iter().position(|e| e.0 == k)?;
@@ -3098,7 +3170,7 @@ mod tests {
     fn insert_get_remove_keeps_insertion_order() {
         let mut d: RDict<u64, u64> = RDict::new();
         for i in 0..100 {
-            assert_eq!(d.insert(i, i * 10), None);
+            d.insert(i, i * 10);
         }
         assert_eq!(d.len(), 100);
         for i in 0..100 {
@@ -3119,8 +3191,8 @@ mod tests {
         let mut plain: RDict<u64, u64> = RDict::new();
         for i in 0..32u64 {
             let digest = hashed.hash_of(&i);
-            assert_eq!(hashed.insert_with_hash(digest, i, i * 10), None);
-            assert_eq!(plain.insert(i, i * 10), None);
+            hashed.insert_with_hash(digest, i, i * 10);
+            plain.insert(i, i * 10);
             assert_eq!(hashed.get_with_hash(digest, &i), plain.get(&i));
             assert_eq!(hashed.get(&i), plain.get(&i));
             assert_eq!(
@@ -3149,10 +3221,7 @@ mod tests {
         let value = crate::intobject::w_int_new(11);
         let hash = 123i64;
         unsafe {
-            assert_eq!(
-                crate::dictmultiobject::dict_entries_insert_hashed(&mut entries, hash, key, value),
-                None
-            );
+            crate::dictmultiobject::dict_entries_insert_hashed(&mut entries, hash, key, value);
             assert_eq!(
                 crate::dictmultiobject::dict_entries_probe_hashed(&entries, hash, key),
                 Some(value)
@@ -3223,7 +3292,10 @@ mod tests {
             d.insert(i, i);
         }
         d.remove(&1);
+        assert!(d.index_words().contains(&DELETED));
         d.insert(1, 99);
+        // the store lookup claims the DELETED index slot it passed first
+        assert!(!d.index_words().contains(&DELETED));
         let got: Vec<u64> = d.keys().copied().collect();
         assert_eq!(got, vec![0, 2, 3, 4, 1]);
         assert_eq!(d.get(&1), Some(&99));
@@ -3236,9 +3308,34 @@ mod tests {
         for i in 0..5 {
             d.insert(i, i);
         }
-        assert_eq!(d.insert(1, 99), Some(1));
+        let index = d.index_words();
+        d.insert(1, 99);
+        assert_eq!(d.get(&1), Some(&99));
+        assert_eq!(d.index_words(), index);
         let got: Vec<u64> = d.keys().copied().collect();
         assert_eq!(got, vec![0, 1, 2, 3, 4]);
+    }
+
+    /// `_ll_dict_setitem_lookup_done` calls `_ll_dict_rescue` when an
+    /// allocation fails between the lookup's claim and the entry store.
+    #[test]
+    fn a_rescue_after_the_claim_drops_it() {
+        let mut d: RDict<u64, u64> = RDict::new();
+        for i in 0..8 {
+            d.insert(i, i);
+        }
+        d.remove(&3);
+        let hash = d.hash_of(&8);
+        assert_eq!(unsafe { ll_dict_lookup_store(&mut d, hash, &8) }, -1);
+        assert!(d.index_words().contains(&(d.next_slot() + VALID_OFFSET)));
+        let index = d.indexes;
+        ll_dict_rescue(&mut d);
+        assert_eq!(d.indexes, index, "the rescue allocates nothing");
+        assert!(!d.index_words().contains(&(d.next_slot() + VALID_OFFSET)));
+        check_invariants(&d);
+        d.insert(8, 80);
+        assert_eq!(d.get(&8), Some(&80));
+        check_invariants(&d);
     }
 
     #[test]
@@ -3337,7 +3434,9 @@ mod tests {
                 match rng.next() % 10 {
                     0..=4 => {
                         let v = rng.next();
-                        assert_eq!(d.insert(k, v), m.insert(k, v), "insert at step {step}");
+                        d.insert(k, v);
+                        m.insert(k, v);
+                        assert_eq!(d.get(&k), Some(&v), "insert at step {step}");
                     }
                     5..=7 => {
                         assert_eq!(d.remove(&k), m.remove(k), "remove at step {step}");
@@ -3694,8 +3793,8 @@ mod tests {
         d.insert(3, 30);
         assert_eq!(d.remove(&2), Some(20));
         assert!(!d.entry_valid(1));
-        assert_eq!(d.entry_at(1).key, 0);
-        assert_eq!(d.entry_at(1).value, 0);
+        assert_eq!(d.key_at(1), 0);
+        assert_eq!(d.slot_value(1), 0);
         let got: Vec<(u64, u64)> = d.iter().map(|(k, v)| (*k, *v)).collect();
         assert_eq!(got, vec![(1, 10), (3, 30)]);
     }
@@ -3771,11 +3870,12 @@ mod tests {
             word: 1,
             payload: 99,
         };
-        assert_eq!(d.insert_with_hash(3, key, 42), None);
+        d.insert_with_hash(3, key, 42);
         let lookup_hash = same_bucket_hash(3);
         assert_ne!(lookup_hash, 3);
-        assert_eq!(ll_dict_lookup(&d, lookup_hash, &key), 0);
-        assert_eq!(d.lookup_for_store(lookup_hash, &key), Ok(0));
+        assert_eq!(d.index_of_with_hash(lookup_hash, &key), Some(0));
+        d.insert_with_hash(lookup_hash, key, 43);
+        assert_eq!((d.len(), d.slot_value(0)), (1, 43));
     }
 
     #[test]
@@ -3789,12 +3889,14 @@ mod tests {
             word: 2,
             payload: 99,
         };
-        assert_eq!(d.insert_with_hash(3, stored, 42), None);
-        assert_eq!(ll_dict_lookup(&d, 3, &probe), 0);
-        assert_eq!(d.lookup_for_store(3, &probe), Ok(0));
+        d.insert_with_hash(3, stored, 42);
+        assert_eq!(d.index_of_with_hash(3, &probe), Some(0));
+        d.insert_with_hash(3, probe, 43);
+        assert_eq!((d.len(), d.slot_value(0)), (1, 43));
         let lookup_hash = same_bucket_hash(3);
-        assert_eq!(ll_dict_lookup(&d, lookup_hash, &probe), -1);
-        assert!(d.lookup_for_store(lookup_hash, &probe).is_err());
+        assert_eq!(d.index_of_with_hash(lookup_hash, &probe), None);
+        d.insert_with_hash(lookup_hash, probe, 44);
+        assert_eq!(d.len(), 2);
     }
 }
 

@@ -15,7 +15,7 @@
 # for every OSError subclass. `W_SystemExit.descr_init` and
 # `W_StopIteration.descr_init` name their own `.__init__`.
 #
-# pyre-check: pypy-diverges: pypy3 constructs UnicodeDecodeError and
+# pyre-check: pypy-diverges[AssertionError]: pypy3 constructs UnicodeDecodeError and
 # UnicodeEncodeError from keyword field names successfully.
 # UnicodeError, ValueError, MemoryError, and KeyError keyword calls
 # raise `BaseException.__init__() takes no keyword arguments`.

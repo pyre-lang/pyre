@@ -35,6 +35,12 @@ fib_total = sum(fib(i) for i in range(22))
 def main():
     code = compile(SRC, "<inline-globals>", "exec")
     ks = {"module": 1, "plain": 1000, "plain2": 77}
+    # `fib_total` is linear in K; `drive_total` also adds `i`.
+    totals = {
+        "module": (1551864, 28656),
+        "plain": (9258150, 28656000),
+        "plain2": (2138128, 2206512),
+    }
     for name, g in (
         ("module", types.ModuleType("m").__dict__),
         ("plain", {}),
@@ -42,7 +48,8 @@ def main():
     ):
         g["K"] = ks[name]
         exec(code, g)
-        print(name, g["drive_total"], g["fib_total"])
+        found = g["drive_total"], g["fib_total"]
+        assert found == totals[name], (name, found)
     print("PASS")
 
 

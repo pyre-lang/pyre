@@ -1255,11 +1255,11 @@ pyre_interpreter::py_module! {
             #[default(pyre_object::PY_NULL)] mut strict: PyObjectRef,
         ) -> Result<PyObjectRef, PyError> {
             let mut w_iter = pyre_object::with_roots!(delimiter, dialect, doublequote, escapechar, lineterminator, quotechar, quoting, skipinitialspace, strict => pyre_interpreter::baseobjspace::iter(iterable))?;
-            let dialect_obj = pyre_object::with_roots!(w_iter => resolve_dialect(
+            let mut dialect_obj = pyre_object::with_roots!(w_iter => resolve_dialect(
                 dialect, delimiter, doublequote, escapechar, lineterminator,
                 quotechar, quoting, skipinitialspace, strict,
             ))?;
-            let r = pyre_object::w_instance_new(reader_class::type_object());
+            let r = pyre_object::with_roots!(dialect_obj, w_iter => pyre_object::w_instance_new(reader_class::type_object()));
             let _roots = gc_roots::push_roots();
             let slot = gc_roots::shadow_stack_len();
             let _ = gc_roots::pin_root(r);
@@ -1292,14 +1292,14 @@ pyre_interpreter::py_module! {
             // A missing `write` attribute is a TypeError ("argument 1 must
             // have a write method"); a `write` whose access itself raises
             // (e.g. a property) propagates that error unchanged.
-            let w_write = match pyre_object::with_roots!(dialect_obj => pyre_interpreter::baseobjspace::getattr_str(fileobj, "write")) {
+            let mut w_write = match pyre_object::with_roots!(dialect_obj => pyre_interpreter::baseobjspace::getattr_str(fileobj, "write")) {
                 Ok(w) => w,
                 Err(e) if e.kind == pyre_interpreter::PyErrorKind::AttributeError => {
                     return Err(PyError::type_error("argument 1 must have a write method"));
                 }
                 Err(e) => return Err(e),
             };
-            let w = pyre_object::w_instance_new(writer_class::type_object());
+            let w = pyre_object::with_roots!(dialect_obj, w_write => pyre_object::w_instance_new(writer_class::type_object()));
             let _roots = gc_roots::push_roots();
             let slot = gc_roots::shadow_stack_len();
             let _ = gc_roots::pin_root(w);
@@ -1326,18 +1326,18 @@ pyre_interpreter::py_module! {
             if !unsafe { pyre_object::is_str(name) } {
                 return Err(PyError::type_error("dialect name must be a string"));
             }
-            let dialect_obj = pyre_object::with_roots!(name => resolve_dialect(
+            let mut dialect_obj = pyre_object::with_roots!(name => resolve_dialect(
                 dialect, delimiter, doublequote, escapechar, lineterminator,
                 quotechar, quoting, skipinitialspace, strict,
             ))?;
-            let dialects = csv_dialects()?;
+            let dialects = pyre_object::with_roots!(dialect_obj, name => csv_dialects())?;
             unsafe { pyre_object::dictmultiobject::w_dict_store(dialects, name, dialect_obj) };
             Ok(pyre_object::w_none())
         }
 
         // `app_csv.unregister_dialect`.
-        fn unregister_dialect(name: PyObjectRef) -> Result<PyObjectRef, PyError> {
-            let dialects = csv_dialects()?;
+        fn unregister_dialect(mut name: PyObjectRef) -> Result<PyObjectRef, PyError> {
+            let dialects = pyre_object::with_roots!(name => csv_dialects())?;
             if unsafe { pyre_object::dictmultiobject::w_dict_delitem(dialects, name) } {
                 Ok(pyre_object::w_none())
             } else {

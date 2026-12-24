@@ -1,7 +1,9 @@
+# pyre-check: gate=1
 # pyre-check: platforms=darwin,linux
 # pyre-check: requires-modules=_ctypes,_cffi_backend
 """dlopen callers reject a name with an embedded NUL as ValueError."""
 import ctypes
+import sys
 
 try:
     ctypes.CDLL("foo\0bar")
@@ -10,10 +12,11 @@ except ValueError as exc:
 else:
     raise SystemExit("ctypes.CDLL accepted an embedded null")
 
-try:
-    import _cffi_backend
-except ImportError:
+if sys.implementation.name == "cpython":
+    # `_cffi_backend` is not part of its standard library.
     raise SystemExit(0)
+
+import _cffi_backend
 
 try:
     _cffi_backend.FFI().dlopen("foo\0bar")

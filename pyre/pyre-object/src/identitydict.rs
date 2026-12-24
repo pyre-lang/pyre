@@ -189,10 +189,8 @@ pub unsafe fn w_dict_store_identity_strategy(
     obj: PyObjectRef,
     key: PyObjectRef,
     value: PyObjectRef,
-) -> bool {
-    identity_storage_mut(obj)
-        .insert(IdentityKey(key), value)
-        .is_none()
+) {
+    identity_storage_mut(obj).insert(IdentityKey(key), value);
 }
 
 /// Internal helper: `IdentityDictStrategy::setdefault` body —
@@ -200,8 +198,9 @@ pub unsafe fn w_dict_store_identity_strategy(
 /// `self.unerase(w_dict.dstorage).setdefault(w_key, w_default)`.  Caller must
 /// have already verified `is_correct_type(w_key)`.
 ///
-/// `Some` is the stored value; `None` means the default was stored and the
-/// caller returns its rooted default.
+/// `Some` is the stored value; `None` means the default was stored, or its
+/// allocation failed and the exception is pending. The caller tells them
+/// apart and returns its rooted default.
 ///
 /// # Safety
 /// `obj` must point to a valid `W_DictObject` on [`IDENTITY_DICT_STRATEGY`].
@@ -210,13 +209,17 @@ pub unsafe fn w_dict_setdefault_identity_strategy(
     key: PyObjectRef,
     value: PyObjectRef,
 ) -> Option<PyObjectRef> {
+    let len_before = identity_storage_mut(obj).len();
     let existing = crate::with_roots!(obj => {
         identity_storage_mut(obj).setdefault(IdentityKey(key), value)
     });
-    if existing.is_some() || crate::gc_hook::gc_alloc_failed_pending() {
+    if existing.is_some() {
         return existing;
     }
-    crate::dictmultiobject::w_dict_bump_keys_version(obj);
+    // As in `w_dict_store_int_strategy`.
+    let len_after = identity_storage_mut(obj).len();
+    let dict = &mut *(obj as *mut crate::dictmultiobject::W_DictObject);
+    dict.keys_version = dict.keys_version.wrapping_add(len_after - len_before);
     crate::dictmultiobject::dict_write_barrier(obj);
     None
 }
@@ -397,12 +400,14 @@ impl DictStrategy for IdentityDictStrategy {
         mut w_value: PyObjectRef,
     ) {
         if Self::is_correct_type(w_key) {
-            let fresh = crate::with_roots!(w_dict => {
+            let len_before = identity_storage_mut(w_dict).len();
+            crate::with_roots!(w_dict => {
                 w_dict_store_identity_strategy(w_dict, w_key, w_value)
             });
-            if fresh {
-                crate::dictmultiobject::w_dict_bump_keys_version(w_dict);
-            }
+            // Branch-free, as in `w_dict_store_int_strategy`.
+            let len_after = identity_storage_mut(w_dict).len();
+            let dict = &mut *(w_dict as *mut crate::dictmultiobject::W_DictObject);
+            dict.keys_version = dict.keys_version.wrapping_add(len_after - len_before);
             crate::dictmultiobject::dict_write_barrier(w_dict);
             return;
         }

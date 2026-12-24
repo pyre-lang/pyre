@@ -1,6 +1,6 @@
 # pyre-check: platforms=win32
 # pyre-check: requires-modules=_overlapped,_winapi
-# pyre-check: pypy-diverges: lib_pypy._overlapped masks CFFI pointer casts
+# pyre-check: pypy-diverges[*]: lib_pypy._overlapped masks CFFI pointer casts
 # and its constructor expects a cdata event rather than an integer handle.
 # CPython-suite gap: Windows events tests use ordinary handles and keys;
 # they do not cover pointer overflow or integer-coercion objects.

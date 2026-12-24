@@ -48,8 +48,11 @@ from pathlib import Path
 from typing import Callable, NamedTuple
 
 HERE = Path(__file__).resolve().parent
-ROOT = HERE.parent.parent.parent
-TARGET_RELEASE = ROOT / "target" / "release"
+
+sys.path.insert(0, str(HERE.parent))
+import runner_common as common  # noqa: E402
+from runner_common import EXE, ROOT  # noqa: E402
+
 FIXTURES = HERE / "fixtures"
 MKSDIST = HERE / "mksdist.py"
 
@@ -60,7 +63,6 @@ MKSDIST = HERE / "mksdist.py"
 BUNDLED = ROOT / "lib-python" / "3" / "ensurepip" / "_bundled"
 WHEELDATA = ROOT / "lib-python" / "3" / "test" / "wheeldata"
 
-EXE = ".exe" if sys.platform == "win32" else ""
 SCRIPTS = "Scripts" if sys.platform == "win32" else "bin"
 
 # Per check, not per run. The slowest check builds a wheel in an isolated
@@ -640,23 +642,6 @@ def _annotate(failures: list[Failure], control: str) -> None:
         print(f"::error file={path},title=pip::{escaped}")
 
 
-def _backends(only_dynasm: bool, only_cranelift: bool) -> list[tuple[str, str]]:
-    """The release binaries to drive.
-
-    Named individually rather than by globbing `pyre*`: `target/release/pyre`
-    is whatever the last build wrote there, and a sandbox build of that name
-    has no filesystem and no stdlib to find.
-    """
-    backends = []
-    dynasm = TARGET_RELEASE / f"pyre-dynasm{EXE}"
-    cranelift = TARGET_RELEASE / f"pyre-cranelift{EXE}"
-    if not only_cranelift and dynasm.exists():
-        backends.append(("dynasm", str(dynasm)))
-    if not only_dynasm and cranelift.exists():
-        backends.append(("cranelift", str(cranelift)))
-    return backends
-
-
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--dynasm-only", action="store_true")
@@ -678,10 +663,7 @@ def main() -> int:
             print(f"missing wheel directory: {directory}", file=sys.stderr)
             return 1
 
-    backends = _backends(args.dynasm_only, args.cranelift_only)
-    if not backends:
-        print(f"no pyre release binary under {TARGET_RELEASE}", file=sys.stderr)
-        return 1
+    backends = common.pyre_binaries(args.dynasm_only, args.cranelift_only)
 
     checks = _checks(args.with_network)
     print(f"backends: {[name for name, _ in backends]}")

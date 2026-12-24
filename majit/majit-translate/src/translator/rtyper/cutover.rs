@@ -28294,27 +28294,23 @@ mod tests {
 
     /// `rordereddict.py` `_ll_dict_setitem_lookup_done` binds
     /// `entry = d.entries[i]` as InteriorPtr of `DICTENTRY`
-    /// (`lltype.py` `Struct` in `GcArray`). IdentityKey `get_slot` calls
-    /// `entry_at` and reads `entry.key` with `getinteriorfield`
+    /// (`lltype.py` `Struct` in `GcArray`). IdentityKey `get_slot` reads
+    /// `(*entry_ptr().add(slot)).key` with `getinteriorfield`
     /// (`rptr.py` `InteriorPtrRepr.rtype_getattr`,
-    /// `jtransform.py` `rewrite_op_getinteriorfield`). `entry_at` is
-    /// `&*entry_ptr().add(slot)`. The add dest is returned, so
-    /// `try_lower_struct_field_ptr_add` declines. The item pointer is
-    /// `GcStruct('Interior', ptr, index)` (`rtype_getitem`); the add
+    /// `jtransform.py` `rewrite_op_getinteriorfield`). The item pointer
+    /// is `GcStruct('Interior', ptr, index)` (`rtype_getitem`); the add
     /// moves `index` and does not residualise `<*T>::add`
     /// (`rewrite_op_direct_ptradd` is raw-only). `entries_item_ptr` is
     /// that malloc at index 0, not `cast_int_to_ptr` of an interior
-    /// address. Residual `"ref"` with no class root shells classdef-less
-    /// (`valuetype_to_someshell`); official skip is
-    /// `SomeInstance.getattr("key")` on that dest.
+    /// address.
     #[test]
-    fn identitykey_entry_at_dest_interns_someptr_getattr_key() {
+    fn identitykey_get_slot_reads_key_as_an_interior_field() {
         use std::rc::Rc;
 
         use crate::annotator::model::{SomeString, SomeValue};
         use crate::flowspace::model::{ConstValue, Constant};
         use crate::model::{CallTarget, OpKind};
-        use crate::translator::rtyper::lltypesystem::lltype::{GcKind, LowLevelType, PtrTarget};
+        use crate::translator::rtyper::lltypesystem::lltype::{GcKind, PtrTarget};
 
         let Some(object) = crate::test_support::load_ullbc_if_present(
             crate::runtime_names::artifacts::OBJECT_ULLBC,
@@ -28325,46 +28321,11 @@ mod tests {
             &[object],
             crate::HostStaticAddrs::default(),
             &["identitydict", "rordereddict", "rordereddict_entries"],
-            &["nth_key", "entry_at", "entry_at_mut"],
+            &["nth_key"],
         )
         .expect("lower identitydict nth_key");
 
-        let entry_root = |f: &crate::front::semantic::SemanticFunction| {
-            f.graph()
-                .return_class_root
-                .clone()
-                .or_else(|| f.return_class_root.clone())
-        };
-        let is_item_entry_at = |f: &crate::front::semantic::SemanticFunction| {
-            !f.name.contains("entry_at_mut")
-                && (f.name == "entry_at" || f.name.contains("entry_at__spec_"))
-                && entry_root(f)
-                    .as_deref()
-                    .is_some_and(|root| root.contains("Entry"))
-        };
         let names: Vec<_> = program.functions.iter().map(|f| f.name.as_str()).collect();
-        let entry_at = program
-            .functions
-            .iter()
-            .find(|f| f.name.contains("entry_at__spec_IdentityKey") && is_item_entry_at(f))
-            .or_else(|| program.functions.iter().find(|f| is_item_entry_at(f)))
-            .unwrap_or_else(|| {
-                let sketches: Vec<_> = program
-                    .functions
-                    .iter()
-                    .filter(|f| f.name.contains("entry_at"))
-                    .map(|f| {
-                        format!(
-                            "{} module={} graph_root={:?} semantic_root={:?}",
-                            f.name,
-                            f.module_path,
-                            f.graph().return_class_root,
-                            f.return_class_root
-                        )
-                    })
-                    .collect();
-                panic!("expected entry_at of Entry, got {names:?} sketches={sketches:?}")
-            });
         let get_slot = program
             .functions
             .iter()
@@ -28421,10 +28382,6 @@ mod tests {
             call_leaves(f).iter().any(|name| name == leaf)
         };
         let slot_leaves = call_leaves(get_slot);
-        assert!(
-            slot_leaves.iter().any(|leaf| leaf.contains("entry_at")),
-            "IdentityKey get_slot keeps the entry_at call, leaves {slot_leaves:?}"
-        );
         let slot_interior = interior_names(get_slot);
         assert!(
             slot_interior.iter().any(|name| name == "key"),
@@ -28436,30 +28393,16 @@ mod tests {
         );
         let slot_fields = field_names(get_slot);
         assert!(
-            slot_fields.iter().any(|name| name == "ptr")
-                && slot_fields.iter().any(|name| name == "index"),
-            "get_slot unpacks Interior(ptr, index), fields {slot_fields:?}"
+            slot_fields.iter().any(|name| name == "entries")
+                && !has_interior_malloc(get_slot)
+                && !slot_fields.iter().any(|name| name == "ptr"),
+            "get_slot reads the items off the array with no Interior pair, fields {slot_fields:?}"
         );
         assert!(
-            !calls_leaf(get_slot, "cast_int_to_ptr") && !calls_leaf(get_slot, "direct_ptradd"),
+            !["cast_int_to_ptr", "direct_ptradd", "add"]
+                .iter()
+                .any(|leaf| calls_leaf(get_slot, leaf)),
             "get_slot does not box the item address, leaves {slot_leaves:?}"
-        );
-        let body_leaves = call_leaves(entry_at);
-        assert!(
-            body_leaves.iter().any(|leaf| leaf.contains("entry_ptr")),
-            "entry_at calls entry_ptr, leaves {body_leaves:?}"
-        );
-        assert!(
-            !calls_leaf(entry_at, "add"),
-            "entry_at does not residualise <*T>::add, leaves {body_leaves:?}"
-        );
-        assert!(
-            has_interior_malloc(entry_at),
-            "entry_at returns InteriorPtrRepr's GcStruct"
-        );
-        assert!(
-            interior_names(entry_at).is_empty(),
-            "entry_at returns the interior word; the caller reads the field"
         );
         let item_ptr = program
             .functions
@@ -28475,94 +28418,9 @@ mod tests {
             "entries_item_ptr does not box an interior address, leaves {:?}",
             call_leaves(item_ptr)
         );
-        let entry_at_mut = program
-            .functions
-            .iter()
-            .find(|f| {
-                f.name.contains("entry_at_mut")
-                    && entry_root(f)
-                        .as_deref()
-                        .is_some_and(|root| root.contains("Entry"))
-            })
-            .unwrap_or_else(|| {
-                let sketches: Vec<_> = program
-                    .functions
-                    .iter()
-                    .filter(|f| f.name.contains("entry_at_mut"))
-                    .map(|f| format!("{} root={:?}", f.name, entry_root(f)))
-                    .collect();
-                panic!("expected entry_at_mut of Entry, sketches={sketches:?} names={names:?}")
-            });
-        let mut_leaves = call_leaves(entry_at_mut);
-        assert!(
-            mut_leaves.iter().any(|leaf| leaf == "barrier_entries"),
-            "entry_at_mut keeps barrier_entries, leaves {mut_leaves:?}"
-        );
-        assert!(
-            !mut_leaves.iter().any(|leaf| leaf == "add"),
-            "entry_at_mut does not residualise <*T>::add, leaves {mut_leaves:?}"
-        );
-        assert!(
-            has_interior_malloc(entry_at_mut),
-            "entry_at_mut returns InteriorPtrRepr's GcStruct"
-        );
-
         let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
         let registry = CallRegistry::new(ann.bookkeeper.clone());
         registry.set_struct_fields(Rc::new(program.struct_fields.clone()));
-
-        let graph = entry_at.graph();
-        let residual = declared_return_annotation(&registry, graph).unwrap_or_else(|| {
-            panic!(
-                "IdentityKey entry_at residual dest intern is SomePtr of DICTENTRY, \
-                 return_type={:?} residual_return_type={:?} return_class_root={:?} \
-                 semantic_return_class_root={:?}",
-                graph.return_type,
-                graph.residual_return_type,
-                graph.return_class_root,
-                entry_at.return_class_root
-            )
-        });
-        match &residual {
-            SomeValue::Ptr(ptr) => match &ptr.ll_ptrtype.TO {
-                PtrTarget::Struct(st) => {
-                    // `rtype_getitem` mallocs `InteriorPtrRepr.lowleveltype`
-                    // (`gcarray_item_pointer_concretetype`,
-                    // `Ptr._interior_ptr_type_with_index`).
-                    assert_eq!(
-                        st._gckind,
-                        GcKind::Gc,
-                        "the returned Interior retains its parent"
-                    );
-                    assert_eq!(
-                        st._hints.get("interior_ptr_type"),
-                        Some(&ConstValue::Bool(true))
-                    );
-                    assert!(matches!(
-                        st.getattr_field_type("index"),
-                        Some(LowLevelType::Signed)
-                    ));
-                    let signature = LowLevelType::Ptr(Box::new(ptr.ll_ptrtype.clone()));
-                    assert!(
-                        graph.blocks.iter().flat_map(|b| &b.operations).any(|op| {
-                            matches!(&op.kind, OpKind::New { owner, .. } if owner == "Interior")
-                                && op.result.as_ref().and_then(|v| v.concretetype())
-                                    == Some(signature.clone())
-                        }),
-                        "return signature must name the same per-parent TYPE as the body malloc"
-                    );
-                }
-                other => panic!(
-                    "IdentityKey entry_at residual SomePtr must point at STRUCT, got {other:?}"
-                ),
-            },
-            SomeValue::InteriorPtr(_) => {}
-            other => panic!(
-                "IdentityKey entry_at residual intern is SomePtr/SomeInteriorPtr of DICTENTRY, \
-                 got {other:?}, return_class_root={:?}",
-                graph.return_class_root
-            ),
-        }
 
         // CAST dest of `entries_item_ptr` (`direct_arrayitems`). Harvest
         // lookup of a suffixed `Entry<K,V>` returns the template rows;
@@ -28714,44 +28572,6 @@ mod tests {
         assert!(
             matches!(&s_valid, SomeValue::Bool(_)),
             "getattr f_valid stays Bool, got {s_valid:?}"
-        );
-
-        // `ll2ctypes.py` `ForceCastEntry`: Raw `DICTENTRY` dest after
-        // `direct_ptradd` is `rffi.cast`, not `cast_int_to_ptr` of the
-        // CArrayPtr blob (`lltype.py` `ann_cast_int_to_ptr` expects Integer).
-        let recast_int_to_entry = graph.blocks.iter().flat_map(|b| &b.operations).any(|op| {
-            let OpKind::Call {
-                target: CallTarget::FunctionPath { segments, .. },
-                args,
-                ..
-            } = &op.kind
-            else {
-                return false;
-            };
-            if segments.last().map(String::as_str) != Some("cast_int_to_ptr") {
-                return false;
-            }
-            match args.first() {
-                Some(crate::model::LinkArg::Const(c)) => match &c.value {
-                    ConstValue::LowLevelType(ty) => matches!(
-                        ty.as_ref(),
-                        crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Ptr(p)
-                            if matches!(&p.TO, PtrTarget::Struct(st) if st._name.contains("Entry"))
-                    ),
-                    _ => false,
-                },
-                _ => false,
-            }
-        });
-        assert!(
-            !recast_int_to_entry,
-            "Raw DICTENTRY dest is rffi.cast, ops {:?}",
-            graph
-                .blocks
-                .iter()
-                .flat_map(|b| &b.operations)
-                .map(|op| format!("{:?}", op.kind))
-                .collect::<Vec<_>>()
         );
     }
 

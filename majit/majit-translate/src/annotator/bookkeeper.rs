@@ -16993,7 +16993,7 @@ mod tests {
         // rows by hand; Charon may add a header field, which would make
         // `flexible_gcarray_wrapper_items_field` miss and intern the
         // unsuffixed ITEM as SomeInstance beside dest's SomePtr
-        // (`mergeinputargs` Instance ∪ Ptr on `RDict::entry_at`).
+        // (`mergeinputargs` Instance ∪ Ptr on `RDict::get_slot`).
         use crate::annotator::model::SomeValue;
         use crate::translator::rtyper::lltypesystem::lltype::{GcKind, PtrTarget};
 
@@ -17006,9 +17006,9 @@ mod tests {
             &[object],
             crate::HostStaticAddrs::default(),
             &[],
-            &["entry_at", "get_slot"],
+            &["get_slot"],
         )
-        .expect("lower rordereddict entry_at/get_slot");
+        .expect("lower rordereddict get_slot");
 
         let dump_owner = |needle: &str| -> String {
             let mut lines: Vec<String> = program

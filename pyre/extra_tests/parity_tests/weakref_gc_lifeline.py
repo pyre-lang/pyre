@@ -1,6 +1,6 @@
 # CPython-suite gap: weakref tests omit this PyPy lifeline across moving collection.
 # parity-tests reason: this targets PyPy/pyre weakref ownership in the moving GC.
-# pyre-check: pypy-diverges: `_remove_dead_weakref` on a dict subclass whose `__getitem__` raises KeyError leaves the entry (`app_weakref._remove_dead_weakref` does `d[key]`); 3.15 deletes via `_PyDict_DelItemIf` without calling it
+# pyre-check: pypy-diverges[AssertionError]: `_remove_dead_weakref` on a dict subclass whose `__getitem__` raises KeyError leaves the entry (`app_weakref._remove_dead_weakref` does `d[key]`); 3.15 deletes via `_PyDict_DelItemIf` without calling it
 #
 # make_weakref_descr_lifeline:
 # no CPython test pins make_weakref_descr _lifeline_ on these interp types. typedef.py

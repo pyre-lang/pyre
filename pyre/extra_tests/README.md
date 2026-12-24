@@ -6,7 +6,7 @@ JIT, GC, or PyPy-internal parity suite.
 
 Each `snippets/*.py` is a self-contained script that asserts a small
 piece of CPython semantics.  A snippet "passes" when the interpreter
-exits with code 0.  Language, builtin, and stdlib behaviour already
+exits with code 0 and prints what CPython prints.  Language, builtin, and stdlib behaviour already
 covered by `lib-python/3/test/` lives there, not here.
 
 ## Running
@@ -22,7 +22,12 @@ python3 pyre/extra_tests/run.py -v         # show every (script, backend)
 A snippet that is green under CPython **and** both backends declares
 `# pyre-check: gate=1` on its first line; CI runs exactly that subset
 (`--gated-only`) and a red run there blocks the merge.  Add the marker
-only after checking all three.
+only after checking all three.  A snippet without it states
+`# pyre-check: ungated: <reason>`; the runner rejects one with neither.
+
+CPython 3.15 runs beside every backend, `--dynasm-only` included, as the
+reference for the printed output.  The runner rejects a `# pyre-check:`
+directive it does not know.
 
 The runner sets `cwd` to `snippets/` so `from testutils import ...`
 works.  `testutils.py` is the helper module shipped with the snippets
@@ -47,8 +52,8 @@ while builds with a builtin `_pickle` hide that collision.
   mirroring it here. Each parity script states both the missing CPython-suite coverage and
   the JIT/GC/PyPy-internal reason it remains here; the runner rejects missing
   header fields. Cite upstream by symbol, not a line number. Passing requires
-  `exit 0` and a final stdout line of `OK`; the runner does not compare the
-  preceding stdout, so every observable must be asserted in the script. A
+  `exit 0`, a final stdout line of `OK`, and the same stdout as CPython
+  (`# pyre-check: stdout-differs: <reason>` lifts the last one). A
   transcript whose value is graded by the synth runner stays in `bench/synth/`
   instead of being copied here. Runner:
   `pyre/extra_tests/parity_tests/run.py`.
@@ -71,9 +76,11 @@ while builds with a builtin `_pickle` hide that collision.
   already cover does not get rewritten under `parity_tests/`.
   Runner: `pyre/extra_tests/upstream/run.py`.
 
-The runners share the same backend discovery (pyre-dynasm + pyre-cranelift,
-plus cpython where a reference comparison is the point) and exit code
-semantics.
+The runners share `runner_common.py`: backend discovery (pyre-dynasm +
+pyre-cranelift, plus cpython where a reference comparison is the point), the
+header directives and the stdout comparison.  A backend named by an `-only`
+flag whose binary is missing fails the run, and so does a run that finds no
+pyre binary.
 
 ## Running the pip gate
 
@@ -106,7 +113,7 @@ and `fail`, then executes one file's tests in place:
 
 ```sh
 python3 pyre/extra_tests/upstream/run.py              # the enabled set
-python3 pyre/extra_tests/upstream/run.py --all -v     # survey the whole tree
+python3 pyre/extra_tests/upstream/run.py --all        # survey the whole tree
 ./target/release/pyre-dynasm \
     pyre/extra_tests/upstream/driver.py extra_tests/test_os.py
 ```

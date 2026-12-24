@@ -1,25 +1,12 @@
 # pyre-check: gate=1
-# Unbound scanner `__next__` must refuse a foreign receiver with one TypeError
-# both before and after the call is compiled.
+# Unbound scanner methods refuse surplus arguments with the text of their own
+# signature. `bench/synth/sre_scanner_unbound_next_receiver.py` has the foreign
+# receiver of `__next__`, interpreted and compiled.
 import re
+import sys
 
-pat = re.compile("a")
-scanner = getattr(pat, "scanner", None)
-it = scanner("a") if scanner is not None else pat.finditer("a")
+it = re.compile("a").scanner("a")
 T = type(it)
-
-expected_next = (
-    "descriptor '__next__' requires a '_sre.SRE_Scanner' object but received a 'object'"
-)
-if hasattr(T, "__next__"):
-    for i in range(3000):
-        try:
-            T.__next__(object())
-        except TypeError as e:
-            if str(e) != expected_next:
-                raise AssertionError("at %s: %r" % (i, str(e)))
-        else:
-            raise AssertionError("expected an exception")
 
 
 def expect_typeerror(fn, message):
@@ -32,17 +19,15 @@ def expect_typeerror(fn, message):
         raise AssertionError("expected TypeError: %s" % message)
 
 
-# `_sre_SRE_Scanner_prefixmatch` / `_sre_SRE_Scanner_search`; `__iter__` /
-# `__next__` use the slot-wrapper zero-argument refusal.
-if hasattr(T, "match"):
-    expect_typeerror(lambda: T.match(it, 1), "prefixmatch() takes no arguments")
-    expect_typeerror(lambda: T.match(it, x=1), "prefixmatch() takes no arguments")
-if hasattr(T, "prefixmatch"):
-    expect_typeerror(lambda: T.prefixmatch(it, 1), "prefixmatch() takes no arguments")
-if hasattr(T, "search"):
-    expect_typeerror(lambda: T.search(it, 1), "search() takes no arguments")
-    expect_typeerror(lambda: T.search(it, x=1), "search() takes no arguments")
-if hasattr(T, "__iter__"):
+expect_typeerror(lambda: T.match(it, 1), "prefixmatch() takes no arguments")
+expect_typeerror(lambda: T.match(it, x=1), "prefixmatch() takes no arguments")
+expect_typeerror(lambda: T.prefixmatch(it, 1), "prefixmatch() takes no arguments")
+expect_typeerror(lambda: T.search(it, 1), "search() takes no arguments")
+expect_typeerror(lambda: T.search(it, x=1), "search() takes no arguments")
+# `W_SRE_Scanner` is an iterator, which the reference type is not. The two
+# methods use the slot-wrapper zero-argument refusal.
+if sys.implementation.name == "cpython":
+    assert not hasattr(T, "__iter__") and not hasattr(T, "__next__")
+else:
     expect_typeerror(lambda: T.__iter__(it, 1), "expected 0 arguments, got 1")
-if hasattr(T, "__next__"):
     expect_typeerror(lambda: T.__next__(it, 1), "expected 0 arguments, got 1")

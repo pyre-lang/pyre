@@ -559,6 +559,22 @@ pub enum TwoPayloadStr {
     Right(Wtf8Buf),
 }
 
+/// The class of an `argument.py ArgErr`, for the `except` clauses that test
+/// it: `except ArgErrUnknownKwds` and `except ArgErr` in
+/// `Arguments.parse_obj`, `except ArgErr` in `Arguments.parse_into_scope`.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArgErrClass {
+    /// Any other error.
+    NotArgErr,
+    Missing,
+    TooMany,
+    TooManyMethod,
+    MultipleValues,
+    UnknownKwds,
+    PosonlyAsKwds,
+}
+
 /// `OperationError` (`pypy/interpreter/error.py`) as a GC object.
 ///
 /// The class word is [`PYERROR_TYPE`]. `message` is a nullable rstr `STR`:
@@ -631,6 +647,12 @@ pub struct PyErrorObject {
     /// distinction is this field, read with an ordinary field load that the
     /// tracer records and the blackhole executes.
     pub prebuilt: bool,
+    /// Which `argument.py ArgErr` class the error is.  Upstream raises
+    /// `ArgErr` and `OperationError` by class and `parse_obj` /
+    /// `parse_into_scope` catch by class; here both are `PYERROR_TYPE`, so
+    /// the `except` clauses test this field.  While it names a class,
+    /// `message` is `getmsg()` without the function name.
+    pub arg_err: ArgErrClass,
     /// `pypy/interpreter/pyopcode.py handle_operation_error(..., reraise_lasti=-1)`
     /// parity.  RERAISE N reads the original raise-site lasti from the
     /// value stack and carries it through `RaiseWithExplicitTraceback`
@@ -1101,6 +1123,7 @@ fn alloc_pyerror_object(
         attach_tb,
         context_recorded,
         prebuilt: false,
+        arg_err: ArgErrClass::NotArgErr,
         reraise_lasti,
         w_name_context,
         w_obj_context,
@@ -1141,6 +1164,7 @@ fn alloc_prebuilt_exception_carrier(w_value: PyObjectRef, kind: ExcKind) -> PyOb
         attach_tb: true,
         context_recorded: false,
         prebuilt: true,
+        arg_err: ArgErrClass::NotArgErr,
         reraise_lasti: -1,
         w_name_context: std::ptr::null_mut(),
         w_obj_context: std::ptr::null_mut(),
@@ -1274,6 +1298,7 @@ pub(crate) fn make_pyerror_deferred_t(
         attach_tb: true,
         context_recorded: false,
         prebuilt: false,
+        arg_err: ArgErrClass::NotArgErr,
         reraise_lasti: -1,
         w_name_context: std::ptr::null_mut(),
         w_obj_context: std::ptr::null_mut(),
@@ -1311,6 +1336,7 @@ fn make_pyerror_noargs(
         attach_tb: true,
         context_recorded: false,
         prebuilt: false,
+        arg_err: ArgErrClass::NotArgErr,
         reraise_lasti: -1,
         w_name_context: std::ptr::null_mut(),
         w_obj_context: std::ptr::null_mut(),
@@ -1396,6 +1422,10 @@ impl PyError {
 
     pub fn set_context_recorded(&mut self, context_recorded: bool) {
         unsafe { (*self.raw()).context_recorded = context_recorded };
+    }
+
+    pub fn set_arg_err(&mut self, arg_err: ArgErrClass) {
+        unsafe { (*self.raw()).arg_err = arg_err };
     }
 
     pub fn set_reraise_lasti(&mut self, reraise_lasti: i32) {
@@ -1497,13 +1527,6 @@ impl PyError {
     fn has_exception_instance(&self) -> bool {
         !self.exc_object.is_null() && unsafe { pyre_object::is_exception(self.exc_object) }
     }
-}
-
-/// pyframe.py resume_execute_frame: isinstance(w_arg_or_err, SApplicationException)
-/// -- the error carrier is told apart by its type word.
-#[cfg(test)]
-pub(crate) unsafe fn is_pyerror_raw(raw: pyre_object::PyObjectRef) -> bool {
-    !raw.is_null() && unsafe { (*raw).ob_type == &PYERROR_TYPE as *const _ }
 }
 
 /// The one interpreter-level exception carrier, corresponding to

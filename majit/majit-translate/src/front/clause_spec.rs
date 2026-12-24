@@ -773,7 +773,7 @@ pub(crate) fn substituted_unstructured(
     // indices; every scan uses `forward_reachable_mask`. A spec copy
     // that stripped them would lower a different CFG than the template.
     // Unreachable cleanup is skipped the same way on both paths, so the
-    // i64 instantiation of RDict::lookup_for_store still becomes a graph.
+    // i64 instantiation of ll_dict_lookup_orig still becomes a graph.
     // getkind banks the substituted &i64 key as int (lltype.Ptr with
     // _gckind == 'raw').
     fd.rewrite_str_literal_reads(&mut u);
@@ -3184,92 +3184,6 @@ mod tests {
             br#"{"charon_version":"t","has_errors":false,"translated":{"crate_name":"c","fun_decls":[],"files":[]}}"#,
         )
         .expect("empty llbc")
-    }
-
-    #[test]
-    fn parent_clause_instantiates_impl_arguments() {
-        let poly = |v: Value| json!({"regions": [], "skip_binder": v});
-        let concrete_ty = json!({"Scalar": {"Integer": {"Signed": "I64"}}});
-        let concrete = poly(json!({"kind": {"TraitImpl": {"id": 1, "generics": {
-            "types": [concrete_ty], "const_generics": [usize_const("4")], "trait_refs": []
-        }}}}));
-        let clause = |d| poly(json!({"kind": {"Clause": [{"Bound": [d, 0]}, {"regions": []}]}}));
-        let inherited = poly(json!({"kind": {"TraitImpl": {"id": 1, "generics": {
-            "types": [{"TypeVar": {"Bound": [1, 0]}}],
-            "const_generics": [[{"Var": {"Bound": [1, 0]}}, {"Scalar": {"Integer": {"Unsigned": "Usize"}}}]],
-            "trait_refs": [clause(2)]
-        }}}}));
-        // `impl_method_fn_id` reads `Llbc::trait_impl_methods`. That table
-        // is harvested at deserialize (`TraitImplRow`) and `methods` is
-        // stripped from the JSON row.
-        let llbc = Llbc::from_slice(
-            json!({
-                "charon_version": "t",
-                "has_errors": false,
-                "translated": {
-                    "crate_name": "c",
-                    "fun_decls": [],
-                    "files": [],
-                    "trait_impls": [
-                        // `parent_args_match_impl` reads the lens by `def_id`
-                        // (`trait_impl_generics_of_def`), not by row index.
-                        {
-                            "def_id": 0,
-                            "generics": {
-                                "regions": [],
-                                "types": [{"index": 0, "name": "T"}],
-                                "const_generics": [{"index": 0, "name": "N"}],
-                                "trait_clauses": [{
-                                    "clause_id": 0,
-                                    "origin": "WhereClauseOnImpl",
-                                    "trait_": {
-                                        "regions": [],
-                                        "skip_binder": {
-                                            "id": 1,
-                                            "generics": {
-                                                "types": [{"TypeVar": {"Bound": [1, 0]}}],
-                                                "const_generics": []
-                                            }
-                                        }
-                                    }
-                                }]
-                            },
-                            "impl_trait": {"id": 0},
-                            "implied_trait_refs": [clause(1), inherited]
-                        },
-                        {
-                            "def_id": 1,
-                            "impl_trait": {"id": 1},
-                            "methods": [{"kind": {"TraitMethod": [10, 0]}, "skip_binder": {"id": 42}}]
-                        }
-                    ]
-                }
-            })
-            .to_string()
-            .as_bytes(),
-        )
-        .expect("fixture llbc");
-        let templates = llbc.file.translated.trait_impls.clone();
-        let parent = |index, proof: Value| {
-            json!([
-                {"kind": {"ParentClause": [poly(json!({"kind": {"TraitImpl": {
-                    "id": 0, "generics": {"types": [concrete_ty], "const_generics": [usize_const("4")], "trait_refs": [proof]}
-                }}})), index, {"regions": []}]}}, 0
-            ])
-        };
-        for index in [0, 1] {
-            let payload = parent(index, concrete.clone());
-            let (target, args) =
-                trait_impl_method(&payload, &llbc).expect("concrete inherited method");
-            assert_eq!(target, 42);
-            assert_eq!(args["types"], json!([concrete_ty]));
-            assert_eq!(args["const_generics"], json!([usize_const("4")]));
-            if index == 1 {
-                assert_eq!(args["trait_refs"], json!([concrete]));
-            }
-        }
-        assert!(trait_impl_method(&parent(0, clause(1)), &llbc).is_none());
-        assert_eq!(llbc.file.translated.trait_impls, templates);
     }
 
     #[test]

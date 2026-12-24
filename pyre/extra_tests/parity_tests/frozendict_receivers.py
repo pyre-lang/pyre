@@ -1,4 +1,4 @@
-# pyre-check: pypy-diverges: PyPy 3.11 has no builtin frozendict (PEP 814).
+# pyre-check: pypy-diverges[NameError]: PyPy 3.11 has no builtin frozendict (PEP 814).
 # CPython-suite gap: FrozenDictTests.test_constructor only pins dict.__init__(fd);
 # test_eval_frozendict / test_exec_frozendict pin the three eval/exec cases
 # but not dict mutator/reader descriptors on a frozendict, nor frozendict

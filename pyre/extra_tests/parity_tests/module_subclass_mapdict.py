@@ -25,15 +25,16 @@ instances keep the base layout and refuse arbitrary attributes.
 
 import gc
 import mmap
+import sys
 import weakref
 import zlib
 import _lsprof
 import _random
 
-try:
+# The reference has no `_cffi_backend`, and its zlib objects are not base types.
+IS_CPYTHON = sys.implementation.name == "cpython"
+if not IS_CPYTHON:
     import _cffi_backend
-except ImportError:
-    _cffi_backend = None
 
 COMPRESS_TYPE = type(zlib.compressobj())
 DECOMPRESS_TYPE = type(zlib.decompressobj())
@@ -69,11 +70,11 @@ def random_ok(x):
 def profiler_ok(x):
     x.enable()
     x.disable()
-    return "endis"
+    return True
 
 
 def ffi_ok(x):
-    return x.sizeof("int")
+    return x.sizeof("int") == 4
 
 
 def make_compress(cls):
@@ -90,16 +91,13 @@ def make_decompress(cls):
 
 def check(label, base, make, method):
     exact = make(base)
-    print("exact-set", label, exc_name(lambda: setattr(exact, "attr", 1)))
+    assert exc_name(lambda: setattr(exact, "attr", 1)) == "AttributeError", label
 
-    try:
-        class S(base):
-            pass
-    except TypeError as e:
-        print("plain", label, "not-base", type(e).__name__)
-        print("slots", label, "not-base")
-        print("del", label, "not-base")
+    if IS_CPYTHON and base in (COMPRESS_TYPE, DECOMPRESS_TYPE):
         return
+
+    class S(base):
+        pass
 
     x = make(S)
     setattr(x, "attr", 1)
@@ -109,18 +107,10 @@ def check(label, base, make, method):
     missing = exc_name(lambda: x.attr)
     gone = "attr" in x.__dict__
     alive = weakref.ref(x)() is x
-    print(
-        "plain",
-        label,
-        type(x) is S,
-        isinstance(x, base),
-        got,
-        reflected,
-        missing,
-        gone,
-        alive,
-        method(x),
-    )
+    assert type(x) is S and isinstance(x, base), label
+    assert (got, reflected, missing, gone) == (1, 1, "AttributeError", False), label
+    assert alive, label
+    assert method(x), label
 
     class Sl(base):
         __slots__ = ("a",)
@@ -132,18 +122,13 @@ def check(label, base, make, method):
     def slots_del():
         del s.a
 
-    print(
-        "slots",
-        label,
-        type(s) is Sl,
-        isinstance(s, base),
-        slot,
-        exc_name(slots_del),
-        exc_name(lambda: s.a),
-        exc_name(lambda: setattr(s, "z", 1)),
-        exc_name(lambda: s.__dict__),
-        method(s),
-    )
+    assert type(s) is Sl and isinstance(s, base), label
+    assert slot == 2, label
+    assert exc_name(slots_del) == "ok", label
+    assert exc_name(lambda: s.a) == "AttributeError", label
+    assert exc_name(lambda: setattr(s, "z", 1)) == "AttributeError", label
+    assert exc_name(lambda: s.__dict__) == "AttributeError", label
+    assert method(s), label
 
     seen = []
 
@@ -157,7 +142,7 @@ def check(label, base, make, method):
 
     ref = spawn()
     gc.collect()
-    print("del", label, ref() is None, seen)
+    assert ref() is None and seen == [label], (label, seen)
 
 
 check("compress", COMPRESS_TYPE, make_compress, compress_ok)
@@ -165,7 +150,7 @@ check("decompress", DECOMPRESS_TYPE, make_decompress, decompress_ok)
 check("mmap", mmap.mmap, lambda cls: cls(-1, 16), mmap_ok)
 check("random", _random.Random, lambda cls: cls(1), random_ok)
 check("profiler", _lsprof.Profiler, lambda cls: cls(), profiler_ok)
-if _cffi_backend is not None:
+if not IS_CPYTHON:
     check("ffi", _cffi_backend.FFI, lambda cls: cls(), ffi_ok)
 
 def descriptor_module_subclass_slots():
@@ -319,8 +304,6 @@ list_subclass_slots()
 
 def function_ctype_cif_descr_is_freed():
     """Dropped function ctypes free their raw cif_descr; a later call still works."""
-    if _cffi_backend is None:
-        return
     new_function_type = _cffi_backend.new_function_type
     new_primitive_type = _cffi_backend.new_primitive_type
     new_void_type = _cffi_backend.new_void_type
@@ -330,18 +313,12 @@ def function_ctype_cif_descr_is_freed():
     void = new_void_type()
     n = 300
     refs = []
-    weakrefs_ok = True
     k = 1
     while k <= n:
         # Each arity is its own intern key; an array argument would decay
         # to one pointer type and the cache would return a single ctype.
         ft = new_function_type(tuple(int_type for _ in range(k)), void)
-        if weakrefs_ok:
-            try:
-                refs.append(weakref.ref(ft))
-            except TypeError:
-                weakrefs_ok = False
-                del refs[:]
+        refs.append(weakref.ref(ft))
         del ft
         k += 1
     gc.collect()
@@ -350,18 +327,9 @@ def function_ctype_cif_descr_is_freed():
     b_func = new_function_type((b_int,), b_int)
     called = callback(b_func, lambda x: x + 1)
     got = called(41)
-    if weakrefs_ok:
-        dead = 0
-        for r in refs:
-            if r() is None:
-                dead += 1
-        print("function_types n=%d call=%d dead=%d" % (n, got, dead))
-    else:
-        print("function_types n=%d call=%d" % (n, got))
+    dead = sum(r() is None for r in refs)
+    assert dead == n, (dead, n)
     assert got == 42
-
-
-function_ctype_cif_descr_is_freed()
 
 
 def as_long_index_miss_survives_collection():
@@ -369,8 +337,6 @@ def as_long_index_miss_survives_collection():
     that OperationError. The operand must be re-read after that collecting
     error (`gct_direct_call`). `__index__` allocates so the nursery moves.
     """
-    if _cffi_backend is None:
-        return
     ffi = _cffi_backend.FFI()
 
     class Idx:
@@ -391,5 +357,7 @@ def as_long_index_miss_survives_collection():
             gc.collect()
 
 
-as_long_index_miss_survives_collection()
+if not IS_CPYTHON:
+    function_ctype_cif_descr_is_freed()
+    as_long_index_miss_survives_collection()
 print("OK")

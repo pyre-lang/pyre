@@ -7,6 +7,7 @@ collections.OrderedDict section runs everywhere; the ``__pypy__``-direct section
 output.
 """
 
+import sys
 from collections import OrderedDict
 
 # OrderedDict behavior (CPython 3.14, PyPy, pyre)
@@ -36,12 +37,9 @@ assert "..." in repr(d)
 d.clear()
 
 # __pypy__ direct + non-binding (pyre / PyPy only; asserts only)
-try:
+if sys.implementation.name != "cpython":
     import __pypy__
-except ImportError:
-    __pypy__ = None
 
-if __pypy__ is not None:
     rd = __pypy__.reversed_dict
     mte = __pypy__.move_to_end
     oir = __pypy__.objects_in_repr

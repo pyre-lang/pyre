@@ -182,10 +182,9 @@ def the_declined_membership_body_is_not_a_frame():
 instancecheck_is_a_traced_call()
 a_failure_behind_the_check_names_the_frames()
 the_cache_membership_body_is_not_a_frame()
-# The last arm names a collection this implementation spells as a class
-# attribute; where it is not spellable there is nothing to shadow and the arm
-# does not apply.
-if hasattr(abc.ABCMeta('_Probe', (), {}), '_abc_cache'):
+# The last arm names a collection the reference keeps in the type's own struct,
+# so there is nothing to shadow there.
+if sys.implementation.name != 'cpython':
     the_declined_membership_body_is_not_a_frame()
 
 def abcmeta_type_call_inline():

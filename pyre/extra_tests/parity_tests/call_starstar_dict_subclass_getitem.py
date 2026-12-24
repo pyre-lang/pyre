@@ -8,7 +8,7 @@
 # `space.getitem`.  `f(**D)`, `{**D}`, `{'z': 0, **D}`, and `dict.update`
 # agree on both oracles; `f(x=1, **D)` is the 3.14 `DICT_MERGE` non-empty
 # target (`_dict_merge_loop` value read).
-# pyre-check: pypy-diverges: pypy3 3.11 `_dict_merge_loop` uses space.getitem so f(x=1, **D) binds a='OVERRIDE'; python3 3.14 binds a=1.
+# pyre-check: pypy-diverges[AssertionError]: pypy3 3.11 `_dict_merge_loop` uses space.getitem so f(x=1, **D) binds a='OVERRIDE'; python3 3.14 binds a=1.
 
 keys_log = []
 

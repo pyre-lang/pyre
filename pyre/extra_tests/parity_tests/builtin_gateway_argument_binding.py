@@ -11,7 +11,7 @@
 # counted without the receiver. gc.get_objects validates generation,
 # then returns every object for any accepted value.
 #
-# pyre-check: pypy-diverges: pypy3 words _sre.compile() as Pattern.__new__
+# pyre-check: pypy-diverges[AssertionError]: pypy3 words _sre.compile() as Pattern.__new__
 # missing three arguments; str.split(" ", sep=",") as "takes no keyword
 # arguments"; array.array as "does not take keyword arguments";
 # _opcode.stack_effect(opcode=1) succeeds; start_new_thread takes no
@@ -53,10 +53,8 @@ def code_replace_rejects_positionals():
 
 
 def array_new_rejects_keywords_for_the_exact_type():
-    try:
-        import array
-    except ImportError:
-        return
+    import array
+
     reject(
         lambda: array.array.__new__(array.array, "i", unexpected=1),
         "array.array() takes no keyword arguments",
@@ -64,19 +62,12 @@ def array_new_rejects_keywords_for_the_exact_type():
 
 
 def ssl_constructors_reject_unexpected_keywords():
-    try:
-        import _ssl
-    except ImportError:
-        return
-    ctx = getattr(_ssl, "_SSLContext", None) or getattr(_ssl, "SSLContext", None)
-    bio = getattr(_ssl, "MemoryBIO", None)
-    if ctx is not None:
-        proto = getattr(_ssl, "PROTOCOL_TLS_CLIENT", None) or getattr(
-            _ssl, "PROTOCOL_TLS", 2
-        )
-        reject(lambda: ctx.__new__(ctx, proto, unexpected=1))
-    if bio is not None:
-        reject(lambda: bio.__new__(bio, unexpected=1))
+    import _ssl
+
+    ctx = _ssl._SSLContext
+    reject(lambda: ctx.__new__(ctx, _ssl.PROTOCOL_TLS_CLIENT, unexpected=1))
+    bio = _ssl.MemoryBIO
+    reject(lambda: bio.__new__(bio, unexpected=1))
 
 
 def split_duplicate_reports_position_without_self():
@@ -99,6 +90,11 @@ def missing_required_abs_and_len():
 
 
 def missing_required_signature_slots():
+    import cmath
+    import functools
+    import math
+    import unicodedata
+
     reject(lambda: compile(), "compile() missing required argument 'source' (pos 1)")
     reject(lambda: open(), "open() missing required argument 'file' (pos 1)")
     reject(lambda: round(), "round() missing required argument 'number' (pos 1)")
@@ -106,21 +102,11 @@ def missing_required_signature_slots():
     reject(lambda: getattr())
     reject(lambda: getattr(1))
     reject(lambda: sum())
-    try:
-        import math
-
-        reject(lambda: math.log())
-        reject(lambda: math.isclose())
-        reject(lambda: math.isclose(1))
-    except ImportError:
-        pass
-    try:
-        import functools
-
-        reject(lambda: functools.reduce())
-        reject(lambda: functools.reduce(max))
-    except ImportError:
-        pass
+    reject(lambda: math.log())
+    reject(lambda: math.isclose())
+    reject(lambda: math.isclose(1))
+    reject(lambda: functools.reduce())
+    reject(lambda: functools.reduce(max))
     assert "a b".split() == ["a", "b"]
     assert (1).to_bytes() == b"\x01"
     assert enumerate(["a", "b"]).__next__() == (0, "a")
@@ -129,30 +115,15 @@ def missing_required_signature_slots():
     lst = [2, 1]
     lst.sort()
     assert lst == [1, 2]
-    try:
-        import math
-
-        assert math.log(1.0) == 0.0
-        assert math.isclose(1.0, 1.0)
-        assert math.perm(5) == 120
-        assert math.prod([2, 3]) == 6
-    except ImportError:
-        pass
-    try:
-        import cmath
-
-        z = cmath.log(1 + 0j)
-        assert z.real == 0.0 and z.imag == 0.0
-        assert cmath.isclose(1 + 0j, 1 + 0j)
-    except ImportError:
-        pass
-    try:
-        import unicodedata
-
-        assert unicodedata.digit("1") == 1
-        assert unicodedata.name("A") == "LATIN CAPITAL LETTER A"
-    except ImportError:
-        pass
+    assert math.log(1.0) == 0.0
+    assert math.isclose(1.0, 1.0)
+    assert math.perm(5) == 120
+    assert math.prod([2, 3]) == 6
+    z = cmath.log(1 + 0j)
+    assert z.real == 0.0 and z.imag == 0.0
+    assert cmath.isclose(1 + 0j, 1 + 0j)
+    assert unicodedata.digit("1") == 1
+    assert unicodedata.name("A") == "LATIN CAPITAL LETTER A"
 
 
 def opcode_stack_effect_opcode_is_positional_only():
@@ -170,10 +141,8 @@ def thread_start_new_thread_is_positional_only():
 
 
 def select_select_is_positional_only():
-    try:
-        import select
-    except ImportError:
-        return
+    import select
+
     reject(lambda: select.select(rlist=[], wlist=[], xlist=[]))
     # `interp_select.py select(..., w_timeout=None)` — three fd lists
     # bind timeout as None (block). A zero timeout is the non-blocking form.
@@ -198,10 +167,8 @@ def omitted_int_and_subclass_zero():
 
 
 def omitted_gc_generation_and_stats():
-    try:
-        import gc
-    except ImportError:
-        return
+    import gc
+
     gc.collect()
     gc.get_objects()
     gc.get_stats()
@@ -224,10 +191,8 @@ def omitted_gc_generation_and_stats():
 
 
 def contextvar_omitted_default_is_absent():
-    try:
-        from _contextvars import ContextVar
-    except ImportError:
-        return
+    from _contextvars import ContextVar
+
     var = ContextVar("x")
     assert var.get(1) == 1
     var_none = ContextVar("y", default=None)
@@ -235,14 +200,12 @@ def contextvar_omitted_default_is_absent():
 
 
 def ffi_dlopen_omitted_flags():
-    try:
-        from _cffi_backend import FFI
-    except ImportError:
+    # The reference interpreter has no `_cffi_backend`. `dlopen(None)` names the
+    # running process; the Windows `rdynload.dlopen` raises "cannot use None".
+    if sys.implementation.name == "cpython" or sys.platform == "win32":
         return
-    # `dlopen(None)` names the running process; the Windows `rdynload.dlopen`
-    # raises "cannot use None" for it.
-    if sys.platform == "win32":
-        return
+    from _cffi_backend import FFI
+
     FFI().dlopen(None)
 
 
@@ -260,28 +223,22 @@ def omitted_bool_and_cell_contents():
 
 
 def omitted_binascii_and_crc32_defaults():
-    try:
-        import binascii
-    except ImportError:
-        return
+    import binascii
+
     assert binascii.a2b_base64(b"YQ==") == b"a"
     assert binascii.b2a_base64(b"a") == b"YQ==\n"
     assert isinstance(binascii.crc32(b"x"), int)
 
 
 def omitted_zlib_decompressor_wbits():
-    try:
-        import zlib
-    except ImportError:
-        return
+    import zlib
+
     zlib._ZlibDecompressor()
 
 
 def omitted_socket_init_optionals():
-    try:
-        import _socket
-    except ImportError:
-        return
+    import _socket
+
     s = _socket.socket()
     s.close()
 
@@ -298,10 +255,10 @@ def omitted_create_dynamic_file():
 
 
 def fork_exec_omitted_allow_vfork_default():
-    try:
-        import _posixsubprocess
-    except ImportError:
+    if sys.platform == "win32":
         return
+    import _posixsubprocess
+
     # 22 positionals omit trailing `allow_vfork` (`Function.defs_w`).
     # Invalid `args` must TypeError on the value, not "takes exactly".
     try:
@@ -345,14 +302,12 @@ def posix_spawn_omitted_sigset_defaults_are_empty():
     # clinic: `setsigmask=()`, `setsigdef=()`, `file_actions=()`. Omitted
     # keywords must bind those empty tuples, not None.
     pid = spawn(sys.executable, [sys.executable, "-c", "pass"], os.environ)
-    os.waitpid(pid, 0)
+    assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 0
 
 
 def pickle_dumps_omitted_kwonly_defaults():
-    try:
-        import pickle
-    except ImportError:
-        return
+    import pickle
+
     assert pickle.loads(pickle.dumps(1)) == 1
 
 
@@ -373,18 +328,15 @@ def bytesio_omitted_read_size_is_all():
 
 
 def itertools_product_and_batched_omitted_kwonly():
-    try:
-        import itertools
-    except ImportError:
-        return
+    import itertools
+
     assert list(itertools.product("ab", "cd")) == [
         ("a", "c"),
         ("a", "d"),
         ("b", "c"),
         ("b", "d"),
     ]
-    if hasattr(itertools, "batched"):
-        assert list(itertools.batched("abcdef", 2)) == [("a", "b"), ("c", "d"), ("e", "f")]
+    assert list(itertools.batched("abcdef", 2)) == [("a", "b"), ("c", "d"), ("e", "f")]
     assert list(itertools.accumulate([1, 2, 3])) == [1, 3, 6]
     assert list(itertools.zip_longest("ab", "c")) == [("a", "c"), ("b", None)]
 
@@ -432,12 +384,8 @@ def omitted_set_asyncgen_hooks():
 
 
 def contextvar_missing_name_is_exact_arity():
-    try:
-        from _contextvars import ContextVar
-    except ImportError:
-        import contextvars
+    from _contextvars import ContextVar
 
-        ContextVar = contextvars.ContextVar
     reject(
         lambda: ContextVar(),
         "ContextVar() takes exactly 1 positional argument (0 given)",

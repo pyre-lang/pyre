@@ -14045,11 +14045,6 @@ fn lower_unstructured_body(
             // `FromResidual::from_residual` of a foreign error becomes
             // `Err(From::from(e))` raised as the carrier only when this
             // graph *is* `Result<T, PyError>` (`result_exc_callee`).
-            // `argument.py _match_signature` raises `ArgErr` or
-            // `OperationError`; pyre returns `MatchOutcome` (not `Result`)
-            // and `parse_into_scope` catches `ArgErr`. A `from_residual` of
-            // `MatchSignatureError` is that function's own error arm, not a
-            // conversion into `PyError`.
             if result_exc_callee {
                 let foreign_sites = crate::front::result_exc::foreign_from_residual_sites_in(
                     &lo.graph,

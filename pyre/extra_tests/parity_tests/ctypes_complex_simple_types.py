@@ -1,5 +1,5 @@
 # pyre-check: platforms=linux,darwin
-# pyre-check: pypy-diverges: pypy3 implements 3.11, which has no ctypes C-complex simple types
+# pyre-check: pypy-diverges[AttributeError]: pypy3 implements 3.11, which has no ctypes C-complex simple types
 # CPython-suite gap: test_numbers.test_complex / test_complex_round_trip,
 # test_byteswap endian float/double complex, and test_c_simple_type_meta
 # test_bad_type_message cover these once the classes exist.
@@ -24,11 +24,12 @@ for T in types:
     print(name, "real", T(3).value)
     print(name, "signed-zero", repr(T(-0.0 - 0.0j).value))
     print(name, "inf", T(float("inf")).value)
-    print(name, "bytes", bytes(T(1 + 2j)).hex())
     print(name, "mv", memoryview(T()).format)
     print(name, "mv-array", memoryview((T * 3)()).format)
     print(name, "has-be", hasattr(T, "__ctype_be__"))
     if name != "c_longdouble_complex":
+        # An x87 long double has padding bytes, which hold anything.
+        print(name, "bytes", bytes(T(1 + 2j)).hex())
         be = T.__ctype_be__(1 + 2j)
         print(name, "be-bytes", bytes(be).hex())
         print(name, "be-value", be.value)

@@ -8,6 +8,8 @@ use std::sync::OnceLock;
 
 use rustpython_wtf8::{Wtf8, Wtf8Buf};
 
+use crate::argument::parse_obj_except_arg_err;
+use crate::error::ArgErrClass;
 use crate::runtime_ops::{CallableKind, classify_callable};
 use crate::{
     PyError, PyResult, builtin_code_get, function_get_closure, function_get_globals_obj,
@@ -147,77 +149,6 @@ pub struct FrameResumeArgs {
     /// `OperationError` carrier.
     pub w_arg_or_err: PyObjectRef,
     pub throw_args: Option<([PyObjectRef; 3], usize)>,
-}
-
-impl FrameResumeArgs {
-    pub fn take_w_arg_or_err(&mut self) -> PyObjectRef {
-        let word = self.w_arg_or_err;
-        self.w_arg_or_err = PY_NULL;
-        word
-    }
-
-    /// Consume `throw_args`.
-    ///
-    /// `pyframe.py execute_frame` seeds from `w_arg_or_err` only; this
-    /// field is not on the traced `execute_frame` path.
-    pub fn take_throw_args(&mut self) -> Option<([PyObjectRef; 3], usize)> {
-        self.throw_args.take()
-    }
-}
-
-#[cfg(test)]
-mod frame_resume_args_tests {
-    use super::FrameResumeArgs;
-    use pyre_object::{PY_NULL, w_none};
-
-    #[test]
-    fn frame_resume_args_hold_one_w_arg_or_err_word() {
-        let empty = FrameResumeArgs {
-            w_arg_or_err: PY_NULL,
-            throw_args: None,
-        };
-        assert!(empty.w_arg_or_err.is_null());
-        assert_eq!(
-            std::mem::size_of_val(&empty.w_arg_or_err),
-            std::mem::size_of::<usize>()
-        );
-
-        let sent = w_none();
-        let mut with_sent = FrameResumeArgs {
-            w_arg_or_err: sent,
-            throw_args: None,
-        };
-        assert!(!with_sent.w_arg_or_err.is_null());
-        assert!(!unsafe { crate::error::is_pyerror_raw(with_sent.w_arg_or_err) });
-        assert_eq!(with_sent.take_w_arg_or_err(), sent);
-        assert!(with_sent.w_arg_or_err.is_null());
-    }
-
-    #[test]
-    fn take_throw_args_none_is_none() {
-        let mut empty = FrameResumeArgs {
-            w_arg_or_err: PY_NULL,
-            throw_args: None,
-        };
-        assert!(empty.take_throw_args().is_none());
-        assert!(empty.throw_args.is_none());
-        let args = ([PY_NULL, PY_NULL, PY_NULL], 0usize);
-        empty.throw_args = Some(args);
-        assert_eq!(empty.take_throw_args(), Some(args));
-        assert!(empty.throw_args.is_none());
-        assert!(empty.take_throw_args().is_none());
-    }
-}
-
-#[cfg(test)]
-mod recursion_depth_guard_tests {
-    #[test]
-    fn recursion_depth_guard_is_one_residual_word() {
-        assert_eq!(
-            std::mem::size_of::<super::RecursionDepthGuard>(),
-            std::mem::size_of::<usize>()
-        );
-    }
 }
 
 type ThreadEntryFn = fn();
@@ -1910,11 +1841,6 @@ fn make_user_call_frame(
     crate::pyframe::FrameBox::new(frame)
 }
 
-enum PreparedUserCall {
-    Frame(crate::pyframe::FrameBox),
-    Generator(PyObjectRef),
-}
-
 /// PyPy `Function.funccall` prepares arguments and allocates the callee frame
 /// before entering `PyFrame.execute_frame`.  Keep that preparation in its own
 /// native graph as well: none of its argument-matching or frame-construction
@@ -1925,7 +1851,7 @@ fn prepare_user_call(
     mut callable: PyObjectRef,
     args: &[PyObjectRef],
     methodcall: bool,
-) -> Result<PreparedUserCall, crate::PyError> {
+) -> Result<crate::pyframe::FrameBox, crate::PyError> {
     let mut w_code = unsafe { crate::getcode(callable) };
     let mut w_globals = unsafe { function_get_globals_obj(callable) };
     let mut closure = unsafe { function_get_closure(callable) } as PyObjectRef;
@@ -1933,24 +1859,20 @@ fn prepare_user_call(
     let code_ref = unsafe { &*func_code };
     let final_args = pyre_object::with_roots!(callable, closure, w_code, w_globals => fill_user_function_args(callable, code_ref, args, methodcall))?;
     let func_frame = pyre_object::with_roots!(callable => make_user_call_frame(w_code, &final_args, w_globals, execution_context, closure))?;
-
-    if crate::pyframe::code_flags_make_generator(code_ref.flags) {
-        return frame_into_generator_for_function(func_frame, callable)
-            .map(PreparedUserCall::Generator);
-    }
-    Ok(PreparedUserCall::Frame(func_frame))
+    Ok(func_frame)
 }
 
 fn run_prepared_user_frame(
     frame: &PyFrame,
-    callable: PyObjectRef,
+    mut callable: PyObjectRef,
     args: &[PyObjectRef],
 ) -> PyResult {
     let _ = frame;
-    let mut func_frame = match prepare_user_call(getexecutioncontext(), callable, args, false)? {
-        PreparedUserCall::Frame(func_frame) => func_frame,
-        PreparedUserCall::Generator(generator) => return Ok(generator),
-    };
+    let mut func_frame = pyre_object::with_roots!(callable => prepare_user_call(getexecutioncontext(), callable, args, false))?;
+    // `pyframe.py PyFrame.run`.
+    if func_frame._is_generator_or_coroutine() {
+        return frame_into_generator_for_function(func_frame, callable);
+    }
     func_frame.fix_array_ptrs();
     // The caller is the executing frame: `FrameAnchor` and the
     // execution-context chain already root it, and
@@ -1999,14 +1921,15 @@ fn run_prepared_user_frame(
 /// can visit `locals_cells_stack_w`.
 pub fn call_user_function_with_ctx(
     execution_context: *const crate::PyExecutionContext,
-    callable: PyObjectRef,
+    mut callable: PyObjectRef,
     args: &[PyObjectRef],
     methodcall: bool,
 ) -> PyResult {
-    let mut func_frame = match prepare_user_call(execution_context, callable, args, methodcall)? {
-        PreparedUserCall::Frame(func_frame) => func_frame,
-        PreparedUserCall::Generator(generator) => return Ok(generator),
-    };
+    let mut func_frame = pyre_object::with_roots!(callable => prepare_user_call(execution_context, callable, args, methodcall))?;
+    // `pyframe.py PyFrame.run`.
+    if func_frame._is_generator_or_coroutine() {
+        return frame_into_generator_for_function(func_frame, callable);
+    }
     func_frame.fix_array_ptrs();
     let _callee_locals_root = crate::pyframe::FrameLocalsRoot::new(func_frame.as_mut_ptr());
     let result = eval_current_frame_raw(&mut func_frame);
@@ -2039,16 +1962,18 @@ pub fn function_call_args(func: PyObjectRef, args: &crate::argument::Arguments) 
 /// Call a user function whose scope is already bound.
 ///
 /// `pycode.py PyCode.funcrun` binds with `argument.py Arguments.parse_into_scope`
-/// and then runs the frame. Skips defaults-fill and pack_varargs.
+/// and then runs the frame. Skips defaults-fill and pack_varargs. `w_code` is
+/// the code the frame was created with: binding can run Python code that
+/// assigns `callable.__code__`.
 pub fn call_user_function_resolved(
     execution_context: *const crate::PyExecutionContext,
     mut callable: PyObjectRef,
+    w_code: PyObjectRef,
     args: &[PyObjectRef],
 ) -> PyResult {
-    let w_code = unsafe { crate::getcode(callable) };
     let w_globals = unsafe { function_get_globals_obj(callable) };
     let closure = unsafe { function_get_closure(callable) } as PyObjectRef;
-    let func_code = unsafe { crate::w_code_get_ptr(w_code as pyre_object::PyObjectRef) };
+    let func_code = unsafe { crate::w_code_get_ptr(w_code) };
     let code_ref = unsafe { &*func_code };
 
     // `baseobjspace.py createframe` takes no argument list; write locals
@@ -2789,6 +2714,26 @@ fn copy_shadow_slice(base: usize, n: usize) -> Vec<PyObjectRef> {
     out
 }
 
+/// `argument.py parse_into_scope` `except ArgErr` for a call of `func`: raise
+/// the shape error with the function's name in front, and any other error as
+/// it is.
+///
+/// [3.15-spec] `missing_arguments` and its siblings format
+/// `func->func_qualname` when they raise, after an `__eq__` in the lookup of a
+/// keyword-only default may have assigned it ↔ `PyCode.funcrun` evaluates
+/// `func.qualname` before it binds.
+pub fn funcrun_except_arg_err(func: PyObjectRef, mut err: crate::PyError) -> crate::PyError {
+    let roots = pyre_object::gc_roots::push_roots();
+    let func_slot = pyre_object::gc_roots::shadow_stack_len();
+    let func = roots.pin_root(func);
+    let err_slot = err.pin(&roots);
+    // The name of a function that never had one is allocated here.
+    let _ = unsafe { function_get_qualname_obj(func) };
+    err.reload(&roots, err_slot);
+    let fnname = unsafe { crate::function_get_qualname(roots.get(func_slot)) };
+    crate::argument::parse_into_scope_except_arg_err(&fnname, err)
+}
+
 /// `pycode.py PyCode.funcrun` writes `parse_into_scope` into
 /// `fresh_frame.locals_cells_stack_w`:
 ///
@@ -2803,9 +2748,9 @@ fn copy_shadow_slice(base: usize, n: usize) -> Vec<PyObjectRef> {
 #[majit_macros::unroll_safe]
 fn parse_into_fresh_frame(
     args: &crate::argument::Arguments,
+    func: PyObjectRef,
     w_firstarg: PyObjectRef,
     frame: &mut PyFrame,
-    fnname: &Wtf8,
     signature: &crate::gateway::Signature,
     defaults_w: &[PyObjectRef],
     w_kw_defs: PyObjectRef,
@@ -2823,7 +2768,8 @@ fn parse_into_fresh_frame(
     let defaults_base = pyre_object::gc_roots::publish_roots(defaults_w);
     let frame_ptr = frame as *mut PyFrame;
     let frame_slot = pyre_object::gc_roots::publish_roots(&[frame_ptr as PyObjectRef]);
-    pyre_object::gc_roots::normalize_roots(args_gc_slot, 6 + ndef);
+    let func_slot = pyre_object::gc_roots::publish_roots(&[func]);
+    pyre_object::gc_roots::normalize_roots(args_gc_slot, 7 + ndef);
     let defaults_w: Vec<PyObjectRef> = (0..ndef)
         .map(|i| pyre_object::gc_roots::shadow_stack_get(defaults_base + i))
         .collect();
@@ -2847,14 +2793,19 @@ fn parse_into_fresh_frame(
         let _ = pyre_object::gc_roots::pin_root(fresh_frame.locals_cells_stack_w as PyObjectRef);
         locals_slot
     };
-    args.parse_into_scope(
+    if let Err(err) = args.match_signature(
         pyre_object::gc_roots::shadow_stack_get(first_slot),
         pyre_object::gc_roots::shadow_stack_get(locals_slot) as *mut pyre_object::FixedObjectArray,
-        fnname,
         signature,
         &defaults_w,
         pyre_object::gc_roots::shadow_stack_get(kw_defs_slot),
-    )?;
+        0,
+    ) {
+        return Err(funcrun_except_arg_err(
+            pyre_object::gc_roots::shadow_stack_get(func_slot),
+            err,
+        ));
+    }
     let frame =
         unsafe { &mut *(pyre_object::gc_roots::shadow_stack_get(frame_slot) as *mut PyFrame) };
     let fresh_frame = majit_metainterp::jit::hint_fresh_virtualizable(
@@ -2942,14 +2893,10 @@ pub(crate) fn funcrun_obj(
     debug_assert!(!sig_ptr.is_null(), "PyCode._signature");
     let signature = unsafe { &*sig_ptr };
 
-    // `pycode.py PyCode.funcrun` / `funcrun_obj` pass `func.qualname` into
-    // `parse_into_scope`, so a binding TypeError is `C.m()` /
-    // `outer.<locals>.inner()` rather than the bare `co_name`. Defaults
-    // are read off the shadow stack after `arguments_from_funcrun_pins`,
-    // whose `freeze_gc_arrays` can collect (`shadowstack.py` `push_roots` /
-    // `pop_roots`: a root is reloaded after a collection point).
-    let fnname =
-        unsafe { crate::function_get_qualname(pyre_object::gc_roots::shadow_stack_get(func_slot)) };
+    // Defaults are read off the shadow stack after
+    // `arguments_from_funcrun_pins`, whose `freeze_gc_arrays` can collect
+    // (`shadowstack.py` `push_roots` / `pop_roots`: a root is reloaded after a
+    // collection point).
     let parsed = arguments_from_funcrun_pins(
         args_base,
         nargs,
@@ -2966,9 +2913,9 @@ pub(crate) fn funcrun_obj(
     // `args.parse_into_scope(..., fresh_frame.locals_cells_stack_w, ...)`.
     parse_into_fresh_frame(
         &parsed,
+        pyre_object::gc_roots::shadow_stack_get(func_slot),
         pyre_object::gc_roots::shadow_stack_get(first_slot),
         &mut *frame,
-        &fnname,
         signature,
         &defaults_w,
         pyre_object::gc_roots::shadow_stack_get(kw_defs_slot),
@@ -3865,7 +3812,7 @@ pub fn parse_builtin_signature(
         0,
     ) {
         Ok(scope) => scope,
-        Err(crate::argument::MatchSignatureError::Shape(err)) => {
+        Err(err) => {
             let names_now: Vec<PyObjectRef> = (0..nkw)
                 .map(|i| pyre_object::gc_roots::shadow_stack_get(names_base + i))
                 .collect();
@@ -3873,18 +3820,16 @@ pub fn parse_builtin_signature(
             // slot even when the call also passed an unknown or duplicate
             // keyword (`traceback(None, frame, 0, spam=1)`).
             if matches!(
-                err,
-                crate::argument::ArgErr::UnknownKwds { .. }
-                    | crate::argument::ArgErr::MultipleValues { .. }
+                err.arg_err,
+                ArgErrClass::UnknownKwds | ArgErrClass::MultipleValues
             ) && let Some(msg) =
                 clinic_first_unfilled_required(sig, fname, npos, ndef, &names_now)
             {
                 return Err(crate::PyError::type_error(msg));
             }
             if matches!(
-                err,
-                crate::argument::ArgErr::TooMany { .. }
-                    | crate::argument::ArgErr::TooManyMethod { .. }
+                err.arg_err,
+                ArgErrClass::TooMany | ArgErrClass::TooManyMethod
             ) && sig.num_argnames() == sig.posonlyargcount
                 && !sig.has_vararg()
                 && (sig.num_kwonlyargnames() > 0 || sig.has_kwarg())
@@ -3898,10 +3843,9 @@ pub fn parse_builtin_signature(
                 }
             }
             return Err(rewrite_builtin_keyword_error(
-                sig, fname, npos, &names_now, err,
+                sig, fname, npos, ndef, &names_now, err,
             ));
         }
-        Err(crate::argument::MatchSignatureError::Py(err)) => return Err(err),
     };
     Ok(scope_w)
 }
@@ -3992,7 +3936,8 @@ fn clinic_first_unfilled_required(
     None
 }
 
-/// [3.14-spec] overlay on `ArgErr` variants while they are still known.
+/// [3.14-spec] overlay on the `ArgErr` classes. The parameter each text names
+/// is found again from the call's own arguments.
 /// `parse_obj` (`argument.py`) reports `ArgErrUnknownKwds` as
 /// `takes no keyword arguments` when `posonlyargcount == num_argnames()`
 /// and `kwonlyargcount == 0`, and `ArgErrPosonlyAsKwds` as `got some
@@ -4006,29 +3951,29 @@ fn rewrite_builtin_keyword_error(
     sig: &crate::Signature,
     fname: &str,
     npos: usize,
+    ndef: usize,
     keyword_names_w: &[PyObjectRef],
-    err: crate::argument::ArgErr,
+    err: crate::PyError,
 ) -> crate::PyError {
-    match &err {
-        crate::argument::ArgErr::MultipleValues { argname } if signature_accepts_keywords(sig) => {
-            let skip = usize::from(signature_cls_constructor(sig) || signature_method_self(sig));
-            let idx = argname
-                .as_str()
-                .map(|name| sig.find_argname(name))
-                .unwrap_or(-1);
-            let pos = if idx >= 0 {
-                (idx as usize + 1).saturating_sub(skip)
-            } else {
-                1
+    let skip = usize::from(signature_cls_constructor(sig) || signature_method_self(sig));
+    match err.arg_err {
+        ArgErrClass::MultipleValues if signature_accepts_keywords(sig) => {
+            // `_match_keywords` raises at the first keyword that names a
+            // positional argument already filled.
+            let filled = sig.posonlyargcount..npos.min(sig.num_argnames());
+            let twice = keyword_names_w.iter().find_map(|&w_name| {
+                keyword_argname_index(sig, w_name).filter(|i| filled.contains(i))
+            });
+            let Some(idx) = twice else {
+                return parse_obj_except_arg_err(fname, sig, err);
             };
-            crate::PyError::type_error(crate::display::wtf8_format!(
-                format!("argument for {fname}() given by name ('"),
-                argname,
-                format!("') and position ({pos})"),
+            let name = sig.argnames[idx].as_ref();
+            let pos = (idx + 1).saturating_sub(skip);
+            crate::PyError::type_error(format!(
+                "argument for {fname}() given by name ('{name}') and position ({pos})"
             ))
         }
-        crate::argument::ArgErr::UnknownKwds { .. }
-        | crate::argument::ArgErr::PosonlyAsKwds { .. }
+        ArgErrClass::UnknownKwds | ArgErrClass::PosonlyAsKwds
             if signature_accepts_keywords(sig) =>
         {
             match first_unexpected_keyword_name(sig, keyword_names_w) {
@@ -4037,30 +3982,31 @@ fn rewrite_builtin_keyword_error(
                     name,
                     "'",
                 )),
-                None => format_parse_obj_argerr(fname, sig, err),
+                None => parse_obj_except_arg_err(fname, sig, err),
             }
         }
-        crate::argument::ArgErr::Missing {
-            missing,
-            positional: true,
-        } if !missing.is_empty() => {
+        ArgErrClass::Missing => {
             // Clinic `_PyArg_UnpackKeywords` names the first empty
             // positional-or-keyword slot (`compile() missing required
             // argument 'source' (pos 1)`). Required positional-only
-            // slots keep `ArgErrMissing.getmsg`.
-            let skip = usize::from(signature_cls_constructor(sig) || signature_method_self(sig));
-            let first = missing[0].as_str();
-            let idx = sig.find_argname(first);
-            if idx >= 0 && (idx as usize) >= sig.posonlyargcount {
-                let pos = (idx as usize + 1).saturating_sub(skip);
+            // slots keep `ArgErrMissing.getmsg`, and so does a missing
+            // keyword-only argument, when no positional one is.
+            let required = sig.num_argnames().saturating_sub(ndef);
+            let first_missing = (npos..required).find(|&i| {
+                !keyword_names_w
+                    .iter()
+                    .any(|&w_name| keyword_argname_index(sig, w_name) == Some(i))
+            });
+            let Some(idx) = first_missing else {
+                return parse_obj_except_arg_err(fname, sig, err);
+            };
+            if idx >= sig.posonlyargcount {
+                let first = sig.argnames[idx].as_ref();
+                let pos = (idx + 1).saturating_sub(skip);
                 crate::PyError::type_error(format!(
                     "{fname}() missing required argument '{first}' (pos {pos})"
                 ))
-            } else if signature_cls_constructor(sig)
-                && idx >= 0
-                && (idx as usize) < sig.posonlyargcount
-                && !sig.has_vararg()
-            {
+            } else if signature_cls_constructor(sig) && !sig.has_vararg() {
                 // Clinic `_PyArg_UnpackKeywords` with minpos == maxpos:
                 // `ContextVar()` is "takes exactly 1 positional argument
                 // (0 given)". Required pos-or-kw slots keep the named
@@ -4072,29 +4018,20 @@ fn rewrite_builtin_keyword_error(
                     "{fname}() takes exactly {n} positional {argword} ({m} given)"
                 ))
             } else {
-                format_parse_obj_argerr(fname, sig, err)
+                parse_obj_except_arg_err(fname, sig, err)
             }
         }
-        _ => format_parse_obj_argerr(fname, sig, err),
+        _ => parse_obj_except_arg_err(fname, sig, err),
     }
 }
 
-/// `Arguments.parse_obj` TypeError text for an `ArgErr`.
-fn format_parse_obj_argerr(
-    fname: &str,
-    sig: &crate::Signature,
-    err: crate::argument::ArgErr,
-) -> crate::PyError {
-    if let crate::argument::ArgErr::UnknownKwds { .. } = &err
-        && sig.num_posonlyargnames() == sig.num_argnames()
-        && sig.num_kwonlyargnames() == 0
-    {
-        return crate::PyError::type_error(format!("{fname}() takes no keyword arguments"));
-    }
-    crate::PyError::type_error(crate::display::wtf8_format!(
-        format!("{fname}() "),
-        err.getmsg_wtf8()
-    ))
+/// Index of the positional argument a keyword fills. A positional-only name
+/// is not one (`_match_keywords`).
+fn keyword_argname_index(sig: &crate::Signature, w_name: PyObjectRef) -> Option<usize> {
+    let idx = sig.find_argname(keyword_name_utf8(&keyword_name_text(w_name))?);
+    usize::try_from(idx)
+        .ok()
+        .filter(|&i| i >= sig.posonlyargcount)
 }
 
 fn first_unexpected_keyword_name(
@@ -4102,16 +4039,8 @@ fn first_unexpected_keyword_name(
     keyword_names_w: &[PyObjectRef],
 ) -> Option<Wtf8Buf> {
     for &w_name in keyword_names_w {
-        let text = keyword_name_text(w_name);
-        match keyword_name_utf8(&text) {
-            Some(name) => {
-                let idx = sig.find_argname(name);
-                if idx >= 0 && (idx as usize) >= sig.posonlyargcount {
-                    continue;
-                }
-                return Some(text);
-            }
-            None => return Some(text),
+        if keyword_argname_index(sig, w_name).is_none() {
+            return Some(keyword_name_text(w_name));
         }
     }
     None
@@ -4912,55 +4841,6 @@ pub fn call_with_kwargs_in_ctx_impl(
                     }
                 }
             }
-            // Fill keyword-only defaults from __kwdefaults__ dict.
-            // function.py Function._apply_defaults — kw-only args take their
-            // defaults from the kwdefaults dict by name lookup.
-            let nkwonly = code.kwonlyarg_count as usize;
-            // The defaults lookup can run a key's `__eq__`, and `w_tuple_new` /
-            // `store_collected_keyword` allocate; pin `w_code` across them.
-            let w_code_slot = pyre_object::gc_roots::shadow_stack_len();
-            let _ = pyre_object::gc_roots::pin_root(w_code);
-            if nkwonly > 0 {
-                let kwdefaults = unsafe { crate::function_get_kwdefaults(current_callable()) };
-                // A dict subclass keeps its entries in a backing dict; read that
-                // storage, so its `__getitem__` / `__missing__` never runs.
-                let backing = if kwdefaults.is_null() {
-                    kwdefaults
-                } else {
-                    crate::type_methods::resolve_dict_backing(kwdefaults)
-                };
-                let backing_slot = pyre_object::gc_roots::shadow_stack_len();
-                let _ = pyre_object::gc_roots::pin_root(backing);
-                // A missing positional is reported before `func_kwdefaults` is
-                // read, so a colliding key's `__eq__` cannot preempt it.
-                let missing_pos = (0..n_pos_params).any(|pi| {
-                    pyre_object::gc_roots::shadow_stack_get(bound_root_base + pi).is_null()
-                });
-                if !missing_pos && !pyre_object::gc_roots::shadow_stack_get(backing_slot).is_null()
-                {
-                    for ki in 0..nkwonly {
-                        let slot = n_pos_params + ki;
-                        if slot < result.len()
-                            && pyre_object::gc_roots::shadow_stack_get(bound_root_base + slot)
-                                .is_null()
-                        {
-                            match unsafe {
-                                pyre_object::dictmultiobject::w_dict_getitem_str_checked(
-                                    pyre_object::gc_roots::shadow_stack_get(backing_slot),
-                                    code.varnames[slot].as_str(),
-                                )
-                            } {
-                                Ok(Some(v)) => set_bound(slot, v),
-                                Ok(None) => {}
-                                Err(_) => {
-                                    return Err(crate::baseobjspace::take_pending_hash_error());
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
             // `argument.py:302-338` — missing-required after defaults fill.
             let mut missing_positional: Vec<&str> = Vec::new();
             for pi in 0..n_pos_params {
@@ -4972,6 +4852,48 @@ pub fn call_with_kwargs_in_ctx_impl(
                 return Err(binding_error(crate::PyError::type_error(
                     format_missing_err(&fname, &missing_positional, true),
                 )));
+            }
+            // The defaults lookup can run a key's `__eq__`, and `w_tuple_new` /
+            // `store_collected_keyword` allocate; pin `w_code` across them.
+            let w_code_slot = pyre_object::gc_roots::shadow_stack_len();
+            let _ = pyre_object::gc_roots::pin_root(w_code);
+            // [3.15-spec] `Python/ceval.c initialize_locals` raises
+            // `missing_arguments` for positionals before it reads
+            // `func_kwdefaults`, so the fill below follows that raise, as in
+            // `_match_signature`.
+            //
+            // `w_def = self.space.finditem_str(w_kw_defs, name)`
+            // (argument.py `_match_signature`), read from the dict's storage as
+            // `fill_user_function_args` does: a dict subclass `__getitem__` /
+            // `__missing__` is never dispatched, while an error from a colliding
+            // key's `__eq__` propagates.
+            let nkwonly = code.kwonlyarg_count as usize;
+            let kwdefaults = unsafe { crate::function_get_kwdefaults(current_callable()) };
+            if nkwonly > 0 && !kwdefaults.is_null() {
+                let backing_slot = pyre_object::gc_roots::shadow_stack_len();
+                let _ = pyre_object::gc_roots::pin_root(crate::type_methods::resolve_dict_backing(
+                    kwdefaults,
+                ));
+                if !pyre_object::gc_roots::shadow_stack_get(backing_slot).is_null() {
+                    for ki in 0..nkwonly {
+                        let slot = n_pos_params + ki;
+                        if !pyre_object::gc_roots::shadow_stack_get(bound_root_base + slot)
+                            .is_null()
+                        {
+                            continue;
+                        }
+                        match unsafe {
+                            pyre_object::dictmultiobject::w_dict_getitem_str_checked(
+                                pyre_object::gc_roots::shadow_stack_get(backing_slot),
+                                code.varnames[slot].as_str(),
+                            )
+                        } {
+                            Ok(Some(v)) => set_bound(slot, v),
+                            Ok(None) => {}
+                            Err(_) => return Err(crate::baseobjspace::take_pending_hash_error()),
+                        }
+                    }
+                }
             }
             let mut missing_kwonly: Vec<&str> = Vec::new();
             for ki in 0..nkwonly {

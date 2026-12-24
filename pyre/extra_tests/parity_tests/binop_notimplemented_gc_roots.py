@@ -1,4 +1,4 @@
-# pyre-check: pypy-diverges: pins 3.14's "can't multiply sequence by non-int"; pypy3 reports "unsupported operand type(s) for *"
+# pyre-check: pypy-diverges[AssertionError]: pins 3.14's "can't multiply sequence by non-int"; pypy3 reports "unsupported operand type(s) for *"
 # CPython-suite gap: no test returns NotImplemented from a dunder that collects.
 # parity-tests reason: this is a pyre/PyPy moving-GC root-liveness regression.
 
@@ -61,8 +61,10 @@ for _ in range(10):
     mapping = {"a": 1}
     try:
         mapping |= Reflected()
-    except TypeError:
-        pass
+    except TypeError as exc:
+        assert "not iterable" in str(exc), exc
+    else:
+        raise AssertionError("dict |= Reflected() should not succeed")
     assert mapping == {"a": 1}, mapping
 
 print("OK")

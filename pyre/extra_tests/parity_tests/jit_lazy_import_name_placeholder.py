@@ -1,4 +1,4 @@
-# pyre-check: pypy-diverges: PyPy 3.11 has no PEP 810 lazy imports.
+# pyre-check: pypy-diverges[AttributeError]: PyPy 3.11 has no PEP 810 lazy imports.
 # CPython-suite gap: test_lazy_import does not compile a module-level IMPORT_NAME
 # / IMPORT_FROM loop under sys.set_lazy_imports("all") at a low JIT threshold.
 # parity-tests reason: traced IMPORT_NAME with flags bit 2 clear on a

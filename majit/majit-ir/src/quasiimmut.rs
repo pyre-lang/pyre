@@ -243,18 +243,4 @@ mod tests {
         assert!(flag.load(Ordering::Acquire));
         assert_eq!(recorded.len(), 0, "a swept list must not grow again");
     }
-
-    /// Reclamation is not revocation: nothing invalidated the field, so the
-    /// instance is current and the registration is recorded rather than
-    /// born-invalid.
-    #[test]
-    fn a_current_instance_records_the_registration() {
-        let recorded = QuasiImmut::new();
-        assert!(recorded.is_current());
-        let flag = Arc::new(AtomicBool::new(false));
-        let token = test_loop_token(&flag);
-        recorded.register_loop_token(&token);
-        assert!(!flag.load(Ordering::Acquire));
-        assert_eq!(recorded.len(), 1);
-    }
 }

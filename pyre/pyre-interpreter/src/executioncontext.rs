@@ -2088,7 +2088,7 @@ impl ExecutionContext {
         frame: *mut PyFrame,
     ) -> Result<(), crate::PyError> {
         let frame = self.bytecode_only_trace(frame)?;
-        if self.actionflag.get_ticker() < 0 {
+        if space_get_ticker() < 0 {
             // executioncontext.py — `if actionflag.get_ticker()
             // < 0: actionflag.action_dispatcher(self, frame)`.  Routed
             // through the same residual boundary as `bytecode_trace` so a

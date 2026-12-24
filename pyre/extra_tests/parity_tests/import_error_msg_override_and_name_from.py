@@ -10,7 +10,7 @@
 # parses `name_from` into the typed slot; `W_ImportError.descr_init` has
 # no such keyword.
 #
-# pyre-check: pypy-diverges: pypy3 answers `str(e) == "m"` after
+# pyre-check: pypy-diverges[AssertionError]: pypy3 answers `str(e) == "m"` after
 # `e.msg = "other"` because `W_BaseException.descr_str` ignores `w_msg`,
 # and `'name_from' is an invalid keyword argument for ImportError`.
 class Msg(str):

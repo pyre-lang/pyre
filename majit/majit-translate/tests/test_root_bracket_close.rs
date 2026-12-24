@@ -3153,80 +3153,51 @@ fn publish_code_w_globals_has_no_cast_int_to_ptr() {
         interpreter.set_root_stack_effects(vec![object.crate_name().to_string()], touching);
         let context = LowerContext::new(interpreter);
         let graph = lower_fun(interpreter, &context, "publish_code_w_globals");
-        for op in graph.blocks.iter().flat_map(|b| &b.operations) {
-            match &op.kind {
-                OpKind::UnaryOp { op, .. } if op == "cast_int_to_ptr" => {
-                    panic!(
-                        "publish_code_w_globals must not emit cast_int_to_ptr; dump={}",
-                        graph.dump()
-                    );
-                }
+        let ops: Vec<_> = graph.blocks.iter().flat_map(|b| &b.operations).collect();
+        assert!(
+            calls_to(&graph, "cast_int_to_ptr") == 0
+                && !ops.iter().any(
+                    |op| matches!(&op.kind, OpKind::UnaryOp { op, .. } if op == "cast_int_to_ptr")
+                ),
+            "no cast_int_to_ptr: {}",
+            graph.dump()
+        );
+        let cas_args: Vec<_> = ops
+            .iter()
+            .filter_map(|op| match &op.kind {
                 OpKind::Call {
                     target: CallTarget::FunctionPath { segments, .. },
+                    args,
                     ..
-                } if segments.last().is_some_and(|s| s == "cast_int_to_ptr") => {
-                    panic!(
-                        "publish_code_w_globals must not call cast_int_to_ptr; dump={}",
-                        graph.dump()
-                    );
+                } if segments
+                    .last()
+                    .is_some_and(|leaf| leaf == "publish_quasi_immut_cas") =>
+                {
+                    Some(args)
                 }
-                _ => {}
-            }
-        }
-        let mut cas_arg_lens = Vec::new();
-        for op in graph.blocks.iter().flat_map(|b| &b.operations) {
-            let OpKind::Call {
-                target: CallTarget::FunctionPath { segments, .. },
-                args,
-                ..
-            } = &op.kind
-            else {
-                continue;
-            };
-            if segments
-                .last()
-                .is_some_and(|s| s == "publish_quasi_immut_cas")
-            {
-                cas_arg_lens.push(args.len());
-                let n_const = args
-                    .iter()
-                    .filter(|a| matches!(a, LinkArg::Const(_)))
-                    .count();
-                assert_eq!(
-                    n_const, 0,
-                    "offset words must be Variables so call_arg_vars keeps them; args={args:?}"
-                );
-            }
-        }
-        assert_eq!(
-            cas_arg_lens.as_slice(),
-            [5].as_slice(),
-            "publish_quasi_immut_cas keeps owner, two offsets, expected, value; dump={}",
-            graph.dump()
+                _ => None,
+            })
+            .collect();
+        // Offset words are Variables, so `call_arg_vars` keeps them.
+        assert!(
+            matches!(cas_args[..], [args] if args.len() == 5
+                && args.iter().all(|arg| matches!(arg, LinkArg::Value(_)))),
+            "owner, two offsets, expected, value: {cas_args:?}"
         );
         let object_ctx = LowerContext::new(object);
         let callee = lower_fun(object, &object_ctx, "publish_quasi_immut_cas");
-        let start = callee.block(callee.startblock);
-        let classes: String = start
-            .operations
-            .iter()
-            .take_while(|op| matches!(op.kind, OpKind::Input { .. }))
-            .filter_map(|op| match &op.kind {
+        let formals = callee.block(callee.startblock).operations.iter();
+        let classes: String = formals
+            .map_while(|op| match &op.kind {
                 OpKind::Input { ty, .. } => Some(match ty {
                     ValueType::Int | ValueType::Bool | ValueType::Unsigned => 'i',
                     ValueType::Ref(_) | ValueType::Str | ValueType::StringBuilder => 'r',
-                    ValueType::Float => 'f',
-                    other => panic!("unexpected formal type {other:?}"),
+                    _ => '?',
                 }),
                 _ => None,
             })
             .collect();
-        assert_eq!(
-            classes,
-            "riirr",
-            "publish_quasi_immut_cas formals are r,i,i,r,r; dump={}",
-            callee.dump()
-        );
+        assert_eq!(classes, "riirr", "callee formals: {}", callee.dump());
     });
 }
 

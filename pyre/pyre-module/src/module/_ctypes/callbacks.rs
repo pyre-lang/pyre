@@ -11,155 +11,100 @@ mod imp {
     use majit_rlib::rffi::{INT, VOIDP};
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
+    /// Reserved instance-dict key holding the [`W_CallbackPtr`] of a callback.
     const THUNK_KEY: &str = "_thunk";
 
-    struct ThunkUserdata {
-        /// GC-rooted slot holding `*mut Weakref` to the owning `CFuncPtr`.
-        slot: *mut usize,
+    /// `_rawffi/callback.py W_CallbackPtr`: the garbage-collected owner of a
+    /// callback thunk, and the userdata of its closure.  The instance dict is
+    /// its only referrer, so the thunk lives as long as the function does,
+    /// resurrection by a subclass `__del__` included.
+    ///
+    /// The callable and the types are those the thunk was built with
+    /// (`_ctypes_alloc_callback`).  `argtypes` and `restype` assigned to the
+    /// function later describe calls made through it, not the C caller.
+    ///
+    /// The closure holds the address of this object, which is therefore
+    /// allocated non-moving.
+    #[pyre_interpreter::pyre_class("_rawffi.CallbackPtr")]
+    #[derive(Default)]
+    pub struct W_CallbackPtr {
+        w_callable: PyObjectRef,
+        /// Tuple of the argument types.
+        w_argtypes: PyObjectRef,
+        /// The result type, null when the function type declares none.
+        w_restype: PyObjectRef,
+        /// The string a `c_char_p` / `c_wchar_p` result points to.
+        w_result: PyObjectRef,
+        flags: i64,
+        thunk: *mut CallbackThunk,
         result_width: usize,
     }
 
-    struct StoredThunk {
-        // Held for their Drop: the thunk's closure calls back with
-        // `userdata` until both are freed together.
-        #[expect(dead_code)]
-        thunk: CallbackThunk,
-        #[expect(dead_code)]
-        userdata: Box<ThunkUserdata>,
-        slot: Box<usize>,
-        rooted: bool,
-    }
-
-    impl Drop for StoredThunk {
-        fn drop(&mut self) {
-            if self.rooted {
-                let slot_ptr =
-                    std::ptr::from_mut(&mut *self.slot).cast::<pyre_object::gc_hook::GCREF>();
-                pyre_object::gc_hook::try_gc_remove_root(slot_ptr);
-                self.rooted = false;
-            }
-        }
-    }
-
-    /// Owns a `try_gc_add_root` registration on `slot` until the thunk is
-    /// stored, or until construction fails.  `W_CallbackPtr.__init__` builds
-    /// the weak association before libffi prep; prep enters
-    /// `before_external_block`, so another thread can collect while the
-    /// Weakref lives only in this box.
-    struct ThunkRootGuard {
-        slot: *mut pyre_object::gc_hook::GCREF,
-        rooted: bool,
-    }
-
-    impl Drop for ThunkRootGuard {
-        fn drop(&mut self) {
-            if self.rooted {
-                pyre_object::gc_hook::try_gc_remove_root(self.slot);
-                self.rooted = false;
-            }
+    /// `Closure.__del__`: free the closure and its cif.  Dropping the thunk
+    /// neither allocates nor calls back into Python.
+    ///
+    /// # Safety
+    /// `obj` must be a GC-dead [`W_CallbackPtr`].
+    pub unsafe fn w_callbackptr_dealloc(obj: PyObjectRef) {
+        if let Some(this) = W_CallbackPtr::from_obj(obj)
+            && !this.thunk.is_null()
+        {
+            let thunk = std::mem::replace(&mut this.thunk, std::ptr::null_mut());
+            unsafe { drop(Box::from_raw(thunk)) };
         }
     }
 
     pub(super) fn build_thunk(
         obj: PyObjectRef,
+        callable: PyObjectRef,
     ) -> Result<Option<usize>, pyre_interpreter::PyError> {
         let _roots = pyre_object::gc_roots::push_roots();
-        let obj_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(obj);
+        let obj_slot = pyre_object::gc_roots::pin_roots(&[obj, callable]);
         let current_obj = || pyre_object::gc_roots::shadow_stack_get(obj_slot);
         let argtypes = funcptr::resolve_argtypes(current_obj()).unwrap_or_default();
         let argtypes_slot = pyre_object::gc_roots::pin_roots(&argtypes);
         let ffi_arg_types = (0..argtypes.len())
             .map(|i| ffi_type_for_arg(pyre_object::gc_roots::shadow_stack_get(argtypes_slot + i)))
             .collect::<Result<Vec<_>, _>>()?;
-        let restype =
-            funcptr::resolve_restype(current_obj()).map_err(|_| invalid_callback_result_type())?;
+        let w_argtypes = pyre_object::w_tuple_new(
+            (0..argtypes.len())
+                .map(|i| pyre_object::gc_roots::shadow_stack_get(argtypes_slot + i))
+                .collect(),
+        );
+        let w_restype = funcptr::restype_obj(current_obj()).unwrap_or(pyre_object::PY_NULL);
+        let types_slot = pyre_object::gc_roots::pin_roots(&[w_argtypes, w_restype]);
+        let restype = funcptr::ret_of(pyre_object::gc_roots::shadow_stack_get(types_slot + 1))
+            .map_err(|_| invalid_callback_result_type())?;
         let ffi_res_type = ffi_type_for_ret(&restype)?;
         let result_width = ffi_result_slot_width(&restype);
-        let flags = funcptr::funcptr_flags(current_obj()) as INT;
+        let flags = funcptr::funcptr_flags(current_obj());
 
-        let wref = unsafe { pyre_object::weakref::w_weakref_new(current_obj()) };
-        let mut slot = Box::new(wref as usize);
-        let slot_ptr = std::ptr::from_mut(&mut *slot).cast::<usize>();
-        let rooted = unsafe {
-            pyre_object::gc_hook::try_gc_add_root(slot_ptr.cast::<pyre_object::gc_hook::GCREF>())
-        };
-        let guard = ThunkRootGuard {
-            slot: slot_ptr.cast::<pyre_object::gc_hook::GCREF>(),
-            rooted,
-        };
-
-        let userdata = Box::new(ThunkUserdata {
-            slot: slot_ptr,
+        let w_thunk = W_CallbackPtr::allocate_stable(W_CallbackPtr {
+            flags,
             result_width,
+            ..Default::default()
         });
-        let additional_arg = std::ptr::from_ref(&*userdata) as isize;
+        if w_thunk.is_null() {
+            return Err(pyre_interpreter::PyError::memory_error(""));
+        }
+        let w_thunk = pyre_object::gc_roots::pin_root(w_thunk);
         let thunk = CallbackThunk::new(
             ffi_arg_types,
             ffi_res_type,
             thunk_user_callback,
-            additional_arg,
-            flags,
+            w_thunk as isize,
+            flags as INT,
         )
         .map_err(map_libffi_error)?;
         let code = thunk.code_ptr();
-        let rooted = guard.rooted;
-        std::mem::forget(guard);
-
-        let stored = Box::new(StoredThunk {
-            thunk,
-            userdata,
-            slot,
-            rooted,
-        });
-        let stored_ptr = Box::into_raw(stored) as usize;
-        store_thunk_ptr(current_obj(), stored_ptr)?;
-        pyre_interpreter::executioncontext::register_finalizer(current_obj());
+        let this = W_CallbackPtr::from_obj(w_thunk).expect("allocated as W_CallbackPtr");
+        this.thunk = Box::into_raw(Box::new(thunk));
+        this.w_callable = pyre_object::gc_roots::shadow_stack_get(obj_slot + 1);
+        this.w_argtypes = pyre_object::gc_roots::shadow_stack_get(types_slot);
+        this.w_restype = pyre_object::gc_roots::shadow_stack_get(types_slot + 1);
+        pyre_object::gc_hook::try_gc_write_barrier_managed(w_thunk.cast());
+        funcptr::store_native_owner(current_obj(), THUNK_KEY, w_thunk)?;
         Ok(Some(code))
-    }
-
-    pub(super) fn thunk_ptr(obj: PyObjectRef) -> Option<usize> {
-        let stored = funcptr::instance_get(obj, THUNK_KEY)?;
-        if !unsafe { pyre_object::is_int(stored) } {
-            return None;
-        }
-        let ptr = unsafe { pyre_object::w_int_get_value(stored) } as usize;
-        (ptr != 0).then_some(ptr)
-    }
-
-    pub(super) fn free_thunk(obj: PyObjectRef) {
-        let _roots = pyre_object::gc_roots::push_roots();
-        let obj_slot = _roots.pin_roots(&[obj]);
-        let Some(ptr) = thunk_ptr(_roots.get(obj_slot)) else {
-            return;
-        };
-        funcptr::clear_thunk_ptr(_roots.get(obj_slot));
-        unsafe { drop(Box::from_raw(ptr as *mut StoredThunk)) };
-    }
-
-    fn store_thunk_ptr(obj: PyObjectRef, ptr: usize) -> Result<(), pyre_interpreter::PyError> {
-        let _roots = pyre_object::gc_roots::push_roots();
-        let obj_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(obj);
-        let w_ptr = pyre_object::w_int_new(ptr as i64);
-        let ptr_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(w_ptr);
-        let d = pyre_interpreter::baseobjspace::getdict_native(
-            pyre_object::gc_roots::shadow_stack_get(obj_slot),
-        );
-        if d.is_null() {
-            return Err(pyre_interpreter::PyError::type_error(
-                "CFuncPtr instance has no instance dict",
-            ));
-        }
-        unsafe {
-            pyre_object::w_dict_setitem_str(
-                d,
-                THUNK_KEY,
-                pyre_object::gc_roots::shadow_stack_get(ptr_slot),
-            )
-        };
-        Ok(())
     }
 
     fn map_libffi_error(err: LibFFIError) -> pyre_interpreter::PyError {
@@ -250,64 +195,53 @@ mod imp {
 
     unsafe fn thunk_user_callback(args: VOIDPP, result: VOIDP, userdata: *mut UserData) {
         let addarg = unsafe { (*userdata).addarg };
-        let userdata = unsafe { &*(addarg as *const ThunkUserdata) };
-        if userdata.result_width != 0 {
-            unsafe { std::ptr::write_bytes(result.cast::<u8>(), 0, userdata.result_width) };
+        let result_width = unsafe { (*(addarg as *const W_CallbackPtr)).result_width };
+        if result_width != 0 {
+            unsafe { std::ptr::write_bytes(result.cast::<u8>(), 0, result_width) };
         }
         let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
-            thunk_callback_inner(result, args as *const *const c_void, userdata)
+            thunk_callback_inner(result, args as *const *const c_void, addarg as PyObjectRef)
         }));
     }
 
     const _: UserCallback = thunk_user_callback;
 
+    /// The pinned `w_thunk` as its struct.  The collector updates the fields, so
+    /// no borrow is held across an allocation.
+    fn thunk_ref<'a>(w_thunk: PyObjectRef) -> &'a mut W_CallbackPtr {
+        W_CallbackPtr::from_obj(w_thunk).expect("the userdata of a closure is a W_CallbackPtr")
+    }
+
     unsafe fn thunk_callback_inner(
         result: VOIDP,
         args: *const *const c_void,
-        userdata: &ThunkUserdata,
+        w_thunk: PyObjectRef,
     ) {
-        let wref = unsafe { *userdata.slot } as *const pyre_object::weakref::Weakref;
-        let obj = unsafe { pyre_object::weakref::w_weakref_deref(wref) };
-        if obj.is_null() {
-            return;
-        }
         let _roots = pyre_object::gc_roots::push_roots();
-        let obj_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(obj);
-        let current_obj = || pyre_object::gc_roots::shadow_stack_get(obj_slot);
-        let flags = funcptr::funcptr_flags(current_obj());
+        // The callable can drop the instance dict, the only referrer of the
+        // `W_CallbackPtr` whose closure is running, so it stays pinned.
+        let _ = pyre_object::gc_roots::pin_root(w_thunk);
+        let flags = thunk_ref(w_thunk).flags;
         let use_errno = flags & funcptr::FUNCFLAG_USE_ERRNO != 0;
         let use_last_error = flags & funcptr::FUNCFLAG_USE_LASTERROR != 0;
-        let call_result = match decode_args(current_obj(), args) {
+        let call_result = match decode_args(thunk_ref(w_thunk).w_argtypes, args) {
             Ok(decoded) => {
                 callproc::with_callback_errno_preserved(use_errno, use_last_error, || {
-                    let callable = funcptr::instance_get(current_obj(), funcptr::CALLABLE_KEY)
-                        .ok_or_else(|| {
-                            pyre_interpreter::PyError::type_error("callback has no callable")
-                        })?;
-                    let _ = pyre_object::gc_roots::pin_root(callable);
-                    let callable_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
                     pyre_interpreter::call::call_function_impl_result(
-                        pyre_object::gc_roots::shadow_stack_get(callable_slot),
+                        thunk_ref(w_thunk).w_callable,
                         &decoded,
                     )
                 })
             }
             Err(error) => Err(error),
         };
-        let written = match funcptr::callback_result(current_obj(), call_result) {
-            Ok(value) => {
-                let _ = pyre_object::gc_roots::pin_root(value);
-                let value_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-                write_result(
-                    current_obj(),
-                    pyre_object::gc_roots::shadow_stack_get(value_slot),
-                    result,
-                )
+        let value = match call_result {
+            Ok(value) => value,
+            Err(error) => {
+                funcptr::ignore_python_callback_exception(error, thunk_ref(w_thunk).w_callable)
             }
-            Err(error) => Err(error),
         };
-        if let Err(mut error) = written {
+        if let Err(mut error) = write_result(w_thunk, value, result) {
             error.write_unraisable_with_traceback(
                 pyre_object::w_none(),
                 rustpython_wtf8::Wtf8::new("while converting result of ctypes callback function"),
@@ -319,14 +253,16 @@ mod imp {
     }
 
     fn decode_args(
-        obj: PyObjectRef,
+        w_argtypes: PyObjectRef,
         args: *const *const c_void,
     ) -> Result<Vec<PyObjectRef>, pyre_interpreter::PyError> {
-        let argtypes = funcptr::resolve_argtypes(obj).unwrap_or_default();
-        let argtypes_slot = pyre_object::gc_roots::pin_roots(&argtypes);
-        let mut decoded_slots = Vec::with_capacity(argtypes.len());
-        for i in 0..argtypes.len() {
-            let at = pyre_object::gc_roots::shadow_stack_get(argtypes_slot + i);
+        let argtypes_slot = pyre_object::gc_roots::pin_roots(&[w_argtypes]);
+        let count = unsafe { pyre_object::w_tuple_len(w_argtypes) };
+        let mut decoded_slots = Vec::with_capacity(count);
+        for i in 0..count {
+            let w_argtypes = pyre_object::gc_roots::shadow_stack_get(argtypes_slot);
+            let at = unsafe { pyre_object::w_tuple_getitem(w_argtypes, i as i64) }
+                .expect("an index below the length");
             let p = unsafe { *args.add(i) };
             {
                 let value = decode_arg(at, p)?;
@@ -391,14 +327,20 @@ mod imp {
     }
 
     fn write_result(
-        mut obj: PyObjectRef,
+        w_thunk: PyObjectRef,
         mut value: PyObjectRef,
         result: *mut c_void,
     ) -> Result<(), pyre_interpreter::PyError> {
-        match pyre_object::with_roots!(obj, value => funcptr::resolve_restype(obj))? {
+        match pyre_object::with_roots!(value => funcptr::ret_of(thunk_ref(w_thunk).w_restype))? {
             funcptr::Ret::Void => Ok(()),
             funcptr::Ret::Code(c) => {
-                let bytes = cdata::encode_value_into(&c, value, obj, "result")?;
+                let bytes = if let Some(w_string) = cdata::null_terminated_copy(&c, value) {
+                    thunk_ref(w_thunk).w_result = w_string;
+                    pyre_object::gc_hook::try_gc_write_barrier_managed(w_thunk.cast());
+                    cdata::encode_string_address(&c, w_string, false)?
+                } else {
+                    cdata::encode_value(&c, value)?
+                };
                 let ret = funcptr::Ret::Code(c);
                 let n = bytes.len().min(ffi_result_width(&ret));
                 unsafe {
@@ -417,20 +359,13 @@ mod imp {
     }
 }
 
-/// Build a C-callable thunk for the callback `CFuncPtr` instance `obj` and
-/// return its code address.
-pub(super) fn build_thunk(obj: PyObjectRef) -> Result<Option<usize>, pyre_interpreter::PyError> {
-    imp::build_thunk(obj)
+/// Build a C-callable thunk that calls `callable` for the `CFuncPtr` instance
+/// `obj` and return its code address.
+pub(super) fn build_thunk(
+    obj: PyObjectRef,
+    callable: PyObjectRef,
+) -> Result<Option<usize>, pyre_interpreter::PyError> {
+    imp::build_thunk(obj, callable)
 }
 
-/// `CThunkObject_dealloc` / `W_CallbackPtr.free` — drop the thunk owned by
-/// `obj`.
-pub(super) fn free_thunk(obj: PyObjectRef) {
-    imp::free_thunk(obj)
-}
-
-/// Whether `obj` still owns a callback thunk (`CFuncPtr.__del__` tests
-/// `isinstance(self._ptr, _rawffi.CallbackPtr)`).
-pub(super) fn has_thunk(obj: PyObjectRef) -> bool {
-    imp::thunk_ptr(obj).is_some()
-}
+pub(super) use imp::{W_CallbackPtr, w_callbackptr_dealloc};

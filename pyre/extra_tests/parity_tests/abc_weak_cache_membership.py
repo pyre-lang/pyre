@@ -1,4 +1,4 @@
-# pyre-check: pypy-diverges: pins 3.14's "cannot use ... as a set element" (pypy3 reports only "unhashable type")
+# pyre-check: pypy-diverges[AssertionError]: pins 3.14's "cannot use ... as a set element" (pypy3 reports only "unhashable type")
 # and 3.15's collection markers (pypy3 matches an unregistered `__getitem__` class as a sequence)
 # CPython-suite gap: `test_abc` asks membership only through classes whose
 # caches it never inspects, so it covers neither the empty-collection answer,
@@ -16,11 +16,10 @@
 # a class as registered when it is not, and a probe that answers and then
 # re-asks evaluates an observable `__hash__` twice.
 #
-# The last three arms name a collection this implementation spells as a class
-# attribute; where it is not spellable there is nothing to replace and the arm
-# does not apply.
+# The arms that replace a collection do not run on the reference.
 import _abc
 import gc
+import sys
 import weakref
 from abc import ABCMeta
 
@@ -394,7 +393,7 @@ unweakreferenceable_class_reaches_the_subclass_check()
 a_raising_hash_runs_once()
 a_raising_hash_names_a_set_element()
 a_collected_entry_stops_matching()
-if hasattr(ABCMeta('_Probe', (), {}), '_abc_cache'):
+if sys.implementation.name != 'cpython':
     rebound_collection_is_consulted()
     replaced_data_is_consulted()
     a_data_subclass_keeps_its_override()

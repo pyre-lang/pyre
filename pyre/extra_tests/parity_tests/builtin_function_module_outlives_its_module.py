@@ -1,4 +1,4 @@
-# pyre-check: pypy-diverges: ObjSpace.finish does not run a __main__ global's __del__, so the child prints no del_* lines; PyPy also runs no __del__ for an object held in a module-level list at shutdown
+# pyre-check: pypy-diverges[AssertionError]: ObjSpace.finish does not run a __main__ global's __del__, so the child prints no del_* lines; PyPy also runs no __del__ for an object held in a module-level list at shutdown
 # CPython-suite gap: `test_pickle` reaches this only by accident.  Its
 # `load_tests` runs `doctest.DocTestSuite(pickle)`, which hashes
 # `struct.pack.__module__` long after `_struct` may have been dropped from

@@ -1,6 +1,6 @@
 # pyre-check: requires-modules=math,resource
 # pyre-check: platforms=linux,darwin
-# pyre-check: pypy-diverges: pypy3 implements 3.11, which has none of these 3.15 additions
+# pyre-check: pypy-diverges[AttributeError]: pypy3 implements 3.11, which has none of these 3.15 additions
 # CPython-suite gap: test_math, test_resource, test_sys and test_traceback cover
 # the pieces separately; this fixture pins the combined 3.15 surface.
 # parity-tests reason: 3.15 adds math.isnormal/issubnormal/signbit/fmax/fmin,
@@ -42,7 +42,8 @@ for x, y in pairs:
     for name, fn in (("fmax", math.fmax), ("fmin", math.fmin)):
         r = fn(x, y)
         if r == 0.0:
-            print(name, repr(r), math.copysign(1, r))
+            # The sign is implementation-defined for zeros of unequal sign.
+            print(name, "zero")
         else:
             print(name, repr(r))
 try:

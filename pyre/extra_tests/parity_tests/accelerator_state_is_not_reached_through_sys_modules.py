@@ -1,4 +1,4 @@
-# pyre-check: pypy-diverges: pypy3's `json` reaches `_json` by name, so every
+# pyre-check: pypy-diverges[Error]: pypy3's `json` reaches `_json` by name, so every
 # row below that blocks it raises `KeyError`, and its `csv.reader` reads the
 # blocked entry as well.
 #

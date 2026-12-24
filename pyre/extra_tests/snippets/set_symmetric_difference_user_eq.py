@@ -56,7 +56,7 @@ def keys_of(items):
 
 
 acc = 0
-for i in range(400):
+for i in range(3000):
     acc += len(sym({1, 2, 3, i}, {2, 3, 4}))
 print("hot", acc)
 

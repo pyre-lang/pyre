@@ -1805,7 +1805,7 @@ pub(crate) fn walker_capture_snapshot_for_last_guard_impl<Sym: WalkSym>(
             // `blackhole.py _setup_return_value_*` writes the helper return into
             // the caller's CALL destination register.
             // A helper whose return is not the CALL's result (`HelperReturn::Converted`
-            // / `CalleePrologue`, or a boxed `'v'` `call_entry_helper_chain`) still
+            // / `CalleePrologue`, or a `call_entry_helper_chain` walk) still
             // collapses to that CALL entry, as `helper_subwalk_level` does: no
             // MIFrame holds the conversion.
             // The non-exception arm passes `call_entry_parent=false`:
@@ -6815,7 +6815,7 @@ fn walker_capture_operator_tail_after_call_guard<Sym: WalkSym>(
 ) -> Result<(), DispatchError> {
     let after_call = crate::operator_continuation::after_call_pc(tail)
         .ok_or(DispatchError::callee_inline_unsupported(op_pc))?;
-    let mut tail_frame = super::operator_continuation_parent_frame(tail, None)
+    let mut tail_frame = super::operator_continuation_parent_frame(tail, &[])
         .ok_or(DispatchError::callee_inline_unsupported(op_pc))?;
     tail_frame.resume_pc = Some(after_call);
     tail_frame.resume_coord = ParentResumeCoord::Backxlat(after_call);
@@ -7214,7 +7214,7 @@ pub(crate) fn walker_emit_operator_tail_result_guard<Sym: WalkSym>(
     }
     let mut caller = caller.clone();
     refresh_paused_parent_blackhole(&mut caller);
-    let mut tail_frame = super::operator_continuation_parent_frame(tail, receiver)
+    let mut tail_frame = super::operator_continuation_parent_frame(tail, receiver.as_slice())
         .ok_or(DispatchError::callee_inline_abort(op_pc, true))?;
     // r0 is the dunder result. Format keeps the receiver in boxes[1].
     // TypeCallNew keeps the `(w_type, *args)` tuple; BinopLast keeps the

@@ -83,7 +83,7 @@ pub(crate) fn try_walker_orthodox_truth<Sym: WalkSym>(
     };
     let observed = match ctx.trace_ctx.box_value(truth) {
         Some(majit_ir::Value::Int(n)) => n != 0,
-        _ => match pyre_interpreter::opcode_ops::truth_value(obj) {
+        _ => match pyre_interpreter::opcode_ops::truth_value(live_box_ref(ctx, operand, obj)) {
             Ok(b) => b,
             Err(_) => return Ok(None),
         },
@@ -561,12 +561,12 @@ fn walker_guard_code_ptr_present<Sym: WalkSym>(
     obj: OpRef,
     concrete_obj: pyre_object::PyObjectRef,
 ) -> Result<(), DispatchError> {
+    let live = unsafe { pyre_interpreter::w_code_get_ptr(concrete_obj) } as i64;
     let code_ptr = crate::state::opimpl_getfield_gc_i(
         ctx.trace_ctx,
         obj,
         crate::descr::pycode_code_ptr_descr(),
     );
-    let live = unsafe { pyre_interpreter::w_code_get_ptr(concrete_obj) } as i64;
     ctx.trace_ctx
         .set_opref_concrete(code_ptr, majit_ir::Value::Int(live));
     let zero = ctx.trace_ctx.const_int(0);
@@ -686,11 +686,8 @@ fn walker_specialize_traceback_walk_field<Sym: WalkSym>(
         let concrete_obj = live_box_ref(ctx, obj, concrete_obj);
         walker_guard_code_ptr_present(ctx, op_pc, obj, concrete_obj)?;
     }
-    let stored = stored_pin
-        .as_ref()
-        .map(|pin| pin.get().0 as pyre_object::PyObjectRef)
-        .unwrap_or(stored);
     let raw_value = crate::state::opimpl_getfield_gc_r(ctx.trace_ctx, obj, descr);
+    let stored = pinned_obj(&stored_pin, stored);
     let value = if stored.is_null() {
         // End of the chain.  A nullity test is `pyjitpl.py
         // _establish_nullity`'s GUARD_ISNULL plus a `replace_box` onto the null
@@ -1308,6 +1305,7 @@ fn try_walker_specialize_frame_lineno<Sym: WalkSym>(
                 .set_opref_concrete(last_instr_op, majit_ir::Value::Int(last_instr as i64));
             last_instr_op
         };
+    let concrete_obj = live_box_ref(ctx, obj, concrete_obj);
     let last_instr = match ctx.trace_ctx.concrete_of_opref(last_instr_op) {
         Some(majit_ir::Value::Int(value)) => value,
         _ => unsafe { (*(concrete_obj as *const pyre_interpreter::PyFrame)).last_instr as i64 },
@@ -1324,6 +1322,7 @@ fn try_walker_specialize_frame_lineno<Sym: WalkSym>(
     // The recording-time shadow comes from the same entry point the leaf calls,
     // so it carries the getter's own small-int caching rather than a second
     // rendering of it.
+    let concrete_obj = live_box_ref(ctx, obj, concrete_obj);
     let concrete = unsafe {
         (*(concrete_obj as *const pyre_interpreter::PyFrame)).f_lineno_at(last_instr as isize)
     };
@@ -1921,6 +1920,7 @@ pub(crate) fn try_walker_specialize_load_attr<Sym: WalkSym>(
             obj = standard;
         }
     }
+    let concrete_obj = live_box_ref(ctx, obj, concrete_obj);
     let concrete_addr = concrete_obj as usize;
 
     // `f_locals` on a frame this trace still owns reads that frame's shadow
@@ -1961,8 +1961,9 @@ pub(crate) fn try_walker_specialize_load_attr<Sym: WalkSym>(
         let concrete_frame = if ctx.receiver_inline_fold_retired(obj, concrete_addr) {
             concrete_obj
         } else if let Some(source) = ctx.receiver_trace_locals(obj, concrete_addr) {
-            walker_publish_complete_frame_locals(ctx, obj, concrete_addr, &source)
-                as pyre_object::PyObjectRef
+            let published = walker_publish_complete_frame_locals(ctx, obj, concrete_addr, &source)
+                as pyre_object::PyObjectRef;
+            live_box_ref(ctx, obj, published)
         } else if frame_locals_heap_is_trace_allocation(ctx, obj) {
             concrete_obj
         } else {
@@ -1972,6 +1973,7 @@ pub(crate) fn try_walker_specialize_load_attr<Sym: WalkSym>(
         // The guard and the call below append to `opencoder.py Trace._ops`
         // and can minor-collect.
         let proxy_pin = residual_call::owner_root_if_gc(concrete_proxy as usize);
+        let concrete_frame = live_box_ref(ctx, obj, concrete_frame);
         walker_guard_exception_attr_slot(ctx, op_pc, obj, concrete_frame, w_type)?;
         let proxy = ctx.trace_ctx.call_ref_typed_with_effect(
             pyre_interpreter::residual_word_addr!(1, jit_inline_frame_locals_proxy_new),
@@ -2001,6 +2003,7 @@ pub(crate) fn try_walker_specialize_load_attr<Sym: WalkSym>(
     {
         return Ok(Some(()));
     }
+    let concrete_obj = live_box_ref(ctx, obj, concrete_obj);
     if name == "f_lineno"
         && unsafe { (*concrete_obj).ob_type } == &pyre_interpreter::pyframe::FRAME_TYPE
         && spec_gate(SpecFold::FrameLineno, || {
@@ -2285,6 +2288,11 @@ pub(crate) fn try_walker_specialize_load_attr<Sym: WalkSym>(
         //
         // Only the shape crosses into the emit below; the probe tuple is
         // dropped rather than held, since nothing roots it across the guards.
+        // The shape probe allocates, and so do the guards and the raw
+        // getfield below. A shadow-stack bracket cannot span the residual
+        // `CallR` arm, so these hold independent owner roots.
+        let w_type_pin = residual_call::owner_root_if_gc(w_type as usize);
+        let stored_pin = residual_call::owner_root_if_gc(stored as usize);
         let args_specialised_oo = if slot == pyre_interpreter::baseobjspace::ExceptionAttrSlot::Args
         {
             let ob_type = unsafe { (*args_tuple_shape_probe(stored)).ob_type };
@@ -2305,6 +2313,9 @@ pub(crate) fn try_walker_specialize_load_attr<Sym: WalkSym>(
         } else {
             false
         };
+        let w_type = pinned_obj(&w_type_pin, w_type);
+        let stored = pinned_obj(&stored_pin, stored);
+        let concrete_obj = pinned_obj(&obj_pin, concrete_obj);
         let traceback_frame = if slot
             == pyre_interpreter::baseobjspace::ExceptionAttrSlot::Traceback
         {
@@ -2320,10 +2331,6 @@ pub(crate) fn try_walker_specialize_load_attr<Sym: WalkSym>(
         } else {
             None
         };
-        // Every guard and read below appends to `opencoder.py Trace._ops`
-        // and can minor-collect; each concrete use re-reads its pin.
-        let obj_pin = residual_call::owner_root_if_gc(concrete_obj as usize);
-        let stored_pin = residual_call::owner_root_if_gc(stored as usize);
         let frame_pin = traceback_frame.and_then(|f| residual_call::owner_root_if_gc(f as usize));
         walker_guard_exception_attr_slot(ctx, op_pc, obj, concrete_obj, w_type)?;
         let concrete_obj = pinned_obj(&obj_pin, concrete_obj);
@@ -4066,25 +4073,27 @@ fn walker_emit_super_attr_binding<Sym: WalkSym>(
     w_descr: pyre_object::PyObjectRef,
     binding: SuperAttrBinding,
 ) -> Result<OpRef, DispatchError> {
-    let slot_pin = match &binding {
-        SuperAttrBinding::Constant { slot_pin, .. } | SuperAttrBinding::Method { slot_pin, .. } => {
-            slot_pin.clone()
-        }
-    };
-    if let Some(field) = slot_pin {
-        walker_pin_descriptor_slot(ctx, op_pc, w_descr, field)?;
-    }
-
-    let (w_function, method_header, bind_to_class) = match binding {
-        SuperAttrBinding::Constant { value, .. } => {
-            return Ok(ctx.trace_ctx.const_ref(value as i64));
+    let (slot_pin, w_function, restamps_header, header_w_class_obj, bind_to_class) = match binding {
+        SuperAttrBinding::Constant { value, slot_pin } => {
+            // `ConstPtr.value` is the word that survives the slot pin.
+            let value_const = ctx.trace_ctx.const_ref(value as i64);
+            if let Some(field) = slot_pin {
+                walker_pin_descriptor_slot(ctx, op_pc, w_descr, field)?;
+            }
+            return Ok(value_const);
         }
         SuperAttrBinding::Method {
             w_function,
-            header,
+            header: (restamps_header, header_w_class_obj),
+            slot_pin,
             bind_to_class,
-            ..
-        } => (w_function, header, bind_to_class),
+        } => (
+            slot_pin,
+            w_function,
+            restamps_header,
+            header_w_class_obj,
+            bind_to_class,
+        ),
     };
 
     // `get(w_descr, self, objtype)` is `w_method_new(w_descr, self, objtype)`
@@ -4092,9 +4101,11 @@ fn walker_emit_super_attr_binding<Sym: WalkSym>(
     // NewWithVtable's size descr).  [`super_attr_method_header`] has already
     // picked the header class, and its flag says whether the two extra stores
     // `builtin_bound_method_new` performs are owed on top.
-    let (restamps_header, header_w_class_obj) = method_header;
     let func_const = ctx.trace_ctx.const_ref(w_function as i64);
     let header_w_class = ctx.trace_ctx.const_ref(header_w_class_obj as i64);
+    if let Some(field) = slot_pin {
+        walker_pin_descriptor_slot(ctx, op_pc, w_descr, field)?;
+    }
     let bound_self = if bind_to_class {
         objtype_const
     } else {
@@ -4471,16 +4482,20 @@ pub(crate) fn walker_guard_and_read_super_proxy<Sym: WalkSym>(
     walker_guard_stamped_class(ctx, op_pc, obj, super_type_addr)?;
     let proxy_w_class = live_box_ref(ctx, w_class_const, proxy_w_class);
     walker_guard_exact_w_class(ctx, op_pc, obj, proxy_w_class)?;
-    let concrete_cls = live_box_ref(ctx, cls_const, concrete_cls);
-    let concrete_self = live_box_ref(ctx, self_const, concrete_self);
-    let concrete_objtype = live_box_ref(ctx, objtype_const, concrete_objtype);
     let cls_op = walker_read_super_field(
         ctx,
         obj,
         crate::descr::super_start_type_descr(),
+        cls_const,
         concrete_cls,
     );
-    let self_op = walker_read_super_field(ctx, obj, crate::descr::super_obj_descr(), concrete_self);
+    let self_op = walker_read_super_field(
+        ctx,
+        obj,
+        crate::descr::super_obj_descr(),
+        self_const,
+        concrete_self,
+    );
     // `w_objtype` is the class the suffix walk answers with, and on a proxy it
     // is a stored word rather than something derived from the receiver, so it
     // is pinned where it is read.  This is the whole of the proof for the
@@ -4490,8 +4505,10 @@ pub(crate) fn walker_guard_and_read_super_proxy<Sym: WalkSym>(
         ctx,
         obj,
         crate::descr::super_obj_type_descr(),
+        objtype_const,
         concrete_objtype,
     );
+    let concrete_objtype = live_box_ref(ctx, objtype_const, concrete_objtype);
     // A virtual proxy answers this field from its own SetfieldGc cache as
     // the constant `emit_super_proxy` stored.  A second GUARD_VALUE of that
     // word is a tautology; `walker_ref_box_is` sees the forwarded constant
@@ -4511,6 +4528,7 @@ fn walker_read_super_field<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     proxy: OpRef,
     descr: majit_ir::DescrRef,
+    concrete_const: OpRef,
     concrete: pyre_object::PyObjectRef,
 ) -> OpRef {
     let op = crate::state::opimpl_getfield_gc_r(ctx.trace_ctx, proxy, descr);
@@ -4518,6 +4536,7 @@ fn walker_read_super_field<Sym: WalkSym>(
         ctx.trace_ctx.box_value(op),
         Some(majit_ir::Value::Ref(r)) if r != majit_ir::GcRef::NO_CONCRETE
     ) {
+        let concrete = live_box_ref(ctx, concrete_const, concrete);
         ctx.trace_ctx
             .set_opref_concrete(op, majit_ir::Value::Ref(majit_ir::GcRef(concrete as usize)));
     }
@@ -4610,7 +4629,25 @@ pub(crate) fn try_walker_specialize_two_arg_super_call<Sym: WalkSym>(
     let cls_op = r_args[2];
     let obj_op = r_args[3];
     // Which callable `super` names is baked into the emitted body.
+    let cls_const = ctx.trace_ctx.const_ref(concrete_cls as i64);
+    let objtype_const = ctx.trace_ctx.const_ref(objtype as i64);
+    let apparent_consts = apparent.map(|answer| intern_apparent_super_class(ctx, answer));
+    let obj_pin = residual_call::owner_root_if_gc(concrete_obj as usize);
     walker_guard_stamped_ref(ctx, op.pc, r_args[0], concrete_callable)?;
+    let concrete_cls = live_box_ref(ctx, cls_const, concrete_cls);
+    let objtype = live_box_ref(ctx, objtype_const, objtype);
+    let concrete_obj = pinned_obj(&obj_pin, concrete_obj);
+    let apparent = apparent.zip(apparent_consts).map(
+        |(answer, (objtype_const, receiver_type_const, receiver_map_const))| {
+            live_apparent_super_class(
+                ctx,
+                answer,
+                objtype_const,
+                receiver_type_const,
+                receiver_map_const,
+            )
+        },
+    );
     let proxy_op = if let Some(apparent) = apparent {
         walker_emit_apparent_super_proxy(
             ctx,
@@ -4819,14 +4856,10 @@ pub(crate) fn try_walker_fold_super_attr_unwrap<Sym: WalkSym>(
     // GuardClass can minor-collect. `concrete_raw` is a copy; the box is `raw`.
     let concrete_raw = live_box_ref(ctx, raw, concrete_raw);
     let value = if unsafe { pyre_object::is_method(concrete_raw) } {
-        let (descr, concrete) = if which == 0 {
-            (crate::descr::method_w_function_descr(), unsafe {
-                pyre_object::w_method_get_func(concrete_raw)
-            })
+        let descr = if which == 0 {
+            crate::descr::method_w_function_descr()
         } else {
-            (crate::descr::method_w_self_descr(), unsafe {
-                pyre_object::w_method_get_self(concrete_raw)
-            })
+            crate::descr::method_w_self_descr()
         };
         // The CACHED read, not the uncached one.  The producing fold primes
         // both fields through `heapcache_setfield_cached`, so this resolves to
@@ -4841,6 +4874,14 @@ pub(crate) fn try_walker_fold_super_attr_unwrap<Sym: WalkSym>(
             Some(majit_ir::Value::Ref(r)) if r != majit_ir::GcRef::NO_CONCRETE
         );
         if !resolved {
+            let concrete_raw = live_box_ref(ctx, raw, concrete_raw);
+            let concrete = unsafe {
+                if which == 0 {
+                    pyre_object::w_method_get_func(concrete_raw)
+                } else {
+                    pyre_object::w_method_get_self(concrete_raw)
+                }
+            };
             // A `Method` this fold did not build reaches the cache empty; the
             // read is still the one the helper performs, so give the walker
             // the value it would have returned.
@@ -4975,6 +5016,8 @@ pub(crate) fn try_walker_specialize_store_attr<Sym: WalkSym>(
         let raw_live = match unbox_type {
             pyre_interpreter::objspace::std::mapdict::UnboxType::Int => {
                 let int_type_addr = &pyre_object::pyobject::INT_TYPE as *const _ as i64;
+                let concrete_value =
+                    live_box_ref(ctx, value, pinned_obj(&attr_value_pin, concrete_value));
                 let raw = walker_unbox_int_exact(
                     ctx,
                     op_pc,
@@ -4998,6 +5041,8 @@ pub(crate) fn try_walker_specialize_store_attr<Sym: WalkSym>(
             pyre_interpreter::objspace::std::mapdict::UnboxType::Float => {
                 let float_type_addr = &pyre_object::pyobject::FLOAT_TYPE as *const _ as i64;
                 let raw = walker_unbox_float(ctx, op_pc, value, float_type_addr)?;
+                let concrete_value =
+                    live_box_ref(ctx, value, pinned_obj(&attr_value_pin, concrete_value));
                 // A subclass shares the builtin's `ob_type`, which is all the unbox
                 // guard proves; the operand gate read `w_class`, so pin that too.
                 walker_guard_exact_w_class(ctx, op_pc, value, value_class)?;
@@ -5929,6 +5974,8 @@ pub(crate) fn try_walker_specialize_newtuple<Sym: WalkSym>(
         walker_concrete_ref_object(ctx, tuple),
         Some(obj) if !obj.is_null()
     ) {
+        let c0 = live_box_ref(ctx, e0, c0);
+        let c1 = live_box_ref(ctx, e1, c1);
         let tuple_ptr = pyre_object::makespecialisedtuple2(c0, c1);
         if tuple_ptr.is_null() {
             return Err(DispatchError::ConcreteShadowAllocationFailed { pc: op_pc });
@@ -6002,22 +6049,27 @@ fn walker_guard_exc_match_tuple_items<Sym: WalkSym>(
     }
     let canonical_tuple_class = pyre_object::get_instantiate(&pyre_object::TUPLE_TYPE);
 
-    let mut items: Vec<(OpRef, pyre_object::PyObjectRef)> = Vec::new();
+    // The items are read off the tuple before the first guard; each is kept as
+    // the `ConstPtr` its own guard compares with.
+    let mut items: Vec<(OpRef, OpRef)> = Vec::new();
     if std::ptr::eq(ob_type, spec_oo) {
+        let expected = [0usize, 1].map(|index| {
+            let concrete = unsafe {
+                pyre_object::specialisedtupleobject::w_specialised_tuple_oo_getvalue(
+                    match_type, index,
+                )
+            };
+            ctx.trace_ctx.const_ref(concrete as i64)
+        });
         walker_guard_stamped_class(ctx, op_pc, match_op, spec_oo as i64)?;
-        for index in 0..2usize {
+        for (index, expected) in expected.into_iter().enumerate() {
             let descr = if index == 0 {
                 crate::descr::specialised_tuple_oo_value0_descr()
             } else {
                 crate::descr::specialised_tuple_oo_value1_descr()
             };
             let item = crate::state::opimpl_getfield_gc_r(ctx.trace_ctx, match_op, descr);
-            let concrete = unsafe {
-                pyre_object::specialisedtupleobject::w_specialised_tuple_oo_getvalue(
-                    match_type, index,
-                )
-            };
-            items.push((item, concrete));
+            items.push((item, expected));
         }
     } else if std::ptr::eq(ob_type, tuple_type) {
         // Read every element before recording anything: a bail-out after a
@@ -6033,6 +6085,10 @@ fn walker_guard_exc_match_tuple_items<Sym: WalkSym>(
             };
             concretes.push(concrete);
         }
+        let expected: Vec<OpRef> = concretes
+            .into_iter()
+            .map(|concrete| ctx.trace_ctx.const_ref(concrete as i64))
+            .collect();
         walker_guard_stamped_class(ctx, op_pc, match_op, tuple_type as i64)?;
         walker_guard_exact_w_class(ctx, op_pc, match_op, canonical_tuple_class)?;
         let block = crate::state::opimpl_getfield_gc_r(
@@ -6046,18 +6102,20 @@ fn walker_guard_exc_match_tuple_items<Sym: WalkSym>(
             crate::state::pyobject_gcarray_descr(),
         );
         walker_guard_stamped_len(ctx, op_pc, length, len as i64)?;
-        for (index, concrete) in concretes.into_iter().enumerate() {
+        for (index, expected) in expected.into_iter().enumerate() {
             let index_op = ctx.trace_ctx.const_int(index as i64);
             let item =
                 crate::state::trace_items_block_getitem_value(ctx.trace_ctx, block, index_op);
-            items.push((item, concrete));
+            items.push((item, expected));
         }
     } else {
         return Ok(false);
     }
 
-    for (item, concrete) in items {
+    for (item, expected) in items {
+        let concrete = walker_const_ref_object(ctx, expected);
         let expected = walker_guard_stamped_ref_unless_const(ctx, op_pc, item, concrete)?;
+        let concrete = live_box_ref(ctx, expected, concrete);
         if unsafe { pyre_object::is_type(concrete) } {
             walker_pin_type_version_tag(ctx, op_pc, expected)?;
         }
@@ -6088,6 +6146,7 @@ pub(crate) fn try_walker_fold_check_exc_match<Sym: WalkSym>(
     // typeptr was not stamped still has the OperationError STRUCT id;
     // `instance_getclass` on that word treats `ob_type` as a `PyType`.
     let (exc_op, exc) = exc_cell_w_value_for_recording(ctx.trace_ctx, exc_op, exc);
+    let match_type = live_box_ref(ctx, match_op, match_type);
     // `validate_check_exc_match_class` gates `except <non-exception>:`
     // (raising `TypeError`); on a validity error decline so the residual
     // reproduces the raise instead of baking a wrong bool into the trace.
@@ -6157,6 +6216,7 @@ pub(crate) fn try_walker_fold_check_exc_match<Sym: WalkSym>(
     // one's recorded answer would replay for the other. The `w_class` pin
     // is what splits them. The layout guard still comes first — it is what
     // makes the `w_class` read below name the field it was recorded against.
+    let exc = live_box_ref(ctx, exc_op, exc);
     let exc = if !exc_op.is_constant() {
         let exc_layout =
             unsafe { (*(exc as *const pyre_object::pyobject::PyObject)).ob_type } as i64;
@@ -6176,6 +6236,8 @@ pub(crate) fn try_walker_fold_check_exc_match<Sym: WalkSym>(
     // Constant mapdict receivers still promote the map
     // (`MapdictStorageMixin._get_mapdict_map`); `walker_guard_exact_w_class`
     // skips only a ConstPtr without a mapdict layout.
+    let exc = live_box_ref(ctx, exc_op, exc);
+    let exc_class = live_box_ref(ctx, exc_class_const, exc_class);
     let expected_class = if pin_kind_instead_of_w_class {
         unsafe { pyre_interpreter::objspace::std::mapdict::instance_getclass(exc) }
     } else {
@@ -6849,6 +6911,10 @@ pub(crate) fn try_walker_specialize_make_function<Sym: WalkSym>(
         return Ok(None);
     }
 
+    let name = ctx.trace_ctx.const_ref(name_storage as i64);
+    let w_name_const = ctx.trace_ctx.const_ref(w_name as i64);
+    let w_builtins_const = ctx.trace_ctx.const_ref(w_builtins as i64);
+    let w_qualname_const = ctx.trace_ctx.const_ref(w_qualname as i64);
     // commit to the fold: emit IR (no further declines)
     // `globals['__builtins__']` may be rebound after this function is built,
     // and a later iteration must then see the new mapping.  Pinning the
@@ -6859,10 +6925,6 @@ pub(crate) fn try_walker_specialize_make_function<Sym: WalkSym>(
         .const_ref(pyre_object::get_instantiate(&pyre_interpreter::FUNCTION_TYPE) as i64);
     // `function.py can_change_code = True` for a plain `def`.
     let can_change_code = ctx.trace_ctx.const_int(1);
-    let name = ctx.trace_ctx.const_ref(name_storage as i64);
-    let w_name_const = ctx.trace_ctx.const_ref(w_name as i64);
-    let w_builtins_const = ctx.trace_ctx.const_ref(w_builtins as i64);
-    let w_qualname_const = ctx.trace_ctx.const_ref(w_qualname as i64);
     let func_op = crate::helpers::emit_make_function_inline(
         ctx.trace_ctx,
         header_w_class,
@@ -6879,8 +6941,10 @@ pub(crate) fn try_walker_specialize_make_function<Sym: WalkSym>(
     // observes.  A fresh `Function` per evaluation is what MAKE_FUNCTION
     // produces anyway, so the trace allocating its own is not an identity
     // divergence.
+    let w_globals = live_box_ref(ctx, globals_live, w_globals);
     let func = pyre_interpreter::runtime_ops::make_function_from_code_obj_with_globals_obj(
-        w_code, w_globals,
+        code_roots.get(code_slot),
+        w_globals,
     );
     ctx.trace_ctx.set_opref_concrete(
         func_op,
@@ -6952,6 +7016,9 @@ pub(crate) fn try_walker_specialize_subscr<Sym: WalkSym>(
             return Ok(Some(DispatchOutcome::Continue));
         }
     }
+    // A declined descent has recorded and cut, so the operands may have moved.
+    let list_obj = live_box_ref(ctx, list_op, list_obj);
+    let key_obj = live_box_ref(ctx, key_op, key_obj);
 
     // Exact int-strategy / unicode-strategy dict: walk `getitem_slot`
     // (`descr_getitem`). Hit records `ll_dict_get`; miss records
@@ -6992,6 +7059,8 @@ pub(crate) fn try_walker_specialize_subscr<Sym: WalkSym>(
             Some(_) | None => {}
         }
     }
+    let list_obj = live_box_ref(ctx, list_op, list_obj);
+    let key_obj = live_box_ref(ctx, key_op, key_obj);
 
     // A `str` receiver descends `getitem_str` (`descr_getitem`'s scalar arm).
     // `is_exact_type` only checks the shared payload `ob_type`; a str subclass
@@ -7018,6 +7087,8 @@ pub(crate) fn try_walker_specialize_subscr<Sym: WalkSym>(
             return Ok(Some(outcome));
         }
     }
+    let list_obj = live_box_ref(ctx, list_op, list_obj);
+    let key_obj = live_box_ref(ctx, key_op, key_obj);
 
     // Gate: EXACT list, non-negative int index in bounds, object-, int-,
     // float-, int-or-float-, ascii- or bytes-storage.  A bool index (`is_int` accepts `W_BoolObject`)
@@ -7363,6 +7434,7 @@ fn descend_named_cell_helper<Sym: WalkSym>(
     ref_args: &[(OpRef, pyre_object::PyObjectRef)],
     descent: &HelperDescent,
     ret: HelperReturn,
+    result_use: HelperResultUse,
 ) -> Result<Option<OpRef>, DispatchError> {
     let decline = |why: &str| {
         if fbw_debug_abort_enabled() {
@@ -7390,7 +7462,13 @@ fn descend_named_cell_helper<Sym: WalkSym>(
         return decline("SYM-NO-JITCODE");
     }
     let sym = unsafe { &*sym_ptr };
-    // write_cell is void; the caller applies the store after the walk.
+    // unwrap_cell: dest is the helper return. write_cell: void; the
+    // caller applies the store after the walk.
+    let mut ref_concretes: Vec<ConcreteValue> = ref_args
+        .iter()
+        .map(|&(_, obj)| ConcreteValue::Ref(obj))
+        .collect();
+    let ref_pins = residual_call::owner_roots_for_concretes(&ref_concretes);
     let inside_call = ret == HelperReturn::Converted;
     let ret = if inside_call {
         nested_orthodox_helper_return(ctx)
@@ -7401,17 +7479,14 @@ fn descend_named_cell_helper<Sym: WalkSym>(
         return decline("NESTED-ENTRY");
     };
     let pre_fold_pos = ctx.trace_ctx.get_trace_position();
-    for &(operand, operand_obj) in ref_args {
+    residual_call::refresh_pinned_concretes(&mut ref_concretes, &ref_pins);
+    for (&(operand, operand_obj), pin) in ref_args.iter().zip(&ref_pins) {
         ctx.trace_ctx.set_opref_concrete(
             operand,
-            majit_ir::Value::Ref(majit_ir::GcRef(operand_obj as usize)),
+            majit_ir::Value::Ref(majit_ir::GcRef(pinned_obj(pin, operand_obj) as usize)),
         );
     }
     let ref_oprefs: Vec<OpRef> = ref_args.iter().map(|&(opref, _)| opref).collect();
-    let ref_concretes: Vec<ConcreteValue> = ref_args
-        .iter()
-        .map(|&(_, obj)| ConcreteValue::Ref(obj))
-        .collect();
     let exc_before_subwalk = ctx.last_exc_value();
     let saved_call_entry_helper_chain = ctx.fbw_mode.call_entry_helper_chain;
     ctx.fbw_mode.call_entry_helper_chain |= inside_call;
@@ -7421,6 +7496,7 @@ fn descend_named_cell_helper<Sym: WalkSym>(
         sym,
         &sub_body,
         nested_entry,
+        result_use,
         &[],
         &[],
         &ref_oprefs,
@@ -7524,6 +7600,9 @@ pub(crate) fn try_walker_orthodox_unwrap_cell<Sym: WalkSym>(
         &[(cell_opref, stored)],
         &UNWRAP_CELL_DESCENT,
         ret,
+        // The caller binds the value as a keyword-only default, or writes it
+        // to LOAD_GLOBAL's dest after this returns.
+        HelperResultUse::TakenBack,
     )?
     else {
         return Ok(None);
@@ -7640,6 +7719,8 @@ pub(crate) fn try_walker_orthodox_write_cell<Sym: WalkSym>(
         &[(cell_opref, stored), (value_opref, new_value)],
         &WRITE_CELL_DESCENT,
         HelperReturn::CallResult,
+        // STORE_GLOBAL / STORE_NAME have no result.
+        HelperResultUse::OpcodeResult,
     );
     ctx.fbw_mode = saved_fbw_mode;
     match descended {
@@ -7986,6 +8067,7 @@ pub(crate) fn try_walker_orthodox_unary_invert<Sym: WalkSym>(
     let x = unsafe { pyre_object::w_int_get_value(obj) };
     let type_addr = &pyre_object::pyobject::INT_TYPE as *const _ as i64;
     let xa = walker_unbox_int(ctx, op_pc, r_args[0], type_addr)?;
+    let obj = live_box_ref(ctx, r_args[0], obj);
     walker_guard_exact_w_class(ctx, op_pc, r_args[0], walker_numeric_builtin_class(obj))?;
     try_walker_orthodox_descent(
         ctx,
@@ -8112,12 +8194,15 @@ fn try_walker_orthodox_list_getitem<Sym: WalkSym>(
     keep_residual_recordings_across_suspend::<Sym>();
     resume_residual_caller_by_dest_write::<Sym>();
     let exc_before = ctx.last_exc_value();
+    let list_obj = pinned_obj(&list_pin, list_obj);
+    let key_obj = pinned_obj(&key_pin, key_obj);
     let walk = run_orthodox_helper_subwalk(
         ctx,
         op_pc,
         sym,
         &sub_body,
         nested_entry,
+        HelperResultUse::OpcodeResult,
         &[],
         &[],
         &[list_op, key_op],
@@ -8217,6 +8302,8 @@ fn try_walker_orthodox_dict_getitem<Sym: WalkSym>(
     if dst_bank != 'r' {
         return Ok(None);
     }
+    let dict_pin = residual_call::owner_root_if_gc(dict_obj as usize);
+    let key_pin = residual_call::owner_root_if_gc(key_obj as usize);
     let Some(prep) = prepare_orthodox_descent_with_return(
         ctx,
         op_pc,
@@ -8229,8 +8316,6 @@ fn try_walker_orthodox_dict_getitem<Sym: WalkSym>(
         return Ok(None);
     }
     let pre_fold_pos = ctx.trace_ctx.get_trace_position();
-    let dict_pin = residual_call::owner_root_if_gc(dict_obj as usize);
-    let key_pin = residual_call::owner_root_if_gc(key_obj as usize);
     let canonical_dict = pyre_object::get_instantiate(&pyre_object::pyobject::DICT_TYPE);
     walker_guard_exact_instance(
         ctx,
@@ -8261,6 +8346,7 @@ fn try_walker_orthodox_dict_getitem<Sym: WalkSym>(
         sym,
         &prep.body,
         prep.nested,
+        HelperResultUse::OpcodeResult,
         &[],
         &[],
         &[dict_op, key_op],
@@ -8640,10 +8726,13 @@ fn run_prepared_orthodox_descent_cut<Sym: WalkSym>(
     // jitcode. `snapshot_sym` stays live for this full-body walk.
     let sym = unsafe { &*prep.sym_ptr };
     let exc_before_subwalk = ctx.last_exc_value();
-    // A `'v'` boxed descent hands its return back to this walk, which is
-    // still inside the CALL at `op_pc`: the return is not that CALL's result.
-    let saved_call_entry_helper_chain = ctx.fbw_mode.call_entry_helper_chain;
-    ctx.fbw_mode.call_entry_helper_chain |= boxed_out.is_some() && dst_bank == 'v';
+    // A boxed descent hands its return back to this walk, which is still
+    // inside the CALL at `op_pc`: the return is not that CALL's result.
+    let result_use = if boxed_out.is_some() {
+        HelperResultUse::TakenBack
+    } else {
+        HelperResultUse::OpcodeResult
+    };
     if dest_write {
         // `perform_call` raises `ChangeFrame`; `finishframe` /
         // `make_result_of_lastop` write the dest and `_interpret` continues
@@ -8657,13 +8746,13 @@ fn run_prepared_orthodox_descent_cut<Sym: WalkSym>(
         sym,
         &prep.body,
         prep.nested,
+        result_use,
         &int_oprefs,
         &int_concretes,
         &ref_oprefs,
         &ref_concretes,
         &float_oprefs,
     );
-    ctx.fbw_mode.call_entry_helper_chain = saved_call_entry_helper_chain;
     let (walk_outcome, _walk_start) = match walk {
         // The body reached a helper this build did not lower.  The arms an
         // exact builtin takes are reads that allocate at most their result,
@@ -8741,7 +8830,7 @@ fn run_prepared_orthodox_descent_cut<Sym: WalkSym>(
             _ => return Err(DispatchError::UnexpectedVoidSubReturn { pc: op_pc }),
         };
     if boxed_out.is_some() {
-        // A `'v'` boxed descent (`orthodox_helper_boxed`) hands its result
+        // A boxed descent (`orthodox_helper_boxed`) hands its result
         // back to the walk: the enclosing CALL has not produced its own
         // result yet, so this is not `make_result_of_lastop`, and
         // `residual_dest_written` must stay clear for an abort to resume at
@@ -9228,6 +9317,7 @@ pub(crate) fn try_walker_inline_float_slot<Sym: WalkSym>(
 
     let pre_fold_pos = ctx.trace_ctx.get_trace_position();
     let xa = unbox_float_slot_operand(ctx, op.pc, r_args[2], left, &left_kind, leaf.compare)?;
+    let right = live_box_ref(ctx, r_args[3], right);
     let ya = unbox_float_slot_operand(ctx, op.pc, r_args[3], right, &right_kind, leaf.compare)?;
     let (xa, ya, x, y) = if leaf.reflected && !leaf.compare {
         (ya, xa, y, x)
@@ -9701,6 +9791,7 @@ pub(crate) fn try_walker_inline_int_slot<Sym: WalkSym>(
 
     let pre_fold_pos = ctx.trace_ctx.get_trace_position();
     let xa = unbox_int_slot_operand(ctx, op.pc, r_args[2], left, &left_kind)?;
+    let right = live_box_ref(ctx, r_args[3], right);
     let ya = unbox_int_slot_operand(ctx, op.pc, r_args[3], right, &right_kind)?;
     let (xa, ya) = if reflected { (ya, xa) } else { (xa, ya) };
     let outcome = try_walker_orthodox_descent(
@@ -10308,6 +10399,7 @@ fn try_walker_fold_small_tuple_eq<Sym: WalkSym>(
                       tuple_obj: pyre_object::PyObjectRef|
      -> OpRef {
         let block = crate::state::opimpl_getfield_gc_r(ctx.trace_ctx, tuple, items_descr.clone());
+        let tuple_obj = live_box_ref(ctx, tuple, tuple_obj);
         let wrapped = unsafe {
             (*(tuple_obj as *const pyre_object::tupleobject::W_TupleObject)).wrappeditems
         };
@@ -10732,6 +10824,11 @@ fn try_walker_orthodox_str_getitem<Sym: WalkSym>(
         return Ok(None);
     }
     let sym = unsafe { &*sym_ptr };
+    // `walker_guard_exact_str` / `walker_guard_exact_instance` append to
+    // `opencoder.py Trace._ops`. Pin the copies so the sub-walk stamps
+    // `history.py *FrontendOp.value` with the forwarded addresses.
+    let seq_pin = residual_call::owner_root_if_gc(seq_obj as usize);
+    let key_pin = residual_call::owner_root_if_gc(key_obj as usize);
     // Character is the call dest.
     let Ok(nested_entry) = orthodox_helper_nested_entry(ctx, op_pc, HelperReturn::CallResult)
     else {
@@ -10742,11 +10839,6 @@ fn try_walker_orthodox_str_getitem<Sym: WalkSym>(
     }
 
     let pre_fold_pos = ctx.trace_ctx.get_trace_position();
-    // `walker_guard_exact_str` / `walker_guard_exact_instance` append to
-    // `opencoder.py Trace._ops`. Pin the copies so the sub-walk stamps
-    // `history.py *FrontendOp.value` with the forwarded addresses.
-    let seq_pin = residual_call::owner_root_if_gc(seq_obj as usize);
-    let key_pin = residual_call::owner_root_if_gc(key_obj as usize);
     walker_guard_exact_str(ctx, op_pc, seq_op)?;
     let int_type_addr = &pyre_object::pyobject::INT_TYPE as *const _ as i64;
     let int_typeobj = pyre_object::pyobject::get_instantiate(&pyre_object::pyobject::INT_TYPE);
@@ -10774,6 +10866,7 @@ fn try_walker_orthodox_str_getitem<Sym: WalkSym>(
         sym,
         &sub_body,
         nested_entry,
+        HelperResultUse::OpcodeResult,
         &[],
         &[],
         &[seq_op, key_op],
@@ -10862,6 +10955,10 @@ pub(crate) fn try_walker_orthodox_bytes_getitem<Sym: WalkSym>(
         return Ok(None);
     }
     let sym = unsafe { &*sym_ptr };
+    // The guards below append to `opencoder.py Trace._ops` and can
+    // minor-collect; the stamps and the sub-walk take the forwarded operands.
+    let seq_pin = residual_call::owner_root_if_gc(seq_obj as usize);
+    let key_pin = residual_call::owner_root_if_gc(key_obj as usize);
     // Byte is the call dest.
     let Ok(nested_entry) = orthodox_helper_nested_entry(ctx, op_pc, HelperReturn::CallResult)
     else {
@@ -10872,10 +10969,6 @@ pub(crate) fn try_walker_orthodox_bytes_getitem<Sym: WalkSym>(
     }
 
     let pre_fold_pos = ctx.trace_ctx.get_trace_position();
-    // The guards below append to `opencoder.py Trace._ops` and can
-    // minor-collect; the stamps and the sub-walk take the forwarded operands.
-    let seq_pin = residual_call::owner_root_if_gc(seq_obj as usize);
-    let key_pin = residual_call::owner_root_if_gc(key_obj as usize);
     let bytes_type_addr = &pyre_object::bytesobject::BYTES_TYPE as *const _ as i64;
     let bytes_typeobj =
         pyre_object::pyobject::get_instantiate(&pyre_object::bytesobject::BYTES_TYPE);
@@ -10908,6 +11001,7 @@ pub(crate) fn try_walker_orthodox_bytes_getitem<Sym: WalkSym>(
         sym,
         &sub_body,
         nested_entry,
+        HelperResultUse::OpcodeResult,
         &[],
         &[],
         &[seq_op, key_op],
@@ -11016,6 +11110,10 @@ fn try_walker_orthodox_frame_locals_getitem<Sym: WalkSym>(
         return Ok(None);
     }
     let sym = unsafe { &*sym_ptr };
+    // The guards append to `opencoder.py Trace._ops` and can minor-collect;
+    // re-read both operands before stamping them on the boxes.
+    let seq_pin = residual_call::owner_root_if_gc(seq_obj as usize);
+    let key_pin = residual_call::owner_root_if_gc(key_obj as usize);
     // Proxy value is the call dest.
     let Ok(nested_entry) = orthodox_helper_nested_entry(ctx, op_pc, HelperReturn::CallResult)
     else {
@@ -11037,10 +11135,6 @@ fn try_walker_orthodox_frame_locals_getitem<Sym: WalkSym>(
     let exc_before = (ctx.last_exc_value(), ctx.last_exc_value_concrete());
     let pytype = <pyre_interpreter::pyframe::frame_locals_proxy::FrameLocalsProxy as pyre_object::lltype::PyreClassPyTypeOf>::PYTYPE;
     let proxy_typeobj = pyre_object::pyobject::get_instantiate(unsafe { &*pytype });
-    // The guards append to `opencoder.py Trace._ops` and can minor-collect;
-    // re-read both operands before stamping them on the boxes.
-    let seq_pin = residual_call::owner_root_if_gc(seq_obj as usize);
-    let key_pin = residual_call::owner_root_if_gc(key_obj as usize);
     walker_guard_exact_instance(ctx, op_pc, seq_op, pytype as i64, proxy_typeobj)?;
     walker_guard_exact_str(ctx, op_pc, key_op)?;
     let seq_obj = pinned_obj(&seq_pin, seq_obj);
@@ -11065,6 +11159,7 @@ fn try_walker_orthodox_frame_locals_getitem<Sym: WalkSym>(
         sym,
         &sub_body,
         nested_entry,
+        HelperResultUse::OpcodeResult,
         &[],
         &[],
         &[seq_op, key_op],
@@ -11160,6 +11255,9 @@ fn try_walker_orthodox_frame_locals_setitem<Sym: WalkSym>(
         return Ok(None);
     }
     let sym = unsafe { &*sym_ptr };
+    let seq_pin = residual_call::owner_root_if_gc(seq_obj as usize);
+    let key_pin = residual_call::owner_root_if_gc(key_obj as usize);
+    let value_pin = residual_call::owner_root_if_gc(value_obj as usize);
     // `finish_inline_callee_return` writes dest from the helper return.
     let Ok(nested_entry) = orthodox_helper_nested_entry(ctx, op_pc, HelperReturn::CallResult)
     else {
@@ -11183,9 +11281,6 @@ fn try_walker_orthodox_frame_locals_setitem<Sym: WalkSym>(
     let exc_before = (ctx.last_exc_value(), ctx.last_exc_value_concrete());
     let pytype = <pyre_interpreter::pyframe::frame_locals_proxy::FrameLocalsProxy as pyre_object::lltype::PyreClassPyTypeOf>::PYTYPE;
     let proxy_typeobj = pyre_object::pyobject::get_instantiate(unsafe { &*pytype });
-    let seq_pin = residual_call::owner_root_if_gc(seq_obj as usize);
-    let key_pin = residual_call::owner_root_if_gc(key_obj as usize);
-    let value_pin = residual_call::owner_root_if_gc(value_obj as usize);
     walker_guard_exact_instance(ctx, op_pc, seq_op, pytype as i64, proxy_typeobj)?;
     walker_guard_exact_str(ctx, op_pc, key_op)?;
     let seq_obj = pinned_obj(&seq_pin, seq_obj);
@@ -11213,6 +11308,7 @@ fn try_walker_orthodox_frame_locals_setitem<Sym: WalkSym>(
         sym,
         &sub_body,
         nested_entry,
+        HelperResultUse::OpcodeResult,
         &[],
         &[],
         &[seq_op, key_op, value_op],
@@ -11301,6 +11397,7 @@ pub(crate) fn try_walker_orthodox_list_iter_next<Sym: WalkSym>(
     }
     let sym = unsafe { &*sym_ptr };
     // Next item is the call dest (`_setup_return_value_r`).
+    let iter_pin = residual_call::owner_root_if_gc(iter_obj as usize);
     let Ok(nested_entry) = orthodox_helper_nested_entry(ctx, op_pc, HelperReturn::CallResult)
     else {
         return Ok(None);
@@ -11311,6 +11408,7 @@ pub(crate) fn try_walker_orthodox_list_iter_next<Sym: WalkSym>(
 
     let pre_fold_pos = ctx.trace_ctx.get_trace_position();
     let journal_mark = fbw_effect_journal_mark();
+    let iter_obj = pinned_obj(&iter_pin, iter_obj);
     let index_before = unsafe { pyre_object::w_list_iter_index(iter_obj) };
     let seq_before = unsafe { pyre_object::w_list_iter_seq(iter_obj) };
     // A new consume completes the previous in-flight iteration before this
@@ -11320,7 +11418,6 @@ pub(crate) fn try_walker_orthodox_list_iter_next<Sym: WalkSym>(
     fbw_foriter_inflight_mark_attempt(InflightForiterOwner::current(ctx.session), body);
     // The guard and the helper walk append to `opencoder.py Trace._ops` and
     // can minor-collect; re-read the iterator and its sampled list.
-    let iter_pin = residual_call::owner_root_if_gc(iter_obj as usize);
     let seq_pin = residual_call::owner_root_if_gc(seq_before as usize);
     let iter_type_addr = &pyre_object::iterobject::LIST_ITER_TYPE as *const _ as i64;
     walker_guard_class(ctx, op_pc, iter_op, iter_type_addr)?;
@@ -11360,6 +11457,7 @@ pub(crate) fn try_walker_orthodox_list_iter_next<Sym: WalkSym>(
         sym,
         &sub_body,
         nested_entry,
+        HelperResultUse::OpcodeResult,
         &[],
         &[],
         &[iter_op],
@@ -11521,14 +11619,16 @@ pub(crate) fn try_walker_specialize_builtin_getattr<Sym: WalkSym>(
     if walker_promote_of_virtual(ctx, r_args[3]) {
         return Ok(None);
     }
-    let name = unsafe { pyre_object::w_str_get_wtf8(concrete_name) };
+    // Owned: the guards below append to `opencoder.py Trace._ops` and can
+    // minor-collect, which moves the payload the borrow would point into.
+    let name = unsafe { pyre_object::w_str_get_wtf8(concrete_name) }.to_owned();
 
     // Resolve the descriptor case before emitting anything.  A function-valued
     // class attribute is not a plain class-attribute read: getattr binds it to
     // the receiver.  PyPy traces that Method allocation and virtualizes it into
     // the following CALL, so reproduce the same guarded allocation here.
     let bound_method = unsafe {
-        pyre_interpreter::baseobjspace::bound_method_attr_fast_path_wtf8(concrete_obj, name)
+        pyre_interpreter::baseobjspace::bound_method_attr_fast_path_wtf8(concrete_obj, &name)
     };
     let bound_method = match bound_method {
         Some((w_type, version_tag, w_descr, owes_shadow_guard)) => {
@@ -11548,19 +11648,45 @@ pub(crate) fn try_walker_specialize_builtin_getattr<Sym: WalkSym>(
         None => None,
     };
 
+    let name_pin = residual_call::owner_root_if_gc(concrete_name as usize);
+    let obj_pin = residual_call::owner_root_if_gc(concrete_obj as usize);
+    let bound_method_pins = bound_method
+        .as_ref()
+        .map(|(w_type, _, w_descr, shadow, _)| {
+            let map = match shadow {
+                Some(ShadowGuard::InstanceMap(map)) => *map as usize,
+                _ => 0,
+            };
+            (
+                residual_call::owner_root_if_gc(*w_type as usize),
+                residual_call::owner_root_if_gc(*w_descr as usize),
+                residual_call::owner_root_if_gc(map),
+            )
+        });
     let pre_emit_pos = ctx.trace_ctx.get_trace_position();
     walker_guard_stamped_ref(ctx, op.pc, r_args[0], concrete_callable)?;
     let name_ref = r_args[3];
-    walker_guard_stamped_ref_pin(ctx, op.pc, name_ref, concrete_name)?;
+    walker_guard_stamped_ref_pin(ctx, op.pc, name_ref, pinned_obj(&name_pin, concrete_name))?;
 
-    if let Some((w_type, _version_tag, w_descr, shadow, header)) = bound_method {
+    if let (
+        Some((w_type, _version_tag, w_descr, shadow, header)),
+        Some((type_pin, descr_pin, map_pin)),
+    ) = (bound_method, &bound_method_pins)
+    {
+        let shadow = shadow.map(|shadow| match shadow {
+            ShadowGuard::InstanceMap(map) => {
+                ShadowGuard::InstanceMap(pinned_obj(map_pin, map as pyre_object::PyObjectRef)
+                    as pyre_object::mapdict::MapRef)
+            }
+            dict_is_null => dict_is_null,
+        });
         match walker_emit_constant_descr_bound_method(
             ctx,
             op.pc,
             r_args[2],
-            concrete_obj,
-            w_type,
-            w_descr,
+            pinned_obj(&obj_pin, concrete_obj),
+            pinned_obj(type_pin, w_type),
+            pinned_obj(descr_pin, w_descr),
             header,
             shadow,
             dst,
@@ -11629,6 +11755,9 @@ pub(crate) fn try_walker_orthodox_range_new<Sym: WalkSym>(
         return Ok(None);
     }
 
+    // The descent preparation and the callable guard can minor-collect; the
+    // bounds are re-read from these pins for the descent.
+    let mut bound_pins = Vec::with_capacity(n_bounds);
     let mut bound_refs = Vec::with_capacity(n_bounds);
     for (&arg_op, concrete) in r_args[2..].iter().zip(&arg_concretes[2..]) {
         let ConcreteValue::Ref(arg_obj) = *concrete else {
@@ -11637,6 +11766,7 @@ pub(crate) fn try_walker_orthodox_range_new<Sym: WalkSym>(
         if arg_obj.is_null() {
             return Ok(None);
         }
+        bound_pins.push(residual_call::owner_root_if_gc(arg_obj as usize));
         bound_refs.push((arg_op, arg_obj));
     }
 
@@ -11663,6 +11793,9 @@ pub(crate) fn try_walker_orthodox_range_new<Sym: WalkSym>(
 
     let pre_guard = ctx.trace_ctx.get_trace_position();
     walker_guard_fold_callable(ctx, op.pc, r_args[0], concrete_callable)?;
+    for ((_, arg_obj), pin) in bound_refs.iter_mut().zip(&bound_pins) {
+        *arg_obj = pinned_obj(pin, *arg_obj);
+    }
 
     let outcome = run_prepared_orthodox_descent(
         ctx,
@@ -11719,6 +11852,9 @@ pub(crate) fn try_walker_orthodox_zip_new<Sym: WalkSym>(
         return Ok(None);
     }
 
+    // The two descent preparations and the guards can minor-collect; the item
+    // array is built from these pins.
+    let mut item_pins = Vec::with_capacity(r_args.len().saturating_sub(2));
     let mut bound_refs = Vec::with_capacity(r_args.len().saturating_sub(2));
     for (&arg_op, concrete) in r_args[2..].iter().zip(&arg_concretes[2..]) {
         let ConcreteValue::Ref(arg_obj) = *concrete else {
@@ -11727,6 +11863,7 @@ pub(crate) fn try_walker_orthodox_zip_new<Sym: WalkSym>(
         if arg_obj.is_null() {
             return Ok(None);
         }
+        item_pins.push(residual_call::owner_root_if_gc(arg_obj as usize));
         bound_refs.push((arg_op, arg_obj));
     }
 
@@ -11890,7 +12027,7 @@ fn blackhole_if_trace_too_long<Sym: WalkSym>(
     if !trace_too_long_to_continue(ctx) {
         return Ok(());
     }
-    let latched = residual_call::latch_abort_blackhole(ctx, pc, origin);
+    let latched = residual_call::latch_too_long_blackhole(ctx, pc, origin);
     if !latched && super::fbw_state::fbw_executed_effect_count() != 0 {
         super::bump_keep_recording_too_long_once(ctx.session);
         return Ok(());
@@ -12427,8 +12564,17 @@ pub(crate) fn try_walker_specialize_builtin_locals<Sym: WalkSym>(
     // The pins outlive the build: every op the emit pass below records
     // appends to `opencoder.py Trace._ops` and can minor-collect, so each
     // stamp re-reads its value from the slot that tracked the move.
+    let callable_pin = residual_call::owner_root_if_gc(concrete_callable as usize);
     let _roots = pyre_object::gc_roots::push_roots();
     let (locals_root, result_root, value_roots) = {
+        let value_roots: Vec<usize> = slots
+            .iter()
+            .map(|modelled| {
+                let slot = pyre_object::gc_roots::shadow_stack_len();
+                let _ = pyre_object::gc_roots::pin_root(modelled.value);
+                slot
+            })
+            .collect();
         // Pinned before the mapping below, because materialising that mapping
         // allocates and the extras merge runs after the slot chain, which
         // allocates on every store.
@@ -12443,14 +12589,6 @@ pub(crate) fn try_walker_specialize_builtin_locals<Sym: WalkSym>(
         } else {
             pyre_object::w_dict_new()
         });
-        let value_roots: Vec<usize> = slots
-            .iter()
-            .map(|modelled| {
-                let slot = pyre_object::gc_roots::shadow_stack_len();
-                let _ = pyre_object::gc_roots::pin_root(modelled.value);
-                slot
-            })
-            .collect();
         let mut result = pyre_object::PY_NULL;
         let mut slot_failed = false;
         for (i, &value_root) in value_roots.iter().enumerate() {
@@ -12533,7 +12671,12 @@ pub(crate) fn try_walker_specialize_builtin_locals<Sym: WalkSym>(
     // emit the specialized IR (walker-native)
     // Pin the callable identity (LOAD_GLOBAL `locals` is usually already a
     // constant via the namespace cell fold).
-    walker_guard_fold_callable(ctx, op.pc, r_args[0], concrete_callable)?;
+    walker_guard_fold_callable(
+        ctx,
+        op.pc,
+        r_args[0],
+        pinned_obj(&callable_pin, concrete_callable),
+    )?;
     // The code object is the jitdriver green this trace is keyed on
     // (`interp_jit.py:23 greens = ['next_instr', 'is_being_profiled',
     // 'pycode']`), so its address is a constant for the compiled loop and
@@ -13181,6 +13324,7 @@ fn try_walker_specialize_builtin_locals_in_callee_expand<Sym: WalkSym>(
     // The pins outlive the build: every op the emit pass below records
     // appends to `opencoder.py Trace._ops` and can minor-collect, so each
     // stamp re-reads its value from the slot that tracked the move.
+    let callable_pin = residual_call::owner_root_if_gc(concrete_callable as usize);
     let _roots = pyre_object::gc_roots::push_roots();
     let (locals_root, result_root, value_roots) = {
         // Values first: the `w_dict_new` below allocates, so a slot value
@@ -13247,7 +13391,12 @@ fn try_walker_specialize_builtin_locals_in_callee_expand<Sym: WalkSym>(
     };
 
     // emit the specialized IR (walker-native)
-    walker_guard_fold_callable(ctx, op.pc, r_args[0], concrete_callable)?;
+    walker_guard_fold_callable(
+        ctx,
+        op.pc,
+        r_args[0],
+        pinned_obj(&callable_pin, concrete_callable),
+    )?;
     // The callee's code object is fixed for this inline level, so its address
     // is a constant for the compiled loop and carries no guard of its own.
     let code_const = ctx.trace_ctx.const_int(code_ptr as i64);
@@ -13714,6 +13863,17 @@ pub(crate) fn try_walker_specialize_sys_getframe<Sym: WalkSym>(
     }
 
     // emit the specialized IR (walker-native)
+    // Every op recorded below appends to `opencoder.py Trace._ops` and can
+    // minor-collect: the frames of the chain are read through these pins, and
+    // the standard virtualizable through its owner in `trace_ctx`.
+    let live_frame = |pin: &Option<majit_gc::shadow_stack::OwnerRootGuard>,
+                      frame: *mut pyre_interpreter::PyFrame| {
+        pinned_obj(pin, frame as pyre_object::PyObjectRef) as *mut pyre_interpreter::PyFrame
+    };
+    let top_is_virtualizable = raw_topframeref as usize == vable_ptr;
+    let topframeref_pin = residual_call::owner_root_if_gc(raw_topframeref as usize);
+    let mut cur_ptr = frame;
+    let mut cur_pin = residual_call::owner_root_if_gc(frame as usize);
     let pre_emit_pos = ctx.trace_ctx.get_trace_position();
 
     // `sys` is an ordinary mutable module, so nothing else keeps the name bound
@@ -13755,12 +13915,12 @@ pub(crate) fn try_walker_specialize_sys_getframe<Sym: WalkSym>(
             &[ec_op],
             crate::descr::ec_topframeref_descr(),
         );
-        let raw_top = raw_topframeref as usize;
+        let raw_top = live_frame(&topframeref_pin, raw_topframeref) as usize;
         ctx.trace_ctx.set_opref_concrete(
             topframeref_op,
             majit_ir::Value::Ref(majit_ir::GcRef(raw_top)),
         );
-        if raw_top == vable_ptr {
+        if top_is_virtualizable {
             walker_guard_stamped_ptr_eq(ctx, op.pc, topframeref_op, vable_op)?;
         } else {
             walker_emit_fold_guard_with_snapshot(
@@ -13773,14 +13933,14 @@ pub(crate) fn try_walker_specialize_sys_getframe<Sym: WalkSym>(
     }
 
     let mut cur_op = vable_op;
-    let mut cur_ptr = frame;
     for _ in 0..depth_value {
-        let raw_ptr = unsafe { (*cur_ptr).f_backref };
         let raw_op = crate::state::opimpl_getfield_gc_r(
             ctx.trace_ctx,
             cur_op,
             crate::descr::pyframe_f_backref_descr(),
         );
+        let raw_ptr = unsafe { (*live_frame(&cur_pin, cur_ptr)).f_backref };
+        let raw_pin = residual_call::owner_root_if_gc(raw_ptr as usize);
         ctx.trace_ctx.set_opref_concrete(
             raw_op,
             majit_ir::Value::Ref(majit_ir::GcRef(raw_ptr as usize)),
@@ -13789,7 +13949,8 @@ pub(crate) fn try_walker_specialize_sys_getframe<Sym: WalkSym>(
         let raw_is_vref = unsafe {
             majit_metainterp::virtualref::ptr_is_virtual_ref(raw_ptr as majit_gc::header::GCREF)
         };
-        let (next_op, next_ptr) = if raw_is_vref || raw_ptr as usize != standard_vable_ptr {
+        let raw_is_standard = ctx.trace_ctx.standard_virtualizable_ptr() == Some(raw_ptr as usize);
+        let (next_op, next_ptr) = if raw_is_vref || !raw_is_standard {
             // `virtualref.py force_virtual_if_necessary` performs its typeptr
             // test at runtime. A plain frame observed while recording can be
             // a JitVirtualRef on a later entry, so every nonstandard hop
@@ -13830,7 +13991,9 @@ pub(crate) fn try_walker_specialize_sys_getframe<Sym: WalkSym>(
             };
             maybe_walker_vable_and_vrefs_before_residual_call(ctx, op.pc);
             ctx.trace_ctx.vrefs_before_residual_call();
-            let next_ptr = pyre_interpreter::executioncontext::force_vref(raw_ptr);
+            let next_ptr =
+                pyre_interpreter::executioncontext::force_vref(live_frame(&raw_pin, raw_ptr));
+            let next_pin = residual_call::owner_root_if_gc(next_ptr as usize);
             let vrefs_before = ctx.trace_ctx.snapshot_virtualref_boxes();
             ctx.trace_ctx.vrefs_after_residual_call();
             residual_call::record_forced_inline_locals_before_call(ctx, op.pc, &vrefs_before)?;
@@ -13848,7 +14011,7 @@ pub(crate) fn try_walker_specialize_sys_getframe<Sym: WalkSym>(
             );
             ctx.trace_ctx.set_opref_concrete(
                 forced_op,
-                majit_ir::Value::Ref(majit_ir::GcRef(next_ptr as usize)),
+                majit_ir::Value::Ref(majit_ir::GcRef(live_frame(&next_pin, next_ptr) as usize)),
             );
             ctx.trace_ctx.record_guard(OpCode::GuardNotForced, &[]);
             // This force is inside the existing getframe trace, before the
@@ -13865,10 +14028,10 @@ pub(crate) fn try_walker_specialize_sys_getframe<Sym: WalkSym>(
                 false,
                 GuardCaptureScope::default(),
             )?;
-            match tracked_virtual {
-                Some(virtual_op) => (virtual_op, next_ptr),
-                None => (forced_op, next_ptr),
-            }
+            (
+                tracked_virtual.unwrap_or(forced_op),
+                live_frame(&next_pin, next_ptr),
+            )
         } else {
             // `_do_jit_force_virtual`: the standard virtualizable identity
             // short-circuits before residual-call preparation.  Heapcache
@@ -13877,11 +14040,12 @@ pub(crate) fn try_walker_specialize_sys_getframe<Sym: WalkSym>(
             if raw_op != standard_vable_op {
                 walker_guard_stamped_ptr_eq(ctx, op.pc, raw_op, standard_vable_op)?;
             }
-            (standard_vable_op, raw_ptr)
+            (standard_vable_op, live_frame(&raw_pin, raw_ptr))
         };
         if next_ptr.is_null() || unsafe { (*next_ptr).hide() } {
             unreachable!("the pre-emission frame-chain census accepted this hop")
         }
+        let next_pin = residual_call::owner_root_if_gc(next_ptr as usize);
         walker_emit_fold_guard_with_snapshot(ctx, op.pc, OpCode::GuardNonnull, &[next_op])?;
 
         let code_op = crate::state::opimpl_getfield_gc_r(
@@ -13889,7 +14053,7 @@ pub(crate) fn try_walker_specialize_sys_getframe<Sym: WalkSym>(
             next_op,
             crate::descr::pyframe_code_descr(),
         );
-        let code_ptr = unsafe { (*next_ptr).pycode };
+        let code_ptr = unsafe { (*live_frame(&next_pin, next_ptr)).pycode };
         ctx.trace_ctx.set_opref_concrete(
             code_op,
             majit_ir::Value::Ref(majit_ir::GcRef(code_ptr as usize)),
@@ -13926,6 +14090,7 @@ pub(crate) fn try_walker_specialize_sys_getframe<Sym: WalkSym>(
 
         cur_op = next_op;
         cur_ptr = next_ptr;
+        cur_pin = next_pin;
     }
 
     // A depth-zero inline result exposes this callee frame. Publish its current
@@ -13946,8 +14111,9 @@ pub(crate) fn try_walker_specialize_sys_getframe<Sym: WalkSym>(
     // with the same value so a getter executed while recording observes the
     // coordinate the compiled trace will publish, rather than baking the
     // frame's stale pre-inline heap value into the trace.
+    let cur_ptr = live_frame(&cur_pin, cur_ptr);
     if cur_op == standard_vable_op
-        && cur_ptr as usize == standard_vable_ptr
+        && ctx.trace_ctx.standard_virtualizable_ptr() == Some(cur_ptr as usize)
         && let Some((_, majit_ir::Value::Int(last_instr))) = ctx
             .trace_ctx
             .virtualizable_entry_at(crate::virtualizable_spec::LAST_INSTR_VABLE_FIELD_INDEX)
@@ -13984,7 +14150,7 @@ pub(crate) fn try_walker_specialize_sys_getframe<Sym: WalkSym>(
     // `vm.py getframe` always runs `f.mark_as_escaped()` on the landing;
     // `escaped` is not a virtualizable field, so a compiled caller reads it
     // from the heap when it next leaves (`executioncontext.py leave`).
-    unsafe { (*cur_ptr).mark_as_escaped() };
+    unsafe { (*live_frame(&cur_pin, cur_ptr)).mark_as_escaped() };
 
     // `return f` — at depth 0 `cur_op` is still the standard virtualizable
     // `_do_jit_force_virtual` hands back as `standard_box`; each hop above
@@ -14003,12 +14169,17 @@ pub(crate) fn try_walker_specialize_sys_getframe<Sym: WalkSym>(
     // before the hook reads `f_lineno`. An ancestor (depth > 0) keeps the
     // coordinate its own caller CALL left on it.
     if depth_value == 0 {
-        residual_call::publish_portal_executing_last_instr(ctx, cur_op, cur_ptr);
+        residual_call::publish_portal_executing_last_instr(
+            ctx,
+            cur_op,
+            live_frame(&cur_pin, cur_ptr),
+        );
     }
     maybe_walker_vable_and_vrefs_before_residual_call(ctx, op.pc);
-    let returned = pyre_interpreter::module::sys::vm::jit_audit_sys_getframe(
-        cur_ptr as pyre_object::PyObjectRef,
-    );
+    let returned = pyre_interpreter::module::sys::vm::jit_audit_sys_getframe(live_frame(
+        &cur_pin, cur_ptr,
+    )
+        as pyre_object::PyObjectRef);
     // `graphanalyze.py analyze_external_call`: the hook is arbitrary Python,
     // so the effect is `MOST_GENERAL`. `record_call_with_descr` then
     // invalidates the tracing heap cache, and the optimizer's random-effects
@@ -14210,6 +14381,7 @@ pub(crate) fn try_walker_specialize_sys_exc_info<Sym: WalkSym>(
     // Pin the tuple inputs before `w_tuple_new_array_backed`. That
     // allocation can minor-collect; the constructor's item slots are
     // rooted, the caller's copies are not. Then pin the tuple itself.
+    let callable_pin = residual_call::owner_root_if_gc(concrete_callable as usize);
     let _tuple_roots = pyre_object::gc_roots::push_roots();
     let mut live = Vec::new();
     let exc_off = (!concrete_exc.is_null()).then(|| {
@@ -14260,7 +14432,12 @@ pub(crate) fn try_walker_specialize_sys_exc_info<Sym: WalkSym>(
     let tuple_base = pyre_object::gc_roots::pin_roots(&[concrete_tuple]);
 
     // commit: no declines below this point
-    walker_guard_stamped_ref(ctx, op.pc, r_args[0], concrete_callable)?;
+    walker_guard_stamped_ref(
+        ctx,
+        op.pc,
+        r_args[0],
+        pinned_obj(&callable_pin, concrete_callable),
+    )?;
 
     let exc = ctx.trace_ctx.record_op_with_descr(
         OpCode::GetfieldGcR,
@@ -14811,12 +14988,13 @@ fn walker_pin_cell_contents<Sym: WalkSym>(
     value: pyre_object::PyObjectRef,
 ) -> Result<OpRef, DispatchError> {
     let cell_type = &pyre_object::nestedscope::CELL_TYPE as *const _ as i64;
+    let value_pin = residual_call::owner_root_if_gc(value as usize);
     walker_guard_stamped_class(ctx, pc, slot_op, cell_type)?;
     let contents =
         walker_record_getfield_gc_r_uncached(ctx, slot_op, crate::descr::cell_contents_descr());
     ctx.trace_ctx.set_opref_concrete(
         contents,
-        majit_ir::Value::Ref(majit_ir::GcRef(value as usize)),
+        majit_ir::Value::Ref(majit_ir::GcRef(pinned_obj(&value_pin, value) as usize)),
     );
     let guard = if value.is_null() {
         OpCode::GuardIsnull
@@ -15138,6 +15316,7 @@ pub(crate) fn try_walker_orthodox_float_call<Sym: WalkSym>(
         }
     };
     // Authentic boxed result (float() is side-effect-free on int/float).
+    let arg_pin = residual_call::owner_root_if_gc(arg_obj as usize);
     let boxed_result = {
         let _plain_guard = pyre_interpreter::call::force_plain_eval();
         pyre_interpreter::call::call_function_impl_result(concrete_callable, &[arg_obj])
@@ -15145,6 +15324,8 @@ pub(crate) fn try_walker_orthodox_float_call<Sym: WalkSym>(
     let Ok(boxed_result) = boxed_result else {
         return Ok(None);
     };
+    // Compared before the guards below can move either object.
+    let returned_its_argument = std::ptr::eq(boxed_result, pinned_obj(&arg_pin, arg_obj));
     if take_operator_residual_decline::<Sym>(op.pc) {
         return Ok(None);
     }
@@ -15158,6 +15339,7 @@ pub(crate) fn try_walker_orthodox_float_call<Sym: WalkSym>(
         // side-exit.  The float arm below pins its own for the same reason.
         // A decline cuts the cast so the generic residual is the only writer.
         let pre_cast = ctx.trace_ctx.get_trace_position();
+        let arg_obj = pinned_obj(&arg_pin, arg_obj);
         let raw = walker_coerce_operand_to_float(ctx, op.pc, arg_op, arg_obj, true, val, false)?;
         if try_walker_orthodox_descent(
             ctx,
@@ -15178,7 +15360,7 @@ pub(crate) fn try_walker_orthodox_float_call<Sym: WalkSym>(
         // exact float → `float(f) is f`: forward the argument unchanged.  Only
         // sound when the constructor actually returned the same object; a
         // divergence (should not happen for an exact float) declines.
-        if !std::ptr::eq(boxed_result, arg_obj) {
+        if !returned_its_argument {
             return Ok(None);
         }
         let float_type_addr = &pyre_object::pyobject::FLOAT_TYPE as *const _ as i64;
@@ -15276,6 +15458,7 @@ pub(crate) fn try_walker_orthodox_complex_call<Sym: WalkSym>(
         return Ok(None);
     }
     let arg_op = r_args[2];
+    let arg_pin = residual_call::owner_root_if_gc(arg_obj as usize);
     enum Plan {
         Identity,
         Numeric { is_int: bool, val: f64 },
@@ -15354,6 +15537,7 @@ pub(crate) fn try_walker_orthodox_complex_call<Sym: WalkSym>(
             Ok(Some(()))
         }
         Plan::Numeric { is_int, val } => {
+            let arg_obj = pinned_obj(&arg_pin, arg_obj);
             let raw =
                 walker_coerce_operand_to_float(ctx, op.pc, arg_op, arg_obj, is_int, val, false)?;
             descend_newcomplex(ctx, op.pc, raw, val, dst, pre)
@@ -15638,7 +15822,9 @@ pub(crate) fn try_walker_orthodox_str_call<Sym: WalkSym>(
         return Ok(None);
     }
 
+    let arg_pin = residual_call::owner_root_if_gc(arg_obj as usize);
     walker_guard_fold_callable(ctx, op.pc, r_args[0], concrete_callable)?;
+    let arg_obj = pinned_obj(&arg_pin, arg_obj);
     try_walker_orthodox_int_descr_str(ctx, op.pc, r_args[2], arg_obj, dst)
 }
 
@@ -15654,6 +15840,7 @@ fn try_walker_orthodox_int_descr_str<Sym: WalkSym>(
     obj: pyre_object::PyObjectRef,
     dst: usize,
 ) -> Result<Option<()>, DispatchError> {
+    let obj_pin = residual_call::owner_root_if_gc(obj as usize);
     let Some(prep) = prepare_orthodox_descent(ctx, op_pc, &INT_DESCR_STR_DESCENT) else {
         return Ok(None);
     };
@@ -15669,7 +15856,7 @@ fn try_walker_orthodox_int_descr_str<Sym: WalkSym>(
         op_pc,
         prep,
         &[],
-        &[(operand, obj)],
+        &[(operand, pinned_obj(&obj_pin, obj))],
         &[],
         dst,
         'r',
@@ -15702,9 +15889,11 @@ pub(crate) fn try_walker_orthodox_newutf8<Sym: WalkSym>(
     {
         return Ok(None);
     }
+    let boxed_pin = residual_call::owner_root_if_gc(boxed_result as usize);
     let Some(prep) = prepare_orthodox_descent(ctx, op_pc, &NEWUTF8_DESCENT) else {
         return Ok(None);
     };
+    let boxed_result = pinned_obj(&boxed_pin, boxed_result);
     let payload = unsafe { pyre_object::unicodeobject::w_str_storage(boxed_result) };
     let concrete_len = unsafe {
         (*(boxed_result as *const pyre_object::unicodeobject::W_UnicodeObject)).len as i64
@@ -15735,7 +15924,9 @@ pub(crate) fn try_walker_orthodox_newutf8<Sym: WalkSym>(
     let result = produced.ok_or(DispatchError::UnexpectedVoidSubReturn { pc: op_pc })?;
     ctx.trace_ctx.set_opref_concrete(
         result,
-        majit_ir::Value::Ref(majit_ir::GcRef(boxed_result as usize)),
+        majit_ir::Value::Ref(majit_ir::GcRef(
+            pinned_obj(&boxed_pin, boxed_result) as usize
+        )),
     );
     Ok(Some(result))
 }
@@ -15954,6 +16145,7 @@ pub(crate) fn try_walker_specialize_format_with_spec_int<Sym: WalkSym>(
     }
     walker_guard_stamped_ref_pin(ctx, op.pc, spec, concrete_spec)?;
     if parsed.width == 0 && parsed.forced_sign.is_none() {
+        let concrete = live_box_ref(ctx, value, concrete);
         return try_walker_orthodox_int_descr_str(ctx, op.pc, value, concrete, dst);
     }
 
@@ -16109,13 +16301,14 @@ fn list_append_capture_guard<Sym: WalkSym>(
     len_before: usize,
     promote_journal_before: usize,
 ) -> Result<bool, DispatchError> {
+    let list_pin = residual_call::owner_root_if_gc(list as usize);
     match walker_capture_snapshot_for_last_guard(ctx, op_pc) {
         Ok(()) => Ok(true),
         Err(error) if list_append_resume_declines(&error) => {
             rollback_list_append_attempt(
                 ctx,
                 pre_fold_pos,
-                list,
+                pinned_obj(&list_pin, list),
                 len_before,
                 promote_journal_before,
             );
@@ -16174,6 +16367,12 @@ pub(crate) fn try_walker_orthodox_list_append<Sym: WalkSym>(
         return Ok(None);
     }
 
+    // The guards and the append descent below append to `opencoder.py
+    // Trace._ops` and can minor-collect; every later use of the operands
+    // re-reads them from these pins.
+    let func_pin = residual_call::owner_root_if_gc(inner_func as usize);
+    let self_pin = residual_call::owner_root_if_gc(inner_self as usize);
+    let value_pin = residual_call::owner_root_if_gc(value as usize);
     let pre_fold_pos = ctx.trace_ctx.get_trace_position();
     // Sampled before any guard. The commit promotes and may store before a
     // later resume decline; these are the rewind inputs for that decline.
@@ -16196,7 +16395,7 @@ pub(crate) fn try_walker_orthodox_list_append<Sym: WalkSym>(
             ctx,
             op.pc,
             pre_fold_pos,
-            inner_self,
+            pinned_obj(&self_pin, inner_self),
             len_before,
             promote_journal_before,
         )? {
@@ -16209,14 +16408,16 @@ pub(crate) fn try_walker_orthodox_list_append<Sym: WalkSym>(
         callable_op,
         crate::descr::method_w_function_descr(),
     );
-    let func_const = ctx.trace_ctx.const_ref(inner_func as i64);
+    let func_const = ctx
+        .trace_ctx
+        .const_ref(pinned_obj(&func_pin, inner_func) as i64);
     ctx.trace_ctx
         .record_guard(OpCode::GuardValue, &[func_ref, func_const]);
     if !list_append_capture_guard(
         ctx,
         op.pc,
         pre_fold_pos,
-        inner_self,
+        pinned_obj(&self_pin, inner_self),
         len_before,
         promote_journal_before,
     )? {
@@ -16240,8 +16441,8 @@ pub(crate) fn try_walker_orthodox_list_append<Sym: WalkSym>(
         &sub_body,
         self_ref,
         value_op,
-        inner_self,
-        value,
+        pinned_obj(&self_pin, inner_self),
+        pinned_obj(&value_pin, value),
         len_before,
         promote_journal_before,
         ListAppendCallDest::None {
@@ -16259,7 +16460,7 @@ pub(crate) fn try_walker_orthodox_list_append<Sym: WalkSym>(
             rollback_list_append_attempt(
                 ctx,
                 pre_fold_pos,
-                inner_self,
+                pinned_obj(&self_pin, inner_self),
                 len_before,
                 promote_journal_before,
             );
@@ -16407,6 +16608,17 @@ pub(crate) fn try_walker_specialize_set_add_method<Sym: WalkSym>(
     // Before any IR. A concrete miss keeps today's MayForce substitution;
     // guarding a contains check that just returned 0 would side-exit forever.
     let already = pyre_object::plain_int_already_in_int_set(inner_self, value);
+    // Sampled before the guards: they append to `opencoder.py Trace._ops` and
+    // can minor-collect, which moves the set and the operand.
+    let int_membership = (already && unsafe { pyre_object::is_int(value) }).then(|| unsafe {
+        let set = &*(inner_self as *const pyre_object::setobject::W_SetObject);
+        (
+            pyre_object::w_int_get_value(value),
+            set.set_id as i64,
+            set.content_gen_relaxed() as i64,
+            set.len_relaxed() == 1,
+        )
+    });
 
     // ── tentative commit ──
     // Pin the callable to `set.add`: guard_class METHOD + guard_value on the
@@ -16420,17 +16632,7 @@ pub(crate) fn try_walker_specialize_set_add_method<Sym: WalkSym>(
     // `W_IntObject.intval`, so only an exact int is pinned here, and only
     // when it is the set's sole element. Any other present int shares this
     // trace; a GuardValue of the sample fails on the next key.
-    if already && unsafe { pyre_object::is_int(value) } {
-        let (traced_int, traced_id, traced_gen, sole) = unsafe {
-            let n = pyre_object::w_int_get_value(value);
-            let set = &*(inner_self as *const pyre_object::setobject::W_SetObject);
-            (
-                n,
-                set.set_id as i64,
-                set.content_gen_relaxed() as i64,
-                set.len_relaxed() == 1,
-            )
-        };
+    if let Some((traced_int, traced_id, traced_gen, sole)) = int_membership {
         if sole {
             let int_type_addr = &pyre_object::pyobject::INT_TYPE as *const _ as i64;
             let raw = walker_unbox_int(ctx, op.pc, r_args[2], int_type_addr)?;
@@ -16635,6 +16837,8 @@ pub(crate) struct HelperEntry {
     ret: HelperReturn,
     /// The helper level pushed for the walk ([`helper_subwalk_level`]).
     level: Option<HelperLevel>,
+    /// [`FbwWalkMode::native_arguments`] of the walk.
+    native_arguments: Option<std::rc::Rc<pyre_interpreter::argument::Arguments>>,
 }
 
 impl HelperEntry {
@@ -16647,12 +16851,38 @@ impl HelperEntry {
             .is_some_and(|level| level.resume == HelperResume::Section)
     }
 
+    /// Pause `parent` between the caller and this numbered helper: the
+    /// helper returns into `parent`, and `parent` returns the call's result.
+    ///
+    /// Unlike [`append_helper_parent`] this keeps the level's CALL entry. A
+    /// guard of a helper that has run no effect may still resume there and
+    /// make the whole call again.
+    pub(crate) fn push_parent(&mut self, parent: InlineParentFrame) {
+        debug_assert!(
+            self.is_numbered(),
+            "only a numbered helper has a paused caller"
+        );
+        if let Some(level) = self.level.as_mut() {
+            level.parents.push(parent);
+        }
+    }
+
+    /// Name the native `Arguments` this helper takes as `self`
+    /// ([`FbwWalkMode::native_arguments`]).
+    pub(crate) fn hold_native_arguments(
+        &mut self,
+        arguments: std::rc::Rc<pyre_interpreter::argument::Arguments>,
+    ) {
+        self.native_arguments = Some(arguments);
+    }
+
     #[cfg(test)]
     pub(crate) fn for_test(nested: bool, ret: HelperReturn) -> Self {
         Self {
             nested,
             ret,
             level: None,
+            native_arguments: None,
         }
     }
 
@@ -16710,7 +16940,12 @@ pub(crate) fn orthodox_helper_nested_entry<Sym: WalkSym>(
         nested || ret != HelperReturn::CallResult || level.is_some(),
         "root CallResult descent must push a numbered HelperLevel"
     );
-    Ok(HelperEntry { nested, ret, level })
+    Ok(HelperEntry {
+        nested,
+        ret,
+        level,
+        native_arguments: None,
+    })
 }
 
 /// Resume coordinate for re-executing a loop-header opcode.
@@ -16885,6 +17120,9 @@ pub(crate) fn collapsed_resume_marker_for_helper(
 /// [`helper_subwalk_level`] names for its `HelperReturn` is pushed. Resolving
 /// the full-body coordinate from a callee `op_pc` restored the wrong frame
 /// image after an overflow guard failed in `step` of `a, b = step(a, b)`.
+///
+/// `result_use` says whether anything of the opcode is left to do once the
+/// helper returns ([`HelperResultUse`]).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_orthodox_helper_subwalk<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
@@ -16892,12 +17130,16 @@ pub(crate) fn run_orthodox_helper_subwalk<Sym: WalkSym>(
     sym: &Sym,
     sub_body: &SubJitCodeBody,
     nested_entry: HelperEntry,
+    result_use: HelperResultUse,
     int_args: &[OpRef],
     int_arg_concretes: &[ConcreteValue],
     ref_args: &[OpRef],
     ref_arg_concretes: &[ConcreteValue],
     float_args: &[OpRef],
 ) -> Result<(DispatchOutcome, majit_metainterp::recorder::TracePosition), DispatchError> {
+    // The image publication below can minor-collect; the sub-walk seeds its
+    // registers from the re-read concretes.
+    let ref_arg_pins = residual_call::owner_roots_for_concretes(ref_arg_concretes);
     let nested_helper = nested_entry.nested;
     let (outer_jitcode_index, call_site_marker) = if nested_helper {
         (ctx.outer_jitcode_index, ctx.outer_resume_marker_jit_pc)
@@ -17003,7 +17245,13 @@ pub(crate) fn run_orthodox_helper_subwalk<Sym: WalkSym>(
     ctx.fbw_mode.inline_subwalk = true;
     ctx.fbw_mode.subwalk_floor = Some(walk_start);
     ctx.fbw_mode.helper_return = nested_entry.ret;
+    ctx.fbw_mode.call_entry_helper_chain |= result_use == HelperResultUse::TakenBack;
+    if nested_entry.native_arguments.is_some() {
+        ctx.fbw_mode.native_arguments = nested_entry.native_arguments;
+    }
     let helper_frame = enter_helper_level(ctx, nested_entry.level);
+    let mut ref_arg_concretes = ref_arg_concretes.to_vec();
+    residual_call::refresh_pinned_concretes(&mut ref_arg_concretes, &ref_arg_pins);
     let walk_result = run_sub_jitcode_walk(
         ctx,
         op_pc,
@@ -17011,7 +17259,7 @@ pub(crate) fn run_orthodox_helper_subwalk<Sym: WalkSym>(
         int_args,
         int_arg_concretes,
         ref_args,
-        ref_arg_concretes,
+        &ref_arg_concretes,
         float_args,
     );
     drop(helper_frame);
@@ -17156,6 +17404,7 @@ fn run_codewriter_helper_inline_call_body<Sym: WalkSym>(
         return Err(DispatchError::GuardResumeCoordinateUnavailable { pc: op_pc });
     }
     let sym = unsafe { &*sym_ptr };
+    let ref_arg_pins = residual_call::owner_roots_for_concretes(ref_arg_concretes);
     // Codewriter `inline_call_*` dest is the helper return.
     let mut nested_entry = orthodox_helper_nested_entry(ctx, op_pc, HelperReturn::CallResult)
         .map_err(|_| DispatchError::GuardResumeCoordinateUnavailable { pc: op_pc })?;
@@ -17174,16 +17423,19 @@ fn run_codewriter_helper_inline_call_body<Sym: WalkSym>(
     if let Some(index) = residual_call::helper_index_for_sub_body(sub_body) {
         ctx.fbw_mode.transparent_helper_jitcode_index = Some(index);
     }
+    let mut ref_arg_concretes = ref_arg_concretes.to_vec();
+    residual_call::refresh_pinned_concretes(&mut ref_arg_concretes, &ref_arg_pins);
     let result = run_orthodox_helper_subwalk(
         ctx,
         op_pc,
         sym,
         sub_body,
         nested_entry,
+        HelperResultUse::OpcodeResult,
         int_args,
         int_arg_concretes,
         ref_args,
-        ref_arg_concretes,
+        &ref_arg_concretes,
         float_args,
     )
     .map(|(outcome, _)| outcome);
@@ -17376,6 +17628,14 @@ pub(crate) fn orthodox_list_append_commit<Sym: WalkSym>(
     // return (`HelperReturn::Converted` — collapse, do not number).
     let nested_entry = orthodox_helper_nested_entry(ctx, op.pc, HelperReturn::Converted)
         .map_err(|_| DispatchError::GuardResumeCoordinateUnavailable { pc: op.pc })?;
+    // `LIST_APPEND` has no result. The method form still owes the CALL its
+    // `None` and the proxy form its list.
+    let result_use = match dest {
+        ListAppendCallDest::Void => HelperResultUse::OpcodeResult,
+        ListAppendCallDest::None { .. } | ListAppendCallDest::List { .. } => {
+            HelperResultUse::TakenBack
+        }
+    };
     // Nested in an active `SubWalkDriver` (list.__init__ descending
     // `proxy_list_append`), the yield would cut this prefix and restore a
     // heap cache that still names it. The append body reads those boxes.
@@ -17406,6 +17666,7 @@ pub(crate) fn orthodox_list_append_commit<Sym: WalkSym>(
         sym,
         sub_body,
         nested_entry,
+        result_use,
         &[],
         &[],
         &[self_ref, value_op],
@@ -17555,6 +17816,7 @@ pub(crate) fn try_walker_orthodox_list_append_opcode<Sym: WalkSym>(
         return Ok(None);
     }
 
+    let list_pin = residual_call::owner_root_if_gc(list as usize);
     let pre_fold_pos = ctx.trace_ctx.get_trace_position();
     let promote_journal_before = fbw_append_promote_journal_len();
 
@@ -17583,7 +17845,7 @@ pub(crate) fn try_walker_orthodox_list_append_opcode<Sym: WalkSym>(
             rollback_list_append_attempt(
                 ctx,
                 pre_fold_pos,
-                list,
+                pinned_obj(&list_pin, list),
                 len_before,
                 promote_journal_before,
             );
@@ -17642,6 +17904,7 @@ pub(crate) fn try_walker_orthodox_proxy_list_append<Sym: WalkSym>(
         return Ok(None);
     }
 
+    let list_pin = residual_call::owner_root_if_gc(list as usize);
     let pre_fold_pos = ctx.trace_ctx.get_trace_position();
     let promote_journal_before = fbw_append_promote_journal_len();
 
@@ -17672,7 +17935,7 @@ pub(crate) fn try_walker_orthodox_proxy_list_append<Sym: WalkSym>(
             rollback_list_append_attempt(
                 ctx,
                 pre_fold_pos,
-                list,
+                pinned_obj(&list_pin, list),
                 len_before,
                 promote_journal_before,
             );
@@ -17854,9 +18117,17 @@ pub(crate) fn try_walker_trace_exception_new<Sym: WalkSym>(
         if !matches_canonical {
             return Ok(None);
         }
-        subclass_lookups = Some((class_new, class_init));
+        subclass_lookups = Some(
+            [class_new, class_init]
+                .map(|w_descr| (residual_call::owner_root_if_gc(w_descr as usize), w_descr)),
+        );
         Some(version_tag)
     };
+    // The construction below allocates and runs the type's `__init__`, and every
+    // op recorded after it appends to `opencoder.py Trace._ops`; both can
+    // minor-collect, so the class and the arguments are re-read from these
+    // pins.
+    let arg_pins = residual_call::owner_roots_for_concretes(&arg_concretes);
     // Build the exception concretely on the plain eval loop (no tracer
     // re-entry) to read its kind and confirm a flat builtin instance.
     // Trace-time only; discarded after the read.
@@ -17865,6 +18136,8 @@ pub(crate) fn try_walker_trace_exception_new<Sym: WalkSym>(
         pyre_interpreter::call::call_function_impl_result(concrete_callable, &concrete_args)
     };
     let Ok(exc) = exc else { return Ok(None) };
+    let concrete_callable = pinned_obj(&arg_pins[0], concrete_callable);
+    let live_arg = |index: usize| pinned_obj(&arg_pins[index + 2], concrete_args[index]);
     let kind = unsafe {
         if !pyre_object::is_exception(exc) {
             return Ok(None);
@@ -17881,7 +18154,9 @@ pub(crate) fn try_walker_trace_exception_new<Sym: WalkSym>(
         // The pre-construction descriptor check excludes Python execution;
         // repeat it for the concrete result's eventual kind so aliases whose
         // builtin wrapper produces a different physical kind still decline.
-        let Some((class_new, class_init)) = subclass_lookups else {
+        let Some([class_new, class_init]) =
+            subclass_lookups.map(|lookups| lookups.map(|(pin, w_descr)| pinned_obj(&pin, w_descr)))
+        else {
             return Ok(None);
         };
         if canonical_class.is_null()
@@ -17936,7 +18211,7 @@ pub(crate) fn try_walker_trace_exception_new<Sym: WalkSym>(
     let w_none = pyre_object::w_none();
     let mut w_none_slot_descrs = Vec::new();
     if !is_os_error_family && !is_system_exit {
-        let any_none_arg = concrete_args.iter().any(|a| std::ptr::eq(*a, w_none));
+        let any_none_arg = (0..args.len()).any(|index| std::ptr::eq(live_arg(index), w_none));
         for (offset, value) in
             unsafe { pyre_object::interp_exceptions::w_exception_traced_construction_slots(exc) }
         {
@@ -17966,12 +18241,12 @@ pub(crate) fn try_walker_trace_exception_new<Sym: WalkSym>(
         let concrete_code = unsafe { pyre_object::interp_exceptions::w_exception_get_code(exc) };
         let code_type = unsafe { (*concrete_code).ob_type };
         if std::ptr::eq(code_type, &pyre_object::TUPLE_TYPE) {
-            Some((None, Some((false, concrete_code))))
+            Some((None, Some(false)))
         } else if std::ptr::eq(
             code_type,
             &pyre_object::specialisedtupleobject::SPECIALISED_TUPLE_OO_TYPE,
         ) {
-            Some((None, Some((true, concrete_code))))
+            Some((None, Some(true)))
         } else {
             return Ok(None);
         }
@@ -17983,7 +18258,7 @@ pub(crate) fn try_walker_trace_exception_new<Sym: WalkSym>(
         // PyPy traces the errno-to-subclass lookup with a loop-variant errno.
         // The flat NewWithVtable emit needs a constant w_class, so pinning the
         // unboxed errno deliberately creates per-errno traces/bridges.
-        let errno = concrete_args[0];
+        let errno = live_arg(0);
         let exact_int = pyre_object::tagged_int::CAN_BE_TAGGED
             && pyre_object::tagged_int::is_tagged_int(errno)
             || unsafe {
@@ -18017,9 +18292,8 @@ pub(crate) fn try_walker_trace_exception_new<Sym: WalkSym>(
         return Ok(None);
     }
 
-    let has_filename = fills_os_error_slots
-        && args.len() >= 3
-        && !unsafe { pyre_object::is_none(concrete_args[2]) };
+    let has_filename =
+        fills_os_error_slots && args.len() >= 3 && !unsafe { pyre_object::is_none(live_arg(2)) };
     let final_args_len = if has_filename { 2 } else { args.len() };
     let final_args = &args[..final_args_len];
 
@@ -18032,7 +18306,7 @@ pub(crate) fn try_walker_trace_exception_new<Sym: WalkSym>(
                 continue;
             }
             if pyre_object::tagged_int::CAN_BE_TAGGED
-                && pyre_object::tagged_int::is_tagged_int(concrete_args[index])
+                && pyre_object::tagged_int::is_tagged_int(live_arg(index))
             {
                 return Ok(None);
             }
@@ -18066,7 +18340,7 @@ pub(crate) fn try_walker_trace_exception_new<Sym: WalkSym>(
     if fills_os_error_slots && exact_os_error {
         let int_type_addr = &pyre_object::pyobject::INT_TYPE as *const _ as i64;
         let raw_errno = walker_unbox_int(ctx, op.pc, args[0], int_type_addr)?;
-        let errno_value = unsafe { pyre_object::w_int_get_value(concrete_args[0]) };
+        let errno_value = unsafe { pyre_object::w_int_get_value(live_arg(0)) };
         walker_guard_stamped_int(ctx, op.pc, raw_errno, errno_value)?;
     }
     if fills_os_error_slots {
@@ -18075,7 +18349,7 @@ pub(crate) fn try_walker_trace_exception_new<Sym: WalkSym>(
                 continue;
             }
             let arg = args[index];
-            let physical_type = unsafe { (*concrete_args[index]).ob_type } as i64;
+            let physical_type = unsafe { (*live_arg(index)).ob_type } as i64;
             walker_guard_stamped_class(ctx, op.pc, arg, physical_type)?;
         }
     }
@@ -18114,11 +18388,16 @@ pub(crate) fn try_walker_trace_exception_new<Sym: WalkSym>(
     }
 
     if let Some((direct_code, tuple_shape)) = system_exit_code {
-        let code = if let Some((specialised_oo, concrete_code)) = tuple_shape {
+        let code = if let Some(specialised_oo) = tuple_shape {
             let code = if specialised_oo {
                 crate::helpers::emit_specialised_tuple_oo_inline(ctx.trace_ctx, args[0], args[1])
             } else {
                 crate::helpers::emit_object_tuple_inline(ctx.trace_ctx, args)
+            };
+            let concrete_code = unsafe {
+                pyre_object::interp_exceptions::w_exception_get_code(
+                    pyre_object::gc_roots::shadow_stack_get(exc_slot),
+                )
             };
             ctx.trace_ctx.set_opref_concrete(
                 code,
@@ -18150,7 +18429,7 @@ pub(crate) fn try_walker_trace_exception_new<Sym: WalkSym>(
             stores.push((ExceptionAttrSlot::Filename, args[2]));
             // The fourth positional argument is winerror and is ignored on
             // non-Windows builds, matching W_OSError._parse_init_args.
-            if args.len() == 5 && !unsafe { pyre_object::is_none(concrete_args[4]) } {
+            if args.len() == 5 && !unsafe { pyre_object::is_none(live_arg(4)) } {
                 stores.push((ExceptionAttrSlot::Filename2, args[4]));
             }
         }
@@ -18792,6 +19071,11 @@ pub(crate) fn try_walker_trace_immutable_type_attr_raise<Sym: WalkSym>(
     // The authoritative walk's concrete execution — the same call the
     // residual executor would have made, raising before any heap
     // mutation.  Plain eval: the predicate excludes every user-code path.
+    let concrete_obj = live_box_ref(ctx, obj_op, concrete_obj);
+    let concrete_value = match (store_value, concrete_value) {
+        (Some(value_op), Some(value)) => Some(live_box_ref(ctx, value_op, value)),
+        _ => None,
+    };
     let result = {
         let _plain_guard = pyre_interpreter::call::force_plain_eval();
         match concrete_value {
@@ -18875,6 +19159,12 @@ pub(crate) fn try_walker_trace_readonly_descr_attr_raise<Sym: WalkSym>(
     }
     let descr_type_w_name = unsafe { pyre_object::typeobject::w_type_peek_name_obj(descr_type) };
 
+    // The guards append to `opencoder.py Trace._ops` and can minor-collect;
+    // each one takes its type from these pins.
+    let w_type_pin = residual_call::owner_root_if_gc(w_type as usize);
+    let descr_type_pin = residual_call::owner_root_if_gc(descr_type as usize);
+    let descr_type_w_name_pin = residual_call::owner_root_if_gc(descr_type_w_name as usize);
+
     // commit: pin both MRO decisions, run the authentic raise, emit inline
     // GuardClass pins the receiver payload without pinning its identity.
     let physical_type = unsafe { (*concrete_obj).ob_type } as i64;
@@ -18890,12 +19180,21 @@ pub(crate) fn try_walker_trace_readonly_descr_attr_raise<Sym: WalkSym>(
     // `typeobject.py` promotes the version tag before an MRO lookup.
     // Pinning the receiver type covers both the named descriptor resolution
     // and the default-`__setattr__` answer.
-    walker_guard_fold_type_version(ctx, op.pc, w_type, w_type_version_tag as i64)?;
+    walker_guard_fold_type_version(
+        ctx,
+        op.pc,
+        pinned_obj(&w_type_pin, w_type),
+        w_type_version_tag as i64,
+    )?;
 
     // The descriptor type's tag pins its general `__set__` / `__delete__` MRO
     // answers (`descroperation.py:117-125`).
-    let descr_type_const =
-        walker_guard_fold_type_version(ctx, op.pc, descr_type, descr_type_version_tag as i64)?;
+    let descr_type_const = walker_guard_fold_type_version(
+        ctx,
+        op.pc,
+        pinned_obj(&descr_type_pin, descr_type),
+        descr_type_version_tag as i64,
+    )?;
 
     // `typeobject.py:1046-1058` rewrites `w_name` without mutating the class
     // dictionary or its version tag.  Pin the raw slot, including its initial
@@ -18911,13 +19210,18 @@ pub(crate) fn try_walker_trace_readonly_descr_attr_raise<Sym: WalkSym>(
         &[descr_type_const],
         crate::descr::type_name_obj_descr(),
     );
-    walker_guard_fold_callable(ctx, op.pc, descr_type_name_op, descr_type_w_name)?;
+    walker_guard_fold_callable(
+        ctx,
+        op.pc,
+        descr_type_name_op,
+        pinned_obj(&descr_type_w_name_pin, descr_type_w_name),
+    )?;
 
     // Pyre stores the Python-visible class separately from the physical class
     // GuardClass reads.  Pin that class after the mandated MRO/name guard
     // sequence; unlike GuardValue on `obj_op`, this still accepts every
     // receiver of the same class and ties `w_type` to the receiver.
-    walker_guard_exact_w_class(ctx, op.pc, obj_op, w_type)?;
+    walker_guard_exact_w_class(ctx, op.pc, obj_op, pinned_obj(&w_type_pin, w_type))?;
     // GuardClass / version-tag pin / getfield can minor-collect.
     let concrete_obj = live_box_ref(ctx, obj_op, concrete_obj);
     let concrete_value = live_box_ref(ctx, value_op, concrete_value);
@@ -19384,6 +19688,9 @@ fn try_walker_orthodox_list_setitem<Sym: WalkSym>(
         ctx.trace_ctx.cut_trace_with_snapshots(pre_fold_pos);
         return Ok(None);
     };
+    // Preparing the entry can minor-collect.
+    let list_obj = pyre_object::gc_roots::shadow_stack_get(list_slot);
+    let value_obj = pyre_object::gc_roots::shadow_stack_get(value_slot);
     // `perform_call` / `finishframe` / `make_result_of_lastop` continue
     // the STORE at the next pc. The consume pops the journal root on decline
     // and counts it on success.
@@ -19401,6 +19708,7 @@ fn try_walker_orthodox_list_setitem<Sym: WalkSym>(
         sym,
         &sub_body,
         nested_entry,
+        HelperResultUse::OpcodeResult,
         &[raw_index],
         &[ConcreteValue::Int(index)],
         &[list_op, value_op],
@@ -19508,6 +19816,10 @@ pub(crate) fn try_walker_orthodox_store_subscr<Sym: WalkSym>(
             return Ok(Some(hit));
         }
     }
+    // A declined descent has recorded and cut, so the operands may have moved.
+    let list_obj = live_box_ref(ctx, list_op, list_obj);
+    let key_obj = live_box_ref(ctx, key_op, key_obj);
+    let value_obj = live_box_ref(ctx, value_op, value_obj);
 
     // Gate: list[int] = value, non-negative index in bounds. Object storage
     // accepts every reference; the unboxed strategies additionally require a
@@ -19807,6 +20119,7 @@ pub(crate) fn try_walker_orthodox_zip_next<Sym: WalkSym>(
         return Ok(None);
     }
 
+    let zip_pin = residual_call::owner_root_if_gc(zip_obj as usize);
     // The helper return *is* the FOR_ITER residual result
     // (`_setup_return_value_r`). Converted would skip the numbered
     // helper frame and resume at the CALL, re-running `zip.__next__`.
@@ -19828,7 +20141,6 @@ pub(crate) fn try_walker_orthodox_zip_next<Sym: WalkSym>(
     // exact-class and cursor checks above are the admission; the helper
     // body records the list, tuple, and bounds guards.
     // The guard appends to `opencoder.py Trace._ops` and can minor-collect.
-    let zip_pin = residual_call::owner_root_if_gc(zip_obj as usize);
     walker_guard_fold_class(ctx, op_pc, zip_op, zip_type as i64)?;
     let zip_obj = pinned_obj(&zip_pin, zip_obj);
     ctx.trace_ctx
@@ -19862,6 +20174,7 @@ pub(crate) fn try_walker_orthodox_zip_next<Sym: WalkSym>(
         unsafe { &*prep.sym_ptr },
         &prep.body,
         prep.nested,
+        HelperResultUse::OpcodeResult,
         &[],
         &[],
         &[zip_op],
@@ -19969,6 +20282,7 @@ fn try_walker_orthodox_for_iter_range_step_one<Sym: WalkSym>(
         return Ok(None);
     };
     let sym = unsafe { &*sym_ptr };
+    let iter_pin = residual_call::owner_root_if_gc(iter_obj as usize);
     // The helper's return is the ForIterNext dest, so the paused caller
     // resumes past the call (`_setup_return_value_r`).
     let Ok(nested_entry) = orthodox_helper_nested_entry(ctx, op_pc, HelperReturn::CallResult)
@@ -19979,6 +20293,7 @@ fn try_walker_orthodox_for_iter_range_step_one<Sym: WalkSym>(
         return Ok(None);
     };
 
+    let iter_obj = pinned_obj(&iter_pin, iter_obj);
     let (concrete_current, concrete_remaining, _concrete_step) =
         unsafe { pyre_object::functional::w_range_iter_fields(iter_obj) };
 
@@ -19988,7 +20303,6 @@ fn try_walker_orthodox_for_iter_range_step_one<Sym: WalkSym>(
 
     let type_addr = shape.type_addr();
     // The guard appends to `opencoder.py Trace._ops` and can minor-collect.
-    let iter_pin = residual_call::owner_root_if_gc(iter_obj as usize);
     walker_guard_fold_class(ctx, op_pc, iter_op, type_addr)?;
     let iter_obj = pinned_obj(&iter_pin, iter_obj);
     let pre_fold_pos = ctx.trace_ctx.get_trace_position();
@@ -20025,6 +20339,7 @@ fn try_walker_orthodox_for_iter_range_step_one<Sym: WalkSym>(
         sym,
         &sub_body,
         nested_entry,
+        HelperResultUse::OpcodeResult,
         &[],
         &[],
         &[iter_op],
@@ -20235,6 +20550,7 @@ pub(crate) fn try_walker_specialize_for_iter_next<Sym: WalkSym>(
     // Tracing executes the real range cursor advance.  The direct helper is
     // the same `W_IntRangeIterator.next` implementation used by the residual;
     // do not journal it, because abort recovery forwards this exact item.
+    let iter_obj = live_box_ref(ctx, iter_op, iter_obj);
     let concrete_item = unsafe { pyre_object::functional::w_range_iter_next(iter_obj) };
     debug_assert_eq!(concrete_item.is_some(), concrete_continues);
     let concrete_item_ptr = concrete_item.expect("GuardTrue(continues) implies a range item");
@@ -20481,6 +20797,7 @@ pub(crate) fn try_walker_specialize_setslice<Sym: WalkSym>(
     let in_bounds = ctx
         .trace_ctx
         .record_op(OpCode::IntLt, &[last_idx_const, tgt_len_box]);
+    let list_obj = live_box_ref(ctx, list_op, list_obj);
     let concrete_target_len = unsafe { pyre_object::w_list_len(list_obj) as i64 };
     ctx.trace_ctx.set_opref_concrete(
         in_bounds,
@@ -20660,12 +20977,14 @@ pub(crate) fn try_walker_load_global_cell_fold<Sym: WalkSym>(
     // namespace dict so later uses re-read forwarded objects
     // (`pyframe.py get_w_globals`; `shadowstack.py push_roots` / `pop_roots`).
     let frame_pin = residual_call::owner_root_if_gc(frame_ptr);
+    let code_pin = residual_call::owner_root_if_gc(w_code_ptr);
     let ns_pin = residual_call::owner_root_if_gc(w_globals as usize);
     w_globals = pinned_obj(&ns_pin, w_globals);
     if emit_module_dict_cell_fold(ctx, op_pc, dst, dst_bank, w_globals, &name)? {
         return Ok(true);
     }
     w_globals = pinned_obj(&ns_pin, w_globals);
+    let w_code_ptr = pinned_obj(&code_pin, w_code_ptr as pyre_object::PyObjectRef) as usize;
 
     // Builtins fallback: the name is absent from the
     // `ns_ptr` module dict.  Mirror `bh_load_global_fn`'s second leg —
@@ -20745,9 +21064,9 @@ pub(crate) fn try_walker_descend_frame_get_w_globals<Sym: WalkSym>(
                 .map(|()| DispatchOutcome::Continue),
         );
     }
-    let Some(frame_ptr) = ctx.trace_ctx.standard_virtualizable_ptr() else {
+    if ctx.trace_ctx.standard_virtualizable_ptr().is_none() {
         return Ok(None);
-    };
+    }
     let Some((_, majit_ir::Value::Ref(debugdata_ref))) = ctx
         .trace_ctx
         .virtualizable_entry_at(crate::virtualizable_spec::DEBUGDATA_VABLE_FIELD_INDEX)
@@ -20767,6 +21086,10 @@ pub(crate) fn try_walker_descend_frame_get_w_globals<Sym: WalkSym>(
     if take_operator_residual_decline::<Sym>(op_pc) {
         return Ok(None);
     }
+    // Read after the preparation, which can minor-collect and move the frame.
+    let Some(frame_ptr) = ctx.trace_ctx.standard_virtualizable_ptr() else {
+        return Ok(None);
+    };
     let frame_obj = frame_ptr as pyre_object::PyObjectRef;
     // `perform_call` raises `ChangeFrame`; `finishframe` /
     // `make_result_of_lastop` write the dest and `_interpret` continues

@@ -3,7 +3,7 @@
 # reaches the arm this pins.
 # parity-tests reason: an identity and an answered class where PyPy differs from
 # CPython on purpose.
-# pyre-check: pypy-diverges: pins that an unfiltered `subgroup` is rebuilt;
+# pyre-check: pypy-diverges[AssertionError]: pins that an unfiltered `subgroup` is rebuilt;
 # `app_group.py subgroup` returns `self` there on purpose ("this is the
 # difference to split!"), so pypy3 answers `eg.subgroup(cond) is eg` True and a
 # `BaseExceptionGroup` subclass rather than `ExceptionGroup`.

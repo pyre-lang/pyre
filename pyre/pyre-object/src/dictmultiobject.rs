@@ -714,8 +714,8 @@ pub unsafe fn dict_entries_insert_hashed(
     hash: i64,
     obj: PyObjectRef,
     value: PyObjectRef,
-) -> Option<PyObjectRef> {
-    entries.insert_with_hash(hash as u64, ObjectKey(obj), value)
+) {
+    entries.insert_with_hash(hash as u64, ObjectKey(obj), value);
 }
 
 /// Read the value stored at an entry index the caller already settled on —
@@ -793,6 +793,10 @@ pub unsafe fn dict_entries_setitem_lookup_done(
 /// The owned-key store — [`dict_entries_probe_object`]'s twin, hashing `key`
 /// through [`object_key_for`] the way `dict_entries_remove_object` does.
 ///
+/// The caller's lookup already missed and ran every user `__eq__` it needed.
+/// The store is a callback-free probe: a `FLAG_STORE` lookup claims an index
+/// slot, and user code inside it could reshape the table under that claim.
+///
 /// `@jit.look_inside_iff(jit.isvirtual(d) and jit.isconstant(key))` on
 /// `_ll_dict_setitem_lookup_done` (`rordereddict.py`).
 ///
@@ -819,7 +823,9 @@ pub unsafe fn dict_entries_insert_object(
     let value_slot = roots.base();
     let _ = roots.pin_root(value);
     let (object_key, hash) = object_key_for(key);
+    crate::dict_eq_hook::begin_callback_free_probe();
     entries.insert_with_hash(hash as u64, object_key, roots.get(value_slot));
+    crate::dict_eq_hook::end_callback_free_probe();
 }
 
 /// The stored key's object word at an entry index, `None` once the walk has
@@ -3204,6 +3210,11 @@ unsafe fn w_module_dict_setitem_str_internal(
             w_module_dict_object_storage_mut(roots.get(obj_slot)),
             key_str,
         );
+        // A str subclass `__eq__` raised in the probe: nothing is stored
+        // (`rordereddict.py ll_dict_lookup` raises out of `ll_dict_setitem`).
+        if take_dict_key_error() {
+            return;
+        }
         if idx < 0 {
             let w_key = wrap_str_storage(key_str);
             let entries = w_module_dict_object_storage_mut(roots.get(obj_slot));
@@ -4210,7 +4221,9 @@ unsafe fn w_dict_store_checked_inner(
     }
     if strategy_is(dstrategy, StrategyKind::Bytes) {
         if is_exact_bytes_key(key) {
-            w_dict_store_bytes_strategy(obj, key, value);
+            if w_dict_store_bytes_strategy(obj, key, value) < 0 {
+                return Err(DictKeyError);
+            }
             return Ok(());
         }
         crate::with_roots!(obj, key, value => switch_or_dict_key_error(strategy, obj))?;
@@ -4224,7 +4237,9 @@ unsafe fn w_dict_store_checked_inner(
     }
     if strategy_is(dstrategy, StrategyKind::Int) {
         if crate::listobject::is_plain_int1(key) {
-            w_dict_store_int_strategy(obj, key, value);
+            if w_dict_store_int_strategy(obj, key, value) < 0 {
+                return Err(DictKeyError);
+            }
             return Ok(());
         }
         crate::with_roots!(obj, key, value => switch_or_dict_key_error(strategy, obj))?;
@@ -4408,6 +4423,10 @@ pub unsafe fn w_dict_setdefault_checked(
         None
     };
     if let Some(existing) = typed {
+        // `ll_dict_setdefault` raises MemoryError when the insert fails.
+        if existing.is_none() && crate::gc_hook::gc_alloc_failed_pending() {
+            return Err(DictKeyError);
+        }
         // `return w_default` reads the livevar `pop_roots` reloaded.
         return Ok(existing.unwrap_or_else(|| _dict_guard.root(2)));
     }
@@ -6529,25 +6548,37 @@ pub unsafe fn w_dict_copy_object_strategy(
 ///
 /// look_inside_iff lives on `ll_dict_setitem_lookup_done`.
 ///
+/// Returns `0`, or `-1` with the exception pending, the status word of
+/// [`w_dict_object_setitem_callback_free`].
+///
 /// # Safety
 /// `obj` must point to a valid `W_DictObject` on
 /// [`crate::dictmultiobject::INT_DICT_STRATEGY`]; `key` must be a
 /// plain `W_IntObject` (not bool).
-pub unsafe fn w_dict_store_int_strategy(obj: PyObjectRef, key: PyObjectRef, value: PyObjectRef) {
+pub unsafe fn w_dict_store_int_strategy(
+    obj: PyObjectRef,
+    key: PyObjectRef,
+    value: PyObjectRef,
+) -> i64 {
     lock_dict_refs!(_dict_guard, obj, key, value);
     let dict = &mut *(obj as *mut W_DictObject);
     let entries = &mut *(dict.dstorage as *mut IntDictStorage);
     let k = crate::listobject::plain_int_w(key);
-    let fresh = entries.insert(k, value).is_none();
-    if crate::gc_hook::gc_alloc_failed_pending() {
-        return;
-    }
+    let len_before = entries.len();
+    entries.insert(k, value);
     let live_obj = _dict_guard.root(0);
-    if fresh {
-        let dict = &mut *(live_obj as *mut W_DictObject);
-        dict.keys_version = dict.keys_version.wrapping_add(1);
-    }
+    // A new key adds one to the version; an overwrite and a failed insert add
+    // nothing. The sum has no branch, so no case is a guard in a trace. The
+    // barrier precedes the exception check: an exception that was pending on
+    // entry does not stop the store.
+    let dict = &mut *(live_obj as *mut W_DictObject);
+    let len_after = (*(dict.dstorage as *const IntDictStorage)).len();
+    dict.keys_version = dict.keys_version.wrapping_add(len_after - len_before);
     dict_write_barrier(live_obj);
+    if crate::gc_hook::gc_alloc_failed_pending() {
+        return -1;
+    }
+    0
 }
 
 /// Internal helper: `IntDictStrategy::setdefault` body —
@@ -6555,8 +6586,9 @@ pub unsafe fn w_dict_store_int_strategy(obj: PyObjectRef, key: PyObjectRef, valu
 /// `self.unerase(w_dict.dstorage).setdefault(self.unwrap(w_key), w_default)`.
 /// Caller must have already verified `is_correct_type(w_key)`.
 ///
-/// `Some` is the stored value; `None` means the default was stored and the
-/// caller returns its rooted default.
+/// `Some` is the stored value; `None` means the default was stored, or its
+/// allocation failed and the exception is pending. The caller tells them
+/// apart and returns its rooted default.
 ///
 /// # Safety
 /// Same as [`w_dict_store_int_strategy`].
@@ -6569,13 +6601,16 @@ pub unsafe fn w_dict_setdefault_int_strategy(
     let dict = &mut *(obj as *mut W_DictObject);
     let entries = &mut *(dict.dstorage as *mut IntDictStorage);
     let k = crate::listobject::plain_int_w(key);
+    let len_before = entries.len();
     let existing = entries.setdefault(k, value);
-    if existing.is_some() || crate::gc_hook::gc_alloc_failed_pending() {
+    if existing.is_some() {
         return existing;
     }
     let live_obj = _dict_guard.root(0);
+    // As in [`w_dict_store_int_strategy`].
     let dict = &mut *(live_obj as *mut W_DictObject);
-    dict.keys_version = dict.keys_version.wrapping_add(1);
+    let len_after = (*(dict.dstorage as *const IntDictStorage)).len();
+    dict.keys_version = dict.keys_version.wrapping_add(len_after - len_before);
     dict_write_barrier(live_obj);
     None
 }
@@ -6902,34 +6937,43 @@ pub unsafe fn w_dict_switch_int_to_object_strategy(w_dict: PyObjectRef) -> bool 
 ///
 /// look_inside_iff lives on `ll_dict_setitem_lookup_done`.
 ///
+/// Returns the status word of [`w_dict_store_int_strategy`].
+///
 /// # Safety
 /// `obj` must point to a valid `W_DictObject` on
 /// [`crate::dictmultiobject::BYTES_DICT_STRATEGY`]; `key` must be a
 /// `W_BytesObject`.
-pub unsafe fn w_dict_store_bytes_strategy(obj: PyObjectRef, key: PyObjectRef, value: PyObjectRef) {
+pub unsafe fn w_dict_store_bytes_strategy(
+    obj: PyObjectRef,
+    key: PyObjectRef,
+    value: PyObjectRef,
+) -> i64 {
     lock_dict_refs!(_dict_guard, obj, key, value);
     let dict = &mut *(obj as *mut W_DictObject);
     let entries = &mut *(dict.dstorage as *mut BytesDictStorage);
     let k = BytesKey(crate::w_bytes_block(key) as *mut crate::bytesobject::BytesBlock);
-    let fresh = entries.insert(k, value).is_none();
-    if crate::gc_hook::gc_alloc_failed_pending() {
-        return;
-    }
+    let len_before = entries.len();
+    entries.insert(k, value);
+    // `pop_roots`: `w_dict` is a livevar across `ll_dict_setitem`.
     let live_obj = _dict_guard.root(0);
-    if fresh {
-        // `pop_roots`: `w_dict` is a livevar across `ll_dict_setitem`.
-        let dict = &mut *(live_obj as *mut W_DictObject);
-        dict.keys_version = dict.keys_version.wrapping_add(1);
-    }
+    // Branch-free, as in [`w_dict_store_int_strategy`].
+    let dict = &mut *(live_obj as *mut W_DictObject);
+    let len_after = (*(dict.dstorage as *const BytesDictStorage)).len();
+    dict.keys_version = dict.keys_version.wrapping_add(len_after - len_before);
     dict_write_barrier(live_obj);
+    if crate::gc_hook::gc_alloc_failed_pending() {
+        return -1;
+    }
+    0
 }
 
 /// Internal helper: `BytesDictStrategy::setdefault` body —
 /// `dictmultiobject.py AbstractTypedStrategy.setdefault`.  Caller must
 /// have already verified `is_correct_type(w_key)`.
 ///
-/// `Some` is the stored value; `None` means the default was stored and the
-/// caller returns its rooted default.
+/// `Some` is the stored value; `None` means the default was stored, or its
+/// allocation failed and the exception is pending. The caller tells them
+/// apart and returns its rooted default.
 ///
 /// # Safety
 /// Same as [`w_dict_store_bytes_strategy`].
@@ -6942,13 +6986,16 @@ pub unsafe fn w_dict_setdefault_bytes_strategy(
     let dict = &mut *(obj as *mut W_DictObject);
     let entries = &mut *(dict.dstorage as *mut BytesDictStorage);
     let k = BytesKey(crate::w_bytes_block(key) as *mut crate::bytesobject::BytesBlock);
+    let len_before = entries.len();
     let existing = entries.setdefault(k, value);
-    if existing.is_some() || crate::gc_hook::gc_alloc_failed_pending() {
+    if existing.is_some() {
         return existing;
     }
     let live_obj = _dict_guard.root(0);
+    // As in [`w_dict_store_int_strategy`].
     let dict = &mut *(live_obj as *mut W_DictObject);
-    dict.keys_version = dict.keys_version.wrapping_add(1);
+    let len_after = (*(dict.dstorage as *const BytesDictStorage)).len();
+    dict.keys_version = dict.keys_version.wrapping_add(len_after - len_before);
     dict_write_barrier(live_obj);
     None
 }
@@ -10738,7 +10785,7 @@ mod tests {
     }
 
     /// A bucket that already holds a raising key and the incoming key's
-    /// own object: `lookup_for_store` probes the raising key first, then
+    /// own object: the store's lookup probes the raising key first, then
     /// the own-key slot.  Direct-compare must not match the own object
     /// after that raise, or `insert` REPLACES and the checked store's
     /// `dict_entries_pop_last` undo drops an unrelated last entry.
@@ -10756,17 +10803,17 @@ mod tests {
             let v_own = w_int_new(20);
             let v_later = w_int_new(30);
             let v_new = w_int_new(99);
-            assert!(dict_entries_insert_hashed(&mut entries, hash, k_raise, v_raise).is_none());
-            assert!(dict_entries_insert_hashed(&mut entries, hash, k_own, v_own).is_none());
-            assert!(dict_entries_insert_hashed(&mut entries, hash, k_later, v_later).is_none());
+            dict_entries_insert_hashed(&mut entries, hash, k_raise, v_raise);
+            dict_entries_insert_hashed(&mut entries, hash, k_own, v_own);
+            dict_entries_insert_hashed(&mut entries, hash, k_later, v_later);
             assert_eq!(entries.len(), 3);
 
             RAISING_EQ_CALLS.with(|c| c.set(0));
             crate::dict_eq_hook::register_eq_w_hook(raising_eq);
-            let previous = dict_entries_insert_hashed(&mut entries, hash, k_own, v_new);
+            dict_entries_insert_hashed(&mut entries, hash, k_own, v_new);
             crate::dict_eq_hook::clear_eq_w_hook();
 
-            assert!(previous.is_none(), "raise must miss, so the store appends");
+            assert_eq!(entries.len(), 4, "raise must miss, so the store appends");
             assert!(crate::interp_exceptions::rpyexc_occurred());
             dict_entries_pop_last(&mut entries);
             let _ = crate::interp_exceptions::rpyexc_fetch();
@@ -10938,6 +10985,53 @@ mod tests {
             assert_eq!(w_dict_keys_version(dict), inserted_version);
             assert!(w_dict_delitem(dict, w_int_new(1)));
             assert_ne!(w_dict_keys_version(dict), inserted_version);
+        }
+    }
+
+    /// An exception pending on entry does not hide a store from the version,
+    /// and the checked store reports the exception.
+    #[test]
+    fn typed_stores_with_a_pending_exception_update_the_version_and_fail() {
+        fn occurred() -> bool {
+            crate::gc_hook::hook_test_effects_visible()
+        }
+        let _hook_lock = crate::gc_hook::hook_test_guard();
+        install_test_hash_hook();
+        let keys: [fn(u8) -> PyObjectRef; 2] =
+            [|n| w_int_new(n.into()), |n| crate::w_bytes_from_bytes(&[n])];
+        for key in keys {
+            let dict = w_dict_new();
+            unsafe {
+                assert!(w_dict_store_checked(dict, key(1), w_int_new(10)).is_ok());
+                let version = w_dict_keys_version(dict);
+                let (stored, defaulted) = (key(2), key(3));
+                majit_gc::set_active_exception_occurred(Some(occurred));
+                let store = w_dict_store_checked(dict, stored, crate::w_none());
+                let default = w_dict_setdefault_checked(dict, defaulted, crate::w_none());
+                majit_gc::set_active_exception_occurred(None);
+                assert!(store.is_err());
+                assert!(default.is_err());
+                assert_eq!(w_dict_len(dict), 3);
+                assert_eq!(w_dict_keys_version(dict), version + 2);
+            }
+        }
+    }
+
+    /// An exception raised in the probe stops a name store into a module dict
+    /// on the object strategy.
+    #[test]
+    fn module_dict_name_store_stops_at_a_raised_probe() {
+        install_test_hash_hook();
+        let md = w_module_dict_new();
+        unsafe {
+            w_dict_store(md, w_int_new(0), w_int_new(1));
+            assert!(w_module_dict_is_object_strategy(md));
+            let version = w_dict_keys_version(md);
+            crate::interp_exceptions::publish_memory_error();
+            w_module_dict_setitem_str(md, "x", w_int_new(2));
+            assert!(!crate::interp_exceptions::rpyexc_fetch().is_null());
+            assert_eq!(w_dict_len(md), 1);
+            assert_eq!(w_dict_keys_version(md), version);
         }
     }
 

@@ -17,7 +17,7 @@
 # keyword produces reads the same object, so it is pinned here too.
 # `keyword_names_w` / `keywords_w` keep the name out of band (`argument.py`).
 # Each unknown-name row pins CPython 3.14.6.
-# pyre-check: pypy-diverges: pypy3 words round/pow/int/str as "takes no keyword arguments" (and names `int.__new__`/`str.__new__`); type.__init_subclass__ names `object` rather than `C`; sum with two extras is "unexpected keyword" rather than "takes at most 2 arguments"; applevel sorted reports `sorted()` rather than `sort()`.
+# pyre-check: pypy-diverges[AssertionError]: pypy3 words round/pow/int/str as "takes no keyword arguments" (and names `int.__new__`/`str.__new__`); type.__init_subclass__ names `object` rather than `C`; sum with two extras is "unexpected keyword" rather than "takes at most 2 arguments"; applevel sorted reports `sorted()` rather than `sort()`.
 class S(str):
     def __repr__(self):
         return "S(%s)" % str.__repr__(self)

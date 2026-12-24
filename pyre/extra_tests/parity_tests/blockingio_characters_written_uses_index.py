@@ -1,4 +1,4 @@
-# pyre-check: pypy-diverges: `W_OSError.descr_set_written` stores `space.int_w`,
+# pyre-check: pypy-diverges[AssertionError]: `W_OSError.descr_set_written` stores `space.int_w`,
 # so an `__int__`-only value is accepted and an oversized int raises
 # OverflowError. `OSError_written_set` stores `PyNumber_AsSsize_t`, which
 # calls `__index__` and raises ValueError when the int does not fit.

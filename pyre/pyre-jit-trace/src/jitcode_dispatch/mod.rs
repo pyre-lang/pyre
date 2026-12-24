@@ -745,6 +745,40 @@ impl HelperReturn {
     }
 }
 
+/// What the walk does with the return of a helper it descends into
+/// ([`specialize::run_orthodox_helper_subwalk`]).
+///
+/// `pyjitpl.py MetaInterp.perform_call` pushes one `MIFrame` per call, and
+/// `finishframe` hands a frame's return to the frame below it
+/// (`MIFrame.make_result_of_lastop`). `blackhole.py
+/// convert_and_run_from_pyjitpl` copies every one of those frames, so the
+/// code between a helper's return and the opcode's result always runs. The
+/// walk has a frame for the Python code and one for each helper. It has none
+/// for its own code, so the caller of a descent states here whether any of
+/// that code is left to run.
+///
+/// A descent with work left can still answer [`Self::OpcodeResult`] when it
+/// pauses a level that does the work: `argument.py _match_signature` returns
+/// into `OperatorTail::FuncRun`, which runs the function and returns the
+/// CALL's result.
+///
+/// [`HelperReturn`] answers a different question, which section a guard
+/// inside the helper numbers.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum HelperResultUse {
+    /// The helper finishes the opcode at `op_pc`: its return is the
+    /// opcode's result, or the opcode has none. A blackhole may run the
+    /// helper to its end and continue the Python frame past the opcode
+    /// (`_setup_return_value_*`).
+    OpcodeResult,
+    /// The walk takes the return back and does the rest of the opcode
+    /// itself: it binds an argument, calls the function, or writes another
+    /// value to the result. A blackhole image that includes the helper loses
+    /// that rest, so the opcode is resumed at its entry instead
+    /// ([`FbwWalkMode::call_entry_helper_chain`]).
+    TakenBack,
+}
+
 /// The shape of the transparent helper levels above the innermost Python
 /// frame on `framestack`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1325,6 +1359,25 @@ fn journaled_concrete_traceback_attach(
     *exc_ptr = pyre_object::gc_roots::shadow_stack_get(slot);
 }
 
+/// Whether every run of the trace finds `exc_object` set on the carrier `exc`.
+///
+/// The recording's own carrier proves nothing: a compiled callee may finish
+/// with a lazy `OperationError(w_type, None)`, whose memo is still null.
+/// Proof is a memo box cached by the heapcache whose non-nullness an
+/// allocation or a guard established. A box cached by a bare getfield has no
+/// such knowledge. A constant carrier is one object, and no store resets a
+/// filled memo to null.
+fn exc_memo_is_proven(ctx: &mut TraceCtx, exc: OpRef) -> bool {
+    if exc.is_constant() {
+        return true;
+    }
+    let memo_index = crate::descr::pyerror_exc_object_descr().index();
+    match ctx.heapcache_getfield_cached(exc, memo_index) {
+        Some(memo) => crate::state::frame_debugdata_box_is_known_non_null(ctx, memo),
+        None => false,
+    }
+}
+
 /// The application exception object of a carrier-backed cell, for walker
 /// field operations: `error.py OperationError.get_w_value`.  Callers keep the
 /// original carrier box in the standing exception cell.
@@ -1341,15 +1394,10 @@ pub(crate) fn exc_cell_w_value_for_recording(
         .as_ref()
         .map(|pin| pin.get().0 as pyre_object::PyObjectRef)
         .unwrap_or(exc_ptr);
-    // `error.py OperationError.get_w_value` returns the memoised `_w_value`
-    // without normalizing.  Every carrier the JIT exception cells receive is
-    // published with that memo already set (`runtime_ops.rs
-    // jit_publish_residual_error`, `PyError::from_exc_object`), so the
-    // recording reads the field.  The residual conversion below is only for a
-    // carrier that reached the cell without a memo.
     let memoised =
         unsafe { (*(live_carrier as *mut pyre_interpreter::error::PyErrorObject)).exc_object };
-    if !memoised.is_null() {
+    let has_instance = !memoised.is_null() && unsafe { pyre_object::is_exception(memoised) };
+    if has_instance && exc_memo_is_proven(ctx, exc) {
         let w_value_box =
             crate::state::opimpl_getfield_gc_r(ctx, exc, crate::descr::pyerror_exc_object_descr());
         // Recording can collect (see `intern_live_exc`); reread the field
@@ -1363,7 +1411,17 @@ pub(crate) fn exc_cell_w_value_for_recording(
         ctx.set_opref_concrete(w_value_box, Value::Ref(majit_ir::GcRef(memoised as usize)));
         return (w_value_box, memoised);
     }
-    let w_value = pyre_interpreter::error::exc_cell_w_value(live_carrier);
+    // `error.py OperationError.normalize_exception` tests `_w_value` on every
+    // run and instantiates `w_type` when it is None. The residual makes that
+    // test at run time. It may run a constructor and it writes the memo, so it
+    // carries `default_effect_info()`; `exc` escapes into it, which drops the
+    // cached memo. The result is not cached as the memo: when the constructor
+    // fails, the residual answers that failure and leaves the field alone.
+    let w_value = if has_instance {
+        memoised
+    } else {
+        pyre_interpreter::error::exc_cell_w_value(live_carrier)
+    };
     let w_value_pin = residual_call::owner_root_if_gc(w_value as usize);
     let helper = crate::runtime_fnaddr_patch::runtime_fnaddr_by_path(
         "pyre_interpreter::error::pyerror_to_exc_object",
@@ -1745,18 +1803,29 @@ pub struct FbwWalkMode<Sym: WalkSym> {
     /// callee's first step latches the callee-entry multi-frame image.
     pub helper_return: HelperReturn,
     /// Whether this walk, or a helper walk enclosing it, is a descent whose
-    /// return the walk takes back (`orthodox_helper_boxed`, bank `'v'`)
-    /// instead of writing it to the CALL's result. Nested walks inherit it
-    /// while [`Self::helper_return`] restarts from `CallResult`.
+    /// return the walk takes back ([`HelperResultUse::TakenBack`]). Set by
+    /// `run_orthodox_helper_subwalk` alone. Nested walks inherit it, Python
+    /// callees included, while [`Self::helper_return`] restarts from
+    /// `CallResult`.
     ///
     /// Such a helper runs inside a CALL the walk performs itself, such as
-    /// `argument.py _match_signature`'s `space.newdict(kwargs=True)`. No
+    /// `executioncontext.py call_trace` or `typeobject.py unwrap_cell`. No
     /// `MIFrame` holds the code between the helper's return and the CALL's
     /// result, so a blackhole image that ends in that helper or below it
     /// writes the helper's return into the CALL's result register.
-    /// `latch_abort_blackhole` declines under it, and the enclosing Python
-    /// CALL latches its CALL-entry image instead.
+    /// `latch_abort_blackhole` declines a helper under it and
+    /// `latch_too_long_blackhole` declines a Python callee as well; the
+    /// enclosing Python CALL latches its CALL-entry image instead.
     pub(crate) call_entry_helper_chain: bool,
+    /// The native `Arguments` an enclosing `_match_signature` descent passes
+    /// as `self` (`HelperEntry::hold_native_arguments`). Set by
+    /// `run_orthodox_helper_subwalk` alone; nested walks inherit it, and it
+    /// goes with the mode of the descent. A binder that the sub-walk driver
+    /// runs after the descent suspended owns it through its frame's mode.
+    ///
+    /// `latch_abort_blackhole` and `splice_ancestor_helper_slice` decline an
+    /// image that would still read it (`frame_holds_native_arguments`).
+    pub(crate) native_arguments: Option<std::rc::Rc<pyre_interpreter::argument::Arguments>>,
     /// `_match_signature` (and nested finditem) may record `CALL_MAY_FORCE`:
     /// `GUARD_NOT_FORCED` resumes in that numbered section (`pyjitpl.py`
     /// `perform_call` / `newframe`). Builtin wrappers also enter
@@ -1846,6 +1915,7 @@ impl<Sym: WalkSym> Clone for FbwWalkMode<Sym> {
             transparent_helper_jitcode_index: self.transparent_helper_jitcode_index,
             helper_return: self.helper_return,
             call_entry_helper_chain: self.call_entry_helper_chain,
+            native_arguments: self.native_arguments.clone(),
             allow_numbered_may_force: self.allow_numbered_may_force,
             transparent_helper_effects_at_entry: self.transparent_helper_effects_at_entry,
             transparent_helper_journal_at_entry: self.transparent_helper_journal_at_entry,
@@ -1884,6 +1954,7 @@ impl<Sym: WalkSym> Default for FbwWalkMode<Sym> {
             transparent_helper_jitcode_index: None,
             helper_return: HelperReturn::CallResult,
             call_entry_helper_chain: false,
+            native_arguments: None,
             allow_numbered_may_force: false,
             transparent_helper_effects_at_entry: None,
             transparent_helper_journal_at_entry: None,
@@ -2324,8 +2395,15 @@ impl<Sym: WalkSym> WalkContext<'_, '_, Sym> {
     ///
     /// The residual-call arms that save the slot across a nested walk need
     /// the `None` case too, which [`WalkContext::set_last_exc_value`] cannot
-    /// express.
+    /// express. The saved concrete is a copy the walk outlived, so it is read
+    /// back off the exception's box.
     fn restore_last_exc_value(&self, exc: Option<OpRef>, concrete: ConcreteValue) {
+        let concrete = match (exc, concrete) {
+            (Some(exc), ConcreteValue::Ref(p)) if !p.is_null() => {
+                live_box_concrete(&*self.trace_ctx, exc, concrete)
+            }
+            _ => concrete,
+        };
         let mut sess = self.session.borrow_mut();
         sess.last_exc_value = exc;
         sess.last_exc_value_concrete = concrete;
@@ -5746,6 +5824,9 @@ pub fn walk<Sym: WalkSym>(
                 // by this step no longer carries a callee coordinate: the
                 // completed opcode's own frame owns the post-step handoff.
                 ctx.session.borrow_mut().crossed_inline_subwalk = false;
+                if let (DispatchOutcome::Continue, next_pc) = &stepped {
+                    residual_call::note_residual_call_finished(ctx, code, *next_pc);
+                }
                 stepped
             }
             // Not an abort: a nested inline_call asked the heap-owned
@@ -5770,7 +5851,7 @@ pub fn walk<Sym: WalkSym>(
                     }
                     if !abort_blackhole_latched() {
                         let resume_pc = residual_call::abort_latch_resume_pc(ctx, opcode_position);
-                        let _ = latch_abort_blackhole(ctx, resume_pc, "mod2730-too-long");
+                        let _ = latch_too_long_blackhole(ctx, resume_pc, "mod2730-too-long");
                     }
                 }
                 return Err(error);
@@ -6085,7 +6166,8 @@ pub fn walk<Sym: WalkSym>(
             // returns `TraceTooLong` so the enclosing Python CALL can
             // latch; an effectful walk without a complete image keeps
             // executing every call (`helper_too_long_decision`).
-            let mut blackhole_latched = snapshot_safe && latch_abort_blackhole(ctx, pc, "mod2786");
+            let mut blackhole_latched =
+                snapshot_safe && latch_too_long_blackhole(ctx, pc, "mod2786");
             // Root-walk too-long publishes the walker mirror (`_copy_data_from_miframe`
             // equivalent).  Ask the height check here, while a refusal can still
             // unstage: a preflighted adopt treats a later decline as an assert.
@@ -9552,20 +9634,23 @@ pub(crate) fn ctor_continuation_assembler_parent_frame(
 /// `(w_type, *args)` tuple `typeobject.py descr_call` keeps for `__init__`.
 /// BinopLast names r1, the `(lhs, rhs, w_op_tag)` tuple
 /// `descroperation.py binop_impl` keeps for the unsupported-operand TypeError.
+/// FuncRun names r1 to r3, the function, the scope array
+/// `pycode.py PyCode.funcrun` runs it over and the code.
+/// `extra` holds these boxes in
+/// register order, and is empty where only the frame's shape is read.
 /// `blackhole` is `None` because the level owns no register banks to force,
 /// and `call_stack_overrides` is empty because it has no operand stack.
 pub(crate) fn operator_continuation_parent_frame(
     tail: crate::operator_continuation::OperatorTail,
-    receiver: Option<OpRef>,
+    extra: &[OpRef],
 ) -> Option<InlineParentFrame> {
     let jitcode_index = crate::operator_continuation::jitcode_index(tail)?;
     let resume_pc = crate::operator_continuation::resume_pc(tail)?;
     let pending = OpRef::const_ptr(majit_ir::GcRef::NULL);
-    let boxes = if tail.has_receiver() {
-        vec![pending, receiver.unwrap_or(pending)]
-    } else {
-        vec![pending]
-    };
+    let mut boxes = vec![pending; 1 + tail.extra_refs()];
+    for (slot, &extra) in boxes[1..].iter_mut().zip(extra) {
+        *slot = extra;
+    }
     let result_slot = call_result_slot(jitcode_index as u32, resume_pc, boxes.len());
     Some(InlineParentFrame {
         jitcode_index: jitcode_index as u32,
@@ -15229,6 +15314,8 @@ pub(super) fn walker_walk_call_trace<Sym: WalkSym>(
         sym,
         &sub_body,
         nested_entry,
+        // `pyframe.py execute_frame` runs the callee's body after this hook.
+        HelperResultUse::TakenBack,
         &[],
         &[],
         &ref_args,

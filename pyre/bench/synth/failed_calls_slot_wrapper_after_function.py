@@ -18,10 +18,15 @@ class C:
 
 
 callables = [f, C.m, [].__len__]
+refused = []
 for c in callables:
+    count = 0
     for _ in range(1000):
         try:
             c(None)
         except TypeError:
-            pass
+            count += 1
+    refused.append(count)
+# `C.m(None)` binds `self` and succeeds.
+assert refused == [1000, 0, 1000], refused
 print("PASS")

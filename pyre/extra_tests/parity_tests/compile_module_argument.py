@@ -1,4 +1,4 @@
-# pyre-check: pypy-diverges: PyPy 3.11 compile() has no module= / _feature_version=.
+# pyre-check: pypy-diverges[TypeError]: PyPy 3.11 compile() has no module= / _feature_version=.
 # CPython-suite gap: test_compile.test_filter_syntax_warnings_by_module covers
 # filter matching but not the TypeError text or WarningMessage.module for
 # omitted / None / str.

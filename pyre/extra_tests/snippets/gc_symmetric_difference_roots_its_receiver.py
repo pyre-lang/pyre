@@ -51,3 +51,4 @@ for _ in range(25):
     print(len(frozenset({Probe(), tracked()}) ^ frozenset({Probe()})))
 
 print("receiver liveness observed:", sorted(SEEN))
+assert SEEN == {True}, SEEN

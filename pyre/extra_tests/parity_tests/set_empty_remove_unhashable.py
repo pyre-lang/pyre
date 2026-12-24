@@ -1,4 +1,4 @@
-# pyre-check: pypy-diverges: pypy3's EmptySetStrategy.remove answers without hashing, so set().remove([]) is KeyError and set().discard([]) is None there
+# pyre-check: pypy-diverges[AssertionError]: pypy3's EmptySetStrategy.remove answers without hashing, so set().remove([]) is KeyError and set().discard([]) is None there
 # CPython-suite gap: `test_set` asserts TypeError for an unhashable `remove`
 # and `discard` only on a populated set, so it never reaches the empty set.
 #

@@ -121,7 +121,10 @@ def kw_boom(*, obj):
 for _ in range(8):
     try:
         kw_boom(obj=Boom())
-    except AttributeError:
-        pass
+    except AttributeError as exc:
+        names = [f.name for f in traceback.extract_tb(exc.__traceback__)]
+        assert names == ["<module>", "kw_boom"], names
+    else:
+        raise AssertionError("kw_boom() did not raise")
 
 print("OK")

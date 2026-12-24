@@ -10,7 +10,7 @@ A script's leading comment block carries directives:
 
     # cpyext-fixture: <name> [<suffix>]   (repeatable; compiles fixtures/<name>.c)
     # cpyext-env: NAME=<file>             (NAME=<tmpdir>/<file>)
-    # cpyext-expect: <marker>             (stripped stdout must equal this)
+    # cpyext-expect: <marker>             (required; stripped stdout must equal this)
     # cpyext-expect-exit: <code>          (default 0)
     # cpyext-expect-stderr-contains: <text>
 
@@ -155,6 +155,8 @@ def _compile(name: str, suffix: str, directory: Path) -> str:
 
 def _run_one(script: Path, pyre: Path, timeout: int) -> tuple[str, bool, str]:
     header = _parse_header(script.read_text(encoding="utf-8"))
+    if header["expect"] is None:
+        return script.name, False, "missing cpyext-expect directive"
     try:
         tmp = tempfile.TemporaryDirectory(prefix="pyre-cpyext-")
     except OSError as exc:
@@ -195,7 +197,7 @@ def _run_one(script: Path, pyre: Path, timeout: int) -> tuple[str, bool, str]:
         problems = []
         if proc.returncode != expected_exit:
             problems.append(f"exit {proc.returncode}, expected {expected_exit}")
-        if header["expect"] is not None and proc.stdout.strip() != header["expect"]:
+        if proc.stdout.strip() != header["expect"]:
             problems.append(
                 f"stdout {proc.stdout.strip()!r} != {header['expect']!r}"
             )
@@ -240,6 +242,9 @@ def main() -> int:
         for script in scripts:
             print(script)
         return 0
+    if not scripts:
+        print("no cpyext scripts selected", file=sys.stderr)
+        return 1
     pyre = Path(args.pyre)
     if not pyre.is_file():
         print(f"FAIL pyre binary not found: {pyre}", file=sys.stderr)

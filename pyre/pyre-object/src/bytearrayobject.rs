@@ -47,11 +47,12 @@ pub struct W_BytearrayObject {
     /// Same size and bit validity as `usize`, so `offset_of!` and the JIT's
     /// `Type::Int` read are unchanged.
     pub length: AtomicUsize,
-    /// CPython `PyByteArrayObject.ob_alloc`, including the trailing NUL byte.
+    /// `PyByteArrayObject.ob_alloc`: the payload size of the storage, 0 while
+    /// there is none.
     ///
     /// This cannot be derived from `Vec::capacity()`: Rust's allocator uses a
     /// different growth policy, while `bytearray.__alloc__()` and
-    /// `bytearray.__sizeof__()` expose CPython's logical allocation directly.
+    /// `bytearray.__sizeof__()` expose this logical allocation.
     pub alloc: usize,
     /// Logical `ob_start - ob_bytes` offset. pyre keeps the payload itself at
     /// `Vec[0]`, but preserves this allocation state for prefix slice deletes.
@@ -156,7 +157,7 @@ impl crate::lltype::GcType for W_BytearrayObjectUser {
 /// (the `Vec<u8>`-by-value argument never crosses a residual call ABI).
 fn w_bytearray_alloc(buf: Vec<u8>) -> PyObjectRef {
     let length = buf.len();
-    let alloc = if buf.is_empty() { 0 } else { buf.len() + 1 };
+    let alloc = length;
     // `build_bytes` (bytesobject.rs): the data box has no heap edge until
     // the body is written, and both `get_instantiate` and the post-pressure
     // collect can move nursery pointers. Pin the box, the class, and the
@@ -293,7 +294,7 @@ pub fn w_bytearray_from_bytes(bytes: &[u8]) -> PyObjectRef {
 /// uses (`bytes_data_gc_type_id`), so sweep runs the box destructor.
 pub fn w_bytearray_subclass_from_bytes(bytes: &[u8], w_class: PyObjectRef) -> PyObjectRef {
     let length = bytes.len();
-    let alloc = if bytes.is_empty() { 0 } else { bytes.len() + 1 };
+    let alloc = length;
     // Same rooting as `w_bytearray_alloc`: the data box has no heap edge until
     // the body is written, and the post-pressure collect can move nursery
     // pointers. Pin the box, the class, and the body; reload after the last
@@ -377,7 +378,7 @@ pub unsafe fn w_bytearray_len(obj: PyObjectRef) -> usize {
     }
 }
 
-/// CPython 3.14 `PyByteArrayObject.ob_alloc`, including the trailing NUL.
+/// `PyByteArrayObject.ob_alloc`.
 /// # Safety
 /// The caller must uphold every validity, runtime-type, aliasing, and lifetime
 /// invariant required by the object and pointer arguments for the entire call.
@@ -385,7 +386,14 @@ pub unsafe fn w_bytearray_capacity(obj: PyObjectRef) -> usize {
     unsafe { (*(obj as *const W_BytearrayObject)).alloc }
 }
 
-/// Port of CPython 3.14 `bytearray_resize_lock_held`'s allocation policy.
+/// The allocation policy of `bytearray_resize_lock_held`.
+///
+/// [3.15-spec] `W_BytearrayObject._data` is a resizable list that grows by
+/// `_ll_list_resize_hint_really`; `descr_alloc` answers `len(self._data)` and
+/// there is no `__sizeof__`.  `alloc` is what `__alloc__` and `__sizeof__`
+/// report, so it follows `bytearray_resize_lock_held`; the `Vec` keeps its own
+/// growth.
+///
 /// # Safety
 /// The caller must uphold every validity, runtime-type, aliasing, and lifetime
 /// invariant required by the object and pointer arguments for the entire call.
@@ -400,16 +408,18 @@ pub unsafe fn w_bytearray_sync_alloc(obj: PyObjectRef, old_size: usize) {
             return;
         }
         let current = ba.alloc;
-        let fits = size + ba.logical_offset < current;
-        if fits && size >= current / 2 {
+        // `logical_offset <= current`, so a resize to 0 always fits; it resets
+        // the storage to the empty bytes.
+        let fits = size + ba.logical_offset <= current;
+        if fits && size > 0 && size >= current / 2 {
             return;
         }
-        ba.alloc = if fits {
-            size + 1
-        } else if size <= current + (current >> 3) {
+        ba.alloc = if !fits && size <= current + (current >> 3) {
+            // Moderate upsize; overallocate.
             size + (size >> 3) + if size < 9 { 3 } else { 6 }
         } else {
-            size + 1
+            // Major downsize or upsize; exact size.
+            size
         };
         ba.logical_offset = 0;
         if ba.alloc > current {
@@ -418,22 +428,23 @@ pub unsafe fn w_bytearray_sync_alloc(obj: PyObjectRef, old_size: usize) {
     }
 }
 
-/// `bytearray_reinit_from_bytes(self, 0, 0)` — empty payload, `ob_alloc == 0`.
+/// `bytearray_reinit_from_bytes(self, size, size)` — the storage is exactly the
+/// current payload.
 ///
 /// # Safety
 /// The caller must uphold every validity, runtime-type, aliasing, and lifetime
 /// invariant required by the object and pointer arguments for the entire call.
-pub unsafe fn w_bytearray_reinit_empty(obj: PyObjectRef) {
+pub unsafe fn w_bytearray_reinit_exact(obj: PyObjectRef) {
     unsafe {
         let ba = &mut *(obj as *mut W_BytearrayObject);
-        (*ba.data).clear();
-        ba.set_length_relaxed(0);
-        ba.alloc = 0;
+        let size = (*ba.data).len();
+        ba.set_length_relaxed(size);
+        ba.alloc = size;
         ba.logical_offset = 0;
     }
 }
 
-/// CPython `bytearray_setslice_linear`: a shrinking prefix slice advances
+/// `bytearray_setslice_linear`: a shrinking prefix slice advances
 /// `ob_start` before entering the resize policy.
 /// # Safety
 /// The caller must uphold every validity, runtime-type, aliasing, and lifetime

@@ -1,6 +1,6 @@
 # pyre-check: platforms=win32
 # pyre-check: requires-modules=msvcrt,_winapi
-# pyre-check: pypy-diverges: PyPy's CFFI reports its own integer overflow text
+# pyre-check: pypy-diverges[*]: PyPy's CFFI reports its own integer overflow text
 # and accepts __int__; get_osfhandle also truncates the descriptor to C int.
 # Its unguarded CRT setmode also aborts on invalid descriptors.
 # CPython-suite gap: test_msvcrt.TestFileOperations tests valid descriptors,

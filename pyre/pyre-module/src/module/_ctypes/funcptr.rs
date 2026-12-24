@@ -38,13 +38,13 @@ const DEFAULT_RESTYPE_CODE: TypeCode = TypeCode::from_char('i');
 /// Reserved instance-dict keys.
 const RESTYPE_KEY: &str = "_restype";
 const ARGTYPES_KEY: &str = "_argtypes";
-pub(super) const CALLABLE_KEY: &str = "_callable";
+const CALLABLE_KEY: &str = "_callable";
 const ERRCHECK_KEY: &str = "_errcheck";
 const PARAMFLAGS_KEY: &str = "_paramflags";
 /// Reserved instance-dict key holding what the declarations have settled about
 /// this function's calls — see [`Settled`].
 const PLAN_KEY: &str = "_plan";
-/// Reserved instance-dict key holding the prepared `RawFuncPtr` (`W_FuncPtr.func`).
+/// Reserved instance-dict key holding the [`W_FuncPtr`] of this function.
 const FUNC_KEY: &str = "_func";
 #[cfg(windows)]
 const INDEX_KEY: &str = "_index";
@@ -193,33 +193,11 @@ fn init_cfuncptr_type(ns: PyObjectRef) {
         "__bool__",
         pyre_interpreter::make_builtin_function("__bool__", cfuncptr_bool)
     );
-    pyre_interpreter::__pyre_store!(
-        ns,
-        "__del__",
-        pyre_interpreter::make_builtin_function("__del__", cfuncptr_del)
-    );
-}
-
-fn cfuncptr_del(args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interpreter::PyError> {
-    // CFuncPtr.__del__: everything nested under `self._needs_free`
-    // (`cdata::owns_buffer`).  `free_prepared` has no counterpart there;
-    // dropping it would leak the `NativeFuncState` box `__del__` owns.
-    if let Some(&obj) = args.first() {
-        let _roots = pyre_object::gc_roots::push_roots();
-        let obj_slot = _roots.pin_roots(&[obj]);
-        if cdata::owns_buffer(_roots.get(obj_slot)) {
-            if cdata::cdata_buffer(_roots.get(obj_slot)).is_none() {
-                free_prepared(_roots.get(obj_slot));
-                return Ok(pyre_object::w_none());
-            }
-            cdata::release_owned_buffer(_roots.get(obj_slot));
-            if super::callbacks::has_thunk(_roots.get(obj_slot)) {
-                super::callbacks::free_thunk(_roots.get(obj_slot));
-            }
-        }
-        free_prepared(_roots.get(obj_slot));
-    }
-    Ok(pyre_object::w_none())
+    // [3.15-spec] `lib_pypy/_ctypes/function.py CFuncPtr.__del__` is an
+    // app-level method; `PyCFuncPtr_Type` has no `tp_finalize`, so the type
+    // shows no `__del__` (measured on v3.15.0).  The callback thunk and the prepared cif belong to
+    // `W_CallbackPtr` and `W_FuncPtr`, whose sweep destructors release them.
+    // The buffer is a garbage-collected `bytearray`.
 }
 
 /// A COM method says which vtable slot it is; everything else reports the
@@ -396,9 +374,10 @@ fn cfuncptr_new(args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interpreter::P
                 callback,
             )
         };
-        if let Some(code) =
-            super::callbacks::build_thunk(pyre_object::gc_roots::shadow_stack_get(obj_slot))?
-        {
+        if let Some(code) = super::callbacks::build_thunk(
+            pyre_object::gc_roots::shadow_stack_get(obj_slot),
+            pyre_object::gc_roots::shadow_stack_get(callback_slot),
+        )? {
             store_funcptr_addr(pyre_object::gc_roots::shadow_stack_get(obj_slot), code)?;
         }
     }
@@ -466,27 +445,37 @@ pub(super) fn call_error_to_py(e: CallError) -> pyre_interpreter::PyError {
     call_error(e)
 }
 
-pub(super) fn clear_thunk_ptr(obj: PyObjectRef) {
-    let d = pyre_interpreter::baseobjspace::getdict_native(obj);
-    if d.is_null() {
-        return;
-    }
-    unsafe { pyre_object::dictmultiobject::w_dict_delitem_str(d, "_thunk") };
+/// `interp_funcptr.py W_FuncPtr`: the garbage-collected owner of the prepared
+/// `RawFuncPtr`.  The instance dict is its only referrer, so the cif lives as
+/// long as the function does.
+#[pyre_interpreter::pyre_class("_rawffi.FuncPtr")]
+#[derive(Default)]
+pub struct W_FuncPtr {
+    func: *mut NativeFuncState,
 }
 
-/// Native owner of the prepared `RawFuncPtr` (`interp_funcptr.py W_FuncPtr.func`).
-/// Stored as an integer in the instance dict, the same way `_thunk` is.
 struct NativeFuncState {
     prepared: Option<PreparedFuncPtr>,
 }
 
+/// `clibffi.py AbstractFuncPtr.__del__`: free the cif.  Dropping the box
+/// neither allocates nor calls back into Python.
+///
+/// # Safety
+/// `obj` must be a GC-dead [`W_FuncPtr`].
+pub(super) unsafe fn w_funcptr_dealloc(obj: PyObjectRef) {
+    if let Some(this) = W_FuncPtr::from_obj(obj)
+        && !this.func.is_null()
+    {
+        let func = std::mem::replace(&mut this.func, std::ptr::null_mut());
+        unsafe { drop(Box::from_raw(func)) };
+    }
+}
+
 fn native_func_state_ptr(dict: PyObjectRef) -> Option<*mut NativeFuncState> {
     let stored = unsafe { pyre_object::w_dict_getitem_str(dict, FUNC_KEY) }?;
-    if !unsafe { pyre_object::is_int(stored) } {
-        return None;
-    }
-    let ptr = unsafe { pyre_object::w_int_get_value(stored) } as usize;
-    (ptr != 0).then_some(ptr as *mut NativeFuncState)
+    let func = W_FuncPtr::from_obj(stored)?.func;
+    (!func.is_null()).then_some(func)
 }
 
 /// `function.py CFuncPtr._setargtypes` / `_setrestype` — drop the kept cif.
@@ -496,40 +485,39 @@ fn clear_prepared_in_dict(dict: PyObjectRef) {
     }
 }
 
-fn free_prepared(obj: PyObjectRef) {
-    let d = pyre_interpreter::baseobjspace::getdict_native(obj);
-    if d.is_null() {
-        return;
+fn new_native_func_state(
+    obj: PyObjectRef,
+) -> Result<*mut NativeFuncState, pyre_interpreter::PyError> {
+    let _roots = pyre_object::gc_roots::push_roots();
+    let obj_slot = _roots.pin_roots(&[obj]);
+    let func = Box::into_raw(Box::new(NativeFuncState { prepared: None }));
+    let w_func = W_FuncPtr::allocate(W_FuncPtr {
+        ob: Default::default(),
+        func,
+    });
+    if w_func.is_null() {
+        unsafe { drop(Box::from_raw(func)) };
+        return Err(pyre_interpreter::PyError::memory_error(""));
     }
-    let Some(ptr) = native_func_state_ptr(d) else {
-        return;
-    };
-    unsafe { pyre_object::dictmultiobject::w_dict_delitem_str(d, FUNC_KEY) };
-    unsafe { drop(Box::from_raw(ptr)) };
+    store_native_owner(_roots.get(obj_slot), FUNC_KEY, w_func)?;
+    Ok(func)
 }
 
-fn store_native_func_state(obj: PyObjectRef, ptr: usize) -> Result<(), pyre_interpreter::PyError> {
+/// Keep `w_owner`, the owner of a native resource, in the instance dict.
+pub(super) fn store_native_owner(
+    obj: PyObjectRef,
+    key: &str,
+    w_owner: PyObjectRef,
+) -> Result<(), pyre_interpreter::PyError> {
     let _roots = pyre_object::gc_roots::push_roots();
-    let obj_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(obj);
-    let w_ptr = pyre_object::w_int_new(ptr as i64);
-    let ptr_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(w_ptr);
-    let d = pyre_interpreter::baseobjspace::getdict_native(
-        pyre_object::gc_roots::shadow_stack_get(obj_slot),
-    );
+    let base = _roots.pin_roots(&[obj, w_owner]);
+    let d = pyre_interpreter::baseobjspace::getdict_native(_roots.get(base));
     if d.is_null() {
         return Err(pyre_interpreter::PyError::type_error(
             "CFuncPtr instance has no instance dict",
         ));
     }
-    unsafe {
-        pyre_object::w_dict_setitem_str(
-            d,
-            FUNC_KEY,
-            pyre_object::gc_roots::shadow_stack_get(ptr_slot),
-        )
-    };
+    unsafe { pyre_object::w_dict_setitem_str(d, key, _roots.get(base + 1)) };
     Ok(())
 }
 
@@ -548,21 +536,13 @@ fn take_prepared(obj: PyObjectRef) -> Result<Option<PreparedFuncPtr>, pyre_inter
     }
     let ptr = match native_func_state_ptr(d) {
         Some(ptr) => ptr,
-        None => {
-            let ptr = Box::into_raw(Box::new(NativeFuncState { prepared: None }));
-            if let Err(err) = store_native_func_state(current(), ptr as usize) {
-                unsafe { drop(Box::from_raw(ptr)) };
-                return Err(err);
-            }
-            pyre_interpreter::executioncontext::register_finalizer(current());
-            ptr
-        }
+        None => new_native_func_state(current())?,
     };
     Ok(unsafe { (*ptr).prepared.take() })
 }
 
-/// Store the kept cif back through a fresh dict lookup: `__del__` may have
-/// dropped the box during the call (`function.py CFuncPtr._ptr`).
+/// Store the kept cif back through a fresh dict lookup: the callee may have
+/// changed the instance dict during the call (`function.py CFuncPtr._ptr`).
 fn put_prepared(obj: PyObjectRef, prepared: Option<PreparedFuncPtr>) {
     let _roots = pyre_object::gc_roots::push_roots();
     let obj_slot = pyre_object::gc_roots::shadow_stack_len();
@@ -634,7 +614,7 @@ fn resolve_from_tuple(t: PyObjectRef) -> Result<usize, pyre_interpreter::PyError
 
 // ── restype / argtypes descriptors ────────────────────────────────────
 
-pub(super) fn instance_get(obj: PyObjectRef, key: &str) -> Option<PyObjectRef> {
+fn instance_get(obj: PyObjectRef, key: &str) -> Option<PyObjectRef> {
     // The dictionary `getdict` would answer is a view onto the instance's own
     // mapdict storage and the read goes through to it either way, so this asks
     // the storage directly and leaves the view unbuilt.
@@ -1040,14 +1020,23 @@ pub(super) enum Ret {
 }
 
 pub(super) fn resolve_restype(obj: PyObjectRef) -> Result<Ret, pyre_interpreter::PyError> {
+    ret_of(restype_obj(obj).unwrap_or(pyre_object::PY_NULL))
+}
+
+/// The `restype` assigned to the function, or else the `_restype_` of its type.
+pub(super) fn restype_obj(obj: PyObjectRef) -> Option<PyObjectRef> {
     let mut cls = unsafe { pyre_object::w_instance_get_type(obj) };
-    let rt = pyre_object::with_roots!(cls => instance_get(obj, RESTYPE_KEY))
-        .or_else(|| unsafe { pyre_interpreter::baseobjspace::lookup_in_type(cls, "_restype_") });
-    match rt {
+    pyre_object::with_roots!(cls => instance_get(obj, RESTYPE_KEY))
+        .or_else(|| unsafe { pyre_interpreter::baseobjspace::lookup_in_type(cls, "_restype_") })
+}
+
+/// How a result of type `restype` comes back; null stands for no declaration.
+pub(super) fn ret_of(restype: PyObjectRef) -> Result<Ret, pyre_interpreter::PyError> {
+    match restype {
         // CDLL functions default to c_int when no restype is set.
-        None => Ok(Ret::Code(DEFAULT_RESTYPE_CODE)),
-        Some(o) if unsafe { pyre_object::is_none(o) } => Ok(Ret::Void),
-        Some(mut o) => {
+        o if o.is_null() => Ok(Ret::Code(DEFAULT_RESTYPE_CODE)),
+        o if unsafe { pyre_object::is_none(o) } => Ok(Ret::Void),
+        mut o => {
             // A `_Pointer` subtype returns a live pointer instance; a
             // struct/union subtype returns a by-value aggregate instance.
             if let Some(info) = stginfo::stginfo_of(o) {
@@ -1740,7 +1729,7 @@ fn ignore_result_conversion_error(
     Ok(pyre_object::w_none())
 }
 
-fn ignore_python_callback_exception(
+pub(super) fn ignore_python_callback_exception(
     mut error: pyre_interpreter::PyError,
     callable: PyObjectRef,
 ) -> PyObjectRef {
@@ -1772,51 +1761,6 @@ fn ignore_python_callback_exception(
         ),
     );
     pyre_object::w_int_new(0)
-}
-
-#[pyre_macros::gc_roots]
-pub(super) fn callback_result(
-    mut obj: PyObjectRef,
-    result: Result<PyObjectRef, pyre_interpreter::PyError>,
-) -> Result<PyObjectRef, pyre_interpreter::PyError> {
-    let mut result = match result {
-        Ok(value) => value,
-        Err(error) => {
-            let unknown = || rustpython_wtf8::Wtf8Buf::from_string("<unknown>".to_string());
-            pyre_object::with_roots!(obj => {
-                let roots = pyre_object::gc_roots::push_roots();
-                let mut error = error;
-                let error_slot = error.pin(&roots);
-                let callable = instance_get(obj, CALLABLE_KEY).unwrap_or(pyre_object::PY_NULL);
-                let rendered = if callable.is_null() {
-                    unknown()
-                } else {
-                    unsafe { pyre_interpreter::display::py_repr_wtf8(callable) }
-                        .unwrap_or_else(|_| unknown())
-                };
-                error.reload(&roots, error_slot);
-                error.write_unraisable_with_traceback(
-                    pyre_object::w_none(),
-                    &pyre_interpreter::display::wtf8_format!(
-                        "while calling ctypes callback function ",
-                        rendered
-                    ),
-                    pyre_object::PY_NULL,
-                    true,
-                    rustpython_wtf8::Wtf8::new(""),
-                );
-            });
-            pyre_object::w_int_new(0)
-        }
-    };
-    match pyre_object::with_roots!(obj, result => resolve_restype(obj))? {
-        Ret::Void => Ok(pyre_object::w_none()),
-        Ret::Code(code) => {
-            let bytes = cdata::encode_value_into(&code, result, obj, "result")?;
-            cdata::decode_slot(&code, &bytes)
-        }
-        Ret::Pointer(_) | Ret::Aggregate(_) => Ok(result),
-    }
 }
 
 fn call_python_callback(

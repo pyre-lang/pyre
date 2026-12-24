@@ -1,3 +1,4 @@
+# pyre-check: gate=1
 # pyre-check: requires-modules=_ssl
 # PyPy _stdssl.SSLSession.__new__ retains ssl.ctx as self._ctx. A session
 # must keep its Python context alive after the original connection is gone.

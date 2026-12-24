@@ -1037,6 +1037,19 @@ pub fn execute_cast_const(opcode: OpCode, arg: majit_ir::Value) -> Option<majit_
     execute_cast_const_row(opcode, arg).folded()
 }
 
+/// Whether `opnum` exposes the address of an object the GC may move.
+///
+/// The word is valid only until the next collection: an Int is not a GC root.
+/// `rewrite.py optimize_CAST_PTR_TO_INT` may treat the cast as pure because
+/// `blackhole.py bhimpl_cast_ptr_to_int` asserts an odd word, a tagged integer
+/// that no collection changes. Here the operand can be an address, so the cast
+/// must not be folded, reused or hoisted. `arg` is the operand's constant
+/// value; without one the operand counts as movable.
+pub(crate) fn casts_movable_ref(opnum: OpCode, arg: Option<majit_ir::Value>) -> bool {
+    opnum == OpCode::CastPtrToInt
+        && !matches!(arg, Some(majit_ir::Value::Ref(r)) if !majit_gc::gc_owns_object(r.0))
+}
+
 /// [`execute_cast_const`] with its two `None`s separated — see [`ConstFold`].
 pub fn execute_cast_const_row(opcode: OpCode, arg: majit_ir::Value) -> ConstFold<majit_ir::Value> {
     use majit_ir::{GcRef, Value};
@@ -1082,7 +1095,7 @@ pub fn execute_cast_const_row(opcode: OpCode, arg: majit_ir::Value) -> ConstFold
         // `runner_test.py` `cast_int_to_ptr(21)` round-trips through
         // `cast_ptr_to_int`.
         (OpCode::CastPtrToInt, Value::Ref(r)) => {
-            if majit_gc::gc_owns_object(r.0) {
+            if casts_movable_ref(OpCode::CastPtrToInt, Some(Value::Ref(r))) {
                 ConstFold::Declined
             } else {
                 ConstFold::Folded(Value::Int(r.0 as i64))

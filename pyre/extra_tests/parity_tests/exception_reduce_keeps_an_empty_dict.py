@@ -8,7 +8,7 @@
 # standing in for it, rebuilds from a different object than the one the
 # caller holds.
 #
-# pyre-check: pypy-diverges: `W_BaseException.descr_reduce` and
+# pyre-check: pypy-diverges[AssertionError]: `W_BaseException.descr_reduce` and
 # `W_OSError.descr_reduce` append `w_dict` only when `space.is_true` is
 # true, so an empty dict stays a 2-tuple. `W_ImportError.descr_reduce`
 # copies a truthy dict and skips `is_w(None)`. `W_AttributeError.descr_reduce`

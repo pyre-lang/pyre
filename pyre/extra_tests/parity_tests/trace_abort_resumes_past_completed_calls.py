@@ -20,6 +20,15 @@ def repeat(seq):
     table = [0] * len(seq)
     return table
 
+def repeat_type_call(seq):
+    return [0] * int(3)
+
+def repeat_method_call(seq):
+    return [0] * {"k": 3}.get("k")
+
+def repeat_subscript(seq):
+    return [0] * tuple(seq)[2]
+
 def delete(d, key):
     del d[key]
     return len(d)
@@ -41,6 +50,8 @@ def pull(seq):
 def drain(n):
     return list(map(abs, range(n)))
 """
+
+REPEATS = ("repeat", "repeat_type_call", "repeat_method_call", "repeat_subscript")
 
 OPERATORS = {
     "+": 7, "-": 3, "*": 10, "//": 2, "%": 1, "/": 2.5, "**": 25,
@@ -68,7 +79,8 @@ def run(limit):
     for i in range(4):
         seq = [limit, i, 3]
         key = (limit, i)
-        assert ns["repeat"](seq) == [0, 0, 0], (limit, i)
+        for name in REPEATS:
+            assert ns[name](seq) == [0, 0, 0], (limit, i, name)
         d = {key: 1, "other": 2, 3: 4}
         assert ns["delete"](d, key) == 2, (limit, i)
         assert ns["store"](d, key) == (key, True), (limit, i)

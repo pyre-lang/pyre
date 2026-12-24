@@ -1,6 +1,6 @@
 # pyre-check: platforms=win32
 # pyre-check: requires-modules=msvcrt
-# pyre-check: pypy-diverges: PyPy has no msvcrt audit events and different
+# pyre-check: pypy-diverges[*]: PyPy has no msvcrt audit events and different
 # console argument errors; its CFFI rejects supplementary wchar_t input.
 # CPython-suite gap: test_msvcrt omits console conversion, audit rejection
 # and a contended CRT lock while another Python thread collects/unlocks.

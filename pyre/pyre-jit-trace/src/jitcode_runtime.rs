@@ -6533,73 +6533,35 @@ mod tests {
     /// (`rtuple.py` `TUPLE_TYPE`), not `abort/` from a raw-owner Ref store.
     #[test]
     fn arguments_new_built_jitcode_has_no_abort_instruction() {
-        let mut found = Vec::new();
+        let mut found = 0;
         for (i, path) in jitcode_index().paths.iter().enumerate() {
-            let Some(path) = path.as_ref() else {
+            let Some(path) = path.as_ref().map(|path| path.canonical_key()) else {
                 continue;
             };
-            let key = path.canonical_key();
-            let hit = key == "argument::Arguments::new"
-                || key.ends_with("::argument::Arguments::new")
-                || key.contains("argument::<Impl>::new")
-                || key.ends_with("::argument::new");
-            if !hit {
+            if !path.ends_with("argument::Arguments::new")
+                && !path.contains("argument::<Impl>::new")
+                && !path.ends_with("::argument::new")
+            {
                 continue;
             }
-            found.push((key, get_jitcode_by_index(i).expect("index resolves")));
-        }
-        assert!(
-            !found.is_empty(),
-            "expected JitCode for argument::Arguments::new"
-        );
-        for (path, jc) in &found {
-            let starts = jc
-                .startpoints
-                .as_ref()
-                .unwrap_or_else(|| panic!("{path} must be assembled"));
-            for &pc in starts {
-                let op = decode_op_at(&jc.code, pc)
-                    .unwrap_or_else(|| panic!("{path} startpoint {pc} must decode"));
-                assert_ne!(
-                    op.opname, "abort",
-                    "{path} startpoint {pc} is abort opcode {}",
-                    op.key
-                );
-            }
+            found += 1;
+            let jc = get_jitcode_by_index(i).expect("index resolves");
             let ops: Vec<_> = decoded_ops(&jc.code).collect();
             let keys: Vec<&str> = ops.iter().map(|op| op.key).collect();
+            let starts = jc.startpoints.as_ref().expect("assembled JitCode");
+            assert_eq!(ops.len(), starts.len(), "{path} decodes to its end");
+            // A tagged two-word `Option<*mut T>` ahead of the items is two
+            // `setfield_gc_i`, so look for the boxed pair anywhere.
             assert!(
-                ops.iter().any(|op| op.key.starts_with("new/d>r")),
-                "{path} must contain new/d>r; ops={keys:?}"
-            );
-            // The first `new` may be a tagged two-word `Option<*mut T>`
-            // (`option_of_thin_raw_ptr_spelling`): two `setfield_gc_i`.
-            // Boxed `Option<Vec>` tuple items stay `setfield_gc_r`
-            // (`rtuple.py` `TUPLE_TYPE`).
-            assert!(
-                ops.windows(2)
-                    .any(|w| { w[0].opname == "setfield_gc_r" && w[1].opname == "setfield_gc_r" }),
-                "{path} boxed Option<Vec> tuple items must be setfield_gc_r; ops={keys:?}"
+                ops.iter().all(|op| op.opname != "abort")
+                    && ops.iter().any(|op| op.key.starts_with("new/d>r"))
+                    && ops
+                        .windows(2)
+                        .any(|w| w.iter().all(|op| op.opname == "setfield_gc_r")),
+                "{path} ops={keys:?}"
             );
         }
-        let mut plain = 0usize;
-        let mut total = 0usize;
-        let mut n_codes = 0usize;
-        for i in 0..jitcode_count() {
-            let Some(jc) = get_jitcode_by_index(i) else {
-                continue;
-            };
-            n_codes += 1;
-            for op in decoded_ops(&jc.code) {
-                if op.opname == "abort" {
-                    total += 1;
-                    if op.key == "abort/" {
-                        plain += 1;
-                    }
-                }
-            }
-        }
-        eprintln!("abort census: {plain} plain / {total} total across {n_codes} JitCodes");
+        assert!(found > 0, "expected JitCode for argument::Arguments::new");
     }
 
     #[test]
@@ -8596,46 +8558,6 @@ mod tests {
         use majit_metainterp::decode_jit_merge_point_banks;
         use pyre_object::PyObjectRef;
 
-        fn flattened_red_kinds(banks: &majit_metainterp::MergePointBanks) -> Vec<Type> {
-            let mut kinds = Vec::new();
-            kinds.extend(std::iter::repeat(Type::Int).take(banks.red_i.len()));
-            kinds.extend(std::iter::repeat(Type::Ref).take(banks.red_r.len()));
-            kinds.extend(std::iter::repeat(Type::Float).take(banks.red_f.len()));
-            kinds
-        }
-
-        fn is_identity(positions: &[u32]) -> bool {
-            positions.iter().enumerate().all(|(i, k)| *k as usize == i)
-        }
-
-        fn assert_injective_kinds(
-            key: &str,
-            positions: &[u32],
-            types: &[Type],
-            declared: &[(&str, Type)],
-        ) {
-            assert_eq!(
-                positions.len(),
-                types.len(),
-                "`{key}` red_marker_positions/types length"
-            );
-            let mut seen = vec![false; declared.len()];
-            for (slot, &kpos) in positions.iter().enumerate() {
-                let idx = kpos as usize;
-                assert!(
-                    idx < declared.len() && !seen[idx],
-                    "`{key}` red_marker_positions is not injective into 0..{}: {:?}",
-                    declared.len(),
-                    positions
-                );
-                seen[idx] = true;
-                assert_eq!(
-                    declared[idx].1, types[slot],
-                    "`{key}` marker operand {idx} kind vs recorded slot {slot}"
-                );
-            }
-        }
-
         let keys: Vec<String> = COMPILED_JIT_DRIVERS
             .iter()
             .map(|driver| driver.portal.canonical_key())
@@ -8659,9 +8581,14 @@ mod tests {
                 "`{key}` portal must have one jit_merge_point"
             );
             let banks = decode_jit_merge_point_banks(&portal.code, merge_points[0].pc);
+            let kinds = [
+                vec![Type::Int; banks.red_i.len()],
+                vec![Type::Ref; banks.red_r.len()],
+                vec![Type::Float; banks.red_f.len()],
+            ]
+            .concat();
             assert_eq!(
-                flattened_red_kinds(&banks),
-                driver.red_args_types,
+                kinds, driver.red_args_types,
                 "`{key}` merge-point I/R/F kinds vs red_args_types"
             );
 
@@ -8690,106 +8617,44 @@ mod tests {
                 "`{key}` descriptor.reds() types vs recorded"
             );
 
-            match key.as_str() {
-                k if k == PYPYJIT_PORTAL_KEY => {
-                    let positions = driver
-                        .red_marker_positions
-                        .as_ref()
-                        .expect("jd0 explicit reds store Some(identity)");
-                    assert!(
-                        is_identity(positions),
-                        "jd0 explicit reds are the identity, got {:?}",
-                        driver.red_marker_positions
-                    );
-                    assert_eq!(positions.len(), driver.red_args_types.len());
-                }
-                k if k == GENENTRY_PORTAL_KEY => {
-                    let positions = driver
-                        .red_marker_positions
-                        .as_ref()
-                        .expect("jd2 explicit reds store Some(identity)");
-                    assert!(
-                        is_identity(positions),
-                        "jd2 explicit reds are the identity, got {:?}",
-                        driver.red_marker_positions
-                    );
-                    assert_eq!(positions.len(), driver.red_args_types.len());
-                }
-                "baseobjspace::unpackiterable_portal" => {
-                    assert!(
-                        driver.red_marker_positions.is_none(),
-                        "jd1 reds are portal locals, not marker operands, got {:?}",
-                        driver.red_marker_positions
-                    );
-                }
-                k if k == TUPLEHASH_PORTAL_KEY => {
-                    let positions = driver
-                        .red_marker_positions
-                        .as_ref()
-                        .expect("jd3 requires red_marker_positions");
-                    assert_injective_kinds(
-                        &key,
-                        positions,
-                        &driver.red_args_types,
-                        &TUPLEHASH_MARKER_REDS,
-                    );
-                    const LEN: i64 = 11;
-                    const ACC: i64 = 22;
-                    const I: i64 = 33;
-                    let obj = 0x44 as PyObjectRef;
-                    let live = tuple_hash_live_values(LEN, ACC, I, obj);
-                    assert_eq!(live.len(), positions.len());
-                    let marker = [
-                        Value::Ref(GcRef(obj as usize)),
-                        Value::Int(LEN),
-                        Value::Int(ACC),
-                        Value::Int(I),
-                    ];
-                    for (slot, &kpos) in positions.iter().enumerate() {
-                        assert_eq!(live[slot], marker[kpos as usize]);
-                    }
-                }
-                k if k == SORTKEY_PORTAL_KEY => {
-                    let positions = driver
-                        .red_marker_positions
-                        .as_ref()
-                        .expect("jd7 requires red_marker_positions");
-                    assert_injective_kinds(
-                        &key,
-                        positions,
-                        &driver.red_args_types,
-                        &SORTKEY_MARKER_REDS,
-                    );
-                    let list_w = 0x100 as PyObjectRef;
-                    let w_callable = 0x300 as PyObjectRef;
-                    let live = sortkey_live_values(0, list_w, w_callable);
-                    assert_eq!(live.len(), positions.len());
-                    let marker = [
-                        Value::Int(0),
-                        Value::Ref(GcRef(list_w as usize)),
-                        Value::Ref(GcRef(w_callable as usize)),
-                    ];
-                    for (slot, &kpos) in positions.iter().enumerate() {
-                        assert_eq!(live[slot], marker[kpos as usize]);
-                    }
-                }
-                k if k == LIST_EXTEND_PORTAL_KEY
-                    || k == FILTER_PORTAL_KEY
-                    || k == UNPACK_INTO_PORTAL_KEY =>
-                {
-                    let positions = driver
-                        .red_marker_positions
-                        .as_ref()
-                        .expect("`{key}` detected reds are marker operands");
-                    assert!(
-                        is_identity(positions),
-                        "`{key}` identity map, got {:?}",
-                        driver.red_marker_positions
-                    );
-                    assert_eq!(positions.len(), driver.red_args_types.len());
-                }
-                other => panic!("unexpected compiled driver `{other}`"),
+            let positions = driver.red_marker_positions.as_deref();
+            if key == "baseobjspace::unpackiterable_portal" {
+                assert_eq!(positions, None, "`{key}` reds are portal locals");
+                continue;
             }
+            let positions =
+                positions.unwrap_or_else(|| panic!("`{key}` detected reds are marker operands"));
+            // Marker operands and the values the runtime seeds, both in their
+            // own order; `positions` maps a seeded slot to its operand.
+            let obj = 0x44 as PyObjectRef;
+            let list_w = 0x100 as PyObjectRef;
+            let word = |obj: PyObjectRef| Value::Ref(GcRef(obj as usize));
+            let (declared, marker, live) = match key.as_str() {
+                k if k == TUPLEHASH_PORTAL_KEY => (
+                    TUPLEHASH_MARKER_REDS.as_slice(),
+                    vec![word(obj), Value::Int(11), Value::Int(22), Value::Int(33)],
+                    tuple_hash_live_values(11, 22, 33, obj).to_vec(),
+                ),
+                k if k == SORTKEY_PORTAL_KEY => (
+                    SORTKEY_MARKER_REDS.as_slice(),
+                    vec![Value::Int(0), word(list_w), word(obj)],
+                    sortkey_live_values(0, list_w, obj).to_vec(),
+                ),
+                _ => {
+                    let identity: Vec<u32> = (0..driver.red_args_types.len() as u32).collect();
+                    assert_eq!(positions, identity, "`{key}` explicit reds in order");
+                    continue;
+                }
+            };
+            let mut sorted = positions.to_vec();
+            sorted.sort_unstable();
+            let all: Vec<u32> = (0..declared.len() as u32).collect();
+            assert_eq!(sorted, all, "`{key}` maps onto every marker operand");
+            let operands = positions.iter().map(|&pos| pos as usize);
+            let types: Vec<Type> = operands.clone().map(|pos| declared[pos].1).collect();
+            assert_eq!(types, driver.red_args_types, "`{key}` operand kinds");
+            let seeded: Vec<Value> = operands.map(|pos| marker[pos]).collect();
+            assert_eq!(live, seeded, "`{key}` runtime seeder order");
         }
     }
 }

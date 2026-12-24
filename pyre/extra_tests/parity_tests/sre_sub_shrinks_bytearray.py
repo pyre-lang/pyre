@@ -1,6 +1,6 @@
 # CPython-suite gap: test_re never resizes a bytearray from inside re.sub.
 # parity-tests reason: subx and split_w hold one buffer export for the whole scan, so a callback that resizes the bytearray is refused and the export is released when the scan returns.
-# pyre-check: pypy-diverges: make_ctx releases the export immediately and BufMatchContext reads the live buffer with ctx.end fixed at entry, so pypy3 reads past the shrunk buffer (the oracle prints b'aaYY') instead of raising BufferError.
+# pyre-check: pypy-diverges[AssertionError]: make_ctx releases the export immediately and BufMatchContext reads the live buffer with ctx.end fixed at entry, so pypy3 reads past the shrunk buffer (the oracle prints b'aaYY') instead of raising BufferError.
 #
 # sre_template_object:
 # test_re does not call _sre.template on a list subclass, a wide group index, or inspect

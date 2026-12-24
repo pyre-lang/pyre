@@ -650,8 +650,8 @@ pub struct W_SetObject {
     /// moves the object address; this word does not.
     pub set_id: usize,
     /// Bumped by [`W_SetObject::set_len_relaxed`] and [`set_write_barrier`]
-    /// when membership or storage changes. A plain-int `add` that finds the
-    /// key already stored does not reach either, so the word stays put.
+    /// when membership or storage changes. An `add` that finds the key already
+    /// stored advances it by zero ([`W_SetObject::set_len_after_inserts_relaxed`]).
     /// Relaxed, same as `len`.
     pub content_gen: AtomicUsize,
     /// `setobject.py W_BaseSetObject` `_lifeline_` methods. Exact `set` and
@@ -675,21 +675,38 @@ impl W_SetObject {
         self.bump_content_gen();
     }
 
+    /// [`Self::set_len_relaxed`] for a change that only inserted. `n` is never
+    /// below the published length, so [`Self::content_gen`] moves forward by
+    /// the number of new members and stays put when there are none.
+    #[inline]
+    fn set_len_after_inserts_relaxed(&self, n: usize) {
+        let added = n.wrapping_sub(self.len_relaxed());
+        self.len.store(n, Ordering::Relaxed);
+        self.advance_content_gen(added);
+    }
+
     /// Relaxed load of [`Self::content_gen`].
     #[inline]
     pub fn content_gen_relaxed(&self) -> usize {
         self.content_gen.load(Ordering::Relaxed)
     }
 
-    /// Advance [`Self::content_gen`] by one. Load then store, not
+    /// Advance [`Self::content_gen`] by one.
+    #[inline]
+    fn bump_content_gen(&self) {
+        self.advance_content_gen(1);
+    }
+
+    /// Advance [`Self::content_gen`] by `step`. Load then store, not
     /// `fetch_add`: `len` already rtypes those two atomics. Under the stripe
     /// lock the pair is race-free for this set. Two racers that both store
     /// the same successor still move the word off the value a hit guard
     /// traced, so the guard fails closed.
     #[inline]
-    fn bump_content_gen(&self) {
+    fn advance_content_gen(&self, step: usize) {
         let n = self.content_gen.load(Ordering::Relaxed);
-        self.content_gen.store(n.wrapping_add(1), Ordering::Relaxed);
+        self.content_gen
+            .store(n.wrapping_add(step), Ordering::Relaxed);
     }
 }
 
@@ -1258,6 +1275,21 @@ where
     set.hash = -1;
 }
 
+/// Publish the length after inserts alone. An insert-only change adds members
+/// exactly when it adds length, so [`W_SetObject::content_gen`] advances by
+/// the difference: nothing for keys already stored, without testing for them.
+unsafe fn publish_unwrapped_inserts<S>(strategy: &S, obj: PyObjectRef)
+where
+    S: AbstractUnwrappedSetStrategy,
+{
+    let set = unsafe { &mut *(obj as *mut W_SetObject) };
+    if set.strategy.kind != strategy.kind() {
+        return;
+    }
+    set.set_len_after_inserts_relaxed(unsafe { (*strategy.storage_ptr(set)).len() });
+    set.hash = -1;
+}
+
 /// `W_SetObject._discard_from_set`: length 0 calls `switch_to_empty_strategy`.
 unsafe fn publish_unwrapped_discard<S>(strategy: &S, obj: PyObjectRef)
 where
@@ -1379,7 +1411,9 @@ where
 /// `AbstractUnwrappedSetStrategy.add`'s correct-type arm,
 /// `d[self.unwrap(w_key)] = None`, on the set pinned at `obj_slot`. The table
 /// insert may allocate (`ll_dict_setitem`), so the set is read back from its
-/// slot. A collector failure leaves the length unpublished.
+/// slot. A collector failure leaves the length unpublished. The length is
+/// published for a duplicate key too: it changes nothing then, and a trace of
+/// this store has no guard on the key being new.
 unsafe fn unwrapped_store<S>(
     strategy: &S,
     obj_slot: usize,
@@ -1389,17 +1423,15 @@ where
     S: AbstractUnwrappedSetStrategy,
     (S::Key, ()): crate::rordereddict::GcEntriesType,
 {
-    let inserted = {
+    {
         let set =
             unsafe { &mut *(crate::gc_roots::shadow_stack_get(obj_slot) as *mut W_SetObject) };
-        unsafe { (*strategy.storage_ptr(set)).insert(unwrapped, ()).is_none() }
-    };
+        unsafe { (*strategy.storage_ptr(set)).insert(unwrapped, ()) };
+    }
     if crate::gc_hook::gc_alloc_failed_pending() {
         return Err(SetUpdateError::Memory);
     }
-    if inserted {
-        publish_unwrapped_len(strategy, crate::gc_roots::shadow_stack_get(obj_slot));
-    }
+    publish_unwrapped_inserts(strategy, crate::gc_roots::shadow_stack_get(obj_slot));
     Ok(())
 }
 
@@ -1727,26 +1759,20 @@ where
         }
         keys
     };
-    let (grew, failed) = {
+    let failed = {
         let dst = crate::gc_roots::shadow_stack_get(dst_slot);
         let storage = unsafe { &mut *strategy.storage_ptr(&*(dst as *mut W_SetObject)) };
-        let mut grew = false;
         let mut failed = false;
         for key in keys {
-            let fresh = storage.insert(key, ()).is_none();
+            storage.insert(key, ());
             if crate::gc_hook::gc_alloc_failed_pending() {
                 failed = true;
                 break;
             }
-            if fresh {
-                grew = true;
-            }
         }
-        (grew, failed)
+        failed
     };
-    if grew {
-        publish_unwrapped_len(strategy, crate::gc_roots::shadow_stack_get(dst_slot));
-    }
+    publish_unwrapped_inserts(strategy, crate::gc_roots::shadow_stack_get(dst_slot));
     if failed {
         return Err(SetUpdateError::Memory);
     }

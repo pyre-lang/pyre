@@ -5,7 +5,7 @@ import sys
 
 from testutils import assert_raises
 
-print("python executable:", sys.executable)
+assert os.path.isabs(sys.executable) and os.path.exists(sys.executable), sys.executable
 print(sys.argv)
 assert sys.argv[0].endswith(".py")
 

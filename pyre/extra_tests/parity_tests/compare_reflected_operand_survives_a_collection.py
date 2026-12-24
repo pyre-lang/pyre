@@ -9,7 +9,7 @@
 # afterwards.  A function born in a class body inside a function is
 # nursery-allocated and moves too.
 # parity-env: PYPY_GC_NURSERY=128k
-# pyre-check: pypy-diverges: pins 3.15 looking up the second comparison dunder after the first call returns NotImplemented; pypy3's _make_comparison_impl retrieves both before either call
+# pyre-check: pypy-diverges[AssertionError]: pins 3.15 looking up the second comparison dunder after the first call returns NotImplemented; pypy3's _make_comparison_impl retrieves both before either call
 
 """A reflected comparison operand must survive a collection in the forward call.
 

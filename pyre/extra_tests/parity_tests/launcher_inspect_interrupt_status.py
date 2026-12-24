@@ -1,5 +1,5 @@
 # pyre-check: platforms=linux,darwin
-# pyre-check: pypy-diverges: `app_main.py` returns the prompt's status and forgets the program's interrupt, so the `-i` rows answer 0 instead of SIGINT
+# pyre-check: pypy-diverges[AssertionError]: `app_main.py` returns the prompt's status and forgets the program's interrupt, so the `-i` rows answer 0 instead of SIGINT
 # CPython-suite gap: command-line tests pin SIGINT without `-i`, but never the
 # status of a prompt opened after an interrupt.
 # parity-tests reason: `_PyErr_PrintEx` records `KeyboardInterrupt` and

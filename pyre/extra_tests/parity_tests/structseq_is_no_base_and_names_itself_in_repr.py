@@ -1,4 +1,4 @@
-# pyre-check: pypy-diverges: structseqtype.__new__ asserts on a base, and
+# pyre-check: pypy-diverges[AssertionError]: structseqtype.__new__ asserts on a base, and
 # sys.thread_info's repr prints the `name` field where the type name goes
 # ("pthread(...)").
 # CPython-suite gap: test_structseq never subclasses a structseq type, and

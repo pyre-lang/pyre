@@ -1146,14 +1146,11 @@ fn sys_getframe(args: &[PyObjectRef]) -> crate::PyResult {
             w_depth => crate::baseobjspace::gateway_int_w(w_depth)
         )?
     };
-    // `vm.py:37-38 if depth < 0: raise ... "frame index must not be negative"`
-    // — the message differs from `getframe`'s exhausted-stack case.
-    if depth < 0 {
-        return Err(crate::PyError::value_error(
-            "frame index must not be negative",
-        ));
-    }
-    getframe(depth)
+    // [3.15-spec] `sys__getframe_impl` walks back `while (depth > 0)`, so a
+    // negative depth names the current frame (measured on v3.15.0:
+    // `sys._getframe(-1) is sys._getframe(0)`) ↔ `vm.py _getframe` raises
+    // ValueError("frame index must not be negative").
+    getframe(if depth < 0 { 0 } else { depth })
 }
 
 /// True iff `callable` is the canonical `sys._getframe` builtin.

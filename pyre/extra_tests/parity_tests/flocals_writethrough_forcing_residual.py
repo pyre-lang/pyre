@@ -1,4 +1,4 @@
-# pyre-check: pypy-diverges: pins the PEP 667 write-through f_locals proxy, which pypy3 does not have -- its f_locals is a snapshot dict, so the callee's write never reaches the caller's fast local
+# pyre-check: pypy-diverges[AssertionError]: pins the PEP 667 write-through f_locals proxy, which pypy3 does not have -- its f_locals is a snapshot dict, so the callee's write never reaches the caller's fast local
 # CPython-suite gap: the suite exercises FrameLocalsProxy writes only against
 # cold frames, never against a frame whose surrounding loop is being traced at
 # the moment the write happens.

@@ -66,11 +66,6 @@ child = result[0]
 main = deepest()
 sys.setrecursionlimit(old_limit)
 
-print("limit          =", LIMIT)
-print("spawn depth    =", SPAWN_DEPTH)
-print("main depth     =", main)
-print("child depth    =", child)
-print("lost to parent =", main - child)
 # An inherited depth costs the worker about SPAWN_DEPTH of its own budget.
 assert main - child < SPAWN_DEPTH // 2, (main, child, SPAWN_DEPTH)
 print("OK")

@@ -169,6 +169,16 @@ pub mod gate {
     /// initializer so the native copy remains, and a nonmovable flavor
     /// (`UnsupportedMallocFlags`).
     pub const REWRITE_OP_MALLOC: &str = "codewriter::jtransform::rewrite_op_malloc";
+    /// A graph whose JitCode is assembled with an `abort` marker in place of
+    /// an operation. `scripts/check-rtyper-skip-subjects.py` holds the names
+    /// to a list that may only shrink.
+    ///
+    /// A listed graph is still unsafe. Reaching its marker while tracing
+    /// panics in `run_blackhole_interp_to_cancel_tracing`. A blackhole that
+    /// reaches the marker by itself (a frame resumed in mid-callee) goes
+    /// through `handler_abort_marker`, and the interpreter then repeats the
+    /// effects since the start of the opcode.
+    pub const ABORT_MARKER: &str = "codewriter::assembled_abort_marker";
 }
 
 /// [`FunctionGraph::notes`] token for a body that still contains an

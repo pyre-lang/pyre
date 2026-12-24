@@ -1419,15 +1419,16 @@ fn emit_gcarray_slice(out: &mut String, slot: usize, elem: SliceElem) {
 }
 
 fn emit_fixed_array(out: &mut String, slot: usize, by_ref: bool, mutable: bool) {
-    if by_ref && mutable {
-        let _ = write!(out, "unsafe {{ &mut *(a{slot} as usize as *mut _) }}");
-    } else if by_ref {
-        let _ = write!(out, "unsafe {{ &*(a{slot} as usize as *const _) }}");
+    let rebuild = if by_ref && mutable {
+        "fixed_list_mut"
     } else {
-        let _ = write!(
-            out,
-            "unsafe {{ ::core::ptr::read(a{slot} as usize as *const _) }}"
-        );
+        "fixed_list_ref"
+    };
+    let items = format!("::majit_ir::helper_fnaddr::{rebuild}(a{slot})");
+    if by_ref {
+        let _ = write!(out, "unsafe {{ {items} }}");
+    } else {
+        let _ = write!(out, "unsafe {{ ::core::ptr::read({items}) }}");
     }
 }
 
@@ -2368,6 +2369,11 @@ fn attach_record_fields(
             } else {
                 "rtyped-layout-missing"
             });
+        }
+        // `Transformer::native_vec_word`: one word of an inline `Vec` header.
+        // The record owns that buffer, and no native field has this name.
+        if local.starts_with("__native_word_") {
+            return Err("rtyped-owned-field");
         }
         match field.field_flag {
             ArrayFlag::Void => return Err("rtyped-owned-field"),
@@ -6863,6 +6869,26 @@ mod tests {
                 false,
             )],
         )];
+        assert_eq!(
+            attach_rtyped_layouts(&plan.result, &layouts),
+            Err("rtyped-owned-field")
+        );
+    }
+
+    /// The words of an inline `Vec` header are integers to the collector, so
+    /// each one alone looks like a plain field.
+    #[test]
+    fn rtyped_inline_vec_header_words_are_rejected() {
+        let target = record_target(
+            "pyre_interpreter::argument::prepend",
+            adt_ty("pyre_interpreter::argument::Arguments"),
+        );
+        let plan = plan_adapter(&target).expect("plan");
+        let word = |part: usize| {
+            let name = format!("argument::Arguments.arguments_w.__native_word_{}", 8 * part);
+            field_spec(&name, 8 * part, 8, ArrayFlag::Unsigned, false)
+        };
+        let layouts = vec![size_spec(0x7777, 24, vec![word(0), word(1), word(2)])];
         assert_eq!(
             attach_rtyped_layouts(&plan.result, &layouts),
             Err("rtyped-owned-field")

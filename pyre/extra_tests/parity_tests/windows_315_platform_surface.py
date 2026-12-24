@@ -1,5 +1,5 @@
 # pyre-check: platforms=win32
-# pyre-check: pypy-diverges: pypy3 implements 3.11, which has no winreg.DeleteTree, no _winapi event-log calls, no _sysconfig, and compares two HKEYs by identity.
+# pyre-check: pypy-diverges[*]: pypy3 implements 3.11, which has no winreg.DeleteTree, no _winapi event-log calls, no _sysconfig, and compares two HKEYs by identity.
 # CPython-suite gap: test_winreg, test_winapi, test_time, test_os and test_sysconfig cover these, but CI runs no CPython suite on Windows.
 # parity-tests reason: 3.15 adds DeleteTree, handle-value HKEY comparison, the event-log calls and _sysconfig.get_platform,
 # normalizes a listed directory before the wildcard, and lets spawnv argv errors other than TypeError through.

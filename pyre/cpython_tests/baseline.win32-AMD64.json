@@ -53,18 +53,6 @@
       "dynasm": "FAIL",
       "reason": "ImportTests.test_dll_dependency_import is the module's only skipUnless(sys.platform == 'win32') case, and it reads importlib.util.find_spec('_sqlite3').origin: pyre ships no _sqlite3, so find_spec answers None. Not a platform difference in the import machinery -- a missing extension module the POSIX hosts never exercise"
     },
-    "test.test_io": {
-      "dynasm": "PASS",
-      "provenance": {
-        "dynasm": {
-          "binary": "pyre-dynasm.exe",
-          "jit": true,
-          "mode": "script",
-          "stdlib_version": "3.14.6"
-        }
-      },
-      "reason": "the shared TIMEOUT is the ubuntu lane overrunning its per-module timeout; the module completes here in under a minute and passes"
-    },
     "test.test_mmap": {
       "dynasm": "FAIL",
       "reason": "MmapTests.setUp's os.unlink(TESTFN) raises PermissionError WinError 32 once a preceding case drops a mapping without closing it, and every later case inherits the lock. mmap_new_object allocates through the stable allocator, which is born into the old generation, so the lightweight destructor that closes the handles runs only at a major collection: of 200 dropped mappings, minor collections release 0 and gc.collect() releases 200, where PyPy on this host releases all 200 at the minor. POSIX never shows it, unlink succeeding on an open file"

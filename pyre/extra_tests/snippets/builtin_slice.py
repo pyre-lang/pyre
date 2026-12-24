@@ -111,10 +111,11 @@ assert slice(100, -100, -1).indices(10) == slice(None, None, -1).indices(10)
 assert slice(-100, 100, 2).indices(10) == (0, 10, 2)
 
 try:
-    slice(None, None, 0)
-    assert "zero step" == "throws an exception"
-except:
-    pass
+    [1, 2][::0]
+except ValueError as exc:
+    assert str(exc) == "slice step cannot be zero", exc
+else:
+    raise AssertionError("a zero step must raise")
 
 a = []
 b = [1, 2]

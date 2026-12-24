@@ -1,4 +1,4 @@
-# pyre-check: pypy-diverges: pypy3's `rmmap.flush` takes `size=0` to mean the
+# pyre-check: pypy-diverges[ValueError]: pypy3's `rmmap.flush` takes `size=0` to mean the
 # whole mapping, so `flush(PAGESIZE)` and `flush(PAGESIZE, -1)` raise ValueError
 # "flush values out of range", and its `zlib.decompress` never reads `bufsize`, so a
 # negative one is accepted.

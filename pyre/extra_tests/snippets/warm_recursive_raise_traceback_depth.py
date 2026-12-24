@@ -31,9 +31,13 @@ try:
     f(8, True)
 except ValueError as e:
     assert tb_len(e) == 10, tb_len(e)
+else:
+    raise AssertionError("the warm f() stopped raising")
 
 for depth in (0, 1, 5, 30):
     try:
         f(depth, True)
     except ValueError as e:
         assert tb_len(e) == depth + 2, (depth, tb_len(e))
+    else:
+        raise AssertionError(f"f({depth}) did not raise")

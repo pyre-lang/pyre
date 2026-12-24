@@ -5739,7 +5739,7 @@ impl<'a> Lowering<'a> {
         }
     }
 
-    fn unique_int_const_of(&self, var: &Variable) -> Option<i128> {
+    pub(in crate::front::mir) fn unique_int_const_of(&self, var: &Variable) -> Option<i128> {
         match self.unique_defining_op(var)?.kind {
             OpKind::ConstInt(n) => Some(i128::from(n)),
             OpKind::ConstUInt(n) => Some(i128::from(n)),

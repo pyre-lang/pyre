@@ -1,4 +1,4 @@
-# pyre-check: pypy-diverges: PyPy 3.11 compile() of a hand-built tree has no 3.15 RESUME prefix in co_positions(), and drops end/column fields when col_offset is near the C int limit.
+# pyre-check: pypy-diverges[AssertionError]: PyPy 3.11 compile() of a hand-built tree has no 3.15 RESUME prefix in co_positions(), and drops end/column fields when col_offset is near the C int limit.
 # CPython-suite gap: test_ast / test_compile compile hand-built trees only
 # with small coordinates, never with lineno or col_offset near the C int
 # limit, and never compare co_positions of a tree shifted by

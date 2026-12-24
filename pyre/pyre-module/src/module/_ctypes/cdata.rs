@@ -1434,7 +1434,7 @@ pub(super) fn cdata_write(mut obj: PyObjectRef, off: usize, bytes: &[u8]) {
 /// Whether `obj` owns its buffer (a root object, not a sub-view or external
 /// view) — `CFuncPtr._needs_free` / `_b_needsfree_`, and the precondition
 /// for `resize`.  True once [`new_cdata_obj_from_bytes`] stores `"_b_"`
-/// without `"_b_base_"` / `"_baddr_"`; false after [`release_owned_buffer`].
+/// without `"_b_base_"` / `"_baddr_"`.
 pub(super) fn owns_buffer(obj: PyObjectRef) -> bool {
     let d = pyre_interpreter::baseobjspace::getdict_native(obj);
     if d.is_null() {
@@ -1442,19 +1442,6 @@ pub(super) fn owns_buffer(obj: PyObjectRef) -> bool {
     }
     let has = |k: &str| unsafe { pyre_object::w_dict_getitem_str(d, k) }.is_some();
     has(CDATA_BUFFER_KEY) && !has(BBASE_KEY) && !has(BADDR_KEY)
-}
-
-/// `CFuncPtr.__del__`: `_buffer.free(); self._buffer = None` — drop the owned
-/// backing buffer so the instance has no buffer.
-pub(super) fn release_owned_buffer(obj: PyObjectRef) {
-    let _roots = pyre_object::gc_roots::push_roots();
-    let obj_slot = _roots.pin_roots(&[obj]);
-    let d = pyre_interpreter::baseobjspace::getdict_native(_roots.get(obj_slot));
-    if d.is_null() {
-        return;
-    }
-    let d = pyre_object::gc_roots::pin_root(d);
-    unsafe { pyre_object::dictmultiobject::w_dict_delitem_str(d, CDATA_BUFFER_KEY) };
 }
 
 /// Whether `obj` is an instance of the common `_CData` base, matching PyPy's
@@ -2447,6 +2434,46 @@ fn encode_value_endian(
     ))
 }
 
+/// The NUL-terminated copy a `c_char_p` (`z`) set from `bytes`, or a
+/// `c_wchar_p` (`Z`) set from `str`, points to.  The caller keeps it alive.
+pub(super) fn null_terminated_copy(tc: &str, value: PyObjectRef) -> Option<PyObjectRef> {
+    if tc == "z" && unsafe { pyre_object::is_bytes(value) } {
+        let owned = cfield::clone_as_null_terminated(unsafe {
+            pyre_object::bytesobject::w_bytes_data(value)
+        });
+        return Some(pyre_object::bytesobject::w_bytes_from_bytes(&owned));
+    }
+    if tc == "Z" && unsafe { pyre_object::is_str(value) } {
+        let wide =
+            cfield::clone_wchar_null_terminated(unsafe { pyre_object::w_str_get_wtf8(value) });
+        return Some(pyre_object::w_bytearray_from_bytes(&wide));
+    }
+    None
+}
+
+/// The pointer word for a [`null_terminated_copy`].
+pub(super) fn encode_string_address(
+    tc: &str,
+    copy: PyObjectRef,
+    swapped: bool,
+) -> Result<Vec<u8>, pyre_interpreter::PyError> {
+    let addr = if tc == "z" {
+        // `rffi.get_raw_address_of_string`: the address is stored for the
+        // object's lifetime.
+        unsafe { pyre_object::bytesobject::w_bytes_raw_address(copy) }
+    } else {
+        unsafe { pyre_object::bytearrayobject::w_bytearray_data(copy).as_ptr() }
+    };
+    if addr.is_null() {
+        return Err(pyre_interpreter::PyError::memory_error(""));
+    }
+    Ok(cfield::simple_storage_value_to_bytes_endian(
+        tc,
+        cfield::SimpleStorageValue::Pointer(addr as usize),
+        swapped,
+    ))
+}
+
 /// Encode `value` for storage into slot `key` of `dest`, threading `char*`
 /// keepalive.  A `c_char_p` (`z`) initialised from `bytes` is stored as a
 /// pointer to a NUL-terminated copy retained under `key` in `dest`'s root
@@ -2467,11 +2494,8 @@ fn encode_value_into_endian(
     key: &str,
     swapped: bool,
 ) -> Result<Vec<u8>, pyre_interpreter::PyError> {
-    if tc == "z" && unsafe { pyre_object::is_bytes(value) } {
-        let owned = cfield::clone_as_null_terminated(unsafe {
-            pyre_object::bytesobject::w_bytes_data(value)
-        });
-        let copy = pyre_object::with_roots!(dest, value => pyre_object::bytesobject::w_bytes_from_bytes(&owned));
+    let copy = pyre_object::with_roots!(dest, value => null_terminated_copy(tc, value));
+    if let Some(copy) = copy {
         // Retain the copy before reading its address, so a GC triggered while
         // inserting the keepalive cannot leave the stored pointer stale.  Until
         // `keep_alive` links it into the root, only this frame holds the copy and
@@ -2480,35 +2504,7 @@ fn encode_value_into_endian(
         let base = roots.pin_roots(&[copy, dest]);
         keep_ref(roots.get(base + 1), key, value);
         keep_alive(roots.get(base + 1), key, roots.get(base));
-        // `rffi.get_raw_address_of_string`: the address is stored for the
-        // object's lifetime.
-        let addr = unsafe { pyre_object::bytesobject::w_bytes_raw_address(roots.get(base)) };
-        if addr.is_null() {
-            return Err(pyre_interpreter::PyError::memory_error(""));
-        }
-        return Ok(cfield::simple_storage_value_to_bytes_endian(
-            tc,
-            cfield::SimpleStorageValue::Pointer(addr as usize),
-            swapped,
-        ));
-    }
-    if tc == "Z" && unsafe { pyre_object::is_str(value) } {
-        let raw = unsafe { pyre_object::w_str_get_wtf8(value) };
-        let wide = cfield::clone_wchar_null_terminated(raw);
-        let copy =
-            pyre_object::with_roots!(dest, value => pyre_object::w_bytearray_from_bytes(&wide));
-        let roots = pyre_object::gc_roots::push_roots();
-        let base = roots.pin_roots(&[copy, dest]);
-        keep_ref(roots.get(base + 1), key, value);
-        keep_alive(roots.get(base + 1), key, roots.get(base));
-        let addr =
-            unsafe { pyre_object::bytearrayobject::w_bytearray_data(roots.get(base)).as_ptr() }
-                as usize;
-        return Ok(cfield::simple_storage_value_to_bytes_endian(
-            tc,
-            cfield::SimpleStorageValue::Pointer(addr),
-            swapped,
-        ));
+        return encode_string_address(tc, roots.get(base), swapped);
     }
     encode_value_endian(tc, value, swapped)
 }

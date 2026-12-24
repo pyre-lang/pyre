@@ -30,14 +30,14 @@ class SkipSubjectRatchetTests(unittest.TestCase):
     def test_gate_summary_makes_an_empty_skip_set_observable(self) -> None:
         census = self.empty_skip_census()
         self.assertEqual(CHECKER.parse(census), {})
-        self.assertIsNotNone(CHECKER.GATE_SUMMARY.search(census))
+        self.assertIsNotNone(CHECKER.gate_summary(CHECKER.GATE).search(census))
 
     def test_an_absent_gate_is_not_mistaken_for_zero_skips(self) -> None:
         census = (
             "=== majit decline census [analyze_pipeline]: 0 events, 0 rows ===\n"
             "  (no instrumented gate recorded a decline in this process)\n"
         )
-        self.assertIsNone(CHECKER.GATE_SUMMARY.search(census))
+        self.assertIsNone(CHECKER.gate_summary(CHECKER.GATE).search(census))
 
     def test_main_rejects_a_census_that_never_observed_the_gate(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -53,9 +53,10 @@ class SkipSubjectRatchetTests(unittest.TestCase):
                 mock.patch.object(CHECKER, "scan_for_stderr", return_value=stderr),
                 mock.patch.object(CHECKER, "baseline_path", return_value=baseline),
                 mock.patch.object(CHECKER, "ROOT", root),
+                mock.patch.object(CHECKER, "RATCHETS", (CHECKER.SKIPS,)),
                 mock.patch.object(sys, "argv", [str(SCRIPT), "--no-build"]),
             ):
-                with self.assertRaisesRegex(SystemExit, "never observed the dual gate"):
+                with self.assertRaisesRegex(SystemExit, "never observed the gate"):
                     CHECKER.main()
 
     def test_existing_empty_baseline_differs_from_missing_baseline(self) -> None:
@@ -82,6 +83,7 @@ class SkipSubjectRatchetTests(unittest.TestCase):
                 mock.patch.object(CHECKER, "scan_for_stderr", return_value=stderr),
                 mock.patch.object(CHECKER, "baseline_path", return_value=baseline),
                 mock.patch.object(CHECKER, "ROOT", root),
+                mock.patch.object(CHECKER, "RATCHETS", (CHECKER.SKIPS,)),
                 mock.patch.object(CHECKER, "corpus_key", return_value=("abc", [])),
                 mock.patch.object(CHECKER, "platform_key", return_value="test"),
                 mock.patch.object(sys, "argv", [str(SCRIPT), "--no-build"]),
@@ -98,6 +100,7 @@ class SkipSubjectRatchetTests(unittest.TestCase):
                 mock.patch.object(CHECKER, "scan_for_stderr", return_value=stderr),
                 mock.patch.object(CHECKER, "baseline_path", return_value=baseline),
                 mock.patch.object(CHECKER, "ROOT", root),
+                mock.patch.object(CHECKER, "RATCHETS", (CHECKER.SKIPS,)),
                 mock.patch.object(CHECKER, "corpus_key", return_value=("abc", [])),
                 mock.patch.object(CHECKER, "platform_key", return_value="test"),
                 mock.patch.object(
@@ -109,6 +112,34 @@ class SkipSubjectRatchetTests(unittest.TestCase):
             self.assertTrue(exists)
             self.assertEqual(header, {"corpus": "abc", "platform": "test"})
             self.assertEqual(subjects, {})
+
+    def test_abort_markers_have_their_own_shrinking_list(self) -> None:
+        gate = CHECKER.MARKERS.gate
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            stderr = root / "stderr"
+            baseline = root / "baseline.txt"
+            baseline.write_text(
+                "# corpus=abc platform=test\nraw-address\ta::kept\nraw-address\ta::gone\n"
+            )
+            with (
+                mock.patch.object(CHECKER, "scan_for_stderr", return_value=stderr),
+                mock.patch.object(CHECKER, "baseline_path", return_value=baseline),
+                mock.patch.object(CHECKER, "ROOT", root),
+                mock.patch.object(CHECKER, "RATCHETS", (CHECKER.MARKERS,)),
+                mock.patch.object(CHECKER, "corpus_key", return_value=("abc", [])),
+                mock.patch.object(CHECKER, "platform_key", return_value="test"),
+                mock.patch.object(sys, "argv", [str(SCRIPT), "--no-build"]),
+            ):
+                for names, status in ((("kept",), 0), (("kept", "new"), 1)):
+                    stderr.write_text(
+                        "".join(
+                            f"[decline] {gate} raw-address a::{name}: RawAddr\n"
+                            for name in names
+                        )
+                        + f"{CHECKER.CENSUS_BANNER}: 1 events, 1 rows ===\n  {gate}\n"
+                    )
+                    self.assertEqual(CHECKER.main(), status, names)
 
     def test_module_move_key_keeps_the_spec_digest(self) -> None:
         name = "foo::bar__spec_Trait_0123456789abcdef"

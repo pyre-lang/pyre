@@ -5,7 +5,9 @@ use crate::model::FunctionGraph;
 use majit_charon_reader::{Llbc, ullbc::TyRef};
 
 use crate::front::mir::tests::{
-    fixture_llbc, graph_call_leaves, llbc_with_types, llbc_with_types_impls,
+    fixture_llbc, graph_call_leaves, interior_place, llbc_with_types, llbc_with_types_impls,
+    llbc_with_types_traits, type_decl_struct, window_empty_generics, window_local, window_meta,
+    window_span,
 };
 
 impl<'b> crate::front::mir::MovedOutLocals<'b> {
@@ -8294,1372 +8296,431 @@ fn root_bracket_erasure_option_wrapped_allocate_exception_lowers() {
         .unwrap_or_else(|e| panic!("allocate_exception LOWER ERR {e}"));
 }
 
-/// A resolved impl that inherits a generic trait default selects the default
-/// body's concrete graph. The sibling unresolved clause remains top.
+/// A resolved impl's inherited default uses the trait instantiation
+/// (`description.py` `FunctionDesc.cachedgraph`), whether Charon lists the
+/// `TraitDefault` FunDecl on the impl or leaves its `methods` empty; a real
+/// override stays on the impl parameter list. A `ParentClause` inside a
+/// default is the impl's implied supertrait impl (`graphanalyze.py`
+/// `GraphAnalyzer.analyze_direct_call`). An unresolved clause is top.
 #[test]
 fn resolved_trait_default_uses_concrete_binder() {
     use majit_charon_reader::ullbc::RegularCall;
-    let span = serde_json::json!({
-        "data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}
-    });
-    let meta = |path: &[&str]| {
-        serde_json::json!({
-            "name": path.iter().map(|s| serde_json::json!({"Ident": [s, 0]})).collect::<Vec<_>>(),
-            "span": span,
-            "source_text": null,
-            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-            "is_local": true
-        })
+    use serde_json::json;
+
+    const PIN_ROOT: u64 = 0;
+    const HELPER: u64 = 1;
+    const PROVIDED: u64 = 2;
+    const OVERRIDE: u64 = 3;
+    const CHECKED: u64 = 4;
+    const GUARD: u64 = 5;
+    // Impls 0..=2 are of `Subject`, 3 and 4 of its supertrait `Shared`.
+    let self_ty = |impl_id: u64| {
+        let int = ["I64", "I32", "I16", "I64", "I32"][impl_id as usize];
+        json!({"Scalar": {"Integer": {"Signed": int}}})
     };
-    let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
-    let unit = serde_json::json!({"Tuple": []});
-    let place = |index: u64| serde_json::json!({"kind": {"Local": index}, "ty": unit});
-    let local =
-        |index: u64| serde_json::json!({"index": index, "name": null, "span": span, "ty": unit});
-    let poly = |inner: serde_json::Value| {
-        serde_json::json!({
-            "regions": [], "regions_outlive": [], "types_outlive": [], "skip_binder": inner
-        })
-    };
-    let clause = |index: u64| {
-        poly(serde_json::json!({
-            "kind": {"Clause": [{"Bound": [1, index]}, {"regions": []}]}
+    let unit = json!({"Tuple": []});
+    let poly = |inner| json!({"regions": [], "regions_outlive": [], "types_outlive": [], "skip_binder": inner});
+    let generics = |types: serde_json::Value, trait_refs: serde_json::Value| json!({"regions": [], "types": types, "const_generics": [], "trait_refs": trait_refs});
+    let on = |ty: serde_json::Value| generics(json!([ty]), json!([]));
+    let clause =
+        |index| poly(json!({"kind": {"Clause": [{"Bound": [1, index]}, {"regions": []}]}}));
+    let impl_ref = |impl_id: u64, trait_id: u64| {
+        poly(json!({
+            "kind": {"TraitImpl": {"id": impl_id, "generics": generics(json!([]), json!([]))}},
+            "trait_decl_ref": {"id": trait_id, "generics": on(self_ty(impl_id))}
         }))
     };
-    let concrete_shared = poly(serde_json::json!({
-        "kind": {"BuiltinOrAuto": {
-            "builtin_data": "NoopDestruct", "parent_trait_refs": [], "types": [], "vtable": null
-        }},
-        "trait_decl_ref": {"id": 1, "generics": {"types": [i64_ty.clone()]}}
-    }));
-    let resolved = poly(serde_json::json!({
-        "kind": {"TraitImpl": {"id": 0, "generics": {
-            "regions": [], "types": [], "const_generics": [], "trait_refs": []
-        }}},
-        "trait_decl_ref": {"id": 0, "generics": {"types": [i64_ty.clone()]}}
-    }));
-    let body = |terminator: serde_json::Value| {
-        serde_json::json!({
-            "Unstructured": {
-                "span": span,
-                "locals": {"arg_count": 0, "locals": [local(0), local(1)]},
+    let call = |kind: serde_json::Value, generics: serde_json::Value| {
+        json!({"Call": {
+            "call": {"func": {"Regular": {"kind": kind, "generics": generics}}, "args": []},
+            "dest": interior_place(0, &unit),
+            "target": 1,
+            "on_unwind": 1
+        }})
+    };
+    let fun = |def_id: u64, path: &[&str], clauses: usize, terminator: Option<_>| {
+        let body = terminator.map_or(json!("Missing"), |terminator: serde_json::Value| {
+            json!({"Unstructured": {
+                "span": window_span(),
+                "locals": {"arg_count": 0, "locals": [window_local(0, &unit), window_local(1, &unit)]},
                 "body": [
                     {"statements": [], "terminator": {"kind": terminator}},
                     {"statements": [], "terminator": {"kind": "Return"}}
                 ]
-            }
-        })
-    };
-    let helper_call = serde_json::json!({"Call": {
-        "call": {
-            "func": {"Regular": {
-                "kind": {"Fun": 1},
-                "generics": {
-                    "regions": [],
-                    "types": [{"TypeVar": {"Bound": [0, 0]}}],
-                    "const_generics": [],
-                    "trait_refs": [clause(1)]
-                }
-            }},
-            "args": []
-        },
-        "dest": place(0),
-        "target": 1,
-        "on_unwind": 1
-    }});
-    let fun = |def_id: u64,
-               path: &[&str],
-               generics: Option<serde_json::Value>,
-               src: Option<serde_json::Value>,
-               body: serde_json::Value| {
-        let mut row = serde_json::json!({
+            }})
+        });
+        let mut row = json!({
             "def_id": def_id,
-            "item_meta": meta(path),
+            "item_meta": window_meta(path, true),
             "signature": {"is_unsafe": false, "inputs": [], "output": unit},
             "body": body
         });
-        if let Some(generics) = generics {
-            row["generics"] = generics;
+        if clauses > 0 {
+            row["generics"] = json!({
+                "types": [{"index": 0, "name": "Self"}],
+                "const_generics": [],
+                "trait_clauses": vec![json!({}); clauses]
+            });
         }
-        if let Some(src) = src {
-            row["src"] = src;
-        }
-        row
-    };
-    let helper_generics = serde_json::json!({
-        "types": [{"index": 0, "name": "H"}],
-        "const_generics": [],
-        "trait_clauses": [{}]
-    });
-    let default_generics = serde_json::json!({
-        "types": [{"index": 0, "name": "Self"}],
-        "const_generics": [],
-        "trait_clauses": [{}, {}]
-    });
-    let funs = vec![
-        fun(
-            0,
-            &["fixture", "gc_roots", "pin_root"],
-            None,
-            None,
-            serde_json::json!("Missing"),
-        ),
-        fun(
-            1,
-            &["fixture", "quiet_helper"],
-            Some(helper_generics),
-            None,
-            body(serde_json::json!("Return")),
-        ),
-        fun(
-            2,
-            &["fixture", "Subject", "provided"],
-            Some(default_generics),
-            Some(serde_json::json!({"TraitDefault": {"item_id": 0}})),
-            body(helper_call),
-        ),
-    ];
-    let trait_decl = serde_json::json!({
-        "def_id": 0,
-        "item_meta": meta(&["fixture", "Subject"]),
-        "methods": [{"skip_binder": {"name": "provided", "default": {"id": 2}}}]
-    });
-    let shared_decl = serde_json::json!({
-        "def_id": 1,
-        "item_meta": meta(&["fixture", "Shared"]),
-        "methods": []
-    });
-    let impl_row = serde_json::json!({
-        "impl_trait": {"id": 0, "generics": {
-            "regions": [], "types": [i64_ty], "const_generics": [], "trait_refs": []
-        }},
-        "generics": {"types": [], "const_generics": [], "trait_refs": []},
-        "methods": []
-    });
-    let file = serde_json::json!({
-        "charon_version": "fixture",
-        "has_errors": false,
-        "translated": {
-            "crate_name": "fixture",
-            "type_decls": [],
-            "fun_decls": funs,
-            "global_decls": [],
-            "trait_decls": [trait_decl, shared_decl],
-            "trait_impls": [impl_row]
-        }
-    });
-    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
-    let state = super::RootStackState::new(&llbc);
-    let analyzer = super::RootStackAnalyzer::new(&llbc, &state);
-    let concrete: RegularCall = serde_json::from_value(serde_json::json!({
-        "kind": {"Trait": [resolved, 0]},
-        "generics": {
-            "regions": [], "types": [], "const_generics": [],
-            "trait_refs": [concrete_shared]
-        }
-    }))
-    .expect("concrete call parses");
-    assert!(!analyzer.regular_call_touches_root_stack(&concrete));
-
-    let unresolved: RegularCall = serde_json::from_value(serde_json::json!({
-        "kind": {"Trait": [{"kind": {"Clause": {"Bound": [0, 0]}}}, 0]},
-        "generics": {"regions": [], "types": [], "const_generics": [], "trait_refs": []}
-    }))
-    .expect("unresolved call parses");
-    assert!(analyzer.regular_call_touches_root_stack(&unresolved));
-}
-
-/// Charon lists an inherited default on the impl `methods` row
-/// (`TraitDefault` FunDecl). That listing still uses the trait
-/// instantiation (`description.py` `FunctionDesc.cachedgraph`); a real
-/// override on a sibling impl stays on the impl parameter list.
-#[test]
-fn listed_trait_default_uses_concrete_binder() {
-    use majit_charon_reader::ullbc::RegularCall;
-    let span = serde_json::json!({
-        "data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}
-    });
-    let meta = |path: &[&str]| {
-        serde_json::json!({
-            "name": path.iter().map(|s| serde_json::json!({"Ident": [s, 0]})).collect::<Vec<_>>(),
-            "span": span,
-            "source_text": null,
-            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-            "is_local": true
-        })
-    };
-    let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
-    let unit = serde_json::json!({"Tuple": []});
-    let place = |index: u64| serde_json::json!({"kind": {"Local": index}, "ty": unit});
-    let local =
-        |index: u64| serde_json::json!({"index": index, "name": null, "span": span, "ty": unit});
-    let poly = |inner: serde_json::Value| {
-        serde_json::json!({
-            "regions": [], "regions_outlive": [], "types_outlive": [], "skip_binder": inner
-        })
-    };
-    let clause = |index: u64| {
-        poly(serde_json::json!({
-            "kind": {"Clause": [{"Bound": [1, index]}, {"regions": []}]}
-        }))
-    };
-    let concrete_shared = poly(serde_json::json!({
-        "kind": {"BuiltinOrAuto": {
-            "builtin_data": "NoopDestruct", "parent_trait_refs": [], "types": [], "vtable": null
-        }},
-        "trait_decl_ref": {"id": 1, "generics": {"types": [i64_ty.clone()]}}
-    }));
-    let resolved = poly(serde_json::json!({
-        "kind": {"TraitImpl": {"id": 0, "generics": {
-            "regions": [], "types": [], "const_generics": [], "trait_refs": []
-        }}},
-        "trait_decl_ref": {"id": 0, "generics": {"types": [i64_ty.clone()]}}
-    }));
-    let resolved_override = poly(serde_json::json!({
-        "kind": {"TraitImpl": {"id": 1, "generics": {
-            "regions": [], "types": [], "const_generics": [], "trait_refs": []
-        }}},
-        "trait_decl_ref": {"id": 0, "generics": {"types": [i64_ty.clone()]}}
-    }));
-    let body = |terminator: serde_json::Value| {
-        serde_json::json!({
-            "Unstructured": {
-                "span": span,
-                "locals": {"arg_count": 0, "locals": [local(0), local(1)]},
-                "body": [
-                    {"statements": [], "terminator": {"kind": terminator}},
-                    {"statements": [], "terminator": {"kind": "Return"}}
-                ]
-            }
-        })
-    };
-    let helper_call = serde_json::json!({"Call": {
-        "call": {
-            "func": {"Regular": {
-                "kind": {"Fun": 1},
-                "generics": {
-                    "regions": [],
-                    "types": [{"TypeVar": {"Bound": [0, 0]}}],
-                    "const_generics": [],
-                    "trait_refs": [clause(1)]
-                }
-            }},
-            "args": []
-        },
-        "dest": place(0),
-        "target": 1,
-        "on_unwind": 1
-    }});
-    let pin_call = serde_json::json!({"Call": {
-        "call": {
-            "func": {"Regular": {"kind": {"Fun": 0}, "generics": null}},
-            "args": []
-        },
-        "dest": place(0),
-        "target": 1,
-        "on_unwind": 1
-    }});
-    let fun = |def_id: u64,
-               path: &[&str],
-               generics: Option<serde_json::Value>,
-               src: Option<serde_json::Value>,
-               body: serde_json::Value| {
-        let mut row = serde_json::json!({
-            "def_id": def_id,
-            "item_meta": meta(path),
-            "signature": {"is_unsafe": false, "inputs": [], "output": unit},
-            "body": body
-        });
-        if let Some(generics) = generics {
-            row["generics"] = generics;
-        }
-        if let Some(src) = src {
-            row["src"] = src;
+        if matches!(def_id, PROVIDED | CHECKED | GUARD) {
+            row["src"] = json!({"TraitDefault": {"item_id": 0}});
         }
         row
     };
-    let helper_generics = serde_json::json!({
-        "types": [{"index": 0, "name": "H"}],
-        "const_generics": [],
-        "trait_clauses": [{}]
-    });
-    let default_generics = serde_json::json!({
-        "types": [{"index": 0, "name": "Self"}],
-        "const_generics": [],
-        "trait_clauses": [{}, {}]
-    });
+    let type_var = json!({"TypeVar": {"Bound": [0, 0]}});
+    let helper_call = call(
+        json!({"Fun": HELPER}),
+        generics(json!([type_var]), json!([clause(1)])),
+    );
+    let parent_call = call(
+        json!({"Trait": [{
+            "kind": {"ParentClause": [clause(0), 0, {"regions": []}]},
+            "trait_decl_ref": {"id": 1, "generics": on(type_var)}
+        }, 0]}),
+        generics(json!([]), json!([])),
+    );
+    let ret = || Some(json!("Return"));
     let funs = vec![
+        fun(PIN_ROOT, &["fixture", "gc_roots", "pin_root"], 0, None),
+        fun(HELPER, &["fixture", "quiet_helper"], 1, ret()),
         fun(
-            0,
-            &["fixture", "gc_roots", "pin_root"],
-            None,
-            None,
-            serde_json::json!("Missing"),
-        ),
-        fun(
-            1,
-            &["fixture", "quiet_helper"],
-            Some(helper_generics),
-            None,
-            body(serde_json::json!("Return")),
-        ),
-        fun(
-            2,
+            PROVIDED,
             &["fixture", "Subject", "provided"],
-            Some(default_generics.clone()),
-            Some(serde_json::json!({"TraitDefault": {"item_id": 0}})),
-            body(helper_call),
+            2,
+            Some(helper_call),
         ),
         fun(
-            3,
+            OVERRIDE,
             &["fixture", "Subject", "override_provided"],
-            Some(default_generics),
-            None,
-            body(pin_call),
-        ),
-    ];
-    let trait_decl = serde_json::json!({
-        "def_id": 0,
-        "item_meta": meta(&["fixture", "Subject"]),
-        "methods": [{"skip_binder": {"name": "provided", "default": {"id": 2}}}]
-    });
-    let shared_decl = serde_json::json!({
-        "def_id": 1,
-        "item_meta": meta(&["fixture", "Shared"]),
-        "methods": []
-    });
-    let impl_row = serde_json::json!({
-        "impl_trait": {"id": 0, "generics": {
-            "regions": [], "types": [i64_ty.clone()], "const_generics": [], "trait_refs": []
-        }},
-        "generics": {"types": [], "const_generics": [], "trait_refs": []},
-        "methods": [{"kind": {"TraitMethod": [0, 0]}, "skip_binder": {"id": 2}}]
-    });
-    let override_row = serde_json::json!({
-        "impl_trait": {"id": 0, "generics": {
-            "regions": [], "types": [i64_ty], "const_generics": [], "trait_refs": []
-        }},
-        "generics": {"types": [], "const_generics": [], "trait_refs": []},
-        "methods": [{"kind": {"TraitMethod": [0, 0]}, "skip_binder": {"id": 3}}]
-    });
-    let file = serde_json::json!({
-        "charon_version": "fixture",
-        "has_errors": false,
-        "translated": {
-            "crate_name": "fixture",
-            "type_decls": [],
-            "fun_decls": funs,
-            "global_decls": [],
-            "trait_decls": [trait_decl, shared_decl],
-            "trait_impls": [impl_row, override_row]
-        }
-    });
-    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
-    let state = super::RootStackState::new(&llbc);
-    let analyzer = super::RootStackAnalyzer::new(&llbc, &state);
-    let listed_payload = serde_json::json!([resolved, 0]);
-    let (listed_fn, listed_generics) =
-        crate::front::clause_spec::trait_impl_method(&listed_payload, &llbc)
-            .expect("listed TraitDefault resolves with trait instantiation generics");
-    assert_eq!(listed_fn, 2);
-    assert_eq!(listed_generics["types"], serde_json::json!([i64_ty]));
-    assert_eq!(
-        listed_generics
-            .pointer("/trait_refs/0/kind/TraitImpl/id")
-            .and_then(serde_json::Value::as_u64),
-        Some(0)
-    );
-    let concrete: RegularCall = serde_json::from_value(serde_json::json!({
-        "kind": {"Trait": listed_payload},
-        "generics": {
-            "regions": [], "types": [], "const_generics": [],
-            "trait_refs": [concrete_shared]
-        }
-    }))
-    .expect("concrete call parses");
-    assert!(!analyzer.regular_call_touches_root_stack(&concrete));
-
-    let unresolved: RegularCall = serde_json::from_value(serde_json::json!({
-        "kind": {"Trait": [{"kind": {"Clause": {"Bound": [0, 0]}}}, 0]},
-        "generics": {"regions": [], "types": [], "const_generics": [], "trait_refs": []}
-    }))
-    .expect("unresolved call parses");
-    assert!(analyzer.regular_call_touches_root_stack(&unresolved));
-
-    let override_payload = serde_json::json!([resolved_override, 0]);
-    let (override_fn, override_generics) =
-        crate::front::clause_spec::trait_impl_method(&override_payload, &llbc)
-            .expect("real override stays on trait_impl_method");
-    assert_eq!(override_fn, 3);
-    assert_eq!(override_generics["types"], serde_json::json!([]));
-    let overridden: RegularCall = serde_json::from_value(serde_json::json!({
-        "kind": {"Trait": override_payload},
-        "generics": {"regions": [], "types": [], "const_generics": [], "trait_refs": []}
-    }))
-    .expect("override call parses");
-    assert!(analyzer.regular_call_touches_root_stack(&overridden));
-}
-
-/// Taking a function item's address is not a call (`graphanalyze.py`
-/// `GraphAnalyzer.analyze` charges `direct_call` / `indirect_call` only).
-/// A callback an invoker residual receives is still charged
-/// (`analyze_external_call` `_callbacks`).
-#[test]
-fn fn_item_address_is_not_a_root_stack_call() {
-    use majit_charon_reader::ullbc::RegularCall;
-    let span = serde_json::json!({
-        "data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}
-    });
-    let ty = serde_json::json!({"Deduplicated": 0});
-    let place = |i: u64| serde_json::json!({"kind": {"Local": i}, "ty": ty});
-    let copy = |i: u64| serde_json::json!({"Read": place(i)});
-    let local = |i: u64| serde_json::json!({"index": i, "name": null, "span": span, "ty": ty});
-    let empty_g = serde_json::json!({
-        "regions": [], "types": [], "const_generics": [], "trait_refs": []
-    });
-    let fn_def = serde_json::json!({
-        "Const": [
-            {"FnDef": {"kind": {"Fun": 0}, "generics": empty_g}},
-            ty
-        ]
-    });
-    let stmt = |kind: serde_json::Value| serde_json::json!({"kind": kind, "comments_before": [], "span": span});
-    let block = |statements: Vec<serde_json::Value>, terminator: serde_json::Value| serde_json::json!({"statements": statements, "terminator": {"kind": terminator}});
-    let ret = || block(vec![], serde_json::json!("Return"));
-    let call = |id: u64, args: Vec<serde_json::Value>, dest: u64, target: u64| {
-        serde_json::json!({"Call": {
-            "call": {
-                "func": {"Regular": {"kind": {"Fun": id}, "generics": null}},
-                "args": args
-            },
-            "dest": place(dest),
-            "target": target,
-            "on_unwind": 99
-        }})
-    };
-    let body = |blocks: Vec<serde_json::Value>| {
-        serde_json::json!({
-            "span": span,
-            "locals": {"arg_count": 1, "locals": (0..=9).map(local).collect::<Vec<_>>()},
-            "body": blocks
-        })
-    };
-    let fun = |def_id: u64, path: &[&str], body: serde_json::Value| {
-        serde_json::json!({
-            "def_id": def_id,
-            "item_meta": {
-                "name": path.iter().map(|s| serde_json::json!({"Ident": [s, 0]})).collect::<Vec<_>>(),
-                "span": span,
-                "source_text": null,
-                "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-                "is_local": true
-            },
-            "signature": {"is_unsafe": false, "inputs": [], "output": {"Tuple": []}},
-            "body": body
-        })
-    };
-    let addr_of = body(vec![
-        block(
-            vec![
-                stmt(serde_json::json!({
-                    "Assign": [place(3), {"UnaryOp": [{"Cast": "FnDefToFnPtr"}, fn_def.clone()]}]
-                })),
-                stmt(serde_json::json!({
-                    "Assign": [place(0), {"UnaryOp": [
-                        {"Cast": "PtrExposeProvenance"},
-                        {"Move": place(3)}
-                    ]}]
-                })),
-            ],
-            serde_json::json!("Return"),
-        ),
-        ret(),
-    ]);
-    let unwrap_or_body = body(vec![ret()]);
-    let invoker_body = body(vec![
-        block(
-            vec![],
-            serde_json::json!({"Call": {
-                "call": {
-                    "func": {"Dynamic": [{"Read": place(1)}, []]},
-                    "args": []
-                },
-                "dest": place(2),
-                "target": 1,
-                "on_unwind": 99
-            }}),
-        ),
-        ret(),
-    ]);
-    let via_local = |callee: u64| {
-        body(vec![
-            block(
-                vec![stmt(serde_json::json!({
-                    "Assign": [place(3), {"UnaryOp": [{"Cast": "FnDefToFnPtr"}, fn_def.clone()]}]
-                }))],
-                call(callee, vec![serde_json::json!({"Move": place(3)})], 2, 1),
-            ),
-            ret(),
-        ])
-    };
-    let funs = vec![
-        fun(
-            0,
-            &["pyre_object", "gc_roots", "pin_root"],
-            serde_json::json!("Missing"),
-        ),
-        fun(
-            1,
-            &["fixture", "addr_of_pin"],
-            serde_json::json!({"Unstructured": addr_of}),
-        ),
-        fun(
             2,
-            &["fixture", "calls_pin"],
-            serde_json::json!({"Unstructured": body(vec![
-                block(vec![], call(0, vec![copy(1)], 2, 1)),
-                ret(),
-            ])}),
-        ),
-        fun(3, &["fixture", "residual"], serde_json::json!("Opaque")),
-        fun(
-            4,
-            &["fixture", "hands_const_callback"],
-            serde_json::json!({"Unstructured": body(vec![
-                block(vec![], call(3, vec![fn_def.clone()], 2, 1)),
-                ret(),
-            ])}),
+            Some(call(json!({"Fun": PIN_ROOT}), json!(null))),
         ),
         fun(
-            5,
-            &["fixture", "unwrap_or"],
-            serde_json::json!({"Unstructured": unwrap_or_body}),
-        ),
-        fun(
-            6,
-            &["fixture", "hands_unwrap_or"],
-            serde_json::json!({"Unstructured": via_local(5)}),
-        ),
-        fun(
-            7,
-            &["fixture", "conditional_call"],
-            serde_json::json!({"Unstructured": invoker_body}),
-        ),
-        fun(
-            8,
-            &["fixture", "hands_conditional_call"],
-            serde_json::json!({"Unstructured": via_local(7)}),
-        ),
-        fun(
-            9,
-            &["fixture", "hands_residual_via_local"],
-            serde_json::json!({"Unstructured": via_local(3)}),
-        ),
-        fun(
-            10,
-            &["fixture", "hands_const_unwrap_or"],
-            serde_json::json!({"Unstructured": body(vec![
-                block(vec![], call(5, vec![fn_def.clone()], 2, 1)),
-                ret(),
-            ])}),
-        ),
-    ];
-    let llbc = llbc_with_types("pyre_object", vec![], funs);
-    let state = super::RootStackState::new(&llbc);
-    let analyzer = super::RootStackAnalyzer::new(&llbc, &state);
-    let direct = |id: u64| -> RegularCall {
-        serde_json::from_value(serde_json::json!({"kind": {"Fun": id}, "generics": null}))
-            .expect("fixture call parses")
-    };
-    assert!(
-        !analyzer.regular_call_touches_root_stack(&direct(1)),
-        "address-of a pin helper is not a call of that helper"
-    );
-    assert!(
-        analyzer.regular_call_touches_root_stack(&direct(2)),
-        "a direct call of pin_root still touches"
-    );
-    assert!(
-        analyzer.regular_call_touches_root_stack(&direct(4)),
-        "a Const FnDef argument of an opaque residual is a callback"
-    );
-    assert!(
-        !analyzer.regular_call_touches_root_stack(&direct(6)),
-        "unwrap_or of a function item does not invoke it"
-    );
-    assert!(
-        analyzer.regular_call_touches_root_stack(&direct(8)),
-        "a function item passed to a pointer-invoking callee is a callback"
-    );
-    assert!(
-        analyzer.regular_call_touches_root_stack(&direct(9)),
-        "a function item moved into an opaque residual is a callback"
-    );
-    assert!(
-        !analyzer.regular_call_touches_root_stack(&direct(10)),
-        "a Const FnDef argument of unwrap_or is not a call of that item"
-    );
-}
-
-/// A call through a local holding a known function item joins that
-/// item's family (`graphanalyze.py` `GraphAnalyzer.analyze_indirect_call`).
-#[test]
-fn fn_pointer_local_call_charges_known_target() {
-    use majit_charon_reader::ullbc::RegularCall;
-    let span = serde_json::json!({
-        "data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}
-    });
-    let ty = serde_json::json!({"Deduplicated": 0});
-    let place = |i: u64| serde_json::json!({"kind": {"Local": i}, "ty": ty});
-    let copy = |i: u64| serde_json::json!({"Read": place(i)});
-    let local = |i: u64| serde_json::json!({"index": i, "name": null, "span": span, "ty": ty});
-    let empty_g = serde_json::json!({
-        "regions": [], "types": [], "const_generics": [], "trait_refs": []
-    });
-    let fn_def = |id: u64| {
-        serde_json::json!({
-            "Const": [
-                {"FnDef": {"kind": {"Fun": id}, "generics": empty_g}},
-                ty
-            ]
-        })
-    };
-    let stmt = |kind: serde_json::Value| serde_json::json!({"kind": kind, "comments_before": [], "span": span});
-    let block = |statements: Vec<serde_json::Value>, terminator: serde_json::Value| serde_json::json!({"statements": statements, "terminator": {"kind": terminator}});
-    let ret = || block(vec![], serde_json::json!("Return"));
-    let body_of = |blocks: Vec<serde_json::Value>| {
-        serde_json::json!({
-            "span": span,
-            "locals": {"arg_count": 1, "locals": (0..=9).map(local).collect::<Vec<_>>()},
-            "body": blocks
-        })
-    };
-    let via_ptr = |fn_id: u64| {
-        body_of(vec![
-            block(
-                vec![stmt(serde_json::json!({
-                    "Assign": [place(3), {"Use": [fn_def(fn_id), "No"]}]
-                }))],
-                serde_json::json!({"Call": {
-                    "call": {
-                        "func": {"Regular": {"kind": {"Ptr": {"Move": place(3)}}, "generics": null}},
-                        "args": [copy(1)]
-                    },
-                    "dest": place(2),
-                    "target": 1,
-                    "on_unwind": 99
-                }}),
-            ),
-            ret(),
-        ])
-    };
-    let fun = |def_id: u64, path: &[&str], body: serde_json::Value| {
-        serde_json::json!({
-            "def_id": def_id,
-            "item_meta": {
-                "name": path.iter().map(|s| serde_json::json!({"Ident": [s, 0]})).collect::<Vec<_>>(),
-                "span": span,
-                "source_text": null,
-                "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-                "is_local": true
-            },
-            "signature": {"is_unsafe": false, "inputs": [], "output": {"Tuple": []}},
-            "body": body
-        })
-    };
-    let quiet = body_of(vec![ret()]);
-    let funs = vec![
-        fun(
-            0,
-            &["pyre_object", "gc_roots", "pin_root"],
-            serde_json::json!("Missing"),
-        ),
-        fun(
-            1,
-            &["fixture", "quiet"],
-            serde_json::json!({"Unstructured": quiet}),
-        ),
-        fun(
-            2,
-            &["fixture", "calls_pin_via_ptr"],
-            serde_json::json!({"Unstructured": via_ptr(0)}),
-        ),
-        fun(
-            3,
-            &["fixture", "calls_quiet_via_ptr"],
-            serde_json::json!({"Unstructured": via_ptr(1)}),
-        ),
-    ];
-    let llbc = llbc_with_types("pyre_object", vec![], funs);
-    let state = super::RootStackState::new(&llbc);
-    let analyzer = super::RootStackAnalyzer::new(&llbc, &state);
-    let direct = |id: u64| -> RegularCall {
-        serde_json::from_value(serde_json::json!({"kind": {"Fun": id}, "generics": null}))
-            .expect("fixture call parses")
-    };
-    assert!(
-        analyzer.regular_call_touches_root_stack(&direct(0)),
-        "pin_root itself touches"
-    );
-    assert!(
-        !analyzer.regular_call_touches_root_stack(&direct(1)),
-        "quiet itself does not touch"
-    );
-    assert!(
-        analyzer.regular_call_touches_root_stack(&direct(2)),
-        "let f = pin_root; f(arg) charges the known pin_root target"
-    );
-    assert!(
-        !analyzer.regular_call_touches_root_stack(&direct(3)),
-        "let f = quiet; f(arg) stays untouched"
-    );
-}
-
-/// A callback forwarded through a direct-call wrapper is charged
-/// (`graphanalyze.py` `GraphAnalyzer.analyze_direct_call` /
-/// `analyze_indirect_call` / `analyze_external_call` `_callbacks`).
-#[test]
-fn callback_forwarded_through_wrapper_touches() {
-    use majit_charon_reader::ullbc::RegularCall;
-    let span = serde_json::json!({
-        "data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}
-    });
-    let ty = serde_json::json!({"Deduplicated": 0});
-    let place = |i: u64| serde_json::json!({"kind": {"Local": i}, "ty": ty});
-    let copy = |i: u64| serde_json::json!({"Copy": place(i)});
-    let local = |i: u64| serde_json::json!({"index": i, "name": null, "span": span, "ty": ty});
-    let empty_g = serde_json::json!({
-        "regions": [], "types": [], "const_generics": [], "trait_refs": []
-    });
-    let pins_def = serde_json::json!({
-        "Const": [
-            {"FnDef": {"kind": {"Fun": 1}, "generics": empty_g}},
-            ty
-        ]
-    });
-    let stmt = |kind: serde_json::Value| serde_json::json!({"kind": kind, "comments_before": [], "span": span});
-    let block = |statements: Vec<serde_json::Value>, terminator: serde_json::Value| serde_json::json!({"statements": statements, "terminator": {"kind": terminator}});
-    let ret = || block(vec![], serde_json::json!("Return"));
-    let call = |id: u64, args: Vec<serde_json::Value>, dest: u64, target: u64| {
-        serde_json::json!({"Call": {
-            "call": {
-                "func": {"Regular": {"kind": {"Fun": id}, "generics": null}},
-                "args": args,
-                "dest": place(dest)
-            },
-            "target": target,
-            "on_unwind": 99
-        }})
-    };
-    let body = |blocks: Vec<serde_json::Value>| {
-        serde_json::json!({
-            "span": span,
-            "locals": {"arg_count": 1, "locals": (0..=9).map(local).collect::<Vec<_>>()},
-            "body": blocks
-        })
-    };
-    let fun = |def_id: u64, path: &[&str], body: serde_json::Value| {
-        serde_json::json!({
-            "def_id": def_id,
-            "item_meta": {
-                "name": path.iter().map(|s| serde_json::json!({"Ident": [s, 0]})).collect::<Vec<_>>(),
-                "span": span,
-                "source_text": null,
-                "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-                "is_local": true
-            },
-            "signature": {"is_unsafe": false, "inputs": [], "output": {"Tuple": []}},
-            "body": body
-        })
-    };
-    let invoke_body = body(vec![
-        block(
-            vec![],
-            serde_json::json!({"Call": {
-                "call": {
-                    "func": {"Dynamic": [{"Copy": place(1)}, []]},
-                    "args": [],
-                    "dest": place(2)
-                },
-                "target": 1,
-                "on_unwind": 99
-            }}),
-        ),
-        ret(),
-    ]);
-    let forward_body = body(vec![block(vec![], call(2, vec![copy(1)], 2, 1)), ret()]);
-    let handoff_body = body(vec![
-        block(
-            vec![stmt(serde_json::json!({
-                "Assign": [place(3), {"Use": [pins_def, "No"]}]
-            }))],
-            call(3, vec![serde_json::json!({"Move": place(3)})], 2, 1),
-        ),
-        ret(),
-    ]);
-    let funs = vec![
-        fun(
-            0,
-            &["pyre_object", "gc_roots", "pin_root"],
-            serde_json::json!("Missing"),
-        ),
-        fun(
-            1,
-            &["fixture", "pins"],
-            serde_json::json!({"Unstructured": body(vec![
-                block(vec![], call(0, vec![copy(1)], 2, 1)),
-                ret(),
-            ])}),
-        ),
-        fun(
-            2,
-            &["fixture", "invoke"],
-            serde_json::json!({"Unstructured": invoke_body}),
-        ),
-        fun(
-            3,
-            &["fixture", "forward"],
-            serde_json::json!({"Unstructured": forward_body}),
-        ),
-        fun(
-            4,
-            &["fixture", "handoff"],
-            serde_json::json!({"Unstructured": handoff_body}),
-        ),
-    ];
-    let llbc = llbc_with_types("pyre_object", vec![], funs);
-    let state = super::RootStackState::new(&llbc);
-    let analyzer = super::RootStackAnalyzer::new(&llbc, &state);
-    let direct = |id: u64| -> RegularCall {
-        serde_json::from_value(serde_json::json!({"kind": {"Fun": id}, "generics": null}))
-            .expect("fixture call parses")
-    };
-    assert!(
-        analyzer.regular_call_touches_root_stack(&direct(4)),
-        "handoff of a pinning callback through forward/invoke touches"
-    );
-}
-
-/// Store / pass-on / capture of a callback argument each charge
-/// (`graphanalyze.py` `GraphAnalyzer.analyze` unknown → `top_result`).
-#[test]
-fn callback_untracked_escape_paths_touch() {
-    use majit_charon_reader::ullbc::RegularCall;
-    let span = serde_json::json!({
-        "data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}
-    });
-    let ty = serde_json::json!({"Deduplicated": 0});
-    let place = |i: u64| serde_json::json!({"kind": {"Local": i}, "ty": ty});
-    let copy = |i: u64| serde_json::json!({"Read": place(i)});
-    let mv = |i: u64| serde_json::json!({"Move": place(i)});
-    let local = |i: u64| serde_json::json!({"index": i, "name": null, "span": span, "ty": ty});
-    let empty_g = serde_json::json!({
-        "regions": [], "types": [], "const_generics": [], "trait_refs": []
-    });
-    let pins_def = serde_json::json!({
-        "Const": [
-            {"FnDef": {"kind": {"Fun": 1}, "generics": empty_g}},
-            ty
-        ]
-    });
-    let stmt = |kind: serde_json::Value| serde_json::json!({"kind": kind, "comments_before": [], "span": span});
-    let block = |statements: Vec<serde_json::Value>, terminator: serde_json::Value| serde_json::json!({"statements": statements, "terminator": {"kind": terminator}});
-    let ret = || block(vec![], serde_json::json!("Return"));
-    let call = |id: u64, args: Vec<serde_json::Value>, dest: u64, target: u64| {
-        serde_json::json!({"Call": {
-            "call": {
-                "func": {"Regular": {"kind": {"Fun": id}, "generics": null}},
-                "args": args
-            },
-            "dest": place(dest),
-            "target": target,
-            "on_unwind": 99
-        }})
-    };
-    let body = |blocks: Vec<serde_json::Value>| {
-        serde_json::json!({
-            "span": span,
-            "locals": {"arg_count": 1, "locals": (0..=9).map(local).collect::<Vec<_>>()},
-            "body": blocks
-        })
-    };
-    let fun = |def_id: u64, path: &[&str], body: serde_json::Value| {
-        serde_json::json!({
-            "def_id": def_id,
-            "item_meta": {
-                "name": path.iter().map(|s| serde_json::json!({"Ident": [s, 0]})).collect::<Vec<_>>(),
-                "span": span,
-                "source_text": null,
-                "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-                "is_local": true
-            },
-            "signature": {"is_unsafe": false, "inputs": [], "output": {"Tuple": []}},
-            "body": body
-        })
-    };
-    let wrap_agg = serde_json::json!({
-        "Aggregate": [
-            {"Adt": [
-                {"id": 0, "generics": empty_g},
-                0,
-                null
-            ]},
-            [mv(1)]
-        ]
-    });
-    let store_body = body(vec![
-        block(
-            vec![stmt(
-                serde_json::json!({"Assign": [place(2), wrap_agg.clone()]}),
-            )],
-            serde_json::json!("Return"),
-        ),
-        ret(),
-    ]);
-    let pass_body = body(vec![
-        block(
-            vec![stmt(
-                serde_json::json!({"Assign": [place(2), wrap_agg.clone()]}),
-            )],
-            call(3, vec![mv(2)], 4, 1),
-        ),
-        ret(),
-    ]);
-    let capture_body = body(vec![
-        block(
-            vec![
-                stmt(serde_json::json!({
-                    "Assign": [place(2), {"Ref": {
-                        "place": place(1),
-                        "kind": "Shared",
-                        "ptr_metadata": null
-                    }}]
-                })),
-                stmt(serde_json::json!({
-                    "Assign": [place(3), {"Aggregate": [
-                        {"Adt": [
-                            {"id": 0, "generics": empty_g},
-                            0,
-                            null
-                        ]},
-                        [mv(2)]
-                    ]}]
-                })),
-            ],
-            serde_json::json!("Return"),
-        ),
-        ret(),
-    ]);
-    let handoff = |callee: u64| {
-        body(vec![
-            block(
-                vec![stmt(serde_json::json!({
-                    "Assign": [place(3), {"Use": [pins_def.clone(), "No"]}]
-                }))],
-                call(callee, vec![mv(3)], 2, 1),
-            ),
-            ret(),
-        ])
-    };
-    let funs = vec![
-        fun(
-            0,
-            &["pyre_object", "gc_roots", "pin_root"],
-            serde_json::json!("Missing"),
-        ),
-        fun(
-            1,
-            &["fixture", "pins"],
-            serde_json::json!({"Unstructured": body(vec![
-                block(vec![], call(0, vec![copy(1)], 2, 1)),
-                ret(),
-            ])}),
-        ),
-        fun(
-            2,
-            &["fixture", "stores_callback"],
-            serde_json::json!({"Unstructured": store_body}),
-        ),
-        fun(3, &["fixture", "opaque"], serde_json::json!("Opaque")),
-        fun(
-            4,
-            &["fixture", "passes_wrapped"],
-            serde_json::json!({"Unstructured": pass_body}),
-        ),
-        fun(
-            5,
-            &["fixture", "captures_callback"],
-            serde_json::json!({"Unstructured": capture_body}),
-        ),
-        fun(
-            6,
-            &["fixture", "handoff_store"],
-            serde_json::json!({"Unstructured": handoff(2)}),
-        ),
-        fun(
-            7,
-            &["fixture", "handoff_pass"],
-            serde_json::json!({"Unstructured": handoff(4)}),
-        ),
-        fun(
-            8,
-            &["fixture", "handoff_capture"],
-            serde_json::json!({"Unstructured": handoff(5)}),
-        ),
-    ];
-    let llbc = llbc_with_types("pyre_object", vec![], funs);
-    let state = super::RootStackState::new(&llbc);
-    let analyzer = super::RootStackAnalyzer::new(&llbc, &state);
-    let direct = |id: u64| -> RegularCall {
-        serde_json::from_value(serde_json::json!({"kind": {"Fun": id}, "generics": null}))
-            .expect("fixture call parses")
-    };
-    assert!(
-        analyzer.regular_call_touches_root_stack(&direct(6)),
-        "storing a pinning callback in an aggregate is an escape"
-    );
-    assert!(
-        analyzer.regular_call_touches_root_stack(&direct(7)),
-        "passing a stored callback to a bodiless callee is an escape"
-    );
-    assert!(
-        analyzer.regular_call_touches_root_stack(&direct(8)),
-        "capturing a pinning callback in an aggregate is an escape"
-    );
-}
-
-/// MIR is not SSA: a local assigned `quiet` then, on one branch, `pins`,
-/// still joins both targets (`analyze_indirect_call`).
-#[test]
-fn fn_item_local_joins_all_assigned_targets() {
-    use majit_charon_reader::ullbc::RegularCall;
-    let span = serde_json::json!({
-        "data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}
-    });
-    let ty = serde_json::json!({"Deduplicated": 0});
-    let place = |i: u64| serde_json::json!({"kind": {"Local": i}, "ty": ty});
-    let copy = |i: u64| serde_json::json!({"Copy": place(i)});
-    let local = |i: u64| serde_json::json!({"index": i, "name": null, "span": span, "ty": ty});
-    let empty_g = serde_json::json!({
-        "regions": [], "types": [], "const_generics": [], "trait_refs": []
-    });
-    let fn_def = |id: u64| {
-        serde_json::json!({
-            "Const": [
-                {"FnDef": {"kind": {"Fun": id}, "generics": empty_g}},
-                ty
-            ]
-        })
-    };
-    let stmt = |kind: serde_json::Value| serde_json::json!({"kind": kind, "comments_before": [], "span": span});
-    let block = |statements: Vec<serde_json::Value>, terminator: serde_json::Value| serde_json::json!({"statements": statements, "terminator": {"kind": terminator}});
-    let ret = || block(vec![], serde_json::json!("Return"));
-    let call = |id: u64, args: Vec<serde_json::Value>, dest: u64, target: u64| {
-        serde_json::json!({"Call": {
-            "call": {
-                "func": {"Regular": {"kind": {"Fun": id}, "generics": null}},
-                "args": args,
-                "dest": place(dest)
-            },
-            "target": target,
-            "on_unwind": 99
-        }})
-    };
-    let body = |blocks: Vec<serde_json::Value>| {
-        serde_json::json!({
-            "span": span,
-            "locals": {"arg_count": 1, "locals": (0..=9).map(local).collect::<Vec<_>>()},
-            "body": blocks
-        })
-    };
-    let fun = |def_id: u64, path: &[&str], body: serde_json::Value| {
-        serde_json::json!({
-            "def_id": def_id,
-            "item_meta": {
-                "name": path.iter().map(|s| serde_json::json!({"Ident": [s, 0]})).collect::<Vec<_>>(),
-                "span": span,
-                "source_text": null,
-                "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-                "is_local": true
-            },
-            "signature": {"is_unsafe": false, "inputs": [], "output": {"Tuple": []}},
-            "body": body
-        })
-    };
-    let invoke_body = body(vec![
-        block(
-            vec![],
-            serde_json::json!({"Call": {
-                "call": {
-                    "func": {"Dynamic": [{"Copy": place(1)}, []]},
-                    "args": [],
-                    "dest": place(2)
-                },
-                "target": 1,
-                "on_unwind": 99
-            }}),
-        ),
-        ret(),
-    ]);
-    let choose_body = body(vec![
-        block(
-            vec![stmt(serde_json::json!({
-                "Assign": [place(3), {"Use": [fn_def(2), "No"]}]
-            }))],
-            serde_json::json!({"Switch": {
-                "discr": copy(1),
-                "targets": {"If": [1, 2]}
-            }}),
-        ),
-        block(
-            vec![stmt(serde_json::json!({
-                "Assign": [place(3), {"Use": [fn_def(1), "No"]}]
-            }))],
-            serde_json::json!({"Goto": {"target": 2}}),
-        ),
-        block(
-            vec![],
-            call(3, vec![serde_json::json!({"Move": place(3)})], 2, 3),
-        ),
-        ret(),
-    ]);
-    let funs = vec![
-        fun(
-            0,
-            &["pyre_object", "gc_roots", "pin_root"],
-            serde_json::json!("Missing"),
-        ),
-        fun(
-            1,
-            &["fixture", "pins"],
-            serde_json::json!({"Unstructured": body(vec![
-                block(vec![], call(0, vec![copy(1)], 2, 1)),
-                ret(),
-            ])}),
-        ),
-        fun(
-            2,
-            &["fixture", "quiet"],
-            serde_json::json!({"Unstructured": body(vec![ret()])}),
-        ),
-        fun(
-            3,
-            &["fixture", "invoke"],
-            serde_json::json!({"Unstructured": invoke_body}),
-        ),
-        fun(
-            4,
-            &["fixture", "choose"],
-            serde_json::json!({"Unstructured": choose_body}),
-        ),
-    ];
-    let llbc = llbc_with_types("pyre_object", vec![], funs);
-    let state = super::RootStackState::new(&llbc);
-    let analyzer = super::RootStackAnalyzer::new(&llbc, &state);
-    let direct = |id: u64| -> RegularCall {
-        serde_json::from_value(serde_json::json!({"kind": {"Fun": id}, "generics": null}))
-            .expect("fixture call parses")
-    };
-    assert!(
-        analyzer.regular_call_touches_root_stack(&direct(4)),
-        "a local assigned quiet then pins still charges the pinning target"
-    );
-}
-
-/// A listed TraitDefault whose body is a `ParentClause` of clause 0
-/// walks the implied supertrait default (`graphanalyze.py`
-/// `GraphAnalyzer.analyze_direct_call`; `description.py`
-/// `FunctionDesc.cachedgraph`). Unresolved `Clause` stays top.
-#[test]
-fn listed_trait_default_parent_clause_is_implied_supertrait() {
-    use majit_charon_reader::ullbc::RegularCall;
-    let span = serde_json::json!({
-        "data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}
-    });
-    let meta = |path: &[&str]| {
-        serde_json::json!({
-            "name": path.iter().map(|s| serde_json::json!({"Ident": [s, 0]})).collect::<Vec<_>>(),
-            "span": span,
-            "source_text": null,
-            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-            "is_local": true
-        })
-    };
-    let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
-    let unit = serde_json::json!({"Tuple": []});
-    let place = |index: u64| serde_json::json!({"kind": {"Local": index}, "ty": unit});
-    let local =
-        |index: u64| serde_json::json!({"index": index, "name": null, "span": span, "ty": unit});
-    let poly = |inner: serde_json::Value| {
-        serde_json::json!({
-            "regions": [], "regions_outlive": [], "types_outlive": [], "skip_binder": inner
-        })
-    };
-    let clause0 = poly(serde_json::json!({
-        "kind": {"Clause": [{"Bound": [1, 0]}, {"regions": []}]}
-    }));
-    let parent_clause = serde_json::json!({
-        "kind": {"ParentClause": [clause0, 0, {"regions": []}]},
-        "trait_decl_ref": {"id": 1, "generics": {"types": [i64_ty.clone()]}}
-    });
-    let resolved_subject = poly(serde_json::json!({
-        "kind": {"TraitImpl": {"id": 0, "generics": {
-            "regions": [], "types": [], "const_generics": [], "trait_refs": []
-        }}},
-        "trait_decl_ref": {"id": 0, "generics": {"types": [i64_ty.clone()]}}
-    }));
-    let implied_shared = poly(serde_json::json!({
-        "kind": {"TraitImpl": {"id": 1, "generics": {
-            "regions": [], "types": [i64_ty.clone()], "const_generics": [], "trait_refs": []
-        }}},
-        "trait_decl_ref": {"id": 1, "generics": {"types": [i64_ty.clone()]}}
-    }));
-    let body = |terminator: serde_json::Value| {
-        serde_json::json!({
-            "Unstructured": {
-                "span": span,
-                "locals": {"arg_count": 0, "locals": [local(0), local(1)]},
-                "body": [
-                    {"statements": [], "terminator": {"kind": terminator}},
-                    {"statements": [], "terminator": {"kind": "Return"}}
-                ]
-            }
-        })
-    };
-    let parent_call = serde_json::json!({"Call": {
-        "call": {
-            "func": {"Regular": {
-                "kind": {"Trait": [parent_clause, 0]},
-                "generics": {
-                    "regions": [], "types": [], "const_generics": [], "trait_refs": []
-                }
-            }},
-            "args": []
-        },
-        "dest": place(0),
-        "target": 1,
-        "on_unwind": 1
-    }});
-    let fun = |def_id: u64,
-               path: &[&str],
-               generics: Option<serde_json::Value>,
-               src: Option<serde_json::Value>,
-               body: serde_json::Value| {
-        let mut row = serde_json::json!({
-            "def_id": def_id,
-            "item_meta": meta(path),
-            "signature": {"is_unsafe": false, "inputs": [], "output": unit},
-            "body": body
-        });
-        if let Some(generics) = generics {
-            row["generics"] = generics;
-        }
-        if let Some(src) = src {
-            row["src"] = src;
-        }
-        row
-    };
-    let default_generics = serde_json::json!({
-        "types": [{"index": 0, "name": "Self"}],
-        "const_generics": [],
-        "trait_clauses": [{}]
-    });
-    let funs = vec![
-        fun(
-            0,
-            &["fixture", "gc_roots", "pin_root"],
-            None,
-            None,
-            serde_json::json!("Missing"),
-        ),
-        fun(
-            1,
-            &["fixture", "Shared", "guard"],
-            None,
-            Some(serde_json::json!({"TraitDefault": {"item_id": 0}})),
-            body(serde_json::json!("Return")),
-        ),
-        fun(
-            2,
+            CHECKED,
             &["fixture", "Subject", "checked"],
-            Some(default_generics),
-            Some(serde_json::json!({"TraitDefault": {"item_id": 0}})),
-            body(parent_call),
+            1,
+            Some(parent_call),
         ),
+        fun(GUARD, &["fixture", "Shared", "guard"], 0, ret()),
     ];
-    let subject_decl = serde_json::json!({
-        "def_id": 0,
-        "item_meta": meta(&["fixture", "Subject"]),
-        "methods": [{"skip_binder": {"name": "checked", "default": {"id": 2}}}]
-    });
-    let shared_decl = serde_json::json!({
-        "def_id": 1,
-        "item_meta": meta(&["fixture", "Shared"]),
-        "methods": [{"skip_binder": {"name": "guard", "default": {"id": 1}}}]
-    });
-    let subject_impl = serde_json::json!({
-        "def_id": 0,
-        "impl_trait": {"id": 0, "generics": {
-            "regions": [], "types": [i64_ty.clone()], "const_generics": [], "trait_refs": []
-        }},
-        "generics": {"types": [], "const_generics": [], "trait_refs": []},
-        "methods": [{"kind": {"TraitMethod": [0, 0]}, "skip_binder": {"id": 2}}],
-        "implied_trait_refs": [implied_shared]
-    });
-    let shared_impl = serde_json::json!({
-        "def_id": 1,
-        "impl_trait": {"id": 1, "generics": {
-            "regions": [], "types": [i64_ty.clone()], "const_generics": [], "trait_refs": []
-        }},
-        "generics": {"types": [], "const_generics": [], "trait_refs": []},
-        "methods": [{"kind": {"TraitMethod": [1, 0]}, "skip_binder": {"id": 1}}]
-    });
-    let file = serde_json::json!({
-        "charon_version": "fixture",
-        "has_errors": false,
-        "translated": {
-            "crate_name": "fixture",
-            "type_decls": [],
-            "fun_decls": funs,
-            "global_decls": [],
-            "trait_decls": [subject_decl, shared_decl],
-            "trait_impls": [subject_impl, shared_impl]
-        }
-    });
-    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
+    let trait_decl = |def_id: u64, name: &str, defaults: &[(&str, u64)]| {
+        let methods: Vec<_> = defaults
+            .iter()
+            .map(|(name, id)| json!({"skip_binder": {"name": name, "default": {"id": id}}}))
+            .collect();
+        json!({"def_id": def_id, "item_meta": window_meta(&["fixture", name], true), "methods": methods})
+    };
+    let trait_impl = |def_id: u64, trait_id: u64, listed: &[(u64, u64)], implied: Option<u64>| {
+        let methods: Vec<_> = listed
+            .iter()
+            .map(|(method, id)| json!({"kind": {"TraitMethod": [trait_id, method]}, "skip_binder": {"id": id}}))
+            .collect();
+        json!({
+            "def_id": def_id,
+            "impl_trait": {"id": trait_id, "generics": on(self_ty(def_id))},
+            "generics": {"types": [], "const_generics": [], "trait_refs": []},
+            "methods": methods,
+            "implied_trait_refs": implied.map(|id| impl_ref(id, 1)).into_iter().collect::<Vec<_>>()
+        })
+    };
+    let llbc = llbc_with_types_traits(
+        "fixture",
+        vec![],
+        funs,
+        vec![
+            trait_decl(
+                0,
+                "Subject",
+                &[("provided", PROVIDED), ("checked", CHECKED)],
+            ),
+            trait_decl(1, "Shared", &[("guard", GUARD)]),
+        ],
+        vec![
+            trait_impl(0, 0, &[(0, PROVIDED), (1, CHECKED)], Some(3)),
+            trait_impl(1, 0, &[(0, OVERRIDE), (1, CHECKED)], Some(4)),
+            trait_impl(2, 0, &[], None),
+            trait_impl(3, 1, &[(0, GUARD)], None),
+            trait_impl(4, 1, &[(0, OVERRIDE)], None),
+        ],
+    );
     let state = super::RootStackState::new(&llbc);
     let analyzer = super::RootStackAnalyzer::new(&llbc, &state);
-    let listed_payload = serde_json::json!([resolved_subject, 0]);
-    let (listed_fn, listed_generics) =
-        crate::front::clause_spec::trait_impl_method(&listed_payload, &llbc)
-            .expect("listed TraitDefault resolves with trait instantiation generics");
-    assert_eq!(listed_fn, 2);
-    assert_eq!(listed_generics["types"], serde_json::json!([i64_ty]));
-    assert_eq!(
-        listed_generics
-            .pointer("/trait_refs/0/kind/TraitImpl/id")
-            .and_then(serde_json::Value::as_u64),
-        Some(0)
-    );
-    let concrete: RegularCall = serde_json::from_value(serde_json::json!({
-        "kind": {"Trait": listed_payload},
-        "generics": {"regions": [], "types": [], "const_generics": [], "trait_refs": []}
-    }))
-    .expect("concrete call parses");
-    assert!(
-        !analyzer.regular_call_touches_root_stack(&concrete),
-        "ParentClause of a listed default is the implied supertrait default"
-    );
+    let shared = |impl_id| {
+        poly(json!({
+            "kind": {"BuiltinOrAuto": {
+                "builtin_data": "NoopDestruct", "parent_trait_refs": [], "types": [], "vtable": null
+            }},
+            "trait_decl_ref": {"id": 1, "generics": on(self_ty(impl_id))}
+        }))
+    };
+    let subject = |impl_id, method: u64| json!([impl_ref(impl_id, 0), method]);
+    let unresolved = json!([{"kind": {"Clause": {"Bound": [0, 0]}}}, 0]);
+    for (name, payload, trait_refs, resolved, touches) in [
+        (
+            "listed default",
+            subject(0, 0),
+            json!([shared(0)]),
+            Some((PROVIDED, Some(0))),
+            false,
+        ),
+        (
+            "inherited default",
+            subject(2, 0),
+            json!([shared(2)]),
+            Some((PROVIDED, Some(2))),
+            false,
+        ),
+        (
+            "override",
+            subject(1, 0),
+            json!([]),
+            Some((OVERRIDE, None)),
+            true,
+        ),
+        (
+            "quiet parent",
+            subject(0, 1),
+            json!([]),
+            Some((CHECKED, Some(0))),
+            false,
+        ),
+        (
+            "pinning parent",
+            subject(1, 1),
+            json!([]),
+            Some((CHECKED, Some(1))),
+            true,
+        ),
+        ("unresolved clause", unresolved, json!([]), None, true),
+    ] {
+        let target = crate::front::clause_spec::trait_impl_method(&payload, &llbc);
+        // A default is instantiated on the trait's `Self`, whose clause 0 is this impl.
+        let target = target.map(|(id, generics)| {
+            let self_impl = generics.pointer("/trait_refs/0/kind/TraitImpl/id");
+            let self_impl = self_impl.and_then(serde_json::Value::as_u64);
+            let types = self_impl.map_or(json!([]), |id| json!([self_ty(id)]));
+            assert_eq!(generics["types"], types, "{name}");
+            (id, self_impl)
+        });
+        assert_eq!(target, resolved, "{name}");
+        let call: RegularCall = serde_json::from_value(json!({
+            "kind": {"Trait": payload},
+            "generics": generics(json!([]), trait_refs)
+        }))
+        .expect("fixture call parses");
+        assert_eq!(
+            analyzer.regular_call_touches_root_stack(&call),
+            touches,
+            "{name}"
+        );
+    }
+}
 
-    let unresolved: RegularCall = serde_json::from_value(serde_json::json!({
-        "kind": {"Trait": [{"kind": {"Clause": {"Bound": [0, 0]}}}, 0]},
-        "generics": {"regions": [], "types": [], "const_generics": [], "trait_refs": []}
-    }))
-    .expect("unresolved call parses");
-    assert!(
-        analyzer.regular_call_touches_root_stack(&unresolved),
-        "unresolved Clause stays top"
-    );
+/// Naming a function item is not a call (`graphanalyze.py`
+/// `GraphAnalyzer.analyze` charges `direct_call` / `indirect_call` only).
+/// An item called through a local joins every assigned target
+/// (`analyze_indirect_call`), and one handed to a callee is charged when the
+/// callee invokes it, forwards it to one that does, has no body
+/// (`analyze_external_call` `_callbacks`), or stores it where the scan
+/// cannot follow (`top_result`). The same shape around a quiet item is
+/// never charged.
+#[test]
+fn function_item_touches_root_stack_only_where_it_may_be_called() {
+    use majit_charon_reader::ullbc::RegularCall;
+    use serde_json::{Value, json};
+
+    const PIN_ROOT: u64 = 0;
+    const PINS: u64 = 1;
+    const QUIET: u64 = 2;
+    const OPAQUE: u64 = 3;
+    const INVOKES: u64 = 4;
+    const FORWARDS: u64 = 5;
+    const STORES: u64 = 6;
+    const PASSES_WRAPPED: u64 = 7;
+    const CAPTURES: u64 = 8;
+    let ty = json!({"Deduplicated": 0});
+    let place = |i| interior_place(i, &ty);
+    let read = |i| json!({"Read": place(i)});
+    let mv = |i| json!({"Move": place(i)});
+    let no_generics = window_empty_generics();
+    let item =
+        |id: u64| json!({"Const": [{"FnDef": {"kind": {"Fun": id}, "generics": no_generics}}, ty]});
+    let assign = |dest, rvalue: Value| json!({"kind": {"Assign": [place(dest), rvalue]}, "comments_before": [], "span": window_span()});
+    let hold = |id| assign(3, json!({"Use": [item(id), "No"]}));
+    let cast = |dest, kind: &str, op: Value| assign(dest, json!({"UnaryOp": [{"Cast": kind}, op]}));
+    let wrap = |dest, src| {
+        let adt = json!({"Adt": [{"id": 1, "generics": no_generics}, 0, null]});
+        assign(dest, json!({"Aggregate": [adt, [mv(src)]]}))
+    };
+    let call_through = |func: Value, args: Vec<Value>, target: u64| {
+        json!({"Call": {
+            "call": {"func": func, "args": args},
+            "dest": place(4),
+            "target": target,
+            "on_unwind": 99
+        }})
+    };
+    let call = |id: u64, args| {
+        call_through(
+            json!({"Regular": {"kind": {"Fun": id}, "generics": null}}),
+            args,
+            1,
+        )
+    };
+    let block = |statements: Vec<Value>, terminator: Value| json!({"statements": statements, "terminator": {"kind": terminator}});
+    let body = |mut blocks: Vec<Value>| {
+        blocks.push(block(vec![], json!("Return")));
+        let locals: Vec<_> = (0..=4).map(|i| window_local(i, &ty)).collect();
+        json!({"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 1, "locals": locals},
+            "body": blocks
+        }})
+    };
+    let fun = |def_id: u64, path: &[&str], body: Value| {
+        json!({
+            "def_id": def_id,
+            "item_meta": window_meta(path, path[0] == "pyre_object"),
+            "signature": {"is_unsafe": false, "inputs": [], "output": {"Tuple": []}},
+            "body": body
+        })
+    };
+    let shared_ref = json!({"Ref": {"place": place(1), "kind": "Shared", "ptr_metadata": null}});
+    let mut funs = vec![
+        fun(
+            PIN_ROOT,
+            &["pyre_object", "gc_roots", "pin_root"],
+            json!("Missing"),
+        ),
+        fun(
+            PINS,
+            &["pyre_object", "pins"],
+            body(vec![block(vec![], call(PIN_ROOT, vec![read(1)]))]),
+        ),
+        fun(QUIET, &["pyre_object", "quiet"], body(vec![])),
+        // Foreign to the crate that owns the root-stack API: quiet but for
+        // its callbacks.
+        fun(OPAQUE, &["external", "opaque"], json!("Opaque")),
+        fun(
+            INVOKES,
+            &["pyre_object", "invokes"],
+            body(vec![block(
+                vec![],
+                call_through(json!({"Dynamic": [read(1), []]}), vec![], 1),
+            )]),
+        ),
+        fun(
+            FORWARDS,
+            &["pyre_object", "forwards"],
+            body(vec![block(vec![], call(INVOKES, vec![read(1)]))]),
+        ),
+        fun(
+            STORES,
+            &["pyre_object", "stores"],
+            body(vec![block(vec![wrap(2, 1)], json!("Return"))]),
+        ),
+        fun(
+            PASSES_WRAPPED,
+            &["pyre_object", "passes_wrapped"],
+            body(vec![block(vec![wrap(2, 1)], call(OPAQUE, vec![mv(2)]))]),
+        ),
+        fun(
+            CAPTURES,
+            &["pyre_object", "captures"],
+            body(vec![block(
+                vec![assign(2, shared_ref), wrap(3, 2)],
+                json!("Return"),
+            )]),
+        ),
+    ];
+    let mut rows = Vec::new();
+    for id in [PINS, QUIET] {
+        let hands = |callee| body(vec![block(vec![hold(id)], call(callee, vec![mv(3)]))]);
+        let hands_const = |callee| body(vec![block(vec![], call(callee, vec![item(id)]))]);
+        let through_local = json!({"Regular": {"kind": {"Ptr": mv(3)}, "generics": null}});
+        for (name, body, charged) in [
+            (
+                "address of",
+                body(vec![block(
+                    vec![
+                        cast(3, "FnDefToFnPtr", item(id)),
+                        cast(0, "PtrExposeProvenance", mv(3)),
+                    ],
+                    json!("Return"),
+                )]),
+                false,
+            ),
+            (
+                "direct call",
+                body(vec![block(vec![], call(id, vec![read(1)]))]),
+                true,
+            ),
+            (
+                "call through a local",
+                body(vec![block(
+                    vec![hold(id)],
+                    call_through(through_local, vec![read(1)], 1),
+                )]),
+                true,
+            ),
+            (
+                "handed on after a branch reassigns the local",
+                body(vec![
+                    block(
+                        vec![hold(QUIET)],
+                        json!({"Switch": {"discr": read(1), "targets": {"If": [1, 2]}}}),
+                    ),
+                    block(vec![hold(id)], json!({"Goto": {"target": 2}})),
+                    block(
+                        vec![],
+                        call_through(
+                            json!({"Regular": {"kind": {"Fun": INVOKES}, "generics": null}}),
+                            vec![mv(3)],
+                            3,
+                        ),
+                    ),
+                ]),
+                true,
+            ),
+            (
+                "const to a callee that ignores it",
+                hands_const(QUIET),
+                false,
+            ),
+            ("local to a callee that ignores it", hands(QUIET), false),
+            ("const to a bodiless callee", hands_const(OPAQUE), true),
+            ("local to a bodiless callee", hands(OPAQUE), true),
+            ("const to an invoker", hands_const(INVOKES), true),
+            ("local to an invoker", hands(INVOKES), true),
+            ("local to a forwarder", hands(FORWARDS), true),
+            ("local to a callee that stores it", hands(STORES), true),
+            (
+                "local to a callee that passes it wrapped",
+                hands(PASSES_WRAPPED),
+                true,
+            ),
+            ("local to a callee that captures it", hands(CAPTURES), true),
+        ] {
+            let def_id = funs.len() as u64;
+            funs.push(fun(def_id, &["pyre_object", "case"], body));
+            rows.push((name, id, def_id, charged && id == PINS));
+        }
+    }
+    let mut scope = type_decl_struct(0, &["pyre_object", "gc_roots", "RootScope"], vec![]);
+    scope["item_meta"]["is_local"] = json!(true);
+    let llbc = llbc_with_types("pyre_object", vec![scope], funs);
+    let state = super::RootStackState::new(&llbc);
+    let analyzer = super::RootStackAnalyzer::new(&llbc, &state);
+    for (name, item, def_id, touches) in rows {
+        let call: RegularCall =
+            serde_json::from_value(json!({"kind": {"Fun": def_id}, "generics": null}))
+                .expect("fixture call parses");
+        assert_eq!(
+            analyzer.regular_call_touches_root_stack(&call),
+            touches,
+            "{name}, item {item}"
+        );
+    }
 }
 
 /// A ParentClause of an impl whose generics still contain a caller Clause

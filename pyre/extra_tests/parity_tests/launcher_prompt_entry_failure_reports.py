@@ -1,4 +1,4 @@
-# pyre-check: pypy-diverges: pypy3 runs both steps through `run_toplevel`, which
+# pyre-check: pypy-diverges[AssertionError]: pypy3 runs both steps through `run_toplevel`, which
 # prints whatever they raise and returns.  So a `SystemExit` from the startup
 # file does not end the run there, and a raising hook produces the traceback
 # without the fixed line naming it.  The status and the wording are what this

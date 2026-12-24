@@ -1999,6 +1999,14 @@ fn carrier_catch_target(code: &[u8], pc: usize) -> Option<usize> {
     crate::jitcode_dispatch::find_catch_for_exc_resume(code, pc)
 }
 
+/// A paused level with no Python frame: a helper `MIFrame`, `descr_call`'s
+/// tail or an operator's tail.
+fn middle_is_codeless_level(middle: &majit_metainterp::ReconstructRecipe) -> bool {
+    middle.ctor_tail
+        || middle.len_tail
+        || crate::state::jitcode_is_transparent_helper(middle.jitcode_index)
+}
+
 /// The `PyTraceback` node a paused middle frame contributes as an exception
 /// crosses it on the drain's unwind.
 ///
@@ -2802,14 +2810,11 @@ fn drive_carrier_finishframe_exception<Sym: WalkSym>(
     // `drive_middle_frame_from_handler` would otherwise reject after
     // deeper uncatching frames have already been popped.
     for middle in middles {
-        // Skip only `descr_call` / `len` tails. Helper `MIFrame`s stay in
-        // the walk: `pyjitpl.py finishframe_exception` inspects every
-        // frame for `catch_exception`. The
-        // `jitcode_is_transparent_helper` arm below takes them.
-        if middle.ctor_tail || middle.len_tail {
-            continue;
-        }
-        if crate::state::jitcode_is_transparent_helper(middle.jitcode_index) {
+        // Helper `MIFrame`s and paused tails stay in the walk:
+        // `pyjitpl.py finishframe_exception` inspects every frame for
+        // `catch_exception`. Among the tails only `OperatorTail::FuncRun`
+        // has one (`argument.py parse_into_scope` `except ArgErr`).
+        if middle_is_codeless_level(middle) {
             let Some(middle_pjc) = crate::state::pyjitcode_for_jitcode_index(middle.jitcode_index)
             else {
                 crate::jitcode_dispatch::census_record("P2Drain::NoMiddlePjc");
@@ -2866,10 +2871,7 @@ fn drive_carrier_finishframe_exception<Sym: WalkSym>(
     }
     for i in (0..middles.len()).rev() {
         let middle = &middles[i];
-        if middle.ctor_tail || middle.len_tail {
-            continue;
-        }
-        if crate::state::jitcode_is_transparent_helper(middle.jitcode_index) {
+        if middle_is_codeless_level(middle) {
             let middle_pjc = crate::state::pyjitcode_for_jitcode_index(middle.jitcode_index)
                 .expect("pre-validated above");
             let catch_target = if middle.jitcode_pc < 0 {

@@ -1,4 +1,4 @@
-# pyre-check: pypy-diverges: pypy3's `settimeout` / `setdefaulttimeout` store
+# pyre-check: pypy-diverges[AssertionError]: pypy3's `settimeout` / `setdefaulttimeout` store
 # `space.float_w(w_timeout)` as is, so `inf`, `nan` and `1e300` are accepted and
 # `gettimeout()` returns them unchanged, and an `__index__`-only object raises
 # TypeError; its `getservbyname` / `getservbyport` look up the prefix before an

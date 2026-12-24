@@ -289,7 +289,8 @@ fn monomorphic_caller_specializes_by_value_type_only_generic() {
 /// `jtransform.py` `rewrite_op_setinteriorfield`). An entry reference
 /// returned by a call is a raw address, not the `{ptr, index}` pair of
 /// `InteriorPtrRepr`, so the entry address is formed inside this body:
-/// the graph calls neither `entry_at_mut` nor `entries_item_ptr`.
+/// the graph calls neither `entry_at_mut` nor `entries_item_ptr`. The
+/// barrier comes before the store.
 #[test]
 fn dict_entries_value_set_at_writes_the_entry_value_in_place() {
     let llbc = load_llbc(OBJECT_LLBC);
@@ -349,6 +350,13 @@ fn dict_entries_value_set_at_writes_the_entry_value_in_place() {
                 .all(|op| !matches!(&op.kind, OpKind::FieldWrite { field, .. }
                 if field.name == "value"),),
             "{} must not setfield the item address, ops {:?}",
+            spec.name,
+            op_kinds(spec.graph())
+        );
+        assert!(
+            graph_calls_leaf(spec.graph(), "barrier_entries")
+                || graph_calls_spec_leaf(spec.graph(), "barrier_entries__spec_"),
+            "{} must keep barrier_entries, ops {:?}",
             spec.name,
             op_kinds(spec.graph())
         );
@@ -489,12 +497,10 @@ fn identitykey_get_slot_does_not_cast_objectkey_entry() {
 /// `entry = d.entries[i]` as InteriorPtr of `DICTENTRY` (`lltype.py`
 /// `Struct` in `GcArray`). A classdef recast onto `Entry<K, V>` is
 /// `mergeinputargs` UnionError of two monomorph ClassDefs.
-/// IdentityKey `get_slot` calls `entry_at`, so the closure builds
-/// `entry_at__spec_IdentityKey`. That spec, `get_slot`, and
-/// `entries_item_ptr` (via `entry_valid` / `entry_ptr`) must not
-/// recast the ITEM.
+/// IdentityKey `get_slot` and `entries_item_ptr` (via `entry_valid` /
+/// `entry_ptr`) must not recast the ITEM.
 #[test]
-fn identitykey_entry_at_does_not_recast_monomorph_entry() {
+fn identitykey_get_slot_does_not_recast_monomorph_entry() {
     use majit_translate::model::cast_instance_root;
 
     let llbc = load_llbc(OBJECT_LLBC);
@@ -510,15 +516,14 @@ fn identitykey_entry_at_does_not_recast_monomorph_entry() {
     assert!(
         names
             .iter()
-            .any(|name| name.contains("entry_at__spec_IdentityKey")),
-        "get_slot calls entry_at, so the IdentityKey spec is built, got {names:?}"
+            .any(|name| name.contains("get_slot__spec_IdentityKey")),
+        "nth_key calls get_slot, so the IdentityKey spec is built, got {names:?}"
     );
     let specs: Vec<_> = program
         .functions
         .iter()
         .filter(|f| {
             f.name.contains("get_slot__spec_IdentityKey")
-                || f.name.contains("entry_at__spec_IdentityKey")
                 || f.name.contains("entries_item_ptr__spec_IdentityKey")
         })
         .collect();
@@ -751,7 +756,7 @@ fn int_strategy_getitem_calls_hash_of_and_lookup() {
         .collect();
     assert!(
         trampoline_rows.iter().any(|row| {
-            row.contains("oopspec:ordereddict.lookup(d, key, hash, 0)")
+            row.contains("oopspec:ordereddict.lookup(d, key, hash, flag)")
                 && row.contains("oopspec_argnames:d,key,hash,flag")
         }),
         "trampoline harvest missing ordereddict.lookup argnames: {trampoline_rows:?}"

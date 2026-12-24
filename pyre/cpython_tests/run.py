@@ -49,6 +49,14 @@ agree. Two separate mechanisms sit next to this: `PLATFORM_GATED` excludes
 modules CPython skips wholesale on a host, and `KNOWN_SKIPS` is a decision
 about the module rather than the host, so it stays shared.
 
+The baseline and the vendored tree have to name the same modules. A row whose
+module is gone gates nothing, and a module without a row is not gated, so the
+gate fails on either. `SPLIT_PACKAGES` run one submodule at a time.
+
+A row may record how many tests a PASS ran, `"ran": {"dynasm": 120}`; the gate
+fails when a run executes fewer. A row without a count is not checked. The
+count of each module is in the `--report` file.
+
 Usage:
     python3 pyre/cpython_tests/run.py [--backend dynasm|cranelift]
         [--no-jit] [--mode script|module|regrtest] [--jobs N]
@@ -96,30 +104,25 @@ STILL_RUNNING_AFTER = 120
 # alternative interpreter; keep them out of the gate regardless of state.
 KNOWN_SKIPS = {
     "test.test_dis": "implementation detail",
-    "test.test_dict_version": "implementation detail",
     "test.test_gc": "implementation detail",
     "test.test_frozen": "implementation detail",
     "test.test_frame": "implementation detail",
     "test.test_fileutils": "CPython internal test helper absent on PyPy",
     "test.test_sys_setprofile": "implementation detail",
     "test.test_sys_settrace": "implementation detail",
-    "test.test_bytecode_helper": "implementation detail",
     "test.test_peepholer": "implementation detail",
     "test.test_opcache": "implementation detail",
-    "test.test_refcounting": "implementation detail (refcount semantics)",
     "test.test_capi": "needs C-API",
     "test.test_cppext": "needs C compiler / C-API",
     "test.test_cext": "needs C compiler / C-API",
     "test.test_stable_abi_ctypes": "needs ctypes.pythonapi",
-    "test.test_ossaudiodev": "needs low level audio",
     "test.test_winsound": "needs audio hardware",
-    "test.test_tk": "needs display",
     "test.test_ttk": "needs display",
     "test.test_idle": "needs display",
     "test.test_tools": "CPython internal build details",
     "test.test_zipfile64": "demands too many resources",
-    "test.test_largefile": "demands too many resources",
     "test.test_embed": "needs embedded CPython",
+    "test.test_io.test_largefile": "demands too many resources",
     "test.test_xpickle": "spawns per-version pythonX.Y subprocesses (PATH-dependent, can deadlock)",
     "test.test_c_locale_coercion": "asserts child stderr is empty, but MAJIT_STATS=1 prints a [jit-stats] line to every process's stderr",
     # `test/test_interpreters/__init__.py` raises SkipTest("GIL disabled")
@@ -162,6 +165,10 @@ KNOWN_SKIPS = {
     # need a screen.
     "test.test_tkinter": "needs display",
 }
+
+# Packages whose submodules run and are recorded on their own. The package as
+# one unit does not fit the per-module timeout, and a TIMEOUT row gates nothing.
+SPLIT_PACKAGES = {"test.test_io"}
 
 # Whole modules that CPython skips at import on some platforms. Off-platform
 # modules are neither run nor written to the baseline, avoiding false
@@ -560,6 +567,12 @@ def unittest_tally(out: str, err: str) -> tuple[int, int] | None:
     return (ran, skipped) if counted else None
 
 
+def tests_run(out: str, err: str) -> int:
+    """How many tests the module executed; a skipped test is not one."""
+    ran, skipped = unittest_tally(out, err) or (0, 0)
+    return ran - skipped
+
+
 def classify(rc: int, out: str, err: str) -> tuple[str, str]:
     """Map a finished run to (status, detail).
 
@@ -648,7 +661,11 @@ def discover_modules(filter_substring: str | None) -> list[str]:
     for p in sorted(TESTDIR.glob("test_*.py")):
         names.append(f"test.{p.stem}")
     for d in sorted(TESTDIR.glob("test_*")):
-        if d.is_dir() and (d / "__init__.py").exists():
+        if not d.is_dir() or not (d / "__init__.py").exists():
+            continue
+        if f"test.{d.name}" in SPLIT_PACKAGES:
+            names += [f"test.{d.name}.{p.stem}" for p in d.glob("test_*.py")]
+        else:
             names.append(f"test.{d.name}")
     names = sorted(set(names))
     if filter_substring:
@@ -661,7 +678,7 @@ def discover_modules(filter_substring: str | None) -> list[str]:
 def module_path(module: str) -> Path:
     """Filesystem path to run a dotted `test.<name>` module as a script:
     a `test_xxx.py` file, or a package's `__main__.py`."""
-    name = module.split(".", 1)[1]
+    name = module.split(".", 1)[1].replace(".", "/")
     pyfile = TESTDIR / f"{name}.py"
     if pyfile.exists():
         return pyfile
@@ -932,7 +949,8 @@ def reap(proc: "subprocess.Popen") -> None:
 
 
 def run_module(binary: Path, module: str, mode: str, timeout: int,
-               env: dict, crash_log_dir: Path | None = None) -> tuple[str, str]:
+               env: dict, crash_log_dir: Path | None = None) -> tuple[str, str, int]:
+    """(status, detail, number of tests executed)."""
     # Run in a throwaway cwd so a test writing into '.' never touches the
     # repo (the stdlib is resolved relative to the executable, not cwd).
     # `ignore_cleanup_errors` because a test that leaves a file open takes the
@@ -953,7 +971,11 @@ def run_module(binary: Path, module: str, mode: str, timeout: int,
             driver_name = "_pyre_pkg_main.py"
         elif mode != "regrtest" and not runs_its_own_tests(module):
             driver_name = "_pyre_dotted_main.py"
-        elif mode == "script" and module in DOTTED_IDENTITY_MODULES:
+        elif mode == "script" and (
+            module in DOTTED_IDENTITY_MODULES or module.count(".") > 1
+        ):
+            # A submodule run as a bare file has no package for its relative
+            # imports.
             driver_name = "_pyre_dotted_main.py"
         else:
             driver_name = None
@@ -1029,7 +1051,7 @@ def run_module(binary: Path, module: str, mode: str, timeout: int,
                     if isinstance(partial, bytes):
                         partial = partial.decode("utf-8", "replace")
                     reap(proc)
-                    return "TIMEOUT", f"timeout {timeout}s {last_stderr_line(partial)}"[:300]
+                    return "TIMEOUT", f"timeout {timeout}s {last_stderr_line(partial)}"[:300], 0
             # The resource the loader ran out of is one this suite spends
             # itself, sixteen modules at a time, so the second launch of the
             # same command usually succeeds.  Nothing is hidden by trying: an
@@ -1038,8 +1060,8 @@ def run_module(binary: Path, module: str, mode: str, timeout: int,
                 break
             relaunched = True
     out, err = out or "", err or ""
-    result = classify(proc.returncode, out, err)
-    if result[0] == "CRASH" and crash_log_dir is not None:
+    status, detail = classify(proc.returncode, out, err)
+    if status == "CRASH" and crash_log_dir is not None:
         # Keep the normal CI verdict and short log. Full subprocess streams
         # belong in a separate artifact; they may contain multiple tracebacks.
         try:
@@ -1050,7 +1072,7 @@ def run_module(binary: Path, module: str, mode: str, timeout: int,
                 )
         except OSError as error:
             print(f"warning: cannot save crash output for {module}: {error}", file=sys.stderr)
-    return result
+    return status, detail, tests_run(out, err)
 
 
 # ── baseline ─────────────────────────────────────────────────────────
@@ -1085,7 +1107,7 @@ def host_baseline_path(path: Path) -> Path:
 
 
 # Metadata keys stored beside per-backend verdicts in a module entry.
-NON_BACKEND_ENTRY_KEYS = ("reason", "provenance")
+NON_BACKEND_ENTRY_KEYS = ("reason", "provenance", "ran")
 
 
 def cell_sources(baseline: dict, overlay: dict) -> tuple[dict, dict]:
@@ -1125,6 +1147,38 @@ def expected_cell(baseline: dict, overlay: dict, module: str,
         if borrowed:
             return borrowed, "dynasm"
     return None, None
+
+
+def expected_ran(baseline: dict, overlay: dict, module: str, backend: str) -> int | None:
+    """The test count recorded for a cell, or None where none is.
+
+    A count describes one backend on one host, so it is not borrowed the way a
+    status is.
+    """
+    for source in cell_sources(baseline, overlay):
+        entry = source.get("modules", {}).get(module)
+        if entry is not None and backend in entry:
+            return entry.get("ran", {}).get(backend)
+    return None
+
+
+def baseline_mismatch(baseline: dict, overlay: dict) -> list[str]:
+    """Rows without a module and modules without a row.
+
+    Neither can fail the gate by itself, so without this a module that upstream
+    moves or renames stops being gated and nothing says so.
+    """
+    recorded = set(baseline.get("modules", {})) | set(overlay.get("modules", {}))
+    discovered = set(discover_modules(None))
+    curated = set(KNOWN_SKIPS) | set(PLATFORM_GATED) | SERIAL_MODULES
+    lines = [f"{m}: recorded in the baseline, and no such module"
+             for m in sorted(recorded - discovered)]
+    lines += [f"{m}: listed in run.py, and no such module"
+              for m in sorted(curated - discovered)]
+    lines += [f"{m}: no baseline row"
+              for m in sorted(discovered - recorded - set(KNOWN_SKIPS))
+              if platform_gate(m) is None]
+    return lines
 
 
 def cell_provenance(baseline: dict, overlay: dict, module: str,
@@ -1256,6 +1310,12 @@ def main() -> int:
         print(f"error: CPython test suite not found: {TESTDIR}", file=sys.stderr)
         return 2
 
+    # The lanes that gate need something to gate against; `--full` only reports
+    # and `--update-baseline` may be writing the file for the first time.
+    gating = not (args.full or args.update_baseline)
+    if gating and not args.list and not args.baseline.is_file():
+        print(f"error: baseline not found: {args.baseline}", file=sys.stderr)
+        return 2
     baseline = load_baseline(args.baseline)
     overlay_path = host_baseline_path(args.baseline)
     overlay = load_baseline(overlay_path) if overlay_path.exists() else {"modules": {}}
@@ -1268,6 +1328,15 @@ def main() -> int:
             print(m)
         print(f"\n{len(modules)} modules", file=sys.stderr)
         return 0
+
+    if gating:
+        mismatch = baseline_mismatch(baseline, overlay)
+        if mismatch:
+            print(f"error: {args.baseline.name} does not describe the vendored suite:",
+                  file=sys.stderr)
+            for line in mismatch:
+                print(f"  {line}", file=sys.stderr)
+            return 1
 
     env = dict(os.environ)
     env["MAJIT_STRICT"] = "1"
@@ -1325,6 +1394,10 @@ def main() -> int:
         if exp_src is not None and exp_src != args.backend:
             borrowed_gated.append(m)
 
+    if not to_run:
+        print("error: no module selected to run", file=sys.stderr)
+        return 1
+
     # Print the same derived axis that baseline updates record.
     print(f"pyre CPython suite — backend={axis['backend']} mode={axis['mode']} "
           f"jit={'on' if axis['jit'] else 'off'} jobs={args.jobs}")
@@ -1345,7 +1418,7 @@ def main() -> int:
         print(line)
     print()
 
-    results: dict[str, tuple[str, str]] = {}
+    results: dict[str, tuple[str, str, int]] = {}
     done = 0
     progress_on_line = 0
     running: dict[str, float] = {}
@@ -1363,9 +1436,9 @@ def main() -> int:
             sys.stdout.write("\n")
             progress_on_line = 0
 
-    def record_result(module: str, result: tuple[str, str]) -> None:
+    def record_result(module: str, result: tuple[str, str, int]) -> None:
         nonlocal done, progress_on_line
-        status, detail = result
+        status, detail, _ran = result
         # Every member of STATUSES needs a mark, SKIP included: a module
         # that runs and bails with SkipTest is classified SKIP (:229),
         # which is a different event from a module deselected before the
@@ -1380,7 +1453,7 @@ def main() -> int:
         # those breaks.
         named = status not in ("PASS", "SKIP")
         with io_lock:
-            results[module] = (status, detail)
+            results[module] = result
             done += 1
             sys.stdout.write(mark)
             progress_on_line += 1
@@ -1396,7 +1469,7 @@ def main() -> int:
                 sys.stdout.write("\n")
             sys.stdout.flush()
 
-    def run_tracked(module: str) -> tuple[str, str]:
+    def run_tracked(module: str) -> tuple[str, str, int]:
         with io_lock:
             running[module] = time.monotonic()
         try:
@@ -1450,7 +1523,7 @@ def main() -> int:
 
     # Summary by status.
     counts = {s: 0 for s in STATUSES}
-    for status, _ in results.values():
+    for status, _detail, _ran in results.values():
         counts[status] = counts.get(status, 0) + 1
     # `+=`, not `=`: SKIP arrives from two places — modules deselected before
     # the run (`skipped`) and modules that ran and bailed with SkipTest
@@ -1479,7 +1552,7 @@ def main() -> int:
     # Regression / improvement analysis vs baseline.
     regressions: list[str] = []
     improvements: list[str] = []
-    for m, (status, detail) in sorted(results.items()):
+    for m, (status, detail, ran) in sorted(results.items()):
         exp, exp_src = expected_cell(baseline, overlay, m, args.backend)
         # Name the backend a verdict is measured against whenever it is not the
         # one under test. Without it a regression line reads as this backend
@@ -1490,6 +1563,9 @@ def main() -> int:
             regressions.append(f"{m}: PASS -> {status}{via}  {detail}")
         elif exp != "PASS" and status == "PASS":
             improvements.append(f"{m}: {exp or 'new'} -> PASS{via}")
+        recorded_ran = expected_ran(baseline, overlay, m, args.backend)
+        if status == "PASS" and recorded_ran is not None and ran < recorded_ran:
+            regressions.append(f"{m}: PASS ran {ran} tests, {recorded_ran} recorded")
 
     if improvements:
         print(f"\n── improvements ({len(improvements)}) ──")
@@ -1500,8 +1576,8 @@ def main() -> int:
         report = {
             **axis,
             "counts": counts,
-            "modules": {m: {"status": s, "detail": d}
-                        for m, (s, d) in sorted(results.items())},
+            "modules": {m: {"status": s, "detail": d, "ran": n}
+                        for m, (s, d, n) in sorted(results.items())},
         }
         args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n",
@@ -1513,13 +1589,13 @@ def main() -> int:
         # they were measured along, and `run_axis` is the one place that
         # derives it.
         written = write_baseline(args.baseline, baseline, overlay, results, axis)
-        recorded = sum(1 for s, _ in results.values() if s == "PASS")
+        recorded = sum(1 for s, _d, _n in results.values() if s == "PASS")
         for target in written:
             print(f"\nbaseline written: {target} ({recorded} PASS recorded)")
         # Read the file as written, not as loaded: this bless repairs some of
         # what these would otherwise name, and a report naming a cell the same
         # run just corrected is wrong the moment it prints.
-        for line in phantom_row_report(baseline) + stale_curated_cell_report(baseline):
+        for line in baseline_mismatch(baseline, overlay) + stale_curated_cell_report(baseline):
             print(line)
         return 0
 
@@ -1539,20 +1615,6 @@ def main() -> int:
 
     print("\nno regressions" if not regressions else "\n(--full: regressions reported, not gated)")
     return 0
-
-
-def phantom_row_report(baseline: dict) -> list[str]:
-    """Lines naming baseline rows that no longer have a discoverable module.
-
-    Rows are reported rather than deleted because the caller may be running a
-    filtered subset. Discovery is repeated without that filter here.
-    """
-    rows = baseline.get("modules", {})
-    phantom = sorted(set(rows) - set(discover_modules(None)))
-    if not phantom:
-        return []
-    return [f"{len(phantom)} of {len(rows)} baseline rows have no discoverable "
-            f"module (carried unchanged, not gated):"] + [f"  ? {m}" for m in phantom]
 
 
 def stale_curated_cell_report(baseline: dict) -> list[str]:
@@ -1598,7 +1660,7 @@ def write_baseline(path: Path, baseline: dict, overlay: dict, results: dict,
     overlay_dirty = False
     # The containing cell already identifies the backend.
     cell_axis = {k: v for k, v in axis.items() if k != "backend"}
-    for m, (status, _detail) in results.items():
+    for m, (status, _detail, _ran) in results.items():
         # Defensive: never overwrite another platform's recorded result.
         if platform_gate(m) is not None:
             continue
@@ -1661,6 +1723,14 @@ def write_baseline(path: Path, baseline: dict, overlay: dict, results: dict,
             host_entry[backend] = status
             host_entry.setdefault("provenance", {})[backend] = dict(cell_axis)
             overlay_dirty = True
+
+    # A recorded test count follows the run; no count is added here.
+    for m, (status, _detail, ran) in results.items():
+        source = overlay_modules if backend in overlay_modules.get(m, {}) else modules
+        counts = source.get(m, {}).get("ran", {})
+        if status == "PASS" and backend in counts and counts[backend] != ran:
+            counts[backend] = ran
+            overlay_dirty |= source is overlay_modules
 
     written = [path]
     path.parent.mkdir(parents=True, exist_ok=True)

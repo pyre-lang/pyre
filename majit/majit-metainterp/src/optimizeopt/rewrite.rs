@@ -1853,11 +1853,9 @@ impl OptRewrite {
                 ctx.register_pure_from_args1(OpCode::CastIntToPtr, &result, op.arg_ref(0));
                 OptimizationResult::PassOn
             }
-            OpCode::CastIntToPtr => {
-                let result = Operand::from_bound_op(op_rc);
-                ctx.register_pure_from_args1(OpCode::CastPtrToInt, &result, op.arg_ref(0));
-                OptimizationResult::PassOn
-            }
+            // The other direction registers nothing: the word would be stale
+            // once the object moves (`executor::casts_movable_ref`).
+            OpCode::CastIntToPtr => OptimizationResult::PassOn,
             // jtransform.py rewrite_op_cast_opaque_ptr: CAST_OPAQUE_PTR is identity (no-op).
             OpCode::CastOpaquePtr => {
                 let b_old = Operand::from_bound_op(op_rc);
@@ -3689,7 +3687,7 @@ mod tests {
 
     #[test]
     fn test_cast_int_to_ptr_passes_through() {
-        // rewrite.py:811-813: CastIntToPtr registers pure inverse, emits.
+        // CastIntToPtr registers no inverse, emits.
         let (result, _, _) = run_one(vec![same_i(), unary_i(OpCode::CastIntToPtr, 0)], 1, &[]);
         assert_pass_on(&result);
     }

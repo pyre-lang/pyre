@@ -270,17 +270,7 @@ def handbuilt():
     return out
 
 
-def warm(reps):
-    # The conversion runs per compile, so keep the hot path the traced one.
-    src = "def f(a, b=2, *r, k=3):\n    if a > b:\n        return a - b\n    return sum(i for i in range(a) if i != b)"
-    acc = 0
-    for _ in range(reps):
-        acc += len(compile(ast.parse(src), "<s>", "exec").co_names)
-    return acc
-
-
 def main():
-    print("warm", warm(400))
     acc = 0
     for name, src in SOURCES:
         lines = both_ways(src)

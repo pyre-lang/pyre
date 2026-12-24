@@ -67,7 +67,8 @@ pub enum ArgConversion {
         elem: SliceElem,
         mutable: bool,
     },
-    /// Thin pointer to `[T; N]`, or a by-value array lowered as one word.
+    /// One fixed-size-list Ref word → `&[T; N]` / `&mut [T; N]`, or the array
+    /// read out of it.
     FixedArray {
         elem: SliceElem,
         by_ref: bool,
@@ -5444,7 +5445,7 @@ mod tests {
 
     #[test]
     fn result_usize_err_is_scalar() {
-        // RDict::lookup_for_store: Ok=occupied slot, Err=insert hole.
+        // Both arms carry one unsigned word.
         accept_untransformed_result(
             ">w",
             result_of_err(usize_ty(), usize_ty()),

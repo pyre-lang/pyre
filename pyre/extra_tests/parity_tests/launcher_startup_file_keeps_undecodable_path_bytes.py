@@ -1,5 +1,5 @@
 # pyre-check: platforms=linux
-# pyre-check: pypy-diverges: pypy3 prints `SAMENAME False` -- the startup file's
+# pyre-check: pypy-diverges[AssertionError]: pypy3 prints `SAMENAME False` -- the startup file's
 #   `co_filename` is not the `__file__` it bound (measured on the ubuntu runner).
 #
 # APFS and NTFS reject a filename byte with no UTF-8 spelling, so this file

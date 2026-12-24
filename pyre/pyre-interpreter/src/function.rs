@@ -5142,13 +5142,8 @@ pub fn funccall_valuestack(
     // function.py:201-203 — fallback: build Arguments via make_arguments
     // (carries methodcall + w_function for diagnostics) and dispatch through
     // Function.call_args (`getcode().funcrun`).
-    //
-    // Pin `Arguments.arguments_w` with `pin_positional_to_shadow_stack` and
-    // rebuild inside `fill_and_freeze_from_shadow_pins` after allocating an
-    // empty `Arguments`, so `New(Arguments)` never crosses unrooted raw-`Vec`
-    // buffers (`shadowstack.py` `push_roots` / `pop_roots`). HOPELESS
-    // builtins (`make_builtin_function`, arity 0x400) always land here
-    // because `nargs == 0x400` never matches `fastcall_N`.
+    // HOPELESS builtins (`make_builtin_function`, arity 0x400) always land
+    // here because `nargs == 0x400` never matches `fastcall_N`.
     let _roots = pyre_object::gc_roots::push_roots();
     let root_base = _roots.base();
     let _ = _roots.pin_root(func);
@@ -5160,21 +5155,7 @@ pub fn funccall_valuestack(
                 return pyre_object::PY_NULL;
             }
         };
-    let args_base = args.pin_positional_to_shadow_stack();
     unsafe { &mut *caller.live() }.dropvalues(dropvalues);
-    let mut args =
-        match crate::argument::Arguments::from_owned_vecs(Vec::new(), None, None, true, methodcall)
-        {
-            Ok(args) => args,
-            Err(e) => {
-                crate::call::set_call_error(e);
-                return pyre_object::PY_NULL;
-            }
-        };
-    if let Err(e) = args.fill_and_freeze_from_shadow_pins(args_base, nargs, 0, 0, 0, false) {
-        crate::call::set_call_error(e);
-        return pyre_object::PY_NULL;
-    }
     match crate::call::function_call_args(_roots.get(root_base), &args) {
         Ok(v) => v,
         Err(e) => {

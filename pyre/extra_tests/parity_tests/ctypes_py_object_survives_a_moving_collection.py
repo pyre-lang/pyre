@@ -1,7 +1,7 @@
 # CPython-suite gap: test_ctypes never reads a py_object back after a
 # collection, so nothing there reaches a relocated target.
 # parity-tests reason: this guards a pyre/PyPy moving-GC allocation invariant.
-# pyre-check: pypy-diverges: its container slot is zero-based, so `.value` and `repr` of a fresh py_object raise IndexError on an empty table and answer the first stored object once one exists (measured on PyPy 7.3.20); CFuncPtr.__call__ propagates KeyboardInterrupt from a callback rather than reporting it unraisable
+# pyre-check: pypy-diverges[AssertionError]: its container slot is zero-based, so `.value` and `repr` of a fresh py_object raise IndexError on an empty table and answer the first stored object once one exists (measured on PyPy 7.3.20); CFuncPtr.__call__ propagates KeyboardInterrupt from a callback rather than reporting it unraisable
 # ArgumentError from callback from_param is str(e) without the `argument i: ExcType: ` prefix
 # pypy binds _SimpleCData.__init__(value=), so c_int(value=3).value is 3 there; _SimpleCData ignores keywords
 # import ctypes builds byte-swapped simple types through a metaclass `__init__` whose `type` argument must survive the collecting `type.__call__`; callback ArgumentError message and result-conversion unraisable follow 3.15
@@ -152,36 +152,31 @@ none_pointer = ctypes.cast(none_pointer_base, ctypes.POINTER(ctypes.py_object))
 none_pointer[0] = None
 assert "0" not in none_pointer._objects
 
-# After CFuncPtr.__del__, a later call still reaches the Python callable.
+# The release of the thunk and of the prepared cif is internal: the type has no
+# `__del__` to call by hand.
+assert not hasattr(ctypes._CFuncPtr, "__del__")
+
+
 @ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int)
 def cb(x):
     return x + 1
 
 
-recorded = cb(1)
-d = getattr(cb, "__del__", None)
-if d is not None:
-    d()
-    d()
-    assert cb(1, 2) == 2
-    try:
-        bool(cb)
-        raise AssertionError("bool(cb) after __del__")
-    except TypeError:
-        pass
-    assert cb(1) == 2
 assert cb(1) == 2
+assert cb(1, 2) == 2
+assert bool(cb)
 
 # CFuncPtr.__call__: a Python callback given more than CTYPES_MAX_ARGCOUNT
 # arguments raises ArgumentError before cdecl surplus truncation.
 try:
     cb(*range(1025))
-except Exception as e:
-    print(type(e).__name__)
-    print(e)
+except ctypes.ArgumentError as e:
+    assert str(e) == "too many arguments (1025), maximum is 1024", e
+else:
+    raise AssertionError("a callback accepted 1025 arguments")
 
 # A CFUNCTYPE wrapping a native address: CFuncPtr._get_address is the
-# buffer word, and 3.15 has no CFuncPtr.__del__, so the call still runs.
+# buffer word.
 @ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int)
 def kept(x):
     return x + 1
@@ -190,11 +185,7 @@ def kept(x):
 native = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int)(
     ctypes.cast(kept, ctypes.c_void_p).value
 )
-d = getattr(native, "__del__", None)
-if d is not None:
-    d()
-else:
-    assert native(7) == 8
+assert native(7) == 8
 
 try:
     absfn = ctypes.CDLL(None).abs
@@ -203,11 +194,7 @@ try:
 except (OSError, AttributeError, TypeError):
     absfn = None
 if absfn is not None:
-    d = getattr(absfn, "__del__", None)
-    if d is not None:
-        d()
-    else:
-        assert absfn(-9) == 9
+    assert absfn(-9) == 9
 
 _simple_type_codes = ("h", "H", "i", "I", "l", "L", "q", "Q", "f", "d")
 _simple_names = ["T%02d" % n for n in range(50)]

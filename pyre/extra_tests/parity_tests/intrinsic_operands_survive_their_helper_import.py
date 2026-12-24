@@ -1,4 +1,4 @@
-# pyre-check: pypy-diverges: `type` statements are 3.12 syntax and t-strings
+# pyre-check: pypy-diverges[SyntaxError]: `type` statements are 3.12 syntax and t-strings
 # are 3.14's; pypy3 reports a SyntaxError for both.
 # CPython-suite gap: `test_global` reaches this only because its own import
 # chain happens to run the first `type` statement with a nearly full nursery,

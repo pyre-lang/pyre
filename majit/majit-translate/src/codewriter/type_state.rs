@@ -1785,33 +1785,13 @@ mod tests {
             "flavor-raw CodeObject* keeps the producer Signed cell"
         );
         let ops = &graph.block(graph.startblock).operations;
-        let casts: Vec<_> = ops
-            .iter()
-            .filter(|op| {
-                matches!(
-                    &op.kind,
-                    OpKind::UnaryOp { op, .. } if op == "cast_int_to_ptr"
-                )
-            })
-            .collect();
         assert!(
-            casts.is_empty(),
-            "no cast_int_to_ptr of a flavor-raw Signed base; ops={ops:?}"
-        );
-        let OpKind::FieldRead {
-            base: field_base, ..
-        } = &ops
-            .iter()
-            .find(|op| matches!(&op.kind, OpKind::FieldRead { .. }))
-            .expect("field read")
-            .kind
-        else {
-            unreachable!("field read");
-        };
-        assert_eq!(
-            field_base.id(),
-            base.id(),
-            "getfield_raw reads the Signed CodeObject* directly"
+            !ops.iter().any(
+                |op| matches!(&op.kind, OpKind::UnaryOp { op, .. } if op == "cast_int_to_ptr")
+            ) && ops.iter().any(
+                |op| matches!(&op.kind, OpKind::FieldRead { base: read, .. } if *read == base)
+            ),
+            "getfield_raw reads the Signed CodeObject* directly: {ops:?}"
         );
     }
 

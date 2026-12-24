@@ -698,7 +698,8 @@ pub fn module_dict_entries_insert(
     let roots = crate::gc_roots::push_roots();
     let value_slot = roots.pin_roots(&[w_value]);
     let block = module_dict_key_block(key);
-    module_dict_entries_insert_block(entries, block, roots.get(value_slot))
+    module_dict_entries_insert_block(entries, block, roots.get(value_slot));
+    None
 }
 
 /// [`module_dict_entries_insert`] when the new slot should keep the caller's
@@ -726,19 +727,21 @@ pub fn module_dict_entries_insert_storage(
         entries.set_slot_value(slot, w_value);
         return Some(old);
     }
-    module_dict_entries_insert_block(entries, key_block, w_value)
+    module_dict_entries_insert_block(entries, key_block, w_value);
+    None
 }
 
-/// Pin `w_value` and `key_block` as one livevar set, then insert. Insert can
+/// Pin `w_value` and `key_block` as one livevar set, then insert a key the
+/// caller's probe did not find. Insert can
 /// reindex (`alloc_typed_items_block` collects). Both are published before
 /// either is normalized: a fresh `key_block` has no other owner.
 fn module_dict_entries_insert_block(
     entries: &mut ModuleDictEntries,
     key_block: *mut crate::unicodeobject::Utf8Str,
     w_value: PyObjectRef,
-) -> Option<PyObjectRef> {
+) {
     if key_block.is_null() {
-        return None;
+        return;
     }
     let roots = crate::gc_roots::push_roots();
     let value_slot = roots.pin_roots(&[w_value, key_block as PyObjectRef]);
@@ -746,7 +749,7 @@ fn module_dict_entries_insert_block(
     entries.insert(
         StrKey(roots.get(block_slot) as *mut crate::unicodeobject::Utf8Str),
         roots.get(value_slot),
-    )
+    );
 }
 
 /// `celldict.py` `self.unerase(w_dict.dstorage)[key] = w_value`.

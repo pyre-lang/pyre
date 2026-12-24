@@ -14,9 +14,9 @@ part of the pytest API those files actually use and executes them in place.
 The shim is registered in `sys.modules` instead of being written as a
 `pytest.py` file so that nothing else on `sys.path` is shadowed.
 
-Output is one `PASS` / `SKIP` / `FAIL` line per test plus a summary line; the
-exit code is 0 iff no test failed.  A file whose tests are all skipped still
-exits 0 — the upstream files guard on `os.fork`, `/tmp`, `/bin/sh` and so on.
+Output is one `PASS` / `SKIP` / `FAIL` line per test plus a summary line.  The
+exit code is 0 when at least one test ran and none failed, 1 when a test
+failed, and `NOTHING_RAN` when the file or every test in it was skipped.
 """
 
 from __future__ import annotations
@@ -29,6 +29,9 @@ import tempfile
 import traceback
 import types
 from pathlib import Path
+
+
+NOTHING_RAN = 3
 
 
 class Skipped(Exception):
@@ -217,7 +220,7 @@ def main(argv: list[str]) -> int:
         module = _load(path)
     except Skipped as exc:
         print(f"SKIP {path.name} ({exc})")
-        return 0
+        return NOTHING_RAN
 
     fixtures = {
         name: obj
@@ -260,7 +263,9 @@ def main(argv: list[str]) -> int:
                 undo()
 
     print(f"{path.name}: {passed} passed, {skipped} skipped, {failed} failed")
-    return 1 if failed else 0
+    if failed:
+        return 1
+    return 0 if passed else NOTHING_RAN
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-# pyre-check: pypy-diverges: pypy3's dispatch_bytecode leaves last_instr at the EXTENDED_ARG prefix, so tb_lasti names EXTENDED_ARG there
+# pyre-check: pypy-diverges[AssertionError]: pypy3's dispatch_bytecode leaves last_instr at the EXTENDED_ARG prefix, so tb_lasti names EXTENDED_ARG there
 # CPython-suite gap: no frame or traceback test reads `tb_lasti` for an
 # instruction behind an EXTENDED_ARG prefix.
 # parity-tests reason: the dispatch jitcode stores the post-prefix opcode pc

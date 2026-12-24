@@ -24,7 +24,9 @@ assert list(f15) == [-9223372036854775807, 0]
 assert type(iter(f15)).__name__ == "longrange_iterator"
 
 f3 = range(-(1 << 62), (1 << 63) - 1, 1 << 62)
-assert type(reversed(f3)).__name__ == "range_iterator"
+# `range_iterator` holds C longs, which have 32 bits on Windows.
+if sys.platform != "win32":
+    assert type(reversed(f3)).__name__ == "range_iterator"
 assert list(reversed(f3)) == [1 << 62, 0, -(1 << 62)]
 
 overflow = range(sys.maxsize - 5, sys.maxsize, 10)

@@ -1,4 +1,4 @@
-# pyre-check: pypy-diverges: PyPy's _typed_unwrap_error prints the full type name.
+# pyre-check: pypy-diverges[AssertionError]: PyPy's _typed_unwrap_error prints the full type name.
 # CPython-suite gap: byteorder TypeError checks do not cover a type name whose
 # UTF-8 encoding straddles the 50-byte argument-clinic precision limit.
 # parity-tests reason: CPython 3.15t _PyArg_BadArgument caps the rejected type's

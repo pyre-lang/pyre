@@ -1,4 +1,4 @@
-# pyre-check: pypy-diverges: pins 3.14's range-form fallback when the offending
+# pyre-check: pypy-diverges[IndexError]: pins 3.14's range-form fallback when the offending
 # index lies outside the object; pypy3 reads the object unguarded, so the same
 # calls raise IndexError, and a negative start reads from the end instead.
 #

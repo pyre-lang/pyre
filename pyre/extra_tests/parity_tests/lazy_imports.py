@@ -1,4 +1,4 @@
-# pyre-check: pypy-diverges: PyPy 3.11 has no PEP 810 lazy imports.
+# pyre-check: pypy-diverges[AttributeError]: PyPy 3.11 has no PEP 810 lazy imports.
 # CPython-suite gap: Lib/test/test_lazy_import/ is large and uses the CPython
 # test package layout; this file pins the public runtime surface the 3.15
 # stdlib and a module-level `lazy import` actually need.

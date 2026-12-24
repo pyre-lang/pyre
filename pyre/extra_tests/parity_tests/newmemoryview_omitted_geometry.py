@@ -8,11 +8,13 @@ the host-level default, so an explicitly passed `None` is a supplied argument
 that reaches `space.listview` and fails there.
 """
 
-try:
-    import __pypy__
-except ImportError:  # the CPython reference runner has no __pypy__
+import sys
+
+if sys.implementation.name == "cpython":  # the reference has no __pypy__
     print("OK")
     raise SystemExit
+
+import __pypy__
 
 source = memoryview(bytearray(b"abcdefgh"))
 

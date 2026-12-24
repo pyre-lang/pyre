@@ -725,17 +725,16 @@ class BufferedIOBase(IOBase):
         return self._readinto(b, read1=True)
 
     def _readinto(self, b, read1):
-        if not isinstance(b, memoryview):
-            b = memoryview(b)
-        b = b.cast('B')
+        # PyPy: without refcounting, a dead view of `b` would keep it exported
+        # and the caller could not resize it.
+        with memoryview(b) as view, view.cast('B') as b:
+            if read1:
+                data = self.read1(len(b))
+            else:
+                data = self.read(len(b))
+            n = len(data)
 
-        if read1:
-            data = self.read1(len(b))
-        else:
-            data = self.read(len(b))
-        n = len(data)
-
-        b[:n] = data
+            b[:n] = data
 
         return n
 
@@ -1180,43 +1179,44 @@ class BufferedReader(_BufferedIOMixin):
         # Need to create a memoryview object of type 'b', otherwise
         # we may not be able to assign bytes to it, and slicing it
         # would create a new object.
-        if not isinstance(buf, memoryview):
-            buf = memoryview(buf)
-        if buf.nbytes == 0:
-            return 0
-        buf = buf.cast('B')
+        #
+        # PyPy: without refcounting, a dead view of `buf` would keep it
+        # exported and the caller could not resize it.
+        with memoryview(buf) as view:
+            if view.nbytes == 0:
+                return 0
+        with memoryview(buf) as view, view.cast('B') as buf:
+            written = 0
+            with self._read_lock:
+                while written < len(buf):
 
-        written = 0
-        with self._read_lock:
-            while written < len(buf):
+                    # First try to read from internal buffer
+                    avail = min(len(self._read_buf) - self._read_pos, len(buf))
+                    if avail:
+                        buf[written:written+avail] = \
+                            self._read_buf[self._read_pos:self._read_pos+avail]
+                        self._read_pos += avail
+                        written += avail
+                        if written == len(buf):
+                            break
 
-                # First try to read from internal buffer
-                avail = min(len(self._read_buf) - self._read_pos, len(buf))
-                if avail:
-                    buf[written:written+avail] = \
-                        self._read_buf[self._read_pos:self._read_pos+avail]
-                    self._read_pos += avail
-                    written += avail
-                    if written == len(buf):
+                    # If remaining space in callers buffer is larger than
+                    # internal buffer, read directly into callers buffer
+                    if len(buf) - written > self.buffer_size:
+                        n = self.raw.readinto(buf[written:])
+                        if not n:
+                            break # eof
+                        written += n
+
+                    # Otherwise refill internal buffer - unless we're
+                    # in read1 mode and already got some data
+                    elif not (read1 and written):
+                        if not self._peek_unlocked(1):
+                            break # eof
+
+                    # In readinto1 mode, return as soon as we have some data
+                    if read1 and written:
                         break
-
-                # If remaining space in callers buffer is larger than
-                # internal buffer, read directly into callers buffer
-                if len(buf) - written > self.buffer_size:
-                    n = self.raw.readinto(buf[written:])
-                    if not n:
-                        break # eof
-                    written += n
-
-                # Otherwise refill internal buffer - unless we're
-                # in read1 mode and already got some data
-                elif not (read1 and written):
-                    if not self._peek_unlocked(1):
-                        break # eof
-
-                # In readinto1 mode, return as soon as we have some data
-                if read1 and written:
-                    break
 
         return written
 

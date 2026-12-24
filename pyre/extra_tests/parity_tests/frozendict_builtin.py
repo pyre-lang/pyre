@@ -1,4 +1,4 @@
-# pyre-check: pypy-diverges: PyPy 3.11 has no builtin frozendict (PEP 814).
+# pyre-check: pypy-diverges[NameError]: PyPy 3.11 has no builtin frozendict (PEP 814).
 # CPython-suite gap: test_dict.FrozenDictTests covers constructor/copy/merge/hash
 # but not dict(fd)/{**fd}/update/|/|=, __getnewargs__, or
 # assignment/deletion/missing-attribute error text.

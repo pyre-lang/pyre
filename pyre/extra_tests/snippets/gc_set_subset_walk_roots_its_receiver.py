@@ -66,3 +66,4 @@ for _ in range(20):
     print({Probe(), tracked()} == {Probe(): 1, 2: 2}.keys())
 
 print("receiver liveness observed during the subset walks:", sorted(SEEN))
+assert SEEN == {True}, SEEN

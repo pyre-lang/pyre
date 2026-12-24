@@ -27,9 +27,10 @@ def hot(n):
         mock = create_autospec(A)
         mock()
         mock.a()
+        assert mock.a.call_count == 1, (i, mock.a.call_count)
         mock.B.a()
         mock.foo.lower()
-    return i
 
 
-print("PASS", hot(N))
+hot(N)
+print("PASS")

@@ -1,4 +1,4 @@
-# pyre-check: pypy-diverges: pypy3's Unpickler.memo is a snapshot dict from get_memo_w, so memo.clear() does not reset the unpickler; it also has no sparse w_memo_dict.
+# pyre-check: pypy-diverges[AssertionError]: pypy3's Unpickler.memo is a snapshot dict from get_memo_w, so memo.clear() does not reset the unpickler; it also has no sparse w_memo_dict.
 # CPython-suite gap: pickletester memo tests never PUT a sparse index, so UnpicklerMemoProxy.copy / clear / set_memo are not checked against memo_dict.
 # parity-tests reason: pin CPython 3.15.2 `_pickle_UnpicklerMemoProxy_clear_impl` (`memo_dict` dropped, `memo_len` reset) plus `_Unpickler_MemoGet` / `_pickle_UnpicklerMemoProxy_copy_impl` / `Unpickler_set_memo` / `_pickle_Unpickler___init___impl` observables.
 

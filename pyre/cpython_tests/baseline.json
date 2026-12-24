@@ -113,20 +113,12 @@
       "cranelift": "FAIL",
       "dynasm": "FAIL"
     },
-    "test.test_bufio": {
-      "cranelift": "PASS",
-      "dynasm": "PASS"
-    },
     "test.test_build_details": {
       "dynasm": "SKIP",
       "reason": "CPython build metadata"
     },
     "test.test_builtin": {
       "dynasm": "PASS"
-    },
-    "test.test_bytecode_helper": {
-      "dynasm": "SKIP",
-      "reason": "implementation detail"
     },
     "test.test_bytes": {
       "dynasm": "IMPORTERROR"
@@ -138,6 +130,9 @@
       "cranelift": "PASS",
       "dynasm": "SKIP",
       "reason": "asserts child stderr is empty, but MAJIT_STATS=1 prints a [jit-stats] line to every process's stderr"
+    },
+    "test.test_c_stack_unwind": {
+      "dynasm": "SKIP"
     },
     "test.test_calendar": {
       "dynasm": "PASS"
@@ -293,9 +288,6 @@
       "dynasm": "SKIP",
       "reason": "needs C compiler / C-API"
     },
-    "test.test_cprofile": {
-      "dynasm": "FAIL"
-    },
     "test.test_crossinterp": {
       "dynasm": "SKIP",
       "reason": "CPython subinterpreter API; PyPy has no owner"
@@ -360,10 +352,6 @@
     "test.test_dict": {
       "dynasm": "FAIL",
       "reason": "test_reversed_dict_after_clear_and_restore (3.15): reversed() bounded by dk_nentries; RDict compacts on delete (_ll_dict_del), so pyre yields ['k0'] as pypy3 does"
-    },
-    "test.test_dict_version": {
-      "dynasm": "SKIP",
-      "reason": "implementation detail"
     },
     "test.test_dictcomps": {
       "dynasm": "PASS"
@@ -458,9 +446,6 @@
     "test.test_fcntl": {
       "dynasm": "PASS"
     },
-    "test.test_file": {
-      "dynasm": "PASS"
-    },
     "test.test_file_eintr": {
       "cranelift": "PASS",
       "dynasm": "PASS"
@@ -469,9 +454,6 @@
       "dynasm": "PASS"
     },
     "test.test_fileinput": {
-      "dynasm": "PASS"
-    },
-    "test.test_fileio": {
       "dynasm": "PASS"
     },
     "test.test_fileutils": {
@@ -530,6 +512,9 @@
     "test.test_gc": {
       "dynasm": "SKIP",
       "reason": "implementation detail"
+    },
+    "test.test_gc_stats": {
+      "dynasm": "SKIP"
     },
     "test.test_gdb": {
       "dynasm": "SKIP",
@@ -659,9 +644,31 @@
       "dynasm": "SKIP",
       "reason": "package skips itself on a free-threaded build (Py_GIL_DISABLED)"
     },
-    "test.test_io": {
-      "dynasm": "TIMEOUT",
-      "reason": "CBufferedReaderTest.test_threads no longer hangs — the buffered TryLock is now released from a destructor and taken across the whole read — but the module overruns the 600 s per-module timeout of the ubuntu gate lane; on darwin-arm64 it passes in 94-113 s at low load"
+    "test.test_io.test_bufferedio": {
+      "dynasm": "FAIL",
+      "reason": "PyBufferedRandomTest.test_flush_and_readinto: bytearray.take_bytes() raises BufferError because the memoryview _pyio made is still alive"
+    },
+    "test.test_io.test_file": {
+      "dynasm": "CRASH",
+      "reason": "PyOtherFileTests.testIteration ends in SIGSEGV under _pyio.IOBase.readlines; it passes with PYRE_NO_JIT=1"
+    },
+    "test.test_io.test_fileio": {
+      "dynasm": "PASS"
+    },
+    "test.test_io.test_general": {
+      "dynasm": "PASS"
+    },
+    "test.test_io.test_memoryio": {
+      "dynasm": "PASS"
+    },
+    "test.test_io.test_signals": {
+      "dynasm": "PASS"
+    },
+    "test.test_io.test_textio": {
+      "dynasm": "PASS"
+    },
+    "test.test_io.test_univnewlines": {
+      "dynasm": "PASS"
     },
     "test.test_ioctl": {
       "dynasm": "FAIL"
@@ -697,10 +704,6 @@
     "test.test_kqueue": {
       "dynasm": "FAIL",
       "reason": "test_fork needs select's kqueue_tracking_after_fork (open kqueues invalidated in a forked child)"
-    },
-    "test.test_largefile": {
-      "dynasm": "SKIP",
-      "reason": "demands too many resources"
     },
     "test.test_launcher": {
       "dynasm": "SKIP",
@@ -756,9 +759,6 @@
     "test.test_math_property": {
       "cranelift": "SKIP",
       "dynasm": "SKIP"
-    },
-    "test.test_memoryio": {
-      "dynasm": "PASS"
     },
     "test.test_memoryview": {
       "dynasm": "PASS"
@@ -847,10 +847,6 @@
     "test.test_os": {
       "dynasm": "PASS"
     },
-    "test.test_ossaudiodev": {
-      "dynasm": "SKIP",
-      "reason": "needs low level audio"
-    },
     "test.test_osx_env": {
       "cranelift": "SKIP",
       "dynasm": "SKIP"
@@ -922,9 +918,6 @@
       "cranelift": "PASS",
       "dynasm": "PASS"
     },
-    "test.test_posix": {
-      "dynasm": "FAIL"
-    },
     "test.test_posixpath": {
       "dynasm": "PASS"
     },
@@ -940,6 +933,9 @@
     },
     "test.test_profile": {
       "dynasm": "PASS"
+    },
+    "test.test_profiling": {
+      "dynasm": "FAIL"
     },
     "test.test_property": {
       "cranelift": "PASS",
@@ -973,6 +969,9 @@
     "test.test_pyrepl": {
       "dynasm": "FAIL"
     },
+    "test.test_pystats": {
+      "dynasm": "SKIP"
+    },
     "test.test_queue": {
       "dynasm": "PASS"
     },
@@ -995,10 +994,6 @@
     },
     "test.test_readline": {
       "dynasm": "IMPORTERROR"
-    },
-    "test.test_refcounting": {
-      "dynasm": "SKIP",
-      "reason": "implementation detail (refcount semantics)"
     },
     "test.test_regrtest": {
       "dynasm": "PASS"
@@ -1027,6 +1022,9 @@
     "test.test_runpy": {
       "cranelift": "PASS",
       "dynasm": "PASS"
+    },
+    "test.test_samply_profiler": {
+      "dynasm": "SKIP"
     },
     "test.test_sax": {
       "dynasm": "PASS"
@@ -1233,10 +1231,6 @@
     "test.test_timeout": {
       "dynasm": "TIMEOUT"
     },
-    "test.test_tk": {
-      "dynasm": "SKIP",
-      "reason": "needs display"
-    },
     "test.test_tkinter": {
       "dynasm": "SKIP",
       "reason": "needs display"
@@ -1329,9 +1323,6 @@
       "dynasm": "FAIL"
     },
     "test.test_unittest": {
-      "dynasm": "PASS"
-    },
-    "test.test_univnewlines": {
       "dynasm": "PASS"
     },
     "test.test_unpack": {
@@ -1427,6 +1418,9 @@
       "reason": "imports CPython-only test helpers"
     },
     "test.test_wsgiref": {
+      "dynasm": "PASS"
+    },
+    "test.test_xml": {
       "dynasm": "PASS"
     },
     "test.test_xml_dom_minicompat": {

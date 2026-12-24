@@ -17,7 +17,7 @@
 # `None`; `W_StopIteration.descr_init` writes `w_value` only when `args_w` is
 # non-empty.
 #
-# pyre-check: pypy-diverges: pypy3 reports `__suppress_context__ may not be
+# pyre-check: pypy-diverges[AssertionError]: pypy3 reports `__suppress_context__ may not be
 # deleted` and `expected integer, got str object`, leaves a class-level
 # `__notes__` list alone (`inst.__notes__ == ['n']`), and keeps
 # `e.value is 1` after `StopIteration(1).__init__()`. pypy3 wraps the

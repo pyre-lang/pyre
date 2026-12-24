@@ -1,6 +1,6 @@
 # CPython-suite gap: iterator consumers do not hot-loop mixed-MRO StopIteration subclasses.
 # parity-tests reason: pins exhaustion classification without inflating the synth protocol gate.
-# pyre-check: pypy-diverges: yield-from StopIteration value is the slot (PropStop(5) with value property 99 -> 5; raising property -> no error); pypy3 getattr's the property
+# pyre-check: pypy-diverges[AssertionError]: yield-from StopIteration value is the slot (PropStop(5) with value property 99 -> 5; raising property -> no error); pypy3 getattr's the property
 
 """Iterator consumers recognize StopIteration through either MRO order."""
 

@@ -7,7 +7,7 @@
 # different arguments. Deleting the member clears the slot, so the message and
 # the rebuilt arguments both drop it.
 #
-# pyre-check: pypy-diverges: `W_OSError.descr_reduce` appends `w_filename`
+# pyre-check: pypy-diverges[AssertionError]: `W_OSError.descr_reduce` appends `w_filename`
 # whenever the slot is set, so a replaced `args` tuple grows.
 # `readwrite_attrproperty_w` installs no `fdel`, so `del exc.filename` raises
 # AttributeError there. `OSError_reduce` splices only when `args` still has

@@ -1,4 +1,4 @@
-# pyre-check: pypy-diverges: PyPy stores the class cell before W_TypeObject.__init__, so a __slots__ iterator and a failed __qualname__ see it bound; 3.15 binds it after reading __slots__ and the qualname, before the duplicate-base check.
+# pyre-check: pypy-diverges[AssertionError]: PyPy stores the class cell before W_TypeObject.__init__, so a __slots__ iterator and a failed __qualname__ see it bound; 3.15 binds it after reading __slots__ and the qualname, before the duplicate-base check.
 # CPython-suite gap: test_super and test_descr never read a class body's
 # __class__ cell from a __slots__ iterator or after a class statement that
 # failed.

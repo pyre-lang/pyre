@@ -131,6 +131,50 @@ impl crate::model::ModelGraphLookup for DeadCallLookup<'_> {
     }
 }
 
+/// Name `path` in the census row that ratchets assembled `abort` markers.
+fn record_abort_markers(ssarepr: &crate::flatten::SSARepr, path: &crate::parse::CallPath) {
+    use crate::model::{OpKind, UnknownKind, UnsupportedExprKind};
+
+    if !crate::decline::enabled() {
+        return;
+    }
+    let markers = ssarepr.insns.iter().filter_map(|insn| match insn {
+        crate::flatten::FlatOp::Op(op) => match &op.kind {
+            OpKind::Abort { kind } => Some(kind),
+            _ => None,
+        },
+        _ => None,
+    });
+    let subject = path.display_name();
+    let mut marked = false;
+    for kind in markers {
+        marked = true;
+        let class = match kind {
+            UnknownKind::MacroStmt => "macro-statement",
+            UnknownKind::UnsupportedLiteral { .. } => "unsupported-literal",
+            UnknownKind::UnsupportedExpr { variant } => match variant {
+                UnsupportedExprKind::RawAddr => "raw-address",
+                UnsupportedExprKind::HostHelperRefused => "host-helper-refused",
+                UnsupportedExprKind::OtherExpr => "unwired-ref-result",
+                _ => "unsupported-expression",
+            },
+        };
+        crate::decline::record_reason(
+            crate::decline::gate::ABORT_MARKER,
+            class,
+            &format!("{kind:?}"),
+            &subject,
+        );
+    }
+    if !marked {
+        crate::decline::observe_accept(
+            crate::decline::gate::ABORT_MARKER,
+            "no-marker (ACCEPT, not a decline)",
+            &subject,
+        );
+    }
+}
+
 /// The `remove_obvious_noops` step of `warmspot.py prejit_optimizations` /
 /// `all.py backend_optimizations`. Runs per graph on Spine B's input because
 /// Spine A still reads the shared rtyped graph by op index; at cut-over it
@@ -1676,6 +1720,8 @@ impl CodeWriter {
         // of each kind, and the rotation persists into the assembler
         // assembly, matching the upstream invocation order.
         let ssarepr = crate::flatten::flatten_graph(rewritten_graph, &mut regallocs);
+
+        record_abort_markers(&ssarepr, path);
 
         // `assemble_with_callcontrol` computes liveness internally and returns
         // the body so call descriptors can be filled before `set_body` commits

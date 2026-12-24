@@ -4,7 +4,7 @@
 # parity-tests reason: bytes repeat checks the product before the elidable
 # ll_str_mul and raises OverflowError; bytearray repeat follows rlist.py
 # ll_mul / ll_inplace_mul and raises MemoryError, in place or not.
-# pyre-check: pypy-diverges: rstr.py ll_str_mul turns the ovfcheck into
+# pyre-check: pypy-diverges[AssertionError]: rstr.py ll_str_mul turns the ovfcheck into
 # MemoryError, so pypy3 raises MemoryError for `bytes * sys.maxsize` as well.
 
 """bytes and bytearray repetition raise their own error for an oversized product."""

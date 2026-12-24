@@ -311,6 +311,17 @@ fn raw_scalar_hash_out_production_still_spills() {
 /// argument shape.
 #[test]
 fn int_dict_hash_lookup_pass_the_key_word() {
+    for leaf in [
+        "ll_dict_hash_of",
+        "ll_dict_lookup_trampoline",
+        "ll_dict_lookup_store_trampoline",
+        "ll_dict_contains_trampoline",
+    ] {
+        assert_integer_key_is_passed_as_the_word(leaf);
+    }
+}
+
+fn assert_integer_key_is_passed_as_the_word(leaf: &str) {
     use crate::front::mir::lower_function;
     use crate::front::mir::tests::{fixture_item_meta, fixture_span, i64_ty, ident_path};
     use crate::model::{CallTarget, LinkArg, OpKind};
@@ -377,7 +388,7 @@ fn int_dict_hash_lookup_pass_the_key_word() {
     });
     let hash = json!({
         "def_id": 1,
-        "item_meta": fixture_item_meta(ident_path(&["probe", "ll_dict_hash_of"])),
+        "item_meta": fixture_item_meta(ident_path(&["probe", leaf])),
         "signature": {
             "is_unsafe": false,
             "inputs": [i64_ref.clone()],
@@ -413,7 +424,7 @@ fn int_dict_hash_lookup_pass_the_key_word() {
     assert!(
         !ops.iter()
             .any(|op| matches!(&op.kind, OpKind::RawMalloc { .. })),
-        "shared integer key must not spill a cell\n{dump}"
+        "{leaf}: shared integer key must not spill a cell\n{dump}"
     );
     let args = ops
         .iter()
@@ -422,16 +433,16 @@ fn int_dict_hash_lookup_pass_the_key_word() {
                 if matches!(
                     target,
                     CallTarget::FunctionPath { segments, .. }
-                        if segments.last().map(String::as_str) == Some("ll_dict_hash_of")
+                        if segments.last().map(String::as_str) == Some(leaf)
                 ) =>
             {
                 Some(args.as_slice())
             }
             _ => None,
         })
-        .unwrap_or_else(|| panic!("missing hash call\n{dump}"));
+        .unwrap_or_else(|| panic!("missing {leaf} call\n{dump}"));
     assert!(
         args.first().and_then(LinkArg::as_variable).is_some(),
-        "hash key is not a variable: {args:?}\n{dump}"
+        "{leaf}: the key is not a variable: {args:?}\n{dump}"
     );
 }

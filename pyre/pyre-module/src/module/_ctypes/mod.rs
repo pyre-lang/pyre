@@ -52,6 +52,26 @@ mod seh;
 #[cfg(all(any(unix, windows), feature = "host_env"))]
 pub mod stginfo;
 
+/// The GC types this module owns, in `build_gc` registration order.
+#[cfg(all(any(unix, windows), feature = "host_env"))]
+pub(crate) fn gc_types(types: &mut Vec<pyre_interpreter::importing::ModuleGcType>) {
+    use pyre_interpreter::importing::{ModuleGcLayout, ModuleGcType};
+    use pyre_object::lltype::PyreClassPyTypeOf;
+    let layout = ModuleGcLayout::PyreClass {
+        memory_pressure_offset: None,
+    };
+    types.push(ModuleGcType {
+        descriptor: <callbacks::W_CallbackPtr as PyreClassPyTypeOf>::DESCRIPTOR,
+        layout,
+        destructor: Some(gc_destructor!(callbacks::w_callbackptr_dealloc)),
+    });
+    types.push(ModuleGcType {
+        descriptor: <funcptr::W_FuncPtr as PyreClassPyTypeOf>::DESCRIPTOR,
+        layout,
+        destructor: Some(gc_destructor!(funcptr::w_funcptr_dealloc)),
+    });
+}
+
 #[cfg(all(test, any(unix, windows), feature = "host_env"))]
 mod tests {
     use super::*;

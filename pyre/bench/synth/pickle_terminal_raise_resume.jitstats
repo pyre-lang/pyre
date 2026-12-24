@@ -15,5 +15,5 @@ field_pos_spec_misplaced=0
 guard_failures=1055
 internal_compile_panics=0
 loops_aborted=7
-loops_compiled=68
+loops_compiled=67
 retraces_compiled=0

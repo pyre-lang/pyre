@@ -1,0 +1,85 @@
+# The graphs whose JitCode holds an `abort` marker in place of an
+# operation.  Ratcheted by scripts/check-rtyper-skip-subjects.py: a
+# name may leave this list, and may not join it.  A listed graph is
+# unsafe: tracing into its marker panics, and a blackhole that reaches
+# the marker repeats effects.
+# corpus=b658abeec6274dd0 platform=linux
+raw-address	baseobjspace::SimpleBufferBytes::as_bytes
+raw-address	baseobjspace::SimpleBufferBytes::into_bytes
+raw-address	baseobjspace::buffer_bytes
+raw-address	baseobjspace::charbuf_w::closure::<impl core::ops::function::FnOnce<pyre_interpreter::baseobjspace::charbuf_w::closure,(core::option::Option<pyre_interpreter::baseobjspace::SimpleBufferBytes>,)>>::call_once
+raw-address	buffer::Buffer::<impl core::clone::Clone<pyre_object::buffer::Buffer>>::clone
+raw-address	bufferview::BufferView::<impl core::clone::Clone<pyre_object::bufferview::BufferView>>::clone
+raw-address	builtins::builtin_int_from
+raw-address	builtins::w_memoryview_cast_1d
+raw-address	builtins::w_memoryview_new_raw_window
+raw-address	call::user_function_too_many_error
+raw-address	engine::Marks::<impl core::default::Default<rustpython_sre_engine::engine::Marks>>::default
+raw-address	engine::State::<impl core::default::Default<rustpython_sre_engine::engine::State>>::default
+raw-address	error::ExceptionPrintContext::new
+raw-address	error::write_exception_from_parts__spec_Global__d6f1eb33c3bf8ff4
+raw-address	executioncontext::ExecutionContext::repr_active_leave_at
+raw-address	gateway::path_or_fd_w
+raw-address	listobject::strategy_capacity
+raw-address	listobject::w_list_getslice
+raw-address	listobject::w_list_setitem_inner
+raw-address	module::_csv::build_dialect_config
+raw-address	module::_csv::config_to_dialect
+raw-address	module::_hashlib::HashStateStorage::as_ptr
+raw-address	module::_hashlib::HmacStateStorage::as_ptr
+raw-address	module::_hashlib::W_HashState::copy
+raw-address	module::_hashlib::W_HashState::digest_bytes
+raw-address	module::_hashlib::W_HashState::update
+raw-address	module::_hashlib::W_Hmac::copy
+raw-address	module::_hashlib::W_Hmac::digest
+raw-address	module::_hashlib::W_Hmac::update
+raw-address	module::_io::buffered_random::W_BufferedRandom::read_fast
+raw-address	module::_io::interp_bufferedio::W_BufferedReader::read_fast
+raw-address	module::_io::interp_textio::W_TextIOWrapper::attach_buffer
+raw-address	module::_io::interp_textio::W_TextIOWrapper::read_all
+raw-address	module::_io::interp_textio::W_TextIOWrapper::seek
+raw-address	module::_io::interp_textio::W_TextIOWrapper::write
+raw-address	module::_lsprof::W_Profiler::clear
+raw-address	module::_lzma::optional_filter_chain
+raw-address	module::_pickle::compat_map
+raw-address	module::_pickle::unpickler::W_Unpickler::find_class
+raw-address	module::_sre::interp_sre::make_match
+raw-address	module::mmap::interp_mmap::MappedObj::as_ptr
+raw-address	module::mmap::interp_mmap::MappedObj::len
+raw-address	module::select::interp_select::Poll::modify
+raw-address	module::select::interp_select::Poll::register
+raw-address	module::select::interp_select::Poll::unregister
+raw-address	module::struct::W_Struct::__sizeof__
+raw-address	module::struct::_orig_parse_format
+raw-address	module::thread::handle_class::W_ThreadHandle::_set_done
+raw-address	module::thread::handle_class::W_ThreadHandle::ident
+raw-address	module::thread::handle_class::W_ThreadHandle::is_done
+raw-address	module::thread::lock_class::W_Lock::acquire
+raw-address	module::thread::rlock_class::W_RLock::acquire
+raw-address	objspace::std::mapdict::MapDictStrategy::<impl pyre_object::dictmultiobject::DictStrategy<pyre_interpreter::objspace::std::mapdict::MapDictStrategy>>::nth_key
+raw-address	opcode_ops::match_class_value
+raw-address	option::Option::map_or__spec_Global__usize_len_____f294714c0eece1e7
+raw-address	pycode::box_code_constant_inheriting_unit
+raw-address	type_methods::arity_exact
+raw-address	type_methods::format_int_or_long_kind
+raw-address	type_methods::format_with_spec
+raw-address	type_methods::get_locale
+raw-address	type_methods::validate_float_spec
+raw-address	typeobject::Layout::expands_equal
+raw-address	warn::warn_category_w_source
+unwired-ref-result	builtins::builtin_float
+unwired-ref-result	error::PyError::clean_strerror
+unwired-ref-result	error::PyError::os_error_errno_strerror__spec_String_c258581c973286fd
+unwired-ref-result	importing::import_head
+unwired-ref-result	module::_io::interp_textio::W_TextIOWrapper::__init__
+unwired-ref-result	module::_io::interp_textio::W_TextIOWrapper::checked_text0
+unwired-ref-result	module::_io::interp_textio::W_TextIOWrapper::reconfigure
+unwired-ref-result	module::_pickle::unpickler::W_Unpickler::find_class
+unwired-ref-result	module::_ssl::W_Certificate::__repr__
+unwired-ref-result	module::_ssl::context_methods::<Impl>::load_dh_params::closure::<impl core::ops::function::FnOnce<pyre_module::module::_ssl::context_methods::<Impl>::load_dh_params::closure,(core::io::error::Error,)>>::call_once
+unwired-ref-result	module::_ssl::ssl_error__spec_String_5c427c242c85d0f7
+unwired-ref-result	module::_ssl::tls_error
+unwired-ref-result	module::posix::interp_posix::urandom
+unwired-ref-result	type_methods::format_int_or_long_kind
+unwired-ref-result	type_methods::format_with_spec
+unwired-ref-result	type_methods::pad_to_width

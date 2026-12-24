@@ -1,4 +1,4 @@
-# pyre-check: pypy-diverges: pypy3's `__build_class__` does not check the name's type, so a non-str name
+# pyre-check: pypy-diverges[AssertionError]: pypy3's `__build_class__` does not check the name's type, so a non-str name
 # fails later in `type()` with "type() argument 1 must be string, not int" instead of
 # "__build_class__: name is not a string". pypy3's `type()` refuses a non-str namespace
 # key (`_create_new_type` `text_w`) and re-hashes str-subclass keys, while CPython 3.15

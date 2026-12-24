@@ -282,14 +282,14 @@ fn scalar_pointer_params_match_int_callers() {
     let lookup: Vec<_> = program
         .functions
         .iter()
-        .filter(|function| function.name.starts_with("lookup_for_store"))
+        .filter(|function| function.name.starts_with("ll_dict_lookup_orig"))
         .collect();
     assert!(
         lookup.iter().any(|function| {
             let tys = input_types(function.graph());
             tys.len() >= 3 && int_family(&tys[2]) && function.name.contains("i64")
         }),
-        "RDict<i64>::lookup_for_store key must be int, got {}",
+        "ll_dict_lookup_orig<i64> key must be int, got {}",
         lookup
             .iter()
             .map(|function| format!("{} {:?}", function.name, input_types(function.graph())))

@@ -33,4 +33,6 @@ def hot(n):
     return t
 
 
-print("PASS", hot(N))
+total = hot(N)
+assert total == 6 * N, total
+print("PASS")

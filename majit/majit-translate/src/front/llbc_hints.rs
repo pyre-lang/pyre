@@ -2579,7 +2579,7 @@ mod tests {
             rows.iter().any(|(_, hints)| {
                 hints
                     .iter()
-                    .any(|h| h == "oopspec:ordereddict.lookup(d, key, hash, 0)")
+                    .any(|h| h == "oopspec:ordereddict.lookup(d, key, hash, flag)")
                     && hints
                         .iter()
                         .any(|h| h == "oopspec_argnames:d,key,hash,flag")

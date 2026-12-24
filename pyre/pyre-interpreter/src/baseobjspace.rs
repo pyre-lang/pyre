@@ -24603,6 +24603,7 @@ fn operation_error_setup(kind: PyErrorKind, w_type: PyObjectRef) -> PyError {
         attach_tb: true,
         context_recorded: false,
         prebuilt: false,
+        arg_err: crate::error::ArgErrClass::NotArgErr,
         reraise_lasti: -1,
         w_name_context: std::ptr::null_mut(),
         w_obj_context: std::ptr::null_mut(),

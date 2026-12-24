@@ -1109,6 +1109,13 @@ fn lookup_call_pure_result(
     gate.call_pure_results.get(&arg_consts)
 }
 
+/// `executor::casts_movable_ref` for an op of the trace: a pure opcode whose
+/// result a collection can invalidate.
+fn casts_movable_ref(op: &Op, ctx: &OptContext) -> bool {
+    op.opcode == OpCode::CastPtrToInt
+        && crate::executor::casts_movable_ref(op.opcode, ctx.get_constant_box(&op.arg(0)))
+}
+
 /// `pure.py OptPure.optimize_default`: `nextop = op` is the op this pass
 /// received, including a previous pass's replacement.
 ///
@@ -1255,7 +1262,8 @@ fn propagate_shared(
         // pure.py `_can_reuse_oldop`: the lookup may surface a non-OVF
         // op of the same shape (e.g. INT_ADD vs INT_ADD_OVF). The ovf
         // arm accepts it only when the cached opnum matches.
-        if let Some((old_opcode, cached_ref)) = this.lookup_pure(content, ctx)
+        if !casts_movable_ref(content, ctx)
+            && let Some((old_opcode, cached_ref)) = this.lookup_pure(content, ctx)
             && OptPureState::_can_reuse_oldop(old_opcode, content.opcode, ovf)
         {
             let b_old = Operand::from_bound_op(identity_rc);
@@ -1479,7 +1487,8 @@ impl OptPureState {
     /// postponed op OptHeap flushed ahead of it. The one-shot armed in
     /// `optimize_call_pure` selects exactly the op this callback belongs to.
     fn propagate_postprocess(&mut self, op: &Op, op_rc: &majit_ir::OpRc, ctx: &mut OptContext) {
-        self.default_callback(op, op_rc, ctx, op.opcode.is_always_pure());
+        let save = op.opcode.is_always_pure() && !casts_movable_ref(op, ctx);
+        self.default_callback(op, op_rc, ctx, save);
     }
 
     /// `pure.py DefaultOptimizationResult._callback` recording step:
@@ -1564,7 +1573,8 @@ impl OptPureState {
         let n = ctx.new_operations.len();
         for i in 0..n {
             let opcode = ctx.new_operations[i].opcode;
-            let hoist = opcode.is_always_pure()
+            let hoist = (opcode.is_always_pure()
+                && !casts_movable_ref(&ctx.new_operations[i], ctx))
                 || (opcode.is_ovf()
                     && ctx
                         .new_operations
@@ -2155,6 +2165,34 @@ mod tests {
         // Only the first IntAdd should remain.
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].opcode, OpCode::IntAdd);
+    }
+
+    /// A collection can move the object between two casts, so each cast stays.
+    /// The way back still finds the ref, which the GC keeps up to date.
+    #[test]
+    fn cast_of_a_movable_ref_is_not_reused() {
+        let (result, _arena) = run_pure(
+            1,
+            &[
+                op_spec(OpCode::CastIntToPtr, &[Arg::In(0)]),
+                op_spec(OpCode::CastPtrToInt, &[Arg::Prod(0)]),
+                op_spec(OpCode::CastPtrToInt, &[Arg::Prod(0)]),
+                op_spec(OpCode::CastIntToPtr, &[Arg::Prod(1)]),
+            ],
+            &mut majit_ir::ConstMap::default(),
+            &[|| Box::new(crate::optimizeopt::rewrite::OptRewrite::new())],
+            false,
+        );
+
+        let opcodes: Vec<OpCode> = result.iter().map(|op| op.opcode).collect();
+        assert_eq!(
+            opcodes,
+            [
+                OpCode::CastIntToPtr,
+                OpCode::CastPtrToInt,
+                OpCode::CastPtrToInt,
+            ]
+        );
     }
 
     #[test]
@@ -3614,15 +3652,23 @@ mod tests {
         ctx.push_new_operation(op_rc.clone());
         pass.propagate_postprocess(&op, &op_rc, &mut ctx);
 
+        // The address of a movable object is no candidate, although its
+        // argument is available.
+        let a3 = rooted_resop_operand(Type::Ref, 3);
+        let cast = Op::new(OpCode::CastPtrToInt, &[a3.clone()]);
+        cast.pos().set(OpRef::int_op(4));
+        ctx.push_new_operation(OpRc::new(cast));
+
         let a2 = Operand::from_bound_op(&op_rc);
         let mut sb = crate::optimizeopt::shortpreamble::ShortBoxes::with_label_args(&[
             a0.clone(),
             a1.clone(),
             a2,
+            a3.clone(),
         ]);
-        // Seed the renamed ShortInputargs for the op's deps (0, 1); the op
+        // Seed the renamed ShortInputargs for the op's deps (0, 1, 3); the op
         // result (pos 2) is not a ShortInputArg.
-        for arg in [a0, a1] {
+        for arg in [a0, a1, a3] {
             sb.add_short_input_arg(&mut ctx, arg);
         }
         pass.produce_potential_short_preamble_ops(&mut sb, &mut ctx);

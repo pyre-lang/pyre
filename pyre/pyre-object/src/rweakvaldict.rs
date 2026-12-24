@@ -406,7 +406,7 @@ fn pinned_entries<K>(slot: usize) -> *mut WeakDictEntries<K> {
 }
 
 /// `ll_setitem_fast` on `d.entries[i]`: barrier, then the key and value
-/// words (`items_block_set_ref` / `RDict::entry_at_mut`).
+/// words (`items_block_set_ref` / `RDict::set_slot_value`).
 fn store_entry<K>(entries: *mut WeakDictEntries<K>, i: usize, key: K, value: *mut Weakref) {
     barrier_entries(entries, i);
     unsafe {

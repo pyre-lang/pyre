@@ -1,6 +1,6 @@
-# CALL_KW whose keywords fail to bind. `_match_signature` returns
-# `MatchOutcome` as a value (`argument.py`); `parse_into_scope` raises
-# TypeError and never enters the callee. A hot loop of those failures
+# CALL_KW whose keywords fail to bind. `_match_signature` raises an
+# `ArgErr` (`argument.py`); `parse_into_scope` raises a TypeError that names
+# the function, and the callee is never entered. A hot loop of those failures
 # must still raise, including when recording saw a successful bind and a
 # later iteration of the same call site does not.
 N = 2000

@@ -1,5 +1,5 @@
 # pyre-check: platforms=linux,darwin
-# pyre-check: pypy-diverges: pypy3 accepts setitimer keyword first=; 3.15 is positional-only
+# pyre-check: pypy-diverges[AssertionError]: pypy3 accepts setitimer keyword first=; 3.15 is positional-only
 # CPython-suite gap: `test_signal` declares `frame` in the signature of every
 # handler it defines and then asserts nothing about it -- no test in the module
 # reads `f_code`, `f_locals` or `f_back` off the argument -- so a runtime that

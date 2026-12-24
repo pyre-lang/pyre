@@ -8,7 +8,13 @@ Runs every script under `pyre/extra_tests/parity_tests/` against:
 
 A script passes when:
   - the process exits with code 0,
-  - the last non-empty stdout line equals "OK".
+  - the last non-empty stdout line equals "OK",
+  - a pyre backend prints the same stdout as CPython.
+
+What a script prints is therefore part of what it asserts. One that prints
+something the two are not meant to agree on says what in its header:
+
+    # pyre-check: stdout-differs: <what is printed, and why it differs>
 
 Any divergence between CPython and a pyre backend is a parity
 regression: the runtime has drifted from CPython observable
@@ -25,10 +31,13 @@ accident. PyPy 7.3.x implements CPython 3.11, so a script pinning
 behaviour introduced later — or pinning something PyPy does its own way —
 cannot hold there and says so in its header:
 
-    # pyre-check: pypy-diverges: <what this pins, and what pypy3 reports>
+    # pyre-check: pypy-diverges[<exception>]: <what this pins, and what
+    # pypy3 reports>
 
-A script carrying that must fail under PyPy and a script without it must
-pass, so the directive cannot quietly outlive the divergence it names.
+A script carrying that must fail under PyPy with the named exception and a
+script without it must pass, so the directive cannot quietly outlive the
+divergence it names, nor stand in for another failure. `[*]` accepts any
+failure; it is for a script whose platform the author could not measure.
 
 A script whose defect is only reachable under a particular runtime
 configuration declares it with one or more
@@ -43,10 +52,10 @@ A fix that ships ON, with a switch that restores the defect, has an arm
 nothing runs: the corpus covers the fix, and the switch is exercised once by
 whoever measured it. A script names that arm with
 
-    # pyre-check: regresses-under: NAME=VALUE [NAME=VALUE ...] -- <reason>
+    # pyre-check: regresses-under[<exception>]: NAME=VALUE [NAME=VALUE ...] -- <reason>
 
 and is then run a second time on each pyre backend with those names set,
-where it must FAIL. Passing there is reported as XPASS, the same way a
+where it must FAIL with that exception. Passing there is reported as XPASS, the same way a
 `pypy-diverges` script that starts passing is: either the switch stopped
 changing the answer, or the script stopped reaching the shape, and both
 turn the default-ON run green for a reason its header no longer states.
@@ -54,6 +63,10 @@ turn the default-ON run green for a reason its header no longer states.
 Usage:
     python3 pyre/extra_tests/parity_tests/run.py
         [--dynasm-only|--cranelift-only] [--gc-poison]
+        [--filter SUBSTRING] [--timeout SECONDS]
+
+A named backend whose binary is missing stops the run, and so does a run
+that finds no pyre binary at all.
 
 `PYRE_CHECK_PYPY3` names the PyPy binary; setting it empty turns the
 cross-check off.
@@ -74,34 +87,24 @@ import shutil
 import re
 import subprocess
 import sys
-import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import NamedTuple
 
 HERE = Path(__file__).resolve().parent
-ROOT = HERE.parent.parent.parent
-TARGET_RELEASE = ROOT / "target" / "release"
 
-sys.path.insert(0, str(HERE.parent.parent))
-import oracle_cache  # noqa: E402
+sys.path.insert(0, str(HERE.parent))
+import runner_common as common  # noqa: E402
+from runner_common import ROOT, oracle_cache  # noqa: E402
 
-EXE = ".exe" if sys.platform == "win32" else ""
-
-PLATFORMS_PREFIX = "# pyre-check: platforms="
 CPYTHON_GAP_PREFIX = "# CPython-suite gap:"
 PARITY_REASON_PREFIX = "# parity-tests reason:"
 
-# The version whose observable behaviour these scripts pin, which is the one
-# pyre's native modules (`_sre.MAGIC`) and the vendored `lib-python/3` are
-# coupled to. An older CPython disagrees with it on error text, dunder surfaces
-# and structure sizes — dozens of failures that are not parity failures, and
-# that bury the ones that are. Comparing a backend against the wrong reference
-# measures nothing, so a run that cannot find the right one stops rather than
-# reporting what it found.
-CPYTHON_TARGET = (3, 15)
-
-PYPY_DIVERGES_PREFIX = "# pyre-check: pypy-diverges:"
+# `requires-modules` is a note to the reader here: this runner drives the
+# product build, which has them all.
+DIRECTIVES = {
+    "platforms", "stdout-differs", "pypy-diverges", "regresses-under", "requires-modules",
+}
 
 # The CPython version PyPy implements, which is what makes it a cross-check and
 # not a second reference: it is three releases behind the one these scripts
@@ -110,38 +113,15 @@ PYPY_DIVERGES_PREFIX = "# pyre-check: pypy-diverges:"
 PYPY_TARGET = (3, 11)
 
 
-def _runs_here(path: Path) -> bool:
-    """Whether this platform is one the script's expectations hold on.
-
-    A script may name the `sys.platform` values it applies to in its header,
-    above the docstring, with the reason beside it:
-
-        # pyre-check: platforms=linux,darwin
-
-    Elsewhere it is skipped, because what it pins is platform-specific and the
-    reference CPython fails it too — comparing a backend against a failing
-    reference measures nothing. A script with no marker runs everywhere.
-    """
-    with path.open(encoding="utf-8") as source:
-        for _ in range(20):
-            line = source.readline()
-            if not line:
-                break
-            if not line.startswith(PLATFORMS_PREFIX):
-                continue
-            named = line[len(PLATFORMS_PREFIX):].strip().split(",")
-            return sys.platform in [name.strip() for name in named]
-    return True
-
-
-def _scripts() -> tuple[list[Path], list[Path]]:
+def _scripts(filter_substring: str | None) -> tuple[list[Path], list[Path]]:
     """The scripts to run on this platform, and the ones skipped."""
     out = []
     skipped = []
     for p in sorted(HERE.glob("*.py")):
         if p.name == "run.py":
             continue
-        header = p.read_text(encoding="utf-8").splitlines()[:20]
+        common.check_directives(p, DIRECTIVES)
+        header = common.header(p)
         missing = [
             prefix
             for prefix in (CPYTHON_GAP_PREFIX, PARITY_REASON_PREFIX)
@@ -150,27 +130,32 @@ def _scripts() -> tuple[list[Path], list[Path]]:
         if missing:
             names = ", ".join(missing)
             raise RuntimeError(f"{p.name}: missing parity header field(s): {names}")
-        for line in header:
-            if line.startswith(PYPY_DIVERGES_PREFIX):
-                if not line[len(PYPY_DIVERGES_PREFIX):].strip():
-                    raise RuntimeError(
-                        f"{p.name}: `{PYPY_DIVERGES_PREFIX}` with no reason — the "
-                        f"directive exists to say which divergence is expected"
-                    )
-        # Read here for the raise alone. The arm below reads it again once it
-        # knows which runners are pyre's, and an unparseable directive there
-        # would arrive as a traceback out of the middle of the table.
+        # Read here for the raise alone. The arms below read them again, and an
+        # unparseable directive there would arrive as a traceback out of the
+        # middle of the table.
         _regresses_under(p)
-        (out if _runs_here(p) else skipped).append(p)
+        _pypy_divergence(p)
+        if filter_substring and filter_substring not in p.name:
+            continue
+        (out if common.runs_here(p) else skipped).append(p)
     return out, skipped
 
 
-def _pypy_divergence(script: Path) -> str | None:
-    """The divergence from PyPy this script declares, if it declares one."""
-    header = script.read_text(encoding="utf-8").splitlines()[:20]
-    for line in header:
-        if line.startswith(PYPY_DIVERGES_PREFIX):
-            return line[len(PYPY_DIVERGES_PREFIX):].strip()
+_PYPY_DIVERGES = re.compile(r"^# pyre-check: pypy-diverges\[([\w.*]+)\]: *(\S.*)$")
+
+
+def _pypy_divergence(script: Path) -> tuple[str, str] | None:
+    """The exception PyPy ends this script with, and why, if it declares one."""
+    for line in common.header(script):
+        if not line.startswith("# pyre-check: pypy-diverges"):
+            continue
+        parsed = _PYPY_DIVERGES.match(line)
+        if parsed is None:
+            raise SystemExit(
+                f"{script.name}: needs `# pyre-check: pypy-diverges[<exception>]: "
+                f"<reason>`, got: {line}"
+            )
+        return parsed[1], parsed[2]
     return None
 
 
@@ -183,41 +168,38 @@ def _script_env(script: Path) -> dict[str, str]:
     return {m.group(1): m.group(2) for m in _ENV_DIRECTIVE.finditer(text)}
 
 
-REGRESSES_UNDER_PREFIX = "# pyre-check: regresses-under:"
+REGRESSES_UNDER_PREFIX = "# pyre-check: regresses-under"
 
-# `# pyre-check: regresses-under: NAME=VALUE [NAME=VALUE ...] -- <reason>`.
+# `# pyre-check: regresses-under[<exception>]: NAME=VALUE [NAME=VALUE ...] -- <reason>`.
 # The reason is part of the syntax rather than a convention: this directive
 # asserts a failure, and a failure nobody wrote down reads as the script being
 # broken by whoever next runs it.
 _REGRESSES_UNDER = re.compile(
-    r"^#\s*pyre-check:\s*regresses-under:\s*"
+    r"^#\s*pyre-check:\s*regresses-under\[([\w.*]+)\]:\s*"
     r"((?:\w+=\S*\s+)*\w+=\S*)"
     r"\s+--\s+(\S.*?)\s*$"
 )
 
 
-def _regresses_under(script: Path) -> list[tuple[dict[str, str], str]]:
-    """The configurations this script declares it must fail under, with reasons.
+def _regresses_under(script: Path) -> list[tuple[str, dict[str, str], str]]:
+    """(exception, configuration, reason) for each arm that has to fail.
 
     Raises on a directive that does not parse, so a typo reads as an authoring
     error rather than as a script that quietly declares nothing.
     """
     out = []
-    for line in script.read_text(encoding="utf-8").splitlines()[:20]:
+    for line in common.header(script):
         if not line.startswith(REGRESSES_UNDER_PREFIX):
             continue
         parsed = _REGRESSES_UNDER.match(line)
         if parsed is None:
             raise RuntimeError(
-                f"{script.name}: `{REGRESSES_UNDER_PREFIX}` needs "
+                f"{script.name}: `{REGRESSES_UNDER_PREFIX}[<exception>]:` needs "
                 f"`NAME=VALUE [NAME=VALUE ...] -- <reason>`, got: {line.strip()}"
             )
-        settings = dict(pair.split("=", 1) for pair in parsed.group(1).split())
-        out.append((settings, parsed.group(2)))
+        settings = dict(pair.split("=", 1) for pair in parsed[2].split())
+        out.append((parsed[1], settings, parsed[3]))
     return out
-
-
-TIMEOUT = 30
 
 
 class Failure(NamedTuple):
@@ -232,46 +214,16 @@ class Failure(NamedTuple):
     stderr: str
 
 
-def _invoke(
-    cmd: list[str], script: Path, env: dict[str, str] | None
-) -> tuple[int, str, str, float]:
-    """Spawn *cmd* on *script*. Returns (returncode, stdout, stderr, elapsed).
-
-    returncode 124 means the wall-clock timeout fired.
-    """
-    started = time.monotonic()
-    try:
-        proc = subprocess.run(
-            cmd + [str(script)],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=TIMEOUT,
-            env=None if env is None else {**os.environ, **env},
-        )
-    except subprocess.TimeoutExpired as expired:
-        # `text=True` decodes what `communicate()` RETURNS; the timeout path
-        # raises with the raw chunks it had joined so far, so what arrives here
-        # is bytes on POSIX and str on Windows. Reporting the bytes would print
-        # one `b'...\n...'` line, which is the unreadable shape this report
-        # exists to avoid.
-        partial = expired.stderr or ""
-        if isinstance(partial, bytes):
-            partial = partial.decode("utf-8", "replace")
-        return oracle_cache.TIMEOUT_CODE, "", partial, 0.0
-    return proc.returncode, proc.stdout, proc.stderr, time.monotonic() - started
-
-
-def _verdict(code: int, stdout: str, stderr: str) -> tuple[bool, str, str]:
+def _verdict(outcome: common.Outcome, timeout: int) -> tuple[bool, str, str]:
     """Whether the script passed, why it did not, and the child's stderr.
 
     The reason is kept apart from the stderr rather than formatted into it: a
     `repr` of a whole traceback is one unreadable line, and the run wants the
     short verdict beside the row and the traceback in the report at the end.
     """
+    code, stdout, stderr, _cached = outcome
     if code == oracle_cache.TIMEOUT_CODE:
-        return False, f"timed out after {TIMEOUT}s", stderr
+        return False, f"timed out after {timeout}s", stderr
     lines = [line for line in stdout.splitlines() if line.strip()]
     last = lines[-1] if lines else ""
     if code == 0 and last == "OK":
@@ -287,120 +239,6 @@ def _verdict(code: int, stdout: str, stderr: str) -> tuple[bool, str, str]:
     return False, reason, stderr
 
 
-def _run(
-    cmd: list[str], script: Path, env: dict[str, str] | None
-) -> tuple[bool, str, str]:
-    code, stdout, stderr, _elapsed = _invoke(cmd, script, env)
-    return _verdict(code, stdout, stderr)
-
-
-def _run_cpython(
-    cmd: list[str],
-    script: Path,
-    env: dict[str, str] | None,
-    store: Path | None,
-    refresh: bool,
-) -> tuple[bool, str, str, bool]:
-    """CPython reference run, optionally served from the oracle cache."""
-    fixture = str(script)
-    key = None
-    if store is not None:
-        key = oracle_cache.entry_key(
-            kind="parity",
-            python=cmd[0],
-            argv=[fixture],
-            timeout=TIMEOUT,
-            fixture=fixture,
-            env=env,
-        )
-        if not refresh:
-            hit = oracle_cache.read_entry(store, key)
-            if hit is not None:
-                ok, reason, err = _verdict(hit["code"], hit["output"], "")
-                return ok, reason, err, True
-    code, stdout, stderr, elapsed = _invoke(cmd, script, env)
-    # Only a clean exit is stored. A parity timeout is a FAIL verdict, and one
-    # caused by a loaded machine must not stick to the script until it changes.
-    if store is not None and code == 0:
-        try:
-            oracle_cache.write_entry(
-                store,
-                key,
-                code=code,
-                output=stdout,
-                elapsed=elapsed,
-                fixture=oracle_cache.fixture_label(script),
-            )
-        except OSError as exc:
-            print(f"warning: oracle cache write failed: {exc}", file=sys.stderr)
-    ok, reason, err = _verdict(code, stdout, stderr)
-    return ok, reason, err, False
-
-
-PROBE = "import sys; print(sys.version_info[0], sys.version_info[1]); print(sys.executable)"
-
-
-def _probe(command: str) -> tuple[tuple[int, int], str] | None:
-    """What the interpreter reports as its version and its own path.
-
-    `None` when the command did not run at all, which on Windows is what a
-    `python3.15` that names an extensionless shim rather than an executable
-    does — `shutil.which` finds it and `CreateProcess` cannot start it.
-    """
-    try:
-        proc = subprocess.run(
-            [command, "-c", PROBE],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if proc.returncode != 0:
-        return None
-    lines = (proc.stdout or "").splitlines()
-    if len(lines) < 2:
-        return None
-    try:
-        major, minor = lines[0].split()
-    except ValueError:
-        return None
-    return (int(major), int(minor)), lines[1].strip() or command
-
-
-def _cpython() -> str:
-    """The reference interpreter, which has to be the version the scripts pin.
-
-    `PYRE_CHECK_PYTHON3` names it outright; otherwise the version-qualified
-    name is tried before the bare ones, because a `python3` on PATH is
-    whichever CPython the system happens to ship. What comes back is the path
-    the interpreter reports for itself, so the scripts are spawned by a name
-    that does not depend on the PATH they inherit.
-    """
-    named = os.environ.get("PYRE_CHECK_PYTHON3")
-    candidates = [named] if named else ["python3.15", "python3", "python"]
-    rejected = []
-    for candidate in candidates:
-        if named is None and shutil.which(candidate) is None:
-            continue
-        probed = _probe(candidate)
-        if probed is None:
-            rejected.append(f"  {candidate}: did not run")
-            continue
-        version, executable = probed
-        if version == CPYTHON_TARGET:
-            return executable
-        rejected.append("  %s: %d.%d" % (candidate, *version))
-    wanted = "%d.%d" % CPYTHON_TARGET
-    raise SystemExit(
-        f"no CPython {wanted} to compare against — the parity scripts pin its "
-        f"behaviour, and an older one fails them for reasons that are not "
-        f"parity failures.\n"
-        + ("\n".join(rejected) or "  (no candidate on PATH)")
-        + "\nName one with PYRE_CHECK_PYTHON3."
-    )
-
-
 PYPY_PROBE = (
     "import sys; print(sys.implementation.name); "
     "print(sys.version_info[0], sys.version_info[1]); print(sys.executable)"
@@ -410,8 +248,8 @@ PYPY_PROBE = (
 def _pypy() -> tuple[str | None, str]:
     """The PyPy to cross-check against, and why there is none when there isn't.
 
-    Unlike [`_cpython`] this never stops the run: PyPy is a cross-check, and a
-    host without one still measures everything the references can decide.
+    Unlike `runner_common.cpython` this never stops the run: PyPy is a
+    cross-check, and a host without one still measures everything the references can decide.
     Which is also why its absence is announced — a lane that silently does not
     run reads exactly like a lane that ran and agreed.
     """
@@ -439,7 +277,7 @@ def _pypy() -> tuple[str | None, str]:
     if version != PYPY_TARGET:
         wanted = "%d.%d" % PYPY_TARGET
         return None, (
-            "%s implements CPython %d.%d, and the `pypy-diverges:` directives "
+            "%s implements CPython %d.%d, and the `pypy-diverges` directives "
             "were classified against %s" % (candidate, *version, wanted)
         )
     return lines[2].strip() or candidate, ""
@@ -499,16 +337,12 @@ class Runner(NamedTuple):
 def _runners(
     only_dynasm: bool, only_cranelift: bool, gc_poison: bool
 ) -> list[Runner]:
-    runners: list[Runner] = []
-    runners.append(Runner("cpython", [_cpython()], None, False))
+    binaries = common.pyre_binaries(only_dynasm, only_cranelift)
+    common.require_jit_modules(binaries)
     pyre_env = {"MAJIT_GC_NURSERY_POISON": "1"} if gc_poison else None
-    dynasm = TARGET_RELEASE / f"pyre-dynasm{EXE}"
-    cranelift = TARGET_RELEASE / f"pyre-cranelift{EXE}"
-    if not only_cranelift and dynasm.exists():
-        runners.append(Runner("dynasm", [str(dynasm)], pyre_env, True))
-    if not only_dynasm and cranelift.exists():
-        runners.append(Runner("cranelift", [str(cranelift)], pyre_env, True))
-    return runners
+    return [Runner("cpython", [common.cpython()], None, False)] + [
+        Runner(backend, [path], pyre_env, True) for backend, path in binaries
+    ]
 
 
 def _run_script(
@@ -517,39 +351,55 @@ def _run_script(
     pypy: str | None,
     store: Path | None,
     no_oracle_cache: bool,
+    timeout: int,
 ) -> tuple[str, list[str], list[Failure]]:
     name = script.name
     pinned = _script_env(script)
     row: list[str] = [f"  {name:<36s}"]
     reasons: list[str] = []
     failures: list[Failure] = []
+    reference = None
     for runner in runners:
         merged = {**(runner.env or {}), **pinned}
         env = merged or None
         if runner.name == "cpython":
-            ok, reason, err, cached = _run_cpython(
-                runner.cmd, script, env, store, no_oracle_cache,
+            outcome = common.invoke_reference(
+                "parity", runner.cmd[0], script, timeout, store, no_oracle_cache, env,
             )
         else:
-            ok, reason, err = _run(runner.cmd, script, env)
-            cached = False
-        tag = " (cached)" if cached else ""
+            outcome = common.invoke(runner.cmd, script, timeout, env)
+        ok, reason, err = _verdict(outcome, timeout)
+        if ok and not runner.pyre:
+            reference = outcome.stdout
+        elif ok and reference is not None:
+            err = common.stdout_difference(script, reference, outcome.stdout)
+            if err:
+                ok, reason = False, "stdout differs from the reference"
+        tag = " (cached)" if outcome.cached else ""
         row.append(f"{runner.name}={'OK' if ok else 'FAIL'}{tag}")
         if not ok:
             failures.append(Failure(name, runner.name, reason, err))
             reasons.append(f"      {runner.name}: {reason}")
-    for settings, why in _regresses_under(script):
+    for expected, settings, why in _regresses_under(script):
         spelled = " ".join(f"{key}={value}" for key, value in settings.items())
         for runner in runners:
             if not runner.pyre:
                 continue
-            ok = _run(
+            outcome = common.invoke(
                 runner.cmd,
                 script,
+                timeout,
                 {**(runner.env or {}), **pinned, **settings},
-            )[0]
-            if not ok:
+            )
+            ok, reason, err = _verdict(outcome, timeout)
+            if not ok and common.failed_as_declared(expected, outcome.stderr):
                 row.append(f"{runner.name}:regresses=xfail")
+                continue
+            if not ok:
+                row.append(f"{runner.name}:regresses=FAIL")
+                other = f"with {spelled} set: {reason}, not {expected}"
+                failures.append(Failure(name, f"{runner.name} {spelled}", other, err))
+                reasons.append(f"      {runner.name} [{spelled}]: {other}")
                 continue
             # The default-ON run above is green either way, so this is the
             # only place the switch it depends on is measured at all.
@@ -564,7 +414,8 @@ def _run_script(
             reasons.append(f"      {runner.name} [{spelled}]: {stale}")
     if pypy is not None:
         declared = _pypy_divergence(script)
-        ok, reason, err = _run([pypy], script, pinned or None)
+        outcome = common.invoke([pypy], script, timeout, pinned or None)
+        ok, reason, err = _verdict(outcome, timeout)
         if declared is None:
             row.append(f"pypy={'OK' if ok else 'FAIL'}")
             if not ok:
@@ -576,13 +427,18 @@ def _run_script(
             # reason that has stopped being true.
             row.append("pypy=XPASS")
             stale = (
-                f"passed, but its header declares a divergence: {declared!r} "
-                f"— drop the `{PYPY_DIVERGES_PREFIX}` line"
+                f"passed, but its header declares a divergence: {declared[1]!r} "
+                f"— drop the `pypy-diverges` line"
             )
             failures.append(Failure(name, "pypy", stale, ""))
             reasons.append(f"      pypy: {stale}")
-        else:
+        elif common.failed_as_declared(declared[0], outcome.stderr):
             row.append("pypy=xfail")
+        else:
+            row.append("pypy=FAIL")
+            other = f"{reason}, and its header declares {declared[0]}"
+            failures.append(Failure(name, "pypy", other, err))
+            reasons.append(f"      pypy: {other}")
     return " ".join(row), reasons, failures
 
 
@@ -596,6 +452,8 @@ def main() -> int:
         action="store_true",
         help="do not read cached CPython reference results (still write them)",
     )
+    parser.add_argument("--filter", help="run only scripts whose name contains this substring")
+    parser.add_argument("--timeout", type=int, default=30, help="seconds per script and runner")
     parser.add_argument(
         "--jobs",
         "-j",
@@ -616,7 +474,7 @@ def main() -> int:
 
     runners = _runners(args.dynasm_only, args.cranelift_only, args.gc_poison)
     pypy, pypy_off = _pypy()
-    scripts, skipped = _scripts()
+    scripts, skipped = _scripts(args.filter)
     if not scripts:
         print("no parity test scripts found", file=sys.stderr)
         return 1
@@ -641,7 +499,7 @@ def main() -> int:
                 oracle_cache.python_version(runner.cmd[0])
 
     def _exec(script: Path) -> tuple[str, list[str], list[Failure]]:
-        return _run_script(script, runners, pypy, store, args.no_oracle_cache)
+        return _run_script(script, runners, pypy, store, args.no_oracle_cache, args.timeout)
 
     failures: list[Failure] = []
     if jobs == 1:
@@ -662,7 +520,7 @@ def main() -> int:
     print()
     oracle_cache.maybe_prune(store)
     if not failures:
-        print("all parity tests pass")
+        print(f"all parity tests pass on {', '.join(runner.name for runner in runners)}")
         return 0
     _report(failures)
     if os.environ.get("GITHUB_ACTIONS") == "true":

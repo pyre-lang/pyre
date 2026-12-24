@@ -27,4 +27,6 @@ def hot(n):
     return c
 
 
-print("PASS", hot(N))
+found = hot(N)
+assert found == N, found
+print("PASS")

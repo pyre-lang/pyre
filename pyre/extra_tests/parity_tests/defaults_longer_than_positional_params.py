@@ -4,7 +4,7 @@
 # parity-tests reason: the divergence is silent — the call returns a value,
 # just the wrong element of __defaults__ — so only a value check catches it.
 # parity-env: MAJIT_GC_NURSERY_POISON=1
-# pyre-check: pypy-diverges: pins 3.14's storage-level kwdefaults lookup (count 0, raising(1)==3); pypy3 3.11 dispatches __getitem__ (count 3000, RuntimeError propagates)
+# pyre-check: pypy-diverges[AssertionError]: pins 3.14's storage-level kwdefaults lookup (count 0, raising(1)==3); pypy3 3.11 dispatches __getitem__ (count 3000, RuntimeError propagates)
 
 """__defaults__ longer than the positional parameters binds from its tail.
 

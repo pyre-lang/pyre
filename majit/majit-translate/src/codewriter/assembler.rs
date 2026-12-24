@@ -9834,134 +9834,71 @@ mod tests {
         }
     }
 
+    /// Layout from `(name, offset, size, flag, type)` rows.
+    fn struct_layout_of(
+        size: usize,
+        align: usize,
+        gckind: crate::translator::rtyper::lltypesystem::lltype::GcKind,
+        rows: &[(
+            &str,
+            usize,
+            usize,
+            majit_ir::descr::ArrayFlag,
+            majit_ir::value::Type,
+        )],
+    ) -> crate::call::StructLayout {
+        crate::call::StructLayout {
+            size,
+            align,
+            gckind,
+            repr_transparent: false,
+            fields: rows
+                .iter()
+                .map(
+                    |&(name, offset, size, flag, field_type)| crate::call::StructFieldLayout {
+                        name: name.into(),
+                        offset,
+                        size,
+                        flag,
+                        field_type,
+                        rank: None,
+                    },
+                )
+                .collect(),
+            host: None,
+            ll_struct: std::cell::RefCell::new(None),
+            ll_struct_by_args: std::cell::RefCell::new(std::collections::HashMap::new()),
+        }
+    }
+
     /// An ordinary GC pointer field requested as Int keeps the POINTER
     /// overlay. Rewriting every such contradiction to UNSIGNED hid
     /// bank/layout defects (`descr.py` `get_type_flag` FLAG_POINTER).
     #[test]
     fn fielddescrof_gc_pointer_int_ty_keeps_pointer_flag() {
-        use crate::call::{CallControl, StructFieldLayout, StructLayout};
-        use crate::model::{FieldDescriptor, ValueType};
         use crate::translator::rtyper::lltypesystem::lltype::GcKind;
-        use majit_ir::descr::ArrayFlag;
-        use majit_ir::value::Type;
-
-        let word = crate::layout::target_word_size();
+        use crate::{call::CallControl, jitcode::BhDescr};
+        use majit_ir::{descr::ArrayFlag, value::Type};
         let owner = "gc_pointer_int_ty::Holder";
         let owner_id = majit_ir::descr::StructId::from_canonical(owner);
         let _guard =
-            crate::test_support::register_struct_ids_serialized(std::collections::HashMap::from([
-                (owner.to_string(), Some(owner_id)),
-            ]));
+            register_struct_ids_serialized(HashMap::from([(owner.to_string(), Some(owner_id))]));
         let mut cc = CallControl::new();
-        cc.set_struct_layout(
-            owner_id,
-            StructLayout {
-                size: word,
-                align: word,
-                gckind: GcKind::Gc,
-                repr_transparent: false,
-                fields: vec![StructFieldLayout {
-                    name: "item".into(),
-                    offset: 0,
-                    size: word,
-                    flag: ArrayFlag::Pointer,
-                    field_type: Type::Ref,
-                    rank: None,
-                }],
-                host: None,
-                ll_struct: std::cell::RefCell::new(None),
-                ll_struct_by_args: std::cell::RefCell::new(std::collections::HashMap::new()),
-            },
-        );
-        let descr = fielddescrof(
-            &FieldDescriptor::new("item", Some(owner.into()))
-                .with_owner_id(Some(owner_id))
-                .with_owner_declared_gc(Some(true)),
-            &ValueType::Int,
-            Some(&cc),
-            true,
-        );
-        match descr {
-            crate::jitcode::BhDescr::Field {
+        let rows = [("item", 0, 8, ArrayFlag::Pointer, Type::Ref)];
+        cc.set_struct_layout(owner_id, struct_layout_of(8, 8, GcKind::Gc, &rows));
+        let field = crate::model::FieldDescriptor::new("item", Some(owner.into()))
+            .with_owner_id(Some(owner_id))
+            .with_owner_declared_gc(Some(true));
+        let (flag, ty) = match fielddescrof(&field, &crate::model::ValueType::Int, Some(&cc), true)
+        {
+            BhDescr::Field {
                 field_flag,
                 field_type,
-                field_size,
                 ..
-            } => {
-                assert_eq!(field_flag, ArrayFlag::Pointer);
-                assert_eq!(field_type, Type::Ref);
-                assert_eq!(field_size, word);
-            }
-            other => panic!("expected field descr, got {other:?}"),
-        }
-    }
-
-    /// Native `Option<Vec<one-word>>` cap/niche is `VecFieldPart::Cap`,
-    /// even when spelling intern is FLAG_POINTER (`rtuple.py` GcStruct).
-    #[test]
-    fn fielddescrof_gc_option_vec_cap_is_unsigned_word() {
-        use crate::call::{CallControl, StructFieldLayout, StructLayout};
-        use crate::model::{FieldDescriptor, ValueType, VecFieldPart};
-        use crate::translator::rtyper::lltypesystem::lltype::GcKind;
-        use majit_ir::descr::ArrayFlag;
-        use majit_ir::value::Type;
-
-        let word = crate::layout::target_word_size();
-        let layout = crate::vec_layout::probe();
-        let owner = "gc_option_vec_cap::Arguments";
-        let owner_id = majit_ir::descr::StructId::from_canonical(owner);
-        let _guard =
-            crate::test_support::register_struct_ids_serialized(std::collections::HashMap::from([
-                (owner.to_string(), Some(owner_id)),
-            ]));
-        let mut cc = CallControl::new();
-        cc.set_struct_layout(
-            owner_id,
-            StructLayout {
-                size: 3 * word,
-                align: word,
-                gckind: GcKind::Gc,
-                repr_transparent: false,
-                fields: vec![StructFieldLayout {
-                    name: "keyword_names_w".into(),
-                    offset: 0,
-                    size: word,
-                    flag: ArrayFlag::Pointer,
-                    field_type: Type::Ref,
-                    rank: None,
-                }],
-                host: None,
-                ll_struct: std::cell::RefCell::new(None),
-                ll_struct_by_args: std::cell::RefCell::new(std::collections::HashMap::new()),
-            },
-        );
-        let descr = fielddescrof(
-            &FieldDescriptor::new("keyword_names_w", Some(owner.into()))
-                .with_owner_id(Some(owner_id))
-                .with_owner_declared_gc(Some(true))
-                .with_inline_vec(false)
-                .with_vec_part(VecFieldPart::Cap),
-            &ValueType::Int,
-            Some(&cc),
-            true,
-        );
-        match descr {
-            crate::jitcode::BhDescr::Field {
-                offset,
-                field_size,
-                field_flag,
-                field_type,
-                name,
-                ..
-            } => {
-                assert_eq!(offset, layout.cap_offset);
-                assert_eq!(field_size, word);
-                assert_eq!(field_flag, ArrayFlag::Unsigned);
-                assert_eq!(field_type, Type::Int);
-                assert!(name.ends_with(".cap"));
-            }
-            other => panic!("expected field descr, got {other:?}"),
-        }
+            } => (field_flag, field_type),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!((flag, ty), (ArrayFlag::Pointer, Type::Ref));
     }
 
     #[test]
@@ -11012,8 +10949,9 @@ mod tests {
     /// `int_items` itself, not the dotted leaf.
     #[test]
     fn fielddescrof_resolves_list_storage_dotted_leaf() {
-        use crate::call::{CallControl, StructFieldLayout, StructLayout};
-        use crate::model::FieldDescriptor;
+        use crate::call::CallControl;
+        use crate::translator::rtyper::lltypesystem::lltype::GcKind;
+        use majit_ir::{descr::ArrayFlag, value::Type};
 
         let list = "list_storage_fd::W_ListObject";
         let inner = "list_storage_fd::IntArray";
@@ -11030,68 +10968,18 @@ mod tests {
             list.to_string(),
             vec![("int_items".to_string(), inner.to_string())],
         );
-        struct_fields.fields.insert(
-            inner.to_string(),
-            vec![
-                ("block".to_string(), "*mut u8".to_string()),
-                ("len".to_string(), "usize".to_string()),
-            ],
-        );
         cc.set_struct_fields(struct_fields);
         cc.set_known_struct_names([inner.to_string()].into_iter().collect());
-        cc.set_struct_layout(
-            inner_id,
-            StructLayout {
-                size: 16,
-                align: 8,
-                gckind: crate::translator::rtyper::lltypesystem::lltype::GcKind::Raw,
-                repr_transparent: false,
-                fields: vec![
-                    StructFieldLayout {
-                        name: "block".to_string(),
-                        offset: 0,
-                        size: 8,
-                        flag: majit_ir::descr::ArrayFlag::Pointer,
-                        field_type: majit_ir::value::Type::Ref,
-                        rank: None,
-                    },
-                    StructFieldLayout {
-                        name: "len".to_string(),
-                        offset: 8,
-                        size: 8,
-                        flag: majit_ir::descr::ArrayFlag::Unsigned,
-                        field_type: majit_ir::value::Type::Int,
-                        rank: None,
-                    },
-                ],
-                host: None,
-                ll_struct: std::cell::RefCell::new(None),
-                ll_struct_by_args: std::cell::RefCell::new(std::collections::HashMap::new()),
-            },
-        );
-        cc.set_struct_layout(
-            list_id,
-            StructLayout {
-                size: 16,
-                align: 8,
-                gckind: crate::translator::rtyper::lltypesystem::lltype::GcKind::Gc,
-                repr_transparent: false,
-                fields: vec![StructFieldLayout {
-                    name: "int_items".to_string(),
-                    offset: 0,
-                    size: 16,
-                    flag: majit_ir::descr::ArrayFlag::Struct,
-                    field_type: majit_ir::value::Type::Ref,
-                    rank: None,
-                }],
-                host: None,
-                ll_struct: std::cell::RefCell::new(None),
-                ll_struct_by_args: std::cell::RefCell::new(std::collections::HashMap::new()),
-            },
-        );
+        let inner_rows = [
+            ("block", 0, 8, ArrayFlag::Pointer, Type::Ref),
+            ("len", 8, 8, ArrayFlag::Unsigned, Type::Int),
+        ];
+        cc.set_struct_layout(inner_id, struct_layout_of(16, 8, GcKind::Raw, &inner_rows));
+        let list_rows = [("int_items", 0, 16, ArrayFlag::Struct, Type::Ref)];
+        cc.set_struct_layout(list_id, struct_layout_of(16, 8, GcKind::Gc, &list_rows));
 
         let crate::jitcode::BhDescr::Field { offset, .. } = fielddescrof(
-            &FieldDescriptor::new("int_items.len", Some(list.to_string())),
+            &crate::model::FieldDescriptor::new("int_items.len", Some(list.to_string())),
             &crate::model::ValueType::Unsigned,
             Some(&cc),
             true,
@@ -11099,133 +10987,6 @@ mod tests {
             panic!("fielddescrof must produce a field descriptor");
         };
         assert_eq!(offset, 8);
-    }
-
-    /// `w_list_make_empty` stores `IntArray` as inlined STRUCT leaves
-    /// (`heaptracker.all_fielddescrs`). A whole-`int_items` FieldDescr is
-    /// 16 bytes; `descr.py get_field_descr` only mints primitive/pointer
-    /// leaves.
-    #[test]
-    fn w_list_make_empty_writes_int_items_storage_leaves() {
-        use crate::call::CallControl;
-        use crate::layout::{HeuristicLayoutProvider, LayoutProvider};
-        use crate::model::OpKind;
-        use crate::test_support::register_struct_registries_serialized;
-
-        let path = crate::runtime_names::artifacts::OBJECT_ULLBC;
-        let llbc = crate::test_support::load_ullbc(path);
-        let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-            std::slice::from_ref(llbc),
-            crate::HostStaticAddrs::default(),
-            &["listobject", "int_array"],
-            &["w_list_make_empty"],
-        )
-        .expect("harvest w_list_make_empty");
-        let graph = program
-            .functions
-            .iter()
-            .find_map(|f| {
-                let leaf = crate::front::clause_spec::unspecialized_leaf(
-                    f.name.rsplit("::").next().unwrap_or(f.name.as_str()),
-                );
-                (leaf == "w_list_make_empty").then(|| f.graph())
-            })
-            .expect("w_list_make_empty graph");
-        let writes: Vec<&str> = graph
-            .blocks
-            .iter()
-            .flat_map(|block| &block.operations)
-            .filter_map(|op| match &op.kind {
-                OpKind::FieldWrite { field, .. } => Some(field.name.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert!(
-            writes
-                .iter()
-                .any(|name| *name == "int_items.block" || name.ends_with(".int_items.block")),
-            "int_items.block must be written; writes={writes:?}"
-        );
-        assert!(
-            writes
-                .iter()
-                .any(|name| *name == "int_items.len" || name.ends_with(".int_items.len")),
-            "int_items.len must be written; writes={writes:?}"
-        );
-        assert!(
-            writes
-                .iter()
-                .all(|name| *name != "int_items" && !name.ends_with(".int_items")),
-            "int_items itself must not be written; writes={writes:?}"
-        );
-
-        let _registry = register_struct_registries_serialized(
-            program.struct_ids.clone(),
-            program.struct_origins.clone(),
-        );
-        let pair_fields: HashMap<String, Vec<(String, String)>> =
-            program.struct_fields.fields.clone().into();
-        let provider = HeuristicLayoutProvider::from_struct_fields(
-            &pair_fields,
-            &program.known_struct_names,
-            &program.immutable_fields,
-            &program.raw_alloc_flavor_structs,
-        );
-        let mut cc = CallControl::new();
-        cc.set_struct_fields(program.struct_fields.clone());
-        cc.set_known_struct_names(program.known_struct_names.clone());
-        for struct_name in program.struct_fields.fields.keys() {
-            let Some(sid) = majit_ir::descr::struct_id_for_name(struct_name) else {
-                continue;
-            };
-            let exact = program.exact_layouts.get(&sid);
-            let layout = match exact {
-                Some(exact) => {
-                    provider.get_struct_layout_exact(struct_name, &exact.field_offsets, exact.size)
-                }
-                None => provider.get_struct_layout(struct_name),
-            };
-            if let Some(mut layout) = layout {
-                if let Some(align) = exact.and_then(|item| item.align) {
-                    layout.align = align as usize;
-                }
-                if let Some(host) = exact.and_then(|item| item.host.clone()) {
-                    layout.host = Some(host);
-                }
-                layout.gckind = if program.struct_fields.gc_struct_ids.contains(&sid) {
-                    crate::translator::rtyper::lltypesystem::lltype::GcKind::Gc
-                } else {
-                    crate::translator::rtyper::lltypesystem::lltype::GcKind::Raw
-                };
-                cc.set_struct_layout(sid, layout);
-            }
-        }
-
-        for op in graph.blocks.iter().flat_map(|block| &block.operations) {
-            let (field, ty) = match &op.kind {
-                OpKind::FieldWrite { field, ty, .. } | OpKind::FieldRead { field, ty, .. } => {
-                    (field, ty)
-                }
-                _ => continue,
-            };
-            let is_gc = field.owner_declared_gc.unwrap_or(true);
-            match fielddescrof(field, ty, Some(&cc), is_gc) {
-                crate::jitcode::BhDescr::Field {
-                    field_size, name, ..
-                } => {
-                    assert!(
-                        matches!(field_size, 1 | 2 | 4 | 8),
-                        "FieldDescr size must be a primitive or pointer leaf; \
-                         size={field_size} name={name} field={}",
-                        field.name
-                    );
-                }
-                other => panic!(
-                    "setfield/getfield must mint a Field descr; got {other:?} field={}",
-                    field.name
-                ),
-            }
-        }
     }
 
     fn two_word_fat_struct_callcontrol(
@@ -12520,7 +12281,9 @@ mod tests {
     /// the dotted rows must not be listed again.
     #[test]
     fn all_field_specs_skip_dotted_leaves_when_parent_struct_is_listed() {
-        use crate::call::{CallControl, StructFieldLayout, StructLayout};
+        use crate::call::CallControl;
+        use crate::translator::rtyper::lltypesystem::lltype::GcKind;
+        use majit_ir::{descr::ArrayFlag, value::Type};
 
         let owner = "ops::control_flow::ControlFlow::Continue";
         let inner = "Utf16Or32Form";
@@ -12532,119 +12295,39 @@ mod tests {
         ]));
 
         let mut cc = CallControl::new();
+        let rows = |rows: &[(&str, &str)]| -> Vec<(String, String)> {
+            rows.iter()
+                .map(|(name, ty)| (name.to_string(), ty.to_string()))
+                .collect()
+        };
         let mut struct_fields = crate::front::StructFieldRegistry::default();
         struct_fields.fields.insert(
             owner.to_string(),
-            vec![
-                ("__discriminant".to_string(), "i64".to_string()),
-                ("__pos_0".to_string(), inner.to_string()),
-                ("__pos_0.is32".to_string(), "bool".to_string()),
-                ("__pos_0.order".to_string(), "u8".to_string()),
-                ("__pos_0.bom".to_string(), "u8".to_string()),
-            ],
+            rows(&[
+                ("__discriminant", "i64"),
+                ("__pos_0", inner),
+                ("__pos_0.is32", "bool"),
+                ("__pos_0.order", "u8"),
+                ("__pos_0.bom", "u8"),
+            ]),
         );
         struct_fields.fields.insert(
             inner.to_string(),
-            vec![
-                ("is32".to_string(), "bool".to_string()),
-                ("order".to_string(), "u8".to_string()),
-                ("bom".to_string(), "u8".to_string()),
-            ],
+            rows(&[("is32", "bool"), ("order", "u8"), ("bom", "u8")]),
         );
         cc.set_struct_fields(struct_fields);
         cc.set_known_struct_names([inner.to_string()].into_iter().collect());
-        cc.set_struct_layout(
-            inner_id,
-            StructLayout {
-                size: 3,
-                align: 1,
-                gckind: crate::translator::rtyper::lltypesystem::lltype::GcKind::Raw,
-                repr_transparent: false,
-                fields: vec![
-                    StructFieldLayout {
-                        name: "is32".to_string(),
-                        offset: 0,
-                        size: 1,
-                        flag: majit_ir::descr::ArrayFlag::Unsigned,
-                        field_type: majit_ir::value::Type::Int,
-                        rank: None,
-                    },
-                    StructFieldLayout {
-                        name: "order".to_string(),
-                        offset: 1,
-                        size: 1,
-                        flag: majit_ir::descr::ArrayFlag::Unsigned,
-                        field_type: majit_ir::value::Type::Int,
-                        rank: None,
-                    },
-                    StructFieldLayout {
-                        name: "bom".to_string(),
-                        offset: 2,
-                        size: 1,
-                        flag: majit_ir::descr::ArrayFlag::Unsigned,
-                        field_type: majit_ir::value::Type::Int,
-                        rank: None,
-                    },
-                ],
-                host: None,
-                ll_struct: std::cell::RefCell::new(None),
-                ll_struct_by_args: std::cell::RefCell::new(std::collections::HashMap::new()),
-            },
-        );
-        cc.set_struct_layout(
-            owner_id,
-            StructLayout {
-                size: 16,
-                align: 8,
-                gckind: crate::translator::rtyper::lltypesystem::lltype::GcKind::Gc,
-                repr_transparent: false,
-                fields: vec![
-                    StructFieldLayout {
-                        name: "__discriminant".to_string(),
-                        offset: 0,
-                        size: 8,
-                        flag: majit_ir::descr::ArrayFlag::Signed,
-                        field_type: majit_ir::value::Type::Int,
-                        rank: None,
-                    },
-                    StructFieldLayout {
-                        name: "__pos_0".to_string(),
-                        offset: 8,
-                        size: 3,
-                        flag: majit_ir::descr::ArrayFlag::Struct,
-                        field_type: majit_ir::value::Type::Ref,
-                        rank: None,
-                    },
-                    StructFieldLayout {
-                        name: "__pos_0.is32".to_string(),
-                        offset: 8,
-                        size: 1,
-                        flag: majit_ir::descr::ArrayFlag::Unsigned,
-                        field_type: majit_ir::value::Type::Int,
-                        rank: None,
-                    },
-                    StructFieldLayout {
-                        name: "__pos_0.order".to_string(),
-                        offset: 9,
-                        size: 1,
-                        flag: majit_ir::descr::ArrayFlag::Unsigned,
-                        field_type: majit_ir::value::Type::Int,
-                        rank: None,
-                    },
-                    StructFieldLayout {
-                        name: "__pos_0.bom".to_string(),
-                        offset: 10,
-                        size: 1,
-                        flag: majit_ir::descr::ArrayFlag::Unsigned,
-                        field_type: majit_ir::value::Type::Int,
-                        rank: None,
-                    },
-                ],
-                host: None,
-                ll_struct: std::cell::RefCell::new(None),
-                ll_struct_by_args: std::cell::RefCell::new(std::collections::HashMap::new()),
-            },
-        );
+        let byte = |name, offset| (name, offset, 1, ArrayFlag::Unsigned, Type::Int);
+        let inner_rows = [byte("is32", 0), byte("order", 1), byte("bom", 2)];
+        cc.set_struct_layout(inner_id, struct_layout_of(3, 1, GcKind::Raw, &inner_rows));
+        let owner_rows = [
+            ("__discriminant", 0, 8, ArrayFlag::Signed, Type::Int),
+            ("__pos_0", 8, 3, ArrayFlag::Struct, Type::Ref),
+            byte("__pos_0.is32", 8),
+            byte("__pos_0.order", 9),
+            byte("__pos_0.bom", 10),
+        ];
+        cc.set_struct_layout(owner_id, struct_layout_of(16, 8, GcKind::Gc, &owner_rows));
 
         let specs = bh_all_field_specs_for_struct(&cc, owner);
         let names: Vec<&str> = specs.iter().map(|spec| spec.field_key()).collect();

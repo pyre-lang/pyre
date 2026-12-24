@@ -706,6 +706,48 @@ pub unsafe fn object_gcarray_slice<'a, T>(word: i64) -> &'a [T] {
     unsafe { std::slice::from_raw_parts(items, len) }
 }
 
+/// Address of the items of the fixed-size list behind one residual `Ref` word.
+///
+/// A `[T; N]` local is a fixed-size list (`rlist.py` `FixedSizeListRepr`), so
+/// the word is the address of a length-prefixed `GcArray`, not of item 0. The
+/// items start at the first offset past the length header that is aligned for
+/// `T`.
+///
+/// # Panics
+/// Panics if the header is not `N`: the word is then not such a list, and the
+/// callee would read or write outside the items.
+///
+/// # Safety
+/// `word` is a pointer to that layout.
+unsafe fn fixed_list_items<T, const N: usize>(word: i64) -> *mut [T; N] {
+    let len = unsafe { *(word as usize as *const usize) };
+    assert_eq!(
+        len, N,
+        "residual argument is not a fixed-size list of {N} items"
+    );
+    let base = std::mem::size_of::<usize>().next_multiple_of(std::mem::align_of::<T>());
+    (word as usize + base) as *mut [T; N]
+}
+
+/// Rebuild a `&[T; N]` argument from one residual `Ref` word
+/// ([`fixed_list_items`]).
+///
+/// # Safety
+/// `word` is a pointer to a fixed-size list whose items of type `T` are live
+/// for `'a`.
+pub unsafe fn fixed_list_ref<'a, T, const N: usize>(word: i64) -> &'a [T; N] {
+    unsafe { &*fixed_list_items(word) }
+}
+
+/// Rebuild a `&mut [T; N]` argument from one residual `Ref` word
+/// ([`fixed_list_items`]).
+///
+/// # Safety
+/// As [`fixed_list_ref`], and nothing else accesses the items during `'a`.
+pub unsafe fn fixed_list_mut<'a, T, const N: usize>(word: i64) -> &'a mut [T; N] {
+    unsafe { &mut *fixed_list_items(word) }
+}
+
 /// Bytes of the rstr `STR` word `word`, via the reader installed by
 /// [`set_rstr_payload_reader`].
 ///
@@ -1171,5 +1213,27 @@ mod residual_word_pack_tests {
         );
         let got = unsafe { residual_word_to_value::<i64>(word) };
         assert_eq!(got, -1);
+    }
+}
+
+#[cfg(test)]
+mod fixed_list_tests {
+    use super::{fixed_list_mut, fixed_list_ref};
+
+    #[test]
+    fn a_fixed_list_argument_starts_after_the_length_header() {
+        let mut block = [3i64, 10, 11, 12];
+        let word = block.as_mut_ptr() as i64;
+        assert_eq!(unsafe { fixed_list_ref::<i64, 3>(word) }, &[10, 11, 12]);
+        let items = unsafe { fixed_list_mut::<i64, 3>(word) };
+        items[0] = 7;
+        assert_eq!(block, [3, 7, 11, 12]);
+    }
+
+    #[test]
+    #[should_panic(expected = "not a fixed-size list of 2 items")]
+    fn a_fixed_list_argument_with_another_length_is_refused() {
+        let mut block = [3i64, 10, 11, 12];
+        unsafe { fixed_list_ref::<i64, 2>(block.as_mut_ptr() as i64) };
     }
 }

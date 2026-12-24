@@ -1,4 +1,4 @@
-# pyre-check: pypy-diverges: pins heap-type special-attr deletes as TypeError "cannot delete '__bases__' attribute of type 'D'"; pypy3 raises AttributeError "cannot delete '__bases__' attribute of immutable type 'D'"
+# pyre-check: pypy-diverges[AttributeError]: pins heap-type special-attr deletes as TypeError "cannot delete '__bases__' attribute of type 'D'"; pypy3 raises AttributeError "cannot delete '__bases__' attribute of immutable type 'D'"
 # CPython-suite gap: test_type checks that some special type attributes
 # cannot be deleted, without pinning the "of type" versus "immutable type"
 # wording or the getset `__delete__` path.

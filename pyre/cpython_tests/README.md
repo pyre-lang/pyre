@@ -36,6 +36,12 @@ pyre's plain-Python runner convention (no pytest / RPython dependency).
   regression and fails CI. The default gate runs only the `PASS` subset (for CI
   budget), so newly-passing modules surface under `--strict-baseline`, `--full`,
   or `--update-baseline`, which also run the non-`PASS` modules.
+- **Rows and modules match.** The gate fails on a baseline row whose module is
+  not in `lib-python/3/test`, and on a module that has no row and is in neither
+  `KNOWN_SKIPS` nor `PLATFORM_GATED`. A package in `SPLIT_PACKAGES` has one row
+  per submodule. A row may carry `"ran": {"dynasm": N}`; a `PASS` that runs
+  fewer than N tests is then a regression. `--report` writes the count of each
+  module.
 
 ## Usage
 
@@ -104,8 +110,8 @@ before any test, a denied resource, or a suite whose every case was skipped).
 
 ## Current state and backlog (Phase 0)
 
-The baseline records **262 `PASS`**, 27 `IMPORTERROR`, 61 `SKIP`,
-69 `FAIL`, 7 `CRASH`, and 7 `TIMEOUT` (433 recorded rows, stdlib 3.14.6). These are a
+The baseline records **295 `PASS`**, 18 `IMPORTERROR`, 61 `SKIP`,
+48 `FAIL`, 5 `CRASH`, and 9 `TIMEOUT` (436 recorded rows). These are a
 snapshot counted from `baseline.json`, which is the authority when they disagree.
 `IMPORTERROR` here means unittest never printed a summary — many of those
 labels are stale (the modules now import and run). Re-measure with

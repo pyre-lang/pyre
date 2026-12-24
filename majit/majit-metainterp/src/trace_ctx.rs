@@ -11185,8 +11185,9 @@ mod tests {
     /// the next getfield_vable cache-hit sanity check
     /// (`_opimpl_getfield_gc_any_pureornot`).
     #[test]
-    fn nonstandard_vable_setfield_writes_live_then_getfield_matches() {
-        let mut storage = [-1i64; 4];
+    fn nonstandard_vable_stores_write_live_then_reads_match() {
+        let mut array = [0i64; 4];
+        let mut storage = [-1i64, array.as_mut_ptr() as i64];
         let ptr = storage.as_mut_ptr() as i64;
         let cpu = LiveMemTestCpu;
         let mut recorder = Trace::new();
@@ -11212,7 +11213,6 @@ mod tests {
             "do_setfield_gc must write live last_instr so the next \
              getfield_vable cache-hit sanity load matches the heapcache"
         );
-
         let (got, live) = ctx.vable_getfield_int_checked(
             nonstandard,
             crate::cpu::default_cpu().as_ref(),
@@ -11220,51 +11220,21 @@ mod tests {
             ptr,
             fd,
         );
-        assert_eq!(got, new_val);
-        assert_eq!(live, Some(Value::Int(0)));
-        assert_eq!(storage[0], 0);
-    }
+        assert_eq!((got, live), (new_val, Some(Value::Int(0))));
 
-    /// `_opimpl_setarrayitem_gc_any` (pyjitpl.py) executes the store via
-    /// `execute_and_record` / `do_setarrayitem_gc` (executor.py). A
-    /// nonstandard setarrayitem_vable that only heapcaches locals[0]
-    /// while live memory still holds the constructor's 0 leaves
-    /// unique look-inside of LOAD_FAST reading a null slot.
-    #[test]
-    fn nonstandard_vable_setarrayitem_writes_live_then_getarrayitem_matches() {
-        let mut array = [0i64; 4];
-        let mut vable = [0usize; 1];
-        vable[0] = array.as_mut_ptr() as usize;
-        let vable_ptr = vable.as_mut_ptr() as i64;
-        let cpu = LiveMemTestCpu;
-        let mut recorder = Trace::new();
-        let vable_op = recorder.record_input_arg(Type::Ref);
-        let mut ctx = TraceCtx::new(
-            recorder,
-            0,
-            std::sync::Arc::new(crate::MetaInterpStaticData::new()),
-        );
-        ctx.set_cpu(Some(&cpu));
-        ctx.set_opref_concrete(vable_op, Value::Ref(majit_ir::GcRef(vable_ptr as usize)));
-
-        let fd = majit_ir::make_field_descr(0, 8, Type::Ref, majit_ir::ArrayFlag::Pointer);
+        let array_fd = majit_ir::make_field_descr_full(1, 8, 8, Type::Ref, false);
         let adesc = majit_ir::make_array_descr(0, 8, Type::Int);
-        let nonstandard = decide_nonstandard(&mut ctx, vable_op, &fd);
-        assert!(
-            nonstandard,
-            "no virtualizable_boxes: the store is a heap SETARRAYITEM_GC"
-        );
         let index = ctx.const_int(0);
-        let new_val = ctx.const_int(42);
+        let item = ctx.const_int(42);
         ctx.vable_setarrayitem_checked(
             nonstandard,
             0,
-            vable_op,
+            vable,
             index,
             0,
-            fd.clone(),
-            adesc.clone(),
-            new_val,
+            array_fd,
+            adesc,
+            item,
             Value::Int(42),
             false,
         );

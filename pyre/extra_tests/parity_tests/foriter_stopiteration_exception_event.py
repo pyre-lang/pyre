@@ -3,7 +3,7 @@
 # Python-level `__next__` while a tracer is installed.  A runtime that
 # swallowed that StopIteration without reporting it would pass the whole
 # module.
-# pyre-check: pypy-diverges: SEND reports StopIteration in the yield-from frame only for a generator or coroutine delegate; pypy3 also reports a Python __next__ iterator and AsyncGenASend
+# pyre-check: pypy-diverges[AssertionError]: SEND reports StopIteration in the yield-from frame only for a generator or coroutine delegate; pypy3 also reports a Python __next__ iterator and AsyncGenASend
 #
 # parity-tests reason: FOR_ITER's exhaustion arm catches the StopIteration and
 # jumps, so the consuming frame never dispatches it and never reaches the

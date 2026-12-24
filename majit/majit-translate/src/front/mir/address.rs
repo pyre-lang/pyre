@@ -413,21 +413,27 @@ pub(in crate::front::mir) fn residual_shared_ref_arg_kind(
 
 /// Host publication for a residual dict key taken as the lltype word.
 ///
-/// `register_rdict_key_word_inst` binds these three FunDecl paths to
+/// `register_rdict_key_word_inst` binds these four FunDecl paths to
 /// `ll_dict_hash_of_word` / `ll_dict_lookup_trampoline_word` /
+/// `ll_dict_lookup_store_trampoline_word` /
 /// `ll_dict_contains_trampoline_word`, which take `K` by value
-/// (`rordereddict.py` `ll_dict_lookup` / `d.keyhash(key)`). One-word
-/// keys (i64, BytesKey / StrKey / ObjectKey / IdentityKey as Ptr(STR)
-/// / OBJECTPTR) use that ABI. `register_rdict_key_by_address_inst`
-/// keeps the `&K` pointer ABI for a two-word key (`IdentitySetKey`).
-/// A generic residual `&i64` (`ResidualSlot` for `&T`) is not this.
+/// (`rordereddict.py` `ll_dict_lookup` / `d.keyhash(key)`). A path
+/// missing here passes the address of the key where the word is read, and
+/// the lookup misses every key. One-word keys (i64, BytesKey / StrKey /
+/// ObjectKey / IdentityKey as Ptr(STR) / OBJECTPTR) use that ABI.
+/// `register_rdict_key_by_address_inst` keeps the `&K` pointer ABI for a
+/// two-word key (`IdentitySetKey`). A generic residual `&i64`
+/// (`ResidualSlot` for `&T`) is not this.
 fn residual_word_key_callee(fd: &FunDecl) -> bool {
     let path = fd.item_meta.name_path_str();
     let leaf = path.rsplit("::").next().unwrap_or(path);
     let leaf = leaf.split("__spec_").next().unwrap_or(leaf);
     matches!(
         leaf,
-        "ll_dict_hash_of" | "ll_dict_lookup_trampoline" | "ll_dict_contains_trampoline"
+        "ll_dict_hash_of"
+            | "ll_dict_lookup_trampoline"
+            | "ll_dict_lookup_store_trampoline"
+            | "ll_dict_contains_trampoline"
     )
 }
 

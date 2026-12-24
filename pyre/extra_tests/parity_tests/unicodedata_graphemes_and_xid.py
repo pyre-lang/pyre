@@ -1,5 +1,5 @@
 # pyre-check: requires-modules=unicodedata
-# pyre-check: pypy-diverges: pypy3 implements 3.11, which has none of these 3.15 unicodedata additions
+# pyre-check: pypy-diverges[AttributeError]: pypy3 implements 3.11, which has none of these 3.15 unicodedata additions
 # CPython-suite gap: test_unicodedata covers isxidstart/iter_graphemes separately;
 # this fixture pins the combined 3.15 module-level surface.
 # parity-tests reason: 3.15 adds unicodedata.isxidstart/isxidcontinue,

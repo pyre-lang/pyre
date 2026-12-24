@@ -4501,147 +4501,195 @@ fn eval_const_int_array_empty_array_unsize_is_empty() {
     );
 }
 
-fn trait_assoc_slice_is_empty_artifact(items: &[i64]) -> Llbc {
+/// `rgc.py` `copy_struct_item` over a two-field item: one
+/// `if !<impl>::OFFSETS.is_empty() { barrier() }` per field, each through
+/// the reborrow rustc emits (`_t = OFFSETS; _r = &*_t; is_empty(_r)`).
+fn copy_two_fields_artifact(key: &[i64], value: &[i64]) -> Llbc {
     let slice_ty = usize_slice_ty();
     let bool_ty = serde_json::json!({"Scalar": "Bool"});
-    let path = ["fixture", "<Impl>", "OFFSETS"];
-    let tref = serde_json::json!({
-        "kind": {
-            "TraitImpl": {
-                "id": 0,
-                "generics": empty_generics()
-            }
-        }
-    });
+    let unit_ty = serde_json::json!({"Adt": {"builtin": "Tuple", "generics": {"types": []}}});
+    let place = |local: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": local}, "ty": ty});
+    let block = |statements: Vec<serde_json::Value>, terminator: serde_json::Value| {
+        serde_json::json!({
+            "statements": statements,
+            "kind": "Regular",
+            "terminator": {"span": span_json(), "kind": terminator}
+        })
+    };
+    let assign = |dest: u64, rvalue: serde_json::Value| {
+        serde_json::json!({
+            "span": span_json(),
+            "kind": {"Assign": [place(dest, &slice_ty), rvalue]}
+        })
+    };
+    let call = |fun: u64, args: Vec<serde_json::Value>, dest: serde_json::Value, target: u64| {
+        serde_json::json!({"Call": {
+            "call": {
+                "func": {"Regular": {"kind": {"Fun": fun}, "generics": empty_generics()}},
+                "args": args
+            },
+            "dest": dest,
+            "target": target,
+            "on_unwind": 7
+        }})
+    };
+    // `[is_empty(OFFSETS of impl), switch, barrier]` starting at `at`.
+    let field = |at: u64, impl_id: u64, barrier: u64| {
+        let tref = serde_json::json!({
+            "kind": {"TraitImpl": {"id": impl_id, "generics": empty_generics()}}
+        });
+        [
+            block(
+                vec![
+                    assign(
+                        1,
+                        serde_json::json!({"Use": [
+                            {"Const": [{"TraitConst": [tref, 0]}, slice_ty]}, "No"
+                        ]}),
+                    ),
+                    assign(
+                        2,
+                        serde_json::json!({"Ref": {
+                            "place": {
+                                "kind": {"Projection": [place(1, &slice_ty), "Deref"]},
+                                "ty": {"Slice": [usize_ty(), null]}
+                            },
+                            "kind": "Shared",
+                            "ptr_metadata": "None"
+                        }}),
+                    ),
+                ],
+                call(
+                    3,
+                    vec![serde_json::json!({"Move": place(2, &slice_ty)})],
+                    place(3, &bool_ty),
+                    at + 1,
+                ),
+            ),
+            block(
+                vec![],
+                serde_json::json!({"Switch": {
+                    "discr": {"Move": place(3, &bool_ty)},
+                    "targets": {"If": [at + 3, at + 2]}
+                }}),
+            ),
+            block(vec![], call(barrier, vec![], place(4, &unit_ty), at + 3)),
+        ]
+    };
+    let mut body = Vec::new();
+    body.extend(field(0, 0, 4));
+    body.extend(field(3, 1, 5));
+    body.push(block(
+        vec![serde_json::json!({
+            "span": span_json(),
+            "kind": {"Assign": [place(0, &unit_ty), {"Aggregate": ["Tuple", []]}]}
+        })],
+        serde_json::json!("Return"),
+    ));
+    body.push(block(vec![], serde_json::json!("UnwindResume")));
     let reader = serde_json::json!({
         "def_id": 0,
-        "item_meta": item_meta_json(&["fixture", "offsets_is_empty"], "", true),
-        "signature": {"is_unsafe": false, "inputs": [], "output": bool_ty},
+        "item_meta": item_meta_json(&["fixture", "copy_two_fields"], "", true),
+        "signature": {"is_unsafe": false, "inputs": [], "output": unit_ty},
         "body": {"Unstructured": {
             "span": span_json(),
             "locals": {"arg_count": 0, "locals": [
-                {"index": 0, "name": null, "span": span_json(), "ty": bool_ty},
-                {"index": 1, "name": null, "span": span_json(), "ty": slice_ty}
+                {"index": 0, "name": null, "span": span_json(), "ty": unit_ty},
+                {"index": 1, "name": null, "span": span_json(), "ty": slice_ty},
+                {"index": 2, "name": null, "span": span_json(), "ty": slice_ty},
+                {"index": 3, "name": null, "span": span_json(), "ty": bool_ty},
+                {"index": 4, "name": null, "span": span_json(), "ty": unit_ty}
             ]},
-            "body": [
-                {
-                    "statements": [{
-                        "span": span_json(),
-                        "kind": {"Assign": [
-                            {"kind": {"Local": 1}, "ty": slice_ty},
-                            {"Use": [{"Const": [
-                                {"TraitConst": [tref, 0]},
-                                slice_ty
-                            ]}, "No"]}
-                        ]}
-                    }],
-                    "kind": "Regular",
-                    "terminator": {"span": span_json(), "kind": {"Call": {
-                        "call": {
-                            "func": {"Regular": {
-                                "kind": {"Fun": 2},
-                                "generics": empty_generics()
-                            }},
-                            "args": [{"Move": {"kind": {"Local": 1}, "ty": slice_ty}}]
-                        },
-                        "dest": {"kind": {"Local": 0}, "ty": bool_ty},
-                        "target": 2,
-                        "on_unwind": 1
-                    }}}
-                },
-                {
-                    "statements": [],
-                    "kind": "Regular",
-                    "terminator": {"span": span_json(), "kind": "UnwindResume"}
-                },
-                {
-                    "statements": [],
-                    "kind": "Regular",
-                    "terminator": {"span": span_json(), "kind": "Return"}
-                }
-            ]
+            "body": body
         }}
     });
-    let mut init = init_fun(1, &path, array_unsize_init_body(items));
-    init["signature"]["output"] = slice_ty.clone();
-    let is_empty = serde_json::json!({
-        "def_id": 2,
-        "item_meta": item_meta_json(&["core", "slice", "<Impl>", "is_empty"], "", false),
-        "signature": {
-            "is_unsafe": false,
-            "inputs": [slice_ty],
-            "output": bool_ty
-        },
-        "body": "Opaque"
-    });
-    let mut global = named_const_global(1, &path, "", true, "NamedConst", 1);
-    global["ty"] = slice_ty.clone();
+    let opaque =
+        |def_id: u64, path: &[&str], inputs: serde_json::Value, output: &serde_json::Value| {
+            serde_json::json!({
+                "def_id": def_id,
+                "item_meta": item_meta_json(path, "", false),
+                "signature": {"is_unsafe": false, "inputs": inputs, "output": output},
+                "body": "Opaque"
+            })
+        };
+    let is_empty = opaque(
+        3,
+        &["core", "slice", "<Impl>", "is_empty"],
+        serde_json::json!([slice_ty]),
+        &bool_ty,
+    );
+    let offsets = |def_id: u64, owner: &str, items: &[i64]| {
+        let path = ["fixture", owner, "OFFSETS"];
+        let mut init = init_fun(def_id, &path, array_unsize_init_body(items));
+        init["signature"]["output"] = slice_ty.clone();
+        let mut global = named_const_global(def_id, &path, "", true, "NamedConst", def_id);
+        global["ty"] = slice_ty.clone();
+        (init, global)
+    };
+    let (key_init, key_global) = offsets(1, "Key", key);
+    let (value_init, value_global) = offsets(2, "Value", value);
+    let trait_impl = |def_id: u64, global: u64| {
+        serde_json::json!({
+            "def_id": def_id,
+            "impl_trait": {"id": 0, "generics": {
+                "regions": [], "types": [slice_ty], "const_generics": [], "trait_refs": []
+            }},
+            "consts": [{"id": global}]
+        })
+    };
     let file = serde_json::json!({
         "charon_version": "0.1.201",
         "has_errors": false,
         "translated": {
             "crate_name": "fixture",
             "type_decls": [],
-            "fun_decls": [reader, init, is_empty],
-            "global_decls": [null, global],
+            "fun_decls": [
+                reader,
+                key_init,
+                value_init,
+                is_empty,
+                opaque(4, &["fixture", "key_barrier"], serde_json::json!([]), &unit_ty),
+                opaque(5, &["fixture", "value_barrier"], serde_json::json!([]), &unit_ty)
+            ],
+            "global_decls": [null, key_global, value_global],
             "trait_decls": [],
-            "trait_impls": [{
-                "def_id": 0,
-                "impl_trait": {
-                    "id": 0,
-                    "generics": {
-                        "regions": [],
-                        "types": [slice_ty],
-                        "const_generics": [],
-                        "trait_refs": []
-                    }
-                },
-                "consts": [{"id": 1}]
-            }]
+            "trait_impls": [trait_impl(0, 1), trait_impl(1, 2)]
         }
     });
-    Llbc::from_slice(file.to_string().as_bytes())
-        .expect("trait-assoc slice is_empty fixture parses")
+    Llbc::from_slice(file.to_string().as_bytes()).expect("copy_two_fields fixture parses")
 }
 
-fn graph_calls_slice_is_empty(graph: &crate::model::FunctionGraph) -> bool {
-    graph.blocks.iter().any(|block| {
-        block.operations.iter().any(|op| {
-            matches!(
-                &op.kind,
+/// The field types are known at specialisation (`rgc.py`
+/// `copy_struct_item` is `@specialize.ll`), so each `is_empty` is a
+/// constant and its branch folds: only a field with offsets keeps its
+/// barrier, with no length read and no switch.
+#[test]
+fn trait_const_offsets_is_empty_folds_the_barrier_branch() {
+    for (key, value, kept) in [
+        (&[0][..], &[][..], "key_barrier"),
+        (&[][..], &[0][..], "value_barrier"),
+    ] {
+        let llbc = copy_two_fields_artifact(key, value);
+        let graph = crate::test_support::lower_function(&llbc, "copy_two_fields")
+            .expect("copy_two_fields lowers");
+        let calls: Vec<&str> = graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .filter_map(|op| match &op.kind {
                 OpKind::Call {
                     target: CallTarget::FunctionPath { segments, .. },
                     ..
-                } if segments.iter().any(|s| s == "is_empty")
-            )
-        })
-    })
-}
-
-#[test]
-fn trait_assoc_const_usize_slice_is_empty_lowers() {
-    let llbc = trait_assoc_slice_is_empty_artifact(&[0]);
-    let graph = crate::test_support::lower_function(&llbc, "offsets_is_empty")
-        .expect("TraitConst &[usize] is_empty lowers");
-    assert!(
-        folded_uints(&graph).contains(&1),
-        "selected impl slice length is 1, got {graph:?}"
-    );
-    assert!(
-        !graph_calls_slice_is_empty(&graph),
-        "is_empty must use the pair length, got {graph:?}"
-    );
-}
-
-#[test]
-fn trait_assoc_const_empty_usize_slice_is_empty_lowers() {
-    let llbc = trait_assoc_slice_is_empty_artifact(&[]);
-    let graph = crate::test_support::lower_function(&llbc, "offsets_is_empty")
-        .expect("empty TraitConst &[usize] is_empty lowers");
-    assert!(
-        !graph_calls_slice_is_empty(&graph),
-        "empty associated slice is_empty must not residualize, got {graph:?}"
-    );
+                } => segments.last().map(String::as_str),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(calls, [kept], "one barrier, got {graph:?}");
+        assert!(
+            graph.blocks.iter().all(|block| block.exitswitch.is_none()),
+            "both branches fold, got {graph:?}"
+        );
+    }
 }
 
 #[test]

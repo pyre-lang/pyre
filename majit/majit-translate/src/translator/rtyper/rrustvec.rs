@@ -2378,97 +2378,67 @@ mod tests {
         assert_eq!(ops.ops[0].args.len(), 3);
     }
 
-    /// `PtrRepr.rtype_getattr` (rptr.py): `getfield` of the header `len`.
+    /// `PtrRepr.rtype_getattr` (rptr.py): `getfield` of the header `len`,
+    /// and of `ptr` with the items pointer as result (`rlist.py` `ll_items`).
     #[test]
     fn rtype_getattr_len_emits_getfield() {
         use crate::annotator::model::{SomeInteger, SomeRustVec};
         use crate::flowspace::model::{Constant, Variable};
+        use crate::translator::rtyper::llannotation::lltype_to_annotation;
         use crate::translator::rtyper::rint::signed_repr;
 
         let (_ann, rtyper) = setup_rtyper();
-        let r_signed = signed_repr();
-        let v_vec = Variable::new();
         let r_vec_ty = rust_vec_repr(&rtyper, VecItemKind::Int);
-        v_vec.set_concretetype(Some(r_vec_ty.lowleveltype().clone()));
-        let (hop, llops, r) = rust_vec_hop(
-            &rtyper,
-            "getattr",
-            vec![
-                Hlvalue::Variable(v_vec),
-                Hlvalue::Constant(Constant::with_concretetype(
-                    ConstValue::byte_str("len"),
-                    LowLevelType::Void,
-                )),
-            ],
-        );
-        hop.args_s.borrow_mut().extend([
-            SomeValue::RustVec(SomeRustVec::for_kind(VecItemKind::Int)),
-            const_string_annotation("len"),
-        ]);
-        hop.args_r.borrow_mut().extend([
-            Some(r.clone()),
-            Some(crate::translator::rtyper::rmodel::impossible_repr() as Arc<dyn Repr>),
-        ]);
-        *hop.s_result.borrow_mut() = Some(SomeValue::Integer(SomeInteger::new(false, false)));
-        *hop.r_result.borrow_mut() = Some(r_signed);
-        let result = r.rtype_getattr(&hop).unwrap().unwrap();
-        assert!(matches!(result, Hlvalue::Variable(_)));
-        let ops = llops.borrow();
-        assert_eq!(ops.ops.len(), 1);
-        assert_eq!(ops.ops[0].opname, "getfield");
-        assert_eq!(ops.ops[0].args.len(), 2);
-    }
-
-    /// `PtrRepr.rtype_getattr` (rptr.py): `getfield` of the header `ptr`
-    /// (`rlist.py` `ll_items`). Result lltype is the items pointer.
-    #[test]
-    fn rtype_getattr_ptr_emits_getfield() {
-        use crate::annotator::model::SomeRustVec;
-        use crate::flowspace::model::{Constant, Variable};
-        use crate::translator::rtyper::llannotation::lltype_to_annotation;
-
-        let (_ann, rtyper) = setup_rtyper();
-        let v_vec = Variable::new();
-        let r_vec_ty = rust_vec_repr(&rtyper, VecItemKind::Int);
-        v_vec.set_concretetype(Some(r_vec_ty.lowleveltype().clone()));
         let ptr_ty = rust_vec_ptr_lltype(r_vec_ty.lowleveltype())
             .cloned()
             .expect("RustVec header declares ptr");
-        let (hop, llops, r) = rust_vec_hop(
-            &rtyper,
-            "getattr",
-            vec![
-                Hlvalue::Variable(v_vec),
-                Hlvalue::Constant(Constant::with_concretetype(
-                    ConstValue::byte_str("ptr"),
-                    LowLevelType::Void,
-                )),
-            ],
-        );
-        hop.args_s.borrow_mut().extend([
-            SomeValue::RustVec(SomeRustVec::for_kind(VecItemKind::Int)),
-            const_string_annotation("ptr"),
-        ]);
-        hop.args_r.borrow_mut().extend([
-            Some(r.clone()),
-            Some(crate::translator::rtyper::rmodel::impossible_repr() as Arc<dyn Repr>),
-        ]);
-        *hop.s_result.borrow_mut() = Some(lltype_to_annotation(ptr_ty.clone()));
-        let result = r.rtype_getattr(&hop).unwrap().unwrap();
-        assert!(matches!(result, Hlvalue::Variable(_)));
-        let ops = llops.borrow();
-        assert_eq!(ops.ops.len(), 1);
-        assert_eq!(ops.ops[0].opname, "getfield");
-        assert_eq!(ops.ops[0].args.len(), 2);
-        match &ops.ops[0].result {
-            Hlvalue::Variable(var) => {
-                assert_eq!(
-                    var.concretetype().as_ref(),
-                    Some(&ptr_ty),
-                    "getfield result lltype is the ptr field"
-                );
+        let s_len = SomeValue::Integer(SomeInteger::new(false, false));
+        for (field, s_result, r_result, result_ty) in [
+            ("len", s_len, Some(signed_repr()), None),
+            (
+                "ptr",
+                lltype_to_annotation(ptr_ty.clone()),
+                None,
+                Some(ptr_ty),
+            ),
+        ] {
+            let v_vec = Variable::new();
+            v_vec.set_concretetype(Some(r_vec_ty.lowleveltype().clone()));
+            let (hop, llops, r) = rust_vec_hop(
+                &rtyper,
+                "getattr",
+                vec![
+                    Hlvalue::Variable(v_vec),
+                    Hlvalue::Constant(Constant::with_concretetype(
+                        ConstValue::byte_str(field),
+                        LowLevelType::Void,
+                    )),
+                ],
+            );
+            hop.args_s.borrow_mut().extend([
+                SomeValue::RustVec(SomeRustVec::for_kind(VecItemKind::Int)),
+                const_string_annotation(field),
+            ]);
+            hop.args_r.borrow_mut().extend([
+                Some(r.clone()),
+                Some(crate::translator::rtyper::rmodel::impossible_repr() as Arc<dyn Repr>),
+            ]);
+            *hop.s_result.borrow_mut() = Some(s_result);
+            if let Some(r_result) = r_result {
+                *hop.r_result.borrow_mut() = Some(r_result);
             }
-            other => panic!("expected Variable getfield result, got {other:?}"),
+            let result = r.rtype_getattr(&hop).unwrap().unwrap();
+            let ops = llops.borrow();
+            assert_eq!(ops.ops.len(), 1, "{field}");
+            assert_eq!(ops.ops[0].opname, "getfield", "{field}");
+            assert_eq!(ops.ops[0].args.len(), 2, "{field}");
+            assert_eq!(result, ops.ops[0].result, "{field}");
+            let Hlvalue::Variable(result) = result else {
+                panic!("{field}: getfield result is a Variable");
+            };
+            if result_ty.is_some() {
+                assert_eq!(result.concretetype(), result_ty, "{field}");
+            }
         }
     }
 

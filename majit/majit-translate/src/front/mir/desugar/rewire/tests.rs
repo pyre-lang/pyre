@@ -2755,44 +2755,31 @@ fn tagged_int_option_field_from_tuple_item_none_is_tag_zero() {
         raw: false,
     };
     super::emit_aggregate_ctor(&mut graph, block, &ctor, &[roots, item]).expect("ctor");
-    let is_const_int_zero =
-        |stored: &Variable| {
-            graph.blocks.iter().flat_map(|b| &b.operations).any(|op| {
-                op.result.as_ref() == Some(stored) && matches!(op.kind, OpKind::ConstInt(0))
-            })
-        };
-    let writes: Vec<_> = graph.blocks[block.0]
-        .operations
-        .iter()
-        .filter_map(|op| match &op.kind {
+    let ops = &graph.blocks[block.0].operations;
+    for (name, field_ty) in [
+        ("arg_slot.__discriminant", ValueType::Int),
+        ("arg_slot", ValueType::Unsigned),
+    ] {
+        let stored = ops.iter().find_map(|op| match &op.kind {
             OpKind::FieldWrite {
                 field,
                 ty,
                 value: LinkArg::Value(stored),
                 ..
-            } => Some((field.name.clone(), ty.clone(), stored.clone())),
+            } if field.name == name && *ty == field_ty => Some(stored),
             _ => None,
-        })
-        .collect();
+        });
+        assert!(
+            ops.iter().any(|op| stored.is_some()
+                && op.result.as_ref() == stored
+                && matches!(op.kind, OpKind::ConstInt(0))),
+            "{name} write is ConstInt(0): {ops:?}"
+        );
+    }
     assert!(
-        writes.iter().any(|(name, ty, stored)| {
-            name == "arg_slot.__discriminant" && *ty == ValueType::Int && is_const_int_zero(stored)
-        }),
-        "discriminant write is ConstInt(0): {writes:?}"
-    );
-    assert!(
-        writes.iter().any(|(name, ty, stored)| {
-            name == "arg_slot" && *ty == ValueType::Unsigned && is_const_int_zero(stored)
-        }),
-        "payload write is ConstInt(0): {writes:?}"
-    );
-    assert!(
-        graph.blocks[block.0].operations.iter().all(|op| {
-            !matches!(
-                &op.kind,
-                OpKind::FieldRead { field, .. } if field.name == "__pos_0"
-            )
-        }),
+        !ops.iter().any(
+            |op| matches!(&op.kind, OpKind::FieldRead { field, .. } if field.name == "__pos_0")
+        ),
         "tuple-unpacked None must not FieldRead __pos_0"
     );
 }

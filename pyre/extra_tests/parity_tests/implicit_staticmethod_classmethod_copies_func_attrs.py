@@ -1,4 +1,4 @@
-# pyre-check: pypy-diverges: pins that an implicit staticmethod copies __name__/__qualname__/__module__/__annotations__ (pypy3: AttributeError) and that a builtin bound to a subclass names the receiver (`bool.from_bytes`, `D.fromkeys`; pypy3 names the defining class)
+# pyre-check: pypy-diverges[AttributeError]: pins that an implicit staticmethod copies __name__/__qualname__/__module__/__annotations__ (pypy3: AttributeError) and that a builtin bound to a subclass names the receiver (`bool.from_bytes`, `D.fromkeys`; pypy3 names the defining class)
 # CPython-suite gap: test_descr / test_types check implicit staticmethod
 # and classmethod wrapping without pinning that the wrapper copies the
 # function's presentation attributes, including a subclass whose

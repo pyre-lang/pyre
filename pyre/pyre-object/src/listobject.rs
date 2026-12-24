@@ -3623,21 +3623,78 @@ pub unsafe fn w_list_getslice(
             )
         }
         ListStrategy::Object => {
-            let values = {
-                let list = &*(obj as *const W_ListObject);
-                let all = list.object_to_vec();
-                copy_unwrapped_range(&all, start, stop, step, length)
-            };
-            w_list_from_storage_and_strategy(
-                strategy,
-                values,
-                IntArray::empty(),
-                FloatArray::empty(),
-                BytesArray::empty(),
-                UnicodeArray::empty(),
-            )
+            if step == 1 && start >= 0 && start <= stop {
+                ll_listslice_new_object_list(obj, start as usize, (stop - start) as usize)
+            } else {
+                object_list_getslice_advanced(obj, start, step, length)
+            }
         }
     }
+}
+
+/// `listobject.py AbstractUnwrappedStrategy.getslice` for a step other than
+/// one: `subitems_w = [self._none_value] * length`, then
+/// `_fill_in_with_sliced_items`, then `from_storage_and_strategy`.
+///
+/// `ll_new_items_array` can collect, so the source array is read only after
+/// it (`l = self.unerase(w_list.lstorage)` follows the allocation). Nothing
+/// in the copy loop allocates. The header allocation does not collect, but
+/// the filled block stays pinned across it and is read back from its slot.
+///
+/// # Safety
+/// `obj` must point to an Object-strategy `W_ListObject`, and `start + i *
+/// step` must be in its range for every `i` below `length`.
+#[inline(never)]
+unsafe fn object_list_getslice_advanced(
+    obj: PyObjectRef,
+    start: i64,
+    step: i64,
+    length: i64,
+) -> PyObjectRef {
+    if length == 0 {
+        // The strategy is kept, so this is not `make_empty_list`.
+        return ll_listslice_new_object_list(obj, 0, 0);
+    }
+    let n = length as usize;
+    let _roots = crate::gc_roots::push_roots();
+    let obj_slot = _roots.pin_roots(&[obj]);
+    let block = ll_new_items_array(length) as PyObjectRef;
+    if block.is_null() {
+        return crate::PY_NULL;
+    }
+    let block_slot = _roots.pin_roots(&[block]);
+    let source = crate::gc_roots::shadow_stack_get(obj_slot) as *const W_ListObject;
+    let src_base = items_block_items_base((*source).items);
+    let dest = crate::gc_roots::shadow_stack_get(block_slot) as *mut ItemsBlock;
+    let mut index = start;
+    for i in 0..n {
+        items_block_set_ref(dest, i, *src_base.add(index as usize));
+        // The index past the last item is not formed: `step` can be any
+        // Signed.
+        if i + 1 < n {
+            index += step;
+        }
+    }
+    let result = crate::lltype::malloc_typed_managed(W_ListObject {
+        ob_header: PyObject {
+            ob_type: &LIST_TYPE as *const PyType,
+            w_class: get_instantiate(&LIST_TYPE),
+        },
+        length: AtomicUsize::new(n),
+        items: std::ptr::null_mut(),
+        strategy: ListStrategy::Object,
+        int_items: IntArray::empty(),
+        float_items: FloatArray::empty(),
+        bytes_items: BytesArray::empty(),
+        ascii_items: UnicodeArray::empty(),
+    }) as PyObjectRef;
+    if result.is_null() {
+        return crate::PY_NULL;
+    }
+    (*(result as *mut W_ListObject)).items =
+        crate::gc_roots::shadow_stack_get(block_slot) as *mut ItemsBlock;
+    list_write_barrier_impl(result, true);
+    result
 }
 
 // Integer-strategy low-level access primitives, mirroring the rlist.py
@@ -10480,6 +10537,40 @@ mod tests {
             assert_eq!(w_list_len(stepped), 3);
             assert_eq!(w_int_get_value(w_list_getitem(stepped, 0).unwrap()), 3);
             assert_eq!(w_int_get_value(w_list_getitem(stepped, 2).unwrap()), 1);
+        }
+    }
+
+    #[test]
+    fn test_object_getslice_copies_every_step() {
+        let items = [
+            crate::w_none(),
+            w_int_new(1),
+            crate::w_str_new("a"),
+            crate::w_none(),
+            w_int_new(2),
+        ];
+        let list = w_list_new_object(items.to_vec());
+        unsafe {
+            for (start, stop, step, expected) in [
+                (1, 4, 1, &[1usize, 2, 3][..]),
+                (0, 5, 2, &[0, 2, 4]),
+                (4, -1, -1, &[4, 3, 2, 1, 0]),
+                (4, 0, -2, &[4, 2]),
+                (4, 5, i64::MAX, &[4]),
+                (2, 2, 1, &[]),
+                (3, 1, 1, &[]),
+                (1, 4, -1, &[]),
+            ] {
+                let sliced = w_list_getslice(list, start, stop, step, expected.len() as i64);
+                assert_eq!(
+                    (*(sliced as *const W_ListObject)).strategy,
+                    ListStrategy::Object
+                );
+                assert_eq!(w_list_len(sliced), expected.len());
+                for (i, &source) in expected.iter().enumerate() {
+                    assert_eq!(w_list_getitem(sliced, i as i64), Some(items[source]));
+                }
+            }
         }
     }
 

@@ -2789,6 +2789,10 @@ def report_unusable_headers(errors):
             print(f"    {line}")
 
 
+# The `--synthetic-pattern` default, which selects the whole corpus.
+SYNTHETIC_PATTERN_ALL = "*.py"
+
+
 def synthetic_bench_paths(pattern):
     """The fixtures *pattern* names under [`SYNTHETIC_BENCH_DIR`]."""
     paths = sorted(Path(SYNTHETIC_BENCH_DIR).glob(pattern))
@@ -2835,7 +2839,11 @@ def check_synthetic_headers(pattern):
              for claim, line in _expected_claims(path) if not claim.strip()]
     for path, line in empty:
         print(f"{red('ERROR')}: {path} states an expectation with nothing in it: {line.strip()}")
-    if broken or broken_shape or empty:
+    nowhere = [path for path in paths
+               if set(synth_skip_backends(path)) >= set(ALL_BACKENDS)]
+    for path in nowhere:
+        print(f"{red('ERROR')}: {path} is skipped on every backend")
+    if broken or broken_shape or empty or nowhere:
         return 1
     claims = sum(len(_expected_claims(path)) for path in paths)
     print(
@@ -4282,6 +4290,8 @@ class Check:
         # uniformly.
         self.pass_count = {}
         self.fail_count = {}
+        # backend -> fixtures it skipped.
+        self.skipped = {}
         self.pyre = {}
         # backend -> frozenset of its binary's `sys.builtin_module_names`, or
         # None when the probe failed. Filled on first use by
@@ -4413,10 +4423,11 @@ class Check:
                 skips[backend] = f"no {', '.join(missing)}"
         return skips
 
-    @staticmethod
-    def _print_skip(backend, reason):
+    def _skip(self, backend, name, reason, t_cpython="-", t_pypy="-"):
         sys.stdout.write(f"    {backend:<10s}")
         print(dim(f"skip ({reason})" if reason else "skip"))
+        self.skipped.setdefault(backend, []).append(name)
+        self._append_comparison(backend, name, t_cpython, t_pypy, "skip")
 
     def _timeout_scale(self, backend):
         if backend == "dynasm" and self.args.dynasm_timeout_scale is not None:
@@ -5836,6 +5847,21 @@ class Check:
             fmt_time(f"{elapsed:.2f}"), f"({ratio} vs pypy)",
         )
 
+    def _reject_empty_reference(self, name, output, t_cpython, t_pypy):
+        """Fail a benchmark whose reference printed nothing.
+
+        The verdict is an output comparison, and a backend that also prints
+        nothing would pass it.
+        """
+        if output.strip():
+            return False
+        print(f"    {'baseline':<10s}{red('EMPTY')}  the reference printed nothing")
+        for backend in ALL_BACKENDS:
+            if self.enabled(backend):
+                self._record(backend, False, name, "empty reference output")
+                self._append_comparison(backend, name, t_cpython, t_pypy, "BASEFAIL")
+        return True
+
     # ── top-level bench entry ──
 
     def run_bench(
@@ -5890,6 +5916,8 @@ class Check:
                     self._append_comparison(backend, name, t_cpython, "-", "FAIL")
             return
         print(f"{dim('done')}  {t_pypy:.2f}s")
+        if self._reject_empty_reference(name, pypy_output, t_cpython, t_pypy):
+            return
 
         for backend, vs_cpython, vs_pypy in [
             ("dynasm", dynasm_vs_cpython, dynasm_vs_pypy),
@@ -5899,11 +5927,7 @@ class Check:
             if not self.enabled(backend):
                 continue
             if backend in skip_backends:
-                sys.stdout.write(f"    {backend:<10s}")
-                print(dim("skip"))
-                self._append_comparison(
-                    backend, name, t_cpython, t_pypy, "skip",
-                )
+                self._skip(backend, name, "", t_cpython, t_pypy)
                 continue
             if vs_cpython and cpython_code != 0:
                 sys.stdout.write(f"    {backend:<10s}")
@@ -5976,8 +6000,7 @@ class Check:
             if not self.enabled(backend):
                 continue
             if backend in skip_backends:
-                self._print_skip(backend, skip_backends[backend])
-                self._append_comparison(backend, name, "-", "-", "skip")
+                self._skip(backend, name, skip_backends[backend])
                 continue
             effective_timeout = scaled_timeout(timeout, self._timeout_scale(backend))
             sys.stdout.write(f"    {backend:<10s}")
@@ -6069,9 +6092,7 @@ class Check:
         backend = "dynasm"
         print(f"  {name}")
         if not self.enabled(backend):
-            sys.stdout.write(f"    {backend:<10s}")
-            print(dim("skip (backend not enabled)"))
-            self._append_comparison(backend, name, "-", "-", "skip")
+            self._skip(backend, name, "backend not enabled")
             return
         sys.stdout.write(f"    {backend:<10s}")
         sys.stdout.flush()
@@ -6277,7 +6298,9 @@ class Check:
         print(f"  {name}")
         # `# pyre-check: skip-platforms=` — the oracle cannot run on this host.
         if sys.platform in headers["skip_platforms"]:
-            print(f"    {dim('skip')} ({sys.platform})")
+            for backend in ALL_BACKENDS:
+                if self.enabled(backend):
+                    self._skip(backend, name, sys.platform)
             return
 
         sys.stdout.write(f"    {'cpython':<10s}")
@@ -6365,6 +6388,8 @@ class Check:
             return
         t_pypy = pypy_time
         print(f"{dim('done')}  {t_pypy:.2f}s")
+        if self._reject_empty_reference(name, pypy_output, t_cpython, t_pypy):
+            return
 
         if cpython_output is not None and cpython_output != pypy_output:
             print(f"    {'baseline':<10s}{red('WRONG')}  cpython output differs from pypy")
@@ -6411,8 +6436,7 @@ class Check:
             # restate that gap. `# pyre-check: requires-modules=` — this
             # backend's binary was built without a module the fixture imports.
             if backend in skip_backends:
-                self._print_skip(backend, skip_backends[backend])
-                self._append_comparison(backend, name, t_cpython, t_pypy, "skip")
+                self._skip(backend, name, skip_backends[backend], t_cpython, t_pypy)
                 continue
             # wasm carries no perf-ratio gate, matching `run_bench` (which has no
             # `wasm_vs_*` parameter at all): it legitimately runs a few× slower
@@ -6616,14 +6640,20 @@ class Check:
                 print(f"  {r}")
             print("─" * 53)
 
-        failed_runs = 0
-        enabled_runs = 0
-        for b in ALL_BACKENDS:
-            if not self.enabled(b):
-                continue
-            enabled_runs += 1
-            if self.fail_count.get(b, 0) > 0:
-                failed_runs += 1
+        enabled = [b for b in ALL_BACKENDS if self.enabled(b)]
+        ran = {
+            b: self.pass_count.get(b, 0) + self.fail_count.get(b, 0) for b in enabled
+        }
+        # A pattern may select only fixtures one backend skips, so there it is
+        # enough that some backend ran.
+        filtered = self.args.synthetic_pattern != SYNTHETIC_PATTERN_ALL
+        vacuous = [
+            b for b in enabled if not ran[b] and not (filtered and any(ran.values()))
+        ]
+        failed_runs = sum(
+            self.fail_count.get(b, 0) > 0 or b in vacuous for b in enabled
+        )
+        enabled_runs = len(enabled)
 
         # The jit-stats gate runs on every non-record run, so its tally is
         # reported on every non-record run — not only under --snapshot-diff,
@@ -6664,15 +6694,24 @@ class Check:
                 print(dim(f"threshold: ±{self.args.threshold}% vs baseline"))
             print()
 
-        for b in ALL_BACKENDS:
-            if not self.enabled(b):
-                continue
+        everywhere = set.intersection(*(set(self.skipped.get(b, ())) for b in enabled))
+        if everywhere:
+            print(
+                yellow("skipped by every enabled backend")
+                + f": {' '.join(sorted(everywhere))}"
+            )
+        for b in enabled:
             p = self.pass_count.get(b, 0)
             f = self.fail_count.get(b, 0)
+            skipped = f", {len(self.skipped.get(b, ()))} skipped"
             if f > 0:
-                print(f"{red('FAILED')}: {b} {f} failed, {p} passed")
+                print(f"{red('FAILED')}: {b} {f} failed, {p} passed{skipped}")
+            elif b in vacuous:
+                print(f"{red('FAILED')}: {b} ran nothing{skipped}")
+            elif not p:
+                print(f"{yellow('NOT RUN')}: {b} ran nothing{skipped}")
             else:
-                print(f"{green('ALL PASSED')}: {b} {p}/{p}")
+                print(f"{green('ALL PASSED')}: {b} {p}/{p}{skipped}")
 
         if failed_runs > 0:
             print(f"{red('FAILED')}: {failed_runs} backend run(s) failed")
@@ -6790,7 +6829,7 @@ def parse_args():
     )
     parser.add_argument(
         "--synthetic-pattern",
-        default="*.py",
+        default=SYNTHETIC_PATTERN_ALL,
         help="glob pattern under pyre/bench/synth for synthetic runs",
     )
     parser.add_argument(

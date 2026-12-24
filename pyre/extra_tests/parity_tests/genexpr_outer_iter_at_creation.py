@@ -23,7 +23,7 @@ def frames_of(exc):
     return names
 
 
-for i in range(300):
+for i in range(3000):
     try:
         make(i)
     except TypeError as e:
@@ -82,7 +82,7 @@ def run(coro):
     raise AssertionError("coroutine suspended")
 
 
-for i in range(300):
+for i in range(3000):
     try:
         run(make_async(i))
     except TypeError as e:

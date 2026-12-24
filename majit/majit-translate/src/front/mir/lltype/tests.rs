@@ -8342,9 +8342,11 @@ fn object_items_pointer_names_its_element_list() {
     );
 }
 
+/// Charon keeps `type T = *mut Class` as an Adt of the alias; the list
+/// root peels it the same way as the pointer it names.
 #[test]
 fn object_pointer_slice_names_its_element_list() {
-    use super::object_pointer_slice_list_root;
+    use super::{object_pointer_gcarray_list_root, object_pointer_slice_list_root};
 
     let object_decl = struct_decl(
         2,
@@ -8352,85 +8354,36 @@ fn object_pointer_slice_names_its_element_list() {
         empty_fields(),
         false,
     );
-    let (llbc, _) = load_handle(vec![(2, object_decl)], serde_json::json!([]), 2);
     let objptr = serde_json::json!({
         "RawPtr": [
             {"Adt": {"id": 2, "generics": {"types": []}}},
             "Mut"
         ]
     });
-    let slice = TyRef::Other(
-        serde_json::json!({
-            "Ref": ["_", {"Slice": [objptr.clone(), null]}, "Shared"]
-        })
-        .into(),
-    );
-    assert_eq!(
-        object_pointer_slice_list_root(&slice, &llbc).as_deref(),
-        Some("[PyObject]")
-    );
-    let raw = TyRef::Other(
-        (serde_json::json!({
-            "RawPtr": [{"Slice": [objptr, null]}, "Const"]
-        })
-        .into()),
-    );
-    assert_eq!(
-        object_pointer_slice_list_root(&raw, &llbc).as_deref(),
-        Some("[PyObject]")
-    );
-}
-
-/// Shared `&items` after a pop_n-like helper: Charon keeps
-/// `type T = *mut Class` as an Adt of the alias, not a top-level
-/// RawPtr. list_root peels that alias the same way
-/// `object_stored_ptr_class_root` does, so the dest is a candidate
-/// `[Class]` ListDef (`FixedSizeListRepr`).
-#[test]
-fn object_pointer_alias_slice_names_its_element_list() {
-    use super::{object_pointer_gcarray_list_root, object_pointer_slice_list_root};
-
-    let llbc = llbc_with_types(
-        "fixture",
-        vec![
-            type_decl_struct(0, &["pyobject", "PyObject"], vec![]),
-            type_decl_alias(
-                1,
-                &["pyobject", "PyObjectRef"],
-                serde_json::json!({"RawPtr": [adt_node(0), "Mut"]}),
+    let alias_decl = type_decl_alias(3, &["pyobject", "PyObjectRef"], objptr.clone());
+    let decls = vec![(2, object_decl), (3, alias_decl)];
+    let (llbc, _) = load_handle(decls, serde_json::json!([]), 2);
+    for (name, item) in [("pointer", objptr), ("alias", adt_node(3))] {
+        let slice = serde_json::json!({"Slice": [item, null]});
+        for (shape, ty) in [
+            ("&[T]", serde_json::json!({"Ref": ["_", slice, "Shared"]})),
+            (
+                "*const [T]",
+                serde_json::json!({"RawPtr": [slice, "Const"]}),
             ),
-        ],
-        vec![],
-    );
-    let alias_item = adt_node(1);
-    let slice = TyRef::Other(
-        serde_json::json!({
-            "Ref": ["_", {"Slice": [alias_item.clone(), null]}, "Shared"]
-        })
-        .into(),
-    );
-    assert_eq!(
-        object_pointer_slice_list_root(&slice, &llbc).as_deref(),
-        Some("[PyObject]"),
-        "Shared &[alias] dest names the pointee list"
-    );
-    let raw = TyRef::Other(
-        serde_json::json!({
-            "RawPtr": [{"Slice": [alias_item.clone(), null]}, "Const"]
-        })
-        .into(),
-    );
-    assert_eq!(
-        object_pointer_slice_list_root(&raw, &llbc).as_deref(),
-        Some("[PyObject]"),
-        "*const [alias] dest names the pointee list"
-    );
-    let bare = TyRef::Other(serde_json::json!({"Slice": [alias_item, null]}).into());
-    assert_eq!(
-        object_pointer_gcarray_list_root(&bare, &llbc).as_deref(),
-        Some("[PyObject]"),
-        "bare [alias] Option payload names the pointee list"
-    );
+        ] {
+            assert_eq!(
+                object_pointer_slice_list_root(&TyRef::Other(ty.into()), &llbc).as_deref(),
+                Some("[PyObject]"),
+                "{shape} of {name}"
+            );
+        }
+        assert_eq!(
+            object_pointer_gcarray_list_root(&TyRef::Other(slice.into()), &llbc).as_deref(),
+            Some("[PyObject]"),
+            "[T] of {name}"
+        );
+    }
 }
 
 /// Shared `&items` of a pop_n-like helper whose item is `H::Value`
@@ -19254,105 +19207,52 @@ fn transparent_scalar_struct_uses_inner_register_bank() {
 /// stays an address.
 #[test]
 fn linked_transparent_scalar_struct_is_its_scalar() {
-    let type_decl = serde_json::json!({
-        "def_id": 1,
-        "item_meta": {
-            "name": [{"Ident": ["fixture", 0]}, {"Ident": ["Word", 0]}],
-            "span": {"data": {
-                "file_id": 0,
-                "beg": {"line": 1, "col": 0},
-                "end": {"line": 1, "col": 16}
-            }},
-            "source_text": "struct Word(u32);",
-            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-            "is_local": true
-        },
-        "kind": {"Struct": [{
+    // The local decl does not say transparent; only the linked kind does.
+    let word = struct_decl(
+        1,
+        ident_path(&["fixture", "Word"]),
+        serde_json::json!([{
             "name": null,
-            "ty": {"Value": [7, {"Scalar": {"Integer": {"Unsigned": "U32"}}}]},
+            "ty": {"Scalar": {"Integer": {"Unsigned": "U32"}}},
             "attr_info": null
-        }]},
-        "layout": [{
-            "key": "x86_64-unknown-linux-gnu",
-            "value": {
-                "size": 4,
-                "align": 4,
-                "variant_layouts": [{"field_offsets": [0]}],
-                "repr": {"repr_algo": "Rust", "transparent": false}
-            }
-        }]
-    });
-    let file = serde_json::json!({
-        "charon_version": "0.1.201",
-        "has_errors": false,
-        "translated": {
-            "crate_name": "fixture",
-            "type_decls": [null, type_decl],
-            "fun_decls": [],
-            "global_decls": [],
-            "trait_decls": [],
-            "trait_impls": []
-        }
-    });
-    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
-    let decl = llbc.type_by_id(1).expect("Word decl");
-    assert!(
-        matches!(
-            decl.kind,
-            majit_charon_reader::ullbc::TypeDeclKind::Struct(_)
-        ),
-        "fixture is a Struct, not Opaque"
+        }]),
+        false,
     );
-    assert!(
-        !decl.published_struct_copy && !decl.is_repr_transparent(),
-        "fixture is a non-published, non-transparent Struct"
-    );
+    let (llbc, _) = load_handle(vec![(1, word)], serde_json::json!([]), 1);
+    assert!(!llbc.type_by_id(1).expect("Word decl").is_repr_transparent());
     llbc.register_transparent_scalar_kinds([(
         "fixture::Word".to_string(),
         majit_charon_reader::TransparentScalarKind::Unsigned,
     )]);
-    let adt = serde_json::json!({
-        "Adt": {"id": 1, "generics": {"types": []}}
-    });
-    let word_ty = serde_json::from_value::<super::TyRef>(serde_json::json!({
-        "Value": [8, adt.clone()]
-    }))
-    .expect("fixture TyRef parses");
-    let gc = std::collections::HashSet::new();
+    let none = std::collections::HashSet::new();
     let raw = std::collections::HashSet::new();
-    let inner = |ty: &super::TyRef| {
-        super::tyref_transparent_inner_value_type(
-            ty,
+    let word = adt_node(1);
+    for (name, ty, scalar) in [
+        ("Word", word.clone(), true),
+        (
+            "&Word",
+            serde_json::json!({"Ref": ["Erased", word, "Shared"]}),
+            true,
+        ),
+        (
+            "*const Word",
+            serde_json::json!({"RawPtr": [word, "Const"]}),
+            false,
+        ),
+    ] {
+        let ty = TyRef::Other(ty.into());
+        let inner = super::tyref_transparent_inner_value_type(
+            &ty,
             &llbc,
             no_tombstoned_leaves(),
-            &gc,
+            &none,
             &raw,
             None,
-        )
-    };
-    assert_eq!(inner(&word_ty), Some(crate::model::ValueType::Unsigned));
-
-    let ref_ty = serde_json::from_value::<super::TyRef>(serde_json::json!({
-        "Value": [9, {"Ref": ["Erased", adt.clone(), "Shared"]}]
-    }))
-    .expect("fixture Ref TyRef parses");
-    assert_eq!(inner(&ref_ty), Some(crate::model::ValueType::Unsigned));
-    assert_eq!(
-        super::tyref_to_value_type(&ref_ty, &llbc),
-        crate::model::ValueType::Unsigned,
-        "a borrow of the linked word is the same word"
-    );
-
-    let raw_ptr_ty = serde_json::from_value::<super::TyRef>(serde_json::json!({
-        "Value": [10, {"RawPtr": [adt, "Const"]}]
-    }))
-    .expect("fixture RawPtr TyRef parses");
-    assert_eq!(inner(&raw_ptr_ty), None);
-    let raw_vt = super::tyref_to_value_type(&raw_ptr_ty, &llbc);
-    assert!(
-        !matches!(raw_vt, crate::model::ValueType::Unsigned),
-        "*const Word is an address, got {raw_vt:?}"
-    );
+        );
+        assert_eq!(inner, scalar.then_some(ValueType::Unsigned), "{name}");
+        let value = tyref_to_value_type(&ty, &llbc);
+        assert_eq!(value == ValueType::Unsigned, scalar, "{name}: {value:?}");
+    }
 }
 
 /// `BuildHasherDefault<H>` is Opaque in std LLBC and has no layout.
@@ -21353,105 +21253,6 @@ fn linked_transparent_scalar_with_named_field_is_not_a_by_value_struct() {
         )
         .is_none(),
         "a linked transparent scalar is one word, not an inlined STRUCT"
-    );
-}
-
-/// A by-value named struct whose leaves include a GC pointer is still an
-/// inlined STRUCT (`heaptracker.all_fielddescrs`). `backendopt/malloc.py`
-/// materializes it only as a variant payload.
-#[test]
-fn by_value_struct_with_gc_pointer_leaf_still_inlines() {
-    let path = crate::runtime_names::artifacts::OBJECT_ULLBC;
-    let llbc = crate::test_support::load_ullbc(path);
-    let gc_struct_ids = super::harvest_declared_gc_facts(llbc).gc_struct_ids();
-    let raw_alloc =
-        crate::front::llbc_hints::harvest_alloc_flavor_raw_from_llbcs(std::slice::from_ref(llbc));
-    let tomb = no_tombstoned_leaves();
-    let td = ["int_array::IntArray", "IntArray"]
-        .into_iter()
-        .find_map(|owner| super::type_decl_by_owner_root(llbc, owner))
-        .expect("IntArray TypeDecl");
-    let ty = TyRef::Other(
-        serde_json::json!({
-            "Adt": {
-                "id": td.def_id,
-                "generics": {
-                    "regions": [],
-                    "types": [],
-                    "const_generics": [],
-                    "trait_refs": []
-                }
-            }
-        })
-        .into(),
-    );
-    assert!(
-        super::tyref_by_value_struct_decl(&ty, llbc, tomb, &gc_struct_ids, &raw_alloc, None)
-            .is_some(),
-        "a by-value named struct inlines even with a GC-pointer leaf"
-    );
-    assert!(
-        super::by_value_struct_has_gc_pointer_leaf(&ty, llbc, tomb, &gc_struct_ids, &raw_alloc),
-        "IntArray.block is a GC pointer"
-    );
-
-    let expansion = ["listobject::W_ListObject", "W_ListObject"]
-        .into_iter()
-        .find_map(|owner| {
-            match super::expand_inline_field(
-                llbc,
-                tomb,
-                &gc_struct_ids,
-                &raw_alloc,
-                &[],
-                owner,
-                "int_items",
-                None,
-            ) {
-                crate::model::InlineFieldShape::Inline(expansion) => Some(expansion),
-                _ => None,
-            }
-        })
-        .expect("owner-field int_items expands to leaves");
-    let names: Vec<&str> = expansion
-        .leaves
-        .iter()
-        .map(|leaf| leaf.field.name.as_str())
-        .collect();
-    assert!(
-        names
-            .iter()
-            .any(|name| *name == "block" || name.ends_with(".block")),
-        "int_items expands to a block leaf; names={names:?}"
-    );
-    assert!(
-        names
-            .iter()
-            .any(|name| *name == "len" || name.ends_with(".len")),
-        "int_items expands to a len leaf; names={names:?}"
-    );
-    let spec = super::InlineVariantField {
-        owner: "result::Result<IntArray,()>::Ok".to_string(),
-        owner_is_gc: true,
-        field: "__pos_0".to_string(),
-        payload_offset: 8,
-        payload_ty: ty,
-    };
-    assert!(
-        !matches!(
-            super::expand_inline_field(
-                llbc,
-                tomb,
-                &gc_struct_ids,
-                &raw_alloc,
-                std::slice::from_ref(&spec),
-                &spec.owner,
-                "__pos_0",
-                None,
-            ),
-            crate::model::InlineFieldShape::Inline(_)
-        ),
-        "variant-payload expansion still refuses a GC-pointer-leaf struct"
     );
 }
 
@@ -26229,6 +26030,29 @@ fn closure_env_capture_of_borrowed_transparent_scalar_is_the_inner_word() {
         ),
         ValueType::Unsigned,
         "closure-env getfield of a captured &Wrapper is the inner word"
+    );
+}
+
+/// A closure env that captures `&Vec` holds the container pointer, not
+/// the header words a struct-field `Vec` splits into.
+#[test]
+fn closure_env_capture_of_borrowed_vec_is_one_ref() {
+    let vec_ref = serde_json::json!({"Ref": ["Erased", {"Adt": {
+        "id": 0,
+        "generics": {"regions": [], "types": [i64_ty()], "const_generics": [], "trait_refs": []}
+    }}, "Shared"]});
+    let capture = serde_json::json!({"name": null, "ty": vec_ref, "attr_info": null});
+    let mut env = type_decl_struct(1, &["fixture", "keys_equal", "closure"], vec![capture]);
+    env["src"] = serde_json::json!({"Closure": {"info": {"kind": "Fn"}}});
+    let llbc = llbc_with_types("fixture", vec![vec_decl_json(), env], vec![]);
+    let env = llbc.type_by_id(1).expect("closure env");
+    assert!(type_decl_is_closure_env(env));
+    let borrowed = TyRef::Other(vec_ref.into());
+    let none = std::collections::HashSet::new();
+    let raw = std::collections::HashSet::new();
+    assert_eq!(
+        tyref_to_attr_value_type_for_struct_field(&borrowed, env, &llbc, &none, &raw, None),
+        ValueType::Ref(None)
     );
 }
 
@@ -37121,97 +36945,24 @@ fn collect_by_value_struct_leaves_walks_the_whole_finite_nesting() {
 /// `ExactLayout.field_offsets` (`GcStructLayout::apply_exact_layout`).
 #[test]
 fn inline_variant_struct_payload_has_exact_leaf_layout() {
-    let pair_ty = named_adt(7, vec![]);
     let unit = serde_json::json!({
         "Adt": {"builtin": "Tuple", "generics": window_empty_generics()}
     });
-    let result_ty = result_adt_node(6, pair_ty.clone(), unit.clone());
-    let result_head = serde_json::json!({
-        "id": 6,
-        "generics": {
-            "regions": [],
-            "types": [pair_ty.clone(), unit.clone()],
-            "const_generics": [],
-            "trait_refs": []
-        }
-    });
-    let pair_fields = vec![
-        serde_json::json!({"name": "a", "ty": i64_ty(), "attr_info": null}),
-        serde_json::json!({"name": "b", "ty": mut_u8_ty_json(), "attr_info": null}),
-    ];
-    let mut pair = type_decl_struct(7, &["fixture", "Pair"], pair_fields);
-    // Stage-1 walk is fail-closed on missing Charon layout.
-    pair["layout"] = serde_json::json!([{
-        "key": "",
-        "value": {
-            "size": 16,
-            "align": 8,
-            "variant_layouts": [{"field_offsets": [0, 8]}],
-            "repr": {"repr_algo": "C", "transparent": false}
-        }
-    }]);
-    let decls = vec![(6, result_enum(6)), (7, pair)];
-    let caller = serde_json::json!({
-        "def_id": 0,
-        "item_meta": window_meta(&["fixture", "ok_by_value_pair"], true),
-        "signature": {
-            "is_unsafe": true,
-            "inputs": [pair_ty.clone()],
-            "output": result_ty.clone()
-        },
-        "body": {"Unstructured": {
-            "span": window_span(),
-            "locals": {"arg_count": 1, "locals": [
-                window_local(0, &result_ty),
-                window_local(1, &pair_ty)
-            ]},
-            "body": [{
-                "statements": [{
-                    "span": window_span(),
-                    "kind": {"Assign": [
-                        window_place(serde_json::json!({"Local": 0}), &result_ty),
-                        {"Aggregate": [
-                            {"Adt": [result_head, 0, null]},
-                            [{"Move": window_place(
-                                serde_json::json!({"Local": 1}),
-                                &pair_ty
-                            )}]
-                        ]}
-                    ]}
-                }],
-                "kind": "Regular",
-                "terminator": {"span": window_span(), "kind": "Return"}
-            }]
-        }}
-    });
-    let file = serde_json::json!({
-        "charon_version": "0.1.201",
-        "has_errors": false,
-        "translated": {
-            "crate_name": "fixture",
-            "type_decls": indexed_rows(decls),
-            "fun_decls": [caller],
-            "global_decls": [],
-            "trait_decls": [],
-            "trait_impls": []
-        }
-    });
-    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
+    let llbc = ok_by_value_pair_llbc(unit, vec![]);
     let program = crate::test_support::build_semantic_program_from_llbc(&llbc)
         .expect("intern instantiated Result<Pair,()>::Ok layout");
     let sid = majit_ir::descr::StructId::from_canonical_spelling("result::Result<Pair,()>::Ok");
     let layout = program.exact_layouts.get(&sid).expect("exact Ok layout");
     assert_eq!(layout.size, Some(24));
     assert_eq!(layout.align, Some(8));
-    assert_eq!(layout.field_offsets.get("__discriminant"), Some(&0));
-    assert_eq!(layout.field_offsets.get("__pos_0.a"), Some(&8));
-    assert_eq!(layout.field_offsets.get("__pos_0.b"), Some(&16));
+    for (name, offset) in [("__discriminant", 0), ("__pos_0.a", 8), ("__pos_0.b", 16)] {
+        assert_eq!(layout.field_offsets.get(name), Some(&offset), "{name}");
+    }
     assert!(!layout.field_offsets.contains_key("__pos_0"));
     let rows = &program.struct_fields.fields["result::Result<Pair,()>::Ok"];
-    assert!(rows.iter().any(|row| row.name == "__discriminant"));
-    assert!(rows.iter().any(|row| row.name == "__pos_0"));
-    assert!(rows.iter().any(|row| row.name == "__pos_0.a"));
-    assert!(rows.iter().any(|row| row.name == "__pos_0.b"));
+    for name in ["__discriminant", "__pos_0", "__pos_0.a", "__pos_0.b"] {
+        assert!(rows.iter().any(|row| row.name == name), "{name}: {rows:?}");
+    }
 }
 
 fn ok_by_value_pair_llbc(

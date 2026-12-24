@@ -25,16 +25,20 @@ def once():
     p = P()
     p.add_argument("-x", type=argparse.FileType("xb"))
     p.add_argument("spam", type=argparse.FileType("xb"))
+    refused = False
     try:
         p.parse_args(["-x"])
     except Err:
-        pass
+        refused = True
     try:
         p.parse_args([""])
     except (Err, SystemExit, TypeError, ValueError, OSError):
         pass
+    return refused
 
 
+refused = 0
 for i in range(N):
-    once()
+    refused += once()
+assert refused == N, (refused, N)
 print("PASS")

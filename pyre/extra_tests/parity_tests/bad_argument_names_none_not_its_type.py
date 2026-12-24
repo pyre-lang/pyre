@@ -1,4 +1,4 @@
-# pyre-check: pypy-diverges: pins 3.14's argument-clinic rejection wording;
+# pyre-check: pypy-diverges[AssertionError]: pins 3.14's argument-clinic rejection wording;
 # pypy3 words each of these differently ("expected str, got NoneType object",
 # "argument 1 must be str, not <class 'NoneType'>").
 #

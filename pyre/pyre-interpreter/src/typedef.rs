@@ -27011,6 +27011,61 @@ fn bytes_count_from_index(mut arg: PyObjectRef) -> Result<Option<usize>, crate::
     Ok(Some(count as usize))
 }
 
+/// [3.15-spec] `bytearray___init___impl` sizes the storage of an exact list or
+/// tuple once and stores exact ints into it ↔ `_from_byte_sequence` always iterates.
+/// The difference shows in `bytearray.__alloc__`, and in the length left behind
+/// by an out-of-range item (measured on v3.15.0: 2 after `[1, 300]`, 1 after
+/// `iter([1, 300])`).
+///
+/// `false` leaves `target` empty for the iterable path: `arg` is no exact list
+/// or tuple, or it has an item that is no exact int.  No Python code runs here,
+/// so an `__index__` that changes the list only runs on that path.
+fn bytearray_init_from_exact_sequence(
+    target: PyObjectRef,
+    arg: PyObjectRef,
+) -> Result<bool, crate::PyError> {
+    let is_list = unsafe { pyre_object::is_exact_list(arg) };
+    if !is_list && !unsafe { pyre_object::is_exact_tuple(arg) } {
+        return Ok(false);
+    }
+    let _roots = pyre_object::gc_roots::push_roots();
+    let base = pyre_object::gc_roots::pin_roots(&[target, arg]);
+    let target = || pyre_object::gc_roots::shadow_stack_get(base);
+    let arg = || pyre_object::gc_roots::shadow_stack_get(base + 1);
+    let size = if is_list {
+        unsafe { pyre_object::w_list_len(arg()) }
+    } else {
+        unsafe { pyre_object::w_tuple_len(arg()) }
+    };
+    bytearray_resize(target(), size)?;
+    for i in 0..size {
+        // The item of an unboxed strategy is allocated here.
+        let item = if is_list {
+            unsafe { pyre_object::w_list_getitem(arg(), i as i64) }
+        } else {
+            unsafe { pyre_object::w_tuple_getitem(arg(), i as i64) }
+        };
+        if pyre_object::gc_hook::gc_alloc_failed_pending() {
+            return Err(crate::runtime_ops::fetch_memory_error());
+        }
+        let exact_int = item.filter(|&item| unsafe {
+            pyre_object::is_exact_type(item, &pyre_object::INT_TYPE)
+                || pyre_object::is_exact_type(item, &pyre_object::LONG_TYPE)
+        });
+        let Some(item) = exact_int else {
+            bytearray_resize(target(), 0)?;
+            return Ok(false);
+        };
+        let byte = unsafe { crate::baseobjspace::byte_w(item, "byte") }?;
+        if let Some(slot) =
+            unsafe { pyre_object::bytearrayobject::w_bytearray_vec_mut(target()) }.get_mut(i)
+        {
+            *slot = byte;
+        }
+    }
+    Ok(true)
+}
+
 fn bytearray_descr_init_value(
     args: &[PyObjectRef],
     mut target: PyObjectRef,
@@ -27104,16 +27159,19 @@ fn bytearray_descr_init_value(
             return Ok(pyre_object::bytearrayobject::w_bytearray_from_bytes(&data));
         }
     }
-    // CPython 3.14 bytearray___init___impl's iterable slow path appends each
+    // `bytearray___init___impl`'s iterable slow path appends each
     // converted byte directly to `self`.  This makes the initialized prefix
     // and its allocation visible if the iterator inspects the receiver, and
     // leaves that prefix in place if iteration fails.
     unsafe {
         let _roots = pyre_object::gc_roots::push_roots();
         let target_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(target);
+        let target = pyre_object::gc_roots::pin_root(target);
         let arg_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(arg);
+        let arg = pyre_object::gc_roots::pin_root(arg);
+        if bytearray_init_from_exact_sequence(target, arg)? {
+            return Ok(pyre_object::gc_roots::shadow_stack_get(target_slot));
+        }
         let it = match crate::baseobjspace::iter(pyre_object::gc_roots::shadow_stack_get(arg_slot))
         {
             Ok(it) => it,
@@ -31283,7 +31341,7 @@ fn bytearray_method_take_bytes(args: &[PyObjectRef]) -> Result<PyObjectRef, crat
             let ba = pyre_object::gc_roots::shadow_stack_get(ba_slot);
             let vec = pyre_object::bytearrayobject::w_bytearray_vec_mut(ba);
             let taken = std::mem::take(vec);
-            pyre_object::bytearrayobject::w_bytearray_reinit_empty(ba);
+            pyre_object::bytearrayobject::w_bytearray_reinit_exact(ba);
             taken
         };
         return Ok(pyre_object::bytesobject::w_bytes_from_bytes(&taken));
@@ -31294,7 +31352,14 @@ fn bytearray_method_take_bytes(args: &[PyObjectRef]) -> Result<PyObjectRef, crat
         let vec = pyre_object::bytearrayobject::w_bytearray_vec_mut(ba);
         taken.extend_from_slice(&vec[..to_take]);
         vec.drain(..to_take);
-        pyre_object::bytearrayobject::w_bytearray_sync_alloc(ba, old_size);
+        if to_take < old_size - to_take {
+            // Taking less than leaving only moves `ob_start`.
+            pyre_object::bytearrayobject::w_bytearray_advance_logical_start(ba, to_take);
+            (*(ba as *const pyre_object::bytearrayobject::W_BytearrayObject))
+                .set_length_relaxed(old_size - to_take);
+        } else {
+            pyre_object::bytearrayobject::w_bytearray_reinit_exact(ba);
+        }
     }
     Ok(pyre_object::bytesobject::w_bytes_from_bytes(&taken))
 }
@@ -31457,16 +31522,31 @@ fn bytearray_descr_reduce_ex(args: &[PyObjectRef]) -> Result<PyObjectRef, crate:
     bytearray_reduce_impl(args[0], Some(args[1]))
 }
 
+/// The storage of a bytearray is a bytes object, so its size includes
+/// `_PyBytesObject_SIZE`; an empty bytearray owns none.
+fn bytearray_storage_size(w_bytearray: PyObjectRef) -> i64 {
+    let alloc = unsafe { pyre_object::bytearrayobject::w_bytearray_capacity(w_bytearray) } as i64;
+    if alloc == 0 {
+        return 0;
+    }
+    let bytes_type = gettypeobject(&pyre_object::bytesobject::BYTES_TYPE);
+    let header = cpython_type_layout(bytes_type)
+        .expect("bytes has CPython layout metadata")
+        .0;
+    header + alloc
+}
+
+/// [3.15-spec] `bytearray_alloc` counts the bytes object that holds the
+/// storage ↔ `W_BytearrayObject.descr_alloc` answers `len(self._data)`.
 fn bytearray_descr_alloc(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
     crate::type_methods::arity_slot(args, 0)?;
-    let capacity = unsafe { pyre_object::bytearrayobject::w_bytearray_capacity(args[0]) };
-    Ok(w_int_new(capacity as i64))
+    Ok(w_int_new(bytearray_storage_size(args[0])))
 }
 
 fn bytearray_descr_sizeof(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
     crate::type_methods::arity_slot(args, 0)?;
-    // CPython 3.14 `bytearray_sizeof_impl`: `_PyObject_SIZE(Py_TYPE(self))`
-    // plus the exposed `ob_alloc` byte count.
+    // [3.15-spec] `bytearray_sizeof_impl`: `_PyObject_SIZE(Py_TYPE(self))`
+    // plus the storage ↔ PyPy has no `bytearray.__sizeof__`.
     let basicsize = cpython_type_layout(
         crate::typedef::r#type(args[0])
             .map(|tp| tp.as_ptr())
@@ -31474,8 +31554,7 @@ fn bytearray_descr_sizeof(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::Py
     )
     .expect("bytearray and its subclasses have CPython layout metadata")
     .0;
-    let alloc = unsafe { pyre_object::bytearrayobject::w_bytearray_capacity(args[0]) };
-    Ok(w_int_new(basicsize + alloc as i64))
+    Ok(w_int_new(basicsize + bytearray_storage_size(args[0])))
 }
 
 fn bytearray_descr_resize(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
@@ -31488,12 +31567,14 @@ fn bytearray_descr_resize(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::Py
             "Can only resize to positive sizes, got {size}"
         )));
     }
+    bytearray_resize(pyre_object::gc_roots::shadow_stack_get(base), size as usize)?;
+    Ok(w_none())
+}
+
+/// `PyByteArray_Resize`: the same-size fast path returns before the export
+/// check, so a live buffer only forbids an actual size change.
+fn bytearray_resize(recv: PyObjectRef, new_size: usize) -> Result<(), crate::PyError> {
     unsafe {
-        // CPython 3.14 `bytearray_resize_impl` delegates to
-        // `PyByteArray_Resize`, whose same-size fast path returns before the
-        // export check.  A live buffer only forbids an actual size change.
-        let recv = pyre_object::gc_roots::shadow_stack_get(base);
-        let new_size = size as usize;
         let old_size = pyre_object::bytearrayobject::w_bytearray_len(recv);
         if old_size != new_size {
             crate::builtins::bytearray_check_exports(recv)?;
@@ -31507,7 +31588,7 @@ fn bytearray_descr_resize(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::Py
         vec.resize(new_size, 0);
         pyre_object::bytearrayobject::w_bytearray_sync_alloc(recv, previous_size);
     }
-    Ok(w_none())
+    Ok(())
 }
 
 /// PyPy: bytearrayobject.py W_BytearrayObject.typedef
