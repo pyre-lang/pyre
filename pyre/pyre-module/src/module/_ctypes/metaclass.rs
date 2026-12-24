@@ -1932,10 +1932,12 @@ fn cfield_set(args: &[PyObjectRef]) -> PyResult {
             .as_deref()
             {
                 Some("c") => {
-                    let source = pyre_interpreter::typedef::buffer_as_bytes_like(value)?
-                        .ok_or_else(|| {
-                            pyre_interpreter::PyError::type_error("bytes-like object expected")
-                        })?;
+                    let source = pyre_object::with_roots!(obj => {
+                        pyre_interpreter::typedef::buffer_as_bytes_like(value)
+                    })?
+                    .ok_or_else(|| {
+                        pyre_interpreter::PyError::type_error("bytes-like object expected")
+                    })?;
                     // Host copy: `cdata_write` → `getdict_native` → `_obj_getdict`
                     // can collect (`char_array_set_raw`).
                     let bytes =
@@ -2932,8 +2934,9 @@ fn char_array_get_raw(args: &[PyObjectRef]) -> PyResult {
 fn char_array_set_raw(args: &[PyObjectRef]) -> PyResult {
     let mut obj = args[1];
     let value = args[2];
-    let mut source = pyre_interpreter::typedef::buffer_as_bytes_like(value)?
-        .ok_or_else(|| pyre_interpreter::PyError::type_error("bytes-like object expected"))?;
+    let mut source =
+        pyre_object::with_roots!(obj => pyre_interpreter::typedef::buffer_as_bytes_like(value))?
+            .ok_or_else(|| pyre_interpreter::PyError::type_error("bytes-like object expected"))?;
     // `cdata_len` can allocate; re-read the bytes-like payload afterwards
     // (`StringBuffer.getitem`).
     let size = pyre_object::with_roots!(obj, source => cdata::cdata_len(obj)).unwrap_or(0);

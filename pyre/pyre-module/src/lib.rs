@@ -196,26 +196,6 @@ fn register_on_load() {
     register();
 }
 
-fn hook_mini_buffer_params(obj: pyre_object::PyObjectRef) -> Option<(*mut u8, usize)> {
-    #[cfg(all(
-        feature = "host_env",
-        not(feature = "sandbox"),
-        not(target_arch = "wasm32")
-    ))]
-    {
-        module::_cffi_backend::cbuffer::mini_buffer_params(obj)
-    }
-    #[cfg(not(all(
-        feature = "host_env",
-        not(feature = "sandbox"),
-        not(target_arch = "wasm32")
-    )))]
-    {
-        let _ = obj;
-        None
-    }
-}
-
 fn hook_ctype_size_qmut(
     ptr: pyre_object::gc_hook::GCREF,
 ) -> Option<std::sync::Arc<pyre_object::quasiimmut::QuasiImmut>> {
@@ -418,7 +398,6 @@ pub fn register() {
             },
             publish_fnaddrs: publish_optional_fnaddrs,
             publish_static_ref_addrs: publish_optional_static_ref_addrs,
-            mini_buffer_params: hook_mini_buffer_params,
             cffi_finalizer_kind: hook_cffi_finalizer_kind,
             cdata_is_function_pointer: hook_cdata_is_function_pointer,
             ctype_size_qmut: hook_ctype_size_qmut,

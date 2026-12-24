@@ -674,10 +674,12 @@ fn py2reg(mut value: PyObjectRef, typ: u32) -> Result<Vec<u8>, Py2RegError> {
             // `value` names its type in the refusal below, after a call that
             // can run Python (`memoryview.release`).
             match pyre_object::with_roots!(value =>
-                pyre_interpreter::baseobjspace::simple_buffer_bytes(value))
+            pyre_interpreter::baseobjspace::simple_buffer_bytes(value).map(|view| {
+                view.map(pyre_interpreter::baseobjspace::SimpleBufferBytes::into_bytes)
+            }))
             .map_err(Py2RegError::Raised)?
             {
-                Some(view) => Ok(view.into_bytes()),
+                Some(data) => Ok(data),
                 None => Err(Py2RegError::Raised(pyre_interpreter::PyError::type_error(
                     format!(
                         "Objects of type '{}' can not be used as binary registry values",

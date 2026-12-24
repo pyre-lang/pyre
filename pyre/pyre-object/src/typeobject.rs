@@ -2451,6 +2451,21 @@ pub unsafe fn w_type_set_typedef_buffer(
     }
 }
 
+/// The `buffer_w` override of this type's instances, on its own layout
+/// typedef.
+///
+/// # Safety
+/// As [`w_type_set_typedef_buffer`].
+pub unsafe fn w_type_set_buffer_exporter(
+    obj: PyObjectRef,
+    exporter: &'static crate::buffer::BufferExporter,
+) {
+    let layout = (*(obj as *const W_TypeObject)).layout;
+    if !layout.is_null() && !(*layout).typedef.is_null() {
+        (*((*layout).typedef as *mut crate::typedef::TypeDef)).buffer_exporter = Some(exporter);
+    }
+}
+
 fn typedef_declares_buffer(w_type: PyObjectRef) -> bool {
     unsafe {
         let layout = (*(w_type as *const W_TypeObject)).layout;
@@ -2478,6 +2493,41 @@ pub unsafe fn w_type_declares_buffer(w_type: PyObjectRef) -> bool {
         }
     }
     false
+}
+
+fn typedef_buffer_exporter(w_type: PyObjectRef) -> Option<&'static crate::buffer::BufferExporter> {
+    unsafe {
+        let layout = (*(w_type as *const W_TypeObject)).layout;
+        if layout.is_null() || (*layout).typedef.is_null() {
+            return None;
+        }
+        (*(*layout).typedef).buffer_exporter
+    }
+}
+
+/// The `buffer_w` override `w_type` declares or inherits, following the same
+/// rule as [`w_type_declares_buffer`].
+///
+/// # Safety
+/// `w_type` must be a live `W_TypeObject`.
+pub unsafe fn w_type_get_buffer_exporter(
+    w_type: PyObjectRef,
+) -> Option<&'static crate::buffer::BufferExporter> {
+    if let Some(exporter) = typedef_buffer_exporter(w_type) {
+        return Some(exporter);
+    }
+    let mro = w_type_get_mro(w_type);
+    if mro.is_null() {
+        return None;
+    }
+    for &cls in (*mro).as_slice() {
+        if !cls.is_null()
+            && let Some(exporter) = typedef_buffer_exporter(cls)
+        {
+            return Some(exporter);
+        }
+    }
+    None
 }
 
 /// Whether CPython 3.14 projects a non-zero `tp_itemsize` for this PyPy

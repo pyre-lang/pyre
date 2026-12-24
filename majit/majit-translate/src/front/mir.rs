@@ -3537,7 +3537,11 @@ fn ensure_enum_variant_instance_layout(
         &std::collections::HashSet::new(),
         &std::collections::HashMap::new(),
         &std::collections::HashMap::new(),
-        &std::collections::HashMap::new(),
+        // The variant's `rbase` is the enum: `InstanceRepr.
+        // _setup_immutable_field_list` ranks its fields by the list the
+        // enum declares. This layout replaces the provider's, so it has to
+        // answer `STRUCT._immutable_field` itself.
+        &program_immutable_field_ranks(td, llbc),
         raw_alloc_flavor_structs,
         &std::collections::HashMap::new(),
         true,
@@ -13144,8 +13148,8 @@ pub(crate) use self::desugar::callee::{
 pub use self::desugar::callee::{harvest_path_for_fun_decl, registered_path_for_fun_decl};
 pub(crate) use self::desugar::rewire::{
     AggregateCtor, AggregateShape, emit_aggregate_value, f1_len_or_null,
-    is_core_clone_impls_clone_path, is_core_default_path, link_arg_is_zero_word,
-    operand_is_null_word,
+    is_core_clone_impls_clone_path, is_core_default_path, is_core_option_clone_path,
+    link_arg_is_zero_word, operand_is_null_word,
 };
 #[cfg(test)]
 pub(crate) use self::frame_box::{ErasedTyRef, erased_tyref_lowering};
@@ -13186,11 +13190,12 @@ pub(crate) use self::lltype::{
     items_block_accessor_returns_its_block, llbc_exception_class_hints, nonzero_option_zero,
     output_type_is_objectptr, push_unichr, raw_ptr_pointee_is_non_adt_spelling,
     refcount_header_struct_ptr_annotation, resolve_trait_assoc_type, same_nominal_adt,
-    seed_program_exception_class_hints, stamp_fn_ptr_spelling, strip_crate_prefix,
-    strip_ty_indirections, struct_item_flexible_gcarray_block_annotation, transparent_nonzst_field,
-    type_arg_is_concrete, type_decl_adt_tyref, type_decl_is_fieldless_enum, type_decl_ref_adt_id,
-    type_decl_ref_builtin, type_decl_ref_generics, tyref_is_fat_dyn, tyref_node,
-    tyref_to_value_type, unichr_call, unsized_pointee_field_memo,
+    seed_program_exception_class_hints, seed_program_immutable_fields, stamp_fn_ptr_spelling,
+    strip_crate_prefix, strip_ty_indirections, struct_item_flexible_gcarray_block_annotation,
+    transparent_nonzst_field, type_arg_is_concrete, type_decl_adt_tyref,
+    type_decl_is_fieldless_enum, type_decl_ref_adt_id, type_decl_ref_builtin,
+    type_decl_ref_generics, tyref_is_fat_dyn, tyref_node, tyref_to_value_type, unichr_call,
+    unsized_pointee_field_memo,
 };
 #[cfg(any(test, feature = "mir-frontend"))]
 pub(crate) use self::lltype::{

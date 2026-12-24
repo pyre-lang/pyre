@@ -1672,6 +1672,9 @@ fn trace_bufferview(
             f(w_obj as *mut pyre_object::PyObjectRef as *mut majit_ir::GcRef);
             trace_bufferview(view, f);
         }
+        pyre_object::bufferview::BufferView::NonOwningRelease { view } => {
+            trace_bufferview(view, f);
+        }
     }
 }
 
@@ -1708,7 +1711,7 @@ unsafe fn memoryview_object_destructor(obj_addr: usize) {
     let view_ptr = unsafe { (*mv).view } as *mut pyre_object::bufferview::BufferView;
     if !view_ptr.is_null() {
         debug_assert!(
-            !(unsafe { (*mv).owns_export } && unsafe { (&*view_ptr).backing() }.needs_release()),
+            !(unsafe { (*mv).owns_export } && unsafe { (&*view_ptr).needs_release() }),
             "memoryview_object_destructor: an owning view with a releasing \
              backing died without running its finalizer"
         );

@@ -2486,19 +2486,12 @@ fn ctypes_pointer_layout(obj: PyObjectRef) -> bool {
         .is_some_and(|hooks| (hooks.ctypes_pointer_instance)(obj))
 }
 
-/// `mmap.mmap`'s layout test.  The module is not built for wasm32 or under
-/// `sandbox`, where the type is never created either, so the row above is
-/// dead there rather than wrong.
+/// `mmap.mmap`'s layout test, a Python subclass included.  `W_MMap` is the one
+/// class whose buffer re-reads its storage (`MMapBuffer`); `MiniBuffer`'s
+/// `LLBuffer` window is fixed, so it declares none.
 fn mmap_layout(obj: PyObjectRef) -> bool {
-    #[cfg(all(not(target_arch = "wasm32"), not(feature = "sandbox")))]
-    {
-        pyre_object::buffer::has_external_buffer_layout(obj)
-    }
-    #[cfg(any(target_arch = "wasm32", feature = "sandbox"))]
-    {
-        let _ = obj;
-        false
-    }
+    crate::baseobjspace::typedef_buffer_exporter(obj)
+        .is_some_and(|exporter| exporter.live_window.is_some())
 }
 
 /// The `MethodOwner` for a builtin type with no entry in the table above.
@@ -27717,16 +27710,7 @@ fn init_bytes_type(ns: PyObjectRef) {
                 "__add__",
                 |args| {
                     crate::type_methods::arity_slot(args, 1)?;
-                    // `descr_add` returns NotImplemented for a non-buffer operand
-                    // so the `+` operator raises the generic operator TypeError.
-                    unsafe {
-                        match buffer_as_bytes_like(args[1])? {
-                            Some(_) => {
-                                crate::objspace::descroperation::bytes_concat(args[0], args[1])
-                            }
-                            None => Ok(pyre_object::w_not_implemented()),
-                        }
-                    }
+                    unsafe { bytes_like_descr_add(args[0], args[1]) }
                 },
                 2,
             )
@@ -28119,8 +28103,7 @@ fn bytes_search(args: &[PyObjectRef], forward: bool) -> Result<i64, crate::PyErr
     // converting `sub` (gh-142560), so re-entrant buffer conversion cannot
     // resize the storage under a borrowed slice.  Argument-clinic converted
     // start/end above, before the implementation acquires that export.
-    let mut receiver = crate::baseobjspace::simple_buffer_bytes(load(0))?
-        .expect("bytes/bytearray receiver always exports a buffer");
+    let mut receiver = crate::baseobjspace::val_bytes(load(0))?;
     let sub = match bytes_sub_arg(load(1)) {
         Ok(sub) => sub,
         Err(error) => {
@@ -28195,8 +28178,7 @@ fn bytes_method_count(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyErro
     // converting `sub` (gh-142560), so re-entrant buffer conversion cannot
     // resize the storage under a borrowed slice.  Argument-clinic converted
     // start/end above, before the implementation acquires that export.
-    let mut receiver = crate::baseobjspace::simple_buffer_bytes(load(0))?
-        .expect("bytes/bytearray receiver always exports a buffer");
+    let mut receiver = crate::baseobjspace::val_bytes(load(0))?;
     let sub = match bytes_sub_arg(load(1)) {
         Ok(sub) => sub,
         Err(error) => {
@@ -28222,6 +28204,18 @@ fn bytes_method_count(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyErro
     Ok(pyre_object::w_int_new(n))
 }
 
+/// A `startswith` / `endswith` prefix's bytes, or `None` when it exports no
+/// buffer.  `_op_val` reads a `bytes` operand, a subclass included, through
+/// `space.bytes_w`, and `tailmatch` does the same after `PyBytes_Check`: a
+/// `__buffer__` override on one is not consulted.
+fn bytes_prefix_arg(mut w_prefix: PyObjectRef) -> Result<Option<Vec<u8>>, crate::PyError> {
+    if unsafe { pyre_object::bytesobject::is_bytes(w_prefix) } {
+        return Ok(Some(crate::baseobjspace::val_bytes(w_prefix)?.into_bytes()));
+    }
+    pyre_object::with_roots!(w_prefix => crate::baseobjspace::simple_buffer_bytes(w_prefix)
+        .map(|buffer| buffer.map(crate::baseobjspace::SimpleBufferBytes::into_bytes)))
+}
+
 /// `stringmethods.py:descr_startswith` / `descr_endswith` — test the
 /// byte window `[start, end)` against a single bytes-like prefix or a
 /// tuple of bytes-like prefixes.  `forward` selects starts/ends.
@@ -28234,8 +28228,7 @@ fn bytes_prefix_match(
     let base = pyre_object::gc_roots::pin_roots(args);
     let load = |i: usize| pyre_object::gc_roots::shadow_stack_get(base + i);
     let bounds = bytes_idx_args(base, args.len())?;
-    let mut receiver = crate::baseobjspace::simple_buffer_bytes(load(0))?
-        .expect("bytes/bytearray receiver always exports a buffer");
+    let mut receiver = crate::baseobjspace::val_bytes(load(0))?;
     let result = (|| {
         // `start > len(value)` collapses the window to None → no match.
         // `_startswith`/`_endswith` reach that early-out only after
@@ -28261,10 +28254,8 @@ fn bytes_prefix_match(
                 for i in 0..n {
                     let mut item =
                         pyre_object::w_tuple_getitem(needle, i).expect("index is in range");
-                    let Some(prefix) = pyre_object::with_roots!(item, needle =>
-                    crate::baseobjspace::simple_buffer_bytes(item).map(|buffer| {
-                        buffer.map(crate::baseobjspace::SimpleBufferBytes::into_bytes)
-                    }))?
+                    let Some(prefix) =
+                        pyre_object::with_roots!(item, needle => bytes_prefix_arg(item))?
                     else {
                         return Err(crate::PyError::type_error(format!(
                             "a bytes-like object is required, not '{}'",
@@ -28278,10 +28269,7 @@ fn bytes_prefix_match(
                 }
                 return Ok(false);
             }
-            let Some(prefix) = pyre_object::with_roots!(needle =>
-                crate::baseobjspace::simple_buffer_bytes(needle)
-                    .map(|buffer| buffer.map(crate::baseobjspace::SimpleBufferBytes::into_bytes)))?
-            else {
+            let Some(prefix) = pyre_object::with_roots!(needle => bytes_prefix_arg(needle))? else {
                 return Err(crate::PyError::type_error(format!(
                     "{method} first arg must be bytes or a tuple of bytes, not {}",
                     type_name_of(needle)
@@ -28415,7 +28403,6 @@ fn bytes_strip(
         recv_slot
     };
     let recv = || pyre_object::gc_roots::shadow_stack_get(recv_slot);
-    let data = unsafe { pyre_object::bytesobject::bytes_like_data(recv()) }.to_vec();
     let chars: Option<Vec<u8>> = if args.len() > 1 {
         let a = pyre_object::gc_roots::shadow_stack_get(recv_slot + 1);
         if !a.is_null() && unsafe { !pyre_object::is_none(a) } {
@@ -28426,6 +28413,9 @@ fn bytes_strip(
     } else {
         None
     };
+    // `_strip` reads `self._val(space)` after `_op_val(chars)`, whose
+    // `__buffer__` can write a bytearray receiver.
+    let data = unsafe { pyre_object::bytesobject::bytes_like_data(recv()) }.to_vec();
     let in_set = |b: u8| match &chars {
         Some(set) => set.contains(&b),
         None => matches!(b, 0x09 | 0x0a | 0x0b | 0x0c | 0x0d | 0x20),
@@ -28463,96 +28453,55 @@ fn bytes_method_rstrip(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyErr
     bytes_strip(args, false, true)
 }
 
-/// Resolve a buffer-providing object to a bytes-like object whose bytes
-/// `bytes_like_data` can read: bytes / bytearray resolve to themselves, and a
-/// `memoryview` materialises its live view (honouring stride) into a fresh
-/// `bytes`.  `Ok(None)` for anything else; a released memoryview is rejected
-/// with `ValueError` (`space.buffer_w` calls `_check_released` first).  Lets
-/// bytes / bytearray methods accept any buffer argument the way
-/// `space.buffer_w(w_obj, space.BUF_SIMPLE)` does upstream, without treating a
-/// memoryview as bytes-like elsewhere.
+/// `space.buffer_w(w_obj, space.BUF_SIMPLE)` for an operand read as one byte
+/// run: a bytes-like object whose bytes `bytes_like_data` can read.
 ///
-/// Dispatch follows `ObjSpace._try_buffer_w`: the interpreter's own buffer
-/// types first, then the optional modules' through [`buffer_foreign_bytes_like`].
+/// A bytes or bytearray that answers with its own storage resolves to itself;
+/// any other exporter's bytes are copied into a fresh `bytes` and its export
+/// ends here.  `Ok(None)` is `BufferInterfaceNotFound`; a released or strided
+/// view, and whatever `__buffer__` raises, is an error.
+///
+/// Runs a Python `__buffer__` / `__release_buffer__`, so a caller roots what it
+/// holds and re-reads its receiver afterwards.
 pub fn buffer_as_bytes_like(obj: PyObjectRef) -> Result<Option<PyObjectRef>, crate::PyError> {
-    if let Some(target) = crate::module::__pypy__::interp_buffer::forwarded_exporter(obj) {
-        return buffer_as_bytes_like(target?);
-    }
-    if unsafe { pyre_object::bytesobject::is_bytes_like(obj) } {
+    if unsafe {
+        pyre_object::pyobject::is_exact_type(obj, &pyre_object::bytesobject::BYTES_TYPE)
+            || pyre_object::pyobject::is_exact_type(
+                obj,
+                &pyre_object::bytearrayobject::BYTEARRAY_TYPE,
+            )
+    } {
         return Ok(Some(obj));
     }
-    if unsafe { pyre_object::memoryview::is_w_memoryview(obj) } {
-        unsafe { crate::builtins::memoryview_check_released(obj) }?;
-        let data = unsafe { crate::builtins::memoryview_gather_bytes(obj) };
-        return Ok(Some(pyre_object::bytesobject::w_bytes_from_bytes(&data)));
-    }
-    if unsafe { pyre_object::interp_array::is_array(obj) } {
-        return Ok(Some(pyre_object::bytesobject::w_bytes_from_bytes(unsafe {
-            pyre_object::interp_array::w_array_bytes(obj)
-        })));
-    }
-    if let Some(src) = buffer_foreign_bytes_like(obj)? {
-        return Ok(Some(src));
-    }
-    Ok(None)
+    acquired_bytes_like(obj)
 }
 
-/// The `buffer_w` of objects whose type lives in an optional module (cffi
-/// `MiniBuffer`, ctypes `_CData`, `W_MMap`) — reached through hooks the
-/// module installs at import, so the call target is unknown when the
-/// interpreter is translated: `call.py guess_call_kind` makes such an
-/// `indirect_call` 'residual'. The fn-pointer hooks also return multi-word
-/// values the residual ABI cannot carry; this helper returns the one GCREF
-/// that `W_MMap.buffer_w`'s `SimpleView` stands for.
+/// [`buffer_as_bytes_like`] past the exact classes.
 #[majit_macros::dont_look_inside]
-fn buffer_foreign_bytes_like(obj: PyObjectRef) -> Result<Option<PyObjectRef>, crate::PyError> {
-    if let Some(hooks) = crate::importing::optional_module_hooks()
-        && let Some((address, length)) = (hooks.mini_buffer_params)(obj)
-    {
-        // A buffer over a NULL cdata is empty, and no slice may be built from
-        // a null address even at length zero.
-        let data = if address.is_null() {
-            &[][..]
-        } else {
-            unsafe { std::slice::from_raw_parts(address, length) }
-        };
-        return Ok(Some(pyre_object::bytesobject::w_bytes_from_bytes(data)));
-    }
-    if let Some(hooks) = crate::importing::optional_module_hooks()
-        && let Some(data) = (hooks.ctypes_bytes_object)(obj)
-    {
-        return Ok(Some(data));
-    }
-    // `W_MMap.readbuf_w` — the mapping is a bytes-like source in its own
-    // right, so `bytes(m)` / `bytearray(m)` copy it here instead of falling
-    // through to the iterable path.
-    #[cfg(all(any(unix, windows), not(feature = "sandbox")))]
-    if let Some(view) = pyre_object::buffer::external_buffer_view(obj) {
-        let (address, length, _readonly) = view.map_err(crate::PyError::value_error)?;
-        let data = unsafe { std::slice::from_raw_parts(address as *const u8, length) };
-        return Ok(Some(pyre_object::bytesobject::w_bytes_from_bytes(data)));
-    }
-    Ok(None)
-}
-
-/// `space.buffer_w(w_obj, space.BUF_SIMPLE)`'s contiguity requirement.
-///
-/// An operand a bytes method consumes as one byte run is refused when its
-/// export is strided; only the `BUF_FULL_RO` request the `bytes()` /
-/// `bytearray()` constructors make linearises such a source.
-pub fn require_contiguous_buffer(obj: PyObjectRef) -> Result<(), crate::PyError> {
+fn acquired_bytes_like(mut obj: PyObjectRef) -> Result<Option<PyObjectRef>, crate::PyError> {
     unsafe {
-        if pyre_object::memoryview::is_w_memoryview(obj) {
-            crate::builtins::memoryview_check_released(obj)?;
-            if !crate::builtins::memoryview_contiguity(obj).0 {
-                return Err(crate::PyError::new(
-                    crate::PyErrorKind::BufferError,
-                    "memoryview: underlying buffer is not C-contiguous",
-                ));
-            }
+        if pyre_object::bytesobject::is_bytes_like(obj)
+            && pyre_object::with_roots!(obj => crate::builtins::memoryview_python_buffer_descr(obj))
+                .is_none()
+        {
+            return Ok(Some(obj));
         }
     }
-    Ok(())
+    let Some(buffer) = crate::baseobjspace::simple_buffer_bytes(obj)? else {
+        return Ok(None);
+    };
+    let data = buffer.into_bytes();
+    Ok(Some(pyre_object::bytesobject::w_bytes_from_bytes(&data)))
+}
+
+/// The bytes of a ctypes `_CData` instance, or `None` for anything else.
+///
+/// The module installs the hook at import, so the call target is unknown when
+/// the interpreter is translated: `call.py guess_call_kind` makes such an
+/// `indirect_call` 'residual'.
+#[majit_macros::dont_look_inside]
+pub(crate) fn ctypes_bytes_like(obj: PyObjectRef) -> Option<PyObjectRef> {
+    crate::importing::optional_module_hooks().and_then(|hooks| (hooks.ctypes_bytes_object)(obj))
 }
 
 /// Resolve `obj` to the bytes-like object backing it; raises the
@@ -28561,17 +28510,39 @@ pub fn require_contiguous_buffer(obj: PyObjectRef) -> Result<(), crate::PyError>
 ///
 /// Separate from `require_bytes_like` so a caller that must reject a bad
 /// operand *before* running a later argument's `__index__` can do the type
-/// check here and take the payload slice afterwards.  The array, mmap and
-/// ctypes arms mint a fresh `bytes` snapshot, so a result held across a
-/// Python hop needs a root of its own.
-fn require_bytes_like_source(obj: PyObjectRef) -> Result<PyObjectRef, crate::PyError> {
-    require_contiguous_buffer(obj)?;
-    match buffer_as_bytes_like(obj)? {
+/// check here and take the payload slice afterwards.  Every exporter but
+/// bytes and bytearray mints a fresh `bytes` snapshot, so a result held across
+/// a Python hop needs a root of its own.
+fn require_bytes_like_source(mut obj: PyObjectRef) -> Result<PyObjectRef, crate::PyError> {
+    match pyre_object::with_roots!(obj => buffer_as_bytes_like(obj))? {
         Some(src) => Ok(src),
         None => Err(crate::PyError::type_error(format!(
             "a bytes-like object is required, not '{}'",
             type_name_of(obj)
         ))),
+    }
+}
+
+/// `StringMethods.descr_add` / `W_BytearrayObject.descr_add` —
+/// `NotImplemented` for an operand with no buffer, so `+` goes on to the
+/// reflected method.
+///
+/// [3.15-spec] `_PyBytes_Concat` (v3.15.2 Objects/bytesobject.c) and
+/// `PyByteArray_Concat` (Objects/bytearrayobject.c) answer any failed
+/// `PyObject_GetBuffer` with their own TypeError, where `descr_add` lets an
+/// error other than TypeError through.
+unsafe fn bytes_like_descr_add(
+    mut lhs: PyObjectRef,
+    mut rhs: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    unsafe {
+        match pyre_object::with_roots!(lhs, rhs => buffer_as_bytes_like(rhs)) {
+            Ok(Some(src)) => crate::objspace::descroperation::bytes_concat(lhs, src),
+            Ok(None) => Ok(pyre_object::w_not_implemented()),
+            Err(_) => Err(crate::objspace::descroperation::bytes_concat_type_error(
+                lhs, rhs,
+            )),
+        }
     }
 }
 
@@ -28764,10 +28735,8 @@ fn bytes_split(args: &[PyObjectRef], forward: bool) -> Result<PyObjectRef, crate
     };
     // CPython 3.14 bytearray split keeps the receiver export across separator
     // buffer acquisition (gh-142560).
-    let receiver = crate::baseobjspace::simple_buffer_bytes(
-        pyre_object::gc_roots::shadow_stack_get(recv_slot),
-    )?
-    .expect("bytes/bytearray receiver always exports a buffer");
+    let mut receiver =
+        crate::baseobjspace::val_bytes(pyre_object::gc_roots::shadow_stack_get(recv_slot))?;
     let mut sep_buffer = None;
     let result = (|| {
         let _roots = pyre_object::gc_roots::push_roots();
@@ -28787,6 +28756,9 @@ fn bytes_split(args: &[PyObjectRef], forward: bool) -> Result<PyObjectRef, crate
                         )));
                     }
                 };
+                // The held export refuses a resize; an in-place write by the
+                // separator's `__buffer__` is still visible to the search.
+                receiver.recopy_live_storage();
             }
         }
         let data = receiver.as_bytes();
@@ -28974,11 +28946,19 @@ fn bytes_method_join(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError
             if i > 0 {
                 out.extend_from_slice(&sep);
             }
-            require_contiguous_buffer(item)?;
-            let Some(src) = buffer_as_bytes_like(item)? else {
-                return Err(crate::PyError::type_error(format!(
-                    "sequence item {i}: expected a bytes-like object, {} found",
-                    type_name_of(item)
+            // [3.15-spec] `bytes_join` (v3.15.2 Objects/stringlib/join.h)
+            // answers a failed `PyObject_GetBuffer` with this TypeError
+            // whatever the exporter raised, where `_str_join_many_items` lets
+            // an error other than TypeError through.
+            let Ok(Some(src)) = buffer_as_bytes_like(item) else {
+                return Err(crate::PyError::type_error(crate::display::wtf8_format!(
+                    format!("sequence item {i}: expected a bytes-like object, "),
+                    unsafe {
+                        crate::objspace::descroperation::concat_operand_name(
+                            pyre_object::gc_roots::shadow_stack_get(items_base + i),
+                        )
+                    },
+                    " found"
                 )));
             };
             out.extend_from_slice(unsafe { pyre_object::bytesobject::bytes_like_data(src) });
@@ -29002,8 +28982,11 @@ fn bytes_partition(args: &[PyObjectRef], forward: bool) -> Result<PyObjectRef, c
     let _roots = pyre_object::gc_roots::push_roots();
     let base = pyre_object::gc_roots::pin_roots(&[args[0], args[1]]);
     let recv = || pyre_object::gc_roots::shadow_stack_get(base);
-    let data = unsafe { pyre_object::bytesobject::bytes_like_data(recv()) }.to_vec();
     let sep = require_bytes_like(pyre_object::gc_roots::shadow_stack_get(base + 1))?.to_vec();
+    // [3.15-spec] `bytearray_partition_impl` (v3.15.2
+    // Objects/bytearrayobject.c) acquires the separator before it reads
+    // `self`; `descr_partition` reads `self._val(space)` first.
+    let data = unsafe { pyre_object::bytesobject::bytes_like_data(recv()) }.to_vec();
     if sep.is_empty() {
         return Err(crate::PyError::value_error("empty separator"));
     }
@@ -29479,7 +29462,6 @@ fn bytes_method_translate(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::Py
     let n = args.len();
     let recv_slot = pyre_object::gc_roots::pin_roots(args);
     let recv = || pyre_object::gc_roots::shadow_stack_get(recv_slot);
-    let data = unsafe { pyre_object::bytesobject::bytes_like_data(recv()) }.to_vec();
     let table_obj = if n > 1 {
         pyre_object::gc_roots::shadow_stack_get(recv_slot + 1)
     } else {
@@ -29490,44 +29472,30 @@ fn bytes_method_translate(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::Py
             "translate() takes at least 1 positional argument (0 given)",
         ));
     }
-    let delete_obj = if n > 2 {
-        let w = pyre_object::gc_roots::shadow_stack_get(recv_slot + 2);
-        if w.is_null() { None } else { Some(w) }
-    } else {
+    let table: Option<Vec<u8>> = if unsafe { pyre_object::is_none(table_obj) } {
         None
-    };
-    let table_none = unsafe { pyre_object::is_none(table_obj) };
-    let extras_base = match (table_none, delete_obj) {
-        (true, None) => None,
-        (true, Some(d)) => Some(pyre_object::gc_roots::pin_roots(&[d])),
-        (false, None) => Some(pyre_object::gc_roots::pin_roots(&[table_obj])),
-        (false, Some(d)) => Some(pyre_object::gc_roots::pin_roots(&[table_obj, d])),
-    };
-    let table: Option<Vec<u8>> = unsafe {
-        if table_none {
-            None
-        } else {
-            let t = require_bytes_like(pyre_object::gc_roots::shadow_stack_get(
-                extras_base.expect("table is pinned"),
-            ))?
-            .to_vec();
-            if t.len() != 256 {
-                return Err(crate::PyError::value_error(
-                    "translation table must be 256 characters long",
-                ));
-            }
-            Some(t)
+    } else {
+        let t = require_bytes_like(table_obj)?.to_vec();
+        if t.len() != 256 {
+            return Err(crate::PyError::value_error(
+                "translation table must be 256 characters long",
+            ));
         }
+        Some(t)
+    };
+    let delete_obj = if n > 2 {
+        pyre_object::gc_roots::shadow_stack_get(recv_slot + 2)
+    } else {
+        pyre_object::PY_NULL
     };
     let mut deleted = [false; 256];
-    if let Some(d_base) = extras_base {
-        let delete_slot = if table_none { d_base } else { d_base + 1 };
-        if delete_obj.is_some() {
-            for &b in require_bytes_like(pyre_object::gc_roots::shadow_stack_get(delete_slot))? {
-                deleted[b as usize] = true;
-            }
+    if !delete_obj.is_null() {
+        for &b in require_bytes_like(delete_obj)? {
+            deleted[b as usize] = true;
         }
     }
+    // The operands' `__buffer__` can write a bytearray receiver.
+    let data = unsafe { pyre_object::bytesobject::bytes_like_data(recv()) }.to_vec();
     let mut out = Vec::with_capacity(data.len());
     for &b in &data {
         if deleted[b as usize] {
@@ -29830,13 +29798,24 @@ fn int_from_bytes(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
     let data_slot = signed_slot + 2;
     cls = signed_roots.get(cls_slot);
     data_obj = signed_roots.get(data_slot);
-    let bytes_method = unsafe { crate::baseobjspace::lookup(data_obj, "__bytes__") };
+    // [3.15-spec] `int_from_bytes_impl` (v3.15.2 Objects/longobject.c) asks for
+    // a `PyBUF_SIMPLE` export before `__bytes__`, and its failure is final;
+    // `makebytesdata_w` asks `__bytes__` first and linearises a strided view.
+    let exported = buffer_as_bytes_like(data_obj)?;
+    cls = signed_roots.get(cls_slot);
+    data_obj = signed_roots.get(data_slot);
+    let bytes_method = match exported {
+        Some(_) => None,
+        None => unsafe { crate::baseobjspace::lookup(data_obj, "__bytes__") },
+    };
     cls = signed_roots.get(cls_slot);
     data_obj = signed_roots.get(data_slot);
     // `_convert_from_buffer_or_iterable` — the buffer protocol, else an
     // iterable of ints.  A str is iterable but never a byte source, and
     // neither is an object with no iterator at all.
-    let bytes: Vec<u8> = if let Some(mut method) = bytes_method {
+    let bytes: Vec<u8> = if let Some(exported) = exported {
+        unsafe { pyre_object::bytesobject::bytes_like_data(exported).to_vec() }
+    } else if let Some(mut method) = bytes_method {
         let w_type = crate::typedef::r#type(data_obj).map_or(pyre_object::PY_NULL, |t| t.as_ptr());
         cls = signed_roots.get(cls_slot);
         data_obj = signed_roots.get(data_slot);
@@ -29849,8 +29828,6 @@ fn int_from_bytes(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
             });
         }
         unsafe { pyre_object::bytesobject::bytes_like_data(w_bytes).to_vec() }
-    } else if unsafe { pyre_object::bytesobject::is_bytes_like(data_obj) } {
-        unsafe { pyre_object::bytesobject::bytes_like_data(data_obj).to_vec() }
     } else {
         let not_bytes = format!(
             "cannot convert '{}' object to bytes",
@@ -30010,10 +29987,8 @@ pub(crate) fn descr_hex(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyEr
     // `_Py_strhex_with_sep` calls `len(sep)`, so this export makes a
     // re-entrant resize raise BufferError instead of invalidating the
     // receiver pointer/length pair (gh-143195).
-    let receiver = crate::baseobjspace::simple_buffer_bytes(
-        pyre_object::gc_roots::shadow_stack_get(recv_slot),
-    )?
-    .expect("bytes/bytearray receiver always exports a buffer");
+    let receiver =
+        crate::baseobjspace::val_bytes(pyre_object::gc_roots::shadow_stack_get(recv_slot))?;
     let result = (|| {
         let data = receiver.as_bytes();
         let Some(sep_obj) = sep_idx.map(|i| pyre_object::gc_roots::shadow_stack_get(recv_slot + i))
@@ -31095,9 +31070,6 @@ fn bytearray_method_extend(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::P
     crate::type_methods::arity_exact(args, "extend", 1)?;
     let _roots = pyre_object::gc_roots::push_roots();
     let base = pyre_object::gc_roots::pin_roots(args);
-    unsafe {
-        crate::builtins::bytearray_check_exports(pyre_object::gc_roots::shadow_stack_get(base))?;
-    }
     // Materialize the new bytes before mutating so `x.extend(x)` is safe.
     // Reload `args[1]` from its pin for every use so a raw `PyObjectRef`
     // local is not live across `type_error_matched` (`shadowstack.py pop_roots`).
@@ -31106,9 +31078,21 @@ fn bytearray_method_extend(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::P
         // `BUF_FULL_RO` before falling back to the integer iterator.  This
         // matters for exporters such as `array('i')`: iteration yields ten
         // integers, while its buffer contains forty bytes.
-        if let Some(buffer) =
-            buffer_as_bytes_like(pyre_object::gc_roots::shadow_stack_get(base + 1))?
-        {
+        // [3.15-spec] `bytearray_setslice` (v3.15.2 Objects/bytearrayobject.c)
+        // asks for `PyBUF_SIMPLE`, answers any failure of that request with
+        // its own TypeError, and never falls back to iteration once the
+        // operand is an exporter; `makebytesdata_w` lets the error through.
+        // The exports are checked by the resize that follows
+        // (`bytearray_resize_lock_held`), which an empty operand does not need.
+        let buffer = buffer_as_bytes_like(pyre_object::gc_roots::shadow_stack_get(base + 1))
+            .map_err(|_| {
+                let other = pyre_object::gc_roots::shadow_stack_get(base + 1);
+                crate::PyError::type_error(crate::display::wtf8_format!(
+                    "can't set bytearray slice from ",
+                    crate::objspace::descroperation::concat_operand_name(other)
+                ))
+            })?;
+        if let Some(buffer) = buffer {
             pyre_object::bytesobject::bytes_like_data(buffer).to_vec()
         } else {
             // `PyObject_GetIter` — a non-iterable operand is the "can't extend" case.
@@ -31163,8 +31147,14 @@ fn bytearray_method_extend(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::P
             appended
         }
     };
+    // The source ran Python, which may have exported the receiver since; only a
+    // resize is refused.
+    if appended.is_empty() {
+        return Ok(pyre_object::w_none());
+    }
     let ba = pyre_object::gc_roots::shadow_stack_get(base);
     unsafe {
+        crate::builtins::bytearray_check_exports(ba)?;
         let vec = pyre_object::bytearrayobject::w_bytearray_vec_mut(ba);
         let old_size = vec.len();
         vec.extend_from_slice(&appended);
@@ -31888,24 +31878,7 @@ fn init_bytearray_type(ns: PyObjectRef) {
                 "__add__",
                 |args| {
                     crate::type_methods::arity_slot(args, 1)?;
-                    let _roots = pyre_object::gc_roots::push_roots();
-                    let base = pyre_object::gc_roots::pin_roots(&[args[0], args[1]]);
-                    unsafe {
-                        let a = || pyre_object::gc_roots::shadow_stack_get(base);
-                        let b = || pyre_object::gc_roots::shadow_stack_get(base + 1);
-                        // `descr_add` returns NotImplemented for a non-buffer
-                        // operand so the `+` operator raises the generic TypeError.
-                        let Some(src) = buffer_as_bytes_like(b())? else {
-                            return Ok(pyre_object::w_not_implemented());
-                        };
-                        let a_data = pyre_object::bytesobject::bytes_like_data(a()).to_vec();
-                        let b_data = pyre_object::bytesobject::bytes_like_data(src).to_vec();
-                        let mut result = a_data;
-                        result.extend_from_slice(&b_data);
-                        Ok(pyre_object::bytearrayobject::w_bytearray_from_bytes(
-                            &result,
-                        ))
-                    }
+                    unsafe { bytes_like_descr_add(args[0], args[1]) }
                 },
                 2,
             )
@@ -31922,24 +31895,25 @@ fn init_bytearray_type(ns: PyObjectRef) {
                     let _roots = pyre_object::gc_roots::push_roots();
                     let base = pyre_object::gc_roots::pin_roots(&[args[0], args[1]]);
                     unsafe {
-                        crate::builtins::bytearray_check_exports(
-                            pyre_object::gc_roots::shadow_stack_get(base),
-                        )?;
                         let other = pyre_object::gc_roots::shadow_stack_get(base + 1);
-                        // `descr_inplace_add` requires a bytes-like operand; a
-                        // non-buffer one raises rather than silently leaving the
-                        // bytearray unchanged.
-                        let Some(src) = buffer_as_bytes_like(other)? else {
-                            return Err(crate::PyError::new(
-                                crate::PyErrorKind::TypeError,
-                                format!(
-                                    "a bytes-like object is required, not '{}'",
-                                    crate::type_methods::arg_type_name(other)
-                                ),
+                        // [3.15-spec] `bytearray_iconcat_lock_held` (v3.15.2
+                        // Objects/bytearrayobject.c) acquires the operand
+                        // first, names both operands when that fails for any
+                        // reason, and refuses an exported receiver only when it
+                        // has to be resized; `descr_inplace_add` checks the
+                        // exports first.
+                        let Ok(Some(src)) = buffer_as_bytes_like(other) else {
+                            return Err(crate::objspace::descroperation::bytes_concat_type_error(
+                                pyre_object::gc_roots::shadow_stack_get(base),
+                                pyre_object::gc_roots::shadow_stack_get(base + 1),
                             ));
                         };
                         let data = pyre_object::bytesobject::bytes_like_data(src).to_vec();
                         let ba = pyre_object::gc_roots::shadow_stack_get(base);
+                        if data.is_empty() {
+                            return Ok(ba);
+                        }
+                        crate::builtins::bytearray_check_exports(ba)?;
                         pyre_object::bytearrayobject::w_bytearray_extend(ba, &data);
                         Ok(ba)
                     }

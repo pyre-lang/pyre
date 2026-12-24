@@ -86,6 +86,10 @@ pub struct TypeDef {
     /// declared one.  cpyext `make_bf_getbuffer` reads only presence;
     /// the `'read'` / `'read-write'` vocabulary is never consulted.
     pub buffer: Option<TypeDefBuffer>,
+    /// The instances' `buffer_w` override, for a class whose module is above
+    /// the interpreter crate.  `None` takes the first base that has one, as
+    /// the RPython class inherits the method.
+    pub buffer_exporter: Option<&'static crate::buffer::BufferExporter>,
 }
 
 /// TypeDef.__init__ `__buffer` — `'read'` or `'read-write'`.
@@ -118,6 +122,7 @@ impl TypeDef {
             heaptype: false,
             applevel_subclasses_base: std::ptr::null(),
             buffer: None,
+            buffer_exporter: None,
         }
     }
 

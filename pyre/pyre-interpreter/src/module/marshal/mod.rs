@@ -46,55 +46,42 @@ fn call_method(obj: PyObjectRef, name: &str, args: &[PyObjectRef]) -> PyResult {
 }
 
 fn bytes_like(obj: PyObjectRef, function: &str) -> Result<Vec<u8>, PyError> {
-    if unsafe { bytesobject::is_bytes_like(obj) } {
-        return Ok(unsafe { bytesobject::bytes_like_data(obj).to_vec() });
-    }
-    if unsafe { memoryview::is_w_memoryview(obj) } {
-        unsafe { crate::builtins::memoryview_check_released(obj) }?;
-        crate::typedef::require_contiguous_buffer(obj)?;
-        let view = unsafe { memoryview::w_memoryview_view(obj) };
-        return Ok(match unsafe { view.as_contiguous_bytes() } {
-            Some(bytes) => bytes.to_vec(),
-            None => unsafe { view.gather() },
-        });
-    }
     // Any readable buffer is accepted (`interp_marshal` unwraps via
     // `space.readbuf_w`): `SourcelessFileLoader.get_code` hands `loads` a
     // sliced memoryview of the pyc payload.
-    if let Some(src) = crate::typedef::buffer_as_bytes_like(obj)? {
-        return Ok(unsafe { bytesobject::bytes_like_data(src) }.to_vec());
+    match crate::baseobjspace::simple_buffer_bytes(obj)? {
+        Some(buffer) => Ok(buffer.into_bytes()),
+        None => Err(PyError::type_error(format!(
+            "{function}() argument must be a bytes-like object"
+        ))),
     }
-    Err(PyError::type_error(format!(
-        "{function}() argument must be a bytes-like object"
-    )))
 }
 
-/// The owning object `StringUnmarshaller` holds (`self.view` / `self.buf`).
+/// The owning object `StringUnmarshaller` holds (`self.view` / `self.buf`),
+/// after `space.buffer_w(w_str, BUF_SIMPLE)`.
 ///
-/// A memoryview is accepted after `space.buffer_w(w_str, BUF_SIMPLE)` /
-/// `_check_released` at acquisition; `unmarshal_owned` then resolves it to
-/// the backing exporter so later `get` / `getslice` / `getitem` do not
-/// re-enter the caller's view.
-fn marshal_owner(obj: PyObjectRef, function: &str) -> Result<PyObjectRef, PyError> {
-    if unsafe { bytesobject::is_bytes_like(obj) } {
-        return Ok(obj);
+/// A memoryview is checked here; `unmarshal_owned` then resolves it to the
+/// backing exporter so later `get` / `getslice` / `getitem` do not re-enter
+/// the caller's view.  An exporter that answers through Python, or from
+/// another module, is read once into a `bytes`.
+fn marshal_owner(obj: PyObjectRef) -> Result<PyObjectRef, PyError> {
+    unsafe {
+        if memoryview::is_w_memoryview(obj) {
+            crate::builtins::memoryview_check_buffer_flags(obj, crate::baseobjspace::BUF_SIMPLE)?;
+            return Ok(obj);
+        }
+        if pyre_object::pyobject::is_exact_type(obj, &interp_array::ARRAY_TYPE) {
+            return Ok(obj);
+        }
     }
-    if unsafe { memoryview::is_w_memoryview(obj) } {
-        // `StringUnmarshaller.__init__`: `space.buffer_w(w_str, BUF_SIMPLE)`
-        // / `_check_released` at acquisition. Later `get` / `getslice` /
-        // `getitem` do not re-check.
-        crate::typedef::require_contiguous_buffer(obj)?;
-        return Ok(obj);
+    let mut obj = obj;
+    match pyre_object::with_roots!(obj => crate::typedef::buffer_as_bytes_like(obj))? {
+        Some(src) => Ok(src),
+        None => Err(PyError::type_error(format!(
+            "a bytes-like object is required, not '{}'",
+            crate::type_methods::arg_type_name(obj)
+        ))),
     }
-    if unsafe { interp_array::is_array(obj) } {
-        return Ok(obj);
-    }
-    if let Some(src) = crate::typedef::buffer_as_bytes_like(obj)? {
-        return Ok(src);
-    }
-    Err(PyError::type_error(format!(
-        "{function}() argument must be a bytes-like object"
-    )))
 }
 
 /// `StringUnmarshaller.limit` — `self.buf.getlength()` captured at `__init__`.
@@ -118,30 +105,17 @@ unsafe fn marshal_getslice(
     }
 }
 
-/// PyPy `marshal_impl.py marshal` buffer fallback.
+/// `marshal_impl.py marshal`'s last resort: `space.readbuf_w(w_obj)`, written
+/// as `TYPE_STRING`.  Heap types bypass every builtin marshaller and land here.
 ///
-/// Heap types bypass all builtin marshallers, then any object satisfying a
-/// simple contiguous buffer request is written as `TYPE_STRING`.  Keep the
-/// acquired bytes in a Rust `Vec`: unlike materialising a Python `bytes`, this
-/// cannot move objects while `write_object` holds raw traversal locals.
-fn marshal_buffer_bytes(obj: PyObjectRef) -> Result<Option<Vec<u8>>, PyError> {
-    if let Some(target) = crate::module::__pypy__::interp_buffer::forwarded_exporter(obj) {
-        return marshal_buffer_bytes(target?);
+/// [3.15-spec] `w_complex_object` (v3.15.2 Python/marshal.c) answers any failed
+/// `PyBUF_SIMPLE` request with `WFERR_UNMARSHALLABLE` (`None` here), where
+/// `marshal` only catches the TypeError.
+fn marshal_buffer_bytes(obj: PyObjectRef) -> Option<Vec<u8>> {
+    match crate::baseobjspace::simple_buffer_bytes(obj) {
+        Ok(Some(buffer)) => Some(buffer.into_bytes()),
+        _ => None,
     }
-    unsafe {
-        if bytesobject::is_bytes_like(obj) {
-            return Ok(Some(bytesobject::bytes_like_data(obj).to_vec()));
-        }
-        if interp_array::is_array(obj) {
-            return Ok(Some(interp_array::w_array_bytes(obj).to_vec()));
-        }
-        if memoryview::is_w_memoryview(obj) {
-            crate::builtins::memoryview_check_released(obj)?;
-            crate::typedef::require_contiguous_buffer(obj)?;
-            return Ok(Some(crate::builtins::memoryview_gather_bytes(obj)));
-        }
-    }
-    Ok(None)
 }
 
 /// Transient equivalent of PyPy's `Marshaller.all_refs` dict.  One entry is
@@ -495,15 +469,8 @@ fn write_object(
                 );
             }
             out.write_slice(value);
-        } else if let Some(value) = marshal_buffer_bytes(obj_root.get())? {
-            out.write_u8(b's');
-            out.write_u32(
-                value
-                    .len()
-                    .try_into()
-                    .map_err(|_| PyError::value_error("object too large to marshal"))?,
-            );
-            out.write_slice(&value);
+        } else if !is_heap_type && bytesobject::is_bytes_like(obj) {
+            write_bytes(out, bytesobject::bytes_like_data(obj))?;
         } else {
             let obj = obj_root.get();
             if !is_heap_type && is_tuple(obj) {
@@ -606,6 +573,8 @@ fn write_object(
                 write_object(out, start.get(), refs, version, depth - 1)?;
                 write_object(out, stop.get(), refs, version, depth - 1)?;
                 write_object(out, step.get(), refs, version, depth - 1)?;
+            } else if let Some(value) = marshal_buffer_bytes(obj_root.get()) {
+                write_bytes(out, &value)?;
             } else {
                 return Err(PyError::value_error("unmarshallable object"));
             }
@@ -1531,7 +1500,7 @@ crate::py_module! {
             let allow_slot = has_allow.then_some(base + 1);
             let allow_code =
                 resolve_allow_code(allow_slot.map(pyre_object::gc_roots::shadow_stack_get))?;
-            let owner = marshal_owner(pyre_object::gc_roots::shadow_stack_get(base), "loads")?;
+            let owner = marshal_owner(pyre_object::gc_roots::shadow_stack_get(base))?;
             unmarshal_owned(owner, allow_code)
         }
         // interp_marshal.py `dump(w_data, w_f, version=Py_MARSHAL_VERSION)`
@@ -1676,7 +1645,7 @@ mod tests {
     #[test]
     fn exact_bytes_are_held_for_unmarshal() {
         let input = bytesobject::w_bytes_from_bytes(b"payload");
-        let owner = marshal_owner(input, "loads").expect("bytes input");
+        let owner = marshal_owner(input).expect("bytes input");
 
         assert!(std::ptr::eq(owner, input));
     }

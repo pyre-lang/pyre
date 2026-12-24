@@ -1913,12 +1913,14 @@ fn raw_unicode_escape_decode_impl(
 }
 
 fn escape_decode_impl(
-    w_obj: PyObjectRef,
-    errors: PyObjectRef,
+    mut w_obj: PyObjectRef,
+    mut errors: PyObjectRef,
 ) -> Result<PyObjectRef, crate::PyError> {
     let data = if unsafe { is_str(w_obj) } {
         unsafe { w_str_get_wtf8(w_obj) }.as_bytes().to_vec()
-    } else if let Some(src) = crate::typedef::buffer_as_bytes_like(w_obj)? {
+    } else if let Some(src) =
+        pyre_object::with_roots!(w_obj, errors => crate::typedef::buffer_as_bytes_like(w_obj))?
+    {
         unsafe { pyre_object::bytesobject::bytes_like_data(src) }.to_vec()
     } else {
         return Err(bad_buffer_arg(w_obj));

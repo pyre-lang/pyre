@@ -4855,15 +4855,48 @@ pub fn translate_op(
                 } else {
                     base_hl
                 };
-                seed_raw_item_annotation(&result, LowLevelType::Signed);
+                // A `Vec` of one-word items stored inline is a substructure:
+                // `getsubstruct` answers `Ptr(SUBSTRUCT)`, here the header
+                // pointer `RustVecRepr` lowers, so the address takes the
+                // field's declared type (`ann_cast_int_to_ptr`).
+                let vec_spelling =
+                    projected_owner_field_spelling(call_registry, field).filter(|spelling| {
+                        call_registry
+                            .bookkeeper()
+                            .project_rust_vec(spelling)
+                            .is_some()
+                    });
+                let sum = if vec_spelling.is_some() {
+                    Hlvalue::Variable(Variable::new())
+                } else {
+                    result.clone()
+                };
                 ops.push(FlowspaceOp::new(
                     "add",
                     vec![
                         address,
                         Hlvalue::Constant(Constant::new(ConstValue::Int(offset as i64))),
                     ],
-                    result,
+                    sum.clone(),
                 ));
+                if let Some(spelling) = vec_spelling {
+                    let cast = HOST_ENV
+                        .lookup_builtin(crate::runtime_names::shims::CAST_INSTANCE)
+                        .ok_or_else(|| {
+                            TyperError::message(
+                                "__cast_instance_intrinsic missing from HOST_ENV bootstrap",
+                            )
+                        })?;
+                    ops.push(FlowspaceOp::new(
+                        "simple_call",
+                        vec![
+                            Hlvalue::Constant(Constant::new(ConstValue::HostObject(cast))),
+                            sum,
+                            Hlvalue::Constant(Constant::new(ConstValue::byte_str(&spelling))),
+                        ],
+                        result,
+                    ));
+                }
                 return Ok(ops);
             }
             // `retarget_vec_operand` reuses this FieldRead's result as the
@@ -13242,10 +13275,139 @@ mod tests {
         let Hlvalue::Variable(result) = &lowered[1].result else {
             panic!("address result")
         };
+        // `consider_op` binds the sum. A binding written here first would
+        // have to contain it, and a nonneg or constant base is narrower.
+        assert!(result.annotation.borrow().is_none());
+    }
+
+    /// The address of an inline one-word-item `Vec` is the header pointer
+    /// `RustVecRepr` lowers, not the integer it was computed as.
+    #[test]
+    fn inline_vec_field_address_rtypes_through_rustvec_getitem() {
+        use crate::translator::rtyper::cutover::specialize_legacy_graph_with_registry_returning_value_to_var;
+        use crate::translator::rtyper::lltypesystem::lltype::GcKind;
+        let registry = empty_call_registry();
+        let owner = "BorrowedVecHolder";
+        let spelling = "*mut Vec<i64>";
+        let sid = majit_ir::descr::StructId::from_canonical(owner);
+        let mut cc = crate::call::CallControl::new();
+        cc.set_struct_layout(
+            sid,
+            crate::call::StructLayout {
+                size: 32,
+                align: 8,
+                gckind: GcKind::Raw,
+                repr_transparent: false,
+                fields: vec![crate::call::StructFieldLayout {
+                    name: "strides".into(),
+                    offset: 8,
+                    size: 8,
+                    flag: majit_ir::descr::ArrayFlag::Unsigned,
+                    field_type: majit_ir::value::Type::Int,
+                    rank: None,
+                }],
+                host: None,
+                ll_struct: std::cell::RefCell::new(None),
+                ll_struct_by_args: std::cell::RefCell::new(HashMap::new()),
+            },
+        );
+        let mut fields = crate::front::StructFieldRegistry::default();
+        fields.fields.insert(
+            owner.to_string(),
+            vec![("strides".to_string(), spelling.to_string())],
+        );
+        registry.bookkeeper().set_struct_fields(Rc::new(fields));
+        registry
+            .bookkeeper()
+            .set_struct_layouts(cc.struct_layouts_handle());
+
+        let mut graph = LegacyGraph::new("borrowed_vec_index");
+        let entry = graph.startblock;
+        let mut input = |graph: &mut LegacyGraph, name: &str| {
+            let var = graph
+                .push_op_var(
+                    entry,
+                    OpKind::Input {
+                        name: name.to_string(),
+                        ty: ValueType::Int,
+                        class_root: None,
+                        param: None,
+                    },
+                    true,
+                )
+                .unwrap();
+            graph.push_inputarg_var(entry, var.clone());
+            var
+        };
+        let base = input(&mut graph, "holder");
+        base.set_concretetype(Some(LowLevelType::Signed));
+        let index = input(&mut graph, "i");
+        let strides = graph
+            .push_op_var(
+                entry,
+                OpKind::FieldRead {
+                    base,
+                    field: crate::model::FieldDescriptor::new("strides", Some(owner.into()))
+                        .with_owner_id(Some(sid))
+                        .with_owner_declared_gc(Some(false))
+                        .with_taken_by_address(true),
+                    ty: ValueType::Int,
+                    pure: false,
+                },
+                true,
+            )
+            .unwrap();
+        let item = graph
+            .push_op_var(
+                entry,
+                OpKind::Call {
+                    target: crate::model::CallTarget::FunctionPath {
+                        segments: vec!["vec".into(), "Vec".into(), "index".into()],
+                        resolved_path: None,
+                        fun_decl_id: None,
+                        specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
+                        generic_rust_args: Vec::new(),
+                    },
+                    args: crate::model::call_args(vec![strides.clone(), index]),
+                    result_ty: ValueType::Int,
+                },
+                true,
+            )
+            .unwrap();
+        graph.set_return(entry, Some(item));
+
+        let (value_to_var, _) =
+            specialize_legacy_graph_with_registry_returning_value_to_var(&graph, &registry)
+                .expect("an inline Vec borrow must annotate and rtype");
+        let header = value_to_var.get(&strides).expect("header must project");
         assert!(matches!(
-            result.annotation.borrow().as_deref(),
-            Some(SomeValue::Integer(_))
+            header.annotation.borrow().as_deref(),
+            Some(SomeValue::RustVec(_))
         ));
+        assert_eq!(
+            header.concretetype(),
+            Some(crate::translator::rtyper::rrustvec::rust_vec_lltype(
+                &LowLevelType::Signed
+            ))
+        );
+        let (ann, _) = registry.ensure_session().expect("session after specialize");
+        let names: Vec<String> = ann
+            .annotated
+            .borrow()
+            .values()
+            .find_map(|g| g.clone())
+            .map(|g| g.borrow().startblock.clone())
+            .expect("specialized subject graph")
+            .borrow()
+            .operations
+            .iter()
+            .map(|op| op.opname.clone())
+            .collect();
+        assert!(
+            names.starts_with(&["int_add".to_string(), "cast_int_to_ptr".to_string()]),
+            "the header is int_add(p, offsetof) retyped, got {names:?}"
+        );
     }
 
     #[test]

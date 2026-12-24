@@ -6238,6 +6238,9 @@ pub(in crate::front::mir) struct LlbcDerived {
     unique_foreign_struct_instantiation: std::sync::OnceLock<Vec<(String, String)>>,
     /// `_immutable_fields_` of this artefact (`harvest_immutable_fields_from_llbcs`).
     immutable_fields: std::sync::OnceLock<super::ImmutableFieldsTable>,
+    /// `_immutable_fields_` of this artefact and the crates it links against,
+    /// seeded like `exception_class_hints`.
+    program_immutable_fields: std::sync::OnceLock<super::ImmutableFieldsTable>,
     /// Adt nodes collected from this artefact's TypeDecls, signatures, and
     /// FunDecl bodies for foreign generic struct instantiations. Spelling
     /// the suffix still takes the caller's tombstone set.
@@ -6281,6 +6284,41 @@ pub(in crate::front::mir) fn artefact_immutable_fields(
     llbc_derived(llbc).immutable_fields.get_or_init(|| {
         crate::front::llbc_hints::harvest_immutable_fields_from_llbcs(std::slice::from_ref(llbc))
     })
+}
+
+/// Install `fields` as the `_immutable_fields_` declarations of this artefact
+/// and the crates it links against.
+///
+/// The marker const stays in the crate that declares the class, while a type
+/// declaration is copied into every artefact that uses it. Call once, after
+/// any `type_decls_mut` that drops `Llbc::derived` and before lowering.
+pub(crate) fn seed_program_immutable_fields(llbc: &Llbc, fields: super::ImmutableFieldsTable) {
+    if llbc_derived(llbc)
+        .program_immutable_fields
+        .set(fields)
+        .is_err()
+    {
+        panic!("immutable fields queried before the program-wide seed");
+    }
+}
+
+/// The ranks `td`'s class declares for its fields, wherever in the program the
+/// declaration is. An artefact that was never seeded answers from its own
+/// harvest.
+///
+/// Only the crate-stripped path names the class here: a bare leaf can be the
+/// harvest key of an unrelated class in another crate.
+pub(in crate::front::mir) fn program_immutable_field_ranks(
+    td: &TypeDecl,
+    llbc: &Llbc,
+) -> std::collections::HashMap<String, crate::model::ImmutableRank> {
+    let table = llbc_derived(llbc)
+        .program_immutable_fields
+        .get_or_init(|| artefact_immutable_fields(llbc).clone());
+    table
+        .get(&strip_crate_prefix(&td.item_meta.name_path_str()))
+        .map(|fields| fields.iter().cloned().collect())
+        .unwrap_or_default()
 }
 
 /// Memoize [`crate::front::llbc_hints::global_marker_str`] per global def id.

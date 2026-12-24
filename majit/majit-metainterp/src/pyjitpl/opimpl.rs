@@ -10131,6 +10131,112 @@ where
         TraceAction::Continue
     }
 
+    /// An int operand of the running instruction: a register, or the signed
+    /// immediate byte of the `c` argcode.
+    fn next_int_operand<const IMMEDIATE: bool>(&mut self, ctx: &mut TraceCtx) -> (OpRef, i64) {
+        if IMMEDIATE {
+            let value = self.frames.current_mut().next_u8() as i8 as i64;
+            (ctx.const_int(value), value)
+        } else {
+            let reg = self.frames.current_mut().next_reg() as usize;
+            self.read_int_reg(ctx, reg)
+        }
+    }
+
+    // pyjitpl.py `opimpl_newstr`: `return self.execute(rop.NEWSTR,
+    // lengthbox)`. Encoding `newstr/i>r` / `newstr/c>r`: [length][dst u8].
+    #[inline(never)]
+    pub(super) fn opimpl_newstr<const LENGTH_IMM: bool>(
+        &mut self,
+        ctx: &mut TraceCtx,
+        _sym: &mut S,
+        _runtime: &R,
+        _bytecode: u8,
+    ) -> TraceAction {
+        let (length, length_value) = self.next_int_operand::<LENGTH_IMM>(ctx);
+        let dst = self.frames.current_mut().next_reg() as usize;
+        let count = usize::try_from(length_value).expect("newstr: negative length");
+        let word = std::mem::size_of::<usize>();
+        // `rstr.STR`: hash word, length word, chars and `extra_item_after_alloc`.
+        let payload = (2 * word + 1)
+            .checked_add(count)
+            .expect("newstr: string size overflow");
+        // Same no-collect rule as `opimpl_new_array`: the register bank is
+        // not a root set, so the block comes from the non-moving old gen.
+        let tid = majit_gc::lowlevel_str_type_id();
+        let ptr = if tid != 0 && majit_gc::collector_installed() {
+            let ptr = majit_gc::alloc_oldgen_typed(tid, payload).0;
+            if ptr == 0 {
+                return TraceAction::Abort;
+            }
+            ptr
+        } else if let Some(ptr) = host_malloc_fixedsize(payload) {
+            ptr as usize
+        } else {
+            let layout = std::alloc::Layout::from_size_align(payload, 8)
+                .expect("newstr: invalid string layout");
+            unsafe { std::alloc::alloc_zeroed(layout) as usize }
+        };
+        if ptr == 0 {
+            return TraceAction::Abort;
+        }
+        unsafe {
+            std::ptr::write_bytes(ptr as *mut u8, 0, payload);
+            *((ptr + word) as *mut usize) = count;
+        }
+        ctx.heapcache_invalidate_caches(OpCode::Newstr, &[length]);
+        let opref = ctx.execute_and_record(
+            Some(self.cpu.as_ref()),
+            OpCode::Newstr,
+            None,
+            &[length],
+            Some(Value::Ref(majit_ir::GcRef(ptr))),
+            self.last_exception_value,
+        );
+        self.set_ref_reg(ctx, dst, Some(opref), Some(ptr as i64));
+        TraceAction::Continue
+    }
+
+    // pyjitpl.py `opimpl_strsetitem`: `return self.execute(rop.STRSETITEM,
+    // strbox, indexbox, newcharbox)`. Encoding `strsetitem/rii` and its `c`
+    // forms: [string_reg u8][index][newchar].
+    #[inline(never)]
+    pub(super) fn opimpl_strsetitem<const INDEX_IMM: bool, const CHAR_IMM: bool>(
+        &mut self,
+        ctx: &mut TraceCtx,
+        _sym: &mut S,
+        _runtime: &R,
+        _bytecode: u8,
+    ) -> TraceAction {
+        let src = self.frames.current_mut().next_reg() as usize;
+        let (string, addr) = self.read_ref_reg(ctx, src);
+        let (index, index_value) = self.next_int_operand::<INDEX_IMM>(ctx);
+        let (newchar, newchar_value) = self.next_int_operand::<CHAR_IMM>(ctx);
+        assert_ne!(addr, 0, "strsetitem: null string");
+        let word = std::mem::size_of::<usize>();
+        let len = unsafe { *((addr as usize + word) as *const usize) as i64 };
+        assert!(
+            index_value >= 0 && index_value < len,
+            "strsetitem: index {index_value} outside 0..{len}"
+        );
+        // `llmodel.py bh_strsetitem` stores `chr(newchar)`.
+        let byte = u8::try_from(newchar_value).expect("strsetitem: character out of range");
+        unsafe {
+            *((addr as usize + 2 * word + index_value as usize) as *mut u8) = byte;
+        }
+        let args = [string, index, newchar];
+        ctx.heapcache_invalidate_caches(OpCode::Strsetitem, &args);
+        ctx.execute_and_record(
+            Some(self.cpu.as_ref()),
+            OpCode::Strsetitem,
+            None,
+            &args,
+            None,
+            self.last_exception_value,
+        );
+        TraceAction::Continue
+    }
+
     #[inline(never)]
     #[allow(unused_variables)]
     fn opimpl_unknown(

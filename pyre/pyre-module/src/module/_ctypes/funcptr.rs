@@ -2943,6 +2943,7 @@ fn internal_memoryview_at(args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_inte
             address,
             size: size as usize,
             readonly,
+            exporter: None,
         },
         w_obj,
         w_fmt: roots.get(fmt_slot),

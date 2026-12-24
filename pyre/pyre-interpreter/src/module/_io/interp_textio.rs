@@ -805,7 +805,7 @@ impl W_TextIOWrapper {
         let _ = pyre_object::gc_roots::pin_root(Self::from_slot(slot).w_decoder);
         let size_slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::pin_root(w_int_new(chunk_size as i64));
-        let input = super::call_method_result(
+        let mut input = super::call_method_result(
             pyre_object::gc_roots::shadow_stack_get(buffer_slot),
             method,
             &[pyre_object::gc_roots::shadow_stack_get(size_slot)],
@@ -813,13 +813,15 @@ impl W_TextIOWrapper {
         if unsafe { pyre_object::is_none(input) } {
             return Err(super::interp_bufferedio::make_blocking_error());
         }
-        let input_bytes =
-            unsafe { crate::builtins::file_write_buffer_bytes(input) }.map_err(|_| {
-                crate::PyError::type_error(format!(
-                    "underlying {method}() should have returned a bytes-like object, not '{}'",
-                    crate::type_methods::arg_type_name(input)
-                ))
-            })?;
+        let input_bytes = pyre_object::with_roots!(input => unsafe {
+            crate::builtins::file_write_buffer_bytes(input)
+        })
+        .map_err(|_| {
+            crate::PyError::type_error(format!(
+                "underlying {method}() should have returned a bytes-like object, not '{}'",
+                crate::type_methods::arg_type_name(input)
+            ))
+        })?;
         let nbytes = input_bytes.len();
         let eof = nbytes == 0;
         let bytes_slot = pyre_object::gc_roots::shadow_stack_len();
@@ -895,17 +897,19 @@ impl W_TextIOWrapper {
         let _roots = pyre_object::gc_roots::push_roots();
         let slot = self.pin_self();
         let mut result = Self::from_slot(slot).decoded.get_chars(None);
-        let input = Self::from_slot(slot).call_buffer("read", &[])?;
+        let mut input = Self::from_slot(slot).call_buffer("read", &[])?;
         if unsafe { pyre_object::is_none(input) } {
             return Err(super::interp_bufferedio::make_blocking_error());
         }
-        let input_bytes =
-            unsafe { crate::builtins::file_write_buffer_bytes(input) }.map_err(|_| {
-                crate::PyError::type_error(format!(
-                    "underlying read() should have returned a bytes-like object, not '{}'",
-                    crate::type_methods::arg_type_name(input)
-                ))
-            })?;
+        let input_bytes = pyre_object::with_roots!(input => unsafe {
+            crate::builtins::file_write_buffer_bytes(input)
+        })
+        .map_err(|_| {
+            crate::PyError::type_error(format!(
+                "underlying read() should have returned a bytes-like object, not '{}'",
+                crate::type_methods::arg_type_name(input)
+            ))
+        })?;
         let bytes_slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::pin_root(pyre_object::bytesobject::w_bytes_from_bytes(
             &input_bytes,

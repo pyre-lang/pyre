@@ -365,6 +365,37 @@ pub unsafe fn w_array_exports_decref(obj: PyObjectRef) {
     }
 }
 
+/// `W_ArrayBase.buffer_w` — `ArrayView(ArrayBuffer(self), self.typecode,
+/// self.itemsize, False, w_obj=self)`.
+///
+/// The storage is always writable, so no request flag can refuse it.  The
+/// format object is allocated before the export is counted: `None` means that
+/// allocation failed with MemoryError pending, and no export is held.  The
+/// matching decrement is `Buffer::release_export` / `w_array_exports_decref`.
+///
+/// The view holds raw references the collector does not see until it is
+/// attached to a memoryview, so the caller must not allocate before then.
+///
+/// # Safety
+/// `w_obj` must be a live `array.array` instance (`is_array`).
+pub unsafe fn w_array_buffer_w(mut w_obj: PyObjectRef) -> Option<crate::bufferview::BufferView> {
+    unsafe {
+        let fmt = typecode_str(w_array_typecode(w_obj));
+        let w_fmt = crate::with_roots!(w_obj => crate::unicodeobject::w_str_new_managed(fmt));
+        if w_fmt.is_null() {
+            return None;
+        }
+        w_array_exports_incref(w_obj);
+        Some(crate::bufferview::BufferView::Raw {
+            backing: crate::buffer::Buffer::Array { w_obj },
+            w_obj,
+            w_fmt,
+            itemsize: w_array_itemsize(w_obj) as i64,
+            length: w_array_bytes(w_obj).len() as i64,
+        })
+    }
+}
+
 /// Box element `index` as a Python object per the array's typecode
 /// (`interp_array.py W_Array.w_getitem`).  `index` must be `< len`.
 ///
@@ -516,6 +547,36 @@ mod tests {
             assert!(!crate::pyobject::is_exact_type(obj, &ARRAY_TYPE));
             assert_eq!(w_array_len(obj), 0);
             w_array_dealloc(obj);
+        }
+    }
+
+    /// `W_ArrayBase.buffer_w` — `ArrayView` with the typecode as its format,
+    /// for the base and the `_getusercls` layout alike.
+    #[test]
+    fn w_array_buffer_w_is_a_counted_typed_view() {
+        let base = w_array_from_bytes(b'H', 2, vec![1, 0, 2, 0]);
+        let user = w_array_user_new(b'D', 16, get_instantiate(&ARRAY_TYPE));
+        for (obj, fmt, itemsize, bytes) in [
+            (base, "H", 2, &[1u8, 0, 2, 0][..]),
+            (user, "Zd", 16, &[][..]),
+        ] {
+            unsafe {
+                assert_eq!(w_array_exports(obj), 0);
+                let view = w_array_buffer_w(obj).expect("the format string is allocated");
+                assert_eq!(w_array_exports(obj), 1);
+                assert_eq!(view.itemsize(), itemsize);
+                assert_eq!(view.as_contiguous_bytes().unwrap(), bytes);
+                assert!(!view.backing().readonly());
+                assert!(view.backing().needs_release());
+                assert!(std::ptr::eq(view.w_obj(), obj));
+                let crate::bufferview::BufferView::Raw { w_fmt, .. } = view else {
+                    panic!("an array exports a typed view");
+                };
+                assert_eq!(crate::unicodeobject::w_str_get_value_opt(w_fmt), Some(fmt));
+                view.backing().release_export();
+                assert_eq!(w_array_exports(obj), 0);
+                w_array_dealloc(obj);
+            }
         }
     }
 

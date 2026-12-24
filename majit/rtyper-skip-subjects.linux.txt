@@ -302,6 +302,7 @@ two-phase-annotate-skipped	pyre_interpreter::baseobjspace::super_getattribute_st
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::super_getattribute_wtf8
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::takewhile_next_w
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::tee_iterable_next_w
+two-phase-annotate-skipped	pyre_interpreter::baseobjspace::try_buffer_w
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::tuple_descr_getslice
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::type_del_annotations
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::type_get_annotations
@@ -365,6 +366,7 @@ two-phase-annotate-skipped	pyre_interpreter::builtins::unicode_error_index_w
 two-phase-annotate-skipped	pyre_interpreter::builtins::unicode_error_index_w::<Impl>::call_once
 two-phase-annotate-skipped	pyre_interpreter::builtins::unpack_complex
 two-phase-annotate-skipped	pyre_interpreter::builtins::w_memoryview_cast_1d
+two-phase-annotate-skipped	pyre_interpreter::builtins::w_memoryview_new_python_buffer
 two-phase-annotate-skipped	pyre_interpreter::builtins::w_memoryview_new_restricted_snapshot
 two-phase-annotate-skipped	pyre_interpreter::builtins::w_range_new
 two-phase-annotate-skipped	pyre_interpreter::builtins::w_range_new_start_stop
@@ -1815,6 +1817,7 @@ two-phase-never-a-subject	pyre_interpreter::objspace::descroperation::invert
 two-phase-never-a-subject	pyre_interpreter::opcode_ops::unary_invert_value
 two-phase-rtype-skipped	host_seam_stub::catch_sandbox_stub__spec_PyError__fae28653cbf1e1be
 two-phase-rtype-skipped	pyre_interpreter::argument::<Impl>::match_signature
+two-phase-rtype-skipped	pyre_interpreter::baseobjspace::native_buffer_w
 two-phase-rtype-skipped	pyre_interpreter::call::make_user_call_frame
 two-phase-rtype-skipped	pyre_interpreter::error::<Impl>::clean_strerror
 two-phase-rtype-skipped	pyre_interpreter::gateway::builtin_code_fn_eq
@@ -1825,6 +1828,7 @@ two-phase-rtype-skipped	pyre_interpreter::type_methods::format_char
 two-phase-rtype-skipped	pyre_module::module::_queue::parse_timeout
 two-phase-rtype-skipped	pyre_module::module::_queue::simplequeue_get
 two-phase-rtype-skipped	pyre_object::buffer::<Impl>::clone
+two-phase-rtype-skipped	pyre_object::bufferview::<Impl>::with_obj
 two-phase-rtype-skipped	pyre_object::celldict::<Impl>::get_empty_storage
 two-phase-rtype-skipped	pyre_object::dictmultiobject::<Impl>::equivalent
 two-phase-rtype-skipped	pyre_object::dictmultiobject::<Impl>::get_empty_storage

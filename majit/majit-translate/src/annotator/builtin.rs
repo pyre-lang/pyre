@@ -2836,11 +2836,14 @@ fn cast_instance_intrinsic(
     // A `Vec` of one-word items is `SomeRustVec` (`project_rust_vec`),
     // not `SomeList`. The unique-graph of `gc_alloc_young_storage_box`
     // (`specialize:argtype(0)`) seeds that dest as RustVec. Recast a
-    // list / GCREF operand to that dest (`ann_cast_pointer`).
+    // list / GCREF operand to that dest (`ann_cast_pointer`). The header
+    // is a raw struct, so the address word of an inline `Vec` field is
+    // also an operand (`ann_cast_int_to_ptr`).
     if matches!(&projected, SomeValue::RustVec(_)) {
         return match operand {
             SomeValue::RustVec(_) => Ok(operand.clone()),
-            SomeValue::Instance(_)
+            SomeValue::Integer(_)
+            | SomeValue::Instance(_)
             | SomeValue::Ptr(_)
             | SomeValue::Address(_)
             | SomeValue::List(_)

@@ -297,6 +297,9 @@ fn build_semantic_program_via_active_frontend(
             // then its own markers. Later crates stay out of that prefix.
             let mut exception_class_hints: Vec<front::llbc_hints::ExceptionClassHint> = Vec::new();
             let mut exception_class_hint_ends: Vec<usize> = Vec::new();
+            // `_immutable_fields_` is a class attribute, and the marker const
+            // stays in the declaring crate. Keyed as `program.immutable_fields`.
+            let mut program_immutable_fields = std::collections::HashMap::new();
             // Root-stack effects, harvested in link order: each artefact is
             // analysed with the effects of the crates it depends on already
             // published, so a call into one of them reads that body's answer.
@@ -334,6 +337,11 @@ fn build_semantic_program_via_active_frontend(
                     exception_class_hints.clone(),
                 );
                 exception_class_hint_ends.push(exception_class_hints.len());
+                for (name, fields) in front::llbc_hints::harvest_immutable_fields_from_llbcs(
+                    std::slice::from_ref(&llbc),
+                ) {
+                    program_immutable_fields.entry(name).or_insert(fields);
+                }
                 llbc.register_stack_sensitive_fns(stack_sensitive.iter().cloned());
                 llbc.register_stack_depth_neutral_fns(stack_depth_neutral.iter().cloned());
                 llbc.register_stack_leaves_above_fns(stack_leaves_above.iter().cloned());
@@ -512,6 +520,7 @@ fn build_semantic_program_via_active_frontend(
                     &llbc,
                     exception_class_hints[..exception_class_hint_ends[ord]].to_vec(),
                 );
+                front::mir::seed_program_immutable_fields(&llbc, program_immutable_fields.clone());
                 if !eval_hook_graphs.is_empty() {
                     llbc.set_eval_hook_graphs(eval_hook_graphs.clone());
                 }

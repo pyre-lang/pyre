@@ -3205,7 +3205,8 @@ impl<'a> Lowering<'a> {
                 // instead of emitting an unregistered clone/to_owned.
                 if args.len() == 1
                     && (self.is_string_clone_identity(&reg, first_arg_ty.as_ref())
-                        || self.is_copy_scalar_or_thin_ptr_clone(&reg, first_arg_ty.as_ref()))
+                        || self.is_copy_scalar_or_thin_ptr_clone(&reg, first_arg_ty.as_ref())
+                        || self.is_copy_niche_option_clone(&reg, first_arg_ty.as_ref()))
                     // A `Wtf8::to_wtf8_buf` that defines a proven mutable
                     // accumulator is not the ordinary immutable-string copy
                     // this identity arm models.  Its later `push*` calls and

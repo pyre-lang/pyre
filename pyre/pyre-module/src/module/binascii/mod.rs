@@ -61,8 +61,7 @@ fn slot_u32(w: PyObjectRef, default: u32) -> Result<u32, pyre_interpreter::PyErr
 
 /// `ascii_buffer_converter` — accept a str (ASCII) or any bytes-like and
 /// surface the raw bytes.  Only the `a2b_*` decoders take a str source.
-#[pyre_macros::gc_roots]
-fn as_bytes(obj: PyObjectRef) -> Result<Vec<u8>, pyre_interpreter::PyError> {
+fn as_bytes(mut obj: PyObjectRef) -> Result<Vec<u8>, pyre_interpreter::PyError> {
     unsafe {
         if is_str(obj) {
             // The ASCII check runs on the raw buffer: a lone surrogate is
@@ -81,9 +80,10 @@ fn as_bytes(obj: PyObjectRef) -> Result<Vec<u8>, pyre_interpreter::PyError> {
             // non-contiguous memoryview names its own type rather than
             // surfacing the ValueError or BufferError the acquisition
             // raised. Only the `b2a_*` converter keeps those.
-            let acquired = pyre_interpreter::typedef::require_contiguous_buffer(obj)
-                .and_then(|()| pyre_interpreter::typedef::buffer_as_bytes_like(obj))
-                .unwrap_or(None);
+            let acquired = pyre_object::with_roots!(obj => {
+                pyre_interpreter::typedef::buffer_as_bytes_like(obj)
+            })
+            .unwrap_or(None);
             match acquired {
                 Some(src) => Ok(bytesobject::bytes_like_data(src).to_vec()),
                 None => Err(pyre_interpreter::PyError::type_error(format!(
@@ -97,10 +97,8 @@ fn as_bytes(obj: PyObjectRef) -> Result<Vec<u8>, pyre_interpreter::PyError> {
 
 /// The `Py_buffer` converter — the `b2a_*` encoders and the checksums take a
 /// bytes-like source only, so a str of any kind is rejected by its type.
-#[pyre_macros::gc_roots]
-fn as_buffer_bytes(obj: PyObjectRef) -> Result<Vec<u8>, pyre_interpreter::PyError> {
-    pyre_interpreter::typedef::require_contiguous_buffer(obj)?;
-    match { pyre_interpreter::typedef::buffer_as_bytes_like(obj) }? {
+fn as_buffer_bytes(mut obj: PyObjectRef) -> Result<Vec<u8>, pyre_interpreter::PyError> {
+    match pyre_object::with_roots!(obj => pyre_interpreter::typedef::buffer_as_bytes_like(obj))? {
         Some(src) => Ok(unsafe { bytesobject::bytes_like_data(src) }.to_vec()),
         _ => Err(pyre_interpreter::PyError::type_error(format!(
             "a bytes-like object is required, not '{}'",
@@ -327,19 +325,23 @@ pyre_interpreter::py_module! {
         }
         fn a2b_qp(
             data: PyObjectRef,
-            #[default(pyre_object::boolobject::w_bool_from(false))] header: PyObjectRef,
+            #[default(pyre_object::boolobject::w_bool_from(false))] mut header: PyObjectRef,
         ) -> Result<PyObjectRef, pyre_interpreter::PyError> {
-            let data = as_bytes(arg_required(data, "a2b_qp", "data", 1)?)?;
+            let data = pyre_object::with_roots!(header => {
+                as_bytes(arg_required(data, "a2b_qp", "data", 1)?)
+            })?;
             let header = clinic_bool(header, false)?;
             Ok(w_bytes_from_bytes(&common_binascii::a2b_qp(&data, header)))
         }
         fn b2a_qp(
             data: PyObjectRef,
-            #[default(pyre_object::boolobject::w_bool_from(false))] quotetabs: PyObjectRef,
+            #[default(pyre_object::boolobject::w_bool_from(false))] mut quotetabs: PyObjectRef,
             #[default(pyre_object::boolobject::w_bool_from(true))] mut istext: PyObjectRef,
             #[default(pyre_object::boolobject::w_bool_from(false))] mut header: PyObjectRef,
         ) -> Result<PyObjectRef, pyre_interpreter::PyError> {
-            let data = as_buffer_bytes(arg_required(data, "b2a_qp", "data", 1)?)?;
+            let data = pyre_object::with_roots!(quotetabs, istext, header => {
+                as_buffer_bytes(arg_required(data, "b2a_qp", "data", 1)?)
+            })?;
             let quotetabs = pyre_object::with_roots!(header, istext => clinic_bool(quotetabs, false))?;
             let istext = pyre_object::with_roots!(header => clinic_bool(istext, true))?;
             let header = clinic_bool(header, false)?;
@@ -432,9 +434,11 @@ pyre_interpreter::py_module! {
             #[posonly]
             #[kwonly]
             #[default(pyre_object::boolobject::w_bool_from(false))]
-            backtick: PyObjectRef,
+            mut backtick: PyObjectRef,
         ) -> Result<PyObjectRef, pyre_interpreter::PyError> {
-            let data = as_buffer_bytes(arg_required(data, "b2a_uu", "data", 1)?)?;
+            let data = pyre_object::with_roots!(backtick => {
+                as_buffer_bytes(arg_required(data, "b2a_uu", "data", 1)?)
+            })?;
             let backtick = clinic_bool(backtick, false)?;
             let out = common_binascii::b2a_uu(&data, backtick).map_err(transform_error)?;
             Ok(w_bytes_from_bytes(&out))
@@ -665,10 +669,12 @@ pyre_interpreter::py_module! {
 /// controls validated by [`sep_args`].
 fn hexlify_impl(
     data: PyObjectRef,
-    sep: PyObjectRef,
-    bytes_per_sep: PyObjectRef,
+    mut sep: PyObjectRef,
+    mut bytes_per_sep: PyObjectRef,
 ) -> Result<PyObjectRef, pyre_interpreter::PyError> {
-    let data = as_buffer_bytes(arg_required(data, "hexlify", "data", 1)?)?;
+    let data = pyre_object::with_roots!(sep, bytes_per_sep => {
+        as_buffer_bytes(arg_required(data, "hexlify", "data", 1)?)
+    })?;
     let (sep, bytes_per_sep) = sep_args(sep, bytes_per_sep)?;
     Ok(w_bytes_from_bytes(&common_binascii::hexlify(
         &data,
@@ -677,12 +683,13 @@ fn hexlify_impl(
     )))
 }
 
-#[pyre_macros::gc_roots]
 fn a2b_hex_impl(
     hexstr: PyObjectRef,
-    ignorechars: PyObjectRef,
+    mut ignorechars: PyObjectRef,
 ) -> Result<PyObjectRef, pyre_interpreter::PyError> {
-    let data = as_bytes(arg_required(hexstr, "a2b_hex", "hexstr", 1)?)?;
+    let data = pyre_object::with_roots!(ignorechars => {
+        as_bytes(arg_required(hexstr, "a2b_hex", "hexstr", 1)?)
+    })?;
     let ignore = ignorechars_bytes(ignorechars)?;
     let out = transforms::a2b_hex(&data, &ignore).map_err(local_transform_error)?;
     Ok(w_bytes_from_bytes(&out))
@@ -691,26 +698,24 @@ fn a2b_hex_impl(
 /// interp_crc32.py `crc32(space, data, oldcrc=0)` — all-positional-only:
 /// `data` required, `oldcrc` an optional truncated-int.
 fn crc32(args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interpreter::PyError> {
-    let data = as_buffer_bytes(arg_required(
-        args.first().copied().unwrap_or(PY_NULL),
-        "crc32",
-        "data",
-        1,
-    )?)?;
-    let init = slot_u32(args.get(1).copied().unwrap_or(PY_NULL), 0)?;
+    let data = args.first().copied().unwrap_or(PY_NULL);
+    let mut oldcrc = args.get(1).copied().unwrap_or(PY_NULL);
+    let data = pyre_object::with_roots!(oldcrc => {
+        as_buffer_bytes(arg_required(data, "crc32", "data", 1)?)
+    })?;
+    let init = slot_u32(oldcrc, 0)?;
     Ok(w_int_new(common_binascii::crc32(&data, init) as i64))
 }
 
 /// interp_hqx.py `crc_hqx(space, data, w_oldcrc)` — both positional-only
 /// and required.
 fn crc_hqx(args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interpreter::PyError> {
-    let data = as_buffer_bytes(arg_required(
-        args.first().copied().unwrap_or(PY_NULL),
-        "crc_hqx",
-        "data",
-        1,
-    )?)?;
-    let crc = arg_required(args.get(1).copied().unwrap_or(PY_NULL), "crc_hqx", "crc", 2)?;
+    let data = args.first().copied().unwrap_or(PY_NULL);
+    let mut crc = args.get(1).copied().unwrap_or(PY_NULL);
+    let data = pyre_object::with_roots!(crc => {
+        as_buffer_bytes(arg_required(data, "crc_hqx", "data", 1)?)
+    })?;
+    let crc = arg_required(crc, "crc_hqx", "crc", 2)?;
     let init = pyre_interpreter::baseobjspace::truncatedint_w(crc)? as u32;
     Ok(w_int_new(common_binascii::crc_hqx(&data, init) as i64))
 }

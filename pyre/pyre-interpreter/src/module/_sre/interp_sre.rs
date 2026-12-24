@@ -1191,31 +1191,21 @@ fn pattern_is_known_unicode(pat: PyObjectRef) -> bool {
     !unsafe { is_none(w_pattern) } && unsafe { is_str(w_pattern) }
 }
 
-/// `readbuf_w` (interp_sre.py:283) — the buffer-providing object backing a
-/// read-buffer subject that is not itself `bytes`/`bytearray`.  pyre's only
-/// such producer is `memoryview`; its live byte backing plays the captured
-/// `BufMatchContext._buffer` (kept alive by the match it is stored into).
-/// `PY_NULL` if `obj` is not a memoryview.
+/// `readbuf_w` (interp_sre.py) — the buffer-providing object backing a
+/// read-buffer subject that is not itself `bytes`/`bytearray`: the subject's
+/// bytes, captured as `BufMatchContext._buffer` and kept alive by the match it
+/// is stored into.  `PY_NULL` for a `str`/`bytes`/`bytearray` subject, which
+/// `subject_of` re-resolves from `string`.
+///
+/// [3.15-spec] `getstring` (v3.15.2 Modules/_sre/sre.c) answers any failed
+/// `PyBUF_SIMPLE` request as if the subject had no buffer (`PY_NULL` here),
+/// where `space.readbuf_w` lets `_check_released`'s error through.
 unsafe fn readbuf_obj(obj: PyObjectRef) -> PyObjectRef {
-    if unsafe { pyre_object::memoryview::is_w_memoryview(obj) } {
-        // The subject is the view window (offset/itemsize/length/strides), not
-        // the whole backing — materialize the gathered slice bytes.  Any live
-        // backing (bytes/bytearray/array) exports a readable byte buffer, so
-        // the regex subject is gathered regardless of the backing type.
-        let gathered = unsafe { crate::builtins::memoryview_gather_bytes(obj) };
-        return pyre_object::bytesobject::w_bytes_from_bytes(&gathered);
-    }
-    // str / bytes / bytearray subjects are re-resolved directly from `string`
-    // (`subject_of`), so they need no captured `_buffer`.
     if unsafe { is_str(obj) } || unsafe { pyre_object::bytesobject::is_bytes_like(obj) } {
         return pyre_object::PY_NULL;
     }
-    // `readbuf_w` — any other readable-buffer exporter (e.g. `array.array`):
-    // capture its bytes as `ctx._buffer` so slicing re-reads them.
-    match unsafe { crate::typedef::buffer_as_bytes_like(obj) } {
-        Ok(Some(b)) => pyre_object::bytesobject::w_bytes_from_bytes(unsafe {
-            pyre_object::bytesobject::bytes_like_data(b)
-        }),
+    match crate::typedef::buffer_as_bytes_like(obj) {
+        Ok(Some(b)) => b,
         _ => pyre_object::PY_NULL,
     }
 }
@@ -1253,16 +1243,14 @@ fn make_subject(
     } else {
         // `make_ctx` acquires any other readable-buffer subject through
         // `readbuf_w` → `buffer_w` (a `memoryview`, or any buffer exporter such
-        // as `array.array`).  A released memoryview is rejected before its
-        // bytes are read.
-        if unsafe { pyre_object::memoryview::is_w_memoryview(string) } {
-            unsafe { crate::builtins::memoryview_check_released(string) }?;
-        }
+        // as `array.array`).
         // `is_known_unicode`: prove the subject is buffer-like via `readbuf_w`
         // *before* the pattern/subject-type check — a non-buffer object raises
         // "expected string or bytes-like object", a real buffer (memoryview /
         // array) raises the "string pattern on a bytes-like object" mismatch.
-        let w_buffer = unsafe { readbuf_obj(string) };
+        let mut string = string;
+        let mut pat = pat;
+        let w_buffer = pyre_object::with_roots!(pat, string => unsafe { readbuf_obj(string) });
         if w_buffer.is_null() {
             return Err(crate::PyError::type_error(format!(
                 "expected string or bytes-like object, got '{}'",
@@ -1704,11 +1692,12 @@ fn sre_index_int(w: PyObjectRef) -> Result<i64, crate::PyError> {
     crate::baseobjspace::int_w(indexed)
 }
 
-fn arg_int(args: &[PyObjectRef], idx: usize, default: i64) -> Result<i64, crate::PyError> {
-    match args.get(idx) {
-        Some(&w) if !w.is_null() => sre_index_int(w),
-        _ => Ok(default),
+fn arg_int(slot: usize, default: i64) -> Result<i64, crate::PyError> {
+    let w = pyre_object::gc_roots::shadow_stack_get(slot);
+    if w.is_null() {
+        return Ok(default);
     }
+    sre_index_int(w)
 }
 
 /// Optional bound int (`pos`/`endpos`/`count`) over a rooted gateway copy.
@@ -1721,10 +1710,7 @@ fn arg_int_rooted(
     default: i64,
 ) -> Result<i64, crate::PyError> {
     if idx < args_len {
-        let w = pyre_object::gc_roots::shadow_stack_get(arg_base + idx);
-        if !w.is_null() {
-            return sre_index_int(w);
-        }
+        return arg_int(arg_base + idx, default);
     }
     Ok(default)
 }
@@ -2056,8 +2042,9 @@ fn subx(args: &[PyObjectRef]) -> Result<(PyObjectRef, i64), crate::PyError> {
     // subject into traced fields.  `base` stays the replacement slot so the
     // held export below is the subject at `base + 1`.
     let pat_slot = pyre_object::gc_roots::publish_roots(&[pat]);
-    let base = pyre_object::gc_roots::publish_roots(&[repl, string]);
-    pyre_object::gc_roots::normalize_roots(pat_slot, 3);
+    let w_count = args.get(3).copied().unwrap_or(pyre_object::PY_NULL);
+    let base = pyre_object::gc_roots::publish_roots(&[repl, string, w_count]);
+    pyre_object::gc_roots::normalize_roots(pat_slot, 4);
     let w_repl = || pyre_object::gc_roots::shadow_stack_get(base);
     let string = || pyre_object::gc_roots::shadow_stack_get(base + 1);
     let code = get_code(pyre_object::gc_roots::shadow_stack_get(pat_slot))
@@ -2070,7 +2057,7 @@ fn subx(args: &[PyObjectRef]) -> Result<(PyObjectRef, i64), crate::PyError> {
     // `subj` borrows the payload; the template parse and every match
     // allocate. Re-read it through the pinned subject objects after each.
     let subject_now = || unsafe { subject_of(string(), w_buffer()) };
-    let count = arg_int(args, 3, 0)?;
+    let count = arg_int(base + 2, 0)?;
 
     // `W_SRE_Pattern.subx`: callable → filter; else `filter_as_string`
     // (str / bytes / buffer), `literal = '\\' not in filter_as_string`;
@@ -2319,8 +2306,9 @@ fn sre_pattern_split(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError
     // and the result list both allocate, and the pattern is read again after
     // each of them.
     let pat_slot = pyre_object::gc_roots::publish_roots(&[pat]);
-    let string_slot = pyre_object::gc_roots::publish_roots(&[string]);
-    pyre_object::gc_roots::normalize_roots(pat_slot, 2);
+    let w_maxsplit = args.get(2).copied().unwrap_or(pyre_object::PY_NULL);
+    let string_slot = pyre_object::gc_roots::publish_roots(&[string, w_maxsplit]);
+    pyre_object::gc_roots::normalize_roots(pat_slot, 3);
     let code = get_code(pyre_object::gc_roots::shadow_stack_get(pat_slot))
         .ok_or_else(|| crate::PyError::type_error("no compiled code"))?;
     let (subj, w_buffer) = make_subject(
@@ -2336,7 +2324,7 @@ fn sre_pattern_split(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError
             pyre_object::gc_roots::shadow_stack_get(buffer_slot),
         )
     };
-    let maxsplit = arg_int(args, 2, 0)?;
+    let maxsplit = arg_int(string_slot + 1, 0)?;
     let num_groups = unsafe {
         (*(pyre_object::gc_roots::shadow_stack_get(pat_slot) as *const W_SRE_Pattern)).num_groups
     }
@@ -2692,6 +2680,7 @@ fn compile_template_retry(
     if !crate::baseobjspace::type_error_matched(&mut err) {
         return Err(err);
     }
+    let err_slot = err.pin(&_roots);
     let w_converted = if unsafe { is_str(w_template.get()) } {
         if unsafe { pyre_object::is_exact_type(w_template.get(), &pyre_object::STR_TYPE) } {
             return Err(err);
@@ -2712,7 +2701,10 @@ fn compile_template_retry(
                     pyre_object::bytesobject::w_bytes_from_bytes(&data)
                 }
             }
-            None => return Err(err),
+            None => {
+                err.reload(&_roots, err_slot);
+                return Err(err);
+            }
         }
     };
     let w_converted = RootedObject::pin(w_converted);

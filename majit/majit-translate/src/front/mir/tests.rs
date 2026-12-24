@@ -22113,6 +22113,133 @@ fn clone_lookalike_path_stays_residual() {
     );
 }
 
+/// `core::option::<Impl>::clone` of `Option<payload>`, `payload` over a
+/// sized two-word struct (type decl 1).
+fn option_clone_leafs(payload: serde_json::Value) -> Vec<String> {
+    clone_option_leafs(&option_clone_fixture(
+        payload,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    ))
+}
+
+fn clone_option_leafs(llbc: &Llbc) -> Vec<String> {
+    let graph =
+        crate::test_support::lower_function(llbc, "clone_option").expect("lower Option clone");
+    call_leafs(&graph_ops(&graph))
+}
+
+/// `clone_option` over `Option<payload>`, with `more_types` from id 2 on.
+fn option_clone_fixture(
+    payload: serde_json::Value,
+    more_types: Vec<serde_json::Value>,
+    trait_decls: Vec<serde_json::Value>,
+    trait_impls: Vec<serde_json::Value>,
+) -> Llbc {
+    let option_ty = named_adt(0, vec![payload]);
+    let recv = serde_json::json!({"Ref": ["_", option_ty.clone(), "Shared"]});
+    let mut exporter = type_decl_struct(
+        1,
+        &["fixture", "Exporter"],
+        vec![
+            struct_field_json("first", i64_ty()),
+            struct_field_json("second", i64_ty()),
+        ],
+    );
+    exporter["layout"] = serde_json::json!([{
+        "key": "fixture-target",
+        "value": {
+            "size": 16,
+            "align": 8,
+            "variant_layouts": [{"field_offsets": [0, 8]}],
+            "repr": {"repr_algo": "Rust", "transparent": false}
+        }
+    }]);
+    let mut types = vec![
+        type_decl_struct(0, &["core", "option", "Option"], vec![]),
+        exporter,
+    ];
+    types.extend(more_types);
+    std_extern_call_fixture_with_types_and_traits(
+        "clone_option",
+        &["core", "option", "<Impl>", "clone"],
+        &[recv],
+        option_ty,
+        types,
+        trait_decls,
+        trait_impls,
+    )
+}
+
+/// `Option<&T>` is one nullable word and is `Copy`, so its clone is that
+/// word (`externalvsinternal`: a reference is copied, not its referent).
+#[test]
+fn niche_option_of_shared_ref_clone_is_the_word_itself() {
+    let leafs =
+        option_clone_leafs(serde_json::json!({"Ref": ["_", named_adt(1, vec![]), "Shared"]}));
+    assert!(
+        !leafs.iter().any(|leaf| *leaf == "clone"),
+        "Option<&T> clone must not residualize; leafs={leafs:?}"
+    );
+}
+
+/// A named `Copy` payload selects its own `impl Clone`, which need not be the
+/// word it was given, however the option is laid out.
+#[test]
+fn niche_option_of_a_copy_wrapper_clone_stays_residual() {
+    let mut wrapper = type_decl_struct(
+        2,
+        &["fixture", "Wrapper"],
+        vec![struct_field_json(
+            "word",
+            serde_json::json!({"Ref": ["_", named_adt(1, vec![]), "Shared"]}),
+        )],
+    );
+    wrapper["layout"] = serde_json::json!([{
+        "key": "fixture-target",
+        "value": {
+            "size": 8,
+            "align": 8,
+            "variant_layouts": [{"field_offsets": [0]}],
+            "repr": {"repr_algo": "Rust", "transparent": true}
+        }
+    }]);
+    let copy_decl = serde_json::json!({
+        "def_id": 0,
+        "item_meta": fixture_item_meta(ident_path(&["core", "marker", "Copy"]))
+    });
+    let llbc = option_clone_fixture(
+        named_adt(2, vec![]),
+        vec![wrapper],
+        vec![copy_decl],
+        vec![fixture_gctype_impl_for(2)],
+    );
+    let ty = |node| serde_json::from_value::<TyRef>(node).expect("type");
+    let wrapper = named_adt(2, vec![]);
+    assert!(super::tyref_is_compiler_copy(&ty(wrapper.clone()), &llbc));
+    assert!(super::tyref_is_niche_option(
+        &ty(named_adt(0, vec![wrapper])),
+        &llbc
+    ));
+    let leafs = clone_option_leafs(&llbc);
+    assert!(
+        leafs.iter().any(|leaf| *leaf == "clone"),
+        "Option<Wrapper> clone must stay residual; leafs={leafs:?}"
+    );
+}
+
+/// `Option<i64>` is a tagged aggregate, not a word: its clone is not the
+/// receiver's own instance.
+#[test]
+fn tagged_option_clone_stays_residual() {
+    let leafs = option_clone_leafs(i64_ty());
+    assert!(
+        leafs.iter().any(|leaf| *leaf == "clone"),
+        "a tagged Option clone must stay residual; leafs={leafs:?}"
+    );
+}
+
 #[test]
 fn nonnull_new_unchecked_is_identity_not_a_host_call() {
     let ptr_ty = serde_json::json!({

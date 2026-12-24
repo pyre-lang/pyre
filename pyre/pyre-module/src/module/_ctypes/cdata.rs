@@ -528,7 +528,12 @@ fn cdata_from_buffer_copy(args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_inte
         ));
     }
     let source = pyre_interpreter::typedef::buffer_as_bytes_like(arg_roots.get(arg_base + 1))?
-        .ok_or_else(|| pyre_interpreter::PyError::type_error("a bytes-like object is required"))?;
+        .ok_or_else(|| {
+            pyre_interpreter::PyError::type_error(format!(
+                "a bytes-like object is required, not '{}'",
+                pyre_interpreter::type_methods::arg_type_name(arg_roots.get(arg_base + 1))
+            ))
+        })?;
     let all = unsafe { pyre_object::bytesobject::bytes_like_data(source) };
     let offset = offset as usize;
     if offset > all.len() || size > all.len() - offset {

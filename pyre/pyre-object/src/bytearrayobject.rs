@@ -730,6 +730,25 @@ pub unsafe fn w_bytearray_exports_incref(obj: PyObjectRef) {
     }
 }
 
+/// `W_BytearrayObject.buffer_w` — increment `_exports`, then
+/// `SimpleView(BytearrayBuffer(self), w_obj=self)`.
+///
+/// The matching decrement is `w_bytearray_exports_decref` /
+/// `SimpleBufferBytes::release` / `releasebuffer`.
+///
+/// # Safety
+/// `w_obj` must be a live `bytearray` instance (`is_bytearray`).
+pub unsafe fn w_bytearray_buffer_w(w_obj: PyObjectRef) -> crate::bufferview::BufferView {
+    unsafe {
+        w_bytearray_exports_incref(w_obj);
+        crate::bufferview::BufferView::Simple {
+            backing: crate::buffer::Buffer::Byte { w_obj },
+            w_obj,
+            length: w_bytearray_len(w_obj) as i64,
+        }
+    }
+}
+
 /// `bf_releasebuffer` — a consumer released its buffer export.  A release
 /// without a matching acquisition is a fatal accounting bug
 /// (`_exports_underflow`).
@@ -771,6 +790,46 @@ mod tests {
             assert!(is_bytearray(obj));
             assert!(!crate::pyobject::is_exact_type(obj, &BYTEARRAY_TYPE));
             assert_eq!(w_bytearray_len(obj), 2);
+        }
+    }
+
+    /// `W_BytearrayObject.buffer_w` — `_exports += 1` then `SimpleView`.
+    #[test]
+    fn w_bytearray_buffer_w_increments_exports() {
+        let obj = w_bytearray_from_bytes(b"ab");
+        unsafe {
+            assert_eq!(w_bytearray_exports(obj), 0);
+            let view = w_bytearray_buffer_w(obj);
+            assert_eq!(w_bytearray_exports(obj), 1);
+            assert_eq!(view.as_contiguous_bytes().unwrap(), b"ab");
+            assert!(view.backing().needs_release());
+            view.backing().release_export();
+            assert_eq!(w_bytearray_exports(obj), 0);
+        }
+    }
+
+    /// `ReadonlyWrapper.releasebuffer` is its view's, and
+    /// `NonOwningReleaseView.releasebuffer` ends no export.
+    #[test]
+    fn a_wrapped_non_owning_view_releases_nothing() {
+        use crate::bufferview::BufferView;
+        let obj = w_bytearray_from_bytes(b"ab");
+        unsafe {
+            let readonly = |view| BufferView::Readonly {
+                view: Box::new(view),
+                w_obj: obj,
+            };
+            let owned = w_bytearray_buffer_w(obj);
+            let borrowed = readonly(BufferView::NonOwningRelease {
+                view: Box::new(owned.clone()),
+            });
+            assert!(!borrowed.needs_release());
+            borrowed.releasebuffer();
+            assert_eq!(w_bytearray_exports(obj), 1);
+            let owning = readonly(owned);
+            assert!(owning.needs_release());
+            owning.releasebuffer();
+            assert_eq!(w_bytearray_exports(obj), 0);
         }
     }
 

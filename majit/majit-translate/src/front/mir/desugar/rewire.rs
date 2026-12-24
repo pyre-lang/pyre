@@ -52,6 +52,17 @@ pub(crate) fn is_core_clone_impls_clone_path(path: &str) -> bool {
     )
 }
 
+/// `<Option<T> as core::clone::Clone>::clone`.
+pub(crate) fn is_core_option_clone_path(path: &str) -> bool {
+    matches!(
+        template_leaf_path(path)
+            .split("::")
+            .collect::<Vec<_>>()
+            .as_slice(),
+        ["core", "option", "<Impl>", "clone"]
+    )
+}
+
 pub(crate) fn is_core_default_path(path: &str) -> bool {
     matches!(
         template_leaf_path(path)

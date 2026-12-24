@@ -288,10 +288,36 @@ impl HeuristicLayoutProvider {
         immutable_fields_by_struct: &HashMap<String, Vec<(String, ImmutableRank)>>,
         raw_alloc_flavor_structs: &HashSet<String>,
     ) -> Self {
-        let immutable: HashMap<String, HashMap<String, ImmutableRank>> = immutable_fields_by_struct
-            .iter()
-            .map(|(k, v)| (k.clone(), v.iter().map(|(n, r)| (n.clone(), *r)).collect()))
+        let mut struct_fields = crate::front::semantic::StructFieldRegistry::default();
+        struct_fields.fields = fields_by_struct.clone().into();
+        let mut immutable: HashMap<String, HashMap<String, ImmutableRank>> =
+            immutable_fields_by_struct
+                .iter()
+                .map(|(k, v)| (k.clone(), v.iter().map(|(n, r)| (n.clone(), *r)).collect()))
+                .collect();
+        // `InstanceRepr._setup_immutable_field_list` unions
+        // `immutable_field_set` along the `rbase` chain into each STRUCT's own
+        // accessor.  A variant's `rbase` is its enum, whose STRUCT holds only
+        // the discriminant, so the names the enum declares are ranked on the
+        // variant.  The enums' lists are collected before any variant's is
+        // extended, so no result depends on the map order.
+        let inherited: Vec<(&String, HashMap<String, ImmutableRank>)> = fields_by_struct
+            .keys()
+            .filter(|owner| crate::call::pair_fields_owner_is_enum_variant(&struct_fields, owner))
+            .filter_map(|owner| {
+                let (base, _) = owner.rsplit_once("::")?;
+                let ranks = immutable.get(base).or_else(|| {
+                    immutable.get(struct_fields.enum_base_registry_key(base)?.as_str())
+                })?;
+                Some((owner, ranks.clone()))
+            })
             .collect();
+        for (owner, ranks) in inherited {
+            let own = immutable.entry(owner.clone()).or_default();
+            for (name, rank) in ranks {
+                own.entry(name).or_insert(rank);
+            }
+        }
         let mut known_sizes: HashMap<String, usize> = HashMap::new();
         let mut known_aligns: HashMap<String, usize> = fields_by_struct
             .keys()
@@ -321,8 +347,6 @@ impl HeuristicLayoutProvider {
                 break;
             }
         }
-        let mut struct_fields = crate::front::semantic::StructFieldRegistry::default();
-        struct_fields.fields = fields_by_struct.clone().into();
         Self {
             known_struct_names: known_struct_names.clone(),
             known_struct_sizes: known_sizes,
@@ -754,6 +778,81 @@ mod tests {
         // rank) for fields outside `_immutable_fields_`.
         assert_eq!(layout.fields[1].rank, None);
         assert!(!layout.fields[1].is_immutable());
+    }
+
+    /// `InstanceRepr._setup_immutable_field_list` unions the `rbase` chain, so
+    /// a variant STRUCT answers for the names its enum declares.  The enum
+    /// base row is `__discriminant` alone and cannot carry them.
+    #[test]
+    fn enum_variant_layout_inherits_the_enum_immutable_fields() {
+        let row = |name: &str| (name.to_string(), "i64".to_string());
+        let mut fields = HashMap::new();
+        fields.insert("buffer::Buffer".to_string(), vec![row("__discriminant")]);
+        fields.insert(
+            "buffer::Buffer::String".to_string(),
+            vec![row("w_obj"), row("scratch"), row("own")],
+        );
+        // `outer` is a struct, so `outer::Inner` is a class of its own.
+        fields.insert("outer".to_string(), vec![row("w_obj")]);
+        fields.insert("outer::Inner".to_string(), vec![row("w_obj")]);
+        let declared = |name: &str, rank| (name.to_string(), rank);
+        let mut immutable = HashMap::new();
+        immutable.insert(
+            "buffer::Buffer".to_string(),
+            vec![
+                declared("w_obj", ImmutableRank::Immutable),
+                declared("own", ImmutableRank::Immutable),
+            ],
+        );
+        immutable.insert(
+            "buffer::Buffer::String".to_string(),
+            vec![declared("own", ImmutableRank::QuasiImmutable)],
+        );
+        immutable.insert(
+            "outer".to_string(),
+            vec![declared("w_obj", ImmutableRank::Immutable)],
+        );
+        let provider = HeuristicLayoutProvider::from_struct_fields(
+            &fields,
+            &HashSet::new(),
+            &immutable,
+            &HashSet::new(),
+        );
+        let offsets = |names: &[&str]| {
+            crate::front::semantic::ExactFieldMap::from_offsets(
+                names
+                    .iter()
+                    .enumerate()
+                    .map(|(i, name)| (name.to_string(), 8 * (i as u64 + 1)))
+                    .collect(),
+            )
+        };
+        let rank = |layout: &StructLayout, name: &str| {
+            let field = layout.fields.iter().find(|field| field.name == name);
+            field.expect(name).rank
+        };
+
+        let variant = "buffer::Buffer::String";
+        let exact_offsets = offsets(&["w_obj", "scratch", "own"]);
+        for layout in [
+            provider.get_struct_layout(variant).unwrap(),
+            provider
+                .get_struct_layout_exact(variant, &exact_offsets, Some(32))
+                .unwrap(),
+        ] {
+            assert_eq!(rank(&layout, "w_obj"), Some(ImmutableRank::Immutable));
+            assert_eq!(rank(&layout, "scratch"), None);
+            // The variant's own declaration wins.
+            assert_eq!(rank(&layout, "own"), Some(ImmutableRank::QuasiImmutable));
+        }
+        for layout in [
+            provider.get_struct_layout("outer::Inner").unwrap(),
+            provider
+                .get_struct_layout_exact("outer::Inner", &offsets(&["w_obj"]), Some(16))
+                .unwrap(),
+        ] {
+            assert_eq!(rank(&layout, "w_obj"), None);
+        }
     }
 
     /// A variant owner packs a tagged word-int Option payload as one Ref

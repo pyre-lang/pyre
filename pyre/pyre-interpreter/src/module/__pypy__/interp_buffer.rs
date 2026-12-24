@@ -453,17 +453,17 @@ impl W_PickleBuffer {
 /// If `obj` is a `PickleBuffer`, the wrapped exporter its buffer protocol
 /// forwards to — `buffer_w` delegates to the underlying object, so `bytes(pb)`
 /// / `memoryview(pb)` operate on the wrapped `bytes`/`bytearray`/`array`/
-/// `memoryview`. `Some(Err(..))` once the buffer was released; `None` when
-/// `obj` is not a `PickleBuffer`.
-pub(crate) fn forwarded_exporter(obj: PyObjectRef) -> Option<Result<PyObjectRef, PyError>> {
-    W_PickleBuffer::from_obj(obj).map(|pb| {
-        let w = pb.wrapped();
-        if unsafe { pyre_object::is_none(w) } {
-            Err(released_error())
-        } else {
-            Ok(w)
-        }
-    })
+/// `memoryview`. An error once the buffer was released; `None` when `obj` is
+/// not a `PickleBuffer`.
+pub(crate) fn forwarded_exporter(obj: PyObjectRef) -> Result<Option<PyObjectRef>, PyError> {
+    let Some(pb) = W_PickleBuffer::from_obj(obj) else {
+        return Ok(None);
+    };
+    let w = pb.wrapped();
+    if unsafe { pyre_object::is_none(w) } {
+        return Err(released_error());
+    }
+    Ok(Some(w))
 }
 
 fn released_error() -> PyError {
@@ -494,6 +494,19 @@ fn acquire_pickle_buffer(obj: PyObjectRef) -> Result<(PyObjectRef, bool, PyObjec
             if is_memoryview(obj) {
                 crate::builtins::memoryview_check_released(obj)?;
             }
+            return Ok((obj, false, pyre_object::w_none()));
+        }
+
+        // `W_MMap`, cffi's `MiniBuffer`: a class above this crate with its own
+        // `buffer_w`.  Every later acquisition through the PickleBuffer counts
+        // its own export of the object.
+        let mut obj = obj;
+        if pyre_object::with_roots!(obj => crate::builtins::memoryview_python_buffer_descr(obj))
+            .is_none()
+            && let Some(view) =
+                crate::baseobjspace::native_buffer_w(obj, crate::baseobjspace::BUF_FULL_RO)?
+        {
+            view.releasebuffer();
             return Ok((obj, false, pyre_object::w_none()));
         }
 
@@ -535,30 +548,13 @@ fn is_memoryview(obj: PyObjectRef) -> bool {
     unsafe { pyre_object::memoryview::is_w_memoryview(obj) }
 }
 
-/// Extract `(contents, readonly)` from a buffer exporter: `bytes` is
-/// read-only, `bytearray` and `array` are mutable, and a `memoryview` reports
-/// both through its own contents and `readonly` flag.
+/// Extract `(contents, readonly)` from a buffer exporter: a `memoryview`
+/// reports both through its own contents and `readonly` flag, and any other
+/// exporter through the view its `buffer_w` returns.
 ///
 /// The contents are the bytes in physical order, which is what the buffer a
 /// `PickleBuffer` saves is defined to be.
 pub fn buffer_view(mut obj: PyObjectRef) -> Result<(Vec<u8>, bool), PyError> {
-    unsafe {
-        if pyre_object::is_bytes(obj) {
-            return Ok((pyre_object::bytesobject::w_bytes_data(obj).to_vec(), true));
-        }
-        if pyre_object::is_bytearray(obj) {
-            return Ok((
-                pyre_object::bytearrayobject::w_bytearray_data(obj).to_vec(),
-                false,
-            ));
-        }
-        if pyre_object::interp_array::is_array(obj) {
-            return Ok((
-                pyre_object::interp_array::w_array_bytes(obj).to_vec(),
-                false,
-            ));
-        }
-    }
     if is_memoryview(obj) {
         // `_pickle.c:2691` writes `view.buf` for `view.len` bytes — the
         // physical run.  `memoryview.tobytes()` walks the strides instead, and
@@ -575,6 +571,16 @@ pub fn buffer_view(mut obj: PyObjectRef) -> Result<(Vec<u8>, bool), PyError> {
         let data = unsafe { pyre_object::bytesobject::w_bytes_data(w_data) }.to_vec();
         let w_ro = crate::baseobjspace::getattr_str(obj, "readonly")?;
         return Ok((data, crate::baseobjspace::is_true(w_ro)?));
+    }
+    if let Some(view) = crate::baseobjspace::native_buffer_w(obj, crate::baseobjspace::BUF_FULL_RO)?
+    {
+        let data = match unsafe { view.as_contiguous_bytes() } {
+            Some(bytes) => bytes.to_vec(),
+            None => unsafe { view.gather() },
+        };
+        let readonly = view.readonly();
+        unsafe { view.releasebuffer() };
+        return Ok((data, readonly));
     }
     Err(PyError::type_error(format!(
         "a bytes-like object is required, not '{}'",

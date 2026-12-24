@@ -2563,12 +2563,8 @@ pub(crate) unsafe fn bytes_concat(a: PyObjectRef, b: PyObjectRef) -> PyResult {
     let base = pyre_object::gc_roots::pin_roots(&[a, b]);
     let a = || pyre_object::gc_roots::shadow_stack_get(base);
     let b = || pyre_object::gc_roots::shadow_stack_get(base + 1);
-    let Some(b_src) = crate::typedef::buffer_as_bytes_like(b())? else {
-        return Err(PyError::type_error(format!(
-            "can't concat {} to {}",
-            crate::baseobjspace::object_functionstr_type_name(b()),
-            crate::baseobjspace::object_functionstr_type_name(a())
-        )));
+    let Ok(Some(b_src)) = crate::typedef::buffer_as_bytes_like(b()) else {
+        return Err(bytes_concat_type_error(a(), b()));
     };
     let b_src_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(b_src);
@@ -4870,7 +4866,7 @@ pub(crate) unsafe fn str_concat_type_error(rhs: PyObjectRef) -> PyError {
 }
 
 /// The operand name every `sq_concat` refusal below spells.
-unsafe fn concat_operand_name(obj: PyObjectRef) -> rustpython_wtf8::Wtf8Buf {
+pub(crate) unsafe fn concat_operand_name(obj: PyObjectRef) -> rustpython_wtf8::Wtf8Buf {
     crate::typedef::r#type(obj).map_or_else(
         || rustpython_wtf8::Wtf8Buf::from("object"),
         |w_type| crate::baseobjspace::type_fully_qualified_name(w_type.as_ptr()),
@@ -4902,7 +4898,7 @@ unsafe fn tuple_concat_type_error(rhs: PyObjectRef) -> PyError {
 /// `PyObject_GetBuffer`.  Unlike the two above it names both operands by
 /// their own `tp_name`, so a `bytes` subclass reports itself on the right of
 /// `to`.
-unsafe fn bytes_concat_type_error(lhs: PyObjectRef, rhs: PyObjectRef) -> PyError {
+pub(crate) unsafe fn bytes_concat_type_error(lhs: PyObjectRef, rhs: PyObjectRef) -> PyError {
     // `concat_operand_name` reaches a dict lookup that can collect, so the
     // operand named second stays on the shadow stack across the first.
     let _roots = pyre_object::gc_roots::push_roots();
@@ -5239,26 +5235,37 @@ fn add_impl_symbol(mut a: PyObjectRef, mut b: PyObjectRef, symbol: &str) -> PyRe
         // memoryview included), and the result type follows the left operand:
         // `bytes + <buffer>` is bytes, `bytearray + <buffer>` is bytearray.
         if pyre_object::bytesobject::is_bytes_like(a) {
-            if let Some(mut b_src) = crate::typedef::buffer_as_bytes_like(b)? {
-                // Only a real bytes-like rhs can carry a subclass `__radd__`;
-                // a memoryview cannot, so dispatch only when both are bytes-like.
-                if pyre_object::bytesobject::is_bytes_like(b)
-                    && needs_bytes_binop_dispatch_unless_exact(a, b, BinopDunder::Add)
-                    && let Some(result) = pyre_object::with_roots!(b_src, a, b => try_dispatch_binary_special(a, b, BinopDunder::Add))?
-                {
-                    return Ok(result);
+            // [3.15-spec] `PyNumber_Add` (v3.15.2 Objects/abstract.c) offers
+            // the operands' own `__add__` / `__radd__` through `binary_op1`
+            // before `sq_concat` acquires the right one, so an exporter that
+            // defines `__radd__` answers with it.  The builtin `__add__` is
+            // the concatenation below, not a candidate here.
+            // `_make_binop_impl` calls it first.
+            let left_overrides =
+                !is_exact_builtin_instance(a) && bytes_operand_overrides(a, "__add__", "__add__");
+            let result = if pyre_object::bytesobject::is_bytes_like(b) {
+                if needs_bytes_binop_dispatch_unless_exact(a, b, BinopDunder::Add) {
+                    pyre_object::with_roots!(a, b => try_dispatch_binary_special(a, b, BinopDunder::Add))?
+                } else {
+                    None
                 }
-                return bytes_concat(a, b_src);
-            }
-            if let Some(result) = pyre_object::with_roots!(a, b => try_dispatch_binary_special(a, b, BinopDunder::Add))?
-            {
+            } else if left_overrides {
+                pyre_object::with_roots!(a, b => try_dispatch_binary_special(a, b, BinopDunder::Add))?
+            } else {
+                pyre_object::with_roots!(a, b => try_reflected_binary_special(a, b, "__radd__"))?
+            };
+            if let Some(result) = result {
                 return Ok(result);
             }
-            // [3.14-spec] `bytes_concat` reaches its own refusal when
-            // `PyObject_GetBuffer` fails on the right operand.  PyPy
-            // `W_BytesObject.descr_add` returns NotImplemented and
-            // `_make_binop_impl` emits the generic operator error instead.
-            return Err(bytes_concat_type_error(a, b));
+            // A left operand whose own `__add__` declined has no other
+            // `__add__` to fall back on.
+            if left_overrides {
+                return Err(binop_type_error(symbol, a, b));
+            }
+            // `bytes_concat` refuses with its own TypeError whatever the
+            // acquisition raised; `W_BytesObject.descr_add` returns
+            // NotImplemented and `_make_binop_impl` words the error instead.
+            return bytes_concat(a, b);
         }
         // Forward `__add__` + reflected `__radd__` per
         // `descroperation.py:_make_binop_impl` — try_dispatch_binary_special

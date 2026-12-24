@@ -762,7 +762,6 @@ pub struct OptionalModuleHooks {
     /// table; a core build never installs the hooks, so the rows are
     /// absent there (`flowcontext.py` `FlowContext.find_global`).
     pub publish_static_ref_addrs: fn(&mut Vec<(&'static str, i64)>),
-    pub mini_buffer_params: fn(PyObjectRef) -> Option<(*mut u8, usize)>,
     /// `Some(calls_python)` when `obj` is a cdata flavor this path handles.
     pub cffi_finalizer_kind: fn(PyObjectRef) -> Option<bool>,
     /// `W_CData.call` receiver whose ctype is a function pointer.

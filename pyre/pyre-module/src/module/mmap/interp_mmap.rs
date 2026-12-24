@@ -422,13 +422,6 @@ static MMAP_TYPE_OBJ: pyre_object::gc_roots::RootedOnceRef =
 /// Reads (and lazily installs) the runtime-assigned `mmap` type object, not a
 /// build-time constant, so the JIT residualizes the call instead of tracing
 /// into it (`@dont_look_inside`, the `gc_interp::enabled` shape). The
-/// Whether `obj` has the `W_MMap` layout, including a Python subclass, where
-/// [`is_mmap`] tests the Python class and so declines one.
-#[cfg(any(unix, windows))]
-pub(crate) fn has_mmap_layout(obj: pyre_object::PyObjectRef) -> bool {
-    W_MMap::from_obj(obj).is_some()
-}
-
 /// `-> PyObjectRef` return fits a single word and it cannot raise.
 #[cfg(any(unix, windows))]
 #[majit_macros::dont_look_inside]
@@ -445,22 +438,13 @@ pub(crate) fn mmap_type() -> pyre_object::PyObjectRef {
         pyre_interpreter::typedef::mark_cpython_heap_type(tp, true);
         unsafe {
             pyre_object::w_type_set_typedef_buffer(tp, Some(pyre_object::TypeDefBuffer::ReadWrite));
+            pyre_object::w_type_set_buffer_exporter(tp, &MMAP_BUFFER_EXPORTER);
         }
         pyre_object::pyobject::set_instantiate(
             unsafe { &*<W_MMap as pyre_object::lltype::PyreClassPyTypeOf>::PYTYPE },
             tp,
         );
         unsafe { pyre_object::w_type_set_weakrefable(tp, true) };
-        // A view dropped by the collector never reaches `__release_buffer__`,
-        // so the buffer layer needs a way back here to drop the count.
-        unsafe {
-            pyre_object::buffer::set_external_buffer_exporter(
-                mmap_external_buffer_view,
-                mmap_exports_incref,
-                mmap_exports_decref,
-                has_mmap_layout,
-            );
-        }
         tp
     })
 }
@@ -1047,25 +1031,10 @@ pub unsafe fn w_mmap_dealloc(obj: pyre_object::PyObjectRef) {
     mmap_close_native(obj);
 }
 
-/// `_exports` — how many buffers are currently exported from the mapping.
-/// The mapping is raw foreign memory, so unmapping it under a live view is a
-/// use-after-free rather than a stale-but-owned read; `close` and `resize`
-/// refuse while this is non-zero.
+/// Drops the export [`mmap_buffer_w`] counted; saturates at zero so a double
+/// release cannot wrap the count and strand the mapping.
 #[cfg(any(unix, windows))]
-pub(crate) fn mmap_exports_incref(obj: pyre_object::PyObjectRef) {
-    // PyPy's buffer exporters keep `_exports` as an untranslated Signed
-    // field and mutate it directly (`bytearrayobject.py:68-80`).  In
-    // particular releasebuffer can run from a GC finalizer, where allocating
-    // a boxed Python integer would recursively enter the collector.
-    if let Some(this) = W_MMap::from_obj(obj) {
-        this.exports += 1;
-    }
-}
-
-/// Paired with [`mmap_exports_incref`]; saturates at zero so a double release
-/// cannot wrap the count and strand the mapping.
-#[cfg(any(unix, windows))]
-pub(crate) unsafe fn mmap_exports_decref(obj: pyre_object::PyObjectRef) {
+unsafe fn mmap_exports_decref(obj: pyre_object::PyObjectRef) {
     // Keep this allocation-free: memoryview destruction calls it while the
     // collector is already running.  This is the same raw-field decrement as
     // PyPy `W_BytearrayObject.bf_releasebuffer` / `ByteBuffer.releasebuffer`.
@@ -1089,37 +1058,61 @@ fn mmap_check_exports(
     Ok(())
 }
 
-/// `W_MMap.readbuf_w` / `writebuf_w` — expose the live mapping to the
-/// object-space buffer protocol.  `None` means the object is not an mmap;
-/// the inner error preserves the closed-mapping failure.
+/// `MMapBuffer`'s window: the live mapping's address and length, or `None`
+/// once it is closed.
 #[cfg(any(unix, windows))]
-fn mmap_external_buffer_view(
-    obj: pyre_object::PyObjectRef,
-) -> Option<Result<(usize, usize, bool), &'static str>> {
-    match mmap_buffer_view(obj) {
-        None => None,
-        Some(Ok(view)) => Some(Ok(view)),
-        Some(Err(_)) => Some(Err("mmap closed or invalid")),
-    }
-}
-
-/// `W_MMap.readbuf_w` / `writebuf_w` — expose the live mapping to the
-/// object-space buffer protocol.  `None` means the object does not have
-/// the mmap layout (a Python subclass still does); the inner error
-/// preserves the closed-mapping failure.
-#[cfg(any(unix, windows))]
-#[pyre_macros::gc_roots]
-pub(crate) fn mmap_buffer_view(
-    obj: pyre_object::PyObjectRef,
-) -> Option<Result<(usize, usize, bool), pyre_interpreter::PyError>> {
-    if !has_mmap_layout(obj) {
+unsafe fn mmap_live_window(obj: pyre_object::PyObjectRef) -> Option<(usize, usize)> {
+    let backend = unsafe { (*(obj as *const W_MMap)).backend };
+    if backend.is_null() {
         return None;
     }
-    Some(mmap_ptr(obj).map(|(ptr, len)| {
-        let readonly = mmap_get_attr_i64(obj, "_access") == MMAP_ACCESS_READ;
-        (ptr as usize, len, readonly)
-    }))
+    let mapped = unsafe { (*backend).mapped.as_ref() }?;
+    Some((mapped.as_ptr() as usize, mapped.len()))
 }
+
+/// `W_MMap.buffer_w` — `SimpleView(MMapBuffer(self.space, self.mmap,
+/// readonly), w_obj=self)`.
+///
+/// `exports` counts the buffers currently exported from the mapping.  The
+/// mapping is raw foreign memory, so unmapping it under a live view is a
+/// use-after-free rather than a stale-but-owned read; `close` and `resize`
+/// refuse while the count is non-zero.
+#[cfg(any(unix, windows))]
+unsafe fn mmap_buffer_w(
+    w_obj: pyre_object::PyObjectRef,
+    flags: i32,
+) -> Result<pyre_object::bufferview::BufferView, pyre_object::buffer::BufferWError> {
+    use pyre_interpreter::baseobjspace::BUF_WRITABLE;
+    use pyre_object::buffer::{Buffer, BufferWError};
+    let Some((address, size)) = (unsafe { mmap_live_window(w_obj) }) else {
+        return Err(BufferWError::Closed("mmap closed or invalid"));
+    };
+    let this = unsafe { &mut *(w_obj as *mut W_MMap) };
+    let readonly = this.access == MMAP_ACCESS_READ;
+    if readonly && flags & BUF_WRITABLE == BUF_WRITABLE {
+        return Err(BufferWError::NotWritable);
+    }
+    this.exports += 1;
+    Ok(pyre_object::bufferview::BufferView::Simple {
+        backing: Buffer::External {
+            w_obj,
+            address,
+            size,
+            readonly,
+            exporter: Some(&MMAP_BUFFER_EXPORTER),
+        },
+        w_obj,
+        length: size as i64,
+    })
+}
+
+#[cfg(any(unix, windows))]
+static MMAP_BUFFER_EXPORTER: pyre_object::buffer::BufferExporter =
+    pyre_object::buffer::BufferExporter {
+        buffer_w: mmap_buffer_w,
+        live_window: Some(mmap_live_window),
+        releasebuffer: Some(mmap_exports_decref),
+    };
 
 #[cfg(any(unix, windows))]
 fn mmap_get_attr_obj(obj: pyre_object::PyObjectRef, key: &str) -> pyre_object::PyObjectRef {

@@ -23019,8 +23019,8 @@ pub struct MetaInterpStaticData {
     /// Static `BC_*` bytes stay `None` and use `JitCodeMachine`'s
     /// `OPCODE_IMPLEMENTATIONS`. Assembler keys with no `BC_*`
     /// (`record_quasiimmut_field/idd`, `getfield_raw_r/id>r`,
-    /// `current_trace_length/>i`) store an `OPIMPL_TAG_*` filled once
-    /// by [`Self::setup_insns`].
+    /// `current_trace_length/>i`, `newstr`, `strsetitem`) store an
+    /// `OPIMPL_TAG_*` filled once by [`Self::setup_insns`].
     pub opcode_implementations: GilCell<Vec<Option<usize>>>,
     /// pyjitpl.py `setup_descrs(descrs)` — descriptor index table.
     pub opcode_descrs: GilCell<Vec<u64>>,
@@ -23279,6 +23279,12 @@ fn unique_effect_info_snapshots(
 pub(crate) const OPIMPL_TAG_RECORD_QUASIIMMUT_FIELD_IDD: usize = 1;
 pub(crate) const OPIMPL_TAG_GETFIELD_RAW_R: usize = 2;
 pub(crate) const OPIMPL_TAG_CURRENT_TRACE_LENGTH: usize = 3;
+pub(crate) const OPIMPL_TAG_NEWSTR_I: usize = 4;
+pub(crate) const OPIMPL_TAG_NEWSTR_C: usize = 5;
+pub(crate) const OPIMPL_TAG_STRSETITEM_RII: usize = 6;
+pub(crate) const OPIMPL_TAG_STRSETITEM_RCI: usize = 7;
+pub(crate) const OPIMPL_TAG_STRSETITEM_RIC: usize = 8;
+pub(crate) const OPIMPL_TAG_STRSETITEM_RCC: usize = 9;
 
 /// `pyjitpl.py` `_get_opimpl_method(name, argcodes)` for keys the
 /// assembler numbered with `setdefault` rather than a `BC_*`.
@@ -23287,6 +23293,12 @@ fn dynamic_opimpl_tag(key: &str) -> Option<usize> {
         "record_quasiimmut_field/idd" => Some(OPIMPL_TAG_RECORD_QUASIIMMUT_FIELD_IDD),
         "getfield_raw_r/id>r" => Some(OPIMPL_TAG_GETFIELD_RAW_R),
         "current_trace_length/>i" => Some(OPIMPL_TAG_CURRENT_TRACE_LENGTH),
+        "newstr/i>r" => Some(OPIMPL_TAG_NEWSTR_I),
+        "newstr/c>r" => Some(OPIMPL_TAG_NEWSTR_C),
+        "strsetitem/rii" => Some(OPIMPL_TAG_STRSETITEM_RII),
+        "strsetitem/rci" => Some(OPIMPL_TAG_STRSETITEM_RCI),
+        "strsetitem/ric" => Some(OPIMPL_TAG_STRSETITEM_RIC),
+        "strsetitem/rcc" => Some(OPIMPL_TAG_STRSETITEM_RCC),
         _ => None,
     }
 }

@@ -1553,15 +1553,8 @@ fn access(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
 /// with the bytes.
 fn write(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
     let fd = crate::baseobjspace::c_int_w(args[0])?;
-    let data = unsafe {
-        if !pyre_object::bytesobject::is_bytes_like(args[1]) {
-            return Err(crate::PyError::type_error(
-                "a bytes-like object is required, not 'str'",
-            ));
-        }
-        pyre_object::bytesobject::bytes_like_data(args[1])
-    };
-    let n = fd_write(fd, data)?;
+    let data = unsafe { crate::builtins::file_write_buffer_bytes(args[1]) }?;
+    let n = fd_write(fd, &data)?;
     Ok(pyre_object::w_int_new(n))
 }
 

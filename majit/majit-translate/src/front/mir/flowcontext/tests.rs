@@ -1400,6 +1400,85 @@ fn enum_variant_instance_layout_stamps_ref_wrapped_payload_as_intern_pointer() {
     );
 }
 
+/// `InstanceRepr._setup_immutable_field_list`: a variant is ranked by the list
+/// its enum declares. Lowering a body replaces the variant's layout, in every
+/// artefact that names the enum, and only the declaring crate has the marker.
+#[test]
+fn enum_variant_instance_layout_keeps_the_enum_immutable_fields() {
+    use crate::codewriter::call::StructLayoutTable;
+    use crate::model::ImmutableRank;
+
+    let span = serde_json::json!({"data": {
+        "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
+    }});
+    let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
+    let buffer = serde_json::json!({
+        "def_id": 0,
+        "item_meta": {
+            "name": [
+                {"Ident": ["object", 0]},
+                {"Ident": ["buffer", 0]},
+                {"Ident": ["Buffer", 0]}
+            ],
+            "span": span,
+            "source_text": null,
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
+            "is_local": false
+        },
+        "kind": {"Enum": [{
+            "name": "String",
+            "fields": [
+                {"name": "w_obj", "ty": usize_ty.clone(), "attr_info": null},
+                {"name": "scratch", "ty": usize_ty, "attr_info": null}
+            ],
+            "discriminant": {"Scalar": {"Signed": ["Isize", "0"]}}
+        }]},
+        "layout": []
+    });
+    let ranks_after_stamp = |declared: &[&str]| {
+        let llbc = llbc_with_types("user", vec![buffer.clone()], vec![]);
+        super::seed_program_immutable_fields(
+            &llbc,
+            declared
+                .iter()
+                .map(|name| {
+                    (
+                        name.to_string(),
+                        vec![("w_obj".to_string(), ImmutableRank::Immutable)],
+                    )
+                })
+                .collect(),
+        );
+        let buffer_ty: TyRef = serde_json::from_value(named_adt(0, vec![])).expect("buffer ty");
+        let layouts = StructLayoutTable::default();
+        let vsid = super::stamp_enum_variant_instance_layout(
+            &llbc,
+            &buffer_ty,
+            "String",
+            &std::collections::HashSet::new(),
+            &super::harvest_declared_gc_facts(&llbc).gc_struct_ids(),
+            &std::collections::HashSet::new(),
+            &layouts,
+        )
+        .expect("String instance")
+        .expect("String vsid");
+        let layout = layouts.borrow().get(&vsid).expect("ensured layout").clone();
+        ["w_obj", "scratch"].map(|name| {
+            let field = layout.fields.iter().find(|field| field.name == name);
+            field.expect(name).rank
+        })
+    };
+    assert_eq!(
+        ranks_after_stamp(&["buffer::Buffer"]),
+        [Some(ImmutableRank::Immutable), None]
+    );
+    // The bare leaf and another module's class are not this class.
+    assert_eq!(
+        ranks_after_stamp(&["Buffer", "other::Buffer"]),
+        [None, None]
+    );
+}
+
 fn vec_payload_flow_llbc() -> Llbc {
     let span = serde_json::json!({"data": {
         "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}

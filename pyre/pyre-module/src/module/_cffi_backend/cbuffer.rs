@@ -3,6 +3,8 @@
 
 use pyre_interpreter::PyError;
 use pyre_object::PyObjectRef;
+use pyre_object::buffer::{Buffer, BufferExporter, BufferWError};
+use pyre_object::bufferview::BufferView;
 use std::cmp::Ordering;
 
 use super::cdataobj;
@@ -22,10 +24,28 @@ pub struct MiniBuffer {
     pub w_keepalive: PyObjectRef,
 }
 
-/// The raw buffer parameters used by the object-space buffer protocol.
-pub fn mini_buffer_params(w_obj: PyObjectRef) -> Option<(*mut u8, usize)> {
-    MiniBuffer::from_obj(w_obj).map(|buffer| (buffer.ptr, buffer.size.max(0) as usize))
+/// `MiniBuffer.buffer_w` — `SimpleView(self.buffer, w_obj=self)`.  An
+/// `LLBuffer` is writable, keeps its window, and counts no exports.
+unsafe fn mini_buffer_w(w_obj: PyObjectRef, _flags: i32) -> Result<BufferView, BufferWError> {
+    let this = unsafe { &*(w_obj as *const MiniBuffer) };
+    Ok(BufferView::Simple {
+        backing: Buffer::External {
+            w_obj,
+            address: this.ptr as usize,
+            size: this.size.max(0) as usize,
+            readonly: false,
+            exporter: None,
+        },
+        w_obj,
+        length: this.size.max(0),
+    })
 }
+
+static MINI_BUFFER_EXPORTER: BufferExporter = BufferExporter {
+    buffer_w: mini_buffer_w,
+    live_window: None,
+    releasebuffer: None,
+};
 
 /// `cbuffer.py MiniBuffer___new__`.
 fn mini_buffer_new(args: &[PyObjectRef]) -> Result<PyObjectRef, PyError> {
@@ -272,6 +292,7 @@ pub fn buffer_type() -> PyObjectRef {
             pyre_object::w_type_set_acceptable_as_base_class(tp, false);
             pyre_object::w_type_set_weakrefable(tp, true);
             pyre_object::w_type_set_typedef_buffer(tp, Some(pyre_object::TypeDefBuffer::ReadWrite));
+            pyre_object::w_type_set_buffer_exporter(tp, &MINI_BUFFER_EXPORTER);
         }
         tp
     })

@@ -1272,8 +1272,10 @@ pub fn register_module(mut ns: pyre_object::PyObjectRef) -> Result<(), crate::Py
                 .get(1)
                 .copied()
                 .filter(|&data| !unsafe { pyre_object::is_none(data) });
-            if let Some(data) = data {
-                let Some(buffer) = crate::typedef::buffer_as_bytes_like(data)? else {
+            if let Some(mut data) = data {
+                let Some(buffer) =
+                    pyre_object::with_roots!(data => crate::typedef::buffer_as_bytes_like(data))?
+                else {
                     return Err(crate::PyError::type_error(format!(
                         "get_frozen_object() argument 2 must be bytes, not {}",
                         bad_argument_type_name(data)

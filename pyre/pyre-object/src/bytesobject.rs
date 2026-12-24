@@ -536,6 +536,21 @@ pub unsafe fn w_bytes_len(obj: PyObjectRef) -> usize {
     unsafe { (*(obj as *const W_BytesObject)).len }
 }
 
+/// `W_BytesObject.buffer_w` — `SimpleView(StringBuffer(self._value), w_obj=self)`.
+///
+/// `ObjSpace.check_buf_flags(flags, True)` runs on the interpreter side
+/// (`baseobjspace::check_buf_flags`); this crate cannot raise `PyError`.
+///
+/// # Safety
+/// `w_obj` must be a live `bytes` instance (`is_bytes`).
+pub unsafe fn w_bytes_buffer_w(w_obj: PyObjectRef) -> crate::bufferview::BufferView {
+    crate::bufferview::BufferView::Simple {
+        backing: crate::buffer::Buffer::String { w_obj },
+        w_obj,
+        length: unsafe { w_bytes_len(w_obj) } as i64,
+    }
+}
+
 /// # Safety
 /// The caller must uphold every validity, runtime-type, aliasing, and lifetime
 /// invariant required by the object and pointer arguments for the entire call.
@@ -770,6 +785,18 @@ mod tests {
             assert_eq!(jit_bytes_contains(b, w_bytes_empty()), 1);
             assert_eq!(jit_bytes_contains_byte(b, b'h' as i64), 1);
             assert_eq!(jit_bytes_contains_byte(b, b'x' as i64), 0);
+        }
+    }
+
+    /// `W_BytesObject.buffer_w` — `SimpleView` over `StringBuffer`.
+    #[test]
+    fn w_bytes_buffer_w_is_simple_string_view() {
+        let obj = w_bytes_from_bytes(b"ab");
+        unsafe {
+            let view = w_bytes_buffer_w(obj);
+            assert_eq!(view.itemsize(), 1);
+            assert_eq!(view.as_contiguous_bytes().unwrap(), b"ab");
+            assert!(!view.backing().needs_release());
         }
     }
 

@@ -78,23 +78,44 @@ unsafe fn adjust_ptr(ptr: *const u8, suboffsets: &[i64], dim: usize) -> *const u
     }
 }
 
-/// `init_strides_from_shape` / `init_fortran_strides_from_shape` — the byte
-/// steps of a block laid out contiguously in the requested order.
-pub fn contiguous_strides(shape: &[i64], itemsize: i64, fortran: bool) -> Vec<i64> {
-    let mut strides = vec![0i64; shape.len()];
-    let mut step = itemsize;
-    if fortran {
-        for (dim, &extent) in shape.iter().enumerate() {
-            strides[dim] = step;
-            step *= extent;
-        }
-    } else {
-        for (dim, &extent) in shape.iter().enumerate().rev() {
-            strides[dim] = step;
-            step *= extent;
-        }
+/// `_strides_from_shape` — C-contiguous strides for `shape`: the last
+/// dimension steps by `itemsize`, each earlier one by the product of the
+/// faster dimensions.
+pub fn strides_from_shape(shape: &[i64], itemsize: i64) -> Vec<i64> {
+    let ndim = shape.len();
+    if ndim == 0 {
+        return vec![];
     }
-    strides
+    let mut s = vec![0i64; ndim];
+    s[ndim - 1] = itemsize;
+    for i in (0..ndim - 1).rev() {
+        s[i] = s[i + 1] * shape[i + 1];
+    }
+    s
+}
+
+/// `init_fortran_strides_from_shape` — the first dimension steps by
+/// `itemsize`, each later one by the product of the faster dimensions.
+fn fortran_strides_from_shape(shape: &[i64], itemsize: i64) -> Vec<i64> {
+    let ndim = shape.len();
+    if ndim == 0 {
+        return vec![];
+    }
+    let mut s = vec![0i64; ndim];
+    s[0] = itemsize;
+    for i in 1..ndim {
+        s[i] = s[i - 1] * shape[i - 1];
+    }
+    s
+}
+
+/// The byte steps of a block laid out contiguously in the requested order.
+pub fn contiguous_strides(shape: &[i64], itemsize: i64, fortran: bool) -> Vec<i64> {
+    if fortran {
+        fortran_strides_from_shape(shape, itemsize)
+    } else {
+        strides_from_shape(shape, itemsize)
+    }
 }
 
 /// `copy_rec` for a view whose dimensions carry suboffsets.  The cursor is a
@@ -350,21 +371,37 @@ pub enum BufferView {
         view: Box<BufferView>,
         w_obj: PyObjectRef,
     },
+    /// `NonOwningReleaseView` (`buffer.py`) — what `W_MemoryView.buffer_w`
+    /// hands out: the memoryview's own view, whose export the memoryview
+    /// releases, so [`releasebuffer`](BufferView::releasebuffer) is a no-op.
+    NonOwningRelease { view: Box<BufferView> },
+}
+
+/// Drop a view box made by `bufferview_alloc`.  Opaque to the JIT, which has
+/// no graph for the host deallocator.
+///
+/// # Safety
+/// `view` must come from `bufferview_alloc`, be attached to no memoryview, and
+/// not be used after the call.
+#[majit_macros::dont_look_inside]
+pub unsafe fn bufferview_free(view: *const BufferView) {
+    drop(unsafe { Box::from_raw(view as *mut BufferView) });
 }
 
 impl BufferView {
-    /// Clone this `Py_buffer` geometry while replacing only its immediate
-    /// owner.  CPython `slot_bf_getbuffer` copies the returned memoryview's
-    /// `Py_buffer` and then replaces `buffer->obj` with `_buffer_wrapper`;
-    /// its underlying storage and nested geometry remain unchanged.
-    pub fn clone_with_obj(&self, new_obj: PyObjectRef) -> BufferView {
+    /// This view's geometry with `new_obj` as its immediate owner.
+    /// `slot_bf_getbuffer` copies the returned memoryview's `Py_buffer` and
+    /// then replaces `buffer->obj` with the `_buffer_wrapper`; the storage and
+    /// the nested geometry stay as they are.  A view is `_immutable_`, so this
+    /// builds the new one out of the old one's fields.
+    pub fn with_obj(self, new_obj: PyObjectRef) -> BufferView {
         match self {
             BufferView::Simple {
                 backing, length, ..
             } => BufferView::Simple {
-                backing: backing.clone(),
+                backing,
                 w_obj: new_obj,
-                length: *length,
+                length,
             },
             BufferView::Raw {
                 backing,
@@ -373,11 +410,11 @@ impl BufferView {
                 length,
                 ..
             } => BufferView::Raw {
-                backing: backing.clone(),
+                backing,
                 w_obj: new_obj,
-                w_fmt: *w_fmt,
-                itemsize: *itemsize,
-                length: *length,
+                w_fmt,
+                itemsize,
+                length,
             },
             BufferView::Slice {
                 parent,
@@ -386,11 +423,11 @@ impl BufferView {
                 length,
                 ..
             } => BufferView::Slice {
-                parent: parent.clone(),
+                parent,
                 w_obj: new_obj,
-                start: *start,
-                step: *step,
-                length: *length,
+                start,
+                step,
+                length,
             },
             BufferView::View1D {
                 parent,
@@ -398,10 +435,10 @@ impl BufferView {
                 itemsize,
                 ..
             } => BufferView::View1D {
-                parent: parent.clone(),
+                parent,
                 w_obj: new_obj,
-                w_fmt: *w_fmt,
-                itemsize: *itemsize,
+                w_fmt,
+                itemsize,
             },
             BufferView::ViewND {
                 parent,
@@ -410,11 +447,11 @@ impl BufferView {
                 w_strides,
                 ..
             } => BufferView::ViewND {
-                parent: parent.clone(),
+                parent,
                 w_obj: new_obj,
-                ndim: *ndim,
-                w_shape: *w_shape,
-                w_strides: *w_strides,
+                ndim,
+                w_shape,
+                w_strides,
             },
             BufferView::CBuffer {
                 backing,
@@ -428,20 +465,23 @@ impl BufferView {
                 suboffsets,
                 ..
             } => BufferView::CBuffer {
-                backing: backing.clone(),
+                backing,
                 w_obj: new_obj,
-                w_fmt: *w_fmt,
-                itemsize: *itemsize,
-                length: *length,
-                ndim: *ndim,
-                offset: *offset,
-                shape: shape.clone(),
-                strides: strides.clone(),
-                suboffsets: suboffsets.clone(),
+                w_fmt,
+                itemsize,
+                length,
+                ndim,
+                offset,
+                shape,
+                strides,
+                suboffsets,
             },
             BufferView::Readonly { view, .. } => BufferView::Readonly {
-                view: view.clone(),
+                view,
                 w_obj: new_obj,
+            },
+            BufferView::NonOwningRelease { view } => BufferView::NonOwningRelease {
+                view: Box::new((*view).with_obj(new_obj)),
             },
         }
     }
@@ -456,6 +496,7 @@ impl BufferView {
             BufferView::ViewND { .. } => "BufferViewND",
             BufferView::CBuffer { .. } => "CPyBuffer",
             BufferView::Readonly { .. } => "ReadonlyWrapper",
+            BufferView::NonOwningRelease { .. } => "NonOwningReleaseView",
         };
         format!("<{name} object at {:p}>", self as *const BufferView)
     }
@@ -470,9 +511,47 @@ impl BufferView {
             BufferView::Slice { parent, .. }
             | BufferView::View1D { parent, .. }
             | BufferView::ViewND { parent, .. } => parent.backing(),
-            BufferView::Readonly { view, .. } => view.backing(),
+            BufferView::Readonly { view, .. } | BufferView::NonOwningRelease { view } => {
+                view.backing()
+            }
         }
     }
+
+    /// `BufferView.releasebuffer` — end the export this view was handed out
+    /// with.  A derived view passes it to its parent; a view the memoryview
+    /// still owns releases nothing.  Runs while the collector is running, so
+    /// it must not allocate.
+    ///
+    /// # Safety
+    /// The backing exporter must be live, and the export not released yet.
+    pub unsafe fn releasebuffer(&self) {
+        match self {
+            BufferView::Simple { backing, .. }
+            | BufferView::Raw { backing, .. }
+            | BufferView::CBuffer { backing, .. } => unsafe { backing.release_export() },
+            BufferView::Slice { parent, .. }
+            | BufferView::View1D { parent, .. }
+            | BufferView::ViewND { parent, .. } => unsafe { parent.releasebuffer() },
+            BufferView::Readonly { view, .. } => unsafe { view.releasebuffer() },
+            BufferView::NonOwningRelease { .. } => {}
+        }
+    }
+
+    /// `BufferView.needs_release` — whether
+    /// [`releasebuffer`](Self::releasebuffer) has a side effect.
+    pub fn needs_release(&self) -> bool {
+        match self {
+            BufferView::Simple { backing, .. }
+            | BufferView::Raw { backing, .. }
+            | BufferView::CBuffer { backing, .. } => backing.needs_release(),
+            BufferView::Slice { parent, .. }
+            | BufferView::View1D { parent, .. }
+            | BufferView::ViewND { parent, .. } => parent.needs_release(),
+            BufferView::Readonly { view, .. } => view.needs_release(),
+            BufferView::NonOwningRelease { .. } => false,
+        }
+    }
+
     /// The exporter reported by `memoryview.obj`.
     #[inline]
     pub fn w_obj(&self) -> PyObjectRef {
@@ -484,6 +563,7 @@ impl BufferView {
             | BufferView::ViewND { w_obj, .. }
             | BufferView::CBuffer { w_obj, .. }
             | BufferView::Readonly { w_obj, .. } => *w_obj,
+            BufferView::NonOwningRelease { view } => view.w_obj(),
         }
     }
     /// The element format string (`getformat`), read natively — the callers
@@ -507,7 +587,9 @@ impl BufferView {
                 BufferView::Slice { parent, .. } | BufferView::ViewND { parent, .. } => {
                     parent.format_str()
                 }
-                BufferView::Readonly { view, .. } => view.format_str(),
+                BufferView::Readonly { view, .. } | BufferView::NonOwningRelease { view } => {
+                    view.format_str()
+                }
             }
         }
     }
@@ -550,7 +632,9 @@ impl BufferView {
                 } => vec![parent.length() / *itemsize],
                 BufferView::ViewND { w_shape, .. } => read_dims(*w_shape),
                 BufferView::CBuffer { shape, .. } => shape.clone(),
-                BufferView::Readonly { view, .. } => view.native_shape(),
+                BufferView::Readonly { view, .. } | BufferView::NonOwningRelease { view } => {
+                    view.native_shape()
+                }
             }
         }
     }
@@ -579,7 +663,9 @@ impl BufferView {
                 }
                 BufferView::ViewND { w_strides, .. } => read_dims(*w_strides),
                 BufferView::CBuffer { strides, .. } => strides.clone(),
-                BufferView::Readonly { view, .. } => view.native_strides(),
+                BufferView::Readonly { view, .. } | BufferView::NonOwningRelease { view } => {
+                    view.native_strides()
+                }
             }
         }
     }
@@ -598,7 +684,9 @@ impl BufferView {
                 BufferView::Slice { parent, .. }
                 | BufferView::View1D { parent, .. }
                 | BufferView::ViewND { parent, .. } => parent.native_suboffsets(),
-                BufferView::Readonly { view, .. } => view.native_suboffsets(),
+                BufferView::Readonly { view, .. } | BufferView::NonOwningRelease { view } => {
+                    view.native_suboffsets()
+                }
             }
         }
     }
@@ -622,7 +710,9 @@ impl BufferView {
                 BufferView::CBuffer {
                     strides, itemsize, ..
                 } => strides.first().copied().unwrap_or(*itemsize),
-                BufferView::Readonly { view, .. } => view.stride0(),
+                BufferView::Readonly { view, .. } | BufferView::NonOwningRelease { view } => {
+                    view.stride0()
+                }
             }
         }
     }
@@ -636,7 +726,9 @@ impl BufferView {
             BufferView::Slice { parent, .. } | BufferView::ViewND { parent, .. } => {
                 parent.itemsize()
             }
-            BufferView::Readonly { view, .. } => view.itemsize(),
+            BufferView::Readonly { view, .. } | BufferView::NonOwningRelease { view } => {
+                view.itemsize()
+            }
         }
     }
     #[inline]
@@ -646,7 +738,9 @@ impl BufferView {
             BufferView::Slice { parent, .. } => parent.ndim(),
             BufferView::ViewND { ndim, .. } => *ndim,
             BufferView::CBuffer { ndim, .. } => *ndim,
-            BufferView::Readonly { view, .. } => view.ndim(),
+            BufferView::Readonly { view, .. } | BufferView::NonOwningRelease { view } => {
+                view.ndim()
+            }
         }
     }
     /// Byte offset of the view's first element within the backing storage.
@@ -669,7 +763,9 @@ impl BufferView {
                     parent.offset()
                 }
                 BufferView::CBuffer { offset, .. } => *offset,
-                BufferView::Readonly { view, .. } => view.offset(),
+                BufferView::Readonly { view, .. } | BufferView::NonOwningRelease { view } => {
+                    view.offset()
+                }
             }
         }
     }
@@ -710,7 +806,9 @@ impl BufferView {
                         shape.iter().product::<i64>() * parent.itemsize()
                     }
                 }
-                BufferView::Readonly { view, .. } => view.length(),
+                BufferView::Readonly { view, .. } | BufferView::NonOwningRelease { view } => {
+                    view.length()
+                }
             }
         }
     }
@@ -724,6 +822,7 @@ impl BufferView {
             | BufferView::View1D { parent, .. }
             | BufferView::ViewND { parent, .. } => parent.readonly(),
             BufferView::Readonly { .. } => true,
+            BufferView::NonOwningRelease { view } => view.readonly(),
         }
     }
 
@@ -807,6 +906,9 @@ impl BufferView {
             BufferView::Readonly { w_obj, .. } => BufferView::Readonly {
                 view: Box::new(wrap(self)),
                 w_obj: *w_obj,
+            },
+            BufferView::NonOwningRelease { view } => BufferView::NonOwningRelease {
+                view: Box::new(unsafe { view.new_slice(start, step, slicelength) }),
             },
             other => wrap(other),
         }
@@ -894,12 +996,32 @@ impl BufferView {
                     let length = ((*length).max(0) as usize).min(bytes.len());
                     Some(&bytes[..length])
                 }
-                BufferView::Readonly { view, .. } => view.as_contiguous_bytes(),
+                BufferView::Readonly { view, .. } | BufferView::NonOwningRelease { view } => {
+                    view.as_contiguous_bytes()
+                }
                 BufferView::Slice { .. }
                 | BufferView::View1D { .. }
                 | BufferView::ViewND { .. }
                 | BufferView::CBuffer { .. } => None,
             }
+        }
+    }
+
+    /// `as_readbuf` — the byte run of a view already known to be
+    /// C-contiguous, whatever class derives its geometry.  `None` when the
+    /// live storage no longer covers the window.
+    ///
+    /// # Safety
+    /// As [`as_contiguous_bytes`](Self::as_contiguous_bytes).
+    pub unsafe fn as_readbuf(&self) -> Option<&'static [u8]> {
+        unsafe {
+            let full = self.backing().as_bytes();
+            let offset = self.offset() as usize;
+            let length = self.length() as usize;
+            if offset > full.len() || length > full.len() - offset {
+                return None;
+            }
+            Some(&full[offset..offset + length])
         }
     }
 
@@ -1120,6 +1242,7 @@ mod tests {
                 address: 0x40000,
                 size: length.max(0) as usize,
                 readonly: false,
+                exporter: None,
             },
             w_obj: fake(0x3000),
             w_fmt: fake(0x3004),
@@ -1180,6 +1303,7 @@ mod tests {
                 address: block as usize,
                 size,
                 readonly: true,
+                exporter: None,
             },
             w_obj: fake(0x3000),
             w_fmt: fake(0x3004),
@@ -1243,6 +1367,7 @@ mod tests {
                 address: unsafe { block.as_ptr().offset(3).offset(low as isize) } as usize,
                 size: (high - low) as usize,
                 readonly: true,
+                exporter: None,
             },
             w_obj: fake(0x3000),
             w_fmt: fake(0x3004),

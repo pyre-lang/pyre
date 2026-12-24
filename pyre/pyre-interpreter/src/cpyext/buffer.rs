@@ -190,7 +190,7 @@ unsafe fn shape_and_strides(
     }
     let shape = dims(shape_ptr, ndim);
     let strides = if strides_ptr.is_null() {
-        crate::builtins::strides_from_shape(&shape, itemsize)
+        pyre_object::bufferview::strides_from_shape(&shape, itemsize)
     } else {
         dims(strides_ptr, ndim)
     };
@@ -510,6 +510,7 @@ fn window_backing(
             address,
             size,
             readonly,
+            exporter: None,
         },
     }
 }
@@ -1675,6 +1676,7 @@ fn unowned_view(
             address,
             size: length as usize,
             readonly,
+            exporter: None,
         },
         w_obj,
         w_fmt: pyre_object::gc_roots::shadow_stack_get(fmt_slot),

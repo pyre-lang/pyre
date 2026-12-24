@@ -4,10 +4,9 @@
 //! Each variant tags the concrete exporter, so a byte read dispatches to that
 //! exporter's own storage accessor and a `bytes`/`bytearray`/`array` *subclass*
 //! is read through its own fields.  The concrete kind is decided once, at
-//! construction time, by the objspace-level `buffer_w` — which lives in the
-//! interpreter crate because picking the variant needs `isinstance_w`, a
-//! dependency pyre-object must not take.  The `memoryview` `BufferView` /
-//! `W_MemoryView` layers sit on top of this.
+//! construction time, by the exporter's own `buffer_w` (`w_bytes_buffer_w`,
+//! `w_bytearray_buffer_w`, `w_array_buffer_w`), next to its type.  The
+//! `memoryview` `BufferView` / `W_MemoryView` layers sit on top of this.
 
 use crate::pyobject::PyObjectRef;
 
@@ -32,7 +31,8 @@ pub const _alloc_flavor_Buffer: &str = "raw";
 /// `_pure`.
 #[doc(hidden)]
 #[allow(non_upper_case_globals)]
-pub const _immutable_fields_Buffer: &str = "w_obj,address,size,readonly,carrier,parent,offset";
+pub const _immutable_fields_Buffer: &str =
+    "w_obj,address,size,readonly,exporter,carrier,parent,offset";
 
 /// Flat byte storage behind a buffer-protocol exporter.
 ///
@@ -54,6 +54,10 @@ pub enum Buffer {
         address: usize,
         size: usize,
         readonly: bool,
+        /// The owner's class when it re-reads its window or counts exports;
+        /// `None` for raw memory nobody accounts for (`memoryview_at`,
+        /// `LLBuffer`).
+        exporter: Option<&'static BufferExporter>,
     },
     /// `pypy.module.cpyext.buffer.CPyBuffer` — the buffer kind is this
     /// variant (the class of the view upstream). `carrier` is the
@@ -79,85 +83,101 @@ pub enum Buffer {
     },
 }
 
-/// Drop the export an `External` window holds on its owner.  The owners that
-/// keep a count (`mmap`) live above this crate, so the interpreter installs
-/// the callback at start-up; until then, and for owners that keep no count
-/// (`ctypes.memoryview_at`, whose `w_obj` is `None`), releasing is a no-op.
-static EXTERNAL_RELEASE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-static EXTERNAL_ACQUIRE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-static EXTERNAL_VIEW: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-static EXTERNAL_LAYOUT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-
-/// `W_MMap.readbuf_w` / `writebuf_w`: address, length, readonly.
-/// `None` is "not this exporter"; `Err` is a closed mapping.
-pub type ExternalBufferViewFn =
-    fn(PyObjectRef) -> Option<Result<(usize, usize, bool), &'static str>>;
-
-/// # Safety
-/// `f` must stay valid for the process lifetime and accept any `w_obj` that
-/// was stored in an `External` buffer.
-pub unsafe fn set_external_release_hook(f: unsafe fn(PyObjectRef)) {
-    EXTERNAL_RELEASE.store(f as usize, core::sync::atomic::Ordering::Release);
+/// The class vtable of an exporter whose type lives above this crate
+/// (`W_MMap`, cffi's `MiniBuffer`): its `buffer_w` override, and the methods
+/// of the `Buffer` that override returns.  `TypeDef.buffer_exporter` names it.
+pub struct BufferExporter {
+    /// `w_obj.buffer_w(space, flags)`.  The export it returns is already
+    /// counted; [`Buffer::release_export`] is its `releasebuffer`.  Must not
+    /// collect: the view holds references nothing traces yet.
+    pub buffer_w:
+        unsafe fn(PyObjectRef, i32) -> Result<crate::bufferview::BufferView, BufferWError>,
+    /// The address and length a buffer reads on every access, as `MMapBuffer`
+    /// reaches `W_MMap.mmap`; the call answers `None` once the storage is
+    /// gone.  No entry is a fixed `LLBuffer` window.
+    pub live_window: Option<unsafe fn(PyObjectRef) -> Option<(usize, usize)>>,
+    /// `bf_releasebuffer`.  Runs while the collector is running, so it must
+    /// not allocate.  No entry is an exporter that counts nothing.
+    pub releasebuffer: Option<unsafe fn(PyObjectRef)>,
 }
 
-/// Install the counted-external exporter (`mmap`) beside the release hook.
+/// What [`BufferExporter::buffer_w`] refuses.  `PyError` is not nameable here;
+/// `baseobjspace::native_buffer_w` raises the exception each one stands for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BufferWError {
+    /// `ObjSpace.check_buf_flags`: `BufferError`.
+    NotWritable,
+    /// The exporter's storage is gone (`W_MMap.check_valid`): `ValueError`
+    /// with the exporter's own text.
+    Closed(&'static str),
+}
+
+/// The current window of an `External` buffer: the exporter's live one, or
+/// the one the buffer was built with.  Storage that is gone is an empty
+/// window: a view derived from a released memoryview holds no export of its
+/// own, so `close` or `resize` may have unmapped what it was built over.
+fn external_window(buf: &Buffer) -> (usize, usize) {
+    let Buffer::External {
+        w_obj,
+        address,
+        size,
+        exporter,
+        ..
+    } = buf
+    else {
+        unreachable!("only Buffer::External has an exporter window");
+    };
+    match exporter.and_then(|exporter| exporter.live_window) {
+        Some(live_window) => unsafe { live_window(*w_obj) }
+            .unwrap_or((core::ptr::NonNull::<u8>::dangling().as_ptr() as usize, 0)),
+        None => (*address, *size),
+    }
+}
+
+/// `get_raw_address` of an `External` buffer.
 ///
-/// # Safety
-/// Each function must stay valid for the process lifetime.
-pub unsafe fn set_external_buffer_exporter(
-    view: ExternalBufferViewFn,
-    acquire: fn(PyObjectRef),
-    release: unsafe fn(PyObjectRef),
-    has_layout: fn(PyObjectRef) -> bool,
-) {
-    EXTERNAL_VIEW.store(view as usize, core::sync::atomic::Ordering::Release);
-    EXTERNAL_ACQUIRE.store(acquire as usize, core::sync::atomic::Ordering::Release);
-    EXTERNAL_RELEASE.store(release as usize, core::sync::atomic::Ordering::Release);
-    EXTERNAL_LAYOUT.store(has_layout as usize, core::sync::atomic::Ordering::Release);
+/// The exporter's functions are unknown at translation time, and a residual
+/// call returns one word, so the address, the length and the release are one
+/// opaque call each.
+#[majit_macros::dont_look_inside]
+fn external_address(buf: &Buffer) -> usize {
+    external_window(buf).0
 }
 
-/// The live mapping window, or `None` when `obj` is not the counted
-/// external exporter.
-pub fn external_buffer_view(
-    obj: PyObjectRef,
-) -> Option<Result<(usize, usize, bool), &'static str>> {
-    let f = EXTERNAL_VIEW.load(core::sync::atomic::Ordering::Acquire);
-    if f == 0 {
-        return None;
-    }
-    unsafe { core::mem::transmute::<usize, ExternalBufferViewFn>(f)(obj) }
+/// `getlength` of an `External` buffer; opaque like [`external_address`].
+#[majit_macros::dont_look_inside]
+fn external_length(buf: &Buffer) -> usize {
+    external_window(buf).1
 }
 
-/// # Safety
-/// `obj` must be the exporter paired with a successful view.
-pub unsafe fn external_buffer_acquire(obj: PyObjectRef) {
-    let f = EXTERNAL_ACQUIRE.load(core::sync::atomic::Ordering::Acquire);
-    if f != 0 && !obj.is_null() {
-        unsafe { core::mem::transmute::<usize, fn(PyObjectRef)>(f)(obj) }
+/// `releasebuffer` of an `External` buffer; opaque like [`external_address`].
+#[majit_macros::dont_look_inside]
+fn external_release(buf: &Buffer) {
+    if let Buffer::External {
+        w_obj,
+        exporter: Some(exporter),
+        ..
+    } = buf
+        && let Some(releasebuffer) = exporter.releasebuffer
+    {
+        unsafe { releasebuffer(*w_obj) };
     }
 }
 
-/// Whether `obj` has the counted-external exporter layout, including a
-/// Python subclass.
-pub fn has_external_buffer_layout(obj: PyObjectRef) -> bool {
-    let f = EXTERNAL_LAYOUT.load(core::sync::atomic::Ordering::Acquire);
-    if f == 0 {
-        return false;
-    }
-    unsafe { core::mem::transmute::<usize, fn(PyObjectRef) -> bool>(f)(obj) }
-}
-
-/// # Safety
-/// `w_obj` must be the exporter paired with a successful acquisition.
-pub unsafe fn external_buffer_release(w_obj: PyObjectRef) {
-    unsafe { external_release(w_obj) };
-}
-
-unsafe fn external_release(w_obj: PyObjectRef) {
-    let f = EXTERNAL_RELEASE.load(core::sync::atomic::Ordering::Acquire);
-    if f != 0 && !w_obj.is_null() {
-        unsafe { core::mem::transmute::<usize, unsafe fn(PyObjectRef)>(f)(w_obj) }
-    }
+/// `needs_release` of an `External` buffer; opaque like
+/// [`external_address`].
+#[majit_macros::dont_look_inside]
+fn external_needs_release(buf: &Buffer) -> bool {
+    matches!(
+        buf,
+        Buffer::External {
+            exporter: Some(BufferExporter {
+                releasebuffer: Some(_),
+                ..
+            }),
+            ..
+        }
+    )
 }
 
 impl Buffer {
@@ -174,7 +194,7 @@ impl Buffer {
                 }
                 Buffer::Array { w_obj } => crate::interp_array::w_array_exports_decref(*w_obj),
                 Buffer::String { .. } => {}
-                Buffer::External { w_obj, .. } => external_release(*w_obj),
+                Buffer::External { .. } => external_release(self),
                 // `pypy.module.cpyext.buffer.CPyBuffer.releasebuffer` runs from FQ.
                 Buffer::CPyBuffer { .. } => {}
                 Buffer::Sub { parent, .. } => parent.release_export(),
@@ -184,13 +204,13 @@ impl Buffer {
 
     /// `BufferView.needs_release` (`pypy/interpreter/buffer.py`): whether
     /// [`Self::release_export`] has a side effect on the exporter.
-    /// `BytearrayBuffer.needs_release` answers true; the array and external
-    /// exporters here count their exports the same way, and `bytes` counts
-    /// nothing.  A `Sub` answers for its parent.
+    /// `BytearrayBuffer.needs_release` answers true; the array exporter here
+    /// counts its exports the same way, an external one answers for its own
+    /// class, and `bytes` counts nothing.  A `Sub` answers for its parent.
     pub fn needs_release(&self) -> bool {
         match self {
             Buffer::Byte { .. } | Buffer::Array { .. } => true,
-            Buffer::External { .. } => true,
+            Buffer::External { .. } => external_needs_release(self),
             Buffer::CPyBuffer { .. } => false, // FQ, not `Buffer.release_export`
             Buffer::String { .. } => false,
             Buffer::Sub { parent, .. } => parent.needs_release(),
@@ -279,26 +299,14 @@ impl Buffer {
                 Buffer::String { w_obj } => crate::bytesobject::w_bytes_data(*w_obj),
                 Buffer::Byte { w_obj } => crate::bytearrayobject::w_bytearray_data(*w_obj),
                 Buffer::Array { w_obj } => crate::interp_array::w_array_bytes(*w_obj),
-                Buffer::External {
-                    w_obj,
-                    address,
-                    size,
-                    ..
-                } => {
-                    // A counted exporter (`mmap`) is read through its live
-                    // mapping on every access, the way `MMapBuffer` reaches
-                    // `W_MMap.mmap`: a view derived from a released memoryview
-                    // holds no export of its own, so `close` or `resize` may
-                    // have unmapped or moved the window it was built over.  A
-                    // closed mapping reads as empty.  Any other owner keeps
-                    // the window it was built with.
-                    let live = external_buffer_view(*w_obj);
-                    let (address, size) = match live {
-                        Some(Ok((address, size, _))) => (address, size),
-                        Some(Err(_)) => (core::ptr::NonNull::<u8>::dangling().as_ptr() as usize, 0),
-                        None => (*address, *size),
-                    };
-                    core::slice::from_raw_parts(address as *const u8, size)
+                Buffer::External { .. } => {
+                    let address = external_address(self);
+                    if address == 0 {
+                        // `LLBuffer` over a NULL pointer: no slice may be
+                        // built from a null address, even at length zero.
+                        return &[];
+                    }
+                    core::slice::from_raw_parts(address as *const u8, external_length(self))
                 }
                 Buffer::CPyBuffer { address, size, .. } => {
                     core::slice::from_raw_parts(*address as *const u8, *size)
@@ -352,20 +360,7 @@ impl Buffer {
                 Buffer::Array { w_obj } => {
                     Ok(crate::interp_array::w_array_bytes(*w_obj).as_ptr() as *mut u8)
                 }
-                Buffer::External {
-                    w_obj,
-                    address,
-                    size,
-                    ..
-                } => {
-                    let live = external_buffer_view(*w_obj);
-                    let (address, _) = match live {
-                        Some(Ok((address, size, _))) => (address, size),
-                        Some(Err(_)) => (core::ptr::NonNull::<u8>::dangling().as_ptr() as usize, 0),
-                        None => (*address, *size),
-                    };
-                    Ok(address as *mut u8)
-                }
+                Buffer::External { .. } => Ok(external_address(self) as *mut u8),
                 Buffer::CPyBuffer { address, .. } => Ok(*address as *mut u8),
                 Buffer::Sub { parent, offset, .. } => {
                     let base = parent.get_raw_address()?;
@@ -520,6 +515,104 @@ mod tests {
         match Buffer::sub(Buffer::sub(leaf, 1, 8), 2, -1) {
             Buffer::Sub { offset, size, .. } => assert_eq!((offset, size), (3, 6)), // 1+2, 8-2
             _ => panic!("expected Sub"),
+        }
+    }
+
+    /// A stand-in exporter whose window and export count live in its `w_obj`.
+    #[repr(C)]
+    struct FakeMapping {
+        window: Option<(usize, usize)>,
+        exports: usize,
+    }
+
+    unsafe fn refuse_buffer_w(
+        _w_obj: PyObjectRef,
+        _flags: i32,
+    ) -> Result<crate::bufferview::BufferView, BufferWError> {
+        Err(BufferWError::NotWritable)
+    }
+
+    unsafe fn fake_live_window(w_obj: PyObjectRef) -> Option<(usize, usize)> {
+        unsafe { (*(w_obj as *const FakeMapping)).window }
+    }
+
+    unsafe fn fake_releasebuffer(w_obj: PyObjectRef) {
+        unsafe { (*(w_obj as *mut FakeMapping)).exports -= 1 };
+    }
+
+    static MAPPING: BufferExporter = BufferExporter {
+        buffer_w: refuse_buffer_w,
+        live_window: Some(fake_live_window),
+        releasebuffer: Some(fake_releasebuffer),
+    };
+
+    static FIXED: BufferExporter = BufferExporter {
+        buffer_w: refuse_buffer_w,
+        live_window: None,
+        releasebuffer: None,
+    };
+
+    #[test]
+    fn external_buffer_reads_the_exporters_live_window() {
+        let mut before = *b"before";
+        let after = *b"after-resize";
+        let mut mapping = FakeMapping {
+            window: Some((before.as_mut_ptr() as usize, before.len())),
+            exports: 1,
+        };
+        let w_obj = &raw mut mapping as PyObjectRef;
+        let external = |exporter| Buffer::External {
+            w_obj,
+            address: before.as_ptr() as usize,
+            size: before.len(),
+            readonly: false,
+            exporter,
+        };
+        let live = external(Some(&MAPPING));
+        let fixed = external(Some(&FIXED));
+        let raw = external(None);
+        unsafe {
+            assert_eq!(live.as_bytes(), b"before");
+            // `MMapBuffer.getlength` / `get_raw_address` follow the mapping.
+            (*(w_obj as *mut FakeMapping)).window = Some((after.as_ptr() as usize, after.len()));
+            assert_eq!(live.as_bytes(), b"after-resize");
+            assert_eq!(live.get_raw_address(), Ok(after.as_ptr() as *mut u8));
+            let sub = Buffer::sub(live.clone(), 6, -1);
+            assert_eq!(sub.as_bytes(), b"resize");
+            // `LLBuffer` keeps the window it was built with.
+            assert_eq!(fixed.as_bytes(), b"before");
+            assert_eq!(raw.as_bytes(), b"before");
+            // Closed: an empty window, not a stale one.
+            (*(w_obj as *mut FakeMapping)).window = None;
+            assert!(live.as_bytes().is_empty());
+            assert!(live.as_bytes_mut().unwrap().is_empty());
+            assert!(sub.as_bytes().is_empty());
+
+            assert!(live.needs_release());
+            assert!(sub.needs_release());
+            assert!(!fixed.needs_release());
+            assert!(!raw.needs_release());
+            fixed.release_export();
+            raw.release_export();
+            assert_eq!((*(w_obj as *const FakeMapping)).exports, 1);
+            live.release_export();
+            assert_eq!((*(w_obj as *const FakeMapping)).exports, 0);
+        }
+    }
+
+    #[test]
+    fn external_buffer_over_null_is_empty() {
+        let null = Buffer::External {
+            w_obj: fake(0x7000),
+            address: 0,
+            size: 4,
+            readonly: false,
+            exporter: None,
+        };
+        unsafe {
+            assert!(null.as_bytes().is_empty());
+            assert!(null.as_bytes_mut().unwrap().is_empty());
+            assert_eq!(null.get_raw_address(), Ok(core::ptr::null_mut()));
         }
     }
 

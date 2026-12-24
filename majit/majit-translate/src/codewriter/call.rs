@@ -24859,6 +24859,46 @@ mod tests {
         );
     }
 
+    /// The same inheritance over the rows an enum really has: the base STRUCT
+    /// holds `__discriminant` alone, so the rank must be on the variant's.
+    #[test]
+    fn field_immutability_enum_variant_reads_the_provider_layout() {
+        use crate::layout::{HeuristicLayoutProvider, LayoutProvider};
+        use crate::model::ImmutableRank;
+        let row = |name: &str| (name.to_string(), "i64".to_string());
+        let fields = std::collections::HashMap::from([
+            ("buffer::Buffer".to_string(), vec![row("__discriminant")]),
+            (
+                "buffer::Buffer::String".to_string(),
+                vec![row("w_obj"), row("scratch")],
+            ),
+        ]);
+        let declared = std::collections::HashMap::from([(
+            "buffer::Buffer".to_string(),
+            vec![("w_obj".to_string(), ImmutableRank::Immutable)],
+        )]);
+        let provider = HeuristicLayoutProvider::from_struct_fields(
+            &fields,
+            &Default::default(),
+            &declared,
+            &Default::default(),
+        );
+        let mut cc = CallControl::new();
+        for owner in ["buffer::Buffer", "buffer::Buffer::String"] {
+            let sid = majit_ir::descr::struct_id_for_name(owner)
+                .unwrap_or_else(|| majit_ir::descr::StructId::from_canonical(owner));
+            cc.set_struct_layout(sid, provider.get_struct_layout(owner).unwrap());
+        }
+        assert_eq!(
+            cc.field_immutability(Some("buffer::Buffer::String"), "w_obj"),
+            Some(ImmutableRank::Immutable)
+        );
+        assert_eq!(
+            cc.field_immutability(Some("buffer::Buffer::String"), "scratch"),
+            None
+        );
+    }
+
     /// `rclass.py InstanceRepr._setup_repr` names `mutate_<q>` only when
     /// `<q>` carries the quasi-immutable rank on the owning STRUCT.
     #[test]

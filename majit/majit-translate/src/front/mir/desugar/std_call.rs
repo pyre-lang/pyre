@@ -9250,6 +9250,39 @@ impl<'a> Lowering<'a> {
             })
     }
 
+    /// `core::option::<Impl>::clone` of a pointer-niche `Option<T>` with
+    /// `T: Copy`. The option is `Copy` and is the one nullable word
+    /// (`InstanceRepr.convert_const(None)`), so its clone is that word. A
+    /// tagged `Option<i64>` is an instance of its own, and `Option<Box<T>>`
+    /// clones its referent; neither is this. Nor is a named `Copy` payload:
+    /// its `impl Clone` is a method of its own
+    /// ([`Self::is_copy_scalar_or_thin_ptr_clone`]).
+    pub(in crate::front::mir) fn is_copy_niche_option_clone(
+        &self,
+        reg: &RegularCall,
+        first_arg_ty: Option<&TyRef>,
+    ) -> bool {
+        let is_option_clone = regular_call_name_path(reg, self.llbc)
+            .as_deref()
+            .is_some_and(is_core_option_clone_path);
+        if !is_option_clone
+            && !matches!(&reg.kind, CallKind::Trait(v) if is_trait_clone_clone(v, self.llbc))
+        {
+            return false;
+        }
+        self.trait_clone_receiver_ty(reg, first_arg_ty)
+            .is_some_and(|option| {
+                tyref_is_niche_option(&option, self.llbc)
+                    && crate::front::result_exc::tyref_option_payload(&option, self.llbc)
+                        .is_some_and(|payload| {
+                            tyref_is_compiler_copy(&payload, self.llbc)
+                                && tyref_node(&payload, self.llbc).is_some_and(|node| {
+                                    json_ty_is_builtin_copy_clone(node, self.llbc)
+                                })
+                        })
+            })
+    }
+
     pub(in crate::front::mir) fn is_copy_or_trait_clone_call(&self, reg: &RegularCall) -> bool {
         match &reg.kind {
             CallKind::Fun(FunId::Regular { id }) => self

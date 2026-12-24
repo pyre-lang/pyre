@@ -9,6 +9,7 @@
 # The messages are `rmmap.py MMap.check_writeable` and `MMap.write_byte`.
 import array
 import mmap
+import pickle
 import sys
 
 m = mmap.mmap(-1, 16)
@@ -63,5 +64,28 @@ events = []
 sys.addaudithook(lambda e, a: events.append((e, a)) if e == "mmap.__new__" else None)
 mmap.mmap(-1, 8).close()
 assert events == [("mmap.__new__", (-1, 8, 0, 0))], events
+
+# `PickleBuffer.release` ends its own export, not one taken through it.
+p = mmap.mmap(-1, 4)
+p[:] = b"data"
+wrapper = pickle.PickleBuffer(p)
+assert pickle.loads(pickle.dumps(wrapper, protocol=5)) == b"data"
+view = memoryview(wrapper)
+wrapper.release()
+try:
+    p.close()
+except BufferError as e:
+    assert str(e) == "cannot close exported pointers exist", e
+else:
+    raise AssertionError("closed under an export")
+assert view.tobytes() == b"data"
+view.release()
+p.close()
+try:
+    pickle.PickleBuffer(p)
+except ValueError as e:
+    assert str(e) == "mmap closed or invalid", e
+else:
+    raise AssertionError("closed mapping wrapped")
 
 print("OK")

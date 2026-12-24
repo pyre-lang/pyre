@@ -5140,6 +5140,12 @@ where
             }
             Some(super::OPIMPL_TAG_GETFIELD_RAW_R) => Self::opimpl_getfield_raw_r,
             Some(super::OPIMPL_TAG_CURRENT_TRACE_LENGTH) => Self::opimpl_current_trace_length,
+            Some(super::OPIMPL_TAG_NEWSTR_I) => Self::opimpl_newstr::<false>,
+            Some(super::OPIMPL_TAG_NEWSTR_C) => Self::opimpl_newstr::<true>,
+            Some(super::OPIMPL_TAG_STRSETITEM_RII) => Self::opimpl_strsetitem::<false, false>,
+            Some(super::OPIMPL_TAG_STRSETITEM_RCI) => Self::opimpl_strsetitem::<true, false>,
+            Some(super::OPIMPL_TAG_STRSETITEM_RIC) => Self::opimpl_strsetitem::<false, true>,
+            Some(super::OPIMPL_TAG_STRSETITEM_RCC) => Self::opimpl_strsetitem::<true, true>,
             _ => impl_fn,
         }
     }
@@ -9126,6 +9132,110 @@ mod tests {
         let mut sym = DummySym;
         let mut machine = JitCodeMachine::with_framestack(&mut standalone.frames, &[], &[]);
         let _ = machine.run_to_end(&mut ctx, &mut sym, &runtime);
+    }
+
+    /// `ll_chr2str` inlined into a jitcode is `newstr` + `strsetitem`. Both
+    /// keys are numbered by the assembler, so they resolve through
+    /// `setup_insns`, for the register and the `c` operand forms.
+    #[test]
+    fn newstr_and_strsetitem_execute_and_record() {
+        let _test_gil = crate::test_gil();
+        const NEWSTR_I: u8 = 43;
+        const NEWSTR_C: u8 = 46;
+        const STRSETITEM_RII: u8 = 47;
+        const STRSETITEM_RCI: u8 = 48;
+        const STRSETITEM_RIC: u8 = 49;
+        const STRSETITEM_RCC: u8 = 58;
+        let insns: indexmap::IndexMap<String, u8> = [
+            ("newstr/i>r", NEWSTR_I),
+            ("newstr/c>r", NEWSTR_C),
+            ("strsetitem/rii", STRSETITEM_RII),
+            ("strsetitem/rci", STRSETITEM_RCI),
+            ("strsetitem/ric", STRSETITEM_RIC),
+            ("strsetitem/rcc", STRSETITEM_RCC),
+        ]
+        .into_iter()
+        .map(|(key, byte)| (key.to_string(), byte))
+        .collect();
+
+        // i0 = 2 (the length), i1 = 0 (an index), i2 = '+'.
+        let bodies: [(&[u8], &[u8]); 2] = [
+            (
+                &[
+                    NEWSTR_I,
+                    0,
+                    0, //
+                    STRSETITEM_RII,
+                    0,
+                    1,
+                    2, //
+                    STRSETITEM_RCI,
+                    0,
+                    1,
+                    2,
+                ],
+                b"++",
+            ),
+            (
+                &[
+                    NEWSTR_C,
+                    2,
+                    0, //
+                    STRSETITEM_RIC,
+                    0,
+                    1,
+                    b'a', //
+                    STRSETITEM_RCC,
+                    0,
+                    1,
+                    b'b',
+                ],
+                b"ab",
+            ),
+        ];
+        for (code, expected) in bodies {
+            let mut builder = JitCodeBuilder::new();
+            builder.load_const_i_value(2, 0);
+            builder.load_const_r_value(0, 0);
+            builder.void_return();
+            let mut jitcode = builder.finish();
+            let void_return = *jitcode.code.last().unwrap();
+            jitcode.body_mut().code = [code, &[void_return]].concat();
+
+            let mut ctx = TraceCtx::for_test_types(&[Type::Int, Type::Int, Type::Int]);
+            ctx.metainterp_sd.setup_insns(&insns);
+            let args = [
+                (JitArgKind::Int, OpRef::input_arg_int(0), 2),
+                (JitArgKind::Int, OpRef::input_arg_int(1), 0),
+                (JitArgKind::Int, OpRef::input_arg_int(2), i64::from(b'+')),
+            ];
+            let mut standalone = StandaloneFrameStack::new();
+            let mut frame =
+                standalone
+                    .frames
+                    .take_frame(Arc::new(jitcode), 0, None, Some(&mut ctx));
+            frame.setup_call(&args);
+            ctx.stamp_argboxes(&args);
+            standalone.frames.push(frame);
+            let runtime = ClosureRuntime::new(|_pc: usize| 0usize);
+            let mut machine = JitCodeMachine::with_framestack(&mut standalone.frames, &[], &[]);
+            let _ = machine.run_to_end(&mut ctx, &mut DummySym, &runtime);
+
+            let ops = ctx.recorder.materialize_ops();
+            assert_eq!(
+                ops.iter().map(|op| op.opcode).collect::<Vec<_>>(),
+                [OpCode::Newstr, OpCode::Strsetitem, OpCode::Strsetitem],
+            );
+            let string = ctx.box_bits(ops[0].pos().get()).expect("NEWSTR value") as usize;
+            let word = std::mem::size_of::<usize>();
+            let (len, chars) = unsafe {
+                (
+                    *((string + word) as *const usize),
+                    std::slice::from_raw_parts((string + 2 * word) as *const u8, 2),
+                )
+            };
+            assert_eq!((len, chars), (2, expected));
+        }
     }
 
     /// `MIFrame.run_one_step` `op_goto` continues with no debug tracer.
