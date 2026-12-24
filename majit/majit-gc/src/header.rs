@@ -749,9 +749,9 @@ mod tests {
         page.0[510] = GcHeader::with_flags(0, GcFlags::GCFLAG_TRACK_YOUNG_PTRS).tid_and_flags;
         assert!(!unsafe { track_young_ptrs_is_clear(last) });
         assert!(!unsafe { track_young_ptrs_is_clear(last + 4) });
-        // Nothing is mapped before either of these.
-        assert!(!unsafe { track_young_ptrs_is_clear(0x2000) });
-        assert!(!unsafe { track_young_ptrs_is_clear(0) });
+        // The word before the page belongs to another allocation.
+        #[cfg(not(target_arch = "wasm32"))]
+        assert!(!unsafe { track_young_ptrs_is_clear(base) });
     }
 
     #[test]

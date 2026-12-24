@@ -1388,11 +1388,13 @@ pub fn clear_gc_write_barrier_managed_hook() {
 
 /// Clear-`GCFLAG_TRACK_YOUNG_PTRS` half of `incminimark.py write_barrier`.
 /// Young objects never have the bit, so this is also the nursery skip.
-/// Callers have a live barrier hook. `do_write_barrier` makes this test
-/// first, through the same [`majit_gc::header::track_young_ptrs_is_clear`],
-/// which also says why an object without a `GcHeader` may be asked. The
-/// flag is mutable; callers that the codewriter traces must not inline this
-/// (`dont_look_inside` on every barrier entry here).
+/// Callers have the general barrier hook installed. `do_write_barrier` makes
+/// this test first, through the same
+/// [`majit_gc::header::track_young_ptrs_is_clear`], so asking here reads no
+/// word the hook would not; that function says why an object without a
+/// `GcHeader` may be asked. The flag is mutable; callers that the codewriter
+/// traces must not inline this (`dont_look_inside` on every barrier entry
+/// here).
 #[inline]
 fn write_barrier_flag_clear(obj: GCREF) -> bool {
     unsafe { majit_gc::header::track_young_ptrs_is_clear(obj as usize) }
@@ -1498,18 +1500,22 @@ pub extern "C" fn try_gc_write_barrier_from_array(obj: GCREF, index: usize) {
     if majit_gc::gc_is_nursery_object(obj as usize) {
         return;
     }
-    let hook = GC_WRITE_BARRIER_FROM_ARRAY_HOOK.get();
-    // Before the ownership query: a clear bit answers for every family.
-    if hook.is_some() && write_barrier_flag_clear(obj) {
+    // Before the ownership query, and only while the general hook is
+    // installed: an owned array has a header, and an unowned one goes to that
+    // hook, whose first test reads this same word.
+    if GC_WRITE_BARRIER_HOOK.get().is_some() && write_barrier_flag_clear(obj) {
         return;
     }
     if !try_gc_owns_object(obj) {
         try_gc_write_barrier(obj);
         return;
     }
-    match hook {
+    match GC_WRITE_BARRIER_FROM_ARRAY_HOOK.get() {
         Some(f) => {
             let header = unsafe { majit_gc::header::header_of(obj as usize) };
+            if unsafe { !(*header).has_flag(majit_gc::GcFlags::GCFLAG_TRACK_YOUNG_PTRS) } {
+                return;
+            }
             if unsafe { (*header).is_forwarded() } {
                 stale_array_abort(obj as usize, index);
             }
