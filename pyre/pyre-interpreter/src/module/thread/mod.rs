@@ -3196,7 +3196,7 @@ mod fallback_ec_registry_tests {
     #[test]
     fn fallback_executioncontext_unregisters_on_thread_exit() {
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
+        let thread = std::thread::spawn(move || {
             let ptr = crate::call::ensure_executioncontext();
             assert!(!ptr.is_null());
             let ident = current_ident();
@@ -3205,14 +3205,19 @@ mod fallback_ec_registry_tests {
                 Some(ptr as usize)
             );
             tx.send(ident).unwrap();
-        })
-        .join()
-        .unwrap();
+        });
         let ident = rx.recv().unwrap();
-        assert!(
-            !EXECUTION_CONTEXTS.lock().contains_key(&ident),
-            "fallback EC must leave EXECUTION_CONTEXTS before its TLS Ref is dropped"
-        );
+        // The ident stays reserved until the join. After it, a thread of
+        // another test can take the ident and register its own context.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while EXECUTION_CONTEXTS.lock().contains_key(&ident) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "fallback EC must leave EXECUTION_CONTEXTS before its TLS Ref is dropped"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        thread.join().unwrap();
     }
 
     #[test]
