@@ -590,16 +590,30 @@ unsafe fn set_sizehint_state_value(state: *mut ItemsBlock, sizehint: i64) {
 /// Allocate the immutable erased tuple used by PyPy's range list strategies.
 /// `SimpleRangeListStrategy` stores `(length,)`; `RangeListStrategy` stores
 /// `(start, step, length)`.  These are RPython Signed cells, not Python ints.
-unsafe fn alloc_range_state(values: &[i64]) -> *mut TypedItemsBlock {
-    let state = alloc_typed_items_block(values.len(), gc_int_array_gc_type_id());
+///
+/// The members are passed by value: an array of them would be a movable
+/// object, whose address no `&[i64]` parameter may hold where `i64` is wider
+/// than a word.
+unsafe fn alloc_range_state(
+    strategy: ListStrategy,
+    start: i64,
+    step: i64,
+    length: i64,
+) -> *mut TypedItemsBlock {
+    let simple = strategy == ListStrategy::SimpleRange;
+    let cells = if simple { 1 } else { 3 };
+    let state = alloc_typed_items_block(cells, gc_int_array_gc_type_id());
     if crate::gc_hook::gc_alloc_failed_pending() && state.is_null() {
         return state;
     }
-    std::ptr::copy_nonoverlapping(
-        values.as_ptr(),
-        typed_items_block_items_base(state) as *mut i64,
-        values.len(),
-    );
+    let base = typed_items_block_items_base(state) as *mut i64;
+    if simple {
+        *base = length;
+    } else {
+        *base = start;
+        *base.add(1) = step;
+        *base.add(2) = length;
+    }
     state
 }
 
@@ -1926,12 +1940,20 @@ pub unsafe fn w_list_materialize_range(obj: PyObjectRef) -> PyObjectRef {
 /// tuple is never mutated; a pop publishes a fresh tuple on this list only.
 /// `SimpleRangeListStrategy.pop_end` / `RangeListStrategy.pop_end` assign
 /// `lstorage` only after the tuple exists.
-unsafe fn install_range_state(obj: PyObjectRef, strategy: ListStrategy, values: &[i64]) -> bool {
+///
+/// `SimpleRange` stores `length` alone; its `start` and `step` are 0 and 1.
+unsafe fn install_range_state(
+    obj: PyObjectRef,
+    strategy: ListStrategy,
+    start: i64,
+    step: i64,
+    length: i64,
+) -> bool {
     let _roots = crate::gc_roots::push_roots();
     let obj_slot = crate::gc_roots::shadow_stack_len();
     let _ = crate::gc_roots::pin_root(obj);
     let state_slot = crate::gc_roots::shadow_stack_len();
-    let state = alloc_range_state(values);
+    let state = alloc_range_state(strategy, start, step, length);
     if crate::gc_hook::gc_alloc_failed_pending() && state.is_null() {
         return false;
     }
@@ -2568,14 +2590,14 @@ pub fn w_list_new_range(start: i64, step: i64, length: i64) -> PyObjectRef {
     if length <= 0 {
         return w_list_new(Vec::new());
     }
-    let (strategy, values): (ListStrategy, &[i64]) = if start == 0 && step == 1 {
-        (ListStrategy::SimpleRange, std::slice::from_ref(&length))
+    let strategy = if start == 0 && step == 1 {
+        ListStrategy::SimpleRange
     } else {
-        (ListStrategy::Range, &[start, step, length])
+        ListStrategy::Range
     };
     let _roots = crate::gc_roots::push_roots();
     let state_slot = crate::gc_roots::shadow_stack_len();
-    let state = unsafe { alloc_range_state(values) };
+    let state = unsafe { alloc_range_state(strategy, start, step, length) };
     if crate::gc_hook::gc_alloc_failed_pending() && state.is_null() {
         return crate::PY_NULL;
     }
@@ -6996,7 +7018,7 @@ pub unsafe fn w_list_pop_inner(
                 let result_slot = crate::gc_roots::shadow_stack_len();
                 let _ = crate::gc_roots::pin_root(result);
                 let obj = crate::gc_roots::shadow_stack_get(root_base);
-                if !install_range_state(obj, ListStrategy::Range, &[start + step, step, len - 1]) {
+                if !install_range_state(obj, ListStrategy::Range, start + step, step, len - 1) {
                     return None;
                 }
                 Some(crate::gc_roots::shadow_stack_get(result_slot))
@@ -7005,7 +7027,7 @@ pub unsafe fn w_list_pop_inner(
                 let result_slot = crate::gc_roots::shadow_stack_len();
                 let _ = crate::gc_roots::pin_root(result);
                 let obj = crate::gc_roots::shadow_stack_get(root_base);
-                if !install_range_state(obj, ListStrategy::Range, &[start, step, len - 1]) {
+                if !install_range_state(obj, ListStrategy::Range, start, step, len - 1) {
                     return None;
                 }
                 Some(crate::gc_roots::shadow_stack_get(result_slot))
@@ -7160,7 +7182,7 @@ unsafe fn pop_end_simple_range(obj: PyObjectRef) -> PyObjectRef {
     let _ = crate::gc_roots::pin_root(result);
     let obj = roots.get(obj_slot);
     if length > 1 {
-        if !install_range_state(obj, ListStrategy::SimpleRange, &[(length - 1) as i64]) {
+        if !install_range_state(obj, ListStrategy::SimpleRange, 0, 1, (length - 1) as i64) {
             return PY_NULL;
         }
     } else {
@@ -7183,11 +7205,7 @@ unsafe fn pop_end_range(obj: PyObjectRef) -> PyObjectRef {
     let result_slot = crate::gc_roots::shadow_stack_len();
     let _ = crate::gc_roots::pin_root(result);
     let obj = roots.get(obj_slot);
-    if !install_range_state(
-        obj,
-        ListStrategy::Range,
-        &[start, step, (length - 1) as i64],
-    ) {
+    if !install_range_state(obj, ListStrategy::Range, start, step, (length - 1) as i64) {
         return PY_NULL;
     }
     crate::gc_roots::shadow_stack_get(result_slot)
@@ -7587,12 +7605,12 @@ pub unsafe fn w_list_clear(obj: PyObjectRef) {
             list.ascii_items.set_len(0);
         }
         ListStrategy::SimpleRange => {
-            let _ = install_range_state(obj, ListStrategy::SimpleRange, &[0]);
+            let _ = install_range_state(obj, ListStrategy::SimpleRange, 0, 1, 0);
         }
         ListStrategy::Range => {
             let list = &*(obj as *const W_ListObject);
             let (start, step) = range_list_start_step(list);
-            let _ = install_range_state(obj, ListStrategy::Range, &[start, step, 0]);
+            let _ = install_range_state(obj, ListStrategy::Range, start, step, 0);
         }
     }
     let obj = crate::gc_roots::shadow_stack_get(root_base);
