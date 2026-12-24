@@ -9511,8 +9511,8 @@ fn translator_w_base_exception_struct_name() -> &'static str {
 /// `user` selects the realbase struct or its `_getusercls` layout. Exact
 /// realbases keep `exc_realbase_pytype` (the slim base is `EXCEPTION_TYPE`);
 /// every other class shares the user PyType. Constructor-written fields
-/// share offsets across both layouts. `w_context` is written separately
-/// by the raise lowering; remaining pointer slots stay zeroed by GC
+/// share offsets across both layouts. `w_context` is written by the walked
+/// `error.rs chain_context`; remaining pointer slots stay zeroed by GC
 /// pointer clearing (PY_NULL), matching `w_exception_new_empty`.
 ///
 /// Positional order is declaration order with the two `ob_header` words
@@ -9619,9 +9619,8 @@ fn build_w_exception_group(kind: ExcKind, user: bool) -> PyreObjectDescrGroup {
                 false,
             ),
             // `w_context` (`__context__`): a GC pointer slot.  Written by
-            // the RAISE_VARARGS `__context__` chaining lowering
-            // (`exc.w_context = ec.sys_exc_value`) so the optimizer can
-            // track it on the virtual exception.
+            // the walked `error.rs chain_context`, so the optimizer can track
+            // it on the virtual exception.
             (
                 "w_context",
                 EXC_W_CONTEXT_OFFSET,
@@ -10191,18 +10190,6 @@ fn exception_realbase_size_descr(published: &DescrRef, vtable: usize) -> Option<
 
 pub fn w_exception_descrs(kind: ExcKind) -> (DescrRef, DescrRef, DescrRef, DescrRef) {
     w_exception_descrs_for(kind, exc_kind_canonical_is_user_layout(kind))
-}
-
-/// Field descr for `W_BaseException.w_context` (the `__context__`
-/// slot).  Used by the RAISE_VARARGS `__context__` chaining lowering;
-/// shares the same parent `SizeDescr` as the `NewWithVtable` emit so the
-/// optimizer recognises the store as a field of the virtual exception.
-pub fn w_exception_context_descr_for(kind: ExcKind, user: bool) -> DescrRef {
-    w_exception_field_descr_by_offset_for(kind, user, EXC_W_CONTEXT_OFFSET)
-}
-
-pub fn w_exception_context_descr(kind: ExcKind) -> DescrRef {
-    w_exception_context_descr_for(kind, exc_kind_canonical_is_user_layout(kind))
 }
 
 /// Field descr for `W_BaseException.w_dict` (the lazily allocated instance

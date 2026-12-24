@@ -2033,38 +2033,12 @@ pub fn normalize_raise_cause(mut cause: PyObjectRef) -> Result<RaiseCauseRef, Py
     Ok(alloc_raise_cause(result, invalid))
 }
 
+/// `error.py OperationError.set_cause`, as `pyopcode.py RAISE_VARARGS` calls
+/// it on the normalized value. `__context__` is not written here:
+/// `PyFrame.handle_bytecode` records it through `record_context` once the
+/// exception leaves the opcode, so a cause rejected below leaves the raised
+/// value untouched.
 pub fn attach_raise_cause(exc: PyObjectRef, cause: Option<RaiseCauseRef>) -> Result<(), PyError> {
-    // `pypy/interpreter/pyopcode.py do_raise` /
-    // `pypy/interpreter/executioncontext.py:325 _normalize_exception` —
-    // when a `raise` runs while another exception is being handled,
-    // chain the in-flight one as the new `__context__` so tracebacks
-    // can show "During handling of the above exception, another
-    // exception occurred:". Skip self-context to avoid the obvious
-    // cycle (re-raising the same exception object).  Both
-    // `__context__` and `__cause__`/`__suppress_context__` writes land
-    // in the typed slots on `W_BaseException` per
-    // `interp_exceptions.py`.
-    // `ExecutionContext.sys_exc_info()` is the logical handled-exception
-    // view: when a generator is resumed from inside its caller's `except`,
-    // `push_gen_or_coroutine` parks that caller exception on the generator
-    // chain.  It must still become the context of a new exception raised by
-    // the generator. `get_sys_exception` is residual, so this does not expose
-    // the virtualizable frame to the tracer.
-    // The raised exception and the `RaiseCause` handle are both GC objects
-    // held in Rust locals; root them across `chain_context` and re-read.
-    let roots = pyre_object::gc_roots::push_roots();
-    let exc_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(exc);
-    let cause_slot = cause.map(|c| {
-        let slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(c.as_pyobject_ref());
-        slot
-    });
-    crate::error::chain_context(roots.get(exc_slot), get_sys_exception());
-    let exc = roots.get(exc_slot);
-    let cause = cause_slot.map(|slot| unsafe {
-        RaiseCauseRef::from_pyobject_ref(pyre_object::gc_roots::shadow_stack_get(slot))
-    });
     if let Some(cause) = cause
         && !cause.w_cause.is_null()
     {

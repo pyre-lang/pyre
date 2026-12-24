@@ -216,6 +216,103 @@ def cycle_broken_every_iter(n):
 assert cycle_broken_every_iter(3000) == 3000, cycle_broken_every_iter(3000)
 
 
+# One raise site, an instance built in the loop, and a `__context__` that is
+# pre-set in one half of the iterations: a trace recorded over the pre-set half
+# must still chain the active exception in the other half.
+def built_preset_varies(presets):
+    chained = 0
+    lost = 0
+    for preset in presets:
+        try:
+            raise ValueError("active")
+        except ValueError as active:
+            built = KeyError("built")
+            if preset is not None:
+                built.__context__ = preset
+            try:
+                raise built
+            except KeyError as e:
+                if e.__context__ is None:
+                    lost += 1
+                elif preset is None and e.__context__ is active:
+                    chained += 1
+    return chained, lost
+
+
+_marker = RuntimeError("marker")
+for _presets in (
+    [_marker] * 3000 + [None] * 3000,
+    [None] * 3000 + [_marker] * 3000,
+    [None, _marker] * 3000,
+):
+    assert built_preset_varies(_presets) == (3000, 0), built_preset_varies(_presets)
+
+
+# One raise site of a built instance: raised again while it is itself the
+# active exception, or replaced by a new exception that must chain it.
+def built_raised_twice(replace_flags):
+    kept = 0
+    chained = 0
+    for replace in replace_flags:
+        built = KeyError("built")
+        try:
+            raise built
+        except KeyError as active:
+            try:
+                if replace:
+                    raise ValueError("new")
+                raise built
+            except ValueError as e:
+                chained += e.__context__ is active
+            except KeyError as e:
+                kept += e.__context__ is None
+    return kept, chained
+
+
+for _flags in ([0] * 3000 + [1] * 3000, [1] * 3000 + [0] * 3000, [0, 1] * 3000):
+    assert built_raised_twice(_flags) == (3000, 3000), built_raised_twice(_flags)
+
+
+# The same with no active exception: whatever was assigned stays.
+def built_context_alone(contexts):
+    same = 0
+    for context in contexts:
+        built = KeyError("built")
+        built.__context__ = context
+        try:
+            raise built
+        except KeyError as e:
+            same += e.__context__ is context
+    return same
+
+
+for _contexts in ([None] * 3000 + [_marker] * 3000, [_marker] * 3000 + [None] * 3000):
+    assert built_context_alone(_contexts) == 6000, built_context_alone(_contexts)
+
+
+# A cause that `raise x from cause` rejects: the TypeError chains the active
+# exception, and the value that was never raised keeps no context.
+def rejected_cause(n):
+    count = 0
+    for _ in range(n):
+        built = ValueError("built")
+        try:
+            raise KeyError("active")
+        except KeyError as active:
+            try:
+                raise built from 42
+            except TypeError as e:
+                count += (
+                    e.__context__ is active
+                    and built.__context__ is None
+                    and built.__cause__ is None
+                )
+    return count
+
+
+assert rejected_cause(3000) == 3000, rejected_cause(3000)
+
+
 def swallow():
     try:
         raise ValueError("inner")
