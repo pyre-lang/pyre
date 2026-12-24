@@ -640,6 +640,11 @@ pub struct StructFieldRegistry {
     /// `_interior_ptr._expose` of a Ptr field).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub(crate) transparent_inners: HashMap<String, String>,
+    /// Leaf-bucketed index over `transparent_inners`, invalidated whenever
+    /// `note_transparent_inner` inserts or `transparent_inners.len()` changes.
+    #[serde(skip)]
+    pub(crate) transparent_inners_by_leaf:
+        std::cell::RefCell<Option<(usize, rustc_hash::FxHashMap<String, Vec<String>>)>>,
     /// Crate roots of FunDecls that lowered a body and are not local
     /// alias roots. Intern and field lookup strip these prefixes
     /// (`bookkeeper.py` `getuniqueclassdef`). Owned by this harvested
@@ -958,7 +963,46 @@ impl StructFieldRegistry {
         {
             return Some(inner);
         }
-        unique_path_suffix_value(&self.transparent_inners, lookup)
+        let leaf = lookup.rsplit("::").next().unwrap_or(lookup);
+        let len = self.transparent_inners.len();
+        if len == 0 {
+            return None;
+        }
+        let mut cache = self.transparent_inners_by_leaf.borrow_mut();
+        if cache
+            .as_ref()
+            .is_none_or(|(cached_len, _)| *cached_len != len)
+        {
+            let mut by_leaf: rustc_hash::FxHashMap<String, Vec<String>> =
+                rustc_hash::FxHashMap::default();
+            for key in self.transparent_inners.keys() {
+                let key_leaf = key.rsplit("::").next().unwrap_or(key);
+                by_leaf
+                    .entry(key_leaf.to_string())
+                    .or_default()
+                    .push(key.clone());
+            }
+            *cache = Some((len, by_leaf));
+        }
+        let bucket = cache.as_ref()?.1.get(leaf)?;
+        let matches_bare_leaf = !lookup.contains("::");
+        let mut found: Option<&String> = None;
+        for key in bucket {
+            let matches_lookup = key == lookup || is_path_suffix(key, lookup);
+            let matches_leaf = matches_bare_leaf && is_path_suffix(key, leaf);
+            if !matches_lookup && !matches_leaf {
+                continue;
+            }
+            let Some(value) = self.transparent_inners.get(key) else {
+                continue;
+            };
+            match found {
+                None => found = Some(value),
+                Some(prev) if prev != value => return None,
+                Some(_) => {}
+            }
+        }
+        found.cloned()
     }
 
     /// Record the unique non-ZST field layout of a
@@ -974,7 +1018,10 @@ impl StructFieldRegistry {
         if key.is_empty() || inner.is_empty() || key == inner {
             return;
         }
-        self.transparent_inners.entry(key).or_insert(inner);
+        if !self.transparent_inners.contains_key(&key) {
+            self.transparent_inners.insert(key, inner);
+            self.transparent_inners_by_leaf.borrow_mut().take();
+        }
     }
 
     /// Look up a field's type.  For array-typed fields like
@@ -1542,6 +1589,9 @@ impl StructFieldRegistry {
     /// after `core::` is dropped). Those no longer start with the harvested
     /// crate root; match them against registry keys that still do.
     pub(crate) fn owner_in_foreign_body_crate(&self, owner: &str) -> bool {
+        if self.foreign_body_roots.is_empty() {
+            return false;
+        }
         let stripped = majit_ir::descr::strip_generic_args(owner);
         let crate_root = stripped.split("::").next().unwrap_or(stripped.as_ref());
         if self.foreign_body_roots.iter().any(|r| r == crate_root) {
@@ -1572,6 +1622,12 @@ impl StructFieldRegistry {
             return false;
         };
         bucket.iter().any(|k| {
+            if !k.starts_with('<') {
+                let root = k.split("::").next().unwrap_or(&**k);
+                if !self.foreign_body_roots.iter().any(|r| r == root) {
+                    return false;
+                }
+            }
             let ks = majit_ir::descr::strip_generic_args(&**k);
             let root = ks.split("::").next().unwrap_or(ks.as_ref());
             self.foreign_body_roots.iter().any(|r| r == root)
@@ -2253,6 +2309,36 @@ mod tests {
         );
         reg.note_transparent_inner("crate_b::PackedKey".to_string(), "i64".to_string());
         assert_eq!(reg.transparent_inner_field("PackedKey"), None);
+
+        // Cache invalidates when a colliding suffix is inserted after a warm lookup.
+        reg.note_transparent_inner(
+            "crate_a::SingleKey".to_string(),
+            "*mut pyobject::PyObject".to_string(),
+        );
+        assert_eq!(
+            reg.transparent_inner_field("SingleKey").as_deref(),
+            Some("*mut pyobject::PyObject")
+        );
+        reg.note_transparent_inner("crate_b::SingleKey".to_string(), "i64".to_string());
+        assert_eq!(reg.transparent_inner_field("SingleKey"), None);
+    }
+
+    #[test]
+    fn owner_in_foreign_body_crate_checks_roots_and_strips_generic_args() {
+        let mut reg = StructFieldRegistry::default();
+        assert!(!reg.owner_in_foreign_body_crate("foreign_crate::sub::Widget"));
+        reg.foreign_body_roots.push("foreign_crate".to_string());
+        reg.fields.insert(
+            "foreign_crate::sub::Widget<i64>".to_string(),
+            vec![("x".to_string(), "i64".to_string())],
+        );
+        reg.fields.insert(
+            "local_crate::sub::LocalOnly<i64>".to_string(),
+            vec![("y".to_string(), "i64".to_string())],
+        );
+        assert!(reg.owner_in_foreign_body_crate("foreign_crate::sub::Widget"));
+        assert!(reg.owner_in_foreign_body_crate("sub::Widget"));
+        assert!(!reg.owner_in_foreign_body_crate("sub::LocalOnly"));
     }
 
     /// `remove` then `insert` of a different key restores `len`. The suffix

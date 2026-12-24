@@ -1698,10 +1698,7 @@ impl FunctionDesc {
 
     fn remember_in_translator_graphs(&self, graph: &Rc<PyGraph>) {
         if let Some(annotator) = self.base.bookkeeper.try_annotator() {
-            let mut graphs = annotator.translator.graphs.borrow_mut();
-            if !graphs.iter().any(|g| Rc::ptr_eq(g, &graph.graph)) {
-                graphs.push(graph.graph.clone());
-            }
+            annotator.translator.remember_graph(&graph.graph);
         }
     }
 }
