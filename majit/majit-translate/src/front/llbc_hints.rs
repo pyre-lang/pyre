@@ -77,6 +77,8 @@ const CONST_PREFIX_HINTS: &[(&str, &[&str])] = &[
 /// Build a `{fn_path → sorted-deduped hints}` map from the marker consts
 /// present in `llbcs`. Impl methods are keyed `{owner}::{leaf}` because
 /// Charon's `name_path` renders every inherent impl as `<Impl>`.
+/// `"register_external"` is keyed by the crate-qualified path
+/// (`harvested_registered_external`).
 pub fn harvest_hints_from_llbcs<L: Borrow<Llbc>>(llbcs: &[L]) -> HashMap<String, Vec<String>> {
     let mut out: HashMap<String, Vec<String>> = HashMap::new();
     let mut all_function_paths: HashSet<String> = HashSet::new();
@@ -90,8 +92,8 @@ pub fn harvest_hints_from_llbcs<L: Borrow<Llbc>>(llbcs: &[L]) -> HashMap<String,
             harvest_marker_fn_keys(llbc, gd, prefix, &function_paths)
         };
         // `extregistry.py` `AutoRegisteringType._register` raises
-        // `ValueError` on a second registration of the same function.
-        let mut register_external_first: BTreeMap<String, String> = BTreeMap::new();
+        // `ValueError` on a second registration of the same function object.
+        let mut register_external_first: BTreeMap<u64, String> = BTreeMap::new();
         for gd in llbc.iter_global_decls() {
             let path = gd.item_meta.name_path_str();
             // Charon emits a crate-less duplicate Ident for some
@@ -281,20 +283,12 @@ pub fn harvest_hints_from_llbcs<L: Borrow<Llbc>>(llbcs: &[L]) -> HashMap<String,
             // external funcptr (`ExternalFunctionRepr.get_funcptr`).
             if let Some(fd) = register_external_marker_target(llbc, gd) {
                 let target = fd.item_meta.name_path_str();
-                if let Some(first) = register_external_first.get(target) {
-                    if first != path {
-                        panic!(
-                            "register_external: `{target}` is registered twice (`{first}` and `{path}`) (extregistry duplicate)"
-                        );
-                    }
-                } else {
-                    register_external_first.insert(target.to_string(), path.to_string());
+                if let Some(first) = register_external_first.insert(fd.def_id, path.to_string()) {
+                    panic!(
+                        "register_external: `{target}` is registered twice (`{first}` and `{path}`) (extregistry duplicate)"
+                    );
                 }
-                push_hint(
-                    &mut out,
-                    funcptr_marker_call_path_key(fd),
-                    "register_external",
-                );
+                push_hint(&mut out, target.to_string(), "register_external");
                 continue;
             }
             // `#[specialize_argtype(N, …)]` emits the body-local
@@ -1650,6 +1644,20 @@ pub(crate) fn fun_decl_has_harvested_hint(
 /// keys by the function object).
 pub(crate) fn fun_decl_has_registered_external(fd: &FunDecl, registered: &HashSet<String>) -> bool {
     registered.contains(fd.item_meta.name_path_str())
+}
+
+/// Whether the harvested bags register `fd` as an external.
+///
+/// The bags of every artefact are unioned, so the registration is stored
+/// under, and only read from, the crate-qualified path. The crate-stripped
+/// keys the other hints use also spell functions of other crates.
+pub(crate) fn harvested_registered_external(
+    fd: &FunDecl,
+    func_hints: &HashMap<String, Vec<String>>,
+) -> bool {
+    func_hints
+        .get(fd.item_meta.name_path_str())
+        .is_some_and(|hints| hints.iter().any(|hint| hint == "register_external"))
 }
 
 fn harvest_marker_fn_keys(

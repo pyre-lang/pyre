@@ -37851,6 +37851,96 @@ fn same_artefact_registrations_with_same_stripped_path_are_distinct() {
 }
 
 #[test]
+#[should_panic(expected = "registered twice")]
+fn harvest_rejects_duplicate_registration_by_markers_of_one_path() {
+    let llbc = register_external_markers_llbc(
+        vec![foreign_is_decimal_fun()],
+        &[("a", 0), ("a", 0)],
+        Vec::new(),
+    );
+    let _ = crate::front::llbc_hints::harvest_hints_from_llbcs(std::slice::from_ref(&llbc));
+}
+
+#[test]
+fn harvest_accepts_registrations_of_two_functions_with_one_rendered_path() {
+    let mut other = foreign_is_decimal_fun();
+    other["def_id"] = serde_json::json!(1);
+    let llbc = register_external_markers_llbc(
+        vec![foreign_is_decimal_fun(), other],
+        &[("a", 0), ("b", 1)],
+        Vec::new(),
+    );
+    let _ = crate::front::llbc_hints::harvest_hints_from_llbcs(std::slice::from_ref(&llbc));
+}
+
+/// Paths of the declarations in `llbc` whose header carries
+/// `"register_external"` under the bags in `func_hints`.
+fn registered_headers(
+    llbc: &Llbc,
+    func_hints: &std::collections::HashMap<String, Vec<String>>,
+) -> Vec<String> {
+    let empty = std::collections::HashSet::new();
+    llbc.iter_fun_decls()
+        .filter(|fd| fd.item_meta.name_path_str().ends_with("is_decimal"))
+        .filter(|fd| {
+            let (module_path, name) = crate::front::mir::decl_module_path_and_name(fd);
+            let fn_path = crate::front::mir::decl_fn_path(&module_path, &name);
+            crate::front::mir::SemanticFunctionHeader::new(
+                llbc,
+                fd,
+                name,
+                module_path,
+                &fd.signature,
+                &empty,
+                &empty,
+                &empty,
+                func_hints,
+                crate::ErrorCarrierSpec::default(),
+                &std::collections::HashSet::new(),
+                &empty,
+                &empty,
+                &fn_path,
+                None,
+            )
+            .hints
+            .iter()
+            .any(|hint| hint == "register_external")
+        })
+        .map(|fd| fd.item_meta.name_path_str().to_string())
+        .collect()
+}
+
+#[test]
+fn header_registration_does_not_cross_crates_with_one_stripped_path() {
+    for (target, registered) in [
+        (0, "rustpython_unicode::classify::is_decimal"),
+        (1, "fixture::rustpython_unicode::classify::is_decimal"),
+    ] {
+        let llbc = register_external_markers_llbc(
+            vec![foreign_is_decimal_fun(), local_is_decimal_fun(1)],
+            &[("a", target)],
+            Vec::new(),
+        );
+        let hints = crate::front::llbc_hints::harvest_hints_from_llbcs(std::slice::from_ref(&llbc));
+        assert_eq!(registered_headers(&llbc, &hints), [registered]);
+    }
+}
+
+#[test]
+fn header_registration_reaches_the_defining_artefact() {
+    let registering = foreign_is_decimal_llbc(Some("_register_external_function_x"));
+    let mut fun = foreign_is_decimal_fun();
+    fun["item_meta"] = interior_meta(&["rustpython_unicode", "classify", "is_decimal"], true);
+    let defining = llbc_with_types("rustpython_unicode", vec![], vec![fun]);
+    let hints =
+        crate::front::llbc_hints::harvest_hints_from_llbcs(std::slice::from_ref(&registering));
+    assert_eq!(
+        registered_headers(&defining, &hints),
+        ["rustpython_unicode::classify::is_decimal"]
+    );
+}
+
+#[test]
 fn registered_key_keeps_ordinary_hint_of_same_stripped_path() {
     let elidable_marker = serde_json::json!({
         "def_id": 1,

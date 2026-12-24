@@ -7040,10 +7040,13 @@ impl SemanticFunctionHeader {
             .or_else(|| func_hints.get(policy_fn_path));
         if let Some(own) = own_hints {
             for hint in own {
-                if !hints.contains(hint) {
+                if hint != "register_external" && !hints.contains(hint) {
                     hints.push(hint.clone());
                 }
             }
+        }
+        if crate::front::llbc_hints::harvested_registered_external(fd, func_hints) {
+            hints.push("register_external".to_string());
         }
         SemanticFunctionHeader {
             name,
