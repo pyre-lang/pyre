@@ -841,29 +841,6 @@ fn make_call_descr_sized(
     result_erased: CallResultErasedKey,
     effect_info: EffectInfo,
 ) -> DescrRef {
-    // `effectinfo.py` invariant: no new `EffectInfo` may be
-    // constructed after `compute_bitstrings` has run; PyPy enforces this
-    // implicitly through codewriter lifecycle ordering, with `Ellipsis`
-    // as a post-hoc bitcheck-time tripwire.  Pyre allows trace-time
-    // mints, so the gate is at the construction site.  Trivial-raw
-    // EIs (`raw=None` ⇒ random-effects, or `raw=Some(empty)` ⇒
-    // concrete-empty) keep the invariant intact because
-    // `compute_bitstrings` would map them to a `None`/empty bitstring
-    // independent of any other EI's (eisetr, eisetw) class — adding
-    // one post-setup never reshuffles existing class assignments.
-    // Non-trivial raw sets (`Some(non-empty)`) would shift the
-    // partition and silently invalidate every cached bitstring.
-    if majit_ir::effectinfo::compute_bitstrings_has_run() && effect_info.has_non_trivial_raw_set() {
-        panic!(
-            "make_call_descr_with_effect: EffectInfo with non-trivial raw \
-             descr set constructed after compute_bitstrings ran.  PyPy \
-             effectinfo.py:182-184 forbids the same shape via the \
-             Ellipsis sentinel + bitcheck panic.  Fix: ensure all call \
-             descrs whose analyzer outputs concrete frozensets are \
-             minted before `MetaInterpStaticData::finish_setup_descrs` \
-             runs (codewriter setup phase).\n  effect_info: {effect_info:?}"
-        );
-    }
     // effectinfo.py:147-148 interns ordinary EffectInfos before
     // descr.py:665 puts that object in `_cache_call`'s tuple. Release-gil
     // targets bypass the interner with a fresh cell, matching the `object()`
@@ -883,16 +860,6 @@ fn make_call_descr_sized(
 
 /// Resolve the serialized half of an Assembler.descrs call entry once.
 /// pyjitpl.py do_residual_call records that same descriptor on every use.
-///
-/// Translated rows carry `translated_effect_info_id` and reuse the cell
-/// `rehydrate_build_descr_raw_sets` published. Runtime-assembled rows
-/// (`translated_effect_info_id` None) intern through
-/// `descr.py get_call_descr` so a descr already in `_cache_call` is the
-/// same Arc — including SET_FUNCTION_ATTRIBUTE, which is registered in
-/// gccache before `compute_bitstrings` the way `getcalldescr` rows are.
-/// Reminting through `make_call_descr_sized` would panic once
-/// bitstrings have run because the cloned `extra_info` still carries
-/// the non-trivial raw set.
 pub fn call_descr_from_bh(bh: &majit_jitcode::jitcode::BhCallDescr) -> DescrRef {
     let type_of = |class| match class {
         'i' | 'S' => Type::Int,
@@ -918,19 +885,16 @@ pub fn call_descr_from_bh(bh: &majit_jitcode::jitcode::BhCallDescr) -> DescrRef 
             id,
         )
     } else {
-        let effect = majit_ir::effectinfo::intern_effect_info(bh.extra_info.clone());
-        majit_ir::descr::gc_cache()
-            .lock()
-            .get_call_descr_with_classes(
-                &bh.arg_classes,
-                arg_types,
-                result_type,
-                bh.result_type,
-                bh.result_signed,
-                result_size,
-                bh.result_erased,
-                effect,
-            )
+        make_call_descr_sized(
+            &bh.arg_classes,
+            &arg_types,
+            result_type,
+            bh.result_type,
+            bh.result_signed,
+            result_size,
+            bh.result_erased,
+            bh.extra_info.clone(),
+        )
     }
 }
 

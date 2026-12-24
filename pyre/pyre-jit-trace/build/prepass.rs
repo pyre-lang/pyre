@@ -563,6 +563,11 @@ fn real_main() {
                 ]),
                 majit_translate::CallPath::from_segments([
                     "pyre_interpreter",
+                    "runtime_ops",
+                    "set_function_attribute",
+                ]),
+                majit_translate::CallPath::from_segments([
+                    "pyre_interpreter",
                     "opcode_ops",
                     "binary_value_from_tag",
                 ]),

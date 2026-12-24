@@ -432,9 +432,13 @@ impl Clone for EffectInfoCell {
 /// `effectinfo.py` deliberately bypasses the cache for release-gil
 /// targets by appending a fresh `object()` to the key; those calls receive a
 /// fresh cell here as well.
+///
+/// `EffectInfo.__new__` returns `cls._cache[key]` before it builds anything, so
+/// a key interned before `compute_bitstrings` stays available after it; only a
+/// new object is subject to [`new_effect_info_cell`]'s check.
 pub fn intern_effect_info(effect_info: EffectInfo) -> Arc<EffectInfoCell> {
     if effect_info.call_release_gil_target.0 != 0 {
-        return Arc::new(EffectInfoCell::new(effect_info));
+        return new_effect_info_cell(effect_info);
     }
 
     // `EffectInfo._cache` is a dict and `EffectInfo.__new__` probes it with
@@ -465,9 +469,27 @@ pub fn intern_effect_info(effect_info: EffectInfo) -> Arc<EffectInfoCell> {
     if let Some(existing) = cache.get(&effect_info) {
         return existing.clone();
     }
-    let canonical = Arc::new(EffectInfoCell::new(effect_info.clone()));
+    let canonical = new_effect_info_cell(effect_info.clone());
     cache.insert(effect_info, canonical.clone());
     canonical
+}
+
+/// The `object.__new__(cls)` half of `EffectInfo.__new__`.
+///
+/// Upstream leaves `Ellipsis` in the bitstrings of a new object "to make sure
+/// we don't build new EffectInfo instances after compute_bitstrings() is
+/// called". A trace-time mint with only `None` or empty raw sets is allowed
+/// here: its bitstrings do not depend on any other EffectInfo's class. A
+/// non-empty raw set would change the partition every interned bitstring was
+/// computed from.
+fn new_effect_info_cell(effect_info: EffectInfo) -> Arc<EffectInfoCell> {
+    assert!(
+        !(compute_bitstrings_has_run() && effect_info.has_non_trivial_raw_set()),
+        "EffectInfo with a non-empty raw descr set built after compute_bitstrings \
+         ran; build it before `MetaInterpStaticData::finish_setup_descrs`.\n  \
+         effect_info: {effect_info:?}"
+    );
+    Arc::new(EffectInfoCell::new(effect_info))
 }
 
 /// Recover the EffectInfo object identity assigned by source translation.
@@ -1304,10 +1326,8 @@ pub enum RuntimeHelperKind {
     /// `jit_set_function_attribute(func, attr, flag)` — the
     /// SET_FUNCTION_ATTRIBUTE residual
     /// (`lower_set_function_attribute_hlop_to_insn` → `function.py`'s typed
-    /// setters).  `@dont_look_inside`: recorded as `CALL_*` with
-    /// `EF_CAN_RAISE`, a concrete `_write_descrs_fields` of the Function
-    /// slots it stamps, and `can_invalidate` so a later GETFIELD of those
-    /// slots is a real load after the residual write.
+    /// setters), which stamps one slot on the function MAKE_FUNCTION just
+    /// built and hands the same object back.
     SetFunctionAttribute,
     /// `jit_set_add_method(set, value)` — the target the walker substitutes for
     /// a traced `s.add(x)` on a `set` (`try_walker_specialize_set_add_method`).
@@ -1766,9 +1786,9 @@ impl CallInfoCollection {
 // effectinfo.py `compute_bitstrings(all_descrs)`.
 /// `effectinfo.py` "no new EffectInfo after compute_bitstrings"
 /// invariant — flipped to `true` on the first
-/// `MetaInterpStaticData::finish_setup_descrs` call.  Late call-descr
-/// minters consult this through
-/// [`compute_bitstrings_has_run()`] and refuse to introduce a new
+/// `MetaInterpStaticData::finish_setup_descrs` call.
+/// [`new_effect_info_cell`] consults this through
+/// [`compute_bitstrings_has_run()`] and refuses to introduce a new
 /// `EffectInfo` whose raw `_*_descrs_*` sets are non-trivial (any of
 /// the six `Some(non-empty Vec<u32>)`); a non-trivial raw set after
 /// the bitstring compaction would shift the (eisetr, eisetw) class
@@ -1783,9 +1803,8 @@ impl CallInfoCollection {
 static COMPUTE_BITSTRINGS_RAN: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// Read accessor used by `make_call_descr_with_effect` to gate
-/// post-setup mints.  Returns `true` iff
-/// `MetaInterpStaticData::finish_setup_descrs` has executed.
+/// Read accessor used by [`new_effect_info_cell`] to gate post-setup mints.
+/// Returns `true` iff `MetaInterpStaticData::finish_setup_descrs` has executed.
 pub fn compute_bitstrings_has_run() -> bool {
     COMPUTE_BITSTRINGS_RAN.load(std::sync::atomic::Ordering::Acquire)
 }

@@ -5856,6 +5856,11 @@ pub struct GraphFunc {
     /// for graphs that contain a `jit_merge_point`. `false` mirrors the
     /// "attribute absent" upstream default.
     pub _dont_reach_me_in_del_: bool,
+    /// Upstream `func._cannot_really_call_random_things_`, read by
+    /// `rclass.py InstanceRepr.check_graph_of_del_does_not_call_too_much`:
+    /// the walk from a `__del__` graph does not continue through this
+    /// graph. `false` mirrors the "attribute absent" upstream default.
+    pub _cannot_really_call_random_things_: bool,
     /// Upstream `func._always_inline_`, consumed by
     /// `translator/backendopt/inline.py always_inline`.
     ///
@@ -5985,6 +5990,7 @@ impl GraphFunc {
             oopspec: None,
             relax_sig_check: None,
             _dont_reach_me_in_del_: false,
+            _cannot_really_call_random_things_: false,
             _always_inline_: AlwaysInline::Absent,
             _dont_inline_: false,
             _no_release_gil_: false,

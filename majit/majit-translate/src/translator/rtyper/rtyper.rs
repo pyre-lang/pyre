@@ -3854,6 +3854,7 @@ fn lowlevel_helper_graph(
             lowlevel_enum_isinstance_const_helper_graph(name, args, result)
         }
         "ll_type" => lowlevel_type_helper_graph(name, args, result),
+        "ll_runtime_type_info" => lowlevel_runtime_type_info_helper_graph(name, args, result),
         _ => Ok(synthetic_lowlevel_helper_graph(name, args, result)),
     }
 }
@@ -4071,6 +4072,66 @@ fn lowlevel_type_helper_graph(
     startblock.closeblock(vec![
         Link::new(
             vec![Hlvalue::Variable(typeptr)],
+            Some(graph.returnblock.clone()),
+            None,
+        )
+        .into_ref(),
+    ]);
+
+    let func = GraphFunc::new(
+        name.to_string(),
+        Constant::new(ConstValue::Dict(Default::default())),
+    );
+    graph.func = Some(func.clone());
+    Ok(helper_pygraph_from_graph(graph, argnames, func))
+}
+
+/// RPython `ll_runtime_type_info(obj)` (rclass.py):
+///
+/// ```python
+/// def ll_runtime_type_info(obj):
+///     return obj.typeptr.rtti
+/// ```
+fn lowlevel_runtime_type_info_helper_graph(
+    name: &str,
+    args: &[LowLevelType],
+    result: &LowLevelType,
+) -> Result<PyGraph, TyperError> {
+    use crate::translator::rtyper::lltypesystem::lltype::{Ptr, RUNTIME_TYPE_INFO};
+    let rtti_ptr = Ptr::from_container_type(RUNTIME_TYPE_INFO.clone())
+        .map(|ptr| LowLevelType::Ptr(Box::new(ptr)))
+        .map_err(TyperError::message)?;
+    if args != [OBJECTPTR.clone()] || *result != rtti_ptr {
+        return Err(TyperError::message(format!(
+            "{name} expects (OBJECTPTR) -> Ptr(RuntimeTypeInfo), got ({args:?}) -> {result:?}"
+        )));
+    }
+
+    let argnames = vec!["obj".to_string()];
+    let obj = variable_with_lltype("obj", OBJECTPTR.clone());
+    let typeptr = variable_with_lltype("typeptr", CLASSTYPE.clone());
+    let rtti = variable_with_lltype("result", rtti_ptr.clone());
+    let return_var = variable_with_lltype("result", rtti_ptr);
+
+    let startblock = Block::shared(vec![Hlvalue::Variable(obj.clone())]);
+    let mut graph = FunctionGraph::with_return_var(
+        name.to_string(),
+        startblock.clone(),
+        Hlvalue::Variable(return_var),
+    );
+    startblock.borrow_mut().operations.push(SpaceOperation::new(
+        "getfield",
+        vec![Hlvalue::Variable(obj), void_field_const("typeptr")],
+        Hlvalue::Variable(typeptr.clone()),
+    ));
+    startblock.borrow_mut().operations.push(SpaceOperation::new(
+        "getfield",
+        vec![Hlvalue::Variable(typeptr), void_field_const("rtti")],
+        Hlvalue::Variable(rtti.clone()),
+    ));
+    startblock.closeblock(vec![
+        Link::new(
+            vec![Hlvalue::Variable(rtti)],
             Some(graph.returnblock.clone()),
             None,
         )

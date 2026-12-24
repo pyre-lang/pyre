@@ -3,6 +3,7 @@
 # aligning the defaults at the tuple's head from aligning them at its tail.
 # parity-tests reason: the divergence is silent — the call returns a value,
 # just the wrong element of __defaults__ — so only a value check catches it.
+# parity-env: MAJIT_GC_NURSERY_POISON=1
 # pyre-check: pypy-diverges: pins 3.14's storage-level kwdefaults lookup (count 0, raising(1)==3); pypy3 3.11 dispatches __getitem__ (count 3000, RuntimeError propagates)
 
 """__defaults__ longer than the positional parameters binds from its tail.
@@ -215,5 +216,48 @@ def warm():
 
 two.__defaults__ = (100,)
 warm()
+
+
+# Storing a two-element tuple as `defs_w` / `closure` builds a fresh list; a
+# longer tuple shares its items.  The build can collect while the function, its
+# globals or its code are still young, so the store has to use their moved
+# addresses.
+import types
+
+
+def outer(v0, v1):
+    def inner():
+        return v0, v1
+
+    return inner
+
+
+def closure_of(n):
+    freevars = ", ".join("v%d" % i for i in range(n))
+    ns = {}
+    exec(
+        "def outer(%s):\n"
+        "    def inner():\n"
+        "        return (%s)\n"
+        "    return inner\n" % (freevars, freevars),
+        ns,
+    )
+    return ns["outer"](*range(n))
+
+
+def young_functions(rounds, defaults, inner, expected):
+    for i in range(rounds):
+        young = types.FunctionType(two.__code__, globals())
+        young.__defaults__ = defaults
+        assert young.__defaults__ == defaults
+        young = types.FunctionType(
+            inner.__code__, {"i": i}, None, None, inner.__closure__
+        )
+        assert young.__globals__ == {"i": i}
+        assert young() == expected
+
+
+young_functions(60000, (1, 2), outer(3, 4), (3, 4))
+young_functions(3000, tuple(range(300)), closure_of(200), tuple(range(200)))
 
 print("OK")

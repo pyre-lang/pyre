@@ -2721,14 +2721,6 @@ pub fn rehydrate_build_descr_raw_sets() {
         // `init_size_descr` walks and stamps their collector tids. EffectInfo
         // and Call restoration stay in this pass, off the startup path.
         materialize_gccache_owned_descrs();
-        // Publish Function field descrs before the stamp loop so
-        // `set_ei_index` lands on the same Arcs
-        // `intern_set_function_attribute_call_descr` / GETFIELD use.
-        let _ = crate::descr::function_defs_w_descr();
-        let _ = crate::descr::function_closure_descr();
-        let _ = crate::descr::function_w_kw_defs_descr();
-        let _ = crate::descr::function_w_ann_descr();
-        let _ = crate::descr::function_w_annotate_descr();
         // Members already published by the opcode-descr pass need only the
         // `compute_bitstrings` partition stamp. PyPy mutates that one cached
         // descriptor object in place; replaying the complete mint spec would
@@ -2776,14 +2768,6 @@ pub fn rehydrate_build_descr_raw_sets() {
             crate::descr::prepare_frozen_effect_info_from_slots(&mut effect_info, slots, &resolved);
             majit_ir::effectinfo::intern_translated_effect_info(translated_id, effect_info);
         }
-        // SET_FUNCTION_ATTRIBUTE is a Python-bytecode residual, so it has
-        // no translator `getcalldescr` row and no `translated_effect_info_id`.
-        // Register it here — after field descrs carry their translated
-        // `ei_index`, before `finish_setup_descrs_frozen` marks
-        // `compute_bitstrings` as having run — the way `call.py getcalldescr`
-        // publishes residual call descrs into the gccache before
-        // `effectinfo.compute_bitstrings`.
-        crate::descr::intern_set_function_attribute_call_descr();
         // Call/JitCode slots stay lazy across the Rust build/runtime-image
         // boundary. PyPy's `descr.py get_call_descr` caches these during
         // translation, and `GcCache.setup_descrs` only enumerates them.

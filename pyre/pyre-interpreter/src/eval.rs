@@ -6191,96 +6191,14 @@ impl OpcodeStepExecutor for PyFrame {
         &mut self,
         flag: crate::bytecode::MakeFunctionFlag,
     ) -> Result<(), PyError> {
-        use crate::bytecode::MakeFunctionFlag;
         let func = self.pop(); // TOS = function
         let attr = self.pop(); // TOS1 = attribute value (closure tuple etc.)
-        // `w_str_from_wtf8_managed` on the Annotate arm collects.
-        // framework.py gct_direct_call / shadowstack.py pop_roots rewrite
-        // the frame and the function before the push (`pyopcode.py`
-        // SET_FUNCTION_ATTRIBUTE).
+        // The body collects; the frame is read back before the push.
         let roots = pyre_object::gc_roots::push_roots();
-        let func_slot = roots.base();
-        let _ = roots.pin_root(func);
-        let attr_slot = func_slot + 1;
-        let _ = roots.pin_root(attr);
-        let frame_slot = attr_slot + 1;
+        let frame_slot = roots.base();
         let _ = roots.pin_root(self as *mut PyFrame as PyObjectRef);
-        match flag {
-            MakeFunctionFlag::Closure => unsafe {
-                let closure = crate::function::function_closure_from_tuple(roots.get(attr_slot));
-                if closure.is_null()
-                    && !roots.get(attr_slot).is_null()
-                    && !pyre_object::is_none(roots.get(attr_slot))
-                    && pyre_object::gc_hook::gc_alloc_failed_pending()
-                {
-                    return Err(crate::runtime_ops::fetch_memory_error());
-                }
-                crate::function_set_closure(roots.get(func_slot), closure);
-            },
-            MakeFunctionFlag::Defaults => unsafe {
-                let defs_w = crate::function::function_fixedview(roots.get(attr_slot));
-                if defs_w.is_null() && pyre_object::gc_hook::gc_alloc_failed_pending() {
-                    return Err(crate::runtime_ops::fetch_memory_error());
-                }
-                crate::function_set_defaults(roots.get(func_slot), defs_w);
-            },
-            MakeFunctionFlag::KwOnlyDefaults => unsafe {
-                crate::function::function_set_kwdefaults_from_definition(
-                    roots.get(func_slot),
-                    roots.get(attr_slot),
-                );
-            },
-            MakeFunctionFlag::Annotations => {
-                // `pypy/interpreter/function.py:553-559
-                // fset_func_annotations` — MAKE_FUNCTION ANNOTATIONS
-                // (oparg.rs:352 `MakeFunctionFlag::Annotations = 2`)
-                // carries the eager annotations dict.  PyPy stores it
-                // on `self.w_ann`; pyre stamps the typed
-                // `Function.w_ann` slot directly so
-                // `f.__annotations__ is f.__annotations__` holds
-                // (the getattr arm reads the same field) instead of
-                // routing through a side table.
-                unsafe {
-                    crate::function::function_set_annotations(
-                        roots.get(func_slot),
-                        roots.get(attr_slot),
-                    )
-                };
-            }
-            MakeFunctionFlag::Annotate => {
-                // PEP 649: lazy annotations.  `attr` is the
-                // `__annotate__` callable the `__annotations__` getter
-                // evaluates with `format=1` when the runtime dict is
-                // requested; stored on the function's typed
-                // `w_annotate` slot (CPython 3.14 `func_annotate`).
-                // CPython 3.14's annotations compile scope is qualified as
-                // `<target>.__annotate__`.  The external compiler currently
-                // supplies only the enclosing scope, so finish the compiler
-                // metadata at the bytecode operation that binds the annotate
-                // function to its target.
-                let mut qualname =
-                    unsafe { crate::function::function_get_qualname(roots.get(func_slot)) };
-                qualname.push_str(".__annotate__");
-                let w_qualname = pyre_object::w_str_from_wtf8_managed(qualname);
-                unsafe {
-                    crate::function::function_set_qualname(roots.get(attr_slot), w_qualname);
-                    crate::function::function_set_annotate_unchecked(
-                        roots.get(func_slot),
-                        roots.get(attr_slot),
-                    );
-                }
-            }
-            // `MakeFunctionFlag::TypeParams` names the tuple of
-            // TypeVar / ParamSpec / TypeVarTuple bound by a PEP 695 generic
-            // function, but the codegen never sets that bit: the parameters
-            // reach the function through
-            // `CALL_INTRINSIC_2 INTRINSIC_SET_FUNCTION_TYPE_PARAMS`, whose
-            // `set_function_typeparams` writes `Function.w_typeparams`.
-            // Accept the operand rather than panic on a bytecode stream that
-            // does carry it.
-            MakeFunctionFlag::TypeParams => {}
-        }
-        unsafe { &mut *(roots.get(frame_slot) as *mut PyFrame) }.push(roots.get(func_slot));
+        let func = crate::runtime_ops::set_function_attribute(func, attr, flag as u8 as i64)?;
+        unsafe { &mut *(roots.get(frame_slot) as *mut PyFrame) }.push(func);
         Ok(())
     }
 

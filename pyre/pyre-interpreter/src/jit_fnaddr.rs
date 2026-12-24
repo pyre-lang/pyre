@@ -4007,6 +4007,11 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_interpreter::runtime_ops::convert_value",
         crate::opcode_ops::jit_runtime_ops_convert_value,
     );
+    cp3!(
+        &mut entries,
+        "pyre_interpreter::runtime_ops::set_function_attribute",
+        crate::runtime_ops::jit_set_function_attribute,
+    );
     cpa2!(
         &mut entries,
         "pyre_interpreter::opcode_ops::jit_getitem",
@@ -12693,6 +12698,10 @@ mod tests {
             (
                 "pyre_interpreter::runtime_ops::convert_value",
                 crate::opcode_ops::jit_runtime_ops_convert_value as *const () as usize as i64,
+            ),
+            (
+                "pyre_interpreter::runtime_ops::set_function_attribute",
+                crate::runtime_ops::jit_set_function_attribute as *const () as usize as i64,
             ),
             (
                 "pyre_interpreter::baseobjspace::dict_display_setitem",

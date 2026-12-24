@@ -83,7 +83,7 @@ traces the descent work exists to retire, and their count is monotonic:
 
 ## Charon LLBC extraction — the prepass input
 
-The annotator/rtyper prepass and the `PYRE_RTYPER_VERBOSE` census read
+The annotator/rtyper prepass and the `MAJIT_RTYPER_VERBOSE` census read
 **pre-extracted `.ullbc` under `target/llbc/`, not the Rust source**. A change to
 `pyre-interpreter` / `pyre-object` / `pyre-module` / `pyre-jit` is invisible until re-extraction;
 `majit-translate` changes take effect immediately, because the translator runs
@@ -97,7 +97,7 @@ does not mean it is missing.
 python3 scripts/install-charon.py    # idempotent, usually a no-op
 python3 scripts/extract-llbc.py      # pyre-object pyre-interpreter pyre-module pyre-jit
 touch pyre/pyre-jit-trace/build.rs
-PYRE_RTYPER_VERBOSE=1 cargo build --release -p pyre-jit-trace   # runs the prepass
+MAJIT_RTYPER_VERBOSE=1 cargo build --release -p pyre-jit-trace   # runs the prepass
 # census: target/release/build/pyre-jit-trace-*/stderr (cargo >= 1.100: pyre-jit-trace/*/run/stderr), rg -c 'PREPASS phaseA fail'
 ```
 

@@ -54,8 +54,17 @@ unsafe fn function_list_contains_null(arr: *mut FixedObjectArray) -> bool {
     unsafe { (&*arr).as_slice().iter().any(|slot| slot.is_null()) }
 }
 
-/// `space.fixedview(w_seq)` as a young `GcArray(OBJECTPTR)`. Empty becomes
+/// `space.fixedview(w_seq)` as a `GcArray(OBJECTPTR)`. Empty becomes
 /// [`empty_defs_w`]. `w_seq` is a tuple (MAKE_FUNCTION / `fset_func_defaults`).
+///
+/// `W_TupleObject.tolist` returns `self.wrappeditems`, so an array-backed
+/// tuple shares its block. The arity-2 specialised tuples build a list, which
+/// allocates and can collect.
+///
+/// A tuple subclass is read by its stored items too. `StdObjSpace.fixedview`
+/// calls an overridden `__iter__` instead (`_uses_tuple_iter`);
+/// `f.__defaults__ = sub((1, 2))` binds `(1, 2)` on 3.15 whatever
+/// `sub.__iter__` returns.
 pub unsafe fn function_fixedview(w_seq: PyObjectRef) -> *mut FixedObjectArray {
     unsafe {
         if w_seq.is_null() || pyre_object::is_none(w_seq) {
@@ -64,6 +73,9 @@ pub unsafe fn function_fixedview(w_seq: PyObjectRef) -> *mut FixedObjectArray {
         let n = pyre_object::w_tuple_len(w_seq);
         if n == 0 {
             return empty_defs_w();
+        }
+        if let Some(block) = pyre_object::tupleobject::w_tuple_wrappeditems(w_seq) {
+            return block as *mut FixedObjectArray;
         }
         // `Cls_ii` / `Cls_ff` box each item; the copy roots the earlier boxes.
         let items = pyre_object::w_tuple_items_copy_as_vec(w_seq);
@@ -102,6 +114,8 @@ pub unsafe fn function_list_as_tuple(arr: *mut FixedObjectArray) -> PyObjectRef 
 
 /// `Function.__init__` `closure`: `None` stays null; a tuple of cells becomes
 /// the list `MAKE_FUNCTION` stores (`space.fixedview` of the freevar tuple).
+/// `MAKE_FUNCTION` copies that view once more only for the annotator; both
+/// lists are immutable (`closure?[*]`).
 pub unsafe fn function_closure_from_tuple(w_closure: PyObjectRef) -> *mut FixedObjectArray {
     unsafe {
         if w_closure.is_null() || pyre_object::is_none(w_closure) {
@@ -562,8 +576,20 @@ pub type Method = pyre_object::function::Method;
 pub type StaticMethod = pyre_object::function::StaticMethod;
 pub type ClassMethod = pyre_object::function::ClassMethod;
 
+/// The write barrier of a `Function` field store.
+///
+/// A trace records the store as `setfield_gc`, whose own barrier the backend
+/// emits (`rewrite.py handle_write_barrier_setfield`), and a residual call on
+/// the function would force a virtual one. A `def` (`can_change_code`) is
+/// always collector-owned (`function_new_impl`), so a trace makes no call for
+/// it. A builtin carrier can be Box-immortal and keeps the call.
 #[inline]
 fn function_write_barrier(obj: PyObjectRef) {
+    if majit_metainterp::jit::we_are_jitted()
+        && unsafe { (*(obj as *const Function)).can_change_code }
+    {
+        return;
+    }
     pyre_object::gc_hook::try_gc_write_barrier(obj as pyre_object::gc_hook::GCREF);
     // A Box-immortal function's children are reached only through
     // `walk_raw_function_roots`, which clean minor collections skip;
@@ -2240,33 +2266,23 @@ pub unsafe fn init_kwdefaults_dict(w_kw_defs: PyObjectRef) -> PyObjectRef {
         {
             return w_kw_defs;
         }
+        // `for w_name, w_value in kw_defs_w`. Every store mints a cell, so the
+        // pairs are published before the mapping is allocated, and both they
+        // and the receiver are re-read from the shadow stack after each store.
         let items = pyre_object::dictmultiobject::w_dict_items(w_kw_defs);
         let n = items.len();
-        let p = items.as_ptr();
-        let mut i = 0usize;
-        while i < n {
-            let (key, _) = unsafe { *p.add(i) };
+        let mut flat = Vec::with_capacity(n.saturating_mul(2));
+        for (key, value) in items {
             if !pyre_object::is_exact_type(key, &pyre_object::STR_TYPE) {
                 return w_kw_defs;
             }
-            i += 1;
-        }
-        // Every store mints a cell, so the pairs read out above are published
-        // before the mapping is allocated, and both they and the receiver are
-        // re-read from the shadow stack after each store.
-        let roots = pyre_object::gc_roots::push_roots();
-        // Counted `as_ptr` loop: `Iter::flat_map` is not in CallRegistry.
-        let mut flat = Vec::with_capacity(n.saturating_mul(2));
-        let mut i = 0usize;
-        while i < n {
-            let (key, value) = unsafe { *p.add(i) };
             flat.push(key);
             flat.push(value);
-            i += 1;
         }
+        let roots = pyre_object::gc_roots::push_roots();
         let pairs_base = roots.publish(&flat);
         let dict_slot = roots.publish(&[pyre_object::dictmultiobject::w_module_dict_new()]);
-        for index in 0..items.len() {
+        for index in 0..n {
             pyre_object::dictmultiobject::w_dict_store(
                 roots.get(dict_slot),
                 roots.get(pairs_base + index * 2),

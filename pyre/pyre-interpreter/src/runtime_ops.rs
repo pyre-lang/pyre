@@ -58,94 +58,79 @@ pub extern "C" fn jit_make_function_from_globals(
     make_function_from_code_obj_with_globals_obj(code_obj, w_globals)
 }
 
-/// SET_FUNCTION_ATTRIBUTE residual: stamp one attribute on `func` per the
-/// compile-time `flag` discriminant, then return `func` so the caller pushes
-/// the same function back onto the stack (net stack effect -1).  `flag` is the
-/// `MakeFunctionFlag` bit-position discriminant (`oparg.rs`
-/// `MakeFunctionFlag`): `Defaults = 0`, `KwOnlyDefaults = 1`,
-/// `Annotations = 2`, `Closure = 3`, `Annotate = 4`, `TypeParams = 5`.  The
-/// match must stay in sync with `eval.rs`
-/// `set_function_attribute_with_flag` and the codewriter's
-/// `SetFunctionAttribute` arm.  Allocates a `FixedObjectArray` (can collect,
-/// MemoryError) and writes `Function.defs_w` / `closure` / `w_kw_defs` /
-/// `w_ann` / `w_annotate` through `quasi_immut_store` → `CanRaise` plus a
-/// concrete write set (`flatten.rs` `set_function_attribute_effect_info`).
+/// The attribute half of `pyopcode.py MAKE_FUNCTION`: store one operand of
+/// the definition on the function `opcode_make_function` built, and return
+/// that function for the stack.
+///
+/// `flag` is the `MakeFunctionFlag` bit position (`Defaults = 0`,
+/// `KwOnlyDefaults = 1`, `Annotations = 2`, `Closure = 3`, `Annotate = 4`,
+/// `TypeParams = 5`), a constant of the bytecode. The interpreter calls this
+/// body and the codewriter names it in an `inline_call`, so the list view and
+/// the field stores are traced as upstream traces `Function.__init__`.
+pub fn set_function_attribute(
+    func: PyObjectRef,
+    attr: PyObjectRef,
+    flag: i64,
+) -> Result<PyObjectRef, crate::PyError> {
+    // The list copies and the mapping rebuild collect; both operands are read
+    // back from their roots.
+    let roots = pyre_object::gc_roots::push_roots();
+    let base = roots.pin_roots(&[func, attr]);
+    match flag {
+        0 => unsafe {
+            let defs_w = crate::function::function_fixedview(roots.get(base + 1));
+            if defs_w.is_null() && pyre_object::gc_hook::gc_alloc_failed_pending() {
+                return Err(fetch_memory_error());
+            }
+            crate::function_set_defaults(roots.get(base), defs_w);
+        },
+        1 => unsafe {
+            crate::function::function_set_kwdefaults_from_definition(
+                roots.get(base),
+                roots.get(base + 1),
+            );
+        },
+        2 => unsafe {
+            crate::function::function_set_annotations(roots.get(base), roots.get(base + 1));
+        },
+        3 => unsafe {
+            let closure = crate::function::function_closure_from_tuple(roots.get(base + 1));
+            if closure.is_null()
+                && !roots.get(base + 1).is_null()
+                && !pyre_object::is_none(roots.get(base + 1))
+                && pyre_object::gc_hook::gc_alloc_failed_pending()
+            {
+                return Err(fetch_memory_error());
+            }
+            crate::function_set_closure(roots.get(base), closure);
+        },
+        // PEP 649: the callable the `__annotations__` getter evaluates.
+        4 => unsafe {
+            crate::function::function_set_annotate_unchecked(roots.get(base), roots.get(base + 1));
+        },
+        // The compiler never sets `TypeParams`: a PEP 695 `def` reaches
+        // `Function.w_typeparams` through
+        // `INTRINSIC_SET_FUNCTION_TYPE_PARAMS`.
+        _ => {}
+    }
+    Ok(roots.get(base))
+}
+
+/// [`set_function_attribute`] as a residual call, for a build whose body is
+/// not fully bound. A MemoryError is published for `GUARD_NO_EXCEPTION`.
 #[majit_macros::dont_look_inside]
 pub extern "C" fn jit_set_function_attribute(
     func: PyObjectRef,
     attr: PyObjectRef,
     flag: i64,
 ) -> i64 {
-    let _roots = pyre_object::gc_roots::push_roots();
-    let pair = pyre_object::gc_roots::pin_roots(&[func, attr]);
-    // `function_fixedview` / `function_closure_from_tuple` allocate a
-    // young `FixedObjectArray` and can collect. The Function is a
-    // nursery object the JIT just forced; a local copy taken before the
-    // alloc is the abandoned address after the move. Re-read `func` /
-    // `attr` from the shadow stack the way
-    // `eval.rs set_function_attribute_with_flag` does.
-    match flag {
-        0 => unsafe {
-            let defs_w = crate::function::function_fixedview(
-                pyre_object::gc_roots::shadow_stack_get(pair + 1),
-            );
-            if defs_w.is_null() && pyre_object::gc_hook::gc_alloc_failed_pending() {
-                jit_publish_residual_error(crate::runtime_ops::fetch_memory_error());
-                return 0;
-            }
-            crate::function_set_defaults(pyre_object::gc_roots::shadow_stack_get(pair), defs_w);
-        },
-        1 => unsafe {
-            crate::function::function_set_kwdefaults_from_definition(
-                pyre_object::gc_roots::shadow_stack_get(pair),
-                pyre_object::gc_roots::shadow_stack_get(pair + 1),
-            )
-        },
-        2 => {
-            // `function.py fset_func_annotations` — the eager
-            // annotations dict is stamped on the typed `Function.w_ann`
-            // slot via `function_write_barrier`, so `f.__annotations__ is
-            // f.__annotations__` holds through the getattr arm.
-            unsafe {
-                crate::function::function_set_annotations(
-                    pyre_object::gc_roots::shadow_stack_get(pair),
-                    pyre_object::gc_roots::shadow_stack_get(pair + 1),
-                )
-            };
+    match set_function_attribute(func, attr, flag) {
+        Ok(func) => func as i64,
+        Err(error) => {
+            jit_publish_residual_error(error);
+            0
         }
-        3 => unsafe {
-            let closure = crate::function::function_closure_from_tuple(
-                pyre_object::gc_roots::shadow_stack_get(pair + 1),
-            );
-            if closure.is_null()
-                && !pyre_object::gc_roots::shadow_stack_get(pair + 1).is_null()
-                && !pyre_object::is_none(pyre_object::gc_roots::shadow_stack_get(pair + 1))
-                && pyre_object::gc_hook::gc_alloc_failed_pending()
-            {
-                jit_publish_residual_error(crate::runtime_ops::fetch_memory_error());
-                return 0;
-            }
-            crate::function_set_closure(pyre_object::gc_roots::shadow_stack_get(pair), closure);
-        },
-        4 => {
-            // PEP 649: `attr` is the `__annotate__` callable the runtime
-            // `__annotations__` getter evaluates lazily; stored on the
-            // typed `w_annotate` slot.
-            unsafe {
-                crate::function::function_set_annotate_unchecked(
-                    pyre_object::gc_roots::shadow_stack_get(pair),
-                    pyre_object::gc_roots::shadow_stack_get(pair + 1),
-                )
-            };
-        }
-        // `TypeParams = 5` names a PEP 695 type-parameter tuple, but the
-        // codegen never sets that bit: a generic `def` stamps its parameters
-        // through `CALL_INTRINSIC_2 INTRINSIC_SET_FUNCTION_TYPE_PARAMS`
-        // instead, which writes `Function.w_typeparams`.  Accept the operand
-        // rather than panic on a bytecode stream that does carry it.
-        _ => {}
     }
-    pyre_object::gc_roots::shadow_stack_get(pair) as i64
 }
 
 #[majit_macros::dont_look_inside]
