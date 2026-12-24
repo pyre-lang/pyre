@@ -14750,8 +14750,7 @@ pub(in crate::front::mir) fn raw_array_roles(
 }
 
 /// Whether every slice of `storage` is the argument of `pin_roots` /
-/// `publish_roots` (`gc_roots`). `install_range_state(&[i64; N])` and
-/// other data slices stay on the raw-buffer path.
+/// `publish_roots` (`gc_roots`). Data slices stay on the raw-buffer path.
 pub(in crate::front::mir) fn raw_array_slice_is_push_roots_only(
     body: &Unstructured,
     llbc: &Llbc,
