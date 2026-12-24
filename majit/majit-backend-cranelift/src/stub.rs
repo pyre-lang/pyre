@@ -202,6 +202,14 @@ pub(crate) fn write_call_header_stub(at: usize, body: usize) {
     });
 }
 
+/// Whether the `call_header_stub` at `at` still holds the jump to `body` that
+/// [`write_call_header_stub`] wrote, and not a redirection over it.
+pub(crate) fn call_header_stub_enters(at: usize, body: usize) -> bool {
+    let bytes = encode_redirect_branch_kind(at, body, true);
+    let current = unsafe { std::slice::from_raw_parts(at as *const u8, STUB_SIZE) };
+    current == bytes
+}
+
 /// Default trampoline: jump to the shared `_build_failure_recovery` helper.
 pub(crate) fn emit_recovery_stub(at: usize, recovery: usize) {
     write_redirect_branch(at, recovery);
