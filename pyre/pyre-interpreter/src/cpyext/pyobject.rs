@@ -802,6 +802,8 @@ unsafe fn dealloc(raw: *mut CPyObject) {
     super::methodobject::forget_block(raw);
     super::cdatetime::forget_block(raw);
     let block = block_at(address);
+    // Read first, the call below may take the type with it.
+    let releases_type = super::typeobject::dealloc_releases_type(ob_type);
     let returned = if let Some(tp_dealloc) = unsafe { super::typeobject::tp_dealloc_of(raw) } {
         let call: unsafe extern "C" fn(*mut CPyObject) = unsafe { std::mem::transmute(tp_dealloc) };
         unsafe { call(raw) };
@@ -838,7 +840,9 @@ unsafe fn dealloc(raw: *mut CPyObject) {
         // [`free_block`] is only reached for one it handed out itself.
         super::gc::forget_finalized(address);
     }
-    release_heap_type(ob_type);
+    if !releases_type {
+        release_heap_type(ob_type);
+    }
 }
 
 /// A block for the object allocator, entered in the same census as a mirror so

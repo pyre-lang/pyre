@@ -494,6 +494,7 @@ static Py_UCS4 dying_first;
 
 static void dying_dealloc(PyObject *self)
 {
+    PyTypeObject *tp = Py_TYPE(self);
     Py_ssize_t size = 0;
     const char *utf8 = PyUnicode_AsUTF8AndSize(self, &size);
     dying_size = -1;
@@ -505,6 +506,7 @@ static void dying_dealloc(PyObject *self)
     }
     dying_first = PyUnicode_GET_LENGTH(self) == 0 ? 0 : PyUnicode_READ_CHAR(self, 0);
     PyUnicode_Type.tp_dealloc(self);
+    Py_DECREF(tp);
 }
 
 static PyType_Slot dying_slots[] = {
@@ -534,6 +536,7 @@ static void owning_dealloc(PyObject *self)
     PyTypeObject *tp = Py_TYPE(self);
     PyMem_Free(((PyUnicodeObject *)self)->data.any);
     tp->tp_free(self);
+    Py_DECREF(tp);
 }
 
 static PyType_Slot owning_slots[] = {

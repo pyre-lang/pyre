@@ -1499,6 +1499,7 @@ static void dying_dealloc(PyObject *self)
         memcpy(dying_payload, data, (size_t)dying_size);
     }
     tp->tp_free(self);
+    Py_DECREF(tp);
 }
 
 static PyType_Slot dying_slots[] = {

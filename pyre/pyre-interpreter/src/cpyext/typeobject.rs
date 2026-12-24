@@ -818,9 +818,17 @@ pub(super) fn describe_interpreter_type(mirror: *mut CPyTypeObject, w_type: PyOb
         // builds.  A deallocator written for a type derived from a builtin
         // ends in its base's, and a null slot there is a call through address
         // zero rather than a field merely left unset.
-        (*mirror).tp_dealloc = match super::unicodeobject::basicsize(w_type) {
-            0 => object_dealloc as *const c_void,
-            _ => super::unicodeobject::unicode_dealloc as *const c_void,
+        //
+        // "For all subtypes, use base's dealloc": a class written in Python
+        // takes the one [`finish_interpreter_type`] finds in its base, which is
+        // how an instance of a class derived from a C type gives up what that
+        // type's deallocator releases.
+        (*mirror).tp_dealloc = match heaptype.is_empty() {
+            false => std::ptr::null(),
+            true if super::unicodeobject::basicsize(w_type) != 0 => {
+                super::unicodeobject::unicode_dealloc as *const c_void
+            }
+            true => object_dealloc as *const c_void,
         };
     }
     // `finish_type_1`'s `c_tp_bases` and `finish_type_2`'s `c_tp_mro` -- the
@@ -2305,6 +2313,9 @@ pub(super) fn finish_interpreter_type(mirror: *mut CPyTypeObject, w_type: PyObje
     // `typeobject.py:1079-1085`, after the inheritance above so that a base's
     // own attribute hooks are not covered by the terminals.
     unsafe {
+        if (*mirror).tp_dealloc.is_null() {
+            (*mirror).tp_dealloc = object_dealloc as *const c_void;
+        }
         if (*mirror).tp_setattro.is_null() {
             (*mirror).tp_setattro = super::object::PyObject_GenericSetAttr as *const c_void;
         }
@@ -2605,6 +2616,30 @@ pub(super) unsafe fn tp_dealloc_of(raw: *mut CPyObject) -> Option<*const c_void>
     }
     let slot = unsafe { (*tp).tp_dealloc };
     if slot.is_null() { None } else { Some(slot) }
+}
+
+/// Whether the `tp_dealloc` of `tp` gives up the reference a block holds in its
+/// type, as well as the block.
+///
+/// One an extension wrote for a heap type does, and is handed instances of the
+/// classes derived from that type; one written for a static type does not.
+/// `Objects/typeobject.c subtype_dealloc` draws the line there
+/// (`type_needs_decref`).  `typeobject.py type_attach` gives a derived class its
+/// base's function and nothing that would release the class after it.
+pub(super) fn dealloc_releases_type(tp: *mut CPyTypeObject) -> bool {
+    if tp.is_null() || unsafe { (*tp).tp_dealloc.is_null() } {
+        return false;
+    }
+    let mut owner = tp;
+    unsafe {
+        loop {
+            let base = (*owner).tp_base;
+            if base.is_null() || !std::ptr::eq((*base).tp_dealloc, (*tp).tp_dealloc) {
+                return is_heap_type(owner);
+            }
+            owner = base;
+        }
+    }
 }
 
 /// The nearest non-null `pick`ed slot along `w_type`'s MRO.

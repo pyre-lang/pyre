@@ -1234,7 +1234,7 @@ static PyTypeObject OwnerType = {
     0,                                          /* tp_getattro */
     0,                                          /* tp_setattro */
     0,                                          /* tp_as_buffer */
-    Py_TPFLAGS_DEFAULT,                         /* tp_flags */
+    Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,   /* tp_flags */
     "counts its own deallocations",             /* tp_doc */
     0,                                          /* tp_traverse */
     0,                                          /* tp_clear */
@@ -1254,6 +1254,36 @@ static PyTypeObject OwnerType = {
     0,                                          /* tp_alloc */
     owner_new,                                  /* tp_new */
 };
+
+/* The same as a heap type, whose deallocator also gives up the reference an
+   instance holds in its type. */
+static void heap_owner_dealloc(PyObject *self)
+{
+    PyTypeObject *tp = Py_TYPE(self);
+    owner_deallocs += 1;
+    Py_CLEAR(((OwnerObject *)self)->held);
+    tp->tp_free(self);
+    Py_DECREF(tp);
+}
+
+static PyType_Slot heap_owner_slots[] = {
+    {Py_tp_new, (void *)owner_new},
+    {Py_tp_dealloc, (void *)heap_owner_dealloc},
+    {0, NULL},
+};
+
+static PyType_Spec heap_owner_spec = {
+    "cpyext_types.HeapOwner",
+    sizeof(OwnerObject),
+    0,
+    Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
+    heap_owner_slots,
+};
+
+static PyObject *m_references(PyObject *self, PyObject *object)
+{
+    return PyLong_FromSsize_t(Py_REFCNT(object));
+}
 
 /* ── Blob: the buffer table ─────────────────────────────────────────── */
 
@@ -2277,6 +2307,7 @@ static PyMethodDef methods[] = {
     {"flags", m_flags, METH_NOARGS, "PyType_GetFlags on Point"},
     {"subclass_flags", m_subclass_flags, METH_NOARGS, "fast-subclass flags"},
     {"is_subtype", m_is_subtype, METH_NOARGS, "PyType_IsSubtype both ways"},
+    {"references", m_references, METH_O, "the reference count of a type"},
     {"owner_deallocs", m_owner_deallocs, METH_NOARGS, "how often Owner.tp_dealloc ran"},
     {"collect_then_owner_deallocs", m_collect_then_owner_deallocs, METH_NOARGS,
      "gc.collect(), then the count as it stands on return"},
@@ -2320,6 +2351,12 @@ static int types_exec(PyObject *module)
     if (PyModule_AddType(module, &TickerType) < 0) {
         return -1;
     }
+    PyObject *heap_owner = PyType_FromSpec(&heap_owner_spec);
+    if (heap_owner == NULL || PyModule_AddObjectRef(module, "HeapOwner", heap_owner) < 0) {
+        Py_XDECREF(heap_owner);
+        return -1;
+    }
+    Py_DECREF(heap_owner);
     if (PyModule_AddType(module, &OwnerType) < 0) {
         return -1;
     }

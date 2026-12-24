@@ -57,6 +57,35 @@ finally:
         gc.enable()
 assert during > settled, f'gc.collect() returned before tp_dealloc ran: {settled} -> {during}'
 
+# ── a class derived in Python runs its C base's deallocator ────────────
+# And whichever of the two gives it up, an instance's reference to its type is
+# released once.
+class Derived(m.Owner):
+    pass
+
+class HeapDerived(m.HeapOwner):
+    pass
+
+class Again(HeapDerived):
+    __slots__ = ()
+
+for tp in (m.Owner, m.HeapOwner, Derived, HeapDerived, Again):
+    node = Node()
+    ref = weakref.ref(node)
+    held = [tp(node) for _ in range(16)]
+    assert all(m.references(one) for one in held)
+    del held, node
+    gc.collect()
+    before, references = m.owner_deallocs(), m.references(tp)
+    for _ in range(3):
+        held = [tp(None) for _ in range(16)]
+        del held
+        gc.collect()
+        gc.collect()
+    assert m.owner_deallocs() == before + 48, (tp, m.owner_deallocs() - before)
+    assert m.references(tp) == references, (tp, references, m.references(tp))
+    assert ref() is None, tp
+
 # ── a member declaring Py_AUDIT_READ reports every read ────────────────
 # Last, because a hook can never be removed once it is installed.
 import sys
