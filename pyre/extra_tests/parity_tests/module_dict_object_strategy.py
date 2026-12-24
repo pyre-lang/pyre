@@ -115,3 +115,64 @@ def build_in_a_hot_loop(n):
 assert build_in_a_hot_loop(5000) == 20000
 
 print("OK")
+
+
+# A dict iterator compares the length, then notices a replaced key only once it
+# has produced as many keys as it started with. `popitem` and `clear` give the
+# slots back, so refilling after them is not an error; a keyed delete is.
+def iterate(d, mutate, at):
+    out = []
+    try:
+        for i, key in enumerate(d):
+            out.append(key)
+            if i == at:
+                mutate(d, key)
+    except RuntimeError as e:
+        out.append(str(e))
+    return out
+
+
+def replace_current(d, key):
+    del d[key]
+    d["new"] = 0
+
+
+def replace_last(d, key):
+    d.popitem()
+    d["new"] = 0
+
+
+def refill(d, key):
+    items = list(d.items())
+    d.clear()
+    d.update(items)
+
+
+def exhausted_stays_exhausted(d):
+    it = iter(d)
+    list(it)
+    d["new"] = 0
+    return next(it, "stop"), it.__length_hint__()
+
+
+def size_error_is_sticky(d):
+    it = iter(d)
+    next(it)
+    d["new"] = 0
+    seen = []
+    for _ in range(2):
+        try:
+            next(it)
+        except RuntimeError as e:
+            seen.append(str(e))
+        d.pop("new", None)
+    return seen, it.__length_hint__()
+
+
+for source in ({"a": 1, "b": 2, "c": 3}, {1: 1, 2: 2, 3: 3}, {(1,): 1, 2: 2, "c": 3}):
+    print(iterate(dict(source), replace_current, 0))
+    print(iterate(dict(source), replace_current, 2))
+    print(iterate(dict(source), replace_last, 0))
+    print(iterate(dict(source), refill, 0))
+    print(exhausted_stays_exhausted(dict(source)))
+    print(size_error_is_sticky(dict(source)))

@@ -2990,7 +2990,7 @@ static FUNCTION_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| {
 ///
 /// Positional `all_fielddescrs` is the heaptracker walk (`heaptracker.py
 /// all_fielddescrs`): the struct's own field names in offset order
-/// (`dstorage`, `dstrategy`, `keys_version`, `clear_gen`), with the
+/// (`dstorage`, `dstrategy`, `keys_version`), with the
 /// inherited class word prepended by the group factory. `newdict_empty` and
 /// `w_dict_new_kwargs` store those fields, and `force_box` writes a virtual
 /// field back through the slot `derive_index_in_parent` finds for its name.
@@ -3031,15 +3031,6 @@ static W_DICT_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| {
             (
                 "keys_version",
                 std::mem::offset_of!(pyre_object::dictmultiobject::W_DictObject, keys_version),
-                std::mem::size_of::<usize>(),
-                Type::Int,
-                false,
-                false,
-                false,
-            ),
-            (
-                "clear_gen",
-                std::mem::offset_of!(pyre_object::dictmultiobject::W_DictObject, clear_gen),
                 std::mem::size_of::<usize>(),
                 Type::Int,
                 false,
@@ -3102,7 +3093,7 @@ static W_DICT_LOOKUP_NS_DESCR: LazyLock<DescrRef> = LazyLock::new(|| {
 /// = ['mstrategy?']`: `jtransform.py rewrite_op_getfield` emits
 /// `record_quasiimmut_field` on this field. Both flags match
 /// `ModuleDictStrategy.version` (`descr.py` `!= False`). The payload prefix
-/// (`dstorage` / `mstrategy` / `keys_version` / `clear_gen`) stays
+/// (`dstorage` / `mstrategy` / `keys_version`) stays
 /// offset-identical to `W_DictObject`.
 ///
 /// `mutate_mstrategy` is the hidden OBJECTPTR `rclass.py InstanceRepr._setup_repr`
@@ -3141,15 +3132,6 @@ static W_MODULE_DICT_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new
                     pyre_object::dictmultiobject::W_ModuleDictObject,
                     keys_version
                 ),
-                std::mem::size_of::<usize>(),
-                Type::Int,
-                false,
-                false,
-                false,
-            ),
-            (
-                "clear_gen",
-                std::mem::offset_of!(pyre_object::dictmultiobject::W_ModuleDictObject, clear_gen),
                 std::mem::size_of::<usize>(),
                 Type::Int,
                 false,
@@ -16964,11 +16946,11 @@ mod tests {
             "mstrategy"
         );
         assert_eq!(
-            W_MODULE_DICT_DESCR_GROUP.field_descrs[4].field_key(),
+            W_MODULE_DICT_DESCR_GROUP.field_descrs[3].field_key(),
             "mutate_mstrategy"
         );
         assert_eq!(
-            W_MODULE_DICT_DESCR_GROUP.field_descrs[5].field_key(),
+            W_MODULE_DICT_DESCR_GROUP.field_descrs[4].field_key(),
             "mutate_mstrategy_lock"
         );
     }

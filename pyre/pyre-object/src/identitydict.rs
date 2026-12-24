@@ -165,14 +165,12 @@ pub unsafe fn w_dict_delete_identity_strategy(obj: PyObjectRef, key: PyObjectRef
         .is_some()
 }
 
-/// `dictmultiobject.py setitem`'s identity-keyed store — insert
-/// `value` under the address-identity of `key`, reporting whether the slot was
-/// newly filled so the caller bumps the keys-version only on a real insert.
+/// `dictmultiobject.py setitem`'s identity-keyed store — `ll_dict_setitem`
+/// under the address-identity of `key`.
 ///
 /// `@jit.look_inside_iff(jit.isvirtual(d) and jit.isconstant(key))` on
 /// `_ll_dict_setitem_lookup_done` (`rordereddict.py`).  [`IdentityKey`]
-/// hashes and compares by address; the keys-version bump and write barrier
-/// stay traced.
+/// hashes and compares by address.
 ///
 /// # Safety
 /// `obj` must point to a valid `W_DictObject` on [`IdentityDictStrategy`].
@@ -206,23 +204,11 @@ pub unsafe fn w_dict_store_identity_strategy(
 /// # Safety
 /// `obj` must point to a valid `W_DictObject` on [`IdentityDictStrategy`].
 pub unsafe fn w_dict_setdefault_identity_strategy(
-    mut obj: PyObjectRef,
+    obj: PyObjectRef,
     key: PyObjectRef,
     value: PyObjectRef,
 ) -> Option<PyObjectRef> {
-    let len_before = identity_storage_mut(obj).len();
-    let existing = crate::with_roots!(obj => {
-        identity_storage_mut(obj).setdefault(IdentityKey(key), value)
-    });
-    if existing.is_some() {
-        return existing;
-    }
-    // As in `w_dict_store_int_strategy`.
-    let len_after = identity_storage_mut(obj).len();
-    let dict = &mut *(obj as *mut crate::dictmultiobject::W_DictObject);
-    dict.keys_version = dict.keys_version.wrapping_add(len_after - len_before);
-    crate::dictmultiobject::dict_write_barrier(obj);
-    None
+    identity_storage_mut(obj).setdefault(IdentityKey(key), value)
 }
 
 /// `dictmultiobject.py AbstractTypedStrategy.switch_to_object_strategy`
@@ -399,15 +385,7 @@ impl DictStrategyMethods for IdentityDictStrategy {
         mut w_value: PyObjectRef,
     ) {
         if Self::is_correct_type(w_key) {
-            let len_before = identity_storage_mut(w_dict).len();
-            crate::with_roots!(w_dict => {
-                w_dict_store_identity_strategy(w_dict, w_key, w_value)
-            });
-            // Branch-free, as in `w_dict_store_int_strategy`.
-            let len_after = identity_storage_mut(w_dict).len();
-            let dict = &mut *(w_dict as *mut crate::dictmultiobject::W_DictObject);
-            dict.keys_version = dict.keys_version.wrapping_add(len_after - len_before);
-            crate::dictmultiobject::dict_write_barrier(w_dict);
+            w_dict_store_identity_strategy(w_dict, w_key, w_value);
             return;
         }
         crate::with_roots!(w_dict, w_key, w_value => self.switch_to_object_strategy(w_dict));
@@ -505,11 +483,7 @@ impl DictStrategyMethods for IdentityDictStrategy {
     }
 
     unsafe fn clear(&self, w_dict: PyObjectRef) {
-        let entries = identity_storage_mut(w_dict);
-        if !entries.is_empty() {
-            crate::dictmultiobject::w_dict_bump_keys_version(w_dict);
-        }
-        entries.clear();
+        identity_storage_mut(w_dict).clear();
     }
 
     /// `dictmultiobject.py AbstractTypedStrategy.copy` — clone

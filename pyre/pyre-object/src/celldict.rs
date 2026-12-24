@@ -1423,7 +1423,6 @@ impl ModuleDictStrategy {
         key_block: Option<*mut crate::unicodeobject::Utf8Str>,
         w_value: PyObjectRef,
     ) {
-        let cell_was_none = cell.is_none();
         // `celldict.py write_cell`: in-place IntMutableCell / ObjectMutableCell
         // stores allocate nothing. The JIT looks inside this function, so a
         // `pin_root` residual on that arm would land in every STORE_GLOBAL
@@ -1503,15 +1502,6 @@ impl ModuleDictStrategy {
             cache_key,
             Some(w_to_store),
         );
-        // A missing key is a structural insert.  Value-only replacement
-        // must not bump `keys_version` (`w_dict_bump_keys_version`).
-        // Recording `storage.len()` around every `setitem_str` kept two
-        // `RDict.num_live_items` reads on the in-place cell store.
-        if cell_was_none {
-            unsafe {
-                crate::dictmultiobject::w_dict_bump_keys_version(w_dict);
-            }
-        }
     }
 
     /// `celldict.py length`:
@@ -1830,7 +1820,6 @@ impl crate::dictmultiobject::DictStrategyMethods for ModuleDictStrategy {
             // through this strategy, so a compiled trace that pinned a global
             // stays valid until `version` is reassigned. `delitem` pairs the
             // two calls the same way on the object-storage arm.
-            crate::dictmultiobject::w_dict_bump_keys_version(w_dict);
             return Some((k.0, v));
         }
         let storage = crate::dictmultiobject::w_module_dict_module_storage_mut(w_dict);
@@ -1840,7 +1829,6 @@ impl crate::dictmultiobject::DictStrategyMethods for ModuleDictStrategy {
         let cell_slot = dict_slot + 1;
         let block_slot = dict_slot + 2;
         crate::dictmultiobject::w_module_dict_module_strategy_mut(roots.get(dict_slot)).mutated();
-        crate::dictmultiobject::w_dict_bump_keys_version(roots.get(dict_slot));
         let key_slot = roots.pin_roots(&[_wrapkey(
             roots.get(block_slot) as *mut crate::unicodeobject::Utf8Str
         )]);
