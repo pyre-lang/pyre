@@ -276,9 +276,7 @@ impl CharList {
         let h = self.header();
         let (len, cap) = Self::len_cap(h);
         if len + extra > cap {
-            let grown = list_overallocate(len + extra);
-            let new_cap = if cap == 0 { grown.max(64) } else { grown };
-            self.realloc_items(new_cap);
+            self.realloc_items(list_overallocate(len + extra));
             self.header()
         } else {
             h
