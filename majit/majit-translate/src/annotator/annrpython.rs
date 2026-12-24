@@ -2732,7 +2732,24 @@ impl RPythonAnnotator {
                                 .join("\n")
                         }
                     };
-                    let e = format!("{e}\n\n[mergeinputargs slot={slot}]\n{source}\n{ops}");
+                    // A callee's start block is merged from `recursivecall`, so
+                    // `position_key` names the call that brought the cells.
+                    let whence = self
+                        .bookkeeper
+                        .current_position_key()
+                        .and_then(|key| Some((key.graph()?, key.block()?, key.op_index)))
+                        .map(|(parent_graph, parent_block, parent_index)| {
+                            let operations = &parent_block.borrow().operations;
+                            let ops = operations
+                                .iter()
+                                .take(parent_index + 1)
+                                .map(|op| format!("    {op}"))
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            format!("\n  called from {}:\n{ops}", parent_graph.borrow().name)
+                        })
+                        .unwrap_or_default();
+                    let e = format!("{e}\n\n[mergeinputargs slot={slot}]\n{source}\n{ops}{whence}");
                     // Upstream keeps going when `self.keepgoing` is set;
                     // otherwise re-raises.
                     if self.keepgoing {
