@@ -6411,17 +6411,23 @@ impl BlackholeAllocator for NullAllocator {}
 /// every pending field declines to the blackhole.
 pub struct LlmodelBlackholeAllocator;
 
-/// `cpu.bh_new` / `bh_new_array` (`llmodel.py`): old-gen when a GC owns
-/// the heap, otherwise a zeroed raw block. A GC that is installed but
-/// cannot satisfy the request returns 0 rather than a raw pointer the
-/// collector will not trace.
+/// `cpu.bh_new` / `bh_new_array` (`llmodel.py`): `_bh_malloc` →
+/// `do_malloc_fixedsize_clear` when a GC owns the heap, otherwise a zeroed
+/// raw block. A GC that is installed but cannot satisfy the request returns
+/// 0 rather than a raw pointer the collector will not trace.
+///
+/// The nursery birth may run a minor collection first. Every resume caller
+/// stores the result into its rooted `virtuals_ptr_cache` slot before the
+/// next allocation and re-reads it from there after each nested decode.
 fn llmodel_alloc(type_id: u32, size: usize) -> i64 {
     let size = size.max(1);
     // Same order as `BC_NEW_ARRAY`: typed allocator, then the published
     // hook (`GcLLDescr_boehm.malloc_fixedsize`), then the raw allocator.
     // `GC_malloc` is zero-filled; do not clear the hook's block again.
-    let gc = majit_gc::alloc_oldgen_typed(type_id, size);
+    // The nursery is not (`malloc_zero_filled = False`), so clear it here.
+    let gc = majit_gc::alloc_nursery_collecting_typed(type_id, size);
     if gc.0 != 0 {
+        unsafe { std::ptr::write_bytes(gc.0 as *mut u8, 0, size) };
         return gc.0 as i64;
     }
     let malloc_addr = majit_gc::malloc_fixedsize_addr();
