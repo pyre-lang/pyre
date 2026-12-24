@@ -1979,6 +1979,7 @@ impl CodeWriter {
                         .get(&crate::flowspace::model::GraphKey::from_usize(id))
                         .cloned()
                 },
+                &|s| belongs_bk.is_core_option_struct(&s._name),
                 true,
                 carrier.as_ref(),
             );
@@ -5318,7 +5319,8 @@ mod opname_spine_prejit_tests {
         let concat_funcs = direct_call_funcobjs(&concat_caller);
         assert_eq!(concat_funcs.len(), 1);
         let published = callpath_from_func_name(&concat_funcs[0]._name);
-        let lowered = lower_graph_with_callees(&concat_caller, &|_| None, &|_| None, true, None);
+        let lowered =
+            lower_graph_with_callees(&concat_caller, &|_| None, &|_| None, &|_| false, true, None);
         let call_targets: Vec<_> = lowered
             .blocks
             .iter()
@@ -5659,8 +5661,14 @@ mod opname_spine_prejit_tests {
             exc.into_ref(),
         ]);
 
-        let mut lowered =
-            lower_graph_with_callees(&graph, &|_| None, &|_| None, true, Some(&carrier));
+        let mut lowered = lower_graph_with_callees(
+            &graph,
+            &|_| None,
+            &|_| None,
+            &|_| false,
+            true,
+            Some(&carrier),
+        );
         crate::codewriter::error_carrier_edges::lower_error_carrier_edges(
             &mut lowered,
             &callcontrol.error_carrier().clone(),

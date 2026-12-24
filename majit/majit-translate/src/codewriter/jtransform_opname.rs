@@ -132,7 +132,7 @@ impl StrFamily {
 /// `crate::flowspace::model::Variable` type and carry their `concretetype`
 /// cell through unchanged, so no value-bridge round-trip is needed.
 pub fn lower_graph(graph: &FlowGraph) -> crate::model::FunctionGraph {
-    lower_graph_with_callees(graph, &|_| None, &|_| None, true, None)
+    lower_graph_with_callees(graph, &|_| None, &|_| None, &|_| false, true, None)
 }
 
 /// Lower `graph`, resolving each `direct_call` / `jit_conditional_call`
@@ -144,6 +144,10 @@ pub fn lower_graph(graph: &FlowGraph) -> crate::model::FunctionGraph {
 /// `CallControl.jitcodes = {graph: jitcode}`; a miss falls back to
 /// `_func._name` (the `ll_*` helper path through
 /// `register_opname_helper_graph`).
+///
+/// `is_option_struct` answers whether a STRUCT is an instantiation of the
+/// `core::option::Option` declaration, from the declaration identities the
+/// front end harvested.
 #[expect(
     clippy::mutable_key_type,
     reason = "Eq and Hash use immutable identity/value data; interior mutation is excluded, matching RPython identity-keyed dict semantics"
@@ -152,6 +156,7 @@ pub fn lower_graph_with_callees(
     graph: &FlowGraph,
     callee_path: &dyn Fn(&GraphRef) -> Option<CallPath>,
     graph_path: &dyn Fn(usize) -> Option<CallPath>,
+    is_option_struct: &dyn Fn(&Struct) -> bool,
     translate_support_code: bool,
     carrier_class: Option<&HostObject>,
 ) -> crate::model::FunctionGraph {
@@ -229,6 +234,7 @@ pub fn lower_graph_with_callees(
                     &family,
                     callee_path,
                     graph_path,
+                    is_option_struct,
                     &mut void_renamings,
                     translate_support_code,
                 );
@@ -241,6 +247,7 @@ pub fn lower_graph_with_callees(
                     &family,
                     callee_path,
                     graph_path,
+                    is_option_struct,
                     &mut void_renamings,
                     translate_support_code,
                 );
@@ -407,6 +414,7 @@ fn transduce_op(
     family: &StrFamily,
     callee_path: &dyn Fn(&GraphRef) -> Option<CallPath>,
     graph_path: &dyn Fn(usize) -> Option<CallPath>,
+    is_option_struct: &dyn Fn(&Struct) -> bool,
     void_renamings: &mut HashMap<FVar, Hlvalue>,
     translate_support_code: bool,
 ) {
@@ -922,7 +930,15 @@ fn transduce_op(
             // (`pairtype(NoneRepr, Repr).convert_from_to`, `rnone.py`), and
             // None is variant 0. The switch on the tag then follows the
             // None exit, so the payload reads behind it are never reached.
-            if field.name == "__discriminant" && is_null_llptr_const(&op.args[0]) {
+            // Null is a value of no other enum; its read stays a getfield.
+            if field.name == "__discriminant"
+                && let Hlvalue::Constant(c) = &op.args[0]
+                && is_null_llptr_const(&op.args[0])
+                && c.concretetype
+                    .as_ref()
+                    .and_then(owner_struct_of_lltype)
+                    .is_some_and(|s| is_option_struct(&s))
+            {
                 let result = expect_var(&op.result);
                 let kind = match result.concretetype() {
                     Some(LowLevelType::Unsigned | LowLevelType::UnsignedLongLong) => {
@@ -5133,7 +5149,14 @@ mod tests {
         exc.extravars(None, None);
         start.closeblock(vec![normal, exc.into_ref()]);
 
-        let model = lower_graph_with_callees(&graph, &|_| None, &|_| None, true, Some(&carrier));
+        let model = lower_graph_with_callees(
+            &graph,
+            &|_| None,
+            &|_| None,
+            &|_| false,
+            true,
+            Some(&carrier),
+        );
         let start = model.block(model.startblock);
         let exc_exit = start
             .exits
@@ -5174,8 +5197,14 @@ mod tests {
         );
         exc_other.extravars(None, None);
         start_other.closeblock(vec![normal_other, exc_other.into_ref()]);
-        let model_other =
-            lower_graph_with_callees(&graph_other, &|_| None, &|_| None, true, Some(&carrier));
+        let model_other = lower_graph_with_callees(
+            &graph_other,
+            &|_| None,
+            &|_| None,
+            &|_| false,
+            true,
+            Some(&carrier),
+        );
         let other_exit = model_other
             .block(model_other.startblock)
             .exits
@@ -5846,6 +5875,7 @@ mod tests {
             &flow,
             &|g| (crate::flowspace::model::GraphKey::of(g) == key).then(|| resolved.clone()),
             &|_| None,
+            &|_| false,
             true,
             None,
         );
@@ -5870,6 +5900,7 @@ mod tests {
             &flow,
             &|g| (crate::flowspace::model::GraphKey::of(g) == key).then(|| resolved.clone()),
             &|_| None,
+            &|_| false,
             true,
             None,
         );
@@ -5885,7 +5916,7 @@ mod tests {
     fn lower_graph_direct_call_without_subject_graph_uses_func_name() {
         let (funcptr, _callee_graph) = funcptr_named_with_graph("a::<Impl>::m");
         let flow = flow_graph_direct_calling(funcptr);
-        let model = lower_graph_with_callees(&flow, &|_| None, &|_| None, true, None);
+        let model = lower_graph_with_callees(&flow, &|_| None, &|_| None, &|_| false, true, None);
         assert_eq!(
             lowered_direct_call_target(&model),
             crate::model::CallTarget::function_path(["a", "<Impl>", "m"])
@@ -9224,7 +9255,8 @@ mod tests {
     }
 
     /// `cast_pointer(None)` types as a null instance constant; the tag of
-    /// the None Option folds and any other read of the constant stays.
+    /// the None Option folds. Another field of it, and the tag of a null
+    /// that is not a declared Option, stay a getfield.
     #[test]
     fn null_receiver_discriminant_read_folds_to_the_none_tag() {
         let container = LowLevelType::Struct(Box::new(Struct::gc_with_hints(
@@ -9254,10 +9286,11 @@ mod tests {
         let ptr = Ptr::from_container_type(container).expect("Ptr(Option)");
         let null = ConstValue::LLPtr(Box::new(ptr._defl()));
         let ptr_ty = LowLevelType::Ptr(Box::new(ptr));
-        for (ll_name, tag_ty, folded) in [
-            ("inst___discriminant", LowLevelType::Signed, true),
-            ("inst___discriminant", LowLevelType::Unsigned, true),
-            ("inst_other", LowLevelType::Signed, false),
+        for (ll_name, tag_ty, is_option, folded) in [
+            ("inst___discriminant", LowLevelType::Signed, true, true),
+            ("inst___discriminant", LowLevelType::Unsigned, true, true),
+            ("inst___discriminant", LowLevelType::Signed, false, false),
+            ("inst_other", LowLevelType::Signed, true, false),
         ] {
             let start = Block::shared(vec![]);
             let tag = variable_with_lltype("tag", tag_ty.clone());
@@ -9275,7 +9308,14 @@ mod tests {
                 Hlvalue::Variable(tag.clone()),
             ));
             close_return(&start, &graph, tag.clone());
-            let model = lower_graph(&graph);
+            let model = lower_graph_with_callees(
+                &graph,
+                &|_| None,
+                &|_| None,
+                &|s| is_option && s._name == "Option",
+                true,
+                None,
+            );
             let ops = &model.block(model.startblock).operations;
             let defining = ops
                 .iter()
@@ -9285,7 +9325,10 @@ mod tests {
                 LowLevelType::Unsigned => matches!(defining.kind, OpKind::ConstUInt(0)),
                 _ => matches!(defining.kind, OpKind::ConstInt(0)),
             };
-            assert_eq!(is_tag_constant, folded, "{ll_name}: {ops:?}");
+            assert_eq!(
+                is_tag_constant, folded,
+                "{ll_name}, Option {is_option}: {ops:?}"
+            );
         }
     }
 
@@ -9601,7 +9644,7 @@ mod tests {
             Hlvalue::Variable(out.clone()),
         ));
         close_return(&start, &graph, out.clone());
-        let model = lower_graph_with_callees(&graph, &|_| None, &|_| None, false, None);
+        let model = lower_graph_with_callees(&graph, &|_| None, &|_| None, &|_| false, false, None);
         let ops = &model.block(model.startblock).operations;
         assert!(
             ops.iter().any(|op| {

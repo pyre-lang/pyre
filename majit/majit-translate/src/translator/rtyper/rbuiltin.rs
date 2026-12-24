@@ -6171,8 +6171,9 @@ pub fn rtype_cast_instance_intrinsic(
     // `CastObjectToPtrEntry.specialize_call` (`annlowlevel.py`): a
     // `NoneRepr` operand is `lltype.nullptr(PTR.TO)`, and `rerased.py`
     // `_rtype_erase` yields the same for GCREF. A cast of the Void operand
-    // would define its result from no value.
-    if r_arg0.lowleveltype() == &LowLevelType::Void
+    // would define its result from no value. Any other Void operand (an
+    // empty tuple, a prebuilt constant) is not a pointer.
+    if r_arg0.repr_class_id() == ReprClassId::NoneRepr
         && let LowLevelType::Ptr(dest) = &result_lltype
     {
         hop.exception_cannot_occur()?;
@@ -6180,6 +6181,14 @@ pub fn rtype_cast_instance_intrinsic(
             ConstValue::LLPtr(Box::new(dest._defl())),
             result_lltype,
         ))));
+    }
+    // `assert isinstance(v_arg.concretetype, T)`.
+    if r_arg0.lowleveltype() == &LowLevelType::Void && matches!(result_lltype, LowLevelType::Ptr(_))
+    {
+        return Err(TyperError::message(format!(
+            "rtype_cast_instance_intrinsic: Void operand {} is not a pointer",
+            r_arg0.repr_string()
+        )));
     }
     let v_ptr = hop.inputarg(&r_arg0, 0)?;
     // `TupleRepr.convert_from_to` (`rtuple.py`) returns the value
@@ -11625,6 +11634,31 @@ pub(crate) mod tests {
         let ops = hop.llops.borrow();
         assert!(ops.ops.is_empty(), "no cast of a Void operand");
         assert!(ops._called_exception_is_here_or_cannot_occur);
+    }
+
+    /// Only `NoneRepr` is the null pointer. An empty tuple is Void too, and
+    /// casting it to a pointer is an error.
+    #[test]
+    fn rtype_cast_instance_intrinsic_refuses_a_void_operand_that_is_not_none() {
+        use crate::annotator::model::SomeTuple;
+        use crate::translator::rtyper::rclass::{Flavor, getinstancerepr};
+
+        let hop = dummy_hop();
+        hop.rtyper
+            .initialize_exceptiondata()
+            .expect("initialize_exceptiondata");
+        let s_empty = SomeValue::Tuple(SomeTuple::new(vec![]));
+        let r_empty = hop.rtyper.getrepr(&s_empty).expect("TupleRepr");
+        assert_eq!(r_empty.lowleveltype(), &LowLevelType::Void);
+        hop.args_s.borrow_mut().push(s_empty);
+        hop.args_r.borrow_mut().push(Some(r_empty));
+        let r_inst = getinstancerepr(&hop.rtyper, None, Flavor::Gc).expect("root InstanceRepr");
+        Repr::setup(r_inst.as_ref() as &dyn Repr).expect("setup object");
+        *hop.r_result.borrow_mut() = Some(r_inst as Arc<dyn Repr>);
+
+        let err = rtype_cast_instance_intrinsic(&hop, &HashMap::new())
+            .expect_err("an empty tuple is not a null pointer");
+        assert!(err.to_string().contains("not a pointer"), "{err}");
     }
 
     #[test]
