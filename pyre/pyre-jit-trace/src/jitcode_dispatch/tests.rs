@@ -41322,7 +41322,7 @@ fn inlined_should_unroll_one_iteration_follows_once_then_cuts() {
         meta.framestack.frames.clear();
         meta.framestack
             .push(majit_metainterp::MIFrame::new(jitcode, 0));
-        meta.portal_call_depth = 0;
+        meta.portal_call_depth.set(0);
         assert_eq!(meta.framestack.frames.last().unwrap().unroll_iterations, 1);
     }
 
@@ -41338,7 +41338,7 @@ fn inlined_should_unroll_one_iteration_follows_once_then_cuts() {
             1,
             "depth 0 must leave MIFrame.unroll_iterations"
         );
-        meta.portal_call_depth = 1;
+        meta.portal_call_depth.set(1);
     }
 
     assert!(
@@ -41370,7 +41370,7 @@ fn inlined_should_unroll_one_iteration_follows_once_then_cuts() {
         let mut tracing_session = pair.0.tracing_session();
         let meta = tracing_session.meta_mut();
         assert_eq!(meta.framestack.frames.last().unwrap().unroll_iterations, 0);
-        meta.portal_call_depth = 0;
+        meta.portal_call_depth.set(0);
         meta.framestack.frames.clear();
     }
 }

@@ -15569,14 +15569,14 @@ mod tests {
         let _test_gil = crate::test_gil();
         let mut a = JitDriver::<CountingDoorState>::new(1);
         let mut b = JitDriver::<CountingDoorState>::new(1);
-        a.attempt_mut().meta.portal_call_depth = 5;
+        a.attempt_mut().meta.portal_call_depth.set(5);
         let a_meta = std::ptr::from_ref(a.attempt().meta.as_ref());
         assert_eq!(
             std::ptr::from_ref(b.meta_interp()),
             std::ptr::from_ref(b.meta_shared.as_ref()),
             "no attempt of b yet: b reads its template, not a's attempt"
         );
-        b.attempt_mut().meta.portal_call_depth = 7;
+        b.attempt_mut().meta.portal_call_depth.set(7);
         let b_ptr = std::ptr::from_mut(b.attempt_mut());
         assert_eq!(
             b.attempt().header.outer,
@@ -15584,13 +15584,13 @@ mod tests {
             "b's attempt encloses a's"
         );
         assert_eq!(std::ptr::from_ref(a.attempt().meta.as_ref()), a_meta);
-        assert_eq!(a.attempt().meta.portal_call_depth, 5);
-        assert_eq!(a.meta_interp().portal_call_depth, 5);
+        assert_eq!(a.attempt().meta.portal_call_depth.get(), 5);
+        assert_eq!(a.meta_interp().portal_call_depth.get(), 5);
         assert_eq!(std::ptr::from_mut(b.attempt_mut()), b_ptr);
 
         a.park_nested_trace();
-        assert_eq!(a.attempt().meta.portal_call_depth, 0);
-        assert_eq!(b.attempt().meta.portal_call_depth, 7);
+        assert_eq!(a.attempt().meta.portal_call_depth.get(), 0);
+        assert_eq!(b.attempt().meta.portal_call_depth.get(), 7);
         unsafe { a.restore_nested_trace() };
         assert_eq!(std::ptr::from_ref(a.attempt().meta.as_ref()), a_meta);
         assert_eq!(std::ptr::from_mut(b.attempt_mut()), b_ptr);
@@ -15713,7 +15713,7 @@ mod tests {
         driver.note_compile_trace_success();
         driver.attempt_mut().last_bridge_is_exception_guard = true;
         driver.attempt_mut().meta.last_exc_value.set(0xA000);
-        driver.attempt_mut().meta.portal_call_depth = 3;
+        driver.attempt_mut().meta.portal_call_depth.set(3);
 
         driver.park_nested_trace();
         assert_ne!(
@@ -15743,12 +15743,12 @@ mod tests {
         assert!(!driver.compile_trace_success_pending());
         assert!(!driver.attempt().last_bridge_is_exception_guard);
         assert_eq!(driver.attempt().meta.last_exc_value.get(), 0);
-        assert_eq!(driver.attempt().meta.portal_call_depth, 0);
+        assert_eq!(driver.attempt().meta.portal_call_depth.get(), 0);
 
         driver.note_compile_trace_success();
         driver.attempt_mut().last_bridge_is_exception_guard = true;
         driver.attempt_mut().meta.last_exc_value.set(0xDEAD);
-        driver.attempt_mut().meta.portal_call_depth = 9;
+        driver.attempt_mut().meta.portal_call_depth.set(9);
 
         unsafe { driver.restore_nested_trace() };
         assert_eq!(
@@ -15763,7 +15763,7 @@ mod tests {
         assert!(driver.compile_trace_success_pending());
         assert!(driver.attempt().last_bridge_is_exception_guard);
         assert_eq!(driver.attempt().meta.last_exc_value.get(), 0xA000);
-        assert_eq!(driver.attempt().meta.portal_call_depth, 3);
+        assert_eq!(driver.attempt().meta.portal_call_depth.get(), 3);
     }
 
     /// Two OS threads under the GIL each keep their own MetaInterp. Thread A
@@ -21053,7 +21053,7 @@ mod tests {
             meta.push_portal_trace_position(0, None, end);
             let reason = meta.blackhole_if_trace_too_long().unwrap();
             assert_eq!(reason, AbortReason::TooLong);
-            assert!(meta.portal_trace_positions.is_none());
+            assert!(meta.portal_trace_positions.borrow().is_none());
             assert!(meta.take_pending_abort_reason().is_none());
             TraceAction::SwitchToBlackhole(crate::SwitchToBlackhole {
                 reason: reason.as_int(),
@@ -21086,6 +21086,7 @@ mod tests {
                 .attempt()
                 .meta
                 .portal_trace_positions
+                .borrow()
                 .as_ref()
                 .map(Vec::len),
             Some(0)

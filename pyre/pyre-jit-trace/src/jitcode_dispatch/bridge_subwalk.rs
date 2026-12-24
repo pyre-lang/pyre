@@ -1348,7 +1348,7 @@ pub(crate) fn pop_reconstructed_portal_callee(ctx: &mut TraceCtx, leave_portal_f
     {
         let mut tracing_session = driver.tracing_session();
         let meta = tracing_session.meta_mut();
-        if meta.portal_call_depth <= 0 || meta.framestack.frames.len() < 2 {
+        if meta.portal_call_depth.get() <= 0 || meta.framestack.frames.len() < 2 {
             return;
         }
         // `popframe(leave_portal_frame=False)`: tracing may be parked in

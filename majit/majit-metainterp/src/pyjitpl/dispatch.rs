@@ -9889,11 +9889,11 @@ mod tests {
         let portal = Arc::new(builder.finish());
         portal.set_jitdriver_sd(0);
         let mut meta = crate::pyjitpl::MetaInterp::<()>::new(0);
-        meta.portal_call_depth = -1;
+        meta.portal_call_depth.set(-1);
         meta.newframe(portal, None);
-        assert_eq!(meta.portal_call_depth, 0);
+        assert_eq!(meta.portal_call_depth.get(), 0);
         let mut frame = meta.framestack.pop().unwrap();
-        let depth = Rc::new(Cell::new(meta.portal_call_depth));
+        let depth = Rc::new(Cell::new(meta.portal_call_depth.get()));
         let mut ctx = TraceCtx::for_test(0);
         ctx.portal_call_depth_fn = Some(Box::new({
             let depth = depth.clone();

@@ -15236,7 +15236,7 @@ fn inlined_should_unroll_one_iteration(code: &pyre_interpreter::CodeObject) -> b
     };
     let mut tracing_session = driver.tracing_session();
     let meta = tracing_session.meta_mut();
-    if meta.portal_call_depth <= 0 {
+    if meta.portal_call_depth.get() <= 0 {
         return false;
     }
     let Some(frame) = meta.framestack.frames.last_mut() else {

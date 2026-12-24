@@ -20,7 +20,7 @@ pub use dispatch::{eval_binop_f, eval_binop_i, eval_float_cmp, eval_unary_f, eva
 pub use frame::{MIFrame, MIFrameStack};
 
 use majit_gc::rgil::GilCell;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::{
     Arc,
@@ -2747,7 +2747,7 @@ pub struct MetaInterp<M: Clone> {
     /// register storage can be reset by `MIFrame.setup` and reused by the next
     /// inlined call. The list belongs to one MetaInterp exactly as upstream's
     /// does; it is neither process-global nor thread-local.
-    pub free_frames_list: Vec<crate::pyjitpl::MIFrame>,
+    pub free_frames_list: RefCell<Vec<crate::pyjitpl::MIFrame>>,
 
     /// pyjitpl.py `MetaInterp.portal_call_depth = 0` (class
     /// attribute, instance-mutated).  Counts the nesting depth of
@@ -2757,7 +2757,7 @@ pub struct MetaInterp<M: Clone> {
     /// (pyjitpl.py).  Initialized to `-1` by
     /// `initialize_state_from_start` (pyjitpl.py) so the first
     /// portal frame brings it to `0`.
-    pub portal_call_depth: i32,
+    pub portal_call_depth: Cell<i32>,
 
     /// pyjitpl.py `self.call_ids = []`.
     ///
@@ -2766,7 +2766,7 @@ pub struct MetaInterp<M: Clone> {
     /// every time a portal frame is pushed.  `popframe` drops the top
     /// (pyjitpl.py `self.call_ids.pop()`).  Resume snapshots use
     /// the entries to identify which portal call a fail-arg belongs to.
-    pub call_ids: Vec<u64>,
+    pub call_ids: RefCell<Vec<u64>>,
 
     /// pyjitpl.py `self.portal_trace_positions = []`.
     ///
@@ -2788,12 +2788,14 @@ pub struct MetaInterp<M: Clone> {
     ///
     /// `arm_portal_trace_positions` re-arms it per trace; upstream instead
     /// builds one `MetaInterp` per tracing attempt.
-    pub portal_trace_positions: Option<
-        Vec<(
-            usize,
-            Option<PortalGreenKey>,
-            crate::recorder::TracePosition,
-        )>,
+    pub portal_trace_positions: RefCell<
+        Option<
+            Vec<(
+                usize,
+                Option<PortalGreenKey>,
+                crate::recorder::TracePosition,
+            )>,
+        >,
     >,
 
     /// pyjitpl.py `self.current_call_id = 0`.
@@ -2801,7 +2803,7 @@ pub struct MetaInterp<M: Clone> {
     /// Monotonically increasing counter that uniquely identifies each
     /// portal call.  Stamped onto `call_ids` by `newframe` and bumped
     /// after the entry (pyjitpl.py).
-    pub current_call_id: u64,
+    pub current_call_id: Cell<u64>,
 
     /// pyjitpl.py __init__ `self.last_exc_value = lltype.nullptr(rclass.OBJECT)`.
     ///
@@ -4390,7 +4392,7 @@ impl<M: Clone> MetaInterp<M> {
     /// single walker covers all in-progress trace states.
     pub fn walk_active_trace_refs(&mut self, mut visitor: impl FnMut(&mut GcRef)) {
         Self::walk_portal_and_aborted_greenkeys(
-            &mut self.portal_trace_positions,
+            self.portal_trace_positions.get_mut(),
             &mut self.aborted_tracing_greenkey,
             &mut visitor,
         );
@@ -4666,11 +4668,11 @@ impl<M: Clone> MetaInterp<M> {
             issubclass: Some(default_issubclass),
             staticdata,
             framestack: crate::pyjitpl::MIFrameStack::empty(),
-            free_frames_list: Vec::new(),
-            portal_call_depth: 0,
-            call_ids: Vec::new(),
-            current_call_id: 0,
-            portal_trace_positions: Some(Vec::new()),
+            free_frames_list: RefCell::new(Vec::new()),
+            portal_call_depth: Cell::new(0),
+            call_ids: RefCell::new(Vec::new()),
+            current_call_id: Cell::new(0),
+            portal_trace_positions: RefCell::new(Some(Vec::new())),
             last_exc_value: Cell::new(0),
             exc_resume: None,
             aborted_tracing_jitdriver: None,
@@ -7473,20 +7475,20 @@ impl<M: Clone> MetaInterp<M> {
     /// half that those sites run. Long-lived fields are not touched.
     fn begin_attempt(&mut self) {
         // pyjitpl.py MetaInterp.__init__
-        self.portal_trace_positions = Some(Vec::new());
-        self.free_frames_list.clear();
+        *self.portal_trace_positions.get_mut() = Some(Vec::new());
+        self.free_frames_list.get_mut().clear();
         self.last_exc_value.set(0);
         self.forced_virtualizable.set(0);
         self.partial_trace = None;
         self.retracing_from = None;
-        self.call_ids.clear();
-        self.current_call_id = 0;
+        self.call_ids.get_mut().clear();
+        self.current_call_id.set(0);
         self.box_names_memo.clear();
         self.aborted_tracing_jitdriver = None;
         self.aborted_tracing_greenkey = None;
         self.trace_length_at_last_tco = -1;
         // class attributes reset on a fresh instance
-        self.portal_call_depth = 0;
+        self.portal_call_depth.set(0);
         self.cancel_count = 0;
         self.exported_state = None;
         self.last_exc_box = None;
@@ -7573,11 +7575,13 @@ impl<M: Clone> MetaInterp<M> {
     }
 
     fn hook_portal_call_depth(p: *const ()) -> i32 {
-        unsafe { (*(p as *const Self)).portal_call_depth }
+        unsafe { (*(p as *const Self)).portal_call_depth.get() }
     }
 
     fn hook_adjust_portal_call_depth(p: *const (), delta: i32) {
-        unsafe { (*(p as *mut Self)).portal_call_depth += delta }
+        let meta = unsafe { &*(p as *const Self) };
+        meta.portal_call_depth
+            .set(meta.portal_call_depth.get() + delta);
     }
 
     fn hook_unique_id_for_greenkey(p: *const (), jd_no: usize, greenkey: &PortalGreenKey) -> u64 {
@@ -7585,7 +7589,14 @@ impl<M: Clone> MetaInterp<M> {
     }
 
     fn hook_current_call_id(p: *const ()) -> u64 {
-        unsafe { (*(p as *const Self)).call_ids.last().copied().unwrap_or(0) }
+        unsafe {
+            (*(p as *const Self))
+                .call_ids
+                .borrow()
+                .last()
+                .copied()
+                .unwrap_or(0)
+        }
     }
 
     fn hook_portal_trace_push(
@@ -7594,7 +7605,7 @@ impl<M: Clone> MetaInterp<M> {
         green_key: Option<PortalGreenKey>,
         pos: crate::recorder::TracePosition,
     ) {
-        unsafe { (*(p as *mut Self)).push_portal_trace_position(jd_no, green_key, pos) }
+        unsafe { (*(p as *const Self)).push_portal_trace_position(jd_no, green_key, pos) }
     }
 
     fn publish_trace_start(
@@ -17434,8 +17445,6 @@ impl<M: Clone> MetaInterp<M> {
         }
         self.arm_portal_trace_positions();
         let self_ptr = self as *const Self as *const ();
-        let positions_ptr = std::ptr::addr_of_mut!(self.portal_trace_positions) as *mut ();
-        let depth_ptr = std::ptr::addr_of_mut!(self.portal_call_depth);
         if let Some(ref mut ctx) = self.tracing {
             // After the ctx is in `self.tracing`, matching
             // `publish_trace_start`. Extra-area pointers name Trace
@@ -17444,10 +17453,12 @@ impl<M: Clone> MetaInterp<M> {
             ctx.attach_live_byte_recorder();
             ctx.portal_call_depth_fn = Some(Box::new(move || -> i32 {
                 let meta = unsafe { &*(self_ptr as *const Self) };
-                meta.portal_call_depth
+                meta.portal_call_depth.get()
             }));
-            ctx.portal_call_depth_adjust_fn = Some(Box::new(move |delta: i32| unsafe {
-                *depth_ptr += delta;
+            ctx.portal_call_depth_adjust_fn = Some(Box::new(move |delta: i32| {
+                let meta = unsafe { &*(self_ptr as *const Self) };
+                meta.portal_call_depth
+                    .set(meta.portal_call_depth.get() + delta);
             }));
             ctx.unique_id_for_greenkey_fn = Some(Box::new(move |jd_no, greenkey| {
                 let meta = unsafe { &*(self_ptr as *const Self) };
@@ -17455,10 +17466,11 @@ impl<M: Clone> MetaInterp<M> {
             }));
             ctx.current_call_id_fn = Some(Box::new(move || -> u64 {
                 let meta = unsafe { &*(self_ptr as *const Self) };
-                meta.call_ids.last().copied().unwrap_or(0)
+                meta.call_ids.borrow().last().copied().unwrap_or(0)
             }));
             ctx.portal_trace_push_fn = Some(Box::new(move |jd, key, pos| {
-                Self::push_portal_trace_position_into(positions_ptr, jd, key, pos);
+                let meta = unsafe { &*(self_ptr as *const Self) };
+                meta.push_portal_trace_position(jd, key, pos);
             }));
         }
         // pyjitpl.py `MetaInterp.__init__` binds the driver passed by the
@@ -17897,7 +17909,7 @@ impl<M: Clone> MetaInterp<M> {
     /// `rebuild_portal_framestack_from_resumedata` skip this.
     pub fn initialize_state_from_guard_failure(&mut self) {
         let _cc = crate::CriticalCodeGuard::enter();
-        self.portal_call_depth = -1;
+        self.portal_call_depth.set(-1);
     }
 
     /// `pyjitpl.py MetaInterp._handle_guard_failure`.
@@ -19239,7 +19251,8 @@ impl<M: Clone> MetaInterp<M> {
     /// log, so a trace that inlined nothing answers `None` and the caller
     /// falls through to `prepare_trace_segmenting`.
     pub fn find_biggest_function(&self) -> Option<(usize, PortalGreenKey)> {
-        let positions = self.portal_trace_positions.as_ref()?;
+        let positions = self.portal_trace_positions.borrow();
+        let positions = positions.as_ref()?;
         let mut start_stack: Vec<(usize, PortalGreenKey, usize)> = Vec::new();
         let mut max_size = 0isize;
         let mut max_key = None;
@@ -19290,13 +19303,13 @@ impl<M: Clone> MetaInterp<M> {
     /// previous traces — whose `_pos` cursors index a different recorder —
     /// and `blackhole_if_trace_too_long`'s `= None` would retire it for the
     /// rest of the process after the first overflow.
-    fn arm_portal_trace_positions(&mut self) {
-        self.portal_trace_positions = Some(Vec::new());
+    fn arm_portal_trace_positions(&self) {
+        *self.portal_trace_positions.borrow_mut() = Some(Vec::new());
     }
 
     /// pyjitpl.py `self.portal_trace_positions = None`.
-    pub fn retire_portal_trace_positions(&mut self) {
-        self.portal_trace_positions = None;
+    pub fn retire_portal_trace_positions(&self) {
+        *self.portal_trace_positions.borrow_mut() = None;
     }
 
     /// pyjitpl.py `initialize_state_from_start` frame half:
@@ -19320,11 +19333,11 @@ impl<M: Clone> MetaInterp<M> {
         original_boxes: &[(crate::jitcode::JitArgKind, OpRef, i64)],
     ) {
         // pyjitpl.py `initialize_state_from_start`: self.portal_call_depth = -1 # always one portal around
-        self.portal_call_depth = -1;
+        self.portal_call_depth.set(-1);
         // pyjitpl.py `initialize_state_from_start`: self.framestack = []
         self.framestack = crate::pyjitpl::MIFrameStack::empty();
-        self.call_ids.clear();
-        self.current_call_id = 0;
+        self.call_ids.get_mut().clear();
+        self.current_call_id.set(0);
         let pins = crate::trace_ctx::TraceCtx::pin_argbox_ref_roots(original_boxes);
         // pyjitpl.py: f = self.newframe(self.jitdriver_sd.mainjitcode)
         let _ = self.newframe(mainjitcode, None);
@@ -19336,7 +19349,7 @@ impl<M: Clone> MetaInterp<M> {
             ctx.stamp_argboxes(&original_boxes);
         }
         // pyjitpl.py `initialize_state_from_start`: assert self.portal_call_depth == 0
-        debug_assert_eq!(self.portal_call_depth, 0);
+        debug_assert_eq!(self.portal_call_depth.get(), 0);
     }
 
     /// resume.py `rebuild_from_resumedata`: `newframe(jitcode)` per encoded
@@ -19353,10 +19366,10 @@ impl<M: Clone> MetaInterp<M> {
         mainjitcode: std::sync::Arc<crate::jitcode::JitCode>,
         resume_pcs: &[i32],
     ) {
-        self.portal_call_depth = -1;
+        self.portal_call_depth.set(-1);
         self.framestack = crate::pyjitpl::MIFrameStack::empty();
-        self.call_ids.clear();
-        self.current_call_id = 0;
+        self.call_ids.get_mut().clear();
+        self.current_call_id.set(0);
         let count = resume_pcs.len().max(1);
         for i in 0..count {
             let frame_index = self.newframe(mainjitcode.clone(), None);
@@ -19422,7 +19435,7 @@ impl<M: Clone> MetaInterp<M> {
         ));
         ctx.portal_call_depth_fn = Some(Box::new(move || -> i32 {
             let meta = unsafe { &*(self_ptr as *const Self) };
-            meta.portal_call_depth
+            meta.portal_call_depth.get()
         }));
     }
 
@@ -19520,10 +19533,10 @@ impl<M: Clone> MetaInterp<M> {
         // `rebuild_from_resumedata`: `jitcode = staticdata.jitcodes[jitcode_pos]`,
         // then `newframe(jitcode)` and `setup_resume_at_op(pc)`. Each section
         // carries its own jitcode.
-        self.portal_call_depth = -1;
+        self.portal_call_depth.set(-1);
         self.framestack = crate::pyjitpl::MIFrameStack::empty();
-        self.call_ids.clear();
-        self.current_call_id = 0;
+        self.call_ids.get_mut().clear();
+        self.current_call_id.set(0);
         let jitcodes = std::sync::Arc::clone(&self.staticdata);
         let staticdata = std::sync::Arc::clone(&self.staticdata);
         let resume_owned = self
@@ -19950,40 +19963,14 @@ impl<M: Clone> MetaInterp<M> {
     /// both kinds alike, which keeps what remains internally consistent — the
     /// closing entry of a frame whose opening entry was dropped would not be.
     pub fn push_portal_trace_position(
-        &mut self,
+        &self,
         jd_no: usize,
         green_key: Option<PortalGreenKey>,
         pos: crate::recorder::TracePosition,
     ) {
-        Self::push_portal_trace_position_into(
-            std::ptr::addr_of_mut!(self.portal_trace_positions) as *mut (),
-            jd_no,
-            green_key,
-            pos,
-        );
-    }
-
-    /// Append `(jd_no, green_key, pos)` when the log is armed (`Some`).
-    fn push_portal_trace_position_into(
-        positions: *mut (),
-        jd_no: usize,
-        green_key: Option<PortalGreenKey>,
-        pos: crate::recorder::TracePosition,
-    ) {
-        let positions = unsafe {
-            &mut *(positions
-                as *mut Option<
-                    Vec<(
-                        usize,
-                        Option<PortalGreenKey>,
-                        crate::recorder::TracePosition,
-                    )>,
-                >)
-        };
-        let Some(positions) = positions.as_mut() else {
-            return;
-        };
-        positions.push((jd_no, green_key, pos));
+        if let Some(positions) = self.portal_trace_positions.borrow_mut().as_mut() {
+            positions.push((jd_no, green_key, pos));
+        }
     }
 
     /// pyjitpl.py `MetaInterp.newframe(jitcode, greenkey)`.
@@ -20032,16 +20019,16 @@ impl<M: Clone> MetaInterp<M> {
         };
         // pyjitpl.py:2433: if jitcode.jitdriver_sd: portal_call_depth += 1
         if let Some(jd_no) = jitcode.jitdriver_sd() {
-            self.portal_call_depth += 1;
+            self.portal_call_depth.set(self.portal_call_depth.get() + 1);
             // pyjitpl.py:2435: self.call_ids.append(self.current_call_id)
-            self.call_ids.push(self.current_call_id);
+            self.call_ids.borrow_mut().push(self.current_call_id.get());
             // pyjitpl.py: unique_id = jitcode.jitdriver_sd.warmstate.get_unique_id(greenkey)
             //             enter_portal_frame(jitdriver_sd.index, unique_id)
             if let Some(gk) = greenkey.as_ref() {
                 self.enter_portal_frame(jd_no, self.unique_id_for_greenkey(jd_no, gk));
             }
             // pyjitpl.py:2442: self.current_call_id += 1
-            self.current_call_id += 1;
+            self.current_call_id.set(self.current_call_id.get() + 1);
         }
         reload_code(&mut greenkey);
         // pyjitpl.py:2443-2445: `if greenkey is not None and
@@ -20060,8 +20047,10 @@ impl<M: Clone> MetaInterp<M> {
                 .as_ref()
                 .or(self.compile_tracing.as_ref())
                 .map(|ctx| ctx.get_trace_position());
-            if let (Some(positions), Some(pos)) = (self.portal_trace_positions.as_mut(), pos) {
-                positions.push((jd_no, Some(gk.clone()), pos));
+            if let Some(pos) = pos {
+                if let Some(positions) = self.portal_trace_positions.borrow_mut().as_mut() {
+                    positions.push((jd_no, Some(gk.clone()), pos));
+                }
             }
         }
         reload_code(&mut greenkey);
@@ -20082,9 +20071,10 @@ impl<M: Clone> MetaInterp<M> {
         let inline_frame = greenkey.is_some();
         let portal_trace_logged = greenkey.is_some()
             && self.is_main_jitcode(&jitcode)
-            && self.portal_trace_positions.is_some();
+            && self.portal_trace_positions.borrow().is_some();
         // pyjitpl.py: reuse / allocate MIFrame, push onto framestack.
-        let mut frame = if let Some(mut frame) = self.free_frames_list.pop() {
+        let reused = self.free_frames_list.borrow_mut().pop();
+        let mut frame = if let Some(mut frame) = reused {
             frame.setup_reused(jitcode, 0, greenkey, self.tracing.as_deref_mut());
             frame
         } else {
@@ -20164,12 +20154,12 @@ impl<M: Clone> MetaInterp<M> {
         if let Some(mut frame) = self.framestack.pop() {
             // pyjitpl.py: jitdriver_sd → portal_call_depth/leave_portal_frame/call_ids.
             if let Some(jd_no) = frame.jitcode.jitdriver_sd() {
-                self.portal_call_depth -= 1;
+                self.portal_call_depth.set(self.portal_call_depth.get() - 1);
                 if leave_portal_frame {
                     self.leave_portal_frame(jd_no);
                 }
                 // pyjitpl.py:2469: self.call_ids.pop()
-                let _ = self.call_ids.pop();
+                let _ = self.call_ids.borrow_mut().pop();
             }
             // pyjitpl.py:2470-2472: `if frame.greenkey is not None and
             // self.is_main_jitcode(jitcode): self.portal_trace_positions.append(
@@ -20185,8 +20175,10 @@ impl<M: Clone> MetaInterp<M> {
                     .as_ref()
                     .or(self.compile_tracing.as_ref())
                     .map(|ctx| ctx.get_trace_position());
-                if let (Some(positions), Some(pos)) = (self.portal_trace_positions.as_mut(), pos) {
-                    positions.push((jd_no, None, pos));
+                if let Some(pos) = pos {
+                    if let Some(positions) = self.portal_trace_positions.borrow_mut().as_mut() {
+                        positions.push((jd_no, None, pos));
+                    }
                 }
             }
             // pyjitpl.py: frame.cleanup_registers().
@@ -20197,7 +20189,7 @@ impl<M: Clone> MetaInterp<M> {
             if frame.greenkey.is_some() {
                 self.leave_inline_frame();
             }
-            self.free_frames_list.push(frame);
+            self.free_frames_list.borrow_mut().push(frame);
         }
     }
 
@@ -27774,7 +27766,7 @@ mod metainterp_static_data_tests {
             Some(OpRef::int_op(7))
         );
         // pyjitpl.py initialize_original_boxes assert.
-        assert_eq!(meta.portal_call_depth, 0);
+        assert_eq!(meta.portal_call_depth.get(), 0);
     }
 
     #[test]
@@ -27830,8 +27822,8 @@ mod metainterp_static_data_tests {
             frame.ref_regs[2],
             Some(OpRef::input_arg_typed(1, majit_ir::Type::Ref))
         );
-        assert_eq!(meta.portal_call_depth, 0);
-        assert_eq!(meta.call_ids, vec![0]);
+        assert_eq!(meta.portal_call_depth.get(), 0);
+        assert_eq!(*meta.call_ids.borrow(), vec![0]);
     }
 
     #[test]
@@ -27844,9 +27836,9 @@ mod metainterp_static_data_tests {
         let mut meta = MetaInterp::<()>::new(10);
         meta.finish_setup_descrs_for_jitdrivers();
         meta.cancel_count = 3;
-        meta.portal_call_depth = 4;
-        meta.current_call_id = 9;
-        meta.call_ids = vec![1, 2];
+        meta.portal_call_depth.set(4);
+        meta.current_call_id.set(9);
+        *meta.call_ids.borrow_mut() = vec![1, 2];
         meta.last_exc_value.set(0xabc);
         meta.forced_virtualizable.set(0xdef);
         meta.single_pass_ref_scalar_values = Some(vec![0x111, 0x222]);
@@ -27861,9 +27853,9 @@ mod metainterp_static_data_tests {
         meta.begin_attempt();
 
         assert_eq!(meta.cancel_count, 0);
-        assert_eq!(meta.portal_call_depth, 0);
-        assert_eq!(meta.current_call_id, 0);
-        assert!(meta.call_ids.is_empty());
+        assert_eq!(meta.portal_call_depth.get(), 0);
+        assert_eq!(meta.current_call_id.get(), 0);
+        assert!(meta.call_ids.borrow().is_empty());
         assert_eq!(meta.last_exc_value.get(), 0);
         assert_eq!(meta.forced_virtualizable.get(), 0);
         assert!(!meta.ovf_flag);
@@ -27871,6 +27863,7 @@ mod metainterp_static_data_tests {
         assert!(meta.framestack.is_empty());
         assert!(
             meta.portal_trace_positions
+                .borrow()
                 .as_ref()
                 .is_some_and(|p| p.is_empty())
         );
@@ -28062,27 +28055,27 @@ mod metainterp_static_data_tests {
 
         let mut meta = MetaInterp::<()>::new(0);
         meta.finish_setup_descrs_for_jitdrivers();
-        let initial = meta.portal_call_depth;
+        let initial = meta.portal_call_depth.get();
 
         // Push a non-portal frame: counter unchanged.
         let plain = std::sync::Arc::new(JitCodeBuilder::new().finish());
         meta.perform_call(plain, &[], None).unwrap_err();
-        assert_eq!(meta.portal_call_depth, initial);
+        assert_eq!(meta.portal_call_depth.get(), initial);
 
         // Push a portal frame on top: counter += 1.
         let mut portal = JitCodeBuilder::new().finish();
         portal.replace_jitdriver_sd(Some(0));
         let portal = std::sync::Arc::new(portal);
         meta.perform_call(portal, &[], None).unwrap_err();
-        assert_eq!(meta.portal_call_depth, initial + 1);
+        assert_eq!(meta.portal_call_depth.get(), initial + 1);
 
         // popframe drops the portal frame: counter -= 1.
         meta.popframe(true);
-        assert_eq!(meta.portal_call_depth, initial);
+        assert_eq!(meta.portal_call_depth.get(), initial);
 
         // popframe drops the non-portal frame: counter unchanged.
         meta.popframe(true);
-        assert_eq!(meta.portal_call_depth, initial);
+        assert_eq!(meta.portal_call_depth.get(), initial);
     }
 
     /// Tiny CallDescr stub for `_build_allboxes` tests.
@@ -31936,21 +31929,25 @@ mod metainterp_static_data_tests {
         // Push portal: current_call_id stamped onto call_ids, then
         // current_call_id bumps.
         meta.perform_call(portal.clone(), &[], None).unwrap_err();
-        assert_eq!(meta.call_ids, vec![0]);
-        assert_eq!(meta.current_call_id, 1);
+        assert_eq!(*meta.call_ids.borrow(), vec![0]);
+        assert_eq!(meta.current_call_id.get(), 1);
 
         // Push another portal frame: stamps the new id.
         meta.perform_call(portal.clone(), &[], None).unwrap_err();
-        assert_eq!(meta.call_ids, vec![0, 1]);
-        assert_eq!(meta.current_call_id, 2);
+        assert_eq!(*meta.call_ids.borrow(), vec![0, 1]);
+        assert_eq!(meta.current_call_id.get(), 2);
 
         // popframe drops the top entry.
         meta.popframe(true);
-        assert_eq!(meta.call_ids, vec![0]);
-        assert_eq!(meta.current_call_id, 2, "current_call_id is monotonic");
+        assert_eq!(*meta.call_ids.borrow(), vec![0]);
+        assert_eq!(
+            meta.current_call_id.get(),
+            2,
+            "current_call_id is monotonic"
+        );
 
         meta.popframe(true);
-        assert!(meta.call_ids.is_empty());
+        assert!(meta.call_ids.borrow().is_empty());
     }
 
     #[test]
@@ -31963,12 +31960,12 @@ mod metainterp_static_data_tests {
         let plain = std::sync::Arc::new(JitCodeBuilder::new().finish());
 
         meta.perform_call(plain.clone(), &[], None).unwrap_err();
-        assert!(meta.call_ids.is_empty());
-        assert_eq!(meta.current_call_id, 0);
+        assert!(meta.call_ids.borrow().is_empty());
+        assert_eq!(meta.current_call_id.get(), 0);
 
         meta.popframe(true);
-        assert!(meta.call_ids.is_empty());
-        assert_eq!(meta.current_call_id, 0);
+        assert!(meta.call_ids.borrow().is_empty());
+        assert_eq!(meta.current_call_id.get(), 0);
     }
 
     #[test]
@@ -31984,9 +31981,9 @@ mod metainterp_static_data_tests {
         let mut meta = MetaInterp::<()>::new(0);
         meta.finish_setup_descrs_for_jitdrivers();
         // Pre-pollute the counter to verify the reset.
-        meta.portal_call_depth = 42;
+        meta.portal_call_depth.set(42);
         meta.initialize_state_from_start(mainjitcode, &[]);
-        assert_eq!(meta.portal_call_depth, 0);
+        assert_eq!(meta.portal_call_depth.get(), 0);
     }
 
     #[test]
@@ -32088,7 +32085,7 @@ mod metainterp_static_data_tests {
         );
 
         // JitCodeMachine forwards into the same MetaInterp log.
-        meta.portal_trace_positions = Some(Vec::new());
+        *meta.portal_trace_positions.borrow_mut() = Some(Vec::new());
         let start = meta.trace_ctx().expect("tracing").get_trace_position();
         meta.tracing.as_ref().unwrap().push_portal_trace_event(
             jd_no,
@@ -32108,7 +32105,7 @@ mod metainterp_static_data_tests {
 
         // pyjitpl.py `self.portal_trace_positions = None` — after the
         // abort boundary nothing is logged and nothing is found.
-        meta.portal_trace_positions = None;
+        *meta.portal_trace_positions.borrow_mut() = None;
         meta.push_portal_trace_position(jd_no, Some(portal_gk(0xF00D)), end);
         assert_eq!(meta.find_biggest_function(), None);
     }
@@ -32334,18 +32331,22 @@ mod metainterp_static_data_tests {
             .unwrap_err();
         assert_eq!(
             meta.portal_trace_positions
+                .borrow()
                 .as_ref()
                 .expect("portal_trace_positions must be Some")
                 .len(),
             1
         );
-        let entry = &meta.portal_trace_positions.as_ref().unwrap()[0];
-        assert_eq!(entry.0, idx);
-        assert_eq!(entry.1, Some((hash, typed)));
+        {
+            let positions = meta.portal_trace_positions.borrow();
+            let entry = &positions.as_ref().unwrap()[0];
+            assert_eq!(entry.0, idx);
+            assert_eq!(entry.1, Some((hash, typed)));
+        }
 
         meta.popframe(true);
-        let positions = meta
-            .portal_trace_positions
+        let positions = meta.portal_trace_positions.borrow();
+        let positions = positions
             .as_ref()
             .expect("portal_trace_positions must still be Some");
         assert_eq!(positions.len(), 2);
@@ -32365,13 +32366,13 @@ mod metainterp_static_data_tests {
         meta.compile_tracing = meta.tracing.take();
         meta.newframe(jc, Some(portal_gk(0x4e41)));
         assert_eq!(
-            meta.portal_trace_positions.as_ref().map(Vec::len),
+            meta.portal_trace_positions.borrow().as_ref().map(Vec::len),
             Some(1),
             "newframe appends using compile_tracing when tracing is parked"
         );
         meta.popframe(true);
         assert_eq!(
-            meta.portal_trace_positions.as_ref().map(Vec::len),
+            meta.portal_trace_positions.borrow().as_ref().map(Vec::len),
             Some(2),
             "popframe closes the parked-history frame"
         );
@@ -32421,6 +32422,7 @@ mod metainterp_static_data_tests {
             .unwrap_err();
         assert!(
             meta.portal_trace_positions
+                .borrow()
                 .as_ref()
                 .expect("Some")
                 .is_empty(),
@@ -32847,18 +32849,22 @@ mod metainterp_static_data_tests {
         let (mut meta, jc) = meta_with_recursive_portal();
         // The state `blackhole_trace_too_long_slow` leaves behind: this
         // MetaInterp already overflowed one trace and retired its log.
-        meta.portal_trace_positions = None;
+        *meta.portal_trace_positions.borrow_mut() = None;
 
         start_tracing(&mut meta);
         assert_eq!(
-            meta.portal_trace_positions.as_ref().map(Vec::len),
+            meta.portal_trace_positions.borrow().as_ref().map(Vec::len),
             Some(0),
             "the next trace starts from an empty log, not from None"
         );
         meta.perform_call(jc, &[], Some(portal_gk(0xa11)))
             .unwrap_err();
         assert_eq!(
-            meta.portal_trace_positions.as_ref().expect("Some").len(),
+            meta.portal_trace_positions
+                .borrow()
+                .as_ref()
+                .expect("Some")
+                .len(),
             1,
             "and newframe records into it again"
         );
@@ -34150,7 +34156,8 @@ mod tests {
         trace_ctx.live_portal_greens = Some(bank);
         let pos = trace_ctx.get_trace_position();
         meta.tracing = Some(Box::new(trace_ctx));
-        meta.portal_trace_positions = Some(vec![(0, Some((key.get_uhash(), key.clone())), pos)]);
+        *meta.portal_trace_positions.borrow_mut() =
+            Some(vec![(0, Some((key.get_uhash(), key.clone())), pos)]);
         meta.aborted_tracing_greenkey = Some((key.get_uhash(), key.clone()));
 
         let mut b = crate::jitcode::JitCodeBuilder::default();
@@ -34174,7 +34181,7 @@ mod tests {
         );
 
         assert_eq!(
-            meta.portal_trace_positions.as_ref().unwrap()[0]
+            meta.portal_trace_positions.borrow().as_ref().unwrap()[0]
                 .1
                 .as_ref()
                 .unwrap()

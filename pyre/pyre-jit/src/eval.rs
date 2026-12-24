@@ -24581,7 +24581,7 @@ mod tests {
         assert!(driver.cell_is_tracing(outer));
         assert!(!driver.cell_is_tracing(inner));
         driver.meta_interp().last_exc_value.set(0xA000);
-        driver.tracing_session().meta_mut().portal_call_depth = 3;
+        driver.tracing_session().meta_mut().portal_call_depth.set(3);
 
         {
             let mut driver = NestedTraceGuard::enter(driver);
@@ -24612,7 +24612,7 @@ mod tests {
             assert!(driver.is_tracing());
             assert!(driver.cell_is_tracing(inner));
             driver.meta_interp().last_exc_value.set(0xDEAD);
-            driver.tracing_session().meta_mut().portal_call_depth = 9;
+            driver.tracing_session().meta_mut().portal_call_depth.set(9);
             driver.arm_close_on_drop();
         }
 
@@ -24626,7 +24626,7 @@ mod tests {
             "inner close_bound_reached_attempt clears JC_TRACING"
         );
         assert_eq!(driver.meta_interp().last_exc_value.get(), 0xA000);
-        assert_eq!(driver.meta_interp().portal_call_depth, 3);
+        assert_eq!(driver.meta_interp().portal_call_depth.get(), 3);
     }
 
     /// Residual wrote a new `debugdata` onto the live frame while the outer

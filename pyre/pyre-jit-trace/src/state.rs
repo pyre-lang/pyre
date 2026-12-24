@@ -5691,19 +5691,19 @@ pub(crate) fn note_resume_inline_frames_to_depth(target_depth: i32) -> usize {
     let Some(jitcode) = crate::jitcode_runtime::get_runtime_jitcode_by_index(index) else {
         return 0;
     };
-    if meta.call_ids.is_empty() {
+    if meta.call_ids.borrow().is_empty() {
         // `begin_attempt` / a rebuild of no-sd bodies left a depth number
         // that did not come from a portal `newframe`. Restart from
         // `initialize_state_from_guard_failure`'s -1 so the first newframe
         // is the root (depth 0) and the next is the inlined callee.
-        meta.portal_call_depth = -1;
+        meta.portal_call_depth.set(-1);
     }
     let mut opened = 0usize;
-    while meta.portal_call_depth < target_depth {
-        let before = meta.portal_call_depth;
+    while meta.portal_call_depth.get() < target_depth {
+        let before = meta.portal_call_depth.get();
         meta.newframe(jitcode.clone(), None);
         opened += 1;
-        if meta.portal_call_depth == before {
+        if meta.portal_call_depth.get() == before {
             break;
         }
     }
@@ -5712,7 +5712,7 @@ pub(crate) fn note_resume_inline_frames_to_depth(target_depth: i32) -> usize {
 
 pub(crate) fn portal_call_depth() -> i32 {
     crate::driver::try_driver_pair()
-        .map(|(driver, _)| driver.meta_interp().portal_call_depth)
+        .map(|(driver, _)| driver.meta_interp().portal_call_depth.get())
         .unwrap_or(0)
 }
 
@@ -15828,7 +15828,7 @@ mod tests {
             assert!(matches!(action, BackEdgeAction::StartedTracing));
             assert_eq!(meta.active_jitdriver_sd, Some(idx1));
             assert!(
-                meta.portal_trace_positions.is_some(),
+                meta.portal_trace_positions.borrow().is_some(),
                 "bound_reached arms portal_trace_positions"
             );
 
@@ -16052,7 +16052,7 @@ mod tests {
             assert!(matches!(action, BackEdgeAction::StartedTracing));
             assert_eq!(meta.active_jitdriver_sd, Some(idx0));
             assert!(
-                meta.portal_trace_positions.is_some(),
+                meta.portal_trace_positions.borrow().is_some(),
                 "bound_reached arms portal_trace_positions"
             );
 
