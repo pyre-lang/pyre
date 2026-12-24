@@ -2099,10 +2099,13 @@ pub struct TraceAttempt<S: JitState> {
     /// pyjitpl.py reached_loop_header direct compile_trace parity.
     /// The frontend decides whether to call compile_trace(); the driver only
     /// consumes the successful result and switches back to compiled code.
-    pub compile_trace_success: bool,
+    ///
+    /// A cell: the walker sets it from inside a trace function, while the
+    /// [`TracingSession`] that called the function is open.
+    pub compile_trace_success: std::cell::Cell<bool>,
     /// pyjitpl.py `raise_continue_running_normally` payload for a
     /// successful close-loop edge.
-    pub continue_running_normally_payload: Option<(Vec<Value>, Option<usize>)>,
+    pub continue_running_normally_payload: std::cell::Cell<Option<(Vec<Value>, Option<usize>)>>,
     /// Whether the live bridge trace was entered at a guard's own jitcode
     /// position rather than at a merge point the blackhole walked to.
     ///
@@ -2135,6 +2138,8 @@ pub struct TraceAttempt<S: JitState> {
     /// Pushed by [`JitDriver::park_nested_trace`]; popped by
     /// [`JitDriver::restore_nested_trace`]. A base attempt is false.
     nested: bool,
+    /// Where the [`TracingSession`] that is open on this attempt was made.
+    session_open: std::cell::Cell<Option<&'static std::panic::Location<'static>>>,
     pub prev_live: *mut TraceAttempt<S>,
     pub next_live: *mut TraceAttempt<S>,
     live_head: *mut *mut TraceAttempt<S>,
@@ -2372,13 +2377,14 @@ impl<S: JitState> TraceAttempt<S> {
             },
             meta,
             sym: None,
-            compile_trace_success: false,
-            continue_running_normally_payload: None,
+            compile_trace_success: std::cell::Cell::new(false),
+            continue_running_normally_payload: std::cell::Cell::new(None),
             bridge_entered_at_guard_resume: false,
             resume_data_result: None,
             last_bridge_is_exception_guard: false,
             bridge_attempt_declined: false,
             nested: false,
+            session_open: std::cell::Cell::new(None),
             prev_live: std::ptr::null_mut(),
             next_live: std::ptr::null_mut(),
             live_head,
@@ -2522,20 +2528,27 @@ impl<S: JitState> JitDriver<S> {
 
     /// The token this thread's tracing methods run on.
     ///
-    /// Make one per operation and never use the borrows of two at once.
-    /// Nothing checks that: the borrow checker keeps the attempt borrows of one
-    /// session apart, but `&self` hands out as many sessions as it is asked
-    /// for, and all of them resolve the same attempt. The trace walker still
-    /// makes sessions of its own while its caller's attempt borrow is
-    /// suspended, so a run-time check would reject it.
+    /// One token at a time is open on an attempt; making a second one panics.
+    /// The borrow checker keeps the attempt borrows of one token apart, and
+    /// this check extends that to the tokens `&self` hands out.
     ///
     /// An operation that runs guest code can enter a nested portal, whose
     /// operations make sessions of their own below it on the stack. A
     /// frontend that traces there parks the enclosing attempt first
     /// ([`Self::park_nested_trace`]), so the two resolve different attempts.
     #[inline(always)]
+    #[track_caller]
     pub fn tracing_session(&self) -> TracingSession<'_, S> {
-        TracingSession { driver: self }
+        let attempt = self.ensure_attempt();
+        let caller = std::panic::Location::caller();
+        // SAFETY: `ensure_attempt` returns this thread's live attempt.
+        if let Some(open) = unsafe { (*attempt).session_open.replace(Some(caller)) } {
+            second_tracing_session(open, caller);
+        }
+        TracingSession {
+            driver: self,
+            attempt: unsafe { std::ptr::NonNull::new_unchecked(attempt) },
+        }
     }
 
     fn live_head_ptr(&self) -> *mut *mut TraceAttempt<S> {
@@ -2657,13 +2670,15 @@ impl<S: JitState> JitDriver<S> {
                 return;
             }
             unsafe {
+                assert_no_tracing_session(own);
                 splice_out_of_thread_chain(own as *mut AttemptHeader);
                 release_one_trace_attempt::<S>(own as *mut AttemptHeader);
             }
         }
     }
 
-    /// Drop this thread's base attempt when it holds no recorder.
+    /// Drop this thread's base attempt when it holds no recorder and no
+    /// [`TracingSession`] is open on it.
     ///
     /// `warmstate.py bound_reached` / `compile.py
     /// _trace_and_compile_from_bridge` drop the MetaInterp local when the
@@ -2681,6 +2696,7 @@ impl<S: JitState> JitDriver<S> {
         }
         let drop = unsafe {
             !(*current).nested
+                && (*current).session_open.get().is_none()
                 && (*current).meta.tracing.is_none()
                 && !(*current).meta.has_live_metainterp_attempt()
         };
@@ -2723,6 +2739,7 @@ impl<S: JitState> JitDriver<S> {
             return;
         }
         unsafe {
+            assert_no_tracing_session(current);
             splice_out_of_thread_chain(current as *mut AttemptHeader);
             release_one_trace_attempt::<S>(current as *mut AttemptHeader);
         }
@@ -2740,8 +2757,26 @@ impl<S: JitState> JitDriver<S> {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn second_tracing_session(open: &std::panic::Location<'_>, second: &std::panic::Location<'_>) -> ! {
+    panic!("tracing session made at {second} while the one made at {open} is open");
+}
+
+/// An attempt is freed only after the session open on it has ended.
+///
+/// # Safety
+///
+/// `attempt` is live.
+#[track_caller]
+unsafe fn assert_no_tracing_session<S: JitState>(attempt: *mut TraceAttempt<S>) {
+    if let Some(open) = unsafe { (*attempt).session_open.get() } {
+        panic!("trace attempt freed while the session made at {open} is open");
+    }
+}
+
 /// The trace this thread is recording, as the token its methods run on.
-/// Exclusive use is the caller's duty, see [`JitDriver::tracing_session`].
+/// At most one is open on an attempt, see [`JitDriver::tracing_session`].
 ///
 /// `compile.py _trace_and_compile_from_bridge` and `warmstate.py
 /// bound_reached` create a `MetaInterp` local, and `pyjitpl.py`
@@ -2755,25 +2790,34 @@ impl<S: JitState> JitDriver<S> {
 /// `MetaInterp` holds.
 pub struct TracingSession<'d, S: JitState> {
     driver: &'d JitDriver<S>,
+    /// The thread's attempt when the session was made. The functions that
+    /// free an attempt refuse one with an open session.
+    attempt: std::ptr::NonNull<TraceAttempt<S>>,
+}
+
+impl<S: JitState> Drop for TracingSession<'_, S> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        // SAFETY: the attempt outlives the session, see `Self::attempt`.
+        unsafe { (*self.attempt.as_ptr()).session_open.set(None) };
+    }
 }
 
 impl<S: JitState> TracingSession<'_, S> {
-    /// This thread's current attempt. Resolved on every call: a nested park
-    /// or [`JitDriver::drop_idle_base_attempt`] can change it in between.
+    /// The attempt this session is open on.
     #[inline(always)]
     fn attempt(&self) -> &TraceAttempt<S> {
-        // SAFETY: `ensure_attempt` returns this thread's live attempt. The
-        // borrow is tied to the session, so `attempt_mut` cannot overlap it.
-        unsafe { &*self.driver.ensure_attempt() }
+        // SAFETY: the attempt is live while the session is. The borrow is
+        // tied to the session, so `attempt_mut` cannot overlap it.
+        unsafe { self.attempt.as_ref() }
     }
 
     /// Mutable counterpart of [`Self::attempt`].
     #[inline(always)]
     fn attempt_mut(&mut self) -> &mut TraceAttempt<S> {
-        // SAFETY: as in `attempt`, with the session borrowed exclusively. That
-        // no other session borrows the same attempt is the caller contract
-        // stated at `JitDriver::tracing_session`.
-        unsafe { &mut *self.driver.ensure_attempt() }
+        // SAFETY: as in `attempt`, with the session borrowed exclusively. No
+        // other session is open on the attempt.
+        unsafe { self.attempt.as_mut() }
     }
 
     /// The attempt's MetaInterp (`warmstate.py bound_reached` constructs one
@@ -2792,10 +2836,8 @@ impl<S: JitState> TracingSession<'_, S> {
         &mut TraceAttempt<S>,
         Option<&dyn crate::resume::BlackholeAllocator>,
     ) {
-        let ptr = self.driver.ensure_attempt();
         let allocator = self.driver.blackhole_allocator();
-        // SAFETY: as in `attempt_mut`.
-        (unsafe { &mut *ptr }, allocator)
+        (self.attempt_mut(), allocator)
     }
 }
 
@@ -4070,7 +4112,7 @@ impl<S: JitState> JitDriver<S> {
         if ptr.is_null() {
             return false;
         }
-        unsafe { (*ptr).meta.has_live_metainterp_attempt() }
+        unsafe { (*ptr).session_open.get().is_some() || (*ptr).meta.has_live_metainterp_attempt() }
     }
 
     /// warmstate.py `cell.flags & JC_TRACING` for this green key.
@@ -5088,7 +5130,7 @@ impl<S: JitState> JitDriver<S> {
             (*ptr).meta.single_pass_scalar_values = None;
             (*ptr).meta.single_pass_ref_scalar_values = None;
             (*ptr).meta.single_pass_virt_array_values = None;
-            (*ptr).continue_running_normally_payload = None;
+            (*ptr).continue_running_normally_payload.set(None);
         }
     }
 
@@ -5464,8 +5506,11 @@ impl<S: JitState> JitDriver<S> {
             session.attempt_mut().meta.abort_trace(permanent);
             session.attempt_mut().sym = None;
             session.attempt_mut().meta.clear_trace_session();
-            session.attempt_mut().compile_trace_success = false;
-            session.attempt_mut().continue_running_normally_payload = None;
+            session.attempt().compile_trace_success.set(false);
+            session
+                .attempt()
+                .continue_running_normally_payload
+                .set(None);
         }
     }
 
@@ -5482,9 +5527,9 @@ impl<S: JitState> JitDriver<S> {
     /// tracing immediately, switch into compiled code on next iteration.
     pub fn note_compile_trace_success(&self) {
         crate::debug::log_one("jit-summary", "compile-trace: note success");
-        let mut session = self.tracing_session();
-        session.attempt_mut().compile_trace_success = true;
-        session.attempt_mut().continue_running_normally_payload = None;
+        let attempt = self.attempt();
+        attempt.compile_trace_success.set(true);
+        attempt.continue_running_normally_payload.set(None);
     }
 }
 
@@ -5494,9 +5539,10 @@ impl<S: JitState> TracingSession<'_, S> {
         values: Option<Vec<Value>>,
         restart_pc: Option<usize>,
     ) {
-        self.attempt_mut().compile_trace_success = true;
-        self.attempt_mut().continue_running_normally_payload =
-            values.map(|values| (values, restart_pc));
+        self.attempt().compile_trace_success.set(true);
+        self.attempt()
+            .continue_running_normally_payload
+            .set(values.map(|values| (values, restart_pc)));
     }
 
     /// A `compile_loop` that gave up after taking the trace ctx leaves no
@@ -5529,18 +5575,15 @@ impl<S: JitState> TracingSession<'_, S> {
 
 impl<S: JitState> JitDriver<S> {
     pub fn compile_trace_success_pending(&self) -> bool {
-        self.attempt().compile_trace_success
+        self.attempt().compile_trace_success.get()
     }
 
     fn take_compile_trace_success(&self) -> bool {
-        std::mem::take(&mut self.tracing_session().attempt_mut().compile_trace_success)
+        self.attempt().compile_trace_success.take()
     }
 
     fn take_continue_running_normally_payload(&self) -> Option<(Vec<Value>, Option<usize>)> {
-        self.tracing_session()
-            .attempt_mut()
-            .continue_running_normally_payload
-            .take()
+        self.attempt().continue_running_normally_payload.take()
     }
 
     /// Tracing hook — call at the top of the dispatch loop.
@@ -5670,8 +5713,8 @@ impl<S: JitState> TracingSession<'_, S> {
                     self.attempt_mut().meta.clear_pending_abort();
                     self.attempt_mut().sym = None;
                     self.attempt_mut().meta.clear_trace_session();
-                    self.attempt_mut().compile_trace_success = true;
-                    self.attempt_mut().continue_running_normally_payload = None;
+                    self.attempt().compile_trace_success.set(true);
+                    self.attempt().continue_running_normally_payload.set(None);
                     return;
                 }
                 TraceAction::CloseLoop => {
@@ -8450,8 +8493,10 @@ impl<S: JitState> TracingSession<'_, S> {
             // which is the other consumer of this flag. Leave it standing and
             // the next interpreter merge point would treat a later visit as a
             // successful compile_trace (`raise_if_successful`).
-            self.attempt_mut().compile_trace_success = false;
-            self.attempt_mut().continue_running_normally_payload = None;
+            self.attempt_mut().compile_trace_success.set(false);
+            self.attempt_mut()
+                .continue_running_normally_payload
+                .set(None);
             self.driver.writeback_scalar_state_fields(state);
             self.driver.writeback_ref_scalar_state_fields(state);
             self.driver.writeback_virt_array_state_fields(state);
@@ -8515,7 +8560,7 @@ impl<S: JitState> TracingSession<'_, S> {
             eprintln!(
                 "[bridge] no-handoff: compile_trace_success={} single_pass_finish={} \
                  interpret_abort={:?} entered={} → cancel from rebuilt framestack",
-                self.attempt().compile_trace_success,
+                self.attempt().compile_trace_success.get(),
                 self.attempt().meta.single_pass_finish,
                 self.attempt().meta.last_interpret_abort_reason,
                 entered,
@@ -15660,6 +15705,45 @@ mod tests {
         let o = unsafe { Box::from_raw(outer as *mut JitDriver<CountingDoorState>) };
         assert!(outer_attempt != 0);
         drop(o);
+    }
+
+    #[test]
+    fn a_second_tracing_session_on_one_attempt_panics() {
+        let _test_gil = crate::test_gil();
+        let driver = JitDriver::<CountingDoorState>::new(1);
+        drop(driver.tracing_session());
+        let session = driver.tracing_session();
+        let second = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(driver.tracing_session());
+        }));
+        assert!(second.is_err());
+        drop(session);
+        drop(driver.tracing_session());
+    }
+
+    /// The parked attempt keeps its session; the nested one opens its own.
+    #[test]
+    fn an_open_tracing_session_parks_with_its_attempt() {
+        let _test_gil = crate::test_gil();
+        let driver = JitDriver::<CountingDoorState>::new(1);
+        assert!(!driver.has_live_metainterp_attempt());
+        let mut outer = driver.tracing_session();
+        assert!(driver.has_live_metainterp_attempt());
+        outer.meta_mut().portal_call_depth.set(3);
+        driver.park_nested_trace();
+        let nested = driver.tracing_session();
+        assert_eq!(nested.attempt().meta.portal_call_depth.get(), 0);
+        let freed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: the call refuses to free the attempt `nested` is open on.
+            unsafe { driver.restore_nested_trace() };
+        }));
+        assert!(freed.is_err());
+        drop(nested);
+        // SAFETY: no reference into the nested attempt is left.
+        unsafe { driver.restore_nested_trace() };
+        // SAFETY: the base attempt is kept, because `outer` is open on it.
+        unsafe { driver.drop_idle_base_attempt() };
+        assert_eq!(outer.meta_mut().portal_call_depth.get(), 3);
     }
 
     /// `warmstate.py` `bound_reached` constructs a fresh MetaInterp. Nested

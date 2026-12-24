@@ -5772,14 +5772,16 @@ fn start_novable_bridge_session(
     }
     {
         let (driver, _) = crate::eval::driver_pair();
-        let mut tracing_session = driver.tracing_session();
-        let meta = tracing_session.meta_mut();
         // resume.py `rebuild_from_resumedata` does not restore the
         // suspended call; `pyjitpl.py make_result_of_lastop` does at
         // return. `interpret` writes through `return_*`, so copy a
         // matching `BC_INLINE_CALL` here — pypyjit's bytecode walk
         // never reaches this.
-        if !meta.wire_rebuilt_inline_framestack() {
+        let wired = driver
+            .tracing_session()
+            .meta_mut()
+            .wire_rebuilt_inline_framestack();
+        if !wired {
             abort_active_bridge_trace("inline framestack not wired");
             return None;
         }

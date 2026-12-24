@@ -7586,15 +7586,13 @@ unsafe extern "C" fn force_pyframe(frame: *mut pyre_interpreter::PyFrame) {
     unsafe {
         let mut traced_frame_escaped = false;
         let tracing_frame = if driver.has_live_metainterp_attempt() {
-            driver
-                .tracing_session()
-                .meta_mut()
-                .trace_ctx()
-                .and_then(|ctx| {
-                    traced_frame_escaped =
-                        pyre_jit_trace::jitcode_dispatch::flush_active_frame_escape(ctx, frame);
-                    ctx.virtualizable_heap_ptr()
-                })
+            // The walk that armed the frame is suspended below this residual
+            // call with its tracing session open, so only read its history.
+            driver.meta_interp().trace_ctx_ref().and_then(|ctx| {
+                traced_frame_escaped =
+                    pyre_jit_trace::jitcode_dispatch::flush_active_frame_escape(ctx, frame);
+                ctx.virtualizable_heap_ptr()
+            })
         } else {
             None
         };
@@ -10686,12 +10684,14 @@ fn drive_generatorentry_trace(
             if dbg {
                 eprintln!("[jd2] blackhole outcome={outcome:?}");
             }
+            drop(tracing_session);
             return genentry_result_from_blackhole(outcome);
         }
         meta.abort_trace(false);
         if dbg {
             eprintln!("[jd2] abort_trace");
         }
+        drop(tracing_session);
         let pycode = pyre_object::gc_roots::shadow_stack_get(pycode_slot);
         let w_gen = pyre_object::gc_roots::shadow_stack_get(gen_slot);
         let w_arg = if arg_was_null {
@@ -11573,6 +11573,7 @@ fn drive_tuple_hash_trace(
             match outcome {
                 majit_metainterp::CompileOutcome::Compiled { .. } => {
                     if let Some(live) = close_live {
+                        drop(tracing_session);
                         drop(driver);
                         let w_type = roots.get(base);
                         return raise_tuple_hash_continue_running_normally(&live, w_type);
@@ -11669,6 +11670,7 @@ fn drive_tuple_hash_trace(
                 // `warmstate.py bound_reached`'s `finally` clears `JC_TRACING`
                 // before `warmspot.py handle_jitexception` runs the
                 // continuation's `portal_ptr`.
+                drop(tracing_session);
                 drop(driver);
                 return Some(tuple_hash_result_from_blackhole(outcome));
             }
@@ -12641,6 +12643,7 @@ fn drive_unpack_iterable_trace(
             let greenkey_raw = roots.get(base);
             let w_iterator = roots.get(base + 1);
             let items = roots.get(base + 2);
+            drop(tracing_session);
             return Some(unpack_result_from_blackhole(
                 outcome,
                 greenkey_raw,
@@ -13329,6 +13332,7 @@ fn drive_list_extend_trace(
         // framestack). Clear leftover JIT exception TLS before
         // `warmspot.py handle_jitexception` re-enters the portal.
         meta.clear_exception();
+        drop(tracing_session);
         crate::call_jit::clear_residual_call_exception();
         majit_metainterp::blackhole::GUARD_EXC_VALUE.with(|c| c.set(0));
         pyre_interpreter::eval::set_in_flight_exception(pyre_object::PY_NULL);
@@ -13637,6 +13641,7 @@ fn drive_filter_trace(
         use majit_metainterp::jitexc::JitException;
         let bail_residual = meta.take_interpret_bail_residual();
         meta.clear_exception();
+        drop(tracing_session);
         crate::call_jit::clear_residual_call_exception();
         majit_metainterp::blackhole::GUARD_EXC_VALUE.with(|c| c.set(0));
         pyre_interpreter::eval::set_in_flight_exception(pyre_object::PY_NULL);
@@ -14290,6 +14295,7 @@ fn drive_unpack_into_trace(
     } else if let Some(outcome) = cancel_drain_tracing(meta, &drove) {
         use majit_metainterp::jitexc::JitException;
         meta.clear_exception();
+        drop(tracing_session);
         crate::call_jit::clear_residual_call_exception();
         majit_metainterp::blackhole::GUARD_EXC_VALUE.with(|c| c.set(0));
         pyre_interpreter::eval::set_in_flight_exception(pyre_object::PY_NULL);
@@ -14586,6 +14592,7 @@ fn drive_sortkey_trace(
             match outcome {
                 majit_metainterp::CompileOutcome::Compiled { .. } => {
                     if close_live.is_some() {
+                        drop(tracing_session);
                         drop(driver);
                         refresh_close_live(&mut close_live, &roots, live_base);
                         if let Some(live) = close_live {
