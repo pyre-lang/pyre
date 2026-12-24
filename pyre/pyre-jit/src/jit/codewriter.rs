@@ -14302,23 +14302,14 @@ impl CodeWriter {
                                 name_idx_const.clone(),
                                 py_pc as i64,
                             );
-                            current_state.stack.push(result_value.into());
-                            emit_pushvalue_ref!(
-                                current_depth,
-                                stack_base + current_depth,
-                                result_value.into(),
-                                py_pc
-                            );
-                            if attr.is_method() {
-                                // The walker records a `GuardClass` on the
-                                // attribute at this residual, after the push
-                                // above. `jtransform.py` `rewrite_op_hint`
-                                // puts `-live-` immediately before the op a
-                                // guard is recorded at. Without it the guard
-                                // resumes at the opcode start and re-reads the
-                                // pushed attribute as the receiver.
-                                emit_after_pops_live!(py_pc);
-                                let bound_value = emit_frontend_load_method_self(
+                            // `load_method` computes both slots before it
+                            // pushes either. A guard at the second call resumes
+                            // at the getattr's trailing `-live-`; a push in
+                            // between would separate the two, and the guard
+                            // would resume at the opcode start with the
+                            // receiver's slot already overwritten.
+                            let bound_value = attr.is_method().then(|| {
+                                emit_frontend_load_method_self(
                                     &mut graph,
                                     &current_block.block(),
                                     obj_value,
@@ -14326,7 +14317,16 @@ impl CodeWriter {
                                     w_code_arg,
                                     name_idx_const,
                                     py_pc as i64,
-                                );
+                                )
+                            });
+                            current_state.stack.push(result_value.into());
+                            emit_pushvalue_ref!(
+                                current_depth,
+                                stack_base + current_depth,
+                                result_value.into(),
+                                py_pc
+                            );
+                            if let Some(bound_value) = bound_value {
                                 current_state.stack.push(bound_value.into());
                                 emit_pushvalue_ref!(
                                     current_depth,
@@ -22709,6 +22709,41 @@ mod tests {
         assert_eq!(op.offset, 56);
         assert_eq!(op.args, vec![obj.into(), name.into(), value.into()]);
         assert_eq!(op.result, None);
+    }
+
+    /// The method form's second call takes its guards' resume point from the
+    /// `-live-` directly before it (`get_list_of_active_boxes` reads
+    /// `self.pc - SIZE_LIVE_OP`), so nothing is pushed between the two calls.
+    #[test]
+    fn load_attr_method_self_call_follows_a_live_marker() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        let load_method_self = crate::call_jit::bh_load_method_self_fn as *const () as i64;
+        let _ = pyre_interpreter::builtins::new_builtin_module_dict();
+        for source in [
+            "def f(x):\n    return x.pop()\n",
+            "def f(x):\n    try:\n        return x.pop()\n    except IndexError:\n        return x\n",
+        ] {
+            let code = first_nested_function_code(source);
+            let w_code = pyre_interpreter::box_code_constant(&code).unwrap();
+            let code = unsafe { &*(pyre_interpreter::w_code_get_ptr(w_code)) };
+            let pyjit = CodeWriter::new().transform_graph_to_jitcode(code).unwrap();
+            let bytes = &pyjit.jitcode.code;
+            let ops: Vec<_> = pyre_jit_trace::jitcode_runtime::decoded_ops(bytes).collect();
+            let calls: Vec<usize> = (0..ops.len())
+                .filter(|&i| {
+                    ops[i].key == "residual_call_ir_r/iIRd>r"
+                        && resolve_int_operand(
+                            bytes[ops[i].pc + 1] as usize,
+                            pyjit.jitcode.num_regs_i(),
+                            &pyjit.jitcode.constants_i,
+                            &[],
+                        ) == Some(load_method_self)
+                })
+                .collect();
+            assert_eq!(calls.len(), 1, "one method load in {source:?}");
+            let before = &ops[calls[0] - 1];
+            assert_eq!(before.opname, "live", "op before the call in {source:?}");
+        }
     }
 
     #[test]
