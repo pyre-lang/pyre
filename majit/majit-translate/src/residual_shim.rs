@@ -102,9 +102,9 @@ pub struct LlbcFnCatalogEntry {
     pub(crate) nullable_str_enum_args: Vec<Option<crate::front::mir::NullableStrEnum>>,
     /// Parallel to the signature inputs: [`tyref_packs_instance_bits`].
     pub(crate) args_pack_instance_bits: Vec<bool>,
-    /// [`tyref_packs_instance_bits`] of the result (`Ok` payload of a
+    /// [`result_lacks_instance_word`] of the result (`Ok` payload of a
     /// `Result`).
-    pub(crate) ret_packs_instance_bits: bool,
+    pub(crate) ret_lacks_instance_word: bool,
 }
 
 /// Return side of a catalogued FunDecl.
@@ -159,9 +159,9 @@ pub fn catalog_from_llbc(llbc: &Llbc) -> Vec<LlbcFnCatalogEntry> {
             .iter()
             .map(|ty| tyref_packs_instance_bits(ty, llbc))
             .collect();
-        let ret_packs_instance_bits = match tyref_result_args(&fd.signature.output, llbc) {
-            Some((ok, _)) => tyref_packs_instance_bits(&ok, llbc),
-            None => tyref_packs_instance_bits(&fd.signature.output, llbc),
+        let ret_lacks_instance_word = match tyref_result_args(&fd.signature.output, llbc) {
+            Some((ok, _)) => result_lacks_instance_word(&ok, llbc),
+            None => result_lacks_instance_word(&fd.signature.output, llbc),
         };
         entries.push(LlbcFnCatalogEntry {
             path,
@@ -177,7 +177,7 @@ pub fn catalog_from_llbc(llbc: &Llbc) -> Vec<LlbcFnCatalogEntry> {
             impl_callable,
             nullable_str_enum_args,
             args_pack_instance_bits,
-            ret_packs_instance_bits,
+            ret_lacks_instance_word,
         });
     }
     entries
@@ -329,6 +329,65 @@ fn tyref_packs_instance_bits(ty: &TyRef, llbc: &Llbc) -> bool {
     pointer_free_size_align(body, llbc, 0).is_some_and(|(size, _)| (1..=8).contains(&size))
 }
 
+/// Whether no residual converter gives a result of type `ty` the `'r'` word
+/// of an instance the translated caller can hold.
+///
+/// The caller's own graph would `malloc` a `GcStruct` for a struct, tuple or
+/// payload enum (`rclass.py` `new_instance`, `rtuple.py` `newtuple`).
+/// `residual_value_to_word` moves a value wider than one word into a native
+/// box instead: no GC type id describes that box, so the collector neither
+/// traces the references in it nor frees it. A one-word value that owns a
+/// resource (a lock guard, a GC root handle) fits the word, but nothing on
+/// the translated side runs its destructor.
+fn result_lacks_instance_word(ty: &TyRef, llbc: &Llbc) -> bool {
+    if tyref_packs_instance_bits(ty, llbc) {
+        return true;
+    }
+    if let Some(rust_ty) = shim_ty_to_rust(ty, llbc)
+        && (managed_word_expr(&rust_ty, "").is_some()
+            || option_pointer_none_null(&rust_ty).is_some())
+    {
+        return false;
+    }
+    let Some(body) = tyref_body(ty, llbc).and_then(|body| peel_tyexpr(body, llbc)) else {
+        return false;
+    };
+    let Some(adt) = body.get("Adt").and_then(serde_json::Value::as_object) else {
+        return false;
+    };
+    if adt.get("builtin").and_then(serde_json::Value::as_str) == Some("Tuple") {
+        return adt
+            .get("generics")
+            .and_then(|generics| generics.get("types"))
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|elems| !elems.is_empty());
+    }
+    let Some(td) = adt
+        .get("id")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|id| llbc.type_by_id(id))
+    else {
+        return false;
+    };
+    if let TypeDeclKind::Alias(aliased) = &td.kind {
+        return alias_tyref(aliased).is_some_and(|ty| result_lacks_instance_word(&ty, llbc));
+    }
+    // An empty target names this artefact's host.
+    if !matches!(
+        td.size_align_for_target(llbc, ""),
+        Ok(Some((Some(size), _))) if size <= 8
+    ) {
+        return true;
+    }
+    // A one-word std owner (`Box`, `Rc`) is the pointer it owns, and the
+    // caller's drop of that pointer releases it.
+    let std_owner = matches!(
+        td.item_meta.name_path_str().split("::").next(),
+        Some("alloc" | "core" | "std")
+    );
+    !std_owner && crate::front::mir::tyref_needs_drop_glue(ty, llbc)
+}
+
 /// Follow `Deduplicated` / `Value` wrappers to the type expression itself.
 fn peel_tyexpr<'a>(mut v: &'a serde_json::Value, llbc: &'a Llbc) -> Option<&'a serde_json::Value> {
     for _ in 0..24 {
@@ -412,7 +471,7 @@ fn aggregate_size_align(fields: impl Iterator<Item = Option<(u64, u64)>>) -> Opt
 /// Whether an `'r'` slot of `descriptor` would carry the native bits of an
 /// aggregate instead of its instance address.
 fn instance_bits_cross_ref_word(entry: &LlbcFnCatalogEntry, descriptor: &CallDescriptor) -> bool {
-    if descriptor.result_type == 'r' && entry.ret_packs_instance_bits {
+    if descriptor.result_type == 'r' && entry.ret_lacks_instance_word {
         return true;
     }
     let Some(args) = &entry.arg_rust_types else {
@@ -1668,7 +1727,7 @@ fn shim_body(target: &ResidualShimTarget) -> String {
                 "    ::majit_ir::helper_fnaddr::residual_result_f64({packed})\n"
             )),
             _ => {
-                let packed = map_residual_int_ok(packed, &target.ret_rust_type);
+                let packed = map_ok_to_word(packed, &target.ret_rust_type);
                 lines.push_str(&format!(
                     "    ::majit_ir::helper_fnaddr::residual_result_i64({packed})\n"
                 ));
@@ -1749,12 +1808,8 @@ fn into_word_expr(rust_ty: &str, class: char, value: &str) -> String {
             "<{rust_ty} as ::majit_ir::helper_fnaddr::ResidualIntoF64>::into_residual_f64({value})"
         ),
         _ => {
-            if is_residual_int_word_ty(rust_ty) {
-                residual_into_i64_expr(rust_ty, value)
-            } else if rust_ty_is_rbigint_pair(rust_ty) {
-                residual_rbigint_pair_to_word_expr(value)
-            } else if rust_ty_is_by_value_vec(rust_ty) {
-                format!("::majit_rlib::lltypesystem::rffi::write_raw_owned_header({value})")
+            if let Some(word) = managed_word_expr(rust_ty, value) {
+                word
             } else if let Some(null) = option_pointer_none_null(rust_ty) {
                 format!(
                     "::majit_ir::helper_fnaddr::residual_value_to_word({value}.unwrap_or({null}))"
@@ -1764,6 +1819,25 @@ fn into_word_expr(rust_ty: &str, class: char, value: &str) -> String {
             }
         }
     }
+}
+
+/// The word of a result whose type has its own conversion: an integer, an
+/// `rbigint` instance, the `tuple2` of two of them, or an owned list header.
+fn managed_word_expr(rust_ty: &str, value: &str) -> Option<String> {
+    let convert = if is_residual_int_word_ty(rust_ty) {
+        return Some(residual_into_i64_expr(rust_ty, value));
+    } else if rust_ty_is_rbigint(rust_ty) {
+        "::majit_rlib::rbigint::residual_rbigint_to_word"
+    } else if rust_ty_is_rbigint_pair(rust_ty) {
+        "::majit_rlib::rbigint::residual_rbigint_pair_to_word"
+    } else if rust_ty_is_by_value_vec(rust_ty) {
+        return Some(format!(
+            "::majit_rlib::lltypesystem::rffi::write_raw_owned_header({value}) as i64"
+        ));
+    } else {
+        return None;
+    };
+    Some(format!("{convert}({value})"))
 }
 
 /// Primitive integer / `bool` residual INT word.
@@ -1781,7 +1855,8 @@ fn is_residual_int_word_ty(ty: &str) -> bool {
 /// tuple element (`rtuple.py` `newtuple`).
 fn rust_ty_is_rbigint(ty: &str) -> bool {
     let ty = ty.trim();
-    ty == "rbigint::RBigInt" || ty.ends_with("::rbigint::RBigInt")
+    // A pointer or borrow already names the instance.
+    !ty.starts_with(['*', '&']) && (ty == "rbigint::RBigInt" || ty.ends_with("::rbigint::RBigInt"))
 }
 
 fn rust_ty_is_rbigint_pair(ty: &str) -> bool {
@@ -1797,23 +1872,10 @@ fn residual_into_i64_expr(rust_ty: &str, value: &str) -> String {
     format!("<{rust_ty} as ::majit_ir::helper_fnaddr::ResidualIntoI64>::into_residual_i64({value})")
 }
 
-fn residual_rbigint_pair_to_word_expr(value: &str) -> String {
-    format!("::majit_rlib::rbigint::residual_rbigint_pair_to_word({value})")
-}
-
-fn map_residual_int_ok(packed: String, rust_ty: &str) -> String {
-    if is_residual_int_word_ty(rust_ty) {
-        format!(
-            "{packed}.map(|__ok| {})",
-            residual_into_i64_expr(rust_ty, "__ok")
-        )
-    } else if rust_ty_is_rbigint_pair(rust_ty) {
-        format!(
-            "{packed}.map(|__ok| {})",
-            residual_rbigint_pair_to_word_expr("__ok")
-        )
-    } else {
-        packed
+fn map_ok_to_word(packed: String, rust_ty: &str) -> String {
+    match managed_word_expr(rust_ty, "__ok") {
+        Some(word) => format!("{packed}.map(|__ok| {word})"),
+        None => packed,
     }
 }
 
@@ -2347,7 +2409,7 @@ mod tests {
         );
         let catalog = vec![LlbcFnCatalogEntry {
             args_pack_instance_bits: Vec::new(),
-            ret_packs_instance_bits: false,
+            ret_lacks_instance_word: false,
             path: "pyre_object::function::w_method_new".into(),
             lookup_path: "pyre_object::function::w_method_new".into(),
             callable_path: "pyre_object::function::w_method_new".into(),
@@ -2394,7 +2456,7 @@ mod tests {
         fnaddrs.insert(path, BoundFnAddr { addr: 1, abi: "" });
         let catalog = vec![LlbcFnCatalogEntry {
             args_pack_instance_bits: Vec::new(),
-            ret_packs_instance_bits: false,
+            ret_lacks_instance_word: false,
             path: "pyre_object::function::w_method_new".into(),
             lookup_path: "pyre_object::function::w_method_new".into(),
             callable_path: "pyre_object::function::w_method_new".into(),
@@ -2453,7 +2515,7 @@ mod tests {
         );
         let catalog = vec![LlbcFnCatalogEntry {
             args_pack_instance_bits: Vec::new(),
-            ret_packs_instance_bits: false,
+            ret_lacks_instance_word: false,
             path: "pyre_interpreter::pyopcode::NamespaceOpcodeHandler::load_global_value".into(),
             lookup_path: "pyre_interpreter::eval::<Impl>::<impl pyre_interpreter::pyopcode::NamespaceOpcodeHandler<pyre_interpreter::pyframe::PyFrame>>::load_global_value".into(),
             callable_path: "<pyre_interpreter::pyframe::PyFrame as pyre_interpreter::pyopcode::NamespaceOpcodeHandler>::load_global_value".into(),
@@ -2506,7 +2568,7 @@ mod tests {
         );
         let catalog = vec![LlbcFnCatalogEntry {
             args_pack_instance_bits: Vec::new(),
-            ret_packs_instance_bits: false,
+            ret_lacks_instance_word: false,
             path: "pyre_interpreter::error::PyError::async".into(),
             lookup_path: "pyre_interpreter::error::PyError::async".into(),
             callable_path: "pyre_interpreter::error::PyError::async".into(),
@@ -2646,7 +2708,7 @@ mod tests {
         );
         let catalog = vec![LlbcFnCatalogEntry {
             args_pack_instance_bits: Vec::new(),
-            ret_packs_instance_bits: false,
+            ret_lacks_instance_word: false,
             path: "pyre_object::function::w_method_new".into(),
             lookup_path: "pyre_object::function::w_method_new".into(),
             callable_path: "pyre_object::function::w_method_new".into(),
@@ -2692,7 +2754,7 @@ mod tests {
         );
         let catalog = vec![LlbcFnCatalogEntry {
             args_pack_instance_bits: Vec::new(),
-            ret_packs_instance_bits: false,
+            ret_lacks_instance_word: false,
             path: "majit_rlib::lltypesystem::rvec::ll_slice_copy".into(),
             lookup_path: "majit_rlib::lltypesystem::rvec::ll_slice_copy".into(),
             callable_path: "majit_rlib::lltypesystem::rvec::ll_slice_copy".into(),
@@ -2738,7 +2800,7 @@ mod tests {
         );
         let catalog = vec![LlbcFnCatalogEntry {
             args_pack_instance_bits: Vec::new(),
-            ret_packs_instance_bits: false,
+            ret_lacks_instance_word: false,
             path: "pyre_interpreter::call::builtin_code_call_positional".into(),
             lookup_path: "pyre_interpreter::call::builtin_code_call_positional".into(),
             callable_path: "pyre_interpreter::call::builtin_code_call_positional".into(),
@@ -2826,7 +2888,7 @@ mod tests {
         );
         let catalog = vec![LlbcFnCatalogEntry {
             args_pack_instance_bits: Vec::new(),
-            ret_packs_instance_bits: false,
+            ret_lacks_instance_word: false,
             path: "pyre_interpreter::pyopcode::decode_instruction_forward_dispatch".into(),
             lookup_path: "pyre_interpreter::pyopcode::decode_instruction_forward_dispatch".into(),
             callable_path: "pyre_interpreter::pyopcode::decode_instruction_forward_dispatch".into(),
@@ -2891,7 +2953,7 @@ mod tests {
         let catalog = vec![
             LlbcFnCatalogEntry {
                 args_pack_instance_bits: Vec::new(),
-                ret_packs_instance_bits: false,
+                ret_lacks_instance_word: false,
                 path: "owner::one_elem_tuple_result".into(),
                 lookup_path: "owner::one_elem_tuple_result".into(),
                 callable_path: "owner::one_elem_tuple_result".into(),
@@ -2910,7 +2972,7 @@ mod tests {
             },
             LlbcFnCatalogEntry {
                 args_pack_instance_bits: Vec::new(),
-                ret_packs_instance_bits: false,
+                ret_lacks_instance_word: false,
                 path: "owner::one_elem_tuple_arg".into(),
                 lookup_path: "owner::one_elem_tuple_arg".into(),
                 callable_path: "owner::one_elem_tuple_arg".into(),
@@ -2966,7 +3028,7 @@ mod tests {
             impl_callable: true,
             nullable_str_enum_args: vec![None],
             args_pack_instance_bits: vec![arg],
-            ret_packs_instance_bits: ret,
+            ret_lacks_instance_word: ret,
         };
         let unsupported = |arg_ty, ret_ty, entry| {
             let descrs = HashMap::from([(
@@ -2989,7 +3051,7 @@ mod tests {
     }
 
     #[test]
-    fn catalog_marks_pointer_free_results_that_fit_a_word() {
+    fn catalog_marks_results_without_an_instance_word() {
         let path = crate::runtime_names::artifacts::OBJECT_ULLBC;
         let llbc = majit_charon_reader::Llbc::load(path)
             .unwrap_or_else(|err| panic!("load {path}: {err}"));
@@ -2999,11 +3061,13 @@ mod tests {
                 .iter()
                 .find(|entry| entry.lookup_path.ends_with(leaf))
                 .unwrap_or_else(|| panic!("catalog missing {leaf}"))
-                .ret_packs_instance_bits
+                .ret_lacks_instance_word
         };
         assert!(packs("EvalActivationGuard::enter"));
-        // Three pointers: `residual_value_to_word` stores the tuple.
-        assert!(!packs("functional::w_range_fields"));
+        // Three references: a native box would hide them from the collector.
+        assert!(packs("functional::w_range_fields"));
+        // The guard's destructor releases the lock.
+        assert!(packs("interp_itertools::w_count_lock"));
         // `GCREF` is a raw pointer: the word is the reference.
         assert!(!packs("gc_hook::rtyped_alloc"));
     }
@@ -3157,6 +3221,18 @@ mod tests {
             src.contains(".map(|__ok|"),
             "Ok payload is mapped before residual_result_i64: {src}"
         );
+    }
+
+    #[test]
+    fn only_a_by_value_rbigint_result_is_allocated() {
+        let path = "majit_rlib::rbigint::RBigInt";
+        assert_eq!(
+            managed_word_expr(path, "__r").as_deref(),
+            Some("::majit_rlib::rbigint::residual_rbigint_to_word(__r)")
+        );
+        for pointer in [format!("*mut {path}"), format!("&{path}")] {
+            assert_eq!(managed_word_expr(&pointer, "__r"), None, "{pointer}");
+        }
     }
 
     #[test]
@@ -3494,7 +3570,7 @@ mod tests {
         );
         let catalog = vec![LlbcFnCatalogEntry {
             args_pack_instance_bits: Vec::new(),
-            ret_packs_instance_bits: false,
+            ret_lacks_instance_word: false,
             path: "pyre_interpreter::eval::<Impl>::call_kw".into(),
             lookup_path: path.canonical_key(),
             callable_path:
@@ -3547,7 +3623,7 @@ mod tests {
         );
         let catalog = vec![LlbcFnCatalogEntry {
             args_pack_instance_bits: Vec::new(),
-            ret_packs_instance_bits: false,
+            ret_lacks_instance_word: false,
             path: "pyre_interpreter::shared_opcode::pop_n".into(),
             lookup_path: "shared_opcode::pop_n".into(),
             callable_path: "pyre_interpreter::shared_opcode::pop_n".into(),

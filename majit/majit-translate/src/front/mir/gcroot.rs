@@ -6698,11 +6698,35 @@ pub(crate) fn harvest_scope_owning_identities_with(
     root_state: &RootStackState,
 ) -> Vec<String> {
     let analyzer = RootStackAnalyzer::new(llbc, root_state);
-    let mut identities: Vec<String> = llbc
-        .iter_local_fns()
-        .filter(|fd| fd.body.is_some() && analyzer.fn_returns_owned_scope(fd.def_id))
-        .map(|fd| scope_owner_identity(llbc, fd))
-        .collect();
+    identities_published_once(
+        llbc.iter_local_fns()
+            .filter(|fd| fd.body.is_some() && analyzer.fn_returns_owned_scope(fd.def_id))
+            .map(|fd| scope_owner_identity(llbc, fd))
+            .collect(),
+    )
+}
+
+/// Identities of local producers whose graph returns the value their
+/// `RBigIntGcRoot` holds ([`OwnerRootPlan`]), keeping only an identity that
+/// this crate publishes once. A `dont_look_inside` producer is called as
+/// the native function and returns the handle.
+pub fn harvest_rooted_value_producers(llbc: &Llbc) -> Vec<String> {
+    let dont_look_inside = dont_look_inside_set_of(llbc);
+    identities_published_once(
+        llbc.iter_local_fns()
+            .filter(|fd| owner_root_callee_of_decl(fd, llbc) == OwnerRootCallee::Producer)
+            .filter(|fd| !dont_look_inside.contains(fd.item_meta.name_path_stripped()))
+            .filter(|fd| {
+                fd.unstructured()
+                    .is_some_and(|body| analyze_owner_roots(&body, llbc).erases(0))
+            })
+            .map(|fd| scope_owner_identity(llbc, fd))
+            .collect(),
+    )
+}
+
+/// The sorted `identities` that occur exactly once.
+fn identities_published_once(mut identities: Vec<String>) -> Vec<String> {
     identities.sort();
     let mut unique = Vec::new();
     let mut index = 0;
@@ -6724,6 +6748,21 @@ pub(crate) fn harvest_scope_owning_identities_with(
 /// `identities` is sorted. A defining-crate duplicate was already dropped,
 /// so every foreign copy of one published constructor is the guard.
 pub fn mark_foreign_scope_owners(llbc: &Llbc, identities: &[String]) {
+    mark_foreign_decls(llbc, identities, |fd| &fd.returns_owned_scope);
+}
+
+/// Set [`FunDecl::returns_rooted_value`] on every body-less foreign
+/// declaration whose [`scope_owner_identity`] is in `identities`
+/// ([`harvest_rooted_value_producers`]). `identities` is sorted.
+pub fn mark_foreign_rooted_value_producers(llbc: &Llbc, identities: &[String]) {
+    mark_foreign_decls(llbc, identities, |fd| &fd.returns_rooted_value);
+}
+
+fn mark_foreign_decls(
+    llbc: &Llbc,
+    identities: &[String],
+    flag: impl Fn(&FunDecl) -> &std::sync::atomic::AtomicBool,
+) {
     if identities.is_empty() {
         return;
     }
@@ -6733,8 +6772,7 @@ pub fn mark_foreign_scope_owners(llbc: &Llbc, identities: &[String]) {
         }
         let identity = scope_owner_identity(llbc, fd);
         if identities.binary_search(&identity).is_ok() {
-            fd.returns_owned_scope
-                .store(true, std::sync::atomic::Ordering::Relaxed);
+            flag(fd).store(true, std::sync::atomic::Ordering::Relaxed);
         }
     }
 }
@@ -9718,8 +9756,9 @@ pub(in crate::front::mir) fn owner_root_new_decl(llbc: &Llbc) -> Option<&FunDecl
 }
 
 /// Whether a producer's graph returns the value its handle roots: its body
-/// erases the return place's handle. `None` when this crate's LLBC has no
-/// body for the callee.
+/// erases the return place's handle. A callee with no body in this crate's
+/// LLBC answers with what its defining crate published
+/// ([`FunDecl::returns_rooted_value`]), or `None` when it published nothing.
 pub(in crate::front::mir) fn owner_root_producer_returns_value(
     reg: &RegularCall,
     llbc: &Llbc,
@@ -9727,8 +9766,14 @@ pub(in crate::front::mir) fn owner_root_producer_returns_value(
     let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
         return None;
     };
-    let body = llbc.fn_by_id(*id)?.unstructured()?;
-    Some(analyze_owner_roots(&body, llbc).erases(0))
+    let fd = llbc.fn_by_id(*id)?;
+    match fd.unstructured() {
+        Some(body) => Some(analyze_owner_roots(&body, llbc).erases(0)),
+        None => fd
+            .returns_rooted_value
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .then_some(true),
+    }
 }
 
 /// Build the owner-root erasure plan for one body. `is_root_local` says

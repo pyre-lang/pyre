@@ -50,7 +50,7 @@ pub(crate) fn bigint_result(value: BigInt) -> PyObjectRef {
 /// receiver itself before it allocates (`_x_int_add`, `int_mod_int_result`),
 /// and `descr_binop` holds no livevar across a collecting call
 /// (`gctransform/framework.py` `get_livevars_for_roots`).
-pub unsafe fn live_long_num(obj: PyObjectRef) -> RBigIntGcRoot {
+unsafe fn live_long_num(obj: PyObjectRef) -> RBigIntGcRoot {
     live_rbigint(w_long_get_value(obj))
 }
 

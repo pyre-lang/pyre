@@ -581,6 +581,13 @@ pub const RBIGINT_PAIR_SIZE: usize = std::mem::size_of::<RBigIntPair>();
 pub const RBIGINT_PAIR_ITEM0_OFFSET: usize = std::mem::offset_of!(RBigIntPair, item0);
 pub const RBIGINT_PAIR_ITEM1_OFFSET: usize = std::mem::offset_of!(RBigIntPair, item1);
 
+/// Residual ABI of a native `RBigInt`: the instance the translated caller
+/// holds (`rclass.py` `InstanceRepr`), whose digits the collector traces.
+#[inline]
+pub fn residual_rbigint_to_word(value: RBigInt) -> i64 {
+    alloc_rbigint_nursery_collecting(value) as usize as i64
+}
+
 /// Residual ABI of a native `(RBigInt, RBigInt)`.
 ///
 /// `rtuple.py` `newtuple` / `jit_bigint_divmod` return one `tuple2` GCREF so

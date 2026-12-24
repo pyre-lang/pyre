@@ -393,7 +393,7 @@ fn body_effect(
                 // effect. `OwnerRootGuard` / `Option<OwnerRootGuard>`
                 // (`tyref_is_erased_drop`) are that no-op: the pin field
                 // of `FrameLocalsRoot` after #2628.
-                if ty_needs_drop_glue(&place.ty, llbc, 0, &mut Vec::new()) {
+                if tyref_needs_drop_glue(&place.ty, llbc) {
                     return None;
                 }
             }
@@ -802,6 +802,11 @@ fn adt_fields_need_drop(
         }),
         TypeDeclKind::Alias(_) | TypeDeclKind::Opaque | TypeDeclKind::Unknown => true,
     }
+}
+
+/// Whether dropping a value of type `ty` runs a destructor.
+pub(crate) fn tyref_needs_drop_glue(ty: &TyRef, llbc: &Llbc) -> bool {
+    ty_needs_drop_glue(ty, llbc, 0, &mut Vec::new())
 }
 
 fn ty_needs_drop_glue(ty: &TyRef, llbc: &Llbc, depth: usize, seen: &mut Vec<u64>) -> bool {

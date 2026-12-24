@@ -313,6 +313,7 @@ fn build_semantic_program_via_active_frontend(
             let mut stack_returns_index: Vec<String> = Vec::new();
             let mut stack_observes: Vec<String> = Vec::new();
             let mut scope_owning_identities: Vec<String> = Vec::new();
+            let mut rooted_value_producers: Vec<String> = Vec::new();
             let mut published_structs: Vec<front::mir::PublishedStructBody> = Vec::new();
             for p in &paths {
                 let mut llbc = majit_charon_reader::Llbc::load(p)
@@ -371,6 +372,7 @@ fn build_semantic_program_via_active_frontend(
                         scope_owning_identities.insert(index, identity);
                     }
                 }
+                rooted_value_producers.extend(front::mir::harvest_rooted_value_producers(&llbc));
                 published_structs.extend(front::mir::harvest_published_structs(&llbc));
                 root_stack_crates.push(llbc.crate_name().to_string());
                 discovered.extend(front::mir::discover_transparent_scalar_kinds(&llbc));
@@ -479,6 +481,8 @@ fn build_semantic_program_via_active_frontend(
             let mut saw_target_declarations = false;
             let gc_struct_ids = declared_gc.gc_struct_ids();
             let field0_parents = declared_gc.field0_parent_ids().clone();
+            rooted_value_producers.sort();
+            rooted_value_producers.dedup();
             published_structs.sort_by(|a, b| a.path.cmp(&b.path));
             published_structs.dedup_by(|a, b| a.path == b.path);
             for p in &paths {
@@ -500,6 +504,7 @@ fn build_semantic_program_via_active_frontend(
                 llbc.register_rewritten_origportal_fns(rewritten_origportals.iter().cloned());
                 llbc.set_exception_carrier(static_addrs.error_carrier.carrier_path);
                 front::mir::mark_foreign_scope_owners(&llbc, &scope_owning_identities);
+                front::mir::mark_foreign_rooted_value_producers(&llbc, &rooted_value_producers);
                 llbc.register_transparent_scalar_kinds(discovered.iter().cloned());
                 llbc.register_raw_struct_paths(raw_structs.iter().cloned());
                 llbc.register_raw_alloc_flavor_paths(raw_alloc_flavor_structs.iter().cloned());
