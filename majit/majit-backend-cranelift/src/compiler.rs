@@ -21707,6 +21707,12 @@ impl CraneliftMut {
                 .lock()
                 .push(Box::new(Arc::clone(&keepalive)));
         }
+        // Compiled code reads a `LoopTargetDescr`'s code address, block id and
+        // frame depth with separate loads, and enters `call_header_stub`
+        // directly, so no mutator may run compiled code while they change.
+        // Taken after the tracers above are registered: it may wait out a
+        // foreign collection.
+        let _patching = majit_gc::gc_sync::quiesce_for_code_patch();
         update_published_frame_depth(token, frame_depth);
         let cur_body = compiled.entry_body_ptr.load(Ordering::Acquire);
         let mut repointed: Vec<DescrRef> = Vec::new();
@@ -22889,21 +22895,6 @@ impl majit_backend::Backend for CraneliftBackend {
         // (`assert old_nbargs == new_nbargs`) and only then copies frame
         // info and patches.
         let new_target = validate_redirect_call_assembler_target(old, new)?;
-        let old_addr = old.ll_function_addr();
-        let new_addr = new.ll_function_addr();
-        // `x86/assembler.py redirect_call_assembler` / `aarch64/assembler.py
-        // redirect_call_assembler`: overwrite the instructions at the old
-        // `_ll_function_addr` with a JMP/B to the new one. The slot stays
-        // the overlay site so a later redirect of the same token patches
-        // the same bytes (`mc.copy_to_raw_memory(oldadr)`). `mc.JMP(imm(
-        // follow_jump(target)))` skips a JMP already sitting at the new
-        // entry so a chain of redirects is one hop.
-        if old_addr != 0 && new_addr != 0 {
-            let target = crate::stub::follow_jump(new_addr);
-            if old_addr != target {
-                crate::stub::write_entry_redirect(old_addr, target);
-            }
-        }
         // `x86/assembler.py redirect_call_assembler` `update_frame_info`
         // parity: propagate the new loop's frame depth onto the old token
         // and its redirect chain. Callers baked the OLD
@@ -22918,6 +22909,21 @@ impl majit_backend::Backend for CraneliftBackend {
             let baseofs = JF_FRAME_ITEM0_OFS as i64 + GcHeader::SIZE as i64;
             let old_weak = Arc::downgrade(&old_clt);
             new_clt.update_frame_info(&old_clt, old_weak, baseofs);
+        }
+        let old_addr = old.ll_function_addr();
+        let new_addr = new.ll_function_addr();
+        // `x86/assembler.py redirect_call_assembler` / `aarch64/assembler.py
+        // redirect_call_assembler`: overwrite the instructions at the old
+        // `_ll_function_addr` with a JMP/B to the new one. The slot stays
+        // the overlay site so a later redirect of the same token patches
+        // the same bytes (`mc.copy_to_raw_memory(oldadr)`). `mc.JMP(imm(
+        // follow_jump(target)))` skips a JMP already sitting at the new
+        // entry so a chain of redirects is one hop.
+        if old_addr != 0 && new_addr != 0 {
+            let target = crate::stub::follow_jump(new_addr);
+            if old_addr != target {
+                crate::stub::write_entry_redirect(old_addr, target);
+            }
         }
         if let Some(new_target) = new_target {
             publish_redirect_call_assembler_target(old, new_target);

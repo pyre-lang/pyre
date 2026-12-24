@@ -1640,23 +1640,23 @@ impl LoopInvalidation {
         // x86 writes five bytes over live instructions (`x86/runner.py
         // invalidate_loop`). That store is only safe once every other mutator
         // has left compiled code, so the write happens under
-        // `quiesce_mutators`, taken before `sites`: a mutator blocked on
+        // `quiesce_for_code_patch`, taken before `sites`: a mutator blocked on
         // `sites` (`record_invalidate_positions`, token drop) cannot reach
         // `safepoint_poll`, so holding `sites` across the wait would deadlock.
         // Quiescing only when there is a site to write keeps an invalidation
         // with nothing recorded from stopping every thread; a site recorded
         // between the check and the lock is caught by re-checking under it.
-        // `quiesce_mutators` re-enters when this thread already owns STW.
+        // The guard re-enters when this thread already owns STW.
         // aarch64 patches one aligned instruction and does not quiesce.
         #[cfg(target_arch = "x86_64")]
-        let mut stw = None;
+        let mut patching = None;
         loop {
             let mut sites = self.sites.lock();
             let write = sites.write.filter(|_| !sites.positions.is_empty());
             #[cfg(target_arch = "x86_64")]
-            if write.is_some() && stw.is_none() {
+            if write.is_some() && patching.is_none() {
                 drop(sites);
-                stw = Some(majit_gc::gc_sync::quiesce_mutators());
+                patching = Some(majit_gc::gc_sync::quiesce_for_code_patch());
                 continue;
             }
             if let Some(write) = write {

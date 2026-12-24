@@ -6,7 +6,7 @@ use majit_gc::nursery::NURSERY_CHUNK_SIZE;
 use majit_gc::shadow_stack::{self, MutatorExtraWalkFn};
 use majit_gc::{GcAllocator, GcHandle, TypeInfo, gc_sync, gc_write_barrier_from_array, rgil};
 use majit_ir::GcRef;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -727,6 +727,58 @@ fn critical_section_wait_releases_new_stripe_before_resume() {
     contender.join().unwrap();
 }
 
+/// Workers alternate between a stretch that stands for compiled code, which
+/// has no safepoint, and a poll. Two threads patch at the same time, so one of
+/// them regularly finds the other's stop-the-world already requested.
+fn code_patches_exclude_running_mutators_and_each_other() {
+    const PATCHES: usize = 300;
+    let in_code = Arc::new(AtomicUsize::new(0));
+    let patching = Arc::new(AtomicUsize::new(0));
+    let done = Arc::new(AtomicBool::new(false));
+    let workers: Vec<_> = (0..THREADS)
+        .map(|_| {
+            let (in_code, patching, done) = (in_code.clone(), patching.clone(), done.clone());
+            thread::spawn(move || {
+                register_worker();
+                while !done.load(Ordering::Relaxed) {
+                    in_code.fetch_add(1, Ordering::SeqCst);
+                    for _ in 0..64 {
+                        assert_eq!(patching.load(Ordering::SeqCst), 0);
+                    }
+                    in_code.fetch_sub(1, Ordering::SeqCst);
+                    gc_sync::safepoint_poll();
+                }
+                gc_sync::gc_thread_die();
+            })
+        })
+        .collect();
+    let patchers: Vec<_> = (0..2)
+        .map(|_| {
+            let (in_code, patching) = (in_code.clone(), patching.clone());
+            thread::spawn(move || {
+                register_worker();
+                for _ in 0..PATCHES {
+                    let _patch = gc_sync::quiesce_for_code_patch();
+                    assert_eq!(patching.fetch_add(1, Ordering::SeqCst), 0);
+                    for _ in 0..64 {
+                        assert_eq!(in_code.load(Ordering::SeqCst), 0);
+                    }
+                    patching.fetch_sub(1, Ordering::SeqCst);
+                }
+                gc_sync::gc_thread_die();
+            })
+        })
+        .collect();
+    let patched: Vec<_> = patchers.into_iter().map(|h| h.join()).collect();
+    done.store(true, Ordering::Relaxed);
+    for worker in workers {
+        worker.join().unwrap();
+    }
+    for result in patched {
+        result.unwrap();
+    }
+}
+
 fn with_watchdog(seconds: u64, f: impl FnOnce()) {
     let done = Arc::new(AtomicBool::new(false));
     let watchdog = {
@@ -775,6 +827,13 @@ fn gil_disabled_stw_owner_excludes_unregistered_gc_op() {
     let _serial = lock_nogil();
     let _ = install_gc();
     with_watchdog(15, stw_owner_excludes_unregistered_gc_op);
+}
+
+#[test]
+fn gil_disabled_code_patches_exclude_running_mutators() {
+    let _serial = lock_nogil();
+    let _ = install_gc();
+    with_watchdog(30, code_patches_exclude_running_mutators_and_each_other);
 }
 
 #[test]

@@ -5678,6 +5678,7 @@ impl<'a> AssemblerARM64<'a> {
         let stub_addr = descr.adr_jump_offset();
         assert!(stub_addr != 0, "guard already patched");
 
+        let _patching = majit_gc::gc_sync::quiesce_for_code_patch();
         // patch_trace uses BL (branch-with-link) into the bridge.
         unsafe { Self::write_redirect_branch(stub_addr, adr_new_target, true) };
 
@@ -5702,6 +5703,7 @@ impl<'a> AssemblerARM64<'a> {
         old_addr: *const u8,
         new_addr: *const u8,
     ) {
+        let _patching = majit_gc::gc_sync::quiesce_for_code_patch();
         // redirect_call_assembler uses a plain B (no link) to the new loop.
         unsafe { Self::write_redirect_branch(old_addr as usize, new_addr as usize, false) };
         // `aarch64/assembler.py redirect_call_assembler`:

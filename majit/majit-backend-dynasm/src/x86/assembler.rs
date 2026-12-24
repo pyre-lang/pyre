@@ -6389,6 +6389,7 @@ impl<'a> Assembler386<'a> {
     pub fn patch_jump_for_descr(descr: &dyn majit_ir::FailDescr, adr_new_target: usize) {
         let adr_jump_offset = descr.adr_jump_offset();
         assert!(adr_jump_offset != 0, "guard already patched");
+        let _patching = majit_gc::gc_sync::quiesce_for_code_patch();
         let offset = adr_new_target as i64 - (adr_jump_offset as i64 + 4);
         if let Ok(offset) = i32::try_from(offset) {
             codebuf::with_writable(adr_jump_offset as *mut u8, 4, || unsafe {
@@ -6420,19 +6421,20 @@ impl<'a> Assembler386<'a> {
         old_addr: *const u8,
         new_addr: *const u8,
     ) {
+        let _patching = majit_gc::gc_sync::quiesce_for_code_patch();
         codebuf::with_writable(old_addr as *mut u8, 16, || {
             let old_ptr = old_addr as *mut u8;
             let offset = new_addr as isize - (old_addr as isize + 5);
             if offset >= i32::MIN as isize && offset <= i32::MAX as isize {
                 unsafe {
                     *old_ptr = 0xE9;
-                    (old_ptr.add(1) as *mut i32).write(offset as i32);
+                    (old_ptr.add(1) as *mut i32).write_unaligned(offset as i32);
                 }
             } else {
                 unsafe {
                     *old_ptr = 0x49;
                     *old_ptr.add(1) = 0xBB;
-                    (old_ptr.add(2) as *mut u64).write(new_addr as u64);
+                    (old_ptr.add(2) as *mut u64).write_unaligned(new_addr as u64);
                     *old_ptr.add(10) = 0x41;
                     *old_ptr.add(11) = 0xFF;
                     *old_ptr.add(12) = 0xE3;

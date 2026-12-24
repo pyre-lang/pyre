@@ -4063,24 +4063,6 @@ impl Backend for DynasmBackend {
                 .update_frame_depth(baseofs, bridge_frame_depth);
         }
 
-        // assembler.py:987 patch_jump_for_descr — redirect guard to bridge.
-        let guard_fd = fail_descr;
-        let ajo = guard_fd.adr_jump_offset();
-        if crate::majit_log_enabled() {
-            eprintln!(
-                "[dynasm-bridge] patch: descr=0x{:x} adr_jump_offset=0x{:x} bridge_addr=0x{:x}",
-                guard_fd as *const dyn FailDescr as *const () as usize, ajo, bridge_addr
-            );
-        }
-        if ajo != 0 {
-            Asm::patch_jump_for_descr(guard_fd, bridge_addr);
-        } else {
-            majit_ir::debug::log_one(
-                "jit-backend",
-                "dynasm-bridge WARNING: adr_jump_offset=0, bridge NOT patched!",
-            );
-        }
-
         // llmodel.py free_loop_and_bridges asmmemmgr_blocks parity: store the entire
         // bridge CompiledCode on the owning loop token. This keeps
         // both the arena-backed mapped code AND the fail_descrs
@@ -4117,6 +4099,27 @@ impl Backend for DynasmBackend {
 
         let clt = original_token.compiled_loop_token_expect();
         clt.asmmemmgr_blocks.lock().push(Box::new(compiled));
+
+        // `assembler.py assemble_bridge`: `patch_jump_for_descr` comes last,
+        // after `patch_gcref_table` registered the bridge's tracer. Once the
+        // guard is patched another mutator can run the bridge, and the patch
+        // may wait out a foreign collection that forwards the table.
+        let guard_fd = fail_descr;
+        let ajo = guard_fd.adr_jump_offset();
+        if crate::majit_log_enabled() {
+            eprintln!(
+                "[dynasm-bridge] patch: descr=0x{:x} adr_jump_offset=0x{:x} bridge_addr=0x{:x}",
+                guard_fd as *const dyn FailDescr as *const () as usize, ajo, bridge_addr
+            );
+        }
+        if ajo != 0 {
+            Asm::patch_jump_for_descr(guard_fd, bridge_addr);
+        } else {
+            majit_ir::debug::log_one(
+                "jit-backend",
+                "dynasm-bridge WARNING: adr_jump_offset=0, bridge NOT patched!",
+            );
+        }
 
         Ok(AsmInfo {
             code_addr: bridge_addr,
