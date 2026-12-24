@@ -62690,75 +62690,15 @@ fn repeat_object_array_view_index_addresses_start_plus_i() {
     }
 }
 
-/// A constant length-only slice that crosses a Goto stays `One(len)`
-/// (`FixedSizeListRepr.prepare_const`); `as_ptr` does not see a pointer pair.
-#[test]
-fn const_length_only_slice_after_goto_is_not_a_pointer_pair() {
+/// `reader` (id 0) reads the associated `&[usize]` constant `&[0]` of trait
+/// impl 0 and passes it to `core::slice::<Impl>::{callee_leaf}` (id 2).
+fn const_offsets_slice_llbc(
+    reader: serde_json::Value,
+    callee_leaf: &str,
+    callee_output: serde_json::Value,
+) -> Llbc {
     let slice_ty = serde_json::json!({"Ref": ["Erased", {"Slice": [usize_ty(), null]}, "Shared"]});
-    let ptr_ty = serde_json::json!({"RawPtr": [usize_ty(), "Const"]});
     let path = ["fixture", "<Impl>", "OFFSETS"];
-    let tref = serde_json::json!({
-        "kind": {
-            "TraitImpl": {
-                "id": 0,
-                "generics": empty_generics()
-            }
-        }
-    });
-    let reader = serde_json::json!({
-        "def_id": 0,
-        "item_meta": item_meta_json(&["fixture", "offsets_as_ptr_goto"], "", true),
-        "signature": {"is_unsafe": false, "inputs": [], "output": ptr_ty},
-        "body": {"Unstructured": {
-            "span": span_json(),
-            "locals": {"arg_count": 0, "locals": [
-                {"index": 0, "name": null, "span": span_json(), "ty": ptr_ty},
-                {"index": 1, "name": null, "span": span_json(), "ty": slice_ty}
-            ]},
-            "body": [
-                {
-                    "statements": [{
-                        "span": span_json(),
-                        "kind": {"Assign": [
-                            {"kind": {"Local": 1}, "ty": slice_ty},
-                            {"Use": [{"Const": [
-                                {"TraitConst": [tref, 0]},
-                                slice_ty
-                            ]}, "No"]}
-                        ]}
-                    }],
-                    "kind": "Regular",
-                    "terminator": {"span": span_json(), "kind": {"Goto": {"target": 2}}}
-                },
-                {
-                    "statements": [],
-                    "kind": "Regular",
-                    "terminator": {"span": span_json(), "kind": "UnwindResume"}
-                },
-                {
-                    "statements": [],
-                    "kind": "Regular",
-                    "terminator": {"span": span_json(), "kind": {"Call": {
-                        "call": {
-                            "func": {"Regular": {
-                                "kind": {"Fun": 2},
-                                "generics": empty_generics()
-                            }},
-                            "args": [{"Move": {"kind": {"Local": 1}, "ty": slice_ty}}]
-                        },
-                        "dest": {"kind": {"Local": 0}, "ty": ptr_ty},
-                        "target": 3,
-                        "on_unwind": 1
-                    }}}
-                },
-                {
-                    "statements": [],
-                    "kind": "Regular",
-                    "terminator": {"span": span_json(), "kind": "Return"}
-                }
-            ]
-        }}
-    });
     let n = 1usize;
     let elem = usize_ty();
     let array_ty = serde_json::json!({"Array": [elem.clone(), n, null]});
@@ -62844,13 +62784,13 @@ fn const_length_only_slice_after_goto_is_not_a_pointer_pair() {
     }});
     let mut init = init_fun(1, &path, init_body);
     init["signature"]["output"] = slice_ty.clone();
-    let as_ptr = serde_json::json!({
+    let callee = serde_json::json!({
         "def_id": 2,
-        "item_meta": item_meta_json(&["core", "slice", "<Impl>", "as_ptr"], "", false),
+        "item_meta": item_meta_json(&["core", "slice", "<Impl>", callee_leaf], "", false),
         "signature": {
             "is_unsafe": false,
             "inputs": [slice_ty],
-            "output": ptr_ty
+            "output": callee_output
         },
         "body": "Opaque"
     });
@@ -62862,7 +62802,7 @@ fn const_length_only_slice_after_goto_is_not_a_pointer_pair() {
         "translated": {
             "crate_name": "fixture",
             "type_decls": [],
-            "fun_decls": [reader, init, as_ptr],
+            "fun_decls": [reader, init, callee],
             "global_decls": [null, global],
             "trait_decls": [],
             "trait_impls": [{
@@ -62880,14 +62820,331 @@ fn const_length_only_slice_after_goto_is_not_a_pointer_pair() {
             }]
         }
     });
-    let llbc =
-        Llbc::from_slice(file.to_string().as_bytes()).expect("const slice goto fixture parses");
+    Llbc::from_slice(file.to_string().as_bytes()).expect("const slice fixture parses")
+}
+
+/// `rgc.py` `copy_struct_item`: `!K::GC_REF_OFFSETS.is_empty()` reads the
+/// constant through `&*s`, which names the same length-only constant.
+#[test]
+fn const_slice_reborrow_keeps_its_length() {
+    let slice_ty = serde_json::json!({"Ref": ["Erased", {"Slice": [usize_ty(), null]}, "Shared"]});
+    let slice_body_ty = serde_json::json!({"Slice": [usize_ty(), null]});
+    let bool_ty = serde_json::json!({"Literal": "Bool"});
+    let tref = serde_json::json!({
+        "kind": {"TraitImpl": {"id": 0, "generics": empty_generics()}}
+    });
+    let reader = serde_json::json!({
+        "def_id": 0,
+        "item_meta": item_meta_json(&["fixture", "offsets_is_empty"], "", true),
+        "signature": {"is_unsafe": false, "inputs": [], "output": bool_ty},
+        "body": {"Unstructured": {
+            "span": span_json(),
+            "locals": {"arg_count": 0, "locals": [
+                {"index": 0, "name": null, "span": span_json(), "ty": bool_ty},
+                {"index": 1, "name": null, "span": span_json(), "ty": slice_ty},
+                {"index": 2, "name": null, "span": span_json(), "ty": slice_ty}
+            ]},
+            "body": [
+                {
+                    "statements": [
+                        {
+                            "span": span_json(),
+                            "kind": {"Assign": [
+                                {"kind": {"Local": 2}, "ty": slice_ty},
+                                {"Use": [{"Const": [
+                                    {"TraitConst": [tref, 0]},
+                                    slice_ty
+                                ]}, "No"]}
+                            ]}
+                        },
+                        {
+                            "span": span_json(),
+                            "kind": {"Assign": [
+                                {"kind": {"Local": 1}, "ty": slice_ty},
+                                {"Ref": {
+                                    "place": {
+                                        "kind": {"Projection": [
+                                            {"kind": {"Local": 2}, "ty": slice_ty},
+                                            "Deref"
+                                        ]},
+                                        "ty": slice_body_ty
+                                    },
+                                    "kind": "Shared",
+                                    "ptr_metadata": "None"
+                                }}
+                            ]}
+                        }
+                    ],
+                    "kind": "Regular",
+                    "terminator": {"span": span_json(), "kind": {"Call": {
+                        "call": {
+                            "func": {"Regular": {
+                                "kind": {"Fun": 2},
+                                "generics": empty_generics()
+                            }},
+                            "args": [{"Move": {"kind": {"Local": 1}, "ty": slice_ty}}]
+                        },
+                        "dest": {"kind": {"Local": 0}, "ty": bool_ty},
+                        "target": 2,
+                        "on_unwind": 1
+                    }}}
+                },
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": span_json(), "kind": "UnwindResume"}
+                },
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": span_json(), "kind": "Return"}
+                }
+            ]
+        }}
+    });
+    let llbc = const_offsets_slice_llbc(reader, "is_empty", bool_ty);
+    let graph = crate::test_support::lower_function(&llbc, "offsets_is_empty")
+        .expect("is_empty of a reborrowed constant slice lowers");
+    let consts: Vec<u64> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .filter_map(|op| match op.kind {
+            OpKind::ConstUInt(value) => Some(value),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        consts.contains(&1),
+        "the constant's length is read: {consts:?}"
+    );
+}
+
+/// A constant length-only slice that crosses a Goto stays `One(len)`
+/// (`FixedSizeListRepr.prepare_const`); `as_ptr` does not see a pointer pair.
+#[test]
+fn const_length_only_slice_after_goto_is_not_a_pointer_pair() {
+    let slice_ty = serde_json::json!({"Ref": ["Erased", {"Slice": [usize_ty(), null]}, "Shared"]});
+    let ptr_ty = serde_json::json!({"RawPtr": [usize_ty(), "Const"]});
+    let tref = serde_json::json!({
+        "kind": {
+            "TraitImpl": {
+                "id": 0,
+                "generics": empty_generics()
+            }
+        }
+    });
+    let reader = serde_json::json!({
+        "def_id": 0,
+        "item_meta": item_meta_json(&["fixture", "offsets_as_ptr_goto"], "", true),
+        "signature": {"is_unsafe": false, "inputs": [], "output": ptr_ty},
+        "body": {"Unstructured": {
+            "span": span_json(),
+            "locals": {"arg_count": 0, "locals": [
+                {"index": 0, "name": null, "span": span_json(), "ty": ptr_ty},
+                {"index": 1, "name": null, "span": span_json(), "ty": slice_ty}
+            ]},
+            "body": [
+                {
+                    "statements": [{
+                        "span": span_json(),
+                        "kind": {"Assign": [
+                            {"kind": {"Local": 1}, "ty": slice_ty},
+                            {"Use": [{"Const": [
+                                {"TraitConst": [tref, 0]},
+                                slice_ty
+                            ]}, "No"]}
+                        ]}
+                    }],
+                    "kind": "Regular",
+                    "terminator": {"span": span_json(), "kind": {"Goto": {"target": 2}}}
+                },
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": span_json(), "kind": "UnwindResume"}
+                },
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": span_json(), "kind": {"Call": {
+                        "call": {
+                            "func": {"Regular": {
+                                "kind": {"Fun": 2},
+                                "generics": empty_generics()
+                            }},
+                            "args": [{"Move": {"kind": {"Local": 1}, "ty": slice_ty}}]
+                        },
+                        "dest": {"kind": {"Local": 0}, "ty": ptr_ty},
+                        "target": 3,
+                        "on_unwind": 1
+                    }}}
+                },
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": span_json(), "kind": "Return"}
+                }
+            ]
+        }}
+    });
+    let llbc = const_offsets_slice_llbc(reader, "as_ptr", ptr_ty);
     let err = crate::test_support::lower_function(&llbc, "offsets_as_ptr_goto")
         .expect_err("item-reading consumer of a constant slice stays Unsupported");
     let msg = err.to_string();
     assert!(
         msg.contains("pair slice constant"),
         "length-only slice after Goto must not hydrate into a pointer pair: {msg}"
+    );
+}
+
+/// The `&*s` reborrow of a constant slice stays length-only across a Goto;
+/// the length is not a data pointer in the successor block.
+#[test]
+fn const_slice_reborrow_after_goto_is_not_a_pointer_pair() {
+    let slice_ty = serde_json::json!({"Ref": ["Erased", {"Slice": [usize_ty(), null]}, "Shared"]});
+    let slice_body_ty = serde_json::json!({"Slice": [usize_ty(), null]});
+    let ptr_ty = serde_json::json!({"RawPtr": [usize_ty(), "Const"]});
+    let tref = serde_json::json!({
+        "kind": {"TraitImpl": {"id": 0, "generics": empty_generics()}}
+    });
+    let block = |statements: Vec<serde_json::Value>, kind: serde_json::Value| {
+        serde_json::json!({
+            "statements": statements,
+            "kind": "Regular",
+            "terminator": {"span": span_json(), "kind": kind}
+        })
+    };
+    let assign = |dest: u64, rvalue: serde_json::Value| {
+        serde_json::json!({
+            "span": span_json(),
+            "kind": {"Assign": [{"kind": {"Local": dest}, "ty": slice_ty}, rvalue]}
+        })
+    };
+    let reader = serde_json::json!({
+        "def_id": 0,
+        "item_meta": item_meta_json(&["fixture", "offsets_reborrow_goto"], "", true),
+        "signature": {"is_unsafe": false, "inputs": [], "output": ptr_ty},
+        "body": {"Unstructured": {
+            "span": span_json(),
+            "locals": {"arg_count": 0, "locals": [
+                {"index": 0, "name": null, "span": span_json(), "ty": ptr_ty},
+                {"index": 1, "name": null, "span": span_json(), "ty": slice_ty},
+                {"index": 2, "name": null, "span": span_json(), "ty": slice_ty}
+            ]},
+            "body": [
+                block(vec![
+                    assign(2, serde_json::json!({"Use": [
+                        {"Const": [{"TraitConst": [tref, 0]}, slice_ty]}, "No"
+                    ]})),
+                    assign(1, serde_json::json!({"Ref": {
+                        "place": {
+                            "kind": {"Projection": [
+                                {"kind": {"Local": 2}, "ty": slice_ty}, "Deref"
+                            ]},
+                            "ty": slice_body_ty
+                        },
+                        "kind": "Shared",
+                        "ptr_metadata": "None"
+                    }})),
+                ], serde_json::json!({"Goto": {"target": 2}})),
+                block(vec![], serde_json::json!("UnwindResume")),
+                block(vec![], serde_json::json!({"Call": {
+                    "call": {
+                        "func": {"Regular": {"kind": {"Fun": 2}, "generics": empty_generics()}},
+                        "args": [{"Move": {"kind": {"Local": 1}, "ty": slice_ty}}]
+                    },
+                    "dest": {"kind": {"Local": 0}, "ty": ptr_ty},
+                    "target": 3,
+                    "on_unwind": 1
+                }})),
+                block(vec![], serde_json::json!("Return"))
+            ]
+        }}
+    });
+    let llbc = const_offsets_slice_llbc(reader, "as_ptr", ptr_ty);
+    let msg = crate::test_support::lower_function(&llbc, "offsets_reborrow_goto")
+        .expect_err("item-reading consumer of a constant slice stays Unsupported")
+        .to_string();
+    assert!(
+        msg.contains("pair slice constant"),
+        "length-only reborrow after Goto must not hydrate into a pointer pair: {msg}"
+    );
+}
+
+/// `let s = if c { OFFSETS } else { arg }` merges a `{ptr, len}` pair with a
+/// constant that has no data word, so the constant has no length-only binding.
+#[test]
+fn const_slice_merged_with_a_pair_is_not_length_only() {
+    let slice_ty = serde_json::json!({"Ref": ["Erased", {"Slice": [usize_ty(), null]}, "Shared"]});
+    let bool_ty = serde_json::json!({"Literal": "Bool"});
+    let tref = serde_json::json!({
+        "kind": {"TraitImpl": {"id": 0, "generics": empty_generics()}}
+    });
+    let local = |index: u64, ty: &serde_json::Value| serde_json::json!({"index": index, "name": null, "span": span_json(), "ty": ty});
+    let block = |statements: Vec<serde_json::Value>, kind: serde_json::Value| {
+        serde_json::json!({
+            "statements": statements,
+            "kind": "Regular",
+            "terminator": {"span": span_json(), "kind": kind}
+        })
+    };
+    let assign_slice = |operand: serde_json::Value| {
+        serde_json::json!({
+            "span": span_json(),
+            "kind": {"Assign": [
+                {"kind": {"Local": 3}, "ty": slice_ty},
+                {"Use": [operand, "No"]}
+            ]}
+        })
+    };
+    let reader = serde_json::json!({
+        "def_id": 0,
+        "item_meta": item_meta_json(&["fixture", "offsets_or_arg_is_empty"], "", true),
+        "signature": {"is_unsafe": false, "inputs": [bool_ty, slice_ty], "output": bool_ty},
+        "body": {"Unstructured": {
+            "span": span_json(),
+            "locals": {"arg_count": 2, "locals": [
+                local(0, &bool_ty), local(1, &bool_ty), local(2, &slice_ty), local(3, &slice_ty)
+            ]},
+            "body": [
+                block(vec![], serde_json::json!({"Switch": {
+                    "discr": {"Read": {"kind": {"Local": 1}, "ty": bool_ty}},
+                    "targets": {"If": [2, 3]}
+                }})),
+                block(vec![], serde_json::json!("UnwindResume")),
+                block(
+                    vec![assign_slice(serde_json::json!(
+                        {"Const": [{"TraitConst": [tref, 0]}, slice_ty]}
+                    ))],
+                    serde_json::json!({"Goto": {"target": 4}}),
+                ),
+                block(
+                    vec![assign_slice(serde_json::json!(
+                        {"Read": {"kind": {"Local": 2}, "ty": slice_ty}}
+                    ))],
+                    serde_json::json!({"Goto": {"target": 4}}),
+                ),
+                block(vec![], serde_json::json!({"Call": {
+                    "call": {
+                        "func": {"Regular": {"kind": {"Fun": 2}, "generics": empty_generics()}},
+                        "args": [{"Move": {"kind": {"Local": 3}, "ty": slice_ty}}]
+                    },
+                    "dest": {"kind": {"Local": 0}, "ty": bool_ty},
+                    "target": 5,
+                    "on_unwind": 1
+                }})),
+                block(vec![], serde_json::json!("Return"))
+            ]
+        }}
+    });
+    let llbc = const_offsets_slice_llbc(reader, "is_empty", bool_ty);
+    let msg = crate::test_support::lower_function(&llbc, "offsets_or_arg_is_empty")
+        .expect_err("a constant slice has no data word for the merged pair")
+        .to_string();
+    assert!(
+        msg.contains("pair slice constant"),
+        "the constant must not bind its length where the merge reads a pair: {msg}"
     );
 }
 
@@ -63723,7 +63980,6 @@ fn repeat_object_array_view_get_mut_is_interior() {
 fn const_slice_item_reader_does_not_see_null_data_ptr() {
     let slice_ty = serde_json::json!({"Ref": ["Erased", {"Slice": [usize_ty(), null]}, "Shared"]});
     let ptr_ty = serde_json::json!({"RawPtr": [usize_ty(), "Const"]});
-    let path = ["fixture", "<Impl>", "OFFSETS"];
     let tref = serde_json::json!({
         "kind": {
             "TraitImpl": {
@@ -63781,129 +64037,7 @@ fn const_slice_item_reader_does_not_see_null_data_ptr() {
             ]
         }}
     });
-    let n = 1usize;
-    let elem = usize_ty();
-    let array_ty = serde_json::json!({"Array": [elem.clone(), n, null]});
-    let array_ref_ty = serde_json::json!({"Ref": ["Erased", array_ty.clone(), "Shared"]});
-    let consts = vec![serde_json::json!({"Const": [
-        {"Integer": {"Unsigned": ["Usize", "0"]}},
-        elem.clone()
-    ]})];
-    let local = |index: u64, ty: &serde_json::Value| {
-        serde_json::json!({
-            "index": index,
-            "name": null,
-            "span": span_json(),
-            "ty": ty
-        })
-    };
-    let assign = |dest: u64, dest_ty: &serde_json::Value, rvalue: serde_json::Value| {
-        serde_json::json!({
-            "span": span_json(),
-            "kind": {"Assign": [
-                {"kind": {"Local": dest}, "ty": dest_ty},
-                rvalue
-            ]}
-        })
-    };
-    let init_body = serde_json::json!({"Unstructured": {
-        "span": span_json(),
-        "locals": {"arg_count": 0, "locals": [
-            local(0, &slice_ty),
-            local(1, &array_ref_ty),
-            local(2, &array_ref_ty),
-            local(3, &array_ref_ty),
-            local(6, &array_ty)
-        ]},
-        "body": [{
-            "statements": [
-                assign(6, &array_ty, serde_json::json!({
-                    "Aggregate": [{"Array": [elem, n, null]}, consts]
-                })),
-                assign(3, &array_ref_ty, serde_json::json!({
-                    "Ref": {
-                        "place": {"kind": {"Local": 6}, "ty": array_ty},
-                        "kind": "Shared",
-                        "ptr_metadata": "None"
-                    }
-                })),
-                assign(2, &array_ref_ty, serde_json::json!({
-                    "Ref": {
-                        "place": {
-                            "kind": {"Projection": [
-                                {"kind": {"Local": 3}, "ty": array_ref_ty},
-                                "Deref"
-                            ]},
-                            "ty": array_ty
-                        },
-                        "kind": "Shared",
-                        "ptr_metadata": "None"
-                    }
-                })),
-                assign(1, &array_ref_ty, serde_json::json!({
-                    "Ref": {
-                        "place": {
-                            "kind": {"Projection": [
-                                {"kind": {"Local": 2}, "ty": array_ref_ty},
-                                "Deref"
-                            ]},
-                            "ty": array_ty
-                        },
-                        "kind": "Shared",
-                        "ptr_metadata": "None"
-                    }
-                })),
-                assign(0, &slice_ty, serde_json::json!({
-                    "UnaryOp": [
-                        {"Cast": {"Unsize": [slice_ty, {"Length": n}, []]}},
-                        {"Move": {"kind": {"Local": 1}, "ty": array_ref_ty}}
-                    ]
-                }))
-            ],
-            "kind": "Regular",
-            "terminator": {"span": span_json(), "kind": "Return"}
-        }]
-    }});
-    let mut init = init_fun(1, &path, init_body);
-    init["signature"]["output"] = slice_ty.clone();
-    let as_ptr = serde_json::json!({
-        "def_id": 2,
-        "item_meta": item_meta_json(&["core", "slice", "<Impl>", "as_ptr"], "", false),
-        "signature": {
-            "is_unsafe": false,
-            "inputs": [slice_ty],
-            "output": ptr_ty
-        },
-        "body": "Opaque"
-    });
-    let mut global = named_const_global(1, &path, "", true, "NamedConst", 1);
-    global["ty"] = slice_ty.clone();
-    let file = serde_json::json!({
-        "charon_version": "0.1.201",
-        "has_errors": false,
-        "translated": {
-            "crate_name": "fixture",
-            "type_decls": [],
-            "fun_decls": [reader, init, as_ptr],
-            "global_decls": [null, global],
-            "trait_decls": [],
-            "trait_impls": [{
-                "def_id": 0,
-                "impl_trait": {
-                    "id": 0,
-                    "generics": {
-                        "regions": [],
-                        "types": [slice_ty],
-                        "const_generics": [],
-                        "trait_refs": []
-                    }
-                },
-                "consts": [{"id": 1}]
-            }]
-        }
-    });
-    let llbc =
-        Llbc::from_slice(file.to_string().as_bytes()).expect("const slice as_ptr fixture parses");
+    let llbc = const_offsets_slice_llbc(reader, "as_ptr", ptr_ty);
     let err = crate::test_support::lower_function(&llbc, "offsets_as_ptr")
         .expect_err("item-reading consumer of a constant slice stays Unsupported");
     let msg = err.to_string();

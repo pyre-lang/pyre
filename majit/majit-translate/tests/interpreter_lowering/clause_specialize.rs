@@ -1367,6 +1367,53 @@ fn objectkey_setitem_lookup_done_orig_resolves_concretetype() {
     }
 }
 
+/// `rgc.py` `copy_struct_item` of a `StrKey` entry has a graph. The body
+/// tests `K::GC_REF_OFFSETS.is_empty()`, which borrows the associated slice
+/// through `&*s`; only its length is known. Without this graph every caller
+/// up to `insert_with_hash` has no annotation.
+#[test]
+fn copy_struct_item_of_str_key_entry_has_a_graph() {
+    let llbc = load_llbc(OBJECT_LLBC);
+    let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
+        std::slice::from_ref(llbc),
+        HostStaticAddrs::default(),
+        &["celldict", "rordereddict", "rordereddict_entries"],
+        &["module_dict_entries_insert_block"],
+    )
+    .expect("lower module_dict_entries_insert_block");
+    let copy = program
+        .functions
+        .iter()
+        .find(|f| f.name.contains("copy_struct_item__spec_StrKey_PyObject"))
+        .unwrap_or_else(|| {
+            panic!(
+                "no copy_struct_item graph, names {:?}",
+                program
+                    .functions
+                    .iter()
+                    .map(|f| f.name.as_str())
+                    .collect::<Vec<_>>()
+            )
+        });
+    let fields: Vec<&str> = copy
+        .graph()
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .filter_map(|op| match &op.kind {
+            OpKind::InteriorFieldWrite { field, .. } => Some(field.name.as_str()),
+            _ => None,
+        })
+        .collect();
+    for name in ["key", "f_valid", "value", "f_hash"] {
+        assert_eq!(
+            fields.iter().filter(|field| **field == name).count(),
+            1,
+            "one interior write of {name}, got {fields:?}"
+        );
+    }
+}
+
 /// Dict get/set jitcode must not still malloc `Interior`.
 ///
 /// `LLTypeMallocRemover` runs before the codewriter. A helper that

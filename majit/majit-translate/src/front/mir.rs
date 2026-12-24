@@ -13909,6 +13909,11 @@ fn lower_unstructured_body(
             };
             overflow + carrier
         };
+        // Before the call-site rule: an arm threaded here can hold a scoped
+        // call whose own `?` that rule then matches.
+        if result_exc_callee {
+            rewire_literal_result_questions(&mut lo.graph, static_addrs.error_carrier);
+        }
         if !lo.result_exc_call_results.is_empty() {
             let carrier = static_addrs.error_carrier;
             // `FromResidual::from_residual` of a foreign error becomes

@@ -3800,3 +3800,209 @@ fn nested_pair_items_use_the_inner_tuple_owner() {
         );
     }
 }
+
+/// `(if cond { Err(e) } else { Ok(7) })?`, with one more value that differs
+/// per arm carried past the `?`. Returns the graph and the `Ok` / `Err` /
+/// join / continue blocks.
+fn literal_result_question(result_owner: &str) -> (FunctionGraph, [crate::model::BlockId; 4]) {
+    use crate::flowspace::model::{ConstValue, Constant};
+    use crate::model::{BlockId, FieldDescriptor, Link};
+
+    const CONTROL_FLOW: &str = "core::ops::control_flow::ControlFlow";
+    let read = |graph: &mut FunctionGraph, block: BlockId, base: &Variable, name: &str, owner| {
+        graph
+            .push_op_var(
+                block,
+                OpKind::FieldRead {
+                    base: base.clone(),
+                    field: FieldDescriptor::new(name, Some(owner)),
+                    ty: ValueType::Int,
+                    pure: true,
+                },
+                true,
+            )
+            .expect("field read")
+    };
+    let mut graph = FunctionGraph::new("literal_result_question");
+    let start = graph.startblock;
+    let (join, join_in) = graph.create_block_with_arg_vars(2);
+    let mut arms = Vec::new();
+    for variant in ["Ok", "Err"] {
+        let (arm, _) = graph.create_block_with_arg_vars(0);
+        let carried = graph
+            .push_op_var(arm, OpKind::ConstStr(variant.as_bytes().to_vec()), true)
+            .expect("carried");
+        let shell = graph
+            .push_op_var(
+                arm,
+                OpKind::Call {
+                    target: CallTarget::synthetic_transparent_ctor_with_owner(
+                        vec![result_owner.into()],
+                        variant,
+                    ),
+                    args: Vec::new(),
+                    result_ty: ValueType::Ref(Some(format!("{result_owner}::{variant}"))),
+                },
+                true,
+            )
+            .expect("shell");
+        let (value, ty) = if variant == "Ok" {
+            (
+                LinkArg::Const(Constant::new(ConstValue::Int(7))),
+                ValueType::Int,
+            )
+        } else {
+            (LinkArg::Value(carried.clone()), ValueType::Ref(None))
+        };
+        graph.push_op_var(
+            arm,
+            OpKind::FieldWrite {
+                base: shell.clone(),
+                field: FieldDescriptor::new("__pos_0", Some(format!("{result_owner}::{variant}"))),
+                value,
+                ty,
+            },
+            false,
+        );
+        graph.set_goto(arm, join, vec![carried, shell]);
+        arms.push(arm);
+    }
+    let cond = graph
+        .push_op_var(start, OpKind::ConstBool(true), true)
+        .expect("cond");
+    graph.block_mut(start).exitswitch = Some(ExitSwitch::Value(cond));
+    graph.block_mut(start).exits = vec![
+        Link::new_mixed(
+            Vec::new(),
+            arms[0],
+            Some(ExitCase::Const(ConstValue::Int(0))),
+        ),
+        Link::new_mixed(
+            Vec::new(),
+            arms[1],
+            Some(ExitCase::Const(ConstValue::Int(1))),
+        ),
+    ];
+
+    let cf = graph
+        .push_op_var(
+            join,
+            OpKind::Call {
+                target: CallTarget::method("branch", Some("core::result::Result".into())),
+                args: vec![LinkArg::Value(join_in[1].clone())],
+                result_ty: ValueType::Ref(None),
+            },
+            true,
+        )
+        .expect("branch");
+    let (disc_block, disc_in) = graph.create_block_with_arg_vars(2);
+    graph.set_goto(join, disc_block, vec![join_in[0].clone(), cf]);
+    let disc = read(
+        &mut graph,
+        disc_block,
+        &disc_in[1],
+        "__discriminant",
+        CONTROL_FLOW.into(),
+    );
+    let (cont, cont_in) = graph.create_block_with_arg_vars(2);
+    let (brk, brk_in) = graph.create_block_with_arg_vars(1);
+    graph.block_mut(disc_block).exitswitch = Some(ExitSwitch::Value(disc));
+    graph.block_mut(disc_block).exits = vec![
+        Link::new_mixed(
+            disc_in.iter().cloned().map(LinkArg::Value).collect(),
+            cont,
+            Some(ExitCase::Const(ConstValue::Int(0))),
+        ),
+        Link::new_mixed(
+            vec![LinkArg::Value(disc_in[1].clone())],
+            brk,
+            Some(ExitCase::Const(ConstValue::Int(1))),
+        ),
+    ];
+    let payload = read(
+        &mut graph,
+        cont,
+        &cont_in[1],
+        "__pos_0",
+        format!("{CONTROL_FLOW}::Continue"),
+    );
+    graph.set_return(cont, Some(payload));
+    let error = read(
+        &mut graph,
+        brk,
+        &brk_in[0],
+        "__pos_0",
+        format!("{CONTROL_FLOW}::Break"),
+    );
+    let residual = graph
+        .push_op_var(
+            brk,
+            OpKind::Call {
+                target: CallTarget::method("from_residual", Some("core::ops::FromResidual".into())),
+                args: vec![LinkArg::Value(error)],
+                result_ty: ValueType::Ref(None),
+            },
+            true,
+        )
+        .expect("from_residual");
+    graph.set_return(brk, Some(residual));
+    (graph, [arms[0], arms[1], join, cont])
+}
+
+fn literal_question_carrier() -> crate::ErrorCarrierSpec<'static> {
+    crate::ErrorCarrierSpec {
+        carrier_path: "pyre_interpreter::error::PyError",
+        ..Default::default()
+    }
+}
+
+/// `flowcontext.py` `RAISE_VARARGS`: the raising arm leaves, the other arm
+/// falls through. `Ok` enters the continue block with the payload, `Err`
+/// keeps its shell as a plain `return Err`.
+#[test]
+fn literal_result_question_threads_each_arm() {
+    use crate::flowspace::model::ConstValue;
+
+    let (mut graph, [ok, err, join, cont]) =
+        literal_result_question("core::result::Result<i64,PyError>");
+    let ok_carried = graph.block(ok).operations[0].result.clone().unwrap();
+    let err_shell = graph.block(err).operations[1].result.clone().unwrap();
+    let rewritten = super::rewire_literal_result_questions(&mut graph, literal_question_carrier());
+    assert_eq!(rewritten, 1, "{}", graph.dump());
+
+    let [ok_link] = graph.block(ok).exits.as_slice() else {
+        panic!("Ok arm exits: {}", graph.dump());
+    };
+    assert_eq!(ok_link.target, cont);
+    assert_eq!(ok_link.args[0], LinkArg::Value(ok_carried));
+    let LinkArg::Const(payload) = &ok_link.args[1] else {
+        panic!("Ok arm passes {:?}", ok_link.args[1]);
+    };
+    assert_eq!(payload.value, ConstValue::Int(7));
+    assert_eq!(graph.block(ok).operations.len(), 1, "the Ok shell is gone");
+    assert!(graph.block(cont).operations.is_empty(), "no __pos_0 read");
+    assert_eq!(
+        graph.block(cont).exits[0].args[0],
+        LinkArg::Value(graph.block(cont).inputargs[1].clone())
+    );
+
+    let [err_link] = graph.block(err).exits.as_slice() else {
+        panic!("Err arm exits: {}", graph.dump());
+    };
+    assert_eq!(err_link.target, graph.returnblock);
+    assert_eq!(err_link.args, vec![LinkArg::Value(err_shell)]);
+    assert!(graph.block(join).operations.is_empty(), "join unreachable");
+}
+
+/// `from_residual` of another error type calls `From::from`; the arm is not
+/// a plain raise and the site keeps its `branch`.
+#[test]
+fn literal_result_question_of_another_error_is_left_alone() {
+    let (mut graph, [_, _, join, _]) =
+        literal_result_question("core::result::Result<i64,OtherError>");
+    let before = graph.dump();
+    let rewritten = super::rewire_literal_result_questions(&mut graph, literal_question_carrier());
+    assert_eq!(rewritten, 0);
+    assert_eq!(graph.dump(), before);
+    assert_eq!(graph.block(join).operations.len(), 1);
+}

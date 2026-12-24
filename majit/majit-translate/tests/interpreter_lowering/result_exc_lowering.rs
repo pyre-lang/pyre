@@ -5266,3 +5266,35 @@ fn stack_base_walk_depth_assembler_encodes_int_dest() {
         body.resulttypes
     );
 }
+
+/// `fresh_alloc_or_memory_error!(..)?` applies `?` to a join of a literal
+/// `Err` and a literal `Ok`. Each arm goes straight to its side of the `?`:
+/// `Ok` continues with the payload, `Err` raises. A `Result::branch` left on
+/// the join has no graph, and the annotator then blocks every `pow` caller.
+#[test]
+fn question_mark_on_a_literal_result_join_has_no_branch() {
+    for name in ["complex_powi", "float_pow_impl"] {
+        let graph = lower_function(interp(), name).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let leftover: Vec<String> = graph
+            .blocks
+            .iter()
+            .flat_map(|block| block.operations.iter().map(move |op| (block.id, op)))
+            .filter_map(|(id, op)| match &op.kind {
+                OpKind::Call {
+                    target: CallTarget::Method { name, .. },
+                    ..
+                } if name == "branch" || name == "from_residual" => Some(format!("{id:?} {name}")),
+                _ => None,
+            })
+            .collect();
+        assert!(leftover.is_empty(), "{name} keeps {leftover:?}");
+        assert_eq!(count_result_ctors(&graph), 0, "{name} keeps a Result shell");
+        let raises = graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.exits)
+            .filter(|link| link.target == graph.exceptblock)
+            .count();
+        assert!(raises >= 2, "{name} raises on {raises} links");
+    }
+}

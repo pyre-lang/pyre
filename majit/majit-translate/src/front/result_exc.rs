@@ -865,7 +865,7 @@ fn result_spelling_ok_is_unit(spelling: &str) -> Option<bool> {
 /// `Struct._names_without_voids`). `rnone.py` `NoneRepr` is only for a
 /// variable that is ONLY None (`bookkeeper.py` `immutablevalue(None)` =
 /// `s_None`).
-fn result_ok_payload_is_void(target: &CallTarget) -> bool {
+pub(crate) fn result_ok_payload_is_void(target: &CallTarget) -> bool {
     let CallTarget::SyntheticTransparentCtor {
         name, payload_void, ..
     } = target
@@ -6447,7 +6447,7 @@ fn aliases_in_block(graph: &FunctionGraph, block: usize, var: &Variable) -> Vec<
 /// Instantiated `Result<{args}>` of a `Result::Ok` / `Result::Err` ctor,
 /// when that ctor's error type is this carrier. Shape-driven: the ctor
 /// kind and the owner spelling, not a callee name.
-fn result_ctor_carrier_spelling(
+pub(crate) fn result_ctor_carrier_spelling(
     target: &CallTarget,
     spec: crate::ErrorCarrierSpec<'_>,
 ) -> Option<String> {
@@ -11758,7 +11758,7 @@ pub(crate) fn diamond_forward_chain(a: usize, path: &[usize]) -> Vec<(usize, usi
 }
 
 /// Map a Continue-arm link back into the call-block namespace.
-fn map_continue_arm_args(
+pub(crate) fn map_continue_arm_args(
     graph: &FunctionGraph,
     continue_link: &Link,
     cf_at_disc: &Variable,
@@ -15639,7 +15639,7 @@ struct Pos0Collapse {
 /// Empty is a discarded payload. Several same-owner `__pos_0` extracts of
 /// one carrier are one payload (`ExceptionTransformer.transform_completely`
 /// remaps every extract of T).
-fn classify_pos0_carrier(
+pub(crate) fn classify_pos0_carrier(
     graph: &FunctionGraph,
     block: usize,
     pos: usize,
@@ -18457,7 +18457,7 @@ fn forwards_to_returnblock(
 /// Return the exceptional finally-cleanups that a rewrite must preserve
 /// (`guessexception` / translator exception transform; pyframe.py
 /// `execute_frame`).
-fn finally_cleanups_to_returnblock(
+pub(crate) fn finally_cleanups_to_returnblock(
     graph: &FunctionGraph,
     block: usize,
     var: &Variable,
@@ -20308,7 +20308,7 @@ fn narrow_call_result_ty(
 /// name whose only annotation is `T`.
 /// `Variable.copy` (`flowspace/model.py`): a minted phi / remint keeps the
 /// source's `concretetype` (`rffi.py` `CCHARP` stamp included).
-fn copy_concretetype(from: &Variable, to: &Variable) {
+pub(crate) fn copy_concretetype(from: &Variable, to: &Variable) {
     if let Some(ct) = from.concretetype() {
         to.set_concretetype(Some(ct));
     }
@@ -20377,14 +20377,17 @@ fn predecessor_exits_from(
 /// `collapse_rebuilt_shell_match` / `strip_tracked_hops` rewrite them
 /// before those blocks are startblock-reachable. `mkentrymap` runs only
 /// on a complete graph.
-fn predecessor_exits(graph: &FunctionGraph, block: usize) -> Vec<(usize, usize)> {
+pub(crate) fn predecessor_exits(graph: &FunctionGraph, block: usize) -> Vec<(usize, usize)> {
     predecessor_exits_from(graph, block, 0..graph.blocks.len())
 }
 
 /// Incoming links of startblock-reachable predecessors
 /// (`FunctionGraph.iterlinks`; `mkentrymap`). Complete graphs only
 /// (`plan_exception_sum_match`).
-fn reachable_predecessor_exits(graph: &FunctionGraph, block: usize) -> Vec<(usize, usize)> {
+pub(crate) fn reachable_predecessor_exits(
+    graph: &FunctionGraph,
+    block: usize,
+) -> Vec<(usize, usize)> {
     predecessor_exits_from(
         graph,
         block,
@@ -22051,7 +22054,7 @@ fn collapse_payload_projection(graph: &mut FunctionGraph, payload: &Variable) {
     }
 }
 
-fn remap_var_uses_in_block(
+pub(crate) fn remap_var_uses_in_block(
     graph: &mut FunctionGraph,
     target: crate::model::BlockId,
     from: &Variable,

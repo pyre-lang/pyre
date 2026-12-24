@@ -4784,6 +4784,18 @@ impl<'a> Lowering<'a> {
         Ok(())
     }
 
+    /// Bind `dest` to a constant pair slice: the length alone, in place of
+    /// the `{ptr, len}` pair.
+    fn bind_const_slice_len(&mut self, dest: usize, len: Variable) {
+        self.local_var[dest] = Some(LocalValue::One(len.clone()));
+        if let Some(len_slot) = self.len_shadow[dest] {
+            self.local_var[len_slot] = Some(LocalValue::One(len));
+        }
+        self.positional_aggregate_locals.remove(&dest);
+        self.string_byte_view_locals.retain(|&l| l != dest);
+        self.list_view_locals.retain(|&l| l != dest);
+    }
+
     /// `dest = rvalue` into pair slice local `dest`. A copy or reborrow of
     /// another pair takes both words. An `Unsize` of `&[T; N]` binds the
     /// array address and `N`.
@@ -4801,20 +4813,28 @@ impl<'a> Lowering<'a> {
         if let Rvalue::Use(Operand::Const(value), _) = &rvalue
             && self.pair_slice_kind(&dest_ty).is_some()
         {
-            if let Some(items) = self.resolved_trait_const_slice_items(value) {
+            // A local another write gives a `{ptr, len}` pair is a pair at
+            // the merge (`length_only_locals`); the constant has no data
+            // word for it.
+            if self.length_only[dest]
+                && let Some(items) = self.resolved_trait_const_slice_items(value)
+            {
                 let len = self.emit_const_uint(mir_bb, items.len() as u64);
-                self.local_var[dest] = Some(LocalValue::One(len.clone()));
-                if let Some(len_slot) = self.len_shadow[dest] {
-                    self.local_var[len_slot] = Some(LocalValue::One(len));
-                }
-                self.positional_aggregate_locals.remove(&dest);
-                self.string_byte_view_locals.retain(|&l| l != dest);
-                self.list_view_locals.retain(|&l| l != dest);
+                self.bind_const_slice_len(dest, len);
                 return Ok(());
             }
             return Err(LowerError::Unsupported(format!(
                 "bb{mir_bb}: pair slice constant"
             )));
+        }
+        // A copy or `&*s` reborrow of that constant is the same constant.
+        if self.length_only[dest]
+            && let Some(src) = pair_slice_alias_source(&rvalue)
+            && let Some(LocalValue::One(len) | LocalValue::Impossible(len)) =
+                self.local_var.get(src).and_then(|slot| slot.clone())
+        {
+            self.bind_const_slice_len(dest, len);
+            return Ok(());
         }
         // A copy of an enumerate adapter or Repeat `IterMut` carries the
         // slice iterator's index and item pointer (`ListIteratorRepr`).
@@ -14136,51 +14156,92 @@ pub(in crate::front::mir) fn pair_start_shadows_of(
         .collect()
 }
 
+/// Local `s` of an rvalue `s` or `&*s`: both name the slice `s` borrows.
+fn pair_slice_alias_source(rvalue: &Rvalue) -> Option<usize> {
+    let place = match rvalue {
+        Rvalue::Use(Operand::Copy(place) | Operand::Move(place), _) => place,
+        Rvalue::Ref { place, .. } => match &place.kind {
+            PlaceKind::Projection(inner, ProjectionElem::Atom(atom)) if atom == "Deref" => inner,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    match place.kind {
+        PlaceKind::Local(local) => Some(local as usize),
+        _ => None,
+    }
+}
+
 /// Locals bound to a constant pair slice's length only
-/// (`FixedSizeListRepr.prepare_const`). Copies keep the classification.
+/// (`FixedSizeListRepr.prepare_const`). Copies and `&*s` reborrows keep the
+/// classification. Every write has to be such a constant: a local that
+/// another write gives a `{ptr, len}` pair is a pair.
 pub(in crate::front::mir) fn length_only_locals(body: &Unstructured, llbc: &Llbc) -> Vec<bool> {
     let n = body.locals.locals.len();
-    let mut out = vec![false; n];
-    let mut changed = true;
+    let is_pair_slice = |ty: &TyRef| {
+        tyref_pair_slice_item_kind(ty, llbc)
+            .is_some_and(|kind| PAIR_SLICE_ITEM_KINDS.contains(&kind))
+    };
     let forward_blocks = forward_reachable_mask(llbc, body);
-    while changed {
-        changed = false;
-        for (bb_idx, bb) in body.body().iter().enumerate() {
-            if !forward_blocks.get(bb_idx).copied().unwrap_or(false) {
+    let mut out = vec![false; n];
+    let mut other_write = vec![false; n];
+    // The caller writes the formals.
+    for formal in other_write
+        .iter_mut()
+        .skip(1)
+        .take(body.locals.arg_count as usize)
+    {
+        *formal = true;
+    }
+    let mut aliases: Vec<(usize, usize)> = Vec::new();
+    for (bb_idx, bb) in body.body().iter().enumerate() {
+        if !forward_blocks.get(bb_idx).copied().unwrap_or(false) {
+            continue;
+        }
+        for stmt in &bb.statements {
+            let Ok(StmtKind::Assign(place, rvalue)) = stmt.stmt_kind_ref() else {
+                continue;
+            };
+            let PlaceKind::Local(dest) = place.kind else {
+                continue;
+            };
+            let dest = dest as usize;
+            if dest >= n {
                 continue;
             }
-            for stmt in &bb.statements {
-                let Ok(StmtKind::Assign(place, rvalue)) = stmt.stmt_kind_ref() else {
-                    continue;
-                };
-                let PlaceKind::Local(dest) = place.kind else {
-                    continue;
-                };
-                let dest = dest as usize;
-                if dest >= n || out[dest] {
-                    continue;
-                }
-                let mark = match rvalue {
-                    Rvalue::Use(Operand::Const(_), _) => {
-                        tyref_pair_slice_item_kind(&place.ty, llbc)
-                            .is_some_and(|kind| PAIR_SLICE_ITEM_KINDS.contains(&kind))
-                    }
-                    Rvalue::Use(Operand::Copy(src) | Operand::Move(src), _) => match &src.kind {
-                        PlaceKind::Local(src_local) => {
-                            out.get(*src_local as usize).copied().unwrap_or(false)
-                        }
-                        _ => false,
-                    },
-                    _ => false,
-                };
-                if mark {
-                    out[dest] = true;
-                    changed = true;
-                }
+            if !is_pair_slice(&place.ty) {
+                other_write[dest] = true;
+            } else if matches!(rvalue, Rvalue::Use(Operand::Const(_), _)) {
+                out[dest] = true;
+            } else if let Some(src) = pair_slice_alias_source(rvalue).filter(|&src| src < n) {
+                out[dest] = true;
+                aliases.push((dest, src));
+            } else {
+                other_write[dest] = true;
             }
         }
+        if let Ok(TermKind::Call { call, .. }) = bb.term_ref(llbc)
+            && let PlaceKind::Local(dest) = call.dest.kind
+            && let Some(slot) = other_write.get_mut(dest as usize)
+        {
+            *slot = true;
+        }
     }
-    out
+    for (slot, other) in out.iter_mut().zip(&other_write) {
+        *slot &= !other;
+    }
+    loop {
+        let mut changed = false;
+        for &(dest, src) in &aliases {
+            if out[dest] && !out[src] {
+                out[dest] = false;
+                changed = true;
+            }
+        }
+        if !changed {
+            return out;
+        }
+    }
 }
 
 /// The role of a MIR local in a `[T; N]` array the lowering keeps in a raw
