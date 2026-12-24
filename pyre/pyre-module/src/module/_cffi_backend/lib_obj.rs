@@ -292,11 +292,11 @@ fn build_attr(w_lib: PyObjectRef, w_attr: PyObjectRef) -> Result<Option<PyObject
                     )));
                 }
                 let ptr = if g.address.is_null() {
-                    cdlopen_fetch(roots.get(lib_slot), attr)?
+                    cdlopen_fetch(roots.get(lib_slot), attr)? as usize
                 } else {
-                    g.address.cast()
+                    g.address as usize
                 };
-                cglob::new_glob(attr, roots.get(ct_slot), ptr, std::ptr::null_mut())
+                cglob::new_glob(attr, roots.get(ct_slot), ptr, 0)
             }
             parse_c_type::OP_GLOBAL_VAR_F => {
                 let w_ct = realize_c_type::realize_c_type(
@@ -304,7 +304,7 @@ fn build_attr(w_lib: PyObjectRef, w_attr: PyObjectRef) -> Result<Option<PyObject
                     ctx.types,
                     parse_c_type::getarg(g.type_op),
                 )?;
-                cglob::new_glob(attr, w_ct, std::ptr::null_mut(), g.address.cast())
+                cglob::new_glob(attr, w_ct, 0, g.address as usize)
             }
             parse_c_type::OP_CONSTANT_INT | parse_c_type::OP_ENUM => {
                 realize_c_type::realize_global_int(roots.get(ffi_slot), g, index)?
@@ -369,7 +369,11 @@ fn build_attr(w_lib: PyObjectRef, w_attr: PyObjectRef) -> Result<Option<PyObject
     Ok(Some(roots.get(result_slot)))
 }
 
-fn get_attr(
+/// Cold `KeyError` miss path of `W_LibObject._get_attr` (`lib_obj.py`):
+/// `_build_attr` plus special `__all__`/`__dict__`/`__class__`/`__name__`
+/// attributes and `AttributeError` formatting.
+#[majit_macros::dont_look_inside]
+pub fn get_attr_miss(
     w_lib: PyObjectRef,
     w_attr: PyObjectRef,
     is_getattr: bool,
@@ -377,25 +381,8 @@ fn get_attr(
     let roots = pyre_object::gc_roots::push_roots();
     let lib_slot = roots.pin_roots(&[w_lib, w_attr]);
     let attr_slot = lib_slot + 1;
-    // `_get_attr` does `space.text_w` then `_get_attr_elidable`. The type
-    // check is `isinstance` (`expect_str`); `text_w`'s UTF-8 scan
-    // (`w_str_first_surrogate`, `@jit.dont_look_inside`) stays off this
-    // hit — interned attr names are already `str`.
-    if !unsafe { pyre_object::is_str(roots.get(attr_slot)) } {
-        return Err(unsafe {
-            PyError::from_exc_object(pyerror_expected_str_to_exc_object(roots.get(attr_slot)))
-        });
-    }
-    // `_get_attr`: `return self._get_attr_elidable(attr)` on the try hit;
-    // `_build_attr` only on KeyError (`lib_obj.py`).
-    match get_attr_elidable(lib_arg(roots.get(lib_slot))?, roots.get(attr_slot)) {
-        Ok(value) => return Ok(value),
-        Err(e) if e.kind == PyErrorKind::KeyError => {
-            if let Some(value) = build_attr(roots.get(lib_slot), roots.get(attr_slot))? {
-                return Ok(value);
-            }
-        }
-        Err(e) => return Err(e),
+    if let Some(value) = build_attr(roots.get(lib_slot), roots.get(attr_slot))? {
+        return Ok(value);
     }
     let attr =
         unsafe { pyre_object::as_str_unchecked(pyre_object::w_str_get_wtf8(roots.get(attr_slot))) };
@@ -424,6 +411,35 @@ fn get_attr(
         "cffi library '{}' has no function, constant or global variable named '{attr}'",
         libname(lib_arg(roots.get(lib_slot))?)?
     )))
+}
+
+fn get_attr(
+    w_lib: PyObjectRef,
+    w_attr: PyObjectRef,
+    is_getattr: bool,
+) -> Result<PyObjectRef, PyError> {
+    let roots = pyre_object::gc_roots::push_roots();
+    let lib_slot = roots.base();
+    let _ = roots.pin_root(w_lib);
+    let attr_slot = lib_slot + 1;
+    let _ = roots.pin_root(w_attr);
+    // `_get_attr` does `space.text_w` then `_get_attr_elidable`. The type
+    // check is `isinstance` (`expect_str`); `text_w`'s UTF-8 scan
+    // (`w_str_first_surrogate`, `@jit.dont_look_inside`) stays off this
+    // hit — interned attr names are already `str`.
+    if !unsafe { pyre_object::is_str(roots.get(attr_slot)) } {
+        return Err(unsafe {
+            PyError::from_exc_object(pyerror_expected_str_to_exc_object(roots.get(attr_slot)))
+        });
+    }
+    // `_get_attr`: `_get_attr_elidable` first, `_build_attr` on KeyError.
+    match get_attr_elidable(lib_arg(roots.get(lib_slot))?, roots.get(attr_slot)) {
+        Ok(value) => Ok(value),
+        Err(e) if e.kind == PyErrorKind::KeyError => {
+            get_attr_miss(roots.get(lib_slot), roots.get(attr_slot), is_getattr)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// `W_LibObject.descr_getattribute`.
@@ -492,6 +508,8 @@ fn lib_dir(args: &[PyObjectRef]) -> Result<PyObjectRef, PyError> {
     dir1(args[0], false)
 }
 
+/// `W_LibObject.dir1` — cold C-struct `ctx.globals` loop for `dir(lib)` / `lib.__all__`.
+#[majit_macros::dont_look_inside]
 fn dir1(w_lib: PyObjectRef, ignore_global_vars: bool) -> Result<PyObjectRef, PyError> {
     let roots = pyre_object::gc_roots::push_roots();
     let lib_slot = roots.base();
@@ -524,6 +542,8 @@ fn dir1(w_lib: PyObjectRef, ignore_global_vars: bool) -> Result<PyObjectRef, PyE
     Ok(roots.get(result_slot))
 }
 
+/// `W_LibObject.full_dict_copy` — cold C-struct `ctx.globals` loop for `lib.__dict__`.
+#[majit_macros::dont_look_inside]
 fn full_dict_copy(w_lib: PyObjectRef) -> Result<PyObjectRef, PyError> {
     let roots = pyre_object::gc_roots::push_roots();
     let lib_slot = roots.base();

@@ -332,6 +332,10 @@ pub enum CallTarget {
         /// Exact direct-callee graph instance. See [`Self::Method`].
         #[serde(skip, default)]
         fun_decl_id: Option<std::sync::Arc<CallTargetDecl>>,
+        /// Call-site LLBC `generics.types` as Rust paths. Residual shims
+        /// instantiate the monomorphic item; Regular calls ignore this.
+        #[serde(skip, default)]
+        generic_rust_args: Vec<String>,
         /// `specialize.py default_specialize` cache key this call names.
         /// `AccessDirect` is `(AccessDirect, None)`; `Regular` is every
         /// other graph. Copied onto [`crate::parse::CallPath`] when the
@@ -465,6 +469,7 @@ pub fn fn_const_named_function(target: &CallTarget) -> Option<CallTarget> {
         CallTarget::FunctionPath {
             resolved_path,
             fun_decl_id,
+            generic_rust_args,
             specialization,
             is_closure_body,
             ..
@@ -472,6 +477,7 @@ pub fn fn_const_named_function(target: &CallTarget) -> Option<CallTarget> {
             segments,
             resolved_path: resolved_path.clone(),
             fun_decl_id: fun_decl_id.clone(),
+            generic_rust_args: generic_rust_args.clone(),
             specialization: *specialization,
             is_closure_body: *is_closure_body,
         }),
@@ -641,6 +647,7 @@ impl CallTarget {
             segments: segments.into_iter().map(Into::into).collect(),
             resolved_path: None,
             fun_decl_id: None,
+            generic_rust_args: Vec::new(),
             specialization: crate::parse::GraphSpecialization::Regular,
             is_closure_body: false,
         }
@@ -652,6 +659,7 @@ impl CallTarget {
             segments: path.segments.clone(),
             resolved_path: None,
             fun_decl_id: None,
+            generic_rust_args: Vec::new(),
             specialization: path.specialization,
             is_closure_body: false,
         }
@@ -670,6 +678,27 @@ impl CallTarget {
                 specialization: *specialization,
             }),
             _ => None,
+        }
+    }
+
+    /// Stamp the call-site generic type arguments spelled as Rust paths.
+    pub fn with_generic_rust_args(mut self, args: Vec<String>) -> Self {
+        if let CallTarget::FunctionPath {
+            generic_rust_args, ..
+        } = &mut self
+        {
+            *generic_rust_args = args;
+        }
+        self
+    }
+
+    /// Call-site generic type arguments. Empty when the callee is not generic.
+    pub fn generic_rust_args(&self) -> &[String] {
+        match self {
+            CallTarget::FunctionPath {
+                generic_rust_args, ..
+            } => generic_rust_args,
+            _ => &[],
         }
     }
 
@@ -1840,6 +1869,12 @@ pub enum OpKind {
         /// (`rewrite_op_getarrayitem`: `pure = ''` when
         /// `ARRAY._gckind != 'gc'`).
         pure: bool,
+        /// Address of an inline item, not the item's value. Same flag
+        /// FieldRead records on [`FieldDescriptor::taken_by_address`]:
+        /// `&base[i]` of a by-value multi-word item (String / Vec header
+        /// / inline struct) is `getarraysubstruct`, which RPython lowers
+        /// through `rewrite_op_direct_ptradd`.
+        taken_by_address: bool,
     },
     /// `arraylen_gc(array, arraydescr)` — read a GcArray's length
     /// header (`len(l.items)`, rlist.py:251).  Carries only the array
@@ -2920,7 +2955,7 @@ impl LinkArg {
     pub fn into_variable(self) -> crate::flowspace::model::Variable {
         match self {
             Self::Value(var) => var,
-            Self::Const(_) => panic!("Call.args entry is a Constant; handle LinkArg::Const"),
+            Self::Const(c) => panic!("Call.args entry is a Constant; handle LinkArg::Const: {c:?}"),
         }
     }
 
@@ -3163,7 +3198,7 @@ pub fn cast_pointer_root(kind: &OpKind) -> Option<&str> {
 /// `compute_lifetimes` unions that operand with the result; the op is
 /// not a use. `__cast_pointer` is the Call spelling; `CAST_INSTANCE` is
 /// pyre's fuse-time `cast_pointer` (`is_identity_cast_path`).
-fn identity_operand(kind: &OpKind) -> Option<&crate::flowspace::model::Variable> {
+pub(crate) fn identity_operand(kind: &OpKind) -> Option<&crate::flowspace::model::Variable> {
     match kind {
         OpKind::UnaryOp { op, operand, .. } if op == "same_as" || op == "cast_pointer" => {
             Some(operand)
@@ -3742,28 +3777,27 @@ impl FrameState {
     /// Constants and None slots pass through unchanged.
     pub fn copy(&self, graph: &mut FunctionGraph) -> FrameState {
         use crate::flowspace::model::{Hlvalue, Variable};
-        // `_copy(v)` — each call independently mints a fresh Variable.
-        // `Variable(v)` (model.py) copies the source's name
-        // prefix via `rename(v)`, which reads `v._name`; carry the
-        // source slot's name onto the fresh Variable so the freshened
-        // state's phi inputs keep their human-readable names.
-        let copy_hlvalue = |h: &Hlvalue, graph: &mut FunctionGraph| -> Hlvalue {
-            match h {
-                Hlvalue::Variable(src) => {
-                    // `_copy(v) -> Variable(v)` (framestate.py): fresh
-                    // Variable carrying the source's `_name` prefix.
-                    // Annotation and concretetype stay unset.
-                    let mut nv = graph.alloc_value_var();
-                    nv.rename_from(src);
-                    Hlvalue::Variable(nv)
-                }
-                other => other.clone(),
-            }
-        };
+        // `_copy(v) -> Variable(v)` (framestate.py / model.py): a fresh
+        // Variable carrying the source's `_name` prefix via `rename(v)`.
+        // RPython leaves `annotation` / `concretetype` None because
+        // rtyping has not run (`Variable.__init__`). Pyre stamps
+        // `concretetype` at the producer (`rtyper.py` `setconcretetype`
+        // analogue on the Call result), and a Call is a MIR terminator,
+        // so the successor's Discriminant reads this copied Variable
+        // (`rnone.py` `rtype_is_None` is `getkind(v.concretetype)`).
+        // `Variable.copy` already copies that cell (`copygraph`,
+        // `SSA_to_SSI`); annotation stays None as in `Variable(v)`.
         let copy_var = |v: &Variable, graph: &mut FunctionGraph| -> Variable {
             let mut nv = graph.alloc_value_var();
             nv.rename_from(v);
+            nv.set_concretetype(v.concretetype());
             nv
+        };
+        let copy_hlvalue = |h: &Hlvalue, graph: &mut FunctionGraph| -> Hlvalue {
+            match h {
+                Hlvalue::Variable(src) => Hlvalue::Variable(copy_var(src, graph)),
+                other => other.clone(),
+            }
         };
         // `locals_w` is the authoritative carrier (framestate.py __init__).
         // When `locals_w` is empty (pre-Z4.A.6 fixtures), fall back
@@ -8684,6 +8718,11 @@ pub(crate) fn prune_dead_boxing_remnants(graph: &mut FunctionGraph) -> usize {
             {
                 true
             }
+            // A fresh `newlist` whose result is never read (`simplify.py`
+            // `transform_dead_op_vars` / `malloc.py` `remove_simple_mallocs`),
+            // e.g. the `&[...]` slice left behind after `shadow_stack_erase`
+            // removes `pin_roots` / `publish_roots`.
+            OpKind::NewList { .. } => true,
             OpKind::Call {
                 target: CallTarget::FunctionPath { segments, .. },
                 args,
@@ -8877,6 +8916,25 @@ pub(crate) fn prune_dead_boxing_remnants(graph: &mut FunctionGraph) -> usize {
         });
     }
     removed
+}
+
+/// `object_array_unsize_newlist` stamps `Ptr(GcArray(GCREF))` on a
+/// high-level `newlist` so `rewrite_fixed_newlist` (`do_fixed_newlist`)
+/// can expand it. `newlist` is `CanRemove`; an erased `pin_roots` leaves
+/// that list unread, and dropping it here removes the ARRAY the expansion
+/// plants.
+fn newlist_holds_fixed_gcarray(op: &SpaceOperation) -> bool {
+    if !matches!(&op.kind, OpKind::NewList { .. }) {
+        return false;
+    }
+    let Some(ct) = op.result.as_ref().and_then(|v| v.concretetype()) else {
+        return false;
+    };
+    use crate::translator::rtyper::lltypesystem::lltype::{GcKind, LowLevelType, PtrTarget};
+    matches!(
+        ct,
+        LowLevelType::Ptr(p) if matches!(&p.TO, PtrTarget::Array(a) if a._gckind == GcKind::Gc)
+    )
 }
 
 /// Remove dead operations and input arguments using the backward dataflow from
@@ -9294,7 +9352,10 @@ fn prune_dead_phis_impl(graph: &mut FunctionGraph, lookup: Option<&dyn ModelGrap
             //   else:                           dependencies[result] += args
             // An op without a result stands for a void result Variable,
             // which nothing reads, so its operands depend on nothing live.
-            if can_remove_op(&op.kind) && Some(i) != raising_op_idx {
+            if can_remove_op(&op.kind)
+                && Some(i) != raising_op_idx
+                && !newlist_holds_fixed_gcarray(op)
+            {
                 if let Some(result_var) = op.result.clone() {
                     dependencies.entry(result_var).or_default().extend(operands);
                 }
@@ -9427,7 +9488,12 @@ fn prune_dead_phis_impl(graph: &mut FunctionGraph, lookup: Option<&dyn ModelGrap
                         && model_call_llop_name(&op.kind).is_none()
                         && !rec_op_has_side_effects(&op.kind, lookup, None)
                 });
-            if (dead && can_remove_op(&op.kind) && Some(i) != raising_op_idx) || dead_direct_call {
+            if (dead
+                && can_remove_op(&op.kind)
+                && Some(i) != raising_op_idx
+                && !newlist_holds_fixed_gcarray(op))
+                || dead_direct_call
+            {
                 dead_op_positions.push((block.id, i));
             }
         }
@@ -10439,6 +10505,14 @@ pub struct FuncEffects {
     /// (`pypy/module/pypyjit/policy.py` `PyPyJitPolicy`); `None` stands
     /// for the absent attribute that `func.__module__ or '?'` covers.
     pub module: Option<String>,
+    /// Host trampoline ABI does not match the lowered graph: a formal is
+    /// `FrameAnchor` / `&FrameAnchor`, which the front end paints as the
+    /// frame `Ref`, while rustc still sees `{depth: usize}`.
+    /// `getfunctionptr(graph)` would build `FUNCTYPE` from the graph so
+    /// `bhimpl_inline_call_*` could native-call; pyre binds a separate
+    /// host address. Same refusal as `__majit_wrap_*`: leave `fnaddr`
+    /// symbolic so blackhole interprets the erased jitcode.
+    pub erased_frame_anchor_abi: bool,
 }
 
 impl Default for FuncEffects {
@@ -10464,6 +10538,7 @@ impl Default for FuncEffects {
             unroll_safe: false,
             is_closure_body: false,
             module: None,
+            erased_frame_anchor_abi: false,
         }
     }
 }
@@ -10581,6 +10656,7 @@ impl FuncEffects {
         if other.module.is_some() {
             self.module = other.module.clone();
         }
+        self.erased_frame_anchor_abi |= other.erased_frame_anchor_abi;
     }
 }
 
@@ -11943,6 +12019,31 @@ impl FunctionGraph {
             },
         });
         res
+    }
+
+    /// Address `NULL` (`history.py` `getkind` of a raw `Ptr` is `'int'`).
+    /// `rnone.py` `rtype_is_None` of an Address is `adr_eq(v, NULL)`, which
+    /// becomes `int_eq` then `int_is_zero`. A `null_mut()` call is a GC
+    /// `SomeInstance` and would mix that int word with a Ref.
+    /// Used when the producer Variable is already Signed
+    /// (`var_result_is_int_bank`) and the dest place type is still a
+    /// generic `Option` (`rtyper.py` `setconcretetype`).
+    pub fn push_address_null(&mut self, block: BlockId) -> crate::flowspace::model::Variable {
+        let res = self.alloc_value_var_with_type(ConcreteType::Signed);
+        self.block_mut(block).operations.push(SpaceOperation {
+            result: Some(res.clone()),
+            kind: OpKind::ConstInt(0),
+        });
+        res
+    }
+
+    /// The value lives in the int bank: `Variable.concretetype` `getkind`
+    /// is Signed (`rtyper.py` `setconcretetype`, `history.py` `getkind`).
+    /// `rnone.py` `rtype_is_None` dispatches on that repr, not on a later
+    /// consumer's place type (a generic `Option` place can type Ref while
+    /// the producer Call already stamped Int).
+    pub fn var_result_is_int_bank(var: &crate::flowspace::model::Variable) -> bool {
+        matches!(Self::concretetype_of(var), ConcreteType::Signed)
     }
 
     /// Mint a fresh value [`crate::flowspace::model::Variable`] with its
@@ -13910,6 +14011,7 @@ mod tests {
             unroll_safe: true,
             is_closure_body: true,
             module: Some("m".to_string()),
+            erased_frame_anchor_abi: true,
             ..FuncEffects::default()
         };
 
@@ -15926,6 +16028,7 @@ mod tests {
                     segments: vec!["core".into(), "ptr".into(), "write".into()],
                     resolved_path: None,
                     fun_decl_id: None,
+                    generic_rust_args: Vec::new(),
                     specialization: crate::parse::GraphSpecialization::Regular,
                     is_closure_body: false,
                 },
@@ -16029,6 +16132,7 @@ mod tests {
                     segments: vec!["core".into(), "ptr".into(), "write".into()],
                     resolved_path: None,
                     fun_decl_id: None,
+                    generic_rust_args: Vec::new(),
                     specialization: crate::parse::GraphSpecialization::Regular,
                     is_closure_body: false,
                 },
@@ -16125,6 +16229,7 @@ mod tests {
                     segments: vec!["core".into(), "ptr".into(), "write".into()],
                     resolved_path: None,
                     fun_decl_id: None,
+                    generic_rust_args: Vec::new(),
                     specialization: crate::parse::GraphSpecialization::Regular,
                     is_closure_body: false,
                 },
@@ -16170,6 +16275,7 @@ mod tests {
                         segments: vec!["core".into(), "ptr".into(), "write".into()],
                         resolved_path: None,
                         fun_decl_id: None,
+                        generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
                         is_closure_body: false,
                     },
@@ -16276,6 +16382,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        generic_rust_args: Vec::new(),
                         is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![destination.clone(), source.clone()]),
@@ -16402,6 +16509,7 @@ mod tests {
                     segments: vec!["core".into(), "ptr".into(), "write".into()],
                     resolved_path: None,
                     fun_decl_id: None,
+                    generic_rust_args: Vec::new(),
                     specialization: crate::parse::GraphSpecialization::Regular,
                     is_closure_body: false,
                 },
@@ -16479,6 +16587,7 @@ mod tests {
                     segments: vec!["core".into(), "ptr".into(), "write".into()],
                     resolved_path: None,
                     fun_decl_id: None,
+                    generic_rust_args: Vec::new(),
                     specialization: crate::parse::GraphSpecialization::Regular,
                     is_closure_body: false,
                 },
@@ -16533,6 +16642,7 @@ mod tests {
                             segments: vec!["core".into(), "ptr".into(), "write".into()],
                             resolved_path: None,
                             fun_decl_id: None,
+                            generic_rust_args: Vec::new(),
                             specialization: crate::parse::GraphSpecialization::Regular,
                             is_closure_body: false,
                         },
@@ -16687,6 +16797,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        generic_rust_args: Vec::new(),
                         is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![destination.clone(), aggregate]),
@@ -17008,6 +17119,7 @@ mod tests {
                         segments: vec!["core".into(), "ptr".into(), "write".into()],
                         resolved_path: None,
                         fun_decl_id: None,
+                        generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
                         is_closure_body: false,
                     },
@@ -17088,6 +17200,7 @@ mod tests {
                         segments: vec!["core".into(), "ptr".into(), "write".into()],
                         resolved_path: None,
                         fun_decl_id: None,
+                        generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
                         is_closure_body: false,
                     },
@@ -17644,6 +17757,7 @@ mod tests {
                         ],
                         resolved_path: None,
                         fun_decl_id: None,
+                        generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
                         is_closure_body: false,
                     },
@@ -17767,6 +17881,7 @@ mod tests {
                         ],
                         resolved_path: None,
                         fun_decl_id: None,
+                        generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
                         is_closure_body: false,
                     },
@@ -17924,6 +18039,7 @@ mod tests {
                         ],
                         resolved_path: None,
                         fun_decl_id: None,
+                        generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
                         is_closure_body: false,
                     },
@@ -18120,6 +18236,7 @@ mod tests {
                         ],
                         resolved_path: None,
                         fun_decl_id: None,
+                        generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
                         is_closure_body: false,
                     },
@@ -18136,6 +18253,7 @@ mod tests {
                     segments: vec!["core".into(), "ptr".into(), "write".into()],
                     resolved_path: None,
                     fun_decl_id: None,
+                    generic_rust_args: Vec::new(),
                     specialization: crate::parse::GraphSpecialization::Regular,
                     is_closure_body: false,
                 },
@@ -18152,6 +18270,7 @@ mod tests {
                         segments: vec!["boxed".into(), "Box".into(), "assume_init".into()],
                         resolved_path: None,
                         fun_decl_id: None,
+                        generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
                         is_closure_body: false,
                     },
@@ -18437,6 +18556,7 @@ mod tests {
                         segments: vec!["boxed".into(), "Box".into(), "new".into()],
                         resolved_path: None,
                         fun_decl_id: None,
+                        generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
                         is_closure_body: false,
                     },
@@ -18554,6 +18674,7 @@ mod tests {
                         ],
                         resolved_path: None,
                         fun_decl_id: None,
+                        generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
                         is_closure_body: false,
                     },
@@ -18630,6 +18751,7 @@ mod tests {
                         ],
                         resolved_path: None,
                         fun_decl_id: None,
+                        generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
                         is_closure_body: false,
                     },
@@ -18684,6 +18806,7 @@ mod tests {
                             segments: path.iter().map(|s| (*s).to_string()).collect(),
                             resolved_path: None,
                             fun_decl_id: None,
+                            generic_rust_args: Vec::new(),
                             specialization: crate::parse::GraphSpecialization::Regular,
                             is_closure_body: false,
                         },
@@ -18914,6 +19037,7 @@ mod tests {
                             segments: path.iter().map(|s| (*s).to_string()).collect(),
                             resolved_path: None,
                             fun_decl_id: None,
+                            generic_rust_args: Vec::new(),
                             specialization: crate::parse::GraphSpecialization::Regular,
                             is_closure_body: false,
                         },
@@ -19083,6 +19207,7 @@ mod tests {
                             segments: path.iter().map(|s| (*s).to_string()).collect(),
                             resolved_path: None,
                             fun_decl_id: None,
+                            generic_rust_args: Vec::new(),
                             specialization: crate::parse::GraphSpecialization::Regular,
                             is_closure_body: false,
                         },
@@ -19220,6 +19345,7 @@ mod tests {
                         .collect(),
                     resolved_path: None,
                     fun_decl_id: None,
+                    generic_rust_args: Vec::new(),
                     specialization: crate::parse::GraphSpecialization::Regular,
                     is_closure_body: false,
                 },
@@ -19370,6 +19496,7 @@ mod tests {
                             segments: path.iter().map(|s| (*s).to_string()).collect(),
                             resolved_path: None,
                             fun_decl_id: None,
+                            generic_rust_args: Vec::new(),
                             specialization: crate::parse::GraphSpecialization::Regular,
                             is_closure_body: false,
                         },
@@ -19699,6 +19826,7 @@ mod tests {
                         ],
                         resolved_path: None,
                         fun_decl_id: None,
+                        generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
                         is_closure_body: false,
                     },
@@ -19819,6 +19947,7 @@ mod tests {
                         ],
                         resolved_path: None,
                         fun_decl_id: None,
+                        generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
                         is_closure_body: false,
                     },
@@ -19949,6 +20078,7 @@ mod tests {
                         ],
                         resolved_path: None,
                         fun_decl_id: None,
+                        generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
                         is_closure_body: false,
                     },
@@ -20021,6 +20151,7 @@ mod tests {
                             segments: path.iter().map(|s| (*s).to_string()).collect(),
                             resolved_path: None,
                             fun_decl_id: None,
+                            generic_rust_args: Vec::new(),
                             specialization: crate::parse::GraphSpecialization::Regular,
                             is_closure_body: false,
                         },
@@ -20278,6 +20409,7 @@ mod tests {
                             ],
                             resolved_path: None,
                             fun_decl_id: None,
+                            generic_rust_args: Vec::new(),
                             specialization: crate::parse::GraphSpecialization::Regular,
                             is_closure_body: false,
                         },
@@ -20322,6 +20454,7 @@ mod tests {
                         ],
                         resolved_path: None,
                         fun_decl_id: None,
+                        generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
                         is_closure_body: false,
                     },
@@ -20427,6 +20560,7 @@ mod tests {
                             segments: path.iter().map(|s| (*s).to_string()).collect(),
                             resolved_path: None,
                             fun_decl_id: None,
+                            generic_rust_args: Vec::new(),
                             specialization: crate::parse::GraphSpecialization::Regular,
                             is_closure_body: false,
                         },
@@ -20576,6 +20710,7 @@ mod tests {
                             segments: path.iter().map(|s| (*s).to_string()).collect(),
                             resolved_path: None,
                             fun_decl_id: None,
+                            generic_rust_args: Vec::new(),
                             specialization: crate::parse::GraphSpecialization::Regular,
                             is_closure_body: false,
                         },
@@ -20791,6 +20926,7 @@ mod tests {
                         ],
                         resolved_path: None,
                         fun_decl_id: None,
+                        generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
                         is_closure_body: false,
                     },
@@ -20856,6 +20992,7 @@ mod tests {
                         ],
                         resolved_path: None,
                         fun_decl_id: None,
+                        generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
                         is_closure_body: false,
                     },
@@ -21007,6 +21144,7 @@ mod tests {
                         ],
                         resolved_path: None,
                         fun_decl_id: None,
+                        generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
                         is_closure_body: false,
                     },
@@ -21173,6 +21311,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        generic_rust_args: Vec::new(),
                         is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![agg.clone()]),
@@ -21325,6 +21464,7 @@ mod tests {
                         ],
                         resolved_path: None,
                         fun_decl_id: None,
+                        generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
                         is_closure_body: false,
                     },
@@ -21464,6 +21604,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        generic_rust_args: Vec::new(),
                         is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![agg.clone()]),
@@ -21569,6 +21710,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        generic_rust_args: Vec::new(),
                         is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![agg.clone()]),
@@ -21677,6 +21819,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        generic_rust_args: Vec::new(),
                         is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![agg.clone()]),
@@ -21799,6 +21942,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        generic_rust_args: Vec::new(),
                         is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![agg.clone()]),
@@ -21901,6 +22045,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        generic_rust_args: Vec::new(),
                         is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![agg.clone()]),
@@ -22019,6 +22164,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        generic_rust_args: Vec::new(),
                         is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![agg.clone()]),
@@ -22146,6 +22292,7 @@ mod tests {
                         ],
                         resolved_path: None,
                         fun_decl_id: None,
+                        generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
                         is_closure_body: false,
                     },
@@ -22281,6 +22428,7 @@ mod tests {
                         ],
                         resolved_path: None,
                         fun_decl_id: None,
+                        generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
                         is_closure_body: false,
                     },
@@ -22471,6 +22619,7 @@ mod tests {
                         ],
                         resolved_path: None,
                         fun_decl_id: None,
+                        generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
                         is_closure_body: false,
                     },
@@ -22590,6 +22739,7 @@ mod tests {
                         ],
                         resolved_path: None,
                         fun_decl_id: None,
+                        generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
                         is_closure_body: false,
                     },
@@ -22677,6 +22827,7 @@ mod tests {
                         ],
                         resolved_path: None,
                         fun_decl_id: None,
+                        generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
                         is_closure_body: false,
                     },
@@ -22819,6 +22970,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        generic_rust_args: Vec::new(),
                         is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![]),
@@ -22906,6 +23058,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        generic_rust_args: Vec::new(),
                         is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![agg.clone()]),
@@ -23063,6 +23216,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        generic_rust_args: Vec::new(),
                         is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![agg]),
@@ -23136,6 +23290,7 @@ mod tests {
                         ],
                         resolved_path: None,
                         fun_decl_id: None,
+                        generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
                         is_closure_body: false,
                     },
@@ -23237,6 +23392,7 @@ mod tests {
                         ],
                         resolved_path: None,
                         fun_decl_id: None,
+                        generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
                         is_closure_body: false,
                     },
@@ -23395,6 +23551,7 @@ mod tests {
                             ],
                             resolved_path: None,
                             fun_decl_id: None,
+                            generic_rust_args: Vec::new(),
                             specialization: crate::parse::GraphSpecialization::Regular,
                             is_closure_body: false,
                         },
@@ -23483,6 +23640,7 @@ mod tests {
                             ],
                             resolved_path: None,
                             fun_decl_id: None,
+                            generic_rust_args: Vec::new(),
                             specialization: crate::parse::GraphSpecialization::Regular,
                             is_closure_body: false,
                         },
@@ -23744,6 +23902,7 @@ mod tests {
                         ],
                         resolved_path: None,
                         fun_decl_id: None,
+                        generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
                         is_closure_body: false,
                     },
@@ -23999,6 +24158,7 @@ mod tests {
                         ],
                         resolved_path: None,
                         fun_decl_id: None,
+                        generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
                         is_closure_body: false,
                     },
@@ -24231,6 +24391,7 @@ mod tests {
                         ],
                         resolved_path: None,
                         fun_decl_id: None,
+                        generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
                         is_closure_body: false,
                     },
@@ -24356,6 +24517,7 @@ mod tests {
                         ],
                         resolved_path: None,
                         fun_decl_id: None,
+                        generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
                         is_closure_body: false,
                     },
@@ -24438,6 +24600,7 @@ mod tests {
                     segments: vec!["helper".into(), "touch_nested".into()],
                     resolved_path: None,
                     fun_decl_id: None,
+                    generic_rust_args: Vec::new(),
                     specialization: crate::parse::GraphSpecialization::Regular,
                     is_closure_body: false,
                 },
@@ -24458,6 +24621,7 @@ mod tests {
                         ],
                         resolved_path: None,
                         fun_decl_id: None,
+                        generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
                         is_closure_body: false,
                     },
@@ -24602,6 +24766,7 @@ mod tests {
                         ],
                         resolved_path: None,
                         fun_decl_id: None,
+                        generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
                         is_closure_body: false,
                     },
@@ -24618,6 +24783,7 @@ mod tests {
                     segments: vec!["helper".into(), "touch_nested".into()],
                     resolved_path: None,
                     fun_decl_id: None,
+                    generic_rust_args: Vec::new(),
                     specialization: crate::parse::GraphSpecialization::Regular,
                     is_closure_body: false,
                 },
@@ -24704,6 +24870,7 @@ mod tests {
                         ],
                         resolved_path: None,
                         fun_decl_id: None,
+                        generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
                         is_closure_body: false,
                     },
@@ -24850,6 +25017,7 @@ mod tests {
                         ],
                         resolved_path: None,
                         fun_decl_id: None,
+                        generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
                         is_closure_body: false,
                     },
@@ -24971,6 +25139,7 @@ mod tests {
                         ],
                         resolved_path: None,
                         fun_decl_id: None,
+                        generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
                         is_closure_body: false,
                     },
@@ -25215,6 +25384,7 @@ mod tests {
                         ],
                         resolved_path: None,
                         fun_decl_id: None,
+                        generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
                         is_closure_body: false,
                     },
@@ -25415,6 +25585,7 @@ mod tests {
                         ],
                         resolved_path: None,
                         fun_decl_id: None,
+                        generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
                         is_closure_body: false,
                     },
@@ -25521,6 +25692,7 @@ mod tests {
                         ],
                         resolved_path: None,
                         fun_decl_id: None,
+                        generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
                         is_closure_body: false,
                     },
@@ -25622,6 +25794,7 @@ mod tests {
                         ],
                         resolved_path: None,
                         fun_decl_id: None,
+                        generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
                         is_closure_body: false,
                     },
@@ -25740,6 +25913,7 @@ mod tests {
                             segments: path.iter().map(|s| (*s).to_string()).collect(),
                             resolved_path: None,
                             fun_decl_id: None,
+                            generic_rust_args: Vec::new(),
                             specialization: crate::parse::GraphSpecialization::Regular,
                             is_closure_body: false,
                         },
@@ -26050,6 +26224,7 @@ mod tests {
                                         .collect(),
                                         resolved_path: None,
                                         fun_decl_id: None,
+                                        generic_rust_args: Vec::new(),
                                         specialization: crate::parse::GraphSpecialization::Regular,
                                         is_closure_body: false,
                                     },
@@ -26097,6 +26272,7 @@ mod tests {
                                 .collect(),
                             resolved_path: None,
                             fun_decl_id: None,
+                            generic_rust_args: Vec::new(),
                             specialization: crate::parse::GraphSpecialization::Regular,
                             is_closure_body: false,
                         },
@@ -26302,6 +26478,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        generic_rust_args: Vec::new(),
                         is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![agg]),
@@ -26414,6 +26591,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        generic_rust_args: Vec::new(),
                         is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![agg]),
@@ -26502,6 +26680,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        generic_rust_args: Vec::new(),
                         is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![agg]),
@@ -26588,6 +26767,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        generic_rust_args: Vec::new(),
                         is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![agg]),
@@ -26744,6 +26924,7 @@ mod tests {
                         ],
                         resolved_path: None,
                         fun_decl_id: None,
+                        generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
                         is_closure_body: false,
                     },
@@ -26888,6 +27069,7 @@ mod tests {
                         ],
                         resolved_path: None,
                         fun_decl_id: None,
+                        generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
                         is_closure_body: false,
                     },
@@ -27034,6 +27216,7 @@ mod tests {
                         ],
                         resolved_path: None,
                         fun_decl_id: None,
+                        generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
                         is_closure_body: false,
                     },
@@ -27136,6 +27319,7 @@ mod tests {
                         ],
                         resolved_path: None,
                         fun_decl_id: None,
+                        generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
                         is_closure_body: false,
                     },
@@ -27263,6 +27447,7 @@ mod tests {
                     segments: vec!["helper".into(), "touch_nested".into()],
                     resolved_path: None,
                     fun_decl_id: None,
+                    generic_rust_args: Vec::new(),
                     specialization: crate::parse::GraphSpecialization::Regular,
                     is_closure_body: false,
                 },
@@ -27349,6 +27534,7 @@ mod tests {
                         ],
                         resolved_path: None,
                         fun_decl_id: None,
+                        generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
                         is_closure_body: false,
                     },
@@ -27443,6 +27629,7 @@ mod tests {
                     segments: vec!["helper".into(), "touch_header".into()],
                     resolved_path: None,
                     fun_decl_id: None,
+                    generic_rust_args: Vec::new(),
                     specialization: crate::parse::GraphSpecialization::Regular,
                     is_closure_body: false,
                 },
@@ -27499,6 +27686,7 @@ mod tests {
                         ],
                         resolved_path: None,
                         fun_decl_id: None,
+                        generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
                         is_closure_body: false,
                     },
@@ -27604,6 +27792,7 @@ mod tests {
                         ],
                         resolved_path: None,
                         fun_decl_id: None,
+                        generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
                         is_closure_body: false,
                     },
@@ -27701,6 +27890,7 @@ mod tests {
                     segments: vec!["helper".into(), "touch_nested".into()],
                     resolved_path: None,
                     fun_decl_id: None,
+                    generic_rust_args: Vec::new(),
                     specialization: crate::parse::GraphSpecialization::Regular,
                     is_closure_body: false,
                 },
@@ -27787,6 +27977,7 @@ mod tests {
                         ],
                         resolved_path: None,
                         fun_decl_id: None,
+                        generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
                         is_closure_body: false,
                     },
@@ -28067,6 +28258,7 @@ mod tests {
                 ],
                 resolved_path: None,
                 fun_decl_id: None,
+                generic_rust_args: Vec::new(),
                 specialization: crate::parse::GraphSpecialization::Regular,
                 is_closure_body: false,
             },
@@ -28238,6 +28430,7 @@ mod tests {
                 segments: vec!["boxed".into(), "Box".into(), "new_uninit".into()],
                 resolved_path: None,
                 fun_decl_id: None,
+                generic_rust_args: Vec::new(),
                 specialization: crate::parse::GraphSpecialization::Regular,
                 is_closure_body: false,
             },
@@ -28685,6 +28878,75 @@ mod tests {
         assert!(
             merged.locals_w[1].is_none() && merged.locals_w[2].is_none(),
             "None-killed slots stay None in locals_w",
+        );
+    }
+
+    /// `FrameState.copy` is `Variable(v)` (framestate.py) plus the
+    /// producer `concretetype` already stamped on `v` (`rtyper.py`
+    /// `setconcretetype`). The successor Discriminant reads that cell.
+    #[test]
+    fn copy_propagates_signed_concretetype_onto_fresh_phi() {
+        let mut graph = FunctionGraph::new("copy_ct");
+        let src = graph.alloc_value_var_with_type(ConcreteType::Signed);
+        let fs = FrameState {
+            entries: vec![Some(src.clone())],
+            ..Default::default()
+        };
+        let copied = fs.copy(&mut graph);
+        let dst = copied.entries[0].as_ref().expect("copied slot");
+        assert_ne!(dst.id(), src.id(), "copy mints a fresh Variable");
+        assert_eq!(
+            FunctionGraph::concretetype_of(dst),
+            ConcreteType::Signed,
+            "successor phi carries the producer's Signed bindingrepr"
+        );
+    }
+
+    /// `framestate.py union` mints Variable() before annotation/rtyping,
+    /// even when both predecessors already have a concrete representation.
+    #[test]
+    fn union_phi_is_untyped_before_rtyping() {
+        let mut graph = FunctionGraph::new("union_ct");
+        let v_a = graph.alloc_value_var_with_type(ConcreteType::Signed);
+        let v_b = graph.alloc_value_var_with_type(ConcreteType::Signed);
+        let pred_a = FrameState {
+            entries: vec![Some(v_a.clone())],
+            ..Default::default()
+        };
+        let pred_b = FrameState {
+            entries: vec![Some(v_b.clone())],
+            ..Default::default()
+        };
+        let merged = pred_a
+            .union(&pred_b, &mut graph)
+            .expect("disagreeing-Variable union must succeed");
+        let phi = merged.entries[0].as_ref().expect("unioned slot");
+        assert_ne!(phi.id(), v_a.id());
+        assert_ne!(phi.id(), v_b.id());
+        assert_eq!(
+            FunctionGraph::concretetype_of(phi),
+            ConcreteType::Unknown,
+            "flowspace generalization does not infer the phi's representation"
+        );
+    }
+
+    /// Monotonic successor inputargs are minted Unknown at construction.
+    /// `set_goto` copies the predecessor Call dest's `concretetype`
+    /// (`rtyper.py` `setconcretetype` on the merge Variable) so a
+    /// successor Discriminant can read `getkind(var.concretetype)`.
+    #[test]
+    fn set_goto_stamps_unknown_inputarg_from_signed_link_arg() {
+        let mut graph = FunctionGraph::new("goto_ct");
+        let pred = graph.create_block();
+        let succ = graph.create_block();
+        let phi = graph.alloc_value_var();
+        graph.block_mut(succ).inputargs.push(phi.clone());
+        let src = graph.alloc_value_var_with_type(ConcreteType::Signed);
+        graph.set_goto(pred, succ, vec![src]);
+        assert_eq!(
+            FunctionGraph::concretetype_of(&phi),
+            ConcreteType::Signed,
+            "successor inputarg carries the link arg's Signed bindingrepr"
         );
     }
 
@@ -29889,6 +30151,7 @@ mod tests {
                         segments: vec!["core".to_string(), "slice".to_string(), "iter".to_string()],
                         resolved_path: None,
                         fun_decl_id: None,
+                        generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
                         is_closure_body: false,
                     },
@@ -29907,6 +30170,7 @@ mod tests {
                     segments: vec!["__iter_next".to_string()],
                     resolved_path: None,
                     fun_decl_id: None,
+                    generic_rust_args: Vec::new(),
                     specialization: crate::parse::GraphSpecialization::Regular,
                     is_closure_body: false,
                 },
@@ -30205,6 +30469,7 @@ mod tests {
             segments: vec!["celldict".into(), "Owner".into(), "setitem".into()],
             resolved_path: Some(path),
             fun_decl_id: None,
+            generic_rust_args: Vec::new(),
             specialization: crate::parse::GraphSpecialization::Regular,
             is_closure_body: false,
         }

@@ -114,6 +114,8 @@ mod parse;
 )]
 pub mod pipeline;
 mod profilefunc_family;
+/// genc `FunctionCodeGenerator` analogue for policy-declined residual callees.
+pub mod residual_shim;
 mod runtime_names;
 #[cfg(test)]
 pub(crate) mod test_support;
@@ -266,6 +268,7 @@ fn build_semantic_program_via_active_frontend(
                 &std::env::var("HOST").unwrap_or_default(),
             );
             let mut discovered = Vec::new();
+            let mut raw_structs = Vec::new();
             let mut foldable_cross = Vec::new();
             let mut foldable_impl_by_ord = Vec::new();
             let mut duplicate_leaf_facts = front::mir::DuplicateLeafFacts::default();
@@ -275,6 +278,7 @@ fn build_semantic_program_via_active_frontend(
             let mut immutable_fields = std::collections::HashMap::new();
             let mut freeze_classes = std::collections::HashMap::new();
             let mut unsafe_fn_stubs = Vec::new();
+            let mut residual_fn_catalog = Vec::new();
             let mut fun_decl_identity_aliases = Vec::new();
             let mut foreign_opaque_method_externals = Vec::new();
             let mut eval_hook_graphs = Vec::new();
@@ -477,6 +481,18 @@ fn build_semantic_program_via_active_frontend(
             let field0_parents = declared_gc.field0_parent_ids().clone();
             published_structs.sort_by(|a, b| a.path.cmp(&b.path));
             published_structs.dedup_by(|a, b| a.path == b.path);
+            for p in &paths {
+                let llbc = majit_charon_reader::Llbc::load(p)
+                    .unwrap_or_else(|e| panic!("Step 4.4 cutover: load {p}: {e}"));
+                raw_structs.extend(front::mir::discover_raw_struct_paths(
+                    &llbc,
+                    &gc_struct_ids,
+                    &immutable_fields,
+                    &raw_alloc_flavor_structs,
+                ));
+            }
+            raw_structs.sort();
+            raw_structs.dedup();
             for (ord, p) in paths.iter().enumerate() {
                 let mut llbc = majit_charon_reader::Llbc::load(p)
                     .unwrap_or_else(|e| panic!("Step 4.4 cutover: load {p}: {e}"));
@@ -484,6 +500,9 @@ fn build_semantic_program_via_active_frontend(
                 llbc.register_rewritten_origportal_fns(rewritten_origportals.iter().cloned());
                 llbc.set_exception_carrier(static_addrs.error_carrier.carrier_path);
                 front::mir::mark_foreign_scope_owners(&llbc, &scope_owning_identities);
+                llbc.register_transparent_scalar_kinds(discovered.iter().cloned());
+                llbc.register_raw_struct_paths(raw_structs.iter().cloned());
+                llbc.register_raw_alloc_flavor_paths(raw_alloc_flavor_structs.iter().cloned());
                 front::mir::apply_published_structs(&mut llbc, &published_structs);
                 // `apply_published_structs` drops `Llbc::derived` through
                 // `type_decls_mut` whenever it has rows to apply. Seed
@@ -506,7 +525,6 @@ fn build_semantic_program_via_active_frontend(
                     front::mir::seed_fnptr_field_families(&llbc, fnptr_field_families.clone());
                 }
                 llbc.set_root_stack_effects(root_stack_crates.clone(), root_stack_touching.clone());
-                llbc.register_transparent_scalar_kinds(discovered.iter().cloned());
                 llbc.register_stack_sensitive_fns(stack_sensitive.iter().cloned());
                 llbc.register_stack_depth_neutral_fns(stack_depth_neutral.iter().cloned());
                 llbc.register_stack_leaves_above_fns(stack_leaves_above.iter().cloned());
@@ -538,6 +556,7 @@ fn build_semantic_program_via_active_frontend(
                 // Stub FUNC.RESULT is computed after intern-row harvest
                 // inside `lower_prelinked_crate` so the classifier reads
                 // the same registry ordinary lowering uses.
+                residual_fn_catalog.extend(crate::residual_shim::catalog_from_llbc(&llbc));
                 let mut prog = graph_bodies.lower_prelinked_crate(
                     llbc,
                     module_paths,
@@ -583,6 +602,7 @@ fn build_semantic_program_via_active_frontend(
                 fnptr_field_families: Vec::new(),
                 inherited_trait_defaults: Vec::new(),
                 struct_layouts: Default::default(),
+                residual_fn_catalog: Vec::new(),
             });
             front::mir::harden_duplicate_leaf_metadata(
                 &mut program.struct_fields,
@@ -596,11 +616,18 @@ fn build_semantic_program_via_active_frontend(
             program.harvested_hints = hints;
             program.immutable_fields = immutable_fields;
             program.freeze_classes = freeze_classes;
+            program.raw_alloc_flavor_structs = raw_alloc_flavor_structs;
             program.unsafe_fn_stubs = unsafe_fn_stubs;
             program.fun_decl_identity_aliases = fun_decl_identity_aliases;
             program.foreign_opaque_method_externals = foreign_opaque_method_externals;
             program.fnptr_field_families = fnptr_field_families;
+            program.residual_fn_catalog = residual_fn_catalog;
             program.inherited_trait_defaults = inherited_trait_defaults;
+            // Headers and locals are already projected. Drop the artefact
+            // mmaps before `find_all_graphs` / two-phase so those phases do
+            // not retain ~1.5 GiB of file-backed RSS. A still-unbuilt
+            // `LazyGraph` re-reads its FunDecl JSON range from the file.
+            graph_bodies.release_mapped_backings();
             return (
                 program,
                 gc_struct_ids,
@@ -6907,6 +6934,7 @@ fn analyze_pipeline_from_module_paths(
         }
         call_control.set_struct_layout(sid, layout);
     }
+    call_control.set_declared_gc_struct_ids(declared_gc);
     if census_struct_layouts {
         let struct_id_count = struct_layout_variants.len();
         let aliased_struct_ids = struct_layout_variants
@@ -7706,6 +7734,7 @@ fn analyze_pipeline_from_module_paths(
     apply_harvested_funcobj_hints(&mut call_control, &program.harvested_hints);
     let function_count = program.functions.len();
     let inherited_trait_defaults = std::mem::take(&mut program.inherited_trait_defaults);
+    let residual_fn_catalog = std::mem::take(&mut program.residual_fn_catalog);
     drop(trait_concrete_impl_types);
     drop(trait_method_overrides);
     drop(leaf_identities);
@@ -8033,6 +8062,7 @@ fn analyze_pipeline_from_module_paths(
         all_liveness: Vec::new(),
         callinfo_rows: Vec::new(),
         ei_descr_mints: Vec::new(),
+        residual_shim_targets: Vec::new(),
         total_blocks: 0,
         total_ops: 0,
         total_vable_rewrites: 0,
@@ -8164,6 +8194,7 @@ fn analyze_pipeline_from_module_paths(
         &call_control,
         &mut pipeline.minted_exception_classes,
     );
+    pipeline.residual_shim_targets = call_control.residual_shim_targets(&residual_fn_catalog);
 
     pipeline
 }
@@ -9238,6 +9269,7 @@ mod portal_driver_tests {
         pipeline::JitDriverSpec {
             portal,
             portal_runner: None,
+
             greens: Vec::new(),
             reds: Vec::new(),
             green_kinds: Vec::new(),
@@ -9589,6 +9621,7 @@ mod portal_driver_tests {
             jit_drivers: vec![pipeline::JitDriverSpec {
                 portal: portal.clone(),
                 portal_runner: Some(CallPath::from_segments(["fixture", "portal_runner"])),
+
                 greens: vec![
                     "next_instr".into(),
                     "is_being_profiled".into(),
@@ -9962,6 +9995,7 @@ mod portal_driver_tests {
                     "call_jit",
                     "ll_portal_runner_shim",
                 ])),
+
                 greens: vec![
                     "next_instr".into(),
                     "is_being_profiled".into(),
@@ -10194,6 +10228,7 @@ mod portal_driver_tests {
             jit_drivers: vec![pipeline::JitDriverSpec {
                 portal: portal.clone(),
                 portal_runner: Some(runner.clone()),
+
                 greens: vec!["w_type".into()],
                 reds: vec![],
                 green_kinds: vec![majit_ir::Type::Ref],
@@ -10558,6 +10593,7 @@ mod portal_driver_tests {
             jit_drivers: vec![pipeline::JitDriverSpec {
                 portal: portal.clone(),
                 portal_runner: Some(CallPath::from_segments(["fixture", "portal_runner"])),
+
                 greens: vec![
                     "next_instr".into(),
                     "is_being_profiled".into(),
@@ -10702,6 +10738,7 @@ mod portal_driver_tests {
             jit_drivers: vec![pipeline::JitDriverSpec {
                 portal: portal.clone(),
                 portal_runner: Some(CallPath::from_segments(["fixture", "portal_runner"])),
+
                 greens: vec![
                     "next_instr".into(),
                     "is_being_profiled".into(),
@@ -11142,6 +11179,7 @@ mod portal_driver_tests {
             jit_drivers: vec![pipeline::JitDriverSpec {
                 portal: portal.clone(),
                 portal_runner: Some(CallPath::from_segments(["fixture", "portal_runner"])),
+
                 greens: vec![
                     "next_instr".into(),
                     "is_being_profiled".into(),
@@ -11296,6 +11334,7 @@ mod portal_driver_tests {
             jit_drivers: vec![pipeline::JitDriverSpec {
                 portal: portal.clone(),
                 portal_runner: Some(CallPath::from_segments(["fixture", "portal_runner"])),
+
                 greens: vec![
                     "next_instr".into(),
                     "is_being_profiled".into(),
@@ -11849,6 +11888,7 @@ mod harvested_funcobj_hints_tests {
                 None,
                 &mut cache,
                 None,
+                None,
             );
             assert_eq!(
                 descriptor.extra_info.extraeffect,
@@ -11879,6 +11919,7 @@ mod harvested_funcobj_hints_tests {
                 OopSpecIndex::None,
                 None,
                 &mut cache,
+                None,
                 None,
             );
             assert_eq!(
@@ -11996,6 +12037,7 @@ mod harvested_funcobj_hints_tests {
                     None,
                     &mut cache,
                     None,
+                    None,
                 );
                 assert_eq!(
                     descriptor.extra_info.extraeffect,
@@ -12044,6 +12086,7 @@ mod harvested_funcobj_hints_tests {
                             OopSpecIndex::None,
                             None,
                             &mut cache,
+                            None,
                             None,
                         );
                         assert_eq!(
@@ -12137,6 +12180,7 @@ mod harvested_funcobj_hints_tests {
                 None,
                 &mut cache,
                 None,
+                None,
             );
             assert_eq!(
                 descriptor.extra_info.extraeffect,
@@ -12163,6 +12207,7 @@ mod harvested_funcobj_hints_tests {
                 OopSpecIndex::None,
                 None,
                 &mut cache,
+                None,
                 None,
             );
             assert_ne!(
@@ -12193,6 +12238,7 @@ mod harvested_funcobj_hints_tests {
             OopSpecIndex::None,
             None,
             &mut AnalysisCache::default(),
+            None,
             None,
         );
         assert_eq!(

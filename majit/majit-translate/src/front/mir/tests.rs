@@ -1352,6 +1352,114 @@ fn assert_graph_return_is_someptr_gcref(graph: &crate::model::FunctionGraph, lab
     );
 }
 
+/// `framestate.py union` of the addresses of two different pointers stands
+/// for neither pointer: the round trip after the join is a real
+/// `cast_int_to_ptr` of the merged word, not one predecessor's pointer.
+#[test]
+fn joined_pointer_addresses_do_not_recover_one_predecessor() {
+    use crate::model::OpKind;
+
+    let span = fixture_span();
+    let storage_adt = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": empty_generics()}
+    });
+    let ptr_ty = serde_json::json!({"RawPtr": [storage_adt, "Mut"]});
+    let word_ty = usize_ty();
+    let bool_ty = serde_json::json!({"Scalar": "Bool"});
+    let storage = type_decl_struct(0, &["fixture", "GcStorage"], vec![]);
+    let place = |index: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": index}, "ty": ty});
+    let address_of = |source: u64| {
+        serde_json::json!({
+            "statements": [{
+                "span": span,
+                "kind": {"Assign": [
+                    place(4, &word_ty),
+                    {"UnaryOp": [
+                        {"Cast": {"Scalar": [ptr_ty.clone(), word_ty.clone()]}},
+                        {"Read": place(source, &ptr_ty)}
+                    ]}
+                ]}
+            }],
+            "terminator": {"span": span, "kind": {"Goto": {"target": 3}}}
+        })
+    };
+    let pick_either = serde_json::json!({
+        "def_id": 0,
+        "item_meta": fixture_item_meta(ident_path(&["fixture", "pick_either"])),
+        "signature": {
+            "is_unsafe": true,
+            "inputs": [bool_ty.clone(), ptr_ty.clone(), ptr_ty.clone()],
+            "output": ptr_ty.clone()
+        },
+        "body": {"Unstructured": {
+            "span": span,
+            "locals": {"arg_count": 3, "locals": [
+                {"index": 0, "name": null, "span": span, "ty": ptr_ty.clone()},
+                {"index": 1, "name": "c", "span": span, "ty": bool_ty.clone()},
+                {"index": 2, "name": "p", "span": span, "ty": ptr_ty.clone()},
+                {"index": 3, "name": "q", "span": span, "ty": ptr_ty.clone()},
+                {"index": 4, "name": "addr", "span": span, "ty": word_ty.clone()}
+            ]},
+            "body": [
+                {
+                    "statements": [],
+                    "terminator": {"span": span, "kind": {"Switch": {
+                        "discr": {"Read": place(1, &bool_ty)},
+                        "targets": {"If": [1, 2]}
+                    }}}
+                },
+                address_of(2),
+                address_of(3),
+                {
+                    "statements": [{
+                        "span": span,
+                        "kind": {"Assign": [
+                            place(0, &ptr_ty),
+                            {"UnaryOp": [
+                                {"Cast": {"PtrWithExposedProvenance": ptr_ty.clone()}},
+                                {"Move": place(4, &word_ty)}
+                            ]}
+                        ]}
+                    }],
+                    "terminator": {"span": span, "kind": {"Switch": {
+                        "discr": {"Read": place(1, &bool_ty)},
+                        "targets": {"If": [4, 5]}
+                    }}}
+                },
+                {"statements": [], "terminator": {"span": span, "kind": "Return"}},
+                {"statements": [], "terminator": {"span": span, "kind": "Return"}}
+            ]
+        }}
+    });
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [storage],
+            "fun_decls": [pick_either],
+            "global_decls": [],
+            "trait_decls": [gctype_trait_decl()],
+            "trait_impls": [gctype_impl_row(0)]
+        }
+    });
+    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
+    let graph = crate::test_support::lower_function(&llbc, "pick_either").expect("lower the join");
+    let casts_back = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .filter(|op| {
+            matches!(
+                &op.kind,
+                OpKind::Call { target: crate::model::CallTarget::FunctionPath { segments, .. }, .. }
+                    if segments.last().map(String::as_str) == Some("cast_int_to_ptr")
+            )
+        })
+        .count();
+    assert_eq!(casts_back, 1, "graph={}", graph.dump());
+}
+
 /// `p as usize as *mut GCREFOpaque` is `annlowlevel.py`
 /// `cast_instance_to_gcref`: recovery folds the int round-trip back to
 /// the classed orig, and dest-GCREF erase keys that orig's type.
@@ -3156,6 +3264,176 @@ fn usize_as_raw_i64_ptr_lowers_to_intmask() {
     );
 }
 
+/// `Option<GCREF>` None is `rgc.NULL_GCREF` (`lltype.nullptr(GCREF.TO)`):
+/// 2-arg `cast_int_to_ptr(GCREF, 0)` → `SomePtr(GCREF)`. Some is 1-arg
+/// `cast_int_to_ptr` (`ann_cast_int_to_ptr` → `SomePtr(GCREF)`). The
+/// return merge is `pairtype(SomePtr, SomePtr).union`.
+#[test]
+fn option_gcref_none_is_cast_int_to_ptr_gcref_and_unions_with_some() {
+    use crate::annotator::model::SomeValue;
+    use crate::flowspace::model::ConstValue;
+    use crate::model::{CallTarget, LinkArg, OpKind};
+    use crate::translator::rtyper::lltypesystem::lltype::GCREF;
+
+    let bool_ty = serde_json::json!({"Scalar": "Bool"});
+    let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
+    let gcref_ty = adt_node(2);
+    let option_ty = option_adt_node(0, gcref_ty.clone());
+    let mut option_decl = option_enum(0);
+    option_decl["layout"] = serde_json::json!([{
+        "key": "fixture-target",
+        "value": {
+            "size": 8,
+            "align": 8,
+            "variant_layouts": [
+                {"field_offsets": []},
+                {"field_offsets": [0]}
+            ],
+            "repr": {"transparent": false}
+        }
+    }]);
+    let gcrefopaque = type_decl_struct(1, &["majit_gc", "header", "GCREFOpaque"], vec![]);
+    let gcref_alias = type_decl_alias(
+        2,
+        &["majit_gc", "header", "GCREF"],
+        serde_json::json!({"RawPtr": [adt_node(1), "Mut"]}),
+    );
+    let caller = interior_caller(
+        "option_gcref",
+        2,
+        vec![bool_ty.clone(), usize_ty.clone()],
+        option_ty.clone(),
+        vec![
+            interior_local(0, None, &option_ty),
+            interior_local(1, Some("flag"), &bool_ty),
+            interior_local(2, Some("addr"), &usize_ty),
+            interior_local(3, Some("gcref"), &gcref_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                serde_json::json!({
+                    "span": interior_span(),
+                    "kind": {"Switch": {
+                        "discr": {"Read": interior_place(1, &bool_ty)},
+                        "targets": {"If": [1, 2]}
+                    }}
+                }),
+            ),
+            interior_bb(
+                vec![
+                    interior_assign(
+                        interior_place(3, &gcref_ty),
+                        serde_json::json!({
+                            "UnaryOp": [
+                                {"Cast": {"PtrWithExposedProvenance": gcref_ty.clone()}},
+                                {"Move": interior_place(2, &usize_ty)}
+                            ]
+                        }),
+                    ),
+                    interior_assign(
+                        interior_place(0, &option_ty),
+                        serde_json::json!({
+                            "Aggregate": [
+                                {"Adt": [0, 1, null]},
+                                [{"Move": interior_place(3, &gcref_ty)}]
+                            ]
+                        }),
+                    ),
+                ],
+                interior_return(),
+            ),
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(0, &option_ty),
+                    serde_json::json!({
+                        "Aggregate": [
+                            {"Adt": [0, 0, null]},
+                            []
+                        ]
+                    }),
+                )],
+                interior_return(),
+            ),
+        ],
+    );
+    let llbc = llbc_with_types_and_traits(
+        "fixture",
+        vec![option_decl, gcrefopaque, gcref_alias],
+        vec![caller],
+        vec![gctype_trait_decl()],
+        vec![gctype_impl_row(1)],
+    );
+    let graph = super::lower_function(&llbc, "option_gcref").expect("lower Option<GCREF>");
+    let is_cast_int_to_ptr = |kind: &OpKind| match kind {
+        OpKind::Call {
+            target: CallTarget::FunctionPath { segments, .. },
+            ..
+        } => segments.last().map(String::as_str) == Some("cast_int_to_ptr"),
+        _ => false,
+    };
+    let none_nulls: Vec<&crate::model::SpaceOperation> = graph_ops(&graph)
+        .into_iter()
+        .filter(|op| {
+            let OpKind::Call { args, .. } = &op.kind else {
+                return false;
+            };
+            is_cast_int_to_ptr(&op.kind)
+                && args.len() == 2
+                && matches!(
+                    &args[1],
+                    LinkArg::Const(c) if matches!(c.value, ConstValue::Int(0))
+                )
+                && matches!(
+                    &args[0],
+                    LinkArg::Const(c)
+                        if matches!(
+                            &c.value,
+                            ConstValue::LowLevelType(ll) if ll.as_ref() == &*GCREF
+                        )
+                )
+        })
+        .collect();
+    assert_eq!(
+        none_nulls.len(),
+        1,
+        "None is cast_int_to_ptr(GCREF, 0); graph={}",
+        graph.dump()
+    );
+    let some_casts = graph_ops(&graph)
+        .iter()
+        .filter(|op| {
+            is_cast_int_to_ptr(&op.kind)
+                && matches!(&op.kind, OpKind::Call { args, .. } if args.len() == 1)
+        })
+        .count();
+    assert!(
+        some_casts >= 1,
+        "Some is 1-arg cast_int_to_ptr; graph={}",
+        graph.dump()
+    );
+    crate::translator::rtyper::legacy_annotator::annotate(&graph);
+    let ret = graph
+        .block(graph.returnblock)
+        .inputargs
+        .first()
+        .expect("returnvar");
+    let ann = ret.annotation.borrow();
+    match ann.as_deref() {
+        Some(SomeValue::Ptr(ptr)) => {
+            assert_eq!(
+                crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Ptr(Box::new(
+                    ptr.ll_ptrtype.clone()
+                )),
+                *GCREF,
+                "return is SomePtr(GCREF), got {:?}",
+                ptr.ll_ptrtype
+            );
+        }
+        other => panic!("None ∪ Some is SomePtr(GCREF), got {other:?}"),
+    }
+}
+
 /// `*mut PyObject as *mut PyObject` is already `Ref(Some(root))` of the
 /// dest class (`rclass.py` `getinstancerepr`). The identity recast
 /// `result_narrow_root` used to emit is omitted.
@@ -3298,6 +3576,23 @@ pub(in crate::front::mir) fn lower_object_fn(name_path: &str) -> crate::model::F
     })
 }
 
+fn lower_object_impl_new(owner_leaf: &str) -> crate::model::FunctionGraph {
+    let path = crate::runtime_names::artifacts::OBJECT_ULLBC;
+    let llbc = crate::test_support::load_ullbc(path);
+    crate::test_support::with_shared_lowering(llbc, |context| {
+        let fd = llbc
+            .iter_local_fns()
+            .find(|fd| {
+                fd.item_meta.name_path_str().ends_with("::new")
+                    && super::impl_method_owner_for_fundecl(llbc, fd)
+                        .is_some_and(|(owner, _)| owner.rsplit("::").next() == Some(owner_leaf))
+            })
+            .unwrap_or_else(|| panic!("{owner_leaf}::new in pyre-object LLBC"));
+        let name = fd.item_meta.name_path_str().to_string();
+        super::lower_fun_decl(context, fd).unwrap_or_else(|err| panic!("lower {name}: {err:?}"))
+    })
+}
+
 /// Lower one interpreter function by its full declaration path.
 fn lower_interpreter_fn(name_path: &str) -> crate::model::FunctionGraph {
     let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
@@ -3310,6 +3605,97 @@ fn lower_interpreter_fn(name_path: &str) -> crate::model::FunctionGraph {
         super::lower_fun_decl(context, fd)
             .unwrap_or_else(|err| panic!("lower {name_path}: {err:?}"))
     })
+}
+
+/// Guard constructors intern as `InstanceRepr`. Stamp must not paint
+/// the returnblock Signed (`history.py` `getkind` of that instance is ref).
+#[test]
+fn raw_guard_constructor_return_uses_the_declared_int_kind() {
+    let graph = lower_object_fn("pyre_object::dictmultiobject::<Impl>::new1");
+    let returnvar = &graph.block(graph.returnblock).inputargs[0];
+    assert_ne!(
+        FunctionGraph::concretetype_of(returnvar),
+        crate::model::ConcreteType::Signed,
+        "DictOperationGuard intern's as a class instance: {}",
+        graph.dump()
+    );
+    assert!(
+        graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .any(|op| matches!(&op.kind, OpKind::New { owner, .. }
+                if owner.contains("DictOperationGuard"))),
+        "construction intern's as New: {}",
+        graph.dump()
+    );
+    assert!(
+        !graph.blocks.iter().flat_map(|block| &block.operations).any(
+            |op| matches!(&op.kind, OpKind::FieldRead { field, .. }
+                if field.name == "save_point"
+                    && field.owner_root.as_deref().is_some_and(|root| root.ends_with("RootScope")))
+        ),
+        "the transparent RootScope value is already its usize word: {}",
+        graph.dump()
+    );
+    let llbc = Llbc::load(crate::runtime_names::artifacts::OBJECT_ULLBC).expect("object LLBC");
+    let program = super::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
+        &[llbc],
+        crate::HostStaticAddrs::default(),
+        &["gc_roots"],
+        &["push_roots"],
+    )
+    .expect("root bracket metadata");
+    let push_roots = program
+        .functions
+        .iter()
+        .find(|f| f.name == "push_roots")
+        .expect("push_roots");
+    assert_eq!(
+        push_roots.return_type.as_deref(),
+        Some("u64"),
+        "save_point is usize"
+    );
+}
+
+/// Stamp FUNC.RESULT and intern of `RootedItems::new` share the instance kind.
+#[test]
+fn rooted_items_new_returnblock_is_the_interned_instance() {
+    let graph = lower_object_impl_new("RootedItems");
+    let returnvar = &graph.block(graph.returnblock).inputargs[0];
+    assert_ne!(
+        FunctionGraph::concretetype_of(returnvar),
+        crate::model::ConcreteType::Signed,
+        "RootedItems intern's as a class instance: {}",
+        graph.dump()
+    );
+}
+
+/// Stamp FUNC.RESULT and intern of `PyreDecodeContext::new` share the instance kind.
+#[test]
+fn decode_context_new_returnblock_is_the_interned_instance() {
+    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
+    let llbc = crate::test_support::load_ullbc(path);
+    let graph = crate::test_support::with_shared_lowering(llbc, |context| {
+        let fd = llbc
+            .iter_local_fns()
+            .find(|fd| {
+                fd.item_meta.name_path_str().ends_with("::new")
+                    && super::impl_method_owner_for_fundecl(llbc, fd).is_some_and(|(owner, _)| {
+                        owner.rsplit("::").next() == Some("PyreDecodeContext")
+                    })
+            })
+            .unwrap_or_else(|| panic!("PyreDecodeContext::new in interpreter LLBC"));
+        let name = fd.item_meta.name_path_str().to_string();
+        super::lower_fun_decl(context, fd).unwrap_or_else(|err| panic!("lower {name}: {err:?}"))
+    });
+    let returnvar = &graph.block(graph.returnblock).inputargs[0];
+    assert_ne!(
+        FunctionGraph::concretetype_of(returnvar),
+        crate::model::ConcreteType::Signed,
+        "PyreDecodeContext intern's as a class instance: {}",
+        graph.dump()
+    );
 }
 
 pub(in crate::front::mir) fn calls_leaf(graph: &crate::model::FunctionGraph, leaf: &str) -> bool {
@@ -8010,6 +8396,80 @@ fn option_fn_ptr_field_read_is_one_word() {
     );
 }
 
+/// A shared reborrow of a raw mutable buffer retains its address and length;
+/// it must not read list-header fields from the interior data address.
+#[test]
+fn mutable_buffer_shared_reborrow_keeps_window() {
+    let ptr = window_mut_u8_ptr();
+    let n = window_usize();
+    let mutable = window_mut_slice();
+    let shared = window_shared_slice();
+    let (unwind, ret) = window_unwind_and_return_blocks();
+    let from_raw = window_opaque_fun(
+        1,
+        &["core", "slice", "raw", "from_raw_parts_mut"],
+        vec![ptr.clone(), n.clone()],
+        mutable.clone(),
+    );
+    let len = window_opaque_fun(
+        2,
+        &["core", "slice", "<Impl>", "len"],
+        vec![shared.clone()],
+        n.clone(),
+    );
+    let deref = window_place(
+        serde_json::json!({"Projection": [
+            window_place(serde_json::json!({"Local": 3}), &mutable), "Deref"
+        ]}),
+        &window_slice(),
+    );
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "mutable_buffer_shared_reborrow"], true),
+        "signature": {"is_unsafe": true, "inputs": [ptr, n], "output": n},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 2, "locals": [
+                window_local(0, &n), window_local(1, &ptr), window_local(2, &n),
+                window_local(3, &mutable), window_local(4, &shared)
+            ]},
+            "body": [
+                {"statements": [], "kind": "Regular", "terminator": {
+                    "span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {"kind": {"Fun": 1}, "generics": window_empty_generics()}},
+                        "args": [
+                            {"Read": window_place(serde_json::json!({"Local": 1}), &ptr)},
+                            {"Read": window_place(serde_json::json!({"Local": 2}), &n)}
+                        ]}, "dest": window_place(serde_json::json!({"Local": 3}), &mutable),
+                        "target": 2, "on_unwind": 1}}
+                }},
+                unwind,
+                {"statements": [{"span": window_span(), "kind": {"Assign": [
+                    window_place(serde_json::json!({"Local": 4}), &shared),
+                    {"Ref": {"place": deref, "kind": "Shared", "ptr_metadata": null}}
+                ]}}], "kind": "Regular", "terminator": {
+                    "span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {"kind": {"Fun": 2}, "generics": window_empty_generics()}},
+                        "args": [{"Read": window_place(serde_json::json!({"Local": 4}), &shared)}]
+                    }, "dest": window_place(serde_json::json!({"Local": 0}), &n),
+                    "target": 3, "on_unwind": 1}}
+                }},
+                ret
+            ]
+        }}
+    });
+    let llbc = window_llbc(vec![], vec![caller, from_raw, len]);
+    let graph = crate::test_support::lower_function(&llbc, "mutable_buffer_shared_reborrow")
+        .expect("lower raw mutable buffer shared reborrow");
+    assert!(
+        !window_graph_ops(&graph)
+            .iter()
+            .any(|op| matches!(op.kind, OpKind::FieldRead { .. })),
+        "raw buffer length must not read an owner header: {}",
+        graph.dump()
+    );
+}
+
 /// F3: `&*m` of `m: &mut [u8]` into a `&[u8]` dest is LIST→WINDOW.
 #[test]
 fn window_f3_mut_slice_reborrow_is_list_to_window() {
@@ -8260,14 +8720,18 @@ fn window_mut_vec_u8_deref_reads_header_len() {
     let graph = crate::test_support::lower_function(&llbc, "window_mut_vec_u8_deref")
         .expect("lower &* *mut Vec<u8>");
     let leafs = window_call_leafs(&graph);
-    assert!(
-        leafs.iter().any(|leaf| leaf == "ll_vec_as_ptr"),
-        "*mut Vec<u8> deref pointer is ll_vec_as_ptr; leafs={leafs:?} graph={}",
+    let as_ptr = leafs.iter().filter(|leaf| *leaf == "ll_vec_as_ptr").count();
+    let as_len = leafs.iter().filter(|leaf| *leaf == "ll_vec_as_len").count();
+    assert_eq!(
+        as_ptr,
+        1,
+        "*mut Vec<u8> deref pointer is one ll_vec_as_ptr; leafs={leafs:?} graph={}",
         graph.dump()
     );
-    assert!(
-        leafs.iter().any(|leaf| leaf == "ll_vec_as_len"),
-        "*mut Vec<u8> deref length is ll_vec_as_len; leafs={leafs:?} graph={}",
+    assert_eq!(
+        as_len,
+        1,
+        "*mut Vec<u8> deref length is one ll_vec_as_len; leafs={leafs:?} graph={}",
         graph.dump()
     );
     assert!(
@@ -8408,14 +8872,18 @@ fn window_field_mut_vec_u8_deref_call_reads_header_len() {
     let graph = crate::test_support::lower_function(&llbc, "window_field_mut_vec_u8_deref_call")
         .expect("lower &* deref((*a).data)");
     let leafs = window_call_leafs(&graph);
-    assert!(
-        leafs.iter().any(|leaf| leaf == "ll_vec_as_ptr"),
-        "w_array_bytes shape pointer is ll_vec_as_ptr; leafs={leafs:?} graph={}",
+    let as_ptr = leafs.iter().filter(|leaf| *leaf == "ll_vec_as_ptr").count();
+    let as_len = leafs.iter().filter(|leaf| *leaf == "ll_vec_as_len").count();
+    assert_eq!(
+        as_ptr,
+        1,
+        "w_array_bytes shape pointer is one ll_vec_as_ptr; leafs={leafs:?} graph={}",
         graph.dump()
     );
-    assert!(
-        leafs.iter().any(|leaf| leaf == "ll_vec_as_len"),
-        "w_array_bytes shape length is ll_vec_as_len; leafs={leafs:?} graph={}",
+    assert_eq!(
+        as_len,
+        1,
+        "w_array_bytes shape length is one ll_vec_as_len; leafs={leafs:?} graph={}",
         graph.dump()
     );
     assert!(
@@ -14652,6 +15120,317 @@ fn from_utf8_unchecked_of_str_view_rangefrom_is_getslice() {
     );
 }
 
+/// Residual `Index::index` whose FunDecl output is `&I::Output`
+/// (`TraitType`) and whose dest place is `&str`. `rtyper.py`
+/// `setconcretetype` takes `FUNC.RESULT` from the dest place when the
+/// declared output is a binder; `unaryop.py` `SomeString.getslice`
+/// annotates `SomeString`.
+#[test]
+fn index_trait_output_dest_str_paints_str() {
+    use crate::annotator::model::SomeValue;
+    use crate::model::{CallTarget, OpKind, ValueType};
+
+    let str_ty = serde_json::json!({"Ref": ["Erased", {"Adt": {"builtin": "Str"}}, "Shared"]});
+    let trait_output = serde_json::json!({
+        "Ref": ["Erased", {
+            "TraitType": [
+                {
+                    "kind": {"Clause": [{"Bound": [0, 0]}, {"regions": []}]},
+                    "trait_decl_ref": {"id": 0, "generics": window_empty_generics()}
+                },
+                0,
+                window_empty_generics()
+            ]
+        }, "Shared"]
+    });
+    let (unwind, ret) = window_unwind_and_return_blocks();
+    let index = window_opaque_fun(
+        1,
+        &["string", "String", "index"],
+        vec![str_ty.clone(), window_usize()],
+        trait_output,
+    );
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "index_str_view"], true),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [str_ty.clone(), window_usize()],
+            "output": str_ty.clone()
+        },
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 2, "locals": [
+                window_local(0, &str_ty),
+                window_local(1, &str_ty),
+                window_local(2, &window_usize())
+            ]},
+            "body": [
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 1},
+                            "generics": window_empty_generics()
+                        }},
+                        "args": [
+                            {"Read": window_place(serde_json::json!({"Local": 1}), &str_ty)},
+                            {"Read": window_place(serde_json::json!({"Local": 2}), &window_usize())}
+                        ]}, "dest": window_place(serde_json::json!({"Local": 0}), &str_ty), "target": 2, "on_unwind": 1}}}
+                },
+                unwind,
+                ret
+            ]
+        }}
+    });
+    let llbc = window_llbc(vec![], vec![caller, index]);
+    let graph = super::lower_function(&llbc, "index_str_view").expect("lower index dest &str");
+    let index_ty = window_graph_ops(&graph)
+        .iter()
+        .find_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                result_ty,
+                ..
+            } if segments.last().map(String::as_str) == Some("index") => Some(result_ty.clone()),
+            _ => None,
+        });
+    assert_eq!(
+        index_ty.as_ref(),
+        Some(&ValueType::Str),
+        "Index dest &str paints Str, got {index_ty:?} graph={}",
+        graph.dump()
+    );
+    crate::translator::rtyper::legacy_annotator::annotate(&graph);
+    let ret = graph
+        .block(graph.returnblock)
+        .inputargs
+        .first()
+        .expect("returnvar");
+    assert!(
+        matches!(
+            ret.annotation.borrow().as_deref(),
+            Some(SomeValue::String(_))
+        ),
+        "return is SomeString, got {:?} graph={}",
+        ret.annotation.borrow(),
+        graph.dump()
+    );
+}
+
+/// Residual `Vec::<T, A>::clone` whose FunDecl output is `Vec<TypeVar,
+/// TypeVar>` and whose dest place is `Vec<i64>`. `rtyper.py`
+/// `setconcretetype` takes `FUNC.RESULT` from the dest place when the
+/// declared output still names a binder; `rrustvec.rs` `RustVecRepr`
+/// of a one-word `Vec` is the header address (`Int`).
+#[test]
+fn vec_typevar_clone_dest_i64_paints_int() {
+    use crate::annotator::model::SomeValue;
+    use crate::model::{CallTarget, OpKind, ValueType};
+
+    let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
+    let generics = |types: Vec<serde_json::Value>| {
+        serde_json::json!({
+            "regions": [], "types": types, "const_generics": [], "trait_refs": []
+        })
+    };
+    let vec_i64 = serde_json::json!({
+        "Adt": {"id": 0, "generics": generics(vec![i64_ty.clone()])}
+    });
+    let vec_ta = serde_json::json!({
+        "Adt": {"id": 0, "generics": generics(vec![
+            serde_json::json!({"TypeVar": {"Bound": [0, 0]}}),
+            serde_json::json!({"TypeVar": {"Bound": [0, 1]}}),
+        ])}
+    });
+    let vec_decl = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["alloc", "vec", "Vec"], false),
+        "kind": {"Struct": []}
+    });
+    let (unwind, ret) = window_unwind_and_return_blocks();
+    let clone = window_opaque_fun(
+        1,
+        &["alloc", "vec", "Vec", "clone"],
+        vec![vec_i64.clone()],
+        vec_ta,
+    );
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "clone_vec_i64"], true),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [vec_i64.clone()],
+            "output": vec_i64.clone()
+        },
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 1, "locals": [
+                window_local(0, &vec_i64),
+                window_local(1, &vec_i64)
+            ]},
+            "body": [
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 1},
+                            "generics": window_empty_generics()
+                        }},
+                        "args": [
+                            {"Read": window_place(serde_json::json!({"Local": 1}), &vec_i64)}
+                        ]}, "dest": window_place(serde_json::json!({"Local": 0}), &vec_i64), "target": 2, "on_unwind": 1}}}
+                },
+                unwind,
+                ret
+            ]
+        }}
+    });
+    let llbc = window_llbc(vec![vec_decl], vec![caller, clone]);
+    let graph = super::lower_function(&llbc, "clone_vec_i64").expect("lower clone dest Vec<i64>");
+    let clone_ty = window_graph_ops(&graph)
+        .iter()
+        .find_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                result_ty,
+                ..
+            } if segments.last().map(String::as_str) == Some("list") => Some(result_ty.clone()),
+            _ => None,
+        });
+    assert_eq!(
+        clone_ty.as_ref(),
+        Some(&ValueType::Int),
+        "clone dest Vec<i64> paints Int, got {clone_ty:?} graph={}",
+        graph.dump()
+    );
+    crate::translator::rtyper::legacy_annotator::annotate(&graph);
+    let ret = graph
+        .block(graph.returnblock)
+        .inputargs
+        .first()
+        .expect("returnvar");
+    assert!(
+        matches!(
+            ret.annotation.borrow().as_deref(),
+            Some(SomeValue::Integer(_))
+        ),
+        "return is SomeInteger, got {:?} graph={}",
+        ret.annotation.borrow(),
+        graph.dump()
+    );
+}
+
+/// Residual `*mut c_void` Call dest is `rffi.py` `VOIDP`, the same
+/// `SomePtr` `lltype.py` `ann_cast_int_to_ptr` writes for
+/// `cast_int_to_ptr(VOIDP, addr)` (`held as *mut c_void`).
+#[test]
+fn voidp_call_dest_joins_cast_int_to_voidp() {
+    use crate::annotator::model::SomeValue;
+    use crate::model::{CallTarget, OpKind};
+    use crate::translator::rtyper::lltypesystem::rffi::VOIDP;
+
+    let c_void = serde_json::json!({
+        "Adt": {"id": 0, "generics": window_empty_generics(), "builtin": null}
+    });
+    let voidp = serde_json::json!({"RawPtr": [c_void, "Mut"]});
+    let bool_ty = serde_json::json!({"Scalar": "Bool"});
+    let usize_ty = window_usize();
+    let c_void_decl = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["core", "ffi", "c_void"], false),
+        "kind": {"Enum": []}
+    });
+    let (unwind, ret) = window_unwind_and_return_blocks();
+    let fdopen = window_opaque_fun(1, &["ctypeptr", "rffi_fdopen"], Vec::new(), voidp.clone());
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "join_voidp"], true),
+        "signature": {
+            "is_unsafe": true,
+            "inputs": [bool_ty.clone(), usize_ty.clone()],
+            "output": voidp.clone()
+        },
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 2, "locals": [
+                window_local(0, &voidp),
+                window_local(1, &bool_ty),
+                window_local(2, &usize_ty)
+            ]},
+            "body": [
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Switch": {
+                        "discr": {"Read": window_place(serde_json::json!({"Local": 1}), &bool_ty)},
+                        "targets": {"If": [2, 3]}
+                    }}}
+                },
+                unwind,
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 1},
+                            "generics": window_empty_generics()
+                        }},
+                        "args": []}, "dest": window_place(serde_json::json!({"Local": 0}), &voidp), "target": 4, "on_unwind": 1}}}
+                },
+                {
+                    "statements": [{
+                        "span": window_span(),
+                        "kind": {"Assign": [
+                            window_place(serde_json::json!({"Local": 0}), &voidp),
+                            {"UnaryOp": [
+                                {"Cast": {"PtrWithExposedProvenance": voidp.clone()}},
+                                {"Read": window_place(serde_json::json!({"Local": 2}), &usize_ty)}
+                            ]}
+                        ]}
+                    }],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Goto": {"target": 4}}}
+                },
+                ret
+            ]
+        }}
+    });
+    let llbc = window_llbc(vec![c_void_decl], vec![caller, fdopen]);
+    let graph = super::lower_function(&llbc, "join_voidp").expect("lower join_voidp");
+    let fdopen_ct = window_graph_ops(&graph)
+        .iter()
+        .find_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments.last().map(String::as_str) == Some("rffi_fdopen") => {
+                op.result.as_ref().and_then(|v| v.concretetype())
+            }
+            _ => None,
+        });
+    assert_eq!(
+        fdopen_ct.as_ref(),
+        Some(&*VOIDP),
+        "fdopen dest *mut c_void stamps VOIDP, got {fdopen_ct:?} graph={}",
+        graph.dump()
+    );
+    crate::translator::rtyper::legacy_annotator::annotate(&graph);
+    let ret = graph
+        .block(graph.returnblock)
+        .inputargs
+        .first()
+        .expect("returnvar");
+    assert!(
+        matches!(ret.annotation.borrow().as_deref(), Some(SomeValue::Ptr(_))),
+        "return is SomePtr(VOIDP), got {:?} graph={}",
+        ret.annotation.borrow(),
+        graph.dump()
+    );
+}
+
 /// Mixed W1 `w_bytes_data` / window `w_bytearray_data` dest is
 /// `bytes_like_data`: the window arm uses the two-word return ABI
 /// (`SLICE_LEN_SLOT_NEW` / extra arg / `TAKE`).
@@ -20705,6 +21484,10 @@ fn fixture_gctype_impl_for(type_id: u64) -> serde_json::Value {
     })
 }
 
+fn unsigned_usize_const(text: &str) -> serde_json::Value {
+    serde_json::json!([{"Integer": {"Unsigned": ["Usize", text]}}, usize_ty()])
+}
+
 pub(in crate::front::mir) fn std_extern_call_fixture_with_types_and_traits(
     caller_name: &str,
     callee_name: &[&str],
@@ -20714,7 +21497,7 @@ pub(in crate::front::mir) fn std_extern_call_fixture_with_types_and_traits(
     trait_decls: Vec<serde_json::Value>,
     trait_impls: Vec<serde_json::Value>,
 ) -> Llbc {
-    std_extern_call_fixture_with_types_traits_and_const_args(
+    std_extern_call_fixture_with_types_and_traits_dest(
         caller_name,
         callee_name,
         arg_tys,
@@ -20722,6 +21505,56 @@ pub(in crate::front::mir) fn std_extern_call_fixture_with_types_and_traits(
         type_decls,
         trait_decls,
         trait_impls,
+        false,
+        None,
+        None,
+        &[],
+    )
+}
+
+pub(in crate::front::mir) fn std_extern_call_fixture_with_types_dest(
+    caller_name: &str,
+    callee_name: &[&str],
+    arg_tys: &[serde_json::Value],
+    dest_ty: serde_json::Value,
+    type_decls: Vec<serde_json::Value>,
+    temp_dest: bool,
+    const_arg: Option<usize>,
+) -> Llbc {
+    std_extern_call_fixture_with_types_and_traits_dest(
+        caller_name,
+        callee_name,
+        arg_tys,
+        dest_ty,
+        type_decls,
+        Vec::new(),
+        Vec::new(),
+        temp_dest,
+        const_arg,
+        None,
+        &[],
+    )
+}
+
+pub(in crate::front::mir) fn std_extern_call_fixture_with_callee_arg_tys(
+    caller_name: &str,
+    callee_name: &[&str],
+    caller_arg_tys: &[serde_json::Value],
+    callee_arg_tys: &[serde_json::Value],
+    dest_ty: serde_json::Value,
+    type_decls: Vec<serde_json::Value>,
+) -> Llbc {
+    std_extern_call_fixture_with_types_and_traits_dest(
+        caller_name,
+        callee_name,
+        caller_arg_tys,
+        dest_ty,
+        type_decls,
+        Vec::new(),
+        Vec::new(),
+        false,
+        None,
+        Some(callee_arg_tys),
         &[],
     )
 }
@@ -20734,6 +21567,34 @@ fn std_extern_call_fixture_with_types_traits_and_const_args(
     type_decls: Vec<serde_json::Value>,
     trait_decls: Vec<serde_json::Value>,
     trait_impls: Vec<serde_json::Value>,
+    const_args: &[(usize, serde_json::Value)],
+) -> Llbc {
+    std_extern_call_fixture_with_types_and_traits_dest(
+        caller_name,
+        callee_name,
+        arg_tys,
+        dest_ty,
+        type_decls,
+        trait_decls,
+        trait_impls,
+        false,
+        None,
+        None,
+        const_args,
+    )
+}
+
+fn std_extern_call_fixture_with_types_and_traits_dest(
+    caller_name: &str,
+    callee_name: &[&str],
+    arg_tys: &[serde_json::Value],
+    dest_ty: serde_json::Value,
+    type_decls: Vec<serde_json::Value>,
+    trait_decls: Vec<serde_json::Value>,
+    trait_impls: Vec<serde_json::Value>,
+    temp_dest: bool,
+    const_arg: Option<usize>,
+    callee_arg_tys: Option<&[serde_json::Value]>,
     const_args: &[(usize, serde_json::Value)],
 ) -> Llbc {
     let span = || {
@@ -20774,11 +21635,16 @@ fn std_extern_call_fixture_with_types_traits_and_const_args(
         "const_generics": [],
         "trait_refs": []
     });
+    let ret_ty = if temp_dest {
+        serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}})
+    } else {
+        dest_ty.clone()
+    };
     let mut locals = vec![serde_json::json!({
         "index": 0,
         "name": null,
         "span": span(),
-        "ty": dest_ty.clone()
+        "ty": ret_ty.clone()
     })];
     for (i, ty) in arg_tys.iter().enumerate() {
         locals.push(serde_json::json!({
@@ -20788,13 +21654,40 @@ fn std_extern_call_fixture_with_types_traits_and_const_args(
             "ty": ty
         }));
     }
+    let call_dest = if temp_dest {
+        let idx = locals.len();
+        locals.push(serde_json::json!({
+            "index": idx,
+            "name": null,
+            "span": span(),
+            "ty": dest_ty.clone()
+        }));
+        idx
+    } else {
+        0
+    };
+    let const_zero = |ty: &serde_json::Value| {
+        let int = ty.get("Scalar").and_then(|s| s.get("Integer"));
+        if let Some(signed) = int.and_then(|i| i.get("Signed")).and_then(|v| v.as_str()) {
+            serde_json::json!({"Const": [{"Integer": {"Signed": [signed, "0"]}}, ty]})
+        } else if let Some(unsigned) = int.and_then(|i| i.get("Unsigned")).and_then(|v| v.as_str())
+        {
+            serde_json::json!({"Const": [{"Integer": {"Unsigned": [unsigned, "0"]}}, ty]})
+        } else {
+            panic!("const-arg fixture only covers integer scalars, got {ty}")
+        }
+    };
     let mut call_args: Vec<serde_json::Value> = arg_tys
         .iter()
         .enumerate()
         .map(|(i, ty)| {
-            serde_json::json!({
-                "Read": {"kind": {"Local": i + 1}, "ty": ty}
-            })
+            if const_arg == Some(i) {
+                const_zero(ty)
+            } else {
+                serde_json::json!({
+                    "Read": {"kind": {"Local": i + 1}, "ty": ty}
+                })
+            }
         })
         .collect();
     for (i, operand) in const_args {
@@ -20806,7 +21699,7 @@ fn std_extern_call_fixture_with_types_traits_and_const_args(
         "signature": {
             "is_unsafe": false,
             "inputs": arg_tys.to_vec(),
-            "output": dest_ty.clone()
+            "output": ret_ty.clone()
         },
         "body": {
             "Unstructured": {
@@ -20830,7 +21723,7 @@ fn std_extern_call_fixture_with_types_traits_and_const_args(
                                                 "generics": generics.clone()
                                             }
                                         },
-                                        "args": call_args}, "dest": {"kind": {"Local": 0}, "ty": dest_ty.clone()},
+                                        "args": call_args}, "dest": {"kind": {"Local": call_dest}, "ty": dest_ty.clone()},
                                     "target": 2,
                                     "on_unwind": 1
                                 }
@@ -20843,7 +21736,18 @@ fn std_extern_call_fixture_with_types_traits_and_const_args(
                         "terminator": {"span": span(), "kind": "UnwindResume"}
                     },
                     {
-                        "statements": [],
+                        "statements": if temp_dest {
+                            serde_json::json!([{
+                                "span": span(),
+                                "kind": {"Assign": [
+                                    {"kind": {"Local": 0}, "ty": ret_ty.clone()},
+                                    {"Use": [{"Const": unsigned_usize_const("0")}, "Yes"]}
+                                ]},
+                                "comments_before": []
+                            }])
+                        } else {
+                            serde_json::json!([])
+                        },
                         "kind": "Regular",
                         "terminator": {"span": span(), "kind": "Return"}
                     }
@@ -20851,12 +21755,13 @@ fn std_extern_call_fixture_with_types_traits_and_const_args(
             }
         }
     });
+    let callee_inputs = callee_arg_tys.unwrap_or(arg_tys);
     let callee = serde_json::json!({
         "def_id": 1,
         "item_meta": item_meta(callee_name, false),
         "signature": {
             "is_unsafe": true,
-            "inputs": arg_tys.to_vec(),
+            "inputs": callee_inputs.to_vec(),
             "output": dest_ty.clone()
         },
         "body": "Opaque"
@@ -24588,8 +25493,8 @@ fn std_trait_call_fixture(
 }
 
 #[test]
-fn trait_as_ref_str_of_string_is_identity() {
-    let string_adt = serde_json::json!({
+fn trait_as_ref_str_of_wtf8_is_identity() {
+    let wtf8_adt = serde_json::json!({
         "Adt": {
             "id": 0,
             "builtin": null,
@@ -24601,31 +25506,30 @@ fn trait_as_ref_str_of_string_is_identity() {
             }
         }
     });
-    let recv = serde_json::json!({"Ref": ["Erased", string_adt, "Shared"]});
+    let recv = serde_json::json!({"Ref": ["Erased", wtf8_adt, "Shared"]});
     let str_ty = serde_json::json!({"Ref": ["Erased", {"Adt": {"builtin": "Str"}}, "Shared"]});
-    let string_decl = serde_json::json!({
+    let wtf8_decl = serde_json::json!({
         "def_id": 0,
-        "item_meta": window_meta(&["alloc", "string", "String"], false),
+        "item_meta": window_meta(&["rustpython_wtf8", "Wtf8"], false),
         "kind": {"Struct": [
-            {"name": "ptr", "ty": window_usize(), "attr_info": null},
-            {"name": "len", "ty": window_usize(), "attr_info": null},
-            {"name": "cap", "ty": window_usize(), "attr_info": null}
+            {"name": "hash", "ty": {"Scalar": {"Integer": {"Signed": "Isize"}}}, "attr_info": null},
+            {"name": "length", "ty": window_usize(), "attr_info": null}
         ]}
     });
     let llbc = std_trait_call_fixture(
-        "string_as_ref_str",
+        "wtf8_as_ref_str",
         &["core", "convert", "AsRef"],
         "as_ref",
         &[recv],
         str_ty,
-        vec![string_decl],
+        vec![wtf8_decl],
     );
-    let graph = crate::test_support::lower_function(&llbc, "string_as_ref_str")
-        .expect("lower <String as AsRef<str>>::as_ref");
+    let graph = crate::test_support::lower_function(&llbc, "wtf8_as_ref_str")
+        .expect("lower <Wtf8 as AsRef<str>>::as_ref");
     let ops = graph_ops(&graph);
     assert!(
         !call_leafs(&ops).iter().any(|leaf| *leaf == "as_ref"),
-        "Trait AsRef::as_ref of a string-family receiver to &str is identity; ops={ops:?} graph={}",
+        "Trait AsRef::as_ref of an rstr STR receiver to &str is identity; ops={ops:?} graph={}",
         graph.dump()
     );
 }
@@ -24739,6 +25643,112 @@ fn tagged_option_as_ref_of_raw_struct_is_disc_payload_diamond() {
     assert!(
         disc_reads >= 1 && payload_reads >= 1,
         "tagged Option::as_ref is disc + payload; disc={disc_reads} payload={payload_reads} graph={}",
+        graph.dump()
+    );
+}
+
+/// Niche `Option<&mut Thin>::as_mut` is identity on the nullable pointer
+/// word, not a residual `option::Option::as_mut`. The FunDecl is Opaque
+/// (`call.py guess_call_kind`). A tagged `Option<RawStruct>` still takes
+/// the disc / payload / null diamond (`tagged_option_as_ref_of_raw_struct_is_disc_payload_diamond`).
+#[test]
+fn niche_option_as_mut_of_transparent_mut_ref_is_identity() {
+    use crate::model::{CallTarget, OpKind};
+
+    let thin_adt = serde_json::json!({
+        "Adt": {
+            "id": 1,
+            "builtin": null,
+            "generics": window_empty_generics()
+        }
+    });
+    let thin = struct_decl(
+        1,
+        ident_path(&["error", "PyError"]),
+        serde_json::json!([{
+            "name": null,
+            "ty": {"RawPtr": [{"Adt": {"id": 2}}, "Mut"]},
+            "attr_info": null
+        }]),
+        true,
+    );
+    let payload = struct_decl(
+        2,
+        ident_path(&["fixture", "Payload"]),
+        serde_json::json!([]),
+        false,
+    );
+    let mut_ref = serde_json::json!({"Ref": ["Erased", thin_adt.clone(), "Mut"]});
+    let option_ty = option_adt_node(0, mut_ref.clone());
+    let option_mut = serde_json::json!({"Ref": ["Erased", option_ty.clone(), "Mut"]});
+    let dest_ty = option_adt_node(
+        0,
+        serde_json::json!({"Ref": ["Erased", mut_ref.clone(), "Mut"]}),
+    );
+    let (unwind, ret) = window_unwind_and_return_blocks();
+    let as_mut = window_opaque_fun(
+        1,
+        &["core", "option", "<Impl>", "as_mut"],
+        vec![option_mut.clone()],
+        dest_ty.clone(),
+    );
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "niche_option_as_mut"], true),
+        "signature": {"is_unsafe": false, "inputs": [option_mut.clone()], "output": dest_ty.clone()},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 1, "locals": [
+                window_local(0, &dest_ty),
+                window_local(1, &option_mut)
+            ]},
+            "body": [
+                {
+                    "statements": [],
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 1},
+                            "generics": window_empty_generics()
+                        }},
+                        "args": [{"Read": window_place(serde_json::json!({"Local": 1}), &option_mut)}]}, "dest": window_place(serde_json::json!({"Local": 0}), &dest_ty), "target": 2, "on_unwind": 1}}}
+                },
+                unwind,
+                ret
+            ]
+        }}
+    });
+    let llbc = window_llbc(vec![option_enum(0), thin, payload], vec![caller, as_mut]);
+    let graph = crate::test_support::lower_function(&llbc, "niche_option_as_mut")
+        .expect("lower niche Option::as_mut");
+    let residual_as_mut = window_graph_ops(&graph).iter().any(|op| match &op.kind {
+        OpKind::Call {
+            target: CallTarget::FunctionPath { segments, .. },
+            ..
+        } => segments.last().map(String::as_str) == Some("as_mut"),
+        OpKind::Call {
+            target: CallTarget::Method { name, .. },
+            ..
+        } => name == "as_mut",
+        _ => false,
+    });
+    assert!(
+        !residual_as_mut,
+        "niche Option::as_mut must not residualize; graph={}",
+        graph.dump()
+    );
+    let disc_reads = window_graph_ops(&graph)
+        .iter()
+        .filter(|op| {
+            matches!(
+                &op.kind,
+                OpKind::FieldRead { field, .. } if field.name == "__discriminant"
+            )
+        })
+        .count();
+    assert_eq!(
+        disc_reads,
+        0,
+        "niche Option::as_mut is identity, not a disc diamond; graph={}",
         graph.dump()
     );
 }
@@ -31543,6 +32553,117 @@ fn ptr_sub_of_bytes_is_unscaled_direct_ptradd_with_negated_count() {
 }
 
 #[test]
+fn ptr_offset_from_of_bytes_is_adr_delta() {
+    let ptr_ty = serde_json::json!({
+        "RawPtr": [{"Scalar": {"Integer": {"Unsigned": "U8"}}}, "Mut"]
+    });
+    let isize_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "Isize"}}});
+    let llbc = std_extern_call_fixture(
+        "offset_from_u8",
+        &["core", "ptr", "mut_ptr", "<Impl>", "offset_from"],
+        &[ptr_ty.clone(), ptr_ty],
+        isize_ty,
+    );
+    let graph = crate::test_support::lower_function(&llbc, "offset_from_u8")
+        .expect("lower *mut u8::offset_from");
+    let ops = graph_ops(&graph);
+    assert!(
+        ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments.last().map(String::as_str) == Some("cast_ptr_to_int")
+        )),
+        "*mut u8::offset_from must cast both pointers to int; ops={ops:?}"
+    );
+    assert!(
+        ops.iter()
+            .any(|op| matches!(&op.kind, OpKind::BinOp { op, .. } if op == "sub")),
+        "*mut u8::offset_from must subtract the addresses; ops={ops:?}"
+    );
+    assert!(
+        !ops.iter()
+            .any(|op| matches!(&op.kind, OpKind::BinOp { op, .. } if op == "floordiv")),
+        "*mut u8::offset_from must not divide by 1; ops={ops:?}"
+    );
+    assert!(
+        !call_leafs(&ops).iter().any(|leaf| *leaf == "offset_from"),
+        "*mut u8::offset_from must not residualize; ops={ops:?}"
+    );
+}
+
+#[test]
+fn ptr_offset_from_of_i64_is_adr_delta_then_floordiv() {
+    let ptr_ty = serde_json::json!({
+        "RawPtr": [{"Scalar": {"Integer": {"Signed": "I64"}}}, "Mut"]
+    });
+    let isize_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "Isize"}}});
+    let llbc = std_extern_call_fixture(
+        "offset_from_i64",
+        &["core", "ptr", "const_ptr", "<Impl>", "offset_from"],
+        &[ptr_ty.clone(), ptr_ty],
+        isize_ty,
+    );
+    let graph = crate::test_support::lower_function(&llbc, "offset_from_i64")
+        .expect("lower *const i64::offset_from");
+    let ops = graph_ops(&graph);
+    assert!(
+        ops.iter()
+            .any(|op| matches!(&op.kind, OpKind::BinOp { op, .. } if op == "sub")),
+        "*const i64::offset_from must subtract the addresses; ops={ops:?}"
+    );
+    assert!(
+        ops.iter().any(|op| matches!(op.kind, OpKind::ConstInt(8))),
+        "*const i64::offset_from must floordiv by the pointee size; ops={ops:?}"
+    );
+    assert!(
+        ops.iter()
+            .any(|op| matches!(&op.kind, OpKind::BinOp { op, .. } if op == "floordiv")),
+        "*const i64::offset_from must floordiv the address delta; ops={ops:?}"
+    );
+    assert!(
+        !call_leafs(&ops).iter().any(|leaf| *leaf == "offset_from"),
+        "*const i64::offset_from must not residualize; ops={ops:?}"
+    );
+}
+
+#[test]
+fn ptr_offset_from_instantiated_path_is_adr_delta() {
+    let ptr_ty = serde_json::json!({
+        "RawPtr": [{"RawPtr": [{"Scalar": {"Integer": {"Unsigned": "U8"}}}, "Mut"]}, "Mut"]
+    });
+    let isize_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "Isize"}}});
+    let llbc = std_extern_call_fixture(
+        "offset_from_ptr",
+        &[
+            "core",
+            "ptr",
+            "mut_ptr",
+            "<Impl>",
+            "offset_from",
+            "<*mut u8>",
+        ],
+        &[ptr_ty.clone(), ptr_ty],
+        isize_ty,
+    );
+    let graph = crate::test_support::lower_function(&llbc, "offset_from_ptr")
+        .expect("lower instantiated *mut *mut u8::offset_from");
+    let ops = graph_ops(&graph);
+    assert!(
+        ops.iter()
+            .any(|op| matches!(&op.kind, OpKind::BinOp { op, .. } if op == "floordiv")),
+        "instantiated offset_from of a pointer pointee must floordiv; ops={ops:?}"
+    );
+    assert!(
+        !call_leafs(&ops)
+            .iter()
+            .any(|leaf| leaf.starts_with("offset_from") || *leaf == "<*mut u8>"),
+        "instantiated offset_from must not residualize; ops={ops:?}"
+    );
+}
+
+#[test]
 fn wrapping_neg_of_i64_is_int_neg() {
     let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
     let llbc = std_extern_call_fixture(
@@ -32054,11 +33175,10 @@ fn return_merge_arm_value_types(graph: &crate::model::FunctionGraph) -> Vec<Valu
                 let LinkArg::Value(v) = arg else {
                     continue;
                 };
-                let def = graph
-                    .blocks
-                    .iter()
-                    .flat_map(|b| b.operations.iter())
-                    .find(|op| op.result.as_ref() == Some(v));
+                // A return may carry an SSI block input rather than the
+                // producing operation's Variable (`framestate.py getoutputargs`).
+                let def = super::resolve_to_producer_op(graph, v)
+                    .and_then(|(block, index)| graph.block(block).operations.get(index));
                 if let Some(ty) = def.and_then(|op| match &op.kind {
                     OpKind::Call { result_ty, .. }
                     | OpKind::BinOp { result_ty, .. }
@@ -32094,8 +33214,9 @@ fn null_or_offset_pointer_return_arms_share_one_value_type() {
         .expect("lower items_block_items_base");
     let ops = graph_ops(&graph);
     assert!(
-        call_leafs(&ops).iter().any(|leaf| *leaf == "null_mut"),
-        "null arm must stay null_mut(); ops={ops:?}"
+        call_leafs(&ops).iter().any(|leaf| *leaf == "null_mut")
+            || ops.iter().any(|op| matches!(op.kind, OpKind::ConstRefNull)),
+        "null arm is a managed nullptr (lltype.py nullptr); ops={ops:?}"
     );
     assert!(
         !ops.iter()
@@ -32118,11 +33239,11 @@ fn null_or_offset_pointer_return_arms_share_one_value_type() {
     );
 }
 
-/// `typed_items_block_items_base` returns `*mut u8`. `history.py`
-/// `getkind` of a raw `Ptr` is `'int'`. The accessor body is
-/// `llmemory.cast_ptr_to_adr` (Address), not `rffi.CCHARP`.
+/// `typed_items_block_items_base` returns `*mut u8` (`rlist.py` `ll_items`
+/// is `l.items`). The translator collapses that body onto the GC block,
+/// so both return arms and a caller's result stay `Ref`, not `CCHARP`.
 #[test]
-fn typed_items_block_items_base_is_int_bank() {
+fn typed_items_block_items_base_stays_ref_bank() {
     use crate::model::{CallTarget, LinkArg};
 
     let path = crate::runtime_names::artifacts::MAJIT_RLIB_ULLBC;
@@ -32136,10 +33257,8 @@ fn typed_items_block_items_base_is_int_bank() {
         "typed_items_block_items_base returns through two arms; got {arm_tys:?}"
     );
     assert!(
-        arm_tys
-            .iter()
-            .all(|ty| matches!(ty, ValueType::Int | ValueType::Unsigned)),
-        "both return arms must be int-kinded; got {arm_tys:?} graph={}",
+        arm_tys.iter().all(|ty| matches!(ty, ValueType::Ref(_))),
+        "both return arms must be Ref; got {arm_tys:?} graph={}",
         graph.dump()
     );
     let returnblock = graph.returnblock;
@@ -32237,8 +33356,8 @@ fn typed_items_block_items_base_is_int_bank() {
         }
         found = true;
         assert!(
-            matches!(result_ty, ValueType::Int | ValueType::Unsigned),
-            "call result_ty is int-kinded; result_ty={result_ty:?} graph={}",
+            matches!(result_ty, ValueType::Ref(_)),
+            "call result_ty is Ref; result_ty={result_ty:?} graph={}",
             caller_graph.dump()
         );
         let Some(var) = op.result.as_ref() else {
@@ -32555,6 +33674,50 @@ fn raw_scalar_ptr_cast_beside_mut_bool_spill_lowers() {
         call_arg(0),
         call_arg(1),
         "the .cast() argument stays off the bool word; ops={ops:?}"
+    );
+}
+
+#[test]
+fn ptr_write_of_const_scalar_is_a_raw_store() {
+    let ptr_ty = serde_json::json!({
+        "RawPtr": [{"Scalar": {"Integer": {"Unsigned": "Usize"}}}, "Mut"]
+    });
+    let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
+    let unit = serde_json::json!({
+        "Adt": {"id": 0, "builtin": "Tuple", "generics": {
+            "regions": [], "types": [], "const_generics": [], "trait_refs": []
+        }}
+    });
+    // `alloc_lowlevel_string` stores `hash = 0` / `len` with
+    // `(*mut usize).write(const)` — a Const value has no Place type.
+    let llbc = std_extern_call_fixture_with_types_dest(
+        "write_usize_const",
+        &["core", "ptr", "mut_ptr", "<Impl>", "write"],
+        &[ptr_ty, usize_ty],
+        unit,
+        vec![],
+        false,
+        Some(1),
+    );
+    let graph = crate::test_support::lower_function(&llbc, "write_usize_const")
+        .expect("lower mut_ptr::write of const usize");
+    let ops = graph_ops(&graph);
+    assert!(
+        ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::RawStore {
+                itemsize: 8,
+                is_item_signed: false,
+                ..
+            }
+        )),
+        "const usize ptr::write must become RawStore; ops={ops:?}"
+    );
+    assert!(
+        !call_leafs(&ops)
+            .iter()
+            .any(|leaf| *leaf == "write" || leaf.starts_with("write::<")),
+        "const scalar ptr::write must not residualize; ops={ops:?}"
     );
 }
 
@@ -33183,6 +34346,55 @@ fn one_word_copy_nonoverlapping_is_slice_arraycopy() {
 }
 
 #[test]
+fn byte_copy_nonoverlapping_is_raw_memcopy() {
+    let generics = |types: Vec<serde_json::Value>| {
+        serde_json::json!({
+            "regions": [], "types": types, "const_generics": [], "trait_refs": []
+        })
+    };
+    let u8_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U8"}}});
+    let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
+    let u8_ptr = serde_json::json!({"RawPtr": [u8_ty.clone(), "Const"]});
+    let u8_mut_ptr = serde_json::json!({"RawPtr": [u8_ty, "Mut"]});
+    let unit =
+        serde_json::json!({"Adt": {"id": 0, "builtin": "Tuple", "generics": generics(vec![])}});
+    let llbc = std_extern_call_fixture_with_types(
+        "copy_u8",
+        &["core", "ptr", "copy_nonoverlapping"],
+        &[u8_ptr, u8_mut_ptr, usize_ty],
+        unit,
+        vec![],
+    );
+    let graph = crate::test_support::lower_function(&llbc, "copy_u8")
+        .expect("lower ptr::copy_nonoverlapping");
+    let ops = graph_ops(&graph);
+    assert!(
+        ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                args,
+                ..
+            } if segments.last().is_some_and(|leaf| leaf == "jit_raw_memcopy")
+                && args.len() == 3
+        )),
+        "copy_nonoverlapping of *u8 must residual-call jit_raw_memcopy; ops={ops:?}"
+    );
+    assert!(
+        !ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments.last().is_some_and(|leaf| {
+                leaf == "copy_nonoverlapping" || leaf.starts_with("copy_nonoverlapping::<")
+            })
+        )),
+        "copy_nonoverlapping must not remain a FunctionPath; ops={ops:?}"
+    );
+}
+
+#[test]
 fn byte_item_vec_as_ptr_retargets_to_the_kind_independent_helper() {
     let generics = |types: Vec<serde_json::Value>| {
         serde_json::json!({
@@ -33588,7 +34800,8 @@ fn object_gcarray_to_vec_calls_native_copy() {
     assert!(
         ops.iter().any(|op| matches!(&op.kind,
         OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, args, .. }
-            if segments.join("::") == "pyre_interpreter::argument::copy_object_slice"
+            if segments.join("::")
+                == "majit_rlib::lltypesystem::rffi::object_gcarray_to_raw_vec_header"
                 && args.len() == 1)),
         "native copy missing: {ops:?}"
     );
@@ -33597,6 +34810,127 @@ fn object_gcarray_to_vec_calls_native_copy() {
             .any(|op| call_is_leaf(op, "ll_vec_newemptylist_r")
                 || call_is_leaf(op, "ll_vec_extend_r")),
         "copy must execute natively: {ops:?}"
+    );
+}
+
+/// Residual by-value `Vec<PyObjectRef>` formal with a list-row actual:
+/// `rlist.py` `ll_copy` / `copy_object_slice` before the call.
+#[test]
+fn by_value_object_vec_arg_copies_list_row() {
+    let generics = |types: Vec<serde_json::Value>| {
+        serde_json::json!({
+            "regions": [], "types": types, "const_generics": [], "trait_refs": []
+        })
+    };
+    let named = |path: &[&str], def_id: u64| {
+        serde_json::json!({
+            "def_id": def_id,
+            "item_meta": fixture_item_meta(ident_path(path)),
+            "kind": {"Struct": []}
+        })
+    };
+    let obj_adt = serde_json::json!({
+        "Adt": {"id": 1, "generics": generics(vec![])}
+    });
+    let objptr = serde_json::json!({"RawPtr": [obj_adt, "Mut"]});
+    let vec_ty = serde_json::json!({
+        "Adt": {"id": 0, "generics": generics(vec![objptr.clone()])}
+    });
+    let slice = serde_json::json!({
+        "Ref": ["_", {"Slice": [objptr, null]}, "Shared"]
+    });
+    let llbc = std_extern_call_fixture_with_callee_arg_tys(
+        "call_tuple_new_from_list_row",
+        &["pyre_object", "tupleobject", "w_tuple_new"],
+        &[slice],
+        &[vec_ty.clone()],
+        objptr,
+        vec![named(&["alloc", "vec", "Vec"], 0), named(&["PyObject"], 1)],
+    );
+    let graph = crate::test_support::lower_function(&llbc, "call_tuple_new_from_list_row")
+        .expect("lower list-row arg to by-value object Vec");
+    let ops = graph_ops(&graph);
+    let marshal_i = ops.iter().position(|op| {
+        matches!(&op.kind,
+        OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, args, .. }
+            if segments.join("::")
+                == "majit_rlib::lltypesystem::rffi::object_gcarray_to_raw_vec_header"
+                && args.len() == 1)
+    });
+    let marshal_src = marshal_i.and_then(|i| match &ops[i].kind {
+        OpKind::Call { args, .. } => args.first().and_then(|a| a.as_variable()).cloned(),
+        _ => None,
+    });
+    assert!(marshal_i.is_some(), "list-row Vec arg must copy: {ops:?}");
+    let callee_i = ops.iter().position(|op| {
+        matches!(&op.kind,
+        OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, .. }
+            if segments.ends_with(&["w_tuple_new".to_string()]))
+    });
+    assert!(callee_i.is_some(), "callee call missing: {ops:?}");
+    let src = marshal_src.expect("marshal source");
+    let keep_i = ops
+        .iter()
+        .position(|op| window_keepalive_operand(&op.kind) == Some(&src));
+    assert!(
+        keep_i.is_some(),
+        "GcArray source must keepalive_until_here across the callee: {ops:?}"
+    );
+    let marshal_i = marshal_i.unwrap();
+    let callee_i = callee_i.unwrap();
+    let keep_i = keep_i.unwrap();
+    assert!(
+        marshal_i < callee_i && callee_i < keep_i,
+        "copy, callee, keepalive order: {marshal_i} {callee_i} {keep_i}"
+    );
+}
+
+/// `RootedItems::take` dest is itself `Vec<PyObjectRef>`. FUNC.RESULT
+/// stamps `rust_vec_item_kind`; that stamp is not a native header.
+#[test]
+fn by_value_object_vec_arg_copies_vec_typed_actual() {
+    let generics = |types: Vec<serde_json::Value>| {
+        serde_json::json!({
+            "regions": [], "types": types, "const_generics": [], "trait_refs": []
+        })
+    };
+    let named = |path: &[&str], def_id: u64| {
+        serde_json::json!({
+            "def_id": def_id,
+            "item_meta": fixture_item_meta(ident_path(path)),
+            "kind": {"Struct": []}
+        })
+    };
+    let obj_adt = serde_json::json!({
+        "Adt": {"id": 1, "generics": generics(vec![])}
+    });
+    let objptr = serde_json::json!({"RawPtr": [obj_adt, "Mut"]});
+    let vec_ty = serde_json::json!({
+        "Adt": {"id": 0, "generics": generics(vec![objptr.clone()])}
+    });
+    let llbc = std_extern_call_fixture_with_callee_arg_tys(
+        "call_tuple_new_from_vec",
+        &["pyre_object", "tupleobject", "w_tuple_new"],
+        &[vec_ty.clone()],
+        &[vec_ty.clone()],
+        objptr,
+        vec![named(&["alloc", "vec", "Vec"], 0), named(&["PyObject"], 1)],
+    );
+    let graph = crate::test_support::lower_function(&llbc, "call_tuple_new_from_vec")
+        .expect("lower Vec-typed arg to by-value object Vec");
+    let ops = graph_ops(&graph);
+    assert!(
+        ops.iter().any(|op| matches!(&op.kind,
+        OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, args, .. }
+            if {
+                let path = segments.join("::");
+                (path
+                    == "majit_rlib::lltypesystem::rffi::object_gcarray_to_raw_vec_header"
+                    || path
+                        == "majit_rlib::lltypesystem::rffi::rust_vec_header_to_raw_owned")
+                    && args.len() == 1
+            })),
+        "Vec-typed interned actual must marshal: {ops:?}"
     );
 }
 
@@ -35571,20 +36905,6 @@ fn f64_i64_transmute_projects_to_float_bytes_llop() {
     );
 }
 
-fn assert_unary_llop(ops: &[&SpaceOperation], name: &str, result_ty: ValueType) {
-    assert!(
-        ops.iter().any(|op| matches!(
-            &op.kind,
-            OpKind::UnaryOp { op, result_ty: ty, .. } if op == name && *ty == result_ty
-        )),
-        "{name} llop missing; ops={ops:?}"
-    );
-    assert!(
-        !ops.iter().any(|op| matches!(op.kind, OpKind::Call { .. })),
-        "{name} must not residualize; ops={ops:?}"
-    );
-}
-
 fn assert_lltype_cast_call(ops: &[&SpaceOperation], name: &str) {
     assert!(
         ops.iter().any(|op| matches!(
@@ -35603,6 +36923,20 @@ fn assert_lltype_cast_call(ops: &[&SpaceOperation], name: &str) {
             OpKind::UnaryOp { op, .. } if op == name
         )),
         "{name} must not be a UnaryOp; ops={ops:?}"
+    );
+}
+
+fn assert_unary_llop(ops: &[&SpaceOperation], name: &str, result_ty: ValueType) {
+    assert!(
+        ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::UnaryOp { op, result_ty: ty, .. } if op == name && *ty == result_ty
+        )),
+        "{name} llop missing; ops={ops:?}"
+    );
+    assert!(
+        !ops.iter().any(|op| matches!(op.kind, OpKind::Call { .. })),
+        "{name} must not residualize; ops={ops:?}"
     );
 }
 
@@ -41752,13 +43086,16 @@ fn leftover_f1_index_item_lltype(
                 return None;
             };
             args.iter().find_map(|arg| {
-                let crate::model::LinkArg::Const(c) = arg else {
-                    return None;
+                // The ARRAY is the type argument of an `rffi.cast`, or the
+                // type of the pointer operand of the `direct_ptradd`.
+                let ty = match arg {
+                    crate::model::LinkArg::Const(c) => match &c.value {
+                        ConstValue::LowLevelType(ty) => ty.as_ref().clone(),
+                        _ => return None,
+                    },
+                    crate::model::LinkArg::Value(v) => v.concretetype()?,
                 };
-                let ConstValue::LowLevelType(ty) = &c.value else {
-                    return None;
-                };
-                match ty.as_ref() {
+                match &ty {
                     LowLevelType::Ptr(ptr) => match &ptr.TO {
                         PtrTarget::Array(arr) => Some(arr.OF.clone()),
                         _ => None,
@@ -42054,7 +43391,7 @@ pub(in crate::front::mir) fn llbc_with_types_impls(
     funs: Vec<serde_json::Value>,
     trait_impls: Vec<serde_json::Value>,
 ) -> Llbc {
-    llbc_with_types_traits(crate_name, types, funs, vec![], trait_impls)
+    llbc_with_types_and_traits(crate_name, types, funs, vec![], trait_impls)
 }
 
 pub(in crate::front::mir) fn llbc_with_types_traits(
@@ -42065,6 +43402,16 @@ pub(in crate::front::mir) fn llbc_with_types_traits(
     trait_impls: Vec<serde_json::Value>,
 ) -> Llbc {
     llbc_with_types_traits_globals(crate_name, types, funs, vec![], trait_decls, trait_impls)
+}
+
+pub(in crate::front::mir) fn llbc_with_types_and_traits(
+    crate_name: &str,
+    types: Vec<serde_json::Value>,
+    funs: Vec<serde_json::Value>,
+    trait_decls: Vec<serde_json::Value>,
+    trait_impls: Vec<serde_json::Value>,
+) -> Llbc {
+    llbc_with_types_traits(crate_name, types, funs, trait_decls, trait_impls)
 }
 
 pub(in crate::front::mir) fn llbc_with_types_traits_globals(
@@ -42545,7 +43892,7 @@ fn option_map_or_llbc(
     gc_type_id: Option<u64>,
 ) -> Llbc {
     match gc_type_id {
-        Some(id) => llbc_with_types_traits(
+        Some(id) => llbc_with_types_and_traits(
             "fixture",
             type_decls,
             funs,
@@ -42780,7 +44127,7 @@ fn reflexive_from_fn_item_llbc(
         },
         "methods": []
     });
-    llbc_with_types_traits(
+    llbc_with_types_and_traits(
         "fixture",
         vec![],
         vec![caller, from],
@@ -43214,7 +44561,7 @@ fn to_string_fn_item_llbc(self_ty: serde_json::Value, to_string_generic: bool) -
         },
         "methods": []
     });
-    llbc_with_types_traits(
+    llbc_with_types_and_traits(
         "fixture",
         vec![string_decl],
         vec![caller, to_string, call_to_string],
@@ -43517,7 +44864,7 @@ fn trait_into_equal_types_is_identity() {
             interior_bb(vec![], interior_return()),
         ],
     );
-    let llbc = llbc_with_types_traits(
+    let llbc = llbc_with_types_and_traits(
         "fixture",
         vec![],
         vec![caller],
@@ -43650,7 +44997,7 @@ fn trait_into_targets_selected_from() {
         },
         "methods": []
     });
-    let llbc = llbc_with_types_traits(
+    let llbc = llbc_with_types_and_traits(
         "fixture",
         vec![],
         vec![caller, from],
@@ -46936,7 +48283,7 @@ fn interned_result_of_mut_ref_declared_gc_payload_is_pointer() {
             }
         }
     });
-    let llbc = llbc_with_types_traits(
+    let llbc = llbc_with_types_and_traits(
         "fixture",
         vec![result_enum(0), w, pyerror],
         vec![
@@ -48587,7 +49934,7 @@ fn lower_control_flow_continue_mut_payload(payload_id: u64) -> FunctionGraph {
         &[0, 8],
         false,
     );
-    let llbc = llbc_with_types_traits(
+    let llbc = llbc_with_types_and_traits(
         "fixture",
         vec![control_flow_bc_enum(0), base, sub],
         vec![caller],
@@ -49986,7 +51333,9 @@ fn named_const_bare_null_ptr_reads_as_the_inline_null() {
     );
 }
 
-/// A `static` AtomicPtr null keeps today's residual 0-arg Call.
+/// A `static` AtomicPtr null is not folded to `null_raw` by
+/// `named_const_null_ptr_ty`; it lowers to the static's sentinel address
+/// (`immutable_static_addr_op`).
 #[test]
 fn static_atomic_null_is_not_folded() {
     let (types, r_ptr, host_ptr, host_adt, atomic_ty) = r_host_atomic_types();
@@ -50037,8 +51386,17 @@ fn static_atomic_null_is_not_folded() {
     let graph = lower_interior(&llbc, "store_from_static");
     let ops = graph_ops(&graph);
     assert!(
-        has_nullary_path_leaf(&ops, "S"),
-        "static read must stay a residual 0-arg Call; graph={}",
+        !has_nullary_path_leaf(&ops, "null_raw") && !has_nullary_path_leaf(&ops, "null_mut"),
+        "static AtomicPtr must not fold to a null-pointer call; graph={}",
+        graph.dump()
+    );
+    assert!(
+        ops.iter().any(|op| matches!(
+            op.kind,
+            OpKind::ConstRefAddr(addr)
+                if addr == crate::front::mir::consteval::immutable_static_sentinel_addr(1)
+        )),
+        "static AtomicPtr must lower through immutable_static_addr_op; graph={}",
         graph.dump()
     );
 }
@@ -50620,7 +51978,7 @@ fn null_mut_of_gc_struct_is_spelled_null_mut() {
         ],
     );
     let null_mut = interior_opaque(1, &["std", "ptr", "null_mut"], vec![], ptr);
-    let llbc = llbc_with_types_traits(
+    let llbc = llbc_with_types_and_traits(
         "fixture",
         vec![interior_struct(
             0,
@@ -61718,7 +63076,7 @@ fn lower_owned_concat_with_traits(
     trait_decls: Vec<Value>,
     trait_impls: Vec<Value>,
 ) -> crate::model::FunctionGraph {
-    let llbc = llbc_with_types_traits("fixture", types, funs, trait_decls, trait_impls);
+    let llbc = llbc_with_types_and_traits("fixture", types, funs, trait_decls, trait_impls);
     crate::test_support::lower_function(&llbc, name)
         .unwrap_or_else(|err| panic!("{name} failed to lower: {err}"))
 }
@@ -65319,21 +66677,22 @@ fn iobase_peek_dict_does_not_getattr_template_option_some() {
 
 #[test]
 fn match_on_call_returned_option_usize_reads_instantiated_some_pos0() {
-    // `w_list_getitem_inner` does `ll_getitem_index(...)?` on
-    // `Option<usize>`. The caller now reads ControlFlow Continue/Break
-    // `__pos_0` (the rewrite used to inline Option<usize>::Some).
+    // `w_dict_lookup_or_null_int_strategy` does
+    // `w_dict_index_of_int_locked(obj, key)?` on `Option<usize>`. The caller
+    // now reads ControlFlow Continue/Break `__pos_0` (the rewrite used to
+    // inline Option<usize>::Some).
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../target/llbc/pyre-object.ullbc"
     );
     let llbc = crate::test_support::load_ullbc(path);
-    let graph = crate::test_support::lower_function(llbc, "w_list_getitem_inner")
-        .expect("lower w_list_getitem_inner");
+    let graph = crate::test_support::lower_function(llbc, "w_dict_lookup_or_null_int_strategy")
+        .expect("lower w_dict_lookup_or_null_int_strategy");
     let (continues, breaks) = control_flow_pos0_owners(&graph);
     assert_eq!(
         continues.len(),
-        7,
-        "seven Option<usize> `?` Continue payloads; was Option<usize>::Some.__pos_0 while the rewrite inlined the diamond, got {continues:?}"
+        1,
+        "one Option<usize> `?` Continue payload; was Option<usize>::Some.__pos_0 while the rewrite inlined the diamond, got {continues:?}"
     );
     assert!(
         continues.iter().all(|o| o.contains("usize")),
@@ -66743,6 +68102,7 @@ fn decompose_valuefmt_lowers_string_accumulator_push_and_take() {
                 segments: (*segments).clone(),
                 resolved_path: None,
                 fun_decl_id: None,
+                generic_rust_args: Vec::new(),
                 specialization: crate::parse::GraphSpecialization::Regular,
                 is_closure_body: false,
             })
@@ -69205,7 +70565,7 @@ fn pyerror_ptr_ctor_emits_one_cast_instance() {
             }}
         }]
     });
-    let llbc = llbc_with_types_traits(
+    let llbc = llbc_with_types_and_traits(
         "fixture",
         vec![
             interior_struct(0, &["fixture", "PyObject"], &[], 0, &[], false),
@@ -70532,12 +71892,67 @@ fn bool_singleton_accessor_lowers_to_prebuilt_constants() {
     OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, .. }
         if matches!(
             segments.last().map(String::as_str),
-            Some("get_or_init" | "cast_int_to_ptr")
+            Some("get_or_init" | "cast_int_to_ptr" | "transmute")
         ))));
     assert!(
         ops().any(|op| crate::model::cast_instance_root(&op.kind)
             .is_some_and(|root| root.contains("PyObject"))),
         "prebuilt bool is cast_gcref_to_instance onto PyObject"
+    );
+}
+
+/// `fromcache` of a `OnceLock` static with no refs row (`mapdict.py`
+/// `get_terminator_for_dicts`). Unique-graph is ConstRefAddr of the
+/// immutable-static sentinel recast onto `T` so FieldRead of `.0`
+/// annotates (`llmemory.py` `SomeAddress.getattr` rejects `__pos_0`).
+/// Residual `FunctionPath` of the static or `OnceLock::get_or_init`
+/// would fail source-lift (`CallRegistry`).
+#[test]
+#[ignore = "requires the extracted pyre-interpreter LLBC"]
+fn get_terminator_for_dicts_get_or_init_folds_without_refs() {
+    let llbc = crate::test_support::load_ullbc(crate::runtime_names::artifacts::INTERPRETER_ULLBC);
+    let graph = crate::test_support::lower_function(
+        llbc,
+        "pyre_interpreter::objspace::std::mapdict::get_terminator_for_dicts",
+    )
+    .expect("lower get_terminator_for_dicts");
+    let residual: Vec<Vec<String>> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .filter_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments
+                .iter()
+                .any(|s| s == "get_or_init" || s == "TERMINATOR_FOR_DICTS") =>
+            {
+                Some(segments.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        residual.is_empty(),
+        "get_or_init / TERMINATOR_FOR_DICTS survived lowering: {residual:?}"
+    );
+    assert!(
+        graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .any(|op| matches!(op.kind, OpKind::ConstRefAddr(_))),
+        "OnceLock Global without refs is ConstRefAddr"
+    );
+    assert!(
+        graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .any(|op| crate::model::cast_instance_root(&op.kind)
+                .is_some_and(|root| root.contains("TerminatorForDicts"))),
+        "get_or_init dest is Instance(TerminatorForDicts): {graph:?}"
     );
 }
 
@@ -71526,8 +72941,7 @@ fn charpsize2str_cp_input_is_ccharp() {
         crate::test_support::lower_function(llbc, "charpsize2str").expect("lower charpsize2str");
     let mut cp_root = None;
     let mut cp_ty = None;
-    let mut list_ptr = 0usize;
-    let mut copy_bytes = 0usize;
+    let mut copy_raw = Vec::new();
     for op in graph.blocks.iter().flat_map(|block| &block.operations) {
         match &op.kind {
             OpKind::Input {
@@ -71541,16 +72955,10 @@ fn charpsize2str_cp_input_is_ccharp() {
             }
             OpKind::Call {
                 target: CallTarget::FunctionPath { segments, .. },
+                args,
                 ..
-            } => {
-                if segments.last().map(String::as_str)
-                    == Some(crate::runtime_names::shims::NONMOVING_RAW_PTR_FOR_RESIZABLE_LIST)
-                {
-                    list_ptr += 1;
-                }
-                if segments.last().map(String::as_str) == Some("copy_bytes") {
-                    copy_bytes += 1;
-                }
+            } if segments.last().map(String::as_str) == Some("copy_raw_to_string") => {
+                copy_raw.push(args.clone());
             }
             _ => {}
         }
@@ -71567,21 +72975,27 @@ fn charpsize2str_cp_input_is_ccharp() {
         "CCHARP getkind is int; graph={}",
         graph.dump()
     );
-    assert!(
-        list_ptr >= 1,
-        "Vec<u8>::as_mut_ptr is nonmoving_raw_ptr_for_resizable_list; graph={}",
+    assert_eq!(
+        copy_raw.len(),
+        1,
+        "charpsize2str residual-calls copy_raw_to_string; graph={}",
         graph.dump()
     );
-    assert!(
-        copy_bytes >= 1,
-        "charpsize2str still calls copy_bytes; graph={}",
+    let dst_ty = copy_raw[0].get(1).and_then(|arg| match arg {
+        crate::model::LinkArg::Value(v) => Some(crate::model::FunctionGraph::concretetype_of(v)),
+        _ => None,
+    });
+    assert_eq!(
+        dst_ty,
+        Some(crate::model::ConcreteType::GcRef),
+        "copy_raw_to_string dst is the W2 `&mut [u8]` list; graph={}",
         graph.dump()
     );
 }
 
-/// `str2charp` `copy_bytes` dst is CCHARP (`rffi.py` `CCHARP`).
+/// `str2charp` `copy_string_to_raw` dst is CCHARP (`rffi.py` `CCHARP`).
 #[test]
-fn str2charp_copy_bytes_dst_is_ccharp() {
+fn str2charp_copy_string_to_raw_dst_is_ccharp() {
     use crate::model::{CallTarget, ConcreteType, OpKind, getkind};
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -71599,22 +73013,30 @@ fn str2charp_copy_bytes_dst_is_ccharp() {
         else {
             continue;
         };
-        if segments.last().map(String::as_str) != Some("copy_bytes") {
+        if segments.last().map(String::as_str) != Some("copy_string_to_raw") {
             continue;
         }
         found = true;
-        assert_eq!(args.len(), 3, "copy_bytes arity; graph={}", graph.dump());
+        assert_eq!(
+            args.len(),
+            3,
+            "copy_string_to_raw arity; graph={}",
+            graph.dump()
+        );
         for (i, arg) in args.iter().enumerate() {
-            if i == 2 {
+            if i != 1 {
                 continue;
             }
             let var = arg.as_variable().unwrap_or_else(|| {
-                panic!("copy_bytes arg {i} is a pointer; graph={}", graph.dump())
+                panic!(
+                    "copy_string_to_raw arg {i} is a pointer; graph={}",
+                    graph.dump()
+                )
             });
             let ct = var.concretetype();
             assert!(
                 ct.as_ref().is_some_and(super::lltype_is_ccharp),
-                "copy_bytes arg {i} is CCHARP; ct={ct:?} graph={}",
+                "copy_string_to_raw arg {i} is CCHARP; ct={ct:?} graph={}",
                 graph.dump()
             );
             assert_eq!(
@@ -71625,7 +73047,11 @@ fn str2charp_copy_bytes_dst_is_ccharp() {
             );
         }
     }
-    assert!(found, "str2charp calls copy_bytes; graph={}", graph.dump());
+    assert!(
+        found,
+        "str2charp calls copy_string_to_raw; graph={}",
+        graph.dump()
+    );
 }
 
 /// A unit-returning fn's raw `*u8` parameter is still `CCHARP`
@@ -71923,8 +73349,9 @@ fn raw_u8_call_result_is_ccharp() {
 }
 
 /// `f() -> *mut i8`, `.cast::<u8>()`, then `h(p: *mut u8) -> Vec<u8>`:
-/// the `h` actual is CCHARP produced by `rffi.cast` (`cast_ptr_to_int`
-/// then `cast_int_to_ptr`), not a stamp on `f`'s Ref-banked result.
+/// `f`'s result is the int-kinded address (`history.py` `getkind` of a
+/// raw `Ptr`). The `h` actual is a separate CCHARP result of
+/// `cast_int_to_ptr`, not a stamp on `f`'s result.
 #[test]
 fn raw_i8_cast_to_u8_emits_rffi_cast() {
     let i8_ty = mut_i8_ty_json();
@@ -71985,14 +73412,16 @@ fn raw_i8_cast_to_u8_emits_rffi_cast() {
     let llbc = llbc_with_types("fixture", vec![vec_decl], vec![caller, f, cast, h]);
     let graph = lower_interior(&llbc, "g");
     assert_h_call_actual_is_ccharp(&graph);
+    assert_h_actual_from_rffi_cast_not_f_result(&graph);
 }
 
 /// `fn f(p: *mut i8) -> *mut u8 { p.cast::<u8>() }`: both are the
-/// int-kinded address (`history.py` `getkind` of a raw `Ptr`). The
-/// return aliases `p` and stamps CCHARP (`rffi.py` `CCHARP`).
+/// int-kinded address (`history.py` `getkind` of a raw `Ptr`). The return
+/// is a separate CCHARP result of `cast_int_to_ptr`, so `p` keeps its own
+/// lltype (`rbuiltin.py` `gen_cast`).
 #[test]
 fn raw_i8_method_cast_to_u8_returns_ccharp() {
-    use crate::model::{ConcreteType, LinkArg, getkind};
+    use crate::model::{CallTarget, ConcreteType, LinkArg, OpKind, getkind};
     let i8_ty = mut_i8_ty_json();
     let u8_ty = mut_u8_ty_json();
     let f = interior_caller(
@@ -72042,10 +73471,10 @@ fn raw_i8_method_cast_to_u8_returns_ccharp() {
         .and_then(LinkArg::as_variable)
         .cloned()
         .unwrap_or_else(|| panic!("f returns a value; graph={}", graph.dump()));
-    assert_eq!(
+    assert_ne!(
         returned,
         input,
-        "return aliases the int-kinded address; graph={}",
+        "return is not a ref alias of p; graph={}",
         graph.dump()
     );
     let ct = returned.concretetype();
@@ -72058,6 +73487,119 @@ fn raw_i8_method_cast_to_u8_returns_ccharp() {
         ct.as_ref().map(getkind),
         Some(ConcreteType::Signed),
         "CCHARP getkind is int; graph={}",
+        graph.dump()
+    );
+    let produced_by_rffi_cast = super::resolve_to_producer_op(&graph, &returned)
+        .and_then(|(block_id, idx)| {
+            graph
+                .blocks
+                .iter()
+                .find(|block| block.id == block_id)
+                .and_then(|block| block.operations.get(idx))
+        })
+        .is_some_and(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                result_ty,
+                ..
+            } => {
+                let leaf = segments.last().map(String::as_str);
+                (leaf == Some("cast_int_to_ptr") || leaf == Some("cast"))
+                    && value_type_is_ccharp_bank(result_ty)
+            }
+            _ => false,
+        });
+    assert!(
+        produced_by_rffi_cast,
+        "return is rffi.cast / cast_int_to_ptr onto CCHARP; graph={}",
+        graph.dump()
+    );
+    let saw_cast_ptr_to_int = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .any(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } => segments.last().map(String::as_str) == Some("cast_ptr_to_int"),
+            _ => false,
+        });
+    assert!(
+        !saw_cast_ptr_to_int,
+        "p is already the int-kinded address; graph={}",
+        graph.dump()
+    );
+}
+
+fn assert_h_actual_from_rffi_cast_not_f_result(graph: &FunctionGraph) {
+    use crate::model::{CallTarget, LinkArg, OpKind};
+    let mut f_result = None;
+    let mut h_actual = None;
+    for op in graph.blocks.iter().flat_map(|block| &block.operations) {
+        let OpKind::Call {
+            target: CallTarget::FunctionPath { segments, .. },
+            args,
+            ..
+        } = &op.kind
+        else {
+            continue;
+        };
+        match segments.last().map(String::as_str) {
+            Some("f") => f_result = op.result.clone(),
+            Some("h") => {
+                h_actual = args.first().and_then(LinkArg::as_variable).cloned();
+            }
+            _ => {}
+        }
+    }
+    let f_result = f_result.unwrap_or_else(|| panic!("g calls f; graph={}", graph.dump()));
+    let h_actual = h_actual.unwrap_or_else(|| panic!("g calls h; graph={}", graph.dump()));
+    assert_ne!(
+        f_result,
+        h_actual,
+        "h actual is not a stamp on f's result; graph={}",
+        graph.dump()
+    );
+    // Identity-cast dest conversion emits `rffi.cast` in the cast block;
+    // `h`'s actual may be that result threaded as the next block's inputarg.
+    let produced_by_rffi_cast = super::resolve_to_producer_op(graph, &h_actual)
+        .and_then(|(block_id, idx)| {
+            graph
+                .blocks
+                .iter()
+                .find(|block| block.id == block_id)
+                .and_then(|block| block.operations.get(idx))
+        })
+        .is_some_and(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } => {
+                let leaf = segments.last().map(String::as_str);
+                leaf == Some("cast_int_to_ptr") || leaf == Some("cast")
+            }
+            _ => false,
+        });
+    assert!(
+        produced_by_rffi_cast,
+        "h actual is rffi.cast / cast_int_to_ptr; graph={}",
+        graph.dump()
+    );
+    let saw_cast_ptr_to_int = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .any(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } => segments.last().map(String::as_str) == Some("cast_ptr_to_int"),
+            _ => false,
+        });
+    assert!(
+        !saw_cast_ptr_to_int,
+        "f's result is already the int-kinded address; graph={}",
         graph.dump()
     );
 }
@@ -72549,6 +74091,121 @@ fn generic_ref_field_keeps_ref_wrapper() {
         );
     }
     assert!(saw, "g reads Holder.p; graph={}", graph.dump());
+}
+
+/// `rlist.py` `ll_setitem_fast` over a GC-pointer item is kind `'r'`.
+/// The `_r` helper's item is `llmemory.GCREF`, not `rffi.CCHARP`.
+#[test]
+fn ll_vec_setitem_fast_r_item_is_gcref() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../target/llbc/majit-rlib.ullbc"
+    );
+    let llbc = Llbc::load(path).expect("load majit-rlib.ullbc");
+    let graph =
+        super::lower_function(&llbc, "ll_vec_setitem_fast_r").expect("lower ll_vec_setitem_fast_r");
+    let start = graph.block(graph.startblock);
+    let tys: Vec<ValueType> = start
+        .inputargs
+        .iter()
+        .map(|arg| {
+            start
+                .operations
+                .iter()
+                .find_map(|op| match &op.kind {
+                    OpKind::Input { ty, .. } if op.result.as_ref() == Some(arg) => Some(ty.clone()),
+                    _ => None,
+                })
+                .unwrap_or(ValueType::Unknown)
+        })
+        .collect();
+    assert_eq!(tys.len(), 3, "l, index, item, got {tys:?}");
+    assert!(
+        matches!(tys[0], ValueType::Int | ValueType::Unsigned),
+        "Vec header is int, got {tys:?}"
+    );
+    assert!(
+        matches!(tys[1], ValueType::Int | ValueType::Unsigned),
+        "index is int, got {tys:?}"
+    );
+    assert!(
+        matches!(tys[2], ValueType::Ref(_)),
+        "item is GCREF (rlist.py kind 'r'), got {tys:?}"
+    );
+}
+
+/// `rlist.py ll_extend`: `_ll_resize_ge` then `ll_arraycopy`. The
+/// copy leaf is `ll_gcarray_arraycopy_r` (`rgc.ll_arraycopy` of the
+/// one-word object slice). A per-item loop would be declined by
+/// `look_inside_graph` and residualize with only a symbolic path hash.
+#[test]
+fn ll_vec_extend_r_is_resize_then_arraycopy() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../target/llbc/majit-rlib.ullbc"
+    );
+    let llbc = Llbc::load(path).expect("load majit-rlib.ullbc");
+    let graph = super::lower_function(&llbc, "ll_vec_extend_r").expect("lower ll_vec_extend_r");
+    let leaves: Vec<String> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .filter_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } => segments.last().cloned(),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        leaves.iter().any(|leaf| leaf == "ll_gcarray_arraycopy_r"),
+        "ll_extend copies with ll_arraycopy; leaves={leaves:?}"
+    );
+    assert!(
+        !leaves.iter().any(|leaf| leaf == "ll_vec_setitem_fast_r"),
+        "item-at-a-time copy is the loopy residual; leaves={leaves:?}"
+    );
+}
+
+/// `jtransform.py rewrite_op_setfield` / `history.py getkind`: a GCREF
+/// field and the empty-storage null stored into it are both `'ref'`.
+/// `W_DictObject.dstorage` is erased GC storage (`llmemory.GCREF`).
+#[test]
+fn newdict_empty_dstorage_setfield_is_ref() {
+    use crate::model::{LinkArg, OpKind, ValueType};
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../target/llbc/pyre-object.ullbc"
+    );
+    let llbc = Llbc::load(path).expect("load pyre-object.ullbc");
+    let graph = super::lower_function(&llbc, "newdict_empty").expect("lower newdict_empty");
+    let writes: Vec<&OpKind> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .filter_map(|op| match &op.kind {
+            kind @ OpKind::FieldWrite { field, .. } if field.name == "dstorage" => Some(kind),
+            _ => None,
+        })
+        .collect();
+    assert!(!writes.is_empty(), "newdict_empty must setfield dstorage");
+    for kind in writes {
+        let OpKind::FieldWrite { ty, value, .. } = kind else {
+            unreachable!("filtered FieldWrite");
+        };
+        assert!(
+            matches!(ty, ValueType::Ref(_)),
+            "dstorage field is GCREF (`llmemory.GCREF`), got {ty:?}"
+        );
+        if let LinkArg::Value(v) = value {
+            assert_ne!(
+                crate::model::FunctionGraph::concretetype_of(v),
+                crate::model::ConcreteType::Signed,
+                "dstorage stored value must not be Signed (`history.py` getkind)"
+            );
+        }
+    }
 }
 
 /// `rbigint.py` `ptwotable` is a prebuilt list. `_x_mul` must read that
@@ -73227,7 +74884,10 @@ pub(in crate::front::mir) fn some_ctor_shape() -> super::AggregateShape {
             by_value_struct: None,
             option_of_rust_vec: false,
             declared_value_type: None,
+            ty: ValueType::Int,
+            skip_signed_paint: false,
         }],
+        raw: false,
     })
 }
 
@@ -73290,7 +74950,10 @@ pub(in crate::front::mir) fn ok_ctor_shape() -> super::AggregateShape {
             by_value_struct: None,
             option_of_rust_vec: false,
             declared_value_type: None,
+            ty: ValueType::Int,
+            skip_signed_paint: false,
         }],
+        raw: false,
     })
 }
 
@@ -73309,6 +74972,7 @@ pub(in crate::front::mir) fn push_fn_const(
                     segments,
                     resolved_path: None,
                     fun_decl_id: None,
+                    generic_rust_args: Vec::new(),
                     specialization: crate::parse::GraphSpecialization::Regular,
                     is_closure_body: false,
                 },
@@ -73480,6 +75144,105 @@ fn declared_gckind_follows_gctype_impl_and_field0_parent() {
     assert_eq!(kinds.get("HeadedByImpl"), Some(&GcKind::Gc));
     assert_eq!(kinds.get("HeadedByInner"), Some(&GcKind::Gc));
     assert_eq!(kinds.get("HeadedByRaw"), Some(&GcKind::Raw));
+}
+
+/// `Struct._note_inlined_into` inlines a container as field 0. A
+/// `repr(transparent)` scalar newtype (`VersionTag(pub u64)`) is not a
+/// container, so the field-0 harvest must not pull it into `gc_struct_ids`.
+#[test]
+fn harvest_gc_struct_ids_does_not_contain_transparent_scalar_field0() {
+    let span = serde_json::json!({"data": {
+        "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
+    }});
+    let meta = |segs: &[&str]| {
+        serde_json::json!({
+            "name": segs.iter().map(|s| serde_json::json!({"Ident": [s, 0]})).collect::<Vec<_>>(),
+            "span": span.clone(),
+            "source_text": null,
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
+            "is_local": true
+        })
+    };
+    let adt = |id: u64| {
+        serde_json::json!({
+            "Value": [id, {"Adt": {"id": id, "generics": {
+                "regions": [], "types": [], "const_generics": [], "trait_refs": []
+            }}}]
+        })
+    };
+    let u64_ty = serde_json::json!({
+        "Value": [99, {"Scalar": {"Integer": {"Unsigned": "U64"}}}]
+    });
+    let version_tag = serde_json::json!({
+        "def_id": 1,
+        "item_meta": meta(&["fixture", "VersionTag"]),
+        "kind": {"Struct": [{"name": "__pos_0", "ty": u64_ty}]},
+        "layout": [{
+            "key": "fixture-target",
+            "value": {
+                "size": 8,
+                "align": 8,
+                "variant_layouts": [{"field_offsets": [0]}],
+                "repr": {"repr_algo": "Rust", "transparent": true}
+            }
+        }]
+    });
+    let outer = serde_json::json!({
+        "def_id": 0,
+        "item_meta": meta(&["fixture", "ModuleDictStrategy"]),
+        "kind": {"Struct": [{"name": "version", "ty": adt(1)}]}
+    });
+    let inner = serde_json::json!({
+        "def_id": 2,
+        "item_meta": meta(&["fixture", "Inner"]),
+        "kind": {"Struct": []}
+    });
+    let parent = serde_json::json!({
+        "def_id": 3,
+        "item_meta": meta(&["fixture", "Parent"]),
+        "kind": {"Struct": [{"name": "head", "ty": adt(2)}]}
+    });
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [outer, version_tag, inner, parent],
+            "fun_decls": [],
+            "global_decls": [],
+            "trait_decls": [
+                {"def_id": 0, "item_meta": meta(&["majit_gc", "header", "GcType"])}
+            ],
+            "trait_impls": [
+                {"impl_trait": {"id": 0, "generics": {"types": [adt(0)]}}},
+                {"impl_trait": {"id": 0, "generics": {"types": [adt(3)]}}}
+            ]
+        }
+    });
+    let llbc = majit_charon_reader::Llbc::from_slice(file.to_string().as_bytes())
+        .expect("fixture Llbc parses");
+    let facts = super::harvest_declared_gc_facts(&llbc);
+    let gc = facts.gc_struct_ids();
+    let sid = |path: &str| {
+        let td = llbc
+            .iter_type_decls()
+            .find(|td| td.item_meta.name_path() == path)
+            .unwrap_or_else(|| panic!("{path} in fixture"));
+        super::struct_id_for_type_decl(td)
+    };
+    assert!(
+        gc.contains(&sid("fixture::ModuleDictStrategy")),
+        "GcType seed stays Gc"
+    );
+    assert!(gc.contains(&sid("fixture::Parent")), "GcType seed stays Gc");
+    assert!(
+        gc.contains(&sid("fixture::Inner")),
+        "empty struct field-0 is a container and stays inlined"
+    );
+    assert!(
+        !gc.contains(&sid("fixture::VersionTag")),
+        "transparent scalar newtype is not an inlined container"
+    );
 }
 
 /// Layout gckind follows a `GcType` impl, including a generic template
@@ -75279,7 +77042,7 @@ fn copy_struct_slice_get_through_unsafecell_deref_is_bounds_and_interior_read() 
         vec![option_ty],
         cf_ty,
     );
-    let llbc = llbc_with_types_traits(
+    let llbc = llbc_with_types_and_traits(
         "fixture",
         vec![
             copy_pair_struct(),
@@ -80927,7 +82690,7 @@ fn capture_of_gc_struct_field_through_mut_param_declines() {
             "generics": {"types": [{"Value": [1, s_ty.clone()]}]}
         }
     });
-    let llbc = llbc_with_types_traits(
+    let llbc = llbc_with_types_and_traits(
         "fixture",
         vec![env_decl, s_decl],
         vec![caller],
@@ -96620,7 +98383,7 @@ fn remaining_ptr_option_some(option_id: u64, operand: serde_json::Value) -> serd
 fn remaining_ptr_llbc(funs: Vec<serde_json::Value>, extra_types: Vec<serde_json::Value>) -> Llbc {
     let mut types = vec![remaining_ptr_payload_decl(), remaining_ptr_owner_decl()];
     types.extend(extra_types);
-    llbc_with_types_traits(
+    llbc_with_types_and_traits(
         "fixture",
         types,
         funs,
@@ -98032,7 +99795,7 @@ fn one_word_handle_by_value_struct_decl_is_none() {
         .into(),
     );
     let pair_ty = TyRef::Other(
-        serde_json::json!({
+        (serde_json::json!({
             "Adt": {
                 "id": 3,
                 "generics": {
@@ -98043,7 +99806,7 @@ fn one_word_handle_by_value_struct_decl_is_none() {
                 }
             }
         })
-        .into(),
+        .into()),
     );
     let llbc = llbc_with_types("fixture", vec![handle, phantom, global, pair], vec![]);
     let tomb = no_tombstoned_leaves();
@@ -101083,6 +102846,54 @@ fn items_block_items_base_on_a_fixed_list_is_the_operand() {
     );
 }
 
+/// `FixedObjectArray::compare_exchange_ref` calls `item_atomic_ptr`;
+/// that call is `ll_getitem_fast` (`rlist.py`) so the unique graph
+/// never getattr's `item_atomic_ptr` on the SomeList intern. CAS stays
+/// `AtomicPtr::compare_exchange` (`extfunc.py`).
+#[test]
+fn compare_exchange_ref_does_not_getattr_item_atomic_ptr() {
+    use crate::model::OpKind;
+
+    let graph = lower_object_fn("pyre_object::object_array::<Impl>::compare_exchange_ref");
+    let ops = graph_ops(&graph);
+    let has_arrayread = ops.iter().any(|op| {
+        matches!(
+            &op.kind,
+            OpKind::ArrayRead {
+                array_type_id: Some(id),
+                ..
+            } if id == super::OBJECT_REF_GCARRAY_TYPE_ID
+        )
+    });
+    assert!(
+        has_arrayread,
+        "compare_exchange_ref must getarrayitem the slot; graph={}",
+        graph.dump()
+    );
+    assert!(
+        !calls_leaf(&graph, "item_atomic_ptr"),
+        "compare_exchange_ref must not getattr item_atomic_ptr; graph={}",
+        graph.dump()
+    );
+    assert!(
+        !calls_leaf(&graph, "items_ptr"),
+        "compare_exchange_ref must not getattr items_ptr; graph={}",
+        graph.dump()
+    );
+}
+
+/// `FixedObjectArray::items_ptr` is `ll_fixed_items(l) = l` (`rlist.py`).
+/// Unique-graph of `item_atomic_ptr` must not getattr `items_ptr`.
+#[test]
+fn item_atomic_ptr_does_not_getattr_items_ptr() {
+    let graph = lower_object_fn("pyre_object::object_array::<Impl>::item_atomic_ptr");
+    assert!(
+        !calls_leaf(&graph, "items_ptr"),
+        "item_atomic_ptr must not getattr items_ptr; graph={}",
+        graph.dump()
+    );
+}
+
 #[test]
 fn items_block_items_base_on_an_items_block_stays_a_call() {
     let llbc = items_base_operand_llbc(&["listobject", "W_ListObject"], "items");
@@ -101239,7 +103050,7 @@ fn llbc_with_declared_gc(
     gc_self_ids: &[u64],
 ) -> Llbc {
     let trait_impls = gc_self_ids.iter().copied().map(gctype_impl_row).collect();
-    llbc_with_types_traits(
+    llbc_with_types_and_traits(
         crate_name,
         types,
         funs,
@@ -107083,6 +108894,129 @@ fn object_array_index_narrows_from_the_array_type() {
     }
 }
 
+/// `kwargs_setitem_correct_indirection` is `for i in 0..keys_w.len() { values_w[i] = w_value; }`.
+/// `rrange.py` `ll_rangenext_*` yields Signed and `rlist.py` `ll_setitem`
+/// takes that Signed index. `Option<usize>::Some.__pos_0` is the payload
+/// field (`rclass.py` `InstanceRepr.getfield`), not identity on the
+/// Option instance: aliasing the parent types the index as Ref and
+/// `assembler.py` `setarrayitem_gc` rejects it.
+#[test]
+fn kwargs_setitem_range_index_is_int_kind() {
+    let path = crate::runtime_names::artifacts::OBJECT_ULLBC;
+    let llbc = crate::test_support::load_ullbc(path);
+    // The look_inside_iff wrapper keeps the unsuffixed name and only
+    // dispatches; the loop lives in `_orig_*` (`kwargsdict.py`
+    // `_setitem_correct_indirection`).
+    let graph =
+        crate::test_support::lower_function(llbc, "_orig_kwargs_setitem_correct_indirection")
+            .expect("lower _orig_kwargs_setitem_correct_indirection");
+    let writes: Vec<_> = graph_ops(&graph)
+        .into_iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::ArrayWrite { index, .. } | OpKind::ArrayRead { index, .. } => {
+                Some(index.clone())
+            }
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                args,
+                ..
+            } if segments.last().is_some_and(|leaf| {
+                leaf.starts_with("ll_vec_setitem") || leaf.starts_with("ll_vec_getitem")
+            }) =>
+            {
+                args.get(1).and_then(LinkArg::as_variable).cloned()
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !writes.is_empty(),
+        "values_w[i] = w_value must index the vec; {}",
+        graph.dump()
+    );
+    for index in writes {
+        let origins = array_index_origin_ops(&graph, &index);
+        assert!(
+            !origins.is_empty(),
+            "setarrayitem index {} has no producer; {}",
+            index.name(),
+            graph.dump()
+        );
+        for origin in origins {
+            let ty = op_result_value_type(&origin.kind);
+            assert!(
+                matches!(
+                    ty,
+                    Some(ValueType::Int | ValueType::Unsigned | ValueType::Bool)
+                ),
+                "setarrayitem index must be int-kind (`ll_rangenext_*` / `ll_setitem`), \
+                 got {ty:?} from {:?}; {}",
+                origin.kind,
+                graph.dump()
+            );
+        }
+        assert_ne!(
+            FunctionGraph::concretetype_of(&index),
+            crate::model::ConcreteType::GcRef,
+            "setarrayitem index {} must not sit in the ref bank; {}",
+            index.name(),
+            graph.dump()
+        );
+    }
+}
+
+fn array_index_origin_ops<'a>(graph: &'a FunctionGraph, var: &Variable) -> Vec<&'a SpaceOperation> {
+    let mut origins = Vec::new();
+    let mut stack = vec![var.clone()];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(v) = stack.pop() {
+        if !seen.insert(v.id()) {
+            continue;
+        }
+        let mut found_op = false;
+        for op in graph.blocks.iter().flat_map(|block| &block.operations) {
+            if op.result.as_ref() == Some(&v) {
+                origins.push(op);
+                found_op = true;
+            }
+        }
+        if found_op {
+            continue;
+        }
+        for (bi, block) in graph.blocks.iter().enumerate() {
+            let Some(slot) = block.inputargs.iter().position(|arg| arg == &v) else {
+                continue;
+            };
+            for pred in &graph.blocks {
+                for link in &pred.exits {
+                    if link.target.0 != bi {
+                        continue;
+                    }
+                    if let Some(LinkArg::Value(src)) = link.args.get(slot) {
+                        stack.push(src.clone());
+                    }
+                }
+            }
+        }
+    }
+    origins
+}
+
+fn op_result_value_type(kind: &OpKind) -> Option<ValueType> {
+    match kind {
+        OpKind::FieldRead { ty, .. }
+        | OpKind::Input { ty, .. }
+        | OpKind::Call { result_ty: ty, .. }
+        | OpKind::BinOp { result_ty: ty, .. }
+        | OpKind::UnaryOp { result_ty: ty, .. }
+        | OpKind::ArrayRead { item_ty: ty, .. } => Some(ty.clone()),
+        OpKind::ConstInt(_) | OpKind::ConstBool(_) => Some(ValueType::Int),
+        OpKind::ConstUInt(_) => Some(ValueType::Unsigned),
+        OpKind::ArrayLen { .. } => Some(ValueType::Int),
+        _ => None,
+    }
+}
+
 /// `ll_list_ascii_setitem_fast` is `l.ascii_items[index] = item`.
 /// The write must use `ll_items` (`block`), the same base the paired
 /// read uses (`ll_setitem_fast`).
@@ -107780,32 +109714,28 @@ fn declared_gc_path_spelling_does_not_borrow_a_colliding_gc_leaf() {
     assert!(super::spelling_path_is_declared_gc(&ids, "Entry"));
 }
 
-/// `BytesArray::len_relaxed` is `rlist.py` `ll_length`: `return l.length`.
-/// A Relaxed load of that Signed word is the field read
-/// (`jtransform.py` `_handle_list_call` `list.int_len`).
+/// A positional ctor write keeps the item TyRef kind. Spelling
+/// `tuple_field_value_type("*mut usize")` is `Ref`; overlaying that
+/// made `mapdict::slots` `__pos_0` a `setfield` of Signed into Ref.
 #[test]
-fn bytes_array_len_relaxed_lowers_to_length_field() {
-    use crate::model::OpKind;
-    let llbc = crate::test_support::load_ullbc(crate::runtime_names::artifacts::OBJECT_ULLBC);
-    let graph = crate::test_support::lower_function(llbc, "bytes_array::<Impl>::len_relaxed")
-        .expect("lower BytesArray::len_relaxed");
-    let saw = graph.blocks.iter().any(|block| {
-        block.operations.iter().any(|op| {
-            matches!(
-                &op.kind,
-                OpKind::FieldRead { field, .. } if field.name == "len"
-            )
-        })
-    });
-    assert!(saw, "len_relaxed must read the length word: {graph:#?}");
-}
-
-/// `W_BytesIO::getsize` is `rStringIO.py` `StringIO.getsize`.
-#[test]
-fn interp_bytesio_getsize_lowers() {
-    let llbc = crate::test_support::load_ullbc(crate::runtime_names::artifacts::INTERPRETER_ULLBC);
-    crate::test_support::lower_function(llbc, "interp_bytesio::<Impl>::getsize")
-        .expect("lower W_BytesIO::getsize");
+fn positional_ctor_keeps_tyref_int_over_spelling_ref() {
+    use crate::model::ValueType;
+    assert_eq!(
+        super::positional_ctor_field_value_type(
+            "Tuple<*mut usize,*mut *mut ItemsBlock>",
+            "__pos_0",
+            ValueType::Int,
+        ),
+        ValueType::Int
+    );
+    assert_eq!(
+        super::positional_ctor_field_value_type(
+            "Tuple<*mut usize,*mut *mut ItemsBlock>",
+            "__pos_1",
+            ValueType::Int,
+        ),
+        ValueType::Int
+    );
 }
 
 /// A copy of a `&dyn Trait` field passed to a direct call carries both
@@ -109857,6 +111787,34 @@ fn result_unwrap_or_predicate_rejects_other_owners_and_leaves() {
         CallTarget::function_path(["result", "Result", "unwrap_or"]),
         1,
     )));
+}
+
+/// `BytesArray::len_relaxed` is `rlist.py` `ll_length`: `return l.length`.
+/// A Relaxed load of that Signed word is the field read
+/// (`jtransform.py` `_handle_list_call` `list.int_len`).
+#[test]
+fn bytes_array_len_relaxed_lowers_to_length_field() {
+    use crate::model::OpKind;
+    let llbc = crate::test_support::load_ullbc(crate::runtime_names::artifacts::OBJECT_ULLBC);
+    let graph = crate::test_support::lower_function(llbc, "bytes_array::<Impl>::len_relaxed")
+        .expect("lower BytesArray::len_relaxed");
+    let saw = graph.blocks.iter().any(|block| {
+        block.operations.iter().any(|op| {
+            matches!(
+                &op.kind,
+                OpKind::FieldRead { field, .. } if field.name == "len"
+            )
+        })
+    });
+    assert!(saw, "len_relaxed must read the length word: {graph:#?}");
+}
+
+/// `W_BytesIO::getsize` is `rStringIO.py` `StringIO.getsize`.
+#[test]
+fn interp_bytesio_getsize_lowers() {
+    let llbc = crate::test_support::load_ullbc(crate::runtime_names::artifacts::INTERPRETER_ULLBC);
+    crate::test_support::lower_function(llbc, "interp_bytesio::<Impl>::getsize")
+        .expect("lower W_BytesIO::getsize");
 }
 
 /// Real-LLBC: `setitem_value` matches `self.fast_local_index(key)?`, a

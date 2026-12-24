@@ -1149,7 +1149,29 @@ pub(crate) extern "C" fn record_inline_traceback_for_recording(
     ) {
         return;
     }
-    if exc_value == 0 || w_code_value == 0 {
+    if exc_value == 0 {
+        return;
+    }
+    // A recording MIFrame may pass a null / sentinel `w_code` (the portal
+    // virtualizable is the caller's frame). Resolve this jitcode's own
+    // pycode; a helper with no Python code contributes no node.
+    //
+    // Keep the caller-supplied `w_globals`. `PyCode.w_globals` is only the
+    // first namespace (`pycode.py frame_stores_global`); another function
+    // using the same code can have different frame-owned globals
+    // (`pyframe.py get_w_globals`).
+    let w_code_value = if w_code_value == 0 || w_code_value as usize == usize::MAX {
+        match pyre_jit_trace::state::code_for_jitcode_index(jitcode_index) {
+            Some(w_code) if !w_code.is_null() && w_code as usize != usize::MAX => w_code as i64,
+            _ => return,
+        }
+    } else {
+        w_code_value
+    };
+    if w_globals_value == 0 || w_globals_value as usize == usize::MAX {
+        return;
+    }
+    if w_code_value == 0 {
         return;
     }
     // The traceback leaf reads the carrier's `_application_traceback` directly.
@@ -1939,6 +1961,10 @@ pub struct ResumedFrame {
     /// Structure: [live_registers...] — no scalar inputarg header.
     /// RPython parity: vable values come from snapshot, not fail_args.
     pub values: Vec<majit_ir::Value>,
+    /// Whether this section's jitcode maps to a Python `CodeObject`
+    /// (`raw_code_for_jitcode_index`). Helper jitcodes have none; an
+    /// inlined Python callee does, including when its mapped `py_pc` is 0.
+    pub has_python_twin: bool,
 }
 
 /// resume.py decode_ref / getvirtual_ptr parity.
@@ -2271,6 +2297,13 @@ fn materialize_str_call_for_cranelift(
 
 /// Interpreter hooks for `MetaInterpStaticData.host`. One constructor
 /// replaces the former `register_*` / `set_*` scatter.
+fn make_portal_quasi_immut_descr(
+    struct_ptr: i64,
+    field: &majit_ir::DescrRef,
+) -> Option<majit_ir::DescrRef> {
+    pyre_jit_trace::state::quasi_immut_descr_for_struct(struct_ptr, field, None)
+}
+
 pub fn publish_pyre_host_hooks() {
     fn criticalcode_start_adapter() {
         pyre_interpreter::stack_check::pyre_stack_criticalcode_start();
@@ -2301,6 +2334,10 @@ pub fn publish_pyre_host_hooks() {
             pyre_jit_trace::runtime_fnaddr_patch::symbolic_fnaddr_path,
         ),
         assertion_error_typeptr: Some(assertion_error_typeptr_adapter),
+        make_quasi_immut_descr: Some(make_portal_quasi_immut_descr),
+        jitcode_pc_raise_keeps_existing_traceback: Some(
+            pyre_jit_trace::state::jitcode_pc_raise_keeps_existing_traceback,
+        ),
     });
 }
 
@@ -4228,7 +4265,7 @@ fn exc_table_offset(py_pc: usize) -> u32 {
 /// `coords` is outermost-first, so `Some(0)` means the raise unwinds clear
 /// out of every inlined callee into the live frame; `None` means it
 /// escapes them all.
-pub(crate) fn resumed_catch_level(coords: &[(usize, usize, i32, i32)]) -> Option<usize> {
+fn resumed_catch_level(coords: &[(usize, usize, i32, i32)]) -> Option<usize> {
     for (level, &(w_code, py_pc, jitcode_index, jitcode_pc)) in coords.iter().enumerate().rev() {
         if w_code == 0 {
             // Helper section: consult that jitcode's `catch_exception`
@@ -8581,8 +8618,8 @@ fn bh_call_fn_impl(callable: PyObjectRef, null_or_self: PyObjectRef, args: &[PyO
         // when the callee is *statically* the portal graph.
         //
         // Re-entrant TRACING stays blocked where upstream blocks it, on the
-        // green key (`warmstate.py` JC_TRACING, mirrored by
-        // `maybe_compile_and_run`'s `driver.is_tracing()`).
+        // green key (`warmstate.py` `maybe_compile_and_run` `JC_TRACING` on
+        // the matched cell).
         //
         // Letting the callee re-enter the JIT also lets a nested compiled /
         // blackhole execution run inside this helper, and that nesting writes
@@ -9845,16 +9882,25 @@ pub extern "C" fn bh_normalize_raise_varargs_with_frame(
             // ride the bracket across the call — including the invalid
             // `OperationError` whose `message` rstr wrap_display later shares.
             let roots = pyre_object::gc_roots::push_roots();
-            let exc_slot = pyre_object::gc_roots::shadow_stack_len();
-            let _ = roots.pin_root(exc);
-            let cause_pins = cause.as_mut().map(|c| c.pin(&roots));
+            let base = roots.publish(&[
+                exc,
+                cause.map_or(std::ptr::null_mut(), |c| c.as_pyobject_ref()),
+            ]);
+            roots.normalize(base, 2);
             let result = {
                 let _plain_guard = pyre_interpreter::call::force_plain_eval();
-                pyre_interpreter::call::call_function_impl_result(roots.get(exc_slot), &[])
+                pyre_interpreter::call::call_function_impl_result(roots.get(base), &[])
             };
-            exc = roots.get(exc_slot);
-            if let (Some(c), Some(pins)) = (cause.as_mut(), cause_pins) {
-                c.reload(&roots, pins);
+            exc = roots.get(base);
+            if cause.is_some() {
+                let forwarded = roots.get(base + 1);
+                cause = if forwarded.is_null() {
+                    None
+                } else {
+                    Some(pyre_interpreter::eval::RaiseCauseRef::from_pyobject_ref(
+                        forwarded,
+                    ))
+                };
             }
             match result {
                 Ok(obj) if pyre_object::is_exception(obj) => obj,

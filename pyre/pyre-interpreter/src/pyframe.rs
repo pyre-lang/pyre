@@ -57,6 +57,7 @@ macro_rules! locals_w_mut {
 /// attached to this type by the `frame` typedef; until then it is a bare
 /// identity tag so a frame carries a valid `ob_type` like every other
 /// W_Root (mirrors `pytraceback::PYTRACEBACK_TYPE`).
+#[majit_macros::prebuilt_static]
 pub static FRAME_TYPE: PyType = new_pytype("frame");
 
 /// CPython 3.14 `FrameLocalsProxy` — the write-through mapping exposed by
@@ -1460,7 +1461,7 @@ pub mod frame_locals_proxy {
 /// length, which is red, while the slot loop that precedes it is bounded by
 /// the green `locals_plus_names` and is what lets the caller carry
 /// `@jit.unroll_safe`.
-fn merge_extra_locals(snapshot: PyObjectRef, extra: PyObjectRef) -> Result<(), crate::PyError> {
+pub fn merge_extra_locals(snapshot: PyObjectRef, extra: PyObjectRef) -> Result<(), crate::PyError> {
     // `setitem` allocates and can run the key's `__hash__`, so the pairs still
     // queued in this native snapshot are published first and read back per
     // store.
@@ -2566,7 +2567,7 @@ impl FrameBox {
 /// (`vec::into_iter::IntoIter::map`). Origin tracking is off the CALL_KW
 /// hot path (`sys.set_coroutine_origin_tracking_depth`).
 #[majit_macros::dont_look_inside]
-fn capture_coroutine_origin(ec: *const PyExecutionContext) -> PyObjectRef {
+pub fn capture_coroutine_origin(ec: *const PyExecutionContext) -> PyObjectRef {
     if ec.is_null() {
         return w_none();
     }
@@ -3805,7 +3806,10 @@ pub fn deref_name_and_kind(code: &CodeObject, idx: usize) -> (&str, bool) {
 /// `__class__` cell used by methods.  A class body is non-optimized and the
 /// affected slot is a cell variable, never a free variable (`nonlocal
 /// __class__` must continue to mutate its enclosing cell).
-#[inline]
+///
+/// The answer depends only on the code object, the green key of every frame
+/// that asks, so the call is elidable and a trace folds it to a constant.
+#[majit_macros::elidable_cannot_raise]
 pub fn class_scope_class_deref_is_name(code: &CodeObject, idx: usize) -> bool {
     if code.flags.contains(CodeFlags::OPTIMIZED) {
         return false;
@@ -5503,10 +5507,23 @@ impl PyFrame {
         // Both writes below — the stack slot and the depth — have to land on
         // the live frame, so reload once and use it for both.
         let frame = self.live_mut();
-        frame.assert_stack_index(frame.valuestackdepth);
-        let idx = frame.valuestackdepth;
-        frame.set_locals_w(idx, value);
-        frame.valuestackdepth = idx + 1;
+        frame.push_on_self(value);
+    }
+
+    /// `pyframe.py pushvalue` — write the slot and the depth on `self`.
+    ///
+    /// [`push`] reloads through [`Self::live_mut`] first because it is the
+    /// post-allocation write and the caller's `&mut self` may name a
+    /// forwarded corpse. Callers that already hold the live frame —
+    /// [`crate::eval::FrameAnchor::live`] — write here so the tracer sees
+    /// the virtualizable stores instead of a `try_gc_current_object_address`
+    /// residual on the walk-local frame.
+    #[inline]
+    pub fn push_on_self(&mut self, value: PyObjectRef) {
+        self.assert_stack_index(self.valuestackdepth);
+        let idx = self.valuestackdepth;
+        self.set_locals_w(idx, value);
+        self.valuestackdepth = idx + 1;
     }
 
     /// Reads and writes through the caller's `&mut self`, without the
@@ -5656,7 +5673,6 @@ impl PyFrame {
     }
 
     /// PyPy-compatible `popvalues_mutable`.
-    /// Same residual-ABI constraint as `popvalues`.
     #[inline]
     pub fn popvalues_mutable(&mut self, n: usize) -> Vec<PyObjectRef> {
         self.popvalues(n)
@@ -6904,13 +6920,28 @@ impl PyFrame {
         methodcall: bool,
         w_function: PyObjectRef,
     ) -> Result<crate::argument::Arguments, crate::PyError> {
-        let args_w = self.peekvalues(nargs);
         let w_function = if w_function.is_null() {
             None
         } else {
             Some(w_function)
         };
-        crate::argument::Arguments::new(args_w, None, None, None, None, methodcall, w_function)
+        // The words of a native Vec are not roots, so the `Arguments` struct
+        // is allocated before the values are peeked. `new` passes it to a
+        // residual call, which keeps a trace from sinking that allocation
+        // below the peek. The value stack roots the arguments until then, and
+        // `freeze_gc_arrays` publishes them before it allocates.
+        let mut arguments = crate::argument::Arguments::new(
+            Vec::new(),
+            None,
+            None,
+            None,
+            None,
+            methodcall,
+            w_function,
+        )?;
+        arguments.arguments_w = self.peekvalues(nargs);
+        arguments.freeze_gc_arrays()?;
+        Ok(arguments)
     }
 
     /// PyPy-compatible argument list builder.
@@ -7088,10 +7119,23 @@ impl PyFrame {
         // from those forwarded slots, matching gctransform/framework.py's
         // push_roots/pop_roots around a GC allocation.
         let _roots = pyre_object::gc_roots::push_roots();
-        // Through the bracket's own cell rather than the free functions, which
-        // re-resolve the thread local on every call.
-        let root_base = _roots.publish(&[code as PyObjectRef, w_globals, closure, PY_NULL]);
-        let args_base = _roots.publish(args);
+        // The scalars and `args` are two slices of one livevar set, so both are
+        // written before either is queried: a forwarding query is a safepoint,
+        // and `args` would still be off the root stack while the scalars ran
+        // theirs.
+        //
+        // Free-function publish: `_roots.publish(&[...])` / `_roots.publish(args)`
+        // lower the slice as a List and the annotator casts it to RootScope,
+        // which skips the looked-inside `funccall_valuestack` graph. Both
+        // slices still go out before the one `normalize` so no value is
+        // invisible when the first query safepoint runs.
+        let root_base = pyre_object::gc_roots::publish_roots(&[
+            code as PyObjectRef,
+            w_globals,
+            closure,
+            PY_NULL,
+        ]);
+        let args_base = pyre_object::gc_roots::publish_roots(args);
         _roots.normalize(root_base, 4 + args.len());
         // `pyframe.py Frame.__init__` resolves `self.builtin` here, with the
         // args already rooted.
@@ -7104,7 +7148,12 @@ impl PyFrame {
             crate::baseobjspace::frame_builtin_obj(_roots.get(root_base + 1), execution_context)
         };
         _roots.set(root_base + 3, w_builtin);
-        let code_ref = unsafe { &*(crate::w_code_get_ptr(_roots.get(root_base))) };
+        // `w_code_get_ptr` yields the host `CodeObject`; sizes come from
+        // that body (`varnames` / `ncells` / `max_stackdepth`), which stays
+        // filled even when a looked-inside constructor sees a PyCode whose
+        // cached `co_nlocals` was never stored.
+        let code_ref =
+            unsafe { &*(crate::w_code_get_ptr(_roots.get(root_base)) as *const CodeObject) };
         let num_locals = code_ref.varnames.len();
         let num_cells = ncells(code_ref);
         let max_stack = code_ref.max_stackdepth as usize;
@@ -7131,8 +7180,8 @@ impl PyFrame {
         // slot is the only thing that keeps it off the next sweep. It joins the
         // bracket the call inputs already opened: its lifetime is the rest of
         // this function body, so it needs no owner of its own.
-        let locals_idx = _roots.publish(&[locals_cells_stack_w as PyObjectRef]);
-        _roots.normalize(locals_idx, 1);
+        let locals_idx = pyre_object::gc_roots::shadow_stack_len();
+        let _ = _roots.pin_root(locals_cells_stack_w as PyObjectRef);
 
         {
             // Reload the array after each collecting call (`w_cell_new`);

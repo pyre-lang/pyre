@@ -2,6 +2,7 @@ use pyre_object::PyObjectRef;
 use pyre_object::quasiimmut::{
     QuasiImmut, QuasiImmutField, QuasiImmutLock, null_mutate_lock, null_mutate_word,
 };
+use rustpython_wtf8::Wtf8;
 use std::cell::{Cell, RefCell};
 use std::ops::Deref;
 use std::ptr::NonNull;

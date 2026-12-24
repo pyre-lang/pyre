@@ -36,6 +36,7 @@ use common::{
     INTERPRETER_LLBC, JIT_LLBC, MODULE_LLBC, OBJECT_LLBC, RLIB_LLBC, interpreter_llbc, load_llbc,
     module_llbc, object_llbc, object_root_stack_touching_paths, shared_context,
     with_llbc_link_read, with_llbc_link_state, with_llbc_link_write, with_shared_lowering,
+    with_shared_lowering_many,
 };
 use majit_charon_reader::Llbc;
 use majit_charon_reader::ullbc::{
@@ -47,9 +48,9 @@ use majit_translate::HostStaticAddrs;
 use majit_translate::call::CallControl;
 use majit_translate::codewriter::jtransform::{GraphTransformConfig, Transformer};
 use majit_translate::front::mir::{
-    LowerContext, RootStackState, apply_published_structs, erased_root_bracket_guards,
-    harvest_published_structs, lower_fun_decl, lower_fun_decl_with_root_stack,
-    lower_fun_decl_with_static_addrs, shadow_stack_erase_status,
+    LowerContext, RootStackState, apply_published_structs, discover_stack_param_slots_fns,
+    erased_root_bracket_guards, harvest_published_structs, lower_fun_decl,
+    lower_fun_decl_with_root_stack, lower_fun_decl_with_static_addrs, shadow_stack_erase_status,
 };
 use majit_translate::model::{CallFuncPtr, CallTarget, FunctionGraph, LinkArg, OpKind, ValueType};
 use std::sync::OnceLock;
@@ -178,7 +179,15 @@ fn lower_named_with_pytypes(
     })
 }
 
+/// True for either residual that rewinds a root bracket: the reference
+/// close, and the word-ABI bridge whose argument is the guard's save_point
+/// word.
+fn is_close_leaf(s: &str) -> bool {
+    s == "root_scope_close_word" || s == "root_scope_close"
+}
+
 /// Count calls whose path ends with `leaf`, over every block of the graph.
+/// A request for `root_scope_close` also counts the word-ABI close leaf.
 fn calls_to(graph: &FunctionGraph, leaf: &str) -> usize {
     graph
         .blocks
@@ -188,7 +197,13 @@ fn calls_to(graph: &FunctionGraph, leaf: &str) -> usize {
             OpKind::Call {
                 target: CallTarget::FunctionPath { segments, .. },
                 ..
-            } => segments.last().is_some_and(|s| s == leaf),
+            } => segments.last().is_some_and(|s| {
+                if leaf == "root_scope_close" {
+                    is_close_leaf(s)
+                } else {
+                    s == leaf
+                }
+            }),
             _ => false,
         })
         .count()
@@ -856,7 +871,7 @@ fn reachable_closes(graph: &FunctionGraph) -> usize {
             .filter(|op| {
                 matches!(&op.kind,
                     OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, .. }
-                        if segments.last().is_some_and(|s| s == "root_scope_close_word"))
+                        if segments.last().is_some_and(|s| is_close_leaf(s)))
             })
             .count();
         stack.extend(graph.blocks[b].exits.iter().map(|e| e.target.0));
@@ -1518,6 +1533,260 @@ fn set_add_value_bracket_is_scalar_replaced() {
             "set_add_value still calls {leaf} after the bracket was scalar-replaced"
         );
     }
+}
+
+/// `wrap_set_element_hash_error` reads `err.message_wtf8()` through
+/// `PyError.0` (the GCREF handle). That field is not a slot index, so
+/// harvest must not classify the body as ParamSlots.
+#[test]
+fn wrap_set_element_hash_error_is_not_param_slots() {
+    let llbc = interpreter_llbc();
+    let hits = discover_stack_param_slots_fns(llbc);
+    let wrap = hits
+        .iter()
+        .filter(|(path, _)| path.ends_with("wrap_set_element_hash_error"))
+        .collect::<Vec<_>>();
+    assert!(
+        wrap.is_empty(),
+        "wrap_set_element_hash_error must not harvest as ParamSlots: {wrap:?}"
+    );
+}
+
+fn residual_vec_rangefrom_index(kind: &OpKind) -> bool {
+    let OpKind::Call {
+        target:
+            CallTarget::FunctionPath {
+                segments,
+                generic_rust_args,
+                ..
+            },
+        ..
+    } = kind
+    else {
+        return false;
+    };
+    let joined = segments.join("::");
+    let gens = generic_rust_args.join(",");
+    (joined.contains("RangeFrom") || gens.contains("RangeFrom"))
+        && (segments.last().is_some_and(|s| s == "index") || joined.contains("::index"))
+        && (joined.contains("Vec") || joined.contains("vec::"))
+}
+
+fn leftover_unsuffixed_getslice_rangefrom(kind: &OpKind) -> bool {
+    let OpKind::Call {
+        target: CallTarget::FunctionPath { segments, .. },
+        ..
+    } = kind
+    else {
+        return false;
+    };
+    segments.first().map(String::as_str) == Some("__getslice_rangefrom") && segments.len() < 2
+}
+
+fn residual_dict_operation_guard_ctor(kind: &OpKind) -> bool {
+    match kind {
+        OpKind::Call {
+            target:
+                CallTarget::SyntheticTransparentCtor {
+                    name, owner_path, ..
+                },
+            ..
+        } => {
+            name.contains("DictOperationGuard")
+                || owner_path.iter().any(|s| s.contains("DictOperationGuard"))
+        }
+        OpKind::Call {
+            target: CallTarget::FunctionPath { segments, .. },
+            ..
+        } => {
+            let joined = segments.join("::");
+            joined.contains("DictOperationGuard") && joined.contains("synthetic-transparent-ctor")
+        }
+        _ => false,
+    }
+}
+
+/// ULLBC terminator whose callee is `Vec::index` of a `RangeFrom`.
+fn body_calls_vec_rangefrom_index(llbc: &Llbc, body: &Unstructured) -> bool {
+    for bb in body.body() {
+        let Ok(TermKind::Call { call, .. }) = bb.term(llbc) else {
+            continue;
+        };
+        let CallFunc::Regular(reg) = &call.func else {
+            continue;
+        };
+        let path = match &reg.kind {
+            CallKind::Fun(FunId::Regular { id }) => llbc
+                .fn_by_id(*id)
+                .map(|fd| fd.item_meta.name_path())
+                .unwrap_or_default(),
+            _ => String::new(),
+        };
+        let gens = reg.generics.to_string();
+        if (path.contains("RangeFrom") || gens.contains("RangeFrom"))
+            && (path.contains("::index") || path.ends_with("index") || gens.contains("index"))
+            && (path.contains("Vec") || path.contains("vec::") || gens.contains("Vec"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// `Vec<*mut PyObject>[k..]` is `l[start:]` (`ll_listslice_startonly`).
+/// An Int-banked header must not remain a residual `Vec::index` RangeFrom.
+#[test]
+fn object_vec_rangefrom_index_is_getslice_not_residual() {
+    let llbcs: Vec<&'static Llbc> = vec![object_llbc(), interpreter_llbc()];
+    assert!(
+        !llbcs.is_empty(),
+        "object or interpreter LLBC must be present"
+    );
+    with_shared_lowering_many(&llbcs, |ctxs| {
+        let mut work: Vec<(
+            &'static LowerContext<'static>,
+            &majit_charon_reader::ullbc::FunDecl,
+        )> = Vec::new();
+        for (i, llbc) in llbcs.iter().enumerate() {
+            let context = ctxs[i];
+            for fd in llbc.iter_local_fns() {
+                let Some(body) = fd.unstructured() else {
+                    continue;
+                };
+                let path = fd.item_meta.name_path();
+                let known = path.contains("new_for_call_with_closure_and_globals_obj")
+                    || path.contains("try_new_for_call_with_closure_and_globals_obj");
+                if known || body_calls_vec_rangefrom_index(llbc, &body) {
+                    work.push((context, fd));
+                }
+            }
+        }
+        assert!(
+            !work.is_empty(),
+            "no Vec::index RangeFrom callsite in object/interpreter LLBC"
+        );
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(work.len().max(1));
+        let chunk = work.len().div_ceil(threads).max(1);
+        let hits = std::thread::scope(|scope| {
+            let handles: Vec<_> =
+                work.chunks(chunk)
+                    .map(|slice| {
+                        scope.spawn(move || {
+                            let mut hits = Vec::new();
+                            for &(context, fd) in slice {
+                                let Ok(graph) = lower_fun_decl(context, fd) else {
+                                    continue;
+                                };
+                                if graph.blocks.iter().flat_map(|block| &block.operations).any(
+                                    |op| {
+                                        residual_vec_rangefrom_index(&op.kind)
+                                            || leftover_unsuffixed_getslice_rangefrom(&op.kind)
+                                    },
+                                ) {
+                                    hits.push(fd.item_meta.name_path().to_string());
+                                }
+                            }
+                            hits
+                        })
+                    })
+                    .collect();
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().expect("rangefrom worker"))
+                .collect::<Vec<_>>()
+        });
+        assert!(
+            hits.is_empty(),
+            "Vec::index RangeFrom of an object-pointer Vec must lower to a suffixed getslice, residual in {hits:?}"
+        );
+    });
+}
+
+/// jtransform mints `ll_listslice_startonly` from the suffixed marker.
+/// A bare `__getslice_rangefrom` has no array identity and stays residual.
+#[test]
+fn object_vec_rangefrom_jtransform_rewrites_getslice_marker() {
+    let llbc = interpreter_llbc();
+    let graph = lower_named(llbc, "try_new_for_call_with_closure_and_globals_obj");
+    let markers: Vec<Vec<String>> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .filter_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments.first().map(String::as_str) == Some("__getslice_rangefrom") => {
+                Some(segments.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    // `try_new_for_call_with_closure_and_globals_obj` forwards `args` to
+    // `finish_for_call_with_globals_obj` without slicing; a marker is
+    // checked only when the body plants one.
+    assert!(
+        markers.iter().all(|s| s.len() == 2),
+        "getslice marker must carry the object-array suffix, got {markers:?}"
+    );
+    let mut cc = CallControl::new();
+    let config = GraphTransformConfig::default();
+    let mut transformer = Transformer::new(&config).with_callcontrol(&mut cc);
+    let out = transformer.transform(&graph);
+    let leftover: Vec<String> = out
+        .graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .filter_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments.first().map(String::as_str) == Some("__getslice_rangefrom") => {
+                Some(segments.join("::"))
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        leftover.is_empty(),
+        "jtransform must mint ll_listslice_startonly, leftover {leftover:?}"
+    );
+}
+
+/// A raw `DictOperationGuard` ctor is Int SROA / a dummy, not a residual
+/// fnaddr. `new0`..`new3` are looked inside; the leftover empty-arg ctor
+/// is what pickle traced as a symbolic path.
+#[test]
+fn dict_operation_guard_ctor_is_not_a_residual_fnaddr() {
+    let llbc = object_llbc();
+    with_shared_lowering(llbc, |context| {
+        let mut hits = Vec::new();
+        for fd in llbc.iter_local_fns() {
+            let path = fd.item_meta.name_path();
+            if !path.contains("DictOperationGuard") {
+                continue;
+            }
+            let Ok(graph) = lower_fun_decl(context, fd) else {
+                continue;
+            };
+            if graph
+                .blocks
+                .iter()
+                .flat_map(|block| &block.operations)
+                .any(|op| residual_dict_operation_guard_ctor(&op.kind))
+            {
+                hits.push(path.to_string());
+            }
+        }
+        assert!(
+            hits.is_empty(),
+            "DictOperationGuard ctor must not remain a residual call: {hits:?}"
+        );
+    });
 }
 
 /// `int_ll_newlist` is `@oopspec("newlist(length)")`. After jtransform the
@@ -2761,10 +3030,55 @@ fn do_call_erases_the_n1_incoming_elem_bracket() {
     });
 }
 
+/// Every variable that carries the result of a call to `leaf`, or a field
+/// read from it, followed across links.
+fn variables_from_call(
+    graph: &FunctionGraph,
+    leaf: &str,
+) -> Vec<majit_translate::flowspace::model::Variable> {
+    let mut found = Vec::new();
+    loop {
+        let before = found.len();
+        for block in &graph.blocks {
+            for op in &block.operations {
+                let carries = match &op.kind {
+                    OpKind::Call {
+                        target: CallTarget::FunctionPath { segments, .. },
+                        ..
+                    } => segments.last().is_some_and(|s| s == leaf),
+                    OpKind::FieldRead { base, .. } => found.contains(base),
+                    _ => false,
+                };
+                if let Some(result) = op.result.as_ref()
+                    && carries
+                    && !found.contains(result)
+                {
+                    found.push(result.clone());
+                }
+            }
+            for link in &block.exits {
+                let inputargs = &graph.block(link.target).inputargs;
+                for (arg, input) in link.args.iter().zip(inputargs) {
+                    if arg.as_variable().is_some_and(|v| found.contains(v))
+                        && !found.contains(input)
+                    {
+                        found.push(input.clone());
+                    }
+                }
+            }
+        }
+        if found.len() == before {
+            return found;
+        }
+    }
+}
+
 /// `w_code_frame_stores_global` publishes `[obj, w_globals]`, then on the
 /// miss path calls `publish_code_slot_store_rooting` which returns an owned
 /// nested `RootScope`. The leftover is that dest (and ParamSlots methods
-/// of it), so scalar replacement takes the outer bracket out.
+/// of it), so scalar replacement takes the outer bracket out. The nested
+/// scope is open when the helper returns, so this body drops it: each close
+/// it keeps rewinds the helper's save point and no other.
 #[test]
 fn w_code_frame_stores_global_erases_the_outer_root_bracket() {
     if !std::path::Path::new(OBJECT_LLBC).is_file()
@@ -2780,7 +3094,7 @@ fn w_code_frame_stores_global_erases_the_outer_root_bracket() {
         interpreter.set_root_stack_effects(vec![object.crate_name().to_string()], touching);
         let context = LowerContext::new(interpreter);
         let graph = lower_fun(interpreter, &context, "w_code_frame_stores_global");
-        for leaf in ["push_roots", "pin_roots", "publish", "root_scope_close"] {
+        for leaf in ["push_roots", "pin_roots", "publish"] {
             assert_eq!(
                 calls_to(&graph, leaf),
                 0,
@@ -2791,6 +3105,32 @@ fn w_code_frame_stores_global_erases_the_outer_root_bracket() {
             calls_to(&graph, "publish_code_slot_store_rooting") > 0,
             "the nested owned-scope helper keeps its own bracket"
         );
+        let nested = variables_from_call(&graph, "publish_code_slot_store_rooting");
+        let closes: Vec<_> = graph
+            .blocks
+            .iter()
+            .flat_map(|b| b.operations.iter())
+            .filter_map(|op| match &op.kind {
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    args,
+                    ..
+                } if segments.last().is_some_and(|s| is_close_leaf(s)) => Some(args),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !closes.is_empty(),
+            "the scope publish_code_slot_store_rooting returned is never closed"
+        );
+        for args in closes {
+            assert!(
+                args.first()
+                    .and_then(|arg| arg.as_variable())
+                    .is_some_and(|v| nested.contains(v)),
+                "a close names a scope other than the nested one: {args:?}"
+            );
+        }
     });
 }
 

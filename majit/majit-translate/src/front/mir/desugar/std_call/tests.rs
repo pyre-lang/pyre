@@ -205,6 +205,7 @@ fn emit_item_interior_stamps_annotation_when_parent_array_is_known() {
 fn tuple_pos_field(name: &str) -> super::super::AggregateField {
     super::super::AggregateField {
         name: name.into(),
+        ty: crate::model::ValueType::Int,
         void: false,
         harvested_llptr: None,
         narrow_root: None,
@@ -220,6 +221,7 @@ fn tuple_pos_field(name: &str) -> super::super::AggregateField {
         owner_root: None,
         cell_address: false,
         peeled_shared_primitive: false,
+        skip_signed_paint: false,
         by_value_struct: None,
         option_of_rust_vec: false,
         tagged_raw_option: false,
@@ -283,6 +285,7 @@ fn enumerate_tuple_annotation_matches_newtuple_consider_across_block() {
             owner_id: None,
             owner_path: Vec::new(),
             ctor_name: "Tuple".into(),
+            raw: false,
             fields: vec![tuple_pos_field("__pos_0"), tuple_pos_field("__pos_1")],
         };
         let tuple = lo.emit_tuple_ctor_with_typed_fields(
@@ -330,16 +333,16 @@ fn enumerate_tuple_annotation_matches_newtuple_consider_across_block() {
 #[test]
 fn user_vec_deref_is_not_container_identity() {
     let slice_ty = TyRef::Other(
-        serde_json::json!({
+        (serde_json::json!({
             "Ref": [null, {"Slice": [{"Scalar": {"Integer": {"Unsigned": "U8"}}}, null]}, "Shared"]
         })
-        .into(),
+        .into()),
     );
     let i64_ty = TyRef::Other(
-        serde_json::json!({
+        (serde_json::json!({
             "Ref": [null, {"Scalar": {"Integer": {"Signed": "I64"}}}, "Shared"]
         })
-        .into(),
+        .into()),
     );
 
     let (llbc, call) = deref_impl_fixture(&["foo", "Vec"]);

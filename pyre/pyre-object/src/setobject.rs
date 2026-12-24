@@ -3276,6 +3276,7 @@ pub unsafe fn w_set_insert_key_checked(
 /// `Ok(())` and `Ok(false)` share the zero payload. `Ok(true)` stores 1.
 /// `Err(DictKeyError)` stores the address of one static unit. `SetUpdateError`
 /// is its `u8` tag (`Key` = 0, `ChangedSize` = 1, `Memory` = 2).
+#[majit_macros::jit_immutable_fields("discriminant", "payload")]
 #[repr(C)]
 struct StrategyResultShell {
     discriminant: i64,

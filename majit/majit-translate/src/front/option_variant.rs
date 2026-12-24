@@ -423,6 +423,7 @@ pub(crate) fn slice_len_op(
             segments: vec![marker.to_string()],
             resolved_path: None,
             fun_decl_id: None,
+            generic_rust_args: Vec::new(),
             specialization: crate::parse::GraphSpecialization::Regular,
             is_closure_body: false,
         },

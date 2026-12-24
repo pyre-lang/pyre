@@ -3,10 +3,11 @@ use crate::model::{CallTarget, LinkArg, OpKind, ValueType};
 use majit_charon_reader::{Llbc, ullbc::TyRef};
 
 use crate::front::mir::tests::{
-    fixture_item_meta, graph_ops, ident_path, interior_struct, std_extern_call_fixture_with_types,
-    u64_ty, window_call_leafs, window_empty_generics, window_graph_ops, window_llbc, window_local,
-    window_meta, window_mut_slice, window_opaque_fun, window_place, window_shared_slice,
-    window_span, window_u8, window_unwind_and_return_blocks, window_usize,
+    call_leafs, fixture_item_meta, graph_ops, ident_path, interior_struct, llbc_with_trait_impls,
+    std_extern_call_fixture_with_types, u64_ty, window_call_leafs, window_empty_generics,
+    window_graph_ops, window_llbc, window_local, window_meta, window_mut_slice, window_opaque_fun,
+    window_place, window_shared_slice, window_span, window_u8, window_unwind_and_return_blocks,
+    window_usize,
 };
 
 /// `k = w_bytes_data(key); entries.get(k)` keeps `k` as one `Ptr(STR)`
@@ -177,6 +178,45 @@ fn rust_vec_std_leaf_accepts_both_callee_spellings() {
     ] {
         assert_eq!(super::rust_vec_std_leaf(&p), None, "{p:?}");
     }
+    for (p, leaf) in [
+        (path(&["alloc", "vec", "<Impl>", "deref_mut"]), "deref_mut"),
+        (path(&["alloc", "vec", "Vec", "deref_mut"]), "deref_mut"),
+        (path(&["vec", "Vec", "deref_mut"]), "deref_mut"),
+        (
+            path(&["alloc", "vec", "<Impl>", "as_mut_slice"]),
+            "as_mut_slice",
+        ),
+        (path(&["vec", "Vec", "as_slice"]), "as_slice"),
+    ] {
+        assert_eq!(super::rust_vec_slice_view_leaf(&p), Some(leaf), "{p:?}");
+    }
+    for p in [
+        path(&["alloc", "vec", "<Impl>", "extend_from_slice"]),
+        path(&["alloc", "vec", "Vec", "extend_from_slice"]),
+        path(&["vec", "Vec", "extend_from_slice"]),
+    ] {
+        assert_eq!(
+            super::rust_vec_std_leaf(&p),
+            Some("extend_from_slice"),
+            "{p:?}"
+        );
+        assert!(super::path_is_vec_extend_from_slice(&p.join("::")), "{p:?}");
+    }
+    assert!(super::path_is_vec_slice_view("vec::Vec::deref_mut"));
+    assert!(!super::path_is_vec_slice_view("vec::Vec::push"));
+    assert!(super::path_is_vec_extend_from_slice(
+        "alloc::vec::<Impl>::extend_from_slice"
+    ));
+    assert!(!super::path_is_vec_extend_from_slice("vec::Vec::extend"));
+    assert!(super::path_is_build_refs_pair_abi(
+        "pyre_interpreter::runtime_ops::build_list_from_refs"
+    ));
+    assert!(super::path_is_build_refs_pair_abi(
+        "pyre_interpreter::build_tuple_from_refs"
+    ));
+    assert!(!super::path_is_build_refs_pair_abi(
+        "pyre_interpreter::runtime_ops::build_map_from_refs"
+    ));
     assert_eq!(
         super::rust_vec_std_leaf(&path(&[
             "vec",
@@ -653,6 +693,77 @@ fn str_view_item_vec_new_retargets_to_the_vec_helper() {
     );
 }
 
+#[test]
+fn payload_enum_vec_deref_stays_residual() {
+    let generics = |types: Vec<serde_json::Value>| {
+        serde_json::json!({
+            "regions": [], "types": types, "const_generics": [], "trait_refs": []
+        })
+    };
+    let slot_ty = serde_json::json!({
+        "Adt": {"id": 1, "generics": generics(vec![])}
+    });
+    let vec_ty = serde_json::json!({
+        "Adt": {"id": 0, "generics": generics(vec![slot_ty.clone()])}
+    });
+    let slot_slice = serde_json::json!({
+        "Ref": ["'_", {"Slice": [slot_ty, null]}, "Shared"]
+    });
+    let item_meta = |path: &[&str]| {
+        let name: Vec<serde_json::Value> = path
+            .iter()
+            .map(|s| serde_json::json!({"Ident": [s, 0]}))
+            .collect();
+        serde_json::json!({
+            "name": name,
+            "span": {"data": {
+                "file_id": 0,
+                "beg": {"line": 1, "col": 0},
+                "end": {"line": 1, "col": 1}
+            }},
+            "source_text": null,
+            "attr_info": {
+                "attributes": [], "inline": null, "rename": null, "public": true
+            },
+            "is_local": false
+        })
+    };
+    let vec_decl = serde_json::json!({
+        "def_id": 0,
+        "item_meta": item_meta(&["alloc", "vec", "Vec"]),
+        "kind": {"Struct": []}
+    });
+    let slot_decl = serde_json::json!({
+        "def_id": 1,
+        "item_meta": item_meta(&["fixture", "SlotValue"]),
+        "kind": {"Enum": [
+            {"name": "Int", "fields": [{
+                "name": "v",
+                "ty": {"Scalar": {"Integer": {"Signed": "I64"}}},
+                "attr_info": null
+            }]}
+        ]}
+    });
+    let llbc = std_extern_call_fixture_with_types(
+        "vec_slot_deref",
+        &["vec", "Vec", "deref"],
+        &[vec_ty],
+        slot_slice,
+        vec![vec_decl, slot_decl],
+    );
+    let graph =
+        super::lower_function(&llbc, "vec_slot_deref").expect("payload-enum Vec deref must lower");
+    let leafs = call_leafs(&graph_ops(&graph));
+    assert!(
+        leafs.iter().any(|leaf| leaf == "deref"),
+        "Vec<SlotValue>::deref stays residual; leafs={leafs:?}"
+    );
+    assert!(
+        !leafs.iter().any(|leaf| leaf.starts_with("ll_vec_items")),
+        "payload-enum Vec deref is not a pair view; leafs={leafs:?}"
+    );
+}
+
 /// `code.varnames.len()` and `code.localspluskinds[i]` share one field
 /// read. Each use gets its own fat-pointer word; the shared read is
 /// not a `Vec` component and is not rewritten in place.
@@ -881,6 +992,27 @@ fn pair_slice_item_kind_is_one_borrow_over_a_one_word_slice() {
         ),
         None
     );
+    assert!(super::tyref_is_fat_slice(
+        &TyRef::Other(serde_json::json!({
+            "Ref": ["'_", { "Slice": [{ "Scalar": { "Integer": { "Unsigned": "U8" } } }, null] }, "Shared"]
+        }).into()),
+        &llbc,
+    ));
+    assert!(super::tyref_is_fat_slice(
+        &TyRef::Other(
+            serde_json::json!({
+                "Ref": ["'_", { "Slice": [usize_ty.clone(), null] }, "Shared"]
+            })
+            .into()
+        ),
+        &llbc,
+    ));
+    assert!(!super::tyref_is_fat_slice(
+        &TyRef::Other(serde_json::json!({
+            "Ref": ["'_", { "Array": [usize_ty.clone(), { "Value": { "Scalar": { "Unsigned": ["Usize", "4"] } } }] }, "Shared"]
+        }).into()),
+        &llbc,
+    ));
     assert_eq!(
         kind(
             serde_json::json!({ "Ref": ["'_", { "Array": [usize_ty.clone(), { "Value": { "Scalar": { "Unsigned": ["Usize", "4"] } } }] }, "Shared"] })
@@ -893,7 +1025,10 @@ fn pair_slice_item_kind_is_one_borrow_over_a_one_word_slice() {
         ),
         None
     );
-    assert_eq!(kind(serde_json::json!({ "Slice": [usize_ty, null] })), None);
+    assert_eq!(
+        kind(serde_json::json!({ "Slice": [usize_ty.clone(), null] })),
+        None
+    );
     assert_eq!(super::spelling_pair_field_kind("[PyObjectRef]"), None);
     assert_eq!(super::spelling_pair_field_kind("[*mut PyObject]"), None);
     assert_eq!(
@@ -902,6 +1037,11 @@ fn pair_slice_item_kind_is_one_borrow_over_a_one_word_slice() {
     );
     assert_eq!(
         super::spelling_pair_field_kind("[*mut u8]"),
+        Some(VecItemKind::Int),
+        "*mut u8 is rffi.CCHARP, a word"
+    );
+    assert_eq!(
+        super::spelling_pair_field_kind("[GCREF]"),
         Some(VecItemKind::Ref)
     );
     assert!(super::gcref_item_spelling("GCREF"));
@@ -931,6 +1071,41 @@ fn pair_slice_item_kind_is_one_borrow_over_a_one_word_slice() {
         })),
         None,
         "object-pointer &[T] stays the length-prefixed object array"
+    );
+    // A slice of a Copy associated type is the same `{ptr, len}` fat
+    // pointer. Unique-impl resolution spells a raw pointer; an
+    // unresolved projection is still one word.
+    let ptr = serde_json::json!({"RawPtr": [usize_ty.clone(), "Mut"]});
+    let binding = serde_json::json!({
+        "kind": {"TraitType": [0, 0]},
+        "skip_binder": {"value": ptr}
+    });
+    let row = serde_json::json!({
+        "impl_trait": {"id": 0, "generics": {"types": []}},
+        "types": [binding],
+        "implied_trait_refs": []
+    });
+    let unique = llbc_with_trait_impls(serde_json::json!([row.clone()]));
+    let projection = serde_json::json!({
+        "TraitType": [
+            {"kind": {"Clause": {"Bound": [0, 0]}}, "trait_decl_ref": {"skip_binder": {"id": 0}}},
+            0,
+            {"regions": [], "types": [], "const_generics": [], "trait_refs": []}
+        ]
+    });
+    let slice_of = |item: serde_json::Value| serde_json::json!({ "Ref": ["'_", { "Slice": [item, null] }, "Shared"] });
+    assert_eq!(
+        super::tyref_pair_slice_item_kind(
+            &TyRef::Other(slice_of(projection.clone()).into()),
+            &unique
+        ),
+        Some(VecItemKind::Int),
+        "unique-impl *mut usize is a word (`rffi.CCHARP` / Address)"
+    );
+    let ambiguous = llbc_with_trait_impls(serde_json::json!([row.clone(), row]));
+    assert_eq!(
+        super::tyref_pair_slice_item_kind(&TyRef::Other(slice_of(projection).into()), &ambiguous),
+        Some(VecItemKind::Ref)
     );
 }
 
@@ -1454,7 +1629,6 @@ fn alloc_vec_from_elem_requires_the_allocator_namespace() {
         "from_elem".into(),
     ]));
 }
-
 /// `from_mut(&mut byte).copy_from_slice(src)` on a body-local `&mut [u8]`
 /// is `ll_slice_arraycopy_u8` (`rgc.ll_arraycopy` / `rlist.py`
 /// `ll_listsetslice`). The producer fills `(ptr, 1)`.
@@ -1876,6 +2050,60 @@ fn path_segments_split_keeps_return_arrow() {
     );
 }
 
+fn rust_vec_stamp_llbc() -> Llbc {
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [crate::front::mir::tests::vec_decl_json()],
+            "fun_decls": [],
+            "global_decls": [],
+            "trait_decls": [],
+            "trait_impls": []
+        }
+    });
+    Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses")
+}
+
+/// `alloc_value_var_with_type(Signed)` writes the kind-collapsed integer.
+/// `stamp_rust_vec_header` replaces it with `RustVecRepr.lowleveltype`
+/// (`rtyper.py` `setconcretetype` from `FUNC.RESULT`).
+#[test]
+fn stamp_rust_vec_header_replaces_kind_collapsed_signed() {
+    use crate::flowspace::model::Variable;
+    use crate::model::{ConcreteType, getkind};
+    use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+    use crate::translator::rtyper::rrustvec::rust_vec_item_kind;
+    use majit_ir::rvec::VecItemKind;
+
+    let llbc = rust_vec_stamp_llbc();
+    let ty = TyRef::Other(crate::front::mir::tests::vec_usize_ty_json().into());
+    let var = Variable::new();
+    var.set_concretetype(Some(LowLevelType::Signed));
+    super::stamp_rust_vec_header(&var, &ty, &llbc);
+    let ct = var.concretetype().expect("RustVec header");
+    assert_eq!(getkind(&ct), ConcreteType::Signed);
+    assert_eq!(rust_vec_item_kind(&ct), Some(VecItemKind::Int));
+}
+
+/// A GC pointer already on the cell is not a kind-collapsed integer.
+/// `_handle_list_call` must still see that layout, not a raw header.
+#[test]
+fn stamp_rust_vec_header_keeps_existing_gc_pointer() {
+    use crate::flowspace::model::Variable;
+    use crate::translator::rtyper::rclass::OBJECTPTR;
+    use crate::translator::rtyper::rrustvec::rust_vec_item_kind;
+
+    let llbc = rust_vec_stamp_llbc();
+    let ty = TyRef::Other(crate::front::mir::tests::vec_usize_ty_json().into());
+    let var = Variable::new();
+    var.set_concretetype(Some((*OBJECTPTR).clone()));
+    super::stamp_rust_vec_header(&var, &ty, &llbc);
+    assert_eq!(var.concretetype().as_ref(), Some(&*OBJECTPTR));
+    assert_eq!(rust_vec_item_kind(&var.concretetype().unwrap()), None);
+}
+
 /// F1 data is `LowLevelType::Address` (`two_word_fat_struct`);
 /// `history.py` `getkind` maps Address to `'int'`.
 #[test]
@@ -1899,5 +2127,183 @@ fn f1_field_fat_data_value_type_list_ref_is_ref_else_unsigned() {
     assert_eq!(
         super::f1_field_fat_data_value_type(true),
         super::fat_part_value_type(VecFieldPart::FatData, None)
+    );
+}
+
+/// Residual object-Vec dest: intern may have written a GC pointer; the
+/// native formal still needs the raw header.
+#[test]
+fn stamp_rust_vec_header_force_replaces_gc_pointer() {
+    use crate::flowspace::model::Variable;
+    use crate::model::{ConcreteType, getkind};
+    use crate::translator::rtyper::rclass::OBJECTPTR;
+    use crate::translator::rtyper::rrustvec::rust_vec_item_kind;
+    use majit_ir::rvec::VecItemKind;
+
+    let llbc = rust_vec_stamp_llbc();
+    let ty = TyRef::Other(crate::front::mir::tests::vec_usize_ty_json().into());
+    let var = Variable::new();
+    var.set_concretetype(Some((*OBJECTPTR).clone()));
+    super::stamp_rust_vec_header_force(&var, &ty, &llbc);
+    let ct = var.concretetype().expect("RustVec header");
+    assert_eq!(getkind(&ct), ConcreteType::Signed);
+    assert_eq!(rust_vec_item_kind(&ct), Some(VecItemKind::Int));
+}
+
+fn u8_array_n(n: &str) -> serde_json::Value {
+    serde_json::json!({
+        "Array": [
+            window_u8(),
+            [{"Integer": {"Unsigned": ["Usize", n]}}, window_usize()],
+            null
+        ]
+    })
+}
+
+fn nested_u8_array_slice_ref(inner_n: &str) -> serde_json::Value {
+    serde_json::json!({
+        "Ref": ["Erased", {"Slice": [u8_array_n(inner_n), null]}, "Shared"]
+    })
+}
+
+fn nested_u8_array_fixed_ref(inner_n: &str, outer_m: &str) -> serde_json::Value {
+    serde_json::json!({
+        "Ref": ["Erased", {
+            "Array": [
+                u8_array_n(inner_n),
+                [{"Integer": {"Unsigned": ["Usize", outer_m]}}, window_usize()],
+                null
+            ]
+        }, "Shared"]
+    })
+}
+
+fn nested_u8_array_slice_len_shadow(arg_count: u64, local_index: usize) -> Option<usize> {
+    let fat = nested_u8_array_slice_ref("1");
+    let n = window_usize();
+    let locals_json: Vec<serde_json::Value> = (0..=local_index.max(arg_count as usize))
+        .map(|i| {
+            if i == local_index {
+                window_local(i as u64, &fat)
+            } else {
+                window_local(i as u64, &n)
+            }
+        })
+        .collect();
+    let locals: majit_charon_reader::ullbc::Locals = serde_json::from_value(serde_json::json!({
+        "arg_count": arg_count,
+        "locals": locals_json
+    }))
+    .expect("nested-u8-array Locals");
+    let n_locals = locals.locals.len();
+    let llbc = window_llbc(vec![], vec![]);
+    super::pair_len_shadows_of(
+        "nested_u8_array",
+        &locals,
+        &llbc,
+        &vec![false; n_locals],
+        &vec![false; n_locals],
+        &vec![false; n_locals],
+        &[],
+        &[],
+        &vec![false; n_locals],
+        &[],
+        crate::ErrorCarrierSpec::default(),
+    )[local_index]
+}
+
+/// `&[[u8; N]]` parameters take a length slot: rustc fat pointer
+/// (`ll_fixed_items` / `ll_fixed_length`), the same two-word ABI body
+/// dests of that type already had.
+#[test]
+fn nested_u8_array_slice_param_has_length_shadow() {
+    assert!(
+        nested_u8_array_slice_len_shadow(1, 1).is_some(),
+        "`&[[u8; N]]` parameter is {{ptr, len}}"
+    );
+    assert!(
+        nested_u8_array_slice_len_shadow(1, 2).is_some(),
+        "`&[[u8; N]]` body local keeps a length slot"
+    );
+}
+
+/// Unsize of `&[[u8; N]; M]` onto `&[[u8; N]]` is `{array address, M}`.
+/// An opaque callee whose formal is that slice takes both words.
+#[test]
+fn nested_u8_array_unsize_call_passes_ptr_and_const_len() {
+    let n = window_usize();
+    let thin = nested_u8_array_fixed_ref("1", "4");
+    let fat = nested_u8_array_slice_ref("1");
+    let (unwind, ret) = window_unwind_and_return_blocks();
+    let take = window_opaque_fun(1, &["fixture", "take"], vec![fat.clone()], n.clone());
+    let unsize = serde_json::json!({
+        "UnaryOp": [
+            {"Cast": {"Unsize": [
+                fat.clone(),
+                {"Length": [{"Integer": {"Unsigned": ["Usize", "4"]}}, n.clone()]},
+                []
+            ]}},
+            {"Move": window_place(serde_json::json!({"Local": 1}), &thin)}
+        ]
+    });
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "unsize_nested_u8_array"], true),
+        "signature": {"is_unsafe": false, "inputs": [thin.clone()], "output": n.clone()},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 1, "locals": [
+                window_local(0, &n),
+                window_local(1, &thin),
+                window_local(2, &fat)
+            ]},
+            "body": [
+                {
+                    "statements": [{
+                        "span": window_span(),
+                        "kind": {"Assign": [
+                            window_place(serde_json::json!({"Local": 2}), &fat),
+                            unsize
+                        ]}
+                    }],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 1},
+                            "generics": window_empty_generics()
+                        }},
+                        "args": [{"Move": window_place(serde_json::json!({"Local": 2}), &fat)}]}, "dest": window_place(serde_json::json!({"Local": 0}), &n), "target": 2, "on_unwind": 1}}}
+                },
+                unwind,
+                ret
+            ]
+        }}
+    });
+    let llbc = window_llbc(vec![], vec![caller, take]);
+    let graph = crate::test_support::lower_function(&llbc, "unsize_nested_u8_array")
+        .expect("lower Unsize of &[[u8; N]; M]");
+    let ops = window_graph_ops(&graph);
+    assert!(
+        ops.iter()
+            .any(|op| matches!(&op.kind, OpKind::ConstUInt(4))),
+        "Unsize length is M=4; graph={}",
+        graph.dump()
+    );
+    let take_args: Vec<usize> = ops
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                args,
+                ..
+            } if segments.last().map(String::as_str) == Some("take") => Some(args.len()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        take_args.as_slice(),
+        &[2],
+        "opaque `&[[u8; N]]` formal is two words; graph={}",
+        graph.dump()
     );
 }

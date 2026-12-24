@@ -1008,6 +1008,37 @@ fn nullable_pointer_option(ty: &Type) -> bool {
     nullable_pointer_option_inner(ty).is_some()
 }
 
+/// `Option<T>` whose `T` is the project error handle ([`is_project_error_type`]).
+/// The handle is a one-word `NonNull` GC pointer, so rustc's null niche
+/// makes `None` the null word and `Some` the handle — one `Ref` result,
+/// same as a bare error-handle return. Distinct from
+/// [`nullable_pointer_option_inner`]: a raw `*mut T` has no null niche,
+/// so a residual *argument* of `Option<*mut T>` is two ABI words.
+fn option_of_project_error_inner(ty: &Type) -> Option<&Type> {
+    let Type::Path(type_path) = ty else {
+        return None;
+    };
+    if type_path.qself.is_some() {
+        return None;
+    }
+    let segment = type_path.path.segments.last()?;
+    if segment.ident != "Option" {
+        return None;
+    }
+    let syn::PathArguments::AngleBracketed(args) = &segment.arguments else {
+        return None;
+    };
+    let mut types = args.args.iter().filter_map(|arg| match arg {
+        syn::GenericArgument::Type(inner) => Some(inner),
+        _ => None,
+    });
+    let inner = types.next()?;
+    if types.next().is_some() {
+        return None;
+    }
+    is_project_error_type(inner).then_some(inner)
+}
+
 fn path_type_last_ident(ty: &Type) -> Option<&Ident> {
     match ty {
         Type::Path(type_path) if type_path.qself.is_none() => {
@@ -1154,6 +1185,7 @@ fn helper_call_kind_for_type(ty: &Type) -> HelperCallKind {
         || is_reference_type(ty)
         || is_shared_rstr_ref(ty)
         || nullable_pointer_option(ty)
+        || option_of_project_error_inner(ty).is_some()
     {
         return HelperCallKind::Ref;
     }
@@ -1178,14 +1210,30 @@ fn helper_call_kind_for_return(output: &ReturnType) -> HelperCallKind {
         ReturnType::Default => HelperCallKind::Void,
         ReturnType::Type(_, ty) => {
             // A by-value exception carrier is one Ref word (result kind 'r').
+            // `Option<carrier>` is the same word with a null niche (`None` = 0).
             // `Result<T, E>` is classified through `result_exc_payload`.
-            if is_project_error_type(ty) {
+            if is_project_error_type(ty) || option_of_project_error_inner(ty).is_some() {
                 HelperCallKind::Ref
             } else {
                 helper_call_kind_for_type(ty)
             }
         }
     }
+}
+
+/// `&PyError` / `&mut PyError`: the residual word is the instance GCREF
+/// (`error.py OperationError` `self`), not a pointer to a handle slot.
+/// [`helper_arg_from_i64`] of a reference would alias `ob_header.ob_type`
+/// as the handle (`pyerror_to_exc_object_residual_word_is_the_instance`).
+fn project_error_handle_ref(ty: &Type) -> Option<(bool, &Type)> {
+    let Type::Reference(reference) = ty else {
+        return None;
+    };
+    if is_wide_pointee(&reference.elem) {
+        return None;
+    }
+    is_project_error_type(&reference.elem)
+        .then_some((reference.mutability.is_some(), reference.elem.as_ref()))
 }
 
 /// Rebuild one ABI word as the helper's Rust argument.
@@ -1209,6 +1257,9 @@ fn helper_arg_from_i64(arg_ident: &Ident, ty: &Type) -> Option<proc_macro2::Toke
     {
         return Some(rstr_arg_from_i64(arg_ident, &reference.elem));
     }
+    // Project-error handle refs are rebuilt in `emit_helper_call_target_fn`
+    // (`residual_word_to_value` into a stack handle). A plain reference
+    // reconstruction here is `&mut PyFrame`: the word *is* the object.
     if is_reference_type(ty)
         && let Type::Reference(reference) = ty
     {
@@ -2162,6 +2213,15 @@ fn helper_return_to_i64(
             ::majit_ir::helper_fnaddr::ResidualRefResult::into_residual_ref(#value)
         });
     }
+    if let Some(inner) = option_of_project_error_inner(ty) {
+        let some_conv = helper_return_to_i64(quote! { __majit_some }, inner)?;
+        return Some(quote! {
+            match #value {
+                ::core::option::Option::Some(__majit_some) => #some_conv,
+                ::core::option::Option::None => 0,
+            }
+        });
+    }
     // A by-value `Vec` / `String` result is moved into a header the
     // lowering owns: `write_raw_owned_header` of the three header words.
     // `support.py` `build_raw_malloc_varsize_builder` / `rffi.py`
@@ -2175,20 +2235,28 @@ fn helper_return_to_i64(
             ::majit_rlib::lltypesystem::rffi::write_raw_owned_header(__majit_owned) as i64
         }});
     }
-    if is_gc_ref_type(ty) {
-        return Some(quote! { (#value).0 as i64 });
-    }
-    if is_raw_pointer_type(ty) {
-        return Some(quote! { (#value) as usize as i64 });
-    }
-    // Same word as a plain `PyObjectRef` return: `Some(p)` is that pointer,
-    // `None` is the null word.
-    if nullable_pointer_option(ty) {
+    if is_gc_ref_type(ty)
+        || is_raw_pointer_type(ty)
+        || nullable_pointer_option(ty)
+        || primitive_type_ident(ty).is_some_and(|ident| {
+            matches!(
+                ident.to_string().as_str(),
+                "i8" | "i16"
+                    | "i32"
+                    | "i64"
+                    | "isize"
+                    | "u8"
+                    | "u16"
+                    | "u32"
+                    | "u64"
+                    | "usize"
+                    | "bool"
+                    | "f64"
+            )
+        })
+    {
         return Some(quote! {
-            match #value {
-                ::core::option::Option::Some(__majit_ptr) => (__majit_ptr as usize) as i64,
-                ::core::option::Option::None => 0,
-            }
+            <#ty as ::majit_ir::helper_fnaddr::ResidualIntoI64>::into_residual_i64(#value)
         });
     }
     if is_version_tag_type(ty) {
@@ -2197,16 +2265,7 @@ fn helper_return_to_i64(
             __majit_tag.0 as i64
         }});
     }
-    let ty_ident = primitive_type_ident(ty)?;
-    match ty_ident.to_string().as_str() {
-        "i8" | "i16" | "i32" | "u8" | "u16" | "u32" | "u64" | "usize" | "bool" => {
-            Some(quote! { (#value) as i64 })
-        }
-        "i64" => Some(quote! { #value }),
-        "isize" => Some(quote! { (#value) as i64 }),
-        "f64" => Some(quote! { f64::to_bits(#value) as i64 }),
-        _ => None,
-    }
+    None
 }
 
 fn is_word_enum_arg(ty: &Type, word_enums: &[Path]) -> bool {
@@ -2248,12 +2307,57 @@ fn emit_helper_call_target_fn(
     let mut converted_args = Vec::new();
     let mut fnaddr_params = Vec::new();
     let mut fnaddr_args = Vec::new();
+    let mut arg_prelude = Vec::new();
     let mut has_float_arg = false;
     for (index, arg) in func.sig.inputs.iter().enumerate() {
         let arg_ident = format_ident!("__majit_arg_{index}");
+        let handle_ty = match arg {
+            FnArg::Receiver(recv) => Some(&recv.ty),
+            FnArg::Typed(pat_type) => Some(&pat_type.ty),
+        };
+        if let Some(ty) = handle_ty
+            && let Some((mutable, elem)) = project_error_handle_ref(ty)
+        {
+            wrapper_params.push(quote! { #arg_ident: i64 });
+            let local = format_ident!("__majit_err_{index}");
+            let bind = if mutable {
+                quote! { let mut #local }
+            } else {
+                quote! { let #local }
+            };
+            arg_prelude.push(quote! {
+                #bind =
+                    unsafe { ::majit_ir::helper_fnaddr::residual_word_to_value::<#elem>(#arg_ident) };
+            });
+            let converted = if mutable {
+                quote! { &mut #local }
+            } else {
+                quote! { &#local }
+            };
+            converted_args.push(converted.clone());
+            fnaddr_params.push(quote! { #arg_ident: i64 });
+            fnaddr_args.push(converted);
+            continue;
+        }
         if let FnArg::Receiver(recv) = arg {
-            let Some(converted) = helper_arg_from_i64(&arg_ident, &recv.ty) else {
-                return Ok(None);
+            // `&mut self` is the address of the caller's `MutRef` cell, which
+            // `helper_arg_from_i64` dereferences for every type.
+            let converted = if let Type::Reference(reference) = recv.ty.as_ref()
+                && reference.mutability.is_none()
+            {
+                let elem = &reference.elem;
+                quote! {{
+                    use ::majit_ir::helper_fnaddr::BorrowResidualReceiver as _;
+                    let __majit_receiver = ::majit_ir::helper_fnaddr::ResidualReceiver::<#elem>(
+                        ::core::marker::PhantomData,
+                    );
+                    unsafe { (&__majit_receiver).borrow_receiver(&#arg_ident) }
+                }}
+            } else {
+                let Some(converted) = helper_arg_from_i64(&arg_ident, &recv.ty) else {
+                    return Ok(None);
+                };
+                converted
             };
             wrapper_params.push(quote! { #arg_ident: i64 });
             converted_args.push(converted.clone());
@@ -2354,6 +2458,16 @@ fn emit_helper_call_target_fn(
     } else {
         quote! { #call_target(#(#fnaddr_args),*) }
     };
+    if !arg_prelude.is_empty() {
+        call_expr = quote! {{
+            #(#arg_prelude)*
+            #call_expr
+        }};
+        fnaddr_call_expr = quote! {{
+            #(#arg_prelude)*
+            #fnaddr_call_expr
+        }};
+    }
     let result_payload = result_exc_payload(&func.sig.output);
     let pair_return = match &func.sig.output {
         ReturnType::Type(_, ty) => {
@@ -6021,6 +6135,10 @@ mod tests {
             Some(HelperFnAddrSkip::Other)
         );
         assert_eq!(
+            skip("fn f(x: PyError) -> PyError { x }"),
+            Some(HelperFnAddrSkip::Other)
+        );
+        assert_eq!(
             skip("fn f(x: (i64, i64)) -> i64 { 0 }"),
             Some(HelperFnAddrSkip::Other)
         );
@@ -6041,6 +6159,83 @@ mod tests {
         assert_eq!(
             skip("fn f(o: PyObjectRef, p: fn(PyObjectRef) -> i64) -> i64 { 0 }"),
             Some(HelperFnAddrSkip::Other)
+        );
+        assert_eq!(skip("fn f() -> Option<PyError> { None }"), None);
+        assert_eq!(
+            skip("fn f(frame: &mut PyFrame) -> Option<PyError> { None }"),
+            None
+        );
+    }
+
+    #[test]
+    fn option_of_project_error_return_emits_nullable_ref_word() {
+        let func = parse_fn("fn f(frame: &mut PyFrame) -> Option<PyError> { None }");
+        assert_eq!(trampoline_skip_reason(&func, "dont_look_inside", &[]), None);
+        assert_eq!(trampoline_abi_string(&func, &[]), "w>w");
+        let (_, _, tokens) =
+            emit_helper_call_target_fn(&func, true, None, "dont_look_inside", &[], false)
+                .expect("emit")
+                .expect("trampoline");
+        let text = tokens.to_string();
+        assert!(
+            text.contains("fn __majit_call_target_f (__majit_arg_0 : i64) -> i64"),
+            "{text}"
+        );
+        assert!(
+            text.contains("ResidualRefResult :: into_residual_ref"),
+            "{text}"
+        );
+        assert!(text.contains("None => 0"), "{text}");
+        assert!(!text.contains("publish_residual"), "{text}");
+        assert!(!text.contains("__majit_arg_0_payload"), "{text}");
+        assert!(text.contains("as * const () , 1"), "{text}");
+        let nullary = parse_fn("fn g() -> Option<PyError> { None }");
+        assert_eq!(trampoline_abi_string(&nullary, &[]), ">w");
+    }
+
+    #[test]
+    fn error_handle_ref_arg_rebuilds_a_stack_handle_from_the_instance_word() {
+        let mut_fn = parse_fn("fn peek_error(err: &mut PyError) -> i64 { err.0 }");
+        assert_eq!(
+            trampoline_skip_reason(&mut_fn, "dont_look_inside", &[]),
+            None
+        );
+        assert_eq!(trampoline_abi_string(&mut_fn, &[]), "w>w");
+        let (_, _, tokens) =
+            emit_helper_call_target_fn(&mut_fn, true, None, "dont_look_inside", &[], false)
+                .expect("emit")
+                .expect("trampoline");
+        let text = tokens.to_string();
+        assert!(
+            text.contains("residual_word_to_value :: < PyError >"),
+            "rebuilds PyError from the instance word: {text}"
+        );
+        assert!(
+            text.contains("& mut __majit_err_0"),
+            "passes &mut the stack handle: {text}"
+        );
+        assert!(
+            !text.contains("as * mut PyError"),
+            "must not treat the word as a pointer to a handle slot: {text}"
+        );
+
+        let shared = parse_fn("fn peek_error_shared(err: &PyError) -> i64 { err.0 }");
+        let (_, _, shared_tokens) =
+            emit_helper_call_target_fn(&shared, true, None, "dont_look_inside", &[], false)
+                .expect("emit shared")
+                .expect("trampoline");
+        let shared_text = shared_tokens.to_string();
+        assert!(
+            shared_text.contains("residual_word_to_value :: < PyError >"),
+            "shared rebuilds PyError from the instance word: {shared_text}"
+        );
+        assert!(
+            shared_text.contains("& __majit_err_0"),
+            "passes & the stack handle: {shared_text}"
+        );
+        assert!(
+            !shared_text.contains("let mut __majit_err_0"),
+            "shared handle local is not mut: {shared_text}"
         );
     }
 
@@ -6215,6 +6410,10 @@ mod tests {
         assert_eq!(trampoline_abi_string(&rstr, &[]), "w>w");
         let by_value_err = parse_fn("fn f(x: i64) -> PyError { loop {} }");
         assert_eq!(trampoline_abi_string(&by_value_err, &[]), "w>w");
+        let maybe_err = parse_fn("fn f() -> Option<PyError> { None }");
+        assert_eq!(trampoline_abi_string(&maybe_err, &[]), ">w");
+        let maybe_err_frame = parse_fn("fn f(frame: &mut PyFrame) -> Option<PyError> { None }");
+        assert_eq!(trampoline_abi_string(&maybe_err_frame, &[]), "w>w");
     }
 
     #[test]
@@ -6368,6 +6567,51 @@ mod tests {
             "{str_text}"
         );
         assert!(str_text.contains("as * const () , 1"), "{str_text}");
+    }
+
+    #[test]
+    fn object_pointer_slice_trampoline_is_one_ref_word() {
+        let func = parse_fn("fn f(xs: &[PyObjectRef]) -> i64 { 0 }");
+        let (_, _, tokens) =
+            emit_helper_call_target_fn(&func, true, None, "dont_look_inside", &[], false)
+                .expect("emit")
+                .expect("trampoline");
+        let text = tokens.to_string();
+        assert!(
+            text.contains("fn __majit_call_target_f (__majit_arg_0 : i64) -> i64"),
+            "{text}"
+        );
+        assert!(text.contains("as * const () , 1"), "{text}");
+        assert!(
+            text.contains(":: majit_ir :: helper_fnaddr :: object_gcarray_slice"),
+            "{text}"
+        );
+        assert!(!text.contains("__majit_arg_0_len"), "{text}");
+
+        let words: WordEnumsArg = syn::parse_str("word_enums(CallMode)").unwrap();
+        let call_func = parse_fn(
+            "fn call_non_function_callable_with_mode(\
+             execution_context: *const u8, \
+             callable: PyObjectRef, \
+             args: &[PyObjectRef], \
+             mode: CallMode, \
+             profile_frame: *mut u8) -> PyResult { loop {} }",
+        );
+        assert_eq!(
+            trampoline_skip_reason(&call_func, "dont_look_inside", &words.0),
+            None
+        );
+        let (_, _, call_tokens) =
+            emit_helper_call_target_fn(&call_func, true, None, "dont_look_inside", &words.0, false)
+                .expect("emit")
+                .expect("trampoline");
+        let call_text = call_tokens.to_string();
+        assert!(call_text.contains("as * const () , 5"), "{call_text}");
+        assert!(
+            call_text.contains(":: majit_ir :: helper_fnaddr :: object_gcarray_slice"),
+            "{call_text}"
+        );
+        assert!(call_text.contains("from_discriminant"), "{call_text}");
     }
 
     #[test]
@@ -6571,7 +6815,11 @@ mod tests {
             ),
             "{text}"
         );
-        assert!(text.contains("* const Self"), "{text}");
+        assert!(
+            text.contains("ResidualReceiver :: < Self >"),
+            "`Self` decides whether the word is the handle or the object address: {text}"
+        );
+        assert!(text.contains("borrow_receiver (& __majit_arg_0)"), "{text}");
         assert!(text.contains("Self :: _orig_leaf_unlikely_name"), "{text}");
         assert!(
             text.contains("((__majit_arg_1) as usize) as * mut VersionTag"),
@@ -6865,15 +7113,13 @@ mod tests {
         );
         assert!(text.contains("lookup_trampoline ("), "{text}");
         assert!(
-            text.contains(":: core :: option :: Option :: Some (__majit_ptr)"),
-            "{text}"
-        );
-        assert!(
-            text.contains(":: core :: option :: Option :: None => 0"),
+            text.contains(
+                "< Option < * mut u8 > as :: majit_ir :: helper_fnaddr :: ResidualIntoI64 > :: into_residual_i64 (lookup_trampoline (__majit_arg_0 , __majit_arg_1))"
+            ),
             "{text}"
         );
         assert!(text.contains("stringify ! (lookup_trampoline)"), "{text}");
-        assert!(text.contains("as * const () , 2"), "{text}");
+        assert!(text.contains("as * const () , 2u8 , \"ww>w\""), "{text}");
     }
 
     /// Same move when `#[oopspec]` already expanded and left markers in the
@@ -6960,6 +7206,19 @@ mod tests {
             ),
             "body-local _jit_llop_<NAME>, got {:?}",
             fn_const_names(expanded)
+        );
+    }
+
+    #[test]
+    fn icf_identity_lives_on_elidable_trampoline() {
+        let func = parse_fn("fn leaf(x: i64) -> i64 { x }");
+        let (_, _, tokens) = emit_helper_call_target_fn(&func, true, None, "elidable", &[], false)
+            .expect("emit")
+            .expect("trampoline");
+        let text = tokens.to_string();
+        assert!(
+            text.contains("icf_identity"),
+            "elidable trampoline must keep the host ICF token: {text}"
         );
     }
 }

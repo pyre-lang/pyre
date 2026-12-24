@@ -545,4 +545,51 @@ def zsub_hot():
 zsub_once()
 zsub_hot()
 
+
+# Hot `list(deque)` of ascii after TestBasic + copy_pickle compiles an
+# Empty+deque Integer/Float entry. Guard-failure `ContinueRunningNormally`
+# must re-enter the list_extend portal (`warmspot.py handle_jitexception`
+# `portal_ptr`) so remaining items are not skip-duplicated as
+# `['1','3','3']`.
+from collections import deque
+
+try:
+    from test.test_deque import TestBasic, TestSubclass
+except ImportError:
+    TestBasic = None
+
+if TestBasic is not None:
+    _tb = TestBasic()
+    for _m in [
+        "test_index_bug_24913",
+        "test_init",
+        "test_insert",
+        "test_insert_bug_26194",
+        "test_iterator_pickle",
+        "test_len",
+        "test_long_steadystate_queue_popleft",
+        "test_long_steadystate_queue_popright",
+        "test_maxlen",
+        "test_maxlen_attribute",
+        "test_maxlen_zero",
+        "test_mul",
+        "test_pickle",
+        "test_pickle_recursive",
+        "test_remove",
+        "test_repr",
+        "test_reverse",
+        "test_reversed",
+    ]:
+        getattr(_tb, _m)()
+    TestSubclass().test_copy_pickle()
+    _got = list(deque("123"))
+    assert _got == ["1", "2", "3"], _got
+    _d = deque("ghi")
+    _d.append("j")
+    _d.appendleft("f")
+    _d.pop()
+    _d.popleft()
+    _got = list(_d)
+    assert _got == ["g", "h", "i"], _got
+
 print("OK")

@@ -888,7 +888,10 @@ pub(crate) fn after_fork_child() {
 }
 
 // os_lock.py `RPY_LOCK_FAILURE, RPY_LOCK_ACQUIRED, RPY_LOCK_INTR`.
-use majit_rlib::rthread::{RPY_LOCK_ACQUIRED, RPY_LOCK_FAILURE, RPY_LOCK_INTR, ThreadLock};
+use majit_rlib::rthread::{
+    RPY_LOCK_ACQUIRED, RPY_LOCK_FAILURE, RPY_LOCK_INTR, ThreadLock, c_thread_acquirelock_timed,
+    c_thread_releaselock, is_locked, reinit,
+};
 
 /// A `pthread_mutex_t` has no poison state — `thread_pthread.c` inspects only
 /// the status code — so a panic taken while lock bookkeeping was held must not
@@ -999,7 +1002,7 @@ fn rthread_acquire_timed(lock: &ThreadLock, microseconds: i64) -> i64 {
     // guard ends with the primitive, so the signal handlers the caller
     // runs on `RPY_LOCK_INTR` execute back inside the census.
     let _blocked = before_external_block();
-    lock.acquire_timed(microseconds, true)
+    c_thread_acquirelock_timed(lock._lock, microseconds, true)
 }
 
 /// `rthread.py Lock.acquire(flag)`.
@@ -1015,11 +1018,11 @@ fn rthread_lock_acquire(lock: &ThreadLock, flag: bool) -> bool {
     if flag {
         // `rthread.py Lock.acquire(True)` / `RPyThreadAcquireLock`.
         let _blocked = before_external_block();
-        lock.acquire_timed(-1, false) == RPY_LOCK_ACQUIRED
+        c_thread_acquirelock_timed(lock._lock, -1, false) == RPY_LOCK_ACQUIRED
     } else {
         // `rthread.py Lock.acquire(False)` / `c_thread_acquirelock_timed_NOAUTO`
         // timeout 0, `intr_flag=0`.
-        lock.acquire_timed(0, false) == RPY_LOCK_ACQUIRED
+        c_thread_acquirelock_timed(lock._lock, 0, false) == RPY_LOCK_ACQUIRED
     }
 }
 
@@ -1111,14 +1114,14 @@ mod lock_class {
         }
 
         fn release(&self) -> Result<(), crate::PyError> {
-            if self.lock.release() == -1 {
+            if c_thread_releaselock(self.lock._lock) == -1 {
                 return Err(crate::PyError::runtime_error("release unlocked lock"));
             }
             Ok(())
         }
 
         fn locked(&self) -> bool {
-            self.lock.is_locked()
+            is_locked(self.lock._lock)
         }
 
         fn __enter__(&self) -> Result<PyObjectRef, crate::PyError> {
@@ -1143,7 +1146,7 @@ mod lock_class {
             // The old native lock may have been owned by a thread which
             // vanished at fork.  PyPy's rthread lock reinit replaces the native
             // lock without trying to acquire or destroy the inherited one.
-            self.lock.reinit();
+            reinit(self.lock._lock);
         }
     }
 
@@ -1278,13 +1281,13 @@ mod rlock_class {
             self.count.store(new_count, Ordering::Relaxed);
             if new_count == 0 {
                 self.owner.store(0, Ordering::Relaxed);
-                self.lock.release();
+                c_thread_releaselock(self.lock._lock);
             }
             Ok(())
         }
 
         fn locked(&self) -> bool {
-            self.lock.is_locked()
+            is_locked(self.lock._lock)
         }
 
         fn _is_owned(&self) -> bool {
@@ -1310,7 +1313,7 @@ mod rlock_class {
             let owner = self.owner.load(Ordering::Relaxed);
             self.count.store(0, Ordering::Relaxed);
             self.owner.store(0, Ordering::Relaxed);
-            self.lock.release();
+            c_thread_releaselock(self.lock._lock);
             let mut fields = pyre_object::gc_roots::RootedItems::new();
             fields.push(w_int_new(count));
             fields.push(w_int_new(owner));
@@ -1361,7 +1364,7 @@ mod rlock_class {
         }
 
         fn _at_fork_reinit(&self) {
-            self.lock.reinit();
+            reinit(self.lock._lock);
             self.owner.store(0, Ordering::Relaxed);
             self.count.store(0, Ordering::Relaxed);
         }
@@ -1372,7 +1375,7 @@ mod rlock_class {
         #[majit_macros::dont_look_inside]
         fn acquire_restore_wait(&self) -> i64 {
             let _blocked = before_external_block();
-            self.lock.acquire_timed(-1, false)
+            c_thread_acquirelock_timed(self.lock._lock, -1, false)
         }
     }
 

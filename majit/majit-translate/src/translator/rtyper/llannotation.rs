@@ -575,6 +575,23 @@ fn carray_item_struct_field<'a>(
     Some((st, field_t))
 }
 
+/// `Ptr(STR)` after `STR.become(GcStruct('rpy_string', …))` (`rstr.py`).
+fn lltype_is_strptr(ty: &lltype::LowLevelType) -> bool {
+    if ty == &*crate::translator::rtyper::lltypesystem::rstr::STRPTR {
+        return true;
+    }
+    let lltype::LowLevelType::Ptr(p) = ty else {
+        return false;
+    };
+    match &p.TO {
+        lltype::PtrTarget::Struct(st) => st._name == "rpy_string",
+        lltype::PtrTarget::ForwardReference(fwd) => fwd.resolved().is_some_and(|resolved| {
+            matches!(resolved, lltype::LowLevelType::Struct(st) if st._name == "rpy_string")
+        }),
+        _ => false,
+    }
+}
+
 /// `InstanceRepr.lowleveltype` is `Ptr(GcStruct)`. A store of
 /// `SomeInstance` into an item-struct pointer or Address field is that word.
 fn carray_item_struct_field_accepts(field_t: &lltype::LowLevelType, s_value: &SomeValue) -> bool {
@@ -587,6 +604,7 @@ fn carray_item_struct_field_accepts(field_t: &lltype::LowLevelType, s_value: &So
         Err(_) if matches!(s_value, SomeValue::Instance(_)) && is_pointer_word_lltype(field_t) => {
             true
         }
+        Err(_) if matches!(s_value, SomeValue::String(_)) && lltype_is_strptr(field_t) => true,
         _ => false,
     }
 }

@@ -2396,15 +2396,8 @@ impl AssemblerEncode for Assembler {
                 // `getfield_raw_r` with the `_pure` suffix stripped.
                 if !is_gc && result_kind == 'r' && !*pure {
                     panic!(
-                        "getfield_raw_r (without _pure) not supported — graph {:?}, \
-                         owner {:?}, field {}, ty {:?}, taken_by_address {}, \
-                         owner_declared_gc {:?}",
-                        self.current_graph_name,
-                        field.owner_root,
-                        field.name,
-                        ty,
-                        field.taken_by_address,
-                        field.owner_declared_gc,
+                        "getfield_raw_r (without _pure) not supported — graph {:?}",
+                        self.current_graph_name
                     );
                 }
                 let mut opname = if is_gc {
@@ -2887,8 +2880,10 @@ impl AssemblerEncode for Assembler {
                 if !is_gc && value_kind == 'r' {
                     panic!(
                         "setfield_raw_r not supported (jtransform.py rewrite_op_setfield) \
-                         — graph {:?}",
+                         — graph {:?} field {}.{}",
                         self.current_graph_name,
+                        field.owner_root.as_deref().unwrap_or("?"),
+                        field.name,
                     );
                 }
                 let mut owned_field = None;
@@ -3022,6 +3017,7 @@ impl AssemblerEncode for Assembler {
                 nolength,
                 gckind,
                 pure,
+                taken_by_address: _,
             } => {
                 let (reg, kc) = self.lookup_reg_with_kind_var(base, regallocs);
                 let is_gc = gckind.is_gc();
@@ -6882,6 +6878,15 @@ pub(crate) fn bh_size_spec_for(
         };
         size = fields_end.next_multiple_of(align.max(1));
     }
+    // `descr.py get_size_descr` keys on the lltype STRUCT's `_gckind`.
+    // 1. `struct_storage` is the embedding override (`rclass.CLASSTYPE` /
+    //    `pyobject::PyType`: static raw, no GcHeader).
+    // 2. An LLBC TypeDecl answers from `layout.gckind` (`GcType` impl or
+    //    field 0 of one; else Raw). `lib.rs` stamps that on the layout.
+    // 3. A synthetic rtyper identity with no TypeDecl (`TupleRepr`
+    //    `Ptr(GcStruct)`, `MutRef<T>`, shaped `Array<T;N>`) carries the
+    //    same fact from `CallControl::layout_of`, which mints the layout.
+    // 4. No layout: the previous SizeDescr default.
     let (is_gc_managed, headerless) = cc
         .struct_storage_for(owner)
         .or_else(|| cc.struct_storage_for(template_owner))
@@ -9546,7 +9551,12 @@ mod tests {
 
         let word = crate::layout::target_word_size();
         let expected = (ArrayFlag::Unsigned, Type::Int, word);
-        for spelling in ["*mut Vec<usize>", "*mut Vec<*mut u8>", "*mut Vec<f64>"] {
+        for spelling in [
+            "*mut Vec<usize>",
+            "*mut Vec<*mut u8>",
+            "*mut Vec<f64>",
+            "*mut Vec<Utf8LocElem>",
+        ] {
             assert_eq!(
                 type_flag_from_str(spelling, &std::collections::HashSet::new()),
                 expected,
@@ -16620,7 +16630,7 @@ mod tests {
         owners: &[&str],
     ) -> (
         crate::call::CallControl,
-        parking_lot::MutexGuard<'static, ()>,
+        crate::test_support::StructRegistryTestGuard,
     ) {
         use crate::call::{CallControl, StructLayout};
         use std::collections::HashMap;
@@ -16651,7 +16661,7 @@ mod tests {
         let header_id = majit_ir::descr::StructId::from_canonical(host_header_owner());
         ids.insert(host_header_owner().to_string(), Some(header_id));
         cc.set_struct_layout(header_id, host_header_layout());
-        let guard = crate::test_support::register_struct_ids_serialized(ids);
+        let guard = crate::test_support::register_struct_registries_serialized(ids, HashMap::new());
         let mut fields = crate::front::StructFieldRegistry::default();
         fields
             .fields
@@ -16694,7 +16704,8 @@ mod tests {
             ids.insert(name.to_string(), Some(sid));
             cc.set_struct_layout(sid, sized_layout(size, 8));
         }
-        let _guard = crate::test_support::register_struct_ids_serialized(ids);
+        let _guard =
+            crate::test_support::register_struct_registries_serialized(ids, HashMap::new());
         let mut fields = crate::front::StructFieldRegistry::default();
         fields
             .fields
@@ -17731,10 +17742,10 @@ mod tests {
                         ..
                     },
                 ) if name == "p" => {
-                    assert_eq!(
-                        ty,
-                        &ValueType::Ref(None),
-                        "a borrowed raw struct stays a reference"
+                    assert!(
+                        matches!(ty, ValueType::Ref(_)),
+                        "annotator keeps SomePtr for a borrow of a raw struct; \
+                         getkind int is the JIT kind (get_type_flag). ty={ty:?}"
                     );
                     assert_eq!(class_root.as_deref(), Some("S"));
                     Some(result.clone())
@@ -19507,6 +19518,7 @@ mod tests {
                     nolength: false,
                     gckind: crate::model::ArrayGcKind::Gc,
                     pure: false,
+                    taken_by_address: false,
                 },
                 true,
             )
@@ -19784,6 +19796,7 @@ mod tests {
                     nolength: false,
                     gckind: crate::model::ArrayGcKind::Gc,
                     pure: false,
+                    taken_by_address: false,
                 },
                 true,
             )
@@ -19920,6 +19933,7 @@ mod tests {
                     nolength: false,
                     gckind: crate::model::ArrayGcKind::Gc,
                     pure,
+                    taken_by_address: false,
                 },
                 true,
             )

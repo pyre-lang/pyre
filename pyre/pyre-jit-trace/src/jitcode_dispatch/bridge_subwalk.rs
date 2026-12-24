@@ -754,7 +754,7 @@ fn capture_reconstructed_parent_blackhole(
     int_boxes: &[(usize, OpRef)],
     ref_boxes: &[(usize, OpRef)],
     float_boxes: &[(usize, OpRef)],
-) -> Option<InlineParentBlackhole> {
+) -> Option<std::rc::Rc<InlineParentBlackhole>> {
     let mut int_values = Vec::with_capacity(int_boxes.len());
     for &(color, opref) in int_boxes {
         if opref == OpRef::NONE {
@@ -782,12 +782,12 @@ fn capture_reconstructed_parent_blackhole(
         .copied()
         .filter(|&(_, opref)| opref != OpRef::NONE)
         .collect();
-    Some(InlineParentBlackhole {
+    Some(std::rc::Rc::new(InlineParentBlackhole {
         resume_pc,
         int_values,
         ref_values,
         float_values,
-    })
+    }))
 }
 
 /// A paused operand-stack box. Null refs stay (`history.py` `CONST_NULL`).
@@ -900,7 +900,7 @@ pub(crate) fn compute_bridge_root_parent_frame<Sym: WalkSym>(
     // sub-walk aborts and the drain converts the chain instead of rewinding to
     // the guard. Each bank skips the call-result color for the same reason it
     // was cleared above: the callee's blackhole writes it on return.
-    let blackhole = crate::state::try_frame_liveness_reg_indices_by_bank_at_with_jitcode_pc(
+    let blackhole = crate::state::try_frame_liveness_reg_indices_cached(
         jitcode_index as i32,
         root_liveness_word,
     )
@@ -1041,10 +1041,8 @@ pub(crate) fn recipe_parent_frame_from_recipe(
         _ => None,
     };
 
-    let banks = crate::state::frame_liveness_reg_indices_by_bank_from_pc(
-        recipe.jitcode_index,
-        recipe.jitcode_pc,
-    );
+    let banks =
+        crate::state::frame_liveness_reg_indices_cached(recipe.jitcode_index, recipe.jitcode_pc);
     let stack_only = recipe.valuestackdepth.saturating_sub(recipe.nlocals);
     let maps =
         crate::state::bridge_semantic_maps_from_jitcode_pc(recipe.jitcode_index, recipe.jitcode_pc);

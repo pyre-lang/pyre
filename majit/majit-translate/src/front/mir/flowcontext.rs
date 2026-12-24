@@ -553,6 +553,11 @@ pub(in crate::front::mir) struct Lowering<'a> {
     /// enqueues its spec on the crate that holds the body.
     pub(in crate::front::mir) cross_crate:
         Option<&'a dyn crate::front::clause_spec::CrossCrateLookup>,
+    /// Concrete `generics.types` / `const_generics` of this `cachedgraph`
+    /// copy. Empty outside a spec body. `size_align_const_from_tyexpr`
+    /// substitutes leftover depth-0 `TypeVar`s with these.
+    pub(in crate::front::mir) spec_types: &'a [serde_json::Value],
+    pub(in crate::front::mir) spec_const_generics: &'a [serde_json::Value],
     /// MIR locals whose enum discriminant is a translation-time
     /// constant: single-assignment locals bound by an always-`Ok`
     /// decomposed conversion ([`Lowering::try_lower_usize_try_from`]).
@@ -632,6 +637,13 @@ pub(in crate::front::mir) struct Lowering<'a> {
     /// rust-heap `String` ABI. `finish` rejects the graph when that
     /// call is still a `Call` after format collapse.
     pub(in crate::front::mir) rust_heap_string_attr_call_results: Vec<u64>,
+    /// Nesting of Field/Index projections whose inner place is being
+    /// resolved. FieldRead further-projected is
+    /// `field_read_result_is_later_base` at jtransform (the result is a
+    /// later FieldRead/FieldWrite base). ArrayRead `taken_by_address`
+    /// is `ITEM_TYPE` being a ContainerType (`rptr.py` `rtype_getitem`)
+    /// at any depth.
+    pub(in crate::front::mir) projection_base_depth: u32,
     /// MIR locals bound by [`Lowering::is_prebuilt_once_lock_get_or_init`].
     /// Each holds the `&usize` a `OnceLock<usize>` singleton hands back, and
     /// its word is the registered GC object, so a later `*local as *mut T`
@@ -656,6 +668,15 @@ pub(in crate::front::mir) struct Lowering<'a> {
     /// [`PAIR_SLICE_ITEM_KINDS`], so a length read of the `[f64]` view
     /// would otherwise be `ll_fixed_length` of the items block.
     pub(in crate::front::mir) numeric_array_view_locals: Vec<(usize, Variable)>,
+    /// `(header, items, len)` of a kind-None native Vec already split by
+    /// `pair_of_native_vec` (`rlist.py` `ll_items` / `ll_length`). A later
+    /// list-view copy or return wrapping reuses this window instead of
+    /// pairing the header or the items word again.
+    pub(in crate::front::mir) native_vec_windows: Vec<(Variable, Variable, Variable)>,
+    /// Locals that held that header when it was split. Successor copies
+    /// of the header are different Variables; the local index still
+    /// names the window.
+    pub(in crate::front::mir) native_vec_window_locals: Vec<(usize, Variable, Variable)>,
     /// Result `Variable`s of calls to callees whose declared result is
     /// `Result<T, PyError>`.  Each
     /// heads a `Try::branch` diamond that
@@ -949,6 +970,35 @@ fn emit_tagged_raw_option_startblock_inputs(
     startblock_args.push(payload);
 }
 
+/// `rtyper.py` `setconcretetype` of a parameter from `FUNC.ARGS`.
+/// Parameters are minted `Unknown`; `getcalldescr` maps that cell to
+/// `'r'` (`resolve_non_void_arg_types_from_vars`). Stamp the Input bank
+/// here so a skipped-rtyper graph still matches, except `Ref`: a missing
+/// cell is the by-value struct (`operand_is_already_raw_pointer`). A
+/// `GcRef`/`Ptr` stamp would skip the raw-owned box rewrite of a moved
+/// raw-flavor attr. A raw `Ptr` (`&CodeObject`, `*const CellFamily`)
+/// stays a pointer in the dual-gate; `history.getkind` `'int'` is the
+/// JIT kind (`get_type_flag` FLAG_UNSIGNED), not this bank.
+///
+/// `ValueType::Str` is rstr `STR` (`history.py` `getkind` `'ref'`).
+/// Keep the `STRPTR` lltype so `<[u8]>::as_ptr` emits `cast_ptr_to_int`
+/// of the string (`slice_as_ptr_word`) and `strgetitem` takes that
+/// GCREF (`/ri>i`), not the chars pointer. Canonical `GcRef` is
+/// `OBJECTPTR`; `stamp_as_rstr_str` writes `STRPTR` after it.
+pub(in crate::front::mir) fn paint_str_param_gcref(var: &Variable, ty: &ValueType) {
+    if matches!(ty, ValueType::Str) {
+        stamp_as_rstr_str(var);
+        return;
+    }
+    if matches!(ty, ValueType::Ref(_) | ValueType::StringBuilder) {
+        return;
+    }
+    let want = concretetype_for_field(ty);
+    if want != crate::model::ConcreteType::Unknown {
+        FunctionGraph::set_concretetype_of_inline(var, want);
+    }
+}
+
 /// `PyGraph.__init__` (`flowspace/pygraph.py`): the startblock of a
 /// declared function, one named inputarg per formal parameter, built from
 /// the code object's locals alone. Returns the local-to-Variable table
@@ -967,6 +1017,7 @@ pub(in crate::front::mir) fn pygraph_initial_block(
     raw_alloc_flavor_structs: &std::collections::HashSet<String>,
     block_u8: &[bool],
     error_carrier: crate::ErrorCarrierSpec<'_>,
+    residual_raw_addr: bool,
     struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
     split_tagged_raw_option: bool,
 ) -> Vec<Option<Variable>> {
@@ -974,10 +1025,17 @@ pub(in crate::front::mir) fn pygraph_initial_block(
     let mut local_var: Vec<Option<Variable>> = vec![None; n_locals];
 
     let arg_count = locals.arg_count as usize;
+    // Same STR-view marks as the body (`pair_len_shadows`): dict keys and
+    // a `dont_look_inside` residual's shared `&[u8]` (`rstr.py` `STR`).
+    // `pygraph.py` has no flowed body, so owner-view locals stay empty.
+    let mut str_views = vec![false; n_locals];
+    mark_param_str_views(&graph.name, locals, llbc, residual_raw_addr, &mut str_views);
     let len_shadow = pair_len_shadows_of(
+        &graph.name,
         locals,
         llbc,
         &[],
+        &str_views,
         &[],
         &[],
         &[],
@@ -1104,6 +1162,9 @@ pub(in crate::front::mir) fn pygraph_initial_block(
         if split_tagged_raw_option
             && let Some(kind) = residual_shared_ref_arg_kind(param_ty, llbc, gc_struct_ids)
         {
+            ty = kind;
+        }
+        if residual_raw_addr && let Some(kind) = pass_by_value_multiword_kind(param_ty, llbc) {
             ty = kind;
         }
         // Same membership as [`gc_mut_ref_param_locals`] /
@@ -1287,8 +1348,14 @@ pub(in crate::front::mir) fn pygraph_initial_block(
                 // Same bank as a window data word (`getkind` of a raw Ptr).
                 (ValueType::Unsigned, Some("CCHARP".to_string()))
             }
+            None if str_views.get(i).copied().unwrap_or(false)
+                && tyref_is_u8_window(&local.ty, llbc) =>
+            {
+                (ValueType::Str, None)
+            }
             None => (ty, class_root),
         };
+        paint_str_param_gcref(&var, &ty);
         if class_root.as_deref() == Some("CCHARP") {
             stamp_as_ccharp(&var);
         }
@@ -1328,6 +1395,7 @@ pub(in crate::front::mir) fn pygraph_initial_block(
             let len_var = graph.alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
             let len_name = format!("{name}_len");
             graph.name_value_var(&len_var, len_name.clone());
+            paint_str_param_gcref(&len_var, &ValueType::Unsigned);
             input_ops.push(SpaceOperation {
                 result: Some(len_var.clone()),
                 kind: OpKind::Input {
@@ -1344,6 +1412,7 @@ pub(in crate::front::mir) fn pygraph_initial_block(
         let var = graph.alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
         let name = "ret_len_slot".to_string();
         graph.name_value_var(&var, name.clone());
+        paint_str_param_gcref(&var, &ValueType::Unsigned);
         input_ops.push(SpaceOperation {
             result: Some(var.clone()),
             kind: OpKind::Input {
@@ -1389,12 +1458,11 @@ fn copy_agreed_concretetypes(prev: &FrameState, ex: &FrameState, merged: &FrameS
         if dst.id() == a.id() || dst.id() == b.id() {
             continue;
         }
-        let (Some(ct_a), Some(ct_b)) = (a.concretetype(), b.concretetype()) else {
-            continue;
+        let agreed = match (a.concretetype(), b.concretetype()) {
+            (Some(ct_a), Some(ct_b)) if ct_a == ct_b => Some(ct_a),
+            _ => None,
         };
-        if ct_a == ct_b {
-            dst.set_concretetype(Some(ct_a));
-        }
+        dst.set_concretetype(agreed);
     }
 }
 
@@ -2028,7 +2096,14 @@ impl<'a> Lowering<'a> {
             list_view_native_vec,
             native_vec_header_locals,
             block_u8,
-        ) = pair_len_shadows(body, llbc, &name, accum, static_addrs.error_carrier);
+        ) = pair_len_shadows(
+            body,
+            llbc,
+            &name,
+            accum,
+            static_addrs.error_carrier,
+            self_dont_look_inside,
+        );
         let const_byte_str_locals = const_byte_str_view_locals(body, llbc);
         let mut graph = FunctionGraph::new(name);
         let raw_array = raw_array_roles(body, llbc);
@@ -2219,6 +2294,11 @@ impl<'a> Lowering<'a> {
             {
                 ty = kind;
             }
+            if self_dont_look_inside
+                && let Some(kind) = pass_by_value_multiword_kind(&local.ty, llbc)
+            {
+                ty = kind;
+            }
             // `class_root` carries the param's named-ADT leaf so
             // `derive_subject_inputcells` can seed the receiver's
             // `ClassDef`; only `Ref`-typed params consume it there.  A
@@ -2375,18 +2455,19 @@ impl<'a> Lowering<'a> {
                     (ty, class_root)
                 }
                 Some(_) => (ValueType::Unsigned, None),
-                None if str_view_locals.get(i).copied().unwrap_or(false)
-                    && tyref_is_u8_window(&local.ty, llbc) =>
-                {
-                    (ValueType::Str, None)
-                }
                 None if tyref_raw_u8_ptr_param_is_ccharp(&local.ty, llbc) => {
                     // Every raw `*u8` parameter is CCHARP (`rffi.py` `CCHARP`).
                     // Same bank as a window data word (`getkind` of a raw Ptr).
                     (ValueType::Unsigned, Some("CCHARP".to_string()))
                 }
+                None if str_view_locals.get(i).copied().unwrap_or(false)
+                    && tyref_is_u8_window(&local.ty, llbc) =>
+                {
+                    (ValueType::Str, None)
+                }
                 None => (ty, class_root),
             };
+            paint_str_param_gcref(&var, &ty);
             if class_root.as_deref() == Some("CCHARP") {
                 stamp_as_ccharp(&var);
             }
@@ -2426,6 +2507,7 @@ impl<'a> Lowering<'a> {
                 let len_var = graph.alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
                 let len_name = format!("{name}_len");
                 graph.name_value_var(&len_var, len_name.clone());
+                paint_str_param_gcref(&len_var, &ValueType::Unsigned);
                 input_ops.push(SpaceOperation {
                     result: Some(len_var.clone()),
                     kind: OpKind::Input {
@@ -2443,6 +2525,7 @@ impl<'a> Lowering<'a> {
             let var = graph.alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
             let name = "ret_len_slot".to_string();
             graph.name_value_var(&var, name.clone());
+            paint_str_param_gcref(&var, &ValueType::Unsigned);
             input_ops.push(SpaceOperation {
                 result: Some(var.clone()),
                 kind: OpKind::Input {
@@ -2779,6 +2862,7 @@ impl<'a> Lowering<'a> {
                             .collect(),
                             resolved_path: None,
                             fun_decl_id: None,
+                            generic_rust_args: Vec::new(),
                             specialization: crate::parse::GraphSpecialization::Regular,
                             is_closure_body: false,
                         },
@@ -2975,6 +3059,8 @@ impl<'a> Lowering<'a> {
             spec: None,
             spec_body: false,
             cross_crate: None,
+            spec_types: &[],
+            spec_const_generics: &[],
             const_discriminant_locals: std::collections::HashMap::new(),
             const_struct_fields: vec![None; n_locals],
             multi_assigned_locals: compute_multi_assigned_locals(llbc, body),
@@ -3005,9 +3091,12 @@ impl<'a> Lowering<'a> {
             fat_box_vars: Vec::new(),
             exception_rstr_attr_vars: Vec::new(),
             rust_heap_string_attr_call_results: Vec::new(),
+            projection_base_depth: 0,
             prebuilt_once_value_locals: Vec::new(),
             string_array_view_locals: Vec::new(),
             numeric_array_view_locals: Vec::new(),
+            native_vec_windows: Vec::new(),
+            native_vec_window_locals: Vec::new(),
             result_exc_call_results: Vec::new(),
             toint_call_results: Vec::new(),
             toint_combinator_sites: Vec::new(),
@@ -3820,10 +3909,84 @@ impl<'a> Lowering<'a> {
                 }
                 copy_interior_annotation(src, dst);
             }
-            if self.var_is_object_vec_header(src) {
-                self.object_vec_headers.insert(dst.id());
+            self.inherit_copied_var(src, dst);
+        }
+    }
+
+    /// `FrameState.copy` mints a fresh Variable per slot
+    /// (`framestate.py` `_copy`). Provenance that lives on the source
+    /// Variable has to follow that rename: the successor body reads the
+    /// copy, not the predecessor's identity.
+    pub(in crate::front::mir) fn inherit_copied_var(&mut self, src: &Variable, dst: &Variable) {
+        if src.id() != dst.id() {
+            self.input_copied_from.insert(dst.id(), src.id());
+        }
+        if let Some(orig) = self.cast_ptr_to_int_src.get(src).cloned() {
+            self.cast_ptr_to_int_src.insert(dst.clone(), orig);
+        }
+        if let Some(orig) = self.raw_address_uint_src.get(src).cloned() {
+            self.raw_address_uint_src.insert(dst.clone(), orig);
+        }
+        if self.var_is_object_vec_header(src) {
+            self.object_vec_headers.insert(dst.id());
+        }
+        // Same set the `owner_root` FieldRead and erased `get` insert
+        // (`tyref_is_erased_drop` / guard PATH). The Get dest aliases
+        // that word; the successor's inputarg is this copy.
+        if self.guard_word_vars.contains(src) {
+            self.guard_word_vars.insert(dst.clone());
+        }
+        for site in &mut self.range_iter_new_sites {
+            site.note_alias(src, dst);
+        }
+    }
+
+    /// `framestate.py union` of two different values is a fresh Variable that
+    /// stands for neither of them, so a fact about `dst` holds only when it
+    /// holds for the value on both edges.
+    pub(in crate::front::mir) fn join_copied_var(
+        &mut self,
+        a: &Variable,
+        b: &Variable,
+        dst: &Variable,
+    ) {
+        if dst.id() == a.id() || dst.id() == b.id() {
+            return;
+        }
+        if let Some(origin) = self.common_copy_origin(a.id(), b.id()) {
+            self.input_copied_from.insert(dst.id(), origin);
+        }
+        let agreed = |table: &std::collections::HashMap<Variable, Variable>| {
+            let orig = table.get(a)?;
+            (table.get(b)?.id() == orig.id()).then(|| orig.clone())
+        };
+        let ptr_src = agreed(&self.cast_ptr_to_int_src);
+        let raw_src = agreed(&self.raw_address_uint_src);
+        if let Some(orig) = ptr_src {
+            self.cast_ptr_to_int_src.insert(dst.clone(), orig);
+        }
+        if let Some(orig) = raw_src {
+            self.raw_address_uint_src.insert(dst.clone(), orig);
+        }
+        if self.var_is_object_vec_header(a) && self.var_is_object_vec_header(b) {
+            self.object_vec_headers.insert(dst.id());
+        }
+        if self.guard_word_vars.contains(a) && self.guard_word_vars.contains(b) {
+            self.guard_word_vars.insert(dst.clone());
+        }
+        for site in &mut self.range_iter_new_sites {
+            if site.names(a) && site.names(b) {
+                site.note_alias(a, dst);
             }
         }
+    }
+
+    /// The nearest Variable both `a` and `b` are `FrameState.copy` renames of.
+    fn common_copy_origin(&self, a: u64, b: u64) -> Option<u64> {
+        let chain = |start: u64| {
+            std::iter::successors(Some(start), |id| self.input_copied_from.get(*id)).take(65)
+        };
+        chain(a).find(|id| chain(b).any(|other| other == *id))
     }
 
     /// `header` is the address of a `Vec<PyObjectRef>`.
@@ -3859,6 +4022,60 @@ impl<'a> Lowering<'a> {
             .and_then(|slot| slot.as_ref())
             .and_then(|value| value.one().ok())
             .is_some_and(|var| self.var_is_object_vec_header(&var))
+    }
+
+    /// The `Vec` header a pair-slice local was derived from (`deref` /
+    /// `as_mut_slice`). Used to retarget `shadow_stack_copy_range` onto
+    /// `shadow_stack_copy_range_into_vec` when the dest is the pair view
+    /// (`rlist.py` `GcArray` write of the vec's item buffer).
+    pub(in crate::front::mir) fn vec_header_var_of_slice_local(
+        &self,
+        local: usize,
+    ) -> Option<Variable> {
+        let mut cur = local;
+        let mut seen = bit_set::BitSet::new();
+        loop {
+            if !seen.insert(cur) {
+                return None;
+            }
+            let from_call = self.body.body().iter().find_map(|bb| {
+                let Ok(TermKind::Call { call, .. }) = bb.term(self.llbc) else {
+                    return None;
+                };
+                if !matches!(call.dest.kind, PlaceKind::Local(i) if i as usize == cur) {
+                    return None;
+                }
+                let CallFunc::Regular(reg) = &call.func else {
+                    return None;
+                };
+                if !(is_rust_vec_slice_view_call(reg, self.llbc)
+                    || is_deref_call(reg, self.llbc)
+                    || vec_index_regular_unchecked_leaf(reg, self.llbc).is_some())
+                {
+                    return None;
+                }
+                tyref_rust_vec_item_kind(operand_tyref(call.args.first()?)?, self.llbc)?;
+                let vec_local = operand_local(call.args.first())?;
+                self.local_var
+                    .get(vec_local)?
+                    .as_ref()
+                    .map(LocalValue::link_word)
+            });
+            if from_call.is_some() {
+                return from_call;
+            }
+            cur = self.body.body().iter().find_map(|bb| {
+                bb.statements.iter().find_map(|stmt| {
+                    let Ok(StmtKind::Assign(place, rvalue)) = stmt.stmt_kind_ref() else {
+                        return None;
+                    };
+                    if place_base_local(place) != Some(cur) {
+                        return None;
+                    }
+                    assign_copy_source(rvalue)
+                })
+            })?;
+        }
     }
 
     /// Successor MIR blocks along the edges [`Self::lower_terminator`]
@@ -4283,7 +4500,7 @@ impl<'a> Lowering<'a> {
                 }
                 let merged = match entry_state[trow].take() {
                     // First edge to reach `tmir` — `flowcontext.py`
-                    // `make_next_block`, whose whole body is `newstate =
+                    // make_next_block`, whose whole body is `newstate =
                     // state.copy()` before `SpamBlock(newstate)`.
                     // `FrameState.copy` is "make a copy of this state in
                     // which all Variables are fresh" (framestate.py), and
@@ -4315,6 +4532,13 @@ impl<'a> Lowering<'a> {
                             ))
                         })?;
                         copy_agreed_concretetypes(&prev_fs, &ex, &merged);
+                        for ((a, b), dst) in
+                            prev_fs.entries.iter().zip(&ex.entries).zip(&merged.entries)
+                        {
+                            if let (Some(a), Some(b), Some(dst)) = (a, b, dst) {
+                                self.join_copied_var(a, b, dst);
+                            }
+                        }
                         let interiors = prev
                             .union_reprs_for_entries(
                                 &packed_ex,
@@ -6527,6 +6751,7 @@ impl<'a> Lowering<'a> {
                         })?
                         .one()?
                 };
+                self.stamp_declared_return(&ret);
                 self.graph.set_return(bb_id, Some(ret));
                 Ok(())
             }
@@ -7445,18 +7670,12 @@ impl<'a> Lowering<'a> {
                     let owner_is_str = self.len_shadow.iter().enumerate().any(|(owner, slot)| {
                         *slot == Some(local_idx)
                             && (self.local_holds_str_view(owner)
-                                || self.local_ty_is_str_view(owner)
-                                || self
-                                    .local_var
-                                    .get(owner)
-                                    .and_then(|entry| entry.as_ref())
-                                    .and_then(|value| value.one().ok())
-                                    .is_some())
+                                || self.local_ty_is_str_view(owner))
                     });
                     if owner_is_str {
-                        return Err(LowerError::Unsupported(
-                            "STR view joins a window".to_string(),
-                        ));
+                        return Err(LowerError::Unsupported(format!(
+                            "STR view joins a window (bb{from_bb} → bb{target_bb} local {local_idx})"
+                        )));
                     }
                     let n_locals = self.body.locals.locals.len();
                     let ty = if local_idx < n_locals {

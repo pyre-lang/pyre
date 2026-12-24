@@ -480,24 +480,27 @@ pub fn combine_starargs_wrapped(
             arguments_w.extend(args_w);
             Ok(())
         }
-        Err(e) => {
+        Err(mut e) => {
             // [3.15-spec] `_Py_Check_ArgsIterable` formats
             // "Value after * must be an iterable, not %.200s" with no
             // `object_functionstr` prefix. `raise_type_error` in
             // `argument.py` prefixes `"%s " + msg`. Evidence:
             // `lib-python/3/test/pickletester.py` `test_bad_newobj_ex_args`.
             // `raise_type_error` has `@specialize.arg(2)` and no `@jit.*`.
+            let err_slot = e.pin(&_roots);
             if e.kind == crate::PyErrorKind::TypeError
                 && !crate::baseobjspace::is_iterable(pyre_object::gc_roots::shadow_stack_get(
                     star_slot,
                 ))
             {
+                e.reload(&_roots, err_slot);
                 Err(majit_macros::split_valuefmt!(
                     type_error_oefmt_single_t(),
                     "Value after * must be an iterable, not %T",
                     pyre_object::gc_roots::shadow_stack_get(star_slot),
                 ))
             } else {
+                e.reload(&_roots, err_slot);
                 Err(e)
             }
         }

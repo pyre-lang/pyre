@@ -59,6 +59,41 @@ fn store_raw_owned_header<T>(header: *mut T, value: T) -> usize {
     header as usize
 }
 
+/// Length-prefixed object GcArray (`rlist.py` `ll_copy` source) to a
+/// residual `Vec` header the trampoline `raw_free`s.
+///
+/// Item words are pointer-sized (`PyObjectRef` is a Copy address). The
+/// formal is `GCREF` so the jitcode operand stays in the ref bank.
+#[majit_macros::dont_look_inside]
+pub fn object_gcarray_to_raw_vec_header(src: super::llmemory::GCREF) -> usize {
+    if src.is_null() {
+        return 0;
+    }
+    let base = src as *const u8;
+    let len =
+        unsafe { core::ptr::read(base.add(super::rlist::OBJECT_ITEMS_LEN_OFFSET) as *const usize) };
+    let items = unsafe { base.add(super::rlist::OBJECT_ITEMS_OFFSET) as *const usize };
+    let mut vec = Vec::with_capacity(len);
+    for i in 0..len {
+        vec.push(unsafe { items.add(i).read() });
+    }
+    write_raw_owned_header(vec)
+}
+
+/// Int-bank `Vec` residual word (`Box::into_raw` or an already-raw
+/// header) to a `write_raw_owned_header` CHAR header.
+///
+/// `ptr::read` moves the three header words; the original 24-byte shell
+/// is not freed here. The callee trampoline `raw_free`s this result.
+#[majit_macros::dont_look_inside]
+pub fn rust_vec_header_to_raw_owned(word: usize) -> usize {
+    if word == 0 {
+        return 0;
+    }
+    let vec = unsafe { core::ptr::read(word as *const Vec<usize>) };
+    write_raw_owned_header(vec)
+}
+
 /// `lltype.malloc(rffi.CCHARP.TO, size, flavor='raw', zero=True)` —
 /// `support.py` `_ll_1_raw_malloc_varsize_zero` when `TYPE.OF` is Char.
 /// `jtransform.py _rewrite_raw_malloc` keeps the `_zero` name and still

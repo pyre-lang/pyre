@@ -111,7 +111,9 @@ enum Leaf {
     /// `RootedItems::is_empty`: `len == 0` (`RootedItems::is_empty`).
     ItemsIsEmpty,
     /// `RootedItems::get`: own-slot read, offset from the set's open depth.
-    /// `take` is the same for the walk; erase refuses it (no Vec constructor).
+    /// `take` with an exact pin count is a fixed object array of those
+    /// slots (`rlist.py` `ll_newlist` / `jtransform.py` `do_fixed_newlist`).
+    /// Dynamic length stays unmodeled.
     ItemsGet,
     /// `RootedItems` drop / `drop_in_place`.
     ItemsClose,
@@ -142,6 +144,9 @@ enum Leaf {
     /// `slot_from_cached` / `shadow_stack_slot`: the slot handle. Dead once
     /// a reload answers the frame the body already holds.
     ResolveSlot,
+    /// `shadow_stack::push`: dest is the slot index, the value occupies that
+    /// slot. Distinct from `Pin`, whose dest is the value itself.
+    PushIndex,
     /// `gc_current_object_address`: dest is a copy of the argument. A jitcode
     /// already roots the live word on the jitframe gcmap, so the query is
     /// `gc_restore_root` identity (`history.py` `getkind` of the GCREF).
@@ -1708,6 +1713,9 @@ struct Plan {
     had_reload: bool,
     /// Operand a `ReloadedRoot` copies: the frame the reload was given.
     reload_src: Option<Value>,
+    /// Locals `take` retypes from a `Vec` header to `[T; N]` so intern
+    /// is `do_fixed_newlist` of a length-prefixed object GcArray.
+    retype: HashMap<usize, Value>,
 }
 
 type Refusal = Cow<'static, str>;
@@ -2050,6 +2058,22 @@ fn local_place_json(local: usize, ty: &Value) -> Value {
 
 fn assign_json(dest: Value, rvalue: Value) -> Value {
     json!({ "Assign": [dest, rvalue] })
+}
+
+/// Charon `[T; N]` type. Length is the const-generic pair
+/// `charon_array_len_to_string` reads so intern of the dest is
+/// `do_fixed_newlist` (`fixed_array_lowers_to_gcarray`).
+fn fixed_array_ty_json(elem: &Value, n: usize) -> Value {
+    json!({
+        "Array": [
+            elem,
+            [
+                {"Integer": {"Unsigned": ["Usize", n.to_string()]}},
+                {"Scalar": {"Integer": {"Unsigned": "Usize"}}}
+            ],
+            null
+        ]
+    })
 }
 
 /// The frame/root operand a reload was given, skipping a cached-slot handle.
@@ -2517,7 +2541,7 @@ fn classify_or_look_through(
     }
     // FrameAnchor ops are identities of the frame, not shadow-stack leaves.
     // Looking through a helper that still pushes the native slot would
-    // paint the call as `RawPush` / `Get` / `Close`.
+    // paint the call as `PushIndex` / `Get` / `Close`.
     if call_is_anchor_identity(call, llbc) {
         return None;
     }
@@ -3130,7 +3154,7 @@ fn classify_capture_plus_const(
 ) -> Option<SlotGetter> {
     let fd = llbc.fn_by_id(fun_id)?;
     let raw = fd.body.as_ref()?;
-    if raw.get().len() > 16 * 1024 {
+    if raw.len() > 16 * 1024 {
         return None;
     }
     let body = fd.unstructured()?;
@@ -4188,6 +4212,12 @@ impl<'a> EraseWalk<'a> {
         }
     }
 
+    fn note_retype(&mut self, local: usize, ty: Value) {
+        if let Some(plan) = self.plan.as_mut() {
+            plan.retype.insert(local, ty);
+        }
+    }
+
     /// Drop pin-count keys for a guard closed at `closed` and every set
     /// opened inside it. Nested exclusive RootScopes (`zip_two_tuple_next`)
     /// close before they merge with a sibling that never opened them;
@@ -5235,32 +5265,72 @@ fn run_erase_walk(cx: &mut EraseWalk<'_>) -> Result<(), Refusal> {
                         }
                     }
                     Leaf::ItemsGet => {
-                        // `take` has no index; the rewrite has no Vec constructor.
-                        let Some(index_op) = call.args.get(arg0) else {
-                            return Err("unmodeled-stack-op".into());
-                        };
-                        // `RootedItems::get(i)`: `i` is an offset from the
-                        // set's open depth (`gc_roots.rs` `RootedItems::get`).
-                        let rel = const_usize(index_op, llbc)
-                            .or_else(|| {
-                                operand_local(index_op)
-                                    .and_then(|l| cx.const_locals.get(&l).copied())
-                            })
-                            .ok_or("index-not-static")?;
-                        let g = guard.ok_or("get-without-guard")?;
-                        let (d, _) = cx.guard_open(g)?;
-                        let pins = cx.pin_count.get(&g).map(|p| p.count()).unwrap_or(0);
-                        if rel >= pins {
-                            return Err("get-out-of-set".into());
-                        }
-                        let slot = d.checked_add(rel).ok_or("get-above-depth")?;
-                        cx.check_slot_read(slot, false, 0, depth, lo, false)?;
-                        if cx.emit() {
-                            let ty = cx.slot_ty_at(slot).ok_or("get-before-any-pin")?;
-                            stmts.push(assign_json(
-                                dest_json.clone(),
-                                json!({ "Use": [{ "Read": local_place_json(cx.slot_local(slot), &ty) }, "Yes"] }),
-                            ));
+                        if let Some(index_op) = call.args.get(arg0) {
+                            // `RootedItems::get(i)`: `i` is an offset from the
+                            // set's open depth (`gc_roots.rs` `RootedItems::get`).
+                            let rel = const_usize(index_op, llbc)
+                                .or_else(|| {
+                                    operand_local(index_op)
+                                        .and_then(|l| cx.const_locals.get(&l).copied())
+                                })
+                                .ok_or("index-not-static")?;
+                            let g = guard.ok_or("get-without-guard")?;
+                            let (d, _) = cx.guard_open(g)?;
+                            let pins = cx.pin_count.get(&g).map(|p| p.count()).unwrap_or(0);
+                            if rel >= pins {
+                                return Err("get-out-of-set".into());
+                            }
+                            let slot = d.checked_add(rel).ok_or("get-above-depth")?;
+                            cx.check_slot_read(slot, false, 0, depth, lo, false)?;
+                            if cx.emit() {
+                                let ty = cx.slot_ty_at(slot).ok_or("get-before-any-pin")?;
+                                stmts.push(assign_json(
+                                    dest_json.clone(),
+                                    json!({ "Use": [{ "Read": local_place_json(cx.slot_local(slot), &ty) }, "Yes"] }),
+                                ));
+                            }
+                        } else {
+                            // `take` has no index. Exact pin count becomes a
+                            // fixed object array of the slot locals
+                            // (`rlist.py` `ll_newlist` / `do_fixed_newlist`).
+                            let g = guard.ok_or("get-without-guard")?;
+                            let (d, _) = cx.guard_open(g)?;
+                            let n = cx
+                                .pin_count
+                                .get(&g)
+                                .copied()
+                                .and_then(GuardPins::exact)
+                                .ok_or("items-count-not-static")?;
+                            if n == 0 {
+                                return Err("take-empty".into());
+                            }
+                            let dest_local = dest.ok_or("index-dest-projected")?;
+                            let mut operands = Vec::with_capacity(n);
+                            let mut elem_ty = None;
+                            for i in 0..n {
+                                let slot = d.checked_add(i).ok_or("get-above-depth")?;
+                                cx.check_slot_read(slot, false, 0, depth, lo, false)?;
+                                if cx.emit() {
+                                    let ty = cx.slot_ty_at(slot).ok_or("get-before-any-pin")?;
+                                    if elem_ty.is_none() {
+                                        elem_ty = Some(ty.clone());
+                                    }
+                                    operands.push(json!({
+                                        "Read": local_place_json(cx.slot_local(slot), &ty)
+                                    }));
+                                }
+                            }
+                            if cx.emit() {
+                                let elem_ty = elem_ty.ok_or("get-before-any-pin")?;
+                                let array_ty = fixed_array_ty_json(&elem_ty, n);
+                                let mut dest_place = dest_json.clone();
+                                dest_place["ty"] = array_ty.clone();
+                                stmts.push(assign_json(
+                                    dest_place,
+                                    json!({ "Aggregate": [array_ty.clone(), operands] }),
+                                ));
+                                cx.note_retype(dest_local, array_ty);
+                            }
                         }
                     }
                     Leaf::Set => {
@@ -5406,6 +5476,34 @@ fn run_erase_walk(cx: &mut EraseWalk<'_>) -> Result<(), Refusal> {
                         if cx.emit() {
                             stmts.push(assign_json(dest_json.clone(), zero_use(&dest_json["ty"])));
                         }
+                    }
+                    Leaf::PushIndex => {
+                        let value = &args_json[arg0];
+                        let ty = value
+                            .as_object()
+                            .and_then(|m| m.values().next())
+                            .and_then(|p| p.get("ty"))
+                            .cloned()
+                            .ok_or("pin-value-untyped")?;
+                        cx.ensure_slot_ty(ty.clone());
+                        cx.record_slot_ty(depth, &ty)?;
+                        if cx.emit() {
+                            let copied = copy_operand_json(value);
+                            stmts.push(assign_json(
+                                local_place_json(cx.slot_local(depth), &ty),
+                                json!({ "Use": [copied, "Yes"] }),
+                            ));
+                        }
+                        cx.bind(
+                            dest.ok_or("index-dest-projected")?,
+                            Special::Index {
+                                k: depth,
+                                relative: false,
+                                floor: 0,
+                            },
+                        )?;
+                        pin_depth(&mut depth, &mut lo, 1);
+                        cx.bump_slot_count(depth);
                     }
                     Leaf::Identity => {
                         if cx.emit() {
@@ -5575,7 +5673,6 @@ fn run_erase_walk(cx: &mut EraseWalk<'_>) -> Result<(), Refusal> {
 }
 
 /// Build the rewrite, or say why this body keeps its bracket.
-#[cfg(test)]
 fn analyze(body: &Unstructured, llbc: &Llbc) -> Result<Option<Plan>, Refusal> {
     analyze_in(body, llbc, &[], true)
 }
@@ -5790,6 +5887,7 @@ fn analyze_in(
         unreachable: Vec::new(),
         had_reload: false,
         reload_src: None,
+        retype: HashMap::new(),
     };
     let mut emit_specials = seed_specials;
     let mut getter_bbs = bit_set::BitSet::new();
@@ -7177,6 +7275,7 @@ fn independent_leaf_plan(body: &Unstructured, llbc: &Llbc, in_flight: &[u64]) ->
         unreachable: Vec::new(),
         had_reload: false,
         reload_src: None,
+        retype: HashMap::new(),
     };
     for (bb, block) in body.body().iter().enumerate() {
         let Ok(TermKind::Call { call, target, .. }) = block.term_ref(llbc) else {
@@ -7230,6 +7329,7 @@ fn independent_leaf_plan(body: &Unstructured, llbc: &Llbc, in_flight: &[u64]) ->
             | Leaf::SlotTop
             | Leaf::CacheSlot
             | Leaf::ResolveSlot
+            | Leaf::PushIndex
             | Leaf::RawPush
             | Leaf::RawGet
             | Leaf::RawPopTo
@@ -7377,8 +7477,31 @@ pub(super) fn erase_shadow_stack(
         block.statements = new;
     }
     retype_paired_guard_in_body(&mut out, llbc);
+    apply_take_dest_retype(&mut out, &plan.retype, llbc);
     init_unassigned_slot_locals(&mut out, &plan)?;
     Ok(Some(out))
+}
+
+fn apply_take_dest_retype(body: &mut Unstructured, retype: &HashMap<usize, Value>, llbc: &Llbc) {
+    if retype.is_empty() {
+        return;
+    }
+    let empty: HashSet<usize> = HashSet::new();
+    for (i, loc) in body.locals.locals.iter_mut().enumerate() {
+        if let Some(ty) = retype.get(&i) {
+            loc.ty = json_to_tyref(ty);
+        }
+    }
+    for block in body.body_mut() {
+        for stmt in &mut block.statements {
+            let mut kind = stmt.kind_value().clone();
+            rewrite_places_in_value(&mut kind, retype, &empty, llbc);
+            stmt.set_kind(kind);
+        }
+        let mut term = block.terminator.kind_value().clone();
+        rewrite_places_in_value(&mut term, retype, &empty, llbc);
+        block.set_terminator_kind(term);
+    }
 }
 
 fn ty_ref_json(ty: &TyRef) -> Value {
@@ -8062,7 +8185,10 @@ pub(super) fn body_packages_leftover_index_in_returned_guard(
         let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc) else {
             continue;
         };
-        if !matches!(classify_call(call, llbc), Some((Leaf::RawPush, false))) {
+        if !matches!(
+            classify_call(call, llbc),
+            Some((Leaf::PushIndex | Leaf::RawPush, false))
+        ) {
             continue;
         }
         if let Some(dest) = place_local(&call.dest) {
@@ -9025,6 +9151,13 @@ fn stack_walk(
                                 }
                             }
                             Leaf::Pin | Leaf::ItemsPush => depth = depth.add(1),
+                            Leaf::PushIndex => {
+                                saw_open = true;
+                                if let Some(dest) = place_local(&call.dest) {
+                                    indices.insert(dest, depth);
+                                }
+                                depth = depth.add(1);
+                            }
                             Leaf::Publish => {
                                 let slice = call.args.get(arg0).and_then(operand_local);
                                 if let Some(n) = resolve_published_array_len(block, slice) {
@@ -14414,6 +14547,42 @@ mod tests {
         })
     }
 
+    fn array_ty(elem: &Value, n: u64) -> Value {
+        json!({
+            "Array": [
+                elem,
+                [
+                    {"Integer": {"Unsigned": ["Usize", n.to_string()]}},
+                    {"Scalar": {"Integer": {"Unsigned": "Usize"}}}
+                ],
+                null
+            ]
+        })
+    }
+
+    fn assign_array_of_locals(body: &Unstructured, dest: u64, srcs: &[u64]) -> bool {
+        body.body().iter().any(|bb| {
+            bb.statements.iter().any(|st| {
+                let assign = &st.kind_value()["Assign"];
+                if assign[0]["kind"].get("Local") != Some(&json!(dest)) {
+                    return false;
+                }
+                let Some(ops) = assign[1].get("Aggregate").and_then(|a| a.get(1)) else {
+                    return false;
+                };
+                let Some(ops) = ops.as_array() else {
+                    return false;
+                };
+                if ops.len() != srcs.len() {
+                    return false;
+                }
+                ops.iter().zip(srcs.iter()).all(|(op, src)| {
+                    op.get("Read").and_then(|p| p["kind"].get("Local")) == Some(&json!(src))
+                })
+            })
+        })
+    }
+
     fn assign_uses_const_lit(body: &Unstructured, dest: u64, lit: &Value) -> bool {
         body.body().iter().any(|bb| {
             bb.statements.iter().any(|st| {
@@ -14899,14 +15068,15 @@ mod tests {
         }
     }
 
-    /// `RootedItems::take` is Unmodeled: new → push → take → drop keeps the
-    /// bracket.
+    /// `RootedItems::take` of an exact pin count is `ll_newlist` of the
+    /// slot locals: new → push(a) → take → drop erases the bracket.
     #[test]
-    fn rooted_items_take_keeps_the_bracket() {
+    fn rooted_items_take_erases_to_slot_array() {
         let items = rooted_items_adt();
         let items_ref = rooted_items_ref();
         let value = value_ty();
         let unit = unit_ty();
+        let taken = array_ty(&value, 1);
         let copy = |i: u64, ty: &Value| json!({"Read": place_ty(i, ty)});
         let mv = |i: u64, ty: &Value| json!({"Move": place_ty(i, ty)});
         let borrow = stmt(json!({
@@ -14925,7 +15095,7 @@ mod tests {
                     local_ty(2, items_ref.clone()),
                     local_ty(3, value.clone()),
                     local_ty(4, unit.clone()),
-                    local_ty(5, unit.clone())
+                    local_ty(5, taken.clone())
                 ]
             },
             "body": [
@@ -14945,7 +15115,7 @@ mod tests {
                     call_term(
                         4,
                         vec![copy(2, &items_ref)],
-                        place_ty(5, &unit),
+                        place_ty(5, &taken),
                         3,
                         5
                     )
@@ -14958,21 +15128,24 @@ mod tests {
         let llbc = rooted_items_llbc(unstructured);
         let fd = llbc.fn_by_id(5).expect("subject");
         let body = fd.unstructured().expect("stripped body");
-        match erase_shadow_stack(fd, &body, &llbc) {
-            Err(reason) if reason == "unmodeled-stack-op" => {}
-            Ok(Some(_)) => panic!("take should refuse the rewrite, not erase the bracket"),
-            Ok(None) => panic!("take should refuse the rewrite, not skip it as no bracket"),
-            Err(reason) => panic!("expected unmodeled-stack-op, got {reason}"),
-        }
-        let kept = erase_or_keep(fd, body, &llbc, &|_| false);
-        let paths = rooted_items_call_paths(&kept, &llbc);
+        let erased = match erase_shadow_stack(fd, &body, &llbc) {
+            Ok(Some(erased)) => erased,
+            Ok(None) => panic!("expected accepted erase, got no bracket"),
+            Err(reason) => panic!("expected accepted erase, got {reason}"),
+        };
         assert!(
-            paths.iter().any(|p| p.ends_with("::take")),
-            "unerased body should still call RootedItems::take, got {paths:?}"
+            rooted_items_call_paths(&erased, &llbc).is_empty(),
+            "erased body still calls RootedItems::*: {:?}",
+            rooted_items_call_paths(&erased, &llbc)
+        );
+        // 6 original locals; slot 0 is local 6 (from `a`).
+        assert!(
+            assign_copies_local(&erased, 6, 3),
+            "push(a) should write slot 0 from a"
         );
         assert!(
-            paths.iter().any(|p| p.ends_with("::new")),
-            "unerased body should still call RootedItems::new, got {paths:?}"
+            assign_array_of_locals(&erased, 5, &[6]),
+            "take should assign dest from the pinned slot locals"
         );
     }
 

@@ -19,7 +19,7 @@ use pyre_interpreter::{
     decode_instruction_forward_packed, decode_instruction_forward_pc, execute_opcode_step,
 };
 use pyre_interpreter::{locals_w, locals_w_mut};
-use pyre_object::gc_roots;
+use pyre_object::{PyObjectRef, gc_roots};
 use std::cell::{Cell, RefCell, UnsafeCell};
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
@@ -28,7 +28,7 @@ use majit_backend::Backend;
 use majit_gc::GcAllocator;
 use majit_gc::trace::{GcTypeKey, TypeInfo};
 use majit_ir::operand::Operand;
-use majit_ir::{Type, Value};
+use majit_ir::{OpRef, Type, Value};
 use majit_metainterp::blackhole::ExceptionState;
 use majit_metainterp::jit_env::{env_var, env_var_os};
 use majit_metainterp::warmstate::FunctionEntryStep;
@@ -336,7 +336,7 @@ impl PortalPycodeRoot {
 struct FrameView;
 
 impl FrameView {
-    #[inline]
+    #[inline(always)]
     fn reload(frame: *mut PyFrame) -> *mut PyFrame {
         gc_roots::reload_top_root(frame as pyre_object::PyObjectRef) as *mut PyFrame
     }
@@ -6070,6 +6070,15 @@ fn build_gc() -> Box<MiniMarkGC> {
     );
     pyre_object::rweakvaldict::WEAKDICT_GC_TYPE_ID_CELL.set(weakdict_tid);
     pyre_object::rweakvaldict::set_weakdict_gc_type_id(weakdict_tid);
+    // RaiseCause is a plain GC object (`GcType`). Both fields are GC
+    // references; `Option<PyError>` is two words, so the custom trace
+    // visits `w_cause` and the PyError word inside `invalid`. Absolute tail
+    // so no hardcoded / `#[pyre_class(type_id = N)]` id moves.
+    let raise_cause_tid = gc.register_type(TypeInfo::with_custom_trace(
+        std::mem::size_of::<pyre_interpreter::eval::RaiseCause>(),
+        pyre_interpreter::eval::raise_cause_trace,
+    ));
+    pyre_interpreter::eval::RAISE_CAUSE_GC_TYPE_ID.set(raise_cause_tid);
     // ExecutionContext is a plain GC object (`GcType`), not a PyObject
     // subclass. Custom trace visits every GC slot it owns; the destructor
     // runs drop glue for Vec/RefCell/quasi-immut watchers. After weakdict
@@ -6877,13 +6886,7 @@ static PORTAL_MAINJITCODE: std::sync::OnceLock<Option<std::sync::Arc<majit_metai
 
 fn load_portal_mainjitcode() -> Option<std::sync::Arc<majit_metainterp::JitCode>> {
     PORTAL_MAINJITCODE
-        .get_or_init(|| {
-            pyre_jit_trace::jitcode_runtime::portal_jitcode().map(|canonical| {
-                std::sync::Arc::new(majit_metainterp::JitCode::from_canonical(
-                    (*canonical).clone(),
-                ))
-            })
-        })
+        .get_or_init(pyre_jit_trace::jitcode_runtime::new_portal_metainterp_jitcode)
         .clone()
 }
 
@@ -6955,6 +6958,44 @@ novable_portal_mainjitcode_loader!(
 
 fn build_jit_driver_pair() -> JitDriverPair {
     crate::call_jit::publish_pyre_host_hooks();
+    // Addresses of the current-exception accessors the portal interpret
+    // records as frame-state reads and writes.
+    {
+        majit_metainterp::register_exception_trace_residual(
+            majit_metainterp::ExceptionTraceResidual {
+                load_global_fnaddrs: Vec::new(),
+                emit_load_global_exc:
+                    pyre_jit_trace::helpers::portal_try_fold_load_global_exc_class,
+                get_current_exception_fnaddrs: {
+                    let mut addrs: Vec<i64> = pyre_interpreter::jit_trace_fnaddrs()
+                        .into_iter()
+                        .filter_map(|(name, addr)| {
+                            name.contains("get_current_exception").then_some(addr)
+                        })
+                        .collect();
+                    addrs.push(pyre_interpreter::eval::get_current_exception as *const () as i64);
+                    addrs.push(crate::call_jit::bh_get_current_exception as *const () as i64);
+                    addrs
+                },
+                set_current_exception_fnaddrs: {
+                    let mut addrs: Vec<i64> = pyre_interpreter::jit_trace_fnaddrs()
+                        .into_iter()
+                        .filter_map(|(name, addr)| {
+                            name.contains("set_current_exception").then_some(addr)
+                        })
+                        .collect();
+                    addrs.push(pyre_interpreter::eval::set_current_exception as *const () as i64);
+                    addrs.push(crate::call_jit::bh_set_current_exception as *const () as i64);
+                    addrs
+                },
+                emit_get_current_exception:
+                    pyre_jit_trace::helpers::portal_emit_get_current_exception,
+                emit_set_current_exception:
+                    pyre_jit_trace::helpers::portal_emit_set_current_exception,
+                current_ec_ptr: || pyre_interpreter::call::getexecutioncontext() as i64,
+            },
+        );
+    }
     // `warmspot.py` `WarmRunnerDesc.make_virtualizable_infos` builds this
     // before the entry function and `finish_setup`.
     let info = build_pyframe_virtualizable_info();
@@ -7343,6 +7384,10 @@ fn build_jit_driver_pair() -> JitDriverPair {
                 .ensure_oopspec_callinfo(oopspec, descr, func, name);
         }
     }
+    // Codewriter rows (`jtransform.py _handle_oopspec_call` →
+    // `callinfocollection.add`). The seeded `OS_STR_CONCAT` and `OS_STREQ_*`
+    // rows stay: `ensure_oopspec_callinfo` does not replace an existing row.
+    install_build_callinfo_rows(d.meta_interp_mut());
     // rlib/jit.py set_user_param — the translation-time `--jit STR`
     // option's analog. `PYRE_JIT="vec_all=1"` opts vectorization in the
     // PyPy way (parameter; the defaults stay off). `PYRE_JIT=0` keeps its
@@ -7385,6 +7430,38 @@ fn build_jit_driver_pair() -> JitDriverPair {
     // driver template until the first attempt.
     d.release_thread_attempts();
     (d, info)
+}
+
+fn install_build_callinfo_rows<M: Clone>(meta: &mut majit_metainterp::MetaInterp<M>) {
+    let bindings = pyre_interpreter::jit_trace_fnaddrs();
+    for row in pyre_jit_trace::jitcode_runtime::callinfo_rows() {
+        let mut owned_path = None;
+        if let Some(path) = pyre_jit_trace::runtime_fnaddr_patch::symbolic_fnaddr_path(row.func) {
+            owned_path = Some(vec![(row.func, path.to_string())]);
+        }
+        let paths: &[(i64, String)] = owned_path.as_deref().unwrap_or(&[]);
+        let symbolic = majit_metainterp::jitcode::EmbeddedJitCodeTable::rebound_symbolic_fnaddr(
+            row.func, paths, &bindings,
+        );
+        let func = if symbolic != row.func {
+            symbolic
+        } else {
+            pyre_jit_trace::jitcode_runtime::rebind_build_fnaddr(row.func)
+        };
+        let descr = pyre_jit_trace::jitcode_runtime::descr_ref_at(row.descr_index as usize)
+            .unwrap_or_else(|| {
+                panic!(
+                    "callinfo descr index {} is outside Assembler.descrs",
+                    row.descr_index
+                )
+            });
+        meta.ensure_oopspec_callinfo(
+            row.oopspecindex,
+            descr,
+            func as u64,
+            &format!("{:?}", row.oopspecindex),
+        );
+    }
 }
 
 /// After `write_from_resume_data_partial` copies every
@@ -8019,6 +8096,11 @@ impl PyPyJitDriver {
         let next_instr = skip_caches(code, next_instr);
         let env = PyreEnv;
         let (driver, info) = driver_pair();
+        // Native warm entry (`jtransform.py` `handle_jit_marker__can_enter_jit`
+        // aliases to `loop_header`). Residual re-entry while an outer attempt
+        // is live still ticks other greenkeys (`warmstate.py
+        // maybe_compile_and_run`); `NestedTraceGuard` parks that attempt if
+        // this key fires (`bound_reached`).
         let green_key_hash = make_green_key(pycode_root.get(), next_instr, is_being_profiled);
         let resolved = driver.resolve_jit_cell(
             green_key_hash,
@@ -8038,7 +8120,7 @@ impl PyPyJitDriver {
             let mut frame_root = FrameRoot::new(frame);
             let matched_cell = Some(resolved.clone());
             let green_key = resolved.cell_key().unwrap_or(green_key_hash);
-            if let Some(result) = portal_metatrace_maybe(
+            if portal_metatrace_maybe(
                 driver,
                 info,
                 &env,
@@ -8046,8 +8128,8 @@ impl PyPyJitDriver {
                 matched_cell,
                 next_instr,
                 frame_root.frame() as *mut PyFrame,
+                ec,
             ) {
-                set_pending_loop_exit(ec, result);
                 portal_diag_bump(1);
                 return true;
             }
@@ -9004,6 +9086,7 @@ static PORTAL_METATRACE_SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::
 
 struct PortalMetatraceSym {
     header_pc: usize,
+    redboxes: Vec<(OpRef, Type)>,
 }
 
 impl majit_metainterp::JitCodeSym for PortalMetatraceSym {
@@ -9013,6 +9096,26 @@ impl majit_metainterp::JitCodeSym for PortalMetatraceSym {
 
     fn loop_header_pc(&self) -> usize {
         self.header_pc
+    }
+
+    fn set_redboxes(&mut self, redboxes: &[(OpRef, Type)]) {
+        // pyjitpl.py `opimpl_jit_merge_point` → `reached_loop_header(greenboxes, redboxes)`.
+        self.redboxes = redboxes.to_vec();
+    }
+
+    fn loop_carried_boxes(&self, vable_boxes: &[(OpRef, Type)]) -> Option<Vec<(OpRef, Type)>> {
+        // pyjitpl.py `reached_loop_header`:
+        //   live_arg_boxes = greenboxes + redboxes
+        //   live_arg_boxes += self.virtualizable_boxes
+        //   live_arg_boxes.pop()
+        // `compile_loop` slices greens (`original_boxes[num_green_args:]`),
+        // so the LABEL/JUMP are reds plus every virtualizable field except
+        // the trailing identity. Same list `collect_jump_args_with_boxes`
+        // builds for the close.
+        let mut boxes = self.redboxes.clone();
+        let n = vable_boxes.len().saturating_sub(1);
+        boxes.extend_from_slice(&vable_boxes[..n]);
+        if boxes.is_empty() { None } else { Some(boxes) }
     }
 }
 
@@ -9136,7 +9239,8 @@ fn portal_metatrace_maybe(
     matched_cell: Option<majit_metainterp::warmstate::ResolvedJitCell>,
     next_instr: usize,
     frame: *mut PyFrame,
-) -> Option<LoopResult> {
+    ec: *const PyExecutionContext,
+) -> bool {
     if portal_metatrace_enabled()
         && PORTAL_METATRACE_SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             >= portal_metatrace_skip()
@@ -9150,9 +9254,10 @@ fn portal_metatrace_maybe(
             matched_cell,
             next_instr,
             frame,
+            ec,
         )
     } else {
-        None
+        false
     }
 }
 
@@ -9167,7 +9272,8 @@ fn drive_portal_metatrace(
     matched_cell: Option<majit_metainterp::warmstate::ResolvedJitCell>,
     loop_header_pc: usize,
     frame: *mut PyFrame,
-) -> Option<LoopResult> {
+    ec_pending: *const PyExecutionContext,
+) -> bool {
     use majit_metainterp::jitexc::JitException;
     use majit_metainterp::{JitArgKind, TraceAction};
 
@@ -9181,7 +9287,7 @@ fn drive_portal_metatrace(
         .and_then(|r| r.cell.as_ref())
         .is_some_and(|cell| cell.is_tracing())
     {
-        return None;
+        return false;
     }
     // `FrameView::reload` reads the TOP shadow-stack entry. Pin the frame
     // in its own slot before `PortalPycodeRoot` pushes `W_Code` above it.
@@ -9201,7 +9307,7 @@ fn drive_portal_metatrace(
         &majit_ir::PYPYJIT_GREEN_TYPES,
         &reds,
     ) {
-        return None;
+        return false;
     }
     // warmstate.py bound_reached: a nested MetaInterp run parks the outer
     // attempt (history, framestack, heapcache, portal_call_depth, WalkSession
@@ -9253,7 +9359,7 @@ fn drive_portal_metatrace(
         matched_cell,
     );
     if !driver.is_tracing() {
-        return None;
+        return false;
     }
     driver.arm_close_on_drop();
     let meta = driver.meta_interp_mut();
@@ -9285,7 +9391,13 @@ fn drive_portal_metatrace(
     // `gctypelayout.py encode_type_shapes_now` closes `type_info_group`
     // at translation. Close before the portal walk reads it.
     majit_gc::ensure_type_registry_closed();
-    let action = meta.interpret(&mut PortalMetatraceSym { header_pc }, loop_header_pc);
+    let action = meta.interpret(
+        &mut PortalMetatraceSym {
+            header_pc,
+            redboxes: Vec::new(),
+        },
+        loop_header_pc,
+    );
     let depth = meta.framestack.len();
     let top = meta.framestack.frames.last();
     eprintln!(
@@ -9325,7 +9437,8 @@ fn drive_portal_metatrace(
                 let err = portal_error_from_exc_ref(word)
                     .expect("ExitFrameWithExceptionRef carries a live exception");
                 meta.finish_trace_live();
-                return Some(LoopResult::Done(Err(err)));
+                set_pending_loop_exit(ec_pending, LoopResult::Done(Err(err)));
+                return true;
             }
             let value = {
                 let ctx = meta.trace_ctx().unwrap();
@@ -9360,10 +9473,15 @@ fn drive_portal_metatrace(
             if let Some(pc) = green_pc_position(args.green_int[0]) {
                 unsafe { &mut *resumed }.set_last_instr_from_next_instr(pc);
             }
-            Some(LoopResult::ContinueRunningNormally)
+            set_pending_loop_exit(ec_pending, LoopResult::ContinueRunningNormally);
+            true
         }
         JitException::DoneWithThisFrameRef(value) => {
-            Some(LoopResult::Done(Ok(value.0 as pyre_object::PyObjectRef)))
+            set_pending_loop_exit(
+                ec_pending,
+                LoopResult::Done(Ok(value.0 as pyre_object::PyObjectRef)),
+            );
+            true
         }
         JitException::ExitFrameWithExceptionRef(value) => {
             // `BlackholeInterpreter.handle_exception_in_frame` already
@@ -9371,10 +9489,12 @@ fn drive_portal_metatrace(
             // (`codewriter.rs` `catch_for_pc` from the Python exception
             // table). A hit jumped to the except landing; this leftover is
             // uncaught in this frame (`warmspot.py handle_jitexception`).
-            Some(LoopResult::Done(Err(portal_error_from_exc_ref(
-                value.0 as i64,
-            )
-            .expect("ExitFrameWithExceptionRef carries a live exception"))))
+            set_pending_loop_exit(
+                ec_pending,
+                LoopResult::Done(Err(portal_error_from_exc_ref(value.0 as i64)
+                    .expect("ExitFrameWithExceptionRef carries a live exception"))),
+            );
+            true
         }
         other => panic!("incomplete portal blackhole continuation: {other:?}"),
     }
@@ -12580,6 +12700,36 @@ fn cancel_drain_tracing(
     Some(run_blackhole_interp_to_cancel_tracing(meta, stb))
 }
 
+/// `warmspot.py handle_jitexception` `ContinueRunningNormally` →
+/// `portal_ptr(*args)` for `_do_extend_jitdriver`.
+///
+/// Extracted reds are `save_point`, `root_base`, `items_slot`, `count`
+/// (`jd3_live_values_at`). Re-entering the portal re-reads
+/// `type(w_list.strategy)` at the merge point. Continuing the assembler
+/// token the door entered would keep the starting greens.
+fn list_extend_portal_ptr_from_reds(
+    red_int: &[i64],
+    greenkey: pyre_object::PyObjectRef,
+) -> Option<Result<i64, pyre_interpreter::error::PyError>> {
+    let root_base = red_int.get(1).copied()? as usize;
+    let list_slot = red_int.get(2).copied()? as usize;
+    let count = red_int.get(3).copied()?;
+    let greenkey = if greenkey.is_null() {
+        pyre_object::gc_roots::shadow_stack_get(root_base + 2)
+    } else {
+        greenkey
+    };
+    let w_iterator = pyre_object::gc_roots::shadow_stack_get(root_base);
+    let w_list = pyre_object::gc_roots::shadow_stack_get(list_slot);
+    if greenkey.is_null() || w_iterator.is_null() || w_list.is_null() {
+        return None;
+    }
+    Some(
+        pyre_interpreter::type_methods::list_extend_portal(greenkey, w_iterator, w_list)
+            .map(|n| count + n),
+    )
+}
+
 /// Drive one jd3 trace of `list_extend_portal`. Residuals run on the live
 /// iterator and list, `CloseLoop` compiles, `RunCompiled` enters.
 /// A compiled finish returns `DoneWithThisFrameInt`
@@ -12686,6 +12836,10 @@ fn drive_list_extend_trace(
         // Compiled FINISH / bridge `Finished` close `list_extend_portal`
         // `_roots` (`root_scope_close_word`). Guard exits leave it open.
         let mut portal_scope_open = true;
+        // `warmspot.py handle_jitexception` `ContinueRunningNormally`
+        // re-enters `portal_ptr`; do not `continue` this assembler's token.
+        let mut crn_red_int: Option<Vec<i64>> = None;
+        let mut crn_greenkey = pyre_object::PY_NULL;
         loop {
             let Some((
                 is_finish,
@@ -12780,20 +12934,17 @@ fn drive_list_extend_trace(
             ) {
                 Some(crate::call_jit::BridgeResolution::CompiledContinueLive(live)) => {
                     // `warmspot.py` `handle_jitexception` / `jitexc.py`
-                    // `ContinueRunningNormally`: the portal re-enters with
-                    // the reds the exception carries.
-                    if let Some(root_base) = live.iter().find_map(|v| match v {
-                        majit_ir::Value::Int(i) => Some(*i),
-                        _ => None,
-                    }) {
-                        if let Some(count) = live.get(3).and_then(|v| match *v {
-                            majit_ir::Value::Int(i) => Some(i),
+                    // `ContinueRunningNormally`: `portal_ptr(*args)`.
+                    let reds: Vec<i64> = live
+                        .iter()
+                        .filter_map(|v| match v {
+                            majit_ir::Value::Int(i) => Some(*i),
                             _ => None,
-                        }) {
-                            live_values =
-                                pyre_jit_trace::extend_state::jd3_live_values_at(root_base, count);
-                            continue;
-                        }
+                        })
+                        .collect();
+                    if reds.len() >= 4 {
+                        crn_red_int = Some(reds);
+                        break;
                     }
                 }
                 Some(crate::call_jit::BridgeResolution::Finished(cv)) => {
@@ -12844,18 +12995,18 @@ fn drive_list_extend_trace(
             match bh {
                 crate::call_jit::BlackholeResult::ContinueRunningNormally {
                     red_int,
+                    green_ref,
                     red_ref: _,
                     red_float: _,
                     ..
                 } => {
                     // `warmspot.py` `handle_jitexception` / `jitexc.py`
-                    // `ContinueRunningNormally`: the portal re-enters with
-                    // the reds the exception carries.
-                    if let (Some(&root_base), Some(&count)) = (red_int.first(), red_int.get(3)) {
-                        live_values =
-                            pyre_jit_trace::extend_state::jd3_live_values_at(root_base, count);
+                    // `ContinueRunningNormally`: `portal_ptr(*args)`.
+                    if red_int.len() >= 4 {
+                        crn_greenkey = green_ref.first().copied().unwrap_or(pyre_object::PY_NULL);
+                        crn_red_int = Some(red_int);
                     }
-                    continue;
+                    break;
                 }
                 crate::call_jit::BlackholeResult::ExitFrameWithExceptionRef(err) => {
                     let (stop, err) = err.matches_stop_iteration_keep();
@@ -12878,6 +13029,23 @@ fn drive_list_extend_trace(
                 }
                 crate::call_jit::BlackholeResult::BailToInterpreter => break,
             }
+        }
+        if let Some(reds) = crn_red_int.take() {
+            if let Err(err) = pyre_interpreter::stack_check::drain_jit_pending_exception() {
+                let (stop, err) = err.matches_stop_iteration_keep();
+                if !stop {
+                    drop(driver);
+                    return Some(Err(err));
+                }
+            }
+            crate::call_jit::drain_backend_jit_exc();
+            driver.clear_exception();
+            crate::call_jit::clear_residual_call_exception();
+            majit_metainterp::blackhole::GUARD_EXC_VALUE.with(|c| c.set(0));
+            pyre_interpreter::eval::set_in_flight_exception(pyre_object::PY_NULL);
+            pyre_interpreter::call::clear_call_error();
+            drop(driver);
+            return list_extend_portal_ptr_from_reds(&reds, crn_greenkey);
         }
         if let Err(err) = pyre_interpreter::stack_check::drain_jit_pending_exception() {
             let (stop, err) = err.matches_stop_iteration_keep();
@@ -15634,24 +15802,17 @@ enum PortalLeaveOwner {
 /// `register_external` way so the portal graphs do not getattr `value`
 /// off the interned `PyErrorObject`.
 #[majit_macros::dont_look_inside]
-fn pin_pending_pyerror(
-    result: &mut PyResult,
-    roots: &pyre_object::gc_roots::RootScope,
-) -> Option<usize> {
+fn pin_pending_pyerror(result: &mut PyResult) -> Option<usize> {
     match result {
-        Err(err) => Some(err.pin(roots)),
+        Err(err) => Some(err.pin_slot()),
         Ok(_) => None,
     }
 }
 
 #[majit_macros::dont_look_inside]
-fn reload_pending_pyerror(
-    result: &mut PyResult,
-    roots: &pyre_object::gc_roots::RootScope,
-    slot: usize,
-) {
+fn reload_pending_pyerror(result: &mut PyResult, slot: usize) {
     if let Err(err) = result {
-        err.reload(roots, slot);
+        err.reload_slot(slot);
     }
 }
 
@@ -15688,7 +15849,7 @@ fn portal_return_trace_then_leave(
             // the outer `finally`; `shadowstack.py` `push_roots` roots it
             // across `ExecutionContext.leave`.
             let mut pending = Err(err);
-            let slot = pin_pending_pyerror(&mut pending, &roots);
+            let slot = pin_pending_pyerror(&mut pending);
             let leave_result = unsafe {
                 (*ec).leave(
                     frame_root.frame() as *mut PyFrame,
@@ -15697,7 +15858,7 @@ fn portal_return_trace_then_leave(
                 )
             };
             if let Some(base) = slot {
-                reload_pending_pyerror(&mut pending, &roots, base);
+                reload_pending_pyerror(&mut pending, base);
             }
             match leave_result {
                 Err(leave_err) => Err(leave_err),
@@ -15803,13 +15964,13 @@ fn portal_activation_return_trace(
         let exit_slot = roots.base();
         let exit = roots.pin_root(*w_exitvalue);
         let err_slot = match &mut result {
-            Err(err) => Some(err.pin(&roots)),
+            Err(err) => Some(err.pin_slot()),
             Ok(_) => None,
         };
         let trace = unsafe { (*ec).return_trace(frame_root.frame() as *mut PyFrame, exit) };
         *w_exitvalue = roots.get(exit_slot);
         if let (Err(err), Some(base)) = (&mut result, err_slot) {
-            err.reload(&roots, base);
+            err.reload_slot(base);
         }
         trace
     };
@@ -15846,7 +16007,7 @@ fn portal_activation_leave(
             *value = exit;
         }
         let err_slot = match &mut outer_result {
-            Err(err) => Some(err.pin(&roots)),
+            Err(err) => Some(err.pin_slot()),
             Ok(_) => None,
         };
         let left = match leave_owner {
@@ -15862,7 +16023,7 @@ fn portal_activation_leave(
             },
         };
         if let (Err(err), Some(base)) = (&mut outer_result, err_slot) {
-            err.reload(&roots, base);
+            err.reload_slot(base);
         }
         left
     };
@@ -16068,7 +16229,7 @@ pub extern "C" fn ll_generatorentry_portal_runner_shim(
             crate::call_jit::clear_residual_call_exception();
             result as i64
         }
-        Err(mut err) => {
+        Err(err) => {
             // `GUARD_NO_EXCEPTION` after `CALL_ASSEMBLER` reads the backend
             // exception cells (`publish_residual_call_exception`). Parking
             // only in the interpreter pending slot leaves that guard green
@@ -16296,7 +16457,8 @@ pub extern "C" fn ll_list_extend_portal_runner_shim(
     list_slot: i64,
     count: i64,
 ) -> i64 {
-    // `warmspot.py ll_portal_runner` takes the split portal's greens and reds.
+    // `warmspot.py ll_portal_runner` takes the split portal's greens and reds
+    // in extracted merge-point order: save_point, root_base, items_slot, count.
     let w_iterator = pyre_object::gc_roots::shadow_stack_get(root_base as usize);
     let w_list = pyre_object::gc_roots::shadow_stack_get(list_slot as usize);
     pyre_interpreter::jit_word_adapter::JitWordRet::into_reg(
@@ -16304,9 +16466,7 @@ pub extern "C" fn ll_list_extend_portal_runner_shim(
     )
 }
 
-/// `warmspot.py handle_jitexception` reconstructs each red from its
-/// declared bank index. These split portals carry RootScope.save_point
-/// before root_base; a surrounding root scope may make the two different.
+/// list_extend, filter and unpack_into reds: `[save_point, root_base, slot, ..]`.
 fn novable_portal_root_base(red_int: &[i64]) -> usize {
     red_int.get(1).copied().expect("portal root_base red") as usize
 }
@@ -16314,7 +16474,7 @@ fn novable_portal_root_base(red_int: &[i64]) -> usize {
 /// `warmspot.py handle_jitexception` for `_do_extend_jitdriver`.
 ///
 /// Greens are `strategy_type` (Int) and `greenkey` (Ref). Extracted reds
-/// are `root_base`, `items_slot`, `i`, and the `RootScope` cell. Reload the
+/// are `save_point`, `root_base`, `items_slot`, and `i`. Reload the
 /// pinned iterator and list the portal function still takes.
 fn list_extend_portal_runner(
     exc: &majit_metainterp::jitexc::JitException,
@@ -16381,11 +16541,12 @@ pub extern "C" fn ll_filter_portal_runner_shim(
     greenkey: pyre_object::PyObjectRef,
     _save_point: i64,
     root_base: i64,
-    _pred_slot: i64,
+    pred_slot: i64,
 ) -> i64 {
-    // `warmspot.py ll_portal_runner` takes the split portal's greens and reds.
+    // `warmspot.py ll_portal_runner` takes the split portal's greens and reds
+    // in extracted merge-point order: save_point, root_base, pred_slot.
     let w_iterable = pyre_object::gc_roots::shadow_stack_get(root_base as usize);
-    let w_predicate = pyre_object::gc_roots::shadow_stack_get(root_base as usize + 1);
+    let w_predicate = pyre_object::gc_roots::shadow_stack_get(pred_slot as usize);
     pyre_interpreter::jit_word_adapter::JitWordRet::into_reg(filter_ll_portal_runner(
         reverse,
         callable_greenkey,
@@ -16398,7 +16559,7 @@ pub extern "C" fn ll_filter_portal_runner_shim(
 /// `warmspot.py handle_jitexception` for `filter_jitdriver`.
 ///
 /// Greens are `reverse` (Int), `callable_greenkey` (Ref), `greenkey` (Ref).
-/// Extracted reds are `root_base`, `pred_slot`, and the `RootScope` cell.
+/// Extracted reds are `save_point`, `root_base`, and `pred_slot`.
 /// Reload the pinned iterator and predicate the portal function still takes.
 fn filter_portal_runner(
     exc: &majit_metainterp::jitexc::JitException,
@@ -16417,8 +16578,9 @@ fn filter_portal_runner(
         args.green_ref.first().copied().unwrap_or(0) as pyre_object::PyObjectRef;
     let greenkey = args.green_ref.get(1).copied().unwrap_or(0) as pyre_object::PyObjectRef;
     let root_base = novable_portal_root_base(&args.red_int);
+    let pred_slot = args.red_int.get(2).copied().unwrap_or(0) as usize;
     let w_iterable = pyre_object::gc_roots::shadow_stack_get(root_base);
-    let w_predicate = pyre_object::gc_roots::shadow_stack_get(root_base + 1);
+    let w_predicate = pyre_object::gc_roots::shadow_stack_get(pred_slot);
     assert!(
         !greenkey.is_null() && !w_iterable.is_null(),
         "filter portal runner: ContinueRunningNormally missing extracted reds \
@@ -16459,7 +16621,8 @@ pub extern "C" fn ll_unpack_into_w_portal_runner_shim(
     root_base: i64,
     _list_slot: i64,
 ) -> i64 {
-    // `warmspot.py ll_portal_runner` takes the split portal's greens and reds.
+    // `warmspot.py ll_portal_runner` takes the split portal's greens and reds
+    // in extracted merge-point order: save_point, root_base, list_slot.
     let w_gen = pyre_object::gc_roots::shadow_stack_get(root_base as usize);
     let w_list = pyre_object::gc_roots::shadow_stack_get(root_base as usize + 1);
     pyre_interpreter::jit_word_adapter::JitWordRet::into_reg(unpack_into_w_ll_portal_runner(
@@ -16470,8 +16633,8 @@ pub extern "C" fn ll_unpack_into_w_portal_runner_shim(
 
 /// `warmspot.py handle_jitexception` for `unpack_into`.
 ///
-/// Greens are `pycode` (Ref). Extracted reds are `root_base`, `list_slot`,
-/// and the `RootScope` cell. Reload the pinned generator and list the
+/// Greens are `pycode` (Ref). Extracted reds are `save_point`, `root_base`,
+/// and `list_slot`. Reload the pinned generator and list the
 /// portal function still takes.
 fn unpack_into_w_portal_runner(
     exc: &majit_metainterp::jitexc::JitException,
@@ -17001,7 +17164,6 @@ fn deliver_exit_frame_exception(
     // pc write and for the resumed interpretation, which would otherwise pin
     // the dead address into `handle_jitexception`'s own root.
     let mut frame_root = FrameRoot::new(frame);
-    let mut handler_instr = frame_root.frame().next_instr();
     let refused = !screen_exit_frame_delivery(frame_root.frame() as *mut PyFrame, &mut err);
     if exit_frame_diag_enabled() {
         report_exit_frame_delivery("deliver", frame_root.frame(), refused);
@@ -17013,10 +17175,11 @@ fn deliver_exit_frame_exception(
         frame_root.frame().set_frame_finished_execution(true);
         return Err(err);
     }
-    if pyre_interpreter::eval::handle_exception(frame_root.frame(), &mut err, &mut handler_instr) {
+    let handler_instr = pyre_interpreter::eval::handle_exception(frame_root.frame(), &mut err);
+    if handler_instr >= 0 {
         frame_root
             .frame()
-            .set_last_instr_from_next_instr(handler_instr);
+            .set_last_instr_from_next_instr(handler_instr as usize);
         handle_jitexception(frame_root.frame())
     } else {
         Err(err)
@@ -17127,14 +17290,14 @@ pub(crate) fn continue_entered_frame(frame: &mut PyFrame) -> PyResult {
     if let Ok(value) = &mut body_result {
         *value = w_exitvalue;
     }
-    let err_slot = pin_pending_pyerror(&mut body_result, &roots);
+    let err_slot = pin_pending_pyerror(&mut body_result);
     let hook = portal_return_trace_then_leave(&mut frame_root, ec, w_exitvalue, got_exception);
     w_exitvalue = roots.get(exit_slot);
     if let Ok(value) = &mut body_result {
         *value = w_exitvalue;
     }
     if let Some(base) = err_slot {
-        reload_pending_pyerror(&mut body_result, &roots, base);
+        reload_pending_pyerror(&mut body_result, base);
     }
     match hook {
         Err(err) => Err(err),
@@ -17277,12 +17440,21 @@ macro_rules! portal_handle_operation_error {
                 // The callee collects; re-seed the frame.
                 $f = reload_loop_frame!($f, $root_slot);
             }
-            attach_ok
-                && pyre_interpreter::eval::handle_operation_error_unwind(
+            if attach_ok {
+                let handler_pc = pyre_interpreter::eval::handle_operation_error_unwind(
                     unsafe { &mut *$f },
-                    $err.clone(),
-                    &mut $next_instr,
-                )
+                    &mut $err,
+                    -1,
+                );
+                if handler_pc >= 0 {
+                    $next_instr = handler_pc as usize;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
         }
     }};
 }
@@ -19395,6 +19567,7 @@ fn compile_and_run_once(
             let action = if interpret {
                 let mut portal_sym = PortalMetatraceSym {
                     header_pc: target_pc,
+                    redboxes: Vec::new(),
                 };
                 if majit_metainterp::majit_log_enabled() {
                     let (name, cursor, first) = if meta.framestack.is_empty() {
@@ -19523,13 +19696,26 @@ fn compile_and_run_once(
     // is what makes `ContinueRunningNormally` safe. Returning to the
     // interpreter at the same `last_instr` replays the opcode.
     if interpret {
-        if let Some(resume) = driver.run_pending_abort_blackhole(&mut jit_state, env) {
+        let root_brackets = driver
+            .pending_abort_blackhole_mut()
+            .map(|pending| std::mem::take(&mut pending.root_brackets))
+            .unwrap_or_default();
+        let reopened = pyre_jit_trace::trace::ReopenedRootBrackets::reopen(root_brackets);
+        let resume = driver.run_pending_abort_blackhole(&mut jit_state, env);
+        drop(reopened);
+        if let Some(resume) = resume {
             let bh_pc = resume.resume_pc().unwrap_or(usize::MAX);
             if majit_metainterp::majit_log_enabled() {
                 eprintln!("[interpret] abort blackhole resume_pc={bh_pc}");
             }
             if let Some(name) = driver.take_interpret_bail_residual() {
-                panic!("interpret blackhole bailed on residual {name}");
+                // `blackhole.py convert_and_run_from_pyjitpl` never returns.
+                // An unbound residual has no callable `fnaddr`, so the chain
+                // bails (`reject_unresolved_call`) and the interpreter replays
+                // the opcode from the pre-walk snapshot below (`bh_pc == MAX`).
+                if majit_metainterp::majit_log_enabled() {
+                    eprintln!("[interpret] abort blackhole bailed on residual {name}");
+                }
             }
             if bh_pc != usize::MAX {
                 // `aborted_tracing` (`pyjitpl.py`) returns to the
@@ -19883,10 +20069,9 @@ pub fn try_function_entry_jit(frame: &mut PyFrame) -> Option<PyResult> {
 
     // `warmstate.py maybe_compile_and_run` tests `cell.flags & JC_TRACING` on
     // the cell the chain walk found (`function_entry_step` → AlreadyTracing,
-    // no tick) and ticks every other greenkey. `is_tracing_key` also matches
-    // `inline_frames`, which is `_opimpl_recursive_call`'s unroll test, not
-    // JC_TRACING: skipping here dropped residual portal ticks for inlined
-    // callees during the parent trace.
+    // no tick) and ticks every other greenkey. A fire while an outer attempt
+    // is live parks via `NestedTraceGuard` (`bound_reached` /
+    // `compile_and_run_once`).
 
     // warmstate.py maybe_compile_and_run: read the cell's procedure
     // token, and only when it is absent ask the counter. A bare
@@ -21581,24 +21766,18 @@ pub(crate) fn decode_and_restore_guard_failure(
         // _copy_resume_data_from`) must restart at the storage's pc
         // (`pyjitpl.py handle_guard_failure` -> `resume.py
         // rebuild_from_resumedata` -> `MIFrame.setup_resume_at_op`).
+        //
+        // Helper jitcodes have no Python `CodeObject`
+        // (`raw_code_for_jitcode_index`); `resume_py_pc_for_jitcode_word`
+        // then falls back to the containing/trivia lookup and reports 0.
+        // Using that mapped word as the portal merge-point green CloseLoops
+        // at the function entry and the bridge re-runs `q = [0]*n`. The
+        // innermost *Python* section is the innermost `resumed_frames` entry
+        // whose jitcode maps to a Python code object — a property of the
+        // section's jitcode/code, never `py_pc == 0` as a sentinel. If no
+        // section has a Python twin, keep the vable `last_instr` (`ni`).
         let ni = jit_state.next_instr();
-        let innermost = resumed_frames.last();
-        let resume_pc = if innermost.is_some_and(|f| f.py_pc == usize::MAX) {
-            // Helper innermost: the live frame's vable next-instr, not
-            // a fake Python pc. Continuations keep their twin / trivia pc.
-            ni
-        } else {
-            // A helper / continuation section has no Python pc
-            // (`portal_frame_reg == u16::MAX` → `py_pc == usize::MAX`).
-            // Apply the last Python section; the helper returns into it
-            // (`_setup_return_value_*`).
-            resumed_frames
-                .iter()
-                .rev()
-                .find(|f| f.py_pc != usize::MAX)
-                .map(|f| f.py_pc)
-                .unwrap_or(innermost.map(|f| f.py_pc).unwrap_or(ni))
-        };
+        let resume_pc = resume_pc_for_guard_failure(ni, &resumed_frames);
         // `write_from_resume_data_partial` already stored the
         // `valuestackdepth` vable box (`resume.py`
         // `ResumeDataVirtualAdder`). Opcode-start resume re-pops, so
@@ -21634,7 +21813,7 @@ pub(crate) fn decode_and_restore_guard_failure(
         // resumed section. The caller needs them to ask each frame's own
         // exception table — or a helper section's `catch_exception` — whether
         // it catches at its own resume pc. `resume_pc` alone only addresses
-        // the innermost section.
+        // the innermost Python section.
         let coords: Vec<(usize, usize, i32, i32)> = resumed_frames
             .iter()
             .map(|f| (f.code as usize, f.py_pc, f.jitcode_index, f.jitcode_pc))
@@ -21648,6 +21827,24 @@ pub(crate) fn decode_and_restore_guard_failure(
     } else {
         None
     }
+}
+
+/// Innermost rd_numb section whose jitcode maps to a Python `CodeObject`.
+///
+/// `resume.py` `rebuild_from_resumedata` / `setup_resume_at_op` resume each
+/// section at its jitcode pc; helper jitcodes have no Python twin.
+fn innermost_python_twin_section(
+    frames: &[crate::call_jit::ResumedFrame],
+) -> Option<&crate::call_jit::ResumedFrame> {
+    frames.iter().rev().find(|f| f.has_python_twin)
+}
+
+/// Guard-failure resume pc: every section count resumes at the innermost
+/// Python-twin section's pc; `ni` only when no section has a Python twin.
+fn resume_pc_for_guard_failure(ni: usize, frames: &[crate::call_jit::ResumedFrame]) -> usize {
+    innermost_python_twin_section(frames)
+        .map(|f| f.py_pc)
+        .unwrap_or(ni)
 }
 
 /// Decode rd_numb to produce typed values via
@@ -22410,6 +22607,12 @@ fn build_resumed_frames(
             vsd,
             namespace,
             values,
+            // `raw_code_for_jitcode_index`: non-null `code_ptr` on the
+            // section's jitcode. The same identity `resume_py_pc_for_jitcode_word`
+            // needs a Python code object; helpers have none and their mapped
+            // py_pc is the trivia fallback (often 0).
+            has_python_twin: pyre_jit_trace::state::raw_code_for_jitcode_index(frame.jitcode_index)
+                .is_some(),
         });
     }
 
@@ -23162,11 +23365,125 @@ impl majit_metainterp::resume::BlackholeAllocator for PyreBlackholeAllocator {
 mod tests {
     use super::*;
 
+    fn resumed_section(py_pc: usize, has_python_twin: bool) -> crate::call_jit::ResumedFrame {
+        crate::call_jit::ResumedFrame {
+            code: std::ptr::null(),
+            py_pc,
+            jitcode_index: 0,
+            jitcode_pc: 0,
+            frame_ptr: std::ptr::null_mut(),
+            vsd: 0,
+            namespace: std::ptr::null(),
+            values: Vec::new(),
+            has_python_twin,
+        }
+    }
+
+    #[test]
+    fn single_frame_guard_failure_resumes_at_section_pc() {
+        // #2444 + #158: one twin section resumes at its py_pc; a helper
+        // section has no Python twin and falls back to vable `last_instr`.
+        let twin = [resumed_section(12, true)];
+        assert_eq!(resume_pc_for_guard_failure(24, &twin), 12);
+        let helper = [resumed_section(0, false)];
+        assert_eq!(resume_pc_for_guard_failure(24, &helper), 24);
+    }
+
+    #[test]
+    fn inlined_python_callee_resumes_at_innermost_py_pc() {
+        // #2444: multi-frame whose innermost section IS an inlined Python
+        // callee resumes at that section's py_pc, not the portal `ni`.
+        let frames = [resumed_section(24, true), resumed_section(12, true)];
+        assert_eq!(resume_pc_for_guard_failure(24, &frames), 12);
+    }
+
+    #[test]
+    fn helper_innermost_section_resumes_at_portal_pc_not_zero() {
+        // Guard failure inside an inlined helper (no Python twin; mapped
+        // py_pc 0) resumes at the portal section's py_pc, not 0.
+        let frames = [resumed_section(24, true), resumed_section(0, false)];
+        assert_eq!(resume_pc_for_guard_failure(24, &frames), 24);
+        assert_ne!(resume_pc_for_guard_failure(24, &frames), 0);
+    }
+
+    #[test]
+    fn helper_only_chain_falls_back_to_vable_last_instr() {
+        let frames = [resumed_section(0, false), resumed_section(0, false)];
+        assert_eq!(resume_pc_for_guard_failure(18, &frames), 18);
+    }
+
+    /// Tmp-callback `CALL` of the generatorentry token publishes
+    /// StopIteration so the callback's `GUARD_NO_EXCEPTION` fails.
+    #[test]
+    fn ll_generatorentry_portal_runner_shim_publishes_stop_iteration() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        // Before `init_typeobjects`: a str interned under the fallback hash
+        // keeps that hash, and a later `w_dict_getitem_str` misses it.
+        pyre_interpreter::test_hooks::install_hash_hook();
+        init_gc_subsystem();
+        let _ = driver_pair();
+        pyre_interpreter::typedef::init_typeobjects();
+        crate::call_jit::clear_residual_call_exception();
+
+        let code = pyre_interpreter::compile_exec("None").expect("test code should compile");
+        let mut frame = pyre_interpreter::pyframe::PyFrame::new(code).expect("frame allocation");
+        let pycode = frame.pycode as pyre_object::PyObjectRef;
+        let gen_obj = pyre_object::generator::w_generator_new(
+            (&mut *frame) as *mut _ as pyre_object::gc_hook::GCREF,
+            pycode,
+        );
+        unsafe {
+            pyre_object::generator::w_generator_set_exhausted(gen_obj);
+        }
+
+        let _roots = pyre_object::gc_roots::push_roots();
+        let slot = pyre_object::gc_roots::pin_roots(&[gen_obj, pycode]);
+        let word = ll_generatorentry_portal_runner_shim(
+            pyre_object::gc_roots::shadow_stack_get(slot + 1),
+            pyre_object::gc_roots::shadow_stack_get(slot),
+            pyre_object::w_none(),
+        );
+        assert_eq!(
+            word, 0,
+            "published StopIteration uses the residual-call zero word"
+        );
+        let published = majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|c| c.replace(0));
+        assert_ne!(
+            published, 0,
+            "StopIteration from the token must be published for GUARD_NO_EXCEPTION"
+        );
+        let live = pyre_object::gc_roots::pin_root(published as pyre_object::PyObjectRef);
+        let err = unsafe { pyre_interpreter::error::PyError::from_exc_cell(live) };
+        assert!(
+            err.matches_stop_iteration(),
+            "published cell must be StopIteration"
+        );
+        crate::call_jit::clear_residual_call_exception();
+        let _ = frame;
+    }
+
     #[test]
     fn novable_portal_reds_keep_scope_and_iterator_slots_distinct() {
-        assert_eq!(super::novable_portal_root_base(&[11, 17, 18, 3]), 17);
-        assert_eq!(super::novable_portal_root_base(&[23, 29, 30]), 29);
+        // unpack_into: `[save_point, root_base, list_slot]`.
+        assert_eq!(super::novable_portal_root_base(&[11, 17, 18]), 17);
+        assert_eq!(
+            pyre_jit_trace::unpack_into_state::unpack_into_live_values_at(17),
+            vec![
+                majit_ir::Value::Int(17),
+                majit_ir::Value::Int(17),
+                majit_ir::Value::Int(18),
+            ]
+        );
         // The descriptor's bank order is the extracted merge-point order.
+        assert_eq!(
+            pyre_jit_trace::extend_state::jd3_live_values_at(17, 3),
+            vec![
+                majit_ir::Value::Int(17),
+                majit_ir::Value::Int(17),
+                majit_ir::Value::Int(18),
+                majit_ir::Value::Int(3),
+            ]
+        );
         assert_eq!(
             pyre_jit_trace::filter_state::jd4_live_values_at(17),
             vec![

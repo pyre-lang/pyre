@@ -21,7 +21,9 @@
 //! same way a pointer to `OwnerRootGuard` does.
 
 use majit_charon_reader::Llbc;
-use majit_charon_reader::ullbc::{Operand, PlaceKind, Rvalue, TyRef, TypeDeclKind, Unstructured};
+use majit_charon_reader::ullbc::{
+    FunDecl, Operand, PlaceKind, Rvalue, TyRef, TypeDeclKind, Unstructured,
+};
 
 use super::frame_anchor::FRAME_CLASS_ROOT;
 use super::{LowerError, defining_assign, type_decl_ref_adt_id};
@@ -111,6 +113,36 @@ impl ErasedTyRef {
     pub(crate) fn identity_accessors(self) -> &'static [&'static str] {
         Self::IDENTITY_ACCESSORS
     }
+}
+
+/// True when a formal or the return is the handle, including
+/// `Result<FrameBox, _>`, or the FunDecl is a `FrameBox` inherent item.
+/// After lowering those words are the frame `Ref`; the host function still
+/// takes or returns the two-word handle. Keep `fnaddr` symbolic so
+/// `bhimpl_inline_call_*` interprets the jitcode (`blackhole.py` when
+/// `fnaddr` is missing).
+pub(crate) fn fun_decl_erased_frame_box_abi(fd: &FunDecl, llbc: &Llbc) -> bool {
+    let path = fd.item_meta.name_path();
+    if path
+        .rsplit_once("::")
+        .is_some_and(|(owner, _)| is_frame_box_path(owner))
+    {
+        return true;
+    }
+    tyref_carries_erased_frame_box(&fd.signature.output, llbc)
+        || fd
+            .signature
+            .inputs
+            .iter()
+            .any(|ty| tyref_carries_erased_frame_box(ty, llbc))
+}
+
+fn tyref_carries_erased_frame_box(ty: &TyRef, llbc: &Llbc) -> bool {
+    if tyref_is_frame_box(ty, llbc) {
+        return true;
+    }
+    crate::front::result_exc::tyref_result_ok(ty, llbc)
+        .is_some_and(|ok| tyref_is_frame_box(&ok, llbc))
 }
 
 pub(crate) fn erased_tyref_lowering(ty: &TyRef, llbc: &Llbc) -> Option<ErasedTyRef> {
@@ -293,7 +325,7 @@ mod tests {
     use super::{
         ConstructionOperand, ErasedTyRef, FRAME_CLASS_ROOT, LowerError, construction_operand,
         erased_tyref_lowering, field_is_frame_gcref, is_frame_box_path, named_struct_ty,
-        owner_is_frame_box,
+        owner_is_frame_box, tyref_carries_erased_frame_box,
     };
 
     #[test]
@@ -303,6 +335,18 @@ mod tests {
         assert!(owner_is_frame_box("pyframe::FrameBox"));
         assert!(!is_frame_box_path("other::FrameBox"));
         assert!(!is_frame_box_path("FrameBox"));
+    }
+
+    #[test]
+    fn result_and_direct_frame_box_are_erased_host_abi() {
+        let (llbc, ty) = named_struct_ty(&["pyre_interpreter", "pyframe", "FrameBox"]);
+        assert!(tyref_carries_erased_frame_box(&ty, &llbc));
+        let (llbc, ty) = named_struct_ty(&["pyframe", "FrameBox"]);
+        assert!(tyref_carries_erased_frame_box(&ty, &llbc));
+        let (llbc, ty) = named_struct_ty(&["other", "FrameBox"]);
+        assert!(!tyref_carries_erased_frame_box(&ty, &llbc));
+        let (llbc, ty) = named_struct_ty(&["pyre_interpreter", "pyframe", "PyFrame"]);
+        assert!(!tyref_carries_erased_frame_box(&ty, &llbc));
     }
 
     #[test]

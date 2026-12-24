@@ -15,6 +15,7 @@ use crate::{
 };
 use crate::{locals_w, locals_w_mut};
 use pyre_object::*;
+use rustpython_wtf8::Wtf8;
 
 use crate::call::call_callable;
 use std::cell::Cell;
@@ -561,16 +562,15 @@ pub unsafe fn walk_enrolled_code_roots(
             &mut *(&mut code.cell_families as *mut *mut pyre_object::FixedObjectArray
                 as *mut majit_ir::GcRef),
         );
-        // `PyCode.co_consts_w` is a GCREF to a `GcArray(OBJECTPTR)` whose
-        // own trace names the items. An item store barriers the array
-        // (`FixedObjectArray::set_ref`), so an old array holding a young
-        // item is in the remembered set.
+        // `PyCode.co_consts_w` and `co_names_w` are GCREFs to a
+        // `GcArray(OBJECTPTR)` whose own trace names the items
+        // (`pycode.py _immutable_fields_ co_consts_w[*]` / `co_names_w[*]`).
+        // An item store barriers the array (`FixedObjectArray::set_ref`), so
+        // an old array holding a young item is in the remembered set.
         visitor(
             &mut *(&mut code.co_consts_w as *mut *mut pyre_object::FixedObjectArray
                 as *mut majit_ir::GcRef),
         );
-        // `pycode.py _immutable_fields_ co_names_w[*]`. The array's own
-        // trace names the interned strings.
         visitor(
             &mut *(&mut code.co_names_w as *mut *mut pyre_object::FixedObjectArray
                 as *mut majit_ir::GcRef),
@@ -843,16 +843,19 @@ unsafe fn walk_raw_wrapped_function_roots(
 /// takes a lock and scans the environment array, so an uncached read puts that
 /// scan on the return path of every Python-level call.
 #[cfg(not(feature = "sandbox"))]
-#[majit_macros::elidable_cannot_raise]
+#[majit_macros::dont_look_inside]
 fn interp_return_log_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var_os("PYRE_INTERP_RETURN_LOG").is_some())
 }
 
-/// Report a returning frame for `PYRE_INTERP_RETURN_LOG`.
+/// Debug dump for `PYRE_INTERP_RETURN_LOG`.  Reads `locals_cells_stack_w`, a
+/// virtualizable array; jtransform forbids passing that array as a call
+/// argument (`jtransform.py` `_check_no_vable_array`).  Keep the dump off
+/// the RETURN_VALUE jitcode so `is_empty` / indexing cannot escape it.
 #[cfg(not(feature = "sandbox"))]
 #[majit_macros::dont_look_inside]
-fn interp_return_log(frame: &PyFrame, value: PyObjectRef) {
+fn log_interp_return(frame: &PyFrame, value: PyObjectRef) {
     unsafe {
         let code_ptr = crate::pyframe::pyframe_get_pycode(frame);
         let name = if !code_ptr.is_null() {
@@ -1836,6 +1839,38 @@ pub fn restore_exc_info(w_prev: PyObjectRef) {
 ///
 /// # Safety
 /// `w_type` must be a live exception class (`exception_is_valid_obj_as_class_w`).
+/// Word ABI for `RAISE_VARARGS 1` after the operand is on the stack.
+/// Returns the exception instance (or null). Portal interpret must not
+/// residual-call `take_call_error` (`Option<PyError>` is two words).
+#[inline(never)]
+#[majit_macros::dont_look_inside]
+pub extern "C" fn raise_prepared_exc(w_value: PyObjectRef) -> PyObjectRef {
+    unsafe { raise_prepared_exc_obj(w_value) }
+}
+
+unsafe fn raise_prepared_exc_obj(w_value: PyObjectRef) -> PyObjectRef {
+    let mut w_exc = if crate::baseobjspace::exception_is_valid_obj_as_class_w(w_value) {
+        match instantiate_raised_class(w_value) {
+            Ok(result) => result,
+            Err(err) => {
+                crate::call::set_call_error(err);
+                return pyre_object::PY_NULL;
+            }
+        }
+    } else if pyre_object::is_exception(w_value) {
+        w_value
+    } else {
+        return pyre_object::PY_NULL;
+    };
+    // `attach_raise_cause` reaches a collection point; the returned
+    // instance is the reloaded root, not the pre-call address.
+    let attached = pyre_object::with_roots!(w_exc => attach_raise_cause(w_exc, None));
+    if attached.is_err() {
+        return pyre_object::PY_NULL;
+    }
+    w_exc
+}
+
 unsafe fn instantiate_raised_class(mut w_type: PyObjectRef) -> Result<PyObjectRef, PyError> {
     // `pyopcode.py RAISE_VARARGS` keeps the exception class live across
     // `space.call_function` so the wrong-result diagnostic can still name it.
@@ -1852,8 +1887,19 @@ unsafe fn instantiate_raised_class(mut w_type: PyObjectRef) -> Result<PyObjectRe
     Ok(result)
 }
 
+/// Runtime-assigned GC type id. Stamped at the absolute tail of
+/// `pyre-jit::eval::build_gc` so no hardcoded / `#[pyre_class(type_id = N)]`
+/// id moves (`AllVirtuals` uses the same tail rule).
+pub static RAISE_CAUSE_GC_TYPE_ID: pyre_object::lltype::TypeIdCell =
+    pyre_object::lltype::TypeIdCell::auto();
+
 /// The `from` cause of a `raise X from Y`, after the class call, together with
 /// the wording owed if it turns out not to name an exception.
+///
+/// Both fields are GC references, so this is a `GcStruct` (`GcType`) allocated
+/// on the nursery. `Option<PyError>` is two words (`*mut PyObject` has no
+/// niche), so TypeInfo walks it with a custom trace.
+#[repr(C)]
 pub struct RaiseCause {
     /// The object `__cause__` receives.  Null when there is no cause.
     pub w_cause: PyObjectRef,
@@ -1866,60 +1912,68 @@ pub struct RaiseCause {
     /// cleared by the `pop`, and keeping the class and the answer alive across
     /// the raised value's own constructor would owe them both a root.  The
     /// formatting itself is on the error path only.
-    invalid: Option<PyError>,
+    pub invalid: Option<PyError>,
 }
 
-/// Shadow-stack slots [`RaiseCause::pin`] claimed.
-pub struct RaiseCauseRoots {
-    cause_slot: Option<usize>,
-    invalid_slot: Option<usize>,
+/// One-word GC handle to [`RaiseCause`]. `Option<RaiseCauseRef>` is a
+/// nullable word (`NonNull` niche).
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+pub struct RaiseCauseRef(std::ptr::NonNull<RaiseCause>);
+
+const _: () = assert!(std::mem::size_of::<Option<RaiseCauseRef>>() == std::mem::size_of::<usize>());
+
+impl RaiseCauseRef {
+    #[inline]
+    pub fn as_pyobject_ref(self) -> PyObjectRef {
+        self.0.as_ptr() as PyObjectRef
+    }
+
+    /// Rebuild a handle from a forwarded shadow-stack word.
+    ///
+    /// # Safety
+    /// `ptr` is a live [`RaiseCause`] payload, or null is not passed.
+    #[inline]
+    pub unsafe fn from_pyobject_ref(ptr: PyObjectRef) -> Self {
+        debug_assert!(!ptr.is_null());
+        Self(unsafe { std::ptr::NonNull::new_unchecked(ptr as *mut RaiseCause) })
+    }
 }
 
-impl RaiseCause {
-    /// `framework.py` `push_roots` / `pop_roots`: `w_cause` and the
-    /// invalid `OperationError` (`PyError.message` rstr) stay live across
-    /// `space.call_function` (`instantiate_raised_class`).
-    pub fn pin(&mut self, roots: &pyre_object::gc_roots::RootScope) -> RaiseCauseRoots {
-        let cause_slot = if !self.w_cause.is_null() {
-            let slot = pyre_object::gc_roots::shadow_stack_len();
-            let _ = roots.pin_root(self.w_cause);
-            Some(slot)
-        } else {
-            None
-        };
-        // `mem::replace` moves `Option<PyError>` out of `&mut self` without
-        // `option::Option::as_mut` / `take`.
-        let invalid = std::mem::replace(&mut self.invalid, None);
-        let (invalid, invalid_slot) = match invalid {
-            Some(mut err) => {
-                let slot = err.pin(roots);
-                (Some(err), Some(slot))
-            }
-            None => (None, None),
-        };
-        self.invalid = invalid;
-        RaiseCauseRoots {
-            cause_slot,
-            invalid_slot,
-        }
+impl std::ops::Deref for RaiseCauseRef {
+    type Target = RaiseCause;
+    fn deref(&self) -> &RaiseCause {
+        unsafe { self.0.as_ref() }
     }
+}
 
-    /// `pop_roots`: reload each livevar the pin published.
-    pub fn reload(&mut self, roots: &pyre_object::gc_roots::RootScope, pinned: RaiseCauseRoots) {
-        if let Some(slot) = pinned.cause_slot {
-            self.w_cause = roots.get(slot);
-        }
-        let invalid = std::mem::replace(&mut self.invalid, None);
-        self.invalid = match invalid {
-            Some(mut err) => {
-                if let Some(slot) = pinned.invalid_slot {
-                    err.reload(roots, slot);
-                }
-                Some(err)
-            }
-            None => None,
-        };
+impl pyre_object::lltype::GcType for RaiseCause {
+    fn type_id() -> u32 {
+        RAISE_CAUSE_GC_TYPE_ID.get()
     }
+    const SIZE: usize = std::mem::size_of::<RaiseCause>();
+}
+
+/// Visit `w_cause` and the `PyError` word inside `invalid`.
+///
+/// `Option<PyError>` is two words, so an offset list would walk the
+/// Option discriminant.
+pub unsafe fn raise_cause_trace(obj_addr: usize, f: &mut dyn FnMut(*mut majit_ir::GcRef)) {
+    unsafe {
+        let rc = obj_addr as *mut RaiseCause;
+        f(std::ptr::addr_of_mut!((*rc).w_cause) as *mut majit_ir::GcRef);
+        if let Some(err) = &mut (*rc).invalid {
+            f(std::ptr::addr_of_mut!(err.0) as *mut majit_ir::GcRef);
+        }
+    }
+}
+
+fn alloc_raise_cause(w_cause: PyObjectRef, invalid: Option<PyError>) -> RaiseCauseRef {
+    // `malloc_typed_managed` is the host `try_gc_alloc` path and does not
+    // collect, so the payload can be written at birth. The allocator's own
+    // write barrier sees the nursery fields.
+    let ptr = pyre_object::lltype::malloc_typed_managed(RaiseCause { w_cause, invalid });
+    RaiseCauseRef(unsafe { std::ptr::NonNull::new_unchecked(ptr) })
 }
 
 /// Instantiate the `from` cause of a `raise X from Y` when it is an exception
@@ -1951,12 +2005,9 @@ impl RaiseCause {
 /// `pyopcode.py`), delete this standalone fn, and either route
 /// the BH path through the inlined sequence or rewrite it to match
 /// RPython's inline shape.
-pub fn normalize_raise_cause(mut cause: PyObjectRef) -> Result<RaiseCause, PyError> {
+pub fn normalize_raise_cause(mut cause: PyObjectRef) -> Result<RaiseCauseRef, PyError> {
     if !unsafe { crate::baseobjspace::exception_is_valid_obj_as_class_w(cause) } {
-        return Ok(RaiseCause {
-            w_cause: cause,
-            invalid: None,
-        });
+        return Ok(alloc_raise_cause(cause, None));
     }
     // `space.call_function(w_cause)` propagates the constructor's own error;
     // pyre's answers `PY_NULL` with the error parked in the pending-call slot,
@@ -1979,13 +2030,10 @@ pub fn normalize_raise_cause(mut cause: PyObjectRef) -> Result<RaiseCause, PyErr
         (!unsafe { pyre_object::is_exception(result) })
             .then(|| crate::error::exception_from_call_type_error(cause, result))
     });
-    Ok(RaiseCause {
-        w_cause: result,
-        invalid,
-    })
+    Ok(alloc_raise_cause(result, invalid))
 }
 
-pub fn attach_raise_cause(exc: PyObjectRef, cause: Option<RaiseCause>) -> Result<(), PyError> {
+pub fn attach_raise_cause(exc: PyObjectRef, cause: Option<RaiseCauseRef>) -> Result<(), PyError> {
     // `pypy/interpreter/pyopcode.py do_raise` /
     // `pypy/interpreter/executioncontext.py:325 _normalize_exception` —
     // when a `raise` runs while another exception is being handled,
@@ -2002,29 +2050,23 @@ pub fn attach_raise_cause(exc: PyObjectRef, cause: Option<RaiseCause>) -> Result
     // chain.  It must still become the context of a new exception raised by
     // the generator. `get_sys_exception` is residual, so this does not expose
     // the virtualizable frame to the tracer.
+    // The raised exception and the `RaiseCause` handle are both GC objects
+    // held in Rust locals; root them across `chain_context` and re-read.
     let roots = pyre_object::gc_roots::push_roots();
     let exc_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(exc);
-    // `pyopcode.py do_raise` `cause is None`. A method call on the Option
-    // residualizes `option::Option::as_mut` even when the cause is absent.
-    let (mut cause, cause_pins) = match cause {
-        Some(mut c) => {
-            let pins = c.pin(&roots);
-            (Some(c), Some(pins))
-        }
-        None => (None, None),
-    };
+    let cause_slot = cause.map(|c| {
+        let slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(c.as_pyobject_ref());
+        slot
+    });
     crate::error::chain_context(roots.get(exc_slot), get_sys_exception());
     let exc = roots.get(exc_slot);
-    let cause = match (cause, cause_pins) {
-        (Some(mut c), Some(pins)) => {
-            c.reload(&roots, pins);
-            Some(c)
-        }
-        (c, _) => c,
-    };
-    if let Some(RaiseCause { w_cause, invalid }) = cause
-        && !w_cause.is_null()
+    let cause = cause_slot.map(|slot| unsafe {
+        RaiseCauseRef::from_pyobject_ref(pyre_object::gc_roots::shadow_stack_get(slot))
+    });
+    if let Some(cause) = cause
+        && !cause.w_cause.is_null()
     {
         // `error.py set_cause` checks the cause here, after the raised
         // value has been normalized: `raise Cls from 42` therefore runs `Cls()`
@@ -2037,7 +2079,8 @@ pub fn attach_raise_cause(exc: PyObjectRef, cause: Option<RaiseCause>) -> Result
         // `_exception_getclass(space, w_cause, "exception causes")`, which also
         // admits `None` and whose wording is not the one `descr_setcause` uses
         // for `e.__cause__ = x`.
-        if let Some(err) = invalid {
+        let w_cause = cause.w_cause;
+        if let Some(err) = cause.invalid.clone() {
             return Err(err);
         }
         let valid = unsafe { pyre_object::is_none(w_cause) || pyre_object::is_exception(w_cause) };
@@ -2080,6 +2123,34 @@ pub fn attach_raise_cause(exc: PyObjectRef, cause: Option<RaiseCause>) -> Result
 pub const CANNOT_CATCH_MSG: &str =
     "catching classes that do not inherit from BaseException is not allowed";
 
+/// Word-sized class-validity gate of `cmp_exc_match`.
+///
+/// `validate_check_exc_match_class` returns `Result` and cannot be a residual
+/// (one-word `ResidualRet`). Portal look-inside of `execute_check_exc_match`
+/// therefore residual-calls this helper; the raise stays on the caller so a
+/// `TypeError` for `except 5:` becomes a guard. `cannot_raise` keeps a leftover
+/// RAISE in the interpret TLS from turning the bool into
+/// `Finish(ExitFrameWithException)`.
+#[inline(never)]
+#[majit_macros::dont_look_inside_cannot_raise]
+pub fn is_valid_check_exc_match_class(exc_type: PyObjectRef) -> bool {
+    unsafe {
+        if pyre_object::is_tuple(exc_type) {
+            let n = pyre_object::w_tuple_len(exc_type) as i64;
+            for i in 0..n {
+                if let Some(w_type) = pyre_object::w_tuple_getitem(exc_type, i)
+                    && !crate::baseobjspace::exception_is_valid_class_w(w_type)
+                {
+                    return false;
+                }
+            }
+            true
+        } else {
+            crate::baseobjspace::exception_is_valid_class_w(exc_type)
+        }
+    }
+}
+
 /// pyopcode.py — the class-validity gate of `cmp_exc_match`,
 /// split out from `check_exc_match_against` so the bool-returning hot
 /// helper keeps a 1-register C ABI suitable for residual JIT calls.
@@ -2092,21 +2163,11 @@ pub const CANNOT_CATCH_MSG: &str =
 /// trace.
 #[majit_macros::unroll_safe]
 pub fn validate_check_exc_match_class(exc_type: PyObjectRef) -> Result<(), PyError> {
-    unsafe {
-        if pyre_object::is_tuple(exc_type) {
-            let n = pyre_object::w_tuple_len(exc_type) as i64;
-            for i in 0..n {
-                if let Some(w_type) = pyre_object::w_tuple_getitem(exc_type, i)
-                    && !crate::baseobjspace::exception_is_valid_class_w(w_type)
-                {
-                    return Err(PyError::type_error(CANNOT_CATCH_MSG));
-                }
-            }
-        } else if !crate::baseobjspace::exception_is_valid_class_w(exc_type) {
-            return Err(PyError::type_error(CANNOT_CATCH_MSG));
-        }
+    if !is_valid_check_exc_match_class(exc_type) {
+        Err(PyError::type_error(CANNOT_CATCH_MSG))
+    } else {
+        Ok(())
     }
-    Ok(())
 }
 
 /// `pyopcode.py check_except_star_type_valid` is `@jit.unroll_safe`.
@@ -2159,19 +2220,6 @@ pub fn check_exc_match_against(exc_value: PyObjectRef, exc_type: PyObjectRef) ->
     crate::baseobjspace::exception_match(w_exc_class.as_ptr(), exc_type)
 }
 
-/// Try to dispatch an exception using the exception table or block stack.
-///
-/// Returns `true` if a handler was found (resume PC updated to handler),
-/// `false` if the exception should propagate to the caller.
-///
-/// `err` is taken by `&mut` so the bytecode_trace_after_exception /
-/// exception_trace plumbing can replace it with a tracer exception
-/// (pyopcode.py `except OperationError as e: operr = e`); the
-/// caller's `Err(err)` propagation then surfaces the replacement.
-pub fn handle_exception(frame: &mut PyFrame, err: &mut PyError, next_instr: &mut usize) -> bool {
-    handle_exception_with_context(frame, err, next_instr, ContextSource::GeneratorChain)
-}
-
 /// Where the implicit `__context__` of `err` comes from.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ContextSource {
@@ -2187,6 +2235,33 @@ pub enum ContextSource {
     /// live handler. A generator holding none of its own therefore keeps a null
     /// context.
     ResumedFrameOnly,
+}
+
+/// Raising instruction for `handle_operation_error`.
+///
+/// `pyopcode.py handle_operation_error` reads `self.last_instr` for both
+/// `record_application_traceback` and `lookup_exceptiontable`. The portal
+/// passes that virtualizable as `passed` when it is positive, because a
+/// residual re-read of the field sees the stale heap value (0) after
+/// resume. A non-positive word, including the plain eval loop's `-1`,
+/// reads the live field (a trace hook may have just moved it), then the
+/// reraise coordinate, then the instruction before `next_instr`.
+fn operation_error_last_instr(frame: &PyFrame, err: &PyError, passed: i64) -> i64 {
+    if passed > 0 {
+        passed
+    } else if frame.last_instr > 0 {
+        frame.last_instr as i64
+    } else if err.reraise_lasti >= 0 {
+        err.reraise_lasti as i64
+    } else if frame.last_instr < 0 {
+        // Keep the not-started sentinel for `lookup_exceptiontable`.
+        // `next_instr()` of an unstarted generator is the `POP_TOP` after
+        // `RETURN_GENERATOR`; subtracting 1 would search at the wrong unit.
+        frame.last_instr as i64
+    } else {
+        let next = frame.next_instr();
+        if next == 0 { -1 } else { next as i64 - 1 }
+    }
 }
 
 /// `pyopcode.py PyFrame.handle_bytecode`: `operr.record_context(self.space,
@@ -2225,18 +2300,15 @@ pub fn handle_bytecode_record_context(err: &mut PyError, context_source: Context
     let exc_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(err.exc_object);
     err.reload(&_exc_roots, err_slot);
-    // PyPy `PyFrame.handle_bytecode` calls `OperationError.record_context`
+    // `PyFrame.handle_bytecode` calls `OperationError.record_context`
     // only on the ordinary OperationError arm. `RaiseWithExplicitTraceback`
     // (RERAISE) goes straight to `handle_operation_error(attach_tb=False)`:
     // the same exception is still propagating and must not acquire the
     // exception handled by an intervening finally block as a new context.
     //
     // `error.py record_context` records it once and then marks the
-    // OperationError, so the frames the SAME error merely unwinds through never
-    // re-derive it.  `PyError::context_recorded` is that mark, and it rides the
-    // error outward because the dispatch loop moves the same value into
-    // `Err(err)` on propagation.  The mark is set below whether or not an active
-    // exception was found, mirroring the `finally`.
+    // OperationError, so the frames the SAME error merely unwinds through
+    // never re-derive it. `PyError::context_recorded` is that mark.
     //
     // # TODO: call `PyError::record_context`
     //
@@ -2489,12 +2561,12 @@ pub fn handle_operation_error_attach_tb(
 /// block: `lookup_exceptiontable(self.last_instr)`, then the unwind to the
 /// handler, or `frame_finished_execution = True` and propagation.
 #[inline(never)]
-#[majit_macros::dont_look_inside]
+#[majit_macros::dont_look_inside_cannot_raise]
 pub fn handle_operation_error_unwind(
     frame: &mut PyFrame,
-    mut err: PyError,
-    next_instr: &mut usize,
-) -> bool {
+    err: &mut PyError,
+    last_instr: i64,
+) -> i64 {
     // Everything below allocates before it touches the frame again:
     // `to_exc_object` materialises the exception, `chain_context` builds the
     // `__context__` link, the trace hooks run arbitrary Python and
@@ -2532,24 +2604,18 @@ pub fn handle_operation_error_unwind(
     let _ = pyre_object::gc_roots::pin_root(err.exc_object);
     err.reload(&_exc_roots, err_slot);
     // `attach_tb=False` (RaiseWithExplicitTraceback) suppresses the traceback
-    // record for the frame that performed the re-raise only.  Once that frame's
+    // record for the frame that performed the re-raise only. Once that frame's
     // record/trace decision is made, the flag is cleared so that if no handler
     // is found here and the exception propagates to the caller, that outer frame
     // records its own traceback entry — mirroring the special-exception being
     // unwrapped to a plain OperationError after one frame.
     err.set_attach_tb(true);
     // `record_application_traceback` and `exception_trace` above both allocate;
-    // `pycode` is read off the frame, so a stale frame yields a stale code
-    // object as well as a stale value stack.
+    // re-read the frame before the table search and the stack writes.
     let frame = unsafe { &mut *frame_anchor.live() };
-    // `pyopcode.py handle_operation_error`:
     // `self.getcode().lookup_exceptiontable(self.last_instr)`.
-    // The method is `@jit.elidable`; call the PyCode wrapper so the
-    // residual ABI keys on the code object, not a table slice.
-    // pyre's `last_instr` is a rustpython code-unit index; the PyPy-shaped
-    // `lookup_exceptiontable` lookup takes byte offsets, so multiply by 2.
-    // (See pycode.rs: varint values are word offsets but the lookup
-    // operates in byte space, mirroring `pycode.py`.)
+    // pyre's `last_instr` is a code-unit index; the lookup takes byte
+    // offsets, so multiply by 2.
     //
     // `frame.last_instr == -1` is the pre-first-opcode sentinel
     // (`pyframe.py` initialization).  An injected operr (`execute_frame`
@@ -2560,10 +2626,11 @@ pub fn handle_operation_error_unwind(
     // `depth == -1` sentinel (no handler).  Skip the table lookup outright
     // rather than casting -1 to `u32::MAX` (panic in debug, wrap in
     // release).
-    let lookup_result = if frame.last_instr < 0 {
+    let last_for_lookup = operation_error_last_instr(frame, err, last_instr);
+    let lookup_result = if last_for_lookup < 0 {
         None
     } else {
-        let pc_bytes = (frame.last_instr as u32) * 2;
+        let pc_bytes = (last_for_lookup as u32) * 2;
         crate::pycode::unpack_exceptiontable_lookup(unsafe {
             crate::pycode::w_code_lookup_exceptiontable(
                 frame.pycode as pyre_object::PyObjectRef,
@@ -2571,14 +2638,13 @@ pub fn handle_operation_error_unwind(
             )
         })
     };
-    let pc_units = if frame.last_instr < 0 {
+    let pc_units = if last_for_lookup < 0 {
         0u32
     } else {
-        frame.last_instr as u32
+        last_for_lookup as u32
     };
     err.reload(&_exc_roots, err_slot);
 
-    // `pypy/interpreter/pyopcode.py` exception-table dispatch.
     if let Some((target_bytes, depth, lasti)) = lookup_result {
         // `pyopcode.py handle_operation_error`: depth is relative
         // (0 = empty value stack); convert to absolute as
@@ -2587,13 +2653,10 @@ pub fn handle_operation_error_unwind(
         // `pyopcode.py handle_operation_error` → `dropvaluesuntil`.
         frame.dropvaluesuntil(target_depth);
         err.reload(&_exc_roots, err_slot);
-        // `pyopcode.py:157-170` — lasti=True: push the raise-site offset
-        // as an int below the exception, so RERAISE N can read it for
-        // traceback/f_lineno correctness.  If this dispatch was triggered
-        // by RERAISE (reraise_lasti from PyError, mirroring PyPy's
-        // `handle_operation_error(reraise_lasti=...)`), use the original
-        // raise-site lasti the RERAISE carried; otherwise use the current
-        // instruction (the raising site itself).
+        // lasti=True: push the raise-site offset as an int below the
+        // exception, so RERAISE N can read it. If this dispatch was
+        // triggered by RERAISE (`reraise_lasti`), use the original
+        // raise-site lasti; otherwise use the raising instruction.
         if lasti {
             let lasti_value: i64 = if err.reraise_lasti >= 0 {
                 err.reraise_lasti as i64
@@ -2619,19 +2682,19 @@ pub fn handle_operation_error_unwind(
         let frame = unsafe { &mut *frame_anchor.live() };
         pyre_object::gc_roots::shadow_stack_set(exc_slot, exc_obj);
         frame.push(pyre_object::gc_roots::shadow_stack_get(exc_slot));
-        // The exception is now on this frame's handler.  Drop the backend
-        // `_store_exception` cells so a later compiled `GUARD_NO_EXCEPTION`
-        // does not re-deliver the value this except already consumed.
+        // The exception is now on this frame's handler. Drop the backend
+        // exception cells so a later compiled `GUARD_NO_EXCEPTION` does not
+        // re-deliver the value this except already consumed.
         crate::runtime_ops::jit_clear_published_exception();
-        // The decoded `target` is a byte offset; pyre's `next_instr` is a
+        // The decoded `target` is a byte offset; `next_instr` is a
         // code-unit index, so divide by 2.
-        *next_instr = (target_bytes / 2) as usize;
+        let next_instr = (target_bytes / 2) as usize;
         // The handler pc goes on the live frame here, where the anchor still
         // names it (`pyopcode.py` `dispatch_bytecode` sets `last_instr` on the
         // reloaded `self`); a caller's pre-call frame pointer is stale after
         // the collecting calls above.
-        frame.set_last_instr_from_next_instr(*next_instr);
-        return true;
+        frame.set_last_instr_from_next_instr(next_instr);
+        return next_instr as i64;
     }
 
     // `pyopcode.py:175-185` no-handler propagation: if this unwind was
@@ -2647,49 +2710,90 @@ pub fn handle_operation_error_unwind(
     frame.set_frame_finished_execution(true);
     err.set_exc_object(pyre_object::gc_roots::shadow_stack_get(exc_slot));
 
-    false
+    -1
+}
+
+/// `pyopcode.py PyFrame.handle_operation_error`.
+///
+/// Records context (`handle_bytecode_record_context`), then the application
+/// traceback (`handle_operation_error_attach_tb` when `attach_tb` is set),
+/// then searches the exception table (`handle_operation_error_unwind`).
+/// Returns the handler code-unit index, or `-1` if the exception propagates.
+#[inline(never)]
+#[majit_macros::dont_look_inside_cannot_raise]
+pub fn handle_operation_error(
+    frame: &mut PyFrame,
+    err: &mut PyError,
+    last_instr: i64,
+    context_source: ContextSource,
+) -> i64 {
+    // `record_context` and the attach_tb block allocate; root the frame
+    // before either and re-read it from the anchor at each use.
+    let frame_anchor = FrameAnchor::new(frame);
+    if !handle_bytecode_record_context(err, context_source) {
+        return -1;
+    }
+    // `pyopcode.py PyFrame.handle_operation_error`: the `if attach_tb:` block.
+    if err.attach_tb {
+        let live_frame = unsafe { &mut *frame_anchor.live() };
+        if last_instr > 0 {
+            live_frame.last_instr = last_instr as isize;
+        }
+        match handle_operation_error_attach_tb(live_frame, err.as_raw() as PyObjectRef) {
+            Ok(cell) => *err = PyError::from_raw(cell),
+            Err(trace_err) => {
+                *err = trace_err;
+                return -1;
+            }
+        }
+    }
+    handle_operation_error_unwind(unsafe { &mut *frame_anchor.live() }, err, last_instr)
+}
+
+/// Try to dispatch an exception using the exception table.
+///
+/// Handler code-unit index, or `-1` if the exception should propagate.
+#[inline(never)]
+#[majit_macros::dont_look_inside_cannot_raise]
+pub fn handle_exception(frame: &mut PyFrame, err: &mut PyError) -> i64 {
+    // `-1` means "read the live field". A trace hook inside
+    // `handle_operation_error` may move `last_instr` before the record.
+    handle_operation_error(frame, err, -1, ContextSource::GeneratorChain)
 }
 
 /// [`handle_exception`] with an explicit context source
 /// (`pyframe.py PyFrame.resume_execute_frame` records the context of a thrown-in
 /// `SApplicationException` before the handler search).
 #[inline(never)]
-#[majit_macros::dont_look_inside]
+#[majit_macros::dont_look_inside_cannot_raise]
 pub fn handle_exception_with_context(
     frame: &mut PyFrame,
     err: &mut PyError,
-    next_instr: &mut usize,
     context_source: ContextSource,
-) -> bool {
-    // `record_context` and the attach_tb block allocate; root the frame
-    // before either and re-read it from the anchor at each use.
-    let frame_anchor = FrameAnchor::new(frame);
-    if !handle_bytecode_record_context(err, context_source) {
-        return false;
-    }
-    // `pyopcode.py PyFrame.handle_operation_error`: the `if attach_tb:` block.
-    if err.attach_tb {
-        match handle_operation_error_attach_tb(
-            unsafe { &mut *frame_anchor.live() },
-            err.as_raw() as PyObjectRef,
-        ) {
-            Ok(cell) => *err = PyError::from_raw(cell),
-            Err(trace_err) => {
-                *err = trace_err;
-                return false;
-            }
-        }
-    }
-    let _err_roots = pyre_object::gc_roots::push_roots();
-    let err_slot = err.pin(&_err_roots);
-    err.reload(&_err_roots, err_slot);
-    let handled = handle_operation_error_unwind(
-        unsafe { &mut *frame_anchor.live() },
-        err.clone(),
-        next_instr,
-    );
-    err.reload(&_err_roots, err_slot);
-    handled
+) -> i64 {
+    // `-1` means "read the live field" after the trace hook.
+    handle_operation_error(frame, err, -1, context_source)
+}
+
+/// Portal entry for [`handle_operation_error`].
+///
+/// `handle_exception` has no extracted jitcode (too large once traceback
+/// hooks are included), so a residual of that whole function becomes
+/// `Finish(ExitFrameWithException)` and never enters `except`. This
+/// wrapper keeps the word-sized `(frame, err, last_instr)` residual the
+/// portal already calls. Its first step is still the traceback record;
+/// the table search runs only after that.
+///
+/// `cannot_raise`: a leftover RAISE exception in the interpret TLS must
+/// not turn this i64-returning lookup into `Finish(ExitFrameWithException)`.
+/// `last_instr` is a virtualizable field. A residual that reads it off
+/// the concrete frame sees 0 after resume (the live value is in the
+/// vable box). The portal passes the box as this word so the record and
+/// the except-table lookup both see the raising instruction.
+#[inline(never)]
+#[majit_macros::dont_look_inside_cannot_raise]
+pub fn dispatch_exception_handler(frame: &mut PyFrame, err: &mut PyError, last_instr: i64) -> i64 {
+    handle_operation_error(frame, err, last_instr, ContextSource::GeneratorChain)
 }
 
 enum FrameResume {
@@ -2701,13 +2805,7 @@ enum FrameResume {
 /// exception table (`pyframe.py` `resume_execute_frame` →
 /// `handle_operation_error`). `Err` means no handler caught it.
 fn dispatch_resume_error(frame: &mut PyFrame, mut err: PyError) -> Result<(), PyError> {
-    let mut next_instr = frame.next_instr();
-    if !handle_exception_with_context(
-        frame,
-        &mut err,
-        &mut next_instr,
-        ContextSource::ResumedFrameOnly,
-    ) {
+    if handle_exception_with_context(frame, &mut err, ContextSource::ResumedFrameOnly) < 0 {
         return Err(err);
     }
     Ok(())
@@ -3094,7 +3192,11 @@ pub fn eval_loop_plain(frame: &mut PyFrame) -> PyResult {
 /// move, so the loop re-reads it from its `FrameAnchor` slot after every
 /// collecting call (`shadowstack.py` `pop_roots`), matching `eval_loop_jit`.
 /// A JIT nursery frame is resumed through `eval_loop_jit`.
-fn eval_loop(frame: &mut PyFrame, ec: *mut crate::PyExecutionContext, relink: bool) -> PyResult {
+pub fn eval_loop(
+    frame: &mut PyFrame,
+    ec: *mut crate::PyExecutionContext,
+    relink: bool,
+) -> PyResult {
     // Bump the monotonic frame eval-loop entry odometer: a user Python frame
     // is about to run bytecode.  The FBW FOR_ITER Option-C guard snapshots
     // this around a residual call to detect a body effect that ran through
@@ -3175,7 +3277,9 @@ fn eval_loop(frame: &mut PyFrame, ec: *mut crate::PyExecutionContext, relink: bo
                 // at `last_instr`.
                 if let Err(mut err) = trace_result {
                     f = frame_anchor.live();
-                    if handle_exception(unsafe { &mut *f }, &mut err, &mut next_instr) {
+                    let handler_pc = handle_exception(unsafe { &mut *f }, &mut err);
+                    if handler_pc >= 0 {
+                        next_instr = handler_pc as usize;
                         f = frame_anchor.live();
                         continue;
                     }
@@ -3198,7 +3302,9 @@ fn eval_loop(frame: &mut PyFrame, ec: *mut crate::PyExecutionContext, relink: bo
                 if ticker < 0 {
                     if let Err(mut err) = unsafe { (*ec).perform_actions(f) } {
                         f = frame_anchor.live();
-                        if handle_exception(unsafe { &mut *f }, &mut err, &mut next_instr) {
+                        let handler_pc = handle_exception(unsafe { &mut *f }, &mut err);
+                        if handler_pc >= 0 {
+                            next_instr = handler_pc as usize;
                             f = frame_anchor.live();
                             continue;
                         }
@@ -3218,7 +3324,9 @@ fn eval_loop(frame: &mut PyFrame, ec: *mut crate::PyExecutionContext, relink: bo
                 crate::executioncontext::service_eval_breaker(std::ptr::null_mut(), f)
             {
                 f = frame_anchor.live();
-                if handle_exception(unsafe { &mut *f }, &mut err, &mut next_instr) {
+                let handler_pc = handle_exception(unsafe { &mut *f }, &mut err);
+                if handler_pc >= 0 {
+                    next_instr = handler_pc as usize;
                     f = frame_anchor.live();
                     continue;
                 }
@@ -3256,7 +3364,9 @@ fn eval_loop(frame: &mut PyFrame, ec: *mut crate::PyExecutionContext, relink: bo
                 return Ok(result);
             }
             Err(mut err) => {
-                if handle_exception(unsafe { &mut *f }, &mut err, &mut next_instr) {
+                let handler_pc = handle_exception(unsafe { &mut *f }, &mut err);
+                if handler_pc >= 0 {
+                    next_instr = handler_pc as usize;
                     f = frame_anchor.live();
                     continue;
                 }
@@ -3296,7 +3406,7 @@ impl SharedOpcodeHandler for PyFrame {
     fn push_anchored(anchor: &Self::Anchor, value: Self::Value) -> Result<(), PyError> {
         // A JIT-created frame lives in the nursery and the allocating step may
         // have relocated it; push onto the forwarded live frame.
-        unsafe { &mut *anchor.live() }.push(value);
+        unsafe { &mut *anchor.live() }.push_on_self(value);
         Ok(())
     }
 
@@ -3342,10 +3452,59 @@ impl SharedOpcodeHandler for PyFrame {
         callable: Self::Value,
         args: &[Self::Value],
     ) -> Result<Self::Value, PyError> {
+        if args.is_empty() {
+            let value = crate::call::call_zero_arg_in_frame(self as *mut PyFrame, callable);
+            if value.is_null() {
+                return Err(
+                    crate::call::take_call_error().unwrap_or(PyError::type_error("call failed"))
+                );
+            }
+            return Ok(value);
+        }
+        if args.len() == 1 {
+            let value = crate::call::call_one_arg_in_frame(self as *mut PyFrame, callable, args[0]);
+            if value.is_null() {
+                return Err(
+                    crate::call::take_call_error().unwrap_or(PyError::type_error("call failed"))
+                );
+            }
+            return Ok(value);
+        }
         call_callable(self, callable, args)
     }
 
+    fn call_callable_zero(&mut self, callable: Self::Value) -> Result<Self::Value, PyError> {
+        let value = crate::call::call_zero_arg_in_frame(self as *mut PyFrame, callable);
+        if value.is_null() {
+            return Err(
+                crate::call::take_call_error().unwrap_or(PyError::type_error("call failed"))
+            );
+        }
+        Ok(value)
+    }
+
+    fn call_callable_one(
+        &mut self,
+        callable: Self::Value,
+        arg: Self::Value,
+    ) -> Result<Self::Value, PyError> {
+        let value = crate::call::call_one_arg_in_frame(self as *mut PyFrame, callable, arg);
+        if value.is_null() {
+            return Err(
+                crate::call::take_call_error().unwrap_or(PyError::type_error("call failed"))
+            );
+        }
+        Ok(value)
+    }
+
     fn build_list(&mut self, items: &[Self::Value]) -> Result<Self::Value, PyError> {
+        // `listobject.py` `get_strategy_from_list_object` / `make_empty_list`:
+        // an empty list allocates `W_ListObject` with `EmptyListStrategy`
+        // directly (loop-free), so `[]` virtualizes instead of calling into
+        // `build_list_from_refs` as a residual.
+        if items.is_empty() {
+            return Ok(pyre_object::listobject::w_list_make_empty());
+        }
         Ok(build_list_from_refs(items))
     }
 
@@ -3471,51 +3630,43 @@ impl NamespaceOpcodeHandler for PyFrame {
     /// `pyopcode.py:LOAD_NAME` `space.finditem_str(w_locals, name)`.
     fn load_name_value(&mut self, name: &str, nameindex: usize) -> Result<Self::Value, PyError> {
         let mut w_locals = self.get_w_locals();
-        if !w_locals.is_null() {
-            // At module scope `initialize_frame_scopes` binds `w_locals` to the
-            // very same object as `w_globals`, so the locals probe here is a
-            // redundant copy of the globals lookup `load_global_value` runs
-            // next: same dict, same builtins fallback, identical result. Skip
-            // it when they are identical — both to avoid the double lookup and,
-            // critically, to avoid materializing a throwaway `w_str` key on
-            // every module-loop LOAD_NAME (`load_global_value` already probes
-            // the globals dict borrow-based via `getitem_str` + the cell cache).
-            let w_globals = self.get_w_globals();
-            if !std::ptr::eq(w_locals, w_globals) {
-                // pyopcode.py:967-968 `w_value = space.finditem_str(
-                // self.getorcreatedebug().w_locals, varname)`. The probe is
-                // `finditem_str`, not `getitem`: an exact dict answers from its
-                // strategy with the borrowed key, so neither the wrapped key nor
-                // a KeyError is built. A class body reads every one of its names
-                // through here, and the names it does not bind itself — a module
-                // global, a builtin — miss on every pass, which is the miss that
-                // shortcut exists for. `finditem_str` keeps a dict subclass on
-                // the generic path, where a `__getitem__` or `__missing__`
-                // override still runs.
-                // `pyopcode.py w_varname = self.getname_w(nameindex)`:
-                // the generic arm names its key through `co_names_w`, so a
-                // namespace that cannot use the borrowed-key shortcut — a
-                // `dict` subclass, a non-dict mapping — wraps no key of its own
-                // per execution either.
-                let anchor = FrameAnchor::new(self);
-                if let Some(value) = pyre_object::with_roots!(w_locals =>
-                    crate::baseobjspace::finditem_str_named(
-                        w_locals,
-                        name,
-                        self.getcode_w(),
-                        nameindex,
-                    )
-                )? {
-                    return crate::lazyimport::maybe_reify_str(value, name, w_locals);
-                }
-                // pyopcode.py LOAD_NAME: a missing locals entry falls through
-                // to LOAD_GLOBAL_cached. shadowstack.py pop_roots rewrites
-                // `self` across finditem_str.
-                return unsafe { &mut *anchor.live() }.load_global_value(name, nameindex);
+        // At module scope `initialize_frame_scopes` binds `w_locals` to the
+        // very same object as `w_globals`, so comparing pointers first skips
+        // the locals probe and avoids emitting a separate `GuardNonnull(w_locals)`
+        // before `is_w(w_locals, w_globals)` (`pyopcode.py LOAD_NAME`).
+        let w_globals = self.get_w_globals();
+        if !std::ptr::eq(w_locals, w_globals) && !w_locals.is_null() {
+            // `pyopcode.py LOAD_NAME`: `w_value = space.finditem_str(
+            // self.getorcreatedebug().w_locals, varname)`. The probe is
+            // `finditem_str`, not `getitem`: an exact dict answers from its
+            // strategy with the borrowed key, so neither the wrapped key nor
+            // a KeyError is built. A class body reads every one of its names
+            // through here, and the names it does not bind itself — a module
+            // global, a builtin — miss on every pass, which is the miss that
+            // shortcut exists for. `finditem_str` keeps a dict subclass on
+            // the generic path, where a `__getitem__` or `__missing__`
+            // override still runs.
+            // `pyopcode.py w_varname = self.getname_w(nameindex)`:
+            // the generic arm names its key through `co_names_w`, so a
+            // namespace that cannot use the borrowed-key shortcut — a
+            // `dict` subclass, a non-dict mapping — wraps no key of its own
+            // per execution either.
+            let anchor = FrameAnchor::new(self);
+            if let Some(value) = pyre_object::with_roots!(w_locals =>
+                crate::baseobjspace::finditem_str_named(
+                    w_locals,
+                    name,
+                    self.getcode_w(),
+                    nameindex,
+                )
+            )? {
+                return crate::lazyimport::maybe_reify_str(value, name, w_locals);
             }
-            return self.load_global_value(name, nameindex);
+            // pyopcode.py LOAD_NAME: a missing locals entry falls through
+            // to LOAD_GLOBAL_cached. shadowstack.py pop_roots rewrites
+            // `self` across finditem_str.
+            return unsafe { &mut *anchor.live() }.load_global_value(name, nameindex);
         }
-        // No locals mapping bound (degenerate): fall through to globals.
         self.load_global_value(name, nameindex)
     }
 
@@ -3743,6 +3894,18 @@ impl NamespaceOpcodeHandler for PyFrame {
     }
 }
 
+/// `pyopcode.py _load_global_failed` — `@dont_inline`.
+///
+/// `_load_global` wraps `varname` with `space.newtext` and hands the
+/// `W_Root` to this helper. Formatting here keeps `format!` /
+/// `stroruni.concat` out of the inlined lookup graph: a borrowed `&str`
+/// name is two words and a residual concat would see a null GCREF.
+#[majit_macros::dont_look_inside]
+pub(crate) fn load_global_failed(w_varname: PyObjectRef) -> PyError {
+    let name = unsafe { pyre_object::unicodeobject::w_str_get_wtf8(w_varname) };
+    PyError::oefmt_name_error(format!("name '{name}' is not defined"), w_varname)
+}
+
 impl StackOpcodeHandler for PyFrame {
     /// `pyopcode.py SWAP` is `@jit.unroll_safe`.
     #[majit_macros::unroll_safe]
@@ -3806,22 +3969,12 @@ pub unsafe fn load_global_via_cache_extern(
     }
 }
 
-/// `pyopcode.py:855-859 space.setitem_str(w_ns, varname, w_value)` on a real
-/// `W_DictObject` / `W_ModuleDictObject`: stores by borrowed `&str` through the
-/// strategy without materializing a throwaway `w_str` (an overwrite reuses the
-/// stored key; only a new name allocates one).  This is the raw mapping store,
-/// not `__setitem__`, exactly as the object-keyed `setitem` resolves a dict.
+/// `pyopcode.py space.setitem_str(w_ns, varname, w_value)` on a real
+/// `W_DictObject` / `W_ModuleDictObject`. `varname` is an rpython `str`
+/// (one GCREF); the wrapped `co_names_w` name is that word.
 ///
 /// Answers `false` when `w_ns` is not a dict, leaving the caller on the
-/// object-keyed path: a dict subclass is an ordinary instance in pyre and must
-/// keep its mapping identity and any `__setitem__` override, and a non-dict
-/// mapping (`exec(src, g, mapping)`) has no strategy to store into.
-///
-/// `hash` is `name`'s digest when the caller holds it — the memo
-/// `rstr.py ll_strhash` keeps in the shared `co_names_w` string
-/// (`crate::baseobjspace::named_key_hash`), so a stored name is hashed once per
-/// string rather than once per opcode.  Zero leaves the strategy to hash the
-/// borrowed bytes.
+/// object-keyed path. `hash` is `ll_strhash` of the shared name string.
 /// `ModuleDictStrategy.setitem_str` is void and can raise MemoryError; callers check `gc_alloc_failed_pending` after it, the `exceptiontransform.py gen_exc_check` shape, which the annotator folds out of the jitcode.
 fn store_name_into_dict(w_ns: PyObjectRef, name: &str, hash: i64, value: PyObjectRef) -> bool {
     if !unsafe { pyre_object::is_dict(w_ns) } {
@@ -4001,7 +4154,7 @@ unsafe fn load_global_via_cache(
 ) -> Result<Option<PyObjectRef>, PyError> {
     use pyre_object::celldict::unwrap_cell;
     use pyre_object::dictmultiobject::{DictOperationGuard, W_ModuleDictObject};
-    let module_guard = DictOperationGuard::new(w_module_dict, &[w_builtin, pycode]);
+    let module_guard = DictOperationGuard::new2(w_module_dict, w_builtin, pycode);
     let mut w_module_dict = module_guard.root(0);
     let mut w_builtin = module_guard.root(1);
     let mut pycode = module_guard.root(2);
@@ -4759,6 +4912,11 @@ impl IterOpcodeHandler for PyFrame {
         // (`framework.py` `gct_direct_call`, `shadowstack.py` `pop_roots`).
         let mut self_ref = self as *mut PyFrame as PyObjectRef;
         match pyre_object::with_roots!(iter, self_ref => crate::baseobjspace::next(iter)) {
+            // `jit_next` / `list_iter_descr_next` signal exhaustion with a
+            // null ref so FOR_ITER's GuardNonnull is the loop exit. A
+            // residual CALL_ASSEMBLER that returns that null through
+            // `space.next` must not become a STORE of the dest.
+            Ok(result) if result.is_null() => Ok(None),
             Ok(result) => Ok(Some(result)),
             Err(e) => {
                 let (stop, mut e) =
@@ -4823,7 +4981,7 @@ impl ControlFlowOpcodeHandler for PyFrame {
     fn finish_value(&mut self, value: Self::Value) -> Result<StepResult<Self::Value>, PyError> {
         #[cfg(not(feature = "sandbox"))]
         if interp_return_log_enabled() {
-            interp_return_log(self, value);
+            log_interp_return(self, value);
         }
         self.set_frame_finished_execution(true);
         Ok(StepResult::Return(value))
@@ -4922,12 +5080,10 @@ impl ConstantOpcodeHandler for PyFrame {
         // realize a wrapper directly.  Top-level `LOAD_CONST` of a code constant
         // goes through `constant_at` below.
         //
-        // Defensive: the compiler does not emit that shape, and both routes into
-        // here are narrow.  `load_const_value` is entered either from the trait
-        // default `constant_at` — which `PyFrame`, the only implementor,
-        // overrides — or from `opcode_load_const` by way of
-        // `OpcodeStepExecutor::load_const`, which no caller in the tree invokes
-        // today, though `opcode_load_const` is registered as a JIT call target.
+        // Defensive: the compiler does not emit that shape.  Nested code
+        // constants reach here from `opcode_load_const` /
+        // `OpcodeStepExecutor::load_const` (no caller in the tree today,
+        // though `opcode_load_const` is registered as a JIT call target).
         // So the copy this makes is not on a measured path; see
         // `box_code_constant` for why removing it is not worth its price.
         crate::pycode::box_code_constant(code)
@@ -5303,6 +5459,35 @@ fn import_module_importhook(
     )
 }
 
+impl PyFrame {
+    /// `argument.py` `make_arguments` copies the explicit args, then calls.
+    /// `@jit.unroll_safe` so the `nargs` walk is not a backedge of `call`.
+    /// The list stays here: returning a `Vec` is a pointer plus a length,
+    /// and `flatten.py` `insert_renamings` copies the length into the
+    /// pointer register.
+    #[majit_macros::unroll_safe]
+    fn call_explicit_args(&mut self, nargs: usize) -> Result<(), PyError> {
+        let mut args = Vec::with_capacity(nargs);
+        for _ in 0..nargs {
+            args.push(self.pop());
+        }
+        args.reverse();
+        let null_or_self = self.pop();
+        let callable = self.pop();
+        let anchor = FrameAnchor::new(self);
+        let result = if null_or_self.is_null() {
+            self.call_callable(callable, &args)?
+        } else {
+            let mut full_args = Vec::with_capacity(1 + args.len());
+            full_args.push(null_or_self);
+            full_args.extend_from_slice(&args);
+            self.call_callable(callable, &full_args)?
+        };
+        unsafe { &mut *anchor.live() }.push_on_self(result);
+        Ok(())
+    }
+}
+
 /// Jitted `LOAD_ATTR` value path (`pyopcode.py LOAD_ATTR` `space.getattr`).
 /// Own Open (`zip_two_tuple_next`) so `shadow_stack_erase` can rewrite
 /// the pins. Unique look-inside of `getattr_str` with a rust `&str`
@@ -5339,8 +5524,19 @@ impl OpcodeStepExecutor for PyFrame {
         crate::baseobjspace::text_w(w_name)
     }
 
-    /// The generic default walks `small_int_constant` → `int_constant`
-    /// → `w_int_new` and writes a translator-local `&INT_TYPE`.
+    fn last_instr(&self) -> isize {
+        self.last_instr
+    }
+
+    fn as_pyframe_ptr(&self) -> i64 {
+        self as *const PyFrame as i64
+    }
+
+    /// The generic `OpcodeStepExecutor::load_small_int` default walks
+    /// `ConstantOpcodeHandler::small_int_constant`'s trait-default
+    /// (`int_constant` → `w_int_new`). That look-inside writes a
+    /// translator-local `&INT_TYPE`. Use the interned table so
+    /// `type(w1) is type(w2)` sees the process `INT_TYPE`.
     fn load_small_int(&mut self, value: i64) -> Result<(), PyError> {
         let w = w_small_int_const(value);
         self.push_value(w)
@@ -5678,36 +5874,41 @@ impl OpcodeStepExecutor for PyFrame {
                 let w_value = self.live_mut().pop();
                 unsafe {
                     if crate::baseobjspace::exception_is_valid_obj_as_class_w(w_value) {
-                        // Root the class, the normalized `cause`, and the
-                        // invalid `OperationError` across the instantiation.
-                        // `instantiate_raised_class` allocates
-                        // (`malloc_fixedsize` → `collect_and_reserve`); those
-                        // live only in Rust locals until `attach_raise_cause`
-                        // reads them. Re-read each slot afterwards.
+                        // Root the class and the normalized `RaiseCause` handle
+                        // across the instantiation. `instantiate_raised_class`
+                        // allocates (`malloc_fixedsize` → `collect_and_reserve`).
+                        // The handle's trace keeps `w_cause` and `invalid`.
                         let _roots = pyre_object::gc_roots::push_roots();
                         let value_slot = pyre_object::gc_roots::shadow_stack_len();
                         let _ = pyre_object::gc_roots::pin_root(w_value);
-                        let (mut cause, cause_pins) = match cause {
-                            Some(mut c) => {
-                                let pins = c.pin(&_roots);
-                                (Some(c), Some(pins))
-                            }
-                            None => (None, None),
-                        };
+                        let cause_slot = cause.map(|c| {
+                            let slot = pyre_object::gc_roots::shadow_stack_len();
+                            let _ = pyre_object::gc_roots::pin_root(c.as_pyobject_ref());
+                            slot
+                        });
                         let result = instantiate_raised_class(
                             pyre_object::gc_roots::shadow_stack_get(value_slot),
                         )?;
                         let _ = pyre_object::gc_roots::shadow_stack_get(value_slot);
-                        let cause = match (cause, cause_pins) {
-                            (Some(mut c), Some(pins)) => {
-                                c.reload(&_roots, pins);
-                                Some(c)
-                            }
-                            (c, _) => c,
-                        };
+                        let cause = cause_slot.map(|slot| unsafe {
+                            RaiseCauseRef::from_pyobject_ref(
+                                pyre_object::gc_roots::shadow_stack_get(slot),
+                            )
+                        });
                         attach_raise_cause(result, cause)?;
                         Err(PyError::from_exc_object(result))
                     } else if pyre_object::is_exception(w_value) {
+                        let _roots = pyre_object::gc_roots::push_roots();
+                        let cause_slot = cause.map(|c| {
+                            let slot = pyre_object::gc_roots::shadow_stack_len();
+                            let _ = pyre_object::gc_roots::pin_root(c.as_pyobject_ref());
+                            slot
+                        });
+                        let cause = cause_slot.map(|slot| unsafe {
+                            RaiseCauseRef::from_pyobject_ref(
+                                pyre_object::gc_roots::shadow_stack_get(slot),
+                            )
+                        });
                         attach_raise_cause(w_value, cause)?;
                         Err(PyError::from_exc_object(w_value))
                     } else {
@@ -5883,20 +6084,6 @@ impl OpcodeStepExecutor for PyFrame {
             crate::bytecode::Invert::Yes => !result,
         };
         Self::push_anchored(&anchor, pyre_object::w_bool_from(inverted))
-    }
-
-    // ── IsOp (is / is not) ──
-    // PyPy: pyopcode.py COMPARE_OP with 'is' / 'is not'
-
-    fn is_op(&mut self, invert: crate::bytecode::Invert) -> Result<(), PyError> {
-        let b = self.pop();
-        let a = self.pop();
-        let invert = match invert {
-            crate::bytecode::Invert::No => 0,
-            crate::bytecode::Invert::Yes => 1,
-        };
-        self.push(crate::runtime_ops::is_op(a, b, invert));
-        Ok(())
     }
 
     // ── ToBool ──
@@ -6867,6 +7054,10 @@ impl OpcodeStepExecutor for PyFrame {
         Ok(())
     }
 
+    fn load_method_cached(&mut self, name: &str, _nameindex: usize) -> Result<(), PyError> {
+        OpcodeStepExecutor::load_method(self, name)
+    }
+
     fn load_special(&mut self, name: &str) -> Result<(), PyError> {
         let mut obj = self.pop();
         // The descriptor `__get__` allocates and can relocate a JIT-created
@@ -7040,34 +7231,67 @@ impl OpcodeStepExecutor for PyFrame {
                     // baseobjspace.py `call_valuestack` self.pushvalue(w_result). The callee may
                     // have relocated this frame via a minor collection, so push
                     // onto the forwarded live frame, not the pre-call pointer.
-                    unsafe { &mut *anchor.live() }.push(result);
+                    unsafe { &mut *anchor.live() }.push_on_self(result);
                     return Ok(());
                 }
             }
         }
 
         // Slow path: method call or non-Function callable.
-        // `baseobjspace.py call_valuestack` builds args through
-        // `frame.make_arguments` (`peekvalues`) then `dropvalues`.
-        // The CALL stack is `[callable, null_or_self, arg0..]`, so the
-        // explicit args pop through `popvalues` (`pyframe.py popvalues`).
-        let args = self.popvalues(nargs);
-        let null_or_self = self.pop();
-        let callable = self.pop();
-
-        let anchor = FrameAnchor::new(self);
-        let result = if null_or_self.is_null() {
-            call_callable(self, callable, &args)?
-        } else {
-            let mut full_args = Vec::with_capacity(1 + args.len());
-            full_args.push(null_or_self);
-            full_args.extend_from_slice(&args);
-            call_callable(self, callable, &full_args)?
-        };
-        // The callee may have relocated this frame via a minor collection;
-        // push onto the forwarded live frame, not the pre-call pointer.
-        unsafe { &mut *anchor.live() }.push(result);
-        Ok(())
+        // Zero explicit args and no bound self: residual-call a word ABI
+        // (`frame`, callable) so portal jitcode never records a `&[]`.
+        if nargs == 0 {
+            let null_or_self = self.pop();
+            let callable = self.pop();
+            let anchor = FrameAnchor::new(self);
+            let result = if null_or_self.is_null() {
+                let value = crate::call::call_zero_arg_in_frame(self as *mut PyFrame, callable);
+                if value.is_null() {
+                    return Err(crate::call::take_call_error()
+                        .unwrap_or(PyError::type_error("call failed")));
+                }
+                value
+            } else {
+                let value = crate::call::call_one_arg_in_frame(
+                    self as *mut PyFrame,
+                    callable,
+                    null_or_self,
+                );
+                if value.is_null() {
+                    return Err(crate::call::take_call_error()
+                        .unwrap_or(PyError::type_error("call failed")));
+                }
+                value
+            };
+            unsafe { &mut *anchor.live() }.push_on_self(result);
+            return Ok(());
+        }
+        // One explicit arg and no bound self: residual-call a word ABI
+        // (`frame`, callable, arg) instead of building a `&[T]` the
+        // portal interpret would dereference as a symbolic pointer.
+        if nargs == 1 {
+            let arg = self.pop();
+            let null_or_self = self.pop();
+            let callable = self.pop();
+            let anchor = FrameAnchor::new(self);
+            let result = if null_or_self.is_null() {
+                let value = crate::call::call_one_arg_in_frame(self as *mut PyFrame, callable, arg);
+                if value.is_null() {
+                    return Err(crate::call::take_call_error()
+                        .unwrap_or(PyError::type_error("call failed")));
+                }
+                value
+            } else {
+                call_callable(self, callable, &[null_or_self, arg])?
+            };
+            unsafe { &mut *anchor.live() }.push_on_self(result);
+            return Ok(());
+        }
+        // `pyframe.py popvalues` / `argument.py make_arguments` are
+        // `@jit.unroll_safe`. The loop stays out of `call` so
+        // `call_valuestack` itself has no backedge (`policy.py`
+        // `look_inside_graph`).
+        self.call_explicit_args(nargs)
     }
 
     // ── call_function_ex ──
@@ -7095,7 +7319,7 @@ impl OpcodeStepExecutor for PyFrame {
             crate::call::call_function_ex(self, callable, self_or_null, args_obj, kwargs_or_null)?;
         // The callee may have relocated this frame via a minor collection;
         // push onto the forwarded live frame, not the pre-call pointer.
-        unsafe { &mut *anchor.live() }.push(result);
+        unsafe { &mut *anchor.live() }.push_on_self(result);
         Ok(())
     }
 
@@ -7126,7 +7350,7 @@ impl OpcodeStepExecutor for PyFrame {
         let result = crate::call::call_kw(self, callable, self_or_null, &args, kwarg_names)?;
         // The callee may have relocated this frame via a minor collection;
         // push onto the forwarded live frame, not the pre-call pointer.
-        unsafe { &mut *anchor.live() }.push(result);
+        unsafe { &mut *anchor.live() }.push_on_self(result);
         Ok(())
     }
 
@@ -7176,6 +7400,10 @@ impl OpcodeStepExecutor for PyFrame {
         // receiver across that collecting call (shadowstack.py push_roots).
         pyre_object::with_roots!(obj => crate::baseobjspace::delattr_str(obj, name))?;
         Ok(())
+    }
+
+    fn delete_attr_cached(&mut self, name: &str, _nameindex: usize) -> Result<(), PyError> {
+        OpcodeStepExecutor::delete_attr(self, name)
     }
 
     // ── set_update ──

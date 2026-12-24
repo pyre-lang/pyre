@@ -507,6 +507,14 @@ fn niche_option_predicate(call: &CallPayload, llbc: &Llbc) -> bool {
     })
 }
 
+/// True when a formal (or the return) is the anchor ADT or a borrow of
+/// it. After lowering those words are the frame `Ref`; the host function
+/// still takes `{depth: usize}`.
+pub(crate) fn fun_decl_erased_anchor_abi(fd: &FunDecl, llbc: &Llbc) -> bool {
+    let takes = |ty: &TyRef| tyref_is_anchor(ty, llbc) || tyref_is_borrow_of_anchor(ty, llbc);
+    takes(&fd.signature.output) || fd.signature.inputs.iter().any(takes)
+}
+
 /// `Some(callee)` when `call` passes a pointer to an anchor-containing
 /// value into a callee that stays residual. Erased anchor operations
 /// are not escapes.
@@ -728,6 +736,19 @@ mod tests {
             kind: PlaceKind::Local(i),
             ty,
         })
+    }
+
+    #[test]
+    fn fun_decl_erased_anchor_abi_follows_the_formal_type() {
+        let llbc = fixture();
+        let new = llbc.fn_by_id(1).expect("FrameAnchor::new");
+        assert!(fun_decl_erased_anchor_abi(new, &llbc));
+        let live = llbc.fn_by_id(2).expect("FrameAnchor::live");
+        assert!(fun_decl_erased_anchor_abi(live, &llbc));
+        let push = llbc.fn_by_id(3).expect("frame_anchor_push");
+        assert!(!fun_decl_erased_anchor_abi(push, &llbc));
+        let other = llbc.fn_by_id(6).expect("other::frame_anchor_push");
+        assert!(!fun_decl_erased_anchor_abi(other, &llbc));
     }
 
     #[test]
