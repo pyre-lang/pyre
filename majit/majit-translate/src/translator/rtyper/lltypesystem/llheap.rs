@@ -5,34 +5,21 @@
 //! exposes the subset whose underlying Rust implementation already exists.
 
 pub use crate::translator::rtyper::lltypesystem::llmemory::{weakref_create, weakref_deref};
-pub use crate::translator::rtyper::lltypesystem::lltype::{MallocFlavor, malloc, typeOf};
-
-use crate::translator::rtyper::lltypesystem::lltype::{
-    _ptr, _ptr_obj, GcKind, LowLevelType, LowLevelValue, typeOf_value,
+pub use crate::translator::rtyper::lltypesystem::lltype::{
+    MallocFlavor, malloc, malloc_with_kwds, typeOf,
 };
 
-/// RPython `llheap.free = lltype.free` (`llheap.py:3`).
-///
-/// Mirrors the raw-container checks from `lltype.py`.  The
-/// `track_allocation` flag is accepted for signature parity; pyre has no
-/// leakfinder side-channel here, so freeing is just the container `_free`.
-pub fn free(p: &_ptr, flavor: MallocFlavor, _track_allocation: bool) -> Result<(), String> {
-    if flavor == MallocFlavor::Gc {
-        return Err("gc flavor free".to_string());
-    }
-    if p._togckind() != GcKind::Raw {
-        return Err("free(): only for pointers to non-gc containers".to_string());
-    }
-    match p
-        ._obj()
-        .map_err(|_| "free(): delayed pointer has no concrete object".to_string())?
-    {
-        _ptr_obj::Struct(obj) => obj._free(),
-        _ptr_obj::Array(obj) => obj._free(),
-        _ptr_obj::Opaque(obj) => obj._free(),
-        _ => return Err("free(): only for pointers to non-gc containers".to_string()),
-    }
-    Ok(())
+use crate::translator::rtyper::lltypesystem::lltype::{
+    self, _ptr, LowLevelType, LowLevelValue, typeOf_value,
+};
+
+/// RPython `free = lltype.free` (`llheap.py`).
+pub fn free(p: &_ptr, flavor: MallocFlavor, track_allocation: bool) -> Result<(), String> {
+    let flavor = match flavor {
+        MallocFlavor::Gc => "gc",
+        MallocFlavor::Raw => "raw",
+    };
+    lltype::free(p, flavor, track_allocation)
 }
 
 /// RPython `setfield = setattr` (`llheap.py`).
@@ -109,7 +96,7 @@ pub fn _is_pinned<T>(_obj: &T) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::translator::rtyper::lltypesystem::lltype::{Array, Struct};
+    use crate::translator::rtyper::lltypesystem::lltype::{Array, GcKind, Struct};
 
     #[test]
     fn llheap_exposes_lltype_and_weakref_heap_facade() {

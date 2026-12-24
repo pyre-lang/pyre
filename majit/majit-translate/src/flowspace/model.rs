@@ -2253,14 +2253,11 @@ impl HostEnv {
         // the classes are `ExtRegistryEntry`s, so calling one is a builtin
         // call and never a class instantiation.
         let rstring = HostObject::new_module("rpython.rlib.rstring");
-        rstring.module_set(
-            "StringBuilder",
-            HostObject::new_class("rstring.StringBuilder", vec![]),
-        );
-        rstring.module_set(
-            "UnicodeBuilder",
-            HostObject::new_class("rstring.UnicodeBuilder", vec![]),
-        );
+        for (name, use_unicode) in [("StringBuilder", false), ("UnicodeBuilder", true)] {
+            let class = HostObject::new_class(&format!("rstring.{name}"), vec![]);
+            rstring.module_set(name, class.clone());
+            crate::translator::rtyper::extregistry::register_string_builder(class, use_unicode);
+        }
 
         // `rpython.rtyper.lltypesystem.llmemory` — address-arithmetic
         // and weakref typing callables routed through

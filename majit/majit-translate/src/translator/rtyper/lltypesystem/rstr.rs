@@ -1103,6 +1103,11 @@ impl Repr for BaseStringIteratorRepr {
         Ok(Some(vlist[0].clone()))
     }
 
+    /// `IteratorRepr.rtype_method_next` (`rmodel.py`).
+    fn rtype_method(&self, method_name: &str, hop: &HighLevelOp) -> RTypeResult {
+        crate::translator::rtyper::rmodel::iterator_rtype_method(self, method_name, hop)
+    }
+
     /// RPython `AbstractStringIteratorRepr.newiter(self, hop)` (`rstr.py`).
     /// `hop.args_r[0].repr` is the string repr of a string or a character.
     fn newiter(&self, hop: &HighLevelOp) -> RTypeResult {
@@ -1251,6 +1256,11 @@ impl Repr for Utf8StringIteratorRepr {
 
     fn repr_class_id(&self) -> ReprClassId {
         ReprClassId::Utf8StringIteratorRepr
+    }
+
+    /// `IteratorRepr.rtype_method_next` (`rmodel.py`).
+    fn rtype_method(&self, method_name: &str, hop: &HighLevelOp) -> RTypeResult {
+        crate::translator::rtyper::rmodel::iterator_rtype_method(self, method_name, hop)
     }
 
     /// `IteratorRepr.rtype_iter` (`rmodel.py`) — an iterator is its own

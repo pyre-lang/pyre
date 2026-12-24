@@ -4834,6 +4834,67 @@ mod tests {
                 });
             assert_eq!(result.downcast_ref::<i64>(), Some(&expected), "{text:?}");
         }
+        // `IteratorRepr.rtype_method_next` (`rmodel.py`).
+        let string = || {
+            (
+                some_string(),
+                string_repr() as Arc<dyn Repr>,
+                ConstValue::byte_str("ab"),
+            )
+        };
+        let unicode = || {
+            (
+                some_unicode(),
+                unicode_repr() as Arc<dyn Repr>,
+                ConstValue::uni_str("ab".to_string()),
+            )
+        };
+        for (source, (s_arg, r_arg, text)) in [
+            (
+                "def f(s):\n    it = iter(s)\n    it.next()\n    return ord(it.next())\n",
+                string(),
+            ),
+            (
+                "def f(s):\n    it = iter(s)\n    it.next()\n    return ord(it.next())\n",
+                unicode(),
+            ),
+            (
+                "def f(s):\n    it = iter([ord(s[0]), ord(s[1])])\n    it.next()\n    return it.next()\n",
+                string(),
+            ),
+            (
+                "def f(s):\n    it = reversed([ord(s[0]), ord(s[1])])\n    return it.next()\n",
+                string(),
+            ),
+        ] {
+            let f = SourceModule::new("test", "test.py", source).def("f", |_| ());
+            let graph = rtyper
+                .annotate_helper(&f, vec![s_arg.into()])
+                .expect("annotate");
+            rtyper.specialize_more_blocks().expect("rtype");
+            let ConstValue::LLPtr(arg) = r_arg.convert_const(&text).expect("string").value else {
+                panic!("expected a string pointer");
+            };
+            let interp = Rc::new(LLInterpreter::new(rtyper.clone(), false, None));
+            let result = interp.eval_graph(
+                graph.graph.clone() as Rc<dyn Any>,
+                vec![Rc::new(LowLevelValue::Ptr(arg)) as Rc<dyn Any>],
+                false,
+            );
+            let result = result.unwrap_or_else(|e| match e {
+                FrameError::LLException { .. } => panic!("{source}: exception"),
+                FrameError::Task(e) => panic!("{source}: {}", e.message),
+            });
+            assert_eq!(result.downcast_ref::<i64>(), Some(&i64::from(b'b')));
+        }
+        // The LLInterpreter does not run the dict helpers, so the dict
+        // iterator is only rtyped.
+        let source = "def f(s):\n    d = {}\n    d[ord(s[0])] = 1\n    return iter(d).next()\n";
+        let f = SourceModule::new("test", "test.py", source).def("f", |_| ());
+        rtyper
+            .annotate_helper(&f, vec![some_string().into()])
+            .expect("annotate");
+        rtyper.specialize_more_blocks().expect("rtype");
     }
 
     /// `rtype_method_decode` (`rstr.py`): every encoding's helper agrees

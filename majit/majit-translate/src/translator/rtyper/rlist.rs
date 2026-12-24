@@ -12625,6 +12625,11 @@ impl Repr for ListIteratorRepr {
         super::pairtype::ReprClassId::ListIteratorRepr
     }
 
+    /// `IteratorRepr.rtype_method_next` (`rmodel.py`).
+    fn rtype_method(&self, method_name: &str, hop: &HighLevelOp) -> RTypeResult {
+        crate::translator::rtyper::rmodel::iterator_rtype_method(self, method_name, hop)
+    }
+
     /// RPython `IteratorRepr.rtype_iter(self, hop)` (rmodel.py) —
     /// `iter(iter(x)) <==> iter(x)`: the iterator is its own iterator, so
     /// the op is the identity on the receiver.
@@ -12837,6 +12842,11 @@ impl Repr for ReversedListIteratorRepr {
 
     fn repr_class_id(&self) -> super::pairtype::ReprClassId {
         super::pairtype::ReprClassId::ReversedListIteratorRepr
+    }
+
+    /// `IteratorRepr.rtype_method_next` (`rmodel.py`).
+    fn rtype_method(&self, method_name: &str, hop: &HighLevelOp) -> RTypeResult {
+        crate::translator::rtyper::rmodel::iterator_rtype_method(self, method_name, hop)
     }
 
     /// RPython `IteratorRepr.rtype_iter(self, hop)` (rmodel.py) —

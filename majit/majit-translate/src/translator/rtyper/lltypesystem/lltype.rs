@@ -36,6 +36,7 @@ use crate::rlib::rarithmetic::{
     RIntValue, mask_bigint, normalizedinttype, r_longlong, rint_new, rint_value,
     signed_int_overflow_message,
 };
+use crate::tool::leakfinder;
 use crate::translator::rtyper::error::TyperError;
 use crate::translator::rtyper::rclass::{FieldListAccessor, ImmutableRanking};
 use malachite_bigint::BigInt;
@@ -219,6 +220,24 @@ pub static _to_primitive: LazyLock<HashMap<&'static str, &'static str>> = LazyLo
 /// RPython `UninitializedMemoryAccess` (`lltype.py`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct UninitializedMemoryAccess;
+
+impl std::fmt::Display for UninitializedMemoryAccess {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("UninitializedMemoryAccess")
+    }
+}
+
+/// The `initialization` argument of `LowLevelType._allocate` and of the
+/// container constructors (`lltype.py`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Initialization {
+    /// `'raw'`: every primitive and pointer cell is uninitialized.
+    Raw,
+    /// `'malloc'`: as `'raw'`, but GC pointers are null.
+    Malloc,
+    /// `'example'`: every cell holds its `_defl()`.
+    Example,
+}
 
 /// RPython `_ptrEntry(ExtRegistryEntry)` (`lltype.py`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -743,6 +762,10 @@ pub enum LowLevelValue {
     Opaque(Box<_opaque>),
     Ptr(Box<_ptr>),
     InteriorPtr(Box<_interior_ptr>),
+    /// A cell of a container allocated without `zero`, before its first
+    /// write. Only the containers hold it: a read through a pointer raises
+    /// [`UninitializedMemoryAccess`].
+    Uninitialized(Box<_uninitialized>),
 }
 
 /// RPython `_fakeaddress(self, ptr)` (`llmemory.py:441-570`).
@@ -3070,7 +3093,9 @@ impl _struct {
     /// the primitive variants of `LowLevelValue`; `Struct`/`Array`
     /// variants Clone the inner `_struct`/`_array` (which themselves
     /// share their inner `_fields`/`items` via `Arc::clone` per the
-    /// shared-storage discipline).
+    /// shared-storage discipline). A cell never written is returned as
+    /// `Uninitialized`, the `uninitialized_ok=True` form of the upstream
+    /// method; the pointer accessors reject it.
     pub fn _getattr(&self, field_name: &str) -> Option<LowLevelValue> {
         self._fields
             .lock()
@@ -3142,7 +3167,8 @@ impl _array {
         self.items.lock().truncate(newlength);
     }
 
-    /// Cloned out of the lock guard — same rationale as `_struct::_getattr`.
+    /// Cloned out of the lock guard — same rationale as `_struct::_getattr`,
+    /// `uninitialized_ok` included.
     pub fn getitem(&self, index: usize) -> Option<LowLevelValue> {
         self.items.lock().get(index).cloned()
     }
@@ -3853,6 +3879,7 @@ impl _ptr {
                 }
             }
             if let Some(value) = obj.container_getitem(index) {
+                let value = value.initialized(|| format!("{:?}.{field_name}", self._TYPE))?;
                 return Ok(self._expose(InteriorOffset::Field(field_name.to_owned()), value));
             }
             return Err(self._TYPE._nofield(field_name));
@@ -3871,7 +3898,8 @@ impl _ptr {
             })?
             && let Some(value) = obj._getattr(field_name)
         {
-            return Ok(self._expose(InteriorOffset::Field(field_name.to_owned()), value.clone()));
+            let value = value.initialized(|| format!("{:?}.{field_name}", self._TYPE))?;
+            return Ok(self._expose(InteriorOffset::Field(field_name.to_owned()), value));
         }
         match self._lookup_adtmeth(field_name) {
             Ok(_) => {
@@ -3913,6 +3941,7 @@ impl _ptr {
                 }
             }
             if let Some(value) = obj.container_getitem(index) {
+                let value = value.initialized(|| format!("{:?}[{index}]", self._TYPE))?;
                 return Ok(self._expose(InteriorOffset::Index(index), value));
             }
             return Err(format!("array index out of bounds: {index}"));
@@ -4179,7 +4208,8 @@ impl _interior_ptr {
         let Some(value) = obj._getattr(field_name) else {
             return Err(format!("{:?} has no field {:?}", self._TYPE(), field_name));
         };
-        Ok(self._expose(InteriorOffset::Field(field_name.to_owned()), value.clone()))
+        let value = value.initialized(|| format!("{:?}.{field_name}", self._TYPE()))?;
+        Ok(self._expose(InteriorOffset::Field(field_name.to_owned()), value))
     }
 
     pub fn setitem(&mut self, index: usize, val: LowLevelValue) -> Result<(), String> {
@@ -4215,7 +4245,8 @@ impl _interior_ptr {
         let Some(value) = obj.getitem(index) else {
             return Err(format!("array index out of bounds: {index}"));
         };
-        Ok(self._expose(InteriorOffset::Index(index), value.clone()))
+        let value = value.initialized(|| format!("{:?}[{index}]", self._TYPE()))?;
+        Ok(self._expose(InteriorOffset::Index(index), value))
     }
 
     pub fn setattr(&mut self, field_name: &str, val: LowLevelValue) -> Result<(), String> {
@@ -4299,7 +4330,53 @@ impl _interior_ptr {
     }
 }
 
+impl LowLevelValue {
+    /// `if isinstance(r, _uninitialized) and not uninitialized_ok: raise
+    /// UninitializedMemoryAccess(...)` of `_struct._getattr` and
+    /// `_array.getitem` (`lltype.py`).
+    fn initialized(self, what: impl FnOnce() -> String) -> Result<LowLevelValue, String> {
+        match self {
+            LowLevelValue::Uninitialized(_) => {
+                Err(format!("{UninitializedMemoryAccess}: {}", what()))
+            }
+            value => Ok(value),
+        }
+    }
+}
+
 impl LowLevelType {
+    /// RPython `LowLevelType._allocate(self, initialization, parent=None,
+    /// parentindex=None)` (`lltype.py`) with the overrides of `Struct`,
+    /// `Primitive` and `Ptr`. The container constructors link the parent.
+    pub fn _allocate(&self, initialization: Initialization) -> LowLevelValue {
+        let uninitialized =
+            || LowLevelValue::Uninitialized(Box::new(_uninitialized { TYPE: self.clone() }));
+        match self {
+            LowLevelType::Struct(t) => {
+                LowLevelValue::Struct(Box::new(t._allocate_container(None, initialization)))
+            }
+            LowLevelType::FixedSizeArray(t) => {
+                LowLevelValue::Array(Box::new(t._allocate_container(initialization)))
+            }
+            LowLevelType::ForwardReference(fwd) => fwd
+                .resolved()
+                .expect("ForwardReference must be resolved before _allocate()")
+                ._allocate(initialization),
+            _ if initialization == Initialization::Example => self._defl(),
+            LowLevelType::Ptr(ptr)
+                if initialization == Initialization::Malloc && ptr._needsgc() =>
+            {
+                self._defl()
+            }
+            LowLevelType::Void
+            | LowLevelType::Func(_)
+            | LowLevelType::Array(_)
+            | LowLevelType::Opaque(_)
+            | LowLevelType::InteriorPtr(_) => self._defl(),
+            _ => uninitialized(),
+        }
+    }
+
     pub fn _defl(&self) -> LowLevelValue {
         match self {
             LowLevelType::Void => LowLevelValue::Void,
@@ -4362,10 +4439,7 @@ pub fn identityhash(p: &_ptr) -> i64 {
 }
 
 /// RPython `free(p, flavor, track_allocation=True)` (`lltype.py`).
-/// The leakfinder side effect is intentionally absent; pyre does not port
-/// RPython's allocation tracker, but it preserves the flavor/type guards and
-/// clears the same `_parentable` storage bit through `_free()`.
-pub fn free(p: &_ptr, flavor: &str, _track_allocation: bool) -> Result<(), String> {
+pub fn free(p: &_ptr, flavor: &str, track_allocation: bool) -> Result<(), String> {
     if flavor.starts_with("gc") {
         return Err("gc flavor free".to_string());
     }
@@ -4375,6 +4449,9 @@ pub fn free(p: &_ptr, flavor: &str, _track_allocation: bool) -> Result<(), Strin
     let obj = p
         ._obj()
         .map_err(|_| "free(): delayed pointer has no concrete container".to_string())?;
+    if track_allocation {
+        leakfinder::remember_free(&obj)?;
+    }
     obj._free()
 }
 
@@ -4414,6 +4491,9 @@ pub fn typeOf_value(value: &LowLevelValue) -> ConcretetypePlaceholder {
         LowLevelValue::Opaque(obj) => LowLevelType::Opaque(Box::new(obj.TYPE.clone())),
         LowLevelValue::Ptr(ptr) => LowLevelType::Ptr(Box::new(typeOf(ptr))),
         LowLevelValue::InteriorPtr(ptr) => LowLevelType::InteriorPtr(Box::new(ptr._TYPE())),
+        LowLevelValue::Uninitialized(_) => {
+            panic!("{UninitializedMemoryAccess}: typeOf uninitialized value")
+        }
     }
 }
 
@@ -4856,8 +4936,22 @@ impl Struct {
         ImmutableField::False
     }
 
+    /// RPython `Struct._container_example` (`lltype.py`).
     pub fn _container_example(&self) -> _struct {
-        let fields: Vec<(String, LowLevelValue)> = self
+        let n = self._arrayfld.is_some().then_some(1);
+        self._allocate_container(n, Initialization::Example)
+    }
+
+    /// RPython `_struct(TYPE, n, initialization=...)` (`lltype.py`
+    /// `_struct.__init__`).
+    fn _allocate_container(&self, n: Option<usize>, initialization: Initialization) -> _struct {
+        assert_eq!(
+            n.is_some(),
+            self._arrayfld.is_some(),
+            "{:?}: a length goes with a variable-sized struct",
+            self._name
+        );
+        let fields = self
             ._names
             .iter()
             .map(|name| {
@@ -4865,7 +4959,17 @@ impl Struct {
                     ._flds
                     .get(name)
                     .expect("Struct._names entry must exist in _flds");
-                (name.clone(), typ._defl())
+                let value = match (typ, n) {
+                    (LowLevelType::Array(array_t), Some(n))
+                        if Some(name) == self._arrayfld.as_ref() =>
+                    {
+                        LowLevelValue::Array(Box::new(
+                            array_t._allocate_container(n, initialization),
+                        ))
+                    }
+                    _ => typ._allocate(initialization),
+                };
+                (name.clone(), value)
             })
             .collect();
         build_struct(self.clone(), fields)
@@ -4987,8 +5091,16 @@ impl Array {
         lookup_adtmeth_member(&self._adtmeths, member_name, ll_ptrtype)
     }
 
+    /// RPython `Array._container_example` (`lltype.py`).
     pub fn _container_example(&self) -> _array {
-        build_array(ArrayContainer::Array(self.clone()), vec![self.OF._defl()])
+        self._allocate_container(1, Initialization::Example)
+    }
+
+    /// RPython `_array(TYPE, n, initialization=...)` (`lltype.py`
+    /// `_array.__init__`).
+    fn _allocate_container(&self, n: usize, initialization: Initialization) -> _array {
+        let items = (0..n).map(|_| self.OF._allocate(initialization)).collect();
+        build_array(ArrayContainer::Array(self.clone()), items)
     }
 
     /// RPython `Array._is_atomic` (`lltype.py`) — an array is
@@ -5074,7 +5186,15 @@ impl FixedSizeArray {
     }
 
     pub fn _container_example(&self) -> _array {
-        let items: Vec<LowLevelValue> = (0..self.length).map(|_| self.OF._defl()).collect();
+        self._allocate_container(Initialization::Example)
+    }
+
+    /// RPython `_fixedsizearray(TYPE, initialization=...)` (`lltype.py`
+    /// `_fixedsizearray.__init__`).
+    fn _allocate_container(&self, initialization: Initialization) -> _array {
+        let items = (0..self.length)
+            .map(|_| self.OF._allocate(initialization))
+            .collect();
         build_array(ArrayContainer::FixedSizeArray(self.clone()), items)
     }
 
@@ -7017,70 +7137,58 @@ pub enum MallocFlavor {
 ///     return _ptr(Ptr(T), o, solid)
 /// ```
 ///
-/// This port covers the subset R3/RString needs: `flavor='gc'` or
-/// `'raw'` × `immortal=True/False` × Struct / Array / OpaqueType,
-/// including varsize Structs whose trailing field is an `Array`.
-/// `zero`, `track_allocation`, `add_memory_pressure`, and
-/// `nonmovable` upstream kwargs are still not accepted. The `solid`
-/// kwarg threaded through upstream `_ptr(Ptr(T), o, solid)` is
-/// tracked on `_ptr._solid` (upstream lltype.py `immortal or
-/// flavor == 'raw'`).
+/// `zero=False, track_allocation=True`; [`malloc_with_kwds`] takes the two.
+/// `add_memory_pressure` and `nonmovable` select nothing in the upstream
+/// body.
 pub fn malloc(
     T: LowLevelType,
     n: Option<usize>,
     flavor: MallocFlavor,
     immortal: bool,
 ) -> Result<_ptr, String> {
-    let obj: _ptr_obj = match &T {
+    malloc_with_kwds(T, n, flavor, immortal, false, true)
+}
+
+/// [`malloc`] with its `zero` and `track_allocation` keywords.
+pub fn malloc_with_kwds(
+    T: LowLevelType,
+    n: Option<usize>,
+    flavor: MallocFlavor,
+    immortal: bool,
+    zero: bool,
+    track_allocation: bool,
+) -> Result<_ptr, String> {
+    let initialization = if zero || immortal {
+        Initialization::Example
+    } else if flavor == MallocFlavor::Raw {
+        Initialization::Raw
+    } else {
+        Initialization::Malloc
+    };
+    let o = match &T {
         LowLevelType::Struct(struct_t) => {
-            if struct_t._arrayfld.is_some() {
-                let n = n.ok_or_else(|| {
-                    format!("malloc: varsize struct {:?} requires n", struct_t._name)
-                })?;
-                let fields = struct_t
-                    ._names
-                    .iter()
-                    .map(|name| {
-                        let typ = struct_t
-                            ._flds
-                            .get(name)
-                            .expect("Struct._names entry must exist in _flds");
-                        if Some(name) == struct_t._arrayfld.as_ref() {
-                            let LowLevelType::Array(array_t) = typ else {
-                                panic!("Struct._arrayfld must name an Array field");
-                            };
-                            let inner_items: Vec<LowLevelValue> =
-                                (0..n).map(|_| array_t.OF._defl()).collect();
-                            let arr = build_array(
-                                ArrayContainer::Array((**array_t).clone()),
-                                inner_items,
-                            );
-                            (name.clone(), LowLevelValue::Array(Box::new(arr)))
-                        } else {
-                            (name.clone(), typ._defl())
-                        }
-                    })
-                    .collect();
-                _ptr_obj::Struct(build_struct((**struct_t).clone(), fields))
-            } else {
-                if n.is_some() {
-                    return Err(format!(
-                        "malloc: non-varsize struct {:?} got n={n:?}",
-                        struct_t._name
-                    ));
-                }
-                _ptr_obj::Struct(struct_t._container_example())
+            if struct_t._arrayfld.is_some() && n.is_none() {
+                return Err(format!(
+                    "malloc: varsize struct {:?} requires n",
+                    struct_t._name
+                ));
             }
+            if struct_t._arrayfld.is_none() && n.is_some() {
+                return Err(format!(
+                    "malloc: non-varsize struct {:?} got n={n:?}",
+                    struct_t._name
+                ));
+            }
+            _ptr_obj::Struct(struct_t._allocate_container(n, initialization))
+        }
+        LowLevelType::FixedSizeArray(array_t) => {
+            if n.is_some() {
+                return Err(format!("malloc: {array_t:?} is not variable-sized"));
+            }
+            _ptr_obj::Array(array_t._allocate_container(initialization))
         }
         LowLevelType::Array(array_t) => {
-            let items: Vec<LowLevelValue> = match n {
-                Some(n) => (0..n).map(|_| array_t.OF._defl()).collect(),
-                None => array_t._container_example().items.lock().clone(),
-            };
-            _ptr_obj::Array(build_array(
-                ArrayContainer::Array((**array_t).clone()),
-                items,
-            ))
+            _ptr_obj::Array(array_t._allocate_container(n.unwrap_or(1), initialization))
         }
         LowLevelType::Opaque(opaque_t) => {
             if n.is_some() {
@@ -7092,19 +7200,18 @@ pub fn malloc(
             return Err(format!("malloc: unmallocable type {other:?}"));
         }
     };
-    // upstream lltype.py:2211-2212 — gc flavor on non-gc, non-immortal
-    // struct/array/opaque is rejected. We only enforce it when !immortal
-    // because the init_vtable call site is immortal and can target
-    // either a gc or non-gc prototype container.
     if flavor == MallocFlavor::Gc && !immortal && T._gckind() != GcKind::Gc {
         return Err(format!(
             "gc flavor malloc of a non-GC non-immortal structure {:?}",
             T.short_name()
         ));
     }
+    if flavor == MallocFlavor::Raw && !immortal && track_allocation {
+        leakfinder::remember_malloc(&o);
+    }
     let solid = immortal || flavor == MallocFlavor::Raw;
     let ptr_t = Ptr::from_container_type(T)?;
-    Ok(_ptr::new_with_solid(ptr_t, Ok(Some(obj)), solid))
+    Ok(_ptr::new_with_solid(ptr_t, Ok(Some(o)), solid))
 }
 
 impl InteriorPtr {
@@ -7589,6 +7696,97 @@ mod tests {
         let p = malloc(T, None, MallocFlavor::Gc, true).unwrap();
         assert!(matches!(p._obj0_value(), Ok(Some(_ptr_obj::Opaque(_)))));
         assert!(p._solid);
+    }
+
+    /// `test_uninitialized_malloc` / `test_malloc_struct_with_ptr` of
+    /// `test_lltype.py`: `initialization` selects which cells `malloc` fills.
+    #[test]
+    fn malloc_without_zero_leaves_primitives_uninitialized() {
+        let raw_ptr = LowLevelType::Ptr(Box::new(Ptr {
+            TO: PtrTarget::Array(Array::new(LowLevelType::Char)),
+        }));
+        let gc_ptr = LowLevelType::Ptr(Box::new(Ptr {
+            TO: PtrTarget::Array(Array::gc(LowLevelType::Char)),
+        }));
+        let inner = LowLevelType::Struct(Box::new(Struct::new(
+            "inner",
+            vec![("y".into(), LowLevelType::Float)],
+        )));
+        let S = LowLevelType::Struct(Box::new(Struct::gc(
+            "S",
+            vec![
+                ("x".into(), LowLevelType::Signed),
+                ("v".into(), LowLevelType::Void),
+                ("raw".into(), raw_ptr),
+                ("gc".into(), gc_ptr),
+                ("inner".into(), inner),
+                (
+                    "items".into(),
+                    LowLevelType::FixedSizeArray(Box::new(FixedSizeArray::new(
+                        LowLevelType::Signed,
+                        2,
+                    ))),
+                ),
+            ],
+        )));
+        let read_inner = |p: &_ptr| match p.getattr("inner").unwrap() {
+            LowLevelValue::InteriorPtr(inner) => inner.getattr("y"),
+            other => panic!("expected an interior pointer, got {other:?}"),
+        };
+        let uninitialized = |value: Result<LowLevelValue, String>| {
+            assert!(
+                matches!(&value, Err(e) if e.starts_with("UninitializedMemoryAccess")),
+                "{value:?}"
+            );
+        };
+
+        let mut p = malloc(S.clone(), None, MallocFlavor::Gc, false).unwrap();
+        uninitialized(p.getattr("x"));
+        uninitialized(p.getattr("raw"));
+        uninitialized(read_inner(&p));
+        assert_eq!(p.getattr("v"), Ok(LowLevelValue::Void));
+        assert!(matches!(p.getattr("gc"), Ok(LowLevelValue::Ptr(gc)) if !gc.nonzero()));
+        p.setattr("x", LowLevelValue::Signed(3)).unwrap();
+        assert_eq!(p.getattr("x"), Ok(LowLevelValue::Signed(3)));
+
+        // `flavor='raw'` leaves a GC pointer uninitialized as well.
+        let p = malloc(S.clone(), None, MallocFlavor::Raw, false).unwrap();
+        uninitialized(p.getattr("gc"));
+
+        let zeroed = malloc_with_kwds(S.clone(), None, MallocFlavor::Gc, false, true, true);
+        for p in [
+            zeroed.unwrap(),
+            malloc(S, None, MallocFlavor::Gc, true).unwrap(),
+        ] {
+            assert_eq!(p.getattr("x"), Ok(LowLevelValue::Signed(0)));
+            assert_eq!(read_inner(&p), Ok(LowLevelValue::Float(0)));
+        }
+
+        let A = LowLevelType::Array(Box::new(Array::gc(LowLevelType::Char)));
+        let mut a = malloc(A, Some(2), MallocFlavor::Gc, false).unwrap();
+        a.setitem(1, LowLevelValue::Char('b')).unwrap();
+        uninitialized(a.getitem(0));
+        assert_eq!(a.getitem(1), Ok(LowLevelValue::Char('b')));
+    }
+
+    /// `track_allocation` of `malloc` and `free` drives `leakfinder.py`.
+    #[test]
+    fn raw_malloc_is_tracked_until_freed() {
+        let A = || LowLevelType::Array(Box::new(Array::new(LowLevelType::Signed)));
+        assert!(leakfinder::start_tracking_allocations().is_none());
+        let leaked = malloc(A(), Some(1), MallocFlavor::Raw, false).unwrap();
+        // A nested start hands the outer allocations back to its caller.
+        let prev = leakfinder::start_tracking_allocations();
+        let freed = malloc(A(), Some(1), MallocFlavor::Raw, false).unwrap();
+        free(&freed, "raw", true).unwrap();
+        let untracked =
+            malloc_with_kwds(A(), Some(1), MallocFlavor::Raw, false, false, false).unwrap();
+        assert!(free(&untracked, "raw", true).is_err());
+        free(&untracked, "raw", false).unwrap();
+        assert!(leakfinder::stop_tracking_allocations(true, prev).is_ok());
+        let mismatch = leakfinder::stop_tracking_allocations(true, None).unwrap_err();
+        assert_eq!(mismatch.0.len(), 1);
+        free(&leaked, "raw", true).unwrap();
     }
 
     #[test]

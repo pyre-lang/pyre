@@ -412,13 +412,6 @@ fn install_default_typers(map: &mut HashMap<HostObject, BuiltinTyperFn>) {
         ("rpython.rtyper.annlowlevel", "llstr", rtype_llstr),
         ("rpython.rtyper.annlowlevel", "hlunicode", rtype_hlstr),
         ("rpython.rtyper.annlowlevel", "llunicode", rtype_llunicode),
-        // `BaseEntry.specialize_call` (`rlib/rstring.py`).
-        ("rpython.rlib.rstring", "StringBuilder", rtype_builder_entry),
-        (
-            "rpython.rlib.rstring",
-            "UnicodeBuilder",
-            rtype_builder_entry,
-        ),
         // rbuiltin.py:471-477
         (
             "rpython.rtyper.lltypesystem.lltype",
@@ -3905,7 +3898,10 @@ fn rtype_llunicode(hop: &HighLevelOp, _kwds_i: &HashMap<String, usize>) -> RType
 
 /// `BaseEntry.specialize_call` (`rlib/rstring.py`):
 /// `hop.r_result.rtyper_new(hop)`.
-fn rtype_builder_entry(hop: &HighLevelOp, _kwds_i: &HashMap<String, usize>) -> RTypeResult {
+pub(crate) fn rtype_builder_entry(
+    hop: &HighLevelOp,
+    _kwds_i: &HashMap<String, usize>,
+) -> RTypeResult {
     crate::translator::rtyper::lltypesystem::rbuilder::rtype_newstringbuilder(hop)
 }
 

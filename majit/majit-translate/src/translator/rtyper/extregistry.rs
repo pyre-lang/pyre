@@ -47,6 +47,8 @@ use crate::rlib::rawrefcount::{
     to_obj_compute_result_annotation, to_obj_specialize_call,
 };
 
+use crate::rlib::rstring::builder_entry_compute_result_annotation;
+
 use super::error::TyperError;
 use super::lltypesystem::lltype;
 use super::rbuiltin::BuiltinTyperFn;
@@ -169,6 +171,13 @@ pub enum ExtRegistryEntry {
     ForValues {
         knowntype: KnownType,
         instance: Option<ConstValue>,
+    },
+    /// Upstream `rpython/rlib/rstring.py StringBuilderEntry` and
+    /// `UnicodeBuilderEntry`, which share `BaseEntry`. `instance` is the
+    /// builder class (`_about_`).
+    StringBuilder {
+        instance: HostObject,
+        use_unicode: bool,
     },
     /// Upstream `rpython/rlib/nonconst.py EntryNonConstant`:
     ///
@@ -445,6 +454,9 @@ pub enum ExtRegistryEntryKey {
         knowntype: KnownType,
         instance: Option<ConstValue>,
     },
+    StringBuilder {
+        instance_identity: usize,
+    },
     /// Singleton key for the `we_are_jitted` `_about_` entry
     /// (rlib/jit.py). No per-instance identity — the variant tag
     /// alone supplies `self.__class__` and there is no `self.instance`.
@@ -530,6 +542,11 @@ impl ExtRegistryEntry {
                 knowntype: *knowntype,
                 instance: instance.clone(),
             },
+            ExtRegistryEntry::StringBuilder { instance, .. } => {
+                ExtRegistryEntryKey::StringBuilder {
+                    instance_identity: instance.identity_id(),
+                }
+            }
             ExtRegistryEntry::WeAreJitted => ExtRegistryEntryKey::WeAreJitted,
             ExtRegistryEntry::ConditionalCall { is_value } => {
                 ExtRegistryEntryKey::ConditionalCall {
@@ -661,7 +678,8 @@ impl ExtRegistryEntry {
             // 237-242`).  The actual `compute_result_annotation` runs
             // at simple_call time via
             // [`Self::compute_result_annotation`].
-            ExtRegistryEntry::ForType { instance, .. } => {
+            ExtRegistryEntry::ForType { instance, .. }
+            | ExtRegistryEntry::StringBuilder { instance, .. } => {
                 let mut result = SomeBuiltin::new(
                     instance.qualname().to_string(),
                     None,
@@ -874,8 +892,11 @@ impl ExtRegistryEntry {
     /// RPython `entry.compute_result_annotation(*args_s, **kwds_s)`,
     /// the `analyser` that `SomeBuiltin.call` runs. The Rust port
     /// passes the positional annotations as a slice and the keyword
-    /// annotations as an explicit map. Variants that consume neither
-    /// delegate to [`Self::compute_annotation_bk`].
+    /// annotations as an explicit map.
+    ///
+    /// `bookkeeper` is `entry.bookkeeper`. `annotation(t)`
+    /// (`signature.py` `_compute_annotation`) sets it to `None`, and an
+    /// entry that reads no bookkeeper works without one.
     ///
     /// `kwds_s` keys carry the upstream `'s_'` prefix so the cache
     /// shape under `Bookkeeper._jit_annotation_cache` is line-by-line
@@ -883,18 +904,18 @@ impl ExtRegistryEntry {
     /// `expected = ['s_' + name for name ...]`).
     pub fn compute_result_annotation(
         &self,
-        bookkeeper: &Rc<Bookkeeper>,
+        bookkeeper: Option<&Rc<Bookkeeper>>,
         args_s: &[Option<SomeValue>],
         kwds_s: &HashMap<String, Option<SomeValue>>,
     ) -> Result<SomeValue, AnnotatorError> {
+        let bk = || {
+            bookkeeper.ok_or_else(|| {
+                AnnotatorError::new("AttributeError: the entry's bookkeeper is None")
+            })
+        };
         match self {
             ExtRegistryEntry::EnterLeaveMarker { meta, marker_kind } => {
-                ext_enter_leave_marker_compute_result_annotation(
-                    bookkeeper,
-                    meta,
-                    *marker_kind,
-                    kwds_s,
-                )
+                ext_enter_leave_marker_compute_result_annotation(bk()?, meta, *marker_kind, kwds_s)
             }
             // rlib/jit.py — `ExtLoopHeader` returns
             // `annmodel.s_None` and ignores any kwds (loop_header
@@ -909,21 +930,21 @@ impl ExtRegistryEntry {
             ExtRegistryEntry::AddMemoryPressure => Ok(s_none()),
             ExtRegistryEntry::LLOp { .. } => self.compute_llop_result_annotation(args_s),
             ExtRegistryEntry::GcRawrefcountFromObj => {
-                from_obj_compute_result_annotation(bookkeeper, args_s, kwds_s)
+                from_obj_compute_result_annotation(bk()?, args_s, kwds_s)
             }
             ExtRegistryEntry::GcRawrefcountNextDead => {
-                next_dead_compute_result_annotation(bookkeeper, args_s, kwds_s)
+                next_dead_compute_result_annotation(bk()?, args_s, kwds_s)
             }
             ExtRegistryEntry::GcRawrefcountToObj => {
-                to_obj_compute_result_annotation(bookkeeper, args_s, kwds_s)
+                to_obj_compute_result_annotation(bk()?, args_s, kwds_s)
             }
             ExtRegistryEntry::GcRawrefcountCreateLinkPypy
             | ExtRegistryEntry::GcRawrefcountCreateLinkPyobj
             | ExtRegistryEntry::GcRawrefcountMarkDeallocating => {
-                link_entry_compute_result_annotation(bookkeeper, args_s, kwds_s)
+                link_entry_compute_result_annotation(bk()?, args_s, kwds_s)
             }
             ExtRegistryEntry::GcRawrefcountInit => {
-                init_compute_result_annotation(bookkeeper, args_s, kwds_s)
+                init_compute_result_annotation(bk()?, args_s, kwds_s)
             }
             // `ForTypeEntry.compute_result_annotation(self, *args_s,
             // **kwds_s)` returns `SomeInteger(knowntype=int_type)`.
@@ -935,16 +956,24 @@ impl ExtRegistryEntry {
                 knowntype,
                 is_abstract,
                 ..
-            } => {
-                let _ = bookkeeper;
-                if *is_abstract {
-                    return Err(AnnotatorError::new("abstract base!"));
-                }
-                Ok(SomeValue::Integer(SomeInteger::new_with_knowntype(
-                    false, *knowntype,
-                )))
+            } => for_type_compute_result_annotation(*knowntype, *is_abstract),
+            ExtRegistryEntry::StringBuilder { use_unicode, .. } => {
+                builder_entry_compute_result_annotation(*use_unicode, args_s, kwds_s)
             }
-            other => other.compute_annotation_bk(bookkeeper),
+            ExtRegistryEntry::WeAreJitted => self.compute_annotation(),
+            // The base method reads `self.s_result_annotation`, which these
+            // entries do not define.
+            ExtRegistryEntry::Ptr(_)
+            | ExtRegistryEntry::HostValueBuiltin { .. }
+            | ExtRegistryEntry::HostTypeAnnotation { .. }
+            | ExtRegistryEntry::ExternalFunction(_)
+            | ExtRegistryEntry::ForValues { .. } => Err(AnnotatorError::new(format!(
+                "AttributeError: {self:?} has no attribute 's_result_annotation'"
+            ))),
+            // A function whose analyser `SomeBuiltin.call` finds by name.
+            _ => Err(AnnotatorError::new(format!(
+                "compute_result_annotation() of {self:?} is its named analyser"
+            ))),
         }
     }
 
@@ -1114,6 +1143,10 @@ impl ExtRegistryEntry {
             // `hop.genop('gc_add_memory_pressure', [v_size(, v_obj)], Void)`.
             ExtRegistryEntry::AddMemoryPressure => {
                 Ok(super::rbuiltin::rtype_add_memory_pressure as BuiltinTyperFn)
+            }
+            // `BaseEntry.specialize_call` (`rlib/rstring.py`).
+            ExtRegistryEntry::StringBuilder { .. } => {
+                Ok(super::rbuiltin::rtype_builder_entry as BuiltinTyperFn)
             }
             ExtRegistryEntry::GcRawrefcountFromObj => {
                 Ok(from_obj_specialize_call as BuiltinTyperFn)
@@ -1289,6 +1322,20 @@ fn inputarg_for_name(
 // RPython stores these as EXT_REGISTRY_BY_VALUE / EXT_REGISTRY_BY_TYPE dicts
 // (extregistry.py). HashMap is therefore the literal Rust analogue,
 // not a side table invented for convenience.
+/// `ForTypeEntry.compute_result_annotation(self, *args_s, **kwds_s)` and
+/// `BaseIntTypeEntry.compute_result_annotation` (`rarithmetic.py`).
+fn for_type_compute_result_annotation(
+    knowntype: KnownType,
+    is_abstract: bool,
+) -> Result<SomeValue, AnnotatorError> {
+    if is_abstract {
+        return Err(AnnotatorError::new("abstract base!"));
+    }
+    Ok(SomeValue::Integer(SomeInteger::new_with_knowntype(
+        false, knowntype,
+    )))
+}
+
 static HOST_VALUE_REGISTRY: OnceLock<Mutex<HashMap<HostObject, ExtRegistryEntry>>> =
     OnceLock::new();
 static HOST_TYPE_REGISTRY: OnceLock<Mutex<HashMap<HostObject, ExtRegistryEntry>>> = OnceLock::new();
@@ -1337,6 +1384,19 @@ fn register_for_values(host: HostObject, knowntype: KnownType) {
         ExtRegistryEntry::ForValues {
             knowntype,
             instance: None,
+        },
+    );
+}
+
+/// Register the class `rstring.StringBuilder` or `rstring.UnicodeBuilder`
+/// as the `_about_` of its `BaseEntry`.
+pub(crate) fn register_string_builder(host: HostObject, use_unicode: bool) {
+    let instance = host.clone();
+    host_value_registry().lock().insert(
+        host,
+        ExtRegistryEntry::StringBuilder {
+            instance,
+            use_unicode,
         },
     );
 }
@@ -1815,7 +1875,11 @@ mod tests {
         assert!(entry.specialize_call().is_ok());
         let bookkeeper = Rc::new(Bookkeeper::new());
         assert!(matches!(
-            entry.compute_result_annotation(&bookkeeper, &[], &std::collections::HashMap::new()),
+            entry.compute_result_annotation(
+                Some(&bookkeeper),
+                &[],
+                &std::collections::HashMap::new()
+            ),
             Ok(SomeValue::None_(_))
         ));
     }
@@ -1834,7 +1898,11 @@ mod tests {
         assert!(entry.specialize_call().is_ok());
         let bookkeeper = Rc::new(Bookkeeper::new());
         assert!(matches!(
-            entry.compute_result_annotation(&bookkeeper, &[], &std::collections::HashMap::new()),
+            entry.compute_result_annotation(
+                Some(&bookkeeper),
+                &[],
+                &std::collections::HashMap::new()
+            ),
             Ok(SomeValue::None_(_))
         ));
         assert!(matches!(
@@ -1868,7 +1936,11 @@ mod tests {
         assert!(entry.specialize_call().is_ok());
         let bookkeeper = Rc::new(Bookkeeper::new());
         assert!(matches!(
-            entry.compute_result_annotation(&bookkeeper, &[], &std::collections::HashMap::new()),
+            entry.compute_result_annotation(
+                Some(&bookkeeper),
+                &[],
+                &std::collections::HashMap::new()
+            ),
             Ok(SomeValue::None_(_))
         ));
     }
@@ -2207,7 +2279,7 @@ mod tests {
         .collect();
 
         let result = entry
-            .compute_result_annotation(&bk, &[], &kwds)
+            .compute_result_annotation(Some(&bk), &[], &kwds)
             .expect("happy-path compute_result_annotation");
         assert!(matches!(result, SomeValue::None_(_)));
 
@@ -2235,7 +2307,7 @@ mod tests {
         let kwds: HashMap<String, Option<SomeValue>> = [integer_kwd("pc")].into_iter().collect();
 
         let err = entry
-            .compute_result_annotation(&bk, &[], &kwds)
+            .compute_result_annotation(Some(&bk), &[], &kwds)
             .expect_err("missing kwarg must reject");
         let msg = err.to_string();
         assert!(
@@ -2263,7 +2335,7 @@ mod tests {
         .collect();
 
         let err = entry
-            .compute_result_annotation(&bk, &[], &kwds)
+            .compute_result_annotation(Some(&bk), &[], &kwds)
             .expect_err("extra kwarg must reject");
         assert!(
             err.to_string().contains("s_not_a_field"),
@@ -2288,7 +2360,7 @@ mod tests {
 
         for _ in 0..2 {
             entry
-                .compute_result_annotation(&bk, &[], &kwds)
+                .compute_result_annotation(Some(&bk), &[], &kwds)
                 .expect("each call must succeed");
         }
 
@@ -2308,7 +2380,7 @@ mod tests {
         let entry = ExtRegistryEntry::LoopHeader { meta };
         let kwds: HashMap<String, Option<SomeValue>> = HashMap::new();
         let result = entry
-            .compute_result_annotation(&bk, &[], &kwds)
+            .compute_result_annotation(Some(&bk), &[], &kwds)
             .expect("LoopHeader must annotate without kwds");
         assert!(matches!(result, SomeValue::None_(_)));
     }
@@ -2414,7 +2486,7 @@ mod tests {
         // emulate_pbc_call surfaces an error from a stub annotator (no
         // graph in flight), the second hook never runs — matching
         // upstream parity.
-        let _ = entry.compute_result_annotation(&bk, &[], &kwds);
+        let _ = entry.compute_result_annotation(Some(&bk), &[], &kwds);
 
         let emulated = bk.emulated_pbc_calls.borrow();
         let key = EmulatedPbcCallKey::Text(format!("jitdriver.{}", hook_func.qualname()));
@@ -2456,7 +2528,7 @@ mod tests {
             .collect();
 
         entry
-            .compute_result_annotation(&bk, &[], &kwds)
+            .compute_result_annotation(Some(&bk), &[], &kwds)
             .expect("can_enter_jit must succeed without dispatching hooks");
 
         assert!(
@@ -2673,7 +2745,7 @@ mod tests {
             .into_iter()
             .collect();
         entry
-            .compute_result_annotation(&bk, &[], &kwds)
+            .compute_result_annotation(Some(&bk), &[], &kwds)
             .expect("dispatch with position_key set");
 
         assert!(

@@ -2853,9 +2853,10 @@ impl SomeValue {
                             | crate::translator::rtyper::extregistry::ExtRegistryEntry::GcRawrefcountNextDead
                             | crate::translator::rtyper::extregistry::ExtRegistryEntry::GcRawrefcountInit
                             | crate::translator::rtyper::extregistry::ExtRegistryEntry::LLOp { .. }
+                            | crate::translator::rtyper::extregistry::ExtRegistryEntry::StringBuilder { .. }
                     ) {
                         return entry
-                            .compute_result_annotation(&bk, &args_s_opt, &kwds_s)
+                            .compute_result_annotation(Some(&bk), &args_s_opt, &kwds_s)
                             .map(Some);
                     }
                 }

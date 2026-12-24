@@ -12816,6 +12816,11 @@ impl Repr for DictIteratorRepr {
         crate::translator::rtyper::pairtype::ReprClassId::DictIteratorRepr
     }
 
+    /// `IteratorRepr.rtype_method_next` (`rmodel.py`).
+    fn rtype_method(&self, method_name: &str, hop: &HighLevelOp) -> RTypeResult {
+        crate::translator::rtyper::rmodel::iterator_rtype_method(self, method_name, hop)
+    }
+
     /// RPython `AbstractDictIteratorRepr.newiter(self, hop)` (`rdict.py`):
     ///
     /// ```python

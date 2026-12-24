@@ -59,7 +59,7 @@ use super::model::{
     SomeUnicodeCodePoint, SomeUnicodeString, SomeValue, SomeWeakRef, s_impossible_value, s_none,
     union, unionof,
 };
-use crate::flowspace::model::{ConstValue, HOST_ENV};
+use crate::flowspace::model::ConstValue;
 use crate::translator::rtyper::llannotation::lltype_to_annotation;
 use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
 use crate::translator::rtyper::rclass::OBJECTPTR;
@@ -168,52 +168,6 @@ fn lookup(qualname: &str) -> Option<BuiltinAnalyzer> {
     analyzers().get(qualname).copied()
 }
 
-/// `extregistry.is_registered(t)`. The entries of the string builders are
-/// analysers of this table.
-pub(super) fn has_result_annotation_entry(t: &ConstValue) -> bool {
-    crate::translator::rtyper::extregistry::is_registered(t) || builder_entry(t).is_some()
-}
-
-/// The entry whose `_about_` is `t`: `StringBuilderEntry` or
-/// `UnicodeBuilderEntry` (`rlib/rstring.py`).
-fn builder_entry(t: &ConstValue) -> Option<fn() -> SomeValue> {
-    let ConstValue::HostObject(obj) = t else {
-        return None;
-    };
-    let rstring = HOST_ENV.import_module("rpython.rlib.rstring")?;
-    let entries: [(&str, fn() -> SomeValue); 2] = [
-        ("StringBuilder", some_string_builder),
-        ("UnicodeBuilder", some_unicode_builder),
-    ];
-    entries
-        .into_iter()
-        .find(|(name, _)| rstring.module_get(name).as_ref() == Some(obj))
-        .map(|(_, result)| result)
-}
-
-fn some_string_builder() -> SomeValue {
-    SomeValue::StringBuilder(super::model::SomeStringBuilder::new())
-}
-
-fn some_unicode_builder() -> SomeValue {
-    SomeValue::UnicodeBuilder(super::model::SomeUnicodeBuilder::new())
-}
-
-/// `extregistry.lookup(t).compute_result_annotation()`.
-pub(super) fn compute_result_annotation(
-    t: &ConstValue,
-    bk: Option<&Rc<Bookkeeper>>,
-) -> Result<SomeValue, AnnotatorError> {
-    if let Some(result) = builder_entry(t) {
-        return Ok(result());
-    }
-    let entry = crate::translator::rtyper::extregistry::lookup(t)
-        .ok_or_else(|| AnnotatorError::new(format!("KeyError: no entry for {t:?}")))?;
-    let bk =
-        bk.ok_or_else(|| AnnotatorError::new(format!("annotation({t:?}) needs a bookkeeper")))?;
-    entry.compute_annotation_with_kwds(bk, &HashMap::new())
-}
-
 /// Per-analyser allow-list of `s_`-prefixed keyword argument names.
 ///
 /// Upstream's dispatch is `self.analyser(*args_s, **kwds_s)`, which
@@ -243,8 +197,6 @@ fn allowed_kwds(qualname: &str) -> &'static [&'static str] {
         "rpython.rlib.objectmodel.r_dict" | "rpython.rlib.objectmodel.r_ordereddict" => {
             &["s_force_non_null", "s_simple_hash_eq"]
         }
-        // BaseEntry.compute_result_annotation(self, s_init_size=None)
-        "rstring.StringBuilder" | "rstring.UnicodeBuilder" => &["s_init_size"],
         // ann_typeOf(s_val)
         "lltype.typeOf" => &["s_val"],
         // ann_malloc(s_T, s_n=None, s_flavor=None, ...)
@@ -422,9 +374,6 @@ fn register_builtins() -> HashMap<String, BuiltinAnalyzer> {
     analyzer_for(&mut reg, "annlowlevel.llunicode", llunicode);
     analyzer_for(&mut reg, "lltype.typeOf", lltype_type_of);
     analyzer_for(&mut reg, "lltype.malloc", lltype_malloc);
-    // `StringBuilderEntry` / `UnicodeBuilderEntry` (`rlib/rstring.py`).
-    analyzer_for(&mut reg, "rstring.StringBuilder", rstring_string_builder);
-    analyzer_for(&mut reg, "rstring.UnicodeBuilder", rstring_unicode_builder);
     // `pyre_object::lltype::malloc[_typed]` — GC allocation intrinsics.
     // Keyed by the qualname the HOST_ENV `pyre_object.lltype` module assigns
     // (`flowspace/model.rs`); recognising it as a builtin keeps its body out
@@ -4311,50 +4260,6 @@ fn llunicode(
         ));
     }
     Ok(lltype_to_annotation(UNICODEPTR.clone()))
-}
-
-/// The argument check of `BaseEntry.compute_result_annotation`
-/// (`rlib/rstring.py`): `s_init_size` is absent or a `SomeInteger`.
-fn check_builder_init_size(
-    args_s: &[Option<SomeValue>],
-    kwds: &HashMap<String, Option<SomeValue>>,
-) -> Result<(), AnnotatorError> {
-    let s_init_size = match (args_s, kwds.get("s_init_size")) {
-        ([], None) => return Ok(()),
-        ([s], None) | ([], Some(s)) => s.as_ref(),
-        _ => {
-            return Err(AnnotatorError::new(
-                "string builder: expected at most one init_size",
-            ));
-        }
-    };
-    // `SomeBool` derives from `SomeInteger`.
-    match s_init_size {
-        Some(SomeValue::Integer(_) | SomeValue::Bool(_)) => Ok(()),
-        _ => Err(AnnotatorError::new(
-            "string builder: init_size must be an integer",
-        )),
-    }
-}
-
-/// `StringBuilderEntry` (`rlib/rstring.py`).
-fn rstring_string_builder(
-    _bk: &Rc<Bookkeeper>,
-    args_s: &[Option<SomeValue>],
-    kwds: &HashMap<String, Option<SomeValue>>,
-) -> Result<SomeValue, AnnotatorError> {
-    check_builder_init_size(args_s, kwds)?;
-    Ok(some_string_builder())
-}
-
-/// `UnicodeBuilderEntry` (`rlib/rstring.py`).
-fn rstring_unicode_builder(
-    _bk: &Rc<Bookkeeper>,
-    args_s: &[Option<SomeValue>],
-    kwds: &HashMap<String, Option<SomeValue>>,
-) -> Result<SomeValue, AnnotatorError> {
-    check_builder_init_size(args_s, kwds)?;
-    Ok(some_unicode_builder())
 }
 
 /// Analyzer for `pyre_object::lltype::malloc[_typed]::<T>(value: T) -> *mut T`

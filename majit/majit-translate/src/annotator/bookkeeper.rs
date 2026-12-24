@@ -23619,6 +23619,47 @@ mod tests {
         }
     }
 
+    /// `StringBuilderEntry` (`rlib/rstring.py`) is registered on the class
+    /// object, not on its name.
+    #[test]
+    fn string_builder_call_takes_an_optional_init_size() {
+        let builder = |name: &str| {
+            crate::flowspace::model::HOST_ENV
+                .import_module("rpython.rlib.rstring")
+                .and_then(|module| module.module_get(name))
+                .expect(name)
+        };
+        let bk = bk();
+        let _guard = bk.at_position(None);
+        let int = || SomeValue::Integer(SomeInteger::new(false, false));
+        for (name, args_s, ok) in [
+            ("StringBuilder", vec![], true),
+            ("StringBuilder", vec![Some(int())], true),
+            // An unbound annotation is the default `s_init_size=None`; the
+            // constant `None` is not.
+            ("UnicodeBuilder", vec![None], true),
+            ("UnicodeBuilder", vec![Some(s_none())], false),
+            ("UnicodeBuilder", vec![None, None], false),
+        ] {
+            let s_class = bk
+                .immutablevalue(&ConstValue::HostObject(builder(name)))
+                .expect("a builder class annotates");
+            let result = s_class.call(&ArgumentsForTranslation::new(args_s, None, None));
+            match (name, ok) {
+                (_, false) => assert!(result.is_err()),
+                ("StringBuilder", _) => {
+                    assert!(matches!(result, Ok(Some(SomeValue::StringBuilder(_)))));
+                }
+                _ => assert!(matches!(result, Ok(Some(SomeValue::UnicodeBuilder(_))))),
+            }
+        }
+        let namesake = HostObject::new_class("rstring.StringBuilder", vec![]);
+        assert!(matches!(
+            bk.immutablevalue(&ConstValue::HostObject(namesake)),
+            Ok(SomeValue::PBC(_))
+        ));
+    }
+
     #[test]
     fn immutablevalue_long_raises_value_error() {
         let bk = bk();

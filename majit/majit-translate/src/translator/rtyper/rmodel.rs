@@ -1542,6 +1542,22 @@ pub trait CanBeNull: Repr {
 /// marker preserves the upstream base-class name for iterator reprs.
 pub trait IteratorRepr: Repr {}
 
+/// The methods of `IteratorRepr` (`rmodel.py`): `rtype_method_next` is
+/// `rtype_next`.
+pub(crate) fn iterator_rtype_method<R: Repr>(
+    r_iter: &R,
+    method_name: &str,
+    hop: &HighLevelOp,
+) -> RTypeResult {
+    match method_name {
+        "next" => r_iter.rtype_next(hop),
+        other => Err(TyperError::message(format!(
+            "missing {}.rtype_method_{other}",
+            r_iter.class_name()
+        ))),
+    }
+}
+
 // ____________________________________________________________
 // Concrete Repr leaves that every downstream port needs.
 

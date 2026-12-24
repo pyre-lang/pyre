@@ -22,6 +22,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use crate::annotator::model::{AnnotatorError, SomeStringBuilder, SomeUnicodeBuilder, SomeValue};
 use crate::codewriter::call::{
     array_type_id_of_lltype, effect_malloc_flavor_is_raw, effect_malloc_owner,
     effect_malloc_raw_flags, effect_malloc_type,
@@ -53,6 +54,38 @@ use crate::translator::rtyper::rtyper::{
     RPythonTyper, constant_with_lltype, exception_args, helper_pygraph_from_graph,
     variable_with_lltype, void_field_const,
 };
+
+/// `BaseEntry.compute_result_annotation(self, s_init_size=None)`
+/// (`rstring.py`), shared by `StringBuilderEntry` and `UnicodeBuilderEntry`.
+pub fn builder_entry_compute_result_annotation(
+    use_unicode: bool,
+    args_s: &[Option<SomeValue>],
+    kwds_s: &HashMap<String, Option<SomeValue>>,
+) -> Result<SomeValue, AnnotatorError> {
+    let s_init_size = match (args_s, kwds_s.len(), kwds_s.get("s_init_size")) {
+        ([], 0, _) => &None,
+        ([s_init_size], 0, _) | ([], 1, Some(s_init_size)) => s_init_size,
+        _ => {
+            return Err(AnnotatorError::new(
+                "TypeError: compute_result_annotation() takes only s_init_size",
+            ));
+        }
+    };
+    // `SomeBool` derives from `SomeInteger`.
+    if !matches!(
+        s_init_size,
+        None | Some(SomeValue::Integer(_) | SomeValue::Bool(_))
+    ) {
+        return Err(AnnotatorError::new(
+            "string builder: init_size must be an integer",
+        ));
+    }
+    Ok(if use_unicode {
+        SomeValue::UnicodeBuilder(SomeUnicodeBuilder::new())
+    } else {
+        SomeValue::StringBuilder(SomeStringBuilder::new())
+    })
+}
 
 /// `rstring.py` `SEARCH_COUNT`.
 pub const SEARCH_COUNT: i64 = 0;

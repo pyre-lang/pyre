@@ -706,7 +706,7 @@ mod tests {
             let host = HostObject::new_builtin_callable(qualname);
             lookup(&ConstValue::HostObject(host))
                 .unwrap_or_else(|| panic!("{qualname} must surface an entry"))
-                .compute_result_annotation(&bk, args_s, &HashMap::new())
+                .compute_result_annotation(Some(&bk), args_s, &HashMap::new())
         };
         let s_ob_ptr_type = bk
             .immutablevalue(&ConstValue::LowLevelType(Box::new(raw_ob_ptr())))

@@ -48,6 +48,7 @@ use super::model::{
     SomeObjectTrait, SomeString, SomeTuple, SomeType, SomeUnicodeString, SomeValue, s_none, union,
 };
 use crate::flowspace::model::{ConstValue, HOST_ENV, HostObject};
+use crate::translator::rtyper::extregistry;
 use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
 
 /// Polymorphic input to [`annotation`] / [`annotationoftype`].
@@ -134,9 +135,7 @@ impl AnnotationSpec {
                 ))
             }
             ConstValue::None => Ok(AnnotationSpec::NoneType),
-            t if super::builtin::has_result_annotation_entry(t) => {
-                Ok(AnnotationSpec::Registered(t.clone()))
-            }
+            t if extregistry::is_registered(t) => Ok(AnnotationSpec::Registered(t.clone())),
             t => super::binaryop::host_to_annotation_spec(t).ok_or_else(|| {
                 AnnotatorError::new(format!("TypeError: Annotation of type {t:?} not supported"))
             }),
@@ -239,7 +238,9 @@ fn compute_annotation(
         // upstream: `elif extregistry.is_registered(t): entry =
         //     extregistry.lookup(t); entry.bookkeeper = bookkeeper;
         //     return entry.compute_result_annotation()`.
-        AnnotationSpec::Registered(t) => super::builtin::compute_result_annotation(t, bookkeeper)
+        AnnotationSpec::Registered(t) => extregistry::lookup(t)
+            .ok_or_else(|| SignatureError(format!("KeyError: {t:?}")))?
+            .compute_result_annotation(bookkeeper, &[], &Default::default())
             .map_err(|e| SignatureError(e.to_string())),
         // upstream: everything else delegates to annotationoftype.
         _ => annotationoftype(spec, bookkeeper),
@@ -779,6 +780,26 @@ mod tests {
                 Ok(SomeValue::StringBuilder(_))
             ));
         }
+        // `ForTypeEntry.compute_result_annotation` reads no bookkeeper; the
+        // `ForValuesEntry` of an instance has no result annotation.
+        let r_uint = HOST_ENV
+            .import_module("rpython.rlib.rarithmetic")
+            .and_then(|module| module.module_get("r_uint"))
+            .expect("rarithmetic.r_uint");
+        let spec = AnnotationSpec::from_const(&ConstValue::HostObject(r_uint)).expect("r_uint");
+        assert!(matches!(
+            annotation(&spec, None),
+            Ok(SomeValue::Integer(s)) if s.unsigned
+        ));
+        let entry = extregistry::ExtRegistryEntry::ForValues {
+            knowntype: crate::annotator::model::KnownType::Ruint,
+            instance: None,
+        };
+        assert!(
+            entry
+                .compute_result_annotation(Some(&bk()), &[], &Default::default())
+                .is_err()
+        );
         // An unrelated object of the same name has no entry.
         let namesake = HostObject::new_opaque("rstring.StringBuilder");
         assert!(SigArgType::from_const(&ConstValue::HostObject(namesake)).is_err());

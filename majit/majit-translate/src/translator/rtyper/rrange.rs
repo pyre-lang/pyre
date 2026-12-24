@@ -693,12 +693,7 @@ impl Repr for EnumerateIteratorRepr {
 
     /// RPython `IteratorRepr.rtype_method_next(self, hop)` (rmodel.py).
     fn rtype_method(&self, method_name: &str, hop: &HighLevelOp) -> RTypeResult {
-        match method_name {
-            "next" => self.rtype_next(hop),
-            other => Err(TyperError::message(format!(
-                "missing EnumerateIteratorRepr.rtype_method_{other}"
-            ))),
-        }
+        crate::translator::rtyper::rmodel::iterator_rtype_method(self, method_name, hop)
     }
 
     /// RPython `EnumerateIteratorRepr.rtype_next(self, hop)` (`rrange.py`):
@@ -2166,12 +2161,7 @@ impl Repr for RangeIteratorRepr {
     /// RPython `IteratorRepr.rtype_method_next(self, hop)`
     /// (rmodel.py) — `iter.next()` delegates to `rtype_next`.
     fn rtype_method(&self, method_name: &str, hop: &HighLevelOp) -> RTypeResult {
-        match method_name {
-            "next" => self.rtype_next(hop),
-            other => Err(TyperError::message(format!(
-                "missing RangeIteratorRepr.rtype_method_{other}"
-            ))),
-        }
+        crate::translator::rtyper::rmodel::iterator_rtype_method(self, method_name, hop)
     }
 
     /// RPython `AbstractRangeIteratorRepr.newiter(self, hop)`

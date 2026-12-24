@@ -14,7 +14,7 @@ use crate::translator::rtyper::lltypesystem::lltype::{
     CastWhateverError, FixedSizeArray, GCREF, GcKind, LowLevelType, LowLevelValue, MallocFlavor,
     NONGCREF, ParentIndex, Ptr, PtrTarget, WEAKREF_PTR, cast_int_to_ptr, cast_opaque_ptr,
     cast_pointer, container_value_as_ptr, direct_arrayitems, direct_fieldptr, direct_ptradd,
-    malloc, normalizeptr, nullptr, parentlink,
+    malloc_with_kwds, normalizeptr, nullptr, parentlink,
 };
 
 /// RPython `class fakeaddress(object)` (llmemory.py).
@@ -734,27 +734,22 @@ fn item_offset_raw_malloc(
                 offset.repeat
             ));
         }
-        // `lltype.malloc(self.TYPE, flavor='raw', zero=zero, track_allocation=False)`.
-        // pyre's `malloc` always `_defl()`s (`zero=True`).
-        let _ = zero;
-        let p = malloc(offset.TYPE.clone(), None, MallocFlavor::Raw, false)?;
+        let p = malloc_with_kwds(
+            offset.TYPE.clone(),
+            None,
+            MallocFlavor::Raw,
+            false,
+            zero,
+            false,
+        )?;
         return Ok(cast_ptr_to_adr(&p));
     }
     let length = usize::try_from(offset.repeat)
         .map_err(|_| format!("ItemOffset._raw_malloc: negative repeat {}", offset.repeat))?;
-    // `T = lltype.FixedSizeArray(self.TYPE, self.repeat)` then
-    // `lltype.malloc(T, flavor='raw', zero=zero, track_allocation=False)`.
-    // `FixedSizeArray` is a `Struct` (lltype.py) so upstream malloc takes it;
-    // pyre's `malloc` enum arm does not. `_container_example` is
-    // `initialization='example'` (`zero=True`).
-    let _ = zero;
+    // `T = lltype.FixedSizeArray(self.TYPE, self.repeat)`.
     let T =
         LowLevelType::FixedSizeArray(Box::new(FixedSizeArray::new(offset.TYPE.clone(), length)));
-    let o = match &T {
-        LowLevelType::FixedSizeArray(fa) => _ptr_obj::Array(fa._container_example()),
-        _ => unreachable!("T is FixedSizeArray"),
-    };
-    let p = _ptr::new_with_solid(Ptr::from_container_type(T.clone())?, Ok(Some(o)), true);
+    let p = malloc_with_kwds(T.clone(), None, MallocFlavor::Raw, false, zero, false)?;
     let array_adr = cast_ptr_to_adr(&p);
     fakeaddress_add(
         &array_adr,
@@ -969,10 +964,7 @@ fn array_items_offset_raw_malloc(
         LowLevelType::Struct(st) if st._arrayfld.is_some() => Some(count),
         _ => None,
     };
-    // `lltype.malloc(..., zero=zero, track_allocation=False)`. pyre's
-    // `malloc` always `_defl()`s.
-    let _ = zero;
-    let p = malloc(T, n, MallocFlavor::Gc, immortal)?;
+    let p = malloc_with_kwds(T, n, MallocFlavor::Gc, immortal, zero, false)?;
     Ok(cast_ptr_to_adr(&p))
 }
 
@@ -1096,11 +1088,13 @@ fn _reccopy_lazy(source: &_ptr, dest: &_ptr, steps: &mut Vec<ReccopyStep>) -> Re
                 } else {
                     let llvalue = obj_getitem(&src_obj, i)
                         .ok_or_else(|| format!("_reccopy_lazy getitem({i})"))?;
-                    steps.push(ReccopyStep::SetItem {
-                        dest: dest.clone(),
-                        i,
-                        llvalue,
-                    });
+                    if !matches!(llvalue, LowLevelValue::Uninitialized(_)) {
+                        steps.push(ReccopyStep::SetItem {
+                            dest: dest.clone(),
+                            i,
+                            llvalue,
+                        });
+                    }
                 }
             }
             Ok(())

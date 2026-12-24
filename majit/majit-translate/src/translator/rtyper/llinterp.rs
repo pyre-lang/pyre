@@ -41,7 +41,7 @@ use crate::translator::rtyper::lltypesystem::lltype::{
     _address, _func, _ptr, _ptr_obj, CastWhateverError, LowLevelType, LowLevelValue, MallocFlavor,
     Ptr, PtrTarget, Struct, TruncatedInt, build_number, cast_opaque_ptr, cast_pointer,
     f64_trunc_toward_zero, identityhash, isCompatibleType, length_of_simple_gcarray_from_opaque,
-    malloc, signed_int_overflow_from_truncated, typeOf, typeOf_value,
+    malloc, malloc_with_kwds, signed_int_overflow_from_truncated, typeOf, typeOf_value,
 };
 use crate::translator::rtyper::lltypesystem::opimpl;
 use crate::translator::rtyper::lltypesystem::rffi;
@@ -2166,9 +2166,13 @@ impl LLFrame {
                         message: format!("{opname}: negative varsize length {n_signed}"),
                     })?)
                 };
-                // The `zero` and `track_allocation` flags select nothing
-                // here: `lltype.malloc` fills every container with its
-                // defaults and has no leak finder.
+                let flag = |name: &str, default: bool| {
+                    flags
+                        .get(&ConstValue::byte_str(name))
+                        .map_or(default, |value| value.truthy() == Some(true))
+                };
+                let zero = flag("zero", false);
+                let mut track_allocation = flag("track_allocation", true);
                 let flavor = flags
                     .get(&ConstValue::byte_str("flavor"))
                     .and_then(ConstValue::as_byte_str);
@@ -2185,9 +2189,13 @@ impl LLFrame {
                         .into());
                     }
                 };
-                let ptr = malloc((**t).clone(), size, flavor, false).map_err(|e| TaskError {
-                    message: format!("{opname}: {e}"),
-                })?;
+                // The `'stack'` allocation passes no `track_allocation`.
+                track_allocation |= on_stack;
+                let ptr =
+                    malloc_with_kwds((**t).clone(), size, flavor, false, zero, track_allocation)
+                        .map_err(|e| TaskError {
+                            message: format!("{opname}: {e}"),
+                        })?;
                 if on_stack {
                     self.alloca_objects.push(ptr.clone());
                 }
@@ -2289,7 +2297,9 @@ impl LLFrame {
                 Ok(LLValue::Void)
             }
             "getfield" => self.op_getfield(vals),
-            "getarrayitem" => self.op_getarrayitem(vals),
+            // `getarrayitem_pure` is `ll_getitem_foldable_nonneg` inlined: the
+            // same read, foldable.
+            "getarrayitem" | "getarrayitem_pure" => self.op_getarrayitem(vals),
             "getarraysize" => self.op_getarraysize(vals),
             "length_of_simple_gcarray_from_opaque" => {
                 self.op_length_of_simple_gcarray_from_opaque(vals)
