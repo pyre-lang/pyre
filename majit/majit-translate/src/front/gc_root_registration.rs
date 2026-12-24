@@ -706,12 +706,24 @@ fn unique_pointer_call_first_arg(
 }
 
 pub(in crate::front::mir) fn drop_method_id(llbc: &Llbc, adt_id: u64) -> Option<u64> {
-    llbc.iter_fun_decls().find_map(|fd| {
-        (fn_leaf(fd) == Some("drop")
-            && impl_self_id(fd, llbc) == Some(adt_id)
-            && impl_is_drop_trait(fd, llbc))
-        .then_some(fd.def_id)
-    })
+    let by_adt = super::lltype::llbc_derived(llbc)
+        .drop_methods_by_adt
+        .get_or_init(|| {
+            let mut map = rustc_hash::FxHashMap::default();
+            for fd in llbc.iter_fun_decls() {
+                // Check leaf and trait impl before resolving the Self ADT so
+                // non-Drop functions do not walk impl owner types.
+                if fn_leaf(fd) != Some("drop") || !impl_is_drop_trait(fd, llbc) {
+                    continue;
+                }
+                if let Some(self_id) = impl_self_id(fd, llbc) {
+                    // Preserve the linear scan's first-match order.
+                    map.entry(self_id).or_insert(fd.def_id);
+                }
+            }
+            map
+        });
+    by_adt.get(&adt_id).copied()
 }
 
 pub(in crate::front::mir) fn impl_is_drop_trait(fd: &FunDecl, llbc: &Llbc) -> bool {
@@ -1507,5 +1519,124 @@ mod tests {
             found = true;
         }
         assert!(found, "fixture must call try_gc_add_root");
+    }
+
+    #[test]
+    fn drop_method_id_caches_first_drop_impl_per_adt() {
+        let self_ty = serde_json::json!({
+            "Value": [0, {
+                "Adt": {
+                    "id": 7,
+                    "builtin": null,
+                    "generics": {
+                        "regions": [],
+                        "types": [],
+                        "const_generics": [],
+                        "trait_refs": []
+                    }
+                }
+            }]
+        });
+        let raw = serde_json::json!({
+            "charon_version": "t",
+            "has_errors": false,
+            "translated": {
+                "crate_name": "c",
+                "files": [],
+                "type_decls": [],
+                "trait_decls": [
+                    {
+                        "def_id": 0,
+                        "item_meta": item_meta(&["core", "ops", "drop", "Drop"], false)
+                    },
+                    {
+                        "def_id": 1,
+                        "item_meta": item_meta(&["other", "OtherTrait"], false)
+                    }
+                ],
+                "trait_impls": [
+                    {
+                        "def_id": 0,
+                        "item_meta": item_meta(&["fixture", "{impl core::ops::drop::Drop for Foo}"], true),
+                        "impl_trait": {
+                            "id": 0,
+                            "generics": {
+                                "regions": [],
+                                "types": [self_ty],
+                                "const_generics": [],
+                                "trait_refs": []
+                            }
+                        }
+                    },
+                    {
+                        "def_id": 1,
+                        "item_meta": item_meta(&["fixture", "{impl other::OtherTrait for Foo}"], true),
+                        "impl_trait": {
+                            "id": 1,
+                            "generics": {
+                                "regions": [],
+                                "types": [self_ty],
+                                "const_generics": [],
+                                "trait_refs": []
+                            }
+                        }
+                    }
+                ],
+                "fun_decls": [
+                    {
+                        "def_id": 0,
+                        "item_meta": {
+                            "name": [
+                                ident("fixture"),
+                                {"Impl": {"Trait": 1}},
+                                ident("drop")
+                            ],
+                            "span": span(),
+                            "source_text": null,
+                            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
+                            "is_local": true
+                        },
+                        "signature": {"is_unsafe": false, "inputs": [], "output": unit_ty()},
+                        "body": "Opaque"
+                    },
+                    {
+                        "def_id": 1,
+                        "item_meta": {
+                            "name": [
+                                ident("fixture"),
+                                {"Impl": {"Trait": 0}},
+                                ident("drop")
+                            ],
+                            "span": span(),
+                            "source_text": null,
+                            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
+                            "is_local": true
+                        },
+                        "signature": {"is_unsafe": false, "inputs": [], "output": unit_ty()},
+                        "body": "Opaque"
+                    },
+                    {
+                        "def_id": 2,
+                        "item_meta": {
+                            "name": [
+                                ident("fixture"),
+                                {"Impl": {"Trait": 0}},
+                                ident("drop")
+                            ],
+                            "span": span(),
+                            "source_text": null,
+                            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
+                            "is_local": true
+                        },
+                        "signature": {"is_unsafe": false, "inputs": [], "output": unit_ty()},
+                        "body": "Opaque"
+                    }
+                ]
+            }
+        });
+        let llbc = Llbc::from_slice(raw.to_string().as_bytes()).expect("drop llbc");
+        assert_eq!(drop_method_id(&llbc, 7), Some(1));
+        assert_eq!(drop_method_id(&llbc, 7), Some(1));
+        assert_eq!(drop_method_id(&llbc, 99), None);
     }
 }

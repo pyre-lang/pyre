@@ -72,6 +72,11 @@ where
     I: IntoIterator<Item = &'a str>,
 {
     let leaf = segments.into_iter().last().unwrap_or_default();
+    // Every HintKind stem begins with `hint_`, and `template_callable_leaf`
+    // only strips suffixes from `leaf`.
+    if !leaf.starts_with("hint_") {
+        return None;
+    }
     match crate::front::clause_spec::template_callable_leaf(leaf) {
         "hint_access_directly" => Some(HintKind::AccessDirectly),
         "hint_no_access_directly" => Some(HintKind::NoAccessDirectly),
@@ -106,6 +111,19 @@ mod tests {
         assert_eq!(
             classify_hint_path("majit_metainterp::jit::hint_promote__inst_i64"),
             Some(HintKind::Promote)
+        );
+        assert_eq!(
+            classify_hint_segments(["jit", "hint_promote__spec_42"]),
+            Some(HintKind::Promote)
+        );
+        assert_eq!(
+            classify_hint_segments(["jit", "hint_promote<i64>"]),
+            Some(HintKind::Promote)
+        );
+        assert_eq!(classify_hint_segments(["jit", "hint_unknown"]), None);
+        assert_eq!(
+            classify_hint_segments(["jit", "regular_fn__inst_i64"]),
+            None
         );
     }
 }

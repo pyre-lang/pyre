@@ -11,6 +11,7 @@ pub use majit_jitcode::codewriter::call::{
     VirtualizableInfoHandle, is_symbolic_fnaddr, record_symbolic_fnaddr, stable_symbolic_fnaddr,
     symbolic_fnaddr_for_path, symbolic_fnaddr_for_segments, symbolic_fnaddr_paths_snapshot,
 };
+use rustc_hash::FxHashMap;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::OnceLock;
@@ -133,6 +134,7 @@ fn call_is_access_directly_identity(kind: &OpKind) -> bool {
     crate::codewriter::jtransform::is_same_as_identity_call_path(segments)
 }
 
+#[derive(Clone, Copy)]
 enum Carry {
     Seed(u64),
     Forward(u64, u64),
@@ -532,34 +534,124 @@ fn block_has_pending_pred(
 /// `followed` (`annrpython.py processblock` / `flowin` / `follow_link`).
 fn close_carried_flag_ids(
     graph: &FunctionGraph,
-    mut seeds: HashSet<u64>,
+    seeds: HashSet<u64>,
     carry: impl Fn(&SpaceOperation) -> Option<Carry>,
     unknown: &HashSet<u64>,
     annotated: &[BlockAnn],
     followed: &[(usize, usize)],
 ) -> HashSet<u64> {
-    let mut forwards = Vec::new();
+    let mut carry_ops = CarryOps {
+        entries: Vec::new(),
+        has_seeds: false,
+    };
     for (block_idx, block) in graph.blocks.iter().enumerate() {
+        for (op_idx, op) in block.operations.iter().enumerate() {
+            if let Some(c) = carry(op) {
+                if matches!(c, Carry::Seed(_)) {
+                    carry_ops.has_seeds = true;
+                }
+                carry_ops.entries.push(CarryOpsEntry {
+                    block_idx,
+                    op_idx,
+                    carry: c,
+                    hint_source_id: instance_flag_hint_source_id(op),
+                });
+            }
+        }
+    }
+    close_carried_flag_ids_cached(graph, seeds, &carry_ops, unknown, annotated, followed)
+}
+
+#[derive(Clone, Copy)]
+struct CarryOpsEntry {
+    block_idx: usize,
+    op_idx: usize,
+    carry: Carry,
+    hint_source_id: Option<u64>,
+}
+
+struct CarryOps {
+    entries: Vec<CarryOpsEntry>,
+    has_seeds: bool,
+}
+
+fn collect_carry_ops(graph: &FunctionGraph) -> (CarryOps, CarryOps) {
+    let mut ad_entries = Vec::new();
+    let mut ad_has_seeds = false;
+    let mut fresh_entries = Vec::new();
+    let mut fresh_has_seeds = false;
+    for (block_idx, block) in graph.blocks.iter().enumerate() {
+        for (op_idx, op) in block.operations.iter().enumerate() {
+            let hint_source_id = instance_flag_hint_source_id(op);
+            if let Some(carry) = access_directly_carry(op) {
+                if matches!(carry, Carry::Seed(_)) {
+                    ad_has_seeds = true;
+                }
+                ad_entries.push(CarryOpsEntry {
+                    block_idx,
+                    op_idx,
+                    carry,
+                    hint_source_id,
+                });
+            }
+            if let Some(carry) = fresh_virtualizable_carry(op) {
+                if matches!(carry, Carry::Seed(_)) {
+                    fresh_has_seeds = true;
+                }
+                fresh_entries.push(CarryOpsEntry {
+                    block_idx,
+                    op_idx,
+                    carry,
+                    hint_source_id,
+                });
+            }
+        }
+    }
+    (
+        CarryOps {
+            entries: ad_entries,
+            has_seeds: ad_has_seeds,
+        },
+        CarryOps {
+            entries: fresh_entries,
+            has_seeds: fresh_has_seeds,
+        },
+    )
+}
+
+fn close_carried_flag_ids_cached(
+    graph: &FunctionGraph,
+    mut seeds: HashSet<u64>,
+    carry_ops: &CarryOps,
+    unknown: &HashSet<u64>,
+    annotated: &[BlockAnn],
+    followed: &[(usize, usize)],
+) -> HashSet<u64> {
+    if seeds.is_empty() && !carry_ops.has_seeds {
+        return seeds;
+    }
+    let mut forwards = Vec::new();
+    for entry in &carry_ops.entries {
         let ann = annotated
-            .get(block_idx)
+            .get(entry.block_idx)
             .copied()
             .unwrap_or(BlockAnn::Unseen);
-        for (op_idx, op) in block.operations.iter().enumerate() {
-            if !op_reached(ann, op_idx) {
-                continue;
-            }
-            match carry(op) {
-                Some(Carry::Seed(id)) => {
-                    // `consider_op` blocks on `s_ImpossibleValue`; a hint
-                    // whose source is still impossible is not a seed.
-                    if instance_flag_hint_source_id(op).is_some_and(|src| unknown.contains(&src)) {
-                        continue;
-                    }
-                    seeds.insert(id);
+        if !op_reached(ann, entry.op_idx) {
+            continue;
+        }
+        match entry.carry {
+            Carry::Seed(id) => {
+                // `consider_op` blocks on `s_ImpossibleValue`; a hint
+                // whose source is still impossible is not a seed.
+                if entry
+                    .hint_source_id
+                    .is_some_and(|src| unknown.contains(&src))
+                {
+                    continue;
                 }
-                Some(Carry::Forward(source, result)) => forwards.push((source, result)),
-                None => {}
+                seeds.insert(id);
             }
+            Carry::Forward(source, result) => forwards.push((source, result)),
         }
     }
     // With no seed nothing is hinted: no forward or incoming edge fires
@@ -786,16 +878,6 @@ fn unknown_topology_incoming(
         }
     }
     (incoming, join_from)
-}
-
-fn set_topology_incoming(
-    topo: &mut UnknownTopology,
-    graph: &FunctionGraph,
-    followed: &[(usize, usize)],
-) {
-    let (incoming, join_from) = unknown_topology_incoming(graph, followed);
-    topo.incoming = incoming;
-    topo.join_from = join_from;
 }
 
 /// Append one followed link's entries to `topo.incoming` and `topo.join_from`, the same
@@ -3157,10 +3239,10 @@ impl StoredBody {
 
 #[derive(Clone, Default)]
 pub(crate) struct StoreCore {
-    path_to_key: std::cell::RefCell<HashMap<Rc<CallPath>, GraphKey>>,
+    path_to_key: std::cell::RefCell<FxHashMap<Rc<CallPath>, GraphKey>>,
     /// Slots are shared with the copies of the store a pending lift holds
     /// ([`GraphStore`]); a write copies the one slot it changes.
-    graphs: std::cell::RefCell<HashMap<GraphKey, std::rc::Rc<GraphSlot>>>,
+    graphs: std::cell::RefCell<FxHashMap<GraphKey, std::rc::Rc<GraphSlot>>>,
     /// Keys whose `GraphSlot::graph` holds `Some(BuiltGraph)`, recorded on
     /// transition to built so whole-store passes skip unbuilt slots.
     built_keys: std::cell::RefCell<Vec<GraphKey>>,
@@ -12307,6 +12389,26 @@ impl CallControl {
         )
     }
 
+    fn access_directly_hinted_ids_cached(
+        graph: &FunctionGraph,
+        call_result_flags: &[(u64, InstanceFlags)],
+        carry_ops: &CarryOps,
+        unknown: &HashSet<u64>,
+        annotated: &[BlockAnn],
+        followed: &[(usize, usize)],
+    ) -> HashSet<u64> {
+        let mut seeds = HashSet::new();
+        for &id in graph.access_directly_inputs.as_deref().unwrap_or(&[]) {
+            seeds.insert(id);
+        }
+        for &(id, flags) in call_result_flags {
+            if flags.access_directly {
+                seeds.insert(id);
+            }
+        }
+        close_carried_flag_ids_cached(graph, seeds, carry_ops, unknown, annotated, followed)
+    }
+
     fn fresh_virtualizable_hinted_ids_with(
         graph: &FunctionGraph,
         call_result_flags: &[(u64, InstanceFlags)],
@@ -12331,6 +12433,26 @@ impl CallControl {
             annotated,
             followed,
         )
+    }
+
+    fn fresh_virtualizable_hinted_ids_cached(
+        graph: &FunctionGraph,
+        call_result_flags: &[(u64, InstanceFlags)],
+        carry_ops: &CarryOps,
+        unknown: &HashSet<u64>,
+        annotated: &[BlockAnn],
+        followed: &[(usize, usize)],
+    ) -> HashSet<u64> {
+        let mut seeds = HashSet::new();
+        for &id in graph.fresh_virtualizable_inputs.as_deref().unwrap_or(&[]) {
+            seeds.insert(id);
+        }
+        for &(id, flags) in call_result_flags {
+            if flags.fresh_virtualizable {
+                seeds.insert(id);
+            }
+        }
+        close_carried_flag_ids_cached(graph, seeds, carry_ops, unknown, annotated, followed)
     }
 
     fn call_target_hint_kind(target: &CallTarget) -> Option<crate::hints::HintKind> {
@@ -12963,25 +13085,24 @@ impl CallControl {
             if visited.is_multiple_of(256) {
                 self.release_clean_mmap_pages();
             }
-            let Some(graph) = self.function_graphs.get(&path) else {
+            let Some(mut current_graph) = self.function_graphs.get(&path) else {
                 continue;
             };
-            let n_blocks = graph.blocks.len();
-            let start_idx = graph.startblock.0;
-            let secondary: Vec<usize> = secondary_entry_roots(&graph)
+            let n_blocks = current_graph.blocks.len();
+            let start_idx = current_graph.startblock.0;
+            let secondary: Vec<usize> = secondary_entry_roots(&current_graph)
                 .into_iter()
                 .map(|id| id.0)
                 .collect();
-            let mut new_call_result_flags = graph.call_result_flags.clone();
-            let (forward_from, ad_hint_result_ids) = unknown_topology_ops(&graph, None);
+            let mut new_call_result_flags = current_graph.call_result_flags.clone();
+            let (forward_from, ad_hint_result_ids) = unknown_topology_ops(&current_graph, None);
+            let (ad_carry_ops, fresh_carry_ops) = collect_carry_ops(&current_graph);
             let mut topo = UnknownTopology {
                 incoming: HashMap::new(),
                 forward_from,
                 join_from: HashMap::new(),
                 ad_hint_result_ids,
             };
-            let mut topo_stale = false;
-            drop(graph);
             let mut annotated = vec![BlockAnn::Unseen; n_blocks];
             let mut pending: Vec<usize> = Vec::new();
             enqueue_block(&mut annotated, &mut pending, start_idx);
@@ -13012,12 +13133,8 @@ impl CallControl {
                 // specialize. `deferred_without_progress` is a
                 // scheduling escape; a join processed early is reflowed
                 // when the late link is followed (`mergeinputargs`).
-                let defer = {
-                    let Some(graph) = self.function_graphs.get(&path) else {
-                        break;
-                    };
-                    block_has_pending_pred(&graph, &annotated, &followed, block_idx)
-                };
+                let defer =
+                    block_has_pending_pred(&current_graph, &annotated, &followed, block_idx);
                 if defer && deferred_without_progress <= pending.len() {
                     pending.insert(0, block_idx);
                     deferred_without_progress += 1;
@@ -13026,19 +13143,16 @@ impl CallControl {
                 deferred_without_progress = 0;
                 annotated[block_idx] = BlockAnn::Done;
                 cache_epoch += 1;
-                let n_ops = {
-                    let Some(graph) = self.function_graphs.get(&path) else {
-                        break;
-                    };
-                    graph.blocks[block_idx].operations.len()
-                };
+                let n_ops = current_graph.blocks[block_idx].operations.len();
                 let mut blocked_at = None;
                 for op_idx in 0..n_ops {
-                    let Some(graph) = self.function_graphs.get(&path) else {
+                    if !matches!(
+                        current_graph.blocks[block_idx].operations[op_idx].kind,
+                        OpKind::Call { .. } | OpKind::IndirectCall { .. }
+                    ) {
                         continue;
-                    };
-                    let op = graph.blocks[block_idx].operations[op_idx].clone();
-                    drop(graph);
+                    }
+                    let op = current_graph.blocks[block_idx].operations[op_idx].clone();
                     let callees = self.call_op_callees(
                         &op,
                         &path,
@@ -13054,33 +13168,33 @@ impl CallControl {
                     // `consider_op` reads argument bindings only when
                     // evaluating the op; identity/hint ops are not
                     // classified here.
+                    if binding_cache
+                        .as_ref()
+                        .is_none_or(|(epoch, _, _, _)| *epoch != cache_epoch)
                     {
-                        let Some(graph) = self.function_graphs.get(&path) else {
-                            continue;
-                        };
-                        if binding_cache
-                            .as_ref()
-                            .is_none_or(|(epoch, _, _, _)| *epoch != cache_epoch)
+                        let unknown = close_unknown_ids_with(&topo, live_unknown.clone());
+                        let hinted = Self::access_directly_hinted_ids_cached(
+                            &current_graph,
+                            &new_call_result_flags,
+                            &ad_carry_ops,
+                            &unknown,
+                            &annotated,
+                            &followed,
+                        );
+                        let mut seeds = HashSet::new();
+                        for &id in current_graph
+                            .access_directly_inputs
+                            .as_deref()
+                            .unwrap_or(&[])
                         {
-                            let unknown = close_unknown_ids_with(&topo, live_unknown.clone());
-                            let hinted = Self::access_directly_hinted_ids_with(
-                                &graph,
-                                &new_call_result_flags,
-                                &unknown,
-                                &annotated,
-                                &followed,
-                            );
-                            let mut seeds = HashSet::new();
-                            for &id in graph.access_directly_inputs.as_deref().unwrap_or(&[]) {
+                            seeds.insert(id);
+                        }
+                        for &id in &hinted {
+                            if topo.ad_hint_result_ids.contains(&id) {
                                 seeds.insert(id);
                             }
-                            for &id in &hinted {
-                                if topo.ad_hint_result_ids.contains(&id) {
-                                    seeds.insert(id);
-                                }
-                            }
-                            binding_cache = Some((cache_epoch, unknown, hinted, seeds));
                         }
+                        binding_cache = Some((cache_epoch, unknown, hinted, seeds));
                     }
                     // `consider_op` blocks before evaluating when an
                     // argument is `s_ImpossibleValue`.
@@ -13142,6 +13256,9 @@ impl CallControl {
                                 };
                                 let ad_path = self.function_graphs.canonical_path(&ad_path);
                                 self.retarget_call_op(&path, block_idx, op_idx, &origin, &ad_path);
+                                if let Some(refreshed) = self.function_graphs.get(&path) {
+                                    current_graph = refreshed;
+                                }
                                 let callee_return = self
                                     .function_graphs
                                     .get(&ad_path)
@@ -13171,6 +13288,9 @@ impl CallControl {
                                         &callee_path,
                                         &origin,
                                     );
+                                    if let Some(refreshed) = self.function_graphs.get(&path) {
+                                        current_graph = refreshed;
+                                    }
                                     origin
                                 } else {
                                     callee_path
@@ -13255,19 +13375,10 @@ impl CallControl {
                 }
                 // `annrpython.py flowin` / `follow_link`: only the
                 // filtered exits of a completed block.
-                let exit_indices = {
-                    let Some(graph) = self.function_graphs.get(&path) else {
-                        break;
-                    };
-                    followed_exit_indices(&graph, block_idx)
-                };
+                let exit_indices = followed_exit_indices(&current_graph, block_idx);
                 for exit_idx in exit_indices {
-                    let (target, dests) = {
-                        let Some(graph) = self.function_graphs.get(&path) else {
-                            break;
-                        };
-                        dests_of_followed_link(&graph, block_idx, exit_idx)
-                    };
+                    let (target, dests) =
+                        dests_of_followed_link(&current_graph, block_idx, exit_idx);
                     let Some(target) = target else {
                         continue;
                     };
@@ -13277,16 +13388,7 @@ impl CallControl {
                     }
                     followed.push((block_idx, exit_idx));
                     cache_epoch += 1;
-                    if let Some(graph) = self.function_graphs.get(&path) {
-                        if topo_stale {
-                            set_topology_incoming(&mut topo, &graph, &followed);
-                            topo_stale = false;
-                        } else {
-                            push_topology_link(&mut topo, &graph, block_idx, exit_idx);
-                        }
-                    } else {
-                        topo_stale = true;
-                    }
+                    push_topology_link(&mut topo, &current_graph, block_idx, exit_idx);
                     enqueue_block(&mut annotated, &mut pending, target);
                     // `annrpython.py` `follow_link` → `addpendingblock` →
                     // `mergeinputargs`: a Done/Blocked target is re-bound
@@ -13297,43 +13399,40 @@ impl CallControl {
                         annotated.get(target),
                         Some(BlockAnn::Done | BlockAnn::Blocked { .. })
                     );
-                    if reflow
-                        && !dests.is_empty()
-                        && let Some(graph) = self.function_graphs.get(&path)
-                    {
-                        let old_incoming = if topo_stale {
-                            unknown_topology_incoming(&graph, &followed[..followed.len() - 1]).0
-                        } else {
-                            // Only `dests` are queried below, and the link just followed appended exactly one entry,
-                            // the last one, to each of them.
-                            let mut old_incoming: HashMap<u64, Vec<Option<u64>>> = HashMap::new();
-                            for &dest in &dests {
-                                if let Some(sources) = topo.incoming.get(&dest)
-                                    && sources.len() > 1
-                                {
-                                    old_incoming
-                                        .insert(dest, sources[..sources.len() - 1].to_vec());
-                                }
+                    if reflow && !dests.is_empty() {
+                        // Only `dests` are queried below, and the link just followed appended
+                        // exactly one entry, the last one, to each of them.
+                        let mut old_incoming: HashMap<u64, Vec<Option<u64>>> = HashMap::new();
+                        for &dest in &dests {
+                            if let Some(sources) = topo.incoming.get(&dest)
+                                && sources.len() > 1
+                            {
+                                old_incoming.insert(dest, sources[..sources.len() - 1].to_vec());
                             }
-                            old_incoming
-                        };
+                        }
                         let unknown = close_unknown_ids_with(&topo, live_unknown.clone());
-                        let ad_hinted = Self::access_directly_hinted_ids_with(
-                            &graph,
+                        let ad_hinted = Self::access_directly_hinted_ids_cached(
+                            &current_graph,
                             &new_call_result_flags,
+                            &ad_carry_ops,
                             &unknown,
                             &annotated,
                             &followed,
                         );
-                        let fresh_hinted = Self::fresh_virtualizable_hinted_ids_with(
-                            &graph,
+                        let fresh_hinted = Self::fresh_virtualizable_hinted_ids_cached(
+                            &current_graph,
                             &new_call_result_flags,
+                            &fresh_carry_ops,
                             &unknown,
                             &annotated,
                             &followed,
                         );
                         let mut seeds = HashSet::new();
-                        for &id in graph.access_directly_inputs.as_deref().unwrap_or(&[]) {
+                        for &id in current_graph
+                            .access_directly_inputs
+                            .as_deref()
+                            .unwrap_or(&[])
+                        {
                             seeds.insert(id);
                         }
                         for &id in &ad_hinted {
@@ -13357,7 +13456,6 @@ impl CallControl {
                             )
                         });
                         binding_cache = Some((cache_epoch, unknown, ad_hinted, seeds));
-                        drop(graph);
                         if changed {
                             annotated[target] = BlockAnn::Pending;
                             pending.push(target);
@@ -13365,6 +13463,7 @@ impl CallControl {
                     }
                 }
             }
+            drop(current_graph);
             new_call_result_flags.sort_by_key(|(id, _)| *id);
             let call_results_changed = {
                 let Some(graph) = self.function_graphs.get_mut(&path) else {
@@ -13382,16 +13481,18 @@ impl CallControl {
                 };
                 let topo = unknown_topology(&graph, &annotated, &followed);
                 let unknown = close_unknown_ids_with(&topo, live_unknown);
-                let hinted = Self::access_directly_hinted_ids_with(
+                let hinted = Self::access_directly_hinted_ids_cached(
                     &graph,
                     &new_call_result_flags,
+                    &ad_carry_ops,
                     &unknown,
                     &annotated,
                     &followed,
                 );
-                let fresh_hinted = Self::fresh_virtualizable_hinted_ids_with(
+                let fresh_hinted = Self::fresh_virtualizable_hinted_ids_cached(
                     &graph,
                     &new_call_result_flags,
+                    &fresh_carry_ops,
                     &unknown,
                     &annotated,
                     &followed,
@@ -13677,6 +13778,9 @@ impl CallControl {
             // is_candidate that treats "has graph" as candidate).
             for (block_idx, block) in graph.blocks.iter().enumerate() {
                 for (op_idx, op) in block.operations.iter().enumerate() {
+                    if !matches!(op.kind, OpKind::Call { .. } | OpKind::IndirectCall { .. }) {
+                        continue;
+                    }
                     let callees = self.call_op_callees(
                         op,
                         &path,

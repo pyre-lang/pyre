@@ -6259,6 +6259,10 @@ pub(in crate::front::mir) struct LlbcDerived {
     /// the type table is immutable after parse.
     unsized_pointee_field:
         std::sync::Mutex<indexmap::IndexMap<(u64, Vec<crate::pipeline::TyShape>), bool>>,
+    /// Map from ADT `def_id` to its first `core::ops::drop::Drop::drop`
+    /// `FunDecl::def_id` in this artefact (`gc_root_registration::drop_method_id`).
+    pub(in crate::front::mir) drop_methods_by_adt:
+        std::sync::OnceLock<rustc_hash::FxHashMap<u64, u64>>,
 }
 
 pub(in crate::front::mir) fn llbc_derived(llbc: &Llbc) -> &LlbcDerived {

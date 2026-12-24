@@ -138,6 +138,22 @@ pub(crate) fn call_registry_funcobj_spellings_eq(a: &[String], b: &[String]) -> 
     }
 }
 
+fn path_equals_joined_segments(mut path: &str, segments: &[String]) -> bool {
+    for (idx, seg) in segments.iter().enumerate() {
+        if idx > 0 {
+            let Some(rest) = path.strip_prefix("::") else {
+                return false;
+            };
+            path = rest;
+        }
+        let Some(rest) = path.strip_prefix(seg.as_str()) else {
+            return false;
+        };
+        path = rest;
+    }
+    path.is_empty()
+}
+
 /// Strip a leading `crate` / local crate, or a harvested foreign callable's
 /// crate root from `callables`. `None` when the path must keep its spelling.
 pub(crate) fn strip_alias_crate_prefix_with(
@@ -148,14 +164,13 @@ pub(crate) fn strip_alias_crate_prefix_with(
     if is_crate_alias_root(first) {
         return Some(segments[1..].to_vec());
     }
-    if !callables.is_empty() && segments.len() > 1 {
-        let remainder = segments[1..].join("::");
-        if callables
+    if !callables.is_empty()
+        && segments.len() > 1
+        && callables
             .iter()
-            .any(|(root, path)| root == first && path == &remainder)
-        {
-            return Some(segments[1..].to_vec());
-        }
+            .any(|(root, path)| root == first && path_equals_joined_segments(path, &segments[1..]))
+    {
+        return Some(segments[1..].to_vec());
     }
     None
 }
@@ -278,5 +293,41 @@ mod tests {
             assert!(is_local_crate_root("pyre_interpreter"));
             assert!(!is_crate_alias_root("core"));
         });
+    }
+
+    #[test]
+    fn strip_alias_crate_prefix_with_matches_segments_without_join() {
+        let callables = vec![
+            ("core".to_string(), "slice::<impl [T]>::len".to_string()),
+            ("alloc".to_string(), "vec::Vec::new".to_string()),
+        ];
+        // A segment with an embedded "::" matches the joined representation cleanly.
+        assert_eq!(
+            strip_alias_crate_prefix_with(
+                &[
+                    "core".to_string(),
+                    "slice::<impl [T]>".to_string(),
+                    "len".to_string()
+                ],
+                &callables
+            ),
+            Some(vec!["slice::<impl [T]>".to_string(), "len".to_string()])
+        );
+        // A partial prefix must not match.
+        assert_eq!(
+            strip_alias_crate_prefix_with(
+                &["alloc".to_string(), "vec::Vec::new_extra".to_string()],
+                &callables
+            ),
+            None
+        );
+        // Missing a trailing segment must not match.
+        assert_eq!(
+            strip_alias_crate_prefix_with(
+                &["alloc".to_string(), "vec::Vec".to_string()],
+                &callables
+            ),
+            None
+        );
     }
 }

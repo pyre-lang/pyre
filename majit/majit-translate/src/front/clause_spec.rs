@@ -608,10 +608,19 @@ pub(crate) fn spec_leaf(leaf: &str, fn_id: u64, generics: &Value, llbc: &Llbc) -
     }
 }
 
+#[inline]
+fn has_double_underscore(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() >= 7 && bytes.windows(2).any(|w| w == b"__")
+}
+
 /// The leaf `spec_leaf` was given. A specialized graph is a copy of the
 /// same function (`FunctionDesc.cachedgraph`), so a pass that recognizes a
 /// callee by its leaf sees through the `__spec_` marker.
 pub(crate) fn unspecialized_leaf(leaf: &str) -> &str {
+    if !has_double_underscore(leaf) {
+        return leaf;
+    }
     match leaf.find("__spec_") {
         Some(at) => &leaf[..at],
         None => leaf,
@@ -626,22 +635,26 @@ pub(crate) fn unspecialized_leaf(leaf: &str) -> &str {
 /// and `registration_decline` key the declaration, so a pass that
 /// recognizes a residual by its leaf sees through those spellings.
 pub(crate) fn template_callable_leaf(leaf: &str) -> &str {
-    let leaf = unspecialized_leaf(leaf);
-    let leaf = match leaf.split_once("__inst_") {
-        Some((stem, rest)) if !stem.is_empty() && !rest.is_empty() => stem,
-        _ => leaf,
+    let leaf = if has_double_underscore(leaf) {
+        let leaf = unspecialized_leaf(leaf);
+        match leaf.split_once("__inst_") {
+            Some((stem, rest)) if !stem.is_empty() && !rest.is_empty() => stem,
+            _ => leaf,
+        }
+    } else {
+        leaf
     };
     strip_generic_ident(leaf)
 }
 
 fn strip_generic_ident(leaf: &str) -> &str {
-    let at = match leaf.find("::<") {
-        Some(at) => at,
-        None => match leaf.find('<') {
-            Some(at) => at,
-            None => return leaf,
-        },
+    let Some(lt) = leaf.as_bytes().iter().position(|&b| b == b'<') else {
+        return leaf;
     };
+    if leaf[..lt].ends_with("::") {
+        return &leaf[..lt - 2];
+    }
+    let at = leaf.find("::<").unwrap_or(lt);
     &leaf[..at]
 }
 
@@ -6056,5 +6069,25 @@ mod tests {
             !trait_ref_is_closed(&generic_without_args, &llbc),
             "the unsubstituted implied ref is not closed"
         );
+    }
+
+    #[test]
+    fn template_callable_leaf_and_strip_generic_ident_fast_paths() {
+        assert_eq!(unspecialized_leaf("plain_fn"), "plain_fn");
+        assert_eq!(unspecialized_leaf("a__b"), "a__b");
+        assert_eq!(unspecialized_leaf("fn__spec_123"), "fn");
+        assert_eq!(template_callable_leaf("plain_fn"), "plain_fn");
+        assert_eq!(
+            template_callable_leaf("hint_promote__spec_42"),
+            "hint_promote"
+        );
+        assert_eq!(
+            template_callable_leaf("hint_promote__inst_i64__spec_42"),
+            "hint_promote"
+        );
+        assert_eq!(template_callable_leaf("foo::<A, B>"), "foo");
+        assert_eq!(template_callable_leaf("foo<A, B>"), "foo");
+        // When both `<` and `::<` appear, `::<` still wins first.
+        assert_eq!(strip_generic_ident("foo<T>::<U>"), "foo<T>");
     }
 }
