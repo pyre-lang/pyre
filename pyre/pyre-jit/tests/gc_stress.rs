@@ -830,12 +830,10 @@ assert result == 44850, result
 }
 
 /// A bare-class exception raised with a bare-class `from` cause exercises window
-/// B: the normalized `RaiseCause` handle lives only in a Rust local across the
-/// class-exception instantiation (`call_function(ValueError, &[])`), a GC
-/// safepoint, before `attach_raise_cause` reads it. The `push_roots` /
-/// `pin_root(handle)` bracket keeps the object (and its traced `w_cause` /
-/// `invalid` fields) alive so `__cause__` is a live `RuntimeError`; without it
-/// that read is against a swept block. Under `MAJIT_GC_STRESS` the
+/// B: `prepare_raised_value` holds the raised instance across the cause's
+/// instantiation (`call_function(RuntimeError, &[])`), a GC safepoint, before
+/// it stores `__cause__`. The `pin_root` of the instance keeps it alive.
+/// Without it that store is into a swept block. Under `MAJIT_GC_STRESS` the
 /// instantiation deterministically collects inside the window.
 #[test]
 fn class_exc_from_class_cause_keeps_cause_across_collection() {

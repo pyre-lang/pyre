@@ -1849,35 +1849,82 @@ pub extern "C" fn raise_prepared_exc(w_value: PyObjectRef) -> PyObjectRef {
 }
 
 unsafe fn raise_prepared_exc_obj(w_value: PyObjectRef) -> PyObjectRef {
-    let mut w_exc = if crate::baseobjspace::exception_is_valid_obj_as_class_w(w_value) {
-        match instantiate_raised_class(w_value) {
-            Ok(result) => result,
-            Err(err) => {
-                crate::call::set_call_error(err);
-                return pyre_object::PY_NULL;
-            }
+    match prepare_raised_value(w_value, pyre_object::PY_NULL) {
+        Ok(w_exc) => w_exc,
+        Err(err) => {
+            crate::call::set_call_error(err);
+            pyre_object::PY_NULL
         }
-    } else if pyre_object::is_exception(w_value) {
-        w_value
-    } else {
-        return pyre_object::PY_NULL;
-    };
-    // `attach_raise_cause` reaches a collection point; the returned
-    // instance is the reloaded root, not the pre-call address.
-    let attached = pyre_object::with_roots!(w_exc => attach_raise_cause(w_exc, None));
-    if attached.is_err() {
-        return pyre_object::PY_NULL;
     }
-    w_exc
 }
 
-unsafe fn instantiate_raised_class(mut w_type: PyObjectRef) -> Result<PyObjectRef, PyError> {
+/// `pyopcode.py RAISE_VARARGS` from the popped operands to `raise operror`.
+/// `w_cause` is `PY_NULL` without a `from` clause. Answers the instance to
+/// raise. The interpreter and `bh_normalize_raise_varargs_with_frame` share it.
+///
+/// `__context__` is not written here: `PyFrame.handle_bytecode` records it
+/// through `record_context` once the exception leaves the opcode.
+///
+/// [3.15-spec] The steps follow `do_raise` where a caller can see the order.
+/// `RAISE_VARARGS` calls a cause class, instantiates the value, runs
+/// `normalize_exception`, then `set_cause`. `do_raise` (`Python/ceval.h`,
+/// v3.15.0) calls the raised class, calls the cause class, runs
+/// `PyException_SetCause`, then `_PyErr_SetObject`, whose
+/// `PyObject_IsSubclass` asks `__subclasscheck__`. So `raise 5 from C` never
+/// calls `C`, `raise x from 42` never asks the metaclass, and a value replaced
+/// by the normalization has no cause. `do_raise` also does not call an
+/// overridden `__traceback__`, which upstream reads back with `space.getattr`.
+/// `syntax_raise_invalid_cause.py` pins the order.
+pub fn prepare_raised_value(
+    w_value: PyObjectRef,
+    w_cause: PyObjectRef,
+) -> Result<PyObjectRef, PyError> {
+    let _roots = pyre_object::gc_roots::push_roots();
+    let value_slot = pyre_object::gc_roots::pin_roots(&[w_value, w_cause]);
+    let is_class = unsafe {
+        crate::baseobjspace::exception_is_valid_obj_as_class_w(
+            pyre_object::gc_roots::shadow_stack_get(value_slot),
+        )
+    };
+    let w_inst = if is_class {
+        instantiate_raised_class(pyre_object::gc_roots::shadow_stack_get(value_slot))?
+    } else {
+        pyre_object::gc_roots::shadow_stack_get(value_slot)
+    };
+    if !unsafe { pyre_object::is_exception(w_inst) } {
+        return Err(PyError::type_error(
+            "exceptions must derive from BaseException",
+        ));
+    }
+    let inst_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(w_inst);
+    if !pyre_object::gc_roots::shadow_stack_get(value_slot + 1).is_null() {
+        let w_cause =
+            normalize_raise_cause(pyre_object::gc_roots::shadow_stack_get(value_slot + 1))?;
+        set_raise_cause(pyre_object::gc_roots::shadow_stack_get(inst_slot), w_cause);
+    }
+    let w_inst = pyre_object::gc_roots::shadow_stack_get(inst_slot);
+    let w_type = if is_class {
+        pyre_object::gc_roots::shadow_stack_get(value_slot)
+    } else {
+        crate::baseobjspace::exception_getclass(w_inst)
+    };
+    let mut operror = crate::error::ExceptionNormalization::new(w_type, w_inst);
+    operror.note_failure = true;
+    operror.normalize_exception(pyre_object::w_none())
+}
+
+/// `space.call_function(w_type)` on an exception class, with the check that it
+/// answered an exception instance.
+fn instantiate_raised_class(mut w_type: PyObjectRef) -> Result<PyObjectRef, PyError> {
     // `pyopcode.py RAISE_VARARGS` keeps the exception class live across
     // `space.call_function` so the wrong-result diagnostic can still name it.
     let result = pyre_object::with_roots!(w_type => unsafe {
         crate::call_function(w_type, &[])
     });
     if result.is_null() {
+        // `call_function` parks the constructor's own error in the
+        // pending-call slot.
         return Err(crate::call::take_call_error()
             .unwrap_or_else(|| PyError::type_error("exceptions must derive from BaseException")));
     }
@@ -1887,192 +1934,33 @@ unsafe fn instantiate_raised_class(mut w_type: PyObjectRef) -> Result<PyObjectRe
     Ok(result)
 }
 
-/// Runtime-assigned GC type id. Stamped at the absolute tail of
-/// `pyre-jit::eval::build_gc` so no hardcoded / `#[pyre_class(type_id = N)]`
-/// id moves (`AllVirtuals` uses the same tail rule).
-pub static RAISE_CAUSE_GC_TYPE_ID: pyre_object::lltype::TypeIdCell =
-    pyre_object::lltype::TypeIdCell::auto();
+/// The `from` operand as the `__cause__` to store: a class is called, and
+/// anything but an exception or `None` is `error.py set_cause`'s TypeError.
+/// A constructor that answers `None` is not the `from None` spelling.
+fn normalize_raise_cause(w_cause: PyObjectRef) -> Result<PyObjectRef, PyError> {
+    if unsafe { crate::baseobjspace::exception_is_valid_obj_as_class_w(w_cause) } {
+        return instantiate_raised_class(w_cause);
+    }
+    if unsafe { pyre_object::is_none(w_cause) || pyre_object::is_exception(w_cause) } {
+        return Ok(w_cause);
+    }
+    Err(PyError::type_error(
+        "exception causes must derive from BaseException",
+    ))
+}
 
-/// The `from` cause of a `raise X from Y`, after the class call, together with
-/// the wording owed if it turns out not to name an exception.
+/// `interp_exceptions.py descr_setcause`: writes `w_cause` and sets
+/// `suppress_context`.
 ///
-/// Both fields are GC references, so this is a `GcStruct` (`GcType`) allocated
-/// on the nursery. `Option<PyError>` is two words (`*mut PyObject` has no
-/// niche), so TypeInfo walks it with a custom trace.
-#[repr(C)]
-pub struct RaiseCause {
-    /// The object `__cause__` receives.  Null when there is no cause.
-    pub w_cause: PyObjectRef,
-    /// `Some` when `w_cause` came out of a constructor that did not answer an
-    /// exception instance, holding the TypeError that names both the class and
-    /// what it answered.
-    ///
-    /// It is formatted here rather than where it is raised because only this
-    /// side still holds the class: the frame slot the cause came out of is
-    /// cleared by the `pop`, and keeping the class and the answer alive across
-    /// the raised value's own constructor would owe them both a root.  The
-    /// formatting itself is on the error path only.
-    pub invalid: Option<PyError>,
-}
-
-/// One-word GC handle to [`RaiseCause`]. `Option<RaiseCauseRef>` is a
-/// nullable word (`NonNull` niche).
-#[repr(transparent)]
-#[derive(Clone, Copy)]
-pub struct RaiseCauseRef(std::ptr::NonNull<RaiseCause>);
-
-const _: () = assert!(std::mem::size_of::<Option<RaiseCauseRef>>() == std::mem::size_of::<usize>());
-
-impl RaiseCauseRef {
-    #[inline]
-    pub fn as_pyobject_ref(self) -> PyObjectRef {
-        self.0.as_ptr() as PyObjectRef
-    }
-
-    /// Rebuild a handle from a forwarded shadow-stack word.
-    ///
-    /// # Safety
-    /// `ptr` is a live [`RaiseCause`] payload, or null is not passed.
-    #[inline]
-    pub unsafe fn from_pyobject_ref(ptr: PyObjectRef) -> Self {
-        debug_assert!(!ptr.is_null());
-        Self(unsafe { std::ptr::NonNull::new_unchecked(ptr as *mut RaiseCause) })
-    }
-}
-
-impl std::ops::Deref for RaiseCauseRef {
-    type Target = RaiseCause;
-    fn deref(&self) -> &RaiseCause {
-        unsafe { self.0.as_ref() }
-    }
-}
-
-impl pyre_object::lltype::GcType for RaiseCause {
-    fn type_id() -> u32 {
-        RAISE_CAUSE_GC_TYPE_ID.get()
-    }
-    const SIZE: usize = std::mem::size_of::<RaiseCause>();
-}
-
-/// Visit `w_cause` and the `PyError` word inside `invalid`.
-///
-/// `Option<PyError>` is two words, so an offset list would walk the
-/// Option discriminant.
-pub unsafe fn raise_cause_trace(obj_addr: usize, f: &mut dyn FnMut(*mut majit_ir::GcRef)) {
+/// [3.15-spec] `set_cause` goes through
+/// `space.setattr(w_value, "__cause__", w_cause)`. `do_raise` calls
+/// `PyException_SetCause`, so an overridden `__setattr__` or `__cause__`
+/// setter does not run.
+fn set_raise_cause(w_inst: PyObjectRef, w_cause: PyObjectRef) {
     unsafe {
-        let rc = obj_addr as *mut RaiseCause;
-        f(std::ptr::addr_of_mut!((*rc).w_cause) as *mut majit_ir::GcRef);
-        if let Some(err) = &mut (*rc).invalid {
-            f(std::ptr::addr_of_mut!(err.0) as *mut majit_ir::GcRef);
-        }
+        pyre_object::interp_exceptions::w_exception_set_cause(w_inst, w_cause);
+        pyre_object::interp_exceptions::w_exception_set_suppress_context(w_inst, true);
     }
-}
-
-fn alloc_raise_cause(w_cause: PyObjectRef, invalid: Option<PyError>) -> RaiseCauseRef {
-    // `malloc_typed_managed` is the host `try_gc_alloc` path and does not
-    // collect, so the payload can be written at birth. The allocator's own
-    // write barrier sees the nursery fields.
-    let ptr = pyre_object::lltype::malloc_typed_managed(RaiseCause { w_cause, invalid });
-    RaiseCauseRef(unsafe { std::ptr::NonNull::new_unchecked(ptr) })
-}
-
-/// Instantiate the `from` cause of a `raise X from Y` when it is an exception
-/// class, and answer it unchanged otherwise.
-///
-/// The verdict is recorded but deliberately not raised here.
-/// `pyopcode.py` instantiates and does nothing else; the check is
-/// `error.py set_cause`, which runs after the raised value has been
-/// popped and normalized.  Raising early lets `raise 5 from Cls` answer the
-/// cause's TypeError where every implementation answers the raised value's
-/// "exceptions must derive from BaseException".  [`attach_raise_cause`] is
-/// where it is raised.
-///
-/// # TODO: inline back into RAISE_VARARGS
-///
-/// **Deviation.** RPython performs this inline inside `RAISE_VARARGS`
-/// (`pypy/interpreter/pyopcode.py`, `space.call_function(w_cause)`
-/// when `w_cause` is an exception class) without a named helper. Pyre
-/// extracts the step into a standalone helper so the JIT raise BH path
-/// (`pyre-jit/src/call_jit.rs`), the tracer (`pyre-jit-trace`) and the
-/// interpreter raise path share one instantiation.
-///
-/// **When to fix.** When `bh_normalize_raise_varargs_with_frame` is removed or
-/// rewritten — e.g. when the JIT BH path can dispatch the same inlined
-/// `RAISE_VARARGS` sequence directly without a shared helper.
-///
-/// **How to fix.** Inline this body back into the `RAISE_VARARGS`
-/// dispatch arm in `pyre-interpreter/src/pyopcode.rs` (mirroring
-/// `pyopcode.py`), delete this standalone fn, and either route
-/// the BH path through the inlined sequence or rewrite it to match
-/// RPython's inline shape.
-pub fn normalize_raise_cause(mut cause: PyObjectRef) -> Result<RaiseCauseRef, PyError> {
-    if !unsafe { crate::baseobjspace::exception_is_valid_obj_as_class_w(cause) } {
-        return Ok(alloc_raise_cause(cause, None));
-    }
-    // `space.call_function(w_cause)` propagates the constructor's own error;
-    // pyre's answers `PY_NULL` with the error parked in the pending-call slot,
-    // so an unchecked null would lose it and report the raise as having no
-    // cause at all.
-    // Same `RAISE_VARARGS` livevar as upstream's `w_cause`: the result-type
-    // error below still reads the class after its constructor returned.
-    let mut result = pyre_object::with_roots!(cause => unsafe {
-        crate::call_function(cause, &[])
-    });
-    if result.is_null() {
-        return Err(crate::call::take_call_error().unwrap_or_else(|| {
-            PyError::type_error("exception causes must derive from BaseException")
-        }));
-    }
-    // A constructor that answers something other than an exception instance
-    // is wrong whatever it answered: `None` is not the `from None` spelling,
-    // which never reaches this branch because `None` is not a class.
-    let invalid = pyre_object::with_roots!(result, cause => {
-        (!unsafe { pyre_object::is_exception(result) })
-            .then(|| crate::error::exception_from_call_type_error(cause, result))
-    });
-    Ok(alloc_raise_cause(result, invalid))
-}
-
-/// `error.py OperationError.set_cause`, as `pyopcode.py RAISE_VARARGS` calls
-/// it on the normalized value. `__context__` is not written here:
-/// `PyFrame.handle_bytecode` records it through `record_context` once the
-/// exception leaves the opcode, so a cause rejected below leaves the raised
-/// value untouched.
-pub fn attach_raise_cause(exc: PyObjectRef, cause: Option<RaiseCauseRef>) -> Result<(), PyError> {
-    if let Some(cause) = cause
-        && !cause.w_cause.is_null()
-    {
-        // `error.py set_cause` checks the cause here, after the raised
-        // value has been normalized: `raise Cls from 42` therefore runs `Cls()`
-        // first, and a raised value that is not an exception answers its own
-        // TypeError rather than this one.
-        //
-        // Which check it is depends on how the cause got here.  A cause that
-        // was written as a class has already been called, and only an exception
-        // instance will do; a cause written as an object is judged by
-        // `_exception_getclass(space, w_cause, "exception causes")`, which also
-        // admits `None` and whose wording is not the one `descr_setcause` uses
-        // for `e.__cause__ = x`.
-        let w_cause = cause.w_cause;
-        if let Some(err) = cause.invalid.clone() {
-            return Err(err);
-        }
-        let valid = unsafe { pyre_object::is_none(w_cause) || pyre_object::is_exception(w_cause) };
-        if !valid {
-            return Err(PyError::type_error(
-                "exception causes must derive from BaseException",
-            ));
-        }
-        if unsafe { pyre_object::is_exception(exc) } {
-            // `interp_exceptions.py descr_setcause` — writes
-            // `w_cause` and flips `suppress_context` to True.
-            unsafe {
-                pyre_object::interp_exceptions::w_exception_set_cause(exc, w_cause);
-                pyre_object::interp_exceptions::w_exception_set_suppress_context(exc, true);
-            };
-        }
-    }
-    Ok(())
 }
 
 /// pyopcode.py `cmp_exc_match(self, w_1, w_2)` line-by-line:
@@ -5805,94 +5693,15 @@ impl OpcodeStepExecutor for PyFrame {
                 }
             }
             1 => {
-                // pyopcode.py:708-722 — cause=None, normalize exc.
                 let w_value = self.pop();
-                unsafe {
-                    if crate::baseobjspace::exception_is_valid_obj_as_class_w(w_value) {
-                        // The class is a nursery object only when it is a heap
-                        // type. `instantiate_raised_class` allocates the
-                        // instance (`malloc_fixedsize` → `collect_and_reserve`),
-                        // so pin the class and re-read it afterwards.
-                        let _roots = pyre_object::gc_roots::push_roots();
-                        let value_slot = pyre_object::gc_roots::shadow_stack_len();
-                        let _ = pyre_object::gc_roots::pin_root(w_value);
-                        let result = instantiate_raised_class(
-                            pyre_object::gc_roots::shadow_stack_get(value_slot),
-                        )?;
-                        // Re-read the class. `attach_raise_cause` does not use
-                        // it; the read is what drops the pre-move local.
-                        let _ = pyre_object::gc_roots::shadow_stack_get(value_slot);
-                        attach_raise_cause(result, None)?;
-                        Err(PyError::from_exc_object(result))
-                    } else if pyre_object::is_exception(w_value) {
-                        attach_raise_cause(w_value, None)?;
-                        Err(PyError::from_exc_object(w_value))
-                    } else {
-                        Err(PyError::type_error(
-                            "exceptions must derive from BaseException",
-                        ))
-                    }
-                }
+                let w_exc = prepare_raised_value(w_value, pyre_object::PY_NULL)?;
+                Err(unsafe { PyError::from_exc_object(w_exc) })
             }
             2 => {
-                // pyopcode.py:704-722 — pop+normalize cause first, then exc.
-                let raw_cause = self.pop();
-                // `normalize_raise_cause` returns `Ok(null)` for a null/absent
-                // cause; report absence as `None` so the value is never
-                // `Some(null)` (mirrors the JIT paths call_jit.rs / trace_opcode.rs).
-                let c = normalize_raise_cause(raw_cause)?;
-                let cause = if c.w_cause.is_null() { None } else { Some(c) };
-                // `normalize_raise_cause` calls a class cause
-                // (`space.call_function(w_cause)`), which can collect and move
-                // this frame. `PyFrame::pop` does not reload, so the second
-                // pop takes the live frame, as `framework.py` `pop_roots`
-                // reloads `self` after the call.
-                let w_value = self.live_mut().pop();
-                unsafe {
-                    if crate::baseobjspace::exception_is_valid_obj_as_class_w(w_value) {
-                        // Root the class and the normalized `RaiseCause` handle
-                        // across the instantiation. `instantiate_raised_class`
-                        // allocates (`malloc_fixedsize` → `collect_and_reserve`).
-                        // The handle's trace keeps `w_cause` and `invalid`.
-                        let _roots = pyre_object::gc_roots::push_roots();
-                        let value_slot = pyre_object::gc_roots::shadow_stack_len();
-                        let _ = pyre_object::gc_roots::pin_root(w_value);
-                        let cause_slot = cause.map(|c| {
-                            let slot = pyre_object::gc_roots::shadow_stack_len();
-                            let _ = pyre_object::gc_roots::pin_root(c.as_pyobject_ref());
-                            slot
-                        });
-                        let result = instantiate_raised_class(
-                            pyre_object::gc_roots::shadow_stack_get(value_slot),
-                        )?;
-                        let _ = pyre_object::gc_roots::shadow_stack_get(value_slot);
-                        let cause = cause_slot.map(|slot| unsafe {
-                            RaiseCauseRef::from_pyobject_ref(
-                                pyre_object::gc_roots::shadow_stack_get(slot),
-                            )
-                        });
-                        attach_raise_cause(result, cause)?;
-                        Err(PyError::from_exc_object(result))
-                    } else if pyre_object::is_exception(w_value) {
-                        let _roots = pyre_object::gc_roots::push_roots();
-                        let cause_slot = cause.map(|c| {
-                            let slot = pyre_object::gc_roots::shadow_stack_len();
-                            let _ = pyre_object::gc_roots::pin_root(c.as_pyobject_ref());
-                            slot
-                        });
-                        let cause = cause_slot.map(|slot| unsafe {
-                            RaiseCauseRef::from_pyobject_ref(
-                                pyre_object::gc_roots::shadow_stack_get(slot),
-                            )
-                        });
-                        attach_raise_cause(w_value, cause)?;
-                        Err(PyError::from_exc_object(w_value))
-                    } else {
-                        Err(PyError::type_error(
-                            "exceptions must derive from BaseException",
-                        ))
-                    }
-                }
+                let w_cause = self.pop();
+                let w_value = self.pop();
+                let w_exc = prepare_raised_value(w_value, w_cause)?;
+                Err(unsafe { PyError::from_exc_object(w_exc) })
             }
             _ => Err(PyError::type_error("too many arguments for raise")),
         }

@@ -6085,15 +6085,6 @@ fn build_gc() -> Box<MiniMarkGC> {
     );
     pyre_object::rweakvaldict::WEAKDICT_GC_TYPE_ID_CELL.set(weakdict_tid);
     pyre_object::rweakvaldict::set_weakdict_gc_type_id(weakdict_tid);
-    // RaiseCause is a plain GC object (`GcType`). Both fields are GC
-    // references; `Option<PyError>` is two words, so the custom trace
-    // visits `w_cause` and the PyError word inside `invalid`. Absolute tail
-    // so no hardcoded / `#[pyre_class(type_id = N)]` id moves.
-    let raise_cause_tid = gc.register_type(TypeInfo::with_custom_trace(
-        std::mem::size_of::<pyre_interpreter::eval::RaiseCause>(),
-        pyre_interpreter::eval::raise_cause_trace,
-    ));
-    pyre_interpreter::eval::RAISE_CAUSE_GC_TYPE_ID.set(raise_cause_tid);
     // ExecutionContext is a plain GC object (`GcType`), not a PyObject
     // subclass. Custom trace visits every GC slot it owns; the destructor
     // runs drop glue for Vec/RefCell/quasi-immut watchers. After weakdict

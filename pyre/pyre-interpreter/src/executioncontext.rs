@@ -867,7 +867,7 @@ pub fn cached_root_raw(ec: *const ExecutionContext) -> usize {
 /// Runtime-assigned GC type id. Stamped at the absolute tail of
 /// `pyre-jit::eval::build_gc` so no hardcoded / `#[pyre_class(type_id = N)]`
 /// id moves (`AllVirtuals` uses the same tail rule). portal-interpret
-/// registered after FrameDebugData (id 100, because RaiseCause occupied 99);
+/// registered after FrameDebugData;
 /// that placement shifts `W_Range` and every later explicit id.
 /// `pypy/interpreter/executioncontext.py` `ExecutionContext`.
 pub static EXECUTION_CONTEXT_GC_TYPE_ID: pyre_object::lltype::TypeIdCell =

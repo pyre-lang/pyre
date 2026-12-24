@@ -13194,7 +13194,7 @@ pub(crate) fn dispatch_residual_call_iRd_kind_at<Sym: WalkSym>(
     // A `raise Type(args)` of a canonical
     // builtin exception class arrives as two residuals — a `CallFn` that
     // constructs the exception, and a `RaiseVarargs`
-    // (`normalize_raise_varargs_jit`) that publishes it.  The construct fold
+    // (`bh_normalize_raise_varargs_with_frame`) that publishes it.  The construct fold
     // (`try_walker_trace_exception_new`) emits the inline virtualizable
     // `NewWithVtable` + SetField shape instead of the opaque `bh_call_fn`
     // constructor call (mirrors the retired trait-side constructor fold); the
