@@ -5018,6 +5018,11 @@ fn base_op(code: &crate::CodeObject, index: usize) -> Option<crate::bytecode::In
 /// generator's `RETURN_GENERATOR` / `POP_TOP` pair.  A code object with no
 /// such `RESUME` at all leaves the index past the end, so it starts no line
 /// anywhere — what `init_code`'s scan does with one too.
+///
+/// The scan reads only opcode families, which specialization keeps, so the
+/// answer is a function of the code object, as in
+/// [`after_return_generator_index`].
+#[majit_macros::elidable_cannot_raise]
 pub fn first_traceable_index(code: &crate::CodeObject) -> usize {
     use crate::bytecode::Instruction;
     use crate::bytecode::oparg::{ResumeContext, ResumeLocation};

@@ -6192,6 +6192,36 @@ mod tests {
     }
 
     #[test]
+    fn pre_jit_inlining_removes_the_load_global_value_jitcode_boundary() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        // `PyFrame._load_global` is always_inline: the minimal pre-JIT pass
+        // splices its translated callers. The split opcode codewriter still
+        // requests its bound entry after the translation prepass.
+        let path = "pyframe::PyFrame::<impl pyre_interpreter::pyopcode::NamespaceOpcodeHandler<pyre_interpreter::pyframe::PyFrame>>::load_global_value";
+        let index = compute_pathed_jitcode_index(path)
+            .expect("bound entry remains callable from the split opcode codewriter");
+        let caller = named_jitcode("load_name_value__AccessDirect_None")
+            .expect("LOAD_NAME remains a separate unmarked graph");
+        crate::state::ensure_finish_setup();
+        let entry = get_runtime_jitcode_by_index(index).expect("runtime entry");
+        assert!(entry.startpoints.is_some());
+        assert!(entry.reachable_symbolic_residuals().targets.is_empty());
+        assert!(majit_jitcode::codewriter::call::is_callable_fnaddr(
+            entry.fnaddr
+        ));
+        let callees: Vec<_> = decoded_ops(&caller.code)
+            .filter(|op| op.opname.starts_with("inline_call"))
+            .filter_map(|op| call_op_callee_name(&caller.code, &op, None))
+            .collect();
+        assert!(callees.iter().any(|name| name.starts_with("get_w_globals")));
+        assert!(
+            callees
+                .iter()
+                .all(|name| !name.starts_with("load_global_value"))
+        );
+    }
+
+    #[test]
     fn pathed_index_keeps_a_regular_access_direct_suffix_name_apart_from_the_access_direct_copy() {
         let _test_gil = crate::TestGilGuard::acquire();
         assert!(!PATHED_JITCODE_ACCESS_DIRECT.is_empty());
