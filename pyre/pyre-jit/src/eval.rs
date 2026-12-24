@@ -9201,7 +9201,8 @@ pub(crate) fn run_blackhole_interp_to_cancel_tracing(
     let staticdata = std::sync::Arc::clone(&meta.staticdata);
     let mut builder =
         majit_metainterp::SharedBlackholeInterpPool::new(&staticdata.blackholeinterpbuilder);
-    let mut per_frame = pyre_jit_trace::state::per_frame_vables_from_framestack(&meta.framestack);
+    let mut per_frame =
+        pyre_jit_trace::state::per_frame_vables_from_framestack(meta.framestack.get_mut());
     let mut frame_ptrs: Vec<i64> = per_frame.iter().map(|&(ptr, _)| ptr).collect();
     let _frame_ptr_roots = pyre_jit_trace::trace::ResumeRefSliceRoots::arm(&mut frame_ptrs);
     for (slot, &ptr) in per_frame.iter_mut().zip(frame_ptrs.iter()) {
@@ -9442,8 +9443,8 @@ fn drive_portal_metatrace(
         },
         loop_header_pc,
     );
-    let depth = meta.framestack.len();
-    let top = meta.framestack.frames.last();
+    let depth = meta.framestack.get_mut().len();
+    let top = meta.framestack.get_mut().frames.last();
     eprintln!(
         "[jd0-mt] walk action={action:?} depth={depth} stop_jitcode={} stop_cursor={}",
         top.map_or("<empty>", |f| f.jitcode.name()),
@@ -19650,10 +19651,10 @@ fn compile_and_run_once(
                     redboxes: Vec::new(),
                 };
                 if majit_metainterp::majit_log_enabled() {
-                    let (name, cursor, first) = if meta.framestack.is_empty() {
+                    let (name, cursor, first) = if meta.framestack.get_mut().is_empty() {
                         ("<empty>".to_owned(), 0, 0u8)
                     } else {
-                        let frame = meta.framestack.current_mut();
+                        let frame = meta.framestack.get_mut().current_mut();
                         let first = frame
                             .jitcode
                             .code
@@ -19664,7 +19665,7 @@ fn compile_and_run_once(
                     };
                     eprintln!(
                         "[interpret] enter depth={} jitcode={} cursor={} first=0x{first:02x} ops={}",
-                        meta.framestack.len(),
+                        meta.framestack.get_mut().len(),
                         name,
                         cursor,
                         meta.trace_ctx().map(|c| c.num_recorded_ops()).unwrap_or(0),
@@ -19672,15 +19673,15 @@ fn compile_and_run_once(
                 }
                 let action = meta.interpret(&mut portal_sym, target_pc);
                 if majit_metainterp::majit_log_enabled() {
-                    let (name, cursor) = if meta.framestack.is_empty() {
+                    let (name, cursor) = if meta.framestack.get_mut().is_empty() {
                         ("<empty>".to_owned(), 0)
                     } else {
-                        let frame = meta.framestack.current_mut();
+                        let frame = meta.framestack.get_mut().current_mut();
                         (frame.jitcode.name().to_owned(), frame.code_cursor)
                     };
                     eprintln!(
                         "[interpret] leave action={action:?} depth={} jitcode={} cursor={} ops={}",
-                        meta.framestack.len(),
+                        meta.framestack.get_mut().len(),
                         name,
                         cursor,
                         meta.trace_ctx().map(|c| c.num_recorded_ops()).unwrap_or(0),

@@ -5335,8 +5335,8 @@ fn genentry_boxes_from_rebuilt_portal(
     let banks = majit_metainterp::decode_jit_merge_point_banks(&mainjitcode.code, portal_pc);
     let (driver, _) = crate::eval::driver_pair();
     let meta = driver.meta_interp();
-    let frame = meta
-        .framestack
+    let framestack = meta.framestack.borrow();
+    let frame = framestack
         .frames
         .iter()
         .find(|frame| frame.jitcode.try_index() == mainjitcode.try_index())?;
@@ -5371,8 +5371,8 @@ fn portal_red_jump_args(
     let banks = majit_metainterp::decode_jit_merge_point_banks(&mainjitcode.code, portal_pc);
     let (driver, _) = crate::eval::driver_pair();
     let meta = driver.meta_interp();
-    let frame = meta
-        .framestack
+    let framestack = meta.framestack.borrow();
+    let frame = framestack
         .frames
         .iter()
         .find(|frame| frame.jitcode.try_index() == mainjitcode.try_index())?;
@@ -5458,6 +5458,7 @@ fn framestack_ref_ops() -> Vec<majit_ir::OpRef> {
     let (driver, _) = crate::eval::driver_pair();
     let meta = driver.meta_interp();
     meta.framestack
+        .borrow()
         .frames
         .iter()
         .flat_map(|frame| frame.ref_regs.iter().copied().flatten())
@@ -6109,8 +6110,8 @@ fn tuple_hash_sym_from_rebuilt_portal(
     let (w_type_op, len_op, acc_op, i_op, obj_op) = {
         let (driver, _) = crate::eval::driver_pair();
         let meta = driver.meta_interp();
-        let Some(frame) = meta
-            .framestack
+        let framestack = meta.framestack.borrow();
+        let Some(frame) = framestack
             .frames
             .iter()
             .find(|frame| frame.jitcode.try_index() == mainjitcode.try_index())
@@ -6564,8 +6565,8 @@ fn sortkey_sym_from_rebuilt_portal(
     let (strategy_type_op, tp_op, red_ops) = {
         let (driver, _) = crate::eval::driver_pair();
         let meta = driver.meta_interp();
-        let Some(frame) = meta
-            .framestack
+        let framestack = meta.framestack.borrow();
+        let Some(frame) = framestack
             .frames
             .iter()
             .find(|frame| frame.jitcode.try_index() == mainjitcode.try_index())
@@ -7110,7 +7111,7 @@ fn cancel_novable_bridge_walk_with(
         let panicked = meta
             .trace_ctx()
             .is_some_and(|ctx| ctx.abort_after_panic || ctx.symbolic_residual_abort);
-        let empty = meta.framestack.frames.is_empty();
+        let empty = meta.framestack.get_mut().frames.is_empty();
         // Empty-abort skips `publish_walk_abort_handoff`'s
         // `take_residual_committed`, so the latch is still here.
         let residual_committed = majit_metainterp::take_residual_committed();

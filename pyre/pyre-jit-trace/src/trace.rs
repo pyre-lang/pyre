@@ -2205,7 +2205,7 @@ fn drive_bridge_carrier_walk<Sym: WalkSym>(
         &[]
     };
     let walk = if helper_innermost {
-        let _opened = crate::state::note_resume_inline_frames_to_depth(python_recipe_count);
+        let _opened = crate::state::note_resume_inline_frames_to_depth(python_recipe_count, ctx);
         match drive_innermost_helper_subwalk(ctx, &session, sym, root_pc, recipe, paused_parents) {
             Some(w) => Some(w),
             None => {
@@ -2350,7 +2350,7 @@ fn drive_bridge_carrier_walk<Sym: WalkSym>(
         // innermost depth before the sub-walk so `debug_merge_point(1, 1, step)`
         // matches PyPy and `opimpl_jit_merge_point` returns at
         // `if portal_call_depth: return` instead of treating `step` as the portal.
-        let _opened = crate::state::note_resume_inline_frames_to_depth(python_recipe_count);
+        let _opened = crate::state::note_resume_inline_frames_to_depth(python_recipe_count, ctx);
         exiting_frame = Some(pending.sym.frame());
         let pending_frame_ptr = crate::state::pending_concrete_frame(ctx, &pending);
         crate::jitcode_dispatch::drive_bridge_carrier_subwalk(
@@ -2743,7 +2743,7 @@ fn drive_middles_finishframe<Sym: WalkSym>(
                 if crate::state::portal_call_depth() > 0 {
                     let already_left = live_trace_ctx(meta).last_op_opcode()
                         == Some(majit_ir::OpCode::LeavePortalFrame);
-                    crate::state::note_carrier_finishframe(already_left);
+                    crate::state::note_carrier_finishframe(already_left, live_trace_ctx(meta));
                 }
                 result = mid_result;
             }

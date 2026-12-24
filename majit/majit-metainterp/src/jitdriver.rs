@@ -3465,7 +3465,7 @@ impl<S: JitState> JitDriver<S> {
     /// `rebuild_from_resumedata`. Zero means that rebuild has not run, so a
     /// portal wrapper may still call it.
     pub fn portal_framestack_len(&self) -> usize {
-        self.attempt().meta.framestack.frames.len()
+        self.attempt().meta.framestack.borrow().frames.len()
     }
 
     /// State-independent `start_bridge_tracing` body for an entry no
@@ -5262,7 +5262,7 @@ impl<S: JitState> TracingSession<'_, S> {
                     }
                 }
                 if meta.interpret_framestack_for_abort {
-                    for frame in meta.framestack.frames.iter_mut() {
+                    for frame in meta.framestack.get_mut().frames.iter_mut() {
                         frame.freeze_values_into_const_boxes(ctx);
                     }
                 }
@@ -5281,13 +5281,13 @@ impl<S: JitState> TracingSession<'_, S> {
             aborted
                 .or_else(|| {
                     (self.attempt().meta.interpret_framestack_for_abort
-                        && !self.attempt().meta.framestack.is_empty()
+                        && !self.attempt().meta.framestack.borrow().is_empty()
                         && !self.attempt().meta.tracing.as_ref().is_some_and(|ctx| {
                             ctx.abort_after_panic || ctx.symbolic_residual_abort
                         }))
                     .then(|| {
                         std::mem::replace(
-                            &mut self.attempt_mut().meta.framestack,
+                            self.attempt_mut().meta.framestack.get_mut(),
                             crate::pyjitpl::MIFrameStack::empty(),
                         )
                     })
@@ -8395,7 +8395,7 @@ impl<S: JitState> TracingSession<'_, S> {
             // `_prepare_exception_resumption` and rebuilt MetaInterp.framestack.
             // Walking a second StandaloneFrameStack from the original resume pc
             // re-executes the raising opcode and Finish-exits the portal.
-            if interpret_exception_resume && !meta.framestack.frames.is_empty() {
+            if interpret_exception_resume && !meta.framestack.get_mut().frames.is_empty() {
                 return meta.handle_guard_failure_interpret(target_pc);
             }
             meta.with_trace_ctx_and_token_resolver(
@@ -13921,26 +13921,6 @@ impl<S: JitState> JitDriver<S> {
             .should_inline_with_ctx(callee_key, callee_raw, ctx)
     }
 
-    /// Begin inlining a function call during tracing.
-    ///
-    /// Pushes an inline frame. No ENTER_PORTAL_FRAME is recorded — an inline
-    /// call is not a portal transition, and [`MetaInterp::enter_inline_frame`]
-    /// carries the reasoning. A recursive PORTAL entry is the shape that does
-    /// record one, in `exec_recursive_call`.
-    ///
-    /// Returns `true` if inlining started successfully.
-    pub fn enter_inline_frame(&mut self, callee_raw: (usize, usize)) -> bool {
-        self.attempt_mut().meta.enter_inline_frame(callee_raw)
-    }
-
-    /// End an inlined function call during tracing.
-    ///
-    /// Pops the inline frame. No LEAVE_PORTAL_FRAME, for the reason its
-    /// [`Self::enter_inline_frame`] counterpart gives.
-    pub fn leave_inline_frame(&mut self) {
-        self.attempt_mut().meta.leave_inline_frame()
-    }
-
     /// Get the current inlining depth.
     pub fn inline_depth(&self) -> usize {
         self.attempt().meta.inline_depth()
@@ -16127,7 +16107,7 @@ mod tests {
             // `MetaInterp::interpret` (`pyjitpl.py` `_interpret`) owns live
             // frames on `MetaInterp.framestack`.
             meta.interpret_framestack_for_abort = true;
-            meta.framestack = dummy_abort_framestack();
+            *meta.framestack.get_mut() = dummy_abort_framestack();
             meta.last_exc_value.set(0xFEED);
             TraceAction::SwitchToBlackhole(crate::SwitchToBlackhole {
                 reason: crate::counters::ABORT_ESCAPE,
@@ -16171,7 +16151,7 @@ mod tests {
         driver.merge_point(|meta, _sym| {
             assert!(meta.tracing.as_ref().unwrap().aborted_framestack.is_none());
             assert!(!meta.interpret_framestack_for_abort);
-            meta.framestack = dummy_abort_framestack();
+            *meta.framestack.get_mut() = dummy_abort_framestack();
             TraceAction::Abort
         });
         assert!(
@@ -16206,7 +16186,7 @@ mod tests {
         assert!(driver.is_tracing());
         driver.merge_point(|meta, _sym| {
             meta.interpret_framestack_for_abort = true;
-            meta.framestack = dummy_abort_framestack();
+            *meta.framestack.get_mut() = dummy_abort_framestack();
             meta.tracing.as_mut().unwrap().abort_after_panic = true;
             TraceAction::Abort
         });
@@ -16422,7 +16402,7 @@ mod tests {
         b.ref_return(0);
         let mut frame = crate::pyjitpl::MIFrame::new(Arc::new(b.finish()), 0);
         frame.ref_regs[0] = Some(OpRef::const_ptr(GcRef(0xAAAA)));
-        driver.attempt_mut().meta.framestack = crate::pyjitpl::MIFrameStack::new(frame);
+        *driver.attempt_mut().meta.framestack.get_mut() = crate::pyjitpl::MIFrameStack::new(frame);
         let mut before = 0usize;
         driver.walk_active_trace_refs(|_| before += 1);
         assert!(
@@ -16441,7 +16421,7 @@ mod tests {
                 .single_pass_ref_scalar_values
                 .is_none()
         );
-        assert_eq!(driver.attempt().meta.framestack.len(), 0);
+        assert_eq!(driver.attempt().meta.framestack.borrow().len(), 0);
         let mut after = 0usize;
         driver.walk_active_trace_refs(|_| after += 1);
         assert_eq!(
@@ -22484,7 +22464,7 @@ mod tests {
                         if ptr.is_null() {
                             None
                         } else {
-                            Some(unsafe { &*ptr }.framestack.frames.len())
+                            Some(unsafe { &*ptr }.framestack.borrow().frames.len())
                         }
                     }))
                 });
@@ -22505,7 +22485,7 @@ mod tests {
                         if ptr.is_null() {
                             None
                         } else {
-                            Some(unsafe { &*ptr }.framestack.frames.len())
+                            Some(unsafe { &*ptr }.framestack.borrow().frames.len())
                         }
                     }))
                 });
@@ -22599,7 +22579,7 @@ mod tests {
             "setup_bridge_sym runs after rebuild_from_resumedata seats frames"
         );
         assert_eq!(
-            driver.attempt().meta.framestack.frames.len(),
+            driver.attempt().meta.framestack.borrow().frames.len(),
             1,
             "rebuild_portal_framestack_from_resumedata seats frames before setup_bridge_sym"
         );
@@ -24199,7 +24179,7 @@ mod tests {
         assert_eq!(writes.load(Ordering::SeqCst), 0);
         assert!(!driver.attempt().meta.is_tracing());
         assert!(!driver.has_live_metainterp_attempt());
-        assert!(driver.attempt().meta.framestack.frames.is_empty());
+        assert!(driver.attempt().meta.framestack.borrow().frames.is_empty());
         assert!(driver.attempt().sym.is_none());
         assert!(driver.attempt().resume_data_result.is_none());
 
@@ -24233,7 +24213,7 @@ mod tests {
             "a declined entry must not keep the guard's next failure from bridging"
         );
         assert!(driver.attempt().meta.is_tracing());
-        assert_eq!(driver.attempt().meta.framestack.frames.len(), 1);
+        assert_eq!(driver.attempt().meta.framestack.borrow().frames.len(), 1);
         assert_eq!(
             writes.load(Ordering::SeqCst),
             1,

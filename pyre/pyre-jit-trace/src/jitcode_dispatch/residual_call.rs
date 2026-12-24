@@ -1025,6 +1025,7 @@ pub(crate) fn blackhole_if_trace_too_long_before_portal_finish<Sym: WalkSym>(
     crate::state::note_root_trace_too_long(
         ctx.trace_ctx.current_merge_points_first_green_key_pair(),
         ctx.trace_ctx.resumekey_original_loop_token().cloned(),
+        ctx.trace_ctx,
     );
     ctx.session.borrow_mut().trace_too_long = true;
 }

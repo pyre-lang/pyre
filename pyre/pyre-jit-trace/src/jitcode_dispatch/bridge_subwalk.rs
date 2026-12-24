@@ -1308,24 +1308,16 @@ fn publish_carrier_header_vsd<Sym: WalkSym>(
     crate::state::store_live_frame_static_int(gcref.0, 2, depth_vsd as i64);
 }
 
-/// `MetaInterp.leave_portal_frame` onto the live history.
-///
-/// `leave_portal_frame` records only when `self.tracing` is live; FBW parks
-/// that recorder in `compile_tracing`, so write the op here.
-fn record_leave_portal_frame_on_ctx(ctx: &mut TraceCtx) {
+/// `MetaInterp.leave_portal_frame` after `do_recursive_call`.
+fn record_carrier_leave_portal_frame<Sym: WalkSym>(ctx: &mut WalkContext<'_, '_, Sym>) {
     let Some(jitcode) = crate::jitcode_runtime::portal_metainterp_jitcode() else {
         return;
     };
     let Some(jd_no) = jitcode.jitdriver_sd() else {
         return;
     };
-    let jd_box = ctx.const_int(jd_no as i64);
-    ctx.record_op(OpCode::LeavePortalFrame, &[jd_box]);
-}
-
-/// `MetaInterp.leave_portal_frame` after `do_recursive_call`.
-fn record_carrier_leave_portal_frame<Sym: WalkSym>(ctx: &mut WalkContext<'_, '_, Sym>) {
-    record_leave_portal_frame_on_ctx(ctx.trace_ctx);
+    let jd_box = ctx.trace_ctx.const_int(jd_no as i64);
+    ctx.trace_ctx.record_op(OpCode::LeavePortalFrame, &[jd_box]);
 }
 
 /// `popframe` for a portal frame `rebuild_portal_framestack_from_resumedata`
@@ -1345,19 +1337,11 @@ pub(crate) fn pop_reconstructed_portal_callee(ctx: &mut TraceCtx, leave_portal_f
     let Some((driver, _)) = crate::driver::try_driver_pair() else {
         return;
     };
-    {
-        let mut tracing_session = driver.tracing_session();
-        let meta = tracing_session.meta_mut();
-        if meta.portal_call_depth.get() <= 0 || meta.framestack.frames.len() < 2 {
-            return;
-        }
-        // `popframe(leave_portal_frame=False)`: tracing may be parked in
-        // `compile_tracing`, so the Leave op is recorded on `ctx` below.
-        meta.popframe(false);
+    let meta = driver.meta_interp();
+    if meta.portal_call_depth.get() <= 0 || meta.framestack.borrow().frames.len() < 2 {
+        return;
     }
-    if leave_portal_frame {
-        record_leave_portal_frame_on_ctx(ctx);
-    }
+    meta.popframe(Some(ctx), leave_portal_frame);
 }
 
 /// Exception-guard resume of the deepest carrier frame.

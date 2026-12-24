@@ -6262,7 +6262,7 @@ fn loop_bearing_header_call_assembler(
 ///
 /// `finishframe(..., leave_portal_frame=False)` already popped the callee.
 /// The op is recorded only once the assembler or residual call is in the trace.
-pub(crate) fn record_deferred_portal_leave(jd_no: Option<usize>) {
+pub(crate) fn record_deferred_portal_leave(jd_no: Option<usize>, trace_ctx: &mut TraceCtx) {
     let Some(jd_no) = jd_no else {
         return;
     };
@@ -6270,9 +6270,23 @@ pub(crate) fn record_deferred_portal_leave(jd_no: Option<usize>) {
         return;
     };
     driver
-        .tracing_session()
-        .meta_mut()
-        .leave_portal_frame(jd_no);
+        .meta_interp()
+        .leave_portal_frame(Some(trace_ctx), jd_no);
+}
+
+/// `opimpl_jit_merge_point` (`pyjitpl.py`), the `portal_call_depth != 0` arm:
+/// `assert len(framestack) >= 2`, then `finishframe(None,
+/// leave_portal_frame=False)` pops the callee.
+fn finish_inlined_portal_at_merge_point(trace_ctx: &mut TraceCtx) {
+    let Some((driver, _)) = crate::driver::try_driver_pair() else {
+        return;
+    };
+    let meta = driver.meta_interp();
+    assert!(
+        meta.framestack.borrow().frames.len() >= 2,
+        "opimpl_jit_merge_point: recursive portal call needs a caller frame"
+    );
+    let _ = meta.finishframe_to_caller(Some(trace_ctx), None, false);
 }
 
 /// Writes the caller's result register and returns `Continue` or `SubRaise`
@@ -13846,19 +13860,11 @@ fn finish_resolved_user_call_after_walk<'sess, Sym: WalkSym>(
             result,
             Ok((DispatchOutcome::SubLoopCalleeCallAssembler { .. }, _))
         ) {
-            if let Some((driver, _)) = crate::driver::try_driver_pair() {
-                let mut tracing_session = driver.tracing_session();
-                let meta = tracing_session.meta_mut();
-                assert!(
-                    meta.framestack.frames.len() >= 2,
-                    "opimpl_jit_merge_point: recursive portal call needs a caller frame"
-                );
-                let _ = meta.finishframe(None, false);
-            }
+            finish_inlined_portal_at_merge_point(ctx.trace_ctx);
             ctx.clear_last_exc_value();
             Some(jd_no)
         } else {
-            crate::state::note_inline_subwalk_end();
+            crate::state::note_inline_subwalk_end(ctx.trace_ctx);
             None
         }
     } else {
@@ -14980,7 +14986,7 @@ fn finish_resolved_user_call_after_walk<'sess, Sym: WalkSym>(
                 pyre_object::gc_roots::shadow_stack_get(state.inline_code_slot) as *const (),
                 target_pc,
             ) {
-                record_deferred_portal_leave(deferred_portal_leave);
+                record_deferred_portal_leave(deferred_portal_leave, ctx.trace_ctx);
                 return Err(DispatchError::callee_inline_unsupported(op.pc));
             }
             // `get_assembler_token` (`warmstate.py`): no procedure token yet
@@ -15012,7 +15018,7 @@ fn finish_resolved_user_call_after_walk<'sess, Sym: WalkSym>(
                 constructor_assembler_caller,
                 None,
             );
-            record_deferred_portal_leave(deferred_portal_leave);
+            record_deferred_portal_leave(deferred_portal_leave, ctx.trace_ctx);
             emitted
         }
         other => Ok(Some((other, op.next_pc))),
@@ -18449,6 +18455,7 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
                 crate::state::note_root_trace_too_long(
                     sub_wc.trace_ctx.current_merge_points_first_green_key_pair(),
                     sub_wc.trace_ctx.resumekey_original_loop_token().cloned(),
+                    sub_wc.trace_ctx,
                 );
                 sub_wc.session.borrow_mut().trace_too_long = true;
                 // `enter` already ran. `SwitchToBlackhole` never reaches `leave`,
@@ -24284,7 +24291,7 @@ fn finish_generator_resume_call_assembler<Sym: WalkSym>(
     }
     let w_code = pyre_object::gc_roots::shadow_stack_get(code_root) as *const ();
     if !loop_callee_portal_call_can_record(ctx, frame_box, w_code, target_pc) {
-        record_deferred_portal_leave(deferred_portal_leave);
+        record_deferred_portal_leave(deferred_portal_leave, ctx.trace_ctx);
         return Err(DispatchError::callee_inline_unsupported(op.pc));
     }
     let token = match token {
@@ -24317,7 +24324,7 @@ fn finish_generator_resume_call_assembler<Sym: WalkSym>(
         None,
         Some(caller_parent.clone()),
     );
-    record_deferred_portal_leave(deferred_portal_leave);
+    record_deferred_portal_leave(deferred_portal_leave, ctx.trace_ctx);
     match emitted? {
         Some((DispatchOutcome::Continue, _)) => {}
         Some(other) => return Ok(Some(other)),
@@ -25396,6 +25403,7 @@ fn walk_generator_resume<Sym: WalkSym>(
             &argboxes,
             ctx.walk_jitcode_index(),
             op.next_pc,
+            ctx.trace_ctx,
         );
         if trace_too_long_to_continue(ctx) {
             let ops = ctx.trace_ctx.num_recorded_ops();
@@ -25449,20 +25457,12 @@ fn walk_generator_resume<Sym: WalkSym>(
                         None
                     }
                     Ok(DispatchOutcome::SubLoopCalleeCallAssembler { .. }) => {
-                        if let Some((driver, _)) = crate::driver::try_driver_pair() {
-                            let mut tracing_session = driver.tracing_session();
-                            let meta = tracing_session.meta_mut();
-                            assert!(
-                                meta.framestack.frames.len() >= 2,
-                                "opimpl_jit_merge_point: recursive portal call needs a caller frame"
-                            );
-                            let _ = meta.finishframe(None, false);
-                        }
+                        finish_inlined_portal_at_merge_point(ctx.trace_ctx);
                         ctx.clear_last_exc_value();
                         Some(jd_no)
                     }
                     _ => {
-                        crate::state::note_inline_subwalk_end();
+                        crate::state::note_inline_subwalk_end(ctx.trace_ctx);
                         None
                     }
                 }
@@ -29120,9 +29120,13 @@ impl<'a, Sym: WalkSym> SubWalkFrame<'a, Sym> {
 /// resume is the real pop (`finishframe` / `popframe`); ChangeFrame does not
 /// close it. One push, one pop: the replayed CALL this replaces closed it
 /// with the same single `close_nested_recursive_portal`.
-fn close_dest_write_portal_if_open(portal_jd_no: Option<usize>, dest_kind: ResidualDestWrite) {
+fn close_dest_write_portal_if_open(
+    portal_jd_no: Option<usize>,
+    dest_kind: ResidualDestWrite,
+    trace_ctx: &mut TraceCtx,
+) {
     if portal_jd_no.is_some() || dest_kind == ResidualDestWrite::PortalCall {
-        super::close_nested_recursive_portal(true);
+        super::close_nested_recursive_portal(true, trace_ctx);
     }
 }
 
@@ -29355,7 +29359,7 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
     /// (`popframe`). A frame owns a portal either through `portal_jd_no` or
     /// as the child of a parent suspended with `PortalCall`, whose canonical
     /// portal `note_inline_subwalk_start` pushed.
-    fn unwind_all_frames(&mut self, close_open_portals: bool) {
+    fn unwind_all_frames(&mut self, close_open_portals: bool, trace_ctx: &mut TraceCtx) {
         self.exchange.completed.clear();
         let close_portal = close_open_portals && !abort_blackhole_latched();
         while !self.frames.is_empty() {
@@ -29364,11 +29368,11 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                 continue;
             }
             if frame.portal_jd_no.is_some() {
-                crate::state::note_inline_subwalk_end();
+                crate::state::note_inline_subwalk_end(trace_ctx);
             } else if self.frames.last().is_some_and(|parent| {
                 parent.resume_residual_by_dest_write == ResidualDestWrite::PortalCall
             }) {
-                super::close_nested_recursive_portal(true);
+                super::close_nested_recursive_portal(true, trace_ctx);
             }
         }
     }
@@ -29378,11 +29382,15 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
     /// canonical portal (`note_inline_subwalk_start`) is then still the
     /// innermost open frame; `popframe` closes it before the frames still on
     /// the stack.
-    fn unwind_all_frames_after_child(&mut self, dest_kind: ResidualDestWrite) {
+    fn unwind_all_frames_after_child(
+        &mut self,
+        dest_kind: ResidualDestWrite,
+        trace_ctx: &mut TraceCtx,
+    ) {
         if dest_kind == ResidualDestWrite::PortalCall && !abort_blackhole_latched() {
-            super::close_nested_recursive_portal(true);
+            super::close_nested_recursive_portal(true, trace_ctx);
         }
-        self.unwind_all_frames(true);
+        self.unwind_all_frames(true, trace_ctx);
     }
 
     /// `SwitchToBlackhole` never reaches `ExecutionContext.leave`. Restore
@@ -29705,15 +29713,7 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
         match outcome {
             DispatchOutcome::SubLoopCalleeCallAssembler { token, target_pc } => {
                 if portal_jd_no.is_some() {
-                    if let Some((driver, _)) = crate::driver::try_driver_pair() {
-                        let mut tracing_session = driver.tracing_session();
-                        let meta = tracing_session.meta_mut();
-                        assert!(
-                            meta.framestack.frames.len() >= 2,
-                            "opimpl_jit_merge_point: recursive portal call needs a caller frame"
-                        );
-                        let _ = meta.finishframe(None, false);
-                    }
+                    finish_inlined_portal_at_merge_point(trace_ctx);
                 }
                 let (delta, bind_result) = {
                     let parent = self
@@ -29790,7 +29790,7 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
             }
             DispatchOutcome::SubRaise { exc, exc_concrete } => {
                 if portal_jd_no.is_some() {
-                    crate::state::note_inline_subwalk_end();
+                    crate::state::note_inline_subwalk_end(trace_ctx);
                 }
                 let (delta, bind_result) = {
                     let parent = self
@@ -29976,7 +29976,7 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                     | DispatchError::ForceQuasiImmutable { .. }),
                 ) => {
                     self.abandon_parked_entered_frames(trace_ctx);
-                    self.unwind_all_frames(false);
+                    self.unwind_all_frames(false, trace_ctx);
                     return Err(error);
                 }
                 Err(DispatchError::SubWalkSuspended { pc }) => {
@@ -30095,7 +30095,7 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                 // residual a second time.
                 Err(error) if abort_blackhole_latched() => {
                     self.abandon_parked_entered_frames(trace_ctx);
-                    self.unwind_all_frames(false);
+                    self.unwind_all_frames(false, trace_ctx);
                     return Err(error);
                 }
                 result => {
@@ -30112,7 +30112,7 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                             error,
                         )
                     {
-                        self.unwind_all_frames(false);
+                        self.unwind_all_frames(false, trace_ctx);
                         return result.map(|(outcome, _)| (outcome, false));
                     }
                     // Pin the generator frame before `pop_frame`:
@@ -30188,7 +30188,7 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                                     Err(error)
                                 }
                                 Err(error) => {
-                                    self.unwind_all_frames(true);
+                                    self.unwind_all_frames(true, trace_ctx);
                                     return Err(error);
                                 }
                             };
@@ -30239,7 +30239,7 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                                 Ok(DispatchOutcome::SubLoopCalleeCallAssembler { .. })
                             )
                         {
-                            crate::state::note_inline_subwalk_end();
+                            crate::state::note_inline_subwalk_end(trace_ctx);
                         }
                         return result.map(|outcome| (outcome, class_state));
                     };
@@ -30251,7 +30251,7 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                         match self.reenter_pending_generator_bind(trace_ctx, result, class_state) {
                             Ok(()) => continue,
                             Err(error) => {
-                                self.unwind_all_frames(true);
+                                self.unwind_all_frames(true, trace_ctx);
                                 return Err(error);
                             }
                         }
@@ -30259,18 +30259,18 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                     if let Some(resume) = generator_resume {
                         let Some(caller_parent) = caller_from_session else {
                             if portal_jd_no.is_some() {
-                                crate::state::note_inline_subwalk_end();
+                                crate::state::note_inline_subwalk_end(trace_ctx);
                             }
-                            self.unwind_all_frames(true);
+                            self.unwind_all_frames(true, trace_ctx);
                             return Err(DispatchError::callee_inline_unsupported(caller_pc));
                         };
                         match &result {
                             Ok(DispatchOutcome::SubReturn { result: item, .. }) => {
                                 if portal_jd_no.is_some() {
-                                    crate::state::note_inline_subwalk_end();
+                                    crate::state::note_inline_subwalk_end(trace_ctx);
                                 }
                                 let Some(item) = *item else {
-                                    self.unwind_all_frames(true);
+                                    self.unwind_all_frames(true, trace_ctx);
                                     return Err(DispatchError::callee_inline_unsupported(
                                         caller_pc,
                                     ));
@@ -30286,7 +30286,7 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                                 ) {
                                     Ok(()) => continue,
                                     Err(error) => {
-                                        self.unwind_all_frames(true);
+                                        self.unwind_all_frames(true, trace_ctx);
                                         return Err(error);
                                     }
                                 }
@@ -30308,7 +30308,7 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                                     Ok(true) => continue,
                                     Ok(false) => {}
                                     Err(error) => {
-                                        self.unwind_all_frames(true);
+                                        self.unwind_all_frames(true, trace_ctx);
                                         return Err(error);
                                     }
                                 }
@@ -30316,7 +30316,7 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                             _ => {
                                 let _ = caller_parent;
                                 if portal_jd_no.is_some() {
-                                    crate::state::note_inline_subwalk_end();
+                                    crate::state::note_inline_subwalk_end(trace_ctx);
                                 }
                             }
                         }
@@ -30382,10 +30382,10 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                                 error_pc: caller_pc,
                             });
                             parent.set_pc(op.next_pc);
-                            close_dest_write_portal_if_open(portal_jd_no, dest_kind);
+                            close_dest_write_portal_if_open(portal_jd_no, dest_kind, trace_ctx);
                             continue;
                         }
-                        self.unwind_all_frames_after_child(dest_kind);
+                        self.unwind_all_frames_after_child(dest_kind, trace_ctx);
                         return result.map(|outcome| (outcome, class_state));
                     }
                     // `pyjitpl.py MIFrame.do_residual_or_indirect_call`
@@ -30457,7 +30457,7 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                         }
                     }
                     if unwind_dest_write {
-                        self.unwind_all_frames_after_child(dest_kind);
+                        self.unwind_all_frames_after_child(dest_kind, trace_ctx);
                         return match result {
                             Ok(_) => Err(DispatchError::UnexpectedVoidSubReturn { pc: caller_pc }),
                             Err(error) => Err(error),
@@ -30485,7 +30485,7 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                         }
                         let _ = return_pin;
                         if let Some(symbolic) = abort_perform_call {
-                            self.unwind_all_frames_after_child(dest_kind);
+                            self.unwind_all_frames_after_child(dest_kind, trace_ctx);
                             return Err(DispatchError::OrthodoxSubWalkTraceUnsupported {
                                 pc: caller_pc,
                                 symbolic,
@@ -30506,7 +30506,7 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                                      applied an effect with no latched image caller_pc={caller_pc}"
                                 );
                             }
-                            self.unwind_all_frames_after_child(dest_kind);
+                            self.unwind_all_frames_after_child(dest_kind, trace_ctx);
                             return result.map(|outcome| (outcome, class_state));
                         }
                         // The residual re-dispatch below is pyre's fallback, not an upstream
@@ -30521,7 +30521,7 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                                 }) => *symbolic,
                                 _ => 0,
                             };
-                            self.unwind_all_frames_after_child(dest_kind);
+                            self.unwind_all_frames_after_child(dest_kind, trace_ctx);
                             return Err(DispatchError::OrthodoxSubWalkTraceUnsupported {
                                 pc: caller_pc,
                                 symbolic,
@@ -30560,7 +30560,7 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                                 exc_before: caller_exc_before,
                             });
                             parent.set_pc(next_pc);
-                            close_dest_write_portal_if_open(portal_jd_no, dest_kind);
+                            close_dest_write_portal_if_open(portal_jd_no, dest_kind, trace_ctx);
                             continue;
                         }
                     }
@@ -30590,7 +30590,7 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                                  an effect with no latched image caller_pc={caller_pc}"
                             );
                         }
-                        self.unwind_all_frames_after_child(dest_kind);
+                        self.unwind_all_frames_after_child(dest_kind, trace_ctx);
                         return result.map(|outcome| (outcome, class_state));
                     }
                     SUBWALK_CALL_REPLAY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -31991,6 +31991,7 @@ fn note_callee_inline_subwalk_start(
         &argboxes,
         walk_jc_index,
         caller_resume_pc,
+        trace_ctx,
     )
 }
 

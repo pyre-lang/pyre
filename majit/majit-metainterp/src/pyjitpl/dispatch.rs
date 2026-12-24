@@ -9890,9 +9890,9 @@ mod tests {
         portal.set_jitdriver_sd(0);
         let mut meta = crate::pyjitpl::MetaInterp::<()>::new(0);
         meta.portal_call_depth.set(-1);
-        meta.newframe(portal, None);
+        meta.newframe_on_own_history(portal, None);
         assert_eq!(meta.portal_call_depth.get(), 0);
-        let mut frame = meta.framestack.pop().unwrap();
+        let mut frame = meta.framestack.get_mut().pop().unwrap();
         let depth = Rc::new(Cell::new(meta.portal_call_depth.get()));
         let mut ctx = TraceCtx::for_test(0);
         ctx.portal_call_depth_fn = Some(Box::new({

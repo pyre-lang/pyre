@@ -19591,7 +19591,7 @@ fn sub_walk_ref_args_are_stamped_before_bank_allocation() {
     let mut frame = majit_metainterp::MIFrame::new(std::sync::Arc::new(builder.finish()), 0);
     frame.ref_regs[0] = Some(arg);
     frame.pushed_box = Some(extra);
-    meta.framestack = majit_metainterp::MIFrameStack::new(frame);
+    *meta.framestack.get_mut() = majit_metainterp::MIFrameStack::new(frame);
     meta.walk_active_trace_refs(|slot| {
         if slot.0 == OLD {
             slot.0 = NEW;
@@ -41319,11 +41319,20 @@ fn inlined_should_unroll_one_iteration_follows_once_then_cuts() {
     {
         let mut tracing_session = pair.0.tracing_session();
         let meta = tracing_session.meta_mut();
-        meta.framestack.frames.clear();
+        meta.framestack.get_mut().frames.clear();
         meta.framestack
+            .get_mut()
             .push(majit_metainterp::MIFrame::new(jitcode, 0));
         meta.portal_call_depth.set(0);
-        assert_eq!(meta.framestack.frames.last().unwrap().unroll_iterations, 1);
+        assert_eq!(
+            meta.framestack
+                .get_mut()
+                .frames
+                .last()
+                .unwrap()
+                .unroll_iterations,
+            1
+        );
     }
 
     assert!(
@@ -41334,7 +41343,12 @@ fn inlined_should_unroll_one_iteration_follows_once_then_cuts() {
         let mut tracing_session = pair.0.tracing_session();
         let meta = tracing_session.meta_mut();
         assert_eq!(
-            meta.framestack.frames.last().unwrap().unroll_iterations,
+            meta.framestack
+                .get_mut()
+                .frames
+                .last()
+                .unwrap()
+                .unroll_iterations,
             1,
             "depth 0 must leave MIFrame.unroll_iterations"
         );
@@ -41348,7 +41362,12 @@ fn inlined_should_unroll_one_iteration_follows_once_then_cuts() {
     {
         let meta = pair.0.meta_interp();
         assert_eq!(
-            meta.framestack.frames.last().unwrap().unroll_iterations,
+            meta.framestack
+                .borrow()
+                .frames
+                .last()
+                .unwrap()
+                .unroll_iterations,
             1,
             "plain function must not consume unroll_iterations"
         );
@@ -41360,7 +41379,15 @@ fn inlined_should_unroll_one_iteration_follows_once_then_cuts() {
     );
     {
         let meta = pair.0.meta_interp();
-        assert_eq!(meta.framestack.frames.last().unwrap().unroll_iterations, 0);
+        assert_eq!(
+            meta.framestack
+                .borrow()
+                .frames
+                .last()
+                .unwrap()
+                .unroll_iterations,
+            0
+        );
     }
     assert!(
         !inlined_should_unroll_one_iteration(&generator),
@@ -41369,9 +41396,17 @@ fn inlined_should_unroll_one_iteration_follows_once_then_cuts() {
     {
         let mut tracing_session = pair.0.tracing_session();
         let meta = tracing_session.meta_mut();
-        assert_eq!(meta.framestack.frames.last().unwrap().unroll_iterations, 0);
+        assert_eq!(
+            meta.framestack
+                .get_mut()
+                .frames
+                .last()
+                .unwrap()
+                .unroll_iterations,
+            0
+        );
         meta.portal_call_depth.set(0);
-        meta.framestack.frames.clear();
+        meta.framestack.get_mut().frames.clear();
     }
 }
 
