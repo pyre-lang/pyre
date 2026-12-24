@@ -2688,7 +2688,11 @@ pub(in crate::front::mir) fn compute_binop_result_locals(
     set
 }
 
-fn for_each_assigned_place(llbc: &Llbc, body: &Unstructured, mut visit: impl FnMut(&Place)) {
+pub(in crate::front::mir) fn for_each_assigned_place(
+    llbc: &Llbc,
+    body: &Unstructured,
+    mut visit: impl FnMut(&Place),
+) {
     let forward_blocks = forward_reachable_mask(llbc, body);
     for (bb_idx, bb) in body.body().iter().enumerate() {
         if !forward_blocks[bb_idx] {
@@ -5985,6 +5989,21 @@ pub(in crate::front::mir) fn place_read_locals(place: &Place) -> Vec<usize> {
         current = inner;
     }
     locals
+}
+
+/// `(*p).f`: the root local is a pointer the place reads through. The root
+/// of `a.f` is the storage itself.
+pub(in crate::front::mir) fn place_root_is_dereferenced(place: &Place) -> bool {
+    match &place.kind {
+        PlaceKind::Projection(inner, elem) => {
+            if matches!(inner.kind, PlaceKind::Projection(..)) {
+                place_root_is_dereferenced(inner)
+            } else {
+                matches!(elem, ProjectionElem::Atom(name) if name == "Deref")
+            }
+        }
+        _ => false,
+    }
 }
 
 /// `Index { offset: Copy/Move(Local(i)), .. }` on a `ProjectionElem`.
@@ -9319,6 +9338,17 @@ pub(in crate::front::mir) enum MemSlot {
     Place(Place),
     Index(usize),
     FieldInterior(usize),
+    /// A borrowed place that is resolved with the values its reassigned
+    /// locals held at the borrow ([`BorrowReferent::Place`]).
+    CapturedPlace {
+        place: Place,
+        locals: Vec<CapturedLocal>,
+    },
+    /// The pointer word itself is a `MutRef` cell with this class root.
+    Cell {
+        local: usize,
+        root: String,
+    },
 }
 
 /// One field of a multi-word `mem::replace` / `swap` / `take`.

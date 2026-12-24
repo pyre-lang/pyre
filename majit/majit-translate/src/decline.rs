@@ -176,6 +176,13 @@ pub mod gate {
 /// that graph so the compiled destructor runs as a residual call.
 pub const UNLOWERED_USER_DROP: &str = "unlowered-user-drop";
 
+/// [`FunctionGraph::notes`] token for a body that passes the address of a GC
+/// object's field to a residual call. The graph has the parent pointer or the
+/// field value in that argument (`rptr.py` `InteriorPtrRepr`), never the
+/// address the compiled callee reads. `policy.py` `look_inside_graph` refuses
+/// the graph, so its compiled body runs as a residual call.
+pub const ESCAPING_GC_FIELD_ADDRESS: &str = "escaping-gc-field-address";
+
 /// Verbosity of the decline census.  Resolved once, from the environment.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Level {

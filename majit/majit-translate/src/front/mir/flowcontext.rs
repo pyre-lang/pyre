@@ -509,9 +509,20 @@ pub(in crate::front::mir) struct Lowering<'a> {
     /// (`SomeTuple.union`). `None` before initialization or when empty in
     /// framestate mode.
     pub(in crate::front::mir) gc_mut_ref_tuple_fields: Vec<Option<TupleCellProvenance>>,
-    /// Construction-time `MutRef` cells of a unique Fn-family Args tuple,
-    /// indexed by that tuple's MIR local (`rtuple.py` `TupleRepr.newtuple`).
-    pub(in crate::front::mir) fn_family_args_captures: Vec<Option<Vec<FnFamilyArgsCapture>>>,
+    /// What each `&mut` GC local borrows at this point of the block
+    /// (`FrameState.union` merges it). `None` before an assignment.
+    pub(in crate::front::mir) borrow_referents: Vec<Option<BorrowReferent>>,
+    /// Locals declared `&mut T` of a GC reference; only they have a
+    /// [`Self::borrow_referents`] entry.
+    pub(in crate::front::mir) gc_mut_ref_locals: bit_set::BitSet,
+    /// Locals with more than one definition. A parameter's entry value is one.
+    pub(in crate::front::mir) reassigned_locals: bit_set::BitSet,
+    /// Some operation reads a Variable captured at a borrow, so it may name
+    /// one of an earlier block (`ssa.py` `SSA_to_SSI`).
+    pub(in crate::front::mir) captured_borrow_locals_used: bool,
+    /// Tuple locals with one construction that are argument 1 of an
+    /// Fn-family call.
+    pub(in crate::front::mir) fn_family_args_tuples: bit_set::BitSet,
     /// True while [`Self::lower_framestate`] is lowering per-block flowstates
     /// (overwrites rather than monotonic exact-mask merges on reassignment).
     pub(in crate::front::mir) in_framestate: bool,
@@ -2048,6 +2059,24 @@ impl<'a> Lowering<'a> {
             struct_fields,
             trait_impl_id,
         );
+        let gc_mut_ref_locals: bit_set::BitSet = body
+            .locals
+            .locals
+            .iter()
+            .enumerate()
+            .filter(|(_, local)| {
+                tyref_gc_mut_ref_cell_root(
+                    &local.ty,
+                    llbc,
+                    tombstoned_leaves,
+                    gc_struct_ids,
+                    raw_alloc_flavor_structs,
+                    struct_fields,
+                )
+                .is_some()
+            })
+            .map(|(index, _)| index)
+            .collect();
         let gc_mut_ref_option_params = gc_mut_ref_option_param_locals(
             body,
             llbc,
@@ -2062,6 +2091,26 @@ impl<'a> Lowering<'a> {
             closure_args_tuple_param_local(&body.locals, llbc, trait_impl_id);
         let n_locals = body.locals.locals.len();
         let mut gc_mut_ref_tuple_fields = vec![None; n_locals];
+        let arg_locals = 1..=(body.locals.arg_count as usize);
+        let mut borrow_referents = vec![None; n_locals];
+        for param in arg_locals.clone() {
+            if gc_mut_ref_locals.contains(param) {
+                borrow_referents[param] = Some(if gc_mut_ref_params.contains(&param) {
+                    BorrowReferent::Cell
+                } else {
+                    BorrowReferent::SelfWord
+                });
+            }
+        }
+        let mut defined_locals: bit_set::BitSet = arg_locals.collect();
+        let mut reassigned_locals = bit_set::BitSet::new();
+        for_each_assigned_place(llbc, body, |place| {
+            if let PlaceKind::Local(local) = place.kind
+                && !defined_locals.insert(local as usize)
+            {
+                reassigned_locals.insert(local as usize);
+            }
+        });
         if !self_dont_look_inside
             && let Some(args_local) = closure_args_tuple_param
             && let Some(local) = body.locals.locals.get(args_local)
@@ -2667,6 +2716,13 @@ impl<'a> Lowering<'a> {
         for (bb_idx, locals) in owner_dead.into_iter().enumerate() {
             extra_live[bb_idx].extend(locals);
         }
+        let borrow_live = compute_borrow_referent_extra_live(body, llbc, &gc_mut_ref_locals);
+        if extra_live.len() < borrow_live.len() {
+            extra_live.resize(borrow_live.len(), Vec::new());
+        }
+        for (bb_idx, locals) in borrow_live.into_iter().enumerate() {
+            extra_live[bb_idx].extend(locals);
+        }
         let cell_extra = cell_scope_extra_live(llbc, body, &cell_plan, &forward_reached);
         if extra_live.len() < cell_extra.len() {
             extra_live.resize(cell_extra.len(), Vec::new());
@@ -3048,7 +3104,16 @@ impl<'a> Lowering<'a> {
             gc_mut_ref_option_params,
             closure_args_tuple_param,
             gc_mut_ref_tuple_fields,
-            fn_family_args_captures: vec![None; n_locals],
+            borrow_referents,
+            gc_mut_ref_locals,
+            reassigned_locals,
+            captured_borrow_locals_used: false,
+            fn_family_args_tuples: fn_family_args_tuple_operands(body, llbc)
+                .iter()
+                .enumerate()
+                .filter(|(_, operands)| operands.is_some())
+                .map(|(local, _)| local)
+                .collect(),
             in_framestate: false,
 
             cell_locals: cell_plan.locals,
@@ -3701,6 +3766,7 @@ impl<'a> Lowering<'a> {
     }
 
     pub(in crate::front::mir) fn lower(&mut self, order: BlockOrder) -> Result<(), LowerError> {
+        self.seed_conflicting_borrow_referents()?;
         // Each MIR basic block is a FlowGraph block.  Locals live across
         // a successor edge are explicit `Link.args` into the target
         // block's `inputargs`, mirroring FlowContext.mergeblock rather
@@ -3858,6 +3924,10 @@ impl<'a> Lowering<'a> {
             if !prov.is_empty() && slot < self.gc_mut_ref_tuple_fields.len() {
                 self.gc_mut_ref_tuple_fields[slot] = Some(prov.clone());
             }
+        }
+        self.borrow_referents.fill(None);
+        for (slot, referent) in &packed.borrow_referents {
+            self.borrow_referents[*slot as usize] = Some(referent.clone());
         }
     }
 
@@ -4332,11 +4402,14 @@ impl<'a> Lowering<'a> {
         let mut entry_state: Vec<Option<PackedFrameState>> = vec![None; nrows];
         let mut exit_state: Vec<Option<PackedFrameState>> = vec![None; nrows];
         // bb0 enters with the parameter bindings established in `new`.
-        entry_state[0] = Some(PackedFrameState::pack_exit_with_tuple_cells(
-            self.getstate(),
-            &self.local_var,
-            &self.gc_mut_ref_tuple_fields,
-        ));
+        entry_state[0] = Some(
+            PackedFrameState::pack_exit_with_tuple_cells(
+                self.getstate(),
+                &self.local_var,
+                &self.gc_mut_ref_tuple_fields,
+            )
+            .with_borrow_referents(&self.borrow_referents),
+        );
 
         // Pass 0 (cyclic only) — pre-seed each loop header's entry
         // framestate with the live-in phis `new` pre-bound for it
@@ -4448,7 +4521,8 @@ impl<'a> Lowering<'a> {
                 ex.clone(),
                 &self.local_var,
                 &self.gc_mut_ref_tuple_fields,
-            );
+            )
+            .with_borrow_referents(&self.borrow_referents);
             exit_state[row] = Some(packed_ex.clone());
             // Union this exit into each model successor's entry state.
             // Successors are the just-closed exits, plus the MIR arms an
@@ -4481,11 +4555,21 @@ impl<'a> Lowering<'a> {
                         header
                             .merge_reprs_from(&packed_ex, &self.impossible_union)
                             .map_err(|slot| self.interior_convert_from_to_error(tmir, slot))?;
+                        let lowered = header_lowered.get(tmir).copied().unwrap_or(true);
                         header
-                            .merge_tuple_cells_from(&packed_ex)
+                            .merge_tuple_cells_from(&packed_ex, lowered)
                             .map_err(|(slot, left, right)| {
                                 LowerError::Unsupported(format!(
                                     "bb{tmir}: conflicting MutRef cell layouts on tuple local {slot}: {left:?} vs {right:?}"
+                                ))
+                            })?;
+                        // The seed binds only the locals live into the
+                        // header, so a dead slot has no column entry.
+                        header
+                            .merge_borrow_referents_from(&packed_ex, lowered)
+                            .map_err(|slot| {
+                                LowerError::Unsupported(format!(
+                                    "bb{tmir}: loop-carried local {slot} merges borrows of different places"
                                 ))
                             })?;
                         let seed = header.unpack();
@@ -4553,9 +4637,20 @@ impl<'a> Lowering<'a> {
                                     "bb{tmir}: conflicting MutRef cell layouts on tuple local {slot}: {left:?} vs {right:?}"
                                 ))
                             })?;
+                        let live = &self.block_live_in[trow];
+                        let borrow_referents = prev
+                            .union_borrow_referents_for_entries(&packed_ex, &merged.entries, |slot| {
+                                live.contains(slot)
+                            })
+                            .map_err(|slot| {
+                                LowerError::Unsupported(format!(
+                                    "bb{tmir}: local {slot} merges a MutRef cell with another borrow"
+                                ))
+                            })?;
                         let mut packed = PackedFrameState::pack(merged);
                         packed.interiors = interiors;
                         packed.tuple_cells = tuple_cells;
+                        packed.borrow_referents = borrow_referents;
                         packed.reprs_complete = true;
                         packed
                     }
@@ -4915,7 +5010,7 @@ impl<'a> Lowering<'a> {
         &mut self,
         mir_bb: usize,
         dest_local: usize,
-        prov: TupleCellProvenance,
+        mut prov: TupleCellProvenance,
     ) -> Result<(), LowerError> {
         let Some(slot) = self.gc_mut_ref_tuple_fields.get_mut(dest_local) else {
             return Ok(());
@@ -4924,16 +5019,24 @@ impl<'a> Lowering<'a> {
             *slot = (!prov.is_empty()).then_some(prov);
             return Ok(());
         }
-        match slot {
+        // The fallback walks each block once, so a call may come before the
+        // assignment another path reaches it with.
+        if matches!(prov.copy_outs, FnFamilyArgsCopyOuts::Built(_))
+            && self.reassigned_locals.contains(dest_local)
+        {
+            prov.copy_outs = FnFamilyArgsCopyOuts::Conflict;
+        }
+        match slot.take() {
             None => *slot = Some(prov),
             // `rpython/annotator/binaryop.py` `SomeTuple.union`: compatible
             // control-flow merges preserve the shared field representation;
             // conflicting layouts fail closed.
-            Some(existing) if *existing == prov => {}
             Some(existing) => {
-                return Err(LowerError::Unsupported(format!(
-                    "bb{mir_bb}: conflicting MutRef cell layouts on tuple local {dest_local}: {existing:?} vs {prov:?}"
-                )));
+                *slot = Some(existing.union(prov).map_err(|(existing, prov)| {
+                    LowerError::Unsupported(format!(
+                        "bb{mir_bb}: conflicting MutRef cell layouts on tuple local {dest_local}: {existing:?} vs {prov:?}"
+                    ))
+                })?);
             }
         }
         Ok(())
@@ -4972,7 +5075,7 @@ impl<'a> Lowering<'a> {
                 if !prov.is_empty() {
                     return TupleCellProvenance {
                         borrow_depth: prov.borrow_depth.saturating_add(hops),
-                        fields: prov.fields,
+                        ..prov
                     };
                 }
                 ref_local = next_local as usize;
@@ -5810,7 +5913,7 @@ impl<'a> Lowering<'a> {
     /// is not a jitcode address). An ordinary `&mut local` uses main's
     /// predicate: not a raw-primitive reborrow of a currently unrecorded
     /// pointer (`current_raw_address_reborrow_inner` / `atomic_ref_place`),
-    /// and `cell_reborrow || !multi` (`PtrRepr.rtype_getattr` /
+    /// and a dest with one assignment (`PtrRepr.rtype_getattr` /
     /// `rtype_setitem`).
     pub(in crate::front::mir) fn records_atomic_ref_place(
         &self,
@@ -5833,11 +5936,16 @@ impl<'a> Lowering<'a> {
         {
             return Ok(false);
         }
-        let cell_reborrow = self
+        // A borrow of a cell follows the word: this map keeps one place per
+        // local, so it cannot name the cell of a local assigned twice.
+        if let Some(cell) = self
             .reborrow_cell_param(place)
             .or_else(|| self.deref_cell_param_local(place))
-            .is_some();
-        Ok(cell_reborrow || !self.multi_assigned_locals.contains(&dest_local))
+        {
+            return Ok(!self.reassigned_locals.contains(dest_local)
+                && !self.reassigned_locals.contains(cell));
+        }
+        Ok(!self.multi_assigned_locals.contains(&dest_local))
     }
 
     pub(in crate::front::mir) fn lower_assign(
@@ -5851,6 +5959,29 @@ impl<'a> Lowering<'a> {
             &dest.ty,
             GcArrayItemPtrProducer::Rvalue(&rvalue),
         )?;
+        // `r = &mut (*r).next` resolves the borrowed place with the word `r`
+        // held before the assignment, and reads that word as what it was
+        // (`flowcontext.py` `STORE_FAST` replaces the local last).
+        let borrowed = match dest.kind {
+            PlaceKind::Local(local) if self.gc_mut_ref_locals.contains(local as usize) => {
+                let local = local as usize;
+                Some((local, self.borrow_referent_of_rvalue(local, &rvalue)))
+            }
+            _ => None,
+        };
+        self.lower_assign_value(mir_bb, dest, rvalue)?;
+        if let Some((local, referent)) = borrowed {
+            self.record_borrow_referent(local, referent);
+        }
+        Ok(())
+    }
+
+    fn lower_assign_value(
+        &mut self,
+        mir_bb: usize,
+        dest: Place,
+        rvalue: Rvalue,
+    ) -> Result<(), LowerError> {
         // The destination place's post-projection type is the rvalue's
         // result type (for both a `Local` slot and a `place.field`
         // write).  `build_rvalue` reads it to pick a cast's result bank.
@@ -6252,9 +6383,7 @@ impl<'a> Lowering<'a> {
                 self.inherit_gc_mut_ref_provenance(dest_local, &rvalue);
                 let new_prov = match &rvalue {
                     Rvalue::Aggregate(kind, operands) if aggregate_kind_is_tuple(kind) => {
-                        let is_fn_family_args = fn_family_args_tuple_operands(self.body, self.llbc)
-                            .get(dest_local)
-                            .is_some_and(Option::is_some);
+                        let is_fn_family_args = self.fn_family_args_tuples.contains(dest_local);
                         TupleCellProvenance::direct(self.fn_family_args_tuple_cell_fields(
                             dest_local,
                             is_fn_family_args,
@@ -6824,7 +6953,14 @@ impl<'a> Lowering<'a> {
                 target,
                 on_unwind,
             } => {
+                let dest_borrow = match call.dest.kind {
+                    PlaceKind::Local(local) => Some(local as usize),
+                    _ => None,
+                };
                 self.lower_call(mir_bb, call, target as usize, on_unwind as usize)?;
+                if let Some(local) = dest_borrow {
+                    self.record_borrow_referent(local, BorrowReferent::SelfWord);
+                }
                 // An intercept that closed the block itself never reached the
                 // re-rooting `new`, and the handle would hold the bare value.
                 if self.owner_root_reroot.take().is_some() {

@@ -12802,6 +12802,7 @@ impl<'a> Lowering<'a> {
             &arg_locals,
             &arg_operands,
             &resolved_call_args,
+            !spec_bindings.is_all_one(),
         )?;
         gc_mut_ref_copies.extend(self.install_gc_mut_ref_fn_family_args_call(
             mir_bb,

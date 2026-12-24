@@ -377,15 +377,268 @@ fn packed_framestate_tuple_cells_union_and_loop_merge() {
         ..Default::default()
     });
     loop_header
-        .merge_tuple_cells_from(&fs_plain)
+        .merge_tuple_cells_from(&fs_plain, false)
         .expect("forward plain edge establishes plain layout");
     let loop_conflict = loop_header
-        .merge_tuple_cells_from(&fs_cell)
+        .merge_tuple_cells_from(&fs_cell, true)
         .expect_err("cell-bearing latch against plain forward edge must conflict");
     assert_eq!(loop_conflict.0, 0);
 }
 
+/// A one-slot exit state whose local 0 is a tuple with one cell.
+fn tuple_exit(copy_outs: super::FnFamilyArgsCopyOuts) -> super::PackedFrameState {
+    let mut fields = super::TupleCellFields::Empty;
+    fields.insert(0);
+    let word = crate::flowspace::model::Variable::new();
+    super::PackedFrameState::pack_exit_with_tuple_cells(
+        crate::model::FrameState {
+            entries: vec![Some(word.clone())],
+            ..Default::default()
+        },
+        &[Some(super::LocalValue::One(word))],
+        &[Some(super::TupleCellProvenance {
+            copy_outs,
+            ..super::TupleCellProvenance::direct(fields)
+        })],
+    )
+}
+
+fn built_copy_outs(local: usize) -> super::FnFamilyArgsCopyOuts {
+    super::FnFamilyArgsCopyOuts::Built(std::rc::Rc::from(vec![super::FnFamilyArgsCapture {
+        index: 0,
+        root: "MutRef<Handle>".to_string(),
+        target: super::FnFamilyArgsCopyTarget::Local(local),
+    }]))
+}
+
+#[test]
+fn packed_framestate_tuple_copy_outs_keep_equal_items() {
+    use super::FnFamilyArgsCopyOuts::{Conflict, None as Existing};
+
+    let entries = vec![Some(crate::flowspace::model::Variable::new())];
+    let built = built_copy_outs(1);
+    // The same item, wrapped by another construction.
+    let rebuilt = built_copy_outs(1);
+    let other = built_copy_outs(2);
+    for (left, right, expected) in [
+        (built.clone(), built.clone(), built.clone()),
+        (built.clone(), rebuilt.clone(), built.clone()),
+        (built.clone(), other.clone(), Conflict),
+        (built.clone(), Existing, Conflict),
+        (Conflict, built.clone(), Conflict),
+        (Existing, Existing, Existing),
+    ] {
+        let merged = tuple_exit(left)
+            .union_tuple_cells_for_entries(&tuple_exit(right), &entries)
+            .expect("the layouts agree");
+        assert_eq!(merged[0].1.copy_outs, expected);
+    }
+
+    let mut header = tuple_exit(built.clone());
+    header
+        .merge_tuple_cells_from(&tuple_exit(rebuilt), true)
+        .expect("a latch that wraps the same item changes nothing");
+    header
+        .merge_tuple_cells_from(&tuple_exit(other.clone()), true)
+        .expect_err("the lowered body copied out to the first item's place");
+    header
+        .merge_tuple_cells_from(&tuple_exit(other), false)
+        .expect("a forward edge merges before the body is lowered");
+    assert_eq!(header.tuple_cells[0].1.copy_outs, Conflict);
+}
+
+/// A one-slot exit state whose local 0 borrows `referent`.
+fn borrow_exit(referent: Option<super::BorrowReferent>) -> super::PackedFrameState {
+    let word = crate::flowspace::model::Variable::new();
+    super::PackedFrameState::pack_exit(
+        crate::model::FrameState {
+            entries: vec![Some(word.clone())],
+            ..Default::default()
+        },
+        &[Some(super::LocalValue::One(word))],
+    )
+    .with_borrow_referents(&[referent])
+}
+
+fn borrow_seed() -> super::PackedFrameState {
+    super::PackedFrameState::pack_seed(crate::model::FrameState {
+        entries: vec![Some(crate::flowspace::model::Variable::new())],
+        ..Default::default()
+    })
+}
+
+/// `&mut <local>`, or `&mut (*<local>).0` with the captured value of `local`.
+fn borrow_of(
+    local: u64,
+    captured: Option<&crate::flowspace::model::Variable>,
+) -> Option<super::BorrowReferent> {
+    let ty = serde_json::json!({"Scalar": "Bool"});
+    let whole = serde_json::json!({"kind": {"Local": local}, "ty": ty});
+    let place = if captured.is_some() {
+        serde_json::json!({
+            "kind": {"Projection": [
+                {"kind": {"Projection": [whole, "Deref"]}, "ty": ty},
+                {"Field": [null, 0]}
+            ]},
+            "ty": ty
+        })
+    } else {
+        whole
+    };
+    Some(super::BorrowReferent::Place {
+        place: serde_json::from_value(place).unwrap(),
+        locals: captured
+            .map(|var| super::CapturedLocal {
+                local: local as usize,
+                value: super::LocalValue::One(var.clone()),
+                referent: None,
+            })
+            .into_iter()
+            .collect(),
+    })
+}
+
+fn borrow_name(state: &super::PackedFrameState) -> &'static str {
+    match state.borrow_referent_merge(0) {
+        None => "unseen",
+        Some(super::BorrowReferent::SelfWord) => "word",
+        Some(super::BorrowReferent::Cell) => "cell",
+        Some(super::BorrowReferent::Place { .. }) => "place",
+        Some(super::BorrowReferent::Conflict) => "conflict",
+    }
+}
+
+#[test]
+fn borrow_referent_union_keeps_equal_places_and_marks_unequal_ones() {
+    use super::BorrowReferent::{Cell, Conflict, SelfWord};
+    let (p, q) = (
+        crate::flowspace::model::Variable::new(),
+        crate::flowspace::model::Variable::new(),
+    );
+    let union = |left, right, live: bool| {
+        let left = borrow_exit(left);
+        let merged = vec![Some(crate::flowspace::model::Variable::new())];
+        left.union_borrow_referents_for_entries(&borrow_exit(right), &merged, |_| live)
+            .map(|column| {
+                let mut state = borrow_exit(None);
+                state.borrow_referents = column;
+                borrow_name(&state)
+            })
+    };
+    let one = |local| borrow_of(local, None);
+    assert_eq!(union(one(1), one(1), true), Ok("place"));
+    assert_eq!(union(one(1), one(2), true), Ok("conflict"));
+    assert_eq!(union(one(1), None, true), Ok("conflict"));
+    assert_eq!(union(Some(SelfWord), None, true), Ok("word"));
+    assert_eq!(union(Some(Conflict), one(1), true), Ok("conflict"));
+    // The same spelling through two values of `p` is two places.
+    let through = |var| borrow_of(1, Some(var));
+    assert_eq!(union(through(&p), through(&p), true), Ok("place"));
+    assert_eq!(union(through(&p), through(&q), true), Ok("conflict"));
+    // Two fields of one owner are one word but two places.
+    let through_field = |field| {
+        let super::InteriorMerge::Interior(repr) = interior_of_field(field) else {
+            panic!("interior_of_field makes an interior");
+        };
+        let Some(super::BorrowReferent::Place { place, .. }) = through(&p) else {
+            panic!("borrow_of makes a place");
+        };
+        Some(super::BorrowReferent::Place {
+            place,
+            locals: vec![super::CapturedLocal {
+                local: 1,
+                value: super::LocalValue::FieldInterior(p.clone(), repr),
+                referent: None,
+            }],
+        })
+    };
+    assert_eq!(
+        union(through_field("f"), through_field("f"), true),
+        Ok("place")
+    );
+    assert_eq!(
+        union(through_field("f"), through_field("g"), true),
+        Ok("conflict")
+    );
+    // A cell and a reference word are two kinds of word.
+    assert_eq!(union(Some(Cell), Some(Cell), true), Ok("cell"));
+    assert_eq!(union(Some(Cell), one(1), true), Err(0));
+    assert_eq!(union(None, Some(Cell), true), Err(0));
+    assert_eq!(union(Some(Cell), one(1), false), Ok("conflict"));
+    // A slot one predecessor does not define has no referent.
+    let killed = borrow_exit(one(1))
+        .union_borrow_referents_for_entries(&borrow_exit(one(2)), &[None], |_| true)
+        .expect("an undefined slot does not merge");
+    assert!(killed.is_empty());
+}
+
+#[test]
+fn borrow_referent_loop_header_takes_forward_edges_and_refuses_a_late_latch() {
+    let one = |local| borrow_of(local, None);
+
+    let mut header = borrow_seed();
+    assert_eq!(borrow_name(&header), "unseen");
+    header
+        .merge_borrow_referents_from(&borrow_exit(one(1)), false)
+        .expect("the first forward edge fills an unseen slot");
+    assert_eq!(borrow_name(&header), "place");
+    header
+        .merge_borrow_referents_from(&borrow_exit(one(1)), true)
+        .expect("a latch that borrows the same place agrees");
+    assert_eq!(borrow_name(&header), "place");
+    assert_eq!(
+        header.merge_borrow_referents_from(&borrow_exit(one(2)), true),
+        Err(0),
+        "the body was lowered against the first place"
+    );
+
+    let mut header = borrow_seed();
+    for local in [1, 2] {
+        header
+            .merge_borrow_referents_from(&borrow_exit(one(local)), false)
+            .expect("two forward edges merge before the body is lowered");
+    }
+    assert_eq!(borrow_name(&header), "conflict");
+    header
+        .merge_borrow_referents_from(&borrow_exit(one(3)), true)
+        .expect("the body already treats the slot as a conflict");
+
+    let mut header = borrow_seed();
+    header
+        .merge_borrow_referents_from(&borrow_exit(None), false)
+        .expect("a call result is a seen word");
+    assert_eq!(borrow_name(&header), "word");
+    assert_eq!(
+        header.merge_borrow_referents_from(&borrow_exit(one(1)), true),
+        Err(0)
+    );
+}
+
+/// A header seed binds only the locals live into it. A slot that is dead
+/// there may hold a cell on one edge and a plain borrow on another.
+#[test]
+fn borrow_referent_loop_header_ignores_a_slot_dead_in_the_header() {
+    let mut header = super::PackedFrameState::pack_seed(crate::model::FrameState {
+        entries: vec![None],
+        ..Default::default()
+    });
+    for (referent, lowered) in [
+        (Some(super::BorrowReferent::Cell), false),
+        (borrow_of(1, None), false),
+        (borrow_of(2, None), true),
+    ] {
+        header
+            .merge_borrow_referents_from(&borrow_exit(referent), lowered)
+            .expect("a dead slot does not merge");
+        assert!(header.borrow_referents.is_empty());
+    }
+}
+
 fn dummy_interior() -> super::InteriorMerge {
+    interior_of_field("f")
+}
+
+fn interior_of_field(field_name: &str) -> super::InteriorMerge {
     use majit_charon_reader::ullbc::{Place, PlaceKind, TyRef};
     super::InteriorMerge::Interior(std::rc::Rc::new(super::FieldInteriorRepr {
         dict_key: FieldInteriorDictKey {
@@ -393,7 +646,7 @@ fn dummy_interior() -> super::InteriorMerge {
             owner_fallback: "T".to_string(),
             owner_def_id: None,
             owner_generics: crate::front::repr_binding::empty_generic_args(),
-            field_name: "f".to_string(),
+            field_name: field_name.to_string(),
             field_ty: "i64".to_string(),
         },
         place: Place {

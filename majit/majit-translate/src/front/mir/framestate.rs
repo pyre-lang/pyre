@@ -29,6 +29,107 @@ type InteriorColumn = Vec<(u32, SlotRepr)>;
 /// when `reprs_complete`, else Unseen (loop-header seed).
 type TupleCellColumn = Vec<(u32, TupleCellProvenance)>;
 
+/// Sparse [`BorrowReferent`] column: missing = `SelfWord` once
+/// [`PackedFrameState::borrow_referents_seen`], else Unseen (loop-header
+/// seed).
+type BorrowReferentColumn = Vec<(u32, BorrowReferent)>;
+
+/// What a local declared `&mut T` of a GC reference borrows. The local's own
+/// word aliases the reference, so a call that replaces the reference has to
+/// store it back to the borrowed place. The place is part of the frame state
+/// and is merged where control flow joins (`FrameState.union`).
+#[derive(Clone)]
+pub(in crate::front::mir) enum BorrowReferent {
+    /// The local's own word is all that is known: a call result.
+    SelfWord,
+    /// The local's word is a `MutRef` cell. The cell travels with the word.
+    Cell,
+    /// `r = &mut place`, followed to the borrowed place at that assignment.
+    /// `locals` are the values the reassigned locals of `place` held there.
+    /// A whole local has none: a store rebinds it.
+    Place {
+        place: Place,
+        locals: Vec<CapturedLocal>,
+    },
+    /// Predecessors borrow different places. A read of the word is still
+    /// right; a store has no one place to go to.
+    Conflict,
+}
+
+/// A local of a borrowed place as it was at the borrow.
+#[derive(Clone)]
+pub(in crate::front::mir) struct CapturedLocal {
+    pub(in crate::front::mir) local: usize,
+    pub(in crate::front::mir) value: LocalValue,
+    /// What `value` borrows. The local may borrow something else by the time
+    /// the place is resolved.
+    pub(in crate::front::mir) referent: Option<BorrowReferent>,
+}
+
+impl CapturedLocal {
+    /// The same local, holding the same value borrowed from the same place.
+    fn same(&self, other: &Self) -> bool {
+        self.local == other.local
+            && self.value.same_words(&other.value)
+            && same_referent(self.referent.as_ref(), other.referent.as_ref())
+    }
+}
+
+/// Both unset, or both the same referent.
+pub(in crate::front::mir) fn same_referent(
+    left: Option<&BorrowReferent>,
+    right: Option<&BorrowReferent>,
+) -> bool {
+    match (left, right) {
+        (Some(left), Some(right)) => left.same(right),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+impl BorrowReferent {
+    /// The same place, resolved with the same Variables.
+    pub(in crate::front::mir) fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::SelfWord, Self::SelfWord)
+            | (Self::Cell, Self::Cell)
+            | (Self::Conflict, Self::Conflict) => true,
+            (
+                Self::Place { place, locals },
+                Self::Place {
+                    place: other_place,
+                    locals: other_locals,
+                },
+            ) => same_captured_place(place, locals, other_place, other_locals),
+            _ => false,
+        }
+    }
+
+    /// `Err` when one side holds a cell and the other a reference word: the
+    /// merged slot would hold two different kinds of word.
+    fn union(self, other: Self) -> Result<Self, ()> {
+        if self.same(&other) {
+            return Ok(self);
+        }
+        match (self, other) {
+            (Self::Cell, _) | (_, Self::Cell) => Err(()),
+            _ => Ok(Self::Conflict),
+        }
+    }
+}
+
+/// The same place, whose reassigned locals held the same values.
+pub(in crate::front::mir) fn same_captured_place(
+    place: &Place,
+    locals: &[CapturedLocal],
+    other_place: &Place,
+    other_locals: &[CapturedLocal],
+) -> bool {
+    places_alias(place, other_place)
+        && locals.len() == other_locals.len()
+        && locals.iter().zip(other_locals).all(|(a, b)| a.same(b))
+}
+
 /// Packed Repr of one bound slot (`InteriorPtrRepr` on the Variable,
 /// or a `cast_ptr_to_adr` / exposed-interior address riding the same
 /// binding).
@@ -188,6 +289,19 @@ fn snapshot_tuple_cells(
             slot.as_ref()
                 .filter(|prov| !prov.is_empty())
                 .map(|prov| (i as u32, prov.clone()))
+        })
+        .collect()
+}
+
+fn snapshot_borrow_referents(
+    referents: &[Option<BorrowReferent>],
+    entries: &[(u32, crate::flowspace::model::Variable)],
+) -> BorrowReferentColumn {
+    entries
+        .iter()
+        .filter_map(|(slot, _)| match referents.get(*slot as usize)?.as_ref()? {
+            BorrowReferent::SelfWord => None,
+            referent => Some((*slot, referent.clone())),
         })
         .collect()
 }
@@ -455,6 +569,25 @@ impl LocalValue {
         }
     }
 
+    /// The same Repr over the same Variables.
+    pub(in crate::front::mir) fn same_words(&self, other: &Self) -> bool {
+        let same_repr = match (self, other) {
+            // Two fields of one owner are the same word.
+            (Self::FieldInterior(_, a), Self::FieldInterior(_, b)) => a.dict_key == b.dict_key,
+            (Self::ScalarAddress(_, a), Self::ScalarAddress(_, b)) => a == b,
+            _ => std::mem::discriminant(self) == std::mem::discriminant(other),
+        };
+        same_repr
+            && self
+                .words()
+                .iter()
+                .map(crate::flowspace::model::Variable::id)
+                .eq(other
+                    .words()
+                    .iter()
+                    .map(crate::flowspace::model::Variable::id))
+    }
+
     /// Replace words that `map` copied onto the in-bounds block.
     pub(in crate::front::mir) fn remap_words(
         &mut self,
@@ -542,6 +675,10 @@ pub(in crate::front::mir) struct PackedFrameState {
     /// Flow-carried `MutRef` cell provenance per bound tuple or
     /// tuple-borrow slot (`rpython/annotator/binaryop.py` `SomeTuple.union`).
     pub(in crate::front::mir) tuple_cells: TupleCellColumn,
+    /// Flow-carried place each bound `&mut` GC local borrows.
+    pub(in crate::front::mir) borrow_referents: BorrowReferentColumn,
+    /// False for a loop-header seed no predecessor has merged into.
+    pub(in crate::front::mir) borrow_referents_seen: bool,
     pub(in crate::front::mir) reprs_complete: bool,
 }
 
@@ -600,6 +737,8 @@ impl PackedFrameState {
             locals_w,
             interiors,
             tuple_cells,
+            borrow_referents: Vec::new(),
+            borrow_referents_seen: reprs_complete,
             reprs_complete,
         }
     }
@@ -625,6 +764,15 @@ impl PackedFrameState {
         let interiors = snapshot_interiors(local_var, &fs.entries);
         let tuple_cells = snapshot_tuple_cells(tuple_fields, &fs.entries);
         Self::pack_parts(fs, interiors, tuple_cells, true)
+    }
+
+    /// Add the place each still-defined `&mut` GC local borrows.
+    pub(in crate::front::mir) fn with_borrow_referents(
+        mut self,
+        referents: &[Option<BorrowReferent>],
+    ) -> Self {
+        self.borrow_referents = snapshot_borrow_referents(referents, &self.entries);
+        self
     }
 
     /// Loop-header seed: live-in Variables, Reprs still unseen.
@@ -667,6 +815,22 @@ impl PackedFrameState {
         }
     }
 
+    /// What `slot` borrows. `None` is an unseen loop-header slot.
+    pub(in crate::front::mir) fn borrow_referent_merge(
+        &self,
+        slot: usize,
+    ) -> Option<BorrowReferent> {
+        match self
+            .borrow_referents
+            .binary_search_by_key(&(slot as u32), |(i, _)| *i)
+        {
+            Ok(at) => Some(self.borrow_referents[at].1.clone()),
+            Err(_) => self
+                .borrow_referents_seen
+                .then_some(BorrowReferent::SelfWord),
+        }
+    }
+
     /// Copy the Repr column onto a `FrameState.copy` of this snapshot.
     pub(in crate::front::mir) fn with_copied_reprs(&self, copied: FrameState) -> Self {
         let mut packed = Self::pack_parts(
@@ -675,6 +839,7 @@ impl PackedFrameState {
             self.tuple_cells.clone(),
             true,
         );
+        packed.borrow_referents = self.borrow_referents.clone();
         packed.reprs_complete = true;
         packed
     }
@@ -762,12 +927,12 @@ impl PackedFrameState {
                 continue;
             }
             match (self.tuple_cell_merge(slot), other.tuple_cell_merge(slot)) {
-                (Some(a), Some(b)) if a == b => {
-                    if !a.is_empty() {
-                        out.push((slot as u32, a));
+                (Some(a), Some(b)) => {
+                    let merged = a.union(b).map_err(|(a, b)| (slot, a, b))?;
+                    if !merged.is_empty() {
+                        out.push((slot as u32, merged));
                     }
                 }
-                (Some(a), Some(b)) => return Err((slot, a, b)),
                 (Some(a), None) | (None, Some(a)) => {
                     if !a.is_empty() {
                         out.push((slot as u32, a));
@@ -780,9 +945,12 @@ impl PackedFrameState {
     }
 
     /// Merge incoming tuple cell provenance into a loop-header seed (`None` is Unseen).
+    /// `lowered` says the header's body was already lowered against the
+    /// current column, so a predecessor that changes it is `Err`.
     pub(in crate::front::mir) fn merge_tuple_cells_from(
         &mut self,
         incoming: &Self,
+        lowered: bool,
     ) -> Result<(), (usize, TupleCellProvenance, TupleCellProvenance)> {
         let mut out = Vec::new();
         for (slot, _) in &self.entries {
@@ -793,12 +961,16 @@ impl PackedFrameState {
                         out.push((slot as u32, b));
                     }
                 }
-                (Some(a), Some(b)) if a == b => {
-                    if !a.is_empty() || !self.reprs_complete {
-                        out.push((slot as u32, a));
+                (Some(a), Some(b)) => {
+                    let current = a.clone();
+                    let merged = a.union(b.clone()).map_err(|(a, b)| (slot, a, b))?;
+                    if lowered && merged != current {
+                        return Err((slot, current, b));
+                    }
+                    if !merged.is_empty() || !self.reprs_complete {
+                        out.push((slot as u32, merged));
                     }
                 }
-                (Some(a), Some(b)) => return Err((slot, a, b)),
                 (Some(a), None) => {
                     if !a.is_empty() || !self.reprs_complete {
                         out.push((slot as u32, a));
@@ -810,6 +982,214 @@ impl PackedFrameState {
         self.tuple_cells = out;
         Ok(())
     }
+
+    /// Slots either side has a [`BorrowReferent`] entry for, ascending.
+    fn borrow_referent_slots(&self, other: &Self) -> Vec<usize> {
+        let mut slots: Vec<usize> = self
+            .borrow_referents
+            .iter()
+            .chain(&other.borrow_referents)
+            .map(|(slot, _)| *slot as usize)
+            .collect();
+        slots.sort_unstable();
+        slots.dedup();
+        slots
+    }
+
+    /// Union of the borrowed places (`FrameState.union`). Two places become
+    /// `Conflict`, which only a store declines. `Err(slot)` is a slot that
+    /// is `live` in the target and holds a cell on one side only.
+    pub(in crate::front::mir) fn union_borrow_referents_for_entries(
+        &self,
+        other: &Self,
+        merged_entries: &[Option<crate::flowspace::model::Variable>],
+        live: impl Fn(usize) -> bool,
+    ) -> Result<BorrowReferentColumn, usize> {
+        let mut out = Vec::new();
+        for slot in self.borrow_referent_slots(other) {
+            if merged_entries.get(slot).is_none_or(Option::is_none) {
+                continue;
+            }
+            let merged = match (
+                self.borrow_referent_merge(slot),
+                other.borrow_referent_merge(slot),
+            ) {
+                (Some(a), Some(b)) => match a.union(b) {
+                    Ok(merged) => merged,
+                    Err(()) if live(slot) => return Err(slot),
+                    Err(()) => BorrowReferent::Conflict,
+                },
+                (Some(a), None) | (None, Some(a)) => a,
+                (None, None) => continue,
+            };
+            if !matches!(merged, BorrowReferent::SelfWord) {
+                out.push((slot as u32, merged));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Merge `incoming` into a loop-header seed. `lowered` says the header's
+    /// body was already lowered against the current column, so a predecessor
+    /// that disagrees with it is `Err(slot)`.
+    pub(in crate::front::mir) fn merge_borrow_referents_from(
+        &mut self,
+        incoming: &Self,
+        lowered: bool,
+    ) -> Result<(), usize> {
+        let mut out = Vec::new();
+        for slot in self.borrow_referent_slots(incoming) {
+            if self
+                .entries
+                .binary_search_by_key(&(slot as u32), |(i, _)| *i)
+                .is_err()
+            {
+                continue;
+            }
+            let referent = incoming
+                .borrow_referent_merge(slot)
+                .unwrap_or(BorrowReferent::SelfWord);
+            let merged = match self.borrow_referent_merge(slot) {
+                Some(current) => {
+                    let merged = current.clone().union(referent).map_err(|()| slot)?;
+                    if lowered && !merged.same(&current) {
+                        return Err(slot);
+                    }
+                    merged
+                }
+                None if lowered => return Err(slot),
+                None => referent,
+            };
+            if !matches!(merged, BorrowReferent::SelfWord) {
+                out.push((slot as u32, merged));
+            }
+        }
+        self.borrow_referents = out;
+        self.borrow_referents_seen = true;
+        Ok(())
+    }
+}
+
+/// Per-block uses of a borrowed local the MIR does not spell. A store
+/// through `r = &mut a` rebinds `a`, so `a` is read wherever `r` is used.
+///
+/// `r` borrows `a` in a block when every path into it does; a block whose
+/// predecessors borrow different places keeps none of them live.
+pub(in crate::front::mir) fn compute_borrow_referent_extra_live(
+    body: &Unstructured,
+    llbc: &Llbc,
+    borrow_locals: &bit_set::BitSet,
+) -> Vec<Vec<usize>> {
+    let n_blocks = body.body().len();
+    let n_locals = body.locals.locals.len();
+    let mut extra = vec![Vec::new(); n_blocks];
+    if borrow_locals.is_empty() {
+        return extra;
+    }
+    let forward = forward_reachable_mask(llbc, body);
+    let mut used = vec![Vec::new(); n_blocks];
+    for (bb_idx, bb) in body.body().iter().enumerate() {
+        if !forward[bb_idx] {
+            continue;
+        }
+        let mut uses = LocalSet::new();
+        let mut defs = LocalSet::new();
+        for stmt in &bb.statements {
+            if let Ok(StmtKind::Assign(place, rvalue)) = stmt.stmt_kind_ref() {
+                mark_rvalue_uses(rvalue, &mut uses, &defs, n_locals);
+                mark_place_write(place, &mut uses, &mut defs, n_locals);
+            }
+        }
+        if let Ok(TermKind::Call { call, .. }) = bb.term_ref(llbc) {
+            mark_call_uses(call, &mut uses, &defs, n_locals);
+        }
+        used[bb_idx] = uses
+            .iter()
+            .filter(|local| borrow_locals.contains(*local))
+            .collect();
+    }
+    if used.iter().all(Vec::is_empty) {
+        return extra;
+    }
+
+    // `(r, a)`, ascending by `r`.
+    let lookup = |state: &[(usize, usize)], local: usize| {
+        state
+            .binary_search_by_key(&local, |(r, _)| *r)
+            .ok()
+            .map(|at| state[at].1)
+    };
+    let assign = |state: &mut Vec<(usize, usize)>, local: usize, referent: Option<usize>| match (
+        state.binary_search_by_key(&local, |(r, _)| *r),
+        referent,
+    ) {
+        (Ok(at), Some(referent)) => state[at].1 = referent,
+        (Ok(at), None) => {
+            state.remove(at);
+        }
+        (Err(at), Some(referent)) => state.insert(at, (local, referent)),
+        (Err(_), None) => {}
+    };
+    let mut entry: Vec<Option<Vec<(usize, usize)>>> = vec![None; n_blocks];
+    entry[0] = Some(Vec::new());
+    let mut worklist = std::collections::VecDeque::from([0]);
+    while let Some(bb_idx) = worklist.pop_front() {
+        let Some(mut state) = entry[bb_idx].clone() else {
+            continue;
+        };
+        let bb = &body.body()[bb_idx];
+        for stmt in &bb.statements {
+            let Ok(StmtKind::Assign(place, rvalue)) = stmt.stmt_kind_ref() else {
+                continue;
+            };
+            let PlaceKind::Local(dest) = place.kind else {
+                continue;
+            };
+            let dest = dest as usize;
+            if !borrow_locals.contains(dest) {
+                continue;
+            }
+            let source = whole_local_copy_source(rvalue)
+                .or_else(|| atomic_pure_reborrow_source(rvalue))
+                .filter(|source| borrow_locals.contains(*source));
+            let referent = match source {
+                Some(source) => lookup(&state, source),
+                None => borrowed_place_referent(rvalue)
+                    .as_ref()
+                    .filter(|place| !place_root_is_dereferenced(place))
+                    .and_then(place_root_local),
+            };
+            assign(&mut state, dest, referent);
+        }
+        if let Ok(TermKind::Call { call, .. }) = bb.term_ref(llbc)
+            && let PlaceKind::Local(dest) = call.dest.kind
+        {
+            assign(&mut state, dest as usize, None);
+        }
+        for succ in block_normal_successors(llbc, body, bb_idx) {
+            let changed = match entry[succ].as_mut() {
+                None => {
+                    entry[succ] = Some(state.clone());
+                    true
+                }
+                Some(current) => {
+                    let before = current.len();
+                    current.retain(|(local, referent)| lookup(&state, *local) == Some(*referent));
+                    current.len() != before
+                }
+            };
+            if changed {
+                worklist.push_back(succ);
+            }
+        }
+    }
+    for (bb_idx, locals) in used.into_iter().enumerate() {
+        let Some(state) = entry[bb_idx].as_ref() else {
+            continue;
+        };
+        extra[bb_idx].extend(locals.into_iter().filter_map(|local| lookup(state, local)));
+    }
+    extra
 }
 
 /// Per-block extra-live MIR locals for the deferred array-write base /

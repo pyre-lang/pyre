@@ -233,7 +233,15 @@ pub trait JitPolicy {
         let see_function = header_decline.is_none();
         contains_loop = contains_loop && !graph.func.unroll_safe;
 
+        // The address of a GC object's field passed to a residual call: no
+        // word of the graph holds it. Like an unsupported variable type, it
+        // refuses a function the policy would otherwise see.
+        let field_address_escapes = graph
+            .notes
+            .iter()
+            .any(|note| note == crate::decline::ESCAPING_GC_FIELD_ADDRESS);
         let res = see_function
+            && !field_address_escapes
             && !contains_unsupported_variable_type(
                 graph,
                 self.state().supports_floats,
@@ -282,6 +290,8 @@ pub trait JitPolicy {
         if !res {
             let reason = if let Some(reason) = header_decline {
                 reason
+            } else if field_address_escapes {
+                "escaping-gc-field-address"
             } else if contains_loop {
                 "loop-without-unroll_safe"
             } else {
@@ -859,6 +869,17 @@ mod tests {
         g.set_goto(entry, entry, Vec::new());
         g.access_directly = true;
         policy.look_inside_graph(&g);
+    }
+
+    /// The refusal of an escaping GC field address goes through the same gate.
+    #[test]
+    #[should_panic(expected = "access_directly on a function which we don't see")]
+    fn access_directly_on_a_graph_with_an_escaping_field_address_aborts() {
+        let mut g = FunctionGraph::new("escaping");
+        g.notes
+            .push(crate::decline::ESCAPING_GC_FIELD_ADDRESS.to_string());
+        g.access_directly = true;
+        DefaultJitPolicy::new().look_inside_graph(&g);
     }
 
     /// The same graph without the flag is an ordinary decline, not an abort.
