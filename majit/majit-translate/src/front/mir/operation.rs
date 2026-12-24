@@ -7259,7 +7259,7 @@ impl<'a> Lowering<'a> {
                         // header. Any other GC source is a new
                         // `rffi.CCHARP` word.
                         if self.items_base_byte_ptr_cast_keeps_gc_header() {
-                            return Ok(self.items_base_header_as_byte_ptr(arg));
+                            return Ok((None, arg));
                         }
                         if !graph_is_items_block_base_accessor(&self.graph.name) {
                             return Ok((None, self.emit_gc_ref_as_ccharp(mir_bb, arg)));
@@ -7990,7 +7990,7 @@ impl<'a> Lowering<'a> {
                     && (matches!(src_kind, Some(ValueType::Ref(_))) || self.var_is_gc_ref_value(&v))
                 {
                     if self.items_base_byte_ptr_cast_keeps_gc_header() {
-                        return Ok(self.items_base_header_as_byte_ptr(v));
+                        return Ok((None, v));
                     }
                     if !graph_is_items_block_base_accessor(&self.graph.name) {
                         return Ok((None, self.emit_gc_ref_as_ccharp(mir_bb, v)));
@@ -11020,31 +11020,6 @@ impl<'a> Lowering<'a> {
                 .is_some_and(|ret| !tyref_is_raw_u8_ptr(&ret, self.llbc))
     }
 
-    /// The `block as *mut u8` temp of an accessor that keeps the GC header.
-    ///
-    /// A `*mut PyObjectRef` return casts from this temp in a later block,
-    /// where `gen_cast` (`rbuiltin.py`) has only the lltype carried on the
-    /// variable to read, so the header is recast onto `llmemory.GCREF`
-    /// (`lltype.py` `cast_opaque_ptr`). A scalar-item return aliases it:
-    /// `ll_items` (`rlist.py`) of an int or float list is
-    /// `Ptr(GcArray(Signed))` / `Ptr(GcArray(Float))`, and GCREF would
-    /// erase that array type.
-    ///
-    /// The object header cannot alias the same way: `ItemsBlock` annotates
-    /// as `SomeList`, and the accessor's other return arm is `null_mut()`, a
-    /// classdef-less `SomeInstance`, which `binaryop.py` `union` does not
-    /// join with a list.
-    fn items_base_header_as_byte_ptr(&mut self, header: Variable) -> (Option<OpKind>, Variable) {
-        if !self
-            .mir_local_ty(0)
-            .is_some_and(|ret| is_object_ref_items_ptr(&ret, self.llbc))
-        {
-            return (None, header);
-        }
-        let (kind, gcref) = self.recast_instance_to_gcref(&header);
-        (Some(kind), gcref)
-    }
-
     /// `q = p` / `p as *mut u8` of an `as_ptr` string view: both places are
     /// `*u8`, and the word is still the `STR` that `ll_stritem_nonneg`
     /// (`rstr.py`) indexes. `STORE_FAST` (`flowcontext.py`) binds that value
@@ -11073,9 +11048,12 @@ impl<'a> Lowering<'a> {
 
     /// `rbuiltin.py` `gen_cast` ORIG of a `*u8` place is the live word's
     /// lltype. The place banks `'int'` (`history.py` `getkind` of a raw
-    /// `Ptr`); a word that is still a GC reference is `'ref'`.
+    /// `Ptr`); a word that is still a GC reference is `'ref'`. Every `*u8`
+    /// place of an accessor that keeps the header is that `l.items` array
+    /// (`rlist.py` `ll_items`), also where a block input has no producer.
     fn byte_ptr_place_holds_gc_ref(&self, src_ty: Option<&TyRef>, arg: &Variable) -> bool {
-        src_ty.is_some_and(|ty| tyref_is_raw_u8_ptr(ty, self.llbc)) && self.var_is_gc_ref_value(arg)
+        src_ty.is_some_and(|ty| tyref_is_raw_u8_ptr(ty, self.llbc))
+            && (self.var_is_gc_ref_value(arg) || self.items_base_byte_ptr_cast_keeps_gc_header())
     }
 
     /// GC object start as `*u8` is `rffi.cast` onto CCHARP (`rffi.py`

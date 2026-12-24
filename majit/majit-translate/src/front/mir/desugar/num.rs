@@ -658,10 +658,19 @@ impl<'a> Lowering<'a> {
     /// [`FunctionGraph::push_niche_null`] already applies to a list-value
     /// Option None (`option_niche_null_cast`). A scalar
     /// `TypedItemsBlock` stays on [`Self::try_lower_gcarray_ptr_null`].
+    ///
+    /// An object items-base accessor returns its block argument
+    /// (`rlist.py` `ll_items` is `l.items`), so its `*mut *mut Class` null
+    /// is `nullptr` of that block's array.
     pub(in crate::front::mir) fn object_items_list_ptr_null_cast(
         &self,
         dest_ty: &TyRef,
     ) -> Option<(String, ValueType)> {
+        if is_object_items_block_base_accessor(&self.graph.name)
+            && is_object_ref_items_ptr(dest_ty, self.llbc)
+        {
+            return self.object_items_list_ptr_null_cast(&self.mir_local_ty(1)?);
+        }
         if self.tyref_is_scalar_flexible_gcarray(dest_ty) {
             return None;
         }

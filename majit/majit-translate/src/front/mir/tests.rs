@@ -35397,28 +35397,42 @@ fn items_base_offset_arm_is_not_one_arg_cast_int_to_ptr() {
     }
 }
 
-/// The byte-typed temp of an items-base accessor is `llmemory.GCREF` only
-/// when the accessor returns object pointers. `ll_items` (`rlist.py`) of an
-/// int or float list stays `Ptr(GcArray(Signed))` / `Ptr(GcArray(Float))`.
+/// `ll_items` (`rlist.py`) returns the typed `l.items`. The byte-typed temp
+/// of an items-base accessor is that header, and the null arm of an object
+/// accessor is `nullptr` of the same array. The entry cast of
+/// the receiver onto its own class (`self`) is not an items cast.
 #[test]
-fn items_base_recasts_the_header_to_gcref_only_for_object_items() {
+fn items_base_keeps_the_typed_header() {
     let path = crate::runtime_names::artifacts::OBJECT_ULLBC;
     let llbc = crate::test_support::load_ullbc(path);
-    for (name, object_items) in [
-        ("items_block_items_base", true),
-        ("tuple_items_base", true),
-        ("int_array::<Impl>::base", false),
-        ("float_array::<Impl>::base", false),
+    for (name, null_root) in [
+        ("items_block_items_base", Some("ItemsBlock")),
+        ("tuple_items_base", Some("ItemsBlock")),
+        ("int_array::<Impl>::base", None),
+        ("float_array::<Impl>::base", None),
     ] {
         let graph = crate::test_support::lower_function(llbc, name)
             .unwrap_or_else(|e| panic!("lower {name}: {e:?}"));
-        let recasts = graph_ops(&graph)
+        let ops = graph_ops(&graph);
+        let takes_an_input = |op: &OpKind| {
+            let OpKind::Call { args, .. } = op else {
+                return false;
+            };
+            let operand = args.first().and_then(LinkArg::as_variable);
+            ops.iter().any(|def| {
+                matches!(def.kind, OpKind::Input { .. }) && def.result.as_ref() == operand
+            })
+        };
+        let roots: Vec<_> = ops
             .iter()
-            .any(|op| crate::model::cast_instance_root(&op.kind) == Some("GCREF"));
+            .filter(|op| !takes_an_input(&op.kind))
+            .filter_map(|op| crate::model::cast_instance_root(&op.kind))
+            .map(|root| root.rsplit("::").next().unwrap_or(root).to_string())
+            .collect();
         assert_eq!(
-            recasts,
-            object_items,
-            "{name} header recast to GCREF; graph={}",
+            roots,
+            Vec::from_iter(null_root.map(str::to_string)),
+            "{name} casts only its null arm, onto the block; graph={}",
             graph.dump()
         );
     }
