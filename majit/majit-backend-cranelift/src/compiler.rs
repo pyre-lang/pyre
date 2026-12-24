@@ -4208,13 +4208,33 @@ fn active_runtime_alloc_varsize_typed_and_set_len(
     length_ofs: usize,
     length: usize,
 ) -> u64 {
+    active_runtime_alloc_varsize_typed_and_set_len_maybe_clear(
+        type_id, base_size, item_size, length_ofs, length, false,
+    )
+}
+
+fn active_runtime_alloc_varsize_typed_and_set_len_maybe_clear(
+    type_id: u32,
+    base_size: usize,
+    item_size: usize,
+    length_ofs: usize,
+    length: usize,
+    clear: bool,
+) -> u64 {
     let result = with_cranelift_gc_collecting(|gc| {
         let obj = gc.alloc_varsize_typed(type_id, base_size, item_size, length);
         if obj.is_null() {
             0
         } else {
+            let payload = obj.0 as *mut u8;
+            if clear {
+                let nbytes = base_size.saturating_add(item_size.saturating_mul(length));
+                unsafe {
+                    core::ptr::write_bytes(payload, 0, nbytes);
+                }
+            }
             unsafe {
-                *((obj.0 as *mut u8).add(length_ofs) as *mut usize) = length;
+                *payload.add(length_ofs).cast::<usize>() = length;
             }
             obj.0 as u64
         }
@@ -22948,25 +22968,17 @@ impl majit_backend::Backend for CraneliftBackend {
             majit_ir::descr::is_collector_array_tid(type_id),
             "bh_new_array requires ArrayDescr.tid (descr.py get_type_id) — got {type_id}"
         );
-        // Old-gen for the same reason as `bh_new_with_vtable`: a resume
-        // materializes the inlined frame's `locals_cells_stack` array and the
-        // blackhole holds it (via the frame) across the minor collections the
-        // deep forward recursion triggers.  A non-moving array keeps the
-        // frame's field valid without a cross-generation write barrier, and
-        // keeps the whole materialized graph in one generation.  A moving
-        // nursery array instead leaves that field naming the pre-move block,
-        // whose header word is then a forwarding address — which a subsequent
-        // `get_array_length` reads as the length.
-        //
-        // Old-gen blocks are handed out zero-filled and the helper stores the
-        // length, so the memclear the nursery path needed
-        // (`incminimark.py malloc_zero_filled = False`, compensated by
-        // `framework.py gct_do_malloc_varsize_clear`) is subsumed
-        // here.  Inline allocators in compiled code are unaffected: they get
-        // their clearing from the rewriter's ZERO_ARRAY (`rewrite.py:499`,
-        // `:521`) and stay memclear-free on the fast path.
-        active_runtime_alloc_oldgen_varsize_typed_and_set_len(
-            type_id, base_size, itemsize, len_offset, length,
+        // `llmodel.py` `AbstractLLCPU.bh_new_array` → `gc_ll_descr.gc_malloc_array`
+        // (nursery unless the block is oversized). The array pointer is a
+        // blackhole `registers_r` livevar / residual adapter formal; a minor
+        // then traces every item (`GCBase.trace` variable part), so a young
+        // GCREF stored only as an item stays alive with the array.
+        // `bh_setfield_gc_r` barriers a frame field that names the array, so a
+        // nursery `locals_cells_stack` is remembered and the field is rewritten
+        // when the array moves. Zero-fill matches `gct_zero_gc_pointers_inside`
+        // / `bh_new_array_clear = bh_new_array`.
+        active_runtime_alloc_varsize_typed_and_set_len_maybe_clear(
+            type_id, base_size, itemsize, len_offset, length, true,
         ) as i64
     }
 

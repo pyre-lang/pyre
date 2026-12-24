@@ -15688,6 +15688,9 @@ fn handler_newlist(
     check_blackhole_allocation_after(bh, result, p + 1)?;
     // blackhole.py:1164: cpu.bh_setfield_gc_i(result, length, lengthdescr)
     bh.cpu().bh_setfield_gc_i(result, length, &lengthdescr);
+    // `framework.py` `push_roots` keeps `result` live across the items
+    // allocation, which can collect (`gct_do_malloc_varsize`).
+    let result_root = majit_gc::shadow_stack::OwnerRootGuard::new(GcRef(result as usize));
     // blackhole.py:1165-1169: bh_new_array_clear when is_array_of_structs or is_array_of_pointers
     let items = if arraydescr.is_array_of_structs() || arraydescr.is_array_of_pointers() {
         bh.cpu().bh_new_array_clear(length, &arraydescr)
@@ -15695,6 +15698,7 @@ fn handler_newlist(
         bh.cpu().bh_new_array(length, &arraydescr)
     };
     check_blackhole_allocation_after(bh, items, p + 1)?;
+    let result = result_root.get().0 as i64;
     // blackhole.py:1170: cpu.bh_setfield_gc_r(result, items, itemsdescr)
     bh.cpu()
         .bh_setfield_gc_r(result, majit_ir::GcRef(items as usize), &itemsdescr);
@@ -15719,9 +15723,13 @@ fn handler_newlist_clear(
     let result = bh.cpu().bh_new(&structdescr);
     check_blackhole_allocation_after(bh, result, p + 1)?;
     bh.cpu().bh_setfield_gc_i(result, length, &lengthdescr);
+    // `framework.py` `push_roots` keeps `result` live across the items
+    // allocation, which can collect (`gct_do_malloc_varsize`).
+    let result_root = majit_gc::shadow_stack::OwnerRootGuard::new(GcRef(result as usize));
     // blackhole.py:1178: items = cpu.bh_new_array_clear(length, arraydescr)
     let items = bh.cpu().bh_new_array_clear(length, &arraydescr);
     check_blackhole_allocation_after(bh, items, p + 1)?;
+    let result = result_root.get().0 as i64;
     bh.cpu()
         .bh_setfield_gc_r(result, majit_ir::GcRef(items as usize), &itemsdescr);
     bh.registers_r[code[p] as usize] = result;
@@ -15746,6 +15754,9 @@ fn handler_newlist_hint(
     check_blackhole_allocation_after(bh, result, p + 1)?;
     // blackhole.py:1186: cpu.bh_setfield_gc_i(result, 0, lengthdescr)
     bh.cpu().bh_setfield_gc_i(result, 0, &lengthdescr);
+    // `framework.py` `push_roots` keeps `result` live across the items
+    // allocation, which can collect (`gct_do_malloc_varsize`).
+    let result_root = majit_gc::shadow_stack::OwnerRootGuard::new(GcRef(result as usize));
     // blackhole.py:1187-1191: bh_new_array_clear when is_array_of_structs or is_array_of_pointers
     let items = if arraydescr.is_array_of_structs() || arraydescr.is_array_of_pointers() {
         bh.cpu().bh_new_array_clear(lengthhint, &arraydescr)
@@ -15753,6 +15764,7 @@ fn handler_newlist_hint(
         bh.cpu().bh_new_array(lengthhint, &arraydescr)
     };
     check_blackhole_allocation_after(bh, items, p + 1)?;
+    let result = result_root.get().0 as i64;
     bh.cpu()
         .bh_setfield_gc_r(result, majit_ir::GcRef(items as usize), &itemsdescr);
     bh.registers_r[code[p] as usize] = result;
