@@ -4337,6 +4337,24 @@ fn raw_fixedsize_alloc_typed(type_id: u32, size: usize) -> u64 {
     obj as u64
 }
 
+/// `do_malloc_fixedsize_clear` for the blackhole `bh_new` /
+/// `bh_new_with_vtable`: a nursery birth that may run a minor collection
+/// first, with the payload zero-filled because the nursery is not
+/// (`malloc_zero_filled = False`). The result goes straight into a blackhole
+/// register, a `virtuals_ptr_cache` slot or a trace box, all of which a minor
+/// collection walks and forwards. NULL when no collector is installed or the
+/// allocation fails.
+fn cranelift_alloc_nursery_typed_clear(type_id: u32, payload_size: usize) -> usize {
+    with_cranelift_gc_collecting(|gc| {
+        let obj = gc.alloc_nursery_typed(type_id, payload_size);
+        if !obj.is_null() {
+            unsafe { std::ptr::write_bytes(obj.0 as *mut u8, 0, payload_size) };
+        }
+        obj.0
+    })
+    .unwrap_or(0)
+}
+
 fn active_runtime_alloc_oldgen_typed(type_id: u32, payload_size: usize) -> u64 {
     // gc.py:51 contract: helper returns NULL on OOM so
     // CHECK_MEMORY_ERROR can convert it into a MemoryError.  Only
@@ -22910,20 +22928,12 @@ impl majit_backend::Backend for CraneliftBackend {
     /// llmodel.py bh_new(sizedescr) → gc_ll_descr.gc_malloc(sizedescr).
     fn bh_new(&self, sizedescr: &majit_jitcode::jitcode::BhDescr) -> i64 {
         let size = sizedescr.as_size();
-        // Same non-moving requirement as `bh_new_with_vtable` below, and the
-        // same shape as Dynasm's `bh_alloc_struct`: the materialized struct is
-        // reached only through raw pointers held in the blackhole register
-        // file and the forward recursion, which the resume path never
-        // re-roots.  A nursery object is therefore never forwarded — neither
-        // the struct itself nor the outgoing edges it still holds — so the
-        // next minor collection leaves those captures reading a forwarding
-        // address where a payload word is expected.
+        // `_bh_malloc` → `do_malloc_fixedsize_clear`: a typed struct is born
+        // in the nursery (`cranelift_alloc_nursery_typed_clear`).
         //
         // A headerless struct lives in the interpreter's own
         // `headerless_structs` pool and carries no `type_id` word at
-        // `ref - 8`, so it takes the headerless nursery allocator:
-        // `alloc_oldgen_typed` returns `base + GcHeader::SIZE`, which would
-        // shift every field offset the descr carries.
+        // `ref - 8`, so it takes the headerless nursery allocator.
         //
         // `resolve_gc_tid` routes the serialized `path_hash` cache key back
         // through `gc_cache` to the allocated dense GC tid; the raw key read
@@ -22933,8 +22943,7 @@ impl majit_backend::Backend for CraneliftBackend {
         } else {
             match sizedescr.resolve_gc_tid() {
                 0 => 0,
-                type_id => with_cranelift_gc(|gc| gc.alloc_oldgen_typed(type_id, size).0 as i64)
-                    .unwrap_or(0),
+                type_id => cranelift_alloc_nursery_typed_clear(type_id, size) as i64,
             }
         };
         if gc_ptr != 0 {
@@ -22960,15 +22969,9 @@ impl majit_backend::Backend for CraneliftBackend {
         let size = sizedescr.as_size();
         let vtable = sizedescr.get_vtable();
         let type_id = sizedescr.resolve_gc_tid();
-        // resume.py direct-reader materialization retains raw pointers across
-        // the forward blackhole run.  Match Dynasm's bh_new_with_vtable:
-        // typed virtuals are born zero-filled in non-moving oldgen.  The old
-        // Cranelift nursery path exposed recycled poison in omitted fields
-        // (W_LongObject.w_class and PyFrame's fixed fields) and could also
-        // stale the materialized pointer at the next minor collection.
+        // `_bh_malloc` → `do_malloc_fixedsize_clear`, as in `bh_new`.
         let ptr = if type_id != 0 {
-            with_cranelift_gc(|gc| gc.alloc_oldgen_typed(type_id, size).0 as *mut u8)
-                .unwrap_or(std::ptr::null_mut())
+            cranelift_alloc_nursery_typed_clear(type_id, size) as *mut u8
         } else {
             let layout = std::alloc::Layout::from_size_align(size, 8)
                 .unwrap_or(std::alloc::Layout::new::<u8>());
