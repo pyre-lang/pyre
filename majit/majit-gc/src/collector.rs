@@ -10300,9 +10300,7 @@ impl MiniMarkGC {
         // act only when this same word has `TRACK_YOUNG_PTRS` set, so a clear
         // bit answers for every family before the ownership question is
         // asked; a set bit still has to be owned or witnessed.
-        if obj.0.is_multiple_of(GcHeader::ALIGN)
-            && unsafe { !(*header_of(obj.0)).has_flag(GcFlags::GCFLAG_TRACK_YOUNG_PTRS) }
-        {
+        if unsafe { crate::header::track_young_ptrs_is_clear(obj.0) } {
             return;
         }
         if self.is_managed_heap_object(obj.0) {

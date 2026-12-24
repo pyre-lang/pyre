@@ -219,6 +219,32 @@ pub unsafe fn header_of(obj_addr: usize) -> *mut GcHeader {
     (obj_addr - GcHeader::SIZE) as *mut GcHeader
 }
 
+/// The smallest page any supported host maps.
+const MIN_PAGE_SIZE: usize = 4096;
+
+/// `incminimark.py write_barrier`'s test for a pointer that may have no
+/// header: true only when the word before `obj_addr` was read and its
+/// `GCFLAG_TRACK_YOUNG_PTRS` bit is clear.
+///
+/// incminimark's operands all carry a header. A host allocation made while
+/// no collector was installed does not, and its preceding word belongs to
+/// the allocator. The word is read only where it shares a page with the
+/// live object, so the read cannot fault; a page-aligned address answers
+/// false and leaves the question to the ownership tests. wasm linear memory
+/// has no such boundary.
+///
+/// Clear means a barrier has nothing to do, whoever owns the object: only a
+/// set bit is ever acted on. False proves nothing.
+///
+/// # Safety
+/// `obj_addr` must be the non-null address of a live object.
+#[inline]
+pub unsafe fn track_young_ptrs_is_clear(obj_addr: usize) -> bool {
+    obj_addr.is_multiple_of(GcHeader::ALIGN)
+        && (cfg!(target_arch = "wasm32") || !obj_addr.is_multiple_of(MIN_PAGE_SIZE))
+        && unsafe { !(*header_of(obj_addr)).has_flag(GcFlags::GCFLAG_TRACK_YOUNG_PTRS) }
+}
+
 /// Per-type GC metadata, mirroring the compile-time constants that
 /// `gct_fv_gc_malloc` closes over:
 ///
@@ -708,6 +734,24 @@ mod tests {
         let hdr = GcHeader::new(42);
         assert_eq!(hdr.type_id(), 42);
         assert_eq!(hdr.flags(), GcFlags::empty());
+    }
+
+    #[test]
+    fn track_young_ptrs_is_clear_reads_only_within_the_objects_page() {
+        #[repr(C, align(4096))]
+        struct Page([u64; 512]);
+        let mut page = Box::new(Page([0; 512]));
+        let base = page.0.as_ptr() as usize;
+        assert_eq!(GcHeader::SIZE, std::mem::size_of::<u64>());
+        // The word before the last slot is clear, then set.
+        let last = base + 511 * std::mem::size_of::<u64>();
+        assert!(unsafe { track_young_ptrs_is_clear(last) });
+        page.0[510] = GcHeader::with_flags(0, GcFlags::GCFLAG_TRACK_YOUNG_PTRS).tid_and_flags;
+        assert!(!unsafe { track_young_ptrs_is_clear(last) });
+        assert!(!unsafe { track_young_ptrs_is_clear(last + 4) });
+        // Nothing is mapped before either of these.
+        assert!(!unsafe { track_young_ptrs_is_clear(0x2000) });
+        assert!(!unsafe { track_young_ptrs_is_clear(0) });
     }
 
     #[test]

@@ -1388,20 +1388,14 @@ pub fn clear_gc_write_barrier_managed_hook() {
 
 /// Clear-`GCFLAG_TRACK_YOUNG_PTRS` half of `incminimark.py write_barrier`.
 /// Young objects never have the bit, so this is also the nursery skip.
-/// Callers have a live barrier hook. This is the test `do_write_barrier`
-/// makes first, on the same word: an object without a `GcHeader` answers
-/// with whatever precedes it, where a clear bit means there is nothing to
-/// remember and a set bit proves nothing, so the hook still has to ask who
-/// owns the object. The flag is mutable; callers that the codewriter traces
-/// must not inline this (`dont_look_inside` on every barrier entry here).
+/// Callers have a live barrier hook. `do_write_barrier` makes this test
+/// first, through the same [`majit_gc::header::track_young_ptrs_is_clear`],
+/// which also says why an object without a `GcHeader` may be asked. The
+/// flag is mutable; callers that the codewriter traces must not inline this
+/// (`dont_look_inside` on every barrier entry here).
 #[inline]
 fn write_barrier_flag_clear(obj: GCREF) -> bool {
-    let addr = obj as usize;
-    addr.is_multiple_of(majit_gc::header::GcHeader::ALIGN)
-        && unsafe {
-            !(*majit_gc::header::header_of(addr))
-                .has_flag(majit_gc::GcFlags::GCFLAG_TRACK_YOUNG_PTRS)
-        }
+    unsafe { majit_gc::header::track_young_ptrs_is_clear(obj as usize) }
 }
 
 /// Run the active GC write barrier for `obj` when one is installed.
@@ -1857,11 +1851,10 @@ mod tests {
         LAST_WRITE_BARRIER_FROM_ARRAY.with(|cell| cell.set((obj as usize, index)));
     }
 
-    /// Stack stand-in for a collector-owned old array:
-    /// [`try_gc_write_barrier_from_array`] reads `GCFLAG_TRACK_YOUNG_PTRS`
-    /// only after [`try_gc_owns_object`], so a synthetic address such as
-    /// `0x1000` is not a headered object.
-    #[repr(C)]
+    /// Stack stand-in for a headered old object. The alignment keeps the
+    /// payload off a page start, where [`write_barrier_flag_clear`] does not
+    /// read the header.
+    #[repr(C, align(16))]
     struct HeaderedProbe {
         header: majit_gc::header::GcHeader,
         payload: usize,
@@ -2068,8 +2061,9 @@ mod tests {
         let mut probe = HeaderedProbe::with_track_young();
         let obj = probe.gcref();
         OWNED_PROBE_ADDR.store(obj as usize, std::sync::atomic::Ordering::Relaxed);
-        let mut unowned_probe = HeaderedProbe::with_track_young();
-        let immortal = unowned_probe.gcref();
+        // Nothing is mapped here: page-aligned, so no entry may read the word
+        // before it.
+        let immortal = 0x2000usize as GCREF;
         LAST_WRITE_BARRIER_FROM_ARRAY.with(|cell| cell.set((0, 0)));
         try_gc_write_barrier_from_array(obj, 0);
         assert_eq!(
@@ -2105,11 +2099,15 @@ mod tests {
         );
 
         // A clear bit answers before either hook, owned or not.
+        let mut unowned_probe = HeaderedProbe::with_track_young();
+        let unowned = unowned_probe.gcref();
+        try_gc_write_barrier_from_array(unowned, 3);
+        assert_eq!(LAST_WRITE_BARRIER.with(|cell| cell.get()), unowned as usize);
         probe.clear_track_young();
         unowned_probe.clear_track_young();
         LAST_WRITE_BARRIER.with(|cell| cell.set(0));
         LAST_WRITE_BARRIER_FROM_ARRAY.with(|cell| cell.set((0, 0)));
-        for clear in [obj, immortal] {
+        for clear in [obj, unowned] {
             try_gc_write_barrier(clear);
             try_gc_write_barrier_from_array(clear, 3);
         }
