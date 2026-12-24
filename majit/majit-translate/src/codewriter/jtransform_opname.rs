@@ -918,6 +918,22 @@ fn transduce_op(
                 return;
             }
             let field = field_descriptor_of_hlvalue(&op.args[0], &field_name, "getfield");
+            // A None `Option` is the null instance
+            // (`pairtype(NoneRepr, Repr).convert_from_to`, `rnone.py`), and
+            // None is variant 0. The switch on the tag then follows the
+            // None exit, so the payload reads behind it are never reached.
+            if field.name == "__discriminant" && is_null_llptr_const(&op.args[0]) {
+                let result = expect_var(&op.result);
+                let kind = match result.concretetype() {
+                    Some(LowLevelType::Unsigned | LowLevelType::UnsignedLongLong) => {
+                        OpKind::ConstUInt(0)
+                    }
+                    Some(LowLevelType::Bool) => OpKind::ConstBool(false),
+                    _ => OpKind::ConstInt(0),
+                };
+                out.push_op_with_result_var(block, kind, result);
+                return;
+            }
             let pure = match &op.args[0] {
                 Hlvalue::Variable(base) => owner_struct_of(base)
                     .is_some_and(|s| s._immutable_field(&field_name).is_truthy()),
@@ -3421,6 +3437,15 @@ fn emit_gc_load_indexed(
 /// the second operand of the builder `ll_bool` `ptr_ne(builder, NULL)`.
 fn is_null_const(hlv: &Hlvalue) -> bool {
     matches!(hlv, Hlvalue::Constant(c) if c.value == ConstValue::None)
+}
+
+/// `lltype.nullptr(T)` as a typed pointer constant.
+fn is_null_llptr_const(hlv: &Hlvalue) -> bool {
+    matches!(
+        hlv,
+        Hlvalue::Constant(c)
+            if matches!(&c.value, ConstValue::LLPtr(ptr) if matches!(ptr._obj0_value(), Ok(None)))
+    )
 }
 
 /// `rgc.lltype_is_gc` / `jtransform.py Transformer._is_gc`:
@@ -9195,6 +9220,72 @@ mod tests {
                 );
             }
             other => panic!("typeptr fold defines the result with a const/copy: {other:?}"),
+        }
+    }
+
+    /// `cast_pointer(None)` types as a null instance constant; the tag of
+    /// the None Option folds and any other read of the constant stays.
+    #[test]
+    fn null_receiver_discriminant_read_folds_to_the_none_tag() {
+        let container = LowLevelType::Struct(Box::new(Struct::gc_with_hints(
+            "Option",
+            vec![
+                ("inst___discriminant".into(), LowLevelType::Signed),
+                ("inst_other".into(), LowLevelType::Signed),
+            ],
+            vec![(
+                "fieldnames".into(),
+                ConstValue::Dict(std::sync::Arc::new(
+                    [
+                        (
+                            ConstValue::byte_str("inst___discriminant"),
+                            ConstValue::byte_str("__discriminant"),
+                        ),
+                        (
+                            ConstValue::byte_str("inst_other"),
+                            ConstValue::byte_str("other"),
+                        ),
+                    ]
+                    .into_iter()
+                    .collect(),
+                )),
+            )],
+        )));
+        let ptr = Ptr::from_container_type(container).expect("Ptr(Option)");
+        let null = ConstValue::LLPtr(Box::new(ptr._defl()));
+        let ptr_ty = LowLevelType::Ptr(Box::new(ptr));
+        for (ll_name, tag_ty, folded) in [
+            ("inst___discriminant", LowLevelType::Signed, true),
+            ("inst___discriminant", LowLevelType::Unsigned, true),
+            ("inst_other", LowLevelType::Signed, false),
+        ] {
+            let start = Block::shared(vec![]);
+            let tag = variable_with_lltype("tag", tag_ty.clone());
+            let graph = FlowGraph::with_return_var(
+                "null_receiver_discriminant",
+                start.clone(),
+                Hlvalue::Variable(tag.clone()),
+            );
+            start.borrow_mut().operations.push(SpaceOperation::new(
+                "getfield",
+                vec![
+                    constant_with_lltype(null.clone(), ptr_ty.clone()),
+                    constant_with_lltype(ConstValue::byte_str(ll_name), LowLevelType::Void),
+                ],
+                Hlvalue::Variable(tag.clone()),
+            ));
+            close_return(&start, &graph, tag.clone());
+            let model = lower_graph(&graph);
+            let ops = &model.block(model.startblock).operations;
+            let defining = ops
+                .iter()
+                .find(|op| op.result.as_ref() == Some(&tag))
+                .unwrap_or_else(|| panic!("the read defines its result: {ops:?}"));
+            let is_tag_constant = match tag_ty {
+                LowLevelType::Unsigned => matches!(defining.kind, OpKind::ConstUInt(0)),
+                _ => matches!(defining.kind, OpKind::ConstInt(0)),
+            };
+            assert_eq!(is_tag_constant, folded, "{ll_name}: {ops:?}");
         }
     }
 

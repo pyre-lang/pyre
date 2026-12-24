@@ -153,6 +153,12 @@ pub struct FunDecl {
     /// [`FunDecl::unstructured`] is `None`.
     #[serde(skip)]
     pub returns_owned_scope: std::sync::atomic::AtomicBool,
+    /// Set on a body-less foreign declaration whose defining crate lowers
+    /// it to a graph that returns the value its GC-root handle holds, so
+    /// the call result is that value and no handle crosses the call. Read
+    /// only when [`FunDecl::unstructured`] is `None`.
+    #[serde(skip)]
+    pub returns_rooted_value: std::sync::atomic::AtomicBool,
     /// Shared `Instantiated` skip_binder, built once from [`ItemMeta::instantiation`].
     #[serde(skip)]
     instantiation: OnceLock<Option<Arc<Value>>>,

@@ -600,7 +600,13 @@ fn callee_stays_residual(
     let Some(fd) = llbc.fn_by_id(*id) else {
         return true;
     };
-    if fd.unstructured().is_none() {
+    // A foreign producer whose defining crate published its graph hands
+    // back the rooted value, so its result is not a handle.
+    if fd.unstructured().is_none()
+        && !fd
+            .returns_rooted_value
+            .load(std::sync::atomic::Ordering::Relaxed)
+    {
         return true;
     }
     dont_look_inside.contains(fd.item_meta.name_path_stripped())
@@ -972,6 +978,14 @@ mod tests {
             residual_escape(&by_value_dest, &returns, &empty).as_deref(),
             Some("fixture::make_root")
         );
+        // The defining crate lowers the producer to a graph that returns
+        // the rooted value: the same body-less call hands no handle back.
+        returns
+            .fn_by_id(0)
+            .expect("the producer declaration")
+            .returns_rooted_value
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(residual_escape(&by_value_dest, &returns, &empty), None);
 
         let array_dest = serde_json::json!({"Array": [root_adt(), {"value": "32"}, null]});
         let returns_array = llbc_with_types(

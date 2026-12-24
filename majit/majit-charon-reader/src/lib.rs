@@ -352,6 +352,8 @@ pub struct LinkStateSnapshot {
     /// Sparse: `FunDecl.def_id` whose `returns_owned_scope` is true.
     /// Default is false; restore clears every decl then sets these.
     returns_owned_scope: Vec<u64>,
+    /// Sparse: `FunDecl.def_id` whose `returns_rooted_value` is true.
+    returns_rooted_value: Vec<u64>,
 }
 
 const LINK_HOLD_NONE: u8 = 0;
@@ -925,14 +927,34 @@ impl Llbc {
             stack_sensitive_ready: self
                 .stack_sensitive_ready
                 .load(std::sync::atomic::Ordering::Acquire),
-            returns_owned_scope: self
-                .iter_fun_decls()
-                .filter(|fd| {
-                    fd.returns_owned_scope
-                        .load(std::sync::atomic::Ordering::Relaxed)
-                })
-                .map(|fd| fd.def_id)
-                .collect(),
+            returns_owned_scope: self.flagged_fun_decls(|fd| &fd.returns_owned_scope),
+            returns_rooted_value: self.flagged_fun_decls(|fd| &fd.returns_rooted_value),
+        }
+    }
+
+    /// `def_id` of every declaration whose `flag` is set.
+    fn flagged_fun_decls(
+        &self,
+        flag: impl Fn(&ullbc::FunDecl) -> &std::sync::atomic::AtomicBool,
+    ) -> Vec<u64> {
+        self.iter_fun_decls()
+            .filter(|fd| flag(fd).load(std::sync::atomic::Ordering::Relaxed))
+            .map(|fd| fd.def_id)
+            .collect()
+    }
+
+    /// Set `flag` on exactly the declarations in `ids`.
+    fn restore_fun_decl_flag(
+        &self,
+        mut ids: Vec<u64>,
+        flag: impl Fn(&ullbc::FunDecl) -> &std::sync::atomic::AtomicBool,
+    ) {
+        ids.sort_unstable();
+        for fd in self.iter_fun_decls() {
+            flag(fd).store(
+                ids.binary_search(&fd.def_id).is_ok(),
+                std::sync::atomic::Ordering::Relaxed,
+            );
         }
     }
 
@@ -958,19 +980,8 @@ impl Llbc {
             snapshot.stack_sensitive_ready,
             std::sync::atomic::Ordering::Release,
         );
-        for fd in self.iter_fun_decls() {
-            fd.returns_owned_scope
-                .store(false, std::sync::atomic::Ordering::Relaxed);
-        }
-        let mut ids = snapshot.returns_owned_scope;
-        ids.sort_unstable();
-        ids.dedup();
-        for fd in self.iter_fun_decls() {
-            if ids.binary_search(&fd.def_id).is_ok() {
-                fd.returns_owned_scope
-                    .store(true, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
+        self.restore_fun_decl_flag(snapshot.returns_owned_scope, |fd| &fd.returns_owned_scope);
+        self.restore_fun_decl_flag(snapshot.returns_rooted_value, |fd| &fd.returns_rooted_value);
     }
 
     /// The folded initializer stored on `def_id`, if this artefact has one.
@@ -2483,6 +2494,9 @@ mod tests {
         assert!(l.iter_fun_decls().all(|fd| {
             !fd.returns_owned_scope
                 .load(std::sync::atomic::Ordering::Relaxed)
+                && !fd
+                    .returns_rooted_value
+                    .load(std::sync::atomic::Ordering::Relaxed)
         }));
     }
 
@@ -2507,6 +2521,8 @@ mod tests {
         l.mark_stack_sensitive_fns_complete();
         for fd in l.iter_fun_decls() {
             fd.returns_owned_scope
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            fd.returns_rooted_value
                 .store(true, std::sync::atomic::Ordering::Relaxed);
         }
     }
@@ -2533,6 +2549,9 @@ mod tests {
         assert!(l.iter_fun_decls().all(|fd| {
             fd.returns_owned_scope
                 .load(std::sync::atomic::Ordering::Relaxed)
+                && fd
+                    .returns_rooted_value
+                    .load(std::sync::atomic::Ordering::Relaxed)
         }));
     }
 

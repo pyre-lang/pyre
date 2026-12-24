@@ -13153,6 +13153,7 @@ pub(crate) use self::desugar::rewire::{
 };
 #[cfg(test)]
 pub(crate) use self::frame_box::{ErasedTyRef, erased_tyref_lowering};
+pub(crate) use self::gc_root_registration::tyref_needs_drop_glue;
 #[cfg(test)]
 pub(crate) use self::gcroot::tyref_contains_root_scope;
 pub(crate) use self::gcroot::{
@@ -13164,7 +13165,8 @@ pub(crate) use self::gcroot::{
 pub use self::gcroot::{
     PublishedStructBody, PublishedStructField, RootStackState, apply_published_structs,
     erased_root_bracket_guards, fn_returns_owned_scope, function_touches_root_stack,
-    harvest_published_structs, harvest_root_stack_touching_paths, harvest_scope_owning_identities,
+    harvest_published_structs, harvest_root_stack_touching_paths, harvest_rooted_value_producers,
+    harvest_scope_owning_identities, mark_foreign_rooted_value_producers,
     mark_foreign_scope_owners, pin_roots_published_locals, scope_owner_identity,
     shadow_stack_erase_status,
 };
