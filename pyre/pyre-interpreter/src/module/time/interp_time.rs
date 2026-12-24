@@ -51,6 +51,12 @@ static CLOCK_PROVIDER: OnceLock<std::sync::Arc<dyn ClockProvider>> = OnceLock::n
 #[cfg(target_arch = "wasm32")]
 pub fn install_clock_provider(provider: std::sync::Arc<dyn ClockProvider>) {
     let _ = CLOCK_PROVIDER.set(provider);
+    // `rtimer` and `rthread` sit below this crate and read the same clock.
+    majit_rlib::rtimer::host_clock::install(majit_rlib::rtimer::host_clock::HostClock {
+        wall_nanos: || i64::try_from(with_clock(|clock| clock.wall_nanos(), 0)).unwrap_or(i64::MAX),
+        monotonic_nanos: || i64::try_from(monotonic_nanos()).unwrap_or(i64::MAX),
+        sleep_nanos: |nanos| with_clock(|clock| clock.sleep_nanos(nanos), ()),
+    });
 }
 
 #[cfg(target_arch = "wasm32")]

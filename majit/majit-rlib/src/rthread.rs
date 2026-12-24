@@ -357,6 +357,13 @@ pub fn c_thread_acquirelock_timed(lock: TLOCKP, microseconds: i64, intr_flag: bo
         .locked
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // wasm32 runs one thread: nothing can release a held lock while this one
+    // waits, so a bounded wait lasts its whole timeout and then fails.
+    #[cfg(target_arch = "wasm32")]
+    if *locked && microseconds > 0 {
+        crate::rtimer::host_clock::sleep_nanos((microseconds as u64).saturating_mul(1_000));
+        return RPY_LOCK_FAILURE;
+    }
     let mut success;
     if !*locked {
         success = RPY_LOCK_ACQUIRED;

@@ -839,6 +839,11 @@ fn ensure_web_initialized() -> pyre_interpreter::ExecutionContextRef {
         pyre_interpreter::importing::mount_embedded_stdlib(std::path::Path::new("/lib-python/3"));
         #[cfg(target_arch = "wasm32")]
         web_clock::install();
+        // Wasm frames also use the engine's own call stack, which a browser
+        // caps near 1 MiB whatever size the linear-memory stack has. Budget
+        // against the smaller of the two.
+        #[cfg(target_arch = "wasm32")]
+        pyre_interpreter::stack_check::configure_current_thread_stack_size(1 << 20);
         install_wasm_print_hook();
 
         let execution_context = pyre_interpreter::alloc_execution_context();

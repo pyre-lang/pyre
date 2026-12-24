@@ -12336,6 +12336,75 @@ fn a_statically_short_array_takes_the_plain_barrier() {
     );
 }
 
+/// x86/regalloc.py `consider_zero_array`: a constant length of at most
+/// `16 * 8` bytes is stores (`genop_discard_zero_array` widths), and only a
+/// longer or run-time length is the `memset()` call.
+#[test]
+fn a_short_constant_zero_array_is_stores() {
+    use majit_ir::descr::SimpleArrayDescr;
+    use std::sync::Arc;
+
+    let build = |start: OpRef, length: OpRef| {
+        let arena = CompileArena::new();
+        let zero = make_op(
+            OpCode::ZeroArray,
+            &[
+                OpRef::input_arg_ref(0),
+                start,
+                length,
+                OpRef::const_int(1),
+                OpRef::const_int(1),
+            ],
+            OpRef::NONE,
+            &arena,
+        );
+        zero.setdescr(Arc::new(SimpleArrayDescr::new(1, 16, 8, 55, Type::Int)));
+        let inputargs = vec![
+            InputArg::from_type_rc(Type::Ref, 0),
+            InputArg::from_type_rc(Type::Int, 1),
+        ];
+        let ops = vec![zero, Op::new(OpCode::Finish, &[])];
+        let inputs = inline_region_inputs(&inputargs, ops, vec![], std::rc::Rc::clone(&arena));
+        let bytes = codegen::build_wasm_module(&inputs)
+            .expect("ZERO_ARRAY should compile")
+            .0;
+        validate_wasm(&bytes);
+        (zero_stores(&bytes), memory_fill_count(&bytes))
+    };
+
+    let (baseline, fills) = build(OpRef::const_int(8), OpRef::const_int(0));
+    assert_eq!(fills, 0, "a zero length emits nothing");
+    let added = |start, length| {
+        let (mut stores, fills) = build(start, length);
+        for store in &baseline {
+            let at = stores.iter().position(|s| s == store);
+            stores.remove(at.expect("the exit's own zero stores do not change"));
+        }
+        (stores, fills)
+    };
+
+    // `base_size` 16 plus the constant start 8.
+    assert_eq!(
+        added(OpRef::const_int(8), OpRef::const_int(23)),
+        (vec![(8, 24), (8, 32), (4, 40), (2, 44), (1, 46)], 0)
+    );
+    // A run-time start keeps its add; only `base_size` is a displacement.
+    assert_eq!(
+        added(OpRef::input_arg_int(1), OpRef::const_int(12)),
+        (vec![(8, 16), (4, 24)], 0)
+    );
+    let (stores, fills) = added(OpRef::const_int(0), OpRef::const_int(128));
+    assert_eq!((stores.len(), fills), (16, 0));
+    assert_eq!(
+        added(OpRef::const_int(0), OpRef::const_int(129)),
+        (vec![], 1)
+    );
+    assert_eq!(
+        added(OpRef::const_int(0), OpRef::input_arg_int(1)),
+        (vec![], 1)
+    );
+}
+
 /// `(i64.mul, i64.shl)` counts. `load_supported_factors: &[1]` pre-scales
 /// in IR as `IntMul` / `IntLshift`, which wasm lowers as i64 ops.
 fn count_i64_scale_ops(bytes: &[u8]) -> (u32, u32) {
@@ -13510,7 +13579,7 @@ fn gc_rewrite_indexed_load_store_execute() {
 }
 
 #[test]
-fn zero_array_uses_memory_fill_for_the_rewriter_range() {
+fn zero_array_clears_the_rewriter_range() {
     use majit_ir::descr::SimpleArrayDescr;
     use std::sync::Arc;
 
@@ -13566,13 +13635,8 @@ fn zero_array_uses_memory_fill_for_the_rewriter_range() {
         execute_simple_trace(&bytes, &[4096, 0x1122_3344_5566_7788]),
         0
     );
-    let mut fills = 0;
-    count_operators(&bytes, |op| {
-        if matches!(op, wasmparser::Operator::MemoryFill { .. }) {
-            fills += 1;
-        }
-    });
-    assert_eq!(fills, 1);
+    assert!(zero_stores(&bytes).contains(&(8, 16)));
+    assert_eq!(memory_fill_count(&bytes), 0);
 }
 
 /// `genop_discard_cond_call`: CondCallN is a real conditional call, not a no-op.
@@ -14255,9 +14319,14 @@ fn unlowered_virtual_refs_and_errno_calls_decline() {
             },
             &arena,
         );
+        let finish = if opcode == OpCode::VirtualRefFinish {
+            Op::new(OpCode::Finish, &[])
+        } else {
+            Op::new(OpCode::Finish, &[rb(OpRef::ref_op(1))])
+        };
         let inputs = inline_region_inputs(
             &[InputArg::from_type_rc(Type::Ref, 0)],
-            vec![op, Op::new(OpCode::Finish, &[])],
+            vec![op, finish],
             vec![],
             std::rc::Rc::clone(&arena),
         );
@@ -15121,6 +15190,28 @@ fn setarrayitem_gc(array: u32, index: i64, value: OpRef, type_id: u32, arena: &C
     op
 }
 
+/// `(width, displacement)` of every store of a constant zero
+/// (`genop_discard_zero_array`, an `i64.const 0` followed by the store).
+fn zero_stores(bytes: &[u8]) -> Vec<(u32, u64)> {
+    use wasmparser::Operator;
+    let mut stores = Vec::new();
+    let mut zero_on_top = false;
+    count_operators(bytes, |op| {
+        let store = match op {
+            Operator::I64Store { memarg } => Some((8, memarg.offset)),
+            Operator::I64Store32 { memarg } => Some((4, memarg.offset)),
+            Operator::I64Store16 { memarg } => Some((2, memarg.offset)),
+            Operator::I64Store8 { memarg } => Some((1, memarg.offset)),
+            _ => None,
+        };
+        if zero_on_top {
+            stores.extend(store);
+        }
+        zero_on_top = matches!(op, Operator::I64Const { value: 0 });
+    });
+    stores
+}
+
 fn memory_fill_count(bytes: &[u8]) -> usize {
     let mut fills = 0;
     count_operators(bytes, |op| {
@@ -15147,6 +15238,11 @@ fn inline_newarray_does_not_memory_fill() {
         0,
         "NEW_ARRAY must not memory.fill; rewrite emits ZERO_ARRAY only for CLEAR"
     );
+    let zeros = zero_stores(&bytes);
+    assert!(
+        !zeros.contains(&(8, 16)) && !zeros.contains(&(8, 24)),
+        "NEW_ARRAY leaves its items unwritten, got {zeros:?}"
+    );
 }
 
 /// rewrite.py emit_pending_zeros: SETARRAYITEM covering 0..len-1
@@ -15166,10 +15262,12 @@ fn inline_newarray_clear_skips_fill_when_every_item_is_stored() {
     let (bytes, _, _, _) =
         codegen::build_wasm_module(&inputs).expect("wasm codegen should succeed");
     validate_wasm(&bytes);
+    let zeros = zero_stores(&bytes);
     assert!(
-        memory_fill_lengths(&bytes).iter().all(|&n| n == 0),
-        "fully-written NEW_ARRAY_CLEAR is a ZERO_ARRAY no-op"
+        !zeros.contains(&(8, 16)) && !zeros.contains(&(8, 24)),
+        "fully-written NEW_ARRAY_CLEAR is a ZERO_ARRAY no-op, got {zeros:?}"
     );
+    assert_eq!(memory_fill_count(&bytes), 0);
 }
 
 #[test]
@@ -15186,30 +15284,11 @@ fn inline_newarray_clear_fills_when_an_item_is_unwritten() {
     let (bytes, _, _, _) =
         codegen::build_wasm_module(&inputs).expect("wasm codegen should succeed");
     validate_wasm(&bytes);
+    let zeros = zero_stores(&bytes);
     assert!(
-        memory_fill_count(&bytes) >= 1,
-        "partial NEW_ARRAY_CLEAR still ZERO_ARRAYs the unwritten tail"
+        zeros.contains(&(8, 24)) && !zeros.contains(&(8, 16)),
+        "emit_pending_zeros trims the written prefix; leftover is item 1, got {zeros:?}"
     );
-    let fills = memory_fill_lengths(&bytes);
-    assert!(
-        fills.contains(&8),
-        "emit_pending_zeros trims the written prefix; leftover is one item (8 bytes), got {fills:?}"
-    );
-}
-
-fn memory_fill_lengths(bytes: &[u8]) -> Vec<i32> {
-    let mut last_const = None;
-    let mut lengths = Vec::new();
-    count_operators(bytes, |op| match op {
-        wasmparser::Operator::I32Const { value } => last_const = Some(*value),
-        wasmparser::Operator::MemoryFill { .. } => {
-            if let Some(n) = last_const {
-                lengths.push(n);
-            }
-        }
-        _ => last_const = None,
-    });
-    lengths
 }
 
 /// rewrite.py flushes pending zeros at a guard, so a later SETARRAYITEM
@@ -15237,7 +15316,7 @@ fn inline_newarray_clear_fills_when_a_guard_splits_the_stores() {
         codegen::build_wasm_module(&inputs).expect("wasm codegen should succeed");
     validate_wasm(&bytes);
     assert!(
-        memory_fill_count(&bytes) >= 1,
+        zero_stores(&bytes).contains(&(8, 24)),
         "SETARRAYITEM after a guard must not rewrite ZERO_ARRAY to a no-op"
     );
 }
@@ -15398,10 +15477,11 @@ fn inline_new_nulls_gc_field_read_before_setfield() {
     );
 }
 
-/// rewrite.py `handle_clear_array_contents` emits ZERO_ARRAY before a
-/// later GETARRAYITEM, so a store after that read must not trim the fill.
+/// rewrite.py `emit_pending_zeros` trims by `setarrayitems_occurred` alone.
+/// A GETARRAYITEM does not flush the pending ZERO_ARRAY, so the store after
+/// it still takes its item out of the range.
 #[test]
-fn inline_newarray_clear_fills_when_an_item_is_read_before_store() {
+fn inline_newarray_clear_trims_a_store_that_follows_a_read() {
     let arena = CompileArena::new();
     let getitem = {
         use majit_ir::descr::SimpleArrayDescr;
@@ -15427,10 +15507,12 @@ fn inline_newarray_clear_fills_when_an_item_is_read_before_store() {
     let (bytes, _, _, _) =
         codegen::build_wasm_module(&inputs).expect("wasm codegen should succeed");
     validate_wasm(&bytes);
+    let zeros = zero_stores(&bytes);
     assert!(
-        memory_fill_count(&bytes) >= 1,
-        "GETARRAYITEM of the new array must keep ZERO_ARRAY for the unread-then-stored slot"
+        !zeros.contains(&(8, 16)),
+        "only SETARRAYITEM trims ZERO_ARRAY, got {zeros:?}"
     );
+    assert_eq!(memory_fill_count(&bytes), 0, "a zero length emits nothing");
 }
 
 /// `handle_new` only skips the class-word NULL after it stamps `w_class`.
@@ -15503,9 +15585,10 @@ fn inline_newarray_clear_trims_stores_through_same_as_r() {
     let (bytes, _, _, _) =
         codegen::build_wasm_module(&inputs).expect("wasm codegen should succeed");
     validate_wasm(&bytes);
+    let zeros = zero_stores(&bytes);
     assert!(
-        memory_fill_lengths(&bytes).iter().all(|&n| n == 0),
-        "SETARRAYITEM through a SameAsR alias must still rewrite ZERO_ARRAY to a no-op"
+        !zeros.contains(&(8, 16)) && !zeros.contains(&(8, 24)),
+        "SETARRAYITEM through a SameAsR alias must still rewrite ZERO_ARRAY to a no-op, got {zeros:?}"
     );
 }
 
@@ -15748,7 +15831,8 @@ fn newstr_without_a_descr_injects_the_builtin_layout() {
         &arena,
     );
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
-    let frontend = vec![newstr, finish_int_arg0(&arena)];
+    let finish = make_op(OpCode::Finish, &[OpRef::ref_op(1)], OpRef::NONE, &arena);
+    let frontend = vec![newstr, finish];
     let (rewritten, _keep, _rewrite_arena) = rewrite_frontend_ops(&inputargs, frontend.clone());
     assert!(
         rewritten.iter().all(|op| op.opcode != OpCode::Newstr),
@@ -16014,7 +16098,7 @@ fn call_malloc_nursery_and_ptr_increment_share_one_bump() {
         vec![
             call_malloc_nursery(1, 72, &arena),
             incr,
-            finish_int_arg0(&arena),
+            make_op(OpCode::Finish, &[OpRef::ref_op(2)], OpRef::NONE, &arena),
         ],
         53,
     );
@@ -16409,7 +16493,7 @@ fn collecting_call_stores_live_ref_home_before_the_call() {
         EffectInfo::default(),
     ));
     let finish = Op::new(OpCode::Finish, &[rb(OpRef::input_arg_ref(0))]);
-    finish.setfailargs(smallvec![rb(OpRef::input_arg_ref(0))]);
+    finish.setfailargs(smallvec![rb(OpRef::input_arg_ref(0)), rb(OpRef::int_op(2))]);
     let inputargs = [
         InputArg::from_type_rc(Type::Ref, 0),
         InputArg::from_type_rc(Type::Int, 1),

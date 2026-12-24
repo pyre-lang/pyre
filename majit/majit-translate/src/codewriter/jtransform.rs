@@ -3986,6 +3986,73 @@ fn lltype_vtype_name(
     }
 }
 
+/// `jtransform.py`, "Long longs, for 32-bit only": the support function and
+/// the oopspec index of `rewrite_op_cast_int_to_longlong` and its siblings.
+fn llong_cast_oopspec(opname: &str) -> Option<(&'static str, OopSpecIndex)> {
+    Some(match opname {
+        "cast_int_to_longlong" => ("llong_from_int", OopSpecIndex::LlongFromInt),
+        "cast_uint_to_longlong" => ("llong_from_uint", OopSpecIndex::LlongFromUint),
+        "cast_int_to_ulonglong" => ("ullong_from_int", OopSpecIndex::LlongFromInt),
+        "cast_uint_to_ulonglong" => ("ullong_from_uint", OopSpecIndex::LlongFromUint),
+        "truncate_longlong_to_int" => ("llong_to_int", OopSpecIndex::LlongToInt),
+        _ => return None,
+    })
+}
+
+/// The elidable residual call [`llong_cast_oopspec`] names. The longlong side
+/// is in the float bank.
+pub(crate) fn llong_cast_call(
+    graph: &mut FunctionGraph,
+    opname: &str,
+    operand: &crate::flowspace::model::Variable,
+    result: &crate::flowspace::model::Variable,
+) -> Vec<SpaceOperation> {
+    use majit_ir::value::Type;
+
+    let (helper, oopspec) =
+        llong_cast_oopspec(opname).unwrap_or_else(|| panic!("{opname} is not a longlong cast"));
+    let narrowing = oopspec == OopSpecIndex::LlongToInt;
+    let (arg_type, result_type, result_kind) = if narrowing {
+        (Type::Float, Type::Int, 'i')
+    } else {
+        (Type::Int, Type::Float, 'f')
+    };
+    let (args_i, args_f) = if narrowing {
+        (Vec::new(), vec![operand.clone()])
+    } else {
+        (vec![operand.clone()], Vec::new())
+    };
+    let target = CallTarget::function_path([helper]);
+    let funcptr =
+        graph.alloc_value_var_with_type(crate::codewriter::type_state::ConcreteType::Signed);
+    vec![
+        SpaceOperation {
+            result: Some(funcptr.clone()),
+            kind: OpKind::ConstFnAddr {
+                value: crate::call::symbolic_fnaddr_for_target(&target),
+                path: crate::call::symbolic_fnaddr_path_for_target(&target),
+                symbolic: true,
+            },
+        },
+        SpaceOperation {
+            result: Some(result.clone()),
+            kind: OpKind::CallResidual {
+                funcptr: crate::model::CallFuncPtr::Value(funcptr),
+                descriptor: CallDescriptor::from_signature(
+                    &[arg_type],
+                    result_type,
+                    EffectInfo::new(ExtraEffect::ElidableCannotRaise, oopspec),
+                ),
+                args_i,
+                args_r: Vec::new(),
+                args_f,
+                result_kind,
+                indirect_targets: None,
+            },
+        },
+    ]
+}
+
 impl<'a> Transformer<'a> {
     /// `jtransform.py Transformer.get_vinfo(v_virtualizable)`.
     ///
@@ -6144,7 +6211,6 @@ impl<'a> Transformer<'a> {
                 return RewriteResult::Replace(ops);
             }
             let v = self.varoftype(graph, LowLevelType::Signed);
-            // `truncate_longlong_to_int` has no rewrite arm (already final).
             let ops = self.rewrite_emitted(
                 Self::force_cast_unary(v_arg, &v, "truncate_longlong_to_int", ValueType::Int),
                 graph_name,
@@ -6166,9 +6232,6 @@ impl<'a> Transformer<'a> {
                 (false, true) => "cast_int_to_ulonglong",
                 (false, false) => "cast_int_to_longlong",
             };
-            // These `cast_*_to_*longlong` names have no rewrite arm
-            // (already final; on 32-bit upstream residualizes via
-            // `OS_LLONG_FROM_*`).
             ops.extend(self.rewrite_emitted(
                 Self::force_cast_unary(&v, v_result, opname, Self::force_cast_result_ty(&dst_ty)),
                 graph_name,
@@ -6991,6 +7054,17 @@ impl<'a> Transformer<'a> {
                 ..
             } if unop_name == "force_cast" => {
                 self.rewrite_op_force_cast(operand, op.result.as_ref(), graph_name, graph)
+            }
+            // "Long longs, for 32-bit only."
+            OpKind::UnaryOp {
+                op: unop_name,
+                operand,
+                ..
+            } if crate::codewriter::longlong::supports_longlong()
+                && llong_cast_oopspec(unop_name).is_some() =>
+            {
+                let result = op.result.as_ref().expect("a longlong cast has a result");
+                RewriteResult::Replace(llong_cast_call(graph, unop_name, operand, result))
             }
             // `Transformer.rewrite_op_cast_primitive` delegates to
             // `rewrite_op_force_cast`.
@@ -54808,6 +54882,42 @@ mod tests {
         match transformer.rewrite_operation(&op, "force_cast_unary", &mut graph) {
             RewriteResult::Identity(alias) => assert_eq!(alias, arg),
             _ => panic!("expected Identity alias to the operand"),
+        }
+    }
+
+    #[test]
+    fn a_thirty_two_bit_longlong_cast_is_an_elidable_call() {
+        for (opname, oopspec, narrowing) in [
+            ("cast_int_to_longlong", OopSpecIndex::LlongFromInt, false),
+            ("cast_int_to_ulonglong", OopSpecIndex::LlongFromInt, false),
+            ("cast_uint_to_longlong", OopSpecIndex::LlongFromUint, false),
+            ("cast_uint_to_ulonglong", OopSpecIndex::LlongFromUint, false),
+            ("truncate_longlong_to_int", OopSpecIndex::LlongToInt, true),
+        ] {
+            let mut graph = FunctionGraph::new(opname);
+            let arg = graph.alloc_value_var();
+            let result = graph.alloc_value_var();
+            let ops = llong_cast_call(&mut graph, opname, &arg, &result);
+            assert_eq!(ops.len(), 2);
+            assert_eq!(ops[1].result, Some(result));
+            let OpKind::CallResidual {
+                descriptor,
+                args_i,
+                args_f,
+                result_kind,
+                ..
+            } = &ops[1].kind
+            else {
+                panic!("{opname}: expected a residual call");
+            };
+            assert_eq!(descriptor.extra_info.oopspecindex, oopspec);
+            assert_eq!(
+                descriptor.extra_info.extraeffect,
+                majit_ir::descr::ExtraEffect::ElidableCannotRaise
+            );
+            let (int_args, float_args, kind) = if narrowing { (0, 1, 'i') } else { (1, 0, 'f') };
+            assert_eq!((args_i.len(), args_f.len()), (int_args, float_args));
+            assert_eq!(*result_kind, kind);
         }
     }
 

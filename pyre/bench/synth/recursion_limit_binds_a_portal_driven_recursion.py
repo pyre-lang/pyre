@@ -32,6 +32,12 @@
 # `DEPTH` but `DEPTH` is small enough that the C stack survives it, so a tree
 # without the check answers with a VALUE rather than by crashing — which is the
 # reading this fixture turns into a failure.
+#
+# THE DEFAULT LIMIT HAS TO LEAVE ROOM FOR ITSELF, on a compiled function as on a
+# cold one.  A compiled level costs more native stack than an interpreted one,
+# so a native budget too small for the default limit raises well short of it
+# once `deepest` is hot.  Only the lower bound is checked: the budget is in
+# bytes, so how far past the limit a run gets is not fixed.
 import sys
 
 WARM = 3000
@@ -66,6 +72,20 @@ def hot(k, depth):
     return caught, returned, wrong
 
 
+def deepest():
+    best = [0]
+
+    def plain(n):
+        best[0] = n
+        plain(n + 1)
+
+    try:
+        plain(0)
+    except RecursionError:
+        pass
+    return best[0]
+
+
 def main():
     failures = []
     # Compile `hot` and `rec` at a depth the budget accommodates, so the deep
@@ -97,6 +117,12 @@ def main():
     if caught != 1:
         failures.append(
             'the deep call raised RecursionError %d times, owed 1' % caught
+        )
+
+    depths = [deepest() for _ in range(12)]
+    if min(depths) < saved * 9 // 10:
+        failures.append(
+            'depth reached under the default limit of %d: %r' % (saved, depths)
         )
 
     if failures:

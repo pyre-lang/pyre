@@ -43,6 +43,7 @@
 # escapes the virtualizable and `jit_force_virtualizable` has no fold to offer.
 # A future change that compiles this loop is therefore a divergence to justify,
 # not a win -- unless it also names what upstream hint makes the escape foldable.
+import _thread
 import sys
 
 try:
@@ -78,3 +79,8 @@ bad_ident, bad_line, roster_sizes = hot(N)
 print("identity mismatches:", bad_ident)
 print("f_lineno mismatches:", bad_line)
 print("roster sizes:", roster_sizes)
+
+# A bounded wait on a lock nobody releases ends in a refusal, on a target with
+# no thread to release it as well.
+lock = _thread.allocate_lock()
+print("lock taken:", lock.acquire(True, 0.01), lock.acquire(True, 0.01))

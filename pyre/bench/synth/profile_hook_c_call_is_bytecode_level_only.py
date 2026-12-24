@@ -176,6 +176,22 @@ def main():
     for arm, body, expected in cases:
         body(WARM_ITER)
         check(measure(body), expected, arm, failures)
+    # The C profiler reads its own clock around every call it counts.
+    if '_lsprof' in sys.builtin_module_names:
+        import _lsprof
+
+        profiler = _lsprof.Profiler()
+        profiler.enable()
+        type_calls(range(10))
+        profiler.disable()
+        entries = [
+            entry
+            for entry in profiler.getstats()
+            if getattr(entry.code, 'co_name', None) == 'type_calls'
+        ]
+        if len(entries) != 1 or entries[0].callcount != 1 or entries[0].totaltime < 0:
+            failures.append('_lsprof: %r' % (entries,))
+
     if failures:
         for line in failures:
             print('FAIL', line)

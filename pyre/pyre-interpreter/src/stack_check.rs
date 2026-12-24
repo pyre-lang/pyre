@@ -79,13 +79,10 @@ pub use crate::module::sys::state::{DEFAULT_RECURSION_LIMIT, MAX_RECURSION_LIMIT
 /// default limit of 1000, and reached by nothing more than calling the
 /// same recursive function five times.
 ///
-/// `wasm32` keeps `3 << 18`: its linear-memory stack is sized at link
-/// time (1 MB by default) with no guard page and no `getrlimit` for
-/// [`pyre_stack_set_length_fraction`] to clamp against, so a budget
-/// wider than the real stack would corrupt memory instead of raising.
-#[cfg(target_arch = "wasm32")]
-pub const MAX_STACK_SIZE: usize = 3 << 18;
-#[cfg(not(target_arch = "wasm32"))]
+/// `wasm32` has no guard page below its linear-memory stack, so a budget
+/// wider than that stack would corrupt memory instead of raising.
+/// [`effective_stack_length`] clamps against the size the module was linked
+/// with, as it clamps against `getrlimit` elsewhere.
 pub const MAX_STACK_SIZE: usize = 48 << 18;
 
 /// Native stack every thread that runs Python code is budgeted against.
@@ -326,11 +323,15 @@ fn query_stack_os_limit() -> usize {
     }
 }
 
-/// wasm32 has no runtime query, so no clamp applies — the `#ifdef`
-/// fallthrough of `_ll_stack_os_limit`.
+/// The linear-memory stack is a fixed range the linker lays out
+/// (`-zstack-size`) and names with these two symbols.
 #[cfg(target_arch = "wasm32")]
 fn stack_os_limit() -> usize {
-    0
+    unsafe extern "C" {
+        static __stack_low: u8;
+        static __stack_high: u8;
+    }
+    (&raw const __stack_high as usize) - (&raw const __stack_low as usize)
 }
 
 /// Raise the soft `RLIMIT_STACK` towards `size`, returning the stack the
