@@ -1117,26 +1117,20 @@ fn dynasm_alloc_young_nonmoving_typed_no_collect(type_id: u32, size: usize) -> G
     majit_gc::gc_sync::gc_op(|g| g.alloc_young_nonmoving_typed_no_collect(type_id, size))
 }
 
-/// Allocate the struct a `bh_new` / `bh_new_with_vtable` descr describes
-/// (`llmodel.py`).
+/// Allocate the struct a `bh_new` / `bh_new_with_vtable` descr describes:
+/// `llmodel.py` `bh_new` → `gc_ll_descr.gc_malloc` → `_bh_malloc` →
+/// `do_malloc_fixedsize_clear`.
 ///
-/// A GC-managed struct (real `type_id`) MUST be allocated through the GC so the
-/// collector can trace its pointer fields: a resume-materialized virtual (e.g.
-/// an inlined-callee `PyFrame`) holds a `locals_cells_stack` ref to its arrays,
-/// and a raw `libc::malloc` block is invisible to the GC, so a minor collection
-/// during the blackhole forward run frees those arrays out from under the
-/// frame.  Allocate in the non-moving old generation (mark-sweep), mirroring
-/// `w_int_new`/`w_float_new`: the blackhole register file and the deep forward
-/// recursion capture raw pointers to the materialized struct that the resume
-/// path does not re-root across the minor collections it triggers, so a moving
-/// nursery object would leave those captures stale.  Old-gen keeps every
-/// materialized pointer stable for the lifetime of the resume.
+/// A GC-managed struct (real `type_id`) is born in the nursery, which can run
+/// a minor collection first, and its payload is zero-filled: the nursery is
+/// not zero-filled (`malloc_zero_filled = False`), and the `_clear` variant
+/// owns that. The result goes straight into a blackhole register, a
+/// `virtuals_ptr_cache` slot or a trace box, all of which a minor collection
+/// walks and forwards.
 ///
 /// A headerless struct lives in the interpreter's own `headerless_structs` pool
 /// and carries no `type_id` word at `ref - 8`, so it takes the headerless
-/// nursery allocator instead: `alloc_oldgen_typed` returns
-/// `base + GcHeader::SIZE`, which would shift every field offset the descr
-/// carries.
+/// nursery allocator instead.
 ///
 /// Non-GC descrs (`type_id == 0`, raw buffers) keep the plain zeroed malloc.
 /// A typed descr never does: absence/failure of its collector is NULL, the
@@ -1158,7 +1152,14 @@ fn bh_alloc_struct(sizedescr: &majit_jitcode::jitcode::BhDescr) -> *mut libc::c_
     } else {
         match type_id {
             0 => 0,
-            type_id => dynasm_alloc_oldgen_typed(type_id, size).0,
+            type_id => with_dynasm_active_gc_collecting(|gc| {
+                let obj = gc.alloc_nursery_typed(type_id, size);
+                if !obj.is_null() {
+                    unsafe { core::ptr::write_bytes(obj.0 as *mut u8, 0, size) };
+                }
+                obj.0
+            })
+            .unwrap_or(0),
         }
     };
     if gc_ptr != 0 {

@@ -9101,12 +9101,13 @@ mod tests {
 
     /// `ll_chr2str` inlined into a jitcode is `newstr` + `strsetitem`. Both
     /// keys are numbered by the assembler, so they resolve through
-    /// `setup_insns`, for the register and the `c` operand forms.
+    /// `setup_insns`, for the register and the `c` operand forms. The bytes
+    /// are ones no static `BC_*` takes, so `resolve_opimpl` reaches the tag.
     #[test]
     fn newstr_and_strsetitem_execute_and_record() {
         let _test_gil = crate::test_gil();
-        const NEWSTR_I: u8 = 43;
-        const NEWSTR_C: u8 = 46;
+        const NEWSTR_I: u8 = 59;
+        const NEWSTR_C: u8 = 79;
         const STRSETITEM_RII: u8 = 47;
         const STRSETITEM_RCI: u8 = 48;
         const STRSETITEM_RIC: u8 = 49;
