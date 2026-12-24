@@ -1400,7 +1400,7 @@ pub fn all_w_class_only_descriptors() -> Vec<&'static pyre_object::lltype::PyreC
 /// gate this crate spells exactly.
 pub fn all_immortal_w_class_only_descriptors()
 -> Vec<&'static pyre_object::lltype::PyreClassDescriptor> {
-    // `select.poll` / `kqueue` / `kevent` live on the optional-module
+    // `select.poll` / `kevent` live on the optional-module
     // crate; `pyre_module::all_immortal_w_class_only_descriptors` lists them.
     vec![]
 }

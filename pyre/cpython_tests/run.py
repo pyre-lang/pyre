@@ -183,6 +183,11 @@ PLATFORM_GATED = {
         lambda p: p in ("darwin", "ios", "tvos", "watchos"),
         "Apple-specific",
     ),
+    # `if not hasattr(select, "kqueue"): raise unittest.SkipTest(...)`
+    "test.test_kqueue": (
+        lambda p: p in ("darwin", "ios", "tvos", "watchos", "dragonfly") or "bsd" in p,
+        "test works only on BSD",
+    ),
     # `if sys.platform[:3] == 'win': raise unittest.SkipTest(...)`
     "test.test_threadsignals": (
         lambda p: p[:3] != "win",
