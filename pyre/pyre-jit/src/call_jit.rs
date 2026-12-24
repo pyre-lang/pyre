@@ -10584,12 +10584,7 @@ pub fn cranelift_resumedata_deopt(
     // owning driver from the guard descr, matching the blackhole path's
     // caller-supplied distinction, rather than guessing from this callback's
     // backend registration.
-    let novable = match rgd
-        .rd_loop_token_clt()
-        .and_then(|clt_any| {
-            clt_any.downcast_ref::<std::sync::Arc<majit_backend::CompiledLoopToken>>()
-        })
-        .and_then(|clt| clt.upgrade_loop_token())
+    let novable = match majit_backend::descr_owning_jct(rgd)
         .and_then(|token| token.outermost_jitdriver_index)
         .and_then(|idx| driver.meta_interp().jitdriver_has_vinfo(idx))
     {

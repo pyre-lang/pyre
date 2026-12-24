@@ -1,57 +1,53 @@
 //! llsupport/gcmap.py: GC bitmap allocation helpers.
 
 use crate::arch::WORD;
+use crate::regalloc::DataBlockWrapper;
 
-/// Two-word maps (`malloc_size == 2`) are 16 B. They are never freed
-/// (`Box::into_raw` leak), so mint them from reserved chunks instead
-/// of the 16-byte malloc class — one per guard on the compile path.
-const GCMAP16_WORDS: usize = 2;
-const GCMAP16_CHUNK: usize = 4096;
-
-struct Gcmap16Heap {
-    chunks: Vec<(*mut usize, usize)>,
-}
-
-unsafe impl Send for Gcmap16Heap {}
-unsafe impl Sync for Gcmap16Heap {}
-
-static GCMAP16_HEAP: std::sync::Mutex<Gcmap16Heap> =
-    std::sync::Mutex::new(Gcmap16Heap { chunks: Vec::new() });
-
-fn alloc_gcmap16() -> *mut usize {
-    let mut heap = GCMAP16_HEAP.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((base, used)) = heap.chunks.last_mut()
-        && *used + GCMAP16_WORDS <= GCMAP16_CHUNK * GCMAP16_WORDS
+/// `gcmap.py allocate_gcmap`: the map is part of the loop's data blocks, so
+/// `free_loop_and_bridges` frees it with the code. A frame that still names
+/// it has a guard of the loop in `jf_descr` or `jf_force_descr`, whose
+/// `rd_loop_token` keeps the loop.
+///
+/// Where `malloc_aligned` raises `MemoryError` upstream, the map is null and
+/// `MachineDataBlockWrapper.done` returns the error, before anything of the
+/// assembly is published.
+pub(crate) fn allocate_gcmap(
+    datablockwrapper: &DataBlockWrapper,
+    frame_depth: usize,
+    fixed_size: usize,
+) -> *mut usize {
+    #[cfg(not(target_arch = "wasm32"))]
     {
-        let p = unsafe { (*base).add(*used) };
-        *used += GCMAP16_WORDS;
+        let size = frame_depth + fixed_size;
+        let malloc_size = (size / WORD / 8 + 1) + 1;
+        let mut wrapper = datablockwrapper.borrow_mut();
+        let rawgcmap = match wrapper.malloc_aligned(WORD * malloc_size, WORD) {
+            Ok(addr) => addr as *mut usize,
+            Err(err) => {
+                wrapper.defer_error(err);
+                return std::ptr::null_mut();
+            }
+        };
+        // `compile_loop` / `compile_bridge` hold `AssemblerWriting::enter`
+        // here, as for `park_float_const`.
         unsafe {
-            p.write(1);
-            p.add(1).write(0);
+            rawgcmap.write(malloc_size - 1);
+            rawgcmap.add(1).write_bytes(0, malloc_size - 1);
         }
-        return p;
+        rawgcmap
     }
-    let layout = std::alloc::Layout::array::<usize>(GCMAP16_CHUNK * GCMAP16_WORDS)
-        .expect("16-byte gcmap chunk");
-    let base = unsafe { std::alloc::alloc_zeroed(layout) as *mut usize };
-    assert!(!base.is_null(), "16-byte gcmap chunk alloc failed");
-    heap.chunks.push((base, GCMAP16_WORDS));
-    unsafe {
-        base.write(1);
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (frame_depth, fixed_size, WORD);
+        match *datablockwrapper {}
     }
-    base
 }
 
-/// llsupport/gcmap.py allocate_gcmap.
-pub fn allocate_gcmap(frame_depth: usize, fixed_size: usize) -> *mut usize {
-    let size = frame_depth + fixed_size;
-    let malloc_size = (size / WORD / 8 + 1) + 1;
-    if malloc_size == GCMAP16_WORDS {
-        return alloc_gcmap16();
-    }
-    let mut gcmap = vec![0usize; malloc_size].into_boxed_slice();
-    gcmap[0] = malloc_size - 1;
-    Box::into_raw(gcmap) as *mut usize
+/// `BaseAssembler.gcmap_for_finish`: one word with bit 0 set, allocated once
+/// per cpu and never freed (`track_allocation=False`). A finished frame's
+/// `jf_descr` keeps no loop.
+pub(crate) fn gcmap_for_finish() -> &'static [usize; 2] {
+    Box::leak(Box::new([1, 1]))
 }
 
 #[expect(
@@ -66,5 +62,28 @@ pub fn gcmap_set_bit(gcmap: *mut usize, index: usize) {
     let bit_index = index % (WORD * 8);
     unsafe {
         *gcmap.add(1 + word_index) |= 1usize << bit_index;
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    use majit_backend::{AsmMemoryManager, MachineDataBlockWrapper};
+
+    use super::*;
+
+    /// The emission goes on with a null map, and `done` rejects the assembly.
+    #[test]
+    fn a_failed_map_allocation_is_returned_by_done() {
+        let manager = AsmMemoryManager::new_isolated(Arc::default());
+        let wrapper = Rc::new(RefCell::new(MachineDataBlockWrapper::new(manager)));
+        let gcmap = allocate_gcmap(&wrapper, 1 << 58, 0);
+        assert!(gcmap.is_null());
+        gcmap_set_bit(gcmap, 3);
+        assert!(wrapper.borrow_mut().done().is_err());
+        assert!(wrapper.borrow_mut().done().unwrap().is_empty());
     }
 }

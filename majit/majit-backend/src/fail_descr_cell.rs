@@ -1,8 +1,10 @@
-//! MiniMark type for a fail-descr cell whose payload is one `DescrRef`.
+//! MiniMark type for a fail-descr cell: one `DescrRef` and the descr's
+//! `rd_loop_token`.
 //!
 //! `llsupport/assembler.py get_gcref_from_faildescr`: a fail descr is a GC
 //! object. `compile.py ResumeGuardDescr._attrs_` traces `rd_numb` / `rd_consts`
-//! as ordinary GC fields. The payload address is the word baked into
+//! as ordinary GC fields, and `history.py AbstractFailDescr._attrs_` adds
+//! `rd_loop_token`. The payload address is the word baked into
 //! `jf_descr` (`FailDescrCell::thin_ptr`).
 use std::mem::size_of;
 use std::ptr;
@@ -16,17 +18,33 @@ const _: () = assert!(size_of::<DescrRef>() == 2 * size_of::<usize>());
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<DescrRef>() == 16);
 
-/// `TypeInfo` for a MiniMark fail-descr cell.
-///
-/// Payload is exactly one `DescrRef`. `custom_trace` walks
-/// `ResumeGuardDescr._attrs_` (`rd_numb` / `rd_consts`); the old-style
-/// finalizer drops the `DescrRef` from `GCBase.execute_finalizers`.
-pub fn fail_descr_cell_type_info() -> majit_gc::TypeInfo {
-    majit_gc::TypeInfo::with_custom_trace(size_of::<DescrRef>(), fail_descr_cell_custom_trace)
-        .with_old_style_finalizer_fn(fail_descr_cell_finalizer)
+/// Payload of a MiniMark fail-descr cell. `descr` comes first:
+/// `recover_fail_descr_cell` reads a `DescrRef` at the payload address.
+#[repr(C)]
+struct FailDescrPayload {
+    descr: DescrRef,
+    /// `compile.py record_loop_or_bridge` `descr.rd_loop_token = clt`: the
+    /// token's GC object (`clt_cell`), NULL for a descr upstream leaves
+    /// without one and for a token without a GC object.
+    rd_loop_token: GcRef,
 }
 
-/// Trace `rd_numb` and `rd_consts` the way `MetaInterp::walk_rd_numb_refs_rooting`
+const _: () = assert!(std::mem::offset_of!(FailDescrPayload, descr) == 0);
+
+/// `TypeInfo` for a MiniMark fail-descr cell.
+///
+/// `custom_trace` walks `ResumeGuardDescr._attrs_` (`rd_numb` / `rd_consts`)
+/// and `rd_loop_token`; the old-style finalizer drops the `DescrRef` from
+/// `GCBase.execute_finalizers`.
+pub fn fail_descr_cell_type_info() -> majit_gc::TypeInfo {
+    majit_gc::TypeInfo::with_custom_trace(
+        size_of::<FailDescrPayload>(),
+        fail_descr_cell_custom_trace,
+    )
+    .with_old_style_finalizer_fn(fail_descr_cell_finalizer)
+}
+
+/// Trace `rd_loop_token`, and `rd_numb` and `rd_consts` the way `MetaInterp::walk_rd_numb_refs_rooting`
 /// / `walk_rd_consts_refs_kind` visit descrs reached through CLT tracers.
 ///
 /// `compile.py ResumeGuardDescr._attrs_`.
@@ -35,8 +53,11 @@ unsafe fn fail_descr_cell_custom_trace(obj_addr: usize, f: &mut dyn FnMut(*mut G
         if *(obj_addr as *const usize) == 0 {
             return;
         }
-        let descr = &*(obj_addr as *const DescrRef);
-        let Some(fd) = descr.as_fail_descr() else {
+        let payload = obj_addr as *mut FailDescrPayload;
+        if !(*payload).rd_loop_token.is_null() {
+            f(ptr::addr_of_mut!((*payload).rd_loop_token));
+        }
+        let Some(fd) = (*payload).descr.as_fail_descr() else {
             return;
         };
         fd.visit_rd_numb(&mut |r: &mut GcRef| f(r as *mut GcRef));
@@ -52,25 +73,28 @@ unsafe fn fail_descr_cell_custom_trace(obj_addr: usize, f: &mut dyn FnMut(*mut G
 
 /// Release the payload `DescrRef` from `GCBase.execute_finalizers`.
 ///
-/// Upstream releases the descr by GC reachability. The descr owns Rust state
-/// whose last drop can run `CompiledLoopToken::drop` (`model.py
-/// CompiledLoopToken.__del__`, an old-style finalizer upstream), so the
-/// release runs from `GCBase.execute_finalizers`, not inside the sweep.
+/// Upstream releases the descr by GC reachability. The descr owns Rust state,
+/// so the release runs from `GCBase.execute_finalizers`, not inside the sweep.
 unsafe fn fail_descr_cell_finalizer(obj_addr: usize) {
     unsafe {
-        let d = ptr::read(obj_addr as *const DescrRef);
-        ptr::write_bytes(obj_addr as *mut u8, 0, size_of::<DescrRef>());
-        drop(d);
+        let payload = ptr::read(obj_addr as *const FailDescrPayload);
+        ptr::write_bytes(obj_addr as *mut u8, 0, size_of::<FailDescrPayload>());
+        drop(payload.descr);
     }
 }
 
-/// Write `descr` into the cell payload and return the `jf_descr` word.
+/// Write `descr` and its `rd_loop_token` into the cell payload and return
+/// the `jf_descr` word.
 ///
 /// # Safety
 /// `obj` is a live MiniMark payload of [`fail_descr_cell_type_info`].
-pub unsafe fn init_fail_descr_cell(obj: GcRef, descr: DescrRef) -> usize {
+pub unsafe fn init_fail_descr_cell(obj: GcRef, descr: DescrRef, rd_loop_token: GcRef) -> usize {
+    let payload = FailDescrPayload {
+        descr,
+        rd_loop_token,
+    };
     unsafe {
-        ptr::write(obj.0 as *mut DescrRef, descr);
+        ptr::write(obj.0 as *mut FailDescrPayload, payload);
     }
     obj.0
 }
@@ -81,13 +105,17 @@ pub unsafe fn init_fail_descr_cell(obj: GcRef, descr: DescrRef) -> usize {
 /// `rewrite.py GcRewriterAssembler.rewrite` appends each guard / FINISH
 /// descr gcref to the loop's gcref list and `assembler.py
 /// get_gcref_from_faildescr` names it from there; the list is traced by the
-/// loop's `gcreftracer.py` tracer. `Gc` is that shape: MiniMark cells
-/// rooted by a `GcTable` once [`Self::seal`] runs. `Host` is the
-/// collector-less descr (`GcLLDescr_boehm`): immortal-header host cells.
+/// loop's `gcreftracer.py` tracer. `Gc` is that shape: MiniMark cells, rooted
+/// from [`Self::seal`] until `CompiledLoopToken::append_gcreftracer` gives
+/// them a tracer object. `Host` is the collector-less descr
+/// (`GcLLDescr_boehm`): immortal-header host cells.
 pub enum FailDescrCells {
     Host(majit_ir::FailDescrStore),
     Gc {
         type_id: u32,
+        /// The compiled token's GC object, `rd_loop_token` of every resume
+        /// descr pushed here. NULL when the token has none.
+        clt_cell: GcRef,
         cells: Vec<GcRef>,
         table: Option<std::sync::Arc<majit_gc::GcTable>>,
         /// A cell allocation returned NULL, where `incminimark.py
@@ -104,11 +132,14 @@ impl Default for FailDescrCells {
 }
 
 impl FailDescrCells {
-    pub fn new(cell_type_id: Option<u32>, capacity: usize) -> Self {
+    /// `clt_cell` is `CompiledLoopToken::gc_cell` of the token this assembly
+    /// belongs to (`assembler.py` `self.current_clt`).
+    pub fn new(cell_type_id: Option<u32>, clt_cell: usize, capacity: usize) -> Self {
         match cell_type_id {
             None => Self::Host(majit_ir::FailDescrStore::with_capacity(capacity)),
             Some(t) => Self::Gc {
                 type_id: t,
+                clt_cell: GcRef(clt_cell),
                 cells: Vec::with_capacity(capacity),
                 table: None,
                 alloc_failed: false,
@@ -122,6 +153,22 @@ impl FailDescrCells {
     pub fn push(&mut self, descr: DescrRef) -> usize {
         self.push_with(
             descr,
+            None,
+            majit_gc::alloc_oldgen_typed,
+            majit_gc::gc_write_barrier_managed,
+        )
+    }
+
+    /// [`Self::push`] for an assembly that emits guards of several loops: the
+    /// cell names the token `descr` is already stamped with.
+    pub fn push_stamped(&mut self, descr: DescrRef) -> usize {
+        let owner = descr
+            .as_fail_descr()
+            .and_then(crate::descr_owning_clt)
+            .map(|clt| GcRef(clt.gc_cell()));
+        self.push_with(
+            descr,
+            owner,
             majit_gc::alloc_oldgen_typed,
             majit_gc::gc_write_barrier_managed,
         )
@@ -130,9 +177,10 @@ impl FailDescrCells {
     /// `gcreftracer.py make_framework_tracer`: allocate, fill the object,
     /// then `llop.gc_writebarrier(tr)`, with no GC from the allocation to
     /// the barrier.
-    fn push_with(
+    pub(crate) fn push_with(
         &mut self,
         descr: DescrRef,
+        owner: Option<GcRef>,
         alloc: impl FnOnce(u32, usize) -> GcRef,
         write_barrier: impl FnOnce(GcRef),
     ) -> usize {
@@ -140,6 +188,7 @@ impl FailDescrCells {
             Self::Host(s) => s.push(descr),
             Self::Gc {
                 type_id,
+                clt_cell,
                 cells,
                 table,
                 alloc_failed,
@@ -156,12 +205,19 @@ impl FailDescrCells {
                 // makes marking trace it again and the next minor forward its
                 // young children. The barrier does not root the cell: until
                 // `seal` it is safe only as long as no major starts.
-                let obj = alloc(*type_id, size_of::<DescrRef>());
+                let obj = alloc(*type_id, size_of::<FailDescrPayload>());
                 if obj.is_null() {
                     *alloc_failed = true;
                     return 0;
                 }
-                let addr = unsafe { init_fail_descr_cell(obj, descr) };
+                // `compile.py record_loop_or_bridge`:
+                // `if isinstance(descr, ResumeDescr): descr.rd_loop_token = clt`.
+                let rd_loop_token = if descr.is_resume_guard() || descr.is_resume_guard_copied() {
+                    owner.unwrap_or(*clt_cell)
+                } else {
+                    GcRef(0)
+                };
+                let addr = unsafe { init_fail_descr_cell(obj, descr, rd_loop_token) };
                 write_barrier(obj);
                 cells.push(obj);
                 addr
@@ -192,6 +248,15 @@ impl FailDescrCells {
         Ok(())
     }
 
+    /// The sealed cells as a gcref array; `None` for host cells and for an
+    /// assembly without exits.
+    pub(crate) fn table(&self) -> Option<&majit_gc::GcTable> {
+        match self {
+            Self::Gc { table, .. } => table.as_deref(),
+            Self::Host(_) => None,
+        }
+    }
+
     pub fn for_each_descr(&self, mut f: impl FnMut(&DescrRef)) {
         match self {
             Self::Host(s) => {
@@ -201,7 +266,7 @@ impl FailDescrCells {
             }
             Self::Gc { cells, .. } => {
                 for obj in cells {
-                    // Payload is live while `self` roots it.
+                    // The payload is live while the owning token is.
                     f(unsafe { &*(obj.0 as *const DescrRef) });
                 }
             }
@@ -249,6 +314,7 @@ mod tests {
         let gc = RefCell::new(gc);
         cells.push_with(
             descr,
+            None,
             |t, s| gc.borrow_mut().alloc_oldgen_typed(t, s),
             |obj| gc.borrow_mut().do_write_barrier(obj),
         )
@@ -260,9 +326,9 @@ mod tests {
         register_jitframe_gc_types(&mut gc);
         let cell_tid = gc.fail_descr_cell_type_id().expect("cell type id");
         let descr: DescrRef = make_finish_descr(0, vec![]);
-        let obj = gc.alloc_oldgen_typed(cell_tid, size_of::<DescrRef>());
+        let obj = gc.alloc_oldgen_typed(cell_tid, size_of::<FailDescrPayload>());
         assert!(!obj.is_null());
-        unsafe { init_fail_descr_cell(obj, descr.clone()) };
+        unsafe { init_fail_descr_cell(obj, descr.clone(), GcRef(0)) };
         assert_eq!(Arc::strong_count(&descr), 2);
 
         gc.do_collect_full();
@@ -279,9 +345,9 @@ mod tests {
         register_jitframe_gc_types(&mut gc);
         let cell_tid = gc.fail_descr_cell_type_id().expect("cell type id");
         let descr: DescrRef = make_finish_descr(0, vec![]);
-        let mut obj = gc.alloc_oldgen_typed(cell_tid, size_of::<DescrRef>());
+        let mut obj = gc.alloc_oldgen_typed(cell_tid, size_of::<FailDescrPayload>());
         assert!(!obj.is_null());
-        unsafe { init_fail_descr_cell(obj, descr.clone()) };
+        unsafe { init_fail_descr_cell(obj, descr.clone(), GcRef(0)) };
         unsafe { gc.roots.add(&mut obj) };
 
         gc.do_collect_full();
@@ -303,7 +369,7 @@ mod tests {
         let cell_tid = gc.fail_descr_cell_type_id().expect("cell type id");
         let descr_a: DescrRef = make_finish_descr(0, vec![]);
         let descr_b: DescrRef = make_finish_descr(1, vec![]);
-        let mut cells = FailDescrCells::new(Some(cell_tid), 2);
+        let mut cells = FailDescrCells::new(Some(cell_tid), 0, 2);
         let addr_a = push_on(&mut cells, &mut gc, descr_a.clone());
         let addr_b = push_on(&mut cells, &mut gc, descr_b.clone());
         cells.seal().expect("every cell was allocated");
@@ -343,7 +409,7 @@ mod tests {
         let visited = |obj: usize| unsafe { (*header_of(obj)).has_flag(GcFlags::GCFLAG_VISITED) };
         assert!(!visited(leaf.0), "the leaf must still be white");
 
-        let mut cells = FailDescrCells::new(Some(cell_tid), 1);
+        let mut cells = FailDescrCells::new(Some(cell_tid), 0, 1);
         let cell = push_on(&mut cells, &mut gc, descr.clone());
         cells.seal().expect("every cell was allocated");
         assert!(visited(cell), "the cell must be born black");
@@ -367,7 +433,7 @@ mod tests {
         let mut gc = MiniMarkGC::new();
         register_jitframe_gc_types(&mut gc);
         let cell_tid = gc.fail_descr_cell_type_id().expect("cell type id");
-        let mut cells = FailDescrCells::new(Some(cell_tid), 3);
+        let mut cells = FailDescrCells::new(Some(cell_tid), 0, 3);
         assert_ne!(
             push_on(&mut cells, &mut gc, make_finish_descr(0, vec![])),
             0
@@ -376,6 +442,7 @@ mod tests {
         let failed: DescrRef = make_finish_descr(1, vec![]);
         let word = cells.push_with(
             failed.clone(),
+            None,
             |_, _| GcRef(0),
             |_| panic!("no cell to barrier"),
         );
@@ -385,6 +452,7 @@ mod tests {
         let later: DescrRef = make_finish_descr(2, vec![]);
         let word = cells.push_with(
             later.clone(),
+            None,
             |_, _| panic!("allocation after a failure"),
             |_| panic!("no cell to barrier"),
         );
@@ -400,7 +468,7 @@ mod tests {
 
     #[test]
     fn fail_descr_cells_host_for_each_descr() {
-        let mut cells = FailDescrCells::new(None, 2);
+        let mut cells = FailDescrCells::new(None, 0, 2);
         let descr_a: DescrRef = make_finish_descr(0, vec![]);
         let descr_b: DescrRef = make_finish_descr(1, vec![]);
         cells.push(descr_a.clone());

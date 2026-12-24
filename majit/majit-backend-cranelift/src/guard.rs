@@ -60,10 +60,9 @@ pub struct RetainedConstPtr {
 // = cast_gcref_to_instance(...)` parity is now a pure
 // `Arc::from_raw` against the `FailDescrCell` wrapper baked at
 // codegen time (`majit_ir::recover_fail_descr_cell` in
-// `majit-ir/src/descr.rs`).  The strong refcount lives on
-// `CompiledLoop::fail_descr_cells` / `BridgeData::fail_descr_cells`
-// for the life of the CLT they belong to (`model.py
-// asmmemmgr_gcreftracers`, `llmodel.py free_loop_and_bridges`).
+// `majit-ir/src/descr.rs`).  The cells live as long as the CLT they
+// belong to (`model.py asmmemmgr_gcreftracers`, `llmodel.py
+// free_loop_and_bridges`).
 
 /// Compiled bridge data attached to a guard's fail descriptor.
 ///
@@ -88,11 +87,6 @@ pub struct BridgeData {
     /// pairs each GuardInfo with this vector; runtime identity is the
     /// `jf_descr` descr (`llmodel.py get_latest_descr`).
     pub fail_descrs: Box<[DescrRef]>,
-    /// The `FailDescrCells` this function's guards bake (see
-    /// `CompiledLoop::fail_descr_cells`).  Each cell pins the strong
-    /// refcount the JIT-baked `jf_descr` address relies on for
-    /// `Arc::from_raw` recovery (`majit_ir::recover_fail_descr_cell`).
-    pub fail_descr_cells: Arc<majit_backend::fail_descr_cell::FailDescrCells>,
     /// Number of input arguments the bridge expects.
     /// Set to parent guard's fail_arg count (not optimizer-reduced count)
     /// so execute_bridge passes all parent outputs and indices align.
@@ -112,13 +106,10 @@ pub struct BridgeData {
     /// invalidation flag (AtomicBool). Holding an Arc clone keeps the flag
     /// alive as long as the bridge exists.
     pub invalidated_arc: Option<Arc<std::sync::atomic::AtomicBool>>,
-    /// Per-loop `GcTable` whose base the bridge's machine code (which lives
-    /// in the global `JITModule`, outliving any single token) bakes in to
-    /// load reference constants. The bridge is attached to fail descrs in
-    /// several tokens; each holds an Arc clone so the table — and the slots
-    /// the baked base points at — stays alive and GC-walked as long as any
-    /// of them can dispatch to the bridge, not only while `original_token`
-    /// lives. `None` when the bridge has no reference constants.
+    /// The bridge's `GcTable`, whose base its machine code bakes in to load
+    /// reference constants. The original loop's CLT traces it; a merged
+    /// recompile reads the constants' current addresses from here. `None`
+    /// when the bridge has no reference constants.
     pub gc_table: Option<Arc<majit_gc::GcTable>>,
     /// Retained compile inputs for a merged recompile of this bridge.
     /// `None` when `merge_source_eligible` refused the trace.

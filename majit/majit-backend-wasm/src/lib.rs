@@ -783,10 +783,10 @@ fn guard_fail_args_advanced(
 
 use failguard::{
     CallAssemblerTarget, CompiledWasmLoop, LabelTarget, WasmFailDescr, WasmFrameData, descr_at,
-    ensure_ca_cell, fill_exit_cell, label_target, mark_gnf2_token, publish_entry_target,
-    publish_label_target, publish_token_target, target_from_entry, target_from_token,
-    token_ca_cells,
+    ensure_ca_cell, label_target, mark_gnf2_token, publish_entry_target, publish_label_target,
+    publish_token_target, target_from_entry, target_from_token, token_ca_cells,
 };
+use majit_backend::fail_descr_cell::FailDescrCells;
 use majit_backend::{AsmInfo, BackendError, DeadFrame, JitCellToken};
 use majit_gc::GcAllocator;
 use majit_ir::{CompileArena, FailDescr, GcRef, InputArgRc, Op, OpRc, Value};
@@ -3057,71 +3057,14 @@ fn frame_info_ptr(token: &JitCellToken) -> *const majit_backend::jitframe::JitFr
 /// marked bit, so marking those indices exposes each home's `GcRef` (the high
 /// word stays unmarked). Returns `[data_word_count, word0, ...]` in `usize`
 /// words (GCMAP array layout: `gcmap[0]` = number of data words).
-fn leak_home_gcmap(
+fn park_home_gcmap(
     own: &mut release::LoopAsmResources,
     frame: codegen::FrameGeometry,
     used_ordinary: usize,
     used_labels: usize,
 ) -> usize {
-    own.park_gcmap(codegen::build_home_gcmap(frame, used_ordinary, used_labels))
-}
-
-/// Bitwise union of two GCMAP arrays (`[n, word0, ...]`).
-///
-/// Ordinary homes and LABEL captures grow independently, so two live maps
-/// can be incomparable: a retained bridge may mark more LABEL bits while a
-/// re-emitted owner marks more ordinary bits. Returning either pointer
-/// unmarks the other region. `None` of either argument is treated as empty.
-/// When one already covers the other the covered pointer is returned so a
-/// comparable publish does not leak.
-pub extern "C" fn wasm_jit_union_gcmap(old: i64, new: i64) -> i64 {
-    let old_ptr = old as usize as *const usize;
-    let new_ptr = new as usize as *const usize;
-    if old_ptr.is_null() {
-        return new;
-    }
-    if new_ptr.is_null() {
-        return old;
-    }
-    unsafe {
-        let n_old = *old_ptr;
-        let n_new = *new_ptr;
-        let n_overlap = n_old.min(n_new);
-        let mut old_extra = false;
-        let mut new_extra = false;
-        for i in 0..n_overlap {
-            let o = *old_ptr.add(1 + i);
-            let n = *new_ptr.add(1 + i);
-            old_extra |= o & !n != 0;
-            new_extra |= n & !o != 0;
-        }
-        for i in n_overlap..n_old {
-            old_extra |= *old_ptr.add(1 + i) != 0;
-        }
-        for i in n_overlap..n_new {
-            new_extra |= *new_ptr.add(1 + i) != 0;
-        }
-        if !old_extra {
-            return new;
-        }
-        if !new_extra {
-            return old;
-        }
-        let n = n_old.max(n_new);
-        let mut buf = vec![0usize; 1 + n];
-        buf[0] = n;
-        for i in 0..n_old {
-            buf[1 + i] |= *old_ptr.add(1 + i);
-        }
-        for i in 0..n_new {
-            buf[1 + i] |= *new_ptr.add(1 + i);
-        }
-        // Runtime union. The two inputs are compile-time maps owned by the
-        // loop's asm blocks. This result is stored into `jf_gcmap` while the
-        // trace is running; `allocate_gcmap` likewise hands the caller a
-        // leaked pointer with no second owner.
-        Box::into_raw(buf.into_boxed_slice()) as *mut usize as i64
-    }
+    let map = codegen::build_home_gcmap(frame, used_ordinary, used_labels);
+    release::park_gcmap(own as *mut _ as usize, map)
 }
 
 /// `__indirect_function_table` slot of `call_jit::wasm_ca_resume_deopt`,
@@ -3837,30 +3780,24 @@ impl WasmBackend {
     ) -> (Vec<Op>, Vec<OpRc>, Option<Arc<majit_gc::GcTable>>) {
         crate::rewrite_ops_for_gc(ops, arena)
     }
-    /// `x86/assembler.py` `gcreftracers.append(tracer)` — keep the
-    /// per-loop table alive for as long as the compiled trace that bakes its
-    /// base address. `LIVE_GC_TABLES` holds only a `Weak`, so this strong
-    /// reference is what keeps the slots rooted and forwardable.
-    /// `assembler.py gcreftracers.append(tracer)`: pin the metainterp descr
-    /// Arcs this compiled code's guards dereference onto the owning
-    /// `CompiledLoopToken.asmmemmgr_gcreftracers` (`model.py`), the same
-    /// `Vec<DescrRef>` tracer shape cranelift registers.  The frontend
+    /// `assembler.py gcreftracers.append(tracer)`: the cells this code's
+    /// exits store in `jf_descr` live as long as the owning
+    /// `CompiledLoopToken.asmmemmgr_gcreftracers` (`model.py`). The frontend
     /// keeps no per-bridge record (`compile.py send_bridge_to_backend`), so
-    /// this tracer is where the GC root walker reaches a bridge guard's
-    /// `rd_consts`, and what keeps the descr alive for the token's lifetime.
-    fn register_meta_descrs(token: &JitCellToken, descrs: &[Arc<WasmFailDescr>]) {
+    /// this is also where the GC reaches a bridge guard's `rd_consts`. A
+    /// frame that still names a cell keeps it after the token is gone.
+    fn register_exit_cells(token: &JitCellToken, cells: FailDescrCells) {
         if let Some(clt) = token.compiled_loop_token() {
-            let meta: Vec<majit_ir::descr::DescrRef> =
-                descrs.iter().filter_map(|d| d.meta_descr.clone()).collect();
-            let tracer: Arc<dyn std::any::Any + Send + Sync> = Arc::new(meta);
-            clt.asmmemmgr_gcreftracers.lock().push(tracer);
+            clt.append_gcreftracer(Arc::new(cells));
         }
     }
 
+    /// `x86/assembler.py` `gcreftracers.append(tracer)` — keep the
+    /// per-loop table alive for as long as the compiled trace that bakes its
+    /// base address, and let the token's GC object trace the slots.
     fn register_gc_table(token: &JitCellToken, table: Arc<majit_gc::GcTable>) {
         if let Some(clt) = token.compiled_loop_token() {
-            let tracer: Arc<dyn std::any::Any + Send + Sync> = table.clone();
-            clt.asmmemmgr_gcreftracers.lock().push(tracer);
+            clt.append_gcreftracer(table.clone());
         }
         // `gcreftracer.py` `llop.gc_writebarrier(tr)`: the table enters
         // this MiniMark's remembered set for one minor.
@@ -4487,7 +4424,7 @@ impl WasmBackend {
         asm_resources.exit_cells = Some(std::sync::Arc::clone(&self.exit_cells));
         asm_resources.bridge_cells.extend(_fresh_cells);
         inputs.ca.exit_table_base = asm_resources.alloc_exit_table(merged_guard_count) as u32;
-        inputs.ca.gcmap_sink = &mut asm_resources as *mut _ as usize;
+        inputs.ca.resources_sink = &mut asm_resources as *mut _ as usize;
         // The module still running has the back-edge check. This
         // replacement is what that check tail-calls, so its jump is a
         // plain `br`, matching the jump left by `patch_jump_for_descr`.
@@ -4579,7 +4516,6 @@ impl WasmBackend {
                     fail_locs: g.fail_locs.clone(),
                     is_finish: g.is_finish,
                     force_locs: inputs.frame.force_locs_for(&g.fail_locs),
-                    force_gcmap_ptr: g.exit_gcmap_ptr,
                     bridge_cell: g.bridge_cell,
                     fail_arg_advanced: previous
                         .as_ref()
@@ -4618,6 +4554,14 @@ impl WasmBackend {
                 })
             })
             .collect();
+
+        let exit_cells = publish_exit_slots(
+            token,
+            &mut asm_resources,
+            &guard_exits,
+            &descrs,
+            &inputs.ca.attached,
+        )?;
 
         // When the LABEL-capture tail grows, do not replace the live
         // handle in place. Cross-loop and entry bridges on other tokens
@@ -4672,7 +4616,7 @@ impl WasmBackend {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let _ = (wasm_bytes, labels_grew, resume_generation);
+            let _ = (wasm_bytes, labels_grew, resume_generation, exit_cells);
             return Err(BackendError::Unsupported(
                 "wasm backend: no host replacement binding".into(),
             ));
@@ -4693,12 +4637,6 @@ impl WasmBackend {
         if install_handle != 0 && install_handle != old_handle {
             asm_resources.table_slots.push(install_handle);
         }
-        publish_exit_slots(
-            &mut asm_resources,
-            &guard_exits,
-            &descrs,
-            &inputs.ca.attached,
-        );
         // Keep still-standalone bridge descriptors after the rebuilt merged
         // prefix. Adding regions grows that prefix.
         let old_guard_count = compiled.num_guard_cells.get();
@@ -4706,7 +4644,7 @@ impl WasmBackend {
         let mut replacement_descrs = descrs.clone();
         replacement_descrs.extend(chained_descrs);
         *compiled.fail_descrs.borrow_mut() = replacement_descrs;
-        Self::register_meta_descrs(token, &descrs);
+        Self::register_exit_cells(token, exit_cells);
         let old_homes = compiled.num_ref_homes.get();
         let old_labels = compiled.used_label_homes.get();
         let widened = merged_ref_homes.max(old_homes);
@@ -4729,7 +4667,7 @@ impl WasmBackend {
         compiled.num_guard_cells.set(guard_exits.len());
         compiled.num_ref_homes.set(widened);
         compiled.used_label_homes.set(widened_labels);
-        compiled.home_gcmap_ptr.set(leak_home_gcmap(
+        compiled.home_gcmap_ptr.set(park_home_gcmap(
             &mut asm_resources,
             inputs.frame,
             widened,
@@ -5211,7 +5149,7 @@ fn exit_arg_word(frame_ptr: usize, fail_descr: &WasmFailDescr, index: usize) -> 
 /// `get_*_value` / `grab_exc_value` Backend path the host's outermost deopt
 /// handling uses, so the in-guest deopt completes identically.
 ///
-/// `jf_descr` is the failing guard's [`failguard::FailDescrCell`]. The exit
+/// `jf_descr` is the failing guard's fail-descr cell. The exit
 /// may belong to a bridge chained past the source loop; the pointer names
 /// that descr. `_compiled_ptr` stays in the trace ABI and is not consulted.
 pub fn dead_frame_from_ran_frame(_compiled_ptr: usize, frame_ptr: usize) -> DeadFrame {
@@ -5247,24 +5185,18 @@ fn decoded_force_word(frame_ptr: usize, fail_descr: &WasmFailDescr, index: usize
     // `emit_force_arm` publishes a Ref as `home_offset * 2 + 1`
     // (bit 0) so the value is read out of the traced home a
     // collection inside the bracketed call forwards. A non-null
-    // ConstPtr has no home; it is published as `table_addr | 3`
-    // (bits 0 and 1) so this path reloads the forwarded GC-table
-    // slot. A literal is even (Ref pointers are 8-aligned; a
-    // null and a non-Ref argument are published as themselves).
-    if fail_descr.fail_arg_types.get(index) == Some(&majit_ir::Type::Ref) && word & 1 == 1 {
-        let addr = if word & 2 == 2 {
-            (word & !3) as usize
-        } else {
-            frame_ptr + (word >> 1) as usize
-        };
-        if word & 2 == 2 && std::mem::size_of::<majit_ir::GcRef>() == 4 {
-            unsafe { i64::from(*(addr as *const u32)) }
-        } else {
-            unsafe { *(addr as *const i64) }
-        }
-    } else {
-        word
+    // ConstPtr has no home; it is published as `slot_addr | 3` of
+    // the loop's GC table, whose slot the collector forwards.
+    // Anything else is a literal: Ref pointers are 8-aligned, and a
+    // null and a non-Ref argument are published as themselves.
+    if fail_descr.fail_arg_types.get(index) != Some(&majit_ir::Type::Ref) || word & 1 == 0 {
+        return word;
     }
+    if word & 2 == 0 {
+        return unsafe { *((frame_ptr + (word >> 1) as usize) as *const i64) };
+    }
+    // SAFETY: the descr of the armed frame keeps the loop and its table.
+    unsafe { (*((word & !3) as usize as *const GcRef)).0 as i64 }
 }
 
 /// Reconstruct a [`DeadFrame`] for a frame a FORCE interrupted while its call
@@ -5286,24 +5218,38 @@ fn dead_frame_from_forced_frame(frame_ptr: usize, fail_descr: Arc<WasmFailDescr>
     ))
 }
 
+/// Allocate a fail-descr cell for each exit and write the
+/// `[descr_cell, gcmap]` pairs the module loads.
+///
+/// `assembler.py get_gcref_from_faildescr`: under a collector the cell is a
+/// GC object the returned value roots; without one it is a host cell. An
+/// attached FINISH descr uses the cpu's own cell. The caller registers the
+/// cells once the emission is accepted; an error means nothing may run.
+/// `token` is the loop the exits belong to (`compile.py
+/// record_loop_or_bridge` `descr.rd_loop_token`).
 fn publish_exit_slots(
+    token: &JitCellToken,
     resources: &mut release::LoopAsmResources,
     guards: &[codegen::GuardExit],
     descrs: &[Arc<WasmFailDescr>],
     attached: &majit_backend::AttachedDescrPtrs,
-) {
+) -> Result<FailDescrCells, BackendError> {
+    let cell_type_id = with_wasm_active_gc(|gc| gc.fail_descr_cell_type_id()).flatten();
+    let clt_cell = token.compiled_loop_token_expect().gc_cell();
+    let mut cells = FailDescrCells::new(cell_type_id, clt_cell, guards.len());
     for (index, (guard, descr)) in guards.iter().zip(descrs).enumerate() {
-        fill_exit_cell(guard.descr_cell, Arc::clone(descr));
-        let cell = if guard.is_finish {
-            failguard::attached_finish_exit_index(attached, &guard.meta_descr)
-                .map(|exit| failguard::finish_cell_ptr(attached, exit))
-                .filter(|cell| *cell != 0)
-                .unwrap_or(guard.descr_cell)
-        } else {
-            guard.descr_cell
-        };
+        let attached_cell = guard
+            .is_finish
+            .then(|| failguard::attached_finish_exit_index(attached, &guard.meta_descr))
+            .flatten()
+            .map(|exit| failguard::finish_cell_ptr(attached, exit))
+            .filter(|cell| *cell != 0);
+        let cell = attached_cell.unwrap_or_else(|| cells.push(Arc::clone(descr) as _));
         resources.write_exit_slot(index, cell, guard.exit_gcmap_ptr);
     }
+    cells.seal()?;
+    token.compiled_loop_token_expect().reserve_gcreftracers()?;
+    Ok(cells)
 }
 
 fn wasm_frame_data(frame: &DeadFrame) -> &WasmFrameData {
@@ -5540,6 +5486,10 @@ impl majit_backend::Backend for WasmBackend {
         if let Some(clt) = token.compiled_loop_token() {
             majit_backend::record_compiled_loop_token(&self.cpu_tracker, &clt);
         }
+        token.ensure_clt_cell(
+            with_wasm_active_gc(|gc| gc.clt_cell_type_id()).flatten(),
+            with_wasm_active_gc(|gc| gc.gcref_tracer_type_id()).flatten(),
+        )?;
         let arena = CompileArena::new();
         let mut ops_owned: Vec<Op> = normalize_ops_for_codegen(inputargs, ops, &arena);
         codegen::materialize_unbound_label_args(inputargs, &mut ops_owned, &arena);
@@ -5655,16 +5605,12 @@ impl majit_backend::Backend for WasmBackend {
         // index on wasm32; taking it here keeps the function in the table.
         let alloc = alloc_helpers();
         let wb = wasm_write_barrier_helpers();
-        // Each exit stores its `FailDescrCell` in `jf_descr`. The cell lives
-        // in this loop's `LoopAsmResources`, so a chained module names its
-        // own descr without a global index.
+        // Each exit stores the address of its fail-descr cell in `jf_descr`,
+        // so a chained module names its own descr without a global index.
         let guard_exit_count = codegen::guard_exit_count(inputargs, ops);
         let fail_index_base = 0u32;
         let (bridge_cells_base, bridge_cells_owner) = codegen::alloc_bridge_cells(guard_exit_count);
         let bridge_param_dispatch = bridge_param_dispatch_for(guard_exit_count);
-        // assembler.py keeps `_finish_gcmap` with the compiled loop. The
-        // module leaks the map from its own RefHomes / LABEL captures after
-        // those stores, matching a safepoint write.
         let used_label_homes = codegen::label_ref_capture_slots(inputargs, ops);
         let mut module_inputs = codegen::ModuleBuildInputs {
             inputargs: inputargs.iter().cloned().collect(),
@@ -5733,7 +5679,7 @@ impl majit_backend::Backend for WasmBackend {
         let mut asm_resources = release::LoopAsmResources::default();
         asm_resources.exit_cells = Some(std::sync::Arc::clone(&self.exit_cells));
         module_inputs.ca.exit_table_base = asm_resources.alloc_exit_table(guard_exit_count) as u32;
-        module_inputs.ca.gcmap_sink = &mut asm_resources as *mut _ as usize;
+        module_inputs.ca.resources_sink = &mut asm_resources as *mut _ as usize;
         // `runner.rs` captures `AttachedDescrPtrs` at `compile_loop` entry.
         module_inputs.ca.attached = self.exit_cells.descr_ptrs();
         let resume_entry = Box::new(failguard::ResumeEntry::new());
@@ -5753,7 +5699,7 @@ impl majit_backend::Backend for WasmBackend {
                 }
             };
         let home_gcmap_ptr =
-            leak_home_gcmap(&mut asm_resources, frame, num_ref_homes, used_label_homes);
+            park_home_gcmap(&mut asm_resources, frame, num_ref_homes, used_label_homes);
 
         // Build fail descriptors
         let fail_descrs: Vec<Arc<WasmFailDescr>> = guard_exits
@@ -5766,7 +5712,6 @@ impl majit_backend::Backend for WasmBackend {
                     fail_locs: g.fail_locs.clone(),
                     is_finish: g.is_finish,
                     force_locs: frame.force_locs_for(&g.fail_locs),
-                    force_gcmap_ptr: g.exit_gcmap_ptr,
                     bridge_cell: g.bridge_cell,
                     fail_arg_advanced: Vec::new(),
                     trace_ref_homes: 0,
@@ -5777,6 +5722,17 @@ impl majit_backend::Backend for WasmBackend {
                 })
             })
             .collect();
+        let exit_cells = publish_exit_slots(
+            token,
+            &mut asm_resources,
+            &guard_exits,
+            &fail_descrs,
+            &module_inputs.ca.attached,
+        )
+        .inspect_err(|err| {
+            record_last_compile_err(err);
+            record_compile_loop_error(err);
+        })?;
         if let Some(table) = gc_table {
             Self::register_gc_table(token, table);
         }
@@ -5885,24 +5841,14 @@ impl majit_backend::Backend for WasmBackend {
         if func_handle != 0 {
             asm_resources.table_slots.push(func_handle);
         }
-        publish_exit_slots(
-            &mut asm_resources,
-            &guard_exits,
-            &fail_descrs,
-            &module_inputs.ca.attached,
-        );
         if let Some(cells) = bridge_cells_owner {
             asm_resources.bridge_cells.push(cells);
         }
-        module_inputs.ca.gcmap_sink = 0;
+        module_inputs.ca.resources_sink = 0;
         release::push_resources(token, asm_resources);
         // Per-guard, per-fail-arg induction-advance flags for
         // `compile_bridge`'s livelock check (see `guard_fail_args_advanced`).
         let guard_fail_arg_advanced = guard_fail_args_advanced(ops, &guard_exits);
-        // `assembler.py` keeps `_finish_gcmap` with the compiled loop.  A
-        // GUARD_NOT_FORCED_2 frame can be reached through a virtualizable token
-        // after the host deadframe wrapper has returned, so this map cannot be
-        // scoped to one `execute_token` call.
 
         let compiled = CompiledWasmLoop {
             token_number: token.identity_key(),
@@ -5912,8 +5858,8 @@ impl majit_backend::Backend for WasmBackend {
             resume_entry,
             #[cfg(any(target_arch = "wasm32", test))]
             pending_wasm_bytes: std::cell::RefCell::new(defer_host_compile.then_some(wasm_bytes)),
+            #[cfg(target_arch = "wasm32")]
             compiled_loop_token: token.compiled_loop_token_expect(),
-            descrs_registered: std::cell::Cell::new(false),
             fail_descrs: std::cell::RefCell::new(fail_descrs),
             num_inputs: inputargs.len(),
             max_output_slots,
@@ -5957,7 +5903,7 @@ impl majit_backend::Backend for WasmBackend {
             .get()
             .and_then(|compiled| compiled.downcast_ref::<CompiledWasmLoop>())
             .expect("newly compiled wasm loop is missing");
-        compiled.register_descrs_once();
+        Self::register_exit_cells(token, exit_cells);
         compiled
             .resume_entry
             .slot
@@ -6857,7 +6803,7 @@ impl majit_backend::Backend for WasmBackend {
         module_inputs.ca.realloc_fn_ptr = wasm_realloc_frame as *const () as usize as i64;
         module_inputs.ca.frame_depth_items = required_items;
         module_inputs.ca.exit_table_base = asm_resources.alloc_exit_table(guard_exit_count) as u32;
-        module_inputs.ca.gcmap_sink = &mut asm_resources as *mut _ as usize;
+        module_inputs.ca.resources_sink = &mut asm_resources as *mut _ as usize;
         // `runner.rs` captures `AttachedDescrPtrs` at `compile_bridge` entry.
         module_inputs.ca.attached = self.exit_cells.descr_ptrs();
         let (wasm_bytes, guard_exits, _num_ref_homes, _used_labels) =
@@ -6889,7 +6835,6 @@ impl majit_backend::Backend for WasmBackend {
                     fail_locs: g.fail_locs.clone(),
                     is_finish: g.is_finish,
                     force_locs: source_frame.force_locs_for(&g.fail_locs),
-                    force_gcmap_ptr: g.exit_gcmap_ptr,
                     bridge_cell: g.bridge_cell,
                     fail_arg_advanced: bridge_advanced.get(index).cloned().unwrap_or_default(),
                     trace_ref_homes: bridge_ref_floor,
@@ -6900,6 +6845,14 @@ impl majit_backend::Backend for WasmBackend {
                 })
             })
             .collect();
+        let exit_cells = publish_exit_slots(
+            original_token,
+            &mut asm_resources,
+            &guard_exits,
+            &bridge_descrs,
+            &module_inputs.ca.attached,
+        )
+        .inspect_err(record_last_compile_err)?;
         // Register the bridge module into the shared table, then publish its
         // descrs and flip the source guard's cell. Order matters: the descrs
         // must be resolvable (appended) before the cell makes the guard dispatch
@@ -6932,16 +6885,10 @@ impl majit_backend::Backend for WasmBackend {
                 .lock()
                 .update_frame_depth(baseofs, required_items as i64);
         }
-        // The host accepted the bridge. Only now publish its global exit
-        // descriptors and attach their resume-data tracer to the source CLT;
-        // a rejected module can never execute and must retain neither.
-        publish_exit_slots(
-            &mut asm_resources,
-            &guard_exits,
-            &bridge_descrs,
-            &module_inputs.ca.attached,
-        );
-        Self::register_meta_descrs(original_token, &bridge_descrs);
+        // The host accepted the bridge. Only now attach its exit cells to the
+        // source CLT; a rejected module can never execute and must not
+        // retain them.
+        Self::register_exit_cells(original_token, exit_cells);
         // Only a bridge that survived the decline above gets its reference
         // constants rooted. The table is attached to the long-lived original
         // loop token, so rooting a rejected bridge's table would keep its
@@ -7603,7 +7550,6 @@ mod tests {
             fail_locs,
             is_finish: false,
             force_locs,
-            force_gcmap_ptr: 0,
             bridge_cell: 0,
             fail_arg_advanced: Vec::new(),
             trace_ref_homes: 0,
@@ -7821,9 +7767,9 @@ mod tests {
     #[test]
     fn a_freed_pending_slot_is_not_dereferenced_on_drain() {
         let token = std::sync::Arc::new(JitCellToken::new(9_910_077));
-        let clt = std::sync::Arc::new(majit_backend::CompiledLoopToken::new(token.number()));
-        clt.set_loop_token_wref(std::sync::Arc::downgrade(&token));
-        token.set_compiled_loop_token(Some(clt));
+        token
+            .compiled_loop_token_expect()
+            .set_loop_token_wref(std::sync::Arc::downgrade(&token));
 
         let mut resources = release::LoopAsmResources::default();
         let (slot, _counter) = resources.alloc_pending_inline(PendingInline {
@@ -7865,8 +7811,9 @@ mod tests {
     }
 
     /// `llmodel.py` `free_loop_and_bridges`: a loop and its bridge drop their
-    /// table slot, bridge-cell reservation, label target and call-assembler
-    /// entry. The next compile reuses the slot id instead of growing it.
+    /// table slot, bridge-cell reservation, exit words, label target and
+    /// call-assembler entry. Its gcmaps go with the other resources. The next
+    /// compile reuses the slot id instead of growing it.
     #[test]
     fn free_loop_releases_slot_cells_and_registries() {
         let _compile_guard = failguard::lock_cpu();
@@ -7950,12 +7897,22 @@ mod tests {
         let clt = token.compiled_loop_token_expect();
         let owned = clt.asmmemmgr_blocks.lock().len();
         assert!(owned >= 1, "loop resources sit on asmmemmgr_blocks");
-        let gcmaps_owned = clt.asmmemmgr_blocks.lock().iter().any(|block| {
-            block
-                .downcast_ref::<release::LoopAsmResources>()
-                .is_some_and(|resources| !resources.gcmaps.is_empty())
-        });
-        assert!(gcmaps_owned, "gcmap is owned by the token, not leaked");
+        assert!(
+            clt.asmmemmgr_blocks.lock().iter().any(|block| {
+                block
+                    .downcast_ref::<release::LoopAsmResources>()
+                    .is_some_and(|resources| resources.exit_table.is_some())
+            }),
+            "exit words are owned by the token"
+        );
+        assert!(
+            clt.asmmemmgr_gcreftracers.lock().iter().any(|tracer| {
+                tracer
+                    .downcast_ref::<FailDescrCells>()
+                    .is_some_and(|cells| !cells.is_empty())
+            }),
+            "exit cells are owned by the token"
+        );
         drop(clt);
 
         backend.free_loop(&token);
@@ -7968,6 +7925,14 @@ mod tests {
                 .lock()
                 .is_empty(),
             "free_loop_and_bridges dropped the asm blocks"
+        );
+        assert!(
+            token
+                .compiled_loop_token_expect()
+                .asmmemmgr_gcreftracers
+                .lock()
+                .is_empty(),
+            "free_loop_and_bridges dropped the exit cells"
         );
         drop(token);
 
@@ -8002,17 +7967,12 @@ mod tests {
             .expect("second loop compiles");
         assert!(failguard::label_target(&label_kept).is_none());
         assert!(
-            token2
+            !token2
                 .compiled_loop_token_expect()
                 .asmmemmgr_blocks
                 .lock()
-                .iter()
-                .any(|block| {
-                    block
-                        .downcast_ref::<release::LoopAsmResources>()
-                        .is_some_and(|resources| !resources.gcmaps.is_empty())
-                }),
-            "second compile owns a fresh gcmap"
+                .is_empty(),
+            "second compile owns fresh asm blocks"
         );
     }
 
@@ -8253,55 +8213,6 @@ mod tests {
             !gcmap_marks(&narrow, idx(129)),
             "reserved unused label slot"
         );
-    }
-
-    #[test]
-    fn union_gcmap_covers_incomparable_ordinary_and_label_maps() {
-        let _compile_guard = failguard::lock_cpu();
-        let frame = codegen::FrameGeometry::compact(16, 128 + 2, 2, 0);
-        let owner = codegen::build_home_gcmap(frame, 8, 0);
-        let bridge = codegen::build_home_gcmap(frame, 3, 2);
-        let union = wasm_jit_union_gcmap(
-            owner.as_ptr() as usize as i64,
-            bridge.as_ptr() as usize as i64,
-        ) as usize as *const usize;
-        assert!(!union.is_null());
-        let n = unsafe { *union };
-        let words = unsafe { std::slice::from_raw_parts(union, 1 + n) };
-        let sign = std::mem::size_of::<isize>();
-        let idx = |h: usize| (frame.home_slot_base as usize + h * 8) / sign;
-        for h in 0..8 {
-            assert!(gcmap_marks(words, idx(h)), "owner ordinary home {h}");
-        }
-        assert!(gcmap_marks(words, idx(128)), "bridge label 0");
-        assert!(gcmap_marks(words, idx(129)), "bridge label 1");
-        assert_eq!(
-            wasm_jit_union_gcmap(union as usize as i64, owner.as_ptr() as usize as i64),
-            union as usize as i64,
-            "owner is a subset of the union"
-        );
-    }
-
-    #[test]
-    fn union_gcmap_keeps_bits_past_sixty_four_words() {
-        let _compile_guard = failguard::lock_cpu();
-        // value_slots=16, 4200 homes: last signed index is past 64 data words
-        // on a 64-bit host (`build_home_gcmap` word count).
-        let frame = codegen::FrameGeometry::compact(16, 4200, 2, 0);
-        let owner = codegen::build_home_gcmap(frame, 4100, 0);
-        let bridge = codegen::build_home_gcmap(frame, 3, 2);
-        assert!(owner[0] > 64, "fixture must exceed the old 64-word cap");
-        let union = wasm_jit_union_gcmap(
-            owner.as_ptr() as usize as i64,
-            bridge.as_ptr() as usize as i64,
-        ) as usize as *const usize;
-        let n = unsafe { *union };
-        let words = unsafe { std::slice::from_raw_parts(union, 1 + n) };
-        let sign = std::mem::size_of::<isize>();
-        let idx = |h: usize| (frame.home_slot_base as usize + h * 8) / sign;
-        assert!(gcmap_marks(words, idx(4099)), "high ordinary home");
-        assert!(gcmap_marks(words, idx(4198)), "bridge label 0");
-        assert!(gcmap_marks(words, idx(4199)), "bridge label 1");
     }
 
     #[test]
@@ -9506,5 +9417,324 @@ mod tests {
             item0, young_before,
             "young home not forwarded: frame was not in the remembered set"
         );
+    }
+
+    /// Word pair the exit `index` of the token's first emission stores in
+    /// `jf_descr` and `jf_gcmap`.
+    fn exit_pair(token: &JitCellToken, index: usize) -> (usize, usize) {
+        let clt = token.compiled_loop_token_expect();
+        let blocks = clt.asmmemmgr_blocks.lock();
+        let table = blocks
+            .iter()
+            .filter_map(|block| block.downcast_ref::<release::LoopAsmResources>())
+            .find_map(|resources| resources.exit_table.as_ref())
+            .expect("the emission has an exit table");
+        (table[index * 2], table[index * 2 + 1])
+    }
+
+    /// Three majors: one may finish a cycle already in progress, one runs
+    /// the cell's old-style finalizer, one frees the finalized block.
+    fn collect_majors() {
+        for _ in 0..3 {
+            majit_gc::collect_full();
+        }
+    }
+
+    const REF_MARK: u64 = 0xA11C_E701;
+    const CONST_MARK: u64 = 0xC057_0002;
+
+    fn young_payload(payload_tid: u32, mark: u64) -> GcRef {
+        let obj = with_wasm_active_gc_mut(|gc| gc.alloc_nursery_typed(payload_tid, 16))
+            .expect("active wasm MiniMark");
+        assert!(!obj.is_null());
+        unsafe { *(obj.0 as *mut u64) = mark };
+        obj
+    }
+
+    /// A backend over a MiniMark that traces jitframes, the JITFRAME type id
+    /// and a 16-byte leaf type id.
+    fn collector_backend() -> (WasmBackend, u32, u32) {
+        let mut gc = MiniMarkGC::new();
+        let jf_tid = majit_backend::jitframe::register_jitframe_gc_types(&mut gc);
+        let payload_tid = gc.register_type(TypeInfo::simple(16));
+        let backend = WasmBackend::new();
+        backend.set_gc_allocator(Box::new(gc));
+        (backend, jf_tid, payload_tid)
+    }
+
+    /// Zeroed old-generation JITFRAME for `token`'s geometry.
+    fn exited_frame(
+        token: &JitCellToken,
+        jf_tid: u32,
+    ) -> (
+        *mut majit_backend::jitframe::JitFrame,
+        codegen::FrameGeometry,
+    ) {
+        use majit_backend::jitframe::JitFrame;
+        let frame = compiled_wasm_loop(token).expect("compiled loop").frame;
+        let depth = frame.signed_item_count();
+        let size = JitFrame::alloc_size(depth);
+        let jf = majit_gc::alloc_oldgen_typed(jf_tid, size).0 as *mut JitFrame;
+        assert!(!jf.is_null());
+        unsafe {
+            std::ptr::write_bytes(jf as *mut u8, 0, size);
+            JitFrame::init(jf, std::ptr::null(), depth);
+        }
+        (jf, frame)
+    }
+
+    unsafe fn write_frame_word(
+        jf: *mut majit_backend::jitframe::JitFrame,
+        byte_ofs: u64,
+        word: i64,
+    ) {
+        let items = jf as usize + majit_backend::jitframe::FIRST_ITEM_OFFSET;
+        unsafe { *((items + byte_ofs as usize) as *mut i64) = word };
+    }
+
+    /// The deadframe of a guard exit `(young ref, 7777)`: the frame holds
+    /// what the emitted exit stores.
+    fn guard_exit_deadframe() -> (
+        WasmBackend,
+        JitCellToken,
+        DeadFrame,
+        majit_ir::DescrRef,
+        usize,
+    ) {
+        let (backend, jf_tid, payload_tid) = collector_backend();
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
+        let descr = majit_backend::make_resume_guard_descr_typed(vec![
+            majit_ir::Type::Ref,
+            majit_ir::Type::Int,
+        ]);
+        let inputargs = vec![InputArg::new_ref_rc(0), InputArg::new_int_rc(1)];
+        let failargs = [
+            majit_ir::OpRef::input_arg_ref(0),
+            majit_ir::OpRef::input_arg_int(1),
+        ];
+        let guard = majit_ir::Op::new(majit_ir::OpCode::GuardTrue, &[rb(failargs[1])]);
+        guard.setfailargs(failargs.iter().map(|&r| rb(r)).collect::<Vec<_>>().into());
+        guard.set_fail_arg_types(vec![majit_ir::Type::Ref, majit_ir::Type::Int]);
+        guard.setdescr(descr.clone());
+        let finish = majit_ir::Op::new(majit_ir::OpCode::Finish, &[]);
+        let token = JitCellToken::new(1_500_401);
+        backend
+            .compile_loop(&inputargs, &[OpRc::new(guard), OpRc::new(finish)], &token)
+            .expect("loop compiles");
+
+        let (jf, frame) = exited_frame(&token, jf_tid);
+        let (cell, map) = exit_pair(&token, 0);
+        let value = young_payload(payload_tid, REF_MARK);
+        unsafe {
+            write_frame_word(jf, frame.spill_slot_ofs(0), value.0 as i64);
+            write_frame_word(jf, frame.spill_slot_ofs(1), 7777);
+            (*jf).jf_descr = cell;
+            (*jf).jf_gcmap = map as *const _;
+        }
+        wasm_active_gc_write_barrier(GcRef(jf as usize));
+        let dead =
+            dead_frame_from_ran_frame(0, jf as usize + majit_backend::jitframe::FIRST_ITEM_OFFSET);
+        (backend, token, dead, descr, cell)
+    }
+
+    /// `jitframe.py jitframe_trace` keeps `jf_descr` alive after the
+    /// loop's token is dropped, and the Ref
+    /// slots `jf_gcmap` names are still forwarded.
+    #[test]
+    fn guard_deadframe_outlives_its_token_under_a_collector() {
+        let _compile_guard = failguard::lock_cpu();
+        let (backend, token, dead, descr, cell) = guard_exit_deadframe();
+        let before = backend.get_ref_value(&dead, 0);
+
+        drop(token);
+        assert!(
+            wasm_gc_owns_object(cell),
+            "jf_descr must name a collector object, not memory the token freed"
+        );
+        collect_majors();
+
+        assert!(wasm_gc_owns_object(cell), "the frame keeps its jf_descr");
+        assert!(Arc::ptr_eq(&backend.get_latest_descr_arc(&dead), &descr));
+        let value = backend.get_ref_value(&dead, 0);
+        assert_ne!(value, before, "jf_gcmap names the Ref slot");
+        assert_eq!(unsafe { *(value.0 as *const u64) }, REF_MARK);
+        assert_eq!(backend.get_int_value(&dead, 1), 7777);
+    }
+
+    /// The cell and the descr it owns go with the last frame that names them.
+    #[test]
+    fn guard_cell_is_released_with_the_last_deadframe() {
+        let _compile_guard = failguard::lock_cpu();
+        let (_backend, token, dead, descr, cell) = guard_exit_deadframe();
+        let weak = Arc::downgrade(&descr);
+        drop(descr);
+        let clt = Arc::downgrade(&token.compiled_loop_token_expect());
+        drop(token);
+        collect_majors();
+        assert!(clt.upgrade().is_some(), "the frame's descr keeps the loop");
+        assert!(weak.upgrade().is_some(), "the deadframe holds the descr");
+        assert!(wasm_gc_owns_object(cell));
+
+        drop(dead);
+        collect_majors();
+        assert!(
+            weak.upgrade().is_none(),
+            "the finalized cell drops its descr"
+        );
+        assert!(!wasm_gc_owns_object(cell), "the cell is freed");
+        assert!(
+            clt.upgrade().is_none(),
+            "the loop is freed with its last frame"
+        );
+    }
+
+    /// The `jf_descr` of a finished frame keeps no loop, so its map is not one
+    /// of the loop's. The map after GUARD_NOT_FORCED_2 is.
+    #[test]
+    fn finished_frame_names_the_cpus_gcmap() {
+        let _compile_guard = failguard::lock_cpu();
+        let (backend, ..) = collector_backend();
+        let done: majit_ir::DescrRef = Arc::new(majit_backend::DoneWithThisFrameDescrRef::new());
+        backend
+            .exit_cells
+            .attach_finish(failguard::FINISH_EXIT_INDEX_REF, done.clone());
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
+        let r0 = majit_ir::OpRef::input_arg_ref(0);
+        let finish_map = |number: i64, armed: bool| {
+            let mut ops = Vec::new();
+            if armed {
+                let types = vec![majit_ir::Type::Ref];
+                let guard = majit_ir::Op::new(majit_ir::OpCode::GuardNotForced2, &[]);
+                guard.setfailargs(vec![rb(r0)].into());
+                guard.set_fail_arg_types(types.clone());
+                guard.setdescr(majit_backend::make_resume_guard_descr_typed(types));
+                ops.push(OpRc::new(guard));
+            }
+            let finish = majit_ir::Op::new(majit_ir::OpCode::Finish, &[rb(r0)]);
+            finish.set_fail_arg_types(vec![majit_ir::Type::Ref]);
+            finish.setdescr(done.clone());
+            ops.push(OpRc::new(finish));
+            let token = JitCellToken::new(number);
+            backend
+                .compile_loop(&[InputArg::new_ref_rc(0)], &ops, &token)
+                .expect("loop compiles");
+            exit_pair(&token, usize::from(armed)).1
+        };
+        let for_finish = codegen::GCMAP_FOR_FINISH.as_ptr() as usize;
+        assert_eq!(finish_map(1_500_403, false), for_finish);
+        assert_ne!(finish_map(1_500_404, true), for_finish);
+    }
+
+    /// A frame GUARD_NOT_FORCED_2 armed and FINISH left, reachable only as a
+    /// GC object (`PyFrame.vable_token`), is forced after its loop is gone.
+    #[test]
+    fn finished_frame_is_forced_after_its_token_is_gone() {
+        let _compile_guard = failguard::lock_cpu();
+        let (backend, jf_tid, payload_tid) = collector_backend();
+        let done: majit_ir::DescrRef = Arc::new(majit_backend::DoneWithThisFrameDescrRef::new());
+        backend
+            .exit_cells
+            .attach_finish(failguard::FINISH_EXIT_INDEX_REF, done.clone());
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
+        let types = vec![
+            majit_ir::Type::Ref,
+            majit_ir::Type::Int,
+            majit_ir::Type::Ref,
+        ];
+        let descr = majit_backend::make_resume_guard_descr_typed(types.clone());
+        let weak = Arc::downgrade(&descr);
+        let constant = young_payload(payload_tid, CONST_MARK);
+        let r0 = majit_ir::OpRef::input_arg_ref(0);
+        let i1 = majit_ir::OpRef::input_arg_int(1);
+        let inputargs = vec![InputArg::new_ref_rc(0), InputArg::new_int_rc(1)];
+        // An op argument is what interns the constant in the loop's GcTable.
+        let interned = majit_ir::Op::new(
+            majit_ir::OpCode::SameAsR,
+            &[rb(majit_ir::OpRef::const_ptr(constant))],
+        );
+        interned.pos().set(majit_ir::OpRef::ref_op(2));
+        let guard = majit_ir::Op::new(majit_ir::OpCode::GuardNotForced2, &[]);
+        guard.setfailargs(vec![rb(r0), rb(i1), rb(majit_ir::OpRef::const_ptr(constant))].into());
+        guard.set_fail_arg_types(types);
+        guard.setdescr(descr);
+        let finish = majit_ir::Op::new(majit_ir::OpCode::Finish, &[rb(r0)]);
+        finish.set_fail_arg_types(vec![majit_ir::Type::Ref]);
+        finish.setdescr(done);
+        let token = JitCellToken::new(1_500_402);
+        backend
+            .compile_loop(
+                &inputargs,
+                &[OpRc::new(interned), OpRc::new(guard), OpRc::new(finish)],
+                &token,
+            )
+            .expect("loop compiles");
+        with_wasm_active_gc_mut(|gc| gc.collect_nursery()).expect("active wasm MiniMark");
+        let (constant, slot) = {
+            let clt = token.compiled_loop_token_expect();
+            let tracers = clt.asmmemmgr_gcreftracers.lock();
+            let table = tracers
+                .iter()
+                .find_map(|tracer| tracer.downcast_ref::<majit_gc::GcTable>())
+                .expect("the constant is interned");
+            (table.slot(0), table.base_addr())
+        };
+        assert_eq!(unsafe { *(constant.0 as *const u64) }, CONST_MARK);
+
+        let (jf, frame) = exited_frame(&token, jf_tid);
+        let (force_cell, _) = exit_pair(&token, 0);
+        let (finish_cell, finish_map) = exit_pair(&token, 1);
+        assert_eq!(
+            finish_cell,
+            backend
+                .exit_cells
+                .descr_ptrs()
+                .done_with_this_frame_descr_ref
+        );
+        let value = young_payload(payload_tid, REF_MARK);
+        unsafe {
+            // `emit_force_arm`: a homed Ref is its tagged home offset.
+            write_frame_word(jf, frame.home_ofs(0), value.0 as i64);
+            write_frame_word(
+                jf,
+                frame.force_slot_ofs(0),
+                frame.home_ofs(0) as i64 * 2 + 1,
+            );
+            write_frame_word(jf, frame.force_slot_ofs(1), 7777);
+            write_frame_word(jf, frame.force_slot_ofs(2), slot as i64 | 3);
+            (*jf).jf_force_descr = force_cell;
+            // FINISH.
+            write_frame_word(jf, frame.spill_slot_ofs(0), value.0 as i64);
+            (*jf).jf_descr = finish_cell;
+            (*jf).jf_gcmap = finish_map as *const _;
+        }
+        wasm_active_gc_write_barrier(GcRef(jf as usize));
+        let root = majit_gc::shadow_stack::OwnerRootGuard::new(GcRef(jf as usize));
+
+        drop(token);
+        assert!(
+            weak.upgrade().is_some() && wasm_gc_owns_object(force_cell),
+            "the armed frame must keep the guard descr of jf_force_descr"
+        );
+        collect_majors();
+
+        assert!(
+            wasm_gc_owns_object(constant.0),
+            "the guard descr keeps the loop's GcTable"
+        );
+        let dead = backend.force(root.get()).expect("an armed frame forces");
+        let latest = backend.get_latest_descr_arc(&dead);
+        assert!(Arc::ptr_eq(
+            &latest,
+            &weak.upgrade().expect("the frame keeps the guard descr")
+        ));
+        let forced = backend.get_ref_value(&dead, 0);
+        assert_ne!(forced, value, "the FINISH map names the guard's homes");
+        assert_eq!(unsafe { *(forced.0 as *const u64) }, REF_MARK);
+        assert_eq!(backend.get_int_value(&dead, 1), 7777);
+        assert_eq!(backend.get_ref_value(&dead, 2), constant);
+        assert_eq!(unsafe { *(constant.0 as *const u64) }, CONST_MARK);
     }
 }

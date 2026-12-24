@@ -2374,8 +2374,8 @@ fn generate_state_fields_jit_state(
                 // publishes a multi-frame stream.  Decoding that with the `None`
                 // fallback folds the next section's [jitcode_index, pc]
                 // header and values into frame 0, so frame 0 stops matching its
-                // own liveness and the per-bank register -> sym-slot map in
-                // `setup_bridge_sym` is meaningless.
+                // own liveness and its values no longer pair with the registers
+                // that liveness names.
                 //
                 // `register_dispatch_jitcode` installs the liveness splitter
                 // (`install_state_field_fvc`); decode through it exactly like
@@ -2411,16 +2411,15 @@ fn generate_state_fields_jit_state(
                 })
             }
 
-            // ── Part B (bridge sym seeding) — resume.py rebuild_from_resumedata/1054 setup_bridge_sym
-            //    + consume_boxes parity for the JitDriver state.  Seeds each red
-            //    slot's symbolic OpRef + concrete shadow from the guard's decoded
-            //    resume frame so the bridge specializes its guards on the real
-            //    loop state (without this a guard-exit bridge re-traces
-            //    un-seeded). ──
+            // ── Part B (bridge entry) — resume.py rebuild_from_resumedata +
+            //    consume_boxes parity for the JitDriver state.  The bridge walk
+            //    reads every state field out of the rebuilt portal frame's
+            //    registers, so its guards specialize on the loop state the
+            //    guard failed with. ──
             //
-            // A plain `[int]` is ptr then len identity slots, seeded
-            // from resume the way scalars are: `bridge_reg_indices` names
-            // the live registers (`identity_slot_registers` /
+            // A plain `[int]` is ptr then len identity slots, filled from
+            // resume the way scalars are: they are live int registers
+            // (`identity_slot_registers` /
             // `handle_jit_marker__jit_merge_point`), and `consume_boxes`
             // copies those live int registers into the portal frame.
             //
@@ -2429,22 +2428,22 @@ fn generate_state_fields_jit_state(
             // live reds as `Box(n)`.  The optimizer renumbers the int bank, so
             // the i-th int Box is NOT necessarily int scalar i — routing by a
             // naive kind-counter mis-binds (e.g. pool_ptr → stacksize slot,
-            // deref-crashing on the swapped pointer).  Instead we read the
-            // per-bank live REGISTER index of each value from the guard jitcode's
-            // liveness (`ctx.bridge_reg_indices()`, stashed by
-            // `start_bridge_tracing`) and map register → decl slot via
-            // IDENTITY-SLOT MATCHING: each state field is read during tracing
-            // by `load_state_field(fi)` (lower_vable.rs) from its FIXED identity
-            // register `int_identity_base + fi` (refs: `ref_identity_base + fi`),
-            // and that slot is kept live across guards, so the resume frame
-            // carries the field's current value at exactly that register.  We
-            // therefore locate, for each decl slot k, the frame value whose live
-            // register == identity_base + k (NOT a positional/kind-counter zip —
-            // the optimizer puts recomputed temps like stacksize's `.size`
-            // reload at high working registers, and promotes loop-invariant
-            // fields like `selected` to `Const`, so only the identity register
-            // reliably names the field).  Box → `input_arg(n)` + `fail_values[n]`;
-            // Const → a folded pool constant.  MAJIT_BRIDGE_DEBUG dumps it.
+            // deref-crashing on the swapped pointer).  Nothing here routes
+            // values: `bridge_from_guard_resume_position` walks the guard
+            // jitcode's own liveness (`enumerate_vars_by_bank`) and stores each
+            // value in the REGISTER that liveness names, and
+            // `trace_from_guard_resume_position` below receives those registers.
+            // Each state field is then read during tracing by
+            // `load_state_field(fi)` (lower_vable.rs) from its FIXED identity
+            // register `int_identity_base + fi` (refs: `ref_identity_base + fi`).
+            // That slot is kept live across guards, so the resume frame carries
+            // the field's current value at exactly that register.  The register
+            // names the field, not the position in `frame.values`: the optimizer
+            // puts recomputed temps like stacksize's `.size` reload at high
+            // working registers, and promotes loop-invariant fields like
+            // `selected` to `Const`.  Box → the InputArg of failarg n, stamped
+            // with its deadframe value; Const → a folded pool constant.
+            // MAJIT_BRIDGE_DEBUG dumps it.
             // `pyjitpl.py rebuild_state_after_failure` →
             // `MIFrame.setup_resume_at_op(pc)`: put the walk back at the
             // guard's own jitcode position so the rest of the opcode it sits
@@ -2475,8 +2474,9 @@ fn generate_state_fields_jit_state(
             // would rebuild. A push/dup whose node is virtualized-and-elided
             // defers its head-store to rd_pendingfields while the size store
             // commits inline; without this replay the bridge reads size>chain
-            // and dereferences a NULL node head. Runs independent of the
-            // frame-register seeding in `setup_bridge_sym` (which may decline).
+            // and dereferences a NULL node head. Runs before the frames are
+            // rebuilt: `rebuild_portal_framestack_from_resumedata` fills their
+            // registers afterwards, and `setup_bridge_sym` seeds none.
             #[allow(unused_variables)]
             fn prepare_bridge_resume(
                 _sym: &mut #sym_ty,

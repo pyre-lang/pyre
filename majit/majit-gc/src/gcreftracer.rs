@@ -11,48 +11,23 @@
 //! forwards it in place during a collection step, so the next load
 //! observes the relocated object.
 //!
-//! Upstream models the array with a `GCREFTRACER` `GcStruct`
-//! (`gcreftracer.py`) carrying `array_base_addr` + `array_length`,
-//! registered with the GC via a custom trace hook
-//! (`register_custom_trace_hook`, `gcreftracer.py`) and *reached* by
-//! the collector through the loop token's `asmmemmgr_gcreftracers`, which
-//! in RPython is a GC-managed list (`x86/assembler.py`,
-//! `model.py:294`) so the tracer header sits in the live object graph.
+//! The array is traced by a `GCREFTRACER` object ([`GcTable::fill_tracer`])
+//! carrying `array_base_addr` + `array_length`, reached through the loop
+//! token's `asmmemmgr_gcreftracers`. One object per assembly keeps a minor
+//! collection off the arrays of the token's earlier bridges: only the tracer
+//! the write barrier remembered is walked. The Rust-side `GcTable` owns the
+//! array and is what the backends read.
 //!
-//! pyre has the custom-trace-hook facility — `TypeInfo::custom_trace`
-//! (`trace.rs`, `register_custom_trace_hook` parity), already used by
-//! `JITFRAME` (`jitframe.rs`), the structural twin of `GCREFTRACER` —
-//! so a managed `GCREFTRACER` GcStruct with a slot-tracing hook is
-//! portable *in isolation*. What is not yet portable is the
-//! *reachability*: pyre's `CompiledLoopToken` is a Rust-owned struct and
-//! its `asmmemmgr_gcreftracers` is a `Mutex<Vec<Arc<dyn Any>>>` keepalive
-//! (`CompiledLoopToken` in `majit-backend/src/lib.rs`), not a GC edge — the
-//! collector has no
-//! object-graph path to a managed header. A GcStruct header would still
-//! need a GC root to be reached, and that root would be a walker over the
-//! Rust-owned keepalive — a header allocation, a hook, and a mark step
-//! added without removing the walker.
-//!
-//! So pyre forwards the slots directly from an extra root walker
-//! (`shadow_stack::register_extra_root_walker`, walked at
-//! `collector.rs`'s `do_collect_nursery` and
-//! `rescan_major_nonstack_roots_and_drain`) over
-//! the live-table registry — the analog of RPython reaching the tracer
-//! through the CLT keepalive. Convergence path: once
-//! `asmmemmgr_gcreftracers` (or `CompiledLoopToken` itself) is GC-traced,
-//! this collapses to a managed `GCREFTRACER` GcStruct + custom trace
-//! hook, matching upstream exactly.
-//!
-//! One upstream duty does not carry over. `free_loop_and_bridges` calls
-//! `clear_gcref_tracer`, which zeroes `array_length`, because upstream's
-//! slot array is reserved inside the code block (`reserve_gcref_table`)
-//! and is freed with it — a tracer outliving the block would otherwise
-//! hand the collector freed memory. Here the slots are the table's own
-//! `Box`, allocated and released with it, so the array cannot outlive its
-//! storage and there is nothing to turn off.
+//! Until a tracer is filled with a table ([`GcTable::fill_tracer`]) the table
+//! is a root: the assembler still holds it, as upstream's stack does. A one-slot
+//! table is also how a `JitCellToken` roots its token's object, and with no
+//! such object (a collector without the type) a table stays a root for its
+//! whole life. Those roots are walked by an extra root walker
+//! (`shadow_stack::register_extra_root_walker`).
 
 use parking_lot::RwLock;
 use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
 use majit_ir::GcRef;
@@ -77,6 +52,9 @@ pub struct GcTable {
     /// Compile-time ConstPtr identities. `trace` updates slots in place;
     /// leftover failarg ConstPtrs still name these originals.
     compile_keys: Box<[usize]>,
+    /// Whether [`walk_all_gc_tables`] visits the slots. True from creation;
+    /// [`GcTable::fill_tracer`] clears it.
+    is_root: AtomicBool,
 }
 
 // SAFETY: slots are written only by `trace`, which runs inside a
@@ -92,22 +70,68 @@ pub struct GcTable {
 unsafe impl Send for GcTable {}
 unsafe impl Sync for GcTable {}
 
-/// Live per-loop tables, walked as GC roots. A strong reference is held by
-/// `CompiledLoopToken.asmmemmgr_gcreftracers` (parity
-/// `gcreftracers.append(tracer)`, `x86/assembler.py`); the registry keeps
-/// only a `Weak`, and a `Weak` that stops upgrading is the whole of
-/// deregistration. `JitCellToken::drop` calls
-/// `CompiledLoopToken::free_loop_and_bridges` (`llmodel.py`), which
-/// clears `asmmemmgr_gcreftracers`; `CompiledLoopToken::drop` then
-/// bumps `total_freed_*`. The memory manager retiring a token from
-/// `alive_loops` is what starts that drop.
+/// `gcreftracer.py` `GCREFTRACER`: the GC object that traces one array of
+/// gcrefs. The loop token's object names it.
+#[repr(C)]
+struct GcRefTracer {
+    array_base_addr: usize,
+    array_length: usize,
+}
+
+/// `rgc.register_custom_trace_hook(GCREFTRACER, lambda_gcrefs_trace)`.
+pub fn gcref_tracer_type_info() -> crate::TypeInfo {
+    crate::TypeInfo::with_custom_trace(core::mem::size_of::<GcRefTracer>(), gcrefs_trace)
+}
+
+/// `gcreftracer.py` `gcrefs_trace`.
+unsafe fn gcrefs_trace(obj_addr: usize, f: &mut dyn FnMut(*mut GcRef)) {
+    let GcRefTracer {
+        array_base_addr,
+        array_length,
+    } = unsafe { core::ptr::read(obj_addr as *const GcRefTracer) };
+    #[cfg(not(target_arch = "wasm32"))]
+    let _writing = crate::rmmap::AssemblerWriting::enter();
+    for i in 0..array_length {
+        f((array_base_addr + i * WORD) as *mut GcRef);
+    }
+}
+
+/// `llsupport/gc.py` `clear_gcref_tracer`: the array is about to be freed,
+/// and `tracer` may be traced once more.
 ///
-/// That drop is not always the CLT's. On cranelift a bridge's table is
-/// pinned a second time by every `BridgeData` that can dispatch to the
-/// bridge, so it outlives the token it was registered against for as long
-/// as a fail descr in another token holds one. The table dies with its
-/// last strong holder, whichever that is; on dynasm the CLT is the only
-/// one.
+/// # Safety
+/// `tracer` is a live object made by [`new_gcref_tracer`].
+pub unsafe fn clear_gcref_tracer(tracer: GcRef) {
+    unsafe { (*(tracer.0 as *mut GcRefTracer)).array_length = 0 };
+}
+
+/// `gcreftracer.py` `make_framework_tracer`: `lltype.malloc(GCREFTRACER)`. The
+/// tracer traces nothing until [`GcTable::fill_tracer`]. `alloc` must not
+/// collect, and nothing may collect before the caller stores the tracer where
+/// the collector reaches it. NULL when the allocation failed.
+pub fn new_gcref_tracer(type_id: u32, alloc: impl FnOnce(u32, usize) -> GcRef) -> GcRef {
+    let tracer = alloc(type_id, core::mem::size_of::<GcRefTracer>());
+    if !tracer.is_null() {
+        let payload = GcRefTracer {
+            array_base_addr: 0,
+            array_length: 0,
+        };
+        unsafe { core::ptr::write(tracer.0 as *mut GcRefTracer, payload) };
+    }
+    tracer
+}
+
+/// Whether no [`GcTable::fill_tracer`] has used `tracer` yet.
+///
+/// # Safety
+/// `tracer` is a live object made by [`new_gcref_tracer`].
+pub unsafe fn is_unfilled_tracer(tracer: GcRef) -> bool {
+    unsafe { (*(tracer.0 as *const GcRefTracer)).array_base_addr == 0 }
+}
+
+/// Tables that are roots of their own, as `Weak`s: a dropped table and one
+/// whose tracer was filled ([`GcTable::fill_tracer`]) are skipped, and
+/// `register_table` sweeps them out.
 static LIVE_GC_TABLES: RwLock<Vec<Weak<GcTable>>> = RwLock::new(Vec::new());
 
 /// Test-only lock serializing a registry drop/observe window against a
@@ -145,6 +169,7 @@ impl GcTable {
             array_length: slots.len(),
             _owned: Some(slots),
             compile_keys: gcrefs.iter().map(|g| g.0).collect(),
+            is_root: AtomicBool::new(true),
         };
         Self::register(table)
     }
@@ -172,6 +197,7 @@ impl GcTable {
             array_length: gcrefs.len(),
             _owned: None,
             compile_keys: gcrefs.iter().map(|g| g.0).collect(),
+            is_root: AtomicBool::new(true),
         })
     }
 
@@ -179,6 +205,24 @@ impl GcTable {
         let table = Arc::new(table);
         register_table(&table);
         table
+    }
+
+    /// `gcreftracer.py` `make_framework_tracer`: store the array into
+    /// `tracer`, then `llop.gc_writebarrier(tr)`. The table is now reached
+    /// through its tracer, so it stops being a root of its own. The table must
+    /// outlive the tracer's last trace ([`clear_gcref_tracer`]).
+    ///
+    /// # Safety
+    /// `tracer` is a live, unfilled object made by [`new_gcref_tracer`] that
+    /// the collector reaches.
+    pub unsafe fn fill_tracer(&self, tracer: GcRef, write_barrier: impl FnOnce(GcRef)) {
+        let payload = GcRefTracer {
+            array_base_addr: self.array_base_addr,
+            array_length: self.array_length,
+        };
+        unsafe { core::ptr::write(tracer.0 as *mut GcRefTracer, payload) };
+        write_barrier(tracer);
+        self.is_root.store(false, Ordering::Release);
     }
 
     /// Raw base address of the slot array, baked by the backend genop as
@@ -260,12 +304,15 @@ impl GcTable {
 fn register_table(table: &Arc<GcTable>) {
     let mut guard = LIVE_GC_TABLES.write();
     if guard.len() == guard.capacity() {
-        guard.retain(|w| w.strong_count() > 0);
+        guard.retain(|w| {
+            w.upgrade()
+                .is_some_and(|table| table.is_root.load(Ordering::Acquire))
+        });
     }
     guard.push(Arc::downgrade(table));
 }
 
-/// Forward the slots of every live per-loop table. Registered once via
+/// Forward the slots of every table that is a root. Registered once via
 /// [`install_gc_table_walker`]; fires at both the minor
 /// (`do_collect_nursery`) and major
 /// (`rescan_major_nonstack_roots_and_drain`) collection
@@ -296,7 +343,11 @@ fn walk_all_gc_tables_inner(visitor: &mut dyn FnMut(&mut GcRef)) {
     // filtered by `upgrade`.
     let live: Vec<Arc<GcTable>> = {
         let guard = LIVE_GC_TABLES.read();
-        guard.iter().filter_map(|w| w.upgrade()).collect()
+        guard
+            .iter()
+            .filter_map(|w| w.upgrade())
+            .filter(|table| table.is_root.load(Ordering::Acquire))
+            .collect()
     };
     for table in &live {
         table.trace(visitor);

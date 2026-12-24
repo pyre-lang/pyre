@@ -666,6 +666,10 @@ pub struct JitframeDescrFacts {
     /// `assembler.py get_gcref_from_faildescr`: the type a guard's fail descr is
     /// allocated as; `None` on a descr without a type table.
     fail_descr_cell_type_id: Option<u32>,
+    /// The type `CompiledLoopToken` is allocated as; `None` as above.
+    clt_cell_type_id: Option<u32>,
+    /// `gcreftracer.py` `GCREFTRACER`; `None` as above.
+    gcref_tracer_type_id: Option<u32>,
 }
 
 impl JitframeDescrFacts {
@@ -679,6 +683,8 @@ impl JitframeDescrFacts {
         chases_forwarding_stubs: false,
         max_size_of_young_obj: 0,
         fail_descr_cell_type_id: None,
+        clt_cell_type_id: None,
+        gcref_tracer_type_id: None,
     };
 
     /// Snapshot of `gc`'s `JITFRAME` answers, including this thread's nursery
@@ -694,6 +700,8 @@ impl JitframeDescrFacts {
                 chases_forwarding_stubs: gc.has_gcrootmap(),
                 max_size_of_young_obj: gc.max_nursery_object_size(),
                 fail_descr_cell_type_id: gc.fail_descr_cell_type_id(),
+                clt_cell_type_id: gc.clt_cell_type_id(),
+                gcref_tracer_type_id: gc.gcref_tracer_type_id(),
             },
             None => Self::HOST,
         }
@@ -709,6 +717,18 @@ impl JitframeDescrFacts {
     #[inline]
     pub fn fail_descr_cell_type_id(self) -> Option<u32> {
         self.fail_descr_cell_type_id
+    }
+
+    /// `CompiledLoopToken` cell type id of this descr.
+    #[inline]
+    pub fn clt_cell_type_id(self) -> Option<u32> {
+        self.clt_cell_type_id
+    }
+
+    /// `GCREFTRACER` type id of this descr.
+    #[inline]
+    pub fn gcref_tracer_type_id(self) -> Option<u32> {
+        self.gcref_tracer_type_id
     }
 
     /// Frame the compiled run returned, ready for `jf_descr` and slot 0.
@@ -749,6 +769,10 @@ static STANDALONE_MAX_SIZE_OF_YOUNG_OBJ: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 static STANDALONE_FAIL_DESCR_CELL_TYPE_ID: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(u32::MAX);
+static STANDALONE_CLT_CELL_TYPE_ID: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(u32::MAX);
+static STANDALONE_GCREF_TRACER_TYPE_ID: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(u32::MAX);
 
 /// Publish the standalone descr's facts. Always writes the full set.
 pub fn publish_standalone_jitframe_facts(facts: JitframeDescrFacts) {
@@ -768,6 +792,14 @@ pub fn publish_standalone_jitframe_facts(facts: JitframeDescrFacts) {
     );
     STANDALONE_FAIL_DESCR_CELL_TYPE_ID.store(
         facts.fail_descr_cell_type_id.unwrap_or(u32::MAX),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    STANDALONE_CLT_CELL_TYPE_ID.store(
+        facts.clt_cell_type_id.unwrap_or(u32::MAX),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    STANDALONE_GCREF_TRACER_TYPE_ID.store(
+        facts.gcref_tracer_type_id.unwrap_or(u32::MAX),
         std::sync::atomic::Ordering::Relaxed,
     );
     STANDALONE_DESCR_JITFRAME_IS_GC_OBJECT
@@ -804,6 +836,14 @@ pub fn standalone_jitframe_facts() -> JitframeDescrFacts {
             .load(std::sync::atomic::Ordering::Relaxed),
         fail_descr_cell_type_id: {
             let id = STANDALONE_FAIL_DESCR_CELL_TYPE_ID.load(std::sync::atomic::Ordering::Relaxed);
+            (id != u32::MAX).then_some(id)
+        },
+        clt_cell_type_id: {
+            let id = STANDALONE_CLT_CELL_TYPE_ID.load(std::sync::atomic::Ordering::Relaxed);
+            (id != u32::MAX).then_some(id)
+        },
+        gcref_tracer_type_id: {
+            let id = STANDALONE_GCREF_TRACER_TYPE_ID.load(std::sync::atomic::Ordering::Relaxed);
             (id != u32::MAX).then_some(id)
         },
     }
@@ -968,8 +1008,10 @@ pub fn check_jitframe_descr(gc: &dyn majit_gc::GcAllocator) -> JitframeDescrFact
             "JITFRAME type id {id} does not name a JITFRAME in the collector being installed"
         );
         assert!(
-            gc.fail_descr_cell_type_id().is_some(),
-            "installing a collector with a type registry requires the fail-descr cell type id: \
+            gc.fail_descr_cell_type_id().is_some()
+                && gc.clt_cell_type_id().is_some()
+                && gc.gcref_tracer_type_id().is_some(),
+            "installing a collector with a type registry requires the fail-descr cell, clt cell and gcref tracer type ids: \
              call majit_backend::jitframe::register_jitframe_gc_types() on that collector \
              BEFORE the install"
         );
@@ -1313,14 +1355,18 @@ pub fn jitframe_type_info() -> majit_gc::trace::TypeInfo {
     )
 }
 
-/// Register `JITFRAME` and the fail-descr cell type, then tell the descr
-/// both ids. Every collector that traces jitframes registers both before
-/// freeze / `check_jitframe_descr`.
+/// Register `JITFRAME`, the fail-descr cell, the clt cell and `GCREFTRACER`,
+/// then tell the descr their ids. Every collector that traces jitframes
+/// registers all four before freeze / `check_jitframe_descr`.
 pub fn register_jitframe_gc_types(gc: &mut dyn majit_gc::GcAllocator) -> u32 {
     let jitframe_tid = gc.register_type(jitframe_type_info());
     gc.set_jitframe_type_id(jitframe_tid);
     let cell_tid = gc.register_type(crate::fail_descr_cell::fail_descr_cell_type_info());
     gc.set_fail_descr_cell_type_id(cell_tid);
+    let clt_cell_tid = gc.register_type(crate::clt_cell::clt_cell_type_info());
+    gc.set_clt_cell_type_id(clt_cell_tid);
+    let gcref_tracer_tid = gc.register_type(majit_gc::gcreftracer::gcref_tracer_type_info());
+    gc.set_gcref_tracer_type_id(gcref_tracer_tid);
     jitframe_tid
 }
 

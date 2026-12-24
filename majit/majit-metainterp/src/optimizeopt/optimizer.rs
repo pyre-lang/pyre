@@ -4285,24 +4285,9 @@ impl Optimizer {
         // jump_to_preamble's boxed entry. Fires when the bridge ends in a
         // JUMP, the trace carries a peeled short preamble, and more than one
         // front target token exists.
-        //
-        // Also require a synthesizable patchguardop: a bridge carries no
-        // GUARD_FUTURE_CONDITION, so `self.patchguardop` is only populated
-        // from one of the bridge's own body guards (synthesized below). A
-        // bridge that closes into an existing loop with no body guard
-        // (interpreter-entry / straight-line prologue) would retarget with
-        // `patchguardop` left None and hit the unroll.py:333 invariant in
-        // `unroll.rs`'s `jump_to_existing_trace_impl` the
-        // moment virtual-state matching emits an extra guard. Keep those on
-        // the jump_to_preamble path. The predicate matches the synthesis
-        // filter below, so retarget runs only when patchguardop is gettable.
-        let has_body_guard = ops
-            .iter()
-            .any(|op| op.opcode.is_guard() && op.rd_resume_position() >= 0);
         let retarget_close_jump = ops.last().is_some_and(|op| op.opcode == OpCode::Jump)
             && inline_short_preamble
-            && target_tokens.len() > 1
-            && has_body_guard;
+            && target_tokens.len() > 1;
         let skip_flush_saved = self.skip_flush;
         self.skip_flush = retarget_close_jump;
         // unroll.py `optimize_bridge` propagate_all_forward builds NO
@@ -4341,40 +4326,6 @@ impl Optimizer {
             .map(|ctx| ctx as *const OptContext)
             .unwrap_or(std::ptr::null());
         let mut ctx_pub = Some(self.publish_live_op_context(ctx_ptr));
-
-        // `reached_loop_header` emits the GUARD_FUTURE_CONDITION before both
-        // of its closes, so upstream always has a `patchguardop`:
-        // `_jump_to_existing_trace` dereferences
-        // `self.optimizer.patchguardop` unconditionally for the extra guards
-        // (unroll.py) and passes it to `inline_short_preamble`, which
-        // dereferences it again per replayed guard (unroll.py:409).
-        // Pyre emits it on the merge-point crossing that closes a bridge
-        // (`jitcode_dispatch/mod.rs`) and on the own-loop close
-        // (`close_loop_args_at`); a crossing that skipped the emit — a
-        // previously declined close, or a walk that is not the authoritative
-        // top-level executor — still reaches here without one. Synthesize it
-        // from the bridge's own last body guard (highest resume position,
-        // closest to the close); that guard's resume coordinate is mid-trace
-        // where the merge point's is the loop header, so it is a fallback, not
-        // an equivalent.
-        //
-        // Gated only on there being such a guard, NOT on `retarget_close_jump`.
-        // Every path that reaches `try_jump_to_existing_trace` below can read
-        // patchguardop, and `retarget_close_jump` is strictly narrower than
-        // that: it also demands `ops.last()` be a JUMP, while the close is
-        // decided from the post-optimization `terminal_op`. Leaving the gate
-        // there let a bridge inline a short preamble with no patchguardop,
-        // where the replayed guards keep the `rd_resume_position` cloned off
-        // the PREAMBLE's guard and resolve their snapshot against this
-        // trace's numbering. Setting it when nothing reads it is inert.
-        if self.patchguardop.is_none()
-            && let Some(g) = ops
-                .iter()
-                .filter(|o| o.opcode.is_guard() && o.rd_resume_position() >= 0)
-                .max_by_key(|o| o.rd_resume_position())
-        {
-            self.patchguardop = Some((**g).clone());
-        }
 
         // unroll.py optimize_bridge: `jump_op = info.jump_op`.
         // `propagate_all_forward(..., flush=False)` parks JUMP on
@@ -8497,6 +8448,7 @@ mod tests {
 
         let mut b = TraceBuilder::new();
         let p_new = b.op_with_descr(OpCode::New, &[], make_size_descr(16));
+        b.op(OpCode::GuardFutureCondition, &[]);
         b.op(OpCode::Jump, std::slice::from_ref(&p_new));
         let (ops, inputs, _arena) = b.build();
 
@@ -8523,7 +8475,7 @@ mod tests {
         assert_eq!(opcodes, vec![OpCode::New, OpCode::Jump]);
         assert_eq!(result[0].pos().get(), OpRef::ref_op(0));
         assert_eq!(result[0].num_args(), 0);
-        assert_eq!(result[1].pos().get(), OpRef::void_op(1));
+        assert_eq!(result[1].pos().get(), OpRef::void_op(2));
         assert_eq!(
             result[1]
                 .args_slice()
@@ -8532,6 +8484,81 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![OpRef::ref_op(0)]
         );
+    }
+
+    /// `UnrollOptimizer.optimize_bridge` into a target that needs extra
+    /// guards: they resume at the closing GUARD_FUTURE_CONDITION, whether or
+    /// not the bridge body holds a guard of its own.
+    #[test]
+    fn optimize_bridge_resumes_extra_guards_at_the_guard_future_condition() {
+        use crate::history::TargetToken;
+        use crate::history::test_support::TraceBuilder;
+        use crate::optimizeopt::intutils::IntBound;
+        use crate::optimizeopt::virtualstate::{VirtualState, VirtualStateInfo};
+
+        for with_body_guard in [false, true] {
+            let mut b = TraceBuilder::new();
+            let i0 = b.input(Type::Int, 0);
+            let i1 = b.input(Type::Int, 1);
+            if with_body_guard {
+                b.op(OpCode::GuardTrue, std::slice::from_ref(&i1));
+            }
+            b.op(OpCode::GuardFutureCondition, &[]);
+            b.op(OpCode::Jump, std::slice::from_ref(&i0));
+            let (ops, inputs, arena) = b.build();
+
+            let mut opt = Optimizer::default_pipeline();
+            opt.arena = Rc::clone(&arena);
+            opt.snapshot_boxes = seed_empty_guard_snapshots_oprc(&ops);
+            let future_pos = ops[ops.len() - 2].rd_resume_position();
+            let mut constants = majit_ir::ConstMap::default();
+            let target = TargetToken::new_loop(1);
+            target.attrs().virtual_state =
+                Some(VirtualState::new(vec![VirtualStateInfo::IntBounded(
+                    IntBound::bounded(0, 10),
+                )]));
+            let target_descr = target.as_jump_target_descr();
+            let target_tokens = vec![TargetToken::new_preamble(0), target];
+            let runtime_boxes = [Operand::const_from_value_in(
+                majit_ir::Value::Int(5),
+                &arena,
+            )];
+            let mut retraced_count = 0u32;
+            let (result, retrace) = opt
+                .optimize_bridge(
+                    &ops,
+                    &mut constants,
+                    inputs.len(),
+                    &target_tokens,
+                    &runtime_boxes,
+                    true,
+                    &mut retraced_count,
+                    0,
+                    None,
+                    0,
+                )
+                .expect("optimize_bridge");
+            assert!(!retrace);
+
+            let jump = result.last().expect("closing JUMP");
+            assert_eq!(jump.opcode, OpCode::Jump);
+            assert_eq!(
+                jump.getdescr().map(|d| majit_ir::descr_identity(&d)),
+                Some(majit_ir::descr_identity(&target_descr)),
+                "the bridge enters the peeled loop"
+            );
+            let positions: Vec<i32> = result
+                .iter()
+                .filter(|op| op.opcode.is_guard())
+                .map(|op| op.rd_resume_position())
+                .collect();
+            let mut expected = vec![future_pos, future_pos];
+            if with_body_guard {
+                expected.insert(0, ops[0].rd_resume_position());
+                assert_ne!(expected[0], future_pos);
+            }
+            assert_eq!(positions, expected);
+        }
     }
 
     /// `UnrollOptimizer.optimize_bridge` retrace arm: the exported
@@ -8564,6 +8591,7 @@ mod tests {
             &[p1.clone(), p_new.clone()],
             field_descr,
         );
+        b.op(OpCode::GuardFutureCondition, &[]);
         b.op(OpCode::Jump, &[dup.clone(), p1]);
         let (ops, inputs, arena) = b.build();
 
@@ -8639,6 +8667,7 @@ mod tests {
         let i0 = b.input(Type::Int, 0);
         let one = b.const_int(1);
         let sum = b.op(OpCode::IntAdd, &[i0, one]);
+        b.op(OpCode::GuardFutureCondition, &[]);
         b.op(OpCode::Jump, std::slice::from_ref(&sum));
         let (ops, inputs, _arena) = b.build();
 

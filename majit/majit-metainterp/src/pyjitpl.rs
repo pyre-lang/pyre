@@ -3724,17 +3724,13 @@ impl<M: Clone> MetaInterp<M> {
                         fd.visit_rd_numb(&mut visitor);
                     }
                 };
-                // GC cells are NOT visited here: their type's custom trace visits `rd_numb` / `rd_consts` when the GcTable roots them.
+                // GC cells are NOT visited here: the token's GC object traces them, and their own trace visits `rd_numb` / `rd_consts`.
                 if let Some(store) = tracer
                     .downcast_ref::<majit_backend::fail_descr_cell::FailDescrCells>()
                     .and_then(|c| c.host_store())
                 {
                     for cell in store.iter() {
                         visit_descr(&*cell.descr);
-                    }
-                } else if let Some(descrs) = tracer.downcast_ref::<Vec<DescrRef>>() {
-                    for descr in descrs {
-                        visit_descr(&**descr);
                     }
                 }
             }
@@ -3856,11 +3852,9 @@ impl<M: Clone> MetaInterp<M> {
                     // root and bridge guard pools are roots for the token's
                     // lifetime. A minor visit of a published pool comes from the
                     // remembered set (`remember_const_pool`).
-                    // Dynasm registers `FailDescrCells` (host cells walked
-                    // here, GC cells traced by `fail_descr_cell_type_info`'s
-                    // custom trace), cranelift and wasm `Vec<DescrRef>`;
-                    // the other tracer kinds (GcTables) are rooted through
-                    // the gcreftracer registry.
+                    // Every backend registers `FailDescrCells`: host cells are
+                    // walked here, GC cells and the other tracer kind
+                    // (GcTables) are traced from the token's GC object.
                     for token in &tokens {
                         let Some(clt) = token.compiled_loop_token() else {
                             continue;
@@ -3870,17 +3864,13 @@ impl<M: Clone> MetaInterp<M> {
                                 let pool = descr.as_fail_descr().and_then(|fd| fd.rd_consts_pool());
                                 visit_pool(pool, generation, &mut visitor);
                             };
-                            // GC cells are NOT visited here: their type's custom trace visits `rd_numb` / `rd_consts` when the GcTable roots them.
+                            // GC cells are NOT visited here: the token's GC object traces them, and their own trace visits `rd_numb` / `rd_consts`.
                             if let Some(store) = tracer
                                 .downcast_ref::<majit_backend::fail_descr_cell::FailDescrCells>()
                                 .and_then(|c| c.host_store())
                             {
                                 for cell in store.iter() {
                                     visit_descr(&*cell.descr);
-                                }
-                            } else if let Some(descrs) = tracer.downcast_ref::<Vec<DescrRef>>() {
-                                for descr in descrs {
-                                    visit_descr(&**descr);
                                 }
                             }
                         }
@@ -13330,9 +13320,6 @@ impl<M: Clone> MetaInterp<M> {
         // rd_consts/rd_virtuals). RPython has no compile-time abort
         // heuristic — runtime guard-fail recovery handles unrecoverable
         // cases via `cpu.invalidate_loop` / `release_all_loops`.
-        drop(_live_finish);
-        optimized_ops = compile::strip_stray_overflow_guards(optimized_ops);
-        let _live_finish = self.publish_live_ops(&optimized_ops);
 
         if crate::majit_log_enabled() {
             eprintln!("--- finish trace (after unbox) ---");
@@ -13701,7 +13688,7 @@ impl<M: Clone> MetaInterp<M> {
                     num_trace_inputargs,
                 )
             });
-        let mut optimized_ops = match optimize_result {
+        let optimized_ops = match optimize_result {
             Ok(ops) => ops,
             // A guard proven to always fail (deferred `InvalidLoop` signal):
             // abandon the loop.
@@ -13744,7 +13731,6 @@ impl<M: Clone> MetaInterp<M> {
 
         // `compile.py` `compile_simple_loop` holds the optimized op list on
         // the compiling frame until `send_loop_to_backend`.
-        optimized_ops = compile::strip_stray_overflow_guards(optimized_ops);
         let mut _live_simple = self.publish_live_ops(&optimized_ops);
 
         // This path mints one TargetToken with no virtual state and no
@@ -15063,8 +15049,8 @@ impl<M: Clone> MetaInterp<M> {
 
     /// `pyjitpl.py MetaInterpStaticData.try_to_free_some_loops`:
     /// `warmrunnerdesc.memory_manager.next_generation()`. `LoopToken.__del__`
-    /// (`memmgr.py`) runs `cpu.free_loop_and_bridges`; pyre does that in
-    /// `JitCellToken::drop` / `CompiledLoopToken::drop`.
+    /// (`memmgr.py`) runs `cpu.free_loop_and_bridges`; here
+    /// `CompiledLoopToken::drop` does.
     pub fn try_to_free_some_loops(&mut self) {
         // Same bounded metadata-only borrow as `release_all_driver_loops`.
         let mut memory_manager = self.staticdata.memory_manager.clone();
@@ -16321,7 +16307,7 @@ impl<M: Clone> MetaInterp<M> {
         // an early return that skipped this would leave `staticdata.all_descrs`
         // empty for every later trace.
         self.take_back_all_descrs(std::mem::take(&mut optimizer.all_descrs));
-        let (optimized_ops, retrace_requested) = match bridge_optimize_result {
+        let (mut optimized_ops, retrace_requested) = match bridge_optimize_result {
             Ok(result) => result,
             // unroll.py:119-123 `except (InvalidLoop, SpeculativeError)`: a
             // guard proven to always fail, or a speculative heap access proven
@@ -16339,7 +16325,7 @@ impl<M: Clone> MetaInterp<M> {
                 return false;
             }
         };
-        let _entry_live_pre_strip = self.publish_live_ops(&optimized_ops);
+        let _entry_live_ops = self.publish_live_ops(&optimized_ops);
         let opt_time = Instant::now().saturating_duration_since(optimize_start);
         // optimizer.py:557 self.resumedata_memo.update_counters(profiler)
         optimizer.update_counters(&self.staticdata.profiler);
@@ -16360,9 +16346,6 @@ impl<M: Clone> MetaInterp<M> {
             return false;
         }
 
-        drop(_entry_live_pre_strip);
-        let mut optimized_ops = compile::strip_stray_overflow_guards(optimized_ops);
-        let _entry_live_ops = self.publish_live_ops(&optimized_ops);
         let mut entry_inputargs: Vec<InputArgRc> = bridge_inputargs.to_vec();
         // compile.py -> send_loop_to_backend(..., orig_inputargs):
         // entry bridges are loops installed as an interpreter front door, so
@@ -17028,9 +17011,8 @@ impl<M: Clone> MetaInterp<M> {
             }
         };
         // Folded ConstPtr indexes live on this vec until the backend
-        // re-interns them. Hold it across retrace, then again after strip
-        // moves the `Vec`.
-        let _live_pre_strip = self.publish_live_ops(&optimized_ops);
+        // re-interns them.
+        let _live_ops = self.publish_live_ops(&optimized_ops);
         // optimizer.py:557 self.resumedata_memo.update_counters(profiler)
         optimizer.update_counters(&self.staticdata.profiler);
         // RPython-orthodox: no post-optimize cross-trace constant merge.
@@ -17064,10 +17046,6 @@ impl<M: Clone> MetaInterp<M> {
             self.retrace_after_bridge = true;
             return false;
         }
-
-        drop(_live_pre_strip);
-        let optimized_ops = compile::strip_stray_overflow_guards(optimized_ops);
-        let _live_ops = self.publish_live_ops(&optimized_ops);
 
         let num_optimized_ops = optimized_ops.len();
         let bridge_trace_id = self.alloc_trace_id();
@@ -19781,20 +19759,18 @@ impl<M: Clone> MetaInterp<M> {
                     .and_then(|pos| staticdata.jitcode(pos))
             })
             .unwrap_or_else(|| framestack.frames[section_i].jitcode.clone());
-        let indices =
-            crate::resume::read_frame_liveness_reg_indices(&jitcode, pc, op_live, liveness);
-        let mut order = Vec::with_capacity(indices.total_len());
-        for index in indices.int {
-            order.push((majit_ir::Type::Int, index as usize));
-        }
-        for index in indices.ref_ {
-            order.push((majit_ir::Type::Ref, index as usize));
-        }
-        for index in indices.float {
-            order.push((majit_ir::Type::Float, index as usize));
-        }
+        // `MIFrame.get_current_position_info` is
+        // `jitcode.get_live_vars_info(self.pc, op_live)`. The section's
+        // values were counted off this same record when the numbering was
+        // split into frames, so a pc without one never reaches here.
+        let info = jitcode.get_live_vars_info(pc, op_live);
+        assert!(
+            majit_jitcode::liveness::liveness_record_is_complete(liveness, info),
+            "resume.py enumerate_vars: liveness record {info} is past all_liveness (len {})",
+            liveness.len()
+        );
         assert_eq!(
-            order.len(),
+            liveness[info] as usize + liveness[info + 1] as usize + liveness[info + 2] as usize,
             section.values.len(),
             "resume.py enumerate_vars: live register count must equal the encoded values"
         );
@@ -19804,8 +19780,12 @@ impl<M: Clone> MetaInterp<M> {
         // after that allocate(); `cpu.get_ref_value(deadframe, num)` is
         // a traced slot. Do not snapshot bits into `pending` before
         // `materialize_bridge_virtual`.
-        for (slot, value) in order.iter().zip(section.values.iter()) {
-            let (bank, index) = *slot;
+        let mut values = section.values.iter();
+        let consume = |bank: majit_ir::Type, index: u32| {
+            let index = index as usize;
+            let value = values
+                .next()
+                .expect("resume.py enumerate_vars: one encoded value per live register");
             let (opref, bits) = match value {
                 majit_ir::resumedata::RebuiltValue::Virtual(vidx) => {
                     let ctx = tracing.as_deref_mut().expect(
@@ -19924,6 +19904,11 @@ impl<M: Clone> MetaInterp<M> {
                 };
                 let _ = ctx.try_set_opref_concrete(opref, stamped);
             }
+        };
+        // SAFETY: `liveness_record_is_complete` proved the three count bytes
+        // and the three banks of those lengths (`jitcode.py enumerate_vars`).
+        unsafe {
+            majit_jitcode::codewriter::jitcode::enumerate_vars_by_bank(info, liveness, consume);
         }
         true
     }
@@ -37848,6 +37833,7 @@ mod tests {
                 1,
                 &arena,
             ),
+            mk_op(OpCode::GuardFutureCondition, &[], OpRef::NONE.raw(), &arena),
             mk_op_with_descr(
                 OpCode::Jump,
                 &[OpRef::input_arg_int(0)],

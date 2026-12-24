@@ -3975,69 +3975,12 @@ impl OptUnroll {
                     continue;
                 }
             };
-            // unroll.py:333-338 parity: read patchguardop.rd_resume_position
-            // and stamp it onto every extra guard. RPython has no fallback —
-            // `optimize_GUARD_FUTURE_CONDITION` (rewrite.py / simplify.py) runs
-            // unconditionally on the GUARD_FUTURE_CONDITION emitted at
-            // `reached_loop_header` (pyjitpl.py), so by the time
-            // `_jump_to_existing_trace` runs `self.optimizer.patchguardop` is
-            // always populated.
-            //
-            // pyre emits the GFC on both closes: the own-loop close gets it
-            // from `close_loop_args_at` and Phase 1 captures it into
-            // `patchguardop`, which Phase 2 inherits; the merge-point crossing
-            // that closes a bridge emits it in `jitcode_dispatch/mod.rs`. A
-            // crossing that skipped that emit — a previously declined close, or
-            // a walk that is not the authoritative top-level executor — reaches
-            // `optimize_bridge` without one, and falls back to the stand-in it
-            // synthesizes from one of the bridge's own body guards; a bridge
-            // whose body carries no guard with a resume position leaves even
-            // that unset. Upstream cannot reach that state, because
-            // `reached_loop_header` emits the GFC before the closing JUMP of
-            // every trace that reaches it, a bridge grown from a
-            // ResumeGuardDescr included.
-            //
-            // Decline this target token rather than dereference a None, the
-            // way the replayed-guard arm of `inline_short_preamble` does.  The
-            // check sits here, BEFORE any `send_extra_operation`, because the
-            // stamp loop below streams ops into the trace as it goes: bailing
-            // out from inside it would leave a partially-guarded target
-            // behind.  Declining costs this target token only; the caller
-            // tries the next one and otherwise falls back to jump_to_preamble
-            // (unroll.py:208-210), so the bridge still compiles.
-            if !extra_guards.is_empty() && ctx.patchguardop.is_none() {
-                if crate::optimizeopt::majit_log_enabled() {
-                    eprintln!(
-                        "[jit] jump_to_existing_trace: target_token #{tt_idx} needs \
-                         {} extra guard(s) but the trace has no patchguardop — declining",
-                        extra_guards.len(),
-                    );
-                }
-                continue;
-            }
-            // Skip the read when `extra_guards` is empty — RPython's
-            // `for guard in extra_guards.extra_guards` loop body is also
-            // skipped in that case.
+            // `OptUnroll._jump_to_existing_trace`: every extra guard resumes at
+            // `patchguardop.rd_resume_position`. `reached_loop_header` records
+            // the GUARD_FUTURE_CONDITION before each close, so `patchguardop`
+            // is set for every trace that ends in a JUMP.
             for guard_req in &extra_guards {
-                let emitted = guard_req.to_ops(ctx);
-                if emitted.is_empty() {
-                    continue;
-                }
-                // unroll.py:333 reads `patchguardop` once per loop iteration.
-                // Pull it eagerly so the stamp branch below stays cheap and
-                // the invariant is asserted before any op streams out.
-                let patch = ctx.patchguardop.as_ref().unwrap_or_else(|| {
-                    panic!(
-                        "unroll.py:333 invariant: the non-empty-extra_guards \
-                         decline above must have skipped this target token \
-                         (target_token #{}, {} extra guard(s), force_boxes={})",
-                        tt_idx,
-                        extra_guards.len(),
-                        force_boxes,
-                    )
-                });
-                let rd_resume_position = patch.rd_resume_position();
-                for guard_op in emitted {
+                for guard_op in guard_req.to_ops(ctx) {
                     if crate::log_jtet_enabled() {
                         let arg_values: Vec<_> = guard_op
                             .args_slice()
@@ -4063,7 +4006,11 @@ impl OptUnroll {
                     // GUARD_TRUE/GUARD_VALUE pairs; only the latter inherit
                     // resume metadata. Mirror the type filter via `is_guard()`.
                     if guard_op.opcode.is_guard() {
-                        guard_op.set_rd_resume_position(rd_resume_position);
+                        let patchguardop = ctx.patchguardop.as_ref().expect(
+                            "GUARD_FUTURE_CONDITION precedes the closing JUMP \
+                             (`reached_loop_header`)",
+                        );
+                        guard_op.set_rd_resume_position(patchguardop.rd_resume_position());
                         guard_op.setdescr(crate::optimizeopt::make_resume_at_position_descr());
                     }
                     // unroll.py:338 lets send_extra_operation raise InvalidLoop
@@ -4503,36 +4450,15 @@ impl OptUnroll {
                     new_op.setdescr(crate::optimizeopt::make_resume_at_position_descr());
                     new_op.clearfailargs();
                     new_op.clear_fail_arg_types();
-                    // unroll.py:409: op.rd_resume_position =
-                    // patchguardop.rd_resume_position — an unconditional
-                    // dereference, so upstream has no branch for an absent
-                    // patchguardop.
-                    //
-                    // `new_op` is a clone of the short-preamble entry, which is
-                    // itself a whole-op clone of a guard from the PREAMBLE
-                    // trace, so it arrives carrying that trace's
-                    // rd_resume_position. Skipping the stamp does not leave the
-                    // guard unstamped — it leaves it stamped with a coordinate
-                    // from another trace's numbering, which
-                    // `store_final_boxes_in_guard` then resolves against this
-                    // one. Decline the inlining instead, exactly as the unmapped
-                    // -arg arm above does: the caller falls back to
-                    // jump_to_preamble and the trace still compiles.
-                    let Some(patch_pos) = ctx.patchguardop.as_ref().map(|p| p.rd_resume_position())
-                    else {
-                        if crate::optimizeopt::majit_log_enabled() {
-                            eprintln!(
-                                "[jit] inline_short_preamble: no patchguardop for replayed \
-                                 {:?} — InvalidLoop",
-                                new_op.opcode
-                            );
-                        }
-                        ctx.signal_invalid_loop(
-                            "inline_short_preamble: replayed guard with no patchguardop",
-                        );
-                        return Vec::new();
-                    };
-                    new_op.set_rd_resume_position(patch_pos);
+                    // `OptUnroll.inline_short_preamble`:
+                    // `op.rd_resume_position = patchguardop.rd_resume_position`.
+                    // The clone still carries the preamble trace's position,
+                    // which names nothing in this trace.
+                    let patchguardop = ctx.patchguardop.as_ref().expect(
+                        "GUARD_FUTURE_CONDITION precedes the closing JUMP \
+                         (`reached_loop_header`)",
+                    );
+                    new_op.set_rd_resume_position(patchguardop.rd_resume_position());
                     // history.py/268/314 — Const values ride inline
                     // on the OpRef (ConstInt/ConstFloat/
                     // ConstPtr). No pool replay needed.
@@ -7867,8 +7793,11 @@ mod tests {
                     )],
                 ));
             }
+            recorded.push(Op::new(OpCode::GuardFutureCondition, &[]));
             recorded.push(Op::new(OpCode::Jump, &[input.clone()]));
             assign_positions(&mut recorded, 1);
+            let (recorded, snapshots) = crate::optimizeopt::seed_empty_guard_snapshots(&recorded);
+            unroll.snapshot_boxes = snapshots;
             let canonical: Vec<_> = recorded.into_iter().map(OpRc::new).collect();
             let source: Vec<_> = canonical.iter().map(|op| (**op).clone()).collect();
             let backup = source.clone();
@@ -7912,9 +7841,12 @@ mod tests {
 
         let mut ops = vec![
             Op::new(OpCode::IntAdd, &[input.clone(), input.clone()]),
+            Op::new(OpCode::GuardFutureCondition, &[]),
             Op::new(OpCode::Jump, &[input]),
         ];
         assign_positions(&mut ops, 1);
+        let (ops, snapshots) = crate::optimizeopt::seed_empty_guard_snapshots(&ops);
+        unroll_opt.snapshot_boxes = snapshots;
         let ops: Vec<OpRc> = ops.into_iter().map(OpRc::new).collect();
         let mut constants = majit_ir::ConstMap::default();
         let mut phase1_out = None;
@@ -11201,29 +11133,51 @@ mod tests {
         assert_eq!(closing_loop_contract_arity(&ops, 5), 3);
     }
 
-    /// unroll.py:409 stamps every replayed short-preamble guard with
-    /// `patchguardop.rd_resume_position`, unconditionally. A short-preamble
-    /// entry is a whole-op clone of a guard from the preamble trace, so it
-    /// arrives carrying that trace's coordinate; leaving it in place when no
-    /// patchguardop exists hands `store_final_boxes_in_guard` a position from
-    /// another trace's numbering. Decline the inlining instead.
+    /// Resume positions the two replay tests below seed: the closing
+    /// GUARD_FUTURE_CONDITION's and one that belongs to another trace.
+    const FUTURE_CONDITION_POS: i32 = 1;
+    const FOREIGN_POS: i32 = 2;
+
+    /// `Optimizer.patchguardop` after `reached_loop_header`'s
+    /// GUARD_FUTURE_CONDITION. Every position carries a snapshot, so a guard
+    /// that keeps the wrong one is not repaired when it is numbered.
+    fn install_patchguardop(ctx: &mut crate::optimizeopt::OptContext) {
+        let future = Op::new(OpCode::GuardFutureCondition, &[]);
+        future.set_rd_resume_position(FUTURE_CONDITION_POS);
+        ctx.patchguardop = Some(future);
+        ctx.snapshot_boxes = (0..=FOREIGN_POS)
+            .map(|_| Some(crate::optimizeopt::SnapshotBoxList::new()))
+            .collect();
+    }
+
+    fn emitted_guard_positions(ctx: &crate::optimizeopt::OptContext) -> Vec<i32> {
+        ctx.new_operations
+            .iter()
+            .filter(|op| op.opcode.is_guard())
+            .map(|op| op.rd_resume_position())
+            .collect()
+    }
+
+    /// `OptUnroll.inline_short_preamble`: a replayed guard is a copy of a
+    /// guard from the preamble trace, and takes `patchguardop`'s resume
+    /// position in place of the one it arrives with.
     #[test]
-    fn inline_short_preamble_declines_a_replayed_guard_with_no_patchguardop() {
+    fn inline_short_preamble_resumes_a_replayed_guard_at_the_patchguardop() {
         use crate::optimizeopt::shortpreamble::{ShortPreamble, ShortPreambleOp};
 
         let mut optimizer = Optimizer::new();
         let mut ctx = crate::optimizeopt::OptContext::with_num_inputs(2, 0);
+        install_patchguardop(&mut ctx);
 
         let short_input_operand = rooted_resop_operand(Type::Int, 11);
         let jump_arg_box = rooted_resop_operand(Type::Int, 12);
 
-        // A guard carrying the PREAMBLE trace's resume coordinate.
         let guard = Op::new(
             OpCode::GuardTrue,
             std::slice::from_ref(&short_input_operand),
         );
         guard.pos().set(OpRef::void_op(13));
-        guard.set_rd_resume_position(4242);
+        guard.set_rd_resume_position(FOREIGN_POS);
 
         let mut short_preamble = ShortPreamble::empty();
         short_preamble.inputargs = vec![short_input_operand];
@@ -11233,8 +11187,7 @@ mod tests {
             fail_arg_mapping: Vec::new(),
         }];
 
-        assert!(ctx.patchguardop.is_none());
-        let extra = OptUnroll::inline_short_preamble(
+        OptUnroll::inline_short_preamble(
             &[jump_arg_box.clone()],
             &[jump_arg_box],
             &short_preamble,
@@ -11242,36 +11195,26 @@ mod tests {
             &mut ctx,
         );
 
-        assert!(extra.is_empty(), "declined inlining returns no extra args");
-        assert!(
-            ctx.take_invalid_loop().is_some(),
-            "the caller must see an InvalidLoop and fall back to jump_to_preamble"
-        );
+        assert!(ctx.take_invalid_loop().is_none());
+        assert_eq!(emitted_guard_positions(&ctx), vec![FUTURE_CONDITION_POS]);
     }
 
-    /// unroll.py:333 dereferences `self.optimizer.patchguardop` before stamping
-    /// the guards `generate_guards` produced, which upstream can do because
-    /// `reached_loop_header` emits a GUARD_FUTURE_CONDITION before the closing
-    /// JUMP of every trace that reaches it — a bridge included
-    /// (pyjitpl.py). pyre records that GFC only on the loop path, so
-    /// a bridge arrives here with whatever `optimize_bridge` could synthesize
-    /// from its own body guards, and a bridge with no such guard arrives with
-    /// none. Skip the target token instead of dereferencing.
+    /// `OptUnroll._jump_to_existing_trace`: the guards `generate_guards`
+    /// invents resume at `patchguardop`'s position.
     #[test]
-    fn jump_to_existing_trace_declines_a_target_needing_guards_with_no_patchguardop() {
+    fn jump_to_existing_trace_resumes_extra_guards_at_the_patchguardop() {
         use crate::history::TargetToken;
         use crate::optimizeopt::intutils::IntBound;
         use crate::optimizeopt::virtualstate::{VirtualState, VirtualStateInfo};
 
         let mut optimizer = Optimizer::new();
         let mut ctx = crate::optimizeopt::OptContext::with_inputarg_types(1, &[Type::Int]);
+        install_patchguardop(&mut ctx);
         let arg = ctx.inputarg_at(0).expect("typed jump arg");
 
-        // The incoming state knows nothing statically; the target demands a
-        // narrow bound and the concrete runtime value falls inside it, which is
-        // virtualstate.py:493-498's runtime fallback — it manufactures
-        // INT_GE/INT_LE + GUARD_TRUE pairs (intutils.py make_guards
-        // `IntBound.make_guards`) rather than rejecting the target.
+        // The incoming state knows nothing statically and the runtime value
+        // falls inside the target's bound, so `IntBound.make_guards` emits a
+        // comparison and a GUARD_TRUE per end.
         let incoming = VirtualState::new(vec![VirtualStateInfo::Unknown(Type::Int)]);
         let runtime_box = Operand::const_from_value_in(Value::Int(5), &ctx.arena);
         let target_tokens = vec![TargetToken::new_loop(1)];
@@ -11280,10 +11223,7 @@ mod tests {
                 IntBound::bounded(0, 10),
             )]));
 
-        let unroll = OptUnroll::default();
-        assert!(ctx.patchguardop.is_none());
-        assert!(optimizer.patchguardop.is_none());
-        let vs = unroll.jump_to_existing_trace_with_vs(
+        let vs = OptUnroll::default().jump_to_existing_trace_with_vs(
             std::slice::from_ref(&arg),
             None,
             &target_tokens,
@@ -11294,15 +11234,11 @@ mod tests {
             Some(incoming),
         );
 
-        // unroll.py:207-211 reads the result as "None means a target matched and
-        // the jump was retargeted"; a returned virtual state means none did, and
-        // `optimize_bridge` falls back to jump_to_preamble. The point of the test
-        // is that the declined target reaches that fallback instead of
-        // dereferencing the absent patchguardop.
-        assert!(
-            vs.is_some(),
-            "the only target token needed extra guards it could not stamp, so it \
-             must be declined and the caller left to jump_to_preamble"
+        assert!(vs.is_none(), "the target matches and takes the JUMP");
+        assert!(ctx.take_invalid_loop().is_none());
+        assert_eq!(
+            emitted_guard_positions(&ctx),
+            vec![FUTURE_CONDITION_POS, FUTURE_CONDITION_POS]
         );
     }
 
@@ -11411,7 +11347,8 @@ mod tests {
                 Operand::const_from_value_in(Value::Int(1), &unroll.compile_arena),
             ],
         );
-        let mut ops = vec![call, getfield, ovf, guard, inc];
+        let future = Op::new(OpCode::GuardFutureCondition, &[]);
+        let mut ops = vec![call, getfield, ovf, guard, inc, future];
         assign_positions(&mut ops, 2);
         let jump = Op::new(OpCode::Jump, &[passed, rooted_resop_operand(Type::Int, 6)]);
         ops.push(jump);

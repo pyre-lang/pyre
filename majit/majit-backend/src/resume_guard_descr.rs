@@ -37,7 +37,7 @@ use std::any::Any;
 use std::cell::UnsafeCell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 
 use majit_ir::{
     AccumInfo, Const, Descr, DescrRef, FailDescr, GuardPendingFieldEntry, HandleFailClass,
@@ -163,9 +163,11 @@ pub struct ResumeGuardDescr {
     pub payload: RdPayload,
     /// RPython history.py:127 rd_vector_info — no Mutex needed, single-threaded.
     pub vector_info: UnsafeCell<Option<Box<AccumInfo>>>,
-    /// `compile.py` `descr.rd_loop_token = clt` — owning
-    /// `Arc<CompiledLoopToken>`.
-    pub rd_loop_token_clt: UnsafeCell<Option<Arc<CompiledLoopToken>>>,
+    /// `compile.py` `descr.rd_loop_token = clt`. The strong edge is the one
+    /// between the two GC objects (`fail_descr_cell`, `clt_cell`); a Rust
+    /// holder of the descr reads the token through this slot, which must not
+    /// keep the cycle alive.
+    pub rd_loop_token_clt: UnsafeCell<Option<Weak<CompiledLoopToken>>>,
     /// `history.py` `AbstractFailDescr._attrs_ = ('adr_jump_offset',
     /// 'rd_locs', 'rd_loop_token', 'rd_vector_info')`.
     pub adr_jump_offset: UnsafeCell<usize>,
@@ -465,13 +467,13 @@ impl FailDescr for ResumeGuardDescr {
     }
     fn rd_loop_token_clt(&self) -> Option<&dyn Any> {
         let cell = unsafe { &*self.rd_loop_token_clt.get() };
-        cell.as_ref().map(|arc| arc as &dyn Any)
+        cell.as_ref().map(|weak| weak as &dyn Any)
     }
     fn set_rd_loop_token_clt(&self, clt: Arc<dyn Any + Send + Sync>) {
         let typed: Arc<CompiledLoopToken> = clt
             .downcast::<CompiledLoopToken>()
             .expect("set_rd_loop_token_clt expected Arc<CompiledLoopToken>");
-        unsafe { *self.rd_loop_token_clt.get() = Some(typed) };
+        unsafe { *self.rd_loop_token_clt.get() = Some(Arc::downgrade(&typed)) };
     }
     fn is_back_edge_poll(&self) -> bool {
         self.back_edge_poll.load(Ordering::Relaxed)

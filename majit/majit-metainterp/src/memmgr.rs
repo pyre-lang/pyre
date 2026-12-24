@@ -12,9 +12,11 @@
 //!
 //! In pyre this is achieved by `alive_loops` storing
 //! `Arc<JitCellToken>`. When an entry is removed, the Arc drops; when
-//! the last strong reference goes, `JitCellToken::drop` calls
-//! `CompiledLoopToken::free_loop_and_bridges` (`llmodel.py`) and the
-//! CLT `Drop` bumps `total_freed_*` (`model.py` `CompiledLoopToken.__del__`).
+//! the last strong reference goes, the token stops rooting the GC object
+//! of its `CompiledLoopToken`. Once no frame names one of the loop's descrs
+//! either, a major collection finalizes that object, and the CLT `Drop`
+//! runs `free_loop_and_bridges` (`llmodel.py`) and bumps `total_freed_*`
+//! (`model.py` `CompiledLoopToken.__del__`).
 //!
 //! The long-lived cell handle on a compiled token is weak —
 //! `BaseJitCell::loop_token` (`warmstate.py`) — so `alive_loops` is the
@@ -60,9 +62,9 @@ struct MemoryManagerInner {
     /// looptoken object itself.  In Rust the dict key uses the Arc's
     /// pointer-id (stable while the Arc lives) and the value IS the
     /// strong Arc reference: removing the entry drops the Arc, and
-    /// dropping the last strong reference fires `JitCellToken::drop`
-    /// (mirrors `LoopToken.__del__` calling `cpu.free_loop_and_bridges`
-    /// at `memmgr.py:13-14`).
+    /// dropping the last strong reference lets the collector finalize the
+    /// `CompiledLoopToken`, which frees the code (`memmgr.py`
+    /// `MemoryManager` docstring).
     ///
     /// **Pointer-key soundness:** `*const JitCellToken` is used **only
     /// as an associative-container key**. The Arc value held alongside guarantees the
@@ -220,9 +222,8 @@ impl MemoryManagerInner {
     /// Returns the evicted token objects, where upstream returns `None`:
     /// `LoopToken.__del__` (`memmgr.py`) lets the CLT run
     /// `cpu.free_loop_and_bridges` once `alive_loops` drops the token.
-    /// Pyre does the same in `JitCellToken::drop` /
-    /// `CompiledLoopToken::drop`. Callers discard the Vec; eviction is
-    /// the drop of these Arcs.
+    /// `CompiledLoopToken::drop` does that here. Callers discard the Vec;
+    /// eviction is the drop of these Arcs.
     pub fn next_generation(&mut self) -> Vec<Arc<JitCellToken>> {
         self.current_generation += 1;
         if self.current_generation == self.next_check {

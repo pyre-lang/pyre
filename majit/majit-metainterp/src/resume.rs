@@ -9586,10 +9586,9 @@ impl<'a> ResolvedJitCode<'a> {
     }
 }
 
-/// resume.py `consume_boxes` liveness split for a generic JitDriver
-/// `setup_bridge_sym`: the live register indices of a guard's resume frame,
-/// split by the three liveness banks (int / ref / float).  A frame decoded
-/// by `rebuild_from_numbering` lays its `values` out in this same bank order
+/// The live register indices of a guard's resume frame, split by the three
+/// liveness banks (int / ref / float).  A frame decoded by
+/// `rebuild_from_numbering` lays its `values` out in this same bank order
 /// (all int-bank values, then all ref-bank, then float), so the i-th `int`
 /// index here pairs with the i-th int-bank `RebuiltValue`.
 #[derive(Default, Clone, Debug)]
@@ -9605,15 +9604,14 @@ impl FrameLivenessRegIndices {
     }
 }
 
-/// Materialized `enumerate_vars` kept for `JitDriver::start_bridge_tracing`
-/// → `setup_bridge_sym`.
+/// `enumerate_vars` with each bank's indices collected into a vector, for a
+/// reader that wants to look at the whole live set: the bridge debug log
+/// (`MAJIT_BRIDGE_DEBUG`) and the tests.
 ///
-/// `setup_bridge_sym` is static and metainterp-blind: it runs in a different
-/// function and has no jitcode, so it cannot walk `enumerate_vars` itself.
-/// `start_bridge_tracing` stores these three banks on the trace ctx and the
-/// macro reads them back. `bridge_from_guard_resume_position` does not use
-/// this; it drives `enumerate_vars` once and pairs each index with the next
-/// rebuilt value in the callback.
+/// The bridge entry does not go through this. `consume_portal_resume_section`
+/// and `bridge_from_guard_resume_position` drive `enumerate_vars` directly and
+/// pair each index with the next rebuilt value in the callback, as
+/// `resume.py ResumeDataBoxReader.consume_boxes` does.
 ///
 /// Returns empty banks when `pc` is not a decodable liveness startpoint
 /// (`JitCode::can_decode_live_vars` is false, or the three length bytes do
@@ -9621,8 +9619,8 @@ impl FrameLivenessRegIndices {
 /// missing startpoint (`MissingLiveness`); a frame resuming through the
 /// Python pc legitimately has no JitCode liveness at this coordinate, so
 /// this declines instead of panicking. An empty return can mask a genuinely
-/// bad resume coordinate (the caller then seeds nothing), so each decline
-/// is logged under `MAJIT_BRIDGE_DEBUG`.
+/// bad resume coordinate, so each decline is logged under
+/// `MAJIT_BRIDGE_DEBUG`.
 pub fn read_frame_liveness_reg_indices(
     jitcode: &crate::jitcode::JitCode,
     pc: usize,

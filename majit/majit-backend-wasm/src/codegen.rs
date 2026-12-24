@@ -2521,13 +2521,27 @@ fn home_item_index(frame: FrameGeometry, home: u32) -> u32 {
     (frame.home_ofs(home as u64) as usize / sign) as u32
 }
 
-/// Intern equal bitmaps so each distinct safepoint map is one parked block.
+/// `jf_frame` item of a FINISH's Ref result: value slot 0.
+const FINISH_RESULT_ITEM: u32 = (FRAME_SLOT_BASE as usize / std::mem::size_of::<isize>()) as u32;
+
+/// `BaseAssembler.gcmap_for_finish`: marks the result only. The `jf_descr` of a
+/// finished frame keeps no loop, so this map belongs to none.
+pub(crate) static GCMAP_FOR_FINISH: [usize; 2] = [1, 1 << FINISH_RESULT_ITEM];
+
+/// Intern equal bitmaps so each distinct map of one build is parked once.
 struct ParkedGcmaps {
     sink: usize,
     cached: Vec<(Box<[usize]>, i64)>,
 }
 
 impl ParkedGcmaps {
+    fn new(sink: usize) -> Self {
+        ParkedGcmaps {
+            sink,
+            cached: Vec::new(),
+        }
+    }
+
     fn intern(&mut self, mut indices: Vec<u32>) -> i64 {
         if indices.is_empty() {
             return 0;
@@ -2540,7 +2554,7 @@ impl ParkedGcmaps {
                 return *ptr;
             }
         }
-        let ptr = crate::release::park_gcmap_raw(self.sink, map.clone()) as i64;
+        let ptr = crate::release::park_gcmap(self.sink, map.clone()) as i64;
         self.cached.push((map, ptr));
         ptr
     }
@@ -2772,10 +2786,7 @@ fn build_site_gcmaps(
     sink: usize,
     park: bool,
 ) -> (Vec<i64>, Vec<Vec<(u32, u32)>>) {
-    let mut parked = ParkedGcmaps {
-        sink,
-        cached: Vec::new(),
-    };
+    let mut parked = ParkedGcmaps::new(sink);
     let mut ptrs = Vec::with_capacity(ops.len());
     let mut homes = Vec::with_capacity(ops.len());
     for (at, op) in ops.iter().enumerate() {
@@ -4073,8 +4084,6 @@ pub struct GuardExit {
     pub force_ref_home_indices: Vec<u32>,
     /// `GUARD_NOT_FORCED_2`: this guard's homes are `assembler._finish_gcmap`.
     pub publishes_finish_gcmap: bool,
-    /// Cell address the exit stores in `jf_descr`. Filled before emit.
-    pub descr_cell: usize,
     /// Compile-time map the exit stores in `jf_gcmap`. `0` stores a null map.
     pub exit_gcmap_ptr: usize,
     /// The GUARD_VALUE operand this exit parks in the trace's counter slot,
@@ -4845,7 +4854,6 @@ fn collect_guards_and_vars(inputargs: &[InputArgRc], ops: &[Op]) -> (Vec<GuardEx
                 is_finish: op.opcode == OpCode::Finish,
                 force_ref_home_indices: Vec::new(),
                 publishes_finish_gcmap: false,
-                descr_cell: 0,
                 exit_gcmap_ptr: 0,
                 counter_value_spill,
                 bridge_cell: 0,
@@ -5045,9 +5053,9 @@ pub struct CaParams {
     /// A compiled bridge with more captures than its source also leaves
     /// this false: it writes those slots on the first crossing.
     pub home_gcmap_null_grown_labels: bool,
-    /// `LoopAsmResources` that owns maps published by this build. `0` leaks
-    /// the map (`allocate_gcmap`'s `Box::into_raw`) for a direct codegen test.
-    pub gcmap_sink: usize,
+    /// `LoopAsmResources` that owns the maps and the guard-exit blob of this
+    /// build. `0` leaks them for a direct codegen test.
+    pub resources_sink: usize,
     /// Guest address of `[descr_cell, gcmap]` pairs, one pair per guard,
     /// indexed by `guard_idx - fail_index_base`. `0` in a direct codegen
     /// test: the exit still loads a pair, from offset 0, so two builds of
@@ -6244,15 +6252,17 @@ pub(crate) fn build_wasm_module_reporting_shortage(
         }
     }
     // `generate_quick_failure` stores `guardtok.gcmap` into `jf_gcmap` and
-    // the descr into `jf_descr` before the recovery stub returns. The cell
-    // address is stable for the loop's `LoopAsmResources`. A FINISH after
-    // GUARD_NOT_FORCED_2 publishes that guard's `_finish_gcmap` (plus the
-    // result Ref when there is one), matching `genop_finish`.
+    // the descr into `jf_descr` before the recovery stub returns. A FINISH
+    // after GUARD_NOT_FORCED_2 publishes that guard's `_finish_gcmap` (plus
+    // the result Ref when there is one), matching `genop_finish`. The frame of
+    // any other FINISH keeps no loop, so its map is [`GCMAP_FOR_FINISH`].
     let mut pending_finish: Vec<u32> = Vec::new();
+    let mut exit_gcmaps = ParkedGcmaps::new(ca.resources_sink);
     for guard in guards.iter_mut() {
-        guard.descr_cell = crate::failguard::alloc_exit_cell(ca.gcmap_sink, guard.fail_index);
         let mut indices = if guard.is_finish {
-            pending_finish.clone()
+            // The FINISH ends the arm GUARD_NOT_FORCED_2 is in. An inlined
+            // region's FINISH is in another one.
+            std::mem::take(&mut pending_finish)
         } else {
             ref_spill_item_indices(guard, sign)
         };
@@ -6267,10 +6277,10 @@ pub(crate) fn build_wasm_module_reporting_shortage(
         if guard.publishes_finish_gcmap {
             pending_finish.clone_from(&guard.force_ref_home_indices);
         }
-        guard.exit_gcmap_ptr = if indices.is_empty() {
-            0
+        guard.exit_gcmap_ptr = if guard.is_finish && indices == [FINISH_RESULT_ITEM] {
+            GCMAP_FOR_FINISH.as_ptr() as usize
         } else {
-            crate::release::park_gcmap_raw(ca.gcmap_sink, gcmap_for_item_indices(&indices))
+            exit_gcmaps.intern(indices) as usize
         };
     }
     let shortage = if num_ref_homes > frame.addressable_ordinary_homes() {
@@ -6507,7 +6517,7 @@ pub(crate) fn build_wasm_module_reporting_shortage(
         && !planned_guard_exits.words.is_empty()
     {
         let base = crate::release::park_guard_exit_blob(
-            ca.gcmap_sink,
+            ca.resources_sink,
             planned_guard_exits.words.into_boxed_slice(),
         );
         // A zero address is the inline sentinel (`emit_outlined_guard_exit`).
@@ -6690,7 +6700,7 @@ pub(crate) fn build_wasm_module_reporting_shortage(
         let depth_check =
             (skip_wide_entry_depth_check && ca.realloc_fn_ptr != 0 && residual_max_arity.is_some())
                 .then(|| {
-                    let gcmap_ptr = realloc_entry_gcmap(*frame, inputargs, ca.gcmap_sink);
+                    let gcmap_ptr = realloc_entry_gcmap(*frame, inputargs, ca.resources_sink);
                     LabelParamDepthCheck {
                         realloc_fn_ptr: ca.realloc_fn_ptr,
                         residual_types: &types,
@@ -7623,7 +7633,7 @@ fn build_function(
         && ca.realloc_fn_ptr != 0
         && let Some(base) = residual_types
     {
-        let gcmap_ptr = realloc_entry_gcmap(frame, entry_inputargs, ca.gcmap_sink);
+        let gcmap_ptr = realloc_entry_gcmap(frame, entry_inputargs, ca.resources_sink);
         emit_check_frame_depth(
             &mut sink,
             entry_frame_depth_items(&ca, &frame),
@@ -7669,7 +7679,7 @@ fn build_function(
         &store_at,
         ops,
         &region_spans,
-        ca.gcmap_sink,
+        ca.resources_sink,
         ca.compute_home_gcmap,
     );
     let site_store_homes = build_site_store_homes(
@@ -13332,13 +13342,12 @@ fn emit_force_bracket_before_call(
 /// collection. Ref pointers are 8-aligned, which is what makes the low tag bit
 /// free to tell an offset from a value.
 ///
-/// A non-null `ConstPtr` has no home. Publishing its compile-time address
-/// into the untraced force slot goes stale if the bracketed call collects.
-/// Homes use
-/// `offset * 2 + 1` (bit 0 set; bit 1 is clear because `offset` is
-/// 8-aligned). A table slot is published as `abs_addr | 3` so consume
-/// reloads the forwarded table entry after the collection. `undefined`
-/// and a null constant still publish a literal 0.
+/// A non-null `ConstPtr` has no home, and its compile-time address goes stale
+/// when the bracketed call collects. Its GC-table slot is published as
+/// `slot_addr | 3` (a homed Ref has bit 1 clear, because home offsets are
+/// 8-aligned), and the reader loads the forwarded entry. The guard descr of an
+/// armed frame keeps the CompiledLoopToken, and with it the table.
+/// `undefined` and a null constant publish 0.
 #[allow(clippy::too_many_arguments)]
 fn emit_force_arm(
     sink: &mut PeepSink<'_, '_>,
@@ -13371,8 +13380,6 @@ fn emit_force_arm(
             if g.is_null() {
                 sink.i64_const(0);
             } else if let Some((base, index)) = const_tables.slot(const_table_base, g.0) {
-                // Tag the GC-table slot so `dead_frame_from_forced_frame`
-                // reloads after a collection inside the bracketed call.
                 let addr = i64::from(base)
                     + i64::from(index) * std::mem::size_of::<majit_ir::GcRef>() as i64;
                 sink.i64_const(addr | 3);
@@ -13794,8 +13801,8 @@ fn physical_fail_slot(guard: &GuardExit, index: usize) -> Option<usize> {
     guard.fail_locs.get(index).copied().flatten()
 }
 
-/// Gcmap of this entry's Ref inputs at `spill_slot_ofs(k)`, parked on the
-/// module's `LoopAsmResources`. Zero when no input is a Ref.
+/// Parked gcmap of this entry's Ref inputs at `spill_slot_ofs(k)`. Zero when
+/// no input is a Ref.
 fn realloc_entry_gcmap(frame: FrameGeometry, inputargs: &[InputArgRc], sink: usize) -> i64 {
     let sign = std::mem::size_of::<isize>();
     let mut indices = Vec::new();
@@ -13809,7 +13816,7 @@ fn realloc_entry_gcmap(frame: FrameGeometry, inputargs: &[InputArgRc], sink: usi
     if indices.is_empty() {
         return 0;
     }
-    crate::release::park_gcmap_raw(sink, gcmap_for_item_indices(&indices)) as i64
+    crate::release::park_gcmap(sink, gcmap_for_item_indices(&indices)) as i64
 }
 
 fn ref_spill_item_indices(guard: &GuardExit, sign: usize) -> Vec<u32> {

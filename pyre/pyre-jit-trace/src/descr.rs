@@ -732,6 +732,16 @@ pub static JITFRAME_GC_TYPE_ID_CELL: pyre_object::lltype::TypeIdCell =
 /// The struct lives in `majit_backend`, which cannot depend on `pyre_object`.
 pub static FAIL_DESCR_CELL_GC_TYPE_ID_CELL: pyre_object::lltype::TypeIdCell =
     pyre_object::lltype::TypeIdCell::auto();
+/// `gctypelayout.py` `TypeLayoutBuilder.get_type_id` identity for the
+/// `CompiledLoopToken` MiniMark cell (`model.py CompiledLoopToken`).
+/// The struct lives in `majit_backend`, which cannot depend on `pyre_object`.
+pub static CLT_CELL_GC_TYPE_ID_CELL: pyre_object::lltype::TypeIdCell =
+    pyre_object::lltype::TypeIdCell::auto();
+/// `gctypelayout.py` `TypeLayoutBuilder.get_type_id` identity for
+/// `gcreftracer.py` `GCREFTRACER`.
+/// The struct lives in `majit_gc`, which cannot depend on `pyre_object`.
+pub static GCREF_TRACER_GC_TYPE_ID_CELL: pyre_object::lltype::TypeIdCell =
+    pyre_object::lltype::TypeIdCell::auto();
 /// GC type id for JitVirtualRef (virtualref.py — JIT_VIRTUAL_REF).
 pub const VREF_GC_TYPE_ID: u32 = 4;
 /// `gctypelayout.py` `TypeLayoutBuilder.get_type_id` identity for JIT_VIRTUAL_REF.

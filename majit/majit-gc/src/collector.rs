@@ -1156,6 +1156,12 @@ pub struct MiniMarkGC {
     /// The registered fail-descr cell type, once the frontend has named it
     /// (`GcAllocator::set_fail_descr_cell_type_id`).
     fail_descr_cell_type_id: Option<u32>,
+    /// Which registered type is the `CompiledLoopToken` cell
+    /// (`GcAllocator::set_clt_cell_type_id`).
+    clt_cell_type_id: Option<u32>,
+    /// Which registered type is `GCREFTRACER`
+    /// (`GcAllocator::set_gcref_tracer_type_id`).
+    gcref_tracer_type_id: Option<u32>,
     /// Root set.
     pub roots: RootSet,
     /// incminimark.py:344 `old_objects_pointing_to_young = AddressStack()`.
@@ -1553,6 +1559,8 @@ impl MiniMarkGC {
             types: TypeRegistry::new(),
             jitframe_type_id: None,
             fail_descr_cell_type_id: None,
+            clt_cell_type_id: None,
+            gcref_tracer_type_id: None,
             roots: RootSet::new(),
             old_objects_pointing_to_young: Vec::new(),
             pending_gc_tables: Vec::new(),
@@ -11846,6 +11854,30 @@ impl GcAllocator for MiniMarkGC {
 
     fn fail_descr_cell_type_id(&self) -> Option<u32> {
         self.fail_descr_cell_type_id
+    }
+
+    fn set_clt_cell_type_id(&mut self, id: u32) {
+        assert!(
+            (id as usize) < self.types.len(),
+            "clt-cell type id {id} is not registered on this collector"
+        );
+        self.clt_cell_type_id = Some(id);
+    }
+
+    fn clt_cell_type_id(&self) -> Option<u32> {
+        self.clt_cell_type_id
+    }
+
+    fn set_gcref_tracer_type_id(&mut self, id: u32) {
+        assert!(
+            (id as usize) < self.types.len(),
+            "gcref-tracer type id {id} is not registered on this collector"
+        );
+        self.gcref_tracer_type_id = Some(id);
+    }
+
+    fn gcref_tracer_type_id(&self) -> Option<u32> {
+        self.gcref_tracer_type_id
     }
 
     /// gc.py `GcLLDescr_framework.supports_guard_gc_type = True`.

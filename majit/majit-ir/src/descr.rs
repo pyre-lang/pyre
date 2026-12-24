@@ -6079,19 +6079,18 @@ pub trait FailDescr: Descr {
 
     /// `compile.py` `descr.rd_loop_token = clt` line-by-line port.
     ///
-    /// Returns the owning `Arc<CompiledLoopToken>` typed as `&dyn Any`
+    /// Returns the owning token as a `Weak<CompiledLoopToken>` typed `&dyn Any`
     /// (the `token_handle_any` pattern — `majit-ir` cannot reference
     /// `majit-backend::CompiledLoopToken` without a dependency cycle).
-    /// Consumers in `majit-metainterp` downcast to
-    /// `Arc<CompiledLoopToken>` and chain `clt.upgrade_loop_token()` to
-    /// reach the owning `JitCellToken` via the weakref clt holds per
-    /// `compile.py:180-181`.
+    /// Consumers go through `majit_backend::descr_owning_clt` and chain
+    /// `clt.upgrade_loop_token()` to reach the owning `JitCellToken` via the
+    /// weakref clt holds (`compile.py record_loop_or_bridge`).
     ///
     /// Default `None` — non-resume FailDescrs (`_DoneWithThisFrameDescr`
     /// family, `ExitFrameWithExceptionDescrRef`) are skipped by
     /// `compile.py isinstance(descr, ResumeDescr)` and never receive
     /// a clt stamp.  `ResumeGuardDescr` (and subclasses) override this to
-    /// return the captured `Arc<CompiledLoopToken>`; the bridge-source
+    /// return the captured `Weak<CompiledLoopToken>`; the bridge-source
     /// path consumes the metainterp `AbstractFailDescr` Arc directly so
     /// no proxy override is needed.
     fn rd_loop_token_clt(&self) -> Option<&dyn std::any::Any> {
@@ -6100,8 +6099,7 @@ pub trait FailDescr: Descr {
 
     /// `compile.py:186` setter for the new clt-typed slot. Default
     /// panics — only resume guard descrs accept this.  Implementations
-    /// store the Arc cast back to `Arc<CompiledLoopToken>` via
-    /// `downcast`; the trait keeps the parameter as
+    /// downgrade the `Arc<CompiledLoopToken>` they `downcast` to; the trait keeps the parameter as
     /// `Arc<dyn Any + Send + Sync>` so `majit-ir` does not depend on
     /// `majit-backend`.
     fn set_rd_loop_token_clt(&self, _clt: std::sync::Arc<dyn std::any::Any + Send + Sync>) {

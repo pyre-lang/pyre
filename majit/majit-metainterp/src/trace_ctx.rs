@@ -998,13 +998,6 @@ pub struct TraceCtx {
     /// `metainterp.framestack`, so the collector reaches their register
     /// boxes. `MetaInterp::walk_active_trace_refs` reads the boxes from here.
     pub(crate) active_bridge_inline_carrier: Option<std::rc::Rc<BridgeInlineCarrier>>,
-    /// resume.py consume_boxes parity: per-bank live register indices
-    /// of the bridge's root (section 0) guard resume frame, stashed by
-    /// `start_bridge_tracing` (which has the dispatch JitCode) so a
-    /// JitDriver `setup_bridge_sym` (a static trait method with no
-    /// metainterp access) can map each decoded frame value to its
-    /// sym slot via `reg_idx - identity_base`.
-    pub(crate) bridge_reg_indices: Option<crate::resume::FrameLivenessRegIndices>,
     /// `resume.py` `VirtualCache`, shared by the split readers that
     /// upstream keeps on one `ResumeDataBoxReader`: `setup_bridge_sym`
     /// and `ResumeDataBoxReader.consume_boxes`. Indexed by virtual
@@ -2828,7 +2821,6 @@ impl TraceCtx {
             liveness_cache: crate::pyjitpl::LivenessCache::default(),
             bridge_inline_carrier: None,
             active_bridge_inline_carrier: None,
-            bridge_reg_indices: None,
             bridge_virtual_ops: Vec::new(),
             bridge_resume_data: None,
             bridge_source_is_exception_guard: false,
@@ -3027,19 +3019,6 @@ impl TraceCtx {
                 }
             }
         }
-    }
-
-    /// Stash the bridge guard frame's per-bank live register indices (set by
-    /// `start_bridge_tracing` before `setup_bridge_sym`).
-    pub fn set_bridge_reg_indices(&mut self, indices: crate::resume::FrameLivenessRegIndices) {
-        self.bridge_reg_indices = Some(indices);
-    }
-
-    /// The bridge guard frame's per-bank live register indices, if stashed.
-    /// A JitDriver `setup_bridge_sym` reads this to map each decoded frame
-    /// value (laid out int-bank then ref-bank then float) to its sym slot.
-    pub fn bridge_reg_indices(&self) -> Option<&crate::resume::FrameLivenessRegIndices> {
-        self.bridge_reg_indices.as_ref()
     }
 
     /// Box already allocated for virtual `vidx` by an earlier reader of

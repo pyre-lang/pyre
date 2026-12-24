@@ -50,6 +50,48 @@ fn test_just_finish() {
     assert!(descr.is_finish());
 }
 
+/// `assembler.py get_asmmemmgr_blocks(looptoken)`: the `CompiledLoopToken`
+/// is the only owner of the loop's code, also while a caller still holds the
+/// `JitCellToken`.
+#[test]
+fn loop_code_is_owned_by_the_compiled_loop_token() {
+    fn is_block<T: 'static>(block: &dyn std::any::Any, code: &Arc<T>) -> bool {
+        block
+            .downcast_ref::<Arc<T>>()
+            .is_some_and(|block| Arc::ptr_eq(block, code))
+    }
+
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
+    let backend = DynasmBackend::new();
+    backend.attach_default_test_descrs();
+    let token = JitCellToken::new(1);
+    let finish = Op::new(OpCode::Finish, &[]);
+    finish.pos().set(OpRef::void_op(0));
+    finish.set_fail_arg_types(vec![]);
+    finish.setfailargs(vec![].into());
+    let ops = [OpRc::new(finish)];
+    common::rebind_trace_arg_boxes(&[], &ops);
+    backend
+        .compile_loop(&[], &ops, &token)
+        .expect("compile_loop");
+
+    let code = majit_backend_dynasm::runner::loop_code(&token);
+    assert_eq!(code.entry_ptr() as usize, token.ll_function_addr());
+    let clt = token.compiled_loop_token_expect();
+    {
+        let blocks = clt.asmmemmgr_blocks.lock();
+        assert_eq!(blocks.len(), 1);
+        assert!(is_block(&*blocks[0], &code));
+    }
+    // This handle and the block; the token's reference is weak.
+    assert_eq!(Arc::strong_count(&code), 2);
+    let weak = Arc::downgrade(&code);
+    drop(code);
+    assert!(weak.upgrade().is_some());
+    clt.free_loop_and_bridges();
+    assert!(weak.upgrade().is_none());
+}
+
 #[test]
 fn guard_not_forced_2_arms_returned_force_token_and_preserves_failargs() {
     let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
@@ -1843,4 +1885,5 @@ fn failed_fail_descr_cell_allocation_fails_compile_loop() {
     );
     let clt = token.compiled_loop_token_expect();
     assert!(clt.asmmemmgr_gcreftracers.lock().is_empty());
+    assert!(clt.asmmemmgr_blocks.lock().is_empty());
 }

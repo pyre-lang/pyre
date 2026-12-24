@@ -79,6 +79,8 @@ pub(crate) struct X86CpuExt {
     /// entries, index `exc + 2 * withfloats`. `0` until
     /// `ensure_failure_recovery`. The helper does not bake a descr pointer.
     failure_recovery_code: [usize; 4],
+    /// `setup_once` `self.gcmap_for_finish`.
+    pub(crate) gcmap_for_finish: &'static [usize; 2],
     _failure_recovery_buffers: Vec<ArenaExecutableBuffer>,
 }
 
@@ -107,6 +109,7 @@ impl X86CpuExt {
             cond_call_slowpath: [0; 4],
             _cond_call_slowpath_buffers: Vec::new(),
             failure_recovery_code: [0; 4],
+            gcmap_for_finish: crate::gcmap::gcmap_for_finish(),
             _failure_recovery_buffers: Vec::new(),
         }
     }

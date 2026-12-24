@@ -1410,7 +1410,8 @@ impl JitCode {
     /// `JitCode.get_live_vars_info`.
     ///
     /// # Safety
-    /// `code` is this jitcode's published assembled body.
+    /// `code` is this jitcode's published assembled body, `pc` is in it, and
+    /// a `-live-` at `pc` is followed by its `OFFSET_SIZE` bytes.
     #[inline(always)]
     unsafe fn get_live_vars_info_in(&self, code: &[u8], mut pc: usize, op_live: u8) -> usize {
         debug_assert!(pc < code.len());
@@ -1468,8 +1469,18 @@ impl JitCode {
         let code = &self.body.published().code;
         #[cfg(debug_assertions)]
         self.assert_startpoint(pc);
-        // SAFETY: `published()` proved the body is set;
-        // `get_live_vars_info_in` is `JitCode.get_live_vars_info`.
+        // A pc outside `code`, or a `-live-` cut off before its offset, names
+        // no liveness either. The backstep needs no test of its own: it lands
+        // `OFFSET_SIZE + 1` before a pc that is in `code`.
+        let last = match code.get(pc) {
+            Some(&op) if op == op_live => pc + super::liveness::OFFSET_SIZE,
+            _ => pc,
+        };
+        if last >= code.len() {
+            self.missing_liveness(pc);
+        }
+        // SAFETY: `published()` proved the body is set, and every byte
+        // `get_live_vars_info_in` reads is at most `last`.
         unsafe { self.get_live_vars_info_in(code, pc, op_live) }
     }
 
@@ -4636,6 +4647,30 @@ mod tests {
             ..JitCodeBody::default()
         });
         jc.get_live_vars_info(0, 42);
+    }
+
+    /// A pc past the bytecode, and a `-live-` without its offset bytes, take
+    /// `_missing_liveness` instead of reading outside `code`.
+    #[test]
+    fn get_live_vars_info_outside_the_code_raises_missing_liveness() {
+        let live = 42;
+        for (code, pc) in [(vec![0x00], 1), (vec![], 0), (vec![live, 0x00], 0)] {
+            let jc = JitCode::new("outside");
+            jc.set_body(JitCodeBody {
+                code,
+                startpoints: None,
+                ..JitCodeBody::default()
+            });
+            let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                jc.get_live_vars_info(pc, live)
+            }))
+            .expect_err("no liveness there");
+            let message = err.downcast_ref::<String>().expect("a formatted panic");
+            assert!(
+                message.starts_with(&format!("missing liveness[{pc}] in outside")),
+                "{message}"
+            );
+        }
     }
 
     #[test]

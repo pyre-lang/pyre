@@ -8,7 +8,9 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 #[cfg(not(target_arch = "wasm32"))]
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicI64, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
 use std::sync::{Arc, OnceLock};
 
 use majit_ir::{Descr, FailDescr, GcRef, InputArg, InputArgRc, Op, OpRc, Type, Value};
@@ -121,6 +123,7 @@ pub fn fallback_cpu_tracker() -> &'static CpuTotalTracker {
 }
 
 pub mod call_stub;
+pub mod clt_cell;
 pub mod deadframe;
 pub mod eager;
 pub mod fail_descr_cell;
@@ -408,10 +411,22 @@ pub struct CompiledLoopToken {
     /// reads `_ll_initial_locs` and `frame_info`. `redirect_call_assembler`
     /// replaces it on the old token (shim lookup) and overlays a JMP at
     /// `_ll_function_addr` (`x86/assembler.py redirect_call_assembler`).
-    /// `free_loop_and_bridges` clears it, which breaks the
-    /// `CLT → target → fail descrs → rd_loop_token → CLT` cycle.
+    /// [`Self::retract_call_assembler`] clears it.
     pub call_assembler_target: parking_lot::RwLock<Option<Arc<dyn std::any::Any + Send + Sync>>>,
+    /// Payload address of this token's GC object ([`clt_cell`]), 0 without a
+    /// collector.
+    gc_cell: AtomicUsize,
+    /// The `GCREFTRACER` objects of [`Self::asmmemmgr_gcreftracers`], which
+    /// the token's GC object keeps. They do not move. The last ones may be
+    /// reserved for the next assembly ([`Self::reserve_gcreftracers`]).
+    gcref_tracers: parking_lot::Mutex<Vec<majit_ir::GcRef>>,
+    /// Type id of those objects, set with [`Self::gc_cell`].
+    gcref_tracer_type_id: AtomicU32,
 }
+
+/// One assembly has at most two gcref arrays: its fail-descr cells and its
+/// reference constants.
+const GCREF_ARRAYS_PER_ASSEMBLY: usize = 2;
 
 /// PyPy `model.py:296-307` `CompiledLoopToken.__init__` opens the
 /// `jit-mem-looptoken-alloc` debug section and bumps
@@ -470,6 +485,112 @@ impl CompiledLoopToken {
             cpu_tracker: parking_lot::Mutex::new(None),
             ca_unregister: parking_lot::Mutex::new(None),
             call_assembler_target: parking_lot::RwLock::new(None),
+            gc_cell: AtomicUsize::new(0),
+            gcref_tracers: parking_lot::Mutex::new(Vec::new()),
+            gcref_tracer_type_id: AtomicU32::new(0),
+        }
+    }
+
+    /// Payload address of this token's GC object, 0 without a collector and
+    /// after its finalizer ran.
+    #[inline]
+    pub fn gc_cell(&self) -> usize {
+        self.gc_cell.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_gc_cell(&self, addr: usize) {
+        self.gc_cell.store(addr, Ordering::Release);
+    }
+
+    /// Allocate the `GCREFTRACER` objects the next assembly needs, before any
+    /// of its code is reachable. `assembler.py patch_gcref_table` allocates
+    /// its tracer ahead of `patch_jump_for_descr`, where a `MemoryError` still
+    /// discards the assembly. An assembly that is rejected leaves the tracers
+    /// for the next one.
+    pub fn reserve_gcreftracers(&self) -> Result<(), BackendError> {
+        self.reserve_gcreftracers_with(
+            majit_gc::alloc_oldgen_typed,
+            majit_gc::gc_write_barrier_managed,
+        )
+    }
+
+    pub(crate) fn reserve_gcreftracers_with(
+        &self,
+        alloc: impl Fn(u32, usize) -> majit_ir::GcRef,
+        write_barrier: impl Fn(majit_ir::GcRef),
+    ) -> Result<(), BackendError> {
+        let cell = self.gc_cell();
+        if cell == 0 {
+            return Ok(());
+        }
+        let type_id = self.gcref_tracer_type_id.load(Ordering::Relaxed);
+        for _ in self.unfilled_gcref_tracers()..GCREF_ARRAYS_PER_ASSEMBLY {
+            let tracer = majit_gc::gcreftracer::new_gcref_tracer(type_id, &alloc);
+            if tracer.is_null() {
+                return Err(BackendError::CompilationFailed(
+                    "gcref tracer allocation failed".to_string(),
+                ));
+            }
+            self.gcref_tracers.lock().push(tracer);
+            write_barrier(majit_ir::GcRef(cell));
+        }
+        Ok(())
+    }
+
+    /// Length of the run of reserved tracers that ends
+    /// [`Self::gcref_tracers`]; they are filled in order.
+    fn unfilled_gcref_tracers(&self) -> usize {
+        self.gcref_tracers
+            .lock()
+            .iter()
+            .rev()
+            // The token's GC object keeps every tracer on the list.
+            .take_while(|&&tracer| unsafe { majit_gc::gcreftracer::is_unfilled_tracer(tracer) })
+            .count()
+    }
+
+    /// `assembler.py patch_gcref_table`: `make_gcref_tracer`, then
+    /// `gcreftracers.append(tracer)`. `tracer` lives as long as this token.
+    /// With a GC object the token names a `GCREFTRACER` for it, which
+    /// [`Self::reserve_gcreftracers`] allocated; without one a `GcTable`
+    /// stays a root.
+    pub fn append_gcreftracer(&self, tracer: Arc<dyn std::any::Any + Send + Sync>) {
+        self.append_gcreftracer_with(tracer, majit_gc::gc_write_barrier_managed);
+    }
+
+    pub(crate) fn append_gcreftracer_with(
+        &self,
+        tracer: Arc<dyn std::any::Any + Send + Sync>,
+        write_barrier: impl Fn(majit_ir::GcRef),
+    ) {
+        self.asmmemmgr_gcreftracers.lock().push(Arc::clone(&tracer));
+        if self.gc_cell() == 0 {
+            return;
+        }
+        let table = match tracer.downcast_ref::<fail_descr_cell::FailDescrCells>() {
+            Some(cells) => cells.table(),
+            None => tracer.downcast_ref::<majit_gc::GcTable>(),
+        };
+        let Some(table) = table else {
+            return;
+        };
+        let unfilled = self.unfilled_gcref_tracers();
+        assert!(unfilled > 0, "append_gcreftracer without a reserved tracer");
+        let obj = {
+            let tracers = self.gcref_tracers.lock();
+            tracers[tracers.len() - unfilled]
+        };
+        // The token's GC object keeps `obj`, and `tracer` outlives it.
+        unsafe { table.fill_tracer(obj, write_barrier) };
+    }
+
+    /// `llmodel.py free_loop_and_bridges`: turn off all gcreftracers. The
+    /// arrays go away with [`Self::asmmemmgr_gcreftracers`] and the code.
+    pub(crate) fn clear_gcref_tracers(&self) {
+        for tracer in std::mem::take(&mut *self.gcref_tracers.lock()) {
+            // The token's GC object names every tracer on the list, and its
+            // finalizer empties the list.
+            unsafe { majit_gc::gcreftracer::clear_gcref_tracer(tracer) };
         }
     }
 
@@ -593,20 +714,22 @@ impl CompiledLoopToken {
         *self.ca_unregister.lock() = Some((token_key, unregister));
     }
 
-    /// `llmodel.py` `AbstractCPU.free_loop_and_bridges`.
-    ///
-    /// Retracts the CALL_ASSEMBLER side table and drops the keepalive
-    /// lists. The tracer list is the Rust-side cycle
-    /// `CLT → asmmemmgr_gcreftracers → FailDescrStore →
-    /// ResumeGuardDescr.rd_loop_token → CLT`; RPython's GC collects that
-    /// cycle, so `__del__` can run `free_loop_and_bridges`. Here the
-    /// owner (`JitCellToken::drop`) must break it first or `Drop` never
-    /// runs. Idempotent: a second call finds empty lists.
-    pub fn free_loop_and_bridges(&self) {
+    /// Drop what a CALL_ASSEMBLER to this loop enters. A caller keeps the
+    /// target's `JitCellToken` (`history.py record_jump_to`), so nothing
+    /// enters the loop once that token is gone; its key can then name a new
+    /// token.
+    fn retract_call_assembler(&self) {
         if let Some((token_key, unregister)) = self.ca_unregister.lock().take() {
             unregister(self, token_key);
         }
         self.call_assembler_target.write().take();
+    }
+
+    /// `llmodel.py` `AbstractCPU.free_loop_and_bridges`, called from
+    /// `__del__`. Idempotent: a second call finds empty lists.
+    pub fn free_loop_and_bridges(&self) {
+        self.retract_call_assembler();
+        self.clear_gcref_tracers();
         self.asmmemmgr_gcreftracers.lock().clear();
         self.asmmemmgr_blocks.lock().clear();
     }
@@ -642,10 +765,16 @@ impl Drop for CompiledLoopToken {
 /// consume the metainterp ResumeGuardDescr Arc directly (Unified-Descr
 /// directly), so the chain resolves through the descr's
 /// own `rd_loop_token_clt` slot.
-pub fn descr_owning_clt(descr: &dyn FailDescr) -> Option<&Arc<CompiledLoopToken>> {
+///
+/// The descr holds the token weakly; the strong `rd_loop_token` edge is the
+/// one from the descr's GC cell to the token's ([`clt_cell`]). It answers for
+/// a descr read off a live frame, whose `jf_descr` names that cell, and for
+/// any descr of a loop whose `JitCellToken` is alive.
+pub fn descr_owning_clt(descr: &dyn FailDescr) -> Option<Arc<CompiledLoopToken>> {
     descr
         .rd_loop_token_clt()?
-        .downcast_ref::<Arc<CompiledLoopToken>>()
+        .downcast_ref::<std::sync::Weak<CompiledLoopToken>>()?
+        .upgrade()
 }
 
 /// `pyjitpl.py` reader chain: `resumedescr.rd_loop_token.loop_token_wref()`
@@ -670,10 +799,11 @@ pub fn descr_owning_jct(descr: &dyn FailDescr) -> Option<Arc<JitCellToken>> {
 /// does (via [`descr_owning_clt`]) and returns the green key stamped at
 /// [`CompiledLoopToken::set_loop_token_wref`]. Returns `None` when `descr`
 /// carries no owning clt or the stamp was never written. Does not lock the
-/// weak-reference mutex and does not upgrade the weak reference.
+/// `loop_token_wref` mutex and does not upgrade that weak reference.
 ///
 /// Unlike [`descr_owning_jct`], this keeps answering after the owning
-/// `JitCellToken` has been dropped by the memory manager. That matches
+/// `JitCellToken` has been dropped by the memory manager, for as long as a
+/// frame names the descr. That matches
 /// `compile.py AbstractResumeGuardDescr.must_compile` reading
 /// `self.rd_loop_token` and `pyjitpl.py` reading `resumedescr.rd_loop_token`:
 /// `rd_loop_token` is a strong attribute and never becomes unreadable.
@@ -814,8 +944,8 @@ pub struct JitCellToken {
     pub keepalive_tokens: parking_lot::Mutex<Vec<Arc<JitCellToken>>>,
     /// `rpython/jit/backend/model.py` `CompiledLoopToken` parity.
     ///
-    /// Carries per-compilation metadata: `asmmemmgr_blocks` (owned bridge
-    /// memory blocks — `model.py`), `asmmemmgr_gcreftracers`
+    /// Carries per-compilation metadata: `asmmemmgr_blocks` (owned loop
+    /// and bridge memory blocks — `model.py`), `asmmemmgr_gcreftracers`
     /// (`model.py:294`), `frame_info` (JIT frame layout —
     /// `x86/assembler.py:514`), `bridges_count`,
     /// `looptokens_redirected_to`. Populated eagerly by `JitCellToken::new`
@@ -824,21 +954,11 @@ pub struct JitCellToken {
     /// Interior mutability on fields uses `parking_lot::Mutex` because
     /// bridge compilation and execution may see `&JitCellToken` from
     /// multiple threads (compile_bridge receives `&JitCellToken`).
-    ///
-    /// The `Option<Arc<..>>` slot itself is wrapped in `parking_lot::Mutex`
-    /// because `register_call_assembler_target` reassigns it through
-    /// `&JitCellToken` when a token number is re-registered (preserving the
-    /// previously baked CLT pointer). Read a cloned handle via
-    /// `compiled_loop_token()`.
-    pub compiled_loop_token: parking_lot::Mutex<Option<Arc<CompiledLoopToken>>>,
-    /// Address of the `Arc` in [`Self::compiled_loop_token`].
-    ///
-    /// `execute_token` reads `frame_info` off this pointer. Cloning the
-    /// `Arc` out of the mutex took the lock on every entry;
-    /// `make_execute_token` reads `clt.frame_info` with no lock. The mutex
-    /// still owns the `Arc`, so the address stays live until
-    /// [`Self::set_compiled_loop_token`] publishes a replacement.
-    clt_ptr: AtomicPtr<CompiledLoopToken>,
+    compiled_loop_token: Arc<CompiledLoopToken>,
+    /// Roots the token's GC object ([`clt_cell`]) while this
+    /// `JitCellToken` lives: upstream `compiled_loop_token` is an ordinary
+    /// GC field.
+    clt_cell_root: parking_lot::Mutex<Option<Arc<majit_gc::GcTable>>>,
     /// `rpython/jit/backend/x86/assembler.py:599`
     /// `looptoken._ll_function_addr = rawstart + functionpos` —
     /// address of the compiled loop entry.
@@ -998,7 +1118,6 @@ impl JitCellToken {
         let bridge_invalidation_flags = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let invalidate_sites = Arc::new(parking_lot::Mutex::new(InvalidateSites::default()));
         let clt = Arc::new(CompiledLoopToken::new(number));
-        let clt_ptr = Arc::as_ptr(&clt) as *mut CompiledLoopToken;
         JitCellToken {
             number: Cell::new(number),
             identity: Box::new(0),
@@ -1021,8 +1140,8 @@ impl JitCellToken {
             // `compiled_loop_token` at the start of `assemble_loop` —
             // i.e., lazily when the backend compiles the token. pyre
             // initializes it eagerly here so the field is always present.
-            compiled_loop_token: parking_lot::Mutex::new(Some(clt)),
-            clt_ptr: AtomicPtr::new(clt_ptr),
+            compiled_loop_token: clt,
+            clt_cell_root: parking_lot::Mutex::new(None),
             _ll_function_addr: AtomicUsize::new(0),
             _ll_raw_start: AtomicUsize::new(0),
             // memmgr.py default; first keep_loop_alive overwrites this.
@@ -1096,50 +1215,67 @@ impl JitCellToken {
         parked
     }
 
-    /// Clone the current `compiled_loop_token` handle out of its `Mutex`.
-    /// `None` only before the eager `JitCellToken::new` init is observed
-    /// (never in practice) or on a token whose CLT was cleared.
+    /// A handle on the `compiled_loop_token`. Always `Some`:
+    /// [`Self::new`] creates it.
     #[inline]
     pub fn compiled_loop_token(&self) -> Option<Arc<CompiledLoopToken>> {
-        self.compiled_loop_token.lock().clone()
+        Some(Arc::clone(&self.compiled_loop_token))
     }
 
-    /// Reassign the `compiled_loop_token` slot through `&JitCellToken`.
-    /// `register_call_assembler_target` calls this to reuse a previously
-    /// registered CLT Arc so metadata pointers baked into callers stay
-    /// stable across a token-number re-registration.
-    #[inline]
-    pub fn set_compiled_loop_token(&self, clt: Option<Arc<CompiledLoopToken>>) {
-        let ptr = clt
-            .as_ref()
-            .map(|arc| Arc::as_ptr(arc) as *mut CompiledLoopToken)
-            .unwrap_or(std::ptr::null_mut());
-        // Publish the new address while `clt` still owns it, then move that
-        // owner into the mutex. A reader that loaded the previous address
-        // can still be inside `frame_info`; replacement happens at
-        // registration, before entries run against the new token.
-        self.clt_ptr.store(ptr, Ordering::Release);
-        *self.compiled_loop_token.lock() = clt;
-    }
-
-    /// The CLT `execute_token` reads. Never null after [`Self::new`].
+    /// The CLT `execute_token` reads. Never null.
     #[inline]
     pub fn compiled_loop_token_ptr(&self) -> *const CompiledLoopToken {
-        self.clt_ptr.load(Ordering::Acquire)
+        Arc::as_ptr(&self.compiled_loop_token)
     }
 
-    /// The token's `compiled_loop_token`, panicking if absent. Callers keep
+    /// Give the `compiled_loop_token` its GC object, root it for this token's
+    /// life, and reserve the tracers of the loop's assembly. A backend calls
+    /// this before it allocates the first fail-descr cell; see [`clt_cell`].
+    /// The type ids are `None` without a collector.
+    pub fn ensure_clt_cell(
+        &self,
+        type_id: Option<u32>,
+        gcref_tracer_type_id: Option<u32>,
+    ) -> Result<(), BackendError> {
+        self.ensure_clt_cell_with(
+            type_id,
+            gcref_tracer_type_id,
+            majit_gc::alloc_oldgen_typed,
+            majit_gc::gc_write_barrier_managed,
+        )
+    }
+
+    pub(crate) fn ensure_clt_cell_with(
+        &self,
+        type_id: Option<u32>,
+        gcref_tracer_type_id: Option<u32>,
+        alloc: impl Fn(u32, usize) -> majit_ir::GcRef,
+        write_barrier: impl Fn(majit_ir::GcRef),
+    ) -> Result<(), BackendError> {
+        let (Some(type_id), Some(tracer_type_id)) = (type_id, gcref_tracer_type_id) else {
+            return Ok(());
+        };
+        let clt = &self.compiled_loop_token;
+        let mut root = self.clt_cell_root.lock();
+        if root.is_none() {
+            clt.gcref_tracer_type_id
+                .store(tracer_type_id, Ordering::Relaxed);
+            let cell = clt_cell::new_clt_cell(type_id, clt, &alloc, &write_barrier)?;
+            *root = Some(majit_gc::GcTable::from_gcrefs(&[cell]));
+        }
+        clt.reserve_gcreftracers_with(alloc, write_barrier)
+    }
+
+    /// The token's `compiled_loop_token`. Callers keep
     /// the returned `Arc` alive while locking its inner mutexes
     /// (`asmmemmgr_blocks`, `frame_info`, ...).
     ///
     /// `rpython/jit/backend/llsupport/assembler.py get_asmmemmgr_blocks`
     /// `get_asmmemmgr_blocks(self, looptoken)` reaches `asmmemmgr_blocks`
-    /// through this Arc.  `JitCellToken::new` sets the CLT eagerly, so
-    /// production callers never hit the panic.
+    /// through this Arc.
     #[inline]
     pub fn compiled_loop_token_expect(&self) -> Arc<CompiledLoopToken> {
-        self.compiled_loop_token()
-            .expect("JitCellToken missing compiled_loop_token")
+        Arc::clone(&self.compiled_loop_token)
     }
 
     /// history.py: record_jump_to — record that this loop can
@@ -1551,11 +1687,10 @@ impl Drop for JitCellToken {
         // code they name. Our thread-safe registry projection shares only the
         // former; detach it before Rust drops compiled/asmmemmgr_blocks.
         self.invalidate_sites.lock().positions.clear();
-        // Break the CLT ↔ ResumeDescr Arc cycle so
-        // `CompiledLoopToken::__del__` can run. RPython relies on the
-        // GC; see `CompiledLoopToken::free_loop_and_bridges`.
+        // The code stays with the CLT, which a frame can still name through
+        // its descr; `CompiledLoopToken::drop` frees it.
         if let Some(clt) = self.compiled_loop_token() {
-            clt.free_loop_and_bridges();
+            clt.retract_call_assembler();
         }
     }
 }
@@ -2618,6 +2753,9 @@ pub struct MachineDataBlockWrapper {
     open: Option<OpenMalloc>,
     rawposition: usize,
     finished: Vec<AsmMemoryBlock>,
+    /// The first allocation error an emitter without an error channel met.
+    /// [`Self::done`] returns it.
+    deferred_error: Option<io::Error>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2634,6 +2772,7 @@ impl MachineDataBlockWrapper {
             open: None,
             rawposition: 0,
             finished: Vec::new(),
+            deferred_error: None,
         }
     }
 
@@ -2683,10 +2822,20 @@ impl MachineDataBlockWrapper {
         self.rawposition = 0;
     }
 
+    /// Hand a [`Self::malloc_aligned`] error to [`Self::done`]. The caller
+    /// goes on emitting; the assembly is rejected before it is copied out.
+    pub fn defer_error(&mut self, err: io::Error) {
+        self.deferred_error.get_or_insert(err);
+    }
+
     /// `MachineDataBlockWrapper.done`. Idempotent: a second call is empty.
-    pub fn done(&mut self) -> Vec<AsmMemoryBlock> {
+    pub fn done(&mut self) -> io::Result<Vec<AsmMemoryBlock>> {
         self.finish_open();
-        std::mem::take(&mut self.finished)
+        let finished = std::mem::take(&mut self.finished);
+        match self.deferred_error.take() {
+            Some(err) => Err(err),
+            None => Ok(finished),
+        }
     }
 }
 
@@ -5034,8 +5183,8 @@ mod tests {
             (second as *mut u64).write(second_bits);
         }
         drop(_writing);
-        let blocks = wrapper.done();
-        assert!(wrapper.done().is_empty());
+        let blocks = wrapper.done().unwrap();
+        assert!(wrapper.done().unwrap().is_empty());
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].len(), 16);
         assert_eq!(stats.get_stats().1, 16);
@@ -5096,9 +5245,9 @@ mod tests {
         assert_eq!(tracker.total_freed_bridges.load(Ordering::Relaxed), 2);
     }
 
-    /// `CLT → gcreftracers → FailDescrStore → rd_loop_token → CLT` is
-    /// the cycle RPython's GC collects. `JitCellToken::drop` must call
-    /// `free_loop_and_bridges` or `__del__` never runs.
+    /// `CLT → gcreftracers → descr → rd_loop_token → CLT` is the cycle
+    /// RPython's GC collects. The descr's Rust slot is weak, so with no GC
+    /// object for the token its drop alone must run `__del__`.
     #[test]
     fn jit_cell_token_drop_breaks_clt_descr_cycle() {
         let tracker = Arc::new(CpuTotalTracker::default());

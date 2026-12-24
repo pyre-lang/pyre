@@ -2997,13 +2997,11 @@ fn assert_helper_call_out_of_line(code: &[u8], site_at: usize, site: &[u8]) {
 }
 
 fn compiled_bytes(token: &JitCellToken) -> &[u8] {
-    let compiled = token
-        .compiled
-        .get()
-        .expect("compile_loop stores CompiledCode")
-        .downcast_ref::<majit_backend_dynasm::x86::assembler::CompiledCode>()
-        .expect("x86 CompiledCode");
-    &compiled.buffer
+    let compiled = majit_backend_dynasm::runner::loop_code(token);
+    let code: &[u8] = &compiled.buffer;
+    // SAFETY: the token's `CompiledLoopToken` owns the block, and `token` is
+    // borrowed for as long as the slice.
+    unsafe { std::slice::from_raw_parts(code.as_ptr(), code.len()) }
 }
 
 fn run_wb_trace(
@@ -3485,15 +3483,12 @@ fn store_frame_info(token: &JitCellToken, depth: isize, size: isize) {
 fn bridge_code(token: &JitCellToken) -> (Vec<u8>, usize) {
     let clt = token.compiled_loop_token().expect("compiled loop token");
     let blocks = clt.asmmemmgr_blocks.lock();
-    // asmmemmgr_blocks holds only bridges; the loop's CompiledCode lives on the token.
+    // The loop's block is an `Arc<CompiledCode>`; a bridge's is the bare value.
     for block in blocks.iter().rev() {
         if let Some(code) =
             block.downcast_ref::<majit_backend_dynasm::x86::assembler::CompiledCode>()
         {
-            return (
-                code.buffer.to_vec(),
-                code.frame_depth.load(Ordering::Acquire),
-            );
+            return (code.buffer.to_vec(), code.frame_depth);
         }
     }
     panic!("bridge CompiledCode missing");
@@ -4271,12 +4266,7 @@ fn call_malloc_nursery_fits_and_keeps_live_int() {
     ];
     let token = compile_ops(&mut backend, &inputargs, ops);
     {
-        let compiled = token
-            .compiled
-            .get()
-            .expect("compiled loop")
-            .downcast_ref::<majit_backend_dynasm::x86::assembler::CompiledCode>()
-            .expect("dynasm compiled code");
+        let compiled = majit_backend_dynasm::runner::loop_code(&token);
         let bytes: &[u8] = &compiled.buffer;
         fn has_i32(bytes: &[u8], v: i32) -> bool {
             bytes

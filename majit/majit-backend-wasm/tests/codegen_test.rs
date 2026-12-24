@@ -640,9 +640,9 @@ fn compile_bridge_terminal_decline_invalidates_ca_callers() {
     let arena = CompileArena::new();
     let backend = majit_backend_wasm::WasmBackend::new();
     let token = std::sync::Arc::new(majit_backend::JitCellToken::new(1));
-    let clt = std::sync::Arc::new(majit_backend::CompiledLoopToken::new(1));
-    clt.set_loop_token_wref(std::sync::Arc::downgrade(&token));
-    token.set_compiled_loop_token(Some(clt));
+    token
+        .compiled_loop_token_expect()
+        .set_loop_token_wref(std::sync::Arc::downgrade(&token));
     let label_descr = majit_ir::make_loop_target_descr(70, false);
     backend
         .compile_loop(
@@ -10041,9 +10041,9 @@ fn jump_to_preamble_body_token_is_a_chainable_bridge_target() {
     let _serialized = HOST_COMPILE_LOCK.lock();
     let backend = majit_backend_wasm::WasmBackend::new();
     let token = std::sync::Arc::new(majit_backend::JitCellToken::new(9_910_501));
-    let clt = std::sync::Arc::new(majit_backend::CompiledLoopToken::new(9_910_501));
-    clt.set_loop_token_wref(std::sync::Arc::downgrade(&token));
-    token.set_compiled_loop_token(Some(clt));
+    token
+        .compiled_loop_token_expect()
+        .set_loop_token_wref(std::sync::Arc::downgrade(&token));
     let start = majit_ir::make_loop_target_descr(90, true);
     let body = majit_ir::make_loop_target_descr(91, false);
     let arena = CompileArena::new();
@@ -10082,9 +10082,9 @@ fn jump_to_preamble_extra_guard_close_onto_body_token() {
     let _serialized = HOST_COMPILE_LOCK.lock();
     let backend = majit_backend_wasm::WasmBackend::new();
     let token = std::sync::Arc::new(majit_backend::JitCellToken::new(9_910_502));
-    let clt = std::sync::Arc::new(majit_backend::CompiledLoopToken::new(9_910_502));
-    clt.set_loop_token_wref(std::sync::Arc::downgrade(&token));
-    token.set_compiled_loop_token(Some(clt));
+    token
+        .compiled_loop_token_expect()
+        .set_loop_token_wref(std::sync::Arc::downgrade(&token));
     let start = majit_ir::make_loop_target_descr(92, true);
     let body = majit_ir::make_loop_target_descr(93, false);
     let arena = CompileArena::new();
@@ -10150,9 +10150,9 @@ fn assert_valid_owner_defers_inline_trial(case: &str, preamble: bool, large_head
     // `make_jitcell_token` does: a deferred merge outlives the compile that
     // registered it, so it takes a strong handle on the owner from there.
     let token = std::sync::Arc::new(majit_backend::JitCellToken::new(1));
-    let clt = std::sync::Arc::new(majit_backend::CompiledLoopToken::new(1));
-    clt.set_loop_token_wref(std::sync::Arc::downgrade(&token));
-    token.set_compiled_loop_token(Some(clt));
+    token
+        .compiled_loop_token_expect()
+        .set_loop_token_wref(std::sync::Arc::downgrade(&token));
     let label_descr = majit_ir::make_loop_target_descr(70, false);
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
@@ -10267,9 +10267,9 @@ fn an_oversized_owner_defers_a_gni_region_instead_of_dropping_it() {
     let _serialized = HOST_COMPILE_LOCK.lock();
     let backend = majit_backend_wasm::WasmBackend::new();
     let token = std::sync::Arc::new(majit_backend::JitCellToken::new(1));
-    let clt = std::sync::Arc::new(majit_backend::CompiledLoopToken::new(1));
-    clt.set_loop_token_wref(std::sync::Arc::downgrade(&token));
-    token.set_compiled_loop_token(Some(clt));
+    token
+        .compiled_loop_token_expect()
+        .set_loop_token_wref(std::sync::Arc::downgrade(&token));
     let label_descr = majit_ir::make_loop_target_descr(71, false);
     let arena = CompileArena::new();
     let loop_ops = host_oversized_loop_ops(&label_descr, &arena);
@@ -18101,7 +18101,6 @@ fn tail_fail_args_decode_through_the_deadframe() {
         fail_locs: exit.fail_locs.clone(),
         is_finish: false,
         force_locs: frame.force_locs_for(&exit.fail_locs),
-        force_gcmap_ptr: exit.exit_gcmap_ptr,
         bridge_cell: 0,
         fail_arg_advanced: Vec::new(),
         trace_ref_homes: 0,
@@ -18429,7 +18428,6 @@ fn nursery_entry_frame_moves_and_the_host_decodes_ref_and_int() {
         fail_locs: exit.fail_locs.clone(),
         is_finish: false,
         force_locs: frame.force_locs_for(&exit.fail_locs),
-        force_gcmap_ptr: exit.exit_gcmap_ptr,
         bridge_cell: 0,
         fail_arg_advanced: Vec::new(),
         trace_ref_homes: 0,

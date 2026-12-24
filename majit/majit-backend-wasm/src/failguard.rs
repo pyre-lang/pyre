@@ -5,7 +5,8 @@ use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use majit_ir::{Descr, DescrRef, FailDescr, Type};
+use majit_gc::rgil::GilCell;
+use majit_ir::{Descr, DescrRef, FailDescr, FailDescrCell, Type};
 
 /// Wasm-backend guard failure descriptor.
 #[derive(Debug)]
@@ -25,9 +26,6 @@ pub struct WasmFailDescr {
     /// holes are `FORCE_LOC_HOLE`. `force_arg_word` indexes this the way
     /// `llmodel.py` `_decode_pos` indexes `descr.rd_locs`.
     pub force_locs: Vec<u32>,
-    /// Compile-time guard gcmap retained for FINISH after a
-    /// GUARD_NOT_FORCED_2, matching `assembler._finish_gcmap`.
-    pub force_gcmap_ptr: usize,
     /// Guest address of this guard's bridge-target cell. The same address
     /// is stamped on the metainterp descr's `adr_jump_offset` until
     /// `compile_bridge` patches it and clears that slot. The cell allocation
@@ -74,7 +72,23 @@ impl Descr for WasmFailDescr {
     fn as_fail_descr(&self) -> Option<&dyn FailDescr> {
         Some(self)
     }
+    /// The class of the metainterp descr this one wraps.
+    fn is_resume_guard(&self) -> bool {
+        self.meta_descr
+            .as_ref()
+            .is_some_and(|d| d.is_resume_guard())
+    }
+    fn is_resume_guard_copied(&self) -> bool {
+        self.meta_descr
+            .as_ref()
+            .is_some_and(|d| d.is_resume_guard_copied())
+    }
     fn as_fail_descr_arc(self: std::sync::Arc<Self>) -> Option<std::sync::Arc<dyn FailDescr>> {
+        Some(self)
+    }
+    fn as_any_arc(
+        self: std::sync::Arc<Self>,
+    ) -> Option<std::sync::Arc<dyn std::any::Any + Send + Sync>> {
         Some(self)
     }
 }
@@ -86,6 +100,19 @@ impl FailDescr for WasmFailDescr {
 
     fn is_finish(&self) -> bool {
         self.is_finish
+    }
+
+    /// The fail-descr cell traces its payload through this and
+    /// [`Self::rd_consts_pool`]. The resume data belongs to the metainterp
+    /// descr this one wraps.
+    fn visit_rd_numb(&self, visitor: &mut dyn FnMut(&mut majit_ir::GcRef)) {
+        if let Some(meta) = self.meta_descr.as_ref().and_then(|d| d.as_fail_descr()) {
+            meta.visit_rd_numb(visitor);
+        }
+    }
+
+    fn rd_consts_pool(&self) -> Option<&majit_ir::SharedConstPool> {
+        self.meta_descr.as_ref()?.as_fail_descr()?.rd_consts_pool()
     }
 }
 
@@ -315,7 +342,6 @@ mod tests {
             fail_locs: Vec::new(),
             is_finish: false,
             force_locs: Vec::new(),
-            force_gcmap_ptr: 0,
             bridge_cell: 0,
             fail_arg_advanced: Vec::new(),
             trace_ref_homes: 0,
@@ -749,7 +775,6 @@ fn reserved_finish_descr(exit_index: u32, meta_descr: Option<DescrRef>) -> Arc<W
         fail_locs: Vec::new(),
         is_finish: true,
         force_locs: Vec::new(),
-        force_gcmap_ptr: 0,
         bridge_cell: 0,
         fail_arg_advanced: Vec::new(),
         trace_ref_homes: 0,
@@ -760,107 +785,37 @@ fn reserved_finish_descr(exit_index: u32, meta_descr: Option<DescrRef>) -> Arc<W
     })
 }
 
-/// Address baked into `jf_descr` / `jf_force_descr`.
-///
-/// The cell is the unit `LoopAsmResources` (or the finish singleton array)
-/// keeps alive. `get_latest_descr` casts `jf_descr` back to this cell.
-///
-/// Layout matches `majit_ir::FailDescrCell`: an `init_gc_object_immortal`
-/// header word immediately before the payload `thin_ptr` names, so
-/// `header_of` / `IncrementalMiniMarkGC.visit` is in-bounds.
-#[repr(C)]
-pub struct FailDescrCell {
-    header: u64,
-    descr: parking_lot::Mutex<Arc<WasmFailDescr>>,
-}
-
-const _: () = assert!(std::mem::offset_of!(FailDescrCell, descr) == majit_ir::GC_HEADER_WORD_SIZE);
-const _: () = assert!(std::mem::align_of::<FailDescrCell>() <= majit_ir::GC_HEADER_WORD_SIZE);
-
-impl FailDescrCell {
-    pub fn new(descr: Arc<WasmFailDescr>) -> Self {
-        Self {
-            header: majit_ir::GC_IMMORTAL_LEAF_HEADER,
-            descr: parking_lot::Mutex::new(descr),
-        }
-    }
-
-    pub fn get(&self) -> Arc<WasmFailDescr> {
-        Arc::clone(&self.descr.lock())
-    }
-
-    pub fn set(&self, descr: Arc<WasmFailDescr>) {
-        *self.descr.lock() = descr;
-    }
-
-    /// Payload address stored in `jf_descr` / `jf_force_descr`.
-    pub fn thin_ptr(cell: &Self) -> usize {
-        std::ptr::addr_of!(cell.descr) as usize
-    }
-
-    /// Inverse of [`thin_ptr`].
-    ///
-    /// # Safety
-    /// `addr` must be [`thin_ptr`] of a live cell.
-    pub unsafe fn from_thin_ptr<'a>(addr: usize) -> &'a Self {
-        unsafe { &*((addr - majit_ir::GC_HEADER_WORD_SIZE) as *const Self) }
-    }
-}
-
 /// Read the descr an exit stored in `jf_descr` or `jf_force_descr`.
+///
+/// The word is the payload address of a fail-descr cell
+/// (`FailDescrCells::push` for a guard, [`CpuExitCells`] for an attached
+/// descr). Both hold one `DescrRef` to a [`WasmFailDescr`].
 pub fn descr_at(cell: usize) -> Option<Arc<WasmFailDescr>> {
     if cell == 0 {
         return None;
     }
-    Some(unsafe { FailDescrCell::from_thin_ptr(cell) }.get())
-}
-
-/// Publish the real descr into a cell `build_wasm_module` allocated.
-pub fn fill_exit_cell(cell: usize, descr: Arc<WasmFailDescr>) {
-    if cell == 0 {
-        return;
-    }
-    unsafe { FailDescrCell::from_thin_ptr(cell) }.set(descr);
-}
-
-/// Allocate the cell whose address the exit stores in `jf_descr`.
-///
-/// `sink` is the `LoopAsmResources` the compile will push into
-/// `asmmemmgr_blocks`. A null sink (a direct `build_wasm_module` test)
-/// leaks the cell the same way `park_gcmap_raw` leaks a map.
-pub fn alloc_exit_cell(sink: usize, fail_index: u32) -> usize {
-    let descr = Arc::new(WasmFailDescr {
-        fail_index,
-        trace_id: 0,
-        fail_arg_types: Vec::new(),
-        fail_locs: Vec::new(),
-        is_finish: false,
-        force_locs: Vec::new(),
-        force_gcmap_ptr: 0,
-        bridge_cell: 0,
-        fail_arg_advanced: Vec::new(),
-        trace_ref_homes: 0,
-        trace_label_homes: 0,
-        param_dispatch: false,
-        bridge_slot: std::sync::atomic::AtomicU32::new(0),
-        meta_descr: None,
-    });
-    if sink == 0 {
-        let cell = Box::new(FailDescrCell::new(descr));
-        let ptr = FailDescrCell::thin_ptr(&cell);
-        Box::leak(cell);
-        return ptr;
-    }
-    let resources = unsafe { &mut *(sink as *mut crate::release::LoopAsmResources) };
-    resources.alloc_fail_cell(descr)
+    // SAFETY: the frame or the code that supplied the word keeps its cell.
+    let descr = unsafe { &FailDescrCell::from_thin_ptr(cell).descr };
+    let descr = Arc::clone(descr)
+        .as_any_arc()
+        .and_then(|any| any.downcast::<WasmFailDescr>().ok());
+    Some(descr.expect("a wasm fail-descr cell holds a WasmFailDescr"))
 }
 
 fn thin_descr_ptr(descr: &DescrRef) -> usize {
     Arc::as_ptr(descr) as *const () as usize
 }
 
-fn cell_addr(cell: &FailDescrCell) -> usize {
-    FailDescrCell::thin_ptr(cell)
+fn cell_addr(cell: &GilCell<FailDescrCell>) -> usize {
+    cell.with(FailDescrCell::thin_ptr)
+}
+
+/// Replace the descr inside an attached cell. Its address does not change.
+fn rebind_cell(cell: &GilCell<FailDescrCell>, descr: Arc<WasmFailDescr>) {
+    // SAFETY: no borrow of the payload outlives `descr_at`, which clones the
+    // `Arc` out, and the GIL serializes the two.
+    let old = unsafe { std::mem::replace(&mut (*cell.get()).descr, descr) };
+    drop(old);
 }
 
 /// `jf_descr` immediate captured for one reserved finish exit.
@@ -928,7 +883,6 @@ fn propagate_wasm_descr(meta_descr: Option<DescrRef>) -> Arc<WasmFailDescr> {
         fail_locs: Vec::new(),
         is_finish: false,
         force_locs: Vec::new(),
-        force_gcmap_ptr: 0,
         bridge_cell: 0,
         fail_arg_advanced: Vec::new(),
         trace_ref_homes: 0,
@@ -950,20 +904,18 @@ fn propagate_wasm_descr(meta_descr: Option<DescrRef>) -> Arc<WasmFailDescr> {
 /// The owner is an `Arc` on `WasmBackend`: moving the backend does not
 /// move the cells.
 pub struct CpuExitCells {
-    finish: [Box<FailDescrCell>; 5],
-    propagate: Box<FailDescrCell>,
+    finish: [Box<GilCell<FailDescrCell>>; 5],
+    propagate: Box<GilCell<FailDescrCell>>,
 }
 
 impl CpuExitCells {
     pub fn new() -> Self {
         Self {
             finish: std::array::from_fn(|index| {
-                Box::new(FailDescrCell::new(reserved_finish_descr(
-                    index as u32,
-                    None,
-                )))
+                let descr = reserved_finish_descr(index as u32, None);
+                Box::new(GilCell::new(FailDescrCell::new(descr)))
             }),
-            propagate: Box::new(FailDescrCell::new(propagate_wasm_descr(None))),
+            propagate: Box::new(GilCell::new(FailDescrCell::new(propagate_wasm_descr(None)))),
         }
     }
 
@@ -991,8 +943,10 @@ impl CpuExitCells {
     /// `make_and_attach_done_descrs`. Rebinds the `Arc` inside the existing
     /// cell, so a module that already baked the address still names this descr.
     pub fn attach_finish(&self, exit_index: u32, descr: DescrRef) {
-        let cell = cell_addr(&self.finish[exit_index as usize]);
-        fill_exit_cell(cell, reserved_finish_descr(exit_index, Some(descr)));
+        rebind_cell(
+            &self.finish[exit_index as usize],
+            reserved_finish_descr(exit_index, Some(descr)),
+        );
     }
 
     /// `pyjitpl.py` `self.cpu.propagate_exception_descr = exc_descr`.
@@ -1002,10 +956,7 @@ impl CpuExitCells {
     /// The metainterp reader runs `PropagateExceptionDescr.handle_fail`; this
     /// cell is not a finish exit.
     pub fn attach_propagate(&self, descr: DescrRef) {
-        fill_exit_cell(
-            cell_addr(&self.propagate),
-            propagate_wasm_descr(Some(descr)),
-        );
+        rebind_cell(&self.propagate, propagate_wasm_descr(Some(descr)));
     }
 }
 
@@ -1425,13 +1376,10 @@ pub struct CompiledWasmLoop {
     /// in the eager path.
     #[cfg(any(target_arch = "wasm32", test))]
     pub(crate) pending_wasm_bytes: RefCell<Option<Vec<u8>>>,
-    /// Owning `CompiledLoopToken`. `register_descrs_once` pins this loop's
-    /// fail descrs on `asmmemmgr_gcreftracers` at `compile_loop`
-    /// (`assembler.py assemble_loop` / `get_asmmemmgr_gcreftracers`).
+    /// Owning `CompiledLoopToken`: a deferred materialization parks its table
+    /// slot in that token's `asmmemmgr_blocks`.
+    #[cfg(target_arch = "wasm32")]
     pub(crate) compiled_loop_token: Arc<majit_backend::CompiledLoopToken>,
-    /// Once-guard for `register_descrs_once`. The wasm runtime is
-    /// single-threaded, matching the surrounding `Cell`/`RefCell` fields.
-    pub(crate) descrs_registered: Cell<bool>,
     /// This loop's own guard/finish exit descriptors (positions `[0,
     /// num_guard_cells)`, per-trace order), followed by the descr slices of
     /// every chained bridge `compile_bridge` appended (positional bookkeeping
@@ -1455,10 +1403,11 @@ pub struct CompiledWasmLoop {
     /// Geometry frozen when this token was first compiled. Every bridge
     /// chained onto it is emitted against this exact layout.
     pub frame: crate::codegen::FrameGeometry,
-    /// Per-loop `jf_gcmap` for the Ref-home region.  Like RPython's assembler
-    /// gcmap allocation, this remains valid after `execute_token` returns: a
-    /// virtualizable token can keep that JITFRAME alive and force it later.
-    /// `Cell` so `reemit_loop` can replace it when a merge widens RefHomes.
+    /// Map of the whole Ref-home region, published as
+    /// `CallAssemblerTarget.callee_gcmap_ptr`. No emitted or host code stores
+    /// it in `jf_gcmap`: a frame's map is the one its last safepoint or exit
+    /// wrote. `Cell` so `reemit_loop` can replace it when a merge widens
+    /// RefHomes.
     pub home_gcmap_ptr: Cell<usize>,
     /// Base address (shared linear memory) of this loop's per-guard bridge-slot
     /// cell array — one i32 per `fail_index`, `0` = no bridge. The trace's
@@ -1551,26 +1500,6 @@ unsafe impl Send for CompiledWasmLoop {}
 impl CompiledWasmLoop {
     pub fn eager_func_handle(&self) -> u32 {
         self.func_handle.get()
-    }
-
-    /// Publish this loop's fail descrs onto `CLT.asmmemmgr_gcreftracers` at
-    /// `compile_loop`, matching `assemble_loop` /
-    /// `get_asmmemmgr_gcreftracers`. Host materialization of a deferred
-    /// module does not wait to root them.
-    pub(crate) fn register_descrs_once(&self) {
-        if self.descrs_registered.replace(true) {
-            return;
-        }
-        let descrs = self.fail_descrs.borrow();
-        let meta: Vec<DescrRef> = descrs
-            .iter()
-            .filter_map(|descr| descr.meta_descr.clone())
-            .collect();
-        let tracer: Arc<dyn std::any::Any + Send + Sync> = Arc::new(meta);
-        self.compiled_loop_token
-            .asmmemmgr_gcreftracers
-            .lock()
-            .push(tracer);
     }
 
     /// Materialize a lazily-installed root trace.  The wasm host is

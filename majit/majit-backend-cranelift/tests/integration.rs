@@ -155,7 +155,6 @@ fn collect_majors() {
 
 fn collector_backend() -> CraneliftBackend {
     use majit_backend_cranelift::{JitFrameLayoutInfo, register_jitframe_layout};
-    use majit_gc::GcAllocator;
     use majit_gc::collector::{GcConfig, MiniMarkGC};
     use majit_gc::trace::TypeInfo;
 
@@ -2613,8 +2612,8 @@ fn finish_plain_final_descr_without_attached_singletons() {
     assert_eq!(backend.get_int_value(&frame, 0), 42);
 }
 
-/// `jitframe.py jitframe_trace` keeps `jf_descr` alive after
-/// `llmodel.py free_loop_and_bridges` released the loop, and the descr is
+/// `jitframe.py jitframe_trace` keeps `jf_descr` alive, and
+/// `rd_loop_token` keeps the loop, after its token is dropped. Both are
 /// released once the frame is gone too.
 #[test]
 fn guard_deadframe_outlives_its_token_under_a_collector() {
@@ -2645,8 +2644,10 @@ fn guard_deadframe_outlives_its_token_under_a_collector() {
         "the frame must be a GC frame"
     );
 
+    let clt = Arc::downgrade(&token.compiled_loop_token_expect());
     drop(token);
     collect_majors();
+    assert!(clt.upgrade().is_some(), "the frame's descr keeps the loop");
     assert_eq!(
         majit_ir::descr_identity(&backend.get_latest_descr_arc(&frame)),
         descr_id,
@@ -2659,6 +2660,10 @@ fn guard_deadframe_outlives_its_token_under_a_collector() {
     assert!(
         weak.upgrade().is_none(),
         "the finalized cell must release the guard descr"
+    );
+    assert!(
+        clt.upgrade().is_none(),
+        "the loop is freed with its last frame"
     );
 }
 
@@ -2751,4 +2756,40 @@ fn guard_deadframe_outlives_its_token_without_a_collector() {
         weak.upgrade().is_none(),
         "the owning deadframe must release the guard descr"
     );
+}
+
+/// `genop_finish` stores the per-cpu `gcmap_for_finish`: a finished frame's
+/// `jf_descr` does not keep the loop, so the frame must not name memory the
+/// loop frees.
+#[test]
+fn finished_frame_names_the_cpus_gcmap() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
+    let backend = collector_backend();
+    let run = |number: i64| {
+        let token = JitCellToken::new(number);
+        let mut rec = Trace::new();
+        let result = rec.record_input_arg(Type::Ref);
+        let done = backend
+            .attached_done_with_this_frame_descr(Type::Ref)
+            .expect("attached DoneWithThisFrameDescrRef");
+        rec.finish(&[result], done);
+        let trace = rec.get_trace();
+        backend
+            .compile_loop(&inputargs_view(&trace), &trace.ops, &token)
+            .expect("compilation should succeed");
+        let clt = Arc::downgrade(&token.compiled_loop_token_expect());
+        let frame = backend.execute_token(&token, &[Value::Ref(majit_ir::GcRef::NULL)]);
+        drop(token);
+        collect_majors();
+        assert!(clt.upgrade().is_none(), "a finished frame keeps no loop");
+        frame
+    };
+    let gcmap = |frame: &majit_backend::DeadFrame| {
+        let jf = frame.as_jitframe().expect("a GC frame").jf_gcref().0
+            as *const majit_backend::jitframe::JitFrame;
+        unsafe { (*jf).jf_gcmap }
+    };
+    let (first, second) = (run(1_700_010), run(1_700_011));
+    assert!(!gcmap(&first).is_null());
+    assert_eq!(gcmap(&first), gcmap(&second));
 }

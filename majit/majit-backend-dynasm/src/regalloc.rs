@@ -194,22 +194,28 @@ pub struct RegisterManager {
     pub spill_moves: Vec<(Loc, Loc)>,
     /// `X86XMMRegisterManager` / `VFPRegisterManager`
     /// `assembler.datablockwrapper`. `None` on the GPR manager, and on the
-    /// XMM / VFP manager outside `RegAlloc::walk_operations_with_datablockwrapper`,
-    /// which installs the borrowed wrapper for the walk and detaches it
-    /// before returning.
-    datablockwrapper: Option<DataBlockWrapperPtr>,
+    /// XMM / VFP manager before `RegAlloc::use_datablockwrapper`.
+    datablockwrapper: Option<DataBlockWrapper>,
     /// First `MachineDataBlockWrapper.malloc_aligned` failure.
     /// `open_malloc` raises `MemoryError`; `walk_operations` returns it as
     /// `BackendError::CompilationFailed` so `consider_*` stays infallible.
     pool_error: Option<std::io::Error>,
 }
 
-/// `assembler.datablockwrapper` as the XMM / VFP manager reaches it during a
-/// walk. The wasm32 guest has no data block, so the pointer never exists.
+/// `assembler.datablockwrapper`, which the register allocator reads through
+/// `self.assembler`. The wasm32 guest has no data block, so the value never
+/// exists.
 #[cfg(not(target_arch = "wasm32"))]
-type DataBlockWrapperPtr = std::ptr::NonNull<majit_backend::MachineDataBlockWrapper>;
+pub(crate) type DataBlockWrapper =
+    std::rc::Rc<std::cell::RefCell<majit_backend::MachineDataBlockWrapper>>;
 #[cfg(target_arch = "wasm32")]
-type DataBlockWrapperPtr = std::convert::Infallible;
+pub(crate) type DataBlockWrapper = std::convert::Infallible;
+
+/// `MachineDataBlockWrapper.malloc_aligned` raises `MemoryError` out of
+/// `assemble_loop` / `assemble_bridge`.
+pub(crate) fn data_block_error(err: std::io::Error) -> BackendError {
+    BackendError::CompilationFailed(format!("MachineDataBlockWrapper.malloc_aligned: {err}"))
+}
 
 /// Resolve a constant `Operand` to its `i64` bit pattern.
 ///
@@ -1037,14 +1043,13 @@ impl RegisterManager {
     /// when this manager owns the data block; otherwise the bit pattern stays
     /// an `ImmedFloat`.
     pub(crate) fn float_const_loc(&mut self, bits: u64) -> Loc {
-        let Some(wrapper) = self.datablockwrapper else {
+        let Some(wrapper) = &self.datablockwrapper else {
             return Loc::immed_float(bits as i64);
         };
         #[cfg(not(target_arch = "wasm32"))]
         {
-            // Installed only for the duration of the walk that borrows it.
-            let wrapper = unsafe { &mut *wrapper.as_ptr() };
-            match park_float_const(wrapper, bits) {
+            let parked = park_float_const(&mut wrapper.borrow_mut(), bits);
+            match parked {
                 Ok(loc) => Loc::ConstFloat(loc),
                 Err(err) => {
                     if self.pool_error.is_none() {
@@ -1056,7 +1061,7 @@ impl RegisterManager {
             }
         }
         #[cfg(target_arch = "wasm32")]
-        match wrapper {}
+        match *wrapper {}
     }
 
     /// x86/regalloc.py call_result_location → eax (GPR) or xmm0 (XMM).
@@ -1568,7 +1573,12 @@ impl<'a> RegAlloc<'a> {
     /// aarch64/regalloc.py get_gcmap.
     pub fn get_gcmap(&self, forbidden_regs: &[RegLoc], noregs: bool) -> *mut usize {
         let frame_depth = self.fm.get_frame_depth();
-        let gcmap = allocate_gcmap(frame_depth, JITFRAME_FIXED_SIZE);
+        let datablockwrapper = self
+            .xrm
+            .datablockwrapper
+            .as_ref()
+            .expect("get_gcmap without assembler.datablockwrapper");
+        let gcmap = allocate_gcmap(datablockwrapper, frame_depth, JITFRAME_FIXED_SIZE);
         for (v, reg) in self.rm.reg_bindings_iter() {
             if forbidden_regs.contains(&reg) {
                 continue;
@@ -1687,22 +1697,12 @@ impl<'a> RegAlloc<'a> {
 
     // ── walk_operations + consider_* ──
 
-    /// `walk_operations` with `X86XMMRegisterManager` / `VFPRegisterManager`
-    /// reaching `self.assembler.datablockwrapper`. `prepare_*` rebuilds
-    /// `xrm`, so the wrapper is installed here, borrowed for exactly this
-    /// walk, and detached before returning or unwinding: `float_const_loc`
-    /// never reads it once the borrow ends.
+    /// `self.assembler.datablockwrapper` for `get_gcmap` and the XMM / VFP
+    /// manager's `convert_to_imm`. `prepare_*` rebuilds `xrm`, so this runs
+    /// after it.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn walk_operations_with_datablockwrapper(
-        &mut self,
-        datablockwrapper: &mut majit_backend::MachineDataBlockWrapper,
-        asm: &mut dyn RegAllocAssembler,
-    ) -> Result<(), BackendError> {
-        self.xrm.datablockwrapper = Some(std::ptr::NonNull::from(datablockwrapper));
-        let result =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.walk_operations(asm)));
-        self.xrm.datablockwrapper = None;
-        result.unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+    pub(crate) fn use_datablockwrapper(&mut self, datablockwrapper: &DataBlockWrapper) {
+        self.xrm.datablockwrapper = Some(datablockwrapper.clone());
     }
 
     /// x86/regalloc.py walk_operations — main dispatch loop.
@@ -1756,9 +1756,7 @@ impl<'a> RegAlloc<'a> {
                 .take()
                 .or_else(|| self.rm.pool_error.take())
             {
-                return Err(BackendError::CompilationFailed(format!(
-                    "MachineDataBlockWrapper.malloc_aligned: {err}"
-                )));
+                return Err(data_block_error(err));
             }
         }
 
@@ -2175,7 +2173,19 @@ mod tests {
         }
     }
 
+    fn data_block_wrapper(
+        stats: std::sync::Arc<majit_backend::AsmMemoryManagerStats>,
+    ) -> DataBlockWrapper {
+        let manager = majit_backend::AsmMemoryManager::new_isolated(stats);
+        std::rc::Rc::new(std::cell::RefCell::new(
+            majit_backend::MachineDataBlockWrapper::new(manager),
+        ))
+    }
+
     fn walk(ra: &mut RegAlloc<'_>) -> Vec<Emitted> {
+        let wrapper = data_block_wrapper(std::sync::Arc::default());
+        let _writing = majit_backend::AssemblerWriting::enter();
+        ra.use_datablockwrapper(&wrapper);
         let mut asm = MockAsm::default();
         ra.walk_operations(&mut asm).expect("walk_operations");
         asm.emitted
@@ -2321,6 +2331,9 @@ mod tests {
         let ops = rcs(&inputargs, ops);
         let mut ra = RegAlloc::new(&inputargs, &ops);
         ra.prepare_loop();
+        let wrapper = data_block_wrapper(std::sync::Arc::default());
+        let _writing = majit_backend::AssemblerWriting::enter();
+        ra.use_datablockwrapper(&wrapper);
         let unrelated = all_core_regs()
             .into_iter()
             .find(|reg| !MALLOC_NURSERY_CLOBBER.contains(reg))
@@ -2926,14 +2939,13 @@ mod tests {
         let bits = 1.5f64.to_bits();
         let (inputargs, ops) = float_add_trace(&arena);
         let stats = std::sync::Arc::new(majit_backend::AsmMemoryManagerStats::default());
-        let manager = majit_backend::AsmMemoryManager::new_isolated(std::sync::Arc::clone(&stats));
-        let mut wrapper = majit_backend::MachineDataBlockWrapper::new(manager);
+        let wrapper = data_block_wrapper(std::sync::Arc::clone(&stats));
         let _writing = majit_backend::AssemblerWriting::enter();
         let mut ra = RegAlloc::new(&inputargs, &ops);
         ra.prepare_loop();
         let mut asm = MockAsm::default();
-        ra.walk_operations_with_datablockwrapper(&mut wrapper, &mut asm)
-            .expect("walk_operations");
+        ra.use_datablockwrapper(&wrapper);
+        ra.walk_operations(&mut asm).expect("walk_operations");
         let ra_ops = asm.emitted;
         let addrs = const_float_addrs(&ra_ops);
         assert!(
@@ -2957,8 +2969,8 @@ mod tests {
         let mut ra = RegAlloc::new(&inputargs, &ops);
         ra.prepare_loop();
         let mut asm = MockAsm::default();
-        ra.walk_operations_with_datablockwrapper(&mut wrapper, &mut asm)
-            .expect("walk_operations");
+        ra.use_datablockwrapper(&wrapper);
+        ra.walk_operations(&mut asm).expect("walk_operations");
         let ra_ops = asm.emitted;
         let addrs = const_float_addrs(&ra_ops);
         assert!(
@@ -2983,9 +2995,7 @@ mod tests {
         drop(stats);
 
         let (inputargs, ops) = float_add_trace(&arena);
-        let stats = std::sync::Arc::new(majit_backend::AsmMemoryManagerStats::default());
-        let manager = majit_backend::AsmMemoryManager::new_isolated(stats);
-        let mut wrapper = majit_backend::MachineDataBlockWrapper::new(manager);
+        let wrapper = data_block_wrapper(std::sync::Arc::default());
         let err = majit_backend::with_assembler_map_lock(|| {
             struct ClearCeiling;
             impl Drop for ClearCeiling {
@@ -2998,7 +3008,8 @@ mod tests {
             let _writing = majit_backend::AssemblerWriting::enter();
             let mut ra = RegAlloc::new(&inputargs, &ops);
             ra.prepare_loop();
-            ra.walk_operations_with_datablockwrapper(&mut wrapper, &mut MockAsm::default())
+            ra.use_datablockwrapper(&wrapper);
+            ra.walk_operations(&mut MockAsm::default())
         });
         match err {
             Err(majit_backend::BackendError::CompilationFailed(msg)) => {

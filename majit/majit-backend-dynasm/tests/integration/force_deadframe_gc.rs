@@ -709,8 +709,8 @@ fn collect_majors() {
     }
 }
 
-/// `jitframe.py jitframe_trace` keeps `jf_descr` alive after
-/// `llmodel.py free_loop_and_bridges` released the loop, and the descr is
+/// `jitframe.py jitframe_trace` keeps `jf_descr` alive, and
+/// `rd_loop_token` keeps the loop, after its token is dropped. Both are
 /// released once the frame is gone too.
 #[test]
 fn guard_deadframe_outlives_its_token_under_a_collector() {
@@ -754,8 +754,10 @@ fn guard_deadframe_outlives_its_token_under_a_collector() {
         "the frame must be a GC frame"
     );
 
+    let clt = Arc::downgrade(&token.compiled_loop_token_expect());
     drop(token);
     collect_majors();
+    assert!(clt.upgrade().is_some(), "the frame's descr keeps the loop");
     assert_eq!(
         majit_ir::descr_identity(&cpu.backend.get_latest_descr_arc(&frame)),
         descr_id,
@@ -768,6 +770,10 @@ fn guard_deadframe_outlives_its_token_under_a_collector() {
     assert!(
         weak.upgrade().is_none(),
         "the finalized cell must release the guard descr"
+    );
+    assert!(
+        clt.upgrade().is_none(),
+        "the loop is freed with its last frame"
     );
 }
 
@@ -824,4 +830,48 @@ fn plain_finish_descr_is_released_with_its_loop() {
         weak.upgrade().is_none(),
         "the finalized cell must release the finish descr"
     );
+}
+
+/// `genop_finish` stores the per-cpu `gcmap_for_finish`: a finished frame's
+/// `jf_descr` does not keep the loop, so the frame must not name memory the
+/// loop frees.
+#[test]
+fn finished_frame_names_the_cpus_gcmap() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
+    let _serial = SERIAL.lock();
+    let cpu = CollectorBackend::new();
+    let run = |number: i64| {
+        let token = JitCellToken::new(number);
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
+        let inputargs = vec![InputArg::from_type_rc(Type::Ref, 0)];
+        let finish = Op::new(OpCode::Finish, &[rb(OpRef::input_arg_ref(0))]);
+        finish.pos().set(OpRef::void_op(1));
+        finish.setdescr(
+            cpu.backend
+                .attached_done_with_this_frame_descr(Type::Ref)
+                .expect("attached DoneWithThisFrameDescrRef"),
+        );
+        let ops: Vec<OpRc> = vec![OpRc::new(finish)];
+        common::rebind_trace_arg_boxes(&inputargs, &ops);
+        cpu.backend
+            .compile_loop(&inputargs, &ops, &token)
+            .expect("compile_loop");
+        let clt = Arc::downgrade(&token.compiled_loop_token_expect());
+        let frame = cpu
+            .backend
+            .execute_token(&token, &[Value::Ref(GcRef::NULL)]);
+        drop(token);
+        collect_majors();
+        assert!(clt.upgrade().is_none(), "a finished frame keeps no loop");
+        frame
+    };
+    let gcmap = |frame: &DeadFrame| {
+        let jf = frame.as_jitframe().expect("a GC frame").jf_gcref().0
+            as *const majit_backend::jitframe::JitFrame;
+        unsafe { (*jf).jf_gcmap }
+    };
+    let (first, second) = (run(5105), run(5106));
+    assert!(!gcmap(&first).is_null());
+    assert_eq!(gcmap(&first), gcmap(&second));
 }

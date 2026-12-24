@@ -1693,6 +1693,26 @@ pub trait GcAllocator: Send {
         None
     }
 
+    /// Tell the descr which registered type is the `CompiledLoopToken` cell
+    /// that a fail-descr cell's `rd_loop_token` word names.
+    fn set_clt_cell_type_id(&mut self, _id: u32) {}
+
+    /// The `CompiledLoopToken` cell type id, or `None` for an allocator with
+    /// no type table.
+    fn clt_cell_type_id(&self) -> Option<u32> {
+        None
+    }
+
+    /// Tell the descr which registered type is `gcreftracer.py`
+    /// `GCREFTRACER`.
+    fn set_gcref_tracer_type_id(&mut self, _id: u32) {}
+
+    /// The `GCREFTRACER` type id, or `None` for an allocator with no type
+    /// table.
+    fn gcref_tracer_type_id(&self) -> Option<u32> {
+        None
+    }
+
     /// Whether this descr has a `gcrootmap`.
     ///
     /// `GcLLDescr_boehm.gcrootmap` is `None`; `GcLLDescr_framework` builds
@@ -2378,6 +2398,18 @@ impl GcAllocator for GcHandle {
     }
     fn fail_descr_cell_type_id(&self) -> Option<u32> {
         gc_sync::gc_query_reentrant(|gc| gc.fail_descr_cell_type_id())
+    }
+    fn set_clt_cell_type_id(&mut self, id: u32) {
+        gc_sync::gc_op(|gc| gc.set_clt_cell_type_id(id))
+    }
+    fn clt_cell_type_id(&self) -> Option<u32> {
+        gc_sync::gc_query_reentrant(|gc| gc.clt_cell_type_id())
+    }
+    fn set_gcref_tracer_type_id(&mut self, id: u32) {
+        gc_sync::gc_op(|gc| gc.set_gcref_tracer_type_id(id))
+    }
+    fn gcref_tracer_type_id(&self) -> Option<u32> {
+        gc_sync::gc_query_reentrant(|gc| gc.gcref_tracer_type_id())
     }
     fn supports_guard_gc_type(&self) -> bool {
         gc_sync::gc_query_reentrant(|gc| gc.supports_guard_gc_type())

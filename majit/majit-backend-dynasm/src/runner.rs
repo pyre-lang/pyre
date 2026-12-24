@@ -2205,6 +2205,20 @@ pub unsafe extern "C" fn dynasm_realloc_frame(
     new_jf
 }
 
+/// The loop `compile_loop` stored on `token`, for the diagnostics and the
+/// tests that look at its bytes. Running it needs only `_ll_function_addr`.
+/// `clt.asmmemmgr_blocks` owns the code; the token has a weak reference.
+pub fn loop_code(token: &JitCellToken) -> Arc<CompiledCode> {
+    token
+        .compiled
+        .get()
+        .expect("token has no compiled code")
+        .downcast_ref::<std::sync::Weak<CompiledCode>>()
+        .expect("compiled data is not CompiledCode")
+        .upgrade()
+        .expect("the CompiledLoopToken has freed its blocks")
+}
+
 /// runner.py AbstractX86CPU — concrete Backend implementation.
 pub struct DynasmBackend {
     /// `rpython/jit/backend/model.py self.tracker = CPUTotalTracker()`
@@ -2582,10 +2596,8 @@ impl DynasmBackend {
     /// (`model.py`, `llsupport/assembler.py get_asmmemmgr_gcreftracers`).
     /// Pushes one tracer per `register_fail_descrs` call mirroring
     /// `assembler.py gcreftracers.append(tracer)`. Under a collector the
-    /// tracer owns the sealed `GcTable` that roots the MiniMark cells
-    /// (`gcreftracer.py`); without one it owns the host cells. The
-    /// addresses baked into machine code stay live until
-    /// `free_loop_and_bridges` drops the CLT (`llmodel.py`).
+    /// CLT's GC object keeps the tracer's MiniMark cells; without one the
+    /// tracer owns the host cells.
     pub fn register_fail_descrs(
         &self,
         token: &majit_backend::JitCellToken,
@@ -2598,8 +2610,7 @@ impl DynasmBackend {
         // machine code, so the tracer must keep the same `Box`es alive —
         // clone the `Arc`, not the cells.
         if let Some(clt) = token.compiled_loop_token() {
-            let tracer: Arc<dyn std::any::Any + Send + Sync> = cells.clone();
-            clt.asmmemmgr_gcreftracers.lock().push(tracer);
+            clt.append_gcreftracer(cells.clone());
         }
     }
 
@@ -2608,17 +2619,14 @@ impl DynasmBackend {
     /// is baked into machine code by the `LoadFromGcTable` genops, so the
     /// strong `Arc` must outlive the compiled trace.
     /// `clt.asmmemmgr_gcreftracers` is that lifetime root (`model.py:294`
-    /// / `llmodel.py free_loop_and_bridges`); when the CLT drops,
-    /// the table frees and its `Weak` in the gcreftracer registry is
-    /// reaped lazily, so deregistration needs no `free_loop` hook.
+    /// / `llmodel.py free_loop_and_bridges`).
     fn register_gc_table(
         &self,
         token: &majit_backend::JitCellToken,
         table: Arc<majit_gc::GcTable>,
     ) {
         if let Some(clt) = token.compiled_loop_token() {
-            let tracer: Arc<dyn std::any::Any + Send + Sync> = table.clone();
-            clt.asmmemmgr_gcreftracers.lock().push(tracer);
+            clt.append_gcreftracer(table.clone());
         }
         // `gcreftracer.py` `llop.gc_writebarrier(tr)`: the table enters
         // this MiniMark's remembered set for one minor.
@@ -2952,15 +2960,6 @@ impl DynasmBackend {
         table
     }
 
-    fn get_compiled(token: &JitCellToken) -> &CompiledCode {
-        token
-            .compiled
-            .get()
-            .expect("token has no compiled code")
-            .downcast_ref::<CompiledCode>()
-            .expect("compiled data is not CompiledCode")
-    }
-
     fn input_slot(position: usize) -> usize {
         arch::JITFRAME_FIXED_SIZE + position
     }
@@ -3019,11 +3018,8 @@ impl DynasmBackend {
 
     fn run_compiled_entry(&self, token: &JitCellToken, args: EntryWords<'_>) -> RanFrame {
         let diag = exec_diag_enabled();
-        let compiled = diag.then(|| Self::get_compiled(token));
-        let entry = match compiled {
-            Some(code) => code.entry_ptr(),
-            None => token.ll_function_addr() as *const u8,
-        };
+        let compiled = diag.then(|| loop_code(token));
+        let entry = token.ll_function_addr() as *const u8;
 
         // jitframe.py — every JITFRAME carries a non-null JITFRAMEINFO
         // so the bridge-entry `_check_frame_depth` realloc slowpath
@@ -3134,7 +3130,7 @@ impl DynasmBackend {
             // regardless of whether MAJIT_LOG is set, so emit via plain
             // eprintln (debug_print would silently no-op without
             // MAJIT_LOG and lose the dump).
-            let compiled = compiled.unwrap();
+            let compiled = compiled.as_ref().unwrap();
             let rawstart = codebuf::buffer_ptr(&compiled.buffer);
             let code = unsafe { std::slice::from_raw_parts(rawstart, compiled.buffer.len()) };
             eprintln!(
@@ -3168,7 +3164,7 @@ impl DynasmBackend {
         let func: unsafe extern "C" fn(*mut JitFrame, *const i64) -> *mut JitFrame =
             unsafe { std::mem::transmute(entry) };
         if diag && crate::dynasm_exec_diag_enabled() {
-            let compiled = compiled.unwrap();
+            let compiled = compiled.as_ref().unwrap();
             eprintln!(
                 "[dynasm-exec] trace={} header={} entry={entry:p} len={} args={args:?}",
                 compiled.trace_id,
@@ -3177,13 +3173,13 @@ impl DynasmBackend {
             );
         }
         if diag && crate::gc_freelist_diag_enabled() {
-            let trace_id = compiled.unwrap().trace_id;
+            let trace_id = compiled.as_ref().unwrap().trace_id;
             debug_validate_oldgen_freeblocks(format_args!("before trace {trace_id}"));
         }
         let result_jf = unsafe { func(jf_ptr, crate::jit_threadlocalref_base()) };
         let ran = ran_frame_from_func_return(jf_ptr, result_jf, self.facts());
         if diag && crate::gc_freelist_diag_enabled() {
-            let trace_id = compiled.unwrap().trace_id;
+            let trace_id = compiled.as_ref().unwrap().trace_id;
             debug_validate_oldgen_freeblocks(format_args!("after trace {trace_id}"));
         }
 
@@ -3515,6 +3511,8 @@ impl Backend for DynasmBackend {
         if let Some(clt) = token.compiled_loop_token() {
             majit_backend::record_compiled_loop_token(&self.cpu_tracker, &clt);
         }
+        let facts = self.facts();
+        token.ensure_clt_cell(facts.clt_cell_type_id(), facts.gcref_tracer_type_id())?;
         token.set_inputarg_types(inputargs.iter().map(|ia| ia.tp.get()).collect());
         let trace_id = self.next_trace_id.fetch_add(1, Ordering::Relaxed);
         let header_pc = self.next_header_pc.load(Ordering::Relaxed);
@@ -3654,7 +3652,16 @@ impl Backend for DynasmBackend {
             &prepared_ops,
         );
         asm.lifetime_scratch = self.take_lifetime_scratch();
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+            asm.gcmap_for_finish = unsafe { &*self.arch_cpu_ext.get() }
+                .gcmap_for_finish
+                .as_ptr()
+                .cast_mut();
+        }
         asm.fail_descr_cell_type_id = self.facts().fail_descr_cell_type_id();
+        asm.current_clt_cell = token.compiled_loop_token_expect().gc_cell();
         // `assembler.py assemble_loop`: `reserve_gcref_table(allgcrefs)`
         // opens the code block with one word per reference constant, and
         // `patch_gcref_table` fills them in once the block is materialized.
@@ -3677,7 +3684,7 @@ impl Backend for DynasmBackend {
         // `rawstart`, in the arena block the token's CLT keeps alive.
         let gc_table =
             (!gcrefs.is_empty()).then(|| unsafe { majit_gc::GcTable::in_code(rawstart, &gcrefs) });
-        let frame_depth = compiled.frame_depth.load(Ordering::Acquire) as i64;
+        let frame_depth = compiled.frame_depth as i64;
         self.register_fail_descrs(token, &compiled.fail_descrs);
         if let Some(table) = gc_table {
             self.register_gc_table(token, table);
@@ -3738,7 +3745,16 @@ impl Backend for DynasmBackend {
         token.set_ll_function_addr(code_addr);
         // `x86/assembler.py assemble_loop` `looptoken._ll_raw_start = rawstart`.
         token.set_ll_raw_start(rawstart);
-        token.set_compiled(Box::new(compiled));
+        // `assembler.py materialize_loop` appends the loop's blocks to
+        // `get_asmmemmgr_blocks(looptoken)`: the `CompiledLoopToken` owns the
+        // code, and with it the in-code gcref table its tracer names.
+        let compiled = Arc::new(compiled);
+        token.set_compiled(Box::new(Arc::downgrade(&compiled)));
+        token
+            .compiled_loop_token_expect()
+            .asmmemmgr_blocks
+            .lock()
+            .push(Box::new(compiled));
 
         Ok(AsmInfo {
             code_addr,
@@ -3854,6 +3870,7 @@ impl Backend for DynasmBackend {
         // `jit-mem-looptoken-alloc` debug section.
         if let Some(clt) = original_token.compiled_loop_token() {
             clt.compiling_a_bridge(&self.cpu_tracker);
+            clt.reserve_gcreftracers()?;
         }
         let trace_id = self.next_trace_id.fetch_add(1, Ordering::Relaxed);
 
@@ -3994,12 +4011,19 @@ impl Backend for DynasmBackend {
             &prepared_ops,
         );
         asm.lifetime_scratch = self.take_lifetime_scratch();
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+            asm.gcmap_for_finish = unsafe { &*self.arch_cpu_ext.get() }
+                .gcmap_for_finish
+                .as_ptr()
+                .cast_mut();
+        }
         asm.fail_descr_cell_type_id = self.facts().fail_descr_cell_type_id();
+        asm.current_clt_cell = original_token.compiled_loop_token_expect().gc_cell();
         // `assembler.py assemble_bridge`: `reserve_gcref_table(allgcrefs)`
         // opens the bridge's own code block (same as compile_loop).
         asm.reserve_gcref_table(gcrefs.len());
-
-        let _orig_compiled = Self::get_compiled(original_token);
 
         // `assembler.py assemble_bridge` reads the locations off the
         // `faildescr` it was handed — the descr the guard actually failed on —
@@ -4052,20 +4076,13 @@ impl Backend for DynasmBackend {
         // so regalloc spill slots past that depth overrun into the next
         // nursery allocation (observed: jf_L[272] aliases the next
         // callee's jf_frame_info, so llfi ends up at input0).
-        let bridge_frame_depth = compiled.frame_depth.load(Ordering::Acquire) as i64;
+        let bridge_frame_depth = compiled.frame_depth as i64;
         let baseofs = Self::get_baseofs_of_frame_field();
         if let Some(clt) = original_token.compiled_loop_token() {
             clt.frame_info
                 .lock()
                 .update_frame_depth(baseofs, bridge_frame_depth);
         }
-        // Keep the existing loop CompiledCode.frame_depth in lockstep
-        // (same rationale as `redirect_call_assembler` — dynasm codegen
-        // reads `CompiledCode.frame_depth` in addition to
-        // `frame_info.jfi_frame_depth`).
-        Self::get_compiled(original_token)
-            .frame_depth
-            .fetch_max(bridge_frame_depth as usize, Ordering::Release);
 
         // assembler.py:987 patch_jump_for_descr — redirect guard to bridge.
         let guard_fd = fail_descr;
@@ -4242,8 +4259,7 @@ impl Backend for DynasmBackend {
         // `_call_header` (x86/aarch64 assembler.rs) is now the sole
         // stack-overflow detection site, so no runner-level probe is
         // needed here.
-        let compiled = Self::get_compiled(token);
-        let entry = compiled.entry_ptr();
+        let entry = token.ll_function_addr() as *const u8;
 
         // Same non-null JITFRAMEINFO + `jfi_frame_depth` sizing as
         // `execute_token` (jitframe.py) — the bridge realloc slowpath
@@ -4504,43 +4520,19 @@ impl Backend for DynasmBackend {
         new: &JitCellToken,
     ) -> Result<(), BackendError> {
         let _writing = majit_backend::AssemblerWriting::enter();
-        let old_compiled = Self::get_compiled(old);
-        let new_compiled = Self::get_compiled(new);
-        // x86/assembler.py:1146-1151 update_frame_info parity: propagate
-        // new loop's frame depth onto the old token and every token in
-        // its existing redirect chain, using the `baseofs` obtained from
-        // `cpu.get_baseofs_of_frame_field()` so `jfi_frame_size` follows
-        // jitframe.py `base_ofs + new_depth * SIZEOFSIGNED`.
-        let baseofs = Self::get_baseofs_of_frame_field();
-        if let (Some(new_clt), Some(old_clt)) =
-            (new.compiled_loop_token(), old.compiled_loop_token())
-        {
-            // Seed new's CompiledLoopToken.frame_info.jfi_frame_depth
-            // from the backend-specific compiled code depth so
-            // update_frame_info has a non-zero value to propagate.
-            let new_depth = new_compiled.frame_depth.load(Ordering::Acquire);
-            new_clt
-                .frame_info
-                .lock()
-                .update_frame_depth(baseofs, new_depth as i64);
-            // model.py update_frame_info — pass old CLT with a
-            // weak ref for the "append self to chain" step (line 328
-            // `new_loop_tokens.append(weakref.ref(oldlooptoken))`).
-            let old_weak = Arc::downgrade(&old_clt);
-            new_clt.update_frame_info(&old_clt, old_weak, baseofs);
-            // Keep the backend-specific frame_depth in lockstep so bridge
-            // codegen's existing readers (CompiledCode.frame_depth) also
-            // see the propagated value. TODO: RPython
-            // reads the depth back from `compiled_loop_token.frame_info`;
-            // dynasm's codegen reads `CompiledCode.frame_depth`. Writing
-            // both keeps the orthodox field authoritative while the
-            // reader migration lands.
-            old_compiled
-                .frame_depth
-                .fetch_max(new_depth, Ordering::Release);
-        }
-        let old_addr = old_compiled.entry_ptr();
-        let new_addr = new_compiled.entry_ptr();
+        // `assembler.py redirect_call_assembler`: both addresses are
+        // `_ll_function_addr`, and `newlooptoken.compiled_loop_token
+        // .update_frame_info(oldlooptoken.compiled_loop_token, baseofs)`
+        // copies the frame-info data. `update_frame_info` appends the old
+        // token to the redirect chain by weak reference.
+        let old_clt = old.compiled_loop_token_expect();
+        new.compiled_loop_token_expect().update_frame_info(
+            &old_clt,
+            Arc::downgrade(&old_clt),
+            Self::get_baseofs_of_frame_field(),
+        );
+        let old_addr = old.ll_function_addr() as *const u8;
+        let new_addr = new.ll_function_addr() as *const u8;
         Asm::redirect_call_assembler(old, new, old_addr, new_addr);
         Ok(())
     }
@@ -5851,12 +5843,7 @@ mod tests {
 
         // Inline `malloc_cond` addresses `tlfield_nursery_*` off the
         // frame's `threadlocal_addr` slot, never an absolute cursor word.
-        let compiled = token
-            .compiled
-            .get()
-            .expect("compiled loop")
-            .downcast_ref::<CompiledCode>()
-            .expect("dynasm compiled code");
+        let compiled = loop_code(&token);
         let bytes: &[u8] = &compiled.buffer[compiled.entry_offset.0..];
         #[cfg(target_arch = "aarch64")]
         {

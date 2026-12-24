@@ -11,7 +11,7 @@
 //! value's `Drop` releases each off-GC host link of the `jf_forward`
 //! chain it was handed.
 use parking_lot::RwLock;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use majit_ir::{DescrRef, GcRef};
 
@@ -54,8 +54,9 @@ pub struct LibcJitFrameDeadFrame {
     /// is reachable. This frame is off the GC heap and its cell belongs to
     /// the loop (`free_loop_and_bridges` frees it), so the deadframe keeps
     /// the descr itself and readers use it while `jf_descr` still holds
-    /// that word.
-    minted_descr: Option<(usize, DescrRef)>,
+    /// that word. The third element is the descr's `rd_loop_token`, a
+    /// strong attribute upstream.
+    minted_descr: Option<(usize, DescrRef, Option<Arc<crate::CompiledLoopToken>>)>,
 }
 
 impl std::fmt::Debug for LibcJitFrameDeadFrame {
@@ -83,10 +84,9 @@ impl LibcJitFrameDeadFrame {
         let mut frame = unsafe { Self::owning_frame_only(head, tip, num_slots) };
         let word = unsafe { crate::llmodel::get_latest_descr(tip) };
         frame.minted_descr = (word != 0).then(|| {
-            (
-                word,
-                crate::deadframe::fail_descr_arc_from_jf_descr_word(word),
-            )
+            let descr = crate::deadframe::fail_descr_arc_from_jf_descr_word(word);
+            let clt = descr.as_fail_descr().and_then(crate::descr_owning_clt);
+            (word, descr, clt)
         });
         frame
     }
@@ -145,7 +145,7 @@ impl LibcJitFrameDeadFrame {
     #[inline]
     pub fn latest_fail_descr(&self) -> &dyn crate::FailDescr {
         let word = self.latest_descr_word();
-        if let Some((w, d)) = &self.minted_descr
+        if let Some((w, d, _)) = &self.minted_descr
             && *w == word
         {
             return d
@@ -162,7 +162,7 @@ impl LibcJitFrameDeadFrame {
     #[inline]
     pub fn latest_fail_descr_arc(&self) -> DescrRef {
         let word = self.latest_descr_word();
-        if let Some((w, d)) = &self.minted_descr
+        if let Some((w, d, _)) = &self.minted_descr
             && *w == word
         {
             return d.clone();
@@ -347,7 +347,6 @@ pub fn walk_live_deadframes(visit: &mut dyn FnMut(usize)) {
 mod tests {
     use super::*;
     use majit_ir::Type;
-    use std::sync::Arc;
 
     #[test]
     fn sparse_logical_index_is_decoded_before_physical_frame_bound() {

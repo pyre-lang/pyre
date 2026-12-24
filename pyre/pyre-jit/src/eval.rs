@@ -6282,6 +6282,22 @@ fn build_gc() -> Box<MiniMarkGC> {
     );
     crate::jit::descr::FAIL_DESCR_CELL_GC_TYPE_ID_CELL.set(fail_descr_cell_tid);
     gc.set_fail_descr_cell_type_id(fail_descr_cell_tid);
+    // `CompiledLoopToken` MiniMark cell (`model.py CompiledLoopToken`), which
+    // a fail-descr cell names as `rd_loop_token`.
+    let clt_cell_tid = gc.get_type_id(
+        GcTypeKey::of(&crate::jit::descr::CLT_CELL_GC_TYPE_ID_CELL),
+        majit_backend::clt_cell::clt_cell_type_info,
+    );
+    crate::jit::descr::CLT_CELL_GC_TYPE_ID_CELL.set(clt_cell_tid);
+    gc.set_clt_cell_type_id(clt_cell_tid);
+    // `gcreftracer.py` `GCREFTRACER`, which a clt cell names once per gcref
+    // array.
+    let gcref_tracer_tid = gc.get_type_id(
+        GcTypeKey::of(&crate::jit::descr::GCREF_TRACER_GC_TYPE_ID_CELL),
+        majit_gc::gcreftracer::gcref_tracer_type_info,
+    );
+    crate::jit::descr::GCREF_TRACER_GC_TYPE_ID_CELL.set(gcref_tracer_tid);
+    gc.set_gcref_tracer_type_id(gcref_tracer_tid);
     gc.assign_inheritance_ids_now();
     pyre_interpreter::typedef::init_subclass_ranges();
     assert_subclass_ranges(

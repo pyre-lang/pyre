@@ -26,6 +26,8 @@ pub(crate) struct Aarch64CpuExt {
     /// `AssemblerARM64.failure_recovery_code`: four `_build_failure_recovery`
     /// entries indexed by `exc + 2 * withfloats`.
     failure_recovery_code: [usize; 4],
+    /// `setup_once` `self.gcmap_for_finish`.
+    pub(crate) gcmap_for_finish: &'static [usize; 2],
     _failure_recovery_buffers: Vec<ArenaExecutableBuffer>,
 }
 
@@ -42,6 +44,7 @@ impl Aarch64CpuExt {
             frame_realloc_slowpath: None,
             _frame_realloc_slowpath_buffer: None,
             failure_recovery_code: [0; 4],
+            gcmap_for_finish: crate::gcmap::gcmap_for_finish(),
             _failure_recovery_buffers: Vec::new(),
         }
     }
