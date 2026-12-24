@@ -12785,7 +12785,7 @@ impl FunctionGraph {
                     // not force a second mint at the header.
                     let other_family = match incoming {
                         Some(LinkArg::Value(incoming_var)) => self
-                            .ssi_origin_definition(incoming_var)
+                            .ssi_origin_definition_with_preds(incoming_var, Some(preds))
                             .is_some_and(|origin| origin != *var),
                         _ => true,
                     };
@@ -12923,61 +12923,100 @@ impl FunctionGraph {
 
     /// Walk an SSI copy back to the op result or startblock inputarg it
     /// was minted from, following the incoming arg at the copy's slot.
-    fn chase_ssi_producer(
+    fn chase_ssi_producer_origin_with_preds(
         &self,
         var: &crate::flowspace::model::Variable,
-        visiting: &mut HashSet<u64>,
-    ) -> crate::flowspace::model::Variable {
-        if !visiting.insert(var.id()) {
-            return var.clone();
-        }
-        for b in &self.blocks {
-            if b.operations
-                .iter()
-                .any(|op| op.result.as_ref() == Some(var))
-            {
-                return var.clone();
+        preds: Option<&HashMap<BlockId, Vec<(BlockId, usize)>>>,
+    ) -> (crate::flowspace::model::Variable, bool) {
+        let mut cur = var.clone();
+        let mut visiting: rustc_hash::FxHashSet<u64> = rustc_hash::FxHashSet::default();
+        loop {
+            if self.block(self.startblock).inputargs.contains(&cur) {
+                return (cur, true);
             }
-            if b.id == self.startblock && b.inputargs.contains(var) {
-                return var.clone();
-            }
-        }
-        for b in &self.blocks {
-            let Some(slot) = b.inputargs.iter().position(|arg| arg == var) else {
-                continue;
-            };
-            for (pred, idx) in self.incoming_edges(b.id) {
-                let Some(LinkArg::Value(incoming)) = self
-                    .block(pred)
-                    .exits
-                    .get(idx)
-                    .and_then(|link| link.args.get(slot))
-                else {
-                    continue;
-                };
-                if incoming != var {
-                    return self.chase_ssi_producer(incoming, visiting);
+            let mut first_input: Option<(usize, usize)> = None;
+            for (b_idx, b) in self.blocks.iter().enumerate() {
+                if b.operations
+                    .iter()
+                    .any(|op| op.result.as_ref() == Some(&cur))
+                {
+                    return (cur, true);
+                }
+                if first_input.is_none()
+                    && let Some(slot) = b.inputargs.iter().position(|arg| arg == &cur)
+                {
+                    first_input = Some((b_idx, slot));
                 }
             }
+            if !visiting.insert(cur.id()) {
+                return (cur, false);
+            }
+            let Some((start_idx, first_slot)) = first_input else {
+                return (cur, false);
+            };
+            let mut stepped = None;
+            'blocks: for (b_idx, b) in self.blocks.iter().enumerate().skip(start_idx) {
+                let slot = if b_idx == start_idx {
+                    first_slot
+                } else {
+                    let Some(slot) = b.inputargs.iter().position(|arg| arg == &cur) else {
+                        continue;
+                    };
+                    slot
+                };
+                if let Some(preds) = preds {
+                    if let Some(edges) = preds.get(&b.id) {
+                        for &(pred, idx) in edges {
+                            let Some(LinkArg::Value(incoming)) = self
+                                .block(pred)
+                                .exits
+                                .get(idx)
+                                .and_then(|link| link.args.get(slot))
+                            else {
+                                continue;
+                            };
+                            if incoming != &cur {
+                                stepped = Some(incoming.clone());
+                                break 'blocks;
+                            }
+                        }
+                    }
+                } else {
+                    for pred_block in &self.blocks {
+                        if pred_block.dead {
+                            continue;
+                        }
+                        for link in &pred_block.exits {
+                            if link.target != b.id {
+                                continue;
+                            }
+                            if let Some(LinkArg::Value(incoming)) = link.args.get(slot)
+                                && incoming != &cur
+                            {
+                                stepped = Some(incoming.clone());
+                                break 'blocks;
+                            }
+                        }
+                    }
+                }
+            }
+            match stepped {
+                Some(next) => cur = next,
+                None => return (cur, false),
+            }
         }
-        var.clone()
     }
 
     /// Operation result or startblock inputarg `var` was minted from.
     /// `None` when the copy's incoming is still unpadded — the
     /// in-progress `variable_families.union(v, w)` case, not a second
     /// family (`DataFlowFamilyBuilder.complete`).
-    fn ssi_origin_definition(
+    fn ssi_origin_definition_with_preds(
         &self,
         var: &crate::flowspace::model::Variable,
+        preds: Option<&HashMap<BlockId, Vec<(BlockId, usize)>>>,
     ) -> Option<crate::flowspace::model::Variable> {
-        let producer = self.chase_ssi_producer(var, &mut HashSet::new());
-        let is_origin = self.blocks.iter().any(|b| {
-            b.operations
-                .iter()
-                .any(|op| op.result.as_ref() == Some(&producer))
-                || (b.id == self.startblock && b.inputargs.contains(&producer))
-        });
+        let (producer, is_origin) = self.chase_ssi_producer_origin_with_preds(var, preds);
         is_origin.then_some(producer)
     }
 
@@ -13017,9 +13056,13 @@ impl FunctionGraph {
             if short.is_empty() {
                 continue;
             }
+            let preds = self.live_predecessor_map();
             let producers: Vec<crate::flowspace::model::Variable> = template
                 .iter()
-                .map(|var| self.chase_ssi_producer(var, &mut HashSet::new()))
+                .map(|var| {
+                    self.chase_ssi_producer_origin_with_preds(var, Some(&preds))
+                        .0
+                })
                 .collect();
             let mut memo = std::collections::HashMap::new();
             for (pred, idx) in short {

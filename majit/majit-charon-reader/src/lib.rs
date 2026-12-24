@@ -198,6 +198,10 @@ pub struct Llbc {
     /// Indexes into `trait_decls` of every present entry, sorted by `name_path`. The table is
     /// immutable after parse, so the index is built once. See [`Llbc::trait_decls_named`].
     trait_decl_ids_by_name: std::sync::OnceLock<Vec<usize>>,
+    /// `(target_leaf, fun_decls_index)` for every local `FunDecl` whose last `::` segment starts
+    /// with `__majit_call_target_`, sorted by `(target_leaf, index)` to preserve first-match
+    /// `iter_local_fns()` order.
+    call_target_trampolines_by_leaf: std::sync::OnceLock<Vec<(String, usize)>>,
     /// One value the translator derives from this artefact and reuses across queries.
     /// [`Llbc::type_decls_mut`] drops it, since editing a type declaration can change it.
     derived: std::sync::OnceLock<Box<dyn std::any::Any + Send + Sync>>,
@@ -589,6 +593,7 @@ impl Llbc {
             fun_decl_ids_by_name: std::sync::OnceLock::new(),
             type_decl_ids_by_name: std::sync::OnceLock::new(),
             trait_decl_ids_by_name: std::sync::OnceLock::new(),
+            call_target_trampolines_by_leaf: std::sync::OnceLock::new(),
             derived: std::sync::OnceLock::new(),
             type_flag_memo: std::sync::Mutex::new(Vec::new()),
             backing: None,
@@ -1372,6 +1377,72 @@ impl Llbc {
             |d| d.item_meta.name_path_str(),
             path,
         )
+    }
+
+    fn call_target_trampolines(&self) -> &[(String, usize)] {
+        const HELPER_CALL_TARGET_PREFIX: &str = "__majit_call_target_";
+        self.call_target_trampolines_by_leaf
+            .get_or_init(|| {
+                let mut rows: Vec<(String, usize)> = self
+                    .file
+                    .translated
+                    .fun_decls
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, slot)| {
+                        let fd = slot.as_ref()?;
+                        if !fd.item_meta.is_local {
+                            return None;
+                        }
+                        let path = fd.item_meta.name_path_str();
+                        let leaf = path.rsplit("::").next().unwrap_or(path);
+                        let target_leaf = leaf.strip_prefix(HELPER_CALL_TARGET_PREFIX)?;
+                        Some((target_leaf.to_string(), idx))
+                    })
+                    .collect();
+                rows.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+                rows
+            })
+            .as_slice()
+    }
+
+    /// First local `__majit_call_target_{leaf}` declaration in `iter_local_fns()` order.
+    pub fn helper_call_target_trampoline_by_leaf(&self, leaf: &str) -> Option<&FunDecl> {
+        let rows = self.call_target_trampolines();
+        let start = rows.partition_point(|(k, _)| k.as_str() < leaf);
+        let (key, idx) = rows.get(start)?;
+        if key != leaf {
+            return None;
+        }
+        self.file.translated.fun_decls[*idx].as_ref()
+    }
+
+    /// First local `{prefix}::__majit_call_target_{leaf}` declaration in `iter_local_fns()` order.
+    pub fn helper_call_target_trampoline_for_path(
+        &self,
+        prefix: &str,
+        leaf: &str,
+    ) -> Option<&FunDecl> {
+        let rows = self.call_target_trampolines();
+        let start = rows.partition_point(|(k, _)| k.as_str() < leaf);
+        for (key, idx) in &rows[start..] {
+            if key != leaf {
+                break;
+            }
+            let Some(fd) = self.file.translated.fun_decls[*idx].as_ref() else {
+                continue;
+            };
+            if fd
+                .item_meta
+                .name_path_str()
+                .strip_prefix(prefix)
+                .and_then(|rest| rest.strip_prefix("::__majit_call_target_"))
+                == Some(leaf)
+            {
+                return Some(fd);
+            }
+        }
+        None
     }
 
     /// TypeDecls whose `name_path` is `path`, in table-index order.
@@ -2643,5 +2714,65 @@ mod tests {
             .expect("body after release");
         assert_eq!(body.body().len(), 1);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn call_target_trampoline_index_preserves_order_prefix_and_locality() {
+        let span = serde_json::json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}, "generated_from_span": null});
+        let mk_fn = |def_id: u64, segs: &[&str], is_local: bool| {
+            let name: Vec<serde_json::Value> = segs
+                .iter()
+                .map(|s| serde_json::json!({"Ident": [s, 0]}))
+                .collect();
+            serde_json::json!({
+                "def_id": def_id,
+                "item_meta": {
+                    "name": name,
+                    "span": span,
+                    "source_text": null,
+                    "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
+                    "is_local": is_local
+                },
+                "signature": {"is_unsafe": false, "inputs": [], "output": {"Deduplicated": 0}},
+                "body": null
+            })
+        };
+        let doc = serde_json::json!({
+            "charon_version": "t",
+            "has_errors": false,
+            "translated": {
+                "crate_name": "c",
+                "fun_decls": [
+                    mk_fn(10, &["ext", "__majit_call_target_foo"], false),
+                    mk_fn(11, &["a", "__majit_call_target_foo"], true),
+                    mk_fn(12, &["b", "__majit_call_target_foo"], true),
+                    mk_fn(13, &["a", "__majit_call_target_bar"], true)
+                ]
+            }
+        });
+        let llbc = Llbc::from_slice(&serde_json::to_vec(&doc).unwrap()).expect("fixture parses");
+        assert_eq!(
+            llbc.helper_call_target_trampoline_by_leaf("foo")
+                .map(|fd| fd.def_id),
+            Some(11)
+        );
+        assert_eq!(
+            llbc.helper_call_target_trampoline_for_path("b", "foo")
+                .map(|fd| fd.def_id),
+            Some(12)
+        );
+        assert_eq!(
+            llbc.helper_call_target_trampoline_for_path("a", "bar")
+                .map(|fd| fd.def_id),
+            Some(13)
+        );
+        assert!(
+            llbc.helper_call_target_trampoline_for_path("ext", "foo")
+                .is_none()
+        );
+        assert!(
+            llbc.helper_call_target_trampoline_by_leaf("missing")
+                .is_none()
+        );
     }
 }

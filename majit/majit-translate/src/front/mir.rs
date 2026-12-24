@@ -1295,6 +1295,53 @@ fn ref_enum_instantiation_of_adt(
 ///     need not name the enum: `Option::map`'s first input is `Option<T>`,
 ///     and the substituted `T` intern the instantiation the spec copy will
 ///     read.
+fn maybe_insert_ref_enum_inst(
+    adt: &serde_json::Map<String, serde_json::Value>,
+    llbc: &Llbc,
+    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
+    tombstoned: &std::collections::HashSet<String>,
+    found: &mut rustc_hash::FxHashMap<(u64, String), RefEnumInst>,
+) {
+    let Some(suffix) = adt_head_instantiation_suffix(adt, llbc, tombstoned) else {
+        return;
+    };
+    let Some(def_id) = type_decl_ref_adt_id(adt) else {
+        return;
+    };
+    let key = (def_id, suffix);
+    if found.contains_key(&key) {
+        return;
+    }
+    let Some(name_path) = llbc.type_by_id(def_id).map(|td| td.item_meta.name_path()) else {
+        return;
+    };
+    let mut m = serde_json::Map::with_capacity(1);
+    m.insert("Adt".into(), serde_json::Value::Object(adt.clone()));
+    let instantiated = TyRef::Other(serde_json::Value::Object(m).into());
+    if lltype::tyref_is_niche_option(&instantiated, llbc) {
+        return;
+    }
+    let args = render_adt_payload_type_args(
+        adt,
+        llbc,
+        0,
+        gc_struct_ids,
+        &std::collections::HashSet::<String>::new(),
+        tombstoned,
+    );
+    let layout_args = render_adt_type_args(adt, llbc, 0, tombstoned);
+    let inst = RefEnumInst {
+        def_id,
+        name_path,
+        args,
+        suffix: key.1.clone(),
+        layout_args,
+        subst: adt_map_type_args(adt, llbc),
+        instantiated,
+    };
+    found.insert(key, inst);
+}
+
 fn collect_ref_enum_instantiations(
     llbc: &Llbc,
     gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
@@ -1302,10 +1349,11 @@ fn collect_ref_enum_instantiations(
     function_filter: Option<&std::collections::HashSet<String>>,
     tombstoned: &std::collections::HashSet<String>,
 ) -> Vec<RefEnumInst> {
-    let mut found: std::collections::HashSet<RefEnumInst> = std::collections::HashSet::new();
+    let mut found: rustc_hash::FxHashMap<(u64, String), RefEnumInst> =
+        rustc_hash::FxHashMap::default();
     let mut queue: Vec<(u64, Vec<Value>, Vec<Value>, Vec<Value>)> = Vec::new();
     let mut seen: std::collections::HashSet<(u64, String)> = std::collections::HashSet::new();
-    let mut visited: Vec<bool> = Vec::new();
+    let mut visited_depth: Vec<u8> = Vec::new();
     let filtered = module_filter.is_some() || function_filter.is_some();
     // TypeDecl field types (`Vec<Option<T>>` on a struct) are not in any
     // Unstructured body. Walk them when the harvest is whole-program so a
@@ -1318,7 +1366,7 @@ fn collect_ref_enum_instantiations(
                 td,
                 &mut found,
                 tombstoned,
-                &mut visited,
+                &mut visited_depth,
             );
         }
     }
@@ -1340,22 +1388,24 @@ fn collect_ref_enum_instantiations(
             fd,
             &mut found,
             tombstoned,
-            &mut visited,
+            &mut visited_depth,
         );
         // A fresh parse, dropped at the end of this iteration: `unstructured_shared` would
         // keep every admitted body alive in `FunDecl::unstructured_cache` for the whole run.
         let Some(u) = fd.unstructured() else {
             continue;
         };
-        intern_enums_from_unstructured(
+        let forward_blocks = forward_reachable_mask(llbc, &u);
+        intern_enums_from_unstructured_with_mask(
             llbc,
             gc_struct_ids,
             &u,
+            &forward_blocks,
             &mut found,
             tombstoned,
-            &mut visited,
+            &mut visited_depth,
         );
-        intern_enqueue_generic_calls(llbc, &u, &mut queue, &mut seen);
+        intern_enqueue_generic_calls_with_mask(llbc, &u, &forward_blocks, &mut queue, &mut seen);
     }
     // Spec copies are not in original LLBC (`specialize.py`
     // `FunctionDesc.cachedgraph`). Walk each concrete generic callee
@@ -1378,7 +1428,7 @@ fn collect_ref_enum_instantiations(
                 ty,
                 &mut found,
                 tombstoned,
-                &mut visited,
+                &mut visited_depth,
             );
         }
         if let Some(u) = crate::front::clause_spec::substituted_unstructured(
@@ -1388,18 +1438,26 @@ fn collect_ref_enum_instantiations(
             &types,
             &const_generics,
         ) {
-            intern_enums_from_unstructured(
+            let forward_blocks = forward_reachable_mask(llbc, &u);
+            intern_enums_from_unstructured_with_mask(
                 llbc,
                 gc_struct_ids,
                 &u,
+                &forward_blocks,
                 &mut found,
                 tombstoned,
-                &mut visited,
+                &mut visited_depth,
             );
-            intern_enqueue_generic_calls(llbc, &u, &mut queue, &mut seen);
+            intern_enqueue_generic_calls_with_mask(
+                llbc,
+                &u,
+                &forward_blocks,
+                &mut queue,
+                &mut seen,
+            );
         }
     }
-    let mut insts: Vec<RefEnumInst> = found.into_iter().collect();
+    let mut insts: Vec<RefEnumInst> = found.into_values().collect();
     insts.sort();
     insts
 }
@@ -1408,43 +1466,43 @@ fn intern_enum_from_ty(
     llbc: &Llbc,
     gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
     ty: &TyRef,
-    found: &mut std::collections::HashSet<RefEnumInst>,
+    found: &mut rustc_hash::FxHashMap<(u64, String), RefEnumInst>,
     tombstoned: &std::collections::HashSet<String>,
-    visited: &mut Vec<bool>,
+    visited_depth: &mut Vec<u8>,
 ) {
-    if let Some(id) = match ty {
-        TyRef::Dedup { id } => Some(*id as usize),
-        TyRef::Inline { value: (id, _) } => Some(*id as usize),
-        TyRef::Other(_) => None,
-    } {
-        if id >= visited.len() {
-            visited.resize(id + 1, false);
-        }
-        if visited[id] {
-            return;
-        }
-        visited[id] = true;
-    }
-    intern_enum_from_ty_at(llbc, gc_struct_ids, ty, found, tombstoned, 0);
+    intern_enum_from_ty_at(llbc, gc_struct_ids, ty, found, tombstoned, visited_depth, 0);
 }
 
 fn intern_enum_from_ty_at(
     llbc: &Llbc,
     gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
     ty: &TyRef,
-    found: &mut std::collections::HashSet<RefEnumInst>,
+    found: &mut rustc_hash::FxHashMap<(u64, String), RefEnumInst>,
     tombstoned: &std::collections::HashSet<String>,
+    visited_depth: &mut Vec<u8>,
     depth: usize,
 ) {
     if depth > 12 {
         return;
     }
+    if let Some(id) = match ty {
+        TyRef::Dedup { id } => Some(*id as usize),
+        TyRef::Inline { value: (id, _) } => Some(*id as usize),
+        TyRef::Other(_) => None,
+    } {
+        if id >= visited_depth.len() {
+            visited_depth.resize(id + 1, 0);
+        }
+        let encoded = (depth as u8) + 1;
+        if visited_depth[id] != 0 && visited_depth[id] <= encoded {
+            return;
+        }
+        visited_depth[id] = encoded;
+    }
     let Some(adt) = tyref_adt_map(ty, llbc) else {
         return;
     };
-    if let Some(pair) = ref_enum_instantiation_of_adt(adt, llbc, gc_struct_ids, tombstoned) {
-        found.insert(pair);
-    }
+    maybe_insert_ref_enum_inst(adt, llbc, gc_struct_ids, tombstoned, found);
     // Nested payloads (`Vec<Option<T>>`, `HashMap<K, Option<T>>`) are
     // not the head ADT. Walk the type arguments so a tagged Option that
     // only appears inside another constructor still intern's.
@@ -1455,14 +1513,27 @@ fn intern_enum_from_ty_at(
         return;
     };
     for t in types {
-        intern_enum_from_ty_at(
-            llbc,
-            gc_struct_ids,
-            &TyRef::Other(t.clone().into()),
-            found,
-            tombstoned,
-            depth + 1,
-        );
+        if let Some(id) = t.get("Deduplicated").and_then(serde_json::Value::as_u64) {
+            intern_enum_from_ty_at(
+                llbc,
+                gc_struct_ids,
+                &TyRef::Dedup { id },
+                found,
+                tombstoned,
+                visited_depth,
+                depth + 1,
+            );
+        } else {
+            intern_enum_from_ty_at(
+                llbc,
+                gc_struct_ids,
+                &TyRef::Other(t.clone().into()),
+                found,
+                tombstoned,
+                visited_depth,
+                depth + 1,
+            );
+        }
     }
 }
 
@@ -1470,9 +1541,9 @@ fn intern_enums_from_signature(
     llbc: &Llbc,
     gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
     fd: &FunDecl,
-    found: &mut std::collections::HashSet<RefEnumInst>,
+    found: &mut rustc_hash::FxHashMap<(u64, String), RefEnumInst>,
     tombstoned: &std::collections::HashSet<String>,
-    visited: &mut Vec<bool>,
+    visited_depth: &mut Vec<u8>,
 ) {
     for ty in fd
         .signature
@@ -1480,7 +1551,7 @@ fn intern_enums_from_signature(
         .iter()
         .chain(std::iter::once(&fd.signature.output))
     {
-        intern_enum_from_ty(llbc, gc_struct_ids, ty, found, tombstoned, visited);
+        intern_enum_from_ty(llbc, gc_struct_ids, ty, found, tombstoned, visited_depth);
     }
 }
 
@@ -1488,20 +1559,27 @@ fn intern_enums_from_type_decl(
     llbc: &Llbc,
     gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
     td: &TypeDecl,
-    found: &mut std::collections::HashSet<RefEnumInst>,
+    found: &mut rustc_hash::FxHashMap<(u64, String), RefEnumInst>,
     tombstoned: &std::collections::HashSet<String>,
-    visited: &mut Vec<bool>,
+    visited_depth: &mut Vec<u8>,
 ) {
     match &td.kind {
         TypeDeclKind::Struct(fields) | TypeDeclKind::Union(fields) => {
             for f in fields {
-                intern_enum_from_ty(llbc, gc_struct_ids, &f.ty, found, tombstoned, visited);
+                intern_enum_from_ty(llbc, gc_struct_ids, &f.ty, found, tombstoned, visited_depth);
             }
         }
         TypeDeclKind::Enum(variants) => {
             for v in variants {
                 for f in &v.fields {
-                    intern_enum_from_ty(llbc, gc_struct_ids, &f.ty, found, tombstoned, visited);
+                    intern_enum_from_ty(
+                        llbc,
+                        gc_struct_ids,
+                        &f.ty,
+                        found,
+                        tombstoned,
+                        visited_depth,
+                    );
                 }
             }
         }
@@ -1512,25 +1590,25 @@ fn intern_enums_from_type_decl(
                 &TyRef::Other(body.clone().into()),
                 found,
                 tombstoned,
-                visited,
+                visited_depth,
             );
         }
         TypeDeclKind::Opaque | TypeDeclKind::Unknown => {}
     }
 }
 
-fn intern_enums_from_unstructured(
+fn intern_enums_from_unstructured_with_mask(
     llbc: &Llbc,
     gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
     u: &Unstructured,
-    found: &mut std::collections::HashSet<RefEnumInst>,
+    forward_blocks: &[bool],
+    found: &mut rustc_hash::FxHashMap<(u64, String), RefEnumInst>,
     tombstoned: &std::collections::HashSet<String>,
-    visited: &mut Vec<bool>,
+    visited_depth: &mut Vec<u8>,
 ) {
     // Constructor heads that exist only on an `on_unwind` cleanup chain
     // are not part of the lowered body. The local-type scan below still
     // sees an instantiation a normal block only reads.
-    let forward_blocks = forward_reachable_mask(llbc, u);
     for (bb_idx, bb) in u.body().iter().enumerate() {
         if !forward_blocks[bb_idx] {
             continue;
@@ -1542,7 +1620,7 @@ fn intern_enums_from_unstructured(
                 &call.dest.ty,
                 found,
                 tombstoned,
-                visited,
+                visited_depth,
             );
             for arg in &call.args {
                 match arg {
@@ -1553,7 +1631,7 @@ fn intern_enums_from_unstructured(
                             &place.ty,
                             found,
                             tombstoned,
-                            visited,
+                            visited_depth,
                         );
                     }
                     Operand::Const(_) => {}
@@ -1564,7 +1642,14 @@ fn intern_enums_from_unstructured(
             let Ok(StmtKind::Assign(place, rvalue)) = st.stmt_kind_ref() else {
                 continue;
             };
-            intern_enum_from_ty(llbc, gc_struct_ids, &place.ty, found, tombstoned, visited);
+            intern_enum_from_ty(
+                llbc,
+                gc_struct_ids,
+                &place.ty,
+                found,
+                tombstoned,
+                visited_depth,
+            );
             match rvalue {
                 Rvalue::Aggregate(kind, _) => {
                     if let Some(head) = kind
@@ -1573,22 +1658,32 @@ fn intern_enums_from_unstructured(
                         .and_then(|adt| adt.first())
                         .and_then(serde_json::Value::as_object)
                     {
-                        if let Some(pair) =
-                            ref_enum_instantiation_of_adt(head, llbc, gc_struct_ids, tombstoned)
-                        {
-                            found.insert(pair);
-                        }
+                        maybe_insert_ref_enum_inst(head, llbc, gc_struct_ids, tombstoned, found);
                     }
                 }
                 Rvalue::Discriminant(src) => {
-                    intern_enum_from_ty(llbc, gc_struct_ids, &src.ty, found, tombstoned, visited);
+                    intern_enum_from_ty(
+                        llbc,
+                        gc_struct_ids,
+                        &src.ty,
+                        found,
+                        tombstoned,
+                        visited_depth,
+                    );
                 }
                 _ => {}
             }
         }
     }
     for local in &u.locals.locals {
-        intern_enum_from_ty(llbc, gc_struct_ids, &local.ty, found, tombstoned, visited);
+        intern_enum_from_ty(
+            llbc,
+            gc_struct_ids,
+            &local.ty,
+            found,
+            tombstoned,
+            visited_depth,
+        );
     }
 }
 
@@ -1599,6 +1694,16 @@ fn intern_enqueue_generic_calls(
     seen: &mut std::collections::HashSet<(u64, String)>,
 ) {
     let forward_blocks = forward_reachable_mask(llbc, u);
+    intern_enqueue_generic_calls_with_mask(llbc, u, &forward_blocks, queue, seen);
+}
+
+fn intern_enqueue_generic_calls_with_mask(
+    llbc: &Llbc,
+    u: &Unstructured,
+    forward_blocks: &[bool],
+    queue: &mut Vec<(u64, Vec<Value>, Vec<Value>, Vec<Value>)>,
+    seen: &mut std::collections::HashSet<(u64, String)>,
+) {
     for (bb_idx, bb) in u.body().iter().enumerate() {
         if !forward_blocks[bb_idx] {
             continue;
@@ -4015,14 +4120,14 @@ struct ForeignStructInst {
     trait_refs: Vec<serde_json::Value>,
 }
 
-fn foreign_generic_adt_node(
-    ty: &TyRef,
-    llbc: &Llbc,
-) -> Option<(u64, serde_json::Map<String, serde_json::Value>)> {
+fn foreign_generic_adt_node<'l>(
+    ty: &'l TyRef,
+    llbc: &'l Llbc,
+) -> Option<(u64, &'l serde_json::Map<String, serde_json::Value>)> {
     let node = tyref_node(ty, llbc).and_then(|n| strip_ty_wrappers(n, llbc))?;
     let adt = node.get("Adt").and_then(|v| v.as_object())?;
     let def_id = type_decl_ref_adt_id(adt)?;
-    Some((def_id, adt.clone()))
+    Some((def_id, adt))
 }
 
 /// Record one distinct struct ADT node. The artefact repeats the same
@@ -4037,7 +4142,21 @@ fn push_foreign_generic_adt_node(
         (u64, String),
         serde_json::Map<String, serde_json::Value>,
     >,
+    visited_dedup: &mut Vec<bool>,
 ) {
+    if let Some(id) = match ty {
+        TyRef::Dedup { id } => Some(*id as usize),
+        TyRef::Inline { value: (id, _) } => Some(*id as usize),
+        TyRef::Other(_) => None,
+    } {
+        if id >= visited_dedup.len() {
+            visited_depth_resize_bool(visited_dedup, id + 1);
+        }
+        if visited_dedup[id] {
+            return;
+        }
+        visited_dedup[id] = true;
+    }
     let Some((def_id, adt)) = foreign_generic_adt_node(ty, llbc) else {
         return;
     };
@@ -4047,8 +4166,13 @@ fn push_foreign_generic_adt_node(
     {
         return;
     }
-    let key = serde_json::to_string(&adt).expect("an ADT node serializes");
-    found.entry((def_id, key)).or_insert(adt);
+    let key = serde_json::to_string(adt).expect("an ADT node serializes");
+    found.entry((def_id, key)).or_insert_with(|| adt.clone());
+}
+
+#[inline]
+fn visited_depth_resize_bool(visited: &mut Vec<bool>, len: usize) {
+    visited.resize(len, false);
 }
 
 fn consider_foreign_struct_adt(
@@ -4087,17 +4211,18 @@ fn collect_foreign_generic_adt_nodes_compute(
     llbc: &Llbc,
 ) -> Vec<(u64, serde_json::Map<String, serde_json::Value>)> {
     let mut found = std::collections::BTreeMap::new();
+    let mut visited_dedup: Vec<bool> = Vec::new();
     for td in llbc.iter_type_decls() {
         match &td.kind {
             TypeDeclKind::Struct(fields) | TypeDeclKind::Union(fields) => {
                 for f in fields {
-                    push_foreign_generic_adt_node(&f.ty, llbc, &mut found);
+                    push_foreign_generic_adt_node(&f.ty, llbc, &mut found, &mut visited_dedup);
                 }
             }
             TypeDeclKind::Enum(variants) => {
                 for v in variants {
                     for f in &v.fields {
-                        push_foreign_generic_adt_node(&f.ty, llbc, &mut found);
+                        push_foreign_generic_adt_node(&f.ty, llbc, &mut found, &mut visited_dedup);
                     }
                 }
             }
@@ -4113,17 +4238,18 @@ fn collect_foreign_generic_adt_nodes_compute(
             .iter()
             .chain(std::iter::once(&fd.signature.output))
         {
-            push_foreign_generic_adt_node(ty, llbc, &mut found);
+            push_foreign_generic_adt_node(ty, llbc, &mut found, &mut visited_dedup);
         }
-        if let Some(locals) = fd.unstructured_locals() {
+        if let Some(u) = fd.unstructured() {
+            for local in &u.locals.locals {
+                push_foreign_generic_adt_node(&local.ty, llbc, &mut found, &mut visited_dedup);
+            }
+            intern_enqueue_generic_calls(llbc, &u, &mut queue, &mut seen);
+        } else if let Some(locals) = fd.unstructured_locals() {
             for local in &locals.locals {
-                push_foreign_generic_adt_node(&local.ty, llbc, &mut found);
+                push_foreign_generic_adt_node(&local.ty, llbc, &mut found, &mut visited_dedup);
             }
         }
-        let Some(u) = fd.unstructured() else {
-            continue;
-        };
-        intern_enqueue_generic_calls(llbc, &u, &mut queue, &mut seen);
     }
     while let Some((id, types, const_generics, trait_refs)) = queue.pop() {
         let Some(callee) = llbc.fn_by_id(id) else {
@@ -4136,7 +4262,7 @@ fn collect_foreign_generic_adt_nodes_compute(
             &const_generics,
         );
         for ty in sig.inputs.iter().chain(std::iter::once(&sig.output)) {
-            push_foreign_generic_adt_node(ty, llbc, &mut found);
+            push_foreign_generic_adt_node(ty, llbc, &mut found, &mut visited_dedup);
         }
         if let Some(u) = crate::front::clause_spec::substituted_unstructured(
             callee,
@@ -4146,7 +4272,7 @@ fn collect_foreign_generic_adt_nodes_compute(
             &const_generics,
         ) {
             for local in &u.locals.locals {
-                push_foreign_generic_adt_node(&local.ty, llbc, &mut found);
+                push_foreign_generic_adt_node(&local.ty, llbc, &mut found, &mut visited_dedup);
             }
             intern_enqueue_generic_calls(llbc, &u, &mut queue, &mut seen);
         }

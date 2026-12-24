@@ -10275,11 +10275,8 @@ pub(in crate::front::mir) fn helper_call_target_trampoline<'a>(
     if leaf.starts_with(HELPER_CALL_TARGET_PREFIX) {
         return Some(fd);
     }
-    let suffix = format!("::{leaf}");
-    let prefix = path.strip_suffix(suffix.as_str())?;
-    let trampoline_path = format!("{prefix}::{HELPER_CALL_TARGET_PREFIX}{leaf}");
-    llbc.iter_local_fns()
-        .find(|other| other.item_meta.name_path_str() == trampoline_path)
+    let (prefix, _) = path.rsplit_once("::")?;
+    llbc.helper_call_target_trampoline_for_path(prefix, leaf)
 }
 
 fn tagged_formals_from_trampoline_fun_decl(trampoline: &FunDecl, n_inputs: usize) -> Vec<bool> {
@@ -10311,11 +10308,7 @@ pub(in crate::front::mir) fn tagged_formals_from_call_target_trampoline_leaf(
     if leaf.starts_with(HELPER_CALL_TARGET_PREFIX) {
         return vec![false; n_inputs];
     }
-    let want = format!("{HELPER_CALL_TARGET_PREFIX}{leaf}");
-    let Some(trampoline) = llbc
-        .iter_local_fns()
-        .find(|fd| fd.item_meta.name_path_str().rsplit("::").next() == Some(want.as_str()))
-    else {
+    let Some(trampoline) = llbc.helper_call_target_trampoline_by_leaf(leaf) else {
         return vec![false; n_inputs];
     };
     tagged_formals_from_trampoline_fun_decl(trampoline, n_inputs)

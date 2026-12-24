@@ -862,21 +862,71 @@ fn ctor_push_gc_ty(body: &Unstructured, llbc: &Llbc) -> Option<TyRef> {
 }
 
 fn paired_raw_owned_root_guard_fields(llbc: &Llbc) -> Vec<(u64, u64, TyRef)> {
+    let mut has_raw_push = false;
+    let mut has_raw_get = false;
+    let mut has_raw_pop_to = false;
+    let mut drop_candidates_by_adt: rustc_hash::FxHashMap<u64, Vec<&FunDecl>> =
+        rustc_hash::FxHashMap::default();
+    for fd in llbc.iter_fun_decls() {
+        match classify_raw_shadow_stack_leaf(fd) {
+            Some(Leaf::RawPush) => has_raw_push = true,
+            Some(Leaf::RawGet) => has_raw_get = true,
+            Some(Leaf::RawPopTo) => has_raw_pop_to = true,
+            _ => {}
+        }
+        if !fd.has_unstructured_body() {
+            continue;
+        }
+        let Some(recv) = fd.signature.inputs.first() else {
+            continue;
+        };
+        let Some(adt) = tyref_adt_def_id_peeled(recv, llbc) else {
+            continue;
+        };
+        if llbc.type_by_id(adt).is_some_and(
+            |td| matches!(&td.kind, TypeDeclKind::Struct(fields) if !fields.is_empty()),
+        ) {
+            drop_candidates_by_adt.entry(adt).or_default().push(fd);
+        }
+    }
+    if !has_raw_push || !has_raw_get || !has_raw_pop_to || drop_candidates_by_adt.is_empty() {
+        return Vec::new();
+    }
+    let mut drop_checked: rustc_hash::FxHashMap<(u64, u64), bool> =
+        rustc_hash::FxHashMap::default();
+    let mut cand_drop_field: rustc_hash::FxHashMap<u64, Option<(u64, u64)>> =
+        rustc_hash::FxHashMap::default();
     let mut out = Vec::new();
     for fd in llbc.iter_fun_decls() {
         if !fd.has_unstructured_body() {
             continue;
         }
-        let Some(body) = fd.unstructured_shared() else {
+        let Some(out_adt) = tyref_adt_def_id_peeled(&fd.signature.output, llbc) else {
+            continue;
+        };
+        if !drop_candidates_by_adt.contains_key(&out_adt) {
+            continue;
+        }
+        let Some(body) = fd.unstructured_transient() else {
             continue;
         };
         let Some((adt, field, _)) = body_ctor_raw_field(&body, llbc) else {
             continue;
         };
-        if !llbc_has_paired_drop(llbc, adt, field) {
+        if out.iter().any(|(a, f, _)| *a == adt && *f == field) {
             continue;
         }
-        if out.iter().any(|(a, f, _)| *a == adt && *f == field) {
+        let has_paired_drop = *drop_checked.entry((adt, field)).or_insert_with(|| {
+            drop_candidates_by_adt.get(&adt).is_some_and(|candidates| {
+                candidates.iter().any(|cand| {
+                    *cand_drop_field.entry(cand.def_id).or_insert_with(|| {
+                        cand.unstructured_transient()
+                            .and_then(|cand_body| body_drop_raw_field(&cand_body, llbc))
+                    }) == Some((adt, field))
+                })
+            })
+        });
+        if !has_paired_drop {
             continue;
         }
         let Some(gc_ty) = ctor_push_gc_ty(&body, llbc) else {
