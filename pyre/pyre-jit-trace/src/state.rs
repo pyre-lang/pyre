@@ -5712,12 +5712,6 @@ pub(crate) fn note_resume_inline_frames_to_depth(
     opened
 }
 
-pub(crate) fn portal_call_depth() -> i32 {
-    crate::driver::try_driver_pair()
-        .map(|(driver, _)| driver.meta_interp().portal_call_depth.get())
-        .unwrap_or(0)
-}
-
 /// `finishframe` → `popframe` for a carrier callee that has returned.
 /// `already_left` is true when `consume_reconstructed_loop_header` already
 /// recorded `LEAVE_PORTAL_FRAME` after `do_recursive_call`; then this pops
@@ -5746,7 +5740,7 @@ fn stage_walker_abort_reason(reason: i32) {
     let Some((driver, _)) = crate::driver::try_driver_pair() else {
         return;
     };
-    driver.meta_interp().stage_abort_reason(reason);
+    driver.stage_abort_reason(reason);
 }
 
 /// Name `Counters.ABORT_FORCE_QUASIIMMUT` as the reason for the abort the
@@ -11764,7 +11758,7 @@ fn apply_bridge_prepare(
     reader: &mut BridgeVirtualCache<'_>,
 ) {
     let (driver, _) = crate::driver::driver_pair();
-    let backend = driver.meta_interp().backend();
+    let backend = driver.shared_meta().backend();
     // resume.py `_prepare_virtuals`: the reader's cache starts with unset
     // holes (`virtual_ptr_default`, matching `rd_virtual is None`).
     // `getvirtual_ptr` lazily `allocate()`s on the first TAGVIRTUAL /
@@ -13396,7 +13390,7 @@ impl JitState for PyreJitState {
         virtuals_cache: &mut BridgeVirtualCache<'_>,
     ) -> majit_metainterp::VrefVableBoxes {
         let (driver, _) = crate::driver::driver_pair();
-        let backend = driver.meta_interp().backend();
+        let backend = driver.shared_meta().backend();
         let mut boxes = majit_metainterp::VrefVableBoxes::default();
         // `consume_virtualizable_boxes` — virtualizable.py `load_list_of_boxes`
         // layout `[vable_ptr, static_fields..., array_items...]`. resume.py
@@ -13522,7 +13516,7 @@ impl JitState for PyreJitState {
         // (`jit_state.rs` `setup_bridge_sym`); `None` records only because
         // a direct reader already applied this guard's writes.
         let (driver, _) = crate::driver::driver_pair();
-        let backend = driver.meta_interp().backend();
+        let backend = driver.shared_meta().backend();
         // resume.py one `virtuals_cache` from `_prepare_virtuals`; a later
         // TAGVIRTUAL is `getvirtual_ptr` on that cache, not a second
         // `allocate()` / SETFIELD of `wrappeditems`.

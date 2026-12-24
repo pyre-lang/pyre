@@ -2477,7 +2477,7 @@ pub struct MetaInterp<M: Clone> {
     /// `take_portal_resume_scratch` returns it and recycle puts it back so
     /// `banks_from_published_terminal` never `Box::new`. `None` while that
     /// Box is in a `PortalResume`.
-    pub(crate) portal_resume_scratch: Option<Box<crate::jitexc::ContinueRunningNormallyArgs>>,
+    pub(crate) portal_resume_scratch: Cell<Option<Box<crate::jitexc::ContinueRunningNormallyArgs>>>,
     /// Recycled terminal blackhole banks for guard-failure resume.
     /// Capacity reuse for the terminal banks, same role as the CRN scratch.
     pub(crate) blackhole_terminal_scratch: Option<Box<crate::blackhole::BlackholeTerminalImage>>,
@@ -2506,7 +2506,12 @@ pub struct MetaInterp<M: Clone> {
     /// returned, so the native dispatch loop must exit (the macro reads this to
     /// `break` instead of resuming at the pc). `take`n by the `__merge` wrapper's
     /// caller.
-    pub(crate) single_pass_finish: bool,
+    ///
+    /// This cell and the next three carry what a compiled run returned
+    /// (`warmstate.py execute_assembler` returns or raises it), so a run
+    /// entered from a residual call writes them while the session of the walk
+    /// that made the call is open.
+    pub(crate) single_pass_finish: Cell<bool>,
     /// Concrete FINISH payload produced by the single-pass tracing walk.
     /// The macro drains this to return from the portal directly after it has
     /// written the walk-final state back, so a lowered post-loop epilogue is
@@ -2521,12 +2526,12 @@ pub struct MetaInterp<M: Clone> {
     /// `Option<resume_pc>` back-edge signature cannot express the outcome —
     /// this carries the result value out of band instead. Set by
     /// `back_edge_internal`, `take`n by `JitDriver::take_back_edge_finish*`.
-    pub(crate) back_edge_finish: Option<ExitValues>,
+    pub(crate) back_edge_finish: Cell<Option<ExitValues>>,
     /// One-word form of [`Self::back_edge_finish`] for
     /// `DoneWithThisFrameDescrInt.get_result`: the portal reads slot 0 and
     /// does not move an `ExitValues` buffer. `take_back_edge_finish_int`
     /// drains this first.
-    pub(crate) back_edge_finish_word: Option<i64>,
+    pub(crate) back_edge_finish_word: Cell<Option<i64>>,
     /// Single-pass tracing: the walk-final scalar state-field values captured
     /// off the still-live sym at the CloseLoop point (scalar state-field index
     /// order, idx `0..num_scalars`), BEFORE the CloseLoop arm clears the sym.
@@ -4619,17 +4624,17 @@ impl<M: Clone> MetaInterp<M> {
         MetaInterp {
             _gc_aliased: majit_ir::GcAliased::new(),
             backend,
-            portal_resume_scratch: Some(Box::new(
+            portal_resume_scratch: Cell::new(Some(Box::new(
                 crate::jitexc::ContinueRunningNormallyArgs::default(),
-            )),
+            ))),
             blackhole_terminal_scratch: None,
             tracing: None,
             compile_tracing: None,
             single_pass_outcome: None,
-            single_pass_finish: false,
+            single_pass_finish: Cell::new(false),
             single_pass_finish_values: None,
-            back_edge_finish: None,
-            back_edge_finish_word: None,
+            back_edge_finish: Cell::new(None),
+            back_edge_finish_word: Cell::new(None),
             single_pass_scalar_values: None,
             single_pass_ref_scalar_values: None,
             single_pass_virt_array_values: None,
@@ -7521,10 +7526,10 @@ impl<M: Clone> MetaInterp<M> {
         // would otherwise keep the last walk's boxes alive after the
         // portal frame is gone.
         self.single_pass_outcome = None;
-        self.single_pass_finish = false;
+        self.single_pass_finish.set(false);
         self.single_pass_finish_values = None;
-        self.back_edge_finish = None;
-        self.back_edge_finish_word = None;
+        self.back_edge_finish.set(None);
+        self.back_edge_finish_word.set(None);
         self.single_pass_scalar_values = None;
         self.single_pass_ref_scalar_values = None;
         self.single_pass_virt_array_values = None;
@@ -12869,6 +12874,12 @@ impl<M: Clone> MetaInterp<M> {
         self.aborted_tracing(reason);
     }
 
+    /// The abort staged for `blackhole.py convert_and_run_from_pyjitpl`, not
+    /// yet converted or dropped.
+    pub fn pending_abort_blackhole(&self) -> Option<&crate::PendingAbortBlackhole> {
+        self.pending_abort_blackhole.as_ref()
+    }
+
     /// Name the `Counters.ABORT_*` reason the abort that is about to happen
     /// carries, for callers that decide to give the trace up somewhere the
     /// `abort_trace` call itself cannot see.
@@ -14254,7 +14265,7 @@ impl<M: Clone> MetaInterp<M> {
     /// `JitDriver::recycle_portal_resume` / `put_portal_resume_scratch`
     /// puts that Box back.
     pub(crate) fn take_portal_resume_scratch(
-        &mut self,
+        &self,
     ) -> Box<crate::jitexc::ContinueRunningNormallyArgs> {
         self.portal_resume_scratch
             .take()
@@ -14265,7 +14276,7 @@ impl<M: Clone> MetaInterp<M> {
     /// Returns `Some(args)` when the scratch is already occupied so the
     /// caller can hand that Box to the merge-point pool.
     pub(crate) fn put_portal_resume_scratch(
-        &mut self,
+        &self,
         mut args: Box<crate::jitexc::ContinueRunningNormallyArgs>,
     ) -> Option<Box<crate::jitexc::ContinueRunningNormallyArgs>> {
         args.green_int.clear();
@@ -14274,10 +14285,12 @@ impl<M: Clone> MetaInterp<M> {
         args.red_int.clear();
         args.red_ref.clear();
         args.red_float.clear();
-        if self.portal_resume_scratch.is_none() {
-            self.portal_resume_scratch = Some(args);
+        let occupied = self.portal_resume_scratch.take();
+        if occupied.is_none() {
+            self.portal_resume_scratch.set(Some(args));
             None
         } else {
+            self.portal_resume_scratch.set(occupied);
             Some(args)
         }
     }

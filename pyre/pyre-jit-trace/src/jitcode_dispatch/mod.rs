@@ -15165,7 +15165,7 @@ fn generatorentry_assembler_token(
     let red_types = [Type::Ref, Type::Ref];
     let hash = live.get_uhash();
     driver
-        .meta_interp()
+        .shared_meta()
         .get_or_make_jitdriver_assembler_token_arc(
             crate::genentry_state::GENERATORENTRY_JD_INDEX,
             hash,
@@ -15280,7 +15280,7 @@ fn inlined_should_unroll_one_iteration(code: &pyre_interpreter::CodeObject) -> b
     let Some((driver, _)) = crate::driver::try_driver_pair() else {
         return false;
     };
-    let meta = driver.meta_interp();
+    let meta = driver.read_attempt();
     if meta.portal_call_depth.get() <= 0 {
         return false;
     }

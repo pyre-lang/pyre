@@ -7263,7 +7263,7 @@ fn build_jit_driver_pair() -> JitDriverPair {
             majit_ir::Type::Ref,
             pyre_jit_trace::descr::ll_strconcat_effectinfo(),
         );
-        d.meta_interp().ensure_oopspec_callinfo(
+        d.shared_meta().ensure_oopspec_callinfo(
             majit_ir::OopSpecIndex::StrConcat,
             descr,
             pyre_interpreter::residual_word_addr!(2, pyre_object::lowlevel_string::jit_ll_strconcat,) as u64,
@@ -7283,7 +7283,7 @@ fn build_jit_driver_pair() -> JitDriverPair {
                 majit_ir::OopSpecIndex::StrSlice,
             ),
         );
-        d.meta_interp().ensure_oopspec_callinfo(
+        d.shared_meta().ensure_oopspec_callinfo(
             majit_ir::OopSpecIndex::StrSlice,
             descr,
             pyre_interpreter::residual_word_addr!(fn 3, pyre_object::lowlevel_string::_ll_stringslice,) as u64,
@@ -7395,7 +7395,7 @@ fn build_jit_driver_pair() -> JitDriverPair {
                     oopspec,
                 ),
             );
-            d.meta_interp()
+            d.shared_meta()
                 .ensure_oopspec_callinfo(oopspec, descr, func, name);
         }
     }
@@ -7438,7 +7438,7 @@ fn build_jit_driver_pair() -> JitDriverPair {
     // that have no codewriter tables. `install_blackhole_builder` rebinds
     // cpu after the replace (`BlackholeInterpBuilder.__init__`
     // `self.cpu = codewriter.cpu`).
-    d.meta_interp().install_blackhole_builder(
+    d.shared_meta().install_blackhole_builder(
         pyre_jit_trace::jitcode_runtime::build_pyre_production_bh_builder(),
     );
     // `warmstate.py bound_reached` drops the MetaInterp local; keep only the
@@ -7588,7 +7588,7 @@ unsafe extern "C" fn force_pyframe(frame: *mut pyre_interpreter::PyFrame) {
         let tracing_frame = if driver.has_live_metainterp_attempt() {
             // The walk that armed the frame is suspended below this residual
             // call with its tracing session open, so only read its history.
-            driver.meta_interp().trace_ctx_ref().and_then(|ctx| {
+            unsafe { driver.suspended_trace_ctx() }.and_then(|ctx| {
                 traced_frame_escaped =
                     pyre_jit_trace::jitcode_dispatch::flush_active_frame_escape(ctx, frame);
                 ctx.virtualizable_heap_ptr()
@@ -8617,7 +8617,7 @@ fn get_jitcell_at_key_bool(
     key.is_some_and(|mut live| {
         pin.reload(&mut live);
         driver
-            .meta_interp()
+            .shared_meta()
             .warm_state_for_driver(pyre_jit_trace::state::PyreJitState::PYPYJIT_JD_INDEX)
             .get_cell_for_key(&pin, &live)
             .is_some()
@@ -8707,7 +8707,7 @@ pub fn dont_trace_here(
     pin.reload(&mut live);
     let (driver, _) = driver_pair();
     driver
-        .meta_interp()
+        .shared_meta()
         .warm_state_for_driver(pyre_jit_trace::state::PyreJitState::PYPYJIT_JD_INDEX)
         .disable_noninlinable_function_for_key(&pin, &mut live);
 }
@@ -8737,7 +8737,7 @@ pub fn mark_as_being_traced(
     pin.reload(&mut live);
     let (driver, _) = driver_pair();
     driver
-        .meta_interp()
+        .shared_meta()
         .warm_state_for_driver(pyre_jit_trace::state::PyreJitState::PYPYJIT_JD_INDEX)
         .mark_as_being_traced_for_key(&pin, &mut live);
 }
@@ -8764,7 +8764,7 @@ pub fn trace_next_iteration(
     };
     let (driver, _) = driver_pair();
     driver
-        .meta_interp()
+        .shared_meta()
         .warm_state_for_driver(pyre_jit_trace::state::PyreJitState::PYPYJIT_JD_INDEX)
         .trace_next_iteration(green_key);
 }
@@ -8775,7 +8775,7 @@ pub fn trace_next_iteration_hash(_space: pyre_object::PyObjectRef, green_key_has
     let _ = _space;
     let (driver, _) = driver_pair();
     driver
-        .meta_interp()
+        .shared_meta()
         .warm_state_for_driver(pyre_jit_trace::state::PyreJitState::PYPYJIT_JD_INDEX)
         .trace_next_iteration(green_key_hash as u64);
 }
@@ -8971,7 +8971,7 @@ fn set_jit_param_via_warmstate(name: &str, value: i64) {
         return;
     }
     let (driver, _) = driver_pair();
-    driver.meta_interp().set_param_all_drivers(name, value);
+    driver.shared_meta().set_param_all_drivers(name, value);
 }
 
 /// `pypyjit.set_param(str)` seam: apply a whole parameter string
@@ -8983,7 +8983,7 @@ fn set_jit_param_string_via_warmstate(text: &str) -> Result<(), ()> {
         return Ok(());
     }
     let (driver, _) = driver_pair();
-    driver.meta_interp().set_user_param_all_drivers(text)
+    driver.shared_meta().set_user_param_all_drivers(text)
 }
 
 /// `interp_jit.py` keyword `enable_opts`. `set_param_enable_opts` receives
@@ -8994,7 +8994,7 @@ fn set_jit_param_enable_opts_via_warmstate(value: &str) {
     }
     let (driver, _) = driver_pair();
     driver
-        .meta_interp()
+        .shared_meta()
         .set_param_enable_opts_all_drivers(value);
 }
 
@@ -9383,7 +9383,7 @@ fn drive_portal_metatrace(
     let mut jit_state = build_jit_state(frame_root.frame(), info);
     // Before the walk records a field descr. See `publish_kind0_descrs_before_trace`.
     publish_kind0_descrs_before_trace();
-    install_build_time_liveness_before_trace(driver.meta_interp());
+    install_build_time_liveness_before_trace(driver.shared_meta());
     // `publish_kind0_descrs` / NestedTraceGuard can collect. Reload the
     // portal greens from the pinned W_Code (`gctransform/shadowstack.py`).
     let greenargs = majit_ir::pypyjit_greenargs(
@@ -9638,7 +9638,7 @@ fn unpack_merge_point_jit(
         // (`gctransform/shadowstack.py`).
         let hash = make_green_key(pin.get() as *const (), 0, false);
         let greenargs = majit_ir::pypyjit_greenargs(0, false, pin.get() as u64);
-        let resolved = driver.meta_interp().resolve_jit_cell_on_driver(
+        let resolved = driver.shared_meta().resolve_jit_cell_on_driver(
             jd_no,
             hash,
             &greenargs,
@@ -9648,7 +9648,7 @@ fn unpack_merge_point_jit(
         let green_key = resolved.cell_key().unwrap_or(hash);
         let greenargs = majit_ir::pypyjit_greenargs(0, false, pin.get() as u64);
         let hot = driver
-            .meta_interp()
+            .shared_meta()
             .maybe_compile_and_run_step_on_driver(
                 jd_no,
                 resolved,
@@ -9711,7 +9711,7 @@ fn list_extend_resolve_jit_cell(
     let (driver, _) = driver_pair();
     pyre_jit_trace::extend_state::list_extend_resolve_jit_cell(
         &driver
-            .meta_interp()
+            .shared_meta()
             .warm_state_for_driver(pyre_jit_trace::extend_state::LIST_EXTEND_JD_INDEX),
         strategy_type,
         greenkey,
@@ -9755,7 +9755,7 @@ fn list_extend_merge_point_jit(
             pyre_jit_trace::extend_state::jd3_live_values_at(root_base, i),
         );
         let greenargs = [strategy_type, pin.get() as i64];
-        driver.meta_interp().maybe_compile_and_run_step_on_driver(
+        driver.shared_meta().maybe_compile_and_run_step_on_driver(
             jd_no,
             resolved,
             pin.save(),
@@ -9818,7 +9818,7 @@ fn filter_resolve_jit_cell(
     let (driver, _) = driver_pair();
     pyre_jit_trace::filter_state::filter_resolve_jit_cell(
         &driver
-            .meta_interp()
+            .shared_meta()
             .warm_state_for_driver(pyre_jit_trace::filter_state::FILTER_JD_INDEX),
         reverse,
         callable_greenkey,
@@ -9876,7 +9876,7 @@ fn filter_merge_point_jit(
             pyre_jit_trace::filter_state::jd4_live_values_at(root_base),
         );
         pin.reload(&mut live);
-        driver.meta_interp().maybe_compile_and_run_step_on_driver(
+        driver.shared_meta().maybe_compile_and_run_step_on_driver(
             jd_no,
             resolved,
             pin.save(),
@@ -9927,7 +9927,7 @@ fn unpack_into_resolve_jit_cell(
     let (driver, _) = driver_pair();
     pyre_jit_trace::unpack_into_state::unpack_into_resolve_jit_cell(
         &driver
-            .meta_interp()
+            .shared_meta()
             .warm_state_for_driver(pyre_jit_trace::unpack_into_state::UNPACK_INTO_JD_INDEX),
         pycode,
     )
@@ -9967,7 +9967,7 @@ fn unpack_into_merge_point_jit(
             pyre_jit_trace::unpack_into_state::unpack_into_live_values_at(root_base),
         );
         let greenargs = [pin.get() as i64];
-        driver.meta_interp().maybe_compile_and_run_step_on_driver(
+        driver.shared_meta().maybe_compile_and_run_step_on_driver(
             jd_no,
             resolved,
             pin.save(),
@@ -10050,7 +10050,7 @@ fn sortkey_merge_point_jit(
         );
         pin.reload(&mut live_gk);
         let greenargs = [live_gk.values[0], live_gk.values[1]];
-        let resolved = driver.meta_interp().resolve_jit_cell_on_driver(
+        let resolved = driver.shared_meta().resolve_jit_cell_on_driver(
             jd_no,
             hash,
             &greenargs,
@@ -10079,7 +10079,7 @@ fn sortkey_merge_point_jit(
         // `cell_key()`, else `cell_key().unwrap_or(resolved.hash)` and
         // `resolved.hash` is the hash passed to `resolve_jit_cell`.
         pin.reload(&mut live_gk);
-        let (hot, compiled_key, _) = driver.meta_interp().maybe_compile_and_run_step_on_driver(
+        let (hot, compiled_key, _) = driver.shared_meta().maybe_compile_and_run_step_on_driver(
             jd_no,
             resolved,
             pin.save(),
@@ -10255,7 +10255,7 @@ fn genentry_maybe_compile_and_run(
     // this door passes, before `JitCell.get_uhash(*greenargs)`.
     let increment_is_zero = driver_pair()
         .0
-        .meta_interp()
+        .shared_meta()
         .warm_state_ref_for_driver(pyre_jit_trace::genentry_state::GENERATORENTRY_JD_INDEX)
         .is_some_and(|warm| {
             if function_entry {
@@ -10297,7 +10297,7 @@ fn genentry_maybe_compile_and_run(
     let jd_no = pyre_jit_trace::genentry_state::GENERATORENTRY_JD_INDEX;
     let resolved =
         driver
-            .meta_interp()
+            .shared_meta()
             .resolve_jit_cell_on_driver(jd_no, hash, &live.values, &live.types);
     let matched_cell = Some(resolved.clone());
     let green_key = resolved.cell_key().unwrap_or(hash);
@@ -10860,7 +10860,7 @@ fn compiled_procedure_token_on_driver(
 ) -> Option<std::sync::Arc<majit_backend::JitCellToken>> {
     use majit_metainterp::warmstate::JcFlags;
     let (driver, _) = driver_pair();
-    let warm = driver.meta_interp().warm_state_ref_for_driver(jd_no)?;
+    let warm = driver.shared_meta().warm_state_ref_for_driver(jd_no)?;
     if warm.back_edge_jit_is_off() {
         return None;
     }
@@ -10976,7 +10976,7 @@ fn run_compiled_generatorentry(
     if let Some(ref descr_arc) = descr_arc {
         let (must_compile, _) = {
             let (driver, _) = driver_pair();
-            driver.meta_interp().must_compile_with_values(
+            driver.shared_meta().must_compile_with_values(
                 descr_arc,
                 &values,
                 guard_value_operand,
@@ -11152,7 +11152,7 @@ fn tuple_hash_merge_point_jit(
         pin.get() as pyre_object::PyObjectRef
     );
     let greenargs = [pin.get() as i64];
-    let resolved = driver.meta_interp().resolve_jit_cell_on_driver(
+    let resolved = driver.shared_meta().resolve_jit_cell_on_driver(
         jd_no,
         hash,
         &greenargs,
@@ -11165,7 +11165,7 @@ fn tuple_hash_merge_point_jit(
     let greenargs = [pin.get() as i64];
     // No confirm_enter_jit on `hash_driver` (`pypyjit_confirm_reds`).
     let (hot, compiled_key, procedure_token) =
-        driver.meta_interp().maybe_compile_and_run_step_on_driver(
+        driver.shared_meta().maybe_compile_and_run_step_on_driver(
             jd_no,
             resolved,
             pin.save(),
@@ -11239,7 +11239,7 @@ fn tuple_hash_function_entry_jit(
     // `id_or_identityhash` / `_find_shadow` can collect. Rebuild the Ref
     // green from the pin; the identity hash is move-stable.
     let greenargs = [pin.get() as i64];
-    let resolved = driver.meta_interp().resolve_jit_cell_on_driver(
+    let resolved = driver.shared_meta().resolve_jit_cell_on_driver(
         jd_no,
         hash,
         &greenargs,
@@ -11842,7 +11842,7 @@ fn handle_tuple_hash_jitexception(
     let poll = {
         let (driver, _) = driver_pair();
         driver
-            .meta_interp()
+            .shared_meta()
             .poll_raw_int_finish_raw(&token, green_key, &raw)
     };
     let outcome = match poll {
@@ -11978,7 +11978,7 @@ fn run_compiled_tuple_hash_from_frame(
     if let Some(ref descr_arc) = descr_arc {
         let (must_compile, _) = {
             let (driver, _) = driver_pair();
-            driver.meta_interp().must_compile_with_values(
+            driver.shared_meta().must_compile_with_values(
                 descr_arc,
                 &values,
                 guard_value_operand,
@@ -12396,7 +12396,7 @@ fn drive_unpack_iterable_trace(
     // `GreenRefPin` walks `majit_gc::shadow_stack`; pin the live wrapper
     // from the gc_roots slot (`gctransform/shadowstack.py`).
     publish_kind0_descrs_before_trace();
-    install_build_time_liveness_before_trace(driver.meta_interp());
+    install_build_time_liveness_before_trace(driver.shared_meta());
     let pin = majit_metainterp::GreenRefPin::pin_one(roots.get(base) as usize);
     // `warmstate.py bound_reached` `JitCell(*greenargs)`: the same three
     // greens the jd1 door hashed and `lookup_chain` compared
@@ -12837,7 +12837,7 @@ fn drive_list_extend_trace(
         pyre_jit_trace::extend_state::ExtendJitState::list_extend_driver_descriptor();
     descriptor.index = Some(jd_no);
     publish_kind0_descrs_before_trace();
-    install_build_time_liveness_before_trace(driver.meta_interp());
+    install_build_time_liveness_before_trace(driver.shared_meta());
     let action = if tracing {
         driver
             .tracing_session()
@@ -13418,7 +13418,7 @@ fn drive_filter_trace(
     let mut descriptor = pyre_jit_trace::filter_state::FilterJitState::filter_driver_descriptor();
     descriptor.index = Some(jd_no);
     publish_kind0_descrs_before_trace();
-    install_build_time_liveness_before_trace(driver.meta_interp());
+    install_build_time_liveness_before_trace(driver.shared_meta());
     let action = if tracing {
         driver
             .tracing_session()
@@ -13710,7 +13710,7 @@ fn novable_guard_bridge(
 ) -> Option<crate::call_jit::BridgeResolution> {
     let (must_compile, _) = {
         let (driver, _) = driver_pair();
-        driver.meta_interp().must_compile_with_values(
+        driver.shared_meta().must_compile_with_values(
             descr_arc,
             values,
             guard_value_operand,
@@ -13946,7 +13946,7 @@ fn drive_unpack_into_trace(
         pyre_jit_trace::unpack_into_state::UnpackIntoJitState::unpack_into_driver_descriptor();
     descriptor.index = Some(jd_no);
     publish_kind0_descrs_before_trace();
-    install_build_time_liveness_before_trace(driver.meta_interp());
+    install_build_time_liveness_before_trace(driver.shared_meta());
     let action = if tracing {
         driver
             .tracing_session()
@@ -14391,7 +14391,7 @@ fn drive_sortkey_trace(
     let gk = pyre_jit_trace::sortkey_state::sortkey_green_key(strategy_type, tp);
     let live_values = pyre_jit_trace::sortkey_state::sortkey_live_values(i, list_w, w_callable);
     if !driver
-        .meta_interp()
+        .shared_meta()
         .bound_reached_prelude(jd_no, &gk.values, &gk.types, &live_values)
     {
         return pyre_interpreter::call::SortkeyMergeOutcome::KeepGoing;
@@ -14892,7 +14892,7 @@ fn run_compiled_sortkey(
         if let Some(ref descr_arc) = descr_arc {
             let (must_compile, _) = {
                 let (driver, _) = driver_pair();
-                driver.meta_interp().must_compile_with_values(
+                driver.shared_meta().must_compile_with_values(
                     descr_arc,
                     &values,
                     guard_value_operand,
@@ -16827,7 +16827,7 @@ fn sortkey_function_entry_jit(
     );
     pin.reload(&mut live_gk);
     let greenargs = [live_gk.values[0], live_gk.values[1]];
-    let resolved = driver.meta_interp().resolve_jit_cell_on_driver(
+    let resolved = driver.shared_meta().resolve_jit_cell_on_driver(
         jd_no,
         hash,
         &greenargs,
@@ -16842,7 +16842,7 @@ fn sortkey_function_entry_jit(
         roots.get(base + 2),
         roots.get(base + 3),
     );
-    let step = driver.meta_interp().function_entry_step_on_driver(
+    let step = driver.shared_meta().function_entry_step_on_driver(
         jd_no,
         resolved,
         pin.save(),
@@ -18339,7 +18339,7 @@ fn maybe_compile_and_run(
                 let runnable = driver.has_runnable_compiled_loop(green_key);
                 let last = driver.last_compiled_key();
                 let ws = driver
-                    .meta_interp()
+                    .shared_meta()
                     .warm_state_for_driver(pyre_jit_trace::state::PyreJitState::PYPYJIT_JD_INDEX);
                 let state = ws.get_cell_state(green_key);
                 let (present, seen_token, has_token) = match ws.get_cell(green_key) {
@@ -18606,12 +18606,12 @@ fn handle_fail(
         if let Some(jd_no) = owner.outermost_jitdriver_index {
             let (driver, _) = driver_pair();
             if driver
-                .meta_interp()
+                .shared_meta()
                 .get_loop_token_on_driver(jd_no, green_key)
                 .is_some_and(|installed| std::sync::Arc::ptr_eq(&installed, &owner))
             {
                 driver
-                    .meta_interp()
+                    .shared_meta()
                     .invalidate_loop_on_driver(jd_no, green_key);
             }
         }
@@ -19181,10 +19181,10 @@ fn execute_assembler(
     // guard failure reaches `compile_bridge` from.
     #[cfg(target_arch = "wasm32")]
     {
-        let tripped = driver.meta_interp().backend().take_tripped_inlines();
+        let tripped = driver.shared_meta().backend().take_tripped_inlines();
         for tripped in tripped {
             driver
-                .meta_interp()
+                .shared_meta()
                 .backend()
                 .install_pending_inline(tripped);
         }
@@ -19593,7 +19593,7 @@ fn compile_and_run_once(
 
     let mut jit_state = build_jit_state(frame_root.frame(), info);
     publish_kind0_descrs_before_trace();
-    install_build_time_liveness_before_trace(driver.meta_interp());
+    install_build_time_liveness_before_trace(driver.shared_meta());
     match start {
         CompileOnceStart::BackEdge => {
             driver.bound_reached_with_cell(
@@ -19761,8 +19761,8 @@ fn compile_and_run_once(
     // the same per-`MetaInterp` stash `MetaInterp::interpret` uses.
     if !interpret && published_abort_image {
         if let Some(pending) = driver.take_pending_abort_blackhole() {
-            let cpu = driver.meta_interp().blackhole_cpu_ptr();
-            let metainterp_sd = std::sync::Arc::clone(&driver.meta_interp().staticdata);
+            let cpu = driver.shared_meta().blackhole_cpu_ptr();
+            let metainterp_sd = std::sync::Arc::clone(&driver.shared_meta().staticdata);
             // `warmstate.py bound_reached` keeps `JC_TRACING` set through
             // `convert_and_run_from_pyjitpl`. NestedTraceGuard already moved
             // the cell; Drop → `close_bound_reached_attempt` is the `finally`.
@@ -20357,7 +20357,7 @@ pub fn try_function_entry_jit(frame: &mut PyFrame) -> Option<PyResult> {
     // straight to bound_reached without re-ticking.
     if majit_metainterp::majit_log_enabled() {
         let function_threshold = driver
-            .meta_interp()
+            .shared_meta()
             .warm_state_ref_for_driver(pyre_jit_trace::state::PyreJitState::PYPYJIT_JD_INDEX)
             .expect("pypyjit warmstate")
             .function_threshold();
@@ -20565,7 +20565,7 @@ fn allocate_struct(typedescr: &dyn majit_ir::SizeDescr) -> usize {
         is_gc_managed: typedescr.is_gc_managed(),
     };
     let (driver, _) = driver_pair();
-    driver.meta_interp().backend().bh_new(&descr) as usize
+    driver.shared_meta().backend().bh_new(&descr) as usize
 }
 
 fn bh_array_descr_from_descr(arraydescr: &majit_ir::DescrRef) -> majit_jitcode::jitcode::BhDescr {
@@ -20578,7 +20578,7 @@ fn bh_array_descr_from_descr(arraydescr: &majit_ir::DescrRef) -> majit_jitcode::
 fn bh_new_array_from_descr(length: usize, arraydescr: &majit_ir::DescrRef, clear: bool) -> i64 {
     let bh_descr = bh_array_descr_from_descr(arraydescr);
     let (driver, _) = driver_pair();
-    let backend = driver.meta_interp().backend();
+    let backend = driver.shared_meta().backend();
     if clear {
         backend.bh_new_array_clear(length as i64, &bh_descr)
     } else {
@@ -20595,7 +20595,7 @@ fn bh_setarrayitem_int_from_descr(
     let bh_descr = bh_array_descr_from_descr(arraydescr);
     let (driver, _) = driver_pair();
     driver
-        .meta_interp()
+        .shared_meta()
         .backend()
         .bh_setarrayitem_gc_i(array, index as i64, value, &bh_descr);
 }
@@ -20608,7 +20608,7 @@ fn bh_setarrayitem_ref_from_descr(
 ) {
     let bh_descr = bh_array_descr_from_descr(arraydescr);
     let (driver, _) = driver_pair();
-    driver.meta_interp().backend().bh_setarrayitem_gc_r(
+    driver.shared_meta().backend().bh_setarrayitem_gc_r(
         array,
         index as i64,
         majit_ir::GcRef(value as usize),
@@ -20624,7 +20624,7 @@ fn bh_setarrayitem_float_from_descr(
 ) {
     let bh_descr = bh_array_descr_from_descr(arraydescr);
     let (driver, _) = driver_pair();
-    driver.meta_interp().backend().bh_setarrayitem_gc_f(
+    driver.shared_meta().backend().bh_setarrayitem_gc_f(
         array,
         index as i64,
         f64::from_bits(value_bits as u64),
@@ -20670,7 +20670,7 @@ fn allocate_with_vtable(descr: &dyn majit_ir::SizeDescr) -> usize {
         is_gc_managed: descr.is_gc_managed(),
     };
     let (driver, _) = driver_pair();
-    let ptr = driver.meta_interp().backend().bh_new_with_vtable(&bh_descr);
+    let ptr = driver.shared_meta().backend().bh_new_with_vtable(&bh_descr);
     seed_w_class(ptr, descr);
     ptr as usize
 }
@@ -21169,7 +21169,7 @@ fn materialize_virtual_from_rd(
             // callinfo (resume.py discards it as `_`; several malloc
             // variants share the oopspec) — it stays the VRawBufferInfo.func.
             let cic = driver
-                .meta_interp()
+                .shared_meta()
                 .callinfocollection()
                 .expect(
                     "materialize_virtual_from_rd: MetaInterp.callinfocollection \
@@ -21185,7 +21185,7 @@ fn materialize_virtual_from_rd(
                 .expect("OS_RAW_MALLOC_VARSIZE_CHAR calldescr must downcast to CallDescr");
             let bh_calldescr = majit_jitcode::jitcode::BhCallDescr::from_call_descr(cd);
             // resume.py:1456: self.cpu.bh_call_i(func, [size], None, None, calldescr)
-            let buffer = driver.meta_interp().backend().bh_call_i(
+            let buffer = driver.shared_meta().backend().bh_call_i(
                 *func,
                 &[*size as i64],
                 &[],
@@ -21195,7 +21195,7 @@ fn materialize_virtual_from_rd(
             // resume.py:704: cache BEFORE filling fields.
             let result = Value::Int(buffer);
             virtuals_cache.insert(vidx, result.clone());
-            let backend = driver.meta_interp().backend();
+            let backend = driver.shared_meta().backend();
             // resume.py:705-708: for i in range(len(self.offsets)):
             //     offset = self.offsets[i]; descr = self.descrs[i]
             //     decoder.setrawbuffer_item(buffer, self.fieldnums[i], offset, descr)
@@ -21279,7 +21279,7 @@ fn materialize_virtual_from_rd(
             );
             let length = fieldnums.len() as i64;
             let (driver, _) = driver_pair();
-            let backend = driver.meta_interp().backend();
+            let backend = driver.shared_meta().backend();
             // resume.py allocate_string / resume.py allocate_unicode.
             let string = if is_unicode {
                 backend.bh_newunicode(length)
@@ -21305,12 +21305,12 @@ fn materialize_virtual_from_rd(
                 let string = virtuals_cache.live_ptr(vidx) as i64;
                 if is_unicode {
                     driver
-                        .meta_interp()
+                        .shared_meta()
                         .backend()
                         .bh_unicodesetitem(string, i as i64, char_val);
                 } else {
                     driver
-                        .meta_interp()
+                        .shared_meta()
                         .backend()
                         .bh_strsetitem(string, i as i64, char_val);
                 }
@@ -21362,7 +21362,7 @@ fn materialize_virtual_from_rd(
             );
             let (driver, _) = driver_pair();
             let cic = driver
-                .meta_interp()
+                .shared_meta()
                 .callinfocollection()
                 .expect(
                     "materialize_virtual_from_rd: MetaInterp.callinfocollection \
@@ -21385,7 +21385,7 @@ fn materialize_virtual_from_rd(
                 None => 0,
             };
             let right_val = right_ref.0 as i64;
-            let backend = driver.meta_interp().backend();
+            let backend = driver.shared_meta().backend();
             let result =
                 backend.bh_call_r(func as i64, &[], &[left_val, right_val], &[], &bh_calldescr);
             let value = Value::Ref(majit_ir::GcRef(result.0));
@@ -21444,7 +21444,7 @@ fn materialize_virtual_from_rd(
             let stop_val = start_val + length_val;
             let (driver, _) = driver_pair();
             let cic = driver
-                .meta_interp()
+                .shared_meta()
                 .callinfocollection()
                 .expect(
                     "materialize_virtual_from_rd: MetaInterp.callinfocollection \
@@ -21460,7 +21460,7 @@ fn materialize_virtual_from_rd(
             let bh_calldescr = majit_jitcode::jitcode::BhCallDescr::from_call_descr(cd);
             // resume.py slice_string / resume.py
             // slice_unicode — cpu.bh_call_r(func, [str, start, stop], descr).
-            let backend = driver.meta_interp().backend();
+            let backend = driver.shared_meta().backend();
             let result = backend.bh_call_r(
                 func as i64,
                 &[start_val, stop_val],
@@ -23163,7 +23163,7 @@ impl majit_metainterp::resume::BlackholeAllocator for PyreBlackholeAllocator {
             is_gc_managed: sd.is_gc_managed(),
         };
         let (driver, _) = driver_pair();
-        driver.meta_interp().backend().bh_new(&bh_descr)
+        driver.shared_meta().backend().bh_new(&bh_descr)
     }
 
     fn allocate_with_vtable(&self, descr: &majit_ir::DescrRef, vtable: usize) -> i64 {
@@ -23196,7 +23196,7 @@ impl majit_metainterp::resume::BlackholeAllocator for PyreBlackholeAllocator {
                     is_gc_managed: sd.is_gc_managed(),
                 };
                 let (driver, _) = driver_pair();
-                let ptr = driver.meta_interp().backend().bh_new_with_vtable(&bh_descr);
+                let ptr = driver.shared_meta().backend().bh_new_with_vtable(&bh_descr);
                 seed_w_class(ptr, sd);
                 ptr
             }
@@ -23399,7 +23399,7 @@ impl majit_metainterp::resume::BlackholeAllocator for PyreBlackholeAllocator {
         // callinfocollection, not a freshly minted MOST_GENERAL descr; func is
         // the caller's argument (resume.py discards the callinfo's func as `_`).
         let cic = driver
-            .meta_interp()
+            .shared_meta()
             .callinfocollection()
             .expect(
                 "allocate_raw_buffer: MetaInterp.callinfocollection required \
@@ -23414,7 +23414,7 @@ impl majit_metainterp::resume::BlackholeAllocator for PyreBlackholeAllocator {
             .expect("OS_RAW_MALLOC_VARSIZE_CHAR calldescr must downcast to CallDescr");
         let bh_calldescr = majit_jitcode::jitcode::BhCallDescr::from_call_descr(cd);
         driver
-            .meta_interp()
+            .shared_meta()
             .backend()
             .bh_call_i(func, &[size as i64], &[], &[], &bh_calldescr)
     }
@@ -23426,7 +23426,7 @@ impl majit_metainterp::resume::BlackholeAllocator for PyreBlackholeAllocator {
             .unwrap_or_else(|| panic!("resume.py VRawBufferInfo.allocate"));
         let bh_descr = majit_jitcode::jitcode::BhDescr::from_array_descr(ad);
         let (driver, _) = driver_pair();
-        let backend = driver.meta_interp().backend();
+        let backend = driver.shared_meta().backend();
         backend.bh_raw_store_f(buffer, offset, f64::from_bits(value as u64), &bh_descr);
     }
 
@@ -23437,7 +23437,7 @@ impl majit_metainterp::resume::BlackholeAllocator for PyreBlackholeAllocator {
             .unwrap_or_else(|| panic!("resume.py VRawBufferInfo.allocate"));
         let bh_descr = majit_jitcode::jitcode::BhDescr::from_array_descr(ad);
         let (driver, _) = driver_pair();
-        let backend = driver.meta_interp().backend();
+        let backend = driver.shared_meta().backend();
         backend.bh_raw_store_i(buffer, offset, value, &bh_descr);
     }
 
@@ -24463,8 +24463,8 @@ mod tests {
     fn driver_finish_setup_installs_blackhole_control_opcodes() {
         let _test_gil = crate::TestGilGuard::acquire();
         let (driver, _) = driver_pair();
-        install_build_time_liveness_before_trace(driver.meta_interp());
-        let staticdata = &driver.meta_interp().staticdata;
+        install_build_time_liveness_before_trace(driver.shared_meta());
+        let staticdata = &driver.shared_meta().staticdata;
         let insns = pyre_jit_trace::jitcode_runtime::insns_opname_to_byte();
 
         assert_eq!(staticdata.op_live(), i32::from(insns["live/"]));
@@ -24545,14 +24545,14 @@ mod tests {
                     driver.close_bound_reached_attempt(&cell);
                 }
                 let outer = driver
-                    .meta_interp()
+                    .shared_meta()
                     .warm_state_for_driver(0)
                     .cell_by_key(self.outer);
                 if let Some(cell) = outer {
                     driver.close_bound_reached_attempt(&cell);
                 }
                 let inner = driver
-                    .meta_interp()
+                    .shared_meta()
                     .warm_state_for_driver(0)
                     .cell_by_key(self.inner);
                 if let Some(cell) = inner {
@@ -24567,7 +24567,7 @@ mod tests {
             driver.close_bound_reached_attempt(&cell);
         }
         publish_kind0_descrs_before_trace();
-        install_build_time_liveness_before_trace(driver.meta_interp());
+        install_build_time_liveness_before_trace(driver.shared_meta());
 
         let outer_action = {
             let _zbh_pin =
@@ -24588,7 +24588,7 @@ mod tests {
         assert!(driver.is_tracing());
         assert!(driver.cell_is_tracing(outer));
         assert!(!driver.cell_is_tracing(inner));
-        driver.meta_interp().last_exc_value.set(0xA000);
+        driver.read_attempt().last_exc_value.set(0xA000);
         driver.tracing_session().meta_mut().portal_call_depth.set(3);
 
         {
@@ -24619,7 +24619,7 @@ mod tests {
             );
             assert!(driver.is_tracing());
             assert!(driver.cell_is_tracing(inner));
-            driver.meta_interp().last_exc_value.set(0xDEAD);
+            driver.read_attempt().last_exc_value.set(0xDEAD);
             driver.tracing_session().meta_mut().portal_call_depth.set(9);
             driver.arm_close_on_drop();
         }
@@ -24633,8 +24633,8 @@ mod tests {
             !driver.cell_is_tracing(inner),
             "inner close_bound_reached_attempt clears JC_TRACING"
         );
-        assert_eq!(driver.meta_interp().last_exc_value.get(), 0xA000);
-        assert_eq!(driver.meta_interp().portal_call_depth.get(), 3);
+        assert_eq!(driver.read_attempt().last_exc_value.get(), 0xA000);
+        assert_eq!(driver.read_attempt().portal_call_depth.get(), 3);
     }
 
     /// Residual wrote a new `debugdata` onto the live frame while the outer
@@ -24696,7 +24696,7 @@ mod tests {
                     driver.close_bound_reached_attempt(&cell);
                 }
                 let cell = driver
-                    .meta_interp()
+                    .shared_meta()
                     .warm_state_for_driver(0)
                     .cell_by_key(self.0);
                 if let Some(cell) = cell {
@@ -24711,7 +24711,7 @@ mod tests {
             driver.close_bound_reached_attempt(&cell);
         }
         publish_kind0_descrs_before_trace();
-        install_build_time_liveness_before_trace(driver.meta_interp());
+        install_build_time_liveness_before_trace(driver.shared_meta());
 
         let outer_action = {
             let _zbh_pin =
@@ -26572,7 +26572,7 @@ mod tests {
         use pyre_interpreter::compile_exec;
 
         let (driver, _) = driver_pair();
-        install_build_time_liveness_before_trace(driver.meta_interp());
+        install_build_time_liveness_before_trace(driver.shared_meta());
 
         let source = "try:\n    x = 1\nexcept Exception:\n    pass\n";
         let code = compile_exec(source).expect("try/except module should compile");
@@ -26684,7 +26684,7 @@ mod tests {
             pyre_interpreter::residual_word_addr!(5, ll_sortkey_portal_runner_shim,) as i64;
         let (driver, _) = driver_pair();
         let adr = driver
-            .meta_interp()
+            .shared_meta()
             .staticdata
             .with_jitdriver_sd(pyre_jit_trace::sortkey_state::SORTKEY_JD_INDEX, |d| {
                 d.portal_runner_adr

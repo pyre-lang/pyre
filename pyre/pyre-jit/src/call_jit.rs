@@ -1730,7 +1730,8 @@ fn run_python_portal_abort_blackhole(
     env: &pyre_jit_trace::state::PyreEnv,
 ) -> Option<majit_metainterp::jitexc::PortalResume> {
     let mut per_frame = {
-        let pending = driver.pending_abort_blackhole()?;
+        let attempt = driver.read_attempt();
+        let pending = attempt.pending_abort_blackhole()?;
         if let Some(banks) = pending.abort_banks.as_deref() {
             pyre_jit_trace::state::per_frame_vables_from_abort_banks(&pending.framestack, banks)
         } else {
@@ -1759,7 +1760,7 @@ fn run_python_portal_abort_blackhole(
         slot.0 = ptr;
     }
     let jitdrivers_sd =
-        pyre_jit_trace::state::python_portal_bh_jitdrivers_sd(&driver.meta_interp().staticdata);
+        pyre_jit_trace::state::python_portal_bh_jitdrivers_sd(&driver.shared_meta().staticdata);
     let ec =
         pyre_interpreter::call::getexecutioncontext() as *mut pyre_interpreter::PyExecutionContext;
     let set_topframeref = |frame_ptr: i64| {
@@ -2285,7 +2286,7 @@ fn unbox_int_for_force(raw: i64) -> i64 {
 fn materialize_str_plain_for_cranelift(is_unicode: bool, chars: &[i64]) -> i64 {
     use majit_backend::Backend;
     let (driver, _) = crate::eval::driver_pair();
-    let backend = driver.meta_interp().backend();
+    let backend = driver.shared_meta().backend();
     let length = chars.len() as i64;
     let string = if is_unicode {
         backend.bh_newunicode(length)
@@ -2315,7 +2316,7 @@ fn materialize_str_call_for_cranelift(
 ) -> i64 {
     use majit_backend::Backend;
     let (driver, _) = crate::eval::driver_pair();
-    let backend = driver.meta_interp().backend();
+    let backend = driver.shared_meta().backend();
     let cd = calldescr
         .as_call_descr()
         .expect("materialize_str_call: calldescr must downcast to CallDescr");
@@ -2581,7 +2582,7 @@ fn guard_driver_has_no_vable(descr_arc: &std::sync::Arc<dyn majit_ir::Descr>) ->
         .as_fail_descr()
         .and_then(majit_backend::descr_owning_jct)
         .and_then(|token| token.outermost_jitdriver_index)
-        .and_then(|idx| driver.meta_interp().jitdriver_has_vinfo(idx))
+        .and_then(|idx| driver.shared_meta().jitdriver_has_vinfo(idx))
         .is_some_and(|has_vinfo| !has_vinfo)
 }
 
@@ -2636,7 +2637,7 @@ fn jit_blackhole_resume_from_guard(
     // (warmspot.py assembler_call_helper) which has no failure mode.
     use majit_backend::Backend;
     let (driver, _) = crate::eval::driver_pair();
-    let backend = driver.meta_interp().backend();
+    let backend = driver.shared_meta().backend();
     let descr_arc = backend.fail_descr_arc_from_addr(descr_addr);
     let descr_fd = descr_arc
         .as_fail_descr()
@@ -3244,7 +3245,7 @@ pub fn blackhole_resume_via_rd_numb<'df>(
     // acquire/release and chain construction; `bh.run()` drops it so a
     // nested resume pops another interpreter off the same builder.
     let (driver, driver_vinfo) = crate::eval::driver_pair();
-    let staticdata = std::sync::Arc::clone(&driver.meta_interp().staticdata);
+    let staticdata = std::sync::Arc::clone(&driver.shared_meta().staticdata);
     let release_bh_rd = |bh: Box<majit_metainterp::blackhole::BlackholeInterpreter>| {
         // SAFETY: GIL held; the guard is a statement temporary that recycles the interpreter after the run and no other builder guard is live.
         unsafe { staticdata.blackholeinterpbuilder.borrow_mut() }.release_interp(bh);
@@ -3287,7 +3288,7 @@ pub fn blackhole_resume_via_rd_numb<'df>(
     // decoder skips `consume_vable_info` entirely.
     let vinfo_arg: Option<&dyn resume::VirtualizableInfo> =
         if novable { None } else { Some(vinfo_dyn) };
-    let vrefinfo = driver.meta_interp().virtualref_info();
+    let vrefinfo = driver.shared_meta().virtualref_info();
     let vrefinfo_dyn: &dyn resume::VRefInfo = &vrefinfo;
     let allocator = crate::eval::PyreBlackholeAllocator;
     // resume.py `self.metainterp_sd.liveness_info` — the one pool, for
@@ -3303,7 +3304,7 @@ pub fn blackhole_resume_via_rd_numb<'df>(
     let bh = {
         // SAFETY: GIL held; the guard is dropped before bh.run() and no other builder guard is live.
         let mut builder = unsafe { staticdata.blackholeinterpbuilder.borrow_mut() };
-        builder.debug_assert_cpu(driver.meta_interp().blackhole_cpu());
+        builder.debug_assert_cpu(driver.shared_meta().blackhole_cpu());
         resume::blackhole_from_resumedata_with(
             &mut builder,
             resolve_jitcode,
@@ -3399,7 +3400,7 @@ pub fn blackhole_resume_via_rd_numb<'df>(
     // `self.virtualizable_info = parent.virtualizable_info` performed when
     // a frame enters a callee.
     let jitdrivers_sd =
-        pyre_jit_trace::state::python_portal_bh_jitdrivers_sd(&driver.meta_interp().staticdata);
+        pyre_jit_trace::state::python_portal_bh_jitdrivers_sd(&driver.shared_meta().staticdata);
     {
         let vinfo = bh.virtualizable_info;
         let mut current = Some(&mut *bh);
@@ -3976,7 +3977,7 @@ fn handle_jitexc_from_bh_for(
 ) -> Option<majit_metainterp::blackhole::PortalRunnerHook> {
     let (driver, _) = crate::eval::driver_pair();
     driver
-        .meta_interp()
+        .shared_meta()
         .staticdata
         .with_jitdriver_sd(jd_index, |jd| jd.handle_jitexc_from_bh)
         .flatten()
@@ -4381,7 +4382,7 @@ fn consume_bridge_attempt_state(
 ) {
     if matches!(resolution, BridgeResolution::ResumeBlackhole) {
         let (driver, _) = crate::eval::driver_pair();
-        if !driver.meta_interp().last_quasi_immutable_deps.is_empty() {
+        if !driver.read_attempt().last_quasi_immutable_deps.is_empty() {
             majit_metainterp::mc_diag_bump(77);
         }
     }
@@ -4554,7 +4555,7 @@ fn trace_and_compile_from_bridge_body(
     // installed (`begin_trace_session`) before the residual.
     {
         let (driver, _) = crate::eval::driver_pair();
-        if driver.trace_attempt_in_progress() || driver.meta_interp().trace_meta().is_some() {
+        if driver.trace_attempt_in_progress() || driver.has_active_trace_session() {
             return BridgeResolution::ResumeBlackhole;
         }
     }
@@ -4605,7 +4606,7 @@ fn trace_and_compile_from_bridge_body(
     let jd_index = failing_loop_jitdriver_index(descr_arc);
     let has_vinfo = {
         let (driver, _) = crate::eval::driver_pair();
-        jd_index.and_then(|idx| driver.meta_interp().jitdriver_has_vinfo(idx))
+        jd_index.and_then(|idx| driver.shared_meta().jitdriver_has_vinfo(idx))
     };
     if has_vinfo == Some(false) {
         // compile.py `_trace_and_compile_from_bridge`: `jitdriver_sd` is the
@@ -4898,7 +4899,7 @@ fn trace_and_compile_from_bridge_body(
     }
     let exception_resume_prepared = {
         let (driver, _) = crate::eval::driver_pair();
-        driver.meta_interp().exception_resume_was_prepared()
+        driver.read_attempt().exception_resume_was_prepared()
     };
     if pending_exc && !route_exc_edge && !exception_resume_prepared {
         // Uncaught: `finishframe_exception` calls
@@ -5213,7 +5214,7 @@ fn trace_and_compile_from_bridge_body(
         use majit_backend::Backend;
         descr_arc
             .as_fail_descr()
-            .is_some_and(|fd| driver.meta_interp().backend().bridge_attached(fd))
+            .is_some_and(|fd| driver.shared_meta().backend().bridge_attached(fd))
     };
     if compiled {
         let (driver, _) = crate::eval::driver_pair();
@@ -5334,7 +5335,7 @@ fn genentry_boxes_from_rebuilt_portal(
     }
     let banks = majit_metainterp::decode_jit_merge_point_banks(&mainjitcode.code, portal_pc);
     let (driver, _) = crate::eval::driver_pair();
-    let meta = driver.meta_interp();
+    let meta = driver.read_attempt();
     let framestack = meta.framestack.borrow();
     let frame = framestack
         .frames
@@ -5370,7 +5371,7 @@ fn portal_red_jump_args(
     }
     let banks = majit_metainterp::decode_jit_merge_point_banks(&mainjitcode.code, portal_pc);
     let (driver, _) = crate::eval::driver_pair();
-    let meta = driver.meta_interp();
+    let meta = driver.read_attempt();
     let framestack = meta.framestack.borrow();
     let frame = framestack
         .frames
@@ -5437,7 +5438,8 @@ enum ContinueArgs {
 /// concrete → `None` (caller resumes in the blackhole).
 fn live_red_values(jump_args: &[majit_ir::OpRef]) -> Option<Vec<majit_ir::Value>> {
     let (driver, _) = crate::eval::driver_pair();
-    let ctx = driver.meta_interp().trace_ctx_ref()?;
+    let meta = driver.read_attempt();
+    let ctx = meta.trace_ctx_ref()?;
     jump_args
         .iter()
         .map(|&op| ctx.concrete_of_opref(op))
@@ -5456,7 +5458,7 @@ fn continue_live_args(
 
 fn framestack_ref_ops() -> Vec<majit_ir::OpRef> {
     let (driver, _) = crate::eval::driver_pair();
-    let meta = driver.meta_interp();
+    let meta = driver.read_attempt();
     meta.framestack
         .borrow()
         .frames
@@ -5547,7 +5549,8 @@ fn live_merge_point_args(
         return None;
     }
     let (driver, _) = crate::eval::driver_pair();
-    let ctx = driver.meta_interp().trace_ctx_ref()?;
+    let meta = driver.read_attempt();
+    let ctx = meta.trace_ctx_ref()?;
     let mut live = Vec::with_capacity(1 + jump_args.len());
     live.push(majit_ir::Value::Ref(majit_ir::GcRef(pycode as usize)));
     for (i, &op) in jump_args.iter().enumerate() {
@@ -5664,7 +5667,7 @@ fn start_novable_bridge_session(
         use majit_backend::Backend;
         if descr_arc
             .as_fail_descr()
-            .is_some_and(|fd| driver.meta_interp().backend().bridge_attached(fd))
+            .is_some_and(|fd| driver.shared_meta().backend().bridge_attached(fd))
         {
             return None;
         }
@@ -5721,7 +5724,7 @@ fn start_novable_bridge_session(
 
     let Some(mainjitcode) = ({
         let (driver, _) = crate::eval::driver_pair();
-        driver.meta_interp().mainjitcode_of(jd_index)
+        driver.shared_meta().mainjitcode_of(jd_index)
     }) else {
         abort_active_bridge_trace("no mainjitcode");
         return None;
@@ -5729,7 +5732,7 @@ fn start_novable_bridge_session(
 
     let materialized: Vec<Option<std::sync::Arc<majit_metainterp::JitCode>>> = {
         let (driver, _) = crate::eval::driver_pair();
-        let meta = driver.meta_interp();
+        let meta = driver.shared_meta();
         resume_result
             .frames
             .iter()
@@ -6111,7 +6114,7 @@ fn tuple_hash_sym_from_rebuilt_portal(
     let banks = majit_metainterp::decode_jit_merge_point_banks(&mainjitcode.code, portal_pc);
     let (w_type_op, len_op, acc_op, i_op, obj_op) = {
         let (driver, _) = crate::eval::driver_pair();
-        let meta = driver.meta_interp();
+        let meta = driver.read_attempt();
         let framestack = meta.framestack.borrow();
         let Some(frame) = framestack
             .frames
@@ -6236,7 +6239,7 @@ fn apply_tuple_hash_bridge_action(
         _ => {
             let stb = {
                 let (driver, _) = crate::eval::driver_pair();
-                crate::eval::interpret_abort_switch_to_blackhole(driver.meta_interp())
+                crate::eval::interpret_abort_switch_to_blackhole(&driver.read_attempt())
             };
             cancel_tuple_hash_bridge_walk(stb)
         }
@@ -6272,7 +6275,8 @@ fn live_tuple_hash_args(jump_args: &[majit_ir::OpRef]) -> Option<Vec<majit_ir::V
         return None;
     }
     let (driver, _) = crate::eval::driver_pair();
-    let ctx = driver.meta_interp().trace_ctx_ref()?;
+    let meta = driver.read_attempt();
+    let ctx = meta.trace_ctx_ref()?;
     jump_args[..n]
         .iter()
         .map(|op| ctx.concrete_of_opref(*op))
@@ -6312,7 +6316,7 @@ fn compile_tuple_hash_bridge_close(
     };
     let (has_targets, has_partial_trace) = {
         let (driver, _) = crate::eval::driver_pair();
-        let meta = driver.meta_interp();
+        let meta = driver.read_attempt();
         (
             meta.has_compiled_targets(green_key),
             meta.partial_trace().is_some(),
@@ -6566,7 +6570,7 @@ fn sortkey_sym_from_rebuilt_portal(
     );
     let (strategy_type_op, tp_op, red_ops) = {
         let (driver, _) = crate::eval::driver_pair();
-        let meta = driver.meta_interp();
+        let meta = driver.read_attempt();
         let framestack = meta.framestack.borrow();
         let Some(frame) = framestack
             .frames
@@ -6697,7 +6701,7 @@ fn apply_sortkey_bridge_action(
         _ => {
             let stb = {
                 let (driver, _) = crate::eval::driver_pair();
-                crate::eval::interpret_abort_switch_to_blackhole(driver.meta_interp())
+                crate::eval::interpret_abort_switch_to_blackhole(&driver.read_attempt())
             };
             cancel_sortkey_bridge_walk(stb)
         }
@@ -6715,7 +6719,8 @@ fn live_sortkey_args(jump_args: &[majit_ir::OpRef]) -> Option<Vec<majit_ir::Valu
         return None;
     }
     let (driver, _) = crate::eval::driver_pair();
-    let ctx = driver.meta_interp().trace_ctx_ref()?;
+    let meta = driver.read_attempt();
+    let ctx = meta.trace_ctx_ref()?;
     jump_args[..n]
         .iter()
         .map(|op| ctx.concrete_of_opref(*op))
@@ -6755,7 +6760,7 @@ fn compile_sortkey_bridge_close(
     };
     let (has_targets, has_partial_trace) = {
         let (driver, _) = crate::eval::driver_pair();
-        let meta = driver.meta_interp();
+        let meta = driver.read_attempt();
         (
             meta.has_compiled_targets(green_key),
             meta.partial_trace().is_some(),
@@ -6969,7 +6974,7 @@ fn apply_bridge_interpret_action(
         _ => {
             let stb = {
                 let (driver, _) = crate::eval::driver_pair();
-                crate::eval::interpret_abort_switch_to_blackhole(driver.meta_interp())
+                crate::eval::interpret_abort_switch_to_blackhole(&driver.read_attempt())
             };
             cancel_novable_bridge_walk(stb, continue_args)
         }
@@ -7310,7 +7315,7 @@ fn jit_ca_handle_guard_failure(
         use majit_backend::Backend;
         let (driver, _) = crate::eval::driver_pair();
         driver
-            .meta_interp()
+            .shared_meta()
             .backend()
             .fail_descr_arc_from_addr(descr_addr)
     };
@@ -7328,7 +7333,7 @@ fn jit_ca_handle_guard_failure(
     let no_vinfo = {
         let (driver, _) = crate::eval::driver_pair();
         failing_loop_jitdriver_index(&descr_arc)
-            .and_then(|idx| driver.meta_interp().jitdriver_has_vinfo(idx))
+            .and_then(|idx| driver.shared_meta().jitdriver_has_vinfo(idx))
             == Some(false)
     };
     let n_fail_args = descr_fd.fail_arg_types().len();
@@ -7369,7 +7374,7 @@ fn jit_ca_handle_guard_failure(
         let jitdriver_sd = failing_loop_jitdriver_index(&descr_arc)
             .unwrap_or(pyre_jit_trace::state::PyreJitState::PYPYJIT_JD_INDEX);
         let (driver, _) = crate::eval::driver_pair();
-        driver.meta_interp().must_compile_with_values(
+        driver.shared_meta().must_compile_with_values(
             &descr_arc,
             &[],
             guard_value_operand,
@@ -7550,7 +7555,7 @@ fn try_compile_ca_bridge(
         let jitdriver_sd = failing_loop_jitdriver_index(descr_arc)
             .unwrap_or(pyre_jit_trace::state::PyreJitState::PYPYJIT_JD_INDEX);
         let (driver, _) = crate::eval::driver_pair();
-        driver.meta_interp().must_compile_with_values(
+        driver.shared_meta().must_compile_with_values(
             descr_arc,
             raw_values,
             guard_value_operand,
@@ -7663,7 +7668,7 @@ pub extern "C" fn wasm_ca_resume_deopt(frame_ptr: i64, compiled_ptr: i64) -> i64
     }
     let outcome = {
         let (driver, _) = crate::eval::driver_pair();
-        let mi = driver.meta_interp();
+        let mi = driver.shared_meta();
         let backend = mi.backend();
         let descr_arc = backend.get_latest_descr_arc(&frame);
         let descr = descr_arc
@@ -10808,7 +10813,7 @@ pub fn cranelift_resumedata_deopt(
 
     // 1. Recover descr Arc.
     let (driver, driver_vinfo) = crate::eval::driver_pair();
-    let backend = driver.meta_interp().backend();
+    let backend = driver.shared_meta().backend();
     let descr = backend.fail_descr_arc_from_addr(descr_addr);
 
     // 2. Unwrap to ResumeGuardDescr. Forced/exc wrappers return themselves
@@ -10828,7 +10833,7 @@ pub fn cranelift_resumedata_deopt(
     // backend registration.
     let novable = match majit_backend::descr_owning_jct(rgd)
         .and_then(|token| token.outermost_jitdriver_index)
-        .and_then(|idx| driver.meta_interp().jitdriver_has_vinfo(idx))
+        .and_then(|idx| driver.shared_meta().jitdriver_has_vinfo(idx))
     {
         Some(has_vinfo) => !has_vinfo,
         // Synthetic descr, evicted token, or stale driver slot: decline to the
@@ -10896,7 +10901,7 @@ pub fn cranelift_resumedata_deopt(
     let _resume_roots =
         resume::prepare_resume_heap_with_roots(&mut *reader, rd_virtuals_slice, rd_pendingfields);
     let vinfo_dyn: &dyn resume::VirtualizableInfo = driver_vinfo.as_ref();
-    let vrefinfo = driver.meta_interp().virtualref_info();
+    let vrefinfo = driver.shared_meta().virtualref_info();
     let vrefinfo_dyn: &dyn resume::VRefInfo = &vrefinfo;
     if std::env::var_os("PYRE_DEOPT_PROBE").is_some() {
         use std::sync::atomic::{AtomicU64, Ordering};

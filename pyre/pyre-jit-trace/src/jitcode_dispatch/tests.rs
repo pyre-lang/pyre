@@ -8429,7 +8429,7 @@ fn loop_callee_portal_non_none_init_raises_without_aborting() {
                 return;
             }
             let pair = crate::state::ensure_trace_test_driver();
-            let meta = pair.0.meta_interp();
+            let meta = pair.0.shared_meta();
             for (i, adr) in self.0.drain(..) {
                 meta.jitdriver_sd_mut(i, |jd| {
                     jd.portal_runner_adr = adr;
@@ -8439,7 +8439,7 @@ fn loop_callee_portal_non_none_init_raises_without_aborting() {
     }
     let _restore = RestorePortal(saved_runners);
     {
-        let meta = pair.0.meta_interp();
+        let meta = pair.0.shared_meta();
         let expected = portal_returns_int as *const () as i64;
         let adrs: Vec<i64> = meta
             .staticdata
@@ -8636,7 +8636,7 @@ fn loop_callee_portal_none_init_records_the_none_check() {
                 return;
             }
             let pair = crate::state::ensure_trace_test_driver();
-            let meta = pair.0.meta_interp();
+            let meta = pair.0.shared_meta();
             for (i, adr) in self.0.drain(..) {
                 meta.jitdriver_sd_mut(i, |jd| {
                     jd.portal_runner_adr = adr;
@@ -8646,7 +8646,7 @@ fn loop_callee_portal_none_init_records_the_none_check() {
     }
     let _restore = RestorePortal(saved_runners);
     {
-        let meta = pair.0.meta_interp();
+        let meta = pair.0.shared_meta();
         let expected = portal_returns_none as *const () as i64;
         let adrs: Vec<i64> = meta
             .staticdata
@@ -8849,7 +8849,7 @@ fn constructor_call_assembler_guard_snapshot_keeps_the_immediate_caller() {
                 return;
             }
             let pair = crate::state::ensure_trace_test_driver();
-            let meta = pair.0.meta_interp();
+            let meta = pair.0.shared_meta();
             for (i, adr) in self.0.drain(..) {
                 meta.jitdriver_sd_mut(i, |jd| {
                     jd.portal_runner_adr = adr;
@@ -41622,7 +41622,7 @@ fn inlined_should_unroll_one_iteration_follows_once_then_cuts() {
         "plain function cuts immediately"
     );
     {
-        let meta = pair.0.meta_interp();
+        let meta = pair.0.read_attempt();
         assert_eq!(
             meta.framestack
                 .borrow()
@@ -41640,7 +41640,7 @@ fn inlined_should_unroll_one_iteration_follows_once_then_cuts() {
         "generator at portal_call_depth > 0 follows once"
     );
     {
-        let meta = pair.0.meta_interp();
+        let meta = pair.0.read_attempt();
         assert_eq!(
             meta.framestack
                 .borrow()
@@ -42178,7 +42178,7 @@ fn jit_merge_point_nested_novable_filter_driver_surfaces_call_assembler() {
     let jd_index = crate::filter_state::FILTER_JD_INDEX;
     {
         let (driver, _) = crate::driver::driver_pair();
-        let meta = driver.meta_interp();
+        let meta = driver.shared_meta();
         let _ = meta.warm_state_for_driver(jd_index);
         let slot_ok = meta
             .staticdata
@@ -42592,7 +42592,7 @@ fn nested_generatorentry_merge_point_records_call_assembler_with_own_reds() {
     );
     {
         let (driver, _) = crate::driver::driver_pair();
-        let meta = driver.meta_interp();
+        let meta = driver.shared_meta();
         meta.jitdriver_sd_mut(jd_index, |slot| {
             slot.portal_runner_adr = generatorentry_portal_runner_stub as *const () as i64;
         });
@@ -42687,7 +42687,7 @@ fn nested_generatorentry_merge_point_records_call_assembler_with_own_reds() {
     token.set_compiled(Box::new(()));
     {
         let (driver, _) = crate::driver::driver_pair();
-        let meta = driver.meta_interp();
+        let meta = driver.shared_meta();
         let green_key =
             crate::genentry_state::genentry_green_key(pycode_ptr as pyre_object::PyObjectRef);
         let pin = majit_metainterp::GreenRefPin::pin(&green_key);
@@ -42699,7 +42699,7 @@ fn nested_generatorentry_merge_point_records_call_assembler_with_own_reds() {
     let (adr, descr) = {
         let (driver, _) = crate::driver::driver_pair();
         driver
-            .meta_interp()
+            .shared_meta()
             .staticdata
             .with_jitdriver_sd(jd_index, |jd| {
                 (

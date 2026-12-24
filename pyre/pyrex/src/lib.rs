@@ -1282,15 +1282,15 @@ fn maybe_print_jit_stats() {
     if let Some(pair) = pyre_jit::eval::existing_driver_pair() {
         if pair
             .0
-            .meta_interp()
+            .shared_meta()
             .staticdata
             .profiler
             .initialized
             .load(std::sync::atomic::Ordering::Relaxed)
         {
-            pair.0.meta_interp().staticdata.profiler.finish();
+            pair.0.shared_meta().staticdata.profiler.finish();
         }
-        pair.0.meta_interp().cpu_finish_once();
+        pair.0.shared_meta().cpu_finish_once();
     }
     if !PRINT_ROOT_ONLY_JIT_STATS.get().copied().unwrap_or(true) {
         return;
@@ -1320,7 +1320,7 @@ fn maybe_print_jit_stats() {
     // The wasm runner orders its diag lines the same way.
     let all_descrs_len = pyre_jit::eval::driver_pair()
         .0
-        .meta_interp()
+        .shared_meta()
         .staticdata
         .all_descrs()
         .lock()
@@ -1516,7 +1516,7 @@ fn maybe_print_cell_census() {
     }
     let stats = pyre_jit::eval::driver_pair()
         .0
-        .meta_interp()
+        .shared_meta()
         .warm_state_ref_for_driver(pyre_jit::PyreJitState::PYPYJIT_JD_INDEX)
         .expect("pypyjit warmstate")
         .get_stats();

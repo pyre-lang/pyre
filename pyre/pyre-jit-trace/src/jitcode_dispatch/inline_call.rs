@@ -6136,7 +6136,7 @@ pub(crate) fn try_walker_call_assembler_self_recursive<Sym: WalkSym>(
 /// another slot is the fallback.
 fn portal_runner_call_target() -> Option<(i64, majit_ir::DescrRef)> {
     let (driver, _) = crate::driver::try_driver_pair()?;
-    driver.meta_interp().staticdata.with_jitdrivers_sd(|jds| {
+    driver.shared_meta().staticdata.with_jitdrivers_sd(|jds| {
         let preferred = crate::jitcode_runtime::portal_jitcode()
             .and_then(|jc| jc.jitdriver_sd())
             .and_then(|idx| jds.get(idx));

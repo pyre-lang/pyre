@@ -2767,7 +2767,7 @@ fn drive_middles_finishframe<Sym: WalkSym>(
             )
         } {
             Some(Ok(mid_result)) => {
-                if crate::state::portal_call_depth() > 0 {
+                if meta.portal_call_depth.get() > 0 {
                     // SAFETY: the walk reaches the history through `ctx` only.
                     let (metainterp, ctx) = unsafe { meta.split_history() }
                         .expect("full-body walk requires live History");

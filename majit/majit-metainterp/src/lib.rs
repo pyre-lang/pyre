@@ -232,10 +232,10 @@ pub use jitdriver::install_jitframe_gc;
 #[cfg(target_arch = "wasm32")]
 pub use jitdriver::install_jitframe_gc;
 pub use jitdriver::{
-    BackEdgeWarmth, DeclarativeJitDriver, FlatEntryContract, FunctionEntryRunner, JitDriver,
-    JitDriverStaticData, MultiFrameBlackholeResult, PendingAbortBlackhole, PortalControl,
-    SingleFrameBlackholeResult, TraceAttempt, TraceContinuationSuspendGuard, TracingSession,
-    bridge_fuel_take, current_state_field_fvc_epoch, drive_multi_frame_blackhole,
+    AttemptRead, BackEdgeWarmth, DeclarativeJitDriver, FlatEntryContract, FunctionEntryRunner,
+    JitDriver, JitDriverStaticData, MultiFrameBlackholeResult, PendingAbortBlackhole,
+    PortalControl, SingleFrameBlackholeResult, TraceAttempt, TraceContinuationSuspendGuard,
+    TracingSession, bridge_fuel_take, current_state_field_fvc_epoch, drive_multi_frame_blackhole,
     drive_single_frame_blackhole, no_bridge_enabled, spdiag_enabled,
 };
 pub use jitexc::{ContinueRunningNormallyArgs, GreenFromI64, JitException, PortalResume};
