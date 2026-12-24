@@ -408,18 +408,17 @@ it skips the builtin.
 
 ### 3.8 The fold layer: hand-written compensation for an opaque objspace
 
-As of 2026-12-07, pyre records traces through **37** `try_walker_specialize_*`
-functions — **33** in `jitcode_dispatch/specialize.rs`, **1** in
-`residual_call.rs` (`load_deref`) and **3** in `inline_call.rs`
-(`instance_iter`, `instance_next`, `generator_next`) — described by the **41**
-rows of `SPEC_FOLD_ROWS` (down from 63 functions / 70 rows on 2026-09-27; one
-fold can back several rows, and row-less folds exist). **Two** of those rows
-are not folds at all: the labels ending in `_descent` — `binary_op_descent` and
+As of 2026-12-25, pyre records traces through **34** `try_walker_specialize_*`
+functions — **31** in `jitcode_dispatch/specialize.rs` and **3** in
+`inline_call.rs` (`instance_iter`, `instance_next`, `generator_next`) —
+described by the **37** rows of `SPEC_FOLD_ROWS` (down from 63 functions /
+70 rows on 2026-09-27; one fold can back several rows, and row-less folds
+exist). **Two** of those rows are not folds at all: the labels ending in `_descent` — `binary_op_descent` and
 `compare_op_descent` — carry a row only so they can be suppressed and A/B'd
 like the fold they replaced (`subscr_tuple_descent` and `builtin_len_descent`
 have since retired). Both remaining `_descent` rows are orthodox sub-walks
 through `try_walker_orthodox_*` entries. Counting them as debt overstates it by
-two; the net hand-written fold count is **39**. Nothing in this charter named
+two; the net hand-written fold count is **35**. Nothing in this charter named
 that layer before 2026-08-26, which is itself the finding: it is the largest
 single adaptation in the tree.
 
@@ -498,12 +497,12 @@ not test headers. One uncensused recognition site remains outside
 Two lessons from those retirements constrain the next ones. A gateway fast
 arm pins its domain *before* the C call and then calls one unboxed leaf; it
 may not test the C result and fall back to the slow path, because the slow
-path has no executable address once that call has run. And in `load_deref`,
-the **red-cell arm** (`try_walker_read_deref_cell`) now fires actively across
-the synth corpus, while the **constant-cell arm** still never fires for a
-circular reason: cells read out of the frame's cells region arrive red
-(`!OpRef::is_constant`), so constant-cell folding waits on closure-callee
-inlining while inlining waits on constant cells.
+path has no executable address once that call has run. And a fold that reads a
+mutable field is only as good as the recorded stores to it: `load_deref`
+pinned `CellFamily.ever_mutated` because STORE_DEREF was a residual whose
+effect set named no field. Both opcodes now trace
+`runtime_ops::load_deref_value` / `store_deref_value`, so the store is an
+ordinary `SETFIELD_GC` and the read needs no pin.
 
 **Falsification.** A retirement counts against this entry only if `MAJIT_LOG=1`'s
 `--- trace (before opt) ---` shows the residual replaced by ordinary recorded

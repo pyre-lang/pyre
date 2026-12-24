@@ -3768,8 +3768,7 @@ pub fn hidden_local(code: &CodeObject, idx: usize) -> bool {
 }
 
 /// `LOAD_DEREF` unbound-variable error for the unified deref slot `idx`,
-/// shared by the interpreter (`load_deref`) and the JIT residual
-/// (`bh_load_deref_value_fn`).
+/// raised by `runtime_ops::load_deref_value`.
 ///
 /// pyopcode.py `_load_deref_unbound`: a cell variable (a captured local whose
 /// deref slot shares its `varnames` index via `MAKE_CELL`, or a pure cellvar

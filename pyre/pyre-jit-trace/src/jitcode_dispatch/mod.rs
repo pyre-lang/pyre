@@ -16587,6 +16587,10 @@ fn handle<Sym: WalkSym>(
             }
             crate::state::record_quasiimmut_field(ctx.trace_ctx, obj, descr, Some(&mutate));
             walker_flush_guard_not_invalidated(ctx, op.pc)?;
+            // The appends can minor-collect (`opencoder.py`
+            // `Trace._double_ops`).
+            #[cfg(test)]
+            later_collect_hook::run_after_pin();
             Ok((DispatchOutcome::Continue, op.next_pc))
         }
         // Headerless raw owner: assembler `lookup_reg_with_kind_var` puts

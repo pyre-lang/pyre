@@ -27,7 +27,7 @@
 # so the callee's freevars came out shifted by one.  `is_tuple` and
 # `is_exact_tuple` are both type predicates and answer true for all three
 # specialised variants, which is why nothing upstream of the read caught it.
-# `bh_load_deref_value_fn` passes a non-cell in a freevar slot straight through
+# `load_deref_value` passes a non-cell in a freevar slot straight through
 # rather than rejecting it, which is what turned the mis-read into a wrong
 # answer several frames away instead of a failure at the slot.
 #

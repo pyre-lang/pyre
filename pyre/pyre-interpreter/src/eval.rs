@@ -5675,14 +5675,8 @@ impl OpcodeStepExecutor for PyFrame {
     /// If the slot holds a cell object, dereference it to get the value.
     fn load_deref(&mut self, idx: usize) -> Result<(), PyError> {
         let slot = locals_w!(self)[idx];
-        let value = if !slot.is_null() && unsafe { pyre_object::is_cell(slot) } {
-            unsafe { pyre_object::w_cell_get(slot) }
-        } else {
-            slot
-        };
-        if value == PY_NULL {
-            return Err(crate::pyframe::deref_unbound_error(self.code(), idx));
-        }
+        let value =
+            crate::runtime_ops::load_deref_value(slot, self.pycode as PyObjectRef, idx as i64)?;
         self.push(value);
         Ok(())
     }

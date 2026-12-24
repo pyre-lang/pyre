@@ -1566,21 +1566,17 @@ pub(crate) fn try_walker_specialize_bare_super_virtual<Sym: WalkSym>(
     let Some(concrete_raw_self) = walker_concrete_ref_object(ctx, raw_self_op) else {
         return Ok(None);
     };
-    let (concrete_self, self_cell_ref) = if self_is_cell {
+    let concrete_self = if self_is_cell {
         if !unsafe { pyre_object::is_cell(concrete_raw_self) } {
-            return Ok(None);
-        }
-        let family = unsafe { pyre_object::w_cell_family(concrete_raw_self) };
-        if family.is_null() || unsafe { (*family).ever_mutated.get() } {
             return Ok(None);
         }
         let contents = unsafe { pyre_object::w_cell_get(concrete_raw_self) };
         if contents.is_null() {
             return Ok(None);
         }
-        (contents, Some(majit_ir::GcRef(concrete_raw_self as usize)))
+        contents
     } else {
-        (concrete_raw_self, None)
+        concrete_raw_self
     };
     let Some(concrete_cell) = walker_concrete_ref_object(ctx, class_cell_op) else {
         return Ok(None);
@@ -1646,17 +1642,11 @@ pub(crate) fn try_walker_specialize_bare_super_virtual<Sym: WalkSym>(
     let receiver_map_const =
         apparent.map(|answer| ctx.trace_ctx.const_ref(answer.receiver_map as i64));
 
-    // `_get_self_location`'s cellvar arm is the ordinary red-cell LOAD_DEREF
-    // shape.  All of that helper's decline conditions were proved above (and
-    // the inline-resume condition at entry), so once it emits no later
-    // optional branch can abandon a partially-written fold.
-    let self_op = if let Some(cell_ref) = self_cell_ref {
-        let Some(value) =
-            residual_call::try_walker_read_deref_cell(ctx, op.pc, raw_self_op, cell_ref)?
-        else {
-            return Ok(None);
-        };
-        value
+    // `_get_self_location`'s cellvar arm is `Cell.get` of a red cell: a live
+    // read of `contents`, which a `STORE_DEREF` in the trace updates as an
+    // ordinary field store.
+    let self_op = if self_is_cell {
+        walker_pin_cell_contents(ctx, op.pc, raw_self_op, concrete_self)?
     } else {
         raw_self_op
     };

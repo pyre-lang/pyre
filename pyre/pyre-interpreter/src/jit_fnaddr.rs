@@ -4072,6 +4072,16 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_interpreter::runtime_ops::set_function_attribute",
         crate::runtime_ops::jit_set_function_attribute,
     );
+    cp3!(
+        &mut entries,
+        "pyre_interpreter::runtime_ops::load_deref_value",
+        crate::runtime_ops::jit_load_deref_value,
+    );
+    cp2!(
+        &mut entries,
+        "pyre_interpreter::runtime_ops::store_deref_value",
+        crate::runtime_ops::jit_store_deref_value,
+    );
     cpa2!(
         &mut entries,
         "pyre_interpreter::opcode_ops::jit_getitem",
@@ -12787,6 +12797,14 @@ mod tests {
             (
                 "pyre_interpreter::runtime_ops::set_function_attribute",
                 crate::runtime_ops::jit_set_function_attribute as *const () as usize as i64,
+            ),
+            (
+                "pyre_interpreter::runtime_ops::load_deref_value",
+                crate::runtime_ops::jit_load_deref_value as *const () as usize as i64,
+            ),
+            (
+                "pyre_interpreter::runtime_ops::store_deref_value",
+                crate::runtime_ops::jit_store_deref_value as *const () as usize as i64,
             ),
             (
                 "pyre_interpreter::baseobjspace::dict_display_setitem",

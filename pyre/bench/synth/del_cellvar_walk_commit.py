@@ -1,6 +1,6 @@
 # `del <cellvar>` lowers to `load_deref_value` (the bound check) plus
 # `store_deref_value(cell, NULL)`, where the NULL is the clear-the-cell
-# sentinel `bh_store_deref_value_fn` hands straight to `w_cell_set` without
+# sentinel `store_deref_value` hands straight to `w_cell_set` without
 # ever reading it.
 #
 # The walker's NULL-Ref-arg refusal must not decline that residual: a decline

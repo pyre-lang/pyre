@@ -503,21 +503,16 @@ pub struct Cpu {
     /// unwrap (`which` 0 = func slot, 1 = self slot); pure / infallible.
     pub super_attr_unwrap_fn:
         extern "C" fn(pyre_object::PyObjectRef, i64) -> pyre_object::PyObjectRef,
-    /// `bh_load_deref_value_fn(cell, code, deref_idx)` — LOAD_DEREF
+    /// `jit_load_deref_value(cell, code, deref_idx)` — LOAD_DEREF
     /// dereference residual (cell contents, raising the named unbound-variable
     /// `NameError` resolved via `code` + `deref_idx`).
-    pub load_deref_value_fn: extern "C" fn(
-        pyre_object::PyObjectRef,
-        pyre_object::PyObjectRef,
-        i64,
-    ) -> pyre_object::PyObjectRef,
-    /// `bh_store_deref_value_fn(cell, value)` — STORE_DEREF residual: mutate
-    /// the cell's contents (returning the unchanged cell) or return the raw
-    /// `value` for a non-cell slot; infallible.
-    pub store_deref_value_fn: extern "C" fn(
-        pyre_object::PyObjectRef,
-        pyre_object::PyObjectRef,
-    ) -> pyre_object::PyObjectRef,
+    pub load_deref_value_fn:
+        extern "C" fn(pyre_object::PyObjectRef, pyre_object::PyObjectRef, i64) -> i64,
+    /// `jit_store_deref_value(cell, value)` — STORE_DEREF residual: mutate
+    /// the cell's contents (returning the cell) or return the raw `value` for a
+    /// non-cell slot; infallible.
+    pub store_deref_value_fn:
+        extern "C" fn(pyre_object::PyObjectRef, pyre_object::PyObjectRef) -> i64,
     /// `bh_make_cell_fn(current, code, slot)` — MAKE_CELL residual: wrap a raw
     /// slot value in a fresh cell of the `code` + `slot` cell family (or return
     /// an existing cell unchanged); infallible.
@@ -992,8 +987,11 @@ impl Cpu {
             import_from_fn: cpu_word!(3, crate::call_jit::bh_import_from_fn),
             load_super_attr_fn: cpu_word!(7, crate::call_jit::bh_load_super_attr_fn),
             super_attr_unwrap_fn: cpu_word!(2, crate::call_jit::bh_super_attr_unwrap_fn),
-            load_deref_value_fn: cpu_word!(3, crate::call_jit::bh_load_deref_value_fn),
-            store_deref_value_fn: cpu_word!(2, crate::call_jit::bh_store_deref_value_fn),
+            load_deref_value_fn: cpu_word!(3, pyre_interpreter::runtime_ops::jit_load_deref_value),
+            store_deref_value_fn: cpu_word!(
+                2,
+                pyre_interpreter::runtime_ops::jit_store_deref_value
+            ),
             make_cell_fn: cpu_word!(3, crate::call_jit::bh_make_cell_fn),
             make_function_fn: cpu_word!(
                 2,

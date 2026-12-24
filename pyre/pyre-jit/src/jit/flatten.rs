@@ -2844,8 +2844,9 @@ pub fn graph_op_can_raise(op: &super::flow::SpaceOperation) -> bool {
     if binary_op_tag_for_opname(opname).is_some() || compare_op_tag_for_opname(opname).is_some() {
         return true;
     }
-    // `load_method_self`, `store_deref_value` lower with
-    // `PlainCannotRaise` and are intentionally absent.
+    // `load_method_self` lowers with `PlainCannotRaise` and
+    // `store_deref_value` names a body that raises nothing; both are
+    // intentionally absent.
     matches!(
         opname,
         "bool"
@@ -3832,19 +3833,18 @@ pub struct LoweringContext {
     /// single-Ref CONVERT_VALUE shape); `bh_super_attr_unwrap_fn` is pure.
     pub super_attr_unwrap_fn_idx: u16,
     /// `load_deref_value_fn` descrs-pool index.  LOAD_DEREF records the
-    /// `load_deref_value(cell)` HLOp lowered to `residual_call_r_r(ConstInt(
-    /// fn_idx), ListR([cell]), Descr) → reg` via
-    /// [`lower_load_deref_value_hlop_to_insn`] (the single-Ref
-    /// FORMAT_SIMPLE shape); `bh_load_deref_value_fn` dereferences the cell
-    /// (`Plain` — reads heap, raises on an unbound free variable, runs no
-    /// user code).
+    /// `load_deref_value(cell, code, deref_idx)` HLOp lowered to
+    /// `residual_call_ir_r(ConstInt(fn_idx), ListI([deref_idx]), ListR([cell,
+    /// code]), Descr) → reg` via [`lower_load_deref_value_hlop_to_insn`] when
+    /// `runtime_ops::load_deref_value` is not fully bound (`Plain` — reads
+    /// heap, raises on an unbound variable, runs no user code).
     pub load_deref_value_fn_idx: u16,
     /// `store_deref_value_fn` descrs-pool index.  STORE_DEREF records the
     /// `store_deref_value(cell, value)` HLOp lowered to `residual_call_r_r(
     /// ConstInt(fn_idx), ListR([cell, value]), Descr) → reg` via
-    /// [`lower_store_deref_value_hlop_to_insn`] (the two-Ref shape); the result
-    /// is the slot value the codewriter re-stores via `setarrayitem_vable_r`.
-    /// `bh_store_deref_value_fn` mutates the cell's contents
+    /// [`lower_store_deref_value_hlop_to_insn`] (the two-Ref shape) when
+    /// `runtime_ops::store_deref_value` is not fully bound; the result is the
+    /// slot value the codewriter re-stores via `setarrayitem_vable_r`
     /// (`PlainCannotRaise` — writes heap, runs no user code, never raises).
     pub store_deref_value_fn_idx: u16,
     /// `make_cell_fn` descrs-pool index.  MAKE_CELL records the
@@ -6408,14 +6408,17 @@ where
 }
 
 /// Lower the LOAD_DEREF pyre HLOp `load_deref_value(cell, code, deref_idx)`
-/// → `result: Ref` to `residual_call_ir_r(ConstInt(load_deref_value_fn_idx),
-/// ListI([deref_idx]), ListR([cell, code]), Descr) → reg`, the two-Ref-plus-
-/// one-Int [`lower_getattr_hlop_to_insn`] shape.  `cell` is the slot
-/// read from `locals_cells_stack_w`; `bh_load_deref_value_fn(cell, code,
-/// deref_idx)` dereferences it and raises the named unbound-variable
-/// `NameError` resolved through `code` + `deref_idx`.  It reads mutable heap
-/// but runs no user code → `Plain` (CanRaise, no virtualizable force), unlike
-/// the `MayForce` format/convert residuals.
+/// → `result: Ref` to `inline_call_ir_r(JitCode, ListI([deref_idx]),
+/// ListR([cell, code])) → reg` of `runtime_ops::load_deref_value`, so
+/// `nestedscope.py Cell.get` and its `jit.isconstant` arm belong to the trace.
+/// `cell` is the slot read from `locals_cells_stack_w`; `code` + `deref_idx`
+/// name the variable of the unbound `NameError`.
+///
+/// A build whose body `fully_bound_callee_body` declines keeps the
+/// `residual_call_ir_r(ConstInt(load_deref_value_fn_idx), ListI([deref_idx]),
+/// ListR([cell, code]), Descr)` fallback.  It reads mutable heap but runs no
+/// user code → `Plain` (CanRaise, no virtualizable force), unlike the
+/// `MayForce` format/convert residuals.
 ///
 /// Returns `None` for a non-`load_deref_value` opname or unexpected arity so
 /// the caller can fall through to other lowering arms.
@@ -6439,12 +6442,16 @@ where
         Some(super::flow::FlowValue::Variable(var)) => get_register(*var),
         _ => return None,
     };
-    let mut effect_info = effect_info_for_call_flavor(CallFlavor::Plain);
-    // Recognition tag for the walker's `Cell.get` fold; carries no replay-safety
-    // standing of its own.
-    effect_info.runtime_helper = majit_ir::RuntimeHelperKind::LoadDeref;
+    if let Some(insn) = build_orthodox_inline_call_ir_r(
+        inline_call_targets::LOAD_DEREF_VALUE,
+        vec![Operand::ConstInt(deref_idx)],
+        vec![cell.clone(), code.clone()],
+        dst_reg,
+    ) {
+        return Some(insn);
+    }
     let descr_operand = residual_call_descr_operand(
-        effect_info,
+        effect_info_for_call_flavor(CallFlavor::Plain),
         vec![Kind::Ref, Kind::Ref, Kind::Int],
         Some(Kind::Ref),
     );
@@ -6464,13 +6471,18 @@ where
 }
 
 /// Lower the STORE_DEREF pyre HLOp `store_deref_value(cell, value)` →
-/// `result: Ref` to `residual_call_r_r(ConstInt(store_deref_value_fn_idx),
-/// ListR([cell, value]), Descr) → reg`, the two-Ref shape.  `cell` is the
-/// slot read from `locals_cells_stack_w`; `value` is the popped stack
-/// operand.  The result is the slot value the codewriter re-stores via
-/// `setarrayitem_vable_r`: the unchanged cell after the in-place `w_cell_set`,
-/// or the raw `value` for a non-cell slot.  Writes mutable heap but runs no
-/// user code and never raises → `PlainCannotRaise`.
+/// `result: Ref` to `inline_call_r_r(JitCode, ListR([cell, value])) → reg` of
+/// `runtime_ops::store_deref_value`, so the `nestedscope.py Cell.set` field
+/// write belongs to the trace.  `cell` is the slot read from
+/// `locals_cells_stack_w`; `value` is the popped stack operand.  The result is
+/// the slot value the codewriter re-stores via `setarrayitem_vable_r`: the
+/// cell after the in-place `w_cell_set`, or the raw `value` for a non-cell
+/// slot.
+///
+/// A build whose body `fully_bound_callee_body` declines keeps the
+/// `residual_call_r_r(ConstInt(store_deref_value_fn_idx), ListR([cell,
+/// value]), Descr)` fallback.  It writes mutable heap but runs no user code
+/// and never raises → `PlainCannotRaise`.
 ///
 /// Returns `None` for a non-`store_deref_value` opname or unexpected arity so
 /// the caller can fall through to other lowering arms.
@@ -6493,10 +6505,17 @@ where
         Some(super::flow::FlowValue::Variable(var)) => get_register(*var),
         _ => return None,
     };
+    if let Some(insn) = build_orthodox_inline_call_r_r_n(
+        inline_call_targets::STORE_DEREF_VALUE,
+        vec![cell.clone(), value.clone()],
+        dst_reg,
+    ) {
+        return Some(insn);
+    }
     Some(build_residual_call_r_r_insn_from_operands(
         ctx.store_deref_value_fn_idx,
         vec![cell, value],
-        // `bh_store_deref_value_fn` runs no user code and never raises (a
+        // `jit_store_deref_value` runs no user code and never raises (a
         // `w_cell_set` heap write, or returning the raw slot value), so
         // `PlainCannotRaise` — writes heap but omits the trailing
         // `GUARD_NO_EXCEPTION`.  Matches the bind-site flavor in
@@ -6726,6 +6745,10 @@ pub(crate) mod inline_call_targets {
     /// SET_FUNCTION_ATTRIBUTE — `lower_set_function_attribute_hlop_to_insn`.
     pub const SET_FUNCTION_ATTRIBUTE: &str =
         "pyre_interpreter::runtime_ops::set_function_attribute";
+    /// LOAD_DEREF — `lower_load_deref_value_hlop_to_insn`.
+    pub const LOAD_DEREF_VALUE: &str = "pyre_interpreter::runtime_ops::load_deref_value";
+    /// STORE_DEREF — `lower_store_deref_value_hlop_to_insn`.
+    pub const STORE_DEREF_VALUE: &str = "pyre_interpreter::runtime_ops::store_deref_value";
     /// LOAD_GLOBAL — `pyopcode.py LOAD_GLOBAL` → `_load_global`.
     pub const LOAD_GLOBAL_VALUE: &str = "pyframe::PyFrame::<impl pyre_interpreter::pyopcode::NamespaceOpcodeHandler<pyre_interpreter::pyframe::PyFrame>>::load_global_value";
     /// LOAD_NAME — `pyopcode.py LOAD_NAME` (w_locals probe, then `_load_global`).
@@ -13908,9 +13931,11 @@ mod tests {
     }
 
     #[test]
-    fn lower_store_deref_value_hlop_emits_store_deref_value_fn_residual() {
+    fn lower_store_deref_value_hlop_emits_inline_call_or_residual() {
         let _test_gil = crate::TestGilGuard::acquire();
         // `store_deref_value(cell, value)` →
+        // `inline_call_r_r(store_deref_value, ListR([cell, value])) → reg` when
+        // the body is fully bound, else
         // `residual_call_r_r(ConstInt(store_deref_value_fn_idx),
         // ListR([cell, value]), Descr) → reg` (PlainCannotRaise — mutates the
         // cell's heap contents, runs no user code, never raises).
@@ -13953,12 +13978,18 @@ mod tests {
                 args,
                 result,
             } => {
-                assert_eq!(opname, "residual_call_r_r");
-                assert!(
-                    matches!(args[0], Operand::ConstInt(114)),
-                    "store_deref_value_fn pool index, got {:?}",
-                    args[0]
-                );
+                let inlines =
+                    bound_inline_call_target(super::inline_call_targets::STORE_DEREF_VALUE);
+                if inlines {
+                    assert_eq!(opname, "inline_call_r_r");
+                } else {
+                    assert_eq!(opname, "residual_call_r_r");
+                    assert!(
+                        matches!(args[0], Operand::ConstInt(114)),
+                        "store_deref_value_fn pool index, got {:?}",
+                        args[0]
+                    );
+                }
                 match &args[1] {
                     Operand::ListOfKind(list) => {
                         assert_eq!(list.kind, Kind::Ref);
@@ -13979,6 +14010,9 @@ mod tests {
                         index: 102
                     }),
                 );
+                if inlines {
+                    return;
+                }
                 match &args[2] {
                     Operand::Descr(rc) => match &**rc {
                         DescrOperand::CallDescrStub(stub) => {
@@ -14264,9 +14298,11 @@ mod tests {
     }
 
     #[test]
-    fn lower_load_deref_value_hlop_emits_load_deref_value_fn_residual() {
+    fn lower_load_deref_value_hlop_emits_inline_call_or_residual() {
         let _test_gil = crate::TestGilGuard::acquire();
         // `load_deref_value(cell, code, deref_idx)` →
+        // `inline_call_ir_r(load_deref_value, ListI([deref_idx]),
+        // ListR([cell, code])) → reg` when the body is fully bound, else
         // `residual_call_ir_r(ConstInt(load_deref_value_fn_idx),
         // ListI([deref_idx]), ListR([cell, code]), Descr) → reg` (Plain —
         // reads the cell's heap contents and raises the named unbound-variable
@@ -14307,12 +14343,16 @@ mod tests {
                 args,
                 result,
             } => {
-                assert_eq!(opname, "residual_call_ir_r");
-                assert!(
-                    matches!(args[0], Operand::ConstInt(108)),
-                    "load_deref_value_fn pool index, got {:?}",
-                    args[0]
-                );
+                if bound_inline_call_target(super::inline_call_targets::LOAD_DEREF_VALUE) {
+                    assert_eq!(opname, "inline_call_ir_r");
+                } else {
+                    assert_eq!(opname, "residual_call_ir_r");
+                    assert!(
+                        matches!(args[0], Operand::ConstInt(108)),
+                        "load_deref_value_fn pool index, got {:?}",
+                        args[0]
+                    );
+                }
                 match &args[1] {
                     Operand::ListOfKind(list) => {
                         assert_eq!(list.kind, Kind::Int);

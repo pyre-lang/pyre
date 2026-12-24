@@ -17639,9 +17639,9 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
             majit_ir::Value::Ref(majit_ir::GcRef(concrete_frame_ptr as usize)),
         );
         // The emitted cells above are the trace's objects; the sub-walk runs
-        // the callee's residuals for real, and one that reads a cell
-        // (`bh_load_deref_value_fn`) must reach the object the constructor
-        // just allocated.  Pair them the way the closure cells are paired at
+        // the callee's reads for real, and one that reads a cell
+        // (`runtime_ops::load_deref_value`) must reach the object the
+        // constructor just allocated.  Pair them the way the closure cells are paired at
         // their read.
         for (i, &cell_op) in cell_slots.iter().take(npure_cellvars).enumerate() {
             let concrete_cell =
