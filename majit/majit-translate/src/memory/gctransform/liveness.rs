@@ -1849,7 +1849,7 @@ fn producer_call_index(body: &HelperBodyFact, source: u64) -> Option<usize> {
     })
 }
 
-/// A later `pin_root` waits at a safepoint (`gc_roots::normalize_published_slot`).
+/// A later `pin_root` waits at a safepoint (`gc_roots::normalize_published_slot_hooked`).
 /// A nested pin helper does too, because it calls `pin_root`. A collecting
 /// callee is `CollectAnalyzer.analyze`. A slot read reloads the current word.
 fn call_is_later_safepoint(

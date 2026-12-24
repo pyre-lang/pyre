@@ -253,7 +253,7 @@ impl VrefVableBoxes {
     fn pin_ref_value(val: Value) -> Option<majit_gc::shadow_stack::OwnerRootGuard> {
         match val {
             Value::Ref(gc) if !gc.is_null() && gc != GcRef::NO_CONCRETE => {
-                // `pin_root` / `normalize_published_slot`: a decode that
+                // `pin_root` normalizes: a decode that
                 // collected may hand back a word that already carries a
                 // forwarding stub. Publish the to-space address; the
                 // guard then tracks later moves.

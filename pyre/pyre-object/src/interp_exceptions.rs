@@ -1189,7 +1189,7 @@ fn w_exception_new_prebuilt_immortal(kind: ExcKind) -> PyObjectRef {
 /// the write, `_mapdict_init_empty` stores the reloaded map before `pin_root`.
 ///
 /// The nursery shell is uninitialized until that write. `pin_root` publishes
-/// it (`normalize_published_slot`), and a foreign collector can trace it
+/// it, and a foreign collector can trace it
 /// from then on, so the header is written before the pin. The barrier is a
 /// `gc_op` and can move the shell; the returned word is the one the slot
 /// carries afterwards.
