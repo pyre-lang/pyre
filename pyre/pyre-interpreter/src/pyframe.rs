@@ -2824,18 +2824,28 @@ unsafe fn clone_debugdata_ptr(
             if pyre_object::gc_hook::gc_alloc_failed_pending() {
                 return std::ptr::null_mut();
             }
-            pyre_object::lltype::malloc_raw((*ptr).clone())
+            clone_debugdata_to_host(ptr)
         } else {
-            pyre_object::lltype::malloc_raw((*ptr).clone())
+            clone_debugdata_to_host(ptr)
         }
     }
+}
+
+/// The no-collector arm of [`clone_debugdata_ptr`].
+unsafe fn clone_debugdata_to_host(ptr: *mut FrameDebugData) -> *mut FrameDebugData {
+    let raw = pyre_object::gc_storage::malloc_zeroed_unless_gc_failed_bytes(
+        std::mem::size_of::<FrameDebugData>(),
+        std::mem::align_of::<FrameDebugData>(),
+    ) as *mut FrameDebugData;
+    unsafe { std::ptr::write(raw, (*ptr).clone()) };
+    raw
 }
 
 unsafe fn clear_debugdata_ptr(ptr: &mut *mut FrameDebugData) {
     unsafe {
         if !(*ptr).is_null() {
             if !pyre_object::gc_hook::try_gc_owns_object(*ptr as pyre_object::gc_hook::GCREF) {
-                drop(Box::from_raw(*ptr));
+                pyre_object::gc_storage::dealloc_host_storage_box(*ptr);
             }
             *ptr = std::ptr::null_mut();
         }
@@ -4456,11 +4466,14 @@ impl PyFrame {
                 if pyre_object::gc_hook::gc_alloc_failed_pending() {
                     return Err(crate::runtime_ops::fetch_memory_error());
                 }
-                pyre_object::lltype::malloc_raw(value)
+                pyre_object::gc_storage::malloc_zeroed_unless_gc_failed_bytes(
+                    std::mem::size_of::<FrameDebugData>(),
+                    std::mem::align_of::<FrameDebugData>(),
+                ) as *mut FrameDebugData
             } else {
-                unsafe { std::ptr::write(raw, value) };
                 raw
             };
+            unsafe { std::ptr::write(debugdata, value) };
             unsafe { (*frame_anchor.live()).debugdata = debugdata };
             // Old-gen frame → nursery `debugdata` is an old-to-young
             // field store (`incminimark.py write_barrier`). Remembering

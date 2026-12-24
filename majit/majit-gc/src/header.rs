@@ -219,30 +219,17 @@ pub unsafe fn header_of(obj_addr: usize) -> *mut GcHeader {
     (obj_addr - GcHeader::SIZE) as *mut GcHeader
 }
 
-/// The smallest page any supported host maps.
-const MIN_PAGE_SIZE: usize = 4096;
-
-/// `incminimark.py write_barrier`'s test for a pointer that may have no
-/// header: true only when the word before `obj_addr` was read and its
-/// `GCFLAG_TRACK_YOUNG_PTRS` bit is clear.
-///
-/// incminimark's operands all carry a header. A host allocation made while
-/// no collector was installed does not, and its preceding word belongs to
-/// the allocator. The word is read only where it shares a page with the
-/// live object, so the read cannot fault; a page-aligned address answers
-/// false and leaves the question to the ownership tests. wasm linear memory
-/// has no such boundary.
-///
-/// Clear means a barrier has nothing to do, whoever owns the object: only a
-/// set bit is ever acted on. False proves nothing.
+/// `incminimark.py write_barrier`'s test: true when the object's
+/// `GCFLAG_TRACK_YOUNG_PTRS` bit is clear, so a barrier has nothing to do.
 ///
 /// # Safety
-/// `obj_addr` must be the non-null address of a live object.
+/// `obj_addr` must be the address of a live GC object. Every one carries a
+/// header: a collector's allocation, and equally a host block made while no
+/// collector was installed ([`alloc_with_gc_header`],
+/// [`alloc_zeroed_with_gc_header`]).
 #[inline]
 pub unsafe fn track_young_ptrs_is_clear(obj_addr: usize) -> bool {
-    obj_addr.is_multiple_of(GcHeader::ALIGN)
-        && (cfg!(target_arch = "wasm32") || !obj_addr.is_multiple_of(MIN_PAGE_SIZE))
-        && unsafe { !(*header_of(obj_addr)).has_flag(GcFlags::GCFLAG_TRACK_YOUNG_PTRS) }
+    unsafe { !(*header_of(obj_addr)).has_flag(GcFlags::GCFLAG_TRACK_YOUNG_PTRS) }
 }
 
 /// Per-type GC metadata, mirroring the compile-time constants that
@@ -701,6 +688,47 @@ pub unsafe fn dealloc_varsize_with_gc_header(payload: GCREF, payload_size: usize
     unsafe { std::alloc::dealloc((payload as *mut u8).sub(GcHeader::SIZE), layout) };
 }
 
+/// The `[GcHeader | payload]` layout of a host block holding `payload`.
+fn host_block_layout(payload: std::alloc::Layout) -> Option<std::alloc::Layout> {
+    assert!(
+        payload.align() <= GcHeader::SIZE,
+        "a payload aligned past GcHeader::SIZE cannot follow the header at the fixed obj - SIZE offset",
+    );
+    let total = GcHeader::SIZE.checked_add(payload.size())?;
+    std::alloc::Layout::from_size_align(total, GcHeader::SIZE).ok()
+}
+
+/// `malloc(TYPE, flavor='gc', zero=True)` while no collector is installed:
+/// a host block with a zeroed header in front of a zeroed payload.
+///
+/// `init_gc_object` gives every GC object a header, so a barrier tests the
+/// flag word without asking who owns the object. The zero word answers that
+/// test with "nothing to do", as for [`alloc_with_gc_header`]. Returns null
+/// when the size overflows or the allocator refuses.
+pub fn alloc_zeroed_with_gc_header(payload: std::alloc::Layout) -> *mut u8 {
+    let Some(layout) = host_block_layout(payload) else {
+        return std::ptr::null_mut();
+    };
+    // SAFETY: the header makes the size nonzero.
+    let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+    if raw.is_null() {
+        return raw;
+    }
+    // SAFETY: the payload starts `SIZE` bytes into the block.
+    unsafe { raw.add(GcHeader::SIZE) }
+}
+
+/// Free a host block of [`alloc_with_gc_header`] or
+/// [`alloc_zeroed_with_gc_header`]. The payload's drop glue is the caller's.
+///
+/// # Safety
+/// `obj` must be a live payload address from one of the two, and `payload`
+/// the payload's layout.
+pub unsafe fn dealloc_with_gc_header(obj: *mut u8, payload: std::alloc::Layout) {
+    let layout = host_block_layout(payload).expect("dealloc_with_gc_header: invalid layout");
+    unsafe { std::alloc::dealloc(obj.sub(GcHeader::SIZE), layout) };
+}
+
 fn alloc_with_gc_header_flags<T>(value: T, header: GcHeader) -> *mut T {
     const {
         assert!(
@@ -737,21 +765,24 @@ mod tests {
     }
 
     #[test]
-    fn track_young_ptrs_is_clear_reads_only_within_the_objects_page() {
-        #[repr(C, align(4096))]
-        struct Page([u64; 512]);
-        let mut page = Box::new(Page([0; 512]));
-        let base = page.0.as_ptr() as usize;
-        assert_eq!(GcHeader::SIZE, std::mem::size_of::<u64>());
-        // The word before the last slot is clear, then set.
-        let last = base + 511 * std::mem::size_of::<u64>();
-        assert!(unsafe { track_young_ptrs_is_clear(last) });
-        page.0[510] = GcHeader::with_flags(0, GcFlags::GCFLAG_TRACK_YOUNG_PTRS).tid_and_flags;
-        assert!(!unsafe { track_young_ptrs_is_clear(last) });
-        assert!(!unsafe { track_young_ptrs_is_clear(last + 4) });
-        // The word before the page belongs to another allocation.
-        #[cfg(not(target_arch = "wasm32"))]
-        assert!(!unsafe { track_young_ptrs_is_clear(base) });
+    fn host_blocks_answer_the_barrier_test_from_their_own_header() {
+        let layout = std::alloc::Layout::new::<[u64; 3]>();
+        let obj = alloc_zeroed_with_gc_header(layout);
+        assert!(!obj.is_null());
+        unsafe {
+            assert_eq!(*(obj as *const [u64; 3]), [0; 3]);
+            assert_eq!((*header_of(obj as usize)).tid_and_flags, 0);
+            assert!(track_young_ptrs_is_clear(obj as usize));
+            (*header_of(obj as usize)).set_flag(GcFlags::GCFLAG_TRACK_YOUNG_PTRS);
+            assert!(!track_young_ptrs_is_clear(obj as usize));
+            dealloc_with_gc_header(obj, layout);
+
+            let typed = alloc_with_gc_header(5u32, 0);
+            assert!(track_young_ptrs_is_clear(typed as usize));
+            dealloc_with_gc_header(typed as *mut u8, std::alloc::Layout::new::<u32>());
+        }
+        let too_big = std::alloc::Layout::from_size_align(isize::MAX as usize - 7, 8).unwrap();
+        assert!(alloc_zeroed_with_gc_header(too_big).is_null());
     }
 
     #[test]

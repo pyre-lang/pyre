@@ -2427,10 +2427,8 @@ pub fn allocate_array_struct_at(
     let align = std::mem::align_of::<u64>().max(std::mem::align_of::<GcTypedArray>());
     let layout = Layout::from_size_align(total, align).expect("GcTypedArray layout");
     unsafe {
-        let raw = alloc_zeroed(layout);
-        if raw.is_null() {
-            std::alloc::handle_alloc_error(layout);
-        }
+        let raw = std_alloc_gc_array(layout, true)
+            .unwrap_or_else(|| std::alloc::handle_alloc_error(layout));
         let array = raw.cast::<GcTypedArray>();
         (*array).len = num_elems;
         array
@@ -2441,9 +2439,9 @@ pub fn allocate_array_struct_at(
 /// a collector is installed. `tid` is `ArrayDescr.tid`
 /// (`gc.py` `init_array_descr` / `TypeLayoutBuilder.get_type_id`).
 ///
-/// Header-less malloc is only the no-collector path (unit tests /
-/// wasm-test). An unresolved tid with a collector installed is a bug:
-/// the items would never be traced.
+/// The host block is only the no-collector path (unit tests / wasm-test). An
+/// unresolved tid with a collector installed is a bug: the items would never
+/// be traced.
 pub fn allocate_array_struct_at_typed(
     num_elems: usize,
     item_size: usize,
@@ -2485,10 +2483,8 @@ pub fn allocate_array_struct_at_typed(
 fn allocate_flat_gc_typed_array(length: usize, item_size: usize) -> *mut GcTypedArray {
     let layout = gc_typed_array_layout(length, item_size);
     unsafe {
-        let raw = alloc_zeroed(layout);
-        if raw.is_null() {
-            std::alloc::handle_alloc_error(layout);
-        }
+        let raw = std_alloc_gc_array(layout, true)
+            .unwrap_or_else(|| std::alloc::handle_alloc_error(layout));
         let array = raw as *mut GcTypedArray;
         (*array).len = length;
         array
@@ -3188,9 +3184,9 @@ mod tests {
             assert_eq!(raw.add(items_base + item_size).read(), 0x5a);
             let total = items_base + 2 * item_size;
             let align = std::mem::align_of::<u64>().max(std::mem::align_of::<GcTypedArray>());
-            std::alloc::dealloc(
-                raw,
-                std::alloc::Layout::from_size_align(total, align).unwrap(),
+            std_dealloc_gc_array(
+                array as crate::gc_hook::GCREF,
+                Layout::from_size_align(total, align).unwrap(),
             );
         }
     }

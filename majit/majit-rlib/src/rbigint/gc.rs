@@ -222,7 +222,7 @@ pub(crate) fn alloc_rbigint_nursery_impl(
     let tid = rbigint_gc_type_id();
     let mut needs_write_barrier = true;
     // A `Some(null)` here means the GC owns the heap and could not satisfy the
-    // request; `malloc_raw` below would then leave `_digits` — this payload's
+    // request; `malloc_host` below would then leave `_digits` — this payload's
     // one traced edge — unreachable to the collector.
     if tid != 0
         && let Some(raw) = GcAllocOutcome::classify(unsafe {
@@ -249,7 +249,7 @@ pub(crate) fn alloc_rbigint_nursery_impl(
     if majit_gc::gc_alloc_failed_pending() {
         return std::ptr::null_mut();
     }
-    crate::malloc_raw(value)
+    crate::malloc_host(value)
 }
 
 #[inline]
@@ -291,7 +291,7 @@ fn alloc_rbigint_nursery_collecting_impl(
         // `NoRoute` falls through to the no-collect path below, which has its
         // own hook to try. A failure does not: this allocation already ran a
         // minor collection, so retrying the no-collect path would only reach
-        // its `malloc_raw` fallback and hide the failure behind an untraced
+        // its `malloc_host` fallback and hide the failure behind an untraced
         // payload.
         let raw = GcAllocOutcome::classify(unsafe {
             majit_gc::alloc_fast_nursery_collecting_typed_rooted(
@@ -347,7 +347,7 @@ pub fn alloc_rbigint_stable(value: RBigInt) -> *mut RBigInt {
     }
     let tid = rbigint_gc_type_id();
     if tid != 0 {
-        // `NoRoute` leaves `raw` null and falls through to `malloc_raw`; a
+        // `NoRoute` leaves `raw` null and falls through to `malloc_host`; a
         // `Failed` raises MemoryError (`_ll_malloc_fixedsize`) and returns
         // null.
         let raw = GcAllocOutcome::classify(majit_gc::alloc_oldgen_typed(tid, RBIGINT_PAYLOAD_SIZE))
@@ -368,7 +368,7 @@ pub fn alloc_rbigint_stable(value: RBigInt) -> *mut RBigInt {
             return std::ptr::null_mut();
         }
     }
-    crate::malloc_raw(value)
+    crate::malloc_host(value)
 }
 
 // pair type id and pair allocators
@@ -487,9 +487,9 @@ fn allocate_pair_from_rooted_items(
     if tid != 0 {
         // The collecting hook is the one the JIT residual wants; backends
         // without it fall through to the no-collect allocator, and only a
-        // pre-init heap reaches `malloc_raw`. An untraced pair would be an
+        // pre-init heap reaches `malloc_host`. An untraced pair would be an
         // invisible edge to two GC-managed payloads, so this chain must not end
-        // in `malloc_raw` while the payloads themselves are GC-managed.
+        // in `malloc_host` while the payloads themselves are GC-managed.
         let raw = GcAllocOutcome::classify(majit_gc::alloc_nursery_collecting_typed(
             tid,
             RBIGINT_PAIR_SIZE,
@@ -527,7 +527,7 @@ fn allocate_pair_from_rooted_items(
         }
     }
     unsafe {
-        crate::malloc_raw(RBigIntPair {
+        crate::malloc_host(RBigIntPair {
             item0: *item0,
             item1: *item1,
         })

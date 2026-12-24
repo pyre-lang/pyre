@@ -10255,17 +10255,14 @@ impl MiniMarkGC {
     /// Nursery objects never have TRACK_YOUNG_PTRS, so the flag test alone
     /// selects the old-gen objects that may now point to young.
     ///
-    /// Unlike incminimark — where every struct is GC-managed and the barrier
-    /// only ever receives a header-bearing GC object — pyre runs a hybrid heap:
-    /// host-side allocators (`w_list_new`, `w_dict_new`, …) fall back to a bare
-    /// `Box::into_raw` when no GC hook is installed (bootstrap / import-time
-    /// objects), producing PyObjects that are not in any managed generation and
-    /// whose `obj - 8` word is Rust allocator metadata, not a `GcHeader`. Such
-    /// an object legitimately reaches the interpreter barrier sites (a slice
-    /// store on a bootstrap list, a namespace store on an import-time dict), so
-    /// the barrier must ignore any address the GC does not own rather than read
-    /// its non-header word. This centralizes the `try_gc_owns_object` guard that
-    /// `object_array.rs` / `list_write_barrier` already apply per call site.
+    /// As in incminimark every operand has a header. Host-side allocators
+    /// (`w_list_new`, `w_dict_new`, …) called while no GC hook is installed
+    /// (bootstrap / import-time objects) make a host block with a zeroed one
+    /// (`header.rs` `alloc_with_gc_header`), so such an object answers the flag
+    /// test clear at the interpreter barrier sites it legitimately reaches (a
+    /// slice store on a bootstrap list, a namespace store on an import-time
+    /// dict). A set bit on an object no managed generation owns is still
+    /// checked below before anything is remembered.
     ///
     /// The guard is equally load-bearing on the JIT path, which is why this
     /// entry point — not `jit_remember_young_pointer` — is what the backends'
@@ -10311,14 +10308,9 @@ impl MiniMarkGC {
             return;
         }
         // `malloc_typed` bootstrap objects are incminimark's prebuilt family.
-        // The witness is `registered_external_header`, not vtable membership
-        // alone: `w_tuple_new` / `w_specialisedtuple_new_*` fall back to a bare
-        // `Box::into_raw` when no GC is installed, and those objects carry the
-        // very same registered `ob_header` at offset 0 with NO preceding
-        // `GcHeader`. A vtable-only test therefore reads the allocator word in
-        // front of the box and — if its `TRACK_YOUNG_PTRS` bit happens to be
-        // set — has `remember_young_pointer` write flags back into that
-        // metadata. The tid equality is what separates the two families.
+        // The witness is `registered_external_header`: the header's tid must
+        // be the one registered for the object's vtable, so a flag word that
+        // is not a prebuilt object's never reaches `remember_young_pointer`.
         let Some(hdr) = self.registered_external_header(obj.0) else {
             return;
         };
@@ -15497,16 +15489,12 @@ mod tests {
 
     #[test]
     fn write_barrier_ignores_headerless_external_object_with_registered_vtable() {
-        // `w_tuple_new` / `w_specialisedtuple_new_*` fall back to a bare
-        // `Box::into_raw` when `try_gc_alloc_stable` finds no installed
-        // collector, and the struct they build still starts with `ob_header` —
-        // the very vtable `register_vtable_for_type` knows. Such an object is
-        // in no managed generation, so `do_write_barrier` reaches its
-        // bootstrap-prebuilt arm; a vtable-only test there would read the
-        // allocator word in FRONT of the box as a `GcHeader` and, on a set
-        // `TRACK_YOUNG_PTRS` bit, have `remember_young_pointer` write flags
-        // back into that metadata. `registered_external_header`'s tid equality
-        // is what rejects it.
+        // An object in no managed generation reaches `do_write_barrier`'s
+        // bootstrap-prebuilt arm. A vtable-only test there would take any word
+        // in front of an object with a registered vtable for its header and,
+        // on a set `TRACK_YOUNG_PTRS` bit, have `remember_young_pointer` write
+        // flags back into it. `registered_external_header`'s tid equality is
+        // what rejects it.
         let mut gc = test_gc(1024);
         let tid = gc.register_type(TypeInfo::simple(2 * std::mem::size_of::<usize>()));
         let vtable = 0x1234_5678usize;

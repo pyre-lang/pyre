@@ -779,8 +779,8 @@ macro_rules! malloc_young_nonmoving_storage {
     ($type_id:expr, $size:expr, $align:expr, $ty:ty, $d:ident => $init:expr $(,)?) => {{
         let __raw = $crate::gc_hook::try_gc_alloc_young_nonmoving_no_collect_raw($type_id, $size);
         if __raw.is_null() {
-            let $d = $crate::gc_storage::malloc_raw_zeroed_unless_gc_failed_bytes($size, $align)
-                as *mut $ty;
+            let $d =
+                $crate::gc_storage::malloc_zeroed_unless_gc_failed_bytes($size, $align) as *mut $ty;
             unsafe {
                 $init;
             }
@@ -920,8 +920,9 @@ pub unsafe fn malloc_varsize_clear<T: GcArrayType>(n: i64) -> *mut T {
 /// Unlike [`malloc`] / [`malloc_typed`] (which now prepend a [`GcHeader`]
 /// via `alloc_with_gc_header`), this stays a bare `Box::into_raw` with no
 /// header, so `Box::from_raw` on its output remains sound. Used for
-/// `String`s, dict `dstorage`, and other allocations that must NOT migrate
-/// to the managed allocator.
+/// `String`s and other allocations that must NOT migrate to the managed
+/// allocator. A GC-flavor payload never comes from here: a write barrier
+/// reads the header in front of it.
 ///
 /// [`GcHeader`]: majit_gc::header::GcHeader
 #[inline]

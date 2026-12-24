@@ -361,10 +361,10 @@ where
         }
     }
     // `tid == 0` or no hook (unit tests, `pyre-wasm-test`): immortal
-    // `alloc_zeroed`, the same contract as `malloc_typed`. Never freed.
+    // host block with a zeroed header, as `malloc_typed`. Never freed.
     let layout = Layout::from_size_align(bytes, std::mem::align_of::<GcEntries<K, V>>())
         .expect("entries layout");
-    let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+    let raw = majit_gc::header::alloc_zeroed_with_gc_header(layout);
     if raw.is_null() {
         std::alloc::handle_alloc_error(layout);
     }

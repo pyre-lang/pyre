@@ -1772,7 +1772,7 @@ pub fn stamp_prebuilt_dict_strategy_ref(holder: &'static DictStrategyRef, tid: u
 /// the sweep-time `dict_object_destructor` must not free it. The sole
 /// off-GC exception is [`w_dict_new_unmanaged_side_table_value`], whose
 /// holder is not GC-managed (root-walked, never custom-traced) and keeps a
-/// `malloc_raw` `ObjectDictStorage`. `try_gc_owns_object` discriminates —
+/// host `ObjectDictStorage` box. `try_gc_owns_object` discriminates —
 /// mirrors `object_array::dealloc_items_block`.
 ///
 /// # Safety
@@ -1783,7 +1783,7 @@ pub unsafe fn dealloc_offgc_object_dict_storage(dstorage: GCREF) {
         return;
     }
     if !crate::gc_hook::try_gc_owns_object(dstorage) {
-        drop(Box::from_raw(dstorage as *mut ObjectDictStorage));
+        crate::gc_storage::dealloc_host_storage_box(dstorage as *mut ObjectDictStorage);
     }
 }
 
@@ -2298,11 +2298,11 @@ pub fn w_dict_new_with(strategy: &'static DictStrategyRef, dstorage: GCREF) -> P
 ///
 /// Unlike a regular dict, this holder is not GC-managed (it is `malloc_typed`'d
 /// with an object-root id and root-walked, never `dict_object_custom_trace`d),
-/// so its `dstorage` stays an off-GC `malloc_raw` box — the sole exception to
+/// so its `dstorage` stays an off-GC `malloc` box — the sole exception to
 /// the S2 GC-managed storage-box migration. `dealloc_offgc_object_dict_storage`
 /// frees it (its `try_gc_owns_object` guard is false for this box).
 pub fn w_dict_new_unmanaged_side_table_value() -> PyObjectRef {
-    let entries: *mut ObjectDictStorage = crate::lltype::malloc_raw(object_dict_storage_new());
+    let entries: *mut ObjectDictStorage = crate::lltype::malloc(object_dict_storage_new());
     crate::lltype::malloc_typed(W_DictObject {
         ob_header: PyObject {
             ob_type: &DICT_TYPE as *const PyType,
