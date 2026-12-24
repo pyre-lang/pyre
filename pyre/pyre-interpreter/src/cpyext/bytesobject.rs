@@ -135,13 +135,14 @@ pub(super) fn allocate(ob_type: *mut CPyTypeObject, length: usize) -> *mut CPyOb
     unsafe {
         (*raw).ob_type = ob_type;
         (*(raw as *mut CPyVarObject)).ob_size = length as isize;
+        (*(raw as *mut CPyBytesObject)).ob_shash = -1;
         init_unlinked(raw);
     }
     raw
 }
 
-/// The state of a block whose `ob_sval` the caller has yet to write: one
-/// reference, no interpreter object, and no hash.
+/// `_PyObject_Init` for a `bytes` block: one reference and no interpreter
+/// object.  `ob_sval` is the caller's, written already or not.
 ///
 /// # Safety
 /// `raw` must be an unlinked block of at least `size_of::<CPyBytesObject>()`
@@ -151,7 +152,6 @@ pub(super) unsafe fn init_unlinked(raw: *mut CPyObject) {
     unsafe {
         (*raw).ob_refcnt = 1;
         (*raw).ob_pyre_link = 0;
-        (*py_str).ob_shash = -1;
         (*py_str).ob_sstate = SSTATE_NOT_INTERNED;
     }
 }

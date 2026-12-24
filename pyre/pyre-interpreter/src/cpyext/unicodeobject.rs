@@ -161,8 +161,11 @@ pub unsafe extern "C" fn PyUnicode_CheckExact(object: *mut CPyObject) -> c_int {
 
 // ── the canonical representation (PEP 393) ──────────────────────────────
 
-/// `PyASCIIObject`'s `state`, a byte each rather than bit fields as in
-/// `cpyext_unicodeobject.h`.
+/// `PyASCIIObject`'s `state`, a byte each as in `cpyext_unicodeobject.h`.
+///
+/// That header's `ready`, `wstr` and `wstr_length` are left out here and below:
+/// 3.12 removed them, and `Include/cpython/unicodeobject.h` at v3.15.1 has
+/// none.
 #[repr(C)]
 pub struct CPyUnicodeState {
     pub interned: u8,
@@ -172,9 +175,10 @@ pub struct CPyUnicodeState {
     pub compact: u8,
     /// Every code point is below 128.
     pub ascii: u8,
-    /// [`pyobject::REALIZED`] once an interpreter object holds the value; the
-    /// code points may be written only before that.
-    pub ready: u8,
+    /// Not part of the representation: [`pyobject::REALIZED`] once an
+    /// interpreter object holds the value.  The code points may be written only
+    /// before that.
+    pub realized: u8,
 }
 
 /// `PyASCIIObject` -- the whole structure of a compact ASCII string.
@@ -473,7 +477,7 @@ pub(super) fn attach(raw: *mut CPyObject, w_obj: PyObjectRef) {
         (*base).state.kind = kind as u8;
         (*base).state.compact = compact as u8;
         (*base).state.ascii = ascii as u8;
-        (*base).state.ready = pyobject::REALIZED;
+        (*base).state.realized = pyobject::REALIZED;
         if !compact {
             let buffer = super::pymem::PyMem_Malloc(bytes);
             if buffer.is_null() {
@@ -496,17 +500,32 @@ pub(super) fn attach(raw: *mut CPyObject, w_obj: PyObjectRef) {
     write_unit(data, kind, length, 0);
 }
 
-/// The state of a `str` block nothing has been written to: one reference, no
-/// interpreter object, and no code points.
+/// The flag [`realize_pending`] claims a `str` block by.
+fn realized(raw: *mut CPyObject) -> &'static AtomicU8 {
+    unsafe { AtomicU8::from_ptr(&raw mut (*(raw as *mut CPyASCIIObject)).state.realized) }
+}
+
+/// `_PyObject_Init` for a `str` block: one reference and no interpreter object.
+/// What the representation holds is the caller's, written already or not.
 ///
 /// # Safety
 /// `raw` must be an unlinked block of at least `size_of::<CPyUnicodeObject>()`
 /// bytes.
 pub(super) unsafe fn init_unlinked(raw: *mut CPyObject) {
-    let object = raw as *mut CPyUnicodeObject;
     unsafe {
         (*raw).ob_refcnt = 1;
         (*raw).ob_pyre_link = 0;
+        (*(raw as *mut CPyASCIIObject)).state.realized = pyobject::UNREALIZED;
+    }
+}
+
+/// The representation of a string with no code points and no buffer.
+///
+/// # Safety
+/// As for [`init_unlinked`].
+unsafe fn init_empty(raw: *mut CPyObject) {
+    let object = raw as *mut CPyUnicodeObject;
+    unsafe {
         let base = &raw mut (*object).base.base;
         (*base).length = 0;
         (*base).hash = -1;
@@ -515,7 +534,7 @@ pub(super) unsafe fn init_unlinked(raw: *mut CPyObject) {
             kind: 1,
             compact: 0,
             ascii: 1,
-            ready: pyobject::UNREALIZED,
+            realized: pyobject::UNREALIZED,
         };
         (*object).base.utf8_length = 0;
         (*object).base.utf8 = std::ptr::null_mut();
@@ -537,6 +556,7 @@ pub(super) fn allocate(ob_type: *mut CPyTypeObject, points: usize) -> *mut CPyOb
     pyobject::own_heap_type(ob_type);
     unsafe {
         (*raw).ob_type = ob_type;
+        init_empty(raw);
         init_unlinked(raw);
     }
     raw
@@ -589,9 +609,9 @@ pub(super) fn realize_pending(raw: *mut CPyObject) {
     let Some(text) = canonical(raw) else {
         return;
     };
-    let ready = unsafe { AtomicU8::from_ptr(&raw mut (*(raw as *mut CPyASCIIObject)).state.ready) };
+    let state = realized(raw);
     let claimed = pyobject::claim_realize(|| {
-        ready
+        state
             .compare_exchange(
                 pyobject::UNREALIZED,
                 pyobject::REALIZING,
@@ -608,7 +628,7 @@ pub(super) fn realize_pending(raw: *mut CPyObject) {
     if get_data(raw).is_null() {
         let empty = new_buffer(&[], unit_size(text.kind));
         if empty.is_null() {
-            ready.store(pyobject::UNREALIZED, Ordering::Release);
+            state.store(pyobject::UNREALIZED, Ordering::Release);
             return;
         }
         unsafe { (*(raw as *mut CPyUnicodeObject)).data = empty as *mut c_void };
@@ -627,12 +647,12 @@ pub(super) fn realize_pending(raw: *mut CPyObject) {
     };
     if w_obj.is_null() {
         // No memory for the object: the block is as it was.
-        ready.store(pyobject::UNREALIZED, Ordering::Release);
+        state.store(pyobject::UNREALIZED, Ordering::Release);
         return;
     }
     let refcnt = unsafe { (*raw).ob_refcnt };
     pyobject::link_allocated(w_obj, raw, pyobject::REFCNT_FROM_PYPY + refcnt);
-    ready.store(pyobject::REALIZED, Ordering::Release);
+    state.store(pyobject::REALIZED, Ordering::Release);
     // `tp_alloc` tracks a block it hands out linked; this one is linked now.
     super::gc::track(raw);
 }
@@ -737,6 +757,15 @@ pub unsafe extern "C" fn PyUnicode_WriteChar(
         super::pyerrors::set_pending_error(crate::PyError::new(
             crate::PyErrorKind::IndexError,
             "string index out of range",
+        ));
+        return -1;
+    }
+    // The interpreter object has its own copy by then, which a write here would
+    // not reach.
+    if realized(object).load(Ordering::Acquire) != pyobject::UNREALIZED {
+        super::pyerrors::set_pending_error(crate::PyError::new(
+            crate::PyErrorKind::SystemError,
+            "Cannot modify a string currently used",
         ));
         return -1;
     }

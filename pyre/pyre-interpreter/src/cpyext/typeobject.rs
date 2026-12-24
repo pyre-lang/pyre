@@ -7479,7 +7479,8 @@ pub unsafe extern "C" fn PyObject_Init(
         return object;
     }
     if super::bytesobject::is_bytes_type(tp) {
-        // As in `PyType_GenericAlloc`: the payload is still to be written.
+        // As in `PyType_GenericAlloc`: the block holds the value, and the
+        // object is built out of it when it is first read as one.
         unsafe { super::bytesobject::init_unlinked(object) };
         return object;
     }

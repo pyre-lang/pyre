@@ -202,6 +202,16 @@ static PyObject *u_new_and_write(PyObject *self, PyObject *args)
     return text;
 }
 
+/* A write to a string the interpreter already holds. */
+static PyObject *u_write_used(PyObject *self, PyObject *arg)
+{
+    (void)self;
+    if (PyUnicode_WriteChar(arg, 0, 'x') < 0) {
+        return NULL;
+    }
+    Py_RETURN_NONE;
+}
+
 /* Neither accessor takes anything but a string, and saying so is what
    `PyErr_BadArgument` is for. */
 static PyObject *u_not_a_string(PyObject *self, PyObject *arg)
@@ -395,7 +405,8 @@ static PyObject *u_addresses(PyObject *self, PyObject *arg)
 }
 
 /* `tp_alloc` for `str` or a type derived from it: empty, or given a one-byte
-   buffer of its own.  `init` stamps it again with `PyObject_Init`. */
+   buffer of its own.  `init` stamps it again with `PyObject_Init`: before the
+   buffer is there when it is 1, and after when it is 2. */
 static PyObject *u_alloc(PyObject *self, PyObject *args)
 {
     (void)self;
@@ -410,7 +421,7 @@ static PyObject *u_alloc(PyObject *self, PyObject *args)
     if (out == NULL) {
         return NULL;
     }
-    if (init) {
+    if (init == 1) {
         out = PyObject_Init(out, tp);
     }
     if (!PyUnicode_Check(out) || PyUnicode_CheckExact(out) != (tp == &PyUnicode_Type)
@@ -429,6 +440,9 @@ static PyObject *u_alloc(PyObject *self, PyObject *args)
         ((PyUnicodeObject *)out)->data.any = data;
         ((PyASCIIObject *)out)->length = size;
         ((PyASCIIObject *)out)->state.ascii = 0;
+    }
+    if (init == 2) {
+        out = PyObject_Init(out, tp);
     }
     return out;
 }
@@ -525,6 +539,7 @@ static PyMethodDef methods[] = {
     {"rejects", u_rejects, METH_NOARGS, "the argument checks of PyUnicode_New"},
     {"empty", u_empty, METH_NOARGS, "PyUnicode_New(0, 0)"},
     {"new_and_write", u_new_and_write, METH_VARARGS, "PyUnicode_New then PyUnicode_WriteChar"},
+    {"write_used", u_write_used, METH_O, "PyUnicode_WriteChar on a string in use"},
     {"not_a_string", u_not_a_string, METH_O, "the type checks of the char accessors"},
     {"from_nothing", u_from_nothing, METH_NOARGS, "the builders handed a count of nothing"},
     {NULL, NULL, 0, NULL},

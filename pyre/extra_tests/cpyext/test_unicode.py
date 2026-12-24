@@ -94,6 +94,16 @@ for maxchar, value in [
 # ── neither accessor takes anything but a string ───────────────────────
 refused = ('TypeError', 'bad argument type for built-in operation')
 assert u.not_a_string(b'abc') == (refused, refused), u.not_a_string(b'abc')
+# A string the interpreter holds is not written to behind its back.
+for used in ('abc', 'h\xe9ld', '\u3053\u3093'):
+    before = list(used)
+    try:
+        u.write_used(used)
+    except SystemError as error:
+        assert str(error) == 'Cannot modify a string currently used', error
+    else:
+        raise AssertionError('a string in use was written to')
+    assert list(used) == before and u.view(used)[2] == [ord(c) for c in before]
 assert u.not_a_string(3) == (refused, refused)
 
 # ── a count of nothing names no buffer, but the kind is still checked ───
@@ -140,7 +150,7 @@ for _ in range(3):
 del junk
 
 # ── a string tp_alloc hands out ─────────────────────────────────────────
-for init in (0, 1):
+for init in (0, 1, 2):
     for tp in (str, Kind):
         for data in (b'', b'plain', b'caf\xe9'):
             made = u.alloc(tp, data, init)

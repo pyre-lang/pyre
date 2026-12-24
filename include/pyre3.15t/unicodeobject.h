@@ -16,7 +16,7 @@ extern "C" {
  *
  * `state` is a byte per field rather than bit fields.  The code points may be
  * written only until the object is first read as a value, which is when
- * `ready` becomes 1. */
+ * `_pyre_realized` stops being 0. */
 typedef struct {
     PyObject_HEAD
     Py_ssize_t length;
@@ -26,7 +26,7 @@ typedef struct {
         unsigned char kind;
         unsigned char compact;
         unsigned char ascii;
-        unsigned char ready;
+        unsigned char _pyre_realized;
     } state;
 } PyASCIIObject;
 
