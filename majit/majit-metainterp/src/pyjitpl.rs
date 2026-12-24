@@ -8945,6 +8945,37 @@ impl<M: Clone> MetaInterp<M> {
         f(self, history.map(|history| unsafe { &mut *history }))
     }
 
+    /// The handle half of [`Self::split_history`], for a walk that records into
+    /// a `TraceCtx` this object does not own.
+    ///
+    /// # Safety
+    ///
+    /// `self` must not be used directly while the handle or a copy of it is.
+    pub unsafe fn walker_ref(&mut self) -> MetaInterpRef<'_, M> {
+        MetaInterpRef {
+            metainterp: std::ptr::NonNull::from(self),
+            _attempt: std::marker::PhantomData,
+        }
+    }
+
+    /// `self` and `self.history` as the two values a walk holds:
+    /// `MIFrame.metainterp` and the recorder. `None` when nothing is tracing.
+    ///
+    /// # Safety
+    ///
+    /// While the `TraceCtx` borrow is used, the history must not be reached
+    /// through the [`MetaInterpRef`], except inside
+    /// [`MetaInterpRef::exclusive`].
+    pub unsafe fn split_history(&mut self) -> Option<(MetaInterpRef<'_, M>, &mut TraceCtx)> {
+        let history = std::ptr::from_mut(self.live_history_mut()?);
+        // SAFETY: the caller keeps the contract of `split_history`, which is
+        // the stricter one.
+        let metainterp = unsafe { self.walker_ref() };
+        // SAFETY: the pointer names the boxed `TraceCtx` of a slot `self` owns,
+        // and `self` stays borrowed for as long as either result lives.
+        Some((metainterp, unsafe { &mut *history }))
+    }
+
     /// The active session asked `jit_merge_point_keyed` not to start a nested
     /// trace. False when nothing is tracing.
     pub fn trace_continuation_suspended(&self) -> bool {
@@ -22647,6 +22678,49 @@ impl std::fmt::Display for SwitchToBlackhole {
 }
 
 impl std::error::Error for SwitchToBlackhole {}
+
+/// `MIFrame.metainterp` (`pyjitpl.py`): the running `MetaInterp` as a walk
+/// holds it, next to its own `&mut TraceCtx`. Made by
+/// [`MetaInterp::split_history`]; dereferences to shared access.
+pub struct MetaInterpRef<'a, M: Clone> {
+    metainterp: std::ptr::NonNull<MetaInterp<M>>,
+    /// The attempt stays exclusively borrowed while a walk runs on it.
+    _attempt: std::marker::PhantomData<&'a mut MetaInterp<M>>,
+}
+
+impl<M: Clone> Clone for MetaInterpRef<'_, M> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<M: Clone> Copy for MetaInterpRef<'_, M> {}
+
+impl<M: Clone> std::ops::Deref for MetaInterpRef<'_, M> {
+    type Target = MetaInterp<M>;
+
+    fn deref(&self) -> &MetaInterp<M> {
+        // SAFETY: `walker_ref` borrowed the object for `'a`, and every
+        // exclusive borrow is an [`Self::exclusive`] call that has ended.
+        unsafe { self.metainterp.as_ref() }
+    }
+}
+
+impl<M: Clone> MetaInterpRef<'_, M> {
+    /// Run `f` on the `MetaInterp` itself, for `MetaInterp.compile_trace`,
+    /// which `reached_loop_header` calls from inside the walk.
+    ///
+    /// # Safety
+    ///
+    /// No borrow obtained from this handle, from a copy of it or from the
+    /// `TraceCtx` of the same [`MetaInterp::split_history`] may be used until
+    /// `f` returns.
+    pub unsafe fn exclusive<R>(self, f: impl FnOnce(&mut MetaInterp<M>) -> R) -> R {
+        let mut metainterp = self.metainterp;
+        // SAFETY: as in `deref`, with the caller keeping other borrows unused.
+        f(unsafe { metainterp.as_mut() })
+    }
+}
 
 /// pyjitpl.py / 2425 `raise ChangeFrame`.
 ///

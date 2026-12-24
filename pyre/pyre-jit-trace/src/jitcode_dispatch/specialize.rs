@@ -12037,6 +12037,7 @@ fn blackhole_if_trace_too_long<Sym: WalkSym>(
         ctx.trace_ctx.current_merge_points_first_green_key_pair(),
         ctx.trace_ctx.resumekey_original_loop_token().cloned(),
         ctx.trace_ctx,
+        ctx.metainterp,
     );
     ctx.session.borrow_mut().trace_too_long = true;
     Err(DispatchError::TraceTooLong { pc, ops })

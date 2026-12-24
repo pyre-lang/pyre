@@ -9,8 +9,8 @@
 //! retired).
 
 use majit_metainterp::{
-    AbortedWalkImage, MetaInterp, MetaInterpStaticData, PendingAbortBlackhole, TraceAction,
-    TraceCtx,
+    AbortedWalkImage, MetaInterp, MetaInterpRef, MetaInterpStaticData, PendingAbortBlackhole,
+    TraceAction, TraceCtx,
 };
 use pyre_interpreter::CodeObject;
 use pyre_interpreter::{locals_w, locals_w_mut};
@@ -1684,6 +1684,7 @@ type PerfnWalkResult = Result<
 /// `(code_len, walk_result)`; `None` when the terminal descrs are unwired.
 fn dispatch_perfn_frame<Sym: WalkSym>(
     ctx: &mut TraceCtx,
+    metainterp: Option<MetaInterpRef<'_, crate::state::PyreMeta>>,
     sym: &mut Sym,
     orgpc: usize,
     session: &std::cell::RefCell<crate::jitcode_dispatch::WalkSession>,
@@ -1723,6 +1724,7 @@ fn dispatch_perfn_frame<Sym: WalkSym>(
     let code_len = code.len();
     let walk_result = crate::jitcode_dispatch::dispatch_via_miframe(
         ctx,
+        metainterp,
         sym,
         orgpc,
         session,
@@ -2141,7 +2143,9 @@ fn drive_bridge_carrier_walk<Sym: WalkSym>(
     cf_addr: usize,
     carrier: &majit_metainterp::BridgeInlineCarrier,
 ) -> TraceAction {
-    let ctx = live_trace_ctx(meta);
+    // SAFETY: the walk reaches the history through `ctx` only.
+    let (metainterp, ctx) =
+        unsafe { meta.split_history() }.expect("full-body walk requires live History");
     // `prepare_resume_from_failure` already copied the grab onto
     // `sym.last_exc_value` in `trace_bytecode`.
     let entry_depth = ctx.virtualref_boxes_len();
@@ -2205,8 +2209,20 @@ fn drive_bridge_carrier_walk<Sym: WalkSym>(
         &[]
     };
     let walk = if helper_innermost {
-        let _opened = crate::state::note_resume_inline_frames_to_depth(python_recipe_count, ctx);
-        match drive_innermost_helper_subwalk(ctx, &session, sym, root_pc, recipe, paused_parents) {
+        let _opened = crate::state::note_resume_inline_frames_to_depth(
+            python_recipe_count,
+            ctx,
+            Some(metainterp),
+        );
+        match drive_innermost_helper_subwalk(
+            ctx,
+            Some(metainterp),
+            &session,
+            sym,
+            root_pc,
+            recipe,
+            paused_parents,
+        ) {
             Some(w) => Some(w),
             None => {
                 crate::jitcode_dispatch::census_record("P2Drain::HelperInnermostSetup");
@@ -2350,11 +2366,16 @@ fn drive_bridge_carrier_walk<Sym: WalkSym>(
         // innermost depth before the sub-walk so `debug_merge_point(1, 1, step)`
         // matches PyPy and `opimpl_jit_merge_point` returns at
         // `if portal_call_depth: return` instead of treating `step` as the portal.
-        let _opened = crate::state::note_resume_inline_frames_to_depth(python_recipe_count, ctx);
+        let _opened = crate::state::note_resume_inline_frames_to_depth(
+            python_recipe_count,
+            ctx,
+            Some(metainterp),
+        );
         exiting_frame = Some(pending.sym.frame());
         let pending_frame_ptr = crate::state::pending_concrete_frame(ctx, &pending);
         crate::jitcode_dispatch::drive_bridge_carrier_subwalk(
             ctx,
+            Some(metainterp),
             &session,
             sym,
             root_pc,
@@ -2413,7 +2434,7 @@ fn drive_bridge_carrier_walk<Sym: WalkSym>(
         // reconstructed callee's `ref_return`. The loop-header arm already
         // popped via `finishframe(None, False)` + Leave after CALL_ASSEMBLER;
         // the depth/len guard then no-ops.
-        crate::jitcode_dispatch::pop_reconstructed_portal_callee(ctx, true);
+        crate::jitcode_dispatch::pop_reconstructed_portal_callee(ctx, true, Some(metainterp));
         let portal_heap = sym.tracing_vable_frame_addr();
         if portal_heap_was_seeded && portal_heap != 0 {
             ctx.set_virtualizable_heap_ptr(portal_heap as *const u8);
@@ -2727,23 +2748,32 @@ fn drive_middles_finishframe<Sym: WalkSym>(
 ) -> Option<TraceAction> {
     finishframe_clear_last_exc(session, sym);
     for i in (0..middles.len()).rev() {
-        match drive_middle_frame_and_thread(
-            live_trace_ctx(meta),
-            session,
-            sym,
-            root_pc,
-            root_ec,
-            root_ec_box,
-            root_frame_box,
-            &middles[i],
-            &middles[..i],
-            result,
-        ) {
+        match {
+            // SAFETY: the walk reaches the history through `ctx` only.
+            let (metainterp, ctx) =
+                unsafe { meta.split_history() }.expect("full-body walk requires live History");
+            drive_middle_frame_and_thread(
+                ctx,
+                Some(metainterp),
+                session,
+                sym,
+                root_pc,
+                root_ec,
+                root_ec_box,
+                root_frame_box,
+                &middles[i],
+                &middles[..i],
+                result,
+            )
+        } {
             Some(Ok(mid_result)) => {
                 if crate::state::portal_call_depth() > 0 {
-                    let already_left = live_trace_ctx(meta).last_op_opcode()
-                        == Some(majit_ir::OpCode::LeavePortalFrame);
-                    crate::state::note_carrier_finishframe(already_left, live_trace_ctx(meta));
+                    // SAFETY: the walk reaches the history through `ctx` only.
+                    let (metainterp, ctx) = unsafe { meta.split_history() }
+                        .expect("full-body walk requires live History");
+                    let already_left =
+                        ctx.last_op_opcode() == Some(majit_ir::OpCode::LeavePortalFrame);
+                    crate::state::note_carrier_finishframe(already_left, ctx, Some(metainterp));
                 }
                 result = mid_result;
             }
@@ -2884,17 +2914,23 @@ fn drive_carrier_finishframe_exception<Sym: WalkSym>(
             };
             if let Some(catch_target) = catch_target {
                 crate::jitcode_dispatch::census_record("P2Drain::ChangeFrameMiddle");
-                match walk_transparent_helper_middle_from_handler(
-                    live_trace_ctx(meta),
-                    session,
-                    sym,
-                    root_pc,
-                    middle,
-                    &middles[..i],
-                    exc,
-                    exc_concrete,
-                    catch_target,
-                ) {
+                match {
+                    // SAFETY: the walk reaches the history through `ctx` only.
+                    let (metainterp, ctx) = unsafe { meta.split_history() }
+                        .expect("full-body walk requires live History");
+                    walk_transparent_helper_middle_from_handler(
+                        ctx,
+                        Some(metainterp),
+                        session,
+                        sym,
+                        root_pc,
+                        middle,
+                        &middles[..i],
+                        exc,
+                        exc_concrete,
+                        catch_target,
+                    )
+                } {
                     Some(Ok(result)) => {
                         return drive_middles_finishframe(
                             meta,
@@ -2932,19 +2968,25 @@ fn drive_carrier_finishframe_exception<Sym: WalkSym>(
         ) {
             // `frame.pc = target; raise ChangeFrame`.
             crate::jitcode_dispatch::census_record("P2Drain::ChangeFrameMiddle");
-            match drive_middle_frame_from_handler(
-                live_trace_ctx(meta),
-                session,
-                sym,
-                root_pc,
-                root_ec,
-                root_ec_box,
-                middle,
-                &middles[..i],
-                exc,
-                exc_concrete,
-                catch_target,
-            ) {
+            match {
+                // SAFETY: the walk reaches the history through `ctx` only.
+                let (metainterp, ctx) =
+                    unsafe { meta.split_history() }.expect("full-body walk requires live History");
+                drive_middle_frame_from_handler(
+                    ctx,
+                    Some(metainterp),
+                    session,
+                    sym,
+                    root_pc,
+                    root_ec,
+                    root_ec_box,
+                    middle,
+                    &middles[..i],
+                    exc,
+                    exc_concrete,
+                    catch_target,
+                )
+            } {
                 Some(Ok(result)) => {
                     return drive_middles_finishframe(
                         meta,
@@ -2982,7 +3024,16 @@ fn drive_carrier_finishframe_exception<Sym: WalkSym>(
                 return None;
             }
             crate::jitcode_dispatch::carrier_ec_leave(live_trace_ctx(meta), sym, true);
-            crate::jitcode_dispatch::pop_reconstructed_portal_callee(live_trace_ctx(meta), true);
+            {
+                // SAFETY: the walk reaches the history through `ctx` only.
+                let (metainterp, ctx) =
+                    unsafe { meta.split_history() }.expect("full-body walk requires live History");
+                crate::jitcode_dispatch::pop_reconstructed_portal_callee(
+                    ctx,
+                    true,
+                    Some(metainterp),
+                );
+            }
         }
     }
     let catch_target = carrier_root_catch_target(sym, root_pc);
@@ -3062,6 +3113,7 @@ type ThreadedBridgeValue = (majit_ir::OpRef, crate::state::ConcreteValue);
 #[allow(clippy::too_many_arguments)]
 fn drive_middle_frame_from_handler<Sym: WalkSym>(
     ctx: &mut TraceCtx,
+    metainterp: Option<MetaInterpRef<'_, crate::state::PyreMeta>>,
     session: &std::cell::RefCell<crate::jitcode_dispatch::WalkSession>,
     sym: &mut Sym,
     root_pc: usize,
@@ -3114,6 +3166,7 @@ fn drive_middle_frame_from_handler<Sym: WalkSym>(
     let pending_frame_ptr = crate::state::pending_concrete_frame(ctx, &pending);
     let middle_walk = crate::jitcode_dispatch::drive_bridge_middle_frame_from_handler(
         ctx,
+        metainterp,
         session,
         sym,
         root_pc,
@@ -3163,7 +3216,7 @@ fn drive_middle_frame_from_handler<Sym: WalkSym>(
                 _
             )))
         ) {
-            crate::jitcode_dispatch::pop_reconstructed_portal_callee(ctx, true);
+            crate::jitcode_dispatch::pop_reconstructed_portal_callee(ctx, true, metainterp);
         }
     }
     match middle_walk {
@@ -3242,6 +3295,7 @@ fn drive_middle_frame_from_handler<Sym: WalkSym>(
 /// `blackhole_from_resumedata` re-enters (`_resume_mainloop`).
 fn drive_innermost_helper_subwalk<Sym: WalkSym>(
     ctx: &mut TraceCtx,
+    metainterp: Option<MetaInterpRef<'_, crate::state::PyreMeta>>,
     session: &std::cell::RefCell<crate::jitcode_dispatch::WalkSession>,
     sym: &mut Sym,
     root_pc: usize,
@@ -3279,6 +3333,7 @@ fn drive_innermost_helper_subwalk<Sym: WalkSym>(
     });
     crate::jitcode_dispatch::drive_bridge_carrier_subwalk(
         ctx,
+        metainterp,
         session,
         sym,
         root_pc,
@@ -3308,6 +3363,7 @@ fn drive_innermost_helper_subwalk<Sym: WalkSym>(
 /// child return (`blackhole.py` `_setup_return_value_*`).
 fn walk_helper_mi_frame_middle<Sym: WalkSym>(
     ctx: &mut TraceCtx,
+    metainterp: Option<MetaInterpRef<'_, crate::state::PyreMeta>>,
     session: &std::cell::RefCell<crate::jitcode_dispatch::WalkSession>,
     sym: &mut Sym,
     root_pc: usize,
@@ -3325,6 +3381,7 @@ fn walk_helper_mi_frame_middle<Sym: WalkSym>(
     )?;
     let middle_walk = crate::jitcode_dispatch::drive_bridge_middle_frame(
         ctx,
+        metainterp,
         session,
         sym,
         root_pc,
@@ -3380,6 +3437,7 @@ fn walk_helper_mi_frame_middle<Sym: WalkSym>(
 /// `child_result`.
 fn walk_len_operator_tail<Sym: WalkSym>(
     ctx: &mut TraceCtx,
+    metainterp: Option<MetaInterpRef<'_, crate::state::PyreMeta>>,
     session: &std::cell::RefCell<crate::jitcode_dispatch::WalkSession>,
     sym: &mut Sym,
     root_pc: usize,
@@ -3395,6 +3453,7 @@ fn walk_len_operator_tail<Sym: WalkSym>(
     )?;
     let middle_walk = crate::jitcode_dispatch::drive_bridge_middle_frame(
         ctx,
+        metainterp,
         session,
         sym,
         root_pc,
@@ -3443,6 +3502,7 @@ fn walk_len_operator_tail<Sym: WalkSym>(
 /// resume pc, with the child's box in the pending dest (`code[position-1]`).
 fn walk_transparent_helper_middle<Sym: WalkSym>(
     ctx: &mut TraceCtx,
+    metainterp: Option<MetaInterpRef<'_, crate::state::PyreMeta>>,
     session: &std::cell::RefCell<crate::jitcode_dispatch::WalkSession>,
     sym: &mut Sym,
     root_pc: usize,
@@ -3459,6 +3519,7 @@ fn walk_transparent_helper_middle<Sym: WalkSym>(
     )?;
     let middle_walk = crate::jitcode_dispatch::drive_bridge_middle_frame(
         ctx,
+        metainterp,
         session,
         sym,
         root_pc,
@@ -3512,6 +3573,7 @@ fn walk_transparent_helper_middle<Sym: WalkSym>(
 /// jitcodes included (`handle_exception_in_frame`).
 fn walk_transparent_helper_middle_from_handler<Sym: WalkSym>(
     ctx: &mut TraceCtx,
+    metainterp: Option<MetaInterpRef<'_, crate::state::PyreMeta>>,
     session: &std::cell::RefCell<crate::jitcode_dispatch::WalkSession>,
     sym: &mut Sym,
     root_pc: usize,
@@ -3530,6 +3592,7 @@ fn walk_transparent_helper_middle_from_handler<Sym: WalkSym>(
     )?;
     let middle_walk = crate::jitcode_dispatch::drive_bridge_middle_frame_from_handler(
         ctx,
+        metainterp,
         session,
         sym,
         root_pc,
@@ -3600,6 +3663,7 @@ fn walk_transparent_helper_middle_from_handler<Sym: WalkSym>(
 #[allow(clippy::too_many_arguments)]
 fn drive_middle_frame_and_thread<Sym: WalkSym>(
     ctx: &mut TraceCtx,
+    metainterp: Option<MetaInterpRef<'_, crate::state::PyreMeta>>,
     session: &std::cell::RefCell<crate::jitcode_dispatch::WalkSession>,
     sym: &mut Sym,
     root_pc: usize,
@@ -3618,6 +3682,7 @@ fn drive_middle_frame_and_thread<Sym: WalkSym>(
         // child's box in the pending result register.
         return walk_len_operator_tail(
             ctx,
+            metainterp,
             session,
             sym,
             root_pc,
@@ -3632,6 +3697,7 @@ fn drive_middle_frame_and_thread<Sym: WalkSym>(
         // a paused helper does the same with its color-indexed banks.
         return walk_transparent_helper_middle(
             ctx,
+            metainterp,
             session,
             sym,
             root_pc,
@@ -3643,6 +3709,7 @@ fn drive_middle_frame_and_thread<Sym: WalkSym>(
     if crate::state::recipe_is_helper_mi_frame(middle) {
         return walk_helper_mi_frame_middle(
             ctx,
+            metainterp,
             session,
             sym,
             root_pc,
@@ -3692,6 +3759,7 @@ fn drive_middle_frame_and_thread<Sym: WalkSym>(
     let pending_frame_ptr = crate::state::pending_concrete_frame(ctx, &pending);
     let middle_walk = crate::jitcode_dispatch::drive_bridge_middle_frame(
         ctx,
+        metainterp,
         session,
         sym,
         root_pc,
@@ -3739,7 +3807,7 @@ fn drive_middle_frame_and_thread<Sym: WalkSym>(
                 _
             )))
         ) {
-            crate::jitcode_dispatch::pop_reconstructed_portal_callee(ctx, true);
+            crate::jitcode_dispatch::pop_reconstructed_portal_callee(ctx, true, metainterp);
         }
     }
     match middle_walk {
@@ -5980,7 +6048,9 @@ fn run_perfn_walk<Sym: WalkSym>(
     // GC does not own stays unrooted (`FrameBox::from_raw`).
     let cf_root = crate::jitcode_dispatch::owner_root_if_gc(cf_addr);
     let cf_addr_now = || cf_root.as_ref().map_or(cf_addr, |root| root.get().0);
-    let ctx = live_trace_ctx(meta);
+    // SAFETY: the walk reaches the history through `ctx` only.
+    let (metainterp, ctx) =
+        unsafe { meta.split_history() }.expect("full-body walk requires live History");
     let session = std::cell::RefCell::new(crate::jitcode_dispatch::WalkSession {
         carrier_raise_seed,
         ..Default::default()
@@ -6635,6 +6705,7 @@ fn run_perfn_walk<Sym: WalkSym>(
 
     let Some((code_len, mut walk_result)) = dispatch_perfn_frame(
         ctx,
+        Some(metainterp),
         sym,
         start_pc,
         &session,

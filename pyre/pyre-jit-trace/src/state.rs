@@ -9,7 +9,7 @@ use majit_ir::{DescrRef, OpCode, OpRef, Type, Value};
 use majit_metainterp::virtualizable::VirtualizableInfo;
 use majit_metainterp::{
     BridgeInlineCarrier, BridgeVirtualCache, GreenRefPin, JitDriverStaticData, JitState,
-    PendingRefArrayWrite, ReconstructRecipe, TraceAction, TraceCtx, decode_fieldnum,
+    MetaInterpRef, PendingRefArrayWrite, ReconstructRecipe, TraceAction, TraceCtx, decode_fieldnum,
     materialize_bridge_virtual,
 };
 #[cfg(test)]
@@ -5479,15 +5479,14 @@ pub(crate) fn note_root_trace_too_long(
     merge_key: Option<majit_metainterp::PortalGreenKey>,
     source_token: Option<std::sync::Arc<majit_backend::JitCellToken>>,
     trace_ctx: &TraceCtx,
+    metainterp: Option<MetaInterpRef<'_, crate::state::PyreMeta>>,
 ) {
-    // `try_driver_pair`, not `driver_pair`: a skeleton walk drives
-    // `jitcode_dispatch` with no eval behind it, so there is no `MetaInterp` to
-    // read `find_biggest_function` off or to mark.  It then names no huge
-    // callee — the same answer the empty `portal_trace_positions` log gives —
-    // and the token half below is reached, which is all a driverless walk could
-    // ever do here.
-    let huge_fn = crate::driver::try_driver_pair().and_then(|(driver, _)| {
-        let meta = driver.meta_interp();
+    // A skeleton walk drives `jitcode_dispatch` with no eval behind it, so
+    // there is no `MetaInterp` to read `find_biggest_function` off or to mark.
+    // It then names no huge callee — the same answer the empty
+    // `portal_trace_positions` log gives — and the token half below is reached,
+    // which is all a driverless walk could ever do here.
+    let huge_fn = metainterp.and_then(|meta| {
         // pyjitpl.py `raise SwitchToBlackhole(ABORT_TOO_LONG)`: the caller's
         // DispatchError::TraceTooLong becomes TraceAction::SwitchToBlackhole.
         // The reason travels with the unwind, never in MetaInterp staging.
@@ -5627,8 +5626,9 @@ pub(crate) fn note_inline_subwalk_start(
     walk_jitcode_index: Option<usize>,
     caller_resume_pc: usize,
     trace_ctx: &mut TraceCtx,
+    metainterp: Option<MetaInterpRef<'_, crate::state::PyreMeta>>,
 ) -> Option<usize> {
-    let (driver, _) = crate::driver::try_driver_pair()?;
+    let meta = metainterp?;
     // `None` is the Python portal (driver 0). A recursive call passes the
     // target driver's main jitcode so `newframe` does not stamp driver 0.
     let index = match portal_index {
@@ -5636,7 +5636,6 @@ pub(crate) fn note_inline_subwalk_start(
         None => crate::jitcode_runtime::portal_jitcode()?.index(),
     };
     let canonical = crate::jitcode_runtime::get_jitcode_by_index(index)?;
-    let meta = driver.meta_interp();
     let jd_no = canonical.jitdriver_sd()?;
     let jitcode = crate::jitcode_runtime::get_runtime_jitcode_by_index(index)?;
     // pyjitpl.py `_opimpl_recursive_call`: `frame.pc = code_cursor` after
@@ -5656,12 +5655,15 @@ pub(crate) fn note_inline_subwalk_start(
 /// pyjitpl.py `popframe(leave_portal_frame=True)` — close the frame
 /// [`note_inline_subwalk_start`] opened. `popframe` appends the closing
 /// `(jitdriver_sd, None, get_trace_position())` row itself.
-pub(crate) fn note_inline_subwalk_end(trace_ctx: &mut TraceCtx) {
-    let Some((driver, _)) = crate::driver::try_driver_pair() else {
+pub(crate) fn note_inline_subwalk_end(
+    trace_ctx: &mut TraceCtx,
+    metainterp: Option<MetaInterpRef<'_, crate::state::PyreMeta>>,
+) {
+    let Some(metainterp) = metainterp else {
         return;
     };
     majit_metainterp::mc_diag_bump(59);
-    driver.meta_interp().popframe(Some(trace_ctx), true);
+    metainterp.popframe(Some(trace_ctx), true);
 }
 
 /// resume.py `rebuild_from_resumedata`: `f = metainterp.newframe(jitcode)`
@@ -5676,15 +5678,15 @@ pub(crate) fn note_inline_subwalk_end(trace_ctx: &mut TraceCtx) {
 pub(crate) fn note_resume_inline_frames_to_depth(
     target_depth: i32,
     trace_ctx: &mut TraceCtx,
+    metainterp: Option<MetaInterpRef<'_, crate::state::PyreMeta>>,
 ) -> usize {
-    let Some((driver, _)) = crate::driver::try_driver_pair() else {
+    let Some(meta) = metainterp else {
         return 0;
     };
     let Some(canonical) = crate::jitcode_runtime::portal_jitcode() else {
         return 0;
     };
     let index = canonical.index();
-    let meta = driver.meta_interp();
     if !meta.is_main_jitcode(&canonical) {
         return 0;
     }
@@ -5720,14 +5722,16 @@ pub(crate) fn portal_call_depth() -> i32 {
 /// `already_left` is true when `consume_reconstructed_loop_header` already
 /// recorded `LEAVE_PORTAL_FRAME` after `do_recursive_call`; then this pops
 /// without recording a second one (`leave_portal_frame=False`).
-pub(crate) fn note_carrier_finishframe(already_left: bool, trace_ctx: &mut TraceCtx) {
-    let Some((driver, _)) = crate::driver::try_driver_pair() else {
+pub(crate) fn note_carrier_finishframe(
+    already_left: bool,
+    trace_ctx: &mut TraceCtx,
+    metainterp: Option<MetaInterpRef<'_, crate::state::PyreMeta>>,
+) {
+    let Some(metainterp) = metainterp else {
         return;
     };
     majit_metainterp::mc_diag_bump(59);
-    driver
-        .meta_interp()
-        .popframe(Some(trace_ctx), !already_left);
+    metainterp.popframe(Some(trace_ctx), !already_left);
 }
 
 /// Stage `reason` as the abort the walker is returning, so the single
@@ -15850,14 +15854,18 @@ mod tests {
             );
         }
 
-        note_root_trace_too_long(
-            Some((portal_hash, portal.clone())),
-            None,
-            pair.0
-                .meta_interp()
-                .trace_ctx_ref()
-                .expect("bound_reached opened the history"),
-        );
+        {
+            let mut tracing_session = pair.0.tracing_session();
+            // SAFETY: the walk reaches the history through `ctx` only.
+            let (metainterp, ctx) = unsafe { tracing_session.meta_mut().split_history() }
+                .expect("bound_reached opened the history");
+            note_root_trace_too_long(
+                Some((portal_hash, portal.clone())),
+                None,
+                ctx,
+                Some(metainterp),
+            );
+        }
 
         {
             let mut tracing_session = pair.0.tracing_session();
@@ -15986,14 +15994,18 @@ mod tests {
             );
         }
 
-        note_root_trace_too_long(
-            Some((portal_hash, portal.clone())),
-            None,
-            pair.0
-                .meta_interp()
-                .trace_ctx_ref()
-                .expect("bound_reached opened the history"),
-        );
+        {
+            let mut tracing_session = pair.0.tracing_session();
+            // SAFETY: the walk reaches the history through `ctx` only.
+            let (metainterp, ctx) = unsafe { tracing_session.meta_mut().split_history() }
+                .expect("bound_reached opened the history");
+            note_root_trace_too_long(
+                Some((portal_hash, portal.clone())),
+                None,
+                ctx,
+                Some(metainterp),
+            );
+        }
 
         {
             let mut tracing_session = pair.0.tracing_session();
@@ -16085,18 +16097,21 @@ mod tests {
                     );
             }
         }
-        let started = note_inline_subwalk_start(
-            (names_hash, names.clone()),
-            None,
-            &[],
-            None,
-            0,
-            pair.0
-                .tracing_session()
-                .meta_mut()
-                .trace_ctx()
-                .expect("bound_reached opened the history"),
-        );
+        let started = {
+            let mut tracing_session = pair.0.tracing_session();
+            // SAFETY: the walk reaches the history through `ctx` only.
+            let (metainterp, ctx) = unsafe { tracing_session.meta_mut().split_history() }
+                .expect("bound_reached opened the history");
+            note_inline_subwalk_start(
+                (names_hash, names.clone()),
+                None,
+                &[],
+                None,
+                0,
+                ctx,
+                Some(metainterp),
+            )
+        };
         assert!(
             started.is_some(),
             "note_inline_subwalk_start logs names() through the portal jitcode"
@@ -16117,14 +16132,18 @@ mod tests {
             );
         }
 
-        note_root_trace_too_long(
-            Some((portal_hash, portal.clone())),
-            None,
-            pair.0
-                .meta_interp()
-                .trace_ctx_ref()
-                .expect("bound_reached opened the history"),
-        );
+        {
+            let mut tracing_session = pair.0.tracing_session();
+            // SAFETY: the walk reaches the history through `ctx` only.
+            let (metainterp, ctx) = unsafe { tracing_session.meta_mut().split_history() }
+                .expect("bound_reached opened the history");
+            note_root_trace_too_long(
+                Some((portal_hash, portal.clone())),
+                None,
+                ctx,
+                Some(metainterp),
+            );
+        }
 
         {
             let mut tracing_session = pair.0.tracing_session();
@@ -18238,6 +18257,7 @@ mod tests {
             let session = std::cell::RefCell::new(crate::jitcode_dispatch::WalkSession::default());
             let outcome = crate::jitcode_dispatch::drive_bridge_carrier_subwalk(
                 &mut ctx,
+                None,
                 &session,
                 &sym,
                 root_pc,

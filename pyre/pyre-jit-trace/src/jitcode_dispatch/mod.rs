@@ -227,7 +227,9 @@ impl<T: AsRef<[DescrRef]> + ?Sized> DescrRefTable for T {
         self.as_ref().len()
     }
 }
-use majit_metainterp::{NewAllocationFailed, TraceCtx, VableArrayStore, default_effect_info};
+use majit_metainterp::{
+    MetaInterpRef, NewAllocationFailed, TraceCtx, VableArrayStore, default_effect_info,
+};
 
 // jitcode_dispatch submodules (extracted from this file). Their `pub`
 // items are re-exported so `crate::jitcode_dispatch::` paths stay stable.
@@ -2054,6 +2056,9 @@ pub struct WalkContext<'frame, 'static_a: 'frame, Sym: WalkSym> {
     /// Live trace recorder. `record_finish` / `record_op` /
     /// `record_op_with_descr` go through this.
     pub trace_ctx: &'frame mut TraceCtx,
+    /// `MIFrame.metainterp` (`pyjitpl.py`). `None` for a skeleton walk, which
+    /// has no driver behind it.
+    pub metainterp: Option<MetaInterpRef<'static_a, crate::state::PyreMeta>>,
     /// Whether this `WalkContext` is the outermost trace frame
     /// (`true`) or a nested sub-jitcode frame entered through
     /// `inline_call_r_r/dR>r` recursion (`false`). The flag
@@ -4292,7 +4297,7 @@ fn recursive_call_inline_or_assembler<Sym: WalkSym>(
         &mut leave_portal_after_assembler,
     );
     if leave_portal_after_assembler {
-        inline_call::record_deferred_portal_leave(Some(jd_index), ctx.trace_ctx);
+        inline_call::record_deferred_portal_leave(Some(jd_index), ctx.trace_ctx, ctx.metainterp);
     }
     result
 }
@@ -4318,21 +4323,17 @@ fn recursive_call_inline_or_assembler_arms<Sym: WalkSym>(
     call_descr: &dyn majit_ir::descr::CallDescr,
     leave_portal_after_assembler: &mut bool,
 ) -> Result<Option<(DispatchOutcome, usize)>, DispatchError> {
-    let Some((driver, _)) = crate::driver::try_driver_pair() else {
+    let Some(metainterp) = ctx.metainterp else {
         return Ok(None);
     };
     let (green_spec, red_types, target_is_pypyjit_portal) = {
-        let Some(copied) = driver
-            .meta_interp()
-            .staticdata
-            .with_jitdriver_sd(jd_index, |jd| {
-                (
-                    jd.green_args_spec(),
-                    jd.red_arg_types_as_ir_types(),
-                    jd.name == "pypyjit",
-                )
-            })
-        else {
+        let Some(copied) = metainterp.staticdata.with_jitdriver_sd(jd_index, |jd| {
+            (
+                jd.green_args_spec(),
+                jd.red_arg_types_as_ir_types(),
+                jd.name == "pypyjit",
+            )
+        }) else {
             return Ok(None);
         };
         copied
@@ -4379,22 +4380,13 @@ fn recursive_call_inline_or_assembler_arms<Sym: WalkSym>(
     let mut live = pin.live_clone(&green_key);
     // `_opimpl_recursive_call` reads `targetjitdriver_sd.warmstate`, not the
     // driver that is currently tracing.
-    if !driver
-        .meta_interp()
-        .warm_state_for_driver(jd_index)
-        .inlining()
-    {
+    if !metainterp.warm_state_for_driver(jd_index).inlining() {
         return Ok(None);
     }
     // `warmrunnerdesc.memory_manager.max_unroll_recursion`: the one manager.
-    let max_unroll = driver
-        .meta_interp()
-        .staticdata
-        .memory_manager
-        .max_unroll_recursion() as usize;
+    let max_unroll = metainterp.staticdata.memory_manager.max_unroll_recursion() as usize;
     pin.reload(&mut live);
-    let can_inline = driver
-        .meta_interp()
+    let can_inline = metainterp
         .warm_state_for_driver(jd_index)
         .can_inline_callable_for_key(&pin, &live);
     let portal_index = portal_mainjitcode_index(jd_index);
@@ -4403,8 +4395,7 @@ fn recursive_call_inline_or_assembler_arms<Sym: WalkSym>(
     // target driver's `mainjitcode` whose `greenkey` equals these greens,
     // green by green (`same_constant`).
     let count = portal_index.map_or(0, |index| {
-        driver
-            .meta_interp()
+        metainterp
             .framestack
             .borrow()
             .frames
@@ -4416,8 +4407,7 @@ fn recursive_call_inline_or_assembler_arms<Sym: WalkSym>(
     // `count >= memmgr.max_unroll_recursion` → `dont_trace_here`.
     if can_inline && count >= max_unroll {
         pin.reload(&mut live);
-        driver
-            .meta_interp()
+        metainterp
             .warm_state_for_driver(jd_index)
             .disable_noninlinable_function_for_key(&pin, &mut live);
     }
@@ -4493,7 +4483,7 @@ fn recursive_call_inline_or_assembler_arms<Sym: WalkSym>(
                     let walked = match done {
                         Err(error @ DispatchError::TraceTooLong { .. }) => return Err(error),
                         Err(error) => {
-                            close_nested_recursive_portal(true, ctx.trace_ctx);
+                            close_nested_recursive_portal(true, ctx.trace_ctx, ctx.metainterp);
                             return Err(error);
                         }
                         Ok(outcome) => outcome,
@@ -4531,6 +4521,7 @@ fn recursive_call_inline_or_assembler_arms<Sym: WalkSym>(
                         ctx.walk_jitcode_index(),
                         op.next_pc,
                         ctx.trace_ctx,
+                        ctx.metainterp,
                     );
                     let inline_w_code = recursive_call_inline_w_code(ctx, jd_index, greens_r);
                     // `perform_call(portal_code)` raises `ChangeFrame`;
@@ -4566,7 +4557,7 @@ fn recursive_call_inline_or_assembler_arms<Sym: WalkSym>(
                     let walked = match walked {
                         Ok(outcome) => outcome,
                         Err(error) => {
-                            close_nested_recursive_portal(true, ctx.trace_ctx);
+                            close_nested_recursive_portal(true, ctx.trace_ctx, ctx.metainterp);
                             return Err(error);
                         }
                     };
@@ -4586,8 +4577,7 @@ fn recursive_call_inline_or_assembler_arms<Sym: WalkSym>(
     // "verify that we have all green args, needed to make sure that
     // assembler that we call is still correct"
     {
-        let jd = driver
-            .meta_interp()
+        let jd = metainterp
             .staticdata
             .jitdriver_sd(jd_index)
             .expect("recursive-call jd_index");
@@ -4607,16 +4597,13 @@ fn recursive_call_inline_or_assembler_arms<Sym: WalkSym>(
             majit_ir::Type::Void => majit_ir::Value::Void,
         })
         .collect();
-    let Some(token) = driver
-        .meta_interp()
-        .get_or_make_jitdriver_assembler_token_arc(
-            jd_index,
-            hash,
-            Some((&pin, &mut live)),
-            &greenboxes,
-            &red_types,
-        )
-    else {
+    let Some(token) = metainterp.get_or_make_jitdriver_assembler_token_arc(
+        jd_index,
+        hash,
+        Some((&pin, &mut live)),
+        &greenboxes,
+        &red_types,
+    ) else {
         return Ok(None);
     };
     let funcbox = ctx.trace_ctx.const_int(adr);
@@ -4764,8 +4751,7 @@ fn recursive_call_inline_or_assembler_arms<Sym: WalkSym>(
     // box; `do_residual_call` records `KEEPALIVE` on it after
     // `GUARD_NOT_FORCED`.
     let vablebox = {
-        let index_of_virtualizable = driver
-            .meta_interp()
+        let index_of_virtualizable = metainterp
             .staticdata
             .with_jitdriver_sd(jd_index, |jd| jd.index_of_virtualizable)
             .unwrap_or(-1);
@@ -4859,11 +4845,14 @@ fn recursive_call_inline_w_code<Sym: WalkSym>(
 /// `popframe` the nested portal `note_inline_subwalk_start` pushed, when it
 /// is still on `framestack`. `leave_portal_frame=False` is
 /// `opimpl_jit_merge_point`'s assembler-call arm.
-pub(crate) fn close_nested_recursive_portal(leave_portal_frame: bool, trace_ctx: &mut TraceCtx) {
-    let Some((driver, _)) = crate::driver::try_driver_pair() else {
+pub(crate) fn close_nested_recursive_portal(
+    leave_portal_frame: bool,
+    trace_ctx: &mut TraceCtx,
+    metainterp: Option<MetaInterpRef<'_, crate::state::PyreMeta>>,
+) {
+    let Some(meta) = metainterp else {
         return;
     };
-    let meta = driver.meta_interp();
     if meta.framestack.borrow().frames.len() >= 2 {
         if leave_portal_frame {
             meta.popframe(Some(trace_ctx), true);
@@ -5037,7 +5026,7 @@ fn try_walk_recursive_user_portal<Sym: WalkSym>(
         let walked = match done {
             Err(error @ DispatchError::TraceTooLong { .. }) => return Err(error),
             Err(error) => {
-                close_nested_recursive_portal(true, ctx.trace_ctx);
+                close_nested_recursive_portal(true, ctx.trace_ctx, ctx.metainterp);
                 return Err(error);
             }
             Ok(outcome) => outcome,
@@ -5066,6 +5055,7 @@ fn try_walk_recursive_user_portal<Sym: WalkSym>(
         ctx.walk_jitcode_index(),
         op.next_pc,
         ctx.trace_ctx,
+        ctx.metainterp,
     );
     pin.reload(&mut live);
     inline_call::keep_residual_recordings_across_suspend::<Sym>();
@@ -5092,7 +5082,7 @@ fn try_walk_recursive_user_portal<Sym: WalkSym>(
     let walked = match walked {
         Ok(outcome) => outcome,
         Err(error) => {
-            close_nested_recursive_portal(true, ctx.trace_ctx);
+            close_nested_recursive_portal(true, ctx.trace_ctx, ctx.metainterp);
             return Err(error);
         }
     };
@@ -5117,7 +5107,7 @@ fn finish_recursive_inline<Sym: WalkSym>(
             result,
             result_concrete,
         } => {
-            close_nested_recursive_portal(true, ctx.trace_ctx);
+            close_nested_recursive_portal(true, ctx.trace_ctx, ctx.metainterp);
             if let Some(result) = result {
                 residual_call::write_call_result_to_dst_with_concrete(
                     ctx,
@@ -5132,7 +5122,7 @@ fn finish_recursive_inline<Sym: WalkSym>(
             Ok(Some((DispatchOutcome::Continue, op.next_pc)))
         }
         DispatchOutcome::SubRaise { exc, exc_concrete } => {
-            close_nested_recursive_portal(true, ctx.trace_ctx);
+            close_nested_recursive_portal(true, ctx.trace_ctx, ctx.metainterp);
             ctx.set_last_exc_value(exc, exc_concrete);
             Ok(Some((
                 DispatchOutcome::SubRaise { exc, exc_concrete },
@@ -5148,7 +5138,7 @@ fn finish_recursive_inline<Sym: WalkSym>(
             // `finishframe(None, leave_portal_frame=False)` then
             // `do_recursive_call(..., assembler_call=True)` then
             // `leave_portal_frame`.
-            close_nested_recursive_portal(false, ctx.trace_ctx);
+            close_nested_recursive_portal(false, ctx.trace_ctx, ctx.metainterp);
             ctx.clear_last_exc_value();
             let frame_box = reds_r[0];
             let ec_box = reds_r[1];
@@ -5163,7 +5153,11 @@ fn finish_recursive_inline<Sym: WalkSym>(
                     ctx, frame_box, w_code, target_pc,
                 )
             {
-                inline_call::record_deferred_portal_leave(Some(jd_index), ctx.trace_ctx);
+                inline_call::record_deferred_portal_leave(
+                    Some(jd_index),
+                    ctx.trace_ctx,
+                    ctx.metainterp,
+                );
                 return Err(DispatchError::callee_inline_unsupported(op.pc));
             }
             // `get_assembler_token` (`warmstate.py`) hashes the Ref green
@@ -5191,7 +5185,11 @@ fn finish_recursive_inline<Sym: WalkSym>(
                 None,
                 None,
             )?;
-            inline_call::record_deferred_portal_leave(Some(jd_index), ctx.trace_ctx);
+            inline_call::record_deferred_portal_leave(
+                Some(jd_index),
+                ctx.trace_ctx,
+                ctx.metainterp,
+            );
             Ok(Some(emitted.ok_or_else(|| {
                 DispatchError::callee_inline_unsupported(op.pc)
             })?))
@@ -5205,12 +5203,12 @@ fn finish_recursive_inline<Sym: WalkSym>(
             // with this driver's reds, then `leave_portal_frame`.
             // `Ok(None)` falls through to the assembler tail; the caller records
             // `leave_portal_frame` after that call.
-            close_nested_recursive_portal(false, ctx.trace_ctx);
+            close_nested_recursive_portal(false, ctx.trace_ctx, ctx.metainterp);
             ctx.clear_last_exc_value();
             Ok(None)
         }
         other => {
-            close_nested_recursive_portal(true, ctx.trace_ctx);
+            close_nested_recursive_portal(true, ctx.trace_ctx, ctx.metainterp);
             Ok(Some((other, op.next_pc)))
         }
     }
@@ -5291,11 +5289,9 @@ pub(super) fn recursive_call_from_green_red_boxes<Sym: WalkSym>(
     reds_f: &[OpRef],
 ) -> Result<(DispatchOutcome, usize), DispatchError> {
     let (adr, descr) = {
-        let (driver, _) = crate::driver::driver_pair();
-        let Some((portal_runner_adr, descr)) = driver
-            .meta_interp()
-            .staticdata
-            .with_jitdriver_sd(jd_index, |jd| {
+        let metainterp = ctx.metainterp.expect("the walk has a MetaInterp");
+        let Some((portal_runner_adr, descr)) =
+            metainterp.staticdata.with_jitdriver_sd(jd_index, |jd| {
                 (jd.portal_runner_adr, jd.portal_calldescr.clone())
             })
         else {
@@ -5882,6 +5878,7 @@ pub fn walk<Sym: WalkSym>(
                             ctx.trace_ctx.current_merge_points_first_green_key_pair(),
                             ctx.trace_ctx.resumekey_original_loop_token().cloned(),
                             ctx.trace_ctx,
+                            ctx.metainterp,
                         );
                         ctx.session.borrow_mut().trace_too_long = true;
                     }
@@ -6229,6 +6226,7 @@ pub fn walk<Sym: WalkSym>(
                     ctx.trace_ctx.current_merge_points_first_green_key_pair(),
                     ctx.trace_ctx.resumekey_original_loop_token().cloned(),
                     ctx.trace_ctx,
+                    ctx.metainterp,
                 );
                 ctx.session.borrow_mut().trace_too_long = true;
                 return Err(DispatchError::TraceTooLong {
@@ -14878,8 +14876,9 @@ fn reached_loop_header<Sym: WalkSym>(
     // driver is `staticdata.jitdrivers_sd[jd_index]`, the same slot
     // `recursive_call_inline_or_assembler` reads; TraceCtx vinfo is the
     // pypyjit frame and would treat generatorentry red 0 (`gen`) as one.
-    let driver_has_vable = crate::driver::try_driver_pair()
-        .and_then(|(driver, _)| driver.meta_interp().jitdriver_has_vinfo(jd_index))
+    let driver_has_vable = ctx
+        .metainterp
+        .and_then(|metainterp| metainterp.jitdriver_has_vinfo(jd_index))
         .unwrap_or(false);
     // Snapshot / intern below can collect. Pin the nursery `W_Code` on
     // the extra-area before the first such call (`gctransform/shadowstack.py`
@@ -15000,8 +14999,9 @@ fn reached_loop_header<Sym: WalkSym>(
     // (`restore_virtualref_boxes` on resume). Suffix snapshots must not
     // name it (`TraceIterator._get`). `reached_loop_header` asserts the
     // list is empty; retain only pairs already among `live_arg_boxes`.
-    if crate::driver::try_driver_pair()
-        .is_some_and(|(driver, _)| driver.meta_interp().bridge_info().is_some())
+    if ctx
+        .metainterp
+        .is_some_and(|metainterp| metainterp.bridge_info().is_some())
     {
         vable_ops::retain_merge_live_virtualref_pairs(ctx, &live_args);
     }
@@ -15033,10 +15033,10 @@ fn reached_loop_header<Sym: WalkSym>(
         )
     };
     if ctx.is_top_level && ctx.is_authoritative_executor {
-        let (driver, _) = crate::driver::driver_pair();
-        let has_partial = driver.meta_interp().partial_trace().is_some();
-        let from_guard = driver.meta_interp().bridge_info().is_some();
-        let has_targets = driver.meta_interp().has_compiled_targets(key);
+        let metainterp = ctx.metainterp.expect("the walk has a MetaInterp");
+        let has_partial = metainterp.partial_trace().is_some();
+        let from_guard = metainterp.bridge_info().is_some();
+        let has_targets = metainterp.has_compiled_targets(key);
         // pyjitpl.py `if not self.partial_trace` is the only compile_trace gate.
         if !has_partial && has_targets {
             // recorder → compile edge (`MetaInterp.compile_trace` jumpargs).
@@ -15046,23 +15046,32 @@ fn reached_loop_header<Sym: WalkSym>(
                 .map(|r| ctx.trace_ctx.operand_for(r))
                 .collect();
             let outcome = if from_guard {
-                driver
-                    .tracing_session()
-                    .meta_mut()
-                    .compile_trace(key, &boxes, true)
+                // SAFETY: `ctx.trace_ctx` and the handle are not used until `compile_trace` returns.
+                unsafe {
+                    metainterp.exclusive(|metainterp| metainterp.compile_trace(key, &boxes, true))
+                }
             } else {
+                let (driver, _) = crate::driver::driver_pair();
                 match driver.compile_trace_entry_data() {
-                    Some(original_green_key) => driver
-                        .tracing_session()
-                        .meta_mut()
-                        .compile_trace_from_interp(key, &boxes, original_green_key),
+                    Some(original_green_key) => {
+                        // SAFETY: `ctx.trace_ctx` and the handle are not used until `compile_trace` returns.
+                        unsafe {
+                            metainterp.exclusive(|metainterp| {
+                                metainterp.compile_trace_from_interp(
+                                    key,
+                                    &boxes,
+                                    original_green_key,
+                                )
+                            })
+                        }
+                    }
                     // No `ResumeFromInterpDescr` payload: `compile_trace` with
                     // `from_guard=false` and no entry data answers `Cancelled`
                     // after cloning the trace. Decline here instead.
                     None => majit_metainterp::CompileOutcome::Cancelled,
                 }
             };
-            match driver.meta_interp().classify_compile_outcome(outcome) {
+            match metainterp.classify_compile_outcome(outcome) {
                 majit_metainterp::BridgeCompileResult::Compiled => {
                     if majit_metainterp::majit_log_enabled() {
                         eprintln!(
@@ -15070,6 +15079,7 @@ fn reached_loop_header<Sym: WalkSym>(
                              key={key} pc={next_instr} from_guard={from_guard}"
                         );
                     }
+                    let (driver, _) = crate::driver::driver_pair();
                     driver.note_compile_trace_success();
                     return Ok(Some(DispatchOutcome::CompileTracePending {
                         loop_header_pc: next_instr,
@@ -18438,17 +18448,15 @@ fn handle<Sym: WalkSym>(
                     .flatten()
                 {
                     no_loop_header
-                } else if let Some(no_loop_header) =
-                    crate::driver::try_driver_pair().and_then(|(d, _)| {
-                        d.meta_interp()
-                            .staticdata
-                            .with_jitdriver_sd(jdindex, |jd| {
-                                fill_specs(jd, &mut green_spec, &mut red_types)
-                                    .then_some(jd.no_loop_header)
-                            })
-                            .flatten()
-                    })
-                {
+                } else if let Some(no_loop_header) = ctx.metainterp.and_then(|metainterp| {
+                    metainterp
+                        .staticdata
+                        .with_jitdriver_sd(jdindex, |jd| {
+                            fill_specs(jd, &mut green_spec, &mut red_types)
+                                .then_some(jd.no_loop_header)
+                        })
+                        .flatten()
+                }) {
                     no_loop_header
                 } else if ctx
                     .trace_ctx
@@ -18624,8 +18632,8 @@ fn handle<Sym: WalkSym>(
                     // `opimpl_jit_merge_point`: `assert jitdriver_sd is
                     // self.metainterp.jitdriver_sd` on the loop-close path.
                     assert_eq!(
-                        crate::driver::try_driver_pair()
-                            .and_then(|(driver, _)| driver.meta_interp().active_jitdriver_sd),
+                        ctx.metainterp
+                            .and_then(|metainterp| metainterp.active_jitdriver_sd),
                         Some(jdindex),
                         "opimpl_jit_merge_point"
                     );
@@ -19213,6 +19221,7 @@ pub fn dispatch_decoded_op_for_test(
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut trace_ctx,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
