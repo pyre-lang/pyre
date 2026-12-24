@@ -21939,11 +21939,6 @@ pub(crate) fn prepare_walker_inline_index<Sym: WalkSym>(
         let plain_slot = unsafe {
             pyre_interpreter::objspace::std::mapdict::load_attr_fast_path(concrete_arg, &name)
                 .is_some()
-                || pyre_interpreter::objspace::std::mapdict::load_attr_unboxed_fast_path(
-                    concrete_arg,
-                    &name,
-                )
-                .is_some()
         };
         if !plain_slot {
             index_prepare_diag("load-attr-not-plain-slot");
@@ -27977,29 +27972,6 @@ fn run_inline_call_subwalk<Sym: WalkSym>(
                 return Err(error);
             }
             rewind.cut(ctx);
-            // A declined `binary_value_from_tag` SUBSCR helper walk on a
-            // list/int pair records the list getitem body instead of an
-            // opaque `CallMayForce`.
-            if ref_args.len() == 2
-                && let Some(op_tag) = super::specialize::binary_op_tag_for_helper_index(
-                    ctx.raw_descrs,
-                    sub_index,
-                    int_arg_concretes,
-                )
-                && let Some((dst_bank, dst, _)) = call_opcode_result_dst(code, pc)
-                && dst_bank == 'r'
-            {
-                if matches!(
-                    pyre_interpreter::runtime_ops::binary_op_from_tag(op_tag),
-                    Some(pyre_interpreter::bytecode::BinaryOperator::Subscr)
-                ) && let Some(outcome) = spec_gate(SpecFold::Subscr, || {
-                    super::specialize::try_emit_list_int_getitem(ctx, pc, ref_args, dst, dst_bank)
-                })? {
-                    // The getitem body `finishframe`d; dest-write in
-                    // `dispatch_inline_call_*` then `_interpret`.
-                    return Ok(InlineCallOutcome::from(outcome));
-                }
-            }
             residualize_inline_call_via_fnaddr_if_callee(
                 ctx,
                 code,
@@ -35562,31 +35534,6 @@ pub(crate) fn dispatch_inline_call_dr_kind<Sym: WalkSym>(
         } else if let Some(op_tag) =
             super::specialize::binary_op_tag_for_helper_index(ctx.raw_descrs, sub_index, &[])
         {
-            let write_boxed =
-                |ctx: &mut WalkContext<'_, '_, Sym>, boxed: OpRef, concrete: ConcreteValue| {
-                    write_ref_reg(ctx, op.pc, dst, boxed, concrete)
-                };
-            let is_subscr = matches!(
-                pyre_interpreter::runtime_ops::binary_op_from_tag(op_tag),
-                Some(pyre_interpreter::bytecode::BinaryOperator::Subscr)
-            );
-            if is_subscr {
-                match spec_gate(SpecFold::Subscr, || {
-                    super::specialize::try_emit_list_int_getitem(ctx, op.pc, &args, dst, dst_bank)
-                })? {
-                    Some(DispatchOutcome::SubReturn {
-                        result: Some(boxed),
-                        result_concrete,
-                    }) => {
-                        write_boxed(ctx, boxed, result_concrete)?;
-                        return continue_after_no_driver_finishframe(ctx, op.next_pc, op.pc);
-                    }
-                    Some(raised @ DispatchOutcome::SubRaise { .. }) => {
-                        return Ok((raised, op.next_pc));
-                    }
-                    Some(_) | None => {}
-                }
-            }
             // Named `add`/`mul`/… helpers arrive as `dR>r`, not
             // `binary_value_from_tag`.  Descend the generated body the same
             // way the tagged helper does; do not emit `try_emit_exact_*`
@@ -35847,63 +35794,6 @@ pub(crate) fn dispatch_inline_call_dir_kind<Sym: WalkSym>(
         &[],
     )? {
         return Ok(outcome);
-    }
-
-    if dst_bank == 'r'
-        && int_args.len() == 1
-        && ref_args.len() == 2
-        && let Some(ConcreteValue::Int(op_tag)) = int_arg_concretes.first().copied()
-        && matches!(
-            pyre_interpreter::runtime_ops::binary_op_from_tag(op_tag),
-            Some(pyre_interpreter::bytecode::BinaryOperator::Subscr)
-        )
-    {
-        let dst = code[op.pc + 1 + 2 + int_width + ref_width] as usize;
-        // Residual BINARY_OP runs the full tuple/str/list/dict fold.
-        // Flatten must not keep only list-int: `t[i]` / `s[i]` would
-        // residualize (`pure_tupleload`, `str_subscr_hot`).  Identify
-        // SUBSCR by the I-list tag, not `get_jitcode_ref_by_index` —
-        // that lookup is a global index and misses the per-fn pool.
-        if let Ok(setup) = inline_fnaddr_call_setup_binary_helper(ctx, op.pc, &int_args, &ref_args)
-            && let Some(call_descr) = setup.descr.as_call_descr()
-        {
-            super::residual_call::note_residual_pc_advanced(ctx, op.pc, op.next_pc);
-            match spec_gate(SpecFold::Subscr, || {
-                super::specialize::try_walker_specialize_subscr(
-                    ctx,
-                    op.pc,
-                    &ref_args,
-                    &setup.allboxes,
-                    call_descr,
-                    dst,
-                    dst_bank,
-                )
-            }) {
-                Ok(Some(outcome)) => {
-                    super::residual_call::clear_residual_pc_advanced(ctx);
-                    return Ok((outcome, op.next_pc));
-                }
-                // Nothing ran. The descent below writes the result of this op
-                // itself, so no call is left for a later abort to run again.
-                Ok(None) => super::residual_call::withdraw_residual_pc_advanced(ctx),
-                Err(error) => return Err(error),
-            }
-        }
-        match spec_gate(SpecFold::Subscr, || {
-            super::specialize::try_emit_list_int_getitem(ctx, op.pc, &ref_args, dst, dst_bank)
-        })? {
-            Some(DispatchOutcome::SubReturn {
-                result: Some(boxed),
-                result_concrete,
-            }) => {
-                write_ref_reg(ctx, op.pc, dst, boxed, result_concrete)?;
-                return continue_after_no_driver_finishframe(ctx, op.next_pc, op.pc);
-            }
-            Some(raised @ DispatchOutcome::SubRaise { .. }) => {
-                return Ok((raised, op.next_pc));
-            }
-            Some(_) | None => {}
-        }
     }
 
     // RPython `rclass.py`/`rbuiltin.py` allocation lowering: entering the

@@ -15366,10 +15366,9 @@ fn load_attr_unboxed_pins_forwarded_terminator_after_shape_guard_collects() {
         },
         "store an unboxable int onto the instance map"
     );
-    let resolved = unsafe {
-        pyre_interpreter::objspace::std::mapdict::load_attr_unboxed_fast_path(inst, "obj")
-    };
-    let Some((_, _, old_map, _, _, _, _)) = resolved else {
+    let resolved =
+        unsafe { pyre_interpreter::objspace::std::mapdict::load_attr_fast_path(inst, "obj") };
+    let Some((_, _, old_map, _)) = resolved else {
         panic!("unboxed LOAD_ATTR fast path must accept this instance");
     };
     let old_term = unsafe { pyre_object::mapdict::map_terminator(old_map) };
@@ -15853,10 +15852,9 @@ fn load_attr_unboxed_rereads_attr_after_terminator_pin_collects() {
         },
         "store an unboxable int onto the instance map"
     );
-    let resolved = unsafe {
-        pyre_interpreter::objspace::std::mapdict::load_attr_unboxed_fast_path(inst, "obj")
-    };
-    let Some((_, _, old_map, _, _, _, _)) = resolved else {
+    let resolved =
+        unsafe { pyre_interpreter::objspace::std::mapdict::load_attr_fast_path(inst, "obj") };
+    let Some((_, _, old_map, _)) = resolved else {
         panic!("unboxed LOAD_ATTR fast path must accept this instance");
     };
     let old_term = unsafe { pyre_object::mapdict::map_terminator(old_map) };
@@ -33193,7 +33191,7 @@ fn dest_write_residual_control_outcome_is_not_a_decline() {
     reset_single_frame_blackhole();
 }
 
-/// In-place dest-write getitem (`try_walker_orthodox_bytes_getitem`) whose
+/// In-place dest-write descent (`run_prepared_orthodox_descent`) whose
 /// helper `raise/r`s: `MetaInterp.finishframe_exception` keeps the raise as
 /// the CALL outcome. The helper body stays in the trace; the CALL is not
 /// residualized (`UnexpectedVoidSubReturn`) and is not declined.
@@ -33206,35 +33204,29 @@ fn dest_write_sync_helper_subraise_is_finishframe_exception() {
         crate::jitcode_runtime::pathed_jitcode("pyre_interpreter::baseobjspace::getitem_bytes")
             .expect("getitem_bytes must be present in ALL_JITCODES");
     let helper_index = jc_arc.index();
-    let raise_code: &'static [u8] = Box::leak(raise_r(0).into_boxed_slice());
+    let int_add = *insns_opname_to_byte()
+        .get("int_add/ii>i")
+        .expect("`int_add/ii>i` must be in insns table");
+    let mut raise_code = vec![int_add, 0, 0, 1];
+    raise_code.extend(raise_r(0));
+    let raise_code: &'static [u8] = Box::leak(raise_code.into_boxed_slice());
     let raise_body = SubJitCodeBody {
         code: raise_code,
         num_regs_r: 2,
-        num_regs_i: 0,
+        num_regs_i: 2,
         num_regs_f: 0,
         constants_i: &[],
         constants_r: &[],
         constants_f: &[],
         jitcode_index: Some(helper_index),
     };
-    let lookup = {
-        let raise_body = raise_body.clone();
-        move |idx: usize| {
-            if idx == helper_index {
-                Some(raise_body.clone())
-            } else {
-                None
-            }
-        }
-    };
+    let lookup = |_: usize| None;
 
     // Root `HelperReturn::CallResult` (`pyjitpl.py` `perform_call` /
     // `newframe` / `capture_resumedata`) numbers a helper section when the
     // Python caller can pause past the CALL with a known dest. Parent is
     // preceding `-live-`, `residual_call`, after-call `-live-`
     // (`handle_residual_call` / `get_list_of_active_boxes(in_a_call=True)`).
-    // The type-pin `GuardClass` at the CALL resumes on the preceding `-live-`
-    // (`generate_guard(resumepc=orgpc)`).
     let (residual_then_live, _, live_off) = for_iter_residual_then_live();
     let live_byte = crate::state::op_live();
     let live_vars =
@@ -33288,6 +33280,12 @@ fn dest_write_sync_helper_subraise_is_finishframe_exception() {
         key_op,
         majit_ir::Value::Ref(majit_ir::GcRef(key_obj as usize)),
     );
+    let zero = tc.const_int(0);
+    let addend = tc.record_op(majit_ir::OpCode::SameAsI, &[zero]);
+    tc.set_opref_concrete(addend, majit_ir::Value::Int(3));
+    // The caller pinned the operand's class before the call, so the body's
+    // `raise` records no guard of its own (`opimpl_raise`).
+    tc.heap_cache_mut().class_now_known(seq_op);
     let ops_at_entry = tc.num_recorded_ops();
     tc.clear_merge_points();
     fbw_store_journal_reset();
@@ -33327,8 +33325,27 @@ fn dest_write_sync_helper_subraise_is_finishframe_exception() {
         live_after_jit_pc: live_pc,
     };
     fbw_finish_payload_reset();
-    let result = super::try_walker_orthodox_bytes_getitem(
-        &mut wc, call_pc, seq_op, key_op, seq_obj, key_obj, 0, 'r',
+    let nested = orthodox_helper_nested_entry(&mut wc, call_pc, HelperReturn::CallResult)
+        .expect("the CALL must number the helper section");
+    let prep = super::specialize::OrthodoxDescentPrep {
+        body: raise_body,
+        sym_ptr: &snapshot_sym,
+        nested,
+    };
+    let result = super::specialize::run_prepared_orthodox_descent(
+        &mut wc,
+        call_pc,
+        prep,
+        &[(addend, 3)],
+        &[(seq_op, seq_obj), (key_op, key_obj)],
+        &[],
+        0,
+        'r',
+        &super::specialize::HelperDescent {
+            path: "pyre_interpreter::baseobjspace::getitem_bytes",
+            decline_tag: "GETITEM-BYTES-TEST",
+        },
+        None,
     );
     drop(wc);
     let ops_after = tc.num_recorded_ops();

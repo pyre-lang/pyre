@@ -1548,9 +1548,13 @@ fn try_items_block_layout(cap: usize) -> Option<Layout> {
     Layout::from_size_align(total, std::mem::align_of::<ItemsBlock>()).ok()
 }
 
-/// Return the items base pointer of an `ItemsBlock`.
+/// Return the items base pointer of an `ItemsBlock`, without the null test
+/// of [`items_block_items_base`].
+///
+/// # Safety
+/// `block` must point to a live `ItemsBlock`.
 #[inline]
-unsafe fn items_block_items_ptr(block: *mut ItemsBlock) -> *mut PyObjectRef {
+pub unsafe fn items_block_items_ptr(block: *mut ItemsBlock) -> *mut PyObjectRef {
     unsafe { (block as *mut u8).add(ITEMS_BLOCK_ITEMS_OFFSET) as *mut PyObjectRef }
 }
 

@@ -2044,14 +2044,14 @@ unsafe fn load_attr_slowpath(
 
 /// The JIT LOAD_ATTR fast-path resolver: the `load_attr_slowpath`
 /// (mapdict.py:1492-1537) resolution steps, but instead of reading the value it
-/// returns the ingredients the meta-tracer needs to fold the read to a guarded
-/// inline `storage[storageindex]` — `(w_type, version_tag, map, storageindex)`.
+/// returns what the trace pins, `(w_type, version_tag, map)`, and the attribute
+/// whose [`attribute_read`] / [`attribute_read_unboxed`] body it then walks.
 ///
 /// Returns `None` (leave the access on the residual `space.getattr`) for every
-/// shape the inline read cannot cover: non-instance receiver, missing map,
+/// shape that read cannot cover: non-instance receiver, missing map,
 /// custom `__getattribute__`, uncacheable `version_tag`, a data-descriptor /
 /// `INVALID` classification, an attribute not present on this instance's map,
-/// or an unboxed slot (whose read boxes a longlong — not a plain slot fetch).
+/// or an unboxed attribute whose class froze unboxing.
 /// This is the mapdict analog of `baseobjspace::load_method_fast_path`, sharing
 /// the same gates so the symbolic trace and the concrete frame agree.
 ///
@@ -2060,7 +2060,7 @@ unsafe fn load_attr_slowpath(
 pub unsafe fn load_attr_fast_path(
     w_obj: PyObjectRef,
     name: &str,
-) -> Option<(PyObjectRef, u64, MapRef, usize, MapRef)> {
+) -> Option<(PyObjectRef, u64, MapRef, MapRef)> {
     // mapdict.py:1495 `if map is not None:` — also filters non-instances.
     let map = unsafe { mapdict_map_or_null(w_obj) };
     if map.is_null() {
@@ -2098,14 +2098,25 @@ pub unsafe fn load_attr_fast_path(
     let attrname = if is_slot { "slot" } else { name };
     // mapdict.py `attr = map.find_map_attr(attrname, attrkind)`.
     let attr = unsafe { find_map_attr(map, Wtf8::new(attrname), attrkind) }?;
-    let p = unsafe { (*attr).as_plain() };
-    // The inline read is a plain `storage[storageindex]` fetch; an unboxed slot
-    // (`UnboxedPlainAttribute._prim_direct_read`) instead boxes a longlong out
-    // of a shared list, so leave it on the residual.
-    if unsafe { (*attr).is_unboxed_plain() } {
+    // `UnboxedPlainAttribute._direct_read` migrates `obj` off unboxed storage
+    // once its class froze unboxing. `attribute_read_unboxed` performs
+    // `_prim_direct_read` alone, so a frozen class stays on the residual.
+    if unsafe { attr_unboxing_is_frozen(attr) } {
         return None;
     }
-    Some((w_type, version_tag, map, p.storageindex, attr))
+    Some((w_type, version_tag, map, attr))
+}
+
+/// `not self.terminator.allow_unboxing` (mapdict.py
+/// `UnboxedPlainAttribute._direct_read`); false for a boxed attribute.
+unsafe fn attr_unboxing_is_frozen(attr: MapRef) -> bool {
+    unsafe {
+        (*attr).is_unboxed_plain()
+            && !(*(*attr).as_plain().base.terminator)
+                .as_terminator()
+                .allow_unboxing
+                .get()
+    }
 }
 
 /// A class attribute that `object.__getattribute__` returns unchanged:
@@ -2539,8 +2550,7 @@ unsafe fn getattr_resolves_nowhere(
 /// `load_attr_slowpath` gates (mapdict.py) and differs only in where
 /// the map comes from — the fake carrier the dictionary erases into rather than
 /// the receiver's own header. Returns the type and its version tag alongside
-/// the fold ingredients: the carrier, its map, the `storageindex`, and the
-/// `(typ, listindex)` pair when the attribute took an unboxed transition.
+/// the carrier, its map, and the attribute node found on that map.
 ///
 /// The carrier's map holds only dictionary attributes, so a `__slots__` member
 /// — which mapdict.py would resolve through the receiver's own map — is
@@ -2557,14 +2567,7 @@ pub unsafe fn instance_dict_attr_fast_path(
     w_obj: PyObjectRef,
     w_dict: PyObjectRef,
     name: &str,
-) -> Option<(
-    PyObjectRef,
-    u64,
-    PyObjectRef,
-    MapRef,
-    usize,
-    Option<(UnboxType, usize)>,
-)> {
+) -> Option<(PyObjectRef, u64, PyObjectRef, MapRef, MapRef)> {
     // mapdict.py:1496 `w_type = map.terminator.w_cls` — the carrier's own
     // terminator is the shared fake one, so the type comes off the receiver
     // (`BaseUserClassMapdict.getclass`).
@@ -2608,32 +2611,11 @@ pub unsafe fn instance_dict_attr_fast_path(
     }
     // mapdict.py `attr = map.find_map_attr(attrname, attrkind)`.
     let attr = unsafe { find_map_attr(map, Wtf8::new(name), DICT) }?;
-    let plain = unsafe { (*attr).as_plain() };
-    // `UnboxedPlainAttribute._direct_read` migrates the instance off unboxed
-    // storage once its class has frozen unboxing; the fold performs
-    // `_prim_direct_read` alone, so a frozen class stays on the residual that
-    // still runs the migration.
-    if unsafe { (*attr).is_unboxed_plain() }
-        && !unsafe { (*plain.base.terminator).as_terminator() }
-            .allow_unboxing
-            .get()
-    {
+    // See [`load_attr_fast_path`] on a class that froze unboxing.
+    if unsafe { attr_unboxing_is_frozen(attr) } {
         return None;
     }
-    let unboxed = if unsafe { (*attr).is_unboxed_plain() } {
-        let u = unsafe { (*attr).as_unboxed_plain() };
-        Some((u.typ, u.listindex))
-    } else {
-        None
-    };
-    Some((
-        w_type,
-        version_tag,
-        carrier,
-        map,
-        plain.storageindex,
-        unboxed,
-    ))
+    Some((w_type, version_tag, carrier, map, attr))
 }
 
 /// Shared resolution for [`property_get_fast_path`] / [`property_set_fast_path`]:
@@ -3155,81 +3137,7 @@ pub unsafe fn property_set_fast_path(
     Some((w_type, version_tag, w_descr, fset))
 }
 
-/// The unboxed counterpart of [`load_attr_fast_path`].  It applies the same
-/// LOAD_ATTR resolution gates, but accepts only an `UnboxedPlainAttribute`
-/// and returns the shared longlong-list coordinates and type needed to perform
-/// `_prim_direct_read` (mapdict.py).
-///
-/// # Safety
-/// `w_obj` must be a live object.
-pub unsafe fn load_attr_unboxed_fast_path(
-    w_obj: PyObjectRef,
-    name: &str,
-) -> Option<(PyObjectRef, u64, MapRef, usize, usize, UnboxType, MapRef)> {
-    // mapdict.py:1495 `if map is not None:` — also filters non-instances.
-    let map = unsafe { mapdict_map_or_null(w_obj) };
-    if map.is_null() {
-        return None;
-    }
-    // mapdict.py:1496 `w_type = map.terminator.w_cls`.
-    let w_type = unsafe { map_terminator_w_cls(map) };
-    if w_type.is_null() {
-        return None;
-    }
-    // mapdict.py:1497-1499 — a custom `__getattribute__` handles the access;
-    // not soundly foldable to a storage read.
-    if unsafe { crate::baseobjspace::getattribute_if_not_from_object(w_type) }.is_some() {
-        return None;
-    }
-    // mapdict.py:1500-1501 `version_tag = w_type.version_tag(); if is not None:`.
-    let version_tag = unsafe { crate::baseobjspace::w_type_version_tag(w_type) };
-    if version_tag == 0 {
-        return None;
-    }
-    // `classify_attr` settles the attrkind from the type-level entry and the
-    // fold bakes that verdict.  A `MutableCell` entry is one `write_cell`
-    // rewrites in place without moving `version_tag`, so a rebind from a plain
-    // value to a data descriptor would leave the classification stale.
-    if unsafe { crate::baseobjspace::type_attr_stored_is_cell(w_type, Wtf8::new(name)) } {
-        return None;
-    }
-    // mapdict.py:1504-1524 `_pure_lookup_where_with_method_cache` + classify.
-    let w_descr = unsafe { crate::baseobjspace::lookup_in_type_where(w_type, name) };
-    let (attrkind, is_slot) = unsafe { classify_attr(w_type, w_descr, false) };
-    // mapdict.py `if attrkind != INVALID:`.
-    if attrkind == INVALID {
-        return None;
-    }
-    let attrname = if is_slot { "slot" } else { name };
-    // mapdict.py `attr = map.find_map_attr(attrname, attrkind)`.
-    let attr = unsafe { find_map_attr(map, Wtf8::new(attrname), attrkind) }?;
-    if !unsafe { (*attr).is_unboxed_plain() } {
-        return None;
-    }
-    let u = unsafe { (*attr).as_unboxed_plain() };
-    // mapdict.py — `LOAD_ATTR_caching` resolves to `attr._direct_read`,
-    // which for an unboxed attribute also migrates `obj` off unboxed storage
-    // once its class froze unboxing (`UnboxedPlainAttribute._direct_read`).
-    // The folded read performs `_prim_direct_read` alone, so leave a frozen
-    // class to the residual, whose `direct_read` still runs that migration.
-    if !unsafe { (*u.base.base.terminator).as_terminator() }
-        .allow_unboxing
-        .get()
-    {
-        return None;
-    }
-    Some((
-        w_type,
-        version_tag,
-        map,
-        u.base.storageindex,
-        u.listindex,
-        u.typ,
-        attr,
-    ))
-}
-
-/// The STORE_ATTR counterpart of [`load_attr_unboxed_fast_path`].  An
+/// The STORE_ATTR counterpart of [`load_attr_fast_path`].  An
 /// existing plain unboxed slot resolves through the same map lookup; the
 /// caller separately proves that the incoming value has the slot's unbox
 /// type before performing the in-place write (mapdict.py).
@@ -3687,7 +3595,7 @@ pub unsafe fn store_attr_add_commit(
 pub unsafe fn read_boxed_storage(w_obj: PyObjectRef, storageindex: usize) -> PyObjectRef {
     unsafe {
         let storage = pyre_object::mapdict::mapdict_typed_load_storage(w_obj);
-        let base = pyre_object::object_array::items_block_items_base(storage);
+        let base = pyre_object::object_array::items_block_items_ptr(storage);
         *base.add(storageindex)
     }
 }
@@ -3701,22 +3609,6 @@ pub unsafe fn read_boxed_storage(w_obj: PyObjectRef, storageindex: usize) -> PyO
 pub unsafe fn write_boxed_storage(w_obj: PyObjectRef, storageindex: usize, value: PyObjectRef) {
     let mut inst = unsafe { mapdict_carrier(w_obj) };
     inst._mapdict_write_storage(storageindex, value);
-}
-
-/// Read the raw longlong at an unboxed attribute's `(storageindex,
-/// listindex)`, matching `_prim_direct_read` before it boxes the value
-/// (mapdict.py).
-///
-/// # Safety
-/// `w_obj` must be a live `W_ObjectObject` whose guarded map owns the supplied
-/// unboxed storage coordinates.
-pub unsafe fn read_unboxed_storage_raw(
-    w_obj: PyObjectRef,
-    storageindex: usize,
-    listindex: usize,
-) -> i64 {
-    let slot = unsafe { read_boxed_storage(w_obj, storageindex) };
-    unsafe { unboxed_items(slot)[listindex] }
 }
 
 /// Write a raw longlong to an unboxed attribute's `(storageindex,

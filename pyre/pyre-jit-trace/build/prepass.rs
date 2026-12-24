@@ -603,16 +603,6 @@ fn real_main() {
                     "baseobjspace",
                     "setattr",
                 ]),
-                // `w_list_getitem` is `dont_look_inside`. The getitem
-                // descent looks this lock-free body up by name
-                // (`jitcode_runtime.rs list_getitem_jitcode`). The portal
-                // closure does not reach the split, so seed it like
-                // `binary_slice_values_inner`.
-                majit_translate::CallPath::from_segments([
-                    "pyre_object",
-                    "listobject",
-                    "w_list_getitem_inner",
-                ]),
                 // `W_FastListIterObject.descr_next` is residual `jit_next`.
                 // The portal never calls this split, so the descent looks the
                 // body up by this one graph key.
@@ -819,15 +809,6 @@ fn real_main() {
                     "pyre_object",
                     "functional",
                     "w_range_iter_step_one_next",
-                ]),
-                // BINARY_SUBSCR residualises `getitem`, so the portal may
-                // not reach `getitem_list`'s look-inside call of
-                // `w_list_getitem_inner`. The walker descends that body by
-                // name (`list_getitem_jitcode`).
-                majit_translate::CallPath::from_segments([
-                    "pyre_object",
-                    "listobject",
-                    "w_list_getitem_inner",
                 ]),
                 // BUILD_LIST residual `newlist_from_array`. The portal never
                 // calls `make_empty_list`, so the descent looks the body up

@@ -1,20 +1,18 @@
-# pyre-check: spec-folds=subscr
 # pyre-check: trace-shape=hot_index:absent=CallMayForceR
-# Hot-loop `s[i]` on an exact `str`. The subscript reaches the walker as the
-# `BinaryOp` helper's `Subscr` tag; an exact `str` receiver with an exact
-# `int` index descends `baseobjspace::getitem_str` (`descr_getitem`'s scalar
-# arm) instead of the generic `CallMayForce`, which forces virtualizables and
-# clears the heap cache across itself.
+# Hot-loop `s[i]` on an exact `str`. The walker enters the generated body of
+# `binary_value_from_tag`, which reaches `baseobjspace::getitem_str`
+# (`descr_getitem`'s scalar arm). A generic `CallMayForce` there would force
+# virtualizables and clear the heap cache across itself.
 #
 # NO throughput ceiling, deliberately. The remaining cost is the boxed code
 # point itself, which this loop discards immediately and pypy never
 # allocates at all -- `len(s[0])` and `ord(s[0])` cost the same, i.e. the
 # cost does not depend on the consumer. Virtualizing that allocation is a
-# different lever, so no ratio here would be a stable gate. The `spec-folds`
+# different lever, so no ratio here would be a stable gate. The `trace-shape`
 # line above is the gate; a ratio would only measure the allocation.
 #
-# The other legs are correctness legs for the shapes the descent must REFUSE,
-# each written so a wrongly-admitted shape is a wrong value and not a silent
+# The other legs are correctness legs for the shapes that must not read as an
+# exact ASCII `str`, each written so a wrong read is a wrong value and not a silent
 # pass:
 #
 #   * a `str` SUBCLASS may override `__getitem__`, which `baseobjspace::getitem`
