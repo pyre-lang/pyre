@@ -6154,23 +6154,18 @@ pub fn rtype_cast_instance_intrinsic(
     // `args_v[0]` index, matching the other typers in this module.
     let r_arg0 = arg_repr(hop, 0)?;
     let gcref = crate::translator::rtyper::lltypesystem::lltype::GCREF.clone();
-    // `rerased.py` `_rtype_erase`: `NoneRepr.lowleveltype is Void` yields
-    // `hop.inputconst(GCREF, nullptr(GCREF.TO))`, not `cast_opaque_ptr`
-    // of a Void. `CastObjectToPtrEntry.specialize_call` does the same
-    // for `NoneRepr` (`annlowlevel.py`).
-    if r_arg0.lowleveltype() == &LowLevelType::Void && result_lltype == gcref {
+    // `CastObjectToPtrEntry.specialize_call` (`annlowlevel.py`): a
+    // `NoneRepr` operand is `lltype.nullptr(PTR.TO)`, and `rerased.py`
+    // `_rtype_erase` yields the same for GCREF. A cast of the Void operand
+    // would define its result from no value.
+    if r_arg0.lowleveltype() == &LowLevelType::Void
+        && let LowLevelType::Ptr(dest) = &result_lltype
+    {
         hop.exception_cannot_occur()?;
-        let LowLevelType::Ptr(dest) = &gcref else {
-            return Err(TyperError::message(
-                "rtype_cast_instance_intrinsic: GCREF is not a Ptr",
-            ));
-        };
-        let null = crate::translator::rtyper::lltypesystem::lltype::nullptr(LowLevelType::from(
-            dest.TO.clone(),
-        ))
-        .map_err(TyperError::message)?;
-        let c = HighLevelOp::inputconst(&gcref, &ConstValue::LLPtr(Box::new(null)))?;
-        return Ok(Some(Hlvalue::Constant(c)));
+        return Ok(Some(Hlvalue::Constant(Constant::with_concretetype(
+            ConstValue::LLPtr(Box::new(dest._defl())),
+            result_lltype,
+        ))));
     }
     let v_ptr = hop.inputarg(&r_arg0, 0)?;
     // `TupleRepr.convert_from_to` (`rtuple.py`) returns the value
@@ -11541,6 +11536,38 @@ pub(crate) mod tests {
             ops._called_exception_is_here_or_cannot_occur,
             "rtype_cast_instance_intrinsic calls exception_cannot_occur"
         );
+    }
+
+    #[test]
+    fn rtype_cast_instance_intrinsic_void_none_to_instance_is_nullptr_const() {
+        use crate::annotator::model::s_none;
+        use crate::flowspace::model::Hlvalue;
+        use crate::translator::rtyper::rclass::{Flavor, getinstancerepr};
+
+        let hop = dummy_hop();
+        hop.rtyper
+            .initialize_exceptiondata()
+            .expect("initialize_exceptiondata");
+        let s_none = s_none();
+        let r_none = hop.rtyper.getrepr(&s_none).expect("NoneRepr");
+        hop.args_s.borrow_mut().push(s_none);
+        hop.args_r.borrow_mut().push(Some(r_none));
+        let r_inst = getinstancerepr(&hop.rtyper, None, Flavor::Gc).expect("root InstanceRepr");
+        Repr::setup(r_inst.as_ref() as &dyn Repr).expect("setup object");
+        let expected = r_inst.lowleveltype().clone();
+        *hop.r_result.borrow_mut() = Some(r_inst as Arc<dyn Repr>);
+
+        let out = rtype_cast_instance_intrinsic(&hop, &HashMap::new())
+            .expect("Void → instance")
+            .expect("nullptr constant");
+        let Hlvalue::Constant(c) = out else {
+            panic!("Void operand must be a constant, got {out:?}");
+        };
+        assert!(matches!(&c.value, ConstValue::LLPtr(ptr) if !ptr.nonzero()));
+        assert_eq!(c.concretetype, Some(expected));
+        let ops = hop.llops.borrow();
+        assert!(ops.ops.is_empty(), "no cast of a Void operand");
+        assert!(ops._called_exception_is_here_or_cannot_occur);
     }
 
     #[test]
