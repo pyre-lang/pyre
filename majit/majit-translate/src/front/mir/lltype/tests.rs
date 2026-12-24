@@ -19495,6 +19495,108 @@ fn inline_struct_field_typevar_owner_suffix_two_fnptr_leaves() {
     );
 }
 
+/// `rthread.py` `Lock._lock`: a by-value struct whose private field makes it
+/// `Opaque` in the importing crate is still an inlined Struct there
+/// (`heaptracker.py` `all_fielddescrs`), read from the defining crate's fields.
+#[test]
+fn inline_struct_field_of_an_opaque_import_expands_from_the_published_body() {
+    let layout = |size: u64, offsets: serde_json::Value| {
+        serde_json::json!([{
+            "key": "fixture-target",
+            "value": {
+                "size": size,
+                "align": 8,
+                "variant_layouts": [{"field_offsets": offsets}],
+                "repr": {"repr_algo": "Rust", "transparent": false}
+            }
+        }])
+    };
+    let native = |def_id: u64| {
+        struct_decl(
+            def_id,
+            ident_path(&["rlib", "rthread", "NativeLock"]),
+            serde_json::json!([{
+                "name": "locked",
+                "ty": {"Scalar": {"Integer": {"Unsigned": "Usize"}}},
+                "attr_info": null
+            }]),
+            false,
+        )
+    };
+    let mut lock = struct_decl(
+        1,
+        ident_path(&["rlib", "rthread", "ThreadLock"]),
+        serde_json::json!([{
+            "name": "_lock",
+            "ty": {"RawPtr": [{"Adt": {"id": 0, "generics": {"types": []}}}, "Mut"]},
+            "attr_info": null
+        }]),
+        false,
+    );
+    lock["layout"] = layout(8, serde_json::json!([0]));
+    let defining = llbc_with_types("rlib", vec![native(0), lock.clone()], vec![]);
+    let rows = crate::front::mir::harvest_published_structs(&defining);
+
+    let mut import = lock;
+    import["kind"] = serde_json::json!("Opaque");
+    let mut owner = struct_decl(
+        2,
+        ident_path(&["interp", "thread", "W_Lock"]),
+        serde_json::json!([
+            {
+                "name": "ob_header",
+                "ty": {"Scalar": {"Integer": {"Unsigned": "Usize"}}},
+                "attr_info": null
+            },
+            {
+                "name": "lock",
+                "ty": {"Adt": {"id": 1, "generics": {"types": []}}},
+                "attr_info": null
+            }
+        ]),
+        false,
+    );
+    owner["layout"] = layout(16, serde_json::json!([0, 8]));
+
+    // The pointee of a private field need not be declared by the importer.
+    for pointee_is_declared in [true, false] {
+        // A type id is its index in `type_decls`.
+        let pointee = if pointee_is_declared {
+            native(0)
+        } else {
+            serde_json::Value::Null
+        };
+        let decls = vec![pointee, import.clone(), owner.clone()];
+        let mut llbc = llbc_with_types("interp", decls, vec![]);
+        crate::front::mir::apply_published_structs(&mut llbc, &rows);
+        let gc_struct_ids = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
+        let raw_alloc = std::collections::HashSet::<String>::new();
+        let shape = super::expand_inline_field(
+            &llbc,
+            no_tombstoned_leaves(),
+            &gc_struct_ids,
+            &raw_alloc,
+            &[],
+            "W_Lock",
+            "lock",
+            None,
+        );
+        let crate::model::InlineFieldShape::Inline(expansion) = shape else {
+            panic!("pointee_is_declared={pointee_is_declared}: not inlined");
+        };
+        let leaves: Vec<_> = expansion
+            .leaves
+            .iter()
+            .map(|leaf| (leaf.field.name.as_str(), leaf.offset, leaf.size))
+            .collect();
+        assert_eq!(
+            (expansion.offset, leaves),
+            (8, vec![("_lock", 0, 8)]),
+            "pointee_is_declared={pointee_is_declared}"
+        );
+    }
+}
+
 /// `lltype.Ptr` / `heaptracker.all_fielddescrs` treat a pointer field as
 /// one word; the pointee's type arguments do not make it an inlined Struct.
 #[test]

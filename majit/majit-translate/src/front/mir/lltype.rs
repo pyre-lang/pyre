@@ -19940,8 +19940,15 @@ pub(in crate::front::mir) fn gc_ref_pointer(
         if matches!(decl.kind, TypeDeclKind::Opaque) {
             return false;
         }
-        // Published copy whose layout did not keep `repr.transparent`:
-        // the copied field list is the handle.
+        // The import's own layout says whether the struct is a handle. A
+        // recorded `transparent: false` is an ordinary one-field Struct,
+        // as it is in the defining crate (`lltype.py` `Struct`), not the
+        // pointer it contains.
+        if decl.has_recorded_repr() && !decl.is_repr_transparent() {
+            return false;
+        }
+        // Published copy without a recorded `repr`: the copied field list
+        // is the handle.
         let TypeDeclKind::Struct(fields) = &decl.kind else {
             return false;
         };
