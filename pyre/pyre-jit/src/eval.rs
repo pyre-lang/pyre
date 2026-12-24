@@ -23226,6 +23226,9 @@ mod tests {
         let _test_gil = crate::TestGilGuard::acquire();
         pyre_interpreter::typedef::init_typeobjects();
         pyre_interpreter::test_hooks::install_hash_hook();
+        // `OperationError(w_MemoryError, w_None)` reads the exception classes
+        // the builtins module registers.
+        let _ctx = pyre_interpreter::PyExecutionContext::default();
         let carrier = memory_error_carrier_for_raise();
         let singleton = pyre_object::interp_exceptions::memory_error_singleton();
         let err = portal_error_from_exc_ref(carrier as i64).expect("a live exception word");
