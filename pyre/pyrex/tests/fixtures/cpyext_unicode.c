@@ -167,13 +167,45 @@ static PyObject *u_rejects(PyObject *self, PyObject *arg)
         PyErr_SetString(PyExc_SystemError, "PyUnicode_New accepted a negative size");
         return NULL;
     }
-    PyErr_Clear();
+    PyObject *size = pending();
     if (PyUnicode_New(1, 0x110000) != NULL || !PyErr_Occurred()) {
+        Py_XDECREF(size);
         PyErr_SetString(PyExc_SystemError, "PyUnicode_New accepted maxchar past U+10FFFF");
         return NULL;
     }
-    PyErr_Clear();
-    Py_RETURN_TRUE;
+    PyObject *maxchar = pending();
+    Py_ssize_t length = 0;
+    if (PyUnicode_AsUTF8AndSize(arg, &length) != NULL || length != -1) {
+        Py_XDECREF(size);
+        Py_XDECREF(maxchar);
+        PyErr_SetString(PyExc_SystemError, "AsUTF8AndSize accepted something that is not a string");
+        return NULL;
+    }
+    return Py_BuildValue("(NNN)", size, maxchar, pending());
+}
+
+/* A string being filled that something else already names, and one of a type
+   derived from `str`: neither is the caller's to write. */
+static PyObject *u_write_shared(PyObject *self, PyObject *derived)
+{
+    (void)self;
+    PyObject *text = PyUnicode_New(1, 0x7f);
+    if (text == NULL) {
+        return NULL;
+    }
+    PyObject *second = Py_NewRef(text);
+    int written = PyUnicode_WriteChar(text, 0, 'x');
+    PyObject *shared = pending();
+    Py_DECREF(second);
+    if (written != -1 || PyUnicode_WriteChar(text, 0, 'x') != 0) {
+        Py_DECREF(text);
+        Py_XDECREF(shared);
+        PyErr_SetString(PyExc_SystemError, "the second reference did not decide the write");
+        return NULL;
+    }
+    Py_DECREF(text);
+    PyUnicode_WriteChar(derived, 0, 'x');
+    return Py_BuildValue("(NN)", shared, pending());
 }
 
 /* The width is fixed when the string is made, so a write of a code point
@@ -265,12 +297,12 @@ static PyObject *u_from_nothing(PyObject *self, PyObject *arg)
     return Py_BuildValue("(NN)", rows, pending());
 }
 
-/* An empty string still allocates, and reads back as ''. */
+/* An empty string whatever the widest code point asked for. */
 static PyObject *u_empty(PyObject *self, PyObject *arg)
 {
     (void)self;
     (void)arg;
-    return PyUnicode_New(0, 0);
+    return PyUnicode_New(0, 0x110000);
 }
 
 /* `size` copies of `fill`, written through the canonical representation. */
@@ -365,6 +397,13 @@ static PyObject *u_view(PyObject *self, PyObject *arg)
         PyErr_SetString(PyExc_SystemError, "the fields and the calls do not agree");
         return NULL;
     }
+    /* The one-byte form of an ASCII string is named by both fields. */
+    PyCompactUnicodeObject *wide = (PyCompactUnicodeObject *)arg;
+    if (PyUnicode_IS_ASCII(arg) && !PyUnicode_IS_COMPACT(arg)
+        && ((void *)wide->utf8 != data || wide->utf8_length != length)) {
+        PyErr_SetString(PyExc_SystemError, "utf8 does not name the ASCII code points");
+        return NULL;
+    }
     Py_ssize_t size = -1;
     const char *utf8 = PyUnicode_AsUTF8AndSize(arg, &size);
     if (utf8 == NULL) {
@@ -455,7 +494,6 @@ static Py_UCS4 dying_first;
 
 static void dying_dealloc(PyObject *self)
 {
-    PyTypeObject *tp = Py_TYPE(self);
     Py_ssize_t size = 0;
     const char *utf8 = PyUnicode_AsUTF8AndSize(self, &size);
     dying_size = -1;
@@ -466,7 +504,7 @@ static void dying_dealloc(PyObject *self)
         dying_size = size;
     }
     dying_first = PyUnicode_GET_LENGTH(self) == 0 ? 0 : PyUnicode_READ_CHAR(self, 0);
-    tp->tp_free(self);
+    PyUnicode_Type.tp_dealloc(self);
 }
 
 static PyType_Slot dying_slots[] = {
@@ -487,6 +525,67 @@ static PyObject *u_dying_type(PyObject *self, PyObject *unused)
 {
     (void)self; (void)unused;
     return PyType_FromSpec(&dying_spec);
+}
+
+/* A type derived from `str` with items after its structure, whose deallocator
+   releases the code points itself and ends in `tp_free`. */
+static void owning_dealloc(PyObject *self)
+{
+    PyTypeObject *tp = Py_TYPE(self);
+    PyMem_Free(((PyUnicodeObject *)self)->data.any);
+    tp->tp_free(self);
+}
+
+static PyType_Slot owning_slots[] = {
+    {Py_tp_base, (void *)&PyUnicode_Type},
+    {Py_tp_dealloc, (void *)owning_dealloc},
+    {0, NULL},
+};
+
+static PyType_Spec owning_spec = {
+    "cpyext_unicode.OwningStr",
+    sizeof(PyUnicodeObject),
+    sizeof(double),
+    Py_TPFLAGS_DEFAULT,
+    owning_slots,
+};
+
+static PyObject *u_owning(PyObject *self, PyObject *arg)
+{
+    (void)self;
+    Py_ssize_t nitems = PyLong_AsSsize_t(arg);
+    PyTypeObject *tp = (PyTypeObject *)PyType_FromSpec(&owning_spec);
+    if (tp == NULL) {
+        return NULL;
+    }
+    PyObject *out = tp->tp_alloc(tp, nitems);
+    char *data = PyMem_Malloc(3);
+    if (out == NULL || data == NULL) {
+        Py_XDECREF(out);
+        PyMem_Free(data);
+        Py_DECREF(tp);
+        return PyErr_NoMemory();
+    }
+    Py_ssize_t counted = Py_SIZE(out);
+    double *items = (double *)((char *)out + tp->tp_basicsize);
+    int zeroed = 1;
+    for (Py_ssize_t index = 0; index < nitems; index++) {
+        zeroed = zeroed && items[index] == 0.0;
+        items[index] = (double)index + 0.5;
+    }
+    memcpy(data, "ab", 3);
+    ((PyUnicodeObject *)out)->data.any = data;
+    ((PyASCIIObject *)out)->length = 2;
+    ((PyASCIIObject *)out)->state.kind = PyUnicode_1BYTE_KIND;
+    ((PyASCIIObject *)out)->state.ascii = 1;
+    PyObject *text = PyObject_Str(out);
+    int kept = 1;
+    for (Py_ssize_t index = 0; index < nitems; index++) {
+        kept = kept && items[index] == (double)index + 0.5;
+    }
+    Py_DECREF(out);
+    Py_DECREF(tp);
+    return Py_BuildValue("(nNii)", counted, text, zeroed, kept);
 }
 
 /* `(utf8, first code point)`, taken so the next one is told apart. */
@@ -511,7 +610,12 @@ static PyObject *u_unread(PyObject *self, PyObject *unused)
         if (out == NULL) {
             return NULL;
         }
+        unsigned int compact = PyUnicode_IS_COMPACT(out);
         Py_DECREF(out);
+        if (!compact) {
+            PyErr_SetString(PyExc_SystemError, "a new string is not compact");
+            return NULL;
+        }
     }
     if (PyUnicode_New(PY_SSIZE_T_MAX, 0x10ffff) != NULL
         || !PyErr_ExceptionMatches(PyExc_MemoryError)) {
@@ -528,6 +632,7 @@ static PyMethodDef methods[] = {
     {"alloc", u_alloc, METH_VARARGS, "tp_alloc of a str"},
     {"dying_type", u_dying_type, METH_NOARGS, "a str subtype that reads itself as it dies"},
     {"dying_seen", u_dying_seen, METH_NOARGS, "what the last deallocator read"},
+    {"owning", u_owning, METH_O, "a str subtype with items that frees its own code points"},
     {"unread", u_unread, METH_NOARGS, "strings dropped before they are values"},
     {"pairs", u_pairs, METH_NOARGS, "a new string as a dict key and value"},
     {"join", u_join, METH_O, "a new string as the right operand of +"},
@@ -536,10 +641,11 @@ static PyMethodDef methods[] = {
     {"first_point", u_first_point, METH_O, "the first code point, read through the typed data"},
     {"reverse", u_reverse, METH_O, "reverse through PyUnicode_ReadChar/WriteChar"},
     {"out_of_range", u_out_of_range, METH_NOARGS, "the index checks of the char accessors"},
-    {"rejects", u_rejects, METH_NOARGS, "the argument checks of PyUnicode_New"},
-    {"empty", u_empty, METH_NOARGS, "PyUnicode_New(0, 0)"},
+    {"rejects", u_rejects, METH_O, "what PyUnicode_New and PyUnicode_AsUTF8AndSize refuse"},
+    {"empty", u_empty, METH_NOARGS, "PyUnicode_New(0, 0x110000)"},
     {"new_and_write", u_new_and_write, METH_VARARGS, "PyUnicode_New then PyUnicode_WriteChar"},
     {"write_used", u_write_used, METH_O, "PyUnicode_WriteChar on a string in use"},
+    {"write_shared", u_write_shared, METH_O, "PyUnicode_WriteChar on a string not its own"},
     {"not_a_string", u_not_a_string, METH_O, "the type checks of the char accessors"},
     {"from_nothing", u_from_nothing, METH_NOARGS, "the builders handed a count of nothing"},
     {NULL, NULL, 0, NULL},

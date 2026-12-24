@@ -801,7 +801,6 @@ unsafe fn dealloc(raw: *mut CPyObject) {
     super::sliceobject::forget_block(raw);
     super::methodobject::forget_block(raw);
     super::cdatetime::forget_block(raw);
-    let text_buffers = super::unicodeobject::buffers(raw);
     let block = block_at(address);
     let returned = if let Some(tp_dealloc) = unsafe { super::typeobject::tp_dealloc_of(raw) } {
         let call: unsafe extern "C" fn(*mut CPyObject) = unsafe { std::mem::transmute(tp_dealloc) };
@@ -832,7 +831,6 @@ unsafe fn dealloc(raw: *mut CPyObject) {
         super::gc::track(raw);
         return;
     }
-    unsafe { super::unicodeobject::free_buffers(text_buffers) };
     if !returned {
         unsafe { free_block(raw) };
     } else {

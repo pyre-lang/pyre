@@ -266,6 +266,7 @@ pub(super) fn realize_pending(raw: *mut CPyObject) {
     if w_obj.is_null() {
         // No memory for the object: the block is as it was.
         sstate.store(SSTATE_NOT_INTERNED, Ordering::Release);
+        unsafe { super::pyerrors::PyErr_NoMemory() };
         return;
     }
     unsafe { (*py_str).ob_shash = crate::builtins::hash_buffer(data) as isize };

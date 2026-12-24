@@ -62,7 +62,12 @@ assert u.shape(u.join('ab')) == (4, 0, 0x10ffff, 4)
 # ── an empty allocation, and the argument checks ───────────────────────
 assert u.empty() == ''
 assert u.out_of_range() is True
-assert u.rejects() is True
+refused = ('TypeError', 'bad argument type for built-in operation')
+assert u.rejects(b'abc') == (
+    ('SystemError', 'Negative size passed to PyUnicode_New'),
+    ('SystemError', 'invalid maximum character passed to PyUnicode_New'),
+    refused,
+), u.rejects(b'abc')
 
 try:
     u.escape(b'bytes')
@@ -92,7 +97,6 @@ for maxchar, value in [
         raise AssertionError(f'wrote {value:#x} into a string of {maxchar:#x}')
 
 # ── neither accessor takes anything but a string ───────────────────────
-refused = ('TypeError', 'bad argument type for built-in operation')
 assert u.not_a_string(b'abc') == (refused, refused), u.not_a_string(b'abc')
 # A string the interpreter holds is not written to behind its back.
 for used in ('abc', 'h\xe9ld', '\u3053\u3093'):
@@ -105,6 +109,10 @@ for used in ('abc', 'h\xe9ld', '\u3053\u3093'):
         raise AssertionError('a string in use was written to')
     assert list(used) == before and u.view(used)[2] == [ord(c) for c in before]
 assert u.not_a_string(3) == (refused, refused)
+class Derived(str):
+    pass
+assert u.write_shared(Derived('abc')) == (
+    ('SystemError', 'Cannot modify a string currently used'), refused)
 
 # ── a count of nothing names no buffer, but the kind is still checked ───
 rows, refused_kind = u.from_nothing()
@@ -171,5 +179,7 @@ for text in ('payload', 'p\xe9y', '\u3053\u3093'):
         gc.collect()
     assert u.dying_seen() == (text.encode(), ord(text[0])), text
 u.unread()
+for nitems in (0, 1, 5, 4000):
+    assert u.owning(nitems) == (nitems, 'ab', 1, 1), nitems
 
 print('cpyext-unicode-ok')

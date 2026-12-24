@@ -77,17 +77,6 @@ fn from_utf8_bytes(bytes: &[u8]) -> *mut CPyObject {
     }
 }
 
-fn text_argument(object: *mut CPyObject, function: &str) -> Option<pyre_object::PyObjectRef> {
-    let value = argument(object)?;
-    if !unsafe { pyre_object::unicodeobject::is_str(value) } {
-        super::pyerrors::set_pending_error(crate::PyError::type_error(format!(
-            "{function}(): str expected"
-        )));
-        return None;
-    }
-    Some(value)
-}
-
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PyUnicode_AsUTF8(object: *mut CPyObject) -> *const c_char {
     unsafe { PyUnicode_AsUTF8AndSize(object, std::ptr::null_mut()) }
@@ -105,8 +94,8 @@ pub unsafe extern "C" fn PyUnicode_AsUTF8AndSize(
         pointer
     };
     let Some(text) = canonical(object) else {
-        let _ = text_argument(object, "PyUnicode_AsUTF8");
-        return std::ptr::null();
+        unsafe { super::pyerrors::PyErr_BadArgument() };
+        return answer(std::ptr::null(), -1);
     };
     if text.ascii {
         return answer(text.data as *const c_char, text.length as isize);
@@ -115,8 +104,8 @@ pub unsafe extern "C" fn PyUnicode_AsUTF8AndSize(
     if !utf8.is_null() {
         return answer(utf8, unsafe { utf8_length(object) });
     }
-    let Some(value) = text_argument(object, "PyUnicode_AsUTF8") else {
-        return std::ptr::null();
+    let Some(value) = argument(object) else {
+        return answer(std::ptr::null(), -1);
     };
     // The interpreter buffer is WTF-8, so a lone surrogate has to be refused
     // here rather than handed to C as invalid UTF-8.
@@ -141,7 +130,7 @@ pub unsafe extern "C" fn PyUnicode_GetLength(object: *mut CPyObject) -> isize {
     match canonical(object) {
         Some(text) => text.length as isize,
         None => {
-            let _ = text_argument(object, "PyUnicode_GetLength");
+            unsafe { super::pyerrors::PyErr_BadArgument() };
             -1
         }
     }
@@ -198,7 +187,7 @@ pub struct CPyCompactUnicodeObject {
     pub base: CPyASCIIObject,
     pub utf8_length: isize,
     /// The UTF-8 form, NUL-terminated, once something has asked for it.  An
-    /// ASCII string has none: its code points are that form.
+    /// ASCII string has it from the start: it is the buffer `data` names.
     pub utf8: *mut c_char,
 }
 
@@ -239,7 +228,8 @@ fn struct_size(ob_type: *mut CPyTypeObject) -> usize {
 /// `unicodeobject.py unicode_alloc`.
 ///
 /// An exact `str` has room for its code points at one byte each, which is the
-/// form [`attach`] stores in the block.  A subclass never uses it.
+/// form [`attach`] stores in the block.  A subclass never uses it, and has room
+/// for one item of the width it declares.
 pub(super) fn mirror_size(w_obj: PyObjectRef, ob_type: *mut CPyTypeObject) -> Option<usize> {
     if !unsafe { pyre_object::unicodeobject::is_str(w_obj) } {
         return None;
@@ -247,7 +237,8 @@ pub(super) fn mirror_size(w_obj: PyObjectRef, ob_type: *mut CPyTypeObject) -> Op
     let size = struct_size(ob_type);
     match is_exact_str_type(ob_type) {
         true => size.checked_add(unsafe { pyre_object::w_str_len(w_obj) } + 1),
-        false => Some(size),
+        // `BaseCpyTypedescr.allocate(typedescr, space, w_type, 1)`.
+        false => size.checked_add(unsafe { (*ob_type).tp_itemsize }.max(0) as usize),
     }
 }
 
@@ -380,40 +371,32 @@ unsafe fn set_utf8(raw: *mut CPyObject, copy: *mut c_char, length: isize) -> *co
     }
 }
 
-/// The buffers a mirror points at, for [`free_buffers`] once its `tp_dealloc`
-/// has returned: a deallocator may read the string it is taking down, and may
-/// free the block these are named in.
-pub(super) fn buffers(raw: *mut CPyObject) -> [*mut c_void; 2] {
-    if !is_str_mirror(raw) {
-        return [std::ptr::null_mut(); 2];
-    }
-    unsafe {
-        let state = &raw const (*(raw as *mut CPyASCIIObject)).state;
-        let compact = (*state).compact != 0;
-        if compact && (*state).ascii != 0 {
-            return [std::ptr::null_mut(); 2];
-        }
-        let data = match compact {
-            true => std::ptr::null_mut(),
-            false => (*(raw as *mut CPyUnicodeObject)).data,
-        };
-        let utf8 = utf8_slot(raw).load(Ordering::Acquire) as *mut c_void;
-        // `has_utf8_memory`: an ASCII string may name its code points as both.
-        match std::ptr::eq(utf8, data) {
-            true => [data, std::ptr::null_mut()],
-            false => [data, utf8],
-        }
-    }
-}
-
-/// `unicodeobject.py unicode_dealloc`, past the block itself.
+/// `unicodeobject.py unicode_dealloc` -- the `tp_dealloc` of `str`, which the
+/// types derived from it inherit or end their own in.
 ///
-/// # Safety
-/// `buffers` must be what [`buffers`] answered for a mirror that is gone.
-pub(super) unsafe fn free_buffers(buffers: [*mut c_void; 2]) {
-    for buffer in buffers {
-        unsafe { super::pymem::PyMem_Free(buffer) };
+/// The buffers go here and not around the call of whatever `tp_dealloc` the
+/// type has: one written in C may have released what it put in these fields and
+/// end in `tp_free`.
+pub(super) unsafe extern "C" fn unicode_dealloc(object: *mut CPyObject) {
+    if is_str_mirror(object) {
+        unsafe {
+            let state = &raw const (*(object as *mut CPyASCIIObject)).state;
+            let compact = (*state).compact != 0;
+            // The block of a compact ASCII string ends before the fields below.
+            if !(compact && (*state).ascii != 0) {
+                let data = get_data(object) as *mut c_void;
+                let utf8 = utf8_slot(object).load(Ordering::Acquire) as *mut c_void;
+                // `has_utf8_memory`: the two name one buffer when it is ASCII.
+                if !std::ptr::eq(utf8, data) {
+                    super::pymem::PyMem_Free(utf8);
+                }
+                if !compact {
+                    super::pymem::PyMem_Free(data);
+                }
+            }
+        }
     }
+    unsafe { super::typeobject::object_dealloc(object) };
 }
 
 /// The widest code point `kind` can hold, and the kind a code point needs.
@@ -486,6 +469,10 @@ pub(super) fn attach(raw: *mut CPyObject, w_obj: PyObjectRef) {
                 );
             }
             (*object).data = buffer;
+            if ascii {
+                (*object).base.utf8 = buffer.cast();
+                (*object).base.utf8_length = length as isize;
+            }
         }
     }
     let data = unsafe { std::slice::from_raw_parts_mut(get_data(raw), bytes) };
@@ -572,8 +559,19 @@ pub(super) fn allocate(ob_type: *mut CPyTypeObject, points: usize) -> *mut CPyOb
 /// crosses back into the interpreter.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PyUnicode_New(size: isize, maxchar: Py_UCS4) -> *mut CPyObject {
-    if size < 0 || maxchar > 0x10ffff {
-        unsafe { super::pyerrors::PyErr_BadInternalCall() };
+    if size == 0 {
+        return from_utf8_bytes(b"");
+    }
+    let refused = match (maxchar > 0x10ffff, size < 0) {
+        (true, _) => Some("invalid maximum character passed to PyUnicode_New"),
+        (_, true) => Some("Negative size passed to PyUnicode_New"),
+        _ => None,
+    };
+    if let Some(message) = refused {
+        super::pyerrors::set_pending_error(crate::PyError::new(
+            crate::PyErrorKind::SystemError,
+            message,
+        ));
         return std::ptr::null_mut();
     }
     let kind = kind_for(maxchar);
@@ -592,6 +590,10 @@ pub unsafe extern "C" fn PyUnicode_New(size: isize, maxchar: Py_UCS4) -> *mut CP
         let object = raw as *mut CPyASCIIObject;
         (*object).length = size;
         (*object).state.kind = kind as u8;
+        // `unicodeobject.py PyUnicode_New` makes the two wider kinds
+        // non-compact and points `data` past the structure;
+        // `Objects/unicodeobject.c PyUnicode_New` makes every kind compact, and
+        // `PyUnicode_IS_COMPACT` is what tells the two apart.
         (*object).state.compact = 1;
         (*object).state.ascii = (maxchar < 0x80) as u8;
     }
@@ -629,9 +631,18 @@ pub(super) fn realize_pending(raw: *mut CPyObject) {
         let empty = new_buffer(&[], unit_size(text.kind));
         if empty.is_null() {
             state.store(pyobject::UNREALIZED, Ordering::Release);
+            unsafe { super::pyerrors::PyErr_NoMemory() };
             return;
         }
-        unsafe { (*(raw as *mut CPyUnicodeObject)).data = empty as *mut c_void };
+        let object = raw as *mut CPyUnicodeObject;
+        unsafe {
+            (*object).base.base.length = 0;
+            (*object).data = empty as *mut c_void;
+            if text.ascii {
+                (*object).base.utf8 = empty as *mut c_char;
+                (*object).base.utf8_length = 0;
+            }
+        }
     }
     let data =
         unsafe { std::slice::from_raw_parts(text.data, unit_size(text.kind) * (text.length + 1)) };
@@ -648,6 +659,7 @@ pub(super) fn realize_pending(raw: *mut CPyObject) {
     if w_obj.is_null() {
         // No memory for the object: the block is as it was.
         state.store(pyobject::UNREALIZED, Ordering::Release);
+        unsafe { super::pyerrors::PyErr_NoMemory() };
         return;
     }
     let refcnt = unsafe { (*raw).ob_refcnt };
@@ -749,9 +761,12 @@ pub unsafe extern "C" fn PyUnicode_WriteChar(
     index: isize,
     value: Py_UCS4,
 ) -> c_int {
-    let Some(text) = canonical(object) else {
-        unsafe { super::pyerrors::PyErr_BadArgument() };
-        return -1;
+    let text = match canonical(object) {
+        Some(text) if is_exact_str_type(unsafe { (*object).ob_type }) => text,
+        _ => {
+            unsafe { super::pyerrors::PyErr_BadArgument() };
+            return -1;
+        }
     };
     if index < 0 || index as usize >= text.length {
         super::pyerrors::set_pending_error(crate::PyError::new(
@@ -760,9 +775,11 @@ pub unsafe extern "C" fn PyUnicode_WriteChar(
         ));
         return -1;
     }
-    // The interpreter object has its own copy by then, which a write here would
-    // not reach.
-    if realized(object).load(Ordering::Acquire) != pyobject::UNREALIZED {
+    // An interpreter object has its own copy, which a write here would not
+    // reach; and a second reference is somebody else's string.
+    if realized(object).load(Ordering::Acquire) != pyobject::UNREALIZED
+        || unsafe { (*object).ob_refcnt } != 1
+    {
         super::pyerrors::set_pending_error(crate::PyError::new(
             crate::PyErrorKind::SystemError,
             "Cannot modify a string currently used",

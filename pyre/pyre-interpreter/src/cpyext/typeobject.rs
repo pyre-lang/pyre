@@ -818,7 +818,10 @@ pub(super) fn describe_interpreter_type(mirror: *mut CPyTypeObject, w_type: PyOb
         // builds.  A deallocator written for a type derived from a builtin
         // ends in its base's, and a null slot there is a call through address
         // zero rather than a field merely left unset.
-        (*mirror).tp_dealloc = object_dealloc as *const c_void;
+        (*mirror).tp_dealloc = match super::unicodeobject::basicsize(w_type) {
+            0 => object_dealloc as *const c_void,
+            _ => super::unicodeobject::unicode_dealloc as *const c_void,
+        };
     }
     // `finish_type_1`'s `c_tp_bases` and `finish_type_2`'s `c_tp_mro` -- the
     // two fields a reader walks a type's ancestry with from C.  Cython's
@@ -7341,9 +7344,19 @@ pub unsafe extern "C" fn PyType_GenericAlloc(
     }
     if super::unicodeobject::is_str_type(tp) {
         // So is a `str`'s value, which the caller puts in the block's fields.
-        let raw = super::unicodeobject::allocate(tp, 0);
+        // The items a type derived from it declares are its own; there is one
+        // more of them than asked for, as `object.c _generic_alloc` has it.
+        let itemsize = unsafe { (*tp).tp_itemsize }.max(0) as usize;
+        let raw = (nitems.max(0) as usize + 1)
+            .checked_mul(itemsize)
+            .map_or(std::ptr::null_mut(), |items| {
+                super::unicodeobject::allocate(tp, items)
+            });
         if raw.is_null() {
             return unsafe { super::pyerrors::PyErr_NoMemory() };
+        }
+        if itemsize != 0 {
+            unsafe { (*(raw as *mut CPyVarObject)).ob_size = nitems };
         }
         return raw;
     }
@@ -7430,7 +7443,7 @@ pub unsafe extern "C" fn PyObject_GC_Del(object: *mut std::ffi::c_void) {
 /// object this block is linked to rather than anything the block owns; the
 /// reference the block holds in its type is released by `pyobject::dealloc`
 /// once this returns, which is where upstream's trailing `Py_DECREF(pto)` went.
-unsafe extern "C" fn object_dealloc(object: *mut CPyObject) {
+pub(super) unsafe extern "C" fn object_dealloc(object: *mut CPyObject) {
     if object.is_null() {
         return;
     }

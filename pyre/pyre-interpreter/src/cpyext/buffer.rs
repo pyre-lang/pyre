@@ -675,8 +675,10 @@ fn contiguity_refusal(
 /// types derived from it inherit: the payload of the mirror's own block, so the
 /// address is good for as long as the object is.
 ///
-/// The length is the payload's.  `space.len_w` would run a subclass's
-/// `__len__`, whose answer need not be how much there is to read.
+/// The length is the payload's, as `Objects/bytesobject.c
+/// bytes_buffer_getbuffer` has it.  `slotdefs.py` asks `space.len_w`, which
+/// runs a subclass's `__len__`, whose answer need not be how much there is to
+/// read.
 pub(super) unsafe extern "C" fn bytes_getbuffer(
     object: *mut CPyObject,
     view: *mut CPyBuffer,
@@ -983,7 +985,8 @@ unsafe fn fill_info(
     }
     unsafe {
         (*view).buf = buf;
-        (*view).obj = pyobject::make_ref(pyobject::from_ref(object));
+        pyobject::incref(object);
+        (*view).obj = object;
         (*view).len = length;
         (*view).itemsize = 1;
         (*view).readonly = readonly;
