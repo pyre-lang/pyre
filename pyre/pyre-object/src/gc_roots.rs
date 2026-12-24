@@ -352,6 +352,7 @@ fn safepoint_free_window() -> Option<(usize, usize, bool)> {
 
 /// The live word for `root` against a window the caller already read.
 #[inline(always)]
+#[majit_macros::no_random_effects_on_gcobjs]
 fn current_in_window(root: PyObjectRef, (start, end, tagged): (usize, usize, bool)) -> PyObjectRef {
     majit_gc::gc_current_object_address_in_window(root as usize, start, end, tagged) as PyObjectRef
 }
@@ -365,6 +366,7 @@ fn current_in_window(root: PyObjectRef, (start, end, tagged): (usize, usize, boo
 /// Answers whether any slot in the run named a forwarding stub, so a caller
 /// holding a native copy of the same words knows whether it owes a reload.
 #[inline]
+#[majit_macros::no_random_effects_on_gcobjs]
 fn normalize_published_run(stack: &RootStack, base: usize, len: usize) -> bool {
     if len == 0 {
         return false;
@@ -884,6 +886,11 @@ impl RootedOnceRef {
         self.try_register() || !crate::gc_hook::add_root_hook_installed()
     }
 
+    /// The value, built by `init` on the first call.
+    ///
+    /// What `init` builds is a prebuilt constant: it allocates and links new
+    /// objects and changes none that a trace has read.
+    #[majit_macros::no_random_effects_on_gcobjs]
     pub fn get_or_init(&self, init: impl FnOnce() -> PyObjectRef) -> PyObjectRef {
         if self.ready.load(std::sync::atomic::Ordering::Acquire) {
             let _ = self.try_register();
@@ -908,6 +915,9 @@ impl RootedOnceRef {
         value
     }
 
+    /// The value, or `None` before the first store. Reads the cell and changes
+    /// no object.
+    #[majit_macros::no_random_effects_on_gcobjs]
     pub fn get(&self) -> Option<PyObjectRef> {
         if !self.ready.load(std::sync::atomic::Ordering::Acquire) {
             return None;
@@ -1591,6 +1601,7 @@ mod test_mark_count {
 /// JIT residualises the call instead of tracing into it (`@dont_look_inside`,
 /// `rlib/jit.py`), the `pin_root` twin.
 #[majit_macros::dont_look_inside_cannot_raise]
+#[majit_macros::no_random_effects_on_gcobjs]
 pub fn mark_prebuilt_roots_dirty() {
     #[cfg(any(test, feature = "test-hooks"))]
     test_mark_count::bump();

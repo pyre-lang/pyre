@@ -4137,6 +4137,7 @@ fn _full_digits_lshift_then_or(a: &RBigInt, n: i64, b: &RBigInt) -> Result<RBigI
 }
 
 /// rbigint.py `_divmod_fast_pos`.
+#[majit_macros::no_random_effects_on_gcobjs]
 fn _divmod_fast_pos(a: &RBigInt, b: &RBigInt) -> Result<(RBigInt, RBigInt), RBigIntError> {
     let a = live_rbigint(a);
     let b = live_rbigint(b);
@@ -4731,6 +4732,9 @@ impl PartsCacheBase {
     /// Publish `expected[-1] ** 2` exactly as `_format` appends to
     /// `pcb.parts_cache`.  A competing formatter may win the append; in that
     /// case its longer snapshot is already the shared PyPy list state.
+    ///
+    /// The list is not a GC object.
+    #[majit_macros::no_random_effects_on_gcobjs]
     fn append_square(
         &self,
         expected: &std::sync::Arc<Vec<std::sync::Arc<RBigInt>>>,

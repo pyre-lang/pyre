@@ -277,6 +277,7 @@ pub fn entry_gc_ref_offsets<K: GcRefOffsets, V: GcRefOffsets>() -> Vec<usize> {
 
 /// First item of a `DICTENTRYARRAY`. Null stays null.
 #[inline(always)]
+#[majit_macros::no_random_effects_on_gcobjs]
 pub fn entries_item_ptr<K, V>(entries: *mut GcEntries<K, V>) -> *mut Entry<K, V> {
     if entries.is_null() {
         std::ptr::null_mut()
@@ -315,6 +316,7 @@ fn entries_payload_bytes<K, V>(n: usize) -> usize {
 /// `DICTENTRYARRAY` that holds a heap type's `__dict__` / `__weakref__`
 /// GetSet copies (`w_objclass`) would enter the remembered set and promote
 /// the type on every minor, so the block is never born old on purpose.
+#[majit_macros::no_random_effects_on_gcobjs]
 pub fn alloc_entries<K, V>(n: usize) -> *mut GcEntries<K, V>
 where
     (K, V): GcEntriesType,

@@ -7417,6 +7417,7 @@ fn analyze_pipeline_from_module_paths(
                     "close_stack" => call_control.mark_close_stack(path.clone()),
                     "cannot_collect" => call_control.mark_cannot_collect(path.clone()),
                     "gc_effects" => call_control.mark_external_gc_effects(path.clone()),
+                    "no_gc_effects" => call_control.mark_no_random_effects_on_gcobjs(path.clone()),
                     "funcptr_canraise_false" => {
                         call_control.mark_external_cannot_raise(path.clone())
                     }
@@ -7691,6 +7692,7 @@ fn analyze_pipeline_from_module_paths(
                 "close_stack" => call_control.mark_close_stack(path.clone()),
                 "cannot_collect" => call_control.mark_cannot_collect(path.clone()),
                 "gc_effects" => call_control.mark_external_gc_effects(path.clone()),
+                "no_gc_effects" => call_control.mark_no_random_effects_on_gcobjs(path.clone()),
                 "funcptr_canraise_false" => call_control.mark_external_cannot_raise(path.clone()),
                 _ => {}
             }

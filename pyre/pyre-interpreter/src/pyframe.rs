@@ -1739,6 +1739,7 @@ pub unsafe fn alloc_fixed_array_with_header(
 /// a refused allocation.
 #[inline(never)]
 #[majit_macros::oopspec("newlist_clear(count)")]
+#[majit_macros::no_random_effects_on_gcobjs]
 pub(crate) unsafe fn alloc_frame_locals_array_clear(count: i64) -> *mut FixedObjectArray {
     let len = count as usize;
     let payload = pyre_object::FIXED_ARRAY_ITEMS_OFFSET
@@ -1777,6 +1778,7 @@ pub(crate) unsafe fn alloc_frame_locals_array_clear(count: i64) -> *mut FixedObj
 /// `_ll_alloc_and_clear`. The dispatcher is loop-free; the NULL nursery
 /// fill lives in [`alloc_frame_locals_array_clear`].
 
+#[majit_macros::no_random_effects_on_gcobjs]
 unsafe fn alloc_frame_locals_array(
     len: usize,
     fill: pyre_object::PyObjectRef,

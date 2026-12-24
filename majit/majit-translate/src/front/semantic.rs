@@ -109,6 +109,7 @@ pub struct SemanticFunction {
     /// "close_stack" → _gctransformer_hint_close_stack_
     /// "cannot_collect" → _gctransformer_hint_cannot_collect_
     /// "gc_effects" → random_effects_on_gcobjs
+    /// "no_gc_effects" → random_effects_on_gcobjs = False
     /// "elidable" → _elidable_function_
     /// "loopinvariant" → _jit_loop_invariant_
     pub hints: Vec<String>,

@@ -1331,6 +1331,7 @@ pub fn w_code_new_with_hidden_applevel(
 /// nursery-full spill is old-gen, and that old-to-young edge is what the
 /// write barrier remembers. `walk_enrolled_code_roots` visiting the array
 /// pointer is the copy+scan of that young list.
+#[majit_macros::no_random_effects_on_gcobjs]
 unsafe fn alloc_co_consts_array(len: usize) -> *mut FixedObjectArray {
     let payload = pyre_object::FIXED_ARRAY_ITEMS_OFFSET + len * std::mem::size_of::<PyObjectRef>();
     let raw = pyre_object::gc_hook::try_gc_alloc_nursery_raw(
@@ -4910,6 +4911,7 @@ fn code_addr2line(code: &crate::CodeObject, firstlineno: i32, addrq: i64) -> i32
 
 /// Specialization rewrites the opcode byte in place (`RESUME` becomes
 /// `RESUME_CHECK`), so every read asks about the family.
+#[majit_macros::no_random_effects_on_gcobjs]
 fn base_op(code: &crate::CodeObject, index: usize) -> Option<crate::bytecode::Instruction> {
     let op = code.instructions.get(index)?.op;
     Some(op.to_base().unwrap_or(op))

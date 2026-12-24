@@ -1023,7 +1023,12 @@ pub fn ll_strhash_bytes(bytes: &[u8]) -> isize {
 pub(crate) fn _ll_strhash(s: *mut crate::unicodeobject::Utf8Str) -> isize {
     let bytes = unsafe { crate::unicodeobject::utf8_payload_bytes(s) };
     let x = ll_strhash_bytes(bytes);
-    str_hash_slot(s).store(x, std::sync::atomic::Ordering::Relaxed);
+    // Borrowed here rather than through `str_hash_slot`, so the translator
+    // sees the store as the `setfield` of `STR.hash` it is.
+    unsafe {
+        std::sync::atomic::AtomicIsize::from_ptr(std::ptr::addr_of_mut!((*s).hash))
+            .store(x, std::sync::atomic::Ordering::Relaxed);
+    }
     x
 }
 

@@ -201,6 +201,7 @@ fn entries_bytes<K>(n: usize) -> usize {
 /// (`framework.py` `push_roots` around `_ll_malloc_entries`). Access is
 /// index-based (`entry`); the array may move. Callers pin `d` and the old
 /// array before this returns.
+#[majit_macros::no_random_effects_on_gcobjs]
 fn alloc_entries<K>(n: usize) -> *mut WeakDictEntries<K> {
     let bytes = entries_bytes::<K>(n);
     let tid = weakdict_entries_gc_type_id();

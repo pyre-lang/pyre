@@ -3155,6 +3155,7 @@ fn store_residual_exc_word_fn(slot: &std::sync::atomic::AtomicPtr<()>, f: Residu
     );
 }
 
+#[majit_macros::no_random_effects_on_gcobjs]
 fn load_residual_exc_word_fn(slot: &std::sync::atomic::AtomicPtr<()>) -> Option<ResidualExcWordFn> {
     let p = slot.load(std::sync::atomic::Ordering::Acquire);
     if p.is_null() {

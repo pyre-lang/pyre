@@ -1195,6 +1195,7 @@ fn map_node_cache_attrs(
     load_cache_attrs(&node.cache_attrs)
 }
 
+#[majit_macros::no_random_effects_on_gcobjs]
 fn load_cache_attrs(
     slot: &AtomicPtr<Mutex<HashMap<(Wtf8Buf, u16), *const CachedAttributeHolder>>>,
 ) -> Option<&Mutex<HashMap<(Wtf8Buf, u16), *const CachedAttributeHolder>>> {

@@ -848,6 +848,7 @@ fn rpython_attribute_markers(attr_name: &str) -> Option<&'static [(&'static str,
         // `jit_loop_invariant`.
         "jit_may_force" => &[("_MAJIT_MAY_FORCE_", true), ("_jit_look_inside_", false)],
         "unroll_safe" => &[("_jit_unroll_safe_", true)],
+        "no_random_effects_on_gcobjs" => &[("_no_random_effects_on_gcobjs_", true)],
         _ => return None,
     })
 }
@@ -4807,6 +4808,41 @@ fn expand_jit_llop_item(opname: &str, func: &ItemFn) -> proc_macro2::TokenStream
     }
 }
 
+/// `rffi.py llexternal(random_effects_on_gcobjs=False)` for a Rust helper.
+///
+/// The translator takes a callee's effects from its graph. When the front
+/// end refuses the body there is no graph, and the call is assumed to store
+/// anywhere (`graphanalyze.py` `GraphAnalyzer.analyze`, `top_result()`).
+/// This attribute declares that the body stores no field or array item of an
+/// object the caller can already see, forces no virtualizable and
+/// invalidates no quasi-immutable field. It is for GC and runtime helpers:
+/// an allocator, a root bracket, a read of process-global host state. The
+/// translator ignores it when the body does have a graph.
+///
+/// It is not a JIT policy: the call is looked inside or residualized as if
+/// the attribute were absent.
+#[proc_macro_attribute]
+pub fn no_random_effects_on_gcobjs(_attr: TokenStream, item: TokenStream) -> TokenStream {
+    let func = parse_macro_input!(item as ItemFn);
+    expand_no_random_effects_on_gcobjs(&func).into()
+}
+
+fn expand_no_random_effects_on_gcobjs(func: &ItemFn) -> proc_macro2::TokenStream {
+    let name = "no_random_effects_on_gcobjs";
+    let (attrs, vis, sig, block) = (&func.attrs, &func.vis, &func.sig, &func.block);
+    let body_markers = rpython_attribute_body_markers(name, sig);
+    let sibling = rpython_attribute_const_for(name, sig, vis);
+    quote! {
+        #(#attrs)*
+        #vis #sig {
+            #body_markers
+            #block
+        }
+
+        #sibling
+    }
+}
+
 /// The declaration stands for the upstream callee identity
 /// (`ExtRegistryEntry._about_`); the opname names the llop its calls
 /// specialize to.
@@ -7247,6 +7283,22 @@ mod tests {
             sibling_const_names(&items)
                 .iter()
                 .any(|name| name == "oopspec_lookup_trampoline")
+        );
+    }
+
+    #[test]
+    fn no_random_effects_on_gcobjs_marks_functions_and_methods() {
+        let free = parse_fn("pub fn alloc(n: i64) -> i64 { n }");
+        let items = parse_expansion_items(expand_no_random_effects_on_gcobjs(&free));
+        let marker = "_no_random_effects_on_gcobjs_alloc";
+        assert!(fn_const_names(expansion_fn(&items, "alloc")).contains(&marker.to_string()));
+        assert!(sibling_const_names(&items).contains(&marker.to_string()));
+
+        let method = parse_fn("fn get(&self) -> u32 { 0 }");
+        let tokens = expand_no_random_effects_on_gcobjs(&method).to_string();
+        assert_eq!(
+            tokens.matches("_no_random_effects_on_gcobjs_get").count(),
+            1
         );
     }
 
