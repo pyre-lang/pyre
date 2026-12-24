@@ -1153,12 +1153,11 @@ pub fn w_exception_new_empty_extended(kind: ExcKind) -> PyObjectRef {
     w_exception_new_empty_extended_for_class(kind, PY_NULL, false)
 }
 
-/// Immortal variant for the prebuilt singletons (`memory_error_singleton` /
-/// `standard_exc_instance`): they are cached in `OnceLock<usize>` (GC-invisible)
-/// and baked into JIT constant pools as immediate pointers, so they must never
-/// be swept — keep them `malloc_typed`-immortal (stable, never reclaimed).
-pub fn w_exception_new_empty_immortal(kind: ExcKind) -> PyObjectRef {
-    w_exception_new_empty_impl(kind, true)
+/// `exceptiondata.py get_standard_ll_exc_instance`: an immortal instance of the
+/// exact class, so its typeptr is `exc_kind_to_pytype(kind)` (`rclass.py`
+/// `OBJECT.typeptr`) and a typed `catch_exception` matches it.
+fn w_exception_new_prebuilt_immortal(kind: ExcKind) -> PyObjectRef {
+    allocate_exception(kind, canonical_exc_class(kind), true, false, Some(false))
 }
 
 /// `#[dont_look_inside]` (`@jit.dont_look_inside`, `rlib/jit.py`), the
@@ -3089,13 +3088,10 @@ pub unsafe fn w_exception_set_group_exceptions_repr(obj: PyObjectRef, value: PyO
 /// neither `Send` nor `Sync` — `OnceLock<usize>` is the standard escape
 /// hatch.  The `W_BaseException` lives forever: it is cached in the
 /// GC-invisible `OnceLock` and baked into JIT constant pools, so it must
-/// stay immortal (`w_exception_new_empty_immortal`), never GC-swept.
-/// Its map is the class terminator (`mapdict.py user_setup` /
-/// `_mapdict_init_empty(w_subtype.terminator)`); the unmanaged offset
-/// table names that slot so a later collection forwards it.
+/// stay immortal (`w_exception_new_prebuilt_immortal`), never GC-swept.
 pub fn memory_error_singleton() -> PyObjectRef {
     *MEMORY_ERROR_SINGLETON
-        .get_or_init(|| w_exception_new_empty_immortal(ExcKind::MemoryError) as usize)
+        .get_or_init(|| w_exception_new_prebuilt_immortal(ExcKind::MemoryError) as usize)
         as PyObjectRef
 }
 
@@ -3211,7 +3207,7 @@ pub extern "C" fn rpyexc_raise(obj: PyObjectRef) {
 /// `exceptiontransform.py` `rpyexc_occurred`.
 ///
 /// `dont_look_inside`: the installed cell has no extractable graph
-/// (`has_hash_w_hook`). Distinct `black_box` datum so the residual
+/// (`has_hash_str_hook`). Distinct `black_box` datum so the residual
 /// fnaddr is not folded onto a sibling predicate.
 ///
 /// The installed cell is called from this body, not from a closure, so
@@ -3301,6 +3297,14 @@ pub fn publish_overflow_error() {
     }
 }
 
+/// `rbigint.divmod` / `int_divmod` / `_divrem` raise bare ZeroDivisionError
+/// (`rpython/rlib/rbigint.py`). Same publisher channel as [`publish_overflow_error`].
+pub fn publish_zero_division_error() {
+    if let Some(publish) = RESIDUAL_EXC_PUBLISHER.get() {
+        publish(standard_exc_instance(ExcKind::ZeroDivisionError) as i64);
+    }
+}
+
 static STANDARD_EXC_INSTANCES: [std::sync::OnceLock<usize>; EXC_KIND_COUNT] =
     [const { std::sync::OnceLock::new() }; EXC_KIND_COUNT];
 
@@ -3345,18 +3349,15 @@ pub fn for_each_immortal_exception_singleton(mut visit: impl FnMut(PyObjectRef))
 /// because `PyObjectRef` is neither `Send` nor `Sync`.
 pub fn standard_exc_instance(kind: ExcKind) -> PyObjectRef {
     let slot = &STANDARD_EXC_INSTANCES[kind as u8 as usize];
-    *slot.get_or_init(|| w_exception_new_empty_immortal(kind) as usize) as PyObjectRef
+    *slot.get_or_init(|| w_exception_new_prebuilt_immortal(kind) as usize) as PyObjectRef
 }
 
 /// Identify an already-materialised reusable exception instance without
 /// creating any missing singleton.
 ///
 /// `rpython/rtyper/exceptiondata.py ExceptionData.get_standard_ll_exc_instance`
-/// stores one reusable prebuilt instance on each `InstanceRepr`.  The
-/// interpreter-side `OperationError` prebuilt cache uses this read-only lookup
-/// to select the carrier paired with that exact W instance.  `get()` is
-/// required here: this predicate is also used by the MemoryError publication
-/// path, where discovering the value must never allocate.
+/// stores one reusable prebuilt instance on each `InstanceRepr`. `get()` is
+/// required here: discovering the value must never allocate.
 pub fn standard_exc_instance_kind_prebuilt(value: PyObjectRef) -> Option<ExcKind> {
     STANDARD_EXC_INSTANCES.iter().find_map(|slot| {
         slot.get()
@@ -3371,7 +3372,7 @@ static PREBUILT_EXC_WITH_MESSAGE: std::sync::Mutex<Vec<(u8, String, usize)>> =
 /// Immortal exception instance with one text argument.
 ///
 /// Empty `message` is [`standard_exc_instance`]. A repeated `(kind, message)`
-/// returns the same object. The instance (`w_exception_new_empty_immortal`),
+/// returns the same object. The instance (`w_exception_new_prebuilt_immortal`),
 /// its `args_w` `GcArray(OBJECTPTR)` (`alloc_tuple_items_block_immortal`),
 /// and the message string (`w_str_from_wtf8_immortal`) are prebuilts:
 /// `rpython/rtyper/exceptiondata.py` `get_standard_ll_exc_instance` /
@@ -3391,7 +3392,7 @@ pub fn prebuilt_exception_with_message(kind: ExcKind, message: &str) -> PyObject
     {
         return *raw as PyObjectRef;
     }
-    let exc = w_exception_new_empty_immortal(kind);
+    let exc = w_exception_new_prebuilt_immortal(kind);
     let text = crate::unicodeobject::w_str_from_wtf8_immortal(Wtf8Buf::from(message));
     let args =
         unsafe { crate::object_array::alloc_tuple_items_block_immortal(&[text]) as PyObjectRef };
@@ -3897,6 +3898,10 @@ mod tests {
             assert!(is_exception(overflow_a));
             assert_eq!(w_exception_get_kind(overflow_a), ExcKind::OverflowError);
             assert_eq!(w_exception_get_kind(zerodiv), ExcKind::ZeroDivisionError);
+            assert!(std::ptr::eq(
+                (*zerodiv).ob_type,
+                exc_kind_to_pytype(ExcKind::ZeroDivisionError)
+            ));
         }
     }
 

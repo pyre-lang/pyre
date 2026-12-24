@@ -672,9 +672,12 @@ pub fn jit_exc_class_raw() -> i64 {
     JIT_EXC_TYPE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// RPython cpu.grab_exc_value parity: read exception value from TLS.
+/// `_store_and_reset_exception` (x86/assembler.py) parity: read
+/// `pos_exc_value` and zero `pos_exception` together with `pos_exc_value`.
 pub fn jit_exc_value_raw() -> i64 {
-    JIT_EXC_VALUE.load(std::sync::atomic::Ordering::Relaxed)
+    let value = JIT_EXC_VALUE.swap(0, std::sync::atomic::Ordering::Relaxed);
+    JIT_EXC_TYPE.store(0, std::sync::atomic::Ordering::Relaxed);
+    value
 }
 
 // ── Thread-local reference access shims ──
@@ -6807,6 +6810,23 @@ fn spill_guard_fail_args(
     }
 }
 
+// `FrameManager.bind`: one box per frame location.
+fn unbind_slot_aliases(
+    synced_ref_vars: &mut IndexSet<u32>,
+    ref_root_slots: &[(u32, usize)],
+    var_idx: u32,
+) {
+    let Some((_, slot)) = ref_root_slots.iter().find(|(idx, _)| *idx == var_idx) else {
+        return;
+    };
+    let slot = *slot;
+    for &(other, other_slot) in ref_root_slots {
+        if other != var_idx && other_slot == slot {
+            synced_ref_vars.swap_remove(&other);
+        }
+    }
+}
+
 /// assembler.py _push_all_regs_to_frame:
 /// Save all defined GC ref variables to jf_frame slots before a call
 /// that may trigger GC. The per-call gcmap (from get_gcmap) tells the
@@ -6817,13 +6837,17 @@ fn spill_ref_roots(
     jf_ptr: CValue,
     ref_root_slots: &[(u32, usize)],
     defined_ref_vars: &IndexSet<u32>,
+    synced_ref_vars: &mut IndexSet<u32>,
     stale_ref_vars: &IndexSet<u32>,
     demoted_failarg_slots: &IndexMap<u32, i32>,
     ref_root_base_ofs: i32,
 ) {
     let mut pairs = Vec::new();
     for &(var_idx, slot) in ref_root_slots {
-        if !defined_ref_vars.contains(&var_idx) || stale_ref_vars.contains(&var_idx) {
+        if !defined_ref_vars.contains(&var_idx)
+            || synced_ref_vars.contains(&var_idx)
+            || stale_ref_vars.contains(&var_idx)
+        {
             continue;
         }
         // A demoted (frame-resident) loop-invariant ref has no loop-body SSA
@@ -6837,6 +6861,7 @@ fn spill_ref_roots(
         let offset = ref_root_base_ofs + (slot as i32) * 8;
         let val = builder.use_var(var(opref_vars, var_idx));
         pairs.push((offset, val));
+        unbind_slot_aliases(synced_ref_vars, ref_root_slots, var_idx);
     }
     emit_sorted_frame_stores(builder, jf_ptr, pairs);
 }
@@ -6852,6 +6877,7 @@ fn reload_ref_roots(
     defined_ref_vars: &IndexSet<u32>,
     demoted_failarg_slots: &IndexMap<u32, i32>,
     ref_root_base_ofs: i32,
+    synced_ref_vars: &mut IndexSet<u32>,
 ) {
     let mut var_offsets = Vec::new();
     for &(var_idx, slot) in ref_root_slots {
@@ -6874,6 +6900,11 @@ fn reload_ref_roots(
     let vals = load_frame_slot_run(builder, jf_ptr, &offsets);
     for (&(var_idx, _), val) in var_offsets.iter().zip(vals) {
         builder.def_var(var(opref_vars, var_idx), val);
+        // `FrameManager.bind` / `RegisterManager.loc`: after the GC has
+        // updated a root slot, this reloaded SSA value and its frame home are
+        // the same value.  A following call need not spill it again unless a
+        // later definition invalidates the binding.
+        synced_ref_vars.insert(var_idx);
     }
 }
 
@@ -6893,6 +6924,7 @@ fn sync_ref_root_var(
         builder
             .ins()
             .store(MemFlagsData::new(), value, jf_ptr, offset);
+        unbind_slot_aliases(synced_ref_vars, ref_root_slots, var_idx);
         synced_ref_vars.insert(var_idx);
     }
 }
@@ -7438,6 +7470,7 @@ fn emit_collecting_gc_call(
     jf_ptr: CValue,
     ref_root_slots: &[(u32, usize)],
     defined_ref_vars: &IndexSet<u32>,
+    synced_ref_vars: &mut IndexSet<u32>,
     stale_ref_vars: &IndexSet<u32>,
     demoted_failarg_slots: &IndexMap<u32, i32>,
     ref_root_base_ofs: i32,
@@ -7445,13 +7478,14 @@ fn emit_collecting_gc_call(
     func_ptr: usize,
     extra_args: &[CValue],
     return_type: Option<cranelift_codegen::ir::Type>,
-) -> Option<CValue> {
+) -> (Option<CValue>, CValue) {
     spill_ref_roots(
         builder,
         opref_vars,
         jf_ptr,
         ref_root_slots,
         defined_ref_vars,
+        synced_ref_vars,
         stale_ref_vars,
         demoted_failarg_slots,
         ref_root_base_ofs,
@@ -7479,8 +7513,9 @@ fn emit_collecting_gc_call(
         defined_ref_vars,
         demoted_failarg_slots,
         ref_root_base_ofs,
+        synced_ref_vars,
     );
-    result
+    (result, new_jf_ptr)
 }
 
 fn push_described_call_results(sig: &mut Signature, result_type: Type) {
@@ -7541,12 +7576,13 @@ fn emit_call_with_gc_roots<R>(
     jf_ptr: CValue,
     ref_root_slots: &[(u32, usize)],
     defined_ref_vars: &IndexSet<u32>,
+    synced_ref_vars: &mut IndexSet<u32>,
     stale_ref_vars: &IndexSet<u32>,
     demoted_failarg_slots: &IndexMap<u32, i32>,
     ref_root_base_ofs: i32,
     per_call_gcmap: i64,
     emit_call: impl FnOnce(&mut JITModule, &mut FunctionBuilder) -> R,
-) -> R {
+) -> (R, Option<CValue>) {
     if can_collect {
         spill_ref_roots(
             builder,
@@ -7554,6 +7590,7 @@ fn emit_call_with_gc_roots<R>(
             jf_ptr,
             ref_root_slots,
             defined_ref_vars,
+            synced_ref_vars,
             stale_ref_vars,
             demoted_failarg_slots,
             ref_root_base_ofs,
@@ -7561,7 +7598,7 @@ fn emit_call_with_gc_roots<R>(
         emit_push_gcmap(builder, jf_ptr, per_call_gcmap);
     }
     let result = emit_call(module, builder);
-    if can_collect {
+    let new_jf_ptr = if can_collect {
         let new_jf_ptr = emit_reload_frame_if_necessary(module, builder, ptr_type, call_conv);
         emit_pop_gcmap(builder, new_jf_ptr, per_call_gcmap);
         reload_ref_roots(
@@ -7572,9 +7609,13 @@ fn emit_call_with_gc_roots<R>(
             defined_ref_vars,
             demoted_failarg_slots,
             ref_root_base_ofs,
+            synced_ref_vars,
         );
-    }
-    result
+        Some(new_jf_ptr)
+    } else {
+        None
+    };
+    (result, new_jf_ptr)
 }
 
 fn emit_indirect_call_from_parts(
@@ -7590,11 +7631,12 @@ fn emit_indirect_call_from_parts(
     jf_ptr: CValue,
     ref_root_slots: &[(u32, usize)],
     defined_ref_vars: &IndexSet<u32>,
+    synced_ref_vars: &mut IndexSet<u32>,
     stale_ref_vars: &IndexSet<u32>,
     demoted_failarg_slots: &IndexMap<u32, i32>,
     ref_root_base_ofs: i32,
     per_call_gcmap: i64,
-) -> Option<CValue> {
+) -> (Option<CValue>, Option<CValue>) {
     let mut sig = Signature::new(call_conv);
     let arg_types = call_descr.arg_types();
     for at in arg_types {
@@ -7620,7 +7662,7 @@ fn emit_indirect_call_from_parts(
     // `call_descr.get_extra_info().check_can_collect()`; COND_CALL
     // always passes true (`regalloc.py` `consider_cond_call` takes
     // `get_gcmap` unconditionally).
-    let call = emit_call_with_gc_roots(
+    let (call, new_jf_ptr) = emit_call_with_gc_roots(
         module,
         builder,
         opref_vars,
@@ -7630,6 +7672,7 @@ fn emit_indirect_call_from_parts(
         jf_ptr,
         ref_root_slots,
         defined_ref_vars,
+        synced_ref_vars,
         stale_ref_vars,
         demoted_failarg_slots,
         ref_root_base_ofs,
@@ -7659,7 +7702,7 @@ fn emit_indirect_call_from_parts(
     );
 
     let result = ref_result_from_call(builder, call, result_type);
-    if result_type == Type::Int {
+    let result = if result_type == Type::Int {
         result.map(|value| {
             extend_call_int_result(
                 builder,
@@ -7670,7 +7713,8 @@ fn emit_indirect_call_from_parts(
         })
     } else {
         result
-    }
+    };
+    (result, new_jf_ptr)
 }
 
 /// x86/regalloc.py `consider_cond_call`: `assert 2 <= len(args) <= 4 + 2`
@@ -7721,6 +7765,7 @@ fn emit_cond_call_slowpath_call(
     jf_ptr: CValue,
     ref_root_slots: &[(u32, usize)],
     defined_ref_vars: &IndexSet<u32>,
+    synced_ref_vars: &mut IndexSet<u32>,
     stale_ref_vars: &IndexSet<u32>,
     demoted_failarg_slots: &IndexMap<u32, i32>,
     ref_root_base_ofs: i32,
@@ -7752,6 +7797,7 @@ fn emit_cond_call_slowpath_call(
         jf_ptr,
         ref_root_slots,
         defined_ref_vars,
+        synced_ref_vars,
         stale_ref_vars,
         demoted_failarg_slots,
         ref_root_base_ofs,
@@ -7780,6 +7826,7 @@ fn emit_cond_call_slowpath_call(
         defined_ref_vars,
         demoted_failarg_slots,
         ref_root_base_ofs,
+        synced_ref_vars,
     );
     new_jf
 }
@@ -8536,16 +8583,13 @@ struct MergePlan {
 
 /// One bridge collected for a merged recompile, still in its owner's op
 /// numbering. `source_guard_op` indexes that owner's ops. `source_guard` is
-/// `descr_identity` of the source guard descr. `noexc_above` is
-/// true when the owner or one of the owner's own spliced ancestors contains
-/// `GuardNoException`; the bridges attached to this bridge's guards inherit it.
+/// `descr_identity` of the source guard descr.
 struct MergedBridgePiece {
     source_guard_op: usize,
     source_guard: usize,
     inputargs: Vec<InputArgRc>,
     ops: Vec<OpRc>,
     invalidation_flag_ptr: usize,
-    noexc_above: bool,
 }
 
 /// A loop pulled into the anchor's function because some JUMP in the family
@@ -9353,14 +9397,15 @@ fn opcode_is_vector(opcode: OpCode) -> bool {
 
 /// Guards whose failure stub consumes a pending exception.
 ///
-/// `assembler.py patch_jump_for_descr` rewrites every guard branch,
-/// `guard_no_exception` included, so a trace that contains it stays
-/// eligible. `guard_exception` and `guard_not_forced` consume the pending
-/// exception inside the exit stub, which a parameter-less merge jump does
-/// not replay. `collect_merged_bridges` leaves a `GuardNoException` source
-/// on `emit_guard_exit`. Only a `GuardNoOverflow` source splices when the
-/// owner or the bridge contains that guard, or a `DebugMergePoint` /
-/// `JitDebug` ConstPtr that is absent from the gc table.
+/// `assembler.py patch_jump_for_descr` rewrites the failing guard's own
+/// branch and never looks at the other guards of the loop, so a trace that
+/// contains `GUARD_NO_EXCEPTION` stays eligible. `GUARD_EXCEPTION` and
+/// `GUARD_NOT_FORCED` consume the pending cell inside the exit stub, which
+/// a parameter-less merge jump does not replay, so they refuse the whole
+/// trace. A `GuardNoException` *source* stays on `emit_guard_exit` in
+/// `collect_merged_bridges`. A `DebugMergePoint` / `JitDebug` ConstPtr
+/// absent from the gc table is a separate refusal in
+/// `refresh_retained_constptrs`.
 fn merge_excluded_guard(opcode: OpCode) -> bool {
     matches!(opcode, OpCode::GuardException | OpCode::GuardNotForced)
 }
@@ -9378,7 +9423,8 @@ fn opcode_excluded_from_merge(opcode: OpCode) -> bool {
 ///
 /// Exclusions, any one of which keeps today's separate functions:
 /// - `GUARD_EXCEPTION` / `GUARD_NOT_FORCED`
-///   (`merge_excluded_guard`). `GUARD_NO_EXCEPTION` stays eligible.
+///   (`merge_excluded_guard`). `GUARD_NO_EXCEPTION` stays eligible;
+///   `collect_merged_bridges` leaves that *source* on `emit_guard_exit`.
 ///   `GUARD_NOT_FORCED_2` only publishes the force descriptor and image
 ///   (`opassembler.py store_force_descr`); it consumes no exception and
 ///   does not prevent `assembler.py patch_trace` from joining a bridge.
@@ -9387,6 +9433,10 @@ fn opcode_excluded_from_merge(opcode: OpCode) -> bool {
 ///   `CALL_RELEASE_GIL_*` (`OpCode::is_call_release_gil`)
 /// - any vector opcode (`opcode_is_vector`: `is_vec_producing_opcode` and
 ///   the other `Vec*` opcodes the emitter matches)
+///
+/// A `DebugMergePoint` / `JitDebug` ConstPtr absent from the gc table is
+/// not an opcode exclusion; `refresh_retained_constptrs` refuses that
+/// piece on its own.
 fn merge_source_eligible(ops: &[OpRc]) -> bool {
     ops.iter().all(|op| !opcode_excluded_from_merge(op.opcode))
 }
@@ -9704,8 +9754,7 @@ fn guard_shape_refuses_merge(op: &Op) -> bool {
     // A non-identity `rd_locs` is the normal layout `apply_resident_failarg_locs`
     // publishes. The merged exit honours that table; it does not refuse it.
     // `GuardNoException` does not refuse the trace (`patch_jump_for_descr`).
-    // `collect_merged_bridges` leaves that source on `emit_guard_exit`, and
-    // splices a bridge that contains it only from a `GuardNoOverflow` source.
+    // `collect_merged_bridges` leaves that source on `emit_guard_exit`.
     merge_excluded_guard(op.opcode)
 }
 
@@ -9850,21 +9899,23 @@ fn member_entry_args(ops: &[OpRc]) -> Option<Vec<Operand>> {
 /// Bridges attached to guards of `owner_ops`, same skips as the anchor:
 /// no bridge, a set invalidation flag, or no `merge_source`. `None` when a
 /// kept bridge's reference constants cannot be refreshed. `owner_ops` is a
-/// loop or a spliced bridge; `inherited_noexc` is that bridge's `noexc_above`.
+/// loop or a spliced bridge.
+///
+/// `assembler.py patch_jump_for_descr` rewrites the failing guard's own
+/// branch and never looks at the other guards of the loop. A pending
+/// exception exists only between a raising call and the `GUARD_NO_EXCEPTION`
+/// that follows it, so a `GuardNoException` source stays on `emit_guard_exit`
+/// (`generate_quick_failure` / `_store_and_reset_exception` /
+/// `prepare_resume_from_failure`). Every other source that passes the
+/// checks above splices. `GuardException` and `GuardNotForced` already
+/// refused the trace through `merge_excluded_guard`. A `DebugMergePoint` /
+/// `JitDebug` ConstPtr absent from the gc table is a separate refusal in
+/// `refresh_retained_constptrs`.
 fn collect_merged_bridges(
     owner_ops: &[OpRc],
     owner: &JitCellToken,
-    inherited_noexc: bool,
     arena: &CompileArena,
 ) -> Option<Vec<MergedBridgePiece>> {
-    // `guard_must_save_exception` used to make `merge_source_eligible` and
-    // `ops_refuse_merge` drop every trace that contains `GuardNoException`.
-    // The overflow bridge stays spliced (`assembler.py patch_jump_for_descr`):
-    // its source is `GuardNoOverflow` and its body contains `GuardNoException`.
-    let owner_has_noexc = inherited_noexc
-        || owner_ops
-            .iter()
-            .any(|op| op.opcode == OpCode::GuardNoException);
     let mut pieces = Vec::new();
     for (op_idx, op) in owner_ops.iter().enumerate() {
         if !op.opcode.is_guard() {
@@ -9889,23 +9940,7 @@ fn collect_merged_bridges(
         let Some(bridge_src) = bridge.merge_source.as_ref() else {
             continue;
         };
-        // `emit_guard_exit` on a merge target jumps to the bridge and returns
-        // before the fail-arg stores. The separate entry stores those args,
-        // then the recovery trampoline (`generate_quick_failure`) runs before
-        // `_store_and_reset_exception`, so `prepare_resume_from_failure`
-        // still sees the pending cell. A `GuardNoException` source always
-        // stays on that entry. Any other source whose owner or bridge body
-        // contains `GuardNoException` stays there too; `GuardNoOverflow` is
-        // the overflow edge and still splices.
-        let bridge_has_noexc = bridge_src
-            .ops
-            .iter()
-            .any(|bridge_op| bridge_op.opcode == OpCode::GuardNoException);
-        let only_overflow = owner_has_noexc || bridge_has_noexc;
         if op.opcode == OpCode::GuardNoException {
-            continue;
-        }
-        if only_overflow && op.opcode != OpCode::GuardNoOverflow {
             continue;
         }
         let bridge_ops = snapshot_ops(&bridge_src.ops);
@@ -9922,7 +9957,6 @@ fn collect_merged_bridges(
             inputargs: snapshot_inputargs(&bridge_src.inputargs),
             ops: bridge_ops,
             invalidation_flag_ptr: bridge_segment_flag(&bridge, owner),
-            noexc_above: owner_has_noexc,
         });
     }
     Some(pieces)
@@ -9993,7 +10027,7 @@ fn try_accept_family_member(
     }
     // `compiled` borrowed `owner`. Bridge collection needs `&owner` again.
     let invalidation_flag_ptr = token_invalidation_flag_ptr(&owner);
-    let bridges = collect_merged_bridges(&ops, &owner, false, arena)?;
+    let bridges = collect_merged_bridges(&ops, &owner, arena)?;
     if bridges
         .iter()
         .any(|bridge| ops_refuse_merge(&bridge.ops) || !bridge_fail_arity_matches(&ops, bridge))
@@ -10067,14 +10101,13 @@ fn append_bridge_tree(
             bridge,
         )?;
         spliced.push(bridge.source_guard);
-        appended.push((start, combined.len(), bridge.noexc_above));
+        appended.push((start, combined.len()));
     }
     let mut next = 0;
     while next < appended.len() {
-        let (start, end, noexc_above) = appended[next];
+        let (start, end) = appended[next];
         next += 1;
-        let Some(nested) = collect_merged_bridges(&combined[start..end], owner, noexc_above, arena)
-        else {
+        let Some(nested) = collect_merged_bridges(&combined[start..end], owner, arena) else {
             continue;
         };
         for bridge in &nested {
@@ -10098,7 +10131,7 @@ fn append_bridge_tree(
                 continue;
             }
             spliced.push(bridge.source_guard);
-            appended.push((nested_start, combined.len(), bridge.noexc_above));
+            appended.push((nested_start, combined.len()));
         }
     }
     Some(())
@@ -10141,7 +10174,7 @@ fn prepare_merged_recompile(
             direct,
         )
     };
-    let pieces = collect_merged_bridges(&loop_ops, token, false, arena)?;
+    let pieces = collect_merged_bridges(&loop_ops, token, arena)?;
     if pieces.is_empty() {
         return None;
     }
@@ -13970,6 +14003,10 @@ impl CraneliftMut {
                     builder.switch_to_block(block);
                     builder.seal_block(block);
                 }
+                // A guard/bridge entry is a control-flow join.  Unlike a
+                // straight-line `FrameManager.bind`, no single predecessor's
+                // frame-home currency is proven here.
+                synced_ref_vars.clear();
             }
             // Carry the trace's op index through codegen as a source location.
             // Cranelift closes a srcloc region when the next one opens, so
@@ -13989,6 +14026,9 @@ impl CraneliftMut {
                 .find(|(label_idx, _)| *label_idx == op_idx)
             {
                 guard_exit_shares.close_region();
+                // `prepare_op_label` starts a new register-allocation block;
+                // rebuild only the homes explicitly seeded below.
+                synced_ref_vars.clear();
                 // The first LABEL is already the current block only when
                 // trace entry jumped there above. Bridge/retrace fragments can
                 // have real ops before their first LABEL; those ops must run
@@ -14030,6 +14070,7 @@ impl CraneliftMut {
                                     let v = resolve_opref(&mut builder, &opref_var_map, opref);
                                     let v = coerce_ty(&mut builder, v, cl_types::I64);
                                     builder.ins().store(MemFlagsData::new(), v, cur_jf, ofs);
+                                    unbind_slot_aliases(&mut synced_ref_vars, &ref_root_slots, raw);
                                 }
                                 synced_ref_vars.insert(raw);
                                 demoted_failarg_slots.insert(raw, ofs);
@@ -14291,6 +14332,12 @@ impl CraneliftMut {
                 }
             }
             let vi = op_var_index(op, op_idx, num_inputs) as u32;
+            if op.result_type() == Type::Ref && !force_tokens.contains(&vi) {
+                // A new SSA definition invalidates the old frame-home value.
+                // CallR and the allocation paths reinsert it after storing the
+                // new value into that root slot.
+                synced_ref_vars.swap_remove(&vi);
+            }
 
             let needs_jf_ptr = matches!(
                 op.opcode,
@@ -15911,7 +15958,7 @@ impl CraneliftMut {
                         continue;
                     }
 
-                    let call_result = emit_indirect_call_from_parts(
+                    let (call_result, reloaded_jf) = emit_indirect_call_from_parts(
                         module,
                         &mut builder,
                         &opref_var_map,
@@ -15927,6 +15974,7 @@ impl CraneliftMut {
                         jf_ptr,
                         &live_ref_root_raw,
                         &defined_ref_vars,
+                        &mut synced_ref_vars,
                         &stale_ref_vars,
                         &demoted_failarg_slots,
                         ref_root_base_ofs,
@@ -15935,15 +15983,15 @@ impl CraneliftMut {
                     if let Some(result) = call_result {
                         builder.def_var(var(&opref_var_map, vi), result);
                     }
-                    // `_reload_frame_if_necessary`: load the live jitframe
-                    // (the call may have moved it), store the CallR result
-                    // into its ref-root home slot on that frame, then
-                    // re-apply the frame write barrier. The barrier does not
-                    // collect (`remember_young_pointer` only records the
-                    // frame), so the order only keeps the home-slot store on
-                    // the reloaded frame.
-                    jf_ptr = emit_load_frame_from_shadow_stack(&mut builder, ptr_type);
-                    builder.ins().set_pinned_reg(jf_ptr);
+                    // `AbstractCallBuilder.emit` finishes a collecting call
+                    // with one `pop_gcmap`; its architecture hook performs
+                    // `_reload_frame_if_necessary` once.  Reuse that frame for
+                    // the CallR home instead of emitting a second reload and
+                    // barrier here.
+                    if let Some(new_jf) = reloaded_jf {
+                        jf_ptr = new_jf;
+                        builder.ins().set_pinned_reg(jf_ptr);
+                    }
                     if let Some(result) = call_result {
                         if op.result_type() == Type::Ref {
                             let mut cached_jf = Some(jf_ptr);
@@ -15959,14 +16007,6 @@ impl CraneliftMut {
                             );
                         }
                     }
-                    emit_jitframe_write_barrier(
-                        module,
-                        &mut builder,
-                        ptr_type,
-                        call_conv,
-                        jf_ptr,
-                        jitframe_write_barrier_flag(),
-                    );
                 }
 
                 OpCode::CallAssemblerI
@@ -16169,6 +16209,7 @@ impl CraneliftMut {
                             jf_ptr,
                             &live_ref_root_raw,
                             &defined_ref_vars,
+                            &mut synced_ref_vars,
                             &stale_ref_vars,
                             &demoted_failarg_slots,
                             ref_root_base_ofs,
@@ -16242,6 +16283,7 @@ impl CraneliftMut {
                             &defined_ref_vars,
                             &demoted_failarg_slots,
                             ref_root_base_ofs,
+                            &mut synced_ref_vars,
                         );
                         mark_ref_roots_fresh(&mut stale_ref_vars, &live_ref_root_raw);
                         // _call_assembler_check_descr (assembler.py):
@@ -16310,6 +16352,7 @@ impl CraneliftMut {
                             jf_ptr,
                             &live_ref_root_raw,
                             &defined_ref_vars,
+                            &mut synced_ref_vars,
                             &stale_ref_vars,
                             &demoted_failarg_slots,
                             ref_root_base_ofs,
@@ -16374,6 +16417,7 @@ impl CraneliftMut {
                             &defined_ref_vars,
                             &demoted_failarg_slots,
                             ref_root_base_ofs,
+                            &mut synced_ref_vars,
                         );
                         mark_ref_roots_fresh(&mut stale_ref_vars, &live_ref_root_raw);
                         builder
@@ -16406,6 +16450,7 @@ impl CraneliftMut {
                             jf_ptr,
                             &live_ref_root_raw,
                             &defined_ref_vars,
+                            &mut synced_ref_vars,
                             &stale_ref_vars,
                             &demoted_failarg_slots,
                             ref_root_base_ofs,
@@ -16444,6 +16489,7 @@ impl CraneliftMut {
                             &defined_ref_vars,
                             &demoted_failarg_slots,
                             ref_root_base_ofs,
+                            &mut synced_ref_vars,
                         );
                         mark_ref_roots_fresh(&mut stale_ref_vars, &live_ref_root_raw);
 
@@ -16550,7 +16596,7 @@ impl CraneliftMut {
                         .as_call_descr()
                         .expect("call op descriptor must be a CallDescr");
 
-                    let call_result = emit_indirect_call_from_parts(
+                    let (call_result, reloaded_jf) = emit_indirect_call_from_parts(
                         module,
                         &mut builder,
                         &opref_var_map,
@@ -16566,6 +16612,7 @@ impl CraneliftMut {
                         call_jf,
                         &live_ref_root_raw,
                         &defined_ref_vars,
+                        &mut synced_ref_vars,
                         &stale_ref_vars,
                         &demoted_failarg_slots,
                         ref_root_base_ofs,
@@ -16574,8 +16621,10 @@ impl CraneliftMut {
                     if let Some(result) = call_result {
                         builder.def_var(var(&opref_var_map, vi), result);
                     }
-                    jf_ptr = emit_load_frame_from_shadow_stack(&mut builder, ptr_type);
-                    builder.ins().set_pinned_reg(jf_ptr);
+                    if let Some(new_jf) = reloaded_jf {
+                        jf_ptr = new_jf;
+                        builder.ins().set_pinned_reg(jf_ptr);
+                    }
                     if let Some(result) = call_result {
                         if op.result_type() == Type::Ref {
                             let mut cached_jf = Some(jf_ptr);
@@ -16591,14 +16640,6 @@ impl CraneliftMut {
                             );
                         }
                     }
-                    emit_jitframe_write_barrier(
-                        module,
-                        &mut builder,
-                        ptr_type,
-                        call_conv,
-                        jf_ptr,
-                        jitframe_write_barrier_flag(),
-                    );
                 }
 
                 OpCode::CallReleaseGilI | OpCode::CallReleaseGilF | OpCode::CallReleaseGilN => {
@@ -16650,6 +16691,7 @@ impl CraneliftMut {
                         call_jf,
                         &live_ref_root_raw,
                         &defined_ref_vars,
+                        &mut synced_ref_vars,
                         &stale_ref_vars,
                         &demoted_failarg_slots,
                         ref_root_base_ofs,
@@ -16782,6 +16824,7 @@ impl CraneliftMut {
                         &defined_ref_vars,
                         &demoted_failarg_slots,
                         ref_root_base_ofs,
+                        &mut synced_ref_vars,
                     );
 
                     if let Some(result) = result {
@@ -16840,6 +16883,7 @@ impl CraneliftMut {
                                 call_jf,
                                 &live_ref_root_raw,
                                 &defined_ref_vars,
+                                &mut synced_ref_vars,
                                 &stale_ref_vars,
                                 &demoted_failarg_slots,
                                 ref_root_base_ofs,
@@ -16849,7 +16893,7 @@ impl CraneliftMut {
                         } else {
                             // `consider_cond_call` publishes `get_gcmap()` on
                             // the taken path regardless of EffectInfo.
-                            let _ = emit_indirect_call_from_parts(
+                            let (_, reloaded_jf) = emit_indirect_call_from_parts(
                                 module,
                                 &mut builder,
                                 &opref_var_map,
@@ -16862,17 +16906,13 @@ impl CraneliftMut {
                                 call_jf,
                                 &live_ref_root_raw,
                                 &defined_ref_vars,
+                                &mut synced_ref_vars,
                                 &stale_ref_vars,
                                 &demoted_failarg_slots,
                                 ref_root_base_ofs,
                                 per_call_gcmap,
                             );
-                            jf_ptr = emit_reload_frame_if_necessary(
-                                module,
-                                &mut builder,
-                                ptr_type,
-                                call_conv,
-                            );
+                            jf_ptr = reloaded_jf.expect("cond_call is collecting");
                             builder.ins().set_pinned_reg(jf_ptr);
                         }
                     }
@@ -16904,6 +16944,8 @@ impl CraneliftMut {
                     builder.ins().jump(cont_block, &[]);
                     builder.switch_to_block(cont_block);
                     builder.seal_block(cont_block);
+                    // Only the taken edge published root homes.
+                    synced_ref_vars.clear();
                 }
 
                 // ── Conditional call with value result ──
@@ -16950,7 +16992,7 @@ impl CraneliftMut {
                         // with the helper word. `defined_ref_vars` does not
                         // contain this op's result until after the match, so
                         // `live_ref_root_raw` / `reload_ref_roots` skip it.
-                        if let Some(result) = emit_indirect_call_from_parts(
+                        let (result, reloaded_jf) = emit_indirect_call_from_parts(
                             module,
                             &mut builder,
                             &opref_var_map,
@@ -16966,19 +17008,16 @@ impl CraneliftMut {
                             call_jf,
                             &live_ref_root_raw,
                             &defined_ref_vars,
+                            &mut synced_ref_vars,
                             &stale_ref_vars,
                             &demoted_failarg_slots,
                             ref_root_base_ofs,
                             per_call_gcmap,
-                        ) {
+                        );
+                        if let Some(result) = result {
                             call_result = result;
                         }
-                        jf_ptr = emit_reload_frame_if_necessary(
-                            module,
-                            &mut builder,
-                            ptr_type,
-                            call_conv,
-                        );
+                        jf_ptr = reloaded_jf.expect("cond_call_value is collecting");
                         builder.ins().set_pinned_reg(jf_ptr);
                     }
 
@@ -17017,6 +17056,8 @@ impl CraneliftMut {
 
                     let phi = builder.block_params(cont_block)[0];
                     builder.def_var(var(&opref_var_map, vi), phi);
+                    // Only the call edge published root homes.
+                    synced_ref_vars.clear();
                 }
 
                 // ── GC allocation calls ──
@@ -17104,6 +17145,7 @@ impl CraneliftMut {
                             jf_ptr,
                             &live_ref_root_raw,
                             &defined_ref_vars,
+                            &mut synced_ref_vars,
                             &stale_ref_vars,
                             &demoted_failarg_slots,
                             ref_root_base_ofs,
@@ -17134,6 +17176,7 @@ impl CraneliftMut {
                             &defined_ref_vars,
                             &demoted_failarg_slots,
                             ref_root_base_ofs,
+                            &mut synced_ref_vars,
                         );
                         let mut slow_args: Vec<BlockArg> =
                             vec![BlockArg::from(slow_r), BlockArg::from(jf_ptr_slow)];
@@ -17146,6 +17189,9 @@ impl CraneliftMut {
 
                         builder.switch_to_block(merge_block);
                         builder.seal_block(merge_block);
+                        // Only the collecting slow edge published/reloaded
+                        // root homes; the nursery-bump edge did neither.
+                        synced_ref_vars.clear();
                         let params = builder.block_params(merge_block).to_vec();
                         let result = params[0];
                         jf_ptr = params[1];
@@ -17168,7 +17214,7 @@ impl CraneliftMut {
                             preamble_phase,
                         );
                     } else {
-                        let result = emit_collecting_gc_call(
+                        let (result, new_jf) = emit_collecting_gc_call(
                             module,
                             &mut builder,
                             &opref_var_map,
@@ -17177,6 +17223,7 @@ impl CraneliftMut {
                             jf_ptr,
                             &live_ref_root_raw,
                             &defined_ref_vars,
+                            &mut synced_ref_vars,
                             &stale_ref_vars,
                             &demoted_failarg_slots,
                             ref_root_base_ofs,
@@ -17184,14 +17231,10 @@ impl CraneliftMut {
                             gc_alloc_nursery_headerless_shim as *const () as usize,
                             &[size],
                             Some(cl_types::I64),
-                        )
-                        .expect("headerless nursery allocation helper must return a value");
-                        jf_ptr = emit_reload_frame_if_necessary(
-                            module,
-                            &mut builder,
-                            ptr_type,
-                            call_conv,
                         );
+                        let result = result
+                            .expect("headerless nursery allocation helper must return a value");
+                        jf_ptr = new_jf;
                         builder.ins().set_pinned_reg(jf_ptr);
                         builder.def_var(var(&opref_var_map, vi), result);
                         emit_memory_error_check(
@@ -17310,6 +17353,7 @@ impl CraneliftMut {
                             jf_ptr,
                             &live_ref_root_raw,
                             &defined_ref_vars,
+                            &mut synced_ref_vars,
                             &stale_ref_vars,
                             &demoted_failarg_slots,
                             ref_root_base_ofs,
@@ -17344,6 +17388,7 @@ impl CraneliftMut {
                             &defined_ref_vars,
                             &demoted_failarg_slots,
                             ref_root_base_ofs,
+                            &mut synced_ref_vars,
                         );
                         // Pass GC-updated values through block params
                         let mut slow_args: Vec<BlockArg> =
@@ -17358,6 +17403,7 @@ impl CraneliftMut {
                         // merge: receive values from block params
                         builder.switch_to_block(merge_block);
                         builder.seal_block(merge_block);
+                        synced_ref_vars.clear();
                         let params = builder.block_params(merge_block).to_vec();
                         let result = params[0];
                         jf_ptr = params[1];
@@ -17501,6 +17547,7 @@ impl CraneliftMut {
                         jf_ptr,
                         &live_ref_root_raw,
                         &defined_ref_vars,
+                        &mut synced_ref_vars,
                         &stale_ref_vars,
                         &demoted_failarg_slots,
                         ref_root_base_ofs,
@@ -17527,6 +17574,7 @@ impl CraneliftMut {
                         &defined_ref_vars,
                         &demoted_failarg_slots,
                         ref_root_base_ofs,
+                        &mut synced_ref_vars,
                     );
                     let mut slow_args: Vec<BlockArg> =
                         vec![BlockArg::from(slow_result), BlockArg::from(jf_ptr_slow)];
@@ -17539,6 +17587,7 @@ impl CraneliftMut {
 
                     builder.switch_to_block(merge_block);
                     builder.seal_block(merge_block);
+                    synced_ref_vars.clear();
                     let params = builder.block_params(merge_block).to_vec();
                     let result = params[0];
                     jf_ptr = params[1];
@@ -17635,6 +17684,7 @@ impl CraneliftMut {
                         jf_ptr,
                         &live_ref_root_raw,
                         &defined_ref_vars,
+                        &mut synced_ref_vars,
                         &stale_ref_vars,
                         &demoted_failarg_slots,
                         ref_root_base_ofs,
@@ -17664,6 +17714,7 @@ impl CraneliftMut {
                         &defined_ref_vars,
                         &demoted_failarg_slots,
                         ref_root_base_ofs,
+                        &mut synced_ref_vars,
                     );
                     let mut slow_args: Vec<BlockArg> =
                         vec![BlockArg::from(slow_result), BlockArg::from(jf_ptr_slow)];
@@ -17676,6 +17727,7 @@ impl CraneliftMut {
 
                     builder.switch_to_block(merge_block);
                     builder.seal_block(merge_block);
+                    synced_ref_vars.clear();
                     let params = builder.block_params(merge_block).to_vec();
                     let result = params[0];
                     jf_ptr = params[1];
@@ -18710,7 +18762,7 @@ impl CraneliftMut {
                         // (`jump.py remap_frame_layout` moves every arg whose
                         // source and target locations differ).
                         if let Some(label_idx) = target_label_idx {
-                            let unseeded: Vec<(usize, i32)> = demoted_ref_positions_by_label
+                            let unseeded: Vec<(u32, usize, i32)> = demoted_ref_positions_by_label
                                 .get(&label_idx)
                                 .into_iter()
                                 .flatten()
@@ -18723,13 +18775,13 @@ impl CraneliftMut {
                                 .filter(|&&(_, raw, _)| {
                                     !is_demoted_failarg(&demoted_failarg_slots, raw)
                                 })
-                                .map(|&(i, _, ofs)| (i, ofs))
+                                .map(|&(i, raw, ofs)| (raw, i, ofs))
                                 .collect();
                             if !unseeded.is_empty() {
                                 let cur_jf = builder.ins().get_pinned_reg(ptr_type);
-                                let seeds: Vec<(CValue, i32)> = unseeded
+                                let seeds: Vec<(u32, CValue, i32)> = unseeded
                                     .iter()
-                                    .map(|&(i, ofs)| {
+                                    .map(|&(raw, i, ofs)| {
                                         let v = resolve_failarg_opref(
                                             &mut builder,
                                             &opref_var_map,
@@ -18740,11 +18792,12 @@ impl CraneliftMut {
                                             ref_root_base_ofs,
                                             op.arg(i).to_opref(),
                                         );
-                                        (coerce_ty(&mut builder, v, cl_types::I64), ofs)
+                                        (raw, coerce_ty(&mut builder, v, cl_types::I64), ofs)
                                     })
                                     .collect();
-                                for (v, ofs) in seeds {
+                                for (raw, v, ofs) in seeds {
                                     builder.ins().store(MemFlagsData::new(), v, cur_jf, ofs);
+                                    unbind_slot_aliases(&mut synced_ref_vars, &ref_root_slots, raw);
                                 }
                             }
                         }
@@ -19632,6 +19685,7 @@ impl CraneliftMut {
                                 jf_ptr,
                                 &live_ref_root_raw,
                                 &defined_ref_vars,
+                                &mut synced_ref_vars,
                                 &stale_ref_vars,
                                 &demoted_failarg_slots,
                                 ref_root_base_ofs,
@@ -19662,6 +19716,7 @@ impl CraneliftMut {
                                 &defined_ref_vars,
                                 &demoted_failarg_slots,
                                 ref_root_base_ofs,
+                                &mut synced_ref_vars,
                             );
                             let mut slow_args: Vec<BlockArg> =
                                 vec![BlockArg::from(slow_obj), BlockArg::from(jf_ptr_slow)];
@@ -19674,6 +19729,7 @@ impl CraneliftMut {
 
                             builder.switch_to_block(merge_block);
                             builder.seal_block(merge_block);
+                            synced_ref_vars.clear();
                             let params = builder.block_params(merge_block).to_vec();
                             let result = params[0];
                             jf_ptr = params[1];
@@ -19767,7 +19823,7 @@ impl CraneliftMut {
                     let base_size = builder.ins().iconst(cl_types::I64, ad.base_size() as i64);
                     let item_size = builder.ins().iconst(cl_types::I64, ad.item_size() as i64);
                     let type_id = builder.ins().iconst(cl_types::I64, ad.type_id() as i64);
-                    let result = emit_collecting_gc_call(
+                    let (result, new_jf) = emit_collecting_gc_call(
                         module,
                         &mut builder,
                         &opref_var_map,
@@ -19776,6 +19832,7 @@ impl CraneliftMut {
                         jf_ptr,
                         &live_ref_root_raw,
                         &defined_ref_vars,
+                        &mut synced_ref_vars,
                         &stale_ref_vars,
                         &demoted_failarg_slots,
                         ref_root_base_ofs,
@@ -19783,10 +19840,9 @@ impl CraneliftMut {
                         gc_alloc_varsize_shim as *const () as usize,
                         &[base_size, item_size, length, type_id],
                         Some(cl_types::I64),
-                    )
-                    .expect("GC varsize allocation helper must return a value");
-                    jf_ptr =
-                        emit_reload_frame_if_necessary(module, &mut builder, ptr_type, call_conv);
+                    );
+                    let result = result.expect("GC varsize allocation helper must return a value");
+                    jf_ptr = new_jf;
                     builder.ins().set_pinned_reg(jf_ptr);
                     builder.def_var(var(&opref_var_map, vi), result);
                 }
@@ -19925,7 +19981,7 @@ impl CraneliftMut {
                     let base_size = builder.ins().iconst(cl_types::I64, ad.base_size() as i64);
                     let item_size = builder.ins().iconst(cl_types::I64, ad.item_size() as i64);
                     let type_id = builder.ins().iconst(cl_types::I64, ad.type_id() as i64);
-                    let result = emit_collecting_gc_call(
+                    let (result, new_jf) = emit_collecting_gc_call(
                         module,
                         &mut builder,
                         &opref_var_map,
@@ -19934,6 +19990,7 @@ impl CraneliftMut {
                         jf_ptr,
                         &live_ref_root_raw,
                         &defined_ref_vars,
+                        &mut synced_ref_vars,
                         &stale_ref_vars,
                         &demoted_failarg_slots,
                         ref_root_base_ofs,
@@ -19941,10 +19998,9 @@ impl CraneliftMut {
                         gc_alloc_lowlevel_string_shim as *const () as usize,
                         &[type_id, base_size, item_size, len],
                         Some(cl_types::I64),
-                    )
-                    .expect("GC varsize allocation helper must return a value");
-                    jf_ptr =
-                        emit_reload_frame_if_necessary(module, &mut builder, ptr_type, call_conv);
+                    );
+                    let result = result.expect("GC varsize allocation helper must return a value");
+                    jf_ptr = new_jf;
                     builder.ins().set_pinned_reg(jf_ptr);
                     builder.def_var(var(&opref_var_map, vi), result);
                 }
@@ -29374,10 +29430,11 @@ mod tests {
     }
 
     /// The bridge body contains `GuardNoException` and the source is
-    /// `GuardFalse`, so `collect_merged_bridges` leaves the edge on
-    /// `emit_guard_exit`. The separate bridge still runs.
+    /// `GuardFalse`. `assembler.py patch_jump_for_descr` still splices
+    /// that source; the `GuardNoException` in the body stays on
+    /// `emit_guard_exit`.
     #[test]
-    fn guard_no_exception_inside_bridge_stays_separate() {
+    fn guard_no_exception_inside_bridge_splices() {
         let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let backend = CraneliftBackend::new();
@@ -29447,8 +29504,8 @@ mod tests {
             .unwrap()
             .entry_code_ptr
             .load(Ordering::Acquire);
-        // Source is `GuardFalse`. `GuardNoException` in the bridge body keeps
-        // this edge on `emit_guard_exit`.
+        // Source is `GuardFalse`. `GuardNoException` in the bridge body does
+        // not keep this edge on `emit_guard_exit`.
         let bridge_ops = vec![
             mk_op(OpCode::GuardNoException, &[], OpRef::NONE.raw(), &arena),
             mk_op(
@@ -29481,7 +29538,7 @@ mod tests {
             .unwrap()
             .entry_code_ptr
             .load(Ordering::Acquire);
-        assert_eq!(entry_before, entry_after);
+        assert_ne!(entry_before, entry_after);
         assert!(fail_descr_bridge_ref(as_fd(&odd_descr)).is_some());
         let frame = backend.execute_token(&token, &[Value::Int(0)]);
         assert!(Arc::ptr_eq(
@@ -29491,12 +29548,11 @@ mod tests {
         assert_eq!(backend.get_int_value(&frame, 0), 108);
     }
 
-    /// A loop that contains `GuardNoException` leaves every failure edge
-    /// except `GuardNoOverflow` on `emit_guard_exit`. The `GuardNoException`
-    /// source and a later `GuardFalse` bridge both keep `entry_code_ptr`.
-    /// Execution still reaches the exit through the separate bridge.
+    /// A `GuardNoException` source stays on `emit_guard_exit`. A later
+    /// `GuardFalse` on the same loop splices (`patch_jump_for_descr`).
+    /// Execution still reaches the exit through the spliced bridge.
     #[test]
-    fn guard_no_exception_source_bridge_stays_separate() {
+    fn guard_no_exception_source_stays_separate() {
         let _test_gil = crate::test_gil();
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
@@ -29618,7 +29674,7 @@ mod tests {
             .unwrap()
             .entry_code_ptr
             .load(Ordering::Acquire);
-        assert_eq!(entry_after_exc, entry_after_hot);
+        assert_ne!(entry_after_exc, entry_after_hot);
         assert!(fail_descr_bridge_ref(as_fd(&hot_descr)).is_some());
         let frame = backend.execute_token(&token, &[Value::Int(0)]);
         assert!(Arc::ptr_eq(
@@ -29804,6 +29860,414 @@ mod tests {
         let frame = backend.execute_token(&token, &[Value::Int(10)]);
         assert!(backend.get_latest_descr(&frame).is_finish());
         assert_eq!(backend.get_int_value(&frame, 0), 11);
+    }
+
+    /// A loop with `CallN` + `GuardNoException` still splices a `GuardTrue`
+    /// source (`assembler.py patch_jump_for_descr`).
+    #[test]
+    fn guard_true_bridge_merges_on_a_loop_with_a_raising_call() {
+        let _test_gil = crate::test_gil();
+        let arena = CompileArena::new();
+        let _exception_guard = exception_test_guard();
+        jit_exc_clear();
+        clear_test_exception_call_log();
+        set_test_exception_state(make_fake_exc(0x1111));
+        let backend = CraneliftBackend::new();
+        backend.attach_default_test_descrs();
+        let label = make_label_descr(30);
+        let exit_descr = mk_test_resume_guard_descr(vec![Type::Int]);
+        let hot_descr = mk_test_resume_guard_descr(vec![Type::Int]);
+        let call_descr = make_call_descr(vec![Type::Int], Type::Void);
+        let inputargs = vec![InputArg::new_int_rc(0)];
+        let ops = vec![
+            mk_op_with_descr(
+                OpCode::Label,
+                &[OpRef::input_arg_int(0)],
+                OpRef::NONE.raw(),
+                label.clone(),
+                &arena,
+            ),
+            mk_op_with_descr(
+                OpCode::CallN,
+                &[
+                    OpRef::const_int(maybe_raise_test_exception as *const () as i64),
+                    OpRef::const_int(0),
+                ],
+                OpRef::NONE.raw(),
+                call_descr,
+                &arena,
+            ),
+            mk_op(OpCode::GuardNoException, &[], OpRef::NONE.raw(), &arena),
+            mk_op(
+                OpCode::IntAdd,
+                &[OpRef::input_arg_int(0), OpRef::const_int(1)],
+                1,
+                &arena,
+            ),
+            mk_op(
+                OpCode::IntLt,
+                &[OpRef::int_op(1), OpRef::const_int(100)],
+                2,
+                &arena,
+            ),
+            guard_op(
+                OpCode::GuardTrue,
+                OpRef::int_op(2),
+                OpRef::int_op(1),
+                10,
+                exit_descr.clone(),
+                &arena,
+            ),
+            mk_op(
+                OpCode::IntAnd,
+                &[OpRef::int_op(1), OpRef::const_int(1)],
+                3,
+                &arena,
+            ),
+            mk_op(
+                OpCode::IntEq,
+                &[OpRef::int_op(3), OpRef::const_int(0)],
+                4,
+                &arena,
+            ),
+            guard_op(
+                OpCode::GuardTrue,
+                OpRef::int_op(4),
+                OpRef::int_op(1),
+                11,
+                hot_descr.clone(),
+                &arena,
+            ),
+            mk_op_with_descr(
+                OpCode::Jump,
+                &[OpRef::int_op(1)],
+                OpRef::NONE.raw(),
+                label.clone(),
+                &arena,
+            ),
+        ];
+        let token = JitCellToken::new(9210);
+        token.record_target_token(label.clone());
+        backend.compile_loop(&inputargs, &ops, &token).unwrap();
+        let entry_before = token
+            .compiled
+            .get()
+            .unwrap()
+            .downcast_ref::<CompiledLoop>()
+            .unwrap()
+            .entry_code_ptr
+            .load(Ordering::Acquire);
+        let bridge_ops = vec![
+            mk_op(
+                OpCode::IntAdd,
+                &[OpRef::input_arg_int(0), OpRef::const_int(10)],
+                1,
+                &arena,
+            ),
+            mk_op_with_descr(
+                OpCode::Jump,
+                &[OpRef::int_op(1)],
+                OpRef::NONE.raw(),
+                label,
+                &arena,
+            ),
+        ];
+        backend
+            .compile_bridge(
+                as_fd(&hot_descr),
+                &[InputArg::new_int_rc(0)],
+                &bridge_ops,
+                &token,
+            )
+            .unwrap();
+        let entry_after = token
+            .compiled
+            .get()
+            .unwrap()
+            .downcast_ref::<CompiledLoop>()
+            .unwrap()
+            .entry_code_ptr
+            .load(Ordering::Acquire);
+        assert_ne!(entry_before, entry_after);
+        assert!(fail_descr_bridge_ref(as_fd(&hot_descr)).is_some());
+        let frame = backend.execute_token(&token, &[Value::Int(0)]);
+        assert!(Arc::ptr_eq(
+            &backend.get_latest_descr_arc(&frame),
+            &exit_descr
+        ));
+        assert_eq!(backend.get_int_value(&frame, 0), 108);
+        assert!(!jit_exc_is_pending());
+    }
+
+    /// After that merge, a raising `CallN` still takes the `GuardNoException`
+    /// exit and `llmodel.py grab_exc_value` reports the raised object. The
+    /// same holds when the raising call sits in the spliced bridge body.
+    #[test]
+    fn pending_exception_survives_a_merged_loop() {
+        let _test_gil = crate::test_gil();
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
+        let _exception_guard = exception_test_guard();
+        jit_exc_clear();
+        clear_test_exception_call_log();
+        let raised = make_fake_exc(0x1111);
+        set_test_exception_state(raised);
+        let backend = CraneliftBackend::new();
+        backend.attach_default_test_descrs();
+        let label = make_label_descr(31);
+        let exit_descr = mk_test_resume_guard_descr(vec![Type::Int]);
+        let hot_descr = mk_test_resume_guard_descr(vec![Type::Int]);
+        let exc_descr = mk_test_resume_guard_descr(vec![Type::Int]);
+        let call_descr = make_call_descr(vec![Type::Int], Type::Void);
+        let noexc = Op::with_descr(OpCode::GuardNoException, &[], exc_descr.clone());
+        noexc.pos().set(OpRef::void_op(12));
+        noexc.set_fail_arg_types(vec![Type::Int]);
+        noexc.setfailargs(smallvec::smallvec![rb(OpRef::input_arg_int(0))]);
+        let inputargs = vec![InputArg::new_int_rc(0)];
+        let ops = vec![
+            mk_op_with_descr(
+                OpCode::Label,
+                &[OpRef::input_arg_int(0)],
+                OpRef::NONE.raw(),
+                label.clone(),
+                &arena,
+            ),
+            mk_op_with_descr(
+                OpCode::CallN,
+                &[
+                    OpRef::const_int(maybe_raise_test_exception as *const () as i64),
+                    OpRef::input_arg_int(0),
+                ],
+                OpRef::NONE.raw(),
+                call_descr.clone(),
+                &arena,
+            ),
+            OpRc::new(noexc),
+            mk_op(
+                OpCode::IntAdd,
+                &[OpRef::input_arg_int(0), OpRef::const_int(1)],
+                1,
+                &arena,
+            ),
+            mk_op(
+                OpCode::IntLt,
+                &[OpRef::int_op(1), OpRef::const_int(100)],
+                2,
+                &arena,
+            ),
+            guard_op(
+                OpCode::GuardTrue,
+                OpRef::int_op(2),
+                OpRef::int_op(1),
+                10,
+                exit_descr.clone(),
+                &arena,
+            ),
+            mk_op(
+                OpCode::IntAnd,
+                &[OpRef::int_op(1), OpRef::const_int(1)],
+                3,
+                &arena,
+            ),
+            mk_op(
+                OpCode::IntEq,
+                &[OpRef::int_op(3), OpRef::const_int(0)],
+                4,
+                &arena,
+            ),
+            guard_op(
+                OpCode::GuardTrue,
+                OpRef::int_op(4),
+                OpRef::int_op(1),
+                11,
+                hot_descr.clone(),
+                &arena,
+            ),
+            mk_op_with_descr(
+                OpCode::Jump,
+                &[OpRef::int_op(1)],
+                OpRef::NONE.raw(),
+                label.clone(),
+                &arena,
+            ),
+        ];
+        let token = JitCellToken::new(9211);
+        token.record_target_token(label.clone());
+        backend.compile_loop(&inputargs, &ops, &token).unwrap();
+        let entry_before = token
+            .compiled
+            .get()
+            .unwrap()
+            .downcast_ref::<CompiledLoop>()
+            .unwrap()
+            .entry_code_ptr
+            .load(Ordering::Acquire);
+        let bridge_ops = vec![
+            mk_op(
+                OpCode::IntAdd,
+                &[OpRef::input_arg_int(0), OpRef::const_int(10)],
+                1,
+                &arena,
+            ),
+            mk_op_with_descr(
+                OpCode::Jump,
+                &[OpRef::int_op(1)],
+                OpRef::NONE.raw(),
+                label.clone(),
+                &arena,
+            ),
+        ];
+        backend
+            .compile_bridge(
+                as_fd(&hot_descr),
+                &[InputArg::new_int_rc(0)],
+                &bridge_ops,
+                &token,
+            )
+            .unwrap();
+        let entry_after = token
+            .compiled
+            .get()
+            .unwrap()
+            .downcast_ref::<CompiledLoop>()
+            .unwrap()
+            .entry_code_ptr
+            .load(Ordering::Acquire);
+        assert_ne!(entry_before, entry_after);
+        let frame = backend.execute_token(&token, &[Value::Int(0)]);
+        latest_matches(&backend, &frame, &exc_descr);
+        assert_eq!(backend.get_int_value(&frame, 0), 11);
+        assert_eq!(exc_class_of(&backend, &frame), 0x1111);
+        assert_eq!(backend.grab_exc_value(&frame), GcRef(raised as usize));
+        assert!(!jit_exc_is_pending());
+
+        jit_exc_clear();
+        clear_test_exception_call_log();
+        set_test_exception_state(raised);
+        let label_b = make_label_descr(32);
+        let exit_b = mk_test_resume_guard_descr(vec![Type::Int]);
+        let hot_b = mk_test_resume_guard_descr(vec![Type::Int]);
+        let exc_b = mk_test_resume_guard_descr(vec![Type::Int]);
+        let bridge_noexc = Op::with_descr(OpCode::GuardNoException, &[], exc_b.clone());
+        bridge_noexc.pos().set(OpRef::void_op(20));
+        bridge_noexc.set_fail_arg_types(vec![Type::Int]);
+        bridge_noexc.setfailargs(smallvec::smallvec![rb(OpRef::input_arg_int(0))]);
+        let ops_b = vec![
+            mk_op_with_descr(
+                OpCode::Label,
+                &[OpRef::input_arg_int(0)],
+                OpRef::NONE.raw(),
+                label_b.clone(),
+                &arena,
+            ),
+            mk_op(
+                OpCode::IntAdd,
+                &[OpRef::input_arg_int(0), OpRef::const_int(1)],
+                1,
+                &arena,
+            ),
+            mk_op(
+                OpCode::IntLt,
+                &[OpRef::int_op(1), OpRef::const_int(100)],
+                2,
+                &arena,
+            ),
+            guard_op(
+                OpCode::GuardTrue,
+                OpRef::int_op(2),
+                OpRef::int_op(1),
+                10,
+                exit_b.clone(),
+                &arena,
+            ),
+            mk_op(
+                OpCode::IntAnd,
+                &[OpRef::int_op(1), OpRef::const_int(1)],
+                3,
+                &arena,
+            ),
+            mk_op(
+                OpCode::IntEq,
+                &[OpRef::int_op(3), OpRef::const_int(0)],
+                4,
+                &arena,
+            ),
+            guard_op(
+                OpCode::GuardTrue,
+                OpRef::int_op(4),
+                OpRef::int_op(1),
+                11,
+                hot_b.clone(),
+                &arena,
+            ),
+            mk_op_with_descr(
+                OpCode::Jump,
+                &[OpRef::int_op(1)],
+                OpRef::NONE.raw(),
+                label_b.clone(),
+                &arena,
+            ),
+        ];
+        let token_b = JitCellToken::new(9212);
+        token_b.record_target_token(label_b.clone());
+        backend.compile_loop(&inputargs, &ops_b, &token_b).unwrap();
+        let entry_b_before = token_b
+            .compiled
+            .get()
+            .unwrap()
+            .downcast_ref::<CompiledLoop>()
+            .unwrap()
+            .entry_code_ptr
+            .load(Ordering::Acquire);
+        let bridge_ops_b = vec![
+            mk_op_with_descr(
+                OpCode::CallN,
+                &[
+                    OpRef::const_int(maybe_raise_test_exception as *const () as i64),
+                    OpRef::const_int(1),
+                ],
+                OpRef::NONE.raw(),
+                call_descr,
+                &arena,
+            ),
+            OpRc::new(bridge_noexc),
+            mk_op(
+                OpCode::IntAdd,
+                &[OpRef::input_arg_int(0), OpRef::const_int(10)],
+                1,
+                &arena,
+            ),
+            mk_op_with_descr(
+                OpCode::Jump,
+                &[OpRef::int_op(1)],
+                OpRef::NONE.raw(),
+                label_b,
+                &arena,
+            ),
+        ];
+        backend
+            .compile_bridge(
+                as_fd(&hot_b),
+                &[InputArg::new_int_rc(0)],
+                &bridge_ops_b,
+                &token_b,
+            )
+            .unwrap();
+        let entry_b_after = token_b
+            .compiled
+            .get()
+            .unwrap()
+            .downcast_ref::<CompiledLoop>()
+            .unwrap()
+            .entry_code_ptr
+            .load(Ordering::Acquire);
+        assert_ne!(entry_b_before, entry_b_after);
+        let frame_b = backend.execute_token(&token_b, &[Value::Int(0)]);
+        latest_matches(&backend, &frame_b, &exc_b);
+        assert_eq!(backend.get_int_value(&frame_b, 0), 1);
+        assert_eq!(exc_class_of(&backend, &frame_b), 0x1111);
+        assert_eq!(backend.grab_exc_value(&frame_b), GcRef(raised as usize));
+        assert!(!jit_exc_is_pending());
     }
 
     /// A `DebugMergePoint` ConstPtr is absent from the gc table and stays
@@ -37821,6 +38285,92 @@ mod tests {
         assert_ne!(moved_root, root);
         assert_eq!(unsafe { *(moved_root.0 as *const u64) }, 0xABCDEF01);
         assert_eq!(call_result, 123);
+    }
+
+    /// `AbstractCallBuilder.emit` has one `pop_gcmap`, whose architecture
+    /// hook performs `_reload_frame_if_necessary` once.  A surviving Ref is
+    /// then bound to its `FrameManager` home, so the next collecting call does
+    /// not spill the unchanged value again (`RegisterManager.loc`).
+    #[test]
+    fn adjacent_collecting_calls_reload_once_and_reuse_ref_home() {
+        let _test_gil = crate::test_gil();
+        let arena = CompileArena::new();
+        let _const_ptr_guard = const_ptr_gc_test_guard();
+
+        let compile = |calls: usize, token_id: i64| {
+            let mut gc = MiniMarkGC::with_config(GcConfig {
+                nursery_size: 160,
+                large_object_threshold: 1024,
+                ..GcConfig::default()
+            });
+            gc.register_type(TypeInfo::simple(16));
+            let backend = backend_with_gc(gc);
+            let descr = make_call_descr(vec![Type::Int], Type::Int);
+            let inputargs = vec![InputArg::new_ref_rc(0)];
+            let mut ops = vec![mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_ref(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            )];
+            for i in 0..calls {
+                ops.push(mk_op_with_descr(
+                    OpCode::CallI,
+                    &[
+                        OpRef::const_int(collect_nursery_via_runtime as *const () as usize as i64),
+                        OpRef::const_int(0),
+                    ],
+                    (i + 1) as u32,
+                    descr.clone(),
+                    &arena,
+                ));
+            }
+            ops.push(mk_op(
+                OpCode::Finish,
+                &[OpRef::input_arg_ref(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ));
+            let token = JitCellToken::new(token_id);
+            backend.compile_loop(&inputargs, &ops, &token).unwrap();
+            backend.last_body_clif()
+        };
+
+        let zero = compile(0, 15_120);
+        let one = compile(1, 15_121);
+        let two = compile(2, 15_122);
+        let frame_reloads = |clif: &str| {
+            clif.lines()
+                .filter(|line| line.contains("load.i64") && line.contains("-8"))
+                .count()
+        };
+        let frame_barriers = |clif: &str| {
+            clif.lines()
+                .filter(|line| line.contains("load.i8") && line.contains("-4"))
+                .count()
+        };
+        let non_gcmap_frame_stores = |clif: &str| {
+            clif.lines()
+                .filter(|line| {
+                    let line = line.trim();
+                    line.starts_with("store") && line.contains('+') && !line.contains("+24")
+                })
+                .count()
+        };
+
+        assert_eq!(frame_reloads(&one), frame_reloads(&zero) + 1, "{one}");
+        assert_eq!(frame_reloads(&two), frame_reloads(&zero) + 2, "{two}");
+        assert_eq!(frame_barriers(&one), frame_barriers(&zero) + 1, "{one}");
+        assert_eq!(frame_barriers(&two), frame_barriers(&zero) + 2, "{two}");
+        assert!(
+            non_gcmap_frame_stores(&one) > non_gcmap_frame_stores(&zero),
+            "the first call must publish the live Ref home:\n{one}"
+        );
+        assert_eq!(
+            non_gcmap_frame_stores(&two),
+            non_gcmap_frame_stores(&one),
+            "the unchanged Ref must not be stored again before call two:\n{two}"
+        );
     }
 
     /// Raw `DONE_REF` after a residual that forces a minor collection.

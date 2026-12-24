@@ -985,6 +985,18 @@ pub fn pin_root(root: PyObjectRef) -> PyObjectRef {
     })
 }
 
+/// Pin `root` only when the active collector owns it: a table that may be a
+/// stack temporary or a `malloc_raw` box has no GC header to trace. Root
+/// protocol (`framework.py` `push_roots`), not a semantic ownership query;
+/// the enclosing [`RootScope`]'s close truncates the pin with the bracket,
+/// and source translation erases the whole call (`shadow_stack_erase`).
+#[inline]
+pub fn pin_root_if_owned(root: PyObjectRef) {
+    if crate::gc_hook::try_gc_owns_object(root as crate::gc_hook::GCREF) {
+        let _ = pin_root(root);
+    }
+}
+
 /// Reload the current top shadow-stack entry after a call that may have moved
 /// it. `root` names the value the top slot was published with; the runtime read
 /// ignores that copy and answers the slot, which a collection forwards in
@@ -1918,6 +1930,21 @@ mod tests {
             assert_eq!(shadow_stack_len(), before + 2);
             assert_eq!(shadow_stack_get(before) as usize, 0xDEAD_BEEF);
             assert_eq!(shadow_stack_get(before + 1) as usize, 0xCAFE_F00D);
+        }
+        assert_eq!(shadow_stack_len(), before);
+    }
+
+    /// An unmanaged stack word is not a collector object; the helper
+    /// must not grow the shadow stack.
+    #[test]
+    fn pin_root_if_owned_skips_unowned_words() {
+        let before = shadow_stack_len();
+        {
+            let _roots = push_roots();
+            let recorded = shadow_stack_len();
+            let mut stack_word: u64 = 0xDEAD_BEEF;
+            pin_root_if_owned((&mut stack_word as *mut u64) as PyObjectRef);
+            assert_eq!(shadow_stack_len(), recorded);
         }
         assert_eq!(shadow_stack_len(), before);
     }

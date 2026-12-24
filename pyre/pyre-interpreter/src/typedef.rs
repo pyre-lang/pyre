@@ -32570,8 +32570,7 @@ pub(crate) fn set_descr_contains(
             if !set_type_error_matched(&mut e) {
                 return Err(e);
             }
-            let e_slot = pyre_object::gc_roots::shadow_stack_len();
-            let _ = pyre_object::gc_roots::pin_root(e.as_gc_ref());
+            let e_slot = e.pin(&_roots);
             let converted =
                 convert_set_to_frozenset(pyre_object::gc_roots::shadow_stack_get(other_slot));
             if pyre_object::gc_hook::gc_alloc_failed_pending()
@@ -32580,9 +32579,8 @@ pub(crate) fn set_descr_contains(
                 return Err(crate::runtime_ops::fetch_memory_error());
             }
             let Some(w_f) = converted else {
-                return Err(crate::PyError::from_raw(
-                    pyre_object::gc_roots::shadow_stack_get(e_slot),
-                ));
+                e.reload(&_roots, e_slot);
+                return Err(e);
             };
             crate::type_methods::set_contains_checked(
                 pyre_object::gc_roots::shadow_stack_get(set_slot),
@@ -32625,8 +32623,7 @@ fn set_discard_from_set(w_set: PyObjectRef, w_item: PyObjectRef) -> Result<bool,
             if !set_type_error_matched(&mut e) {
                 return Err(e);
             }
-            let e_slot = pyre_object::gc_roots::shadow_stack_len();
-            let _ = pyre_object::gc_roots::pin_root(e.as_gc_ref());
+            let e_slot = e.pin(&_roots);
             let converted =
                 convert_set_to_frozenset(pyre_object::gc_roots::shadow_stack_get(item_slot));
             if pyre_object::gc_hook::gc_alloc_failed_pending()
@@ -32635,9 +32632,8 @@ fn set_discard_from_set(w_set: PyObjectRef, w_item: PyObjectRef) -> Result<bool,
                 return Err(crate::runtime_ops::fetch_memory_error());
             }
             let Some(w_f) = converted else {
-                return Err(crate::PyError::from_raw(
-                    pyre_object::gc_roots::shadow_stack_get(e_slot),
-                ));
+                e.reload(&_roots, e_slot);
+                return Err(e);
             };
             set_remove(pyre_object::gc_roots::shadow_stack_get(set_slot), w_f)
         }
@@ -34325,7 +34321,7 @@ fn set_op_inplace_xor(
 /// `setobject.py W_BaseSetObject.descr_add` as `BuiltinCode2.fastfunc_2`.
 ///
 /// Receiver check (`unwrap_spec W_BaseSetObject`) then `set_add_value`
-/// (`IntegerSetStrategy.add` / hash + store). `gateway.py BuiltinCode2.fastcall_2`
+/// (`SetStrategy.add(w_key)`). `gateway.py BuiltinCode2.fastcall_2`
 /// and `funcrun` both end in this `fastfunc_2(space, w1, w2)` body, so the
 /// unwrap lives only here.
 pub fn __majit_fastfunc_2_set_descr_add(

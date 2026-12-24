@@ -3275,6 +3275,13 @@ pub(crate) struct StoreCore {
     declarations: FuncObjDeclarations,
     /// How many of `declarations` this store has registered.
     declared_upto: std::cell::Cell<usize>,
+    /// Spellings that named two function objects (`bookkeeper.py
+    /// Bookkeeper.getdesc` / `description.py FunctionDesc`). Sorted so a
+    /// later registration cannot rebind them.
+    ambiguous_paths: std::cell::RefCell<Vec<Rc<CallPath>>>,
+    /// Owner-leaf spellings a trait-impl fill bound, sorted like
+    /// `ambiguous_paths` (`bookkeeper.py Bookkeeper.getdesc`).
+    filled_owner_leaves: std::cell::RefCell<Vec<Rc<CallPath>>>,
 }
 
 /// A funcobj the front end declared under the path its call sites name:
@@ -3918,17 +3925,30 @@ impl StoreCore {
     /// pass, so its build catches up on all of them. Another alias of the
     /// same funcobj folds its stamps onto the stored slot. A path already
     /// declared keeps its first funcobj, as `FunctionDesc.cachedgraph`
-    /// returns the graph it built first for a key.
+    /// returns the graph it built first for a key. A spelling already
+    /// bound to a different funcobj identity is left unresolved
+    /// (`bookkeeper.py Bookkeeper.getdesc`).
     fn declare(&self, declared: DeclaredFuncObj) {
         let DeclaredFuncObj {
             path,
             graph,
             transform,
         } = declared;
-        if self.path_to_key.borrow().contains_key(&path) {
+        let key = graph.graph_key();
+        let existing = self.path_to_key.borrow().get(&path).cloned();
+        let displaced = existing.as_ref().is_none_or(|old| old.0 != key.0)
+            && self.displace_filled_owner_leaf(&path);
+        if !displaced && self.is_ambiguous_path(&path) {
             return;
         }
-        let key = graph.graph_key();
+        if !displaced && let Some(existing) = existing {
+            if existing.0 == key.0 {
+                return;
+            }
+            self.unbind_path(&path);
+            self.record_ambiguous_path(Rc::new(path));
+            return;
+        }
         let identity = graph.header().func_identity_path.clone();
         let mut attrs = FuncObjAttrs::from_decorator_hints(&transform.hints);
         {
@@ -3954,7 +3974,7 @@ impl StoreCore {
                 }
             }
         }
-        self.bind_path(path.clone(), key);
+        self.bind_primary_path(path.clone(), key);
         self.bind_stamped_identity(&path, identity.as_deref());
     }
 
@@ -4213,7 +4233,7 @@ impl StoreCore {
                 self.built_keys.get_mut().push(key.clone());
             }
         }
-        self.bind_path(path.clone(), key);
+        self.bind_primary_path(path.clone(), key);
         self.bind_stamped_identity(&path, identity.as_deref());
     }
 
@@ -4262,7 +4282,7 @@ impl StoreCore {
                     // Same GraphKey is one funcobj (`bookkeeper.py
                     // Bookkeeper.getdesc`). Bind this spelling even when the
                     // occupying LazyGraph is a different unbuilt handle.
-                    self.bind_path(path.clone(), key);
+                    self.bind_primary_path(path.clone(), key);
                     self.bind_stamped_identity(&path, identity.as_deref());
                     return;
                 };
@@ -4275,7 +4295,7 @@ impl StoreCore {
                 return;
             }
         }
-        self.bind_path(path.clone(), key);
+        self.bind_primary_path(path.clone(), key);
         self.bind_stamped_identity(&path, identity.as_deref());
     }
 
@@ -5065,8 +5085,16 @@ impl StoreCore {
 
     /// Record `path` as a spelling of `key`. The slot of `key` owns the
     /// sorted list (`bookkeeper.py getdesc`: one desc per callable).
+    /// An ambiguous spelling stays unresolved (`bookkeeper.py
+    /// Bookkeeper.getdesc` / `description.py FunctionDesc`).
     fn bind_path(&self, path: CallPath, key: GraphKey) {
         let path = Rc::new(path);
+        let previous = self.path_to_key.borrow().get(&path).cloned();
+        let displaced = previous.as_ref().is_none_or(|old| old.0 != key.0)
+            && self.displace_filled_owner_leaf(&path);
+        if !displaced && self.is_ambiguous_path(&path) {
+            return;
+        }
         let previous = self
             .path_to_key
             .borrow_mut()
@@ -5077,6 +5105,126 @@ impl StoreCore {
             self.remove_spelling(&old, &path);
         }
         self.add_spelling(&key, path);
+    }
+
+    /// Primary graph registration (`insert` / `insert_lazy` / `declare`).
+    /// `bookkeeper.py Bookkeeper.getdesc`: one desc per function object;
+    /// a spelling already bound to a different funcobj identity
+    /// (`GraphKey.0`) is unbound and recorded so a later registration
+    /// cannot rebind it. Identity spellings stay bound. Re-registration
+    /// of the same GraphKey, or of the same identity, keeps the current
+    /// overwrite. An inherent of a filled owner-leaf displaces the fill
+    /// rather than joining that equal-standing census.
+    fn bind_primary_path(&self, path: CallPath, key: GraphKey) {
+        let previous = self.path_to_key.borrow().get(&path).cloned();
+        if previous.as_ref().is_none_or(|old| old.0 != key.0)
+            && self.displace_filled_owner_leaf(&path)
+        {
+            self.bind_path(path, key);
+            return;
+        }
+        if self.is_ambiguous_path(&path) {
+            return;
+        }
+        match previous {
+            Some(old) if old == key => self.bind_path(path, key),
+            Some(old) if old.0 != key.0 => {
+                self.unbind_path(&path);
+                self.record_ambiguous_path(Rc::new(path));
+            }
+            _ => self.bind_path(path, key),
+        }
+    }
+
+    fn graph_spec_rank(spec: crate::parse::GraphSpecialization) -> u8 {
+        match spec {
+            crate::parse::GraphSpecialization::Regular => 0,
+            crate::parse::GraphSpecialization::AccessDirect => 1,
+        }
+    }
+
+    fn call_path_cmp(a: &CallPath, b: &CallPath) -> std::cmp::Ordering {
+        a.segments.cmp(&b.segments).then(
+            Self::graph_spec_rank(a.specialization).cmp(&Self::graph_spec_rank(b.specialization)),
+        )
+    }
+
+    fn is_ambiguous_path(&self, path: &CallPath) -> bool {
+        self.ambiguous_paths
+            .borrow()
+            .binary_search_by(|bound| Self::call_path_cmp(bound, path))
+            .is_ok()
+    }
+
+    fn record_ambiguous_path(&self, path: Rc<CallPath>) {
+        let mut paths = self.ambiguous_paths.borrow_mut();
+        match paths.binary_search_by(|bound| Self::call_path_cmp(bound, &path)) {
+            Ok(_) => {}
+            Err(i) => paths.insert(i, path),
+        }
+    }
+
+    fn is_filled_owner_leaf(&self, path: &CallPath) -> bool {
+        self.filled_owner_leaves
+            .borrow()
+            .binary_search_by(|bound| Self::call_path_cmp(bound, path))
+            .is_ok()
+    }
+
+    /// Record `path` as a trait-impl owner-leaf fill. A second fill of the
+    /// same spelling is equal-standing and stays unresolved
+    /// (`bookkeeper.py Bookkeeper.getdesc`).
+    pub(crate) fn record_owner_leaf_fill(&self, path: CallPath) {
+        let path = Rc::new(path);
+        let mut paths = self.filled_owner_leaves.borrow_mut();
+        match paths.binary_search_by(|bound| Self::call_path_cmp(bound, &path)) {
+            Ok(_) => {
+                drop(paths);
+                self.unbind_path(&path);
+                self.record_ambiguous_path(path);
+            }
+            Err(i) => paths.insert(i, path),
+        }
+    }
+
+    /// A second trait-impl fill of an already-filled owner-leaf stays
+    /// unresolved; an inherent occupying the spelling is left bound.
+    pub(crate) fn collide_owner_leaf_fill(&self, path: &CallPath) {
+        if !self.is_filled_owner_leaf(path) {
+            return;
+        }
+        self.unbind_path(path);
+        self.record_ambiguous_path(Rc::new(path.clone()));
+    }
+
+    fn take_filled_owner_leaf(&self, path: &CallPath) -> bool {
+        let mut paths = self.filled_owner_leaves.borrow_mut();
+        match paths.binary_search_by(|bound| Self::call_path_cmp(bound, path)) {
+            Ok(i) => {
+                paths.remove(i);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn clear_ambiguous_path(&self, path: &CallPath) {
+        let mut paths = self.ambiguous_paths.borrow_mut();
+        if let Ok(i) = paths.binary_search_by(|bound| Self::call_path_cmp(bound, path)) {
+            paths.remove(i);
+        }
+    }
+
+    /// An inherent registration of a filled owner-leaf displaces the
+    /// fill rather than marking the spelling ambiguous (`bookkeeper.py
+    /// Bookkeeper.getdesc`).
+    fn displace_filled_owner_leaf(&self, path: &CallPath) -> bool {
+        if !self.take_filled_owner_leaf(path) {
+            return false;
+        }
+        self.clear_ambiguous_path(path);
+        self.unbind_path(path);
+        true
     }
 
     /// Drop `path` from `path_to_key` and the slot spelling list.
@@ -5266,19 +5414,16 @@ impl StoreCore {
     /// store does not already bind it to a different key. Ambiguous
     /// spellings stay unbound (`bookkeeper.py Bookkeeper.getdesc`).
     pub(crate) fn bind_unique_alias_proposals(&mut self, mut proposals: Vec<(CallPath, GraphKey)>) {
-        fn spec_rank(spec: crate::parse::GraphSpecialization) -> u8 {
-            match spec {
-                crate::parse::GraphSpecialization::Regular => 0,
-                crate::parse::GraphSpecialization::AccessDirect => 1,
-            }
-        }
         proposals.sort_by(|a, b| {
             a.0.segments
                 .cmp(&b.0.segments)
-                .then(spec_rank(a.0.specialization).cmp(&spec_rank(b.0.specialization)))
+                .then(
+                    Self::graph_spec_rank(a.0.specialization)
+                        .cmp(&Self::graph_spec_rank(b.0.specialization)),
+                )
                 .then(a.1.0.cmp(&b.1.0))
                 .then(a.1.1.cmp(&b.1.1))
-                .then(spec_rank(a.1.2).cmp(&spec_rank(b.1.2)))
+                .then(Self::graph_spec_rank(a.1.2).cmp(&Self::graph_spec_rank(b.1.2)))
         });
         let mut i = 0;
         while i < proposals.len() {
@@ -5291,11 +5436,15 @@ impl StoreCore {
             let path = proposals[i].0.clone();
             if !unique {
                 self.unbind_path(&path);
+                self.record_ambiguous_path(Rc::new(path));
             } else {
                 match self.key_for(&path) {
                     None => self.bind_path(path, key0),
                     Some(existing) if existing == key0 => {}
-                    Some(_) => self.unbind_path(&path),
+                    Some(_) => {
+                        self.unbind_path(&path);
+                        self.record_ambiguous_path(Rc::new(path));
+                    }
                 }
             }
             i = j;
@@ -8097,15 +8246,25 @@ impl CallControl {
         is_known_by_value_struct(&self.known_struct_names, name)
     }
 
-    /// Field-row owner for ARRAY.OF. Prefer a harvested instantiation
-    /// (`get_ll_dict` DICTENTRY) when interned OF kept `<K,V>`. The
-    /// TypeDecl template is used only when both the instantiation and the
-    /// template have registered layouts with equal `size`, `align`,
-    /// `gckind` and `fields` (`get_interiorfield_descr` keys on ARRAY.OF).
+    /// Field-row owner for ARRAY.OF. `rordereddict.py` `get_ll_dict` mints
+    /// one DICTENTRY per `(DICTKEY, DICTVALUE)`. Interned ARRAY.OF names a
+    /// key by its ClassDef identity while harvested field rows use the CAST
+    /// leaf, so each type argument is rewritten to that leaf with leading
+    /// pointer markers kept, and accepted only when
+    /// [`majit_ir::descr::struct_id_for_name`] of the original and rewritten
+    /// spellings agree. The TypeDecl template is used only when both the
+    /// instantiation and the template have registered layouts with equal
+    /// `size`, `align`, `gckind` and `fields` (`get_interiorfield_descr`
+    /// keys on ARRAY.OF).
     fn array_of_field_owner(&self, elem_name: &str) -> Option<String> {
         let compact = elem_name.replace(", ", ",");
         if self.struct_fields.fields.contains_key(&compact) {
             return Some(compact);
+        }
+        if let Some(rewritten) = self.rewrite_array_of_field_owner_args(&compact)
+            && self.struct_fields.fields.contains_key(&rewritten)
+        {
+            return Some(rewritten);
         }
         if spelling_is_concrete_instantiation(&compact) {
             // `get_ll_dict` DICTENTRY: resolve the instantiated STRUCT
@@ -8173,6 +8332,48 @@ impl CallControl {
         }?;
         let raw = raw.replace(", ", ",");
         Some(self.array_of_field_owner(&raw).unwrap_or(raw))
+    }
+
+    /// Rewrite each top-level generic argument: split off leading pointer
+    /// markers (`*const `, `*mut `, `&mut `, `&`, repeated), apply
+    /// [`majit_ir::descr::class_root_leaf`] to the remainder, and re-prepend
+    /// the markers. A changed argument is accepted only when
+    /// [`majit_ir::descr::struct_id_for_name`] of the original and rewritten
+    /// spellings are both `Some` and equal; otherwise the rewrite is `None`.
+    fn rewrite_array_of_field_owner_args(&self, compact: &str) -> Option<String> {
+        let span = majit_ir::descr::generic_args_span(compact)?;
+        let start = compact.find('<')?;
+        let inner = span.strip_prefix('<')?.strip_suffix('>')?;
+        let args = crate::front::mir::split_top_level_type_args(inner);
+        let mut rewritten = Vec::with_capacity(args.len());
+        for arg in args {
+            let remainder = majit_ir::descr::strip_pointer_markers(arg);
+            let markers = if remainder.is_empty() {
+                ""
+            } else {
+                match arg.find(remainder) {
+                    Some(pos) => &arg[..pos],
+                    None => "",
+                }
+            };
+            let new_arg = format!("{}{}", markers, majit_ir::descr::class_root_leaf(remainder));
+            if new_arg != arg {
+                let orig_id = majit_ir::descr::struct_id_for_name(arg);
+                let new_id = majit_ir::descr::struct_id_for_name(&new_arg);
+                match (orig_id, new_id) {
+                    (Some(a), Some(b)) if a == b => {}
+                    _ => return None,
+                }
+            }
+            rewritten.push(new_arg);
+        }
+        let end = start + span.len();
+        Some(format!(
+            "{}<{}>{}",
+            &compact[..start],
+            rewritten.join(","),
+            &compact[end..]
+        ))
     }
 
     /// TypeDecl template: the name is not a concrete inst, and a registered
@@ -11408,11 +11609,14 @@ impl CallControl {
     /// Register a concrete trait-impl method under its trait-impl identity
     /// (`CallPath::for_trait_impl_method`, `<Impl#{id}>`).
     ///
-    /// When `fill_owner_leaf` is set, owner-leaf is filled only if vacant:
-    /// an inherent of this leaf on this owner already occupies it. The
-    /// `dyn Trait` PBC family lists the identity path, never the inherent
-    /// that may sit at owner-leaf. Primitive `Self` (no ADT owner) leaves
-    /// owner-leaf unset so two widths do not collapse onto one path.
+    /// When `fill_owner_leaf` is set, owner-leaf is a provisional fill if
+    /// vacant: an inherent of this leaf on this owner takes the spelling
+    /// in either registration order. A second trait-impl fill of an
+    /// already-filled spelling stays unresolved (`bookkeeper.py
+    /// Bookkeeper.getdesc`). The `dyn Trait` PBC family lists the identity
+    /// path, never the inherent that may sit at owner-leaf. Primitive
+    /// `Self` (no ADT owner) leaves owner-leaf unset so two widths do not
+    /// collapse onto one path.
     pub fn register_trait_impl_method(
         &mut self,
         impl_type: &str,
@@ -11431,7 +11635,10 @@ impl CallControl {
         if fill_owner_leaf {
             let owner_leaf = CallPath::for_impl_method(impl_type, method_name);
             if !self.function_graphs.names_funcobj(&owner_leaf) {
-                self.register_function_graph(owner_leaf, graph);
+                self.register_function_graph(owner_leaf.clone(), graph);
+                self.function_graphs.record_owner_leaf_fill(owner_leaf);
+            } else {
+                self.function_graphs.collide_owner_leaf_fill(&owner_leaf);
             }
         }
     }
@@ -14667,12 +14874,19 @@ impl CallControl {
             .map(|s| s.to_string())
             .unwrap_or_else(|| declared.clone());
         let kind = return_type_string_to_value_type(Some(&effective));
+        // `history.py getkind`: the register bank follows the pointee's gckind.
+        // An rstr result stays ref even when its Rust newtype wrapper has a raw
+        // nominal layout (`translator::rtyper::cutover::declared_return_annotation`
+        // gives string-result metadata the same precedence).
+        let returns_str =
+            graph.return_is_str || effective == crate::translator::rtyper::cutover::STR_RETURN_TYPE;
         // Use the same declared repr as the annotator. A headerless native
         // layout alone does not make a nominal instance a raw-word owner.
-        // Intern of `*mut T` whose projector is `SomePtr` is int
-        // (`history.getkind`); a classed T stays Ref. The frontend token
-        // stays `"ref"`.
+        // Intern of `*mut T` whose projector is `SomePtr`, or a leftover
+        // `"ref"` of a non-GC `RawPtr` (`history.py getkind` of `Ptr` with
+        // `TO._gckind == 'raw'`), is int.
         if kind == Type::Ref
+            && !returns_str
             && graph.return_class_root.as_deref().is_some_and(|root| {
                 crate::annotator::bookkeeper::raw_struct_ptr_from_layout(
                     &self.struct_fields,
@@ -16114,6 +16328,11 @@ impl CallControl {
         self.target_to_path_and_graph(target)
             .map(|(path, _)| path)
             .or_else(|| self.target_to_path(target))
+            // `graphanalyze.py` `GraphAnalyzer.analyze` reads funcobj.graph
+            // from the direct_call's function Constant. A residual fn-const
+            // still owns that graph even though target_to_path rejects it
+            // as a graph-discovery call.
+            .or_else(|| self.fn_const_canonical_path(target))
     }
 
     /// Graph key of a function-item constant: FunDecl identity, then
@@ -18604,6 +18823,16 @@ impl CallControl {
         let graph = match self.function_graphs.get(path) {
             Some(g) => g,
             None => {
+                // `writeanalyze.py` `ReadWriteAnalyzer` of a missing
+                // specialized copy still walks `funcobj.graph` of the
+                // template (`residual_inst_template_call_path`) and of
+                // `__majit_call_target_<fn>` (`user_path_behind_majit_call_target`).
+                if let Some(user) = user_path_behind_majit_call_target(path) {
+                    return self.analyze_can_collect(&user, seen, analyzed);
+                }
+                if let Some(template) = residual_inst_template_call_path(path) {
+                    return self.analyze_can_collect(&template, seen, analyzed);
+                }
                 // collectanalyze.py: analyze_external_call —
                 // if funcobj.random_effects_on_gcobjs → True,
                 // else → bottom_result() (False).
@@ -18699,9 +18928,19 @@ impl CallControl {
                         {
                             break 'walk true;
                         }
+                        // A 0-arg `__fn_const` is a function item
+                        // (`rewrite_op_direct_call` → `ConstFnAddr`), not
+                        // an invocation. RaiseAnalyzer skips it the same
+                        // way (`analyze_can_raise_impl`).
+                        OpKind::Call { target, args, .. }
+                            if crate::model::fn_const_segments(target).is_some()
+                                && args.is_empty() => {}
                         OpKind::Call { target, .. } => {
                             // graphanalyze.py: analyze_direct_call — recurse
-                            let callee_path = match self.target_to_path(target) {
+                            // `funcobj.graph` of the function Constant.
+                            // `target_to_path` rejects `__fn_const`;
+                            // `readwrite_callee_path` still names that graph.
+                            let callee_path = match self.readwrite_callee_path(target) {
                                 Some(p) => p,
                                 // graphanalyze.py: external call → bottom_result (False)
                                 None => continue,
@@ -18873,7 +19112,7 @@ impl CallControl {
     }
 
     fn cached_can_collect(&self, target: &CallTarget, cache: &mut AnalysisCache) -> bool {
-        let path = match self.target_to_path(target) {
+        let path = match self.readwrite_callee_path(target) {
             Some(p) => p,
             // graphanalyze.py: analyze_external_call → bottom_result() (False)
             None => return false,
@@ -19277,20 +19516,15 @@ impl CallControl {
         );
 
         // RPython call.py:326-332 post-conditions on elidable / loopinvariant.
+        // An elidable extraeffect is never `EF_FORCES_VIRTUAL_OR_VIRTUALIZABLE`
+        // (and never `EF_RANDOM_EFFECTS`, which sits above it).
         if elidable || loopinvariant {
-            // S4c degradation converts an unrepresentable concrete raw-set EI
-            // to `EF_RANDOM_EFFECTS`, the same conservative wildcard
-            // `effectinfo.py:285-292` uses when analysis is top.  Preserve the
-            // upstream elidable/loopinvariant postcondition for every
-            // non-degraded EI.
-            if effectinfo.extraeffect != ExtraEffect::RandomEffects {
-                assert!(
-                    effectinfo.extraeffect < ExtraEffect::ForcesVirtualOrVirtualizable,
-                    "getcalldescr: elidable/loopinvariant call has effect {:?} \
-                     >= ForcesVirtualOrVirtualizable",
-                    effectinfo.extraeffect
-                );
-            }
+            assert!(
+                effectinfo.extraeffect < ExtraEffect::ForcesVirtualOrVirtualizable,
+                "getcalldescr: elidable/loopinvariant call has effect {:?} \
+                 >= ForcesVirtualOrVirtualizable",
+                effectinfo.extraeffect
+            );
         }
 
         // RPython call.py:334-335:
@@ -19680,8 +19914,8 @@ impl CallControl {
             }
             // Residual `leaf__inst_<types>` (`residual_generic_fun_segments` /
             // `annlowlevel.specialize`) is the specialized funcobj of the
-            // template FunDecl. `enqueue_residual_inst` does not copy a Void
-            // residual, so GraphStore has only the template. That graph is
+            // template FunDecl. A legacy graph store may carry only the
+            // template rather than the residual copy. That graph is
             // still `funcobj.graph` (`graphanalyze.py` `GraphAnalyzer.analyze`
             // `analyze_direct_call`). Signature checking stays on the
             // specialized call (`getcalldescr` `FUNC.ARGS`); only the
@@ -25798,6 +26032,69 @@ mod tests {
         );
     }
 
+    /// Shared Charon `<Impl>::gc_word` display of two trait-impl
+    /// funcobjs stays unresolved (`bookkeeper.py Bookkeeper.getdesc` /
+    /// `description.py FunctionDesc`). Identity spellings stay bound.
+    /// A third registration of the display does not rebind it. Same
+    /// GraphKey re-registration keeps the spelling bound.
+    #[test]
+    fn bind_path_leaves_shared_impl_display_spelling_unresolved() {
+        let display = CallPath::from_segments(["rordereddict_entries", "<Impl>", "gc_word"]);
+        let bytes_identity = CallPath::from_segments([
+            "rordereddict_entries",
+            "<Impl>",
+            "<impl GcRefOffsets<BytesKey>>",
+            "gc_word",
+        ]);
+        let utf8_identity = CallPath::from_segments([
+            "rordereddict_entries",
+            "<Impl>",
+            "<impl GcRefOffsets<Utf8Str>>",
+            "gc_word",
+        ]);
+        let mut bytes_graph = FunctionGraph::new("rordereddict_entries::<Impl>::gc_word");
+        bytes_graph.source_identity =
+            Some("rordereddict_entries::<Impl>::<impl GcRefOffsets<BytesKey>>::gc_word".into());
+        let mut utf8_graph = FunctionGraph::new("rordereddict_entries::<Impl>::gc_word");
+        utf8_graph.source_identity =
+            Some("rordereddict_entries::<Impl>::<impl GcRefOffsets<Utf8Str>>::gc_word".into());
+        assert_ne!(bytes_graph.graph_key().0, utf8_graph.graph_key().0);
+        let bytes_key = bytes_graph.graph_key();
+        let utf8_key = utf8_graph.graph_key();
+        let mut store = GraphStore::new();
+        store.insert(display.clone(), bytes_graph.clone());
+        store.insert(display.clone(), bytes_graph.clone());
+        assert_eq!(
+            store.key_for(&display),
+            Some(bytes_key.clone()),
+            "same GraphKey re-registration keeps the display bound"
+        );
+        store.insert(bytes_identity.clone(), bytes_graph);
+        store.insert(utf8_identity.clone(), utf8_graph.clone());
+        store.insert(display.clone(), utf8_graph);
+        assert_eq!(
+            store.key_for(&display),
+            None,
+            "ambiguous display stays unbound"
+        );
+        assert_eq!(store.key_for(&bytes_identity), Some(bytes_key));
+        assert_eq!(store.key_for(&utf8_identity), Some(utf8_key.clone()));
+        let mut str_graph = FunctionGraph::new("rordereddict_entries::<Impl>::gc_word");
+        str_graph.source_identity =
+            Some("rordereddict_entries::<Impl>::<impl GcRefOffsets<StrKey>>::gc_word".into());
+        store.insert(display.clone(), str_graph);
+        assert_eq!(
+            store.key_for(&display),
+            None,
+            "a third registration must not rebind an ambiguous display"
+        );
+        assert_eq!(
+            store.key_for(&utf8_identity),
+            Some(utf8_key),
+            "identity spelling stays bound"
+        );
+    }
+
     /// An inherent occupying both the split `for_impl_method` spelling
     /// and the unsplit `[owner, name]` spelling is a different funcobj.
     /// `has_colliding_inherent` must not rebind either (`CallControl.graphs_from`).
@@ -26796,9 +27093,9 @@ mod tests {
     /// the match already classifies (`Option`, `String`) stays that one
     /// word. A known one-word struct keeps its declared size. A thin raw
     /// pointer is classified, so `*mut Foo` keeps one word when the next
-    /// field sits further out (`lltype.Ptr`). An `fn` and a qualified
-    /// `Box` are one word by their type kind, so a wider gap stays the
-    /// fallback pointer.
+    /// field sits further out (`lltype.Ptr`). An `fn` is `FLAG_UNSIGNED`
+    /// (`FuncType._gckind` `'raw'`). A qualified `Box` is one word by
+    /// type kind, so a wider gap stays the fallback pointer.
     #[test]
     fn apply_exact_layout_banks_a_wide_opaque_aggregate_as_struct() {
         use majit_ir::descr::ArrayFlag;
@@ -35410,6 +35707,274 @@ mod tests {
     }
 
     /// `getkind(SingleFloat) == 'int'` (history.py): `f32` banks to the
+    /// Interned ARRAY.OF names the key by ClassDef identity
+    /// (`Entry<keymod::WideKey,*mut PyObject>`); field rows are the CAST
+    /// leaf (`Entry<WideKey,*mut PyObject>`). `get_ll_dict` mints one
+    /// DICTENTRY per `(DICTKEY, DICTVALUE)`, so `f_valid` is the
+    /// instantiation offset. A name with no row does not fall back to
+    /// the template.
+    #[test]
+    fn interiorfielddescrof_interned_class_identity_arg_finds_leaf_row() {
+        let template = "rordereddict_entries::Entry";
+        let key_ty = "WideKey";
+        let elem = format!("{template}<{key_ty},*mut PyObject>");
+        let interned_elem = format!("{template}<keymod::{key_ty},*mut PyObject>");
+        let atid = format!("GcArray<{interned_elem}>");
+        let template_sid = majit_ir::descr::StructId::from_canonical(template);
+        let elem_sid = template_sid.instantiate(&format!("<{key_ty},*mut PyObject>"));
+        let key_sid = majit_ir::descr::StructId::from_canonical(key_ty);
+        let _registry =
+            crate::test_support::register_struct_ids_serialized(std::collections::HashMap::from([
+                (template.to_string(), Some(template_sid)),
+                (elem.clone(), Some(elem_sid)),
+                (key_ty.to_string(), Some(key_sid)),
+                ("keymod::WideKey".to_string(), Some(key_sid)),
+            ]));
+        let template_rows = [
+            ("key".into(), "i64".into()),
+            ("f_valid".into(), "bool".into()),
+            ("value".into(), "*mut PyObject".into()),
+            ("f_hash".into(), "u64".into()),
+        ];
+        let inst_rows = [
+            ("key".into(), key_ty.to_string()),
+            ("f_valid".into(), "bool".into()),
+            ("value".into(), "*mut PyObject".into()),
+            ("f_hash".into(), "u64".into()),
+        ];
+        let names = std::collections::HashSet::from([
+            template.to_string(),
+            elem.clone(),
+            key_ty.to_string(),
+        ]);
+        let template_layout = StructLayout::from_type_strings(
+            &template_rows,
+            &names,
+            &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
+            &HashSet::new(),
+            &std::collections::HashMap::new(),
+        );
+        let key_sizes = std::collections::HashMap::from([(key_ty.to_string(), 16usize)]);
+        let key_aligns = std::collections::HashMap::from([(key_ty.to_string(), 8usize)]);
+        let inst_layout = StructLayout::from_type_strings(
+            &inst_rows,
+            &names,
+            &key_sizes,
+            &key_aligns,
+            &std::collections::HashMap::new(),
+            &HashSet::new(),
+            &std::collections::HashMap::new(),
+        );
+        let template_valid = template_layout
+            .fields
+            .iter()
+            .find(|field| field.name == "f_valid")
+            .expect("template f_valid")
+            .offset;
+        let inst_valid = inst_layout
+            .fields
+            .iter()
+            .find(|field| field.name == "f_valid")
+            .expect("instantiation f_valid")
+            .offset;
+        assert_eq!(template_valid, 8);
+        assert_eq!(inst_valid, 16);
+        let mut cc = CallControl::new();
+        cc.set_known_struct_names(names);
+        let mut fields = crate::front::StructFieldRegistry::default();
+        fields
+            .fields
+            .insert(template.to_string(), template_rows.to_vec());
+        fields.fields.insert(elem.clone(), inst_rows.to_vec());
+        cc.set_struct_fields(fields);
+        cc.set_struct_layout(template_sid, template_layout);
+        cc.set_struct_layout(elem_sid, inst_layout);
+
+        assert_eq!(
+            cc.array_of_field_owner(&interned_elem).as_deref(),
+            Some(elem.as_str())
+        );
+        // One STRUCT per `get_ll_dict` instantiation: an unknown key type
+        // resolves to its own instantiation, never to the bare template.
+        assert_eq!(
+            cc.array_of_field_owner(
+                "rordereddict_entries::Entry<keymod::MissingKey,*mut PyObject>"
+            )
+            .as_deref(),
+            Some("rordereddict_entries::Entry<keymod::MissingKey,*mut PyObject>")
+        );
+
+        let arr = {
+            use crate::translator::rtyper::lltypesystem::lltype::{
+                Array, GCREF, LowLevelType, Struct,
+            };
+            Array::gc(LowLevelType::Struct(Box::new(Struct::new(
+                interned_elem.as_str(),
+                vec![
+                    ("key".into(), LowLevelType::Signed),
+                    ("f_valid".into(), LowLevelType::Bool),
+                    ("value".into(), GCREF.clone()),
+                    ("f_hash".into(), LowLevelType::UnsignedLongLong),
+                ],
+            ))))
+        };
+        let (descr, _) = cc
+            .interiorfielddescrof_keyed(1, &Some(atid), &Some(arr), "f_valid", None, None)
+            .expect("interned interior field descr");
+        let offset = descr
+            .as_interior_field_descr()
+            .expect("InteriorFieldDescr")
+            .field_descr()
+            .offset();
+        assert_eq!(offset, inst_valid);
+        assert_ne!(offset, template_valid);
+    }
+
+    /// Interned ARRAY.OF names `keymod::WideKey` while the CAST leaf row
+    /// is `WideKey`; the two spellings resolve to different StructIds, so
+    /// the rewrite must not take that leaf row (`get_interiorfield_descr`
+    /// keys on the ARRAY.OF type object).
+    #[test]
+    fn interiorfielddescrof_interned_arg_of_other_declaration_does_not_take_leaf_row() {
+        let template = "rordereddict_entries::Entry";
+        let key_ty = "WideKey";
+        let elem = format!("{template}<{key_ty},*mut PyObject>");
+        let interned_elem = format!("{template}<keymod::{key_ty},*mut PyObject>");
+        let atid = format!("GcArray<{interned_elem}>");
+        let template_sid = majit_ir::descr::StructId::from_canonical(template);
+        let elem_sid = template_sid.instantiate(&format!("<{key_ty},*mut PyObject>"));
+        let key_sid = majit_ir::descr::StructId::from_canonical(key_ty);
+        let other_sid = majit_ir::descr::StructId::from_canonical("keymod::WideKey");
+        assert_ne!(other_sid, key_sid);
+        let _registry =
+            crate::test_support::register_struct_ids_serialized(std::collections::HashMap::from([
+                (template.to_string(), Some(template_sid)),
+                (elem.clone(), Some(elem_sid)),
+                (key_ty.to_string(), Some(key_sid)),
+                ("keymod::WideKey".to_string(), Some(other_sid)),
+            ]));
+        let template_rows = [
+            ("key".into(), "i64".into()),
+            ("f_valid".into(), "bool".into()),
+            ("value".into(), "*mut PyObject".into()),
+            ("f_hash".into(), "u64".into()),
+        ];
+        let inst_rows = [
+            ("key".into(), key_ty.to_string()),
+            ("f_valid".into(), "bool".into()),
+            ("value".into(), "*mut PyObject".into()),
+            ("f_hash".into(), "u64".into()),
+        ];
+        let names = std::collections::HashSet::from([
+            template.to_string(),
+            elem.clone(),
+            key_ty.to_string(),
+        ]);
+        let template_layout = StructLayout::from_type_strings(
+            &template_rows,
+            &names,
+            &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
+            &HashSet::new(),
+            &std::collections::HashMap::new(),
+        );
+        let key_sizes = std::collections::HashMap::from([(key_ty.to_string(), 16usize)]);
+        let key_aligns = std::collections::HashMap::from([(key_ty.to_string(), 8usize)]);
+        let inst_layout = StructLayout::from_type_strings(
+            &inst_rows,
+            &names,
+            &key_sizes,
+            &key_aligns,
+            &std::collections::HashMap::new(),
+            &HashSet::new(),
+            &std::collections::HashMap::new(),
+        );
+        let inst_valid = inst_layout
+            .fields
+            .iter()
+            .find(|field| field.name == "f_valid")
+            .expect("instantiation f_valid")
+            .offset;
+        let mut cc = CallControl::new();
+        cc.set_known_struct_names(names);
+        let mut fields = crate::front::StructFieldRegistry::default();
+        fields
+            .fields
+            .insert(template.to_string(), template_rows.to_vec());
+        fields.fields.insert(elem.clone(), inst_rows.to_vec());
+        cc.set_struct_fields(fields);
+        cc.set_struct_layout(template_sid, template_layout);
+        cc.set_struct_layout(elem_sid, inst_layout);
+
+        assert_ne!(
+            cc.array_of_field_owner(&interned_elem).as_deref(),
+            Some(elem.as_str())
+        );
+
+        let arr = {
+            use crate::translator::rtyper::lltypesystem::lltype::{
+                Array, GCREF, LowLevelType, Struct,
+            };
+            Array::gc(LowLevelType::Struct(Box::new(Struct::new(
+                interned_elem.as_str(),
+                vec![
+                    ("key".into(), LowLevelType::Signed),
+                    ("f_valid".into(), LowLevelType::Bool),
+                    ("value".into(), GCREF.clone()),
+                    ("f_hash".into(), LowLevelType::UnsignedLongLong),
+                ],
+            ))))
+        };
+        match cc.interiorfielddescrof_keyed(1, &Some(atid), &Some(arr), "f_valid", None, None) {
+            None => {}
+            Some((descr, _)) => {
+                let offset = descr
+                    .as_interior_field_descr()
+                    .expect("InteriorFieldDescr")
+                    .field_descr()
+                    .offset();
+                assert_ne!(offset, inst_valid);
+            }
+        }
+    }
+
+    /// `Entry<*mut keymod::WideKey,*mut PyObject>` keeps the `*mut `
+    /// marker on the rewritten leaf when the two spellings share a
+    /// StructId (`strip_pointer_markers`).
+    #[test]
+    fn interiorfielddescrof_interned_pointer_arg_keeps_markers() {
+        let template = "rordereddict_entries::Entry";
+        let key_ty = "WideKey";
+        let elem = format!("{template}<*mut {key_ty},*mut PyObject>");
+        let interned_elem = format!("{template}<*mut keymod::{key_ty},*mut PyObject>");
+        let key_sid = majit_ir::descr::StructId::from_canonical(key_ty);
+        let _registry =
+            crate::test_support::register_struct_ids_serialized(std::collections::HashMap::from([
+                (key_ty.to_string(), Some(key_sid)),
+                ("keymod::WideKey".to_string(), Some(key_sid)),
+            ]));
+        let mut cc = CallControl::new();
+        let mut fields = crate::front::StructFieldRegistry::default();
+        fields.fields.insert(
+            elem.clone(),
+            vec![
+                ("key".into(), format!("*mut {key_ty}")),
+                ("f_valid".into(), "bool".into()),
+                ("value".into(), "*mut PyObject".into()),
+                ("f_hash".into(), "u64".into()),
+            ],
+        );
+        cc.set_struct_fields(fields);
+        assert_eq!(
+            cc.array_of_field_owner(&interned_elem).as_deref(),
+            Some(elem.as_str())
+        );
+    }
+
+    /// `getkind(SingleFloat) == 'int'` (history.py): `f32` banks to the
     /// int kind across the field/return classifiers (FLAG_UNSIGNED,
     /// descr.py), while `f64` (`lltype.Float`) keeps the float kind.
     #[test]
@@ -36661,6 +37226,60 @@ mod tests {
             FunctionGraph::concretetype_of(&result),
             crate::model::ConcreteType::Signed
         );
+
+        // (b) The explicit string-result token stays ref even with the Raw
+        // class root still set and `return_is_str` false.
+        let path_str = CallPath::from_segments(["raw_str_key_new"]);
+        let target_str = CallTarget::function_path(["raw_str_key_new"]);
+        let mut graph_str = simple_graph("raw_str_key_new")
+            .with_return_type(crate::translator::rtyper::cutover::STR_RETURN_TYPE);
+        graph_str.return_class_root = Some(owner.to_string());
+        graph_str.return_is_str = false;
+        graph_str.hints.push("dont_look_inside".into());
+        cc.register_function_graph(path_str.clone(), graph_str);
+        assert_eq!(
+            cc.declared_result_type_for_target(&target_str),
+            Some(Type::Ref)
+        );
+        assert_eq!(cc.declared_return_kind(&path_str), Some('r'));
+        assert_eq!(cc.declared_result_argclass(&path_str), Some('r'));
+        let descr_str = cc.getcalldescr(
+            &direct_call_op(target_str),
+            vec![],
+            Type::Ref,
+            OopSpecIndex::None,
+            None,
+            &mut cache,
+            None,
+            None,
+        );
+        assert_eq!(descr_str.result_ir_type(), Type::Ref);
+
+        // (c) `return_is_str` keeps a declared `ref` in the ref bank.
+        let path_rstr = CallPath::from_segments(["raw_rstr_new"]);
+        let target_rstr = CallTarget::function_path(["raw_rstr_new"]);
+        let mut graph_rstr = simple_graph("raw_rstr_new").with_return_type("ref");
+        graph_rstr.return_class_root = Some(owner.to_string());
+        graph_rstr.return_is_str = true;
+        graph_rstr.hints.push("dont_look_inside".into());
+        cc.register_function_graph(path_rstr.clone(), graph_rstr);
+        assert_eq!(
+            cc.declared_result_type_for_target(&target_rstr),
+            Some(Type::Ref)
+        );
+        assert_eq!(cc.declared_return_kind(&path_rstr), Some('r'));
+        assert_eq!(cc.declared_result_argclass(&path_rstr), Some('r'));
+        let descr_rstr = cc.getcalldescr(
+            &direct_call_op(target_rstr),
+            vec![],
+            Type::Ref,
+            OopSpecIndex::None,
+            None,
+            &mut cache,
+            None,
+            None,
+        );
+        assert_eq!(descr_rstr.result_ir_type(), Type::Ref);
     }
 
     #[test]
@@ -36801,6 +37420,41 @@ mod tests {
         cc.register_function_graph(path.clone(), graph);
         assert_eq!(cc.declared_result_type_for_target(&target), Some(Type::Ref));
         assert_eq!(cc.declared_return_kind(&path), Some('r'));
+    }
+
+    #[test]
+    fn getcalldescr_gcarray_item_raw_ptr_intern_result_is_int() {
+        // `*mut Cell` GcArray ITEM: token `raw:Cell` / `i64`, class root
+        // `*mut Cell`, FUNC.RESULT Int, erased Signed.
+        let mut cc = CallControl::new();
+        let path = CallPath::from_segments(["cell_item_ptr"]);
+        let target = CallTarget::function_path(["cell_item_ptr"]);
+        let mut graph = simple_graph("cell_item_ptr").with_return_type("raw:Cell");
+        graph.return_class_root = Some("*mut Cell".into());
+        graph.hints.push("dont_look_inside".into());
+        cc.register_function_graph(path.clone(), graph);
+        assert_eq!(cc.declared_result_type_for_target(&target), Some(Type::Int));
+        assert_eq!(cc.declared_return_kind(&path), Some('i'));
+        let mut cache = AnalysisCache::default();
+        let descr = cc.getcalldescr(
+            &direct_call_op(target),
+            vec![],
+            Type::Int,
+            OopSpecIndex::None,
+            None,
+            &mut cache,
+            None,
+            None,
+        );
+        assert_eq!(descr.result_ir_type(), Type::Int);
+        assert_eq!(
+            CallResultErasedKey::from_ir_type(Type::Int),
+            CallResultErasedKey::Signed
+        );
+        assert_ne!(
+            CallResultErasedKey::from_ir_type(Type::Int),
+            CallResultErasedKey::GcRef
+        );
     }
 
     #[test]
@@ -39466,6 +40120,89 @@ mod tests {
         );
     }
 
+    /// `graphanalyze.py` `GraphAnalyzer.analyze` of a `direct_call` reads
+    /// `funcobj.graph` from the function Constant. `target_to_path` rejects
+    /// `__fn_const`; `readwrite_callee_path` still names that graph, so a
+    /// residual of an allocating body collects.
+    #[test]
+    fn fn_const_residual_of_allocating_graph_collects() {
+        let mut cc = CallControl::new();
+        let mut graph = FunctionGraph::new("allocating");
+        let start = graph.startblock;
+        graph.blocks[start.0].operations.push(SpaceOperation {
+            result: None,
+            kind: OpKind::New {
+                owner: "W_IntObject".to_string(),
+                owner_id: None,
+            },
+        });
+        graph.set_return(start, None);
+        cc.register_function_graph(CallPath::from_segments(["allocating"]), graph);
+
+        let target = CallTarget::function_path([crate::model::FN_CONST_HEAD, "allocating"]);
+        let mut cache = AnalysisCache::default();
+        let descriptor = cc.getcalldescr(
+            &direct_call_op(target.clone()),
+            Vec::new(),
+            Type::Void,
+            OopSpecIndex::None,
+            None,
+            &mut cache,
+            None,
+            None,
+        );
+        assert!(
+            descriptor.extra_info.can_collect,
+            "fn-const residual of a graph whose only op is malloc collects"
+        );
+
+        let mut tramp = FunctionGraph::new("trampoline");
+        let start = tramp.startblock;
+        tramp.blocks[start.0].operations.push(SpaceOperation {
+            result: None,
+            kind: OpKind::Call {
+                target: target.clone(),
+                args: vec![crate::model::LinkArg::Value(
+                    crate::flowspace::model::Variable::new(),
+                )],
+                result_ty: ValueType::Void,
+            },
+        });
+        tramp.set_return(start, None);
+        let tramp_path = CallPath::from_segments(["trampoline"]);
+        cc.register_function_graph(tramp_path.clone(), tramp);
+        assert!(
+            cc.analyze_can_collect(
+                &tramp_path,
+                &mut CallTracker::new(),
+                &mut new_analyzed_calls()
+            ),
+            "CollectAnalyzer walks a residual fn-const the way readwrite_callee_path does"
+        );
+
+        let mut definer = FunctionGraph::new("definer");
+        let start = definer.startblock;
+        definer.blocks[start.0].operations.push(SpaceOperation {
+            result: None,
+            kind: OpKind::Call {
+                target,
+                args: vec![],
+                result_ty: ValueType::Void,
+            },
+        });
+        definer.set_return(start, None);
+        let definer_path = CallPath::from_segments(["definer"]);
+        cc.register_function_graph(definer_path.clone(), definer);
+        assert!(
+            !cc.analyze_can_collect(
+                &definer_path,
+                &mut CallTracker::new(),
+                &mut new_analyzed_calls()
+            ),
+            "a 0-arg __fn_const define is ConstFnAddr, not an invocation"
+        );
+    }
+
     /// `collectanalyze.py analyze_simple_operation` answers True for an
     /// allocation. Upstream sees one because it is an operation in a graph it
     /// lowered; a callee in a crate `scripts/extract-llbc.py` does not lower
@@ -40564,8 +41301,8 @@ mod tests {
                 .is_some_and(|bs| bs.iter().any(|&b| b != 0)),
         );
         // `annlowlevel.specialize` names the residual `leaf__inst_<types>`
-        // while GraphStore keeps the template (`enqueue_residual_inst`
-        // skips a Void copy). Write analysis still walks `funcobj.graph`.
+        // while this test's GraphStore keeps only the template. Write
+        // analysis still walks `funcobj.graph`.
         let inst = cc.getcalldescr(
             &direct_call_op(CallTarget::function_path(["accessor__inst_i64"])),
             vec![Type::Ref],
@@ -40588,6 +41325,24 @@ mod tests {
                 ._write_descrs_fields
                 .as_ref()
                 .is_some_and(|v| !v.is_empty()),
+        );
+        let residual = cc.getcalldescr(
+            &direct_call_op(CallTarget::function_path(["__fn_const", "accessor"])),
+            vec![Type::Ref],
+            Type::Void,
+            OopSpecIndex::None,
+            None,
+            &mut cache,
+            None,
+            None,
+        );
+        assert!(
+            residual
+                .extra_info
+                ._write_descrs_fields
+                .as_ref()
+                .is_some_and(|v| !v.is_empty()),
+            "a residual function Constant must retain its graph's writes"
         );
     }
 
@@ -41203,6 +41958,28 @@ mod tests {
             .as_ref()
             .expect("elidable getcalldescr populates write_descrs_fields");
         assert!(writes.is_empty());
+    }
+
+    /// `effectinfo.py` rewrites `top_set` to `EF_RANDOM_EFFECTS` whatever the
+    /// extraeffect was; `call.py getcalldescr` then rejects an elidable one.
+    #[test]
+    fn effectinfo_from_writeanalyze_rewrites_top_set_to_random_effects() {
+        let cc = CallControl::new();
+        for extraeffect in [ExtraEffect::ElidableCanRaise, ExtraEffect::CanRaise] {
+            let ei = effectinfo_from_writeanalyze(
+                &ReadWriteEffects::top_result(),
+                extraeffect,
+                OopSpecIndex::None,
+                false,
+                false,
+                None,
+                "callee",
+                &cc,
+                EffectInfo::_NO_CALL_RELEASE_GIL_TARGET,
+            );
+            assert_eq!(ei.extraeffect, ExtraEffect::RandomEffects);
+            assert!(ei.has_random_effects());
+        }
     }
 
     #[test]
@@ -44496,6 +45273,142 @@ mod tests {
             cc.fielddescrof_keyed(1, "DottedOuter", None, "items.cap")
                 .is_none()
         );
+    }
+
+    /// Product-shaped table: six word pads then a by-value `hash_builder`
+    /// whose `fnkeyhash` is the second raw pointer. The dotted leaf is
+    /// offset 56, one word, Int-banked, not `FLAG_STRUCT`.
+    #[test]
+    fn fielddescrof_resolves_product_hash_builder_fnkeyhash() {
+        let mut cc = CallControl::new();
+        let mut fields = crate::front::StructFieldRegistry::default();
+        fields.fields.insert(
+            "HashBuilder".to_string(),
+            vec![
+                ("fnkeyeq".to_string(), "*const u8".to_string()),
+                ("fnkeyhash".to_string(), "*const u8".to_string()),
+            ],
+        );
+        fields.fields.insert(
+            "DictTable".to_string(),
+            vec![
+                ("_0".to_string(), "i64".to_string()),
+                ("_1".to_string(), "i64".to_string()),
+                ("_2".to_string(), "i64".to_string()),
+                ("_3".to_string(), "i64".to_string()),
+                ("_4".to_string(), "i64".to_string()),
+                ("_5".to_string(), "i64".to_string()),
+                ("hash_builder".to_string(), "HashBuilder".to_string()),
+            ],
+        );
+        cc.set_struct_fields(fields);
+        cc.set_known_struct_names(["HashBuilder".to_string()].into_iter().collect());
+        let (descr, member) = cc
+            .fielddescrof_keyed(0, "DictTable", None, "hash_builder.fnkeyhash")
+            .expect("product hash_builder.fnkeyhash resolves");
+        let fd = descr.as_field_descr().expect("field descr");
+        assert_eq!(fd.offset(), 56, "six word pads + fnkeyeq (8)");
+        assert_eq!(fd.field_size(), crate::layout::target_word_size());
+        assert_ne!(
+            fd.field_flag(),
+            majit_ir::descr::ArrayFlag::Struct,
+            "leaf is a scalar word, not FLAG_STRUCT"
+        );
+        assert_eq!(
+            fd.field_type(),
+            majit_ir::value::Type::Int,
+            "raw FnPtr / *const u8 is Int-banked"
+        );
+        match member {
+            majit_ir::effectinfo::DescrSetMember::Field { field_name, .. } => {
+                assert_eq!(field_name, "hash_builder.fnkeyhash");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// `charon_fn_ptr_to_ast_string` spells a field `fn(...)` /
+    /// `unsafe fn(...)`. `FuncType._gckind` is `'raw'`; `getkind` of a
+    /// Ptr-to-raw is `'int'`; `get_type_flag` of that Ptr is
+    /// `FLAG_UNSIGNED`.
+    #[test]
+    fn get_type_flag_known_fn_ptr_spellings_are_unsigned_int() {
+        use majit_ir::descr::ArrayFlag;
+        use majit_ir::value::Type;
+        let word = crate::layout::target_word_size();
+        let expected = Some((ArrayFlag::Unsigned, Type::Int, word));
+        let empty = std::collections::HashSet::new();
+        assert_eq!(
+            get_type_flag_known("unsafe fn(*mut u8) -> i64", &empty),
+            expected
+        );
+        assert_eq!(get_type_flag_known("fn() -> i64", &empty), expected);
+        assert_eq!(
+            get_type_flag_known("unsafe fn(*mut u8, *mut u8) -> bool", &empty),
+            expected
+        );
+    }
+
+    /// Product Charon spelling of `hash_builder.fnkeyhash` is
+    /// `unsafe fn(...)`, not `*const u8`. The leaf is FLAG_UNSIGNED /
+    /// Int, so `gc_fielddescrs` omits offsets 48 and 56
+    /// (`all_fielddescrs` `only_gc=True` keeps `Ptr._needsgc()`).
+    #[test]
+    fn fielddescrof_resolves_product_hash_builder_fnkeyhash_unsafe_fn_spelling() {
+        let mut cc = CallControl::new();
+        let mut fields = crate::front::StructFieldRegistry::default();
+        fields.fields.insert(
+            "UnsafeFnHashBuilder".to_string(),
+            vec![
+                (
+                    "fnkeyeq".to_string(),
+                    "unsafe fn(*mut u8, *mut u8) -> bool".to_string(),
+                ),
+                (
+                    "fnkeyhash".to_string(),
+                    "unsafe fn(*mut u8) -> i64".to_string(),
+                ),
+            ],
+        );
+        fields.fields.insert(
+            "UnsafeFnDictTable".to_string(),
+            vec![
+                ("_0".to_string(), "i64".to_string()),
+                ("_1".to_string(), "i64".to_string()),
+                ("_2".to_string(), "i64".to_string()),
+                ("_3".to_string(), "i64".to_string()),
+                ("_4".to_string(), "i64".to_string()),
+                ("_5".to_string(), "i64".to_string()),
+                (
+                    "hash_builder".to_string(),
+                    "UnsafeFnHashBuilder".to_string(),
+                ),
+            ],
+        );
+        cc.set_struct_fields(fields);
+        cc.set_known_struct_names(["UnsafeFnHashBuilder".to_string()].into_iter().collect());
+        let (descr, member) = cc
+            .fielddescrof_keyed(0, "UnsafeFnDictTable", None, "hash_builder.fnkeyhash")
+            .expect("product hash_builder.fnkeyhash resolves");
+        let fd = descr.as_field_descr().expect("field descr");
+        assert_eq!(fd.offset(), 56, "six word pads + fnkeyeq (8)");
+        assert_eq!(fd.field_type(), majit_ir::value::Type::Int);
+        assert_eq!(fd.field_flag(), majit_ir::descr::ArrayFlag::Unsigned);
+        assert!(!fd.is_pointer_field());
+        match member {
+            majit_ir::effectinfo::DescrSetMember::Field { field_name, .. } => {
+                assert_eq!(field_name, "hash_builder.fnkeyhash");
+            }
+            other => panic!("{other:?}"),
+        }
+        if let Some(parent) = fd.get_parent_descr()
+            && let Some(sd) = parent.as_size_descr()
+        {
+            for row in sd.gc_fielddescrs() {
+                assert_ne!(row.offset(), 48, "fnkeyeq is a raw word");
+                assert_ne!(row.offset(), 56, "fnkeyhash is a raw word");
+            }
+        }
     }
 
     /// Two nesting levels: `nested_struct_leaf("Outer", "mid.inner.c")` is

@@ -2568,6 +2568,12 @@ impl<'a> Lowering<'a> {
         if self.integer_newtype_field_projection(inner, elem) {
             return Ok(None);
         }
+        if self
+            .transparent_unique_field_rebind_local(inner, elem)
+            .is_some()
+        {
+            return Ok(None);
+        }
         // A `Field`, a `[i]` subscript, or an `index_mut`-aliased `Deref`
         // lowers to a `setfield_gc_*` / `setarrayitem_gc_*` whose value
         // operand can stay an inline `Constant`.  A plain `Deref` lowers
@@ -2626,8 +2632,14 @@ impl<'a> Lowering<'a> {
             // not fire. Keep the Const so
             // `emit_harvested_llptr_store_operand` can accept `None`
             // and decline any other constant
-            // (`CastObjectToPtrEntry.specialize_call`).
-            (_, decoded) if self.harvested_objectptr_field_projection(inner, elem, dest_ty)? => {
+            // (`CastObjectToPtrEntry.specialize_call`). A harvested
+            // STRPTR dest is `ValueType::Str`; keep the Const so
+            // the same helper can accept `None`
+            // (`LLStrEntry.specialize_call`).
+            (_, decoded)
+                if self.harvested_objectptr_field_projection(inner, elem, dest_ty)?
+                    || self.harvested_strptr_field_projection(inner, elem, dest_ty)? =>
+            {
                 match decoded {
                     DecodedConst::Int(n) => Some(ConstValue::Int(n)),
                     DecodedConst::UInt(n) => Some(ConstValue::UInt(n)),
@@ -2699,6 +2711,69 @@ impl<'a> Lowering<'a> {
         self.llbc
             .type_by_id(adt_node_def_id(node).unwrap_or(u64::MAX))
             .is_some_and(|decl| matches!(&decl.kind, TypeDeclKind::Struct(fields) if fields.len() == 1 && index == 0))
+    }
+
+    /// Unique non-ZST field of a by-value `#[repr(transparent)]` struct.
+    ///
+    /// A `&T` / `&mut T` / raw pointer is a store through that address, not
+    /// a rebind of the local. Nested wrappers are tested one Field at a
+    /// time; aliases peel, Refs do not (`strip_ty_indirections`).
+    fn is_by_value_transparent_unique_field(&self, ty: &TyRef, elem: &ProjectionElem) -> bool {
+        if output_type_is_ref(ty, self.llbc) || tyref_is_raw_pointer(ty, self.llbc) {
+            return false;
+        }
+        let ProjectionElem::Tagged(value) = elem else {
+            return false;
+        };
+        let Some(payload) = value.as_object().and_then(|map| map.get("Field")) else {
+            return false;
+        };
+        let Some((None, index)) = indexed_field_parts(payload) else {
+            return false;
+        };
+        let Some(node) =
+            tyref_node(ty, self.llbc).and_then(|node| strip_ty_indirections(node, self.llbc))
+        else {
+            return false;
+        };
+        let Some(decl) = adt_node_def_id(node).and_then(|id| self.llbc.type_by_id(id)) else {
+            return false;
+        };
+        if !decl.is_repr_transparent() {
+            return false;
+        }
+        matches!(
+            transparent_nonzst_field(decl, self.llbc),
+            Some((field_index, _)) if field_index == index
+        )
+    }
+
+    /// Destination is `<local>` plus only unique-field projections of
+    /// `#[repr(transparent)]` structs. Nested wrappers peel the same way
+    /// the matching Field read aliases the local (`resolve_place`). A
+    /// Deref (`(*p).0 = v`) is a store through a pointer and is not this
+    /// shape.
+    fn transparent_unique_field_rebind_local(
+        &self,
+        inner: &Place,
+        elem: &ProjectionElem,
+    ) -> Option<usize> {
+        if !self.is_by_value_transparent_unique_field(&inner.ty, elem) {
+            return None;
+        }
+        let mut cur = inner;
+        loop {
+            match &cur.kind {
+                PlaceKind::Local(i) => return Some(*i as usize),
+                PlaceKind::Projection(parent, parent_elem) => {
+                    if !self.is_by_value_transparent_unique_field(&parent.ty, parent_elem) {
+                        return None;
+                    }
+                    cur = parent;
+                }
+                _ => return None,
+            }
+        }
     }
 
     /// Emit the side-effectful write op for an `Assign` whose dest is
@@ -2788,9 +2863,13 @@ impl<'a> Lowering<'a> {
                     if tyref_is_enum_free(&nested_base.ty, self.llbc) {
                         return Ok(None);
                     }
+                    // The owner may be a generic instantiation of a
+                    // declared GC struct. Harvest seeds the template
+                    // identity; `struct_id_is_declared_gc` accepts that
+                    // identity or the template the name instantiates.
                     if !owner_id
                         .as_ref()
-                        .is_some_and(|id| self.gc_struct_ids.contains(id))
+                        .is_some_and(|id| struct_id_is_declared_gc(self.gc_struct_ids, *id, &owner))
                     {
                         return Ok(None);
                     }
@@ -3699,6 +3778,44 @@ impl<'a> Lowering<'a> {
             let bb_id = self.emit_bb(mir_bb);
             return self.emit_error_carrier_word_store(mir_bb, bb_id, &inner, value);
         }
+        // The transparent field IS the value (ctor is `same_as`); assigning
+        // it rebinds the value, as RPython's `OBJECTPTR` key does; only a
+        // malloc'd tuple gets `setfield` (`rtuple.py TupleRepr.newtuple`).
+        if let Some(local) = self.transparent_unique_field_rebind_local(&inner, &elem) {
+            let variable = match value {
+                LinkArg::Value(variable) => variable,
+                constant @ LinkArg::Const(_) => {
+                    let kind = tyref_to_value_type_with(
+                        dest_ty,
+                        self.llbc,
+                        self.tombstoned_leaves,
+                        self.gc_struct_ids,
+                        &self.raw_alloc_flavor_structs,
+                        self.struct_fields,
+                    );
+                    let op = link_arg_as_alias_op(&constant, &kind).ok_or_else(|| {
+                        LowerError::Unsupported(format!(
+                            "bb{mir_bb}: transparent unique-field constant is not materialisable"
+                        ))
+                    })?;
+                    let variable = self
+                        .graph
+                        .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+                    let bb_id = self.emit_bb(mir_bb);
+                    self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                        result: Some(variable.clone()),
+                        kind: op,
+                    });
+                    variable
+                }
+            };
+            if self.is_cell_local(local) {
+                self.emit_cell_store(mir_bb, local, variable)?;
+                return Ok(());
+            }
+            self.local_var[local] = Some(LocalValue::One(variable));
+            return Ok(());
+        }
         let write_field_inner = match &elem {
             ProjectionElem::Tagged(v) if v.as_object().is_some_and(|m| m.contains_key("Field")) => {
                 Some(clone_place(&inner))
@@ -4077,7 +4194,28 @@ impl<'a> Lowering<'a> {
                     // the place's type (`inlined_struct_store_ty`).
                     // `lltype.py` `_interior_ptr` stores one primitive or
                     // pointer otherwise.
-                    let struct_ty = inlined_struct_store_ty(dest_ty, value_ty, self.llbc);
+                    // A TypeVar place (`RDict.hash_builder: S`) is bound
+                    // from the container (`get_ll_dict`;
+                    // `tyref_subst_bound_typevar`) so the leaf copy sees
+                    // the hasher STRUCT.
+                    let dest_ty_inline_owned;
+                    let dest_ty_inline = if super::tyref_mentions_typevar(dest_ty, self.llbc) {
+                        let mut ty = clone_tyref(dest_ty);
+                        if let Some(owner) = tyref_node(&field_base_ty, self.llbc)
+                            .and_then(|n| strip_ty_wrappers(n, self.llbc))
+                            && let Some(subst) = substitute_spill_typevars(&ty, owner, self.llbc)
+                        {
+                            ty = subst;
+                        }
+                        if super::tyref_mentions_typevar(&ty, self.llbc) {
+                            ty = tyref_subst_bound_typevar(&ty, &field_base_ty, self.llbc);
+                        }
+                        dest_ty_inline_owned = ty;
+                        &dest_ty_inline_owned
+                    } else {
+                        dest_ty
+                    };
+                    let struct_ty = inlined_struct_store_ty(dest_ty_inline, value_ty, self.llbc);
                     if !store_rstr_attr
                         && !store_list_of_str
                         && !store_raw_owned
@@ -5058,6 +5196,24 @@ impl<'a> Lowering<'a> {
         Ok(self.harvested_objectptr_field(&owner_root, dest_ty))
     }
 
+    fn harvested_strptr_field_projection(
+        &self,
+        inner: &Place,
+        elem: &ProjectionElem,
+        dest_ty: &TyRef,
+    ) -> Result<bool, LowerError> {
+        let ProjectionElem::Tagged(v) = elem else {
+            return Ok(false);
+        };
+        let Some(payload) = v.get("Field") else {
+            return Ok(false);
+        };
+        let Some((owner_root, _, _, _, _)) = self.resolve_adt_field(&inner.ty, payload)? else {
+            return Ok(false);
+        };
+        Ok(self.harvested_strptr_field(&owner_root, dest_ty))
+    }
+
     /// Mix-level load of a harvested `STRPTR` field onto a high-level
     /// string dest (`annlowlevel.py` `hlstr` / `HLStrEntry`).
     /// `SomePtr.getattr` (`lltype.py`) of the field stays `SomePtr`;
@@ -5789,14 +5945,20 @@ impl<'a> Lowering<'a> {
         )
     }
 
-    /// `PyError(ptr)` is one pointer word. The class is the handle's
-    /// own leaf (`error::PyError`), a subclass of `Deref::Target`.
+    /// `PyError(ptr)` is one pointer word. `ctor_ccharp_field_store` /
+    /// `LowLevelOpList.convertvar` converts once, to the carrier's inner
+    /// class (`Deref::Target` / `PyErrorObject`). Residual callees take
+    /// that payload. Fall back to the handle leaf when the wrapper has
+    /// no Deref target.
     pub(in crate::front::mir) fn retag_error_carrier(
         &mut self,
         wrapper_ty: &TyRef,
         value: Variable,
     ) -> (Option<OpKind>, Variable) {
-        let Some(root) = self.error_carrier_class_root(wrapper_ty) else {
+        let Some(root) = self
+            .error_carrier_inner_class_root(wrapper_ty)
+            .or_else(|| self.error_carrier_class_root(wrapper_ty))
+        else {
             return (None, value);
         };
         let res = self
@@ -18251,17 +18413,30 @@ impl<'a> Lowering<'a> {
                 transparent: true,
             });
         }
-        // The error carrier is one pointer word (`retag_error_carrier`).
-        // `tyref_transparent_inner_value_type` returns None so the handle
-        // keeps the wrapper class (`PyError.0` stays a field of that
-        // class); construction is still the operand, not a named-struct
-        // malloc of `__pos_0`. A residual that takes the object pointer
-        // then receives that word.
-        if n_operands == 1 && self.ty_is_error_carrier(dest_ty) {
-            return Ok(AggregateShape::Operand {
-                index: 0,
-                transparent: true,
-            });
+        // `PyError(ptr)` is one pointer word (`retag_error_carrier`).
+        // `tyref_transparent_inner_value_type` leaves the wrapper so the
+        // handle class is not interned as the payload (`PyObjectRef`).
+        // Construction is still that word: a named-struct `New` of
+        // `__pos_0` is a second object, and residual callees
+        // (`wrap_set_element_hash_error_raw`, `pyerror_to_exc_object`)
+        // take the payload (`*mut PyErrorObject`).
+        if self.ty_is_error_carrier(dest_ty) {
+            if let Some((index, _)) = tyref_transparent_nonzst_field(dest_ty, self.llbc) {
+                if index >= n_operands {
+                    return Err(LowerError::Unsupported(format!(
+                        "error-carrier aggregate missing field {index}"
+                    )));
+                }
+                return Ok(AggregateShape::Operand {
+                    index,
+                    transparent: true,
+                });
+            } else if n_operands == 1 {
+                return Ok(AggregateShape::Operand {
+                    index: 0,
+                    transparent: true,
+                });
+            }
         }
         // Resolve the user-defined owner + field names and types from the
         // Adt kind's `type_id` when possible.  Charon encodes
@@ -18438,8 +18613,19 @@ impl<'a> Lowering<'a> {
                 )
                 .1 == majit_ir::value::Type::Void
                     || crate::front::result_exc::type_spelling_is_uninhabited(&field_ty);
+                // An item of a tuple is not a struct field: `newtuple` takes
+                // every item (`rtuple.py` `TupleRepr.newtuple`), and a class
+                // with no fields is an instance there.
                 let void = declared_ty
-                    .map(|ty| tyref_is_void_zst(ty, self.llbc))
+                    .map(|ty| {
+                        tyref_is_void_zst(ty, self.llbc)
+                            && !(positional_rows
+                                && tyref_keeps_empty_class_instance(
+                                    ty,
+                                    self.llbc,
+                                    self.tombstoned_leaves,
+                                ))
+                    })
                     .unwrap_or(spelling_void)
                     || ((result_owner == "Tuple" || result_owner == "Array")
                         && name.starts_with("__pos_"));
@@ -18552,6 +18738,31 @@ impl<'a> Lowering<'a> {
                         || (spelling_of_peeled_referent
                             && crate::fat_ptr_layout::spelling_is_f1_item_ops(&field_ty)
                             && !peeled_slice_item_is_object_pointer(&field_ty)));
+                // `InstanceRepr.rtype_setattr` / `Struct._flds[name]`:
+                // FIELDTYPE is the instantiated field, not the stored
+                // value. Same stamp as `emit_resolved_adt_field_write`:
+                // `raw_field_address_value_type` then `value_type_of`
+                // of the substituted field TyRef (`FieldDecl.ty` via
+                // `resolve_aggregate_adt`), then the item lltype `ty`, then
+                // the spelling (`tuple_field_value_type`) when each is still
+                // untyped.
+                let from_ty = declared_ty.map(|ty| {
+                    let field_dest_ty = tyref_subst_bound_typevar(ty, dest_ty, self.llbc);
+                    raw_field_address_value_type(&field_dest_ty, &field_dest_ty, self.llbc)
+                        .unwrap_or_else(|| self.value_type_of(&field_dest_ty))
+                });
+                let declared_value_type = match &from_ty {
+                    Some(ValueType::Unknown) | Some(ValueType::Ref(None)) | None => {
+                        if !matches!(ty, ValueType::Unknown | ValueType::Ref(None)) {
+                            Some(ty.clone())
+                        } else if field_ty.is_empty() {
+                            from_ty
+                        } else {
+                            Some(tuple_field_value_type(&field_ty))
+                        }
+                    }
+                    _ => from_ty,
+                };
                 AggregateField {
                     name,
                     void,
@@ -18622,12 +18833,8 @@ impl<'a> Lowering<'a> {
                     }),
                     peeled_shared_primitive: declared_ty.is_some_and(|ty| {
                         tyref_is_closure_env(dest_ty, self.llbc)
-                            && tyref_shared_borrow_primitive_value(
-                                ty,
-                                self.llbc,
-                                self.struct_fields,
-                            )
-                            .is_some()
+                            && closure_env_shared_word_value(ty, self.llbc, self.struct_fields)
+                                .is_some()
                     }),
                     // `FIELDTYPE = S._flds[name]` (`LLTypeMallocRemover.flatten`).
                     // A by-value struct keeps its class identity on the
@@ -18652,15 +18859,7 @@ impl<'a> Lowering<'a> {
                             crate::layout::target_word_size(),
                         )
                         .is_some(),
-                    // Same stamp as `emit_resolved_adt_field_write`:
-                    // `raw_field_address_value_type` then `value_type_of`
-                    // of the substituted field TyRef (`FieldDecl.ty` via
-                    // `resolve_aggregate_adt`).
-                    declared_value_type: declared_ty.map(|ty| {
-                        let field_dest_ty = tyref_subst_bound_typevar(ty, dest_ty, self.llbc);
-                        raw_field_address_value_type(&field_dest_ty, &field_dest_ty, self.llbc)
-                            .unwrap_or_else(|| self.value_type_of(&field_dest_ty))
-                    }),
+                    declared_value_type,
                     ty,
                     skip_signed_paint,
                 }
@@ -19228,27 +19427,35 @@ impl<'a> Lowering<'a> {
         if !is_length_header {
             return Ok(None);
         }
-        let Some(type_id) = self
+        if let Some(id) =
+            self.flexible_gcarray_header_array_type_id_from_type_decl(base_ty, field_idx)
+        {
+            return Ok(Some(id));
+        }
+        // Foreign-crate Opaque TypeDecl has no fields in this artefact;
+        // harvested rows still name the `{integer, [T; 0]}` wrapper
+        // (`tyref_scalar_flexible_gcarray_item`). `lltype.py` `GcArray`
+        // length is `getarraysize` / `len(array)`, never a field.
+        Ok(self.flexible_gcarray_header_array_type_id_from_registry(base_ty))
+    }
+
+    fn flexible_gcarray_header_array_type_id_from_type_decl(
+        &self,
+        base_ty: &TyRef,
+        field_idx: usize,
+    ) -> Option<String> {
+        let type_id = self
             .flexible_gcarray_field_base_adt(base_ty)
-            .and_then(type_decl_ref_adt_id)
-        else {
-            return Ok(None);
-        };
-        let Some(td) = self.llbc.type_by_id(type_id) else {
-            return Ok(None);
-        };
+            .and_then(type_decl_ref_adt_id)?;
+        let td = self.llbc.type_by_id(type_id)?;
         if !self.type_decl_is_declared_gc(td) {
-            return Ok(None);
+            return None;
         }
-        let Some(fields) = type_decl_struct_fields(td, self.llbc) else {
-            return Ok(None);
-        };
+        let fields = type_decl_struct_fields(td, self.llbc)?;
         if fields.len() != 2 {
-            return Ok(None);
+            return None;
         }
-        let Some(last) = fields.last() else {
-            return Ok(None);
-        };
+        let last = fields.last()?;
         let last_spelling = tyref_to_field_layout_string(
             &last.ty,
             self.llbc,
@@ -19257,15 +19464,26 @@ impl<'a> Lowering<'a> {
             self.struct_fields,
         );
         let Some((item, 0)) = shaped_array_parts(&last_spelling) else {
-            return Ok(None);
+            return None;
         };
-        let Some(header) = fields.get(field_idx) else {
-            return Ok(None);
-        };
+        let header = fields.get(field_idx)?;
         if !tyref_is_integer_scalar(&header.ty, self.llbc) {
-            return Ok(None);
+            return None;
         }
-        Ok(Some(flexible_gcarray_array_type_id(item)))
+        Some(flexible_gcarray_array_type_id(item))
+    }
+
+    fn flexible_gcarray_header_array_type_id_from_registry(
+        &self,
+        base_ty: &TyRef,
+    ) -> Option<String> {
+        let root = tyref_class_root_with(base_ty, self.llbc, self.tombstoned_leaves)?;
+        let (_, items_ty) =
+            crate::annotator::bookkeeper::gcarray_wrapper_items_field(&root, self.struct_fields)?;
+        let Some((item, 0)) = shaped_array_parts(&items_ty) else {
+            return None;
+        };
+        Some(flexible_gcarray_array_type_id(item))
     }
 
     fn type_decl_is_declared_gc(&self, td: &TypeDecl) -> bool {
@@ -19845,6 +20063,17 @@ impl<'a> Lowering<'a> {
     ) -> Option<(String, String)> {
         let place = operand_place(dyn_operand)?;
         super::fnptr_struct_field_target(self.llbc, self.body, place)
+    }
+
+    /// Stored FnPtr field for a residual `indirect_call`, including a
+    /// slot whose harvested family is empty (a runtime-installed pointer
+    /// is still `rewrite_op_indirect_call`, not `__dyn_call`).
+    pub(in crate::front::mir) fn fnptr_stored_field_target(
+        &self,
+        dyn_operand: &Operand,
+    ) -> Option<(String, String)> {
+        let place = operand_place(dyn_operand)?;
+        super::fnptr_stored_field_target(self.llbc, self.body, place)
     }
 
     /// The unwrapped ADT body `Value` a [`TyRef`] resolves to, following

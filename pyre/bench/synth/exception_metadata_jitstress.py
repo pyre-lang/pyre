@@ -1,4 +1,11 @@
 # pyre-check: max-pypy-ratio=13.2
+# pyre-check: jitstats-band=guard_failures=8
+# At check.py's 4MiB nursery pin cranelift reads 2225 and dynasm 2222 (each
+# stable); other nursery sizes read 2216-2219 on both. The spread is where a
+# 32-minor `decay_all_counters` generation (`counter.py`
+# `invoke_after_minor_collection`) lands inside the 200-tick window of the
+# `returns_through_finally` `i % 3` guard, which moves with the cranelift
+# compile path's nursery allocation. `PYRE_JIT=decay=0` gives 2216 on both.
 # Locals for except-as stop the module-dict `version?` revoke storm
 # (`celldict.py notify_version_watchers`), so pypy compiles these
 # sections. `run()`'s `for` deletes the `except E as e` name and then

@@ -573,9 +573,10 @@ pub(crate) fn tyref_is_option_ref(ty: &TyRef, llbc: &Llbc) -> bool {
 }
 
 /// True when `ty` is `core::result::Result<T, RBigIntError>` — the host
-/// error of `RBigInt::toint` / `i64::try_from(&RBigInt)`. Not an
-/// [`crate::ErrorCarrierSpec`]; the catch is Python `OverflowError`
-/// (`rpython/rlib/rbigint.py` `rbigint.toint`).
+/// error of `RBigInt::toint` / `i64::try_from(&RBigInt)` and of the
+/// fallible division methods. Not an [`crate::ErrorCarrierSpec`]; the
+/// catch is Python `OverflowError` or `ZeroDivisionError`
+/// (`rpython/rlib/rbigint.py`).
 pub(crate) fn tyref_is_result_of_rbigint_error(ty: &TyRef, llbc: &Llbc) -> bool {
     let Some(err) = tyref_result_err(ty, llbc) else {
         return false;
@@ -3442,6 +3443,7 @@ fn install_exception_sum_match(
     payload_ty: &ValueType,
     calls: &[ResultExcCall],
     sum: &ExceptionSum,
+    tracked_rbigint: &mut [FallibleRbigintSite],
 ) -> Result<Option<SiteOutcome>, String> {
     let name = graph.name.clone();
     let Some(plan) = plan_exception_sum_match(graph, call_block, result, sum, &name)? else {
@@ -3451,7 +3453,13 @@ fn install_exception_sum_match(
     let (roots, union) = collect_match_shell_union(graph, &slots);
     shell_region_successors_agree(graph, &roots, &union)?;
     reject_match_shell_union_uses(graph, &union, &slots, &plan.handlers, sum)?;
-    let payload = remint_call_as_payload(graph, call_block, result, payload_ty.clone());
+    let payload = remint_call_as_payload(
+        graph,
+        call_block,
+        result,
+        payload_ty.clone(),
+        tracked_rbigint,
+    );
     if let Some(pos) = plan.ok_pos {
         collapse_pos0_read(graph, plan.ok_target, pos, &name)?;
     }
@@ -4338,7 +4346,9 @@ fn lower_result_exc_returns_inner(
 fn has_tail_forwarded_call_result(graph: &FunctionGraph) -> bool {
     for bi in 0..graph.blocks.len() {
         for op in &graph.blocks[bi].operations {
-            if matches!(op.kind, OpKind::Call { .. })
+            // `exceptiontransform.py` `transform_block` gives `direct_call`
+            // and `indirect_call` the same exception check.
+            if matches!(op.kind, OpKind::Call { .. } | OpKind::IndirectCall { .. })
                 && let Some(r) = &op.result
                 && forwards_to_returnblock(graph, bi, r).is_ok()
             {
@@ -9402,6 +9412,7 @@ pub(crate) fn rewire_result_exc_call_sites(
     results: &impl ResultExcCalls,
     enclosing_scoped: bool,
     spec: crate::ErrorCarrierSpec<'_>,
+    tracked_rbigint: &mut [FallibleRbigintSite],
 ) -> Result<RewireOutcome, String> {
     let calls = results.calls();
     let mut outcome = RewireOutcome {
@@ -9465,6 +9476,7 @@ pub(crate) fn rewire_result_exc_call_sites(
             true,
             &calls,
             spec,
+            tracked_rbigint,
             &mut rebuilt_shells,
         );
         let site = match site {
@@ -9552,10 +9564,12 @@ pub(crate) fn rewire_option_ok_or_else_try_sites(
     graph: &mut FunctionGraph,
     sites: &[OptionOkOrElseTrySite],
     enclosing_scoped: bool,
+    tracked_rbigint: &mut [FallibleRbigintSite],
 ) -> usize {
     let mut rewritten = 0usize;
     for site in sites {
-        match rewire_one_option_ok_or_else_try_site(graph, site, enclosing_scoped) {
+        match rewire_one_option_ok_or_else_try_site(graph, site, enclosing_scoped, tracked_rbigint)
+        {
             Ok(()) => rewritten += 1,
             Err(msg) => {
                 crate::decline::record_reason(
@@ -9575,6 +9589,7 @@ fn rewire_one_option_ok_or_else_try_site(
     graph: &mut FunctionGraph,
     site: &OptionOkOrElseTrySite,
     enclosing_scoped: bool,
+    tracked_rbigint: &mut [FallibleRbigintSite],
 ) -> Result<(), String> {
     use crate::front::option_variant::{
         close_goto_mixed, map_source, reproduce_exit_args, struct_id_from_enum_owner_spelling,
@@ -9656,6 +9671,7 @@ fn rewire_one_option_ok_or_else_try_site(
         false,
         &recorded,
         crate::ErrorCarrierSpec::default(),
+        tracked_rbigint,
         &mut Vec::new(),
     )?;
     if !matches!(result_shape, SiteOutcome::Diamond) {
@@ -9897,44 +9913,84 @@ fn rewire_one_option_ok_or_else_try_site(
 pub(crate) fn rewire_carrier_combinator_sites(
     graph: &mut FunctionGraph,
     sites: &[CarrierCombinatorSite],
+    tracked_rbigint: &mut [FallibleRbigintSite],
 ) -> usize {
-    rewire_carrier_combinator_sites_with(graph, sites, crate::model::error_carrier_exitcase())
+    rewire_carrier_combinator_sites_with(
+        graph,
+        sites,
+        crate::model::error_carrier_exitcase(),
+        tracked_rbigint,
+    )
 }
 
-/// `Result<T, RBigIntError>::unwrap_or` fused onto `jit_bigint_toint`'s
-/// OverflowError catch (`rpython/rlib/rbigint.py` `rbigint.toint`).
-/// Only a combinator whose origin is a recorded `jit_bigint_toint` call
+/// `Result<T, RBigIntError>::unwrap_or` fused onto a recorded rbigint
+/// residual's typed catch (`rpython/rlib/rbigint.py` `rbigint.toint` /
+/// `divmod`). Only a combinator whose origin is a fallible rbigint residual
 /// is rewritten; any other `Result<T, RBigIntError>` producer (`bit_length`)
 /// stays an ordinary call.
-pub(crate) fn rewire_overflow_combinator_sites(
+pub(crate) fn rewire_rbigint_combinator_sites(
     graph: &mut FunctionGraph,
     sites: &[CarrierCombinatorSite],
-    toint_results: &[ResultExcCall],
-) -> usize {
-    let toint_vars: Vec<Variable> = toint_results.iter().map(|rec| rec.result.clone()).collect();
+    rbigint_sites: &mut [FallibleRbigintSite],
+) -> Result<usize, String> {
+    bind_fallible_rbigint_results(graph, rbigint_sites)?;
+    let raising: Vec<Variable> = rbigint_sites
+        .iter()
+        .map(|site| site.raising.clone())
+        .collect();
     let mut rewritten = 0usize;
     for site in sites {
         match plan_carrier_combinator_site(graph, site) {
             Ok(plan) => {
-                let is_toint = origin_is_toint(graph, plan.origin(), &toint_vars);
-                if !is_toint {
+                if !origin_is_fallible_rbigint(graph, plan.origin(), &raising) {
                     crate::decline::record_reason(
                         RESULT_EXC_CALLER_GATE,
-                        "overflow-combinator-not-toint",
+                        "rbigint-combinator-not-residual",
                         &format!(
-                            "{}: overflow combinator origin is not jit_bigint_toint",
+                            "{}: rbigint combinator origin is not a fallible rbigint residual",
                             graph.name
                         ),
                         &graph.name,
                     );
                     continue;
                 }
-                apply_carrier_combinator_plan(
-                    graph,
-                    site,
-                    plan,
-                    crate::model::overflowerror_exitcase(),
-                );
+                let matched = matching_rbigint_site(rbigint_sites, graph, plan.origin());
+                // Pair residuals keep `FallibleRbigintSite.pair_use`
+                // (`TupleRepr.newtuple` / `getitem`, `rbigint.divmod`;
+                // Item0/Item1 projections also live on the normal successor).
+                // The scalar combinator remints the residual as the source
+                // without item reads.
+                if matched.is_some_and(|site| site.pair_use != RbigintPairUse::None) {
+                    decline_rbigint_combinator_pair(graph);
+                    continue;
+                }
+                let origin_op = graph
+                    .blocks
+                    .get(plan.origin().a)
+                    .and_then(|block| block.operations.get(plan.origin().call_idx));
+                if matched.is_none()
+                    && origin_op.is_some_and(|op| residual_is_pair_divmod(&op.kind))
+                {
+                    decline_rbigint_combinator_pair(graph);
+                    continue;
+                }
+                let Some(exitcase) = matched.map(|site| site.kind.exitcase()).or_else(|| {
+                    origin_op
+                        .and_then(|op| residual_kind(&op.kind))
+                        .map(FallibleRbigintKind::exitcase)
+                }) else {
+                    crate::decline::record_reason(
+                        RESULT_EXC_CALLER_GATE,
+                        "rbigint-combinator-not-residual",
+                        &format!(
+                            "{}: rbigint combinator origin has no typed catch",
+                            graph.name
+                        ),
+                        &graph.name,
+                    );
+                    continue;
+                };
+                apply_carrier_combinator_plan(graph, site, plan, exitcase, rbigint_sites);
                 rewritten += 1;
             }
             Err(msg) => {
@@ -9948,17 +10004,18 @@ pub(crate) fn rewire_overflow_combinator_sites(
         }
     }
     split_trailing_ops_off_canraise_blocks(graph);
-    rewritten
+    Ok(rewritten)
 }
 
 fn rewire_carrier_combinator_sites_with(
     graph: &mut FunctionGraph,
     sites: &[CarrierCombinatorSite],
     exitcase: crate::model::ExitCase,
+    tracked_rbigint: &mut [FallibleRbigintSite],
 ) -> usize {
     let mut rewritten = 0usize;
     for site in sites {
-        match rewire_one_carrier_combinator_site(graph, site, exitcase.clone()) {
+        match rewire_one_carrier_combinator_site(graph, site, exitcase.clone(), tracked_rbigint) {
             Ok(()) => rewritten += 1,
             Err(msg) => {
                 crate::decline::record_reason(
@@ -9978,9 +10035,10 @@ fn rewire_one_carrier_combinator_site(
     graph: &mut FunctionGraph,
     site: &CarrierCombinatorSite,
     exitcase: crate::model::ExitCase,
+    tracked_rbigint: &mut [FallibleRbigintSite],
 ) -> Result<(), String> {
     let plan = plan_carrier_combinator_site(graph, site)?;
-    apply_carrier_combinator_plan(graph, site, plan, exitcase);
+    apply_carrier_combinator_plan(graph, site, plan, exitcase, tracked_rbigint);
     Ok(())
 }
 
@@ -11145,6 +11203,7 @@ fn apply_carrier_combinator_plan(
     site: &CarrierCombinatorSite,
     plan: UnwrapOrPlan,
     exitcase: crate::model::ExitCase,
+    tracked_rbigint: &mut [FallibleRbigintSite],
 ) {
     match plan {
         UnwrapOrPlan::DirectJoin {
@@ -11154,7 +11213,15 @@ fn apply_carrier_combinator_plan(
             catch,
             deleted,
         } => apply_direct_join(
-            graph, site, origin, inspect, u_forward, catch, deleted, exitcase,
+            graph,
+            site,
+            origin,
+            inspect,
+            u_forward,
+            catch,
+            deleted,
+            exitcase,
+            tracked_rbigint,
         ),
         UnwrapOrPlan::ThroughHops {
             origin,
@@ -11165,11 +11232,25 @@ fn apply_carrier_combinator_plan(
             exc_args,
             deleted,
         } => apply_through_hops(
-            graph, site, origin, inspect, first_hop, u_forward, normal, exc_args, deleted, exitcase,
+            graph,
+            site,
+            origin,
+            inspect,
+            first_hop,
+            u_forward,
+            normal,
+            exc_args,
+            deleted,
+            exitcase,
+            tracked_rbigint,
         ),
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "direct join takes the planned origin, inspect, catch, and tracked remint slice"
+)]
 fn apply_direct_join(
     graph: &mut FunctionGraph,
     site: &CarrierCombinatorSite,
@@ -11179,8 +11260,15 @@ fn apply_direct_join(
     catch: DirectCatch,
     deleted: Vec<(usize, usize)>,
     exitcase: crate::model::ExitCase,
+    tracked_rbigint: &mut [FallibleRbigintSite],
 ) {
-    let payload = remint_call_as_payload(graph, origin.a, &origin.r, site.payload_ty.clone());
+    let payload = remint_call_as_payload(
+        graph,
+        origin.a,
+        &origin.r,
+        site.payload_ty.clone(),
+        tracked_rbigint,
+    );
     drop_deleted_ops(graph, &deleted);
     strip_tracked_hops(graph, &origin);
     if let Some(u_args) = u_forward {
@@ -11224,6 +11312,10 @@ fn apply_direct_join(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "hop join takes the planned origin, inspect, arms, and tracked remint slice"
+)]
 fn apply_through_hops(
     graph: &mut FunctionGraph,
     site: &CarrierCombinatorSite,
@@ -11235,8 +11327,15 @@ fn apply_through_hops(
     exc_args: Vec<LinkArg>,
     deleted: Vec<(usize, usize)>,
     exitcase: crate::model::ExitCase,
+    tracked_rbigint: &mut [FallibleRbigintSite],
 ) {
-    let payload = remint_call_as_payload(graph, origin.a, &origin.r, site.payload_ty.clone());
+    let payload = remint_call_as_payload(
+        graph,
+        origin.a,
+        &origin.r,
+        site.payload_ty.clone(),
+        tracked_rbigint,
+    );
     drop_deleted_ops(graph, &deleted);
     strip_tracked_hops(graph, &origin);
     let u_incoming = resolve_incoming(&u_forward.incoming, &payload);
@@ -11992,13 +12091,26 @@ fn clone_result_hops(
     hops: &[HopSnap],
     final_target: crate::model::BlockId,
 ) -> crate::model::BlockId {
+    clone_result_hops_chain(graph, hops, final_target).0
+}
+
+/// Like [`clone_result_hops`], also the cloned block ids in order so the
+/// last hop can be stamped onto an arm (`exceptiontransform.py`
+/// `ExceptionTransformer.transform_completely`).
+fn clone_result_hops_chain(
+    graph: &mut FunctionGraph,
+    hops: &[HopSnap],
+    final_target: crate::model::BlockId,
+) -> (crate::model::BlockId, Vec<usize>) {
     let mut first: Option<crate::model::BlockId> = None;
     let mut pending: Option<(crate::model::BlockId, Vec<LinkArg>)> = None;
+    let mut ids = Vec::with_capacity(hops.len());
     for (index, hop) in hops.iter().enumerate() {
         let (id, inputs) = graph.create_block_with_arg_vars(hop.inputargs.len());
         for (from, to) in hop.inputargs.iter().zip(inputs.iter()) {
             copy_concretetype(from, to);
         }
+        ids.push(id.0);
         if first.is_none() {
             first = Some(id);
         }
@@ -12039,7 +12151,10 @@ fn clone_result_hops(
             pending = Some((id, exit_args));
         }
     }
-    first.expect("clone_result_hops requires a non-empty hop chain")
+    (
+        first.expect("clone_result_hops requires a non-empty hop chain"),
+        ids,
+    )
 }
 
 fn walk_hops_to_question(
@@ -12186,10 +12301,14 @@ fn rewire_question_site(
     allow_fallback: bool,
     results: &[ResultExcCall],
     site: QuestionSite,
+    tracked_rbigint: &mut [FallibleRbigintSite],
 ) -> Result<SiteOutcome, String> {
     let name = graph.name.clone();
     let payload_len = ok_len_of(results, r);
-    let rewrap = |graph: &mut FunctionGraph, reason: String| -> Result<SiteOutcome, String> {
+    let rewrap = |graph: &mut FunctionGraph,
+                  reason: String,
+                  tracked_rbigint: &mut [FallibleRbigintSite]|
+     -> Result<SiteOutcome, String> {
         if !allow_fallback {
             return Err(reason);
         }
@@ -12205,6 +12324,7 @@ fn rewire_question_site(
             ok_vsid,
             err_vsid,
             payload_len.clone(),
+            tracked_rbigint,
         )?;
         Ok(SiteOutcome::Rewrapped)
     };
@@ -12215,6 +12335,7 @@ fn rewire_question_site(
                 "{name}: Result::branch block {} is shared by multiple predecessors",
                 site.branch_block
             ),
+            tracked_rbigint,
         );
     }
     let cf = graph.blocks[site.branch_block].operations[site.branch_op_idx]
@@ -12266,6 +12387,7 @@ fn rewire_question_site(
                     format!(
                         "{name}: ControlFlow discriminant block {disc_block} is shared by multiple predecessors"
                     ),
+                    tracked_rbigint,
                 );
             }
             plumbing.push(disc_block);
@@ -12287,7 +12409,7 @@ fn rewire_question_site(
         if site.hops.is_empty() {
             return Err(err);
         }
-        return rewrap(graph, err);
+        return rewrap(graph, err, tracked_rbigint);
     }
 
     let (mut normal_args, payload_positions, _passed_disc, continue_target) = match &continue_link {
@@ -12302,7 +12424,7 @@ fn rewire_question_site(
                 &name,
             ) {
                 Ok(mapped) => mapped,
-                Err(err) if !site.hops.is_empty() => return rewrap(graph, err),
+                Err(err) if !site.hops.is_empty() => return rewrap(graph, err, tracked_rbigint),
                 Err(err) => return Err(err),
             };
             let continue_target = link.target;
@@ -12325,6 +12447,7 @@ fn rewire_question_site(
                             "{name}: question continue block {} is shared across a restore hop",
                             continue_target.0
                         ),
+                        tracked_rbigint,
                     );
                 }
             }
@@ -12335,6 +12458,7 @@ fn rewire_question_site(
                 return rewrap(
                     graph,
                     format!("{name}: question continue arm is unreachable across a restore hop"),
+                    tracked_rbigint,
                 );
             }
             (
@@ -12370,7 +12494,7 @@ fn rewire_question_site(
     for pos in payload_positions {
         let _ = collapse_pos0_read(graph, continue_target, pos, &name)?;
     }
-    let payload = remint_call_as_payload(graph, a, r, payload_ty.clone());
+    let payload = remint_call_as_payload(graph, a, r, payload_ty.clone(), tracked_rbigint);
     if site.hops.is_empty() {
         for arg in &mut normal_args {
             if let LinkArg::Value(var) = arg
@@ -12433,6 +12557,7 @@ fn rewire_one_call_site(
     allow_fallback: bool,
     results: &impl ResultExcCalls,
     spec: crate::ErrorCarrierSpec<'_>,
+    tracked_rbigint: &mut [FallibleRbigintSite],
     rebuilt: &mut Vec<RebuiltShellSite>,
 ) -> Result<SiteOutcome, String> {
     let calls = results.calls();
@@ -12456,7 +12581,7 @@ fn rewire_one_call_site(
     // path uses.
     collapse_trailing_recasts_onto(graph, a, r);
     if let Some(sum) = call_sum(&calls, r) {
-        match install_exception_sum_match(graph, a, r, payload_ty, &calls, sum) {
+        match install_exception_sum_match(graph, a, r, payload_ty, &calls, sum, tracked_rbigint) {
             Ok(Some(outcome)) => return Ok(outcome),
             Ok(None) => {}
             Err(err) => return Err(err),
@@ -12538,12 +12663,12 @@ fn rewire_one_call_site(
         // feed with a shell (`flowcontext.py` `guessexception` gives each
         // raising op its own normal value).
         if let Some(merge) = merged_forward_target(graph, a, r) {
-            return rewire_merged_target(graph, merge, &calls, &name);
+            return rewire_merged_target(graph, merge, &calls, &name, tracked_rbigint);
         }
         // Close-chain acceptance before remint: a later decline must
         // not leave `remint_call_as_payload`'s old identity on the goto.
         accept_bracket_closes(&tail_closes, &name)?;
-        let payload = remint_call_as_payload(graph, a, r, payload_ty.clone());
+        let payload = remint_call_as_payload(graph, a, r, payload_ty.clone(), tracked_rbigint);
         replace_exit_value(graph, a, r, &payload);
         let exc_link = raise_link_through_closes(graph, tail_closes, &name)?;
         let normal = graph.blocks[a].exits[0].clone();
@@ -12573,6 +12698,7 @@ fn rewire_one_call_site(
             ok_vsid,
             err_vsid,
             payload_len.clone(),
+            tracked_rbigint,
         )?;
         return Ok(SiteOutcome::Rewrapped);
     }
@@ -12606,6 +12732,7 @@ fn rewire_one_call_site(
                 allow_fallback,
                 &calls,
                 site,
+                tracked_rbigint,
             );
         }
         if !allow_fallback {
@@ -12624,7 +12751,7 @@ fn rewire_one_call_site(
         if let Some(sum) = call_sum(&calls, r) {
             return Err(sum_used_as_value(sum));
         }
-        match try_fuse_drain_match(graph, a, r, payload_ty, spec) {
+        match try_fuse_drain_match(graph, a, r, payload_ty, spec, tracked_rbigint) {
             Ok(()) => return Ok(SiteOutcome::Fused),
             Err(msg) => {
                 // The fusion's reason string, which reaches the census rather
@@ -12649,6 +12776,7 @@ fn rewire_one_call_site(
             ok_vsid,
             err_vsid,
             payload_len.clone(),
+            tracked_rbigint,
         )? {
             rebuilt.push(site);
         }
@@ -12716,6 +12844,7 @@ fn rewire_one_call_site(
             ok_vsid,
             err_vsid,
             payload_len.clone(),
+            tracked_rbigint,
         )?;
         return Ok(SiteOutcome::Rewrapped);
     }
@@ -12740,6 +12869,7 @@ fn rewire_one_call_site(
                 branch_op_idx,
                 fused: true,
             },
+            tracked_rbigint,
         );
     }
     // Block B is bypassed by the rewrite (A exits straight to the
@@ -12775,6 +12905,7 @@ fn rewire_one_call_site(
             ok_vsid,
             err_vsid,
             payload_len.clone(),
+            tracked_rbigint,
         )?;
         return Ok(SiteOutcome::Rewrapped);
     }
@@ -12834,7 +12965,13 @@ fn rewire_one_call_site(
                     &calls,
                 )
             {
-                return rewire_merged_target(graph, continue_target, &calls, &name);
+                return rewire_merged_target(
+                    graph,
+                    continue_target,
+                    &calls,
+                    &name,
+                    tracked_rbigint,
+                );
             }
             continue_target
         }
@@ -12878,7 +13015,7 @@ fn rewire_one_call_site(
     // Result shell; threading it as `T` unions `Result::Ok` with the
     // payload at every phi (`exceptiontransform` / `jtransform` keep
     // the normal-edge value off the shell).
-    let payload = remint_call_as_payload(graph, a, r, payload_ty.clone());
+    let payload = remint_call_as_payload(graph, a, r, payload_ty.clone(), tracked_rbigint);
     let exc_link = raise_link_through_closes(graph, break_closes_a, &name)?;
     for arg in &mut normal_args {
         if let LinkArg::Value(v) = arg
@@ -13250,12 +13387,79 @@ struct RebuiltShellSite {
     ok_vsid: Option<majit_ir::descr::StructId>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FallibleRbigintKind {
+    Overflow,
+    ZeroDivision,
+}
+
+impl FallibleRbigintKind {
+    fn catch_kind(self) -> CatchRewrapKind {
+        match self {
+            Self::Overflow => CatchRewrapKind::OverflowError,
+            Self::ZeroDivision => CatchRewrapKind::ZeroDivisionError,
+        }
+    }
+
+    fn exitcase(self) -> crate::model::ExitCase {
+        match self {
+            Self::Overflow => crate::model::overflowerror_exitcase(),
+            Self::ZeroDivision => crate::model::zerodivisionerror_exitcase(),
+        }
+    }
+
+    fn emit_dummy(
+        self,
+        graph: &mut FunctionGraph,
+        block: crate::model::BlockId,
+        llbc: &Llbc,
+    ) -> Variable {
+        match self {
+            Self::Overflow => emit_rbigint_overflow_const(graph, block, llbc),
+            Self::ZeroDivision => emit_rbigint_division_by_zero_const(graph, block, llbc),
+        }
+    }
+}
+
+/// How a fallible rbigint residual uses the `RBigIntPair` result ABI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RbigintPairUse {
+    None,
+    Whole,
+    Item0,
+    Item1,
+}
+
+/// Recorded intercept of an elidable-can-raise rbigint residual
+/// (`jit_bigint_toint`, floor/mod projections, pair `divmod`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FallibleRbigintSite {
+    /// Canraise op result.
+    pub raising: Variable,
+    /// `tyref_result_instantiation_suffix` of the source Result dest.
+    pub suffix: Option<String>,
+    /// FUNC.RESULT / remint type of the residual call.
+    pub call_abi_ty: ValueType,
+    /// Ok payload after the normal successor; scalar sites equal `call_abi_ty`.
+    pub wrap_ty: ValueType,
+    pub kind: FallibleRbigintKind,
+    /// Pair residual: FieldRead / Tuple live only on the normal path.
+    pub pair_use: RbigintPairUse,
+    /// Instance STRUCTs of the source `Result`'s `Ok` / `Err` shells
+    /// (`ensure_enum_variant_instance_layout`); `None` keeps the spelling
+    /// fallback, as on [`ResultExcCall`].
+    pub ok_vsid: Option<majit_ir::descr::StructId>,
+    pub err_vsid: Option<majit_ir::descr::StructId>,
+}
+
 #[derive(Clone, Copy)]
 enum CatchRewrapKind {
     /// `except OperationError as e`; live `Err` payload is `last_exc_value`.
     ErrorCarrier,
     /// `except OverflowError`; live `Err` payload is `RBigIntError::Overflow`.
     OverflowError,
+    /// `except ZeroDivisionError`; live `Err` payload is `RBigIntError::DivisionByZero`.
+    ZeroDivisionError,
 }
 
 #[derive(Clone, Copy)]
@@ -13264,37 +13468,6 @@ enum CatchRewrapCollapse {
     Immediate,
     /// Return the pair for [`collapse_rebuilt_shell_match_groups`].
     Defer,
-}
-
-/// `jit_bigint_toint` catch-and-rewrap: OverflowError exitcase, never
-/// stuffing the Python exception instance into `RBigIntError`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "payload_len is the Ok length the caller already holds (rtuple.py TupleRepr.newtuple)"
-)]
-pub(crate) fn catch_overflow_and_rewrap(
-    graph: &mut FunctionGraph,
-    a: usize,
-    r: &Variable,
-    suffix: &str,
-    payload_ty: &ValueType,
-    ok_vsid: Option<majit_ir::descr::StructId>,
-    err_vsid: Option<majit_ir::descr::StructId>,
-    payload_len: Option<crate::model::LinkArg>,
-) -> Result<(), String> {
-    catch_and_rewrap_with(
-        graph,
-        a,
-        r,
-        suffix,
-        payload_ty,
-        ok_vsid,
-        err_vsid,
-        payload_len,
-        CatchRewrapKind::OverflowError,
-        CatchRewrapCollapse::Immediate,
-    )
-    .map(|_| ())
 }
 
 #[expect(
@@ -13310,17 +13483,22 @@ pub(crate) fn catch_and_rewrap(
     ok_vsid: Option<majit_ir::descr::StructId>,
     err_vsid: Option<majit_ir::descr::StructId>,
     payload_len: Option<crate::model::LinkArg>,
+    tracked_rbigint: &mut [FallibleRbigintSite],
 ) -> Result<(), String> {
     catch_and_rewrap_with(
         graph,
         a,
         r,
         suffix,
-        payload_ty,
+        payload_ty.clone(),
+        payload_ty.clone(),
         ok_vsid,
         err_vsid,
         payload_len,
         CatchRewrapKind::ErrorCarrier,
+        RbigintPairUse::None,
+        tracked_rbigint,
+        None,
         CatchRewrapCollapse::Immediate,
     )
     .map(|_| ())
@@ -13339,59 +13517,197 @@ fn catch_and_rewrap_deferred(
     ok_vsid: Option<majit_ir::descr::StructId>,
     err_vsid: Option<majit_ir::descr::StructId>,
     payload_len: Option<crate::model::LinkArg>,
+    tracked_rbigint: &mut [FallibleRbigintSite],
 ) -> Result<Option<RebuiltShellSite>, String> {
     catch_and_rewrap_with(
         graph,
         a,
         r,
         suffix,
-        payload_ty,
+        payload_ty.clone(),
+        payload_ty.clone(),
         ok_vsid,
         err_vsid,
         payload_len,
         CatchRewrapKind::ErrorCarrier,
+        RbigintPairUse::None,
+        tracked_rbigint,
+        None,
         CatchRewrapCollapse::Defer,
     )
+}
+
+const RBIGINT_ERROR_PATH: &str = "majit_rlib::rbigint::RBigIntError";
+
+fn emit_rbigint_error_const(
+    graph: &mut FunctionGraph,
+    block: crate::model::BlockId,
+    llbc: &Llbc,
+    variant: &str,
+) -> Variable {
+    // Fieldless `RBigIntError` is its discriminant integer
+    // (`aggregate_fieldless_enum_discriminant` / `emit_aggregate_value`
+    // `AggregateShape::Discriminant`). A synthetic Instance disagrees
+    // with intern of `Err.__pos_0` (`fieldless_enum_payload_int_ty`).
+    let tag =
+        crate::front::mir::fieldless_enum_variant_discriminant(llbc, RBIGINT_ERROR_PATH, variant)
+            .unwrap_or_else(|| {
+                panic!("RBigIntError::{variant} discriminant missing from LLBC TypeDecl")
+            });
+    crate::front::mir::emit_aggregate_value(
+        graph,
+        block,
+        &crate::front::mir::AggregateShape::Discriminant(tag),
+        &[],
+    )
+    .expect("fieldless-enum discriminant ConstInt")
 }
 
 fn emit_rbigint_overflow_const(
     graph: &mut FunctionGraph,
     block: crate::model::BlockId,
+    llbc: &Llbc,
 ) -> Variable {
-    graph
+    emit_rbigint_error_const(graph, block, llbc, "Overflow")
+}
+
+fn emit_rbigint_division_by_zero_const(
+    graph: &mut FunctionGraph,
+    block: crate::model::BlockId,
+    llbc: &Llbc,
+) -> Variable {
+    emit_rbigint_error_const(graph, block, llbc, "DivisionByZero")
+}
+
+fn expand_rbigint_pair_use(
+    graph: &mut FunctionGraph,
+    block: crate::model::BlockId,
+    pair: Variable,
+    wrap_ty: &ValueType,
+    pair_use: RbigintPairUse,
+) -> Result<Variable, String> {
+    let pair = graph
         .push_op_var(
             block,
-            OpKind::Call {
-                target: CallTarget::synthetic_transparent_ctor_with_owner(
-                    vec![
-                        "majit_rlib".to_string(),
-                        "rbigint".to_string(),
-                        "RBigIntError".to_string(),
-                    ],
-                    "Overflow",
-                ),
-                args: Vec::new(),
-                result_ty: ValueType::Ref(Some("majit_rlib::rbigint::RBigIntError".to_string())),
-            },
+            crate::model::cast_instance_call("RBigIntPair", pair),
             true,
         )
-        .expect("RBigIntError::Overflow ctor must produce a value")
+        .expect("RBigIntPair cast must produce a value");
+    match pair_use {
+        RbigintPairUse::None => unreachable!("pair expand is not None"),
+        RbigintPairUse::Item0 | RbigintPairUse::Item1 => {
+            let field = match pair_use {
+                RbigintPairUse::Item0 => "item0",
+                RbigintPairUse::Item1 => "item1",
+                _ => unreachable!(),
+            };
+            let item = graph
+                .push_op_var(
+                    block,
+                    OpKind::FieldRead {
+                        base: pair,
+                        field: FieldDescriptor::new(field, Some("RBigIntPair".into())),
+                        ty: ValueType::Ref(None),
+                        pure: true,
+                    },
+                    true,
+                )
+                .expect("pair projection");
+            Ok(graph
+                .push_op_var(
+                    block,
+                    crate::model::cast_instance_call("RBigInt", item),
+                    true,
+                )
+                .expect("rbigint projection"))
+        }
+        RbigintPairUse::Whole => {
+            let tuple_owner = match wrap_ty {
+                ValueType::Ref(Some(owner)) if owner.starts_with("Tuple") => owner.clone(),
+                _ => {
+                    return Err(format!(
+                        "{}: pair expand wrap_ty is not a Tuple ref",
+                        graph.name
+                    ));
+                }
+            };
+            let mut items = Vec::with_capacity(2);
+            for field in ["item0", "item1"] {
+                let item = graph
+                    .push_op_var(
+                        block,
+                        OpKind::FieldRead {
+                            base: pair.clone(),
+                            field: crate::model::FieldDescriptor::new(
+                                field.to_string(),
+                                Some("RBigIntPair".to_string()),
+                            ),
+                            ty: ValueType::Ref(None),
+                            pure: true,
+                        },
+                        true,
+                    )
+                    .expect("RBigIntPair field must produce a value");
+                items.push(
+                    graph
+                        .push_op_var(
+                            block,
+                            crate::model::cast_instance_call("RBigInt", item),
+                            true,
+                        )
+                        .expect("RBigInt cast must produce a value"),
+                );
+            }
+            let ctor = graph
+                .push_op_var(
+                    block,
+                    OpKind::Call {
+                        target: CallTarget::synthetic_transparent_ctor(tuple_owner.clone()),
+                        args: Vec::new(),
+                        result_ty: wrap_ty.clone(),
+                    },
+                    true,
+                )
+                .expect("Tuple ctor must produce a value");
+            for (i, item) in items.into_iter().enumerate() {
+                graph.blocks[block.0]
+                    .operations
+                    .push(crate::model::SpaceOperation {
+                        result: None,
+                        kind: OpKind::FieldWrite {
+                            base: ctor.clone(),
+                            field: crate::model::FieldDescriptor::new(
+                                format!("__pos_{i}"),
+                                Some(tuple_owner.clone()),
+                            ),
+                            value: LinkArg::Value(item),
+                            ty: ValueType::Ref(None),
+                        },
+                    });
+            }
+            Ok(ctor)
+        }
+    }
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "kind plus collapse mode plus payload_len plus the per-instantiation Ok/Err STRUCT ids the shells stamp"
+    reason = "kind, collapse mode, call ABI, wrap type, payload_len, pair use, tracked rbigint, LLBC, and per-instantiation Ok/Err STRUCT ids are independent inputs of one rewrap"
 )]
 fn catch_and_rewrap_with(
     graph: &mut FunctionGraph,
     a: usize,
     r: &Variable,
     suffix: &str,
-    payload_ty: &ValueType,
+    call_abi_ty: ValueType,
+    wrap_ty: ValueType,
     ok_vsid: Option<majit_ir::descr::StructId>,
     err_vsid: Option<majit_ir::descr::StructId>,
     payload_len: Option<crate::model::LinkArg>,
     kind: CatchRewrapKind,
+    pair_use: RbigintPairUse,
+    tracked_rbigint: &mut [FallibleRbigintSite],
+    llbc: Option<&Llbc>,
     collapse: CatchRewrapCollapse,
 ) -> Result<Option<RebuiltShellSite>, String> {
     use crate::model::BlockId;
@@ -13419,7 +13735,7 @@ fn catch_and_rewrap_with(
     // payload. Handing the arm the call's result variable would name a
     // register the void call never writes; the arm's payload is a Void
     // `None` instead, and its `Ok` shell has no `__pos_0` field to store.
-    let unit_ok = matches!(payload_ty, ValueType::Void);
+    let unit_ok = matches!(wrap_ty, ValueType::Void);
 
     // Normal arm N: receive every Value arg, rebuild `Ok(r)`.
     // `ExceptionTransformer.gen_exc_check` / `unsimplify.split_block`:
@@ -13444,6 +13760,26 @@ fn catch_and_rewrap_with(
             copy_concretetype(v, input);
         }
     }
+    if has_r && let Ok(plan) = plan_direct_result_match(graph, &orig, r) {
+        return catch_via_direct_match(
+            graph,
+            a,
+            r,
+            orig,
+            value_args,
+            n_id,
+            n_inputs,
+            unit_ok,
+            call_abi_ty,
+            wrap_ty,
+            kind,
+            pair_use,
+            tracked_rbigint,
+            llbc,
+            plan,
+        )
+        .map(|()| None);
+    }
     let (n_shell, ok_payload): (Option<Variable>, Option<Variable>) = if has_r && unit_ok {
         let unit = graph.alloc_value_var_with_type(crate::model::ConcreteType::Void);
         graph.blocks[n_id.0]
@@ -13459,7 +13795,7 @@ fn catch_and_rewrap_with(
             .iter()
             .position(&is_r)
             .expect("has_r implies a Value position");
-        let payload = n_inputs[r_value_idx].clone();
+        let received = n_inputs[r_value_idx].clone();
         let n_payload_len = match &payload_len {
             Some(LinkArg::Value(v)) => {
                 let idx = value_args
@@ -13470,12 +13806,17 @@ fn catch_and_rewrap_with(
             }
             other => other.clone(),
         };
+        let payload = if pair_use == RbigintPairUse::None {
+            received
+        } else {
+            expand_rbigint_pair_use(graph, n_id, received, &wrap_ty, pair_use)?
+        };
         let shell = build_shell(
             graph,
             n_id,
             "Ok",
             payload.clone(),
-            payload_ty.clone(),
+            wrap_ty.clone(),
             suffix,
             ok_vsid,
             n_payload_len,
@@ -13542,39 +13883,40 @@ fn catch_and_rewrap_with(
             let shell = push_shell_ctor(graph, e_id, "Err", suffix);
             (Some(shell), Some(v_err))
         } else {
-            match kind {
-                CatchRewrapKind::ErrorCarrier => {
-                    let v_err = e_exc_value_in;
-                    let shell = build_shell(
+            let (v_err, err_ty) = match kind {
+                CatchRewrapKind::ErrorCarrier => (e_exc_value_in, ValueType::Ref(None)),
+                // rbigint catches: the caught word is a Python exception instance;
+                // materialize the fieldless `RBigIntError` discriminant integer
+                // (`aggregate_fieldless_enum_discriminant`) instead of unioning
+                // Exception into Err.__pos_0.
+                CatchRewrapKind::OverflowError => (
+                    emit_rbigint_overflow_const(
                         graph,
                         e_id,
-                        "Err",
-                        v_err.clone(),
-                        ValueType::Ref(None),
-                        suffix,
-                        err_vsid,
-                        None,
-                    )?;
-                    (Some(shell), Some(v_err))
-                }
-                CatchRewrapKind::OverflowError => {
-                    // The caught word is a Python OverflowError instance;
-                    // stuffing it into `Err.__pos_0` would union Exception
-                    // with `RBigIntError`. Materialize `RBigIntError::Overflow`.
-                    let v_err = emit_rbigint_overflow_const(graph, e_id);
-                    let shell = build_shell(
+                        llbc.expect("RBigIntError::Overflow discriminant needs LLBC"),
+                    ),
+                    ValueType::Int,
+                ),
+                CatchRewrapKind::ZeroDivisionError => (
+                    emit_rbigint_division_by_zero_const(
                         graph,
                         e_id,
-                        "Err",
-                        v_err.clone(),
-                        ValueType::Ref(Some("majit_rlib::rbigint::RBigIntError".to_string())),
-                        suffix,
-                        err_vsid,
-                        None,
-                    )?;
-                    (Some(shell), Some(v_err))
-                }
-            }
+                        llbc.expect("RBigIntError::DivisionByZero discriminant needs LLBC"),
+                    ),
+                    ValueType::Int,
+                ),
+            };
+            let shell = build_shell(
+                graph,
+                e_id,
+                "Err",
+                v_err.clone(),
+                err_ty,
+                suffix,
+                err_vsid,
+                None,
+            )?;
+            (Some(shell), Some(v_err))
         }
     } else {
         (None, None)
@@ -13605,6 +13947,7 @@ fn catch_and_rewrap_with(
     let catch_exitcase = match kind {
         CatchRewrapKind::ErrorCarrier => crate::model::error_carrier_exitcase(),
         CatchRewrapKind::OverflowError => crate::model::overflowerror_exitcase(),
+        CatchRewrapKind::ZeroDivisionError => crate::model::zerodivisionerror_exitcase(),
     };
     let last_exception =
         crate::model::last_exception_for_exitcase(&catch_exitcase, || graph.alloc_value_var());
@@ -13625,7 +13968,7 @@ fn catch_and_rewrap_with(
     // bank — and the `Ok` shell built here would be handed the register the
     // caller never wrote.
     let raising_result = if has_r {
-        let payload = remint_call_as_payload(graph, a, r, payload_ty.clone());
+        let payload = remint_call_as_payload(graph, a, r, call_abi_ty.clone(), tracked_rbigint);
         for arg in &mut value_args {
             if let LinkArg::Value(v) = arg
                 && *v == *r
@@ -13646,7 +13989,7 @@ fn catch_and_rewrap_with(
         // The shell does not flow onward, but the call still has a
         // result. FUNC.RESULT is the Ok payload, so the unused shell
         // takes that bank.
-        narrow_call_result_ty(graph, a, r, payload_ty.clone());
+        narrow_call_result_ty(graph, a, r, call_abi_ty.clone());
         r.clone()
     };
     graph.set_control_flow_metadata(
@@ -13673,7 +14016,7 @@ fn catch_and_rewrap_with(
                 orig_target: orig.target.0,
                 orig_args: orig.args.clone(),
                 result_var: r.clone(),
-                payload_ty: payload_ty.clone(),
+                payload_ty: wrap_ty.clone(),
                 suffix: suffix.to_string(),
                 ok_vsid,
             })
@@ -13711,7 +14054,7 @@ fn catch_and_rewrap_with(
                     orig.target.0,
                     &orig.args,
                     r,
-                    payload_ty,
+                    &wrap_ty,
                     suffix,
                     ok_vsid,
                 );
@@ -13906,25 +14249,22 @@ fn rewrite_shell_niche_in_block(
     }
 }
 
-/// Remaining `jit_bigint_toint` sites: catch-and-rewrap with OverflowError.
-/// Sites already fused (`LastException` from unwrap_or or map_err) are skipped.
-pub(crate) fn rewire_toint_call_sites(
+/// Remaining fallible rbigint residual sites: catch-and-rewrap with the
+/// recorded typed catch. Sites already fused (`LastException` from unwrap_or
+/// or map_err) are skipped.
+pub(crate) fn rewire_fallible_rbigint_call_sites(
     graph: &mut FunctionGraph,
-    results: &[ResultExcCall],
+    sites: &mut [FallibleRbigintSite],
+    llbc: &Llbc,
 ) -> Result<usize, String> {
-    let results = bind_toint_results(graph, results);
+    bind_fallible_rbigint_results(graph, sites)?;
     let mut rewritten = 0usize;
-    for rec in &results {
-        let r = &rec.result;
+    for index in 0..sites.len() {
+        let site = sites[index].clone();
+        let r = &site.raising;
         let Some(a) = producer_block_index(graph, r) else {
-            // Fusion / unwrap_or reminted the call onto a fresh payload
-            // Variable; the recorded dest is gone. A leftover use without a
-            // producer is unproven — the same decline as result_exc.
-            if describe_var_residence(graph, r).is_absent() {
-                continue;
-            }
             return Err(format!(
-                "{}: toint result var has no producer block; {}",
+                "{}: fallible rbigint result var has no producer block; {}",
                 graph.name,
                 describe_var_residence(graph, r)
             ));
@@ -13932,15 +14272,21 @@ pub(crate) fn rewire_toint_call_sites(
         if matches!(graph.blocks[a].exitswitch, Some(ExitSwitch::LastException)) {
             continue;
         }
-        catch_overflow_and_rewrap(
+        catch_and_rewrap_with(
             graph,
             a,
             r,
-            rec.suffix.as_deref().unwrap_or(""),
-            &rec.payload_ty,
-            rec.ok_vsid,
-            rec.err_vsid,
-            rec.ok_len_arg(),
+            site.suffix.as_deref().unwrap_or(""),
+            site.call_abi_ty.clone(),
+            site.wrap_ty.clone(),
+            site.ok_vsid,
+            site.err_vsid,
+            None,
+            site.kind.catch_kind(),
+            site.pair_use,
+            sites,
+            Some(llbc),
+            CatchRewrapCollapse::Immediate,
         )?;
         rewritten += 1;
     }
@@ -13948,72 +14294,177 @@ pub(crate) fn rewire_toint_call_sites(
     Ok(rewritten)
 }
 
-/// Rebind recorded toint dests onto surviving `jit_bigint_toint` results
-/// when extra-simplify renamed every recorded Variable
-/// (`result_map_err` `rewire_result_map_err_sites` stale binders).
-fn bind_toint_results(graph: &FunctionGraph, results: &[ResultExcCall]) -> Vec<ResultExcCall> {
-    let live: Vec<Variable> = graph
-        .blocks
-        .iter()
-        .flat_map(|block| &block.operations)
-        .filter(|op| call_is_jit_bigint_toint(&op.kind))
-        .filter_map(|op| op.result.clone())
-        .collect();
-    let stale = results
-        .iter()
-        .all(|rec| producer_block_index(graph, &rec.result).is_none());
-    if stale && results.len() == live.len() {
-        results
+/// Strict validation that each recorded raising identity still names
+/// exactly one fallible rbigint residual of the recorded kind
+/// (`unsimplify.py` `split_block` varmap applied at remint).
+fn bind_fallible_rbigint_results(
+    graph: &FunctionGraph,
+    sites: &[FallibleRbigintSite],
+) -> Result<(), String> {
+    for site in sites {
+        let mut producers = graph
+            .blocks
             .iter()
-            .zip(live)
-            .map(|(rec, var)| ResultExcCall {
-                result: var,
-                suffix: rec.suffix.clone(),
-                payload_ty: rec.payload_ty.clone(),
-                sum: rec.sum.clone(),
-                ok_vsid: rec.ok_vsid,
-                err_vsid: rec.err_vsid,
-                ok_len: rec.ok_len.clone(),
-            })
-            .collect()
-    } else {
-        results.to_vec()
+            .flat_map(|block| &block.operations)
+            .filter(|op| op.result.as_ref() == Some(&site.raising));
+        let Some(op) = producers.next() else {
+            return Err(format!(
+                "{}: fallible rbigint result has no producer; {}",
+                graph.name,
+                describe_var_residence(graph, &site.raising),
+            ));
+        };
+        if producers.next().is_some()
+            || !call_is_fallible_rbigint_residual(&op.kind)
+            || residual_kind(&op.kind) != Some(site.kind)
+        {
+            return Err(format!(
+                "{}: invalid producer for fallible rbigint result",
+                graph.name,
+            ));
+        }
     }
+    Ok(())
 }
 
-fn call_is_jit_bigint_toint(kind: &OpKind) -> bool {
-    matches!(
-        kind,
+pub(crate) fn snapshot_fallible_rbigint_producers(
+    graph: &FunctionGraph,
+    sites: &[FallibleRbigintSite],
+) -> Result<Vec<(Variable, usize)>, String> {
+    sites
+        .iter()
+        .map(|site| {
+            producer_block_index(graph, &site.raising)
+                .map(|block| (site.raising.clone(), block))
+                .ok_or_else(|| {
+                    format!(
+                        "{}: fallible rbigint producer missing before simplify",
+                        graph.name,
+                    )
+                })
+        })
+        .collect()
+}
+
+pub(crate) fn drop_cleared_fallible_rbigint_sites(
+    graph: &FunctionGraph,
+    sites: &mut Vec<FallibleRbigintSite>,
+    before: &[(Variable, usize)],
+) {
+    let mut reachable = vec![false; graph.blocks.len()];
+    let mut pending = crate::model::secondary_entry_roots(graph);
+    pending.push(graph.startblock);
+    while let Some(block) = pending.pop() {
+        if std::mem::replace(&mut reachable[block.0], true) {
+            continue;
+        }
+        pending.extend(graph.blocks[block.0].exits.iter().map(|link| link.target));
+    }
+
+    sites.retain(|site| {
+        let was_cleared = before.iter().any(|(old, block)| {
+            let body = &graph.blocks[*block];
+            *old == site.raising
+                && !reachable[*block]
+                && body.operations.is_empty()
+                && body.exits.is_empty()
+                && body.inputargs.is_empty()
+                && body.exitswitch.is_none()
+        });
+        !(was_cleared && describe_var_residence(graph, &site.raising).is_absent())
+    });
+}
+
+fn call_residual_leaf(kind: &OpKind) -> Option<&str> {
+    match kind {
         OpKind::Call {
             target: CallTarget::FunctionPath { segments, .. },
             ..
-        } if segments.last().is_some_and(|leaf| {
-            crate::front::clause_spec::template_callable_leaf(leaf) == "jit_bigint_toint"
-        })
+        } => segments
+            .last()
+            .map(|leaf| crate::front::clause_spec::template_callable_leaf(leaf)),
+        _ => None,
+    }
+}
+
+fn residual_kind(kind: &OpKind) -> Option<FallibleRbigintKind> {
+    match call_residual_leaf(kind)? {
+        "jit_bigint_toint" => Some(FallibleRbigintKind::Overflow),
+        "jit_bigint_int_div_floor"
+        | "jit_bigint_int_mod_int_result"
+        | "jit_bigint_divmod"
+        | "jit_bigint_int_divmod"
+        | "jit_bigint_div"
+        | "jit_bigint_rem" => Some(FallibleRbigintKind::ZeroDivision),
+        _ => None,
+    }
+}
+
+fn residual_is_pair_divmod(kind: &OpKind) -> bool {
+    matches!(
+        call_residual_leaf(kind),
+        Some("jit_bigint_divmod" | "jit_bigint_int_divmod")
     )
 }
 
-fn origin_is_toint(graph: &FunctionGraph, origin: &CarrierOrigin, toint_vars: &[Variable]) -> bool {
-    toint_vars.iter().any(|var| var == &origin.r)
+fn decline_rbigint_combinator_pair(graph: &FunctionGraph) {
+    crate::decline::record_reason(
+        RESULT_EXC_CALLER_GATE,
+        "rbigint-combinator-pair",
+        &format!(
+            "{}: pair rbigint residual stays out of scalar combinator fusion",
+            graph.name
+        ),
+        &graph.name,
+    );
+}
+
+fn call_is_fallible_rbigint_residual(kind: &OpKind) -> bool {
+    residual_kind(kind).is_some()
+}
+
+fn origin_is_fallible_rbigint(
+    graph: &FunctionGraph,
+    origin: &CarrierOrigin,
+    raising: &[Variable],
+) -> bool {
+    raising.iter().any(|var| var == &origin.r)
         || graph
             .blocks
             .get(origin.a)
             .and_then(|block| block.operations.get(origin.call_idx))
-            .is_some_and(|op| call_is_jit_bigint_toint(&op.kind))
+            .is_some_and(|op| call_is_fallible_rbigint_residual(&op.kind))
 }
 
-/// Fuse `i64::try_from(big).map_err(closure)?` (and `toint().map_err(...)?`)
-/// onto `jit_bigint_toint`: OverflowError catch, run the mapper, raise the
-/// mapped carrier. Does not rebuild a tagged `Result<i64, RBigIntError>`.
-/// Returns the fused `map_err` dest vars so later carrier rewrites skip them.
-pub(crate) fn fuse_toint_map_err_sites(
+fn matching_rbigint_site<'a>(
+    sites: &'a [FallibleRbigintSite],
+    graph: &FunctionGraph,
+    origin: &CarrierOrigin,
+) -> Option<&'a FallibleRbigintSite> {
+    sites
+        .iter()
+        .find(|site| site.raising == origin.r)
+        .or_else(|| {
+            sites
+                .iter()
+                .find(|site| producer_block_index(graph, &site.raising) == Some(origin.a))
+        })
+}
+
+/// Fuse `residual.map_err(closure)?` onto the recorded rbigint residual:
+/// typed catch, run the mapper, raise the mapped carrier. Does not rebuild
+/// a tagged `Result<T, RBigIntError>`. Returns the fused `map_err` dest vars
+/// so later carrier rewrites skip them.
+pub(crate) fn fuse_fallible_rbigint_map_err_sites(
     graph: &mut FunctionGraph,
-    toint_results: &[ResultExcCall],
+    rbigint_sites: &mut [FallibleRbigintSite],
     map_err_sites: &[crate::front::result_map_err::ResultMapErrSite],
+    llbc: &Llbc,
 ) -> Result<Vec<Variable>, String> {
+    bind_fallible_rbigint_results(graph, rbigint_sites)?;
     let mut fused = Vec::new();
     for site in map_err_sites {
-        if fuse_one_toint_map_err(graph, site, toint_results) {
+        if fuse_one_fallible_rbigint_map_err(graph, site, rbigint_sites, llbc) {
             fused.push(site.result_var.clone());
         }
     }
@@ -14023,7 +14474,7 @@ pub(crate) fn fuse_toint_map_err_sites(
     Ok(fused)
 }
 
-/// How the OverflowError handler names the `map_err` closure env.
+/// How the typed-catch handler names the `map_err` closure env.
 /// Every op on the forwarding path is replayed (`flowcontext.py`
 /// `BlockRecorder.append` / `FlowContext.do_op`); the handler rebuilds a
 /// copy (`unsimplify.py` `split_block.get_new_name`).
@@ -14043,19 +14494,19 @@ enum ReplayStep {
     Rename { input: Variable, from: Variable },
 }
 
-/// OverflowError handler: replay the pure path `P` and renamed hop
+/// Typed-catch handler: replay the pure path `P` and renamed hop
 /// inputargs (`unsimplify.py` `split_block`), thread extras, then
 /// call the mapper with the remapped env.
-struct ToIntMapErrPlan {
+struct RbigintMapErrPlan {
     ops: Vec<ReplayStep>,
     extras: Vec<(Variable, LinkArg)>,
     env: EnvAtHandler,
 }
 
-fn decline_toint_map_err(graph: &FunctionGraph, msg: &str) -> bool {
+fn decline_rbigint_map_err(graph: &FunctionGraph, msg: &str) -> bool {
     crate::decline::record_reason(
         RESULT_EXC_CALLER_GATE,
-        "toint-map-err-declined",
+        "rbigint-map-err-declined",
         msg,
         &graph.name,
     );
@@ -14178,7 +14629,7 @@ fn is_origin_recast(origin: &CarrierOrigin, block: usize, idx: usize) -> bool {
         .any(|&(recast_block, recast_idx)| recast_block == block && recast_idx == idx)
 }
 
-fn toint_carrier_vars(
+fn rbigint_carrier_vars(
     graph: &FunctionGraph,
     origin: &CarrierOrigin,
     recv: &Variable,
@@ -14203,19 +14654,19 @@ fn toint_carrier_vars(
     vars
 }
 
-/// Ops strictly between `jit_bigint_toint` and `map_err` on the unique
+/// Ops strictly between the rbigint residual and `map_err` on the unique
 /// single-exit goto chain `find_carrier_origin` walked, plus renamed
 /// hop inputargs (`unsimplify.py` `split_block`). Carrier recasts
 /// are the Result forwarding that fusion erases, not path effects
 /// (`unsimplify.py` `split_block` keeps the raising op).
-fn collect_toint_forward_path(
+fn collect_rbigint_forward_path(
     graph: &FunctionGraph,
     origin: &CarrierOrigin,
     u: usize,
     map_err_idx: usize,
 ) -> Result<Vec<PathStep>, String> {
     let name = graph.name.clone();
-    let decline = || format!("{name}: toint map_err path is not a unique single-exit goto chain");
+    let decline = || format!("{name}: rbigint map_err path is not a unique single-exit goto chain");
     let mut path = Vec::new();
     let push_ops = |path: &mut Vec<PathStep>, block: usize, from: usize, to: usize| {
         for idx in from..to {
@@ -14296,7 +14747,7 @@ fn env_at_handler_from_var(
     fresh: &[Variable],
 ) -> Result<EnvAtHandler, String> {
     let name = graph.name.clone();
-    let missing = format!("{name}: toint map_err closure env is not live at jit_bigint_toint");
+    let missing = format!("{name}: rbigint map_err closure env is not live at the residual");
     if fresh.iter().any(|var| var == env_var) {
         return Ok(EnvAtHandler::Rebuild {
             env_var: env_var.clone(),
@@ -14327,7 +14778,7 @@ fn env_at_handler_from_var(
         let preds = predecessor_exits(graph, block);
         if preds.len() != 1 {
             return Err(format!(
-                "{name}: toint map_err path is not a unique single-exit goto chain"
+                "{name}: rbigint map_err path is not a unique single-exit goto chain"
             ));
         }
         let (pred, ei) = preds[0];
@@ -14349,7 +14800,7 @@ fn env_at_handler_from_var(
     Err(missing)
 }
 
-fn plan_toint_map_err_path(
+fn plan_rbigint_map_err_path(
     graph: &FunctionGraph,
     origin: &CarrierOrigin,
     u: usize,
@@ -14357,10 +14808,10 @@ fn plan_toint_map_err_path(
     map_err_idx: usize,
     recv: &Variable,
     fn_item: bool,
-) -> Result<ToIntMapErrPlan, String> {
+) -> Result<RbigintMapErrPlan, String> {
     let name = graph.name.clone();
-    let path = collect_toint_forward_path(graph, origin, u, map_err_idx)?;
-    let carrier = toint_carrier_vars(graph, origin, recv);
+    let path = collect_rbigint_forward_path(graph, origin, u, map_err_idx)?;
+    let carrier = rbigint_carrier_vars(graph, origin, recv);
     let is_carrier = |var: &Variable| carrier.iter().any(|seen| seen == var);
     let mut fresh = Vec::new();
     // Replayed results that are not objects allocated on the path: identity
@@ -14400,13 +14851,13 @@ fn plan_toint_map_err_path(
                     identity_of_external || env_slice_op_is_pure_construction(&op.kind, &fresh);
                 if is_exception_raising_op(&op.kind) || !pure {
                     return Err(format!(
-                        "{name}: toint map_err path is not a pure construction"
+                        "{name}: rbigint map_err path is not a pure construction"
                     ));
                 }
                 for var in op_operand_vars(&op.kind) {
                     if is_carrier(&var) {
                         return Err(format!(
-                            "{name}: toint map_err path reads the jit_bigint_toint result"
+                            "{name}: rbigint map_err path reads the residual result"
                         ));
                     }
                     if fresh.iter().any(|seen| seen == &var)
@@ -14420,7 +14871,7 @@ fn plan_toint_map_err_path(
                     let arg =
                         resolve_path_external(graph, origin, block, &var).ok_or_else(|| {
                             format!(
-                                "{name}: toint map_err path operand is not live at jit_bigint_toint"
+                                "{name}: rbigint map_err path operand is not live at the residual"
                             )
                         })?;
                     extras.push((var, arg));
@@ -14449,7 +14900,7 @@ fn plan_toint_map_err_path(
             }
         }
     };
-    Ok(ToIntMapErrPlan { ops, extras, env })
+    Ok(RbigintMapErrPlan { ops, extras, env })
 }
 
 fn emit_path_replay(
@@ -14575,11 +15026,13 @@ fn exception_continuation_is_pure_construction(graph: &FunctionGraph, start: Blo
     }
 }
 
-fn emit_toint_overflow_mapper(
+fn emit_rbigint_error_mapper(
     graph: &mut FunctionGraph,
     origin: &CarrierOrigin,
     site: &crate::front::result_map_err::ResultMapErrSite,
-    plan: ToIntMapErrPlan,
+    kind: FallibleRbigintKind,
+    plan: RbigintMapErrPlan,
+    llbc: &Llbc,
 ) -> Result<(), String> {
     let name = graph.name.clone();
     let a = origin.a;
@@ -14587,11 +15040,11 @@ fn emit_toint_overflow_mapper(
         .exits
         .iter()
         .position(|link| link.exitcase.is_some())
-        .ok_or_else(|| format!("{name}: fused toint `?` has no exception edge"))?;
+        .ok_or_else(|| format!("{name}: fused rbigint `?` has no exception edge"))?;
     let exc_target = graph.blocks[a].exits[exc_idx].target;
     if !exception_continuation_is_pure_construction(graph, exc_target) {
         return Err(format!(
-            "{name}: toint map_err exception continuation is not a pure construction"
+            "{name}: rbigint map_err exception continuation is not a pure construction"
         ));
     }
     let mut extra_args: Vec<LinkArg> = plan.extras.iter().map(|(_, arg)| arg.clone()).collect();
@@ -14618,17 +15071,16 @@ fn emit_toint_overflow_mapper(
         EnvAtHandler::FnItem => None,
         EnvAtHandler::PassThrough(_) => {
             let slot = env_slot
-                .ok_or_else(|| format!("{name}: toint map_err closure env is not threaded"))?;
+                .ok_or_else(|| format!("{name}: rbigint map_err closure env is not threaded"))?;
             Some(
-                e_inputs
-                    .get(slot)
-                    .cloned()
-                    .ok_or_else(|| format!("{name}: toint map_err closure env is not threaded"))?,
+                e_inputs.get(slot).cloned().ok_or_else(|| {
+                    format!("{name}: rbigint map_err closure env is not threaded")
+                })?,
             )
         }
         EnvAtHandler::Rebuild { env_var } => Some(linear_remap(&remap, &env_var)),
     };
-    let dummy = emit_rbigint_overflow_const(graph, e_id);
+    let dummy = kind.emit_dummy(graph, e_id, llbc);
     let mapped = emit_callable(
         graph,
         e_id,
@@ -14650,13 +15102,13 @@ fn emit_toint_overflow_mapper(
         crate::front::option_variant::emit_narrow(graph, e_id, mapped, &site.mapped_err_class_root);
     crate::front::exc_from_raise::set_raise_from_instance(graph, e_id, mapped);
 
-    let catch_exitcase = crate::model::overflowerror_exitcase();
+    let catch_exitcase = kind.exitcase();
     let last_exception =
         crate::model::last_exception_for_exitcase(&catch_exitcase, || graph.alloc_value_var());
     let vb = graph.alloc_value_var();
-    // Caught OverflowError is unused: the mapper is `|_| overflow(w_secs)`
-    // and never reads `RBigIntError`. `last_exception` / `last_exc_value`
-    // stay metadata (`BlockRecorder.guessexception`).
+    // Caught exception is unused: the mapper is `|_| oefmt(...)` and never
+    // reads `RBigIntError`. `last_exception` / `last_exc_value` stay
+    // metadata (`BlockRecorder.guessexception`).
     let mut exc_link =
         Link::new_mixed(extra_args, e_id, Some(catch_exitcase)).with_llexitcase_from_exitcase();
     exc_link.last_exception = Some(last_exception);
@@ -14665,12 +15117,99 @@ fn emit_toint_overflow_mapper(
     Ok(())
 }
 
-fn fuse_one_toint_map_err(
+fn inferred_rbigint_props(kind: &OpKind) -> Option<(ValueType, ValueType, FallibleRbigintKind)> {
+    let leaf = call_residual_leaf(kind)?;
+    let rbigint_kind = residual_kind(kind)?;
+    let abi = match leaf {
+        "jit_bigint_toint" | "jit_bigint_int_mod_int_result" => ValueType::Int,
+        "jit_bigint_divmod" | "jit_bigint_int_divmod" => return None,
+        _ => ValueType::Ref(None),
+    };
+    Some((abi.clone(), abi, rbigint_kind))
+}
+
+/// After a Diamond remint, insert the pair → Tuple expand on the normal
+/// successor only (`unsimplify.py` `split_block`: later ops on the normal
+/// link). Value-only args on A; Consts reconstructed on N.
+fn expand_pair_on_diamond_normal(
+    graph: &mut FunctionGraph,
+    a: usize,
+    wrap_ty: &ValueType,
+    pair_use: RbigintPairUse,
+) -> Result<(), String> {
+    let pair = graph.blocks[a]
+        .operations
+        .iter()
+        .rev()
+        .find(|op| call_is_fallible_rbigint_residual(&op.kind))
+        .and_then(|op| op.result.clone())
+        .ok_or_else(|| format!("{}: pair expand has no residual result", graph.name))?;
+    let Some(normal_idx) = graph.blocks[a]
+        .exits
+        .iter()
+        .position(|link| link.exitcase.is_none())
+    else {
+        return Err(format!("{}: pair expand has no normal exit", graph.name));
+    };
+    let orig = graph.blocks[a].exits[normal_idx].clone();
+    let is_pair = |arg: &LinkArg| matches!(arg, LinkArg::Value(v) if *v == pair);
+    if !orig.args.iter().any(&is_pair) {
+        return Err(format!(
+            "{}: pair expand normal exit does not carry the pair",
+            graph.name
+        ));
+    }
+    let value_args: Vec<LinkArg> = orig
+        .args
+        .iter()
+        .filter(|arg| matches!(arg, LinkArg::Value(_)))
+        .cloned()
+        .collect();
+    let (n_id, n_inputs) = graph.create_block_with_arg_vars(value_args.len());
+    for (input, arg) in n_inputs.iter().zip(value_args.iter()) {
+        if let LinkArg::Value(v) = arg {
+            copy_concretetype(v, input);
+        }
+    }
+    let pair_idx = value_args
+        .iter()
+        .position(&is_pair)
+        .expect("pair is a Value arg");
+    let tuple =
+        expand_rbigint_pair_use(graph, n_id, n_inputs[pair_idx].clone(), wrap_ty, pair_use)?;
+    let mut vi = 0usize;
+    let n_exit_args: Vec<LinkArg> = orig
+        .args
+        .iter()
+        .map(|arg| match arg {
+            LinkArg::Const(c) => LinkArg::Const(c.clone()),
+            LinkArg::Value(_) => {
+                let v = n_inputs[vi].clone();
+                vi += 1;
+                if is_pair(arg) {
+                    LinkArg::Value(tuple.clone())
+                } else {
+                    LinkArg::Value(v)
+                }
+            }
+        })
+        .collect();
+    graph.set_control_flow_metadata(
+        n_id,
+        None,
+        vec![Link::new_mixed(n_exit_args, orig.target, None)],
+    );
+    graph.blocks[a].exits[normal_idx].target = n_id;
+    graph.blocks[a].exits[normal_idx].args = value_args;
+    Ok(())
+}
+
+fn fuse_one_fallible_rbigint_map_err(
     graph: &mut FunctionGraph,
     site: &crate::front::result_map_err::ResultMapErrSite,
-    toint_results: &[ResultExcCall],
+    rbigint_sites: &mut [FallibleRbigintSite],
+    llbc: &Llbc,
 ) -> bool {
-    let toint_vars: Vec<Variable> = toint_results.iter().map(|rec| rec.result.clone()).collect();
     let name = graph.name.clone();
     let Some(u) = producer_block_index(graph, &site.result_var) else {
         return false;
@@ -14698,23 +15237,60 @@ fn fuse_one_toint_map_err(
         Ok(origin) => origin,
         Err(_) => return false,
     };
-    if !origin_is_toint(graph, &origin, &toint_vars) {
+    let raising: Vec<Variable> = rbigint_sites
+        .iter()
+        .map(|site| site.raising.clone())
+        .collect();
+    if !origin_is_fallible_rbigint(graph, &origin, &raising) {
         return false;
     }
+    let matched = matching_rbigint_site(rbigint_sites, graph, &origin);
+    let (call_abi_ty, wrap_ty, kind, pair_use, suffix, ok_vsid, err_vsid) =
+        if let Some(matched) = matched {
+            (
+                matched.call_abi_ty.clone(),
+                matched.wrap_ty.clone(),
+                matched.kind,
+                matched.pair_use,
+                matched.suffix.clone().unwrap_or_default(),
+                matched.ok_vsid,
+                matched.err_vsid,
+            )
+        } else {
+            let Some(op) = graph
+                .blocks
+                .get(origin.a)
+                .and_then(|block| block.operations.get(origin.call_idx))
+            else {
+                return false;
+            };
+            let Some((call_abi_ty, wrap_ty, kind)) = inferred_rbigint_props(&op.kind) else {
+                return false;
+            };
+            (
+                call_abi_ty,
+                wrap_ty,
+                kind,
+                RbigintPairUse::None,
+                String::new(),
+                None,
+                None,
+            )
+        };
     if matches!(
         graph.blocks[origin.a].exitswitch,
         Some(ExitSwitch::LastException)
     ) {
-        return decline_toint_map_err(
+        return decline_rbigint_map_err(
             graph,
             &format!(
-                "{name}: toint call block {} already has LastException",
+                "{name}: rbigint call block {} already has LastException",
                 origin.a
             ),
         );
     }
     if !site.closure_env_is_trivially_dropless {
-        return decline_toint_map_err(
+        return decline_rbigint_map_err(
             graph,
             &format!(
                 "{name}: Result::map_err closure captures values whose Ok-arm destruction is not lowered"
@@ -14722,12 +15298,12 @@ fn fuse_one_toint_map_err(
         );
     }
     if !map_err_feeds_question_diamond(graph, u, &site.result_var) {
-        return decline_toint_map_err(
+        return decline_rbigint_map_err(
             graph,
-            &format!("{name}: toint map_err block {u} is not a `?` diamond"),
+            &format!("{name}: rbigint map_err block {u} is not a `?` diamond"),
         );
     }
-    let env_plan = match plan_toint_map_err_path(
+    let env_plan = match plan_rbigint_map_err_path(
         graph,
         &origin,
         u,
@@ -14737,61 +15313,70 @@ fn fuse_one_toint_map_err(
         site.fn_item_segments.is_some(),
     ) {
         Ok(plan) => plan,
-        Err(msg) => return decline_toint_map_err(graph, &msg),
+        Err(msg) => return decline_rbigint_map_err(graph, &msg),
     };
 
     let snapshot = graph.clone();
+    let sites_snapshot = rbigint_sites.to_vec();
     let map_err_result = site.result_var.clone();
     graph.blocks[u].operations.remove(call_idx);
-    // The map_err receiver is the forwarded toint result in this block
+    // The map_err receiver is the forwarded residual result in this block
     // (`r_b` on a hop). Substituting the origin call's Variable would
     // leave hop exits naming a register the hop does not define.
     replace_var_everywhere(graph, &map_err_result, &recv_var);
 
-    let toint_rec = toint_results.iter().find(|rec| rec.result == origin.r);
-    let ok_vsid = toint_rec.and_then(|rec| rec.ok_vsid);
-    let err_vsid = toint_rec.and_then(|rec| rec.err_vsid);
     let recorded = [ResultExcCall {
         result: origin.r.clone(),
-        suffix: toint_rec.and_then(|rec| rec.suffix.clone()),
-        payload_ty: ValueType::Int,
-        sum: toint_rec.and_then(|rec| rec.sum.clone()),
+        suffix: None,
+        payload_ty: call_abi_ty.clone(),
+        sum: None,
         ok_vsid,
         err_vsid,
-        ok_len: toint_rec.and_then(|rec| rec.ok_len.clone()),
+        ok_len: None,
     }];
     let outcome = match rewire_one_call_site(
         graph,
         &origin.r,
-        "",
-        &ValueType::Int,
+        &suffix,
+        &call_abi_ty,
         ok_vsid,
         err_vsid,
         false,
         false,
         &recorded,
         crate::ErrorCarrierSpec::default(),
+        rbigint_sites,
         &mut Vec::new(),
     ) {
         Ok(outcome) => outcome,
         Err(err) => {
             *graph = snapshot;
-            return decline_toint_map_err(
+            rbigint_sites.clone_from_slice(&sites_snapshot);
+            return decline_rbigint_map_err(
                 graph,
-                &format!("{name}: toint map_err is not a `?` diamond: {err}"),
+                &format!("{name}: rbigint map_err is not a `?` diamond: {err}"),
             );
         }
     };
     if !matches!(outcome, SiteOutcome::Diamond) {
         *graph = snapshot;
-        return decline_toint_map_err(
+        rbigint_sites.clone_from_slice(&sites_snapshot);
+        return decline_rbigint_map_err(
             graph,
-            &format!("{name}: toint map_err is not consumed by an immediate `?` diamond"),
+            &format!("{name}: rbigint map_err is not consumed by an immediate `?` diamond"),
         );
     }
-    if let Err(err) = emit_toint_overflow_mapper(graph, &origin, site, env_plan) {
+    if pair_use != RbigintPairUse::None
+        && let Err(err) = expand_pair_on_diamond_normal(graph, origin.a, &wrap_ty, pair_use)
+    {
         *graph = snapshot;
-        return decline_toint_map_err(graph, &err);
+        rbigint_sites.clone_from_slice(&sites_snapshot);
+        return decline_rbigint_map_err(graph, &err);
+    }
+    if let Err(err) = emit_rbigint_error_mapper(graph, &origin, site, kind, env_plan, llbc) {
+        *graph = snapshot;
+        rbigint_sites.clone_from_slice(&sites_snapshot);
+        return decline_rbigint_map_err(graph, &err);
     }
     true
 }
@@ -14962,6 +15547,709 @@ fn arm_shell_vars_from_args(
         }
     }
     Ok(vars)
+}
+
+/// Private `Result` match reached from a fallible call's original exit.
+///
+/// `flowcontext.py` `BlockRecorder.guessexception` keeps the exception
+/// value on the exceptional link (`model.py` `Link.last_exception` /
+/// `Link.last_exc_value`); the normal link carries only `T`. This plan
+/// names the match's Ok and Err continuations so
+/// [`catch_and_rewrap_with`] can route those values there without
+/// rebuilding shells that would meet at one inputarg.
+struct DirectResultMatchPlan {
+    match_block: usize,
+    hops: Vec<usize>,
+    match_target: crate::model::BlockId,
+    found: ResultMatchDisc,
+    shell_in: Variable,
+    ok_link: Link,
+    err_link: Link,
+    replay_indices: Vec<usize>,
+    collapses: Vec<Pos0Collapse>,
+}
+
+/// Non-mutating planner: from `start` (the call's original exit) and the
+/// Result slot `shell`, find the private discriminant match and its Ok /
+/// Err continuations.
+///
+/// Extra ops in the match block that do not read the shell are part of
+/// the replay list (`exceptiontransform.py`
+/// `ExceptionTransformer.transform_completely`). Shell-dependent extras
+/// decline so [`catch_and_rewrap_with`] can keep the rebuilt-shell path.
+fn plan_direct_result_match(
+    graph: &FunctionGraph,
+    start: &Link,
+    shell: &Variable,
+) -> Result<DirectResultMatchPlan, String> {
+    if value_occurrences(&start.args, shell) != 1 {
+        return Err("Result slot is not a single exit argument".to_string());
+    }
+    let path = follow_hops_to_result_match(graph, start, shell)?;
+    let m = path.into_match.target.0;
+    if path.into_match.args.len() != graph.blocks[m].inputargs.len() {
+        return Err(format!(
+            "link to match block {m} arity does not match inputargs"
+        ));
+    }
+    let preds = predecessor_exits(graph, m);
+    if preds.len() != 1 {
+        return Err(format!("match block {m} is not private to this Result"));
+    }
+    if let Some(&last) = path.hops.last() {
+        if preds[0].0 != last {
+            return Err(format!("match block {m} is not private to this Result"));
+        }
+    }
+    for (i, &hop) in path.hops.iter().enumerate() {
+        if predecessor_exits(graph, hop).len() != 1 {
+            return Err(format!("restore hop {hop} is not private to this Result"));
+        }
+        let last = i + 1 == path.hops.len();
+        if stripped_disc_still_used(graph, hop, !last) {
+            return Err(format!(
+                "block {hop} is not this shape: a stripped discriminant is still used"
+            ));
+        }
+    }
+    let bound_shell = forward_alias(graph, &path.shell_at_match, &path.into_match)
+        .ok_or_else(|| format!("match block {m} drops the Result shell"))?;
+    let bound_disc = path
+        .forwarded_disc
+        .as_ref()
+        .and_then(|disc| forward_alias(graph, disc, &path.into_match));
+    let found = match_discriminant_from(
+        graph,
+        m,
+        Some(&bound_shell),
+        bound_disc.as_ref(),
+        path.flag_true_is_err,
+    )?;
+    let shell_in = found.shell.clone();
+    result_match_shell_bound_once(graph, m, &shell_in, &[], &[])?;
+    let plumbing = found.plumbing_indices();
+    let replay_indices = result_match_replay_indices(
+        graph,
+        m,
+        &plumbing,
+        &shell_in,
+        &found,
+        MatchExtraOps::ReplayIndependent,
+        &[&path.into_match.args],
+    )?;
+    let (ok_link, err_link) =
+        split_result_match_exits(&graph.blocks[m].exits, found.flag_true_is_err)?;
+    let ok_arm = ok_link.target.0;
+    let err_arm = err_link.target.0;
+    if ok_arm == err_arm {
+        return Err("rebuilt shell Ok and Err arms share a block".to_string());
+    }
+    let collapses = collect_pos0_collapses_from_arms(
+        graph,
+        ok_arm,
+        &ok_link.args,
+        err_arm,
+        &err_link.args,
+        &shell_in,
+        "direct result match",
+    )?;
+    let restore_identity = restore_identity_from_indices(graph, m, &replay_indices);
+    let derived_ok = disc_derived_arm_consts(&found, &graph.blocks[m].operations, 0);
+    let derived_err = disc_derived_arm_consts(&found, &graph.blocks[m].operations, 1);
+    let check_payload = path.shell_at_match.clone();
+    project_arm_args(
+        &path.into_match.args,
+        &graph.blocks[m].inputargs,
+        &ok_link.args,
+        &shell_in,
+        &check_payload,
+        &found.disc,
+        &found.switch_var,
+        0,
+        found.bool_switch,
+        found.flag_true_is_err,
+        &restore_identity,
+        &derived_ok,
+    )?;
+    project_arm_args(
+        &path.into_match.args,
+        &graph.blocks[m].inputargs,
+        &err_link.args,
+        &shell_in,
+        &check_payload,
+        &found.disc,
+        &found.switch_var,
+        1,
+        found.bool_switch,
+        found.flag_true_is_err,
+        &restore_identity,
+        &derived_err,
+    )?;
+    Ok(DirectResultMatchPlan {
+        match_block: m,
+        hops: path.hops,
+        match_target: path.into_match.target,
+        found,
+        shell_in,
+        ok_link,
+        err_link,
+        replay_indices,
+        collapses,
+    })
+}
+
+/// How a Result match treats ops besides discriminant plumbing.
+///
+/// `collapse_rebuilt_shell_match` keeps the pure-switch rule: extras
+/// must be restore ops. The direct-match planner replays extras that
+/// do not read the shell (`exceptiontransform.py`
+/// `ExceptionTransformer.transform_completely`).
+enum MatchExtraOps {
+    RestoreOnly,
+    ReplayIndependent,
+}
+
+fn result_match_shell_bound_once(
+    graph: &FunctionGraph,
+    block: usize,
+    shell_in: &Variable,
+    kills: &[usize],
+    renaming: &[(Variable, Variable)],
+) -> Result<(), String> {
+    let shell_binds = graph.blocks[block]
+        .inputargs
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !kills.contains(i))
+        .map(|(_, arg)| rename_through(arg, renaming))
+        .filter(|arg| arg == shell_in)
+        .count();
+    if shell_binds != 1 {
+        return Err(format!(
+            "match block {block} binds the shell in {shell_binds} inputargs"
+        ));
+    }
+    Ok(())
+}
+
+/// Replay list plus copyability / const-input checks shared by the
+/// direct-match planner and rebuilt-shell collapse.
+fn result_match_replay_indices(
+    graph: &FunctionGraph,
+    block: usize,
+    plumbing: &[usize],
+    shell: &Variable,
+    found: &ResultMatchDisc,
+    policy: MatchExtraOps,
+    pred_args: &[&[LinkArg]],
+) -> Result<Vec<usize>, String> {
+    let replay = match_block_extra_op_indices(graph, block, plumbing, shell, found, policy)?;
+    replay_ops_are_copyable(graph, block, &replay)?;
+    for args in pred_args {
+        restore_const_inputs_projectable(graph, block, &replay, args)?;
+    }
+    Ok(replay)
+}
+
+fn restore_identity_from_indices(
+    graph: &FunctionGraph,
+    block: usize,
+    indices: &[usize],
+) -> Vec<(Variable, Variable)> {
+    indices
+        .iter()
+        .filter_map(|&i| {
+            graph.blocks[block].operations[i]
+                .result
+                .clone()
+                .map(|r| (r.clone(), r))
+        })
+        .collect()
+}
+
+/// Ok/Err `__pos_0` walks, shared-block check, and collapse rows.
+/// Used by [`plan_direct_result_match`] and [`collapse_rebuilt_shell_match`].
+fn collect_pos0_collapses_from_arms(
+    graph: &FunctionGraph,
+    ok_arm: usize,
+    ok_args: &[LinkArg],
+    err_arm: usize,
+    err_args: &[LinkArg],
+    shell_in: &Variable,
+    name: &str,
+) -> Result<Vec<Pos0Collapse>, String> {
+    let ok_shell_arms = arm_shell_vars_from_args(graph, ok_args, ok_arm, shell_in)?;
+    let err_shell_arms = arm_shell_vars_from_args(graph, err_args, err_arm, shell_in)?;
+    let mut ok_walk = ShellPos0Walk {
+        reads: Vec::new(),
+        visited: Vec::new(),
+    };
+    for var in &ok_shell_arms {
+        extend_pos0_walk(&mut ok_walk, shell_pos0_reads(graph, ok_arm, var)?);
+    }
+    let mut err_walk = ShellPos0Walk {
+        reads: Vec::new(),
+        visited: Vec::new(),
+    };
+    for var in &err_shell_arms {
+        extend_pos0_walk(&mut err_walk, shell_pos0_reads(graph, err_arm, var)?);
+    }
+    // A join both arms reach with a dead Result phi (`FrameAnchor::live`)
+    // is not a shared unwrap. `ExceptionTransformer.transform_completely`
+    // still remaps each arm's payload extracts. Overlap of `__pos_0`
+    // read blocks is the dual-unwrap.
+    if ok_walk
+        .reads
+        .iter()
+        .any(|(b, _)| err_walk.reads.iter().any(|(e, _)| e == b))
+    {
+        return Err("rebuilt shell Ok and Err arms share a block".to_string());
+    }
+    if !ok_walk.reads.is_empty() {
+        assert_single_pred(graph, ok_arm, name)?;
+    }
+    if !err_walk.reads.is_empty() {
+        assert_single_pred(graph, err_arm, name)?;
+    }
+    let mut collapses = Vec::new();
+    for (block, pos) in ok_walk.reads.iter().chain(err_walk.reads.iter()) {
+        let read_results = classify_pos0_carrier(graph, *block, *pos, name)?;
+        if read_results.is_empty() {
+            return Err(format!(
+                "{name}: block {block} __pos_0 read vanished before collapse"
+            ));
+        };
+        let carrier = graph.blocks[*block].inputargs[*pos].clone();
+        collapses.push(Pos0Collapse {
+            block: *block,
+            carrier,
+            read_results,
+        });
+    }
+    Ok(collapses)
+}
+
+fn extend_pos0_walk(dst: &mut ShellPos0Walk, src: ShellPos0Walk) {
+    dst.reads.extend(src.reads);
+    for block in src.visited {
+        if !dst.visited.contains(&block) {
+            dst.visited.push(block);
+        }
+    }
+}
+
+/// Extra ops of a Result match under [`MatchExtraOps`].
+fn match_block_extra_op_indices(
+    graph: &FunctionGraph,
+    block: usize,
+    plumbing: &[usize],
+    shell: &Variable,
+    found: &ResultMatchDisc,
+    policy: MatchExtraOps,
+) -> Result<Vec<usize>, String> {
+    let ops = &graph.blocks[block].operations;
+    let mut forbidden = vec![shell.clone(), found.disc.clone(), found.switch_var.clone()];
+    for &i in plumbing {
+        if let Some(result) = ops.get(i).and_then(|op| op.result.clone())
+            && !forbidden.iter().any(|var| var == &result)
+        {
+            forbidden.push(result);
+        }
+    }
+    let mut replay = Vec::new();
+    for (i, op) in ops.iter().enumerate() {
+        if plumbing.contains(&i) {
+            continue;
+        }
+        match policy {
+            MatchExtraOps::RestoreOnly => {
+                if is_match_restore_op(&op.kind) {
+                    replay.push(i);
+                } else {
+                    return Err(format!(
+                        "match block {block} is not a pure discriminant switch"
+                    ));
+                }
+            }
+            MatchExtraOps::ReplayIndependent => {
+                if op_operand_vars(&op.kind)
+                    .iter()
+                    .any(|operand| forbidden.iter().any(|var| var == operand))
+                {
+                    return Err(format!(
+                        "match block {block} is not a pure discriminant switch"
+                    ));
+                }
+                replay.push(i);
+            }
+        }
+    }
+    Ok(replay)
+}
+
+fn replay_ops_are_copyable(
+    graph: &FunctionGraph,
+    block: usize,
+    replay_indices: &[usize],
+) -> Result<(), String> {
+    let mut defined = graph.blocks[block].inputargs.clone();
+    for (i, op) in graph.blocks[block].operations.iter().enumerate() {
+        if !replay_indices.contains(&i) {
+            continue;
+        }
+        for operand in op_operand_vars(&op.kind) {
+            if !defined.iter().any(|known| known == &operand) {
+                return Err(format!("match block {block} restore operand is not local"));
+            }
+        }
+        if let Some(result) = &op.result {
+            defined.push(result.clone());
+        }
+    }
+    Ok(())
+}
+
+/// Rewrite `orig.args` so the Result slot carries `replacement` and every
+/// other Value is the corresponding block input.
+fn remap_orig_args_replacing_r(
+    orig: &Link,
+    r: &Variable,
+    skip_r_input: bool,
+    inputs: &[Variable],
+    replacement: &Variable,
+) -> Vec<LinkArg> {
+    let is_r = |arg: &LinkArg| matches!(arg, LinkArg::Value(v) if v == r);
+    let mut vi = 0usize;
+    orig.args
+        .iter()
+        .map(|arg| match arg {
+            LinkArg::Const(c) => LinkArg::Const(c.clone()),
+            LinkArg::Value(_) if skip_r_input && is_r(arg) => LinkArg::Value(replacement.clone()),
+            LinkArg::Value(_) => {
+                let v = inputs[vi].clone();
+                vi += 1;
+                if is_r(arg) {
+                    LinkArg::Value(replacement.clone())
+                } else {
+                    LinkArg::Value(v)
+                }
+            }
+        })
+        .collect()
+}
+
+fn snap_hops_from(
+    graph: &FunctionGraph,
+    start: &Link,
+    tracked: &Variable,
+    hops: &[usize],
+) -> Vec<HopSnap> {
+    let mut tracked = tracked.clone();
+    let mut link = start.clone();
+    let mut snaps = Vec::with_capacity(hops.len());
+    for &block in hops {
+        let pos = link
+            .args
+            .iter()
+            .position(|arg| matches!(arg, LinkArg::Value(v) if v == &tracked))
+            .expect("restore hop carries the Result slot");
+        let hop_var = graph.blocks[block].inputargs[pos].clone();
+        let snap =
+            snap_result_hop(graph, block, &hop_var).expect("restore hop forwards the Result slot");
+        snaps.push(snap);
+        tracked = hop_var;
+        link = graph.blocks[block].exits[0].clone();
+    }
+    snaps
+}
+
+fn payload_in_shell_slot(
+    args: &[LinkArg],
+    match_inputs: &[Variable],
+    shell_in: &Variable,
+    what: &str,
+) -> Variable {
+    let slot = match_inputs
+        .iter()
+        .position(|input| input == shell_in)
+        .unwrap_or_else(|| panic!("{what}: match no longer binds the Result shell"));
+    match args.get(slot) {
+        Some(LinkArg::Value(var)) => var.clone(),
+        _ => panic!("{what}: payload still reaches the Result match"),
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "direct-match apply takes the planned last hops plus the catch_and_rewrap payloads"
+)]
+fn apply_direct_result_match(
+    graph: &mut FunctionGraph,
+    normal: usize,
+    handler: usize,
+    ok_payload: &Variable,
+    err_payload: &Variable,
+    n_pred_args: &[LinkArg],
+    e_pred_args: &[LinkArg],
+    n_last: usize,
+    e_last: usize,
+    hop_blocks: &[usize],
+    plan: &DirectResultMatchPlan,
+) {
+    let m = plan.match_block;
+    // Use the planned hop chain, never `follow_hops_to_result_match` on
+    // the payload: that recognizer keys on a Result `__discriminant`, so
+    // a `T` / `E` flowing in the shell slot can skip the planned match
+    // and stamp a later one (`annrpython.py` `mergeinputargs`).
+    let (n_into_args, e_into_args, n_arm_payload, e_arm_payload) = if plan.hops.is_empty() {
+        (
+            n_pred_args.to_vec(),
+            e_pred_args.to_vec(),
+            ok_payload.clone(),
+            err_payload.clone(),
+        )
+    } else {
+        let n_exit = single_exit(graph, n_last).expect("normal last hop still has one exit");
+        let e_exit = single_exit(graph, e_last).expect("handler last hop still has one exit");
+        let n_payload = payload_in_shell_slot(
+            &n_exit.args,
+            &graph.blocks[m].inputargs,
+            &plan.shell_in,
+            "direct Ok payload",
+        );
+        let e_payload = payload_in_shell_slot(
+            &e_exit.args,
+            &graph.blocks[m].inputargs,
+            &plan.shell_in,
+            "direct Err payload",
+        );
+        (n_exit.args, e_exit.args, n_payload, e_payload)
+    };
+    let n_input_map: Vec<(Variable, LinkArg)> = graph.blocks[m]
+        .inputargs
+        .iter()
+        .cloned()
+        .zip(n_into_args.iter().cloned())
+        .collect();
+    let e_input_map: Vec<(Variable, LinkArg)> = graph.blocks[m]
+        .inputargs
+        .iter()
+        .cloned()
+        .zip(e_into_args.iter().cloned())
+        .collect();
+    let n_restore = apply_copy_restore_ops(graph, m, n_last, &plan.replay_indices, &n_input_map);
+    let e_restore = apply_copy_restore_ops(graph, m, e_last, &plan.replay_indices, &e_input_map);
+    let derived_ok = disc_derived_arm_consts(&plan.found, &graph.blocks[m].operations, 0);
+    let derived_err = disc_derived_arm_consts(&plan.found, &graph.blocks[m].operations, 1);
+    let ok_args = project_arm_args(
+        &n_into_args,
+        &graph.blocks[m].inputargs,
+        &plan.ok_link.args,
+        &plan.shell_in,
+        &n_arm_payload,
+        &plan.found.disc,
+        &plan.found.switch_var,
+        0,
+        plan.found.bool_switch,
+        plan.found.flag_true_is_err,
+        &n_restore,
+        &derived_ok,
+    )
+    .expect("direct Ok args still project onto the Ok arm");
+    let err_args = project_arm_args(
+        &e_into_args,
+        &graph.blocks[m].inputargs,
+        &plan.err_link.args,
+        &plan.shell_in,
+        &e_arm_payload,
+        &plan.found.disc,
+        &plan.found.switch_var,
+        1,
+        plan.found.bool_switch,
+        plan.found.flag_true_is_err,
+        &e_restore,
+        &derived_err,
+    )
+    .expect("direct Err args still project onto the Err arm");
+    graph.set_control_flow_metadata(
+        crate::model::BlockId(n_last),
+        None,
+        vec![Link::new_mixed(ok_args, plan.ok_link.target, None)],
+    );
+    graph.set_control_flow_metadata(
+        crate::model::BlockId(e_last),
+        None,
+        vec![Link::new_mixed(err_args, plan.err_link.target, None)],
+    );
+    for &hop in hop_blocks {
+        strip_result_disc_plumbing(graph, hop);
+    }
+    for collapse in &plan.collapses {
+        apply_pos0_collapse(graph, collapse);
+    }
+    separate_payload_from_shell(graph, normal, ok_payload, &[], false)
+        .expect("direct Ok payload separates from the Result shell");
+    separate_payload_from_shell(graph, handler, err_payload, &[], false)
+        .expect("direct Err payload separates from the Result shell");
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "direct-match rewrap takes the same per-call ABI as catch_and_rewrap_with plus the already-minted normal block"
+)]
+fn catch_via_direct_match(
+    graph: &mut FunctionGraph,
+    a: usize,
+    r: &Variable,
+    orig: Link,
+    value_args: Vec<LinkArg>,
+    n_id: crate::model::BlockId,
+    n_inputs: Vec<Variable>,
+    unit_ok: bool,
+    call_abi_ty: ValueType,
+    wrap_ty: ValueType,
+    kind: CatchRewrapKind,
+    pair_use: RbigintPairUse,
+    tracked_rbigint: &mut [FallibleRbigintSite],
+    llbc: Option<&Llbc>,
+    plan: DirectResultMatchPlan,
+) -> Result<(), String> {
+    use crate::model::BlockId;
+    let is_r = |arg: &LinkArg| matches!(arg, LinkArg::Value(v) if v == r);
+    let nonr_args: Vec<LinkArg> = orig
+        .args
+        .iter()
+        .filter(|a| matches!(a, LinkArg::Value(_)) && !is_r(a))
+        .cloned()
+        .collect();
+    let (e_id, e_inputs) = graph.create_block_with_arg_vars(nonr_args.len() + 2);
+    for (input, arg) in e_inputs.iter().zip(nonr_args.iter()) {
+        if let LinkArg::Value(v) = arg {
+            copy_concretetype(v, input);
+        }
+    }
+    let e_exc_value_in = e_inputs[nonr_args.len() + 1].clone();
+    let (received, ok_payload) = if unit_ok {
+        let unit = graph.alloc_value_var_with_type(crate::model::ConcreteType::Void);
+        graph.blocks[n_id.0]
+            .operations
+            .push(crate::model::SpaceOperation {
+                result: Some(unit.clone()),
+                kind: OpKind::ConstNone,
+            });
+        (None, unit)
+    } else {
+        let r_value_idx = value_args
+            .iter()
+            .position(&is_r)
+            .expect("has_r implies a Value position");
+        let received = n_inputs[r_value_idx].clone();
+        let ok_payload = if pair_use == RbigintPairUse::None {
+            received.clone()
+        } else {
+            expand_rbigint_pair_use(graph, n_id, received.clone(), &wrap_ty, pair_use)?
+        };
+        (Some(received), ok_payload)
+    };
+    let err_payload = if err_payload_is_dead(graph, &orig, r) {
+        e_exc_value_in.clone()
+    } else {
+        match kind {
+            CatchRewrapKind::ErrorCarrier => e_exc_value_in.clone(),
+            CatchRewrapKind::OverflowError => emit_rbigint_overflow_const(
+                graph,
+                e_id,
+                llbc.expect("RBigIntError::Overflow discriminant needs LLBC"),
+            ),
+            CatchRewrapKind::ZeroDivisionError => emit_rbigint_division_by_zero_const(
+                graph,
+                e_id,
+                llbc.expect("RBigIntError::DivisionByZero discriminant needs LLBC"),
+            ),
+        }
+    };
+    let n_pred_args = remap_orig_args_replacing_r(&orig, r, unit_ok, &n_inputs, &ok_payload);
+    let e_pred_args =
+        remap_orig_args_replacing_r(&orig, r, true, &e_inputs[..nonr_args.len()], &err_payload);
+    let (n_last, e_last, hop_blocks) = if plan.hops.is_empty() {
+        (n_id.0, e_id.0, Vec::new())
+    } else {
+        let snaps = snap_hops_from(graph, &orig, r, &plan.hops);
+        let (first, cloned) = clone_result_hops_chain(graph, &snaps, plan.match_target);
+        graph.set_control_flow_metadata(
+            n_id,
+            None,
+            vec![Link::new_mixed(n_pred_args.clone(), orig.target, None)],
+        );
+        graph.set_control_flow_metadata(
+            e_id,
+            None,
+            vec![Link::new_mixed(e_pred_args.clone(), first, None)],
+        );
+        let n_last = *plan.hops.last().expect("hops nonempty");
+        let e_last = *cloned.last().expect("cloned hops nonempty");
+        let mut hop_blocks = plan.hops.clone();
+        hop_blocks.extend(cloned.iter().copied());
+        (n_last, e_last, hop_blocks)
+    };
+    let catch_exitcase = match kind {
+        CatchRewrapKind::ErrorCarrier => crate::model::error_carrier_exitcase(),
+        CatchRewrapKind::OverflowError => crate::model::overflowerror_exitcase(),
+        CatchRewrapKind::ZeroDivisionError => crate::model::zerodivisionerror_exitcase(),
+    };
+    let last_exception =
+        crate::model::last_exception_for_exitcase(&catch_exitcase, || graph.alloc_value_var());
+    let vb = graph.alloc_value_var();
+    let a_to_e_args: Vec<LinkArg> = nonr_args
+        .into_iter()
+        .chain([last_exception.clone(), LinkArg::Value(vb.clone())])
+        .collect();
+    let mut exc_link =
+        Link::new_mixed(a_to_e_args, e_id, Some(catch_exitcase)).with_llexitcase_from_exitcase();
+    exc_link.last_exception = Some(last_exception);
+    exc_link.last_exc_value = Some(LinkArg::Value(vb));
+    let mut value_args = value_args;
+    let raising_result = {
+        let payload = remint_call_as_payload(graph, a, r, call_abi_ty, tracked_rbigint);
+        for arg in &mut value_args {
+            if let LinkArg::Value(v) = arg
+                && *v == *r
+            {
+                *v = payload.clone();
+            }
+        }
+        // The normal-arm inputarg was stamped from the Result shell before
+        // remint. Overlay the call's value kind, as the rebuilt-shell arm of
+        // [`catch_and_rewrap_with`] does, so the phis
+        // `separate_payload_from_shell` mints up to `returnblock` carry
+        // that kind (`exceptiontransform.py` `transform_completely`).
+        if let Some(received) = &received {
+            copy_concretetype(&payload, received);
+        }
+        payload
+    };
+    graph.set_control_flow_metadata(
+        BlockId(a),
+        Some(ExitSwitch::LastException),
+        vec![Link::new_mixed(value_args, n_id, None), exc_link],
+    );
+    apply_direct_result_match(
+        graph,
+        n_id.0,
+        e_id.0,
+        &ok_payload,
+        &err_payload,
+        &n_pred_args,
+        &e_pred_args,
+        n_last,
+        e_last,
+        &hop_blocks,
+        &plan,
+    );
+    if let Some(idx) = producer_op_index(graph, a, &raising_result) {
+        split_ops_after_raising(graph, a, idx);
+    }
+    Ok(())
 }
 
 /// Drop the `Ok`/`Err` shells [`catch_and_rewrap`] just built when the
@@ -15185,31 +16473,26 @@ fn plan_rebuilt_shell_match_group(
         n_path.flag_true_is_err,
     )?;
     let shell_in = found.shell.clone();
-    let shell_binds = graph.blocks[m]
-        .inputargs
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| !merge.kills.contains(i))
-        .map(|(_, arg)| rename_through(arg, &merge.renaming))
-        .filter(|arg| arg == &shell_in)
-        .count();
-    if shell_binds != 1 {
-        return Err(format!(
-            "match block {m} binds the shell in {shell_binds} inputargs"
-        ));
-    }
+    result_match_shell_bound_once(graph, m, &shell_in, &merge.kills, &merge.renaming)?;
     let plumbing = found.plumbing_indices();
-    match_block_extra_ops_ok(graph, m, &plumbing)?;
-    match_restore_ops_are_copyable(graph, m, &plumbing)?;
-    let restore_indices = restore_op_indices_besides(graph, m, &plumbing);
+    let mut pred_args: Vec<&[LinkArg]> = Vec::new();
+    for i in 0..sites.len() {
+        pred_args.push(n_paths[i].into_match.args.as_slice());
+        pred_args.push(e_paths[i].into_match.args.as_slice());
+    }
+    let restore_indices = result_match_replay_indices(
+        graph,
+        m,
+        &plumbing,
+        &shell_in,
+        &found,
+        MatchExtraOps::RestoreOnly,
+        &pred_args,
+    )?;
     if match_restore_depends_on_shell(graph, m, &restore_indices, &shell_in, &merge.renaming) {
         return Err(format!(
             "match block {m} restore depends on the Result shell"
         ));
-    }
-    for i in 0..sites.len() {
-        restore_const_inputs_projectable(graph, m, &restore_indices, &n_paths[i].into_match.args)?;
-        restore_const_inputs_projectable(graph, m, &restore_indices, &e_paths[i].into_match.args)?;
     }
     let (ok_link, err_link) =
         split_result_match_exits(&graph.blocks[m].exits, found.flag_true_is_err)?;
@@ -15231,70 +16514,19 @@ fn plan_rebuilt_shell_match_group(
             other => other.clone(),
         })
         .collect();
-    let ok_shell_arms = arm_shell_vars_from_args(graph, &ok_args_renamed, ok_arm, &shell_in)?;
-    let err_shell_arms = arm_shell_vars_from_args(graph, &err_args_renamed, err_arm, &shell_in)?;
-    let mut ok_walk = ShellPos0Walk {
-        reads: Vec::new(),
-        visited: Vec::new(),
-    };
-    for var in &ok_shell_arms {
-        let walk = shell_pos0_reads(graph, ok_arm, var)?;
-        ok_walk.reads.extend(walk.reads);
-        for block in walk.visited {
-            if !ok_walk.visited.contains(&block) {
-                ok_walk.visited.push(block);
-            }
-        }
-    }
-    let mut err_walk = ShellPos0Walk {
-        reads: Vec::new(),
-        visited: Vec::new(),
-    };
-    for var in &err_shell_arms {
-        let walk = shell_pos0_reads(graph, err_arm, var)?;
-        err_walk.reads.extend(walk.reads);
-        for block in walk.visited {
-            if !err_walk.visited.contains(&block) {
-                err_walk.visited.push(block);
-            }
-        }
-    }
-    // A join both arms reach with a dead Result phi (`FrameAnchor::live`)
-    // is not a shared unwrap. `ExceptionTransformer.transform_completely`
-    // still remaps each arm's payload extracts. Overlap of `__pos_0`
-    // read blocks is the dual-unwrap.
-    if ok_walk
-        .reads
-        .iter()
-        .any(|(b, _)| err_walk.reads.iter().any(|(e, _)| e == b))
-    {
-        return Err("rebuilt shell Ok and Err arms share a block".to_string());
-    }
     // `Ok(_)` / `Ok(())` drops the unused shell phi (`arm_shell_vars_from_args`).
     // That arm is then just a join (`_trace` `FrameAnchor::live`) and may
     // already have another predecessor. Rewrite it only when a `__pos_0`
     // read would edit the body.
-    if !ok_walk.reads.is_empty() {
-        assert_single_pred(graph, ok_arm, "rebuilt shell match")?;
-    }
-    if !err_walk.reads.is_empty() {
-        assert_single_pred(graph, err_arm, "rebuilt shell match")?;
-    }
-    let mut collapses = Vec::new();
-    for (block, pos) in ok_walk.reads.iter().chain(err_walk.reads.iter()) {
-        let read_results = classify_pos0_carrier(graph, *block, *pos, "rebuilt shell match")?;
-        if read_results.is_empty() {
-            return Err(format!(
-                "rebuilt shell match: block {block} __pos_0 read vanished before collapse"
-            ));
-        };
-        let carrier = graph.blocks[*block].inputargs[*pos].clone();
-        collapses.push(Pos0Collapse {
-            block: *block,
-            carrier,
-            read_results,
-        });
-    }
+    let collapses = collect_pos0_collapses_from_arms(
+        graph,
+        ok_arm,
+        &ok_args_renamed,
+        err_arm,
+        &err_args_renamed,
+        &shell_in,
+        "rebuilt shell match",
+    )?;
     let merged_inputs: Vec<Variable> = graph.blocks[m]
         .inputargs
         .iter()
@@ -15304,15 +16536,7 @@ fn plan_rebuilt_shell_match_group(
         .collect();
     let derived_ok = disc_derived_arm_consts(&found, &graph.blocks[m].operations, 0);
     let derived_err = disc_derived_arm_consts(&found, &graph.blocks[m].operations, 1);
-    let restore_identity: Vec<(Variable, Variable)> = restore_indices
-        .iter()
-        .filter_map(|&i| {
-            graph.blocks[m].operations[i]
-                .result
-                .clone()
-                .map(|r| (r.clone(), r))
-        })
-        .collect();
+    let restore_identity = restore_identity_from_indices(graph, m, &restore_indices);
     let shell_proj = rename_through(&found.shell, &merge.renaming);
     let disc_proj = rename_through(&found.disc, &merge.renaming);
     let switch_proj = rename_through(&found.switch_var, &merge.renaming);
@@ -15629,6 +16853,7 @@ fn pos0_extracts_of(
     Ok(extracts)
 }
 
+#[derive(Clone)]
 struct Pos0Collapse {
     block: usize,
     carrier: Variable,
@@ -15920,6 +17145,7 @@ fn result_disc_prep_hop(
     })
 }
 
+#[derive(Clone)]
 struct ResultMatchDisc {
     disc_idx: Option<usize>,
     bool_idx: Option<usize>,
@@ -16080,47 +17306,6 @@ fn split_result_match_exits(
     } else {
         Ok((err, ok))
     }
-}
-
-fn match_block_extra_ops_ok(
-    graph: &FunctionGraph,
-    block: usize,
-    plumbing: &[usize],
-) -> Result<(), String> {
-    for (i, op) in graph.blocks[block].operations.iter().enumerate() {
-        if plumbing.contains(&i) {
-            continue;
-        }
-        if is_match_restore_op(&op.kind) {
-            continue;
-        }
-        return Err(format!(
-            "match block {block} is not a pure discriminant switch"
-        ));
-    }
-    Ok(())
-}
-
-fn match_restore_ops_are_copyable(
-    graph: &FunctionGraph,
-    block: usize,
-    plumbing: &[usize],
-) -> Result<(), String> {
-    let mut defined = graph.blocks[block].inputargs.clone();
-    for (i, op) in graph.blocks[block].operations.iter().enumerate() {
-        if plumbing.contains(&i) || !is_match_restore_op(&op.kind) {
-            continue;
-        }
-        for operand in op_operand_vars(&op.kind) {
-            if !defined.iter().any(|known| known == &operand) {
-                return Err(format!("match block {block} restore operand is not local"));
-            }
-        }
-        if let Some(result) = &op.result {
-            defined.push(result.clone());
-        }
-    }
-    Ok(())
 }
 
 /// True when a copied restore reads the Result shell, or a value derived
@@ -17311,6 +18496,7 @@ fn try_fuse_drain_match(
     r: &Variable,
     payload_ty: &ValueType,
     spec: crate::ErrorCarrierSpec<'_>,
+    tracked_rbigint: &mut [FallibleRbigintSite],
 ) -> Result<(), String> {
     use crate::flowspace::model::{ConstValue, Constant};
     use crate::model::{BlockId, ExitCase};
@@ -18091,7 +19277,7 @@ fn try_fuse_drain_match(
     // Bind the unwrapped next() payload to a fresh Variable.  `r` is
     // the Result shell; threading it as the item unions `Result::Ok`
     // with `PyObject`.
-    let payload = remint_call_as_payload(graph, a, r, payload_ty.clone());
+    let payload = remint_call_as_payload(graph, a, r, payload_ty.clone(), tracked_rbigint);
     for arg in &mut normal_args {
         if let LinkArg::Value(v) = arg
             && *v == *r
@@ -20314,11 +21500,24 @@ pub(crate) fn copy_concretetype(from: &Variable, to: &Variable) {
     }
 }
 
+fn rename_fallible_rbigint_result(
+    sites: &mut [FallibleRbigintSite],
+    from: &Variable,
+    to: &Variable,
+) {
+    for site in sites {
+        if site.raising == *from {
+            site.raising = to.clone();
+        }
+    }
+}
+
 fn remint_call_as_payload(
     graph: &mut FunctionGraph,
     block: usize,
     r: &Variable,
     payload_ty: ValueType,
+    tracked_rbigint: &mut [FallibleRbigintSite],
 ) -> Variable {
     // `Variable.copy` keeps a CCHARP stamp on `r`; overlay then publishes
     // the payload kind without dropping a matching lltype
@@ -20343,6 +21542,7 @@ fn remint_call_as_payload(
         return payload;
     };
     op.result = Some(payload.clone());
+    rename_fallible_rbigint_result(tracked_rbigint, r, &payload);
     narrow_call_result_ty(graph, block, &payload, payload_ty);
     payload
 }
@@ -21097,6 +22297,7 @@ fn apply_diamond(
     graph: &mut FunctionGraph,
     plan: &DiamondPlan,
     target: BlockId,
+    tracked_rbigint: &mut [FallibleRbigintSite],
 ) -> Result<Variable, String> {
     let name = graph.name.clone();
     // Same cleanup walk the tail-forward and merged-remint arms use: a
@@ -21109,6 +22310,7 @@ fn apply_diamond(
         plan.call_block,
         &plan.call_result,
         plan.payload_ty.clone(),
+        tracked_rbigint,
     );
     let mut normal_args = plan.normal_args.clone();
     for arg in &mut normal_args {
@@ -21385,6 +22587,7 @@ fn rewire_merged_target(
     target: BlockId,
     results: &[ResultExcCall],
     name: &str,
+    tracked_rbigint: &mut [FallibleRbigintSite],
 ) -> Result<SiteOutcome, String> {
     let incoming = predecessor_exits(graph, target.0);
     if incoming.len() < 2 {
@@ -21584,7 +22787,7 @@ fn rewire_merged_target(
         if reminted.contains(&plan.call_result) {
             continue;
         }
-        payloads.push(apply_diamond(graph, plan, target)?);
+        payloads.push(apply_diamond(graph, plan, target, tracked_rbigint)?);
         reminted.push(plan.call_result.clone());
     }
     for plan in &adjusts {
@@ -21604,7 +22807,13 @@ fn rewire_merged_target(
             } else {
                 Vec::new()
             };
-            let payload = remint_call_as_payload(graph, *call_block, result, payload_ty.clone());
+            let payload = remint_call_as_payload(
+                graph,
+                *call_block,
+                result,
+                payload_ty.clone(),
+                tracked_rbigint,
+            );
             replace_exit_value(graph, *call_block, result, &payload);
             // A call that can raise gets `c_last_exception` exits
             // (`flowspace/flowcontext.py`, `jtransform.py`
@@ -25239,12 +26448,100 @@ mod rewire_dead_arm_tests {
             &[ResultExcCall::new(ghost, None, ValueType::Ref(None))],
             true,
             crate::ErrorCarrierSpec::default(),
+            &mut [],
         )
         .expect("a collected var that simplify already deleted is a dead arm");
         assert_eq!(outcome.diamonds, 0);
         assert_eq!(outcome.tail_forwards, 0);
         assert_eq!(outcome.rewrapped, 0);
         assert_eq!(outcome.fused, 0);
+
+        let mut graph = FunctionGraph::new("rbigint_dead_arm");
+        let live = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::Call {
+                    target: CallTarget::function_path([
+                        "pyre_object",
+                        "longobject",
+                        "jit_bigint_toint",
+                    ]),
+                    args: Vec::new(),
+                    result_ty: ValueType::Int,
+                },
+                true,
+            )
+            .expect("live toint");
+        let (dead_block, _) = graph.create_block_with_arg_vars(0);
+        let dead = graph
+            .push_op_var(
+                dead_block,
+                OpKind::Call {
+                    target: CallTarget::function_path([
+                        "pyre_interpreter",
+                        "objspace",
+                        "descroperation",
+                        "jit_bigint_divmod",
+                    ]),
+                    args: Vec::new(),
+                    result_ty: ValueType::Ref(Some("RBigIntPair".into())),
+                },
+                true,
+            )
+            .expect("dead divmod");
+        graph.set_goto(graph.startblock, graph.returnblock, vec![live.clone()]);
+        let live_site = FallibleRbigintSite {
+            raising: live.clone(),
+            suffix: None,
+            call_abi_ty: ValueType::Int,
+            wrap_ty: ValueType::Int,
+            kind: FallibleRbigintKind::Overflow,
+            pair_use: RbigintPairUse::None,
+            ok_vsid: None,
+            err_vsid: None,
+        };
+        let dead_site = FallibleRbigintSite {
+            raising: dead.clone(),
+            suffix: None,
+            call_abi_ty: ValueType::Ref(Some("RBigIntPair".into())),
+            wrap_ty: ValueType::Ref(Some("Tuple{RBigInt,RBigInt}".into())),
+            kind: FallibleRbigintKind::ZeroDivision,
+            pair_use: RbigintPairUse::Whole,
+            ok_vsid: None,
+            err_vsid: None,
+        };
+        let mut sites = vec![live_site.clone(), dead_site.clone()];
+        let before = snapshot_fallible_rbigint_producers(&graph, &sites)
+            .expect("both producers exist before simplify");
+        graph.blocks[dead_block.0].operations.clear();
+        graph.blocks[dead_block.0].exits.clear();
+        graph.blocks[dead_block.0].inputargs.clear();
+        graph.blocks[dead_block.0].exitswitch = None;
+        drop_cleared_fallible_rbigint_sites(&graph, &mut sites, &before);
+        assert_eq!(sites.len(), 1, "cleared unreachable producer is dropped");
+        assert_eq!(sites[0].raising, live);
+        assert_eq!(sites[0].kind, FallibleRbigintKind::Overflow);
+
+        let ghost = Variable::new();
+        let mut lost = vec![FallibleRbigintSite {
+            raising: ghost.clone(),
+            suffix: live_site.suffix.clone(),
+            call_abi_ty: live_site.call_abi_ty.clone(),
+            wrap_ty: live_site.wrap_ty.clone(),
+            kind: live_site.kind,
+            pair_use: live_site.pair_use,
+            ok_vsid: None,
+            err_vsid: None,
+        }];
+        let lost_before = vec![(ghost.clone(), graph.startblock.0)];
+        drop_cleared_fallible_rbigint_sites(&graph, &mut lost, &lost_before);
+        assert_eq!(
+            lost.len(),
+            1,
+            "absent identity in a still-live producer block is not dropped"
+        );
+        bind_fallible_rbigint_results(&graph, &lost)
+            .expect_err("lost live producer stays visible to strict bind");
     }
 
     #[test]
@@ -25259,6 +26556,7 @@ mod rewire_dead_arm_tests {
             &[ResultExcCall::new(ghost, None, ValueType::Ref(None))],
             true,
             crate::ErrorCarrierSpec::default(),
+            &mut [],
         ) {
             Ok(_) => panic!("a live use without a producer is unproven"),
             Err(msg) => msg,
@@ -25293,6 +26591,7 @@ mod rewire_dead_arm_tests {
             )],
             true,
             crate::ErrorCarrierSpec::default(),
+            &mut [],
         )
         .expect("unused dest is rewrapped");
         assert_eq!(outcome.rewrapped, 1);
@@ -25440,6 +26739,7 @@ mod indirect_call_try_tests {
             &[ResultExcCall::new(shell.clone(), None, ValueType::Int)],
             true,
             crate::ErrorCarrierSpec::default(),
+            &mut [],
         )
         .expect("indirect `?` diamond lowers");
         assert_eq!(outcome.diamonds, 1);
@@ -25507,6 +26807,7 @@ mod tail_forward_close_tests {
             true,
             &[ResultExcCall::new(r.clone(), None, ValueType::Int)],
             crate::ErrorCarrierSpec::default(),
+            &mut [],
             &mut Vec::new(),
         )
         .expect("tail forward");
@@ -25576,6 +26877,7 @@ mod tail_forward_close_tests {
             true,
             &[ResultExcCall::new(r.clone(), None, ValueType::Int)],
             crate::ErrorCarrierSpec::default(),
+            &mut [],
             &mut Vec::new(),
         )
         .expect("tail forward");
@@ -25629,6 +26931,7 @@ mod tail_forward_close_tests {
             true,
             &[ResultExcCall::new(r.clone(), None, ValueType::Int)],
             crate::ErrorCarrierSpec::default(),
+            &mut [],
             &mut Vec::new(),
         )
         .expect("tail forward");
@@ -25691,6 +26994,7 @@ mod tail_forward_close_tests {
             true,
             &[ResultExcCall::new(r.clone(), None, ValueType::Int)],
             crate::ErrorCarrierSpec::default(),
+            &mut [],
             &mut Vec::new(),
         )
         .expect("tail forward");
@@ -25777,6 +27081,7 @@ mod tail_forward_close_tests {
             true,
             &[ResultExcCall::new(r.clone(), None, ValueType::Int)],
             crate::ErrorCarrierSpec::default(),
+            &mut [],
             &mut Vec::new(),
         )
         .expect("merged continue remint");
@@ -26068,6 +27373,7 @@ mod tail_forward_close_recast_tests {
             true,
             &[ResultExcCall::new(r.clone(), None, ValueType::Int)],
             crate::ErrorCarrierSpec::default(),
+            &mut [],
             &mut Vec::new(),
         )
         .expect("recast tail-forward rewires");
@@ -27615,6 +28921,7 @@ mod rebuilt_shell_collapse_tests {
             None,
             None,
             None,
+            &mut [],
         )
         .expect("rewrap");
         assert!(
@@ -27660,6 +28967,7 @@ mod rebuilt_shell_collapse_tests {
             None,
             None,
             None,
+            &mut [],
         )
         .expect_err("nonempty F1 Ok without length");
         assert!(err.contains("missing length"), "error={err}");
@@ -27698,6 +29006,7 @@ mod rebuilt_shell_collapse_tests {
             None,
             None,
             Some(LinkArg::Value(len)),
+            &mut [],
         )
         .expect("rewrap F1 Ok with Value length");
         crate::model::assert_no_free_variables(&graph);
@@ -28295,6 +29604,7 @@ mod rebuilt_shell_collapse_tests {
             None,
             None,
             None,
+            &mut [],
         )
         .expect("rewrap");
         let rebuilds = graph
@@ -28375,6 +29685,7 @@ mod rebuilt_shell_collapse_tests {
             None,
             None,
             None,
+            &mut [],
         )
         .expect("rewrap");
         let caught = graph.blocks[a.0]
@@ -28498,6 +29809,7 @@ mod rebuilt_shell_collapse_tests {
             None,
             None,
             None,
+            &mut [],
         )
         .expect("rewrap");
         let normal = &graph.blocks[a.0].exits[0];
@@ -28631,6 +29943,7 @@ mod rebuilt_shell_collapse_tests {
             None,
             None,
             None,
+            &mut [],
         )
         .expect("rewrap");
         assert!(
@@ -28662,6 +29975,118 @@ mod rebuilt_shell_collapse_tests {
             err_arm.0,
             "exception edge reaches the Err arm"
         );
+    }
+
+    /// `lower_call` banks the call's dest as the Result shell's `Ref`.
+    /// Once the call is reminted as the `i64` payload, the direct match
+    /// carries `Signed` on the normal edge and up to the returnblock, so
+    /// the CFG return kind is `FUNC.RESULT` (`call.py`
+    /// `get_jitcode_calldescr`).
+    #[test]
+    fn catch_and_rewrap_direct_match_returns_the_payload_kind() {
+        let mut graph = FunctionGraph::new("rewrap_direct_payload_kind");
+        let a = graph.startblock;
+        let r = graph
+            .push_op_var(
+                a,
+                OpKind::Call {
+                    target: CallTarget::function_path(["callee"]),
+                    args: Vec::new(),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .expect("call");
+        FunctionGraph::set_concretetype_of_inline(&r, crate::model::ConcreteType::GcRef);
+        let (m, m_args) = graph.create_block_with_arg_vars(1);
+        let shell_in = m_args[0].clone();
+        let disc = graph
+            .push_op_var(
+                m,
+                OpKind::FieldRead {
+                    base: shell_in.clone(),
+                    field: FieldDescriptor::new(
+                        "__discriminant",
+                        Some("core::result::Result<i64,PyError>".into()),
+                    ),
+                    ty: ValueType::Int,
+                    pure: true,
+                },
+                true,
+            )
+            .expect("disc");
+        let (ok_arm, ok_args) = graph.create_block_with_arg_vars(1);
+        let v = graph
+            .push_op_var(
+                ok_arm,
+                OpKind::FieldRead {
+                    base: ok_args[0].clone(),
+                    field: FieldDescriptor::new(
+                        "__pos_0",
+                        Some("core::result::Result<i64,PyError>::Ok".into()),
+                    ),
+                    ty: ValueType::Int,
+                    pure: true,
+                },
+                true,
+            )
+            .expect("ok read");
+        graph.set_return(ok_arm, Some(v));
+        let (err_arm, err_args) = graph.create_block_with_arg_vars(1);
+        let err = graph
+            .push_op_var(
+                err_arm,
+                OpKind::FieldRead {
+                    base: err_args[0].clone(),
+                    field: FieldDescriptor::new(
+                        "__pos_0",
+                        Some("core::result::Result<i64,PyError>::Err".into()),
+                    ),
+                    ty: ValueType::Ref(None),
+                    pure: true,
+                },
+                true,
+            )
+            .expect("err read");
+        crate::front::exc_from_raise::set_raise_from_instance(&mut graph, err_arm, err);
+        graph.block_mut(m).exitswitch = Some(ExitSwitch::Value(disc));
+        graph.block_mut(m).exits = vec![
+            Link::new_mixed(
+                vec![LinkArg::Value(shell_in.clone())],
+                ok_arm,
+                Some(ExitCase::Const(ConstValue::Int(0))),
+            ),
+            Link::new_mixed(
+                vec![LinkArg::Value(shell_in)],
+                err_arm,
+                Some(ExitCase::Const(ConstValue::Int(1))),
+            ),
+        ];
+        graph.set_goto(a, m, vec![r.clone()]);
+        catch_and_rewrap(
+            &mut graph,
+            a.0,
+            &r,
+            "<i64,PyError>",
+            &ValueType::Int,
+            None,
+            None,
+            None,
+            &mut [],
+        )
+        .expect("rewrap");
+        assert_eq!(shell_ctors(&graph), 0, "the match is reached directly");
+        let normal = graph.blocks[a.0].exits[0].target;
+        for block in [normal, ok_arm, graph.returnblock] {
+            for var in &graph.blocks[block.0].inputargs {
+                assert_eq!(
+                    FunctionGraph::concretetype_of(var),
+                    crate::model::ConcreteType::Signed,
+                    "block {} carries the i64 payload",
+                    block.0
+                );
+            }
+        }
     }
 
     /// Two `Result::Ok.__pos_0` FieldReads of one shell are one payload
@@ -28763,6 +30188,7 @@ mod rebuilt_shell_collapse_tests {
             None,
             None,
             None,
+            &mut [],
         )
         .expect("rewrap");
         assert_eq!(
@@ -28961,8 +30387,14 @@ mod rebuilt_shell_collapse_tests {
         let (mut graph, calls, ok_arm, err_arm) =
             custom_match_call_predecessors("single_custom_match", 1);
         let call = producer_block_index(&graph, &calls[0].result).expect("call");
-        rewire_result_exc_call_sites(&mut graph, &calls, true, crate::ErrorCarrierSpec::default())
-            .expect("rewire");
+        rewire_result_exc_call_sites(
+            &mut graph,
+            &calls,
+            true,
+            crate::ErrorCarrierSpec::default(),
+            &mut [],
+        )
+        .expect("rewire");
         assert!(
             matches!(
                 graph.blocks[call].exitswitch,
@@ -29013,8 +30445,14 @@ mod rebuilt_shell_collapse_tests {
             .iter()
             .map(|call| producer_block_index(&graph, &call.result).expect("call"))
             .collect();
-        rewire_result_exc_call_sites(&mut graph, &calls, true, crate::ErrorCarrierSpec::default())
-            .expect("rewire");
+        rewire_result_exc_call_sites(
+            &mut graph,
+            &calls,
+            true,
+            crate::ErrorCarrierSpec::default(),
+            &mut [],
+        )
+        .expect("rewire");
         assert_eq!(shell_ctors(&graph), 0, "every rebuilt shell collapses");
         assert_eq!(
             shell_pos0_writes(&graph),
@@ -29166,8 +30604,14 @@ mod rebuilt_shell_collapse_tests {
         let m = match_block_of(&graph, &calls[0]);
         let shell_in = graph.blocks[m].inputargs[0].clone();
         insert_match_keepalive(&mut graph, m, shell_in);
-        rewire_result_exc_call_sites(&mut graph, &calls, true, crate::ErrorCarrierSpec::default())
-            .expect("rewire");
+        rewire_result_exc_call_sites(
+            &mut graph,
+            &calls,
+            true,
+            crate::ErrorCarrierSpec::default(),
+            &mut [],
+        )
+        .expect("rewire");
         assert!(shell_ctors(&graph) > 0, "decline leaves the rebuilt shells");
         assert_eq!(
             keepalive_blocks(&graph),
@@ -29203,8 +30647,14 @@ mod rebuilt_shell_collapse_tests {
                 .push(LinkArg::Const(Constant::new(ConstValue::Int(0))));
         }
         insert_match_keepalive(&mut graph, m, indep);
-        rewire_result_exc_call_sites(&mut graph, &calls, true, crate::ErrorCarrierSpec::default())
-            .expect("rewire");
+        rewire_result_exc_call_sites(
+            &mut graph,
+            &calls,
+            true,
+            crate::ErrorCarrierSpec::default(),
+            &mut [],
+        )
+        .expect("rewire");
         assert_eq!(
             shell_ctors(&graph),
             0,
@@ -29315,6 +30765,7 @@ mod rebuilt_shell_collapse_tests {
             None,
             None,
             None,
+            &mut [],
         )
         .expect("rewrap");
         let call_block = &graph.blocks[a.0];
@@ -29897,6 +31348,7 @@ mod rebuilt_shell_collapse_tests {
             None,
             None,
             None,
+            &mut [],
         )
         .expect("rewrap");
         let call_block = &graph.blocks[a.0];
@@ -30058,6 +31510,7 @@ mod rebuilt_shell_collapse_tests {
             None,
             None,
             None,
+            &mut [],
         )
         .expect("rewrap");
         let call_block = &graph.blocks[a.0];
@@ -30206,6 +31659,7 @@ mod rebuilt_shell_collapse_tests {
             None,
             None,
             None,
+            &mut [],
         )
         .expect("rewrap");
         assert!(
@@ -30418,7 +31872,7 @@ mod drain_fuse_guarded_err_tests {
     fn a_guarded_err_arm_without_carrier_predicate_declines() {
         let (mut graph, r, _, _) = guarded_err_fixture();
         let a = graph.startblock.0;
-        let err = try_fuse_drain_match(&mut graph, a, &r, &ValueType::Void, spec())
+        let err = try_fuse_drain_match(&mut graph, a, &r, &ValueType::Void, spec(), &mut [])
             .expect_err("a guarded Err without a carrier StopIteration predicate is not a drain");
         assert!(err.contains("no drain stop predicate"), "{err}");
         assert!(
@@ -30441,6 +31895,7 @@ mod drain_fuse_guarded_err_tests {
             )],
             true,
             spec(),
+            &mut [],
         )
         .expect("guarded Err rewraps");
         assert_eq!(
@@ -30499,7 +31954,7 @@ mod drain_fuse_guarded_err_tests {
     fn a_discarded_ok_payload_with_guarded_err_declines() {
         let (mut graph, r, _, _) = discarded_ok_guarded_err_fixture();
         let a = graph.startblock.0;
-        let err = try_fuse_drain_match(&mut graph, a, &r, &ValueType::Ref(None), spec())
+        let err = try_fuse_drain_match(&mut graph, a, &r, &ValueType::Ref(None), spec(), &mut [])
             .expect_err("discarded Ok(_) with guarded Err still lacks a carrier predicate");
         assert!(err.contains("no drain stop predicate"), "{err}");
         assert!(
@@ -30522,6 +31977,7 @@ mod drain_fuse_guarded_err_tests {
             )],
             true,
             spec(),
+            &mut [],
         )
         .expect("discarded Ok(_) with guarded Err rewraps");
         assert_eq!(
@@ -30610,7 +32066,7 @@ mod drain_fuse_guarded_err_tests {
             ),
         ];
         graph.set_goto(a, m, vec![r.clone()]);
-        let err = try_fuse_drain_match(&mut graph, a.0, &r, &ValueType::Void, spec())
+        let err = try_fuse_drain_match(&mut graph, a.0, &r, &ValueType::Void, spec(), &mut [])
             .expect_err("a method on the Result shell is not a drain");
         assert!(err.contains("outside __pos_0"), "{err}");
         assert!(
@@ -30938,7 +32394,7 @@ mod option_ok_or_else_try_tests {
     #[test]
     fn ok_or_else_try_payload_is_defined_on_every_link() {
         let (mut graph, site) = ok_or_else_try_diamond();
-        rewire_one_option_ok_or_else_try_site(&mut graph, &site, false)
+        rewire_one_option_ok_or_else_try_site(&mut graph, &site, false, &mut [])
             .expect("ok_or_else `?` diamond rewires");
         assert_link_args_defined(&graph);
         let leftover = leftover_from_residual_or_break(&graph);
@@ -30958,7 +32414,7 @@ mod option_ok_or_else_try_tests {
         site.pair_slice_niche = true;
 
         assert_eq!(
-            rewire_option_ok_or_else_try_sites(&mut graph, &[site], true),
+            rewire_option_ok_or_else_try_sites(&mut graph, &[site], true, &mut []),
             1
         );
 
@@ -31050,7 +32506,7 @@ mod option_ok_or_else_try_tests {
         });
 
         assert_eq!(
-            rewire_option_ok_or_else_try_sites(&mut graph, &[site], true),
+            rewire_option_ok_or_else_try_sites(&mut graph, &[site], true, &mut []),
             1,
             "graph={}",
             graph.dump()
@@ -31108,7 +32564,7 @@ mod option_ok_or_else_try_tests {
         site.niche_null_cast = Some(("MappedObj".into(), ValueType::Ref(Some("MappedObj".into()))));
 
         assert_eq!(
-            rewire_option_ok_or_else_try_sites(&mut graph, &[site], true),
+            rewire_option_ok_or_else_try_sites(&mut graph, &[site], true, &mut []),
             1
         );
 
@@ -31152,7 +32608,7 @@ mod option_ok_or_else_try_tests {
     #[test]
     fn function_path_ok_or_else_try_rewires_without_from_residual() {
         let (mut graph, site) = ok_or_else_try_diamond_function_path();
-        rewire_one_option_ok_or_else_try_site(&mut graph, &site, false)
+        rewire_one_option_ok_or_else_try_site(&mut graph, &site, false, &mut [])
             .expect("FunctionPath ok_or_else `?` diamond rewires");
         assert_link_args_defined(&graph);
         let leftover = leftover_from_residual_or_break(&graph);
@@ -31184,7 +32640,7 @@ mod option_ok_or_else_try_tests {
         let b = graph.blocks[a].exits[0].target.0;
         let c = graph.blocks[b].exits[0].target.0;
         let cont = graph.blocks[c].exits[0].target;
-        rewire_one_option_ok_or_else_try_site(&mut graph, &site, false)
+        rewire_one_option_ok_or_else_try_site(&mut graph, &site, false, &mut [])
             .expect("merged-continue ok_or_else `?` diamonds when siblings already carry T");
         assert_link_args_defined(&graph);
         assert_link_args_are_op_result_or_inputarg(&graph);
@@ -31259,7 +32715,7 @@ mod option_ok_or_else_try_tests {
     #[test]
     fn ok_or_else_try_replays_raw_free_on_the_raise_edge() {
         let (mut graph, site) = ok_or_else_try_raw_free_on_break();
-        rewire_one_option_ok_or_else_try_site(&mut graph, &site, false)
+        rewire_one_option_ok_or_else_try_site(&mut graph, &site, false, &mut [])
             .expect("ok_or_else `?` with cell RawFree on the break arm rewires");
         assert_link_args_defined(&graph);
         assert_link_args_are_op_result_or_inputarg(&graph);
@@ -31333,7 +32789,7 @@ mod option_ok_or_else_try_tests {
             })
             .expect("ok_or_else");
         assert_eq!(call_result_before, site.result_var);
-        let err = rewire_one_option_ok_or_else_try_site(&mut graph, &site, false);
+        let err = rewire_one_option_ok_or_else_try_site(&mut graph, &site, false, &mut []);
         assert!(
             err.is_err(),
             "unrecognized break-arm close must decline the try-site"
@@ -31465,7 +32921,10 @@ mod result_unwrap_or_tests {
     #[test]
     fn carrier_unwrap_or_rewires_to_last_exception_join() {
         let (mut graph, site, _r, default) = carrier_unwrap_or_two_block();
-        assert_eq!(rewire_carrier_combinator_sites(&mut graph, &[site]), 1);
+        assert_eq!(
+            rewire_carrier_combinator_sites(&mut graph, &[site], &mut []),
+            1
+        );
         assert!(!has_unwrap_or(&graph), "no residual unwrap_or call");
         assert_link_args_defined(&graph);
         let a = graph.startblock.0;
@@ -31537,7 +32996,10 @@ mod result_unwrap_or_tests {
             payload_ty: ValueType::Ref(None),
             catch: CarrierCatchKind::JoinDefault,
         };
-        assert_eq!(rewire_carrier_combinator_sites(&mut graph, &[site]), 1);
+        assert_eq!(
+            rewire_carrier_combinator_sites(&mut graph, &[site], &mut []),
+            1
+        );
         assert!(!has_unwrap_or(&graph), "no residual unwrap_or call");
         assert_link_args_defined(&graph);
         let (normal, exc) = last_exception_pair(&graph, a.0);
@@ -31592,7 +33054,10 @@ mod result_unwrap_or_tests {
             payload_ty: ValueType::Ref(None),
             catch: CarrierCatchKind::JoinDefault,
         };
-        assert_eq!(rewire_carrier_combinator_sites(&mut graph, &[site]), 1);
+        assert_eq!(
+            rewire_carrier_combinator_sites(&mut graph, &[site], &mut []),
+            1
+        );
         assert!(!has_unwrap_or(&graph), "no residual unwrap_or call");
         assert_link_args_defined(&graph);
         let (normal, exc) = last_exception_pair(&graph, a.0);
@@ -31630,7 +33095,10 @@ mod result_unwrap_or_tests {
             kind: OpKind::ConstInt(7),
         });
         let before = format!("{:?}", graph.blocks[u].operations);
-        assert_eq!(rewire_carrier_combinator_sites(&mut graph, &[site]), 0);
+        assert_eq!(
+            rewire_carrier_combinator_sites(&mut graph, &[site], &mut []),
+            0
+        );
         assert!(has_unwrap_or(&graph), "residual unwrap_or survives");
         assert!(
             !matches!(
@@ -31669,7 +33137,10 @@ mod result_unwrap_or_tests {
             payload_ty: ValueType::Int,
             catch: CarrierCatchKind::JoinDefault,
         };
-        assert_eq!(rewire_carrier_combinator_sites(&mut graph, &[site]), 0);
+        assert_eq!(
+            rewire_carrier_combinator_sites(&mut graph, &[site], &mut []),
+            0
+        );
         assert!(has_unwrap_or(&graph));
         assert!(graph.blocks[a.0].exitswitch.is_none());
     }
@@ -31738,7 +33209,10 @@ mod result_unwrap_or_tests {
     #[test]
     fn carrier_expect_rewires_to_last_exception_panic() {
         let (mut graph, site, c) = carrier_expect_two_block();
-        assert_eq!(rewire_carrier_combinator_sites(&mut graph, &[site]), 1);
+        assert_eq!(
+            rewire_carrier_combinator_sites(&mut graph, &[site], &mut []),
+            1
+        );
         assert!(!has_method(&graph, "expect"), "no residual expect call");
         assert_link_args_defined(&graph);
         let a = graph.startblock.0;
@@ -31815,7 +33289,10 @@ mod result_unwrap_or_tests {
             op_is_removable(&msg_kind),
             "append_left expect message is a flowspace Constant"
         );
-        assert_eq!(rewire_carrier_combinator_sites(&mut graph, &[site]), 1);
+        assert_eq!(
+            rewire_carrier_combinator_sites(&mut graph, &[site], &mut []),
+            1
+        );
         assert!(!has_method(&graph, "expect"), "no residual expect call");
         assert!(
             !graph.blocks.iter().any(|block| {
@@ -31888,7 +33365,10 @@ mod result_unwrap_or_tests {
             catch: CarrierCatchKind::RaiseImplicit,
         };
         let before = graph.clone();
-        assert_eq!(rewire_carrier_combinator_sites(&mut graph, &[site]), 0);
+        assert_eq!(
+            rewire_carrier_combinator_sites(&mut graph, &[site], &mut []),
+            0
+        );
         assert_eq!(graph, before);
         assert!(
             graph.blocks.iter().any(|block| {
@@ -31979,7 +33459,10 @@ mod result_unwrap_or_tests {
             "assert_skipped_ops_sound names removability: {err}"
         );
         let before = graph.clone();
-        assert_eq!(rewire_carrier_combinator_sites(&mut graph, &[site]), 0);
+        assert_eq!(
+            rewire_carrier_combinator_sites(&mut graph, &[site], &mut []),
+            0
+        );
         assert_eq!(graph, before);
     }
 
@@ -32031,7 +33514,10 @@ mod result_unwrap_or_tests {
             payload_ty: ValueType::Ref(None),
             catch: CarrierCatchKind::RaiseImplicit,
         };
-        assert_eq!(rewire_carrier_combinator_sites(&mut graph, &[site]), 1);
+        assert_eq!(
+            rewire_carrier_combinator_sites(&mut graph, &[site], &mut []),
+            1
+        );
         assert!(!has_method(&graph, "expect"), "no residual expect call");
         assert!(
             !graph.blocks.iter().any(|block| {
@@ -32090,7 +33576,10 @@ mod result_unwrap_or_tests {
             payload_ty: ValueType::Ref(None),
             catch: CarrierCatchKind::RaiseImplicit,
         };
-        assert_eq!(rewire_carrier_combinator_sites(&mut graph, &[site]), 1);
+        assert_eq!(
+            rewire_carrier_combinator_sites(&mut graph, &[site], &mut []),
+            1
+        );
         assert!(!has_method(&graph, "unwrap"), "no residual unwrap call");
         assert_link_args_defined(&graph);
         let (normal, exc) = last_exception_pair(&graph, a.0);
@@ -32209,7 +33698,10 @@ mod result_unwrap_or_tests {
             catch: CarrierCatchKind::JoinDefault,
         };
         let before = direct.clone();
-        assert_eq!(rewire_carrier_combinator_sites(&mut direct, &[site]), 0);
+        assert_eq!(
+            rewire_carrier_combinator_sites(&mut direct, &[site], &mut []),
+            0
+        );
         assert_eq!(direct, before);
 
         // ThroughHops: non-removable op on a hop skipped by the normal edge.
@@ -32255,7 +33747,10 @@ mod result_unwrap_or_tests {
             catch: CarrierCatchKind::JoinDefault,
         };
         let before = hops.clone();
-        assert_eq!(rewire_carrier_combinator_sites(&mut hops, &[site]), 0);
+        assert_eq!(
+            rewire_carrier_combinator_sites(&mut hops, &[site], &mut []),
+            0
+        );
         assert_eq!(hops, before);
     }
 
@@ -32322,7 +33817,10 @@ mod result_unwrap_or_tests {
             .map(|op| op.kind.clone())
             .expect("cast");
         assert!(op_is_removable(&cast_kind));
-        assert_eq!(rewire_carrier_combinator_sites(&mut graph, &[site]), 1);
+        assert_eq!(
+            rewire_carrier_combinator_sites(&mut graph, &[site], &mut []),
+            1
+        );
         assert!(!has_unwrap_or(&graph));
         assert_link_arities(&graph);
         let (normal, exc) = last_exception_pair(&graph, a.0);
@@ -32375,7 +33873,10 @@ mod result_unwrap_or_tests {
             catch: CarrierCatchKind::JoinDefault,
         };
         assert!(op_is_removable(&core_ptr_null_mut()));
-        assert_eq!(rewire_carrier_combinator_sites(&mut graph, &[site]), 1);
+        assert_eq!(
+            rewire_carrier_combinator_sites(&mut graph, &[site], &mut []),
+            1
+        );
         assert!(!has_unwrap_or(&graph));
         assert_link_arities(&graph);
         let (normal, exc) = last_exception_pair(&graph, a.0);
@@ -32435,7 +33936,10 @@ mod result_unwrap_or_tests {
             catch: CarrierCatchKind::JoinDefault,
         };
         let before = graph.clone();
-        assert_eq!(rewire_carrier_combinator_sites(&mut graph, &[site]), 0);
+        assert_eq!(
+            rewire_carrier_combinator_sites(&mut graph, &[site], &mut []),
+            0
+        );
         assert_eq!(graph, before);
         assert!(has_unwrap_or(&graph));
     }
@@ -32481,7 +33985,10 @@ mod result_unwrap_or_tests {
             payload_ty: ValueType::Ref(None),
             catch: CarrierCatchKind::JoinDefault,
         };
-        assert_eq!(rewire_carrier_combinator_sites(&mut graph, &[site]), 1);
+        assert_eq!(
+            rewire_carrier_combinator_sites(&mut graph, &[site], &mut []),
+            1
+        );
         assert!(!has_unwrap_or(&graph));
         assert_link_arities(&graph);
     }
@@ -32532,7 +34039,7 @@ mod result_unwrap_or_tests {
             catch: CarrierCatchKind::JoinDefault,
         };
         let before = graph.clone();
-        let rewritten = rewire_carrier_combinator_sites(&mut graph, &[site]);
+        let rewritten = rewire_carrier_combinator_sites(&mut graph, &[site], &mut []);
         if rewritten == 0 {
             assert_eq!(graph, before);
         } else {
@@ -32593,7 +34100,10 @@ mod result_unwrap_or_tests {
             payload_ty: ValueType::Ref(None),
             catch: CarrierCatchKind::JoinDefault,
         };
-        assert_eq!(rewire_carrier_combinator_sites(&mut graph, &[site]), 1);
+        assert_eq!(
+            rewire_carrier_combinator_sites(&mut graph, &[site], &mut []),
+            1
+        );
         assert!(!has_unwrap_or(&graph));
         assert_link_arities(&graph);
         let (normal, exc) = last_exception_pair(&graph, a.0);
@@ -32662,7 +34172,10 @@ mod result_unwrap_or_tests {
             payload_ty: ValueType::Ref(None),
             catch: CarrierCatchKind::JoinDefault,
         };
-        assert_eq!(rewire_carrier_combinator_sites(&mut graph, &[site]), 1);
+        assert_eq!(
+            rewire_carrier_combinator_sites(&mut graph, &[site], &mut []),
+            1
+        );
         assert!(!has_unwrap_or(&graph));
         assert_link_arities(&graph);
         let (normal, exc) = last_exception_pair(&graph, a.0);
@@ -32722,7 +34235,10 @@ mod result_unwrap_or_tests {
             payload_ty: ValueType::Ref(None),
             catch: CarrierCatchKind::JoinDefault,
         };
-        assert_eq!(rewire_carrier_combinator_sites(&mut graph, &[site]), 1);
+        assert_eq!(
+            rewire_carrier_combinator_sites(&mut graph, &[site], &mut []),
+            1
+        );
         assert!(!has_unwrap_or(&graph));
         assert_link_arities(&graph);
         let (normal, exc) = last_exception_pair(&graph, a.0);
@@ -33905,6 +35421,7 @@ mod from_residual_conversion_tests {
             &[ResultExcCall::new(residual, None, ValueType::Ref(None))],
             false,
             spec(),
+            &mut [],
         )
     }
 
@@ -34008,6 +35525,7 @@ mod from_residual_conversion_tests {
             &[ResultExcCall::new(residual, None, ValueType::Int)],
             true,
             spec(),
+            &mut [],
         )
         .expect("from_residual through a buffer free raises");
         assert_eq!(outcome.tail_forwards, 0);
@@ -34712,7 +36230,7 @@ mod from_residual_conversion_tests {
     ) -> Result<RewireOutcome, String> {
         let mut call = ResultExcCall::new(residual, None, ValueType::Ref(None));
         call.sum = Some(sum);
-        rewire_result_exc_call_sites(graph, &vec![call], false, spec())
+        rewire_result_exc_call_sites(graph, &vec![call], false, spec(), &mut [])
     }
 
     fn function_path_tail(owner: &str) -> (FunctionGraph, Variable) {
@@ -35424,6 +36942,7 @@ mod merged_continue_tests {
             &results,
             true,
             crate::ErrorCarrierSpec::default(),
+            &mut [],
         )
         .expect("merged continue rewires");
         assert_eq!(outcome.diamonds, 1);
@@ -35708,6 +37227,7 @@ mod merged_continue_tests {
             &results,
             true,
             crate::ErrorCarrierSpec::default(),
+            &mut [],
         )
         .expect("merged continue rewires");
         assert_eq!(outcome.tail_forwards, 1);
@@ -35854,6 +37374,7 @@ mod merged_continue_tests {
             &results,
             true,
             crate::ErrorCarrierSpec::default(),
+            &mut [],
         )
         .expect("merged continue rewires");
         assert_eq!(outcome.tail_forwards, 1);
@@ -36038,6 +37559,7 @@ mod merged_continue_tests {
             &[ResultExcCall::new(result, None, ValueType::Int)],
             true,
             crate::ErrorCarrierSpec::default(),
+            &mut [],
         )
         .expect("fused question behind restore hops rewires");
         assert_eq!(outcome.diamonds, 1);
@@ -36297,6 +37819,7 @@ mod merged_continue_tests {
             &[ResultExcCall::new(result, None, ValueType::Void)],
             true,
             crate::ErrorCarrierSpec::default(),
+            &mut [],
         )
         .expect("shared ordinary join rewires");
         assert_eq!(outcome.diamonds, 1);
@@ -36501,6 +38024,7 @@ mod merged_continue_tests {
             &[ResultExcCall::new(r, None, ValueType::Int)],
             true,
             crate::ErrorCarrierSpec::default(),
+            &mut [],
         )
         .expect("discriminant keepalive rewires");
         assert_keepalive_survives_on_a_normal_successor(&graph, a, &extra);
@@ -36519,6 +38043,7 @@ mod merged_continue_tests {
             &[ResultExcCall::new(r, None, ValueType::Int)],
             true,
             crate::ErrorCarrierSpec::default(),
+            &mut [],
         )
         .expect("branch keepalive rewires");
         assert_keepalive_survives_on_a_normal_successor(&graph, a, &extra);
@@ -36536,6 +38061,7 @@ mod merged_continue_tests {
             &[ResultExcCall::new(r, None, ValueType::Int)],
             true,
             crate::ErrorCarrierSpec::default(),
+            &mut [],
         ) {
             Err(err) => err,
             Ok(_) => panic!("keepalive of a plumbing-local must decline"),
@@ -37070,6 +38596,47 @@ mod toint_overflow_tests {
     use super::*;
     use crate::flowspace::model::ConstValue;
     use crate::model::{ExitCase, FieldDescriptor};
+    use std::sync::OnceLock;
+
+    fn rbigint_error_llbc() -> &'static Llbc {
+        static LLBC: OnceLock<Llbc> = OnceLock::new();
+        LLBC.get_or_init(|| {
+            let variants = [
+                "Memory",
+                "Overflow",
+                "NegativeToUnsigned",
+                "InvalidEndianness",
+                "InvalidSignedness",
+                "DivisionByZero",
+                "NegativeShift",
+                "InvalidBitWidth",
+                "NegativeExponent",
+                "NegativeExponentWithModulus",
+                "ZeroModulus",
+                "NegativeSquareRoot",
+                "InfiniteFloat",
+                "NanFloat",
+                "FloatDivisionOverflow",
+                "MaxStrDigits",
+                "InvalidBase",
+                "ParseString",
+                "LogDomain",
+            ]
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                format!(
+                    r#"{{"name":"{name}","fields":[],"discriminant":{{"Signed":["Isize","{i}"]}}}}"#
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+            let json = format!(
+                r#"{{"charon_version":"test","has_errors":false,"translated":{{"crate_name":"majit_rlib","fun_decls":[],"type_decls":[{{"def_id":0,"item_meta":{{"name":[{{"Ident":["majit_rlib",0]}},{{"Ident":["rbigint",0]}},{{"Ident":["RBigIntError",0]}}],"span":{{"data":{{"file_id":0,"beg":{{"line":0,"col":0}},"end":{{"line":0,"col":0}}}}}},"source_text":null,"attr_info":{{"attributes":[],"inline":null,"rename":null,"public":true}},"is_local":true}},"kind":{{"Enum":[{variants}]}}}}]}}}}"#
+            );
+            Llbc::from_slice(json.as_bytes()).expect("RBigIntError fixture LLBC parses")
+        })
+    }
 
     fn toint_call() -> OpKind {
         OpKind::Call {
@@ -37079,20 +38646,94 @@ mod toint_overflow_tests {
         }
     }
 
-    fn overflow_exit(graph: &FunctionGraph, a: usize) -> &Link {
+    fn divmod_pair_call() -> OpKind {
+        OpKind::Call {
+            target: CallTarget::function_path([
+                "pyre_interpreter",
+                "objspace",
+                "descroperation",
+                "jit_bigint_divmod",
+            ]),
+            args: Vec::new(),
+            result_ty: ValueType::Ref(Some("RBigIntPair".into())),
+        }
+    }
+
+    fn overflow_site(r: Variable) -> FallibleRbigintSite {
+        FallibleRbigintSite {
+            raising: r,
+            suffix: None,
+            call_abi_ty: ValueType::Int,
+            wrap_ty: ValueType::Int,
+            kind: FallibleRbigintKind::Overflow,
+            pair_use: RbigintPairUse::None,
+            ok_vsid: None,
+            err_vsid: None,
+        }
+    }
+
+    fn zero_div_site(
+        r: Variable,
+        call_abi_ty: ValueType,
+        wrap_ty: ValueType,
+        pair_use: RbigintPairUse,
+    ) -> FallibleRbigintSite {
+        FallibleRbigintSite {
+            raising: r,
+            suffix: None,
+            call_abi_ty,
+            wrap_ty,
+            kind: FallibleRbigintKind::ZeroDivision,
+            pair_use,
+            ok_vsid: None,
+            err_vsid: None,
+        }
+    }
+
+    fn assert_site_raising_is_live_last_exception(
+        graph: &FunctionGraph,
+        site: &FallibleRbigintSite,
+    ) {
+        let producer = producer_block_index(graph, &site.raising)
+            .expect("retained site.raising locates a producer");
+        assert!(
+            matches!(
+                graph.blocks[producer].exitswitch,
+                Some(ExitSwitch::LastException)
+            ),
+            "retained site.raising locates its live LastException call"
+        );
+        let op = graph.blocks[producer]
+            .operations
+            .iter()
+            .find(|op| op.result.as_ref() == Some(&site.raising))
+            .expect("producer op");
+        assert!(
+            call_is_fallible_rbigint_residual(&op.kind),
+            "producer is a fallible rbigint residual"
+        );
+        assert_eq!(residual_kind(&op.kind), Some(site.kind));
+    }
+
+    fn typed_catch_exit<'a>(
+        graph: &'a FunctionGraph,
+        a: usize,
+        exitcase: ExitCase,
+        builtin: &str,
+    ) -> &'a Link {
         assert!(
             matches!(graph.blocks[a].exitswitch, Some(ExitSwitch::LastException)),
-            "toint call block is LastException"
+            "call block is LastException"
         );
         let link = graph.blocks[a]
             .exits
             .iter()
-            .find(|link| link.exitcase == Some(crate::model::overflowerror_exitcase()))
-            .expect("except OverflowError catch");
+            .find(|link| link.exitcase == Some(exitcase.clone()))
+            .unwrap_or_else(|| panic!("except {builtin} catch"));
         assert_eq!(
             link.llexitcase.as_ref(),
-            Some(&ConstValue::builtin("OverflowError")),
-            "typed OverflowError catch carries llexitcase for flatten"
+            Some(&ConstValue::builtin(builtin)),
+            "typed {builtin} catch carries llexitcase for flatten"
         );
         let last_exception = link
             .last_exception
@@ -37109,6 +38750,28 @@ mod toint_overflow_tests {
             other => panic!("OverflowError last_exception is Constant(case), got {other:?}"),
         }
         link
+    }
+
+    fn overflow_exit(graph: &FunctionGraph, a: usize) -> &Link {
+        typed_catch_exit(
+            graph,
+            a,
+            crate::model::overflowerror_exitcase(),
+            "OverflowError",
+        )
+    }
+
+    fn zerodiv_exit(graph: &FunctionGraph, a: usize) -> &Link {
+        typed_catch_exit(
+            graph,
+            a,
+            crate::model::zerodivisionerror_exitcase(),
+            "ZeroDivisionError",
+        )
+    }
+
+    fn call_is_residual_leaf(kind: &OpKind, leaf: &str) -> bool {
+        call_residual_leaf(kind) == Some(leaf)
     }
 
     fn result_disc_field() -> FieldDescriptor {
@@ -37172,8 +38835,12 @@ mod toint_overflow_tests {
             ),
         ];
         graph.set_goto(a, m, vec![r.clone()]);
-        rewire_toint_call_sites(&mut graph, &[ResultExcCall::new(r, None, ValueType::Int)])
-            .expect("toint match rewires");
+        rewire_fallible_rbigint_call_sites(
+            &mut graph,
+            &mut [overflow_site(r)],
+            rbigint_error_llbc(),
+        )
+        .expect("toint match rewires");
         let a = graph.startblock.0;
         let exc = overflow_exit(&graph, a);
         assert!(exc.last_exception.is_some());
@@ -37282,26 +38949,43 @@ mod toint_overflow_tests {
             ),
         ];
         graph.set_goto(a, m, vec![r.clone()]);
-        rewire_toint_call_sites(&mut graph, &[ResultExcCall::new(r, None, ValueType::Int)])
-            .expect("toint match rewires");
-        let overflow_ctors = graph
+        rewire_fallible_rbigint_call_sites(
+            &mut graph,
+            &mut [overflow_site(r)],
+            rbigint_error_llbc(),
+        )
+        .expect("toint match rewires");
+        let overflow_tag = crate::front::mir::fieldless_enum_variant_discriminant(
+            rbigint_error_llbc(),
+            super::RBIGINT_ERROR_PATH,
+            "Overflow",
+        )
+        .expect("Overflow discriminant");
+        let overflow_consts = graph
             .blocks
             .iter()
             .flat_map(|block| &block.operations)
-            .filter(|op| {
-                matches!(
-                    &op.kind,
-                    OpKind::Call {
-                        target: CallTarget::SyntheticTransparentCtor { name, owner_path, .. },
-                        ..
-                    } if name == "Overflow"
-                        && owner_path.iter().any(|seg| seg == "RBigIntError")
-                )
-            })
+            .filter(|op| matches!(&op.kind, OpKind::ConstInt(n) if *n == overflow_tag))
             .count();
         assert_eq!(
-            overflow_ctors, 1,
+            overflow_consts, 1,
             "a live second Err.__pos_0 extract keeps RBigIntError::Overflow"
+        );
+        assert!(
+            !graph
+                .blocks
+                .iter()
+                .flat_map(|block| &block.operations)
+                .any(|op| {
+                    matches!(
+                        &op.kind,
+                        OpKind::Call {
+                            target: CallTarget::SyntheticTransparentCtor { name, .. },
+                            ..
+                        } if name == "Overflow"
+                    )
+                }),
+            "Overflow materializes as the fieldless discriminant ConstInt"
         );
     }
 
@@ -37336,14 +39020,13 @@ mod toint_overflow_tests {
             payload_ty: ValueType::Int,
             catch: CarrierCatchKind::JoinDefault,
         };
+        let mut rbigint_sites = [overflow_site(r)];
         assert_eq!(
-            rewire_overflow_combinator_sites(
-                &mut graph,
-                &[site],
-                &[ResultExcCall::new(r, None, ValueType::Int)],
-            ),
+            rewire_rbigint_combinator_sites(&mut graph, &[site], &mut rbigint_sites)
+                .expect("toint unwrap_or fuses"),
             1
         );
+        assert_site_raising_is_live_last_exception(&graph, &rbigint_sites[0]);
         assert!(
             !graph.blocks.iter().any(|block| {
                 block.operations.iter().any(|op| {
@@ -37395,15 +39078,16 @@ mod toint_overflow_tests {
         }
     }
 
-    fn map_err_question_graph(map_err_target: CallTarget) -> (FunctionGraph, Variable, Variable) {
-        let mut graph = FunctionGraph::new("toint_map_err_question");
+    fn map_err_question_graph_with(
+        call: OpKind,
+        map_err_target: CallTarget,
+    ) -> (FunctionGraph, Variable, Variable) {
+        let mut graph = FunctionGraph::new("rbigint_map_err_question");
         let w_secs = graph.alloc_value_var();
         let extra = graph.alloc_value_var();
         let a = graph.startblock;
         graph.blocks[a.0].inputargs = vec![w_secs.clone(), extra.clone()];
-        let r = graph
-            .push_op_var(a, toint_call(), true)
-            .expect("jit_bigint_toint");
+        let r = graph.push_op_var(a, call, true).expect("rbigint residual");
         let (b, b_args) = graph.create_block_with_arg_vars(3);
         let env = graph
             .push_op_var(
@@ -37538,8 +39222,18 @@ mod toint_overflow_tests {
         (graph, r, mapped)
     }
 
-    fn assert_toint_map_err_fused(graph: &FunctionGraph) {
-        let toint_calls: Vec<usize> = graph
+    fn map_err_question_graph(map_err_target: CallTarget) -> (FunctionGraph, Variable, Variable) {
+        map_err_question_graph_with(toint_call(), map_err_target)
+    }
+
+    fn assert_rbigint_map_err_fused(
+        graph: &FunctionGraph,
+        leaf: &str,
+        exitcase: ExitCase,
+        builtin: &str,
+        dummy_ctor: &str,
+    ) {
+        let residual_calls: Vec<usize> = graph
             .blocks
             .iter()
             .enumerate()
@@ -37547,14 +39241,14 @@ mod toint_overflow_tests {
                 block
                     .operations
                     .iter()
-                    .any(|op| call_is_jit_bigint_toint(&op.kind))
+                    .any(|op| call_is_residual_leaf(&op.kind, leaf))
             })
             .map(|(i, _)| i)
             .collect();
         assert_eq!(
-            toint_calls.len(),
+            residual_calls.len(),
             1,
-            "exactly one jit_bigint_toint; remaining calls: {:?}",
+            "exactly one {leaf}; remaining calls: {:?}",
             graph
                 .blocks
                 .iter()
@@ -37585,16 +39279,16 @@ mod toint_overflow_tests {
                         OpKind::FieldWrite { field, .. }
                             if field.name == "__discriminant"
                                 && field.owner_root.as_deref().is_some_and(|root| {
-                                    root.contains("Result<i64,RBigIntError>")
+                                    root.contains("RBigIntError")
                                 })
                     )
                 })
                 .count(),
             0,
-            "fusion does not rebuild Result<i64,RBigIntError>"
+            "fusion does not rebuild Result<_,RBigIntError>"
         );
-        let producer = toint_calls[0];
-        let exc = overflow_exit(graph, producer);
+        let producer = residual_calls[0];
+        let exc = typed_catch_exit(graph, producer, exitcase, builtin);
         let mapper = &graph.blocks[exc.target.0];
         assert!(
             mapper.operations.iter().any(|op| {
@@ -37604,7 +39298,30 @@ mod toint_overflow_tests {
                         if name == "call_once"
                 )
             }),
-            "OverflowError catch runs the mapper"
+            "{builtin} catch runs the mapper"
+        );
+        let dummy_tag = crate::front::mir::fieldless_enum_variant_discriminant(
+            rbigint_error_llbc(),
+            super::RBIGINT_ERROR_PATH,
+            dummy_ctor,
+        )
+        .unwrap_or_else(|| panic!("fixture discriminant for {dummy_ctor}"));
+        assert!(
+            mapper
+                .operations
+                .iter()
+                .any(|op| matches!(&op.kind, OpKind::ConstInt(n) if *n == dummy_tag)),
+            "{builtin} handler materializes RBigIntError::{dummy_ctor} as ConstInt"
+        );
+        assert!(
+            !mapper.operations.iter().any(|op| matches!(
+                &op.kind,
+                OpKind::Call {
+                    target: CallTarget::SyntheticTransparentCtor { name, .. },
+                    ..
+                } if name == "Overflow" || name == "DivisionByZero"
+            )),
+            "{builtin} handler does not materialize RBigIntError as an Instance"
         );
         let type_of = mapper
             .operations
@@ -37638,6 +39355,16 @@ mod toint_overflow_tests {
             "OverflowError handler rebuilds the captured-field write"
         );
         assert_block_local_ssa(graph);
+    }
+
+    fn assert_toint_map_err_fused(graph: &FunctionGraph) {
+        assert_rbigint_map_err_fused(
+            graph,
+            "jit_bigint_toint",
+            crate::model::overflowerror_exitcase(),
+            "OverflowError",
+            "Overflow",
+        );
     }
 
     /// `checkgraph.usevar`: every used Variable is defined in its block
@@ -37679,7 +39406,7 @@ mod toint_overflow_tests {
         }
     }
 
-    fn ops_before_toint(graph: &FunctionGraph) -> Vec<OpKind> {
+    fn ops_before_residual(graph: &FunctionGraph, leaf: &str) -> Vec<OpKind> {
         let block = graph
             .blocks
             .iter()
@@ -37687,18 +39414,22 @@ mod toint_overflow_tests {
                 block
                     .operations
                     .iter()
-                    .any(|op| call_is_jit_bigint_toint(&op.kind))
+                    .any(|op| call_is_residual_leaf(&op.kind, leaf))
             })
-            .expect("jit_bigint_toint block");
+            .unwrap_or_else(|| panic!("{leaf} block"));
         let idx = block
             .operations
             .iter()
-            .position(|op| call_is_jit_bigint_toint(&op.kind))
-            .expect("jit_bigint_toint op");
+            .position(|op| call_is_residual_leaf(&op.kind, leaf))
+            .unwrap_or_else(|| panic!("{leaf} op"));
         block.operations[..idx]
             .iter()
             .map(|op| op.kind.clone())
             .collect()
+    }
+
+    fn ops_before_toint(graph: &FunctionGraph) -> Vec<OpKind> {
+        ops_before_residual(graph, "jit_bigint_toint")
     }
 
     #[test]
@@ -37714,10 +39445,12 @@ mod toint_overflow_tests {
         ] {
             let (mut graph, r, mapped) = map_err_question_graph(target);
             let prefix_before = ops_before_toint(&graph);
-            let fused = fuse_toint_map_err_sites(
+            let mut rbigint_sites = [overflow_site(r)];
+            let fused = fuse_fallible_rbigint_map_err_sites(
                 &mut graph,
-                &[ResultExcCall::new(r, None, ValueType::Int)],
+                &mut rbigint_sites,
                 &[map_err_site(mapped)],
+                rbigint_error_llbc(),
             )
             .expect("toint map_err fuses");
             assert_eq!(fused.len(), 1);
@@ -37727,6 +39460,7 @@ mod toint_overflow_tests {
                 "no op is inserted before jit_bigint_toint"
             );
             assert_toint_map_err_fused(&graph);
+            assert_site_raising_is_live_last_exception(&graph, &rbigint_sites[0]);
         }
     }
 
@@ -37757,10 +39491,12 @@ mod toint_overflow_tests {
             other => panic!("expected FieldWrite, got {other:?}"),
         }
         let prefix_before = ops_before_toint(&graph);
-        let fused = fuse_toint_map_err_sites(
+        let mut rbigint_sites = [overflow_site(r)];
+        let fused = fuse_fallible_rbigint_map_err_sites(
             &mut graph,
-            &[ResultExcCall::new(r, None, ValueType::Int)],
+            &mut rbigint_sites,
             &[map_err_site(mapped)],
+            rbigint_error_llbc(),
         )
         .expect("toint map_err fuses");
         assert_eq!(fused.len(), 1);
@@ -37770,6 +39506,7 @@ mod toint_overflow_tests {
             "no op is inserted before jit_bigint_toint"
         );
         assert_toint_map_err_fused(&graph);
+        assert_site_raising_is_live_last_exception(&graph, &rbigint_sites[0]);
         let producer = graph
             .blocks
             .iter()
@@ -37777,7 +39514,7 @@ mod toint_overflow_tests {
                 block
                     .operations
                     .iter()
-                    .any(|op| call_is_jit_bigint_toint(&op.kind))
+                    .any(|op| call_is_residual_leaf(&op.kind, "jit_bigint_toint"))
             })
             .expect("jit_bigint_toint");
         let mapper = &graph.blocks[overflow_exit(&graph, producer).target.0];
@@ -37878,10 +39615,12 @@ mod toint_overflow_tests {
             other => panic!("expected map_err, got {other:?}"),
         }
         let prefix_before = ops_before_toint(&graph);
-        let fused = fuse_toint_map_err_sites(
+        let mut rbigint_sites = [overflow_site(r)];
+        let fused = fuse_fallible_rbigint_map_err_sites(
             &mut graph,
-            &[ResultExcCall::new(r, None, ValueType::Int)],
+            &mut rbigint_sites,
             &[map_err_site(mapped)],
+            rbigint_error_llbc(),
         )
         .expect("toint map_err fuses");
         assert_eq!(fused.len(), 1);
@@ -37891,6 +39630,7 @@ mod toint_overflow_tests {
             "no op is inserted before jit_bigint_toint"
         );
         assert_toint_map_err_fused(&graph);
+        assert_site_raising_is_live_last_exception(&graph, &rbigint_sites[0]);
         let producer = graph
             .blocks
             .iter()
@@ -37898,7 +39638,7 @@ mod toint_overflow_tests {
                 block
                     .operations
                     .iter()
-                    .any(|op| call_is_jit_bigint_toint(&op.kind))
+                    .any(|op| call_is_residual_leaf(&op.kind, "jit_bigint_toint"))
             })
             .expect("jit_bigint_toint");
         let mapper = &graph.blocks[overflow_exit(&graph, producer).target.0];
@@ -37915,10 +39655,16 @@ mod toint_overflow_tests {
                 )
             })
             .expect("OverflowError handler replays ctor");
-        let same_as_idx = mapper
+        let (same_as_idx, same_as_result) = mapper
             .operations
             .iter()
-            .position(|op| matches!(&op.kind, OpKind::UnaryOp { op, .. } if op == "same_as"))
+            .enumerate()
+            .find_map(|(idx, op)| match &op.kind {
+                OpKind::UnaryOp { op: name, .. } if name == "same_as" => {
+                    Some((idx, op.result.clone().expect("same_as result")))
+                }
+                _ => None,
+            })
             .expect("OverflowError handler replays same_as");
         let write_idx = mapper
             .operations
@@ -37952,10 +39698,15 @@ mod toint_overflow_tests {
             .as_ref()
             .expect("ctor result");
         match &mapper.operations[write_idx].kind {
-            OpKind::FieldWrite { base, .. } => {
+            OpKind::FieldWrite { base, value, .. } => {
                 assert_eq!(base, ctor_var, "FieldWrite targets the rebuilt ctor result");
                 assert_ne!(base, &env_b, "FieldWrite base is not env_b");
                 assert_ne!(base, &env_m, "FieldWrite base is not env_m");
+                assert_eq!(
+                    value,
+                    &LinkArg::Value(same_as_result),
+                    "FieldWrite value is the replayed same_as result"
+                );
             }
             other => panic!("expected FieldWrite, got {other:?}"),
         }
@@ -37963,59 +39714,104 @@ mod toint_overflow_tests {
 
     #[test]
     fn toint_map_err_side_effect_in_path_declines() {
-        for const_ptr_field_write in [false, true] {
+        for variant in 0..3 {
             let (mut graph, r, mapped) =
                 map_err_question_graph(CallTarget::method("map_err", Some("Result".into())));
             let u = producer_block_index(&graph, &mapped).expect("map_err block");
-            if const_ptr_field_write {
-                let env = graph.blocks[u].operations[0]
-                    .result
-                    .clone()
-                    .expect("closure env ctor");
-                let p = graph.alloc_value_var();
-                copy_concretetype(&env, &p);
-                let value = graph.blocks[u].inputargs[1].clone();
-                graph.blocks[u].operations.insert(
-                    0,
-                    SpaceOperation {
-                        result: Some(p.clone()),
-                        kind: OpKind::ConstRefAddr(1),
-                    },
-                );
-                graph.blocks[u].operations.insert(
-                    1,
-                    SpaceOperation {
-                        result: None,
-                        kind: OpKind::FieldWrite {
-                            base: p,
-                            field: FieldDescriptor::new("__pos_0", Some("fixture::closure".into())),
-                            value: LinkArg::Value(value),
-                            ty: ValueType::Ref(None),
+            match variant {
+                0 => {
+                    graph.blocks[u].operations.insert(
+                        0,
+                        SpaceOperation {
+                            result: None,
+                            kind: OpKind::Call {
+                                target: CallTarget::function_path(["side_effect"]),
+                                args: Vec::new(),
+                                result_ty: ValueType::Void,
+                            },
                         },
-                    },
-                );
-            } else {
-                graph.blocks[u].operations.insert(
-                    0,
-                    SpaceOperation {
-                        result: None,
-                        kind: OpKind::Call {
-                            target: CallTarget::function_path(["side_effect"]),
-                            args: Vec::new(),
-                            result_ty: ValueType::Void,
+                    );
+                }
+                1 => {
+                    let env = graph.blocks[u].operations[0]
+                        .result
+                        .clone()
+                        .expect("closure env ctor");
+                    let p = graph.alloc_value_var();
+                    copy_concretetype(&env, &p);
+                    let value = graph.blocks[u].inputargs[1].clone();
+                    graph.blocks[u].operations.insert(
+                        0,
+                        SpaceOperation {
+                            result: Some(p.clone()),
+                            kind: OpKind::ConstRefAddr(1),
                         },
-                    },
-                );
+                    );
+                    graph.blocks[u].operations.insert(
+                        1,
+                        SpaceOperation {
+                            result: None,
+                            kind: OpKind::FieldWrite {
+                                base: p,
+                                field: FieldDescriptor::new(
+                                    "__pos_0",
+                                    Some("fixture::closure".into()),
+                                ),
+                                value: LinkArg::Value(value),
+                                ty: ValueType::Ref(None),
+                            },
+                        },
+                    );
+                }
+                _ => {
+                    let u_extra = graph.blocks[u].inputargs[2].clone();
+                    let alias = graph.alloc_value_var();
+                    copy_concretetype(&u_extra, &alias);
+                    let value = graph.blocks[u].inputargs[1].clone();
+                    graph.blocks[u].operations.insert(
+                        0,
+                        SpaceOperation {
+                            result: Some(alias.clone()),
+                            kind: OpKind::UnaryOp {
+                                op: "same_as".into(),
+                                operand: u_extra,
+                                result_ty: ValueType::Ref(None),
+                            },
+                        },
+                    );
+                    graph.blocks[u].operations.insert(
+                        1,
+                        SpaceOperation {
+                            result: None,
+                            kind: OpKind::FieldWrite {
+                                base: alias,
+                                field: FieldDescriptor::new(
+                                    "__pos_0",
+                                    Some("fixture::closure".into()),
+                                ),
+                                value: LinkArg::Value(value),
+                                ty: ValueType::Ref(None),
+                            },
+                        },
+                    );
+                }
             }
             let before = graph.clone();
-            let fused = fuse_toint_map_err_sites(
+            let raising_before = r.clone();
+            let mut rbigint_sites = [overflow_site(r)];
+            let fused = fuse_fallible_rbigint_map_err_sites(
                 &mut graph,
-                &[ResultExcCall::new(r, None, ValueType::Int)],
+                &mut rbigint_sites,
                 &[map_err_site(mapped)],
+                rbigint_error_llbc(),
             )
             .expect("declined fusion is not a translation error");
             assert_eq!(fused.len(), 0);
             assert_eq!(graph, before, "side-effect in P leaves the graph unchanged");
+            assert_eq!(
+                rbigint_sites[0].raising, raising_before,
+                "declined fusion restores site identities"
+            );
         }
     }
 
@@ -38060,7 +39856,8 @@ mod toint_overflow_tests {
         };
         let before = graph.clone();
         assert_eq!(
-            rewire_overflow_combinator_sites(&mut graph, &[site], &[]),
+            rewire_rbigint_combinator_sites(&mut graph, &[site], &mut [])
+                .expect("no rbigint sites"),
             0
         );
         assert_eq!(graph, before, "non-toint unwrap_or stays an ordinary call");
@@ -38117,14 +39914,656 @@ mod toint_overflow_tests {
         graph.set_return(u, Some(mapped.clone()));
         graph.set_goto(a, u, vec![r.clone()]);
         let before = graph.clone();
-        let fused = fuse_toint_map_err_sites(
+        let raising_before = r.clone();
+        let mut rbigint_sites = [overflow_site(r)];
+        let fused = fuse_fallible_rbigint_map_err_sites(
             &mut graph,
-            &[ResultExcCall::new(r, None, ValueType::Int)],
+            &mut rbigint_sites,
             &[map_err_site(mapped)],
+            rbigint_error_llbc(),
         )
         .expect("declined fusion is not a translation error");
         assert_eq!(fused.len(), 0);
         assert_eq!(graph, before, "declined map_err fusion leaves the graph");
+        assert_eq!(
+            rbigint_sites[0].raising, raising_before,
+            "declined fusion restores site identities"
+        );
+
+        let (mut graph, r, mapped) =
+            map_err_question_graph(CallTarget::method("map_err", Some("Result".into())));
+        let before = graph.clone();
+        let mut rbigint_sites = [FallibleRbigintSite {
+            raising: r.clone(),
+            suffix: None,
+            call_abi_ty: ValueType::Int,
+            wrap_ty: ValueType::Int,
+            kind: FallibleRbigintKind::Overflow,
+            pair_use: RbigintPairUse::Whole,
+            ok_vsid: None,
+            err_vsid: None,
+        }];
+        let raising_before = rbigint_sites[0].raising.clone();
+        let fused = fuse_fallible_rbigint_map_err_sites(
+            &mut graph,
+            &mut rbigint_sites,
+            &[map_err_site(mapped)],
+            rbigint_error_llbc(),
+        )
+        .expect("declined fusion is not a translation error");
+        assert_eq!(fused.len(), 0);
+        assert_eq!(graph, before, "declined diamond restore leaves the graph");
+        assert_eq!(
+            rbigint_sites[0].raising, raising_before,
+            "speculative remint restores site identities"
+        );
+    }
+
+    fn result_rbigint_disc_field() -> FieldDescriptor {
+        FieldDescriptor::new(
+            "__discriminant",
+            Some("core::result::Result<RBigInt,RBigIntError>".into()),
+        )
+    }
+
+    fn pair_item_field_read(kind: &OpKind) -> bool {
+        matches!(
+            kind,
+            OpKind::FieldRead { field, .. }
+                if (field.name == "item0" || field.name == "item1")
+                    && field.owner_root.as_deref() == Some("RBigIntPair")
+        )
+    }
+
+    fn pair_item_read_names(block: &crate::model::Block) -> Vec<&str> {
+        block
+            .operations
+            .iter()
+            .filter_map(|op| match &op.kind {
+                OpKind::FieldRead { field, .. }
+                    if field.owner_root.as_deref() == Some("RBigIntPair")
+                        && (field.name == "item0" || field.name == "item1") =>
+                {
+                    Some(field.name.as_str())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn tuple_ctor_op(kind: &OpKind) -> bool {
+        matches!(
+            kind,
+            OpKind::Call {
+                target: CallTarget::SyntheticTransparentCtor { name, .. },
+                ..
+            } if name.starts_with("Tuple")
+        )
+    }
+
+    fn rewire_divmod_projection_match(pair_use: RbigintPairUse, field: &str) {
+        let mut graph = FunctionGraph::new("divmod_projection_match");
+        let a = graph.startblock;
+        let r = graph
+            .push_op_var(a, divmod_pair_call(), true)
+            .expect("jit_bigint_divmod");
+        let (m, m_args) = graph.create_block_with_arg_vars(1);
+        let shell_in = m_args[0].clone();
+        let disc = graph
+            .push_op_var(
+                m,
+                OpKind::FieldRead {
+                    base: shell_in.clone(),
+                    field: result_rbigint_disc_field(),
+                    ty: ValueType::Int,
+                    pure: true,
+                },
+                true,
+            )
+            .expect("disc");
+        let (ok_arm, ok_args) = graph.create_block_with_arg_vars(1);
+        let payload = graph
+            .push_op_var(
+                ok_arm,
+                OpKind::FieldRead {
+                    base: ok_args[0].clone(),
+                    field: FieldDescriptor::new(
+                        "__pos_0",
+                        Some("core::result::Result<RBigInt,RBigIntError>::Ok".into()),
+                    ),
+                    ty: ValueType::Ref(None),
+                    pure: true,
+                },
+                true,
+            )
+            .expect("ok payload");
+        graph.set_return(ok_arm, Some(payload));
+        let (err_arm, _) = graph.create_block_with_arg_vars(1);
+        graph.set_return(err_arm, None);
+        graph.block_mut(m).exitswitch = Some(ExitSwitch::Value(disc));
+        graph.block_mut(m).exits = vec![
+            Link::new_mixed(
+                vec![LinkArg::Value(shell_in.clone())],
+                ok_arm,
+                Some(ExitCase::Const(ConstValue::Int(0))),
+            ),
+            Link::new_mixed(
+                vec![LinkArg::Value(shell_in)],
+                err_arm,
+                Some(ExitCase::Const(ConstValue::Int(1))),
+            ),
+        ];
+        graph.set_goto(a, m, vec![r.clone()]);
+        rewire_fallible_rbigint_call_sites(
+            &mut graph,
+            &mut [zero_div_site(
+                r,
+                ValueType::Ref(Some("RBigIntPair".into())),
+                ValueType::Ref(None),
+                pair_use,
+            )],
+            rbigint_error_llbc(),
+        )
+        .expect("projection match rewires");
+        let a = graph.startblock.0;
+        let last = graph.blocks[a].operations.last().expect("raising call");
+        assert!(
+            call_is_residual_leaf(&last.kind, "jit_bigint_divmod"),
+            "divmod residual is last in its block: {:?}",
+            last.kind
+        );
+        let exc = zerodiv_exit(&graph, a);
+        assert!(exc.last_exception.is_some());
+        assert!(exc.last_exc_value.is_some());
+        let normal = graph.blocks[a]
+            .exits
+            .iter()
+            .find(|link| link.exitcase.is_none())
+            .expect("normal exit");
+        let n = &graph.blocks[normal.target.0];
+        let e = &graph.blocks[exc.target.0];
+        assert_eq!(
+            pair_item_read_names(n),
+            [field],
+            "normal successor has exactly one {field} read"
+        );
+        assert!(
+            !n.operations.iter().any(|op| tuple_ctor_op(&op.kind)),
+            "scalar projection has no Tuple ctor"
+        );
+        assert!(
+            !e.operations.iter().any(|op| pair_item_field_read(&op.kind)),
+            "exception successor has no pair item FieldRead"
+        );
+        assert!(
+            !e.operations.iter().any(|op| tuple_ctor_op(&op.kind)),
+            "exception successor has no Tuple ctor"
+        );
+    }
+
+    #[test]
+    fn divmod_item0_projection_built_on_normal_path_only() {
+        rewire_divmod_projection_match(RbigintPairUse::Item0, "item0");
+    }
+
+    #[test]
+    fn divmod_item1_projection_built_on_normal_path_only() {
+        rewire_divmod_projection_match(RbigintPairUse::Item1, "item1");
+    }
+
+    #[test]
+    fn floor_and_mod_share_elidable_divmod_residual() {
+        let mut graph = FunctionGraph::new("floor_and_mod_same_operands");
+        let a = graph.startblock;
+        let lhs = graph
+            .push_op_var(a, OpKind::ConstInt(1), true)
+            .expect("lhs");
+        let rhs = graph
+            .push_op_var(a, OpKind::ConstInt(2), true)
+            .expect("rhs");
+        let args = crate::model::call_args(vec![lhs, rhs]);
+        let pair_ty = ValueType::Ref(Some("RBigIntPair".into()));
+        let call = |args: Vec<LinkArg>| OpKind::Call {
+            target: CallTarget::function_path([
+                "pyre_interpreter",
+                "objspace",
+                "descroperation",
+                "jit_bigint_divmod",
+            ]),
+            args,
+            result_ty: pair_ty.clone(),
+        };
+        graph
+            .push_op_var(a, call(args.clone()), true)
+            .expect("floor residual");
+        graph
+            .push_op_var(a, call(args), true)
+            .expect("mod residual");
+        graph.set_return(a, None);
+        let calls: Vec<&OpKind> = graph.blocks[a.0]
+            .operations
+            .iter()
+            .filter(|op| call_is_residual_leaf(&op.kind, "jit_bigint_divmod"))
+            .map(|op| &op.kind)
+            .collect();
+        assert_eq!(calls.len(), 2, "one residual per projection");
+        let (
+            OpKind::Call {
+                target: t0,
+                args: a0,
+                ..
+            },
+            OpKind::Call {
+                target: t1,
+                args: a1,
+                ..
+            },
+        ) = (calls[0], calls[1])
+        else {
+            panic!("expected two residual calls");
+        };
+        assert_eq!(t0, t1, "floor and mod share the elidable residual target");
+        assert_eq!(a0, a1, "floor and mod share the residual argument list");
+    }
+
+    #[test]
+    fn divmod_item0_map_err_question_fused() {
+        let (mut graph, r, mapped) = map_err_question_graph_with(
+            divmod_pair_call(),
+            CallTarget::method("map_err", Some("Result".into())),
+        );
+        let prefix_before = ops_before_residual(&graph, "jit_bigint_divmod");
+        let mut rbigint_sites = [zero_div_site(
+            r,
+            ValueType::Ref(Some("RBigIntPair".into())),
+            ValueType::Ref(None),
+            RbigintPairUse::Item0,
+        )];
+        let fused = fuse_fallible_rbigint_map_err_sites(
+            &mut graph,
+            &mut rbigint_sites,
+            &[map_err_site(mapped)],
+            rbigint_error_llbc(),
+        )
+        .expect("item0 map_err fuses");
+        assert_eq!(fused.len(), 1);
+        assert_eq!(
+            ops_before_residual(&graph, "jit_bigint_divmod"),
+            prefix_before,
+            "no op is inserted before jit_bigint_divmod"
+        );
+        assert_rbigint_map_err_fused(
+            &graph,
+            "jit_bigint_divmod",
+            crate::model::zerodivisionerror_exitcase(),
+            "ZeroDivisionError",
+            "DivisionByZero",
+        );
+        assert_site_raising_is_live_last_exception(&graph, &rbigint_sites[0]);
+        let a = graph.startblock.0;
+        let normal = graph.blocks[a]
+            .exits
+            .iter()
+            .find(|link| link.exitcase.is_none())
+            .expect("normal exit");
+        let n = &graph.blocks[normal.target.0];
+        assert_eq!(pair_item_read_names(n), ["item0"]);
+        assert!(!n.operations.iter().any(|op| tuple_ctor_op(&op.kind)));
+    }
+
+    #[test]
+    fn divmod_unwrap_or_stays_out_of_scalar_combinator_fusion() {
+        fn unwrap_or_graph() -> (FunctionGraph, Variable, Variable) {
+            let mut graph = FunctionGraph::new("divmod_unwrap_or");
+            let a = graph.startblock;
+            let default = graph
+                .push_op_var(
+                    a,
+                    OpKind::Call {
+                        target: CallTarget::synthetic_transparent_ctor("Tuple{RBigInt,RBigInt}"),
+                        args: Vec::new(),
+                        result_ty: ValueType::Ref(Some("Tuple{RBigInt,RBigInt}".into())),
+                    },
+                    true,
+                )
+                .expect("default pair");
+            let r = graph
+                .push_op_var(a, divmod_pair_call(), true)
+                .expect("jit_bigint_divmod");
+            let (u, u_args) = graph.create_block_with_arg_vars(2);
+            let w = graph
+                .push_op_var(
+                    u,
+                    OpKind::Call {
+                        target: CallTarget::method(
+                            "unwrap_or",
+                            Some("core::result::Result".into()),
+                        ),
+                        args: crate::model::call_args(vec![u_args[0].clone(), u_args[1].clone()]),
+                        result_ty: ValueType::Ref(Some("Tuple{RBigInt,RBigInt}".into())),
+                    },
+                    true,
+                )
+                .expect("unwrap_or");
+            let (c, _) = graph.create_block_with_arg_vars(1);
+            graph.set_return(c, None);
+            graph.set_goto(u, c, vec![w.clone()]);
+            graph.set_goto(a, u, vec![r.clone(), default]);
+            (graph, r, w)
+        }
+        let pair_ty = ValueType::Ref(Some("RBigIntPair".into()));
+        let tuple_ty = ValueType::Ref(Some("Tuple{RBigInt,RBigInt}".into()));
+        let (mut graph, r, w) = unwrap_or_graph();
+        let combinator = CarrierCombinatorSite {
+            result_var: w,
+            payload_ty: tuple_ty.clone(),
+            catch: CarrierCatchKind::JoinDefault,
+        };
+        let pair_site = zero_div_site(r, pair_ty.clone(), tuple_ty.clone(), RbigintPairUse::Whole);
+        assert_eq!(
+            rewire_rbigint_combinator_sites(&mut graph, &[combinator], &mut [pair_site.clone()])
+                .expect("pair combinator declines"),
+            0,
+            "recorded pair site is not scalar combinator fusion"
+        );
+        let (mut inferred, _, w2) = unwrap_or_graph();
+        let inferred_site = CarrierCombinatorSite {
+            result_var: w2,
+            payload_ty: tuple_ty.clone(),
+            catch: CarrierCatchKind::JoinDefault,
+        };
+        assert_eq!(
+            rewire_rbigint_combinator_sites(&mut inferred, &[inferred_site], &mut [])
+                .expect("inferred pair combinator declines"),
+            0,
+            "jit_bigint_divmod without a recorded site stays out of scalar fusion"
+        );
+        assert!(
+            graph.blocks.iter().any(|block| {
+                block.operations.iter().any(|op| {
+                    matches!(
+                        &op.kind,
+                        OpKind::Call { target: CallTarget::Method { name, .. }, .. }
+                            if name == "unwrap_or"
+                    )
+                })
+            }),
+            "unwrap_or remains for catch_and_rewrap"
+        );
+        rewire_fallible_rbigint_call_sites(&mut graph, &mut [pair_site], rbigint_error_llbc())
+            .expect("pair catch-and-rewrap");
+        let a = graph.startblock.0;
+        let last = graph.blocks[a].operations.last().expect("raising call");
+        match &last.kind {
+            OpKind::Call {
+                result_ty, target, ..
+            } => {
+                assert!(
+                    call_is_residual_leaf(&last.kind, "jit_bigint_divmod"),
+                    "pair residual is last in its block: {target:?}"
+                );
+                assert_eq!(
+                    result_ty, &pair_ty,
+                    "residual result stays RBigIntPair, got {result_ty:?}"
+                );
+            }
+            other => panic!("expected jit_bigint_divmod residual, got {other:?}"),
+        }
+        let exc = zerodiv_exit(&graph, a);
+        assert!(exc.last_exception.is_some());
+        assert!(exc.last_exc_value.is_some());
+        let normal = graph.blocks[a]
+            .exits
+            .iter()
+            .find(|link| link.exitcase.is_none())
+            .expect("normal exit");
+        let n = &graph.blocks[normal.target.0];
+        let e = &graph.blocks[exc.target.0];
+        assert!(
+            n.operations.iter().any(|op| pair_item_field_read(&op.kind)),
+            "normal successor FieldReads item0/item1"
+        );
+        assert!(
+            n.operations.iter().any(|op| tuple_ctor_op(&op.kind)),
+            "normal successor builds the Tuple"
+        );
+        assert!(
+            !e.operations.iter().any(|op| pair_item_field_read(&op.kind)),
+            "exception successor has no pair item FieldRead"
+        );
+        assert!(
+            !e.operations.iter().any(|op| tuple_ctor_op(&op.kind)),
+            "Tuple wrap_ty flows only on the normal link"
+        );
+    }
+
+    #[test]
+    fn divmod_pair_payload_built_on_normal_path_only() {
+        let mut graph = FunctionGraph::new("divmod_pair_match");
+        let a = graph.startblock;
+        let r = graph
+            .push_op_var(a, divmod_pair_call(), true)
+            .expect("jit_bigint_divmod");
+        let (m, m_args) = graph.create_block_with_arg_vars(1);
+        let shell_in = m_args[0].clone();
+        let disc = graph
+            .push_op_var(
+                m,
+                OpKind::FieldRead {
+                    base: shell_in.clone(),
+                    field: FieldDescriptor::new(
+                        "__discriminant",
+                        Some("core::result::Result<(RBigInt,RBigInt),RBigIntError>".into()),
+                    ),
+                    ty: ValueType::Int,
+                    pure: true,
+                },
+                true,
+            )
+            .expect("disc");
+        let (ok_arm, ok_args) = graph.create_block_with_arg_vars(1);
+        let payload = graph
+            .push_op_var(
+                ok_arm,
+                OpKind::FieldRead {
+                    base: ok_args[0].clone(),
+                    field: FieldDescriptor::new(
+                        "__pos_0",
+                        Some("core::result::Result<(RBigInt,RBigInt),RBigIntError>::Ok".into()),
+                    ),
+                    ty: ValueType::Ref(Some("Tuple{RBigInt,RBigInt}".into())),
+                    pure: true,
+                },
+                true,
+            )
+            .expect("ok payload");
+        graph.set_return(ok_arm, Some(payload));
+        let (err_arm, _) = graph.create_block_with_arg_vars(1);
+        graph.set_return(err_arm, None);
+        graph.block_mut(m).exitswitch = Some(ExitSwitch::Value(disc));
+        graph.block_mut(m).exits = vec![
+            Link::new_mixed(
+                vec![LinkArg::Value(shell_in.clone())],
+                ok_arm,
+                Some(ExitCase::Const(ConstValue::Int(0))),
+            ),
+            Link::new_mixed(
+                vec![LinkArg::Value(shell_in)],
+                err_arm,
+                Some(ExitCase::Const(ConstValue::Int(1))),
+            ),
+        ];
+        graph.set_goto(a, m, vec![r.clone()]);
+        rewire_fallible_rbigint_call_sites(
+            &mut graph,
+            &mut [zero_div_site(
+                r,
+                ValueType::Ref(Some("RBigIntPair".into())),
+                ValueType::Ref(Some("Tuple{RBigInt,RBigInt}".into())),
+                RbigintPairUse::Whole,
+            )],
+            rbigint_error_llbc(),
+        )
+        .expect("pair match rewires");
+        let a = graph.startblock.0;
+        let last = graph.blocks[a].operations.last().expect("raising call");
+        assert!(
+            call_is_residual_leaf(&last.kind, "jit_bigint_divmod"),
+            "pair residual is last in its block: {:?}",
+            last.kind
+        );
+        let exc = zerodiv_exit(&graph, a);
+        assert!(exc.last_exception.is_some());
+        assert!(exc.last_exc_value.is_some());
+        let normal = graph.blocks[a]
+            .exits
+            .iter()
+            .find(|link| link.exitcase.is_none())
+            .expect("normal exit");
+        let n = &graph.blocks[normal.target.0];
+        let e = &graph.blocks[exc.target.0];
+        assert!(
+            n.operations.iter().any(|op| pair_item_field_read(&op.kind)),
+            "normal successor FieldReads item0/item1"
+        );
+        assert!(
+            n.operations.iter().any(|op| tuple_ctor_op(&op.kind)),
+            "normal successor builds the Tuple"
+        );
+        assert!(
+            !e.operations.iter().any(|op| pair_item_field_read(&op.kind)),
+            "exception successor has no pair item FieldRead"
+        );
+        assert!(
+            !e.operations.iter().any(|op| tuple_ctor_op(&op.kind)),
+            "Tuple wrap_ty flows only on the normal link"
+        );
+    }
+
+    fn residual_result(graph: &FunctionGraph, block: usize) -> Variable {
+        graph.blocks[block]
+            .operations
+            .iter()
+            .find(|op| call_is_fallible_rbigint_residual(&op.kind))
+            .and_then(|op| op.result.clone())
+            .expect("residual result")
+    }
+
+    fn assert_site_metadata_unchanged(before: &FallibleRbigintSite, after: &FallibleRbigintSite) {
+        assert_eq!(after.kind, before.kind);
+        assert_eq!(after.call_abi_ty, before.call_abi_ty);
+        assert_eq!(after.wrap_ty, before.wrap_ty);
+        assert_eq!(after.pair_use, before.pair_use);
+        assert_eq!(after.suffix, before.suffix);
+    }
+
+    #[test]
+    fn remint_preserves_rbigint_sites_across_block_order_vs_rpo() {
+        let mut graph = FunctionGraph::new("rbigint_block_order_vs_rpo");
+        let pair_ty = ValueType::Ref(Some("RBigIntPair".into()));
+        let tuple_ty = ValueType::Ref(Some("Tuple{RBigInt,RBigInt}".into()));
+        let (pair, _) = graph.create_block_with_arg_vars(0);
+        let pair_r = graph
+            .push_op_var(pair, divmod_pair_call(), true)
+            .expect("jit_bigint_divmod");
+        let (scalar, _) = graph.create_block_with_arg_vars(0);
+        let scalar_r = graph
+            .push_op_var(scalar, toint_call(), true)
+            .expect("jit_bigint_toint");
+        let (scalar_succ, _) = graph.create_block_with_arg_vars(1);
+        let (pair_succ, _) = graph.create_block_with_arg_vars(1);
+        graph.set_goto(graph.startblock, scalar, vec![]);
+        graph.set_goto(scalar, scalar_succ, vec![scalar_r.clone()]);
+        graph.set_goto(scalar_succ, pair, vec![]);
+        graph.set_goto(pair, pair_succ, vec![pair_r.clone()]);
+        graph.set_return(pair_succ, None);
+        assert!(pair.0 < scalar.0, "pair block precedes scalar in vec order");
+
+        let pair_meta = zero_div_site(
+            pair_r.clone(),
+            pair_ty.clone(),
+            tuple_ty.clone(),
+            RbigintPairUse::Whole,
+        );
+        let scalar_meta = overflow_site(scalar_r.clone());
+        let mut sites = vec![scalar_meta.clone(), pair_meta.clone()];
+        let scalar_payload =
+            remint_call_as_payload(&mut graph, scalar.0, &scalar_r, ValueType::Int, &mut sites);
+        replace_exit_value(&mut graph, scalar.0, &scalar_r, &scalar_payload);
+        assert_eq!(sites[0].raising, residual_result(&graph, scalar.0));
+        assert_eq!(sites[1].raising, pair_r);
+        assert_site_metadata_unchanged(&scalar_meta, &sites[0]);
+        assert_site_metadata_unchanged(&pair_meta, &sites[1]);
+
+        let pair_payload =
+            remint_call_as_payload(&mut graph, pair.0, &pair_r, pair_ty.clone(), &mut sites);
+        replace_exit_value(&mut graph, pair.0, &pair_r, &pair_payload);
+        assert_eq!(sites[0].raising, residual_result(&graph, scalar.0));
+        assert_eq!(sites[1].raising, residual_result(&graph, pair.0));
+        assert_site_metadata_unchanged(&scalar_meta, &sites[0]);
+        assert_site_metadata_unchanged(&pair_meta, &sites[1]);
+
+        bind_fallible_rbigint_results(&graph, &sites).expect("strict bind after remint");
+        let mut reversed = sites.clone();
+        reversed.reverse();
+        bind_fallible_rbigint_results(&graph, &reversed)
+            .expect("strict bind ignores site-vector order");
+
+        let stale = vec![scalar_meta.clone(), pair_meta.clone()];
+        let err = bind_fallible_rbigint_results(&graph, &stale)
+            .expect_err("lost remint is an error even when residual counts match");
+        assert!(
+            err.contains("fallible rbigint result has no producer")
+                || err.contains("invalid producer for fallible rbigint result"),
+            "{err}"
+        );
+
+        rewire_fallible_rbigint_call_sites(&mut graph, &mut sites, rbigint_error_llbc())
+            .expect("typed rewire");
+        assert!(
+            matches!(
+                graph.blocks[scalar.0].exitswitch,
+                Some(ExitSwitch::LastException)
+            ),
+            "scalar producer is LastException"
+        );
+        assert!(
+            matches!(
+                graph.blocks[pair.0].exitswitch,
+                Some(ExitSwitch::LastException)
+            ),
+            "pair producer is LastException"
+        );
+        overflow_exit(&graph, scalar.0);
+        zerodiv_exit(&graph, pair.0);
+        let pair_normal = graph.blocks[pair.0]
+            .exits
+            .iter()
+            .find(|link| link.exitcase.is_none())
+            .expect("pair normal exit");
+        let pair_exc = zerodiv_exit(&graph, pair.0);
+        let n = &graph.blocks[pair_normal.target.0];
+        let e = &graph.blocks[pair_exc.target.0];
+        assert!(
+            n.operations.iter().any(|op| pair_item_field_read(&op.kind)),
+            "pair expansion only on the pair normal successor"
+        );
+        assert!(n.operations.iter().any(|op| tuple_ctor_op(&op.kind)));
+        assert!(!e.operations.iter().any(|op| pair_item_field_read(&op.kind)));
+        assert!(!e.operations.iter().any(|op| tuple_ctor_op(&op.kind)));
+        let scalar_normal = graph.blocks[scalar.0]
+            .exits
+            .iter()
+            .find(|link| link.exitcase.is_none())
+            .expect("scalar normal exit");
+        let scalar_n = &graph.blocks[scalar_normal.target.0];
+        assert!(
+            !scalar_n
+                .operations
+                .iter()
+                .any(|op| pair_item_field_read(&op.kind)),
+            "scalar normal successor has no pair expansion"
+        );
     }
 }
 
@@ -38309,6 +40748,7 @@ mod exception_sum_match_installer_tests {
             &ValueType::Int,
             &calls,
             sum,
+            &mut [],
         )
     }
 

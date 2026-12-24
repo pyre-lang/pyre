@@ -61,6 +61,7 @@ use super::model::{
 };
 use crate::flowspace::model::ConstValue;
 use crate::translator::rtyper::llannotation::lltype_to_annotation;
+use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
 use crate::translator::rtyper::rclass::OBJECTPTR;
 
 // Registry.
@@ -4062,8 +4063,6 @@ fn llstr(
     args_s: &[Option<SomeValue>],
     kwds: &HashMap<String, Option<SomeValue>>,
 ) -> Result<SomeValue, AnnotatorError> {
-    use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
-
     if !kwds.is_empty() || args_s.len() != 1 {
         return Err(AnnotatorError::new(
             "llstr() expects one positional argument",
@@ -4700,6 +4699,25 @@ mod tests {
     ) -> Result<SomeValue, AnnotatorError> {
         super::call_builtin(bk, analyser_name, args_s, kwds_s)?
             .ok_or_else(|| AnnotatorError::new("void analyser"))
+    }
+
+    #[test]
+    fn llstr_analyzer_returns_strptr() {
+        let s = SomeValue::String(SomeString::new(true, false));
+        let out = super::llstr(&bk(), &[Some(s)], &HashMap::new())
+            .expect("LLStrEntry.compute_result_annotation of SomeString");
+        assert_eq!(
+            out,
+            lltype_to_annotation(STRPTR.clone()),
+            "llstr(SomeString) annotates as SomePtr(STRPTR)"
+        );
+        let out = super::llstr(&bk(), &[Some(s_none())], &HashMap::new())
+            .expect("LLStrEntry.compute_result_annotation of s_None");
+        assert_eq!(
+            out,
+            lltype_to_annotation(STRPTR.clone()),
+            "llstr(s_None) annotates as SomePtr(STRPTR)"
+        );
     }
 
     #[test]

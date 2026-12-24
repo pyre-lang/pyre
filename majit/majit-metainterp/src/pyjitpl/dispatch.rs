@@ -497,6 +497,123 @@ fn heapcache_field_key(fielddescr: &majit_ir::DescrRef) -> Option<u32> {
     (index != u32::MAX).then_some(index)
 }
 
+/// `descr.py get_interiorfield_descr(gc_ll_descr, ARRAY, name)`: the
+/// `InteriorFieldDescr` a serialized `BhDescr::InteriorField` denotes.
+///
+/// The key is `(ARRAY, name)` over the `_cache_array` slot of the enclosing
+/// array, so a descr another producer published for that field is the one
+/// returned. An array without ARRAY identity (`type_id` 0) has no such slot:
+/// its descr is minted unkeyed, because a shared slot would alias distinct
+/// arrays.
+pub fn interiorfield_descr_ref_from_bh(descr: &crate::blackhole::BhDescr) -> majit_ir::DescrRef {
+    use crate::blackhole::BhDescr;
+
+    let BhDescr::InteriorField { array, field } = descr else {
+        panic!("interiorfield_descr_ref_from_bh: expected InteriorField, got {descr:?}");
+    };
+    let BhDescr::Array {
+        base_size,
+        itemsize,
+        len_offset,
+        type_id,
+        gc_type_id,
+        item_type,
+        is_array_of_pointers,
+        is_array_of_structs,
+        is_item_signed,
+        ei_index,
+        array_type_id,
+        interior_fields,
+        is_gc_managed,
+        load_is_acquire,
+    } = array.as_ref()
+    else {
+        panic!("BhDescr::InteriorField array slot must be BhDescr::Array, got {array:?}");
+    };
+    // `InteriorFieldDescr.__init__`: `assert arraydescr.flag == FLAG_STRUCT`.
+    assert!(
+        *is_array_of_structs,
+        "an InteriorFieldDescr's arraydescr is FLAG_STRUCT, got {array:?}"
+    );
+    let array_dyn = intern_bh_array_descr(
+        *type_id,
+        *gc_type_id,
+        *base_size,
+        *itemsize,
+        *len_offset,
+        *item_type,
+        *is_array_of_pointers,
+        *is_array_of_structs,
+        *is_item_signed,
+        *is_gc_managed,
+        *ei_index,
+        array_type_id.as_deref(),
+        *load_is_acquire,
+    );
+    let array_descr =
+        majit_ir::descr::try_downcast_arc::<majit_ir::descr::SimpleArrayDescr>(array_dyn.clone())
+            .expect("_cache_array holds SimpleArrayDescr");
+    let array_key = array_descr.cache_key();
+    if array_key == 0 {
+        let field_descr = majit_ir::descr::try_downcast_arc::<majit_ir::descr::SimpleFieldDescr>(
+            field_descr_ref_from_bh(field).1,
+        )
+        .expect("InteriorField field half is a SimpleFieldDescr");
+        let descr =
+            majit_ir::descr::SimpleInteriorFieldDescr::new(u32::MAX, array_descr, field_descr);
+        return Arc::new(descr);
+    }
+    if *ei_index != u32::MAX {
+        array_dyn.set_ei_index(*ei_index);
+    }
+    let intern = |field: &BhDescr| {
+        let BhDescr::Field { name, owner, .. } = field else {
+            panic!("BhDescr::InteriorField field slot must be BhDescr::Field, got {field:?}");
+        };
+        let field_descr = majit_ir::descr::try_downcast_arc::<majit_ir::descr::SimpleFieldDescr>(
+            field_descr_ref_from_bh(field).1,
+        )
+        .expect("_cache_field holds SimpleFieldDescr");
+        majit_ir::descr::gc_cache().lock().get_interiorfield_descr(
+            majit_ir::descr::LLType::Array(array_key),
+            majit_jitcode::jitcode::bh_field_cache_key(owner, name).to_string(),
+            String::new(),
+            array_descr.clone(),
+            field_descr,
+        )
+    };
+    // `get_array_descr` assigns `all_interiorfielddescrs` from the item
+    // STRUCT, each row's `FieldDescr` parented on that STRUCT.
+    if array_descr.get_all_interiorfielddescrs().is_none() && !interior_fields.is_empty() {
+        let rows = interior_fields
+            .iter()
+            .map(|row| {
+                let descr = intern(&BhDescr::Field {
+                    offset: row.field.offset,
+                    field_size: row.field.field_size,
+                    field_type: row.field.field_type,
+                    field_flag: row.field.field_flag,
+                    is_field_signed: row.field.is_field_signed,
+                    is_immutable: row.field.is_immutable,
+                    is_quasi_immutable: row.field.is_quasi_immutable,
+                    index_in_parent: Some(row.field.index_in_parent),
+                    parent: Some(Arc::new(row.owner.clone())),
+                    name: row.field.field_key().to_string(),
+                    owner: row.owner.owner.clone(),
+                    load_is_acquire: row.field.load_is_acquire,
+                    store_is_release: row.field.store_is_release,
+                });
+                descr.set_index(row.index);
+                descr
+            })
+            .collect();
+        majit_ir::descr::gc_cache()
+            .lock()
+            .attach_array_interiorfielddescrs(&array_dyn, rows);
+    }
+    intern(field)
+}
+
 pub fn field_descr_ref_from_bh(descr: &crate::blackhole::BhDescr) -> (usize, majit_ir::DescrRef) {
     match descr {
         crate::blackhole::BhDescr::Field {
@@ -944,158 +1061,6 @@ pub fn field_descr_ref_from_bh(descr: &crate::blackhole::BhDescr) -> (usize, maj
             }
         }
         other => panic!("getfield_gc/setfield_gc: descr is not a Field: {other:?}"),
-    }
-}
-
-/// Optimizer descr for a `BhDescr::InteriorField`.
-///
-/// `descr.py get_interiorfield_descr` composes `get_array_descr` +
-/// `get_field_descr` then `InteriorFieldDescr(arraydescr, fielddescr)`.
-/// Unique-walk `as_optimizer_descr` routes InteriorField here so
-/// `opimpl_getinteriorfield_gc_*` does not hand-decode the descr at the
-/// opcode site. `jitcode/frozen_effects.rs` InteriorField mint is the same
-/// `gc_cache.get_interiorfield_descr` cache-or-mint.
-pub fn interiorfield_descr_ref_from_bh(
-    descr: &crate::blackhole::BhDescr,
-) -> (usize, majit_ir::DescrRef) {
-    match descr {
-        crate::blackhole::BhDescr::InteriorField { array, field } => {
-            let array_arc = array_descr_arc_from_interior_bh(array);
-            let field_arc = field_descr_arc_from_interior_bh(field);
-            let type_id = match array.as_ref() {
-                crate::blackhole::BhDescr::Array { type_id, .. } => *type_id,
-                other => panic!(
-                    "getinteriorfield_gc: InteriorField array slot must be Array, got {other:?}"
-                ),
-            };
-            let name = match field.as_ref() {
-                crate::blackhole::BhDescr::Field { name, .. } => name
-                    .rsplit_once('.')
-                    .map(|(_, n)| n.to_string())
-                    .unwrap_or_else(|| name.clone()),
-                other => panic!(
-                    "getinteriorfield_gc: InteriorField field slot must be Field, got {other:?}"
-                ),
-            };
-            let ifd = if type_id != 0 {
-                majit_ir::descr::gc_cache().lock().get_interiorfield_descr(
-                    majit_ir::descr::LLType::Array(type_id),
-                    name,
-                    String::new(),
-                    array_arc,
-                    field_arc,
-                )
-            } else {
-                // No-identity outer array: a keyed cache slot would alias
-                // distinct type_id-0 arrays (`descr.py` has no merge of
-                // several ARRAYs into one interior slot).
-                Arc::new(majit_ir::descr::SimpleInteriorFieldDescr::new(
-                    u32::MAX,
-                    array_arc,
-                    field_arc,
-                )) as majit_ir::DescrRef
-            };
-            (0, ifd)
-        }
-        other => panic!("getinteriorfield_gc: descr is not an InteriorField: {other:?}"),
-    }
-}
-
-fn array_descr_arc_from_interior_bh(
-    array: &crate::blackhole::BhDescr,
-) -> std::sync::Arc<dyn majit_ir::descr::ArrayDescr> {
-    let (
-        type_id,
-        gc_type_id,
-        base_size,
-        itemsize,
-        len_offset,
-        item_type,
-        is_array_of_pointers,
-        is_array_of_structs,
-        is_item_signed,
-        is_gc_managed,
-        ei_index,
-    ) = match array {
-        crate::blackhole::BhDescr::Array {
-            type_id,
-            gc_type_id,
-            base_size,
-            itemsize,
-            len_offset,
-            item_type,
-            is_array_of_pointers,
-            is_array_of_structs,
-            is_item_signed,
-            is_gc_managed,
-            ei_index,
-            ..
-        } => (
-            *type_id,
-            *gc_type_id,
-            *base_size,
-            *itemsize,
-            *len_offset,
-            *item_type,
-            *is_array_of_pointers,
-            *is_array_of_structs,
-            *is_item_signed,
-            *is_gc_managed,
-            *ei_index,
-        ),
-        other => {
-            panic!("getinteriorfield_gc: InteriorField array slot must be Array, got {other:?}")
-        }
-    };
-    let lendescr: Option<majit_ir::DescrRef> = len_offset.map(|ofs| {
-        let d: majit_ir::DescrRef = Arc::new(majit_ir::descr::SimpleFieldDescr::new_with_name(
-            u32::MAX,
-            ofs,
-            std::mem::size_of::<usize>(),
-            majit_ir::value::Type::Int,
-            false,
-            majit_ir::descr::ArrayFlag::Signed,
-            "len".to_string(),
-            "len",
-        ));
-        d
-    });
-    let minted = majit_ir::descr::make_array_descr_from_lltype_shape(
-        if gc_type_id != 0 {
-            gc_type_id
-        } else {
-            type_id as u32
-        },
-        base_size,
-        itemsize,
-        len_offset,
-        item_type,
-        is_array_of_pointers,
-        is_array_of_structs,
-        is_item_signed,
-        is_gc_managed,
-        lendescr,
-        false,
-        ei_index,
-        Vec::new(),
-    );
-    // `descr.py InteriorFieldDescr.__init__`: `assert arraydescr.flag == FLAG_STRUCT`.
-    assert!(
-        minted.is_array_of_structs(),
-        "getinteriorfield_gc: InteriorField arraydescr must be FLAG_STRUCT"
-    );
-    minted
-}
-
-fn field_descr_arc_from_interior_bh(
-    field: &crate::blackhole::BhDescr,
-) -> std::sync::Arc<dyn majit_ir::descr::FieldDescr> {
-    let descr = field_descr_ref_from_bh(field).1;
-    match majit_ir::descr::try_downcast_arc::<majit_ir::descr::SimpleFieldDescr>(descr) {
-        Ok(simple) => simple,
-        Err(other) => panic!(
-            "getinteriorfield_gc: InteriorField field half is not a SimpleFieldDescr: {other:?}"
-        ),
     }
 }
 

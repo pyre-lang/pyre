@@ -5143,13 +5143,17 @@ pub(crate) fn helper_parent_call_live(
 }
 
 /// Capture the current inlined Python frame at a translated helper call's
-/// entry boundary, for a helper whose return is not the call's result
-/// ([`HelperReturn::Converted`] / [`HelperReturn::CalleePrologue`]). No
-/// `MIFrame` holds that conversion, so a guard inside the helper rebuilds
-/// its Python caller at the CALL and re-executes the call, while the
-/// already-paused outer frames remain below it. The caller still needs its
-/// own concrete blackhole image: without it the multi-frame conversion
-/// declines and the helper-local abort pc can escape into an outer frame's
+/// entry boundary.
+///
+/// [`HelperReturn::Converted`] / [`HelperReturn::CalleePrologue`] helpers
+/// have no `MIFrame` for the conversion (`pyframe.py execute_frame`
+/// `call_trace` is void and not the CALL's result). A guard rebuilds this
+/// Python caller at the CALL and re-executes the call.
+/// [`HelperReturn::CallResult`] numbers the helper instead
+/// (`capture_resumedata`); this frame is only the CALL-entry fallback of a
+/// numbered level (`HelperCallEntry`). The caller still needs its own
+/// concrete blackhole image: without it the multi-frame conversion declines
+/// and the helper-local abort pc can escape into an outer frame's
 /// coordinate space.
 pub(crate) fn compute_inline_helper_call_entry_frame<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
@@ -6253,6 +6257,25 @@ fn numbered_helper_sections_blocker_free<Sym: WalkSym>(
     let mut sections_have_markers = true;
     let mut ancestor_blocker = false;
     let mut trailing_blocker = false;
+    // Innermost section (`helper_innermost_resume_frame`): `resume_marker_jit_pc`.
+    // Every other helper section and every outer transparent-helper frame:
+    // CALL `next_pc` (`paused_parent_resume_pc`). `None` is a section with
+    // no resume coordinate. `_setup_return_value_*` (`blackhole.py`) writes
+    // `code[position-1]`, so a paused parent sits at that CALL `next_pc`.
+    let innermost = parent_frames.len().saturating_sub(1);
+    let section_resume_pc = |frame: &InlineParentFrame, is_innermost: bool| {
+        if is_innermost {
+            frame.resume_marker_jit_pc
+        } else {
+            crate::state::pyjitcode_for_jitcode_index(frame.jitcode_index as i32).and_then(|pjc| {
+                crate::jitcode_dispatch::residual_call::paused_parent_resume_pc(
+                    frame.call_jitcode_pc,
+                    frame.resume_marker_jit_pc,
+                    &pjc.jitcode.code,
+                )
+            })
+        }
+    };
     // `pyjitpl.py` `MetaInterp.handle_guard_failure` /
     // `capture_resumedata` numbers every live `MIFrame`;
     // `resume.py` `rebuild_from_resumedata` restores that chain;
@@ -6270,37 +6293,6 @@ fn numbered_helper_sections_blocker_free<Sym: WalkSym>(
     // remaining body still has to see a residual after a `goto_if`
     // the blackhole takes (`kwargs_dict_abort_resumes_at_the_call`).
     let exception_resume = ctx.fbw_mode.carrier_resume && has_last_exc_value;
-    // Transparent-helper ancestors below the trailing helper levels also run their continuation in the blackhole (`blackhole.py` `_resume_mainloop` runs every recorded frame), so they are checked like the trailing sections.
-    for frame in &parent_frames[..split] {
-        if !crate::state::jitcode_is_transparent_helper(frame.jitcode_index as i32) {
-            continue;
-        }
-        match frame.resume_marker_jit_pc {
-            Some(pc) => {
-                let blocked = if exception_resume {
-                    helper_resume_must_execute_reaches_blocker(
-                        frame.jitcode_index as usize,
-                        pc,
-                        None,
-                    )
-                } else {
-                    helper_resume_reaches_blocker(frame.jitcode_index as usize, pc, None)
-                };
-                if blocked {
-                    ancestor_blocker = true;
-                }
-            }
-            None => {
-                sections_have_markers = false;
-                ancestor_blocker = true;
-            }
-        }
-    }
-    let helper_section_pairs: Vec<_> = parent_frames[split..]
-        .iter()
-        .zip(helper_entry_array_lens[..trailing].iter().rev())
-        .collect();
-    let innermost_index = helper_section_pairs.len().saturating_sub(1);
     let carrier_resume = ctx.fbw_mode.carrier_resume;
     // Exception-resume non-innermost: `blackhole.py`
     // `handle_exception_in_frame` jumps to `catch_exception`; scan
@@ -6319,45 +6311,80 @@ fn numbered_helper_sections_blocker_free<Sym: WalkSym>(
     // `bhimpl_inline_call_*` (`jit_fnaddr.rs` `cpa1!`), so both
     // `goto_if_not` arms of `zip_two_tuple_first_stopped` stay
     // blocker-free without narrowing this scan to the taken arm.
-    for (i, (frame, helper_entry_array_len)) in helper_section_pairs.iter().enumerate() {
-        match frame.resume_marker_jit_pc {
+    let mut check = |frame: &InlineParentFrame,
+                     i: usize,
+                     entry_array_len: Option<usize>,
+                     trailing: bool| {
+        match section_resume_pc(frame, i == innermost) {
             Some(pc) => {
-                let blocked = if exception_resume && i != innermost_index {
-                    match helper_section_catch_target(frame.jitcode_index as i32, pc as i32) {
-                        Some(catch) => helper_resume_must_execute_reaches_blocker(
+                let blocked = if trailing {
+                    let innermost_section = i == innermost;
+                    if exception_resume && !innermost_section {
+                        match helper_section_catch_target(frame.jitcode_index as i32, pc as i32) {
+                            Some(catch) => helper_resume_must_execute_reaches_blocker(
+                                frame.jitcode_index as usize,
+                                catch,
+                                entry_array_len,
+                            ),
+                            None => false,
+                        }
+                    } else if carrier_resume {
+                        // Must-execute only at a CALL `-live-` (`bhimpl_catch_exception`
+                        // fallthrough). A type-guard `goto_if*` keeps CFG so a
+                        // residual on the other arm stays a trailing blocker
+                        // (`helper_resume_carrier_section_reaches_blocker` /
+                        // `capture_resumedata`).
+                        helper_resume_carrier_section_reaches_blocker(
                             frame.jitcode_index as usize,
-                            catch,
-                            **helper_entry_array_len,
-                        ),
-                        None => false,
+                            pc,
+                            entry_array_len,
+                        )
+                    } else {
+                        helper_resume_success_remaining_reaches_blocker(
+                            frame.jitcode_index as usize,
+                            pc,
+                            entry_array_len,
+                        )
                     }
-                } else if carrier_resume {
-                    // Must-execute only at a CALL `-live-` (`bhimpl_catch_exception`
-                    // fallthrough). A type-guard `goto_if*` keeps CFG so a
-                    // residual on the other arm stays a trailing blocker
-                    // (`helper_resume_carrier_section_reaches_blocker` /
-                    // `capture_resumedata`).
-                    helper_resume_carrier_section_reaches_blocker(
+                } else if exception_resume {
+                    helper_resume_must_execute_reaches_blocker(
                         frame.jitcode_index as usize,
                         pc,
-                        **helper_entry_array_len,
+                        entry_array_len,
                     )
                 } else {
-                    helper_resume_success_remaining_reaches_blocker(
-                        frame.jitcode_index as usize,
-                        pc,
-                        **helper_entry_array_len,
-                    )
+                    helper_resume_reaches_blocker(frame.jitcode_index as usize, pc, entry_array_len)
                 };
                 if blocked {
-                    trailing_blocker = true;
+                    if trailing {
+                        trailing_blocker = true;
+                    } else {
+                        ancestor_blocker = true;
+                    }
                 }
             }
             None => {
                 sections_have_markers = false;
-                trailing_blocker = true;
+                if trailing {
+                    trailing_blocker = true;
+                } else {
+                    ancestor_blocker = true;
+                }
             }
         }
+    };
+    // Transparent-helper ancestors below the trailing helper levels also run their continuation in the blackhole (`blackhole.py` `_resume_mainloop` runs every recorded frame), so they are checked like the trailing sections.
+    for (i, frame) in parent_frames[..split].iter().enumerate() {
+        if crate::state::jitcode_is_transparent_helper(frame.jitcode_index as i32) {
+            check(frame, i, None, false);
+        }
+    }
+    for (i, (frame, helper_entry_array_len)) in parent_frames[split..]
+        .iter()
+        .zip(helper_entry_array_lens[..trailing].iter().rev())
+        .enumerate()
+    {
+        check(frame, split + i, *helper_entry_array_len, true);
     }
     // A carrier walk already rebuilt every captured `MIFrame`
     // (`resume.py` `rebuild_from_resumedata`; `pyjitpl.py`
@@ -6527,7 +6554,7 @@ pub(crate) fn numbered_helper_guard_resume<Sym: WalkSym>(
 /// twice. A later plain guard (`after_residual_call=false`) runs
 /// [`helper_resume_reaches_blocker`] on every numbered section; refusing
 /// it after the callback has executed rewinds that Python code
-/// (`hash_w_hooked` / `eq_w_hooked`). Admission therefore requires the
+/// (`RDict::ll_keyhash_custom` / `ll_keyeq_custom`). Admission therefore requires the
 /// same scan now. The innermost section is the helper at `post_call_pc`;
 /// its remaining-body scan, and the whole-body callee summaries
 /// [`helper_resume_reaches_blocker`] consults, cover every helper the

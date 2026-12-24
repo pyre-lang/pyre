@@ -223,33 +223,51 @@ pub(crate) fn rewrite_jit_merge_point(
     let mut call_args = greens;
     call_args.extend(reds);
     let return_input = graph.block(graph.returnblock).inputargs.first().cloned();
-    // The planted call result carries PORTALFUNC.RESULT (`warmspot.py
-    // rewrite_jit_merge_point`). The kind of the return variable is
-    // Signed for every integer, so the signedness (and bool) comes from
-    // the value the return block already receives.
-    let result_ty = match return_input.as_ref().map(FunctionGraph::concretetype_of) {
-        Some(ConcreteType::Signed) => {
-            let produced = return_input
-                .as_ref()
-                .and_then(|var| producer_input_type(graph, var));
-            match produced.as_ref().map(|(ty, _)| ty) {
-                Some(ty @ (ValueType::Unsigned | ValueType::Bool)) => ty.clone(),
-                _ => ValueType::Int,
-            }
+    // `warmspot.py rewrite_jit_merge_point`: `v_result.concretetype = PORTALFUNC.RESULT`.
+    // `getkind(Unsigned) == 'int'` is the register bank only; the annotator still
+    // distinguishes `r_uint` (`binaryop.py pairtype(SomeInteger, SomeInteger).union`).
+    // The returnblock cell may already hold the getkind-canonical `Signed`
+    // (register bank), which is not PORTALFUNC.RESULT. Bool and unsigned
+    // also recover from the value the return block already receives.
+    let portal_result_ll = return_input.as_ref().and_then(Variable::concretetype);
+    let unsigned_result_token = |token: Option<&str>| {
+        token.and_then(crate::front::mir::int_result_token_kind) == Some(false)
+    };
+    let result_ty = match portal_result_ll.as_ref() {
+        Some(LowLevelType::Unsigned | LowLevelType::UnsignedLongLong) => {
+            crate::model::ValueType::Unsigned
         }
-        Some(ConcreteType::GcRef) => crate::model::ValueType::Ref(None),
-        Some(ConcreteType::Float) => crate::model::ValueType::Float,
-        Some(ConcreteType::Void) => crate::model::ValueType::Void,
-        // Pre-rtyper `returnvar` has no concretetype: `PORTALFUNC.RESULT`
-        // is then the portal's declared source result type. A fixture
-        // graph leaves `return_type` empty and returns void.
-        Some(ConcreteType::Unknown) | None => match graph.return_type.as_deref() {
-            None | Some("()") => crate::model::ValueType::Void,
-            Some("u8" | "u16" | "u32" | "u64" | "usize") => crate::model::ValueType::Unsigned,
-            Some("bool") => crate::model::ValueType::Bool,
-            Some("i8" | "i16" | "i32" | "i64" | "isize" | "char") => crate::model::ValueType::Int,
-            Some("f32" | "f64") => crate::model::ValueType::Float,
-            Some(_) => crate::model::ValueType::Ref(None),
+        _ if unsigned_result_token(graph.return_type.as_deref()) => {
+            crate::model::ValueType::Unsigned
+        }
+        _ => match return_input.as_ref().map(FunctionGraph::concretetype_of) {
+            Some(ConcreteType::Signed) => {
+                let produced = return_input
+                    .as_ref()
+                    .and_then(|var| producer_input_type(graph, var));
+                match produced.as_ref().map(|(ty, _)| ty) {
+                    Some(ty @ (ValueType::Unsigned | ValueType::Bool)) => ty.clone(),
+                    _ => crate::model::ValueType::Int,
+                }
+            }
+            Some(ConcreteType::GcRef) => crate::model::ValueType::Ref(None),
+            Some(ConcreteType::Float) => crate::model::ValueType::Float,
+            Some(ConcreteType::Void) => crate::model::ValueType::Void,
+            // Pre-rtyper `returnvar` has no concretetype: `PORTALFUNC.RESULT`
+            // is then the portal's declared source result type. A fixture
+            // graph leaves `return_type` empty and returns void.
+            Some(ConcreteType::Unknown) | None => match graph.return_type.as_deref() {
+                None | Some("()") => crate::model::ValueType::Void,
+                Some(token) if unsigned_result_token(Some(token)) => {
+                    crate::model::ValueType::Unsigned
+                }
+                Some(token) if crate::front::mir::int_result_token_kind(token) == Some(true) => {
+                    crate::model::ValueType::Int
+                }
+                Some("bool") => crate::model::ValueType::Bool,
+                Some("f32" | "f64") => crate::model::ValueType::Float,
+                Some(_) => crate::model::ValueType::Ref(None),
+            },
         },
     };
     let result = if matches!(result_ty, crate::model::ValueType::Void) {
@@ -263,7 +281,16 @@ pub(crate) fn rewrite_jit_merge_point(
             crate::model::ValueType::Float => ConcreteType::Float,
             _ => unreachable!("non-void result_ty matched above"),
         };
-        Some(graph.alloc_value_var_with_type(ty))
+        Some(if matches!(result_ty, crate::model::ValueType::Unsigned) {
+            let var = Variable::new();
+            var.set_concretetype(Some(match portal_result_ll {
+                Some(ll @ (LowLevelType::Unsigned | LowLevelType::UnsignedLongLong)) => ll,
+                _ => LowLevelType::Unsigned,
+            }));
+            var
+        } else {
+            graph.alloc_value_var_with_type(ty)
+        })
     };
     graph.block_mut(block).operations.truncate(index);
     // The ticker `continue` above `jit_merge_point` stays reachable, so
@@ -3309,5 +3336,181 @@ mod tests {
             panic!("first formal must be a seeded Input");
         };
         assert_eq!(ty, &ValueType::Unsigned);
+    }
+
+    fn rewrite_jit_merge_point_portal_fixture(unsigned_result: bool) -> FunctionGraph {
+        let (result_ll, return_token, result_vt, index_ll, index_vt) = if unsigned_result {
+            (
+                LowLevelType::Unsigned,
+                "u64",
+                ValueType::Unsigned,
+                LowLevelType::Unsigned,
+                ValueType::Unsigned,
+            )
+        } else {
+            (
+                LowLevelType::Signed,
+                "i64",
+                ValueType::Int,
+                LowLevelType::Signed,
+                ValueType::Int,
+            )
+        };
+        let mut graph = FunctionGraph::new("tuple_hash_portal").with_return_type(return_token);
+        let start = graph.startblock;
+        let acc = graph
+            .push_op_var(
+                start,
+                OpKind::Input {
+                    name: "acc".into(),
+                    ty: result_vt,
+                    class_root: None,
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        acc.set_concretetype(Some(result_ll.clone()));
+        let i = graph
+            .push_op_var(
+                start,
+                OpKind::Input {
+                    name: "i".into(),
+                    ty: index_vt.clone(),
+                    class_root: None,
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        i.set_concretetype(Some(index_ll.clone()));
+        let len = graph
+            .push_op_var(
+                start,
+                OpKind::Input {
+                    name: "len".into(),
+                    ty: index_vt,
+                    class_root: None,
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        len.set_concretetype(Some(index_ll));
+        graph.block_mut(start).inputargs = vec![acc.clone(), i.clone(), len.clone()];
+        let cmp = graph
+            .push_op_var(
+                start,
+                OpKind::BinOp {
+                    op: "lt".into(),
+                    lhs: i.clone(),
+                    rhs: len.clone(),
+                    result_ty: ValueType::Bool,
+                },
+                true,
+            )
+            .unwrap();
+        let marker = graph.create_block();
+        let early = graph.create_block();
+        graph.set_branch(start, cmp, marker, vec![], early, vec![]);
+        let receiver = graph.alloc_value_var_with_type(ConcreteType::GcRef);
+        graph.block_mut(marker).operations.push(SpaceOperation {
+            result: None,
+            kind: OpKind::Call {
+                target: crate::model::CallTarget::method(
+                    "jit_merge_point",
+                    Some("PyPyJitDriver".into()),
+                ),
+                args: crate::model::call_args(vec![receiver, acc.clone(), i, len]),
+                result_ty: ValueType::Void,
+            },
+        });
+        graph.set_return(early, Some(acc));
+        graph.block(graph.returnblock).inputargs[0].set_concretetype(Some(result_ll));
+        graph
+    }
+
+    fn injected_portal_runner_call(graph: &FunctionGraph) -> &SpaceOperation {
+        graph
+            .blocks
+            .iter()
+            .flat_map(|block| block.operations.iter())
+            .find(|op| match &op.kind {
+                OpKind::Call {
+                    target: crate::model::CallTarget::FunctionPath { segments, .. },
+                    ..
+                } => segments.as_slice() == ["portal_runner"],
+                _ => false,
+            })
+            .expect("injected portal_runner Call")
+    }
+
+    #[test]
+    fn rewrite_jit_merge_point_keeps_unsigned_portal_result() {
+        let mut graph = rewrite_jit_merge_point_portal_fixture(true);
+        let roots = ["PyPyJitDriver".to_string()];
+        rewrite_jit_merge_point(
+            &mut graph,
+            &CallPath::from_segments(["portal_runner"]),
+            0,
+            3,
+            &roots,
+        );
+        let call = injected_portal_runner_call(&graph);
+        let OpKind::Call { result_ty, .. } = &call.kind else {
+            panic!("injected op must be a Call");
+        };
+        assert_eq!(result_ty, &ValueType::Unsigned);
+        assert_eq!(
+            call.result.as_ref().and_then(Variable::concretetype),
+            Some(LowLevelType::Unsigned)
+        );
+        crate::translator::rtyper::legacy_annotator::annotate_with_bookkeeper(&graph, None);
+    }
+
+    #[test]
+    fn rewrite_jit_merge_point_u64_token_overrides_getkind_signed_returnblock() {
+        let mut graph = rewrite_jit_merge_point_portal_fixture(true);
+        graph.block(graph.returnblock).inputargs[0].set_concretetype(Some(LowLevelType::Signed));
+        rewrite_jit_merge_point(
+            &mut graph,
+            &CallPath::from_segments(["portal_runner"]),
+            0,
+            3,
+            &["PyPyJitDriver".to_string()],
+        );
+        let call = injected_portal_runner_call(&graph);
+        let OpKind::Call { result_ty, .. } = &call.kind else {
+            panic!("injected op must be a Call");
+        };
+        assert_eq!(result_ty, &ValueType::Unsigned);
+        assert_eq!(
+            call.result.as_ref().and_then(Variable::concretetype),
+            Some(LowLevelType::Unsigned),
+        );
+        crate::translator::rtyper::legacy_annotator::annotate_with_bookkeeper(&graph, None);
+    }
+
+    #[test]
+    fn rewrite_jit_merge_point_keeps_signed_portal_result() {
+        let mut graph = rewrite_jit_merge_point_portal_fixture(false);
+        let roots = ["PyPyJitDriver".to_string()];
+        rewrite_jit_merge_point(
+            &mut graph,
+            &CallPath::from_segments(["portal_runner"]),
+            0,
+            3,
+            &roots,
+        );
+        let call = injected_portal_runner_call(&graph);
+        let OpKind::Call { result_ty, .. } = &call.kind else {
+            panic!("injected op must be a Call");
+        };
+        assert_eq!(result_ty, &ValueType::Int);
+        assert_eq!(
+            call.result.as_ref().and_then(Variable::concretetype),
+            Some(LowLevelType::Signed)
+        );
+        crate::translator::rtyper::legacy_annotator::annotate_with_bookkeeper(&graph, None);
     }
 }

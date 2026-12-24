@@ -416,12 +416,37 @@ fn objectkey_unit_entries_item_ptr_is_interior_ptr() {
             spec.name,
             op_kinds(spec.graph())
         );
-        assert!(
-            !graph_calls_leaf(spec.graph(), "cast_int_to_ptr"),
-            "{} must not box the item address, ops {:?}",
-            spec.name,
-            op_kinds(spec.graph())
-        );
+        let return_ty = spec.graph().block(spec.graph().returnblock).inputargs[0]
+            .concretetype()
+            .expect("Interior return TYPE");
+        for op in spec
+            .graph()
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+        {
+            let OpKind::Call { target, args, .. } = &op.kind else {
+                continue;
+            };
+            if !target
+                .path_segments()
+                .is_some_and(|segments| segments.last().copied() == Some("cast_int_to_ptr"))
+            {
+                continue;
+            }
+            assert!(
+                matches!(args.get(1), Some(majit_translate::model::LinkArg::Const(c))
+                    if c.value == majit_translate::flowspace::model::ConstValue::Int(0)),
+                "{} may cast nullptr, never an item address: {op:?}",
+                spec.name
+            );
+            assert_eq!(
+                op.result.as_ref().and_then(|v| v.concretetype()),
+                Some(return_ty.clone()),
+                "{} null and non-null returns have the same Interior TYPE",
+                spec.name
+            );
+        }
         let has_items_field =
             spec.graph().blocks.iter().flat_map(|b| &b.operations).any(
                 |op| matches!(&op.kind, OpKind::FieldRead { field, .. } if field.name == "items"),
@@ -553,16 +578,22 @@ fn identitykey_get_slot_does_not_recast_monomorph_entry() {
             op_kinds(spec.graph())
         );
         if spec.name.contains("entries_item_ptr__spec_IdentityKey") {
+            use majit_translate::translator::rtyper::lltypesystem::lltype::{
+                LowLevelType, PtrTarget,
+            };
             assert!(
-                spec.return_class_root.as_deref().is_some_and(|root| {
-                    !root.contains('<')
-                        && !root.contains("*mut")
-                        && !root.contains("*const")
-                        && !root.contains("FixedSizeArray")
-                }),
-                "{} return_class_root is the unsuffixed DICTENTRY ITEM, got {:?}",
-                spec.name,
-                spec.return_class_root
+                spec.return_class_root.is_none(),
+                "{} Interior uses its parent ARRAY, not an ITEM class key",
+                spec.name
+            );
+            let ret = &spec.graph().block(spec.graph().returnblock).inputargs[0];
+            assert_eq!(FunctionGraph::concretetype_of(ret), ConcreteType::GcRef);
+            assert!(
+                matches!(ret.concretetype(), Some(LowLevelType::Ptr(ptr))
+                if matches!(&ptr.TO, PtrTarget::Struct(st)
+                    if st._hints.get("interior_ptr_type") == Some(&majit_translate::flowspace::model::ConstValue::Bool(true)))),
+                "{} must retain InteriorPtrRepr.lowleveltype",
+                spec.name
             );
         }
     }
@@ -946,10 +977,10 @@ fn lookup_int_strategy_is_looked_inside_from_checked() {
     );
 }
 
-/// `rordereddict.py` `fnkeyhash` for `IntDictStrategy` is `ll_hash_int`
-/// (`rint.py`). `ll_dict_hash_of` is looked inside so IntegerRepr
-/// `Hash::hash` / `Hasher::finish` / `BuildHasher::build_hasher` run
-/// from their bodies. Identity is what those bodies do.
+/// `get_ll_dict` `keyhash` (`rordereddict.py`): int keys are
+/// `ll_hash_int` (`rint.py` `intmask`), `RDictKeyHash<i64> for IntKeyHash`.
+/// Other keys look inside `ll_dict_hash_of` so `Hash::hash` /
+/// `Hasher::finish` / `BuildHasher::build_hasher` run from their bodies.
 #[test]
 fn rdict_hash_of_is_looked_inside() {
     let llbc = Llbc::load(OBJECT_LLBC).expect("load pyre-object.ullbc");
@@ -989,12 +1020,19 @@ fn rdict_hash_of_is_looked_inside() {
             f.hints
         );
     }
+    assert!(
+        hashes
+            .iter()
+            .all(|f| !f.name.contains("ll_dict_hash_of__spec_i64")),
+        "i64 keys use RDictKeyHash::keyhash / ll_hash_int, not ll_dict_hash_of; names {:?}",
+        hashes.iter().map(|f| f.name.as_str()).collect::<Vec<_>>()
+    );
     let spec = hashes
         .iter()
-        .find(|f| f.name.contains("ll_dict_hash_of__spec_i64"))
+        .find(|f| f.name.contains("ll_dict_hash_of__spec_BytesKey"))
         .unwrap_or_else(|| {
             panic!(
-                "no i64 ll_dict_hash_of spec, names {:?}",
+                "no BytesKey ll_dict_hash_of spec, names {:?}",
                 hashes.iter().map(|f| f.name.as_str()).collect::<Vec<_>>()
             )
         });
@@ -1013,26 +1051,63 @@ fn rdict_hash_of_is_looked_inside() {
         .collect();
     let leaf = |s: &[String]| s.last().cloned().unwrap_or_default();
     assert!(
-        calls.iter().any(|s| leaf(s).starts_with("write_i")),
-        "i64 Hash::hash is write_i* (`core::hash`); calls={calls:?}"
+        calls.iter().any(|s| leaf(s).contains("hash__spec_")),
+        "BytesKey Hash::hash is a specialized body, not a residual trait method; calls={calls:?}"
+    );
+    let hash_spec_leaf = calls
+        .iter()
+        .find(|s| leaf(s).contains("hash__spec_"))
+        .map(|s| leaf(s))
+        .expect("specialized Hash::hash leaf");
+    let hash_body = program
+        .functions
+        .iter()
+        .find(|f| f.name.contains(&hash_spec_leaf))
+        .unwrap_or_else(|| {
+            panic!(
+                "no graph for {hash_spec_leaf}, names {:?}",
+                program
+                    .functions
+                    .iter()
+                    .map(|f| f.name.as_str())
+                    .filter(|n| n.contains("hash"))
+                    .collect::<Vec<_>>()
+            )
+        });
+    let hash_calls: Vec<Vec<String>> = hash_body
+        .graph()
+        .blocks
+        .iter()
+        .flat_map(|b| &b.operations)
+        .filter_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } => Some(segments.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        hash_calls.iter().any(|s| leaf(s).starts_with("write")),
+        "BytesKey Hash::hash writes hasher bytes (`core::hash`); hash_calls={hash_calls:?}"
     );
     assert!(
         calls.iter().any(|s| {
             let l = leaf(s);
             l == "finish" || l.starts_with("finish__")
         }),
-        "i64 fnkeyhash must Call Hasher::finish so the hasher body runs; calls={calls:?}"
+        "BytesKey fnkeyhash must Call Hasher::finish so the hasher body runs; calls={calls:?}"
     );
     assert!(
         calls.iter().any(|s| {
             let l = leaf(s);
             l == "default" || l.contains("default") || l == "build_hasher"
         }),
-        "i64 fnkeyhash must run Default / build_hasher; calls={calls:?}"
+        "BytesKey fnkeyhash must run Default / build_hasher; calls={calls:?}"
     );
     assert!(
         !calls.iter().any(|s| s.as_slice() == ["Hash", "hash"]),
-        "i64 Hash::hash must not residualize the trait method; calls={calls:?}"
+        "BytesKey Hash::hash must not residualize the trait method; calls={calls:?}"
     );
 }
 
@@ -1279,6 +1354,63 @@ fn intkeyhasher_write_i64_is_setfield_not_raw_store() {
             graph.dump()
         );
     }
+}
+
+/// `FunctionDesc.cachedgraph` keeps the argument specialization of a
+/// Void residual. `GraphAnalyzer.analyze` must see its concrete fields,
+/// including the set table's `num_live_items` after an insertion.
+#[test]
+fn setitem_void_residual_has_a_concrete_graph() {
+    let llbc = load_llbc(OBJECT_LLBC);
+    let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
+        std::slice::from_ref(llbc),
+        HostStaticAddrs::default(),
+        &["setobject", "rordereddict", "rordereddict_entries"],
+        &["add"],
+    )
+    .expect("lower set strategy add");
+    let residuals: Vec<_> = program
+        .functions
+        .iter()
+        .filter(|f| {
+            f.name
+                .contains("ll_dict_setitem_lookup_done_trampoline__inst_")
+        })
+        .collect();
+    assert!(
+        residuals.iter().any(|f| f.name.contains("i64")),
+        "integer-set insertion needs its concrete residual graph: {:?}",
+        residuals.iter().map(|f| &f.name).collect::<Vec<_>>()
+    );
+    assert!(
+        residuals
+            .iter()
+            .all(|f| f.return_type.as_deref() == Some("()"))
+    );
+    let insertion_bodies: Vec<_> = program
+        .functions
+        .iter()
+        .filter(|f| f.name.contains("ll_dict_setitem_lookup_done_orig") && f.name.contains("i64"))
+        .collect();
+    assert!(
+        insertion_bodies.iter().any(|f| {
+            f.graph().blocks.iter().any(|block| {
+                block.operations.iter().any(|op| {
+                    matches!(
+                        &op.kind,
+                        OpKind::FieldWrite { field, .. }
+                            if field.name == "num_live_items"
+                    )
+                })
+            })
+        }),
+        "integer-set insertion must publish the num_live_items setfield for WriteAnalyzer: {}",
+        insertion_bodies
+            .iter()
+            .map(|f| format!("{}\n{}", f.name, f.graph().dump()))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
 }
 
 /// `ll_dict_setitem_lookup_done_orig` for `ObjectKey` must rtype.

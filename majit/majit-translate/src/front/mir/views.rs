@@ -5001,6 +5001,12 @@ impl<'a> Lowering<'a> {
                 "bb{mir_bb}: pair slice local {dest} from {detail}"
             )));
         };
+        // Fat-dyn dest is `{data, vtable}` without a GC owner word
+        // (`rtuple.py` `TupleRepr`; `rclass.py` `ClassRepr.getvtable`).
+        if tyref_is_fat_dyn(&dest_ty, self.llbc) {
+            self.bind_fat_dyn_pair(dest, ptr, len);
+            return Ok(());
+        }
         let ptr = if tyref_is_u8_window(&dest_ty, self.llbc)
             || tyref_is_mut_u8_slice(&dest_ty, self.llbc)
         {
@@ -5606,11 +5612,12 @@ impl<'a> Lowering<'a> {
     /// fat `&dyn Trait` / `*const dyn Trait` / `*mut dyn Trait`: an
     /// `Unsize` of a thin instance pointer whose `impl Trait for Src`
     /// vtable key resolves against `dest_ty`, a copy or `RawPtr` of a
-    /// local already bound as that pair, an `Unsize` of one (a
-    /// `VTableUpcast` keeps the same words), or a field of a registered
-    /// fat-dyn slot (`dyn_fat_field_parts`). `rclass.py` `OBJECT.typeptr`.
+    /// local already bound as that pair, a field of a registered fat-dyn
+    /// slot (`dyn_fat_field_parts`), or an `Unsize` of one (a
+    /// `VTableUpcast` keeps the same words). `rclass.py` `OBJECT.typeptr`.
     /// Charon records `Unsize(tgt, VTable(impl), extra)`; the assignment
-    /// dest names the trait, not the metadata word. An `Unsize` whose
+    /// dest names the trait, not the metadata word. A field copy into a
+    /// dest without a `len_shadow` stays one word. An `Unsize` whose
     /// vtable is unregistered stays one word.
     pub(in crate::front::mir) fn rvalue_is_dyn_fat_pair(
         &self,
@@ -5662,10 +5669,12 @@ impl<'a> Lowering<'a> {
         let (local, ty) = match &place.kind {
             PlaceKind::Local(local) => (*local as usize, &place.ty),
             PlaceKind::Projection(inner, ProjectionElem::Atom(atom)) if atom == "Deref" => {
-                let PlaceKind::Local(local) = inner.kind else {
-                    return false;
-                };
-                (local as usize, &inner.ty)
+                return self.place_is_dyn_fat_pair(inner);
+            }
+            PlaceKind::Projection(_, elem)
+                if elem.field_payload().is_some() && tyref_is_fat_dyn(&place.ty, self.llbc) =>
+            {
+                return true;
             }
             _ => return false,
         };
@@ -13497,8 +13506,11 @@ pub(in crate::front::mir) fn operand_deref_or_local(op: Option<&Operand>) -> Opt
 /// value (`rtuple.py` `TupleRepr`; `rclass.py` `ClassRepr.getvtable`).
 /// Formals, the return local, and Call dests of a registered fat-dyn
 /// trait, plus a registered `Unsize` dest, a field copy of a pair-ABI
-/// slot (and copies of those) take the pair ABI. An unregistered Unsize
-/// or unregistered fat-dyn formal stays one word.
+/// slot (and copies of those) take the pair ABI. That requirement
+/// propagates both ways through preserving copies, reborrows, and
+/// `VTableUpcast`s. A field copy outside such a pair chain stays one word
+/// (`dyn_trait_field_vtable_slot_reads_the_metadata_word`). An
+/// unregistered Unsize or unregistered fat-dyn formal stays one word.
 fn dyn_fat_pair_locals(body: &Unstructured, llbc: &Llbc) -> Vec<bool> {
     let n = body.locals.locals.len();
     let arg_count = body.locals.arg_count as usize;
@@ -13550,7 +13562,21 @@ fn dyn_fat_pair_locals(body: &Unstructured, llbc: &Llbc) -> Vec<bool> {
                     continue;
                 };
                 let dest = dest as usize;
-                if dest >= n || pair[dest] || !tyref_is_fat_dyn(&place.ty, llbc) {
+                if dest >= n || !tyref_is_fat_dyn(&place.ty, llbc) {
+                    continue;
+                }
+                // Pair ABI is a requirement as well as a value property.
+                // Propagate it backward through fat-dyn-preserving copies,
+                // reborrows and VTableUpcasts, stopping at a field origin.
+                if pair[dest] {
+                    if let Some(src) = rvalue_dyn_fat_src_local(rvalue)
+                        && src < n
+                        && !pair[src]
+                        && tyref_is_fat_dyn(&body.locals.locals[src].ty, llbc)
+                    {
+                        pair[src] = true;
+                        changed = true;
+                    }
                     continue;
                 }
                 if rvalue_copies_dyn_fat_pair(rvalue, &pair) {

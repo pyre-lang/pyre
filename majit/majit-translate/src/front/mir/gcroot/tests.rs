@@ -8493,7 +8493,7 @@ fn resolved_trait_default_uses_concrete_binder() {
         ),
         ("unresolved clause", unresolved, json!([]), None, true),
     ] {
-        let target = crate::front::clause_spec::trait_impl_method(&payload, &llbc);
+        let target = crate::front::clause_spec::trait_impl_method(&payload, None, &llbc);
         // A default is instantiated on the trait's `Self`, whose clause 0 is this impl.
         let target = target.map(|(id, generics)| {
             let self_impl = generics.pointer("/trait_refs/0/kind/TraitImpl/id");

@@ -340,7 +340,11 @@ pub enum TyShape {
     TypeVar {
         index: usize,
     },
-    /// Anything else (fn pointer, never, ...).
+    /// Function pointer (`FnPtr`). `history.py` `getkind`: an `lltype.Ptr`
+    /// whose `TO._gckind == 'raw'` is `"int"`; `Ptr(FuncType)` is raw, so
+    /// it is one int word.
+    FnPtr,
+    /// Anything else (never, TraitType, ...).
     Other,
 }
 

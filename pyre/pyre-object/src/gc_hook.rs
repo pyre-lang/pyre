@@ -348,14 +348,23 @@ pub unsafe fn rtyped_enum_from_int<T: Copy>(disc: i64) -> T {
     }
 }
 
+/// Rebuild a native value by filling its fields from a rtyped shell.
+/// RecordRepr shells do not run native Drop; the adapter moves the
+/// result into the callee (`gc_alloc_storage_box`).
+#[inline(always)]
+#[majit_macros::dont_look_inside]
+pub unsafe fn rtyped_rebuild<T>(fill: impl FnOnce(*mut T)) -> T {
+    let mut value = core::mem::MaybeUninit::<T>::uninit();
+    fill(value.as_mut_ptr());
+    unsafe { value.assume_init() }
+}
+
 /// Rebuild a Copy native value by filling its fields from a rtyped shell.
 /// `Copy` refuses Drop / owned-heap records at adapter compile time.
 #[inline(always)]
 #[majit_macros::dont_look_inside]
 pub unsafe fn rtyped_rebuild_copy<T: Copy>(fill: impl FnOnce(*mut T)) -> T {
-    let mut value = core::mem::MaybeUninit::<T>::uninit();
-    fill(value.as_mut_ptr());
-    unsafe { value.assume_init() }
+    unsafe { rtyped_rebuild(fill) }
 }
 
 // The `NoRoute` / `Failed` split is the allocator's contract, not this hook
@@ -1432,6 +1441,17 @@ pub extern "C" fn try_gc_write_barrier(obj: GCREF) {
         }
         f(obj);
     }
+}
+
+/// Source spelling of `llop.gc_writebarrier` in front of a GC store the
+/// caller performs next. Native execution runs [`try_gc_write_barrier`];
+/// jitcode is produced before the GC transform, so source translation erases
+/// this call and the backend rewrite (`rewrite.py`
+/// `handle_write_barrier_setfield` / `handle_write_barrier_setarrayitem`)
+/// supplies the barrier in front of the store.
+#[inline]
+pub fn gc_store_write_barrier(obj: GCREF) {
+    let _ = try_gc_write_barrier(obj);
 }
 
 /// Write barrier for a store into an object that may belong to the

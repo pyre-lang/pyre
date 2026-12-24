@@ -414,7 +414,7 @@ pub(in crate::front::mir) fn residual_shared_ref_arg_kind(
 /// Host publication for a residual dict key taken as the lltype word.
 ///
 /// `register_rdict_key_word_inst` binds these four FunDecl paths to
-/// `ll_dict_hash_of_word` / `ll_dict_lookup_trampoline_word` /
+/// `ll_dict_hash_of` / `ll_dict_lookup_trampoline_word` /
 /// `ll_dict_lookup_store_trampoline_word` /
 /// `ll_dict_contains_trampoline_word`, which take `K` by value
 /// (`rordereddict.py` `ll_dict_lookup` / `d.keyhash(key)`). A path
@@ -445,7 +445,7 @@ fn residual_word_key_callee(fd: &FunDecl) -> bool {
 /// pointer to a `lltype.malloc(flavor='raw')` temporary. After
 /// per-instantiation `DICTENTRY` layout the substituted `&i64` matches
 /// [`residual_shared_ref_arg_kind`] and would otherwise spill; the
-/// published `ll_dict_hash_of_word` / `ll_dict_lookup_trampoline_word`
+/// published `ll_dict_hash_of` / `ll_dict_lookup_trampoline_word`
 /// take that word. A `&mut` out-parameter still spills. A transparent
 /// GCREF wrapper (`BytesKey` / `StrKey`) is Ptr(STR), not a residual
 /// scalar word (`residual_scalar_word_descr` refuses the peel), so the
@@ -829,7 +829,7 @@ pub(in crate::front::mir) fn collect_cell_scalar_locals(
     // The callee writes through that address (`rewrite_op_raw_store`);
     // the parent must use the same Char-varsize cell (`rdtoa.py`
     // `strtod` `end_ptr`). A shared `&P` capture stays the peeled
-    // scalar (`tyref_shared_borrow_primitive_value`).
+    // scalar (`closure_env_shared_word_value`).
     for (bb_idx, block) in body.body().iter().enumerate() {
         if !forward.get(bb_idx).copied().unwrap_or(false) {
             continue;

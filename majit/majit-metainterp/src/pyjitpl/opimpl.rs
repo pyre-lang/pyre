@@ -77,6 +77,12 @@ where
         table[jitcode::insns::BC_SETARRAYITEM_GC_F as usize] = Self::opimpl_setarrayitem_gc_i;
         table[jitcode::insns::BC_SETARRAYITEM_GC_R_C as usize] = Self::opimpl_setarrayitem_gc_i;
         table[jitcode::insns::BC_SETARRAYITEM_GC_I_C as usize] = Self::opimpl_setarrayitem_gc_i;
+        table[jitcode::insns::BC_SETINTERIORFIELD_GC_I as usize] =
+            Self::opimpl_setinteriorfield_gc_any;
+        table[jitcode::insns::BC_SETINTERIORFIELD_GC_R as usize] =
+            Self::opimpl_setinteriorfield_gc_any;
+        table[jitcode::insns::BC_SETINTERIORFIELD_GC_F as usize] =
+            Self::opimpl_setinteriorfield_gc_any;
         table[jitcode::insns::BC_GETARRAYITEM_RAW_I as usize] = Self::opimpl_getarrayitem_raw_i;
         table[jitcode::insns::BC_GETARRAYITEM_RAW_F as usize] = Self::opimpl_getarrayitem_raw_f;
         table[jitcode::insns::BC_SETARRAYITEM_RAW_I as usize] = Self::opimpl_setarrayitem_raw_i;
@@ -2531,15 +2537,7 @@ where
             let dst = frame.next_reg() as usize;
             (array_reg, index_reg, descr_idx, dst)
         };
-        let descr = {
-            let frame = self.frames.current_mut();
-            let bh = frame.runtime_bh_descr(descr_idx).unwrap_or_else(|| {
-                panic!("getinteriorfield_gc: descrs[{descr_idx}] is not a BhDescr entry")
-            });
-            frame
-                .runtime_optimizer_descr(descr_idx)
-                .unwrap_or_else(|| interiorfield_descr_ref_from_bh(bh).1)
-        };
+        let descr = self.interior_field_descr(descr_idx);
         let (array_opref, array_addr) = self.read_ref_reg(ctx, array_reg);
         let (index_opref, index_value) = self.read_int_reg(ctx, index_reg);
         let descr_index = descr.index();
@@ -2742,6 +2740,98 @@ where
         // bytecode operand descr_idx.
         ctx.heapcache_setarrayitem(array_opref, index_opref, descr_index, value_opref);
         TraceAction::Continue
+    }
+
+    /// `pyjitpl.py` `_opimpl_setinteriorfield_gc_any` ->
+    /// `execute_setinteriorfield_gc` for the `i`, `r` and `f` spellings
+    /// (`ri{i,r,f}d`).
+    #[inline(never)]
+    #[allow(unused_variables)]
+    fn opimpl_setinteriorfield_gc_any(
+        &mut self,
+        ctx: &mut TraceCtx,
+        sym: &mut S,
+        _runtime: &R,
+        bytecode: u8,
+    ) -> TraceAction {
+        let (array_reg, index_reg, value_reg, descr_idx) = {
+            let frame = self.frames.current_mut();
+            let array_reg = frame.next_reg() as usize;
+            let index_reg = frame.next_reg() as usize;
+            let value_reg = frame.next_reg() as usize;
+            let descr_idx = frame.next_u16() as usize;
+            (array_reg, index_reg, value_reg, descr_idx)
+        };
+        let descr = self.interior_field_descr(descr_idx);
+        let (array_opref, array_addr) = self.read_ref_reg(ctx, array_reg);
+        let (index_opref, index_value) = self.read_int_reg(ctx, index_reg);
+        let array = majit_ir::GcRef(array_addr as usize);
+        let interior = descr
+            .as_interior_field_descr()
+            .expect("interior_field_descr checked");
+        // The store precedes the record: recording can collect, and the
+        // concrete value is not a root.
+        let value_opref = match bytecode {
+            jitcode::insns::BC_SETINTERIORFIELD_GC_I => {
+                let (opref, value) = self.read_int_reg(ctx, value_reg);
+                self.cpu
+                    .bh_setinteriorfield_gc_i(array, index_value, value, interior);
+                opref
+            }
+            jitcode::insns::BC_SETINTERIORFIELD_GC_R => {
+                let (opref, value) = self.read_ref_reg(ctx, value_reg);
+                self.cpu.bh_setinteriorfield_gc_r(
+                    array,
+                    index_value,
+                    majit_ir::GcRef(value as usize),
+                    interior,
+                );
+                opref
+            }
+            _ => {
+                let (opref, value) = self.read_float_reg(ctx, value_reg);
+                self.cpu.bh_setinteriorfield_gc_f(
+                    array,
+                    index_value,
+                    f64::from_bits(value as u64),
+                    interior,
+                );
+                opref
+            }
+        };
+        let descr_index = descr.index();
+        let args = [array_opref, index_opref, value_opref];
+        // `_record_helper` runs `heapcache.invalidate_caches` first, so a ref
+        // written into an escaped array escapes too.
+        ctx.heapcache_invalidate_caches_varargs(OpCode::SetinteriorfieldGc, None, &args);
+        ctx.execute_and_record(
+            None,
+            OpCode::SetinteriorfieldGc,
+            Some(descr),
+            &args,
+            None,
+            self.last_exception_value,
+        );
+        ctx.heapcache_setarrayitem(array_opref, index_opref, descr_index, value_opref);
+        TraceAction::Continue
+    }
+
+    /// The `InteriorFieldDescr` of a `d` operand (`descr.py`
+    /// `unpack_interiorfielddescr` asserts the class).
+    fn interior_field_descr(&mut self, descr_idx: usize) -> majit_ir::DescrRef {
+        let frame = self.frames.current_mut();
+        if let Some(descr) = frame.runtime_optimizer_descr(descr_idx) {
+            return descr;
+        }
+        match frame.runtime_bh_descr(descr_idx) {
+            Some(bh @ crate::blackhole::BhDescr::InteriorField { .. }) => {
+                interiorfield_descr_ref_from_bh(bh)
+            }
+            other => panic!(
+                "descrs[{descr_idx}] of {} is not an InteriorFieldDescr: {other:?}",
+                frame.jitcode.name()
+            ),
+        }
     }
 
     /// `pyjitpl.py` `opimpl_getarrayitem_raw_i`:

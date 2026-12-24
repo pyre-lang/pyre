@@ -608,12 +608,20 @@ pub(crate) fn program_struct_layouts(
             continue;
         }
         let exact = exact_layouts.get(&sid);
+        let probe = if exact.is_some_and(|layout| !layout.field_offsets.is_empty()) {
+            None
+        } else {
+            crate::codeobject_layout::exact_layout_for(struct_name)
+        };
         if exact.is_some_and(|layout| !layout.field_offsets.is_empty()) && rows.is_empty() {
             continue;
         }
-        let layout = match exact {
-            Some(exact) if !exact.field_offsets.is_empty() => {
+        let layout = match (exact, probe.as_ref()) {
+            (Some(exact), _) if !exact.field_offsets.is_empty() => {
                 provider.get_struct_layout_exact(struct_name, &exact.field_offsets, exact.size)
+            }
+            (_, Some(probe)) => {
+                provider.get_struct_layout_exact(struct_name, &probe.field_offsets, probe.size)
             }
             _ => provider.get_struct_layout(struct_name),
         };
@@ -623,7 +631,7 @@ pub(crate) fn program_struct_layouts(
         out.push(ProgramStructLayout {
             spelling: struct_name.clone(),
             sid,
-            exact: exact.cloned(),
+            exact: exact.cloned().or(probe),
             layout,
         });
     }

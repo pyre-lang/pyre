@@ -12,7 +12,10 @@
 use crate::front::semantic::{ExactFieldMap, ExactLayout};
 
 pub fn exact_layout_for(canonical_name: &str) -> Option<ExactLayout> {
-    if canonical_name != "bytecode::CodeObject" {
+    // `descr.py get_field_descr` / `llmemory.offsetof` read the real
+    // STRUCT. A generic instantiation (`CodeObject<ConstantData>`) is
+    // that same host layout; the bare leaf is not this type.
+    if majit_ir::descr::strip_generic_args(canonical_name).as_ref() != "bytecode::CodeObject" {
         return None;
     }
     let word = crate::layout::target_word_size();
@@ -184,5 +187,14 @@ mod tests {
     fn other_structs_are_not_this_probe() {
         assert!(exact_layout_for("CodeObject").is_none());
         assert!(exact_layout_for("bytecode::CodeFlags").is_none());
+        let instantiated = exact_layout_for("bytecode::CodeObject<ConstantData>")
+            .expect("instantiation is the probed STRUCT");
+        let template = exact_layout_for("bytecode::CodeObject").expect("template");
+        assert_eq!(instantiated.size, template.size);
+        assert_eq!(
+            instantiated.field_offsets["localspluskinds"],
+            template.field_offsets["localspluskinds"]
+        );
+        assert!(exact_layout_for("CodeObject<ConstantData>").is_none());
     }
 }

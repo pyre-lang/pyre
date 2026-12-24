@@ -150,11 +150,14 @@ pub fn jit_exc_class_raw() -> i64 {
     JIT_EXC_TYPE.load(Ordering::Relaxed)
 }
 
-/// `_store_and_reset_exception` (x86/assembler.py, 1847-1848) parity:
-/// read `pos_exc_value` and zero the global.  Not `grab_exc_value`, which
-/// reads `jf_guard_exc` off the deadframe and does not write.
+/// `_store_and_reset_exception` (x86/assembler.py) parity: read
+/// `pos_exc_value` and zero `pos_exception` together with `pos_exc_value`.
+/// Not `grab_exc_value`, which reads `jf_guard_exc` off the deadframe and
+/// does not write.
 pub fn jit_exc_value_raw() -> i64 {
-    JIT_EXC_VALUE.swap(0, Ordering::Relaxed)
+    let value = JIT_EXC_VALUE.swap(0, Ordering::Relaxed);
+    JIT_EXC_TYPE.store(0, Ordering::Relaxed);
+    value
 }
 
 /// Non-destructive read of `JIT_EXC_VALUE` for the GC root walker (unlike
@@ -1053,10 +1056,12 @@ mod tests {
         assert!(jit_exc_is_pending());
         assert_eq!(jit_exc_class_raw(), fake_type);
 
-        // value_raw returns and clears.
+        // value_raw returns and clears both cells.
         let val = jit_exc_value_raw();
         assert_eq!(val, fake_obj.as_ptr() as i64);
         assert!(!jit_exc_is_pending());
+        assert_eq!(jit_exc_class_raw(), 0);
+        assert_eq!(jit_exc_value_peek(), 0);
 
         jit_exc_clear();
     }

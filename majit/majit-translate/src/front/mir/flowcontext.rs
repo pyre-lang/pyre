@@ -697,16 +697,16 @@ pub(in crate::front::mir) struct Lowering<'a> {
     /// per-instantiation `<…>` suffix (Ref-shaped payloads only) keying
     /// the rebuilt `Ok`/`Err` shells' ClassDef per instantiation.
     pub(in crate::front::mir) result_exc_call_results: Vec<crate::front::result_exc::ResultExcCall>,
-    /// Result `Variable`s of `RBigInt::toint` / `i64::try_from(&RBigInt)`
-    /// intercepts retargeted to `jit_bigint_toint`. The OverflowError rewrite
-    /// (`front::result_exc`) stamps `LastException` after the body lowers.
-    /// Same record as [`Self::result_exc_call_results`] so the rebuilt
-    /// `Result<_, RBigIntError>` shells carry the instantiation STRUCTs.
-    /// `RBigIntError` is not an [`crate::ErrorCarrierSpec`].
-    pub(in crate::front::mir) toint_call_results: Vec<crate::front::result_exc::ResultExcCall>,
-    /// `Result<T, RBigIntError>::unwrap_or` sites fused onto the toint call's
-    /// OverflowError catch (`CarrierCatchKind::JoinDefault`).
-    pub(in crate::front::mir) toint_combinator_sites:
+    /// Fallible rbigint residual sites (`jit_bigint_toint` OverflowError,
+    /// division ZeroDivisionError). The rewrite (`front::result_exc`) stamps
+    /// `LastException` after the body lowers. Sibling of
+    /// [`Self::result_exc_call_results`]; `RBigIntError` is not an
+    /// [`crate::ErrorCarrierSpec`].
+    pub(in crate::front::mir) fallible_rbigint_sites:
+        Vec<crate::front::result_exc::FallibleRbigintSite>,
+    /// `Result<T, RBigIntError>::unwrap_or` sites fused onto the recorded
+    /// rbigint residual's typed catch (`CarrierCatchKind::JoinDefault`).
+    pub(in crate::front::mir) rbigint_combinator_sites:
         Vec<crate::front::result_exc::CarrierCombinatorSite>,
     /// Foreign `Option::ok_or_else(opt, closure)` results consumed immediately
     /// by `?`, recorded for the combined value-or-exception rewrite in
@@ -1241,6 +1241,7 @@ pub(in crate::front::mir) fn pygraph_initial_block(
                     )
                     .or_else(|| tyref_raw_ptr_to_str_family_spelling(&local.ty, llbc))
                     .or_else(|| tyref_raw_ptr_to_classed_instance_spelling(&local.ty, llbc))
+                    .or_else(|| tyref_generic_callable_bound_root(&local.ty, llbc, generics))
                     .or_else(|| {
                         tyref_ref_param_class_root(
                             param_ty,
@@ -1302,6 +1303,7 @@ pub(in crate::front::mir) fn pygraph_initial_block(
                     })
                     .or_else(|| tyref_raw_ptr_to_str_family_spelling(&local.ty, llbc))
                     .or_else(|| tyref_raw_ptr_to_classed_instance_spelling(&local.ty, llbc))
+                    .or_else(|| tyref_generic_callable_bound_root(&local.ty, llbc, generics))
                     .or_else(|| tyref_char_class_root(&local.ty, llbc))
                     .or_else(|| tyref_fn_ptr_input_class_root(&local.ty, llbc))
                     .or_else(|| tyref_rust_vec_class_root(&local.ty, llbc))
@@ -2408,6 +2410,7 @@ impl<'a> Lowering<'a> {
                     )
                     .or_else(|| tyref_raw_ptr_to_str_family_spelling(&local.ty, llbc))
                     .or_else(|| tyref_raw_ptr_to_classed_instance_spelling(&local.ty, llbc))
+                    .or_else(|| tyref_generic_callable_bound_root(&local.ty, llbc, generics))
                     .or_else(|| {
                         tyref_ref_param_class_root(
                             param_ty,
@@ -2453,6 +2456,7 @@ impl<'a> Lowering<'a> {
                         })
                         .or_else(|| tyref_raw_ptr_to_str_family_spelling(&local.ty, llbc))
                         .or_else(|| tyref_raw_ptr_to_classed_instance_spelling(&local.ty, llbc))
+                        .or_else(|| tyref_generic_callable_bound_root(&local.ty, llbc, generics))
                         .or_else(|| tyref_char_class_root(&local.ty, llbc))
                         .or_else(|| tyref_fn_ptr_input_class_root(&local.ty, llbc))
                         .or_else(|| tyref_rust_vec_class_root(&local.ty, llbc))
@@ -3163,8 +3167,8 @@ impl<'a> Lowering<'a> {
             native_vec_windows: Vec::new(),
             native_vec_window_locals: Vec::new(),
             result_exc_call_results: Vec::new(),
-            toint_call_results: Vec::new(),
-            toint_combinator_sites: Vec::new(),
+            fallible_rbigint_sites: Vec::new(),
+            rbigint_combinator_sites: Vec::new(),
             option_ok_or_else_try_sites: Vec::new(),
             carrier_combinator_sites: Vec::new(),
             result_map_err_sites: Vec::new(),
@@ -5323,6 +5327,9 @@ impl<'a> Lowering<'a> {
                         .map(|n| n as usize);
                     let tuple_item_is_cell =
                         field_idx.is_some_and(|i| self.tuple_place_cell_fields(inner).contains(i));
+                    // A remaining-pointer payload is `InteriorPtrRepr`
+                    // (`rptr.py` `InteriorPtrRepr.__init__`), not a cell;
+                    // same as `tyref_option_gc_mut_ref_cell_root`.
                     if tuple_item_is_cell
                         && tyref_gc_mut_ref_cell_root(
                             &src.ty,
@@ -5333,6 +5340,7 @@ impl<'a> Lowering<'a> {
                             self.struct_fields,
                         )
                         .is_some()
+                        && !tyref_remaining_mut_pointer_slot(&src.ty, self.llbc)
                     {
                         self.gc_mut_ref_params.insert(dest_local);
                     } else if tyref_option_gc_mut_ref_cell_root(

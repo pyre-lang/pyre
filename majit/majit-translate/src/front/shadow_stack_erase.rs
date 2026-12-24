@@ -106,6 +106,10 @@ enum Leaf {
     ItemsPush,
     /// `RootedItems::assert_owns_the_top`: a void debug check.
     ItemsNop,
+    /// `pin_root_if_owned`: ownership test plus pin, the conditional root
+    /// push of `framework.py` `push_roots`. Erased whole, like a pin the
+    /// enclosing bracket's close discards.
+    PinIfOwned,
     /// `RootedItems::len`: the modeled container length (`rlist.py` `ll_length`).
     ItemsLen,
     /// `RootedItems::is_empty`: `len == 0` (`RootedItems::is_empty`).
@@ -327,6 +331,7 @@ fn classify_call(
             return Some((Leaf::Close, true));
         }
         "pin_root" => Leaf::Pin,
+        "pin_root_if_owned" => Leaf::PinIfOwned,
         "pin_roots" | "publish_roots" => Leaf::Publish,
         "normalize_roots" => Leaf::Normalize,
         "normalize_roots_moved" => Leaf::NormalizeMoved,
@@ -5180,7 +5185,7 @@ fn run_erase_walk(cx: &mut EraseWalk<'_>) -> Result<(), Refusal> {
                             ));
                         }
                     }
-                    Leaf::Normalize | Leaf::ItemsNop => {}
+                    Leaf::Normalize | Leaf::ItemsNop | Leaf::PinIfOwned => {}
                     Leaf::NormalizeMoved => {
                         if cx.emit() {
                             let ty = dest_json["ty"].clone();
@@ -7360,6 +7365,7 @@ fn independent_leaf_plan(body: &Unstructured, llbc: &Llbc, in_flight: &[u64]) ->
             | Leaf::Base
             | Leaf::Len
             | Leaf::Pin
+            | Leaf::PinIfOwned
             | Leaf::Publish
             | Leaf::Normalize
             | Leaf::NormalizeMoved
@@ -9228,6 +9234,7 @@ fn stack_walk(
                             Leaf::Normalize
                             | Leaf::NormalizeMoved
                             | Leaf::ItemsNop
+                            | Leaf::PinIfOwned
                             | Leaf::ItemsLen
                             | Leaf::ItemsIsEmpty
                             | Leaf::CacheSlot
@@ -10673,6 +10680,54 @@ mod tests {
             is_neutral(&body, &llbc),
             "open, pin, close on every path must be depth-neutral"
         );
+    }
+
+    /// `pin_root_if_owned` is the ownership-test-plus-pin leaf. Erase
+    /// drops the whole call; the enclosing bracket's close discards it.
+    #[test]
+    fn pin_root_if_owned_call_is_erased() {
+        let file = json!({
+            "charon_version": "t",
+            "has_errors": false,
+            "translated": {
+                "crate_name": "c",
+                "type_decls": [frame_anchor_type_decl(), root_scope_type_decl()],
+                "fun_decls": [
+                    null,
+                    opaque_fun(1, &["pyre_object", "gc_roots", "push_roots"], json!("Opaque")),
+                    opaque_fun(2, &["pyre_object", "gc_roots", "pin_root_if_owned"], json!("Opaque")),
+                    opaque_fun(3, &["other", "subject"], json!("Opaque"))
+                ]
+            }
+        });
+        let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc");
+        llbc.mark_stack_sensitive_fns_complete();
+        let body = body_of(
+            3,
+            vec![
+                bb(call_fun(1, vec![], 1, 1)),
+                bb(call_fun(2, vec![json!({"Read": place(0)})], 2, 2)),
+                bb(drop_local(1, 3)),
+                bb(json!("Return")),
+            ],
+        );
+        let fd = llbc.fn_by_id(3).expect("subject");
+        let erased = match erase_shadow_stack(fd, &body, &llbc) {
+            Ok(Some(erased)) => erased,
+            Ok(None) => panic!("expected accepted erase, got no bracket"),
+            Err(reason) => panic!("expected accepted erase, got {reason}"),
+        };
+        for block in erased.body() {
+            let Ok(TermKind::Call { call, .. }) = block.term_ref(&llbc) else {
+                continue;
+            };
+            if callee_path(call, &llbc)
+                .as_deref()
+                .is_some_and(|p| p.rsplit("::").next() == Some("pin_root_if_owned"))
+            {
+                panic!("pin_root_if_owned survived erase");
+            }
+        }
     }
 
     fn stack_ops_llbc_with_callee() -> Llbc {

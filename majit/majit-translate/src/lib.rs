@@ -2743,7 +2743,11 @@ fn ty_shape_from_json_with_gc(
     if obj.contains_key("DynTrait") {
         return pipeline::TyShape::Dyn;
     }
-    if obj.contains_key("FnPtr") || obj.contains_key("TraitType") {
+    if obj.contains_key("FnPtr") {
+        // `history.py` `getkind`: raw `Ptr(FuncType)` is `"int"`.
+        return pipeline::TyShape::FnPtr;
+    }
+    if obj.contains_key("TraitType") {
         return pipeline::TyShape::Other;
     }
     if let Some(var) = obj.get("TypeVar") {
@@ -2929,8 +2933,13 @@ fn is_identity_borrow_primitive_scalar(arg: &str) -> bool {
 
 /// Rewrite a sized `&TypeVar` / `&mut TypeVar` to [`TyShape::BorrowedScalarAdt`]
 /// when `instance_args[i]` is an identity-lowered ADT or primitive scalar,
-/// and mark `TypeVar` / `&TypeVar` formals instantiated with a fat-layout ADT
-/// as `unsized_pointee_field: true` so `ty_has_fat_native_layout` rejects them.
+/// mark `TypeVar` / `&TypeVar` formals instantiated with a fat-layout ADT
+/// as `unsized_pointee_field: true` so `ty_has_fat_native_layout` rejects them,
+/// and substitute a by-value `TypeVar` whose instance arg is a generic ADT
+/// (`RDict<…>`) so a residual `__inst_` graph can plan an adapter
+/// (`getfunctionptr(graph)`). A leaf instance (`String`, `&str`) is `impl
+/// Trait` monomorphization: the source item has no type parameters, so a
+/// turbofish would be E0107.
 /// Bound[0, i] is the Instantiated `generics.types` index (`substituted_signature`).
 fn specialize_identity_borrow_typevars(
     decl: &mut pipeline::SymbolicTargetDecl,
@@ -2985,6 +2994,12 @@ fn specialize_identity_borrow_typevars(
                         args: Vec::new(),
                         unsized_pointee_field: true,
                     };
+                } else {
+                    let spelled =
+                        crate::codewriter::fnaddr_publication::ty_shape_from_instance_arg(arg);
+                    if matches!(&spelled, pipeline::TyShape::Adt { args, .. } if !args.is_empty()) {
+                        *input = spelled;
+                    }
                 }
             }
             _ => {}
@@ -3664,6 +3679,21 @@ mod ty_shape_tests {
 
     fn path_adt(path: &str, args: Vec<Value>) -> Value {
         json!({"Adt": {"id": {"Path": path}, "generics": {"types": args}}})
+    }
+
+    #[test]
+    fn ty_shape_from_json_fn_ptr_is_fnptr() {
+        assert!(matches!(
+            shape_of(json!({"FnPtr": {"inputs": [], "output": {"Tuple": []}}})),
+            TyShape::FnPtr
+        ));
+        assert!(matches!(
+            shape_of(json!({"FnPtr": {"skip_binder": {
+                "inputs": [],
+                "output": {"Tuple": []}
+            }}})),
+            TyShape::FnPtr
+        ));
     }
 
     #[test]
@@ -4473,6 +4503,87 @@ mod ty_shape_tests {
             crate::codewriter::fnaddr_publication::ty_has_fat_native_layout(
                 &fat_ref_decl.inputs[0]
             )
+        );
+    }
+
+    #[test]
+    fn specialize_by_value_typevar_substitutes_instance_arg() {
+        let mut decl = crate::pipeline::SymbolicTargetDecl {
+            public: true,
+            is_local: true,
+            is_generic: true,
+            is_method: false,
+            is_unsafe: false,
+            inputs: vec![
+                TyShape::TypeVar { index: 0 },
+                TyShape::Int {
+                    signed: false,
+                    bits: 32,
+                    pointer_sized: false,
+                },
+            ],
+            inputs_copy: vec![false, true],
+            output: TyShape::Other,
+            impl_self_ty: None,
+            impl_trait: None,
+            impl_type_argc: 0,
+            owner_source_file: None,
+            owner_module_path: None,
+            leaves_caller_roots: false,
+            registered_external: false,
+            registered_external_owner: None,
+        };
+        let instance_args = [
+            "pyre_object::rordereddict::RDict<pyre_object::dictmultiobject::ObjectKey,(),pyre_object::dictmultiobject::ObjectKeyBuildHasher>"
+                .to_string(),
+        ];
+        let empty = std::collections::BTreeSet::new();
+        super::specialize_identity_borrow_typevars(&mut decl, &instance_args, 1, &empty, &empty);
+        match &decl.inputs[0] {
+            TyShape::Adt { path, args, .. } => {
+                assert_eq!(path, "pyre_object::rordereddict::RDict");
+                assert_eq!(args.len(), 3, "{args:?}");
+                assert!(matches!(args[1], TyShape::Unit), "{args:?}");
+            }
+            other => panic!("by-value TypeVar must specialize: {other:?}"),
+        }
+        assert!(matches!(
+            decl.inputs[1],
+            TyShape::Int {
+                signed: false,
+                bits: 32,
+                pointer_sized: false,
+            }
+        ));
+    }
+
+    #[test]
+    fn specialize_by_value_typevar_keeps_leaf_impl_trait_instance() {
+        let mut decl = crate::pipeline::SymbolicTargetDecl {
+            public: true,
+            is_local: true,
+            is_generic: true,
+            is_method: true,
+            is_unsafe: false,
+            inputs: vec![TyShape::TypeVar { index: 0 }],
+            inputs_copy: vec![false],
+            output: TyShape::Other,
+            impl_self_ty: None,
+            impl_trait: None,
+            impl_type_argc: 0,
+            owner_source_file: None,
+            owner_module_path: None,
+            leaves_caller_roots: false,
+            registered_external: false,
+            registered_external_owner: None,
+        };
+        let instance_args = ["alloc::string::String".to_string()];
+        let empty = std::collections::BTreeSet::new();
+        super::specialize_identity_borrow_typevars(&mut decl, &instance_args, 1, &empty, &empty);
+        assert!(
+            matches!(decl.inputs[0], TyShape::TypeVar { index: 0 }),
+            "leaf impl-Trait instance must stay TypeVar: {:?}",
+            decl.inputs[0]
         );
     }
 

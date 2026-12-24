@@ -494,6 +494,12 @@ const REVIEWED_UNROLL_SAFE: &[(&str, &str)] = &[
         "tupleobject.py _descr_contains_unroll_safe",
     ),
     ("_descr_hash_unroll", "tupleobject.py _descr_hash_unroll"),
+    // Evidence: check.py synthetic-only cranelift and dynasm green at this
+    // branch, `fbw_rolled_back_with_effects` 0 on every fixture.
+    (
+        "_descr_hash_unroll_w",
+        "tupleobject.py _descr_hash_unroll (space.hash_w arm)",
+    ),
     (
         "_orig_tuple_descr_eq",
         "tupleobject.py _descr_eq look_inside_iff(_unroll_condition_cmp)",

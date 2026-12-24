@@ -576,6 +576,15 @@ fn real_main() {
                     "opcode_ops",
                     "compare_value_from_tag",
                 ]),
+                // BOOL / POP_JUMP_IF_* truth residual `bh_truth_fn`. The
+                // descent looks the body up by this graph key
+                // (`specialize.rs try_walker_orthodox_truth`,
+                // `descroperation.py is_true`).
+                majit_translate::CallPath::from_segments([
+                    "pyre_interpreter",
+                    "opcode_ops",
+                    "truth_value",
+                ]),
                 // BINARY_SLICE residual `bh_binary_slice_fn`. The portal
                 // never calls this split, so the descent looks the body up
                 // by this graph key (`specialize.rs

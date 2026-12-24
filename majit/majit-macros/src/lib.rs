@@ -1171,6 +1171,12 @@ fn helper_call_kind_for_type(ty: &Type) -> HelperCallKind {
     if is_unit_type(ty) {
         return HelperCallKind::Void;
     }
+    // `history.py` `getkind`: an `lltype.Ptr` whose `TO._gckind == 'raw'`
+    // is `"int"`; a function pointer `Ptr(FuncType)` is raw, so it is one
+    // int word.
+    if matches!(ty, Type::BareFn(_)) {
+        return HelperCallKind::Int;
+    }
     if vec_one_word_item(ty).is_some() {
         return HelperCallKind::Int;
     }
@@ -1254,6 +1260,11 @@ fn helper_arg_from_i64(arg_ident: &Ident, ty: &Type) -> Option<proc_macro2::Toke
     }
     if is_raw_pointer_type(ty) {
         return Some(quote! { ((#arg_ident) as usize) as #ty });
+    }
+    if matches!(ty, Type::BareFn(_)) {
+        return Some(
+            quote! { unsafe { ::core::mem::transmute::<usize, #ty>((#arg_ident) as usize) } },
+        );
     }
     if is_shared_rstr_ref(ty)
         && let Type::Reference(reference) = ty
@@ -2248,6 +2259,9 @@ fn helper_return_to_i64(
             let __majit_owned: #ty = #value;
             ::majit_rlib::lltypesystem::rffi::write_raw_owned_header(__majit_owned) as i64
         }});
+    }
+    if matches!(ty, Type::BareFn(_)) {
+        return Some(quote! { (#value) as usize as i64 });
     }
     if is_gc_ref_type(ty)
         || is_raw_pointer_type(ty)
@@ -6172,13 +6186,59 @@ mod tests {
         assert_eq!(skip("fn f(o: PyObjectRef) -> PyError { todo!() }"), None);
         assert_eq!(
             skip("fn f(o: PyObjectRef, p: fn(PyObjectRef) -> i64) -> i64 { 0 }"),
-            Some(HelperFnAddrSkip::Other)
+            None
         );
         assert_eq!(skip("fn f() -> Option<PyError> { None }"), None);
         assert_eq!(
             skip("fn f(frame: &mut PyFrame) -> Option<PyError> { None }"),
             None
         );
+        assert_eq!(
+            skip("fn f() -> unsafe fn(PyObjectRef, PyObjectRef) -> bool { loop {} }"),
+            None
+        );
+        assert_eq!(skip("fn f() -> fn(PyObjectRef) -> i64 { loop {} }"), None);
+    }
+
+    #[test]
+    fn helper_call_kind_for_bare_fn_is_int() {
+        fn kind_of(src: &str) -> HelperCallKind {
+            let func = parse_fn(src);
+            let ReturnType::Type(_, ty) = &func.sig.output else {
+                panic!("expected a return type");
+            };
+            helper_call_kind_for_type(ty)
+        }
+        assert_eq!(
+            kind_of("fn f() -> unsafe fn(PyObjectRef, PyObjectRef) -> bool { loop {} }"),
+            HelperCallKind::Int
+        );
+        assert_eq!(
+            kind_of("fn f() -> fn(PyObjectRef) -> i64 { loop {} }"),
+            HelperCallKind::Int
+        );
+        assert_eq!(
+            kind_of("fn f() -> ObjectKeyEqFn { loop {} }"),
+            HelperCallKind::Unsupported
+        );
+        let func = parse_fn("fn f() -> unsafe fn(PyObjectRef, PyObjectRef) -> bool { loop {} }");
+        assert_eq!(trampoline_abi_string(&func, &[]), ">w");
+        let (_, _, tokens) = emit_helper_call_target_fn(&func, true, None, "elidable", &[], false)
+            .expect("emit")
+            .expect("fn-pointer word adapter");
+        let text = tokens.to_string();
+        assert!(
+            text.contains("fn __majit_call_target_f () -> i64"),
+            "{text}"
+        );
+        assert!(text.contains("as usize"), "{text}");
+        let arg_fn = parse_fn("fn g(p: fn(i64) -> bool) -> i64 { 0 }");
+        let (_, _, arg_tokens) =
+            emit_helper_call_target_fn(&arg_fn, true, None, "dont_look_inside", &[], false)
+                .expect("emit")
+                .expect("fn-pointer argument adapter");
+        let arg_text = arg_tokens.to_string();
+        assert!(arg_text.contains("transmute"), "{arg_text}");
     }
 
     #[test]

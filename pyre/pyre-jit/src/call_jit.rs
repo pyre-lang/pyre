@@ -97,10 +97,9 @@ fn refresh_host_vable_frame(
     );
 }
 
-// warmspot.py:449 portal result_type == REF: FINISH always boxes via
-// wrapint, so the force/resume paths always receive a boxed Ref.
-// FinishProtocol and normalize_direct_finish_result removed — they
-// were dead code since result_type is always Type::Ref.
+// warmspot.py `jd.result_type = getkind(portal.getreturnvar().concretetype)[0]`.
+// The bytecode portal is Ref; `hash_driver` / `_do_extend_jitdriver` are Int.
+// CALL_ASSEMBLER blackhole results follow that driver's `handle_jitexception`.
 
 #[inline]
 pub(crate) fn recursive_force_cache_safe(callable: PyObjectRef) -> bool {
@@ -251,6 +250,38 @@ mod tests {
             super::novable_finish_concrete(None),
             pyre_jit_trace::state::ConcreteValue::Null
         ));
+    }
+
+    #[test]
+    fn handle_blackhole_result_int_portal_returns_unboxed_int() {
+        // `warmspot.py handle_jitexception` `result_kind == 'int'` returns
+        // `e.result` unboxed. A bytecode-portal reader would `w_int_new`.
+        fn int_hook(
+            exc: &majit_metainterp::jitexc::JitException,
+        ) -> Result<
+            (majit_metainterp::blackhole::BhReturnType, i64),
+            majit_metainterp::blackhole::PortalRunnerFailure,
+        > {
+            match exc {
+                majit_metainterp::jitexc::JitException::DoneWithThisFrameInt(v) => {
+                    Ok((majit_metainterp::blackhole::BhReturnType::Int, *v))
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert_eq!(
+            super::handle_non_bytecode_blackhole_result(
+                super::BlackholeResult::DoneWithThisFrameInt(12345),
+                int_hook,
+            ),
+            Some(12345),
+        );
+        // Same `result_kind == 'int'` word through the CALL_ASSEMBLER
+        // finish-concrete door (`ca_finish_return_word`).
+        assert_eq!(
+            super::ca_finish_return_word(pyre_jit_trace::state::ConcreteValue::Int(12345), Some(3),),
+            12345,
+        );
     }
 
     #[test]
@@ -2382,13 +2413,12 @@ pub fn install_jit_call_bridge() {
         pyre_object::interp_exceptions::register_residual_exc_fetch(jit_exc_fetch_shim);
         // compile.py `memory_error = MemoryError()` parity — give
         // the backend malloc helpers a way to set `JIT_EXC_VALUE` to
-        // the prebuilt `OperationError` carrier memoising the immortal
-        // `W_BaseException(MemoryError, "")` singleton
+        // the reusable `W_BaseException(MemoryError, "")` singleton
         // before propagating NULL on OOM.  Backend-shared (mirrors
         // RPython where the same `memory_error` instance is reachable
         // from both the x86 and aarch64 backends).
         majit_backend::register_memory_error_provider(|| {
-            pyre_interpreter::error::memory_error_carrier_for_raise() as i64
+            pyre_object::interp_exceptions::memory_error_singleton() as i64
         });
         publish_pyre_host_hooks();
         #[cfg(feature = "cranelift")]
@@ -2457,8 +2487,21 @@ pub fn install_jit_call_bridge() {
 }
 
 /// `DoneWithThisFrame` concrete return from an assembler-called frame.
-/// A void return stashes `Null`, i.e. Python `None`.
-fn ca_finish_return_word(cv: pyre_jit_trace::state::ConcreteValue) -> i64 {
+///
+/// `warmspot.py handle_jitexception` `result_kind`: an Int portal
+/// (`hash_driver`, `_do_extend_jitdriver`) returns the integer unboxed;
+/// the bytecode portal (jd0, `'ref'`) boxes. A void return stashes
+/// `Null` — Python `None` on jd0, the 0 word on an Int portal.
+fn ca_finish_return_word(cv: pyre_jit_trace::state::ConcreteValue, jd_index: Option<usize>) -> i64 {
+    if jd_index.filter(|&n| n != 0).is_some() {
+        return match cv {
+            pyre_jit_trace::state::ConcreteValue::Int(v) => v,
+            pyre_jit_trace::state::ConcreteValue::Float(f) => f.to_bits() as i64,
+            pyre_jit_trace::state::ConcreteValue::Ref(r) => r as i64,
+            pyre_jit_trace::state::ConcreteValue::Bool(v) => v as i64,
+            pyre_jit_trace::state::ConcreteValue::Null => 0,
+        };
+    }
     let result = match cv {
         pyre_jit_trace::state::ConcreteValue::Null => pyre_object::w_none(),
         other => other.to_pyobj(),
@@ -2621,6 +2664,7 @@ fn jit_blackhole_resume_from_guard(
         }
     };
 
+    let jd_index = failing_loop_jitdriver_index(&descr_arc);
     if let Some(result) = ca_complete_after_bridge_walk(ca_adopted_frame, fail0 as usize) {
         return Some(result);
     }
@@ -2692,7 +2736,7 @@ fn jit_blackhole_resume_from_guard(
             Some((fail_arg_root, descr_fd, n_fail_args)),
             true,
         );
-        return handle_blackhole_result(result);
+        return handle_blackhole_result(result, jd_index);
     }
 
     // RPython compile.py:701-716 parity: every guard must have rd_numb
@@ -3615,7 +3659,12 @@ pub fn blackhole_resume_via_rd_numb<'df>(
 
             let mut red_ref: Vec<PyObjectRef> =
                 args.red_ref.iter().map(|&v| v as PyObjectRef).collect();
-            if red_ref.is_empty() {
+            // `warmspot.py assembler_call_helper` is per jitdriver. A driver
+            // with `virtualizable_info is None` (`hash_driver`, …) has no
+            // PyFrame in the reds; inject the recovered vable only when this
+            // resume's driver has one. `novable` is `guard_driver_has_no_vable`
+            // of the failing descr (`outermost_jitdriver_sd.virtualizable_info`).
+            if !novable && red_ref.is_empty() {
                 red_ref.push(frame_ptr as PyObjectRef);
             }
             return BlackholeResult::ContinueRunningNormally {
@@ -3880,12 +3929,130 @@ pub fn blackhole_resume_via_rd_numb<'df>(
     }
 }
 
-/// warmspot.py handle_jitexception parity.
+/// Convert a CALL_ASSEMBLER blackhole result into `jitexc.py JitException`.
 ///
-/// RPython captures result_kind in closure (warmspot.py). For pyre,
-/// portal result_type == REF (warmspot.py), so ALL CALL_ASSEMBLER
-/// ops use _R. The result is always a Ref (PyObjectRef).
-fn handle_blackhole_result(bh_result: BlackholeResult) -> Option<i64> {
+/// `ContinueRunningNormally` keeps the six banks `tuple_hash_portal_runner`
+/// (and the other `handle_jitexc_from_bh` hooks) read; floats travel as
+/// floatstorage bits (`warmstate.py unspecialize_value`).
+fn blackhole_result_to_jitexc(
+    bh_result: BlackholeResult,
+) -> majit_metainterp::jitexc::JitException {
+    use majit_metainterp::jitexc::{ContinueRunningNormallyArgs, JitException};
+    match bh_result {
+        BlackholeResult::DoneWithThisFrameVoid => JitException::DoneWithThisFrameVoid,
+        BlackholeResult::DoneWithThisFrameInt(v) => JitException::DoneWithThisFrameInt(v),
+        BlackholeResult::DoneWithThisFrameRef(r) => {
+            JitException::DoneWithThisFrameRef(majit_ir::GcRef(r as usize))
+        }
+        BlackholeResult::DoneWithThisFrameFloat(f) => JitException::DoneWithThisFrameFloat(f),
+        BlackholeResult::ExitFrameWithExceptionRef(err) => JitException::ExitFrameWithExceptionRef(
+            majit_ir::GcRef(error_carrier_for_publication(err) as usize),
+        ),
+        BlackholeResult::ContinueRunningNormally {
+            green_int,
+            green_ref,
+            green_float,
+            red_int,
+            red_ref,
+            red_float,
+        } => JitException::ContinueRunningNormally(Box::new(ContinueRunningNormallyArgs {
+            green_int,
+            green_ref: green_ref.into_iter().map(|r| r as i64).collect(),
+            green_float: green_float
+                .into_iter()
+                .map(|f| f.to_bits() as i64)
+                .collect(),
+            red_int,
+            red_ref: red_ref.into_iter().map(|r| r as i64).collect(),
+            red_float: red_float.into_iter().map(|f| f.to_bits() as i64).collect(),
+        })),
+        BlackholeResult::BailToInterpreter => JitException::BailToInterpreter,
+    }
+}
+
+/// `warmspot.py` `jd.handle_jitexc_from_bh` for `jitdrivers_sd[jd_index]`.
+///
+/// Same registry `portal_dispatch_for` / `with_jitdriver_sd` read.
+fn handle_jitexc_from_bh_for(
+    jd_index: usize,
+) -> Option<majit_metainterp::blackhole::PortalRunnerHook> {
+    let (driver, _) = crate::eval::driver_pair();
+    driver
+        .meta_interp()
+        .staticdata
+        .with_jitdriver_sd(jd_index, |jd| jd.handle_jitexc_from_bh)
+        .flatten()
+}
+
+/// `warmspot.py handle_jitexception`: `portal_ptr(*args)` may raise another
+/// `JitException` and loop. `ExitFrameWithExceptionRef` publishes like the
+/// bytecode arm; `PortalRunnerFailure` carries that GCREF.
+fn invoke_handle_jitexc_from_bh(
+    hook: majit_metainterp::blackhole::PortalRunnerHook,
+    mut exc: majit_metainterp::jitexc::JitException,
+) -> Option<i64> {
+    use majit_metainterp::jitexc::JitException;
+    loop {
+        match hook(&exc) {
+            Ok((_, v)) => return Some(v),
+            Err(failure) => match failure.into_exception() {
+                JitException::ExitFrameWithExceptionRef(gcref) => {
+                    publish_residual_call_exception(gcref.0 as PyObjectRef);
+                    return Some(0);
+                }
+                JitException::BailToInterpreter => return None,
+                next => exc = next,
+            },
+        }
+    }
+}
+
+/// `warmspot.py handle_jitexception` for a non-bytecode portal.
+///
+/// `DoneWithThisFrame*` return the unboxed word (`result_kind == 'int'` →
+/// `return e.result`). `ContinueRunningNormally` calls this driver's
+/// `handle_jitexc_from_bh` (`portal_ptr(*args)`).
+fn handle_non_bytecode_blackhole_result(
+    bh_result: BlackholeResult,
+    hook: majit_metainterp::blackhole::PortalRunnerHook,
+) -> Option<i64> {
+    use majit_metainterp::jitexc::JitException;
+    let exc = blackhole_result_to_jitexc(bh_result);
+    match exc {
+        JitException::DoneWithThisFrameVoid => Some(0),
+        JitException::DoneWithThisFrameInt(v) => Some(v),
+        JitException::DoneWithThisFrameRef(r) => Some(r.0 as i64),
+        JitException::DoneWithThisFrameFloat(f) => Some(f.to_bits() as i64),
+        JitException::ExitFrameWithExceptionRef(gcref) => {
+            publish_residual_call_exception(gcref.0 as PyObjectRef);
+            Some(0)
+        }
+        JitException::BailToInterpreter => None,
+        crn @ JitException::ContinueRunningNormally(_) => invoke_handle_jitexc_from_bh(hook, crn),
+    }
+}
+
+/// `warmspot.py handle_jitexception` / `assembler_call_helper` parity.
+///
+/// Each jitdriver closes `handle_jitexception` over that driver's
+/// `portal_ptr` and `result_kind`. `assembler_call_helper` calls the same
+/// function. A non-bytecode portal (`jd_index != 0`) uses that driver's
+/// `handle_jitexc_from_bh`; the bytecode portal (jd0) keeps the frame-entry
+/// arm (`call_assembler_portal_body_result`).
+fn handle_blackhole_result(bh_result: BlackholeResult, jd_index: Option<usize>) -> Option<i64> {
+    if let Some(jd_index) = jd_index.filter(|&n| n != 0) {
+        match handle_jitexc_from_bh_for(jd_index) {
+            Some(hook) => return handle_non_bytecode_blackhole_result(bh_result, hook),
+            None => {
+                if majit_metainterp::majit_log_enabled() {
+                    eprintln!(
+                        "[blackhole-resume] jd{jd_index} has no handle_jitexc_from_bh; \
+                         bytecode portal arm"
+                    );
+                }
+            }
+        }
+    }
     match bh_result {
         // warmspot.py:985-987: DoneWithThisFrameVoid → return None
         BlackholeResult::DoneWithThisFrameVoid => {
@@ -3894,9 +4061,9 @@ fn handle_blackhole_result(bh_result: BlackholeResult) -> Option<i64> {
             }
             Some(0)
         }
-        // warmspot.py:988-990: DoneWithThisFrameInt → box to Ref.
-        // Portal result_type == REF, so blackhole should normally raise
-        // DoneWithThisFrameRef. This path handles edge cases.
+        // warmspot.py handle_jitexception: the bytecode portal is
+        // result_kind `'ref'`, so a DoneWithThisFrameInt finish boxes.
+        // Int portals take the `handle_non_bytecode_blackhole_result` arm above.
         BlackholeResult::DoneWithThisFrameInt(v) => {
             if majit_metainterp::majit_log_enabled() {
                 eprintln!(
@@ -7262,7 +7429,10 @@ fn jit_ca_handle_guard_failure(
         // an exception the walk published and caught is not its outcome.
         BridgeResolution::Finished(cv) => {
             clear_residual_call_exception();
-            Some(ca_finish_return_word(cv))
+            Some(ca_finish_return_word(
+                cv,
+                failing_loop_jitdriver_index(&descr_arc),
+            ))
         }
     }
 }
@@ -7546,7 +7716,7 @@ pub extern "C" fn wasm_ca_resume_deopt(frame_ptr: i64, compiled_ptr: i64) -> i64
                     // and caught is not its outcome.
                     CaFrameCompletion::Returned(cv) => {
                         clear_residual_call_exception();
-                        ca_finish_return_word(cv)
+                        ca_finish_return_word(cv, failing_loop_jitdriver_index(&descr_arc))
                     }
                 };
             }
@@ -7581,7 +7751,7 @@ pub extern "C" fn wasm_ca_resume_deopt(frame_ptr: i64, compiled_ptr: i64) -> i64
                 None,
                 true,
             );
-            handle_blackhole_result(bh).unwrap_or(0)
+            handle_blackhole_result(bh, failing_loop_jitdriver_index(&descr_arc)).unwrap_or(0)
         }
     }
 }

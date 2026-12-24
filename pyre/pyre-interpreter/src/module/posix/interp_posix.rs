@@ -1627,13 +1627,13 @@ pub fn urandom(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
         let roots = pyre_object::gc_roots::push_roots();
         let base = roots.base();
         let _ = roots.pin_root(w_n);
-        let mut got_signal = false;
+        let mut signal_err: Option<(crate::PyError, usize)> = None;
         let outcome = {
             let mut checker = || match crate::module::signal::interp_signal::checksignals_now() {
                 Ok(()) => true,
-                Err(err) => {
-                    let _ = roots.pin_root(err.as_gc_ref());
-                    got_signal = true;
+                Err(mut err) => {
+                    let slot = err.pin(&roots);
+                    signal_err = Some((err, slot));
                     false
                 }
             };
@@ -1643,8 +1643,9 @@ pub fn urandom(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
         match outcome {
             Ok(buf) => buf,
             Err(errno) => {
-                if got_signal {
-                    return Err(crate::PyError::from_raw(roots.get(base + 1)));
+                if let Some((mut e, slot)) = signal_err {
+                    e.reload(&roots, slot);
+                    return Err(e);
                 }
                 // `wrap_oserror(..., w_exception_class=NotImplementedError)`.
                 return Err(crate::PyError::not_implemented(

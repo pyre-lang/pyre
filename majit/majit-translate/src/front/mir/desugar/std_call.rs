@@ -6,10 +6,31 @@ use super::*;
 /// before the GC transform, so these calls do not survive: the backend
 /// rewrite inserts `COND_CALL_GC_WB` in front of the following
 /// `setfield_gc`.
+///
+/// `type_write_barrier` and `list_write_barrier` match the leaf.
+/// The store-side barrier matches its full host path
+/// `pyre_object::gc_hook::gc_store_write_barrier`, not the leaf, so a
+/// same-named function elsewhere keeps its call.
 fn is_source_write_barrier_name_path(path: &str) -> bool {
     let leaf = path.rsplit("::").next().unwrap_or(path);
     let leaf = leaf.strip_prefix("__majit_call_target_").unwrap_or(leaf);
-    leaf == "type_write_barrier" || leaf == "list_write_barrier"
+    matches!(leaf, "type_write_barrier" | "list_write_barrier")
+        || is_host_name_path(path, "pyre_object::gc_hook::gc_store_write_barrier")
+}
+
+/// Match `path` to a full host spelling. Strip a leading
+/// `__majit_call_target_`; otherwise split at the last `::`, strip that
+/// prefix from the leaf, and compare `head::leaf` to `host`.
+fn is_host_name_path(path: &str, host: &str) -> bool {
+    let path = path.strip_prefix("__majit_call_target_").unwrap_or(path);
+    if path == host {
+        return true;
+    }
+    if let Some((head, leaf)) = path.rsplit_once("::") {
+        let leaf = leaf.strip_prefix("__majit_call_target_").unwrap_or(leaf);
+        return format!("{head}::{leaf}") == host;
+    }
+    false
 }
 
 /// `majit_gc::gc_write_barrier_from_array` is the host spelling of
@@ -24,16 +45,7 @@ fn is_source_write_barrier_name_path(path: &str) -> bool {
 /// would also drop `try_gc_write_barrier_from_array`, which stays
 /// residual (`jtransform.rs` `is_gc_write_barrier_path`).
 fn is_gc_write_barrier_from_array_name_path(path: &str) -> bool {
-    const HOST: &str = "majit_gc::gc_write_barrier_from_array";
-    let path = path.strip_prefix("__majit_call_target_").unwrap_or(path);
-    if path == HOST {
-        return true;
-    }
-    if let Some((head, leaf)) = path.rsplit_once("::") {
-        let leaf = leaf.strip_prefix("__majit_call_target_").unwrap_or(leaf);
-        return format!("{head}::{leaf}") == HOST;
-    }
-    false
+    is_host_name_path(path, "majit_gc::gc_write_barrier_from_array")
 }
 
 /// `BuildHasherDefault<H>` / a `type T = BuildHasherDefault<H>` alias.
@@ -158,6 +170,22 @@ fn integer_hasher_write_leaf(ty: &TyRef, llbc: &Llbc) -> Option<&'static str> {
 /// IntegerRepr `&mut H` is in-out of that word: those hasher methods run.
 fn integer_repr_hash_writes_str_bytes(ty: &TyRef, llbc: &Llbc) -> bool {
     tyref_strips_to_str(ty, llbc) || tyref_is_string_value(ty, llbc)
+}
+
+fn graph_var_with_id(graph: &crate::model::FunctionGraph, id: u64) -> Option<Variable> {
+    for block in &graph.blocks {
+        for op in &block.operations {
+            if let Some(result) = &op.result {
+                if result.id() == id {
+                    return Some(result.clone());
+                }
+            }
+        }
+        if let Some(arg) = block.inputargs.iter().find(|arg| arg.id() == id) {
+            return Some(arg.clone());
+        }
+    }
+    None
 }
 
 fn format_memo_operand(op: &Operand) -> String {
@@ -1283,7 +1311,8 @@ impl<'a> Lowering<'a> {
     /// Source-level write-barrier helpers in front of a following `setfield`.
     /// `typeobject::type_write_barrier` for `W_TypeObject` fields;
     /// `listobject::list_write_barrier` for `W_ListObject` item-block stores
-    /// (`_ll_list_resize_hint_really` `l.items = newitems`).
+    /// (`_ll_list_resize_hint_really` `l.items = newitems`);
+    /// `gc_hook::gc_store_write_barrier` for a generic store-side barrier.
     pub(in crate::front::mir) fn is_source_write_barrier_call(&self, reg: &RegularCall) -> bool {
         let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
             return false;
@@ -1637,20 +1666,27 @@ impl<'a> Lowering<'a> {
         item_ty: &TyRef,
     ) -> Variable {
         let (is_item, item_ptr_ty) = self.array_tail_gcarray_item_ptr_lltype(root, item_ty);
-        // Offset 0 of a non-item root is the header. A typed item cast
-        // still needs `cast_ptr_to_int` so `ann_cast_int_to_ptr` has an
-        // int operand (`direct_arrayitems`).
+        // history.py getkind of a raw Ptr dest is 'int'. A leftover
+        // 1-arg GCREF wrap would stamp Ref onto that dest (CFG r vs
+        // FUNC.RESULT i). Offset 0 of a non-item root is the header.
+        // A typed item cast still needs `cast_ptr_to_int` so
+        // `ann_cast_int_to_ptr` has an int operand (`direct_arrayitems`).
+        let dest_int = matches!(self.value_type_of(item_ty), ValueType::Int);
+        let keep_int = is_item || dest_int;
         let raw = if item_ptr_ty.is_some() || offset != 0 {
             let addr = push_cast_ptr_to_int(&mut self.graph, bb_id, base);
             let sum = self.array_items_int_operand(bb_id, addr, offset);
             if let Some(ptr_ty) = item_ptr_ty {
                 return emit_dest_typed_cast_int_to_ptr(&mut self.graph, bb_id, sum, ptr_ty);
             }
+            if keep_int {
+                return sum; // int address of the first item
+            }
             self.emit_untyped_cast_int_to_ptr(bb_id, sum)
         } else {
             base
         };
-        if is_item {
+        if keep_int {
             return raw;
         }
         let res = self
@@ -6303,7 +6339,8 @@ impl<'a> Lowering<'a> {
         else {
             return false;
         };
-        let Some((fn_id, _)) = crate::front::clause_spec::trait_impl_method(payload, self.llbc)
+        let Some((fn_id, _)) =
+            crate::front::clause_spec::trait_impl_method(payload, Some(&reg.generics), self.llbc)
         else {
             return false;
         };
@@ -6398,6 +6435,24 @@ impl<'a> Lowering<'a> {
             return false;
         }
         tyref_strips_to_str(dest_ty, self.llbc)
+    }
+
+    /// `<String as Index<RangeFull>>::index` (`&string[..]`): the whole
+    /// string, the same view [`Self::is_string_to_str_identity`] names. A
+    /// bounded range is a slice (`rstr.py` `ll_stringslice_startstop`) and
+    /// stays an ordinary call.
+    pub(in crate::front::mir) fn is_string_rangefull_index_identity(
+        &self,
+        reg: &RegularCall,
+        first_arg_ty: Option<&TyRef>,
+        index_ty: Option<&TyRef>,
+        dest_ty: &TyRef,
+    ) -> bool {
+        regular_call_name_path(reg, self.llbc)
+            .is_some_and(|path| path.rsplit("::").next() == Some("index"))
+            && first_arg_ty.is_some_and(|ty| tyref_is_string_family(ty, self.llbc))
+            && index_ty.is_some_and(|ty| tyref_to_ast_string(ty, self.llbc) == "RangeFull")
+            && tyref_strips_to_str(dest_ty, self.llbc)
     }
 
     /// `PathBuf::as_path` → `&Path` and `OsString::as_os_str` → `&OsStr`.
@@ -10299,11 +10354,14 @@ impl<'a> Lowering<'a> {
     ) -> Option<Vec<String>> {
         let fn_id = match &reg.kind {
             CallKind::Fun(FunId::Regular { id }) => *id,
-            CallKind::Trait(v) => crate::front::clause_spec::trait_impl_method(v, self.llbc)
-                .map(|(id, _)| id)
-                .or_else(|| {
-                    trait_method_on_known_receiver(first_arg_ty, v, self.llbc).map(|(id, _, _)| id)
-                })?,
+            CallKind::Trait(v) => {
+                crate::front::clause_spec::trait_impl_method(v, Some(&reg.generics), self.llbc)
+                    .map(|(id, _)| id)
+                    .or_else(|| {
+                        trait_method_on_known_receiver(first_arg_ty, v, self.llbc)
+                            .map(|(id, _, _)| id)
+                    })?
+            }
             _ => return None,
         };
         let fd = self.llbc.fn_by_id(fn_id)?;
@@ -13653,6 +13711,11 @@ impl<'a> Lowering<'a> {
     /// an emitted incoming link yet; there the `String` TyRef is sufficient
     /// only while the value is not already `Ptr(STR)`. A marked exception
     /// field has that concrete type and remains identity.
+    ///
+    /// Framestate Pass 1 lowers a use before Pass 2 fills link args
+    /// (`framestate.py` `_copy`), so the interpolant's inputarg walk sees
+    /// empty placeholders. [`Self::copied_input_is_rust_heap_string`]
+    /// follows the same pairing Pass 2 writes.
     pub(in crate::front::mir) fn bind_str_view_of_receiver(
         &mut self,
         dest_local: usize,
@@ -13669,7 +13732,8 @@ impl<'a> Lowering<'a> {
                 != Some(&*crate::translator::rtyper::lltypesystem::rstr::STRPTR);
         if dest_is_str
             && (typed_heap_string
-                || crate::front::mir::interpolant_is_rust_heap_string(&self.graph, &arg))
+                || crate::front::mir::interpolant_is_rust_heap_string(&self.graph, &arg)
+                || self.copied_input_is_rust_heap_string(&arg))
         {
             let res = self
                 .graph
@@ -13689,6 +13753,32 @@ impl<'a> Lowering<'a> {
         } else {
             self.alias_dest_to_arg0_inherit(dest_local, arg, arg_locals);
         }
+    }
+
+    /// Follow `FrameState.copy` identities (`input_copied_from`) to a
+    /// rust-heap `String` producer. Any origin that satisfies
+    /// [`crate::front::mir::strformat::producer_is_rust_heap_string`] is
+    /// `Repr.rtype_str` (`rstr.py` one string type).
+    fn copied_input_is_rust_heap_string(&self, arg: &Variable) -> bool {
+        let mut id = arg.id();
+        let mut visited: Vec<u64> = Vec::new();
+        for _ in 0..65 {
+            if visited.contains(&id) {
+                return false;
+            }
+            visited.push(id);
+            let Some(next) = self.input_copied_from.get(id) else {
+                return false;
+            };
+            id = next;
+            let Some(origin) = graph_var_with_id(&self.graph, id) else {
+                continue;
+            };
+            if crate::front::mir::strformat::producer_is_rust_heap_string(&self.graph, &origin) {
+                return true;
+            }
+        }
+        false
     }
 
     pub(in crate::front::mir) fn operand_is_string_byte_view(&self, op: &Operand) -> bool {
@@ -14526,7 +14616,8 @@ impl<'a> Lowering<'a> {
     /// the null test.
     ///
     /// Spelling follows intern of the pointer, not layout gckind alone:
-    /// - SomePtr (word-storage ADT, flavor-raw, Address, GCREF, scalar):
+    /// - SomePtr (word-storage ADT, flavor-raw, Address, GCREF, scalar,
+    ///   GcArray wrapper / `TypedItemsBlock`):
     ///   `eq(bool(p), Constant(False))` (`llannotation.py` `SomePtr.bool`,
     ///   `rptr.py` `PtrRepr.rtype_bool` → `ptr_nonzero`, `raddress.py`
     ///   `AddressRepr.rtype_bool` → `adr_ne`). `SomePtr.can_be_none` is
@@ -14556,14 +14647,27 @@ impl<'a> Lowering<'a> {
     ///   `getgcflavor` / `InstanceRepr`). A type object is this case.
     /// - Word-storage ADT ([`adt_def_is_raw_storage`] /
     ///   `note_raw_word_owner`), flavor-raw (`getgcflavor` `'raw'`),
-    ///   Address, GCREF, scalar: SomePtr (`llannotation.py`
-    ///   `lltype_to_annotation`). `SomePtr.can_be_none` is False so
-    ///   `is_` would fold; spelling stays `eq(bool(p), False)`
-    ///   (`SomePtr.bool` / `PtrRepr.rtype_bool`).
+    ///   Address, GCREF, scalar, primitive/struct-item GcArray wrapper (`TypedItemsBlock`):
+    ///   SomePtr (`llannotation.py` `lltype_to_annotation`).
+    ///   `SomePtr.can_be_none` is False so `is_` would fold; spelling
+    ///   stays `eq(bool(p), False)` (`SomePtr.bool` /
+    ///   `PtrRepr.rtype_bool`). A declared-GC wrapper still intern's as
+    ///   SomePtr; [`Self::ptr_pointee_is_gc`] is true and must not win.
     pub(in crate::front::mir) fn is_raw_ptr_is_null_keeps_is_none(
         &self,
         ptr_ty: Option<&TyRef>,
     ) -> bool {
+        // `d.indexes.is_null()` is `*mut TypedItemsBlock`. Intern is
+        // SomePtr(GcArray) (`llannotation.py` `lltype_to_annotation`).
+        // `is_(SomePtr, ConstNone)` folds (`lltype.py` `SomePtr.can_be_none`
+        // is False; `binaryop.py` `is__default`) and `transform.py`
+        // `transform_dead_code` cuts the null arm, so
+        // `CollectAnalyzer.analyze_simple_operation` never sees the
+        // `install_index_block` malloc. Keep `ptr_iszero` via
+        // `eq(bool(p), False)`.
+        if self.raw_ptr_intern_is_someptr(ptr_ty) {
+            return false;
+        }
         if self.ptr_pointee_is_gc(ptr_ty) {
             return true;
         }
@@ -14584,6 +14688,32 @@ impl<'a> Lowering<'a> {
             return false;
         }
         !self.raw_ptr_pointee_is_word_storage(ty)
+    }
+
+    /// SomePtr intern of a declared-GC pointer (`llannotation.py`
+    /// `lltype_to_annotation` of `Ptr(GcArray)` / GCREF). Layout gckind
+    /// is GC, so [`Self::ptr_pointee_is_gc`] is true; intern is still
+    /// SomePtr, not SomeInstance.
+    /// Only the wrappers the bookkeeper interns as SomePtr count; an
+    /// object-item `ItemsBlock` is the `FixedSizeListRepr` list, whose
+    /// `bool` is list truth (`rlist.py` `ll_list_is_true`), so its nullity
+    /// stays `is_(p, None)` (`rnone.py` `rtype_is_None` -> `ptr_iszero`).
+    fn raw_ptr_intern_is_someptr(&self, ptr_ty: Option<&TyRef>) -> bool {
+        let Some(ty) = ptr_ty else {
+            return false;
+        };
+        if tyref_is_gcref_spelling(ty, self.llbc) {
+            return true;
+        }
+        if self.tyref_is_scalar_flexible_gcarray(ty) {
+            return true;
+        }
+        tyref_class_root_with(ty, self.llbc, self.tombstoned_leaves).is_some_and(|root| {
+            crate::annotator::bookkeeper::gcarray_wrapper_interns_as_someptr(
+                &root,
+                self.struct_fields,
+            ) || crate::front::mir::type_spelling_is_typed_items_block(&root)
+        })
     }
 
     /// Word-storage ADT pointee (`note_raw_word_owner` /

@@ -1406,6 +1406,12 @@ impl CodeWriter {
         // `ll_copy` (`rlist.py`) of a fixed GcArray into a raw `Vec`.
         // The rich graph still names `<[T]>::to_vec`; retarget a
         // `FixedSizeListRepr` self to `ll_vec_copy_from_fixed_list_{segment}`.
+        let empty_value_to_var = crate::translator::rtyper::flowspace_adapter::LegacyToTyped::new();
+        let value_to_var_or_empty = real_value_to_var.as_ref().unwrap_or(&empty_value_to_var);
+        crate::codewriter::interior_ptr::rewrite_interior_getitem_producers(
+            &mut graph_owned,
+            value_to_var_or_empty,
+        );
         if let Some(value_to_var) = real_value_to_var.as_ref() {
             crate::codewriter::list_to_raw::rewrite_fixed_list_to_vec(
                 &mut graph_owned,
@@ -1415,48 +1421,24 @@ impl CodeWriter {
             crate::codewriter::interior_ptr::rewrite_store_through_ptr(
                 &mut graph_owned,
                 value_to_var,
-                &|name| {
-                    callcontrol
-                        .struct_layout_for(name)
-                        .is_some_and(|layout| layout.repr_transparent)
-                },
-                &|name| {
-                    let layout = callcontrol.struct_layout_for(name)?;
-                    Some(
-                        crate::translator::backendopt::malloc::MallocStructLayout::from_fields(
-                            layout.fields.iter().map(|f| {
-                                (
-                                    f.name.clone(),
-                                    match f.field_type {
-                                        majit_ir::value::Type::Int => crate::model::ValueType::Int,
-                                        majit_ir::value::Type::Ref => {
-                                            crate::model::ValueType::Ref(None)
-                                        }
-                                        majit_ir::value::Type::Float => {
-                                            crate::model::ValueType::Float
-                                        }
-                                        majit_ir::value::Type::Void => {
-                                            crate::model::ValueType::Void
-                                        }
-                                    },
-                                )
-                            }),
-                            crate::codewriter::assembler::minted_exception_has_destructor(
-                                callcontrol,
-                                name,
-                            ),
-                        ),
-                    )
-                },
-                &|name| {
-                    crate::front::llbc_hints::alloc_flavor_raw_contains(
-                        &callcontrol.raw_alloc_flavor_structs,
-                        name,
-                    )
-                },
+                &|name| struct_is_repr_transparent(callcontrol, name),
+                &|name| interior_struct_layout(callcontrol, name),
+                &|name| struct_is_raw_flavor(callcontrol, name),
             );
         } else {
-            crate::codewriter::interior_ptr::lower_through_ptr_without_annotation(&mut graph_owned);
+            crate::codewriter::interior_ptr::lower_unannotated_interior_accesses(
+                &mut graph_owned,
+                &|name| struct_is_repr_transparent(callcontrol, name),
+                &|name| interior_struct_layout(callcontrol, name),
+                &|name| struct_is_raw_flavor(callcontrol, name),
+                &|target| {
+                    callcontrol
+                        .target_to_path_and_graph(target)
+                        .and_then(|(_, callee)| {
+                            crate::codewriter::interior_ptr::graph_interior_return_type(&callee)
+                        })
+                },
+            );
         }
         // rstr.py `StringRepr.convert_const` resolves string literals into
         // prebuilt `Ptr(STR)` constants before the codewriter sees the
@@ -3552,6 +3534,39 @@ impl Default for CodeWriter {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn struct_is_raw_flavor(callcontrol: &CallControl, name: &str) -> bool {
+    crate::front::llbc_hints::alloc_flavor_raw_contains(&callcontrol.raw_alloc_flavor_structs, name)
+}
+
+fn struct_is_repr_transparent(callcontrol: &CallControl, name: &str) -> bool {
+    callcontrol
+        .struct_layout_for(name)
+        .is_some_and(|layout| layout.repr_transparent)
+}
+
+fn interior_struct_layout(
+    callcontrol: &CallControl,
+    name: &str,
+) -> Option<crate::translator::backendopt::malloc::MallocStructLayout> {
+    let layout = callcontrol.struct_layout_for(name)?;
+    Some(
+        crate::translator::backendopt::malloc::MallocStructLayout::from_fields(
+            layout.fields.iter().map(|f| {
+                (
+                    f.name.clone(),
+                    match f.field_type {
+                        majit_ir::value::Type::Int => crate::model::ValueType::Int,
+                        majit_ir::value::Type::Ref => crate::model::ValueType::Ref(None),
+                        majit_ir::value::Type::Float => crate::model::ValueType::Float,
+                        majit_ir::value::Type::Void => crate::model::ValueType::Void,
+                    },
+                )
+            }),
+            crate::codewriter::assembler::minted_exception_has_destructor(callcontrol, name),
+        ),
+    )
 }
 
 /// Codewriter-time producer for `CallTarget::Method.resolved_path`.

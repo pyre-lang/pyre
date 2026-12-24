@@ -4898,6 +4898,8 @@ impl IterOpcodeHandler for PyFrame {
                 if stop {
                     unsafe { &mut *(self_ref as *mut PyFrame) }
                         ._report_stopiteration_sometimes(iter, &mut e)?;
+                    // Caught StopIteration is consumed here, as an `except` handler consumes it (`llmodel.py` `_store_exception` / `grab_exc_value` reset pos_exception).
+                    crate::runtime_ops::jit_clear_published_exception();
                     Ok(None)
                 } else {
                     Err(e)

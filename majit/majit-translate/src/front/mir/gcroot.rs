@@ -2888,7 +2888,7 @@ impl<'a> RootStackAnalyzer<'a> {
     pub(in crate::front::mir) fn analyze_trait_call(
         &self,
         v: &serde_json::Value,
-        method_generics: &serde_json::Value,
+        call_generics: &serde_json::Value,
         seen: &mut RootStackTracker,
     ) -> bool {
         let Some(arr) = v.as_array() else {
@@ -2900,10 +2900,19 @@ impl<'a> RootStackAnalyzer<'a> {
             return true;
         };
         if let Some((fn_id, impl_generics)) =
-            crate::front::clause_spec::trait_impl_method(v, self.llbc)
+            crate::front::clause_spec::trait_impl_method(v, Some(call_generics), self.llbc)
         {
-            let generics =
-                super::lltype::merge_impl_and_method_generics(&impl_generics, method_generics);
+            // A provided default already carries the call's generics
+            // (`trait_impl_method`); an override takes them here.
+            let is_default = self
+                .llbc
+                .fn_by_id(fn_id)
+                .is_some_and(|fd| fd.is_trait_default());
+            let generics = if is_default {
+                impl_generics
+            } else {
+                super::lltype::merge_impl_and_method_generics(&impl_generics, call_generics)
+            };
             return self.analyze_direct_call(fn_id, Some(&generics), seen);
         }
         // `TraitRefKind::BuiltinOrAuto` is a selected empty implementation

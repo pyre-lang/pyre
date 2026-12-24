@@ -28,7 +28,8 @@ pub struct IdentityKey(pub PyObjectRef);
 impl std::hash::Hash for IdentityKey {
     #[inline]
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        crate::gc_hook::gc_identityhash(self.0 as usize).hash(state);
+        // rclass.ll_inst_hash: lltype.identityhash is a Signed word.
+        state.write_i64(crate::gc_hook::gc_identityhash(self.0 as usize) as i64);
     }
 }
 
@@ -60,13 +61,13 @@ impl crate::rordereddict::DirectCompare for IdentityKey {
 ///
 /// An instance-keyed `{}` hashes with `compute_identity_hash` and nothing
 /// else, so the table takes the identity hash as is
-/// ([`ObjectKeyBuildHasher`](crate::dictmultiobject::ObjectKeyBuildHasher))
+/// ([`CachedObjectDigestBuildHasher`](crate::dictmultiobject::CachedObjectDigestBuildHasher))
 /// and carries no hasher state: `rclass.ll_inst_hash` is
 /// `lltype.identityhash(ins)`.
 pub type IdentityDictStorage = crate::rordereddict::RDict<
     IdentityKey,
     PyObjectRef,
-    crate::dictmultiobject::ObjectKeyBuildHasher,
+    crate::dictmultiobject::CachedObjectDigestBuildHasher,
 >;
 pub const IDENTITY_DICT_STORAGE_SIZE: usize = std::mem::size_of::<IdentityDictStorage>();
 pub const IDENTITY_DICT_STORAGE_ALIGN: usize = std::mem::align_of::<IdentityDictStorage>();
@@ -248,24 +249,35 @@ pub unsafe fn w_dict_switch_identity_to_object_strategy(w_dict: PyObjectRef) {
     let old = &*((*(w_dict as *const crate::dictmultiobject::W_DictObject)).dstorage
         as *const IdentityDictStorage);
     let len = old.len();
+    // Box the empty `RDict` before hashing. The destination owns
+    // `fnkeyhash`; a stack array would be unrooted across the stores
+    // (`_ll_malloc_entries` runs inside `insert`).
+    let new_storage = crate::gc_storage::gc_alloc_young_storage_box(
+        crate::dictmultiobject::object_dict_storage_new(),
+        crate::dictmultiobject::object_dict_storage_gc_type_id(),
+    );
+    let dest_slot = roots.pin_roots(&[new_storage as PyObjectRef]);
     let mut hashes = Vec::with_capacity(len);
-    let pairs_base = dict_slot + 1;
+    let pairs_base = dest_slot + 1;
     let mut next = 0;
-    while let Some(i) = old.next_valid_slot(next) {
+    while let Some(i) = {
+        let old = &*((*(roots.get(dict_slot) as *const crate::dictmultiobject::W_DictObject))
+            .dstorage as *const IdentityDictStorage);
+        old.next_valid_slot(next)
+    } {
+        let old = &*((*(roots.get(dict_slot) as *const crate::dictmultiobject::W_DictObject))
+            .dstorage as *const IdentityDictStorage);
         let k = old.get_slot(i).unwrap().0.0;
-        let (object_key, hash) = crate::dictmultiobject::object_key_for(k);
+        let dest = roots.get(dest_slot) as *const crate::dictmultiobject::ObjectDictStorage;
+        let (object_key, hash) = crate::dictmultiobject::object_key_for(dest, k);
+        let old = &*((*(roots.get(dict_slot) as *const crate::dictmultiobject::W_DictObject))
+            .dstorage as *const IdentityDictStorage);
         let v = *old.get_slot(i).unwrap().1;
         hashes.push(hash);
         roots.publish(&[object_key.0, v]);
         next = i + 1;
     }
-    // Box the empty `RDict` before insert. A stack array would be unrooted
-    // across the stores (`_ll_malloc_entries` runs inside `insert`).
-    let new_storage = crate::gc_storage::gc_alloc_young_storage_box(
-        crate::dictmultiobject::object_dict_storage_new(),
-        crate::dictmultiobject::object_dict_storage_gc_type_id(),
-    );
-    let new_map = &mut *new_storage;
+    let new_map = &mut *(roots.get(dest_slot) as *mut crate::dictmultiobject::ObjectDictStorage);
     for (i, &hash) in hashes.iter().enumerate() {
         let obj = roots.get(pairs_base + 2 * i);
         let value = roots.get(pairs_base + 2 * i + 1);
@@ -323,8 +335,8 @@ crate::define_prebuilt_dict_strategy_ref!(
 impl IdentityDictStrategy {
     /// `identitydict.py IdentityDictStrategy.is_correct_type` —
     /// `self.space.type(w_obj).compares_by_identity()`.  Dispatch
-    /// through the `dict_eq_hook::COMPARES_BY_IDENTITY_HOOK`
-    /// trampoline (pyre-interpreter installs the MRO walker).
+    /// through `dict_eq_hook::try_compares_by_identity`
+    /// (pyre-interpreter installs the MRO walker).
     #[inline]
     unsafe fn is_correct_type(w_key: PyObjectRef) -> bool {
         // `space.type(w_obj).compares_by_identity()`.
@@ -359,24 +371,15 @@ impl DictStrategy for IdentityDictStrategy {
     /// GC-managed box (`setfield_gc` on reassign).
     fn get_empty_storage(&self) -> crate::gc_hook::GCREF {
         // `identitydict.py get_empty_storage`: erased `{}` is a nursery
-        // `dicttable`. `ll_newdict`: malloc + field stores.
-        let tid = identity_dict_storage_gc_type_id();
-        let raw = crate::gc_hook::try_gc_alloc_young_nonmoving_no_collect_raw(
-            tid,
+        // `dicttable`. `rordereddict.py ll_newdict` /
+        // `jtransform.py rewrite_op_malloc`.
+        crate::lltype::malloc_young_nonmoving_storage!(
+            identity_dict_storage_gc_type_id(),
             IDENTITY_DICT_STORAGE_SIZE,
-        );
-        let d = if raw.is_null() {
-            crate::gc_storage::malloc_raw_zeroed_unless_gc_failed_bytes(
-                IDENTITY_DICT_STORAGE_SIZE,
-                IDENTITY_DICT_STORAGE_ALIGN,
-            ) as *mut IdentityDictStorage
-        } else {
-            raw as *mut IdentityDictStorage
-        };
-        unsafe {
-            crate::rordereddict::rdict_ll_newdict_in_place(d);
-        }
-        d as crate::gc_hook::GCREF
+            IDENTITY_DICT_STORAGE_ALIGN,
+            IdentityDictStorage,
+            d => crate::rordereddict::rdict_ll_newdict_fields!(d),
+        ) as crate::gc_hook::GCREF
     }
 
     /// `dictmultiobject.py AbstractTypedStrategy.getitem` —

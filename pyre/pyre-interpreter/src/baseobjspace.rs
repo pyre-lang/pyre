@@ -226,6 +226,34 @@ pub fn map_set_update_error(err: pyre_object::setobject::SetUpdateError) -> PyEr
             PyError::runtime_error("Set changed size during iteration")
         }
         pyre_object::setobject::SetUpdateError::Memory => crate::runtime_ops::fetch_memory_error(),
+        pyre_object::setobject::SetUpdateError::Hash(_) => take_pending_hash_error(),
+    }
+}
+
+/// Ordinary add's error mapper: wrap only an incoming-element hash failure.
+/// Equality's exact TypeError passes through [`map_set_update_error`] unwrapped.
+pub fn map_set_add_error(
+    item: PyObjectRef,
+    err: pyre_object::setobject::SetUpdateError,
+) -> PyError {
+    match err {
+        pyre_object::setobject::SetUpdateError::Hash(_) => {
+            let roots = pyre_object::gc_roots::push_roots();
+            let base = roots.base();
+            let _ = roots.pin_root(item);
+            let err = take_pending_hash_error();
+            wrap_set_element_hash_error(roots.get(base), err)
+        }
+        err => map_set_update_error(err),
+    }
+}
+
+/// [`w_set_add_checked`](pyre_object::setobject::w_set_add_checked) word
+/// status into the Python exception [`map_set_add_error`] would produce.
+pub fn map_set_add_status(item: PyObjectRef, status: i64) -> PyError {
+    match pyre_object::setobject::set_update_error_from_status(status) {
+        Some(err) => map_set_add_error(item, err),
+        None => PyError::runtime_error("set add status 0"),
     }
 }
 
@@ -11552,7 +11580,7 @@ pub fn space_int(obj: PyObjectRef) -> Result<PyObjectRef, PyError> {
         .map(|w_type| w_type.as_ptr())
         .unwrap_or(obj);
     let mut w_result = unsafe { get_and_call_function(method, obj, w_type, &[]) }?;
-    // baseobjspace.py — an exact int returns directly.
+    // baseobjspace.py `W_Root.int` — an exact int returns directly.
     let w_int = crate::typedef::gettypefor(&pyre_object::INT_TYPE).map_or(PY_NULL, |p| p.as_ptr());
     if crate::typedef::r#type(w_result).map_or(PY_NULL, |p| p.as_ptr()) == w_int {
         return Ok(w_result);
@@ -22580,7 +22608,7 @@ pub(crate) fn set_iter_descr_next(obj: PyObjectRef) -> PyResult {
         }
         // `w_set_next_slot` / `w_set_key_at` take the set stripe. Contention
         // parks in `before_external_block`. An unwrapped key then reaches
-        // `object_key_for` → `try_hash_w`, which runs `__hash__`.
+        // `object_key_for` → `RDict::ll_keyhash_custom`, which runs `__hash__`.
         // `IteratorImplementation.next` stores `index` and the resume slot
         // on the iterator reloaded after those calls.
         let _roots = pyre_object::gc_roots::push_roots();
@@ -22605,7 +22633,7 @@ pub(crate) fn set_iter_descr_next(obj: PyObjectRef) -> PyResult {
         }
         // Pin the yielded key, then read the iterator back: `pin_roots`
         // normalizes, and that query is a safepoint when another mutator
-        // exists. `try_hash_w` inside `w_set_key_at` has the same window.
+        // exists. `ll_keyhash_custom` inside `w_set_key_at` has the same window.
         let key_slot = pyre_object::gc_roots::pin_roots(&[key]);
         let obj = pyre_object::gc_roots::shadow_stack_get(base);
         pyre_object::w_set_iter_set_index(obj, index + 1);
@@ -24819,7 +24847,6 @@ fn operation_error_setup(kind: PyErrorKind, w_type: PyObjectRef) -> PyError {
         application_traceback: std::ptr::null_mut(),
         attach_tb: true,
         context_recorded: false,
-        prebuilt: false,
         arg_err: crate::error::ArgErrClass::NotArgErr,
         reraise_lasti: -1,
         w_name_context: std::ptr::null_mut(),

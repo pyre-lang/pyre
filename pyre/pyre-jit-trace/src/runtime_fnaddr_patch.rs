@@ -2696,28 +2696,42 @@ mod tests {
         );
     }
 
-    /// `try_hash_w` returns `Option<i64>`, two words. The blackhole must run
-    /// its body, not its address.
+    /// `dict_entries_index_of_object` returns `Option<usize>`, two words. The
+    /// blackhole must run its body, not its address.
     #[test]
     fn abi_unsound_inline_callee_has_no_callable_fnaddr() {
         let _test_gil = crate::TestGilGuard::acquire();
+        let published = |path: &str| {
+            runtime_fnaddr_by_path(path).unwrap_or_else(|| panic!("{path} is published"))
+        };
+        let unsound = published("pyre_object::dictmultiobject::dict_entries_index_of_object");
+        let sound = published("pyre_object::dictmultiobject::w_dict_len");
+        assert!(pyre_interpreter::is_abi_unsound_result_residual(
+            unsound as usize
+        ));
+        let jitcode = |name: &str, fnaddr: i64, with_body: bool| {
+            let mut jc = JitCode::new(name);
+            jc.fnaddr = fnaddr;
+            if with_body {
+                jc.set_body(JitCodeBody::default());
+            }
+            Arc::new(jc)
+        };
+        let mut callees = vec![
+            jitcode("unsound", unsound, true),
+            jitcode("sound", sound, true),
+            jitcode("unsound_without_body", unsound, false),
+        ];
+
+        clear_abi_unsound_fnaddrs(&mut callees);
+
+        assert_eq!(callees[0].fnaddr, 0);
+        assert_eq!(callees[1].fnaddr, sound);
+        assert_eq!(callees[2].fnaddr, unsound);
+
         let mut jcs = unpatched_production_jitcodes();
         patch_constants_i_fnaddrs(&mut jcs);
-        let bound = |jcs: &[Arc<JitCode>], leaf: &str| {
-            jcs.iter()
-                .find(|jc| jc.name == leaf)
-                .unwrap_or_else(|| panic!("{leaf} has a jitcode"))
-                .fnaddr
-        };
-        assert!(pyre_interpreter::is_abi_unsound_result_residual(
-            bound(&jcs, "try_hash_w") as usize
-        ));
-        let sound = bound(&jcs, "object_key_for_checked");
-
         clear_abi_unsound_fnaddrs(&mut jcs);
-
-        assert_eq!(bound(&jcs, "try_hash_w"), 0);
-        assert_eq!(bound(&jcs, "object_key_for_checked"), sound);
         for jc in jcs.iter().filter(|jc| jc.try_body().is_some()) {
             let addr = jc.fnaddr as usize;
             assert!(

@@ -568,7 +568,14 @@ pub unsafe fn record_application_traceback(
             return true;
         }
         let cell = roots.get(cell_slot);
-        if !(pyre_object::is_exception(cell) || crate::error::is_pyerror_object(cell)) {
+        // `pytraceback.py record_application_traceback` records on the
+        // OperationError. Any other word is a bare exception instance; a
+        // reusable low-level one (`exceptiondata.py
+        // get_standard_ll_exc_instance`, `compile.py memory_error`) is not an
+        // OperationError and keeps no traceback.
+        if !crate::error::is_pyerror_object(cell)
+            && (!pyre_object::is_exception(cell) || crate::error::is_reusable_ll_exc_instance(cell))
+        {
             return true;
         }
         // `PyTraceback.__init__` allocates. `OperationError.set_traceback`

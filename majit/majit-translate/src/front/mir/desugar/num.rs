@@ -489,6 +489,36 @@ impl<'a> Lowering<'a> {
                 .push_null_raw_ptr_with_spelling(bb_id, spelling.as_deref());
             return Some((bb_id, res));
         }
+        // history.py getkind: Ptr with TO._gckind == 'raw' is 'int'.
+        // lltype.py nullptr of that Ptr is cast_int_to_ptr(PTRTYPE, 0)
+        // (ann_cast_int_to_ptr). A leftover GC null_mut is
+        // ptr_null_constant's classdef-less Instance and cannot merge
+        // with the dest-typed int arm (direct_arrayitems).
+        if raw_ptr_nongc_adt_is_int_bank(
+            dest_ty,
+            self.llbc,
+            &self.raw_alloc_flavor_structs,
+            self.struct_fields,
+        ) {
+            let bb_id = self.emit_bb(mir_bb);
+            // `rptr.py` `InteriorPtrRepr.lowleveltype` determines both
+            // arms of the return: nullptr uses the same GC Interior TYPE
+            // as the non-null array item (`lltype.py` `nullptr`).
+            let ptr_ty = gcarray_item_pointer_concretetype(
+                dest_ty,
+                self.llbc,
+                self.gc_struct_ids,
+                &self.raw_alloc_flavor_structs,
+                self.struct_fields,
+            )
+            .or_else(|| self.nongc_raw_ptr_null_lltype(dest_ty));
+            let res = if let Some(ptr_ty) = ptr_ty {
+                emit_typed_nullptr(&mut self.graph, bb_id, ptr_ty)
+            } else {
+                self.graph.push_null_raw_ptr_with_spelling(bb_id, None)
+            };
+            return Some((bb_id, res));
+        }
         // A declared two-field `{integer, [T; 0]}` GcArray
         // (`TypedItemsBlock`) is `lltype.nullptr(GcArray(ITEM))`:
         // `try_lower_gcarray_ptr_null` emits `cast_int_to_ptr`. A spelled
@@ -703,6 +733,22 @@ impl<'a> Lowering<'a> {
         let link_args = self.edge_args(mir_bb, target)?;
         self.graph.set_goto(bb_id, target_bb, link_args);
         Ok(true)
+    }
+
+    /// `Ptr(ITEM)` of a non-GC ADT dest, for `lltype.nullptr` of that
+    /// raw `Ptr` (`lltype.py` `ann_cast_int_to_ptr`). None when the
+    /// ITEM overlay cannot be built; the caller keeps untyped `null_raw`.
+    fn nongc_raw_ptr_null_lltype(
+        &self,
+        dest_ty: &TyRef,
+    ) -> Option<crate::translator::rtyper::lltypesystem::lltype::LowLevelType> {
+        let reg = self.struct_fields?;
+        let identity =
+            instantiated_struct_item_spelling(dest_ty, self.llbc, self.tombstoned_leaves)?;
+        if !crate::annotator::bookkeeper::struct_root_template_is_gcarray_item(reg, &identity) {
+            return None;
+        }
+        gcarray_item_struct_ptr_lltype(reg, &identity)
     }
 
     /// Class-root argument of `null_raw` (`lltype.nullptr(T)`), or `None`
@@ -1332,6 +1378,117 @@ impl<'a> Lowering<'a> {
         self.emit_fallible_rbigint_to_i64(mir_bb, arg.clone(), dest_local, dest_ty, target)
     }
 
+    /// Result-returning rbigint floor/mod projection. Intercepted at the
+    /// method call so looking inside the non-elidable `floordiv` / `mod`
+    /// bodies does not drop the projection residual.
+    /// `descroperation::bigint_mod` is the pointer-ABI host spelling
+    /// `long_mod` uses (`rbigint.mod`); its Ok payload is `*mut RBigInt`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The parameter order mirrors the corresponding RPython translation routine; grouping arguments into a Rust-only context object would obscure line-by-line parity and ownership"
+    )]
+    pub(in crate::front::mir) fn try_lower_rbigint_div_scalar(
+        &mut self,
+        mir_bb: usize,
+        segments: &[String],
+        args: &[Variable],
+        first_arg_ty: Option<&TyRef>,
+        second_arg_ty: Option<&TyRef>,
+        dest_local: usize,
+        dest_ty: &TyRef,
+        target: usize,
+    ) -> Result<bool, LowerError> {
+        let [receiver, divisor] = args else {
+            return Ok(false);
+        };
+        let Some(leaf) = segments.last() else {
+            return Ok(false);
+        };
+        let host_mod = *leaf == "bigint_mod"
+            && segments
+                .iter()
+                .rev()
+                .skip(1)
+                .take(2)
+                .eq(["descroperation", "objspace"]);
+        if !host_mod && !segments.iter().any(|s| s == "rbigint") {
+            return Ok(false);
+        };
+        if !first_arg_ty.is_some_and(|ty| tyref_is_rbigint(ty, self.llbc)) {
+            return Ok(false);
+        }
+        let Some(second_arg_ty) = second_arg_ty else {
+            return Ok(false);
+        };
+        let int_divisor = if self.tyref_literal_int_atom(second_arg_ty) == Some("I64") {
+            true
+        } else if tyref_is_rbigint(second_arg_ty, self.llbc) {
+            false
+        } else {
+            return Ok(false);
+        };
+        if !crate::front::result_exc::tyref_is_result(dest_ty, self.llbc)
+            || !crate::front::result_exc::tyref_is_result_of_rbigint_error(dest_ty, self.llbc)
+        {
+            return Ok(false);
+        }
+        let Some(success_ty) = self.tyref_adt_type_arg(dest_ty, 0) else {
+            return Ok(false);
+        };
+        if int_divisor {
+            let Some((residual, call_abi_ty)) =
+                crate::front::rbigint_call::fallible_div_scalar_residual_for_method(leaf, true)
+            else {
+                return Ok(false);
+            };
+            match &call_abi_ty {
+                ValueType::Int => {
+                    if !matches!(
+                        self.tyref_literal_int_atom(&success_ty),
+                        Some("I64" | "Isize")
+                    ) {
+                        return Ok(false);
+                    }
+                }
+                _ if !tyref_is_rbigint_gc_payload(&success_ty, self.llbc) => return Ok(false),
+                _ => {}
+            }
+            self.emit_fallible_rbigint_residual(
+                mir_bb,
+                residual,
+                vec![receiver.clone(), divisor.clone()],
+                dest_local,
+                dest_ty,
+                target,
+                call_abi_ty.clone(),
+                call_abi_ty,
+                crate::front::result_exc::FallibleRbigintKind::ZeroDivision,
+                crate::front::result_exc::RbigintPairUse::None,
+            )
+        } else {
+            let Some((residual, pair_use)) =
+                crate::front::rbigint_call::fallible_div_pair_projection_residual_for_method(leaf)
+            else {
+                return Ok(false);
+            };
+            if !tyref_is_rbigint_gc_payload(&success_ty, self.llbc) {
+                return Ok(false);
+            }
+            self.emit_fallible_rbigint_residual(
+                mir_bb,
+                residual,
+                vec![receiver.clone(), divisor.clone()],
+                dest_local,
+                dest_ty,
+                target,
+                ValueType::Ref(Some("RBigIntPair".into())),
+                ValueType::Ref(None),
+                crate::front::result_exc::FallibleRbigintKind::ZeroDivision,
+                pair_use,
+            )
+        }
+    }
+
     /// Emit one elidable-can-raise `jit_bigint_toint` residual for a
     /// fallible signed-word RBigInt conversion. Shared by Rust's direct
     /// `RBigInt::toint` spelling and the `i64::try_from(&RBigInt)` trait
@@ -1345,27 +1502,63 @@ impl<'a> Lowering<'a> {
         dest_ty: &TyRef,
         target: usize,
     ) -> Result<bool, LowerError> {
+        self.emit_fallible_rbigint_residual(
+            mir_bb,
+            vec![
+                crate::runtime_names::crates::OBJECT.to_string(),
+                "longobject".to_string(),
+                "jit_bigint_toint".to_string(),
+            ],
+            vec![arg],
+            dest_local,
+            dest_ty,
+            target,
+            ValueType::Int,
+            ValueType::Int,
+            crate::front::result_exc::FallibleRbigintKind::Overflow,
+            crate::front::result_exc::RbigintPairUse::None,
+        )
+    }
+
+    /// Emit one elidable-can-raise rbigint residual. The call is last in
+    /// its block (`flowcontext.py` `guessexception`); dest_local binds the
+    /// residual result. Pair FieldReads live on the normal successor.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "call ABI, Ok wrap type, catch kind, and pair use are independent inputs of one residual emit"
+    )]
+    pub(in crate::front::mir) fn emit_fallible_rbigint_residual(
+        &mut self,
+        mir_bb: usize,
+        residual: Vec<String>,
+        args: Vec<Variable>,
+        dest_local: usize,
+        dest_ty: &TyRef,
+        target: usize,
+        call_abi_ty: ValueType,
+        wrap_ty: ValueType,
+        kind: crate::front::result_exc::FallibleRbigintKind,
+        pair_use: crate::front::result_exc::RbigintPairUse,
+    ) -> Result<bool, LowerError> {
         let bb_id = self.emit_bb(mir_bb);
-        let result = self
-            .graph
-            .alloc_value_var_with_type(crate::model::ConcreteType::Signed);
+        let ct = match &call_abi_ty {
+            ValueType::Int => crate::model::ConcreteType::Signed,
+            _ => crate::model::ConcreteType::Unknown,
+        };
+        let result = self.graph.alloc_value_var_with_type(ct);
         self.graph.block_mut(bb_id).operations.push(SpaceOperation {
             result: Some(result.clone()),
             kind: OpKind::Call {
                 target: CallTarget::FunctionPath {
-                    segments: vec![
-                        crate::runtime_names::crates::OBJECT.to_string(),
-                        "longobject".to_string(),
-                        "jit_bigint_toint".to_string(),
-                    ],
+                    segments: residual,
                     resolved_path: None,
                     fun_decl_id: None,
                     generic_rust_args: Vec::new(),
                     specialization: crate::parse::GraphSpecialization::Regular,
                     is_closure_body: false,
                 },
-                args: crate::model::call_args(vec![arg]),
-                result_ty: ValueType::Int,
+                args: crate::model::call_args(args),
+                result_ty: call_abi_ty.clone(),
             },
         });
         self.local_var[dest_local] = Some(LocalValue::One(result.clone()));
@@ -1374,15 +1567,16 @@ impl<'a> Lowering<'a> {
             self.llbc,
             self.tombstoned_leaves,
         );
-        self.toint_call_results
-            .push(crate::front::result_exc::ResultExcCall {
-                result,
+        self.fallible_rbigint_sites
+            .push(crate::front::result_exc::FallibleRbigintSite {
+                raising: result,
                 suffix,
-                payload_ty: ValueType::Int,
-                sum: None,
+                call_abi_ty,
+                wrap_ty,
+                kind,
+                pair_use,
                 ok_vsid: self.stamp_variant_vsid(dest_ty, "Ok")?,
                 err_vsid: self.stamp_variant_vsid(dest_ty, "Err")?,
-                ok_len: None,
             });
         let target_bb = self.block_id[target];
         let link_args = self.edge_args(mir_bb, target)?;
@@ -1594,16 +1788,11 @@ impl<'a> Lowering<'a> {
         clippy::too_many_arguments,
         reason = "The parameter order mirrors the corresponding RPython translation routine; grouping arguments into a Rust-only context object would obscure line-by-line parity and ownership"
     )]
-    /// `rbigint.int_divmod` / `rbigint.divmod` return `(div, mod)`.  Both are
+    /// `rbigint.int_divmod` / `rbigint.divmod` return `(div, mod)`. Both are
     /// `@jit.elidable`; RPython lowers the call to one residual returning the
-    /// `tuple2` GcStruct and reads its two items.  `RBigIntPair` is that
-    /// struct, so the call becomes the pair residual plus two pure item reads
-    /// packed back into the source-level `(RBigInt, RBigInt)`.  The Rust
-    /// `Result` around it is always `Ok` here -- the residual raises instead
-    /// -- and the destination is that declared Result, so the lowering
-    /// materializes the tagged-pair instance
-    /// ([`Self::emit_tagged_pair_aggregate`]) rather than binding the
-    /// tuple payload as the local.
+    /// `tuple2` GcStruct. `RBigIntPair` is that struct. The residual is last
+    /// in its block; item FieldReads and the Tuple ctor live on the normal
+    /// successor (`flowcontext.py` `guessexception`).
     pub(in crate::front::mir) fn try_lower_rbigint_divmod_pair(
         &mut self,
         mir_bb: usize,
@@ -1638,10 +1827,12 @@ impl<'a> Lowering<'a> {
         }) else {
             return Ok(false);
         };
-        if !crate::front::result_exc::tyref_is_result(dest_ty, self.llbc) {
+        if !crate::front::result_exc::tyref_is_result(dest_ty, self.llbc)
+            || !crate::front::result_exc::tyref_is_result_of_rbigint_error(dest_ty, self.llbc)
+        {
             return Ok(false);
         }
-        if divmod_result_observed_as_result(self.body, self.llbc, dest_local) {
+        if divmod_result_escapes_as_result(self.body, self.llbc, dest_local) {
             return Ok(false);
         }
         let Some(success_ty) = self.tyref_adt_type_arg(dest_ty, 0) else {
@@ -1651,112 +1842,19 @@ impl<'a> Lowering<'a> {
         if suffix.is_empty() {
             return Ok(false);
         }
-        let Some(def_id) = self.tyref_adt_def_id(dest_ty) else {
-            return Ok(false);
-        };
-        let Some(td) = self.llbc.type_by_id(def_id) else {
-            return Ok(false);
-        };
-        let owner = format!(
-            "{}{}",
-            td.item_meta.name_path_str(),
-            tyref_enum_instantiation_suffix(dest_ty, self.llbc, self.tombstoned_leaves)
-        );
         let tuple_owner = format!("Tuple{suffix}");
-        let bb_id = self.emit_bb(mir_bb);
-        let push_op = |graph: &mut FunctionGraph, kind: OpKind| {
-            let result = graph.alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
-            graph.block_mut(bb_id).operations.push(SpaceOperation {
-                result: Some(result.clone()),
-                kind,
-            });
-            result
-        };
-        let pair = push_op(
-            &mut self.graph,
-            OpKind::Call {
-                target: CallTarget::FunctionPath {
-                    segments: residual,
-                    resolved_path: None,
-                    fun_decl_id: None,
-                    generic_rust_args: Vec::new(),
-                    specialization: crate::parse::GraphSpecialization::Regular,
-                    is_closure_body: false,
-                },
-                args: crate::model::call_args(vec![receiver.clone(), divisor.clone()]),
-                result_ty: ValueType::Ref(Some("RBigIntPair".to_string())),
-            },
-        );
-        let pair = push_op(
-            &mut self.graph,
-            crate::model::cast_instance_call("RBigIntPair", pair),
-        );
-        let mut items = Vec::with_capacity(2);
-        for field in ["item0", "item1"] {
-            let item = push_op(
-                &mut self.graph,
-                OpKind::FieldRead {
-                    base: pair.clone(),
-                    field: FieldDescriptor::new(field.to_string(), Some("RBigIntPair".to_string())),
-                    ty: ValueType::Ref(None),
-                    pure: true,
-                },
-            );
-            items.push(push_op(
-                &mut self.graph,
-                crate::model::cast_instance_call("RBigInt", item),
-            ));
-        }
-        let ctor = AggregateCtor {
-            target: CallTarget::synthetic_transparent_ctor(tuple_owner.clone()),
-            result_owner: tuple_owner.clone(),
-            owner_id: None,
-            owner_path: Vec::new(),
-            ctor_name: tuple_owner.clone(),
-            fields: (0..2)
-                .map(|i| AggregateField {
-                    name: format!("__pos_{i}"),
-                    void: false,
-                    harvested_llptr: None,
-                    narrow_root: None,
-                    window: false,
-                    dyn_fat: false,
-                    pair_slice: false,
-                    fat_struct: false,
-                    list_ref: false,
-                    tagged_raw_option: false,
-                    tagged_int_option: None,
-                    raw_u8: false,
-                    str_value: false,
-                    list_of_str: false,
-                    raw_owned_root: None,
-                    owner_root: None,
-                    cell_address: false,
-                    peeled_shared_primitive: false,
-                    by_value_struct: None,
-                    option_of_rust_vec: false,
-                    declared_value_type: None,
-                    ty: ValueType::Ref(Some("RBigInt".to_string())),
-                    skip_signed_paint: false,
-                })
-                .collect(),
-            raw: false,
-        };
-        let payload = emit_aggregate_ctor(&mut self.graph, bb_id, &ctor, &items)?;
-        let disc = push_op(&mut self.graph, OpKind::ConstInt(0));
-        let payload_owner =
-            Self::tagged_pair_payload_owner(td, &owner, 0).unwrap_or_else(|| owner.clone());
-        self.emit_tagged_pair_aggregate_typed(
+        self.emit_fallible_rbigint_residual(
             mir_bb,
-            &owner,
-            &payload_owner,
-            disc,
-            payload,
-            ValueType::Ref(Some(tuple_owner)),
+            residual,
+            vec![receiver.clone(), divisor.clone()],
             dest_local,
+            dest_ty,
             target,
-        )?;
-        Ok(true)
+            ValueType::Ref(Some("RBigIntPair".to_string())),
+            ValueType::Ref(Some(tuple_owner)),
+            crate::front::result_exc::FallibleRbigintKind::ZeroDivision,
+            crate::front::result_exc::RbigintPairUse::Whole,
+        )
     }
 
     /// `core::convert::num::ptr_try_from_impls::<Impl>::try_from` or

@@ -489,9 +489,11 @@ fn pyre_object_gc_write_barrier_managed_trampoline(obj: majit_gc::GCREF) {
 /// `baseobjspace.py eq_w` raises through `get_and_call_function`. This
 /// residual keeps the `fn -> bool` ABI and publishes the raise on the
 /// one ll exception state (`exceptiontransform.py` `rpyexc_raise`) so
-/// `GUARD_NO_EXCEPTION` after `eq_w_hooked` fails (`jtransform.py
+/// `GUARD_NO_EXCEPTION` after `ll_keyeq_custom` fails (`jtransform.py
 /// handle_residual_call`, `pyjitpl.py handle_possible_exception`).
-unsafe fn pyre_object_eq_w_trampoline(
+/// Stays a residual so the jitcode never inlines the `note_dict_callback_raise` raise path.
+#[majit_macros::dont_look_inside]
+pub unsafe fn pyre_object_eq_w_trampoline(
     a: pyre_object::PyObjectRef,
     b: pyre_object::PyObjectRef,
 ) -> bool {
@@ -517,7 +519,9 @@ unsafe fn pyre_object_eq_w_trampoline(
 /// This residual keeps the `fn -> i64` ABI and publishes the raise on
 /// the one ll exception state; the dummy 0 is what the exception
 /// transformer leaves in the return register.
-unsafe fn pyre_object_hash_w_trampoline(obj: pyre_object::PyObjectRef) -> i64 {
+/// Stays a residual so the jitcode never inlines the `note_dict_callback_raise` raise path.
+#[majit_macros::dont_look_inside]
+pub unsafe fn pyre_object_hash_w_trampoline(obj: pyre_object::PyObjectRef) -> i64 {
     match pyre_interpreter::builtins::try_hash_value(obj) {
         Ok(h) => h,
         Err(mut e) => {
@@ -528,11 +532,14 @@ unsafe fn pyre_object_hash_w_trampoline(obj: pyre_object::PyObjectRef) -> i64 {
     }
 }
 
+pyre_object::object_callback_fnaddr!(eq pyre_object_eq_w_trampoline);
+pyre_object::object_callback_fnaddr!(hash pyre_object_hash_w_trampoline);
+
 /// `space.hash_w` for a `str` straight from its WTF-8 bytes — the str-keyed
 /// `getitem_str` companion to [`pyre_object_hash_w_trampoline`], so a str-key
 /// dict probe lands in the same bucket without building a `W_UnicodeObject`.
 /// `ptr`/`len` describe a valid WTF-8 range for the duration of the call.
-unsafe fn pyre_object_hash_str_trampoline(ptr: *const u8, len: usize) -> i64 {
+pub unsafe fn pyre_object_hash_str_trampoline(ptr: *const u8, len: usize) -> i64 {
     let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
     pyre_interpreter::builtins::hash_str_bytes(bytes)
 }
@@ -545,7 +552,9 @@ unsafe fn pyre_object_hash_str_trampoline(ptr: *const u8, len: usize) -> i64 {
 /// JIT init so `EmptyDictStrategy::switch_to_correct_strategy`
 /// (`dictmultiobject.py`) reaches the full
 /// `__eq__`/`__hash__` resolution.
-unsafe fn pyre_object_compares_by_identity_trampoline(w_type: pyre_object::PyObjectRef) -> bool {
+pub unsafe fn pyre_object_compares_by_identity_trampoline(
+    w_type: pyre_object::PyObjectRef,
+) -> bool {
     unsafe { pyre_interpreter::baseobjspace::compares_by_identity(w_type) }
 }
 
@@ -1021,9 +1030,9 @@ unsafe fn ascii_set_storage_custom_trace(obj_addr: usize, f: &mut dyn FnMut(*mut
 }
 
 /// `IdentitySetStrategy` / `rerased.new_erasing_pair("identityset")` for a set.
-/// The key is an `IdentitySetKey` (the object, plus its insertion digest).
+/// The key is an `IdentitySetKey` (the object itself).
 /// Forward the entries array; its type registration traces the object
-/// pointer. The digest is not a GC reference. Values are `()`.
+/// pointer. Values are `()`.
 unsafe fn identity_set_storage_custom_trace(
     obj_addr: usize,
     f: &mut dyn FnMut(*mut majit_ir::GcRef),
@@ -5541,6 +5550,10 @@ fn build_gc() -> Box<MiniMarkGC> {
         pyre_object::gc_storage::storage_box_destructor::<pyre_object::celldict::ModuleDictStorage>,
         pyre_object::celldict::set_module_dict_storage_gc_type_id,
     );
+    // `gc.py` `GcLLDescr_framework.init_size_descr`: if a dict-storage
+    // SizeDescr was interned before these cells were published, stamp
+    // the same tid onto that descr. Do not force the group.
+    pyre_jit_trace::descr::restamp_dict_storage_size_descrs_if_unresolved();
     // `d.entries`: `GcArray(DICTENTRY)` (`get_ll_dict`), one varsize type per pair.
     register_dict_entries::<pyre_object::dictmultiobject::ObjectKey, pyre_object::PyObjectRef>(
         &mut gc,
@@ -6000,10 +6013,9 @@ fn build_gc() -> Box<MiniMarkGC> {
     );
     // `IdentitySetStrategy` storage box. After the ascii set pair so no
     // existing type id moves. The entries array traces the object pointer
-    // on `IdentitySetKey` (`IdentitySetKey::GC_REF_OFFSETS`); the insertion
-    // digest is not a pointer, and values are `()`. The identity-dict
-    // entries id is `(IdentityKey, PyObjectRef)`; this pair is
-    // `(IdentitySetKey, ())`.
+    // on `IdentitySetKey` (`IdentitySetKey::GC_REF_OFFSETS`); values are
+    // `()`. The identity-dict entries id is `(IdentityKey, PyObjectRef)`;
+    // this pair is `(IdentitySetKey, ())`.
     register_traced_storage_box::<pyre_object::setobject::IdentitySetStorage>(
         &mut gc,
         &pyre_object::setobject::IDENTITY_SET_STORAGE_GC_TYPE_ID_CELL,
@@ -6486,16 +6498,15 @@ fn walk_guard_exc_value(visitor: &mut dyn FnMut(&mut majit_ir::GcRef)) {
 /// `memory_error_singleton` and the per-kind `standard_exc_instance` reusable
 /// instances are `malloc_typed`, so `is_managed_heap_object` is false for them:
 /// a store into one of their reference slots takes no write barrier, and major
-/// seeding skips them, leaving the collector no path to the `args_w` /
-/// `w_traceback` a raise attaches. Upstream has no such hole — its
+/// seeding skips them, leaving the collector no path to the `args_w`
+/// a raise attaches. Upstream has no such hole — its
 /// `memory_error` (`compile.py`) and the reusable prebuilt instances
 /// (`exceptiondata.py get_standard_ll_exc_instance`) are ordinary prebuilt GC objects, which
 /// incminimark keeps in `prebuilt_root_objects` (`incminimark.py:355`) and
 /// traces on every major.
 ///
-/// Forwarding every prebuilt W and every prebuilt carrier means their children
-/// stay live even when neither object happens to be parked in an exception
-/// cell.
+/// Forwarding every prebuilt W means their children stay live even when
+/// neither object happens to be parked in an exception cell.
 ///
 /// This is presently latent rather than a live fix: the per-kind instances are
 /// materialized lazily by the `_ovf` direct-raise resolver, which the current
@@ -6506,30 +6517,6 @@ fn walk_guard_exc_value(visitor: &mut dyn FnMut(&mut majit_ir::GcRef)) {
 fn walk_immortal_exception_singleton_roots(visitor: &mut dyn FnMut(&mut majit_ir::GcRef)) {
     pyre_object::interp_exceptions::for_each_immortal_exception_singleton(|exc| unsafe {
         pyre_interpreter::eval::walk_raw_exception_roots(exc, visitor)
-    });
-    pyre_interpreter::error::for_each_prebuilt_exception_carrier(|carrier| unsafe {
-        // `OperationError` is an ordinary prebuilt RPython object beside the
-        // reusable exception instance (`exceptiondata.py
-        // get_standard_ll_exc_instance`).  This native `malloc_typed` owner is
-        // outside the moving heap, so visit the same inline fields its GC type
-        // descriptor names and then the off-heap W value's children.
-        for offset in [
-            std::mem::offset_of!(pyre_interpreter::error::PyErrorObject, ob_header.w_class),
-            pyre_interpreter::error::PYERROR_W_TYPE_OFFSET,
-            pyre_interpreter::error::PYERROR_MESSAGE_OFFSET,
-            pyre_interpreter::error::PYERROR_EXC_OBJECT_OFFSET,
-            pyre_interpreter::error::PYERROR_APPLICATION_TRACEBACK_OFFSET,
-            pyre_interpreter::error::PYERROR_W_NAME_CONTEXT_OFFSET,
-            pyre_interpreter::error::PYERROR_W_OBJ_CONTEXT_OFFSET,
-            pyre_interpreter::error::PYERROR_FMT_X0_OFFSET,
-            pyre_interpreter::error::PYERROR_FMT_XSTRING0_OFFSET,
-            pyre_interpreter::error::PYERROR_FMT_XSTRING1_OFFSET,
-        ] {
-            let slot = (carrier as usize + offset) as *mut majit_ir::GcRef;
-            visitor(&mut *slot);
-        }
-        let w_value = (*(carrier as *const pyre_interpreter::error::PyErrorObject)).exc_object;
-        pyre_interpreter::eval::walk_raw_exception_roots(w_value, visitor);
     });
 }
 
@@ -15134,23 +15121,26 @@ pub fn init_jit_hooks() {
     pyre_interpreter::call::register_pypyjit_portal_runner_hook(
         crate::call_jit::pypyjit_ll_portal_runner,
     );
-    // Install the dict key `eq_w` / `hash_w` / `compares_by_identity`
-    // trampolines here, at boot, before any user statement runs. They are
-    // also registered inside the `JIT_DRIVER` initializer for the
-    // standalone/test path that touches `driver_pair()` without going
-    // through `main_entry`; doing it here too makes them live before the
-    // first `{}` literal is filled. Otherwise a str-keyed dict built at
-    // module level hashes its keys through `object_key_for`'s structural
-    // fallback (dictmultiobject.py __repr__), and once the real hook installs
-    // on the first JIT entry every later lookup recomputes the siphash and
-    // misses its bucket. The trampolines only call interpreter-side
-    // `eq_w`/`try_hash_value`/`compares_by_identity`, so they need neither
-    // the GC allocator nor the JIT driver — safe to install this early.
-    pyre_object::dict_eq_hook::register_eq_w_hook(pyre_object_eq_w_trampoline);
-    pyre_object::dict_eq_hook::register_hash_w_hook(pyre_object_hash_w_trampoline);
-    pyre_object::dict_eq_hook::register_hash_str_hook(pyre_object_hash_str_trampoline);
-    pyre_object::dict_eq_hook::register_compares_by_identity_hook(
-        pyre_object_compares_by_identity_trampoline,
+    // Install the process-global object-key callbacks here, at boot,
+    // before any user statement runs. Custom tables store the
+    // `space_eq_w` / `space_hash_w` function items (`rordereddict.py`
+    // `get_ll_dict`); those items read this registry at call time.
+    // `ensure_pyre_jit_process_setup` covers the standalone/test path
+    // that touches `driver_pair()` without going through `main_entry`;
+    // doing it here too makes the factory live before the first `{}`
+    // literal is filled. Otherwise a str-keyed dict built at module
+    // level hashes its keys through a missing `hash_w`
+    // (`dict_eq_hook::missing_hash_hook`). The trampolines only call
+    // interpreter-side `eq_w`/`try_hash_value`/`compares_by_identity`,
+    // so they need neither the GC allocator nor the JIT driver — safe
+    // to install this early.
+    pyre_object::dict_callbacks::register_interpreter_object_callbacks(
+        pyre_object::dict_callbacks::InterpreterObjectCallbacks {
+            eq_w: pyre_object_eq_w_trampoline,
+            hash_w: pyre_object_hash_w_trampoline,
+            hash_str: pyre_object_hash_str_trampoline,
+            compares_by_identity: pyre_object_compares_by_identity_trampoline,
+        },
     );
     pyre_object::dictmultiobject::register_make_instance_dict_hook(
         pyre_interpreter::objspace::std::mapdict::make_instance_dict,
@@ -23628,7 +23618,6 @@ mod tests {
     /// the low-level MemoryError instance; any other carrier is unchanged.
     #[test]
     fn exit_frame_words_reach_the_interpreter_without_the_ll_memory_error() {
-        use pyre_interpreter::error::memory_error_carrier_for_raise;
         use pyre_interpreter::{PyError, PyErrorKind};
         let _test_gil = crate::TestGilGuard::acquire();
         pyre_interpreter::typedef::init_typeobjects();
@@ -23636,11 +23625,10 @@ mod tests {
         // `OperationError(w_MemoryError, w_None)` reads the exception classes
         // the builtins module registers.
         let _ctx = pyre_interpreter::PyExecutionContext::default();
-        let carrier = memory_error_carrier_for_raise();
         let singleton = pyre_object::interp_exceptions::memory_error_singleton();
-        let err = portal_error_from_exc_ref(carrier as i64).expect("a live exception word");
+        let err = portal_error_from_exc_ref(singleton as i64).expect("a live exception word");
         assert_eq!(err.kind, PyErrorKind::MemoryError);
-        assert_ne!(err.as_gc_ref(), carrier);
+        assert_ne!(err.as_gc_ref(), singleton);
         assert_ne!(err.exc_object, singleton);
 
         let mut ordinary = PyError::new(PyErrorKind::ValueError, "x");
@@ -25450,7 +25438,6 @@ mod tests {
             symbolic_stack_types: vec![Type::Ref, Type::Int],
             registers_r: vec![OpRef::NONE; max_color + 1],
             concrete_stack: vec![],
-            concrete_namespace: frame.get_w_globals(),
             vable_last_instr: ctx.const_int(999),
             vable_pycode: ctx.const_ref(0xdead),
             vable_valuestackdepth: ctx.const_int(111),
@@ -25567,7 +25554,6 @@ mod tests {
             symbolic_stack_types: vec![Type::Ref, Type::Int],
             registers_r,
             concrete_stack: vec![],
-            concrete_namespace: frame.get_w_globals(),
             vable_last_instr: ctx.const_int(0),
             vable_pycode: ctx.const_ref(0),
             vable_valuestackdepth: ctx.const_int(0),
@@ -25662,7 +25648,6 @@ mod tests {
             symbolic_stack_types: vec![Type::Ref, Type::Int],
             registers_r: vec![OpRef::NONE; max_color + 1],
             concrete_stack: vec![],
-            concrete_namespace: frame.get_w_globals(),
             vable_last_instr: ctx.const_int(0),
             vable_pycode: ctx.const_ref(0),
             vable_valuestackdepth: ctx.const_int(0),
@@ -25738,7 +25723,6 @@ mod tests {
             symbolic_stack_types: vec![Type::Ref, Type::Int],
             registers_r: vec![OpRef::NONE; max_color + 1],
             concrete_stack: vec![],
-            concrete_namespace: frame.get_w_globals(),
             vable_last_instr: ctx.const_int(0),
             vable_pycode: ctx.const_ref(0),
             vable_valuestackdepth: ctx.const_int(0),
@@ -25865,7 +25849,6 @@ mod tests {
                 symbolic_stack_types: vec![Type::Ref, Type::Ref, Type::Ref, Type::Ref],
                 registers_r: vec![OpRef::NONE; 8],
                 concrete_stack: vec![],
-                concrete_namespace: frame.get_w_globals(),
                 vable_last_instr: ctx.const_int(resume_pc as i64 - 1),
                 vable_pycode: ctx.const_ref(frame.pycode as usize as i64),
                 vable_valuestackdepth: ctx.const_int(7),
@@ -26033,7 +26016,6 @@ mod tests {
             symbolic_stack_types: vec![Type::Ref, Type::Ref, Type::Ref, Type::Ref],
             registers_r: vec![OpRef::NONE; 8],
             concrete_stack: vec![],
-            concrete_namespace: frame.get_w_globals(),
             vable_last_instr: ctx.const_int(resume_pc as i64 - 1),
             vable_pycode: ctx.const_ref(frame.pycode as usize as i64),
             vable_valuestackdepth: ctx.const_int(7),
@@ -26171,7 +26153,6 @@ mod tests {
             symbolic_stack_types: vec![Type::Ref, Type::Ref],
             registers_r: vec![local0, stack0, stack1],
             concrete_stack: vec![],
-            concrete_namespace: frame.get_w_globals(),
             vable_last_instr: ctx.const_int(target_pc as i64 - 1),
             vable_pycode: ctx.const_ref(frame.pycode as usize as i64),
             vable_valuestackdepth: ctx.const_int(3),

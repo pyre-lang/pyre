@@ -3714,6 +3714,30 @@ fn field_feeds_vtable_method(
     })
 }
 
+/// True when `base` is (a phi alias of) a FatVtable / FatLen FieldRead
+/// result in this graph. Those producers are already promoted by
+/// `promote_dyn_vtable_word`.
+fn base_is_promoted_vtable_word(
+    graph: &FunctionGraph,
+    base: &crate::flowspace::model::Variable,
+) -> bool {
+    graph.blocks.iter().any(|block| {
+        block.operations.iter().any(|op| match &op.kind {
+            OpKind::FieldRead { field, .. }
+                if matches!(
+                    field.vec_part,
+                    Some(VecFieldPart::FatVtable) | Some(VecFieldPart::FatLen)
+                ) =>
+            {
+                op.result
+                    .as_ref()
+                    .is_some_and(|result| phi_aliases(graph, result).contains(base))
+            }
+            _ => false,
+        })
+    })
+}
+
 /// `OpKind` has no operand walker. `Variable`'s `Debug` includes its
 /// identity, so a second copy of that text is another use.
 fn kind_mentions_var(kind: &OpKind, var: &crate::flowspace::model::Variable) -> bool {
@@ -6031,6 +6055,7 @@ impl<'a> Transformer<'a> {
     ) -> bool {
         self.flavor_raw_ref_is_int_banked(result_ty)
             || result.is_some_and(|r| self.get_value_kind_var(r) == 'i')
+            || result.is_some_and(result_lltype_is_raw_ptr)
     }
 
     fn stamp_int_banked_cast_int_to_ptr_result(
@@ -12426,12 +12451,13 @@ impl<'a> Transformer<'a> {
             };
             let base = base.clone();
             self.stamp_value_kind_from_value_type(graph, op.result.clone(), &ValueType::Int);
-            // `jtransform.py handle_getfield_typeptr` emits one `-live-` +
-            // `guard_class` on the instance; the method-slot getfield is
-            // then a pure read. The fat-pointer vtable word is that
-            // instance's class: `promote_dyn_vtable_word` emits the one
-            // guard on the FatLen / FatVtable load, and two `method_*`
-            // reads on the same strategy share it. Do not re-guard here.
+            // `jtransform.py Transformer.handle_getfield_typeptr` emits
+            // `-live-` + `guard_class` at each call site. The method-slot
+            // getfield is then a pure read off the now-constant class.
+            // Promote the vtable word here when its producer is outside
+            // this graph (a parameter, a call result, the fat-dyn out-slot
+            // load). In-graph FatLen / FatVtable reads are already
+            // promoted by `promote_dyn_vtable_word`.
             self.notes.push(GraphTransformNote {
                 function: graph_name.to_string(),
                 detail: format!(
@@ -12440,15 +12466,35 @@ impl<'a> Transformer<'a> {
                     field.name
                 ),
             });
-            return RewriteResult::Replace(vec![SpaceOperation {
+            let slot = SpaceOperation {
                 result: op.result.clone(),
                 kind: OpKind::FieldRead {
-                    base,
+                    base: base.clone(),
                     field: field.clone(),
                     ty: ValueType::Int,
                     pure: true,
                 },
-            }]);
+            };
+            if !base_is_promoted_vtable_word(graph, &base)
+                && defining_const_kind(graph, &base).is_none()
+            {
+                let kind_char = vtable_word_guard_kind(&base);
+                return RewriteResult::Replace(vec![
+                    SpaceOperation {
+                        result: None,
+                        kind: OpKind::live(),
+                    },
+                    SpaceOperation {
+                        result: None,
+                        kind: OpKind::GuardValue {
+                            value: base,
+                            kind_char,
+                        },
+                    },
+                    slot,
+                ]);
+            }
+            return RewriteResult::Replace(vec![slot]);
         }
         // `jtransform.py rewrite_op_getsubstruct` refuses a GC container:
         // emitting the field's first word as a Ref and then reading `buf`
@@ -13649,6 +13695,15 @@ impl<'a> Transformer<'a> {
                 "getarrayitem_raw_r not supported \
                  (jtransform.py rewrite_op_getarrayitem) — graph {graph_name}, \
                  array_type_id {array_type_id:?}, item_ty {typed_item_ty:?}"
+            );
+        }
+        {
+            use crate::translator::rtyper::lltypesystem::lltype::GcKind;
+            assert!(
+                !array
+                    .as_ref()
+                    .is_some_and(|a| a._gckind == GcKind::Gc && a.OF.is_container_type()),
+                "GcArray of container item reached rewrite_op_getarrayitem; rtype_getitem must materialize Interior {{ptr,index}}"
             );
         }
         // `jtransform.py rewrite_op_getarrayitem`: `immut =
@@ -25681,6 +25736,56 @@ mod tests {
         }
     }
 
+    /// `pairtype(PtrRepr, IntegerRepr).rtype_getitem` must malloc Interior
+    /// `{ptr,index}` before `rewrite_op_getarrayitem`. A leftover Ref
+    /// ArrayRead of a GcArray of container item is a lowering error.
+    #[test]
+    #[should_panic(expected = "GcArray of container item reached rewrite_op_getarrayitem")]
+    fn rewrite_op_getarrayitem_rejects_gcarray_of_interior_container_item() {
+        use crate::model::ArrayGcKind;
+        use crate::translator::rtyper::lltypesystem::lltype::{
+            Array, LowLevelType, Ptr, PtrTarget, Struct, VOID,
+        };
+
+        let cell = Struct::new("Cell", vec![("payload".into(), VOID)]);
+        let array_ll = Array::gc(LowLevelType::Struct(Box::new(cell)));
+        let mut graph = FunctionGraph::new("cell_getitem");
+        let base = graph.alloc_value_var();
+        base.set_concretetype(Some(LowLevelType::Ptr(Box::new(Ptr {
+            TO: PtrTarget::Array(array_ll.clone()),
+        }))));
+        let index = graph.alloc_value_var();
+        let result = graph.alloc_value_var();
+        let op = SpaceOperation {
+            result: Some(result),
+            kind: OpKind::ArrayRead {
+                base: base.clone(),
+                index: index.clone(),
+                item_ty: ValueType::Ref(None),
+                array_type_id: Some("GcArray<Cell>".into()),
+                array: Some(array_ll),
+                nolength: false,
+                gckind: ArrayGcKind::Gc,
+                pure: false,
+                taken_by_address: false,
+            },
+        };
+        graph
+            .block_mut(graph.startblock)
+            .operations
+            .push(op.clone());
+        let config = GraphTransformConfig::default();
+        let mut transformer = Transformer::new(&config);
+        let _ = transformer.rewrite_op_getarrayitem(
+            &op,
+            &base,
+            &index,
+            &ValueType::Ref(None),
+            "cell_getitem",
+            &graph,
+        );
+    }
+
     #[test]
     fn call_is_keepalive_until_here_matches_exact_path_only() {
         let exact =
@@ -31749,6 +31854,72 @@ mod tests {
                 .any(|op| matches!(op.kind, OpKind::GuardValue { .. })),
             "slice FatLen must not emit a vtable guard: {slice_ops:?}"
         );
+    }
+
+    /// A `{vtable}` `method_*` read whose base is a graph input (the
+    /// vtable word produced outside this graph) emits `-live-` +
+    /// `guard_value` on that input before the slot getfield.
+    /// `jtransform.py Transformer.handle_getfield_typeptr`.
+    #[test]
+    fn transform_graph_promotes_method_slot_vtable_word_from_input() {
+        let mut graph = FunctionGraph::new("method_slot_from_input");
+        let vtable = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::Input {
+                    name: "vtable".into(),
+                    ty: ValueType::Int,
+                    class_root: None,
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        let method = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::FieldRead {
+                    base: vtable.clone(),
+                    field: FieldDescriptor::new(
+                        "method_add",
+                        Some("dictmultiobject::DictStrategy::{vtable}".into()),
+                    ),
+                    ty: ValueType::Int,
+                    pure: true,
+                },
+                true,
+            )
+            .unwrap();
+        graph.set_return(graph.startblock, Some(method));
+
+        let transformed = transform_graph(&graph, &GraphTransformConfig::default());
+        let ops = &transformed
+            .graph
+            .block(transformed.graph.startblock)
+            .operations;
+        let kinds: Vec<&str> = ops
+            .iter()
+            .map(|op| match &op.kind {
+                OpKind::Input { .. } => "input",
+                OpKind::FieldRead { field, .. } if field.is_vtable_method_slot() => "method",
+                OpKind::Live { .. } => "live",
+                OpKind::GuardValue {
+                    kind_char: 'i',
+                    value,
+                } if value == &vtable => "guard_i",
+                other => panic!("unexpected op {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            ["input", "live", "guard_i", "method"],
+            "out-of-graph vtable word is live + guard_value then the slot read: {ops:?}"
+        );
+        let guard_count = ops
+            .iter()
+            .filter(|op| matches!(op.kind, OpKind::GuardValue { .. }))
+            .count();
+        assert_eq!(guard_count, 1, "one GuardValue on the input: {ops:?}");
     }
 
     #[test]
@@ -59021,9 +59192,11 @@ mod tests {
     /// receiver with two registered impls, run the rtyper-equivalent
     /// `lower_indirect_calls` pass and then `Transformer::transform`,
     /// and assert the post-jtransform sequence is exactly
-    /// `[FieldRead method_*, Live, GuardValue{kind='i'},
+    /// `[Live, GuardValue (vtable word), FieldRead method_*, Live,
+    ///   GuardValue{kind='i'} (funcptr),
     ///   CallResidual{funcptr=Value(_), indirect_targets=Some}, Live]`.
-    /// RPython `jtransform.py + 538-553` orthodox port parity.
+    /// `Transformer.handle_getfield_typeptr` promotes the class word at
+    /// the call site; `jtransform.py` 538-553 then guards the funcptr.
     #[test]
     fn lower_indirect_call_op_emit_order() {
         use crate::call::CallControl;
@@ -59061,7 +59234,7 @@ mod tests {
             .unwrap();
         push_vtable_slot_indirect_call(
             &mut graph,
-            receiver_var,
+            receiver_var.clone(),
             Vec::new(),
             "Handler",
             "run",
@@ -59081,23 +59254,35 @@ mod tests {
         let ops = &result.graph.block(graph.startblock).operations;
         let post_input = &ops[1..];
         assert!(
-            matches!(
-                &post_input[0].kind,
-                OpKind::FieldRead { field, .. } if field.name == "method_run"
-            ),
-            "expected FieldRead method_run first, got {:?}",
+            matches!(post_input[0].kind, OpKind::Live { .. }),
+            "expected Live first (vtable-word promote), got {:?}",
             post_input[0].kind
         );
-        assert!(
-            matches!(post_input[1].kind, OpKind::Live { .. }),
-            "expected Live second, got {:?}",
-            post_input[1].kind
-        );
-        match &post_input[2].kind {
-            OpKind::GuardValue { kind_char: 'i', .. } => {}
-            other => panic!("expected GuardValue kind='i', got {other:?}"),
+        match &post_input[1].kind {
+            OpKind::GuardValue { value, .. } => assert_eq!(
+                value, &receiver_var,
+                "vtable-word GuardValue must name the method-slot base"
+            ),
+            other => panic!("expected GuardValue on the vtable word, got {other:?}"),
         }
-        match &post_input[3].kind {
+        assert!(
+            matches!(
+                &post_input[2].kind,
+                OpKind::FieldRead { field, .. } if field.name == "method_run"
+            ),
+            "expected FieldRead method_run after the vtable-word guard, got {:?}",
+            post_input[2].kind
+        );
+        assert!(
+            matches!(post_input[3].kind, OpKind::Live { .. }),
+            "expected Live before the funcptr guard, got {:?}",
+            post_input[3].kind
+        );
+        match &post_input[4].kind {
+            OpKind::GuardValue { kind_char: 'i', .. } => {}
+            other => panic!("expected GuardValue kind='i' on the funcptr, got {other:?}"),
+        }
+        match &post_input[5].kind {
             OpKind::CallResidual {
                 funcptr: CallFuncPtr::Value(_),
                 indirect_targets: Some(t),
@@ -59110,9 +59295,9 @@ mod tests {
         // jtransform.py handle_residual_call(..., may_call_jitcodes=True)
         // forces a trailing `-live-`.
         assert!(
-            matches!(post_input[4].kind, OpKind::Live { .. }),
+            matches!(post_input[6].kind, OpKind::Live { .. }),
             "expected trailing Live, got {:?}",
-            post_input[4].kind
+            post_input[6].kind
         );
     }
 
@@ -59325,7 +59510,7 @@ mod tests {
         let has_result = !matches!(result_ty, ValueType::Void);
         push_vtable_slot_indirect_call(
             &mut graph,
-            receiver_var,
+            receiver_var.clone(),
             extras_vars,
             "T",
             "m",
@@ -59349,27 +59534,39 @@ mod tests {
             .collect();
 
         assert!(
-            matches!(
-                &post_input[0].kind,
-                OpKind::FieldRead { field, .. } if field.name == "method_m"
-            ),
-            "expected FieldRead method_m first, got {:?}",
+            matches!(post_input[0].kind, OpKind::Live { .. }),
+            "expected Live first (vtable-word promote), got {:?}",
             post_input[0].kind,
         );
+        match &post_input[1].kind {
+            OpKind::GuardValue { value, .. } => assert_eq!(
+                value, &receiver_var,
+                "vtable-word GuardValue must name the method-slot base"
+            ),
+            other => panic!("expected GuardValue on the vtable word, got {other:?}"),
+        }
         assert!(
-            matches!(post_input[1].kind, OpKind::Live { .. }),
-            "expected Live second, got {:?}",
-            post_input[1].kind,
+            matches!(
+                &post_input[2].kind,
+                OpKind::FieldRead { field, .. } if field.name == "method_m"
+            ),
+            "expected FieldRead method_m after the vtable-word guard, got {:?}",
+            post_input[2].kind,
+        );
+        assert!(
+            matches!(post_input[3].kind, OpKind::Live { .. }),
+            "expected Live before the funcptr guard, got {:?}",
+            post_input[3].kind,
         );
         assert!(
             matches!(
-                post_input[2].kind,
+                post_input[4].kind,
                 OpKind::GuardValue { kind_char: 'i', .. }
             ),
-            "expected GuardValue kind_char='i', got {:?}",
-            post_input[2].kind,
+            "expected GuardValue kind_char='i' on the funcptr, got {:?}",
+            post_input[4].kind,
         );
-        match &post_input[3].kind {
+        match &post_input[5].kind {
             OpKind::CallResidual {
                 funcptr: CallFuncPtr::Value(_),
                 args_i,
@@ -59390,9 +59587,9 @@ mod tests {
             }
         }
         assert!(
-            matches!(post_input[4].kind, OpKind::Live { .. }),
+            matches!(post_input[6].kind, OpKind::Live { .. }),
             "expected trailing Live (may_call_jitcodes=true), got {:?}",
-            post_input[4].kind,
+            post_input[6].kind,
         );
     }
 
@@ -59451,10 +59648,12 @@ mod tests {
     /// `find_all_graphs_for_tests`, so `candidate_graphs` stays empty
     /// and `guess_call_kind(op)` falls through to `CallKind::Residual`
     /// via the `graphs_from(op)` call.py fall-through.
-    /// Emit is `[FieldRead method_*, CallResidual{indirect_targets: None},
-    /// Live?]` — the trailing `-live-` appears only when the descriptor's
-    /// `can_raise` is true, which is the default for non-elidable
-    /// family calls.
+    /// Emit is `[Live, GuardValue (vtable word), FieldRead method_*,
+    /// CallResidual{indirect_targets: None}, Live?]` — no funcptr
+    /// `int_guard_value` (`handle_residual_indirect_call` aliases
+    /// `handle_residual_call`). The trailing `-live-` appears only when
+    /// the descriptor's `can_raise` is true, which is the default for
+    /// non-elidable family calls.
     #[cfg(test)]
     fn check_indirect_residual_call_kind(
         extras: &[ValueType],
@@ -59559,7 +59758,7 @@ mod tests {
         let has_result = !matches!(result_ty, ValueType::Void);
         push_vtable_slot_indirect_call(
             &mut graph,
-            receiver_var,
+            receiver_var.clone(),
             extras_vars,
             "T",
             "m",
@@ -59583,24 +59782,36 @@ mod tests {
             .collect();
 
         assert!(
-            matches!(
-                &post_input[0].kind,
-                OpKind::FieldRead { field, .. } if field.name == "method_m"
-            ),
-            "expected FieldRead method_m first, got {:?}",
+            matches!(post_input[0].kind, OpKind::Live { .. }),
+            "expected Live first (vtable-word promote), got {:?}",
             post_input[0].kind,
         );
-        // Residual path must NOT emit the [Live, GuardValue] prefix —
-        // upstream `jtransform.py:536` aliases
+        match &post_input[1].kind {
+            OpKind::GuardValue { value, .. } => assert_eq!(
+                value, &receiver_var,
+                "vtable-word GuardValue must name the method-slot base"
+            ),
+            other => panic!("expected GuardValue on the vtable word, got {other:?}"),
+        }
+        assert!(
+            matches!(
+                &post_input[2].kind,
+                OpKind::FieldRead { field, .. } if field.name == "method_m"
+            ),
+            "expected FieldRead method_m after the vtable-word guard, got {:?}",
+            post_input[2].kind,
+        );
+        // Residual path must NOT emit a funcptr [Live, GuardValue] after
+        // the slot read — upstream `jtransform.py` aliases
         // `handle_residual_indirect_call = handle_residual_call`.
         assert!(
-            !post_input
+            !post_input[3..]
                 .iter()
                 .any(|op| matches!(op.kind, OpKind::GuardValue { .. })),
-            "residual path must not emit int_guard_value, got ops: {:?}",
+            "residual path must not emit int_guard_value on the funcptr, got ops: {:?}",
             post_input.iter().map(|op| &op.kind).collect::<Vec<_>>(),
         );
-        match &post_input[1].kind {
+        match &post_input[3].kind {
             OpKind::CallResidual {
                 funcptr: CallFuncPtr::Value(_),
                 args_i,
@@ -65048,6 +65259,111 @@ mod tests {
             super::dict_lookup_entry_array_id(&cc, owner).as_deref(),
             Some("GcArray<pyre_object::rordereddict_entries::Entry<ObjectKey,*mut PyObject>>")
         );
+    }
+
+    /// FLAG_STORE `ll_dict_lookup_store_trampoline` carries
+    /// `ordereddict.lookup(d, key, hash, 1)`, so the residual is
+    /// `OS_DICT_LOOKUP` with the entries field and entry-array extra descrs.
+    #[test]
+    fn store_lookup_trampoline_residual_is_dict_lookup_with_two_extradescrs() {
+        use crate::call::CallControl;
+        use crate::front::StructFieldRegistry;
+        use crate::parse::CallPath;
+        use crate::translator::rtyper::lltypesystem::lltype::{
+            LowLevelType, Ptr, PtrTarget, Struct,
+        };
+
+        let entry = "pyre_object::rordereddict_entries::Entry<i64,*mut PyObject>";
+        let owner = "pyre_object::rordereddict::RDict<i64,*mut PyObject,IntKeyHash>";
+        let mut fields = StructFieldRegistry::default();
+        fields.fields.insert(
+            entry.to_string(),
+            vec![
+                ("key".to_string(), "i64".to_string()),
+                ("f_valid".to_string(), "bool".to_string()),
+                ("value".to_string(), "*mut PyObject".to_string()),
+                ("f_hash".to_string(), "u64".to_string()),
+            ],
+        );
+        fields.fields.insert(
+            owner.to_string(),
+            vec![
+                ("indexes".to_string(), "*mut TypedItemsBlock".to_string()),
+                ("entries".to_string(), "*mut GcEntries".to_string()),
+            ],
+        );
+        let mut names = std::collections::HashSet::new();
+        names.insert(entry.to_string());
+        names.insert(owner.to_string());
+
+        let mut cc = CallControl::new();
+        cc.set_known_struct_names(names);
+        cc.set_struct_fields(fields);
+        let path = CallPath::from_segments(["ll_dict_lookup_store_trampoline"]);
+        cc.mark_oopspec(
+            path.clone(),
+            "ordereddict.lookup(d, key, hash, 1)".to_string(),
+        );
+        cc.mark_oopspec_argnames(
+            path,
+            vec![
+                "d".to_string(),
+                "key".to_string(),
+                "hash".to_string(),
+                "flag".to_string(),
+            ],
+        );
+
+        let mut graph = FunctionGraph::new("store_lookup_site");
+        let d = graph.alloc_value_var_with_type(ConcreteType::GcRef);
+        let key = graph.alloc_value_var_with_type(ConcreteType::Signed);
+        let hash = graph.alloc_value_var_with_type(ConcreteType::Signed);
+        let flag = graph.alloc_value_var_with_type(ConcreteType::Signed);
+        let result = graph.alloc_value_var_with_type(ConcreteType::Signed);
+        d.set_concretetype(Some(LowLevelType::Ptr(Box::new(Ptr {
+            TO: PtrTarget::Struct(Struct::new(owner, vec![])),
+        }))));
+        let startblock = graph.startblock;
+        graph.push_op_var(
+            startblock,
+            OpKind::Call {
+                target: CallTarget::function_path(["ll_dict_lookup_store_trampoline"]),
+                args: crate::model::call_args(vec![d, key, hash, flag]),
+                result_ty: ValueType::Int,
+            },
+            false,
+        );
+        graph
+            .block_mut(startblock)
+            .operations
+            .last_mut()
+            .unwrap()
+            .result = Some(result);
+
+        let config = GraphTransformConfig::default();
+        let transformed = Transformer::new(&config)
+            .with_callcontrol(&mut cc)
+            .transform(&graph);
+        let ops = &transformed.graph.block(startblock).operations;
+        let descriptor = ops
+            .iter()
+            .find_map(|op| match &op.kind {
+                OpKind::CallResidual { descriptor, .. } => Some(descriptor),
+                _ => None,
+            })
+            .expect("store lookup trampoline must residualize as a call");
+        assert_eq!(descriptor.extra_info.oopspecindex, OopSpecIndex::DictLookup);
+        let extras = descriptor
+            .extra_info
+            .extradescrs
+            .as_ref()
+            .expect("OS_DICT_LOOKUP carries two extra descrs");
+        assert_eq!(
+            extras.len(),
+            2,
+            "entries field + entry array, got {extras:?}"
+        );
+        assert_eq!(descriptor.extra_info.extraeffect, ExtraEffect::CanRaise);
     }
 
     /// `rlist.py` `ll_extend_with_str_slice_startonly` is residual because

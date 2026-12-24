@@ -236,3 +236,18 @@ fn inherited_dyn_impl_methods_name_module_dict_hashed_not_unicode_override() {
         "UnicodeDictStrategy overrides getitem_str_hashed: {rows:?}"
     );
 }
+
+#[test]
+fn w_set_add_checked_is_present() {
+    let object = load_llbc(OBJECT_LLBC);
+    assert!(
+        object.local_fn("w_set_add_checked").is_some(),
+        "w_set_add_checked missing from pyre-object LLBC"
+    );
+    assert!(
+        object
+            .local_fn(concat!("set_strategy_add_", "key_ptr"))
+            .is_none(),
+        "deleted pointer-to-ObjectKey add residual must not remain in pyre-object LLBC"
+    );
+}

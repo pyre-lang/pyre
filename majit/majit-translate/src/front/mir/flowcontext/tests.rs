@@ -25,18 +25,18 @@ use majit_charon_reader::{Llbc, ullbc::TyRef};
 use crate::front::mir::tests::{
     adt_node, boxing_cluster_ctor_new_counts, boxing_cluster_with_nested_header, c_layout,
     calls_leaf, code_struct, control_flow_enum, count_branch_calls, count_method_calls, disc_site,
-    empty_llbc, empty_struct_attrs, fixture_item_meta, fixture_llbc, graph_call_leaves, graph_ops,
-    i64_field, ident_path, interior_assign, interior_bb, interior_caller, interior_i64,
-    interior_local, interior_meta, interior_opaque, interior_place, interior_raw_mut,
-    interior_return, interior_struct, interior_use, interior_usize, leftover_fmt_message_paths,
-    llbc_with_types, llbc_with_types_and_traits, llbc_with_types_traits, lower_object_fn,
-    named_adt, ok_ctor_shape, option_adt_node, option_enum, option_int_arg, option_ok_or_else_site,
-    push_fn_const, replace_struct_ctors, result_adt_node, result_enum, rows, same_as_count,
-    some_ctor_ops, some_ctor_shape, struct_ctor_graph, struct_ctor_ops, struct_decl, struct_news,
-    type_decl_struct, tyref_to_attr_value_type, window_call_leafs, window_empty_generics,
-    window_graph_ops, window_llbc, window_local, window_meta, window_mut_u8_ptr, window_opaque_fun,
-    window_place, window_shared_slice, window_slice, window_span, window_u8,
-    window_unwind_and_return_blocks, window_usize,
+    empty_llbc, empty_struct_attrs, fixture_item_meta, fixture_llbc, gctype_impl_row,
+    gctype_trait_decl, graph_call_leaves, graph_ops, i64_field, ident_path, interior_assign,
+    interior_bb, interior_caller, interior_i64, interior_local, interior_meta, interior_opaque,
+    interior_place, interior_raw_mut, interior_return, interior_struct, interior_use,
+    interior_usize, leftover_fmt_message_paths, llbc_with_types, llbc_with_types_traits,
+    lower_object_fn, named_adt, ok_ctor_shape, option_adt_node, option_enum, option_int_arg,
+    option_ok_or_else_site, push_fn_const, replace_struct_ctors, result_adt_node, result_enum,
+    rows, same_as_count, some_ctor_ops, some_ctor_shape, struct_ctor_graph, struct_ctor_ops,
+    struct_decl, struct_news, type_decl_struct, tyref_to_attr_value_type, window_call_leafs,
+    window_empty_generics, window_graph_ops, window_llbc, window_local, window_meta,
+    window_mut_u8_ptr, window_opaque_fun, window_place, window_shared_slice, window_slice,
+    window_span, window_u8, window_unwind_and_return_blocks, window_usize,
 };
 
 /// Per-graph simplification after lowering — the model-layer slice of
@@ -150,7 +150,9 @@ fn unknown_array_items_offset_stops_direct_arrayitems() {
 /// `Entry`, pinned by `array_field_items_offset` above).
 #[test]
 fn entries_item_ptr_gcentries_i64_gcref_items_offset_is_8() {
+    use crate::flowspace::model::ConstValue;
     use crate::model::{CallTarget, OpKind};
+    use crate::translator::rtyper::lltypesystem::lltype::{LowLevelType, PtrTarget};
     let path = crate::runtime_names::artifacts::OBJECT_ULLBC;
     let llbc = crate::test_support::load_ullbc(path);
     let name_path = "pyre_object::rordereddict_entries::entries_item_ptr";
@@ -256,7 +258,7 @@ fn entries_item_ptr_gcentries_i64_gcref_items_offset_is_8() {
         let mut saw_interior = false;
         let mut saw_ptr = false;
         let mut saw_index = false;
-        let mut saw_cast = false;
+        let mut saw_address_cast = false;
         let mut nonzero_const = None;
         for block in &graph.blocks {
             for op in &block.operations {
@@ -276,12 +278,21 @@ fn entries_item_ptr_gcentries_i64_gcref_items_offset_is_8() {
                     }
                     OpKind::Call {
                         target: CallTarget::FunctionPath { segments, .. },
+                        args,
                         ..
                     } if segments
                         .last()
                         .is_some_and(|leaf| leaf == "cast_int_to_ptr") =>
                     {
-                        saw_cast = true;
+                        // The null branch is nullptr(Interior), not an
+                        // address into the array. Both branches use the
+                        // same InteriorPtrRepr.lowleveltype.
+                        let is_null = matches!(args.get(1), Some(crate::model::LinkArg::Const(c)) if c.value == ConstValue::Int(0));
+                        let is_interior = op.result.as_ref().and_then(|v| v.concretetype()).is_some_and(|ty| {
+                            matches!(ty, LowLevelType::Ptr(ptr) if matches!(&ptr.TO, PtrTarget::Struct(st)
+                                if st._hints.get("interior_ptr_type") == Some(&ConstValue::Bool(true))))
+                        });
+                        saw_address_cast |= !is_null || !is_interior;
                     }
                     OpKind::ConstInt(n) if *n != 0 => nonzero_const = Some(*n),
                     _ => {}
@@ -294,7 +305,7 @@ fn entries_item_ptr_gcentries_i64_gcref_items_offset_is_8() {
             graph.dump()
         );
         assert!(
-            !saw_cast,
+            !saw_address_cast,
             "a GcArray item pointer is not cast_int_to_ptr of an interior address"
         );
         assert_eq!(
@@ -13859,6 +13870,208 @@ fn resolve_aggregate_adt_rdict_hasher_field_is_void() {
     }
 }
 
+/// `RDict.hash_builder: S` instantiated at a two-fn-pointer hasher
+/// (`rordereddict.py` `get_ll_dict` `fnkeyeq`/`fnkeyhash`) is two
+/// pointer-width fields at the tail, not Void.
+#[test]
+fn resolve_aggregate_adt_rdict_custom_hasher_fields_are_two_fnptrs() {
+    let obj_ptr = serde_json::json!({"RawPtr": [adt_node(2), "Mut"]});
+    let eq_fn = serde_json::json!({
+        "FnPtr": {
+            "skip_binder": {
+                "inputs": [obj_ptr.clone(), obj_ptr.clone()],
+                "output": {"Scalar": "Bool"},
+                "is_unsafe": true
+            }
+        }
+    });
+    let hash_fn = serde_json::json!({
+        "FnPtr": {
+            "skip_binder": {
+                "inputs": [obj_ptr.clone()],
+                "output": {"Scalar": {"Integer": {"Signed": "I64"}}},
+                "is_unsafe": true
+            }
+        }
+    });
+    // `collect_by_value_struct_leaves` is fail-closed on Charon size / align /
+    // offset, and `type_decl_struct` carries no layout.
+    let with_layout = |mut decl: serde_json::Value, size: u64, offsets: &[u64]| {
+        decl["layout"] = serde_json::json!([{
+            "key": "",
+            "value": {
+                "size": size,
+                "align": 8,
+                "variant_layouts": [{"field_offsets": offsets}]
+            }
+        }]);
+        decl
+    };
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![
+            with_layout(
+                type_decl_struct(
+                    0,
+                    &["rordereddict", "RDict"],
+                    vec![
+                        serde_json::json!({
+                            "name": "num_live_items",
+                            "ty": {"Scalar": {"Integer": {"Unsigned": "Usize"}}},
+                            "attr_info": null
+                        }),
+                        serde_json::json!({
+                            "name": "hash_builder",
+                            "ty": {"TypeVar": {"Bound": [0, 2]}},
+                            "attr_info": null
+                        }),
+                    ],
+                ),
+                24,
+                &[0, 8],
+            ),
+            type_decl_struct(1, &["dictmultiobject", "ObjectKey"], vec![]),
+            type_decl_struct(2, &["pyobject", "PyObject"], vec![]),
+            with_layout(
+                type_decl_struct(
+                    3,
+                    &["dictmultiobject", "ObjectKeyBuildHasher"],
+                    vec![
+                        serde_json::json!({
+                            "name": "fnkeyeq",
+                            "ty": eq_fn,
+                            "attr_info": null
+                        }),
+                        serde_json::json!({
+                            "name": "fnkeyhash",
+                            "ty": hash_fn,
+                            "attr_info": null
+                        }),
+                    ],
+                ),
+                16,
+                &[0, 8],
+            ),
+        ],
+        vec![],
+    );
+    let span = serde_json::json!({"data": {
+        "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
+    }});
+    let body: super::Unstructured = serde_json::from_value(serde_json::json!({
+        "locals": {"arg_count": 0, "locals": []}, "body": [], "span": span
+    }))
+    .unwrap();
+    let dont_look_inside = std::collections::HashSet::new();
+    let accum = super::AccumulatorFacts::build(&llbc, &body);
+    let tombstoned = std::collections::HashSet::new();
+    let gc_struct_ids_llbc = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
+    let lowering = super::Lowering::new(
+        &llbc,
+        "fixture".into(),
+        &body,
+        crate::HostStaticAddrs::default(),
+        &[],
+        None,
+        &dont_look_inside,
+        crate::front::mir::empty_hint_set(),
+        &tombstoned,
+        &gc_struct_ids_llbc,
+        super::no_immutable_fields(),
+        &std::collections::HashSet::<String>::new(),
+        &accum,
+        &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
+        false,
+        false,
+    )
+    .unwrap();
+    let kind = serde_json::json!({"Adt": [0]});
+    let dest = TyRef::Other(named_adt(0, vec![adt_node(1), adt_node(2), adt_node(3)]).into());
+    let (_path, _leaf, fields, _, _, _) = lowering
+        .resolve_aggregate_adt(&kind, Some(&dest))
+        .expect("RDict constructor")
+        .expect("RDict constructor");
+    let hasher = fields
+        .iter()
+        .find(|(name, _, _)| name == "hash_builder")
+        .expect("hash_builder field");
+    assert!(
+        hasher
+            .2
+            .as_ref()
+            .is_some_and(|ty| !super::tyref_is_void_zst(ty, &llbc)),
+        "custom hasher TyRef is stored"
+    );
+    let hasher_kind = serde_json::json!({"Adt": [3]});
+    let hasher_dest = TyRef::Other(adt_node(3).into());
+    let (_path, _leaf, hasher_fields, _, _, _) = lowering
+        .resolve_aggregate_adt(&hasher_kind, Some(&hasher_dest))
+        .expect("ObjectKeyBuildHasher constructor")
+        .expect("ObjectKeyBuildHasher constructor");
+    assert_eq!(hasher_fields.len(), 2);
+    assert_eq!(hasher_fields[0].0, "fnkeyeq");
+    assert_eq!(hasher_fields[1].0, "fnkeyhash");
+    for (name, spelling, ty) in &hasher_fields {
+        assert!(
+            ty.as_ref()
+                .is_some_and(|ty| !super::tyref_is_void_zst(ty, &llbc)),
+            "{name} occupies a slot"
+        );
+        let field_ty = ty.as_ref().expect("hasher field TyRef");
+        assert_eq!(
+            super::tyref_to_value_type(field_ty, &llbc),
+            crate::model::ValueType::Int,
+            "{name} spelling={spelling} is pointer-width"
+        );
+    }
+    let rdict_td = llbc.type_by_id(0).expect("RDict TypeDecl");
+    let leaves = super::collect_by_value_struct_leaves(
+        rdict_td,
+        &dest,
+        &llbc,
+        &tombstoned,
+        &gc_struct_ids_llbc,
+        &std::collections::HashSet::<String>::new(),
+        None,
+    );
+    assert!(
+        leaves.len() >= 2,
+        "custom hasher contributes tail fields; leaves={leaves:?}"
+    );
+    let tail = &leaves[leaves.len() - 2..];
+    for leaf in tail {
+        assert_eq!(
+            leaf.ty,
+            crate::model::ValueType::Int,
+            "tail field {} is pointer-width",
+            leaf.field.name
+        );
+    }
+    let tail_names: Vec<&str> = tail.iter().map(|leaf| leaf.field.name.as_str()).collect();
+    assert!(
+        tail_names.iter().any(|n| n.contains("fnkeyeq")),
+        "fnkeyeq at tail: {tail_names:?}"
+    );
+    assert!(
+        tail_names.iter().any(|n| n.contains("fnkeyhash")),
+        "fnkeyhash at tail: {tail_names:?}"
+    );
+    let shape = lowering
+        .aggregate_shape(&kind, &dest, 2)
+        .expect("RDict shape");
+    match shape {
+        super::AggregateShape::Ctor(ctor) => {
+            assert_eq!(ctor.fields.len(), 2);
+            assert!(!ctor.fields[0].void, "num_live_items stays stored");
+            assert!(
+                !ctor.fields[1].void,
+                "custom hash_builder occupies two pointer words"
+            );
+        }
+        other => panic!("expected Ctor, got {other:?}"),
+    }
+}
+
 /// `aggregate_shape` of `Ok(Zst)` / `Ok(())` stamps `payload_void` and
 /// marks `__pos_0` void (`lltype.py` `Struct._names_without_voids`);
 /// `Ok(5i64)` does not.
@@ -17146,7 +17359,13 @@ fn gc_mut_ref_option_param_payload_and_reborrow_join_the_cell_set() {
         serde_json::json!([]),
         false,
     );
-    let llbc = llbc_with_types("fixture", vec![option_enum(0), handle, payload], vec![]);
+    let llbc = llbc_with_types_traits(
+        "fixture",
+        vec![option_enum(0), handle, payload],
+        vec![],
+        vec![gctype_trait_decl()],
+        vec![gctype_impl_row(2)],
+    );
     let tomb = no_tombstoned_leaves();
     let gc_struct_ids = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
     let raw_alloc = std::collections::HashSet::<String>::new();
@@ -18992,27 +19211,7 @@ fn concrete_i64_entry_rows_publish_one_qualified_spelling() {
         ],
         vec![interior_bb(vec![], interior_return())],
     );
-    let gctype_trait = serde_json::json!({
-        "def_id": 0,
-        "item_meta": interior_meta(&["majit_gc", "header", "GcType"], true)
-    });
-    let gctype_self = serde_json::json!({
-        "Value": [gc_entries, {
-            "Adt": {
-                "id": gc_entries,
-                "generics": {
-                    "regions": [],
-                    "types": [],
-                    "const_generics": [],
-                    "trait_refs": []
-                }
-            }
-        }]
-    });
-    let gctype_impl = serde_json::json!({
-        "impl_trait": {"id": 0, "generics": {"types": [gctype_self]}}
-    });
-    let llbc = llbc_with_types_and_traits(
+    let llbc = llbc_with_types_traits(
         "pyre_object",
         vec![
             struct_decl(obj_ty, &["pyre_object", "pyobject", "PyObject"], vec![]),
@@ -19045,8 +19244,8 @@ fn concrete_i64_entry_rows_publish_one_qualified_spelling() {
             ),
         ],
         vec![malloc, generic],
-        vec![gctype_trait],
-        vec![gctype_impl],
+        vec![gctype_trait_decl()],
+        vec![gctype_impl_row(gc_entries)],
     );
     use crate::model::ValueType;
     let gc = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();

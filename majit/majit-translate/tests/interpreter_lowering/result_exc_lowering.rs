@@ -545,6 +545,85 @@ fn contains_err_does_not_join_the_bool_return() {
     );
 }
 
+/// `getindex_w_index` is `try: int_w(...) except OperationError` spelled as a
+/// `match` on `Result<i64, PyError>`. The returnblock inputarg and every link
+/// into it are the unwrapped `i64` (`exceptiontransform.py`
+/// `transform_completely`), never the shell's `Ref`.
+#[test]
+fn getindex_w_returnblock_is_the_unwrapped_int() {
+    use majit_translate::model::{ConcreteType, FunctionGraph};
+    for name in ["getindex_w_index", "getindex_w_written"] {
+        let graph = lower_function(interp(), &format!("pyre_interpreter::baseobjspace::{name}"))
+            .unwrap_or_else(|e| panic!("lower {name}: {e}"));
+        let returned = &graph.block(graph.returnblock).inputargs[0];
+        assert_eq!(
+            FunctionGraph::concretetype_of(returned),
+            ConcreteType::Signed,
+            "{name}: returnblock inputarg"
+        );
+        let mut returns = 0usize;
+        for link in graph.blocks.iter().flat_map(|block| &block.exits) {
+            if link.target != graph.returnblock {
+                continue;
+            }
+            let LinkArg::Value(var) = &link.args[0] else {
+                panic!("{name}: return arg is a value");
+            };
+            assert_eq!(
+                FunctionGraph::concretetype_of(var),
+                ConcreteType::Signed,
+                "{name}: returned value"
+            );
+            returns += 1;
+        }
+        assert!(returns >= 1, "{name} returns");
+    }
+}
+
+/// `_check_len_result` returns `Result<i64, PyError>`: two `?` calls and a
+/// literal `Err` inside a root bracket, then the tail call
+/// `getindex_w_index(w_int)`. Every link into the returnblock carries that
+/// call's `i64`, so the CFG return kind is `FUNC.RESULT=i`
+/// (`call.py` `get_jitcode_calldescr`).
+#[test]
+fn check_len_result_returns_the_tail_call_payload() {
+    use majit_translate::model::{ConcreteType, FunctionGraph, LinkArg, ValueType};
+    let graph = lower_function(
+        interp(),
+        "pyre_interpreter::baseobjspace::_check_len_result",
+    )
+    .unwrap_or_else(|e| panic!("lower _check_len_result: {e}"));
+    let mut returns = 0usize;
+    for block in &graph.blocks {
+        for link in &block.exits {
+            if link.target != graph.returnblock {
+                continue;
+            }
+            assert_eq!(link.args.len(), 1, "i64 return has one arg");
+            let LinkArg::Value(var) = &link.args[0] else {
+                panic!("return arg is a value");
+            };
+            assert_eq!(
+                FunctionGraph::concretetype_of(var),
+                ConcreteType::Signed,
+                "CFG return kind must be the i64 payload"
+            );
+            match return_producer(&graph, var) {
+                Some(OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    result_ty,
+                    ..
+                }) if segments.last().map(String::as_str) == Some("getindex_w_index") => {
+                    assert_eq!(*result_ty, ValueType::Int, "tail call result type");
+                }
+                other => panic!("return {var:?} is not getindex_w_index's i64: {other:?}"),
+            }
+            returns += 1;
+        }
+    }
+    assert!(returns >= 1, "_check_len_result returns");
+}
+
 /// The catch-and-rewrap fallback rebuilds the shell from the call's result,
 /// which means that result IS the payload — so the call has to be retyped
 /// like the diamond and tail-forward arms do.
@@ -1379,6 +1458,9 @@ fn raise_path_calls_in(llbc: &'static Llbc, name: &str) -> (usize, usize, usize)
                 // constructor.  Counting them as ctors inflates a formatted
                 // `type_error` site that also pins across `is_iterable`.
                 Some("pin" | "reload" | "from_exc_object") => {}
+                // OperationError(w_type, w_value) already carries its lazy
+                // value. It is not an eager message-taking PyError ctor.
+                Some("from_type_and_value") => {}
                 Some(_) if segments.len() >= 2 && segments[segments.len() - 2] == "PyError" => {
                     ctors += 1
                 }
@@ -1950,7 +2032,7 @@ fn result_map_of_some_builds_the_option_instead_of_a_fn_const() {
 }
 
 fn is_pyerror_handle_root(root: &str) -> bool {
-    root.rsplit("::").next() == Some("PyError")
+    matches!(root.rsplit("::").next(), Some("PyError" | "PyErrorObject"))
 }
 
 /// `PyError(make_pyerror(...))` is one pointer word. Value typing keeps
@@ -2006,7 +2088,7 @@ fn assert_pyerror_wrap_is_one_word(graph: &majit_translate::model::FunctionGraph
     );
     assert!(
         !handle_retags.is_empty(),
-        "{name}: PyError construction recasts the pointer onto the handle class, got {handle_retags:?}"
+        "{name}: PyError construction recasts the pointer onto the PyError carrier class, got {handle_retags:?}"
     );
 }
 
@@ -5297,4 +5379,174 @@ fn question_mark_on_a_literal_result_join_has_no_branch() {
             .count();
         assert!(raises >= 2, "{name} raises on {raises} links");
     }
+}
+
+fn pyerror_struct_ctor_names(graph: &majit_translate::model::FunctionGraph) -> Vec<String> {
+    graph
+        .blocks
+        .iter()
+        .flat_map(|block| block.operations.iter())
+        .filter_map(|op| match &op.kind {
+            OpKind::Call {
+                target:
+                    CallTarget::SyntheticTransparentCtor {
+                        name, is_struct, ..
+                    },
+                ..
+            } if *is_struct && (name.contains("PyError") && !name.contains("PyErrorObject")) => {
+                Some(name.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// `PyError(ptr)` is one pointer word (`retag_error_carrier`). A named-struct
+/// `New` of `error::PyError.__pos_0` is a second object; residual callees
+/// (`wrap_set_element_hash_error_raw`, `pyerror_to_exc_object`) take the
+/// payload (`*mut PyErrorObject`).
+#[test]
+fn from_exc_object_does_not_malloc_the_handle() {
+    let graph = lower_function(interp(), "from_exc_object")
+        .unwrap_or_else(|e| panic!("lower from_exc_object: {e}"));
+    let ctors = pyerror_struct_ctor_names(&graph);
+    assert!(
+        ctors.is_empty(),
+        "from_exc_object allocated a PyError wrapper: {ctors:?}"
+    );
+    let residual = graph.blocks.iter().any(|block| {
+        block.operations.iter().any(|op| {
+            matches!(
+                &op.kind,
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } if segments.last().map(String::as_str) == Some("pyerror_from_exc_object")
+            )
+        })
+    });
+    assert!(residual, "from_exc_object lost pyerror_from_exc_object");
+}
+
+/// `wrap_set_element_hash_error` peels `as_raw` into
+/// `wrap_set_element_hash_error_raw` and rewraps with `from_raw`. Both
+/// ends are the payload word; a `New` of the handle would pass the
+/// wrapper to the residual.
+#[test]
+fn wrap_set_element_hash_error_does_not_malloc_the_handle() {
+    let graph = lower_function(
+        interp(),
+        "pyre_interpreter::baseobjspace::wrap_set_element_hash_error",
+    )
+    .unwrap_or_else(|e| panic!("lower wrap_set_element_hash_error: {e}"));
+    let ctors = pyerror_struct_ctor_names(&graph);
+    assert!(
+        ctors.is_empty(),
+        "wrap_set_element_hash_error allocated a PyError wrapper: {ctors:?}"
+    );
+    let raw = graph.blocks.iter().any(|block| {
+        block.operations.iter().any(|op| {
+            matches!(
+                &op.kind,
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } if segments
+                    .last()
+                    .map(String::as_str)
+                    == Some("wrap_set_element_hash_error_raw")
+            )
+        })
+    });
+    assert!(
+        raw,
+        "wrap_set_element_hash_error lost wrap_set_element_hash_error_raw"
+    );
+}
+
+/// Closure bodies `|| fastfunc(w1, ..)` of `BuiltinCodeN.fastcall_N`.
+fn gateway_fastcall_bodies() -> Vec<(
+    String,
+    Result<majit_translate::model::FunctionGraph, String>,
+)> {
+    let llbc = interp();
+    let ids: Vec<u64> = llbc
+        .iter_type_decls()
+        .filter_map(|td| {
+            let majit_charon_reader::TypeDeclSrc::Closure(info) = &td.src else {
+                return None;
+            };
+            let name = td.item_meta.name_path_str();
+            (name.contains("gateway::builtin_code_fastcall_")).then_some(info.closure_body_id)?
+        })
+        .collect();
+    with_shared_lowering(llbc, |ctx| {
+        ids.iter()
+            .map(|id| {
+                let fd = llbc.fn_by_id(*id).expect("closure body FunDecl");
+                let lowered = majit_translate::front::mir::lower_fun_decl_with_static_addrs(
+                    ctx,
+                    fd,
+                    HostStaticAddrs {
+                        error_carrier: ERROR_CARRIER,
+                        ..Default::default()
+                    },
+                )
+                .map_err(|err| err.to_string());
+                (fd.item_meta.name_path_str().to_string(), lowered)
+            })
+            .collect()
+    })
+}
+
+/// `gateway.py` `BuiltinCode2.fastcall_2`: `self.fastfunc_2(w1, w2)`. The
+/// closure body tail-returns that `indirect_call`, and the captured function
+/// pointer is a raw word (`history.py` `getkind`), never a GC reference. A
+/// body that fails to lower leaves the call without a graph, and the
+/// read/write analyzer then answers `bottom_result` for it.
+#[test]
+fn gateway_fastcall_closure_calls_its_captured_fastfunc() {
+    let bodies = gateway_fastcall_bodies();
+    assert_eq!(bodies.len(), 4, "fastcall_1..4 each own one closure body");
+    for (name, lowered) in bodies {
+        let graph = lowered.unwrap_or_else(|err| panic!("{name}: {err}"));
+        let ops = || graph.blocks.iter().flat_map(|block| &block.operations);
+        let captured = ops()
+            .find_map(|op| match &op.kind {
+                OpKind::FieldRead { field, ty, .. } if field.name == "__pos_0" => {
+                    assert_eq!(*ty, majit_translate::model::ValueType::Int, "{name}");
+                    op.result.clone()
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{name}: no read of the captured pointer"));
+        assert!(
+            ops().any(|op| matches!(
+                &op.kind,
+                OpKind::IndirectCall { funcptr, .. } if *funcptr == captured
+            )),
+            "{name}: the captured pointer is not the called funcptr"
+        );
+    }
+}
+
+/// `iterobject.py` `W_StringIterObject.descr_next` calls
+/// `self.getitem_fn(w_seq, index)`. The getter returns the harvested field's
+/// function set, so the call is `SomePBC.call` and its sequence argument
+/// stays the instance the element functions are annotated with.
+#[test]
+fn string_iter_next_passes_the_instance_to_its_getitem_fn() {
+    let graph =
+        lower_function(interp(), "string_iter_descr_next").expect("string_iter_descr_next lowers");
+    let casts = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .filter(|op| {
+            matches!(&op.kind, OpKind::Call { target, .. }
+                if target.path_segments().as_deref().and_then(<[_]>::last).copied()
+                    == Some("cast_instance_to_base_ptr"))
+        })
+        .count();
+    assert_eq!(casts, 0, "a function-set call takes instance arguments");
 }

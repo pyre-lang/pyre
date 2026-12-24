@@ -4480,11 +4480,6 @@ pub fn install_default_builtins(mut ns: PyObjectRef) {
     // node after #2567 — kept alive from the type and from the singleton's
     // unmanaged map slot.
     let _ = pyre_object::interp_exceptions::memory_error_singleton();
-    // The backend allocation-failure hook publishes the interpreter carrier,
-    // not the W value.  Materialise it at the same translation-time/prebuilt
-    // boundary so `rpython/jit/metainterp/compile.py memory_error` remains an
-    // allocation-free raise under OOM.
-    let _ = crate::error::memory_error_carrier();
     let mut exc_type = pyre_object::with_roots!(ns, base_exc, exception, os_error, runtime_error =>
         make_exc_type_with_doc(
             "ReferenceError",
@@ -22401,6 +22396,21 @@ pub fn try_hash_value(obj: PyObjectRef) -> Result<i64, crate::PyError> {
     unsafe {
         // str keys are the common case (identifiers, dict/set keys): test them first.
         if is_exact_type(obj, &pyre_object::STR_TYPE) {
+            // Memoized `compute_hash` (`unicodeobject.py W_UnicodeObject.descr_hash`
+            // / `rstr.py ll_strhash` `conditional_call_elidable`). Zero means
+            // no memo / no str callback, the same convention `str_hash_value`
+            // uses for the cache slot, so falling back is exact.
+            // `w_str_hash_memoized` is `conditional_call_elidable1` and the
+            // GC scan treats that unresolved dispatch as collecting; pin
+            // `obj` across it and reload before `hash_value` on the miss.
+            let _roots = pyre_object::gc_roots::push_roots();
+            let obj_slot = pyre_object::gc_roots::shadow_stack_len();
+            let obj = pyre_object::gc_roots::pin_root(obj);
+            let h = pyre_object::unicodeobject::w_str_hash_memoized(obj);
+            if h != 0 {
+                return Ok(h);
+            }
+            let obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
             return Ok(hash_value(obj));
         }
         if is_exact_type(obj, &pyre_object::INT_TYPE) && pyre_object::is_int(obj) {
@@ -22730,9 +22740,11 @@ unsafe fn tuple_hash_w_type(obj: PyObjectRef) -> PyObjectRef {
 
 /// `tupleobject.py _descr_hash_unroll` with `space.hash_w`.
 ///
-/// The `hash_value` twin stays `unroll_safe`. This arm is the one
-/// `descr_hash` runs, and `try_hash_value` is the element hash that can
-/// raise.
+/// `#[unroll_safe]` matches [`_descr_hash_unroll`] and
+/// `tupleobject.py W_TupleObject._descr_hash_unroll` `@jit.unroll_safe`.
+/// This arm is the one `descr_hash` runs, and `try_hash_value` is the
+/// element hash that can raise.
+#[majit_macros::unroll_safe]
 unsafe fn _descr_hash_unroll_w(obj: PyObjectRef) -> Result<u64, crate::PyError> {
     unsafe {
         // `w_tuple_getitem` on `Cls_ii` / `Cls_ff` boxes the payload.
@@ -23128,7 +23140,7 @@ fn _hash_unicode(wtf8: &rustpython_wtf8::Wtf8) -> i64 {
 
 /// `space.hash_w` digest for a `str` computed directly from its WTF-8 bytes
 /// — the value [`hash_value`] returns for a str key — exposed for the
-/// `dict_eq_hook::HASH_STR_HOOK` trampoline so str-keyed dict GET probes hash
+/// `dict_callbacks` registry `hash_str` trampoline so str-keyed dict GET probes hash
 /// without a `W_UnicodeObject`.
 #[inline]
 pub fn hash_str_bytes(bytes: &[u8]) -> i64 {
@@ -31513,6 +31525,48 @@ mod tests {
                 hash::hash_float(f).map(|h| h as i64),
                 "hash_float divergence for {f}"
             );
+        }
+    }
+
+    #[test]
+    fn try_hash_value_exact_str_matches_str_hash_value() {
+        crate::test_hooks::install_hash_hook();
+        crate::typedef::init_typeobjects();
+        let _roots = pyre_object::gc_roots::push_roots();
+        let mut cases = vec![
+            w_str_new_managed(""),
+            w_str_new_managed("a"),
+            w_str_new_managed("hello world"),
+            w_str_new_managed("\u{e4}\u{fa}\u{2211}\u{2107}"),
+        ];
+        let mut lone = Wtf8Buf::new();
+        lone.push(CodePoint::from_u32(0xD800).unwrap());
+        cases.push(pyre_object::w_str_from_wtf8_managed(lone));
+        for s in cases {
+            let s = pyre_object::gc_roots::pin_root(s);
+            let cold = try_hash_value(s).unwrap();
+            assert_eq!(cold, hash_value(s));
+            let warm = try_hash_value(s).unwrap();
+            assert_eq!(warm, hash_value(s));
+            assert_eq!(cold, warm);
+        }
+    }
+
+    #[test]
+    fn try_hash_value_exact_scalars_unchanged() {
+        crate::test_hooks::install_hash_hook();
+        crate::typedef::init_typeobjects();
+        let _roots = pyre_object::gc_roots::push_roots();
+        let objs = [
+            w_int_new(42),
+            pyre_object::w_bool_from(true),
+            w_long_new(BigInt::from(2).int_pow(100, None).unwrap() + BigInt::from(42)),
+            w_float_new(1.5),
+            pyre_object::bytesobject::w_bytes_from_bytes(b"abc"),
+        ];
+        for obj in objs {
+            let obj = pyre_object::gc_roots::pin_root(obj);
+            assert_eq!(try_hash_value(obj).unwrap(), hash_value(obj));
         }
     }
 

@@ -298,12 +298,9 @@ const PYRE_ONLY: &[&str] = &[
     // `opimpl_strgetitem` onto those bytes.
     // Raw float store.
     "raw_store_f/iifd",
-    // `pyjitpl.py` `execute_setinteriorfield_gc`. The getinteriorfield
-    // twins left this list when majit's tracer gained
-    // `opimpl_getinteriorfield_gc_{i,r,f}`.
-    "setinteriorfield_gc_f/rifd",
-    "setinteriorfield_gc_i/riid",
-    "setinteriorfield_gc_r/rird",
+    // The six `{get,set}interiorfield_gc_{i,r,f}` keys left this list when
+    // majit's tracer gained `pyjitpl.py` `_opimpl_getinteriorfield_gc_any` /
+    // `opimpl_setinteriorfield_gc_{i,r,f}`.
 ];
 
 /// Keys the encoding names that neither tracer decodes.

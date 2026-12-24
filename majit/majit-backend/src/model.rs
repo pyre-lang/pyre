@@ -43,6 +43,7 @@ pub fn read_vtable_subclass_range(classptr: i64, min_offset: usize) -> (i64, i64
         (ptr.read_unaligned(), ptr.add(1).read_unaligned())
     }
 }
+use majit_ir::descr::InteriorFieldDescr;
 use majit_ir::{ArrayDescr, FieldDescr, GcRef, Value};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -399,6 +400,69 @@ pub trait Cpu: Send + Sync {
         let bits = unsafe { *(addr as *const u64) };
         f64::from_bits(bits)
     }
+
+    /// `llmodel.py bh_setinteriorfield_gc_i`.
+    fn bh_setinteriorfield_gc_i(
+        &self,
+        array: GcRef,
+        index: i64,
+        newvalue: i64,
+        descr: &dyn InteriorFieldDescr,
+    ) {
+        let fd = descr.field_descr();
+        unsafe {
+            crate::llmodel::write_int_at_mem(
+                array.0,
+                interior_field_offset(index, descr),
+                fd.field_size(),
+                newvalue,
+                fd.store_is_release(),
+            )
+        }
+    }
+
+    /// `llmodel.py bh_setinteriorfield_gc_r`: the write barrier precedes the
+    /// store.
+    fn bh_setinteriorfield_gc_r(
+        &self,
+        array: GcRef,
+        index: i64,
+        newvalue: GcRef,
+        descr: &dyn InteriorFieldDescr,
+    ) {
+        majit_gc::gc_write_barrier(array);
+        unsafe {
+            crate::llmodel::write_ref_at_mem(
+                array.0,
+                interior_field_offset(index, descr),
+                newvalue.0,
+                descr.field_descr().store_is_release(),
+            )
+        }
+    }
+
+    /// `llmodel.py bh_setinteriorfield_gc_f`.
+    fn bh_setinteriorfield_gc_f(
+        &self,
+        array: GcRef,
+        index: i64,
+        newvalue: f64,
+        descr: &dyn InteriorFieldDescr,
+    ) {
+        let ofs = interior_field_offset(index, descr);
+        let size = descr.field_descr().field_size();
+        unsafe { crate::llmodel::write_float_at_mem_sized(array.0, ofs, size, newvalue) }
+    }
+}
+
+/// `llmodel.py bh_setinteriorfield_gc_i`:
+/// `arraydescr.basesize + itemindex * arraydescr.itemsize + fielddescr.offset`.
+fn interior_field_offset(index: i64, descr: &dyn InteriorFieldDescr) -> usize {
+    let ad = descr.array_descr();
+    (index as usize)
+        .wrapping_mul(ad.item_size())
+        .wrapping_add(ad.base_size())
+        .wrapping_add(descr.field_descr().offset())
 }
 
 /// Default `Cpu` implementing `cls_of_box` against the lltype-typeptr-

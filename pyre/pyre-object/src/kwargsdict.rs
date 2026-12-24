@@ -121,11 +121,17 @@ pub unsafe fn w_dict_switch_kwargs_to_object_strategy(w_dict: PyObjectRef) {
     let dict_slot = roots.base();
     let w_dict = roots.pin_root(w_dict);
     let len = kwargs_storage(w_dict).0.len();
+    let new_storage = crate::gc_storage::gc_alloc_young_storage_box(
+        crate::dictmultiobject::object_dict_storage_with_capacity(len),
+        crate::dictmultiobject::object_dict_storage_gc_type_id(),
+    );
+    let dest_slot = roots.pin_roots(&[new_storage as PyObjectRef]);
     let mut hashes = Vec::with_capacity(len);
-    let pairs_base = dict_slot + 1;
+    let pairs_base = dest_slot + 1;
     for i in 0..len {
+        let dest = roots.get(dest_slot) as *const crate::dictmultiobject::ObjectDictStorage;
         let (object_key, hash) =
-            crate::dictmultiobject::object_key_for(kwargs_storage(roots.get(dict_slot)).0[i]);
+            crate::dictmultiobject::object_key_for(dest, kwargs_storage(roots.get(dict_slot)).0[i]);
         // Take the value only now: the old table is traced through the
         // pinned dict, so re-reading the slot after this iteration's hash
         // yields the current word.
@@ -133,11 +139,7 @@ pub unsafe fn w_dict_switch_kwargs_to_object_strategy(w_dict: PyObjectRef) {
         hashes.push(hash);
         roots.publish(&[object_key.0, v]);
     }
-    let new_storage = crate::gc_storage::gc_alloc_young_storage_box(
-        crate::dictmultiobject::object_dict_storage_with_capacity(len),
-        crate::dictmultiobject::object_dict_storage_gc_type_id(),
-    );
-    let new_map = &mut *new_storage;
+    let new_map = &mut *(roots.get(dest_slot) as *mut crate::dictmultiobject::ObjectDictStorage);
     for (i, &hash) in hashes.iter().enumerate() {
         let obj = roots.get(pairs_base + 2 * i);
         let value = roots.get(pairs_base + 2 * i + 1);
@@ -734,7 +736,7 @@ impl DictStrategy for KwargsDictStrategy {
 mod tests {
     use super::*;
 
-    fn install_test_hash_hooks() {
+    fn install_test_hash_hooks() -> crate::dict_callbacks::ObjectCallbacksTestGuard {
         unsafe fn hash_object(obj: PyObjectRef) -> i64 {
             if crate::is_int(obj) {
                 crate::w_int_get_value(obj)
@@ -748,8 +750,13 @@ mod tests {
         }
 
         crate::interp_exceptions::install_test_rpyexc();
-        crate::dict_eq_hook::register_hash_w_hook(hash_object);
-        crate::dict_eq_hook::register_hash_str_hook(hash_str);
+        crate::dict_callbacks::object_callbacks_test_slots(
+            crate::dict_callbacks::ObjectCallbackTestSlots {
+                hash_w: Some(hash_object),
+                hash_str: Some(hash_str),
+                ..Default::default()
+            },
+        )
     }
 
     unsafe fn kwargs_with(entries: &[(&str, i64)]) -> PyObjectRef {
@@ -968,7 +975,7 @@ mod tests {
     #[test]
     fn kwargs_setdefault_keeps_string_strategy_and_redispatches_other_keys() {
         unsafe {
-            install_test_hash_hooks();
+            let _hooks = install_test_hash_hooks();
             let w_dict = kwargs_with(&[("a", 10)]);
             let strategy = crate::dictmultiobject::w_dict_get_strategy(w_dict);
             let w_a = crate::w_str_new("a");
@@ -1005,7 +1012,7 @@ mod tests {
     #[test]
     fn kwargs_str_subclass_promotes_to_object_and_keeps_both_pointers() {
         unsafe {
-            install_test_hash_hooks();
+            let _hooks = install_test_hash_hooks();
             let w_class = crate::w_type_new("StrSub", crate::PY_NULL, std::ptr::null_mut());
             let subclass =
                 crate::w_str_subclass_from_wtf8(rustpython_wtf8::Wtf8Buf::from("a"), w_class);

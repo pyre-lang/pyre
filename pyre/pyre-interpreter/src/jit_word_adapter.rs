@@ -216,6 +216,32 @@ impl JitWordRet for () {
     fn into_reg(self) -> Self::Reg {}
 }
 
+/// Rebuild a function pointer from one int register word.
+///
+/// `history.py` `getkind`: an `lltype.Ptr` whose `TO._gckind == 'raw'`
+/// is `"int"`; a function pointer `Ptr(FuncType)` is raw, so it is one
+/// int word. Generated adapters infer `F` from the callee signature,
+/// including HRTB `for<'a> fn(&'a T) -> R`.
+///
+/// # Safety
+/// `reg` must be a function address of type `F`.
+#[inline(always)]
+pub unsafe fn fnptr_from_reg<F>(reg: i64) -> F {
+    const {
+        assert!(core::mem::size_of::<F>() == core::mem::size_of::<usize>());
+    }
+    unsafe { core::mem::transmute_copy(&(reg as usize)) }
+}
+
+/// Pack a function pointer as one int register word.
+#[inline(always)]
+pub fn fnptr_into_reg<F: Copy>(f: F) -> i64 {
+    const {
+        assert!(core::mem::size_of::<F>() == core::mem::size_of::<usize>());
+    }
+    unsafe { core::mem::transmute_copy::<F, usize>(&f) as i64 }
+}
+
 /// `PyError` is `#[repr(transparent)]` over `NonNull<PyObject>`: one word.
 impl JitWordRet for crate::PyError {
     type Reg = i64;

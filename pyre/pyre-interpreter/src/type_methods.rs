@@ -7056,11 +7056,13 @@ fn dict_get_plain_applies(dict: PyObjectRef, key: PyObjectRef, _tail: PyObjectRe
 
 /// Lookup for a key [`dict_get_plain_applies`] already accepted.
 ///
+/// The body is traced through `w_dict_lookup_str_keyed` and the Unicode
+/// strategy getitem, so the residual is the ordered-dict lookup.
+///
 /// `PY_NULL` says the answer is not this path's to give and the caller owes
 /// the checked arm.  A stored value is never `PY_NULL`, so the only other
 /// reading is a miss whose `default` was itself `PY_NULL` — the padded shape
 /// of a two-argument call — and the checked arm answers that one identically.
-#[majit_macros::dont_look_inside_cannot_raise]
 fn dict_get_plain(dict: PyObjectRef, key: PyObjectRef, default: PyObjectRef) -> PyObjectRef {
     unsafe {
         pyre_object::dictmultiobject::w_dict_lookup_str_keyed(dict, key, default)

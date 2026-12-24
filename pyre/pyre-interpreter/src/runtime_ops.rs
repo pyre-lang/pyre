@@ -266,29 +266,29 @@ extern "C" fn object_exc_cell_w_value(value: PyObjectRef) -> PyObjectRef {
     crate::error::exc_cell_w_value(value)
 }
 
-/// Convert pyre-object's low-level exception value to the interpreter carrier
+/// Convert pyre-object's low-level exception value to the exception-cell word
 /// and dual-write the residual-call exception pair through the same path as
 /// [`jit_publish_residual_error`].
 extern "C" fn object_residual_raise(value: i64) {
     let value = value as PyObjectRef;
-    let carrier = if crate::error::is_pyerror_object(value) {
+    let word = if crate::error::is_pyerror_object(value) {
         value
-    } else if let Some(carrier) = crate::error::prebuilt_carrier_for_exc_object(value) {
-        // `pypy/interpreter/pytraceback.py record_application_traceback`
-        // mutates `OperationError._application_traceback`; a reusable
-        // `exceptiondata.py get_standard_ll_exc_instance` carrier starts each
-        // raise with no traceback or dispatch latches from the previous one.
-        crate::error::reset_prebuilt_carrier_for_raise(carrier);
-        carrier
+    } else if crate::error::is_reusable_ll_exc_instance(value) {
+        // `exceptiondata.py get_standard_ll_exc_instance` / `compile.py memory_error`:
+        // the reusable low-level instance is the cell word; `pyjitpl.py
+        // opimpl_goto_if_exception_mismatch` tests its typeptr. An
+        // OperationError appears only when interpreter code converts it.
+        value
     } else {
         // `pyerror_from_exc_object` pins the W value across the carrier
         // allocation and reloads it before filling `exc_object`.
         unsafe { crate::error::pyerror_from_exc_object(value) as PyObjectRef }
     };
     debug_assert!(
-        !unsafe { (*(carrier as *mut crate::error::PyErrorObject)).exc_object }.is_null()
+        !crate::error::is_pyerror_object(word)
+            || !unsafe { (*(word as *mut crate::error::PyErrorObject)).exc_object }.is_null()
     );
-    publish_residual_carrier(carrier);
+    publish_residual_exc_word(word);
 }
 
 extern "C" fn rpyexc_peek_bh() -> i64 {
@@ -353,8 +353,8 @@ pub(crate) fn jit_clear_published_exception() {
 /// `BH_LAST_EXC_VALUE` (`object_residual_raise`); the backend type/value
 /// pair is then cleared.  A nonzero saved word is returned even when it
 /// is not `MemoryError`.  A zero saved word is the no-value `MemoryError`
-/// path (`compile.py memory_error`): the allocation-free prebuilt carrier
-/// whose `exc_object` is the low-level singleton.
+/// path (`compile.py memory_error`): the reusable low-level singleton
+/// itself.
 ///
 /// Opaque: it reads a thread-local cell and a OnceLock.
 #[majit_macros::dont_look_inside]
@@ -368,7 +368,7 @@ pub fn rpyexc_fetch_exception() -> PyObjectRef {
     if value != 0 {
         value as PyObjectRef
     } else {
-        crate::error::memory_error_carrier_for_raise()
+        pyre_object::interp_exceptions::memory_error_singleton()
     }
 }
 
@@ -408,42 +408,28 @@ fn standard_ll_memory_error_instance() -> pyre_object::PyObjectRef {
 /// [`crate::error::pyerror_from_exc_object`] (`FOR_ITER` `e.match`). The
 /// portal except landing inlines [`crate::error::pyerror_from_rpyexc_value_cell`],
 /// which residualizes the take only on the true arm
-/// (`rewrite.py _optimize_oois_ooisnot`). Compare the prebuilt W and its
-/// paired carrier ([`standard_ll_memory_error_instance`],
-/// [`standard_ll_memory_error_carrier`]); `CHECK_MEMORY_ERROR` publishes
-/// the carrier (`register_memory_error_provider`).
+/// (`rewrite.py _optimize_oois_ooisnot`). Compare the prebuilt W
+/// ([`standard_ll_memory_error_instance`]); `CHECK_MEMORY_ERROR` publishes
+/// the reusable instance (`register_memory_error_provider`).
 ///
 /// `memory_error_singleton()` would allocate as a side effect of the
 /// identity test, and before `register_exc_class` that occupancy is a slim
 /// `W_BaseException` with no map.
-#[majit_macros::elidable_cannot_raise]
-fn standard_ll_memory_error_carrier() -> pyre_object::PyObjectRef {
-    crate::error::memory_error_carrier_prebuilt().unwrap_or(std::ptr::null_mut())
-}
-
 #[inline]
 pub(crate) fn is_standard_ll_memory_error_value(value: PyObjectRef) -> bool {
     if value.is_null() {
         return false;
     }
     let singleton = standard_ll_memory_error_instance();
-    if value == singleton || value == standard_ll_memory_error_carrier() {
-        return true;
-    }
-    if crate::error::is_pyerror_object(value) {
-        let w_value = unsafe { (*(value as *const crate::error::PyErrorObject)).exc_object };
-        !w_value.is_null() && w_value == singleton
-    } else {
-        false
-    }
+    !singleton.is_null() && value == singleton
 }
 
 /// Identity of `compile.py memory_error` against a fetched rpyexc value.
 ///
 /// `pyopcode.py handle_bytecode` `except MemoryError`: the fetched value is
-/// either that singleton or its prebuilt carrier when this arrival is the
-/// allocation-driven MemoryError (`incminimark.py major_collection_step`
-/// `raise MemoryError`). Taking the owed breaker is that raise.
+/// that singleton when this arrival is the allocation-driven MemoryError
+/// (`incminimark.py major_collection_step` `raise MemoryError`). Taking the
+/// owed breaker is that raise.
 #[inline]
 pub(crate) fn rpyexc_fetched_is_memory_error_singleton(value: PyObjectRef) -> bool {
     if is_standard_ll_memory_error_value(value) {
@@ -471,11 +457,11 @@ pub(crate) fn asynchronous_memory_error() -> crate::PyError {
 ///
 /// `pyopcode.py handle_bytecode` `except MemoryError` then
 /// `handle_asynchronous_error`: the low-level MemoryError singleton
-/// (`compile.py memory_error`) or its prebuilt cell carrier (including the
-/// zero-word case of [`rpyexc_fetch_exception`]) becomes a fresh
-/// unnormalized `OperationError(w_MemoryError, w_None)`. Recognising the
-/// singleton is the raise, so the owed breaker is consumed there. Any other
-/// pending exception is the `except OperationError` wrap
+/// (`compile.py memory_error`), including the zero-word case of
+/// [`rpyexc_fetch_exception`], becomes a fresh unnormalized
+/// `OperationError(w_MemoryError, w_None)`. Recognising the singleton is
+/// the raise, so the owed breaker is consumed there. Any other pending
+/// exception is the `except OperationError` wrap
 /// ([`crate::error::pyerror_from_exc_object`]). The portal except landing
 /// inlines the word form ([`crate::error::pyerror_from_rpyexc_value_cell`]).
 #[inline]
@@ -522,14 +508,14 @@ pub(crate) fn jit_publish_exception(exc_obj: PyObjectRef) {
     }
 }
 
-/// Publish a carrier into both residual-call exception cells.
+/// Publish an exception-cell word into both residual-call exception cells.
 ///
 /// Both cells are precise-GC roots.  The blackhole cell is written before the
-/// backend hook so the carrier remains live if that hook reaches a collection
+/// backend hook so the word remains live if that hook reaches a collection
 /// point.
-fn publish_residual_carrier(carrier: PyObjectRef) {
-    majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|cell| cell.set(carrier as i64));
-    jit_publish_exception(carrier);
+fn publish_residual_exc_word(word: PyObjectRef) {
+    majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|cell| cell.set(word as i64));
+    jit_publish_exception(word);
 }
 
 /// Publish a residual-call error through both exception channels and return
@@ -558,7 +544,7 @@ pub fn jit_publish_residual_error(mut error: PyError) -> i64 {
     }
     debug_assert!(!unsafe { (*error.as_raw()).exc_object }.is_null());
     let carrier = error.as_raw() as PyObjectRef;
-    publish_residual_carrier(carrier);
+    publish_residual_exc_word(carrier);
     0
 }
 
@@ -566,7 +552,7 @@ pub fn jit_publish_residual_error(mut error: PyError) -> i64 {
 ///
 /// `rstr.py` `LLHelpers.ll_strconcat` / `ll_str_mul` and `ll_str.py`
 /// `ll_int2dec` raise MemoryError (`mallocstr` / `ovfcheck`). The helper
-/// returns null after storing the prebuilt carrier memoising that singleton
+/// returns null after storing the reusable MemoryError singleton
 /// (`publish_memory_error` dual-writes `BH_LAST_EXC_VALUE` and the backend
 /// cells; `allocated_or_raise` → `raise_memory_error` →
 /// `jit_exc_raise(memory_error_singleton_ref())` writes the backend cells,
@@ -594,7 +580,7 @@ pub(crate) fn obj_or_memory_error(obj: PyObjectRef) -> Result<PyObjectRef, crate
 /// null test on the allocation result, which `fuse_boxing_alloc_with` drops
 /// from the jitcode once the allocation becomes `new_with_vtable`; native
 /// execution keeps it. NULL is `_ll_malloc_fixedsize` after
-/// `raise_memory_error` stored the prebuilt singleton;
+/// `raise_memory_error` stored the reusable singleton;
 /// [`fetch_memory_error`] is the raise and consumes that cell.
 macro_rules! fresh_alloc_or_memory_error {
     ($obj:expr) => {{
@@ -2714,35 +2700,6 @@ pub extern "C" fn jit_next(iter: PyObjectRef) -> PyObjectRef {
     PY_NULL
 }
 
-/// `s.add(value)` written as a bound-method call, for the walker arm that
-/// recognises it (`try_walker_specialize_set_add_method`).
-///
-/// The arm pins the callable to the `set.add` builtin and guards the receiver
-/// in the same spelling `require_set_receiver` uses, so the two checks the
-/// builtin opens with — its receiver predicate and one positional argument —
-/// are answered by those guards, and what remains is the store
-/// [`crate::opcode_ops::set_add_value`] already performs for `SET_ADD`. The
-/// element `__hash__` can run Python, so this is a MayForce residual like the
-/// accumulator it shares its body with.
-///
-/// Returns `None`. A raising `__hash__` publishes through both exception
-/// channels and answers PY_NULL, the residual-call ABI [`jit_next`] documents.
-pub extern "C" fn jit_set_add_method(set: PyObjectRef, value: PyObjectRef) -> PyObjectRef {
-    match crate::opcode_ops::set_add_value(set, value) {
-        Ok(()) => pyre_object::w_none(),
-        Err(err) => jit_publish_residual_error_ref(err),
-    }
-}
-
-/// `1` when [`pyre_object::plain_int_already_in_int_set`] is true.
-///
-/// Recorded as a cannot-collect call when the traced `set.add` is that hit.
-/// It does not insert, so a user `__hash__` never runs here. `0` fails the
-/// guard and the interpreter performs the real add.
-pub extern "C" fn jit_int_set_add_already_present(set: PyObjectRef, value: PyObjectRef) -> i64 {
-    pyre_object::plain_int_already_in_int_set(set, value) as i64
-}
-
 /// `pyopcode.py` FOR_ITER exception discrimination:
 /// `e.match(space, space.w_StopIteration)`. `error.py OperationError.match`
 /// is `space.exception_match(self.w_type, w_check_class)` and never
@@ -2874,14 +2831,9 @@ mod tests {
 
     fn plant_pending_memory_error_singleton() -> PyObjectRef {
         let singleton = pyre_object::interp_exceptions::memory_error_singleton();
-        let carrier = crate::error::memory_error_carrier_for_raise();
-        majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|c| c.set(carrier as i64));
+        majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|c| c.set(singleton as i64));
         majit_gc::set_active_exception_occurred(Some(rpyexc_cell_occurred));
         singleton
-    }
-
-    fn reject_managed_allocation(_type_id: u32, _payload_size: usize) -> majit_gc::GCREF {
-        panic!("publish_memory_error allocated after its carrier was prebuilt")
     }
 
     #[test]
@@ -2921,12 +2873,24 @@ mod tests {
         );
         let _ctx = PyExecutionContext::default();
         let w_memory = pyre_object::interp_exceptions::memory_error_singleton();
-        assert!(unsafe { pyre_object::interp_exceptions::exc_obj_is_user_layout(w_memory) });
+        unsafe {
+            assert!(pyre_object::interp_exceptions::is_exception(w_memory));
+            assert!(
+                std::ptr::eq(
+                    (*w_memory).ob_type,
+                    pyre_object::interp_exceptions::exc_kind_to_pytype(
+                        pyre_object::interp_exceptions::ExcKind::MemoryError
+                    )
+                ),
+                "get_standard_ll_exc_instance uses the exact MemoryError typeptr"
+            );
+        }
     }
 
-    /// `install_default_builtins` materializes `compile.py memory_error`
-    /// after the class terminator exists. The accessor is still
-    /// `get_or_init`; this asserts the init closure already ran.
+    /// `install_default_builtins` materializes the `compile.py memory_error`
+    /// singleton after `MemoryError` is registered. The instance carries the
+    /// exact MemoryError vtable (`exceptiondata.py get_standard_ll_exc_instance`),
+    /// and `type()` reads the registered class.
     #[test]
     fn memory_error_singleton_is_prebuilt_after_space_builtin() {
         let _guard = MEMORY_ERROR_TEST_LOCK.lock();
@@ -2945,23 +2909,19 @@ mod tests {
                 pyre_object::interp_exceptions::ExcKind::MemoryError,
             );
             assert!(!cls.is_null(), "MemoryError class is registered");
-            let term = pyre_object::w_type_get_terminator(cls);
             assert!(
-                !term.is_null(),
-                "install_type_terminator stored w_subtype.terminator"
-            );
-            let map_ptr = (prebuilt as *const u8)
-                .add(pyre_object::interp_exceptions::EXC_USER_MAP_OFFSET)
-                as *const pyre_object::mapdict::MapRef;
-            let map = *map_ptr;
-            assert_eq!(
-                map, term,
-                "user_setup copies the class terminator; the node stays reachable from the type"
+                std::ptr::eq(
+                    (*prebuilt).ob_type,
+                    pyre_object::interp_exceptions::exc_kind_to_pytype(
+                        pyre_object::interp_exceptions::ExcKind::MemoryError
+                    )
+                ),
+                "prebuilt instance carries the exact MemoryError vtable"
             );
             assert_eq!(
-                pyre_object::mapdict::map_terminator_w_cls(map),
+                crate::builtins::type_of_object(prebuilt),
                 cls,
-                "getclass of the singleton is MemoryError"
+                "type() of the singleton is MemoryError"
             );
         }
     }
@@ -2989,58 +2949,6 @@ mod tests {
             "the published carrier memoises the exact W value"
         );
         jit_clear_published_exception();
-    }
-
-    #[test]
-    fn object_publish_memory_error_uses_the_prebuilt_carrier_without_allocating() {
-        let _guard = MEMORY_ERROR_TEST_LOCK.lock();
-        let _ctx = PyExecutionContext::default();
-        register_interpreter_rpyexc_fallback();
-        let _ = crate::error::memory_error_carrier();
-        let carrier = crate::error::memory_error_carrier_prebuilt()
-            .expect("builtin installation prebuilds the MemoryError carrier");
-        crate::error::PyError::from_raw(carrier).set_application_traceback(pyre_object::w_none());
-        let _hook_guard = pyre_object::gc_hook::hook_test_guard();
-        pyre_object::gc_hook::register_gc_alloc_hook(reject_managed_allocation);
-
-        pyre_object::interp_exceptions::publish_memory_error();
-
-        let published = majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|cell| cell.replace(0))
-            as PyObjectRef;
-        assert_eq!(published, carrier);
-        assert_eq!(
-            unsafe { (*(carrier as *const crate::error::PyErrorObject)).exc_object },
-            pyre_object::interp_exceptions::memory_error_singleton()
-        );
-        assert!(
-            unsafe { (*(carrier as *const crate::error::PyErrorObject)).application_traceback }
-                .is_null(),
-            "a reusable carrier starts each raise with an empty traceback"
-        );
-        jit_clear_published_exception();
-    }
-
-    #[test]
-    fn from_exc_cell_wraps_prebuilt_overflow_in_a_fresh_carrier() {
-        let _guard = MEMORY_ERROR_TEST_LOCK.lock();
-        let _ctx = PyExecutionContext::default();
-        let prebuilt = crate::error::standard_exc_carrier(
-            pyre_object::interp_exceptions::ExcKind::OverflowError,
-        );
-        let mut error = unsafe { PyError::from_exc_cell(prebuilt) };
-        assert_ne!(error.as_gc_ref(), prebuilt);
-        assert_eq!(
-            error.exc_object,
-            pyre_object::interp_exceptions::standard_exc_instance(
-                pyre_object::interp_exceptions::ExcKind::OverflowError,
-            )
-        );
-        error.set_context_recorded(true);
-        crate::error::reset_prebuilt_carrier_for_raise(prebuilt);
-        assert!(
-            error.context_recorded,
-            "publication cannot reset a retained error"
-        );
     }
 
     #[test]

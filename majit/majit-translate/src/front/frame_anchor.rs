@@ -462,10 +462,22 @@ fn callee_stays_residual(
     let CallFunc::Regular(reg) = &call.func else {
         return true;
     };
-    let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
-        return true;
+    let id = match &reg.kind {
+        CallKind::Fun(FunId::Regular { id }) => *id,
+        // `classdesc.py` `ClassDesc.lookup` / `rpbc.py`
+        // `MethodsPBCRepr.redispatch_call`: a call on a concrete receiver
+        // names the selected impl method before residuality is decided.
+        CallKind::Trait(payload) => {
+            let Some((id, _)) =
+                crate::front::clause_spec::trait_impl_method(payload, Some(&reg.generics), llbc)
+            else {
+                return true;
+            };
+            id
+        }
+        _ => return true,
     };
-    let Some(fd) = llbc.fn_by_id(*id) else {
+    let Some(fd) = llbc.fn_by_id(id) else {
         return true;
     };
     if !fd.has_unstructured_body() {
@@ -644,6 +656,46 @@ mod tests {
         fd
     }
 
+    fn look_inside_fun(
+        def_id: u64,
+        name: &[&str],
+        inputs: Vec<serde_json::Value>,
+        output: serde_json::Value,
+    ) -> serde_json::Value {
+        let mut fd = item_meta(name, def_id);
+        let mut locals = vec![json!({
+            "index": 0,
+            "name": null,
+            "span": span(),
+            "ty": output.clone()
+        })];
+        for (i, ty) in inputs.iter().enumerate() {
+            locals.push(json!({
+                "index": i as u64 + 1,
+                "name": null,
+                "span": span(),
+                "ty": ty
+            }));
+        }
+        fd["signature"] = json!({
+            "is_unsafe": false,
+            "inputs": inputs,
+            "output": output
+        });
+        fd["body"] = json!({"Unstructured": {
+            "span": span(),
+            "locals": {
+                "arg_count": locals.len() - 1,
+                "locals": locals
+            },
+            "body": [{
+                "statements": [],
+                "terminator": {"span": span(), "kind": "Return"}
+            }]
+        }});
+        fd
+    }
+
     fn adt(id: u64) -> serde_json::Value {
         json!({
             "Adt": {
@@ -715,6 +767,59 @@ mod tests {
             }
         });
         Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc")
+    }
+
+    fn trait_call_fixture() -> Llbc {
+        let anchor_ref = json!({"Ref": ["Erased", adt(0), "Shared"]});
+        let unit = json!({"Adt": {
+            "id": 0,
+            "builtin": "Tuple",
+            "generics": {
+                "regions": [],
+                "types": [],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }});
+        let file = json!({
+            "charon_version": "t",
+            "has_errors": false,
+            "translated": {
+                "crate_name": "c",
+                "type_decls": [
+                    frame_anchor_decl(0),
+                    type_decl(1, &["pyre_interpreter", "pyframe", "PyFrame"])
+                ],
+                "fun_decls": [
+                    null,
+                    look_inside_fun(
+                        1,
+                        &["fixture", "push_anchored"],
+                        vec![anchor_ref],
+                        unit
+                    )
+                ],
+                "global_decls": [],
+                "trait_decls": [],
+                "trait_impls": [{
+                    "def_id": 0,
+                    "impl_trait": {
+                        "id": 0,
+                        "generics": {
+                            "regions": [],
+                            "types": [],
+                            "const_generics": [],
+                            "trait_refs": []
+                        }
+                    },
+                    "methods": [
+                        {"kind": {"TraitMethod": [0, 0]}, "skip_binder": {"id": 1}}
+                    ],
+                    "implied_trait_refs": []
+                }]
+            }
+        });
+        Llbc::from_slice(file.to_string().as_bytes()).expect("trait-call fixture Llbc")
     }
 
     fn call(fun: u64, args: Vec<Operand>, dest_ty: TyRef) -> CallPayload {
@@ -1054,5 +1159,96 @@ mod tests {
             }),
             "FrameAnchor new/Drop must emit no call, got {leaves:?}"
         );
+    }
+
+    fn empty_generics() -> serde_json::Value {
+        json!({"regions": [], "types": [], "const_generics": [], "trait_refs": []})
+    }
+
+    fn trait_call(payload: serde_json::Value, args: Vec<Operand>, dest_ty: TyRef) -> CallPayload {
+        CallPayload {
+            func: CallFunc::Regular(majit_charon_reader::ullbc::RegularCall {
+                kind: CallKind::Trait(payload.into()),
+                generics: empty_generics().into(),
+            }),
+            args,
+            dest: Place {
+                kind: PlaceKind::Local(0),
+                ty: dest_ty,
+            },
+        }
+    }
+
+    fn unit_ty() -> TyRef {
+        TyRef::Other(
+            json!({"Adt": {
+                "id": 0,
+                "builtin": "Tuple",
+                "generics": {
+                    "regions": [],
+                    "types": [],
+                    "const_generics": [],
+                    "trait_refs": []
+                }
+            }})
+            .into(),
+        )
+    }
+
+    fn borrowed_anchor_ty() -> TyRef {
+        TyRef::Other(json!({"Ref": ["Erased", adt(0), "Shared"]}).into())
+    }
+
+    #[test]
+    fn concrete_trait_call_to_look_inside_impl_does_not_escape_frame_anchor() {
+        let llbc = trait_call_fixture();
+        let payload = json!([
+            {
+                "kind": {
+                    "TraitImpl": {
+                        "id": 0,
+                        "generics": {
+                            "regions": [],
+                            "types": [],
+                            "const_generics": [],
+                            "trait_refs": []
+                        }
+                    }
+                }
+            },
+            0
+        ]);
+        let call = trait_call(
+            payload,
+            vec![local_operand(1, borrowed_anchor_ty())],
+            unit_ty(),
+        );
+        let CallFunc::Regular(reg) = &call.func else {
+            panic!("expected Regular call");
+        };
+        let CallKind::Trait(payload) = &reg.kind else {
+            panic!("expected Trait kind");
+        };
+        assert_eq!(
+            crate::front::clause_spec::trait_impl_method(payload, Some(&reg.generics), &llbc)
+                .map(|(id, _)| id),
+            Some(1)
+        );
+        assert_eq!(
+            residual_escape(&call, &llbc, &std::collections::HashSet::new()),
+            None
+        );
+    }
+
+    #[test]
+    fn unresolved_trait_call_with_frame_anchor_stays_residual() {
+        let llbc = trait_call_fixture();
+        let payload = json!([{"kind": {"Clause": {"Bound": [0, 0]}}}, 0]);
+        let call = trait_call(
+            payload,
+            vec![local_operand(1, borrowed_anchor_ty())],
+            unit_ty(),
+        );
+        assert!(residual_escape(&call, &llbc, &std::collections::HashSet::new()).is_some());
     }
 }

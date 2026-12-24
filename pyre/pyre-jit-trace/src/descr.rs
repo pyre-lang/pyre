@@ -2205,12 +2205,6 @@ static W_BYTEARRAY_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|
 /// declaration `W_ListObject.length` and `W_BytearrayObject.length` carry
 /// over their own atomic slots.
 ///
-/// `content_gen` is the same mutable `AtomicUsize` shape. The integer `add`
-/// hit guard re-reads it every iteration; an immutable or pure descr would
-/// fold the load away (`opimpl_getfield_gc_i` const-folds only a constant
-/// receiver through an always-pure descr). `set_id` is immutable: it is
-/// written once in `alloc_set_object` and a nursery move does not change it.
-///
 /// One STRUCT gets one def-path-keyed group (see [`DECLARED_GROUPS`]), so the
 /// vtable here is `SET_TYPE` and a `frozenset` receiver reads its length
 /// through the same field descr.  The parent vtable is consulted in exactly
@@ -2263,24 +2257,6 @@ static W_SET_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| {
                 std::mem::size_of::<i64>(),
                 Type::Int,
                 true,
-                false,
-                false,
-            ),
-            (
-                "set_id",
-                std::mem::offset_of!(pyre_object::setobject::W_SetObject, set_id),
-                std::mem::size_of::<usize>(),
-                Type::Int,
-                false,
-                true,
-                false,
-            ),
-            (
-                "content_gen",
-                std::mem::offset_of!(pyre_object::setobject::W_SetObject, content_gen),
-                std::mem::size_of::<usize>(),
-                Type::Int,
-                false,
                 false,
                 false,
             ),
@@ -3000,10 +2976,10 @@ static FUNCTION_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| {
 /// GC object: a prebuilt immortal holder (`space.fromcache`,
 /// `GCTypeLayoutBuilder.consider_constant`) or a per-dict holder: constructors
 /// write it as a `Ref` (`setfield_gc_r`) and the group field uses the same
-/// FLAG_POINTER, one coherent pointer descr. `dstrategy_word` /
-/// `dstorage_lookup_ns` are distinct Int cache keys minted outside the group
-/// by `mint_w_dict_int_alias`, so `getfield_gc_i` folds and the `dict.lookup`
-/// oopspec keep their identity without occupying a virtual slot.
+/// FLAG_POINTER, one coherent pointer descr. `dstorage_lookup_ns` is a
+/// distinct Int cache key minted outside the group by
+/// `mint_w_dict_int_alias`, so the `dict.lookup` oopspec keeps its identity
+/// without occupying a virtual slot.
 static W_DICT_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| {
     build_object_descr_group_with_def_path(
         pyre_object::dictmultiobject::W_DICT_OBJECT_SIZE,
@@ -3084,15 +3060,6 @@ static W_DICT_LOOKUP_NS_DESCR: LazyLock<DescrRef> = LazyLock::new(|| {
         "dstorage_lookup_ns",
         "W_DictObject.dstorage_lookup_ns",
         std::mem::offset_of!(pyre_object::dictmultiobject::W_DictObject, dstorage),
-    )
-});
-
-/// Int view of `dstrategy` for `getfield_gc_i` / `GuardValue` folds.
-static W_DICT_STRATEGY_WORD_DESCR: LazyLock<DescrRef> = LazyLock::new(|| {
-    mint_w_dict_int_alias(
-        "dstrategy_word",
-        "W_DictObject.dstrategy_word",
-        std::mem::offset_of!(pyre_object::dictmultiobject::W_DictObject, dstrategy),
     )
 });
 
@@ -5280,20 +5247,22 @@ pub fn w_function_size_descr() -> DescrRef {
 
 /// `W_DictObject.dstorage` — the strategy-erased storage box
 /// (`dictmultiobject.py`). Read as a `Ref` only after the trace has pinned
-/// the strategy through [`dict_strategy_word_descr`], because what the pointer
+/// the strategy through [`dict_dstrategy_descr`], because what the pointer
 /// addresses is whatever the live strategy erased into it.
 pub fn dict_dstorage_descr() -> DescrRef {
     field_descr_from_group(&W_DICT_DESCR_GROUP, 0)
 }
 
-/// `W_DictObject.dstrategy` as a raw word, for the `GuardValue` that pins a
-/// dict to one strategy singleton.
+/// `W_DictObject.dstrategy`, for the `GuardValue` that pins a dict to one
+/// strategy singleton. The field the strategy dispatch itself reads: the
+/// heapcache answers that read with the promoted holder, whose immutable
+/// `kind` / `imp` then fold.
 ///
 /// `keys_version` is not an alternative for that guard — `MapDictStrategy`
 /// never bumps it, which is why the `dict.get` fold declines a Map-backed
 /// dictionary outright.
-pub fn dict_strategy_word_descr() -> DescrRef {
-    W_DICT_STRATEGY_WORD_DESCR.clone()
+pub fn dict_dstrategy_descr() -> DescrRef {
+    field_descr_from_group(&W_DICT_DESCR_GROUP, 1)
 }
 
 /// The cache-namespace half of the `dict.lookup` oopspec's `extradescrs`
@@ -9038,16 +9007,6 @@ pub fn set_len_descr() -> DescrRef {
     field_descr_from_group(&W_SET_DESCR_GROUP, 2)
 }
 
-/// `W_SetObject.set_id`. Immutable; see [`W_SET_DESCR_GROUP`].
-pub fn set_id_descr() -> DescrRef {
-    field_descr_from_group(&W_SET_DESCR_GROUP, 4)
-}
-
-/// `W_SetObject.content_gen`. Mutable; see [`W_SET_DESCR_GROUP`].
-pub fn set_content_gen_descr() -> DescrRef {
-    field_descr_from_group(&W_SET_DESCR_GROUP, 5)
-}
-
 pub fn str_len_descr() -> DescrRef {
     // Python len(str) returns codepoint count.
     // unicodeobject.py W_UnicodeObject._len() → _length field.
@@ -12113,9 +12072,9 @@ mod tests {
         for (i, fd) in listed.iter().enumerate() {
             assert_eq!(fd.index_in_parent(), i);
         }
-        // Declared tuple count after the W_CLASS_OFFSET filter: 16 payload
+        // Declared tuple count after the W_CLASS_OFFSET filter: 15 payload
         // rows. The static lists a trailing `w_class` that the builder drops.
-        assert_eq!(PYERROR_DESCR_GROUP.field_descrs.len(), 16);
+        assert_eq!(PYERROR_DESCR_GROUP.field_descrs.len(), 15);
         let named = field_descr_from_group_named(&*PYERROR_DESCR_GROUP, "kind");
         let listed_kind = listed
             .iter()
@@ -16922,6 +16881,38 @@ mod tests {
         }
     }
 
+    /// The strategy pin and the read inside the dispatch body are one field:
+    /// `heapcache.py` keys `getfield` by the descr index, so a second index
+    /// would read the promoted strategy again.
+    #[test]
+    fn dict_strategy_pin_reads_the_field_the_dispatch_reads() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        use majit_ir::descr::ArrayFlag;
+        use majit_jitcode::jitcode::BhDescr;
+
+        let pin = dict_dstrategy_descr();
+        let body = make_descr_from_bh(&BhDescr::Field {
+            offset: core::mem::offset_of!(pyre_object::dictmultiobject::W_DictObject, dstrategy),
+            field_size: WORD,
+            field_type: Type::Ref,
+            field_flag: ArrayFlag::Pointer,
+            is_field_signed: false,
+            is_immutable: false,
+            is_quasi_immutable: false,
+            index_in_parent: Some(1),
+            parent: None,
+            name: "dstrategy".into(),
+            owner: "dictmultiobject::W_DictObject".into(),
+            load_is_acquire: false,
+            store_is_release: false,
+        });
+        assert_eq!(pin.index(), body.index());
+        assert_eq!(
+            pin.as_field_descr().expect("field descr").field_type(),
+            Type::Ref
+        );
+    }
+
     #[test]
     fn make_descr_from_bh_bridges_module_dict_mutate_version() {
         let _test_gil = crate::TestGilGuard::acquire();
@@ -18805,12 +18796,6 @@ static PYERROR_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| {
                 false,
             ),
             int(
-                "prebuilt",
-                std::mem::offset_of!(PyErrorObject, prebuilt),
-                std::mem::size_of::<bool>(),
-                false,
-            ),
-            int(
                 "arg_err",
                 std::mem::offset_of!(PyErrorObject, arg_err),
                 std::mem::size_of::<pyre_interpreter::error::ArgErrClass>(),
@@ -19018,7 +19003,6 @@ static DECLARED_GROUPS: &[(&str, fn())] = &[
     ("dictmultiobject::W_DictObject", || {
         LazyLock::force(&W_DICT_DESCR_GROUP);
         LazyLock::force(&W_DICT_LOOKUP_NS_DESCR);
-        LazyLock::force(&W_DICT_STRATEGY_WORD_DESCR);
     }),
     ("dictmultiobject::W_ModuleDictObject", || {
         LazyLock::force(&W_MODULE_DICT_DESCR_GROUP);
@@ -20017,28 +20001,158 @@ fn minted_size_collector_tid(owner: &str, vtable: u64, fallback: u32) -> u32 {
 /// (`descr.py` one SizeDescr per STRUCT); leave it. A zero or unresolved
 /// tid is the structural placeholder and takes the minted id.
 fn bind_minted_size_descr(cache_key: u64, owner: &str, vtable: u64) {
-    let Some(tid) = crate::minted_exception_classes::minted_exception_collector_tid(owner, vtable)
-    else {
+    let Some(sd) = interned_simple_size_descr(cache_key) else {
         return;
     };
-    if cache_key == 0 {
+    if let Some(tid) =
+        crate::minted_exception_classes::minted_exception_collector_tid(owner, vtable)
+    {
+        stamp_size_descr_collector_tid(&sd, cache_key, tid);
         return;
+    }
+    bind_dict_storage_size_descr(&sd, cache_key, owner);
+}
+
+/// `gc.py` `GcLLDescr_framework.init_size_descr` stamps `descr.tid` from
+/// `TypeLayoutBuilder.get_type_id(STRUCT)`. Each dict-storage STRUCT's
+/// SizeDescr must carry the cell tid `register_traced_storage_box`
+/// published. Assembler `OpKind::New` packs `BhSizeSpec.owner` empty;
+/// STRUCT identity is `BhSizeSpec.type_id` and the field-name prefix.
+/// Row `owner` is that STRUCT spelling. Distinct RDict specializations
+/// keep distinct rows. Interpreter birth is
+/// `try_gc_alloc_young_nonmoving_no_collect_raw` for the six RDict
+/// storages (`malloc_young_nonmoving_storage!`) and
+/// `gc_alloc_nursery_storage_box` for kwargs.
+struct DictStorageSizeBind {
+    owner: &'static str,
+    cell_tid: fn() -> u32,
+    non_moving: bool,
+}
+
+const DICT_STORAGE_SIZE_BINDS: &[DictStorageSizeBind] = &[
+    DictStorageSizeBind {
+        owner: "rordereddict::RDict<ObjectKey,*mut PyObject,ObjectKeyBuildHasher>",
+        cell_tid: pyre_object::dictmultiobject::object_dict_storage_gc_type_id,
+        non_moving: true,
+    },
+    DictStorageSizeBind {
+        owner: "rordereddict::RDict<IdentityKey,*mut PyObject,BuildHasherDefault<ObjectKeyHasher>>",
+        cell_tid: pyre_object::identitydict::identity_dict_storage_gc_type_id,
+        non_moving: true,
+    },
+    DictStorageSizeBind {
+        owner: "rordereddict::RDict<i64,*mut PyObject,BuildHasherDefault<IntKeyHasher>>",
+        cell_tid: pyre_object::dictmultiobject::int_dict_storage_gc_type_id,
+        non_moving: true,
+    },
+    DictStorageSizeBind {
+        owner: "rordereddict::RDict<BytesKey,*mut PyObject,BuildHasherDefault<ObjectKeyHasher>>",
+        cell_tid: pyre_object::dictmultiobject::bytes_dict_storage_gc_type_id,
+        non_moving: true,
+    },
+    DictStorageSizeBind {
+        owner: "rordereddict::RDict<StrKey,*mut PyObject,BuildHasherDefault<StrKeyHasher>>",
+        cell_tid: pyre_object::celldict::module_dict_storage_gc_type_id,
+        non_moving: true,
+    },
+    DictStorageSizeBind {
+        owner: "rordereddict::RDict<ObjectKey,(),ObjectKeyBuildHasher>",
+        cell_tid: pyre_object::setobject::set_items_gc_type_id,
+        non_moving: true,
+    },
+    DictStorageSizeBind {
+        owner: "Tuple<Vec<*mut PyObject>,Vec<*mut PyObject>>",
+        cell_tid: pyre_object::kwargsdict::kwargs_dict_storage_gc_type_id,
+        non_moving: false,
+    },
+];
+
+fn interned_simple_size_descr(cache_key: u64) -> Option<Arc<majit_ir::descr::SimpleSizeDescr>> {
+    if cache_key == 0 {
+        return None;
     }
     let key = majit_ir::descr::LLType::Struct(cache_key);
     let gc = majit_ir::descr::gc_cache().lock();
-    let Some(size_ref) = gc._cache_size.get(&key).cloned() else {
-        return;
-    };
-    let Ok(sd) = majit_ir::descr::try_downcast_arc::<majit_ir::descr::SimpleSizeDescr>(size_ref)
-    else {
-        return;
-    };
-    let current = majit_ir::descr::SizeDescr::type_id(sd.as_ref());
+    let size_ref = gc._cache_size.get(&key).cloned()?;
+    majit_ir::descr::try_downcast_arc::<majit_ir::descr::SimpleSizeDescr>(size_ref).ok()
+}
+
+fn stamp_size_descr_collector_tid(sd: &majit_ir::descr::SimpleSizeDescr, cache_key: u64, tid: u32) {
+    let current = majit_ir::descr::SizeDescr::type_id(sd);
     if current == 0 || majit_ir::descr::struct_tid_is_unresolved(cache_key, current) {
         sd.set_type_id(tid);
         sd.fix_collector_tid();
     } else if current == tid {
         sd.fix_collector_tid();
+    }
+}
+
+fn dict_storage_cache_key_matches(cache_key: u64, owner: &str) -> bool {
+    if cache_key == 0 || owner.is_empty() {
+        return false;
+    }
+    cache_key == majit_ir::descr::StructId::from_canonical_spelling(owner).as_u64()
+        || cache_key == majit_ir::descr::path_hash(owner)
+}
+
+fn interned_size_descr_has_owner_prefix(
+    sd: &majit_ir::descr::SimpleSizeDescr,
+    owner: &str,
+) -> bool {
+    if owner.is_empty() {
+        return false;
+    }
+    let prefix = format!("{owner}.");
+    majit_ir::descr::SizeDescr::all_fielddescrs(sd)
+        .iter()
+        .any(|fd| fd.field_name().starts_with(&prefix))
+}
+
+fn dict_storage_size_bind_for(
+    cache_key: u64,
+    owner: &str,
+    sd: &majit_ir::descr::SimpleSizeDescr,
+) -> Option<&'static DictStorageSizeBind> {
+    DICT_STORAGE_SIZE_BINDS.iter().find(|row| {
+        (!owner.is_empty() && owner == row.owner)
+            || dict_storage_cache_key_matches(cache_key, row.owner)
+            || interned_size_descr_has_owner_prefix(sd, row.owner)
+    })
+}
+
+fn bind_dict_storage_size_descr(
+    sd: &majit_ir::descr::SimpleSizeDescr,
+    cache_key: u64,
+    owner: &str,
+) {
+    let Some(row) = dict_storage_size_bind_for(cache_key, owner, sd) else {
+        return;
+    };
+    let tid = (row.cell_tid)();
+    if tid == 0 {
+        return;
+    }
+    stamp_size_descr_collector_tid(sd, cache_key, tid);
+    sd.set_non_moving(row.non_moving);
+}
+
+/// If a dict-storage SizeDescr is already interned and still carries the
+/// truncated cache-key sentinel, stamp the published cell tid onto that
+/// same SizeDescr. Does not force the group: a later force reads the
+/// published collector cell, and `register_unresolved_struct_tids` then
+/// sees a collector tid and mints nothing for it.
+pub fn restamp_dict_storage_size_descrs_if_unresolved() {
+    let gc = majit_ir::descr::gc_cache().lock();
+    for (key, size_ref) in &gc._cache_size {
+        let majit_ir::descr::LLType::Struct(cache_key) = *key else {
+            continue;
+        };
+        let Ok(sd) =
+            majit_ir::descr::try_downcast_arc::<majit_ir::descr::SimpleSizeDescr>(size_ref.clone())
+        else {
+            continue;
+        };
+        bind_dict_storage_size_descr(&sd, cache_key, "");
     }
 }
 
@@ -20078,6 +20192,7 @@ fn simple_descr_group_from_bh_size(
             &listed,
         );
         bind_own_fields_to_size(&group.size_descr, &own);
+        bind_minted_size_descr(cache_key, &spec.owner, spec.vtable);
         return group;
     }
     // The spec describes every field as plain mutable: the codewriter's

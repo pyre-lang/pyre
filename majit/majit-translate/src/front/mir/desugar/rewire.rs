@@ -671,7 +671,7 @@ pub(in crate::front::mir) struct AggregateField {
     /// of a raw Ptr is `'int'`.
     pub(in crate::front::mir) cell_address: bool,
     /// Closure-env shared borrow of a primitive: FORCE seeds the attr as
-    /// the peeled scalar (`tyref_shared_borrow_primitive_value`). A cell
+    /// the peeled scalar (`closure_env_shared_word_value`). A cell
     /// address stored here is converted by `emit_cell_load`
     /// (`InstanceRepr.rtype_setattr` / `hop.inputargs`).
     pub(in crate::front::mir) peeled_shared_primitive: bool,
@@ -688,10 +688,11 @@ pub(in crate::front::mir) struct AggregateField {
     pub(in crate::front::mir) option_of_rust_vec: bool,
     /// Declared field register class from the Charon field TyRef
     /// (`raw_field_address_value_type` then `value_type_of`, the same stamp
-    /// `emit_resolved_adt_field_write` uses). `rewrite_op_setfield`
-    /// takes `RESULT = v_value.concretetype`; `InstanceRepr` FIELDTYPE
-    /// is `inst_` + name. `None` when the aggregate has no field TyRef
-    /// (tuple/array placeholder).
+    /// `emit_resolved_adt_field_write` uses; `tuple_field_value_type` of the
+    /// spelling when that is still untyped). `rewrite_op_setfield` takes
+    /// `RESULT = v_value.concretetype`; `InstanceRepr.rtype_setattr` /
+    /// `Struct._flds[name]` is FIELDTYPE. `None` when the aggregate has no
+    /// field TyRef (tuple/array placeholder).
     pub(in crate::front::mir) declared_value_type: Option<ValueType>,
     /// Register kind of this operand (`history.py` `getkind` of the
     /// item lltype). `rewrite_op_setfield` and
@@ -1960,8 +1961,9 @@ fn ctor_ccharp_field_store(
         None => value.clone(),
     };
     // `S._flds[name]` is the inlined STRUCT (`flatten` / `getsubstruct`).
-    // The positional fallback is `Ref` with no class, which drops that
-    // identity before `flowin_op` can retarget `prefix.rest`.
+    // Missing intern plus a missing declared kind is `Ref` with no class,
+    // which drops that identity before `flowin_op` can retarget
+    // `prefix.rest`.
     if let Some(owner) = &field.by_value_struct {
         return Ok((stored, ValueType::Ref(Some(owner.clone()))));
     }
@@ -2034,13 +2036,16 @@ fn ctor_field_is_raw_u8(ctor: &AggregateCtor, field: &AggregateField) -> bool {
 }
 
 /// Field bank of a ctor write (`rtuple.py` `TupleRepr` / `rclass.py`
-/// `InstanceRepr` FIELDTYPE).
+/// `InstanceRepr.rtype_setattr` FIELDTYPE / `Struct._flds`).
 ///
 /// The write kind is the item lltype (`items_r[i].lowleveltype`,
 /// [`tyref_aggregate_field_value_type`]); a named struct passes the
 /// Charon-declared field type on [`AggregateField::declared_value_type`].
 /// A spelling table `_ => Ref` overlay would paint a raw `Ptr`
-/// (`*mut usize`) as `Ref` while the stored word is Signed.
+/// (`*mut usize`) as `Ref` while the stored word is Signed. An ADT variant
+/// (`Result<Wtf8Buf, E>::Ok.__pos_0`) declares its instantiated field kind,
+/// not `Ref(None)`. The stored operand's kind is never consulted, so
+/// setattr and getattr agree.
 pub(in crate::front::mir) fn positional_ctor_field_value_type(
     result_owner: &str,
     field_name: &str,
@@ -2792,6 +2797,7 @@ fn close_disc_arm(
             site.result_tag0_vsid,
             site.result_tag1_vsid,
             None,
+            &mut [],
         )?;
     }
     Ok(())
@@ -2896,6 +2902,7 @@ fn anchor_stored_scoped_result(
         info.ok_vsid,
         info.err_vsid,
         None,
+        &mut [],
     )?;
     Ok(())
 }

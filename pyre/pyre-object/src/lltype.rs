@@ -757,6 +757,45 @@ pub fn malloc_typed_young_nonmoving<T: GcType>(value: T) -> *mut T {
     }
 }
 
+/// `rordereddict.py ll_newdict`: `DICT.allocate()` plus the field stores
+/// `jtransform.py rewrite_op_malloc` records as `new` + `setfield_gc`.
+///
+/// Dict-strategy boxes cannot use [`malloc_typed_young_nonmoving`]:
+/// [`crate::rordereddict::RDict`] implements [`GcType`] as a dummy
+/// (`type_id` sentinel, `SIZE` 0) and the live tid comes from
+/// `register_leaf_storage_box`. Expanded at each call site so
+/// `raw as *mut $ty` is a named STRUCT; a generic helper's `as *mut T`
+/// is not `__cast_instance` (Charon `monomorphize: false`) and
+/// `tid_size_alloc_owner` then leaves the `#[jit_llop("malloc")]` bump
+/// residual.
+///
+/// `$init` runs on each arm so the stores sit on the malloc dest, not on
+/// the null-join phi and not in a separate FunDecl (`rdict_ll_newdict_in_place`
+/// stays residual under Charon `monomorphize: false`). A whole-struct
+/// `ptr::write` of `RDict` residualizes the source aggregate. The empty
+/// `dicttable` holds only null indexes/entries and zero counters, so there
+/// is no write barrier (`ll_newdict`).
+macro_rules! malloc_young_nonmoving_storage {
+    ($type_id:expr, $size:expr, $align:expr, $ty:ty, $d:ident => $init:expr $(,)?) => {{
+        let __raw = $crate::gc_hook::try_gc_alloc_young_nonmoving_no_collect_raw($type_id, $size);
+        if __raw.is_null() {
+            let $d = $crate::gc_storage::malloc_raw_zeroed_unless_gc_failed_bytes($size, $align)
+                as *mut $ty;
+            unsafe {
+                $init;
+            }
+            $d
+        } else {
+            let $d = __raw as *mut $ty;
+            unsafe {
+                $init;
+            }
+            $d
+        }
+    }};
+}
+pub(crate) use malloc_young_nonmoving_storage;
+
 /// Stable-address variant of [`malloc_typed`]: routes through the
 /// non-moving old-gen allocator (`try_gc_alloc_stable_raw`) so the object
 /// never relocates across a later collection.  A self-mutating typed payload

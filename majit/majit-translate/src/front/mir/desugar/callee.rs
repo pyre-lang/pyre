@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::front::mir::views::tyref_array_parts;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 /// Which PBC family an `OpKind::IndirectCall` through a bare function
@@ -558,14 +559,16 @@ fn push_unique_spelling(out: &mut Vec<String>, spelling: String) {
 /// (`FunctionReprBase.call` `descs = list(s_pbc.descriptions)` then
 /// `row_of_graphs`). The family is the union of every store: a static
 /// Aggregate, a runtime constructor, a field assignment through a place,
-/// a `from_access`-style copy of the same `(struct, field)`, and a
-/// constructor parameter whose call sites pass FunDecl constants
+/// a `from_access`-style copy of the same `(struct, field)`, a copy of
+/// another struct's FnPtr field (`FunctionReprBase.call` unions
+/// `s_pbc.descriptions` of that source field), and a constructor
+/// parameter whose call sites pass FunDecl constants
 /// (`description.py FunctionDesc.pycall` unions arguments over call
 /// sites; `bookkeeper.py Bookkeeper.consider_call_site` sees a direct
 /// call and a call through a `SomePBC` of the storing function). A store
 /// that is not a recoverable FunDecl (a parameter with no such call site,
-/// a call result, a field of another type) marks the slot unknown; that
-/// field publishes no row (`FnPtrFamily::Unknown` / `graphs_from` None).
+/// a call result, a non-FnPtr place) marks the slot unknown; that field
+/// publishes no row (`FnPtrFamily::Unknown` / `graphs_from` None).
 pub fn discover_fnptr_field_families(llbc: &Llbc) -> Vec<(String, String, String)> {
     llbc_derived(llbc)
         .fnptr_field_families
@@ -611,14 +614,30 @@ impl FnPtrFamilyInputs {
     }
 }
 
+/// `(defining struct path, field)` a closed FnPtr-field PBC names.
+type FnPtrFieldKey = (String, String);
+
+/// Closed sources of one constructor argument
+/// (`dictdef.py DictKey.update_rdict_annotations` unions rather than
+/// turning a PBC copy into top).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct PathSources {
+    funs: BTreeSet<String>,
+    params: BTreeSet<(String, usize)>,
+    fields: BTreeSet<FnPtrFieldKey>,
+}
+
+impl PathSources {
+    fn field(struct_path: String, field: String) -> Self {
+        let mut sources = Self::default();
+        sources.fields.insert((struct_path, field));
+        sources
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PathArg {
-    Funs(std::collections::BTreeSet<String>),
-    Params(std::collections::BTreeSet<(String, usize)>),
-    Mixed {
-        funs: std::collections::BTreeSet<String>,
-        params: std::collections::BTreeSet<(String, usize)>,
-    },
+    Sources(PathSources),
     ClosedCopy,
     Unknown,
 }
@@ -637,6 +656,8 @@ enum FieldStore {
         arg_pos: usize,
     },
     /// Copy of another FnPtr field (`FunctionDesc` of that PBC).
+    /// Resolve unions the source field's FunDecls (`s_pbc.descriptions`);
+    /// an unknown source still opens the dest.
     Alias {
         struct_path: String,
         field: String,
@@ -705,12 +726,17 @@ pub(crate) fn resolve_fnptr_field_families(
                 field,
                 src_struct_path,
                 src_field,
-            } => aliases.push((
-                struct_path.clone(),
-                field.clone(),
-                src_struct_path.clone(),
-                src_field.clone(),
-            )),
+            } => {
+                let edge = (
+                    struct_path.clone(),
+                    field.clone(),
+                    src_struct_path.clone(),
+                    src_field.clone(),
+                );
+                if !aliases.contains(&edge) {
+                    aliases.push(edge);
+                }
+            }
             FieldStore::Param {
                 struct_path,
                 field,
@@ -719,18 +745,23 @@ pub(crate) fn resolve_fnptr_field_families(
             } => match path_arg_value(&values, fn_path, *arg_pos) {
                 PathArg::Unknown => push_unknown(&mut unknown, struct_path, field),
                 PathArg::ClosedCopy => {}
-                PathArg::Funs(funs) => {
-                    for fun_path in funs {
+                PathArg::Sources(sources) => {
+                    for fun_path in sources.funs {
                         push_family_row(&mut out, struct_path, field, &fun_path);
                     }
-                }
-                PathArg::Params(_) => push_unknown(&mut unknown, struct_path, field),
-                PathArg::Mixed { funs, params } => {
-                    if !params.is_empty() {
+                    if !sources.params.is_empty() {
                         push_unknown(&mut unknown, struct_path, field);
                     }
-                    for fun_path in funs {
-                        push_family_row(&mut out, struct_path, field, &fun_path);
+                    for (src_struct_path, src_field) in sources.fields {
+                        let edge = (
+                            struct_path.clone(),
+                            field.clone(),
+                            src_struct_path,
+                            src_field,
+                        );
+                        if !aliases.contains(&edge) {
+                            aliases.push(edge);
+                        }
                     }
                 }
             },
@@ -912,7 +943,11 @@ fn collect_path_call_args(
                         op,
                         Arc::clone(&body),
                     ) {
-                        StoreSource::Funs(funs) => funs.into_iter().collect(),
+                        StoreSource::Sources(sources)
+                            if sources.params.is_empty() && sources.fields.is_empty() =>
+                        {
+                            sources.funs.into_iter().collect()
+                        }
                         _ => {
                             if operand_is_fnptr(llbc, op) {
                                 inputs.unresolved_fnptr_dynamic = true;
@@ -1011,23 +1046,29 @@ fn path_arg_from(
     callpaths: &mut std::collections::HashMap<u64, Option<String>>,
 ) -> PathArg {
     match source {
-        StoreSource::Unknown | StoreSource::FieldAlias { .. } => PathArg::Unknown,
+        StoreSource::Unknown => PathArg::Unknown,
         StoreSource::ClosedCopy => PathArg::ClosedCopy,
-        StoreSource::Funs(funs) => match funs_to_paths(llbc, funs, callpaths) {
-            None => PathArg::Unknown,
-            Some(paths) => PathArg::Funs(paths),
-        },
-        StoreSource::Params(params) => match params_to_paths(llbc, params, callpaths) {
-            None => PathArg::Unknown,
-            Some(paths) => PathArg::Params(paths),
-        },
-        StoreSource::Mixed { funs, params } => match (
-            funs_to_paths(llbc, funs, callpaths),
-            params_to_paths(llbc, params, callpaths),
-        ) {
-            (None, _) | (_, None) => PathArg::Unknown,
-            (Some(funs), Some(params)) => PathArg::Mixed { funs, params },
-        },
+        StoreSource::Sources(sources) => {
+            match (
+                funs_to_paths(llbc, sources.funs, callpaths),
+                params_to_paths(llbc, sources.params, callpaths),
+            ) {
+                (None, _) | (_, None) => PathArg::Unknown,
+                (Some(funs), Some(params)) => {
+                    let mut path_sources = PathSources {
+                        funs,
+                        params,
+                        fields: BTreeSet::new(),
+                    };
+                    for (struct_path, field) in sources.fields {
+                        path_sources
+                            .fields
+                            .extend(PathSources::field(struct_path, field).fields);
+                    }
+                    PathArg::Sources(path_sources)
+                }
+            }
+        }
     }
 }
 
@@ -1116,7 +1157,7 @@ fn path_arg_nodes(inputs: &FnPtrFamilyInputs) -> Vec<(String, usize)> {
         };
         for args in sites {
             let params = match args.get(arg_pos) {
-                Some(PathArg::Params(params) | PathArg::Mixed { params, .. }) => params,
+                Some(PathArg::Sources(sources)) => &sources.params,
                 _ => continue,
             };
             for pred in params {
@@ -1144,7 +1185,7 @@ fn path_arg_dependents(
         };
         for args in sites {
             let params = match args.get(*arg_pos) {
-                Some(PathArg::Params(params) | PathArg::Mixed { params, .. }) => params,
+                Some(PathArg::Sources(sources)) => &sources.params,
                 _ => continue,
             };
             for pred in params {
@@ -1199,12 +1240,18 @@ fn eval_path_arg(
             None => PathArg::Unknown,
             Some(PathArg::Unknown) => PathArg::Unknown,
             Some(PathArg::ClosedCopy) => PathArg::ClosedCopy,
-            Some(PathArg::Funs(funs)) => PathArg::Funs(funs.clone()),
-            Some(PathArg::Params(params)) => join_param_nodes(values, params),
-            Some(PathArg::Mixed { funs, params }) => merge_path_arg(
-                PathArg::Funs(funs.clone()),
-                join_param_nodes(values, params),
-            ),
+            Some(PathArg::Sources(sources)) => {
+                let closed = PathArg::Sources(PathSources {
+                    funs: sources.funs.clone(),
+                    params: BTreeSet::new(),
+                    fields: sources.fields.clone(),
+                });
+                if sources.params.is_empty() {
+                    closed
+                } else {
+                    merge_path_arg(closed, join_param_nodes(values, &sources.params))
+                }
+            }
         };
         acc = Some(match acc {
             None => next,
@@ -1239,26 +1286,17 @@ fn merge_path_arg(left: PathArg, right: PathArg) -> PathArg {
     match (left, right) {
         (PathArg::Unknown, _) | (_, PathArg::Unknown) => PathArg::Unknown,
         (PathArg::ClosedCopy, other) | (other, PathArg::ClosedCopy) => other,
-        (PathArg::Funs(mut left), PathArg::Funs(right)) => {
-            left.extend(right);
-            PathArg::Funs(left)
-        }
-        (PathArg::Params(mut left), PathArg::Params(right)) => {
-            left.extend(right);
-            PathArg::Params(left)
-        }
-        (left, right) => {
-            let (mut funs, mut params) = path_arg_parts(left);
-            let (f2, p2) = path_arg_parts(right);
+        (PathArg::Sources(left), PathArg::Sources(right)) => {
+            let (mut funs, mut params, mut fields) = path_arg_parts(PathArg::Sources(left));
+            let (f2, p2, d2) = path_arg_parts(PathArg::Sources(right));
             funs.extend(f2);
             params.extend(p2);
-            if funs.is_empty() {
-                PathArg::Params(params)
-            } else if params.is_empty() {
-                PathArg::Funs(funs)
-            } else {
-                PathArg::Mixed { funs, params }
-            }
+            fields.extend(d2);
+            PathArg::Sources(PathSources {
+                funs,
+                params,
+                fields,
+            })
         }
     }
 }
@@ -1266,17 +1304,15 @@ fn merge_path_arg(left: PathArg, right: PathArg) -> PathArg {
 fn path_arg_parts(
     arg: PathArg,
 ) -> (
-    std::collections::BTreeSet<String>,
-    std::collections::BTreeSet<(String, usize)>,
+    BTreeSet<String>,
+    BTreeSet<(String, usize)>,
+    BTreeSet<FnPtrFieldKey>,
 ) {
     match arg {
-        PathArg::Funs(funs) => (funs, std::collections::BTreeSet::new()),
-        PathArg::Params(params) => (std::collections::BTreeSet::new(), params),
-        PathArg::Mixed { funs, params } => (funs, params),
-        PathArg::ClosedCopy | PathArg::Unknown => (
-            std::collections::BTreeSet::new(),
-            std::collections::BTreeSet::new(),
-        ),
+        PathArg::Sources(sources) => (sources.funs, sources.params, sources.fields),
+        PathArg::ClosedCopy | PathArg::Unknown => {
+            (BTreeSet::new(), BTreeSet::new(), BTreeSet::new())
+        }
     }
 }
 
@@ -1369,24 +1405,17 @@ fn record_fnptr_store(
             struct_path: struct_path.to_string(),
             field: field.to_string(),
         }),
-        StoreSource::FieldAlias {
-            src_struct_path,
-            src_field,
-        } => stores.push(FieldStore::Alias {
-            struct_path: struct_path.to_string(),
-            field: field.to_string(),
-            src_struct_path,
-            src_field,
-        }),
-        StoreSource::Funs(funs) => {
-            record_fun_stores(llbc, struct_path, field, funs, stores, callpaths)
-        }
-        StoreSource::Params(params) => {
-            record_param_stores(llbc, struct_path, field, params, stores, callpaths)
-        }
-        StoreSource::Mixed { funs, params } => {
-            record_fun_stores(llbc, struct_path, field, funs, stores, callpaths);
-            record_param_stores(llbc, struct_path, field, params, stores, callpaths);
+        StoreSource::Sources(sources) => {
+            record_fun_stores(llbc, struct_path, field, sources.funs, stores, callpaths);
+            record_param_stores(llbc, struct_path, field, sources.params, stores, callpaths);
+            for (src_struct_path, src_field) in sources.fields {
+                stores.push(FieldStore::Alias {
+                    struct_path: struct_path.to_string(),
+                    field: field.to_string(),
+                    src_struct_path,
+                    src_field,
+                });
+            }
         }
     }
 }
@@ -1395,7 +1424,7 @@ fn record_fun_stores(
     llbc: &Llbc,
     struct_path: &str,
     field: &str,
-    funs: std::collections::BTreeSet<u64>,
+    funs: BTreeSet<u64>,
     stores: &mut Vec<FieldStore>,
     callpaths: &mut std::collections::HashMap<u64, Option<String>>,
 ) {
@@ -1420,7 +1449,7 @@ fn record_param_stores(
     llbc: &Llbc,
     struct_path: &str,
     field: &str,
-    params: std::collections::BTreeSet<(u64, usize)>,
+    params: BTreeSet<(u64, usize)>,
     stores: &mut Vec<FieldStore>,
     callpaths: &mut std::collections::HashMap<u64, Option<String>>,
 ) {
@@ -1446,24 +1475,43 @@ fn record_param_stores(
 ///
 /// `ClosedCopy` is a read of the same `(struct, field)` (`from_access`-style
 /// `x.f` stored into `y.f` of the same type): it adds no new target.
-/// `Params` is a constructor argument; `resolve_fnptr_field_families`
-/// unions call sites of that FunDecl path (`FunctionDesc.pycall`).
-/// `Unknown` is any other non-FunDecl (a parameter whose call sites do
-/// not close, a call, a different field). `FunctionReprBase.call` unions
-/// `s_pbc.descriptions`; an unknown store means the annotated set is
-/// not closed.
+/// `Sources.fields` is a read of another struct's FnPtr field: resolve
+/// unions that field's FunDecls (`FunctionReprBase.call` /
+/// `s_pbc.descriptions`). `Sources.params` is a constructor argument;
+/// `resolve_fnptr_field_families` unions call sites of that FunDecl
+/// path (`FunctionDesc.pycall`). `Unknown` is any other non-FunDecl
+/// (a parameter whose call sites do not close, a call, a non-FnPtr
+/// place). An unknown store means the annotated set is not closed
+/// (`graphanalyze.py` `graphs is None`).
+#[derive(Clone, Debug, Default)]
+struct StoreSources {
+    funs: BTreeSet<u64>,
+    params: BTreeSet<(u64, usize)>,
+    fields: BTreeSet<FnPtrFieldKey>,
+}
+
+impl StoreSources {
+    fn fun(id: u64) -> Self {
+        let mut sources = Self::default();
+        sources.funs.insert(id);
+        sources
+    }
+
+    fn param(fun_id: u64, arg_local: usize) -> Self {
+        let mut sources = Self::default();
+        sources.params.insert((fun_id, arg_local));
+        sources
+    }
+
+    fn field(src_struct_path: String, src_field: String) -> Self {
+        let mut sources = Self::default();
+        sources.fields.insert((src_struct_path, src_field));
+        sources
+    }
+}
+
 enum StoreSource {
-    Funs(std::collections::BTreeSet<u64>),
-    Params(std::collections::BTreeSet<(u64, usize)>),
-    Mixed {
-        funs: std::collections::BTreeSet<u64>,
-        params: std::collections::BTreeSet<(u64, usize)>,
-    },
-    /// Copy of another FnPtr field (`FunctionDesc` of that PBC).
-    FieldAlias {
-        src_struct_path: String,
-        src_field: String,
-    },
+    Sources(StoreSources),
     ClosedCopy,
     Unknown,
 }
@@ -1472,52 +1520,12 @@ fn merge_store_source(left: StoreSource, right: StoreSource) -> StoreSource {
     match (left, right) {
         (StoreSource::Unknown, _) | (_, StoreSource::Unknown) => StoreSource::Unknown,
         (StoreSource::ClosedCopy, other) | (other, StoreSource::ClosedCopy) => other,
-        (
-            StoreSource::FieldAlias {
-                src_struct_path: left_path,
-                src_field: left_field,
-            },
-            StoreSource::FieldAlias {
-                src_struct_path: right_path,
-                src_field: right_field,
-            },
-        ) if left_path == right_path && left_field == right_field => StoreSource::FieldAlias {
-            src_struct_path: left_path,
-            src_field: left_field,
-        },
-        (StoreSource::FieldAlias { .. }, _) | (_, StoreSource::FieldAlias { .. }) => {
-            StoreSource::Unknown
+        (StoreSource::Sources(mut left), StoreSource::Sources(right)) => {
+            left.funs.extend(right.funs);
+            left.params.extend(right.params);
+            left.fields.extend(right.fields);
+            StoreSource::Sources(left)
         }
-        (left, right) => {
-            let (mut funs, mut params) = store_source_parts(left);
-            let (f2, p2) = store_source_parts(right);
-            funs.extend(f2);
-            params.extend(p2);
-            if funs.is_empty() {
-                StoreSource::Params(params)
-            } else if params.is_empty() {
-                StoreSource::Funs(funs)
-            } else {
-                StoreSource::Mixed { funs, params }
-            }
-        }
-    }
-}
-
-fn store_source_parts(
-    source: StoreSource,
-) -> (
-    std::collections::BTreeSet<u64>,
-    std::collections::BTreeSet<(u64, usize)>,
-) {
-    match source {
-        StoreSource::Funs(funs) => (funs, std::collections::BTreeSet::new()),
-        StoreSource::Params(params) => (std::collections::BTreeSet::new(), params),
-        StoreSource::Mixed { funs, params } => (funs, params),
-        StoreSource::FieldAlias { .. } | StoreSource::ClosedCopy | StoreSource::Unknown => (
-            std::collections::BTreeSet::new(),
-            std::collections::BTreeSet::new(),
-        ),
     }
 }
 
@@ -1605,7 +1613,7 @@ impl<'a> FnPtrStoreCx<'a> {
         let mut cur = operand.clone();
         for _ in 0..16 {
             if let Some(fun) = operand_fundef(self.llbc, &cur) {
-                return StoreSource::Funs(std::collections::BTreeSet::from([fun]));
+                return StoreSource::Sources(StoreSources::fun(fun));
             }
             if let Some(src) = self.of_option_const(&cur) {
                 return src;
@@ -1618,10 +1626,7 @@ impl<'a> FnPtrStoreCx<'a> {
                     return StoreSource::ClosedCopy;
                 }
                 if !fnptr_field_is_capture_slot(self.llbc, place) {
-                    return StoreSource::FieldAlias {
-                        src_struct_path,
-                        src_field: field,
-                    };
+                    return StoreSource::Sources(StoreSources::field(src_struct_path, field));
                 }
                 // Tuple / closure-env capture: follow Use, Option unwrap,
                 // and the aggregate operand to the source field
@@ -1635,10 +1640,7 @@ impl<'a> FnPtrStoreCx<'a> {
                     cur = next;
                     continue;
                 }
-                return StoreSource::FieldAlias {
-                    src_struct_path,
-                    src_field: field,
-                };
+                return StoreSource::Sources(StoreSources::field(src_struct_path, field));
             }
             if let PlaceKind::Local(index) = place.kind {
                 return self.of_local(fun_id, arg_count, assigns, index as usize);
@@ -1707,7 +1709,7 @@ impl<'a> FnPtrStoreCx<'a> {
             1 => {
                 let payload = adt.get(1)?;
                 if let Some(id) = const_fn_def_regular_id(self.llbc, payload) {
-                    return Some(StoreSource::Funs(std::collections::BTreeSet::from([id])));
+                    return Some(StoreSource::Sources(StoreSources::fun(id)));
                 }
                 if let Some(id) = payload
                     .get("FnDef")
@@ -1715,7 +1717,7 @@ impl<'a> FnPtrStoreCx<'a> {
                     .and_then(|v| v.get("Fun"))
                     .and_then(serde_json::Value::as_u64)
                 {
-                    return Some(StoreSource::Funs(std::collections::BTreeSet::from([id])));
+                    return Some(StoreSource::Sources(StoreSources::fun(id)));
                 }
                 Some(StoreSource::Unknown)
             }
@@ -1772,7 +1774,7 @@ impl<'a> FnPtrStoreCx<'a> {
     }
 
     fn of_parameter(&mut self, fun_id: u64, arg_local: usize) -> StoreSource {
-        StoreSource::Params(std::collections::BTreeSet::from([(fun_id, arg_local)]))
+        StoreSource::Sources(StoreSources::param(fun_id, arg_local))
     }
 
     /// `Option::Some(payload)` as a Regular call: dest is `Option<fn-ptr>`,
@@ -1949,15 +1951,29 @@ pub(crate) fn fnptr_struct_field_target(
     body: &Unstructured,
     place: &Place,
 ) -> Option<(String, String)> {
+    let (struct_path, field_name) = fnptr_stored_field_target(llbc, body, place)?;
+    if !fnptr_field_family_contains(llbc, &struct_path, &field_name) {
+        return None;
+    }
+    Some((struct_path, field_name))
+}
+
+/// Stored `Ptr(FuncType)` field a Dynamic call loads, whether or not a
+/// family was harvested for that slot. `jtransform.py`
+/// `rewrite_op_indirect_call` / `handle_residual_indirect_call` residualize
+/// through the funcptr register; an unpublished family is still that
+/// residual, not `__dyn_call`.
+pub(crate) fn fnptr_stored_field_target(
+    llbc: &Llbc,
+    body: &Unstructured,
+    place: &Place,
+) -> Option<(String, String)> {
     let operand = Operand::Copy(place.clone());
     let slot = vtable_slot_under_fn_ptr_cast(llbc, body, &operand)
         .or_else(|| fnptr_field_under_use(llbc, body, &operand))
         .unwrap_or(operand);
     let place = operand_place(&slot)?;
     let (_, struct_path, field_name) = fnptr_field_slot(llbc, place)?;
-    if !fnptr_field_family_contains(llbc, &struct_path, &field_name) {
-        return None;
-    }
     Some((struct_path, field_name))
 }
 
@@ -2424,6 +2440,72 @@ pub(in crate::front::mir) fn operand_produced_by_get_eval_fn(
         }
     }
     false
+}
+
+/// Whether a Dynamic call's operand is the result of a call to a function
+/// that declares a `fn(...)` / `Option<fn(...)>` result.
+///
+/// The declared result annotates as `SomePtr(Ptr(FuncType))`
+/// (`llannotation.py` `lltype_to_annotation`), so the call is `SomePtr.call`,
+/// not `SomePBC.call`, and its instance arguments carry the conversion the
+/// source writes there (`annlowlevel.py` `cast_instance_to_base_ptr`).
+/// The declaration decides, not the instantiated destination type:
+/// `Option<T>::unwrap` returns whatever the payload already was, which can be
+/// a function PBC. A parameter, a harvested field and a getter of one can be
+/// one too, and stay out for the same reason.
+pub(in crate::front::mir) fn operand_is_declared_fnptr_result(
+    llbc: &Llbc,
+    body: &Unstructured,
+    operand: &Operand,
+) -> bool {
+    let mut cur = operand.clone();
+    for _ in 0..16 {
+        let Some(place) = operand_place(&cur) else {
+            return false;
+        };
+        if !tyref_is_fnptr(&place.ty, llbc) {
+            return false;
+        }
+        if let PlaceKind::Local(local) = place.kind
+            && let Some(local) = peel_copies(llbc, body, local as usize)
+            && let Some(call) = defining_call_ref(llbc, body, local)
+        {
+            return call_declares_fnptr_result(llbc, call);
+        }
+        let Some(next) = step_fnptr_origin(llbc, body, &cur) else {
+            return false;
+        };
+        cur = next;
+    }
+    false
+}
+
+fn call_declares_fnptr_result(llbc: &Llbc, call: &CallPayload) -> bool {
+    let CallFunc::Regular(reg) = &call.func else {
+        return false;
+    };
+    let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
+        return false;
+    };
+    llbc.fn_by_id(*id).is_some_and(|fd| {
+        tyref_is_fnptr(&fd.signature.output, llbc) && !fn_returns_harvested_fnptr_field(llbc, fd)
+    })
+}
+
+/// Whether `fd` returns a field whose stored functions were harvested.
+///
+/// Such a getter hands the caller the field's `SomePBC`
+/// (`FunctionDesc.pycall` answers the graph's return annotation), so the
+/// caller's call is `SomePBC.call` and keeps its source-level arguments.
+fn fn_returns_harvested_fnptr_field(llbc: &Llbc, fd: &FunDecl) -> bool {
+    let Some(body) = fd.unstructured_transient() else {
+        return false;
+    };
+    let returned = Place {
+        kind: PlaceKind::Local(0),
+        ty: fd.signature.output.clone(),
+    };
+    fnptr_struct_field_target(llbc, &body, &returned).is_some()
 }
 
 /// Classify a `CallFunc::Dynamic` operand that resolves to a bare
@@ -5817,18 +5899,6 @@ pub(in crate::front::mir) fn call_is_result_try_branch(func: &CallFunc, llbc: &L
     })
 }
 
-/// `Result::expect` on a whole local. `unwrap` is a different leaf: it
-/// still observes the `Result`.
-pub(in crate::front::mir) fn call_is_result_expect(func: &CallFunc, llbc: &Llbc) -> bool {
-    let CallFunc::Regular(reg) = func else {
-        return false;
-    };
-    let Some(path) = regular_call_name_path(reg, llbc) else {
-        return false;
-    };
-    path_leaf_is(&path, "expect") && path.split("::").any(|seg| seg == "result")
-}
-
 pub(in crate::front::mir) fn rvalue_copied_local(rvalue: &Rvalue) -> Option<usize> {
     let Rvalue::Use(op, _) = rvalue else {
         return None;
@@ -5836,15 +5906,16 @@ pub(in crate::front::mir) fn rvalue_copied_local(rvalue: &Rvalue) -> Option<usiz
     operand_local(Some(op))
 }
 
-/// The `divmod` `Result` is still a `Result` for its consumer.
+/// The `divmod` `Result` escapes as a `Result` when it reaches the return
+/// place or `?`; a local match/expect consumes it and the pair residual
+/// with an except link applies.
 ///
-/// Local 0 is the function return place (`return this.int_divmod(...)`).
-/// `core::result::<Impl>::branch` is `?` (`RBigInt::floordiv`). A whole-local
-/// `Rvalue::Use` copy extends the alias set and is not itself a consumer.
-/// `Result::expect` on that alias is the always-`Ok` pair residual. An
-/// aggregate, another helper, a discriminant read, or a projected place
-/// still observes the `Result`, so tuple lowering declines.
-pub(in crate::front::mir) fn divmod_result_observed_as_result(
+/// Local 0 is the function return place. Whole-local copies extend the
+/// alias set. `core::result::<Impl>::branch` / `Try::branch` is `?`
+/// (`RBigInt::floordiv`'s `self.divmod(other)?`). A local `match` whose
+/// Err arm raises ZeroDivisionError (`long_int_divmod`) keeps the raising
+/// pair residual (`rbigint.py` `divmod`).
+pub(in crate::front::mir) fn divmod_result_escapes_as_result(
     body: &Unstructured,
     llbc: &Llbc,
     dest_local: usize,
@@ -5881,96 +5952,17 @@ pub(in crate::front::mir) fn divmod_result_observed_as_result(
     }
     body.body().iter().enumerate().any(|(bb_idx, bb)| {
         forward_blocks[bb_idx]
-            && (bb
-                .statements
-                .iter()
-                .any(|stmt| stmt_observes_divmod_result(stmt, &alias))
-                || bb
-                    .term_ref(llbc)
-                    .is_ok_and(|term| term_observes_divmod_result(term, llbc, &alias)))
+            && bb.term_ref(llbc).is_ok_and(|term| match term {
+                TermKind::Call { call, .. } => {
+                    call_is_result_try_branch(&call.func, llbc)
+                        && call
+                            .args
+                            .iter()
+                            .any(|arg| operand_mentions_alias(arg, &alias))
+                }
+                _ => false,
+            })
     })
-}
-
-pub(in crate::front::mir) fn stmt_observes_divmod_result(
-    stmt: &majit_charon_reader::ullbc::Statement,
-    alias: &[usize],
-) -> bool {
-    let Ok(kind) = stmt.stmt_kind_ref() else {
-        return false;
-    };
-    match kind {
-        StmtKind::Assign(place, rvalue) => {
-            if rvalue_is_alias_copy(rvalue, alias) && matches!(place.kind, PlaceKind::Local(_)) {
-                return false;
-            }
-            rvalue_mentions_alias(rvalue, alias)
-                || (place_root_in_alias(place, alias) && !matches!(place.kind, PlaceKind::Local(_)))
-        }
-        StmtKind::Assert(assert) => operand_mentions_alias(&assert.cond, alias),
-        StmtKind::StorageLive(_)
-        | StmtKind::StorageDead(_)
-        | StmtKind::Borrowck(_)
-        | StmtKind::PlaceMention(_)
-        | StmtKind::Unknown => false,
-    }
-}
-
-pub(in crate::front::mir) fn term_observes_divmod_result(
-    term: &TermKind,
-    llbc: &Llbc,
-    alias: &[usize],
-) -> bool {
-    match term {
-        TermKind::Switch { discr, .. } => operand_mentions_alias(discr, alias),
-        TermKind::Assert { assert, .. } => operand_mentions_alias(&assert.cond, alias),
-        TermKind::Call { call, .. } => call_observes_divmod_result(call, llbc, alias),
-        TermKind::Return
-        | TermKind::UnwindResume
-        | TermKind::UnwindTerminate
-        | TermKind::Abort(_)
-        | TermKind::Panic { .. }
-        | TermKind::UndefinedBehavior
-        | TermKind::Goto { .. }
-        | TermKind::Drop { .. }
-        | TermKind::Unknown => false,
-    }
-}
-
-/// A call observes the `Result` when an alias is an operand and the callee
-/// is not `Result::expect` on that whole local. `Result::branch` (`?`) is
-/// an observation. The call that defines the destination does not mention it.
-pub(in crate::front::mir) fn call_observes_divmod_result(
-    call: &CallPayload,
-    llbc: &Llbc,
-    alias: &[usize],
-) -> bool {
-    let mut receiver_only = false;
-    for (index, arg) in call.args.iter().enumerate() {
-        if !operand_mentions_alias(arg, alias) {
-            continue;
-        }
-        let whole_receiver =
-            index == 0 && operand_local(Some(arg)).is_some_and(|local| alias.contains(&local));
-        if !whole_receiver {
-            return true;
-        }
-        receiver_only = true;
-    }
-    if let CallFunc::Dynamic(op, _) = &call.func
-        && operand_mentions_alias(op, alias)
-    {
-        return true;
-    }
-    receiver_only
-        && (call_is_result_try_branch(&call.func, llbc) || !call_is_result_expect(&call.func, llbc))
-}
-
-pub(in crate::front::mir) fn place_root_local(place: &Place) -> Option<usize> {
-    match &place.kind {
-        PlaceKind::Local(id) => Some(*id as usize),
-        PlaceKind::Projection(inner, _) => place_root_local(inner),
-        PlaceKind::Global { .. } | PlaceKind::Unknown => None,
-    }
 }
 
 /// Locals a place reads: the root local and every `Index` offset local
@@ -6083,6 +6075,14 @@ pub(in crate::front::mir) fn rvalue_mentions_alias(rvalue: &Rvalue, alias: &[usi
     }
 }
 
+pub(in crate::front::mir) fn place_root_local(place: &Place) -> Option<usize> {
+    match &place.kind {
+        PlaceKind::Local(id) => Some(*id as usize),
+        PlaceKind::Projection(inner, _) => place_root_local(inner),
+        PlaceKind::Global { .. } | PlaceKind::Unknown => None,
+    }
+}
+
 pub(in crate::front::mir) fn regular_call_fun_decl_id(kind: &CallKind) -> Option<u64> {
     match kind {
         CallKind::Fun(FunId::Regular { id }) => Some(*id),
@@ -6094,8 +6094,9 @@ pub(in crate::front::mir) fn regular_call_fun_decl_id(kind: &CallKind) -> Option
     }
 }
 
-/// `RDict::insert` / `RDict::get` receiver spelling for
-/// `__cast_instance_intrinsic`.
+/// `RDict::insert` / `RDict::get` / `RDict::get_value` receiver spelling for
+/// `__cast_instance_intrinsic`. The same leaves are rewritten to the dict
+/// methods by `rdict_insert_or_get_leaf`.
 ///
 /// `ll_dict_setitem` / `ll_dict_lookup` (`rordereddict.py`) see an ordered
 /// dict. The cast root is the instantiated `RDict<K,V,S>` (references and
@@ -6111,7 +6112,7 @@ pub(in crate::front::mir) fn rdict_insert_get_cast_root(
         return None;
     }
     let leaf = crate::front::clause_spec::template_callable_leaf(segments.last()?);
-    if leaf != "insert" && leaf != "get" {
+    if !matches!(leaf, "insert" | "get" | "get_value") {
         return None;
     }
     let spelled = tyref_to_ast_string(recv_ty?, llbc);

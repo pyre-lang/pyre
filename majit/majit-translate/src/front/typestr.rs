@@ -307,6 +307,13 @@ mod tests {
         assert_eq!(fat_box_array_id("[u8; 4]"), None);
         assert_eq!(fat_box_array_id("Box<[u8; 4]>"), None);
         assert_eq!(fat_box_array_id("[[u8]]"), None);
+        let u8_id = fat_box_array_id("Box<[u8]>").expect("u8 fat box");
+        let u8_elem = crate::codewriter::call::extract_element_type_from_str(&u8_id)
+            .expect("CArray item spelling");
+        assert_eq!(
+            crate::codewriter::call::get_type_flag(&u8_elem, &std::collections::HashSet::new()).2,
+            1
+        );
         assert!(nolength_from_array_type_id(Some("Vec<u8>")));
         assert!(nolength_from_array_type_id(Some("Vec<String>")));
         assert!(!nolength_from_array_type_id(Some("[u8]")));

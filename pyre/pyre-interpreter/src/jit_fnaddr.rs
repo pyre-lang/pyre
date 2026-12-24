@@ -28,6 +28,10 @@ pub trait ResidualSlot {}
 /// typed widening bridge before a word-returning dispatcher may call it.
 pub trait ResidualRet {}
 
+/// `()` is a ZST parameter: the residual ABI classifies it `Type::Void` and
+/// skips it (`resolve_non_void_arg_types_from_vars`); the Rust ABI does not
+/// pass it. Both sides agree it is absent, so it is describable.
+impl ResidualSlot for () {}
 impl ResidualRet for () {}
 
 macro_rules! residual_scalar {
@@ -80,11 +84,12 @@ impl<T> ResidualSlot for *mut T {}
 impl<T> ResidualRet for *const T {}
 impl<T> ResidualRet for *mut T {}
 
-/// One-word `repr(transparent)` dict keys. `IdentitySetKey` is two words
-/// and stays off this trait. `ObjectKey` is the object pointer
+/// One-word `repr(transparent)` dict keys. `IdentitySetKey` is a one-word
+/// `repr(transparent)` key. `ObjectKey` is the object pointer
 /// (`rordereddict.py get_ll_dict` DICTKEY = OBJECTPTR); the digest lives
 /// in `Entry.f_hash` (`ll_hash_from_cache`).
 impl ResidualSlot for pyre_object::identitydict::IdentityKey {}
+impl ResidualSlot for pyre_object::setobject::IdentitySetKey {}
 impl ResidualSlot for pyre_object::dictmultiobject::ObjectKey {}
 impl ResidualSlot for pyre_object::dictmultiobject::BytesKey {}
 impl ResidualSlot for pyre_object::celldict::StrKey {}
@@ -364,6 +369,13 @@ extern "C" fn is_plain_int1_word(item: i64) -> i64 {
     }
 }
 
+/// C-ABI residual bridge for `is_reusable_ll_exc_instance`: the exception
+/// word rides in through the integer arg slot and the boolean rides back
+/// widened to a word (`descr.py CallDescr.create_call_stub`).
+extern "C" fn is_reusable_ll_exc_instance_word(word: i64) -> i64 {
+    crate::error::is_reusable_ll_exc_instance(word as usize as pyre_object::PyObjectRef) as i64
+}
+
 extern "C" fn is_exact_type_word(obj: i64, tp: i64) -> i64 {
     majit_ir::icf_identity!("jit_fnaddr::is_exact_type_word");
     unsafe {
@@ -481,27 +493,8 @@ extern "C" fn w_dict_lookup_int_strategy_word(obj: i64, key: i64) -> i64 {
     .unwrap_or(pyre_object::PY_NULL) as usize as i64
 }
 
-/// One-word residual ABI for [`pyre_object::rordereddict::ll_dict_hash_of`].
-/// The graph passes a one-word key by value (`rordereddict.py` `d.keyhash(key)`);
-/// the Rust item borrows it, so the host takes the word and borrows locally.
-/// Published as a plain Rust `fn`, matching `ll_dict_hash_of`, so `p2_inst!`
-/// can take the item (`publish_p2` proofs a `fn(...)`, not `extern "C" fn`).
-fn ll_dict_hash_of_word<K, V, S>(d: &pyre_object::rordereddict::RDict<K, V, S>, key: K) -> u64
-where
-    K: std::hash::Hash
-        + Eq
-        + Copy
-        + pyre_object::rordereddict::EntryDummy
-        + pyre_object::rordereddict::GcRefOffsets,
-    V: Copy + pyre_object::rordereddict::EntryDummy + pyre_object::rordereddict::GcRefOffsets,
-    S: std::hash::BuildHasher,
-    (K, V): pyre_object::rordereddict::GcEntriesType,
-{
-    pyre_object::rordereddict::ll_dict_hash_of::<K, V, S, K>(d, &key)
-}
-
 /// One-word residual ABI for [`pyre_object::rordereddict::ll_dict_lookup_trampoline`]
-/// (`ll_dict_lookup`). `rordereddict.py` `ll_dict_lookup(d, key, hash, store_flag, T)`.
+/// (`ll_call_lookup_function(d, key, hash, flag)`).
 ///
 /// # Safety
 /// Same as [`pyre_object::rordereddict::ll_dict_lookup_orig`].
@@ -518,7 +511,7 @@ where
         + pyre_object::rordereddict::EntryDummy
         + pyre_object::rordereddict::GcRefOffsets,
     V: Copy + pyre_object::rordereddict::EntryDummy + pyre_object::rordereddict::GcRefOffsets,
-    S: std::hash::BuildHasher,
+    S: pyre_object::rordereddict::RDictKeyHash<K>,
     (K, V): pyre_object::rordereddict::GcEntriesType,
     K: pyre_object::rordereddict::Equivalent<K>,
 {
@@ -569,7 +562,7 @@ where
         + pyre_object::rordereddict::EntryDummy
         + pyre_object::rordereddict::GcRefOffsets,
     V: Copy + pyre_object::rordereddict::EntryDummy + pyre_object::rordereddict::GcRefOffsets,
-    S: std::hash::BuildHasher,
+    S: pyre_object::rordereddict::RDictKeyHash<K>,
     (K, V): pyre_object::rordereddict::GcEntriesType,
     K: pyre_object::rordereddict::Equivalent<K>,
 {
@@ -1430,6 +1423,18 @@ pub mod word_publish {
         }
     }
     impl WordAbi for pyre_object::identitydict::IdentityKey {
+        type Reg = i64;
+        const IS_WORD: bool = false;
+        /// # Safety
+        /// See [`WordAbi::from_reg`].
+        unsafe fn from_reg(reg: i64) -> Self {
+            Self(reg as usize as pyre_object::PyObjectRef)
+        }
+        fn into_reg(self) -> i64 {
+            self.0 as usize as i64
+        }
+    }
+    impl WordAbi for pyre_object::setobject::IdentitySetKey {
         type Reg = i64;
         const IS_WORD: bool = false;
         /// # Safety
@@ -3343,6 +3348,21 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         }
     });
 
+    // Direct object-key callback items (`dict_callbacks` deferred/unicode
+    // pair plus interpreter trampolines from `object_callback_fnaddr!`).
+    // `CallControl.get_jitcode` stamps `JitCode.fnaddr` as
+    // `getfunctionptr(graph)` would; `runtime_fnaddr_by_path` rewrites the
+    // symbolic shell so `bytecode_for_address` hits (`pyjitpl.py`
+    // `MIFrame._do_residual_or_indirect_call`). Crate-stripped aliases match
+    // the translator member path. Direct items are published before
+    // `GENERATED_FNADDR_ROWS` so they win over word-ABI adapters.
+    pyre_object::dict_callbacks::for_each_object_callback_fnaddr(|path, addr| {
+        push_raw_fnaddr(&mut entries, path, addr as *const ());
+        if let Some((_crate_seg, rest)) = path.split_once("::") {
+            push_raw_fnaddr(&mut entries, rest, addr as *const ());
+        }
+    });
+
     cpa2!(
         &mut entries,
         "pyre_interpreter::runtime_ops::jit_make_function_from_globals",
@@ -3976,17 +3996,12 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_interpreter::baseobjspace::call_method_add",
         crate::opcode_ops::jit_baseobjspace_call_method_add,
     );
-    // `SetStrategy::{add,remove,has_key}` lower to these `dont_look_inside`
+    // `SetStrategy::{remove,has_key}` lower to these `dont_look_inside`
     // residual trampolines (`desugar/call.rs`). `rlib/jit.py dont_look_inside`
     // leaves a residual CALL of the real `getfunctionptr`; bind the word-ABI
-    // adapters so `w_set_insert_key_checked`'s residual call has an address,
-    // same as `extend_from_tuple_trampoline`.
-    cpa3!(
-        &mut entries,
-        "pyre_object::setobject::set_strategy_add_key_ptr",
-        "setobject::set_strategy_add_key_ptr",
-        pyre_object::setobject::set_strategy_add_key_ptr,
-    );
+    // adapters so the residual calls of `w_set_discard_key_checked` and
+    // `w_set_contains_key_checked` have an address, same as
+    // `extend_from_tuple_trampoline`.
     cpa3!(
         &mut entries,
         "pyre_object::setobject::set_strategy_remove_key_ptr",
@@ -4275,6 +4290,15 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_interpreter::error::exception_object_matches_stop_iteration",
         "pyre_interpreter::exception_object_matches_stop_iteration",
         crate::opcode_ops::bh_exception_object_matches_stop_iteration,
+    );
+    // `is_reusable_ll_exc_instance` residualises over process-global
+    // `OnceLock` prebuilt instances. Bind the word-ABI bridge: a raw
+    // `-> bool` defines only the low byte of the result.
+    cpa1!(
+        &mut entries,
+        "pyre_interpreter::error::is_reusable_ll_exc_instance",
+        "pyre_interpreter::is_reusable_ll_exc_instance",
+        is_reusable_ll_exc_instance_word,
     );
     // `pin_root` pushes onto the TLS `SHADOW_STACK` (the `shadow_stack_len`
     // twin), `dereference` reads the weakref `w_obj_weak` slot
@@ -5777,17 +5801,6 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_interpreter::objspace::descroperation::jit_bigint_divrem_returns_lhs_remainder",
         crate::objspace::descroperation::jit_bigint_divrem_returns_lhs_remainder,
     );
-    // Floored `divmod` projections used by the zero-checked interpreter seams.
-    cp2!(
-        &mut entries,
-        "pyre_interpreter::objspace::descroperation::jit_bigint_div_floor",
-        crate::objspace::descroperation::jit_bigint_div_floor,
-    );
-    cp2!(
-        &mut entries,
-        "pyre_interpreter::objspace::descroperation::jit_bigint_mod_floor",
-        crate::objspace::descroperation::jit_bigint_mod_floor,
-    );
     // Machine-int-divisor legs of the same seams (`_int_floordiv` / `_int_mod`).
     cp2!(
         &mut entries,
@@ -6630,12 +6643,6 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_object::jit_int_set_has_key",
         pyre_object::setobject::jit_int_set_has_key,
     );
-    cpa2!(
-        &mut entries,
-        "pyre_object::setobject::jit_int_set_add",
-        "pyre_object::jit_int_set_add",
-        pyre_object::setobject::jit_int_set_add,
-    );
     cpa1!(
         &mut entries,
         "pyre_object::unicodeobject::jit_str_is_true",
@@ -7343,41 +7350,6 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
     );
     cpa0!(
         &mut entries,
-        "pyre_object::dict_eq_hook::has_hash_w_hook",
-        "pyre_object::has_hash_w_hook",
-        pyre_object::dict_eq_hook::has_hash_w_hook,
-    );
-    cpa1!(
-        &mut entries,
-        "pyre_object::dict_eq_hook::hash_w_hooked",
-        "pyre_object::hash_w_hooked",
-        pyre_object::dict_eq_hook::hash_w_hooked,
-    );
-    // ABI-UNSOUND: `Option<i64>` is two words (no niche). A residual CALL
-    // would return the `Some` discriminant rather than the digest.
-    // `hash_w_hooked` itself is one `i64` and stays on the checked publisher
-    // above; this wrapper around it is what `object_key_for*` inlines.
-    push_abi_unsound_alias_pair(
-        &mut entries,
-        &mut abi_unsound_results,
-        "pyre_object::dict_eq_hook::try_hash_w",
-        "pyre_object::try_hash_w",
-        pyre_object::dict_eq_hook::try_hash_w as *const (),
-    );
-    cpa0!(
-        &mut entries,
-        "pyre_object::dict_eq_hook::has_eq_w_hook",
-        "pyre_object::has_eq_w_hook",
-        pyre_object::dict_eq_hook::has_eq_w_hook,
-    );
-    cpa2!(
-        &mut entries,
-        "pyre_object::dict_eq_hook::eq_w_hooked",
-        "pyre_object::eq_w_hooked",
-        pyre_object::dict_eq_hook::eq_w_hooked,
-    );
-    cpa0!(
-        &mut entries,
         "pyre_object::dict_eq_hook::has_hash_str_hook",
         "pyre_object::has_hash_str_hook",
         pyre_object::dict_eq_hook::has_hash_str_hook,
@@ -7484,6 +7456,20 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_object::dictmultiobject::dict_entries_probe_hashed_trampoline",
         "pyre_object::dict_entries_probe_hashed_trampoline",
         pyre_object::dictmultiobject::__majit_call_target_dict_entries_probe_hashed_trampoline,
+    );
+    // getfunctionptr of the trampoline graph; the dispatch wrapper residual-calls this.
+    cpa3!(
+        &mut entries,
+        "pyre_object::dictmultiobject::w_dict_lookup_or_null_object_strategy_with_hash_trampoline",
+        "pyre_object::w_dict_lookup_or_null_object_strategy_with_hash_trampoline",
+        pyre_object::dictmultiobject::__majit_call_target_w_dict_lookup_or_null_object_strategy_with_hash_trampoline,
+    );
+    // getfunctionptr of the trampoline graph; the dispatch wrapper residual-calls this.
+    cpa4!(
+        &mut entries,
+        "pyre_object::setobject::w_set_insert_key_into_status_trampoline",
+        "pyre_object::w_set_insert_key_into_status_trampoline",
+        pyre_object::setobject::__majit_call_target_w_set_insert_key_into_status_trampoline,
     );
     // FLAG_LOOKUP miss is `-1` (`ll_dict_lookup`); a raising `keyeq` parks
     // the exception and returns that miss (`getfunctionptr` of the scan).
@@ -7621,16 +7607,6 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_object::dictmultiobject::w_dict_unicode_key_hash",
         "pyre_object::w_dict_unicode_key_hash",
         pyre_object::dictmultiobject::__majit_call_target_w_dict_unicode_key_hash,
-    );
-    // A runtime-mutable global counter, not a build-time constant: bind the
-    // read seam by address so the JIT calls it instead of folding whatever
-    // serial the build process saw. Same shape for the `W_SetObject.set_id`
-    // counter the `w_set_new` body calls.
-    pa0!(
-        &mut entries,
-        "pyre_object::setobject::fresh_set_id",
-        "pyre_object::fresh_set_id",
-        pyre_object::setobject::fresh_set_id,
     );
     // `quasiimmut.py _invalidate_now`, shared by both `?` fields.
     upa1!(
@@ -8803,16 +8779,32 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         (),
         pyre_object::dictmultiobject::ObjectKeyBuildHasher,
     >(&mut entries);
+    register_rdict_setitem_inst::<
+        pyre_object::dictmultiobject::ObjectKey,
+        (),
+        pyre_object::dictmultiobject::ObjectKeyBuildHasher,
+    >(&mut entries);
     register_rdict_dont_look_inside_inst::<i64, (), pyre_object::dictmultiobject::IntKeyHash>(
         &mut entries,
     );
+    register_set_storage_inst::<i64, pyre_object::dictmultiobject::IntKeyHash>(&mut entries);
     register_rdict_key_word_inst::<i64, (), pyre_object::dictmultiobject::IntKeyHash>(&mut entries);
+    register_rdict_setitem_inst::<i64, (), pyre_object::dictmultiobject::IntKeyHash>(&mut entries);
     register_rdict_dont_look_inside_inst::<
         pyre_object::dictmultiobject::BytesKey,
         (),
         pyre_object::dictmultiobject::BytesKeyHash,
     >(&mut entries);
+    register_set_storage_inst::<
+        pyre_object::dictmultiobject::BytesKey,
+        pyre_object::dictmultiobject::BytesKeyHash,
+    >(&mut entries);
     register_rdict_key_word_inst::<
+        pyre_object::dictmultiobject::BytesKey,
+        (),
+        pyre_object::dictmultiobject::BytesKeyHash,
+    >(&mut entries);
+    register_rdict_setitem_inst::<
         pyre_object::dictmultiobject::BytesKey,
         (),
         pyre_object::dictmultiobject::BytesKeyHash,
@@ -8822,7 +8814,16 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         (),
         pyre_object::dictmultiobject::StrKeyBuildHasher,
     >(&mut entries);
+    register_set_storage_inst::<
+        pyre_object::celldict::StrKey,
+        pyre_object::dictmultiobject::StrKeyBuildHasher,
+    >(&mut entries);
     register_rdict_key_word_inst::<
+        pyre_object::celldict::StrKey,
+        (),
+        pyre_object::dictmultiobject::StrKeyBuildHasher,
+    >(&mut entries);
+    register_rdict_setitem_inst::<
         pyre_object::celldict::StrKey,
         (),
         pyre_object::dictmultiobject::StrKeyBuildHasher,
@@ -8830,17 +8831,26 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
     register_rdict_dont_look_inside_inst::<
         pyre_object::setobject::IdentitySetKey,
         (),
-        std::collections::hash_map::RandomState,
+        pyre_object::dictmultiobject::CachedObjectDigestBuildHasher,
+    >(&mut entries);
+    register_set_storage_inst::<
+        pyre_object::setobject::IdentitySetKey,
+        pyre_object::dictmultiobject::CachedObjectDigestBuildHasher,
+    >(&mut entries);
+    register_rdict_setitem_inst::<
+        pyre_object::setobject::IdentitySetKey,
+        (),
+        pyre_object::dictmultiobject::CachedObjectDigestBuildHasher,
     >(&mut entries);
     register_rdict_dont_look_inside_inst::<
         pyre_object::identitydict::IdentityKey,
         pyre_object::PyObjectRef,
-        pyre_object::dictmultiobject::ObjectKeyBuildHasher,
+        pyre_object::dictmultiobject::CachedObjectDigestBuildHasher,
     >(&mut entries);
     register_rdict_key_by_address_inst::<
         pyre_object::setobject::IdentitySetKey,
         (),
-        std::collections::hash_map::RandomState,
+        pyre_object::dictmultiobject::CachedObjectDigestBuildHasher,
     >(&mut entries);
 
     // `support.py _ll_1_cast_uint_to_float` / `_ll_1_cast_float_to_uint`
@@ -8891,16 +8901,32 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
     }
 }
 
+fn register_set_storage_inst<K, H>(entries: &mut Vec<(&'static str, i64)>)
+where
+    K: 'static,
+    H: Default + 'static,
+{
+    let types = [std::any::type_name::<K>(), std::any::type_name::<H>()];
+    p1_inst!(
+        entries,
+        "pyre_object::setobject::alloc_empty_set_storage",
+        pyre_object::setobject::alloc_empty_set_storage::<K, H>,
+        &types,
+    );
+}
+
 fn register_rdict_dont_look_inside_inst<K, V, S>(entries: &mut Vec<(&'static str, i64)>)
 where
-    K: std::hash::Hash
+    K: ResidualSlot
+        + WasmWord
+        + std::hash::Hash
         + Eq
         + Copy
         + pyre_object::rordereddict::EntryDummy
         + pyre_object::rordereddict::GcRefOffsets
         + pyre_object::rordereddict::DirectCompare,
     V: Copy + pyre_object::rordereddict::EntryDummy + pyre_object::rordereddict::GcRefOffsets,
-    S: std::hash::BuildHasher,
+    S: pyre_object::rordereddict::RDictKeyHash<K>,
     (K, V): pyre_object::rordereddict::GcEntriesType,
 {
     let kvs = [
@@ -8912,6 +8938,12 @@ where
         entries,
         "pyre_object::rordereddict::ll_dict_grow_trampoline",
         pyre_object::rordereddict::ll_dict_grow_trampoline::<K, V, S>,
+        &kvs,
+    );
+    p1_inst!(
+        entries,
+        "pyre_object::rordereddict::ll_dict_create_initial_index_trampoline",
+        pyre_object::rordereddict::ll_dict_create_initial_index_trampoline::<K, V, S>,
         &kvs,
     );
     p1_inst!(
@@ -8936,14 +8968,16 @@ where
 
 fn register_rdict_key_by_address_inst<K, V, S>(entries: &mut Vec<(&'static str, i64)>)
 where
-    K: std::hash::Hash
+    K: ResidualSlot
+        + WasmWord
+        + std::hash::Hash
         + Eq
         + Copy
         + pyre_object::rordereddict::DirectCompare
         + pyre_object::rordereddict::EntryDummy
         + pyre_object::rordereddict::GcRefOffsets,
     V: Copy + pyre_object::rordereddict::EntryDummy + pyre_object::rordereddict::GcRefOffsets,
-    S: std::hash::BuildHasher,
+    S: pyre_object::rordereddict::RDictKeyHash<K>,
     (K, V): pyre_object::rordereddict::GcEntriesType,
 {
     let kvsk = [
@@ -8989,7 +9023,7 @@ where
         + pyre_object::rordereddict::GcRefOffsets
         + pyre_object::rordereddict::Equivalent<K>,
     V: Copy + pyre_object::rordereddict::EntryDummy + pyre_object::rordereddict::GcRefOffsets,
-    S: std::hash::BuildHasher,
+    S: pyre_object::rordereddict::RDictKeyHash<K>,
     (K, V): pyre_object::rordereddict::GcEntriesType,
 {
     let kvsk = [
@@ -9019,7 +9053,7 @@ where
     p2_inst!(
         entries,
         "pyre_object::rordereddict::ll_dict_hash_of",
-        ll_dict_hash_of_word::<K, V, S>,
+        pyre_object::rordereddict::ll_dict_hash_of::<K, V, S, K>,
         &kvsk,
     );
 }
@@ -9038,7 +9072,7 @@ where
         + Copy
         + pyre_object::rordereddict::EntryDummy
         + pyre_object::rordereddict::GcRefOffsets,
-    S: std::hash::BuildHasher,
+    S: pyre_object::rordereddict::RDictKeyHash<K>,
     (K, V): pyre_object::rordereddict::GcEntriesType,
 {
     let kvs = [
@@ -11337,7 +11371,7 @@ mod tests {
     /// reads as sound and a sub-walk executes a helper whose result the
     /// residual ABI cannot describe (`Option<*mut T>` / `Result<*mut T, E>`).
     /// Pin one entry from each publisher form, pin a checked publisher that
-    /// must NOT be in the set, and pin that `hash_w_hooked` and the kwargs
+    /// must NOT be in the set, and pin that `w_dict_len` and the kwargs
     /// getitem trampoline stay executable (one-word results).
     #[test]
     fn is_abi_unsound_result_residual_matches_the_published_helpers() {
@@ -11356,7 +11390,6 @@ mod tests {
         for path in [
             "pyre_object::dictmultiobject::dict_entries_index_of_object",
             "pyre_interpreter::pyopcode::binary_op_arg",
-            "pyre_object::dict_eq_hook::try_hash_w",
         ] {
             assert!(
                 is_abi_unsound_result_residual(bindings[path] as usize),
@@ -11375,9 +11408,6 @@ mod tests {
         assert!(wrapper_count > 0, "expected builtin wrappers in the census");
         assert!(!is_abi_unsound_result_residual(
             bindings["pyre_object::dictmultiobject::w_dict_len"] as usize
-        ));
-        assert!(!is_abi_unsound_result_residual(
-            bindings["pyre_object::dict_eq_hook::hash_w_hooked"] as usize
         ));
         assert!(!is_abi_unsound_result_residual(0));
         assert!(!is_abi_unsound_result_residual(
@@ -12277,7 +12307,7 @@ mod tests {
         for (template, expected) in [
             (
                 "pyre_object::rordereddict::ll_dict_hash_of",
-                super::ll_dict_hash_of_word::<K, V, S> as *const (),
+                pyre_object::rordereddict::ll_dict_hash_of::<K, V, S, K> as *const (),
             ),
             (
                 "pyre_object::rordereddict::ll_dict_lookup_trampoline",
@@ -12302,7 +12332,7 @@ mod tests {
 
         let mut d = pyre_object::dictmultiobject::IntDictStorage::new();
         d.insert(7, 1 as usize as pyre_object::PyObjectRef);
-        let hash = super::ll_dict_hash_of_word(&d, 7);
+        let hash = pyre_object::rordereddict::ll_dict_hash_of(&d, 7);
         let slot = unsafe {
             super::ll_dict_lookup_trampoline_word(
                 &mut d,
@@ -12314,7 +12344,7 @@ mod tests {
         assert_eq!(slot, 0);
         assert!(!super::ll_dict_contains_trampoline_word(
             &d,
-            super::ll_dict_hash_of_word(&d, 8),
+            pyre_object::rordereddict::ll_dict_hash_of(&d, 8),
             8
         ));
     }
@@ -12334,7 +12364,7 @@ mod tests {
         for (template, expected) in [
             (
                 "pyre_object::rordereddict::ll_dict_hash_of",
-                super::ll_dict_hash_of_word::<K, V, S> as *const (),
+                pyre_object::rordereddict::ll_dict_hash_of::<K, V, S, K> as *const (),
             ),
             (
                 "pyre_object::rordereddict::ll_dict_lookup_trampoline",
@@ -12365,7 +12395,7 @@ mod tests {
             pyre_object::bytesobject::alloc_bytes_block(b"B"),
         );
         d.insert(present, 1 as usize as pyre_object::PyObjectRef);
-        let hash = super::ll_dict_hash_of_word(&d, present);
+        let hash = pyre_object::rordereddict::ll_dict_hash_of(&d, present);
         let slot = unsafe {
             super::ll_dict_lookup_trampoline_word(
                 &mut d,
@@ -12377,7 +12407,7 @@ mod tests {
         assert_eq!(slot, 0);
         assert!(!super::ll_dict_contains_trampoline_word(
             &d,
-            super::ll_dict_hash_of_word(&d, missing),
+            pyre_object::rordereddict::ll_dict_hash_of(&d, missing),
             missing
         ));
     }
@@ -13886,6 +13916,46 @@ mod tests {
         );
     }
 
+    /// Direct object-key callback items (`space_*` / `unicode_object_key_*`)
+    /// bind at the FunDecl path and the crate-stripped alias, as the table
+    /// field (`getfunctionptr` / `bytecode_for_address`).
+    #[test]
+    fn jit_trace_fnaddrs_publishes_object_callback_direct_items() {
+        let bindings: HashMap<&'static str, i64> = jit_trace_fnaddrs().into_iter().collect();
+        let items = [
+            (
+                "pyre_object::dict_callbacks::space_eq_w",
+                "dict_callbacks::space_eq_w",
+                pyre_object::dict_callbacks::space_eq_w as *const () as usize as i64,
+            ),
+            (
+                "pyre_object::dict_callbacks::space_hash_w",
+                "dict_callbacks::space_hash_w",
+                pyre_object::dict_callbacks::space_hash_w as *const () as usize as i64,
+            ),
+            (
+                "pyre_object::dict_callbacks::unicode_object_key_eq",
+                "dict_callbacks::unicode_object_key_eq",
+                pyre_object::dict_callbacks::unicode_object_key_eq as *const () as usize as i64,
+            ),
+            (
+                "pyre_object::dict_callbacks::unicode_object_key_hash",
+                "dict_callbacks::unicode_object_key_hash",
+                pyre_object::dict_callbacks::unicode_object_key_hash as *const () as usize as i64,
+            ),
+        ];
+        for (qualified, stripped, direct) in items {
+            assert_eq!(
+                bindings[qualified], direct,
+                "{qualified} must be the direct fn item"
+            );
+            assert_eq!(
+                bindings[stripped], direct,
+                "{stripped} must equal the crate-stripped alias"
+            );
+        }
+    }
+
     /// Every `BUILTIN_WRAPPER_DESCRIPTORS` member must carry the
     /// `__majit_wrap_` leaf.  That prefix is how
     /// `CallControl::compute_builtin_wrapper_indirect_graphs` populates the
@@ -14115,15 +14185,6 @@ mod tests {
             set_int
         );
         assert_eq!(bindings["pyre_object::jit_int_set_has_key"], set_int);
-        let set_add_int = occupied_published_addr(
-            "pyre_object::setobject::jit_int_set_add",
-            pyre_object::setobject::jit_int_set_add as *const () as usize as i64,
-        );
-        assert_eq!(
-            bindings["pyre_object::setobject::jit_int_set_add"],
-            set_add_int
-        );
-        assert_eq!(bindings["pyre_object::jit_int_set_add"], set_add_int);
     }
 
     #[test]

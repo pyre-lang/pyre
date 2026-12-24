@@ -203,7 +203,7 @@ fn build_cpython_func(
 ///
 /// `dict_w` is the interned-str `{}` `lib_obj.py` stores. The read uses the
 /// same exact-str probe as `_pure_getdictvalue_no_unwrapping` so the
-/// elidable graph cannot reach `eq_w_hooked`.
+/// elidable graph cannot reach `RDict::ll_keyeq_custom`.
 #[majit_macros::elidable_promote]
 fn get_attr_elidable(lib: &W_LibObject, w_attr: PyObjectRef) -> Result<PyObjectRef, PyError> {
     // `_get_attr` / `_build_attr` already unwrapped `w_attr` (`space.text_w`).

@@ -1183,20 +1183,26 @@ fn raw_ptr_adt_pointee(class_root: &str) -> Option<&str> {
 /// Intern residual of `*mut T` / `*const T` banks as Int when the
 /// field projector of that spelling is `SomePtr` (`history.getkind`;
 /// `llannotation.py` `lltype_to_annotation` of `lltype.Ptr` of a raw
-/// struct). The frontend token stays `"ref"`; `CallControl` remaps that
-/// Ref to Int so `getcalldescr` FUNC.RESULT matches the annotator.
-/// A classed T stays `SomeInstance` (`rclass.py` `getgcflavor` /
-/// `InstanceRepr`) and stays Ref, even when its harvested layout
-/// gckind is not GC. No harvested layout is unknown.
+/// struct), or when the pointee is a non-GC `GcArray` ITEM
+/// (`struct_root_template_is_gcarray_item` and
+/// `gcarray_item_struct_ptr_lltype`). The frontend token may stay
+/// `"ref"`; `CallControl` remaps that Ref to Int so `getcalldescr`
+/// FUNC.RESULT matches the annotator. A GC pointee (`PyObjectRef`)
+/// stays Ref. An ordinary class instance remains Ref.
 pub(crate) fn intern_nongc_raw_ptr_result_is_int_bank(
     registry: &crate::front::StructFieldRegistry,
     layouts: &crate::codewriter::call::StructLayoutTable,
     class_root: &str,
 ) -> bool {
-    let Some(pointee) = raw_ptr_declared_owner_pointee(layouts, class_root) else {
+    let Some(pointee) = raw_ptr_declared_owner_pointee(layouts, class_root)
+        .or_else(|| raw_ptr_adt_pointee(class_root))
+    else {
         return false;
     };
+
     raw_struct_ptr_from_layout(registry, layouts, pointee).is_some()
+        || (struct_root_template_is_gcarray_item(registry, pointee)
+            && crate::front::mir::gcarray_item_struct_ptr_lltype(registry, pointee).is_some())
 }
 
 /// Container lltype of `name`: a finished `Struct`, or the `ForwardReference`
@@ -3973,6 +3979,25 @@ impl Bookkeeper {
         };
         (is_declared_pointer_niche || crate::front::mir::is_rustc_pointer_niche_spelling(&row_ty))
             .then_some(row_ty)
+    }
+
+    /// Whether by-value `inner` is a struct of one raw pointer field that
+    /// rustc does not niche (`FieldRow.is_rustc_pointer_niche`).
+    fn is_one_field_raw_pointer_payload(&self, inner: &str) -> bool {
+        if peel_one_pointer(inner).is_some() {
+            return false;
+        }
+        let key = self.intern_class_key(inner);
+        let guard = self.struct_fields.borrow();
+        let Some([row]) = guard
+            .as_ref()
+            .and_then(|reg| reg.fields.get(&key))
+            .map(Vec::as_slice)
+        else {
+            return false;
+        };
+        !row.is_rustc_pointer_niche
+            && (row.ty.starts_with("*mut ") || row.ty.starts_with("*const "))
     }
 
     /// Intern of a by-value payload of type `ty`.
@@ -8210,6 +8235,17 @@ impl Bookkeeper {
             ) {
                 return super::model::s_int();
             }
+            // `llannotation.py` `lltype_to_annotation` of `Ptr(DICTENTRY)`
+            // (`gcarray_item_struct_ptr_lltype`). Gated on the ITEM
+            // identity: that helper builds `Ptr(Struct raw)` from any
+            // field-row struct, and a classed non-ITEM `*mut T` stays
+            // `SomeInstance` (`rclass.py` `InstanceRepr`).
+            if let Some(reg) = self.struct_fields.borrow().as_ref()
+                && struct_root_template_is_gcarray_item(reg, pointee)
+                && let Some(ll) = crate::front::mir::gcarray_item_struct_ptr_lltype(reg, pointee)
+            {
+                return crate::translator::rtyper::llannotation::lltype_to_annotation(ll);
+            }
             let s_pointee = self.project_struct_field_type(pointee);
             if matches!(
                 s_pointee,
@@ -8455,6 +8491,15 @@ impl Bookkeeper {
                 && matches!(s_inner, SomeValue::Ptr(_) | SomeValue::InteriorPtr(_))
             {
                 return s_inner;
+            }
+            // A one-field newtype of a raw string pointer annotates as the
+            // string it wraps, but a raw pointer has no niche: `Option` of
+            // it is the tagged ADT the front end lowers
+            // (`tyref_is_transparent_string_pointer_wrapper`).
+            if matches!(s_inner, SomeValue::String(_))
+                && self.is_one_field_raw_pointer_payload(inner)
+            {
+                return self.project_tagged_enum_instantiation(stripped);
             }
             // `Option<T>`, `option::Option<T>`, and `core::option::Option<T>`
             // share one intern via `strip_generic_leaf`. The Option is the
@@ -10567,6 +10612,27 @@ pub(crate) fn gcarray_wrapper_items_field(
         return None;
     }
     flexible_gcarray_wrapper_items_field(reg.intern_field_rows(root)?)
+}
+
+/// The `SomePtr(Ptr(GcArray(ITEM)))` arm of the declared-wrapper intern in
+/// [`Bookkeeper::project_struct_field_type`]: a primitive ITEM
+/// ([`flexible_gcarray_block_annotation`]) or an inlined non-GC struct ITEM
+/// (`struct_item_flexible_gcarray_block_annotation`). An object-pointer ITEM
+/// interns as the `FixedSizeListRepr` list and a byte tail as SomeInstance;
+/// both can be None (`can_be_none`), a SomePtr cannot.
+pub(crate) fn gcarray_wrapper_interns_as_someptr(
+    root: &str,
+    registry: Option<&crate::front::StructFieldRegistry>,
+) -> bool {
+    let Some(reg) = registry else {
+        return false;
+    };
+    let Some((_, items_ty)) = gcarray_wrapper_items_field(root, Some(reg)) else {
+        return false;
+    };
+    flexible_gcarray_block_annotation(&items_ty).is_some()
+        || crate::front::mir::struct_item_flexible_gcarray_block_annotation(reg, root, &items_ty)
+            .is_some()
 }
 
 /// Non-GC `lltype.py` `Struct` inlined as `GcArray` ITEM (`rordereddict.py`
@@ -15945,6 +16011,50 @@ mod tests {
             false,
         );
         assert!(!bk.is_niche_option_gc_payload_spelling("Option<error::PyError>"));
+    }
+
+    /// `Option` of a raw string-pointer newtype has a tag word, and its
+    /// payload is the string; the same newtype over a niched pointer is
+    /// the nullable string itself.
+    #[test]
+    fn option_of_raw_string_pointer_newtype_is_tagged() {
+        use crate::annotator::model::SomeValue;
+        use crate::front::semantic::FieldRow;
+
+        for (niched, tagged) in [(false, true), (true, false)] {
+            let bk = bk();
+            let mut reg = crate::front::StructFieldRegistry::default();
+            reg.fields.insert(
+                "m::Key".to_string(),
+                vec![
+                    FieldRow::positional("__pos_0", "*mut unicodeobject::Utf8Str")
+                        .with_rustc_pointer_niche(niched),
+                ],
+            );
+            reg.fields.insert(
+                "option::Option".to_string(),
+                vec![FieldRow::from((
+                    "__discriminant".to_string(),
+                    "i64".to_string(),
+                ))],
+            );
+            reg.note_transparent_inner(
+                "m::Key".to_string(),
+                "*mut unicodeobject::Utf8Str".to_string(),
+            );
+            bk.set_struct_fields(Rc::new(reg));
+            assert!(matches!(
+                bk.project_struct_field_type("m::Key"),
+                SomeValue::String(_)
+            ));
+            let option = bk.project_struct_field_type("option::Option<m::Key>");
+            assert_eq!(
+                matches!(option, SomeValue::Instance(_)),
+                tagged,
+                "{option:?}"
+            );
+            assert_eq!(matches!(option, SomeValue::String(_)), !tagged);
+        }
     }
 
     #[test]

@@ -27,7 +27,7 @@ use common::{
     lower_function, with_shared_lowering,
 };
 use majit_charon_reader::Llbc;
-use majit_translate::front::mir::lower_fun_decl;
+use majit_translate::front::mir::{LowerContext, lower_fun_decl};
 use majit_translate::model::{CallTarget, FunctionGraph, OpKind};
 use majit_translate::{HostStaticAddrs, SemanticProgram};
 
@@ -360,4 +360,45 @@ fn wasm32_slot_casts_after_a_sign_test_have_no_mask() {
         .expect("spawn the pipeline thread")
         .join()
         .expect("the pipeline thread");
+}
+
+/// `ll_keyeq_custom` / `ll_keyhash_custom` read the callback pair off the
+/// table (`rordereddict.py`), so every object-keyed `get_empty_storage` body
+/// lowers and stores it: the annotator learns the two fields from that store.
+#[test]
+fn object_keyed_empty_storage_stores_its_callbacks() {
+    let llbc = object_llbc();
+    let context = &LowerContext::new(llbc);
+    let mut owners = std::collections::BTreeSet::new();
+    for fd in llbc.iter_local_fns() {
+        let path = fd.item_meta.name_path_str();
+        if path.rsplit("::").next() != Some("get_empty_storage") {
+            continue;
+        }
+        let graph = lower_fun_decl(context, fd).unwrap_or_else(|e| panic!("lower {path}: {e:?}"));
+        for op in graph.blocks.iter().flat_map(|block| &block.operations) {
+            if let OpKind::FieldWrite { field, .. } = &op.kind
+                && matches!(
+                    field.name.as_str(),
+                    "hash_builder.fnkeyeq" | "hash_builder.fnkeyhash"
+                )
+            {
+                owners.insert((
+                    field.owner_root.clone().unwrap_or_default(),
+                    field.name.clone(),
+                ));
+            }
+        }
+    }
+    for value in ["()", "*mut PyObject"] {
+        for callback in ["fnkeyeq", "fnkeyhash"] {
+            assert!(
+                owners.iter().any(|(owner, field)| {
+                    owner.contains(&format!("<ObjectKey,{value},"))
+                        && field == &format!("hash_builder.{callback}")
+                }),
+                "no store of {callback} for value type {value}: {owners:?}"
+            );
+        }
+    }
 }

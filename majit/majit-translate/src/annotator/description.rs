@@ -1095,6 +1095,16 @@ impl FuncobjKey {
         &self.segments.segments[self.skip..]
     }
 
+    /// CallPath of this recorded spelling (`bookkeeper.py
+    /// Bookkeeper.getdesc` / `description.py FunctionDesc`).
+    pub(crate) fn call_path(&self) -> crate::parse::CallPath {
+        if self.skip == 0 {
+            crate::parse::CallPath::clone(&self.segments)
+        } else {
+            self.segments.with_segments(self.as_slice().iter().cloned())
+        }
+    }
+
     /// Crate of this recorded FunDecl spelling (`bookkeeper.py
     /// Bookkeeper.getdesc`). `skip == 1` is the crate-prefixed identity
     /// `record_funcobj_key` stored; `skip == 0` carries a crate only
@@ -1775,8 +1785,14 @@ pub(crate) fn clone_lifted_graph(template: &PyGraph, alt_name: Option<&str>) -> 
     if let Some(name) = alt_name {
         copied.name = name.to_string();
     }
+    let graph = Rc::new(RefCell::new(copied));
+    // `copyvar` keeps `concretetype` and drops `annotation`. The
+    // return link still carries `Constant(None)` (`flowcontext.py`
+    // `Return`); rebind `s_None` (`llannotation.py`
+    // `lltype_to_annotation(Void)`).
+    crate::translator::rtyper::cutover::rebind_unit_return_from_constant_none(&graph);
     Rc::new(PyGraph {
-        graph: Rc::new(RefCell::new(copied)),
+        graph,
         func: template.func.clone(),
         signature: RefCell::new(template.signature.borrow().clone()),
         defaults: RefCell::new(template.defaults.borrow().clone()),

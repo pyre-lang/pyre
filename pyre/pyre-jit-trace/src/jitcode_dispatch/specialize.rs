@@ -14171,6 +14171,7 @@ pub(crate) fn try_walker_specialize_sys_getframe<Sym: WalkSym>(
     if depth_value == 0 {
         residual_call::publish_portal_executing_last_instr(
             ctx,
+            op.pc,
             cur_op,
             live_frame(&cur_pin, cur_ptr),
         );
@@ -14770,16 +14771,21 @@ fn walker_guard_stamped_int<Sym: WalkSym>(
     Ok(expected)
 }
 
-/// Getfield dict `strategy` then stamped GuardValue.
+/// Getfield dict `dstrategy` then stamped GuardValue.
 fn walker_guard_stamped_dict_strategy<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     pc: usize,
     dict_op: OpRef,
-    sid: i64,
+    strategy_ref: i64,
 ) -> Result<(), DispatchError> {
-    let descr = crate::descr::dict_strategy_word_descr();
-    let strategy = crate::state::opimpl_getfield_gc_i(ctx.trace_ctx, dict_op, descr);
-    walker_guard_stamped_int(ctx, pc, strategy, sid)?;
+    let descr = crate::descr::dict_dstrategy_descr();
+    let strategy = crate::state::opimpl_getfield_gc_r(ctx.trace_ctx, dict_op, descr);
+    walker_guard_stamped_ref_unless_const(
+        ctx,
+        pc,
+        strategy,
+        strategy_ref as pyre_object::PyObjectRef,
+    )?;
     Ok(())
 }
 
@@ -15003,37 +15009,6 @@ fn walker_pin_cell_contents<Sym: WalkSym>(
     };
     walker_emit_fold_guard_with_snapshot(ctx, pc, guard, &[contents])?;
     Ok(contents)
-}
-
-/// Pin a bound method: unstamped `GuardClass` of `METHOD_TYPE`, then
-/// always-record `GuardValue` on `w_function`. Returns the `w_self` box.
-fn walker_guard_bound_method<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    pc: usize,
-    callable_op: OpRef,
-    inner_func: pyre_object::PyObjectRef,
-) -> Result<OpRef, DispatchError> {
-    // Intern before the collecting GuardClass (`history.py` `ConstPtr`;
-    // `rewrite.py` `_gcref_index`). `const_ref` only interns.
-    let expected = ctx.trace_ctx.const_ref(inner_func as i64);
-    let method_type_addr = &pyre_object::function::METHOD_TYPE as *const _ as i64;
-    walker_guard_fold_class(ctx, pc, callable_op, method_type_addr)?;
-    let func_ref = crate::state::opimpl_getfield_gc_r(
-        ctx.trace_ctx,
-        callable_op,
-        crate::descr::method_w_function_descr(),
-    );
-    ctx.trace_ctx
-        .record_guard(OpCode::GuardValue, &[func_ref, expected]);
-    walker_capture_snapshot_for_last_guard(ctx, pc)?;
-    ctx.trace_ctx
-        .heap_cache_mut()
-        .replace_box(func_ref, expected);
-    Ok(crate::state::opimpl_getfield_gc_r(
-        ctx.trace_ctx,
-        callable_op,
-        crate::descr::method_w_self_descr(),
-    ))
 }
 
 /// Layout `GuardClass` plus the exact canonical `w_class` pin.
@@ -16477,247 +16452,11 @@ pub(crate) fn try_walker_orthodox_list_append<Sym: WalkSym>(
 /// force/exception guards, the heapcache invalidation and the result
 /// writeback all stay where they are.
 ///
-/// Two arms produce one: [`try_walker_specialize_set_add_method`] and
-/// [`try_walker_specialize_bare_super_call`].
+/// [`try_walker_specialize_bare_super_call`] produces one.
 pub(crate) struct DirectResidualSubst {
     pub(crate) funcptr: OpRef,
     pub(crate) descr: DescrRef,
     pub(crate) allboxes: Vec<OpRef>,
-}
-
-/// What [`try_walker_specialize_set_add_method`] recorded.
-pub(crate) enum SetAddMethodSpec {
-    /// MayForce [`pyre_interpreter::runtime_ops::jit_set_add_method`]. The
-    /// generic tail still executes it.
-    Subst(DirectResidualSubst),
-    /// The traced element is already in an integer-strategy set. Either the
-    /// intval, `set_id`, and `content_gen` guards stand in for the insert, or
-    /// [`pyre_interpreter::runtime_ops::jit_int_set_add_already_present`]
-    /// does, and the generic tail does not run.
-    Elided,
-}
-
-/// Pin `op` to `expected` unless the trace already folded it to that
-/// constant. `GUARD_VALUE` of a constant the optimizer has proved is
-/// `InvalidLoop` (`optimize_GUARD_VALUE`). A constant that is some other
-/// int is not guarded and not treated as pinned: the caller keeps the
-/// contains helper instead of the field guards.
-fn pin_int_guard_value<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    op_pc: usize,
-    op: OpRef,
-    expected: i64,
-) -> Result<bool, DispatchError> {
-    if op.is_constant() {
-        let pinned = matches!(
-            ctx.trace_ctx.box_value(op),
-            Some(majit_ir::Value::Int(n)) if n == expected
-        );
-        return Ok(pinned);
-    }
-    let expected_op = ctx.trace_ctx.const_int(expected);
-    walker_emit_guard_with_snapshot(ctx, op_pc, OpCode::GuardValue, &[op, expected_op])?;
-    Ok(true)
-}
-
-/// `s.add(x)`: record the direct `set_add` residual the SET_ADD accumulator
-/// opcode records, in place of the generic `bh_call_fn` dispatch the
-/// bound-method spelling otherwise leaves behind.
-///
-/// `pyopcode.py SET_ADD` is `space.call_method(w_set, 'add', w_value)`, so the
-/// two spellings name one operation.  The codewriter lowers the opcode to a
-/// `set_add` residual (`bh_set_add_fn`), while the method call reaches the
-/// same store through `bh_call_fn`, which re-reads the bound method's
-/// function, rejects keywords and rebuilds the argument vector on every
-/// iteration.  This arm pins the callable to the `set.add` builtin and the
-/// receiver to an exact `set`, then hands `(receiver, value)` to
-/// [`pyre_interpreter::runtime_ops::jit_set_add_method`] — the same
-/// `set_add_value` store, entered directly.  Measured on a 3M-iteration
-/// `s.add(i & 3)` loop, that is the whole difference between the method-call
-/// form and the comprehension: 0.220s -> 0.130s against `list.append`'s
-/// 0.040s.
-///
-/// A miss stays a MayForce residual, and deliberately so: `set_add_value`
-/// hashes the element, which can run a user `__hash__`.  That is the other
-/// half of the gap against `list.append` (`GuardNotForced`, which even the
-/// dispatch-free comprehension carries), and this arm does not claim it.
-///
-/// A hit does not hash.  When the traced value is an exact `int`
-/// [`pyre_object::plain_int_already_in_int_set`] already finds in an
-/// [`pyre_object::setobject::IntegerSetStrategy`] set, and that set's
-/// [`pyre_object::setobject::W_SetObject::len_relaxed`] is 1, the arm guards
-/// the unboxed intval, [`pyre_object::setobject::W_SetObject::set_id`], and
-/// [`pyre_object::setobject::W_SetObject::content_gen`], then writes `None`.
-/// No helper runs.  The single element is the traced int, so a different
-/// int is a miss: the intval guard side-exits and the interpreter performs
-/// the real add.  A membership change fails the `content_gen` guard the
-/// same way.
-///
-/// A hit in a set that already holds more than one int keeps
-/// [`pyre_interpreter::runtime_ops::jit_int_set_add_already_present`] and
-/// `GuardTrue`.  Those keys share one trace (`i & 15`); pinning the traced
-/// sample side-exits on every other present key.  The helper does not
-/// insert.  A fitting `W_LongObject` is stored unboxed too, but it is not a
-/// `W_IntObject`, so it takes the helper rather than the intval guard.  A
-/// concrete miss stays the MayForce substitution below.
-///
-/// Recognition declines before emitting IR. It admits an exact `set`
-/// (`ob_type == &SET_TYPE`). A subclass instance carries `SET_USER_TYPE`
-/// (`typedef.py` `_getusercls`) and does not match the `GuardClass` below.
-/// A subclass that overrides `add` is excluded by the `GuardValue` pinning
-/// the bound function, and a frozenset receiver by the layout guard, which
-/// matters because
-/// [`pyre_interpreter::opcode_ops::set_add_value`] itself accepts
-/// `is_set_or_frozenset` and would mutate one.  Anything else falls through to
-/// the generic residual, which still runs the builtin's receiver and arity
-/// checks.
-pub(crate) fn try_walker_specialize_set_add_method<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    code: &[u8],
-    op: &DecodedOp,
-    r_args: &[OpRef],
-    dst: usize,
-) -> Result<Option<SetAddMethodSpec>, DispatchError> {
-    let Some((callable, [value, _])) = plain_builtin_call_concretes(ctx, code, op, r_args, 1)
-    else {
-        return Ok(None);
-    };
-
-    // Recognition: the callable must be the bound builtin `set.add`, over an
-    // exact `set`. `py_type_check(..., &SET_TYPE)` is the layout the
-    // `GuardClass` below pins, so a `SET_USER_TYPE` receiver is not
-    // substituted. It excludes a frozenset, which `set_add_value` would
-    // otherwise mutate.
-    let (inner_func, inner_self) = unsafe {
-        if !pyre_object::function::is_method(callable) {
-            return Ok(None);
-        }
-        let inner_func = pyre_object::function::w_method_get_func(callable);
-        let inner_self = pyre_object::function::w_method_get_self(callable);
-        if inner_func.is_null()
-            || !pyre_object::py_type_check(inner_self, &pyre_object::setobject::SET_TYPE)
-        {
-            return Ok(None);
-        }
-        let set_type = pyre_interpreter::typedef::gettypeobject(&pyre_object::setobject::SET_TYPE);
-        if pyre_interpreter::lookup_in_type(set_type, "add") != Some(inner_func) {
-            return Ok(None);
-        }
-        (inner_func, inner_self)
-    };
-    // Before any IR. A concrete miss keeps today's MayForce substitution;
-    // guarding a contains check that just returned 0 would side-exit forever.
-    let already = pyre_object::plain_int_already_in_int_set(inner_self, value);
-    // Sampled before the guards: they append to `opencoder.py Trace._ops` and
-    // can minor-collect, which moves the set and the operand.
-    let int_membership = (already && unsafe { pyre_object::is_int(value) }).then(|| unsafe {
-        let set = &*(inner_self as *const pyre_object::setobject::W_SetObject);
-        (
-            pyre_object::w_int_get_value(value),
-            set.set_id as i64,
-            set.content_gen_relaxed() as i64,
-            set.len_relaxed() == 1,
-        )
-    });
-
-    // ── tentative commit ──
-    // Pin the callable to `set.add`: guard_class METHOD + guard_value on the
-    // stable function slot, both resuming at the call site so a deopt
-    // re-executes the call generically.
-    let self_ref = walker_guard_bound_method(ctx, op.pc, r_args[0], inner_func)?;
-    let set_type_addr = &pyre_object::setobject::SET_TYPE as *const _ as i64;
-    walker_guard_fold_class(ctx, op.pc, self_ref, set_type_addr)?;
-
-    // `is_plain_int1` also accepts a fitting long. `walker_unbox_int` reads
-    // `W_IntObject.intval`, so only an exact int is pinned here, and only
-    // when it is the set's sole element. Any other present int shares this
-    // trace; a GuardValue of the sample fails on the next key.
-    if let Some((traced_int, traced_id, traced_gen, sole)) = int_membership {
-        if sole {
-            let int_type_addr = &pyre_object::pyobject::INT_TYPE as *const _ as i64;
-            let raw = walker_unbox_int(ctx, op.pc, r_args[2], int_type_addr)?;
-            if pin_int_guard_value(ctx, op.pc, raw, traced_int)? {
-                let id_op = crate::state::opimpl_getfield_gc_i(
-                    ctx.trace_ctx,
-                    self_ref,
-                    crate::descr::set_id_descr(),
-                );
-                if pin_int_guard_value(ctx, op.pc, id_op, traced_id)? {
-                    let gen_op = crate::state::opimpl_getfield_gc_i(
-                        ctx.trace_ctx,
-                        self_ref,
-                        crate::descr::set_content_gen_descr(),
-                    );
-                    if pin_int_guard_value(ctx, op.pc, gen_op, traced_gen)? {
-                        let none_ref = ctx.trace_ctx.const_ref(pyre_object::w_none() as i64);
-                        write_residual_call_result_to_dst(ctx, op.pc, dst, 'r', none_ref)?;
-                        return Ok(Some(SetAddMethodSpec::Elided));
-                    }
-                }
-            }
-        }
-    }
-
-    if already {
-        let mut effect = majit_metainterp::cannot_raise_effect_info();
-        effect.can_collect = false;
-        let present = ctx.trace_ctx.call_typed_with_effect(
-            OpCode::CallI,
-            pyre_interpreter::residual_word_addr!(
-                2,
-                pyre_interpreter::runtime_ops::jit_int_set_add_already_present,
-            ),
-            &[self_ref, r_args[2]],
-            &[majit_ir::Type::Ref, majit_ir::Type::Ref],
-            majit_ir::Type::Int,
-            effect,
-        );
-        ctx.trace_ctx
-            .set_opref_concrete(present, majit_ir::Value::Int(1));
-        walker_emit_guard_with_snapshot(ctx, op.pc, OpCode::GuardTrue, &[present])?;
-        let none_ref = ctx.trace_ctx.const_ref(pyre_object::w_none() as i64);
-        write_residual_call_result_to_dst(ctx, op.pc, dst, 'r', none_ref)?;
-        return Ok(Some(SetAddMethodSpec::Elided));
-    }
-
-    let funcptr = ctx
-        .trace_ctx
-        .const_int(pyre_interpreter::residual_word_addr!(
-            2,
-            pyre_interpreter::runtime_ops::jit_set_add_method,
-        ) as i64);
-    Ok(Some(SetAddMethodSpec::Subst(DirectResidualSubst {
-        funcptr,
-        descr: set_add_method_descr(),
-        allboxes: vec![funcptr, self_ref, r_args[2]],
-    })))
-}
-
-/// The descr the `s.add(x)` substitution installs: `(Ref, Ref) -> Ref`,
-/// `MOST_GENERAL`, tagged [`majit_ir::RuntimeHelperKind::SetAddMethod`].
-///
-/// The EI `bind(..., CallFlavor::MayForce)` gives the SET_ADD residual this one
-/// stands in for: `EffectInfo::MOST_GENERAL`, not the analyzer-empty forcing
-/// shape.  Hashing the element runs arbitrary Python, so no write set was ever
-/// computed for it and an empty one would assert something false
-/// (`effect_info_for_call_flavor`).
-///
-/// `SetAddMethod` on top of it: the call inserts into the live set and returns
-/// `None`, so the `Void`-result write proxy in `writes_live_heap` misses it and
-/// the helper tag is all that discriminator has left to read.  The generic
-/// `bh_call_fn` this stands in for was counted through its own `CallFn` tag;
-/// dropping to an untagged descr would take a completed insert out of the
-/// executed-effect odometer, which is what a nested abort consults before
-/// rewinding.  Built here rather than inline so that invariant is testable.
-pub(crate) fn set_add_method_descr() -> DescrRef {
-    majit_metainterp::make_call_descr_with_effect(
-        &[Type::Ref, Type::Ref],
-        Type::Ref,
-        majit_ir::EffectInfo {
-            runtime_helper: majit_ir::RuntimeHelperKind::SetAddMethod,
-            ..default_effect_info()
-        },
-    )
 }
 
 /// Shared recognition for the list-append descent: the receiver must be a
@@ -17137,9 +16876,12 @@ pub(crate) fn run_orthodox_helper_subwalk<Sym: WalkSym>(
     ref_arg_concretes: &[ConcreteValue],
     float_args: &[OpRef],
 ) -> Result<(DispatchOutcome, majit_metainterp::recorder::TracePosition), DispatchError> {
-    // The image publication below can minor-collect; the sub-walk seeds its
-    // registers from the re-read concretes.
-    let ref_arg_pins = residual_call::owner_roots_for_concretes(ref_arg_concretes);
+    // `publish_helper_outer_call_image` / `collect_outer_active_boxes` can
+    // intern and minor-collect before `run_sub_jitcode_walk_from` pins the
+    // callee-bank copies. Hold the caller's Ref arguments here.
+    let mut live_ref_args = ref_arg_concretes.to_vec();
+    let mut live_ref_pins = residual_call::PinnedConcretes::new(&live_ref_args);
+    live_ref_pins.refresh(&mut live_ref_args);
     let nested_helper = nested_entry.nested;
     let (outer_jitcode_index, call_site_marker) = if nested_helper {
         (ctx.outer_jitcode_index, ctx.outer_resume_marker_jit_pc)
@@ -17250,8 +16992,7 @@ pub(crate) fn run_orthodox_helper_subwalk<Sym: WalkSym>(
         ctx.fbw_mode.native_arguments = nested_entry.native_arguments;
     }
     let helper_frame = enter_helper_level(ctx, nested_entry.level);
-    let mut ref_arg_concretes = ref_arg_concretes.to_vec();
-    residual_call::refresh_pinned_concretes(&mut ref_arg_concretes, &ref_arg_pins);
+    live_ref_pins.refresh(&mut live_ref_args);
     let walk_result = run_sub_jitcode_walk(
         ctx,
         op_pc,
@@ -17259,10 +17000,11 @@ pub(crate) fn run_orthodox_helper_subwalk<Sym: WalkSym>(
         int_args,
         int_arg_concretes,
         ref_args,
-        &ref_arg_concretes,
+        &live_ref_args,
         float_args,
     );
     drop(helper_frame);
+    let _keep_helper_ref_pins = live_ref_pins;
     ctx.fbw_mode = saved_fbw_mode;
     ctx.live_after_jit_pc = saved_live_after;
     ctx.live_before_jit_pc = saved_live_before;

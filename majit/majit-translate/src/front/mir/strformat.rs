@@ -1214,6 +1214,13 @@ pub(in crate::front::mir) fn producer_is_rust_heap_string(
 
 /// Whether `var` is a rust-heap `String` (`{cap, ptr, len}`), including a
 /// linear SSA chain and a phi whose incoming values are that header.
+///
+/// Follows inputarg → incoming link args transitively (worklist + visited
+/// `(block id, position)`). `Repr.rtype_str` (`rstr.py` one string type)
+/// copies that header to `Ptr(STR)`; a one-hop look misses a producer
+/// carried across several blocks. Any reached
+/// [`producer_is_rust_heap_string`] is enough, the same "any" rule as a
+/// single hop.
 pub(crate) fn interpolant_is_rust_heap_string(
     graph: &FunctionGraph,
     var: &crate::flowspace::model::Variable,
@@ -1222,24 +1229,42 @@ pub(crate) fn interpolant_is_rust_heap_string(
     if residual_result_is_rust_heap_string(var) || producer_is_rust_heap_string(graph, var) {
         return true;
     }
-    let Some((owner, pos)) = graph.blocks.iter().find_map(|block| {
-        block
-            .inputargs
-            .iter()
-            .position(|a| a.id() == var.id())
-            .map(|pos| (block.id, pos))
-    }) else {
+    let inputarg_slot = |needle: &crate::flowspace::model::Variable| {
+        graph.blocks.iter().find_map(|block| {
+            block
+                .inputargs
+                .iter()
+                .position(|a| a.id() == needle.id())
+                .map(|pos| (block.id, pos))
+        })
+    };
+    let Some((owner, pos)) = inputarg_slot(var) else {
         return false;
     };
-    graph
-        .blocks
-        .iter()
-        .flat_map(|b| b.exits.iter())
-        .filter(|link| link.target == owner)
-        .any(|link| match link.args.get(pos) {
-            Some(LinkArg::Value(v)) => producer_is_rust_heap_string(graph, v),
-            _ => false,
-        })
+    let mut worklist: Vec<(crate::model::BlockId, usize)> = vec![(owner, pos)];
+    let mut visited: Vec<(crate::model::BlockId, usize)> = vec![(owner, pos)];
+    while let Some((owner, pos)) = worklist.pop() {
+        for link in graph.blocks.iter().flat_map(|block| block.exits.iter()) {
+            if link.target != owner {
+                continue;
+            }
+            let Some(LinkArg::Value(value)) = link.args.get(pos) else {
+                continue;
+            };
+            if producer_is_rust_heap_string(graph, value) {
+                return true;
+            }
+            let Some((next_owner, next_pos)) = inputarg_slot(value) else {
+                continue;
+            };
+            if visited.contains(&(next_owner, next_pos)) {
+                continue;
+            }
+            visited.push((next_owner, next_pos));
+            worklist.push((next_owner, next_pos));
+        }
+    }
+    false
 }
 
 fn producer_is_rust_heap_vec_string(

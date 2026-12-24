@@ -689,6 +689,17 @@ impl JitWordRet for () {
     type Reg = ();
     fn into_reg(self) -> Self::Reg {}
 }
+/// `history.py` `getkind`: raw `Ptr(FuncType)` is one int word.
+#[inline(always)]
+pub unsafe fn fnptr_from_reg<F>(reg: i64) -> F {
+    const { assert!(core::mem::size_of::<F>() == core::mem::size_of::<usize>()); }
+    unsafe { core::mem::transmute_copy(&(reg as usize)) }
+}
+#[inline(always)]
+pub fn fnptr_into_reg<F: Copy>(f: F) -> i64 {
+    const { assert!(core::mem::size_of::<F>() == core::mem::size_of::<usize>()); }
+    unsafe { core::mem::transmute_copy::<F, usize>(&f) as i64 }
+}
 
 const _: unsafe fn(i64) -> i64 = <i64 as JitWordArg>::from_reg;
 "#;
@@ -1564,6 +1575,11 @@ fn emit_conversion_value(
         ArgConversion::FrameAnchorWord { path, .. } => {
             panic!("FrameAnchorWord {path} must be bound as a local")
         }
+        ArgConversion::FnPtr => {
+            out.push_str("unsafe { ");
+            out.push_str(prefix);
+            let _ = write!(out, "fnptr_from_reg(a{slot}) }}");
+        }
         _ => emit_word_from_reg(out, prefix, slot),
     }
 }
@@ -1899,7 +1915,8 @@ fn shell_field_width(type_str: &str, conv: &ResultConversion) -> Option<ShellFie
             RtypedShape::Tuple { .. } => type_str.starts_with("Tuple<").then_some(SHELL_WORD),
             RtypedShape::Record => None,
         },
-        ResultConversion::VecToGcList { .. }
+        ResultConversion::FnPtr
+        | ResultConversion::VecToGcList { .. }
         | ResultConversion::VecHeader
         | ResultConversion::ArcHandle
         | ResultConversion::SliceOut { .. }
@@ -2025,10 +2042,7 @@ fn record_gcref_places(
 ) -> Vec<String> {
     let mut out = Vec::new();
     for field in &spec.all_fielddescrs {
-        let access = format!(
-            "{native}.{}",
-            native_field_suffix(local_field_name(&field.name))
-        );
+        let access = format!("{native}.{}", native_field_path(field));
         match field.field_flag {
             ArrayFlag::Struct => {
                 if let Some(nested) = nested_spec_for(layouts, field) {
@@ -2246,7 +2260,12 @@ fn shell_rows(
     let mut payloads = Vec::new();
     for field in &spec.all_fielddescrs {
         let kind = field_kind(field)?;
-        let local = local_field_name(&field.name);
+        // `Owner.inner.__pos_0` is a leaf of the inlined `inner`, not the
+        // owner's own payload slot.
+        let local = field.field_key();
+        if local.contains('.') || field.declaring_struct_key != 0 {
+            return Err("rtyped-layout-missing");
+        }
         let layout = RtypedFieldLayout {
             offset: field.offset,
             field_size: field.field_size,
@@ -2283,7 +2302,9 @@ fn shell_from_spec(spec: &BhSizeSpec) -> Result<ShellLayout, &'static str> {
 fn payload_fields_ok(conv: &ResultConversion, fields: &[RtypedFieldLayout]) -> bool {
     match conv {
         ResultConversion::Void => fields.is_empty(),
-        ResultConversion::Word => fields.len() == 1 && fields[0].kind == 'i',
+        ResultConversion::Word | ResultConversion::FnPtr => {
+            fields.len() == 1 && fields[0].kind == 'i'
+        }
         ResultConversion::F64 => fields.len() == 1 && fields[0].kind == 'f',
         ResultConversion::GcRef
         | ResultConversion::OptionNiche
@@ -2381,6 +2402,10 @@ fn attach_record_fields(
                 let nested_spec = nested_spec_for(layouts, field).ok_or("rtyped-inline-struct")?;
                 attach_record_fields(nested_spec, layouts, true)?;
             }
+            // A leaf of a STRUCT inlined at offset 0 is keyed on that STRUCT
+            // (`descr.py` `get_field_descr`), so the row does not name the
+            // field of the owner that holds it.
+            _ if field.declaring_struct_key != 0 => return Err("rtyped-inline-struct"),
             ArrayFlag::Pointer if field.field_size != core::mem::size_of::<usize>() => {
                 return Err("rtyped-owned-field");
             }
@@ -2696,6 +2721,22 @@ fn native_field_suffix(local: &str) -> String {
     }
 }
 
+/// Rust place path of a layout row below its owner: `hash_builder.fnkeyeq`,
+/// or `inner.1` for `inner.__pos_1`.
+///
+/// `heaptracker.py` `all_fielddescrs` recurses into an inline STRUCT, and
+/// `BhFieldSpec::field_key` has one segment per struct on the way to the
+/// leaf. The printable `name` is `<Owner>.<key>` only for a leaf of the owner
+/// itself: a dotted key is its own `name`, without the owner.
+fn native_field_path(field: &BhFieldSpec) -> String {
+    field
+        .field_key()
+        .split('.')
+        .map(native_field_suffix)
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
 fn emit_record_fields(
     out: &mut String,
     obj: &str,
@@ -2705,8 +2746,7 @@ fn emit_record_fields(
     layouts: &[Arc<BhSizeSpec>],
 ) {
     for field in &spec.all_fielddescrs {
-        let local = local_field_name(&field.name);
-        let access = format!("{native}.{}", native_field_suffix(local));
+        let access = format!("{native}.{}", native_field_path(field));
         match field.field_flag {
             ArrayFlag::Struct => {
                 let nested = nested_spec_for(layouts, field).expect("rtyped inline struct layout");
@@ -2835,7 +2875,7 @@ fn emit_rtyped_arg_record(
         .unwrap_or_else(|_| panic!("rtyped Record arg spelling {rust_path}"));
     let _ = write!(
         out,
-        "unsafe {{ pyre_object::rtyped_rebuild_copy::<{spelled}>(|__p| {{\n"
+        "unsafe {{ pyre_object::rtyped_rebuild::<{spelled}>(|__p| {{\n"
     );
     let _ = write!(
         out,
@@ -2876,8 +2916,7 @@ fn emit_record_arg_fields(
     native: &str,
 ) {
     for field in &spec.all_fielddescrs {
-        let local = local_field_name(&field.name);
-        let access = format!("{native}.{}", native_field_suffix(local));
+        let access = format!("{native}.{}", native_field_path(field));
         match field.field_flag {
             ArrayFlag::Struct => {
                 let nested = nested_spec_for(layouts, field).expect("rtyped inline struct layout");
@@ -3263,6 +3302,10 @@ fn emit_result_reg(
             out.push_str(prefix);
             out.push_str("JitWordRet::into_reg(value)");
         }
+        ResultConversion::FnPtr => {
+            out.push_str(prefix);
+            out.push_str("fnptr_into_reg(value)");
+        }
         ResultConversion::OptionNiche => {
             out.push_str("match value { Some(inner) => ");
             out.push_str(prefix);
@@ -3467,6 +3510,17 @@ fn emit_adapter_result(
                 let _ = write!(out, "JitWordRet::into_reg({name})\n");
             } else {
                 out.push_str("JitWordRet::into_reg(unsafe {\n        ");
+                emit_item_call(out, adapter, prefix);
+                out.push_str("\n    })\n");
+            }
+        }
+        ResultConversion::FnPtr => {
+            out.push_str("    ");
+            out.push_str(prefix);
+            if let Some(name) = bound {
+                let _ = write!(out, "fnptr_into_reg({name})\n");
+            } else {
+                out.push_str("fnptr_into_reg(unsafe {\n        ");
                 emit_item_call(out, adapter, prefix);
                 out.push_str("\n    })\n");
             }
@@ -4934,18 +4988,21 @@ mod tests {
         }
     }
 
+    /// Row of `<Owner>.<key>`, named as `bh_field_spec_from_parts` names it:
+    /// a dotted key drops the owner from the printable name.
     fn field_spec(
-        name: &str,
+        row: &str,
         offset: usize,
         size: usize,
         flag: ArrayFlag,
         signed: bool,
     ) -> BhFieldSpec {
+        let (_, key) = row.split_once('.').expect("<Owner>.<key>");
         BhFieldSpec {
             index: 0,
-            field_key: String::new(),
+            field_key: key.to_string(),
             declaring_struct_key: 0,
-            name: name.to_string(),
+            name: if key.contains('.') { key } else { row }.to_string(),
             offset,
             field_size: size,
             field_type: match flag {
@@ -5342,7 +5399,7 @@ mod tests {
             &layouts,
         );
         assert!(
-            src.contains("rtyped_rebuild_copy::<crate::dictmultiobject::ObjectKey>"),
+            src.contains("rtyped_rebuild::<crate::dictmultiobject::ObjectKey>"),
             "{src}"
         );
         assert!(src.contains("rtyped_load_bits"), "{src}");
@@ -6250,6 +6307,7 @@ mod tests {
             // Two words on wasm32, one GCREF on a 64-bit host.
             ("Option<u32>", option(), None),
             ("PlainRecord", shell(RtypedShape::Record), None),
+            ("fn(i64) -> i64", ResultConversion::FnPtr, None),
         ] {
             assert_eq!(shell_field_width(spelling, &conv), expected, "{spelling}");
         }
@@ -6849,6 +6907,160 @@ mod tests {
         assert!(src.contains("value.inner.x"), "{src}");
         assert!(src.contains("value.flag"), "{src}");
         assert!(!src.contains("memcpy"), "{src}");
+    }
+
+    #[test]
+    fn native_field_path_keeps_the_inline_struct_segments() {
+        for (row, name, path) in [
+            ("call::PlainPair.flag", "call::PlainPair.flag", "flag"),
+            (
+                "rordereddict::RDict<K, (), H>.hash_builder.fnkeyeq",
+                "hash_builder.fnkeyeq",
+                "hash_builder.fnkeyeq",
+            ),
+            ("Owner.__pos_0", "Owner.__pos_0", "0"),
+            ("Owner.inner.__pos_1", "inner.__pos_1", "inner.1"),
+        ] {
+            let field = field_spec(row, 0, 8, ArrayFlag::Unsigned, false);
+            assert_eq!(field.name, name);
+            assert_eq!(native_field_path(&field), path, "{row}");
+        }
+    }
+
+    /// The row of a STRUCT inlined at offset 0 names that STRUCT, not the
+    /// owner field that holds it, so there is no place to spell.
+    #[test]
+    fn rtyped_record_rejects_a_leaf_declared_by_an_offset_zero_struct() {
+        let target = record_target(
+            "pyre_interpreter::call::plain_pair",
+            adt_ty("pyre_interpreter::call::PlainPair"),
+        );
+        let plan = plan_adapter(&target).expect("plan");
+        let layouts = vec![size_spec(
+            0x7777,
+            16,
+            vec![
+                field_spec_declaring(
+                    "call::PlainInner.x",
+                    0,
+                    8,
+                    ArrayFlag::Unsigned,
+                    false,
+                    0x1111,
+                ),
+                field_spec("call::PlainPair.flag", 8, 8, ArrayFlag::Unsigned, false),
+            ],
+        )];
+        assert_eq!(
+            attach_rtyped_layouts(&plan.result, &layouts),
+            Err("rtyped-inline-struct")
+        );
+    }
+
+    #[test]
+    fn shell_rejects_a_payload_slot_of_an_inlined_struct() {
+        let shell = |name: &str| {
+            shell_from_spec(&size_spec(
+                0x4444,
+                8,
+                vec![field_spec(name, 0, 8, ArrayFlag::Pointer, false)],
+            ))
+            .map(|shell| shell.payloads.len())
+        };
+        assert_eq!(shell("Owner.__pos_0"), Ok(1));
+        assert_eq!(shell("Owner.inner.__pos_0"), Err("rtyped-layout-missing"));
+        assert_eq!(shell("Owner.__pos_0.__pos_0"), Err("rtyped-layout-missing"));
+    }
+
+    /// `RDict`-shaped record: a scalar field and an inlined hasher STRUCT
+    /// flattened into its two leaves.
+    fn inlined_hasher_layouts(owner: &str) -> Vec<Arc<BhSizeSpec>> {
+        vec![size_spec(
+            0x5555,
+            24,
+            vec![
+                field_spec(&format!("{owner}.count"), 0, 8, ArrayFlag::Unsigned, false),
+                field_spec(
+                    &format!("{owner}.hash_builder.fnkeyeq"),
+                    8,
+                    8,
+                    ArrayFlag::Signed,
+                    true,
+                ),
+                field_spec(
+                    &format!("{owner}.hash_builder.fnkeyhash"),
+                    16,
+                    8,
+                    ArrayFlag::Signed,
+                    true,
+                ),
+            ],
+        )]
+    }
+
+    #[test]
+    fn rtyped_record_arg_loads_inlined_leaf_through_its_struct() {
+        let mut target = object_key_arg_target();
+        target.decl.as_mut().unwrap().inputs = vec![adt_ty("pyre_object::rordereddict::Table")];
+        let plan = plan_adapter(&target).expect("plan");
+        let layouts = inlined_hasher_layouts("rordereddict::Table");
+        assert_eq!(attach_rtyped_arg_layouts(&plan.args, &layouts), Ok(()));
+        let src = emit_plan(&target, "super::take_table", "pyre_object", &layouts);
+        assert!(src.contains("(*__p).count"), "{src}");
+        for leaf in ["fnkeyeq", "fnkeyhash"] {
+            assert!(
+                src.contains(&format!("(*__p).hash_builder.{leaf}")),
+                "{src}"
+            );
+            assert!(!src.contains(&format!("(*__p).{leaf}")), "{src}");
+        }
+    }
+
+    #[test]
+    fn rtyped_record_result_stores_inlined_leaf_through_its_struct() {
+        let target = record_target(
+            "pyre_interpreter::call::table",
+            adt_ty("pyre_interpreter::call::Table"),
+        );
+        let plan = plan_adapter(&target).expect("plan");
+        let layouts = inlined_hasher_layouts("call::Table");
+        assert_eq!(attach_rtyped_layouts(&plan.result, &layouts), Ok(()));
+        let src = emit_plan(&target, "super::table", "pyre_interpreter", &layouts);
+        assert!(src.contains("value.count"), "{src}");
+        for leaf in ["fnkeyeq", "fnkeyhash"] {
+            assert!(src.contains(&format!("value.hash_builder.{leaf}")), "{src}");
+            assert!(!src.contains(&format!("value.{leaf}")), "{src}");
+        }
+    }
+
+    /// A GC reference inside an inlined STRUCT is pinned and reloaded at its
+    /// place below that struct (`heaptracker.py` `all_fielddescrs`).
+    #[test]
+    fn rtyped_record_result_pins_inlined_gc_leaf_through_its_struct() {
+        let target = record_target(
+            "pyre_interpreter::call::holder",
+            adt_ty("pyre_interpreter::call::Holder"),
+        );
+        let plan = plan_adapter(&target).expect("plan");
+        let layouts = vec![size_spec(
+            0x6666,
+            16,
+            vec![
+                field_spec("call::Holder.count", 0, 8, ArrayFlag::Unsigned, false),
+                field_spec("call::Holder.inner.w_ref", 8, 8, ArrayFlag::Pointer, false),
+            ],
+        )];
+        assert_eq!(attach_rtyped_layouts(&plan.result, &layouts), Ok(()));
+        let src = emit_plan(&target, "super::holder", "pyre_interpreter", &layouts);
+        assert!(
+            src.contains("ptr::addr_of!(value.inner.w_ref) as *const pyre_object::PyObjectRef"),
+            "{src}"
+        );
+        assert!(
+            src.contains("ptr::addr_of_mut!(value.inner.w_ref) as *mut pyre_object::PyObjectRef"),
+            "{src}"
+        );
+        assert!(!src.contains("value.w_ref"), "{src}");
     }
 
     #[test]

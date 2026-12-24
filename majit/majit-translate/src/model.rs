@@ -2913,6 +2913,13 @@ pub fn overflowerror_exitcase() -> ExitCase {
     ExitCase::Const(ConstValue::builtin("OverflowError"))
 }
 
+/// `except ZeroDivisionError`. Same `ConstValue::builtin` shape as
+/// [`overflowerror_exitcase`]; `rbigint.divmod` / `int_divmod` /
+/// `int_floordiv` raise it (`rpython/rlib/rbigint.py`).
+pub fn zerodivisionerror_exitcase() -> ExitCase {
+    ExitCase::Const(ConstValue::builtin("ZeroDivisionError"))
+}
+
 /// RPython `Link.args` items are Variables or Constants —
 /// `Link.args: List[Hlvalue]` (`flowspace/model.py`) where
 /// `Hlvalue = Variable | Constant`.  Both arms carry the
@@ -6127,6 +6134,33 @@ pub fn fuse_boxing_alloc_with(
                 Some(_) => return None,
             }
         }
+        if found.is_some() {
+            return found;
+        }
+        // `jtransform.py rewrite_op_malloc`: STRUCT is the dest the
+        // following setfields initialize. A GCREF bump whose
+        // `as *mut T` folded to identity still has those FieldWrites
+        // on the malloc result, including on the non-null arm after
+        // the residual bump's null test (`rordereddict.py ll_newdict`).
+        for op in graph.blocks.iter().flat_map(|block| &block.operations) {
+            let OpKind::FieldWrite { base, field, .. } = &op.kind else {
+                continue;
+            };
+            if !refers_to_alloc(graph, base, result) {
+                continue;
+            }
+            let Some(root) = field.owner_root.as_deref() else {
+                continue;
+            };
+            let Some(owner) = layout_owner_for_tid_size_alloc(root, struct_field_attrs) else {
+                continue;
+            };
+            match &found {
+                None => found = Some(owner),
+                Some(seen) if seen == &owner => {}
+                Some(_) => return None,
+            }
+        }
         found
     }
 
@@ -6165,6 +6199,33 @@ pub fn fuse_boxing_alloc_with(
             cur = operand.clone();
         }
         cur
+    }
+    /// Identity recasts of `root` only — not phi-unioned fallback
+    /// creations. A fused nursery `new` is non-null
+    /// (`jtransform.py rewrite_op_malloc` / CHECK_MEMORY_ERROR); the
+    /// `malloc_raw` arm is the interpreter MemoryError path.
+    fn identity_aliases(graph: &FunctionGraph, root: &Variable) -> Vec<Variable> {
+        let mut vars = vec![root.clone()];
+        let mut work = vec![root.clone()];
+        while let Some(var) = work.pop() {
+            for op in graph.blocks.iter().flat_map(|block| &block.operations) {
+                let Some(operand) = identity_operand(&op.kind) else {
+                    continue;
+                };
+                let Some(res) = &op.result else {
+                    continue;
+                };
+                if operand == &var && !vars.contains(res) {
+                    vars.push(res.clone());
+                    work.push(res.clone());
+                }
+                if res == &var && !vars.contains(operand) {
+                    vars.push(operand.clone());
+                    work.push(operand.clone());
+                }
+            }
+        }
+        vars
     }
     /// Full `compute_lifetimes` union of `root`: link renames in both
     /// directions and `IDENTITY_OPS` in both directions. `foreign_creation`
@@ -6679,6 +6740,24 @@ pub fn fuse_boxing_alloc_with(
         }
         false
     }
+    /// `__cast_pointer` / `CAST_INSTANCE` / `CAST_ADDRESS` — identity
+    /// recasts `rewrite_op_malloc` consumes, including when `args[1]`
+    /// is not a ByteStr Constant (`is_identity_cast_path`).
+    fn identity_cast_call_leaf(segments: &[String]) -> bool {
+        let [leaf] = segments else {
+            return false;
+        };
+        leaf == "__cast_pointer"
+            || leaf == crate::runtime_names::shims::CAST_INSTANCE
+            || leaf == crate::runtime_names::shims::CAST_ADDRESS
+    }
+    /// Pointer truthiness / null test of the bump. Fuse-time `bool` is
+    /// `raw.is_null()` before jtransform spells `ptr_nonzero`.
+    /// `rewrite_op_malloc` / `llsupport/rewrite.py CHECK_MEMORY_ERROR`
+    /// drop that test on the JIT `new`.
+    fn malloc_nullness_unary(op: &str) -> bool {
+        matches!(op, "ptr_iszero" | "ptr_nonzero" | "bool")
+    }
     /// The bump is the live GCREF word of a different object, or an
     /// argument of a non-identity call. Payload `FieldWrite`s whose base
     /// is the allocated STRUCT, identity recasts, and returning that
@@ -6702,6 +6781,10 @@ pub fn fuse_boxing_alloc_with(
                         return true;
                     }
                 }
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } if identity_cast_call_leaf(segments) => {}
                 OpKind::Call { args, .. } => {
                     if args
                         .iter()
@@ -6710,6 +6793,8 @@ pub fn fuse_boxing_alloc_with(
                         return true;
                     }
                 }
+                OpKind::UnaryOp { op, operand, .. }
+                    if malloc_nullness_unary(op) && info.vars.contains(operand) => {}
                 _ => {
                     for mentioned in crate::inline::op_variable_refs(&op.kind) {
                         if !info.vars.contains(&mentioned) {
@@ -6721,8 +6806,7 @@ pub fn fuse_boxing_alloc_with(
                             }
                             OpKind::FieldRead { base, .. } => base == &mentioned,
                             OpKind::UnaryOp { op, operand, .. }
-                                if (op == "ptr_iszero" || op == "ptr_nonzero")
-                                    && operand == &mentioned =>
+                                if malloc_nullness_unary(op) && operand == &mentioned =>
                             {
                                 true
                             }
@@ -7542,8 +7626,9 @@ pub fn fuse_boxing_alloc_with(
         }
     }
 
-    let tid_size_fused = {
+    let (tid_size_fused, tid_size_results) = {
         let mut rewrites = Vec::new();
+        let mut results = Vec::new();
         for (bi, block) in graph.blocks.iter().enumerate() {
             for (oi, op) in block.operations.iter().enumerate() {
                 let OpKind::Call {
@@ -7575,6 +7660,7 @@ pub fn fuse_boxing_alloc_with(
                 let has_vtable = registered_struct_layout(&owner, struct_field_attrs)
                     .and_then(|rows| rows.first())
                     .is_some_and(|(name, _)| is_header_field(name));
+                results.push(result);
                 rewrites.push((bi, oi, owner, has_vtable));
             }
         }
@@ -7582,7 +7668,7 @@ pub fn fuse_boxing_alloc_with(
         for (bi, oi, owner, has_vtable) in rewrites {
             graph.blocks[bi].operations[oi].kind = malloc_opkind(owner, has_vtable, None);
         }
-        fused
+        (fused, results)
     };
 
     let mut sites: Vec<Site> = Vec::new();
@@ -8083,7 +8169,11 @@ pub fn fuse_boxing_alloc_with(
 
     let fused = sites.len();
     let fused_aggregates: Vec<_> = sites.iter().map(|site| site.aggregate.clone()).collect();
-    let fused_results: Vec<_> = sites.iter().map(|site| site.result.clone()).collect();
+    let fused_results: Vec<_> = sites
+        .iter()
+        .map(|site| site.result.clone())
+        .chain(tid_size_results.iter().cloned())
+        .collect();
     // Rewrite highest `(block, op)` first so an insert does not shift
     // not-yet-processed rewrite indices. Removals of earlier `new_uninit` /
     // `ptr::write` still shift remaining sites; update those indices after
@@ -8237,6 +8327,29 @@ pub fn fuse_boxing_alloc_with(
             fresh_result_vars.extend(info.vars);
         }
     }
+    // Tid-size `new` is never null even when a `malloc_raw` fallback
+    // phi-joins it (`foreign_creation`). Fold identity recasts of that
+    // `new` and SSI copies whose only `store_roots` producer is the
+    // `new` (`ssa.py` `SSA_to_SSI` / Charon Call terminator split).
+    // A join with the fallback has two roots and stays.
+    // `rewrite_op_malloc` / `llsupport/rewrite.py CHECK_MEMORY_ERROR`.
+    for result in &tid_size_results {
+        for alias in identity_aliases(graph, result) {
+            if !fresh_result_vars.contains(&alias) {
+                fresh_result_vars.push(alias);
+            }
+        }
+        for var in graph.blocks.iter().flat_map(|block| {
+            block
+                .inputargs
+                .iter()
+                .chain(block.operations.iter().filter_map(|op| op.result.as_ref()))
+        }) {
+            if !fresh_result_vars.contains(var) && refers_to_alloc(graph, var, result) {
+                fresh_result_vars.push(var.clone());
+            }
+        }
+    }
     for block in &graph.blocks {
         for op in &block.operations {
             if matches!(op.kind, OpKind::ConstNone)
@@ -8252,10 +8365,8 @@ pub fn fuse_boxing_alloc_with(
                 let folded = match &op.kind {
                     OpKind::UnaryOp {
                         op: name, operand, ..
-                    } if (name == "ptr_iszero" || name == "ptr_nonzero")
-                        && fresh_result_vars.contains(operand) =>
-                    {
-                        Some(name == "ptr_nonzero")
+                    } if malloc_nullness_unary(name) && fresh_result_vars.contains(operand) => {
+                        Some(name != "ptr_iszero")
                     }
                     OpKind::BinOp {
                         op: name, lhs, rhs, ..
@@ -8270,6 +8381,45 @@ pub fn fuse_boxing_alloc_with(
                 if let Some(nonzero) = folded {
                     op.kind = OpKind::ConstBool(nonzero);
                 }
+            }
+        }
+        // `core::ptr::is_null` on a GCREF is `eq(bool(p), False)`
+        // (`SomePtr.bool`). Folding `bool` to ConstBool(true) leaves
+        // that `eq`; const-fold it so `fold_constant_exitswitch` can
+        // drop the interpreter MemoryError arm.
+        let mut bool_consts: Vec<(Variable, bool)> = Vec::new();
+        for block in &graph.blocks {
+            for op in &block.operations {
+                if let (OpKind::ConstBool(value), Some(result)) = (&op.kind, &op.result) {
+                    bool_consts.push((result.clone(), *value));
+                }
+            }
+        }
+        let const_bool_of = |var: &Variable| {
+            bool_consts
+                .iter()
+                .find(|(seen, _)| seen == var)
+                .map(|(_, value)| *value)
+        };
+        for block in &mut graph.blocks {
+            for op in &mut block.operations {
+                let OpKind::BinOp {
+                    op: name, lhs, rhs, ..
+                } = &op.kind
+                else {
+                    continue;
+                };
+                let Some(left) = const_bool_of(lhs) else {
+                    continue;
+                };
+                let Some(right) = const_bool_of(rhs) else {
+                    continue;
+                };
+                op.kind = match name.as_str() {
+                    "eq" => OpKind::ConstBool(left == right),
+                    "ne" => OpKind::ConstBool(left != right),
+                    _ => continue,
+                };
             }
         }
     }
@@ -9121,7 +9271,7 @@ fn model_op_llop_name(kind: &OpKind) -> Option<&str> {
 /// (a constant, an input, a jit marker, an arithmetic mnemonic the table
 /// does not spell) keeps [`crate::inline::is_pure_op`]'s classification.
 /// Calls are classified recursively by [`rec_op_has_side_effects`] instead.
-fn op_has_side_effects(kind: &OpKind) -> bool {
+pub(crate) fn op_has_side_effects(kind: &OpKind) -> bool {
     model_op_llop_name(kind)
         .and_then(|opname| {
             crate::translator::rtyper::lltypesystem::lloperation::ll_operations().get(opname)
@@ -25812,6 +25962,401 @@ mod tests {
                 } if segments.last().map(String::as_str) == Some("alloc_raw")
             )),
             "declared-llop allocator must not survive the fusion"
+        );
+    }
+
+    #[test]
+    fn fuse_boxing_alloc_lowers_declared_malloc_from_success_arm_field_writes() {
+        // `jtransform.py rewrite_op_malloc` / `rordereddict.py ll_newdict`:
+        // a GCREF bump whose `as *mut T` folded to identity still fuses
+        // when the non-null arm's setfields name a registered STRUCT.
+        let mut graph = FunctionGraph::new("IntDictStrategy::get_empty_storage");
+        let entry = graph.startblock;
+        let tid = graph.push_op_var(entry, OpKind::ConstInt(1), true).unwrap();
+        let size = graph
+            .push_op_var(entry, OpKind::ConstInt(48), true)
+            .unwrap();
+        let raw = graph
+            .push_op_var(
+                entry,
+                OpKind::Call {
+                    target: CallTarget::FunctionPath {
+                        segments: vec![
+                            crate::runtime_names::crates::OBJECT.into(),
+                            "young_nonmoving".into(),
+                            "alloc_raw".into(),
+                        ],
+                        resolved_path: None,
+                        generic_rust_args: Vec::new(),
+                        fun_decl_id: None,
+                        specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
+                    },
+                    args: crate::model::call_args(vec![tid, size]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        graph
+            .push_op_var(
+                entry,
+                OpKind::UnaryOp {
+                    op: "ptr_nonzero".into(),
+                    operand: raw.clone(),
+                    result_ty: ValueType::Bool,
+                },
+                true,
+            )
+            .unwrap();
+        graph
+            .push_op_var(
+                entry,
+                OpKind::UnaryOp {
+                    op: "bool".into(),
+                    operand: raw.clone(),
+                    result_ty: ValueType::Bool,
+                },
+                true,
+            )
+            .unwrap();
+        let indexes = graph
+            .push_op_var(entry, OpKind::ConstRefNull, true)
+            .unwrap();
+        graph.push_op_var(
+            entry,
+            OpKind::FieldWrite {
+                base: raw.clone(),
+                field: FieldDescriptor::new("indexes", Some("rordereddict::RDict".into())),
+                value: LinkArg::Value(indexes),
+                ty: ValueType::Ref(None),
+            },
+            false,
+        );
+        graph.set_return(entry, Some(raw));
+        let attrs = std::collections::HashMap::from([(
+            "rordereddict::RDict".to_string(),
+            vec![
+                ("indexes".to_string(), ValueType::Ref(None)),
+                ("entries".to_string(), ValueType::Ref(None)),
+            ],
+        )]);
+        let hints = std::collections::HashMap::from([(
+            "young_nonmoving::alloc_raw".to_string(),
+            vec!["llop:malloc".to_string()],
+        )]);
+        let fused = fuse_boxing_alloc_with(
+            &mut graph,
+            &attrs,
+            &|_, _| InlineFieldShape::NotInline,
+            &hints,
+        );
+        assert_eq!(
+            fused, 1,
+            "FieldWrites on the GCREF bump must identify STRUCT"
+        );
+        assert!(
+            graph.block(entry).operations.iter().any(|op| {
+                matches!(&op.kind, OpKind::New { owner, .. } if owner == "rordereddict::RDict")
+            }),
+            "headerless dicttable is rewrite_op_malloc `new`, not new_with_vtable"
+        );
+        assert!(
+            !graph.block(entry).operations.iter().any(|op| matches!(
+                &op.kind,
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } if segments.last().map(String::as_str) == Some("alloc_raw")
+            )),
+            "declared-llop allocator must not survive the fusion"
+        );
+        assert!(
+            graph
+                .block(entry)
+                .operations
+                .iter()
+                .any(|op| { matches!(&op.kind, OpKind::ConstBool(true)) }),
+            "ptr_nonzero of a fresh New must fold to ConstBool(true)"
+        );
+        assert!(
+            !graph.block(entry).operations.iter().any(|op| {
+                matches!(
+                    &op.kind,
+                    OpKind::UnaryOp { op, .. } if op == "ptr_nonzero" || op == "bool"
+                )
+            }),
+            "the nullness guard must not remain"
+        );
+    }
+
+    #[test]
+    fn fuse_boxing_alloc_lowers_declared_malloc_bool_null_check_with_fallback() {
+        // `get_empty_storage`: fuse-time null test is Unary `bool` of the
+        // GCREF bump; the `malloc_raw` arm is the interpreter MemoryError
+        // fallback. `rewrite_op_malloc` / CHECK_MEMORY_ERROR drop that
+        // test on the JIT `new`.
+        let mut graph = FunctionGraph::new("IntDictStrategy::get_empty_storage");
+        let entry = graph.startblock;
+        let tid = graph.push_op_var(entry, OpKind::ConstInt(1), true).unwrap();
+        let size = graph
+            .push_op_var(entry, OpKind::ConstInt(48), true)
+            .unwrap();
+        let raw = graph
+            .push_op_var(
+                entry,
+                OpKind::Call {
+                    target: CallTarget::FunctionPath {
+                        segments: vec![
+                            crate::runtime_names::crates::OBJECT.into(),
+                            "young_nonmoving".into(),
+                            "alloc_raw".into(),
+                        ],
+                        resolved_path: None,
+                        generic_rust_args: Vec::new(),
+                        fun_decl_id: None,
+                        specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
+                    },
+                    args: crate::model::call_args(vec![tid, size]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        graph
+            .push_op_var(
+                entry,
+                OpKind::UnaryOp {
+                    op: "bool".into(),
+                    operand: raw.clone(),
+                    result_ty: ValueType::Bool,
+                },
+                true,
+            )
+            .unwrap();
+        let indexes = graph
+            .push_op_var(entry, OpKind::ConstRefNull, true)
+            .unwrap();
+        graph.push_op_var(
+            entry,
+            OpKind::FieldWrite {
+                base: raw.clone(),
+                field: FieldDescriptor::new("indexes", Some("rordereddict::RDict".into())),
+                value: LinkArg::Value(indexes.clone()),
+                ty: ValueType::Ref(None),
+            },
+            false,
+        );
+        let fail = graph.create_block();
+        let fallback = graph
+            .push_op_var(
+                fail,
+                OpKind::Call {
+                    target: CallTarget::FunctionPath {
+                        segments: vec![
+                            crate::runtime_names::crates::OBJECT.into(),
+                            "lltype".into(),
+                            "malloc_raw".into(),
+                        ],
+                        resolved_path: None,
+                        generic_rust_args: Vec::new(),
+                        fun_decl_id: None,
+                        specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
+                    },
+                    args: crate::model::call_args(vec![indexes]),
+                    result_ty: ValueType::Ref(Some(
+                        "rordereddict::RDict<i64,*mut PyObject,BuildHasherDefault<IntKeyHasher>>"
+                            .into(),
+                    )),
+                },
+                true,
+            )
+            .unwrap();
+        let (join, join_args) = graph.create_block_with_arg_vars(1);
+        graph.set_goto(entry, join, vec![raw.clone()]);
+        graph.set_goto(fail, join, vec![fallback]);
+        graph.set_return(join, Some(join_args[0].clone()));
+        let attrs = std::collections::HashMap::from([(
+            "rordereddict::RDict".to_string(),
+            vec![
+                ("indexes".to_string(), ValueType::Ref(None)),
+                ("entries".to_string(), ValueType::Ref(None)),
+            ],
+        )]);
+        let hints = std::collections::HashMap::from([(
+            "young_nonmoving::alloc_raw".to_string(),
+            vec!["llop:malloc".to_string()],
+        )]);
+        let fused = fuse_boxing_alloc_with(
+            &mut graph,
+            &attrs,
+            &|_, _| InlineFieldShape::NotInline,
+            &hints,
+        );
+        assert_eq!(
+            fused, 1,
+            "bool null-check plus malloc_raw fallback must fuse"
+        );
+        assert!(
+            graph.block(entry).operations.iter().any(|op| {
+                matches!(&op.kind, OpKind::New { owner, .. } if owner == "rordereddict::RDict")
+            }),
+            "headerless dicttable is rewrite_op_malloc `new`"
+        );
+        assert!(
+            graph
+                .block(entry)
+                .operations
+                .iter()
+                .any(|op| { matches!(&op.kind, OpKind::ConstBool(true)) }),
+            "Unary bool of a fresh New must fold to ConstBool(true)"
+        );
+        assert!(
+            !graph
+                .block(entry)
+                .operations
+                .iter()
+                .any(|op| { matches!(&op.kind, OpKind::UnaryOp { op, .. } if op == "bool") }),
+            "the fuse-time bool nullness guard must not remain"
+        );
+    }
+
+    #[test]
+    fn fuse_boxing_alloc_lowers_declared_malloc_bool_null_check_across_ssi_copy() {
+        // Charon MIR Calls are terminators: malloc is one block, the
+        // `eq(bool(p), False)` is_null (`SomePtr.bool`) is the successor
+        // SSI copy. `identity_aliases` does not follow that inputarg;
+        // `store_roots` / `refers_to_alloc` does, and must not include
+        // the malloc_raw join. `rewrite_op_malloc` / CHECK_MEMORY_ERROR.
+        let mut graph = FunctionGraph::new("IntDictStrategy::get_empty_storage");
+        let entry = graph.startblock;
+        let tid = graph.push_op_var(entry, OpKind::ConstInt(1), true).unwrap();
+        let size = graph
+            .push_op_var(entry, OpKind::ConstInt(48), true)
+            .unwrap();
+        let raw = graph
+            .push_op_var(
+                entry,
+                OpKind::Call {
+                    target: CallTarget::FunctionPath {
+                        segments: vec![
+                            crate::runtime_names::crates::OBJECT.into(),
+                            "young_nonmoving".into(),
+                            "alloc_raw".into(),
+                        ],
+                        resolved_path: None,
+                        generic_rust_args: Vec::new(),
+                        fun_decl_id: None,
+                        specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
+                    },
+                    args: crate::model::call_args(vec![tid, size]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        let (check, check_args) = graph.create_block_with_arg_vars(1);
+        let p = check_args[0].clone();
+        graph
+            .push_op_var(
+                check,
+                OpKind::UnaryOp {
+                    op: "bool".into(),
+                    operand: p.clone(),
+                    result_ty: ValueType::Bool,
+                },
+                true,
+            )
+            .unwrap();
+        let indexes = graph
+            .push_op_var(check, OpKind::ConstRefNull, true)
+            .unwrap();
+        graph.push_op_var(
+            check,
+            OpKind::FieldWrite {
+                base: p.clone(),
+                field: FieldDescriptor::new("indexes", Some("rordereddict::RDict".into())),
+                value: LinkArg::Value(indexes.clone()),
+                ty: ValueType::Ref(None),
+            },
+            false,
+        );
+        let fail = graph.create_block();
+        let fallback = graph
+            .push_op_var(
+                fail,
+                OpKind::Call {
+                    target: CallTarget::FunctionPath {
+                        segments: vec![
+                            crate::runtime_names::crates::OBJECT.into(),
+                            "lltype".into(),
+                            "malloc_raw".into(),
+                        ],
+                        resolved_path: None,
+                        generic_rust_args: Vec::new(),
+                        fun_decl_id: None,
+                        specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
+                    },
+                    args: crate::model::call_args(vec![indexes]),
+                    result_ty: ValueType::Ref(Some(
+                        "rordereddict::RDict<i64,*mut PyObject,BuildHasherDefault<IntKeyHasher>>"
+                            .into(),
+                    )),
+                },
+                true,
+            )
+            .unwrap();
+        let (join, join_args) = graph.create_block_with_arg_vars(1);
+        graph.set_goto(entry, check, vec![raw]);
+        graph.set_goto(check, join, vec![p]);
+        graph.set_goto(fail, join, vec![fallback]);
+        graph.set_return(join, Some(join_args[0].clone()));
+        let attrs = std::collections::HashMap::from([(
+            "rordereddict::RDict".to_string(),
+            vec![
+                ("indexes".to_string(), ValueType::Ref(None)),
+                ("entries".to_string(), ValueType::Ref(None)),
+            ],
+        )]);
+        let hints = std::collections::HashMap::from([(
+            "young_nonmoving::alloc_raw".to_string(),
+            vec!["llop:malloc".to_string()],
+        )]);
+        let fused = fuse_boxing_alloc_with(
+            &mut graph,
+            &attrs,
+            &|_, _| InlineFieldShape::NotInline,
+            &hints,
+        );
+        assert_eq!(fused, 1, "SSI-copy FieldWrites must identify STRUCT");
+        assert!(
+            graph.block(entry).operations.iter().any(|op| {
+                matches!(&op.kind, OpKind::New { owner, .. } if owner == "rordereddict::RDict")
+            }),
+            "headerless dicttable is rewrite_op_malloc `new`"
+        );
+        assert!(
+            graph
+                .block(check)
+                .operations
+                .iter()
+                .any(|op| { matches!(&op.kind, OpKind::ConstBool(true)) }),
+            "bool of the SSI copy of a fresh New must fold to ConstBool(true)"
+        );
+        assert!(
+            !graph.blocks.iter().any(|block| {
+                block.operations.iter().any(|op| {
+                    matches!(
+                        &op.kind,
+                        OpKind::UnaryOp { op, .. } if op == "ptr_nonzero" || op == "bool"
+                    )
+                })
+            }),
+            "the nullness guard must not remain on the SSI copy"
         );
     }
 

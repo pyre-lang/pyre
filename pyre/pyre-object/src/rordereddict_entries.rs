@@ -60,40 +60,128 @@ impl<K, V> crate::lltype::GcType for GcEntries<K, V> {
 
 /// Byte offsets of the GC references inside one value of `Self`
 /// (`gctypelayout` `varofstoptrs` contribution).
-pub trait GcRefOffsets {
+pub trait GcRefOffsets: Copy {
     const GC_REF_OFFSETS: &'static [usize];
+    /// Scalar form of `GC_REF_OFFSETS` emptiness matching
+    /// `FrameworkGCTransformer.transform_generic_set` in translated code.
+    const NEEDS_WRITE_BARRIER: bool;
+
+    /// The type's GC word (`offsets_to_gc_pointers` has at most one), or null
+    /// when it has none. Pinned at a fixed root slot across a collecting call.
+    ///
+    /// `llmemory.GCREF` (`cast_opaque_ptr`): a key's word is an instance or a
+    /// low-level string, so the common type is the opaque one.
+    fn gc_word(self) -> crate::gc_hook::GCREF;
+    /// `self` with its GC word replaced by the (possibly forwarded) `word`;
+    /// `self` unchanged without one.
+    fn with_gc_word(self, word: crate::gc_hook::GCREF) -> Self;
 }
 
 impl GcRefOffsets for crate::pyobject::PyObjectRef {
     const GC_REF_OFFSETS: &'static [usize] = &[0];
+    const NEEDS_WRITE_BARRIER: bool = true;
+
+    fn gc_word(self) -> crate::gc_hook::GCREF {
+        self as crate::gc_hook::GCREF
+    }
+
+    fn with_gc_word(self, word: crate::gc_hook::GCREF) -> Self {
+        word as crate::pyobject::PyObjectRef
+    }
 }
 
 impl GcRefOffsets for crate::dictmultiobject::ObjectKey {
     const GC_REF_OFFSETS: &'static [usize] = &[0];
+    const NEEDS_WRITE_BARRIER: bool = true;
+
+    fn gc_word(self) -> crate::gc_hook::GCREF {
+        self.0 as crate::gc_hook::GCREF
+    }
+
+    fn with_gc_word(self, word: crate::gc_hook::GCREF) -> Self {
+        crate::dictmultiobject::ObjectKey(word as crate::pyobject::PyObjectRef)
+    }
 }
 
 impl GcRefOffsets for crate::identitydict::IdentityKey {
     const GC_REF_OFFSETS: &'static [usize] = &[0];
+    const NEEDS_WRITE_BARRIER: bool = true;
+
+    fn gc_word(self) -> crate::gc_hook::GCREF {
+        self.0 as crate::gc_hook::GCREF
+    }
+
+    fn with_gc_word(self, word: crate::gc_hook::GCREF) -> Self {
+        crate::identitydict::IdentityKey(word as crate::pyobject::PyObjectRef)
+    }
 }
 
 impl GcRefOffsets for crate::dictmultiobject::BytesKey {
     const GC_REF_OFFSETS: &'static [usize] = &[0];
+    const NEEDS_WRITE_BARRIER: bool = true;
+
+    fn gc_word(self) -> crate::gc_hook::GCREF {
+        self.0 as crate::gc_hook::GCREF
+    }
+
+    fn with_gc_word(self, word: crate::gc_hook::GCREF) -> Self {
+        crate::dictmultiobject::BytesKey(word as *mut crate::bytesobject::BytesBlock)
+    }
 }
 
 impl GcRefOffsets for crate::celldict::StrKey {
     const GC_REF_OFFSETS: &'static [usize] = &[0];
+    const NEEDS_WRITE_BARRIER: bool = true;
+
+    fn gc_word(self) -> crate::gc_hook::GCREF {
+        self.0 as crate::gc_hook::GCREF
+    }
+
+    fn with_gc_word(self, word: crate::gc_hook::GCREF) -> Self {
+        crate::celldict::StrKey(word as *mut crate::unicodeobject::Utf8Str)
+    }
 }
 
 impl GcRefOffsets for i64 {
     const GC_REF_OFFSETS: &'static [usize] = &[];
+    const NEEDS_WRITE_BARRIER: bool = false;
+
+    fn gc_word(self) -> crate::gc_hook::GCREF {
+        std::ptr::null_mut()
+    }
+
+    fn with_gc_word(self, word: crate::gc_hook::GCREF) -> Self {
+        let _ = word;
+        self
+    }
 }
 
 impl GcRefOffsets for u64 {
     const GC_REF_OFFSETS: &'static [usize] = &[];
+    const NEEDS_WRITE_BARRIER: bool = false;
+
+    fn gc_word(self) -> crate::gc_hook::GCREF {
+        std::ptr::null_mut()
+    }
+
+    fn with_gc_word(self, word: crate::gc_hook::GCREF) -> Self {
+        let _ = word;
+        self
+    }
 }
 
 impl GcRefOffsets for () {
     const GC_REF_OFFSETS: &'static [usize] = &[];
+    const NEEDS_WRITE_BARRIER: bool = false;
+
+    fn gc_word(self) -> crate::gc_hook::GCREF {
+        std::ptr::null_mut()
+    }
+
+    fn with_gc_word(self, word: crate::gc_hook::GCREF) -> Self {
+        let _ = word;
+        self
+    }
 }
 
 /// Per-`(K, V)` GC type id of [`GcEntries`].
@@ -292,8 +380,9 @@ where
 /// `get_ll_dict` `entryfields` order (`key`, `f_valid`, `value`, `f_hash`).
 /// A GC pointer field is `framework.py` `var_needs_set_transform` /
 /// `var_needsgc` then `transform_generic_set` / `_set_into_gc_array_part`:
-/// `write_barrier_from_array` then the store. [`GcRefOffsets`] empty means
-/// the field is not a GC pointer, so that instantiation has no barrier.
+/// `write_barrier_from_array` then the store. A false
+/// [`GcRefOffsets::NEEDS_WRITE_BARRIER`] means the field is not a GC pointer,
+/// so that instantiation has no barrier.
 /// `CopyStructEntry` inlines those ops into the caller.
 #[inline(always)]
 unsafe fn copy_struct_item<K: Copy + GcRefOffsets, V: Copy + GcRefOffsets>(
@@ -305,14 +394,14 @@ unsafe fn copy_struct_item<K: Copy + GcRefOffsets, V: Copy + GcRefOffsets>(
     let src = entries_item_ptr(source);
     let dst = entries_item_ptr(dest);
     unsafe {
-        if !K::GC_REF_OFFSETS.is_empty()
+        if K::NEEDS_WRITE_BARRIER
             && crate::gc_hook::try_gc_owns_object(dest as crate::gc_hook::GCREF)
         {
             majit_gc::gc_write_barrier_from_array(majit_ir::GcRef(dest as usize), di);
         }
         (*dst.add(di)).key = (*src.add(si)).key;
         (*dst.add(di)).f_valid = (*src.add(si)).f_valid;
-        if !V::GC_REF_OFFSETS.is_empty()
+        if V::NEEDS_WRITE_BARRIER
             && crate::gc_hook::try_gc_owns_object(dest as crate::gc_hook::GCREF)
         {
             majit_gc::gc_write_barrier_from_array(majit_ir::GcRef(dest as usize), di);

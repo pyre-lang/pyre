@@ -1130,22 +1130,22 @@ fn int_array_as_slice_does_not_stamp_pair_slice_token() {
 }
 
 #[test]
-fn set_strategy_add_key_ptr_returns_gcref() {
+fn set_strategy_remove_key_ptr_returns_gcref() {
     let llbc = Llbc::load(OBJECT_LLBC).expect("pyre-object.ullbc is already extracted");
-    let graph = lower_function(&llbc, "setobject::set_strategy_add_key_ptr")
-        .expect("lower set_strategy_add_key_ptr");
+    let graph = lower_function(&llbc, "setobject::set_strategy_remove_key_ptr")
+        .expect("lower set_strategy_remove_key_ptr");
     let ret = returned_var(&graph);
     let ty = match defining_op(&graph, &ret) {
         Some(OpKind::Call { result_ty, .. }) => result_ty,
         Some(OpKind::Input { ty, .. }) => ty,
         other => panic!(
-            "set_strategy_add_key_ptr must return a GCREF word, got {other:?} in {}",
+            "set_strategy_remove_key_ptr must return a GCREF word, got {other:?} in {}",
             graph.name
         ),
     };
     assert!(
         matches!(ty, ValueType::Ref(_)),
-        "SetStrategy.add residual is GCREF (`llmemory.GCREF`), got {ty:?} in {}",
+        "SetStrategy.remove residual is GCREF (`llmemory.GCREF`), got {ty:?} in {}",
         graph.name
     );
 }

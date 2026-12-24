@@ -1023,7 +1023,7 @@ pub const COMPARES_BY_IDENTITY_NO: u8 = 2;
 /// `typeobject.py W_TypeObject.compares_by_identity` —
 /// status reader.  Returns the cached value directly without
 /// recomputation; callers that need the fresh value invoke the
-/// `dict_eq_hook::COMPARES_BY_IDENTITY_HOOK` trampoline which
+/// `dict_eq_hook::try_compares_by_identity` helper which
 /// forwards to pyre-interpreter for the MRO walk.
 ///
 /// # Safety

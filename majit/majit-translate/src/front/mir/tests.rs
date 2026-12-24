@@ -4341,6 +4341,64 @@ fn copy_struct_item_of_str_key_payload_field_is_interior_field_write_of_key() {
     );
 }
 
+/// A one-argument Regular call whose callee path ends
+/// `gc_hook::gc_store_write_barrier` is erased at source translation
+/// (`is_source_write_barrier_call`). Jitcode is produced before the GC
+/// transform, so the call does not survive; the backend rewrite inserts
+/// `COND_CALL_GC_WB` in front of the following store.
+#[test]
+fn gc_store_write_barrier_call_is_erased_from_the_graph() {
+    let ptr_ty = serde_json::json!({
+        "RawPtr": [{"Scalar": {"Integer": {"Unsigned": "U8"}}}, "Mut"]
+    });
+    let unit = serde_json::json!({"Adt": {
+        "id": 0,
+        "builtin": "Tuple",
+        "generics": {"regions": [], "types": [], "const_generics": [], "trait_refs": []}
+    }});
+    let llbc = std_extern_call_fixture(
+        "call_gc_store_write_barrier",
+        &["pyre_object", "gc_hook", "gc_store_write_barrier"],
+        &[ptr_ty],
+        unit,
+    );
+    let graph = crate::test_support::lower_function(&llbc, "call_gc_store_write_barrier")
+        .expect("lower gc_store_write_barrier caller");
+    assert!(
+        !calls_leaf(&graph, "gc_store_write_barrier"),
+        "gc_store_write_barrier call was not erased\n{}",
+        graph.dump()
+    );
+}
+
+/// A one-argument Regular call whose callee leaf is
+/// `gc_store_write_barrier` but whose host path is not
+/// `pyre_object::gc_hook::gc_store_write_barrier` keeps its call.
+#[test]
+fn same_named_gc_store_write_barrier_elsewhere_keeps_its_call() {
+    let ptr_ty = serde_json::json!({
+        "RawPtr": [{"Scalar": {"Integer": {"Unsigned": "U8"}}}, "Mut"]
+    });
+    let unit = serde_json::json!({"Adt": {
+        "id": 0,
+        "builtin": "Tuple",
+        "generics": {"regions": [], "types": [], "const_generics": [], "trait_refs": []}
+    }});
+    let llbc = std_extern_call_fixture(
+        "call_gc_store_write_barrier",
+        &["fixture", "other", "gc_store_write_barrier"],
+        &[ptr_ty],
+        unit,
+    );
+    let graph = crate::test_support::lower_function(&llbc, "call_gc_store_write_barrier")
+        .expect("lower gc_store_write_barrier caller");
+    assert!(
+        calls_leaf(&graph, "gc_store_write_barrier"),
+        "same-named gc_store_write_barrier elsewhere was erased\n{}",
+        graph.dump()
+    );
+}
+
 /// `write_cell`'s in-place `ObjectMutableCell` arm is
 /// `try_gc_write_barrier_prebuilt(cell); cell.w_value = w_value`. It does
 /// not call `try_gc_owns_object` itself. jtransform
@@ -5655,6 +5713,85 @@ fn f1_tuple_u8_slice_ctor_is_data_and_len() {
         "Tuple<&[u8]> field is not one two-word FieldWrite; graph={}",
         graph.dump()
     );
+}
+
+/// `newtuple` takes every item (`rtuple.py` `TupleRepr.newtuple`): an item
+/// whose class has no fields is still written, a `()` item is not.
+#[test]
+fn tuple_ctor_writes_an_empty_class_item() {
+    let marker_decl = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "Marker"], true),
+        "kind": {"Struct": []},
+        "layout": [{
+            "key": "fixture-target",
+            "value": {
+                "size": 0,
+                "align": 1,
+                "variant_layouts": [{"field_offsets": []}],
+                "repr": {"repr_algo": "Rust", "transparent": false}
+            }
+        }]
+    });
+    let marker = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": window_empty_generics()}
+    });
+    let unit = serde_json::json!({
+        "Adt": {"builtin": "Tuple", "generics": window_empty_generics()}
+    });
+    let tuple_ty = serde_json::json!({
+        "Adt": {
+            "builtin": "Tuple",
+            "generics": {
+                "regions": [],
+                "types": [marker.clone(), unit.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "empty_class_tuple"], true),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [marker.clone(), unit.clone()],
+            "output": tuple_ty.clone()
+        },
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 2, "locals": [
+                window_local(0, &tuple_ty),
+                window_local(1, &marker),
+                window_local(2, &unit)
+            ]},
+            "body": [{
+                "statements": [{
+                    "span": window_span(),
+                    "kind": {"Assign": [
+                        window_place(serde_json::json!({"Local": 0}), &tuple_ty),
+                        {"Aggregate": ["Tuple", [
+                            {"Read": window_place(serde_json::json!({"Local": 1}), &marker)},
+                            {"Read": window_place(serde_json::json!({"Local": 2}), &unit)}
+                        ]]}
+                    ]}
+                }],
+                "kind": "Regular",
+                "terminator": {"span": window_span(), "kind": "Return"}
+            }]
+        }}
+    });
+    let llbc = window_llbc(vec![marker_decl], vec![caller]);
+    let graph = crate::test_support::lower_function(&llbc, "empty_class_tuple")
+        .expect("lower (Marker, ()) ctor");
+    let written: Vec<String> = window_graph_ops(&graph)
+        .iter()
+        .filter_map(|op| match &op.kind {
+            crate::model::OpKind::FieldWrite { field, .. } => Some(field.name.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(written, ["__pos_0"], "graph={}", graph.dump());
 }
 
 /// `&T` for a TypeVar is one pointer word. TypeVar is not an unsized
@@ -20405,10 +20542,10 @@ fn new_descr_class_niladic_call_once_tupled_args_is_void() {
     }
 }
 
-/// `SetStrategy::{add,remove,has_key}` Dynamic rewrite targets the word
+/// The `SetStrategy::{remove,has_key}` Dynamic rewrite targets the word
 /// trampoline, except when that trampoline's own body is being lowered.
 #[test]
-fn set_strategy_add_dynamic_does_not_rewrite_the_trampoline_to_itself() {
+fn set_strategy_remove_dynamic_does_not_rewrite_the_trampoline_to_itself() {
     use crate::model::{CallTarget, OpKind};
 
     let span = serde_json::json!({"data": {
@@ -20457,7 +20594,7 @@ fn set_strategy_add_dynamic_does_not_rewrite_the_trampoline_to_itself() {
         "def_id": 1,
         "item_meta": meta(&["fixture", "SetStrategy", "{vtable}"]),
         "kind": {"Struct": [{
-            "name": "method_add",
+            "name": "method_remove",
             "ty": fn_ptr,
             "attr_info": field_attr
         }]}
@@ -20564,22 +20701,22 @@ fn set_strategy_add_dynamic_does_not_rewrite_the_trampoline_to_itself() {
             "crate_name": "pyre_object",
             "type_decls": [holder, vtable],
             "fun_decls": [
-                fun_decl(0, &["pyre_object", "setobject", "set_strategy_add_key_ptr"]),
-                fun_decl(1, &["pyre_object", "setobject", "call_add"])
+                fun_decl(0, &["pyre_object", "setobject", "set_strategy_remove_key_ptr"]),
+                fun_decl(1, &["pyre_object", "setobject", "call_remove"])
             ],
             "global_decls": [],
             "trait_decls": [{
                 "def_id": 0,
                 "item_meta": meta(&["fixture", "SetStrategy"]),
-                "methods": [{"skip_binder": {"name": "add"}}]
+                "methods": [{"skip_binder": {"name": "remove"}}]
             }],
             "trait_impls": []
         }
     });
     let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
 
-    let trampoline = super::lower_function(&llbc, "set_strategy_add_key_ptr")
-        .expect("lower set_strategy_add_key_ptr");
+    let trampoline = super::lower_function(&llbc, "set_strategy_remove_key_ptr")
+        .expect("lower set_strategy_remove_key_ptr");
     let trampoline_indirect: Vec<_> = trampoline
         .blocks
         .iter()
@@ -20597,7 +20734,7 @@ fn set_strategy_add_dynamic_does_not_rewrite_the_trampoline_to_itself() {
         trampoline_indirect,
         vec![crate::model::IndirectFamilyKey::dyn_trait(
             "SetStrategy",
-            "add"
+            "remove"
         )],
         "trampoline body keeps unknown-graph IndirectCall: {trampoline_indirect:?}"
     );
@@ -20609,7 +20746,7 @@ fn set_strategy_add_dynamic_does_not_rewrite_the_trampoline_to_itself() {
             OpKind::Call {
                 target: CallTarget::FunctionPath { segments, .. },
                 ..
-            } => segments.as_slice() == ["pyre_object", "setobject", "set_strategy_add_key_ptr"],
+            } => segments.as_slice() == ["pyre_object", "setobject", "set_strategy_remove_key_ptr"],
             _ => false,
         })
         .collect();
@@ -20618,7 +20755,7 @@ fn set_strategy_add_dynamic_does_not_rewrite_the_trampoline_to_itself() {
         "trampoline must not Call itself: {trampoline_self_calls:?}"
     );
 
-    let caller = super::lower_function(&llbc, "call_add").expect("lower call_add");
+    let caller = super::lower_function(&llbc, "call_remove").expect("lower call_remove");
     let caller_rewrites: Vec<_> = caller
         .blocks
         .iter()
@@ -20628,7 +20765,7 @@ fn set_strategy_add_dynamic_does_not_rewrite_the_trampoline_to_itself() {
                 target: CallTarget::FunctionPath { segments, .. },
                 ..
             } if segments.as_slice()
-                == ["pyre_object", "setobject", "set_strategy_add_key_ptr"] =>
+                == ["pyre_object", "setobject", "set_strategy_remove_key_ptr"] =>
             {
                 Some(segments.clone())
             }
@@ -25418,6 +25555,88 @@ fn raw_ptr_is_null_of_gcref_is_bool_of_a_gcref_operand() {
     assert!(
         bool_operand_is_gcref,
         "*mut GCREFOpaque is_null bool operand must be GCREF; ops={ops:?}"
+    );
+}
+
+/// `<*mut TypedItemsBlock>::is_null` intern is SomePtr(GcArray)
+/// (`llannotation.py` `lltype_to_annotation`). `SomePtr.can_be_none` is
+/// False, so `is_(p, None)` folds (`binaryop.py` `is__default`) and
+/// `transform.py` `transform_dead_code` cuts the null arm of
+/// `ll_dict_lookup_store_orig`. Keep `eq(bool(p), False)`
+/// (`SomePtr.bool` / `PtrRepr.rtype_bool`).
+#[test]
+fn raw_ptr_is_null_of_typed_items_block_lowers_to_bool() {
+    let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
+    let u64_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U64"}}});
+    let items_ty = serde_json::json!({"Array": [u64_ty, [
+        {"Integer": {"Unsigned": ["Usize", "0"]}},
+        {"Scalar": {"Integer": {"Unsigned": "Usize"}}}
+    ], null]});
+    let block_adt = named_adt(0, vec![]);
+    let block_ptr = serde_json::json!({"RawPtr": [block_adt, "Mut"]});
+    let graph = lower_raw_ptr_is_null_gc(
+        block_ptr,
+        vec![type_decl_struct(
+            0,
+            &["lltypesystem", "rlist", "TypedItemsBlock"],
+            vec![
+                struct_field_json("capacity", usize_ty),
+                struct_field_json("items", items_ty),
+            ],
+        )],
+        true,
+    );
+    let ops = graph_ops(&graph);
+    assert!(
+        is_null_bool_form(&ops),
+        "*mut TypedItemsBlock is_null must be eq(bool(p), False); ops={ops:?}"
+    );
+    assert!(
+        !is_null_is_none_form(&ops),
+        "*mut TypedItemsBlock is_null must not be is_(p, None); ops={ops:?}"
+    );
+}
+
+/// An object-item wrapper interns as the `FixedSizeListRepr` list, which
+/// can be None, so `is_null` is `is_(p, None)` (`rnone.py` `rtype_is_None`).
+#[test]
+fn raw_ptr_is_null_of_object_items_block_lowers_to_is_none() {
+    let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
+    let obj_adt = named_adt(1, vec![]);
+    let obj_ptr = serde_json::json!({"RawPtr": [obj_adt, "Mut"]});
+    let items_ty = serde_json::json!({"Array": [obj_ptr, [
+        {"Integer": {"Unsigned": ["Usize", "0"]}},
+        {"Scalar": {"Integer": {"Unsigned": "Usize"}}}
+    ], null]});
+    let block_adt = named_adt(0, vec![]);
+    let block_ptr = serde_json::json!({"RawPtr": [block_adt, "Mut"]});
+    let graph = lower_raw_ptr_is_null_gc(
+        block_ptr,
+        vec![
+            type_decl_struct(
+                0,
+                &["pyre_object", "object_array", "ItemsBlock"],
+                vec![
+                    struct_field_json("capacity", usize_ty.clone()),
+                    struct_field_json("items", items_ty),
+                ],
+            ),
+            type_decl_struct(
+                1,
+                &["pyobject", "PyObject"],
+                vec![struct_field_json("ob_type", usize_ty)],
+            ),
+        ],
+        true,
+    );
+    let ops = graph_ops(&graph);
+    assert!(
+        is_null_is_none_form(&ops),
+        "*mut ItemsBlock is_null must stay is_(p, None); ops={ops:?}"
+    );
+    assert!(
+        !is_null_bool_form(&ops),
+        "*mut ItemsBlock is_null must not be bool; ops={ops:?}"
     );
 }
 
@@ -45217,7 +45436,7 @@ fn array_ty_node(elem: serde_json::Value, len: serde_json::Value) -> serde_json:
     serde_json::json!({"Array": [elem, len, null]})
 }
 
-fn gctype_impl_row(self_id: u64) -> serde_json::Value {
+pub(in crate::front::mir) fn gctype_impl_row(self_id: u64) -> serde_json::Value {
     serde_json::json!({
         "impl_trait": {
             "id": 0,
@@ -45233,7 +45452,7 @@ fn gctype_impl_row(self_id: u64) -> serde_json::Value {
     })
 }
 
-fn gctype_trait_decl() -> serde_json::Value {
+pub(in crate::front::mir) fn gctype_trait_decl() -> serde_json::Value {
     serde_json::json!({
         "def_id": 0,
         "item_meta": item_meta_json(&["majit_gc", "header", "GcType"], "", false)
@@ -46162,6 +46381,17 @@ pub(in crate::front::mir) fn llbc_with_types_funs_globals(
     funs: Vec<serde_json::Value>,
     globals: Vec<serde_json::Value>,
 ) -> Llbc {
+    llbc_with_types_funs_globals_traits(crate_name, types, funs, globals, vec![], vec![])
+}
+
+pub(in crate::front::mir) fn llbc_with_types_funs_globals_traits(
+    crate_name: &str,
+    types: Vec<serde_json::Value>,
+    funs: Vec<serde_json::Value>,
+    globals: Vec<serde_json::Value>,
+    trait_decls: Vec<serde_json::Value>,
+    trait_impls: Vec<serde_json::Value>,
+) -> Llbc {
     let file = serde_json::json!({
         "charon_version": "0.1.201",
         "has_errors": false,
@@ -46170,8 +46400,8 @@ pub(in crate::front::mir) fn llbc_with_types_funs_globals(
             "type_decls": types,
             "fun_decls": funs,
             "global_decls": globals,
-            "trait_decls": [],
-            "trait_impls": []
+            "trait_decls": trait_decls,
+            "trait_impls": trait_impls
         }
     });
     Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses")
@@ -53039,6 +53269,10 @@ fn popvalue_py_null_narrows_to_nullable_instance() {
 /// `call_method`'s `Result<Option<PyObjectRef>, PyError>::Ok.__pos_0`
 /// is the niche pointer. The read must narrow to nullable `PyObject`
 /// before it merges with the `PY_NULL` arm.
+///
+/// `long_mod`'s `Result<*mut RBigInt, RBigIntError>::Ok.__pos_0` is a
+/// registered GC payload of a different class: the narrow is `RBigInt`,
+/// never `PyObject` (`LowLevelOpList.convertvar`).
 #[test]
 #[ignore]
 fn call_method_ok_payload_narrows_to_the_instance_class() {
@@ -53067,6 +53301,43 @@ fn call_method_ok_payload_narrows_to_the_instance_class() {
     assert!(
         narrowed,
         "call_method Ok payload read must be followed by a PyObject narrow"
+    );
+
+    let long_mod = crate::test_support::lower_function(
+        llbc,
+        "pyre_interpreter::objspace::descroperation::long_mod",
+    )
+    .expect("lower long_mod");
+    let mut rbigint_ok_casts = Vec::new();
+    for block in &long_mod.blocks {
+        for ops in block.operations.windows(2) {
+            let OpKind::FieldRead { field, .. } = &ops[0].kind else {
+                continue;
+            };
+            if field.name != "__pos_0" {
+                continue;
+            }
+            let Some(owner) = field.owner_root.as_deref() else {
+                continue;
+            };
+            if !(owner.contains("Result") && owner.contains("RBigInt")) {
+                continue;
+            }
+            let root = crate::model::cast_instance_root(&ops[1].kind);
+            assert_ne!(
+                root,
+                Some(super::W_ROOT_CLASS_ROOT),
+                "Result<*mut RBigInt, _>::Ok.__pos_0 must not narrow to PyObject; owner={owner}"
+            );
+            rbigint_ok_casts.push(root.map(str::to_string));
+        }
+    }
+    assert!(
+        rbigint_ok_casts.iter().any(|root| {
+            root.as_deref()
+                .is_some_and(|root| root.contains("RBigInt") && !root.contains("Error"))
+        }),
+        "long_mod Ok payload read must be followed by an RBigInt narrow; casts={rbigint_ok_casts:?}"
     );
 }
 
@@ -54332,6 +54603,256 @@ fn named_const_gc_pointee_null_is_not_folded_here() {
         has_nullary_path_leaf(&ops, "G"),
         "GC-pointee const must stay residual; graph={}",
         graph.dump()
+    );
+}
+
+/// `null_mut` of a scanned GcArray ITEM is `lltype.nullptr` of the
+/// same GC wrapper used by `rptr.py` `InteriorPtrRepr.lowleveltype`.
+#[test]
+fn null_mut_of_gcarray_item_uses_interior_repr() {
+    use crate::model::{CallTarget, OpKind, ValueType};
+    let dest = interior_raw_mut(named_adt(0, vec![]));
+    let array_len = serde_json::json!([
+        {"Integer": {"Unsigned": ["Usize", "0"]}},
+        {"Scalar": {"Integer": {"Unsigned": "Usize"}}}
+    ]);
+    let caller = interior_caller(
+        "null_voidp",
+        0,
+        vec![],
+        dest.clone(),
+        vec![interior_local(0, None, &dest)],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call(1, vec![], interior_place(0, &dest), 2, 1),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(vec![], interior_return()),
+        ],
+    );
+    let null_mut = interior_opaque(1, &["std", "ptr", "null_mut"], vec![], dest.clone());
+    let llbc = llbc_with_declared_gc(
+        "fixture",
+        vec![
+            type_decl_struct(
+                0,
+                &["fixture", "Cell"],
+                vec![serde_json::json!({
+                    "name": "payload",
+                    "ty": {"Scalar": {"Integer": {"Signed": "I64"}}},
+                    "attr_info": null
+                })],
+            ),
+            type_decl_struct(
+                1,
+                &["fixture", "GcCells"],
+                vec![
+                    serde_json::json!({
+                        "name": "length",
+                        "ty": {"Scalar": {"Integer": {"Unsigned": "Usize"}}},
+                        "attr_info": null
+                    }),
+                    serde_json::json!({
+                        "name": "items",
+                        "ty": {"Array": [named_adt(0, vec![]), array_len, null]},
+                        "attr_info": null
+                    }),
+                ],
+            ),
+        ],
+        vec![caller, null_mut],
+        &[1],
+    );
+    let graph = lower_harvested(&llbc, "null_voidp");
+    let ops: Vec<_> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .collect();
+    assert!(
+        ops.iter().all(|op| {
+            !matches!(
+                &op.kind,
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } if segments.as_slice() == ["core", "ptr", "null_mut"]
+                    || segments.as_slice() == ["std", "ptr", "null_mut"]
+                    || segments.as_slice() == ["core", "ptr", "null"]
+                    || segments.as_slice() == ["std", "ptr", "null"]
+            )
+        }),
+        "GC null_mut leftover; ops={ops:?}"
+    );
+    assert!(
+        ops.iter().any(|op| match &op.kind {
+            OpKind::Call { result_ty, .. } =>
+                matches!(result_ty, ValueType::Ref(_))
+                    && op
+                        .result
+                        .as_ref()
+                        .is_some_and(|v| crate::model::FunctionGraph::concretetype_of(v)
+                            == crate::model::ConcreteType::GcRef),
+            _ => false,
+        }),
+        "null of scanned Cell has the GC Interior TYPE; ops={ops:?}"
+    );
+}
+
+/// An address into a scanned `GcArray` carries its parent and item index.
+/// `rptr.py` `InteriorPtrRepr` and `lltype.py`
+/// `Ptr._interior_ptr_type_with_index` represent it as `GcStruct("Interior")`.
+#[test]
+fn gcarray_item_addr_of_items_cast_is_interior_pointer() {
+    use crate::codewriter::flatten::{FlatOp, flatten_graph};
+    use crate::codewriter::type_state::ConcreteType;
+    use crate::model::OpKind;
+
+    let i64_ty = interior_i64();
+    let usize_ty = interior_usize();
+    let cell = interior_adt(0);
+    let header = interior_adt(1);
+    let items_ty = serde_json::json!({
+        "Array": [
+            cell.clone(),
+            [
+                {"Integer": {"Unsigned": ["Usize", "0"]}},
+                {"Scalar": {"Integer": {"Unsigned": "Usize"}}}
+            ],
+            null
+        ]
+    });
+    let header_ptr = interior_raw_mut(header.clone());
+    let cell_ptr = interior_raw_mut(cell.clone());
+    let items_ptr = interior_raw_mut(items_ty.clone());
+    let cell_decl = interior_struct(
+        0,
+        &["fixture", "Cell"],
+        &[("payload", i64_ty)],
+        8,
+        &[0],
+        false,
+    );
+    let header_decl = interior_struct(
+        1,
+        &["fixture", "GcCells"],
+        &[("length", usize_ty), ("items", items_ty.clone())],
+        8,
+        &[0, 8],
+        false,
+    );
+    let caller = interior_caller(
+        "cell_items_ptr",
+        1,
+        vec![header_ptr.clone()],
+        cell_ptr.clone(),
+        vec![
+            interior_local(0, None, &cell_ptr),
+            interior_local(1, Some("header"), &header_ptr),
+            interior_local(2, Some("items"), &items_ptr),
+        ],
+        vec![
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(2, &items_ptr),
+                    serde_json::json!({
+                        "RawPtr": {
+                            "place": interior_field(1, &header_ptr, &header, &items_ty, 1),
+                            "kind": "Mut",
+                            "ptr_metadata": null
+                        }
+                    }),
+                )],
+                interior_call(
+                    1,
+                    vec![interior_copy(interior_place(2, &items_ptr))],
+                    interior_place(0, &cell_ptr),
+                    2,
+                    1,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(vec![], interior_return()),
+        ],
+    );
+    let cast = interior_opaque(
+        1,
+        &["core", "ptr", "mut_ptr", "<Impl>", "cast"],
+        vec![items_ptr],
+        cell_ptr,
+    );
+    let llbc = llbc_with_types_traits(
+        "fixture",
+        vec![cell_decl, header_decl],
+        vec![caller, cast],
+        vec![gctype_trait_decl()],
+        vec![gctype_impl_row(1)],
+    );
+    let graph = lower_harvested(&llbc, "cell_items_ptr");
+    assert_eq!(
+        graph.residual_return_type.as_deref(),
+        Some("ref"),
+        "FUNC.RESULT must carry InteriorPtrRepr's GC wrapper"
+    );
+    assert!(
+        graph.return_class_root.is_none(),
+        "Interior's parent ARRAY determines its repr, not the raw ITEM class"
+    );
+    let ops = graph_ops(&graph);
+    assert!(
+        ops.iter()
+            .any(|op| matches!(&op.kind, OpKind::New { owner, .. } if owner == "Interior")),
+        "a scanned array item keeps its parent alive; ops={ops:?}"
+    );
+    for name in ["ptr", "index"] {
+        assert!(
+            ops.iter()
+                .any(|op| matches!(&op.kind, OpKind::FieldWrite { field, .. }
+                if field.owner_root.as_deref() == Some("Interior") && field.name == name)),
+            "Interior.{name} must be initialized; ops={ops:?}"
+        );
+    }
+    assert!(
+        ops.iter().any(|op| matches!(&op.kind, OpKind::ConstInt(0))),
+        "direct_arrayitems starts at item index zero; ops={ops:?}"
+    );
+    assert!(
+        !ops.iter().any(|op| op_boxes_interior_address(op)),
+        "a scanned array item must not become a raw address; ops={ops:?}"
+    );
+    let ret = graph
+        .block(graph.returnblock)
+        .inputargs
+        .first()
+        .expect("returnblock inputarg");
+    let ret_ct = crate::model::FunctionGraph::concretetype_of(ret);
+    assert_eq!(
+        ret_ct,
+        ConcreteType::GcRef,
+        "Interior return is GC-traced; ops={ops:?}"
+    );
+    let mut transformed = crate::jtransform::transform_graph(
+        &graph,
+        &crate::jtransform::GraphTransformConfig::default(),
+    )
+    .graph;
+    crate::regalloc::augment_canonical_exceptblock_on_graph(&mut transformed);
+    let mut regallocs = crate::regalloc::perform_all_register_allocations(&transformed);
+    let flat = flatten_graph(&transformed, &mut regallocs);
+    assert!(
+        flat.insns
+            .iter()
+            .any(|op| matches!(op, FlatOp::RefReturn(_))),
+        "flatten emits ref_return, insns={:?}",
+        flat.insns
+    );
+    assert!(
+        flat.insns
+            .iter()
+            .all(|op| !matches!(op, FlatOp::IntReturn(_))),
+        "flatten must not emit int_return, insns={:?}",
+        flat.insns
     );
 }
 
@@ -73401,8 +73922,8 @@ fn diamond_threaded_words(
 }
 
 /// `PyError(ptr)` is the payload pointer. Construction peels to that
-/// word; `retag_error_carrier` recasts once to the handle class
-/// (`error::PyError`). No FieldWrite / synthetic ctor / malloc of
+/// word; `retag_error_carrier` recasts once to the carrier's inner
+/// class (`PyErrorObject`). No FieldWrite / synthetic ctor / malloc of
 /// `__pos_0`.
 #[test]
 fn pyerror_ptr_ctor_emits_one_cast_instance() {
@@ -73519,8 +74040,8 @@ fn pyerror_ptr_ctor_emits_one_cast_instance() {
     );
     assert_eq!(
         roots,
-        ["error::PyError"],
-        "PyError(ptr) recasts the payload to the handle class; graph={}",
+        ["PyErrorObject"],
+        "PyError(ptr) recasts the payload to the inner class; graph={}",
         graph.dump()
     );
     assert!(
@@ -73575,6 +74096,7 @@ fn pyerror_input<'a>(graph: &'a FunctionGraph, name: &str) -> &'a Variable {
         .unwrap_or_else(|| panic!("Input {name}; graph={}", graph.dump()))
 }
 
+/// The retag target is the carrier's `Deref::Target` class.
 fn pyerror_retag_of<'a>(graph: &'a FunctionGraph, operand: &Variable) -> &'a Variable {
     graph
         .blocks
@@ -73582,7 +74104,7 @@ fn pyerror_retag_of<'a>(graph: &'a FunctionGraph, operand: &Variable) -> &'a Var
         .flat_map(|block| &block.operations)
         .find_map(|op| {
             crate::model::cast_instance_of(&op.kind, operand).and_then(|root| {
-                (root.rsplit("::").next() == Some("PyError")).then_some(op.result.as_ref())
+                (root.rsplit("::").next() == Some("PyErrorObject")).then_some(op.result.as_ref())
             })
         })
         .flatten()
@@ -75085,7 +75607,11 @@ fn class_dict_strategy_ref_has_no_process_wide_oncelock() {
                     (*id, serde_json::Value::clone(&reg.generics))
                 }
                 CallKind::Trait(payload) => {
-                    match crate::front::clause_spec::trait_impl_method(payload, llbc) {
+                    match crate::front::clause_spec::trait_impl_method(
+                        payload,
+                        Some(&reg.generics),
+                        llbc,
+                    ) {
                         Some((id, g)) => (id, g),
                         None => continue,
                     }
@@ -77101,6 +77627,69 @@ fn newdict_empty_dstorage_setfield_is_ref() {
     }
 }
 
+/// `RDict<K,V,S>.entries: *mut GcEntries<K,V>` with a concrete container
+/// substitutes the nested ADT args (`get_ll_dict` / `rewrite_op_getinteriorfield`).
+#[test]
+fn generic_nested_adt_field_substitutes_inner_type_args() {
+    let i64_ty = interior_i64();
+    let unit_ty = interior_unit_ty();
+    let field_ty = interior_raw_mut(serde_json::json!({
+        "Adt": {
+            "id": 1,
+            "generics": {
+                "regions": [],
+                "types": [
+                    {"TypeVar": {"Bound": [0, 0]}},
+                    {"TypeVar": {"Bound": [0, 1]}}
+                ],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    }));
+    let container = serde_json::json!({
+        "Adt": {
+            "id": 0,
+            "generics": {
+                "regions": [],
+                "types": [i64_ty.clone(), unit_ty.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let subst_llbc = empty_llbc();
+    let subst = super::tyref_subst_bound_typevar(
+        &TyRef::Other(field_ty.into()),
+        &TyRef::Other(container.into()),
+        &subst_llbc,
+    );
+    let node = super::tyref_node(&subst, &subst_llbc).expect("substituted field ty");
+    let pointee = node
+        .get("RawPtr")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|arr| arr.first())
+        .expect("substituted *mut GcEntries keeps RawPtr");
+    let adt = pointee
+        .get("Adt")
+        .and_then(serde_json::Value::as_object)
+        .expect("pointee is Adt");
+    assert_eq!(
+        adt.get("id").and_then(serde_json::Value::as_u64),
+        Some(1),
+        "pointee Adt id 1; node={node}"
+    );
+    let types = adt
+        .get("generics")
+        .and_then(|g| g.get("types"))
+        .expect("Adt generics.types");
+    assert_eq!(
+        types,
+        &serde_json::json!([i64_ty, unit_ty]),
+        "nested ADT type args are the container instantiation; node={node}"
+    );
+}
+
 /// `rbigint.py` `ptwotable` is a prebuilt list. `_x_mul` must read that
 /// array, not a residual accessor named `PTWOTABLE`.
 #[test]
@@ -78920,6 +79509,46 @@ fn gc_sum_shell_discriminant_uses_logical_tag() {
             .any(|op| matches!(&op.kind, OpKind::BinOp { .. })),
         "GC sum-shell discriminant must not pass through the host niche decoder; ops={ops:?}"
     );
+}
+
+/// [`lower_interior`] through [`CrateLoweringState`] so harvest keeps
+/// declared-GC ids on the field registry (`collect_gcarray_item_keys`).
+fn lower_harvested(llbc: &Llbc, name: &str) -> FunctionGraph {
+    let layouts = crate::codewriter::call::StructLayoutTable::default();
+    let skipped = super::LoweringSkips::default();
+    let tomb = std::collections::HashSet::new();
+    let gc = super::harvest_declared_gc_facts(llbc).gc_struct_ids();
+    let state = super::CrateLoweringState::new(
+        llbc,
+        &tomb,
+        std::collections::HashMap::new(),
+        skipped,
+        &gc,
+        &std::collections::HashSet::new(),
+        None,
+        None,
+        layouts,
+        &[],
+    );
+    let functions = super::CrateLowering::new(llbc, crate::HostStaticAddrs::default(), &[], &state)
+        .lower_all(None, None);
+    let program = state.finish(functions);
+    program
+        .functions
+        .iter()
+        .find(|f| f.name == name)
+        .unwrap_or_else(|| {
+            panic!(
+                "lower {name}: missing from {:?}",
+                program
+                    .functions
+                    .iter()
+                    .map(|f| f.name.as_str())
+                    .collect::<Vec<_>>()
+            )
+        })
+        .graph()
+        .clone()
 }
 
 /// `*self = fresh` through `&mut Self` of type `types[0]` (`def_id` 0).
@@ -83802,7 +84431,7 @@ fn parent_mut_bool_param_reborrow_captured_in_closure_env_does_not_store_scalar(
 
 /// `let mut n = 1; let mut f = || n = 2; f(); let g = || observe(n); g();`
 /// The exclusive capture makes `n` a cell. The shared capture's field is
-/// the peeled scalar (`tyref_shared_borrow_primitive_value`); the store
+/// the peeled scalar (`closure_env_shared_word_value`); the store
 /// converts the cell address through that field repr
 /// (`InstanceRepr.rtype_setattr`).
 #[test]
@@ -85047,7 +85676,7 @@ fn deref_store_through_cell_address_reborrow_temp_is_raw_store() {
 }
 
 /// `let p = &mut *(*env).n; let s = &*p;` stored into a shared capture.
-/// The shared field is the peeled scalar (`tyref_shared_borrow_primitive_value`);
+/// The shared field is the peeled scalar (`closure_env_shared_word_value`);
 /// the store converts the cell address (`InstanceRepr.rtype_setattr`).
 #[test]
 fn shared_capture_through_cell_address_reborrow_temp_stores_raw_load() {
@@ -92313,6 +92942,7 @@ fn mut_raw_pointer_field_borrow_cleanup_runs_on_the_exception_edge() {
         None,
         None,
         None,
+        &mut [],
     )
     .unwrap_or_else(|e| panic!("catch-and-rewrap: {e}\n{dump}"));
     let call = &graph.blocks[call_block];
@@ -111403,6 +112033,7 @@ fn str_family_payload_cast_len_annotates_someinteger_from_instance_input() {
 
 /// Object-list length stays `rlist.py` `ll_length` (the LIST.length
 /// field), not `ll_strlen` of a str-family payload.
+/// The Object arm reaches the list.obj_len oopspec leaf (rlist.py ll_length / jtransform.py do_resizable_list_len).
 #[test]
 fn object_list_len_reads_list_length_field() {
     use crate::model::OpKind;
@@ -111429,8 +112060,11 @@ fn object_list_len_reads_list_length_field() {
         _ => false,
     });
     assert!(
-        has_list_length || calls_leaf(&graph, "__len") || has_live_len,
-        "w_list_len must read LIST.length / __len / live_len; graph={}",
+        has_list_length
+            || calls_leaf(&graph, "__len")
+            || calls_leaf(&graph, "ll_list_obj_length")
+            || has_live_len,
+        "w_list_len must read LIST.length / __len / live_len / the ll_list_obj_length oopspec leaf; graph={}",
         graph.dump()
     );
     assert!(
@@ -114693,4 +115327,1347 @@ fn by_value_struct_with_gc_pointer_leaf_is_still_walked() {
             .is_some(),
         "an ordinary multi-word by-value struct is still walked as an inlined STRUCT"
     );
+}
+
+/// `get_ll_dict` one `DICTENTRY` per `(DICTKEY, DICTVALUE)`; `get_ll_dictiter`
+/// embeds that `DICTPTR`. A local generic holder with unit value
+/// (`LiveIter<ObjectKey,()>` / `LiveIter<IdentitySetKey,()>`) must split
+/// and project `entries` to that concrete array
+/// (`description.py` `FunctionDesc.specialize`).
+#[test]
+fn live_iter_unit_value_instantiations_split_and_project_concrete_entries() {
+    use crate::annotator::model::SomeValue;
+    use crate::translator::rtyper::lltypesystem::lltype::{LowLevelType, PtrTarget};
+    use std::rc::Rc;
+
+    let Some(llbc) =
+        crate::test_support::load_ullbc_if_present(crate::runtime_names::artifacts::OBJECT_ULLBC)
+    else {
+        return;
+    };
+    struct RestoreLocalCrateRoots(Vec<String>);
+    impl Drop for RestoreLocalCrateRoots {
+        fn drop(&mut self) {
+            crate::local_crates::register_local_crate_roots(std::mem::take(&mut self.0));
+        }
+    }
+    let _restore = RestoreLocalCrateRoots(crate::local_crates::local_crate_roots());
+    crate::local_crates::register_local_crate_roots([llbc.crate_name().to_string()]);
+    let tomb = super::no_tombstoned_leaves();
+    let live_iter_ids: Vec<u64> = llbc
+        .iter_type_decls()
+        .filter(|td| td.item_meta.name_path_str().ends_with("::LiveIter"))
+        .map(|td| td.def_id)
+        .collect();
+    assert!(
+        !live_iter_ids.is_empty(),
+        "pyre-object.ullbc must declare LiveIter"
+    );
+
+    let insts = super::collect_generic_struct_instantiations(llbc, tomb);
+    let live_iter_def = live_iter_ids
+        .iter()
+        .copied()
+        .find(|&id| {
+            let suffixes: Vec<&str> = insts
+                .iter()
+                .filter(|inst| inst.def_id == id)
+                .map(|inst| inst.suffix.as_str())
+                .collect();
+            suffixes.iter().any(|s| *s == "<ObjectKey,()>")
+                && suffixes.iter().any(|s| *s == "<IdentitySetKey,()>")
+        })
+        .unwrap_or_else(|| {
+            let related: Vec<(u64, String)> = insts
+                .iter()
+                .filter(|inst| live_iter_ids.contains(&inst.def_id))
+                .map(|inst| (inst.def_id, inst.suffix.clone()))
+                .collect();
+            panic!(
+                "LiveIter candidates must include <ObjectKey,()> and <IdentitySetKey,()> \
+                 for one declaration; got {related:?}"
+            )
+        });
+
+    let split = super::split_local_generic_struct_ids(llbc, tomb);
+    assert!(
+        split.contains(&live_iter_def),
+        "LiveIter with two unit-value suffixes must split; split={split:?}"
+    );
+
+    let gc = harvest_declared_gc_facts(llbc).gc_struct_ids();
+    let (mut known, _traits, mut fields, _disc, _origins, _attrs, mut exact, mut struct_ids) =
+        super::derive_program_metadata(
+            llbc,
+            &gc,
+            super::no_immutable_fields(),
+            &std::collections::HashSet::new(),
+            &[],
+        );
+    super::register_ordereddict_entry_rows(
+        llbc,
+        &mut known,
+        &mut fields,
+        &mut struct_ids,
+        &mut exact,
+        &gc,
+        tomb,
+    );
+    super::register_foreign_generic_struct_instantiation_rows(
+        llbc,
+        &mut known,
+        &mut fields,
+        &mut struct_ids,
+        &mut exact,
+        &gc,
+        super::no_raw_alloc_flavor(),
+        tomb,
+    );
+
+    let live_iter_keys: Vec<String> = fields
+        .fields
+        .keys()
+        .filter(|k| k.contains("LiveIter"))
+        .cloned()
+        .collect();
+    let object_key_rows = fields
+        .fields
+        .iter()
+        .find(|(owner, _)| owner.contains("LiveIter<ObjectKey,()>"))
+        .map(|(_, rows)| rows.clone())
+        .unwrap_or_else(|| {
+            panic!("missing LiveIter<ObjectKey,()> STRUCT rows; LiveIter keys={live_iter_keys:?}")
+        });
+    assert!(
+        object_key_rows
+            .iter()
+            .all(|row| !row.ty.contains("??TypeVar")),
+        "LiveIter<ObjectKey,()> rows must substitute both parameters; rows={:?}",
+        object_key_rows
+            .iter()
+            .map(|row| (&row.name, &row.ty))
+            .collect::<Vec<_>>()
+    );
+
+    let identity_rows = fields
+        .fields
+        .iter()
+        .find(|(owner, _)| owner.contains("LiveIter<IdentitySetKey,()>"))
+        .map(|(_, rows)| rows.clone())
+        .unwrap_or_else(|| {
+            panic!(
+                "missing LiveIter<IdentitySetKey,()> STRUCT rows; LiveIter keys={live_iter_keys:?}"
+            )
+        });
+
+    let bk = Rc::new(crate::annotator::bookkeeper::Bookkeeper::new());
+    bk.set_struct_fields(Rc::new(fields));
+
+    let project_entries = |rows: &[crate::front::semantic::FieldRow], suffix: &str| -> String {
+        let entries = rows
+            .iter()
+            .find(|row| row.name == "entries")
+            .unwrap_or_else(|| {
+                panic!(
+                    "LiveIter{suffix} must harvest entries; rows={:?}",
+                    rows.iter()
+                        .map(|row| (&row.name, &row.ty))
+                        .collect::<Vec<_>>()
+                )
+            });
+        let projected = bk.project_struct_field_type(&entries.ty);
+        let SomeValue::Ptr(ptr) = projected else {
+            panic!(
+                "LiveIter{suffix}.entries ({}) must project SomePtr, got {projected:?}",
+                entries.ty
+            )
+        };
+        match &ptr.ll_ptrtype.TO {
+            PtrTarget::Array(arr) => match &arr.OF {
+                LowLevelType::Struct(st) => st._name.clone(),
+                other => panic!(
+                    "LiveIter{suffix}.entries must be Ptr(GcArray(STRUCT)), got ARRAY.OF={other:?}"
+                ),
+            },
+            other => panic!("LiveIter{suffix}.entries must be Ptr(GcArray), got {other:?}"),
+        }
+    };
+
+    let object_key_item = project_entries(&object_key_rows, "<ObjectKey,()>");
+    assert!(
+        object_key_item.contains("Entry<ObjectKey,()>"),
+        "LiveIter<ObjectKey,()>.entries must project Ptr(GcArray(Entry<ObjectKey,()>)), got {object_key_item}"
+    );
+    let identity_item = project_entries(&identity_rows, "<IdentitySetKey,()>");
+    assert!(
+        identity_item.contains("Entry<IdentitySetKey,()>"),
+        "LiveIter<IdentitySetKey,()>.entries must project Ptr(GcArray(Entry<IdentitySetKey,()>)), got {identity_item}"
+    );
+    assert_ne!(
+        object_key_item, identity_item,
+        "each LiveIter suffix must project its own Entry type"
+    );
+}
+
+fn pad_by_def_id(decls: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
+    let max_id = decls
+        .iter()
+        .filter_map(|decl| decl.get("def_id")?.as_u64())
+        .max()
+        .unwrap_or(0);
+    let mut out = vec![serde_json::Value::Null; max_id as usize + 1];
+    for decl in decls {
+        let id = decl
+            .get("def_id")
+            .and_then(serde_json::Value::as_u64)
+            .expect("decl def_id") as usize;
+        out[id] = decl;
+    }
+    out
+}
+
+fn fnptr_fn_ty() -> serde_json::Value {
+    unit_fn_ptr()
+}
+
+fn fnptr_adt(id: u64) -> serde_json::Value {
+    serde_json::json!({
+        "Adt": {
+            "id": id,
+            "generics": empty_generics()
+        }
+    })
+}
+
+fn fnptr_fn_def_const(fun_id: u64) -> serde_json::Value {
+    serde_json::json!({"Const": [{
+        "FnDef": {
+            "kind": {"Fun": fun_id},
+            "generics": empty_generics()
+        }
+    }, fnptr_fn_ty()]})
+}
+
+fn fnptr_fn_def_to_fn_ptr(operand: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"UnaryOp": [{"Cast": "FnDefToFnPtr"}, operand]})
+}
+
+fn fnptr_local(index: u64, ty: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "index": index,
+        "name": null,
+        "span": span_json(),
+        "ty": ty
+    })
+}
+
+fn fnptr_typed_local(index: u64, ty: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"kind": {"Local": index}, "ty": ty})
+}
+
+fn fnptr_move_local(index: u64, ty: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"Move": fnptr_typed_local(index, ty)})
+}
+
+fn fnptr_copy_local(index: u64, ty: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"Read": fnptr_typed_local(index, ty)})
+}
+
+fn fnptr_assign_local(
+    index: u64,
+    ty: &serde_json::Value,
+    rvalue: serde_json::Value,
+) -> serde_json::Value {
+    serde_json::json!({
+        "span": span_json(),
+        "kind": {"Assign": [fnptr_typed_local(index, ty), rvalue]}
+    })
+}
+
+fn fnptr_unit_fun(def_id: u64, path: &[&str]) -> serde_json::Value {
+    serde_json::json!({
+        "def_id": def_id,
+        "item_meta": item_meta_json(path, "", true),
+        "signature": {"is_unsafe": false, "inputs": [], "output": interior_unit_ty()},
+        "src": "Normal",
+        "body": {"Unstructured": {
+            "span": span_json(),
+            "locals": {"arg_count": 0, "locals": [fnptr_local(0, &interior_unit_ty())]},
+            "body": [{
+                "statements": [],
+                "kind": "Regular",
+                "terminator": {"span": span_json(), "kind": "Return"}
+            }]
+        }}
+    })
+}
+
+fn fnptr_field_place(
+    local: u64,
+    ptr_ty: &serde_json::Value,
+    struct_ty: serde_json::Value,
+    field_idx: u64,
+) -> serde_json::Value {
+    serde_json::json!({
+        "kind": {"Projection": [
+            {"kind": {"Projection": [
+                {"kind": {"Local": local}, "ty": ptr_ty.clone()},
+                "Deref"
+            ]}, "ty": struct_ty},
+            {"Field": [null, field_idx]}
+        ]},
+        "ty": fnptr_fn_ty()
+    })
+}
+
+fn fnptr_family_members<'a>(
+    rows: &'a [(String, String, String)],
+    struct_path: &str,
+    field: &str,
+) -> Vec<&'a str> {
+    let mut members: Vec<&'a str> = rows
+        .iter()
+        .filter(|(path, name, _)| path == struct_path && name == field)
+        .map(|(_, _, callpath)| callpath.as_str())
+        .collect();
+    members.sort_unstable();
+    members
+}
+
+/// `Callbacks { eq_fn, hash_fn }` copied into `TablePolicy { eq_fn, hash_fn }`:
+/// constructor parameters, a deferred default store, and a field alias.
+fn fnptr_callbacks_table_llbc() -> Llbc {
+    let fn_ty = fnptr_fn_ty();
+    let callbacks_ty = fnptr_adt(0);
+    let policy_ty = fnptr_adt(1);
+    let callbacks_ptr = serde_json::json!({"RawPtr": [callbacks_ty.clone(), "Const"]});
+    let policy_ptr = serde_json::json!({"RawPtr": [policy_ty.clone(), "Mut"]});
+    let types = vec![
+        interior_struct(
+            0,
+            &["c", "mod", "Callbacks"],
+            &[("eq_fn", fn_ty.clone()), ("hash_fn", fn_ty.clone())],
+            16,
+            &[0, 8],
+            false,
+        ),
+        interior_struct(
+            1,
+            &["c", "mod", "TablePolicy"],
+            &[("eq_fn", fn_ty.clone()), ("hash_fn", fn_ty.clone())],
+            16,
+            &[0, 8],
+            false,
+        ),
+    ];
+    let ctor = serde_json::json!({
+        "def_id": 10,
+        "item_meta": item_meta_json(&["c", "mod", "callbacks_new"], "", true),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [fn_ty.clone(), fn_ty.clone()],
+            "output": callbacks_ty.clone()
+        },
+        "src": "Normal",
+        "body": {"Unstructured": {
+            "span": span_json(),
+            "locals": {"arg_count": 2, "locals": [
+                fnptr_local(0, &callbacks_ty),
+                fnptr_local(1, &fn_ty),
+                fnptr_local(2, &fn_ty)
+            ]},
+            "body": [{
+                "statements": [fnptr_assign_local(
+                    0,
+                    &callbacks_ty,
+                    serde_json::json!({"Aggregate": [{"Adt": [0, null]}, [
+                        fnptr_move_local(1, &fn_ty),
+                        fnptr_move_local(2, &fn_ty)
+                    ]]})
+                )],
+                "kind": "Regular",
+                "terminator": {"span": span_json(), "kind": "Return"}
+            }]
+        }}
+    });
+    let call_ctor = |def_id: u64, path: &[&str], eq_id: u64, hash_id: u64| {
+        serde_json::json!({
+            "def_id": def_id,
+            "item_meta": item_meta_json(path, "", true),
+            "signature": {"is_unsafe": false, "inputs": [], "output": interior_unit_ty()},
+            "src": "Normal",
+            "body": {"Unstructured": {
+                "span": span_json(),
+                "locals": {"arg_count": 0, "locals": [
+                    fnptr_local(0, &interior_unit_ty()),
+                    fnptr_local(1, &fn_ty),
+                    fnptr_local(2, &fn_ty),
+                    fnptr_local(3, &callbacks_ty)
+                ]},
+                "body": [
+                    {
+                        "statements": [
+                            fnptr_assign_local(1, &fn_ty, fnptr_fn_def_to_fn_ptr(fnptr_fn_def_const(eq_id))),
+                            fnptr_assign_local(2, &fn_ty, fnptr_fn_def_to_fn_ptr(fnptr_fn_def_const(hash_id)))
+                        ],
+                        "kind": "Regular",
+                        "terminator": {"span": span_json(), "kind": {"Call": {
+                            "call": {
+                                "func": {"Regular": {
+                                    "kind": {"Fun": 10},
+                                    "generics": empty_generics()
+                                }},
+                                "args": [
+                                    fnptr_move_local(1, &fn_ty),
+                                    fnptr_move_local(2, &fn_ty)
+                                ]
+                            },
+                            "dest": fnptr_typed_local(3, &callbacks_ty),
+                            "target": 1,
+                            "on_unwind": 1
+                        }}}
+                    },
+                    {
+                        "statements": [],
+                        "kind": "Regular",
+                        "terminator": {"span": span_json(), "kind": "Return"}
+                    }
+                ]
+            }}
+        })
+    };
+    let deferred_default = serde_json::json!({
+        "def_id": 13,
+        "item_meta": item_meta_json(&["c", "mod", "callbacks_deferred"], "", true),
+        "signature": {"is_unsafe": false, "inputs": [], "output": callbacks_ty.clone()},
+        "src": "Normal",
+        "body": {"Unstructured": {
+            "span": span_json(),
+            "locals": {"arg_count": 0, "locals": [
+                fnptr_local(0, &callbacks_ty),
+                fnptr_local(1, &fn_ty),
+                fnptr_local(2, &fn_ty)
+            ]},
+            "body": [{
+                "statements": [
+                    fnptr_assign_local(1, &fn_ty, fnptr_fn_def_to_fn_ptr(fnptr_fn_def_const(1))),
+                    fnptr_assign_local(2, &fn_ty, fnptr_fn_def_to_fn_ptr(fnptr_fn_def_const(4))),
+                    fnptr_assign_local(
+                        0,
+                        &callbacks_ty,
+                        serde_json::json!({"Aggregate": [{"Adt": [0, null]}, [
+                            fnptr_move_local(1, &fn_ty),
+                            fnptr_move_local(2, &fn_ty)
+                        ]]})
+                    )
+                ],
+                "kind": "Regular",
+                "terminator": {"span": span_json(), "kind": "Return"}
+            }]
+        }}
+    });
+    let copy = serde_json::json!({
+        "def_id": 14,
+        "item_meta": item_meta_json(&["c", "mod", "copy_callbacks"], "", true),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [callbacks_ptr.clone(), policy_ptr.clone()],
+            "output": interior_unit_ty()
+        },
+        "src": "Normal",
+        "body": {"Unstructured": {
+            "span": span_json(),
+            "locals": {"arg_count": 2, "locals": [
+                fnptr_local(0, &interior_unit_ty()),
+                fnptr_local(1, &callbacks_ptr),
+                fnptr_local(2, &policy_ptr)
+            ]},
+            "body": [{
+                "statements": [
+                    serde_json::json!({
+                        "span": span_json(),
+                        "kind": {"Assign": [
+                            fnptr_field_place(2, &policy_ptr, policy_ty.clone(), 0),
+                            serde_json::json!({"Use": [
+                                {"Read": fnptr_field_place(1, &callbacks_ptr, callbacks_ty.clone(), 0)},
+                                "No"
+                            ]})
+                        ]}
+                    }),
+                    serde_json::json!({
+                        "span": span_json(),
+                        "kind": {"Assign": [
+                            fnptr_field_place(2, &policy_ptr, policy_ty.clone(), 1),
+                            serde_json::json!({"Use": [
+                                {"Read": fnptr_field_place(1, &callbacks_ptr, callbacks_ty.clone(), 1)},
+                                "No"
+                            ]})
+                        ]}
+                    })
+                ],
+                "kind": "Regular",
+                "terminator": {"span": span_json(), "kind": "Return"}
+            }]
+        }}
+    });
+    let call_stored = |def_id: u64, path: &[&str], field_idx: u64| {
+        serde_json::json!({
+            "def_id": def_id,
+            "item_meta": item_meta_json(path, "", true),
+            "signature": {
+                "is_unsafe": false,
+                "inputs": [policy_ptr.clone()],
+                "output": interior_unit_ty()
+            },
+            "src": "Normal",
+            "body": {"Unstructured": {
+                "span": span_json(),
+                "locals": {"arg_count": 1, "locals": [
+                    fnptr_local(0, &interior_unit_ty()),
+                    fnptr_local(1, &policy_ptr),
+                    fnptr_local(2, &fn_ty)
+                ]},
+                "body": [
+                    {
+                        "statements": [fnptr_assign_local(
+                            2,
+                            &fn_ty,
+                            serde_json::json!({"Use": [
+                                {"Read": fnptr_field_place(1, &policy_ptr, policy_ty.clone(), field_idx)},
+                                "No"
+                            ]})
+                        )],
+                        "kind": "Regular",
+                        "terminator": {"span": span_json(), "kind": {"Call": {
+                            "call": {
+                                "func": {"Dynamic": [
+                                    fnptr_copy_local(2, &fn_ty),
+                                    {"regions": []}
+                                ]},
+                                "args": []
+                            },
+                            "dest": fnptr_typed_local(0, &interior_unit_ty()),
+                            "target": 1,
+                            "on_unwind": 1
+                        }}}
+                    },
+                    {
+                        "statements": [],
+                        "kind": "Regular",
+                        "terminator": {"span": span_json(), "kind": "Return"}
+                    }
+                ]
+            }}
+        })
+    };
+    llbc_with_types_funs_globals(
+        "c",
+        types,
+        pad_by_def_id(vec![
+            fnptr_unit_fun(1, &["c", "mod", "deferred_eq"]),
+            fnptr_unit_fun(2, &["c", "mod", "trampoline_eq"]),
+            fnptr_unit_fun(3, &["c", "mod", "unicode_eq"]),
+            fnptr_unit_fun(4, &["c", "mod", "deferred_hash"]),
+            fnptr_unit_fun(5, &["c", "mod", "trampoline_hash"]),
+            fnptr_unit_fun(6, &["c", "mod", "unicode_hash"]),
+            ctor,
+            call_ctor(11, &["c", "mod", "call_trampoline"], 2, 5),
+            call_ctor(12, &["c", "mod", "call_unicode"], 3, 6),
+            deferred_default,
+            copy,
+            call_stored(15, &["c", "mod", "call_hash_fn"], 1),
+            call_stored(16, &["c", "mod", "call_eq_fn"], 0),
+        ]),
+        vec![],
+    )
+}
+
+/// Constructor parameters, a deferred default member, and a `Callbacks` →
+/// `TablePolicy` field alias union the same FunDecl set on both structs.
+#[test]
+fn fnptr_field_family_unions_callbacks_copied_into_table_policy() {
+    let llbc = fnptr_callbacks_table_llbc();
+    let rows = super::discover_fnptr_field_families(&llbc);
+    let eq_members = [
+        "c::mod::deferred_eq",
+        "c::mod::trampoline_eq",
+        "c::mod::unicode_eq",
+    ];
+    let hash_members = [
+        "c::mod::deferred_hash",
+        "c::mod::trampoline_hash",
+        "c::mod::unicode_hash",
+    ];
+    for owner in ["mod::Callbacks", "mod::TablePolicy"] {
+        assert_eq!(
+            fnptr_family_members(&rows, owner, "eq_fn"),
+            eq_members,
+            "{owner}.eq_fn members: {rows:?}"
+        );
+        assert_eq!(
+            fnptr_family_members(&rows, owner, "hash_fn"),
+            hash_members,
+            "{owner}.hash_fn members: {rows:?}"
+        );
+    }
+}
+
+/// A Dynamic call through the stored `TablePolicy` field is
+/// `IndirectCall` with `IndirectFamilyKey::FnPtrField`. After
+/// `CallControl::find_all_graphs_for_tests` (which materializes deferred
+/// families) the filled `graphs` set is every harvested member.
+#[test]
+fn fnptr_field_call_through_stored_field_is_indirect_family() {
+    use crate::call::CallControl;
+    use crate::model::IndirectFamilyKey;
+    use crate::parse::CallPath;
+    use crate::translator::rtyper::rpbc::lower_indirect_calls;
+
+    let llbc = fnptr_callbacks_table_llbc();
+    let rows = super::discover_fnptr_field_families(&llbc);
+    let graph = lower_interior(&llbc, "call_hash_fn");
+    let ops = graph_ops(&graph);
+    let indirect = ops.iter().find_map(|op| match &op.kind {
+        OpKind::IndirectCall {
+            graphs, family_key, ..
+        } => Some((graphs, family_key)),
+        _ => None,
+    });
+    let (graphs, family_key) =
+        indirect.unwrap_or_else(|| panic!("IndirectCall missing; ops={ops:?}"));
+    assert!(
+        graphs.is_none(),
+        "frontend leaves graphs deferred; got {graphs:?}"
+    );
+    match family_key {
+        Some(IndirectFamilyKey::FnPtrField {
+            struct_path,
+            field_name,
+        }) => {
+            assert_eq!(struct_path, "mod::TablePolicy");
+            assert_eq!(field_name, "hash_fn");
+        }
+        other => panic!("expected FnPtrField family key, got {other:?}"),
+    }
+
+    let mut cc = CallControl::new();
+    let hash_members = fnptr_family_members(&rows, "mod::TablePolicy", "hash_fn");
+    assert!(
+        !hash_members.is_empty(),
+        "hash family must be nonempty: {rows:?}"
+    );
+    for member in &hash_members {
+        let path = CallPath::from_segments(member.split("::"));
+        cc.register_fnptr_field_family_path("mod::TablePolicy", "hash_fn", path.clone());
+        cc.register_function_graph(path, FunctionGraph::new((*member).to_string()));
+    }
+    let caller = CallPath::from_segments(["c", "mod", "call_hash_fn"]);
+    cc.register_function_graph(caller, graph.clone());
+    cc.find_all_graphs_for_tests();
+    let mut filled = graph;
+    lower_indirect_calls(&mut filled, &cc);
+    let filled_ops = graph_ops(&filled);
+    let filled_graphs = filled_ops.iter().find_map(|op| match &op.kind {
+        OpKind::IndirectCall { graphs, .. } => graphs.as_ref(),
+        _ => None,
+    });
+    let filled_graphs = filled_graphs
+        .unwrap_or_else(|| panic!("filled IndirectCall missing graphs; ops={filled_ops:?}"));
+    let filled_names: Vec<String> = filled_graphs
+        .iter()
+        .map(|p| p.segments.join("::"))
+        .collect();
+    for member in &hash_members {
+        assert!(
+            filled_names.iter().any(|name| name == member),
+            "materialized graphs missing {member}: {filled_names:?}"
+        );
+    }
+    assert_eq!(filled_names.len(), hash_members.len());
+}
+
+/// `&(*p).policy` of a GC-classed owner, where `policy` is an inline
+/// nested struct at a nonzero offset, stays the `RawAddr` refusal.
+#[test]
+fn fnptr_gc_inline_substruct_borrow_aborts_rawaddr() {
+    let i64_ty = interior_i64();
+    let fn_ty = fnptr_fn_ty();
+    let table_ty = interior_adt(0);
+    let callbacks_ty = interior_adt(1);
+    let table_ptr = interior_raw_mut(table_ty.clone());
+    let shared_callbacks = interior_shared(callbacks_ty.clone());
+    let field_place = serde_json::json!({
+        "kind": {
+            "Projection": [
+                interior_deref(1, &table_ptr, &table_ty),
+                {"Field": [{"Adt": [0, null]}, 1]}
+            ]
+        },
+        "ty": callbacks_ty
+    });
+    let caller = interior_caller(
+        "borrow_policy",
+        1,
+        vec![table_ptr.clone()],
+        shared_callbacks.clone(),
+        vec![
+            interior_local(0, None, &shared_callbacks),
+            interior_local(1, Some("table"), &table_ptr),
+        ],
+        vec![interior_bb(
+            vec![assign_shared_field_borrow(
+                interior_place(0, &shared_callbacks),
+                field_place,
+            )],
+            interior_return(),
+        )],
+    );
+    let table_decl = interior_c_struct(
+        0,
+        &["fixture", "Table"],
+        &[("hdr", i64_ty), ("policy", callbacks_ty.clone())],
+        24,
+        &[0, 8],
+        false,
+    );
+    let callbacks_decl = interior_c_struct(
+        1,
+        &["fixture", "Callbacks"],
+        &[("eq_fn", fn_ty.clone()), ("hash_fn", fn_ty)],
+        16,
+        &[0, 8],
+        false,
+    );
+    let llbc = llbc_with_declared_gc(
+        "fixture",
+        vec![table_decl, callbacks_decl],
+        vec![caller],
+        &[0],
+    );
+    let graph = lower_interior(&llbc, "borrow_policy");
+    let ops = graph_ops(&graph);
+    assert!(
+        ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::Abort {
+                kind: crate::model::UnknownKind::UnsupportedExpr {
+                    variant: crate::model::UnsupportedExprKind::RawAddr,
+                },
+            }
+        )),
+        "nonzero GC inline substructure borrow must RawAddr-abort; ops={ops:?}"
+    );
+}
+
+/// Generic declared-GC `Table<i64>` with a nonzero-offset inline
+/// `Callbacks { eq_fn, hash_fn }`. The harvested GC seed is the
+/// template identity; the use-site owner is the instantiation.
+fn generic_gc_inline_callbacks_table_llbc() -> Llbc {
+    let i64_ty = interior_i64();
+    let fn_ty = fnptr_fn_ty();
+    let typevar = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
+    let table_ty = interior_adt_with(0, vec![i64_ty]);
+    let callbacks_ty = interior_adt(1);
+    let table_ptr = interior_raw_mut(table_ty.clone());
+    let deref = interior_deref(1, &table_ptr, &table_ty);
+    let callbacks_place = serde_json::json!({
+        "kind": {
+            "Projection": [deref, {"Field": [null, 1]}]
+        },
+        "ty": callbacks_ty
+    });
+    let hash_fn_place = serde_json::json!({
+        "kind": {
+            "Projection": [callbacks_place, {"Field": [null, 1]}]
+        },
+        "ty": fn_ty
+    });
+    let caller = interior_caller(
+        "read_hash_fn",
+        1,
+        vec![table_ptr.clone()],
+        fn_ty.clone(),
+        vec![
+            interior_local(0, None, &fn_ty),
+            interior_local(1, Some("table"), &table_ptr),
+        ],
+        vec![interior_bb(
+            vec![interior_assign(
+                interior_place(0, &fn_ty),
+                interior_use(hash_fn_place),
+            )],
+            interior_return(),
+        )],
+    );
+    let table_decl = interior_c_struct(
+        0,
+        &["fixture", "Table"],
+        &[("hdr", typevar), ("callbacks", callbacks_ty.clone())],
+        24,
+        &[0, 8],
+        false,
+    );
+    let callbacks_decl = interior_c_struct(
+        1,
+        &["fixture", "Callbacks"],
+        &[("eq_fn", fn_ty.clone()), ("hash_fn", fn_ty)],
+        16,
+        &[0, 8],
+        false,
+    );
+    llbc_with_declared_gc(
+        "fixture",
+        vec![table_decl, callbacks_decl],
+        vec![caller],
+        &[0],
+    )
+}
+
+fn register_generic_gc_table_template(llbc: &Llbc) -> parking_lot::MutexGuard<'static, ()> {
+    let template = super::struct_id_for_type_decl(llbc.type_by_id(0).expect("Table decl"));
+    crate::test_support::register_struct_ids_serialized(std::collections::HashMap::from([
+        ("Table".to_string(), Some(template)),
+        ("fixture::Table".to_string(), Some(template)),
+    ]))
+}
+
+/// `(*table).callbacks.hash_fn` on a generic declared-GC owner is one
+/// Int-banked leaf `FieldRead` of `callbacks.hash_fn` on the outer
+/// object. Exact `gc_struct_ids.contains` misses the instantiated
+/// identity; `struct_id_is_declared_gc` accepts the template seed.
+#[test]
+fn generic_gc_inline_callbacks_hash_fn_is_one_int_field_read() {
+    let llbc = generic_gc_inline_callbacks_table_llbc();
+    let template = super::struct_id_for_type_decl(llbc.type_by_id(0).expect("Table decl"));
+    let gc = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
+    assert!(
+        gc.contains(&template),
+        "GcType harvest seeds the Table template"
+    );
+    let _registry = register_generic_gc_table_template(&llbc);
+    let graph = lower_interior(&llbc, "read_hash_fn");
+    let ops = graph_ops(&graph);
+    let table = graph
+        .block(graph.startblock)
+        .inputargs
+        .first()
+        .expect("table is the first inputarg");
+    let reads: Vec<_> = ops
+        .iter()
+        .filter(|op| matches!(&op.kind, OpKind::FieldRead { .. }))
+        .collect();
+    assert_eq!(
+        reads.len(),
+        1,
+        "nested callback leaf must be one FieldRead; ops={ops:?}"
+    );
+    let OpKind::FieldRead {
+        base, field, ty, ..
+    } = &reads[0].kind
+    else {
+        unreachable!("filtered FieldRead");
+    };
+    assert_eq!(
+        field.name, "callbacks.hash_fn",
+        "flattened leaf name; field={field:?}"
+    );
+    let owner = field
+        .owner_root
+        .as_deref()
+        .expect("flattened read names the outer table");
+    assert!(
+        owner.contains("Table"),
+        "owner is the outer table identity, got {owner}"
+    );
+    let owner_id = field.owner_id.expect("owner_id is the instantiated table");
+    assert_ne!(
+        owner_id, template,
+        "use-site Table<i64> must differ from the harvested template"
+    );
+    assert!(
+        !gc.contains(&owner_id),
+        "instantiated id is absent from the harvested exact set"
+    );
+    assert!(
+        super::struct_id_is_declared_gc(&gc, owner_id, owner),
+        "generic template seed classifies the instantiated owner as GC"
+    );
+    assert_eq!(*ty, ValueType::Int, "FnPtr leaf is Int-banked; ty={ty:?}");
+    assert_eq!(base, table, "leaf base is the outer table object");
+    assert!(
+        !ops.iter().any(|op| match &op.kind {
+            OpKind::FieldRead { field, .. } => {
+                field.name == "callbacks" || field.name == "hash_fn"
+            }
+            _ => false,
+        }),
+        "must not emit a whole-callbacks or unsuffixed hash_fn read; ops={ops:?}"
+    );
+}
+
+/// The flattened generic-GC callback leaf assembles as `getfield_gc_i`,
+/// not `getfield_gc_r`. Descriptor offset 56 is the product-layout
+/// `fielddescrof` test; the closed FnPtrField family is
+/// `fnptr_field_call_through_stored_field_is_indirect_family`.
+#[test]
+fn flattened_generic_gc_callback_leaf_assembles_getfield_gc_i() {
+    use crate::assembler::{Assembler, AssemblerExt};
+    use crate::flatten::flatten_graph;
+
+    let llbc = generic_gc_inline_callbacks_table_llbc();
+    let _registry = register_generic_gc_table_template(&llbc);
+    let graph = lower_interior(&llbc, "read_hash_fn");
+    let mut transformed = crate::jtransform::transform_graph(
+        &graph,
+        &crate::jtransform::GraphTransformConfig::default(),
+    )
+    .graph;
+    crate::codewriter::type_state::promote_gc_field_bases(&mut transformed, None);
+    crate::regalloc::augment_canonical_exceptblock_on_graph(&mut transformed);
+    let mut regallocs = crate::regalloc::perform_all_register_allocations(&transformed);
+    let mut flat = flatten_graph(&transformed, &mut regallocs);
+    let mut asm = Assembler::new();
+    let _ = asm.assemble(&mut flat, &regallocs);
+    let keys: Vec<&str> = asm.insns.keys().map(String::as_str).collect();
+    assert!(
+        keys.iter()
+            .any(|k| k.starts_with("getfield_gc_i") || *k == "getfield_gc_i/rd>i"),
+        "flattened Int callback leaf assembles getfield_gc_i, got {keys:?}"
+    );
+    assert!(
+        !keys.iter().any(|k| k.starts_with("getfield_gc_r")),
+        "flattened Int callback leaf must not assemble getfield_gc_r, got {keys:?}"
+    );
+}
+
+fn fnptr_nested_inline_policy_llbc() -> Llbc {
+    let i64_ty = interior_i64();
+    let fn_ty = fnptr_fn_ty();
+    let outer_ty = fnptr_adt(0);
+    let policy_ty = fnptr_adt(1);
+    let callbacks_ty = fnptr_adt(2);
+    let outer_ptr = interior_raw_mut(outer_ty.clone());
+    let callbacks_ptr = serde_json::json!({"RawPtr": [callbacks_ty.clone(), "Const"]});
+    let types = vec![
+        interior_c_struct(
+            0,
+            &["c", "mod", "Outer"],
+            &[("hdr", i64_ty), ("inline_policy", policy_ty.clone())],
+            24,
+            &[0, 8],
+            false,
+        ),
+        interior_c_struct(
+            1,
+            &["c", "mod", "Policy"],
+            &[("eq_fn", fn_ty.clone()), ("hash_fn", fn_ty.clone())],
+            16,
+            &[0, 8],
+            false,
+        ),
+        interior_c_struct(
+            2,
+            &["c", "mod", "Callbacks"],
+            &[("eq_fn", fn_ty.clone()), ("hash_fn", fn_ty.clone())],
+            16,
+            &[0, 8],
+            false,
+        ),
+    ];
+    let with_callbacks = serde_json::json!({
+        "def_id": 10,
+        "item_meta": item_meta_json(&["c", "mod", "with_callbacks"], "", true),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [fn_ty.clone(), fn_ty.clone()],
+            "output": policy_ty.clone()
+        },
+        "src": "Normal",
+        "body": {"Unstructured": {
+            "span": span_json(),
+            "locals": {"arg_count": 2, "locals": [
+                fnptr_local(0, &policy_ty),
+                fnptr_local(1, &fn_ty),
+                fnptr_local(2, &fn_ty)
+            ]},
+            "body": [{
+                "statements": [fnptr_assign_local(
+                    0,
+                    &policy_ty,
+                    serde_json::json!({"Aggregate": [{"Adt": [1, null]}, [
+                        fnptr_move_local(1, &fn_ty),
+                        fnptr_move_local(2, &fn_ty)
+                    ]]})
+                )],
+                "kind": "Regular",
+                "terminator": {"span": span_json(), "kind": "Return"}
+            }]
+        }}
+    });
+    let store_trampolines = serde_json::json!({
+        "def_id": 11,
+        "item_meta": item_meta_json(&["c", "mod", "store_trampolines"], "", true),
+        "signature": {"is_unsafe": false, "inputs": [], "output": callbacks_ty.clone()},
+        "src": "Normal",
+        "body": {"Unstructured": {
+            "span": span_json(),
+            "locals": {"arg_count": 0, "locals": [
+                fnptr_local(0, &callbacks_ty),
+                fnptr_local(1, &fn_ty),
+                fnptr_local(2, &fn_ty)
+            ]},
+            "body": [{
+                "statements": [
+                    fnptr_assign_local(1, &fn_ty, fnptr_fn_def_to_fn_ptr(fnptr_fn_def_const(2))),
+                    fnptr_assign_local(2, &fn_ty, fnptr_fn_def_to_fn_ptr(fnptr_fn_def_const(5))),
+                    fnptr_assign_local(
+                        0,
+                        &callbacks_ty,
+                        serde_json::json!({"Aggregate": [{"Adt": [2, null]}, [
+                            fnptr_move_local(1, &fn_ty),
+                            fnptr_move_local(2, &fn_ty)
+                        ]]})
+                    )
+                ],
+                "kind": "Regular",
+                "terminator": {"span": span_json(), "kind": "Return"}
+            }]
+        }}
+    });
+    let from_alias = serde_json::json!({
+        "def_id": 12,
+        "item_meta": item_meta_json(&["c", "mod", "from_alias"], "", true),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [callbacks_ptr.clone()],
+            "output": interior_unit_ty()
+        },
+        "src": "Normal",
+        "body": {"Unstructured": {
+            "span": span_json(),
+            "locals": {"arg_count": 1, "locals": [
+                fnptr_local(0, &interior_unit_ty()),
+                fnptr_local(1, &callbacks_ptr),
+                fnptr_local(2, &fn_ty),
+                fnptr_local(3, &fn_ty),
+                fnptr_local(4, &policy_ty)
+            ]},
+            "body": [
+                {
+                    "statements": [
+                        fnptr_assign_local(
+                            2,
+                            &fn_ty,
+                            serde_json::json!({"Use": [
+                                {"Read": fnptr_field_place(1, &callbacks_ptr, callbacks_ty.clone(), 0)},
+                                "No"
+                            ]})
+                        ),
+                        fnptr_assign_local(
+                            3,
+                            &fn_ty,
+                            serde_json::json!({"Use": [
+                                {"Read": fnptr_field_place(1, &callbacks_ptr, callbacks_ty.clone(), 1)},
+                                "No"
+                            ]})
+                        )
+                    ],
+                    "kind": "Regular",
+                    "terminator": {"span": span_json(), "kind": {"Call": {
+                        "call": {
+                            "func": {"Regular": {
+                                "kind": {"Fun": 10},
+                                "generics": empty_generics()
+                            }},
+                            "args": [
+                                fnptr_copy_local(2, &fn_ty),
+                                fnptr_copy_local(3, &fn_ty)
+                            ]
+                        },
+                        "dest": fnptr_typed_local(4, &policy_ty),
+                        "target": 1,
+                        "on_unwind": 1
+                    }}}
+                },
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": span_json(), "kind": "Return"}
+                }
+            ]
+        }}
+    });
+    let call_ctor = |def_id: u64, path: &[&str], eq_id: u64, hash_id: u64| {
+        serde_json::json!({
+            "def_id": def_id,
+            "item_meta": item_meta_json(path, "", true),
+            "signature": {"is_unsafe": false, "inputs": [], "output": interior_unit_ty()},
+            "src": "Normal",
+            "body": {"Unstructured": {
+                "span": span_json(),
+                "locals": {"arg_count": 0, "locals": [
+                    fnptr_local(0, &interior_unit_ty()),
+                    fnptr_local(1, &fn_ty),
+                    fnptr_local(2, &fn_ty),
+                    fnptr_local(3, &policy_ty)
+                ]},
+                "body": [
+                    {
+                        "statements": [
+                            fnptr_assign_local(1, &fn_ty, fnptr_fn_def_to_fn_ptr(fnptr_fn_def_const(eq_id))),
+                            fnptr_assign_local(2, &fn_ty, fnptr_fn_def_to_fn_ptr(fnptr_fn_def_const(hash_id)))
+                        ],
+                        "kind": "Regular",
+                        "terminator": {"span": span_json(), "kind": {"Call": {
+                            "call": {
+                                "func": {"Regular": {
+                                    "kind": {"Fun": 10},
+                                    "generics": empty_generics()
+                                }},
+                                "args": [
+                                    fnptr_move_local(1, &fn_ty),
+                                    fnptr_move_local(2, &fn_ty)
+                                ]
+                            },
+                            "dest": fnptr_typed_local(3, &policy_ty),
+                            "target": 1,
+                            "on_unwind": 1
+                        }}}
+                    },
+                    {
+                        "statements": [],
+                        "kind": "Regular",
+                        "terminator": {"span": span_json(), "kind": "Return"}
+                    }
+                ]
+            }}
+        })
+    };
+    let deref = interior_deref(1, &outer_ptr, &outer_ty);
+    let policy_place = serde_json::json!({
+        "kind": {"Projection": [deref, {"Field": [null, 1]}]},
+        "ty": policy_ty
+    });
+    let call_stored = |def_id: u64, path: &[&str], field_idx: u64| {
+        let field_place = serde_json::json!({
+            "kind": {"Projection": [policy_place.clone(), {"Field": [null, field_idx]}]},
+            "ty": fn_ty
+        });
+        serde_json::json!({
+            "def_id": def_id,
+            "item_meta": item_meta_json(path, "", true),
+            "signature": {
+                "is_unsafe": false,
+                "inputs": [outer_ptr.clone()],
+                "output": interior_unit_ty()
+            },
+            "src": "Normal",
+            "body": {"Unstructured": {
+                "span": span_json(),
+                "locals": {"arg_count": 1, "locals": [
+                    fnptr_local(0, &interior_unit_ty()),
+                    fnptr_local(1, &outer_ptr),
+                    fnptr_local(2, &fn_ty)
+                ]},
+                "body": [
+                    {
+                        "statements": [fnptr_assign_local(
+                            2,
+                            &fn_ty,
+                            serde_json::json!({"Use": [{"Read": field_place}, "No"]})
+                        )],
+                        "kind": "Regular",
+                        "terminator": {"span": span_json(), "kind": {"Call": {
+                            "call": {
+                                "func": {"Dynamic": [
+                                    fnptr_copy_local(2, &fn_ty),
+                                    {"regions": []}
+                                ]},
+                                "args": []
+                            },
+                            "dest": fnptr_typed_local(0, &interior_unit_ty()),
+                            "target": 1,
+                            "on_unwind": 1
+                        }}}
+                    },
+                    {
+                        "statements": [],
+                        "kind": "Regular",
+                        "terminator": {"span": span_json(), "kind": "Return"}
+                    }
+                ]
+            }}
+        })
+    };
+    llbc_with_declared_gc(
+        "c",
+        types,
+        pad_by_def_id(vec![
+            fnptr_unit_fun(1, &["c", "mod", "deferred_eq"]),
+            fnptr_unit_fun(2, &["c", "mod", "trampoline_eq"]),
+            fnptr_unit_fun(3, &["c", "mod", "typed_eq"]),
+            fnptr_unit_fun(4, &["c", "mod", "deferred_hash"]),
+            fnptr_unit_fun(5, &["c", "mod", "trampoline_hash"]),
+            fnptr_unit_fun(6, &["c", "mod", "typed_hash"]),
+            with_callbacks,
+            store_trampolines,
+            from_alias,
+            call_ctor(13, &["c", "mod", "call_deferred"], 1, 4),
+            call_ctor(14, &["c", "mod", "call_typed"], 3, 6),
+            call_stored(15, &["c", "mod", "call_hash_fn"], 1),
+            call_stored(16, &["c", "mod", "call_eq_fn"], 0),
+        ]),
+        &[0],
+    )
+}
+
+fn fnptr_op_is_dyn_call(op: &SpaceOperation) -> bool {
+    match &op.kind {
+        OpKind::Call {
+            target: CallTarget::FunctionPath { segments, .. },
+            ..
+        } => segments.as_slice() == ["__dyn_call"],
+        _ => false,
+    }
+}
+
+fn assert_nested_inline_call_is_indirect_inner_family(caller: &str, field_name: &str) {
+    use crate::model::IndirectFamilyKey;
+
+    let llbc = fnptr_nested_inline_policy_llbc();
+    let rows = super::discover_fnptr_field_families(&llbc);
+    assert!(
+        !fnptr_family_members(&rows, "mod::Policy", field_name).is_empty(),
+        "Policy.{field_name} must be published: {rows:?}"
+    );
+    let graph = lower_interior(&llbc, caller);
+    let ops = graph_ops(&graph);
+    let reads: Vec<_> = ops
+        .iter()
+        .filter(|op| matches!(&op.kind, OpKind::FieldRead { .. }))
+        .collect();
+    assert_eq!(
+        reads.len(),
+        1,
+        "nested policy leaf must be one FieldRead; ops={ops:?}"
+    );
+    let OpKind::FieldRead { field, ty, .. } = &reads[0].kind else {
+        unreachable!("filtered FieldRead");
+    };
+    assert_eq!(
+        field.name,
+        format!("inline_policy.{field_name}"),
+        "flattened leaf name; field={field:?}"
+    );
+    assert_eq!(*ty, ValueType::Int, "FnPtr leaf is Int-banked; ty={ty:?}");
+    let indirect = ops.iter().find_map(|op| match &op.kind {
+        OpKind::IndirectCall { family_key, .. } => Some(family_key),
+        _ => None,
+    });
+    let family_key = indirect.unwrap_or_else(|| panic!("IndirectCall missing; ops={ops:?}"));
+    match family_key {
+        Some(IndirectFamilyKey::FnPtrField {
+            struct_path,
+            field_name: got_field,
+        }) => {
+            assert_eq!(struct_path, "mod::Policy");
+            assert_eq!(got_field, field_name);
+        }
+        other => panic!("expected inner Policy FnPtrField key, got {other:?}"),
+    }
+    assert!(
+        !ops.iter().any(|op| fnptr_op_is_dyn_call(op)),
+        "nested inline call must not emit Call(__dyn_call); ops={ops:?}"
+    );
+}
+
+fn assert_fnptr_field_lowers_int_guard_and_ict(caller: &str, field_name: &str) {
+    use crate::call::CallControl;
+    use crate::jtransform::{GraphTransformConfig, Transformer};
+    use crate::parse::CallPath;
+    use crate::translator::rtyper::rpbc::lower_indirect_calls;
+
+    let llbc = fnptr_nested_inline_policy_llbc();
+    let rows = super::discover_fnptr_field_families(&llbc);
+    let members = fnptr_family_members(&rows, "mod::Policy", field_name);
+    assert!(
+        !members.is_empty(),
+        "Policy.{field_name} family must be nonempty: {rows:?}"
+    );
+    let graph = lower_interior(&llbc, caller);
+    let mut cc = CallControl::new();
+    for member in &members {
+        let path = CallPath::from_segments(member.split("::"));
+        cc.register_fnptr_field_family_path("mod::Policy", field_name, path.clone());
+        cc.register_function_graph(path, FunctionGraph::new((*member).to_string()));
+    }
+    let caller_path = CallPath::from_segments(["c", "mod", caller]);
+    cc.register_function_graph(caller_path, graph.clone());
+    cc.find_all_graphs_for_tests();
+    let mut filled = graph;
+    lower_indirect_calls(&mut filled, &cc);
+    let config = GraphTransformConfig::default();
+    let mut transformer = Transformer::new(&config).with_callcontrol(&mut cc);
+    let transformed = transformer.transform(&filled);
+    let ops = graph_ops(&transformed.graph);
+    let guard_pos = ops
+        .iter()
+        .position(|op| matches!(&op.kind, OpKind::GuardValue { kind_char: 'i', .. }));
+    let residual_pos = ops.iter().position(|op| {
+        matches!(
+            &op.kind,
+            OpKind::CallResidual {
+                indirect_targets: Some(_),
+                ..
+            }
+        )
+    });
+    let guard_pos = guard_pos.unwrap_or_else(|| panic!("missing int_guard_value/i; ops={ops:?}"));
+    let residual_pos =
+        residual_pos.unwrap_or_else(|| panic!("missing residual IndirectCallTargets; ops={ops:?}"));
+    assert!(
+        guard_pos < residual_pos,
+        "int_guard_value/i must precede the residual call; ops={ops:?}"
+    );
+    let OpKind::CallResidual {
+        indirect_targets: Some(targets),
+        ..
+    } = &ops[residual_pos].kind
+    else {
+        unreachable!("filtered CallResidual");
+    };
+    assert_eq!(
+        targets.lst.len(),
+        members.len(),
+        "IndirectCallTargets must list every member; members={members:?} ops={ops:?}"
+    );
+}
+
+/// Nested flattened call through `Outer.inline_policy.hash_fn` is one
+/// integer `FieldRead` plus `IndirectCall` keyed to the inner Policy leaf.
+#[test]
+fn fnptr_field_nested_inline_hash_call_is_indirect_inner_family() {
+    assert_nested_inline_call_is_indirect_inner_family("call_hash_fn", "hash_fn");
+}
+
+/// Nested flattened call through `Outer.inline_policy.eq_fn` is the
+/// equality counterpart of the hash nested-call test.
+#[test]
+fn fnptr_field_nested_inline_eq_call_is_indirect_inner_family() {
+    assert_nested_inline_call_is_indirect_inner_family("call_eq_fn", "eq_fn");
+}
+
+/// Materialized Policy.hash_fn family lowers to `int_guard_value/i`
+/// then a residual call whose `IndirectCallTargets` lists every member
+/// (`rpbc.py FunctionReprBase.call`).
+#[test]
+fn fnptr_field_constructor_alias_hash_lowers_int_guard_and_ict() {
+    assert_fnptr_field_lowers_int_guard_and_ict("call_hash_fn", "hash_fn");
+}
+
+/// Equality counterpart: Policy.eq_fn family lowers to `int_guard_value/i`
+/// and `IndirectCallTargets` for every member.
+#[test]
+fn fnptr_field_constructor_alias_eq_lowers_int_guard_and_ict() {
+    assert_fnptr_field_lowers_int_guard_and_ict("call_eq_fn", "eq_fn");
 }

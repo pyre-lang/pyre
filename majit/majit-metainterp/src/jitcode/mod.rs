@@ -353,7 +353,7 @@ impl RuntimeBhDescr {
                     crate::call_descr::call_descr_from_bh(calldescr)
                 }
                 CanonicalBhDescr::InteriorField { .. } => {
-                    crate::pyjitpl::dispatch::interiorfield_descr_ref_from_bh(canonical).1
+                    crate::pyjitpl::dispatch::interiorfield_descr_ref_from_bh(canonical)
                 }
                 _ => crate::pyjitpl::dispatch::field_descr_ref_from_bh(canonical).1,
             })),
@@ -1802,6 +1802,108 @@ mod tests {
             assert_eq!(cd.is_result_signed(), signed);
             assert_eq!(cd.result_size(), size);
         }
+    }
+
+    /// `descr.py get_interiorfield_descr` keys on `(ARRAY, name)`: two pool
+    /// entries naming one field are one descr, and `get_array_descr` has
+    /// already listed it on the array.
+    #[test]
+    fn interior_field_entry_resolves_to_the_listed_interior_descr() {
+        use majit_ir::descr::ArrayFlag;
+        use majit_jitcode::jitcode::{BhFieldSpec, BhInteriorFieldSpec, BhSizeSpec};
+
+        let _test_gil = crate::test_gil();
+        const ITEM: &str = "majit::interior_field_entry::Item";
+        const ARRAY: &str = "GcArray<majit::interior_field_entry::Item>";
+        let row = |name: &str, offset: usize, slot: usize, ty, flag| BhFieldSpec {
+            index: u32::MAX,
+            field_key: name.to_owned(),
+            declaring_struct_key: 0,
+            name: name.to_owned(),
+            offset,
+            field_size: 8,
+            field_type: ty,
+            field_flag: flag,
+            is_field_signed: flag == ArrayFlag::Signed,
+            is_immutable: false,
+            is_quasi_immutable: false,
+            index_in_parent: slot,
+            is_class_word: None,
+            load_is_acquire: false,
+            store_is_release: false,
+        };
+        let rows = [
+            row("hash", 0, 0, majit_ir::Type::Int, ArrayFlag::Signed),
+            row("value", 8, 1, majit_ir::Type::Ref, ArrayFlag::Pointer),
+        ];
+        let owner = BhSizeSpec {
+            size: 16,
+            type_id: majit_ir::descr::path_hash(ITEM),
+            vtable: 0,
+            owner: ITEM.to_owned(),
+            is_gc_managed: false,
+            headerless: true,
+            is_immutable: false,
+            all_fielddescrs: rows.to_vec(),
+        };
+        let entry = |slot: usize| {
+            let field = &rows[slot];
+            RuntimeBhDescr::Descr(Box::new(CanonicalBhDescr::InteriorField {
+                array: Box::new(CanonicalBhDescr::Array {
+                    base_size: 16,
+                    itemsize: 16,
+                    len_offset: Some(8),
+                    type_id: majit_ir::descr::path_hash(ARRAY),
+                    gc_type_id: 0,
+                    item_type: majit_ir::Type::Void,
+                    is_array_of_pointers: false,
+                    is_array_of_structs: true,
+                    is_item_signed: false,
+                    ei_index: u32::MAX,
+                    array_type_id: Some(ARRAY.to_owned()),
+                    interior_fields: rows
+                        .iter()
+                        .map(|field| BhInteriorFieldSpec {
+                            index: u32::MAX,
+                            field: field.clone(),
+                            owner: owner.clone(),
+                        })
+                        .collect(),
+                    is_gc_managed: true,
+                    load_is_acquire: false,
+                }),
+                field: Box::new(CanonicalBhDescr::Field {
+                    offset: field.offset,
+                    field_size: field.field_size,
+                    field_type: field.field_type,
+                    field_flag: field.field_flag,
+                    is_field_signed: field.is_field_signed,
+                    is_immutable: false,
+                    is_quasi_immutable: false,
+                    index_in_parent: Some(field.index_in_parent),
+                    parent: None,
+                    name: field.name.clone(),
+                    owner: String::new(),
+                    load_is_acquire: false,
+                    store_is_release: false,
+                }),
+            }))
+            .into_resolved()
+        };
+        let resolve = |slot| entry(slot).as_optimizer_descr().unwrap().clone();
+        let value = resolve(1);
+        let interior = value.as_interior_field_descr().expect("InteriorFieldDescr");
+        assert_eq!(interior.field_descr().offset(), 8);
+        assert_eq!(interior.field_descr().index_in_parent(), 1);
+        assert_eq!(interior.array_descr().item_size(), 16);
+        assert!(std::sync::Arc::ptr_eq(&value, &resolve(1)));
+        assert_ne!(value.index(), resolve(0).index());
+        let listed = interior
+            .array_descr()
+            .get_all_interiorfielddescrs()
+            .expect("get_array_descr lists the item STRUCT's fields");
+        assert_eq!(listed.len(), 2);
+        assert!(std::sync::Arc::ptr_eq(&listed[1], &value));
     }
 
     #[test]

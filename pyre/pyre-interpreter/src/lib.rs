@@ -205,10 +205,10 @@ pub mod pyframe;
 /// modules.  Production installs `space.hash_w` at boot
 /// (`pyre-jit::eval::init_jit_hooks`, before the first user statement);
 /// unit tests that build object- or str-keyed dicts must install the same
-/// single hash path on their own thread, because
-/// `pyre_object::dict_eq_hook` stores the hook thread-locally and libtest
-/// runs each `#[test]` on a fresh thread.  The `test-hooks` feature exposes
-/// the module to downstream test builds (`pyre-jit`'s dev-dependency enables
+/// single hash path because `dict_callbacks` is a process-global
+/// `OnceLock` and libtest runs each `#[test]` on a fresh thread that may
+/// not have gone through boot.  The `test-hooks` feature exposes the
+/// module to downstream test builds (`pyre-jit`'s dev-dependency enables
 /// it) whose `#[test]`s drive interpreter frames through `init_typeobjects`
 /// without compiling this crate under `cfg(test)`.
 #[cfg(any(test, feature = "test-hooks"))]
@@ -234,11 +234,12 @@ pub mod test_hooks {
         crate::builtins::hash_str_bytes(unsafe { std::slice::from_raw_parts(ptr, len) })
     }
 
-    /// Install the real `hash_w` and `hash_str` on the current test thread.
-    /// Call at the top of any `#[test]` that constructs an object/str-keyed
-    /// dict.  Public (under the same gate) so downstream test builds that
-    /// enable `test-hooks` can install the hook at their own test chokepoints
-    /// for `#[test]`s that never reach `init_typeobjects`.
+    /// Install the real `hash_w` and `hash_str` into the process-global
+    /// object-callback registry. Call at the top of any `#[test]` that
+    /// constructs an object/str-keyed dict.  Public (under the same gate)
+    /// so downstream test builds that enable `test-hooks` can install the
+    /// callbacks at their own test chokepoints for `#[test]`s that never
+    /// reach `init_typeobjects`.
     pub fn install_hash_hook() {
         // libtest gives each `#[test]` its own thread, and a thread that has
         // not entered the runtime holds no GIL -- while the dict this test is
@@ -248,8 +249,27 @@ pub mod test_hooks {
         // destructor gives the registration back when the thread exits.
         crate::module::thread::ensure_runtime_thread();
         crate::runtime_ops::register_interpreter_rpyexc_fallback();
-        pyre_object::dict_eq_hook::register_hash_w_hook(test_hash_w);
-        pyre_object::dict_eq_hook::register_hash_str_hook(test_hash_str);
+        // Skip when boot already published production callbacks
+        // (`init_jit_hooks` before `init_typeobjects`). An empty registry
+        // gets this test pair; a later identical repeat is a no-op.
+        if pyre_object::dict_callbacks::interpreter_object_callbacks().is_none() {
+            pyre_object::dict_callbacks::register_interpreter_object_callbacks(
+                pyre_object::dict_callbacks::InterpreterObjectCallbacks {
+                    eq_w: test_eq_w,
+                    hash_w: test_hash_w,
+                    hash_str: test_hash_str,
+                    compares_by_identity: test_compares_by_identity,
+                },
+            );
+        }
+    }
+
+    unsafe fn test_eq_w(a: PyObjectRef, b: PyObjectRef) -> bool {
+        pyre_object::dictmultiobject::dict_keys_equal(a, b)
+    }
+
+    unsafe fn test_compares_by_identity(_w_type: PyObjectRef) -> bool {
+        false
     }
 
     /// MiniMark collect-on-alloc harness shared by pack_varargs, dict

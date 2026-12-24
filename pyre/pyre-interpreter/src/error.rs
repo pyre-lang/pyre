@@ -1,6 +1,6 @@
 use pyre_object::PyObjectRef;
 use pyre_object::interp_exceptions::{
-    EXC_KIND_COUNT, ExcKind, exc_kind_name, w_exception_new, w_exception_new_wtf8,
+    ExcKind, exc_kind_name, w_exception_new, w_exception_new_wtf8,
 };
 use ruff_text_size::Ranged;
 use rustpython_compiler::{ast, parser};
@@ -639,14 +639,6 @@ pub struct PyErrorObject {
     /// merely unwinding through.  Set on the first dispatch regardless of
     /// whether an active exception was found, mirroring the `finally`.
     pub context_recorded: bool,
-    /// Set only on the immortal carriers paired with
-    /// `rpython/rtyper/exceptiondata.py
-    /// ExceptionData.get_standard_ll_exc_instance`.  Upstream tells such a
-    /// low-level exception from an `OperationError` by its class at the
-    /// interpreter's catch site; here both are `PYERROR_TYPE`, so the
-    /// distinction is this field, read with an ordinary field load that the
-    /// tracer records and the blackhole executes.
-    pub prebuilt: bool,
     /// Which `argument.py ArgErr` class the error is.  Upstream raises
     /// `ArgErr` and `OperationError` by class and `parse_obj` /
     /// `parse_into_scope` catch by class; here both are `PYERROR_TYPE`, so
@@ -706,6 +698,16 @@ pub fn is_pyerror_object(obj: pyre_object::PyObjectRef) -> bool {
     !obj.is_null() && std::ptr::eq(unsafe { (*obj).ob_type }, &PYERROR_TYPE)
 }
 
+/// `exceptiondata.py get_standard_ll_exc_instance` / `compile.py memory_error`: a reusable low-level exception
+/// instance that is raised as itself and converted to an OperationError only by the catching code.
+/// Residual: the prebuilt instances live in process-global `OnceLock` cells (`get_standard_ll_exc_instance` is a
+/// translation-time constant upstream), which the annotator cannot read.
+#[majit_macros::dont_look_inside]
+pub fn is_reusable_ll_exc_instance(word: PyObjectRef) -> bool {
+    pyre_object::interp_exceptions::memory_error_singleton_prebuilt() == Some(word)
+        || pyre_object::interp_exceptions::standard_exc_instance_kind_prebuilt(word).is_some()
+}
+
 /// The application-level exception object of a JIT exception-cell word.
 /// A carrier yields its memoised `get_w_value` (`error.py OperationError.get_w_value`);
 /// any other word is already that object.
@@ -742,6 +744,10 @@ pub fn set_exc_cell_application_traceback(word: PyObjectRef, traceback: PyObject
     if is_pyerror_object(word) {
         PyError::from_raw(word).set_traceback(traceback);
     } else if !word.is_null() && unsafe { pyre_object::is_exception(word) } {
+        // Tracebacks live on OperationError (`pytraceback.py record_application_traceback`).
+        if is_reusable_ll_exc_instance(word) {
+            return;
+        }
         unsafe { pyre_object::interp_exceptions::w_exception_set_traceback(word, traceback) };
     }
 }
@@ -1122,7 +1128,6 @@ fn alloc_pyerror_object(
         application_traceback,
         attach_tb,
         context_recorded,
-        prebuilt: false,
         arg_err: ArgErrClass::NotArgErr,
         reraise_lasti,
         w_name_context,
@@ -1133,134 +1138,6 @@ fn alloc_pyerror_object(
         fmt_code: 0,
     });
     PyError(unsafe { std::ptr::NonNull::new_unchecked(obj as pyre_object::PyObjectRef) })
-}
-
-static MEMORY_ERROR_CARRIER: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-static STANDARD_EXC_CARRIERS: [std::sync::OnceLock<usize>; EXC_KIND_COUNT] =
-    [const { std::sync::OnceLock::new() }; EXC_KIND_COUNT];
-
-/// Build the `OperationError` paired with an RPython reusable prebuilt
-/// exception instance.
-///
-/// `rpython/rtyper/exceptiondata.py
-/// ExceptionData.get_standard_ll_exc_instance` supplies the immortal W value;
-/// `pypy/interpreter/error.py OperationError` is the interpreter exception
-/// carrier around it.  Like the W singleton, this object is allocated outside
-/// the moving heap and is kept alive for the process lifetime.  Its managed
-/// children are visited beside the W singleton roots by
-/// [`for_each_prebuilt_exception_carrier`].
-fn alloc_prebuilt_exception_carrier(w_value: PyObjectRef, kind: ExcKind) -> PyObjectRef {
-    let w_type = crate::baseobjspace::exception_getclass(w_value);
-    pyre_object::lltype::malloc_typed(PyErrorObject {
-        ob_header: pyre_object::PyObject {
-            ob_type: &PYERROR_TYPE,
-            w_class: pyre_object::pyobject::get_instantiate(&PYERROR_TYPE),
-        },
-        kind: PyError::kind_from_exc(kind),
-        w_type,
-        message: std::ptr::null_mut(),
-        exc_object: w_value,
-        application_traceback: std::ptr::null_mut(),
-        attach_tb: true,
-        context_recorded: false,
-        prebuilt: true,
-        arg_err: ArgErrClass::NotArgErr,
-        reraise_lasti: -1,
-        w_name_context: std::ptr::null_mut(),
-        w_obj_context: std::ptr::null_mut(),
-        fmt_x0: std::ptr::null_mut(),
-        fmt_xstring0: std::ptr::null_mut(),
-        fmt_xstring1: std::ptr::null_mut(),
-        fmt_code: 0,
-    }) as PyObjectRef
-}
-
-/// Prebuilt carrier paired with `compile.py`'s allocation-failure
-/// `memory_error` value.
-pub fn memory_error_carrier() -> PyObjectRef {
-    *MEMORY_ERROR_CARRIER.get_or_init(|| {
-        alloc_prebuilt_exception_carrier(
-            pyre_object::interp_exceptions::memory_error_singleton(),
-            ExcKind::MemoryError,
-        ) as usize
-    }) as PyObjectRef
-}
-
-/// Read the prebuilt MemoryError carrier without allocating it.
-pub fn memory_error_carrier_prebuilt() -> Option<PyObjectRef> {
-    MEMORY_ERROR_CARRIER.get().map(|&raw| raw as PyObjectRef)
-}
-
-/// Prebuilt MemoryError carrier prepared for one allocation-failure raise.
-pub fn memory_error_carrier_for_raise() -> PyObjectRef {
-    let carrier = memory_error_carrier();
-    reset_prebuilt_carrier_for_raise(carrier);
-    carrier
-}
-
-/// Carrier paired with `ExceptionData.get_standard_ll_exc_instance(kind)`.
-pub fn standard_exc_carrier(kind: ExcKind) -> PyObjectRef {
-    let slot = &STANDARD_EXC_CARRIERS[kind as u8 as usize];
-    *slot.get_or_init(|| {
-        alloc_prebuilt_exception_carrier(
-            pyre_object::interp_exceptions::standard_exc_instance(kind),
-            kind,
-        ) as usize
-    }) as PyObjectRef
-}
-
-/// Whether a carrier is a reusable low-level exception-cell value.
-///
-/// `rpython/rtyper/exceptiondata.py ExceptionData.get_standard_ll_exc_instance`
-/// reuses the low-level exception; `pypy/interpreter/error.py OperationError`
-/// owns fresh per-raise state when the interpreter catches it. The answer is
-/// the carrier's own [`PyErrorObject::prebuilt`] field, so the exception-cell
-/// conversion reads no process-global slot.
-fn is_prebuilt_exception_carrier(carrier: PyObjectRef) -> bool {
-    unsafe { (*(carrier as *const PyErrorObject)).prebuilt }
-}
-
-/// Map an exact prebuilt W instance to the immortal carrier paired with it.
-/// Missing W singleton slots are only read, never materialised.
-pub fn prebuilt_carrier_for_exc_object(w_value: PyObjectRef) -> Option<PyObjectRef> {
-    if pyre_object::interp_exceptions::memory_error_singleton_prebuilt() == Some(w_value) {
-        return Some(memory_error_carrier());
-    }
-    pyre_object::interp_exceptions::standard_exc_instance_kind_prebuilt(w_value)
-        .map(standard_exc_carrier)
-}
-
-/// Reset state that belongs to one publication of a reusable carrier.
-///
-/// `pypy/interpreter/pytraceback.py record_application_traceback` prepends to
-/// `OperationError._application_traceback`; retaining that field on a prebuilt
-/// carrier would splice the previous raise into the next one.  The other
-/// dispatch latches are per-raise for the same reason.
-pub fn reset_prebuilt_carrier_for_raise(carrier: PyObjectRef) {
-    unsafe {
-        let error = &mut *(carrier as *mut PyErrorObject);
-        // Every reference write is a clear, so no old-to-young edge is
-        // created and no write barrier is required on the OOM-safe path.
-        error.application_traceback = std::ptr::null_mut();
-        error.attach_tb = true;
-        error.context_recorded = false;
-        error.reraise_lasti = -1;
-        error.w_name_context = std::ptr::null_mut();
-        error.w_obj_context = std::ptr::null_mut();
-    }
-}
-
-/// Visit every prebuilt carrier already materialised, without forcing a new
-/// one.  The caller owns tracing the carrier's inline GC fields.
-pub fn for_each_prebuilt_exception_carrier(mut visit: impl FnMut(PyObjectRef)) {
-    if let Some(&raw) = MEMORY_ERROR_CARRIER.get() {
-        visit(raw as PyObjectRef);
-    }
-    for slot in STANDARD_EXC_CARRIERS.iter() {
-        if let Some(&raw) = slot.get() {
-            visit(raw as PyObjectRef);
-        }
-    }
 }
 
 /// `error.py get_operrcls2.OpErrFmt.__init__` for a single operand (`%T`,
@@ -1297,7 +1174,6 @@ pub(crate) fn make_pyerror_deferred_t(
         application_traceback: std::ptr::null_mut(),
         attach_tb: true,
         context_recorded: false,
-        prebuilt: false,
         arg_err: ArgErrClass::NotArgErr,
         reraise_lasti: -1,
         w_name_context: std::ptr::null_mut(),
@@ -1335,7 +1211,6 @@ fn make_pyerror_noargs(
         application_traceback: std::ptr::null_mut(),
         attach_tb: true,
         context_recorded: false,
-        prebuilt: false,
         arg_err: ArgErrClass::NotArgErr,
         reraise_lasti: -1,
         w_name_context: std::ptr::null_mut(),
@@ -1814,35 +1689,18 @@ pub unsafe fn operation_error_normalize_exception(
 ///
 /// # Safety
 /// `obj` must point to a live `PyErrorObject` or `W_BaseException`.
-pub unsafe fn pyerror_from_exc_object(mut obj: *mut pyre_object::PyObject) -> *mut PyErrorObject {
-    let mut carrier_traceback = std::ptr::null_mut();
+pub unsafe fn pyerror_from_exc_object(obj: *mut pyre_object::PyObject) -> *mut PyErrorObject {
     if is_pyerror_object(obj) {
-        if !is_prebuilt_exception_carrier(obj) {
-            return obj as *mut PyErrorObject;
-        }
-        // Low-level reusable instances must not become a frame's retained
-        // OperationError (`exceptiondata.py get_standard_ll_exc_instance`,
-        // `error.py OperationError.__init__`). The W is pinned below before
-        // allocating the fresh carrier, just like a legacy W cell value.
-        // `record_application_traceback` appended this raise's entries to
-        // the carrier (`pytraceback.py`), so the fresh carrier takes that
-        // chain rather than the W's older `w_traceback`.
-        let carrier = obj as *const PyErrorObject;
-        carrier_traceback = unsafe { (*carrier).application_traceback };
-        obj = unsafe { (*carrier).exc_object };
+        return obj as *mut PyErrorObject;
     }
     unsafe {
         let roots = pyre_object::gc_roots::push_roots();
-        // The carrier's traceback was copied out next to `exc_object`, so
-        // both words are published in one run before any normalization.
-        let obj_slot = roots.pin_roots(&[obj, carrier_traceback]);
+        let obj_slot = roots.pin_roots(&[obj, std::ptr::null_mut()]);
         let tb_slot = obj_slot + 1;
-        if roots.get(tb_slot).is_null() {
-            roots.set(
-                tb_slot,
-                pyre_object::interp_exceptions::w_exception_get_traceback(roots.get(obj_slot)),
-            );
-        }
+        roots.set(
+            tb_slot,
+            pyre_object::interp_exceptions::w_exception_get_traceback(roots.get(obj_slot)),
+        );
         let obj = roots.get(obj_slot);
         let kind = pyre_object::interp_exceptions::w_exception_get_kind(obj);
         let type_slot = pyre_object::gc_roots::shadow_stack_len();
@@ -4606,16 +4464,15 @@ fn kind_to_exc_kind(kind: PyErrorKind) -> ExcKind {
 impl PyError {
     /// Build a JIT exception-cell word as a carrier.
     ///
-    /// Ordinary [`PyErrorObject`] words keep their carrier. Reusable prebuilt
-    /// cell values are wrapped afresh from their W value, as interpreter catches
-    /// construct `error.py OperationError` around low-level exceptions supplied
-    /// by `exceptiondata.py get_standard_ll_exc_instance`.
+    /// Ordinary [`PyErrorObject`] words keep their carrier. A low-level
+    /// exception (`exceptiondata.py get_standard_ll_exc_instance`) is wrapped
+    /// into `error.py OperationError` when the catching code converts it.
     ///
     /// # Safety
     /// `value` must name either a live `PyErrorObject` or `W_BaseException`.
     #[inline]
     pub unsafe fn from_exc_cell(value: pyre_object::PyObjectRef) -> PyError {
-        if is_pyerror_object(value) && !is_prebuilt_exception_carrier(value) {
+        if is_pyerror_object(value) {
             PyError::from_raw(value)
         } else {
             unsafe { PyError::from_exc_object(value) }

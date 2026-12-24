@@ -42,6 +42,10 @@ pub enum SliceElem {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ArgConversion {
     Word,
+    /// Function pointer (`FnPtr`). `history.py` `getkind`: raw
+    /// `Ptr(FuncType)` is `"int"`, one word. The adapter transmutes the
+    /// register; `JitWordArg` cannot name every HRTB fn-pointer type.
+    FnPtr,
     F64,
     GcRef {
         rooted: bool,
@@ -139,6 +143,9 @@ pub enum ArgConversion {
 pub enum ResultConversion {
     Void,
     Word,
+    /// Function pointer (`FnPtr`). `history.py` `getkind`: raw
+    /// `Ptr(FuncType)` is `"int"`, one word.
+    FnPtr,
     F64,
     GcRef,
     /// `Option<GcRef/NonNull/&T/PyError>` as one word. None is the null
@@ -622,11 +629,31 @@ fn classify_aggregate_arg(
     Err(arg_shape_of(ty, class, false))
 }
 
+/// Generic `RecordRepr` whose type args are shell-rebuildable. Native Drop
+/// of the rebuilt value runs on the storage box (`gc_alloc_storage_box`),
+/// not on the shell. Leaf `!Copy` records (`NumberStringParser`: borrowed
+/// `&str`) stay `arg-record-by-value`.
+fn record_shell_rebuildable(ty: &TyShape) -> bool {
+    if ty_has_fat_native_layout(ty) {
+        return false;
+    }
+    match ty {
+        TyShape::Adt { args, .. } if !args.is_empty() => args.iter().all(arg_payload_rebuildable),
+        _ => false,
+    }
+}
+
 fn try_rtyped_arg(ty: &TyShape, is_copy: bool) -> Option<Result<ArgConversion, &'static str>> {
     // `rtyped_rebuild_copy` / nested payload loads need T: Copy, including a
     // Result Err. A non-Copy Result (non-Copy Err included) stays
     // `arg-enum-by-value` so the adapter does not bit-copy the Err.
-    if !is_copy || record_arg_is_drop(ty) {
+    if record_arg_is_drop(ty) {
+        return None;
+    }
+    if !is_copy {
+        if is_record_adt(ty) && record_shell_rebuildable(ty) {
+            return Some(rtyped_arg_instance(ty, RtypedShape::Record));
+        }
         return None;
     }
     if let Some(inner) = option_inner(ty) {
@@ -821,7 +848,7 @@ fn param_is_copy(decl: &SymbolicTargetDecl, i: usize, ty: &TyShape) -> bool {
 fn ty_is_copy_structural(ty: &TyShape) -> bool {
     match ty {
         TyShape::Unit | TyShape::Bool | TyShape::Char => true,
-        TyShape::Int { .. } | TyShape::Float { .. } => true,
+        TyShape::Int { .. } | TyShape::Float { .. } | TyShape::FnPtr => true,
         TyShape::RawPtr { .. } => true,
         TyShape::Ref { mutable: false, .. } => true,
         TyShape::BorrowedScalarAdt { mutable: false, .. } => true,
@@ -847,6 +874,7 @@ fn is_rtyped_payload(result: &ResultConversion) -> bool {
         result,
         ResultConversion::Void
             | ResultConversion::Word
+            | ResultConversion::FnPtr
             | ResultConversion::F64
             | ResultConversion::GcRef
             | ResultConversion::OptionNiche
@@ -1193,7 +1221,7 @@ fn arg_shape_of(ty: &TyShape, class: Option<char>, fat: bool) -> &'static str {
         match ty {
             TyShape::Float { bits: 64 } => "arg-float-as-word",
             TyShape::Float { .. } => "arg-float",
-            TyShape::Bool | TyShape::Char | TyShape::Int { bits: 1..=64, .. }
+            TyShape::Bool | TyShape::Char | TyShape::Int { bits: 1..=64, .. } | TyShape::FnPtr
                 if matches!(class, Some('r')) =>
             {
                 "arg-int-as-ref"
@@ -1517,6 +1545,7 @@ fn conversion_abi(conversion: &ArgConversion) -> &'static str {
         ArgConversion::RawSlice { .. } => "ww",
         ArgConversion::Receiver { inner, .. } => conversion_abi(inner),
         ArgConversion::Word
+        | ArgConversion::FnPtr
         | ArgConversion::BorrowedScalarAdt { .. }
         | ArgConversion::FrameAnchorWord { .. }
         | ArgConversion::GcRef { .. }
@@ -1764,6 +1793,7 @@ fn classify_shape(
     let conversion = match ty {
         TyShape::Bool | TyShape::Char if !wants_gcref => ArgConversion::Word,
         TyShape::Int { bits, .. } if *bits <= 64 && !wants_gcref => ArgConversion::Word,
+        TyShape::FnPtr if !wants_gcref => ArgConversion::FnPtr,
         TyShape::Float { bits: 64 } => return Err("arg-float-as-word"),
         TyShape::RawPtr { sized: true, .. } => {
             if wants_gcref && is_gc_object_ptr(ty) {
@@ -1907,6 +1937,7 @@ fn result_abi_char(result: &ResultConversion) -> char {
         ResultConversion::Void => 'v',
         ResultConversion::F64 => 'f',
         ResultConversion::Word
+        | ResultConversion::FnPtr
         | ResultConversion::GcRef
         | ResultConversion::OptionNiche
         | ResultConversion::OptionScalar { .. }
@@ -1928,6 +1959,8 @@ fn is_scalar_int_ty(ty: &TyShape) -> bool {
     match ty {
         TyShape::Bool | TyShape::Char => true,
         TyShape::Int { bits, .. } => *bits <= 64,
+        // `history.py` `getkind`: raw `Ptr(FuncType)` is `"int"`.
+        TyShape::FnPtr => true,
         _ => false,
     }
 }
@@ -2039,6 +2072,7 @@ fn classify_result(ty: &TyShape, class: char) -> Result<ResultConversion, &'stat
         t if is_nonnull_adt(t) && class == 'r' => Ok(ResultConversion::GcRef),
         TyShape::Bool | TyShape::Char if class != 'r' => Ok(ResultConversion::Word),
         TyShape::Int { bits, .. } if *bits <= 64 && class != 'r' => Ok(ResultConversion::Word),
+        TyShape::FnPtr if class != 'r' => Ok(ResultConversion::FnPtr),
         TyShape::RawPtr { sized: true, .. } | TyShape::Ref { sized: true, .. } => {
             Ok(ResultConversion::Word)
         }
@@ -2310,6 +2344,112 @@ fn generic_args_of(ty: &str) -> Option<Vec<&str>> {
     Some(crate::front::mir::split_top_level_type_args(
         &ty[open + 1..ty.len() - 1],
     ))
+}
+
+/// The integer named `spelling`; the inverse of [`int_spelling`].
+fn int_shape(spelling: &str) -> Option<TyShape> {
+    let (signed, bits, pointer_sized) = match spelling {
+        "i8" => (true, 8, false),
+        "i16" => (true, 16, false),
+        "i32" => (true, 32, false),
+        "i64" => (true, 64, false),
+        "isize" => (true, usize::BITS, true),
+        "u8" => (false, 8, false),
+        "u16" => (false, 16, false),
+        "u32" => (false, 32, false),
+        "u64" => (false, 64, false),
+        "usize" => (false, usize::BITS, true),
+        _ => return None,
+    };
+    Some(TyShape::Int {
+        signed,
+        bits,
+        pointer_sized,
+    })
+}
+
+/// Parse a Charon-rendered `instance_args` spelling into a [`TyShape`].
+/// Lifetimes are dropped. Bound[0, i] substitution uses this so a residual
+/// `__inst_` graph sees the monomorph's argument types (`substituted_signature`).
+pub fn ty_shape_from_instance_arg(arg: &str) -> TyShape {
+    let t = arg.trim();
+    if t.is_empty() {
+        return TyShape::Other;
+    }
+    if t == "()" {
+        return TyShape::Unit;
+    }
+    match t {
+        "bool" => return TyShape::Bool,
+        "char" => return TyShape::Char,
+        "str" => return TyShape::Str,
+        "f32" => return TyShape::Float { bits: 32 },
+        "f64" => return TyShape::Float { bits: 64 },
+        _ => {}
+    }
+    if let Some(int) = int_shape(t) {
+        return int;
+    }
+    if let Some(pointee) = t.strip_prefix("*mut ") {
+        let inner = ty_shape_from_instance_arg(pointee);
+        let sized = !is_unsized_spelling(pointee);
+        return TyShape::RawPtr {
+            mutable: true,
+            sized,
+            pointee: Box::new(inner),
+        };
+    }
+    if let Some(pointee) = t.strip_prefix("*const ") {
+        let inner = ty_shape_from_instance_arg(pointee);
+        let sized = !is_unsized_spelling(pointee);
+        return TyShape::RawPtr {
+            mutable: false,
+            sized,
+            pointee: Box::new(inner),
+        };
+    }
+    if let Some(pointee) = t.strip_prefix("&mut ") {
+        let inner = ty_shape_from_instance_arg(pointee);
+        let sized = !is_unsized_spelling(pointee);
+        return TyShape::Ref {
+            mutable: true,
+            sized,
+            pointee: Box::new(inner),
+        };
+    }
+    if let Some(pointee) = t.strip_prefix('&') {
+        let pointee = pointee.trim_start();
+        let inner = ty_shape_from_instance_arg(pointee);
+        let sized = !is_unsized_spelling(pointee);
+        return TyShape::Ref {
+            mutable: false,
+            sized,
+            pointee: Box::new(inner),
+        };
+    }
+    if t.starts_with('(') && t.ends_with(')') {
+        let inner = &t[1..t.len() - 1];
+        let parts = crate::front::mir::split_top_level_type_args(inner);
+        if parts.is_empty() {
+            return TyShape::Unit;
+        }
+        return TyShape::Tuple {
+            elems: parts.into_iter().map(ty_shape_from_instance_arg).collect(),
+        };
+    }
+    if let Some(open) = t.find('<')
+        && t.ends_with('>')
+    {
+        let path = t[..open].to_string();
+        let args = crate::front::mir::split_top_level_type_args(&t[open + 1..t.len() - 1]);
+        let args = args
+            .into_iter()
+            .filter(|part| !part.trim().starts_with('\''))
+            .map(ty_shape_from_instance_arg)
+            .collect();
+        return TyShape::adt(path, args);
+    }
+    TyShape::adt(t, Vec::new())
 }
 
 /// Convert one Charon-rendered instance arg to a Rust type/const spelling
@@ -2661,6 +2801,7 @@ fn is_primitive_path(path: &str) -> bool {
             | "bool"
             | "char"
             | "str"
+            | "()"
     )
 }
 
@@ -3169,12 +3310,29 @@ fn collapse_private_alloc_layout_module(segs: &mut Vec<String>) {
     }
 }
 
+/// Host crates link `std`, which re-exports `alloc`. Charon names the
+/// `alloc` crate; rustc does not inject it as an implicit extern, so a
+/// turbofish `::<alloc::string::String>` fails in the include. Collapsed
+/// `alloc::layout::Layout` is `std::alloc::Layout`.
+fn rewrite_alloc_crate_head(segs: &mut Vec<String>) {
+    if segs.first().map(String::as_str) != Some("alloc") {
+        return;
+    }
+    if segs.len() == 2 && matches!(segs[1].as_str(), "Layout" | "LayoutError") {
+        segs[0] = "std".to_string();
+        segs.insert(1, "alloc".to_string());
+        return;
+    }
+    segs[0] = "std".to_string();
+}
+
 fn rewrite_path_segs(segs: &[String], owner_crate: &str) -> Result<String, GenericSkip> {
     if segs.is_empty() {
         return Err(GenericSkip::Unspellable);
     }
     let mut segs = segs.to_vec();
     collapse_private_alloc_layout_module(&mut segs);
+    rewrite_alloc_crate_head(&mut segs);
     if segs[0] == owner_crate {
         let mut out = String::from("crate");
         for seg in &segs[1..] {
@@ -3775,6 +3933,42 @@ mod tests {
         .expect_err("u32 result is not a GCREF");
         assert_eq!(err, "ret-shape");
         assert_eq!(result_reject_detail(&output), "int-as-ref");
+    }
+
+    /// `history.py` `getkind`: raw `Ptr(FuncType)` is `"int"`, one `w` word.
+    #[test]
+    fn fnptr_result_is_one_int_word() {
+        let plan = plan_adapter(&target(
+            ">w",
+            decl(Vec::new(), TyShape::FnPtr, false),
+            LoweredSignature {
+                args: Vec::new(),
+                result: 'i',
+                exception_transformed: false,
+                source_params: Some(Vec::new()),
+            },
+            false,
+        ))
+        .expect("function-pointer result is one int word");
+        assert_eq!(plan.result, ResultConversion::FnPtr);
+        assert_eq!(plan.result_abi, 'w');
+    }
+
+    #[test]
+    fn other_result_stays_ret_shape() {
+        let err = plan_adapter(&target(
+            ">w",
+            decl(Vec::new(), TyShape::Other, false),
+            LoweredSignature {
+                args: Vec::new(),
+                result: 'i',
+                exception_transformed: false,
+                source_params: Some(Vec::new()),
+            },
+            false,
+        ))
+        .expect_err("Never / TraitType stay unpublished");
+        assert_eq!(err, "ret-shape");
     }
 
     #[test]
@@ -4470,7 +4664,23 @@ mod tests {
         );
         assert_eq!(
             spell_instance_arg("alloc::layout::Layout", "pyre_object").unwrap(),
-            "alloc::Layout"
+            "std::alloc::Layout"
+        );
+    }
+
+    #[test]
+    fn spell_instance_arg_rewrites_alloc_crate_to_std() {
+        assert_eq!(
+            spell_instance_arg("alloc::string::String", "pyre_interpreter").unwrap(),
+            "std::string::String"
+        );
+        assert_eq!(
+            spell_instance_arg("alloc::vec::Vec<u8>", "pyre_object").unwrap(),
+            "std::vec::Vec<u8>"
+        );
+        assert_eq!(
+            spell_instance_arg("alloc::alloc::Global", "pyre_object").unwrap(),
+            "std::alloc::Global"
         );
     }
 
@@ -4597,6 +4807,73 @@ mod tests {
             } => {
                 assert_eq!(intern_owner, "dictmultiobject::ObjectKey");
                 assert_eq!(rust_path, "pyre_object::dictmultiobject::ObjectKey");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn generic_noncopy_record_arg_is_rtyped_instance() {
+        let ty = TyShape::adt(
+            "pyre_object::rordereddict::RDict",
+            vec![
+                adt_leaf_ty("pyre_object::dictmultiobject::ObjectKey"),
+                TyShape::Unit,
+                adt_leaf_ty("pyre_object::dictmultiobject::ObjectKeyBuildHasher"),
+            ],
+        );
+        assert_eq!(
+            intern_owner_of(&ty).as_deref(),
+            Some("rordereddict::RDict<ObjectKey,(),ObjectKeyBuildHasher>")
+        );
+        let plan = plan_adapter(&arg_shape_target(
+            "w>w",
+            ty,
+            SourceParamSlot::Word { class: 'r' },
+            'r',
+            'i',
+        ))
+        .expect("RDict arg");
+        match &plan.args[0].conversion {
+            ArgConversion::RtypedInstance {
+                intern_owner,
+                shape: RtypedShape::Record,
+                rust_path,
+            } => {
+                assert_eq!(
+                    intern_owner,
+                    "rordereddict::RDict<ObjectKey,(),ObjectKeyBuildHasher>"
+                );
+                assert_eq!(
+                    rust_path,
+                    "pyre_object::rordereddict::RDict<pyre_object::dictmultiobject::ObjectKey,(),pyre_object::dictmultiobject::ObjectKeyBuildHasher>"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn ty_shape_from_instance_arg_parses_generic_rdict() {
+        let ty = ty_shape_from_instance_arg(
+            "pyre_object::rordereddict::RDict<pyre_object::dictmultiobject::ObjectKey,(),pyre_object::dictmultiobject::ObjectKeyBuildHasher>",
+        );
+        match ty {
+            TyShape::Adt { path, args, .. } => {
+                assert_eq!(path, "pyre_object::rordereddict::RDict");
+                assert_eq!(args.len(), 3);
+                assert!(matches!(
+                    &args[0],
+                    TyShape::Adt { path, args, .. }
+                        if path == "pyre_object::dictmultiobject::ObjectKey" && args.is_empty()
+                ));
+                assert!(matches!(args[1], TyShape::Unit));
+                assert!(matches!(
+                    &args[2],
+                    TyShape::Adt { path, args, .. }
+                        if path == "pyre_object::dictmultiobject::ObjectKeyBuildHasher"
+                            && args.is_empty()
+                ));
             }
             other => panic!("{other:?}"),
         }
@@ -5255,6 +5532,16 @@ mod tests {
     }
 
     #[test]
+    fn instance_arg_integer_keeps_its_declared_name() {
+        for name in [
+            "i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize",
+        ] {
+            let shape = ty_shape_from_instance_arg(name);
+            assert_eq!(rust_ty_path(&shape).as_deref(), Some(name));
+        }
+    }
+
+    #[test]
     fn slice_element_is_the_declared_integer() {
         for (name, int) in word_ints() {
             assert_eq!(slice_elem(&int), Ok(SliceElem::Primitive(name)));
@@ -5873,6 +6160,27 @@ mod tests {
         )
         .expect("primitive Self UFCS");
         assert_eq!(path, "<i64 as super::DirectCompare>::direct_compare");
+    }
+
+    #[test]
+    fn turbofish_trait_on_unit_self() {
+        let path = adapter_call_path(
+            "pyre_object",
+            &["pyre_object".into(), "rordereddict_entries".into()],
+            "pyre_object::rordereddict_entries::gc_word",
+            "rordereddict_entries::<Impl>::<impl pyre_object::rordereddict_entries::GcRefOffsets<()>>::gc_word",
+            &trait_decl(
+                false,
+                true,
+                Some("()"),
+                Some("pyre_object::rordereddict_entries::GcRefOffsets"),
+                0,
+            ),
+            &[],
+            0,
+        )
+        .expect("unit Self UFCS");
+        assert_eq!(path, "<() as super::GcRefOffsets>::gc_word");
     }
 
     #[test]

@@ -398,6 +398,13 @@ fn walk_frame_state_cell(
     }
 }
 
+/// Session extra-area twin of [`walk_frame_state_roots`] for a helper
+/// `LiveFrameRegs` bank that may not yet have an `InlineFrameStateGuard`.
+/// Boxes use `NONE` like framestack parents; concretes are still walked.
+pub(crate) fn walk_live_frame_state(state: &WalkFrameState, visitor: &mut dyn FnMut(&mut GcRef)) {
+    state.walk_gc_roots(majit_metainterp::FrontendResrefOwner::NONE, visitor);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

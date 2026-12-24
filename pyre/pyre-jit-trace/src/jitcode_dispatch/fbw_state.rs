@@ -1950,6 +1950,7 @@ pub(crate) fn fbw_traceback_journal_head(
     exception: pyre_object::PyObjectRef,
 ) -> Option<pyre_object::PyObjectRef> {
     if exception.is_null()
+        || pyre_interpreter::error::is_reusable_ll_exc_instance(exception)
         || !(unsafe { pyre_object::is_exception(exception) }
             || pyre_interpreter::error::is_pyerror_object(exception))
     {
@@ -1969,6 +1970,9 @@ pub(crate) fn fbw_traceback_journal_push_if_attached(
     let Some(previous_head) = previous_head else {
         return;
     };
+    if pyre_interpreter::error::is_reusable_ll_exc_instance(exception) {
+        return;
+    }
     let node = pyre_interpreter::error::exc_cell_application_traceback(exception);
     if node == previous_head {
         return;
@@ -4091,6 +4095,9 @@ pub fn fbw_store_journal_rollback() {
     FBW_TRACEBACK_STORE_JOURNAL.with(|j| {
         let mut entries = j.borrow_mut();
         while let Some((exception, node)) = entries.pop() {
+            if pyre_interpreter::error::is_reusable_ll_exc_instance(exception) {
+                continue;
+            }
             let next = unsafe { pyre_interpreter::pytraceback::w_pytraceback_get_w_next(node) };
             let head = pyre_interpreter::error::exc_cell_application_traceback(exception);
             if head == node {

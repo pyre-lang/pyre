@@ -829,6 +829,7 @@ fn subst_kind_value(
     let mut kind: Value = serde_json::from_str(raw).ok()?;
     substitute_type_vars(&mut kind, llbc, types, const_generics);
     substitute_clauses(&mut kind, llbc, trait_refs);
+    normalize_trait_impl_projections(&mut kind, llbc);
     Some(kind)
 }
 
@@ -1024,7 +1025,13 @@ pub(crate) fn resolved_trait_impl_id(payload: &Value, llbc: &Llbc) -> Option<u64
 /// `trait_refs[0]` is this TraitImpl and `types` are the predicate's
 /// Self (and the trait's type arguments). Extra method clauses are
 /// concatenated by `merge_impl_and_method_generics`.
-pub(crate) fn trait_impl_method(payload: &Value, llbc: &Llbc) -> Option<(u64, Value)> {
+/// `call_generics` is the `RegularCall.generics` beside `kind: Trait`
+/// (method-level type / const / clause arguments).
+pub(crate) fn trait_impl_method(
+    payload: &Value,
+    call_generics: Option<&Value>,
+    llbc: &Llbc,
+) -> Option<(u64, Value)> {
     let arr = payload.as_array()?;
     let mut path = Vec::new();
     let resolved = resolve_trait_ref(arr.first()?, llbc, &mut path)?;
@@ -1035,23 +1042,57 @@ pub(crate) fn trait_impl_method(payload: &Value, llbc: &Llbc) -> Option<(u64, Va
         .pointer("/kind/TraitImpl/generics")
         .cloned()
         .unwrap_or_else(|| Value::Object(Default::default()));
-    match listed_fn_id {
-        Some(fn_id) if !llbc.fn_by_id(fn_id).is_some_and(|fd| fd.is_trait_default()) => {
-            Some((fn_id, impl_generics))
-        }
-        listed => {
-            // Inherited default (listed as `TraitDefault` on the impl row or
-            // omitted from `methods` and kept on `TraitDecl.methods[i].default_id`).
-            let fn_id = listed.or_else(|| {
-                let trait_id = trait_decl_pred(&resolved)?.get("id")?.as_u64()?;
-                llbc.trait_by_id(trait_id)?
-                    .methods
-                    .get(method_idx as usize)?
-                    .default_id
-            })?;
-            let generics = trait_default_instantiation_generics(&resolved, impl_id, llbc)
-                .unwrap_or(impl_generics);
-            Some((fn_id, generics))
+    // An override listed on the impl row is instantiated by the impl's own
+    // parameters.
+    if let Some(fn_id) = listed_fn_id
+        && !llbc.fn_by_id(fn_id).is_some_and(|fd| fd.is_trait_default())
+    {
+        return Some((fn_id, impl_generics));
+    }
+    // Inherited default (listed as `TraitDefault` on the impl row or
+    // omitted from `methods` and kept on `TraitDecl.methods[i].default_id`).
+    let fn_id = listed_fn_id.or_else(|| {
+        let trait_id = trait_decl_pred(&resolved)?.get("id")?.as_u64()?;
+        llbc.trait_by_id(trait_id)?
+            .methods
+            .get(method_idx as usize)?
+            .default_id
+    })?;
+    // objectmodel.py import_from_mixin copies each mixin method per class;
+    // rpbc.py MethodsPBCRepr makes self.unwrap a direct call to that class's method.
+    let generics = llbc
+        .fn_by_id(fn_id)
+        .and_then(|fd| {
+            provided_trait_default_generics(
+                fd,
+                llbc,
+                impl_id,
+                &resolved,
+                &impl_generics,
+                call_generics,
+            )
+        })
+        .or_else(|| {
+            let mut generics = trait_default_instantiation_generics(&resolved, impl_id, llbc)?;
+            append_call_generics(&mut generics, call_generics);
+            Some(generics)
+        })
+        .unwrap_or(impl_generics);
+    Some((fn_id, generics))
+}
+
+/// Method-level arguments follow the trait's own in a provided method's
+/// binder, so `RegularCall.generics` is appended list by list.
+fn append_call_generics(generics: &mut Value, call_generics: Option<&Value>) {
+    let Some(call_generics) = call_generics.map(peel_generic_args) else {
+        return;
+    };
+    for key in ["types", "const_generics", "trait_refs"] {
+        let Some(more) = call_generics.get(key).and_then(Value::as_array) else {
+            continue;
+        };
+        if let Some(items) = generics.get_mut(key).and_then(Value::as_array_mut) {
+            items.extend(more.iter().cloned());
         }
     }
 }
@@ -1133,66 +1174,79 @@ fn trait_default_instantiation_generics(
     Some(Value::Object(generics))
 }
 
-/// The provided default body of a trait method the impl does not override,
-/// instantiated at that impl's `Self`.
+/// Instantiation of a provided trait method the impl does not override.
+/// That FunDecl is generic over the trait (`Self`, trait params, TraitSelf)
+/// plus any method-level type parameters and `where` clauses; the impl's
+/// own GenericArgs do not match that binder.
 ///
-/// `specialize.py` `default_specialize` / `FunctionDesc.cachedgraph`: a
-/// resolved impl that inherits a default is still one graph per `Self`.
-/// `None` when the ref is a `Clause`, the impl supplies its own method, the
-/// trait has no default at this index, or `Self` is not a concrete type.
-pub(crate) fn trait_default_method(payload: &Value, llbc: &Llbc) -> Option<(u64, Value)> {
-    let arr = payload.as_array()?;
-    let mut path = Vec::new();
-    let resolved = resolve_trait_ref(arr.first()?, llbc, &mut path)?;
-    let impl_id = trait_impl_id(&resolved, llbc, &mut path)?;
-    let method_idx = arr.get(1)?.as_u64()?;
-    if impl_method_fn_id(llbc, impl_id, method_idx).is_some() {
+/// Charon stores the method-level arguments on the call's
+/// `RegularCall.generics` (`FnPtr` next to `kind: Trait`).
+/// `description.py` `FunctionDesc.specialize` keys the copy by those
+/// concrete arguments (`objectmodel.py` `import_from_mixin`).
+fn provided_trait_default_generics(
+    fd: &FunDecl,
+    llbc: &Llbc,
+    impl_id: u64,
+    resolved: &Value,
+    impl_generics: &Value,
+    call_generics: Option<&Value>,
+) -> Option<Value> {
+    if !fd.is_trait_default() {
         return None;
     }
-    let fn_id = trait_default_fn_id(llbc, impl_id, method_idx)?;
-    let generics = default_instantiation_generics(llbc, impl_id, &resolved)?;
-    Some((fn_id, generics))
-}
-
-fn trait_default_fn_id(llbc: &Llbc, impl_id: u64, method_idx: u64) -> Option<u64> {
-    let row = trait_impl_row(llbc, impl_id)?;
-    let trait_id = row.get("impl_trait")?.get("id")?.as_u64()?;
-    llbc.trait_by_id(trait_id)?
-        .methods
-        .get(method_idx as usize)?
-        .default_id
-}
-
-fn default_instantiation_generics(llbc: &Llbc, impl_id: u64, resolved: &Value) -> Option<Value> {
-    let row = trait_impl_row(llbc, impl_id)?;
-    let types = resolved
-        .pointer("/trait_decl_ref/skip_binder/generics/types")
-        .cloned()
-        .or_else(|| row.pointer("/impl_trait/generics/types").cloned())
-        .unwrap_or_else(|| Value::Array(Vec::new()));
-    if types.as_array().is_none_or(|items| items.is_empty()) {
+    let impl_trait_g = peel_generic_args(
+        llbc.trait_impls_raw()
+            .get(impl_id as usize)?
+            .get("impl_trait")?
+            .get("generics")?,
+    );
+    let (mut types, mut const_generics) = generic_args_lists(impl_trait_g);
+    let (subst_types, subst_consts) = generic_args_lists(impl_generics);
+    for ty in &mut types {
+        substitute_type_vars(ty, llbc, &subst_types, &subst_consts);
+    }
+    // concrete_type_args walks this list as Space::Const: const_var_index_at
+    // matches [{"Var": ...}, ty] only in that space.
+    for cg in &mut const_generics {
+        subst_vars(
+            cg,
+            llbc,
+            &subst_types,
+            &subst_consts,
+            Space::Const,
+            None,
+            0,
+            0,
+        );
+    }
+    let empty_call = Value::Object(Default::default());
+    let cg = call_generics.unwrap_or(&empty_call);
+    let cg = peel_generic_args(cg);
+    let (call_types, call_consts) = generic_args_lists(cg);
+    types.extend(call_types);
+    const_generics.extend(call_consts);
+    if let Some(expected) = fd.generics.as_ref().map(|g| g.types_len)
+        && types.len() != expected
+    {
         return None;
     }
-    let const_generics = resolved
-        .pointer("/trait_decl_ref/skip_binder/generics/const_generics")
-        .cloned()
-        .or_else(|| row.pointer("/impl_trait/generics/const_generics").cloned())
-        .unwrap_or_else(|| Value::Array(Vec::new()));
+    let clause_n = fd.generics.as_ref().map_or(0, |g| g.trait_clauses.len());
     let mut trait_refs = vec![resolved.clone()];
-    if let Some(implied) = row.get("implied_trait_refs").and_then(Value::as_array) {
-        trait_refs.extend(implied.iter().cloned());
+    let call_refs = cg.get("trait_refs").and_then(Value::as_array);
+    let call_refs_len = call_refs.map(Vec::len).unwrap_or(0);
+    // The trait's own `where` clauses come from the impl row, which
+    // `trait_default_instantiation_generics` substitutes.
+    if 1 + call_refs_len != clause_n {
+        return None;
+    }
+    if let Some(extra) = call_refs {
+        trait_refs.extend(extra.iter().cloned());
     }
     Some(serde_json::json!({
-        "regions": [],
         "types": types,
         "const_generics": const_generics,
         "trait_refs": trait_refs,
     }))
-}
-
-fn trait_impl_row(llbc: &Llbc, impl_id: u64) -> Option<&Value> {
-    llbc.trait_impl_by_id(impl_id)
-        .or_else(|| llbc.trait_impls_raw().get(impl_id as usize))
 }
 
 /// The impl's own body for the trait's `method_idx`-th method. Each impl
@@ -1889,6 +1943,7 @@ fn subst_tyref_with_clauses(
     let mut value = tyref_to_value(ty);
     substitute_type_vars(&mut value, llbc, types, const_generics);
     substitute_clauses(&mut value, llbc, trait_refs);
+    normalize_trait_impl_projections(&mut value, llbc);
     value_to_tyref(value)
 }
 
@@ -2288,6 +2343,64 @@ pub(crate) fn substitute_clauses_under(
     binder_depth: u64,
 ) {
     substitute_clauses_at(v, llbc, trait_refs, Space::Ty, None, 0, binder_depth);
+}
+
+/// Replace each type node whose payload is a `TraitType` projection on a
+/// concrete `TraitImpl` with that impl's associated-type binding
+/// (`rordereddict.py get_ll_dict` keys a DICT by its concrete DICTKEY;
+/// `description.py FunctionDesc.cachedgraph` keys a graph by concrete
+/// argument types). A projection on a `Clause` / builtin ref stays.
+pub(crate) fn normalize_trait_impl_projections(v: &mut Value, llbc: &Llbc) {
+    if v.is_object() {
+        for _ in 0..4 {
+            let Some(binding) = trait_impl_projection_binding(v, llbc) else {
+                break;
+            };
+            *v = binding;
+        }
+        if v.get("Deduplicated").is_some() {
+            return;
+        }
+    }
+    match v {
+        Value::Object(map) => {
+            for item in map.values_mut() {
+                normalize_trait_impl_projections(item, llbc);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                normalize_trait_impl_projections(item, llbc);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn trait_impl_projection_binding(v: &Value, llbc: &Llbc) -> Option<Value> {
+    let payload = crate::front::mir::trait_payload_node(v, llbc).unwrap_or(v);
+    let arr = crate::front::mir::trait_type_projection_args(payload)?;
+    let mut path = Vec::new();
+    let resolved = resolve_trait_ref(&arr[0], llbc, &mut path)?;
+    let impl_id = trait_impl_id(&resolved, llbc, &mut path)?;
+    let generics = resolved.pointer("/kind/TraitImpl/generics")?;
+    let (types, const_generics) = generic_args_lists(generics);
+    let trait_refs = peel_generic_args(generics)
+        .get("trait_refs")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    // `trait_impl_assoc_value` returns `skip_binder.value`. Recreate that
+    // associated-item binder so the impl's variables are walked at depth 1
+    // (`Bound(1, i)`), and nested binders continue at depth 2, ... .
+    let mut bound = serde_json::json!({
+        "regions": [],
+        "skip_binder": crate::front::mir::trait_impl_assoc_value(llbc, impl_id, &arr[1])?.clone(),
+    });
+    substitute_type_vars(&mut bound, llbc, &types, &const_generics);
+    substitute_clauses(&mut bound, llbc, trait_refs);
+    bound.as_object_mut()?.remove("skip_binder")
 }
 
 /// Same shape as [`subst_vars`]: a function-level `Clause` is replaced in
@@ -4960,7 +5073,7 @@ mod tests {
 
         let (llbc, impl_ref) = trait_default_self_call_llbc();
         let payload = json!([impl_ref, 0]);
-        let (fn_id, generics) = trait_impl_method(&payload, &llbc).expect("default FunDecl");
+        let (fn_id, generics) = trait_impl_method(&payload, None, &llbc).expect("default FunDecl");
         assert_eq!(fn_id, 0, "inherited default outer");
         assert_eq!(
             generics.pointer("/types/0/Adt/id").and_then(Value::as_u64),
@@ -4999,7 +5112,7 @@ mod tests {
         let CallKind::Trait(inner_payload) = &reg.kind else {
             panic!("expected Trait call, got {:?}", reg.kind);
         };
-        let (inner_id, _) = trait_impl_method(inner_payload, &llbc)
+        let (inner_id, _) = trait_impl_method(inner_payload, None, &llbc)
             .expect("substituted self.inner() is the impl method");
         assert_eq!(inner_id, 1, "impl override inner, payload={inner_payload}");
 
@@ -6003,5 +6116,112 @@ mod tests {
         assert_eq!(template_callable_leaf("foo<A, B>"), "foo");
         // When both `<` and `::<` appear, `::<` still wins first.
         assert_eq!(strip_generic_ident("foo<T>::<U>"), "foo<T>");
+    }
+
+    /// `impl<T> Trait for Wrapper<T> { type Item = T }` substitutes the
+    /// projection's `TraitImpl` generics, not the raw impl-row binder.
+    #[test]
+    fn trait_impl_projection_substitutes_impl_generic_binding() {
+        let i64_ty = json!({"Scalar": {"Integer": {"Signed": "I64"}}});
+        let bool_ty = json!({"Scalar": "Bool"});
+        let impl_type_var = json!({"TypeVar": {"Bound": [1, 0]}});
+        let wrapper_t = json!({
+            "Adt": {
+                "id": 0,
+                "generics": {
+                    "regions": [],
+                    "types": [{"TypeVar": {"Bound": [0, 0]}}],
+                    "const_generics": [],
+                    "trait_refs": []
+                }
+            }
+        });
+        let nested = json!({
+            "FnPtr": {
+                "binder": {
+                    "params": {
+                        "regions": [],
+                        "types": [],
+                        "const_generics": [],
+                        "trait_clauses": [],
+                        "outlives": [],
+                        "trait_type_constraints": []
+                    },
+                    "skip_binder": {"TypeVar": {"Bound": [2, 0]}}
+                }
+            }
+        });
+        let row = json!({
+            "impl_trait": {
+                "id": 0,
+                "generics": {
+                    "regions": [],
+                    "types": [wrapper_t],
+                    "const_generics": [],
+                    "trait_refs": []
+                }
+            },
+            "types": [
+                {
+                    "kind": {"TraitType": [0, 0]},
+                    "skip_binder": {"value": impl_type_var}
+                },
+                {
+                    "kind": {"TraitType": [0, 1]},
+                    "skip_binder": {"value": nested}
+                }
+            ],
+            "implied_trait_refs": []
+        });
+        let file = json!({
+            "charon_version": "0.1.201",
+            "has_errors": false,
+            "translated": {
+                "crate_name": "fixture",
+                "type_decls": [],
+                "fun_decls": [],
+                "global_decls": [],
+                "trait_decls": [],
+                "trait_impls": [row],
+            }
+        });
+        let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture");
+        let empty_generics =
+            json!({"regions": [], "types": [], "const_generics": [], "trait_refs": []});
+        let projection = |ty: &Value, assoc: u64| {
+            json!({
+                "TraitType": [
+                    {
+                        "kind": {
+                            "TraitImpl": {
+                                "id": 0,
+                                "generics": {
+                                    "regions": [],
+                                    "types": [ty],
+                                    "const_generics": [],
+                                    "trait_refs": []
+                                }
+                            }
+                        },
+                        "trait_decl_ref": {"skip_binder": {"id": 0}}
+                    },
+                    assoc,
+                    empty_generics
+                ]
+            })
+        };
+        let mut as_i64 = projection(&i64_ty, 0);
+        normalize_trait_impl_projections(&mut as_i64, &llbc);
+        assert_eq!(as_i64, i64_ty);
+        let mut as_bool = projection(&bool_ty, 0);
+        normalize_trait_impl_projections(&mut as_bool, &llbc);
+        assert_eq!(as_bool, bool_ty);
+        let mut as_fnptr = projection(&i64_ty, 1);
+        normalize_trait_impl_projections(&mut as_fnptr, &llbc);
+        assert_eq!(
+            as_fnptr.pointer("/FnPtr/binder/skip_binder"),
+            Some(&i64_ty),
+            "{as_fnptr}"
+        );
     }
 }

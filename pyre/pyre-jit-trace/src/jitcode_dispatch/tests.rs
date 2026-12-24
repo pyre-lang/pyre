@@ -1619,6 +1619,48 @@ fn operator_tail_known_class_result_records_no_guard_class() {
     );
 }
 
+/// `generate_guard` returns before recording when the box is a `Const`.
+#[test]
+fn guard_class_on_a_constant_records_nothing() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    let mut tc = fresh_trace_ctx();
+    let value = pyre_object::w_int_new(7);
+    let boxed = tc.const_ref(value as i64);
+    let ops_before = tc.num_ops();
+    let session = std::cell::RefCell::new(WalkSession::default());
+    let mut wc = WalkContext {
+        frame_state: WalkFrameState::new(WalkFrameStateData::default()),
+        inline_callee_consts: None,
+        fbw_mode: test_fbw_mode(),
+        session: &session,
+        registers_r: &RegisterBank::default(),
+        registers_i: &RegisterBank::default(),
+        registers_f: &RegisterBank::default(),
+        concrete_registers_i: &mut [],
+        descr_refs: &[],
+        raw_descrs: RawDescrPool::Global,
+        is_authoritative_executor: false,
+        trace_ctx: &mut tc,
+        is_top_level: true,
+        sub_jitcode_lookup: &no_sub_jitcodes,
+        entry_py_pc: EntryPyPc::Py(0),
+        outer_resume_marker_jit_pc: None,
+        outer_jitcode_index: 0,
+        pending_guard_snapshot_error: None,
+        live_before_jit_pc: usize::MAX,
+        live_after_jit_pc: usize::MAX,
+    };
+    walker_guard_class(
+        &mut wc,
+        0,
+        boxed,
+        &pyre_object::pyobject::INT_TYPE as *const _ as i64,
+    )
+    .expect("a constant's class needs no guard");
+    drop(wc);
+    assert_eq!(tc.num_ops(), ops_before);
+}
+
 /// One `residual_call_r_i/iRd>i` with an empty argument varlist, whose funcbox
 /// operand names the Int-bank slot `funcbox`.
 fn residual_call_with_funcbox(funcbox: u8) -> Vec<u8> {
@@ -3660,13 +3702,20 @@ fn rlock_acquire_wait_residual_is_callable_fnaddr() {
 #[test]
 fn sub_not_implemented_resume_does_not_reach_a_blocker() {
     let _test_gil = crate::TestGilGuard::acquire();
-    fn assert_callable(name: &str) {
-        let jc = crate::jitcode_runtime::named_jitcode(name)
-            .unwrap_or_else(|| panic!("{name} must be a discovered jitcode"));
+    fn assert_callable_at(path: &str) {
+        let jc = crate::jitcode_runtime::pathed_jitcode(path)
+            .unwrap_or_else(|| panic!("{path} must be a discovered jitcode"));
         assert!(
             majit_jitcode::codewriter::call::is_callable_fnaddr(jc.fnaddr),
-            "{name} JitCode.fnaddr must be callable for bhimpl_inline_call_r_r"
+            "{path} JitCode.fnaddr must be callable for bhimpl_inline_call_r_r"
         );
+    }
+    fn assert_callable(name: &str) {
+        // `call.py` `CallControl.get_jitcode` keys by graph identity;
+        // SetStrategy.add and the arithmetic add legitimately share a leaf.
+        assert_callable_at(&format!(
+            "pyre_interpreter::objspace::descroperation::{name}"
+        ));
     }
     assert_callable("sub");
     assert_callable("sub_impl");
@@ -3688,11 +3737,13 @@ fn sub_not_implemented_resume_does_not_reach_a_blocker() {
     assert_callable("and_impl");
     assert_callable("or_impl");
     assert_callable("xor_impl");
-    assert_callable("operator_symbol");
+    assert_callable_at("pyre_interpreter::opcode_ops::operator_symbol");
     assert_callable("try_call_special");
     assert_callable("lookup_type_special");
 
-    let sub = crate::jitcode_runtime::named_jitcode("sub").expect("sub");
+    let sub =
+        crate::jitcode_runtime::pathed_jitcode("pyre_interpreter::objspace::descroperation::sub")
+            .expect("sub");
     let ops: Vec<_> = crate::jitcode_runtime::decoded_ops(&sub.code).collect();
     let not_impl = ops
         .iter()
@@ -3730,7 +3781,9 @@ fn sub_not_implemented_resume_does_not_reach_a_blocker() {
         "compute_range_length remaining after sub must not reach a blocker"
     );
 
-    let add = crate::jitcode_runtime::named_jitcode("add").expect("add");
+    let add =
+        crate::jitcode_runtime::pathed_jitcode("pyre_interpreter::objspace::descroperation::add")
+            .expect("add");
     let add_ops: Vec<_> = crate::jitcode_runtime::decoded_ops(&add.code).collect();
     let shortcut_add = add_ops
         .iter()
@@ -4190,32 +4243,6 @@ fn a_new_opref_is_allocated_after_the_helper_entry_index() {
     assert!(!opref_allocated_after(OpRef::ref_op(9), 10));
     assert!(!opref_allocated_after(OpRef::input_arg_ref(11), 10));
     assert!(!opref_allocated_after(OpRef::NONE, 0));
-}
-
-/// The `s.add(x)` substitution replaces a residual the executed-effect odometer
-/// counts (`CallFn`) with one it judges by descr shape alone.  A `Ref` result
-/// clears the `Void` write proxy, so the helper tag is the only thing left
-/// saying an insert happened — and the element's `__hash__` cannot stand in for
-/// it, since a cpyext `tp_hash` runs native code and moves no frame-entry
-/// odometer.  Drop the tag and a nested abort rewinds past a completed insert.
-#[test]
-fn the_substituted_set_add_descr_still_reads_as_a_live_heap_write() {
-    let _test_gil = crate::TestGilGuard::acquire();
-    let descr = super::specialize::set_add_method_descr();
-    let call_descr = descr
-        .as_call_descr()
-        .expect("the substitution installs a call descr");
-    assert_eq!(
-        call_descr.result_type(),
-        Type::Ref,
-        "`set.add` returns None, so the Void write proxy cannot see this store"
-    );
-    assert!(
-        super::residual_call::helper_kind_writes_live_heap(
-            call_descr.get_extra_info().runtime_helper
-        ),
-        "an untagged descr takes the insert out of the executed-effect odometer"
-    );
 }
 
 /// The zero-argument `super()` substitution has the same two obligations, and
@@ -7882,6 +7909,7 @@ fn call_trace_callee_prologue_walk_does_not_leave_helper_as_call_result() {
                     op.opcode,
                     majit_ir::OpCode::GuardValue
                         | majit_ir::OpCode::GuardFalse
+                        | majit_ir::OpCode::GuardTrue
                         | majit_ir::OpCode::GuardNotInvalidated
                 )
             })
@@ -25908,6 +25936,68 @@ fn elidable_can_raise_call_follows_record_result_of_call_pure() {
     assert_eq!(tc.opcode_of(result), Some(majit_ir::OpCode::CallPureI));
 }
 
+/// `MIFrame.execute_varargs(..., exc, pure=True)` under `do_conditional_call`:
+/// `exc = exc and not isinstance(op, Const)`. An all-constant
+/// `COND_CALL_VALUE` whose helper can raise is cut back out of the trace and
+/// leaves no `GUARD_NO_EXCEPTION` behind.
+#[test]
+fn constant_conditional_call_value_owes_no_exception_guard() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    let byte = *insns_opname_to_byte()
+        .get("conditional_call_value_ir_i/iiIRd>i")
+        .expect("`conditional_call_value_ir_i/iiIRd>i` must be in insns table");
+    // value = r0, funcbox = r1, I = [r2, r3], R = [], descr 0, dest = r0.
+    let code = [byte, 0, 1, 2, 2, 3, 0, 0, 0, 0];
+    let mut tc = fresh_trace_ctx();
+    let regs_i = RegisterBank::new([
+        tc.const_int(0),
+        tc.const_int(add2_for_walker_test as *const () as i64),
+        tc.const_int(40),
+        tc.const_int(2),
+    ]);
+    let descr_pool = vec![make_call_descr(
+        0,
+        vec![Type::Int, Type::Int],
+        Type::Int,
+        majit_ir::ExtraEffect::ElidableCanRaise,
+    )];
+    let ops_before = tc.num_ops();
+    let session = std::cell::RefCell::new(WalkSession::default());
+    let mut concrete_i = [ConcreteValue::Null; 4];
+    let mut wc = WalkContext {
+        frame_state: WalkFrameState::new(WalkFrameStateData::default()),
+        inline_callee_consts: None,
+        fbw_mode: test_fbw_mode(),
+        session: &session,
+        registers_r: &RegisterBank::default(),
+        registers_i: &regs_i,
+        registers_f: &RegisterBank::default(),
+        concrete_registers_i: &mut concrete_i,
+        descr_refs: &descr_pool,
+        raw_descrs: RawDescrPool::Global,
+        is_authoritative_executor: true,
+        trace_ctx: &mut tc,
+        is_top_level: true,
+        sub_jitcode_lookup: &no_sub_jitcodes,
+        entry_py_pc: EntryPyPc::Py(0),
+        outer_resume_marker_jit_pc: None,
+        outer_jitcode_index: 0,
+        pending_guard_snapshot_error: None,
+        live_before_jit_pc: usize::MAX,
+        live_after_jit_pc: usize::MAX,
+    };
+    let (outcome, next_pc) =
+        step(&code, 0, &mut wc).expect("conditional_call_value_ir_i must dispatch");
+    drop(wc);
+    assert!(matches!(outcome, DispatchOutcome::Continue));
+    assert_eq!(next_pc, code.len());
+    assert_eq!(
+        regs_i.get(0).inline_const_to_value(),
+        Some(majit_ir::Value::Int(42))
+    );
+    assert_eq!(tc.num_ops(), ops_before);
+}
+
 fn may_force_call_i_fixture(tc: &mut TraceCtx) -> ([OpRef; 3], DescrRef) {
     let funcbox =
         tc.const_int(pyre_interpreter::residual_word_addr!(2, add2_for_walker_test,) as i64);
@@ -27903,6 +27993,65 @@ fn residual_call_refused_up_front_may_force_inside_transparent_helper() {
         .map(|(r, _, _)| r),
         None,
         "harvested cannot_raise is CALL, not CALL_MAY_FORCE"
+    );
+}
+
+#[test]
+fn residual_call_refused_up_front_may_force_red_funcbox_inside_transparent_helper() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    // `indirect_call` of a stored fn-pointer is a red funcbox.
+    // `execute_varargs` still needs `ConstInt.getint`; a symbolic
+    // decline must not let a later residual in this helper run.
+    let mut tc = fresh_trace_ctx();
+    let func = dummy_int_add_box(&mut tc);
+    assert!(!func.is_constant());
+    let regs_i: Vec<OpRef> = Vec::new();
+    let regs_r: Vec<OpRef> = Vec::new();
+    let descr = call_descr_with_effect(1, majit_ir::ExtraEffect::RandomEffects);
+    let session = std::cell::RefCell::new(WalkSession::default());
+    let mut mode = test_fbw_mode();
+    mode.inline_subwalk = true;
+    mode.transparent_helper_subwalk = true;
+    let mut wc = WalkContext {
+        frame_state: WalkFrameState::new(WalkFrameStateData {
+            callee_shadow: None,
+            concrete_registers_r: ([]).to_vec(),
+            outer_active_boxes: Vec::new(),
+            ..Default::default()
+        }),
+        inline_callee_consts: None,
+        fbw_mode: mode,
+        session: &session,
+        registers_r: &RegisterBank::new(regs_r.iter().copied()),
+        registers_i: &RegisterBank::new(regs_i.iter().copied()),
+        registers_f: &RegisterBank::default(),
+        concrete_registers_i: &mut [],
+        descr_refs: &[],
+        raw_descrs: RawDescrPool::Global,
+        is_authoritative_executor: true,
+        trace_ctx: &mut tc,
+        is_top_level: true,
+        sub_jitcode_lookup: &no_sub_jitcodes,
+        entry_py_pc: EntryPyPc::Py(0),
+        outer_resume_marker_jit_pc: None,
+        outer_jitcode_index: 0,
+        pending_guard_snapshot_error: None,
+        live_before_jit_pc: usize::MAX,
+        live_after_jit_pc: usize::MAX,
+    };
+    let refused = super::residual_call::residual_call_refused_up_front(
+        &mut wc,
+        majit_ir::OpCode::CallMayForceI,
+        &[func],
+        descr.as_call_descr().expect("SimpleCallDescr"),
+        usize::MAX,
+        usize::MAX,
+        None,
+    );
+    assert_eq!(
+        refused.map(|(r, _, _)| r),
+        Some("may-force-in-transparent-helper"),
+        "red CALL_MAY_FORCE inside a transparent helper is refused"
     );
 }
 
@@ -37831,6 +37980,53 @@ fn step_getfield_gc_r(
     step(&code, 0, &mut wc)
 }
 
+fn step_getfield_gc_i(
+    descr: DescrRef,
+    inline_subwalk: bool,
+) -> Result<(DispatchOutcome, usize), DispatchError> {
+    let byte = *insns_opname_to_byte()
+        .get("getfield_gc_i/rd>i")
+        .expect("`getfield_gc_i/rd>i` must be in insns table");
+    let code = [byte, 0x02, 0x01, 0x00, 0x05];
+    let mut tc = fresh_trace_ctx();
+    let regs_r = distinct_const_refs(&mut tc, 8);
+    let regs_i = distinct_const_ints(&mut tc, 8);
+    let descr_pool: Vec<DescrRef> = vec![make_fail_descr(0), descr];
+    done_descr_ref_for_tests();
+    let session = std::cell::RefCell::new(WalkSession::default());
+    let mut wc = WalkContext {
+        frame_state: WalkFrameState::new(WalkFrameStateData {
+            callee_shadow: None,
+            concrete_registers_r: ([]).to_vec(),
+            outer_active_boxes: Vec::new(),
+            ..Default::default()
+        }),
+        inline_callee_consts: None,
+        fbw_mode: FbwWalkMode {
+            inline_subwalk,
+            ..test_fbw_mode()
+        },
+        session: &session,
+        registers_r: &RegisterBank::new(regs_r.iter().copied()),
+        registers_i: &RegisterBank::new(regs_i.iter().copied()),
+        registers_f: &RegisterBank::default(),
+        concrete_registers_i: &mut [],
+        descr_refs: &descr_pool,
+        raw_descrs: RawDescrPool::Global,
+        is_authoritative_executor: false,
+        trace_ctx: &mut tc,
+        is_top_level: !inline_subwalk,
+        sub_jitcode_lookup: &no_sub_jitcodes,
+        entry_py_pc: EntryPyPc::Py(0),
+        outer_resume_marker_jit_pc: None,
+        outer_jitcode_index: 0,
+        pending_guard_snapshot_error: None,
+        live_before_jit_pc: usize::MAX,
+        live_after_jit_pc: usize::MAX,
+    };
+    step(&code, 0, &mut wc)
+}
+
 #[test]
 fn getfield_gc_i_cache_miss_records_op_and_writes_dst() {
     let _test_gil = crate::TestGilGuard::acquire();
@@ -38283,6 +38479,39 @@ fn getfield_gc_r_inline_subwalk_declines_struct_flag_field() {
         err,
         DispatchError::OrthodoxSubWalkTraceUnsupported { pc: 0, symbolic: 0 }
     );
+}
+
+/// The offset-56 integer leaf of a flattened callback field is a
+/// scalar `GetfieldGcI`. Inline subwalk accepts it; FLAG_STRUCT
+/// `GetfieldGcR` stays declined by
+/// `getfield_gc_r_inline_subwalk_declines_struct_flag_field`.
+#[test]
+fn getfield_gc_i_inline_subwalk_accepts_offset_56_integer_leaf() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    let group = majit_ir::descr::make_simple_descr_group_keyed(
+        1,
+        64,
+        1,
+        majit_ir::descr::path_hash(
+            "pyre_jit_trace::jitcode_dispatch::tests::getfield_gc_i_inline_subwalk_accepts_offset_56_integer_leaf::Struct",
+        ),
+        0,
+        true,
+        &[grouped_field_spec(
+            1,
+            "hash_builder.fnkeyhash",
+            56,
+            8,
+            majit_ir::descr::ArrayFlag::Unsigned,
+            majit_ir::Type::Int,
+            0,
+        )],
+    );
+    let descr: DescrRef = group.field_descrs[0].clone();
+    let (outcome, next_pc) = step_getfield_gc_i(descr, true)
+        .expect("inline-subwalk GetfieldGcI of an offset-56 integer leaf must record");
+    assert_eq!(outcome, DispatchOutcome::Continue);
+    assert_eq!(next_pc, 5, "getfield_gc_i/rd>i operand layout = 4 bytes");
 }
 
 #[test]

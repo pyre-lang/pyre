@@ -3880,11 +3880,25 @@ pub fn rtype_hlstr(hop: &HighLevelOp, _kwds_i: &HashMap<String, usize>) -> RType
 /// `LLStrEntry.specialize_call` (`annlowlevel.py`): `exception_cannot_occur`
 /// then `same_as` of `hop.inputarg(string_repr, 0)` onto
 /// `hop.r_result.lowleveltype`. Both reprs are `Ptr(STR)`.
+/// `NoneRepr` is `string_repr.convert_const(None)` — a null `STRPTR`.
 pub fn rtype_llstr(hop: &HighLevelOp, _kwds_i: &HashMap<String, usize>) -> RTypeResult {
+    use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
     use crate::translator::rtyper::rstr::string_repr;
     use crate::translator::rtyper::rtyper::GenopResult;
 
     hop.exception_cannot_occur()?;
+    let r_arg = arg_repr(hop, 0)?;
+    if r_arg.repr_class_id() == ReprClassId::NoneRepr {
+        let LowLevelType::Ptr(ptr) = &*STRPTR else {
+            return Err(TyperError::message(
+                "rtype_llstr: STRPTR is not a Ptr".to_string(),
+            ));
+        };
+        return Ok(Some(Hlvalue::Constant(Constant::with_concretetype(
+            ConstValue::LLPtr(Box::new(ptr._defl())),
+            STRPTR.clone(),
+        ))));
+    }
     let r_str = string_repr();
     let v_ll_str = hop.inputarg(r_str.as_ref(), 0)?;
     let lltype = {
@@ -10131,6 +10145,49 @@ pub(crate) mod tests {
         assert!(
             hop.llops.borrow().ops.is_empty(),
             "rejected llstr emits no same_as"
+        );
+    }
+
+    #[test]
+    fn rtype_llstr_emits_same_as() {
+        use crate::annotator::model::{SomeString, SomeValue};
+        use crate::flowspace::model::Variable;
+        use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
+        use crate::translator::rtyper::rmodel::Repr;
+        use crate::translator::rtyper::rstr::string_repr;
+
+        let hop = dummy_hop();
+        let v_str = Variable::new();
+        v_str.set_concretetype(Some(STRPTR.clone()));
+        hop.args_v.borrow_mut().push(Hlvalue::Variable(v_str));
+        hop.args_s
+            .borrow_mut()
+            .push(SomeValue::String(SomeString::new(true, false)));
+        hop.args_r
+            .borrow_mut()
+            .push(Some(string_repr() as std::sync::Arc<dyn Repr>));
+        *hop.r_result.borrow_mut() = Some(string_repr() as std::sync::Arc<dyn Repr>);
+
+        let out = rtype_llstr(&hop, &HashMap::new())
+            .expect("string arm")
+            .expect("same_as result");
+        let ops = hop.llops.borrow();
+        assert!(
+            ops.ops.iter().any(|op| op.opname == "same_as"),
+            "llstr rtypes as same_as, ops={:?}",
+            ops.ops.iter().map(|op| &op.opname).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            ops.ops.last().map(|op| op.result.clone()),
+            Some(out.clone())
+        );
+        let Hlvalue::Variable(v) = &out else {
+            panic!("same_as result is a Variable, got {out:?}");
+        };
+        assert_eq!(
+            v.concretetype(),
+            Some(STRPTR.clone()),
+            "same_as result lltype is STRPTR"
         );
     }
 

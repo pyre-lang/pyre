@@ -1,11 +1,12 @@
-//! `MAJIT_FNPTR_INDIRECT` — how a call through a host-registered `fn`
-//! pointer lowers, in both states of the switch.
+//! A Dynamic call that loads a stored fn-pointer struct field lowers to
+//! `indirect_call` with no family in both states of `MAJIT_FNPTR_INDIRECT`
+//! (`jtransform.py` `rewrite_op_indirect_call` / `handle_residual_indirect_call`).
 //!
-//! Its own test binary, holding exactly one `#[test]`, because the switch is
-//! read from the process environment at lowering time: a `set_var` inside
-//! `test_mir_frontend.rs` would race the seventeen tests libtest runs
-//! alongside it. One test in one process can toggle the cause and watch the
-//! instrument respond, which is the whole point of the file.
+//! The switch no longer moves these fixtures; the "on" assertion pins that
+//! turning it on does not break them. Its own test binary, holding exactly
+//! one `#[test]`, because the switch is still read from the process
+//! environment at lowering time: a `set_var` inside `test_mir_frontend.rs`
+//! would race the seventeen tests libtest runs alongside it.
 
 mod common;
 
@@ -77,19 +78,26 @@ fn shape_of(llbc: &Llbc, name: &str) -> Shape {
     shape
 }
 
-/// Off (the default) the call reaches the `__dyn_call` placeholder; on, it
-/// reaches `IndirectCall` with no family.
+/// A stored fn-pointer field call is `IndirectCall` with no family whether
+/// `MAJIT_FNPTR_INDIRECT` is unset or set (`jtransform.py`
+/// `rewrite_op_indirect_call` / `handle_residual_indirect_call`). The switch
+/// no longer moves these fixtures; the "on" assertion pins that turning it
+/// on does not break them.
 ///
 /// The switch is opt-in rather than on-by-default for a reason recorded at
 /// `front::mir::fnptr_indirect_enabled`: turning it on propagates
 /// `EF_RANDOM_EFFECTS` out of the newly visible indirect calls and trips
 /// `getcalldescr`'s elidable post-condition on pyre's
-/// `#[elidable_cannot_raise]` bigint helpers.  This test pins the lowering
-/// itself so that stays a pyre-side blocker and not a silent regression in
-/// the lowering.
+/// `#[elidable_cannot_raise]` bigint helpers.  These fixtures no longer
+/// depend on the switch; the remaining switch-dependent paths are still
+/// that pyre-side blocker.
 #[test]
-fn fnptr_indirect_switch_moves_the_lowering_in_both_directions() {
+fn fnptr_field_call_lowers_to_indirect_call_in_both_switch_states() {
     let llbc = load_llbc(CORPUS_LLBC);
+    let expected = Shape {
+        indirect_unknown_family: 1,
+        dyn_call: 0,
+    };
 
     // SAFETY: `set_var` is unsafe in Rust 2024 because concurrent
     // environment mutation races.  This file's test binary holds exactly
@@ -99,11 +107,8 @@ fn fnptr_indirect_switch_moves_the_lowering_in_both_directions() {
     for name in FIXTURES {
         assert_eq!(
             shape_of(llbc, name),
-            Shape {
-                indirect_unknown_family: 0,
-                dyn_call: 1,
-            },
-            "{name}: default (switch unset) keeps the placeholder",
+            expected,
+            "{name}: default (switch unset) is indirect_call with no family",
         );
     }
 
@@ -111,11 +116,8 @@ fn fnptr_indirect_switch_moves_the_lowering_in_both_directions() {
     for name in FIXTURES {
         assert_eq!(
             shape_of(llbc, name),
-            Shape {
-                indirect_unknown_family: 1,
-                dyn_call: 0,
-            },
-            "{name}: switch on lowers the callback to indirect_call",
+            expected,
+            "{name}: switch on keeps indirect_call with no family",
         );
     }
 

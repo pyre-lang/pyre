@@ -226,17 +226,18 @@ pub(crate) fn resolve_trait_call(
     if let Some(slot) = subst.get_mut(0) {
         *slot = bound.clone();
     }
-    let resolved = crate::front::clause_spec::trait_impl_method(&subst, llbc).or_else(|| {
-        let impl_id = trait_impl_id(&bound, llbc)?;
-        let method_idx = arr.get(1)?.as_u64()?;
-        let fn_id = crate::front::clause_spec::impl_method_fn_id(llbc, impl_id, method_idx)
-            .or_else(|| impl_method_from_row(llbc, impl_id, method_idx))?;
-        let generics = bound
-            .pointer("/kind/TraitImpl/generics")
-            .cloned()
-            .unwrap_or_else(|| Value::Object(Default::default()));
-        Some((fn_id, generics))
-    });
+    let resolved = crate::front::clause_spec::trait_impl_method(&subst, Some(call_generics), llbc)
+        .or_else(|| {
+            let impl_id = trait_impl_id(&bound, llbc)?;
+            let method_idx = arr.get(1)?.as_u64()?;
+            let fn_id = crate::front::clause_spec::impl_method_fn_id(llbc, impl_id, method_idx)
+                .or_else(|| impl_method_from_row(llbc, impl_id, method_idx))?;
+            let generics = bound
+                .pointer("/kind/TraitImpl/generics")
+                .cloned()
+                .unwrap_or_else(|| Value::Object(Default::default()));
+            Some((fn_id, generics))
+        });
     match resolved {
         Some((fn_id, generics)) => {
             if llbc
