@@ -130,9 +130,16 @@ pub type TLOCKP = *mut RpyOpaqueThreadLock;
 
 /// `rthread.py Lock`: one raw `TLOCKP` word. Its methods hand that pointer
 /// by value to the llexternals (`c_thread_releaselock(self._lock)`).
-/// `_lock` is set once at allocation (`Lock._immutable_fields_`).
+/// `_lock` is set once at allocation (`Lock._immutable_fields_`), is owned by
+/// this value, and stays valid until `Drop` frees it. Do not write it.
+///
+/// The field is `pub` for the translator only. Charon exports a struct with a
+/// private field as `Opaque` to the other crates, and a by-value store of an
+/// opaque struct (`W_Lock.lock`) is lowered as one word: the address of the
+/// temporary instead of its `_lock`.
 #[majit_macros::jit_immutable_fields("_lock")]
 pub struct ThreadLock {
+    #[doc(hidden)]
     pub _lock: TLOCKP,
 }
 
@@ -153,27 +160,27 @@ impl ThreadLock {
     /// `rthread.py Lock.acquire_timed`:
     /// `c_thread_acquirelock_timed(self._lock, timeout, 1)`.
     pub fn acquire_timed(&self, microseconds: i64, intr_flag: bool) -> i64 {
-        c_thread_acquirelock_timed(self._lock, microseconds, intr_flag)
+        unsafe { c_thread_acquirelock_timed(self._lock, microseconds, intr_flag) }
     }
 
     /// `rthread.py Lock.release`: `c_thread_releaselock(self._lock)`.
     pub fn release(&self) -> i64 {
-        c_thread_releaselock(self._lock)
+        unsafe { c_thread_releaselock(self._lock) }
     }
 
     pub fn is_locked(&self) -> bool {
-        is_locked(self._lock)
+        unsafe { is_locked(self._lock) }
     }
 
     pub fn reinit(&self) {
-        reinit(self._lock)
+        unsafe { reinit(self._lock) }
     }
 }
 
 impl Drop for ThreadLock {
     /// `rthread.py Lock.__del__` → `free_ll_lock(self._lock)`.
     fn drop(&mut self) {
-        free_ll_lock(self._lock);
+        unsafe { free_ll_lock(self._lock) };
     }
 }
 
@@ -210,14 +217,17 @@ fn rpy_microseconds_to_timespec(microseconds: i64) -> libc::timespec {
 }
 
 // `rthread.py` reaches every primitive below as an `llexternal`, so none is traced.
+// Safety, for each one taking a `TLOCKP`: `lock` came from `allocate_ll_lock`
+// and was not freed. `c_thread_lock_init` and `reinit` also need that no other
+// thread uses it, and `free_ll_lock` that nothing uses it afterwards.
 /// `rthread.py allocate_ll_lock` / `RPyThreadLockInit`.
 #[cfg(target_os = "linux")]
 #[majit_macros::dont_look_inside]
-pub fn allocate_ll_lock() -> TLOCKP {
+fn allocate_ll_lock() -> TLOCKP {
     let lock = Box::into_raw(Box::new(RpyOpaqueThreadLock {
         sem: UnsafeCell::new(unsafe { std::mem::zeroed() }),
     }));
-    if c_thread_lock_init(lock) <= 0 {
+    if unsafe { c_thread_lock_init(lock) } <= 0 {
         unsafe {
             drop(Box::from_raw(lock));
         }
@@ -229,7 +239,7 @@ pub fn allocate_ll_lock() -> TLOCKP {
 /// `rthread.py c_thread_lock_init` / `RPyThreadLockInit`.
 #[cfg(target_os = "linux")]
 #[majit_macros::dont_look_inside]
-pub fn c_thread_lock_init(lock: TLOCKP) -> i32 {
+unsafe fn c_thread_lock_init(lock: TLOCKP) -> i32 {
     if unsafe { libc::sem_init((*lock).sem.get(), 0, 1) } != 0 {
         0
     } else {
@@ -240,7 +250,7 @@ pub fn c_thread_lock_init(lock: TLOCKP) -> i32 {
 /// `RPyThreadAcquireLockTimed`.
 #[cfg(target_os = "linux")]
 #[majit_macros::dont_look_inside]
-pub fn c_thread_acquirelock_timed(lock: TLOCKP, microseconds: i64, intr_flag: bool) -> i64 {
+unsafe fn c_thread_acquirelock_timed(lock: TLOCKP, microseconds: i64, intr_flag: bool) -> i64 {
     let thelock = unsafe { (*lock).sem.get() };
     let ts = (microseconds > 0).then(|| rpy_microseconds_to_timespec(microseconds));
     let status = loop {
@@ -268,7 +278,7 @@ pub fn c_thread_acquirelock_timed(lock: TLOCKP, microseconds: i64, intr_flag: bo
 /// `RPyThreadReleaseLock`.
 #[cfg(target_os = "linux")]
 #[majit_macros::dont_look_inside]
-pub fn c_thread_releaselock(lock: TLOCKP) -> i64 {
+unsafe fn c_thread_releaselock(lock: TLOCKP) -> i64 {
     let thelock = unsafe { (*lock).sem.get() };
     let mut current_value = 0;
     unsafe {
@@ -285,7 +295,7 @@ pub fn c_thread_releaselock(lock: TLOCKP) -> i64 {
 
 #[cfg(target_os = "linux")]
 #[majit_macros::dont_look_inside]
-pub fn is_locked(lock: TLOCKP) -> bool {
+unsafe fn is_locked(lock: TLOCKP) -> bool {
     let mut current_value = 0;
     unsafe {
         libc::sem_getvalue((*lock).sem.get(), &mut current_value);
@@ -297,7 +307,7 @@ pub fn is_locked(lock: TLOCKP) -> bool {
 /// `sem_destroy` nor a lock of the inherited primitive.
 #[cfg(target_os = "linux")]
 #[majit_macros::dont_look_inside]
-pub fn reinit(lock: TLOCKP) {
+unsafe fn reinit(lock: TLOCKP) {
     let sem = unsafe { (*lock).sem.get() };
     unsafe {
         std::ptr::write(sem, std::mem::zeroed());
@@ -310,10 +320,10 @@ pub fn reinit(lock: TLOCKP) {
 /// `rthread.py free_ll_lock`: try-acquire, release, `RPyOpaqueDealloc_ThreadLock`, raw free.
 #[cfg(target_os = "linux")]
 #[majit_macros::dont_look_inside]
-pub fn free_ll_lock(lock: TLOCKP) {
-    let _ = c_thread_acquirelock_timed(lock, 0, false);
-    let _ = c_thread_releaselock(lock);
+unsafe fn free_ll_lock(lock: TLOCKP) {
     unsafe {
+        let _ = c_thread_acquirelock_timed(lock, 0, false);
+        let _ = c_thread_releaselock(lock);
         libc::sem_destroy((*lock).sem.get());
         drop(Box::from_raw(lock));
     }
@@ -322,7 +332,7 @@ pub fn free_ll_lock(lock: TLOCKP) {
 /// `rthread.py allocate_ll_lock` / `RPyThreadLockInit`.
 #[cfg(not(target_os = "linux"))]
 #[majit_macros::dont_look_inside]
-pub fn allocate_ll_lock() -> TLOCKP {
+fn allocate_ll_lock() -> TLOCKP {
     Box::into_raw(Box::new(RpyOpaqueThreadLock {
         locked: std::sync::Mutex::new(false),
         lock_released: std::sync::Condvar::new(),
@@ -335,7 +345,7 @@ pub fn allocate_ll_lock() -> TLOCKP {
 /// there: the inherited primitive in a forked child may still be held.
 #[cfg(not(target_os = "linux"))]
 #[majit_macros::dont_look_inside]
-pub fn c_thread_lock_init(lock: TLOCKP) -> i32 {
+unsafe fn c_thread_lock_init(lock: TLOCKP) -> i32 {
     unsafe {
         std::ptr::write(
             lock,
@@ -351,7 +361,7 @@ pub fn c_thread_lock_init(lock: TLOCKP) -> i32 {
 /// `RPyThreadAcquireLockTimed`.
 #[cfg(not(target_os = "linux"))]
 #[majit_macros::dont_look_inside]
-pub fn c_thread_acquirelock_timed(lock: TLOCKP, microseconds: i64, intr_flag: bool) -> i64 {
+unsafe fn c_thread_acquirelock_timed(lock: TLOCKP, microseconds: i64, intr_flag: bool) -> i64 {
     let state = unsafe { &*lock };
     let mut locked = state
         .locked
@@ -413,7 +423,7 @@ pub fn c_thread_acquirelock_timed(lock: TLOCKP, microseconds: i64, intr_flag: bo
 /// `RPyThreadReleaseLock`.
 #[cfg(not(target_os = "linux"))]
 #[majit_macros::dont_look_inside]
-pub fn c_thread_releaselock(lock: TLOCKP) -> i64 {
+unsafe fn c_thread_releaselock(lock: TLOCKP) -> i64 {
     let state = unsafe { &*lock };
     let mut locked = state
         .locked
@@ -427,7 +437,7 @@ pub fn c_thread_releaselock(lock: TLOCKP) -> i64 {
 
 #[cfg(not(target_os = "linux"))]
 #[majit_macros::dont_look_inside]
-pub fn is_locked(lock: TLOCKP) -> bool {
+unsafe fn is_locked(lock: TLOCKP) -> bool {
     let state = unsafe { &*lock };
     *state
         .locked
@@ -439,17 +449,17 @@ pub fn is_locked(lock: TLOCKP) -> bool {
 /// the inherited mutex may be held by a thread that vanished at fork.
 #[cfg(not(target_os = "linux"))]
 #[majit_macros::dont_look_inside]
-pub fn reinit(lock: TLOCKP) {
-    let _ = c_thread_lock_init(lock);
+unsafe fn reinit(lock: TLOCKP) {
+    let _ = unsafe { c_thread_lock_init(lock) };
 }
 
 /// `rthread.py free_ll_lock`: try-acquire, release, `RPyOpaqueDealloc_ThreadLock`, raw free.
 #[cfg(not(target_os = "linux"))]
 #[majit_macros::dont_look_inside]
-pub fn free_ll_lock(lock: TLOCKP) {
-    let _ = c_thread_acquirelock_timed(lock, 0, false);
-    let _ = c_thread_releaselock(lock);
+unsafe fn free_ll_lock(lock: TLOCKP) {
     unsafe {
+        let _ = c_thread_acquirelock_timed(lock, 0, false);
+        let _ = c_thread_releaselock(lock);
         drop(Box::from_raw(lock));
     }
 }
@@ -504,10 +514,7 @@ mod tests {
             libc::sigaction(libc::SIGUSR1, &sa, std::ptr::null_mut());
         }
         let lock = ThreadLock::default();
-        assert_eq!(
-            c_thread_acquirelock_timed(lock._lock, 0, true),
-            RPY_LOCK_ACQUIRED
-        );
+        assert_eq!(lock.acquire_timed(0, true), RPY_LOCK_ACQUIRED);
         let target = unsafe { libc::pthread_self() as usize };
         let killer = std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(200));
@@ -516,13 +523,13 @@ mod tests {
             }
         });
         let start = std::time::Instant::now();
-        let result = c_thread_acquirelock_timed(lock._lock, 5_000_000, true);
+        let result = lock.acquire_timed(5_000_000, true);
         let elapsed = start.elapsed();
         assert_eq!(result, RPY_LOCK_INTR);
         assert!(elapsed < std::time::Duration::from_secs(3));
         killer.join().unwrap();
-        assert_eq!(c_thread_releaselock(lock._lock), 0);
-        assert_eq!(c_thread_releaselock(lock._lock), -1);
+        assert_eq!(lock.release(), 0);
+        assert_eq!(lock.release(), -1);
     }
 }
 

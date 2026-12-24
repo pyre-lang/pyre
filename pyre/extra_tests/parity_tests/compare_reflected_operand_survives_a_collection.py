@@ -428,6 +428,46 @@ class JSubIntRe(ISubIntRe):
 assert (ISubIntRe(5) < JSubIntRe(3)) == "new-lt"
 
 
+# Descriptor path: `__get__` mutates the reflected dunder and raises
+# AttributeError, which counts as NotImplemented.  Any other exception
+# propagates.
+def _failing_binding(exc, mutate):
+    class Reflected:
+        def __gt__(self, other):
+            return "right-gt"
+
+    class Binding:
+        def __get__(self, obj, owner=None):
+            mutate(Reflected)
+            raise exc("bind")
+
+    class Forward:
+        __lt__ = Binding()
+
+    return Forward() < Reflected()
+
+
+def _rebind_gt(cls):
+    cls.__gt__ = lambda self, other: "new-gt"
+
+
+def _delete_gt(cls):
+    del cls.__gt__
+
+
+assert _failing_binding(AttributeError, _rebind_gt) == "new-gt"
+assert _cmp_result(lambda: _failing_binding(AttributeError, _delete_gt)) == (
+    "TypeError",
+    "'<' not supported between instances of 'Forward' and 'Reflected'",
+)
+try:
+    _failing_binding(ValueError, _rebind_gt)
+except ValueError as e:
+    assert str(e) == "bind"
+else:
+    raise AssertionError("ValueError from the binding was swallowed")
+
+
 # 3000-iteration variants so the JIT path runs.
 class BLoopPlain:
     def __gt__(self, other):
