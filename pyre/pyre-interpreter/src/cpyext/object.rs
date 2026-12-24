@@ -61,10 +61,18 @@ pub(super) fn call_keyword(
 pub(super) fn argument(raw: *mut CPyObject) -> Option<PyObjectRef> {
     let value = unsafe { pyobject::from_ref(raw) };
     if value.is_null() {
-        unsafe { super::pyerrors::PyErr_BadInternalCall() };
+        no_object(raw);
         return None;
     }
     Some(value)
+}
+
+/// Record why `raw` names no interpreter object, unless realizing it has: that
+/// one is out of memory, which is what the caller has to hear.
+fn no_object(raw: *mut CPyObject) {
+    if raw.is_null() || !super::pyerrors::has_pending_error() {
+        unsafe { super::pyerrors::PyErr_BadInternalCall() };
+    }
 }
 
 /// [`argument`] for an entry point taking several of them.
@@ -80,7 +88,7 @@ pub(super) fn arguments<const N: usize>(raws: [*mut CPyObject; N]) -> Option<[Py
     for (value, raw) in values.iter_mut().zip(raws) {
         *value = unsafe { pyobject::from_ref(raw) };
         if value.is_null() {
-            unsafe { super::pyerrors::PyErr_BadInternalCall() };
+            no_object(raw);
             return None;
         }
     }

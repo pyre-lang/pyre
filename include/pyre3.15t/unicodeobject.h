@@ -12,26 +12,84 @@ extern "C" {
 #endif
 /* str. */
 
-/* A `str` here is a mirror rather than a compact object with a readable
-   `length` field, so the fast spelling is the call. */
-#define PyUnicode_GET_LENGTH(op) PyUnicode_GetLength((PyObject *)(op))
-
 /* The canonical representation, PEP 393.
  *
- * A mirror carries no code points either, so `PyUnicode_KIND` and
- * `PyUnicode_DATA` are calls as well; the block they answer with belongs to the
- * mirror and lives exactly as long as it does. What reads or writes that block
- * -- `PyUnicode_READ`, `PyUnicode_WRITE` and the typed `*_DATA` casts -- is
- * arithmetic on the caller's own pointer, so it is the reference text. */
+ * `state` is a byte per field rather than bit fields.  The code points may be
+ * written only until the object is first read as a value, which is when
+ * `_pyre_realized` stops being 0. */
+typedef struct {
+    PyObject_HEAD
+    Py_ssize_t length;
+    Py_hash_t hash;
+    struct {
+        unsigned char interned;
+        unsigned char kind;
+        unsigned char compact;
+        unsigned char ascii;
+        unsigned char _pyre_realized;
+    } state;
+} PyASCIIObject;
+
+typedef struct {
+    PyASCIIObject _base;
+    Py_ssize_t utf8_length;
+    char *utf8;
+} PyCompactUnicodeObject;
+
+typedef struct {
+    PyCompactUnicodeObject _base;
+    union {
+        void *any;
+        Py_UCS1 *latin1;
+        Py_UCS2 *ucs2;
+        Py_UCS4 *ucs4;
+    } data;
+} PyUnicodeObject;
 
 #define PyUnicode_1BYTE_KIND 1
 #define PyUnicode_2BYTE_KIND 2
 #define PyUnicode_4BYTE_KIND 4
 
-#define PyUnicode_KIND(op) PyUnicode_KIND((PyObject *)(op))
-#define PyUnicode_DATA(op) PyUnicode_DATA((PyObject *)(op))
-#define PyUnicode_IS_ASCII(op) PyUnicode_IS_ASCII((PyObject *)(op))
-#define PyUnicode_MAX_CHAR_VALUE(op) PyUnicode_MAX_CHAR_VALUE((PyObject *)(op))
+#define _PyPyre_ASCII(op) ((PyASCIIObject *)(op))
+
+/* The code points of a compact string follow its structure, which is the
+   shorter one when they are ASCII. */
+static inline void *_PyPyre_UnicodeData(PyObject *op)
+{
+    if (!_PyPyre_ASCII(op)->state.compact) {
+        return ((PyUnicodeObject *)op)->data.any;
+    }
+    if (_PyPyre_ASCII(op)->state.ascii) {
+        return (void *)((PyASCIIObject *)op + 1);
+    }
+    return (void *)((PyCompactUnicodeObject *)op + 1);
+}
+
+static inline Py_UCS4 _PyPyre_UnicodeMaxCharValue(PyObject *op)
+{
+    if (_PyPyre_ASCII(op)->state.ascii) {
+        return 0x7fU;
+    }
+    if (_PyPyre_ASCII(op)->state.kind == PyUnicode_1BYTE_KIND) {
+        return 0xffU;
+    }
+    if (_PyPyre_ASCII(op)->state.kind == PyUnicode_2BYTE_KIND) {
+        return 0xffffU;
+    }
+    return 0x10ffffU;
+}
+
+/* Each of these reads the fields of a `str`, and has an exported function of
+   the same name for a caller that cannot. */
+#define PyUnicode_GET_LENGTH(op) ((Py_ssize_t)_PyPyre_ASCII(op)->length)
+#define PyUnicode_KIND(op) ((int)_PyPyre_ASCII(op)->state.kind)
+#define PyUnicode_DATA(op) _PyPyre_UnicodeData((PyObject *)(op))
+#define PyUnicode_IS_ASCII(op) ((unsigned int)_PyPyre_ASCII(op)->state.ascii)
+#define PyUnicode_IS_COMPACT(op) ((unsigned int)_PyPyre_ASCII(op)->state.compact)
+#define PyUnicode_IS_COMPACT_ASCII(op) \
+    (PyUnicode_IS_ASCII(op) && PyUnicode_IS_COMPACT(op))
+#define PyUnicode_MAX_CHAR_VALUE(op) \
+    _PyPyre_UnicodeMaxCharValue((PyObject *)(op))
 
 #define PyUnicode_1BYTE_DATA(op) ((Py_UCS1 *)PyUnicode_DATA(op))
 #define PyUnicode_2BYTE_DATA(op) ((Py_UCS2 *)PyUnicode_DATA(op))

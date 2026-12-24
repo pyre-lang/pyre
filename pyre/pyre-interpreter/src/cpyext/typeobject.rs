@@ -662,10 +662,8 @@ fn heap_type_basicsize(w_type: PyObjectRef) -> isize {
 /// What `tp_itemsize` a synthesized mirror of `w_type` carries --
 /// `typeobject.py type_attach`.
 ///
-/// It is the number a caller sizing an allocation of its own multiplies by,
-/// not a statement about where the items are: a block this runtime hands out
-/// carries none of them, and no header here spells a struct that could reach
-/// past the fields it declares.
+/// It is the number a caller sizing an allocation of its own multiplies by, and
+/// what the blocks of a `tuple` and a `bytes` are sized with here.
 fn mirror_itemsize(w_type: PyObjectRef) -> isize {
     if w_type.is_null() {
         return 0;
@@ -757,6 +755,8 @@ fn mirror_basicsize(w_type: PyObjectRef) -> isize {
         super::pyerrors::basicsize(w_type),
         super::cdatetime::basicsize(w_type),
         super::complexobject::basicsize(w_type),
+        super::bytesobject::basicsize(w_type),
+        super::unicodeobject::basicsize(w_type),
         super::methodobject::basicsize(w_type),
         super::structobject::basicsize(w_type),
         descriptor_basicsize(w_type),
@@ -819,7 +819,18 @@ pub(super) fn describe_interpreter_type(mirror: *mut CPyTypeObject, w_type: PyOb
         // builds.  A deallocator written for a type derived from a builtin
         // ends in its base's, and a null slot there is a call through address
         // zero rather than a field merely left unset.
-        (*mirror).tp_dealloc = object_dealloc as *const c_void;
+        //
+        // "For all subtypes, use base's dealloc": a class written in Python
+        // takes the one [`finish_interpreter_type`] finds in its base, which is
+        // how an instance of a class derived from a C type gives up what that
+        // type's deallocator releases.
+        (*mirror).tp_dealloc = match heaptype.is_empty() {
+            false => std::ptr::null(),
+            true if super::unicodeobject::basicsize(w_type) != 0 => {
+                super::unicodeobject::unicode_dealloc as *const c_void
+            }
+            true => object_dealloc as *const c_void,
+        };
     }
     // `finish_type_1`'s `c_tp_bases` and `finish_type_2`'s `c_tp_mro` -- the
     // two fields a reader walks a type's ancestry with from C.  Cython's
@@ -2236,7 +2247,13 @@ fn fill_interpreter_slots(mirror: *mut CPyTypeObject, w_type: PyObjectRef) {
             .is_some_and(|(owner, _)| owner == w_type),
         false => super::buffer::declares_buffer(w_type),
     };
-    if exports_buffer {
+    if std::ptr::eq(mirror, &raw mut PyBytes_Type) {
+        (buffer_entry!(bf_getbuffer).write)(
+            mirror,
+            w_type,
+            super::buffer::bytes_getbuffer as *const c_void,
+        );
+    } else if exports_buffer {
         for (function, access) in [
             (
                 super::buffer::interp_bf_getbuffer as *const c_void,
@@ -2297,6 +2314,9 @@ pub(super) fn finish_interpreter_type(mirror: *mut CPyTypeObject, w_type: PyObje
     // `typeobject.py:1079-1085`, after the inheritance above so that a base's
     // own attribute hooks are not covered by the terminals.
     unsafe {
+        if (*mirror).tp_dealloc.is_null() {
+            (*mirror).tp_dealloc = object_dealloc as *const c_void;
+        }
         if (*mirror).tp_setattro.is_null() {
             (*mirror).tp_setattro = super::object::PyObject_GenericSetAttr as *const c_void;
         }
@@ -2597,6 +2617,30 @@ pub(super) unsafe fn tp_dealloc_of(raw: *mut CPyObject) -> Option<*const c_void>
     }
     let slot = unsafe { (*tp).tp_dealloc };
     if slot.is_null() { None } else { Some(slot) }
+}
+
+/// Whether the `tp_dealloc` of `tp` gives up the reference a block holds in its
+/// type, as well as the block.
+///
+/// One an extension wrote for a heap type does, and is handed instances of the
+/// classes derived from that type; one written for a static type does not.
+/// `Objects/typeobject.c subtype_dealloc` draws the line there
+/// (`type_needs_decref`).  `typeobject.py type_attach` gives a derived class its
+/// base's function and nothing that would release the class after it.
+pub(super) fn dealloc_releases_type(tp: *mut CPyTypeObject) -> bool {
+    if tp.is_null() || unsafe { (*tp).tp_dealloc.is_null() } {
+        return false;
+    }
+    let mut owner = tp;
+    unsafe {
+        loop {
+            let base = (*owner).tp_base;
+            if base.is_null() || !std::ptr::eq((*base).tp_dealloc, (*tp).tp_dealloc) {
+                return is_heap_type(owner);
+            }
+            owner = base;
+        }
+    }
 }
 
 /// The nearest non-null `pick`ed slot along `w_type`'s MRO.
@@ -7326,6 +7370,34 @@ pub unsafe extern "C" fn PyType_GenericAlloc(
         ));
         return std::ptr::null_mut();
     }
+    if super::bytesobject::is_bytes_type(tp) {
+        // The items are the object's value, and the caller has yet to write
+        // them: the block goes out unlinked, and `from_ref` builds the object
+        // out of what it holds by then.
+        let raw = super::bytesobject::allocate(tp, nitems.max(0) as usize);
+        if raw.is_null() {
+            return unsafe { super::pyerrors::PyErr_NoMemory() };
+        }
+        return raw;
+    }
+    if super::unicodeobject::is_str_type(tp) {
+        // So is a `str`'s value, which the caller puts in the block's fields.
+        // The items a type derived from it declares are its own; there is one
+        // more of them than asked for, as `object.c _generic_alloc` has it.
+        let itemsize = unsafe { (*tp).tp_itemsize }.max(0) as usize;
+        let raw = (nitems.max(0) as usize + 1)
+            .checked_mul(itemsize)
+            .map_or(std::ptr::null_mut(), |items| {
+                super::unicodeobject::allocate(tp, items)
+            });
+        if raw.is_null() {
+            return unsafe { super::pyerrors::PyErr_NoMemory() };
+        }
+        if itemsize != 0 {
+            unsafe { (*(raw as *mut CPyVarObject)).ob_size = nitems };
+        }
+        return raw;
+    }
     let roots = pyre_object::gc_roots::push_roots();
     let type_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = roots.pin_root(w_type);
@@ -7409,7 +7481,7 @@ pub unsafe extern "C" fn PyObject_GC_Del(object: *mut std::ffi::c_void) {
 /// object this block is linked to rather than anything the block owns; the
 /// reference the block holds in its type is released by `pyobject::dealloc`
 /// once this returns, which is where upstream's trailing `Py_DECREF(pto)` went.
-unsafe extern "C" fn object_dealloc(object: *mut CPyObject) {
+pub(super) unsafe extern "C" fn object_dealloc(object: *mut CPyObject) {
     if object.is_null() {
         return;
     }
@@ -7433,7 +7505,8 @@ unsafe extern "C" fn object_dealloc(object: *mut CPyObject) {
 /// is (re)written.  A block from `PyObject_Malloc` arrives as raw bytes, which
 /// is the other supported spelling of the same allocation, so the interpreter
 /// object it stands for is created here and linked to it: the count it leaves
-/// with is the link share plus the one reference the caller now owns.
+/// with is the link share plus the one reference the caller now owns.  A `bytes`
+/// or `str` block stays unlinked until it is read as a value.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PyObject_Init(
     object: *mut CPyObject,
@@ -7454,6 +7527,16 @@ pub unsafe extern "C" fn PyObject_Init(
     };
     unsafe { pyobject::exchange_ob_type(object, tp, previous) };
     if stamped && unsafe { (*object).ob_pyre_link != 0 } {
+        return object;
+    }
+    if super::bytesobject::is_bytes_type(tp) {
+        // As in `PyType_GenericAlloc`: the block holds the value, and the
+        // object is built out of it when it is first read as one.
+        unsafe { super::bytesobject::init_unlinked(object) };
+        return object;
+    }
+    if super::unicodeobject::is_str_type(tp) {
+        unsafe { super::unicodeobject::init_unlinked(object) };
         return object;
     }
     let w_type = interpreter_type(tp);

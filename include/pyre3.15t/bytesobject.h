@@ -12,8 +12,17 @@ extern "C" {
 #endif
 /* bytes. */
 
-/* The storage a `bytes` mirror hands out is a cached copy, not a field, so
-   the size answer is the same call the checked spelling makes. */
+/* A `bytes` mirror carries its payload at the end of its own block:
+   `ob_sval` has room for `ob_size + 1` elements and ends in a NUL.  The payload
+   may be written only until the object is first read as a value.  `ob_shash` is
+   -1 and `ob_sstate` 0 up to that point. */
+typedef struct {
+    PyObject_VAR_HEAD
+    Py_hash_t ob_shash;
+    int ob_sstate;
+    char ob_sval[1];
+} PyBytesObject;
+
 #define PyBytes_GET_SIZE(op) PyBytes_Size((PyObject *)(op))
 
 #ifdef __cplusplus

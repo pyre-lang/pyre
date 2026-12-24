@@ -62,7 +62,12 @@ assert u.shape(u.join('ab')) == (4, 0, 0x10ffff, 4)
 # ── an empty allocation, and the argument checks ───────────────────────
 assert u.empty() == ''
 assert u.out_of_range() is True
-assert u.rejects() is True
+refused = ('TypeError', 'bad argument type for built-in operation')
+assert u.rejects(b'abc') == (
+    ('SystemError', 'Negative size passed to PyUnicode_New'),
+    ('SystemError', 'invalid maximum character passed to PyUnicode_New'),
+    refused,
+), u.rejects(b'abc')
 
 try:
     u.escape(b'bytes')
@@ -92,13 +97,89 @@ for maxchar, value in [
         raise AssertionError(f'wrote {value:#x} into a string of {maxchar:#x}')
 
 # ── neither accessor takes anything but a string ───────────────────────
-refused = ('TypeError', 'bad argument type for built-in operation')
 assert u.not_a_string(b'abc') == (refused, refused), u.not_a_string(b'abc')
+# A string the interpreter holds is not written to behind its back.
+for used in ('abc', 'h\xe9ld', '\u3053\u3093'):
+    before = list(used)
+    try:
+        u.write_used(used)
+    except SystemError as error:
+        assert str(error) == 'Cannot modify a string currently used', error
+    else:
+        raise AssertionError('a string in use was written to')
+    assert list(used) == before and u.view(used)[2] == [ord(c) for c in before]
 assert u.not_a_string(3) == (refused, refused)
+class Derived(str):
+    pass
+assert u.write_shared(Derived('abc')) == (
+    ('SystemError', 'Cannot modify a string currently used'), refused)
 
 # ── a count of nothing names no buffer, but the kind is still checked ───
 rows, refused_kind = u.from_nothing()
 assert rows == ['', '', '', ''], rows
 assert refused_kind == ('SystemError', 'invalid kind'), refused_kind
+
+# ── the fields a mirror carries ─────────────────────────────────────────
+import gc
+
+class Kind(str):
+    pass
+
+texts = ['', 'abc', 'a\0b', 'na\xefve', '\xff' * 40, '\u3053\u3093', '\uffff\0x',
+         'a\U0001f363', 'x' * 5000, '\u3042' * 3000]
+for text in texts:
+    width = max(map(ord, text), default=0)
+    kind = 1 if width < 0x100 else 2 if width < 0x10000 else 4
+    expected = (kind, int(width < 0x80), [ord(c) for c in text], text.encode())
+    for value in (text, Kind(text)):
+        assert u.view(value) == expected, (type(value), text[:9])
+        assert u.shape(value)[3] == len(text)
+        assert u.view(value) == expected
+for bad in ('\ud800', 'ab\udfff\U0001f363'):
+    # A lone surrogate is a code point like any other and has no UTF-8 form.
+    assert u.shape(bad)[3] == len(bad) and u.first_point(bad) == ord(bad[0])
+    for _ in range(2):
+        try:
+            u.view(bad)
+        except UnicodeEncodeError:
+            pass
+        else:
+            raise AssertionError('a surrogate was encoded')
+
+# Both addresses hold for as long as the object does, whatever the collector
+# moves meanwhile.
+held = ['held by the list', 'h\xe9ld', '\u3053\u3093', Kind('held too'), Kind('h\xe9ld')]
+before = [u.addresses(value) for value in held]
+assert [entry[2] for entry in before] == [1, 1, 0, 0, 0], before
+for _ in range(3):
+    junk = ['%d junk' % i for i in range(2000)]
+    gc.collect()
+    assert [u.addresses(value) for value in held] == before
+del junk
+
+# ── a string tp_alloc hands out ─────────────────────────────────────────
+for init in (0, 1, 2):
+    for tp in (str, Kind):
+        for data in (b'', b'plain', b'caf\xe9'):
+            made = u.alloc(tp, data, init)
+            assert type(made) is tp, (tp, type(made))
+            assert made == data.decode('latin-1'), (tp, made)
+            assert hash(made) == hash(data.decode('latin-1'))
+            assert u.view(made)[2] == list(data), made
+made.note = 'kept'
+assert made.note == 'kept'
+
+# ── a string read by its own deallocator, and one never read ───────────
+Dying = u.dying_type()
+for text in ('payload', 'p\xe9y', '\u3053\u3093'):
+    gone = Dying(text)
+    assert u.view(gone)[3] == text.encode()
+    del gone
+    for _ in range(3):
+        gc.collect()
+    assert u.dying_seen() == (text.encode(), ord(text[0])), text
+u.unread()
+for nitems in (0, 1, 5, 4000):
+    assert u.owning(nitems) == (nitems, 'ab', 1, 1), nitems
 
 print('cpyext-unicode-ok')

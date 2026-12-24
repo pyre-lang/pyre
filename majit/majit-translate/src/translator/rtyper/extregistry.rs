@@ -636,7 +636,7 @@ impl ExtRegistryEntry {
             // `SomeValue::Builtin` arm in `model.rs::SomeValue::call`:
             // when the builtin's `const_box` resolves to a marker
             // entry through `extregistry::lookup`, the dispatcher calls
-            // [`Self::compute_annotation_with_kwds`]. The
+            // [`Self::compute_result_annotation`]. The
             // `analyser_name` carried below is diagnostic-only — it is
             // never consulted via `BUILTIN_ANALYZERS`.
             ExtRegistryEntry::EnterLeaveMarker { marker_kind, .. } => {
@@ -660,7 +660,7 @@ impl ExtRegistryEntry {
             // the canonical short-name accessor (`flowspace/model.rs:
             // 237-242`).  The actual `compute_result_annotation` runs
             // at simple_call time via
-            // [`Self::compute_annotation_with_kwds`].
+            // [`Self::compute_result_annotation`].
             ExtRegistryEntry::ForType { instance, .. } => {
                 let mut result = SomeBuiltin::new(
                     instance.qualname().to_string(),
@@ -821,7 +821,7 @@ impl ExtRegistryEntry {
             // `AddMemoryPressureEntry` inherits the base
             // `compute_annotation` (`SomeBuiltin(compute_result_annotation)`).
             // The call-time result is `s_None`
-            // (`compute_annotation_with_kwds`).
+            // (`compute_result_annotation`).
             ExtRegistryEntry::AddMemoryPressure => Ok(SomeValue::Builtin(SomeBuiltin::new(
                 crate::runtime_names::modules::ADD_MEMORY_PRESSURE,
                 None,
@@ -871,19 +871,20 @@ impl ExtRegistryEntry {
         }
     }
 
-    /// RPython `ExtEnterLeaveMarker.compute_result_annotation(self,
-    /// **kwds_s)` (rlib/jit.py) takes the keyword annotation
-    /// map; the Rust port passes it as an explicit
-    /// `HashMap<String, SomeValue>`. Variants that do not consume
-    /// kwds delegate to [`Self::compute_annotation_bk`].
+    /// RPython `entry.compute_result_annotation(*args_s, **kwds_s)`,
+    /// the `analyser` that `SomeBuiltin.call` runs. The Rust port
+    /// passes the positional annotations as a slice and the keyword
+    /// annotations as an explicit map. Variants that consume neither
+    /// delegate to [`Self::compute_annotation_bk`].
     ///
     /// `kwds_s` keys carry the upstream `'s_'` prefix so the cache
     /// shape under `Bookkeeper._jit_annotation_cache` is line-by-line
     /// with upstream (rlib/jit.py
     /// `expected = ['s_' + name for name ...]`).
-    pub fn compute_annotation_with_kwds(
+    pub fn compute_result_annotation(
         &self,
         bookkeeper: &Rc<Bookkeeper>,
+        args_s: &[Option<SomeValue>],
         kwds_s: &HashMap<String, Option<SomeValue>>,
     ) -> Result<SomeValue, AnnotatorError> {
         match self {
@@ -906,22 +907,23 @@ impl ExtRegistryEntry {
             // `bookkeeper.memory_pressure_types` needs the bookkeeper field,
             // which this port does not have.
             ExtRegistryEntry::AddMemoryPressure => Ok(s_none()),
+            ExtRegistryEntry::LLOp { .. } => self.compute_llop_result_annotation(args_s),
             ExtRegistryEntry::GcRawrefcountFromObj => {
-                from_obj_compute_result_annotation(bookkeeper, &[], kwds_s)
+                from_obj_compute_result_annotation(bookkeeper, args_s, kwds_s)
             }
             ExtRegistryEntry::GcRawrefcountNextDead => {
-                next_dead_compute_result_annotation(bookkeeper, &[], kwds_s)
+                next_dead_compute_result_annotation(bookkeeper, args_s, kwds_s)
             }
             ExtRegistryEntry::GcRawrefcountToObj => {
-                to_obj_compute_result_annotation(bookkeeper, &[], kwds_s)
+                to_obj_compute_result_annotation(bookkeeper, args_s, kwds_s)
             }
             ExtRegistryEntry::GcRawrefcountCreateLinkPypy
             | ExtRegistryEntry::GcRawrefcountCreateLinkPyobj
             | ExtRegistryEntry::GcRawrefcountMarkDeallocating => {
-                link_entry_compute_result_annotation(bookkeeper, &[], kwds_s)
+                link_entry_compute_result_annotation(bookkeeper, args_s, kwds_s)
             }
             ExtRegistryEntry::GcRawrefcountInit => {
-                init_compute_result_annotation(bookkeeper, &[], kwds_s)
+                init_compute_result_annotation(bookkeeper, args_s, kwds_s)
             }
             // `ForTypeEntry.compute_result_annotation(self, *args_s,
             // **kwds_s)` returns `SomeInteger(knowntype=int_type)`.
@@ -948,9 +950,6 @@ impl ExtRegistryEntry {
 
     /// `lloperation.py` `_LLOpEntry.compute_result_annotation(self,
     /// RESULTTYPE, *args)`: `lltype_to_annotation(RESULTTYPE.const)`.
-    ///
-    /// `compute_annotation_with_kwds` does not receive the positional
-    /// args; the annotator calls this with `args_s` from `SomeBuiltin.call`.
     pub fn compute_llop_result_annotation(
         &self,
         args_s_opt: &[Option<SomeValue>],
@@ -1815,7 +1814,7 @@ mod tests {
         assert!(entry.specialize_call().is_ok());
         let bookkeeper = Rc::new(Bookkeeper::new());
         assert!(matches!(
-            entry.compute_annotation_with_kwds(&bookkeeper, &std::collections::HashMap::new()),
+            entry.compute_result_annotation(&bookkeeper, &[], &std::collections::HashMap::new()),
             Ok(SomeValue::None_(_))
         ));
     }
@@ -1834,7 +1833,7 @@ mod tests {
         assert!(entry.specialize_call().is_ok());
         let bookkeeper = Rc::new(Bookkeeper::new());
         assert!(matches!(
-            entry.compute_annotation_with_kwds(&bookkeeper, &std::collections::HashMap::new()),
+            entry.compute_result_annotation(&bookkeeper, &[], &std::collections::HashMap::new()),
             Ok(SomeValue::None_(_))
         ));
         assert!(matches!(
@@ -1868,7 +1867,7 @@ mod tests {
         assert!(entry.specialize_call().is_ok());
         let bookkeeper = Rc::new(Bookkeeper::new());
         assert!(matches!(
-            entry.compute_annotation_with_kwds(&bookkeeper, &std::collections::HashMap::new()),
+            entry.compute_result_annotation(&bookkeeper, &[], &std::collections::HashMap::new()),
             Ok(SomeValue::None_(_))
         ));
     }
@@ -2191,7 +2190,7 @@ mod tests {
     /// populated under the driver identity and the call returns
     /// `s_None` per rlib/jit.py:923.
     #[test]
-    fn marker_compute_annotation_with_kwds_caches_and_returns_s_none() {
+    fn marker_compute_result_annotation_caches_and_returns_s_none() {
         let meta = meta_for("CacheDriver", &["pc", "is_profiled"], &["frame"]);
         let bk = Rc::new(crate::annotator::bookkeeper::Bookkeeper::new());
         let entry = ExtRegistryEntry::EnterLeaveMarker {
@@ -2207,8 +2206,8 @@ mod tests {
         .collect();
 
         let result = entry
-            .compute_annotation_with_kwds(&bk, &kwds)
-            .expect("happy-path compute_annotation_with_kwds");
+            .compute_result_annotation(&bk, &[], &kwds)
+            .expect("happy-path compute_result_annotation");
         assert!(matches!(result, SomeValue::None_(_)));
 
         let cache_outer = bk._jit_annotation_cache.borrow();
@@ -2235,7 +2234,7 @@ mod tests {
         let kwds: HashMap<String, Option<SomeValue>> = [integer_kwd("pc")].into_iter().collect();
 
         let err = entry
-            .compute_annotation_with_kwds(&bk, &kwds)
+            .compute_result_annotation(&bk, &[], &kwds)
             .expect_err("missing kwarg must reject");
         let msg = err.to_string();
         assert!(
@@ -2263,7 +2262,7 @@ mod tests {
         .collect();
 
         let err = entry
-            .compute_annotation_with_kwds(&bk, &kwds)
+            .compute_result_annotation(&bk, &[], &kwds)
             .expect_err("extra kwarg must reject");
         assert!(
             err.to_string().contains("s_not_a_field"),
@@ -2288,7 +2287,7 @@ mod tests {
 
         for _ in 0..2 {
             entry
-                .compute_annotation_with_kwds(&bk, &kwds)
+                .compute_result_annotation(&bk, &[], &kwds)
                 .expect("each call must succeed");
         }
 
@@ -2302,13 +2301,13 @@ mod tests {
     /// rlib/jit.py — `ExtLoopHeader.compute_result_annotation`
     /// returns `annmodel.s_None` and accepts no kwargs.
     #[test]
-    fn loop_header_compute_annotation_with_kwds_is_s_none() {
+    fn loop_header_compute_result_annotation_is_s_none() {
         let meta = meta_for("LoopHeaderDriver", &["pc"], &["frame"]);
         let bk = Rc::new(crate::annotator::bookkeeper::Bookkeeper::new());
         let entry = ExtRegistryEntry::LoopHeader { meta };
         let kwds: HashMap<String, Option<SomeValue>> = HashMap::new();
         let result = entry
-            .compute_annotation_with_kwds(&bk, &kwds)
+            .compute_result_annotation(&bk, &[], &kwds)
             .expect("LoopHeader must annotate without kwds");
         assert!(matches!(result, SomeValue::None_(_)));
     }
@@ -2414,7 +2413,7 @@ mod tests {
         // emulate_pbc_call surfaces an error from a stub annotator (no
         // graph in flight), the second hook never runs — matching
         // upstream parity.
-        let _ = entry.compute_annotation_with_kwds(&bk, &kwds);
+        let _ = entry.compute_result_annotation(&bk, &[], &kwds);
 
         let emulated = bk.emulated_pbc_calls.borrow();
         let key = EmulatedPbcCallKey::Text(format!("jitdriver.{}", hook_func.qualname()));
@@ -2456,7 +2455,7 @@ mod tests {
             .collect();
 
         entry
-            .compute_annotation_with_kwds(&bk, &kwds)
+            .compute_result_annotation(&bk, &[], &kwds)
             .expect("can_enter_jit must succeed without dispatching hooks");
 
         assert!(
@@ -2674,7 +2673,7 @@ mod tests {
             .into_iter()
             .collect();
         entry
-            .compute_annotation_with_kwds(&bk, &kwds)
+            .compute_result_annotation(&bk, &[], &kwds)
             .expect("dispatch with position_key set");
 
         assert!(

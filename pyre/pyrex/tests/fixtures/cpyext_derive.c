@@ -81,6 +81,7 @@ static void cell_dealloc(PyObject *self)
     PyObject_GC_UnTrack(self);
     Py_CLEAR(((CellObject *)self)->tag);
     tp->tp_free(self);
+    Py_DECREF(tp);
 }
 
 static PyObject *cell_get_value(PyObject *self, void *closure)

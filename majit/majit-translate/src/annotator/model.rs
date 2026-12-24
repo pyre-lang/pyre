@@ -2829,7 +2829,7 @@ impl SomeValue {
                 // extregistry (rlib/jit.py markers, etc.) carry their
                 // host identity in `const_box`. Re-look-up the
                 // ExtRegistryEntry via that identity and dispatch
-                // through `compute_annotation_with_kwds` so the
+                // through `compute_result_annotation` so the
                 // marker's `compute_result_annotation` body fires
                 // exactly as `analyser(*args_s, **kwds_s)` does
                 // upstream.
@@ -2845,17 +2845,18 @@ impl SomeValue {
                             | crate::translator::rtyper::extregistry::ExtRegistryEntry::JitForceVirtualizable
                             | crate::translator::rtyper::extregistry::ExtRegistryEntry::JitForceQuasiImmutable
                             | crate::translator::rtyper::extregistry::ExtRegistryEntry::AddMemoryPressure
+                            | crate::translator::rtyper::extregistry::ExtRegistryEntry::GcRawrefcountFromObj
+                            | crate::translator::rtyper::extregistry::ExtRegistryEntry::GcRawrefcountToObj
+                            | crate::translator::rtyper::extregistry::ExtRegistryEntry::GcRawrefcountCreateLinkPypy
+                            | crate::translator::rtyper::extregistry::ExtRegistryEntry::GcRawrefcountCreateLinkPyobj
+                            | crate::translator::rtyper::extregistry::ExtRegistryEntry::GcRawrefcountMarkDeallocating
+                            | crate::translator::rtyper::extregistry::ExtRegistryEntry::GcRawrefcountNextDead
+                            | crate::translator::rtyper::extregistry::ExtRegistryEntry::GcRawrefcountInit
+                            | crate::translator::rtyper::extregistry::ExtRegistryEntry::LLOp { .. }
                     ) {
-                        return entry.compute_annotation_with_kwds(&bk, &kwds_s).map(Some);
-                    }
-                    // `_LLOpEntry.compute_result_annotation(RESULTTYPE, *args)`
-                    // needs the positional RESULTTYPE; `compute_annotation_with_kwds`
-                    // does not receive it.
-                    if let crate::translator::rtyper::extregistry::ExtRegistryEntry::LLOp {
-                        ..
-                    } = entry
-                    {
-                        return entry.compute_llop_result_annotation(&args_s_opt).map(Some);
+                        return entry
+                            .compute_result_annotation(&bk, &args_s_opt, &kwds_s)
+                            .map(Some);
                     }
                 }
                 super::builtin::call_builtin(&bk, &sb.analyser_name, &args_s_opt, &kwds_s)
