@@ -8618,14 +8618,11 @@ pub fn should_unroll_one_iteration(
 /// Returns True if a jitcell exists for this green key, regardless of
 /// whether machine code has been compiled. A cell is created when the
 /// counter first ticks, so this returns True even before compilation.
-/// interp_jit.py — `@dont_look_inside`
-#[majit_macros::dont_look_inside]
-pub fn get_jitcell_at_key(
-    _space: pyre_object::PyObjectRef,
+fn get_jitcell_at_key_bool(
     next_instr: usize,
     is_being_profiled: bool,
     w_pycode: pyre_object::PyObjectRef,
-) -> pyre_object::PyObjectRef {
+) -> bool {
     // warmstate.py `get_jit_cell_at_key(greenkey)` unwraps the
     // greenkey and hands the green *args* to `get_jitcell`. The green args
     // are this function's own parameters, so the typed key costs no plumbing.
@@ -8636,14 +8633,72 @@ pub fn get_jitcell_at_key(
         pin.live() as pyre_object::PyObjectRef,
     );
     let (driver, _) = driver_pair();
-    w_bool_from(key.is_some_and(|mut live| {
+    key.is_some_and(|mut live| {
         pin.reload(&mut live);
         driver
             .meta_interp_mut()
             .warm_state_for_driver(pyre_jit_trace::state::PyreJitState::PYPYJIT_JD_INDEX)
             .get_cell_for_key(&pin, &live)
             .is_some()
-    }))
+    })
+}
+
+fn dont_trace_here_hook(
+    next_instr: usize,
+    is_being_profiled: bool,
+    w_pycode: pyre_object::PyObjectRef,
+) {
+    dont_trace_here(
+        pyre_object::PY_NULL,
+        next_instr,
+        is_being_profiled,
+        w_pycode,
+    );
+}
+
+fn mark_as_being_traced_hook(
+    next_instr: usize,
+    is_being_profiled: bool,
+    w_pycode: pyre_object::PyObjectRef,
+) {
+    mark_as_being_traced(
+        pyre_object::PY_NULL,
+        next_instr,
+        is_being_profiled,
+        w_pycode,
+    );
+}
+
+fn trace_next_iteration_hook(
+    next_instr: usize,
+    is_being_profiled: bool,
+    w_pycode: pyre_object::PyObjectRef,
+) {
+    trace_next_iteration(
+        pyre_object::PY_NULL,
+        next_instr,
+        is_being_profiled,
+        w_pycode,
+    );
+}
+
+fn trace_next_iteration_hash_hook(green_key_hash: usize) {
+    trace_next_iteration_hash(pyre_object::PY_NULL, green_key_hash);
+}
+
+/// interp_jit.py — `@dont_look_inside`
+#[majit_macros::dont_look_inside]
+pub fn get_jitcell_at_key(
+    _space: pyre_object::PyObjectRef,
+    next_instr: usize,
+    is_being_profiled: bool,
+    w_pycode: pyre_object::PyObjectRef,
+) -> pyre_object::PyObjectRef {
+    w_bool_from(get_jitcell_at_key_bool(
+        next_instr,
+        is_being_profiled,
+        w_pycode,
+    ))
 }
 
 /// interp_jit.py:222 — `@dont_look_inside`
@@ -15038,6 +15093,12 @@ pub fn init_jit_hooks() {
     pyre_interpreter::call::register_set_jit_param_enable_opts_hook(
         set_jit_param_enable_opts_via_warmstate,
     );
+    pyre_interpreter::call::register_get_jitcell_at_key_hook(get_jitcell_at_key_bool);
+    pyre_interpreter::call::register_dont_trace_here_hook(dont_trace_here_hook);
+    pyre_interpreter::call::register_mark_as_being_traced_hook(mark_as_being_traced_hook);
+    pyre_interpreter::call::register_trace_next_iteration_hook(trace_next_iteration_hook);
+    pyre_interpreter::call::register_trace_next_iteration_hash_hook(trace_next_iteration_hash_hook);
+    pyre_interpreter::call::register_releaseall_hook(release_all_loops_via_driver);
     pyre_interpreter::call::register_unpack_merge_hook(unpack_merge_point_jit);
     pyre_interpreter::call::register_unpack_portal_runner_hook(unpackiterable_ll_portal_runner);
     pyre_interpreter::call::register_list_extend_merge_hook(list_extend_merge_point_jit);
@@ -15097,6 +15158,14 @@ pub(crate) fn ensure_pyre_jit_process_setup() {
         pyre_interpreter::call::register_set_jit_param_enable_opts_hook(
             set_jit_param_enable_opts_via_warmstate,
         );
+        pyre_interpreter::call::register_get_jitcell_at_key_hook(get_jitcell_at_key_bool);
+        pyre_interpreter::call::register_dont_trace_here_hook(dont_trace_here_hook);
+        pyre_interpreter::call::register_mark_as_being_traced_hook(mark_as_being_traced_hook);
+        pyre_interpreter::call::register_trace_next_iteration_hook(trace_next_iteration_hook);
+        pyre_interpreter::call::register_trace_next_iteration_hash_hook(
+            trace_next_iteration_hash_hook,
+        );
+        pyre_interpreter::call::register_releaseall_hook(release_all_loops_via_driver);
         pyre_interpreter::call::register_unpack_merge_hook(unpack_merge_point_jit);
         pyre_interpreter::call::register_unpack_portal_runner_hook(unpackiterable_ll_portal_runner);
         pyre_interpreter::call::register_list_extend_merge_hook(list_extend_merge_point_jit);
@@ -26611,5 +26680,19 @@ mod tests {
             })
             .unwrap_or(0);
         assert_eq!(adr, expected);
+    }
+
+    #[test]
+    fn pypyjit_module_hooks_reach_live_driver() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        ensure_pyre_jit_process_setup();
+        let code = pyre_interpreter::compile_exec("x = 1\n").expect("compile failed");
+        let w_code = pyre_interpreter::box_code_object(code).expect("box code failed");
+        assert!(!pyre_interpreter::call::get_jitcell_at_key(
+            0, false, w_code
+        ));
+        pyre_interpreter::call::dont_trace_here(0, false, w_code);
+        assert!(pyre_interpreter::call::get_jitcell_at_key(0, false, w_code));
+        pyre_interpreter::call::releaseall();
     }
 }

@@ -666,6 +666,94 @@ pub fn set_jit_param_enable_opts(value: &str) {
     }
 }
 
+// `pypy/module/pypyjit/interp_jit.py` app-level JIT control hooks.
+// `pyre-interpreter` cannot depend on `pyre-jit`, so `pyre-jit` registers
+// these at boot alongside `SET_JIT_PARAM_*_HOOK`.
+type GetJitcellAtKeyFn =
+    fn(next_instr: usize, is_being_profiled: bool, w_pycode: PyObjectRef) -> bool;
+majit_gc::oncelock_fn_static!(static GET_JITCELL_AT_KEY_HOOK: OnceLock<GetJitcellAtKeyFn>);
+
+pub fn register_get_jitcell_at_key_hook(f: GetJitcellAtKeyFn) {
+    let _ = GET_JITCELL_AT_KEY_HOOK.set(f);
+}
+
+pub fn get_jitcell_at_key(
+    next_instr: usize,
+    is_being_profiled: bool,
+    w_pycode: PyObjectRef,
+) -> bool {
+    GET_JITCELL_AT_KEY_HOOK
+        .get()
+        .is_some_and(|hook| hook(next_instr, is_being_profiled, w_pycode))
+}
+
+type DontTraceHereFn = fn(next_instr: usize, is_being_profiled: bool, w_pycode: PyObjectRef);
+majit_gc::oncelock_fn_static!(static DONT_TRACE_HERE_HOOK: OnceLock<DontTraceHereFn>);
+
+pub fn register_dont_trace_here_hook(f: DontTraceHereFn) {
+    let _ = DONT_TRACE_HERE_HOOK.set(f);
+}
+
+pub fn dont_trace_here(next_instr: usize, is_being_profiled: bool, w_pycode: PyObjectRef) {
+    if let Some(hook) = DONT_TRACE_HERE_HOOK.get() {
+        hook(next_instr, is_being_profiled, w_pycode);
+    }
+}
+
+type MarkAsBeingTracedFn = fn(next_instr: usize, is_being_profiled: bool, w_pycode: PyObjectRef);
+majit_gc::oncelock_fn_static!(static MARK_AS_BEING_TRACED_HOOK: OnceLock<MarkAsBeingTracedFn>);
+
+pub fn register_mark_as_being_traced_hook(f: MarkAsBeingTracedFn) {
+    let _ = MARK_AS_BEING_TRACED_HOOK.set(f);
+}
+
+pub fn mark_as_being_traced(next_instr: usize, is_being_profiled: bool, w_pycode: PyObjectRef) {
+    if let Some(hook) = MARK_AS_BEING_TRACED_HOOK.get() {
+        hook(next_instr, is_being_profiled, w_pycode);
+    }
+}
+
+type TraceNextIterationFn = fn(next_instr: usize, is_being_profiled: bool, w_pycode: PyObjectRef);
+majit_gc::oncelock_fn_static!(static TRACE_NEXT_ITERATION_HOOK: OnceLock<TraceNextIterationFn>);
+
+pub fn register_trace_next_iteration_hook(f: TraceNextIterationFn) {
+    let _ = TRACE_NEXT_ITERATION_HOOK.set(f);
+}
+
+pub fn trace_next_iteration(next_instr: usize, is_being_profiled: bool, w_pycode: PyObjectRef) {
+    if let Some(hook) = TRACE_NEXT_ITERATION_HOOK.get() {
+        hook(next_instr, is_being_profiled, w_pycode);
+    }
+}
+
+type TraceNextIterationHashFn = fn(green_key_hash: usize);
+majit_gc::oncelock_fn_static!(
+    static TRACE_NEXT_ITERATION_HASH_HOOK: OnceLock<TraceNextIterationHashFn>
+);
+
+pub fn register_trace_next_iteration_hash_hook(f: TraceNextIterationHashFn) {
+    let _ = TRACE_NEXT_ITERATION_HASH_HOOK.set(f);
+}
+
+pub fn trace_next_iteration_hash(green_key_hash: usize) {
+    if let Some(hook) = TRACE_NEXT_ITERATION_HASH_HOOK.get() {
+        hook(green_key_hash);
+    }
+}
+
+type ReleaseallFn = fn();
+majit_gc::oncelock_fn_static!(static RELEASEALL_HOOK: OnceLock<ReleaseallFn>);
+
+pub fn register_releaseall_hook(f: ReleaseallFn) {
+    let _ = RELEASEALL_HOOK.set(f);
+}
+
+pub fn releaseall() {
+    if let Some(hook) = RELEASEALL_HOOK.get() {
+        hook();
+    }
+}
+
 /// jd1 (`unpackiterable_driver`) merge-point hook. pyre-interpreter cannot
 /// import pyre-jit (its upper crate), so the JIT registers this at boot and the
 /// `unpackiterable_driver.jit_merge_point` marker calls through it. Mirrors the

@@ -536,41 +536,81 @@ pub const ENABLE_ALL_OPTS: &str = "intbounds:rewrite:virtualize:string:pure:earl
 
 /// Documentation strings for each JIT parameter.
 ///
-/// rlib/jit.py — `PARAMETER_DOCS` dict
+/// rlib/jit.py — `PARAMETER_DOCS` dict (key order and text match upstream).
+pub const PARAMETER_DOCS: &[(&str, &str)] = &[
+    (
+        "threshold",
+        "number of times a loop has to run for it to become hot",
+    ),
+    (
+        "function_threshold",
+        "number of times a function must run for it to become traced from start",
+    ),
+    (
+        "trace_eagerness",
+        "number of times a guard has to fail before we start compiling a bridge",
+    ),
+    (
+        "decay",
+        "amount to regularly decay counters by (0=none, 1000=max)",
+    ),
+    (
+        "trace_limit",
+        "number of recorded operations before we abort tracing with ABORT_TOO_LONG",
+    ),
+    ("inlining", "inline python functions or not (1/0)"),
+    (
+        "loop_longevity",
+        "a parameter controlling how long loops will be kept before being freed, an estimate",
+    ),
+    (
+        "retrace_limit",
+        "how many times we can try retracing before giving up",
+    ),
+    (
+        "pureop_historylength",
+        "how many pure operations the optimizer should remember for CSE (internal)",
+    ),
+    (
+        "max_retrace_guards",
+        "number of extra guards a retrace can cause",
+    ),
+    (
+        "max_unroll_loops",
+        "number of extra unrollings a loop can cause",
+    ),
+    (
+        "disable_unrolling",
+        "after how many operations we should not unroll",
+    ),
+    (
+        "enable_opts",
+        "INTERNAL USE ONLY (MAY NOT WORK OR LEAD TO CRASHES): optimizations to enable, or all = intbounds:rewrite:virtualize:string:pure:earlyforce:heap:unroll",
+    ),
+    (
+        "max_unroll_recursion",
+        "how many levels deep to unroll a recursive function",
+    ),
+    (
+        "vec",
+        "turn on the vectorization optimization (vecopt). Supports x86 (SSE 4.1), powerpc (SVX), s390x SIMD",
+    ),
+    (
+        "vec_cost",
+        "threshold for which traces to bail. Unpacking increases the counter, vector operation decrease the cost",
+    ),
+    (
+        "vec_all",
+        "try to vectorize trace loops that occur outside of the numpypy library",
+    ),
+];
+
+/// Look up a parameter's documentation string from [`PARAMETER_DOCS`].
 pub fn parameter_doc(name: &str) -> &'static str {
-    match name {
-        "threshold" => "number of times a loop has to run for it to become hot",
-        "function_threshold" => {
-            "number of times a function must run for it to become traced from start"
-        }
-        "trace_eagerness" => {
-            "number of times a guard has to fail before we start compiling a bridge"
-        }
-        "decay" => "amount to regularly decay counters by (0=none, 1000=max)",
-        "trace_limit" => {
-            "number of recorded operations before we abort tracing with ABORT_TOO_LONG"
-        }
-        "inlining" => "inline functions or not (1/0)",
-        "loop_longevity" => {
-            "a parameter controlling how long loops will be kept before being freed, an estimate"
-        }
-        "retrace_limit" => "how many times we can try retracing before giving up",
-        "pureop_historylength" => {
-            "how many pure operations the optimizer should remember for CSE (internal)"
-        }
-        "max_retrace_guards" => "number of extra guards a retrace can cause",
-        "max_unroll_loops" => "number of extra unrollings a loop can cause",
-        "disable_unrolling" => "after how many operations we should not unroll",
-        "enable_opts" => "optimizations to enable, or all",
-        "max_unroll_recursion" => "how many levels deep to unroll a recursive function",
-        "vec" => "turn on the vectorization optimization (vecopt)",
-        "vec_cost" => {
-            "threshold for which traces to bail. Unpacking increases the counter, \
-             vector operation decrease the cost"
-        }
-        "vec_all" => "try to vectorize trace loops that occur outside of the numpypy library",
-        _ => "(unknown parameter)",
-    }
+    PARAMETER_DOCS
+        .iter()
+        .find(|&&(k, _)| k == name)
+        .map_or("(unknown parameter)", |&(_, doc)| doc)
 }
 
 // ── PARAMETERS ──
@@ -1336,5 +1376,21 @@ mod tests {
         let _test_gil = crate::test_gil();
         let e = AssertGreenFailed;
         assert_eq!(format!("{e}"), "AssertGreenFailed");
+    }
+
+    #[test]
+    fn test_parameter_docs_cover_all_parameters() {
+        let _test_gil = crate::test_gil();
+        assert_eq!(PARAMETER_DOCS.len(), UNROLL_PARAMETERS.len() + 1);
+        for &(name, _) in UNROLL_PARAMETERS {
+            assert_ne!(
+                parameter_doc(name),
+                "(unknown parameter)",
+                "missing PARAMETER_DOCS entry for {name}"
+            );
+        }
+        let enable_doc = parameter_doc("enable_opts");
+        assert!(enable_doc.ends_with(ENABLE_ALL_OPTS), "{enable_doc}");
+        assert_eq!(parameter_doc("nonexistent"), "(unknown parameter)");
     }
 }
