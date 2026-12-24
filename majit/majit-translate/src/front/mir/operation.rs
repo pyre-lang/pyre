@@ -45,6 +45,14 @@ pub(in crate::front::mir) fn orig_lltype_is_ptr(arg: &Variable) -> bool {
     )
 }
 
+/// `v_value.concretetype == llmemory.Address` (`rbuiltin.py` `gen_cast`).
+pub(in crate::front::mir) fn orig_lltype_is_address(arg: &Variable) -> bool {
+    matches!(
+        arg.concretetype(),
+        Some(crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Address)
+    )
+}
+
 /// How a function `Input` becomes `rffi.py` `CCHARP`, from the declared
 /// type of the MIR parameter it was built from (`lltype.py`
 /// `ann_cast_int_to_ptr` / `ll2ctypes.py` `ForceCastEntry`). An expanded
@@ -6959,6 +6967,7 @@ impl<'a> Lowering<'a> {
                     // int-banked fn-ptr / RustVec / byte pointer is not a
                     // GCREF — recording one would put that word into a Ref dest.
                     let src_is_ptr_to_int_origin = orig_lltype_is_ptr(&arg)
+                        || orig_lltype_is_address(&arg)
                         || (arg.concretetype().is_none()
                             && operand_tyref(&operand)
                                 .is_some_and(|ty| tyref_is_ptr_to_int_cast_origin(ty, self.llbc)));
@@ -8020,7 +8029,7 @@ impl<'a> Lowering<'a> {
                 // `UnaryOp::Cast` twin: ORIG is the live lltype, so a
                 // `rffi.CCHARP` operand is a pointer although its place type
                 // is not a declared raw owner.
-                if orig_lltype_is_ptr(&v) {
+                if orig_lltype_is_ptr(&v) || orig_lltype_is_address(&v) {
                     let record_src = src_kind.as_ref().is_some_and(value_type_is_gc_ptr);
                     if let Some((kind, res)) =
                         self.emit_ptr_to_int_cast(mir_bb, &ty, &v, record_src)
@@ -11594,8 +11603,12 @@ impl<'a> Lowering<'a> {
         if !src_is_raw || !self.dest_is_plain_signed_int(dest_ty) {
             return None;
         }
-        // `rbuiltin.py` `gen_cast`: ORIG is `v_value.concretetype`. A live
-        // Primitive is Primitive → Primitive, not `cast_ptr_to_int`.
+        // `rbuiltin.py` `gen_cast`: ORIG is `v_value.concretetype`. An
+        // `Address` converts by `cast_adr_to_int`; any other live Primitive
+        // is Primitive → Primitive, not `cast_ptr_to_int`.
+        if orig_lltype_is_address(arg) {
+            return self.emit_ptr_to_int_cast(mir_bb, dest_ty, arg, false);
+        }
         if arg.concretetype().is_some() && !orig_lltype_is_ptr(arg) {
             return None;
         }
@@ -11635,8 +11648,12 @@ impl<'a> Lowering<'a> {
         if !src_is_raw || !self.dest_is_plain_unsigned(dest_ty) {
             return None;
         }
-        // `rbuiltin.py` `gen_cast`: ORIG is `v_value.concretetype`. A live
-        // Primitive is Primitive → Primitive, not `cast_ptr_to_int`.
+        // `rbuiltin.py` `gen_cast`: ORIG is `v_value.concretetype`. An
+        // `Address` converts by `cast_adr_to_int`; any other live Primitive
+        // is Primitive → Primitive, not `cast_ptr_to_int`.
+        if orig_lltype_is_address(arg) {
+            return self.emit_ptr_to_int_cast(mir_bb, dest_ty, arg, false);
+        }
         if arg.concretetype().is_some() && !orig_lltype_is_ptr(arg) {
             return None;
         }
@@ -11665,12 +11682,12 @@ impl<'a> Lowering<'a> {
         Some(self.narrow_raw_ptr_word(mir_bb, word_op, word, true, dest_ty))
     }
 
-    /// `rbuiltin.py` `gen_cast` of a Ptr ORIG to an integer TGT:
-    /// `cast_ptr_to_int` (Signed), then `gen_cast(..., TGT)`, which is
+    /// `rbuiltin.py` `gen_cast` of a Ptr or Address ORIG to an integer TGT:
+    /// `cast_ptr_to_int` / `cast_adr_to_int` (Signed), then `gen_cast(..., TGT)`, which is
     /// `r_uint` for an unsigned word and [`Self::narrow_raw_ptr_word`] for
     /// another width. `None` when `dest_ty` is not an integer.
     ///
-    /// `record_src` is a GC source: the word, and a result that still holds
+    /// `record_src` is a GC pointer source: the word, and a result that still holds
     /// every address bit, fold back in `p as usize as *mut T`
     /// (`jtransform.py` `rewrite_op_cast_opaque_ptr`).
     fn emit_ptr_to_int_cast(
@@ -11692,7 +11709,7 @@ impl<'a> Lowering<'a> {
         };
         let (kind, res) =
             self.narrow_raw_ptr_word(mir_bb, word_op, word.clone(), unsigned, dest_ty);
-        if record_src {
+        if record_src && !orig_lltype_is_address(arg) {
             self.cast_ptr_to_int_src.insert(word, arg.clone());
             if dst_bytes >= crate::layout::target_word_size() as u64 {
                 self.cast_ptr_to_int_src.insert(res.clone(), arg.clone());
@@ -22735,16 +22752,16 @@ pub(in crate::front::mir) fn item_lltype_for_size(
     }
 }
 
-/// `lltype.cast_ptr_to_int(ptr)`, a Signed word.
+/// `rbuiltin.py` `gen_cast` to a Primitive: `cast_adr_to_int` of an
+/// `Address` ORIG, `cast_ptr_to_int` of a `Ptr`.
 fn cast_ptr_to_int_kind(arg: Variable) -> OpKind {
+    let (module, name) = if orig_lltype_is_address(&arg) {
+        ("llmemory", "cast_adr_to_int")
+    } else {
+        ("lltype", "cast_ptr_to_int")
+    };
     OpKind::Call {
-        target: CallTarget::function_path([
-            "rpython",
-            "rtyper",
-            "lltypesystem",
-            "lltype",
-            "cast_ptr_to_int",
-        ]),
+        target: CallTarget::function_path(["rpython", "rtyper", "lltypesystem", module, name]),
         args: crate::model::call_args(vec![arg]),
         result_ty: ValueType::Int,
     }
@@ -22887,14 +22904,14 @@ pub(in crate::front::mir) fn push_cast_ptr_to_int(
 /// The integer word of an int-banked value. `history.py` `getkind` of a raw
 /// `Ptr` is `'int'`, but its annotation is `SomePtr`, which `r_uint` /
 /// `intmask` / `cast_int_to_ptr` do not take: `rbuiltin.py` `gen_cast` of a
-/// Ptr origin emits `cast_ptr_to_int` first. Any other value is returned as
-/// is.
+/// Ptr origin emits `cast_ptr_to_int` first, and of an `Address` origin
+/// `cast_adr_to_int`. Any other value is returned as is.
 pub(in crate::front::mir) fn address_word(
     graph: &mut FunctionGraph,
     bb_id: BlockId,
     v: Variable,
 ) -> Variable {
-    if orig_lltype_is_ptr(&v) {
+    if orig_lltype_is_ptr(&v) || orig_lltype_is_address(&v) {
         push_cast_ptr_to_int(graph, bb_id, v)
     } else {
         v

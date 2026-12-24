@@ -12398,6 +12398,80 @@ fn push_cast_ptr_to_int_emits_the_lltype_helper() {
     );
 }
 
+/// `rbuiltin.py` `gen_cast` of an `llmemory.Address` to an integer is
+/// `cast_adr_to_int` (Signed), then `gen_cast(..., TGT)`. The address is not
+/// passed on as if it were already an integer.
+#[test]
+fn address_as_int_emits_cast_adr_to_int() {
+    use crate::front::mir::tests::{i64_ty, u8_ty, usize_ty};
+    let llbc = llbc_with_types("fixture", vec![], vec![]);
+    let span = serde_json::json!({"data": {
+        "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
+    }});
+    let body: super::Unstructured = serde_json::from_value(serde_json::json!({
+        "locals": {"arg_count": 0, "locals": [
+            {"index": 0, "name": null, "span": span, "ty": i64_ty()}
+        ]},
+        "body": [{"statements": [], "terminator": {"span": span, "kind": "Return"}}],
+        "span": span
+    }))
+    .unwrap();
+    let dont_look_inside = std::collections::HashSet::new();
+    let accum = super::AccumulatorFacts::build(&llbc, &body);
+    let tombstoned = std::collections::HashSet::new();
+    let gc_struct_ids_llbc = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
+    for (dest, unsigned) in [(i64_ty(), false), (usize_ty(), true), (u8_ty(), true)] {
+        let mut lowering = super::Lowering::new(
+            &llbc,
+            "fixture".into(),
+            &body,
+            crate::HostStaticAddrs::default(),
+            &[],
+            None,
+            &dont_look_inside,
+            crate::front::mir::empty_hint_set(),
+            &tombstoned,
+            &gc_struct_ids_llbc,
+            super::no_immutable_fields(),
+            &std::collections::HashSet::<String>::new(),
+            &accum,
+            &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
+            false,
+            false,
+        )
+        .unwrap();
+        let ptr = lowering
+            .graph
+            .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+        let adr = lowering.emit_cast_ptr_to_adr(0, ptr);
+        let dest_ty: TyRef = serde_json::from_value(dest.clone()).unwrap();
+        let (last, _) = if unsigned {
+            lowering.raw_ptr_to_unsigned(0, true, &dest_ty, &adr)
+        } else {
+            lowering.raw_ptr_to_signed(0, true, &dest_ty, &adr)
+        }
+        .unwrap_or_else(|| panic!("an address converts to {dest}"));
+        let mut kinds: Vec<&OpKind> = graph_ops(&lowering.graph)
+            .into_iter()
+            .map(|op| &op.kind)
+            .collect();
+        kinds.push(&last);
+        let args_of = |leaf: &str| {
+            kinds.iter().find_map(|kind| match kind {
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    args,
+                    ..
+                } if segments.last().map(String::as_str) == Some(leaf) => Some(args.clone()),
+                _ => None,
+            })
+        };
+        assert_eq!(args_of("cast_adr_to_int"), Some(vec![adr.into()]), "{dest}");
+        assert_eq!(args_of("cast_ptr_to_int"), None, "{dest}");
+        assert_eq!(args_of("r_uint").is_some(), unsigned, "{dest}");
+    }
+}
+
 /// `*mut UnicodeValueStorage as i64` (`w_str_from_storage`) is Str→Int,
 /// not Ref→Int. `rbuiltin.py gen_cast` Ptr→Signed is `cast_ptr_to_int`
 /// for the whole `'ref'` bank (`Ref` / `Str` / `StringBuilder`).
