@@ -14,7 +14,8 @@
 # The collection before the loops makes the objects above old.  A GUARD_VALUE
 # counts its failures per value address (`compile.py must_compile`), so an
 # object that a minor collection moves between two failures starts a new count.
-# A core build has no `gc` and skips it.
+# A core build has no `gc`; there 1600 discarded 1000-tuples fill an 8MB
+# nursery without compiling (loop threshold 1039).
 try:
     import pypyjit
 
@@ -54,7 +55,12 @@ try:
 
     gc.collect()
 except ImportError:
-    pass
+    block = (None,) * 1001
+    i = 0
+    while i < 800:
+        dropped = block[1:]
+        dropped = block[1:]
+        i += 1
 total = 0
 for _ in range(40):
     for group in ([a], [b], [c], [a, b, c], [a, b], [b, c]):
