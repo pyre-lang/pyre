@@ -3393,13 +3393,7 @@ fn identity_trampoline_entry_array_length(
 /// an extraeffect that blanks writes, so `OS_NOT_IN_TRACE` falls through
 /// to these checks.
 pub(crate) fn extra_info_is_rewindable_allocation(info: &majit_ir::EffectInfo) -> bool {
-    if matches!(
-        info.extraeffect,
-        majit_ir::ExtraEffect::ElidableCannotRaise
-            | majit_ir::ExtraEffect::ElidableCanRaise
-            | majit_ir::ExtraEffect::ElidableOrMemoryError
-            | majit_ir::ExtraEffect::LoopInvariant
-    ) {
+    if extra_info_is_elidable(info) {
         return true;
     }
     if info.has_random_effects() || info.check_forces_virtual_or_virtualizable() {
@@ -3413,12 +3407,35 @@ pub(crate) fn extra_info_is_rewindable_allocation(info: &majit_ir::EffectInfo) -
         )
 }
 
+fn extra_info_is_elidable(info: &majit_ir::EffectInfo) -> bool {
+    matches!(
+        info.extraeffect,
+        majit_ir::ExtraEffect::ElidableCannotRaise
+            | majit_ir::ExtraEffect::ElidableCanRaise
+            | majit_ir::ExtraEffect::ElidableOrMemoryError
+            | majit_ir::ExtraEffect::LoopInvariant
+    )
+}
+
+/// Whether running this residual a second time is harmless: it is elidable,
+/// or it only allocates the object it returns.
+///
+/// `graphanalyze.py analyze_external_call` answers `bottom_result()`, so a
+/// known-empty write set also describes an external that changes state
+/// outside the GC heap, such as a lock release. The write set proves an
+/// allocation only for a call that returns a Ref.
+pub(crate) fn residual_is_rewindable(call: &dyn majit_ir::descr::CallDescr) -> bool {
+    let info = call.get_extra_info();
+    extra_info_is_elidable(info)
+        || (call.result_type() == majit_ir::Type::Ref && extra_info_is_rewindable_allocation(info))
+}
+
 /// Whether the residual call behind `descr_index` applies no effect the walk
 /// would have to undo, by the call's own effectinfo.
 ///
 /// The walk's odometer (`fbw_bump_executed_effect`) counts an executed
 /// residual that writes live heap, has random effects, or forces a frame.
-/// [`extra_info_is_rewindable_allocation`] is the static form of that.
+/// [`residual_is_rewindable`] is the static form of that.
 fn residual_call_is_effect_free(descr_index: usize) -> bool {
     residual_call_is_effect_free_in(None, descr_index)
 }
@@ -3433,7 +3450,7 @@ fn residual_call_is_effect_free_in(
     let Some(call) = descr.as_call_descr() else {
         return false;
     };
-    extra_info_is_rewindable_allocation(call.get_extra_info())
+    residual_is_rewindable(call)
 }
 
 /// Whether a residual is identity-elidable for [`DescentSummaryAnalysis`].
@@ -3453,13 +3470,7 @@ fn residual_call_is_elidable(descr_index: usize) -> bool {
     let Some(call) = descr.as_call_descr() else {
         return false;
     };
-    matches!(
-        call.get_extra_info().extraeffect,
-        majit_ir::ExtraEffect::ElidableCannotRaise
-            | majit_ir::ExtraEffect::ElidableCanRaise
-            | majit_ir::ExtraEffect::ElidableOrMemoryError
-            | majit_ir::ExtraEffect::LoopInvariant
-    )
+    extra_info_is_elidable(call.get_extra_info())
 }
 
 /// The arm targets of the `switch/id` whose descr is `descr_index`, in key
@@ -27550,12 +27561,9 @@ fn run_inline_call_subwalk<Sym: WalkSym>(
                 return Err(error);
             }
             rewind.cut(ctx);
-            // A declined helper walk must not become an opaque
-            // `CallMayForce` when the callee is `int_add` / `add` /
-            // `binary_value_from_tag`.  Emit the machine-int body
-            // (`int_add_ovf` + box) the walk would have recorded —
-            // do not re-enter `binary_value_from_tag`, which inlines
-            // `add` and recurses.
+            // A declined `binary_value_from_tag` SUBSCR helper walk on a
+            // list/int pair records the list getitem body instead of an
+            // opaque `CallMayForce`.
             if ref_args.len() == 2
                 && let Some(op_tag) = super::specialize::binary_op_tag_for_helper_index(
                     ctx.raw_descrs,
@@ -27565,13 +27573,6 @@ fn run_inline_call_subwalk<Sym: WalkSym>(
                 && let Some((dst_bank, dst, _)) = call_opcode_result_dst(code, pc)
                 && dst_bank == 'r'
             {
-                if let Some(outcome) = spec_gate(SpecFold::BinaryOpDescent, || {
-                    super::specialize::try_emit_exact_int_binop(
-                        ctx, pc, op_tag, ref_args, dst, dst_bank,
-                    )
-                })? {
-                    return Ok(InlineCallOutcome::residual(outcome));
-                }
                 if matches!(
                     pyre_interpreter::runtime_ops::binary_op_from_tag(op_tag),
                     Some(pyre_interpreter::bytecode::BinaryOperator::Subscr)
@@ -27628,6 +27629,15 @@ fn run_inline_call_subwalk<Sym: WalkSym>(
                     DispatchError::OrthodoxSubWalkTraceUnsupported { pc, symbolic: 0 },
                 )
             } else {
+                if matches!(
+                    outcome,
+                    DispatchOutcome::SubReturn { .. } | DispatchOutcome::SubRaise { .. }
+                ) {
+                    super::residual_call::settle_raw_frees_of_completed_subwalk(
+                        ctx.session,
+                        saved_subwalk_floor,
+                    );
+                }
                 Ok(InlineCallOutcome::from(outcome))
             }
         }
@@ -29828,6 +29838,18 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                     // parent bind so `framestack` names the caller.
                     drop(frame);
                     let result = result.map(|(outcome, _)| outcome);
+                    if let Some(parent) = self.frames.last()
+                        && matches!(
+                            &result,
+                            Ok(DispatchOutcome::SubReturn { .. }
+                                | DispatchOutcome::SubRaise { .. })
+                        )
+                    {
+                        residual_call::settle_raw_frees_of_completed_subwalk(
+                            parent.session,
+                            parent.fbw_mode.subwalk_floor,
+                        );
+                    }
                     let Some(_) = self.frames.last() else {
                         if portal_jd_no.is_some()
                             && !matches!(
@@ -34774,29 +34796,6 @@ pub(crate) fn dispatch_inline_call_dir_kind<Sym: WalkSym>(
             .copied()
             .unwrap_or_else(|| ctx.trace_ctx.const_int(op_tag));
         let dst = code[op.pc + 1 + 2 + int_width + ref_width] as usize;
-        // Emit the machine-int body before descending `binary_value_from_tag`.
-        // The descent walks `int_add_ovf`; a bridge InputArg for `total` has
-        // no sidecar stamp, so that walk used to abort the except path before
-        // this emit ran.  Boxed concretes are available here
-        // (`try_emit_exact_int_binop` reads the heap objects and passes them
-        // as `known`), so `total += 2` after a caught raise records
-        // `int_add_ovf` instead of aborting the bridge.
-        if let Some(DispatchOutcome::SubReturn {
-            result: Some(boxed),
-            result_concrete,
-        }) = spec_gate(SpecFold::BinaryOpDescent, || {
-            super::specialize::try_emit_exact_int_binop(
-                ctx, op.pc, op_tag, &ref_args, dst, dst_bank,
-            )
-        })? {
-            write_ref_reg(ctx, op.pc, dst, boxed, result_concrete)?;
-            // `pyjitpl.py finishframe` clears `last_exc_value` before popframe
-            // on a non-exceptional return. This emit replaces that inline
-            // call, so the following `opimpl_catch_exception` sees a clear
-            // slot the way the residual success arm does.
-            ctx.clear_last_exc_value();
-            return Ok((DispatchOutcome::Continue, op.next_pc));
-        }
         // Inside a transparent helper subwalk this frame already walks the
         // `binary_value_from_tag` body; descending again re-enters the same
         // inline_call.  Walk the callee body instead (see the `iRd` site).
@@ -34943,30 +34942,6 @@ pub(crate) fn dispatch_inline_call_dir_kind<Sym: WalkSym>(
                     _ => unreachable!(
                         "dispatch_inline_call_dir_kind dst_bank must be 'r', 'i' or 'v'"
                     ),
-                }
-                // The first I-list concrete reads as a BINARY tag only when
-                // the callee is `binary_value_from_tag`.  The same slot holds
-                // a COMPARE tag for `compare_value_from_tag` — `is` and
-                // `is_not` are 8 and 9, which decode as `<<` and `>>` — so
-                // every `x is y` recorded a guard for an operator the call
-                // never performs.
-                if is_binary_from_tag {
-                    if let Some(ConcreteValue::Int(tag)) = int_arg_concretes.first().copied() {
-                        use pyre_interpreter::bytecode::BinaryOperator as B;
-                        if matches!(
-                            pyre_interpreter::runtime_ops::binary_op_from_tag(tag),
-                            Some(
-                                B::FloorDivide
-                                    | B::InplaceFloorDivide
-                                    | B::Remainder
-                                    | B::InplaceRemainder
-                            )
-                        ) {
-                            super::specialize::walker_guard_int_div_domain_if_exact(
-                                ctx, op.pc, &ref_args,
-                            )?;
-                        }
-                    }
                 }
                 helper_blackhole_after_inline_finishframe(ctx, op.next_pc, op.pc, finishframe)?;
                 Ok((DispatchOutcome::Continue, op.next_pc))

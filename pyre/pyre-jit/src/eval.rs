@@ -18384,12 +18384,14 @@ fn finish_concrete_raise_error(value: pyre_jit_trace::state::ConcreteValue) -> P
     // `pyerror_from_rpyexc_value` allocates (`error.rs` carrier
     // construction); pin the live address (`shadowstack.py` `push_roots`,
     // `portal_error_from_exc_ref`).
-    // Prefer `FBW_FINISH_CONCRETE` (the walk's rooted Raise); otherwise
-    // the carried exception. `GUARD_EXC_VALUE` is the guard's grab and
-    // can name an exception that a resumed except-body already replaced
-    // (`blackhole.py _exit_frame_with_exception` raises the escaping
-    // exception), so it is not consulted here. Do not consult
-    // `BH_LAST_EXC_VALUE` (it may name a different pending raise).
+    // Prefer `FBW_FINISH_CONCRETE` (the walk's rooted Raise), which
+    // `compile_and_run_once` leaves in place; a `BridgeResolution` has
+    // already emptied it and carries the exception itself.
+    // `GUARD_EXC_VALUE` is the guard's grab and can name an exception that
+    // a resumed except-body already replaced (`blackhole.py
+    // _exit_frame_with_exception` raises the escaping exception), so it is
+    // not consulted here. Do not consult `BH_LAST_EXC_VALUE` (it may name a
+    // different pending raise).
     let from_fbw = match pyre_jit_trace::jitcode_dispatch::fbw_finish_concrete_peek() {
         Some(pyre_jit_trace::jitcode_dispatch::FinishConcrete::Raise(
             pyre_jit_trace::state::ConcreteValue::Ref(ptr),

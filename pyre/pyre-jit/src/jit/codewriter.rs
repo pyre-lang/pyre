@@ -14310,6 +14310,14 @@ impl CodeWriter {
                                 py_pc
                             );
                             if attr.is_method() {
+                                // The walker records a `GuardClass` on the
+                                // attribute at this residual, after the push
+                                // above. `jtransform.py` `rewrite_op_hint`
+                                // puts `-live-` immediately before the op a
+                                // guard is recorded at. Without it the guard
+                                // resumes at the opcode start and re-reads the
+                                // pushed attribute as the receiver.
+                                emit_after_pops_live!(py_pc);
                                 let bound_value = emit_frontend_load_method_self(
                                     &mut graph,
                                     &current_block.block(),

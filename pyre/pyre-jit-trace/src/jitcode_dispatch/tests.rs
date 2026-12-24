@@ -4361,6 +4361,20 @@ fn walk_with_entry_facts_self_trampoline_uses_fact_free_summary() {
 }
 
 #[test]
+fn raw_malloc_undone_by_free_excludes_memory_pressure() {
+    use super::residual_call::is_raw_malloc_undone_by_free_path as undone;
+    assert!(undone("majit_rlib::rffi::ll_raw_malloc_fixedsize"));
+    assert!(undone("majit_rlib::rffi::ll_raw_malloc_varsize_zero"));
+    assert!(!undone(
+        "majit_rlib::rffi::ll_raw_malloc_fixedsize_add_memory_pressure"
+    ));
+    assert!(!undone(
+        "majit_rlib::rffi::ll_raw_malloc_fixedsize_zero_add_memory_pressure_no_track_allocation"
+    ));
+    assert!(!undone("majit_rlib::rffi::ll_raw_free"));
+}
+
+#[test]
 fn fresh_object_only_residual_paths_match_the_named_leaves() {
     let _test_gil = crate::TestGilGuard::acquire();
     use super::residual_call::is_fresh_object_only_residual_path;
@@ -27836,6 +27850,28 @@ fn extra_info_rewindable_allocation_absent_raw_write_set_is_not_empty() {
 }
 
 #[test]
+fn residual_is_rewindable_needs_a_ref_result_for_an_empty_write_set() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    use super::inline_call::residual_is_rewindable;
+    // `graphanalyze.py analyze_external_call` answers `bottom_result()`, so a
+    // lock acquire (Int) or release (Void) carries the same empty write set as
+    // a constructor (Ref). Only the constructor may run a second time.
+    let can_raise = majit_ir::ExtraEffect::CanRaise;
+    for (result, rewindable) in [(Type::Ref, true), (Type::Int, false), (Type::Void, false)] {
+        let descr = make_call_descr(6, vec![], result, can_raise);
+        assert_eq!(
+            residual_is_rewindable(descr.as_call_descr().unwrap()),
+            rewindable,
+            "{result:?}",
+        );
+    }
+    // An elidable call is rewindable whatever it returns.
+    let elidable = majit_ir::ExtraEffect::ElidableCanRaise;
+    let descr = make_call_descr(6, vec![], Type::Int, elidable);
+    assert!(residual_is_rewindable(descr.as_call_descr().unwrap()));
+}
+
+#[test]
 fn rewindable_exc_materialize_paths_match_the_published_leaves() {
     let _test_gil = crate::TestGilGuard::acquire();
     use super::residual_call::is_rewindable_exc_materialize_path;
@@ -28463,101 +28499,6 @@ fn residual_call_r_i_raising_writes_dst_before_guard_exception() {
         tc.box_value(call_pos),
         Some(majit_ir::Value::Int(0)),
         "raising int dest boxes the 0 word `_do_call` returned",
-    );
-}
-
-#[test]
-fn int_mul_overflow_writes_dst_before_guard_no_exception() {
-    let _test_gil = crate::TestGilGuard::acquire();
-    // `emit_int_ovf_to_long` records `CallR` then `GUARD_NO_EXCEPTION`.
-    // `make_result_of_lastop` (`pyjitpl.py execute_varargs`) must write the
-    // boxed product into dst before that guard's snapshot, so a later
-    // `ResumeGuardCopiedDescr` sharer restores the product rather than the
-    // pre-call local.
-    let lhs_obj = pyre_object::w_int_new(1i64 << 32);
-    let rhs_obj = pyre_object::w_int_new(1i64 << 32);
-    let _lhs_pin = super::residual_call::owner_root_if_gc(lhs_obj as usize);
-    let _rhs_pin = super::residual_call::owner_root_if_gc(rhs_obj as usize);
-    let _ = test_outer_resume_jitcode_index();
-    let mut tc = TraceCtx::for_test_types(&[Type::Ref, Type::Ref]);
-    // Non-const boxes so `record_int_ovf` records `INT_MUL_OVF` and
-    // `emit_int_ovf_to_long` records `CallR` rather than a ConstInt fold.
-    let lhs = OpRef::input_arg_ref(0);
-    let rhs = OpRef::input_arg_ref(1);
-    tc.set_opref_concrete(lhs, majit_ir::Value::Ref(majit_ir::GcRef(lhs_obj as usize)));
-    tc.set_opref_concrete(rhs, majit_ir::Value::Ref(majit_ir::GcRef(rhs_obj as usize)));
-    let dst_pre = dummy_ptr_eq_box(&mut tc);
-    let regs_r = vec![lhs, rhs, dst_pre];
-    let ops_before = tc.num_ops();
-    let session = std::cell::RefCell::new(WalkSession::default());
-    let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData::default()),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
-        registers_r: &RegisterBank::new(regs_r.iter().copied()),
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: Some(0),
-        outer_jitcode_index: test_outer_resume_jitcode_index(),
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
-    };
-    let mul_tag = 2; // `runtime_ops.rs` BinaryOperator::Multiply
-    let outcome =
-        super::specialize::try_emit_exact_int_binop(&mut wc, 0, mul_tag, &[lhs, rhs], 2, 'r')
-            .expect("overflow int mul must dispatch")
-            .expect("overflow int mul must emit");
-    let regs_r = wc.registers_r.to_vec();
-    drop(wc);
-    let boxed_pos = {
-        let ops: Vec<_> = tc.ops().iter().skip(ops_before).collect();
-        let opcodes: Vec<_> = ops.iter().map(|o| o.opcode).collect();
-        // `call_typed_with_effect_pure_can_raise` records CALL then patches
-        // it to CALL_PURE (`pyjitpl.py record_result_of_call_pure`).
-        let call_idx = opcodes
-            .iter()
-            .position(|&op| op == OpCode::CallR || op == OpCode::CallPureR)
-            .unwrap_or_else(|| {
-                panic!("CallR/CallPureR (bigint mul) must be recorded, got {opcodes:?}")
-            });
-        let boxed_idx = opcodes
-            .iter()
-            .position(|&op| op == OpCode::NewWithVtable)
-            .unwrap_or_else(|| panic!("boxed W_Long must be recorded, got {opcodes:?}"));
-        let guard_idx = opcodes
-            .iter()
-            .position(|&op| op == OpCode::GuardNoException)
-            .unwrap_or_else(|| {
-                panic!("GuardNoException must follow the residual mul, got {opcodes:?}")
-            });
-        assert!(
-            call_idx < boxed_idx && boxed_idx < guard_idx,
-            "CallR/CallPureR then box then GuardNoException, got {opcodes:?}"
-        );
-        ops[boxed_idx].pos().get()
-    };
-    assert_ne!(regs_r[2], dst_pre, "dst must be overwritten");
-    // dst holds the NewWithVtable frontend box; `opt` remints it to
-    // `FrontendOp.get_position`, the recording `_index` the guard snapshot
-    // names.
-    assert_eq!(
-        opt(&tc, regs_r[2]),
-        boxed_pos,
-        "registers_r[dst] must hold the boxed product when GuardNoException is recorded",
-    );
-    assert!(
-        matches!(outcome, DispatchOutcome::SubReturn { result: Some(r), .. } if opt(&tc, r) == boxed_pos),
-        "SubReturn must keep the boxed product, got {outcome:?}"
     );
 }
 

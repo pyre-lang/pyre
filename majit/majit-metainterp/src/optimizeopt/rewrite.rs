@@ -2191,9 +2191,27 @@ impl OptRewrite {
         }
         match op.opcode {
             OpCode::GuardTrue => {
+                // rewrite.py postprocess_GUARD_TRUE
+                if let Some(box1) = ctx.get_producing_op(op.arg_ref(0))
+                    && box1.opcode == OpCode::IntIsTrue
+                {
+                    // we can't use the (current) range analysis for this because
+                    // "anything but 0" is not a valid range
+                    let const_0 = Operand::const_from_value_in(majit_ir::Value::Int(0), &ctx.arena);
+                    ctx.register_pure_from_args1(OpCode::IntIsZero, box1.arg_ref(0), &const_0);
+                }
                 ctx.make_constant_arg(op.arg_ref(0), majit_ir::Value::Int(1));
             }
             OpCode::GuardFalse => {
+                // rewrite.py postprocess_GUARD_FALSE
+                if let Some(box1) = ctx.get_producing_op(op.arg_ref(0))
+                    && box1.opcode == OpCode::IntIsZero
+                {
+                    // we can't use the (current) range analysis for this because
+                    // "anything but 0" is not a valid range
+                    let const_1 = Operand::const_from_value_in(majit_ir::Value::Int(1), &ctx.arena);
+                    ctx.register_pure_from_args1(OpCode::IntIsTrue, box1.arg_ref(0), &const_1);
+                }
                 ctx.make_constant_arg(op.arg_ref(0), majit_ir::Value::Int(0));
             }
             OpCode::GuardValue => {
@@ -2938,6 +2956,84 @@ mod tests {
         assert!(
             matches!(result, OptimizationResult::InvalidLoop(_)),
             "guard_false(1) should abort as InvalidLoop, got {result:?}"
+        );
+    }
+
+    /// `test_optimizeintbound.py` `test_int_is_true_is_zero`: after
+    /// `i2 = int_is_zero(i0); guard_false(i2)`, later `int_is_true(i0)`
+    /// is CONST_1 (`rewrite.py` `postprocess_GUARD_FALSE`).
+    #[test]
+    fn guard_false_int_is_zero_folds_later_int_is_true() {
+        let mut b = crate::history::test_support::TraceBuilder::new();
+        let i0 = b.input(majit_ir::Type::Int, 0);
+        let i1 = b.op(OpCode::IntIsZero, &[i0.clone()]);
+        b.op(OpCode::GuardFalse, &[i1]);
+        let i2 = b.op(OpCode::IntIsTrue, &[i0.clone()]);
+        b.op(OpCode::Finish, &[i2]);
+        let (ops_rc, inputs, _arena) = b.build();
+        let ops: Vec<Op> = ops_rc.iter().map(|o| (**o).clone()).collect();
+
+        let mut opt = Optimizer::new();
+        opt.add_pass(Box::new(crate::optimizeopt::intbounds::OptIntBounds::new()));
+        opt.add_pass(Box::new(OptRewrite::new()));
+        opt.add_pass(Box::new(crate::optimizeopt::pure::OptPure::new()));
+        opt.trace_inputargs = vec![i0.clone()];
+        let mut constants: majit_ir::ConstMap<majit_ir::Value> = majit_ir::ConstMap::default();
+        let (ops, snapshots) = super::super::seed_empty_guard_snapshots(&ops);
+        opt.snapshot_boxes = snapshots;
+        let result = opt.optimize_with_constants_and_inputs(&ops, &mut constants, inputs.len());
+
+        assert!(
+            !result.iter().any(|o| o.opcode == OpCode::IntIsTrue),
+            "int_is_true after guard_false(int_is_zero) must fold to 1"
+        );
+        let finish = result
+            .iter()
+            .find(|o| o.opcode == OpCode::Finish)
+            .expect("FINISH must survive");
+        assert_eq!(
+            finish.arg_ref(0).const_value(),
+            Some(Value::Int(1)),
+            "int_is_true(i0) result is the constant 1"
+        );
+    }
+
+    /// `test_optimizeintbound.py` `test_int_is_true_is_zero`: after
+    /// `i1 = int_is_true(i0); guard_true(i1)`, later `int_is_zero(i0)`
+    /// is CONST_0 (`rewrite.py` `postprocess_GUARD_TRUE`).
+    #[test]
+    fn guard_true_int_is_true_folds_later_int_is_zero() {
+        let mut b = crate::history::test_support::TraceBuilder::new();
+        let i0 = b.input(majit_ir::Type::Int, 0);
+        let i1 = b.op(OpCode::IntIsTrue, &[i0.clone()]);
+        b.op(OpCode::GuardTrue, &[i1]);
+        let i2 = b.op(OpCode::IntIsZero, &[i0.clone()]);
+        b.op(OpCode::Finish, &[i2]);
+        let (ops_rc, inputs, _arena) = b.build();
+        let ops: Vec<Op> = ops_rc.iter().map(|o| (**o).clone()).collect();
+
+        let mut opt = Optimizer::new();
+        opt.add_pass(Box::new(crate::optimizeopt::intbounds::OptIntBounds::new()));
+        opt.add_pass(Box::new(OptRewrite::new()));
+        opt.add_pass(Box::new(crate::optimizeopt::pure::OptPure::new()));
+        opt.trace_inputargs = vec![i0.clone()];
+        let mut constants: majit_ir::ConstMap<majit_ir::Value> = majit_ir::ConstMap::default();
+        let (ops, snapshots) = super::super::seed_empty_guard_snapshots(&ops);
+        opt.snapshot_boxes = snapshots;
+        let result = opt.optimize_with_constants_and_inputs(&ops, &mut constants, inputs.len());
+
+        assert!(
+            !result.iter().any(|o| o.opcode == OpCode::IntIsZero),
+            "int_is_zero after guard_true(int_is_true) must fold to 0"
+        );
+        let finish = result
+            .iter()
+            .find(|o| o.opcode == OpCode::Finish)
+            .expect("FINISH must survive");
+        assert_eq!(
+            finish.arg_ref(0).const_value(),
+            Some(Value::Int(0)),
+            "int_is_zero(i0) result is the constant 0"
         );
     }
 

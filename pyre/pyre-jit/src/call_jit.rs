@@ -2488,7 +2488,9 @@ fn ca_finish_raise_word(cv: pyre_jit_trace::state::ConcreteValue) -> i64 {
 /// When rd_numb is available, uses ResumeDataDirectReader for exact
 /// frame decoding (resume.py parity).
 /// Complete a CALL_ASSEMBLER callee whose bridge walk already carried it past
-/// the guard, so the guard-state resume must not re-run the region.
+/// the guard, so the guard-state resume must not re-run the region. A walk
+/// that finished the callee does not reach this: the bridge hook delivers its
+/// `BridgeResolution::Finished` / `FinishedException` itself.
 ///
 /// `callee_frame` is the callee `PyFrame*` the guard failed in — pyre's CA
 /// virtualizable layout puts it at `fail_values[0]` (the same layout
@@ -4314,11 +4316,31 @@ pub fn trace_and_compile_from_bridge(
     // The park is this outer `BridgeNestedTraceGuard` (`compile.py`
     // `_trace_and_compile_from_bridge` constructs a fresh MetaInterp).
     let mut incoming_frame_root = frame.map(FrameRoot::new);
-    let _nested = BridgeNestedTraceGuard::enter();
+    let nested = BridgeNestedTraceGuard::enter();
     let frame = incoming_frame_root.as_mut().map(|r| r.frame());
-    let resolution =
+    let mut resolution =
         trace_and_compile_from_bridge_body(descr_arc, frame, raw_values, guard_exc, call_assembler);
+    // gct_direct_call: the finish value is live across the restore.
+    let finish_root = match &resolution {
+        BridgeResolution::Finished(pyre_jit_trace::state::ConcreteValue::Ref(p))
+        | BridgeResolution::FinishedException(pyre_jit_trace::state::ConcreteValue::Ref(p))
+            if majit_gc::gc_owns_object(*p as usize) =>
+        {
+            Some(majit_gc::shadow_stack::OwnerRootGuard::new(GcRef(
+                *p as usize,
+            )))
+        }
+        _ => None,
+    };
     consume_bridge_attempt_state(descr_arc, &resolution);
+    drop(nested);
+    if let Some(root) = &finish_root
+        && let BridgeResolution::Finished(pyre_jit_trace::state::ConcreteValue::Ref(p))
+        | BridgeResolution::FinishedException(pyre_jit_trace::state::ConcreteValue::Ref(p)) =
+            &mut resolution
+    {
+        *p = root.get().0 as PyObjectRef;
+    }
     resolution
 }
 
@@ -4933,10 +4955,9 @@ fn trace_and_compile_from_bridge_body(
             return BridgeResolution::Finished(cv);
         }
         Some(pyre_jit_trace::jitcode_dispatch::FinishConcrete::Raise(cv)) => {
-            // jitexc.py:44: hand the walk's uncaught exception to the
-            // guard's portal as ExitFrameWithExceptionRef. Leave the Raise
-            // in the walked cell until `finish_concrete_raise_error`
-            // (`from_exc_object` allocates).
+            // `jitexc.py ExitFrameWithExceptionRef`: the resolution carries
+            // the exception; the caller roots it across the MetaInterp restore.
+            let _ = pyre_jit_trace::jitcode_dispatch::fbw_finish_concrete_take();
             return BridgeResolution::FinishedException(cv);
         }
         None => {}
@@ -7200,10 +7221,8 @@ fn jit_ca_handle_guard_failure(
     }
 
     if !matches!(resolution, BridgeResolution::ResumeBlackhole) {
-        // The callee completes here; no blackhole hook reads the stamp, and
-        // the raise a finished walk leaves in its cell is delivered below.
+        // The callee completes here; no blackhole hook reads the stamp.
         reset_ca_walk_handshake();
-        pyre_jit_trace::jitcode_dispatch::fbw_finish_concrete_reset();
     }
     match resolution {
         BridgeResolution::CompiledContinue => {
@@ -7239,8 +7258,12 @@ fn jit_ca_handle_guard_failure(
         // `jitexc.py` `ExitFrameWithExceptionRef`: the exception leaves
         // the assembler-called frame.
         BridgeResolution::FinishedException(cv) => Some(ca_finish_raise_word(cv)),
-        // `interpret()` raising `DoneWithThisFrame`.
-        BridgeResolution::Finished(cv) => Some(ca_finish_return_word(cv)),
+        // `interpret()` raising `DoneWithThisFrame`. The callee returned, so
+        // an exception the walk published and caught is not its outcome.
+        BridgeResolution::Finished(cv) => {
+            clear_residual_call_exception();
+            Some(ca_finish_return_word(cv))
+        }
     }
 }
 
@@ -7519,7 +7542,12 @@ pub extern "C" fn wasm_ca_resume_deopt(frame_ptr: i64, compiled_ptr: i64) -> i64
                 pyre_jit_trace::jitcode_dispatch::fbw_finish_concrete_reset();
                 return match completion {
                     CaFrameCompletion::Raised(cv) => ca_finish_raise_word(cv),
-                    CaFrameCompletion::Returned(cv) => ca_finish_return_word(cv),
+                    // The callee returned, so an exception the walk published
+                    // and caught is not its outcome.
+                    CaFrameCompletion::Returned(cv) => {
+                        clear_residual_call_exception();
+                        ca_finish_return_word(cv)
+                    }
                 };
             }
             // The walk above may have carried the callee past the guard —

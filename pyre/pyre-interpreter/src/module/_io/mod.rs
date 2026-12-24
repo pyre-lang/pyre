@@ -210,7 +210,7 @@ pub(crate) unsafe fn iobase_getdictvalue(
 // 128 KiB.  Keep one module-owned value shared by every buffered type.
 pub(crate) const DEFAULT_BUFFER_SIZE: i64 = 128 * 1024;
 
-/// `interp_bufferedio.py TryLock` — one native lock and its owning
+/// `interp_iobase.py TryLock` — one native lock and its owning
 /// thread per buffered stream. The stream stores the opaque handle directly,
 /// never in a side table.
 struct BufferedTryLock {
@@ -226,22 +226,22 @@ pub(crate) fn allocate_buffered_lock() -> usize {
     })) as usize
 }
 
-/// Acquire a buffered stream's `TryLock`. `false` is the same-thread
-/// reentrant arm; contention from another thread blocks until it can acquire.
+/// `interp_iobase.py TryLock.__enter__`: contention from another thread blocks
+/// until the lock is free, and a second enter by the owner raises.
 #[majit_macros::dont_look_inside]
-pub(crate) fn acquire_buffered_lock(handle: usize) -> bool {
+pub(crate) fn acquire_buffered_lock(handle: usize) -> Result<(), crate::PyError> {
     let lock = unsafe { &*(handle as *const BufferedTryLock) };
     let current = crate::module::thread::current_ident();
     let native = unsafe { &*lock.lock };
     if !native.acquire(false) {
         if lock.owner.load(std::sync::atomic::Ordering::Acquire) == current {
-            return false;
+            return Err(crate::PyError::runtime_error("reentrant call"));
         }
         native.acquire(true);
     }
     lock.owner
         .store(current, std::sync::atomic::Ordering::Release);
-    true
+    Ok(())
 }
 
 #[majit_macros::dont_look_inside]

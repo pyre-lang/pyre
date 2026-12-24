@@ -379,10 +379,9 @@ pub const BC_INT_MUL: u8 = 115;
 // `jtransform.py` rewrites both via `_do_builtin_call` to
 // `direct_call(ll_int_py_div)` / `direct_call(ll_int_py_mod)` before
 // jitcode emission; the bytecode dispatch path therefore has no
-// `BC_INT_FLOORDIV` / `BC_INT_MOD` opcode.  Pyre's residual call at
-// `pyre-jit-trace/src/jitcode_dispatch/specialize.rs::walker_emit_int_py_div_or_mod`
-// emits `CallI(ll_int_py_div, ...)` / `CallI(ll_int_py_mod, ...)`
-// for the same effect.  Slot numbers stay reserved so opcode
+// `BC_INT_FLOORDIV` / `BC_INT_MOD` opcode; the residual
+// `CallI(ll_int_py_div, ...)` / `CallI(ll_int_py_mod, ...)` comes from
+// `record_int_py_div` / `record_int_py_mod`.  Slot numbers stay reserved so opcode
 // renumbering stays stable across this gap.
 pub const BC_INT_AND: u8 = 118;
 pub const BC_INT_OR: u8 = 119;

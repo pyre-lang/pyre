@@ -920,6 +920,11 @@ pub struct WalkSession {
     /// `aborted_tracing` captured, so a single-frame adopt of the caller
     /// declines into entry replay.
     pub crossed_inline_subwalk: bool,
+    /// Raw buffers freed inside a subwalk that did not allocate them. Each
+    /// is one counted effect, since that subwalk alone cannot run again. A
+    /// subwalk that completes takes back the ones its caller's own region
+    /// allocated (`settle_raw_frees_of_completed_subwalk`).
+    pub raw_frees_below_floor: Vec<OpRef>,
     /// The frame box of a portal call being executed for its caller, with
     /// the `jit.virtual_ref` box `pyframe.py execute_frame`'s `ec.enter`
     /// recorded for it.  `record_walker_loop_callee_portal_call` sets it for
@@ -1084,6 +1089,7 @@ impl Default for WalkSession {
             root_debug_merge_point_py_pc: None,
             abort_in_subwalk: false,
             crossed_inline_subwalk: false,
+            raw_frees_below_floor: Vec::new(),
             portal_call_frame: None,
             trace_too_long: false,
             keep_recording_too_long_tallied: false,
@@ -12908,21 +12914,6 @@ fn walker_flush_guard_not_invalidated<Sym: WalkSym>(
     walker_flush_guard_not_invalidated_with_guard(ctx, &mut |ctx, opcode, args| {
         walker_emit_fold_guard_with_snapshot(ctx, op_pc, opcode, args)
     })
-}
-
-/// Record `int_eq(raw, const k)` and stamp its already-known concrete
-/// truth.  Used to build the div/mod precondition guards walker-native.
-fn walker_int_eq_const<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    raw: OpRef,
-    k: i64,
-    concrete_truth: i64,
-) -> OpRef {
-    let k_const = ctx.trace_ctx.const_int(k);
-    let r = ctx.trace_ctx.record_op(OpCode::IntEq, &[raw, k_const]);
-    ctx.trace_ctx
-        .set_opref_concrete(r, majit_ir::Value::Int(concrete_truth));
-    r
 }
 
 /// Record a float comparison with its already-known concrete truth, then

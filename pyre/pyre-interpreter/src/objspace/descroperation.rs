@@ -1236,7 +1236,10 @@ unsafe fn int_floordiv(a: PyObjectRef, b: PyObjectRef) -> PyResult {
     }
     // intobject.py `_floordiv`: `ovfcheck(x // y)` has exactly one
     // non-zero-divisor overflow on a signed machine word.
-    if va == -9_223_372_036_854_775_808_i64 && vb == -1 {
+    // `rint.py` `ll_int_py_div_ovf` / `ll_int_py_mod_ovf`: not
+    // short-circuited, so the JIT records one guard and drops it when
+    // either operand is a known constant.
+    if (va == -9_223_372_036_854_775_808_i64) & (vb == -1) {
         // `fromint` of `vb` collects.
         let va = RBigIntGcRoot::new(BigInt::from(va));
         let vb = BigInt::from(vb);
@@ -1256,7 +1259,10 @@ unsafe fn int_mod(a: PyObjectRef, b: PyObjectRef) -> PyResult {
     }
     // intobject.py `_mod`: the matching machine-word overflow is
     // `MIN % -1`; bounce that one case to rbigint like `ovfcheck`.
-    if va == -9_223_372_036_854_775_808_i64 && vb == -1 {
+    // `rint.py` `ll_int_py_div_ovf` / `ll_int_py_mod_ovf`: not
+    // short-circuited, so the JIT records one guard and drops it when
+    // either operand is a known constant.
+    if (va == -9_223_372_036_854_775_808_i64) & (vb == -1) {
         // `fromint` of `vb` collects.
         let va = RBigIntGcRoot::new(BigInt::from(va));
         let vb = BigInt::from(vb);

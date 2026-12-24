@@ -3730,7 +3730,7 @@ pub(crate) fn fbw_effect_journal_mark() -> FbwEffectJournalMark {
     }
 }
 
-fn fbw_unbump_executed_effects(n: usize) {
+pub(crate) fn fbw_unbump_executed_effects(n: usize) {
     if n == 0 {
         return;
     }

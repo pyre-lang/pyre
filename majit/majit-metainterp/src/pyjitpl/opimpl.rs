@@ -3697,8 +3697,8 @@ where
     // (`rewrite_op_int_floordiv` / `rewrite_op_int_mod`) to
     // `direct_call(ll_int_py_div)` / `direct_call(ll_int_py_mod)`
     // before jitcode emission.
-    // Pyre's `specialize.rs::walker_emit_int_py_div_or_mod` emits
-    // the same residual call as a `CallI` op directly — no
+    // The residual call is recorded as a `CallI` op by
+    // `record_int_py_div` / `record_int_py_mod` — no
     // `BC_INT_FLOORDIV` / `BC_INT_MOD` opcode is allocated, so
     // no dispatch arm exists.
     #[inline(never)]

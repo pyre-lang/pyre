@@ -180,9 +180,7 @@ impl W_BufferedReader {
         // `__init__` again on the same object and install a different lock, and
         // releasing that one trips `Lock.release`'s not-acquired check.
         let lock = self.lock;
-        if !super::acquire_buffered_lock(lock) {
-            return Err(crate::PyError::runtime_error("reentrant call"));
-        }
+        super::acquire_buffered_lock(lock)?;
         let _guard = super::BufferedLockGuard(lock);
         body(self)
     }

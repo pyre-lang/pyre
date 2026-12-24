@@ -293,12 +293,24 @@ pub fn binary_value_from_tag_inner(
     }
     // Same `StdObjSpaceFrame` patches as [`binary_value`]: this is the
     // graph `try_walker_orthodox_binary_op` descends, so the type tests
-    // have to live here or traces still walk `space.add`.
-    if let Some(op) = crate::runtime_ops::binary_op_from_tag(op_tag) {
-        let kind = stdframe_binop_shortcut_kind(a, b, op);
-        if kind != StdFrameShortcut::None {
-            return stdframe_binop_shortcut_apply(a, b, kind);
+    // have to live here or traces still walk `space.add`.  `frame.py`
+    // `build_frame` patches the opcode itself (`BINARY_ADD`, `INPLACE_ADD`,
+    // `BINARY_SUBTRACT`, `INPLACE_SUBTRACT`, `BINARY_SUBSCR`), so the tag
+    // selects the patch and no `BinaryOperator` is decoded first.
+    let shortcut = unsafe {
+        match op_tag {
+            0 | 13 if frame::both_exact_int(a, b) => StdFrameShortcut::IntAdd,
+            1 | 14 if frame::both_exact_int(a, b) => StdFrameShortcut::IntSub,
+            6 if pyre_object::py_type_check(a, &pyre_object::LIST_TYPE)
+                && pyre_object::py_type_check(b, &pyre_object::INT_TYPE) =>
+            {
+                StdFrameShortcut::ListSubscr
+            }
+            _ => StdFrameShortcut::None,
         }
+    };
+    if shortcut != StdFrameShortcut::None {
+        return stdframe_binop_shortcut_apply(a, b, shortcut);
     }
     // In-place tags (13-24) must consult the in-place special (`__iadd__`
     // etc.) first; route them through `binary_value`.  Tags 0-12 use the
@@ -312,10 +324,7 @@ pub fn binary_value_from_tag_inner(
         return binary_value(a, b, op);
     }
     match op_tag {
-        // `frame.py _intshortcut`, see `binary_value`.
-        0 if unsafe { frame::both_exact_int(a, b) } => unsafe { frame::int_add_arm(a, b) },
         0 => add(a, b),
-        1 if unsafe { frame::both_exact_int(a, b) } => unsafe { frame::int_sub_arm(a, b) },
         1 => sub(a, b),
         2 => mul(a, b),
         3 => floordiv(a, b),

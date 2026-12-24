@@ -3161,12 +3161,11 @@ impl JitCodeBuilder {
     /// shared insns table rather than a hand-assigned `BC_*` constant.
     ///
     /// `OpCode::IntFloorDiv` / `OpCode::IntMod` are intentionally absent:
-    /// `jtransform.py:575-577` rewrites both to
+    /// `jtransform.py` rewrites both to
     /// `direct_call(ll_int_py_*)` before jitcode emission, so neither
     /// `bhimpl_*` nor the corresponding `int_(floordiv|mod)/ii>i` insns
-    /// key exists upstream.  Pyre's β' redirect at
-    /// `pyre-jit-trace/src/jitcode_dispatch/specialize.rs::walker_emit_int_py_div_or_mod`
-    /// covers the runtime trace path.
+    /// key exists upstream; [`Self::record_int_py_div`] /
+    /// [`Self::record_int_py_mod`] record the residual call instead.
     pub fn record_binop_i(&mut self, dst: u16, opcode: OpCode, lhs: u16, rhs: u16) {
         let key = Self::binop_i_key(opcode);
         self.touch_reg(dst);

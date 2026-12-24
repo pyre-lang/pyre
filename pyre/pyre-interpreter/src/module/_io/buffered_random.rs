@@ -106,9 +106,7 @@ impl W_BufferedRandom {
         // See `Buffered::with_lock`: bind the handle once so a re-`__init__`
         // inside `body` cannot redirect the release.
         let lock = self.lock;
-        if !super::acquire_buffered_lock(lock) {
-            return Err(crate::PyError::runtime_error("reentrant call"));
-        }
+        super::acquire_buffered_lock(lock)?;
         let _guard = super::BufferedLockGuard(lock);
         body(self)
     }

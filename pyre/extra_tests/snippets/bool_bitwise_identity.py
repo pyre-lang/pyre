@@ -1,9 +1,9 @@
 # pyre-check: gate=1
 """Compiled `True & True` must stay the bool singleton, not int 1.
 
-`try_emit_exact_int_binop` unboxes bools as ints. The bitwise result
-has to go back through `w_bool_from`, or a hot `flag & mask` becomes
-a `W_IntObject` and `is True` fails.
+The JIT may unbox bools as ints. The bitwise result has to go back
+through `w_bool_from`, or a hot `flag & mask` becomes a `W_IntObject`
+and `is True` fails.
 """
 
 n = 0

@@ -1654,19 +1654,16 @@ fn dispatch_op(
             state.builder.vable_force_with_base(vable_reg);
         }
         // `int_floordiv` / `int_mod` are intentionally absent from the
-        // canonical-binop arm below.  `jtransform.py:575-577`
+        // canonical-binop arm below.  `jtransform.py`
         // (`rewrite_op_int_floordiv = _do_builtin_call`,
         // `rewrite_op_int_mod = _do_builtin_call`) replaces both
         // primitives with a `direct_call(prepare_builtin_call(...))` to
-        // `ll_int_py_div` / `ll_int_py_mod` (`rint.py/496`); the
-        // bare opname never reaches the SSARepr emitter upstream.  In
-        // pyre the runtime trace path goes through the β' redirect at
-        // `pyre-jit-trace/src/jitcode_dispatch/specialize.rs::walker_emit_int_py_div_or_mod`,
-        // which records `CallI` on `ll_int_py_div` / `ll_int_py_mod`
-        // through `call_typed_with_effect_pure` with
-        // `INT_PY_DIV_EFFECT_INFO`/`INT_PY_MOD_EFFECT_INFO`, preceded by
-        // `walker_emit_int_div_domain_guards`' zero and `INT_MIN / -1`
-        // `guard_false` pair from the `_ovf_zer` wrapper.
+        // `ll_int_py_div` / `ll_int_py_mod` (`rint.py`); the
+        // bare opname never reaches the SSARepr emitter upstream.
+        // The trace path reaches them by descending the interpreter's
+        // `int_floordiv` / `int_mod` (`descroperation.rs`), whose
+        // `ll_int_py_div` / `ll_int_py_mod` call records the residual
+        // `CallI` (`record_int_py_div` / `record_int_py_mod`).
         // Per-OpCode opname dispatch for integer / float primitives —
         // RPython `rpython/jit/metainterp/blackhole.py bhimpl_int_add` defines
         // one `bhimpl_*` per opname; `assembler.py:162-222` routes each

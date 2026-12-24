@@ -3691,6 +3691,13 @@ impl TraceCtx {
         self.recorder.opcode_of(opref)
     }
 
+    /// Funcbox of the recorded call that produced `opref`, or `None` when
+    /// `opref` is not the result of a recorded call.
+    pub fn call_funcbox_of(&self, opref: OpRef) -> Option<OpRef> {
+        self.opcode_of(opref)?.is_call().then_some(())?;
+        self.recorder.first_arg_of(opref)
+    }
+
     /// Number of guard operations recorded so far.  The walker compares
     /// this across a `vable_getfield_*` / `vable_setfield` call to detect
     /// the `_nonstandard_virtualizable` PTR_EQ promote guard those helpers

@@ -1423,20 +1423,17 @@ pub fn trace_bytecode<Sym: WalkSym>(
     // `id_or_identityhash` / `_allocate_shadow`) and before
     // `make_green_key` (`get_uhash`). Re-read from the slot after every
     // collecting call (`gctransform/shadowstack.py` `push_roots`).
-    // Extra-area, not `GreenRefPin`: a walk-duration `majit_gc` pin
+    // An owner root, not `GreenRefPin`: a walk-duration `majit_gc` pin
     // `pop_to(save)` would truncate later `ExportedState` slots
-    // (`unroll.py` `root_all_gcrefs` / `refresh_from_gc`).
-    let _trace_code_roots = pyre_object::gc_roots::push_roots();
-    let trace_code_slot =
-        _trace_code_roots.pin_roots(&[concrete_frame.pycode as pyre_object::PyObjectRef]);
+    // (`unroll.py` `root_all_gcrefs` / `refresh_from_gc`). Not a `push_roots`
+    // bracket either: see [`crate::jitcode_dispatch::WalkSpanRoot`].
+    let trace_code_root =
+        crate::jitcode_dispatch::WalkSpanRoot::new(concrete_frame.pycode as usize);
     // Read-only diagnostic: `PYRE_DUMP_PERFN_JITCODE=1` dumps the
     // per-CodeObject JitCode body — the byte stream the walker-as-tracer walks
     // so that `miframe.pc == jitcode_pc`.
     if dump_perfn_jitcode_enabled() {
-        dump_perfn_jitcode_for_trace(
-            pyre_object::gc_roots::shadow_stack_get(trace_code_slot) as *const (),
-            lasti_pc,
-        );
+        dump_perfn_jitcode_for_trace(trace_code_root.get() as *const (), lasti_pc);
     }
     let cf_addr = &*concrete_frame as *const pyre_interpreter::pyframe::PyFrame as usize;
     // `concrete_frame` is the live virtualizable (`FrameBox::pin_existing`
@@ -1494,7 +1491,7 @@ pub fn trace_bytecode<Sym: WalkSym>(
             meta,
             &flush_committed,
             sym,
-            trace_code_slot,
+            &trace_code_root,
             start_pc,
             cf_addr,
             carrier,
@@ -1513,7 +1510,7 @@ pub fn trace_bytecode<Sym: WalkSym>(
         probe_walk_perfn_jitcode(
             meta,
             sym,
-            pyre_object::gc_roots::shadow_stack_get(trace_code_slot) as *const (),
+            trace_code_root.get() as *const (),
             start_pc,
             cf_addr,
         );
@@ -1532,7 +1529,7 @@ pub fn trace_bytecode<Sym: WalkSym>(
     // permanently blacklisted (`DONT_TRACE_HERE`).
     if carrier.is_none()
         && !fbw_declined(crate::driver::make_green_key(
-            pyre_object::gc_roots::shadow_stack_get(trace_code_slot) as *const (),
+            trace_code_root.get() as *const (),
             start_pc,
             concrete_frame.get_is_being_profiled(),
         ))
@@ -1541,7 +1538,7 @@ pub fn trace_bytecode<Sym: WalkSym>(
             meta,
             &flush_committed,
             sym,
-            pyre_object::gc_roots::shadow_stack_get(trace_code_slot) as *const (),
+            trace_code_root.get() as *const (),
             start_pc,
             cf_addr,
             WalkJournals::Reset,
@@ -2131,7 +2128,7 @@ fn drive_bridge_carrier_walk<Sym: WalkSym>(
     meta: &mut MetaInterp<PyreMeta>,
     flush_committed: &std::cell::Cell<bool>,
     sym: &mut Sym,
-    code_slot: usize,
+    code_root: &crate::jitcode_dispatch::WalkSpanRoot,
     root_pc: usize,
     cf_addr: usize,
     carrier: &majit_metainterp::BridgeInlineCarrier,
@@ -2170,13 +2167,8 @@ fn drive_bridge_carrier_walk<Sym: WalkSym>(
     // frames on that slot, so a drain that hands the guard back to the
     // blackhole restores this first: the blackhole resumes the innermost
     // frame with its scope still open.
-    let _entry_topframeref_roots = pyre_object::gc_roots::push_roots();
-    let entry_topframeref_slot = (!root_ec.is_null()).then(|| {
-        let slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(
-            unsafe { (*root_ec).topframeref() } as pyre_object::PyObjectRef
-        );
-        slot
+    let entry_topframeref_root = (!root_ec.is_null()).then(|| {
+        crate::jitcode_dispatch::WalkSpanRoot::new(unsafe { (*root_ec).topframeref() } as usize)
     });
     let Some(recipe) = carrier.recipes.last() else {
         crate::jitcode_dispatch::census_record("P2Drain::NoRecipes");
@@ -2459,7 +2451,7 @@ fn drive_bridge_carrier_walk<Sym: WalkSym>(
             flush_committed,
             &session,
             sym,
-            code_slot,
+            code_root,
             root_pc,
             root_ec,
             root_ec_box,
@@ -2496,7 +2488,7 @@ fn drive_bridge_carrier_walk<Sym: WalkSym>(
             flush_committed,
             &session,
             sym,
-            code_slot,
+            code_root,
             root_pc,
             root_ec,
             root_ec_box,
@@ -2653,11 +2645,10 @@ fn drive_bridge_carrier_walk<Sym: WalkSym>(
             // cursors back on the same condition.
             crate::jitcode_dispatch::fbw_store_journal_rollback();
             crate::jitcode_dispatch::fbw_bridge_iter_journal_rollback();
-            if let Some(slot) = entry_topframeref_slot {
+            if let Some(root) = &entry_topframeref_root {
                 unsafe {
                     (*(root_ec as *mut pyre_interpreter::PyExecutionContext))
-                        .set_topframeref(pyre_object::gc_roots::shadow_stack_get(slot)
-                            as *mut pyre_interpreter::PyFrame);
+                        .set_topframeref(root.get() as *mut pyre_interpreter::PyFrame);
                 }
             }
         }
@@ -2717,7 +2708,7 @@ fn drive_middles_finishframe<Sym: WalkSym>(
     flush_committed: &std::cell::Cell<bool>,
     session: &std::cell::RefCell<crate::jitcode_dispatch::WalkSession>,
     sym: &mut Sym,
-    code_slot: usize,
+    code_root: &crate::jitcode_dispatch::WalkSpanRoot,
     root_pc: usize,
     root_ec: *const pyre_interpreter::PyExecutionContext,
     root_ec_box: majit_ir::OpRef,
@@ -2755,7 +2746,7 @@ fn drive_middles_finishframe<Sym: WalkSym>(
                     flush_committed,
                     session,
                     sym,
-                    code_slot,
+                    code_root,
                     root_pc,
                     root_ec,
                     root_ec_box,
@@ -2773,7 +2764,7 @@ fn drive_middles_finishframe<Sym: WalkSym>(
         meta,
         flush_committed,
         sym,
-        code_slot,
+        code_root,
         root_pc,
         carrier,
         result.0,
@@ -2794,7 +2785,7 @@ fn drive_carrier_finishframe_exception<Sym: WalkSym>(
     flush_committed: &std::cell::Cell<bool>,
     session: &std::cell::RefCell<crate::jitcode_dispatch::WalkSession>,
     sym: &mut Sym,
-    code_slot: usize,
+    code_root: &crate::jitcode_dispatch::WalkSpanRoot,
     root_pc: usize,
     root_ec: *const pyre_interpreter::PyExecutionContext,
     root_ec_box: majit_ir::OpRef,
@@ -2908,7 +2899,7 @@ fn drive_carrier_finishframe_exception<Sym: WalkSym>(
                             flush_committed,
                             session,
                             sym,
-                            code_slot,
+                            code_root,
                             root_pc,
                             root_ec,
                             root_ec_box,
@@ -2958,7 +2949,7 @@ fn drive_carrier_finishframe_exception<Sym: WalkSym>(
                         flush_committed,
                         session,
                         sym,
-                        code_slot,
+                        code_root,
                         root_pc,
                         root_ec,
                         root_ec_box,
@@ -3008,7 +2999,7 @@ fn drive_carrier_finishframe_exception<Sym: WalkSym>(
         meta,
         flush_committed,
         sym,
-        pyre_object::gc_roots::shadow_stack_get(code_slot) as *const (),
+        code_root.get() as *const (),
         root_py_pc,
         cf_addr,
         WalkJournals::Keep,
@@ -3026,7 +3017,7 @@ fn compile_root_from_carrier_result<Sym: WalkSym>(
     meta: &mut MetaInterp<PyreMeta>,
     flush_committed: &std::cell::Cell<bool>,
     sym: &mut Sym,
-    code_slot: usize,
+    code_root: &crate::jitcode_dispatch::WalkSpanRoot,
     root_pc: usize,
     carrier: &majit_metainterp::BridgeInlineCarrier,
     result: majit_ir::OpRef,
@@ -3050,7 +3041,7 @@ fn compile_root_from_carrier_result<Sym: WalkSym>(
         meta,
         flush_committed,
         sym,
-        pyre_object::gc_roots::shadow_stack_get(code_slot) as *const (),
+        code_root.get() as *const (),
         root_py_pc,
         cf_addr,
         WalkJournals::Keep,
@@ -5974,12 +5965,11 @@ fn run_perfn_walk<Sym: WalkSym>(
     authoritative: bool,
     carrier_raise_seed: Option<crate::jitcode_dispatch::CarrierRaiseSeed>,
 ) -> Option<(usize, usize, PerfnWalkResult)> {
-    // Extra-area, not `GreenRefPin`: this walk can `compile_trace` /
+    // An owner root, not `GreenRefPin`: this walk can `compile_trace` /
     // `compile_retrace`, and a `majit_gc` pin `pop_to(save)` would
     // truncate later `ExportedState` slots (`unroll.py` `root_all_gcrefs`).
-    let _perfn_code_roots = pyre_object::gc_roots::push_roots();
-    let perfn_code_slot = _perfn_code_roots.pin_roots(&[w_code as pyre_object::PyObjectRef]);
-    let w_code = pyre_object::gc_roots::shadow_stack_get(perfn_code_slot) as *const ();
+    let perfn_code_root = crate::jitcode_dispatch::WalkSpanRoot::new(w_code as usize);
+    let w_code = perfn_code_root.get() as *const ();
     // The walk runs residual calls concretely, and a minor collection there
     // moves a nursery frame. `cf_addr` is held in an owner root from walk
     // entry and read back at every use: the locals seed, the close-loop args,
@@ -6045,7 +6035,7 @@ fn run_perfn_walk<Sym: WalkSym>(
             );
         }
         fbw_decline(crate::driver::make_green_key(
-            pyre_object::gc_roots::shadow_stack_get(perfn_code_slot) as *const (),
+            perfn_code_root.get() as *const (),
             start_pc,
             is_being_profiled,
         ));
@@ -6101,7 +6091,7 @@ fn run_perfn_walk<Sym: WalkSym>(
             );
         }
         fbw_decline(crate::driver::make_green_key(
-            pyre_object::gc_roots::shadow_stack_get(perfn_code_slot) as *const (),
+            perfn_code_root.get() as *const (),
             start_pc,
             is_being_profiled,
         ));
@@ -6154,7 +6144,7 @@ fn run_perfn_walk<Sym: WalkSym>(
     // the Ref seed channel; `argboxes_i` is the Int seed channel.
     // Bridges keep their own entry coordinate and do not take this seed.
     let ec_box = sym.execution_context();
-    let pycode_box = ctx.const_ref(pyre_object::gc_roots::shadow_stack_get(perfn_code_slot) as i64);
+    let pycode_box = ctx.const_ref(perfn_code_root.get() as i64);
     let static_entry_green_regs = if is_bridge_trace {
         None
     } else {
@@ -8328,13 +8318,12 @@ fn full_body_walk_trace<Sym: WalkSym>(
     let is_being_profiled = crate::driver::frame_is_being_profiled(cf_addr);
     // Nursery-born `W_Code` must sit on the extra-area shadow stack
     // before `make_green_key` / `get_uhash` (`hash_whatever(Ref)` →
-    // `id_or_identityhash` / `_find_shadow`). Extra-area, not
+    // `id_or_identityhash` / `_find_shadow`). An owner root, not
     // `GreenRefPin`: a walk-duration `majit_gc` pin `pop_to(save)` would
     // truncate later `ExportedState` slots (`unroll.py` `root_all_gcrefs`).
     // CloseLoop takes a short `GreenRefPin` immediately before `get_uhash`.
-    let _fbw_code_roots = pyre_object::gc_roots::push_roots();
-    let fbw_code_slot = _fbw_code_roots.pin_roots(&[w_code as pyre_object::PyObjectRef]);
-    let w_code = pyre_object::gc_roots::shadow_stack_get(fbw_code_slot) as *const ();
+    let fbw_code_root = crate::jitcode_dispatch::WalkSpanRoot::new(w_code as usize);
+    let w_code = fbw_code_root.get() as *const ();
     // #125: decline up front when a loop body carries an `abort_permanent`
     // marker.  The authoritative walk would otherwise mis-seed the loop
     // guard, exit early, and concretely double-execute the post-loop tail;
@@ -8351,7 +8340,7 @@ fn full_body_walk_trace<Sym: WalkSym>(
             eprintln!("[fbw-abort] start_pc={start_pc} abort_permanent_pc={abort_pc} {owner}");
         }
         fbw_decline(crate::driver::make_green_key(
-            pyre_object::gc_roots::shadow_stack_get(fbw_code_slot) as *const (),
+            fbw_code_root.get() as *const (),
             start_pc,
             is_being_profiled,
         ));
@@ -8365,7 +8354,7 @@ fn full_body_walk_trace<Sym: WalkSym>(
             );
         }
         fbw_decline(crate::driver::make_green_key(
-            pyre_object::gc_roots::shadow_stack_get(fbw_code_slot) as *const (),
+            fbw_code_root.get() as *const (),
             start_pc,
             is_being_profiled,
         ));
@@ -8387,7 +8376,7 @@ fn full_body_walk_trace<Sym: WalkSym>(
             );
         }
         fbw_decline(crate::driver::make_green_key(
-            pyre_object::gc_roots::shadow_stack_get(fbw_code_slot) as *const (),
+            fbw_code_root.get() as *const (),
             start_pc,
             is_being_profiled,
         ));
@@ -8449,7 +8438,7 @@ fn full_body_walk_trace<Sym: WalkSym>(
     // which only a MAIN trace should do.  So skip it for bridges.
     if !live_trace_ctx(meta).is_bridge_trace {
         let start_key = crate::driver::make_green_key(
-            pyre_object::gc_roots::shadow_stack_get(fbw_code_slot) as *const (),
+            fbw_code_root.get() as *const (),
             start_pc,
             is_being_profiled,
         );
@@ -8458,7 +8447,7 @@ fn full_body_walk_trace<Sym: WalkSym>(
         ctx.add_merge_point_with_key(
             start_key,
             crate::driver::make_green_key_typed(
-                pyre_object::gc_roots::shadow_stack_get(fbw_code_slot) as *const (),
+                fbw_code_root.get() as *const (),
                 start_pc,
                 is_being_profiled,
             ),
@@ -8466,7 +8455,7 @@ fn full_body_walk_trace<Sym: WalkSym>(
             start_pc,
         );
     }
-    let w_code = pyre_object::gc_roots::shadow_stack_get(fbw_code_slot) as *const ();
+    let w_code = fbw_code_root.get() as *const ();
     let walk_result = run_perfn_walk(
         meta,
         flush_committed,
@@ -8515,7 +8504,7 @@ fn full_body_walk_trace<Sym: WalkSym>(
                 // HEAD CloseLoop did, so the hash sees a live nursery
                 // wrapper. Dropped at the end of this arm, before the
                 // driver compile (`unroll.py` `root_all_gcrefs`).
-                let w_code = pyre_object::gc_roots::shadow_stack_get(fbw_code_slot) as *const ();
+                let w_code = fbw_code_root.get() as *const ();
                 let code_pin = majit_metainterp::GreenRefPin::pin_one(w_code as usize);
                 let mut typed = crate::driver::make_green_key_typed(
                     code_pin.get() as *const (),
@@ -8647,9 +8636,7 @@ fn full_body_walk_trace<Sym: WalkSym>(
             crate::jitcode_dispatch::census_record(e.variant_name());
             if crate::jitcode_dispatch::fbw_debug_abort_enabled() {
                 let raw_code = unsafe {
-                    pyre_interpreter::w_code_get_ptr(pyre_object::gc_roots::shadow_stack_get(
-                        fbw_code_slot,
-                    ))
+                    pyre_interpreter::w_code_get_ptr(fbw_code_root.get() as pyre_object::PyObjectRef)
                 };
                 let (name, path) = if raw_code.is_null() {
                     ("<unknown>", "<unknown>")
@@ -8718,7 +8705,7 @@ fn full_body_walk_trace<Sym: WalkSym>(
                 DE::GotoIfNotValueNotConcrete { .. }
                 | DE::ForceQuasiImmutableValueNotConcrete { .. } => {
                     fbw_decline(crate::driver::make_green_key(
-                        pyre_object::gc_roots::shadow_stack_get(fbw_code_slot) as *const (),
+                        fbw_code_root.get() as *const (),
                         start_pc,
                         is_being_profiled,
                     ));
@@ -8738,7 +8725,7 @@ fn full_body_walk_trace<Sym: WalkSym>(
                 eprintln!("[fbw-abort] start_pc={start_pc} run_perfn_walk returned None");
             }
             if fbw_declined(crate::driver::make_green_key(
-                pyre_object::gc_roots::shadow_stack_get(fbw_code_slot) as *const (),
+                fbw_code_root.get() as *const (),
                 start_pc,
                 is_being_profiled,
             )) {
