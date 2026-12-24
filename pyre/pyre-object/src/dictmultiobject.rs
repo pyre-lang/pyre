@@ -11481,7 +11481,7 @@ mod tests {
             crate::gc_hook::hook_test_effects_visible()
         }
         let _hook_lock = crate::gc_hook::hook_test_guard();
-        install_test_hash_hook();
+        let _hooks = install_test_hash_hook();
         let keys: [fn(u8) -> PyObjectRef; 2] =
             [|n| w_int_new(n.into()), |n| crate::w_bytes_from_bytes(&[n])];
         for key in keys {
@@ -11506,7 +11506,7 @@ mod tests {
     /// on the object strategy.
     #[test]
     fn module_dict_name_store_stops_at_a_raised_probe() {
-        install_test_hash_hook();
+        let _hooks = install_test_hash_hook();
         let md = w_module_dict_new();
         unsafe {
             w_dict_store(md, w_int_new(0), w_int_new(1));
