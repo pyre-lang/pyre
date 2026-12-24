@@ -408,11 +408,12 @@ unsafe fn w_cell_set_unlocked(obj: PyObjectRef, value: PyObjectRef) {
     // mutation.  The first binding of a cellvar does not, which is what keeps
     // the ordinary write-once closure variable foldable.
     let cell = obj as *mut Cell;
-    if !unsafe { (*cell).contents }.is_null() {
-        let family = unsafe { (*cell).family as *const CellFamily };
-        if !family.is_null() {
-            unsafe { (*family).set_ever_mutated(true) };
-        }
+    let family = unsafe { (*cell).family as *const CellFamily };
+    if !family.is_null()
+        && !unsafe { (*family).ever_mutated.get() }
+        && !unsafe { (*cell).contents }.is_null()
+    {
+        unsafe { (*family).set_ever_mutated(true) };
     }
     unsafe { (*cell).contents = value }
     // The cell may already be old; storing a possibly-nursery `value` into it needs the

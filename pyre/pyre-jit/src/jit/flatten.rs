@@ -3845,7 +3845,7 @@ pub struct LoweringContext {
     /// [`lower_store_deref_value_hlop_to_insn`] (the two-Ref shape) when
     /// `runtime_ops::store_deref_value` is not fully bound; the result is the
     /// slot value the codewriter re-stores via `setarrayitem_vable_r`
-    /// (`PlainCannotRaise` — writes heap, runs no user code, never raises).
+    /// (`Plain` — the call has no analyzed write set).
     pub store_deref_value_fn_idx: u16,
     /// `make_cell_fn` descrs-pool index.  MAKE_CELL records the
     /// `make_cell_value(current, code, slot)` HLOp lowered to
@@ -6481,8 +6481,9 @@ where
 ///
 /// A build whose body `fully_bound_callee_body` declines keeps the
 /// `residual_call_r_r(ConstInt(store_deref_value_fn_idx), ListR([cell,
-/// value]), Descr)` fallback.  It writes mutable heap but runs no user code
-/// and never raises → `PlainCannotRaise`.
+/// value]), Descr)` fallback.  No write set is analyzed for that call, so it
+/// takes `Plain`: `heap.py force_from_effectinfo` has to drop the cached
+/// `Cell.contents` the call overwrites.
 ///
 /// Returns `None` for a non-`store_deref_value` opname or unexpected arity so
 /// the caller can fall through to other lowering arms.
@@ -6515,19 +6516,17 @@ where
     Some(build_residual_call_r_r_insn_from_operands(
         ctx.store_deref_value_fn_idx,
         vec![cell, value],
-        // `jit_store_deref_value` runs no user code and never raises (a
-        // `w_cell_set` heap write, or returning the raw slot value), so
-        // `PlainCannotRaise` — writes heap but omits the trailing
-        // `GUARD_NO_EXCEPTION`.  Matches the bind-site flavor in
-        // `codewriter.rs`; `pyopcode.py STORE_DEREF` is `cell.set(...)`.
-        CallFlavor::PlainCannotRaise,
+        // `Cell.set` writes `contents` and may write `ever_mutated`. The
+        // empty write sets of `PlainCannotRaise` would let a traced
+        // `Cell.get` reuse the contents it read before this call.  Matches
+        // the bind-site flavor in `codewriter.rs`.
+        CallFlavor::Plain,
         // #57 Option C (Finding #1): a value-returning (`Ref`) heap WRITE — the
         // in-place cell mutation the FOR_ITER body-effect guard's Void-result
         // write proxy cannot see.  Tag it so the guard flags it as a body
         // effect and an aborting FOR_ITER walk refuses delivery (else
-        // re-running the body doubles the cell write).  The tag is orthogonal
-        // to the raise classification: the FOR_ITER body-effect guard keys on
-        // this `StoreDeref` helper tag, not on the `PlainCannotRaise` flavor.
+        // re-running the body doubles the cell write).  The guard keys on
+        // this `StoreDeref` helper tag, not on the call flavor.
         majit_ir::RuntimeHelperKind::StoreDeref,
         dst_reg,
     ))
@@ -13937,8 +13936,8 @@ mod tests {
         // `inline_call_r_r(store_deref_value, ListR([cell, value])) → reg` when
         // the body is fully bound, else
         // `residual_call_r_r(ConstInt(store_deref_value_fn_idx),
-        // ListR([cell, value]), Descr) → reg` (PlainCannotRaise — mutates the
-        // cell's heap contents, runs no user code, never raises).
+        // ListR([cell, value]), Descr) → reg` (Plain — it overwrites the
+        // cell's contents and has no analyzed write set).
         let cell_var = Variable::new(VariableId(8), Kind::Ref);
         let value_var = Variable::new(VariableId(9), Kind::Ref);
         let result_var = Variable::new(VariableId(10), Kind::Ref);
@@ -14016,21 +14015,19 @@ mod tests {
                 match &args[2] {
                     Operand::Descr(rc) => match &**rc {
                         DescrOperand::CallDescrStub(stub) => {
-                            let mut expected_ei =
-                                effect_info_for_call_flavor(CallFlavor::PlainCannotRaise);
+                            let mut expected_ei = effect_info_for_call_flavor(CallFlavor::Plain);
                             expected_ei.runtime_helper = majit_ir::RuntimeHelperKind::StoreDeref;
                             assert_eq!(
                                 stub.as_call_descr().unwrap().get_extra_info().clone(),
                                 expected_ei,
-                                "STORE_DEREF residual must carry PlainCannotRaise + StoreDeref tag"
+                                "STORE_DEREF residual must carry Plain + StoreDeref tag"
                             );
                             assert!(
-                                !stub
-                                    .as_call_descr()
+                                stub.as_call_descr()
                                     .unwrap()
                                     .get_extra_info()
-                                    .check_can_raise(false),
-                                "cannot-raise residual must omit the trailing GUARD_NO_EXCEPTION"
+                                    .has_random_effects(),
+                                "the residual store must drop cached cell contents"
                             );
                         }
                         other => panic!("expected CallDescrStub, got {other:?}"),
