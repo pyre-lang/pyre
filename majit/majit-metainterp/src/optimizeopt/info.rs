@@ -142,32 +142,6 @@ fn w_class_store_is_covered_by_alloc(
     )
 }
 
-/// Cache the Python-level class word that `NEW_WITH_VTABLE` initializes.
-///
-/// PyPy keeps the allocation-owned class fact on `InstancePtrInfo` as
-/// `_known_class` (`info.py` `InstancePtrInfo.__init__`).  Pyre additionally
-/// has the public `PyObject.w_class` header, so the same allocation fact must
-/// be visible through that field's disjoint heap slot as well.  Keeping it on
-/// the box's `PtrInfo` lets `OptHeap` fold a short-preamble GETFIELD after a
-/// virtual is forced, while a later explicit class-word SETFIELD still
-/// overwrites this entry normally (required for user-subclass instances).
-fn allocation_initialized_w_class(
-    size_descr: &DescrRef,
-    arena: &CompileArena,
-) -> Option<(u32, majit_ir::field_entry::FieldEntry)> {
-    let size = size_descr.as_size_descr()?;
-    let w_class = size.w_class_obj().filter(|&w| w != 0)?;
-    let field = size.class_word_field()?;
-    let slot = crate::optimizeopt::heap::OptHeap::header_field_slot(field.as_ref());
-    Some((
-        slot,
-        majit_ir::field_entry::FieldEntry::Value(Operand::const_from_value_in(
-            Value::Ref(GcRef(w_class as usize)),
-            arena,
-        )),
-    ))
-}
-
 pub use majit_ir::field_entry::{FieldEntry, FieldEntryKind, PreambleOp};
 pub use majit_ir::op_info::{EmptyInfo, FloatConstInfo, OpInfo};
 pub use majit_ir::ptr_info::reasonable_array_index;
@@ -1543,17 +1517,10 @@ fn force_box_emit(
             // non-virtual replacement with no field cache so heap.py
             // do_setfield does not MUST_ALIAS-elide the materialization
             // SETFIELD_GC against the preserved value.
-            let allocation_fields = allocation_initialized_w_class(&vinfo.descr, &ctx.arena)
-                .into_iter()
-                .collect();
             let preserved = PtrInfo::Instance(InstancePtrInfo {
                 descr: Some(vinfo.descr.clone()),
                 known_class: vinfo.known_class,
-                // info.py keeps `_fields` empty here so initializing payload
-                // SETFIELDs are not elided.  The sole pyre-only entry is the
-                // public class header written by NEW_WITH_VTABLE itself; its
-                // header-band slot cannot collide with any payload position.
-                fields: allocation_fields,
+                fields: CachedFieldList::new(),
                 last_guard_pos: -1,
             });
             let alloc_rc = emit_forced(ctx, &mut optimizer, op);
@@ -2068,7 +2035,16 @@ mod tests {
         new_rc.pos().set(OpRef::ref_op(10));
         ctx.register_extra_producer(&new_rc);
         let virtual_box = Operand::from_bound_op(&new_rc);
-        info.force_box(&virtual_box, &mut ctx);
+        let forced = info.force_box(&virtual_box, &mut ctx);
+        // info.py `_force_elements` leaves `_fields` empty: the emitted
+        // SETFIELD_GCs alone carry the values, the class word included.
+        assert!(
+            matches!(
+                ctx.peek_ptr_info(&forced),
+                Some(PtrInfo::Instance(info)) if info.fields.is_empty()
+            ),
+            "a forced virtual keeps no cached field"
+        );
         ctx.new_operations
             .iter()
             .map(|op| op.as_ref().clone())
@@ -2952,27 +2928,6 @@ mod tests {
         assert_eq!(appended, 4);
         assert!(!ctx.in_final_emission);
         assert!(!ctx.force_direct);
-    }
-
-    #[test]
-    fn new_with_vtable_publishes_its_initialized_w_class_on_ptr_info() {
-        let init_field: Arc<dyn FieldDescr> = Arc::new(ForceFieldDescr {
-            offset: 8,
-            field_size: 8,
-            field_type: Type::Ref,
-            name: "PyObject.w_class",
-        });
-        let size_descr: DescrRef = Arc::new(ForceSizeDescr {
-            all_fields: vec![],
-            gc_fields: vec![init_field],
-            w_class: 0xCAFE,
-        });
-
-        let arena = CompileArena::new();
-        let (_, entry) = allocation_initialized_w_class(&size_descr, &arena)
-            .expect("NEW_WITH_VTABLE should publish its class header value");
-
-        assert_eq!(entry.as_opref(), Some(OpRef::const_ptr(GcRef(0xCAFE))));
     }
 
     #[test]
