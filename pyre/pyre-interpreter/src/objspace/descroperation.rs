@@ -2657,7 +2657,7 @@ pub(crate) unsafe fn bytes_concat(a: PyObjectRef, b: PyObjectRef) -> PyResult {
                 as *mut pyre_object::unicodeobject::Utf8Str,
         );
         if out.is_null() {
-            return Err(crate::builtins::reservation_failed());
+            return Err(crate::runtime_ops::fetch_memory_error());
         }
         return Ok(pyre_object::bytesobject::w_bytes_from_block(
             out as *const pyre_object::bytesobject::BytesBlock,
@@ -2741,7 +2741,7 @@ unsafe fn bytes_repeat_bytes(s: PyObjectRef, count: usize) -> PyResult {
         )
     };
     if out.is_null() {
-        return Err(crate::builtins::reservation_failed());
+        return Err(crate::runtime_ops::fetch_memory_error());
     }
     Ok(pyre_object::bytesobject::w_bytes_from_block(
         out as *const pyre_object::bytesobject::BytesBlock,

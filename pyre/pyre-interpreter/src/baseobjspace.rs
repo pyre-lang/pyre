@@ -3810,10 +3810,9 @@ unsafe fn getitem_bytes(obj: PyObjectRef, index: PyObjectRef) -> PyResult {
                 start,
                 stop,
             );
-            // A `mallocstr` the heap refuses answers null; `s.malloc`
-            // raises MemoryError.
+            // A failed `s.malloc` raised MemoryError and returned null.
             if sliced.is_null() {
-                return Err(crate::builtins::reservation_failed());
+                return Err(crate::runtime_ops::fetch_memory_error());
             }
             return Ok(pyre_object::bytesobject::w_bytes_from_block(
                 sliced as *const pyre_object::bytesobject::BytesBlock,

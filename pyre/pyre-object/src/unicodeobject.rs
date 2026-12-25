@@ -56,21 +56,7 @@ pub type UnicodeValueStorage = Utf8Str;
 
 /// Copy `bytes` into an rstr `STR` whose `chars` the allocator left unfilled
 /// (`rstr.py` `mallocstr`, `malloc_zero_filled` false).
-///
-/// A failed allocation is `MemoryError` upstream (`transform.py`
-/// `_ll_malloc_varsize_no_length`). The raw helper answers null; a Failed
-/// request returns null so the caller raises (`gc_alloc_failed_pending`).
-/// Host OOM with no pending exception still aborts (`handle_alloc_error`).
-/// `Layout::new` is the abort path's reported request
-/// (`items_block_alloc_failed` uses the same stand-in when the real layout
-/// cannot be named).
 fn fill_utf8_payload_chars(p: *mut UnicodeValueStorage, bytes: &[u8]) -> *mut UnicodeValueStorage {
-    if p.is_null() {
-        if crate::gc_hook::gc_alloc_failed_pending() {
-            return std::ptr::null_mut();
-        }
-        std::alloc::handle_alloc_error(std::alloc::Layout::new::<Utf8Str>());
-    }
     unsafe {
         crate::lowlevel_string::copy_raw_to_string(
             bytes.as_ptr(),
@@ -85,13 +71,26 @@ fn fill_utf8_payload_chars(p: *mut UnicodeValueStorage, bytes: &[u8]) -> *mut Un
 /// Immortal rstr `STR` (`rstr.py` `init_gc_object_immortal`,
 /// `BaseLLStringRepr.convert_const`). Host-allocated, never collected.
 /// No CFG edge to `malloc_str_nofill`: `convert_const` does not collect.
+/// It runs at translation time upstream, where there is no `MemoryError` to
+/// raise, so a failed host allocation aborts. `Layout::new` stands in for the
+/// request in that report.
 fn alloc_utf8_payload_immortal(bytes: &[u8]) -> *mut UnicodeValueStorage {
-    fill_utf8_payload_chars(alloc_raw_utf8_payload(bytes.len()), bytes)
+    let p = alloc_raw_utf8_payload(bytes.len());
+    if p.is_null() {
+        std::alloc::handle_alloc_error(std::alloc::Layout::new::<Utf8Str>());
+    }
+    fill_utf8_payload_chars(p, bytes)
 }
 
-/// Nursery rstr `STR` (`rstr.py` `mallocstr` with `flavor='gc'`).
+/// Nursery rstr `STR` (`rstr.py` `mallocstr` with `flavor='gc'`). A failed
+/// allocation raises `MemoryError` (`transform.py`
+/// `_ll_malloc_varsize_no_length`) and returns null.
 fn alloc_utf8_payload_nursery(bytes: &[u8]) -> *mut UnicodeValueStorage {
-    fill_utf8_payload_chars(malloc_str_nofill(bytes.len()), bytes)
+    let p = malloc_str_nofill(bytes.len());
+    if p.is_null() {
+        return crate::lowlevel_string::raise_ll_memory_error();
+    }
+    fill_utf8_payload_chars(p, bytes)
 }
 
 /// Allocate an rstr `STR` (`rstr.py mallocstr`) and copy `bytes` into `chars`.

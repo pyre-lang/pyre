@@ -10247,6 +10247,11 @@ pub fn jit_static_ref_addrs() -> Vec<(&'static str, i64)> {
             "object_array::PREBUILT_EMPTY_OBJECT_ARRAY",
             pyre_object::object_array::prebuilt_empty_object_array() as usize as i64,
         ),
+        // `rstr.py emptystrfun`, read through its accessor the same way.
+        (
+            "lowlevel_string::PREBUILT_EMPTY_STR",
+            pyre_object::lowlevel_string::emptystrfun() as usize as i64,
+        ),
         // Process-wide StdObjSpace prebuilt (`baseobjspace.py` space).
         (
             "baseobjspace::OBJECT_SPACE",
@@ -13662,6 +13667,10 @@ mod tests {
         assert_eq!(
             bindings["object_array::PREBUILT_EMPTY_OBJECT_ARRAY"],
             pyre_object::object_array::prebuilt_empty_object_array() as i64
+        );
+        assert_eq!(
+            bindings["lowlevel_string::PREBUILT_EMPTY_STR"],
+            pyre_object::lowlevel_string::emptystrfun() as i64
         );
         assert_eq!(
             bindings["objspace::std::classdict::CLASS_DICT_STRATEGY_REF"],

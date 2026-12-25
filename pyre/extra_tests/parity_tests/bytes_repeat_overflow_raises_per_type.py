@@ -39,6 +39,27 @@ assert result == ("OverflowError", "repeated bytes are too long"), result
 result = raised(lambda: b"ab" * (sys.maxsize // 2))
 assert result is not None and result[0] == "MemoryError", result
 
+
+# One byte repeats through ll_char_mul. The caught MemoryError must not stay
+# pending for the operations after it, traced or not.
+def caught_then_continue(one, two, rounds):
+    caught = 0
+    for i in range(rounds):
+        try:
+            if i & 1:
+                one * sys.maxsize
+            else:
+                two * (sys.maxsize // 2)
+        except MemoryError:
+            caught += 1
+        assert (two * 3)[1:4] == b"bab"
+        assert two + one == b"aba"
+        assert str(i) + "x" == f"{i}x"
+    return caught
+
+
+assert caught_then_continue(b"a", b"ab", 5000) == 5000
+
 for n in (sys.maxsize, sys.maxsize // 2):
     result = raised(lambda: bytearray(b"ab") * n)
     assert result is not None and result[0] == "MemoryError", (n, result)
