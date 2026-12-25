@@ -4402,11 +4402,9 @@ fn home_gcmap_union_call_validates_on_a_reload_only_residual_family() {
 
 /// assembler.py `push_gcmap` stores this site's map. The host union is
 /// only for incomparable ordinary/LABEL extents; a live map that already
-/// covers these bits must not `call_indirect` it. The pointer-eq sits in
-/// front of that call so a keyed resume into the same module is a guest
-/// compare.
+/// covers these bits must not `call_indirect` it.
 #[test]
-fn home_gcmap_publish_pointer_eq_guards_the_union_call() {
+fn a_static_home_gcmap_needs_no_union_call() {
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![
@@ -4484,20 +4482,16 @@ fn home_gcmap_publish_pointer_eq_guards_the_union_call() {
     let (bytes, _, _, _) = codegen::build_wasm_module(&inputs)
         .expect("cover-check publish must still declare the union residual");
     validate_wasm(&bytes);
-    let mut ptr_eqs = 0usize;
     let mut union_calls = 0usize;
     for payload in wasmparser::Parser::new(0).parse_all(&bytes) {
         if let wasmparser::Payload::CodeSectionEntry(body) = payload.unwrap() {
             for op in body.get_operators_reader().unwrap() {
-                match op.unwrap() {
-                    wasmparser::Operator::I64Eq => ptr_eqs += 1,
-                    wasmparser::Operator::CallIndirect { .. } => union_calls += 1,
-                    _ => {}
+                if let wasmparser::Operator::CallIndirect { .. } = op.unwrap() {
+                    union_calls += 1;
                 }
             }
         }
     }
-    let _ = ptr_eqs;
     assert_eq!(
         union_calls, 0,
         "per-site gcmaps replace the prologue union of a static home map"
@@ -13932,13 +13926,7 @@ fn cond_call_without_call_descr_is_unsupported() {
         ca: codegen::CaParams::default(),
         arena: std::rc::Rc::clone(&arena),
     };
-    assert!(
-        matches!(
-            codegen::build_wasm_module(&inputs),
-            Err(majit_backend::BackendError::Unsupported(_))
-        ),
-        "COND_CALL without a call descr must decline"
-    );
+    assert_unsupported(&inputs, "COND_CALL has no direct residual signature");
 }
 
 #[test]
@@ -14330,28 +14318,42 @@ fn unlowered_virtual_refs_and_errno_calls_decline() {
             vec![],
             std::rc::Rc::clone(&arena),
         );
-        assert!(matches!(
-            codegen::build_wasm_module(&inputs),
-            Err(majit_backend::BackendError::Unsupported(_))
-        ));
+        assert_unsupported(&inputs, &format!("{opcode:?}"));
     }
-    for save_err in [OpRef::const_int(1), OpRef::input_arg_int(0)] {
+    for (save_err, reason) in [
+        (OpRef::const_int(1), "save_err needs the errno helpers"),
+        (OpRef::input_arg_int(0), "save_err is not a constant"),
+    ] {
         let call = make_op(
             OpCode::CallReleaseGilI,
             &[save_err, OpRef::const_int(0x22)],
             OpRef::int_op(1),
             &arena,
         );
+        call.setdescr(std::sync::Arc::new(majit_ir::descr::SimpleCallDescr::new(
+            0x5100_0000,
+            vec![],
+            Type::Int,
+            true,
+            8,
+            EffectInfo::default(),
+        )));
         let inputs = inline_region_inputs(
             &[InputArg::from_type_rc(Type::Int, 0)],
             vec![call, Op::new(OpCode::Finish, &[rb(OpRef::int_op(1))])],
             vec![],
             std::rc::Rc::clone(&arena),
         );
-        assert!(matches!(
-            codegen::build_wasm_module(&inputs),
-            Err(majit_backend::BackendError::Unsupported(_))
-        ));
+        assert_unsupported(&inputs, reason);
+    }
+}
+
+fn assert_unsupported(inputs: &codegen::ModuleBuildInputs, reason: &str) {
+    match codegen::build_wasm_module(inputs) {
+        Err(majit_backend::BackendError::Unsupported(message)) => {
+            assert!(message.contains(reason), "{message}")
+        }
+        other => panic!("expected a decline with {reason:?}, got {:?}", other.err()),
     }
 }
 
@@ -16039,20 +16041,6 @@ fn call_malloc_nursery_site_home_store_is_overflow_arm_only() {
     );
 }
 
-#[test]
-fn inline_nursery_new_does_not_fill_payload() {
-    let arena = CompileArena::new();
-    let inputs = nursery_new_inputs(vec![plain_new(1, 53, &arena), finish_int_arg0(&arena)], 53);
-    let (bytes, _, _, _) =
-        codegen::build_wasm_module(&inputs).expect("wasm codegen should succeed");
-    validate_wasm(&bytes);
-    assert_eq!(
-        memory_fill_count(&bytes),
-        0,
-        "inline New must not memory.fill; rewrite only NULLs leftover GC fields"
-    );
-}
-
 fn vtable_new(result: u32, type_id: u32, arena: &CompileArena) -> Op {
     use majit_ir::descr::SimpleSizeDescr;
     use std::sync::Arc;
@@ -17085,26 +17073,6 @@ fn with_table_sig(addr: i64, encoded: Option<i64>, body: impl FnOnce()) {
         majit_backend_wasm::set_test_residual_target_sig(addr, encoded);
     }
     body();
-}
-
-/// `CallDescr.create_call_stub` / `emit_raw_call` call through the descr
-/// FUNC. Wasm `call_indirect` uses the table slot's real FUNC, so an
-/// i32-narrowed twin is a different type and the emitter wraps each
-/// argument. Encoding 0 (no table type) is the `jit_call_host` case:
-/// multi-value / sret, or an import outside the guest table.
-#[test]
-fn i32_table_type_is_not_the_calldescr_word() {
-    use majit_backend_wasm::{FuncSigVal, WasmSig};
-    let descr = WasmSig {
-        params: vec![FuncSigVal::I64, FuncSigVal::I64],
-        result: Some(FuncSigVal::I64),
-    };
-    let twin = WasmSig {
-        params: vec![FuncSigVal::I32, FuncSigVal::I32],
-        result: Some(FuncSigVal::I32),
-    };
-    assert_eq!(descr, descr);
-    assert_ne!(twin, descr);
 }
 
 /// `descr.py CallDescr.create_call_stub` / `callbuilder.py load_result`:

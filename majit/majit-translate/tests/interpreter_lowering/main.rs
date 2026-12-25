@@ -37,5 +37,6 @@ mod tuple_items_not_host_vec;
 mod typed_byte_pointer_cast;
 mod unicode_error_codewriter;
 mod unroll_safe_inventory;
+mod unwind_cleanup;
 mod vable_array_len;
 mod w_set_items_lower;

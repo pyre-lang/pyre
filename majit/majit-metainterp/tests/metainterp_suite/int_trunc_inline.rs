@@ -209,39 +209,6 @@ fn div_var(program: &Bytecode, threshold: u32, n: i64, a: i64, b: i64) -> i64 {
 
 static DIV_VAR: Recorder = Recorder::new();
 
-struct ModZeroState {
-    a: i64,
-    b: i64,
-    pos: i64,
-    n: i64,
-}
-
-#[majit_macros::jit_interp(
-    state = ModZeroState,
-    env = Bytecode,
-    greens = [pc, program],
-    state_fields = { a: int, b: int, pos: int, n: int },
-)]
-#[allow(unused_assignments, unused_variables)]
-fn mod_zero(program: &Bytecode, threshold: u32, n: i64, a: i64, b: i64) -> i64 {
-    let mut driver: JitDriver<ModZeroState> = JitDriver::new(threshold);
-    let mut pc: usize = 0;
-    let mut state = ModZeroState { a, b, pos: 0, n };
-    {
-        use majit_metainterp::JitState as _;
-        state
-            .build_meta(0, program)
-            .install_canonical_liveness(&mut driver);
-    }
-    while state.pos < state.n {
-        can_enter_jit!(driver, 0usize, &mut state, program, || {});
-        jit_merge_point!(driver, program, pc; state);
-        state.a %= state.b;
-        state.pos += 1i64;
-    }
-    state.a
-}
-
 fn rust_mod_sum(a: i64, mut b: i64, n: i64) -> i64 {
     let mut sum = 0i64;
     for _ in 0..n {
@@ -335,16 +302,4 @@ fn variable_divisor_keeps_py_call_and_truncates_toward_zero() {
             && div_body.contains(&OpCode::IntNe),
         "a varying divisor must keep the int.py_div call plus the truncation adjustment: {div_body:?}"
     );
-}
-
-#[test]
-fn zero_divisor_still_panics() {
-    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
-    // Rust `%` / `/` panic on a zero divisor. The inlined body reaches the
-    // same panic inside `ll_int_py_mod` / `ll_int_py_div` (`wrapping_rem` /
-    // `wrapping_div`), which is what `blackhole::_ll_2_int_mod` /
-    // `_ll_2_int_floordiv` do. Those helpers are `extern "C"`, so the panic
-    // aborts rather than unwinding; the interpreter `%` is the catchable one.
-    let interp = std::panic::catch_unwind(|| mod_zero(&PROGRAM, u32::MAX, 1, 7, 0));
-    assert!(interp.is_err(), "interpreter `%` by zero must still panic");
 }

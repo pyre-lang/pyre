@@ -2192,6 +2192,7 @@ fn a_switch_with_a_known_table_does_not_leak_its_state_to_every_start() {
         "pc 11 is no arm and no fallthrough"
     );
     assert_eq!(known.blocker_effect_free, None);
+    assert!(!known.body_not_walked);
 
     let widened =
         super::inline_call::summarize_body_blockers(&code, 1, &[real, symbolic], |_| None);
@@ -2384,6 +2385,7 @@ fn a_handler_protecting_an_earlier_call_is_not_a_later_resume_blocker() {
     // `bhimpl_catch_exception` is a no-op; the completed call is not a
     // remaining-body raising predecessor.
     assert_eq!(resume_at_catch.blocker_after_effect, None);
+    assert!(!resume_at_catch.body_not_walked);
 }
 
 /// Resume on the trailing `live/` after a residual call
@@ -2414,6 +2416,7 @@ fn a_resume_on_the_trailing_live_skips_the_completed_call_handler() {
     );
     assert_eq!(resume.blocker_after_effect, None);
     assert_eq!(resume.blocker_effect_free, None);
+    assert!(!resume.body_not_walked);
 }
 
 /// Must-execute resume at the trailing live of a call that a back edge
@@ -2650,7 +2653,7 @@ fn a_handler_abort_is_not_a_later_resume_blocker() {
         &[0x1234_5678],
         |_| None,
     );
-    assert!(!resume_after.has_reachable_abort || resume_after.blocker_effect_free.is_none());
+    assert!(!resume_after.body_not_walked);
     assert_eq!(resume_after.blocker_effect_free, None);
     assert_eq!(resume_after.blocker_after_effect, None);
 
@@ -2658,6 +2661,7 @@ fn a_handler_abort_is_not_a_later_resume_blocker() {
         super::inline_call::summarize_body_blockers_resume(6, &code, 1, &[0x1234_5678], |_| None);
     assert_eq!(resume_at_catch.blocker_after_effect, None);
     assert_eq!(resume_at_catch.blocker_effect_free, None);
+    assert!(!resume_at_catch.body_not_walked);
 }
 
 /// `GUARD_NOT_FORCED` resumes at the live-after the residual (`blackhole.py`
@@ -3186,6 +3190,7 @@ fn a_callable_callees_reachable_abort_is_not_a_resume_blocker() {
     );
     assert_eq!(resume.blocker_effect_free, None);
     assert_eq!(resume.blocker_after_effect, None);
+    assert!(!resume.body_not_walked);
 }
 
 /// A paused caller resumes after its inline call (`_resume_mainloop`), so
@@ -3619,19 +3624,14 @@ fn list_type_call_resume_levels_do_not_reach_a_blocker() {
     let _test_gil = crate::TestGilGuard::acquire();
     let _ = crate::jitcode_runtime::all_jitcodes();
     crate::jitcode_runtime::install_global_build_descr_pool();
-    if let (Some(index), Some(resume_pc)) = (
-        crate::ctor_continuation::jitcode_index(),
-        crate::ctor_continuation::resume_pc(),
-    ) {
-        assert!(
-            !super::inline_call::helper_resume_reaches_blocker(index as usize, resume_pc, None),
-            "descr_call_tail resume must not treat bh_check_init_returned_none as a blocker",
-        );
-    }
+    let index = crate::ctor_continuation::jitcode_index().expect("the tail builds");
+    let resume_pc = crate::ctor_continuation::resume_pc().expect("the tail builds");
+    assert!(
+        !super::inline_call::helper_resume_reaches_blocker(index as usize, resume_pc, None),
+        "descr_call_tail resume must not treat bh_check_init_returned_none as a blocker",
+    );
 
-    let Some(wrap) = named_jitcode("__majit_wrap_list_descr_init") else {
-        return;
-    };
+    let wrap = named_jitcode("__majit_wrap_list_descr_init").expect("list.__init__ wrapper");
     let ops: Vec<_> = crate::jitcode_runtime::decoded_ops(&wrap.code).collect();
     let call = ops
         .iter()
@@ -3915,6 +3915,7 @@ fn an_unresolved_funcbox_is_not_a_resume_blocker() {
 
     let resume = super::inline_call::summarize_body_blockers_resume(0, &code, 1, &[real], |_| None);
     assert_eq!(resume.blocker_effect_free, None);
+    assert!(!whole.body_not_walked && !resume.body_not_walked);
     assert_eq!(resume.blocker_after_effect, None);
 }
 
@@ -3976,6 +3977,7 @@ fn overwriting_a_symbolic_funcbox_clears_the_maybe_flag() {
             None
         });
     assert_eq!(resume.blocker_effect_free, None);
+    assert!(!whole.body_not_walked && !resume.body_not_walked);
 }
 
 /// `conditional_call_ir_v` is a blackhole call form: a symbolic funcbox is a
@@ -4004,6 +4006,7 @@ fn a_false_conditional_call_skips_the_funcbox_check() {
     let resume =
         super::inline_call::summarize_body_blockers_resume(0, &code, 0, &[0, symbolic], |_| None);
     assert_eq!(resume.blocker_effect_free, None);
+    assert!(!whole.body_not_walked && !resume.body_not_walked);
 }
 
 /// `bhimpl_conditional_call_value_ir_i` does not call when the value is
@@ -4020,6 +4023,7 @@ fn a_nonzero_conditional_call_value_skips_the_funcbox_check() {
     let resume =
         super::inline_call::summarize_body_blockers_resume(0, &code, 0, &[1, symbolic], |_| None);
     assert_eq!(resume.blocker_effect_free, None);
+    assert!(!whole.body_not_walked && !resume.body_not_walked);
 }
 
 /// `bhimpl_conditional_call_value_ir_i` calls when the value is zero, so a
@@ -6583,6 +6587,30 @@ fn parentless_populated_callee_does_not_publish_a_lone_resume_frame() {
         Err(DispatchError::GuardResumeCoordinateUnavailable { pc: 0 }),
         "a callee-only image would make frames[0] disagree between the two resume decoders",
     );
+    // The same callee under a paused caller has a whole chain to publish.
+    let jitcode_index = unsafe { (*installed).index } as u32;
+    let parent = InlineParentFrame {
+        jitcode_index,
+        call_jitcode_pc: None,
+        helper_entry_call_pc: None,
+        resume_pc: Some(0),
+        call_stack_overrides: Vec::new(),
+        blackhole: None,
+        resume_coord: ParentResumeCoord::Backxlat(0),
+        resume_marker_jit_pc: Some(0),
+        boxes: Vec::new(),
+        registers_r: None,
+        registers_i: None,
+        registers_f: None,
+        frame_state: None,
+        caller_py_pc: None,
+        result_slot: CallResultSlot::Unknown,
+    };
+    session.borrow_mut().framestack.last_mut().unwrap().parents = vec![parent];
+    assert_eq!(
+        super::resume_snapshot::walker_capture_snapshot_for_last_guard(&mut wc, 0),
+        Ok(()),
+    );
     // Keep the pointer live through the call; PyCode itself is intentionally
     // permanent, matching the production `w_code_new` ownership contract.
     std::hint::black_box(&mut snapshot_sym);
@@ -8306,20 +8334,6 @@ fn callee_prologue_trace_too_long_aborts_at_call_entry() {
             resume_pc, 0,
             "dest is not written; enclosing CALL latches at the CALL entry"
         );
-        let _ = latch_abort_blackhole(wc, resume_pc, "mod2730-too-long");
-        let names = latched_multi_frame_names();
-        assert!(
-            !names.iter().any(|name| name == &call_trace_name),
-            "enclosing CALL-entry image must not adopt the helper: {names:?}"
-        );
-        if let Some((_origin, frames)) = latched_multi_frame_view() {
-            let innermost = frames.last().expect("latched image has a frame");
-            assert_ne!(
-                innermost.0, call_trace_name,
-                "innermost frame is the Python caller, not call_trace"
-            );
-            assert_eq!(innermost.1, 0, "innermost pc is the CALL entry: {frames:?}");
-        }
         reset_single_frame_blackhole();
         fbw_store_journal_reset();
     });
@@ -11354,128 +11368,6 @@ fn null_live_vable_slot_reads_null_not_the_shadow() {
 }
 
 #[test]
-#[ignore = "T3 audit probe — dumps runtime opnames + walker-handled set + \
-                per-opname JitCode hit count. Run with \
-                `cargo test -p pyre-jit-trace --features dynasm --lib \
-                t3_audit_opname_gap_inventory -- --ignored --nocapture` to \
-                produce a project memory entry; not a permanent test."]
-fn t3_audit_opname_gap_inventory() {
-    use crate::jitcode_runtime::{all_jitcodes, insns_byte_to_opname, insns_opname_to_byte};
-
-    // 1) Runtime opnames (pyre's actual codewriter emission set).
-    let runtime_names: std::collections::BTreeSet<String> =
-        insns_opname_to_byte().keys().cloned().collect();
-
-    // 2) Walker-handled opnames — parsed from the embedded `handle`
-    // function's string literals.  Source-of-truth scan against
-    // the files themselves so this probe stays accurate as handlers
-    // land/leave.  `arith.rs` carries the `regular_record_table!` arms
-    // (the `int_*` / `float_*` / `ptr_*` families) as opname literals, and
-    // `residual_call.rs` carries the residual-call body match arms, so both
-    // are scanned alongside `mod.rs`.
-    let source = concat!(
-        include_str!("mod.rs"),
-        "\n",
-        include_str!("arith.rs"),
-        "\n",
-        include_str!("residual_call.rs"),
-    );
-    let mut handled: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    // Heuristic: scan the literal patterns that appear ONLY in
-    // dispatch arms of `handle()` — they look like
-    // `"<opname>/[argcodes]" => ...`.  Filter to entries that are
-    // also in the runtime table to drop test-fixture literals.
-    // An arm may list several keys on one line (`"a/i" | "b/c" => ...`),
-    // so every literal on the line counts, not just the leading one —
-    // reading only the first silently under-reports the handled set.
-    for line in source.lines() {
-        let trimmed = line.trim_start();
-        if !trimmed.starts_with('"') {
-            continue;
-        }
-        for (idx, key) in trimmed.split('"').enumerate() {
-            // Odd indices are the quoted spans; even ones are the
-            // separators between them.
-            if idx % 2 == 0 {
-                continue;
-            }
-            // Must contain '/' (separates opname from argcodes); skip
-            // anything that doesn't look like an opname/argcodes literal.
-            if !key.contains('/') {
-                continue;
-            }
-            if runtime_names.contains(key) {
-                handled.insert(key.to_string());
-            }
-        }
-    }
-
-    let unhandled: Vec<&String> = runtime_names.difference(&handled).collect();
-
-    // 3) Per-opname JitCode hit count — for each unhandled opname,
-    // count how many JitCodes contain its opcode byte.  Higher
-    // counts = higher likelihood of blocking the next opcode
-    // entering the shadow allow-list.
-    let opname_to_byte = insns_opname_to_byte();
-    let byte_to_opname = insns_byte_to_opname();
-    let all_jcs = all_jitcodes();
-
-    // For accurate counts the byte must be at a true OP position,
-    // not an operand position.  We need to walk each JitCode using
-    // `decoded_ops` to enumerate true op bytes.
-    let mut hit_counts: std::collections::BTreeMap<String, usize> =
-        std::collections::BTreeMap::new();
-    for jc in all_jcs {
-        for op in crate::jitcode_runtime::decoded_ops(&jc.code) {
-            let key = op.key;
-            if handled.contains(key) {
-                continue;
-            }
-            *hit_counts.entry(key.to_string()).or_insert(0) += 1;
-        }
-    }
-
-    eprintln!();
-    eprintln!("=== T3 AUDIT: runtime opnames ===");
-    eprintln!("total runtime opnames: {}", runtime_names.len());
-    eprintln!("walker-handled opnames: {}", handled.len());
-    eprintln!("unhandled opnames: {}", unhandled.len());
-
-    eprintln!();
-    eprintln!("=== T3 AUDIT: unhandled opnames ranked by JitCode hit count ===");
-    let mut ranked: Vec<(String, usize)> = hit_counts.into_iter().collect();
-    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    for (name, count) in &ranked {
-        let byte = opname_to_byte
-            .get(name)
-            .map(|b| format!("0x{b:02x}"))
-            .unwrap_or_else(|| "?".to_string());
-        eprintln!("  {count:>5}  {byte}  {name}");
-    }
-
-    eprintln!();
-    eprintln!("=== T3 AUDIT: unhandled opnames with ZERO JitCode hits ===");
-    for name in &unhandled {
-        if !ranked.iter().any(|(n, _)| n == *name) {
-            let byte = opname_to_byte
-                .get(*name)
-                .map(|b| format!("0x{b:02x}"))
-                .unwrap_or_else(|| "?".to_string());
-            eprintln!("  {byte}  {name}");
-        }
-    }
-
-    eprintln!();
-    eprintln!("=== T3 AUDIT: walker-handled opnames (for cross-check) ===");
-    for name in &handled {
-        eprintln!("  {name}");
-    }
-
-    // Sanity: byte_to_opname must invert opname_to_byte.
-    assert_eq!(byte_to_opname.len(), opname_to_byte.len());
-}
-
-#[test]
 fn regular_record_table_is_the_sole_dispatcher() {
     let _test_gil = crate::TestGilGuard::acquire();
     // The `regular_record_table!` macro (arith.rs) owns dispatch for the
@@ -12229,6 +12121,11 @@ fn portal_helper_call_result_does_not_number_a_call_entry_section() {
                 entry_trace_index: 0,
                 live: None,
             });
+            // The same caller admits a helper that has not run yet.
+            assert!(matches!(
+                helper_subwalk_level(wc, 0, HelperReturn::CalleePrologue),
+                Ok(None)
+            ));
             match helper_subwalk_level(wc, 0, HelperReturn::CallResult) {
                 Err(e) => assert!(
                     matches!(e, InlineCallerFrameDecline::Unavailable),
@@ -13941,16 +13838,6 @@ fn jit_force_quasi_immutable_id_declines_unobserved_mutate_value() {
         }
         other => panic!("expected ForceQuasiImmutableValueNotConcrete, got {other:?}"),
     }
-}
-
-/// Production-like `sub_jitcode_lookup` that resolves `idx` against
-/// `crate::jitcode_runtime::all_jitcodes()`. Used by the end-to-end
-/// helper acceptance tests (`walk_return_value_helper_*`,
-/// `walk_pop_top_helper_*`) so the walker can recurse into real
-/// callee bodies. Delegates to the production
-/// [`super::sub_jitcode_body_by_index`].
-fn production_sub_jitcodes(idx: usize) -> Option<SubJitCodeBody> {
-    super::sub_jitcode_body_by_index(idx)
 }
 
 #[test]
@@ -16834,10 +16721,10 @@ fn descr_get_tb_lineno_is_the_pypy_leaf() {
         ops.iter().any(|op| *op == "inline_call_ir_i"),
         "{path} must look inside offset2lineno; ops={ops:?}"
     );
+    let calls = jitcode_named_calls(&getter.code);
     assert!(
-        !ops.iter()
-            .any(|op| op.contains("call_may_force") || op.contains("getattr")),
-        "{path} must not force through getattr; ops={ops:?}"
+        !calls.iter().any(|(op, _)| op.starts_with("residual_call")),
+        "{path} must residualise nothing itself; calls={calls:?}"
     );
     let addr2line_path = "pyre_interpreter::pycode::w_code_addr2line";
     let addr2line = crate::jitcode_runtime::pathed_jitcode(addr2line_path)
@@ -16866,10 +16753,17 @@ fn descr_get_f_back_is_the_pypy_leaf() {
         !getter.code.is_empty(),
         "{path} must carry assembled bytecode; ops={ops:?}"
     );
+    let calls = jitcode_named_calls(&getter.code);
     assert!(
-        !ops.iter()
-            .any(|op| op.contains("call_may_force") || op.contains("getattr")),
-        "{path} must not force through getattr; ops={ops:?}"
+        !calls.iter().any(|(op, _)| op.starts_with("residual_call")),
+        "{path} must residualise nothing itself; calls={calls:?}"
+    );
+    assert!(
+        calls.iter().any(|(op, callee)| {
+            op.starts_with("inline_call")
+                && (callee.contains("fget_f_back") || callee.contains("getnextframe_nohidden"))
+        }),
+        "{path} must look inside getnextframe_nohidden; calls={calls:?}"
     );
 }
 
@@ -17349,7 +17243,7 @@ fn generator_and_memoryview_constructor_jitcodes_are_new_with_vtable() {
 }
 
 #[test]
-fn simplequeue_put_jitcode_has_no_getsubstruct_on_the_queue() {
+fn simplequeue_put_residualises_its_leaves_on_the_queue_itself() {
     // `rthread.py` `Lock.acquire` is ordinary RPython that calls
     // `c_thread_acquirelock(self._lock, ...)`: the external leaf takes
     // the lock handle, the caller does no address arithmetic on a GC
@@ -17359,13 +17253,9 @@ fn simplequeue_put_jitcode_has_no_getsubstruct_on_the_queue() {
     let jc = crate::jitcode_runtime::pathed_jitcode(name)
         .or_else(|| crate::jitcode_runtime::named_jitcode("simplequeue_put"))
         .expect("simplequeue_put must be a discovered jitcode");
-    let _body = jc
-        .try_body()
-        .expect("simplequeue_put body must be assembled");
     let ops: Vec<&str> = crate::jitcode_runtime::decoded_ops(&jc.code)
         .map(|op| op.opname)
         .collect();
-    eprintln!("{name} {} ops: {ops:?}", ops.len());
     let relocs: Vec<&str> = jc
         .reloc_consts_i
         .iter()
@@ -17374,11 +17264,6 @@ fn simplequeue_put_jitcode_has_no_getsubstruct_on_the_queue() {
             _ => None,
         })
         .collect();
-    eprintln!("{name} residual fnaddrs: {relocs:?}");
-    assert!(
-        !ops.iter().any(|op| op.contains("getsubstruct")),
-        "{name} must not emit getsubstruct; ops={ops:?}"
-    );
     assert!(
         !ops.iter().any(|op| *op == "int_add"),
         "{name} must not int_add a field offset onto the queue object; ops={ops:?}"
@@ -17418,10 +17303,6 @@ fn simplequeue_put_jitcode_has_no_getsubstruct_on_the_queue() {
         };
         let classes = call.arg_classes();
         let can_collect = call.get_extra_info().check_can_collect();
-        eprintln!(
-            "{name} {} arg_classes={classes} can_collect={can_collect}",
-            op.opname
-        );
         // `queue_push_back(queue, base: usize)` is `'r'` + `'i'`.
         if classes.contains('r') && classes.contains('i') && can_collect {
             push_back_can_collect = true;
@@ -18551,19 +18432,20 @@ fn pyerror_from_exc_object_remaining_body_is_runnable() {
         .filter(|op| op.opname == "live")
         .map(|op| op.pc)
         .collect();
-    let kind_call = ops.iter().find(|op| op.opname.starts_with("inline_call"));
-    let kind_live = kind_call.and_then(|call| {
-        ops.iter()
-            .find(|op| op.opname == "live" && op.pc >= call.next_pc)
-            .map(|op| op.pc)
-    });
+    let kind_call = ops
+        .iter()
+        .find(|op| op.opname.starts_with("inline_call"))
+        .expect("the inline_call of kind_from_exc");
+    let kind_live = lives
+        .iter()
+        .copied()
+        .find(|pc| *pc >= kind_call.next_pc)
+        .expect("a live marker after kind_from_exc");
     let dump = format!(
         "fnaddr={fnaddr:#x} native={native} descrs={} ops={ops_s:?} calls={calls:?} lives={lives:?} kind_live={kind_live:?} entry={} after_kind={}",
         payload.jitcode.exec.descrs.len(),
         helper_resume_scan_dump(index, 0),
-        kind_live
-            .map(|pc| helper_resume_scan_dump(index, pc))
-            .unwrap_or_else(|| "none".into()),
+        helper_resume_scan_dump(index, kind_live),
     );
     assert!(
         native
@@ -18571,16 +18453,14 @@ fn pyerror_from_exc_object_remaining_body_is_runnable() {
                 && !helper_resume_success_remaining_reaches_blocker(index, 0, None),
         "pyerror_from_exc_object remaining body must stay numbered; {dump}"
     );
-    if let Some(pc) = kind_live {
-        assert!(
-            !helper_resume_success_remaining_reaches_blocker(index, pc, None),
-            "pyerror_from_exc_object remaining body after kind_from_exc live pc={pc} must stay numbered; {dump}"
-        );
-        assert!(
-            !helper_resume_reaches_blocker(index, pc, None),
-            "pyerror_from_exc_object cfg remaining body after kind_from_exc live pc={pc} must stay numbered; {dump}"
-        );
-    }
+    assert!(
+        !helper_resume_success_remaining_reaches_blocker(index, kind_live, None),
+        "the remaining body after kind_from_exc must stay numbered; {dump}"
+    );
+    assert!(
+        !helper_resume_reaches_blocker(index, kind_live, None),
+        "the cfg remaining body after kind_from_exc must stay numbered; {dump}"
+    );
 }
 
 /// Production FBW remaining-body of `zip_two_tuple_next` from the
@@ -19425,33 +19305,6 @@ fn append_journal_rollback_rewinds_object_length() {
 /// `as_jitcode_descr()` cast exercises production code, not a
 /// test-local duplicate.
 use crate::descr::make_jitcode_descr;
-
-/// Build a `descr_refs` pool of length `pool_len` where the slot at
-/// each `BhDescr::JitCode` index in `crate::jitcode_runtime::all_descrs()`
-/// holds a `TestJitCodeDescr` carrying that descr's `jitcode_index`,
-/// and every other slot holds a `make_fail_descr` placeholder.
-/// Lets acceptance tests resolve `inline_call_*` descr indices
-/// without standing up the full BhDescr → trait Descr adapter
-/// pipeline.
-fn descr_pool_with_jitcode_adapters(pool_len: usize) -> Vec<DescrRef> {
-    let all_bh = crate::jitcode_runtime::all_descrs();
-    (0..pool_len)
-        .map(|i| match all_bh.get(i) {
-            Some(majit_jitcode::jitcode::BhDescr::JitCode { jitcode_index, .. }) => {
-                make_jitcode_descr(*jitcode_index)
-            }
-            // Residual calls surfaced during inline_call recursion (e.g.
-            // the arm bodies' helper calls) resolve their descr through
-            // `as_call_descr()`. Build a real CallDescr for `BhDescr::Call`
-            // entries, mirroring production (`descr.rs make_call_descr_from_bh`),
-            // so the walk does not surface ResidualCallDescrNotCallDescr.
-            Some(majit_jitcode::jitcode::BhDescr::Call { calldescr }) => {
-                crate::descr::make_call_descr_from_bh(calldescr)
-            }
-            _ => make_fail_descr(1 + i),
-        })
-        .collect()
-}
 
 #[test]
 fn inline_call_recursion_writes_subreturn_into_caller_dst_register() {
@@ -27381,10 +27234,12 @@ fn jit_force_virtual_wrong_arity_fails_loud() {
     });
     #[cfg(debug_assertions)]
     {
-        assert!(
-            std::panic::catch_unwind(call).is_err(),
-            "arity != 2 must debug_assert, not fall through to CALL_MAY_FORCE"
+        let panic = std::panic::catch_unwind(call).expect_err("a debug assertion");
+        let text = panic.downcast_ref::<String>().map_or_else(
+            || panic.downcast_ref::<&str>().copied().unwrap_or_default(),
+            String::as_str,
         );
+        assert!(text.contains("expects exactly 2 args"), "{text}");
     }
     #[cfg(not(debug_assertions))]
     {
@@ -27454,10 +27309,12 @@ fn jit_force_virtual_missing_standard_box_fails_loud() {
     });
     #[cfg(debug_assertions)]
     {
-        assert!(
-            std::panic::catch_unwind(call).is_err(),
-            "missing virtualizable_boxes[-1] must debug_assert"
+        let panic = std::panic::catch_unwind(call).expect_err("a debug assertion");
+        let text = panic.downcast_ref::<String>().map_or_else(
+            || panic.downcast_ref::<&str>().copied().unwrap_or_default(),
+            String::as_str,
         );
+        assert!(text.contains("virtualizable_boxes[-1]"), "{text}");
     }
     #[cfg(not(debug_assertions))]
     {
@@ -29367,217 +29224,6 @@ fn residual_call_r_r_with_out_of_range_arg_register_surfaces_typed_error() {
             bank: "r",
         },
     );
-}
-
-#[test]
-#[ignore = "end-to-end walk of the execute_return_value helper reaches a goto_if_not whose value is symbolic in this unit setup (GotoIfNotValueNotConcrete { value: IntOp }); the walker needs concrete register values to decide the branch. Residual-call descrs now resolve (descr_pool_with_jitcode_adapters builds CallDescrs for BhDescr::Call); the remaining gap is a concrete-execution harness for the full helper body."]
-fn walk_return_value_helper_terminates_at_first_ref_return() {
-    let _test_gil = crate::TestGilGuard::acquire();
-    // Acceptance: walk the ordinary `execute_return_value` JitCode
-    // discovered through the portal closure end-to-end.
-    // Layout (cranelift build):
-    //
-    //   pc=0..6   inline_call_r_r / dR>r  (recurse → SubReturn → caller dst write → Continue)
-    //   pc=6..9   live /                  (continue)
-    //   pc=9..11  ref_return / r          (terminate — top-level outermost)
-    //   pc=11..18 (raise + ref_return tail, dead on this path)
-    //
-    // The helper's `inline_call_r_r` now recurses into the callee
-    // jitcode via `production_sub_jitcodes` and
-    // `descr_pool_with_jitcode_adapters`. The callee's
-    // own `ref_return/r` surfaces as `SubReturn`; the caller writes
-    // its dst register with that result and continues. The
-    // caller's own `ref_return/r` at pc=9..11 then stashes the
-    // outermost finish payload.
-    let jc = named_jitcode("execute_return_value")
-        .expect("execute_return_value must resolve through the portal closure");
-    let mut tc = fresh_trace_ctx();
-    // 256 distinct OpRefs (one per possible 1-byte register
-    // index). `inline_call_r_r`'s recursion overwrites the dst
-    // slot with the callee's `SubReturn` value, so the
-    // post-recursion `ref_return/r` reads the *recorded* OpRef
-    // from the sub-walk, not a `regs_r` constant. The assertion
-    // therefore checks the recorded Finish's args against the
-    // post-recursion register state, not a precomputed constant.
-    let regs_r = distinct_const_refs(&mut tc, 256);
-    let regs_i = distinct_const_refs(&mut tc, 256);
-    let pool_len = crate::jitcode_runtime::all_descrs().len();
-    let descr_pool = descr_pool_with_jitcode_adapters(pool_len);
-    let ops_before = tc.num_ops();
-    fbw_finish_payload_reset();
-    let session = std::cell::RefCell::new(WalkSession::default());
-    let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
-        registers_r: &RegisterBank::new(regs_r.iter().copied()),
-        registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &production_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
-    };
-    let (outcome, end_pc) =
-        walk(&jc.code, 0, &mut wc).expect("ReturnValue helper must walk to a terminator");
-    assert!(
-        matches!(outcome, DispatchOutcome::Terminate { .. }),
-        "top-level walk must end on Terminate",
-    );
-    assert!(
-        end_pc <= jc.code.len(),
-        "walker must not run past the helper body \
-             (end_pc={end_pc}, code.len()={})",
-        jc.code.len(),
-    );
-    assert_eq!(
-        end_pc, 11,
-        "ReturnValue helper walker must terminate at outermost `ref_return/r` (pc=9..11)",
-    );
-    drop(wc);
-    assert!(
-        tc.num_ops() > ops_before,
-        "the callee sub-walk must have contributed at least one op",
-    );
-    // The outermost `ref_return/r` records no FINISH itself: it stashes the
-    // payload for `full_body_walk_trace`, which builds the portal-exit FINISH.
-    // Sub-walks stash nothing (they surface `SubReturn`), so exactly one
-    // payload — the caller's — is pending.
-    assert_eq!(
-        finish_payload_of(&outcome).map(|(_, ty)| ty),
-        Some(Type::Ref),
-        "outermost ref_return must stash a Type::Ref finish payload",
-    );
-}
-
-#[test]
-#[ignore = "end-to-end walk of the execute_pop_top helper reaches a goto_if_not \
-        whose value is symbolic in this unit setup (GotoIfNotValueNotConcrete); \
-        the walker needs concrete register values to decide the branch. \
-        Residual-call descrs now resolve (descr_pool_with_jitcode_adapters \
-        builds CallDescrs for BhDescr::Call); the remaining gap is a \
-        concrete-execution harness for the full helper body. Bench traces never \
-        reach a PopTop opcode at JIT record time, so production is \
-        unaffected."]
-fn walk_pop_top_helper_terminates_with_recorded_ops() {
-    // Acceptance skeleton: walk the entire `execute_pop_top` helper
-    // JitCode. The helper body is 25 bytes / 9 ops after the
-    // jtransform `Ok` / `Err` / `Some` identity rewrite stripped
-    // the trailing `int_copy + residual_call_r_r/iRd>r` wrapper
-    // for the `Ok(StepResult::Continue)` return value
-    // (`majit/majit-translate/src/codewriter/jtransform.rs
-    //  ::rewrite_op_direct_call`).  The current sequence is:
-    //
-    //     inline_call_r_r/dR>r ; live/ ; catch_exception/L ;
-    //     goto/L ; reraise/ ; ref_return/r ; live/ ;
-    //     raise/r ; ref_return/r
-    //
-    // Every outer opname has a handler in this module.  The
-    // remaining gap lives two levels deeper: PopTop's
-    // `inline_call_r_r/dR>r` recurses into the `pop_top` callee
-    // which itself recurses into a body whose first byte is
-    // `getfield_vable_i/rd>i` — currently surfaced as
-    // `UnsupportedOpname` by the walker.  Unignoring this test
-    // requires landing the vable-aware getfield handlers (Phase
-    // D-3 MIFrame integration).
-    let jc = named_jitcode("execute_pop_top")
-        .expect("execute_pop_top must resolve through the portal closure");
-    let mut tc = fresh_trace_ctx();
-    // Generously sized banks so any byte the codewriter emits is
-    // in-range. 256 is the maximum register index a 1-byte slot
-    // can address.
-    let regs_r = distinct_const_refs(&mut tc, 256);
-    let regs_i = distinct_const_refs(&mut tc, 256);
-    // Descr pool: slot at each `BhDescr::JitCode` index in
-    // `all_descrs()` is wrapped in a `TestJitCodeDescr` adapter so
-    // `inline_call_r_r/dR>r` can resolve `as_jitcode_descr()`.
-    // Other slots default to `make_fail_descr`.
-    let pool_len = crate::jitcode_runtime::all_descrs().len();
-    let descr_pool = descr_pool_with_jitcode_adapters(pool_len);
-    done_descr_ref_for_tests();
-    let ops_before = tc.num_ops();
-    let session = std::cell::RefCell::new(WalkSession::default());
-    let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
-        registers_r: &RegisterBank::new(regs_r.iter().copied()),
-        registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &production_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
-    };
-    let (outcome, end_pc) =
-        walk(&jc.code, 0, &mut wc).expect("PopTop helper must walk to a terminator");
-    // PopTop's `inline_call_r_r/dR>r` recurses into the
-    // codewriter-emitted callee jitcode (resolved via
-    // `production_sub_jitcodes`); on success the outermost
-    // `ref_return/r` lands a FINISH at top level.
-    assert!(
-        matches!(outcome, DispatchOutcome::Terminate { .. }),
-        "top-level PopTop walk must end on Terminate",
-    );
-    assert!(
-        end_pc <= jc.code.len(),
-        "walker must not run past the arm body \
-             (end_pc={end_pc}, code.len()={})",
-        jc.code.len(),
-    );
-    drop(wc);
-    let ops_after = tc.num_ops();
-    assert!(
-        ops_after > ops_before,
-        "PopTop walk must record at least one op (FINISH from \
-             ref_return at top level) — recorded {} → {}",
-        ops_before,
-        ops_after,
-    );
-    // No `residual_call_r_r/iRd>r` in the post-rewrite arm, so no
-    // CallR-descr identity check applies here.  If a future arm
-    // regrows the wrapper, restore the `as_call_descr().is_some()`
-    // + `Arc::ptr_eq(real_call_descr)` checks that lived here in
-    // the pre-`Ok` / `Err` / `Some` identity rewrite version of
-    // this fixture.
 }
 
 /// pyjitpl.py `_interpret` runs `blackhole_if_trace_too_long` after
@@ -33278,13 +32924,12 @@ fn helper_no_driver_inline_call_checks_after_dest_write() {
     let innermost_pc = latched
         .as_ref()
         .and_then(|(_, frames)| frames.last().map(|(_, pc)| *pc));
-    if let Some(pc) = innermost_pc {
-        assert_eq!(
-            pc, parent_next,
-            "finishframe must deliver the dest before the check; latch at CALL \
-             ({innermost_pc:?}) means the entry check ran before dest-write: {latched:?}"
-        );
-    }
+    assert_eq!(
+        innermost_pc,
+        Some(parent_next),
+        "finishframe must deliver the dest before the check; latch at CALL \
+         ({innermost_pc:?}) means the entry check ran before dest-write: {latched:?}"
+    );
     fbw_store_journal_reset();
     reset_single_frame_blackhole();
 }
@@ -33381,6 +33026,13 @@ fn helper_no_driver_builtin_wrapper_checks_after_dest_write() {
     let jitcode = helper_jitcode_arc(child_index).expect("installed wrapper jitcode must resolve");
     let parent_next = 8;
     let parent_code: [u8; 9] = [0; 9];
+    let parent_index = install_named_helper_jitcode(
+        "no_driver_wrapper_parent_helper",
+        parent_code.to_vec(),
+        [0_usize, parent_next],
+        1,
+        4,
+    );
     let op = DecodedOp {
         key: "inline_call_ir_r/dIR>r",
         opname: "inline_call_ir_r",
@@ -33419,7 +33071,7 @@ fn helper_no_driver_builtin_wrapper_checks_after_dest_write() {
         inline_callee_consts: None,
         fbw_mode: FbwWalkMode {
             transparent_helper_subwalk: true,
-            transparent_helper_jitcode_index: Some(child_index),
+            transparent_helper_jitcode_index: Some(parent_index),
             ..test_fbw_mode()
         },
         session: &session,
@@ -33483,13 +33135,12 @@ fn helper_no_driver_builtin_wrapper_checks_after_dest_write() {
     let innermost_pc = latched
         .as_ref()
         .and_then(|(_, frames)| frames.last().map(|(_, pc)| *pc));
-    if let Some(pc) = innermost_pc {
-        assert_eq!(
-            pc, parent_next,
-            "finishframe must deliver the dest before the check; latch at CALL \
-             ({innermost_pc:?}) means the entry check ran before dest-write: {latched:?}"
-        );
-    }
+    assert_eq!(
+        innermost_pc,
+        Some(parent_next),
+        "finishframe must deliver the dest before the check; latch at CALL \
+         ({innermost_pc:?}) means the entry check ran before dest-write: {latched:?}"
+    );
     fbw_store_journal_reset();
     reset_single_frame_blackhole();
 }
@@ -33660,51 +33311,33 @@ fn gateway_args_block(name: &str, item_concrete: ConcreteValue) -> Option<usize>
 /// `pin_roots_jit_abi` to publish.
 #[test]
 fn wrapper_gateway_array_executes_new_array_clear() {
-    const CHILD: &str = "PYRE_GATEWAY_ARRAY_TEST_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let out = std::process::Command::new(std::env::current_exe().expect("test executable"))
-            .args([
-                "--exact",
-                "jitcode_dispatch::tests::wrapper_gateway_array_executes_new_array_clear",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .output()
-            .expect("gateway-array child");
-        assert!(
-            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
-            "gateway-array child failed: {:?}\n{}\n{}",
-            out.status,
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
+    crate::run_in_child(|| {
+        assert!(!majit_gc::gc_allocator_installed());
+        assert!(!majit_gc::gc_owns_object_hook_installed());
+        let _guard = pyre_object::gc_hook::hook_test_guard();
+        pyre_object::gc_hook::register_gc_alloc_collecting_hook(gateway_array_alloc);
+        pyre_object::gc_hook::register_gc_owns_object_hook(gateway_array_alloc_is_owned);
+        let _clear = ClearGatewayArrayHooks;
+        let live = 0x1800usize;
+        let block = gateway_args_block(
+            "gateway_array_live_item",
+            ConcreteValue::Ref(live as pyre_object::PyObjectRef),
         );
-        return;
-    }
-    assert!(!majit_gc::gc_allocator_installed());
-    assert!(!majit_gc::gc_owns_object_hook_installed());
-    let _guard = pyre_object::gc_hook::hook_test_guard();
-    pyre_object::gc_hook::register_gc_alloc_collecting_hook(gateway_array_alloc);
-    pyre_object::gc_hook::register_gc_owns_object_hook(gateway_array_alloc_is_owned);
-    let _clear = ClearGatewayArrayHooks;
-    let live = 0x1800usize;
-    let block = gateway_args_block(
-        "gateway_array_live_item",
-        ConcreteValue::Ref(live as pyre_object::PyObjectRef),
-    );
-    let block = block.expect("opimpl_new_array_clear stamps the gateway array");
-    let items = pyre_object::gc_roots::gcarray_ref_items(
-        block as *const pyre_object::object_array::GcTypedArray,
-    );
-    assert_eq!(items.len(), 1, "gateway array length is the operand count");
-    assert_eq!(
-        items[0] as usize, live,
-        "execute_setarrayitem_gc stores the live operand pin_roots reads"
-    );
-    let absent = gateway_args_block("gateway_array_unstamped_item", ConcreteValue::Null);
-    assert!(
-        absent.is_none(),
-        "an operand with no Box.value must not pin a null-filled block"
-    );
+        let block = block.expect("opimpl_new_array_clear stamps the gateway array");
+        let items = pyre_object::gc_roots::gcarray_ref_items(
+            block as *const pyre_object::object_array::GcTypedArray,
+        );
+        assert_eq!(items.len(), 1, "gateway array length is the operand count");
+        assert_eq!(
+            items[0] as usize, live,
+            "execute_setarrayitem_gc stores the live operand pin_roots reads"
+        );
+        let absent = gateway_args_block("gateway_array_unstamped_item", ConcreteValue::Null);
+        assert!(
+            absent.is_none(),
+            "an operand with no Box.value must not pin a null-filled block"
+        );
+    });
 }
 
 /// Void-bank `boxed_out` descent (`try_walker_orthodox_newutf8`) does not
@@ -33726,8 +33359,8 @@ fn helper_no_driver_boxed_out_checks_after_caller_dest_write() {
     let w_code = pyre_interpreter::w_code_new(raw as *const ()).unwrap() as *const ();
     let runtime_jc = majit_metainterp::jitcode::JitCode::new("boxed_out_void_bank_parent");
     runtime_jc.set_body(majit_jitcode::jitcode::JitCodeBody {
-        code: vec![void_ret],
-        startpoints: Some([0_usize].into_iter().collect()),
+        code: vec![void_ret; 9],
+        startpoints: Some([0_usize, 8].into_iter().collect()),
         c_num_regs_i: 1,
         c_num_regs_r: 4,
         ..Default::default()
@@ -33819,6 +33452,8 @@ fn helper_no_driver_boxed_out_checks_after_caller_dest_write() {
             "boxed_out newutf8 descent must complete so the caller can dest-write: {other:?}"
         ),
     };
+    // Without a snapshot the latch stages this helper level alone.
+    wc.fbw_mode.snapshot_sym = std::ptr::null();
     let after_write =
         super::write_no_driver_finishframe_dest(&mut wc, 0, parent_next, 0, 'r', produced);
     assert_eq!(
@@ -33833,13 +33468,12 @@ fn helper_no_driver_boxed_out_checks_after_caller_dest_write() {
     let innermost_pc = latched_multi_frame_view()
         .as_ref()
         .and_then(|(_, frames)| frames.last().map(|(_, pc)| *pc));
-    if let Some(pc) = innermost_pc {
-        assert_eq!(
-            pc, parent_next,
-            "finishframe must deliver the dest before the check; latch at CALL \
-             ({innermost_pc:?}) means the entry check ran before dest-write"
-        );
-    }
+    assert_eq!(
+        innermost_pc,
+        Some(parent_next),
+        "finishframe must deliver the dest before the check; latch at CALL \
+         ({innermost_pc:?}) means the entry check ran before dest-write"
+    );
     drop(wc);
     fbw_store_journal_reset();
     reset_single_frame_blackhole();
@@ -33935,16 +33569,6 @@ fn helper_no_driver_orthodox_helper_boxed_checks_after_finishframe() {
          descent={descent:?} latched={:?}",
         latched_multi_frame_view()
     );
-    let innermost_pc = latched_multi_frame_view()
-        .as_ref()
-        .and_then(|(_, frames)| frames.last().map(|(_, pc)| *pc));
-    if let Some(pc) = innermost_pc {
-        assert_eq!(
-            pc, parent_next,
-            "finishframe must complete before the check; latch at CALL \
-             ({innermost_pc:?}) means the entry check ran before finishframe"
-        );
-    }
     drop(wc);
     fbw_store_journal_reset();
     reset_single_frame_blackhole();
@@ -34240,22 +33864,6 @@ fn helper_residual_replay_checks_the_limit_after_the_child_returns() {
         replay_after, replay_before,
         "perform_call must dest-write, not residual-replay the CALL"
     );
-    // `run_codewriter_helper_inline_call` needs `snapshot_sym`, so the
-    // unit-test latch (`latch_test_helper_without_snapshot`) does not
-    // run. Parent/child `newframe` saw `num_ops() == trace_limit` and
-    // did not abort; only the dest-write Continue is over the limit. A
-    // latch, when the preflight accepts one, is the opcode after the
-    // CALL (`finishframe` / `make_result_of_lastop`).
-    let innermost_pc = latched
-        .as_ref()
-        .and_then(|(_, frames)| frames.last().map(|(_, pc)| *pc));
-    if let Some(pc) = innermost_pc {
-        assert_eq!(
-            pc, parent_next,
-            "finishframe must deliver the dest before the check; latch at CALL \
-             ({innermost_pc:?}) means the entry check ran before dest-write: {latched:?}"
-        );
-    }
     fbw_store_journal_reset();
     reset_single_frame_blackhole();
     std::hint::black_box(&mut snapshot_sym);
@@ -34634,13 +34242,12 @@ fn helper_journaled_store_then_later_abort_residualizes() {
         "a journaled helper decline must not leave a staged image"
     );
     assert!(
-        result.is_ok()
-            || matches!(
-                result,
-                Err(DispatchError::OrthodoxSubWalkTraceUnsupported { .. })
-            ),
-        "caller residualizes (production list.append wrapper returns Ok(None); \
-         synthetic fnaddr 0 may surface the same decline class): {result:?}"
+        matches!(
+            result,
+            Err(DispatchError::OrthodoxSubWalkTraceUnsupported { pc: 0, .. })
+        ),
+        "the CALL at pc 0 has no address to residualize to; pc 4 would be the \
+         helper's own abort: {result:?}"
     );
 }
 
@@ -34697,13 +34304,13 @@ fn helper_unjournaled_residual_then_later_abort_converts() {
     );
 }
 
-/// Driver fallback (`try_latch_effectful_helper_child_abort`) must resume at
-/// the child's executing op (`MIFrame._get_opimpl_method` `self.pc =
-/// position`; `_copy_data_from_miframe` copies that pc). A nested abort
-/// whose `stop_pc` is a valid offset in the child's jitcode is not that
-/// coordinate.
+/// `try_latch_effectful_helper_child_abort` asks for a resume pc at the
+/// child's executing op (`MIFrame._get_opimpl_method` `self.pc = position`).
+/// That op applied an effect and published no `live_after`, so there is none.
+/// The nested `stop_pc` is a valid offset in the child's jitcode and would
+/// give one.
 #[test]
-fn helper_driver_latch_uses_child_op_pc_not_error_stop_pc() {
+fn helper_driver_does_not_latch_at_a_nested_stop_pc() {
     let _test_gil = crate::TestGilGuard::acquire();
     let executing_pc = 0;
     let foreign_stop_pc = 4;
@@ -34725,26 +34332,10 @@ fn helper_driver_latch_uses_child_op_pc_not_error_stop_pc() {
         ),
         "the propagated error keeps its nested stop_pc: {result:?}"
     );
-    let latched_pc = latched.as_ref().and_then(|image| {
-        image
-            .framestack
-            .frames
-            .last()
-            .map(|frame| (image.origin, frame.jitcode.name().to_string(), frame.pc))
-    });
-    if let Some((origin, name, pc)) = &latched_pc {
-        assert_eq!(*origin, "mod2730-helper");
-        assert_eq!(name, "driver_latch_grandchild_foreign_pc");
-        assert_eq!(
-            *pc, executing_pc,
-            "MIFrame.pc is the child's executing op, not error.stop_pc()={foreign_stop_pc}"
-        );
-    }
-    assert!(
-        latched_pc
-            .as_ref()
-            .is_none_or(|(_, _, pc)| *pc != foreign_stop_pc && *pc != 8),
-        "must not resume at error.stop_pc() or that op's next_pc, got {latched_pc:?}"
+    let latched_pc = latched.map(|image| image.framestack.frames.last().map(|frame| frame.pc));
+    assert_eq!(
+        latched_pc, None,
+        "no image at {foreign_stop_pc} or after it"
     );
     assert_eq!(
         replay_after, replay_before,
@@ -35029,14 +34620,8 @@ fn helper_residual_effect_without_live_after_does_not_infer_next_pc() {
         matches!(
             result,
             Err(DispatchError::OrthodoxSubWalkTraceUnsupported { .. })
-                | Ok((
-                    DispatchOutcome::Continue | DispatchOutcome::SubReturn { .. },
-                    _
-                ))
-                | Err(DispatchError::ResidualCallDescrNotCallDescr { .. })
-                | Err(DispatchError::UnsupportedOpname { .. })
         ),
-        "helper residual must dispatch or abort: {result:?}"
+        "{result:?}"
     );
     drop(wc);
     assert!(
@@ -35047,13 +34632,8 @@ fn helper_residual_effect_without_live_after_does_not_infer_next_pc() {
             .all(|frame| frame.pc != 0 || frame.jitcode.name() != "helper_gap_unset_live_after")),
         "nothing is latched at the CALL's opcode_position"
     );
-    if let Some(latched) = take_single_frame_blackhole() {
-        assert_ne!(
-            (latched.origin, latched.miframe.pc),
-            ("mod2730", 0),
-            "the enclosing Python frame must not latch at the CALL opcode_position"
-        );
-    }
+    let single = take_single_frame_blackhole().map(|l| (l.origin, l.miframe.pc));
+    assert_eq!(single, None, "the enclosing Python frame does not latch");
 
     fbw_store_journal_reset();
     reset_single_frame_blackhole();
@@ -35195,33 +34775,15 @@ fn effectful_helper_abort_does_not_latch_enclosing_call_start() {
         ),
         "same-step helper abort must stay OrthodoxSubWalkTraceUnsupported: {result:?}"
     );
-    if let Some(latched) = take_single_frame_blackhole() {
-        assert_ne!(
-            (latched.origin, latched.miframe.pc),
-            ("mod2730", 0),
-            "the enclosing Python frame must not latch at the CALL opcode_position"
-        );
-    }
-    if let Some(latched) = take_multi_frame_blackhole() {
-        let top = latched
-            .framestack
-            .frames
-            .last()
-            .expect("a latched helper image has a top frame");
-        assert_eq!(
-            latched.origin, "mod2730-helper",
-            "a convert image after an effectful helper abort is the helper MIFrame"
-        );
-        assert_eq!(
-            top.jitcode.name(),
-            "effectful_same_step_helper_abort",
-            "helper convert must not be the enclosing CALL"
-        );
-        assert_eq!(
-            top.pc, 0,
-            "same-step helper abort resumes at the child opcode_position"
-        );
-    }
+    let single = take_single_frame_blackhole().map(|l| (l.origin, l.miframe.pc));
+    assert_eq!(single, None, "the enclosing Python frame does not latch");
+    let latched = take_multi_frame_blackhole().expect("the helper image is latched");
+    let top = latched.framestack.frames.last().expect("a top frame");
+    assert_eq!(
+        (latched.origin, top.jitcode.name(), top.pc),
+        ("mod2730-helper", "effectful_same_step_helper_abort", 0),
+        "the helper resumes at its own opcode_position"
+    );
     fbw_store_journal_reset();
     reset_single_frame_blackhole();
 }
@@ -40931,7 +40493,7 @@ fn snapshot_stack_slot_live_pcdep_ref_color_fills_hole() {
 /// rejects.
 #[test]
 #[cfg(debug_assertions)]
-#[should_panic]
+#[should_panic(expected = "virtualizable_boxes_declared_through")]
 fn snapshot_stack_slot_dead_pcdep_ref_color_leaves_hole() {
     let _test_gil = crate::TestGilGuard::acquire();
     let mut tc = TraceCtx::for_test_types(&[Type::Ref]);
@@ -42609,8 +42171,25 @@ fn nested_generatorentry_merge_point_records_call_assembler_with_own_reds() {
         meta.finish_setup_descrs_for_jitdrivers();
     }
 
-    let mut tc = fresh_trace_ctx();
+    // `leave_portal_frame` records into the driver's own history, so the walk
+    // uses that recorder too.
     let pycode_ptr = test_pycode_ptr();
+    let key = majit_ir::GreenKey::new(vec![0x9e01]);
+    let (driver, _) = crate::driver::driver_pair();
+    let mut tracing_session = driver.tracing_session();
+    let action = {
+        let pin = majit_metainterp::GreenRefPin::pin(&key);
+        let meta = tracing_session.meta_mut();
+        let greenargs = Some((key.values.as_slice(), key.types.as_slice()));
+        meta.force_start_tracing(key.get_uhash(), pin.save(), 0, greenargs, None, &[])
+    };
+    assert!(matches!(
+        action,
+        majit_metainterp::BackEdgeAction::StartedTracing
+    ));
+    // SAFETY: the walk reaches the history through `tc` only.
+    let (metainterp, tc) =
+        unsafe { tracing_session.meta_mut().split_history() }.expect("the driver is tracing");
     let pycode = tc.const_ref(pycode_ptr as i64);
     let generator = tc.const_ref(0x2_0000);
     let w_arg = tc.const_ref(0x3_0000);
@@ -42626,8 +42205,6 @@ fn nested_generatorentry_merge_point_records_call_assembler_with_own_reds() {
         next_pc: 1,
     };
     let jitcode_index = test_outer_resume_jitcode_index();
-    let (driver, _) = crate::driver::driver_pair();
-    let mut tracing_session = driver.tracing_session();
     let mut wc = WalkContext {
         frame_state: WalkFrameState::new(WalkFrameStateData {
             callee_shadow: None,
@@ -42645,9 +42222,8 @@ fn nested_generatorentry_merge_point_records_call_assembler_with_own_reds() {
         descr_refs: &[],
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
-        trace_ctx: &mut tc,
-        // SAFETY: the walk uses only the handle, not `tracing_session` directly.
-        metainterp: Some(unsafe { tracing_session.meta_mut().walker_ref() }),
+        trace_ctx: tc,
+        metainterp: Some(metainterp),
         is_top_level: false,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -42678,15 +42254,10 @@ fn nested_generatorentry_merge_point_records_call_assembler_with_own_reds() {
         "nested non-pypyjit merge must fall through to do_recursive_call(assembler_call=True), got {closed:?}"
     );
     assert!(
-        !wc.trace_ctx.ops().iter().any(|recorded| {
-            matches!(
-                recorded.opcode,
-                majit_ir::OpCode::CallAssemblerI
-                    | majit_ir::OpCode::CallAssemblerR
-                    | majit_ir::OpCode::CallAssemblerF
-                    | majit_ir::OpCode::CallAssemblerN
-            )
-        }),
+        !wc.trace_ctx
+            .ops()
+            .iter()
+            .any(|recorded| { recorded.opcode.is_call_assembler() }),
         "finish_recursive_inline must not emit a pypyjit-shaped CALL_ASSEMBLER"
     );
 
@@ -42757,15 +42328,7 @@ fn nested_generatorentry_merge_point_records_call_assembler_with_own_reds() {
     let ops = wc.trace_ctx.ops();
     let call_assembler_ops: Vec<_> = ops
         .iter()
-        .filter(|recorded| {
-            matches!(
-                recorded.opcode,
-                majit_ir::OpCode::CallAssemblerI
-                    | majit_ir::OpCode::CallAssemblerR
-                    | majit_ir::OpCode::CallAssemblerF
-                    | majit_ir::OpCode::CallAssemblerN
-            )
-        })
+        .filter(|recorded| recorded.opcode.is_call_assembler())
         .collect();
     assert!(
         !call_assembler_ops.is_empty(),
@@ -42793,41 +42356,33 @@ fn nested_generatorentry_merge_point_records_call_assembler_with_own_reds() {
     }
     let ca_pos = ops
         .iter()
-        .position(|recorded| {
-            matches!(
-                recorded.opcode,
-                majit_ir::OpCode::CallAssemblerI
-                    | majit_ir::OpCode::CallAssemblerR
-                    | majit_ir::OpCode::CallAssemblerF
-                    | majit_ir::OpCode::CallAssemblerN
-            )
-        })
+        .position(|recorded| recorded.opcode.is_call_assembler())
         .expect("CALL_ASSEMBLER position");
-    if let Some(leave_pos) = ops
+    let leave_pos = ops
         .iter()
         .position(|recorded| recorded.opcode == majit_ir::OpCode::LeavePortalFrame)
-    {
-        assert!(
-            leave_pos > ca_pos,
-            "leave_portal_frame must follow CALL_ASSEMBLER"
-        );
-    }
+        .expect("leave_portal_frame is recorded");
+    assert!(
+        leave_pos > ca_pos,
+        "leave_portal_frame must follow CALL_ASSEMBLER"
+    );
     let gne_pos = ops
         .iter()
-        .position(|recorded| recorded.opcode == majit_ir::OpCode::GuardNoException);
-    if let Some(gne_pos) = gne_pos {
-        assert!(
-            gne_pos > ca_pos,
-            "GUARD_NO_EXCEPTION must follow CALL_ASSEMBLER"
-        );
-        assert!(
-            !ops[gne_pos + 1..]
-                .iter()
-                .any(|recorded| recorded.opcode == majit_ir::OpCode::CallR),
-            "CALL_ASSEMBLER dest stays the assembler result; no residual after GNE"
-        );
-    }
-    let _keep_token = token;
+        .position(|recorded| recorded.opcode == majit_ir::OpCode::GuardNoException)
+        .expect("GUARD_NO_EXCEPTION is recorded");
+    assert!(
+        gne_pos > ca_pos,
+        "GUARD_NO_EXCEPTION must follow CALL_ASSEMBLER"
+    );
+    assert!(
+        !ops[gne_pos + 1..]
+            .iter()
+            .any(|recorded| recorded.opcode == majit_ir::OpCode::CallR),
+        "CALL_ASSEMBLER dest stays the assembler result; no residual after GNE"
+    );
+    drop(wc);
+    drop(token);
+    tracing_session.meta_mut().abort_trace(false);
 }
 
 /// `debug_merge_point` segmented-trace check runs for generatorentry
@@ -47742,43 +47297,25 @@ fn arguments_new_residual_funcptrs_are_constant_window() {
 
 /// `PyFrame::load_common_constant` / `load_common_constant_value` push a
 /// prebuilt object for every `CommonConstant` (`flowcontext.py LOAD_CONST`).
-/// The allocating `all`/`any` residual (`bh_load_common_constant_fn` /
-/// `jit_opcode_ops_load_common_constant_value` / `make_module_builtin_*`)
-/// must not remain on the handler.
+/// `all` and `any` come from their process-global cells, not from a residual
+/// call that makes a function on every execution.
 #[test]
-fn load_common_constant_handler_has_no_residual_call() {
-    let mut found = false;
+fn load_common_constant_handler_reads_the_prebuilt_all_and_any() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    let mut callees = Vec::new();
     for jc in crate::jitcode_runtime::all_jitcodes() {
-        let name = jc.name.as_str();
-        if !name.contains("load_common_constant") {
-            continue;
-        }
-        found = true;
-        let Some(body) = jc.try_body() else {
-            panic!("{name} has no body");
-        };
-        let residuals: Vec<String> = crate::jitcode_runtime::decoded_ops(&body.code)
-            .filter(|op| op.opname.starts_with("residual_call"))
-            .map(|op| format!("{}@{}", op.opname, op.pc))
-            .collect();
-        let named = jitcode_named_calls(&body.code);
-        println!("{name} residuals={residuals:?} calls={named:?}");
-        for (opname, callee) in &named {
-            if !opname.starts_with("residual_call") {
-                continue;
-            }
-            assert!(
-                !callee.contains("make_module_builtin")
-                    && !callee.contains("make_builtin_function")
-                    && !callee.contains("bh_load_common_constant")
-                    && !callee.contains("jit_opcode_ops_load_common_constant"),
-                "{name} residual {opname} callee {callee} is the retired all/any allocating path"
-            );
+        if jc.name.contains("load_common_constant") {
+            callees.extend(jitcode_fnaddr_paths(jc));
         }
     }
+    let calls = |name: &str| callees.iter().any(|path| path.contains(name));
     assert!(
-        found,
-        "load_common_constant handler jitcode missing from the portal closure"
+        calls("prebuilt_builtin_all") && calls("prebuilt_builtin_any"),
+        "{callees:?}"
+    );
+    assert!(
+        !calls("make_") && !calls("load_common_constant"),
+        "{callees:?}"
     );
 }
 

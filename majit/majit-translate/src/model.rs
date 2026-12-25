@@ -20706,8 +20706,6 @@ mod tests {
         // `BaseMallocRemover.flowin` does not treat that store as h1's.
         // Each root keeps its own type, so the plan declines rather than
         // stamping B on both.
-        const A: i64 = 4357049520;
-        const B: i64 = 4357049600;
         let mut graph = sequential_headers_merged_into_phi(None);
         let fused = fuse_boxing_alloc_with(
             &mut graph,
@@ -20715,28 +20713,17 @@ mod tests {
             &|_, _| InlineFieldShape::NotInline,
             &std::collections::HashMap::new(),
         );
-        let vtables = stamped_vtables(&graph);
+        assert_eq!((fused, stamped_vtables(&graph)), (0, Default::default()));
         assert!(
-            vtables.is_empty() || (vtables.contains(&A) && vtables.contains(&B)),
-            "A root must resolve to A and B root to B, or the plan declines; \
-             never stamp B on both. fused={fused} vtables={vtables:?}"
+            graph.blocks.iter().flat_map(|b| &b.operations).any(|op| {
+                matches!(
+                    &op.kind,
+                    OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, .. }
+                        if segments.last().map(String::as_str) == Some("malloc_typed")
+                )
+            }),
+            "declining plan must leave malloc_typed residual"
         );
-        assert!(
-            !vtables.iter().all(|&v| v == B) || vtables.is_empty(),
-            "must never resolve both incoming roots to B; vtables={vtables:?}"
-        );
-        if fused == 0 {
-            assert!(
-                graph.blocks.iter().flat_map(|b| &b.operations).any(|op| {
-                    matches!(
-                        &op.kind,
-                        OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, .. }
-                            if segments.last().map(String::as_str) == Some("malloc_typed")
-                    )
-                }),
-                "declining plan must leave malloc_typed residual"
-            );
-        }
     }
 
     #[test]

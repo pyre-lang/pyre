@@ -20077,7 +20077,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic]
+    #[should_panic(expected = "interiorfielddescrof returned no descr")]
     fn interior_field_read_without_descr_panics() {
         use crate::model::{FieldDescriptor, OpKind, ValueType};
 

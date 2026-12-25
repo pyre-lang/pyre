@@ -537,6 +537,7 @@ mod tests {
             Some(("result::Result<i64,()>::Ok", payload, ValueType::Int)),
             [None, None],
         );
+        assert_eq!(graph.block(block).exits.len(), 2);
         for exit in &graph.block(block).exits {
             let arm = graph.block(exit.target);
             let variant = arm

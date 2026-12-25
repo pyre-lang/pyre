@@ -21543,14 +21543,20 @@ mod tests {
             .attempt_mut()
             .meta
             .finish_setup_descrs_for_jitdrivers();
-        // Unknown params should not panic or cause any side effects.
+        let params = |driver: &JitDriver<TypedRestoreState>| -> Vec<Option<i64>> {
+            let names = crate::warmstate::WarmEnterState::param_names().iter();
+            let state = driver
+                .shared_meta()
+                .warm_state_ref_for_driver(0)
+                .expect("driver 0");
+            names.map(|name| state.get_param(name)).collect()
+        };
+        let before = params(&driver);
         driver.set_param("nonexistent_param", 999);
         driver.set_param("", 0);
         driver.set_param("enable_opts", 1);
 
-        // Driver should still work normally after unknown params.
-        let stats = driver.get_stats();
-        assert_eq!(stats.loops_compiled, 0);
+        assert_eq!(params(&driver), before);
     }
 
     #[test]

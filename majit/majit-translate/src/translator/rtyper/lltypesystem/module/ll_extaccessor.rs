@@ -269,51 +269,41 @@ mod tests {
     }
 
     #[test]
-    fn is_external_shaped_atomic_accessor_rejects_scalar_args() {
-        let decl = DeclinedFunDecl {
-            segments: vec![
-                "pyre_object".into(),
-                "lowlevel_string".into(),
-                "lowlevel_str_gc_type_id".into(),
-            ],
-            arg_lltypes: vec![LowLevelType::Bool, LowLevelType::Signed],
-            result_lltype: LowLevelType::Unsigned,
-            has_translatable_body: false,
-            decline_reason: acquire_reason(),
-            identity: None,
+    fn is_external_shaped_atomic_accessor_rejects_other_shapes() {
+        // The path is a listed word reader: the filter is the declaration
+        // shape, not the leaf. A void result is what `safepoint` has, also
+        // zero-arg and declined for an ordered load.
+        let listed = ["pyre_object", "lowlevel_string", "lowlevel_str_gc_type_id"];
+        let func = || {
+            LowLevelType::Func(Box::new(
+                crate::translator::rtyper::lltypesystem::lltype::FuncType {
+                    args: vec![],
+                    result: LowLevelType::Void,
+                },
+            ))
         };
-        assert!(!is_external_shaped_atomic_accessor(&decl));
-        assert!(collect_atomic_load_llexternals(std::slice::from_ref(&decl)).is_empty());
-    }
-
-    #[test]
-    fn is_external_shaped_atomic_accessor_rejects_void_result_even_with_acquire() {
-        // `safepoint` is zero-arg, declined for an ordered load, and
-        // returns `()`.  Shape without the word-reader property would
-        // admit it; the gate must not.
-        let decl = DeclinedFunDecl {
-            segments: vec!["pyre_object".into(), "gc_interp".into(), "safepoint".into()],
-            arg_lltypes: vec![],
-            result_lltype: LowLevelType::Void,
-            has_translatable_body: false,
-            decline_reason: acquire_reason(),
-            identity: None,
-        };
-        assert!(!is_external_shaped_atomic_accessor(&decl));
-        assert!(collect_atomic_load_llexternals(std::slice::from_ref(&decl)).is_empty());
-    }
-
-    #[test]
-    fn external_shaped_atomic_accessor_rejects_unlisted_path_and_other_decline() {
-        let decl = zero_arg_unsigned_at(
-            &["pyre_object", "gc_interp", "some_flag"],
-            "declaration-has-no-unstructured-body".to_string(),
-            false,
-        );
-        assert!(
-            !is_external_shaped_atomic_accessor(&decl),
-            "a path outside WORD_LOAD_LLEXTERNALS has no published fnaddr"
-        );
+        let word = LowLevelType::Unsigned;
+        let scalars = vec![LowLevelType::Bool, LowLevelType::Signed];
+        for (shape, arg_lltypes, result_lltype, accepted) in [
+            ("no arguments, word result", vec![], word.clone(), true),
+            ("scalar arguments", scalars, word.clone(), false),
+            ("pointer argument", vec![func()], word, false),
+            ("void result", vec![], LowLevelType::Void, false),
+            ("compound result", vec![], func(), false),
+        ] {
+            let decl = DeclinedFunDecl {
+                arg_lltypes,
+                result_lltype,
+                ..zero_arg_unsigned_at(&listed, acquire_reason(), false)
+            };
+            assert_eq!(
+                is_external_shaped_atomic_accessor(&decl),
+                accepted,
+                "{shape}"
+            );
+            let collected = collect_atomic_load_llexternals(std::slice::from_ref(&decl));
+            assert_eq!(collected.len(), usize::from(accepted), "{shape}");
+        }
     }
 
     #[test]
@@ -323,60 +313,6 @@ mod tests {
             assert!(!row.releasegil);
         }
         assert_eq!(WORD_LOAD_LLEXTERNALS.len(), 4);
-    }
-
-    #[test]
-    fn is_external_shaped_atomic_accessor_rejects_unverified_zero_arg_unsigned() {
-        let decl = zero_arg_unsigned_at(
-            &["pyre_object", "gc_interp", "some_flag"],
-            acquire_reason(),
-            false,
-        );
-        assert!(!is_external_shaped_atomic_accessor(&decl));
-        assert!(collect_atomic_load_llexternals(std::slice::from_ref(&decl)).is_empty());
-    }
-
-    #[test]
-    fn is_external_shaped_atomic_accessor_rejects_pointer_args_even_with_acquire() {
-        // A name that matches the census leaf still fails: the filter is
-        // the declaration shape, not the leaf.
-        let decl = DeclinedFunDecl {
-            segments: vec![
-                "pyre_object".into(),
-                "lowlevel_string".into(),
-                "lowlevel_str_gc_type_id".into(),
-            ],
-            arg_lltypes: vec![LowLevelType::Func(Box::new(
-                crate::translator::rtyper::lltypesystem::lltype::FuncType {
-                    args: vec![],
-                    result: LowLevelType::Void,
-                },
-            ))],
-            result_lltype: LowLevelType::Unsigned,
-            has_translatable_body: false,
-            decline_reason: acquire_reason(),
-            identity: None,
-        };
-        assert!(!is_external_shaped_atomic_accessor(&decl));
-        assert!(collect_atomic_load_llexternals(std::slice::from_ref(&decl)).is_empty());
-    }
-
-    #[test]
-    fn is_external_shaped_atomic_accessor_rejects_compound_result() {
-        let decl = DeclinedFunDecl {
-            segments: vec!["mod".into(), "walk_gc".into()],
-            arg_lltypes: vec![],
-            result_lltype: LowLevelType::Func(Box::new(
-                crate::translator::rtyper::lltypesystem::lltype::FuncType {
-                    args: vec![],
-                    result: LowLevelType::Void,
-                },
-            )),
-            has_translatable_body: false,
-            decline_reason: acquire_reason(),
-            identity: None,
-        };
-        assert!(!is_external_shaped_atomic_accessor(&decl));
     }
 
     #[test]

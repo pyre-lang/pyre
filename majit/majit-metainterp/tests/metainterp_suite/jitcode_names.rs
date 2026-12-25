@@ -116,7 +116,7 @@ fn arm_names(dispatch: &JitCode) -> Vec<String> {
 }
 
 #[test]
-fn each_arm_subjitcode_names_the_arm_it_came_from() {
+fn no_arm_registers_a_sibling_jitcode() {
     let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let dispatch = build_named_dispatch();
     let names = arm_names(&dispatch);

@@ -1461,9 +1461,9 @@ mod tests {
 
     #[test]
     fn translation_config_global_starts_unset() {
-        // Per-thread by virtue of thread_local!, so this is deterministic.
-        _set_translation_config(None);
-        assert!(get_translation_config().is_none());
+        // The slot is per-thread, and no test ran on this one.
+        let unset = std::thread::spawn(|| get_translation_config().is_none());
+        assert!(unset.join().unwrap());
     }
 
     #[test]

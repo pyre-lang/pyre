@@ -4038,21 +4038,6 @@ mod tests {
     }
 
     #[test]
-    fn validate_calls_bookkeeper_hook() {
-        // No-op stub — just verify it's wired up and callable.
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        ann.validate();
-    }
-
-    #[test]
-    fn simplify_invokes_bookkeeper_fixpoint() {
-        // No-op stub — exercise the call site with the upstream
-        // `block_subset=None, extra_passes=None` shape.
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        ann.simplify(None, None);
-    }
-
-    #[test]
     fn whereami_formats_position_key() {
         let ann = RPythonAnnotator::new(None, None, None, false);
         let pk = PositionKey::new(42, 17, 3);
@@ -4060,22 +4045,6 @@ mod tests {
         assert!(s.contains("graph=42"));
         assert!(s.contains("block=17"));
         assert!(s.contains("op=3"));
-    }
-
-    #[test]
-    fn using_policy_restores_on_drop() {
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        // Baseline: a default policy. Swap in an alternate policy
-        // inside a scope; after the scope ends the default is back.
-        let alt = AnnotatorPolicy::new();
-        {
-            let _g = ann.using_policy(alt);
-            // no way to compare policies directly — exercise the Drop.
-        }
-        // Sanity — another policy swap still works after the first
-        // guard has been dropped.
-        let _g2 = ann.using_policy(AnnotatorPolicy::new());
-        drop(_g2);
     }
 
     #[test]

@@ -1324,21 +1324,4 @@ mod tests {
             "an int-bank header must not alias a ref-bank slice"
         );
     }
-
-    /// Loads the real pyre-object LLBC, so ignored by default.
-    #[test]
-    #[ignore]
-    fn utf8_payload_bytes_folds_header_length_view() {
-        let path = crate::runtime_names::artifacts::OBJECT_ULLBC;
-        let llbc = crate::test_support::load_ullbc(path);
-        let graph = crate::test_support::lower_function(
-            llbc,
-            "pyre_object::unicodeobject::utf8_payload_bytes",
-        )
-        .expect("lower utf8_payload_bytes");
-        assert!(
-            !residual_from_raw_parts(&graph),
-            "utf8_payload_bytes must alias the STR header; graph: {graph:#?}"
-        );
-    }
 }

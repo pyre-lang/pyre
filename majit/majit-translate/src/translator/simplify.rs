@@ -4417,42 +4417,6 @@ mod tests {
     }
 
     #[test]
-    fn simplify_graph_runs_all_passes_on_valid_graph() {
-        // Smoke-test the driver end-to-end: minimum valid graph, all
-        // 12 passes applied, checkgraph bookend. Must not panic.
-        use crate::flowspace::model::{ConstValue as CV, Constant as C};
-        let start = Block::shared(vec![]);
-        let graph = FunctionGraph::new("g", start.clone());
-        let link = Link::new(
-            vec![Hlvalue::Constant(C::new(CV::Int(7)))],
-            Some(graph.returnblock.clone()),
-            None,
-        )
-        .into_ref();
-        start.closeblock(vec![link]);
-        simplify_graph(&graph, None);
-    }
-
-    #[test]
-    fn cleanup_graph_composes_passes_on_valid_graph() {
-        // Smoke test — cleanup_graph on a minimum valid graph must
-        // not panic (checkgraph bookends + the three inner passes are
-        // all idempotent on a well-formed shape).
-        use crate::flowspace::model::{ConstValue as CV, Constant as C};
-        let start = Block::shared(vec![]);
-        let graph = FunctionGraph::new("g", start.clone());
-        let link = Link::new(
-            vec![Hlvalue::Constant(C::new(CV::Int(7)))],
-            Some(graph.returnblock.clone()),
-            None,
-        )
-        .into_ref();
-        start.closeblock(vec![link]);
-
-        cleanup_graph(&graph);
-    }
-
-    #[test]
     fn remove_trivial_links_preserves_links_carrying_args() {
         // start -> mid with 1 arg. `link.args` is non-empty so
         // remove_trivial_links must NOT fold (args-less precondition

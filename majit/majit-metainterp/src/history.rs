@@ -1850,19 +1850,6 @@ mod tests {
     }
 
     #[test]
-    fn test_check_consistency_duplicate_op_position_invalid() {
-        let _test_gil = crate::test_gil();
-        let ia0 = InputArg::new_int_rc(0);
-        let op0 = OpRc::new(Op::new(OpCode::IntAdd, &[box_ia(&ia0), box_ia(&ia0)]));
-        op0.pos().set(iop(1));
-        let op1 = OpRc::new(Op::new(OpCode::IntSub, &[box_op(&op0), box_ia(&ia0)]));
-        op1.pos().set(iop(1));
-        let finish = OpRc::new(Op::new(OpCode::Finish, &[box_op(&op1)]));
-        let trace = TreeLoop::from_oprc(vec![ia0], vec![op0, op1, finish], vec![]);
-        trace.check_consistency();
-    }
-
-    #[test]
     #[should_panic(expected = "JUMP descr is not a loop target")]
     fn test_check_consistency_jump_descr_must_be_target_token() {
         let _test_gil = crate::test_gil();

@@ -6576,19 +6576,11 @@ mod tests {
             .unwrap();
         graph.set_return(entry, Some(is_none.clone()));
         annotate(&graph);
-        match read_binding_some(&is_none).as_deref() {
-            Some(sv @ SomeValue::Bool(_)) => {
-                assert!(
-                    !sv.is_constant(),
-                    "is_(s_None, Void-not-s_None) must not be constant, got {sv:?}"
-                );
-            }
-            Some(other) => assert!(
-                !other.is_constant(),
-                "is_(s_None, Void-not-s_None) must not be constant, got {other:?}"
-            ),
-            None => {}
-        }
+        let bound = read_binding_some(&is_none).expect("is_ has a binding");
+        assert!(
+            matches!(*bound, SomeValue::Bool(_)) && !bound.is_constant(),
+            "is_(s_None, Void-not-s_None) must not be constant, got {bound:?}"
+        );
     }
 
     #[test]

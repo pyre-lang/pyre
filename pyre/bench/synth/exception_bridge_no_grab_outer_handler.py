@@ -1,5 +1,5 @@
 # pyre-check: selfcheck
-# pyre-check: selfcheck-compiles=entry-bridge:inner
+# pyre-check: selfcheck-compiles=entry-bridge:inner,bridge:inner
 # A GuardException(class A) bridge compiled after a CallMayForceR that
 # returned normally must take GUARD_NO_EXCEPTION, even while an outer
 # `except A` is active so `ec.sys_exc_value` is an A instance.

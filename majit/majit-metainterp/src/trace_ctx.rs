@@ -12850,9 +12850,6 @@ mod tests {
         assert!(!ctx.bridge_exception_resume_prepared());
         assert_eq!(ctx.bridge_saved_exc_op(), None);
         assert_eq!(ctx.bridge_exception_resume_pc(), None);
-        assert_eq!(ctx.bridge_exception_resume_jitcode(), None);
-        assert_eq!(ctx.bridge_exception_source_pc(), None);
-        assert_eq!(ctx.bridge_exception_source_jitcode(), None);
     }
 }
 

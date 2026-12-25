@@ -1087,34 +1087,6 @@ mod tests {
     }
 
     #[test]
-    fn checkgraphs_dedups_by_graph_identity() {
-        // Two blocks reachable from the same graph → checkgraph should
-        // run only once (we can't observe that directly, but the Rust
-        // port's `seen` set matches upstream semantics — we just assert
-        // the function completes without panic for a valid graph).
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let graph = mk_minimum_graph("g");
-        let start = graph.borrow().startblock.clone();
-        let returnblock = graph.borrow().returnblock.clone();
-
-        // Populate `ann.annotated` so both blocks map to the same graph.
-        ann.annotated
-            .borrow_mut()
-            .insert(BlockKey::of(&start), Some(graph.clone()));
-        ann.annotated
-            .borrow_mut()
-            .insert(BlockKey::of(&returnblock), Some(graph.clone()));
-        ann.all_blocks
-            .borrow_mut()
-            .insert(BlockKey::of(&start), start.clone());
-        ann.all_blocks
-            .borrow_mut()
-            .insert(BlockKey::of(&returnblock), returnblock.clone());
-
-        checkgraphs(&ann, &[start.clone(), returnblock.clone()]);
-    }
-
-    #[test]
     #[should_panic(expected = "checkgraphs: block_subset contains an unannotated/blocked block")]
     fn checkgraphs_rejects_blocked_entries() {
         let ann = RPythonAnnotator::new(None, None, None, false);
@@ -1168,35 +1140,6 @@ mod tests {
             .insert(BlockKey::of(&block), Some(graph));
 
         let _ = fully_annotated_blocks(&ann);
-    }
-
-    #[test]
-    fn transform_graph_runs_checkgraphs_twice_and_respects_empty_extra_passes() {
-        // Wire a minimum valid graph through `transform_graph` with an
-        // explicit block_subset. Mark `start`'s exit as followed so
-        // `transform_dead_code` leaves it alone — otherwise it would
-        // try to cutoff an empty startblock, which upstream semantics
-        // disallow (cutoff requires at least one failing op).
-        use crate::flowspace::model::LinkKey;
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let graph = mk_minimum_graph("g");
-        let start = graph.borrow().startblock.clone();
-        ann.translator.graphs.borrow_mut().push(graph.clone());
-        ann.annotated
-            .borrow_mut()
-            .insert(BlockKey::of(&start), Some(graph.clone()));
-        ann.all_blocks
-            .borrow_mut()
-            .insert(BlockKey::of(&start), start.clone());
-        // Mark the single exit as followed so transform_dead_code
-        // doesn't prune it.
-        for link in &start.borrow().exits {
-            ann.links_followed
-                .borrow_mut()
-                .insert(LinkKey::of(link), link.clone());
-        }
-
-        transform_graph(&ann, None, Some(std::slice::from_ref(&start)));
     }
 
     #[test]

@@ -3346,7 +3346,7 @@ def spec_fold_census(binary, path, timeout_s, wasm=False):
 # The arms `majit_metainterp::loop_census` tags a compile with. Spelled out
 # here so a typo in a fixture header is an authoring error rather than a shape
 # that silently never matches.
-SELFCHECK_COMPILE_ARMS = frozenset({"loop", "retrace", "root", "entry-bridge"})
+SELFCHECK_COMPILE_ARMS = frozenset({"loop", "retrace", "root", "entry-bridge", "bridge"})
 
 SELFCHECK_LOOP_CENSUS_RE = re.compile(r"^\[loop-census\] (\S+) (\S+)", re.M)
 

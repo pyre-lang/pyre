@@ -283,36 +283,3 @@ fn install_canonical_liveness_registers_dispatch_jitcode_singleton() {
         "registered dispatch JitCode must contain at least one BC_LIVE marker"
     );
 }
-
-/// Regression pin: `BC_INLINE_CALL` targets in the dispatch
-/// JitCode descr table must be `RuntimeBhDescr::JitCode` (frame-chain
-/// interpreter path), never fnaddr handlers (which target native call
-/// wrappers). Production runtime enforcement at
-/// `pyjitpl/dispatch.rs`'s `run_one_step` panics if `descrs[sub_idx].as_jitcode()`
-/// is `None`; this build-time test pins the lowerer's emit invariant so
-/// accidental migration to a fnaddr emit path surfaces at compile + test
-/// time, not at first dispatch. RPython parity: `blackhole.py:150-157`
-/// argcode `j` resolves via `self.descrs[idx]` asserted to be a `JitCode`.
-#[test]
-fn dispatch_inline_call_descrs_have_jitcode_entries() {
-    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
-    let mut asm = Assembler::new();
-    let canonical: Vec<u8> = (0..4u8).collect();
-    install_canonical_for_test(&mut asm, &canonical);
-
-    let dispatch = __dispatch_jitcode_polymorphic_mainloop(&mut asm, 0i64)
-        .expect("dispatch lower must succeed for fixture");
-
-    // Every Lowerable arm is force-inlined; `_ => break` is the default
-    // label. Nop/Halt emit nothing. Leftover arm sub-JitCodes, if any
-    // remain, must still be non-empty JitCode descrs — never fnaddr
-    // wrappers (`pyjitpl/dispatch.rs` `run_one_step`).
-    for d in dispatch.exec.descrs.iter() {
-        if let majit_metainterp::jitcode::RuntimeBhDescr::JitCode(jc) = d {
-            assert!(
-                !jc.code.is_empty(),
-                "BC_INLINE_CALL target sub-jitcode body must be non-empty"
-            );
-        }
-    }
-}

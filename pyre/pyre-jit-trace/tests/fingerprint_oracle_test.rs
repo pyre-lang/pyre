@@ -4,7 +4,7 @@
 mod fingerprint_oracle;
 
 #[test]
-#[ignore = "requires python3 + the extraction driver; run with --ignored"]
+#[cfg_attr(windows, ignore = "no `python3` name on windows")]
 fn real_oracle_batches_preserve_each_stamps_feature_and_layout_settings() {
     use fingerprint_oracle::OracleRequest;
     let mut root = std::env::current_dir().unwrap();

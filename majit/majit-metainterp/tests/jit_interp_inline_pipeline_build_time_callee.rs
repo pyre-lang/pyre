@@ -254,6 +254,7 @@ fn doubling_state_callee_jitcodes_do_not_read_identity_slots() {
             .expect("dispatch lower must succeed for the pipeline fixture"),
     );
     let reached = reachable(&dispatch);
+    assert!(reached.len() > 1, "the infer-call arms keep a sub-JitCode");
     let identity_callees: Vec<&str> = reached
         .iter()
         .skip(1)

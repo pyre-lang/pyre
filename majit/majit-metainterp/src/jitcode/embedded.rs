@@ -485,6 +485,7 @@ mod tests {
     fn a_shell_carries_no_pool_of_its_own() {
         let (canonical, descrs) = fixture();
         let table = EmbeddedJitCodeTable::materialize(&canonical, descrs);
+        assert_eq!(table.jitcodes().len(), canonical.len());
         for jitcode in table.jitcodes() {
             assert!(
                 jitcode.exec.descrs.is_empty(),

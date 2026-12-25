@@ -25304,7 +25304,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic]
+    #[should_panic(expected = "left == right")]
     fn framestate_matches_asserts_on_different_next_offset() {
         let _test_gil = crate::TestGilGuard::acquire();
         let left = sample_framestate();

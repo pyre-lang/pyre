@@ -405,10 +405,10 @@ mod tests {
     #[test]
     fn interact_reaps_a_child_that_closes_immediately() {
         let candidates = ["/usr/bin/true", "/bin/true"];
-        let exe = candidates.iter().find(|p| Path::new(p).exists());
-        let Some(exe) = exe else {
-            return; // no `true` binary on this platform: skip
-        };
+        let exe = candidates
+            .iter()
+            .find(|p| Path::new(p).exists())
+            .expect("a `true` binary");
         let mut proc = PyPySandboxedProc::new(
             exe,
             &[],

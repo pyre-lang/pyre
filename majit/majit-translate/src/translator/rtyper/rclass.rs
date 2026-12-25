@@ -10702,7 +10702,6 @@ pub(crate) mod tests {
     /// `_parse_field_list`: a `[*]` names a list field, not a wrapper struct
     /// around one.
     #[test]
-    #[ignore = "loads target/llbc"]
     fn real_llbc_immutable_fields_lists_parse() {
         use crate::runtime_names::artifacts::{INTERPRETER_ULLBC, OBJECT_ULLBC};
 

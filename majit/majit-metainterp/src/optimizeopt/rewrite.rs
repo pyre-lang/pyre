@@ -2719,17 +2719,16 @@ mod tests {
     #[test]
     fn test_int_mul_power_of_two() {
         // x * 8 → lshift(x, 3)
-        let (result, _, _) = run_one(
+        let (result, _, ops) = run_one(
             vec![same_i(), same_i(), bin_i(OpCode::IntMul, 0, 1)],
             2,
             &[(OpRef::int_op(1), Value::Int(8))],
         );
-        match result {
-            OptimizationResult::Replace(ref new_op) | OptimizationResult::Emit(ref new_op) => {
-                assert_eq!(new_op.opcode, OpCode::IntLshift);
-            }
-            _ => {} // may also Remove with forwarding
-        }
+        assert_pass_on(&result);
+        let shift = Operand::from_bound_op(&ops[2]).get_box_replacement(false);
+        let shift = shift.bound_op().expect("the product forwards to its shift");
+        assert_eq!(shift.opcode, OpCode::IntLshift);
+        assert_eq!(shift.arg(1).const_int(), Some(3));
     }
 
     /// Whether the pass emitted `opcode`.
@@ -3897,7 +3896,8 @@ mod tests {
         let result = opt
             .optimize_with_constants_and_inputs_oprc(&ops, &mut constants, num_inputs)
             .expect("test: unexpected InvalidLoop");
-        assert!(!result.is_empty());
+        let opcodes: Vec<OpCode> = result.iter().map(|op| op.opcode).collect();
+        assert_eq!(opcodes, [OpCode::FloatNeg, OpCode::Finish]);
     }
 
     #[test]

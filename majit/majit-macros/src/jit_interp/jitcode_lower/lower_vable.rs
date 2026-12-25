@@ -3754,11 +3754,6 @@ mod tests {
             .collect::<String>();
         assert!(emitted.contains("getarrayitem_raw_i"), "{emitted}");
         assert!(
-            !emitted.contains("note_identity_slot_read"),
-            "ptr/len are declared inline-call arguments (`MIFrame.setup_call`), \
-             not an implicit identity-slot latch: {emitted}"
-        );
-        assert!(
             !emitted.contains("goto_if")
                 && !emitted.contains("UintLt")
                 && !emitted.contains("int_lt"),

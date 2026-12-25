@@ -4284,6 +4284,23 @@ impl<'a> FnaddrPublicationWriter<'a> {
                     );
                 }
             }
+            // `__index.rs` is the crate root's fragment, so the inline modules
+            // of `lib.rs` are collected here. A file module of the same name
+            // for another target (`host_seam`) is in the loop above, under its
+            // own `cfg`.
+            for (ident, cfgs) in nested_children
+                .get(&(cargo.to_string(), rust_name.to_string()))
+                .into_iter()
+                .flatten()
+            {
+                for cfg in cfgs {
+                    let _ = write!(index, "    #[cfg({cfg})]\n");
+                }
+                let _ = write!(
+                    index,
+                    "    {{ out.extend(crate::{ident}::__majit_fnaddr::collected_rows()); }}\n"
+                );
+            }
             index.push_str("    out\n}\n");
             std::fs::write(crate_dir.join("__index.rs"), index).unwrap();
 

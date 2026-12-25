@@ -1201,7 +1201,11 @@ mod tests {
                 "trait_impls": []
             }
         });
-        Llbc::from_slice(file.to_string().as_bytes()).expect("registration wrapper fixture parses")
+        let llbc = Llbc::from_slice_lenient(file.to_string().as_bytes())
+            .expect("registration wrapper fixture parses");
+        let mut errors = llbc.undecodable().into_iter();
+        assert!(errors.all(|error| error.contains("NotAStatement")));
+        llbc
     }
 
     fn wrapper_effect(

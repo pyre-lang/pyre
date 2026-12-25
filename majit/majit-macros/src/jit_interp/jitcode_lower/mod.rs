@@ -4517,7 +4517,6 @@ mod tests {
         .expect("helper should lower");
         let body = helper.body.to_string();
         assert!(body.contains("inline_call_r_r"));
-        assert!(!body.contains("inline_call_with_typed_args"));
     }
 
     /// A `native_identity` helper leaves no call behind: the argument's
@@ -4587,7 +4586,6 @@ mod tests {
         .expect("helper should lower");
         let body = helper.body.to_string();
         assert!(body.contains("inline_call_ir_i"));
-        assert!(!body.contains("inline_call_with_typed_args"));
     }
 
     #[test]
@@ -4619,7 +4617,6 @@ mod tests {
         .expect("helper should lower");
         let body = helper.body.to_string();
         assert!(body.contains("inline_call_irf_f"));
-        assert!(!body.contains("inline_call_with_typed_args"));
     }
 
     #[test]

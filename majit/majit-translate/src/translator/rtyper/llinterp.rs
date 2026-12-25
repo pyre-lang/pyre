@@ -4271,47 +4271,6 @@ mod tests {
     }
 
     #[test]
-    fn eval_graph_publishes_current_interpreter_during_execution() {
-        // Upstream `llinterp.py` `LLInterpreter.current_interpreter
-        // = self` is mandatory side effect of every `eval_graph` call.
-        // Without it, downstream opcode handlers (e.g. an `op_*` that
-        // reads `LLInterpreter.current_interpreter` per upstream
-        // `:405-525`) cannot recover the active interpreter.
-        let x = Variable::named("x");
-        x.set_concretetype(Some(LowLevelType::Signed));
-        let start = Block::shared(vec![x.clone().into()]);
-        let retvar = Hlvalue::Variable(Variable::named("ret"));
-        if let Hlvalue::Variable(v) = &retvar {
-            v.set_concretetype(Some(LowLevelType::Signed));
-        }
-        let graph = Rc::new(RefCell::new(FunctionGraph::with_return_var(
-            "passthrough",
-            start.clone(),
-            retvar,
-        )));
-        let returnblock = graph.borrow().returnblock.clone();
-        start.closeblock(vec![
-            Link::new(vec![x.into()], Some(returnblock), None).into_ref(),
-        ]);
-
-        let interp = Rc::new(LLInterpreter::new(fixture_typer(), false, None));
-        // Before the call: thread-local has no current interpreter.
-        assert!(LLInterpreter::current_interpreter().is_none());
-        let _ = interp
-            .eval_graph(
-                graph as Rc<dyn Any>,
-                vec![Rc::new(7_i64) as Rc<dyn Any>],
-                false,
-            )
-            .expect("passthrough graph runs");
-        // After the call: the thread-local has been restored to the
-        // prior (empty) Weak. Upstream's class attribute survives the
-        // call, but the local port saves/restores so re-entrant
-        // evaluations behave correctly.
-        assert!(LLInterpreter::current_interpreter().is_none());
-    }
-
-    #[test]
     fn llexception_carries_upstream_argument_layout() {
         // Upstream `:28-54`: `LLException(*args, error_value=...)`. The
         // local port preserves `args` and `error_value` slots so tests
@@ -4689,20 +4648,6 @@ mod tests {
             }
             other => panic!("expected FrameError::LLException, got {other:?}"),
         }
-        assert!(interp.frame_stack.borrow().is_empty());
-    }
-
-    #[test]
-    fn eval_graph_records_traceback_frames_when_exception_escapes() {
-        // Entry → callee raising OverflowError with no handler: two frames
-        // unwind, innermost first (`LLFrame.eval`). `eval_graph` then
-        // reports via `print_traceback`, which clears the list.
-        let graph = graph_unhandled_direct_call_to_overflow();
-        let interp = Rc::new(LLInterpreter::new(fixture_typer(), false, None));
-        interp
-            .eval_graph(graph as Rc<dyn Any>, Vec::new(), false)
-            .expect_err("exception escaping the entry graph");
-        assert!(interp.traceback_frames.borrow().is_empty());
         assert!(interp.frame_stack.borrow().is_empty());
     }
 

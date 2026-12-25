@@ -164,10 +164,10 @@ fn object_key_eqv_spec_has_no_borrow_trait_call_and_calls_object_key_eq() {
 }
 
 /// A spec copy at `V = ()` calls `put<V>(slot: &mut V, v: V) -> V`.
-/// The specialized `put` graph keeps one non-void argument, the `Ref`
-/// slot; the unit value is dropped.
+/// Neither the unit value nor a borrow of it has a runtime word, so both
+/// inputs are void.
 #[test]
-fn put_unit_spec_graph_drops_the_value_arg() {
+fn put_unit_spec_graph_has_no_argument_word() {
     let llbc = Llbc::from_slice(put_fixture_llbc().as_bytes()).expect("parse put fixture");
     let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
         &[llbc],
@@ -194,7 +194,7 @@ fn put_unit_spec_graph_drops_the_value_arg() {
     let kinds = non_void_input_kinds(puts[0].graph());
     assert_eq!(
         kinds,
-        vec!["Ref"],
+        Vec::<&str>::new(),
         "{} non-void inputs {kinds:?}, ops {:?}",
         puts[0].name,
         op_kinds(puts[0].graph())
@@ -229,6 +229,8 @@ fn monomorphic_caller_specializes_type_only_generic() {
             .map(|f| f.name.as_str())
             .collect::<Vec<_>>()
     );
+    // A pointer to a raw word has the int kind.
+    assert_eq!(non_void_input_kinds(puts[0].graph()), ["Int", "Int"]);
     let use_put = program
         .functions
         .iter()
@@ -735,7 +737,6 @@ fn spec_copy_keeps_bare_lltype_malloc_typed() {
 #[test]
 fn int_dict_lookup_orig_is_unroll_safe() {
     let llbc = load_llbc(OBJECT_LLBC);
-    let harvested = harvest_hints_from_llbcs(std::slice::from_ref(llbc));
     let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
         std::slice::from_ref(llbc),
         HostStaticAddrs::default(),
@@ -753,21 +754,15 @@ fn int_dict_lookup_orig_is_unroll_safe() {
         .iter()
         .filter(|f| f.name.contains("ll_dict_lookup_orig"))
         .collect();
-    let harvested_keys: Vec<_> = harvested
-        .iter()
-        .filter(|(path, _)| {
-            path.contains("ll_dict_lookup_orig") || path.contains("ll_dict_lookup_trampoline")
-        })
-        .map(|(path, hints)| format!("{path} -> {hints:?}"))
-        .collect();
-    let spec_rows: Vec<_> = lookups
-        .iter()
-        .map(|f| format!("{} hints {:?}", f.name, f.hints))
-        .collect();
-    assert!(
-        !lookups.is_empty(),
-        "no ll_dict_lookup_orig graph\nharvested {harvested_keys:?}\nspecs {spec_rows:?}"
-    );
+    assert!(!lookups.is_empty(), "no ll_dict_lookup_orig graph");
+    for lookup in lookups {
+        assert!(
+            lookup.hints.iter().any(|hint| hint == "unroll_safe"),
+            "{} hints {:?}",
+            lookup.name,
+            lookup.hints
+        );
+    }
 }
 
 /// The int-strategy getitem body calls `ll_dict_hash_of` and
@@ -2065,7 +2060,7 @@ fn put_fixture_llbc() -> String {
     let empty_g = json!({"regions": [], "types": [], "const_generics": [], "trait_refs": []});
     let unit = json!({"Adt": {"id": 99, "builtin": "Tuple", "generics": empty_g}});
     let tvar = json!({"TypeVar": {"Bound": [0, 0]}});
-    let slot_ty = json!({"Ref": {"region": "Erased", "ty": tvar, "kind": "Mut"}});
+    let slot_ty = json!({"Ref": ["Erased", tvar, "Mut"]});
     let place = |id: u64, ty: &serde_json::Value| json!({"kind": {"Local": id}, "ty": ty});
     let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| json!({"index": index, "name": name, "span": span, "ty": ty});
     let impl_ref = json!({
@@ -2087,6 +2082,9 @@ fn put_fixture_llbc() -> String {
         "inputs": [slot_ty, tvar],
         "output": tvar
     });
+    let return_v = json!({"span": span, "kind": {"Assign": [
+        place(0, &tvar), {"Use": [{"Read": place(2, &tvar)}, "Yes"]}
+    ]}});
     let put_body = json!({
         "Unstructured": {
             "span": span,
@@ -2095,7 +2093,7 @@ fn put_fixture_llbc() -> String {
                 "locals": [local(0, None, &tvar), local(1, Some("slot"), &slot_ty), local(2, Some("v"), &tvar)]
             },
             "body": [
-                {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "Return"}}
+                {"statements": [return_v], "kind": "Regular", "terminator": {"span": span, "kind": "Return"}}
             ]
         }
     });
@@ -2157,18 +2155,19 @@ fn put_fixture_llbc() -> String {
             ]
         }
     });
+    let word = json!({"Scalar": {"Integer": {"Signed": "I64"}}});
     let use_put_body = json!({
         "Unstructured": {
             "span": span,
-            "locals": {"arg_count": 0, "locals": [local(0, None, &unit)]},
+            "locals": {"arg_count": 0, "locals": [local(0, None, &word)]},
             "body": [
                 {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": {"Call": {
                     "call": {
                         "func": {"Regular": {
                             "kind": {"Fun": 2},
-                            "generics": {"regions": [], "types": [unit], "const_generics": [], "trait_refs": []}
+                            "generics": {"regions": [], "types": [word], "const_generics": [], "trait_refs": []}
                         }},
-                        "args": []}, "dest": place(0, &unit),
+                        "args": []}, "dest": place(0, &word),
                     "target": 2,
                     "on_unwind": 1
                 }}}},
@@ -2255,7 +2254,7 @@ fn put_fixture_llbc() -> String {
                 {
                     "def_id": 5,
                     "item_meta": meta(&["fixture", "use_put"], true),
-                    "signature": {"is_unsafe": false, "inputs": [], "output": unit},
+                    "signature": {"is_unsafe": false, "inputs": [], "output": word},
                     "body": use_put_body
                 },
                 {

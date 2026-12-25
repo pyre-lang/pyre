@@ -375,49 +375,11 @@ mod tests {
         }
     }
 
-    /// Re-run one collecting test in its own process.
-    ///
-    /// `MiniMarkGC::do_collect_nursery` takes the process-global STW when
-    /// `gc_sync::stw_required` reports another registered mutator. A parallel
-    /// lib test that then acquires the GIL trips `rejoin_running_after_gil`.
-    /// The child is `--exact --test-threads=1`. `PYRE_MINTED_GC_CHILD` names
-    /// the test: the matching invocation runs `body`, and the parent asserts
-    /// the child passed that one test. wasm32 has no process spawn.
-    #[cfg(not(target_arch = "wasm32"))]
-    fn run_in_child(test_name: &str, body: fn()) {
-        if std::env::var("PYRE_MINTED_GC_CHILD").is_ok_and(|name| name == test_name) {
-            body();
-            return;
-        }
-        let exe = std::env::current_exe().expect("current_exe");
-        let module = module_path!();
-        let module = module
-            .split_once("::")
-            .map(|(_, rest)| rest)
-            .unwrap_or(module);
-        let filter = format!("{module}::{test_name}");
-        let output = std::process::Command::new(&exe)
-            .args([&filter, "--exact", "--test-threads=1"])
-            .env("PYRE_MINTED_GC_CHILD", test_name)
-            .output()
-            .unwrap_or_else(|err| panic!("spawn {exe:?}: {err}"));
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            output.status.success() && stdout.contains(&filter) && stdout.contains("1 passed"),
-            "{test_name} child failed: status={} filter={filter}\nstdout:\n{stdout}\nstderr:\n{stderr}",
-            output.status
-        );
-    }
-
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
     fn minted_class_destructor_runs_once_on_collection() {
         let _test_gil = crate::TestGilGuard::acquire();
-        run_in_child(
-            "minted_class_destructor_runs_once_on_collection",
-            minted_class_destructor_runs_once_on_collection_body,
-        );
+        crate::run_in_child(minted_class_destructor_runs_once_on_collection_body);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -470,10 +432,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     fn alloc_with_del_registers_young_destructor_once() {
         let _test_gil = crate::TestGilGuard::acquire();
-        run_in_child(
-            "alloc_with_del_registers_young_destructor_once",
-            alloc_with_del_child_body,
-        );
+        crate::run_in_child(alloc_with_del_child_body);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -712,10 +671,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     fn minted_instance_young_pointer_and_scalar_survive_minor_collection() {
         let _test_gil = crate::TestGilGuard::acquire();
-        run_in_child(
-            "minted_instance_young_pointer_and_scalar_survive_minor_collection",
-            minted_instance_young_pointer_and_scalar_survive_minor_collection_body,
-        );
+        crate::run_in_child(minted_instance_young_pointer_and_scalar_survive_minor_collection_body);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -801,10 +757,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     fn minted_instance_clears_header_class_word_on_a_dirty_nursery() {
         let _test_gil = crate::TestGilGuard::acquire();
-        run_in_child(
-            "minted_instance_clears_header_class_word_on_a_dirty_nursery",
-            minted_instance_clears_header_class_word_on_a_dirty_nursery_body,
-        );
+        crate::run_in_child(minted_instance_clears_header_class_word_on_a_dirty_nursery_body);
     }
 
     #[cfg(not(target_arch = "wasm32"))]

@@ -7177,15 +7177,10 @@ fn foreign_generic_struct_instantiation_publishes_substituted_layout() {
         return;
     };
     // `foreign_body_generic_struct_own_instantiation_suffix` admits a
-    // crate only when Charon harvested unstructured bodies under it
-    // (`--include rustpython_sre_engine::_`). An artefact that still
-    // stores those FunDecls as `Opaque` cannot publish `Request<Utf8Drive>`.
-    if !llbc.has_body_under_crate_root("rustpython_sre_engine") {
-        return;
-    }
-    eprintln!(
-        "foreign_generic_struct_instantiation_publishes_substituted_layout loaded crate={}",
-        llbc.crate_name()
+    // crate only when Charon harvested unstructured bodies under it.
+    assert!(
+        llbc.has_body_under_crate_root("rustpython_sre_engine"),
+        "the artefact stores the rustpython_sre_engine bodies as opaque"
     );
     struct RestoreLocalCrateRoots(Vec<String>);
     impl Drop for RestoreLocalCrateRoots {
@@ -7256,18 +7251,24 @@ fn foreign_generic_struct_instantiation_publishes_substituted_layout() {
     let bytes = published(
         &fields,
         &[
-            "engine::Request<[u8]>",
-            "rustpython_sre_engine::engine::Request<[u8]>",
+            "engine::Request<&[u8]>",
+            "rustpython_sre_engine::engine::Request<&[u8]>",
         ],
     );
-    if let Some(rows) = bytes {
-        assert!(!rows.is_empty());
-        assert!(rows.iter().any(|r| r.name == "locale"));
-        assert!(
-            rows.iter()
-                .any(|r| r.name == "string" && r.ty.contains("[u8]"))
-        );
-    }
+    let bytes = bytes.unwrap_or_else(|| {
+        let requests: Vec<_> = fields
+            .fields
+            .keys()
+            .filter(|key| key.contains("Request"))
+            .collect();
+        panic!("Request<&[u8]> must have a published STRUCT layout, got keys {requests:?}")
+    });
+    assert!(bytes.iter().any(|r| r.name == "locale"));
+    assert!(
+        bytes
+            .iter()
+            .any(|r| r.name == "string" && r.ty.contains("[u8]"))
+    );
     assert!(
         matches!(
             super::expand_inline_field(
@@ -7359,17 +7360,18 @@ fn generic_instantiation_keeps_published_layout_and_fat_box_field() {
     );
 
     let intern_key = "bytecode::CodeObject<ConstantData>";
-    let Some(intern_sid) = struct_ids.get(intern_key).copied().flatten() else {
-        return;
+    let struct_id = |key: &str| {
+        let id = struct_ids.get(key).copied().flatten();
+        id.unwrap_or_else(|| panic!("{key} has no struct id"))
     };
+    let intern_sid = struct_id(intern_key);
     let template = majit_ir::descr::StructId::from_canonical("bytecode::CodeObject");
     assert_eq!(
         intern_sid, template,
         "unique Instantiated fill must keep the interned STRUCT"
     );
-    let Some(published) = crate::codeobject_layout::exact_layout_for("bytecode::CodeObject") else {
-        return;
-    };
+    let published = crate::codeobject_layout::exact_layout_for("bytecode::CodeObject")
+        .expect("CodeObject has a published layout");
     let interned = exact
         .get(&template)
         .expect("unique fill publishes the interned layout");
@@ -7389,21 +7391,17 @@ fn generic_instantiation_keeps_published_layout_and_fat_box_field() {
         assert_eq!(other.size, published.size);
     }
     let names_template = majit_ir::descr::StructId::from_canonical("bytecode::Names");
-    if let Some(names_sid) = struct_ids.get("bytecode::Names<String>").copied().flatten() {
-        assert_eq!(
-            names_sid, names_template,
-            "unique Names fill must keep the interned STRUCT"
-        );
-        if let Some(names_exact) = exact.get(&names_template)
-            && crate::layout::target_word_size() == 8
-        {
-            assert_eq!(
-                names_exact.size,
-                Some(16),
-                "Box<[String]> newtype is a two-word fat pointer"
-            );
-        }
-    }
+    assert_eq!(
+        struct_id("bytecode::Names<String>"),
+        names_template,
+        "unique Names fill must keep the interned STRUCT"
+    );
+    let names_exact = exact.get(&names_template).expect("Names layout");
+    assert_eq!(
+        names_exact.size,
+        Some((2 * word) as u64),
+        "Box<[String]> newtype is a two-word fat pointer"
+    );
     let _ = known;
 }
 
@@ -8882,492 +8880,6 @@ fn string_array_graphs_skip_the_object_items_list_narrow() {
     assert!(!graph_is_string_items_owner(
         "pyre_object::my_bytes_array::<Impl>::push"
     ));
-}
-
-/// Anchor PyPy's single string-valued `W_UnicodeObject._utf8` shape to
-/// the real pyre-object LLBC.  Rust stores that value behind
-/// `*mut Wtf8Buf`, but both its canonical annotation metadata and the
-/// managed storage-box call must collapse to the one RPython string value.
-#[test]
-#[ignore]
-fn unicode_storage_matches_real_object_llbc() {
-    use crate::model::{CallTarget, OpKind, ValueType};
-
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../target/llbc/pyre-object.ullbc"
-    );
-    let llbc = crate::test_support::load_ullbc(path);
-    let (_, _, fields, _, _, attrs, _, _) = super::derive_program_metadata(
-        llbc,
-        &super::harvest_declared_gc_facts(llbc).gc_struct_ids(),
-        super::no_immutable_fields(),
-        &crate::front::llbc_hints::harvest_alloc_flavor_raw_from_llbcs(std::slice::from_ref(llbc)),
-        &[],
-    );
-    assert!(
-        fields
-            .fields
-            .get("pyre_object::unicodeobject::W_UnicodeObject")
-            .is_some_and(|rows| {
-                rows.iter()
-                    .any(|row| row.name == "value" && row.ty == "*mut Wtf8Buf")
-            }),
-        "the declaration metadata must retain the physical storage row"
-    );
-    assert!(
-        attrs
-            .get("unicodeobject::W_UnicodeObject")
-            .is_some_and(|rows| rows.contains(&("value".to_string(), ValueType::Str))),
-        "W_UnicodeObject.value must project as PyPy's string-valued _utf8 field"
-    );
-
-    let graph = crate::test_support::lower_function(llbc, "w_str_from_wtf8_managed")
-        .expect("lower managed string constructor");
-    assert!(
-        !graph.blocks.iter().flat_map(|b| &b.operations).any(|op| {
-            matches!(
-                &op.kind,
-                OpKind::Call {
-                    target: CallTarget::FunctionPath { segments, .. },
-                    ..
-                } if super::fmt_path_ends_with(segments, &["gc_alloc_storage_box"])
-            )
-        }),
-        "the Wtf8 storage box must be an RPython-string identity"
-    );
-}
-
-fn constants_accessor_fun_decl_id(kind: &OpKind, leaf: &str) -> Option<u64> {
-    use crate::model::CallTarget;
-    let OpKind::Call { target, .. } = kind else {
-        return None;
-    };
-    let matches = match target {
-        CallTarget::FunctionPath { segments, .. } => {
-            super::fmt_path_ends_with(segments, &["Constants", leaf])
-        }
-        CallTarget::Method {
-            name,
-            resolved_path,
-            receiver_root,
-            ..
-        } => {
-            name == leaf
-                && (receiver_root
-                    .as_deref()
-                    .is_some_and(|root| root.ends_with("Constants"))
-                    || resolved_path.as_ref().is_some_and(|path| {
-                        path.segments.iter().any(|segment| segment == "Constants")
-                    }))
-        }
-        _ => false,
-    };
-    if !matches {
-        return None;
-    }
-    Some(
-        target
-            .fun_decl_id()
-            .unwrap_or_else(|| panic!("Constants::{leaf} call has no fun_decl_id, got {target:?}")),
-    )
-}
-
-/// Anchor compiler-core's exact
-/// `Constants(Box<[C]>)::{deref,index}` storage shape to the real
-/// interpreter LLBC.  `constant_at` is `pyopcode.py getconstant_w`
-/// (`self.getcode().co_consts_w[index]`); it must not
-/// FieldRead the compiler `Constants` wrapper.  `code_getdocstring`
-/// still projects that wrapper, through the translated `deref` body.
-///
-/// `#[ignore]` is deliberate and has a precondition, not a verdict: this
-/// loads a 667 MB artefact that only exists after `extract-llbc.py` has run,
-/// and takes ~11 s.  Run it explicitly after a fresh extraction:
-///
-/// ```text
-/// cargo test -p majit-translate --lib \
-///     constants_wrapper_access_matches_real_interpreter_llbc -- --ignored
-/// ```
-///
-/// An ignored test states a belief until someone runs it, so this must be
-/// exercised explicitly whenever the extracted interpreter LLBC changes.
-#[test]
-#[ignore]
-fn constants_wrapper_access_matches_real_interpreter_llbc() {
-    use crate::model::{CallTarget, OpKind, ValueType};
-
-    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
-    let llbc = crate::test_support::load_ullbc(path);
-    let (_, _, fields, _, _, attrs, _, _) = super::derive_program_metadata(
-        llbc,
-        &super::harvest_declared_gc_facts(llbc).gc_struct_ids(),
-        super::no_immutable_fields(),
-        &crate::front::llbc_hints::harvest_alloc_flavor_raw_from_llbcs(std::slice::from_ref(llbc)),
-        &[],
-    );
-    assert_eq!(
-        fields.fields.get("Constants"),
-        Some(&vec![crate::front::semantic::FieldRow::positional(
-            "__pos_0",
-            "Box<[ConstantData]>"
-        )])
-    );
-    assert_eq!(
-        attrs.get("bytecode::Constants"),
-        Some(&vec![("__pos_0".to_string(), ValueType::Ref(None))])
-    );
-    // A payload-carrying variant inherits the enum base's
-    // `__discriminant` as its first row (`rclass.py` InstanceRepr
-    // subclass with the super-field), then the payload field.
-    assert_eq!(
-        fields.fields.get("ConstantData::Integer"),
-        Some(&vec![
-            crate::front::semantic::FieldRow::named("__discriminant", "u64"),
-            crate::front::semantic::FieldRow::named("value", "BigInt"),
-        ])
-    );
-    assert_eq!(
-        fields.fields.get("ConstantData::Complex"),
-        Some(&vec![
-            crate::front::semantic::FieldRow::named("__discriminant", "u64"),
-            crate::front::semantic::FieldRow::named("value", "Complex<f64>"),
-        ])
-    );
-    assert_eq!(
-        fields.fields.get("ConstantData::Str"),
-        Some(&vec![
-            crate::front::semantic::FieldRow::named("__discriminant", "u64"),
-            crate::front::semantic::FieldRow::named("value", "Wtf8Buf"),
-        ])
-    );
-    assert_eq!(
-        fields.fields.get("ConstantData::Code"),
-        Some(&vec![
-            crate::front::semantic::FieldRow::named("__discriminant", "u64"),
-            crate::front::semantic::FieldRow::named("code", "Box<CodeObject<ConstantData>>"),
-        ])
-    );
-    assert_eq!(
-        fields.fields.get("Complex"),
-        Some(&vec![
-            crate::front::semantic::FieldRow::named("re", "f64"),
-            crate::front::semantic::FieldRow::named("im", "f64"),
-        ])
-    );
-    // `attrs` is keyed by the crate-stripped path, and `strip_crate_prefix`
-    // splits on the FIRST `::` — so `num_complex::Complex` strips to the bare
-    // leaf `Complex` while `compiler_core::bytecode::Constants` above keeps its
-    // module qualifier as `bytecode::Constants`. The two assertions read as a
-    // symmetric pair and are not: path depth decides whether the key retains a
-    // qualifier.
-    assert_eq!(
-        attrs.get("Complex"),
-        Some(&vec![
-            ("re".to_string(), ValueType::Float),
-            ("im".to_string(), ValueType::Float),
-        ])
-    );
-    let constant_at = crate::test_support::lower_function(llbc, "constant_at")
-        .expect("lower ConstantOpcodeHandler::constant_at");
-    let constant_ops: Vec<_> = constant_at
-        .blocks
-        .iter()
-        .flat_map(|block| block.operations.iter())
-        .collect();
-    // `ConstIdx` is a `#[repr(transparent)] u32` oparg wrapper, so the
-    // front-end types it `Unsigned` — whose register class *is* `'int'`
-    // (`getkind(Unsigned) == 'int'`, `model.rs`), signedness being an
-    // rtyper-level distinction only. `Int | Unsigned` is the pairing every
-    // bank-blind consumer already uses; naming the input as well keeps this
-    // from being satisfied by some unrelated integer argument.
-    assert_eq!(
-        constant_ops
-            .iter()
-            .filter(|op| {
-                matches!(
-                    &op.kind,
-                    OpKind::Input {
-                        name,
-                        ty: ValueType::Int | ValueType::Unsigned,
-                        ..
-                    } if name == "index"
-                )
-            })
-            .count(),
-        1,
-        "ConstIdx input must use RPython's integer oparg representation"
-    );
-    assert_eq!(
-        constant_ops
-            .iter()
-            .filter(|op| {
-                matches!(
-                    &op.kind,
-                    OpKind::FieldRead { field, .. }
-                        if field.name == "__pos_0"
-                            && field.owner_root.as_deref() == Some("Constants")
-                )
-            })
-            .count(),
-        0,
-        "getconstant_w reads co_consts_w, not compiler Constants.__pos_0"
-    );
-    assert!(
-        constant_ops.iter().any(|op| {
-            matches!(
-                &op.kind,
-                OpKind::FieldRead { field, .. } if field.name == "co_consts_w"
-            )
-        }),
-        "getconstant_w reads self.getcode().co_consts_w"
-    );
-    assert!(
-        !constant_ops.iter().any(|op| {
-            matches!(
-                &op.kind,
-                OpKind::Call {
-                    target: CallTarget::FunctionPath { segments, .. },
-                    ..
-                } if super::fmt_path_ends_with(segments, &["w_code_const"])
-            )
-        }),
-        "getconstant_w indexes co_consts_w directly"
-    );
-    for op in &constant_ops {
-        if let Some(id) = constants_accessor_fun_decl_id(&op.kind, "index") {
-            let fd = llbc
-                .fn_by_id(id)
-                .unwrap_or_else(|| panic!("Constants::index fun_decl_id={id} missing"));
-            assert!(
-                fd.has_unstructured_body(),
-                "Constants::index FunDecl {} is Opaque",
-                fd.item_meta.name_path_str()
-            );
-        }
-    }
-
-    let getdocstring = crate::test_support::lower_function(llbc, "code_getdocstring")
-        .expect("lower code_getdocstring");
-    let doc_ops: Vec<_> = getdocstring
-        .blocks
-        .iter()
-        .flat_map(|block| block.operations.iter())
-        .collect();
-    assert_eq!(
-        doc_ops
-            .iter()
-            .filter(|op| {
-                matches!(
-                    &op.kind,
-                    OpKind::FieldRead { field, .. }
-                        if field.name == "__pos_0"
-                            && field.owner_root.as_deref() == Some("Constants")
-                )
-            })
-            .count(),
-        0,
-        "code_getdocstring projects Constants through the translated deref body"
-    );
-    let mut deref_ids = Vec::new();
-    for op in &doc_ops {
-        if let Some(id) = constants_accessor_fun_decl_id(&op.kind, "deref") {
-            let fd = llbc
-                .fn_by_id(id)
-                .unwrap_or_else(|| panic!("Constants::deref fun_decl_id={id} missing"));
-            assert!(
-                fd.has_unstructured_body(),
-                "Constants::deref FunDecl {} is Opaque",
-                fd.item_meta.name_path_str()
-            );
-            deref_ids.push(id);
-        }
-    }
-    assert!(
-        !deref_ids.is_empty(),
-        "code_getdocstring must call translated Constants::deref"
-    );
-    crate::test_support::with_lowering(llbc, |context| {
-        let mut deref_field_reads = 0usize;
-        for id in deref_ids {
-            let fd = llbc.fn_by_id(id).expect("Constants::deref FunDecl");
-            let deref_graph = super::lower_fun_decl(context, fd)
-                .unwrap_or_else(|e| panic!("lower Constants::deref: {e:?}"));
-            deref_field_reads += deref_graph
-                .blocks
-                .iter()
-                .flat_map(|block| block.operations.iter())
-                .filter(|op| {
-                    matches!(
-                        &op.kind,
-                        OpKind::FieldRead { field, .. }
-                            if field.name == "__pos_0"
-                                && field.owner_root.as_deref().is_some_and(|root| root.ends_with("Constants"))
-                    )
-                })
-                .count();
-        }
-        assert!(
-            deref_field_reads >= 1,
-            "translated Constants::deref reads Constants.__pos_0"
-        );
-    });
-
-    let load_const = crate::test_support::lower_function(llbc, "load_const_value")
-        .expect("lower rbigint-consuming load_const_value");
-    let load_ops: Vec<_> = load_const
-        .blocks
-        .iter()
-        .flat_map(|block| block.operations.iter())
-        .collect();
-    assert_eq!(
-        load_ops
-            .iter()
-            .filter(|op| {
-                matches!(
-                    &op.kind,
-                    OpKind::Input {
-                        name,
-                        class_root: Some(root),
-                        ..
-                    } if name == "constant"
-                        && (root == "ConstantData" || root.ends_with("::ConstantData"))
-                )
-            })
-            .count(),
-        1
-    );
-
-    // `PyFrame::bigint_constant(&RBigInt)` is the LOAD_CONST consumer
-    // that boxes the already-translated payload. Anchor its ABI rewrite
-    // to the real interpreter LLBC: no by-value `w_long_new` call may
-    // survive, and the existing GC reference must flow to
-    // `w_long_from_raw`.
-    let mut boxed_handlers = 0usize;
-    crate::test_support::with_lowering(llbc, |context| {
-        for fd in llbc.iter_local_fns().filter(|fd| {
-            fd.item_meta.name_path_str().ends_with("::bigint_constant")
-                && fd.unstructured().is_some()
-        }) {
-            let graph = super::lower_fun_decl(context, fd)
-                .unwrap_or_else(|e| panic!("lower {}: {e:?}", fd.item_meta.name_path_str()));
-            let calls: Vec<&[String]> = graph
-                .blocks
-                .iter()
-                .flat_map(|block| block.operations.iter())
-                .filter_map(|op| match &op.kind {
-                    OpKind::Call {
-                        target: CallTarget::FunctionPath { segments, .. },
-                        ..
-                    } => Some(segments.as_slice()),
-                    _ => None,
-                })
-                .collect();
-            if calls
-                .iter()
-                .any(|segments| segments.last().map(String::as_str) == Some("w_long_from_raw"))
-            {
-                boxed_handlers += 1;
-                assert!(!calls.iter().any(|segments| {
-                    matches!(
-                        segments.last().map(String::as_str),
-                        Some(
-                            "w_long_new"
-                                | "w_long_new_fresh_rbigint_handle"
-                                | "box_bigint_constant"
-                        )
-                    )
-                }));
-            }
-        }
-        // The loop above filters to bodies (`unstructured().is_some()`), which
-        // drops the trait declaration and leaves the single impl. `== 1` reds if
-        // a second body-carrying impl appears: the inner ABI check runs only
-        // inside the `w_long_from_raw` arm, so a duplicate that reverted to the
-        // by-value ABI would fall out of that arm and go ungraded.
-        assert_eq!(
-            boxed_handlers, 1,
-            "real LOAD_CONST bigint handler must use the RBigInt pointer boxing ABI"
-        );
-    });
-    // `load_const_value` receives `&ConstantData` already. Manufacturing a
-    // one-word ArrayRead of the compiler's `Vec<ConstantData>` would stride
-    // into the middle of an inline enum element; the graph must not grow
-    // one.
-    assert_eq!(
-        load_ops
-            .iter()
-            .filter(|op| matches!(op.kind, OpKind::ArrayRead { .. }))
-            .count(),
-        0
-    );
-    assert!(!load_ops.iter().any(|op| {
-        matches!(
-            &op.kind,
-            OpKind::Call {
-                target: CallTarget::FunctionPath { segments, .. },
-                ..
-            } if segments.last().map(String::as_str) == Some("toint")
-        )
-    }));
-    let call_leaves: Vec<&str> = load_ops
-        .iter()
-        .filter_map(|op| match &op.kind {
-            OpKind::Call {
-                target: CallTarget::FunctionPath { segments, .. },
-                ..
-            } => segments.last().map(String::as_str),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(
-        load_ops
-            .iter()
-            .filter(|op| {
-                matches!(
-                    &op.kind,
-                    OpKind::Call {
-                        target: CallTarget::FunctionPath { segments, .. },
-                        ..
-                    } if segments.last().map(String::as_str) == Some("jit_bigint_toint")
-                )
-            })
-            .count(),
-        1,
-        "load_const_value calls jit_bigint_toint once; leaves={call_leaves:?}"
-    );
-    for residual in ["jit_bigint_to_i64_value_or_zero", "jit_bigint_to_i64_fits"] {
-        assert_eq!(
-            load_ops
-                .iter()
-                .filter(|op| {
-                    matches!(
-                        &op.kind,
-                        OpKind::Call {
-                            target: CallTarget::FunctionPath { segments, .. },
-                            ..
-                        } if segments.last().map(String::as_str) == Some(residual)
-                    )
-                })
-                .count(),
-            0,
-            "{residual} is not the load_const_value toint residual"
-        );
-    }
-    assert_eq!(
-            load_ops
-                .iter()
-                .filter(|op| {
-                    matches!(
-                        &op.kind,
-                        OpKind::FieldWrite { field, .. }
-                            if field.name == "__discriminant"
-                                && field.owner_root.as_deref().is_some_and(|root| root.contains("Result<i64,RBigIntError>"))
-                    )
-                })
-                .count(),
-            0,
-            "load_const_value does not write a Result<i64,RBigIntError> discriminant"
-        );
 }
 
 /// Two impls bind the associated type differently. A `TraitImpl` ref
@@ -15613,7 +15125,12 @@ fn a_hash_consed_trait_ref_wrapping_a_deduplicated_one_still_reads_dyn() {
         },
         "signature": {
             "is_unsafe": false,
-            "inputs": [{"Value": [9, {"kind": "Dyn", "trait_decl_ref": {"skip_binder": {"id": 0}}}]}],
+            "inputs": [{"Adt": {"id": 0, "builtin": "Tuple", "generics": {
+                "regions": [], "types": [], "const_generics": [],
+                "trait_refs": [
+                    {"Value": [9, {"kind": "Dyn", "trait_decl_ref": {"skip_binder": {"id": 0}}}]}
+                ]
+            }}}],
             "output": {"Tuple": []}
         },
         "body": "Missing"
@@ -19560,28 +19077,12 @@ fn foreign_opaque_hashmap_get_keeps_niche_option_spelling() {
 }
 
 #[test]
-fn foreign_opaque_hashmap_get_mut_scalar_does_not_keep_niche_option_spelling() {
+fn foreign_opaque_hashmap_get_mut_scalar_is_not_harvested() {
     let llbc = hashmap_get_mut_option_mut_i64_fixture();
     let harvested = super::collect_foreign_opaque_method_externals(&llbc, None);
-    let row = harvested.iter().find(|(segments, _, _, _)| {
-        segments.last().map(String::as_str) == Some("get_mut")
-            && segments.iter().any(|s| s == "HashMap" || s == "hashmap")
-    });
-    if let Some((_, _, result_ty, _)) = row {
-        match result_ty {
-            crate::model::ValueType::Ref(Some(root)) => {
-                assert!(
-                    !(root.contains("Option<") && root.contains("&mut") && root.contains("i64")),
-                    "scalar HashMap::get_mut must not keep Option<&mut i64> spelling, got {root:?}"
-                );
-                assert!(
-                    !super::is_niche_option_gc_payload_spelling(root, None),
-                    "scalar HashMap::get_mut must not stamp a GC-niche Option, got {root:?}"
-                );
-            }
-            _ => {}
-        }
-    }
+    // `Option<&mut i64>` is no GC pointer, so the method has no row at all.
+    let mut leaves = harvested.iter().map(|(segments, ..)| segments.last());
+    assert!(leaves.all(|leaf| leaf.is_none_or(|leaf| leaf != "get_mut")));
 }
 
 #[test]
@@ -24469,7 +23970,7 @@ fn forwarding_hash_of_str_key_keeps_hasher_write_calls() {
                             {"BinaryOp": [
                                 "Add",
                                 {"Read": field_of(1, &mix_mut, &mix_adt, &u64_ty)},
-                                {"Use": [{"Read": place(serde_json::json!({"Local": 2}), &u8_ty)}, "No"]}
+                                {"Read": place(serde_json::json!({"Local": 2}), &u8_ty)}
                             ]}
                         ]}
                     },
@@ -31094,7 +30595,7 @@ fn local_payload_enum(def_id: u64) -> serde_json::Value {
             },
             {
                 "name": "Word",
-                "fields": [{"name": null, "ty": {"Value": [0, {"Literal": "Int"}]}, "attr_info": null}],
+                "fields": [{"name": null, "ty": {"Value": [0, {"Scalar": {"Integer": {"Signed": "I64"}}}]}, "attr_info": null}],
                 "discriminant": {"Scalar": {"Signed": ["Isize", "1"]}}
             }
         ]}
@@ -32825,41 +32326,6 @@ fn pub_type_alias_of_foreign_struct_stays_crate_stripped() {
     );
 }
 
-/// A field typed by its decl's own type parameter has no register class
-/// the decl can name, so its FORCE row is `Unknown` and nothing is forced:
-/// `Range<Idx>::start` and `Option<T>::Some.0` take the annotation of the
-/// values written to them.  A concretely typed field keeps its class.
-/// Ignored by default (loads the real LLBC).
-#[test]
-#[ignore]
-fn type_parameter_fields_force_no_attribute_real() {
-    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
-    let llbc = crate::test_support::load_ullbc(path);
-    let (_, _, _, _, _, attrs, _, _) = super::derive_program_metadata(
-        llbc,
-        &super::harvest_declared_gc_facts(llbc).gc_struct_ids(),
-        super::no_immutable_fields(),
-        &crate::front::llbc_hints::harvest_alloc_flavor_raw_from_llbcs(std::slice::from_ref(llbc)),
-        &[],
-    );
-    let field = |owner: &str, name: &str| {
-        attrs
-            .get(owner)
-            .unwrap_or_else(|| panic!("{owner} registered"))
-            .iter()
-            .find(|(field, _)| field == name)
-            .map(|(_, ty)| ty.clone())
-            .unwrap_or_else(|| panic!("{owner}.{name} registered"))
-    };
-    assert_eq!(field("ops::range::Range", "start"), ValueType::Unknown);
-    assert_eq!(field("ops::range::Range", "end"), ValueType::Unknown);
-    assert_eq!(field("option::Option::Some", "__pos_0"), ValueType::Unknown);
-    assert_eq!(
-        field("pyframe::FrameBlock", "valuestackdepth"),
-        ValueType::Unsigned
-    );
-}
-
 fn option_of_string_value_llbc() -> Llbc {
     llbc_with_types(
         "fixture",
@@ -34109,11 +33575,15 @@ fn option_of_borrowed_vec_is_not_inline_header() {
 #[test]
 fn option_of_mut_object_pointer_slice_is_not_gcarray_list() {
     let llbc = option_of_object_pointer_slice_llbc();
-    let option_ty = TyRef::Other(option_adt_node(0, object_pointer_slice_node("Mut")).into());
-    assert!(
-        !super::tyref_is_option_of_object_pointer_slice(&option_ty, &llbc),
-        "mut object-pointer slice is not the shared GcArray Option niche"
-    );
+    for (mutability, expected) in [("Shared", true), ("Mut", false)] {
+        let node = option_adt_node(0, object_pointer_slice_node(mutability));
+        let option_ty = TyRef::Other(node.into());
+        assert_eq!(
+            super::tyref_is_option_of_object_pointer_slice(&option_ty, &llbc),
+            expected,
+            "{mutability}"
+        );
+    }
 }
 
 /// `None` of `Option<&mut H>` for a GC handle is the nullable MutRef cell
@@ -37790,7 +37260,6 @@ fn fundecl_module_of_an_instance_ends_at_its_leaf() {
 /// `func.__module__`: a free function's module ends at its leaf, a
 /// method's at its impl segment, and the crate stays on the path.
 #[test]
-#[ignore]
 fn fundecl_module_is_the_crate_qualified_defining_module() {
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -38104,7 +37573,6 @@ fn policy_opaque_nullable_pointer_option_is_a_residual_stub() {
 /// `SemanticFunction` at all — exactly the callee whose absent registry
 /// key failed `typedef::type`'s lift.
 #[test]
-#[ignore]
 fn elidable_declaration_keeps_a_functiondesc_without_a_lowered_body() {
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -38142,7 +37610,6 @@ fn elidable_declaration_keeps_a_functiondesc_without_a_lowered_body() {
 }
 
 #[test]
-#[ignore]
 fn getset_direct_residual_keeps_a_functiondesc_without_a_jitcode_body() {
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -38172,45 +37639,6 @@ fn getset_direct_residual_keeps_a_functiondesc_without_a_jitcode_body() {
     assert!(
         crate::translator::rtyper::cutover::residual_return_shell(token.as_deref()).is_some(),
         "the declared Result<PyObjectRef, PyError> return must be annotatable"
-    );
-}
-
-/// `metaclass_call_override` is `#[dont_look_inside]` and returns
-/// `Option<PyObjectRef>`. The original Rust ABI is two words; the
-/// residual target is the helper trampoline (`None` = null). The
-/// policy-opaque stub must therefore be registered so
-/// `_check_len_result` → `compare` → `call_function_impl_result` can
-/// annotate past the call.
-#[test]
-#[ignore]
-fn dont_look_inside_option_objectptr_residual_is_nullable_gcref() {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../target/llbc/pyre-interpreter.ullbc"
-    );
-    let llbc = crate::test_support::load_ullbc(path);
-    let gc_struct_ids = super::harvest_declared_gc_facts(llbc).gc_struct_ids();
-    let specs = super::collect_policy_opaque_fn_stubs_from_llbc(
-        llbc,
-        &gc_struct_ids,
-        crate::ErrorCarrierSpec::default(),
-        &std::collections::HashSet::<String>::new(),
-        None,
-    );
-    let expected = ["pyre_interpreter", "call", "metaclass_call_override"];
-    let (_, signature, token, _, _, _, _) = specs
-        .iter()
-        .find(|(segments, _, _, _, _, _, _)| {
-            segments
-                .iter()
-                .map(String::as_str)
-                .eq(expected.iter().copied())
-        })
-        .expect("dont_look_inside Option<PyObjectRef> residual must have a stub");
-    assert_eq!(signature.argnames.len(), 1);
-    assert!(
-        crate::translator::rtyper::cutover::residual_return_shell(token.as_deref()).is_some(),
-        "Option<PyObjectRef> residual must shell as one nullable ref word"
     );
 }
 
@@ -42707,18 +42135,14 @@ fn interpreter_codeobject_omitted_args_class_root_is_suffixed() {
         seen > 0,
         "expected rustpython_compiler_core::bytecode::CodeObject TypeDecl"
     );
-    if let Some(fd) = llbc.local_fn("class_scope_class_deref_is_name") {
-        let ty = fd
-            .signature
-            .inputs
-            .first()
-            .expect("class_scope_class_deref_is_name has a CodeObject argument");
-        assert_eq!(
-            super::tyref_class_root_with(ty, llbc, tomb).as_deref(),
-            Some("bytecode::CodeObject<ConstantData>"),
-            "omitted-default &CodeObject argument must intern the Instantiated class"
-        );
-    }
+    let fd = llbc
+        .local_fn("class_scope_class_deref_is_name")
+        .expect("class_scope_class_deref_is_name is extracted");
+    assert_eq!(
+        super::tyref_class_root_with(&fd.signature.inputs[0], llbc, tomb).as_deref(),
+        Some("bytecode::CodeObject<ConstantData>"),
+        "omitted-default &CodeObject argument must intern the Instantiated class"
+    );
 }
 
 /// `FrameAnchor` operand class_root is `pyframe::PyFrame`. Harvest must

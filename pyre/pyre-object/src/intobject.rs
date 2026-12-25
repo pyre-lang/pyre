@@ -636,24 +636,6 @@ mod tests {
         }
     }
 
-    /// `intobject.py wrapint` in-cache branch — only meaningful
-    /// when `WITHPREBUILTINT=true`. Skipped otherwise (no prebuilt
-    /// pool means there is no boundary to test).
-    #[test]
-    fn test_prebuilt_cache_boundary() {
-        if !WITHPREBUILTINT {
-            return;
-        }
-        let low = w_int_new(PREBUILTINTFROM);
-        let high = w_int_new(PREBUILTINTTO - 1);
-        unsafe {
-            assert_eq!(w_int_get_value(low), PREBUILTINTFROM);
-            assert_eq!(w_int_get_value(high), PREBUILTINTTO - 1);
-        }
-        assert_eq!(low, w_int_new(PREBUILTINTFROM));
-        assert_eq!(high, w_int_new(PREBUILTINTTO - 1));
-    }
-
     #[test]
     fn test_outside_cache_allocates_fresh() {
         let a = w_int_new(1000);

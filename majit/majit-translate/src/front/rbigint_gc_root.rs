@@ -1530,7 +1530,7 @@ mod tests {
     fn option_is_some_is_judged_like_any_other_callee() {
         let empty = HashSet::new();
         let arg = shared_ref(option_of_root());
-        let dest = serde_json::json!({"Scalar": {"Bool": null}});
+        let dest = serde_json::json!({"Scalar": "Bool"});
         let residual = llbc_with_types(
             "fixture",
             vec![root_type_decl(), option_type_decl()],

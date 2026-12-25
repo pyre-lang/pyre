@@ -16033,13 +16033,10 @@ mod tests {
         let outcome =
             dual_gate_outcome_from_cache(&graph, &registry, cc.function_graphs(), &drain_path)
                 .expect("publish reads the cache");
-        if let DualGateOutcome::Skip(reason) = &outcome {
-            assert_ne!(
-                non_arm_skip_category(reason),
-                Some("two-phase-never-a-subject"),
-                "harvest drain must find the identity-BFS subject, got {reason}"
-            );
-        }
+        assert!(
+            matches!(outcome, DualGateOutcome::Match { .. }),
+            "harvest drain must find the identity-BFS subject, got {outcome:?}"
+        );
     }
 
     fn origin_and_access_direct_fixture() -> (
@@ -17029,23 +17026,17 @@ mod tests {
         );
         let outcome = dual_gate_outcome_from_cache(&ad, &registry, &graphs, &ad_path)
             .expect("publish reads the cache");
-        match outcome {
-            DualGateOutcome::Skip(reason) => {
-                assert!(
-                    !reason.contains("legacy=Signed, real=Unknown"),
-                    "AccessDirect getter must type Signed like the plain twin, got {reason}"
-                );
-            }
-            DualGateOutcome::Match {
-                real_value_to_var, ..
-            } => {
-                assert_eq!(
-                    kind_of_in(&real_value_to_var, &signed),
-                    ConcreteType::Signed,
-                    "AccessDirect Int formal must publish Signed"
-                );
-            }
-        }
+        let DualGateOutcome::Match {
+            real_value_to_var, ..
+        } = outcome
+        else {
+            panic!("AccessDirect getter must type like the plain twin, got {outcome:?}");
+        };
+        assert_eq!(
+            kind_of_in(&real_value_to_var, &signed),
+            ConcreteType::Signed,
+            "AccessDirect Int formal must publish Signed"
+        );
     }
 
     fn test_pygraph(name: &str) -> Rc<PyGraph> {
@@ -27188,38 +27179,6 @@ mod tests {
                 .iter()
                 .all(|op| !op.contains("opname: \"mul\"")),
             "rtyped repeat output must contain no mul: {rtyped_output:?}"
-        );
-    }
-
-    #[test]
-    fn cutover_blocked_subject_block_is_excluded_from_per_block_transform() {
-        let _lock = anchor_lock();
-        // A blocked block is represented by `annotated[key] = None`, just as
-        // in the subject drive. It must never enter the per-block transform
-        // or rtyper walk; the subject guard aborts before specialization.
-        let blocked = crate::flowspace::model::Block::shared(vec![]);
-        let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
-        ann.annotated
-            .borrow_mut()
-            .insert(BlockKey::of(&blocked), None);
-        ann.all_blocks
-            .borrow_mut()
-            .insert(BlockKey::of(&blocked), blocked.clone());
-
-        let raw_subject_blocks = vec![blocked];
-        let annotated = ann.annotated.borrow();
-        let subject_blocks: Vec<_> = raw_subject_blocks
-            .into_iter()
-            .filter(|block| matches!(annotated.get(&BlockKey::of(block)), Some(Some(_))))
-            .collect();
-        drop(annotated);
-        crate::translator::transform::transform_allocate(&ann, &subject_blocks);
-        eprintln!(
-            "[cutover_blocked_subject_block_is_excluded_from_per_block_transform] {:?}",
-            subject_blocks
-                .iter()
-                .map(|block| BlockKey::of(block).as_usize())
-                .collect::<Vec<_>>()
         );
     }
 

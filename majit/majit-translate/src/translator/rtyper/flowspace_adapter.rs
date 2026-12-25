@@ -16241,59 +16241,6 @@ mod tests {
         );
     }
 
-    /// The frontend cannot see the adapter's expansion: `lower_function`
-    /// still contains the raw `alloc::vec::from_elem` call, while the
-    /// flowspace graph must carry `newlist` + `mul` instead.  This real-LLBC
-    /// anchor therefore runs both stages and checks the adapter output.
-    #[test]
-    #[ignore]
-    fn parse_builtin_signature_has_no_residual_vec_from_elem_after_adaptation() {
-        let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
-        let llbc = crate::test_support::load_ullbc(path);
-        let legacy = crate::test_support::lower_function(llbc, "parse_builtin_signature")
-            .expect("lower parse_builtin_signature");
-        let raw_from_elem = legacy
-            .blocks
-            .iter()
-            .flat_map(|b| &b.operations)
-            .filter(|op| {
-                matches!(
-                    &op.kind,
-                    OpKind::Call {
-                        target: crate::model::CallTarget::FunctionPath { segments, .. },
-                        ..
-                    } if is_vec_from_elem_segments(segments, 2)
-                )
-            })
-            .count();
-        assert!(raw_from_elem > 0, "fixture must contain vec::from_elem");
-
-        let var_map = build_value_to_variable_map(&legacy);
-        let value_map = build_value_to_hlvalue_map(&legacy, &var_map);
-        let registry = empty_call_registry();
-        let expansions = legacy
-            .blocks
-            .iter()
-            .flat_map(|b| &b.operations)
-            .filter(|op| {
-                matches!(
-                    &op.kind,
-                    OpKind::Call {
-                        target: crate::model::CallTarget::FunctionPath { segments, .. },
-                        ..
-                    } if is_vec_from_elem_segments(segments, 2)
-                )
-            })
-            .map(|op| translate_op(op, &value_map, &registry).expect("adapt from_elem"))
-            .collect::<Vec<_>>();
-        assert!(!expansions.is_empty());
-        for translated in expansions {
-            assert_eq!(translated.len(), 2);
-            assert_eq!(translated[0].opname, "newlist");
-            assert_eq!(translated[1].opname, "mul");
-        }
-    }
-
     #[test]
     fn translate_op_getslice_minusone_expands_after_annotation() {
         let mut value_map: HashMap<Variable, Hlvalue> = HashMap::new();

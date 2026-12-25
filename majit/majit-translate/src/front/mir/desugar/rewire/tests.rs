@@ -774,6 +774,8 @@ fn stored_scoped_result_constructor_is_not_rewrapped() {
             .all(|block| !matches!(block.exitswitch, Some(ExitSwitch::LastException))),
         "a constructor arm does not raise"
     );
+    // The mapped payload and the result of `map`.
+    assert_eq!(transparent_ctor_count(&graph, "Some"), 2);
     assert_eq!(transparent_ctor_count(&graph, "Ok"), 0);
     assert_eq!(transparent_ctor_count(&graph, "Err"), 0);
 }
@@ -1531,6 +1533,7 @@ fn option_ok_or_else_pointer_niche_none_is_not_a_void_value() {
             }
         }
     }
+    assert!(!const_none_vars.is_empty(), "the None test has a ConstNone");
     for block in &graph.blocks {
         for link in &block.exits {
             for arg in &link.args {

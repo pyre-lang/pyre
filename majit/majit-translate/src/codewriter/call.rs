@@ -31352,7 +31352,14 @@ mod tests {
         *hinted.annotation.borrow_mut() = x.annotation.borrow().clone();
         let _fresh = push_hint_fresh_virtualizable(&mut caller, entry, hinted);
         cc.register_function_graph(caller_path.clone(), caller);
-        cc.annotate_access_directly(&[caller_path]);
+        // Annotations live in cells the graphs share, so compare the text.
+        let dump = |cc: &CallControl| {
+            let graph = cc.function_graphs().get(&caller_path).expect("caller");
+            format!("{graph:?}")
+        };
+        let before = dump(&cc);
+        cc.annotate_access_directly(std::slice::from_ref(&caller_path));
+        assert_eq!(dump(&cc), before);
     }
 
     /// A join copies the flag onto the target block's inputarg.
@@ -44088,6 +44095,11 @@ mod tests {
     fn finish_is_noop_when_no_driver_has_virtualizable_info() {
         let mut cc = cc_with_one_driver();
         cc.finish();
+        assert!(
+            cc.jitdrivers_sd
+                .iter()
+                .all(|jd| jd.virtualizable_info.is_none())
+        );
     }
 
     #[test]
@@ -51300,13 +51312,11 @@ mod tests {
                     .map(|(_, op)| format!("{:?}", op.kind))
                     .collect::<Vec<_>>()
             );
-            match converted_readwrite(&name, graph) {
-                ReadWriteEffects::Set(set) => assert!(
-                    !set.is_empty(),
-                    "effect-graph {cast} setfield is a write, got {set:?}"
-                ),
-                ReadWriteEffects::Top => {}
-            }
+            let effects = converted_readwrite(&name, graph);
+            assert!(
+                matches!(&effects, ReadWriteEffects::Set(set) if !set.is_empty()),
+                "effect-graph {cast} setfield is a write, got {effects:?}"
+            );
         }
     }
 

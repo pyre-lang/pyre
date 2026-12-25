@@ -7068,7 +7068,7 @@ fn memo_hinted_multi_assigned_dest_sites_in_interpreter_ullbc() {
     ];
     let mut sites: Vec<(String, String, String, usize, u64)> = Vec::new();
     for path in paths {
-        if !std::path::Path::new(path).exists() {
+        if !crate::test_support::artifacts_present(&[path]) {
             continue;
         }
         let llbc = crate::test_support::load_ullbc(path);
@@ -9220,7 +9220,7 @@ fn str_reader_fun(path: &[&str], global_id: u64) -> serde_json::Value {
 }
 
 fn bool_scalar_ty() -> serde_json::Value {
-    serde_json::json!({"Scalar": {"Bool": []}})
+    serde_json::json!({"Scalar": "Bool"})
 }
 
 fn anon_str_global(def_id: u64, leaf: &str, text: &str) -> serde_json::Value {

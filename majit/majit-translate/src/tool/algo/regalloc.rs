@@ -1243,31 +1243,8 @@ mod tests {
     fn fused_exitswitch_args_stay_live_until_branch() {
         let mut graph = FunctionGraph::new("test");
         let entry = graph.startblock;
-        let seed_var = push_int_input(&mut graph, entry, "seed");
-        let x_var = graph
-            .push_op_var(
-                entry,
-                OpKind::BinOp {
-                    op: "add".into(),
-                    lhs: seed_var.clone(),
-                    rhs: seed_var.clone(),
-                    result_ty: ValueType::Int,
-                },
-                true,
-            )
-            .unwrap();
-        let y_var = graph
-            .push_op_var(
-                entry,
-                OpKind::BinOp {
-                    op: "sub".into(),
-                    lhs: seed_var.clone(),
-                    rhs: seed_var.clone(),
-                    result_ty: ValueType::Int,
-                },
-                true,
-            )
-            .unwrap();
+        let [x_var, y_var] =
+            [1, 2].map(|n| graph.push_op_var(entry, OpKind::ConstInt(n), true).unwrap());
         let false_block = graph.create_block();
         let true_block = graph.create_block();
         graph.set_return(false_block, None);
@@ -1285,13 +1262,12 @@ mod tests {
             vec![false_link, true_link],
         );
 
-        FunctionGraph::set_concretetype_of_inline(&seed_var, ConcreteType::Signed);
         FunctionGraph::set_concretetype_of_inline(&x_var, ConcreteType::Signed);
         FunctionGraph::set_concretetype_of_inline(&y_var, ConcreteType::Signed);
         let result = perform_register_allocation(&graph, RegKind::Int);
         assert_ne!(
-            result.color_for_variable(&x_var),
-            result.color_for_variable(&y_var),
+            result.color_for_variable(&x_var).expect("x is coloured"),
+            result.color_for_variable(&y_var).expect("y is coloured"),
             "fused exitswitch operands are both read by GotoIfNotOp"
         );
     }

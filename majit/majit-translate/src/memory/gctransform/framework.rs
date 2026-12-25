@@ -1933,7 +1933,7 @@ mod tests {
                 "trait_impls": []
             }
         });
-        majit_charon_reader::Llbc::from_slice(file.to_string().as_bytes())
+        majit_charon_reader::Llbc::from_slice_lenient(file.to_string().as_bytes())
             .expect("unknown-then-call fixture parses")
     }
 

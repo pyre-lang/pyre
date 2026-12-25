@@ -8611,6 +8611,7 @@ mod tests {
     fn make_instance_dict_uses_shared_fake_carriers() {
         use pyre_object::dictmultiobject::{DictStrategy, StrategyKind};
 
+        crate::typedef::init_typeobjects();
         crate::test_hooks::install_hash_hook();
         unsafe {
             let first = make_instance_dict();
@@ -8628,18 +8629,10 @@ mod tests {
             let first_carrier =
                 (*(first as *const pyre_object::W_DictObject)).dstorage as PyObjectRef;
             assert_eq!(_obj_getdict(first_carrier), first);
-            // The carrier is allocated with `w_class = PY_NULL`, so it reaches
-            // `maybe_register_user_finalizer`. Its type resolves through the
-            // `INSTANCE_TYPE` fallback, whose `hasuserdel` is false — but the
-            // app-level type registry is not initialized in a bare lib test,
-            // so `r#type` answers None here and the check only runs once a
-            // registry exists.
-            if let Some(carrier_type) = crate::typedef::r#type(first_carrier) {
-                assert!(
-                    !pyre_object::w_type_get_hasuserdel(carrier_type.as_ptr()),
-                    "the fake carrier must not enter the user-finalizer queue"
-                );
-            }
+            // The shared terminator names no class (`space.fromcache` builds it
+            // with `None`), so `maybe_register_user_finalizer` has nothing to
+            // ask and the carrier stays off the finalizer queue.
+            assert_eq!(crate::typedef::r#type(first_carrier), None);
 
             // The shared terminator keeps mapdict.py:310's `allow_unboxing`
             // default, so every write type-inspects its value. `sentinel` is a

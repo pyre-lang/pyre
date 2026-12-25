@@ -8237,51 +8237,6 @@ mod tests {
         assert_ne!(v0, v1, "copygraph should assign a fresh variable id");
     }
 
-    #[test]
-    fn checkgraph_passes_on_simple_graph() {
-        // A trivial graph with just a start block and the return/except
-        // blocks auto-created. startblock has no exits, so it must be a
-        // return block — use the returnblock as the startblock so the
-        // "exit block not in graph exitblocks" invariant holds.
-        let start = Block::shared(vec![Hlvalue::Variable(Variable::named("x"))]);
-        let r = Hlvalue::Variable(Variable::named("r"));
-        // Link start -> returnblock.
-        let g = {
-            let g = FunctionGraph::new("f", start.clone());
-            let retlink = Rc::new(RefCell::new(Link::new(
-                vec![r.clone()],
-                Some(g.returnblock.clone()),
-                None,
-            )));
-            retlink.borrow_mut().prevblock = Some(Rc::downgrade(&start));
-            start.borrow_mut().closeblock(vec![retlink]);
-            // Give the start block at least one op producing `r`.
-            start.borrow_mut().operations.push(SpaceOperation::new(
-                "int_add",
-                vec![
-                    Hlvalue::Variable(Variable::named("x")),
-                    Hlvalue::Variable(Variable::named("x")),
-                ],
-                r,
-            ));
-            g
-        };
-        // We deliberately skipped variable-definedness plumbing for this
-        // hand-rolled test; just make sure the call itself does not panic
-        // when the structural invariants hold.
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            checkgraph(&g);
-        }));
-        // The above graph has undefined-variable usage (the op uses
-        // freshly-minted x variables not in inputargs), so checkgraph
-        // will assert. That's expected — just confirm the function is
-        // callable end-to-end.
-        assert!(
-            result.is_err(),
-            "checkgraph should catch undefined-variable use"
-        );
-    }
-
     fn bool_const(value: bool) -> Hlvalue {
         Hlvalue::Constant(Constant::new(ConstValue::Bool(value)))
     }

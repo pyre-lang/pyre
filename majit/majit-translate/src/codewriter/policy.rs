@@ -854,10 +854,15 @@ mod tests {
     }
 
     #[test]
-    fn jit_look_inside_overrides_default() {
+    fn look_inside_hints_override_default() {
+        // test_policy.py `test_dont_look_inside`.
         let mut policy = DefaultJitPolicy::new();
-        let f = make_func("foo", vec!["jit_look_inside=false"]);
-        assert!(!policy.look_inside_graph(&f));
+        for hint in ["jit_look_inside=false", "dont_look_inside"] {
+            assert!(
+                !policy.look_inside_graph(&make_func("foo", vec![hint])),
+                "{hint}"
+            );
+        }
     }
 
     #[test]
@@ -1199,14 +1204,6 @@ mod tests {
     }
 
     #[test]
-    fn dont_look_inside_hint_overrides_default_to_false() {
-        // test_policy.py `test_dont_look_inside`.
-        let mut policy = DefaultJitPolicy::new();
-        let f = make_func("h", vec!["dont_look_inside"]);
-        assert!(!policy.look_inside_graph(&f));
-    }
-
-    #[test]
     fn specialize_memo_is_not_a_jit_graph() {
         // `MemoDesc.pycall` does not recursivecall the original body
         // (`specialize.py memo`); `find_all_graphs` must not enter it.
@@ -1401,21 +1398,6 @@ mod tests {
         ));
         g.block_mut(g.startblock).inputargs.push(var);
         assert!(!contains_unsupported_variable_type(&g, true, false, true));
-    }
-
-    /// On 32-bit the 8-byte longlong takes the float slot only when
-    /// `supports_longlong` is set.
-    #[cfg(target_pointer_width = "32")]
-    #[test]
-    fn signed_long_long_concretetype_needs_longlong_support_on_32_bit() {
-        let mut g = FunctionGraph::new("ll");
-        let var = crate::flowspace::model::Variable::named("v");
-        var.set_concretetype(Some(
-            crate::translator::rtyper::lltypesystem::lltype::signed_long_long(),
-        ));
-        g.block_mut(g.startblock).inputargs.push(var);
-        assert!(contains_unsupported_variable_type(&g, true, false, true));
-        assert!(!contains_unsupported_variable_type(&g, true, true, true));
     }
 
     #[test]

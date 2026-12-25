@@ -16,6 +16,9 @@ use rustpython_compiler::{Mode, compile as rp_compile};
 use rustpython_compiler_core::bytecode::CodeObject;
 use std::sync::OnceLock;
 
+mod artifact;
+pub use artifact::artifacts_present;
+
 pub const INTERPRETER_LLBC: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../target/llbc/pyre-interpreter.ullbc"
@@ -270,11 +273,7 @@ pub fn load_llbc(path: &'static str) -> &'static Llbc {
 
 /// `None` when the artefact has not been extracted, so the caller can skip.
 pub fn load_llbc_if_present(path: &'static str) -> Option<&'static Llbc> {
-    if !std::path::Path::new(path).is_file() {
-        eprintln!("skipping: {path} is missing; run `python3 scripts/extract-llbc.py`");
-        return None;
-    }
-    Some(load_llbc(path))
+    artifacts_present(&[path]).then(|| load_llbc(path))
 }
 
 /// Lower one named declaration, reusing the artefact's shared context.

@@ -921,6 +921,10 @@ jobs:
       #
       # `majit-backend-wasm --lib` is excluded from `--all` and run
       # serially below on Linux/Windows. See the in-script comment.
+      env:
+        # `Verify prepared Charon/LLBC` checked all five artefacts, so a test
+        # that skips for lack of one is a failure here.
+        MAJIT_REQUIRE_LLBC: "1"
       run: |
         extra_excludes=()
         prepass_feature="${{ steps.build-dynasm.outputs.prepass-feature }}"
@@ -958,6 +962,20 @@ jobs:
         "${{ steps.build-dynasm.outputs.majit-gc-test-bin }}" --ignored --test-threads=1
         "${{ steps.build-dynasm.outputs.majit-backend-dynasm-test-bin }}" --ignored --test-threads=1
 
+    - name: Run stress-collection tests (Linux only)
+      # Compiled only under `gc_stress`, which no other build of the crate
+      # enables; the property is platform-independent.
+      if: runner.os == 'Linux'
+      run: cargo test -p majit-gc --features gc_stress --lib -- gc_stress
+
+    - name: Run majit-rlib external-stub tests (Linux only)
+      # The stub arms need `sandbox`, or no `host_env`. Workspace feature
+      # unification turns `host_env` on, so build the crate alone.
+      if: runner.os == 'Linux'
+      run: |
+        cargo test -p majit-rlib --test sandboxsafe
+        cargo test -p majit-rlib --features sandbox --lib --test sandboxsafe -- sandbox
+
     - name: Check the LLBC fingerprint format against its producer
       if: runner.os == 'Linux'
       shell: bash
@@ -987,6 +1005,15 @@ jobs:
       # `pyre-module`/`pyre-jit-trace` and re-ran the prepass.
       run: |
         "${{ steps.build-dynasm.outputs.llbc-fingerprint-test-bin }}" --ignored
+
+    - name: Test the embedded stdlib (Linux only)
+      # `wasm_vfs` is off in every feature set above, so nothing else compiles
+      # these tests. The filter keeps the run to them.
+      if: runner.os == 'Linux'
+      run: >
+        cargo test --lib -p pyre-native -p pyre-interpreter --no-default-features
+        --features pyre-native/wasm_vfs,pyre-interpreter/wasm_vfs,pyre-interpreter/dynasm
+        -- vfs
 
     - name: Test the resource-limited runner (Linux only)
       # `scripts/run-limited.py` reads `/proc` and needs Linux >= 4.7.
@@ -1050,14 +1077,15 @@ jobs:
         cargo test -p majit-backend-cranelift --lib
         cargo test --no-default-features --features cranelift \
           -p majit-backend-cranelift -p majit-metainterp --tests
-        # The two label-selector tests set PYRE_CL_NO_CLOSING_JUMP, a
-        # process-global env var read while compiling, so they are `#[ignore]`d
-        # out of the parallel run above and need a serial process of their own.
-        # The name filter narrows the run to those two tests and reuses the
-        # backend test harness built above.
+        # The two label-selector tests and the raw done-ref one set
+        # MAJIT_CL_NO_CLOSING_JUMP, a process-global env var read while
+        # compiling, so they are `#[ignore]`d out of the parallel run above and
+        # need a serial process of their own. The name filters narrow the run to
+        # those three tests and reuse the backend test harness built above.
         cargo test -p majit-backend-cranelift \
           --lib -- --ignored --test-threads=1 \
-          compiler::tests::test_host_loop_external_jump_to
+          compiler::tests::test_host_loop_external_jump_to \
+          compiler::tests::test_raw_done_ref_external_jump_matches_general
 
     - name: Print macOS crash reports (cargo test)
       # A test that re-execs itself (`gc_stress` isolation children) and dies
@@ -1231,6 +1259,8 @@ jobs:
     # test above already built. The filters name exactly those tests, so the
     # rest of both binaries stays in `cargo test` only.
     - name: Run release-only whole-artefact census tests
+      env:
+        MAJIT_REQUIRE_LLBC: "1"
       run: |
         cargo test --release -p majit-translate \
           --test test_root_bracket_close --test test_mir_frontend -- --exact \
@@ -1238,6 +1268,11 @@ jobs:
           only_a_moved_out_or_erased_guard_keeps_its_bracket_open \
           bracket_closes_when_the_drop_is_not_adjacent_to_the_binding \
           owner_root_guard_pointer_does_not_reach_a_residual_callee
+
+    # The gates compare i64 results that wrap, so they ignore themselves under
+    # `debug_assertions` and `cargo test --all` reports them ignored.
+    - name: Run release-only cel gates
+      run: cargo test --release -p cel --features dynasm
 
     # The hand-written GC root brackets, held to what the analysis can prove.
     # This job is where the gate is cheapest: all four artefacts are already on

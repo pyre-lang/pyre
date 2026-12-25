@@ -10340,12 +10340,10 @@ mod tests {
     fn lower_binary_op_hlop_returns_none_for_non_family_opname() {
         let _test_gil = crate::TestGilGuard::acquire();
         // Out-of-family HLOp (`bool`, `lt`, ...): caller must fall
-        // through to other lowering arms.  The helper returns None
-        // without inspecting result/args so the caller can recover
-        // cheaply.
+        // through to other lowering arms.
         let v = Variable::new(VariableId(0), Kind::Ref);
         let r = Variable::new(VariableId(1), Kind::Int);
-        let op = SpaceOperation::new("bool", vec![v.into()], Some(r.into()), 0);
+        let op = SpaceOperation::new("bool", vec![v.into(), v.into()], Some(r.into()), 0);
         let ctx = LoweringContext {
             binary_op_fn_idx: 7,
             ..Default::default()

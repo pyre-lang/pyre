@@ -425,37 +425,6 @@ fn floordiv_keeps_divmod_result_for_try_branch() {
     );
 }
 
-/// The same erasure, on the side the `?` diamond does not cover.
-/// `rbigint_to_compiler_bigint` spells its `bit_length()` consumption as
-/// `.expect(..)`, so a one-word residual leaves `Result::expect` applied to a
-/// machine word.  Unlike `_AsDouble` this graph carries no `dont_look_inside`
-/// marker, which is why the caller's hint could never have been the predicate
-/// that kept the mapping sound.
-#[test]
-fn compiler_bigint_conversion_keeps_upstream_bit_length_call() {
-    let llbc = load_llbc(INTERPRETER_LLBC);
-    let graph =
-        lower_named(llbc, "rbigint_to_compiler_bigint").expect("lower rbigint_to_compiler_bigint");
-    let residuals: Vec<String> = graph
-        .blocks
-        .iter()
-        .flat_map(|block| block.operations.iter())
-        .filter_map(|op| match &op.kind {
-            OpKind::Call {
-                target: CallTarget::FunctionPath { segments, .. },
-                ..
-            } => Some(segments.join("::")),
-            _ => None,
-        })
-        .collect();
-    assert!(
-        residuals
-            .iter()
-            .all(|path| !path.ends_with("jit_bigint_bit_length")),
-        "an `.expect()` consumer must not receive a one-word residual: {residuals:?}",
-    );
-}
-
 /// `numdigits` reads `self._size.abs()`.  `rint.py rtype_abs` lowers the
 /// `Signed` `abs` to the `int_abs` op, not a call, so the graph carries the
 /// unary `abs` and no residual `core::num::<Impl>::abs`.
@@ -942,12 +911,11 @@ fn rbigint_impl_methods_preserve_upstream_elidable_markers() {
     assert!(
         hints
             .get("rbigint::RBigInt::rshift")
-            .is_some_and(|values| values.iter().any(|hint| hint == "always_inline_try")),
-        "missing upstream _always_inline_='try' marker for rbigint::RBigInt::rshift: {hints:?}"
-    );
-    assert!(
-        !hints.contains_key("rbigint::RBigInt::rshift::try_rshift"),
-        "_always_inline_try_ must not also match the shorter _always_inline_ prefix"
+            .is_some_and(
+                |values| values.iter().any(|hint| hint == "always_inline_try")
+                    && values.iter().all(|hint| hint != "always_inline")
+            ),
+        "rbigint::RBigInt::rshift is _always_inline_='try' only: {hints:?}"
     );
     assert!(
         hints

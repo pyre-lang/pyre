@@ -157,6 +157,14 @@ pub mod host_seam {
     pub use crate::host_seam_stub::catch_sandbox_stub;
     #[cfg(any(not(feature = "host_env"), feature = "sandbox"))]
     pub use crate::host_seam_stub::stub;
+
+    #[cfg(majit_fnaddr_fragments)]
+    pub(crate) mod __majit_fnaddr {
+        include!(concat!(
+            env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+            "/pyre_interpreter__host_seam.rs"
+        ));
+    }
 }
 pub mod app_functional;
 #[cfg(feature = "host_env")]

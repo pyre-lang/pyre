@@ -4817,7 +4817,7 @@ mod tests {
     }
 
     fn raw_ptr() -> serde_json::Value {
-        serde_json::json!({"RawPtr": [null, "Mut"]})
+        serde_json::json!({"RawPtr": [{"Scalar": {"Integer": {"Unsigned": "U8"}}}, "Mut"]})
     }
 
     fn field(ty: serde_json::Value) -> serde_json::Value {

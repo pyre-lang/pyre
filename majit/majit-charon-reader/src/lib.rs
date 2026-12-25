@@ -515,7 +515,7 @@ impl Llbc {
         let file = std::sync::Arc::new(file);
         let backing = std::sync::Arc::new(raw_body::Backing::Mapped(map));
         let mut llbc =
-            raw_body::with_parse_backing(&file, &backing, || Self::from_slice(&backing))?;
+            raw_body::with_parse_backing(&file, &backing, || Self::parse_slice(&backing))?;
         backing.advise_dont_need();
         llbc.backing = Some(backing);
         Ok(llbc)
@@ -534,7 +534,41 @@ impl Llbc {
     }
 
     /// Parse a `.llbc` / `.ullbc` artefact from an in-memory byte slice.
+    ///
+    /// Panics when a declaration does not decode ([`Self::undecodable`]).
+    /// Bodies are projected lazily, so a malformed fixture would otherwise
+    /// read as an opaque callee or an unlowerable statement. Artefacts
+    /// loaded from a file ([`Self::load`]) are not checked.
     pub fn from_slice(bytes: &[u8]) -> Result<Self, SchemaError> {
+        let llbc = Self::parse_slice(bytes)?;
+        let errors = llbc.undecodable();
+        assert!(
+            errors.is_empty(),
+            "LLBC fixture does not decode:\n{}",
+            errors.join("\n")
+        );
+        Ok(llbc)
+    }
+
+    /// [`Self::from_slice`] for a fixture that is malformed on purpose.
+    pub fn from_slice_lenient(bytes: &[u8]) -> Result<Self, SchemaError> {
+        Self::parse_slice(bytes)
+    }
+
+    /// Every body, statement, terminator, type declaration and type node
+    /// that does not project to a typed value, one line each.
+    pub fn undecodable(&self) -> Vec<String> {
+        let mut errors = Vec::new();
+        for decl in self.iter_type_decls() {
+            decl.undecodable(&mut errors);
+        }
+        for decl in self.iter_fun_decls() {
+            decl.undecodable(self, &mut errors);
+        }
+        errors
+    }
+
+    fn parse_slice(bytes: &[u8]) -> Result<Self, SchemaError> {
         // Two single-purpose passes over `bytes`, never a full
         // `serde_json::Value` of the whole document (which costs
         // ~26× the input bytes as an exploded node tree):

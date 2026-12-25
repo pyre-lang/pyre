@@ -4935,6 +4935,9 @@ pub fn call_with_kwargs_in_ctx_impl(
                 }
             }
             if !missing_kwonly.is_empty() {
+                // [3.15-spec] The lookup above can run an `__eq__` that assigns
+                // `__qualname__`; see `funcrun_except_arg_err`.
+                let fname = unsafe { crate::function_get_qualname(current_callable()) };
                 return Err(binding_error(crate::PyError::type_error(
                     format_missing_err(&fname, &missing_kwonly, false),
                 )));

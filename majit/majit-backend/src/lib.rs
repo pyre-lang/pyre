@@ -5037,11 +5037,13 @@ mod tests {
 
     #[test]
     fn invalidation_holds_code_lifetime_lock_during_patch() {
+        static PATCHED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         fn write(positions: &[InvalidatePosition]) {
             for position in positions {
                 let sites =
                     unsafe { &*(position.addr as *const parking_lot::Mutex<InvalidateSites>) };
                 assert!(sites.try_lock().is_none(), "teardown can race this writer");
+                PATCHED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
         let token = JitCellToken::new(42);
@@ -5053,6 +5055,7 @@ mod tests {
             }],
         );
         token.invalidate();
+        assert_eq!(PATCHED.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 
     #[test]
@@ -5075,16 +5078,6 @@ mod tests {
         assert!(!later_bridge.load(std::sync::atomic::Ordering::Acquire));
         dependency.invalidate_for_quasi_immut();
         assert!(later_bridge.load(std::sync::atomic::Ordering::Acquire));
-    }
-
-    #[test]
-    fn memory_error_provider_zero_without_registration() {
-        // The OnceLock is process-global — once a real test (or a
-        // sibling crate's test) registers a provider, this assertion
-        // fails.  Use a sentinel-aware check: it's 0 OR it dereferences
-        // to a non-null pointer (the singleton).  Either way, the
-        // accessor must not panic when called before registration.
-        let _ = memory_error_singleton_ref();
     }
 
     #[test]

@@ -14648,8 +14648,8 @@ mod tests {
         // Collection should run without issues.
         gc.collect_nursery();
 
-        // Nursery is reset, the object is gone.
         assert_eq!(gc.nursery.used(), 0);
+        assert_eq!(gc.oldgen.object_count(), 0, "nothing was copied out");
     }
 
     #[test]
@@ -15647,6 +15647,11 @@ mod tests {
 
         assert!(!root.is_null());
         assert!(!gc.is_in_nursery(root.0));
+        assert_eq!(
+            gc.oldgen.object_count(),
+            1,
+            "the unreachable object is freed"
+        );
 
         gc.roots.clear();
     }
@@ -15701,30 +15706,12 @@ mod tests {
 
             if i % 10 == 0 {
                 gc.collect_nursery();
-                // Root should survive and preserve its value.
-                if !root.is_null() {
-                    let val = unsafe { *(root.0 as *const u64) };
-                    assert_eq!(val, i as u64);
-                }
+                assert!(!root.is_null() && !gc.is_in_nursery(root.0));
+                assert_eq!(unsafe { *(root.0 as *const u64) }, i as u64);
             }
         }
 
         gc.roots.clear();
-    }
-
-    #[test]
-    fn test_gc_allocator_trait() {
-        let mut gc = test_gc(4096);
-        gc.register_type(TypeInfo::simple(32));
-
-        let obj = gc.alloc_nursery(32);
-        assert!(!obj.is_null());
-
-        let varobj = gc.alloc_varsize(8, 4, 10);
-        assert!(!varobj.is_null());
-
-        gc.collect_nursery();
-        gc.collect_full();
     }
 
     #[test]
@@ -18597,11 +18584,9 @@ cache size\t: 8192 kB\n";
         let marked_after_1 = gc.incremental_objects_marked();
 
         // Second step: advance marking further.
-        if gc.is_incremental_marking() {
-            let work2 = gc.gc_step();
-            assert!(work2);
-            assert!(gc.incremental_objects_marked() >= marked_after_1);
-        }
+        assert!(gc.is_incremental_marking());
+        assert!(gc.gc_step());
+        assert!(gc.incremental_objects_marked() > marked_after_1);
 
         gc.roots.clear();
     }
@@ -19422,6 +19407,11 @@ cache size\t: 8192 kB\n";
         unsafe { *(child.0 as *mut GcRef) = GcRef::NULL };
         let parent = gc.alloc_in_oldgen_clear(tid, GcHeader::SIZE + ptr_size);
         unsafe { *(parent.0 as *mut GcRef) = GcRef::NULL };
+        // Traced after `parent`, so the cycle is still MARKING once `parent`
+        // is black.
+        let mut other = gc.alloc_in_oldgen_clear(tid, GcHeader::SIZE + ptr_size);
+        unsafe { *(other.0 as *mut GcRef) = GcRef::NULL };
+        unsafe { gc.roots.add(&mut other) };
         let mut root = parent;
         unsafe { gc.roots.add(&mut root) };
 
@@ -19437,10 +19427,7 @@ cache size\t: 8192 kB\n";
             steps += 1;
             assert!(steps < 50, "parent should leave the marking worklist");
         }
-        if gc.gc_state != GcState::Marking {
-            gc.roots.clear();
-            return;
-        }
+        assert_eq!(gc.gc_state, GcState::Marking);
         assert!(unsafe { (*header_of(parent.0)).has_flag(GcFlags::GCFLAG_VISITED) });
         assert!(unsafe { !(*header_of(child.0)).has_flag(GcFlags::GCFLAG_VISITED) });
 
@@ -19451,7 +19438,7 @@ cache size\t: 8192 kB\n";
         gc.do_collect_oldgen_nonmoving();
         assert_eq!(
             gc.oldgen.object_count(),
-            2,
+            3,
             "white old child stored into a black remembered parent must survive the non-moving finish"
         );
         gc.roots.clear();

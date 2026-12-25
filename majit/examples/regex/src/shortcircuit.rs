@@ -1878,68 +1878,6 @@ mod tests {
         );
     }
 
-    /// The doc table's timing row: median of [`TIMED_RUNS`] over
-    /// [`TIMED_CHARS`] characters, one untimed warm-up first so the timed runs
-    /// measure compiled code and not the trace it had to record.
-    ///
-    /// Median rather than mean because benchmark noise is one-sided: a
-    /// preemption, an interrupt or a thermal step can only make a run slower,
-    /// so a mean reports a run that never happened and a rerun does not
-    /// reproduce it.
-    ///
-    /// `#[ignore]`d: the branching portal still makes six million-character
-    /// passes counting the warm-up. With the persistent driver and current
-    /// bridge path the allocation-census run measured 49s end to end; that is
-    /// still too expensive for every ordinary test invocation.
-    /// `cargo test -p regex --release --no-default-features --features dynasm \
-    /// -- --ignored --nocapture the_branching_body_is_timed_at_the_full_length`
-    #[test]
-    #[ignore = "~1 minute: six million-character branching scans"]
-    fn the_branching_body_is_timed_at_the_full_length() {
-        let _gil =
-            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
-        let s = nonmatching(TIMED_CHARS, 20, 42);
-        let _guard = PROBE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let sc_root = lower(&bench_regex(20));
-        let mk_root = lower(&bench_regex(20));
-        let mut sc_matcher = Matcher::new(sc_root, 3);
-        let mut mk_matcher = crate::jit_interp::Matcher::new(mk_root, 3);
-        let sc = time_rate(sc_root, &s, TIMED_RUNS, |_r, s| sc_matcher.matches(s));
-        let mk = time_rate(mk_root, &s, TIMED_RUNS, |_r, s| mk_matcher.matches(s));
-        // The third row is the one that turns "slower" into a verdict: the same
-        // algorithm with no JIT under it at all.
-        let plain = time_rate(lower(&bench_regex(20)), &s, TIMED_RUNS, |r, s| {
-            crate::interp::matches(r, s)
-        });
-        println!(
-            "[shortcircuit] {TIMED_CHARS} chars, branching: {:.0} chars/s \
-             (min {:.0}, max {:.0})",
-            median(&sc),
-            sc[0],
-            sc[sc.len() - 1],
-        );
-        println!(
-            "[shortcircuit] {TIMED_CHARS} chars, masking  : {:.0} chars/s \
-             (min {:.0}, max {:.0})",
-            median(&mk),
-            mk[0],
-            mk[mk.len() - 1],
-        );
-        println!(
-            "[shortcircuit] {TIMED_CHARS} chars, no JIT    : {:.0} chars/s \
-             (min {:.0}, max {:.0})",
-            median(&plain),
-            plain[0],
-            plain[plain.len() - 1],
-        );
-        println!(
-            "[shortcircuit] masking / branching = {:.0}x, \
-             no-JIT / branching = {:.0}x",
-            median(&mk) / median(&sc),
-            median(&plain) / median(&sc),
-        );
-    }
-
     const TIMED_CHARS: usize = 1 << 20;
     const TIMED_RUNS: usize = 5;
 

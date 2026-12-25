@@ -164,18 +164,14 @@
 //!    `heap_cache.is_class_known(exc_box)`, and emits
 //!    `GuardClass(exc_box, cls_const)` when needed — the orthodox
 //!    `pyjitpl.py` flow.
-//! 3. End-to-end portal-closure helper tests (`walk_return_value_helper_*`,
-//!    `walk_pop_top_helper_*`) stay `#[ignore]` until handlers exist for
-//!    every opname the codewriter-emitted callee bodies use (e.g.
-//!    `getfield_vable_i/rd>i`).
-//! 4. (External) `build_default_bh_builder_with_unwired_report` is a
+//! 3. (External) `build_default_bh_builder_with_unwired_report` is a
 //!    transitional helper for kind-flow (6 unwired opnames:
 //!    `int_ge/ir>i`, `int_mul/ir>i`, `int_ne/fr>i`, `int_xor/ri>i`,
 //!    `setarrayitem_gc_f/rrfd`, `setarrayitem_gc_i/rrid` — kind-flow
 //!    bug in assembler emitting mixed-kind operand types). RPython
 //!    upstream has no non-strict builder. Removed when kind-flow
 //!    closes; not blocking dispatcher work.
-//! 5. Concrete-truth-dependent branch opnames (`goto_if_not/iL`,
+//! 4. Concrete-truth-dependent branch opnames (`goto_if_not/iL`,
 //!    `goto_if_exception_mismatch/iL`) and the non-constant side of
 //!    `switch/id`. RPython
 //!    `pyjitpl.py opimpl_goto_if_not`: `switchcase = box.getint()`
@@ -188,7 +184,7 @@
 //!    truth and records the corresponding branch guard directly.
 //!    Same handling for `goto_if_exception_mismatch/iL`
 //!    (`pyjitpl.py` — `last_exc_value`/llexitcase comparison).
-//! 6. Class-introspection opname `last_exception/>i`. RPython
+//! 5. Class-introspection opname `last_exception/>i`. RPython
 //!    `pyjitpl.py opimpl_last_exception`: returns
 //!    `ConstInt(ptr2int(rclass.ll_cast_to_object(exc_value).typeptr))` —
 //!    the class pointer of the standing exception. Resolving the class

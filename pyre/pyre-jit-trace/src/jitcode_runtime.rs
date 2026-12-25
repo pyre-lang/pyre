@@ -1661,11 +1661,6 @@ pub fn opname_for_byte(byte: u8) -> Option<&'static str> {
     INSNS_BYTE_TO_OPNAME.get(&byte).map(String::as_str)
 }
 
-/// Inverse of `insns_opname_to_byte()` — full `u8 -> opname/argcodes` table.
-pub fn insns_byte_to_opname() -> &'static HashMap<u8, String> {
-    &INSNS_BYTE_TO_OPNAME
-}
-
 /// Indexed `pipeline.descrs` — RPython `Assembler.descrs`
 /// (assembler.py:23). Handed to `BlackholeInterpBuilder.setup_descrs`
 /// at builder construction (blackhole.py `self.setup_descrs(asm.descrs)`,
@@ -5027,38 +5022,6 @@ mod tests {
         assert!(packed_parent_layout_for(missing).is_none());
     }
 
-    /// Re-run a collector-installing test in its own process.
-    ///
-    /// `store_singleton` is process-global and races lib tests that assert
-    /// the singleton is still unset (`assert_raw_prebuilt_payload`). The
-    /// child is `--exact --test-threads=1`. wasm32 has no process spawn.
-    #[cfg(not(target_arch = "wasm32"))]
-    fn run_stamp_test_in_child(test_name: &str, body: fn()) {
-        if std::env::var("PYRE_STAMP_GC_CHILD").is_ok_and(|name| name == test_name) {
-            body();
-            return;
-        }
-        let exe = std::env::current_exe().expect("current_exe");
-        let module = module_path!();
-        let module = module
-            .split_once("::")
-            .map(|(_, rest)| rest)
-            .unwrap_or(module);
-        let filter = format!("{module}::{test_name}");
-        let output = std::process::Command::new(&exe)
-            .args([&filter, "--exact", "--test-threads=1"])
-            .env("PYRE_STAMP_GC_CHILD", test_name)
-            .output()
-            .unwrap_or_else(|err| panic!("spawn {exe:?}: {err}"));
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            output.status.success() && stdout.contains(&filter) && stdout.contains("1 passed"),
-            "{test_name} child failed: status={} filter={filter}\nstdout:\n{stdout}\nstderr:\n{stderr}",
-            output.status
-        );
-    }
-
     /// Kind-0 decode is its own `Once`. Collector tid stamping must run
     /// after a collector exists, so a first `materialize` with no collector
     /// does not skip stamping forever.
@@ -5066,10 +5029,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     fn materialize_stamps_descrs_minted_before_the_collector() {
         let _test_gil = crate::TestGilGuard::acquire();
-        run_stamp_test_in_child(
-            "materialize_stamps_descrs_minted_before_the_collector",
-            materialize_stamps_descrs_minted_before_the_collector_body,
-        );
+        crate::run_in_child(materialize_stamps_descrs_minted_before_the_collector_body);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -5547,307 +5507,6 @@ mod tests {
         );
     }
 
-    /// Splits the first-JIT descr cost into its stages, because the fix for
-    /// each is different: deserialization is paid by the wire format,
-    /// materialization by how much of the pool a run actually names.
-    ///
-    /// Run alone so nothing else in the process moves the number:
-    /// `cargo test -p pyre-jit-trace --no-default-features --features dynasm \
-    ///  descr_startup_rss_decomposition -- --exact --nocapture --test-threads=1`
-    ///
-    /// Ignored by default: it is a measurement, not an assertion, and the
-    /// stages are process-global `Once`/`LazyLock` state that any other test
-    /// in the binary can force first.
-    #[test]
-    #[ignore = "measurement; run alone with --exact --nocapture"]
-    fn descr_startup_rss_decomposition() {
-        let _test_gil = crate::TestGilGuard::acquire();
-        // `ps` rather than `getrusage` because this crate has no libc
-        // dependency and adding one would move its LLBC fingerprint. RSS only
-        // grows across these stages, so the sample is the stage peak.
-        fn rss_kb() -> i64 {
-            let out = std::process::Command::new("ps")
-                .args(["-o", "rss=", "-p"])
-                .arg(std::process::id().to_string())
-                .output()
-                .expect("ps");
-            String::from_utf8_lossy(&out.stdout)
-                .trim()
-                .parse()
-                .unwrap_or(-1)
-        }
-
-        // Warm `Command`/`ps` bookkeeping before the baseline. On macOS the
-        // first sample itself leaves about 1 MB of process-library state
-        // resident, which otherwise gets charged to `deserialize_descrs`.
-        let _ = rss_kb();
-        // Likewise warm the exact index-deserializer monomorph. The real
-        // `descrs_index.bin` is still decoded after the baseline; this keeps
-        // cold code pages out of the retained-heap stage they would obscure.
-        let _: Vec<u32> = bincode::deserialize(&[0_u8; 8]).unwrap();
-        let base = rss_kb();
-        let n_descrs = descr_count();
-        let after_descrs = rss_kb();
-        let n_mints = ei_descr_mint_count();
-        let after_mints = rss_kb();
-        rehydrate_build_descr_raw_sets();
-        let after_rehydrate = rss_kb();
-        let n_refs = descr_ref_table().len();
-        let _ = descr_ref_cells();
-        let after_refs = rss_kb();
-
-        eprintln!("[rss-decomp] base={base} KB");
-        eprintln!(
-            "[rss-decomp] descr_index          n={n_descrs} delta={} KB",
-            after_descrs - base
-        );
-        eprintln!(
-            "[rss-decomp] ei_mint_index        n={n_mints} delta={} KB",
-            after_mints - after_descrs
-        );
-        eprintln!(
-            "[rss-decomp] rehydrate            delta={} KB",
-            after_rehydrate - after_mints
-        );
-        eprintln!(
-            "[rss-decomp] descr_ref_cells      n={n_refs} delta={} KB",
-            after_refs - after_rehydrate
-        );
-        eprintln!("[rss-decomp] TOTAL={} KB", after_refs - base);
-
-        // The pool census runs LAST and streams: it is the reason the stages
-        // above are worth measuring, but a full walk allocates and frees every
-        // entry, and sitting between two samples it charged that churn to
-        // whichever stage followed it.
-        {
-            use majit_jitcode::jitcode::BhDescr;
-            let mut variants: std::collections::BTreeMap<&str, usize> = Default::default();
-            let mut specs = 0usize;
-            let mut distinct_layouts: std::collections::HashSet<u64> = Default::default();
-            let mut strings = 0usize;
-            let mut string_bytes = 0usize;
-            let note = |sp: &majit_jitcode::jitcode::BhSizeSpec,
-                        specs: &mut usize,
-                        strings: &mut usize,
-                        string_bytes: &mut usize,
-                        distinct: &mut std::collections::HashSet<u64>| {
-                *specs += sp.all_fielddescrs.len();
-                distinct.insert(sp.type_id);
-                for f in &sp.all_fielddescrs {
-                    *strings += 2;
-                    *string_bytes += f.name.len() + f.field_key.len();
-                }
-            };
-            for i in 0..n_descrs {
-                let d = load_descr_uncached(i);
-                let k = match &d {
-                    BhDescr::Field { parent, .. } => {
-                        if let Some(p) = parent {
-                            note(
-                                p,
-                                &mut specs,
-                                &mut strings,
-                                &mut string_bytes,
-                                &mut distinct_layouts,
-                            );
-                        }
-                        "Field"
-                    }
-                    BhDescr::Array { .. } => "Array",
-                    BhDescr::InteriorField { .. } => "InteriorField",
-                    BhDescr::Size { .. } => "Size",
-                    BhDescr::Call { .. } => "Call",
-                    BhDescr::JitCode { .. } => "JitCode",
-                    BhDescr::Switch { .. } => "Switch",
-                    _ => "other",
-                };
-                *variants.entry(k).or_default() += 1;
-            }
-            eprintln!(
-                "[rss-decomp] size_of::<BhDescr>()={} B  -> Vec body {} KB",
-                std::mem::size_of::<BhDescr>(),
-                std::mem::size_of::<BhDescr>() * n_descrs / 1024,
-            );
-            eprintln!("[rss-decomp] variants {variants:?}");
-            eprintln!(
-                "[rss-decomp] embedded parent field specs={specs} over {} distinct type_ids; \
-                 strings={strings} ({string_bytes} B of text)",
-                distinct_layouts.len(),
-            );
-        }
-    }
-
-    #[test]
-    #[ignore = "measurement; run alone with --exact --nocapture"]
-    fn descr_rehydrate_phase_rss_decomposition() {
-        let _test_gil = crate::TestGilGuard::acquire();
-        fn rss_kb() -> i64 {
-            let out = std::process::Command::new("ps")
-                .args(["-o", "rss=", "-p"])
-                .arg(std::process::id().to_string())
-                .output()
-                .expect("ps");
-            String::from_utf8_lossy(&out.stdout)
-                .trim()
-                .parse()
-                .unwrap_or(-1)
-        }
-
-        let _ = rss_kb();
-        let _: Vec<u32> = bincode::deserialize(&[0_u8; 8]).unwrap();
-        let base = rss_kb();
-        let heap_base = crate::allocation_counter::live_bytes();
-        let index = descrs_index();
-        let after_index = rss_kb();
-        let heap_after_index = crate::allocation_counter::live_bytes();
-
-        let layout_count = descr_layout_offsets().len() - 1;
-        for i in 0..layout_count {
-            drop(descr_layout_at(i));
-        }
-        let after_layouts = rss_kb();
-        let heap_after_layouts = crate::allocation_counter::live_bytes();
-
-        for (i, kind) in index.kinds.iter().copied().enumerate() {
-            if kind == 0 {
-                let bh = load_descr_uncached(i);
-                crate::descr::make_descr_from_bh(&bh);
-            }
-        }
-        let after_noncall = rss_kb();
-        let heap_after_noncall = crate::allocation_counter::live_bytes();
-        let (category_counts, cache_lens, cache_caps, field_inner_cap, field_key_bytes) = {
-            let gc = majit_ir::descr::gc_cache().lock();
-            (
-                gc.category_counts(),
-                (
-                    gc._cache_size.len(),
-                    gc._cache_field
-                        .values()
-                        .map(|inner| inner.len())
-                        .sum::<usize>(),
-                    gc._cache_array.len(),
-                    gc._cache_arraylen.len(),
-                    gc._cache_call.len(),
-                    gc._cache_interiorfield.len(),
-                ),
-                (
-                    gc._cache_size.capacity(),
-                    gc._cache_field.capacity(),
-                    gc._cache_array.capacity(),
-                    gc._cache_arraylen.capacity(),
-                    gc._cache_call.capacity(),
-                    gc._cache_interiorfield.capacity(),
-                ),
-                gc._cache_field
-                    .values()
-                    .map(|inner| inner.capacity())
-                    .sum::<usize>(),
-                gc._cache_field
-                    .values()
-                    .flat_map(|inner| inner.keys())
-                    .map(String::len)
-                    .sum::<usize>(),
-            )
-        };
-
-        let leftover = load_ei_descr_lookups();
-        let mut resolved: Vec<Option<majit_ir::DescrRef>> =
-            Vec::with_capacity(ei_descr_stamp_count() + ei_descr_mint_count() + leftover.len());
-        for i in 0..ei_descr_stamp_count() {
-            resolved.push(resolve_frozen_stamp(i));
-        }
-        let after_stamps = rss_kb();
-        let heap_after_stamps = crate::allocation_counter::live_bytes();
-
-        for i in 0..ei_descr_mint_count() {
-            resolved.push(resolve_frozen_mint(i));
-        }
-        for member in &leftover {
-            resolved.push(resolve_frozen_lookup(member));
-        }
-        let after_mints = rss_kb();
-        let heap_after_mints = crate::allocation_counter::live_bytes();
-
-        for i in 0..effect_info_count() {
-            let (translated_id, mut effect_info, slots) = load_effect_info(i);
-            crate::runtime_fnaddr_patch::rewrite_call_release_gil_target(&mut effect_info);
-            crate::descr::prepare_frozen_effect_info_from_slots(&mut effect_info, slots, &resolved);
-            majit_ir::effectinfo::intern_translated_effect_info(translated_id, effect_info);
-        }
-        let after_effect_infos = rss_kb();
-        let heap_after_effect_infos = crate::allocation_counter::live_bytes();
-        let frozen_effect_info_count = effect_info_count();
-
-        for (i, kind) in index.kinds.iter().copied().enumerate() {
-            if kind == 1 {
-                let bh = load_descr_uncached(i);
-                let calldescr = match bh {
-                    BhDescr::Call { calldescr } | BhDescr::JitCode { calldescr, .. } => calldescr,
-                    _ => unreachable!(),
-                };
-                rehydrated_call_descr_ref(calldescr);
-            }
-        }
-        let after_calls = rss_kb();
-        let heap_after_calls = crate::allocation_counter::live_bytes();
-
-        eprintln!("[rss-phases] base={base} KB");
-        eprintln!(
-            "[rss-phases] index          rss={} KB heap={} B",
-            after_index - base,
-            heap_after_index - heap_base,
-        );
-        eprintln!(
-            "[rss-phases] wire_layouts   rss={} KB heap={} B",
-            after_layouts - after_index,
-            heap_after_layouts - heap_after_index,
-        );
-        eprintln!(
-            "[rss-phases] noncall_descrs rss={} KB heap={} B",
-            after_noncall - after_layouts,
-            heap_after_noncall - heap_after_layouts,
-        );
-        eprintln!(
-            "[rss-phases] gccache counts={category_counts:?} lens={cache_lens:?} \
-             caps={cache_caps:?} \
-             field_inner_cap={field_inner_cap} field_key_bytes={field_key_bytes} \
-             sizeof(field,size,array)=({},{},{})",
-            std::mem::size_of::<majit_ir::descr::SimpleFieldDescr>(),
-            std::mem::size_of::<majit_ir::descr::SimpleSizeDescr>(),
-            std::mem::size_of::<majit_ir::descr::SimpleArrayDescr>(),
-        );
-        eprintln!(
-            "[rss-phases] compact_stamps rss={} KB heap={} B",
-            after_stamps - after_noncall,
-            heap_after_stamps - heap_after_noncall,
-        );
-        eprintln!(
-            "[rss-phases] raw_set_mints  rss={} KB heap={} B",
-            after_mints - after_stamps,
-            heap_after_mints - heap_after_stamps,
-        );
-        eprintln!(
-            "[rss-phases] effect_infos   rss={} KB heap={} B",
-            after_effect_infos - after_mints,
-            heap_after_effect_infos - heap_after_mints,
-        );
-        eprintln!(
-            "[rss-phases] effect_info_count={frozen_effect_info_count} sizeof(EffectInfo)={} B",
-            std::mem::size_of::<majit_ir::EffectInfo>(),
-        );
-        eprintln!(
-            "[rss-phases] call_descrs    rss={} KB heap={} B",
-            after_calls - after_effect_infos,
-            heap_after_calls - heap_after_effect_infos,
-        );
-        eprintln!(
-            "[rss-phases] TOTAL={} KB heap={} B",
-            after_calls - base,
-            heap_after_calls - heap_base,
-        );
-    }
-
     /// The build-time descr pool must name the same bytes `offset_of!` does.
     ///
     /// The pool is serialised by `build.rs` from `majit-translate`'s layout
@@ -5959,17 +5618,16 @@ mod tests {
     #[test]
     fn peek_jitcode_ref_does_not_decode_an_unpublished_cell() {
         let _test_gil = crate::TestGilGuard::acquire();
-        let Some(index) = (0..jitcode_count())
-            .rev()
-            .find(|&i| peek_jitcode_ref_by_index(i).is_none())
-        else {
-            return;
-        };
-        assert!(peek_jitcode_ref_by_index(index).is_none());
-        assert!(
-            peek_jitcode_ref_by_index(index).is_none(),
-            "peek must not publish cell {index}"
-        );
+        crate::run_in_child(|| {
+            let index = (0..jitcode_count())
+                .rev()
+                .find(|&i| peek_jitcode_ref_by_index(i).is_none())
+                .expect("an unpublished cell");
+            assert!(
+                peek_jitcode_ref_by_index(index).is_none(),
+                "peek must not publish cell {index}"
+            );
+        });
     }
 
     #[test]
@@ -7618,8 +7276,13 @@ mod tests {
     #[test]
     fn decode_unknown_opcode_returns_none() {
         let _test_gil = crate::TestGilGuard::acquire();
-        // Byte 0xFF should not be a valid opcode — 21 entries go 0..=20.
-        let code = [0xFF];
+        let unknown = (0..=u8::MAX)
+            .rev()
+            .find(|byte| opname_for_byte(*byte).is_none())
+            .expect("a byte that names no opcode");
+        // The operands are there, so only the opcode can be the reason.
+        let mut code = [0; 17];
+        code[0] = unknown;
         assert!(
             decode_op_at(&code, 0).is_none(),
             "unknown opcode byte must yield None",

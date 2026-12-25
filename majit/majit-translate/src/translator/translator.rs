@@ -859,14 +859,15 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "used before definition")]
     fn checkgraphs_walks_registered_graphs() {
-        use crate::flowspace::model::{BlockRefExt, ConstValue, Constant, Hlvalue, Link};
+        use crate::flowspace::model::{BlockRefExt, Hlvalue, Link, Variable};
         let ctx = TranslationContext::new();
         let graph = mk_graph("checked");
         {
             let g = graph.borrow();
             let link = Rc::new(StdRefCell::new(Link::new(
-                vec![Hlvalue::Constant(Constant::new(ConstValue::Int(1)))],
+                vec![Hlvalue::Variable(Variable::named("unbound"))],
                 Some(g.returnblock.clone()),
                 None,
             )));

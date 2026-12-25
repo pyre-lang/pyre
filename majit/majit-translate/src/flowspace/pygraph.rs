@@ -139,7 +139,14 @@ mod tests {
             names: Vec::new(),
             co_lnotab: Vec::new(),
             exceptiontable: Vec::new().into_boxed_slice(),
-            signature: Signature::new(varnames.iter().map(|s| s.to_string()).collect(), None, None),
+            signature: Signature::new(
+                varnames[..argcount as usize]
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect(),
+                None,
+                None,
+            ),
         }
     }
 
@@ -169,10 +176,9 @@ mod tests {
         // formalargcount = 1.
         let code = make_host_code("f", 2, 1, &["a", "x"]);
         let func = GraphFunc::new("f", empty_globals());
-        let _pygraph = PyGraph::new(func, &code);
-        // No panics; PyGraph construction covers the None-filled tail
-        // path. Deeper framestate assertions live in the objspace
-        // integration tests.
+        let pygraph = PyGraph::new(func, &code);
+        let start = pygraph.graph.borrow().startblock.clone();
+        assert_eq!(start.borrow().inputargs.len(), 1);
     }
 
     #[test]

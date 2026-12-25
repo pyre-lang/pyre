@@ -81,18 +81,16 @@ fn run_on_worker(program: &'static str, name: &'static str) {
     const CHILD: &str = "PYRE_CFFI_BACKEND_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let current = std::thread::current();
-        let test_name = current.name();
-        assert!(test_name.is_some(), "libtest names the test thread");
-        let test_name = test_name.unwrap();
+        let test_name = current.name().expect("libtest names the test thread");
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", test_name, "--nocapture", "--test-threads=1"])
             .env(CHILD, "1")
             .output()
             .expect("re-exec cffi_backend test in its own process");
+        let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
-            output.status.success(),
-            "{name}\n{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
+            output.status.success() && stdout.contains("test result: ok. 1 passed"),
+            "{name}\n{stdout}\n{}",
             String::from_utf8_lossy(&output.stderr),
         );
         return;

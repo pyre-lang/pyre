@@ -302,23 +302,14 @@ mod tests {
     fn ok_operation_returns_bottom() {
         let translator = TranslationContext::new();
         let mut analyzer = FinalizerAnalyzer::new(&translator);
-        for ok in OK_OPERATIONS.iter() {
+        let prefixed = ["int_add", "float_mul", "uint_lshift", "cast_int_to_float"];
+        for ok in OK_OPERATIONS.iter().chain(&prefixed) {
             assert!(
                 !analyzer.analyze_simple_operation(&op(ok), &()),
                 "{} should be lightweight",
                 ok,
             );
         }
-    }
-
-    #[test]
-    fn arith_and_cast_prefix_ops_return_bottom() {
-        let translator = TranslationContext::new();
-        let mut analyzer = FinalizerAnalyzer::new(&translator);
-        assert!(!analyzer.analyze_simple_operation(&op("int_add"), &()));
-        assert!(!analyzer.analyze_simple_operation(&op("float_mul"), &()));
-        assert!(!analyzer.analyze_simple_operation(&op("uint_lshift"), &()));
-        assert!(!analyzer.analyze_simple_operation(&op("cast_int_to_float"), &()));
     }
 
     #[test]

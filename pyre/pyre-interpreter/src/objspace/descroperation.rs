@@ -9773,21 +9773,21 @@ mod tests {
                 (long_a, long_b),
                 (w_list_new_empty(), w_list_new_empty()),
                 (w_dict_new(), w_dict_new()),
-                (str_sub_a, str_sub_b),
             ];
-            for (a, b) in pairs {
-                if same_unoverridden_rpy_type(a, b) {
-                    assert_eq!(
-                        same_type_pair_needs_no_caller_roots(a, b),
-                        builtin_pair_needs_no_caller_roots(a, b),
-                    );
-                }
+            for (i, (a, b)) in pairs.into_iter().enumerate() {
+                assert!(same_unoverridden_rpy_type(a, b), "pair {i}");
+                assert_eq!(
+                    same_type_pair_needs_no_caller_roots(a, b),
+                    builtin_pair_needs_no_caller_roots(a, b),
+                    "pair {i}"
+                );
             }
+            assert!(!same_unoverridden_rpy_type(str_sub_a, str_sub_b));
         }
     }
 
     #[test]
-    fn same_unoverridden_rpy_type_rejects_user_int_subclass() {
+    fn same_unoverridden_rpy_type_rejects_a_user_subclass() {
         unsafe {
             let exact = w_int_new(7);
             let user = w_int_subclass_new(3);
@@ -9799,6 +9799,14 @@ mod tests {
             assert!(!same_unoverridden_rpy_type(exact, user));
             assert!(!same_unoverridden_rpy_type(user, exact));
             assert!(same_unoverridden_rpy_type(exact, w_int_new(3)));
+
+            // A dict subclass instance keeps `ob_type`; only `w_class` tells.
+            let (exact, user) = (w_dict_new(), w_dict_new());
+            (*user).w_class = w_type_new("DictSub", PY_NULL, std::ptr::null_mut());
+            for (a, b) in [(exact, user), (user, exact)] {
+                assert!(same_rpy_type(a, b));
+                assert!(!same_unoverridden_rpy_type(a, b));
+            }
         }
     }
 

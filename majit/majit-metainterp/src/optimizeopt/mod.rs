@@ -11745,7 +11745,7 @@ mod intbound_invariant_tests {
     use majit_ir::{GcRef, Value};
 
     #[test]
-    #[should_panic]
+    #[should_panic(expected = "getintbound_handle: expected 'i'-typed operand")]
     fn getintbound_rejects_non_int_boxes() {
         let mut ctx = OptContext::new(0);
         let seed_box =
@@ -11755,7 +11755,7 @@ mod intbound_invariant_tests {
     }
 
     #[test]
-    #[should_panic]
+    #[should_panic(expected = "setintbound: expected 'i'-typed operand")]
     fn setintbound_rejects_non_int_boxes() {
         let ctx = OptContext::new(0);
         // setintbound asserts `op.type_()` is Int/Void per optimizer.py.

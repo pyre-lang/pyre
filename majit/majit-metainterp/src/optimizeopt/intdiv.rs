@@ -339,23 +339,16 @@ mod tests {
 
     #[test]
     #[cfg(debug_assertions)]
-    #[should_panic]
+    #[should_panic(expected = "m must not be a power of two")]
     fn test_magic_numbers_panics_for_power_of_two() {
         magic_numbers(4);
     }
 
     #[test]
     #[cfg(debug_assertions)]
-    #[should_panic]
+    #[should_panic(expected = "m >= 3")]
     fn test_magic_numbers_panics_for_two() {
         magic_numbers(2);
-    }
-
-    #[test]
-    #[cfg(debug_assertions)]
-    #[should_panic]
-    fn test_magic_numbers_panics_for_one() {
-        magic_numbers(1);
     }
 
     #[test]

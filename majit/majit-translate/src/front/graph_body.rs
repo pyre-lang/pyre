@@ -4025,11 +4025,8 @@ mod tests {
     );
 
     fn load_llbc_if_present(path: &str) -> Option<Llbc> {
-        if !std::path::Path::new(path).is_file() {
-            eprintln!("skipping: {path} is missing; run `python3 scripts/extract-llbc.py`");
-            return None;
-        }
-        Some(Llbc::load(path).unwrap_or_else(|err| panic!("load {path}: {err}")))
+        crate::test_support::artifacts_present(&[path])
+            .then(|| Llbc::load(path).unwrap_or_else(|err| panic!("load {path}: {err}")))
     }
 
     /// DirectCall of a capturing-closure body through a wrapper must be a

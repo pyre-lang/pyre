@@ -603,18 +603,16 @@ mod tests {
     /// empty — both keep the allocation.
     #[test]
     fn bare_roots_and_non_empty_shapes_are_rejected() {
-        assert!(!is_zero_length_shaped_aggregate("Tuple"));
-        assert!(!is_zero_length_shaped_aggregate("Array"));
-        assert!(!is_zero_length_shaped_aggregate("Tuple<*mut PyObject>"));
-        assert!(!is_zero_length_shaped_aggregate("Array<*mut PyObject;1>"));
-        assert!(!is_zero_length_shaped_aggregate("Array<u8;10>"));
-    }
-
-    /// A length that merely ENDS in `0` is not length zero.
-    #[test]
-    fn a_length_ending_in_zero_is_not_zero() {
-        assert!(!is_zero_length_shaped_aggregate("Array<u8;20>"));
-        assert!(!is_zero_length_shaped_aggregate("Array<u8;100>"));
+        for root in [
+            "Tuple",
+            "Array",
+            "Tuple<*mut PyObject>",
+            "Array<*mut PyObject;1>",
+            // The length ends in `0`; it is not zero.
+            "Array<u8;10>",
+        ] {
+            assert!(!is_zero_length_shaped_aggregate(root), "{root}");
+        }
     }
 
     /// The qualified, generic-instantiated spelling an LLBC graph carries

@@ -28882,10 +28882,15 @@ mod tests {
     fn method_cache_fill_of_an_old_descriptor_does_not_dirty_prebuilt_roots() {
         crate::typedef::init_typeobjects();
         crate::test_hooks::install_hash_hook();
+        // A new type has a new version tag, so the lookup fills the cache.
         let int_type = crate::typedef::gettypeobject(&pyre_object::INT_TYPE);
+        let bases = pyre_object::w_tuple_new(vec![int_type]);
+        let sub = pyre_object::w_type_new("CacheFill", bases, std::ptr::null_mut());
+        assert_ne!(unsafe { w_type_version_tag(sub) }, 0);
         let marks_before = pyre_object::gc_roots::prebuilt_roots_dirty_mark_count();
-        let (w_class, w_value) = unsafe { lookup_where_with_method_cache(int_type, "bit_length") }
+        let (w_class, w_value) = unsafe { lookup_where_with_method_cache(sub, "bit_length") }
             .expect("int.bit_length is on the type");
+        assert!(std::ptr::eq(w_class, int_type));
         assert!(!w_value.is_null());
         let young = majit_gc::gc_is_nursery_object(w_class as usize)
             || majit_gc::gc_is_nursery_object(w_value as usize);

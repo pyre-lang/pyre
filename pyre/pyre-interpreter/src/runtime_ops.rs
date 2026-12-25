@@ -2854,10 +2854,10 @@ mod tests {
                 .env(CHILD, "1")
                 .output()
                 .expect("run bootstrap identity probe");
+            let stdout = String::from_utf8_lossy(&output.stdout);
             assert!(
-                output.status.success(),
-                "bootstrap identity probe failed: {}{}",
-                String::from_utf8_lossy(&output.stdout),
+                output.status.success() && stdout.contains("test result: ok. 1 passed"),
+                "bootstrap identity probe failed: {stdout}{}",
                 String::from_utf8_lossy(&output.stderr),
             );
             return;

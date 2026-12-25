@@ -7176,9 +7176,10 @@ mod tests {
                 num_inputs,
             )
             .expect("test: unexpected InvalidLoop");
-        let ctx = OptContext::new(result.len());
-        // Just verify the counting methods work
-        assert_eq!(Optimizer::get_count_of_ops(&ctx), 0); // empty ctx
+        let mut ctx = OptContext::new(result.len());
+        ctx.new_operations = result;
+        assert_eq!(Optimizer::get_count_of_ops(&ctx), 3);
+        assert_eq!(Optimizer::get_count_of_guards(&ctx), 1);
     }
 
     /// optimizer.py emit_guard_operation: a descrless unrecorded guard
@@ -7503,7 +7504,9 @@ mod tests {
         let mut constants: majit_ir::ConstMap<majit_ir::Value> = majit_ir::ConstMap::default();
         let result = opt.optimize_with_constants_and_inputs(&ops, &mut constants, 2);
 
-        for set_op in result.iter().filter(|op| op.opcode == OpCode::SetfieldGc) {
+        let setfields = result.iter().filter(|op| op.opcode == OpCode::SetfieldGc);
+        assert_eq!(setfields.clone().count(), 2, "{result:?}");
+        for set_op in setfields {
             let alloc_ref = set_op.arg(0);
             let new_idx = result
                 .iter()
@@ -7849,22 +7852,15 @@ mod tests {
         let mut opt = Optimizer::new();
         let result = opt.force_box_for_end_of_preamble(&b10, &mut ctx);
 
-        // The virtual is forced to a concrete allocation; the returned box
-        // is that allocation, which `b10.get_box_replacement` should walk to.
-        assert!(result.same_box(&b10.get_box_replacement(false)));
-        // After forcing, the struct's ptr_info reflects that field 1
-        // (originally b11, forwarded to b20) has been recursively forced.
-        match ctx.peek_ptr_info(&result) {
-            Some(PtrInfo::VirtualStruct(info)) => {
-                // The inner virtual (b20) was also forced; its allocation
-                // ref is whatever force_box assigned.
-                assert_eq!(info.fields.len(), 1);
-                assert_eq!(info.fields[0].0, 1);
-            }
-            // After full forcing the info might become NonNull or similar
-            Some(PtrInfo::NonNull { .. }) => {}
-            other => panic!("expected virtual struct or non-null after forcing, got {other:?}"),
-        }
+        // The struct stays virtual; its field now holds the box `b11`
+        // forwards to.
+        assert!(result.same_box(&b10));
+        let Some(PtrInfo::VirtualStruct(info)) = ctx.peek_ptr_info(&result) else {
+            panic!("the outer struct must stay virtual");
+        };
+        assert_eq!(info.fields.len(), 1);
+        assert_eq!(info.fields[0].0, 1);
+        assert!(info.fields[0].1.same_box(&b20));
     }
 
     #[test]

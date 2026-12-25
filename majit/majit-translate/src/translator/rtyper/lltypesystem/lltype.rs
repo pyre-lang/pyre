@@ -8394,7 +8394,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic]
+    #[should_panic(expected = "left: Raw")]
     fn raw_ptr_identityhash_rejects_non_gc_pointer() {
         let ptr = Ptr {
             TO: PtrTarget::Struct(Struct::new("S", vec![("x".into(), LowLevelType::Signed)])),

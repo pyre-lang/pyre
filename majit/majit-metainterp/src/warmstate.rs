@@ -2769,31 +2769,6 @@ impl WarmEnterState {
         }
     }
 
-    /// warmstate.py: set_param_to_default(name)
-    /// Reset a single JIT parameter to its default value.
-    pub fn set_param_to_default(&mut self, name: &str) {
-        match name {
-            "threshold" => self.set_threshold(1039), // RPython default
-            "trace_limit" => self.trace_limit = DEFAULT_TRACE_LIMIT,
-            "trace_eagerness" => self.set_param_trace_eagerness(DEFAULT_TRACE_EAGERNESS),
-            "function_threshold" => self.set_function_threshold(DEFAULT_FUNCTION_THRESHOLD),
-            "max_inline_depth" => self.set_max_inline_depth(DEFAULT_MAX_INLINE_DEPTH),
-            "retrace_limit" => self.memory_manager.set_retrace_limit(DEFAULT_RETRACE_LIMIT),
-            "max_retrace_guards" => self.memory_manager.set_max_retrace_guards(15),
-            "max_unroll_loops" => self.memory_manager.set_max_unroll_loops(0),
-            "max_unroll_recursion" => {
-                self.memory_manager
-                    .set_max_unroll_recursion(DEFAULT_MAX_UNROLL_RECURSION);
-            }
-            "loop_longevity" => self.memory_manager.set_max_age(1000, 0),
-            "vectorize" => self.vectorize = false,
-            "vec_cost" => self.vec_cost = 0,
-            // rlib/jit.py PARAMETERS default decay=40.
-            "decay" => self.counter.set_decay(40),
-            _ => {}
-        }
-    }
-
     /// warmstate.py: get_param_names()
     /// Return all known parameter names.
     pub fn param_names() -> &'static [&'static str] {
@@ -4401,10 +4376,8 @@ mod tests {
             GreenRefPin::with(&gk(42), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell"),
         );
 
-        ws.invalidate_quasiimmut(qmut_key);
-        // Second invalidation should find no deps.
-        let count = ws.invalidate_quasiimmut(qmut_key);
-        assert_eq!(count, 0);
+        assert_eq!(ws.invalidate_quasiimmut(qmut_key), 1);
+        assert_eq!(ws.invalidate_quasiimmut(qmut_key), 0);
     }
 
     // ── MemoryManager (memmgr.py parity) tests ──
@@ -5598,19 +5571,6 @@ mod tests {
     }
 
     #[test]
-    fn test_set_param_to_default() {
-        let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(100);
-        ws.set_param("trace_limit", 999);
-        assert_eq!(ws.get_param("trace_limit"), Some(999));
-        ws.set_param_to_default("trace_limit");
-        assert_eq!(
-            ws.get_param("trace_limit"),
-            Some(DEFAULT_TRACE_LIMIT as i64)
-        );
-    }
-
-    #[test]
     fn test_param_names() {
         let _test_gil = crate::test_gil();
         let names = WarmEnterState::param_names();
@@ -6599,15 +6559,12 @@ mod tests {
         let _test_gil = crate::test_gil();
         let mut ws = WarmEnterState::new(100);
         for name in WarmEnterState::param_names() {
-            let original = ws.get_param(name);
-            // "decay" is write-only (warmstate.py set_param_decay delegates to
-            // jitcounter.set_decay which stores decay_by_mult, not the raw int).
-            if *name != "decay" {
-                assert!(original.is_some(), "param {name} should be gettable");
+            for value in [0, 1] {
+                ws.set_param(name, value);
+                // `set_param_decay` keeps only the multiplier it derives.
+                let read_back = (*name != "decay").then_some(value);
+                assert_eq!(ws.get_param(name), read_back, "{name}");
             }
-            ws.set_param(name, 999);
-            ws.set_param_to_default(name);
-            // After default, should be same as a fresh instance
         }
     }
 

@@ -24089,13 +24089,14 @@ mod set_member_lookup_tests {
             struct_id,
             field_name: "gil_ready".to_string(),
         });
-        if let SetMemberLookup::Resolved(descr) = lookup {
-            assert!(
-                !std::sync::Arc::ptr_eq(&descr, &canonical),
-                "an unrelated gil_ready field must not be the GIL cell"
-            );
-            assert_eq!(descr.get_ei_index(), 99);
-        }
+        let SetMemberLookup::Resolved(descr) = lookup else {
+            panic!("the minted field must resolve");
+        };
+        assert!(
+            !std::sync::Arc::ptr_eq(&descr, &canonical),
+            "an unrelated gil_ready field must not be the GIL cell"
+        );
+        assert_eq!(descr.get_ei_index(), 99);
     }
 }
 

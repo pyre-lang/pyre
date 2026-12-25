@@ -3827,13 +3827,19 @@ impl<'a> Lowering<'a> {
             } else {
                 self.raw_scalar_spill_result_escapes(dest_ty)
             };
-            if result_escapes
-                || verdict.leaked
-                || verdict.returned
-                || (!scope_group && verdict.uninspectable)
-            {
+            let holders: Vec<&str> = [
+                (result_escapes, "type"),
+                (verdict.returned, "returned"),
+                (verdict.leaked, "leaked"),
+                (!scope_group && verdict.uninspectable, "opaque"),
+            ]
+            .into_iter()
+            .filter_map(|(holds, holder)| holds.then_some(holder))
+            .collect();
+            if !holders.is_empty() {
                 return Err(LowerError::Unsupported(format!(
-                    "bb{mir_bb}: raw scalar spill address would escape through the call result"
+                    "bb{mir_bb}: raw scalar spill address would escape through the call result ({})",
+                    holders.join(", ")
                 )));
             }
         }

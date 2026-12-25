@@ -14,6 +14,10 @@ use crate::front::mir::{LowerContext, LowerError, lower_fun_decl_with_static_add
 use crate::model::FunctionGraph;
 use crate::runtime_names::artifacts;
 
+#[path = "../tests/common/artifact.rs"]
+mod artifact;
+pub(crate) use artifact::artifacts_present;
+
 static STRUCT_REGISTRY_TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 /// One parsed artefact per test process. Keyed by path *suffix*, not by
@@ -87,11 +91,7 @@ pub(crate) fn load_ullbc(path: &'static str) -> &'static Llbc {
 
 /// `None` when the artefact has not been extracted, so the caller can skip.
 pub(crate) fn load_ullbc_if_present(path: &'static str) -> Option<&'static Llbc> {
-    if !std::path::Path::new(path).is_file() {
-        eprintln!("skipping: {path} is missing; run `python3 scripts/extract-llbc.py`");
-        return None;
-    }
-    Some(load_ullbc(path))
+    artifacts_present(&[path]).then(|| load_ullbc(path))
 }
 
 const PRODUCTION_ULLBC_PATHS: &[&str] = &[

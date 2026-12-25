@@ -34440,7 +34440,7 @@ mod result_unwrap_or_tests {
     }
 
     #[test]
-    fn f2_constant_predecessor_into_retained_hop_rewrites_or_leaves_graph() {
+    fn f2_constant_predecessor_into_retained_hop_is_passed_through() {
         let mut graph = FunctionGraph::new("f2_const_hop_input");
         let a = graph.startblock;
         let r = graph
@@ -34484,22 +34484,19 @@ mod result_unwrap_or_tests {
             payload_ty: ValueType::Ref(None),
             catch: CarrierCatchKind::JoinDefault,
         };
-        let before = graph.clone();
-        let rewritten = rewire_carrier_combinator_sites(&mut graph, &[site], &mut []);
-        if rewritten == 0 {
-            assert_eq!(graph, before);
-        } else {
-            assert_eq!(rewritten, 1);
-            assert!(!has_unwrap_or(&graph));
-            assert_link_arities(&graph);
-            let (_normal, exc) = last_exception_pair(&graph, a.0);
-            assert!(
-                exc.args
-                    .iter()
-                    .any(|arg| matches!(arg, LinkArg::Const(c) if c.value == ConstValue::Int(5))),
-                "constant predecessor of the retained hop input is passed through"
-            );
-        }
+        assert_eq!(
+            rewire_carrier_combinator_sites(&mut graph, &[site], &mut []),
+            1
+        );
+        assert!(!has_unwrap_or(&graph));
+        assert_link_arities(&graph);
+        let (_normal, exc) = last_exception_pair(&graph, a.0);
+        assert!(
+            exc.args
+                .iter()
+                .any(|arg| matches!(arg, LinkArg::Const(c) if c.value == ConstValue::Int(5))),
+            "constant predecessor of the retained hop input is passed through"
+        );
     }
 
     #[test]

@@ -17045,18 +17045,16 @@ mod tests {
         sym.valuestackdepth = 1;
         // Value-only iteration must retain the old slice's bounds check,
         // including when the stack window itself is empty.
-        assert!(
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                sym.vable_collect_jump_args()
-            }))
-            .is_err()
-        );
-        assert!(
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                sym.vable_collect_typed_jump_args()
-            }))
-            .is_err()
-        );
+        let collectors: [&dyn Fn() -> usize; 2] =
+            [&|| sym.vable_collect_jump_args().len(), &|| {
+                sym.vable_collect_typed_jump_args().len()
+            }];
+        for collect in collectors {
+            let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(collect))
+                .expect_err("one local, no register");
+            let text = panic.downcast_ref::<&str>().copied();
+            assert_eq!(text, Some("locals window exceeds register storage"));
+        }
     }
 
     #[test]

@@ -4967,6 +4967,11 @@ mod tests {
         let res = unsafe { c_sched_getaffinity(0, size, mask.as_mut_ptr() as crate::rffi::VOIDP) };
         if res < 0 {
             assert_eq!(get_saved_errno(), libc::EINVAL);
+        } else {
+            assert!(
+                mask.iter().any(|word| *word != 0),
+                "this thread runs somewhere"
+            );
         }
     }
 
@@ -4975,22 +4980,24 @@ mod tests {
     fn c_sendfile_on_bad_fds_saves_errno() {
         let mut len: OFF_T = 0;
         let sent = unsafe { c_sendfile(-1, -1, 0, &mut len, std::ptr::null_mut(), 0) };
-        if sent < 0 {
-            let err = get_saved_errno();
-            if err == libc::EOPNOTSUPP || err == libc::ENOTSUP {
-                return;
-            }
-            assert_ne!(err, 0);
-        }
+        assert!(sent < 0);
+        let err = get_saved_errno();
+        assert!(
+            [libc::EBADF, libc::ENOTSOCK, libc::EOPNOTSUPP, libc::ENOTSUP].contains(&err),
+            "errno {err}"
+        );
     }
 
     #[cfg(rposix_have_unshare)]
     #[test]
     fn c_unshare_zero_flags_or_saves_errno() {
+        // No flag asks for nothing; only a syscall filter refuses it.
         let ret = unsafe { c_unshare(0) };
-        if ret < 0 {
-            assert_ne!(get_saved_errno(), 0);
-        }
+        assert!(
+            ret == 0 || [libc::EPERM, libc::ENOSYS].contains(&get_saved_errno()),
+            "errno {}",
+            get_saved_errno()
+        );
     }
 
     #[cfg(rposix_have_memfd_create)]
@@ -5010,7 +5017,8 @@ mod tests {
                 get_saved_errno()
             );
         } else {
-            assert_ne!(get_saved_errno(), 0);
+            let err = get_saved_errno();
+            assert!([libc::EPERM, libc::ENOSYS].contains(&err), "errno {err}");
         }
     }
 

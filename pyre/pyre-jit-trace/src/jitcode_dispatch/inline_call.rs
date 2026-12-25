@@ -23574,11 +23574,6 @@ fn send_ex_continuation_level() -> Option<(i32, usize)> {
     send_ex_continuation_full().map(|(index, resume_pc, _)| (index, resume_pc))
 }
 
-#[cfg(test)]
-fn send_ex_after_teardown_pc() -> Option<usize> {
-    send_ex_continuation_full().and_then(|(_, _, after)| (after != 0).then_some(after))
-}
-
 /// Whether `index` names the send_ex tail, without building it.
 pub(crate) fn send_ex_continuation_is_installed_level(index: i32) -> bool {
     matches!(SEND_EX_LEVEL.get(), Some(&Some((installed, _, _))) if installed == index)
@@ -23777,9 +23772,7 @@ mod send_ex_continuation_tests {
     #[test]
     fn resume_anchor_sits_behind_the_inline_call_return_tail() {
         let _test_gil = crate::TestGilGuard::acquire();
-        let Some((index, resume_pc)) = send_ex_continuation_level() else {
-            return;
-        };
+        let (index, resume_pc) = send_ex_continuation_level().expect("the tail builds");
         let payload = crate::state::pyjitcode_for_jitcode_index(index)
             .expect("the tail was just installed at this index");
         let code = payload.jitcode.code.as_slice();
@@ -23806,15 +23799,10 @@ mod send_ex_continuation_tests {
             startpoints.contains(&resume_pc),
             "the anchor must be addressable as a resume coordinate",
         );
-        let expected = if send_ex_after_teardown_pc().is_some() {
-            9
-        } else {
-            5
-        };
         assert_eq!(
             startpoints.len(),
-            expected,
-            "startpoints must cover the first section (5) and, when the finished helper is installed, the teardown section (4 more), got {startpoints:?}",
+            9,
+            "startpoints must cover the first section (5) and the teardown section (4), got {startpoints:?}",
         );
     }
 
@@ -23823,12 +23811,9 @@ mod send_ex_continuation_tests {
     #[test]
     fn after_teardown_is_live_directly_after_the_teardown_inline_call() {
         let _test_gil = crate::TestGilGuard::acquire();
-        let Some((index, resume_pc, after_teardown)) = send_ex_continuation_full() else {
-            return;
-        };
-        if after_teardown == 0 {
-            return;
-        }
+        let (index, resume_pc, after_teardown) =
+            send_ex_continuation_full().expect("the tail builds");
+        assert_ne!(after_teardown, 0, "the finished section is installed");
         let payload = crate::state::pyjitcode_for_jitcode_index(index)
             .expect("the tail was just installed at this index");
         let ops: Vec<_> =
@@ -23904,9 +23889,7 @@ mod send_ex_continuation_tests {
     #[test]
     fn the_anchor_resolves_as_an_ordinary_parent_resume_coordinate() {
         let _test_gil = crate::TestGilGuard::acquire();
-        let Some((index, resume_pc)) = send_ex_continuation_level() else {
-            return;
-        };
+        let (index, resume_pc) = send_ex_continuation_level().expect("the tail builds");
         let payload = crate::state::pyjitcode_for_jitcode_index(index)
             .expect("the tail was just installed at this index");
         assert!(
@@ -23928,9 +23911,7 @@ mod send_ex_continuation_tests {
     #[test]
     fn residual_call_is_followed_by_a_live_naming_the_return_register() {
         let _test_gil = crate::TestGilGuard::acquire();
-        let Some((index, _)) = send_ex_continuation_level() else {
-            return;
-        };
+        let (index, _) = send_ex_continuation_level().expect("the tail builds");
         let payload = crate::state::pyjitcode_for_jitcode_index(index)
             .expect("the tail was just installed at this index");
         let ops: Vec<_> =

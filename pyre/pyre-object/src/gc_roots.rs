@@ -1845,14 +1845,6 @@ mod tests {
         );
     }
 
-    /// The scope guard is returned by value and dropped at end of
-    /// the binding. This is the shape callers will rely on across
-    /// every phase.
-    #[test]
-    fn push_roots_returns_a_drop_guard() {
-        let _roots = push_roots();
-    }
-
     /// A jitcode holds the guard as its `save_point` word and passes that word
     /// wherever the source borrows the guard, so open, pin, read-back, base
     /// and close all have to agree on it.  A close that read the word as a
@@ -2139,7 +2131,10 @@ mod tests {
         };
     }
 
-    #[cfg(not(debug_assertions))]
+    /// A moving collector writes the forwarded address back after the visitor
+    /// has had its chance to grow the stack, so both the store and the next
+    /// read resolve the buffer address again. The walk is entered below the
+    /// guard that rejects such a visitor in a debug build.
     #[test]
     fn walk_shadow_stack_survives_push_that_grows_the_buffer() {
         let _roots = push_roots();
@@ -2150,7 +2145,8 @@ mod tests {
             with_shadow_stack(|stack| (stack.capacity(), stack.capacity() - stack.len() + 1));
         let mut pushed = false;
         let mut seen = Vec::new();
-        walk_shadow_stack(|slot| {
+        let cell = capture_shadow_stack_area() as *const RootStack;
+        let mut visitor = |slot: &mut PyObjectRef| {
             seen.push(*slot as usize);
             if !pushed {
                 pushed = true;
@@ -2158,7 +2154,10 @@ mod tests {
                     let _ = pin_root(dummy(0x1000 + offset));
                 }
             }
-        });
+            *slot = dummy(*slot as usize + 0xA0_0000);
+        };
+        // SAFETY: `cell` is this thread's live root stack.
+        unsafe { walk_shadow_stack_cell(cell, &mut visitor) };
 
         assert!(pushed);
         // The visitor's pins really did hit the limit and move the buffer.
@@ -2170,41 +2169,7 @@ mod tests {
         // there, as in `walk_stack_root` (`shadowstack.py`), so the
         // roots the visitor pinned are not part of this walk.
         assert_eq!(seen, vec![0x11, 0x22]);
-        assert_eq!(shadow_stack_get(0) as usize, 0x11);
-        assert_eq!(shadow_stack_get(1) as usize, 0x22);
-    }
-
-    /// The read twin above only proves the walk *reads* from the relocated
-    /// buffer. A moving collector also *writes* the forwarded address back,
-    /// and that write happens after the visitor has had its chance to grow
-    /// the stack — so the store has to resolve the buffer address again
-    /// rather than reuse the one the slot was read from.
-    #[cfg(not(debug_assertions))]
-    #[test]
-    fn walk_shadow_stack_write_back_follows_a_grow_inside_the_visitor() {
-        let _roots = push_roots();
-        let _ = pin_root(dummy(0x11));
-        let _ = pin_root(dummy(0x22));
-
-        let additional = with_shadow_stack(|stack| stack.capacity() - stack.len() + 1);
-        let mut pushed = false;
-        walk_shadow_stack(|slot| {
-            if !pushed {
-                pushed = true;
-                for offset in 0..additional {
-                    let _ = pin_root(dummy(0x1000 + offset));
-                }
-            }
-            // Forward the root the way a moving collector would, *after* the
-            // buffer has already moved under this slot.
-            *slot = dummy(*slot as usize + 0xA0_0000);
-        });
-
-        assert!(pushed);
-        // Slot 0 is the discriminator: it was read from the old buffer, and
-        // the grow happened before the visitor forwarded it. The write is
-        // only observable here if it went to the buffer the stack owns now.
-        // Slot 1 was read after the grow, so it lands correctly either way.
+        // Slot 0 was read from the old buffer and forwarded after the grow.
         assert_eq!(shadow_stack_get(0) as usize, 0xA0_0011);
         assert_eq!(shadow_stack_get(1) as usize, 0xA0_0022);
     }

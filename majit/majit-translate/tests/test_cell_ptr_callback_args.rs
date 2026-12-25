@@ -275,15 +275,11 @@ fn direct_shared_bool_ref_uses_scalar_alias() {
             .unwrap_or_else(|| "<unrecognised panic payload>".to_string());
         panic!("bool_ref_read: annotator panicked: {msg}");
     }
-    if let Some(annotation) = p.annotation.borrow().clone()
-        && let SomeValue::Ptr(ptr) = &*annotation
-    {
-        assert_ne!(
-            LowLevelType::Ptr(Box::new(ptr.ll_ptrtype.clone())),
-            CArrayPtr(LowLevelType::Bool),
-            "bool_ref_read p is not annotated CArrayPtr(Bool); got {annotation:?}"
-        );
-    }
+    let annotation = p.annotation.borrow().clone().expect("p is annotated");
+    assert!(
+        matches!(*annotation, SomeValue::Bool(_)),
+        "bool_ref_read p is the scalar, not CArrayPtr(Bool); got {annotation:?}"
+    );
 
     for (name, graph) in [
         ("bool_ref_read", &read),

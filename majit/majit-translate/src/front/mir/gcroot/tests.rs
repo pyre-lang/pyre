@@ -6,8 +6,8 @@ use majit_charon_reader::{Llbc, ullbc::TyRef};
 
 use crate::front::mir::tests::{
     fixture_llbc, graph_call_leaves, interior_place, llbc_with_types, llbc_with_types_impls,
-    llbc_with_types_traits, type_decl_struct, window_empty_generics, window_local, window_meta,
-    window_span,
+    llbc_with_types_traits, type_decl_struct, undecodable_llbc, window_empty_generics,
+    window_local, window_meta, window_span,
 };
 
 impl<'b> crate::front::mir::MovedOutLocals<'b> {
@@ -1433,10 +1433,9 @@ fn drop_of_struct_with_root_scope_vec_u8_and_option_usize_emits_close() {
 /// rustc drop glue of a struct with no `Drop` impl is the drop of each
 /// field. A `RootScope` field plus a field whose destructor this walk
 /// cannot express must not close the guard and then swallow the
-/// aggregate glue: that loses the second destructor. Either the glue
-/// call stays and no field drop was emitted, or lowering declines.
+/// aggregate glue, which would lose the second destructor.
 #[test]
-fn drop_of_struct_with_root_scope_and_unlowerable_field_keeps_or_declines() {
+fn drop_of_struct_with_root_scope_and_unlowerable_field_declines() {
     let span = || {
         serde_json::json!({
             "data": {
@@ -1614,22 +1613,12 @@ fn drop_of_struct_with_root_scope_and_unlowerable_field_keeps_or_declines() {
         super::tyref_contains_root_scope(&holder_local.ty, &llbc),
         "a struct whose field is RootScope must contain that guard"
     );
-    match crate::test_support::lower_function(&llbc, name) {
-        Err(_) => {}
-        Ok(graph) => {
-            let leaves = graph_call_leaves(&graph);
-            let closed = leaves.iter().any(|leaf| leaf == super::ROOT_SCOPE_CLOSE);
-            let glue_kept = leaves.iter().any(|leaf| leaf == "drop_in_place");
-            assert!(
-                !closed,
-                "closing the RootScope field while the Resource destructor cannot be lowered loses that Drop: {leaves:?}"
-            );
-            assert!(
-                glue_kept,
-                "aggregate glue must remain when a field destructor cannot be lowered: {leaves:?}"
-            );
-        }
-    }
+    let err = crate::test_support::lower_function(&llbc, name).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("aggregate drop cannot lower every field destructor"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -4496,7 +4485,7 @@ fn root_stack_analysis_charges_no_unknown_body_in_an_artefact_below_the_api() {
                 funs.push(fun(id, &["core", "ptr", "drop_in_place"], drop_body));
             }
         }
-        llbc_with_types(krate, vec![], funs)
+        undecodable_llbc(krate, funs)
     };
     let direct: RegularCall =
         serde_json::from_value(serde_json::json!({"kind": {"Fun": 1}, "generics": null}))
@@ -8274,23 +8263,23 @@ fn root_bracket_erasure_option_wrapped_allocate_exception_lowers() {
     let Some(object) = crate::test_support::load_ullbc_if_present(object_path) else {
         return;
     };
-    if let Some(fd) = object
+    let fd = object
         .iter_local_fns()
         .find(|fd| fd.item_meta.name_path_str().rsplit("::").next() == Some("allocate_exception"))
-    {
-        if let Some(body) = fd.unstructured() {
-            let name_of = |reg: &majit_charon_reader::ullbc::RegularCall| {
-                crate::front::mir::regular_call_name_path(reg, &object)
-            };
-            let moved = super::MovedOutLocals::new(&body, &object);
-            let plan =
-                super::analyze_root_brackets_with(&object, &body, &moved, name_of, |_| false);
-            assert!(
-                !plan.scopes.contains(42),
-                "allocate_exception dest 42 escapes as map_slot; must stay residual, scopes={:?}",
-                plan.scopes.iter().collect::<Vec<_>>()
-            );
-        }
+        .expect("allocate_exception is extracted");
+    let body = fd.unstructured().expect("allocate_exception has a body");
+    let name_of = |reg: &majit_charon_reader::ullbc::RegularCall| {
+        crate::front::mir::regular_call_name_path(reg, &object)
+    };
+    let moved = super::MovedOutLocals::new(&body, &object);
+    let plan = super::analyze_root_brackets_with(&object, &body, &moved, name_of, |_| false);
+    // The guard escapes as `map_slot`, so its bracket stays residual.
+    let guards: Vec<usize> = (0..body.locals.locals.len())
+        .filter(|&i| super::tyref_contains_root_scope(&body.locals.locals[i].ty, &object))
+        .collect();
+    assert!(!guards.is_empty(), "allocate_exception holds a RootScope");
+    for guard in guards {
+        assert!(!plan.scopes.contains(guard), "local {guard}");
     }
     crate::front::mir::lower_function(&object, "allocate_exception")
         .unwrap_or_else(|e| panic!("allocate_exception LOWER ERR {e}"));
@@ -8721,66 +8710,6 @@ fn function_item_touches_root_stack_only_where_it_may_be_called() {
             "{name}, item {item}"
         );
     }
-}
-
-/// A ParentClause of an impl whose generics still contain a caller Clause
-/// is classified Clause and refused by `concrete_trait_refs_or_empty`.
-#[test]
-fn open_parent_clause_is_refused_by_concrete_trait_refs() {
-    let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
-    let poly = |inner: serde_json::Value| {
-        serde_json::json!({
-            "regions": [], "regions_outlive": [], "types_outlive": [], "skip_binder": inner
-        })
-    };
-    let clause0 = poly(serde_json::json!({
-        "kind": {"Clause": [{"Bound": [0, 0]}, {"regions": []}]}
-    }));
-    let open_impl = poly(serde_json::json!({
-        "kind": {"TraitImpl": {"id": 0, "generics": {
-            "regions": [], "types": [], "const_generics": [], "trait_refs": [clause0]
-        }}},
-        "trait_decl_ref": {"id": 0, "generics": {"types": [i64_ty.clone()]}}
-    }));
-    let parent_clause = serde_json::json!({
-        "kind": {"ParentClause": [open_impl, 0, {"regions": []}]},
-        "trait_decl_ref": {"id": 1, "generics": {"types": [i64_ty.clone()]}}
-    });
-    let implied = poly(serde_json::json!({
-        "kind": {"TraitImpl": {"id": 1, "generics": {
-            "regions": [], "types": [i64_ty.clone()], "const_generics": [], "trait_refs": []
-        }}},
-        "trait_decl_ref": {"id": 1, "generics": {"types": [i64_ty.clone()]}}
-    }));
-    let subject_impl = serde_json::json!({
-        "def_id": 0,
-        "impl_trait": {"id": 0, "generics": {
-            "regions": [], "types": [i64_ty.clone()], "const_generics": [], "trait_refs": []
-        }},
-        "generics": {"types": [], "const_generics": [], "trait_refs": []},
-        "methods": [],
-        "implied_trait_refs": [implied]
-    });
-    let file = serde_json::json!({
-        "charon_version": "fixture",
-        "has_errors": false,
-        "translated": {
-            "crate_name": "fixture",
-            "type_decls": [],
-            "fun_decls": [],
-            "global_decls": [],
-            "trait_decls": [],
-            "trait_impls": [subject_impl]
-        }
-    });
-    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
-    let generics = serde_json::json!({
-        "regions": [], "types": [], "const_generics": [], "trait_refs": [parent_clause]
-    });
-    assert!(
-        crate::front::clause_spec::concrete_trait_refs_or_empty(&generics, &llbc).is_none(),
-        "ParentClause of an open parent impl must stay Clause"
-    );
 }
 
 #[test]

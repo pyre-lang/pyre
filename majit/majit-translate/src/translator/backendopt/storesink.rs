@@ -744,15 +744,18 @@ mod tests {
 
     #[test]
     fn fold_constant_getfield_skips_non_immutable_field() {
-        use crate::translator::rtyper::lltypesystem::lltype::{MallocFlavor, Ptr, Struct, malloc};
+        use crate::translator::rtyper::lltypesystem::lltype::{
+            LowLevelValue, MallocFlavor, Ptr, Struct, malloc,
+        };
 
         // Same struct but without the `immutable` hint — fold must
         // return None so the cache path runs instead.
         let s = Struct::gc("S", vec![("x".into(), LowLevelType::Signed)]);
         let s_type = LowLevelType::Struct(Box::new(s));
-        let ptr = malloc(s_type.clone(), None, MallocFlavor::Gc, false).unwrap();
+        let mut ptr = malloc(s_type.clone(), None, MallocFlavor::Gc, false).unwrap();
         let ptrtype = Ptr::from_container_type(s_type).unwrap();
 
+        ptr.setattr("x", LowLevelValue::Signed(42)).unwrap();
         let mut c = Constant::new(ConstValue::LLPtr(Box::new(ptr)));
         c.concretetype = Some(LowLevelType::Ptr(Box::new(ptrtype)));
 

@@ -146,7 +146,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires python3; run with --ignored"]
+    #[cfg_attr(windows, ignore = "no `python3` name on windows")]
     fn stdout_larger_than_a_pipe_is_drained_before_waiting_for_exit() {
         let child = python("import sys; sys.stdout.write('x' * (1024 * 1024))");
         let stdout = fingerprint_output(child, Duration::from_secs(10)).expect("oracle output");
@@ -154,7 +154,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires python3; run with --ignored"]
+    #[cfg_attr(windows, ignore = "no `python3` name on windows")]
     fn a_timed_out_or_nonzero_oracle_does_not_answer() {
         let child = python("import time; time.sleep(60)");
         let start = Instant::now();

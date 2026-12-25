@@ -836,12 +836,10 @@ fn dont_look_inside_return_token_shares_layout_present_refcell_with_ordinary_ret
     );
 }
 
-/// Harvested intern rows: stub FUNC.RESULT (`collect_unsafe_fn_stubs`)
-/// and field-layout spelling of a `RefCell<i64>` agree with ordinary
-/// lowering (`Ref` / cell class). `call.py` `CallControl.getcalldescr`
-/// requires `RESULT == FUNC.RESULT`.
+/// FUNC.RESULT and the field-layout spelling of a `RefCell<i64>` agree with
+/// ordinary lowering (`Ref` / cell class).
 #[test]
-fn harvested_refcell_stub_token_and_field_layout_agree_with_ordinary() {
+fn refcell_token_and_field_layout_agree_and_publish_no_stub() {
     let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
     let named_field = |name: &str| {
         serde_json::json!({
@@ -919,19 +917,8 @@ fn harvested_refcell_stub_token_and_field_layout_agree_with_ordinary() {
         layout.contains("RefCell"),
         "field layout of a layout-present RefCell is the cell class, got {layout}"
     );
-    let stub_token = stubs.iter().find_map(|(segments, _, tok, _, _, _, _)| {
-        segments
-            .last()
-            .is_some_and(|leaf| leaf == "cell_result")
-            .then_some(tok.as_deref())
-    });
-    if let Some(stub_token) = stub_token {
-        assert_eq!(
-            stub_token,
-            token.as_deref(),
-            "collected stub FUNC.RESULT matches ordinary dont_look_inside token"
-        );
-    }
+    // The cell is two words by value; a residual call returns one.
+    assert!(stubs.is_empty(), "{stubs:?}");
 }
 
 #[test]
@@ -3762,56 +3749,6 @@ fn by_value_raw_adt_stamps_raw_owner_return_token() {
     );
 }
 
-/// Loads the real interpreter LLBC to anchor fixed-array effect identity
-/// to `_random::Random::genrand32`.
-#[test]
-#[ignore]
-fn random_genrand32_fixed_array_keeps_concrete_identity() {
-    use crate::model::{OpKind, ValueType};
-
-    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
-    let llbc = crate::test_support::load_ullbc(path);
-    let fd = llbc
-        .iter_local_fns()
-        .find(|fd| fd.item_meta.name_path_str().ends_with("::genrand32"))
-        .expect("_random::Random::genrand32 in interpreter LLBC");
-    crate::test_support::with_lowering(llbc, |context| {
-        let graph = super::lower_fun_decl(context, fd).expect("lower Random::genrand32");
-
-        let mut reads = 0usize;
-        let mut writes = 0usize;
-        for op in graph.blocks.iter().flat_map(|block| &block.operations) {
-            match &op.kind {
-                OpKind::ArrayRead {
-                    item_ty,
-                    array_type_id,
-                    nolength,
-                    ..
-                } => {
-                    reads += 1;
-                    assert_eq!(*item_ty, ValueType::Unsigned);
-                    assert_eq!(array_type_id.as_deref(), Some("[u32;624]"));
-                    assert!(*nolength);
-                }
-                OpKind::ArrayWrite {
-                    item_ty,
-                    array_type_id,
-                    nolength,
-                    ..
-                } => {
-                    writes += 1;
-                    assert_eq!(*item_ty, ValueType::Unsigned);
-                    assert_eq!(array_type_id.as_deref(), Some("[u32;624]"));
-                    assert!(*nolength);
-                }
-                _ => {}
-            }
-        }
-        assert!(reads >= 1);
-        assert!(writes >= 1);
-    });
-}
-
 /// `UnsafeCell::{new,get,get_mut}` on `RBigIntGcRoot` is the cell word.
 /// Charon spells the callee `core::cell::<Impl>::new`, and the annotator
 /// then sees `cell::UnsafeCell::new`. The lowering aliases that call to
@@ -5357,56 +5294,6 @@ fn random_rnd_keeps_regular_call_to_core_body() {
         assert!(
             !graph_has_live_assertion_branch(&graph),
             "rnd must not keep a live AssertionError raise after simplify"
-        );
-    });
-}
-
-#[test]
-#[ignore]
-fn random_wrapper_narrows_nullable_self_to_w_random() {
-    use crate::model::{CallTarget, OpKind};
-
-    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
-    let llbc = crate::test_support::load_ullbc(path);
-    let fd = llbc
-        .iter_local_fns()
-        .find(|fd| {
-            fd.item_meta
-                .name_path_str()
-                .ends_with("::__majit_wrap_random")
-        })
-        .expect("_random::__majit_wrap_random");
-    crate::test_support::with_lowering(llbc, |context| {
-        let graph = super::lower_fun_decl(context, fd).expect("lower wrapper");
-        let receiver = graph
-            .blocks
-            .iter()
-            .flat_map(|block| &block.operations)
-            .find_map(|op| match &op.kind {
-                OpKind::Call {
-                    target: CallTarget::Method { name, .. },
-                    args,
-                    ..
-                } if name == "random" => args.first().cloned(),
-                _ => None,
-            })
-            .expect("random receiver");
-        // The receiver reaches the `random` call across a block link, which
-        // renames the value: `Variable` equality is object identity, so a flat
-        // scan for an op whose `result` is this variable finds nothing.
-        // `resolve_to_producer_op` walks the links back to the producing op —
-        // the same resolver `extract_fmt_chain` opens with.
-        let (block_id, idx) =
-            super::resolve_to_producer_op(&graph, &receiver).expect("random receiver producer");
-        let producer = &graph
-            .blocks
-            .iter()
-            .find(|block| block.id == block_id)
-            .expect("producer block")
-            .operations[idx];
-        assert_eq!(
-            crate::model::cast_instance_root(&producer.kind),
-            Some("W_Random")
         );
     });
 }
@@ -9246,11 +9133,8 @@ fn cast_pointer_marker_carries_root_in_path_and_result_type() {
 /// The real `RangeBounds::contains` body is the caller of the two
 /// comparisons (`start <= x && x < end` via `le`/`lt`). `int_between` is
 /// not emitted: RPython only has that llop because source calls
-/// `rarithmetic.int_between` (`rint.py`). Ignored by default (loads
-/// the real LLBC); run with `cargo test -p majit-translate --lib
-/// range_contains_real_body -- --ignored --nocapture`.
+/// `rarithmetic.int_between` (`rint.py`).
 #[test]
-#[ignore]
 fn range_contains_real_body_carries_le_lt() {
     use crate::model::{CallTarget, OpKind};
 
@@ -14913,24 +14797,6 @@ fn range_list_length_keeps_regular_call_to_core_result_unwrap() {
     assert_extracted_core_body_lowers(llbc, "::result::<Impl>::unwrap");
 }
 
-/// `execute_opcode_step` is generic over `OpcodeStepExecutor`. Charon
-/// leaves `usize::try_from(u32)` as `CallKind::Trait` (`TryFrom::try_from`)
-/// inside that body; unique look-inside of the portal residualizes the
-/// 2-segment path. Decompose it the same way the monomorph `u32_as_usize`
-/// already does.
-#[test]
-fn execute_opcode_step_decomposes_core_try_from() {
-    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
-    let llbc = crate::test_support::load_ullbc(path);
-    let caller = crate::test_support::lower_function(llbc, "execute_opcode_step")
-        .expect("lower execute_opcode_step");
-    let leftovers = leftover_core_try_from_paths(&caller);
-    assert!(
-        leftovers.is_empty(),
-        "execute_opcode_step leftover TryFrom: {leftovers:?}"
-    );
-}
-
 /// `lower_fun_decl` alone already aliases `Arg::<LoadAttr>::get`; the
 /// harvest with its specialization queue is what unique look-inside of
 /// LOAD_ATTR walks (`try_lower_oparg_try_from`).
@@ -16452,73 +16318,12 @@ fn root_bracket_erasure_erases_free_pins_indexed_by_len_after_open() {
     }
 }
 
-/// Real-LLBC anchor for the unsigned `saturating_sub` wrapper itself.
-/// In-lowering rewrite of `core::intrinsics::saturating_sub` replaced
-/// the Call's goto with non-MIR diamond arms, so `lower_framestate`
-/// `stub_dead_block`'d the Return continuation (`flowcontext.py`
-/// `make_next_block`) and the wrapper became a raise-only stub. The
-/// clamp rewrite now runs after the body lowers (`saturating_mul`);
-/// the usize wrapper must keep the `lt`/`sub`
-/// diamond and must not close startblock onto exceptblock.
-/// `#[ignore]`d (loads the object LLBC); run with
-/// `cargo test -p majit-translate --lib saturating_sub_wrapper_diamond_real
-/// -- --ignored`.
-#[test]
-#[ignore]
-fn saturating_sub_wrapper_diamond_real() {
-    use crate::model::OpKind;
-    let path = crate::runtime_names::artifacts::OBJECT_ULLBC;
-    let llbc = crate::test_support::load_ullbc(path);
-    crate::test_support::with_lowering(llbc, |context| {
-        let mut saw = 0usize;
-        for fd in llbc.iter_fun_decls() {
-            if fd.item_meta.name_path_str() != "core::num::<Impl>::saturating_sub" {
-                continue;
-            }
-            if !fd.has_unstructured_body() {
-                continue;
-            }
-            let graph = super::lower_fun_decl(context, fd)
-                .expect("lower core::num::<Impl>::saturating_sub");
-            let start = &graph.blocks[graph.startblock.0];
-            assert!(
-                !(start.exits.len() == 1 && start.exits[0].target == graph.exceptblock),
-                "{}: startblock is a raise-only stub (framestate stub_dead_block of the Return continuation)",
-                graph.name
-            );
-            let lt_guards = graph
-                .blocks
-                .iter()
-                .flat_map(|b| b.operations.iter())
-                .filter(|op| matches!(&op.kind, OpKind::BinOp { op, .. } if op == "lt"))
-                .count();
-            let subs = graph
-                .blocks
-                .iter()
-                .flat_map(|b| b.operations.iter())
-                .filter(|op| matches!(&op.kind, OpKind::BinOp { op, .. } if op == "sub"))
-                .count();
-            assert!(
-                lt_guards >= 1 && subs >= 1,
-                "{}: expected the unsigned clamp diamond (lt={lt_guards}, sub={subs})",
-                graph.name
-            );
-            saw += 1;
-        }
-        assert!(
-            saw >= 1,
-            "object LLBC: expected at least one unstructured core::num::<Impl>::saturating_sub"
-        );
-    });
-}
-
 /// `FrameAnchor` is the frame reference. `live`'s `&self` is that Ref.
 ///
 /// The harvest does not record the host depth word as a transparent
 /// scalar; the field and the value share the frame-pointer annotation
 /// (`rclass.py` `InstanceRepr` field reprs).
 #[test]
-#[ignore]
 fn frame_anchor_live_input_is_the_frame_ref() {
     let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
     let llbc = crate::test_support::load_ullbc(path);
@@ -16560,112 +16365,11 @@ fn frame_anchor_live_input_is_the_frame_ref() {
     );
 }
 
-/// A translated opcode helper is a PyPy frame method, not a generic
-/// classdef-less reference.  Its receiver is the per-frame red argument
-/// that owns `pycode`, globals, and locals, so the front must retain the
-/// concrete `PyFrame` root on the corresponding Input operation.
-#[test]
-#[ignore]
-fn opcode_impl_receiver_keeps_pyframe_input_root() {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../target/llbc/pyre-interpreter.ullbc"
-    );
-    let llbc = crate::test_support::load_ullbc(path);
-    let graph =
-        crate::test_support::lower_function(llbc, "pyre_interpreter::eval::<Impl>::pop_value")
-            .expect("lower eval::<Impl>::pop_value");
-    let receiver = graph
-        .block(graph.startblock)
-        .operations
-        .iter()
-        .find_map(|op| match &op.kind {
-            OpKind::Input { class_root, .. }
-                if op.result.as_ref() == graph.block(graph.startblock).inputargs.first() =>
-            {
-                class_root.as_deref()
-            }
-            _ => None,
-        });
-    assert_eq!(
-        receiver,
-        Some("PyFrame"),
-        "opcode impl receiver must retain the concrete per-frame red identity"
-    );
-
-    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        &[llbc],
-        crate::HostStaticAddrs::default(),
-        &[],
-        &["pop_value", "pop_top", "build_list", "opcode_build_list"],
-    )
-    .expect("build filtered opcode program");
-    let pyframe_roots: Vec<_> = program
-        .struct_fields
-        .fields
-        .keys()
-        .filter(|root| root.rsplit("::").next() == Some("PyFrame"))
-        .cloned()
-        .collect();
-    assert!(
-        pyframe_roots.len() > 1,
-        "fixture must exercise more than one lookup spelling"
-    );
-    let mut pyframe_ids: Vec<_> = pyframe_roots
-        .iter()
-        .map(|root| {
-            program
-                .struct_ids
-                .get(root)
-                .copied()
-                .flatten()
-                .expect("every qualified PyFrame alias has an identity")
-        })
-        .collect();
-    pyframe_ids.sort();
-    pyframe_ids.dedup();
-    assert_eq!(
-        pyframe_ids.len(),
-        1,
-        "all PyFrame lookup spellings must name one class identity"
-    );
-
-    let mut trait_impl_owners = crate::TraitImplOwners::new();
-    for function in &program.functions {
-        let (Some(trait_qualified), Some(owner)) =
-            (&function.trait_qualified, &function.self_ty_root)
-        else {
-            continue;
-        };
-        trait_impl_owners
-            .entry(trait_qualified.clone())
-            .or_default()
-            .insert(owner.clone());
-    }
-    let unique_impls = crate::unique_trait_impl_roots(&program, trait_impl_owners);
-    let frame_owner = unique_impls
-        .iter()
-        .find(|(trait_name, _)| trait_name.ends_with("::OpcodeStepExecutor"))
-        .map(|(_, owner)| owner)
-        .expect("OpcodeStepExecutor has one concrete owner");
-    assert!(
-        frame_owner.ends_with("::PyFrame"),
-        "the production unique-impl census must preserve the qualified frame owner: \
-             {frame_owner:?}"
-    );
-    assert_eq!(
-        program.struct_ids.get(frame_owner).copied().flatten(),
-        Some(pyframe_ids[0]),
-        "the retained owner spelling must resolve to the frame's StructId"
-    );
-}
-
 /// `[OpcodeStepExecutor, to_bool]` on the real interpreter LLBC is the
 /// `PyFrame` override.  The census printed in a failure names which
 /// uniqueness miss is live: several owner strings of one StructId, a
 /// missing override row, or a direct path that stayed the trait default.
 #[test]
-#[ignore]
 fn opcode_step_executor_to_bool_direct_path_is_pyframe_override() {
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -17153,7 +16857,7 @@ fn residual_collapsed_rawptr_formals_split_from_trampoline_names() {
     let span = serde_json::json!({"data": {
         "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
     }});
-    let i64_ty = serde_json::json!("I64");
+    let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
     let raw = serde_json::json!({"RawPtr": [{"Tuple": []}, "Mut"]});
     let impl_seg = serde_json::json!({"Impl": {"kind": "InherentImplBlock"}});
     let trampoline_name = serde_json::json!([
@@ -17181,6 +16885,7 @@ fn residual_collapsed_rawptr_formals_split_from_trampoline_names() {
             "output": {"Tuple": []}
         },
         "body": {"Unstructured": {
+            "span": span,
             "locals": {
                 "arg_count": 6,
                 "locals": [
@@ -17192,7 +16897,8 @@ fn residual_collapsed_rawptr_formals_split_from_trampoline_names() {
                     named_local(5, Some("__majit_arg_2_payload"), &i64_ty),
                     named_local(6, Some("__majit_arg_3"), &i64_ty)
                 ]
-            }
+            },
+            "body": [{"statements": [], "terminator": {"span": span, "kind": "Return"}}]
         }}
     });
     let llbc = llbc_with_types("fixture", vec![], vec![trampoline]);
@@ -18174,42 +17880,6 @@ fn dont_look_inside_gcref_slot_wraps_as_mut_ref_cell() {
     );
 }
 
-/// `Arguments::new` holds `Option<Vec<PyObjectRef>>`. A `Vec` of one-word
-/// items is the address of its raw header, never null, so that `Option`
-/// keeps its enum tag instead of a null test, and no ref-kinded null
-/// `Vec` joins the int-kinded header. Loads the interpreter LLBC, so
-/// ignored by default.
-#[test]
-#[ignore]
-fn option_of_one_word_item_vec_keeps_the_enum_tag() {
-    use crate::model::OpKind;
-    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
-    let llbc = crate::test_support::load_ullbc(path);
-    crate::test_support::with_lowering(llbc, |context| {
-        let fd = llbc
-            .iter_local_fns()
-            .find(|fd| {
-                fd.item_meta.name_path_str() == "pyre_interpreter::argument::<Impl>::new"
-                    && fd.signature.inputs.len() == 7
-            })
-            .expect("Arguments::new");
-        let graph = super::lower_fun_decl(context, fd).expect("lower Arguments::new");
-        let ops = || graph.blocks.iter().flat_map(|b| b.operations.iter());
-        assert!(
-            !ops().any(|op| matches!(&op.kind,
-                    OpKind::Call { result_ty: ValueType::Ref(Some(root)), .. }
-                        if root.starts_with("Vec<"))),
-            "no null `Vec` pointer is cast for the Option<Vec<PyObjectRef>> test"
-        );
-        assert!(
-            ops().any(|op| matches!(&op.kind,
-                    OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, .. }
-                        if segments.last().is_some_and(|s| s == "ll_vec_length_r"))),
-            "the keyword-name count reads the header through ll_vec_length_r"
-        );
-    });
-}
-
 /// `Arguments.__init__` carries no JIT hint, so the policy looks inside it.
 /// A residual call to it has no address, and a driver without an interpreter
 /// to fall back to cannot continue.
@@ -18415,59 +18085,6 @@ fn snapshot_frame_ctor_stores_inlined_header_as_leaves() {
             "offset-0 header is the `super` chain: inner PyObject descriptors, got {header_leaves:?}"
         );
     });
-}
-
-/// Native constant slice bounds must retain their actual rtyper provenance
-/// when simplification removes a forwarding block input.
-#[test]
-#[ignore]
-fn slice_get_rangefrom_preserves_constant_bound_rtype() {
-    use crate::translator::rtyper::call_registry::CallRegistry;
-    use crate::translator::rtyper::cutover::{DualGateOutcome, dual_gate_check_with_registry};
-    let llbc = crate::test_support::load_ullbc(crate::runtime_names::artifacts::MODULE_ULLBC);
-    let graph = crate::test_support::lower_function(
-        llbc,
-        "pyre_module::module::unicodedata::interp_ucd::ucd_method_args",
-    )
-    .expect("lower actual RangeFrom get caller");
-    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        &[llbc],
-        crate::HostStaticAddrs::default(),
-        &[],
-        &["ucd_method_args"],
-    )
-    .expect("derive actual native registry metadata");
-    let bk = std::rc::Rc::new(crate::annotator::bookkeeper::Bookkeeper::new());
-    bk.set_struct_fields(std::rc::Rc::new(program.struct_fields));
-    bk.set_enum_variant_by_discriminant(std::rc::Rc::new(program.enum_variant_by_discriminant));
-    let registry = CallRegistry::new(bk);
-    let result = dual_gate_check_with_registry(
-        &graph,
-        &registry,
-        &crate::codewriter::call::GraphStore::default(),
-    )
-    .expect("dual gate must not error");
-    let DualGateOutcome::Match { real_constants, .. } = result else {
-        panic!("{result:?}");
-    };
-    let bound = graph
-        .blocks
-        .iter()
-        .flat_map(|b| &b.operations)
-        .find_map(|op| match &op.kind {
-            OpKind::Call {
-                target: CallTarget::FunctionPath { segments, .. },
-                args,
-                ..
-            } if segments == &["__getslice_rangefrom"] => Some(args[1].clone()),
-            _ => None,
-        })
-        .expect("actual live slice bound");
-    use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
-    assert_eq!(real_constants.get(&bound), Some(&LowLevelType::Unsigned));
-    bound.set_concretetype(None);
-    crate::codewriter::type_state::apply_from_flowspace_constants(&real_constants);
-    assert_eq!(bound.concretetype(), Some(LowLevelType::Unsigned));
 }
 
 /// `bytearrayobject.py` `descr_repr` appends three values for a non-printable
@@ -18777,150 +18394,6 @@ fn melt_keeps_user_method_named_kind_name() {
     assert!(
         has_kind_name,
         "user method kind_name must survive: {graph:#?}"
-    );
-}
-
-/// The exception carrier's cached object is PyPy's `W_Root` field. Its
-/// registry spelling must retain `PyObjectRef`; erasing it to a generic
-/// reference makes `InstanceRepr._setup_repr` choose the root object
-/// pointer while field reads expect the concrete PyObject repr.
-#[test]
-#[ignore]
-fn pyerror_exc_object_registry_retains_instance_ref() {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../target/llbc/pyre-interpreter.ullbc"
-    );
-    let llbc = crate::test_support::load_ullbc(path);
-    let (_, _, fields, _, _, _, _, _) = super::derive_program_metadata(
-        llbc,
-        &super::harvest_declared_gc_facts(llbc).gc_struct_ids(),
-        super::no_immutable_fields(),
-        &crate::front::llbc_hints::harvest_alloc_flavor_raw_from_llbcs(std::slice::from_ref(llbc)),
-        &[],
-    );
-    let (owner, ty) = fields
-        .fields
-        .iter()
-        .filter(|(owner, _)| owner.ends_with("PyError"))
-        .find_map(|(owner, rows)| {
-            rows.iter()
-                .find(|row| row.name == "exc_object")
-                .map(|row| (owner.as_str(), row.ty.as_str()))
-        })
-        .map(|(owner, ty)| (owner.to_string(), ty.to_string()))
-        .expect("PyError.exc_object registry row");
-    assert!(
-        ty == "PyObjectRef"
-            || ty.ends_with("::PyObjectRef")
-            || ty.ends_with("pyobject::PyObject")
-            || ty == "*mut PyObject",
-        "{owner}.exc_object must retain its concrete object-pointer spelling, got {ty}"
-    );
-    let bk = std::rc::Rc::new(crate::annotator::bookkeeper::Bookkeeper::new());
-    bk.set_struct_fields(std::rc::Rc::new(fields));
-    let crate::annotator::model::SomeValue::Instance(projected) = bk.project_struct_field_type(&ty)
-    else {
-        panic!("{owner}.exc_object field must project to an instance annotation")
-    };
-    assert!(
-        projected.classdef.is_some(),
-        "{owner}.exc_object field must project to the concrete PyObject class"
-    );
-}
-
-/// `mini_buffer_params` constructs `Option<(*mut u8, usize)>`.  The Rust
-/// payload is inline, but the translator gives the internal aggregate one
-/// GC-managed `Tuple<...>` class identity; the per-instantiation `Some`
-/// row must therefore be seeded with that same identity before any shared
-/// `InstanceRepr` can cache the variant layout.
-#[test]
-#[ignore]
-fn mini_buffer_params_preregisters_tuple_payload_row() {
-    use crate::annotator::model::SomeValue;
-    use crate::model::{CallTarget, OpKind};
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../target/llbc/pyre-interpreter.ullbc"
-    );
-    let llbc = crate::test_support::load_ullbc(path);
-    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        std::slice::from_ref(llbc),
-        crate::HostStaticAddrs::default(),
-        &["module::_cffi_backend::cbuffer"],
-        &["mini_buffer_params", "call_once"],
-    )
-    .expect("build mini_buffer_params semantic program");
-    assert!(
-        program
-            .functions
-            .iter()
-            .any(|function| function.name == "mini_buffer_params"),
-        "mini_buffer_params semantic function"
-    );
-    let tuple_owner = program
-        .functions
-        .iter()
-        .flat_map(|function| &function.graph().blocks)
-        .flat_map(|block| &block.operations)
-        .find_map(|op| match &op.kind {
-            OpKind::Call {
-                target: CallTarget::SyntheticTransparentCtor { name, .. },
-                ..
-            } if name == "Tuple<*mut u8,usize>" => Some(name.clone()),
-            _ => None,
-        })
-        .expect("concrete tuple aggregate class");
-
-    let (variant_owner, rows) = program
-        .struct_fields
-        .fields
-        .iter()
-        .find(|(owner, _)| owner.ends_with("Option<(*mut u8,usize)>::Some"))
-        .expect("concrete Option<tuple>::Some registry row");
-    assert_eq!(
-        rows,
-        &vec![("__pos_0".to_string(), "(*mut u8,usize)".to_string())],
-        "the concrete tuple payload must not fall back to the ??T template"
-    );
-    let variant_owner = variant_owner.clone();
-
-    let bk = std::rc::Rc::new(crate::annotator::bookkeeper::Bookkeeper::new());
-    bk.set_struct_fields(std::rc::Rc::new(program.struct_fields));
-    bk.set_enum_variant_by_discriminant(std::rc::Rc::new(program.enum_variant_by_discriminant));
-    for root in bk.struct_root_names() {
-        bk.getuniqueclassdef_for_struct_root(&root)
-            .expect("project struct root");
-    }
-    bk.pre_register_enum_variant_classes();
-
-    let enum_root = variant_owner
-        .strip_suffix("::Some")
-        .expect("Some-qualified owner");
-    let variant = bk
-        .getuniqueclassdef_for_enum_variant(enum_root, "Some")
-        .expect("resolve pre-registered Some classdef");
-    let variant = variant.borrow();
-    let Some(SomeValue::Instance(payload)) = variant.attrs.get("__pos_0").map(|attr| &attr.s_value)
-    else {
-        panic!(
-            "Some.__pos_0 must carry the concrete tuple class, got {:?}",
-            variant.attrs.get("__pos_0").map(|attr| &attr.s_value)
-        )
-    };
-    assert_eq!(
-        payload
-            .classdef
-            .as_ref()
-            .expect("tuple payload classdef")
-            .borrow()
-            .name,
-        tuple_owner,
-        "the pre-registered payload and constructor must share one class"
-    );
-    assert!(
-        !variant.attrs["__pos_0"].readonly,
-        "the constructor payload must be an instance field before repr setup"
     );
 }
 

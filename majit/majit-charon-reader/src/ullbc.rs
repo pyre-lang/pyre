@@ -868,6 +868,66 @@ impl FunDecl {
         })
     }
 
+    /// Append one line per part of this body that does not decode.
+    pub(crate) fn undecodable(&self, llbc: &crate::Llbc, errors: &mut Vec<String>) {
+        let name = self.item_meta.name_path_str();
+        for ty in self.signature.inputs.iter().chain([&self.signature.output]) {
+            if let Some(error) = ty.shape_error() {
+                errors.push(format!("fn {name}: signature: {error}"));
+            }
+        }
+        let Some(raw) = self.body.as_ref() else {
+            return;
+        };
+        if !self.has_unstructured_body() {
+            // A block list without its `Unstructured` tag reads as opaque.
+            if ["locals", "body", "span"]
+                .iter()
+                .any(|key| raw.with_prefix(96, |s| raw_object_first_key_is(s, key)))
+            {
+                errors.push(format!("fn {name}: body has no `Unstructured` tag"));
+            }
+            return;
+        }
+        #[derive(Deserialize)]
+        struct Proj {
+            #[serde(rename = "Unstructured")]
+            unstructured: Unstructured,
+        }
+        let body = match raw.with_json(|s| serde_json::from_str::<Proj>(s)) {
+            Ok(proj) => proj.unstructured,
+            Err(err) => {
+                errors.push(format!("fn {name}: body: {err}"));
+                return;
+            }
+        };
+        for local in &body.locals.locals {
+            if let Some(error) = local.ty.shape_error() {
+                errors.push(format!("fn {name}: local {}: {error}", local.index));
+            }
+        }
+        for (block_index, block) in body.body().iter().enumerate() {
+            for (index, stmt) in block.statements.iter().enumerate() {
+                let error = match stmt.stmt_kind_ref() {
+                    Ok(kind) => match kind.shape_error() {
+                        Some(error) => error,
+                        None => continue,
+                    },
+                    Err(err) => err.to_string(),
+                };
+                errors.push(format!("fn {name}: bb{block_index}[{index}]: {error}"));
+            }
+            let error = match block.term_ref(llbc) {
+                Ok(kind) => match kind.shape_error() {
+                    Some(error) => error,
+                    None => continue,
+                },
+                Err(err) => err.to_string(),
+            };
+            errors.push(format!("fn {name}: bb{block_index} terminator: {error}"));
+        }
+    }
+
     /// Source name of the first argument local (local index 1; index 0 is the
     /// return slot).  `None` when the body is absent, the function has no
     /// arguments, or Charon dropped the name.
@@ -2463,6 +2523,27 @@ pub struct VariantDecl {
     pub discriminant: Option<Value>,
 }
 
+impl TypeDecl {
+    /// Append one line per part of this declaration that does not decode.
+    pub(crate) fn undecodable(&self, errors: &mut Vec<String>) {
+        let name = self.item_meta.name_path_str();
+        let fields: Vec<&FieldDecl> = match &self.kind {
+            TypeDeclKind::Struct(fields) | TypeDeclKind::Union(fields) => fields.iter().collect(),
+            TypeDeclKind::Enum(variants) => variants.iter().flat_map(|v| &v.fields).collect(),
+            TypeDeclKind::Alias(_) | TypeDeclKind::Opaque => Vec::new(),
+            TypeDeclKind::Unknown => {
+                errors.push(format!("type {name}: unknown kind"));
+                Vec::new()
+            }
+        };
+        for (index, field) in fields.into_iter().enumerate() {
+            if let Some(error) = field.ty.shape_error() {
+                errors.push(format!("type {name}: field {index}: {error}"));
+            }
+        }
+    }
+}
+
 impl VariantDecl {
     /// Parse the discriminant to `i64`.
     ///
@@ -3157,7 +3238,74 @@ pub enum TyRef {
     Other(JsonVal),
 }
 
+/// What is wrong with a type node that no type view reads, if anything.
+///
+/// Checks the tag, the outer shape of its payload and every type nested in
+/// it. A `Deduplicated` id is not resolved: a fixture may name a type it
+/// does not declare. A key the views treat as optional is not required.
+fn type_node_error(node: &Value) -> Option<String> {
+    let bad = || Some(format!("no type view reads {node}"));
+    if matches!(node.as_str(), Some("Never" | "Bool")) {
+        return None;
+    }
+    let Some(map) = node.as_object() else {
+        return bad();
+    };
+    let mut entries = map.iter();
+    let (Some((tag, payload)), None) = (entries.next(), entries.next()) else {
+        return bad();
+    };
+    let items = payload.as_array().map(Vec::as_slice);
+    let ty = |node: &Value| type_node_error(node);
+    match (tag.as_str(), items) {
+        ("Deduplicated", _) if payload.is_u64() => None,
+        ("Value" | "HashConsedValue", Some([id, body])) if id.is_u64() => ty(body),
+        ("Ref", Some([_, pointee, kind])) if kind.is_string() => ty(pointee),
+        ("RawPtr", Some([pointee, kind])) if kind.is_string() => ty(pointee),
+        ("Array", Some([item, _len, ..])) => ty(item),
+        ("Slice", Some([item, ..])) => ty(item),
+        ("Tuple", Some(items)) => items.iter().find_map(ty),
+        ("TraitType", Some(_)) => None,
+        ("PtrMetadata" | "Pattern", _) => None,
+        ("Scalar" | "Literal", _) if scalar_type_is_known(payload) => None,
+        ("TypeVar", _) if payload.get("Bound").or(payload.get("Free")).is_some() => None,
+        ("Adt", _) if payload.get("id").or(payload.get("builtin")).is_some() => payload
+            .get("generics")
+            .and_then(|generics| generics.get("types"))
+            .and_then(Value::as_array)
+            .and_then(|types| types.iter().find_map(ty)),
+        ("FnPtr", _) => {
+            let signature = payload.get("skip_binder").unwrap_or(payload);
+            let Some(inputs) = signature.get("inputs").and_then(Value::as_array) else {
+                return bad();
+            };
+            inputs.iter().chain(signature.get("output")).find_map(ty)
+        }
+        ("FnDef" | "DynTrait", _) if payload.is_object() => None,
+        _ => bad(),
+    }
+}
+
+/// `"Bool"`, `"Char"`, `{"Integer": {"Signed" | "Unsigned": width}}` or
+/// `{"Float": width}`.
+fn scalar_type_is_known(scalar: &Value) -> bool {
+    let integer = scalar.get("Integer");
+    matches!(scalar.as_str(), Some("Bool" | "Char"))
+        || scalar.get("Float").is_some_and(Value::is_string)
+        || integer
+            .and_then(|integer| integer.get("Signed").or(integer.get("Unsigned")))
+            .is_some_and(Value::is_string)
+}
+
 impl TyRef {
+    /// [`type_node_error`] of this reference.
+    fn shape_error(&self) -> Option<String> {
+        match self {
+            TyRef::Dedup { .. } => None,
+            TyRef::Inline { value: (_, body) } | TyRef::Other(body) => type_node_error(body),
+        }
+    }
+
     /// Stable single-line label, e.g. `"ty#170"` or `"ty<Adt>"`.
     pub fn label(&self) -> String {
         match self {
@@ -4577,6 +4725,20 @@ pub enum StmtKind {
     Unknown,
 }
 
+impl StmtKind {
+    /// The first part a `#[serde(other)]` arm absorbed, or the first type
+    /// node of no known shape.
+    fn shape_error(&self) -> Option<String> {
+        match self {
+            StmtKind::Unknown => Some("unknown statement tag".into()),
+            StmtKind::Assign(place, rvalue) => place.shape_error().or_else(|| rvalue.shape_error()),
+            StmtKind::Assert(assert) => assert.cond.shape_error(),
+            StmtKind::PlaceMention(place) => place.shape_error(),
+            StmtKind::StorageLive(_) | StmtKind::StorageDead(_) | StmtKind::Borrowck(_) => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct AssertStmt {
     pub cond: Operand,
@@ -4639,6 +4801,15 @@ impl ProjectionElem {
 }
 
 impl Place {
+    fn shape_error(&self) -> Option<String> {
+        let kind = match &self.kind {
+            PlaceKind::Unknown => Some("unknown place tag".into()),
+            PlaceKind::Projection(base, _) => base.shape_error(),
+            PlaceKind::Local(_) | PlaceKind::Global { .. } => None,
+        };
+        kind.or_else(|| self.ty.shape_error())
+    }
+
     /// Whether this place is a `Deref` projection.
     ///
     /// `front/mir.rs` records this as `FieldDescriptor::base_is_deref` on the
@@ -4699,12 +4870,42 @@ pub enum Rvalue {
     Unknown,
 }
 
+impl Rvalue {
+    fn shape_error(&self) -> Option<String> {
+        match self {
+            Rvalue::Unknown => Some("unknown rvalue tag".into()),
+            Rvalue::Use(operand, _)
+            | Rvalue::UnaryOp(_, operand)
+            | Rvalue::Repeat { operand, .. } => operand.shape_error(),
+            Rvalue::Cast(_, operand, ty) | Rvalue::ShallowInitBox(operand, ty) => {
+                operand.shape_error().or_else(|| ty.shape_error())
+            }
+            Rvalue::BinaryOp(_, lhs, rhs) => lhs.shape_error().or_else(|| rhs.shape_error()),
+            Rvalue::Aggregate(_, operands) => operands.iter().find_map(Operand::shape_error),
+            Rvalue::Ref { place, .. }
+            | Rvalue::RawPtr { place, .. }
+            | Rvalue::Discriminant(place)
+            | Rvalue::Len(place) => place.shape_error(),
+            Rvalue::NullaryOp(_, ty) => ty.shape_error(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(from = "RawOperand")]
 pub enum Operand {
     Copy(Place),
     Move(Place),
     Const(JsonVal),
+}
+
+impl Operand {
+    fn shape_error(&self) -> Option<String> {
+        match self {
+            Operand::Copy(place) | Operand::Move(place) => place.shape_error(),
+            Operand::Const(_) => None,
+        }
+    }
 }
 
 /// The place an operand JSON value reads: `Move(p)`, `Read(p)` or
@@ -4800,6 +5001,35 @@ pub enum TermKind {
     /// Charon `TerminatorKind::UndefinedBehavior`.
     UndefinedBehavior,
     Unknown,
+}
+
+impl TermKind {
+    fn shape_error(&self) -> Option<String> {
+        match self {
+            TermKind::Unknown => Some("unknown terminator tag".into()),
+            TermKind::Switch { discr, .. } => discr.shape_error(),
+            TermKind::Call { call, .. } => {
+                let func = match &call.func {
+                    CallFunc::Regular(regular) => regular.shape_error(),
+                    CallFunc::Dynamic(operand, _) => operand.shape_error(),
+                    CallFunc::Unknown => Some("unknown call function tag".into()),
+                };
+                func.or_else(|| call.dest.shape_error())
+                    .or_else(|| call.args.iter().find_map(Operand::shape_error))
+            }
+            TermKind::Assert { assert, .. } => assert.cond.shape_error(),
+            TermKind::Drop { place, fn_ptr, .. } => {
+                place.shape_error().or_else(|| fn_ptr.shape_error())
+            }
+            TermKind::Return
+            | TermKind::UnwindResume
+            | TermKind::Abort(_)
+            | TermKind::Panic { .. }
+            | TermKind::Goto { .. }
+            | TermKind::UnwindTerminate
+            | TermKind::UndefinedBehavior => None,
+        }
+    }
 }
 
 fn decode_term_kind(kind: &RawValue, llbc: &crate::Llbc) -> Result<TermKind, String> {
@@ -5098,6 +5328,10 @@ pub struct RegularCall {
 }
 
 impl RegularCall {
+    fn shape_error(&self) -> Option<String> {
+        matches!(self.kind, CallKind::Unknown).then(|| "unknown callee tag".into())
+    }
+
     /// Spell a call to a monomorphized copy the way a call to its generic
     /// item is spelled: the callee's instance arguments become the call's
     /// `generics`.  Charon's `--monomorphize` moves the call site's type,

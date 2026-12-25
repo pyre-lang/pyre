@@ -251,9 +251,7 @@ mod tests {
     #[test]
     fn resume_anchor_sits_behind_the_inline_call_return_tail() {
         let _test_gil = crate::TestGilGuard::acquire();
-        let Some((index, resume_pc, _)) = level() else {
-            return;
-        };
+        let (index, resume_pc, _) = level().expect("the tail builds");
         let payload = crate::state::pyjitcode_for_jitcode_index(index)
             .expect("the tail was just installed at this index");
         let code = payload.jitcode.code.as_slice();
@@ -298,9 +296,7 @@ mod tests {
     #[test]
     fn the_anchor_resolves_as_an_ordinary_parent_resume_coordinate() {
         let _test_gil = crate::TestGilGuard::acquire();
-        let Some((index, resume_pc, _)) = level() else {
-            return;
-        };
+        let (index, resume_pc, _) = level().expect("the tail builds");
         let payload = crate::state::pyjitcode_for_jitcode_index(index)
             .expect("the tail was just installed at this index");
         assert!(
@@ -322,9 +318,7 @@ mod tests {
     #[test]
     fn residual_call_is_followed_by_a_live_naming_the_instance() {
         let _test_gil = crate::TestGilGuard::acquire();
-        let Some((index, _, _)) = level() else {
-            return;
-        };
+        let (index, _, _) = level().expect("the tail builds");
         let payload = crate::state::pyjitcode_for_jitcode_index(index)
             .expect("the tail was just installed at this index");
         let ops: Vec<_> =
@@ -388,9 +382,7 @@ mod tests {
     #[test]
     fn assembler_resume_names_the_instance_and_the_init_result() {
         let _test_gil = crate::TestGilGuard::acquire();
-        let Some((index, _, assembler_pc)) = level() else {
-            return;
-        };
+        let (index, _, assembler_pc) = level().expect("the tail builds");
         let payload = crate::state::pyjitcode_for_jitcode_index(index)
             .expect("the tail was just installed at this index");
         assert!(

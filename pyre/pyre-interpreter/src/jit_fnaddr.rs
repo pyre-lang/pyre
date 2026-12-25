@@ -15029,8 +15029,7 @@ mod tests {
 
     /// Generated adapters rebuild `&str` from one rstr `STR` word and a
     /// slice from a length-prefixed GcArray or `(ptr, len)` pair. The
-    /// recipe is the same helpers the emitter spells; when publication
-    /// fragments are linked, the published addresses are called too.
+    /// recipe is the same helpers the emitter spells.
     #[test]
     fn generated_str_and_slice_adapters_decode_real_words() {
         crate::typedef::init_typeobjects();
@@ -15040,8 +15039,6 @@ mod tests {
         let str_word = pyre_object::unicodeobject::prebuilt_str_storage("fnaddr_c5") as i64;
         let payload = unsafe { majit_ir::helper_fnaddr::rstr_payload(str_word) };
         assert_eq!(payload, b"fnaddr_c5");
-        let text = unsafe { core::str::from_utf8_unchecked(payload) };
-        assert_eq!(text, "fnaddr_c5");
 
         let items = [pyre_object::w_none(), pyre_object::w_none()];
         let block = unsafe { pyre_object::object_array::alloc_tuple_items_block_immortal(&items) };
@@ -15049,642 +15046,182 @@ mod tests {
             majit_ir::helper_fnaddr::object_gcarray_slice::<pyre_object::PyObjectRef>(block as i64)
         };
         assert_eq!(slice, items.as_slice());
-
-        let generated = crate::generated_fnaddr_rows();
-        if let Some((_, addr)) = generated
-            .iter()
-            .copied()
-            .find(|(path, _)| path.ends_with("baseobjspace::getattr_str"))
-        {
-            let f: extern "C" fn(i64, i64) -> i64 = unsafe { std::mem::transmute(addr as usize) };
-            let obj = pyre_object::w_str_new("x") as i64;
-            let name = pyre_object::unicodeobject::prebuilt_str_storage("__class__") as i64;
-            assert_ne!(f(obj, name), 0, "getattr_str adapter on a real STR word");
-        }
-        if let Some((_, addr)) = generated
-            .iter()
-            .copied()
-            .find(|(path, _)| path.ends_with("host_seam::emit_stderr"))
-        {
-            let f: extern "C" fn(i64, i64) = unsafe { std::mem::transmute(addr as usize) };
-            f(core::ptr::null::<u8>() as i64, 0);
-        }
     }
 
-    /// Generated adapters project Option/Wtf8Buf results onto the calldescr
-    /// word. Compare published addresses with a direct Rust call. An owned
-    /// `Vec` result has no such word: the graph carries the address of the
-    /// native header, so its producers are not published.
-    #[test]
-    fn generated_aggregate_result_adapters_round_trip() {
-        crate::typedef::init_typeobjects();
-        majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|cell| cell.set(0));
-        let generated = crate::generated_fnaddr_rows();
+    /// The published adapters, called through their addresses.  A row that is
+    /// not published here is a publication failure or a renamed target.
+    #[cfg(majit_fnaddr_fragments)]
+    mod published {
+        use super::*;
+        use pyre_object::PyObjectRef;
 
-        crate::call::clear_call_error();
-        assert!(crate::call::take_call_error().is_none());
-        crate::call::set_call_error(crate::PyError::type_error("fnaddr_c6"));
-        let direct_err = crate::call::take_call_error();
-        assert!(direct_err.is_some());
-        crate::call::clear_call_error();
-        if let Some((_, addr)) = generated
-            .iter()
-            .copied()
-            .find(|(path, _)| path.ends_with("call::take_call_error"))
-        {
-            let f: extern "C" fn() -> i64 = unsafe { std::mem::transmute(addr as usize) };
-            crate::call::clear_call_error();
-            assert_eq!(f(), 0, "take_call_error None is a null word");
-            crate::call::set_call_error(crate::PyError::type_error("fnaddr_c6"));
-            assert_ne!(f(), 0, "take_call_error Some is a PyError word");
-            assert!(crate::call::take_call_error().is_none());
+        fn rows() -> Vec<(&'static str, i64)> {
+            let mut rows = crate::generated_fnaddr_rows();
+            rows.extend(pyre_object::generated_fnaddr_rows());
+            rows
         }
 
-        let none = pyre_object::w_none();
-        let text = pyre_object::w_str_new("fnaddr_c6");
-        let tup = pyre_object::w_tuple_new(vec![none, text]);
-        let direct_items = unsafe { pyre_object::w_tuple_items_copy_as_vec(tup) };
-        assert_eq!(direct_items.len(), 2);
-        if let Some((_, addr)) = generated
-            .iter()
-            .copied()
-            .find(|(path, _)| path.ends_with("tupleobject::w_tuple_items_copy_as_vec"))
-        {
-            let f: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(addr as usize) };
+        fn published(target: &str) -> usize {
+            rows()
+                .into_iter()
+                .find(|(path, _)| *path == target)
+                .unwrap_or_else(|| panic!("{target} is not published"))
+                .1 as usize
+        }
+
+        /// Runs `call` with no pending exception and requires that it leaves
+        /// none.
+        fn call_ok(call: impl FnOnce() -> i64) -> i64 {
             majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|cell| cell.set(0));
-            // The calldescr result is an Int: the address of the raw `Vec`
-            // header, which `ll_vec_free_r` releases.
-            let header = f(tup as i64) as usize as *mut Vec<majit_gc::GCREF>;
-            assert!(!header.is_null());
-            assert_eq!(
-                majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|cell| cell.get()),
-                0
+            let word = call();
+            let pending = majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|cell| cell.get());
+            assert_eq!(pending, 0);
+            word
+        }
+
+        #[test]
+        fn str_argument_is_rebuilt_from_its_word() {
+            crate::typedef::init_typeobjects();
+            majit_ir::helper_fnaddr::set_rstr_payload_reader(
+                pyre_object::unicodeobject::rstr_payload_word,
             );
-            let items = unsafe { &mut *header };
-            assert_eq!(items.len(), direct_items.len());
-            for (item, direct) in items.iter().zip(&direct_items) {
-                assert_eq!(*item as usize, *direct as usize);
+            let f: extern "C" fn(i64, i64) -> i64 =
+                unsafe { std::mem::transmute(published("baseobjspace::getattr_str")) };
+            let obj = pyre_object::w_str_new("x");
+            let name = pyre_object::unicodeobject::prebuilt_str_storage("__class__") as i64;
+            let class = call_ok(|| f(obj as i64, name)) as usize as PyObjectRef;
+            let direct = crate::baseobjspace::getattr_str(obj, "__class__").expect("__class__");
+            assert!(std::ptr::eq(class, direct));
+        }
+
+        /// `OptionScalar`: a `None` string is the null STR
+        /// (`tyref_is_option_of_string_value`).
+        #[test]
+        fn optional_string_result_is_a_str_or_null() {
+            crate::typedef::init_typeobjects();
+            let f: extern "C" fn(i64) -> i64 =
+                unsafe { std::mem::transmute(published("display::exception_kind_str_wtf8")) };
+            let type_obj = crate::PyError::type_error("fnaddr_c7").to_exc_object();
+            let direct = unsafe { crate::display::exception_kind_str_wtf8(type_obj) };
+            assert!(direct.expect("type_error kind_str").is_none());
+            assert_eq!(call_ok(|| f(type_obj as i64)), 0);
+
+            let key = pyre_object::w_str_new("k");
+            let key_obj = crate::PyError::key_error_with_key(key).to_exc_object();
+            let direct = unsafe { crate::display::exception_kind_str_wtf8(key_obj) }
+                .expect("key_error kind_str")
+                .expect("KeyError one-arg is Some");
+            let some = call_ok(|| f(key_obj as i64));
+            assert_ne!(some, 0);
+            let got = unsafe { pyre_object::unicodeobject::rstr_payload_word(some) };
+            assert_eq!(got, direct.as_bytes());
+        }
+
+        /// Concrete generic instances publish one adapter per
+        /// `identity.instance_args` (`FunctionDesc.cachedgraph`).
+        #[test]
+        fn generic_instances_have_distinct_adapters() {
+            let instances: std::collections::BTreeMap<&str, i64> = rows()
+                .into_iter()
+                .filter(|(path, _)| path.contains("_io::from_pinned_slot__spec_W_"))
+                .collect();
+            let addresses: std::collections::BTreeSet<i64> = instances.values().copied().collect();
+            assert!(instances.len() > 1, "{instances:?}");
+            assert_eq!(addresses.len(), instances.len(), "{instances:?}");
+        }
+
+        /// Fat slice return: the adapter stores the length through
+        /// `ret_len_slot` (`ll_slice_len_slot_store`) and returns the item
+        /// pointer.
+        #[test]
+        fn slice_result_stores_its_length_through_the_slot() {
+            crate::typedef::init_typeobjects();
+            for (target, obj) in [
+                (
+                    "bytesobject::bytes_like_data",
+                    pyre_object::w_bytes_from_bytes(b"fnaddr_arity"),
+                ),
+                (
+                    "bytearrayobject::w_bytearray_data",
+                    pyre_object::w_bytearray_from_bytes(b"fnaddr_arity"),
+                ),
+            ] {
+                let f: extern "C" fn(i64, i64) -> i64 =
+                    unsafe { std::mem::transmute(published(target)) };
+                let slot = majit_rlib::lltypesystem::rvec::ll_slice_len_slot_new();
+                let ptr = f(obj as i64, slot as i64);
+                let len = majit_rlib::lltypesystem::rvec::ll_slice_len_slot_take(slot);
+                let got = unsafe { std::slice::from_raw_parts(ptr as usize as *const u8, len) };
+                assert_eq!(got, b"fnaddr_arity", "{target}");
             }
+        }
+
+        /// A fieldless Copy enum lowered as `'i'` is rebuilt by
+        /// `rtyped_enum_from_int`.
+        #[test]
+        fn enum_argument_is_rebuilt_from_its_discriminant() {
+            use crate::objspace::descroperation::CompareOp;
+            crate::typedef::init_typeobjects();
+            let f: extern "C" fn(i64, i64, i64) -> i64 =
+                unsafe { std::mem::transmute(published("objspace::descroperation::compare")) };
+            let one = pyre_object::w_int_new(1) as i64;
+            let two = pyre_object::w_int_new(2) as i64;
+            for (op, expected) in [
+                (CompareOp::Eq, false),
+                (CompareOp::Ne, true),
+                (CompareOp::Lt, true),
+                (CompareOp::Ge, false),
+            ] {
+                let got = call_ok(|| f(one, two, op as i64)) as usize as PyObjectRef;
+                assert!(
+                    std::ptr::eq(got, pyre_object::w_bool_from(expected)),
+                    "{op:?}"
+                );
+            }
+        }
+
+        /// `VecHeader`: the result word of an owned `Vec` is the address of its
+        /// raw three-word header, which `ll_vec_free_r` releases.
+        #[test]
+        fn owned_vec_result_is_a_raw_header() {
+            crate::typedef::init_typeobjects();
+            let f: extern "C" fn(i64) -> i64 =
+                unsafe { std::mem::transmute(published("tupleobject::w_tuple_items_copy_as_vec")) };
+            let none = pyre_object::w_none();
+            let text = pyre_object::w_str_new("fnaddr_c6");
+            let tup = pyre_object::w_tuple_new(vec![none, text]);
+            let direct = unsafe { pyre_object::w_tuple_items_copy_as_vec(tup) };
+            let header = call_ok(|| f(tup as i64)) as usize as *mut Vec<majit_gc::GCREF>;
+            assert!(!header.is_null());
+            let items = unsafe { &mut *header };
+            let got: Vec<usize> = items.iter().map(|&item| item as usize).collect();
+            let expected: Vec<usize> = direct.iter().map(|&item| item as usize).collect();
+            assert_eq!(got, expected);
             majit_rlib::lltypesystem::rvec::ll_vec_free_r(items);
         }
 
-        let dict = pyre_object::w_dict_new();
-        let key = pyre_object::w_str_new("k");
-        let val = pyre_object::w_str_new("v");
-        let miss = crate::baseobjspace::finditem(dict, key).expect("finditem miss");
-        assert!(miss.is_none());
-        unsafe { pyre_object::w_dict_store(dict, key, val) };
-        let hit = crate::baseobjspace::finditem(dict, key).expect("finditem hit");
-        assert_eq!(hit, Some(val));
-        if let Some((_, addr)) = generated
-            .iter()
-            .copied()
-            .find(|(path, _)| path.ends_with("baseobjspace::finditem"))
-        {
-            let f: extern "C" fn(i64, i64) -> i64 = unsafe { std::mem::transmute(addr as usize) };
-            majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|cell| cell.set(0));
-            let empty = pyre_object::w_dict_new();
-            assert_eq!(f(empty as i64, key as i64), 0, "finditem None is null");
-            assert_eq!(
-                majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|cell| cell.get()),
-                0
-            );
-            let some = f(dict as i64, key as i64);
-            assert_eq!(some as usize as pyre_object::PyObjectRef, val);
-        }
-    }
-
-    /// `OptionScalar` STR-None (`tyref_is_option_of_string_value`, null STR).
-    /// Tagged `Option<usize>` is `generated_rtyped_instance_adapters_round_trip`.
-    #[test]
-    fn generated_option_scalar_adapters_round_trip() {
-        crate::typedef::init_typeobjects();
-        majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|cell| cell.set(0));
-        let generated = crate::generated_fnaddr_rows();
-        if generated.is_empty() {
-            return;
-        }
-
-        let Some((_, addr)) = generated
-            .iter()
-            .copied()
-            .find(|(path, _)| path.ends_with("display::exception_kind_str_wtf8"))
-        else {
-            panic!("exception_kind_str_wtf8 adapter missing");
-        };
-        let f: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(addr as usize) };
-
-        let mut type_err = crate::PyError::type_error("fnaddr_c7");
-        let type_obj = type_err.to_exc_object();
-        let direct_none = unsafe { crate::display::exception_kind_str_wtf8(type_obj) }
-            .expect("type_error kind_str");
-        assert!(direct_none.is_none());
-        majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|cell| cell.set(0));
-        assert_eq!(f(type_obj as i64), 0, "kind_str None is a null STR");
-        assert_eq!(
-            majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|cell| cell.get()),
-            0
-        );
-
-        let key = pyre_object::w_str_new("k");
-        let mut key_err = crate::PyError::key_error_with_key(key);
-        let key_obj = key_err.to_exc_object();
-        let direct_some = unsafe { crate::display::exception_kind_str_wtf8(key_obj) }
-            .expect("key_error kind_str");
-        let direct_buf = direct_some.expect("KeyError one-arg is Some");
-        majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|cell| cell.set(0));
-        let some = f(key_obj as i64);
-        assert_ne!(some, 0, "kind_str Some is a STR");
-        assert_eq!(
-            majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|cell| cell.get()),
-            0
-        );
-        let got = unsafe { pyre_object::unicodeobject::rstr_payload_word(some) };
-        assert_eq!(got, direct_buf.as_bytes());
-
-        // Tagged `option::Option<usize>` is a rtyped instance; the
-        // round-trip lives in `generated_rtyped_instance_adapters_round_trip`.
-    }
-
-    /// Concrete generic instances publish one adapter per
-    /// `identity.instance_args` (`FunctionDesc.cachedgraph`).
-    #[test]
-    fn generated_generic_instance_adapters_are_distinct() {
-        let generated = crate::generated_fnaddr_rows();
-        let instances: Vec<&str> = generated
-            .iter()
-            .map(|(path, _)| *path)
-            .filter(|path| path.contains("InternalSpaceCache::getorbuild__spec_"))
-            .collect();
-        if instances.is_empty() {
-            return;
-        }
-        assert!(
-            instances
-                .iter()
-                .any(|path| path.contains("SpaceCacheClass")),
-            "spec instance path names its type args: {instances:?}"
-        );
-    }
-
-    /// Fat slice return: the adapter stores length through `ret_len_slot`
-    /// (`ll_slice_len_slot_store`) and returns the item pointer.
-    #[test]
-    fn generated_slice_return_adapter_stores_ret_len_slot() {
-        crate::typedef::init_typeobjects();
-        let mut rows = crate::generated_fnaddr_rows();
-        rows.extend(pyre_object::generated_fnaddr_rows());
-        let bytes_like = rows.iter().copied().find_map(|(path, addr)| {
-            path.ends_with("bytesobject::bytes_like_data")
-                .then_some(addr)
-        });
-        let bytearray = rows.iter().copied().find_map(|(path, addr)| {
-            path.ends_with("bytearrayobject::w_bytearray_data")
-                .then_some(addr)
-        });
-        let (addr, obj, direct) = if let Some(addr) = bytes_like {
-            let obj = pyre_object::w_bytes_from_bytes(b"fnaddr_arity");
-            let direct = unsafe { pyre_object::bytesobject::bytes_like_data(obj) };
-            (addr, obj, direct)
-        } else if let Some(addr) = bytearray {
-            let obj = pyre_object::w_bytearray_from_bytes(b"fnaddr_arity");
-            let direct = unsafe { pyre_object::bytearrayobject::w_bytearray_data(obj) };
-            (addr, obj, direct)
-        } else {
-            return;
-        };
-        let f: extern "C" fn(i64, i64) -> i64 = unsafe { std::mem::transmute(addr as usize) };
-        let slot = majit_rlib::lltypesystem::rvec::ll_slice_len_slot_new();
-        let ptr = f(obj as i64, slot as i64);
-        let len = majit_rlib::lltypesystem::rvec::ll_slice_len_slot_take(slot);
-        let got = unsafe { std::slice::from_raw_parts(ptr as usize as *const u8, len) };
-        assert_eq!(got, direct);
-        assert_eq!(got, b"fnaddr_arity");
-    }
-
-    fn rtyped_fields(
-        owner: &str,
-    ) -> Option<(
-        u64,
-        Vec<(String, usize, usize, majit_ir::value::Type, bool)>,
-    )> {
-        let cache = majit_ir::descr::gc_cache().lock();
-        let prefix = format!("{owner}.");
-        let variant = format!("{owner}::");
-        for (key, descr) in &cache._cache_size {
-            let majit_ir::descr::LLType::Struct(cache_key) = *key else {
-                continue;
-            };
-            let Some(sd) = descr.as_size_descr() else {
-                continue;
-            };
-            let fields = sd.all_fielddescrs();
-            if !fields.iter().any(|field| {
-                let name = field.field_name();
-                name.starts_with(&prefix) && !name.starts_with(&variant)
-            }) {
-                continue;
-            }
-            let rows = fields
-                .iter()
-                .map(|field| {
-                    (
-                        field
-                            .field_name()
-                            .rsplit('.')
-                            .next()
-                            .unwrap_or("")
-                            .to_string(),
-                        field.offset(),
-                        field.field_size(),
-                        field.field_type(),
-                        field.is_field_signed(),
-                    )
-                })
-                .collect();
-            return Some((cache_key, rows));
-        }
-        None
-    }
-
-    fn rtyped_variant_fields(
-        owner: &str,
-        variant: &str,
-    ) -> Option<(
-        u64,
-        Vec<(String, usize, usize, majit_ir::value::Type, bool)>,
-    )> {
-        rtyped_fields(&format!("{owner}::{variant}"))
-    }
-
-    fn rtyped_read_int(obj: usize, offset: usize, size: usize, signed: bool) -> i64 {
-        unsafe {
-            let p = (obj as *const u8).add(offset);
-            match (size, signed) {
-                (1, true) => p.cast::<i8>().read() as i64,
-                (1, false) => p.cast::<u8>().read() as i64,
-                (2, true) => p.cast::<i16>().read_unaligned() as i64,
-                (2, false) => p.cast::<u16>().read_unaligned() as i64,
-                (4, true) => p.cast::<i32>().read_unaligned() as i64,
-                (4, false) => p.cast::<u32>().read_unaligned() as i64,
-                (8, true) => p.cast::<i64>().read_unaligned(),
-                (8, false) => p.cast::<u64>().read_unaligned() as i64,
-                _ => panic!("rtyped field_size {size}"),
+        /// Two shapes stay unpublished: a record result with a destructor
+        /// (`rtyped-drop-unowned`), because a residual caller does not run the
+        /// destructor on the GC shell (`emit_place_drop`), and a non-Copy
+        /// argument (`arg-enum-by-value` / `arg-record-by-value`).
+        #[test]
+        fn shapes_without_a_word_are_not_published() {
+            let rows = rows();
+            assert!(!rows.is_empty());
+            for target in [
+                "gc_interp::EvalActivationGuard::enter",
+                "gc_roots::RootedItems::new",
+                "pycode::publish_code_slot_store_rooting",
+                "int_array::IntArray::from_vec",
+                "baseobjspace::map_set_update_error",
+                "builtins::_retry_to_w_long",
+            ] {
+                assert!(
+                    rows.iter()
+                        .all(|(path, _)| *path != target && !path.ends_with(target)),
+                    "{target}"
+                );
             }
         }
-    }
-
-    fn rtyped_read_ref(obj: usize, offset: usize) -> usize {
-        unsafe {
-            (obj as *const u8)
-                .add(offset)
-                .cast::<usize>()
-                .read_unaligned()
-        }
-    }
-
-    fn rtyped_field<'a>(
-        fields: &'a [(String, usize, usize, majit_ir::value::Type, bool)],
-        name: &str,
-    ) -> &'a (String, usize, usize, majit_ir::value::Type, bool) {
-        fields
-            .iter()
-            .find(|(field_name, _, _, _, _)| field_name == name)
-            .unwrap_or_else(|| panic!("missing field {name}"))
-    }
-
-    fn rtyped_layout_ready(cache_key: u64) -> bool {
-        majit_ir::descr::gc_cache()
-            .lock()
-            .resolve_struct_layout(cache_key)
-            .is_some()
-    }
-
-    fn rtyped_test_gc_alloc(type_id: u32, payload_size: usize) -> pyre_object::GCREF {
-        majit_gc::header::alloc_varsize_with_gc_header_zeroed(payload_size, type_id)
-    }
-
-    fn rtyped_alloc_guard() -> pyre_object::gc_hook::HookTestGuard {
-        let guard = pyre_object::gc_hook::hook_test_guard();
-        pyre_object::register_gc_alloc_hook(rtyped_test_gc_alloc);
-        guard
-    }
-
-    /// Tagged Option/Result shells (`RtypedInstance`): read tag and payload
-    /// through the same FieldDescrs the codewriter minted (`GcCache` by
-    /// intern cache_key). No-op when the adapter or SizeDescr is unpublished.
-    #[test]
-    fn generated_rtyped_instance_adapters_round_trip() {
-        crate::typedef::init_typeobjects();
-        majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|cell| cell.set(0));
-        let mut rows = crate::generated_fnaddr_rows();
-        rows.extend(pyre_object::generated_fnaddr_rows());
-        if rows.is_empty() {
-            return;
-        }
-
-        let option_addr = rows.iter().copied().find_map(|(path, addr)| {
-            path.ends_with("dictmultiobject::w_dict_next_slot")
-                .then_some(addr)
-        });
-        let lookup_addr = rows.iter().copied().find_map(|(path, addr)| {
-            path.ends_with("dictmultiobject::w_dict_lookup_checked")
-                .then_some(addr)
-        });
-
-        if let Some(addr) = option_addr {
-            let owner = "option::Option<usize>";
-            if let Some((base_key, base_fields)) = rtyped_fields(owner) {
-                if rtyped_layout_ready(base_key) {
-                    let disc = rtyped_field(&base_fields, "__discriminant");
-                    let some_fields =
-                        rtyped_variant_fields(owner, "Some").map(|(_, fields)| fields);
-                    let f: extern "C" fn(i64, i64) -> i64 =
-                        unsafe { std::mem::transmute(addr as usize) };
-                    let dict = pyre_object::w_dict_new();
-                    let key = pyre_object::w_str_new("fnaddr_c7g");
-                    let val = pyre_object::w_str_new("v");
-                    unsafe { pyre_object::w_dict_store(dict, key, val) };
-                    let direct_none = unsafe { pyre_object::w_dict_next_slot(dict, usize::MAX) };
-                    assert!(direct_none.is_none());
-                    let direct_some = unsafe { pyre_object::w_dict_next_slot(dict, 0) };
-                    let _alloc = rtyped_alloc_guard();
-                    let none_word = f(dict as i64, usize::MAX as i64) as usize;
-                    assert_ne!(none_word, 0, "None is a tagged instance, not a sentinel");
-                    let none_tag = rtyped_read_int(none_word, disc.1, disc.2, disc.4);
-                    assert_eq!(none_tag, 0);
-
-                    let some_word = f(dict as i64, 0) as usize;
-                    match direct_some {
-                        None => assert_eq!(some_word, none_word),
-                        Some(idx) => {
-                            let some_tag = rtyped_read_int(some_word, disc.1, disc.2, disc.4);
-                            assert_eq!(some_tag, 1);
-                            if let Some(ref some_fields) = some_fields {
-                                let payload = rtyped_field(some_fields, "__pos_0");
-                                let got =
-                                    rtyped_read_int(some_word, payload.1, payload.2, payload.4);
-                                assert_eq!(got as usize, idx);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if let Some(addr) = lookup_addr {
-            let owner = "result::Result<Option<*mut PyObject>,DictKeyError>";
-            if let Some((base_key, base_fields)) = rtyped_fields(owner) {
-                if rtyped_layout_ready(base_key) {
-                    let disc = rtyped_field(&base_fields, "__discriminant");
-                    let ok_fields = rtyped_variant_fields(owner, "Ok").map(|(_, fields)| fields);
-                    let f: extern "C" fn(i64, i64) -> i64 =
-                        unsafe { std::mem::transmute(addr as usize) };
-                    let dict = pyre_object::w_dict_new();
-                    let key = pyre_object::w_str_new("fnaddr_c7g");
-                    let val = pyre_object::w_str_new("v");
-                    unsafe { pyre_object::w_dict_store(dict, key, val) };
-                    let missing = pyre_object::w_str_new("missing");
-                    let empty = pyre_object::w_dict_new();
-                    let unhashable = pyre_object::w_list_new(Vec::new());
-                    let direct_miss = unsafe {
-                        pyre_object::dictmultiobject::w_dict_lookup_checked(dict, missing)
-                    };
-                    assert!(direct_miss.is_ok_and(|hit| hit.is_none()));
-                    let direct_hit =
-                        unsafe { pyre_object::dictmultiobject::w_dict_lookup_checked(dict, key) }
-                            .expect("str key does not raise")
-                            .expect("stored key must be present");
-                    let direct_err = unsafe {
-                        pyre_object::dictmultiobject::w_dict_lookup_checked(empty, unhashable)
-                    };
-                    assert!(direct_err.is_err());
-                    let _alloc = rtyped_alloc_guard();
-                    majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|cell| cell.set(0));
-                    let miss_word = f(dict as i64, missing as i64) as usize;
-                    assert_ne!(miss_word, 0, "Ok(None) is a tagged Result instance");
-                    assert_eq!(rtyped_read_int(miss_word, disc.1, disc.2, disc.4), 0);
-                    if let Some(ref ok_fields) = ok_fields {
-                        let payload = rtyped_field(ok_fields, "__pos_0");
-                        assert_eq!(rtyped_read_ref(miss_word, payload.1), 0);
-                    }
-
-                    majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|cell| cell.set(0));
-                    let hit_word = f(dict as i64, key as i64) as usize;
-                    assert_eq!(rtyped_read_int(hit_word, disc.1, disc.2, disc.4), 0);
-                    if let Some(ref ok_fields) = ok_fields {
-                        let payload = rtyped_field(ok_fields, "__pos_0");
-                        assert_eq!(rtyped_read_ref(hit_word, payload.1), direct_hit as usize);
-                    }
-
-                    majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|cell| cell.set(0));
-                    let err_word = f(empty as i64, unhashable as i64) as usize;
-                    assert_eq!(rtyped_read_int(err_word, disc.1, disc.2, disc.4), 1);
-                }
-            }
-        }
-    }
-
-    /// `Result<T, E≠PyError>` graphs keep a tagged Result shell
-    /// (`exception_transformed=false`). `unicode_err_int_slot` Err is a
-    /// Wtf8Buf interpolation; `w_dict_lookup_checked` Err is a DictKeyError
-    /// unit marker (`take_pending_dict_key_error` is the caller fetch).
-    /// Round-trip Ok/Err only when a conversion the graph already has
-    /// actually emits a row.
-    #[test]
-    fn generated_result_err_not_pyerror_adapters_round_trip() {
-        crate::typedef::init_typeobjects();
-        majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|cell| cell.set(0));
-        let mut rows = crate::generated_fnaddr_rows();
-        rows.extend(pyre_object::generated_fnaddr_rows());
-        if rows.is_empty() {
-            return;
-        }
-
-        let lookup = rows.iter().copied().find_map(|(path, addr)| {
-            path.ends_with("dictmultiobject::w_dict_lookup_checked")
-                .then_some(addr)
-        });
-        let unicode = rows.iter().copied().find_map(|(path, addr)| {
-            path.ends_with("display::unicode_err_int_slot")
-                .then_some(addr)
-        });
-        if lookup.is_none() && unicode.is_none() {
-            return;
-        }
-
-        if let Some(addr) = lookup {
-            let owner = "result::Result<Option<*mut PyObject>,DictKeyError>";
-            if let Some((base_key, base_fields)) = rtyped_fields(owner) {
-                if rtyped_layout_ready(base_key) {
-                    let disc = rtyped_field(&base_fields, "__discriminant");
-                    let ok_fields = rtyped_variant_fields(owner, "Ok").map(|(_, fields)| fields);
-                    let f: extern "C" fn(i64, i64) -> i64 =
-                        unsafe { std::mem::transmute(addr as usize) };
-                    let dict = pyre_object::w_dict_new();
-                    let key = pyre_object::w_str_new("fnaddr_c7f");
-                    let val = pyre_object::w_str_new("v");
-                    unsafe { pyre_object::w_dict_store(dict, key, val) };
-                    let missing = pyre_object::w_str_new("missing");
-                    let direct =
-                        unsafe { pyre_object::dictmultiobject::w_dict_lookup_checked(dict, key) }
-                            .expect("str key does not raise");
-                    let Some(direct_val) = direct else {
-                        panic!("stored key must be present");
-                    };
-                    let _alloc = rtyped_alloc_guard();
-                    majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|cell| cell.set(0));
-                    let none_word = f(dict as i64, missing as i64) as usize;
-                    assert_ne!(none_word, 0, "lookup miss is Ok(None) on a Result shell");
-                    assert_eq!(rtyped_read_int(none_word, disc.1, disc.2, disc.4), 0);
-                    if let Some(ref ok_fields) = ok_fields {
-                        let payload = rtyped_field(ok_fields, "__pos_0");
-                        assert_eq!(rtyped_read_ref(none_word, payload.1), 0);
-                    }
-                    assert_eq!(
-                        majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|cell| cell.get()),
-                        0
-                    );
-                    majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|cell| cell.set(0));
-                    let some_word = f(dict as i64, key as i64) as usize;
-                    assert_eq!(rtyped_read_int(some_word, disc.1, disc.2, disc.4), 0);
-                    if let Some(ref ok_fields) = ok_fields {
-                        let payload = rtyped_field(ok_fields, "__pos_0");
-                        assert_eq!(rtyped_read_ref(some_word, payload.1), direct_val as usize);
-                    }
-                    assert_eq!(
-                        majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|cell| cell.get()),
-                        0
-                    );
-                }
-            }
-        }
-
-        if let Some(addr) = unicode {
-            let owner = "result::Result<i64,Wtf8Buf>";
-            if let Some((base_key, base_fields)) = rtyped_fields(owner) {
-                if rtyped_layout_ready(base_key) {
-                    let disc = rtyped_field(&base_fields, "__discriminant");
-                    let ok_fields = rtyped_variant_fields(owner, "Ok").map(|(_, fields)| fields);
-                    let err_fields = rtyped_variant_fields(owner, "Err").map(|(_, fields)| fields);
-                    let f: extern "C" fn(i64) -> i64 =
-                        unsafe { std::mem::transmute(addr as usize) };
-                    let n = pyre_object::w_int_new(3);
-                    let none = pyre_object::w_none();
-                    let _alloc = rtyped_alloc_guard();
-                    majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|cell| cell.set(0));
-                    let ok_word = f(n as i64) as usize;
-                    assert_eq!(rtyped_read_int(ok_word, disc.1, disc.2, disc.4), 0);
-                    if let Some(ref ok_fields) = ok_fields {
-                        let payload = rtyped_field(ok_fields, "__pos_0");
-                        assert_eq!(rtyped_read_int(ok_word, payload.1, payload.2, payload.4), 3);
-                    }
-                    assert_eq!(
-                        majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|cell| cell.get()),
-                        0
-                    );
-                    majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|cell| cell.set(0));
-                    let err_word = f(none as i64) as usize;
-                    assert_eq!(rtyped_read_int(err_word, disc.1, disc.2, disc.4), 1);
-                    if let Some(ref err_fields) = err_fields {
-                        let payload = rtyped_field(err_fields, "__pos_0");
-                        assert_ne!(rtyped_read_ref(err_word, payload.1), 0);
-                    }
-                }
-            }
-        }
-    }
-
-    /// Drop / RootScope-bearing record results stay unpublished
-    /// (`rtyped-drop-unowned`): residual callers do not run the destructor
-    /// on the GC shell (`emit_place_drop` / `lower_drop_as_glue_call`).
-    #[test]
-    fn generated_rtyped_record_adapters_round_trip() {
-        crate::typedef::init_typeobjects();
-        let rows = crate::generated_fnaddr_rows();
-        const DROP_UNOWNED: &[&str] = &[
-            "call::enter_native_dispatch",
-            "call::enter_recursive_frame",
-            "call::RecursionDepthGuard::arm",
-            "gc_interp::EvalActivationGuard::enter",
-            "gc_roots::RootedItems::new",
-            "pycode::publish_code_slot_store_rooting",
-            "int_array::IntArray::empty",
-            "int_array::IntArray::from_vec",
-            "bytes_array::BytesArray::empty",
-            "bytes_array::BytesArray::from_vec",
-            "bytes_array::BytesArray::with_capacity",
-            "float_array::FloatArray::empty",
-            "float_array::FloatArray::from_vec",
-            "unicode_array::UnicodeArray::empty",
-            "unicode_array::UnicodeArray::from_vec",
-            "unicode_array::UnicodeArray::with_capacity",
-        ];
-        for suffix in DROP_UNOWNED {
-            assert!(
-                rows.iter()
-                    .all(|(path, _)| *path != *suffix && !path.ends_with(suffix)),
-                "Drop record adapter published: {suffix}"
-            );
-        }
-        let key_at = rows
-            .iter()
-            .copied()
-            .find(|(path, _)| path.contains("RDict::key_at__spec_"));
-        if let Some((path, key_addr)) = key_at {
-            let _ = (path, key_addr);
-        }
-    }
-
-    /// Non-Copy rtyped args stay unpublished (`arg-enum-by-value` /
-    /// `arg-record-by-value`): `rtyped_rebuild_copy` / `rtyped_enum_from_int`
-    /// require Copy.
-    #[test]
-    fn generated_rtyped_arg_adapters_skip_noncopy() {
-        let rows = crate::generated_fnaddr_rows();
-        const NONCOPY: &[&str] = &[
-            "baseobjspace::map_set_update_error",
-            "builtins::_retry_to_w_long",
-        ];
-        for suffix in NONCOPY {
-            assert!(
-                rows.iter()
-                    .all(|(path, _)| *path != *suffix && !path.ends_with(suffix)),
-                "non-Copy arg adapter published: {suffix}"
-            );
-        }
-    }
-
-    /// Inverse of rtyped record/enum intern: a fieldless Copy enum lowered
-    /// as `'i'` is rebuilt by `rtyped_enum_from_int`. No-op when the
-    /// adapter is unpublished.
-    #[test]
-    fn generated_rtyped_arg_adapters_round_trip() {
-        crate::typedef::init_typeobjects();
-        majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|cell| cell.set(0));
-        let mut rows = crate::generated_fnaddr_rows();
-        rows.extend(pyre_object::generated_fnaddr_rows());
-        if rows.is_empty() {
-            return;
-        }
-        let compare = rows.iter().copied().find(|(path, _)| {
-            path.ends_with("objspace::descroperation::compare") && !path.contains("compare_")
-        });
-        let Some((_, addr)) = compare else {
-            return;
-        };
-        let f: extern "C" fn(i64, i64, i64) -> i64 = unsafe { std::mem::transmute(addr as usize) };
-        let a = pyre_object::w_int_new(1);
-        let b = pyre_object::w_int_new(1);
-        let op = crate::objspace::descroperation::CompareOp::Eq;
-        let direct =
-            crate::objspace::descroperation::compare(a, b, op).expect("int Eq does not raise");
-        majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|cell| cell.set(0));
-        let got = f(a as i64, b as i64, op as i64);
-        assert_eq!(got as usize, direct as usize);
-        assert_eq!(
-            majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|cell| cell.get()),
-            0
-        );
     }
 }

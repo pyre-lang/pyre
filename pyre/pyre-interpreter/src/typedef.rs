@@ -40480,6 +40480,36 @@ mod tests {
         }
     }
 
+    /// Whether this is the child process of `test`. The parent starts it, and
+    /// requires that it ran the test and ended within a minute.
+    fn in_fresh_process(test: &str) -> bool {
+        if std::env::var_os("PYRE_TYPEOBJECT_DEADLOCK_CHILD").is_some() {
+            return true;
+        }
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("typedef::tests::{test}")])
+            .env("PYRE_TYPEOBJECT_DEADLOCK_CHILD", "1")
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn deadlock-scenario child");
+        let start = std::time::Instant::now();
+        while child.try_wait().expect("wait for the child").is_none() {
+            if start.elapsed() > std::time::Duration::from_secs(60) {
+                child.kill().expect("kill the deadlocked child");
+                panic!("{test}: the child deadlocked");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let output = child.wait_with_output().expect("read the child's output");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed"),
+            "{test}: {}\n{stdout}",
+            output.status
+        );
+        false
+    }
+
     /// `init_typeobjects` publishes iterator TypeDefs through
     /// `Cache.getorbuild` (`object_space().gettypeobject`). That acquire
     /// must not drop the GIL unless the cache RLock is actually contended:
@@ -40493,35 +40523,8 @@ mod tests {
     fn init_typeobjects_does_not_deadlock_against_a_gil_holder() {
         use std::sync::Barrier;
 
-        if std::env::var_os("PYRE_TYPEOBJECT_DEADLOCK_CHILD").is_none() {
-            let exe = std::env::current_exe().expect("test harness path");
-            let mut child = std::process::Command::new(exe)
-                .arg("typedef::tests::init_typeobjects_does_not_deadlock_against_a_gil_holder")
-                .arg("--exact")
-                .env("PYRE_TYPEOBJECT_DEADLOCK_CHILD", "1")
-                .env("RUST_TEST_THREADS", "1")
-                .spawn()
-                .expect("spawn deadlock-scenario child");
-            let start = std::time::Instant::now();
-            loop {
-                match child.try_wait().expect("wait deadlock-scenario child") {
-                    Some(status) => {
-                        assert!(
-                            status.success(),
-                            "child init_typeobjects deadlock scenario failed: {status}"
-                        );
-                        return;
-                    }
-                    None if start.elapsed() > std::time::Duration::from_secs(30) => {
-                        let _ = child.kill();
-                        panic!(
-                            "init_typeobjects deadlocked against a GIL-holding waiter \
-                             (Cache.getorbuild released the GIL inside TYPEOBJECT_CACHE.get_or_init)"
-                        );
-                    }
-                    None => std::thread::sleep(std::time::Duration::from_millis(20)),
-                }
-            }
+        if !in_fresh_process("init_typeobjects_does_not_deadlock_against_a_gil_holder") {
+            return;
         }
 
         let barrier = Barrier::new(2);
@@ -40552,38 +40555,9 @@ mod tests {
     fn init_typeobjects_does_not_deadlock_when_the_cache_lock_is_contended() {
         use std::sync::mpsc;
 
-        if std::env::var_os("PYRE_TYPEOBJECT_CONTENDED_DEADLOCK_CHILD").is_none() {
-            let exe = std::env::current_exe().expect("test harness path");
-            let mut child = std::process::Command::new(exe)
-                .arg("typedef::tests::init_typeobjects_does_not_deadlock_when_the_cache_lock_is_contended")
-                .arg("--exact")
-                .env("PYRE_TYPEOBJECT_CONTENDED_DEADLOCK_CHILD", "1")
-                .env("RUST_TEST_THREADS", "1")
-                .spawn()
-                .expect("spawn contended deadlock-scenario child");
-            let start = std::time::Instant::now();
-            loop {
-                match child
-                    .try_wait()
-                    .expect("wait contended deadlock-scenario child")
-                {
-                    Some(status) => {
-                        assert!(
-                            status.success(),
-                            "child contended init_typeobjects scenario failed: {status}"
-                        );
-                        return;
-                    }
-                    None if start.elapsed() > std::time::Duration::from_secs(60) => {
-                        let _ = child.kill();
-                        panic!(
-                            "init_typeobjects deadlocked against a GIL-holding waiter \
-                             while the Cache.getorbuild lock was contended"
-                        );
-                    }
-                    None => std::thread::sleep(std::time::Duration::from_millis(20)),
-                }
-            }
+        if !in_fresh_process("init_typeobjects_does_not_deadlock_when_the_cache_lock_is_contended")
+        {
+            return;
         }
 
         /// Holds the process-wide `Cache.getorbuild` lock from inside

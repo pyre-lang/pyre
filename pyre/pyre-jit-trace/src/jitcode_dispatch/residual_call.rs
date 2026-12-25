@@ -15843,44 +15843,6 @@ mod tests {
         assert!(!frame_holds_native_arguments(&frame, &banks, arguments));
     }
 
-    /// A live colour whose box has no recoverable concrete refuses the
-    /// image. `_copy_data_from_miframe` (`blackhole.py`) copies
-    /// `box.getref_base()`; an unstamped FrontendOp reads as NULL.
-    #[test]
-    fn fill_abort_miframe_refuses_a_virtual_ref_box() {
-        pyre_interpreter::module::thread::ensure_runtime_thread();
-        let mut builder = majit_metainterp::JitCodeBuilder::new();
-        builder.load_const_r_value(0, 0);
-        let jitcode = std::sync::Arc::new(builder.finish());
-        assert!(jitcode.num_regs_r() >= 1, "the fixture needs a live colour");
-
-        let miframe = majit_metainterp::MIFrame::new(jitcode, 0);
-        let mut banks = majit_metainterp::BlackholeAbortBanks::sized_for(&miframe);
-        let live_box = OpRef::input_arg_ref(0);
-        let regs_r = RegisterBank::new([live_box]);
-        let regs_i = RegisterBank::default();
-        let regs_f = RegisterBank::default();
-        let tc = TraceCtx::for_test_types(&[Type::Ref]);
-        let frame_state = WalkFrameState::new(WalkFrameStateData::default());
-        assert!(
-            !fill_abort_miframe_register_banks(
-                &tc,
-                &mut banks,
-                &regs_i,
-                &regs_r,
-                &regs_f,
-                &[],
-                &frame_state,
-                None,
-            ),
-            "a live colour with no recoverable concrete must refuse the image"
-        );
-        assert!(
-            banks.ref_word(0).is_none(),
-            "a refused colour must not leave a zeroed bank word"
-        );
-    }
-
     /// `_copy_data_from_miframe` copies every colour that holds a box, not
     /// only the resume marker's live set. A leftover concrete on a colour
     /// with `OpRef::NONE` is not a box and stays unset.

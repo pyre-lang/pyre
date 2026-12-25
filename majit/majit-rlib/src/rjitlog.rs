@@ -736,15 +736,6 @@ mod tests {
     }
 
     #[test]
-    fn write_trace_is_a_no_op_when_disabled() {
-        write_trace::<InputArg, Op>(MARK_TRACE, 0, &[], &[]);
-        write_trace::<InputArg, Op>(MARK_TRACE_OPT, 0, &[], &[]);
-        redirect_assembler(0, 1, 2);
-        log_patch_guard(0, 0);
-        tmp_callback(0, 0);
-    }
-
-    #[test]
     fn var_to_str_names_inputargs_i0_p1() {
         let mut memo = VarMemo::default();
         let i = InputArg::new_int(0);

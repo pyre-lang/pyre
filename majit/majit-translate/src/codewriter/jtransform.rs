@@ -26637,19 +26637,10 @@ mod tests {
             layout.fields,
             layout.size,
         );
-        match result {
-            RewriteResult::Keep => {}
-            RewriteResult::Replace(ops) => {
-                assert!(
-                    ops.iter()
-                        .any(|op| matches!(&op.kind, OpKind::FieldRead { .. })),
-                    "GCREF payload FieldRead stays a FieldRead, ops={ops:?}"
-                );
-            }
-            RewriteResult::Identity(_) | RewriteResult::Constant(_) => {
-                panic!("GCREF payload FieldRead must load the pointer, not Identity the carrier")
-            }
-        }
+        assert!(
+            matches!(result, RewriteResult::Keep),
+            "GCREF payload FieldRead must load the pointer, not Identity the carrier"
+        );
     }
 
     /// `(*raw).tags.buf` reads `tags` by place, without `taken_by_address`.
@@ -46560,21 +46551,6 @@ mod tests {
         ));
     }
 
-    /// Reject when the target is not the explicit synthetic variant even if
-    /// the spelling looks like a prelude constructor.
-    #[test]
-    fn synthetic_result_ctor_identity_rejects_name_only_matching() {
-        let config = GraphTransformConfig::default();
-        let mut graph = FunctionGraph::new("synth_ctor_name_only");
-        let arg = graph.alloc_value_var_with_type(ConcreteType::GcRef);
-        let transformer = Transformer::new(&config);
-        assert!(!transformer.is_synthetic_result_option_ctor(
-            &CallTarget::function_path(["Ok"]),
-            &[arg],
-            &ValueType::Ref(None),
-        ));
-    }
-
     /// `__cast_pointer/<Root>` marker folds to the operand alias —
     /// `rewrite_op_cast_pointer` → `rewrite_op_same_as`
     /// (jtransform.py) emits no jitcode op.
@@ -52098,22 +52074,7 @@ mod tests {
             "owned_tuple_named_ctor",
             &mut graph,
         );
-        if let RewriteResult::Replace(ops) = &rewritten {
-            assert!(
-                !matches!(
-                    ops.as_slice(),
-                    [SpaceOperation {
-                        kind: OpKind::New {
-                            owner: allocated,
-                            ..
-                        },
-                        ..
-                    }] if allocated == &owner
-                ),
-                "an owner-qualified `Tuple<...>` leaf must not lower through \
-                 the universal tuple-aggregate malloc arm",
-            );
-        }
+        assert!(matches!(rewritten, RewriteResult::Keep));
     }
 
     /// The exact bare tuple tag is the empty tuple's `Void` representation,

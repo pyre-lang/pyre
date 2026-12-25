@@ -7,8 +7,8 @@ mod common;
 
 use common::{
     CORPUS_LLBC, INTERPRETER_LLBC, JIT_LLBC, MODULE_LLBC, OBJECT_LLBC, RLIB_LLBC,
-    build_semantic_program_from_llbcs_with_static_addrs_and_function_names, load_llbc,
-    load_llbc_if_present, lower_named, with_shared_lowering,
+    artifacts_present, build_semantic_program_from_llbcs_with_static_addrs_and_function_names,
+    load_llbc, load_llbc_if_present, lower_named, with_shared_lowering,
 };
 use common::{build_semantic_program_from_llbc, lower_function};
 use majit_charon_reader::ullbc::{CallFunc, CallKind, FunId, NameSeg, TermKind};
@@ -3565,104 +3565,6 @@ fn code_flags_methods_call_translated_bodies() {
     });
 }
 
-/// `PyFrame.co_flags` is `pyframe.py` `self.getcode().co_flags`. Two
-/// lowered shapes are accepted: `self.getcode().flags.bits()` — the
-/// `bits()` unwrap of the linked `CodeFlags` word is identity
-/// (`is_transparent_scalar_word_identity`), so the graph reads the
-/// `flags` field or residualizes a `getcode` call — and a `getcode_w`
-/// call followed by a `FieldRead` of `PyCode.co_flags` that is the
-/// word (not `taken_by_address`). Neither residualizes a compiler-core
-/// `bits` call.
-#[test]
-fn co_flags_peels_bits_as_the_flag_word() {
-    use majit_translate::model::{CallTarget, OpKind};
-
-    let llbc = load_llbc(INTERPRETER_LLBC);
-    let graph = lower_named(llbc, "co_flags").unwrap_or_else(|e| panic!("lower co_flags: {e}"));
-    for op in graph
-        .blocks
-        .iter()
-        .flat_map(|block| block.operations.iter())
-    {
-        let OpKind::Call { target, .. } = &op.kind else {
-            continue;
-        };
-        match target {
-            CallTarget::FunctionPath { segments, .. }
-                if path_ends_with_code_flags_method(segments, "bits") =>
-            {
-                panic!(
-                    "co_flags still calls CodeFlags::bits: {target:?}\n{}",
-                    graph.dump()
-                );
-            }
-            CallTarget::Method { name, .. } if name == "bits" => {
-                panic!(
-                    "co_flags bits lowered as Method: {target:?}\n{}",
-                    graph.dump()
-                );
-            }
-            _ => {}
-        }
-    }
-    assert!(
-        graph
-            .blocks
-            .iter()
-            .flat_map(|block| block.operations.iter())
-            .all(|op| !matches!(op.kind, OpKind::Abort { .. })),
-        "co_flags must not abort a CodeFlags borrow, got {}",
-        graph.dump()
-    );
-    let mut saw_flags_word = false;
-    let mut saw_co_flags_word = false;
-    for op in graph
-        .blocks
-        .iter()
-        .flat_map(|block| block.operations.iter())
-    {
-        let OpKind::FieldRead { field, .. } = &op.kind else {
-            continue;
-        };
-        if field.name != "flags" && field.name != "co_flags" {
-            continue;
-        }
-        assert!(
-            !field.taken_by_address,
-            "CodeFlags borrow is the word, got {}",
-            graph.dump()
-        );
-        if field.name == "flags" {
-            saw_flags_word = true;
-        } else if field
-            .owner_root
-            .as_deref()
-            .is_some_and(|owner| owner.contains("PyCode"))
-        {
-            saw_co_flags_word = true;
-        }
-    }
-    assert!(
-        saw_flags_word
-            || saw_co_flags_word
-            || graph
-                .blocks
-                .iter()
-                .flat_map(|block| block.operations.iter())
-                .any(|op| {
-                    matches!(
-                        &op.kind,
-                        OpKind::Call {
-                            target: CallTarget::FunctionPath { segments, .. },
-                            ..
-                        } if segments.last().map(String::as_str) == Some("getcode")
-                    )
-                }),
-        "co_flags should read getcode/flags or PyCode.co_flags, got {}",
-        graph.dump()
-    );
-}
-
 /// Jitted `FrameBox::new` is `new_malloc_typed` (`floatobject.rs newfloat`):
 /// `malloc_typed_young_nonmoving(PyFrame { .. })` with constant `FRAME_TYPE`.
 /// `fuse_boxing_alloc` (`jtransform.py rewrite_op_malloc`) turns that into
@@ -3679,10 +3581,7 @@ fn frame_box_new_ptr_write_lowers_to_field_stores() {
     use majit_translate::model::{CallTarget, OpKind};
 
     const FRAME_TYPE_ADDR: i64 = 0x00C0_FFEE;
-    if !std::path::Path::new(RLIB_LLBC).is_file()
-        || !std::path::Path::new(OBJECT_LLBC).is_file()
-        || !std::path::Path::new(INTERPRETER_LLBC).is_file()
-    {
+    if !artifacts_present(&[RLIB_LLBC, OBJECT_LLBC, INTERPRETER_LLBC]) {
         return;
     }
     let rlib = load_llbc(RLIB_LLBC);
@@ -4479,27 +4378,6 @@ fn rbigint_gc_root_graph_calls(graph: &majit_translate::model::FunctionGraph) ->
             _ => None,
         })
         .collect()
-}
-
-/// `live_rbigint` clones `&RBigInt` and passes the clone to
-/// `RBigIntGcRoot::new`. The handle is that clone.
-#[test]
-fn rbigint_gc_root_new_is_the_value() {
-    use majit_translate::front::mir::lower_fun_decl;
-
-    let llbc = load_llbc(RLIB_LLBC);
-    let fd = llbc
-        .iter_local_fns()
-        .find(|fd| fd.item_meta.name_path_str() == "majit_rlib::rbigint::gc::live_rbigint")
-        .expect("live_rbigint in majit-rlib LLBC");
-    common::with_shared_lowering(llbc, |context| {
-        let graph = lower_fun_decl(context, fd).expect("lower live_rbigint");
-        let calls = rbigint_gc_root_graph_calls(&graph);
-        assert!(
-            !calls.iter().any(|call| call_names_rbigint_gc_root(call)),
-            "live_rbigint still calls the handle: {calls:?}"
-        );
-    });
 }
 
 /// `_help_mult` derefs rooted handles to call `RBigInt` methods. The

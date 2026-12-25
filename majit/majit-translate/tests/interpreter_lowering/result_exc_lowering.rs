@@ -1679,6 +1679,20 @@ fn exact_int_zero_division_raise_sites_raise_a_lazy_noargs_carrier() {
     // malloc the carrier; `pyopcode.py FOR_ITER` `e.match` reads `e.w_type`
     // and `handle_operation_error` is the sole `normalize_exception`.
     for name in ["int_floordiv", "int_mod"] {
+        let graph = lower_function_to_runtime_edges(interp(), name)
+            .unwrap_or_else(|e| panic!("lower {name}: {e:?}"));
+        assert!(
+            graph
+                .blocks
+                .iter()
+                .flat_map(|b| &b.operations)
+                .any(|op| matches!(
+                    &op.kind,
+                    OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, .. }
+                        if segments.last().is_some_and(|leaf| leaf == "oefmt_noargs")
+                )),
+            "{name}: the raise site calls oefmt_noargs"
+        );
         let (fused, materialise, ctors) = raise_path_calls(name);
         assert_eq!(fused, 0, "{name}: no fused materialiser");
         assert_eq!(ctors, 0, "{name}: no PyError constructor may survive");
@@ -2171,6 +2185,18 @@ fn eval_frame_plain_with_resume_does_not_setattr_niche_option_pos0() {
 fn pyerror_attribute_error_delegates_without_handle_ctor() {
     let name = "pyre_interpreter::error::<Impl>::attribute_error";
     let graph = lower_function(interp(), name).expect("lower PyError::attribute_error");
+    assert!(
+        graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .any(|op| matches!(
+                &op.kind,
+                OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, .. }
+                    if segments.ends_with(&["PyError".into(), "new".into()])
+            )),
+        "{name} delegates to PyError::new"
+    );
     for op in graph.blocks.iter().flat_map(|block| &block.operations) {
         match &op.kind {
             OpKind::FieldWrite { field, .. }

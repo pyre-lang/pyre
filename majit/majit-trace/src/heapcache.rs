@@ -2662,8 +2662,11 @@ mod tests {
     fn update_version_is_a_no_op_for_a_constant() {
         let mut fx = Fixture::new();
         let mut cache = fx.view();
+        let known = OpRef::ref_op(0);
+        cache.class_now_known(known);
         cache.update_version(OpRef::const_ptr(GcRef(0x1000)));
         cache._remove_deps_for_box(OpRef::const_int(42));
+        assert!(cache.is_class_known(known), "no other box is touched");
     }
 
     #[test]

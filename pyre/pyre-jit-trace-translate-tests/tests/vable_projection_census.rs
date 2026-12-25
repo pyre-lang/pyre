@@ -529,7 +529,7 @@ fn adt_ty(id: u64) -> Value {
 fn field_decl(name: &str) -> Value {
     serde_json::json!({
         "name": name,
-        "ty": {"Literal": "Usize"},
+        "ty": {"Scalar": {"Integer": {"Unsigned": "Usize"}}},
         "attr_info": null
     })
 }
@@ -587,7 +587,7 @@ fn fn_decl(def_id: u64, name: Vec<Value>, arg_ty: Value, stmts: Vec<Value>) -> V
         "signature": {
             "is_unsafe": false,
             "inputs": [arg_ty.clone()],
-            "output": {"Literal": "Bool"}
+            "output": {"Scalar": "Bool"}
         },
         "body": {
             "Unstructured": {
@@ -595,7 +595,7 @@ fn fn_decl(def_id: u64, name: Vec<Value>, arg_ty: Value, stmts: Vec<Value>) -> V
                 "locals": {
                     "arg_count": 1,
                     "locals": [
-                        local(0, None, serde_json::json!({"Literal": "Bool"})),
+                        local(0, None, serde_json::json!({"Scalar": "Bool"})),
                         local(1, Some("frame"), arg_ty)
                     ]
                 },
@@ -671,7 +671,11 @@ fn census_fixture(llbc: &Llbc) -> Census {
 fn deref_of_mut_self_is_not_counted() {
     let self_ty = serde_json::json!({"Ref": ["Mut", adt_ty(0), "No"]});
     let deref = place_deref(place_local(1, self_ty.clone()), adt_ty(0));
-    let read = place_field(deref, 0, serde_json::json!({"Literal": "Usize"}));
+    let read = place_field(
+        deref,
+        0,
+        serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}}),
+    );
     let llbc = load_fixture(
         pyframe_and_framebox(),
         vec![fn_decl(
@@ -679,7 +683,7 @@ fn deref_of_mut_self_is_not_counted() {
             vec![ident("settopvalue")],
             self_ty,
             vec![assign_stmt(
-                place_local(0, serde_json::json!({"Literal": "Bool"})),
+                place_local(0, serde_json::json!({"Scalar": "Bool"})),
                 copy_use(read),
             )],
         )],
@@ -692,13 +696,21 @@ fn deref_of_mut_self_is_not_counted() {
 #[test]
 fn by_value_frame_constructor_is_counted() {
     let frame = place_local(1, adt_ty(0));
-    let pycode = place_field(frame.clone(), 1, serde_json::json!({"Literal": "Usize"}));
-    let depth = place_field(frame, 0, serde_json::json!({"Literal": "Usize"}));
+    let pycode = place_field(
+        frame.clone(),
+        1,
+        serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}}),
+    );
+    let depth = place_field(
+        frame,
+        0,
+        serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}}),
+    );
     let llbc = load_fixture(
         pyframe_and_framebox(),
         vec![framebox_impl_new(vec![
             assign_stmt(
-                place_local(0, serde_json::json!({"Literal": "Bool"})),
+                place_local(0, serde_json::json!({"Scalar": "Bool"})),
                 copy_use(pycode),
             ),
             assign_stmt(depth, serde_json::json!({"Use": [{"Const": 0}, "No"]})),
@@ -725,7 +737,7 @@ fn same_named_field_on_a_non_pyframe_struct_is_not_counted() {
     let field = place_field(
         place_local(1, adt_ty(2)),
         0,
-        serde_json::json!({"Literal": "Usize"}),
+        serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}}),
     );
     let llbc = load_fixture(
         decls,
@@ -734,7 +746,7 @@ fn same_named_field_on_a_non_pyframe_struct_is_not_counted() {
             vec![ident("touch_other")],
             adt_ty(2),
             vec![assign_stmt(
-                place_local(0, serde_json::json!({"Literal": "Bool"})),
+                place_local(0, serde_json::json!({"Scalar": "Bool"})),
                 copy_use(field),
             )],
         )],
@@ -747,7 +759,11 @@ fn same_named_field_on_a_non_pyframe_struct_is_not_counted() {
 #[test]
 fn function_outside_allowed_fails() {
     let frame = place_local(1, adt_ty(0));
-    let depth = place_field(frame, 0, serde_json::json!({"Literal": "Usize"}));
+    let depth = place_field(
+        frame,
+        0,
+        serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}}),
+    );
     let llbc = load_fixture(
         pyframe_and_framebox(),
         vec![fn_decl(
@@ -773,11 +789,15 @@ fn function_outside_allowed_fails() {
 fn panic_const_string_is_not_a_projection() {
     let self_ty = serde_json::json!({"Ref": ["Mut", adt_ty(0), "No"]});
     let deref = place_deref(place_local(1, self_ty.clone()), adt_ty(0));
-    let read = place_field(deref, 0, serde_json::json!({"Literal": "Usize"}));
+    let read = place_field(
+        deref,
+        0,
+        serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}}),
+    );
     let panic = serde_json::json!({
         "kind": {
             "Assign": [
-                place_local(0, serde_json::json!({"Literal": "Bool"})),
+                place_local(0, serde_json::json!({"Scalar": "Bool"})),
                 {"Use": [{"Const": "assertion failed: index < self.valuestackdepth"}, "No"]}
             ]
         },
@@ -791,7 +811,7 @@ fn panic_const_string_is_not_a_projection() {
             self_ty,
             vec![
                 assign_stmt(
-                    place_local(0, serde_json::json!({"Literal": "Bool"})),
+                    place_local(0, serde_json::json!({"Scalar": "Bool"})),
                     copy_use(read),
                 ),
                 panic,

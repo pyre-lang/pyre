@@ -637,7 +637,7 @@ pub const BC_NEW_ARRAY_CLEAR_C: u8 = 216;
 // → `bhimpl_int_copy`), so the short form is the common small-constant path.
 // Byte 220 (not 217, which is `BC_NEW`): every `(opname, argcodes)` key
 // needs a distinct byte (`assembler.py:220`), and the byte→opname inverse
-// must stay 1:1 (`insns_byte_to_opname` panics otherwise).
+// must stay 1:1 (`INSNS_BYTE_TO_OPNAME` panics otherwise).
 pub const BC_MOVE_I_C: u8 = 220;
 
 // `int_return` is in `USE_C_FORM` (`assembler.py`): a small const-int

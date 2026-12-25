@@ -2123,9 +2123,6 @@ mod tests {
     #[test]
     fn rewrite_lifts_lazy_source_lift_sre_engine_marks_pop_and_match() {
         let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
-        if !std::path::Path::new(path).is_file() {
-            panic!("{path} is missing; run python3 scripts/extract-llbc.py");
-        }
         let llbc = majit_charon_reader::Llbc::load(path)
             .unwrap_or_else(|err| panic!("load {path}: {err}"));
         let mut match_ids: Vec<u64> = llbc
@@ -2253,9 +2250,6 @@ mod tests {
     #[test]
     fn rewrite_lifts_lazy_source_lift_sre_engine_marks_pop_discard() {
         let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
-        if !std::path::Path::new(path).is_file() {
-            panic!("{path} is missing; run python3 scripts/extract-llbc.py");
-        }
         let llbc = majit_charon_reader::Llbc::load(path)
             .unwrap_or_else(|err| panic!("load {path}: {err}"));
 

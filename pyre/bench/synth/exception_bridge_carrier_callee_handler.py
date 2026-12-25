@@ -1,5 +1,5 @@
 # pyre-check: selfcheck
-# pyre-check: selfcheck-compiles=main
+# pyre-check: selfcheck-compiles=main,bridge:main
 # An exception-guard bridge whose raising call sits inside an inlined callee
 # must resume that callee at its own `except` handler.
 #

@@ -12687,6 +12687,7 @@ impl<M: Clone> MetaInterp<M> {
                 drop(_combined_live);
                 self.staticdata.log_bridge_compile();
                 self.staticdata.stats.inc_bridges_compiled();
+                crate::loop_census::note_compiled(green_key, "bridge");
                 self.staticdata.on_compile_bridge(
                     green_key,
                     majit_ir::descr_identity(&bridge.source_descr),
@@ -17289,6 +17290,7 @@ impl<M: Clone> MetaInterp<M> {
                 self.remember_compiled_graph_write();
                 self.staticdata.log_bridge_compile();
                 self.staticdata.stats.inc_bridges_compiled();
+                crate::loop_census::note_compiled(green_key, "bridge");
                 // `cpu.tracker.total_compiled_bridges` is bumped inside
                 // `Backend::compile_bridge` via `clt.compiling_a_bridge()`
                 // (x86/runner.py, model.py:309-314 parity).  allow-line-citation
@@ -33428,34 +33430,6 @@ mod metainterp_static_data_tests {
         assert!(std::sync::Arc::ptr_eq(&seen, &jitcode));
     }
 
-    /// The clock floor must be a cost, not the clock's granularity.
-    ///
-    /// A pair of `Instant` reads cannot be free, so a floor of zero does not
-    /// mean "the clock is fast" — it means every candidate reading collapsed
-    /// into one tick of a coarse counter and the minimum found one of them.
-    /// That is how this function read for as long as it took its minimum over
-    /// single readings, and the correction it feeds silently subtracted
-    /// nothing. Pin the property rather than a number: the tick differs per
-    /// platform, but "an empty bracket costs something" does not.
-    #[cfg(feature = "__execute-stage-probe")]
-    #[test]
-    fn the_clock_floor_measures_the_pair_and_not_the_counters_tick() {
-        let _test_gil = crate::test_gil();
-        let floor = super::execute_stage_clock_floor_ns();
-        assert!(
-            floor > 0.0,
-            "clock floor read {floor} ns; a zero floor means the minimum found \
-             a bracket whose two reads shared one counter tick, so the figure \
-             is the tick and not the pair"
-        );
-        // A pair that reads as microseconds is a broken clock, not a slow one,
-        // and would over-subtract every single-shot figure into nonsense.
-        assert!(
-            floor < 1_000.0,
-            "clock floor read {floor} ns, implausibly slow"
-        );
-    }
-
     #[test]
     fn register_jitdriver_sd_replaces_translation_placeholder() {
         let _test_gil = crate::test_gil();
@@ -34358,8 +34332,8 @@ mod tests {
         // pyjitpl.py only creates `History()` while tracing is
         // active.
         let mut meta = MetaInterp::<()>::new(0);
-        meta.walk_active_trace_refs(|_| {});
         assert!(meta.tracing.is_none());
+        meta.walk_active_trace_refs(|_| panic!("visited"));
     }
 
     #[test]
@@ -39789,20 +39763,12 @@ mod tests {
         for _ in 0..2 {
             meta.on_back_edge(&green_key, &[0]);
         }
-        if meta.tracing.is_some() {
-            if let Some(ctx) = meta.tracing.as_mut() {
-                ctx.add_merge_point_with_key(
-                    green_key.get_uhash(),
-                    green_key.clone(),
-                    Vec::new(),
-                    0,
-                );
-            }
-            meta.abort_trace(true);
-            let events = abort_events.lock();
-            assert_eq!(events.len(), 2);
-            assert_eq!(events[1], (green_key.get_uhash(), true));
-        }
+        let ctx = meta.tracing.as_mut().expect("tracing starts again");
+        ctx.add_merge_point_with_key(green_key.get_uhash(), green_key.clone(), Vec::new(), 0);
+        meta.abort_trace(true);
+        let events = abort_events.lock();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1], (green_key.get_uhash(), true));
     }
 
     #[test]
@@ -40273,20 +40239,6 @@ mod tests {
             Some(Value::Int(22)),
             "observed runtime value lives on that InputArg"
         );
-    }
-
-    #[test]
-    fn test_jit_hooks_default_is_all_none() {
-        let _test_gil = crate::test_gil();
-        // All hooks default to None.
-        let hooks = JitHooks::default();
-        assert!(hooks.on_compile_loop.is_none());
-        assert!(hooks.on_compile_bridge.is_none());
-        assert!(hooks.on_guard_failure.is_none());
-        assert!(hooks.on_trace_start.is_none());
-        assert!(hooks.on_trace_abort.is_none());
-        assert!(hooks.on_compile_error.is_none());
-        assert!(hooks.on_compiled_entry.is_none());
     }
 
     /// `hooks.py` calls the hook through `space.call_function`, which keeps

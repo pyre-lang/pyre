@@ -3817,9 +3817,7 @@ mod tests {
 
         let graph = DependencyGraph::build(&ops, &|_| None);
         let groups = graph.find_packable_groups();
-        for g in &groups {
-            assert!(g.members.len() >= 2);
-        }
+        assert!(groups.is_empty());
     }
 
     #[test]
@@ -3938,30 +3936,6 @@ mod tests {
     }
 
     // ── VectorizingOptimizer pass tests ──
-
-    #[test]
-    fn test_vectorize_pass_no_loop() {
-        use crate::optimizeopt::optimizer::Optimizer;
-
-        let arena = CompileArena::new();
-        let mut ops = vec![
-            Op::new(
-                OpCode::IntAdd,
-                &[
-                    bx(OpRef::input_arg_int(100), &arena),
-                    bx(OpRef::input_arg_int(101), &arena),
-                ],
-            ),
-            Op::new(OpCode::Finish, &[bx(OpRef::int_op(0), &arena)]),
-        ];
-        assign_positions(&mut ops, 0);
-
-        let mut opt = Optimizer::new();
-        opt.add_pass(Box::new(VectorizingOptimizer::new()));
-        let result =
-            opt.optimize_with_constants_and_inputs(&ops, &mut majit_ir::ConstMap::default(), 1024);
-        assert!(!result.is_empty());
-    }
 
     #[test]
     fn test_vectorize_pass_preserves_structure() {
@@ -4384,13 +4358,10 @@ mod tests {
             true,
             &graph,
         );
-        assert!(result.is_ok());
-        let pack = result.unwrap();
-        if let Some(p) = pack {
-            assert!(p.is_accumulating);
-            assert_eq!(p.operator, Some('+'));
-            assert_eq!(p.position, 0);
-        }
+        let pack = result.expect("packable").expect("accumulation pack");
+        assert!(pack.is_accumulating);
+        assert_eq!(pack.operator, Some('+'));
+        assert_eq!(pack.position, 0);
     }
 
     #[test]

@@ -568,22 +568,4 @@ mod tests {
             );
         }
     }
-
-    #[test]
-    #[ignore = "end-state gate: the outer loop does not trace once the inner loop is compiled"]
-    fn nested_loops_compile_two_keys_in_one_run() {
-        let _gil =
-            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
-        let program = nested_loop_program(3);
-        let (got, _touches, counts) = compile_probe(&program, 8);
-        let compiles = counts.loops_compiled;
-        assert_eq!(got, 36, "sum(8) = 36");
-        assert!(
-            compiles >= 2,
-            "both the inner header @11 and the outer header @3 must compile in \
-             one run — got {compiles} compile(s); with only one, no loop is ever \
-             already-compiled while another is traced and the cross-loop close \
-             is unreachable by construction",
-        );
-    }
 }

@@ -133,12 +133,11 @@ Kept as-is; listed for completeness.
   host `majit-translate`, `pyre-interpreter`, or `pyre-module`; when set to
   `auto` in `pyre/check.py`, tries `cache-restore` first and falls back to the
   full prepass build if the cache entry is absent.
-- **Test harness (3)**: `MAJIT_MIR_STRESS_LLBC`,
-  `PYRE_TYPEOBJECT_DEADLOCK_CHILD`, `PYRE_TYPEOBJECT_CONTENDED_DEADLOCK_CHILD`.
-  The latter two are the child-process handshakes for
+- **Test harness (1)**: `PYRE_TYPEOBJECT_DEADLOCK_CHILD`.
+  This is the child-process handshake for
   `init_typeobjects_does_not_deadlock_against_a_gil_holder` and
-  `init_typeobjects_does_not_deadlock_when_the_cache_lock_is_contended`, not
-  product switches.
+  `init_typeobjects_does_not_deadlock_when_the_cache_lock_is_contended`, not a
+  product switch.
 
 ## §6 — The 66 gates the audits never listed (2026-08-07)
 
@@ -404,8 +403,7 @@ under measurement.
 | `PYRE_GC_GATE_BASE` | VALUE | names the upstream commit `scripts/check-gc-root-brackets.py` measured its numbers over, so a backlog raised by code the baseline never saw is reported rather than charged to the branch; the workflow supplies it because a CI checkout is shallow, holds no `main` ref and has its merge commit's parent list truncated away, leaving nothing in the repository able to answer; retire when the gate's job checks out enough history for `git merge-base` to name the base itself |
 | `PYRE_EXIT_FRAME_DIAG` | OFF | prints one line per `exit_frame_with_exception` delivery to a frame's own exception table, naming the site and the verdict `exit_frame_handler_needs_unwritten_stack` reached there, passes included so a refusal is a share of something; retire when the handler search moves inside the trace and the two delivery sites become one |
 | `PYRE_GC_STRESS_CHILD` | OFF | the gc_stress harness's per-test child-process marker (`pyre/pyre-jit/tests/gc_stress.rs`): unset, the parent re-execs that test; set, this process is the child and runs the case on its worker thread. Not a product switch |
-| `PYRE_STAMP_GC_CHILD` | OFF | the GC tid-stamping tests' one-test child-process marker (`pyre/pyre-jit-trace/src/jitcode_runtime.rs` `run_stamp_test_in_child`): unset, the parent re-execs the named test with `--exact --test-threads=1`; set to that test's name, this process is the child and runs its body with no collector installed yet. Not a product switch |
-| `PYRE_MINTED_GC_CHILD` | OFF | the minted-exception-class tests' one-test child-process marker (`pyre/pyre-jit-trace/src/minted_exception_classes.rs` `run_in_child`): unset, the parent re-execs the named collecting test with `--exact --test-threads=1`; set to that test's name, this process is the child and runs its body. Not a product switch |
+| `PYRE_JIT_TRACE_TEST_CHILD` | OFF | the one-test child-process marker of `pyre/pyre-jit-trace/src/lib.rs` `run_in_child`: unset, the parent re-execs the calling test with `--exact --test-threads=1`; set, this process is the child and runs the body without the global state of other tests. Not a product switch |
 | `PYRE_DECLARED_GROUP_CENSUS` | OFF | prints, once per process after `publish_packed_parent_layouts` forces the declared descr groups, each declared STRUCT's field list next to its `descr_layouts.bin` record under the same key (per-field first differing attribute, shipped-only fields, which source produced the listed `all_fielddescrs`); retire when no declared group mints its own field list and every STRUCT takes the shipped `heaptracker.all_fielddescrs` list |
 
 ## Summary

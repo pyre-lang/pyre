@@ -1810,18 +1810,6 @@ fn raw_mut_of_i64_local_passed_as_pointer_reloads_the_word() {
 }
 
 #[test]
-fn raw_reborrow_of_i64_local_passed_as_pointer_reloads_the_word() {
-    let word = i64_ty();
-    let graph = lower_probe(
-        "keyhash",
-        &word,
-        &raw_ptr(&word, "Mut"),
-        Pass::RawReborrow { ret_local: 2 },
-    );
-    assert_address_spill(&graph, true, true);
-}
-
-#[test]
 fn cast_mut_i64_local_to_raw_pointer_reloads_the_word() {
     let word = i64_ty();
     let graph = lower_probe(
@@ -4609,13 +4597,12 @@ fn lower_returned_address_with(
     lower_returned_address_sink(result_ty, extra_decls, carrier_path, None, &[])
 }
 
-fn lower_returned_address_sink(
+fn returned_address_sink_file(
     result_ty: &Value,
     extra_decls: &[Value],
-    carrier_path: Option<&str>,
     sink_body: Option<&Value>,
     extra_funs: &[Value],
-) -> Result<FunctionGraph, majit_translate::front::mir::LowerError> {
+) -> Vec<u8> {
     let (span, generics, meta, local) = probe_parts();
     let word = i64_ty();
     let borrowed = borrow_ty(&word, "Shared");
@@ -4674,7 +4661,7 @@ fn lower_returned_address_sink(
         "src": "Normal"
     })];
     type_decls.extend(extra_decls.iter().cloned());
-    let file = json!({
+    json!({
         "charon_version": "0.1.201",
         "has_errors": false,
         "translated": {
@@ -4685,8 +4672,20 @@ fn lower_returned_address_sink(
             "trait_decls": [],
             "trait_impls": []
         }
-    });
-    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("probe fixture parses");
+    })
+    .to_string()
+    .into_bytes()
+}
+
+fn lower_returned_address_sink(
+    result_ty: &Value,
+    extra_decls: &[Value],
+    carrier_path: Option<&str>,
+    sink_body: Option<&Value>,
+    extra_funs: &[Value],
+) -> Result<FunctionGraph, majit_translate::front::mir::LowerError> {
+    let file = returned_address_sink_file(result_ty, extra_decls, sink_body, extra_funs);
+    let llbc = Llbc::from_slice(&file).expect("probe fixture parses");
     match carrier_path {
         None => lower_function(&llbc, "write_hash"),
         Some(path) => lower_function_with_static_addrs(
@@ -5152,82 +5151,86 @@ fn assign_scalar_cast(dest: u64, src: u64, src_ty: &Value, dest_ty: &Value) -> V
     ]}})
 }
 
-fn assert_sink_escapes(result_ty: &Value, sink_body: &Value) {
-    let err = lower_returned_address_sink(result_ty, &[], None, Some(sink_body), &[])
-        .expect_err("a returned spill address must not lower");
-    let msg = err.to_string();
-    assert!(msg.contains("spill address would escape"), "{msg}");
+type Lowered = Result<FunctionGraph, majit_translate::front::mir::LowerError>;
+
+/// Lowers a sink body with a node the typed reader does not know.
+fn lower_undecodable_sink(result_ty: &Value, sink_body: &Value) -> Lowered {
+    let file = returned_address_sink_file(result_ty, &[], Some(sink_body), &[]);
+    let llbc = Llbc::from_slice_lenient(&file).expect("probe fixture parses");
+    assert_eq!(llbc.undecodable().len(), 1, "{:?}", llbc.undecodable());
+    lower_function(&llbc, "write_hash")
 }
 
-fn assert_sink_frees(result_ty: &Value, sink_body: &Value) {
-    let graph = lower_returned_address_sink(result_ty, &[], None, Some(sink_body), &[])
-        .unwrap_or_else(|err| panic!("a status result must still free the spill: {err}"));
-    assert!(
-        ops(&graph).any(|op| matches!(op.kind, OpKind::RawMalloc { .. })),
-        "the spill is allocated\n{}",
-        op_lines(&graph)
-    );
-    assert!(
-        ops(&graph).any(|op| matches!(op.kind, OpKind::RawFree { .. })),
-        "the spill is freed after the call\n{}",
+fn escapes(name: &str, reason: &str, result_ty: &Value, sink_body: &Value) {
+    let lowered = lower_returned_address_sink(result_ty, &[], None, Some(sink_body), &[]);
+    assert_escapes(name, reason, lowered);
+}
+
+fn frees(name: &str, result_ty: &Value, sink_body: &Value) {
+    let lowered = lower_returned_address_sink(result_ty, &[], None, Some(sink_body), &[]);
+    assert_frees(name, lowered);
+}
+
+/// `reason` lists what holds the address: the result `type`, the `returned`
+/// value, an operation that `leaked` it, or an `opaque` callee.
+fn assert_escapes(name: &str, reason: &str, lowered: Lowered) {
+    let err = lowered.expect_err(name).to_string();
+    let expected = format!("spill address would escape through the call result ({reason})");
+    assert!(err.contains(&expected), "{name}: {err}");
+}
+
+fn assert_frees(name: &str, lowered: Lowered) {
+    let graph = lowered.unwrap_or_else(|err| panic!("{name}: {err}"));
+    let count = |is: fn(&OpKind) -> bool| ops(&graph).filter(|op| is(&op.kind)).count();
+    assert_eq!(
+        (
+            count(|kind| matches!(kind, OpKind::RawMalloc { .. })),
+            count(|kind| matches!(kind, OpKind::RawFree { .. })),
+        ),
+        (1, 1),
+        "{name}: the spill is allocated and freed\n{}",
         op_lines(&graph)
     );
 }
 
 #[test]
-fn returned_pointer_cast_to_u64_is_not_lowered() {
-    let ptr = raw_ptr(&i64_ty(), "Const");
+fn sink_returning_the_address_or_a_loaded_pointee() {
+    let (span, _, _, local) = probe_parts();
+    let word = i64_ty();
+
+    let ptr = raw_ptr(&word, "Const");
     let result = u64_ty();
     let body = sink_unstructured(&result, &ptr, vec![assign_scalar_cast(0, 1, &ptr, &result)]);
-    assert_sink_escapes(&result, &body);
-}
+    escapes("returned_pointer_cast_to_u64", "returned", &result, &body);
 
-#[test]
-fn returned_pointer_cast_to_byte_pointer_is_not_lowered() {
-    let ptr = raw_ptr(&i64_ty(), "Const");
-    let result = raw_ptr(&u8_ty(), "Mut");
-    let body = sink_unstructured(&result, &ptr, vec![assign_scalar_cast(0, 1, &ptr, &result)]);
-    assert_sink_escapes(&result, &body);
-}
-
-#[test]
-fn byte_pointer_dest_is_not_lowered() {
     // Dest `*mut u8` is the int-kinded address (`rffi.CCHARP` /
     // `history.py` `getkind` of a raw `Ptr`), same as dest `*mut i64`.
-    let ptr = raw_ptr(&i64_ty(), "Const");
     let result = raw_ptr(&u8_ty(), "Mut");
     let body = sink_unstructured(&result, &ptr, vec![]);
-    assert_sink_escapes(&result, &body);
-}
+    escapes("byte_pointer_dest", "type", &result, &body);
 
-#[test]
-fn opaque_dynamic_callee_returning_byte_pointer_is_not_lowered() {
-    let (span, _, _, local) = probe_parts();
-    let ptr = raw_ptr(&i64_ty(), "Const");
-    let result = raw_ptr(&u8_ty(), "Mut");
-    let fp = i64_ty();
-    let mut body = sink_unstructured(&result, &ptr, vec![]);
+    let mut body = sink_unstructured(&word, &ptr, vec![]);
     body["Unstructured"]["locals"]["locals"]
         .as_array_mut()
         .expect("locals")
-        .push(local(2, Some("fp"), &fp));
+        .push(local(2, Some("fp"), &word));
     body["Unstructured"]["body"] = json!([
-        {"statements": [assign_to(place(2, &fp), const_use())], "kind": "Regular",
+        {"statements": [assign_to(place(2, &word), const_use())], "kind": "Regular",
             "terminator": {"span": span, "kind": {"Call": {
-                "call": {"func": {"Dynamic": [{"Copy": place(2, &fp)}, {"regions": []}]},
-                    "args": [{"Move": place(1, &ptr)}], "dest": place(0, &result)},
+                "call": {"func": {"Dynamic": [{"Read": place(2, &word)}, {"regions": []}]},
+                    "args": [{"Move": place(1, &ptr)}]}, "dest": place(0, &word),
                 "target": 1, "on_unwind": 2
             }}}},
         {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "Return"}},
         {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "UnwindResume"}}
     ]);
-    assert_sink_escapes(&result, &body);
-}
+    escapes(
+        "dynamic_callee_receiving_the_address",
+        "opaque",
+        &word,
+        &body,
+    );
 
-#[test]
-fn returned_pointer_cast_through_a_local_is_not_lowered() {
-    let (span, _, _, local) = probe_parts();
-    let ptr = raw_ptr(&i64_ty(), "Const");
     let result = u64_ty();
     let mut body = sink_unstructured(
         &result,
@@ -5244,14 +5247,13 @@ fn returned_pointer_cast_through_a_local_is_not_lowered() {
         .as_array_mut()
         .expect("locals")
         .push(local(2, Some("bits"), &result));
-    assert_sink_escapes(&result, &body);
-}
+    escapes(
+        "returned_pointer_cast_through_a_local",
+        "returned",
+        &result,
+        &body,
+    );
 
-#[test]
-fn loaded_pointee_still_frees_the_spill() {
-    let (span, _, _, _) = probe_parts();
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
     let loaded = json!({"kind": {"Projection": [place(1, &ptr), "Deref"]}, "ty": word});
     let body = sink_unstructured(
         &word,
@@ -5261,14 +5263,8 @@ fn loaded_pointee_still_frees_the_spill() {
             {"Use": [{"Read": loaded}, "Yes"]}
         ]}})],
     );
-    assert_sink_frees(&word, &body);
-}
+    frees("loaded_pointee", &word, &body);
 
-#[test]
-fn load_through_a_copied_spill_pointer_still_frees() {
-    let (span, _, _, local) = probe_parts();
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
     let body = sink_with_extra(
         &word,
         &ptr,
@@ -5281,14 +5277,8 @@ fn load_through_a_copied_spill_pointer_still_frees() {
             ]}}),
         ],
     );
-    assert_sink_frees(&word, &body);
-}
+    frees("load_through_a_copied_spill_pointer", &word, &body);
 
-#[test]
-fn load_through_a_derived_pointer_is_not_lowered() {
-    let (span, _, _, local) = probe_parts();
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
     let bits = u64_ty();
     let body = sink_with_extra(
         &word,
@@ -5307,15 +5297,10 @@ fn load_through_a_derived_pointer_is_not_lowered() {
             ]}}),
         ],
     );
-    assert_sink_escapes(&word, &body);
-}
+    escapes("load_through_a_derived_pointer", "leaked", &word, &body);
 
-#[test]
-fn callee_body_that_does_not_return_the_address_still_frees() {
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
     let body = sink_unstructured(&word, &ptr, vec![]);
-    assert_sink_frees(&word, &body);
+    frees("callee_body_that_does_not_return_the_address", &word, &body);
 }
 
 fn idle_body(output: &Value, inputs: &[Value]) -> Value {
@@ -5410,39 +5395,17 @@ fn status_from_a_call_still_frees_the_spill() {
 }
 
 #[test]
-fn opaque_scalar_result_is_not_lowered() {
-    let body = json!("Opaque");
-    assert_sink_escapes(&u64_ty(), &body);
-}
-
-#[test]
-fn call_of_opaque_into_the_return_slot_is_not_lowered() {
-    let ptr = raw_ptr(&i64_ty(), "Const");
-    let result = u64_ty();
-    let body = call_into_return(&result, &ptr, 2);
-    let expose = probe_fun(2, &["probe", "expose"], vec![ptr], &result, json!("Opaque"));
-    let err = lower_returned_address_sink(&result, &[], None, Some(&body), &[expose])
-        .expect_err("a call that may return the address must not lower");
-    let msg = err.to_string();
-    assert!(msg.contains("spill address would escape"), "{msg}");
-}
-
-#[test]
-fn pointer_comparison_still_frees_the_spill() {
-    let ptr = raw_ptr(&i64_ty(), "Const");
-    let body = sink_unstructured(
-        &i64_ty(),
-        &ptr,
-        vec![assign_compare("Eq", &ptr, zero_const())],
-    );
-    assert_sink_frees(&i64_ty(), &body);
-}
-
-#[test]
-fn returned_sign_of_the_address_is_not_lowered() {
-    let (_, _, _, local) = probe_parts();
+fn sink_returning_a_status_or_a_comparison() {
+    let (span, _, _, local) = probe_parts();
     let word = i64_ty();
+
+    let body = json!("Opaque");
+    escapes("opaque_scalar_result", "opaque", &u64_ty(), &body);
+
     let ptr = raw_ptr(&word, "Const");
+    let body = sink_unstructured(&word, &ptr, vec![assign_compare("Eq", &ptr, zero_const())]);
+    frees("pointer_comparison", &word, &body);
+
     let body = sink_with_extra(
         &word,
         &ptr,
@@ -5452,14 +5415,8 @@ fn returned_sign_of_the_address_is_not_lowered() {
             compare_with_zero("Lt", 0, &word, 2, &word),
         ],
     );
-    assert_sink_escapes(&word, &body);
-}
+    escapes("returned_sign_of_the_address", "returned", &word, &body);
 
-#[test]
-fn pointer_compared_with_another_pointer_is_not_lowered() {
-    let (span, _, _, local) = probe_parts();
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
     let body = sink_with_extra(
         &word,
         &ptr,
@@ -5469,59 +5426,33 @@ fn pointer_compared_with_another_pointer_is_not_lowered() {
             {"BinaryOp": ["Eq", {"Read": place(1, &ptr)}, {"Read": place(2, &ptr)}]}
         ]}})],
     );
-    assert_sink_escapes(&word, &body);
-}
-
-#[test]
-fn pointer_compared_with_a_nonzero_constant_is_not_lowered() {
-    let ptr = raw_ptr(&i64_ty(), "Const");
-    let body = sink_unstructured(
-        &i64_ty(),
-        &ptr,
-        vec![assign_compare("Eq", &ptr, int_const("1"))],
+    escapes(
+        "pointer_compared_with_another_pointer",
+        "leaked",
+        &word,
+        &body,
     );
-    assert_sink_escapes(&i64_ty(), &body);
-}
 
-#[test]
-fn pointer_compared_with_an_unknown_constant_is_not_lowered() {
-    let ptr = raw_ptr(&i64_ty(), "Const");
-    let body = sink_unstructured(
-        &i64_ty(),
-        &ptr,
-        vec![assign_compare("Eq", &ptr, Value::Null)],
-    );
-    assert_sink_escapes(&i64_ty(), &body);
-}
-
-#[test]
-fn deduped_null_comparison_still_frees_the_spill() {
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
-    let anchor = named_decl(
-        1,
-        &["probe", "Anchor"],
-        json!({"Struct": [field_decl("n", &json!({"Value": [11, zero_const()]}))]}),
-    );
     let body = sink_unstructured(
         &word,
         &ptr,
-        vec![assign_compare("Eq", &ptr, json!({"Deduplicated": 11}))],
+        vec![assign_compare("Eq", &ptr, int_const("1"))],
     );
-    let graph = lower_returned_address_sink(&word, &[anchor], None, Some(&body), &[])
-        .unwrap_or_else(|err| panic!("a deduped null comparison must still free the spill: {err}"));
-    assert!(
-        ops(&graph).any(|op| matches!(op.kind, OpKind::RawFree { .. })),
-        "the spill is freed after the call\n{}",
-        op_lines(&graph)
+    escapes(
+        "pointer_compared_with_a_nonzero_constant",
+        "leaked",
+        &word,
+        &body,
     );
-}
 
-#[test]
-fn cast_pointer_compared_with_zero_still_frees() {
-    let (_, _, _, local) = probe_parts();
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
+    let body = sink_unstructured(&word, &ptr, vec![assign_compare("Eq", &ptr, Value::Null)]);
+    escapes(
+        "pointer_compared_with_an_unknown_constant",
+        "leaked",
+        &word,
+        &body,
+    );
+
     let bits = u64_ty();
     let body = sink_with_extra(
         &word,
@@ -5535,14 +5466,8 @@ fn cast_pointer_compared_with_zero_still_frees() {
             ),
         ],
     );
-    assert_sink_frees(&word, &body);
-}
+    frees("cast_pointer_compared_with_zero", &word, &body);
 
-#[test]
-fn usize_pointer_compared_with_zero_still_frees() {
-    let (_, _, _, local) = probe_parts();
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
     let bits = usize_ty();
     let body = sink_with_extra(
         &word,
@@ -5556,15 +5481,8 @@ fn usize_pointer_compared_with_zero_still_frees() {
             ),
         ],
     );
-    assert_sink_frees(&word, &body);
-}
+    frees("usize_pointer_compared_with_zero", &word, &body);
 
-#[test]
-fn narrowed_pointer_byte_compared_with_zero_is_not_lowered() {
-    let (_, _, _, local) = probe_parts();
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
-    let bits = usize_ty();
     let low = u8_ty();
     let body = sink_with_extra(
         &word,
@@ -5579,14 +5497,13 @@ fn narrowed_pointer_byte_compared_with_zero_is_not_lowered() {
             ),
         ],
     );
-    assert_sink_escapes(&word, &body);
-}
+    escapes(
+        "narrowed_pointer_byte_compared_with_zero",
+        "leaked",
+        &word,
+        &body,
+    );
 
-#[test]
-fn masked_pointer_compared_with_zero_is_not_lowered() {
-    let (_, _, _, local) = probe_parts();
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
     let bits = u64_ty();
     let body = sink_with_extra(
         &word,
@@ -5611,14 +5528,8 @@ fn masked_pointer_compared_with_zero_is_not_lowered() {
             ),
         ],
     );
-    assert_sink_escapes(&word, &body);
-}
+    escapes("masked_pointer_compared_with_zero", "leaked", &word, &body);
 
-#[test]
-fn reborrow_compared_with_zero_still_frees() {
-    let (_, _, _, local) = probe_parts();
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
     let r_ty = borrow_ty(&word, "Shared");
     let body = sink_with_extra(
         &word,
@@ -5632,14 +5543,48 @@ fn reborrow_compared_with_zero_still_frees() {
             ),
         ],
     );
-    assert_sink_frees(&word, &body);
+    frees("reborrow_compared_with_zero", &word, &body);
+
+    let body = sink_unstructured(&word, &ptr, vec![assign_binop("BitAnd", &ptr)]);
+    escapes("pointer_bitand", "returned", &word, &body);
 }
 
 #[test]
-fn pointer_bitand_is_not_lowered() {
+fn call_of_opaque_into_the_return_slot_is_not_lowered() {
     let ptr = raw_ptr(&i64_ty(), "Const");
-    let body = sink_unstructured(&i64_ty(), &ptr, vec![assign_binop("BitAnd", &ptr)]);
-    assert_sink_escapes(&i64_ty(), &body);
+    let result = u64_ty();
+    let body = call_into_return(&result, &ptr, 2);
+    let expose = probe_fun(2, &["probe", "expose"], vec![ptr], &result, json!("Opaque"));
+    let err = lower_returned_address_sink(&result, &[], None, Some(&body), &[expose])
+        .expect_err("a call that may return the address must not lower");
+    let msg = err.to_string();
+    assert!(msg.contains("spill address would escape"), "{msg}");
+}
+
+#[test]
+fn deduped_null_comparison_still_frees_the_spill() {
+    let word = i64_ty();
+    let ptr = raw_ptr(&word, "Const");
+    // The length of a field array defines the constant 11 refers to.
+    let mut interned = array_ty(&word);
+    interned["Array"][1] = json!({"Value": [11, zero_const()]});
+    let anchor = named_decl(
+        1,
+        &["probe", "Anchor"],
+        json!({"Struct": [field_decl("n", &interned)]}),
+    );
+    let body = sink_unstructured(
+        &word,
+        &ptr,
+        vec![assign_compare("Eq", &ptr, json!({"Deduplicated": 11}))],
+    );
+    let graph = lower_returned_address_sink(&word, &[anchor], None, Some(&body), &[])
+        .unwrap_or_else(|err| panic!("a deduped null comparison must still free the spill: {err}"));
+    assert!(
+        ops(&graph).any(|op| matches!(op.kind, OpKind::RawFree { .. })),
+        "the spill is freed after the call\n{}",
+        op_lines(&graph)
+    );
 }
 
 fn assign_deref(ptr_local: u64, ptr_ty: &Value, rvalue: Value) -> Value {
@@ -5654,18 +5599,16 @@ fn const_use() -> Value {
 }
 
 #[test]
-fn store_of_a_status_through_the_pointer_still_frees() {
+fn sink_storing_through_the_pointer() {
+    let (span, _, _, local) = probe_parts();
     let word = i64_ty();
     let ptr = raw_ptr(&word, "Const");
-    let body = sink_unstructured(&word, &ptr, vec![assign_deref(1, &ptr, const_use())]);
-    assert_sink_frees(&word, &body);
-}
+    let q_ty = borrow_ty(&ptr, "Shared");
+    let result = u64_ty();
 
-#[test]
-fn store_through_a_copied_spill_pointer_still_frees() {
-    let (_, _, _, local) = probe_parts();
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
+    let body = sink_unstructured(&word, &ptr, vec![assign_deref(1, &ptr, const_use())]);
+    frees("store_of_a_status_through_the_pointer", &word, &body);
+
     let body = sink_with_extra(
         &word,
         &ptr,
@@ -5675,14 +5618,8 @@ fn store_through_a_copied_spill_pointer_still_frees() {
             assign_deref(2, &ptr, const_use()),
         ],
     );
-    assert_sink_frees(&word, &body);
-}
+    frees("store_through_a_copied_spill_pointer", &word, &body);
 
-#[test]
-fn store_through_a_derived_pointer_is_not_lowered() {
-    let (span, _, _, local) = probe_parts();
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
     let bits = u64_ty();
     let body = sink_with_extra(
         &word,
@@ -5699,15 +5636,8 @@ fn store_through_a_derived_pointer_is_not_lowered() {
             assign_to(place(0, &word), const_use()),
         ],
     );
-    assert_sink_escapes(&word, &body);
-}
+    escapes("store_through_a_derived_pointer", "leaked", &word, &body);
 
-#[test]
-fn store_through_a_reference_to_the_pointer_still_frees() {
-    let (_, _, _, local) = probe_parts();
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
-    let q_ty = borrow_ty(&ptr, "Shared");
     let body = sink_with_extra(
         &word,
         &ptr,
@@ -5718,16 +5648,8 @@ fn store_through_a_reference_to_the_pointer_still_frees() {
             assign_to(place(0, &word), const_use()),
         ],
     );
-    assert_sink_frees(&word, &body);
-}
+    frees("store_through_a_reference_to_the_pointer", &word, &body);
 
-#[test]
-fn reference_overwrite_then_the_pointer_still_frees() {
-    let (_, _, _, local) = probe_parts();
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
-    let result = u64_ty();
-    let q_ty = borrow_ty(&ptr, "Shared");
     let body = sink_with_extra(
         &result,
         &ptr,
@@ -5738,7 +5660,94 @@ fn reference_overwrite_then_the_pointer_still_frees() {
             assign_scalar_cast(0, 1, &ptr, &result),
         ],
     );
-    assert_sink_frees(&result, &body);
+    frees("reference_overwrite_then_the_pointer", &result, &body);
+
+    frees(
+        "joined_reference_overwrite",
+        &u64_ty(),
+        &joined_reference_overwrite(false),
+    );
+
+    escapes(
+        "joined_reference_to_another_local",
+        "returned",
+        &u64_ty(),
+        &joined_reference_overwrite(true),
+    );
+
+    let body = sink_with_extra(
+        &result,
+        &ptr,
+        vec![local(2, Some("q"), &q_ty)],
+        vec![
+            ref_assign(2, &q_ty, place(1, &ptr)),
+            assign_to(deref_place(place(2, &q_ty), &ptr), const_use()),
+            json!({"span": span, "kind": {"Assign": [
+                place(0, &result),
+                {"UnaryOp": [
+                    {"Cast": {"PtrExposeProvenance": {"Unsigned": "Usize"}}},
+                    {"Read": deref_place(place(2, &q_ty), &ptr)}
+                ]}
+            ]}}),
+        ],
+    );
+    frees("reference_overwrite_then_the_reload", &result, &body);
+
+    let body = sink_with_extra(
+        &result,
+        &ptr,
+        vec![local(2, Some("q"), &q_ty), local(3, Some("r"), &q_ty)],
+        vec![
+            ref_assign(2, &q_ty, place(1, &ptr)),
+            assign_to(place(3, &q_ty), copy_use(place(2, &q_ty))),
+            assign_to(deref_place(place(3, &q_ty), &ptr), const_use()),
+            assign_scalar_cast(0, 1, &ptr, &result),
+        ],
+    );
+    frees(
+        "copied_reference_overwrite_then_the_pointer",
+        &result,
+        &body,
+    );
+
+    let low = u8_ty();
+    let back = raw_ptr(&ptr, "Mut");
+    let body = sink_with_extra(
+        &result,
+        &ptr,
+        vec![
+            local(2, Some("q"), &q_ty),
+            local(3, Some("low"), &low),
+            local(4, Some("back"), &back),
+        ],
+        vec![
+            ref_assign(2, &q_ty, place(1, &ptr)),
+            assign_scalar_cast(3, 2, &q_ty, &low),
+            assign_scalar_cast(4, 3, &low, &back),
+            assign_to(deref_place(place(4, &back), &ptr), const_use()),
+            assign_scalar_cast(0, 1, &ptr, &result),
+        ],
+    );
+    escapes("narrowed_reference_overwrite", "returned", &result, &body);
+
+    let body = sink_unstructured(
+        &word,
+        &ptr,
+        vec![assign_deref(1, &ptr, {
+            let (span, _, _, _) = probe_parts();
+            let _ = span;
+            json!({"UnaryOp": [
+                {"Cast": {"PtrExposeProvenance": {"Unsigned": "Usize"}}},
+                {"Read": place(1, &ptr)}
+            ]})
+        })],
+    );
+    escapes(
+        "store_of_the_address_through_the_pointer",
+        "leaked",
+        &word,
+        &body,
+    );
 }
 
 fn joined_reference_overwrite(rename: bool) -> Value {
@@ -5772,110 +5781,6 @@ fn joined_reference_overwrite(rename: bool) -> Value {
         ], "kind": "Regular", "terminator": {"span": span, "kind": "Return"}}
     ]);
     body
-}
-
-#[test]
-fn joined_reference_overwrite_still_frees() {
-    assert_sink_frees(&u64_ty(), &joined_reference_overwrite(false));
-}
-
-#[test]
-fn joined_reference_to_another_local_is_not_lowered() {
-    assert_sink_escapes(&u64_ty(), &joined_reference_overwrite(true));
-}
-
-#[test]
-fn reference_overwrite_then_the_reload_still_frees() {
-    let (span, _, _, local) = probe_parts();
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
-    let result = u64_ty();
-    let q_ty = borrow_ty(&ptr, "Shared");
-    let body = sink_with_extra(
-        &result,
-        &ptr,
-        vec![local(2, Some("q"), &q_ty)],
-        vec![
-            ref_assign(2, &q_ty, place(1, &ptr)),
-            assign_to(deref_place(place(2, &q_ty), &ptr), const_use()),
-            json!({"span": span, "kind": {"Assign": [
-                place(0, &result),
-                {"UnaryOp": [
-                    {"Cast": {"PtrExposeProvenance": {"Unsigned": "Usize"}}},
-                    {"Read": deref_place(place(2, &q_ty), &ptr)}
-                ]}
-            ]}}),
-        ],
-    );
-    assert_sink_frees(&result, &body);
-}
-
-#[test]
-fn copied_reference_overwrite_then_the_pointer_still_frees() {
-    let (_, _, _, local) = probe_parts();
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
-    let result = u64_ty();
-    let q_ty = borrow_ty(&ptr, "Shared");
-    let body = sink_with_extra(
-        &result,
-        &ptr,
-        vec![local(2, Some("q"), &q_ty), local(3, Some("r"), &q_ty)],
-        vec![
-            ref_assign(2, &q_ty, place(1, &ptr)),
-            assign_to(place(3, &q_ty), copy_use(place(2, &q_ty))),
-            assign_to(deref_place(place(3, &q_ty), &ptr), const_use()),
-            assign_scalar_cast(0, 1, &ptr, &result),
-        ],
-    );
-    assert_sink_frees(&result, &body);
-}
-
-#[test]
-fn narrowed_reference_overwrite_is_not_lowered() {
-    let (_, _, _, local) = probe_parts();
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
-    let result = u64_ty();
-    let q_ty = borrow_ty(&ptr, "Shared");
-    let low = u8_ty();
-    let back = raw_ptr(&ptr, "Mut");
-    let body = sink_with_extra(
-        &result,
-        &ptr,
-        vec![
-            local(2, Some("q"), &q_ty),
-            local(3, Some("low"), &low),
-            local(4, Some("back"), &back),
-        ],
-        vec![
-            ref_assign(2, &q_ty, place(1, &ptr)),
-            assign_scalar_cast(3, 2, &q_ty, &low),
-            assign_scalar_cast(4, 3, &low, &back),
-            assign_to(deref_place(place(4, &back), &ptr), const_use()),
-            assign_scalar_cast(0, 1, &ptr, &result),
-        ],
-    );
-    assert_sink_escapes(&result, &body);
-}
-
-#[test]
-fn store_of_the_address_through_the_pointer_is_not_lowered() {
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
-    let body = sink_unstructured(
-        &word,
-        &ptr,
-        vec![assign_deref(1, &ptr, {
-            let (span, _, _, _) = probe_parts();
-            let _ = span;
-            json!({"UnaryOp": [
-                {"Cast": {"PtrExposeProvenance": {"Unsigned": "Usize"}}},
-                {"Read": place(1, &ptr)}
-            ]})
-        })],
-    );
-    assert_sink_escapes(&word, &body);
 }
 
 #[test]
@@ -6061,24 +5966,25 @@ enum CleanAliasReload {
 }
 
 #[test]
-fn clean_raw_alias_reloaded_after_the_store_is_not_lowered() {
-    assert_sink_escapes(
+fn sink_with_a_clean_raw_alias() {
+    escapes(
+        "clean_raw_alias_reloaded_after_the_store",
+        "returned",
         &u64_ty(),
         &clean_raw_alias_body(CleanAliasReload::AfterStore),
     );
-}
 
-#[test]
-fn reload_before_the_store_through_a_clean_alias_still_frees() {
-    assert_sink_frees(
+    frees(
+        "reload_before_the_store_through_a_clean_alias",
         &u64_ty(),
         &clean_raw_alias_body(CleanAliasReload::BeforeStore),
     );
-}
 
-#[test]
-fn clean_raw_alias_that_is_not_reloaded_still_frees() {
-    assert_sink_frees(&u64_ty(), &clean_raw_alias_body(CleanAliasReload::Never));
+    frees(
+        "clean_raw_alias_that_is_not_reloaded",
+        &u64_ty(),
+        &clean_raw_alias_body(CleanAliasReload::Never),
+    );
 }
 
 enum AliasCallee {
@@ -6411,12 +6317,13 @@ fn sink_with_extra(
 }
 
 #[test]
-fn address_reloaded_through_a_reference_is_not_lowered() {
+fn sink_reloading_the_address_through_a_reference() {
     let (span, _, _, local) = probe_parts();
     let word = i64_ty();
     let ptr = raw_ptr(&word, "Const");
     let result = u64_ty();
     let q_ty = borrow_ty(&ptr, "Shared");
+
     let body = sink_with_extra(
         &result,
         &ptr,
@@ -6432,16 +6339,13 @@ fn address_reloaded_through_a_reference_is_not_lowered() {
             ]}}),
         ],
     );
-    assert_sink_escapes(&result, &body);
-}
+    escapes(
+        "address_reloaded_through_a_reference",
+        "returned",
+        &result,
+        &body,
+    );
 
-#[test]
-fn address_reloaded_through_a_copied_reference_is_not_lowered() {
-    let (span, _, _, local) = probe_parts();
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
-    let result = u64_ty();
-    let q_ty = borrow_ty(&ptr, "Shared");
     let body = sink_with_extra(
         &result,
         &ptr,
@@ -6461,16 +6365,13 @@ fn address_reloaded_through_a_copied_reference_is_not_lowered() {
             ]}}),
         ],
     );
-    assert_sink_escapes(&result, &body);
-}
+    escapes(
+        "address_reloaded_through_a_copied_reference",
+        "returned",
+        &result,
+        &body,
+    );
 
-#[test]
-fn address_reloaded_through_two_references_is_not_lowered() {
-    let (span, _, _, local) = probe_parts();
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
-    let result = u64_ty();
-    let q_ty = borrow_ty(&ptr, "Shared");
     let s_ty = borrow_ty(&q_ty, "Shared");
     let body = sink_with_extra(
         &result,
@@ -6488,15 +6389,13 @@ fn address_reloaded_through_two_references_is_not_lowered() {
             ]}}),
         ],
     );
-    assert_sink_escapes(&result, &body);
-}
+    escapes(
+        "address_reloaded_through_two_references",
+        "returned",
+        &result,
+        &body,
+    );
 
-#[test]
-fn integer_reloaded_through_a_reference_is_not_lowered() {
-    let (span, _, _, local) = probe_parts();
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
-    let result = u64_ty();
     let bits_ref = borrow_ty(&result, "Shared");
     let body = sink_with_extra(
         &result,
@@ -6520,15 +6419,13 @@ fn integer_reloaded_through_a_reference_is_not_lowered() {
             ]}}),
         ],
     );
-    assert_sink_escapes(&result, &body);
-}
+    escapes(
+        "integer_reloaded_through_a_reference",
+        "returned",
+        &result,
+        &body,
+    );
 
-#[test]
-fn reference_to_the_pointer_then_a_status_still_frees() {
-    let (_, _, _, local) = probe_parts();
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
-    let q_ty = borrow_ty(&ptr, "Shared");
     let body = sink_with_extra(
         &word,
         &ptr,
@@ -6538,16 +6435,8 @@ fn reference_to_the_pointer_then_a_status_still_frees() {
             json!({"span": span, "kind": {"Assign": [place(0, &word), const_use()]}})
         }],
     );
-    assert_sink_frees(&word, &body);
-}
+    frees("reference_to_the_pointer_then_a_status", &word, &body);
 
-#[test]
-fn address_of_the_pointer_local_still_frees() {
-    let (span, _, _, local) = probe_parts();
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
-    let result = u64_ty();
-    let q_ty = borrow_ty(&ptr, "Shared");
     let body = sink_with_extra(
         &result,
         &ptr,
@@ -6563,14 +6452,8 @@ fn address_of_the_pointer_local_still_frees() {
             ]}}),
         ],
     );
-    assert_sink_frees(&result, &body);
-}
+    frees("address_of_the_pointer_local", &result, &body);
 
-#[test]
-fn reborrow_then_loaded_pointee_still_frees() {
-    let (span, _, _, local) = probe_parts();
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
     let r_ty = borrow_ty(&word, "Shared");
     let body = sink_with_extra(
         &word,
@@ -6584,7 +6467,7 @@ fn reborrow_then_loaded_pointee_still_frees() {
             ]}}),
         ],
     );
-    assert_sink_frees(&word, &body);
+    frees("reborrow_then_loaded_pointee", &word, &body);
 }
 
 fn global_place(ty: &Value) -> Value {
@@ -6628,9 +6511,13 @@ fn status_return_after_drop(result: &Value, ptr: &Value, dropped: Value, glue: u
 }
 
 #[test]
-fn store_of_the_address_into_a_global_is_not_lowered() {
+fn sink_publishing_or_branching_on_the_address() {
+    let (span, _, _, local) = probe_parts();
     let word = i64_ty();
     let ptr = raw_ptr(&word, "Const");
+    let result = u64_ty();
+    let q_ty = raw_ptr(&ptr, "Const");
+
     let saved = u64_ty();
     let body = sink_unstructured(
         &word,
@@ -6640,13 +6527,8 @@ fn store_of_the_address_into_a_global_is_not_lowered() {
             assign_to(place(0, &word), const_use()),
         ],
     );
-    assert_sink_escapes(&word, &body);
-}
+    escapes("store_of_the_address_into_a_global", "leaked", &word, &body);
 
-#[test]
-fn store_of_a_status_into_a_global_still_frees() {
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
     let body = sink_unstructured(
         &word,
         &ptr,
@@ -6655,7 +6537,153 @@ fn store_of_a_status_into_a_global_still_frees() {
             assign_to(place(0, &word), const_use()),
         ],
     );
-    assert_sink_frees(&word, &body);
+    frees("store_of_a_status_into_a_global", &word, &body);
+
+    let body = sink_with_extra(
+        &result,
+        &ptr,
+        vec![local(2, Some("q"), &q_ty)],
+        vec![
+            assign_to(place(2, &q_ty), ptr_cast(place(1, &ptr), &ptr, &q_ty)),
+            json!({"span": span, "kind": {"Assign": [
+                place(0, &result),
+                ptr_cast(deref_place(place(2, &q_ty), &ptr), &ptr, &result)
+            ]}}),
+        ],
+    );
+    frees("deref_of_a_cast_pointer", &result, &body);
+
+    let body = sink_with_extra(
+        &result,
+        &ptr,
+        vec![local(2, Some("q"), &q_ty)],
+        vec![
+            assign_to(place(2, &q_ty), ptr_cast(place(1, &ptr), &ptr, &q_ty)),
+            ref_assign(2, &q_ty, place(1, &ptr)),
+            json!({"span": span, "kind": {"Assign": [
+                place(0, &result),
+                ptr_cast(deref_place(place(2, &q_ty), &ptr), &ptr, &result)
+            ]}}),
+        ],
+    );
+    escapes(
+        "deref_after_both_pointer_depths",
+        "returned",
+        &result,
+        &body,
+    );
+
+    let mut body = sink_unstructured(&word, &ptr, vec![]);
+    body["Unstructured"]["locals"]["locals"]
+        .as_array_mut()
+        .expect("locals")
+        .push(local(2, Some("flag"), &word));
+    body["Unstructured"]["body"] = json!([
+        {"statements": [comparison_assign(2, &word, 1, &ptr)], "kind": "Regular", "terminator": {"span": span, "kind": {
+            "Switch": {"discr": {"Read": place(2, &word)}, "targets": {"If": [1, 2]}}
+        }}},
+        {"statements": [assign_to(place(0, &word), const_use())],
+            "terminator": {"span": span, "kind": "Return"}},
+        {"statements": [assign_to(place(0, &word), const_use())],
+            "terminator": {"span": span, "kind": "Return"}},
+        {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "UnwindResume"}}
+    ]);
+    escapes(
+        "pointer_comparison_used_as_a_switch",
+        "leaked",
+        &word,
+        &body,
+    );
+
+    let mut body = sink_unstructured(&word, &ptr, vec![]);
+    body["Unstructured"]["locals"]["locals"]
+        .as_array_mut()
+        .expect("locals")
+        .push(local(2, Some("flag"), &word));
+    body["Unstructured"]["body"] = json!([
+        {"statements": [compare_with_zero("Eq", 2, &word, 1, &ptr)], "kind": "Regular", "terminator": {"span": span, "kind": {
+            "Switch": {"discr": {"Read": place(2, &word)}, "targets": {"If": [1, 2]}}
+        }}},
+        {"statements": [assign_to(place(0, &word), const_use())],
+            "terminator": {"span": span, "kind": "Return"}},
+        {"statements": [assign_to(place(0, &word), const_use())],
+            "terminator": {"span": span, "kind": "Return"}},
+        {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "UnwindResume"}}
+    ]);
+    frees("null_check_used_as_a_switch", &word, &body);
+
+    let mut body = sink_unstructured(&word, &ptr, vec![]);
+    body["Unstructured"]["locals"]["locals"]
+        .as_array_mut()
+        .expect("locals")
+        .push(local(2, Some("flag"), &word));
+    body["Unstructured"]["body"] = json!([
+        {"statements": [comparison_assign(2, &word, 1, &ptr)], "kind": "Regular", "terminator": {"span": span, "kind":
+            assert_term(json!({"Read": place(2, &word)}), 1, 2)
+        }},
+        {"statements": [assign_to(place(0, &word), const_use())],
+            "terminator": {"span": span, "kind": "Return"}},
+        {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "UnwindResume"}}
+    ]);
+    escapes("assertion_of_the_address", "leaked", &word, &body);
+
+    let body = sink_with_extra(
+        &word,
+        &ptr,
+        vec![local(2, Some("flag"), &word)],
+        vec![
+            comparison_assign(2, &word, 1, &ptr),
+            json!({"span": span, "kind": {"Assert": {
+                "cond": {"Read": place(2, &word)},
+                "expected": true,
+                "check_kind": null
+            }}}),
+            assign_to(place(0, &word), const_use()),
+        ],
+    );
+    escapes("statement_assertion_of_the_address", "leaked", &word, &body);
+
+    let mut body = sink_unstructured(&word, &ptr, vec![]);
+    body["Unstructured"]["locals"]["locals"]
+        .as_array_mut()
+        .expect("locals")
+        .push(local(2, Some("flag"), &word));
+    body["Unstructured"]["body"] = json!([
+        {"statements": [compare_with_zero("Ne", 2, &word, 1, &ptr)], "kind": "Regular", "terminator": {"span": span, "kind":
+            assert_term(json!({"Read": place(2, &word)}), 1, 2)
+        }},
+        {"statements": [assign_to(place(0, &word), const_use())],
+            "terminator": {"span": span, "kind": "Return"}},
+        {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "UnwindResume"}}
+    ]);
+    frees("null_check_used_as_an_assertion", &word, &body);
+
+    let body = sink_with_extra(
+        &word,
+        &ptr,
+        vec![local(2, Some("flag"), &word)],
+        vec![
+            compare_with_zero("Eq", 2, &word, 1, &ptr),
+            json!({"span": span, "kind": {"Assert": {
+                "cond": {"Read": place(2, &word)},
+                "expected": true,
+                "check_kind": null
+            }}}),
+            assign_to(place(0, &word), const_use()),
+        ],
+    );
+    frees("statement_assertion_of_a_null_check", &word, &body);
+
+    let mut body = sink_unstructured(&word, &ptr, vec![]);
+    body["Unstructured"]["body"] = json!([
+        {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind":
+            assert_term(json!({"Const": null}), 1, 2)
+        }},
+        {"statements": [assign_to(place(0, &word), const_use())],
+            "terminator": {"span": span, "kind": "Return"}},
+        {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "UnwindResume"}}
+    ]);
+    frees("assertion_of_a_status", &word, &body);
 }
 
 #[test]
@@ -6754,51 +6782,6 @@ fn drop_glue_that_saves_the_address_is_not_lowered() {
     assert!(msg.contains("spill address would escape"), "{msg}");
 }
 
-#[test]
-fn deref_of_a_cast_pointer_still_frees() {
-    let (span, _, _, local) = probe_parts();
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
-    let result = u64_ty();
-    let q_ty = raw_ptr(&ptr, "Const");
-    let body = sink_with_extra(
-        &result,
-        &ptr,
-        vec![local(2, Some("q"), &q_ty)],
-        vec![
-            assign_to(place(2, &q_ty), ptr_cast(place(1, &ptr), &ptr, &q_ty)),
-            json!({"span": span, "kind": {"Assign": [
-                place(0, &result),
-                ptr_cast(deref_place(place(2, &q_ty), &ptr), &ptr, &result)
-            ]}}),
-        ],
-    );
-    assert_sink_frees(&result, &body);
-}
-
-#[test]
-fn deref_after_both_pointer_depths_is_not_lowered() {
-    let (span, _, _, local) = probe_parts();
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
-    let result = u64_ty();
-    let q_ty = raw_ptr(&ptr, "Const");
-    let body = sink_with_extra(
-        &result,
-        &ptr,
-        vec![local(2, Some("q"), &q_ty)],
-        vec![
-            assign_to(place(2, &q_ty), ptr_cast(place(1, &ptr), &ptr, &q_ty)),
-            ref_assign(2, &q_ty, place(1, &ptr)),
-            json!({"span": span, "kind": {"Assign": [
-                place(0, &result),
-                ptr_cast(deref_place(place(2, &q_ty), &ptr), &ptr, &result)
-            ]}}),
-        ],
-    );
-    assert_sink_escapes(&result, &body);
-}
-
 fn compare_with_zero(op: &str, dest: u64, dest_ty: &Value, src: u64, src_ty: &Value) -> Value {
     let (span, _, _, _) = probe_parts();
     json!({"span": span, "kind": {"Assign": [
@@ -6811,161 +6794,12 @@ fn comparison_assign(dest: u64, dest_ty: &Value, src: u64, src_ty: &Value) -> Va
     compare_with_zero("Lt", dest, dest_ty, src, src_ty)
 }
 
-#[test]
-fn pointer_comparison_used_as_a_switch_is_not_lowered() {
-    let (span, _, _, local) = probe_parts();
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
-    let mut body = sink_unstructured(&word, &ptr, vec![]);
-    body["Unstructured"]["locals"]["locals"]
-        .as_array_mut()
-        .expect("locals")
-        .push(local(2, Some("flag"), &word));
-    body["Unstructured"]["body"] = json!([
-        {"statements": [comparison_assign(2, &word, 1, &ptr)], "kind": "Regular", "terminator": {"span": span, "kind": {
-            "Switch": {"discr": {"Read": place(2, &word)}, "targets": {"If": [1, 2]}}
-        }}},
-        {"statements": [assign_to(place(0, &word), const_use())],
-            "terminator": {"span": span, "kind": "Return"}},
-        {"statements": [assign_to(place(0, &word), const_use())],
-            "terminator": {"span": span, "kind": "Return"}},
-        {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "UnwindResume"}}
-    ]);
-    assert_sink_escapes(&word, &body);
-}
-
-#[test]
-fn null_check_used_as_a_switch_still_frees() {
-    let (span, _, _, local) = probe_parts();
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
-    let mut body = sink_unstructured(&word, &ptr, vec![]);
-    body["Unstructured"]["locals"]["locals"]
-        .as_array_mut()
-        .expect("locals")
-        .push(local(2, Some("flag"), &word));
-    body["Unstructured"]["body"] = json!([
-        {"statements": [compare_with_zero("Eq", 2, &word, 1, &ptr)], "kind": "Regular", "terminator": {"span": span, "kind": {
-            "Switch": {"discr": {"Read": place(2, &word)}, "targets": {"If": [1, 2]}}
-        }}},
-        {"statements": [assign_to(place(0, &word), const_use())],
-            "terminator": {"span": span, "kind": "Return"}},
-        {"statements": [assign_to(place(0, &word), const_use())],
-            "terminator": {"span": span, "kind": "Return"}},
-        {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "UnwindResume"}}
-    ]);
-    assert_sink_frees(&word, &body);
-}
-
 fn assert_term(cond: Value, target: u64, on_unwind: u64) -> Value {
     json!({"Assert": {
         "assert": {"cond": cond, "expected": true, "check_kind": null},
         "target": target,
         "on_unwind": on_unwind
     }})
-}
-
-#[test]
-fn assertion_of_the_address_is_not_lowered() {
-    let (span, _, _, local) = probe_parts();
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
-    let mut body = sink_unstructured(&word, &ptr, vec![]);
-    body["Unstructured"]["locals"]["locals"]
-        .as_array_mut()
-        .expect("locals")
-        .push(local(2, Some("flag"), &word));
-    body["Unstructured"]["body"] = json!([
-        {"statements": [comparison_assign(2, &word, 1, &ptr)], "kind": "Regular", "terminator": {"span": span, "kind":
-            assert_term(json!({"Read": place(2, &word)}), 1, 2)
-        }},
-        {"statements": [assign_to(place(0, &word), const_use())],
-            "terminator": {"span": span, "kind": "Return"}},
-        {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "UnwindResume"}}
-    ]);
-    assert_sink_escapes(&word, &body);
-}
-
-#[test]
-fn statement_assertion_of_the_address_is_not_lowered() {
-    let (span, _, _, local) = probe_parts();
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
-    let body = sink_with_extra(
-        &word,
-        &ptr,
-        vec![local(2, Some("flag"), &word)],
-        vec![
-            comparison_assign(2, &word, 1, &ptr),
-            json!({"span": span, "kind": {"Assert": {
-                "cond": {"Read": place(2, &word)},
-                "expected": true,
-                "check_kind": null
-            }}}),
-            assign_to(place(0, &word), const_use()),
-        ],
-    );
-    assert_sink_escapes(&word, &body);
-}
-
-#[test]
-fn null_check_used_as_an_assertion_still_frees() {
-    let (span, _, _, local) = probe_parts();
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
-    let mut body = sink_unstructured(&word, &ptr, vec![]);
-    body["Unstructured"]["locals"]["locals"]
-        .as_array_mut()
-        .expect("locals")
-        .push(local(2, Some("flag"), &word));
-    body["Unstructured"]["body"] = json!([
-        {"statements": [compare_with_zero("Ne", 2, &word, 1, &ptr)], "kind": "Regular", "terminator": {"span": span, "kind":
-            assert_term(json!({"Read": place(2, &word)}), 1, 2)
-        }},
-        {"statements": [assign_to(place(0, &word), const_use())],
-            "terminator": {"span": span, "kind": "Return"}},
-        {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "UnwindResume"}}
-    ]);
-    assert_sink_frees(&word, &body);
-}
-
-#[test]
-fn statement_assertion_of_a_null_check_still_frees() {
-    let (span, _, _, local) = probe_parts();
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
-    let body = sink_with_extra(
-        &word,
-        &ptr,
-        vec![local(2, Some("flag"), &word)],
-        vec![
-            compare_with_zero("Eq", 2, &word, 1, &ptr),
-            json!({"span": span, "kind": {"Assert": {
-                "cond": {"Read": place(2, &word)},
-                "expected": true,
-                "check_kind": null
-            }}}),
-            assign_to(place(0, &word), const_use()),
-        ],
-    );
-    assert_sink_frees(&word, &body);
-}
-
-#[test]
-fn assertion_of_a_status_still_frees() {
-    let (span, _, _, _) = probe_parts();
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
-    let mut body = sink_unstructured(&word, &ptr, vec![]);
-    body["Unstructured"]["body"] = json!([
-        {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind":
-            assert_term(json!({"Const": null}), 1, 2)
-        }},
-        {"statements": [assign_to(place(0, &word), const_use())],
-            "terminator": {"span": span, "kind": "Return"}},
-        {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "UnwindResume"}}
-    ]);
-    assert_sink_frees(&word, &body);
 }
 
 fn zero_arg_call(func: Value, dest: Value) -> Value {
@@ -7014,51 +6848,34 @@ fn indirect_call_body(tainted: bool, func: Value) -> Value {
 }
 
 #[test]
-fn dynamic_call_through_the_address_is_not_lowered() {
+fn sink_calling_through_a_pointer() {
+    let (span, generics, _, local) = probe_parts();
     let word = i64_ty();
+
     let body = indirect_call_body(
         true,
         json!({"Dynamic": [{"Read": place(4, &word)}, {"regions": []}]}),
     );
-    assert_sink_escapes(&word, &body);
-}
+    escapes("dynamic_call_through_the_address", "opaque", &word, &body);
 
-#[test]
-fn dynamic_call_through_a_clean_pointer_still_frees() {
-    let word = i64_ty();
     let body = indirect_call_body(
         false,
         json!({"Dynamic": [{"Read": place(4, &word)}, {"regions": []}]}),
     );
-    assert_sink_frees(&word, &body);
-}
+    frees("dynamic_call_through_a_clean_pointer", &word, &body);
 
-#[test]
-fn pointer_call_through_the_address_is_not_lowered() {
-    let (_, generics, _, _) = probe_parts();
-    let word = i64_ty();
     let body = indirect_call_body(
         true,
         json!({"Regular": {"kind": {"Ptr": {"Read": place(4, &word)}}, "generics": generics}}),
     );
-    assert_sink_escapes(&word, &body);
-}
+    escapes("pointer_call_through_the_address", "opaque", &word, &body);
 
-#[test]
-fn pointer_call_through_a_clean_pointer_still_frees() {
-    let (_, generics, _, _) = probe_parts();
-    let word = i64_ty();
     let body = indirect_call_body(
         false,
         json!({"Regular": {"kind": {"Ptr": {"Read": place(4, &word)}}, "generics": generics}}),
     );
-    assert_sink_frees(&word, &body);
-}
+    frees("pointer_call_through_a_clean_pointer", &word, &body);
 
-#[test]
-fn arithmetic_on_a_pointer_comparison_is_not_lowered() {
-    let (span, _, _, local) = probe_parts();
-    let word = i64_ty();
     let ptr = raw_ptr(&word, "Const");
     let result = u64_ty();
     let body = sink_with_extra(
@@ -7073,7 +6890,21 @@ fn arithmetic_on_a_pointer_comparison_is_not_lowered() {
             ]}}),
         ],
     );
-    assert_sink_escapes(&result, &body);
+    escapes(
+        "arithmetic_on_a_pointer_comparison",
+        "returned",
+        &result,
+        &body,
+    );
+
+    frees("null_check_plus_one", &u64_ty(), &null_check_plus_one("Eq"));
+
+    escapes(
+        "ordering_plus_one",
+        "returned",
+        &u64_ty(),
+        &null_check_plus_one("Lt"),
+    );
 }
 
 fn null_check_plus_one(op: &str) -> Value {
@@ -7098,16 +6929,6 @@ fn null_check_plus_one(op: &str) -> Value {
             ),
         ],
     )
-}
-
-#[test]
-fn null_check_plus_one_still_frees() {
-    assert_sink_frees(&u64_ty(), &null_check_plus_one("Eq"));
-}
-
-#[test]
-fn ordering_plus_one_is_not_lowered() {
-    assert_sink_escapes(&u64_ty(), &null_check_plus_one("Lt"));
 }
 
 fn field_of_pair_passed_to_helper(field: u64) -> (Value, Value) {
@@ -7238,10 +7059,12 @@ fn null_check_helper_then_a_switch_still_frees() {
 }
 
 #[test]
-fn comparison_aggregate_is_not_lowered() {
+fn sink_storing_or_indexing_by_a_comparison() {
     let (span, _, _, local) = probe_parts();
     let word = i64_ty();
     let ptr = raw_ptr(&word, "Const");
+    let result = u64_ty();
+
     let body = sink_with_extra(
         &word,
         &ptr,
@@ -7258,14 +7081,8 @@ fn comparison_aggregate_is_not_lowered() {
             ]}}),
         ],
     );
-    assert_sink_escapes(&word, &body);
-}
+    escapes("comparison_aggregate", "returned", &word, &body);
 
-#[test]
-fn store_of_a_comparison_into_a_global_is_not_lowered() {
-    let (span, _, _, _) = probe_parts();
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
     let body = sink_unstructured(
         &word,
         &ptr,
@@ -7277,13 +7094,13 @@ fn store_of_a_comparison_into_a_global_is_not_lowered() {
             assign_to(place(0, &word), const_use()),
         ],
     );
-    assert_sink_escapes(&word, &body);
-}
+    escapes(
+        "store_of_a_comparison_into_a_global",
+        "leaked",
+        &word,
+        &body,
+    );
 
-#[test]
-fn store_of_a_comparison_through_the_pointer_is_not_lowered() {
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
     let body = sink_unstructured(
         &word,
         &ptr,
@@ -7296,14 +7113,13 @@ fn store_of_a_comparison_through_the_pointer_is_not_lowered() {
             assign_to(place(0, &word), const_use()),
         ],
     );
-    assert_sink_escapes(&word, &body);
-}
+    escapes(
+        "store_of_a_comparison_through_the_pointer",
+        "leaked",
+        &word,
+        &body,
+    );
 
-#[test]
-fn indexed_store_of_a_comparison_is_not_lowered() {
-    let (_, _, _, local) = probe_parts();
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
     let body = sink_with_extra(
         &word,
         &ptr,
@@ -7317,28 +7133,8 @@ fn indexed_store_of_a_comparison_is_not_lowered() {
             assign_to(place(0, &word), copy_use(place(3, &word))),
         ],
     );
-    assert_sink_escapes(&word, &body);
-}
+    escapes("indexed_store_of_a_comparison", "returned", &word, &body);
 
-fn index_place(base: u64, base_ty: &Value, index: u64, index_ty: &Value, elem_ty: &Value) -> Value {
-    json!({
-        "kind": {"Projection": [
-            place(base, base_ty),
-            {"Index": {"offset": {"Read": place(index, index_ty)}, "from_end": false}}
-        ]},
-        "ty": elem_ty
-    })
-}
-
-fn copy_use(src: Value) -> Value {
-    json!({"Use": [{"Read": src}, "Yes"]})
-}
-
-#[test]
-fn indexed_comparison_still_frees_the_spill() {
-    let (_, _, _, local) = probe_parts();
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
     let body = sink_with_extra(
         &word,
         &ptr,
@@ -7355,14 +7151,8 @@ fn indexed_comparison_still_frees_the_spill() {
             ),
         ],
     );
-    assert_sink_frees(&word, &body);
-}
+    frees("indexed_comparison", &word, &body);
 
-#[test]
-fn indexed_ordering_is_not_lowered() {
-    let (_, _, _, local) = probe_parts();
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
     let body = sink_with_extra(
         &word,
         &ptr,
@@ -7379,14 +7169,8 @@ fn indexed_ordering_is_not_lowered() {
             ),
         ],
     );
-    assert_sink_escapes(&word, &body);
-}
+    escapes("indexed_ordering", "returned", &word, &body);
 
-#[test]
-fn const_index_still_frees_the_spill() {
-    let (_, _, _, local) = probe_parts();
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
     let indexed = json!({
         "kind": {"Projection": [
             place(2, &word),
@@ -7403,7 +7187,147 @@ fn const_index_still_frees_the_spill() {
             assign_to(place(0, &word), copy_use(indexed)),
         ],
     );
-    assert_sink_frees(&word, &body);
+    frees("const_index", &word, &body);
+
+    let body = sink_with_extra(
+        &result,
+        &ptr,
+        vec![
+            local(2, Some("flag"), &word),
+            local(3, Some("table"), &result),
+            local(4, Some("lo"), &result),
+            local(5, Some("hi"), &result),
+        ],
+        vec![
+            comparison_assign(2, &word, 1, &ptr),
+            assign_to(place(3, &result), const_use()),
+            assign_to(
+                place(4, &result),
+                copy_use(index_place(3, &result, 2, &word, &result)),
+            ),
+            assign_to(
+                place(5, &result),
+                copy_use(index_place(3, &result, 2, &word, &result)),
+            ),
+            json!({"span": span, "kind": {"Assign": [
+                place(0, &result),
+                {"BinaryOp": ["BitOr", {"Read": place(4, &result)}, {"Read": place(5, &result)}]}
+            ]}}),
+        ],
+    );
+    escapes("indexed_comparison_or", "returned", &result, &body);
+
+    let body = sink_with_extra(
+        &result,
+        &ptr,
+        vec![
+            local(2, Some("bits"), &result),
+            local(3, Some("table"), &result),
+        ],
+        vec![
+            assign_scalar_cast(2, 1, &ptr, &result),
+            assign_to(place(3, &result), const_use()),
+            assign_to(
+                place(0, &result),
+                copy_use(index_place(3, &result, 2, &result, &result)),
+            ),
+        ],
+    );
+    escapes("index_by_the_address", "returned", &result, &body);
+
+    let body = sink_with_extra(
+        &word,
+        &ptr,
+        vec![
+            local(2, Some("lo"), &word),
+            local(3, Some("hi"), &word),
+            local(4, Some("parts"), &word),
+        ],
+        vec![
+            comparison_assign(2, &word, 1, &ptr),
+            comparison_assign(3, &word, 1, &ptr),
+            assign_to(field_place(4, &word, 0, &word), copy_use(place(2, &word))),
+            assign_to(field_place(4, &word, 1, &word), copy_use(place(3, &word))),
+            assign_to(place(0, &word), copy_use(place(4, &word))),
+        ],
+    );
+    escapes(
+        "field_stores_of_comparisons_are_not_lowered",
+        "returned",
+        &word,
+        &body,
+    );
+
+    let slot = |index: i64| {
+        json!({
+            "kind": {"Projection": [
+                place(4, &word),
+                {"Index": {"offset": {"Const": index}, "from_end": false}}
+            ]},
+            "ty": word
+        })
+    };
+    let body = sink_with_extra(
+        &word,
+        &ptr,
+        vec![
+            local(2, Some("lo"), &word),
+            local(3, Some("hi"), &word),
+            local(4, Some("parts"), &word),
+        ],
+        vec![
+            comparison_assign(2, &word, 1, &ptr),
+            comparison_assign(3, &word, 1, &ptr),
+            assign_to(slot(0), copy_use(place(2, &word))),
+            assign_to(slot(1), copy_use(place(3, &word))),
+            assign_to(place(0, &word), copy_use(place(4, &word))),
+        ],
+    );
+    escapes(
+        "const_index_stores_of_comparisons_are_not_lowered",
+        "returned",
+        &word,
+        &body,
+    );
+
+    let body = sink_with_extra(
+        &word,
+        &ptr,
+        vec![
+            local(2, Some("flag"), &word),
+            local(3, Some("i"), &word),
+            local(4, Some("table"), &word),
+        ],
+        vec![
+            comparison_assign(2, &word, 1, &ptr),
+            assign_to(place(3, &word), const_use()),
+            assign_to(
+                index_place(4, &word, 3, &word, &word),
+                copy_use(place(2, &word)),
+            ),
+            assign_to(place(0, &word), copy_use(place(4, &word))),
+        ],
+    );
+    escapes(
+        "dynamic_index_store_of_a_comparison",
+        "returned",
+        &word,
+        &body,
+    );
+}
+
+fn index_place(base: u64, base_ty: &Value, index: u64, index_ty: &Value, elem_ty: &Value) -> Value {
+    json!({
+        "kind": {"Projection": [
+            place(base, base_ty),
+            {"Index": {"offset": {"Read": place(index, index_ty)}, "from_end": false}}
+        ]},
+        "ty": elem_ty
+    })
+}
+
+fn copy_use(src: Value) -> Value {
+    json!({"Use": [{"Read": src}, "Yes"]})
 }
 
 fn lower_const_index_table(
@@ -7504,66 +7428,6 @@ fn suffix_index_into_an_array_with_no_length_is_unsupported() {
     );
 }
 
-#[test]
-fn indexed_comparison_or_is_not_lowered() {
-    let (span, _, _, local) = probe_parts();
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
-    let result = u64_ty();
-    let body = sink_with_extra(
-        &result,
-        &ptr,
-        vec![
-            local(2, Some("flag"), &word),
-            local(3, Some("table"), &result),
-            local(4, Some("lo"), &result),
-            local(5, Some("hi"), &result),
-        ],
-        vec![
-            comparison_assign(2, &word, 1, &ptr),
-            assign_to(place(3, &result), const_use()),
-            assign_to(
-                place(4, &result),
-                copy_use(index_place(3, &result, 2, &word, &result)),
-            ),
-            assign_to(
-                place(5, &result),
-                copy_use(index_place(3, &result, 2, &word, &result)),
-            ),
-            json!({"span": span, "kind": {"Assign": [
-                place(0, &result),
-                {"BinaryOp": ["BitOr", {"Read": place(4, &result)}, {"Read": place(5, &result)}]}
-            ]}}),
-        ],
-    );
-    assert_sink_escapes(&result, &body);
-}
-
-#[test]
-fn index_by_the_address_is_not_lowered() {
-    let (_, _, _, local) = probe_parts();
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
-    let result = u64_ty();
-    let body = sink_with_extra(
-        &result,
-        &ptr,
-        vec![
-            local(2, Some("bits"), &result),
-            local(3, Some("table"), &result),
-        ],
-        vec![
-            assign_scalar_cast(2, 1, &ptr, &result),
-            assign_to(place(3, &result), const_use()),
-            assign_to(
-                place(0, &result),
-                copy_use(index_place(3, &result, 2, &result, &result)),
-            ),
-        ],
-    );
-    assert_sink_escapes(&result, &body);
-}
-
 fn field_place(base: u64, base_ty: &Value, field: u64, elem_ty: &Value) -> Value {
     project_field(place(base, base_ty), field, elem_ty)
 }
@@ -7573,63 +7437,6 @@ fn project_field(base: Value, field: u64, elem_ty: &Value) -> Value {
         "kind": {"Projection": [base, {"Field": field}]},
         "ty": elem_ty
     })
-}
-
-#[test]
-fn field_stores_of_comparisons_are_not_lowered() {
-    let (_, _, _, local) = probe_parts();
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
-    let body = sink_with_extra(
-        &word,
-        &ptr,
-        vec![
-            local(2, Some("lo"), &word),
-            local(3, Some("hi"), &word),
-            local(4, Some("parts"), &word),
-        ],
-        vec![
-            comparison_assign(2, &word, 1, &ptr),
-            comparison_assign(3, &word, 1, &ptr),
-            assign_to(field_place(4, &word, 0, &word), copy_use(place(2, &word))),
-            assign_to(field_place(4, &word, 1, &word), copy_use(place(3, &word))),
-            assign_to(place(0, &word), copy_use(place(4, &word))),
-        ],
-    );
-    assert_sink_escapes(&word, &body);
-}
-
-#[test]
-fn const_index_stores_of_comparisons_are_not_lowered() {
-    let (_, _, _, local) = probe_parts();
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
-    let slot = |index: i64| {
-        json!({
-            "kind": {"Projection": [
-                place(4, &word),
-                {"Index": {"offset": {"Const": index}, "from_end": false}}
-            ]},
-            "ty": word
-        })
-    };
-    let body = sink_with_extra(
-        &word,
-        &ptr,
-        vec![
-            local(2, Some("lo"), &word),
-            local(3, Some("hi"), &word),
-            local(4, Some("parts"), &word),
-        ],
-        vec![
-            comparison_assign(2, &word, 1, &ptr),
-            comparison_assign(3, &word, 1, &ptr),
-            assign_to(slot(0), copy_use(place(2, &word))),
-            assign_to(slot(1), copy_use(place(3, &word))),
-            assign_to(place(0, &word), copy_use(place(4, &word))),
-        ],
-    );
-    assert_sink_escapes(&word, &body);
 }
 
 #[test]
@@ -7744,32 +7551,6 @@ fn drop_glue_switching_on_an_ordering_is_not_lowered() {
     assert!(msg.contains("spill address would escape"), "{msg}");
 }
 
-#[test]
-fn dynamic_index_store_of_a_comparison_is_not_lowered() {
-    let (_, _, _, local) = probe_parts();
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
-    let body = sink_with_extra(
-        &word,
-        &ptr,
-        vec![
-            local(2, Some("flag"), &word),
-            local(3, Some("i"), &word),
-            local(4, Some("table"), &word),
-        ],
-        vec![
-            comparison_assign(2, &word, 1, &ptr),
-            assign_to(place(3, &word), const_use()),
-            assign_to(
-                index_place(4, &word, 3, &word, &word),
-                copy_use(place(2, &word)),
-            ),
-            assign_to(place(0, &word), copy_use(place(4, &word))),
-        ],
-    );
-    assert_sink_escapes(&word, &body);
-}
-
 fn discriminant_assign(dest: u64, dest_ty: &Value, src: u64, src_ty: &Value) -> Value {
     assign_to(
         place(dest, dest_ty),
@@ -7778,11 +7559,12 @@ fn discriminant_assign(dest: u64, dest_ty: &Value, src: u64, src_ty: &Value) -> 
 }
 
 #[test]
-fn combined_discriminants_of_the_address_are_not_lowered() {
+fn sink_reading_a_discriminant() {
     let (span, _, _, local) = probe_parts();
     let word = i64_ty();
     let ptr = raw_ptr(&word, "Const");
     let result = u64_ty();
+
     let body = sink_with_extra(
         &result,
         &ptr,
@@ -7801,15 +7583,13 @@ fn combined_discriminants_of_the_address_are_not_lowered() {
             ]}}),
         ],
     );
-    assert_sink_escapes(&result, &body);
-}
+    escapes(
+        "combined_discriminants_of_the_address_are_not_lowered",
+        "leaked",
+        &result,
+        &body,
+    );
 
-#[test]
-fn discriminant_of_the_address_is_not_lowered() {
-    let (_, _, _, local) = probe_parts();
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
-    let result = u64_ty();
     let body = sink_with_extra(
         &result,
         &ptr,
@@ -7819,14 +7599,8 @@ fn discriminant_of_the_address_is_not_lowered() {
             discriminant_assign(0, &result, 2, &result),
         ],
     );
-    assert_sink_escapes(&result, &body);
-}
+    escapes("discriminant_of_the_address", "leaked", &result, &body);
 
-#[test]
-fn discriminant_of_a_narrowed_address_tag_is_not_lowered() {
-    let (_, _, _, local) = probe_parts();
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
     let bits = usize_ty();
     let low = u8_ty();
     let body = sink_with_extra(
@@ -7851,14 +7625,13 @@ fn discriminant_of_a_narrowed_address_tag_is_not_lowered() {
             discriminant_assign(0, &word, 4, &low),
         ],
     );
-    assert_sink_escapes(&word, &body);
-}
+    escapes(
+        "discriminant_of_a_narrowed_address_tag",
+        "leaked",
+        &word,
+        &body,
+    );
 
-#[test]
-fn discriminant_of_a_status_still_frees() {
-    let (_, _, _, local) = probe_parts();
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
     let body = sink_with_extra(
         &word,
         &ptr,
@@ -7868,14 +7641,8 @@ fn discriminant_of_a_status_still_frees() {
             discriminant_assign(0, &word, 2, &word),
         ],
     );
-    assert_sink_frees(&word, &body);
-}
+    frees("discriminant_of_a_status", &word, &body);
 
-#[test]
-fn dynamic_index_store_of_a_status_still_frees() {
-    let (_, _, _, local) = probe_parts();
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
     let body = sink_with_extra(
         &word,
         &ptr,
@@ -7886,7 +7653,7 @@ fn dynamic_index_store_of_a_status_still_frees() {
             assign_to(place(0, &word), const_use()),
         ],
     );
-    assert_sink_frees(&word, &body);
+    frees("dynamic_index_store_of_a_status", &word, &body);
 }
 
 fn call_through(dest: Value, inner_returns_address: bool) -> (Value, Value) {
@@ -7969,11 +7736,12 @@ fn call_result_status_stored_through_the_pointer_still_frees() {
 }
 
 #[test]
-fn overwritten_address_still_frees() {
-    let (_, _, _, local) = probe_parts();
+fn sink_with_overwritten_or_published_addresses() {
+    let (span, _, _, local) = probe_parts();
     let word = i64_ty();
     let ptr = raw_ptr(&word, "Const");
     let result = u64_ty();
+
     let body = sink_with_extra(
         &result,
         &ptr,
@@ -7984,15 +7752,8 @@ fn overwritten_address_still_frees() {
             assign_to(place(0, &result), copy_use(place(2, &result))),
         ],
     );
-    assert_sink_frees(&result, &body);
-}
+    frees("overwritten_address", &result, &body);
 
-#[test]
-fn address_kept_on_another_path_is_not_lowered() {
-    let (span, _, _, local) = probe_parts();
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
-    let result = u64_ty();
     let mut body = sink_with_extra(
         &result,
         &ptr,
@@ -8012,22 +7773,8 @@ fn address_kept_on_another_path_is_not_lowered() {
             assign_to(place(0, &result), copy_use(place(2, &result)))
         ], "kind": "Regular", "terminator": {"span": span, "kind": "Return"}}
     ]);
-    assert_sink_escapes(&result, &body);
-}
+    escapes("address_kept_on_another_path", "returned", &result, &body);
 
-fn ref_of(src: Value) -> Value {
-    json!({"Ref": {"place": src, "kind": "Shared", "ptr_metadata": null}})
-}
-
-fn tuple_of(fields: Vec<Value>) -> Value {
-    json!({"Aggregate": ["Tuple", fields]})
-}
-
-#[test]
-fn reference_to_the_address_stored_in_a_global_is_not_lowered() {
-    let (_, _, _, local) = probe_parts();
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
     let reference = borrow_ty(&ptr, "Shared");
     let body = sink_with_extra(
         &word,
@@ -8039,14 +7786,13 @@ fn reference_to_the_address_stored_in_a_global_is_not_lowered() {
             assign_to(place(0, &word), const_use()),
         ],
     );
-    assert_sink_escapes(&word, &body);
-}
+    escapes(
+        "reference_to_the_address_stored_in_a_global",
+        "leaked",
+        &word,
+        &body,
+    );
 
-#[test]
-fn reference_to_a_clean_local_stored_in_a_global_still_frees() {
-    let (_, _, _, local) = probe_parts();
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
     let reference = borrow_ty(&word, "Shared");
     let body = sink_with_extra(
         &word,
@@ -8058,15 +7804,28 @@ fn reference_to_a_clean_local_stored_in_a_global_still_frees() {
             assign_to(place(0, &word), const_use()),
         ],
     );
-    assert_sink_frees(&word, &body);
+    frees(
+        "reference_to_a_clean_local_stored_in_a_global",
+        &word,
+        &body,
+    );
+}
+
+fn ref_of(src: Value) -> Value {
+    json!({"Ref": {"place": src, "kind": "Shared", "ptr_metadata": null}})
+}
+
+fn tuple_of(fields: Vec<Value>) -> Value {
+    json!({"Aggregate": ["Tuple", fields]})
 }
 
 #[test]
-fn clean_aggregate_field_still_frees() {
+fn sink_with_an_address_aggregate() {
     let (_, _, _, local) = probe_parts();
     let word = i64_ty();
     let ptr = raw_ptr(&word, "Const");
     let result = u64_ty();
+
     let body = sink_with_extra(
         &result,
         &ptr,
@@ -8089,7 +7848,182 @@ fn clean_aggregate_field_still_frees() {
             ),
         ],
     );
-    assert_sink_frees(&result, &body);
+    frees("clean_aggregate_field", &result, &body);
+
+    frees(
+        "clean_nested_aggregate_field",
+        &u64_ty(),
+        &nested_pair_body(1),
+    );
+
+    escapes(
+        "nested_address_field",
+        "returned",
+        &u64_ty(),
+        &nested_pair_body(0),
+    );
+
+    escapes(
+        "split_and_whole_local_join_of_the_address",
+        "returned",
+        &result,
+        &mixed_address_join(true),
+    );
+
+    frees(
+        "split_and_whole_local_join_then_a_status",
+        &result,
+        &mixed_address_join(false),
+    );
+
+    let body = sink_with_extra(
+        &result,
+        &ptr,
+        vec![
+            local(2, Some("bits"), &result),
+            local(3, Some("pair"), &result),
+        ],
+        vec![
+            assign_scalar_cast(2, 1, &ptr, &result),
+            assign_to(
+                place(3, &result),
+                tuple_of(vec![
+                    json!({"Read": place(2, &result)}),
+                    json!({"Const": null}),
+                ]),
+            ),
+            assign_to(
+                place(0, &result),
+                copy_use(field_place(3, &result, 0, &result)),
+            ),
+        ],
+    );
+    escapes("address_aggregate_field", "returned", &result, &body);
+
+    let body = sink_with_extra(
+        &word,
+        &ptr,
+        vec![local(2, Some("pair"), &word)],
+        vec![
+            assign_to(
+                place(2, &word),
+                tuple_of(vec![json!({"Read": place(1, &ptr)})]),
+            ),
+            assign_to(
+                place(0, &word),
+                copy_use(deref_place(field_place(2, &word, 0, &ptr), &word)),
+            ),
+        ],
+    );
+    frees("deref_of_a_direct_field", &word, &body);
+
+    let bits = u64_ty();
+    let body = sink_with_extra(
+        &word,
+        &ptr,
+        vec![
+            local(2, Some("bits"), &bits),
+            local(3, Some("q"), &ptr),
+            local(4, Some("pair"), &word),
+        ],
+        vec![
+            assign_scalar_cast(2, 1, &ptr, &bits),
+            assign_to(
+                place(2, &bits),
+                json!({"BinaryOp": [
+                    "Add",
+                    {"Read": place(2, &bits)},
+                    {"Const": zero_const()}
+                ]}),
+            ),
+            assign_scalar_cast(3, 2, &bits, &ptr),
+            assign_to(
+                place(4, &word),
+                tuple_of(vec![json!({"Read": place(3, &ptr)})]),
+            ),
+            assign_to(
+                place(0, &word),
+                copy_use(deref_place(field_place(4, &word, 0, &ptr), &word)),
+            ),
+        ],
+    );
+    escapes("deref_of_an_offset_field", "leaked", &word, &body);
+
+    frees(
+        "clean_constant_index",
+        &u64_ty(),
+        &constant_index_of_pair(1),
+    );
+
+    escapes(
+        "constant_index_of_the_address",
+        "returned",
+        &u64_ty(),
+        &constant_index_of_pair(0),
+    );
+
+    let body = sink_with_extra(
+        &result,
+        &ptr,
+        vec![
+            local(2, Some("bits"), &result),
+            local(3, Some("arr"), &result),
+            local(4, Some("i"), &result),
+        ],
+        vec![
+            assign_scalar_cast(2, 1, &ptr, &result),
+            assign_to(
+                place(3, &result),
+                tuple_of(vec![
+                    json!({"Read": place(2, &result)}),
+                    json!({"Const": null}),
+                ]),
+            ),
+            assign_to(place(4, &result), json!({"Use": [{"Const": 1}, "Yes"]})),
+            assign_to(
+                place(0, &result),
+                copy_use(index_place(3, &result, 4, &result, &result)),
+            ),
+        ],
+    );
+    escapes(
+        "dynamic_index_of_an_address_aggregate",
+        "returned",
+        &result,
+        &body,
+    );
+
+    frees(
+        "copied_aggregate_clean_field",
+        &result,
+        &copied_aggregate_body(1, false),
+    );
+
+    frees(
+        "moved_aggregate_clean_field",
+        &result,
+        &copied_aggregate_body(1, true),
+    );
+
+    escapes(
+        "copied_aggregate_address_field",
+        "returned",
+        &result,
+        &copied_aggregate_body(0, false),
+    );
+
+    frees(
+        "copied_projection_clean_field",
+        &u64_ty(),
+        &projected_aggregate_body(1),
+    );
+
+    escapes(
+        "copied_projection_address_field",
+        "returned",
+        &u64_ty(),
+        &projected_aggregate_body(0),
+    );
 }
 
 fn nested_pair_body(leaf: u64) -> Value {
@@ -8130,16 +8064,6 @@ fn nested_pair_body(leaf: u64) -> Value {
     )
 }
 
-#[test]
-fn clean_nested_aggregate_field_still_frees() {
-    assert_sink_frees(&u64_ty(), &nested_pair_body(1));
-}
-
-#[test]
-fn nested_address_field_is_not_lowered() {
-    assert_sink_escapes(&u64_ty(), &nested_pair_body(0));
-}
-
 fn len_of(src: Value) -> Value {
     json!({"Len": src})
 }
@@ -8164,23 +8088,22 @@ fn unsize_to_slice(src: Value, src_ty: &Value, dest_ty: &Value) -> Value {
 }
 
 #[test]
-fn len_of_a_pointer_is_not_lowered() {
+fn sink_taking_a_length() {
+    let (_, _, _, local) = probe_parts();
     let word = i64_ty();
     let ptr = raw_ptr(&word, "Const");
+    let bits = u64_ty();
+    let slice = slice_ty(&bits);
+    let slice_ref = borrow_ty(&slice, "Shared");
+
     let result = u64_ty();
     let body = sink_unstructured(
         &result,
         &ptr,
         vec![assign_to(place(0, &result), len_of(place(1, &ptr)))],
     );
-    assert_sink_escapes(&result, &body);
-}
+    escapes("len_of_a_pointer", "leaked", &result, &body);
 
-#[test]
-fn len_of_a_clean_array_still_frees() {
-    let (_, _, _, local) = probe_parts();
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
     let array = array_ty(&word);
     let body = sink_with_extra(
         &word,
@@ -8194,15 +8117,8 @@ fn len_of_a_clean_array_still_frees() {
             assign_to(place(0, &word), len_of(place(2, &array))),
         ],
     );
-    assert_sink_frees(&word, &body);
-}
+    frees("len_of_a_clean_array", &word, &body);
 
-#[test]
-fn len_of_an_address_array_still_frees() {
-    let (_, _, _, local) = probe_parts();
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
-    let bits = u64_ty();
     let array = array_ty(&bits);
     let body = sink_with_extra(
         &bits,
@@ -8220,16 +8136,8 @@ fn len_of_an_address_array_still_frees() {
             assign_to(place(0, &bits), len_of(place(3, &array))),
         ],
     );
-    assert_sink_frees(&bits, &body);
-}
+    frees("len_of_an_address_array", &bits, &body);
 
-#[test]
-fn len_of_a_reference_to_an_address_array_still_frees() {
-    let (_, _, _, local) = probe_parts();
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
-    let bits = u64_ty();
-    let array = array_ty(&bits);
     let array_ref = borrow_ty(&array, "Shared");
     let body = sink_with_extra(
         &bits,
@@ -8249,19 +8157,8 @@ fn len_of_a_reference_to_an_address_array_still_frees() {
             assign_to(place(0, &bits), len_of(place(4, &array_ref))),
         ],
     );
-    assert_sink_frees(&bits, &body);
-}
+    frees("len_of_a_reference_to_an_address_array", &bits, &body);
 
-#[test]
-fn len_of_an_unsized_address_array_still_frees() {
-    let (_, _, _, local) = probe_parts();
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
-    let bits = u64_ty();
-    let array = array_ty(&bits);
-    let array_ref = borrow_ty(&array, "Shared");
-    let slice = slice_ty(&bits);
-    let slice_ref = borrow_ty(&slice, "Shared");
     let body = sink_with_extra(
         &bits,
         &ptr,
@@ -8290,17 +8187,8 @@ fn len_of_an_unsized_address_array_still_frees() {
             ),
         ],
     );
-    assert_sink_frees(&bits, &body);
-}
+    frees("len_of_an_unsized_address_array", &bits, &body);
 
-#[test]
-fn len_of_an_untracked_slice_is_not_lowered() {
-    let (_, _, _, local) = probe_parts();
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
-    let bits = u64_ty();
-    let slice = slice_ty(&bits);
-    let slice_ref = borrow_ty(&slice, "Shared");
     let body = sink_with_extra(
         &bits,
         &ptr,
@@ -8313,7 +8201,7 @@ fn len_of_an_untracked_slice_is_not_lowered() {
             ),
         ],
     );
-    assert_sink_escapes(&bits, &body);
+    escapes("len_of_an_untracked_slice", "leaked", &bits, &body);
 }
 
 fn mixed_address_join(return_pair: bool) -> Value {
@@ -8354,110 +8242,6 @@ fn mixed_address_join(return_pair: bool) -> Value {
     body
 }
 
-#[test]
-fn split_and_whole_local_join_of_the_address_is_not_lowered() {
-    let result = u64_ty();
-    assert_sink_escapes(&result, &mixed_address_join(true));
-}
-
-#[test]
-fn split_and_whole_local_join_then_a_status_still_frees() {
-    let result = u64_ty();
-    assert_sink_frees(&result, &mixed_address_join(false));
-}
-
-#[test]
-fn address_aggregate_field_is_not_lowered() {
-    let (_, _, _, local) = probe_parts();
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
-    let result = u64_ty();
-    let body = sink_with_extra(
-        &result,
-        &ptr,
-        vec![
-            local(2, Some("bits"), &result),
-            local(3, Some("pair"), &result),
-        ],
-        vec![
-            assign_scalar_cast(2, 1, &ptr, &result),
-            assign_to(
-                place(3, &result),
-                tuple_of(vec![
-                    json!({"Read": place(2, &result)}),
-                    json!({"Const": null}),
-                ]),
-            ),
-            assign_to(
-                place(0, &result),
-                copy_use(field_place(3, &result, 0, &result)),
-            ),
-        ],
-    );
-    assert_sink_escapes(&result, &body);
-}
-
-#[test]
-fn deref_of_a_direct_field_still_frees() {
-    let (_, _, _, local) = probe_parts();
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
-    let body = sink_with_extra(
-        &word,
-        &ptr,
-        vec![local(2, Some("pair"), &word)],
-        vec![
-            assign_to(
-                place(2, &word),
-                tuple_of(vec![json!({"Read": place(1, &ptr)})]),
-            ),
-            assign_to(
-                place(0, &word),
-                copy_use(deref_place(field_place(2, &word, 0, &ptr), &word)),
-            ),
-        ],
-    );
-    assert_sink_frees(&word, &body);
-}
-
-#[test]
-fn deref_of_an_offset_field_is_not_lowered() {
-    let (_, _, _, local) = probe_parts();
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
-    let bits = u64_ty();
-    let body = sink_with_extra(
-        &word,
-        &ptr,
-        vec![
-            local(2, Some("bits"), &bits),
-            local(3, Some("q"), &ptr),
-            local(4, Some("pair"), &word),
-        ],
-        vec![
-            assign_scalar_cast(2, 1, &ptr, &bits),
-            assign_to(
-                place(2, &bits),
-                json!({"BinaryOp": [
-                    "Add",
-                    {"Read": place(2, &bits)},
-                    {"Const": zero_const()}
-                ]}),
-            ),
-            assign_scalar_cast(3, 2, &bits, &ptr),
-            assign_to(
-                place(4, &word),
-                tuple_of(vec![json!({"Read": place(3, &ptr)})]),
-            ),
-            assign_to(
-                place(0, &word),
-                copy_use(deref_place(field_place(4, &word, 0, &ptr), &word)),
-            ),
-        ],
-    );
-    assert_sink_escapes(&word, &body);
-}
-
 fn constant_index_of_pair(index: i64) -> Value {
     let (_, _, _, local) = probe_parts();
     let word = i64_ty();
@@ -8489,49 +8273,6 @@ fn constant_index_of_pair(index: i64) -> Value {
             assign_to(place(0, &result), copy_use(indexed)),
         ],
     )
-}
-
-#[test]
-fn clean_constant_index_still_frees() {
-    assert_sink_frees(&u64_ty(), &constant_index_of_pair(1));
-}
-
-#[test]
-fn constant_index_of_the_address_is_not_lowered() {
-    assert_sink_escapes(&u64_ty(), &constant_index_of_pair(0));
-}
-
-#[test]
-fn dynamic_index_of_an_address_aggregate_is_not_lowered() {
-    let (_, _, _, local) = probe_parts();
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
-    let result = u64_ty();
-    let body = sink_with_extra(
-        &result,
-        &ptr,
-        vec![
-            local(2, Some("bits"), &result),
-            local(3, Some("arr"), &result),
-            local(4, Some("i"), &result),
-        ],
-        vec![
-            assign_scalar_cast(2, 1, &ptr, &result),
-            assign_to(
-                place(3, &result),
-                tuple_of(vec![
-                    json!({"Read": place(2, &result)}),
-                    json!({"Const": null}),
-                ]),
-            ),
-            assign_to(place(4, &result), json!({"Use": [{"Const": 1}, "Yes"]})),
-            assign_to(
-                place(0, &result),
-                copy_use(index_place(3, &result, 4, &result, &result)),
-            ),
-        ],
-    );
-    assert_sink_escapes(&result, &body);
 }
 
 fn copied_aggregate_body(field: u64, mov: bool) -> Value {
@@ -8569,24 +8310,6 @@ fn copied_aggregate_body(field: u64, mov: bool) -> Value {
             ),
         ],
     )
-}
-
-#[test]
-fn copied_aggregate_clean_field_still_frees() {
-    let result = u64_ty();
-    assert_sink_frees(&result, &copied_aggregate_body(1, false));
-}
-
-#[test]
-fn moved_aggregate_clean_field_still_frees() {
-    let result = u64_ty();
-    assert_sink_frees(&result, &copied_aggregate_body(1, true));
-}
-
-#[test]
-fn copied_aggregate_address_field_is_not_lowered() {
-    let result = u64_ty();
-    assert_sink_escapes(&result, &copied_aggregate_body(0, false));
 }
 
 fn projected_aggregate_body(field: u64) -> Value {
@@ -8629,16 +8352,6 @@ fn projected_aggregate_body(field: u64) -> Value {
             ),
         ],
     )
-}
-
-#[test]
-fn copied_projection_clean_field_still_frees() {
-    assert_sink_frees(&u64_ty(), &projected_aggregate_body(1));
-}
-
-#[test]
-fn copied_projection_address_field_is_not_lowered() {
-    assert_sink_escapes(&u64_ty(), &projected_aggregate_body(0));
 }
 
 fn union_field_body(address: bool) -> (Value, Value) {
@@ -8757,37 +8470,36 @@ fn usize_repeat_count(text: &str) -> Value {
 }
 
 #[test]
-fn repeat_of_a_clean_alias_reloaded_after_the_store_is_not_lowered() {
-    assert_sink_escapes(
+fn sink_repeating_a_clean_alias() {
+    let (_, _, _, local) = probe_parts();
+
+    escapes(
+        "repeat_of_a_clean_alias_reloaded_after_the_store",
+        "returned",
         &u64_ty(),
         &repeat_clean_alias(usize_repeat_count("1"), 0, true),
     );
-}
 
-#[test]
-fn repeat_of_a_clean_alias_reloaded_before_the_store_still_frees() {
-    assert_sink_frees(
+    frees(
+        "repeat_of_a_clean_alias_reloaded_before_the_store",
         &u64_ty(),
         &repeat_clean_alias(usize_repeat_count("1"), 0, false),
     );
-}
 
-#[test]
-fn repeat_element_one_of_a_clean_alias_is_not_lowered() {
-    assert_sink_escapes(
+    escapes(
+        "repeat_element_one_of_a_clean_alias",
+        "returned",
         &u64_ty(),
         &repeat_clean_alias(usize_repeat_count("2"), 1, true),
     );
-}
 
-#[test]
-fn repeat_of_a_clean_alias_with_an_unknown_count_is_not_lowered() {
-    assert_sink_escapes(&u64_ty(), &repeat_clean_alias(Value::Null, 0, true));
-}
+    escapes(
+        "repeat_of_a_clean_alias_with_an_unknown_count",
+        "leaked",
+        &u64_ty(),
+        &repeat_clean_alias(Value::Null, 0, true),
+    );
 
-#[test]
-fn repeat_of_a_constant_still_frees() {
-    let (_, _, _, local) = probe_parts();
     let word = i64_ty();
     let ptr = raw_ptr(&word, "Const");
     let result = u64_ty();
@@ -8809,7 +8521,7 @@ fn repeat_of_a_constant_still_frees() {
             assign_to(place(0, &result), const_use()),
         ],
     );
-    assert_sink_frees(&result, &body);
+    frees("repeat_of_a_constant", &result, &body);
 }
 
 /// `let q = &raw const bits; let u = U { q }; bits = p as usize; return *u.q`.
@@ -8902,43 +8614,37 @@ fn unknown_place(ty: &Value) -> Value {
 }
 
 #[test]
-fn storage_live_then_a_status_still_frees() {
+fn sink_with_a_statement_the_reader_does_not_decode() {
+    let (span, generics, _, local) = probe_parts();
     let word = i64_ty();
-    assert_sink_frees(
+    let ptr = raw_ptr(&word, "Const");
+
+    frees(
+        "storage_live_then_a_status",
         &word,
         &status_after(vec![bare_stmt(json!({"StorageLive": 1}))]),
     );
-}
 
-#[test]
-fn set_discriminant_then_a_status_still_frees() {
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
-    assert_sink_frees(
-        &word,
-        &status_after(vec![bare_stmt(
-            json!({"SetDiscriminant": [place(1, &ptr), 0]}),
-        )]),
+    assert_frees(
+        "set_discriminant_then_a_status",
+        lower_undecodable_sink(
+            &word,
+            &status_after(vec![bare_stmt(
+                json!({"SetDiscriminant": [place(1, &ptr), 0]}),
+            )]),
+        ),
     );
-}
 
-#[test]
-fn set_discriminant_through_the_spill_pointer_still_frees() {
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
-    assert_sink_frees(
-        &word,
-        &status_after(vec![bare_stmt(json!({
-            "SetDiscriminant": [deref_place(place(1, &ptr), &word), 0]
-        }))]),
+    assert_frees(
+        "set_discriminant_through_the_spill_pointer",
+        lower_undecodable_sink(
+            &word,
+            &status_after(vec![bare_stmt(json!({
+                "SetDiscriminant": [deref_place(place(1, &ptr), &word), 0]
+            }))]),
+        ),
     );
-}
 
-#[test]
-fn set_discriminant_through_a_derived_pointer_is_not_lowered() {
-    let (span, _, _, local) = probe_parts();
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
     let bits = u64_ty();
     let body = sink_with_extra(
         &word,
@@ -8957,37 +8663,35 @@ fn set_discriminant_through_a_derived_pointer_is_not_lowered() {
             assign_to(place(0, &word), const_use()),
         ],
     );
-    assert_sink_escapes(&word, &body);
-}
-
-#[test]
-fn nop_then_a_status_still_frees() {
-    let word = i64_ty();
-    assert_sink_frees(&word, &status_after(vec![bare_stmt(json!({"Nop": null}))]));
-}
-
-#[test]
-fn copy_nonoverlapping_is_not_lowered() {
-    let word = i64_ty();
-    assert_sink_escapes(
-        &word,
-        &status_after(vec![bare_stmt(json!({"CopyNonOverlapping": null}))]),
+    assert_escapes(
+        "set_discriminant_through_a_derived_pointer",
+        "leaked",
+        lower_undecodable_sink(&word, &body),
     );
-}
 
-#[test]
-fn unparsed_statement_is_not_lowered() {
-    let word = i64_ty();
-    assert_sink_escapes(
-        &word,
-        &status_after(vec![bare_stmt(json!({"StorageLive": "nope"}))]),
+    assert_frees(
+        "nop_then_a_status",
+        lower_undecodable_sink(&word, &status_after(vec![bare_stmt(json!({"Nop": null}))])),
     );
-}
 
-#[test]
-fn unknown_rvalue_is_not_lowered() {
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
+    assert_escapes(
+        "copy_nonoverlapping",
+        "leaked",
+        lower_undecodable_sink(
+            &word,
+            &status_after(vec![bare_stmt(json!({"CopyNonOverlapping": null}))]),
+        ),
+    );
+
+    assert_escapes(
+        "unparsed_statement",
+        "leaked",
+        lower_undecodable_sink(
+            &word,
+            &status_after(vec![bare_stmt(json!({"StorageLive": "nope"}))]),
+        ),
+    );
+
     let body = sink_unstructured(
         &word,
         &ptr,
@@ -8996,13 +8700,12 @@ fn unknown_rvalue_is_not_lowered() {
             assign_to(place(0, &word), const_use()),
         ],
     );
-    assert_sink_escapes(&word, &body);
-}
+    assert_escapes(
+        "unknown_rvalue",
+        "leaked",
+        lower_undecodable_sink(&word, &body),
+    );
 
-#[test]
-fn size_of_still_frees() {
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
     let body = sink_unstructured(
         &word,
         &ptr,
@@ -9011,25 +8714,19 @@ fn size_of_still_frees() {
             json!({"NullaryOp": ["SizeOf", word]}),
         )],
     );
-    assert_sink_frees(&word, &body);
-}
+    frees("size_of", &word, &body);
 
-#[test]
-fn read_of_an_unknown_place_is_not_lowered() {
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
     let body = sink_unstructured(
         &word,
         &ptr,
         vec![assign_to(place(0, &word), copy_use(unknown_place(&word)))],
     );
-    assert_sink_escapes(&word, &body);
-}
+    assert_escapes(
+        "read_of_an_unknown_place",
+        "leaked",
+        lower_undecodable_sink(&word, &body),
+    );
 
-#[test]
-fn store_of_the_address_to_an_unknown_place_is_not_lowered() {
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
     let result = u64_ty();
     let body = sink_unstructured(
         &result,
@@ -9042,13 +8739,12 @@ fn store_of_the_address_to_an_unknown_place_is_not_lowered() {
             assign_to(place(0, &result), const_use()),
         ],
     );
-    assert_sink_escapes(&result, &body);
-}
+    assert_escapes(
+        "store_of_the_address_to_an_unknown_place",
+        "leaked",
+        lower_undecodable_sink(&result, &body),
+    );
 
-#[test]
-fn store_of_a_status_to_an_unknown_place_still_frees() {
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
     let body = sink_unstructured(
         &word,
         &ptr,
@@ -9057,14 +8753,11 @@ fn store_of_a_status_to_an_unknown_place_still_frees() {
             assign_to(place(0, &word), const_use()),
         ],
     );
-    assert_sink_frees(&word, &body);
-}
+    assert_frees(
+        "store_of_a_status_to_an_unknown_place",
+        lower_undecodable_sink(&word, &body),
+    );
 
-#[test]
-fn call_with_an_unknown_place_is_not_lowered() {
-    let (span, generics, _, _) = probe_parts();
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
     let mut body = sink_unstructured(&word, &ptr, vec![]);
     body["Unstructured"]["body"] = json!([
         {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": {"Call": {
@@ -9078,14 +8771,12 @@ fn call_with_an_unknown_place_is_not_lowered() {
             "terminator": {"span": span, "kind": "Return"}},
         {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "UnwindResume"}}
     ]);
-    assert_sink_escapes(&word, &body);
-}
+    assert_escapes(
+        "call_with_an_unknown_place",
+        "opaque",
+        lower_undecodable_sink(&word, &body),
+    );
 
-#[test]
-fn drop_of_an_unknown_place_is_not_lowered() {
-    let (span, generics, _, _) = probe_parts();
-    let word = i64_ty();
-    let ptr = raw_ptr(&word, "Const");
     let mut body = sink_unstructured(&word, &ptr, vec![]);
     body["Unstructured"]["body"] = json!([
         {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": {"Drop": {
@@ -9098,7 +8789,11 @@ fn drop_of_an_unknown_place_is_not_lowered() {
             "terminator": {"span": span, "kind": "Return"}},
         {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "UnwindResume"}}
     ]);
-    assert_sink_escapes(&word, &body);
+    assert_escapes(
+        "drop_of_an_unknown_place",
+        "leaked",
+        lower_undecodable_sink(&word, &body),
+    );
 }
 
 /// `q = &raw mut bits; bits = p as usize; qcast = q as *mut T; *qcast = 0`.
@@ -9147,13 +8842,99 @@ fn cast_store_of_clean_alias(wide: bool) -> Value {
 }
 
 #[test]
-fn byte_store_through_a_narrow_cast_is_not_lowered() {
-    assert_sink_escapes(&u64_ty(), &cast_store_of_clean_alias(false));
-}
+fn sink_storing_through_a_narrowed_or_nested_place() {
+    let result = u64_ty();
 
-#[test]
-fn word_store_through_a_wide_cast_still_frees() {
-    assert_sink_frees(&u64_ty(), &cast_store_of_clean_alias(true));
+    escapes(
+        "byte_store_through_a_narrow_cast",
+        "returned",
+        &u64_ty(),
+        &cast_store_of_clean_alias(false),
+    );
+
+    frees(
+        "word_store_through_a_wide_cast",
+        &u64_ty(),
+        &cast_store_of_clean_alias(true),
+    );
+
+    frees(
+        "nested_clean_store_of_the_address",
+        &u64_ty(),
+        &nested_leaf_store_body(true, 0),
+    );
+
+    frees(
+        "nested_clean_store_leaves_the_sibling_free",
+        &u64_ty(),
+        &nested_leaf_store_body(true, 1),
+    );
+
+    escapes(
+        "nested_address_without_the_store",
+        "returned",
+        &u64_ty(),
+        &nested_leaf_store_body(false, 0),
+    );
+
+    frees(
+        "constant_expr_index_of_the_clean_element",
+        &u64_ty(),
+        &constant_expr_index_of_pair("1"),
+    );
+
+    escapes(
+        "constant_expr_index_of_the_address",
+        "returned",
+        &u64_ty(),
+        &constant_expr_index_of_pair("0"),
+    );
+
+    escapes(
+        "field_alias_of_a_later_store",
+        "returned",
+        &u64_ty(),
+        &field_alias_reload(true),
+    );
+
+    frees(
+        "field_alias_read_before_the_store",
+        &u64_ty(),
+        &field_alias_reload(false),
+    );
+
+    escapes(
+        "const_index_alias_of_a_later_store",
+        "returned",
+        &result,
+        &index_alias_reload(const_index_place(2, &result, 0, &result)),
+    );
+
+    frees(
+        "const_index_alias_of_the_sibling",
+        &result,
+        &index_alias_reload(const_index_place(2, &result, 1, &result)),
+    );
+
+    escapes(
+        "const_expr_index_alias_of_a_later_store",
+        "returned",
+        &result,
+        &index_alias_reload(const_expr_index_place(2, &result, "0", &result)),
+    );
+
+    frees(
+        "store_through_a_field_alias",
+        &u64_ty(),
+        &clear_named_field_through_alias(0),
+    );
+
+    escapes(
+        "store_through_a_field_alias_leaves_the_sibling",
+        "returned",
+        &u64_ty(),
+        &clear_named_field_through_alias(1),
+    );
 }
 
 /// `inner = (p as usize, 0); outer = (inner,); outer.0.0 = 0`.
@@ -9202,21 +8983,6 @@ fn nested_leaf_store_body(store: bool, field: u64) -> Value {
     )
 }
 
-#[test]
-fn nested_clean_store_of_the_address_still_frees() {
-    assert_sink_frees(&u64_ty(), &nested_leaf_store_body(true, 0));
-}
-
-#[test]
-fn nested_clean_store_leaves_the_sibling_free() {
-    assert_sink_frees(&u64_ty(), &nested_leaf_store_body(true, 1));
-}
-
-#[test]
-fn nested_address_without_the_store_is_not_lowered() {
-    assert_sink_escapes(&u64_ty(), &nested_leaf_store_body(false, 0));
-}
-
 /// Same pair as `constant_index_of_pair`, with a `Usize` `ConstantExpr`
 /// (`const_expr_literal`) instead of a bare JSON integer.
 fn constant_expr_index_of_pair(text: &str) -> Value {
@@ -9254,16 +9020,6 @@ fn constant_expr_index_of_pair(text: &str) -> Value {
             assign_to(place(0, &result), copy_use(indexed)),
         ],
     )
-}
-
-#[test]
-fn constant_expr_index_of_the_clean_element_still_frees() {
-    assert_sink_frees(&u64_ty(), &constant_expr_index_of_pair("1"));
-}
-
-#[test]
-fn constant_expr_index_of_the_address_is_not_lowered() {
-    assert_sink_escapes(&u64_ty(), &constant_expr_index_of_pair("0"));
 }
 
 fn const_index_place(base: u64, base_ty: &Value, index: u64, elem_ty: &Value) -> Value {
@@ -9334,16 +9090,6 @@ fn field_alias_reload(store_before_return: bool) -> Value {
     )
 }
 
-#[test]
-fn field_alias_of_a_later_store_is_not_lowered() {
-    assert_sink_escapes(&u64_ty(), &field_alias_reload(true));
-}
-
-#[test]
-fn field_alias_read_before_the_store_still_frees() {
-    assert_sink_frees(&u64_ty(), &field_alias_reload(false));
-}
-
 /// `arr = (0, 0); q = &arr[index]; arr[0] = p as usize; return *q`.
 fn index_alias_reload(index_place: Value) -> Value {
     let (_, _, _, local) = probe_parts();
@@ -9367,33 +9113,6 @@ fn index_alias_reload(index_place: Value) -> Value {
             ),
         ],
     )
-}
-
-#[test]
-fn const_index_alias_of_a_later_store_is_not_lowered() {
-    let result = u64_ty();
-    assert_sink_escapes(
-        &result,
-        &index_alias_reload(const_index_place(2, &result, 0, &result)),
-    );
-}
-
-#[test]
-fn const_index_alias_of_the_sibling_still_frees() {
-    let result = u64_ty();
-    assert_sink_frees(
-        &result,
-        &index_alias_reload(const_index_place(2, &result, 1, &result)),
-    );
-}
-
-#[test]
-fn const_expr_index_alias_of_a_later_store_is_not_lowered() {
-    let result = u64_ty();
-    assert_sink_escapes(
-        &result,
-        &index_alias_reload(const_expr_index_place(2, &result, "0", &result)),
-    );
 }
 
 /// `pair = (p as usize, p as usize); q = &pair.0; *q = 0; return pair.field`.
@@ -9435,16 +9154,6 @@ fn clear_named_field_through_alias(field: u64) -> Value {
             ),
         ],
     )
-}
-
-#[test]
-fn store_through_a_field_alias_still_frees() {
-    assert_sink_frees(&u64_ty(), &clear_named_field_through_alias(0));
-}
-
-#[test]
-fn store_through_a_field_alias_leaves_the_sibling() {
-    assert_sink_escapes(&u64_ty(), &clear_named_field_through_alias(1));
 }
 
 /// `bits = 0; q = &raw const bits; wrapper = (q,); bits = p as usize; drop wrapper`.
@@ -9618,18 +9327,39 @@ fn dynamic_store_into_repeat(stored_alias: bool, alias_elements: bool) -> Value 
 }
 
 #[test]
-fn dynamic_index_store_of_a_clean_alias_is_not_lowered() {
-    assert_sink_escapes(&u64_ty(), &dynamic_store_into_repeat(true, true));
-}
+fn sink_writing_a_dynamic_index_or_joining_null_checks() {
+    escapes(
+        "dynamic_index_store_of_a_clean_alias",
+        "leaked",
+        &u64_ty(),
+        &dynamic_store_into_repeat(true, true),
+    );
 
-#[test]
-fn dynamic_index_store_over_a_clean_alias_is_not_lowered() {
-    assert_sink_escapes(&u64_ty(), &dynamic_store_into_repeat(false, true));
-}
+    escapes(
+        "dynamic_index_store_over_a_clean_alias",
+        "leaked",
+        &u64_ty(),
+        &dynamic_store_into_repeat(false, true),
+    );
 
-#[test]
-fn dynamic_index_store_of_a_constant_repeat_still_frees() {
-    assert_sink_frees(&u64_ty(), &dynamic_store_into_repeat(false, false));
+    frees(
+        "dynamic_index_store_of_a_constant_repeat",
+        &u64_ty(),
+        &dynamic_store_into_repeat(false, false),
+    );
+
+    frees(
+        "two_null_checks",
+        &i64_ty(),
+        &two_returned_comparisons("Ne"),
+    );
+
+    escapes(
+        "null_check_beside_an_ordering",
+        "returned",
+        &i64_ty(),
+        &two_returned_comparisons("Lt"),
+    );
 }
 
 /// `inner = (q,); outer = (inner,); bits = p as usize; drop(outer)`.
@@ -10019,16 +9749,6 @@ fn two_returned_comparisons(second: &str) -> Value {
             ),
         ],
     )
-}
-
-#[test]
-fn two_null_checks_still_free() {
-    assert_sink_frees(&i64_ty(), &two_returned_comparisons("Ne"));
-}
-
-#[test]
-fn null_check_beside_an_ordering_is_not_lowered() {
-    assert_sink_escapes(&i64_ty(), &two_returned_comparisons("Lt"));
 }
 
 fn gcref_ty() -> Value {

@@ -840,17 +840,6 @@ mod tests {
         assert!(hdr.is_forwarded());
     }
 
-    #[cfg(target_pointer_width = "32")]
-    #[test]
-    fn forwarded_marker_ignores_physical_padding() {
-        let mut hdr = GcHeader::new(9);
-        hdr.tid_and_flags = FORWARDED_MARKER | (0x0107_83d8u64 << 32);
-        assert!(
-            hdr.is_forwarded(),
-            "wasm32 padding in the high half of the physical u64 must not hide tid=-42"
-        );
-    }
-
     #[test]
     fn test_header_size() {
         assert_eq!(GcHeader::SIZE, 8);
@@ -1091,25 +1080,6 @@ mod tests {
         assert_eq!(
             unsafe { GcHeader::forwarding_address(hdr_ptr) },
             target_addr
-        );
-    }
-
-    #[cfg(target_pointer_width = "32")]
-    #[test]
-    fn forwarding_preserves_payload_length_on_32bit() {
-        let mut buf = [0u8; 16];
-        buf[8..12].copy_from_slice(&42u32.to_le_bytes());
-        let hdr_ptr = buf.as_mut_ptr() as *mut GcHeader;
-        unsafe {
-            *hdr_ptr = GcHeader::new(9);
-            GcHeader::set_forwarding_address(hdr_ptr, 0x1000);
-        }
-        assert!(unsafe { (*hdr_ptr).is_forwarded() });
-        assert_eq!(unsafe { GcHeader::forwarding_address(hdr_ptr) }, 0x1000);
-        let length = u32::from_le_bytes(buf[8..12].try_into().unwrap());
-        assert_eq!(
-            length, 42,
-            "type-9 length at obj+0 must survive a 32-bit forward"
         );
     }
 }

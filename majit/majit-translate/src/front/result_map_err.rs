@@ -580,7 +580,13 @@ mod tests {
 
     #[test]
     fn malformed_exception_edges_leave_the_graph_unchanged() {
-        for defect in ["last_exception", "last_exc_value", "unthreaded", "rewrap"] {
+        for defect in [
+            "none",
+            "last_exception",
+            "last_exc_value",
+            "unthreaded",
+            "rewrap",
+        ] {
             let mut graph = FunctionGraph::new("map_err_invalid_exception");
             let entry = graph.startblock;
             let receiver = graph.push_op_var(entry, OpKind::ConstInt(1), true).unwrap();
@@ -611,6 +617,7 @@ mod tests {
             exceptional.last_exception = Some(LinkArg::Value(etype));
             exceptional.last_exc_value = Some(LinkArg::Value(evalue));
             match defect {
+                "none" => {}
                 "last_exception" => exceptional.last_exception = None,
                 "last_exc_value" => exceptional.last_exc_value = None,
                 "unthreaded" => exceptional
@@ -634,12 +641,10 @@ mod tests {
             let mut site = fixture_site(result);
             site.closure_env_is_trivially_dropless = true;
             let before = format!("{graph:?}");
-            assert_eq!(
-                rewire_result_map_err_sites(&mut graph, &[site]),
-                0,
-                "{defect}"
-            );
-            assert_eq!(format!("{graph:?}"), before, "{defect} mutated the graph");
+            let rewritten = rewire_result_map_err_sites(&mut graph, &[site]);
+            assert_eq!(rewritten, usize::from(defect == "none"), "{defect}");
+            let unchanged = format!("{graph:?}") == before;
+            assert_eq!(unchanged, defect != "none", "{defect}");
         }
     }
 

@@ -2334,28 +2334,33 @@ mod tests {
     /// Recording-time `NEW_ARRAY_CLEAR` allocates with `ArrayDescr.tid`
     /// when a collector is installed (`gc.py` `init_array_descr`).
     #[test]
+    #[cfg(not(target_arch = "wasm32"))]
     fn materialize_cleared_struct_gcarray_uses_the_published_tid() {
-        let _test_gil = crate::TestGilGuard::acquire();
-        type K = i64;
-        type V = pyre_object::PyObjectRef;
-        let items_base = std::mem::offset_of!(pyre_object::rordereddict::GcEntries<K, V>, items);
-        let item_size = std::mem::size_of::<pyre_object::rordereddict::Entry<K, V>>();
-        assert_eq!(items_base, pyre_object::TYPED_ITEMS_BLOCK_ITEMS_OFFSET);
-        if !majit_gc::gc_allocator_installed() {
-            assert!(
-                super::materialize_cleared_struct_gcarray(8, 1, item_size, items_base).is_none()
-            );
-            return;
+        const TID: u32 = 77;
+        fn dirty_block(tid: u32, size: usize) -> pyre_object::GCREF {
+            let block = majit_gc::header::alloc_varsize_with_gc_header_zeroed(size, tid);
+            unsafe { block.cast::<u8>().write_bytes(0xAA, size) };
+            block
         }
-        let published = pyre_object::rordereddict::i64_pyobject_entries_gc_type_id();
-        assert!(
-            !majit_ir::descr::array_tid_is_unresolved(published),
-            "host must have registered DICTENTRYARRAY before this test"
-        );
-        assert!(
-            super::materialize_cleared_struct_gcarray(8, published, item_size, items_base)
-                .is_some()
-        );
+        let _test_gil = crate::TestGilGuard::acquire();
+        crate::run_in_child(|| {
+            let items_base = pyre_object::TYPED_ITEMS_BLOCK_ITEMS_OFFSET;
+            let array = || super::materialize_cleared_struct_gcarray(8, TID, 24, items_base);
+            assert_eq!(array(), None, "no collector");
+            majit_gc::set_active_alloc_nursery_typed(Some(|_, _| unreachable!()));
+            let _hooks = pyre_object::gc_hook::hook_test_guard();
+            pyre_object::gc_hook::register_gc_alloc_stable_hook(dirty_block);
+            let block = array().expect("the stable allocator answers");
+            unsafe {
+                assert_eq!(
+                    (*majit_gc::header::header_of(block as usize)).type_id(),
+                    TID
+                );
+                assert_eq!((*block.cast::<pyre_object::GcTypedArray>()).len, 8);
+                let items = std::slice::from_raw_parts(block.add(items_base), 8 * 24);
+                assert!(items.iter().all(|byte| *byte == 0));
+            }
+        });
     }
 
     #[test]

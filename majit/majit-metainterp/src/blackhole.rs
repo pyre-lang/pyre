@@ -6677,8 +6677,8 @@ mod tests {
             assert_eq!(builder.op_rvmprof_code, 91);
         }
 
-        /// Every canonical `inline_call_*` byte must reach its handler in the
-        /// production builder.
+        /// These canonical bytes must reach their handlers in the production
+        /// builder: a guard failure can resume forward through any of them.
         ///
         /// `wire_handler` resolves an opname through `_insns` and returns
         /// `false` for a key `setup_insns` never registered; both call sites
@@ -6689,7 +6689,7 @@ mod tests {
         /// `dispatch_step`'s unwired panic instead. `unwired_opnames()` cannot
         /// catch that — an absent key has no table slot to be a placeholder in.
         #[test]
-        fn production_bh_builder_wires_every_canonical_inline_call_byte() {
+        fn production_bh_builder_wires_emitted_canonical_bytes() {
             let _test_gil = crate::test_gil();
             use majit_jitcode::insns;
             let builder = super::build_inline_call_only_bh_builder(&[(
@@ -6708,76 +6708,49 @@ mod tests {
                 ("inline_call_irf_r/dIRF>r", insns::BC_INLINE_CALL_IRF_R),
                 ("inline_call_irf_f/dIRF>f", insns::BC_INLINE_CALL_IRF_F),
                 ("inline_call_irf_v/dIRF", insns::BC_INLINE_CALL_IRF_V),
+                ("cast_int_to_float/i>f", insns::BC_CAST_INT_TO_FLOAT),
+                ("cast_float_to_int/f>i", insns::BC_CAST_FLOAT_TO_INT),
+                (
+                    "cast_float_to_singlefloat/f>i",
+                    insns::BC_CAST_FLOAT_TO_SINGLEFLOAT,
+                ),
+                (
+                    "cast_singlefloat_to_float/i>f",
+                    insns::BC_CAST_SINGLEFLOAT_TO_FLOAT,
+                ),
+                (
+                    "getinteriorfield_gc_i/rid>i",
+                    insns::BC_GETINTERIORFIELD_GC_I,
+                ),
+                (
+                    "getinteriorfield_gc_r/rid>r",
+                    insns::BC_GETINTERIORFIELD_GC_R,
+                ),
+                (
+                    "getinteriorfield_gc_f/rid>f",
+                    insns::BC_GETINTERIORFIELD_GC_F,
+                ),
+                ("float_lt/ff>i", insns::BC_FLOAT_LT),
+                ("float_le/ff>i", insns::BC_FLOAT_LE),
+                ("float_eq/ff>i", insns::BC_FLOAT_EQ),
+                ("float_ne/ff>i", insns::BC_FLOAT_NE),
+                ("float_gt/ff>i", insns::BC_FLOAT_GT),
+                ("float_ge/ff>i", insns::BC_FLOAT_GE),
+                ("raw_load_f/iid>f", insns::BC_RAW_LOAD_F),
+                ("getfield_raw_i/id>i", insns::BC_GETFIELD_RAW_I),
+                ("setfield_raw_i/iid", insns::BC_SETFIELD_RAW_I),
+                ("getarrayitem_raw_i/iid>i", insns::BC_GETARRAYITEM_RAW_I),
+                ("cast_ptr_to_int/r>i", insns::BC_CAST_PTR_TO_INT),
+                ("cast_int_to_ptr/i>r", insns::BC_CAST_INT_TO_PTR),
+                (
+                    "conditional_call_ir_v/iiIRd",
+                    insns::BC_CONDITIONAL_CALL_IR_V,
+                ),
             ] {
                 let slot = builder.dispatch_table[byte as usize];
                 assert_ne!(
                     slot as usize, placeholder as usize,
                     "`{opname}` (byte {byte}) is unwired in the production builder",
-                );
-            }
-        }
-
-        /// `_truediv` emits `cast_int_to_float/i>f` for `float(x)`.  A
-        /// helper subwalk resume must dispatch it; `bhimpl_cast_int_to_float`
-        /// is already wired, only the curated byte was missing.
-        #[test]
-        fn production_bh_builder_wires_cast_int_to_float() {
-            let _test_gil = crate::test_gil();
-            let builder = super::build_inline_call_only_bh_builder(&[(
-                "recursive_call_v/iIRFIRF",
-                majit_jitcode::insns::BC_RECURSIVE_CALL_VOID,
-            )]);
-            let placeholder = super::unwired_handler_placeholder as super::BhOpcodeHandler;
-            let byte = majit_jitcode::insns::BC_CAST_INT_TO_FLOAT;
-            let slot = builder.dispatch_table[byte as usize];
-            assert_ne!(
-                slot as usize, placeholder as usize,
-                "`cast_int_to_float/i>f` (byte {byte}) is unwired in the production builder",
-            );
-        }
-
-        /// `random.gauss` contains a float-to-int conversion. A guard failure
-        /// can resume forward through that byte, so RPython
-        /// `blackhole.py setup_insns` must bind the already-ported
-        /// `bhimpl_cast_float_to_int` handler in the production builder.
-        #[test]
-        fn production_bh_builder_wires_cast_float_to_int() {
-            let _test_gil = crate::test_gil();
-            let builder = super::build_inline_call_only_bh_builder(&[(
-                "recursive_call_v/iIRFIRF",
-                majit_jitcode::insns::BC_RECURSIVE_CALL_VOID,
-            )]);
-            let placeholder = super::unwired_handler_placeholder as super::BhOpcodeHandler;
-            let byte = majit_jitcode::insns::BC_CAST_FLOAT_TO_INT;
-            let slot = builder.dispatch_table[byte as usize];
-            assert_ne!(
-                slot as usize, placeholder as usize,
-                "`cast_float_to_int/f>i` (byte {byte}) is unwired in the production builder",
-            );
-        }
-
-        #[test]
-        fn production_bh_builder_wires_singlefloat_casts() {
-            let _test_gil = crate::test_gil();
-            let builder = super::build_inline_call_only_bh_builder(&[(
-                "recursive_call_v/iIRFIRF",
-                majit_jitcode::insns::BC_RECURSIVE_CALL_VOID,
-            )]);
-            let placeholder = super::unwired_handler_placeholder as super::BhOpcodeHandler;
-            for (key, byte) in [
-                (
-                    "cast_float_to_singlefloat/f>i",
-                    majit_jitcode::insns::BC_CAST_FLOAT_TO_SINGLEFLOAT,
-                ),
-                (
-                    "cast_singlefloat_to_float/i>f",
-                    majit_jitcode::insns::BC_CAST_SINGLEFLOAT_TO_FLOAT,
-                ),
-            ] {
-                let slot = builder.dispatch_table[byte as usize];
-                assert_ne!(
-                    slot as usize, placeholder as usize,
-                    "`{key}` (byte {byte}) is unwired in the production builder",
                 );
             }
         }
@@ -6804,89 +6777,6 @@ mod tests {
                 assert_eq!(
                     slot as usize, placeholder as usize,
                     "byte {byte} is wired in the production builder",
-                );
-            }
-        }
-
-        /// Canonical `bhimpl_conditional_call_ir_v` stays wired after the
-        /// leftover `/P` adapter bytes were unpinned.
-        #[test]
-        fn production_bh_builder_wires_canonical_conditional_call() {
-            let _test_gil = crate::test_gil();
-            use majit_jitcode::insns;
-            let builder = super::build_inline_call_only_bh_builder(&[(
-                "recursive_call_v/iIRFIRF",
-                majit_jitcode::insns::BC_RECURSIVE_CALL_VOID,
-            )]);
-            let placeholder = super::unwired_handler_placeholder as super::BhOpcodeHandler;
-            let canonical = builder.dispatch_table[insns::BC_CONDITIONAL_CALL_IR_V as usize];
-            assert_ne!(
-                canonical as usize,
-                placeholder as usize,
-                "`conditional_call_ir_v/iiIRd` (byte {}) is unwired in the production builder",
-                insns::BC_CONDITIONAL_CALL_IR_V,
-            );
-        }
-
-        /// `cast_ptr_to_int` / `cast_int_to_ptr` are ordinary
-        /// `pyjitpl.py` `opimpl_*` unaries. A guard-failure resume that
-        /// lands on either byte must hit the already-wired `bhimpl_*`
-        /// handlers, including on even (aligned) pointer words.
-        #[test]
-        fn production_bh_builder_wires_cast_ptr_int() {
-            use majit_jitcode::insns;
-            // `BC_SETARRAYITEM_RAW_I` owns byte 34 (`#2322`). Sibling
-            // production-builder tests pass the reserved recursive-call
-            // void byte, which `build_inline_call_only_bh_builder` then
-            // re-inserts from `wellknown_bh_insns`.
-            let builder = super::build_inline_call_only_bh_builder(&[(
-                "recursive_call_v/iIRFIRF",
-                insns::BC_RECURSIVE_CALL_VOID,
-            )]);
-            let placeholder = super::unwired_handler_placeholder as super::BhOpcodeHandler;
-            for (opname, byte) in [
-                ("cast_ptr_to_int/r>i", insns::BC_CAST_PTR_TO_INT),
-                ("cast_int_to_ptr/i>r", insns::BC_CAST_INT_TO_PTR),
-            ] {
-                let slot = builder.dispatch_table[byte as usize];
-                assert_ne!(
-                    slot as usize, placeholder as usize,
-                    "`{opname}` (byte {byte}) is unwired in the production builder",
-                );
-            }
-        }
-
-        /// `complex` arithmetic reaches the three interior-field loads in
-        /// generated helper JitCodes.  They already have orthodox
-        /// `bhimpl_getinteriorfield_gc_*` handlers; the production builder must
-        /// register their emitted bytes so `setup_insns` can bind them.
-        #[test]
-        fn production_bh_builder_wires_every_interior_field_load() {
-            let _test_gil = crate::test_gil();
-            use majit_jitcode::insns;
-            let builder = super::build_inline_call_only_bh_builder(&[(
-                "recursive_call_v/iIRFIRF",
-                majit_jitcode::insns::BC_RECURSIVE_CALL_VOID,
-            )]);
-            let placeholder = super::unwired_handler_placeholder as super::BhOpcodeHandler;
-            for (opname, byte) in [
-                (
-                    "getinteriorfield_gc_i/rid>i",
-                    insns::BC_GETINTERIORFIELD_GC_I,
-                ),
-                (
-                    "getinteriorfield_gc_r/rid>r",
-                    insns::BC_GETINTERIORFIELD_GC_R,
-                ),
-                (
-                    "getinteriorfield_gc_f/rid>f",
-                    insns::BC_GETINTERIORFIELD_GC_F,
-                ),
-            ] {
-                let slot = builder.dispatch_table[byte as usize];
-                assert_ne!(
-                    slot as usize, placeholder as usize,
-                    "`{opname}` (byte {byte}) is unwired in the production builder",
                 );
             }
         }
@@ -8757,29 +8647,6 @@ mod tests {
         }
 
         #[test]
-        fn wire_bhimpl_handlers_wires_raw_int_base_access() {
-            let _test_gil = crate::test_gil();
-            // Int-bank field/array access is the raw family, not a
-            // getfield_gc/setfield_gc alias.
-            let mut insns: indexmap::IndexMap<String, u8> = indexmap::IndexMap::new();
-            insns.insert("getfield_raw_i/id>i".to_string(), 0u8);
-            insns.insert("setfield_raw_i/iid".to_string(), 1u8);
-            insns.insert("getarrayitem_raw_i/iid>i".to_string(), 2u8);
-
-            let mut builder = BlackholeInterpBuilder::new();
-            builder.setup_insns(&insns);
-            super::wire_bhimpl_handlers(&mut builder);
-
-            let placeholder = super::unwired_handler_placeholder as *const () as usize;
-            for slot in 0usize..=2 {
-                assert_ne!(
-                    builder.dispatch_table[slot] as *const () as usize, placeholder,
-                    "slot {slot} must be wired",
-                );
-            }
-        }
-
-        #[test]
         fn wire_bhimpl_handlers_rejects_vable_int_base_aliases() {
             let _test_gil = crate::test_gil();
             let mut insns: indexmap::IndexMap<String, u8> = indexmap::IndexMap::new();
@@ -8928,36 +8795,6 @@ mod tests {
                 "the canonical and extension opname tables must not acquire a handler gap; \
                  fix the emitting kind shape instead of wiring a non-orthodox alias",
             );
-        }
-
-        #[test]
-        fn inline_builder_wires_float_cmp_and_raw_load_f() {
-            let _test_gil = crate::test_gil();
-            // A dispatch arm materializing a float comparison as an int
-            // (`(a >= b) as i64`) emits `float_ge/ff>i` and siblings, and
-            // `majit_raw_load_f` emits `raw_load_f/iid>f`.  Both must be in
-            // the inline builder's insns map so `wire_handler` installs a
-            // real handler; a forward blackhole resume through an unwired
-            // byte panics at `dispatch_step`.
-            let builder = super::build_inline_call_only_bh_builder(&[(
-                "recursive_call_v/iIRFIRF",
-                majit_jitcode::insns::BC_RECURSIVE_CALL_VOID,
-            )]);
-            let placeholder = super::unwired_handler_placeholder as *const () as usize;
-            for byte in [
-                majit_jitcode::insns::BC_FLOAT_LT,
-                majit_jitcode::insns::BC_FLOAT_LE,
-                majit_jitcode::insns::BC_FLOAT_EQ,
-                majit_jitcode::insns::BC_FLOAT_NE,
-                majit_jitcode::insns::BC_FLOAT_GT,
-                majit_jitcode::insns::BC_FLOAT_GE,
-                majit_jitcode::insns::BC_RAW_LOAD_F,
-            ] {
-                assert_ne!(
-                    builder.dispatch_table[byte as usize] as *const () as usize, placeholder,
-                    "opcode byte {byte} must be wired in the inline blackhole builder",
-                );
-            }
         }
     }
 

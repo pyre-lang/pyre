@@ -1,5 +1,5 @@
 # pyre-check: selfcheck
-# pyre-check: selfcheck-compiles=f
+# pyre-check: selfcheck-compiles=f,bridge:f
 # A compiled loop must not keep using a lambda that a loop-carried local
 # no longer holds.  `f` peels the inner `for x in "ab"` loop while the
 # pair iterator still yields `(add, +)`, then a bridge unpacks `(sub, -)`

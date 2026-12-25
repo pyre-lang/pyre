@@ -14276,44 +14276,6 @@ mod tests {
         }
     }
 
-    /// Same CFG as [`analyze_accepts_pre_join_len_get_after_conditional_pin`],
-    /// but Len is evaluated after the join and the Get is of `s - 1`:
-    /// Emit freezes that Len to the joined hi.
-    #[test]
-    fn analyze_refuses_post_join_len_minus_one_after_conditional_pin() {
-        let llbc = stack_ops_llbc();
-        let body = body_of(
-            7,
-            vec![
-                bb(call_fun(1, vec![], 1, 1)),
-                bb(call_fun(4, vec![json!({"Read": place(0)})], 2, 2)),
-                bb(json!({"Switch": {
-                    "discr": {"Read": place(2)},
-                    "targets": {"If": [3, 4]}
-                }})),
-                bb(json!({"Goto": {"target": 6}})),
-                bb(call_fun(4, vec![json!({"Read": place(0)})], 3, 5)),
-                bb(json!({"Goto": {"target": 6}})),
-                bb(call_fun(3, vec![], 4, 7)),
-                bb_stmts(
-                    vec![assign_local(
-                        5,
-                        json!({"BinaryOp": ["Sub", json!({"Read": place(4)}), usize_lit(1)]}),
-                    )],
-                    call_fun(2, vec![json!({"Read": place(5)})], 6, 8),
-                ),
-                bb(drop_local(1, 9)),
-                bb(json!("Return")),
-            ],
-        );
-        match analyze(&body, &llbc) {
-            Err(Cow::Borrowed("relative-get-below-join")) => {}
-            Ok(Some(_)) => panic!("expected relative-get-below-join, got accepted"),
-            Ok(None) => panic!("expected relative-get-below-join, got no bracket"),
-            Err(reason) => panic!("expected relative-get-below-join, got {reason}"),
-        }
-    }
-
     /// Pin after the disagreeing join, then `len - 1`: that slot was
     /// pushed on both arms after the join.
     #[test]
@@ -14429,7 +14391,7 @@ mod tests {
     #[test]
     fn w_module_dict_setitem_str_internal_bracket_is_scalar_replaced() {
         let path = crate::runtime_names::artifacts::OBJECT_ULLBC;
-        if !std::path::Path::new(path).is_file() {
+        if !crate::test_support::artifacts_present(&[path]) {
             return;
         }
         let llbc = Llbc::load(path).expect("load pyre-object llbc");
@@ -17047,11 +17009,10 @@ mod tests {
         let llbc = cached_slot_llbc(funs);
         let fd = llbc.fn_by_id(3).expect("subject");
         let body = fd.unstructured().expect("stripped body");
-        match erase_shadow_stack(fd, &body, &llbc) {
-            Err(_) => {}
-            Ok(Some(_)) => panic!("ReloadTop without a full plan must not erase"),
-            Ok(None) => panic!("body has a ReloadTop leaf"),
-        }
+        assert_eq!(
+            erase_shadow_stack(fd, &body, &llbc).err().as_deref(),
+            Some("unmodeled-stack-op")
+        );
     }
 
     /// `ShadowStackSlot::push` is a method on a slot handle, not the

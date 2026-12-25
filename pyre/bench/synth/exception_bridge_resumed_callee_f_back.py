@@ -1,5 +1,5 @@
 # pyre-check: selfcheck
-# pyre-check: selfcheck-compiles=main
+# pyre-check: selfcheck-compiles=main,bridge:main
 # A bridge that resumes inside an inlined callee must keep running that callee
 # on the frame the parent trace entered.
 #

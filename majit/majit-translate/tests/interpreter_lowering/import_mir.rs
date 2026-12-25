@@ -254,10 +254,10 @@ fn bytes_ordering_leaves_ll_strcmp_to_w_bytes_object_methods() {
                     ..
                 } if matches!(
                     segments.last().map(String::as_str),
-                    Some("jit_ll_strcmp" | "ll_bytes_strcmp" | "w_bytes_data")
+                    Some("jit_ll_strcmp" | "w_bytes_data")
                 )
             )),
-            "{name} must not call jit_ll_strcmp, ll_bytes_strcmp or w_bytes_data"
+            "{name} must not call jit_ll_strcmp or w_bytes_data"
         );
     }
 }

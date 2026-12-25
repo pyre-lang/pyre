@@ -3525,7 +3525,11 @@ mod tests {
                 "body": body
             })
         };
-        let unstructured = json!({"Unstructured": null});
+        let unstructured = json!({"Unstructured": {
+            "span": {"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}},
+            "locals": {"arg_count": 0, "locals": []},
+            "body": []
+        }});
         let template = json!([{"Ident": ["fixture", 0]}, {"Ident": ["m", 0]}, {"Ident": ["f", 0]}]);
         let mut instance = template.as_array().unwrap().clone();
         instance.push(
@@ -4134,7 +4138,7 @@ mod tests {
     #[test]
     fn switch_arm_dedup_id_is_read_from_the_const_table() {
         let span = json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
-        let bool_ty = json!({"Scalar": {"Bool": null}});
+        let bool_ty = json!({"Scalar": "Bool"});
         let type_body = json!({"Adt": {"id": 0, "generics": {"regions": [], "types": [{"TypeVar": {"Bound": [0, 0]}}], "const_generics": [], "trait_refs": []}}});
         let const_body = json!([{"Bool": false}, bool_ty]);
         let i64_ty = json!({"Scalar": {"Integer": {"Signed": "I64"}}});
@@ -4234,7 +4238,7 @@ mod tests {
     #[test]
     fn const_var_index_reads_array_constant_expr() {
         let llbc = empty_llbc();
-        let bool_ty = json!({"Scalar": {"Bool": null}});
+        let bool_ty = json!({"Scalar": "Bool"});
         let replacement = json!([{"Literal": {"Bool": false}}, bool_ty.clone()]);
         let mut depth0 = json!({"Const": [{"Var": {"Bound": [0, 0]}}, bool_ty.clone()]});
         substitute_type_vars(&mut depth0, &llbc, &[], &[replacement.clone()]);
@@ -4247,7 +4251,7 @@ mod tests {
             json!({"Const": [{"Var": {"Bound": [1, 0]}}, bool_ty]})
         );
 
-        let mut fndef = json!({"Const": [{"FnDef": {"generics": {"regions": [{"Var":{"Bound":[0,0]}}, {"Var":{"Bound":[0,1]}}], "types": [], "const_generics": [], "trait_refs": []}}}, {"Scalar":{"Bool":null}}]});
+        let mut fndef = json!({"Const": [{"FnDef": {"generics": {"regions": [{"Var":{"Bound":[0,0]}}, {"Var":{"Bound":[0,1]}}], "types": [], "const_generics": [], "trait_refs": []}}}, {"Scalar":"Bool"}]});
         let expected = fndef.clone();
         substitute_type_vars(&mut fndef, &llbc, &[], &[replacement]);
         assert_eq!(fndef, expected);

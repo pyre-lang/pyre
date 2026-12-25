@@ -1,5 +1,5 @@
 # pyre-check: selfcheck
-# pyre-check: selfcheck-compiles=loop_list,loop_tuple
+# pyre-check: selfcheck-compiles=loop_list,loop_tuple,bridge:loop_range,bridge:loop_list,bridge:loop_tuple
 # Three spellings of one loop over four values.  They differ only in the
 # expression the `for` iterates, so the three totals must agree.
 #

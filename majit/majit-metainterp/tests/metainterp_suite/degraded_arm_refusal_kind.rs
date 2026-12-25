@@ -257,29 +257,6 @@ fn the_accumulated_tl_reason_is_its_two_known_members() {
     );
 }
 
-/// The property the classifier exists for: one arm, two mechanisms, and the
-/// name is the same in both.
-///
-/// A gate keyed on the degraded-arm NAME reads identically for these two — that
-/// is exactly what happened, across three A/B arms, with the suite green in all
-/// three. If a later edit makes these classify the same, every such gate goes
-/// quietly blind again.
-///
-/// Implied by `refusal_kind_classifies_the_recorded_corpus` and cannot fail
-/// while that passes: it pins both strings to distinct variants already. Kept as
-/// a separate test because it names the property and fails with a message about
-/// it, not as independent coverage. Do not cite it as a second check.
-#[test]
-fn refusal_kind_separates_the_two_reasons_one_arm_produced() {
-    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
-    assert_ne!(
-        refusal_kind(TL_ROLL),
-        refusal_kind(TL_ROLL_ON_PC_CHANNEL),
-        "the two reasons ROLL produced now classify the same, so a cause gate \
-         can no longer distinguish the arms it exists to distinguish"
-    );
-}
-
 /// A mechanism no fragment matches must reach `Unclassified` rather than land in
 /// a known family.
 ///

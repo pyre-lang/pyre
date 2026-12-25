@@ -6884,7 +6884,10 @@ mod tests {
         let cd_b = crate::annotator::classdesc::ClassDef::new_standalone("pkg.B", None);
         bk.register_classdef(cd_a.clone());
         bk.register_classdef(cd_b.clone());
-        let func = compiled_graph_func("def m(self):\n    return self\n", Vec::new());
+        let func = compiled_graph_func(
+            "def m(self, x=None):\n    return self\n",
+            vec![Constant::new(ConstValue::None)],
+        );
         let host = HostObject::new_user_function(func.clone());
         let fd = Rc::new(RefCell::new(FunctionDesc::new(
             bk.clone(),
@@ -6919,6 +6922,7 @@ mod tests {
             None,
         )
         .unwrap();
+        let args = ArgumentsForTranslation::new(vec![Some(SomeValue::Impossible)], None, None);
         MethodDesc::consider_call_site(
             std::slice::from_ref(&m_b),
             &args,
@@ -6928,8 +6932,10 @@ mod tests {
         .unwrap();
 
         let family = fd.borrow().base.getcallfamily().unwrap();
-        assert!(
-            !family.borrow().calltables.is_empty(),
+        // One call shape per site.
+        assert_eq!(
+            family.borrow().calltables.len(),
+            2,
             "both method call sites must populate the funcdesc-keyed call family"
         );
     }

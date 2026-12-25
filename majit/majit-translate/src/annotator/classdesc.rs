@@ -3961,86 +3961,30 @@ mod tests {
     }
 
     #[test]
-    fn instantiated_i64_layout_seeds_signed_not_generic_unsigned() {
-        register_struct_fields_with_layout(
-            "force_test_i64_layout::OptionSome",
-            &[("__pos_0".into(), crate::model::ValueType::Unsigned)],
-            Some(&[("__pos_0".into(), "i64".into())]),
-        );
-        let entry = forced_attributes_for("force_test_i64_layout::OptionSome")
-            .expect("FORCE row for force_test_i64_layout::OptionSome");
-        match entry.get("__pos_0") {
-            Some(SomeValue::Integer(i)) => assert!(
-                !i.unsigned,
-                "instantiated i64 must seed Signed, got unsigned"
-            ),
-            other => panic!("expected Signed Integer, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn register_struct_fields_keeps_fieldless_enum_signed_over_unsigned_layout() {
-        // StrategyKind is Int at every value site; Charon spells the
-        // discriminant `u8`. Seeding Unsigned made strategy_is compare
-        // getattr kind (Ruint) against the Signed expected parameter
-        // (`rint.py` `_rtype_compare_template`).
-        register_struct_fields_with_layout(
-            "force_test_strategy_kind::StrategyKind",
-            &[("__discriminant".into(), crate::model::ValueType::Int)],
-            Some(&[("__discriminant".into(), "u8".into())]),
-        );
-        let entry = forced_attributes_for("force_test_strategy_kind::StrategyKind")
-            .expect("FORCE row for fieldless enum");
-        match entry.get("__discriminant") {
-            Some(SomeValue::Integer(i)) => assert!(
-                !i.unsigned,
-                "fieldless-enum Int + u8 layout must seed Signed, got unsigned"
-            ),
-            other => panic!("expected Signed Integer, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn register_struct_fields_keeps_fieldless_enum_typed_field_signed() {
-        // A struct field whose type is a fieldless enum (`ByteOrder` on
-        // `Utf16Or32Form.order`) is Int at the value site and `u8` in
-        // the Charon layout. Owner-level `is_enum_base` is false for
-        // the struct; the Int + unsigned-layout pair is still the
-        // discriminant.
-        register_struct_fields_with_layout(
-            "force_test_utf16or32form::Utf16Or32Form",
-            &[("order".into(), crate::model::ValueType::Int)],
-            Some(&[("order".into(), "u8".into())]),
-        );
-        let entry = forced_attributes_for("force_test_utf16or32form::Utf16Or32Form")
-            .expect("FORCE row for struct with fieldless-enum field");
-        match entry.get("order") {
-            Some(SomeValue::Integer(i)) => assert!(
-                !i.unsigned,
-                "fieldless-enum-typed field Int + u8 layout must seed Signed, got unsigned"
-            ),
-            other => panic!("expected Signed Integer, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn fieldless_enum_int_force_keeps_signed_over_unsigned_tag_layout() {
-        // Physical tag width may be `u8`; the discriminant annotation is
-        // Signed (`isize`). `strategy_is` compares `current.kind` with the
-        // `expected` parameter; both must be Signed.
-        register_struct_fields_with_layout(
-            "force_test_dictstrategyref::DictStrategyRef",
-            &[("kind".into(), crate::model::ValueType::Int)],
-            Some(&[("kind".into(), "u8".into())]),
-        );
-        let entry = forced_attributes_for("force_test_dictstrategyref::DictStrategyRef")
-            .expect("FORCE row for DictStrategyRef");
-        match entry.get("kind") {
-            Some(SomeValue::Integer(i)) => assert!(
-                !i.unsigned,
-                "fieldless enum kind must stay Signed, got unsigned"
-            ),
-            other => panic!("expected Signed Integer, got {other:?}"),
+    fn register_struct_fields_seeds_signed_when_value_type_and_layout_disagree() {
+        // A fieldless enum is Int at every value site and `u8` in the
+        // layout, whether it is the owner's discriminant or the type of a
+        // struct field; `_rtype_compare_template` compares it with a Signed
+        // parameter. An instantiated `i64` layout overrides the Unsigned of
+        // the generic parameter.
+        use crate::model::ValueType;
+        for (owner, field, value_type, layout) in [
+            ("StrategyKind", "__discriminant", ValueType::Int, "u8"),
+            ("DictStrategyRef", "kind", ValueType::Int, "u8"),
+            ("OptionSome", "__pos_0", ValueType::Unsigned, "i64"),
+        ] {
+            let qualname = format!("force_test_signed::{owner}");
+            register_struct_fields_with_layout(
+                &qualname,
+                &[(field.into(), value_type)],
+                Some(&[(field.into(), layout.into())]),
+            );
+            let entry = forced_attributes_for(&qualname).expect(owner);
+            assert!(
+                matches!(entry.get(field), Some(SomeValue::Integer(i)) if !i.unsigned),
+                "{owner}.{field}: {:?}",
+                entry.get(field)
+            );
         }
     }
 
@@ -4961,48 +4905,6 @@ mod tests {
     }
 
     #[test]
-    fn fieldless_enum_u8_layout_keeps_signed_int_force() {
-        use crate::annotator::model::SomeValue;
-        use crate::model::ValueType;
-        register_struct_fields_with_layout(
-            "force_test_fieldless_enum::DictStrategyRef",
-            &[("kind".to_string(), ValueType::Int)],
-            Some(&[("kind".to_string(), "u8".to_string())]),
-        );
-        let attrs = forced_attributes_for("force_test_fieldless_enum::DictStrategyRef")
-            .expect("force_test_fieldless_enum::DictStrategyRef FORCE entry present");
-        match attrs.get("kind") {
-            Some(SomeValue::Integer(i)) => assert!(
-                !i.unsigned,
-                "u8 discriminant layout of an Int-colored fieldless enum \
-                 stays signed, got unsigned={}",
-                i.unsigned
-            ),
-            other => panic!("expected signed Integer FORCE for kind, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn instantiated_i64_layout_overrides_unsigned_valuetype() {
-        use crate::annotator::model::SomeValue;
-        use crate::model::ValueType;
-        register_struct_fields_with_layout(
-            "force_test_i64_override::OptionSomeI64",
-            &[("__pos_0".to_string(), ValueType::Unsigned)],
-            Some(&[("__pos_0".to_string(), "i64".to_string())]),
-        );
-        let attrs = forced_attributes_for("force_test_i64_override::OptionSomeI64")
-            .expect("force_test_i64_override::OptionSomeI64 FORCE entry present");
-        match attrs.get("__pos_0") {
-            Some(SomeValue::Integer(i)) => assert!(
-                !i.unsigned,
-                "i64 layout of a generic Unsigned param becomes signed"
-            ),
-            other => panic!("expected signed Integer FORCE for __pos_0, got {other:?}"),
-        }
-    }
-
-    #[test]
     fn struct_force_key_projects_dotted_ctor_qualname() {
         // Constructor-minted spelling: dot-joined, crate-included.
         assert_eq!(
@@ -5300,7 +5202,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic]
+    #[should_panic(expected = "assertion failed: !matches!")]
     fn classdesc_pycall_exception_rejects_someptr_arg() {
         use crate::annotator::model::SomePtr;
         use crate::flowspace::model::{Block, FunctionGraph, Hlvalue, Variable};

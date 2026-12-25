@@ -429,15 +429,6 @@ mod tests {
     }
 
     #[test]
-    fn test_from_env_returns_none_when_disabled() {
-        // In a normal test env without MAJIT_STATS=1, from_env returns None
-        // (unless the test env happens to set it — that's fine too)
-        let result = Logger::from_env();
-        // Just verify it returns an Option, not that it's a specific value
-        let _ = result;
-    }
-
-    #[test]
     fn test_jitlog_summary_all_fields_present() {
         // Parity with profiler output: summary contains all tracked statistics
         let mut log = Logger::new(false);

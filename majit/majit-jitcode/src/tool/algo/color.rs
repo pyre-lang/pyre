@@ -159,11 +159,13 @@ impl<N: Eq + std::hash::Hash + Clone> DependencyGraph<N> {
 
     pub fn add_edge(&mut self, v1: N, v2: N) {
         assert!(v1 != v2);
-        // `neighbours[v1].add(v2)` — both endpoints must already be `add_node`d
-        // (absent key panics, mirroring upstream's KeyError); `add_edge` does
-        // not register nodes itself.
-        self.neighbours.get_mut(&v1).unwrap().insert(v2.clone());
-        self.neighbours.get_mut(&v2).unwrap().insert(v1);
+        // `neighbours[v1].add(v2)`: an absent key is a KeyError.
+        for (node, neighbour) in [(&v1, &v2), (&v2, &v1)] {
+            self.neighbours
+                .get_mut(node)
+                .expect("add_edge before add_node")
+                .insert(neighbour.clone());
+        }
     }
 
     /// `for n in others: add_edge(n, center)` without re-probing `center`'s
@@ -392,7 +394,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic]
+    #[should_panic(expected = "add_node")]
     fn add_edge_requires_preregistered_nodes() {
         // `neighbours[v1].add(v2)` raises KeyError when a node was not
         // `add_node`d first; the caller must register nodes before edges.

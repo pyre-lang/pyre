@@ -2805,9 +2805,9 @@ mod tests {
         let a = IntBound::from_constant(0);
         let b = IntBound::from_constant(i64::MIN);
         let result = a.sub_bound(&b);
-        // 0 - MININT overflows, so should not be constant
-        // It returns from knownbits
-        assert!(!result.is_constant() || result.lower == i64::MIN);
+        // `lower - other.upper` overflows, so the bound comes from the known
+        // bits, and the wrapped difference has every bit known.
+        assert_eq!((result.lower, result.upper), (i64::MIN, i64::MIN));
     }
 
     #[test]

@@ -2796,10 +2796,8 @@ mod tests {
 
     #[test]
     fn test_strlen_caching_non_virtual() {
-        // Original Rust smoke test: `OptString` alone does not eliminate the
-        // second non-virtual `STRLEN`, but this still guards the local
-        // `known_lengths` cache wiring from panicking or regressing.
-        // STRLEN on a non-virtual string should be cached for the second call.
+        // `OptString` alone keeps the second STRLEN of a non-virtual string;
+        // removing it is the heap cache's work.
         let mut ops = vec![
             Op::new(OpCode::Strlen, &[rop(100)]),
             Op::new(OpCode::Strlen, &[rop(100)]),
@@ -2807,14 +2805,8 @@ mod tests {
         ];
         assign_positions(&mut ops);
         let result = run_with_constants(&ops, &[]);
-        // Second STRLEN should be eliminated by heap.rs STRLEN caching
-        // (if running through full pipeline) or by vstring.rs known_lengths.
-        // With just OptString pass, the first STRLEN passes through and
-        // records in known_lengths, but the second one checks known_lengths
-        // which maps ref_op(100) → int_op(0) (result of first STRLEN).
-        // Since int_op(0) is not a constant, it won't be removed by OptString alone.
-        // This test just verifies no crash occurs.
-        assert!(!result.is_empty());
+        let opcodes: Vec<OpCode> = result.iter().map(|op| op.opcode).collect();
+        assert_eq!(opcodes, [OpCode::Strlen, OpCode::Strlen, OpCode::Finish]);
     }
 
     #[test]

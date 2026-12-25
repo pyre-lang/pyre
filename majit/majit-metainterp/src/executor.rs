@@ -1328,8 +1328,6 @@ mod execute_pure_call_tests {
         x as f64 / 2.0
     }
 
-    extern "C" fn void_no_op(_x: i64) {}
-
     /// Native `call_i` returns the raw register; a 1-byte unsigned descr
     /// then zero-extends (`create_call_stub` `rffi.cast(lltype.Signed, res)`).
     extern "C" fn dirty_u8_bits() -> i64 {
@@ -1458,9 +1456,14 @@ mod execute_pure_call_tests {
 
     #[test]
     fn void_return_routes_through_call_void_function_and_returns_zero_sentinel() {
+        use std::sync::atomic::{AtomicI64, Ordering};
+        static SEEN: AtomicI64 = AtomicI64::new(0);
+        extern "C" fn record(x: i64) {
+            SEEN.store(x, Ordering::Relaxed);
+        }
         let descr = make_descr(vec![Type::Int], Type::Void);
-        let result = execute_pure_call(&descr, void_no_op as *const () as i64, &[99]);
-        assert_eq!(result, 0, "void execute_pure_call returns the 0 sentinel");
+        let result = execute_pure_call(&descr, record as *const () as i64, &[99]);
+        assert_eq!((result, SEEN.load(Ordering::Relaxed)), (0, 99));
     }
 
     #[cfg(debug_assertions)]

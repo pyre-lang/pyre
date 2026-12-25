@@ -10948,9 +10948,9 @@ mod tests {
             let m = HOST_ENV
                 .import_module(module_path)
                 .unwrap_or_else(|| panic!("module {module_path} not in HOST_ENV"));
-            let Some(obj) = m.module_get(attr) else {
-                continue;
-            };
+            let obj = m
+                .module_get(attr)
+                .unwrap_or_else(|| panic!("{module_path} has no {attr}"));
             let q = obj.qualname().to_string();
             if !super::is_registered(&q) {
                 missing.push((format!("{module_path}.{attr}"), q));

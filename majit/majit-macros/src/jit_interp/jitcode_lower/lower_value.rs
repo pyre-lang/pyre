@@ -3442,10 +3442,6 @@ mod tests {
                 "{path} -> {emitted}"
             );
             assert!(
-                !emitted.contains("struct_type_id_path"),
-                "{path} -> {emitted}"
-            );
-            assert!(
                 emitted.contains(&path.replace("::", " :: ")),
                 "{path} -> {emitted}"
             );
@@ -3870,7 +3866,6 @@ mod tests {
             .iter()
             .map(ToString::to_string)
             .collect::<String>();
-        assert!(!emitted.contains("retag_struct_field_float"));
         assert!(emitted.contains("setfield_gc_f"));
         assert!(emitted.contains("true"));
     }
@@ -4304,15 +4299,11 @@ mod tests {
         }
 
         #[test]
-        fn foo_null_is_an_ordinary_call() {
+        fn only_the_ptr_module_null_is_the_null_constant() {
             let mut lowerer = Lowerer::new(None);
             let expr: Expr = syn::parse_str("foo::null()").expect("parse");
-            let _ = lowerer.lower_value_expr(&expr);
-            let text = emitted(&lowerer);
-            assert!(
-                !text.contains("load_const_r_value"),
-                "foo::null() must stay a call, got:\n{text}"
-            );
+            // An unregistered callee has no lowering.
+            assert!(lowerer.lower_value_expr(&expr).is_none());
         }
 
         #[test]

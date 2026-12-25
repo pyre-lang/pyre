@@ -7506,32 +7506,6 @@ mod tests {
     }
 
     #[test]
-    fn test_unroll_optimizer_optimize_trace() {
-        let mut unroll_opt = UnrollOptimizer::new();
-        // IntAdd operates on Int-typed inputs — seed the inner phase1/2
-        // optimizers' trace_inputargs via UnrollOptimizer so the
-        // intbounds pass sees Int on the two inputargs.
-        // Use optimize_trace_with_constants_and_inputs to properly set
-        // num_inputs so input args don't collide with op positions. Args
-        // address inputarg slots via `InputArg*` OpRef variants so the
-        // operand shape (`with_inputarg_types` plants the inputarg operands)
-        // and the orthodox `_forwarded` mirror agree on the namespace.
-        let i0 = rooted_inputarg_operand(Type::Int, 0);
-        let i1 = rooted_inputarg_operand(Type::Int, 1);
-        unroll_opt.trace_inputargs = vec![i0.clone(), i1.clone()];
-        let mut ops = vec![
-            Op::new(OpCode::IntAdd, &[i0.clone(), i1]),
-            Op::new(OpCode::Jump, &[i0]),
-        ];
-        assign_positions(&mut ops, 2);
-        let mut constants: majit_ir::ConstMap<majit_ir::Value> = majit_ir::ConstMap::default();
-        let (result, _) =
-            unroll_opt.optimize_trace_with_constants_and_inputs(&ops, &mut constants, 2);
-        // The optimizer processes the trace; result should not be empty
-        assert!(!result.is_empty(), "optimize_trace should produce output");
-    }
-
-    #[test]
     fn finish_trace_keeps_compile_arena_after_optimizer_drop() {
         // `UnrollOptimizer.optimize_preamble` with a terminal Finish does
         // not export loop state. The compile arena, not the optimizer

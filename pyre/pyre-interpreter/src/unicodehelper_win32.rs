@@ -463,3 +463,11 @@ pub fn encode_code_page(
         Err(CodePageFail::Os(error)) => Err(error),
     }
 }
+
+#[cfg(majit_fnaddr_fragments)]
+pub(crate) mod __majit_fnaddr {
+    include!(concat!(
+        env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+        "/pyre_interpreter__unicodehelper_win32.rs"
+    ));
+}

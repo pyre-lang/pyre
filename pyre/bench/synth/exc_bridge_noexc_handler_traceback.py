@@ -1,5 +1,5 @@
 # pyre-check: selfcheck
-# pyre-check: selfcheck-compiles=<module>
+# pyre-check: selfcheck-compiles=<module>,bridge:parse_args
 # pyre-check: requires-modules=_tokenize
 # A residual FileType call inside argparse.parse_args raises into a hot
 # try/except. The loop trace records GUARD_EXCEPTION on a raising iteration;

@@ -2091,7 +2091,7 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/../../target/llbc/majit-rlib.ullbc"
         );
-        if !std::path::Path::new(path).is_file() {
+        if !crate::test_support::artifacts_present(&[path]) {
             return;
         }
         let llbc = crate::test_support::load_ullbc(path);

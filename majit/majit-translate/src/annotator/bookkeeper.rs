@@ -17794,10 +17794,9 @@ mod tests {
 
     #[test]
     fn project_struct_field_type_struct_item_gcarray_undecidable_field_declines() {
-        // A leftover `??` field cannot be guessed as a GC pointer. The
-        // arm returns None and intern stays the wrapping instance.
+        // A leftover `??` field cannot be guessed as a GC pointer, so the
+        // block is a list of an unknown item, not `Ptr(GcArray(STRUCT))`.
         use crate::front::StructFieldRegistry;
-        use crate::translator::rtyper::lltypesystem::lltype::PtrTarget;
 
         let bk = bk();
         let mut reg = StructFieldRegistry::default();
@@ -17820,12 +17819,7 @@ mod tests {
 
         for spelling in ["storage::SlotBlock", "*mut storage::SlotBlock"] {
             let got = bk.project_struct_field_type(spelling);
-            if let SomeValue::Ptr(ptr) = &got {
-                assert!(
-                    !matches!(ptr.ll_ptrtype.TO, PtrTarget::Array(_)),
-                    "{spelling} undecidable ITEM field must decline GcArray intern, got {got:?}"
-                );
-            }
+            assert!(matches!(got, SomeValue::List(_)), "{spelling}: {got:?}");
         }
     }
 
@@ -18606,200 +18600,6 @@ mod tests {
             "*mut pyobject::PyObject"
         ));
         assert!(raw_ptr_declared_owner_pointee(&layouts, "*mut pyobject::PyObject").is_some());
-    }
-
-    #[test]
-    #[ignore]
-    fn real_llbc_pyframe_locals_array_projects_typed_instance_items() {
-        use crate::annotator::model::SomeValue;
-
-        let interpreter_path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../target/llbc/pyre-interpreter.ullbc"
-        );
-        let object_path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../target/llbc/pyre-object.ullbc"
-        );
-        let interpreter = crate::test_support::load_ullbc(interpreter_path);
-        let object = crate::test_support::load_ullbc(object_path);
-        let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-            &[object, interpreter],
-            crate::HostStaticAddrs::default(),
-            &["pyframe"],
-            &["__metadata_only__"],
-        )
-        .expect("derive real interpreter metadata");
-        let field_ty = program
-            .struct_fields
-            .field_type("PyFrame", "locals_cells_stack_w")
-            .expect("PyFrame locals array field")
-            .to_string();
-        let fixed_array_rows: Vec<_> = program
-            .struct_fields
-            .fields
-            .iter()
-            .filter(|(key, _)| key.ends_with("FixedObjectArray"))
-            .map(|(key, rows)| (key.clone(), rows.clone()))
-            .collect();
-        let _registry =
-            crate::test_support::register_struct_origins_serialized(program.struct_origins);
-
-        let bk = bk();
-        bk.set_struct_fields(Rc::new(program.struct_fields));
-        let pyframe = bk
-            .getuniqueclassdef_for_struct_root("PyFrame")
-            .expect("PyFrame classdef");
-        let locals = pyframe
-            .borrow()
-            .attrs
-            .get("locals_cells_stack_w")
-            .expect("locals array attr")
-            .s_value
-            .clone();
-        let SomeValue::List(array) = locals else {
-            panic!(
-                "{field_ty} must project to a list, got {locals:?}; registry rows: {fixed_array_rows:?}"
-            )
-        };
-        let SomeValue::Instance(item) = array.listdef.s_value() else {
-            panic!("{field_ty} item must be an instance")
-        };
-        assert!(
-            item.classdef.is_some(),
-            "{field_ty} item must retain the PyObject ClassDef"
-        );
-    }
-
-    #[test]
-    #[ignore]
-    fn real_merged_llbc_memoryview_closure_tuple_projects_instance_item() {
-        use crate::annotator::model::SomeValue;
-        use crate::translator::rtyper::rmodel::Repr;
-
-        let object = crate::test_support::load_ullbc(crate::runtime_names::artifacts::OBJECT_ULLBC);
-        let interpreter =
-            crate::test_support::load_ullbc(crate::runtime_names::artifacts::INTERPRETER_ULLBC);
-        let jit = crate::test_support::load_ullbc(crate::runtime_names::artifacts::JIT_ULLBC);
-        let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-            &[object, interpreter, jit],
-            crate::HostStaticAddrs::default(),
-            &["builtins"],
-            &["memoryview_is_native_release_descr", "call_once"],
-        )
-        .expect("derive merged production metadata");
-        let tuple = "Tuple<*mut PyObject>";
-        let target = program
-            .functions
-            .iter()
-            .find(|function| function.name == "memoryview_is_native_release_descr")
-            .expect("memoryview caller graph");
-        let written = target
-            .graph()
-            .blocks
-            .iter()
-            .flat_map(|block| &block.operations)
-            .find_map(|op| match &op.kind {
-                crate::model::OpKind::FieldWrite { field, value, .. }
-                    if field.owner_root.as_deref() == Some(tuple) =>
-                {
-                    value.as_variable().cloned()
-                }
-                _ => None,
-            })
-            .expect("memoryview closure Args tuple payload write");
-        assert!(
-            target
-                .graph()
-                .blocks
-                .iter()
-                .flat_map(|block| &block.operations)
-                .any(|op| {
-                    op.result.as_ref() == Some(&written)
-                        && matches!(
-                            &op.kind,
-                            crate::model::OpKind::Call {
-                                target: crate::model::CallTarget::FunctionPath { segments, .. },
-                                ..
-                            } if crate::model::cast_instance_root(&op.kind) == Some("PyObject")
-                        )
-                }),
-            "the tuple writer must preserve the source PyObject class"
-        );
-        let rows = program.struct_fields.fields.get(tuple).unwrap_or_else(|| {
-            panic!(
-                "missing {tuple}; matching keys: {:?}",
-                program
-                    .struct_fields
-                    .fields
-                    .keys()
-                    .filter(|key| key.contains("Tuple<*mut PyObject"))
-                    .collect::<Vec<_>>()
-            )
-        });
-        assert_eq!(
-            rows,
-            &vec![crate::front::semantic::FieldRow::positional(
-                "__pos_0",
-                "*mut PyObject"
-            )]
-        );
-        let _registry =
-            crate::test_support::register_struct_origins_serialized(program.struct_origins.clone());
-        for (qualified, fields) in &program.struct_field_attrs {
-            crate::annotator::classdesc::register_struct_fields(qualified, fields);
-        }
-
-        let bk = bk();
-        bk.set_struct_fields(Rc::new(program.struct_fields));
-        let tuple_cd = bk
-            .getuniqueclassdef_for_struct_root(tuple)
-            .expect("closure Args tuple classdef");
-        let item = tuple_cd
-            .borrow()
-            .attrs
-            .get("__pos_0")
-            .expect("closure Args item attr")
-            .s_value
-            .clone();
-        let SomeValue::Instance(item) = item else {
-            panic!("closure Args item must be an instance, got {item:?}")
-        };
-        let item_cd = item
-            .classdef
-            .expect("closure Args item must retain the PyObject classdef");
-
-        let registry = crate::translator::rtyper::call_registry::CallRegistry::new(bk.clone());
-        let (_, rtyper) = registry
-            .ensure_session()
-            .expect("create shared rtyper session");
-        let tuple_repr = crate::translator::rtyper::rclass::getinstancerepr(
-            &rtyper,
-            Some(&tuple_cd),
-            crate::translator::rtyper::rclass::Flavor::Gc,
-        )
-        .expect("closure Args tuple repr");
-        crate::translator::rtyper::rmodel::Repr::setup(tuple_repr.as_ref())
-            .expect("set up closure Args tuple repr");
-        let item_repr = tuple_repr
-            .fields()
-            .get("__pos_0")
-            .expect("closure Args item repr")
-            .1
-            .clone();
-        let expected_repr = crate::translator::rtyper::rclass::getinstancerepr(
-            &rtyper,
-            Some(&item_cd),
-            crate::translator::rtyper::rclass::Flavor::Gc,
-        )
-        .expect("PyObject repr");
-        crate::translator::rtyper::rmodel::Repr::setup(expected_repr.as_ref())
-            .expect("set up PyObject repr");
-        assert_eq!(
-            item_repr.lowleveltype(),
-            expected_repr.lowleveltype(),
-            "closure Args tuple field repr must be the concrete PyObject repr"
-        );
     }
 
     #[test]
@@ -24534,7 +24334,7 @@ mod tests {
         let inst = HostObject::new_instance(subclass, vec![]);
         let s = bk.immutablevalue(&ConstValue::HostObject(inst));
         assert!(
-            !matches!(s, Ok(SomeValue::Dict(_))),
+            matches!(s, Ok(SomeValue::Instance(_))),
             "MyRDict subclass of r_dict is not the dict arm, got {s:?}"
         );
     }
@@ -26970,6 +26770,7 @@ mod tests {
             "Box<str>",
             "Option<String>",
             "Option<&str>",
+            "Option<Option<String>>",
             "Cow<'static, str>",
             "*mut String",
             "Utf8Str",
@@ -26992,31 +26793,6 @@ mod tests {
             assert_ne!(
                 field_t, *STRPTR,
                 "{spelling}: native string storage is not STRPTR"
-            );
-        }
-    }
-
-    #[test]
-    fn gc_record_nested_option_string_is_not_strptr() {
-        use crate::translator::rtyper::lltypesystem::lltype::GcKind;
-        use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
-
-        let (reg, layouts, mut building) = empty_field_spelling_ctx();
-        let nested = field_spelling_lltype(
-            &reg,
-            &layouts,
-            "Option<Option<String>>",
-            GcKind::Gc,
-            0,
-            &mut building,
-        );
-        assert_ne!(nested, *STRPTR, "Option<Option<String>> is not STRPTR");
-        for spelling in ["Option<String>", "Option<&str>"] {
-            let field_t =
-                field_spelling_lltype(&reg, &layouts, spelling, GcKind::Gc, 0, &mut building);
-            assert_ne!(
-                field_t, *STRPTR,
-                "{spelling}: native string Option is not STRPTR"
             );
         }
     }

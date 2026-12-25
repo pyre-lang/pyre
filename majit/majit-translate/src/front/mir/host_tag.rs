@@ -641,24 +641,6 @@ fn three_word_target_layout() -> LayoutInfo {
     }
 }
 
-#[cfg(test)]
-thread_local! {
-    static OPAQUE_THREE_WORD_HITS: std::cell::RefCell<Vec<String>> =
-        std::cell::RefCell::new(Vec::new());
-}
-
-#[cfg(test)]
-fn record_opaque_three_word_hit(td: &TypeDecl) {
-    OPAQUE_THREE_WORD_HITS.with(|hits| {
-        hits.borrow_mut().push(td.item_meta.name_path());
-    });
-}
-
-#[cfg(test)]
-fn take_opaque_three_word_hits() -> Vec<String> {
-    OPAQUE_THREE_WORD_HITS.with(|hits| hits.replace(Vec::new()))
-}
-
 fn opaque_layout(td: &TypeDecl, llbc: &Llbc) -> Result<LayoutInfo, HostLayoutError> {
     if let Some(layout) = td.layout_for_target(llbc, &target_triple())? {
         let size = layout.size.ok_or_else(|| {
@@ -687,8 +669,6 @@ fn opaque_layout(td: &TypeDecl, llbc: &Llbc) -> Result<LayoutInfo, HostLayoutErr
         // extraction word: a wasm32 prepass still runs on the host and would
         // otherwise keep 24/8. See `codeobject_layout`.
         if three_word_field0_header(&layout) && type_decl_is_std_vec_header_owner(td) {
-            #[cfg(test)]
-            record_opaque_three_word_hit(td);
             return Ok(three_word_target_layout());
         }
         if size == 0 {
@@ -711,8 +691,6 @@ fn opaque_layout(td: &TypeDecl, llbc: &Llbc) -> Result<LayoutInfo, HostLayoutErr
     // uses `vec_layout::probe()` for the header. Recover that same
     // layout so a Discriminant of `Option<Vec<_>>` sees the cap niche.
     if type_decl_is_alloc_vec(td) {
-        #[cfg(test)]
-        record_opaque_three_word_hit(td);
         return Ok(vec_header_layout());
     }
     Err(format!(
@@ -1605,176 +1583,6 @@ mod tests {
                 .as_ref()
                 .is_err_and(|reason| reason.to_string().contains("no Charon field offsets")),
             "Option<(u8, Cow)> needs Charon field order, got {tuple_layout:?}"
-        );
-    }
-
-    struct OpaqueHit {
-        file: &'static str,
-        def_id: u64,
-        name: String,
-        size: u64,
-        align: u64,
-        field_offsets: Vec<u64>,
-        transparent: bool,
-        discriminator: String,
-    }
-
-    fn census_opaque_three_word(llbc: &Llbc, file: &'static str) -> Vec<OpaqueHit> {
-        let target = super::target_triple();
-        let mut hits = Vec::new();
-        for td in llbc.iter_type_decls() {
-            if !matches!(td.kind, TypeDeclKind::Opaque) {
-                continue;
-            }
-            let Ok(Some(layout)) = td.layout_for_target(llbc, &target) else {
-                continue;
-            };
-            if layout.tag().is_some() {
-                continue;
-            }
-            if !three_word_field0_header(&layout) {
-                continue;
-            }
-            hits.push(OpaqueHit {
-                file,
-                def_id: td.def_id,
-                name: td.item_meta.name_path(),
-                size: layout.size.unwrap_or(0),
-                align: layout.align.unwrap_or(0),
-                field_offsets: layout
-                    .variant_layouts
-                    .first()
-                    .map(|row| row.field_offsets.clone())
-                    .unwrap_or_default(),
-                transparent: layout.repr.as_ref().is_some_and(|repr| repr.transparent),
-                discriminator: layout
-                    .discriminator
-                    .as_ref()
-                    .map(|d| d.to_string())
-                    .unwrap_or_else(|| "null".into()),
-            });
-        }
-        hits
-    }
-
-    fn adt_id_of_ty(llbc: &Llbc, ty: &TyRef) -> Option<u64> {
-        let json = super::super::tyref_json(ty);
-        let body = super::super::tyexpr_body(llbc, &json).unwrap_or(&json);
-        body.get("Adt")?.get("id")?.as_u64()
-    }
-
-    fn option_shaped_def_ids(llbc: &Llbc) -> Vec<u64> {
-        llbc.iter_type_decls()
-            .filter_map(|td| {
-                let TypeDeclKind::Enum(variants) = &td.kind else {
-                    return None;
-                };
-                if variants.len() != 2 {
-                    return None;
-                }
-                if !variants[0].fields.is_empty() || variants[1].fields.len() != 1 {
-                    return None;
-                }
-                Some(td.def_id)
-            })
-            .collect()
-    }
-
-    fn option_of(def_id: u64, inner: Value) -> TyRef {
-        TyRef::Other(option_adt_node(def_id, inner).into())
-    }
-
-    /// Production-artefact census of the Opaque 3-word field-0 identity.
-    /// Gated so `cargo test --lib host_tag` stays a unit-test run.
-    #[test]
-    fn opaque_three_word_census() {
-        if std::env::var("HOST_TAG_OPAQUE_CENSUS").ok().as_deref() != Some("1") {
-            return;
-        }
-        use crate::runtime_names::artifacts;
-        let files: &[(&str, &str)] = &[
-            ("pyre-interpreter.ullbc", artifacts::INTERPRETER_ULLBC),
-            ("pyre-object.ullbc", artifacts::OBJECT_ULLBC),
-            ("pyre-jit.ullbc", artifacts::JIT_ULLBC),
-            ("pyre-module.ullbc", artifacts::MODULE_ULLBC),
-        ];
-        let mut all = Vec::new();
-        let mut reached: Vec<(String, Vec<String>)> = Vec::new();
-        for (label, path) in files {
-            if !std::path::Path::new(path).is_file() {
-                println!("skip missing {path}");
-                continue;
-            }
-            let llbc = majit_charon_reader::Llbc::load(path)
-                .unwrap_or_else(|err| panic!("load {path}: {err}"));
-            let hits = census_opaque_three_word(&llbc, label);
-            println!("=== {label} opaque 3-word field0 count={} ===", hits.len());
-            for hit in &hits {
-                println!(
-                    "  {} def_id={} {} size={} align={} offsets={:?} transparent={} disc={}",
-                    hit.file,
-                    hit.def_id,
-                    hit.name,
-                    hit.size,
-                    hit.align,
-                    hit.field_offsets,
-                    hit.transparent,
-                    hit.discriminator
-                );
-            }
-            let option_ids = option_shaped_def_ids(&llbc);
-            let opaque_ids: std::collections::BTreeSet<u64> =
-                hits.iter().map(|h| h.def_id).collect();
-            let mut enum_users: Vec<(u64, String)> = Vec::new();
-            for td in llbc.iter_type_decls() {
-                let TypeDeclKind::Enum(variants) = &td.kind else {
-                    continue;
-                };
-                let uses = variants.iter().any(|variant| {
-                    variant.fields.iter().any(|field| {
-                        adt_id_of_ty(&llbc, &field.ty).is_some_and(|id| opaque_ids.contains(&id))
-                    })
-                });
-                if uses {
-                    enum_users.push((td.def_id, td.item_meta.name_path()));
-                }
-            }
-            println!(
-                "  enums whose variant field is a matching opaque: {}",
-                enum_users.len()
-            );
-            for (id, name) in &enum_users {
-                println!("    enum {id} {name}");
-            }
-            let _ = take_opaque_three_word_hits();
-            for hit in &hits {
-                for opt_id in &option_ids {
-                    let ty = option_of(*opt_id, adt_node(hit.def_id));
-                    let _ = instantiated_enum_host_tag(&llbc, &ty);
-                }
-            }
-            for (enum_id, _) in &enum_users {
-                for opt_id in &option_ids {
-                    let ty = option_of(*opt_id, adt_node(*enum_id));
-                    let _ = instantiated_enum_host_tag(&llbc, &ty);
-                }
-                let ty = TyRef::Other(adt_node(*enum_id).into());
-                let _ = instantiated_enum_host_tag(&llbc, &ty);
-            }
-            let mut names = take_opaque_three_word_hits();
-            names.sort();
-            names.dedup();
-            println!("  instantiated_enum_host_tag opaque hits: {names:?}");
-            reached.push(((*label).to_string(), names));
-            all.extend(hits);
-        }
-        println!("TOTAL opaque 3-word field0 = {}", all.len());
-        for (label, names) in &reached {
-            println!("REACH {label}: {names:?}");
-        }
-        assert!(
-            !all.is_empty(),
-            "expected at least String-shaped Opaque in pyre-interpreter.ullbc"
         );
     }
 }

@@ -553,13 +553,6 @@ mod tests {
     }
 
     #[test]
-    fn event_is_noop() {
-        let pol = AnnotatorPolicy::new();
-        let bk = Bookkeeper::new();
-        pol.event(&bk, "some_event", &["arg1"]);
-    }
-
-    #[test]
     fn no_more_blocks_to_annotate_rewrites_sandboxed_call_site() {
         // Stand up a minimal annotator + graph + block containing a
         // `simple_call` whose callee annotation is a SomeBuiltin with

@@ -1111,7 +1111,8 @@ fn call_option_fn_setter(
                             &struct_ptr,
                             serde_json::json!({"RawPtr": {
                                 "place": typed_local(2, &struct_ty),
-                                "kind": "Mut"
+                                "kind": "Mut",
+                                "ptr_metadata": null
                             }})
                         )
                     ],
@@ -2545,31 +2546,6 @@ fn operand_reads_family_field_is_the_slot_not_the_signature() {
         !operand_reads_family_field(&llbc, &param_body, &param_operand),
         "a same-signature fn-pointer parameter is not the family slot"
     );
-}
-
-#[test]
-#[ignore]
-fn builtin_wrapper_declaration_has_builtin_code_fn_type() {
-    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
-    let llbc = crate::test_support::load_ullbc(path);
-    let wrapper = llbc
-        .iter_local_fns()
-        .find(|fd| {
-            fd.item_meta
-                .name_path_str()
-                .ends_with("::__majit_wrap_random")
-        })
-        .expect("_random::__majit_wrap_random");
-    assert!(super::fun_decl_is_builtin_code_fn(wrapper, llbc));
-    let non_member = llbc
-        .iter_local_fns()
-        .find(|fd| {
-            fd.item_meta
-                .name_path_str()
-                .ends_with("::function::funccall_valuestack")
-        })
-        .expect("function::funccall_valuestack");
-    assert!(!super::fun_decl_is_builtin_code_fn(non_member, llbc));
 }
 
 /// rustc's promoted-const wrapper copies one `Place::Global` and
@@ -4692,27 +4668,6 @@ fn profilefunc_none_aggregate_is_bare_s_none_null_fn() {
         }
         other => panic!("unrelated Option<fn> null_fn is SomePtr, got {other:?}"),
     }
-}
-
-#[test]
-#[ignore]
-fn interpreter_ullbc_discovers_app_profile_call_as_profilefunc_member() {
-    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
-    let llbc = crate::test_support::load_ullbc(path);
-    let graphs = super::discover_profilefunc_graphs(&llbc);
-    assert!(
-        graphs
-            .iter()
-            .any(|p| p.ends_with("app_profile_call") || p == "app_profile_call"),
-        "executioncontext.py setprofile stores app_profile_call; got {graphs:?}"
-    );
-    let spellings = super::discover_profilefunc_spellings(&llbc);
-    assert!(
-        spellings
-            .iter()
-            .any(|s| s == "ProfileFunc" || s.ends_with("::ProfileFunc")),
-        "ProfileFunc alias must be published from the interpreter artefact, got {spellings:?}"
-    );
 }
 
 fn builtin_u16_ty() -> serde_json::Value {

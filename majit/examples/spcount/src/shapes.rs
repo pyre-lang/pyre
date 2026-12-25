@@ -137,11 +137,13 @@ mod tests {
         let _ = asm.ensure_canonical_liveness_offset();
         let dispatch = super::__dispatch_jitcode_scalar_mainloop(&mut asm, 0i64)
             .expect("dispatch lower must succeed for ScalarState");
-        let identity_callees: Vec<&str> = dispatch
+        let callees = dispatch
             .exec
             .descrs
             .iter()
-            .filter_map(majit_metainterp::RuntimeBhDescr::as_jitcode)
+            .filter_map(majit_metainterp::RuntimeBhDescr::as_jitcode);
+        assert_ne!(callees.clone().count(), 0, "TICK keeps a sub-JitCode");
+        let identity_callees: Vec<&str> = callees
             .filter(|jc| jc.reads_identity_slots())
             .map(|jc| jc.name())
             .collect();

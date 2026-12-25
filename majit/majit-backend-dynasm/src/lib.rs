@@ -876,65 +876,31 @@ mod tests {
 
     #[test]
     fn test_helper_trampoline_does_not_call_force_fn() {
-        // force_fn is stored in CA_FORCE_FN (OnceLock). We can't reset it,
-        // but we CAN verify the trampoline returns blackhole result (or 0)
-        // without calling force. We do this by setting up a guard descr and
-        // checking the trampoline reads fail_arg values correctly.
+        const SLOT0: i64 = 0x5107_0100;
+        static FORCED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        extern "C" fn force(_: i64) -> i64 {
+            FORCED.fetch_add(1, Ordering::Relaxed);
+            0
+        }
+        // Both hooks are process-global; every other frame keeps the answer it
+        // gets without a blackhole.
+        fn blackhole(_: usize, frame: *mut jitframe::JitFrame) -> Option<i64> {
+            let slot0 = unsafe { llmodel::get_int_value_direct(frame, 0) } as i64;
+            (slot0 == SLOT0).then(|| slot0 + 1)
+        }
+        register_call_assembler_force(force);
+        register_call_assembler_blackhole(blackhole);
 
         let descr = majit_backend::make_resume_guard_descr_typed(vec![Type::Int, Type::Int]);
         let cell = majit_ir::FailDescrCell::wrap(descr.clone());
         let descr_ptr = majit_ir::FailDescrCell::thin_ptr(&cell);
 
-        let jf = unsafe { alloc_test_jitframe(descr_ptr, &[100, 200, 0, 0]) };
+        let jf = unsafe { alloc_test_jitframe(descr_ptr, &[SLOT0, 200, 0, 0]) };
         let result = call_assembler_helper_trampoline(std::ptr::null(), jf, 42);
-        // No blackhole registered → returns 0, no crash.
-        assert_eq!(result, 0);
+        assert_eq!(result, SLOT0 + 1, "the guard resumes in the blackhole");
+        assert_eq!(FORCED.load(Ordering::Relaxed), 0);
         drop(cell);
         drop(descr);
-    }
-
-    #[test]
-    fn test_helper_trampoline_does_not_execute_bridge() {
-        // compile.py:701 parity: helper does NOT re-enter bridges.
-        // Bridges are executed via patched guard jumps, not the helper.
-        // `bridge_addr` moved off the descr to the backend
-        // side-table; the helper-trampoline path never queries that
-        // table, so this test simply confirms the trampoline returns
-        // the blackhole result (or 0) regardless of bridge presence.
-        let descr = majit_backend::make_resume_guard_descr_typed(vec![Type::Int]);
-        let cell = majit_ir::FailDescrCell::wrap(descr.clone());
-        let descr_ptr = majit_ir::FailDescrCell::thin_ptr(&cell);
-
-        let jf = unsafe { alloc_test_jitframe(descr_ptr, &[123, 0, 0, 0]) };
-        let result = call_assembler_helper_trampoline(std::ptr::null(), jf, 99);
-        // Helper blackhole-resumes (no blackhole registered → 0), NOT bridge result.
-        assert_eq!(result, 0);
-
-        drop(cell);
-        drop(descr);
-    }
-
-    // ── Bug 3 regression: green_key must reach the handler, not be 0 ──
-
-    #[test]
-    fn test_helper_trampoline_passes_green_key() {
-        use std::sync::atomic::AtomicU64;
-        static OBSERVED_GREEN_KEY: AtomicU64 = AtomicU64::new(0);
-
-        // We can't register a one-shot blackhole fn (OnceLock is set-once).
-        // Instead, test the trampoline's function signature contract:
-        // green_key is the second parameter (rsi on x86_64).
-        // Direct call test — not through generated code.
-        let green_key: u64 = 0xDEAD_BEEF_CAFE;
-        let result =
-            call_assembler_helper_trampoline(std::ptr::null(), std::ptr::null_mut(), green_key);
-        // Null ptr → early return 0, but the function accepted green_key.
-        assert_eq!(result, 0);
-        // The real verification is compile-time: the signature is
-        //   extern "C" fn(*mut i64, u64) -> i64
-        // and generated code passes green_key in rsi. If this test compiles
-        // and runs, the ABI contract is correct.
-        let _ = OBSERVED_GREEN_KEY; // suppress unused
     }
 
     // ── done_with_this_frame_descr: 4 type-specific singletons ──

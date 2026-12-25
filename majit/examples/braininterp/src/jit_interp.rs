@@ -409,7 +409,6 @@ mod tests {
     fn jit_no_loop() {
         let _gil =
             (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
-        let output = run_jit(b"+++");
-        assert_eq!(output.len(), 0);
+        assert_eq!(run_jit(b"+++."), "\u{3}");
     }
 }

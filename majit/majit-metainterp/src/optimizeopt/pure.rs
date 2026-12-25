@@ -3794,11 +3794,7 @@ mod tests {
         rewrite.propagate_postprocess(&demoted, &demoted_rc, &mut ctx);
         // OptPure sees the demoted CallI
         let result = pass.propagate_forward(&demoted, &demoted_rc, &mut None, &mut ctx);
-        match result {
-            OptimizationResult::Emit(emitted) => assert_eq!(emitted.opcode, OpCode::CallI),
-            OptimizationResult::PassOn => {} // PassOn is also acceptable
-            other => panic!("expected emitted or pass-on from OptPure, got {other:?}"),
-        }
+        assert!(matches!(result, OptimizationResult::PassOn), "{result:?}");
 
         // OptRewrite tracks loopinvariant for short preamble collection.
         let a2 = Operand::from_bound_op(&demoted_rc);

@@ -1037,6 +1037,8 @@ fn symbolic_fnaddr_targets_from(
             // inputargs. The MIR front end stamps an exclusive GC-handle
             // borrow as the synthetic `MutRef<T>` input class; preserve that
             // already-decided ABI for pyre's runtime adapter generator.
+            // One flag per parameter: the second word of a two-word parameter
+            // and the return-length slot are inputargs of their own.
             let cell_args = call_control
                 .function_graphs()
                 .get(&call_path)
@@ -1049,13 +1051,22 @@ fn symbolic_fnaddr_targets_from(
                             crate::model::OpKind::Input {
                                 ty,
                                 class_root,
-                                param: Some(_),
+                                param: Some(param),
                                 ..
-                            } if !matches!(ty, crate::model::ValueType::Void) => Some(
-                                class_root
-                                    .as_deref()
-                                    .is_some_and(crate::front::mir::is_mut_ref_cell_name),
-                            ),
+                            } if !matches!(ty, crate::model::ValueType::Void)
+                                && !matches!(
+                                    param,
+                                    crate::model::InputParam::Length(_)
+                                        | crate::model::InputParam::TaggedOptionDisc(_)
+                                        | crate::model::InputParam::ReturnLen
+                                ) =>
+                            {
+                                Some(
+                                    class_root
+                                        .as_deref()
+                                        .is_some_and(crate::front::mir::is_mut_ref_cell_name),
+                                )
+                            }
                             _ => None,
                         })
                         .collect()
@@ -1201,8 +1212,8 @@ mod target_fnaddr_manifest_tests {
         let mut translated = serde_json::json!({
             "crate_name": "example_runtime",
             "fun_decls": [
-                declaration("portable", serde_json::json!("I64")),
-                declaration("unix_only", serde_json::json!("I64"))
+                declaration("portable", serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}})),
+                declaration("unix_only", serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}}))
             ]
         });
         if manifest {
@@ -1308,7 +1319,7 @@ mod target_fnaddr_manifest_tests {
                     impl_seg,
                     ident("foo"),
                 ]),
-                "signature": {"is_unsafe": false, "inputs": [], "output": "I64"},
+                "signature": {"is_unsafe": false, "inputs": [], "output": {"Scalar": {"Integer": {"Signed": "I64"}}}},
                 "body": null
             })
         };
@@ -1384,7 +1395,7 @@ mod target_fnaddr_manifest_tests {
                 inherent_impl,
                 ident("foo"),
             ]),
-            "signature": {"is_unsafe": false, "inputs": [], "output": "I64"},
+            "signature": {"is_unsafe": false, "inputs": [], "output": {"Scalar": {"Integer": {"Signed": "I64"}}}},
             "body": null
         });
         let generic_instance = serde_json::json!({
@@ -1395,7 +1406,7 @@ mod target_fnaddr_manifest_tests {
                 instantiated,
             ]),
             "generics": {"types": [{"TypeVar": 0}], "const_generics": [], "trait_clauses": []},
-            "signature": {"is_unsafe": false, "inputs": [], "output": "I64"},
+            "signature": {"is_unsafe": false, "inputs": [], "output": {"Scalar": {"Integer": {"Signed": "I64"}}}},
             "body": null
         });
         let residual = serde_json::json!({
@@ -1404,7 +1415,7 @@ mod target_fnaddr_manifest_tests {
                 ident("example_runtime"),
                 ident("residual_callee"),
             ]),
-            "signature": {"is_unsafe": false, "inputs": [], "output": "I64"},
+            "signature": {"is_unsafe": false, "inputs": [], "output": {"Scalar": {"Integer": {"Signed": "I64"}}}},
             "body": null
         });
         let bytes = serde_json::to_vec(&serde_json::json!({
@@ -2130,8 +2141,11 @@ mod target_fnaddr_manifest_tests {
         assert!(preferred.1.registered_external);
         assert_eq!(preferred.1.registered_external_owner.as_deref(), Some("A"));
 
-        let llbc_b_mismatch =
-            foreign_is_decimal_llbc_for("B", None, serde_json::json!({"Scalar": "U32"}));
+        let llbc_b_mismatch = foreign_is_decimal_llbc_for(
+            "B",
+            None,
+            serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}}),
+        );
         let mut mismatch_rows = Vec::new();
         collect_symbolic_target_decls(&llbc_a, &mut mismatch_rows, false);
         collect_symbolic_target_decls(&llbc_b_mismatch, &mut mismatch_rows, false);
@@ -4897,7 +4911,7 @@ mod fnaddr_copy_tests {
         json!({
             "def_id": 0,
             "item_meta": item_meta(&["example_runtime", leaf]),
-            "signature": {"is_unsafe": false, "inputs": [input], "output": "I64"},
+            "signature": {"is_unsafe": false, "inputs": [input], "output": {"Scalar": {"Integer": {"Signed": "I64"}}}},
             "body": null
         })
     }
@@ -4988,7 +5002,7 @@ mod fnaddr_copy_tests {
         let input = json!({
             "Adt": {
                 "id": 1,
-                "generics": {"types": ["Usize"]},
+                "generics": {"types": [{"Scalar": {"Integer": {"Unsigned": "Usize"}}}]},
                 "builtin": null
             }
         });
@@ -12448,7 +12462,7 @@ mod harvested_funcobj_hints_tests {
             env!("CARGO_MANIFEST_DIR"),
             "/../../target/llbc/majit-rlib.ullbc"
         );
-        if !std::path::Path::new(path).is_file() {
+        if !crate::test_support::artifacts_present(&[path]) {
             return;
         }
         let llbc = crate::test_support::load_ullbc(path);

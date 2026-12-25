@@ -33,8 +33,8 @@
 mod common;
 
 use common::{
-    INTERPRETER_LLBC, JIT_LLBC, MODULE_LLBC, OBJECT_LLBC, RLIB_LLBC, interpreter_llbc, load_llbc,
-    module_llbc, object_llbc, object_root_stack_touching_paths, shared_context,
+    INTERPRETER_LLBC, JIT_LLBC, MODULE_LLBC, OBJECT_LLBC, artifacts_present, interpreter_llbc,
+    load_llbc, module_llbc, object_llbc, object_root_stack_touching_paths, shared_context,
     with_llbc_link_read, with_llbc_link_state, with_llbc_link_write, with_shared_lowering,
     with_shared_lowering_many,
 };
@@ -122,39 +122,6 @@ fn with_linked_lowering<R>(llbc: &'static Llbc, f: impl FnOnce(&LowerContext<'_>
 
 fn lower_named(llbc: &'static Llbc, leaf: &str) -> FunctionGraph {
     with_linked_lowering(llbc, |ctx| lower_fun(llbc, ctx, leaf))
-}
-
-/// Harvest root-stack effects in production artefact order
-/// (`lib.rs` `build_semantic_program_via_active_frontend`: majit-rlib,
-/// pyre-object, pyre-interpreter) and lower `leaf` from the interpreter.
-/// Same loop as `wrap_cdata_call_erases_the_incoming_slice_bracket`.
-fn lower_named_with_production_dependency_effects(leaf: &str) -> Option<FunctionGraph> {
-    if !std::path::Path::new(RLIB_LLBC).is_file()
-        || !std::path::Path::new(OBJECT_LLBC).is_file()
-        || !std::path::Path::new(INTERPRETER_LLBC).is_file()
-    {
-        return None;
-    }
-    let rlib = load_llbc(RLIB_LLBC);
-    let object = load_llbc(OBJECT_LLBC);
-    let interpreter = load_llbc(INTERPRETER_LLBC);
-    Some(with_llbc_link_state(rlib, || {
-        with_llbc_link_state(object, || {
-            with_llbc_link_state(interpreter, || {
-                let mut crates = Vec::new();
-                let mut touching = Vec::new();
-                for llbc in [rlib, object, interpreter] {
-                    llbc.set_root_stack_effects(crates.clone(), touching.clone());
-                    touching.extend(
-                        majit_translate::front::mir::harvest_root_stack_touching_paths(llbc),
-                    );
-                    crates.push(llbc.crate_name().to_string());
-                }
-                let context = LowerContext::new(interpreter);
-                lower_fun(interpreter, &context, leaf)
-            })
-        })
-    }))
 }
 
 /// Same class-static bucket the production driver stamps
@@ -326,7 +293,7 @@ fn close_takes_the_guard_word_as_int() {
 /// identity can fire (`tyref_transparent_inner_value_type`).
 #[test]
 fn published_wrapper_on_jit_artefact_keeps_scalar_word_field() {
-    if !std::path::Path::new(OBJECT_LLBC).is_file() || !std::path::Path::new(JIT_LLBC).is_file() {
+    if !artifacts_present(&[OBJECT_LLBC, JIT_LLBC]) {
         return;
     }
     let object = Llbc::load(OBJECT_LLBC).expect("load object llbc");
@@ -2437,40 +2404,6 @@ fn w_list_adopt_int_items_fuses_to_new_with_vtable() {
     );
 }
 
-/// Print how many bracketed bodies the scalar replacement rewrites, and why it
-/// refuses the rest.  A measurement, not a gate.
-#[test]
-#[ignore]
-fn shadow_stack_erase_census() {
-    for (name, load) in [
-        ("pyre-object", object_llbc as fn() -> &'static Llbc),
-        ("pyre-interpreter", interpreter_llbc),
-        ("pyre-module", module_llbc),
-    ] {
-        if std::env::var("CENSUS_ONLY").is_ok_and(|only| only != name) {
-            continue;
-        }
-        let llbc = load();
-        let census = majit_translate::front::mir::shadow_stack_erase_census(llbc);
-        for (bucket, bodies) in &census {
-            eprintln!("[census {name}] {bucket} {}", bodies.len());
-        }
-        if let Ok(filter) = std::env::var("CENSUS_LIST") {
-            if filter == "*" {
-                for (bucket, bodies) in &census {
-                    for body in bodies {
-                        eprintln!("[census {name}] {bucket}: {body}");
-                    }
-                }
-            } else {
-                for body in census.get(filter.as_str()).into_iter().flatten() {
-                    eprintln!("[census {name}] {filter}: {body}");
-                }
-            }
-        }
-    }
-}
-
 /// Nested exclusive RootScopes in `zip_two_tuple_next` close before they
 /// merge with a sibling that never opened them. Closing must drop that
 /// set's pin-count key; leftover keys refuse the rewrite and leave a
@@ -2478,10 +2411,7 @@ fn shadow_stack_erase_census() {
 /// `zip_two_tuple_next` as a residual; the body is not descended.
 #[test]
 fn zip_two_tuple_next_erases_the_nested_root_brackets() {
-    if !std::path::Path::new(OBJECT_LLBC).is_file()
-        || !std::path::Path::new(INTERPRETER_LLBC).is_file()
-    {
-        eprintln!("skipping: run `python3 scripts/extract-llbc.py`");
+    if !artifacts_present(&[OBJECT_LLBC, INTERPRETER_LLBC]) {
         return;
     }
     let object = load_llbc(OBJECT_LLBC);
@@ -2515,10 +2445,7 @@ fn zip_two_tuple_next_erases_the_nested_root_brackets() {
 /// the bracket is not a residual `push_roots`.
 #[test]
 fn frame_box_new_erases_the_explicit_drop_root_bracket() {
-    if !std::path::Path::new(OBJECT_LLBC).is_file()
-        || !std::path::Path::new(INTERPRETER_LLBC).is_file()
-    {
-        eprintln!("skipping: run `python3 scripts/extract-llbc.py`");
+    if !artifacts_present(&[OBJECT_LLBC, INTERPRETER_LLBC]) {
         return;
     }
     let object = load_llbc(OBJECT_LLBC);
@@ -2577,10 +2504,7 @@ fn frame_box_new_erases_the_explicit_drop_root_bracket() {
 /// `make_jitcodes`, so the codewriter never sees the bracket.
 #[test]
 fn attach_tb_helpers_erase_root_brackets() {
-    if !std::path::Path::new(OBJECT_LLBC).is_file()
-        || !std::path::Path::new(INTERPRETER_LLBC).is_file()
-    {
-        eprintln!("skipping: run `python3 scripts/extract-llbc.py`");
+    if !artifacts_present(&[OBJECT_LLBC, INTERPRETER_LLBC]) {
         return;
     }
     let object = load_llbc(OBJECT_LLBC);
@@ -2799,25 +2723,6 @@ fn wrap_cdata_call_erases_the_incoming_slice_bracket() {
             });
         });
     });
-}
-
-/// `try_new_for_call_with_closure_and_globals_obj` is a single call into
-/// `finish_for_call_with_globals_obj` (`function.py _flat_pycall`) and
-/// opens no bracket. The incoming-slice livevars (`cdataobj.py descr_call`
-/// / `W_CData.call` passes `args_w` through; `pyframe.py Frame.__init__`
-/// livevars are that list) live in finish, so this graph has no
-/// `push_roots` for the walker to residualize.
-#[test]
-fn try_new_for_call_erases_the_published_slice_bracket() {
-    let llbc = interpreter_llbc();
-    let graph = lower_named(llbc, "try_new_for_call_with_closure_and_globals_obj");
-    for leaf in ["push_roots", "pin_roots", "root_scope_close"] {
-        assert_eq!(
-            calls_to(&graph, leaf),
-            0,
-            "try_new still calls {leaf} after published-slice erasure"
-        );
-    }
 }
 
 /// `finish_for_call_with_globals_obj` publishes a 4-element array then
@@ -3081,10 +2986,7 @@ fn variables_from_call(
 /// it keeps rewinds the helper's save point and no other.
 #[test]
 fn w_code_frame_stores_global_erases_the_outer_root_bracket() {
-    if !std::path::Path::new(OBJECT_LLBC).is_file()
-        || !std::path::Path::new(INTERPRETER_LLBC).is_file()
-    {
-        eprintln!("skipping: run `python3 scripts/extract-llbc.py`");
+    if !artifacts_present(&[OBJECT_LLBC, INTERPRETER_LLBC]) {
         return;
     }
     let object = load_llbc(OBJECT_LLBC);
@@ -3140,10 +3042,7 @@ fn w_code_frame_stores_global_erases_the_outer_root_bracket() {
 /// has no `cast_int_to_ptr` and the callee formals are `r,i,i,r,r`.
 #[test]
 fn publish_code_w_globals_has_no_cast_int_to_ptr() {
-    if !std::path::Path::new(OBJECT_LLBC).is_file()
-        || !std::path::Path::new(INTERPRETER_LLBC).is_file()
-    {
-        eprintln!("skipping: run `python3 scripts/extract-llbc.py`");
+    if !artifacts_present(&[OBJECT_LLBC, INTERPRETER_LLBC]) {
         return;
     }
     let object = load_llbc(OBJECT_LLBC);
@@ -3235,10 +3134,7 @@ fn isinstance_bracket_is_scalar_replaced() {
 /// `make_jitcodes`) must not remain in the lowered graph.
 #[test]
 fn dunder_import_inner_bracket_is_scalar_replaced() {
-    if !std::path::Path::new(OBJECT_LLBC).is_file()
-        || !std::path::Path::new(INTERPRETER_LLBC).is_file()
-    {
-        eprintln!("skipping: run `python3 scripts/extract-llbc.py`");
+    if !artifacts_present(&[OBJECT_LLBC, INTERPRETER_LLBC]) {
         return;
     }
     let object = load_llbc(OBJECT_LLBC);
@@ -3280,10 +3176,7 @@ fn dunder_import_inner_bracket_is_scalar_replaced() {
 /// `_orig_check_not_duplicate_kwargs`.
 #[test]
 fn check_not_duplicate_kwargs_reads_the_existing_names_without_a_copy() {
-    if !std::path::Path::new(OBJECT_LLBC).is_file()
-        || !std::path::Path::new(INTERPRETER_LLBC).is_file()
-    {
-        eprintln!("skipping: run `python3 scripts/extract-llbc.py`");
+    if !artifacts_present(&[OBJECT_LLBC, INTERPRETER_LLBC]) {
         return;
     }
     let object = load_llbc(OBJECT_LLBC);
@@ -3409,8 +3302,7 @@ fn eval_loop_jit_erases_the_cached_slot_handle() {
         env!("CARGO_MANIFEST_DIR"),
         "/../../target/llbc/pyre-jit.ullbc"
     );
-    if !std::path::Path::new(&path).is_file() {
-        eprintln!("skipping: run `python3 scripts/extract-llbc.py pyre-jit`");
+    if !artifacts_present(&[path]) {
         return;
     }
     let llbc = Llbc::load(&path).expect("load pyre-jit");

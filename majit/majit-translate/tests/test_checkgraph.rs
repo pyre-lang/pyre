@@ -36,7 +36,7 @@ fn test_mingraph() {
 // test_exitlessblocknotexitblock (test_checkgraph.py)
 
 #[test]
-#[should_panic]
+#[should_panic(expected = "exit block not in graph exitblocks")]
 fn test_exitlessblocknotexitblock() {
     let startblock = Block::shared(vec![]);
     let graph = FunctionGraph::new("g", startblock);
@@ -48,7 +48,7 @@ fn test_exitlessblocknotexitblock() {
 // test_nonvariableinputarg (test_checkgraph.py)
 
 #[test]
-#[should_panic]
+#[should_panic(expected = "block inputargs must be Variables")]
 fn test_nonvariableinputarg() {
     // Block([Constant(1)]) — startblock's inputargs must be Variables,
     // not Constants.
@@ -66,7 +66,7 @@ fn test_nonvariableinputarg() {
 // test_multiplydefinedvars (test_checkgraph.py)
 
 #[test]
-#[should_panic]
+#[should_panic(expected = "duplicate variable")]
 fn test_multiplydefinedvars_duplicate_inputarg() {
     let v = Variable::new();
     let startblock = Block::shared(vec![
@@ -84,7 +84,7 @@ fn test_multiplydefinedvars_duplicate_inputarg() {
 }
 
 #[test]
-#[should_panic]
+#[should_panic(expected = "duplicate variable")]
 fn test_multiplydefinedvars_input_and_op_result() {
     // v is both an inputarg and the result of an op — duplicate
     // definition.
@@ -108,7 +108,7 @@ fn test_multiplydefinedvars_input_and_op_result() {
 // test_varinmorethanoneblock (test_checkgraph.py)
 
 #[test]
-#[should_panic]
+#[should_panic(expected = "used in more than one block")]
 fn test_varinmorethanoneblock() {
     let v = Variable::new();
     let startblock = Block::shared(vec![]);
@@ -140,7 +140,7 @@ fn test_varinmorethanoneblock() {
 // test_useundefinedvar (test_checkgraph.py)
 
 #[test]
-#[should_panic]
+#[should_panic(expected = "used before definition")]
 fn test_useundefinedvar_in_link_args() {
     let v = Variable::new();
     let startblock = Block::shared(vec![]);
@@ -155,7 +155,7 @@ fn test_useundefinedvar_in_link_args() {
 }
 
 #[test]
-#[should_panic]
+#[should_panic(expected = "used before definition")]
 fn test_useundefinedvar_in_exitswitch() {
     let v = Variable::new();
     let startblock = Block::shared(vec![]);
@@ -183,7 +183,7 @@ fn test_useundefinedvar_in_exitswitch() {
 // most representative of the upstream failure mode.
 
 #[test]
-#[should_panic]
+#[should_panic(expected = "block without exitswitch has > 1 exits")]
 fn test_invalid_links_two_unconditional_exits() {
     let startblock = Block::shared(vec![]);
     let graph = FunctionGraph::new("g", startblock.clone());

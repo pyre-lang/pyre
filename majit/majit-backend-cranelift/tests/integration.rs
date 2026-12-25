@@ -1587,23 +1587,6 @@ fn test_call_release_gil_result_flows_through_trace() {
     );
 }
 
-#[test]
-fn test_call_release_gil_hooks_are_callable() {
-    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
-    // Parity with GIL release/reacquire semantics: verify that set_gil_hooks
-    // is callable and the shim infrastructure exists. Since OnceLock can only
-    // be set once per process, we just verify the API is available.
-    //
-    // The actual hook invocation is tested implicitly by the CallReleaseGilI
-    // tests above (the shim functions are always called; they just check
-    // whether a hook was installed).
-    use majit_backend_cranelift::set_gil_hooks;
-
-    // set_gil_hooks uses OnceLock, so it may fail silently if already set
-    // by another test. That's fine; we just verify the function is callable.
-    set_gil_hooks(|| {}, || {});
-}
-
 // Raw memory test helpers
 
 #[derive(Debug)]

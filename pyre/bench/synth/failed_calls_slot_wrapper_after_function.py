@@ -1,5 +1,5 @@
 # pyre-check: selfcheck
-# pyre-check: selfcheck-compiles=<module>
+# pyre-check: selfcheck-compiles=<module>,bridge:<module>
 # Residual TypeError from a user function, then from a slot wrapper
 # (`[].__len__`) on the same loop.  `arity_slot` looks inside `format!`,
 # which is `ll_int2dec` (rstr `STR`) plus `ll_strconcat`.  A wrap residual

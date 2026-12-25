@@ -1974,7 +1974,7 @@ fn collapsed_rawptr_formals_recover_tags_from_trampoline() {
     let span = serde_json::json!({"data": {
         "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
     }});
-    let i64_ty = serde_json::json!("I64");
+    let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
     let raw = serde_json::json!({"RawPtr": [{"Tuple": []}, "Mut"]});
     let impl_seg = serde_json::json!({"Impl": {"kind": "InherentImplBlock"}});
     let orig_name = serde_json::json!([
@@ -2017,6 +2017,7 @@ fn collapsed_rawptr_formals_recover_tags_from_trampoline() {
             "output": {"Tuple": []}
         },
         "body": {"Unstructured": {
+            "span": span,
             "locals": {
                 "arg_count": 6,
                 "locals": [
@@ -2028,7 +2029,8 @@ fn collapsed_rawptr_formals_recover_tags_from_trampoline() {
                     named_local(5, Some("__majit_arg_2_payload"), &i64_ty),
                     named_local(6, Some("__majit_arg_3"), &i64_ty)
                 ]
-            }
+            },
+            "body": [{"statements": [], "terminator": {"span": span, "kind": "Return"}}]
         }}
     });
     let llbc = llbc_with_types("fixture", vec![], vec![orig, trampoline]);

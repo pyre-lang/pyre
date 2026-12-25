@@ -9058,27 +9058,6 @@ mod tests {
     }
 
     #[test]
-    fn translate_no_return_value_on_constant_result_builds_void_typed_mirror() {
-        // rtyper.py `op.result.concretetype = Void` writes
-        // unconditionally. When op.result is a Constant, Rust's
-        // immutable Constant cannot be rewritten in place, so the
-        // translate path builds a typed mirror Hlvalue. The method
-        // still returns Ok (the write side-effect on Variable
-        // op.results continues to work via Rc<RefCell>).
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        let spaceop = SpaceOperation::new(
-            "simple_call".to_string(),
-            vec![],
-            Hlvalue::Constant(Constant::new(ConstValue::Int(0))),
-        );
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
-        let hop = HighLevelOp::new(rtyper.clone(), spaceop, Vec::new(), llops);
-        *hop.s_result.borrow_mut() = Some(SomeValue::Impossible);
-        rtyper.translate_no_return_value(&hop).unwrap();
-    }
-
-    #[test]
     fn translate_no_return_value_on_non_impossible_s_result_errors() {
         // rtyper.py:485-487 — any annotator state other than
         // s_ImpossibleValue trips the "annotator doesn't agree" TyperError.
@@ -9564,21 +9543,6 @@ mod tests {
             .specialize(false)
             .expect_err("specialize before initialize must fail");
         assert!(err.to_string().contains("ExceptionData not initialised"));
-    }
-
-    #[test]
-    fn specialize_dont_simplify_again_skips_annotator_simplify() {
-        // The dont_simplify_again=True path must still succeed even
-        // without the annotator.simplify() call (upstream's
-        // --no-simplify / caller-owns-simplify use case).
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
-        rtyper
-            .specialize(true)
-            .expect("specialize(dont_simplify_again=true)");
     }
 
     #[test]

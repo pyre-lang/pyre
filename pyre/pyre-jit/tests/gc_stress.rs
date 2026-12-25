@@ -37,30 +37,8 @@ use pyre_jit::eval::init_jit_hooks;
 /// still reading an operand must have that operand on the shadow stack.
 #[test]
 fn long_ops_keep_operands_across_collecting_digit_allocs() {
-    const CHILD: &str = "PYRE_LONG_OPS_GC_ROOT_TEST_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "long_ops_keep_operands_across_collecting_digit_allocs",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .env("PYRE_GC_STRESS_CHILD", "1")
-            .env("PYPY_GC_NURSERY", "1")
-            .env("PYPY_GC_NURSERY_DEBUG", "1")
-            .output()
-            .expect("run isolated long-op GC-root regression");
-        assert!(
-            output.status.success(),
-            "long op lost an operand across a collecting alloc ({}):\n{}\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-        return;
-    }
-    run_on_worker(
+    run_with_env(
+        &TINY_NURSERY,
         r#"
 LEFT = 10 ** 50 + 7
 RIGHT = 10 ** 25 + 3
@@ -115,30 +93,8 @@ assert got == 5000000000, got
 /// and moves the payload; the logarithm must re-read it afterwards.
 #[test]
 fn log10_rereads_long_payload_after_tofloat() {
-    const CHILD: &str = "PYRE_LOG10_LONG_GC_TEST_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "log10_rereads_long_payload_after_tofloat",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .env("PYRE_GC_STRESS_CHILD", "1")
-            .env("PYPY_GC_NURSERY", "1")
-            .env("PYPY_GC_NURSERY_DEBUG", "1")
-            .output()
-            .expect("run isolated log10 GC-root regression");
-        assert!(
-            output.status.success(),
-            "log10 read a moved long payload ({}):\n{}\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-        return;
-    }
-    run_on_worker(
+    run_with_env(
+        &TINY_NURSERY,
         r#"
 import math
 # Each iteration builds a fresh young payload and takes the overflow arm on
@@ -167,30 +123,8 @@ for e in range(309, 1200):
 /// `space.float(w_num)` first and never builds the bigint for `eEfFgG%`.
 #[test]
 fn format_float_presentation_of_int_keeps_operand_across_bigint_alloc() {
-    const CHILD: &str = "PYRE_FORMAT_FLOAT_INT_GC_TEST_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "format_float_presentation_of_int_keeps_operand_across_bigint_alloc",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .env("PYRE_GC_STRESS_CHILD", "1")
-            .env("PYPY_GC_NURSERY", "1")
-            .env("PYPY_GC_NURSERY_DEBUG", "1")
-            .output()
-            .expect("run isolated format-float-int GC-root regression");
-        assert!(
-            output.status.success(),
-            "format float presentation of int lost the operand across a collecting alloc ({}):\n{}\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-        return;
-    }
-    run_on_worker(
+    run_with_env(
+        &TINY_NURSERY,
         r#"
 def g(a):
     return format(a, ".2f")
@@ -217,36 +151,15 @@ assert format(10 ** 3, "e") == "1.000000e+03"
 /// from a register home that compiled code has not written yet.
 #[test]
 fn pickle_async_forcing_keeps_pending_result_out_of_frame() {
-    const CHILD: &str = "PYRE_PICKLE_ASYNC_FORCE_TEST_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        // Set nursery poisoning at process startup, not by mutating the
-        // environment underneath the other Rust test workers. The ordinary
-        // nursery can accidentally give an unwritten result home a zero.
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "pickle_async_forcing_keeps_pending_result_out_of_frame",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .env("PYRE_GC_STRESS_CHILD", "1")
-            .env("PYPY_GC_NURSERY_DEBUG", "1")
-            .output()
-            .expect("run isolated async-forcing regression");
-        assert!(
-            output.status.success(),
-            "async forcing read an unavailable call result ({}):\n{}\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-        return;
-    }
+    // Set nursery poisoning at process startup, not by mutating the
+    // environment underneath the other Rust test workers. The ordinary
+    // nursery can accidentally give an unwritten result home a zero.
     // test_bytes makes PyPicklerTests.loads hot. NEWOBJ_EX subsequently
     // enters Python from its residual Unpickler.load and forces that frame.
     // Collect after loads has returned; before the fix,
     // its old locals array contained nursery poison above valuestackdepth.
-    run_on_worker(
+    run_with_env(
+        &[("PYPY_GC_NURSERY_DEBUG", "1")],
         r#"
 import gc
 try:
@@ -373,14 +286,32 @@ fn run_harness(program: &str, name: &str, vacuity_label: &str) -> Result<(), Str
     Ok(())
 }
 
+/// The smallest nursery, protected after every minor collection.
+const TINY_NURSERY: [(&str, &str); 2] = [("PYPY_GC_NURSERY", "1"), ("PYPY_GC_NURSERY_DEBUG", "1")];
+const POISONED_NURSERY: [(&str, &str); 3] = [
+    ("PYPY_GC_NURSERY", "1"),
+    ("PYPY_GC_NURSERY_DEBUG", "1"),
+    ("MAJIT_GC_NURSERY_POISON", "1"),
+];
+
+fn run_on_worker(
+    program: &'static str,
+    name: &'static str,
+    vacuity_label: &'static str,
+    fail_msg: &'static str,
+) {
+    run_with_env(&[], program, name, vacuity_label, fail_msg);
+}
+
 /// Run one test in its own process, then `run_harness` on a 256 MiB worker.
 ///
 /// Unless `PYRE_GC_STRESS_CHILD` is set, re-exec this binary with `--exact`
-/// for the libtest thread name, `--nocapture`, and `--test-threads=1`. The
-/// child has the variable set and runs `run_harness` on the worker thread, so
-/// deep tracer / interpreter recursion stays off the default test stack. The
-/// child builds one GC through the same startup as `pyrex::real_main`.
-fn run_on_worker(
+/// for the libtest thread name and with `env`, which the collector reads at
+/// startup. A child that ran no test is a failure. The child has the variable
+/// set and runs `run_harness` on the worker thread, so deep tracer /
+/// interpreter recursion stays off the default test stack.
+fn run_with_env(
+    env: &[(&str, &str)],
     program: &'static str,
     name: &'static str,
     vacuity_label: &'static str,
@@ -388,19 +319,18 @@ fn run_on_worker(
 ) {
     if std::env::var_os("PYRE_GC_STRESS_CHILD").is_none() {
         let current = std::thread::current();
-        let test_name = current.name();
-        assert!(test_name.is_some(), "libtest names the test thread");
-        let test_name = test_name.unwrap();
+        let test_name = current.name().expect("libtest names the test thread");
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", test_name, "--nocapture", "--test-threads=1"])
             .env("PYRE_GC_STRESS_CHILD", "1")
+            .envs(env.iter().copied())
             .output()
             .expect("re-exec gc_stress test in its own process");
+        let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
-            output.status.success(),
-            "{fail_msg} ({})\n{}\n{}",
+            output.status.success() && stdout.contains("test result: ok. 1 passed"),
+            "{fail_msg} ({})\n{stdout}\n{}",
             output.status,
-            String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
         return;
@@ -991,28 +921,6 @@ assert result == 300, result
 /// come back as the same object with its contents intact.
 #[test]
 fn generator_send_throw_keeps_young_value_across_collection() {
-    const CHILD: &str = "PYRE_GENERATOR_RESUME_GC_ROOT_TEST_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "generator_send_throw_keeps_young_value_across_collection",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .env("PYPY_GC_NURSERY", "1")
-            .env("PYPY_GC_NURSERY_DEBUG", "1")
-            .output()
-            .expect("run isolated generator-resume GC-root regression");
-        assert!(
-            output.status.success(),
-            "generator send/throw lost a young value across a collecting alloc ({}):\n{}\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-        return;
-    }
     const PROGRAM: &str = r#"
 def echo():
     v = None
@@ -1043,7 +951,8 @@ def run():
 result = run()
 assert result == 600, result
 "#;
-    run_on_worker(
+    run_with_env(
+        &TINY_NURSERY,
         PROGRAM,
         "<generator_send_throw_young_value_gc_stress>",
         "generator send/throw young-value survival check",
@@ -1948,30 +1857,8 @@ assert hits == 60, hits
 /// `sorter.list`).
 #[test]
 fn list_richcompare_and_sort_boxes_survive_sibling_getitem() {
-    const CHILD: &str = "PYRE_LIST_RICHCOMPARE_GC_ROOT_TEST_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "list_richcompare_and_sort_boxes_survive_sibling_getitem",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .env("PYRE_GC_STRESS_CHILD", "1")
-            .env("PYPY_GC_NURSERY", "65536")
-            .env("PYPY_GC_NURSERY_DEBUG", "1")
-            .output()
-            .expect("run isolated list richcompare GC-root regression");
-        assert!(
-            output.status.success(),
-            "list compare/sort lost a boxed element across a sibling getitem ({}):\n{}\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-        return;
-    }
-    run_on_worker(
+    run_with_env(
+        &[("PYPY_GC_NURSERY", "65536"), ("PYPY_GC_NURSERY_DEBUG", "1")],
         r#"
 def check():
     assert [1] < [2]
@@ -2331,30 +2218,8 @@ while i < 40:
 /// the product collapses to 0.
 #[test]
 fn karatsuba_mul_keeps_operand_digits_across_collecting_allocs() {
-    const CHILD: &str = "PYRE_KARATSUBA_GC_ROOT_TEST_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "karatsuba_mul_keeps_operand_digits_across_collecting_allocs",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .env("PYRE_GC_STRESS_CHILD", "1")
-            .env("PYPY_GC_NURSERY", "1")
-            .env("PYPY_GC_NURSERY_DEBUG", "1")
-            .output()
-            .expect("run isolated karatsuba GC-root regression");
-        assert!(
-            output.status.success(),
-            "karatsuba mul/pow lost a digit array across a collecting alloc ({}):\n{}\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-        return;
-    }
-    run_on_worker(
+    run_with_env(
+        &TINY_NURSERY,
         r#"
 i = 0
 while i < 8:
@@ -2378,30 +2243,8 @@ while i < 8:
 /// `isinstance_w` reads a from-space word (address 0x2).
 #[test]
 fn compile_keeps_source_across_ast_import() {
-    const CHILD: &str = "PYRE_COMPILE_GC_ROOT_TEST_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "compile_keeps_source_across_ast_import",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .env("PYRE_GC_STRESS_CHILD", "1")
-            .env("PYPY_GC_NURSERY", "1")
-            .env("PYPY_GC_NURSERY_DEBUG", "1")
-            .output()
-            .expect("run isolated compile GC-root regression");
-        assert!(
-            output.status.success(),
-            "compile() lost its source across a collecting _ast import ({}):\n{}\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-        return;
-    }
-    run_on_worker(
+    run_with_env(
+        &TINY_NURSERY,
         r#"
 src = "x = 1\n"
 i = 0
@@ -2429,30 +2272,8 @@ while i < 8:
 /// and their field pointers have to live on slots across those mallocs.
 #[test]
 fn range_eq_keeps_operands_across_collecting_fromint() {
-    const CHILD: &str = "PYRE_RANGE_EQ_GC_ROOT_TEST_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "range_eq_keeps_operands_across_collecting_fromint",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .env("PYRE_GC_STRESS_CHILD", "1")
-            .env("PYPY_GC_NURSERY", "1")
-            .env("PYPY_GC_NURSERY_DEBUG", "1")
-            .output()
-            .expect("run isolated range-eq GC-root regression");
-        assert!(
-            output.status.success(),
-            "range == lost an operand across a collecting fromint ({}):\n{}\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-        return;
-    }
-    run_on_worker(
+    run_with_env(
+        &TINY_NURSERY,
         r#"
 i = 0
 while i < 8:
@@ -2478,30 +2299,8 @@ while i < 8:
 /// empty cell (`NameError: __class__`) or `w_type_ready` walks poison.
 #[test]
 fn classcell_survives_ready_weakref_alloc() {
-    const CHILD: &str = "PYRE_CLASSCELL_GC_ROOT_TEST_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "classcell_survives_ready_weakref_alloc",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .env("PYRE_GC_STRESS_CHILD", "1")
-            .env("PYPY_GC_NURSERY", "1")
-            .env("PYPY_GC_NURSERY_DEBUG", "1")
-            .output()
-            .expect("run isolated classcell GC-root regression");
-        assert!(
-            output.status.success(),
-            "classcell / type.ready lost a livevar across weakref alloc ({}):\n{}\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-        return;
-    }
-    run_on_worker(
+    run_with_env(
+        &TINY_NURSERY,
         r#"
 i = 0
 while i < 8:
@@ -2528,30 +2327,8 @@ while i < 8:
 /// be re-read before the store into a new payload.
 #[test]
 fn rbigint_handles_survive_boxing_and_digit_allocs() {
-    const CHILD: &str = "PYRE_RBIGINT_HANDLE_GC_ROOT_TEST_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "rbigint_handles_survive_boxing_and_digit_allocs",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .env("PYRE_GC_STRESS_CHILD", "1")
-            .env("PYPY_GC_NURSERY", "1")
-            .env("PYPY_GC_NURSERY_DEBUG", "1")
-            .output()
-            .expect("run isolated rbigint-handle GC-root regression");
-        assert!(
-            output.status.success(),
-            "rbigint handle lost _digits across a collecting alloc ({}):\n{}\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-        return;
-    }
-    run_on_worker(
+    run_with_env(
+        &TINY_NURSERY,
         r#"
 import math
 i = 0
@@ -2594,30 +2371,8 @@ while i < 8:
 /// either looped in GC or returned a wrong value.
 #[test]
 fn rbigint_pow_isqrt_divmod_survive_tiny_nursery() {
-    const CHILD: &str = "PYRE_RBIGINT_POW_ISQRT_DIVMOD_GC_ROOT_TEST_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "rbigint_pow_isqrt_divmod_survive_tiny_nursery",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .env("PYRE_GC_STRESS_CHILD", "1")
-            .env("PYPY_GC_NURSERY", "1")
-            .env("PYPY_GC_NURSERY_DEBUG", "1")
-            .output()
-            .expect("run isolated pow/isqrt/divmod GC-root regression");
-        assert!(
-            output.status.success(),
-            "pow/isqrt/divmod lost a handle across a collecting alloc ({}):\n{}\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-        return;
-    }
-    run_on_worker(
+    run_with_env(
+        &TINY_NURSERY,
         r#"
 import math
 BIG = (1 << 200) + 12345
@@ -2655,30 +2410,8 @@ while i < 8:
 /// that copy — same shape as `list_method_pop` / `index_bounds_not_none`.
 #[test]
 fn gateway_index_args_survive_collect() {
-    const CHILD: &str = "PYRE_GATEWAY_INDEX_GC_ROOT_TEST_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "gateway_index_args_survive_collect",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .env("PYRE_GC_STRESS_CHILD", "1")
-            .env("PYPY_GC_NURSERY", "1")
-            .env("PYPY_GC_NURSERY_DEBUG", "1")
-            .output()
-            .expect("run isolated gateway-index GC-root regression");
-        assert!(
-            output.status.success(),
-            "gateway index args lost a livevar across __index__ ({}):\n{}\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-        return;
-    }
-    run_on_worker(
+    run_with_env(
+        &TINY_NURSERY,
         r#"
 class Idx:
     def __init__(self, n):
@@ -2709,30 +2442,8 @@ while i < 8:
 /// gathered payload have to be shadow-stack slots (`index_bounds_not_none`).
 #[test]
 fn sre_buffer_subject_survives_bound_conversion() {
-    const CHILD: &str = "PYRE_SRE_BUFFER_GC_ROOT_TEST_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "sre_buffer_subject_survives_bound_conversion",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .env("PYRE_GC_STRESS_CHILD", "1")
-            .env("PYPY_GC_NURSERY", "1")
-            .env("PYPY_GC_NURSERY_DEBUG", "1")
-            .output()
-            .expect("run isolated sre-buffer GC-root regression");
-        assert!(
-            output.status.success(),
-            "sre buffer subject lost across collecting __index__ ({}):\n{}\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-        return;
-    }
-    run_on_worker(
+    run_with_env(
+        &TINY_NURSERY,
         r#"
 import re
 class Idx:
@@ -2761,30 +2472,8 @@ while i < 8:
 /// _compute_item` / `_compute_slice`).
 #[test]
 fn range_getitem_slice_survives_fromint() {
-    const CHILD: &str = "PYRE_RANGE_GETITEM_GC_ROOT_TEST_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "range_getitem_slice_survives_fromint",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .env("PYRE_GC_STRESS_CHILD", "1")
-            .env("PYPY_GC_NURSERY", "1")
-            .env("PYPY_GC_NURSERY_DEBUG", "1")
-            .output()
-            .expect("run isolated range-getitem GC-root regression");
-        assert!(
-            output.status.success(),
-            "range getitem/slice lost a livevar across fromint ({}):\n{}\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-        return;
-    }
-    run_on_worker(
+    run_with_env(
+        &TINY_NURSERY,
         r#"
 class Idx:
     def __init__(self, n):
@@ -2811,30 +2500,8 @@ while i < 8:
 /// malloc have to re-read them (`W_UnicodeDecodeError.descr_init`).
 #[test]
 fn unicode_decode_error_fields_survive_wrapper_alloc() {
-    const CHILD: &str = "PYRE_UNICODE_DECODE_GC_ROOT_TEST_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "unicode_decode_error_fields_survive_wrapper_alloc",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .env("PYRE_GC_STRESS_CHILD", "1")
-            .env("PYPY_GC_NURSERY", "1")
-            .env("PYPY_GC_NURSERY_DEBUG", "1")
-            .output()
-            .expect("run isolated unicode-decode GC-root regression");
-        assert!(
-            output.status.success(),
-            "UnicodeDecodeError fields lost across wrapper malloc ({}):\n{}\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-        return;
-    }
-    run_on_worker(
+    run_with_env(
+        &TINY_NURSERY,
         r#"
 i = 0
 while i < 8:
@@ -2857,30 +2524,8 @@ while i < 8:
 /// A callee pin does not rewrite the caller's natives.
 #[test]
 fn build_class_metaclass_survives_prepare() {
-    const CHILD: &str = "PYRE_BUILD_CLASS_METACLASS_GC_ROOT_TEST_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "build_class_metaclass_survives_prepare",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .env("PYRE_GC_STRESS_CHILD", "1")
-            .env("PYPY_GC_NURSERY", "1")
-            .env("PYPY_GC_NURSERY_DEBUG", "1")
-            .output()
-            .expect("run isolated build-class metaclass GC-root regression");
-        assert!(
-            output.status.success(),
-            "metaclass lost across __prepare__ ({}):\n{}\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-        return;
-    }
-    run_on_worker(
+    run_with_env(
+        &TINY_NURSERY,
         r#"
 class Prepare(type):
     @classmethod
@@ -2904,30 +2549,8 @@ assert Built.seen is True
 /// must be reloaded from its slot before `w_exception_set_args`.
 #[test]
 fn os_error_args_survive_wrapper_alloc() {
-    const CHILD: &str = "PYRE_OS_ERROR_ARGS_GC_ROOT_TEST_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "os_error_args_survive_wrapper_alloc",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .env("PYRE_GC_STRESS_CHILD", "1")
-            .env("PYPY_GC_NURSERY", "1")
-            .env("PYPY_GC_NURSERY_DEBUG", "1")
-            .output()
-            .expect("run isolated OSError GC-root regression");
-        assert!(
-            output.status.success(),
-            "OSError args lost across wrapper malloc ({}):\n{}\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-        return;
-    }
-    run_on_worker(
+    run_with_env(
+        &TINY_NURSERY,
         r#"
 i = 0
 while i < 8:
@@ -2950,26 +2573,8 @@ while i < 8:
 /// is already an `int` (`W_LongObject`), so the range must keep that ref.
 #[test]
 fn range_keeps_original_long_bound() {
-    const CHILD: &str = "PYRE_RANGE_LONG_BOUND_GC_ROOT_TEST_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "range_keeps_original_long_bound", "--nocapture"])
-            .env(CHILD, "1")
-            .env("PYRE_GC_STRESS_CHILD", "1")
-            .env("PYPY_GC_NURSERY", "1")
-            .env("PYPY_GC_NURSERY_DEBUG", "1")
-            .output()
-            .expect("run isolated range long-bound identity regression");
-        assert!(
-            output.status.success(),
-            "range lost the original long bound ({}):\n{}\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-        return;
-    }
-    run_on_worker(
+    run_with_env(
+        &TINY_NURSERY,
         r#"
 i = 2 ** 64
 j = 0
@@ -2991,30 +2596,8 @@ while j < 8:
 /// between those conversions.
 #[test]
 fn marshal_tuple_constants_survive_collecting_int_conversion() {
-    const CHILD: &str = "PYRE_OBJ_TO_CONSTANT_DATA_GC_ROOT_TEST_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "marshal_tuple_constants_survive_collecting_int_conversion",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .env("PYRE_GC_STRESS_CHILD", "1")
-            .env("PYPY_GC_NURSERY", "4096")
-            .env("PYPY_GC_NURSERY_DEBUG", "1")
-            .output()
-            .expect("run isolated obj_to_constant_data GC-root regression");
-        assert!(
-            output.status.success(),
-            "tuple constant conversion lost its container ({}):\n{}\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-        return;
-    }
-    run_on_worker(
+    run_with_env(
+        &[("PYPY_GC_NURSERY", "4096"), ("PYPY_GC_NURSERY_DEBUG", "1")],
         r#"
 import marshal
 T = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, (11, 12), 13)
@@ -3039,31 +2622,12 @@ while i < 16:
 /// `__eq__` used to move those keys and the next compare read the corpse.
 #[test]
 fn set_update_traces_storage_orphaned_by_eq_clear() {
-    const CHILD: &str = "PYRE_SET_ORPHAN_STORAGE_GC_TEST_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "set_update_traces_storage_orphaned_by_eq_clear",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .env("PYRE_GC_STRESS_CHILD", "1")
-            .env("PYRE_JIT", "0")
-            .env("PYPY_GC_NURSERY", "1048576")
-            .env("PYPY_GC_NURSERY_DEBUG", "1")
-            .output()
-            .expect("run isolated set orphan-storage regression");
-        assert!(
-            output.status.success(),
-            "set update lost a key in a storage box detached by clear ({}):\n{}\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-        return;
-    }
-    run_on_worker(
+    run_with_env(
+        &[
+            ("PYRE_JIT", "0"),
+            ("PYPY_GC_NURSERY", "1048576"),
+            ("PYPY_GC_NURSERY_DEBUG", "1"),
+        ],
         r#"
 class Bad:
     def __init__(self, n):
@@ -3108,31 +2672,12 @@ assert len(right) == 30, len(right)
 /// prebuilt header, the next minor left `w_name` naming a moved string.
 #[test]
 fn builtin_name_cached_on_a_builtin_held_only_by_a_list() {
-    const CHILD: &str = "PYRE_BUILTIN_NAME_CACHE_GC_TEST_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "builtin_name_cached_on_a_builtin_held_only_by_a_list",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .env("PYRE_GC_STRESS_CHILD", "1")
-            .env("PYRE_JIT", "0")
-            .env("PYPY_GC_NURSERY", "1048576")
-            .env("PYPY_GC_NURSERY_DEBUG", "1")
-            .output()
-            .expect("run isolated builtin __name__ cache regression");
-        assert!(
-            output.status.success(),
-            "a builtin's cached __name__ went stale after a minor ({}):\n{}\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-        return;
-    }
-    run_on_worker(
+    run_with_env(
+        &[
+            ("PYRE_JIT", "0"),
+            ("PYPY_GC_NURSERY", "1048576"),
+            ("PYPY_GC_NURSERY_DEBUG", "1"),
+        ],
         r#"
 import math
 holder = [math.gcd]
@@ -3164,31 +2709,12 @@ while i < 5:
 /// `fromint` after `self` is read. Each read a moved digit array.
 #[test]
 fn rbigint_handles_stay_rooted_across_digit_allocations() {
-    const CHILD: &str = "PYRE_RBIGINT_ROOTS_GC_TEST_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "rbigint_handles_stay_rooted_across_digit_allocations",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .env("PYRE_GC_STRESS_CHILD", "1")
-            .env("PYRE_JIT", "0")
-            .env("PYPY_GC_NURSERY", "1048576")
-            .env("PYPY_GC_NURSERY_DEBUG", "1")
-            .output()
-            .expect("run isolated rbigint rooting regression");
-        assert!(
-            output.status.success(),
-            "an rbigint handle read a moved digit array ({}):\n{}\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-        return;
-    }
-    run_on_worker(
+    run_with_env(
+        &[
+            ("PYRE_JIT", "0"),
+            ("PYPY_GC_NURSERY", "1048576"),
+            ("PYPY_GC_NURSERY_DEBUG", "1"),
+        ],
         r#"
 import sys
 sys.set_int_max_str_digits(0)
@@ -3226,31 +2752,8 @@ while j < 20:
 /// is what opens that window. The shift must stay the integer product.
 #[test]
 fn long_shift_identity_survives_poisoned_nursery() {
-    const CHILD: &str = "PYRE_LONG_SHIFT_POISON_GC_TEST_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "long_shift_identity_survives_poisoned_nursery",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .env("PYRE_GC_STRESS_CHILD", "1")
-            .env("PYPY_GC_NURSERY", "1")
-            .env("PYPY_GC_NURSERY_DEBUG", "1")
-            .env("MAJIT_GC_NURSERY_POISON", "1")
-            .output()
-            .expect("run isolated long-shift nursery regression");
-        assert!(
-            output.status.success(),
-            "a shift read a recycled nursery word ({}):\n{}\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-        return;
-    }
-    run_on_worker(
+    run_with_env(
+        &POISONED_NURSERY,
         r#"
 poison = -6148914691236517206
 i = 0
@@ -3277,29 +2780,8 @@ while i < 2000:
 /// that empty dict, not the positional argument and not an unbound local.
 #[test]
 fn positional_call_binds_an_empty_varkeywords_dict() {
-    const CHILD: &str = "PYRE_VARKEYWORDS_GC_TEST_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "positional_call_binds_an_empty_varkeywords_dict",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .env("PYRE_GC_STRESS_CHILD", "1")
-            .env("PYPY_GC_NURSERY", "1")
-            .output()
-            .expect("run isolated varkeywords regression");
-        assert!(
-            output.status.success(),
-            "a positional call mis-bound **kwargs ({}):\n{}\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-        return;
-    }
-    run_on_worker(
+    run_with_env(
+        &[("PYPY_GC_NURSERY", "1")],
         r#"
 def f(a, **k):
     return a + len(k)
@@ -3369,30 +2851,8 @@ assert raised
 /// (`setarrayitem_gc` write-barrier).
 #[test]
 fn kwargs_dict_survives_collection_inside_parse_into_scope() {
-    const CHILD: &str = "PYRE_PARSE_INTO_SCOPE_KWARGS_GC_TEST_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "kwargs_dict_survives_collection_inside_parse_into_scope",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .env("PYRE_GC_STRESS_CHILD", "1")
-            .env("PYPY_GC_NURSERY", "1")
-            .env("PYPY_GC_NURSERY_DEBUG", "1")
-            .env("MAJIT_GC_NURSERY_POISON", "1")
-            .output()
-            .expect("run isolated parse_into_scope kwargs regression");
-        assert!(
-            output.status.success(),
-            "kwargs dict was lost across parse_into_scope:\n{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-        return;
-    }
-    run_on_worker(
+    run_with_env(
+        &POISONED_NURSERY,
         r#"
 def f(**k):
     j = 0
@@ -3502,31 +2962,8 @@ assert got.count(14) == 40, got
 /// reference to the generator is gone, the frame no longer reports it.
 #[test]
 fn generator_backlink_survives_minor_after_external_refs_drop() {
-    const CHILD: &str = "PYRE_GENERATOR_BACKLINK_GC_TEST_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "generator_backlink_survives_minor_after_external_refs_drop",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .env("PYRE_GC_STRESS_CHILD", "1")
-            .env("PYPY_GC_NURSERY", "1")
-            .env("PYPY_GC_NURSERY_DEBUG", "1")
-            .env("MAJIT_GC_NURSERY_POISON", "1")
-            .output()
-            .expect("run isolated generator-backlink regression");
-        assert!(
-            output.status.success(),
-            "frame backlink read freed generator memory ({}):\n{}\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-        return;
-    }
-    run_on_worker(
+    run_with_env(
+        &POISONED_NURSERY,
         r#"
 import gc
 
@@ -3562,31 +2999,8 @@ assert frame.f_generator is None, frame.f_generator
 /// local in from-space; the following doc store must reload it.
 #[test]
 fn property_init_doc_reloads_after_getter_getattribute() {
-    const CHILD: &str = "PYRE_PROPERTY_INIT_DOC_GC_TEST_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "property_init_doc_reloads_after_getter_getattribute",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .env("PYRE_GC_STRESS_CHILD", "1")
-            .env("PYPY_GC_NURSERY", "1")
-            .env("PYPY_GC_NURSERY_DEBUG", "1")
-            .env("MAJIT_GC_NURSERY_POISON", "1")
-            .output()
-            .expect("run isolated property-init doc regression");
-        assert!(
-            output.status.success(),
-            "property init stored __doc__ through a moved property ({}):\n{}\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-        return;
-    }
-    run_on_worker(
+    run_with_env(
+        &POISONED_NURSERY,
         r#"
 import gc
 
@@ -3616,31 +3030,8 @@ assert p.fget is g
 /// `self` afterwards.
 #[test]
 fn property_isabstract_reloads_between_accessors() {
-    const CHILD: &str = "PYRE_PROPERTY_ISABSTRACT_GC_TEST_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "property_isabstract_reloads_between_accessors",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .env("PYRE_GC_STRESS_CHILD", "1")
-            .env("PYPY_GC_NURSERY", "1")
-            .env("PYPY_GC_NURSERY_DEBUG", "1")
-            .env("MAJIT_GC_NURSERY_POISON", "1")
-            .output()
-            .expect("run isolated property-isabstract regression");
-        assert!(
-            output.status.success(),
-            "property.__isabstractmethod__ read a moved property ({}):\n{}\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-        return;
-    }
-    run_on_worker(
+    run_with_env(
+        &POISONED_NURSERY,
         r#"
 import gc
 
@@ -3669,31 +3060,8 @@ assert p.__isabstractmethod__ is True
 /// (`MAJIT_GC_NURSERY_POISON`).
 #[test]
 fn property_no_accessor_reloads_after_name_repr() {
-    const CHILD: &str = "PYRE_PROPERTY_NO_ACCESSOR_GC_TEST_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "property_no_accessor_reloads_after_name_repr",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .env("PYRE_GC_STRESS_CHILD", "1")
-            .env("PYPY_GC_NURSERY", "1")
-            .env("PYPY_GC_NURSERY_DEBUG", "1")
-            .env("MAJIT_GC_NURSERY_POISON", "1")
-            .output()
-            .expect("run isolated property-no-accessor regression");
-        assert!(
-            output.status.success(),
-            "missing-accessor error read a moved name after %R ({}):\n{}\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-        return;
-    }
-    run_on_worker(
+    run_with_env(
+        &POISONED_NURSERY,
         r#"
 import gc
 
@@ -3730,31 +3098,8 @@ else:
 /// `MAJIT_GC_NURSERY_POISON` fills with `0xAA`.
 #[test]
 fn memoryview_buffer_wrapper_release_reloads_after_override() {
-    const CHILD: &str = "PYRE_MEMORYVIEW_WRAPPER_RELEASE_GC_TEST_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "memoryview_buffer_wrapper_release_reloads_after_override",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .env("PYRE_GC_STRESS_CHILD", "1")
-            .env("PYPY_GC_NURSERY", "1")
-            .env("PYPY_GC_NURSERY_DEBUG", "1")
-            .env("MAJIT_GC_NURSERY_POISON", "1")
-            .output()
-            .expect("run isolated memoryview wrapper-release regression");
-        assert!(
-            output.status.success(),
-            "buffer-wrapper release read a moved memoryview ({}):\n{}\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-        return;
-    }
-    run_on_worker(
+    run_with_env(
+        &POISONED_NURSERY,
         r#"
 import gc
 
@@ -3867,30 +3212,8 @@ assert add(1, 2) == 3
 /// stale native Vec words (`MAJIT_GC_NURSERY_POISON`).
 #[test]
 fn profiled_builtin_keyword_names_reload_after_hooks() {
-    const CHILD: &str = "PYRE_PROFILE_KW_NAMES_GC_TEST_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "profiled_builtin_keyword_names_reload_after_hooks",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .env("PYRE_GC_STRESS_CHILD", "1")
-            .env("PYPY_GC_NURSERY", "1")
-            .env("PYPY_GC_NURSERY_DEBUG", "1")
-            .env("MAJIT_GC_NURSERY_POISON", "1")
-            .output()
-            .expect("run isolated profiled-keyword-name GC-root regression");
-        assert!(
-            output.status.success(),
-            "profiled builtin read a moved keyword name:\n{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-        return;
-    }
-    run_on_worker(
+    run_with_env(
+        &POISONED_NURSERY,
         r#"
 import gc
 import io
@@ -3932,30 +3255,12 @@ finally:
 /// operands rather than dangling nursery pointers.
 #[test]
 fn arguments_jit_hopeless_builtin_and_call_kw_survive_nursery_flip() {
-    const CHILD: &str = "PYRE_ARGS_JIT_NURSERY_GC_TEST_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "arguments_jit_hopeless_builtin_and_call_kw_survive_nursery_flip",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .env("PYRE_GC_STRESS_CHILD", "1")
-            .env("PYPY_GC_NURSERY", "64k")
-            .env("PYPY_GC_DEBUG", "1")
-            .env("PYPY_GC_NURSERY_DEBUG", "1")
-            .output()
-            .expect("run isolated JIT Arguments nursery-flip GC regression");
-        assert!(
-            output.status.success(),
-            "JIT Arguments read a stale nursery pointer:\n{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-        return;
-    }
-    run_on_worker(
+    run_with_env(
+        &[
+            ("PYPY_GC_NURSERY", "64k"),
+            ("PYPY_GC_DEBUG", "1"),
+            ("PYPY_GC_NURSERY_DEBUG", "1"),
+        ],
         r#"
 prefix = "test"
 names = [f"test_{i}" for i in range(60)] + [f"helper_{i}" for i in range(60)]
@@ -4002,30 +3307,12 @@ assert kw_hits == 6000
 ///    boxes before seeding an inlined callee that enters user compare ops.
 #[test]
 fn zip_stop_iteration_mro_blackhole_and_compareop_inline_survive_nursery_flip() {
-    const CHILD: &str = "PYRE_ZIP_MRO_COMPAREOP_GC_TEST_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "zip_stop_iteration_mro_blackhole_and_compareop_inline_survive_nursery_flip",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .env("PYRE_GC_STRESS_CHILD", "1")
-            .env("PYPY_GC_NURSERY", "64k")
-            .env("PYPY_GC_DEBUG", "1")
-            .env("PYPY_GC_NURSERY_DEBUG", "1")
-            .output()
-            .expect("run isolated zip MRO blackhole and inline compareop GC regression");
-        assert!(
-            output.status.success(),
-            "zip MRO blackhole or inline compareop hit a stale/mismatched pointer:\n{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-        return;
-    }
-    run_on_worker(
+    run_with_env(
+        &[
+            ("PYPY_GC_NURSERY", "64k"),
+            ("PYPY_GC_DEBUG", "1"),
+            ("PYPY_GC_NURSERY_DEBUG", "1"),
+        ],
         r#"
 from itertools import repeat
 
@@ -4082,30 +3369,12 @@ assert hits == 400
 ///    inlining `CALL_KW` callees entering user/rich compare operations.
 #[test]
 fn formatting_specialised_tuple_and_match_signature_compareop_survive_nursery_flip() {
-    const CHILD: &str = "PYRE_FMT_MATCH_SIG_GC_TEST_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "formatting_specialised_tuple_and_match_signature_compareop_survive_nursery_flip",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .env("PYRE_GC_STRESS_CHILD", "1")
-            .env("PYPY_GC_NURSERY", "64k")
-            .env("PYPY_GC_DEBUG", "1")
-            .env("PYPY_GC_NURSERY_DEBUG", "1")
-            .output()
-            .expect("run isolated formatting and match_signature GC regression");
-        assert!(
-            output.status.success(),
-            "specialised-tuple percent formatting or CALL_KW compareop hit a stale pointer:\n{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-        return;
-    }
-    run_on_worker(
+    run_with_env(
+        &[
+            ("PYPY_GC_NURSERY", "64k"),
+            ("PYPY_GC_DEBUG", "1"),
+            ("PYPY_GC_NURSERY_DEBUG", "1"),
+        ],
         r#"
 def churn_percent_formatting():
     total = 0
@@ -4188,32 +3457,13 @@ run_kde_like()
 ///    (`w_dict_delitem_str`), and strategy transitions (`Unicode` -> `Object`).
 #[test]
 fn gc_stress_startup_codecs_string_and_type_dict_rooting() {
-    const CHILD: &str = "PYRE_STARTUP_CODECS_STRING_TYPEDICT_GC_TEST_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "gc_stress_startup_codecs_string_and_type_dict_rooting",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .env("PYRE_GC_STRESS_CHILD", "1")
-            .env("MAJIT_GC_STRESS_TRACE_ALLOC", "1")
-            .env("PYPY_GC_NURSERY", "64k")
-            .env("PYPY_GC_DEBUG", "1")
-            .env("PYPY_GC_NURSERY_DEBUG", "1")
-            .output()
-            .expect("run isolated startup/codecs/_string/type_dict stress regression");
-        assert!(
-            output.status.success(),
-            "startup/codecs/_string/type_dict/weakref failed under MAJIT_GC_STRESS_TRACE_ALLOC=1 ({}):\n{}\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-        return;
-    }
-    run_on_worker(
+    run_with_env(
+        &[
+            ("MAJIT_GC_STRESS_TRACE_ALLOC", "1"),
+            ("PYPY_GC_NURSERY", "64k"),
+            ("PYPY_GC_DEBUG", "1"),
+            ("PYPY_GC_NURSERY_DEBUG", "1"),
+        ],
         r#"
 import _codecs
 import _string
@@ -4284,32 +3534,13 @@ assert "k" not in wvd
 ///   `KWARGS_PROMOTE_THRESHOLD` before `w_dict_store`.
 #[test]
 fn gc_stress_kwargs_dict_strategy_switch_rooting() {
-    const CHILD: &str = "PYRE_KWARGS_DICT_SWITCH_GC_TEST_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "gc_stress_kwargs_dict_strategy_switch_rooting",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .env("PYRE_GC_STRESS_CHILD", "1")
-            .env("MAJIT_GC_STRESS_TRACE_ALLOC", "1")
-            .env("PYPY_GC_NURSERY", "64k")
-            .env("PYPY_GC_DEBUG", "1")
-            .env("PYPY_GC_NURSERY_DEBUG", "1")
-            .output()
-            .expect("run isolated KwargsDictStrategy switch GC-root regression");
-        assert!(
-            output.status.success(),
-            "KwargsDictStrategy switch lost receiver/key/value under MAJIT_GC_STRESS_TRACE_ALLOC=1 ({}):\n{}\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-        return;
-    }
-    run_on_worker(
+    run_with_env(
+        &[
+            ("MAJIT_GC_STRESS_TRACE_ALLOC", "1"),
+            ("PYPY_GC_NURSERY", "64k"),
+            ("PYPY_GC_DEBUG", "1"),
+            ("PYPY_GC_NURSERY_DEBUG", "1"),
+        ],
         r#"
 def make_kw(**kw):
     return kw

@@ -5116,7 +5116,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic]
+    #[should_panic(expected = "numitemoffsets <= 1")]
     fn interior_ptr_repr_rejects_multiple_item_offsets_like_rptr_init() {
         use crate::translator::rtyper::lltypesystem::lltype::{Array, InteriorOffset, InteriorPtr};
 

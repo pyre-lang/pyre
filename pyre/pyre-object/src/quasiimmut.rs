@@ -549,141 +549,45 @@ mod tests {
         assert!(!field.is_installed());
     }
 
-    /// After [`quasi_immut_store!`] returns, the field lock is free. The macro
-    /// takes either arm of [`QuasiImmutField::begin_store`] depending on
-    /// `objlock::stripes_taken`. Either way the lock is free afterwards. The
-    /// locked arm is pinned by the `begin_store_locked_*` tests.
+    /// [`quasi_immut_store!`] holds the field lock during the store when
+    /// `objlock::stripes_taken`, and frees it on every way out of the store.
     #[test]
     fn quasi_immut_store_releases_the_field_lock() {
-        let owned = TestField::new();
-        let field = owned.field();
-        crate::quasi_immut_store!(field =>
-            let _ = ();
-        );
-        let mutex = field.lock.load(Ordering::Acquire);
-        if !mutex.is_null() {
-            assert!(
-                unsafe { (*mutex).0.try_lock() }.is_some(),
-                "the field lock must be free after quasi_immut_store returns"
-            );
-        }
-        let _guard = field.lock();
-    }
-
-    /// A panic inside the store statements drops the [`QuasiImmutField::begin_store`]
-    /// guard, so the field lock is free afterwards. The macro takes either arm
-    /// depending on `objlock::stripes_taken`. Either way the lock is free
-    /// afterwards. The locked arm is pinned by the `begin_store_locked_*` tests.
-    #[test]
-    fn quasi_immut_store_releases_the_field_lock_on_panic() {
-        let owned = TestField::new();
-        let field = owned.field();
-        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::gil_ready::publish_gil_ready_for_test();
+        assert!(crate::objlock::stripes_taken());
+        let is_free = |field: &QuasiImmutField<'_>| {
+            let mutex = field.lock.load(Ordering::Acquire);
+            assert!(!mutex.is_null(), "the store allocates the lock box");
+            unsafe { (*mutex).0.try_lock() }.is_some()
+        };
+        let normal = |field: &QuasiImmutField<'_>| {
             crate::quasi_immut_store!(field =>
-                panic!("store body");
+                assert!(!is_free(field), "the lock is held during the store");
             );
-        }));
-        assert!(panicked.is_err());
-        let mutex = field.lock.load(Ordering::Acquire);
-        if !mutex.is_null() {
-            assert!(
-                unsafe { (*mutex).0.try_lock() }.is_some(),
-                "the field lock must be free after the store body panics"
-            );
-        }
-        let _guard = unsafe { field.begin_store() };
-    }
-
-    /// An early `return` from a closure that runs the store statements drops
-    /// the [`QuasiImmutField::begin_store`] guard, so the field lock is free
-    /// afterwards. The macro takes either arm depending on
-    /// `objlock::stripes_taken`. Either way the lock is free afterwards. The
-    /// locked arm is pinned by the `begin_store_locked_*` tests.
-    #[test]
-    fn quasi_immut_store_releases_the_field_lock_on_early_return() {
-        let owned = TestField::new();
-        let field = owned.field();
-        (|| {
+        };
+        let early_return = |field: &QuasiImmutField<'_>| {
             crate::quasi_immut_store!(field =>
                 return;
             );
-        })();
-        let mutex = field.lock.load(Ordering::Acquire);
-        if !mutex.is_null() {
-            assert!(
-                unsafe { (*mutex).0.try_lock() }.is_some(),
-                "the field lock must be free after an early return from the store body"
-            );
+        };
+        let unwind = |field: &QuasiImmutField<'_>| {
+            let store = std::panic::AssertUnwindSafe(|| {
+                crate::quasi_immut_store!(field =>
+                    panic!("store body");
+                );
+            });
+            assert!(std::panic::catch_unwind(store).is_err());
+        };
+        for (exit, store) in [
+            ("normal", &normal as &dyn Fn(&QuasiImmutField<'_>)),
+            ("return", &early_return),
+            ("panic", &unwind),
+        ] {
+            let owned = TestField::new();
+            let field = owned.field();
+            store(&field);
+            assert!(is_free(&field), "{exit}");
         }
-        let _guard = field.lock();
-    }
-
-    /// [`QuasiImmutField::begin_store_locked`] allocates the lock box and
-    /// releases it when the guard drops on a normal exit.
-    #[test]
-    fn begin_store_locked_releases_the_field_lock() {
-        let owned = TestField::new();
-        let field = owned.field();
-        {
-            let _guard = unsafe { field.begin_store_locked() };
-            let _ = ();
-        }
-        let mutex = field.lock.load(Ordering::Acquire);
-        assert!(
-            !mutex.is_null(),
-            "begin_store allocates the lock box on first use"
-        );
-        assert!(
-            unsafe { (*mutex).0.try_lock() }.is_some(),
-            "the field lock must be free after begin_store_locked returns"
-        );
-        let _guard = field.lock();
-    }
-
-    /// A panic while the [`QuasiImmutField::begin_store_locked`] guard is live
-    /// drops it, so the field lock is free afterwards.
-    #[test]
-    fn begin_store_locked_releases_the_field_lock_on_panic() {
-        let owned = TestField::new();
-        let field = owned.field();
-        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = unsafe { field.begin_store_locked() };
-            panic!("store body");
-        }));
-        assert!(panicked.is_err());
-        let mutex = field.lock.load(Ordering::Acquire);
-        assert!(
-            !mutex.is_null(),
-            "begin_store allocates the lock box on first use"
-        );
-        assert!(
-            unsafe { (*mutex).0.try_lock() }.is_some(),
-            "the field lock must be free after the store body panics"
-        );
-        let _guard = unsafe { field.begin_store_locked() };
-    }
-
-    /// An early `return` from a closure that holds the
-    /// [`QuasiImmutField::begin_store_locked`] guard drops it, so the field
-    /// lock is free afterwards.
-    #[test]
-    fn begin_store_locked_releases_the_field_lock_on_early_return() {
-        let owned = TestField::new();
-        let field = owned.field();
-        (|| {
-            let _guard = unsafe { field.begin_store_locked() };
-            return;
-        })();
-        let mutex = field.lock.load(Ordering::Acquire);
-        assert!(
-            !mutex.is_null(),
-            "begin_store allocates the lock box on first use"
-        );
-        assert!(
-            unsafe { (*mutex).0.try_lock() }.is_some(),
-            "the field lock must be free after an early return from the store body"
-        );
-        let _guard = field.lock();
     }
 
     /// [`quasi_immut_store!`] unlinks the instance and flips every registered

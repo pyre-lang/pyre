@@ -1437,13 +1437,6 @@ mod tests {
 
     #[test]
     #[should_panic(expected = "position-only")]
-    fn from_opref_position_only_panics() {
-        let arena = CompileArena::new();
-        let _ = Operand::from_opref_in(OpRef::IntOp(3), &arena);
-    }
-
-    #[test]
-    #[should_panic(expected = "position-only")]
     fn from_opref_in_position_only_panics() {
         let arena = CompileArena::new();
         let _ = Operand::from_opref_in(OpRef::IntOp(3), &arena);

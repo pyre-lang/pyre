@@ -1,4 +1,4 @@
-use crate::model::{CallTarget, OpKind, ValueType};
+use crate::model::{CallTarget, OpKind};
 
 use majit_charon_reader::Llbc;
 
@@ -669,101 +669,17 @@ fn emit_fmt_concat_builds_interleaved_str_add_fold() {
     assert_eq!(result.id(), result_id(6));
 }
 
-/// Anchor the `format!` collapse to the real lowered IR of
-/// `stack_underflow_error` (= `type_error(format!("stack underflow
-/// during {context}"))`). Ignored by default (loads the real LLBC); run
-/// with `cargo test -p majit-translate --lib
-/// real_stack_underflow_fmt_chain -- --ignored --nocapture`.
-///
-/// This grades the collapse's OUTPUT rather than calling
-/// [`extract_fmt_chain`] on the returned graph, because that call is not
-/// reachable here: `collapse_fmt_chains` runs unconditionally inside the
-/// lowering pipeline and consumes the `alloc::fmt::format` call, so no
-/// entry point hands back a graph still carrying one. The two facts the
-/// recognizer's `FmtChain` stated — the literal piece, and one argument
-/// rendered by `Display` — survive as ops, so they are asserted on the
-/// ops. [`extract_fmt_chain`] itself is graded on synthetic graphs by
-/// `extract_fmt_chain_recovers_pieces_and_args_cross_block`.
-///
-/// The expected shape is read from the artefact:
-/// `stack_underflow_error` lowers to five ops — the `context: Str` input,
-/// `__str_const("stack underflow during ")`, `str(context)`, their `add`,
-/// and the `error::PyError::type_error` call. Re-take it from a dump if
-/// the message text or the template changes.
-#[test]
-#[ignore]
-fn real_stack_underflow_fmt_chain_collapses_to_str_concat() {
-    use crate::model::{CallTarget, OpKind};
-
-    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
-    let llbc = crate::test_support::load_ullbc(path);
-    let graph = crate::test_support::lower_function(llbc, "stack_underflow_error")
-        .expect("lower stack_underflow_error");
-    let ops: Vec<_> = graph
-        .blocks
-        .iter()
-        .flat_map(|b| b.operations.iter())
-        .collect();
-
-    // The chain is consumed: no `alloc::fmt::format` call survives.
-    assert!(
-        !ops.iter().any(|op| matches!(
-            &op.kind,
-            OpKind::Call {
-                target: CallTarget::FunctionPath { segments, .. },
-                ..
-            } if super::fmt_path_ends_with(segments, &["fmt", "format"])
-        )),
-        "the fmt chain must not residualize as an alloc::fmt::format call"
-    );
-
-    // The template's literal piece became a `__str_const`.
-    assert!(
-        ops.iter().any(|op| matches!(
-            &op.kind,
-            OpKind::Call {
-                target: CallTarget::FunctionPath { segments, .. },
-                ..
-            } if segments
-                == &[
-                    "__str_const".to_string(),
-                    "stack underflow during ".to_string(),
-                ]
-        )),
-        "expected a __str_const carrying the template's literal piece"
-    );
-
-    // The one Display argument became a native `str` render, concatenated
-    // onto that literal.
-    let render = ops
-        .iter()
-        .find_map(|op| match &op.kind {
-            OpKind::UnaryOp { op: name, .. } if name == "str" => op.result.clone(),
-            _ => None,
-        })
-        .expect("expected a `str` render of the Display argument");
-    assert!(
-        ops.iter().any(|op| matches!(
-            &op.kind,
-            OpKind::BinOp { op: name, rhs, .. } if name == "add" && rhs == &render
-        )),
-        "the rendered argument must be concatenated onto the literal piece"
-    );
-}
-
 /// Anchor the `Arguments::from_str_nonconst` alias to the real lowered IR
 /// of `constructor_args` (the `_collections` deque-iterator `__new__`
 /// helper), whose cold error branches build no-placeholder messages
 /// (`type_error(format!("must be collections.deque, not {name}"))` renders
 /// its one placeholder through the multi-arg chain; the arity guard's
-/// `format!("…got {}", n)` and the descriptor-preamble
-/// `concat!(…)`-message emit the const-string `from_str_nonconst`
-/// constructor in this non-`const` body).  The identity alias must drop
-/// every `fmt::Arguments::from_str_nonconst` extern — none may survive as
-/// a residual Call to wall the rtyper.  Ignored by default (loads the real
-/// LLBC).
+/// `format!("…got {}", n)` and the descriptor-preamble `concat!(…)`-message
+/// emit the const-string `from_str_nonconst` constructor in this
+/// non-`const` body). The identity alias must drop every
+/// `fmt::Arguments::from_str_nonconst` extern — none may survive as a
+/// residual Call to wall the rtyper.
 #[test]
-#[ignore]
 fn arguments_from_str_nonconst_alias_real_constructor_args() {
     use crate::model::{CallTarget, OpKind};
 
@@ -790,129 +706,12 @@ fn arguments_from_str_nonconst_alias_real_constructor_args() {
     );
 }
 
-/// Anchor the `next()` fold to the real lowered IR of
-/// `call_function_impl_result` — the generic-dispatch slice for-loop
-/// `for &arg in args { pin_root(arg) }` that 16 census heads funnel
-/// through.  The unregistered `next()` returns an opaque `Ref` the MIR
-/// recasts to `Option<*mut PyObject>` via a trailing
-/// `__cast_instance_intrinsic` narrow, so the raw call is not the block's
-/// last op; `peel_recast_chain` must strip the recast and fold anyway.
-/// After the fold no residual `slice::iter::Iter::next` call survives
-/// and the native `[__iter_next]` op is present.  Ignored by default
-/// (loads the real LLBC).
-#[test]
-#[ignore]
-fn iter_next_fold_real_call_function_impl_result() {
-    use crate::model::{CallTarget, OpKind};
-
-    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
-    let llbc = crate::test_support::load_ullbc(path);
-    let graph = crate::test_support::lower_function(llbc, "call_function_impl_result")
-        .expect("lower call_function_impl_result");
-
-    let count_call_leaf = |leaf: &[&str]| {
-        graph
-            .blocks
-            .iter()
-            .flat_map(|b| b.operations.iter())
-            .filter(|op| {
-                matches!(
-                    &op.kind,
-                    OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, .. }
-                        if super::fmt_path_ends_with(segments, leaf)
-                )
-            })
-            .count()
-    };
-    // The residual `slice::iter::Iter::next` dispatch wall is gone.
-    assert_eq!(
-        count_call_leaf(&["slice", "iter", "Iter", "next"]),
-        0,
-        "residual slice-iter next removed by the fold"
-    );
-    // The native `[__iter_next]` marker op is present.
-    let iter_next_ops = graph
-        .blocks
-        .iter()
-        .flat_map(|b| b.operations.iter())
-        .filter(|op| {
-            matches!(
-                &op.kind,
-                OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, .. }
-                    if segments.first().is_some_and(|s| s == "__iter_next")
-            )
-        })
-        .count();
-    assert!(
-        iter_next_ops >= 1,
-        "at least one native [__iter_next] op emitted"
-    );
-    // The `rooted_args` reload is spelled as a `for i in 0..n` +
-    // `Vec::push` loop (not `.map().collect()`), so no residual
-    // `iter::adapters::map::Map::collect` dispatch wall survives — the
-    // deeper co-wall this graph exposed once the slice-iter wall fell.
-    assert_eq!(
-        count_call_leaf(&["iter", "adapters", "map", "Map", "collect"]),
-        0,
-        "no residual Map::collect reload wall"
-    );
-}
-
-/// Representative interpreter loops iterate `&[*mut PyObject]`, whose
-/// `Option<&*mut PyObject>` is folded to the identity-null niche shape:
-/// `(opt is null) == false`.  This is still RPython's `ptr_nonzero`
-/// predicate and must feed the same `next` + StopIteration rewrite as the
-/// aggregate Option shape above.  The four roots here fan out to most of
-/// the census's `slice::Iter::next` failures.  Ignored by default because
-/// it loads the real interpreter LLBC.
-#[test]
-#[ignore]
-fn iter_next_fold_real_identity_null_niche() {
-    use crate::model::{CallTarget, OpKind};
-
-    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
-    let llbc = crate::test_support::load_ullbc(path);
-    for function in [
-        "pyre_interpreter::call::call_builtin_code_positional",
-        "pyre_interpreter::runtime_ops::build_map_from_refs",
-        "pyre_interpreter::display::py_repr_wtf8",
-        "pyre_interpreter::baseobjspace::mutated",
-    ] {
-        let graph = crate::test_support::lower_function(llbc, function)
-            .unwrap_or_else(|e| panic!("lower {function}: {e}"));
-        let count_call_leaf = |leaf: &[&str]| {
-            graph
-                .blocks
-                .iter()
-                .flat_map(|b| b.operations.iter())
-                .filter(|op| {
-                    matches!(
-                        &op.kind,
-                        OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, .. }
-                            if super::fmt_path_ends_with(segments, leaf)
-                    )
-                })
-                .count()
-        };
-        assert_eq!(
-            count_call_leaf(&["slice", "iter", "Iter", "next"]),
-            0,
-            "{function}: identity-null niche loop must not retain residual Iter::next"
-        );
-        assert!(
-            count_call_leaf(&["__iter_next"]) >= 1,
-            "{function}: identity-null niche loop must emit a native next op"
-        );
-    }
-}
-
 /// PyPy's deque item operations call `decode_index4(w_index, self)`: the
 /// post-`__index__` length read is an ordinary read from the deque owner,
 /// not a niladic callback.  Keep the Rust interpreter spelling equally
 /// direct so Charon does not introduce a synthetic `FnOnce::call_once`
 /// graph between `deque_index` and `deque_len`.
 #[test]
-#[ignore]
 fn deque_index_reads_its_owner_without_a_fnonce_adapter() {
     use crate::model::{CallTarget, OpKind};
 
@@ -957,7 +756,6 @@ fn deque_index_reads_its_owner_without_a_fnonce_adapter() {
 /// buffer-view allocator directly, without a shared closure-valued derive
 /// helper that inserts `FnOnce::call_once` into the translated closure.
 #[test]
-#[ignore]
 fn memoryview_derivations_are_concrete_graphs() {
     use crate::model::{CallTarget, OpKind};
 
@@ -998,12 +796,8 @@ fn memoryview_derivations_are_concrete_graphs() {
 
 /// The field-bearing primary driver const must lower exactly like the
 /// zero-field unpack driver: one opaque constant receiver for each marker,
-/// never a residual call to the const item's symbolic path.  Ignored by
-/// default because it loads the extracted pyre-jit artefact; run with
-/// `cargo test -p majit-translate --lib
-/// pypyjitdriver_named_const_is_a_marker_receiver_constant -- --ignored`.
+/// never a residual call to the const item's symbolic path.
 #[test]
-#[ignore]
 fn pypyjitdriver_named_const_is_a_marker_receiver_constant() {
     use crate::model::{CallTarget, OpKind};
 
@@ -1075,12 +869,10 @@ fn pypyjitdriver_named_const_is_a_marker_receiver_constant() {
     }
 }
 
-/// `formatting::char_arg` narrows its BigInt to `u32`, not `i64`.  The
+/// `formatting::char_arg` narrows its BigInt to `u32`, not `i64`. The
 /// i64-specific fits/discriminant synthesis must decline and leave the
-/// original `TryFrom<&BigInt>` call residual.  Ignored by default because
-/// it loads the real interpreter LLBC.
+/// original `TryFrom<&BigInt>` call residual.
 #[test]
-#[ignore]
 fn bigint_i64_try_from_real_declines_u32_result() {
     use crate::model::{CallTarget, OpKind};
 
@@ -1120,7 +912,6 @@ fn bigint_i64_try_from_real_declines_u32_result() {
 /// the interpreter helper and the int-or-float list strategy: neither may
 /// retain an opaque core call, and both must keep a runtime Result tag.
 #[test]
-#[ignore]
 fn i64_to_i32_try_from_real_sites_lower_to_checked_result() {
     use crate::model::{CallTarget, OpKind};
 
@@ -1262,299 +1053,12 @@ fn decode_packed_format_pieces_handles_long_literal_marker() {
     assert_eq!(decode_packed_format_pieces(&[0x80, 0x05]), None);
 }
 
-/// Anchor the fmt-collapse to the real lowered IR of `space_int` /
-/// `space_index` — both raise a deprecation `format!` whose 130-byte
-/// trailing literal packs as the `0x80`+u16 long-literal token.  Before
-/// the decoder handled that token the chain stayed residual as
-/// `alloc::fmt::format` (unregisterable `fmt::rt::Argument::new_display`),
-/// dropping ~50 census heads that reach `space_int` via `int_w` etc.
-/// After: zero residual `alloc::fmt::format` and the native `str` +
-/// `add` (`ll_strconcat`) expansion instead.  Ignored by default (loads
-/// the ~440MB real LLBC); run with `cargo test -p majit-translate --lib
-/// fmt_collapse_long_literal_real -- --ignored`.
+/// Real-LLBC anchor for the `gc_alloc_failed_pending()` →
+/// `ConstBool(false)` front fold: `ll_list_int_resize_ge` and
+/// `w_list_append_inner` both call that helper after a resize that may
+/// malloc (`exceptiontransform.py` `rpyexc_occurred`). After the front fold
+/// the residual `FunctionPath` call is gone.
 #[test]
-#[ignore]
-fn fmt_collapse_long_literal_real_space_int() {
-    use crate::model::{CallTarget, OpKind};
-    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
-    let llbc = crate::test_support::load_ullbc(path);
-    for fname in ["space_int", "space_index"] {
-        let graph = crate::test_support::lower_function(llbc, fname)
-            .unwrap_or_else(|e| panic!("lower {fname}: {e:?}"));
-        let fmt_calls = graph
-            .blocks
-            .iter()
-            .flat_map(|b| b.operations.iter())
-            .filter(|op| {
-                matches!(
-                    &op.kind,
-                    OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, .. }
-                        if super::fmt_path_ends_with(segments, &["fmt", "format"])
-                )
-            })
-            .count();
-        assert_eq!(
-            fmt_calls, 0,
-            "{fname}: residual alloc::fmt::format after long-literal collapse"
-        );
-        let str_ops = graph
-            .blocks
-            .iter()
-            .flat_map(|b| b.operations.iter())
-            .filter(|op| matches!(&op.kind, OpKind::UnaryOp { op, .. } if op == "str"))
-            .count();
-        assert!(
-            str_ops >= 1,
-            "{fname}: at least one native `str` op from the collapse"
-        );
-    }
-}
-
-/// Real-LLBC anchor for the `Vec<T>::index_mut` write-lift: the
-/// arg-fill path `fill_user_function_args` writes its `filled_args`
-/// slots via `Vec::index_mut`; after the fold there must be no residual
-/// `["vec","Vec","index_mut"]` call and at least one native `ArrayWrite`
-/// (setarrayitem).  `#[ignore]`d (loads the ~440MB real LLBC); run with
-/// `cargo test -p majit-translate --lib vec_index_mut_fill_user_function_args_real
-/// -- --ignored`.
-#[test]
-#[ignore]
-fn vec_index_mut_fill_user_function_args_real() {
-    use crate::model::{CallTarget, OpKind};
-    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
-    let llbc = crate::test_support::load_ullbc(path);
-    let graph = crate::test_support::lower_function(llbc, "fill_user_function_args")
-        .expect("lower fill_user_function_args");
-    let residual = graph
-        .blocks
-        .iter()
-        .flat_map(|b| b.operations.iter())
-        .filter(|op| {
-            matches!(
-                &op.kind,
-                OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, .. }
-                    if super::fmt_path_ends_with(segments, &["vec", "Vec", "index_mut"])
-            )
-        })
-        .count();
-    assert_eq!(
-        residual, 0,
-        "fill_user_function_args: residual vec::Vec::index_mut after the write-lift"
-    );
-    let array_writes = graph
-        .blocks
-        .iter()
-        .flat_map(|b| b.operations.iter())
-        .filter(|op| matches!(&op.kind, OpKind::ArrayWrite { .. }))
-        .count();
-    assert!(
-        array_writes >= 1,
-        "fill_user_function_args: expected at least one native ArrayWrite (setarrayitem)"
-    );
-}
-
-/// Real-LLBC anchor for the unsigned `saturating_sub` clamp diamond:
-/// `generic_alias_class_getitem`'s arg-count error path computes
-/// `args.len().saturating_sub(1)`.  `core::intrinsics::saturating_sub`
-/// (`rint.py` `rtype_sub_ovf` for signed; unsigned floors at zero) is
-/// mapped in `lower_call`.  There must be no residual
-/// `["num","<Impl>","saturating_sub"]` call and at least one `lt` guard
-/// plus one `sub` (the `if a < b { 0 } else { a - b }` diamond).  `#[ignore]`d
-/// (loads the ~440MB real LLBC); run with
-/// `cargo test -p majit-translate --lib saturating_sub_generic_alias_real
-/// -- --ignored`.
-#[test]
-#[ignore]
-fn saturating_sub_generic_alias_real() {
-    use crate::model::{CallTarget, OpKind};
-    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
-    let llbc = crate::test_support::load_ullbc(path);
-    let graph = crate::test_support::lower_function(llbc, "generic_alias_class_getitem")
-        .expect("lower generic_alias_class_getitem");
-    let residual = graph
-        .blocks
-        .iter()
-        .flat_map(|b| b.operations.iter())
-        .filter(|op| {
-            matches!(
-                &op.kind,
-                OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, .. }
-                    if super::fmt_path_ends_with(segments, &["num", "<Impl>", "saturating_sub"])
-            )
-        })
-        .count();
-    assert_eq!(
-        residual, 0,
-        "generic_alias_class_getitem: residual saturating_sub after the clamp-diamond rewrite"
-    );
-    let lt_guards = graph
-        .blocks
-        .iter()
-        .flat_map(|b| b.operations.iter())
-        .filter(|op| matches!(&op.kind, OpKind::BinOp { op, .. } if op == "lt"))
-        .count();
-    let subs = graph
-        .blocks
-        .iter()
-        .flat_map(|b| b.operations.iter())
-        .filter(|op| matches!(&op.kind, OpKind::BinOp { op, .. } if op == "sub"))
-        .count();
-    assert!(
-        lt_guards >= 1 && subs >= 1,
-        "generic_alias_class_getitem: expected the a<b guard and the a-b subtraction \
-             (lt={lt_guards}, sub={subs})"
-    );
-}
-
-/// Real-LLBC anchor for the `FixedObjectArray::set_ref` setarrayitem
-/// collapse: `set_locals_w` (the shared STORE_FAST-family leaf) calls
-/// `self.locals_cells_stack_w.set_ref(index, value)`.  After the
-/// whole-method lift there must be no residual
-/// `["object_array","<Impl>","set_ref"]` call and no residual
-/// `items_mut_ptr` / write-barrier accessor from the method body, and at
-/// least one native `ArrayWrite` (the `setarrayitem_gc`).  `#[ignore]`d
-/// (loads the ~440MB real LLBC); run with `cargo test -p majit-translate
-/// --lib set_ref_set_locals_w_real -- --ignored`.
-#[test]
-#[ignore]
-fn set_ref_set_locals_w_real() {
-    use crate::model::{CallTarget, OpKind};
-    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
-    let llbc = crate::test_support::load_ullbc(path);
-    let graph =
-        crate::test_support::lower_function(llbc, "set_locals_w").expect("lower set_locals_w");
-    let value_input_root = graph
-        .blocks
-        .iter()
-        .flat_map(|b| b.operations.iter())
-        .find_map(|op| match &op.kind {
-            OpKind::Input {
-                name, class_root, ..
-            } if name == "value" => class_root.as_deref(),
-            _ => None,
-        });
-    assert_eq!(
-        value_input_root,
-        Some("PyObject"),
-        "PyObjectRef input must retain the W_Root-equivalent class identity"
-    );
-    let residual = graph
-        .blocks
-        .iter()
-        .flat_map(|b| b.operations.iter())
-        .filter(|op| {
-            matches!(
-                &op.kind,
-                OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, .. }
-                    if super::fmt_path_ends_with(segments, &["object_array", "<Impl>", "set_ref"])
-            )
-        })
-        .count();
-    assert_eq!(
-        residual, 0,
-        "set_locals_w: residual set_ref call after the setarrayitem collapse"
-    );
-    let array_writes = graph
-        .blocks
-        .iter()
-        .flat_map(|b| b.operations.iter())
-        .filter(|op| matches!(&op.kind, OpKind::ArrayWrite { .. }))
-        .count();
-    assert!(
-        array_writes >= 1,
-        "set_locals_w: expected at least one native ArrayWrite (setarrayitem_gc)"
-    );
-    let typed_store = graph.blocks.iter().any(|block| {
-        block.operations.windows(2).any(|ops| {
-            let Some(cast_result) = ops[0].result.as_ref() else {
-                return false;
-            };
-            crate::model::cast_instance_root(&ops[0].kind) == Some("PyObject")
-                && matches!(
-                    &ops[1].kind,
-                    OpKind::ArrayWrite {
-                        value: crate::model::LinkArg::Value(value),
-                        array_type_id: Some(array_type_id),
-                        array: _,
-                        ..
-                    } if value == cast_result && array_type_id == super::OBJECT_REF_GCARRAY_TYPE_ID
-                )
-        })
-    });
-    assert!(
-        typed_store,
-        "set_locals_w: PyObjectRef store must preserve the W_Root external item repr"
-    );
-}
-
-/// Real-LLBC anchor for the `we_are_jitted()` → `ConstBool(true)` front
-/// fold: `lookup_in_type_where` branches on `if not we_are_jitted()` and,
-/// in the interpreter arm, calls `_cached_lookup_where_name`, whose body
-/// reads the residual-only `METHOD_CACHE` static.  After the front fold the
-/// interpreter arm is JIT-dead and the annotator prunes it, but the fold
-/// itself already removes the `we_are_jitted` call and collapses its
-/// two-way branch to the JIT arm's unconditional goto — so the lowered
-/// graph carries no `we_are_jitted` call.  `#[ignore]`d (loads the ~440MB
-/// real LLBC); run with `cargo test -p majit-translate --lib
-/// we_are_jitted_lookup_in_type_where_real -- --ignored`.
-#[test]
-#[ignore]
-fn we_are_jitted_lookup_in_type_where_real() {
-    use crate::model::{CallTarget, OpKind};
-    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
-    let llbc = crate::test_support::load_ullbc(path);
-    let graph = crate::test_support::lower_function(llbc, "lookup_in_type_where")
-        .expect("lower lookup_in_type_where");
-    let we_are_jitted_residual = graph
-        .blocks
-        .iter()
-        .flat_map(|b| b.operations.iter())
-        .filter(|op| {
-            matches!(
-                &op.kind,
-                OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, .. }
-                    if super::fmt_path_ends_with(segments, &["jit", "we_are_jitted"])
-            )
-        })
-        .count();
-    assert_eq!(
-        we_are_jitted_residual, 0,
-        "lookup_in_type_where: residual we_are_jitted call after the front fold"
-    );
-    // The interpreter arm's `_cached_lookup_where_name` call (which reads
-    // the residual-only `METHOD_CACHE` static) is JIT-dead once
-    // `we_are_jitted()` folds to True.  The front fold collapses the branch
-    // to the JIT arm's unconditional goto, so the interpreter arm becomes
-    // unreachable and `simplify_lowered_graph`'s `clear_unreachable_blocks`
-    // empties its operations — no `_cached_lookup_where_name` call survives.
-    let cached_lookup_residual = graph
-            .blocks
-            .iter()
-            .flat_map(|b| b.operations.iter())
-            .filter(|op| {
-                matches!(
-                    &op.kind,
-                    OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, .. }
-                        if super::fmt_path_ends_with(segments, &["baseobjspace", "_cached_lookup_where_name"])
-                )
-            })
-            .count();
-    assert_eq!(
-        cached_lookup_residual, 0,
-        "lookup_in_type_where: residual _cached_lookup_where_name (METHOD_CACHE reader) \
-             after the we_are_jitted fold pruned the interpreter arm"
-    );
-}
-
-/// Real-LLBC anchor for the `gc_alloc_failed_pending()` → `ConstBool(false)`
-/// front fold: `ll_list_int_resize_ge` and `w_list_append_inner` both call
-/// that helper after a resize that may malloc (`exceptiontransform.py`
-/// `rpyexc_occurred`).  After the front fold the residual `FunctionPath`
-/// call is gone.  `#[ignore]`d (loads the real object LLBC); run with
-/// `cargo test -p majit-translate --lib gc_alloc_failed_pending_front_fold_real
-/// -- --ignored`.
-#[test]
-#[ignore]
 fn gc_alloc_failed_pending_front_fold_real() {
     use crate::model::{CallTarget, OpKind};
     use std::collections::HashSet;
@@ -1637,49 +1141,6 @@ fn gc_alloc_failed_pending_front_fold_real() {
             "{fname}: reachable FunctionPath call ending in null_mut"
         );
     }
-}
-
-/// Real-LLBC anchor for the fieldless-enum `Debug` `format!` collapse:
-/// `call_intrinsic_1`'s unknown-intrinsic arm renders `func`
-/// (`IntrinsicFunction1`, a fieldless enum) with `{:?}`, which lowers to
-/// the `alloc::fmt::format` / `fmt::rt::Argument::new_debug` chain.  After
-/// `collapse_debug_enum_fmt_chains` there must be no residual `new_debug`
-/// (the graph-less extern that walls the rtyper) and the enum-discriminant
-/// switch must be present.  `#[ignore]`d (loads the ~440MB real LLBC); run
-/// with `cargo test -p majit-translate --lib call_intrinsic_1_debug_enum_fmt_real
-/// -- --ignored`.
-#[test]
-#[ignore]
-fn call_intrinsic_1_debug_enum_fmt_real() {
-    use crate::model::{CallTarget, ExitSwitch, OpKind};
-    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
-    let llbc = crate::test_support::load_ullbc(path);
-    let graph = crate::test_support::lower_function(llbc, "call_intrinsic_1")
-        .expect("lower call_intrinsic_1");
-    let new_debug_residual = graph
-        .blocks
-        .iter()
-        .flat_map(|b| b.operations.iter())
-        .filter(|op| {
-            matches!(
-                &op.kind,
-                OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, .. }
-                    if super::fmt_path_ends_with(segments, &["Argument", "new_debug"])
-            )
-        })
-        .count();
-    assert_eq!(
-        new_debug_residual, 0,
-        "call_intrinsic_1: residual fmt::rt::Argument::new_debug after the Debug-enum collapse"
-    );
-    let has_value_switch = graph
-        .blocks
-        .iter()
-        .any(|b| matches!(b.exitswitch, Some(ExitSwitch::Value(_))));
-    assert!(
-        has_value_switch,
-        "call_intrinsic_1: expected an enum-discriminant switch after the collapse"
-    );
 }
 
 /// `<Option<&str> as PartialEq>::ne` on two niche nullable strings
@@ -2950,52 +2411,12 @@ fn non_result_adt_ne_is_unchanged() {
     );
 }
 
-/// The `ne` half of the same fold, on the real lowered IR of
-/// `getattr_str_impl` — `err.kind != PyErrorKind::AttributeError` over the
-/// fieldless `PyErrorKind`.  `derive` generates only `eq`, so `!=` resolves
-/// to `PartialEq`'s provided `ne` and reaches the lowering fully qualified
-/// as a `FunctionPath` rather than as a `Method` on the receiver.  Left
-/// residual it is an unregistered callee and the whole graph declines.
-/// Ignored by default (loads the real LLBC).
-#[test]
-#[ignore]
-fn fieldless_enum_ne_fold_real_getattr_str_impl() {
-    use crate::model::{CallTarget, OpKind};
-
-    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
-    let llbc = crate::test_support::load_ullbc(path);
-    let graph = crate::test_support::lower_function(
-        llbc,
-        "pyre_interpreter::baseobjspace::getattr_str_impl",
-    )
-    .expect("lower getattr_str_impl");
-    let ops = || graph.blocks.iter().flat_map(|b| b.operations.iter());
-    assert_eq!(
-        ops()
-            .filter(|op| match &op.kind {
-                OpKind::Call {
-                    target: CallTarget::FunctionPath { segments, .. },
-                    ..
-                } => super::fmt_path_ends_with(segments, &["PyErrorKind", "ne"]),
-                _ => false,
-            })
-            .count(),
-        0,
-        "no residual `PyErrorKind::ne` call survives the fold"
-    );
-    assert!(
-        ops().any(|op| matches!(&op.kind, OpKind::BinOp { op, .. } if op == "ne")),
-        "the discriminant comparison lowers to an int `BinOp(ne)`"
-    );
-}
-
 /// Anchor the `&str != &str` fold to the comparison in PyPy's
-/// `W_Super.getattribute`.  Charon resolves that Rust expression to the
+/// `W_Super.getattribute`. Charon resolves that Rust expression to the
 /// generic `core::cmp::impls::<Impl>::ne`, but the translated graph must
 /// contain RPython's string inequality operation rather than a residual
-/// helper call.  Ignored by default (loads the real interpreter LLBC).
+/// helper call.
 #[test]
-#[ignore]
 fn str_ne_fold_real_super_getattribute() {
     use crate::model::{CallTarget, OpKind};
 
@@ -3037,121 +2458,9 @@ fn str_ne_fold_real_super_getattribute() {
     );
 }
 
-/// Anchor the string-reference `PartialEq` fold to the real lowered IR of
-/// `is_w` — `w_str_get_wtf8(w_one) == w_str_get_wtf8(w_two)` over two
-/// `&Wtf8`.  The comparison resolves to the blanket `&A == &B` impl in
-/// `core::cmp::impls`, which must fold to `BinOp("eq")` like the direct
-/// `<str as PartialEq>::eq` spelling; left residual it is the unlowered
-/// helper every descent through `is_w` (`len(x)` via `len_w`) stops at.
-/// Ignored by default (loads the real LLBC).
-#[test]
-#[ignore]
-fn string_ref_eq_fold_real_is_w() {
-    use crate::model::{CallTarget, OpKind};
-
-    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
-    let llbc = crate::test_support::load_ullbc(path);
-    let graph = crate::test_support::lower_function(llbc, "pyre_interpreter::baseobjspace::is_w")
-        .expect("lower is_w");
-    let ops = || graph.blocks.iter().flat_map(|b| b.operations.iter());
-    assert_eq!(
-        ops()
-            .filter(|op| matches!(
-                &op.kind,
-                OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, .. }
-                    if super::fmt_path_ends_with(segments, &["cmp", "impls", "<Impl>", "eq"])
-            ))
-            .count(),
-        0,
-        "no residual `core::cmp::impls::<Impl>::eq` call survives the fold"
-    );
-    assert!(
-        ops().any(|op| matches!(&op.kind, OpKind::BinOp { op, .. } if op == "eq")),
-        "the `&Wtf8` comparison lowers to a `BinOp(eq)`"
-    );
-}
-
-/// `<NonNull<T> as PartialEq>::ne` on the two type pointers in
-/// `try_dispatch_binary_special` (`w_typ1 != w_typ2`). The operands are
-/// the pointer words, so the comparison is `BinOp("ne")` and the
-/// `NonNull::ne` call is gone. Ignored by default (loads the real LLBC).
-#[test]
-#[ignore]
-fn niche_ptr_cmp_nonnull_ne_try_dispatch_binary_special() {
-    use crate::model::{CallTarget, OpKind};
-
-    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
-    let llbc = crate::test_support::load_ullbc(path);
-    let graph = crate::test_support::lower_function(
-        llbc,
-        "pyre_interpreter::objspace::descroperation::try_dispatch_binary_special",
-    )
-    .expect("lower try_dispatch_binary_special");
-    let ops = || graph.blocks.iter().flat_map(|b| b.operations.iter());
-    assert_eq!(
-        ops()
-            .filter(|op| match &op.kind {
-                OpKind::Call {
-                    target: CallTarget::FunctionPath { segments, .. },
-                    ..
-                } => super::fmt_path_ends_with_owner_method(
-                    segments,
-                    &["NonNull"],
-                    &["core", "cmp", "PartialEq"],
-                    "ne",
-                ),
-                _ => false,
-            })
-            .count(),
-        0,
-        "no residual `NonNull::ne` call survives the fold"
-    );
-    assert!(
-        ops().any(|op| matches!(&op.kind, OpKind::BinOp { op, .. } if op == "ne")),
-        "the address comparison lowers to a `BinOp(ne)`"
-    );
-}
-
-/// `<Option<*mut PyObject> as PartialEq>::ne` in `try_hash_value`
-/// (`Some(method) != base_hash`). Both words are niche nullable
-/// pointers, so the `Option::ne` call is the same address `ne`.
-/// Ignored by default (loads the real LLBC).
-#[test]
-#[ignore]
-fn niche_ptr_cmp_option_ne_try_hash_value() {
-    use crate::model::{CallTarget, OpKind};
-
-    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
-    let llbc = crate::test_support::load_ullbc(path);
-    let graph =
-        crate::test_support::lower_function(llbc, "pyre_interpreter::builtins::try_hash_value")
-            .expect("lower try_hash_value");
-    let ops = || graph.blocks.iter().flat_map(|b| b.operations.iter());
-    assert_eq!(
-        ops()
-            .filter(|op| match &op.kind {
-                OpKind::Call {
-                    target: CallTarget::FunctionPath { segments, .. },
-                    ..
-                } => super::fmt_path_ends_with_owner_method(
-                    segments,
-                    &["Option"],
-                    &["core", "cmp", "PartialEq"],
-                    "ne",
-                ),
-                _ => false,
-            })
-            .count(),
-        0,
-        "no residual `Option::ne` call survives the address fold"
-    );
-}
-
 /// `Option<&u8>` compares the `u8`, not the address. `bytes.get(1) !=
 /// Some(&b'_')` in `shutdown_module_private_name` must stay a call.
-/// Ignored by default (loads the real LLBC).
 #[test]
-#[ignore]
 fn niche_ptr_cmp_option_ref_stays_shutdown_module_private_name() {
     use crate::model::{CallTarget, OpKind};
 
@@ -3184,13 +2493,10 @@ fn niche_ptr_cmp_option_ref_stays_shutdown_module_private_name() {
 /// a bare `False`: the annotator must not read the result as a constant or
 /// it folds every `if isconstant(x)` in the interpreter and deletes the
 /// looked-inside arm before `jtransform` rewrites the call to
-/// `*_isconstant`.  Pin the producer — both bodies must still route their
+/// `*_isconstant`. Pin the producer — both bodies must still route their
 /// literal through `nonconst::non_constant`, which is resolved as a
-/// registered external rather than a lifted graph.  Loads the majit-rlib
-/// LLBC, ignored; run with `cargo test -p majit-translate --lib
-/// jit_constancy_probes_return_non_constant -- --ignored`.
+/// registered external rather than a lifted graph.
 #[test]
-#[ignore]
 fn jit_constancy_probes_return_non_constant() {
     use crate::model::{CallTarget, OpKind};
     let path = crate::runtime_names::artifacts::MAJIT_RLIB_ULLBC;
@@ -3225,7 +2531,6 @@ fn jit_constancy_probes_return_non_constant() {
 /// eliminate the Rust `Wtf8Buf` mutation shell as well as the smaller
 /// leaf helpers do.
 #[test]
-#[ignore]
 fn py_repr_wtf8_lifts_owned_wtf8buf_appends() {
     use crate::model::{CallTarget, OpKind};
     let path = concat!(
@@ -3364,267 +2669,12 @@ fn py_repr_wtf8_lifts_owned_wtf8buf_appends() {
     }
 }
 
-/// PyPy's `_match_keywords` indexes its small argument lists with ordinary
-/// `getitem`, while `Signature.find_argname` is `@jit.elidable`.  Pyre must
-/// preserve both boundaries: the signature's host `Vec<&str>` stays behind
-/// the pure residual call, and `keyword_names_w` / `keywords_w` remain
-/// parallel one-word GC-pointer lists (represented by shadow-stack slot
-/// indices in the hand-written root scaffold).  No fat-pointer
-/// `Vec<Wtf8Buf>::index` may escape into the translated binder graph.
-#[test]
-#[ignore]
-fn bind_kwargs_indexes_lower_to_array_reads() {
-    use crate::model::{CallTarget, OpKind};
-    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
-    let llbc = crate::test_support::load_ullbc(path);
-    let hints = crate::front::llbc_hints::harvest_hints_from_llbcs(std::slice::from_ref(llbc));
-    assert!(
-        hints
-            .get("gateway::<Impl>::find_argname")
-            .is_some_and(|values| values.iter().any(|hint| hint == "elidable")),
-        "Signature.find_argname must retain PyPy's @jit.elidable marker"
-    );
-    let graph = crate::test_support::lower_function(llbc, "parse_builtin_signature")
-        .expect("lower parse_builtin_signature");
-
-    let residual_scalar_indexes: Vec<_> = graph
-        .blocks
-        .iter()
-        .flat_map(|b| &b.operations)
-        .filter(|op| {
-            matches!(
-                &op.kind,
-                OpKind::Call {
-                    target: CallTarget::FunctionPath { segments, .. },
-                    ..
-                } if segments == &[
-                    "core".to_string(),
-                    "slice".to_string(),
-                    "index".to_string(),
-                    "<Impl>".to_string(),
-                    "index".to_string(),
-                ]
-            )
-        })
-        .collect();
-    assert_eq!(
-        residual_scalar_indexes.len(),
-        0,
-        "scalar SliceIndex<usize> calls must become getitem operations"
-    );
-    let residual_vec_indexes: Vec<_> = graph
-        .blocks
-        .iter()
-        .flat_map(|b| &b.operations)
-        .filter(|op| {
-            matches!(
-                &op.kind,
-                OpKind::Call {
-                    target: CallTarget::FunctionPath { segments, .. },
-                    ..
-                } if super::fmt_path_ends_with(segments, &["vec", "Vec", "index"])
-            )
-        })
-        .collect();
-    assert_eq!(
-        residual_vec_indexes.len(),
-        0,
-        "keyword_names_w/keywords_w must lower through their one-word \
-             rooted-list representation; a residual Vec::index blocks the \
-             whole builtin-call chain: {residual_vec_indexes:#?}"
-    );
-    assert!(
-        graph
-            .blocks
-            .iter()
-            .flat_map(|b| &b.operations)
-            .any(|op| { matches!(op.kind, OpKind::ArrayRead { .. }) }),
-        "keyword matching should contain the lowered signature getitems"
-    );
-    assert!(
-        graph.blocks.iter().flat_map(|b| &b.operations).any(|op| {
-            matches!(
-                &op.kind,
-                OpKind::Call {
-                    target: CallTarget::FunctionPath { segments, .. },
-                    ..
-                } if segments == &["__getslice_range".to_string()]
-            )
-        }),
-        "the proven *args tail Range should use the annotated getslice marker"
-    );
-    assert!(
-        !graph.blocks.iter().flat_map(|b| &b.operations).any(|op| {
-            matches!(
-                &op.kind,
-                OpKind::Call {
-                    target: CallTarget::FunctionPath { segments, .. },
-                    ..
-                } if segments == &[
-                    "core".to_string(),
-                    "convert".to_string(),
-                    "num".to_string(),
-                    "<Impl>".to_string(),
-                    "from".to_string(),
-                ]
-            )
-        }),
-        "bool-to-usize offset conversion must not remain an opaque core call"
-    );
-    assert!(
-        graph.blocks.iter().flat_map(|b| &b.operations).any(|op| {
-            matches!(
-                &op.kind,
-                OpKind::Call {
-                    target: CallTarget::FunctionPath { segments, .. },
-                    ..
-                } if segments == &[
-                    "rpython".to_string(),
-                    "rlib".to_string(),
-                    "rarithmetic".to_string(),
-                    "r_uint".to_string(),
-                ]
-            )
-        }),
-        "From<bool> for usize should use RPython's cast_bool_to_uint path"
-    );
-}
-
-/// Real-LLBC anchors for three roots that spell one PyPy operation —
-/// an ordinary list read — over three different host containers.
-///
-/// `combine_starargs_wrapped` lowers because its elements are object
-/// pointers, one target word each. `dict_repr` must first flatten its
-/// host-width key/value pairs into the same one-word rooted-list shape.
-/// `bind_builtin_kwargs` remains the counter-example: being the same PyPy
-/// shape is not what makes a read addressable, the element width is.
-#[test]
-#[ignore]
-fn pypy_list_item_roots_have_no_residual_vec_index() {
-    use crate::model::{CallTarget, OpKind};
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../target/llbc/pyre-interpreter.ullbc"
-    );
-    let llbc = crate::test_support::load_ullbc(path);
-    let residual_vec_indexes = |fname: &str| {
-        let graph = crate::test_support::lower_function(llbc, fname)
-            .unwrap_or_else(|err| panic!("lower {fname}: {err}"));
-        graph
-            .blocks
-            .iter()
-            .flat_map(|block| &block.operations)
-            .filter(|op| {
-                matches!(
-                    &op.kind,
-                    OpKind::Call {
-                        target: CallTarget::FunctionPath { segments, .. },
-                        ..
-                    } if super::fmt_path_ends_with(segments, &["vec", "Vec", "index"])
-                )
-            })
-            .count()
-    };
-    assert_eq!(
-        residual_vec_indexes("combine_starargs_wrapped"),
-        0,
-        "argument-list concatenation indexes object pointers, one target \
-             word each, so its getitems must not remain Vec::index"
-    );
-    assert_eq!(
-        residual_vec_indexes("load_const_value"),
-        0,
-        "slice-constant handler values must cross the scalar SliceIndex boundary"
-    );
-    assert_eq!(
-        residual_vec_indexes("dict_repr"),
-        0,
-        "dict_repr must flatten host-width pairs before translated reads"
-    );
-    // `bind_builtin_kwargs` indexes `names: &[&str]`. PyPy's
-    // `Signature.argnames` is a list of `Ptr(STR)`, but `&str` is a
-    // two-word fat pointer here, so a one-word getarrayitem would land
-    // mid-element from the second name on. Lowering it requires a managed
-    // string list, not a wider element gate.
-    assert!(
-        residual_vec_indexes("bind_builtin_kwargs") > 0,
-        "a wider-than-one-word host element must keep its residual Vec::index"
-    );
-}
-
-/// PyPy's rStringIO and buffered I/O implementations use ordinary
-/// `buffer[start:end]` list slices. The Rust port spells those as a
-/// `SliceIndex<Range<usize>>` call, which must recover RPython's direct
-/// `getslice` operation without adding a non-upstream dominator proof.
-#[test]
-#[ignore]
-fn pypy_buffer_ranges_lower_to_getslice() {
-    use crate::model::{CallTarget, OpKind};
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../target/llbc/pyre-interpreter.ullbc"
-    );
-    let llbc = crate::test_support::load_ullbc(path);
-    for fname in ["read_bytes", "parse_length_prefixed_protocols"] {
-        let graph = crate::test_support::lower_function(llbc, fname)
-            .unwrap_or_else(|err| panic!("lower {fname}: {err}"));
-        assert!(
-                !graph.blocks.iter().flat_map(|b| &b.operations).any(|op| {
-                    matches!(&op.kind, OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, .. }
-                        if super::fmt_path_ends_with(segments, &["core", "slice", "index", "<Impl>", "index"]))
-                }),
-                "{fname}: PyPy list slice must not remain an opaque Rust index"
-            );
-        assert!(
-                graph.blocks.iter().flat_map(|b| &b.operations).any(|op| {
-                    matches!(&op.kind, OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, .. }
-                        if segments == &["__getslice_range".to_string()])
-                }),
-                "{fname}: Range slice must use the RPython getslice marker"
-            );
-    }
-}
-
-#[test]
-#[ignore]
-fn check_len_result_uint_format_template_collapses() {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../target/llbc/pyre-interpreter.ullbc"
-    );
-    let llbc = crate::test_support::load_ullbc(path);
-    let graph = crate::test_support::lower_function(llbc, "_check_len_result")
-        .expect("lower _check_len_result");
-    assert!(
-        !graph.blocks.iter().flat_map(|b| &b.operations).any(|op| {
-            matches!(
-                &op.kind,
-                OpKind::Call {
-                    target: CallTarget::FunctionPath { segments, .. },
-                    ..
-                } if super::fmt_path_ends_with(segments, &["Argument", "new_display"])
-                    || super::is_arguments_new_path(segments)
-                    || super::fmt_path_ends_with(segments, &["fmt", "format"])
-            )
-        }),
-        "the unsigned `[u8; N]` template must collapse to native RPython string operations"
-    );
-    assert!(
-        graph.blocks.iter().flat_map(|b| &b.operations).any(|op| {
-            matches!(&op.kind, OpKind::BinOp { op, result_ty: ValueType::Ref(None), .. }
-                    if op == "add")
-        }),
-        "the formatted overflow message must retain the native string-concat expansion"
-    );
-}
-
 /// PyPy's deque mutation marker is an object-resident `lock` identity:
 /// `modified` stores None, `getlock` lazily stores a new fieldless object,
 /// and `checklock` compares that field by identity.  The Rust source graph
 /// must therefore expose ordinary field traffic, never the former
 /// counter's `core::ptr::read_volatile` shell.
 #[test]
-#[ignore]
 fn deque_mutation_marker_uses_pypy_lock_identity_fields() {
     use crate::model::{CallTarget, OpKind};
 

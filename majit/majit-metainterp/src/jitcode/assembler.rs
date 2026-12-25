@@ -8774,7 +8774,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic]
+    #[should_panic(expected = "left: 0x1111")]
     fn residual_call_void_via_target_rejects_unequal_trace_concrete_ptr() {
         let _test_gil = crate::test_gil();
         let mut builder = JitCodeBuilder::new();
