@@ -131,43 +131,30 @@ impl crate::pyjitpl::MetaInterpStaticData {
     ///
     /// `f` must not call
     /// [`crate::pyjitpl::MetaInterp::finish_setup_descrs_for_jitdrivers`], or
-    /// anything else that writes `bh_jitdrivers_sd`, nor run Python, release
-    /// the GIL, or re-enter the JIT. The closure receives a borrow into the
-    /// `bh_jitdrivers_sd` GilCell; writing `None` there would leave that
-    /// borrow dangling.
+    /// anything else that drops the table while setup is not finished.
     pub unsafe fn with_bh_jitdrivers_sd<R>(
         &self,
         f: impl FnOnce(&std::sync::Arc<[crate::blackhole::BhJitDriverSd]>) -> R,
     ) -> R {
-        let table_ptr = unsafe { (*self.bh_jitdrivers_sd.get()).as_ref() }
-            .map(|table| table as *const std::sync::Arc<[crate::blackhole::BhJitDriverSd]>);
-        if let Some(table_ptr) = table_ptr {
-            let table = unsafe { &*table_ptr };
-            debug_assert!(
-                self.with_jitdrivers_sd(|jds| {
-                    table.len() == jds.len()
-                        && table.iter().zip(jds.iter()).all(|(bh, jd)| {
-                            bh.portal_runner_ptr.map_or(0, |f| f as usize as i64)
-                                == jd.portal_runner_adr
-                                && bh.result_type as u8 == bh_return_type(jd.result_type) as u8
-                        })
-                }),
-                "bh_jitdrivers_sd outlived a `jitdrivers_sd` write that did not run \
-                 `finish_setup_descrs_for_jitdrivers`"
-            );
-            return f(table);
-        }
-        let built = build_bh_jitdrivers_sd(self);
-        unsafe {
-            *self.bh_jitdrivers_sd.get() = Some(std::sync::Arc::clone(&built));
-        }
-        f(&built)
+        let table =
+            unsafe { self.bh_jitdrivers_sd.read() }.get_or_init(|| build_bh_jitdrivers_sd(self));
+        debug_assert!(
+            self.with_jitdrivers_sd(|jds| {
+                table.len() == jds.len()
+                    && table.iter().zip(jds.iter()).all(|(bh, jd)| {
+                        bh.portal_runner_ptr.map_or(0, |f| f as usize as i64)
+                            == jd.portal_runner_adr
+                            && bh.result_type as u8 == bh_return_type(jd.result_type) as u8
+                    })
+            }),
+            "bh_jitdrivers_sd outlived a `jitdrivers_sd` write that did not run \
+             `finish_setup_descrs_for_jitdrivers`"
+        );
+        f(table)
     }
 
-    /// GilCell borrow ends before return; the caller must not run Python, release the GIL, or re-enter the JIT while using the copy.
     pub fn bh_jitdrivers_sd(&self) -> std::sync::Arc<[crate::blackhole::BhJitDriverSd]> {
-        // SAFETY: `Arc::clone` copies the table out of the GilCell; the
-        // borrow ends before this function returns.
+        // SAFETY: `Arc::clone` writes no setup field.
         unsafe { self.with_bh_jitdrivers_sd(std::sync::Arc::clone) }
     }
 
@@ -180,16 +167,9 @@ impl crate::pyjitpl::MetaInterpStaticData {
             &[crate::blackhole::BhJitDriverSd],
         ) -> std::sync::Arc<[crate::blackhole::BhJitDriverSd]>,
     ) -> std::sync::Arc<[crate::blackhole::BhJitDriverSd]> {
-        // SAFETY: GIL held; the borrow ends with the clone.
-        if let Some(table) = unsafe { (*self.entered_portal_bh_jitdrivers_sd.get()).as_ref() } {
-            return std::sync::Arc::clone(table);
-        }
-        let built = build(&self.bh_jitdrivers_sd());
-        // SAFETY: GIL held; no borrow of the cell is live.
-        unsafe {
-            *self.entered_portal_bh_jitdrivers_sd.get() = Some(std::sync::Arc::clone(&built));
-        }
-        built
+        // SAFETY: the borrow ends with the clone; `build` only reads the table.
+        let table = unsafe { self.entered_portal_bh_jitdrivers_sd.read() };
+        std::sync::Arc::clone(table.get_or_init(|| build(&self.bh_jitdrivers_sd())))
     }
 }
 
@@ -208,7 +188,6 @@ fn bh_return_type(result_type: majit_ir::Type) -> crate::blackhole::BhReturnType
 fn build_bh_jitdrivers_sd(
     metainterp_sd: &crate::pyjitpl::MetaInterpStaticData,
 ) -> std::sync::Arc<[crate::blackhole::BhJitDriverSd]> {
-    // GilCell borrow ends before return; this map must not run Python, release the GIL, or re-enter the JIT.
     metainterp_sd.with_jitdrivers_sd(|jds| {
         jds.iter()
             .map(|jd| {
@@ -11670,8 +11649,8 @@ impl<S: JitState> JitDriver<S> {
             return;
         }
         let idx = descriptor.index.unwrap_or(self.portal_entry.jd_index);
-        // GilCell read; this scope must not run Python, release the GIL, or re-enter the JIT.
-        let table = unsafe { &*self.meta_shared.staticdata.jitdrivers_sd.get() };
+        // SAFETY: `table` is read here and nothing below writes setup fields.
+        let table = unsafe { self.meta_shared.staticdata.jitdrivers_sd.read() };
         if let Some(info) = table.get(idx).and_then(|jd| jd.virtualizable_info.clone()) {
             descriptor.virtualizable_info = Some(info);
         }
@@ -11697,8 +11676,8 @@ impl<S: JitState> JitDriver<S> {
             .as_ref()
             .and_then(|d| d.index)
             .unwrap_or(self.portal_entry.jd_index);
-        // GilCell read; this scope must not run Python, release the GIL, or re-enter the JIT.
-        let table = unsafe { &*self.meta_shared.staticdata.jitdrivers_sd.get() };
+        // SAFETY: `table` is read here and nothing below writes setup fields.
+        let table = unsafe { self.meta_shared.staticdata.jitdrivers_sd.read() };
         table
             .get(idx)
             .and_then(|jd| jd.virtualizable_info.as_deref())
