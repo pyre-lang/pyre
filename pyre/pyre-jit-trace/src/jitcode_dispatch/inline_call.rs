@@ -22407,10 +22407,6 @@ pub(crate) enum GeneratorResumeVerdict {
     /// `should_not_inline` — two or more `yield`s. Upstream gives this body
     /// `generatorentry_driver`'s own merge point instead of inlining it.
     SeveralYields,
-    /// The body owns cells or reads free variables. The seeded-frame inline
-    /// admits existing freevar cells but not fresh cellvar allocation, and the
-    /// resume has no seeding step of its own yet.
-    CellsOrFreevars,
     /// The body carries an exception table beyond the synthetic wrapper 3.14
     /// puts around every generator to convert an escaping `StopIteration`.
     RealExceptionTable,
@@ -22428,7 +22424,6 @@ impl GeneratorResumeVerdict {
         match self {
             Self::NotResumable => "not_resumable",
             Self::SeveralYields => "several_yields",
-            Self::CellsOrFreevars => "cells_or_freevars",
             Self::RealExceptionTable => "real_exception_table",
             Self::NoJitcode => "no_jitcode",
             Self::NoResumeEntry => "no_resume_entry",
@@ -22525,9 +22520,6 @@ fn generator_resume_verdict(iter_obj: pyre_object::PyObjectRef) -> GeneratorResu
     let code = unsafe { &*raw };
     if pyre_interpreter::baseobjspace::should_not_inline(code) {
         decline!(V::SeveralYields)
-    }
-    if !code.cellvars.is_empty() || !code.freevars.is_empty() {
-        decline!(V::CellsOrFreevars)
     }
     if !generator_table_is_only_the_stopiteration_wrapper(code) {
         decline!(V::RealExceptionTable)
@@ -24464,10 +24456,6 @@ fn walk_generator_resume<Sym: WalkSym>(
         gen_resume_decline("ec_hook_installed");
         return Ok(None);
     }
-    if !code.cellvars.is_empty() || !code.freevars.is_empty() {
-        gen_resume_decline("cells_or_freevars");
-        return Ok(None);
-    }
     if !generator_table_is_only_the_stopiteration_wrapper(code) {
         gen_resume_decline("real_exception_table");
         return Ok(None);
@@ -24971,7 +24959,6 @@ fn walk_generator_resume<Sym: WalkSym>(
 
     let walk_result = match walk_result {
         Ok(outcome) => outcome,
-        Err(error @ DispatchError::TraceTooLong { .. }) => return Err(error),
         // `perform_call` raises `ChangeFrame`; `_interpret` continues
         // over `framestack`. Nested under a sub-walk driver,
         // `run_sub_jitcode_walk_from` returns `SubWalkSuspended` instead
@@ -24992,15 +24979,20 @@ fn walk_generator_resume<Sym: WalkSym>(
             return Err(error);
         }
         Err(error) => {
-            // Same split as `residualize_generator_resume_foriter` and as
-            // `TraceTooLong` above: an effectful abort is
-            // `run_blackhole_interp_to_cancel_tracing`, which drives the
-            // frame the walker left. Restoring the parked yield is only for
-            // the no-effect residual so `jit_next` can send again.
+            // Same split as `residualize_generator_resume_foriter`: an
+            // effectful abort is `run_blackhole_interp_to_cancel_tracing`,
+            // which drives the frame the walker left. Otherwise `jit_next`
+            // sends again, so the parked yield and the operand stack below
+            // the sent `None` are restored first.
             if abort_blackhole_latched() || fbw_executed_effect_count() != executed_effects_before {
                 return Err(error);
             }
             fbw_durable_frame_rollback_one(live_generator_frame(frame_root) as usize);
+            // `ABORT_TOO_LONG` with no image of the generator frame resumes
+            // the caller at this FOR_ITER.
+            if matches!(error, DispatchError::TraceTooLong { .. }) {
+                return Err(error);
+            }
             ctx.trace_ctx.cut_trace_with_snapshots(pre_emit_pos);
             return Ok(None);
         }
@@ -28323,6 +28315,24 @@ impl<'a, Sym: WalkSym> SubWalkFrame<'a, Sym> {
         self.pc = pc;
     }
 
+    /// Run `f` on this parked frame's own walk context, for an abort image
+    /// taken while the frame is not being driven.
+    fn with_parked_context<R>(
+        &mut self,
+        trace_ctx: &mut TraceCtx,
+        f: impl FnOnce(&WalkContext<'_, '_, Sym>) -> R,
+    ) -> R {
+        let portal_descr_refs = self.portal_descr_refs;
+        let mut walk_ctx = subwalk_frame_walk_ctx(self, trace_ctx);
+        if let Some(slice) = portal_descr_refs.as_ref() {
+            walk_ctx.descr_refs = slice;
+        }
+        let result = f(&walk_ctx);
+        let pending = walk_ctx.pending_guard_snapshot_error.take();
+        self.pending_guard_snapshot_error = pending;
+        result
+    }
+
     /// `residual_replay` is true when `SubWalkDriver` has parked a child at
     /// this frame's CALL (`replay_log` was non-empty). That re-entry is not
     /// `newframe`; the CALL opcode still has to consume the parked result.
@@ -28958,6 +28968,36 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
         let delta = take_walk_ctx_parent_delta(walk_ctx);
         write_walk_ctx_parent_delta(parent, delta);
         self.settle_parked_route(after, None, caller_pc)
+    }
+
+    /// [`Self::unwind_all_frames`] for `blackhole_if_trace_too_long`.
+    ///
+    /// `convert_and_run_from_pyjitpl` (`blackhole.py`) resumes every frame of
+    /// `metainterp.framestack`. A helper that is not latched
+    /// (`helper_blackhole_resumes_at_call`) leaves the image to the Python
+    /// frame parked at the CALL, as `walk`'s `TraceTooLong` arm does for a
+    /// frame that is not on the driver. Dropping that frame would hand the
+    /// CALL to an outer frame, which runs a generator again whose FOR_ITER
+    /// has already consumed an item.
+    fn unwind_all_frames_too_long(&mut self, trace_ctx: &mut TraceCtx) {
+        self.abandon_parked_entered_frames(trace_ctx);
+        self.exchange.completed.clear();
+        // The driven frame's own `walk` has already had its turn.
+        self.pop_frame();
+        while let Some(frame) = self.frames.last_mut() {
+            if !abort_blackhole_latched() && !frame.fbw_mode.transparent_helper_subwalk {
+                let call_pc = frame.pc;
+                frame.with_parked_context(trace_ctx, |walk_ctx| {
+                    let resume_pc = super::residual_call::abort_latch_resume_pc(walk_ctx, call_pc);
+                    super::residual_call::latch_too_long_blackhole(
+                        walk_ctx,
+                        resume_pc,
+                        "mod2730-too-long",
+                    )
+                });
+            }
+            self.pop_frame();
+        }
     }
 
     /// `SwitchToBlackhole` never reaches `ExecutionContext.leave`. Restore
@@ -29632,10 +29672,11 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                 // `ABORT_FORCE_QUASIIMMUT` is the same unwind
                 // (`opimpl_jit_force_quasi_immutable`): splice ran in
                 // `prepare_force_quasi_immutable_abort`.
-                Err(
-                    error @ (DispatchError::TraceTooLong { .. }
-                    | DispatchError::ForceQuasiImmutable { .. }),
-                ) => {
+                Err(error @ DispatchError::TraceTooLong { .. }) => {
+                    self.unwind_all_frames_too_long(trace_ctx);
+                    return Err(error);
+                }
+                Err(error @ DispatchError::ForceQuasiImmutable { .. }) => {
                     self.abandon_parked_entered_frames(trace_ctx);
                     self.unwind_all_frames(false, trace_ctx);
                     return Err(error);
@@ -30936,32 +30977,9 @@ fn try_latch_effectful_helper_child_abort<'a, Sym: WalkSym>(
     };
     let caller_pc = child.caller_pc;
     let session = child.session;
-    let latched = {
-        let walk_ctx = WalkContext {
-            frame_state: child.frame_state.clone(),
-            inline_callee_consts: child.inline_callee_consts,
-            fbw_mode: child.fbw_mode.clone(),
-            session: child.session,
-            registers_r: &child.registers_r,
-            registers_i: &child.registers_i,
-            registers_f: &child.registers_f,
-            concrete_registers_i: &mut child.concrete_registers_i,
-            descr_refs: child.descr_refs,
-            raw_descrs: child.raw_descrs,
-            is_authoritative_executor: child.is_authoritative_executor,
-            trace_ctx,
-            metainterp: child.metainterp,
-            is_top_level: false,
-            sub_jitcode_lookup: child.sub_jitcode_lookup,
-            entry_py_pc: child.entry_py_pc,
-            outer_resume_marker_jit_pc: child.outer_resume_marker_jit_pc,
-            outer_jitcode_index: child.outer_jitcode_index,
-            pending_guard_snapshot_error: child.pending_guard_snapshot_error.clone(),
-            live_before_jit_pc: child.live_before_jit_pc,
-            live_after_jit_pc: child.live_after_jit_pc,
-        };
-        latch_abort_blackhole(&walk_ctx, resume_pc, "mod2730-helper")
-    };
+    let latched = child.with_parked_context(trace_ctx, |walk_ctx| {
+        latch_abort_blackhole(walk_ctx, resume_pc, "mod2730-helper")
+    });
     if !latched {
         return false;
     }

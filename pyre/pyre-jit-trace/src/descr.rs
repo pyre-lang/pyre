@@ -6715,12 +6715,6 @@ static W_OBJECT_OBJECT_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::n
         "W_ObjectObject",
         "objectobject::W_ObjectObject",
     );
-    // Interpreter construction uses `malloc_typed_managed` (nursery,
-    // `try_gc_alloc` / `alloc_nursery_typed`). The published SizeDescr stays
-    // `non_moving` so a JIT `NewWithVtable` declines the nursery
-    // (`rewrite.rs` `handle_new_fixedsize` / `SizeDescr.non_moving`), matching
-    // HEAD's descr flag.
-    group.size_descr.set_non_moving(true);
     group
 });
 
@@ -8510,9 +8504,7 @@ pub fn w_object_object_user_size_descr() -> DescrRef {
         &pyre_object::pyobject::INSTANCE_USER_TYPE as *const _ as usize,
     );
     sd.set_cache_key(cache_key);
-    let sd = sd.with_all_fielddescrs(fields);
-    sd.set_non_moving(true);
-    let descr = Arc::new(sd) as DescrRef;
+    let descr = Arc::new(sd.with_all_fielddescrs(fields)) as DescrRef;
     gc.register_keyed_size(key.clone(), descr.clone());
     gc._cache_size.get(&key).cloned().unwrap_or(descr)
 }
@@ -12270,7 +12262,7 @@ mod tests {
     }
 
     #[test]
-    fn jit_emitted_tracebacks_are_movable_but_raw_pointer_objects_are_not() {
+    fn jit_emitted_tracebacks_instances_and_their_storage_use_the_nursery() {
         let _test_gil = crate::TestGilGuard::acquire();
         let traceback_descr = pytraceback_size_descr();
         let traceback_size = traceback_descr
@@ -12286,16 +12278,16 @@ mod tests {
             .as_size_descr()
             .expect("W_ObjectObject SizeDescr");
         assert!(
-            instance_size.non_moving(),
-            "raw instance pointers can survive across allocation without being rooted"
+            !instance_size.non_moving(),
+            "`alloc_instance_object` takes the nursery, and so does the JIT"
         );
         let user_instance = w_object_object_user_size_descr()
             .as_size_descr()
             .expect("W_ObjectObjectUser SizeDescr")
             .non_moving();
         assert!(
-            user_instance,
-            "a _getusercls carrier is the same non-moving W_ObjectObject allocation"
+            !user_instance,
+            "a _getusercls carrier is the same nursery W_ObjectObject allocation"
         );
 
         let storage_descr = crate::state::pyobject_gcarray_descr();
@@ -12357,7 +12349,7 @@ mod tests {
             pyre_object::objectobject::W_OBJECT_OBJECT_GC_TYPE_ID
         );
         assert_eq!(user_sd.size(), exact_sd.size());
-        assert!(user_sd.non_moving());
+        assert!(!user_sd.non_moving());
         assert_eq!(user.index(), super::W_OBJECT_OBJECT_USER_SIZE_INDEX);
         assert_ne!(user.index(), exact.index());
         assert_ne!(user_sd.cache_key(), 0);
