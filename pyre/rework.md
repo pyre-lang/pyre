@@ -25,7 +25,7 @@ standing between pyre and PyPy-class performance.
 |---|---|---|
 | GC roots and allocation | F3, F17, F18, F19 | F17 (LLBC analysis is the rooting authority) |
 | translator spine | F5, F6, F7, F8, F9, F24 | F5 |
-| interpreter ↔ JIT contract | F10, F11, F25, F26, F27 | charter §3.7 |
+| interpreter ↔ JIT contract | F10, F11, F26, F27 | charter §3.7 |
 | majit internals | F12, F13, F14, F15, F28 | — (F13 feeds F12) |
 | interpreter & object model | F22, F23, F29 | — (F23 tied to §3.3 / gh#396) |
 | threading, backends & platform | F20, F21, F30 | §3.3 decision settled (F20) |
@@ -238,18 +238,6 @@ charter §3.9 instead).
   `codewriter/` + 10 extra `rtyper/` modules, inflating `majit-translate/src`
   to **1.02M LOC** vs **66.2k** for RPython's non-test
   `flowspace` + `annotator` + `rtyper` + `translator` + `jit/codewriter` (~15×). Collapses with F5/F9.
-- **F25 — Incomplete `pypyjit` app-level module. [v]**
-  `pyre-interpreter/src/module/pypyjit/mod.rs` exposes 17 entries
-  (`set_param`, `defaults`, `PARAMETER_DOCS`, `residual_call`,
-  `not_from_assembler`, `get_jitcell_at_key`, `dont_trace_here`,
-  `mark_as_being_traced`, `trace_next_iteration`, `trace_next_iteration_hash`,
-  `releaseall`, `get_stats_snapshot`, `get_stats_asmmemmgr`, `ResOperation`,
-  `GuardOp`, `DebugMergePoint`, `JitLoopInfo`) vs 19 live `interpleveldefs` +
-  `defaults` in `pypy/module/pypyjit/moduledef.py` (still missing `hooks.py` /
-  `JitHookInterface`: `set_compile_hook`, `set_abort_hook`,
-  `set_trace_too_long_hook`). The portal hooks themselves are ported:
-  `get_location`, `should_unroll_one_iteration` and `_get_adapted_tick_counter`
-  live in `pyre-jit/src/eval.rs`.
 - **F26 — Three tracing-time frame structs vs upstream's single `MIFrame`. [v]**
   Pyre carries (a) `majit-metainterp/src/pyjitpl/frame.rs::MIFrame` (unused by
   pyre's FBW walker, maintained for `#[jit_interp]` examples), (b)
@@ -461,7 +449,7 @@ impeding PyPy-class performance across native (`dynasm`, `cranelift`) and
 - **Spine chain (F5 first):** widen Spine B in production from `ll_*` helpers
   onto Match'd general graphs (`#2646` test byte-diff instrument already
   landed). F6, F7, F9, F24 and §3.7/§3.8 convergence wait on F5; F8 falls as
-  hints retire; F10/F11/F25/F26/F27 follow §3.7.
+  hints retire; F10/F11/F26/F27 follow §3.7.
 - **Rooting & free-threading chain (F17 → F18 → F23 / F20 → gh#396):**
   converge F17 LLBC gate to zero unresolved collecting calls, retire F18's
   oldgen-nonmoving concession, move F23 (`objlock`) back to the aspect layer,

@@ -12150,6 +12150,15 @@ impl<S: JitState> JitDriver<S> {
         self.attempt_mut().meta.set_on_trace_abort(f);
     }
 
+    /// Install a `rpython/rlib/jit.py` `JitHookInterface` on the shared
+    /// staticdata hook table.
+    pub fn set_jit_hook_interface(
+        &mut self,
+        iface: std::sync::Arc<dyn crate::pyjitpl::JitHookInterface>,
+    ) {
+        self.meta_shared.set_jit_hook_interface(iface);
+    }
+
     /// Set a JIT parameter by name at runtime.
     ///
     /// Supported parameters:

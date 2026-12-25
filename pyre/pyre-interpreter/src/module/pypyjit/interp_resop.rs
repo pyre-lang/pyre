@@ -814,6 +814,34 @@ pub(super) fn get_stats_asmmemmgr(args: &[PyObjectRef]) -> Result<PyObjectRef, P
     Ok(out)
 }
 
+/// `pypy/module/pypyjit/interp_resop.py` `set_compile_hook`.
+pub(super) fn set_compile_hook(args: &[PyObjectRef]) -> Result<PyObjectRef, PyError> {
+    let roots = pyre_object::gc_roots::push_roots();
+    let base = pin_opt_slice(&roots, args, 2);
+    let operations = match reload_slot(base, 1) {
+        Some(obj) => baseobjspace::int_w(obj)?,
+        None => 1,
+    };
+    let w_hook = reload_slot(base, 0).unwrap_or_else(w_none);
+    drop(roots);
+    super::hooks::set_compile_hook_state(w_hook, operations != 0);
+    Ok(w_none())
+}
+
+/// `pypy/module/pypyjit/interp_resop.py` `set_abort_hook`.
+pub(super) fn set_abort_hook(args: &[PyObjectRef]) -> Result<PyObjectRef, PyError> {
+    let w_hook = args.first().copied().unwrap_or_else(w_none);
+    super::hooks::set_abort_hook_state(w_hook);
+    Ok(w_none())
+}
+
+/// `pypy/module/pypyjit/interp_resop.py` `set_trace_too_long_hook`.
+pub(super) fn set_trace_too_long_hook(args: &[PyObjectRef]) -> Result<PyObjectRef, PyError> {
+    let w_hook = args.first().copied().unwrap_or_else(w_none);
+    super::hooks::set_trace_too_long_hook_state(w_hook);
+    Ok(w_none())
+}
+
 pub(crate) fn gc_types(types: &mut Vec<pyre_interpreter::importing::ModuleGcType>) {
     use pyre_interpreter::importing::{ModuleGcLayout, ModuleGcType};
     use pyre_object::lltype::PyreClassPyTypeOf;
@@ -1152,6 +1180,74 @@ mod tests {
         let m0 = unsafe { w_tuple_getitem(mem, 0) }.unwrap();
         let m1 = unsafe { w_tuple_getitem(mem, 1) }.unwrap();
         assert!(unsafe { is_int(m0) && is_int(m1) });
+    }
+
+    #[test]
+    fn hook_setters_and_module_surface_parity() {
+        use crate::module::pypyjit::hooks;
+        let _ctx = pyre_interpreter::PyExecutionContext::default();
+        let ns = w_dict_new();
+        crate::module::pypyjit::init(ns).unwrap();
+        let expected = [
+            "PARAMETER_DOCS",
+            "DebugMergePoint",
+            "GuardOp",
+            "JitLoopInfo",
+            "ResOperation",
+            "defaults",
+            "dont_trace_here",
+            "get_jitcell_at_key",
+            "get_stats_asmmemmgr",
+            "get_stats_snapshot",
+            "mark_as_being_traced",
+            "not_from_assembler",
+            "releaseall",
+            "residual_call",
+            "set_abort_hook",
+            "set_compile_hook",
+            "set_param",
+            "set_trace_too_long_hook",
+            "trace_next_iteration",
+            "trace_next_iteration_hash",
+        ];
+        for name in expected {
+            assert!(
+                unsafe { w_dict_getitem_str(ns, name) }.is_some(),
+                "missing pypyjit.{name}"
+            );
+        }
+
+        let set_compile = unsafe { w_dict_getitem_str(ns, "set_compile_hook") }.unwrap();
+        let set_abort = unsafe { w_dict_getitem_str(ns, "set_abort_hook") }.unwrap();
+        let set_tl = unsafe { w_dict_getitem_str(ns, "set_trace_too_long_hook") }.unwrap();
+
+        let hook_fn =
+            pyre_interpreter::gateway::make_module_builtin_function("noop", |_| Ok(w_none()));
+        // Default operations=True.
+        pyre_interpreter::call::call_function_impl_result(set_compile, &[hook_fn]).unwrap();
+        assert!(hooks::are_hooks_enabled());
+        assert!(hooks::wants_compile_ops());
+        // Keyword operations=False.
+        let kw = Arguments::from_owned_vecs(
+            vec![hook_fn],
+            Some(vec![w_str_new_managed("operations")]),
+            Some(vec![w_bool_from(false)]),
+            true,
+            false,
+        )
+        .unwrap();
+        baseobjspace::call_args(set_compile, &kw).unwrap();
+        assert!(!hooks::wants_compile_ops());
+
+        // Clear all hooks.
+        pyre_interpreter::call::call_function_impl_result(set_compile, &[w_none()]).unwrap();
+        pyre_interpreter::call::call_function_impl_result(set_abort, &[hook_fn]).unwrap();
+        assert!(hooks::are_hooks_enabled());
+        pyre_interpreter::call::call_function_impl_result(set_abort, &[w_none()]).unwrap();
+        pyre_interpreter::call::call_function_impl_result(set_tl, &[hook_fn]).unwrap();
+        assert!(hooks::are_hooks_enabled());
+        pyre_interpreter::call::call_function_impl_result(set_tl, &[w_none()]).unwrap();
+        assert!(!hooks::are_hooks_enabled());
     }
 }
 

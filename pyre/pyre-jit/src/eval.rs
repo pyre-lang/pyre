@@ -7045,6 +7045,9 @@ fn build_jit_driver_pair() -> JitDriverPair {
     // `protect_speculative_string` / `bh_strlen` / `bh_strgetitem` family
     // through rstr `STR` `str_descr` (`pyre_cpu` module).
     d.set_cpu(pyre_jit_trace::pyre_cpu::shared());
+    // `rlib/jit.py` / `pypy/module/pypyjit/hooks.py`: install the app-level
+    // `PyPyJitIface` hook bridge on the shared staticdata table.
+    d.set_jit_hook_interface(std::sync::Arc::new(PyPyJitHookInterface));
     // Register the real portal `JitDriverStaticData` so `get_assembler_token` /
     // `compile_tmp_callback` (warmstate.py, compile.py) have
     // a slot with `portal_runner_adr` + `portal_calldescr` populated.
@@ -7661,6 +7664,75 @@ pub fn driver_pair() -> &'static JitDriverPair {
     }
     init_gc_subsystem();
     jit_driver_cell().get_or_init(build_jit_driver_pair)
+}
+
+/// `pypy/module/pypyjit/hooks.py` `PyPyJitIface` adapter registered on the
+/// process-global `JitDriver`. Parks the enclosing `TracingSession` via
+/// `NestedTraceGuard` so hook Python code may execute or compile freely.
+struct PyPyJitHookInterface;
+
+impl majit_metainterp::JitHookInterface for PyPyJitHookInterface {
+    fn are_hooks_enabled(&self) -> bool {
+        pyre_interpreter::module::pypyjit::hooks::are_hooks_enabled()
+    }
+
+    fn wants_compile_ops(&self) -> bool {
+        pyre_interpreter::module::pypyjit::hooks::wants_compile_ops()
+    }
+
+    fn after_compile(&self, info: majit_metainterp::JitHookDebugInfo) {
+        if !pyre_interpreter::module::pypyjit::hooks::can_fire_compile_hook() {
+            return;
+        }
+        let _nested = NestedTraceGuard::enter(&driver_pair().0);
+        pyre_interpreter::module::pypyjit::hooks::on_after_compile(info, false);
+    }
+
+    fn after_compile_bridge(&self, info: majit_metainterp::JitHookDebugInfo) {
+        if !pyre_interpreter::module::pypyjit::hooks::can_fire_compile_hook() {
+            return;
+        }
+        let _nested = NestedTraceGuard::enter(&driver_pair().0);
+        pyre_interpreter::module::pypyjit::hooks::on_after_compile(info, true);
+    }
+
+    fn on_abort(
+        &self,
+        reason: i32,
+        jd_name: &str,
+        greenkey: Option<&majit_ir::GreenKey>,
+        greenkey_repr: &str,
+        ops: Vec<majit_metainterp::JitHookOp>,
+    ) {
+        if !pyre_interpreter::module::pypyjit::hooks::can_fire_abort_hook() {
+            return;
+        }
+        let _nested = NestedTraceGuard::enter(&driver_pair().0);
+        pyre_interpreter::module::pypyjit::hooks::on_abort(
+            reason,
+            jd_name,
+            greenkey,
+            greenkey_repr,
+            ops,
+        );
+    }
+
+    fn on_trace_too_long(
+        &self,
+        jd_name: &str,
+        greenkey: Option<&majit_ir::GreenKey>,
+        greenkey_repr: &str,
+    ) {
+        if !pyre_interpreter::module::pypyjit::hooks::can_fire_trace_too_long_hook() {
+            return;
+        }
+        let _nested = NestedTraceGuard::enter(&driver_pair().0);
+        pyre_interpreter::module::pypyjit::hooks::on_trace_too_long(
+            jd_name,
+            greenkey,
+            greenkey_repr,
+        );
+    }
 }
 
 /// The process-global driver when it has already been built.

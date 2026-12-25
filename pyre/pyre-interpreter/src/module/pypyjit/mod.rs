@@ -4,12 +4,14 @@
 //! `not_from_assembler`, `get_jitcell_at_key`, `dont_trace_here`,
 //! `mark_as_being_traced`, `trace_next_iteration`, `trace_next_iteration_hash`,
 //! `releaseall`, `get_stats_snapshot`, `get_stats_asmmemmgr`, `ResOperation`,
-//! `GuardOp`, `DebugMergePoint`, and `JitLoopInfo`.
+//! `GuardOp`, `DebugMergePoint`, `JitLoopInfo`, `set_compile_hook`,
+//! `set_abort_hook`, and `set_trace_too_long_hook`.
 //! The JIT itself lives in the higher `pyre-jit` crate, so control functions
 //! route through the hooks that `pyre-jit` registers at boot (`call.rs`).
 //! Because the hooks are in-process function pointers rather than an env lever,
 //! `pypyjit` works on every backend including the wasm guest.
 
+pub mod hooks;
 pub mod interp_jit;
 pub mod interp_resop;
 
@@ -47,6 +49,36 @@ pyre_interpreter::py_module! {
         "GuardOp" => interp_resop::guard_op::public_type(),
         "DebugMergePoint" => interp_resop::debug_merge_point::public_type(),
         "JitLoopInfo" => interp_resop::jit_loop_info::public_type(),
+        "set_compile_hook" => pyre_interpreter::gateway::function_set_null_positional_defaults(
+            pyre_interpreter::gateway::make_module_builtin_function_with_arity_sig_and_doc(
+                "set_compile_hook",
+                interp_resop::set_compile_hook,
+                pyre_interpreter::gateway::HOPELESS,
+                pyre_interpreter::gateway::Signature::new(
+                    vec!["hook", "operations"],
+                    None,
+                    None,
+                    0,
+                    0,
+                ),
+                " set_compile_hook(hook, operations=True)\n\n    Set a compiling hook that will be called each time a loop is compiled.\n\n    The hook will be called with the pypyjit.JitLoopInfo object. Refer to it's\n    docstring for details.\n\n    Note that jit hook is not reentrant. It means that if the code\n    inside the jit hook is itself jitted, it will get compiled, but the\n    jit hook won't be called for that.\n    ",
+            ),
+            1,
+        ),
+        "set_abort_hook" => pyre_interpreter::gateway::make_module_builtin_function_with_arity_sig_and_doc(
+            "set_abort_hook",
+            interp_resop::set_abort_hook,
+            1,
+            pyre_interpreter::gateway::Signature::new(vec!["hook"], None, None, 0, 0),
+            " set_abort_hook(hook)\n\n    Set a hook (callable) that will be called each time there is tracing\n    aborted due to some reason.\n\n    The hook will be called with the signature:\n\n        hook(jitdriver_name, greenkey, reason, operations)\n\n    Reason is a string, the meaning of other arguments is the same\n    as attributes on JitLoopInfo object.\n    ",
+        ),
+        "set_trace_too_long_hook" => pyre_interpreter::gateway::make_module_builtin_function_with_arity_sig_and_doc(
+            "set_trace_too_long_hook",
+            interp_resop::set_trace_too_long_hook,
+            1,
+            pyre_interpreter::gateway::Signature::new(vec!["hook"], None, None, 0, 0),
+            " set_trace_too_long_hook(hook)\n\n    Set a hook (callable) that will be called each time we abort\n    tracing because the trace is too long.\n\n    The hook will be called with the signature:\n\n        hook(jitdriver_name, greenkey)\n    ",
+        ),
     },
     module_functions: {
         "get_jitcell_at_key" / 3 = interp_jit::get_jitcell_at_key,

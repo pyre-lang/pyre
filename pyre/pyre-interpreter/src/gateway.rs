@@ -3149,6 +3149,30 @@ pub fn make_module_builtin_function_with_arity_and_sig(
     ))
 }
 
+/// `make_module_builtin_function_with_arity_and_sig` additionally carrying an
+/// explicit `__doc__` string.
+pub fn make_module_builtin_function_with_arity_sig_and_doc(
+    name: &'static str,
+    func: BuiltinCodeFn,
+    arity: u16,
+    signature: Signature,
+    docstring: &'static str,
+) -> PyObjectRef {
+    let arity =
+        if signature.has_vararg() || signature.has_kwarg() || signature.num_kwonlyargnames() > 0 {
+            HOPELESS
+        } else {
+            arity
+        };
+    let sig: *const Signature = Box::into_raw(Box::new(signature));
+    let code = builtin_code_new_full(name, func, Some(docstring), arity, sig);
+    with_registered_kwonly_defaults(crate::function_new_builtin(
+        code as *const (),
+        name.to_string(),
+        pyre_object::PY_NULL,
+    ))
+}
+
 /// Non-binding (`BuiltinFunction`) twin of
 /// `make_builtin_function_with_arity_and_maybe_sig`, used by the
 /// `py_module!` `inline_functions:` arm.  A module-level `#[pyre_function]`
