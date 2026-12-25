@@ -508,6 +508,9 @@ pub fn contains_unsupported_variable_type(
             return true;
         }
         for op in &block.operations {
+            if indirect_call_abi_reject(graph, &op.kind).is_some() {
+                return true;
+            }
             declared.clear();
             collect_declared_value_types(&op.kind, &mut declared);
             if declared.iter().any(|ty| {
@@ -554,6 +557,37 @@ pub fn contains_unsupported_variable_type(
         stack.extend(block.exits.iter().rev().map(|e| e.target));
     }
     false
+}
+
+/// Why `getkind(funcptr.concretetype)` has no answer for an indirect call.
+///
+/// Upstream every `Ptr(FuncType)` has one C ABI, so `pyjitpl.py`
+/// `do_residual_or_indirect_call` may residual-call any pointer its
+/// `bytecode_for_address` misses. A Rust pointer has the ABI of its declared
+/// types; one that neither a word call nor the call stub of its type reaches
+/// has no register kind. The family does not matter: a member without a
+/// jitcode misses as well, and the blackhole calls the pointer without a
+/// lookup. A constant callee is exempt. Its `getfunctionptr` is the published
+/// word adapter.
+fn indirect_call_abi_reject(graph: &FunctionGraph, kind: &OpKind) -> Option<&'static str> {
+    let OpKind::IndirectCall {
+        funcptr,
+        args,
+        signature,
+        ..
+    } = kind
+    else {
+        return None;
+    };
+    let arg_words = args
+        .iter()
+        .filter(|arg| FunctionGraph::concretetype_of(arg) != crate::model::ConcreteType::Void)
+        .count();
+    let reject =
+        crate::fnaddr_publication::fn_ptr_residual(signature.as_deref(), arg_words).err()?;
+    crate::codewriter::jtransform::fn_const_target_for_var(graph, funcptr, 0)
+        .is_none()
+        .then_some(reject)
 }
 
 fn variable_concretetype_refused(
@@ -1041,6 +1075,240 @@ mod tests {
         assert!(!contains_unsupported_variable_type(
             &ints, false, false, false
         ));
+    }
+
+    /// One indirect call through a pointer of this `FUNC` with `arity`
+    /// operands.
+    fn indirect_call_graph(
+        signature: Option<crate::pipeline::FnPtrSignature>,
+        arity: usize,
+    ) -> FunctionGraph {
+        let mut g = FunctionGraph::new("indirect");
+        let entry = g.startblock;
+        let mut input = |name: &str, ty| {
+            g.push_op_var(
+                entry,
+                OpKind::Input {
+                    name: name.into(),
+                    ty,
+                    class_root: None,
+                    param: None,
+                },
+                true,
+            )
+            .expect("an input has a result")
+        };
+        let funcptr = input("f", ValueType::Int);
+        let args = (0..arity)
+            .map(|index| input(&format!("a{index}"), ValueType::Ref(None)))
+            .collect();
+        g.push_op_var(
+            entry,
+            OpKind::IndirectCall {
+                funcptr,
+                args,
+                graphs: None,
+                family_key: None,
+                signature: signature.map(Box::new),
+                result_ty: ValueType::Ref(None),
+            },
+            true,
+        );
+        g
+    }
+
+    fn object_ptr() -> crate::pipeline::TyShape {
+        crate::pipeline::TyShape::RawPtr {
+            mutable: true,
+            sized: true,
+            pointee: Box::new(crate::pipeline::TyShape::adt(
+                "pyre_object::pyobject::PyObject",
+                Vec::new(),
+            )),
+        }
+    }
+
+    fn rust_fn(
+        inputs: Vec<crate::pipeline::TyShape>,
+        output: crate::pipeline::TyShape,
+    ) -> Option<crate::pipeline::FnPtrSignature> {
+        Some(crate::pipeline::FnPtrSignature {
+            abi: "Rust".into(),
+            is_unsafe: false,
+            inputs,
+            exception_transformed: matches!(
+                &output,
+                crate::pipeline::TyShape::Adt { path, .. } if path == "core::result::Result"
+            ),
+            output,
+        })
+    }
+
+    fn result_ty(err: &str) -> crate::pipeline::TyShape {
+        crate::pipeline::TyShape::adt(
+            "core::result::Result",
+            vec![object_ptr(), crate::pipeline::TyShape::adt(err, Vec::new())],
+        )
+    }
+
+    /// `fn(Ref) -> Result<Ref, PyError>` returns the tag first. The call stub
+    /// of its type returns the peeled `Ref`.
+    #[test]
+    fn an_indirect_call_returning_a_pyerror_result_is_supported_through_a_stub() {
+        use crate::fnaddr_publication::{FnPtrResidual, fn_ptr_residual};
+
+        let signature = rust_fn(
+            vec![object_ptr()],
+            result_ty("pyre_interpreter::error::PyError"),
+        );
+        assert_eq!(
+            fn_ptr_residual(signature.as_ref(), 1),
+            Ok(FnPtrResidual::Stub)
+        );
+        let g = indirect_call_graph(signature, 1);
+        assert!(!contains_unsupported_variable_type(&g, true, true, true));
+    }
+
+    /// The stub passes the funcptr word before the operands. A signature the
+    /// residual-call table cannot place with that word has no stub.
+    #[test]
+    fn a_stub_signature_counts_the_funcptr_word() {
+        use crate::fnaddr_publication::{FnPtrResidual, fn_ptr_residual};
+        use crate::pipeline::TyShape;
+
+        let residual = |inputs: Vec<TyShape>| {
+            let arity = inputs.len();
+            let signature = rust_fn(inputs, result_ty("pyre_interpreter::error::PyError"));
+            fn_ptr_residual(signature.as_ref(), arity)
+        };
+        let floats = |n| vec![TyShape::Float { bits: 64 }; n];
+        assert_eq!(residual(floats(5)), Ok(FnPtrResidual::Stub));
+        assert_eq!(residual(floats(6)), Err("stub-width"));
+        assert_eq!(residual(vec![object_ptr(); 15]), Ok(FnPtrResidual::Stub));
+        assert_eq!(residual(vec![object_ptr(); 16]), Err("stub-width"));
+    }
+
+    /// `f64` operands and results pass in the float bank natively as well.
+    #[test]
+    fn an_indirect_call_of_a_float_function_is_a_word_call() {
+        use crate::fnaddr_publication::{FnPtrResidual, fn_ptr_residual};
+        use crate::pipeline::TyShape;
+
+        let float = || TyShape::Float { bits: 64 };
+        let signature = rust_fn(vec![float(), float()], float());
+        assert_eq!(
+            fn_ptr_residual(signature.as_ref(), 2),
+            Ok(FnPtrResidual::WordAbi)
+        );
+    }
+
+    /// A pointer with a calling convention other than the default is no word
+    /// call, whatever its types are.
+    #[test]
+    fn an_indirect_call_of_another_calling_convention_is_unsupported() {
+        use crate::fnaddr_publication::{FnPtrResidual, fn_ptr_residual};
+        use crate::pipeline::TyShape;
+
+        for (abi, residual) in [
+            ("C", Ok(FnPtrResidual::WordAbi)),
+            ("Vectorcall", Err("call-conv")),
+        ] {
+            let mut signature = rust_fn(vec![object_ptr()], TyShape::Unit);
+            signature.as_mut().unwrap().abi = abi.to_string();
+            assert_eq!(fn_ptr_residual(signature.as_ref(), 1), residual, "{abi}");
+            let g = indirect_call_graph(signature, 1);
+            assert_eq!(
+                contains_unsupported_variable_type(&g, true, true, true),
+                residual.is_err(),
+                "{abi}"
+            );
+        }
+    }
+
+    /// A program without an error carrier keeps the `Result` whole. No stub
+    /// returns its tagged native form in a register.
+    #[test]
+    fn an_indirect_call_returning_an_untransformed_result_is_unsupported() {
+        let mut signature = rust_fn(
+            vec![object_ptr()],
+            result_ty("pyre_interpreter::error::PyError"),
+        );
+        signature.as_mut().unwrap().exception_transformed = false;
+        assert!(!crate::fnaddr_publication::fn_ptr_result_is_transformed(
+            signature.as_ref().unwrap()
+        ));
+        let g = indirect_call_graph(signature, 1);
+        assert!(contains_unsupported_variable_type(&g, true, true, true));
+    }
+
+    /// `exceptiontransform.py` peels no other `Result`: its tagged native
+    /// form has no stub.
+    #[test]
+    fn an_indirect_call_returning_another_result_is_unsupported() {
+        let g = indirect_call_graph(
+            rust_fn(vec![object_ptr()], result_ty("alloc::string::String")),
+            1,
+        );
+        assert!(contains_unsupported_variable_type(&g, true, true, true));
+    }
+
+    /// `Option` of a wide tuple is returned through a hidden pointer.
+    #[test]
+    fn an_indirect_call_returning_a_wide_option_is_unsupported() {
+        use crate::pipeline::TyShape;
+        let usize_ty = TyShape::Int {
+            signed: false,
+            bits: 64,
+            pointer_sized: true,
+        };
+        let view = TyShape::adt(
+            "core::option::Option",
+            vec![TyShape::Tuple {
+                elems: vec![
+                    object_ptr(),
+                    usize_ty.clone(),
+                    usize_ty.clone(),
+                    TyShape::adt("alloc::string::String", Vec::new()),
+                    usize_ty.clone(),
+                    TyShape::adt("alloc::vec::Vec", vec![usize_ty]),
+                ],
+            }],
+        );
+        let g = indirect_call_graph(rust_fn(vec![object_ptr()], view), 1);
+        assert!(contains_unsupported_variable_type(&g, true, true, true));
+    }
+
+    #[test]
+    fn an_indirect_call_through_a_word_pointer_is_supported() {
+        let word = crate::pipeline::TyShape::Int {
+            signed: true,
+            bits: 64,
+            pointer_sized: false,
+        };
+        let c_words = crate::pipeline::FnPtrSignature {
+            abi: "C".into(),
+            is_unsafe: false,
+            inputs: vec![word.clone()],
+            output: word,
+            exception_transformed: false,
+        };
+        let g = indirect_call_graph(Some(c_words), 1);
+        assert!(!contains_unsupported_variable_type(&g, true, true, true));
+        let g = indirect_call_graph(rust_fn(vec![object_ptr()], object_ptr()), 1);
+        assert!(!contains_unsupported_variable_type(&g, true, true, true));
+    }
+
+    /// The declared parameters must be the operands the calldescr passes.
+    #[test]
+    fn an_indirect_call_with_another_operand_count_is_unsupported() {
+        let g = indirect_call_graph(rust_fn(vec![object_ptr()], object_ptr()), 2);
+        assert!(contains_unsupported_variable_type(&g, true, true, true));
+    }
+
+    #[test]
+    fn an_indirect_call_without_a_signature_is_unsupported() {
+        let g = indirect_call_graph(None, 1);
+        assert!(contains_unsupported_variable_type(&g, true, true, true));
     }
 
     /// The gate that consumes it: a graph the codewriter cannot give a

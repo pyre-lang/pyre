@@ -949,6 +949,13 @@ fn symbolic_fnaddr_targets_from(
     paths
         .iter()
         .map(|(_, path)| {
+            if let Some(signature) = call_control.fn_ptr_stub_signature(path) {
+                return codewriter::fnaddr_publication::fn_ptr_stub_target(
+                    path.clone(),
+                    &signature,
+                    call_control.symbolic_signature_for_path(path),
+                );
+            }
             let call_path = crate::parse::CallPath::from_segments(path.split("::"));
             let call_path = call_control.resolve_symbolic_fnaddr_path(&call_path);
             let lowered = call_control.symbolic_signature_for_path(path);
@@ -1110,6 +1117,7 @@ fn symbolic_fnaddr_targets_from(
                 identity,
                 decl_by_path_fallback,
                 abi_by_path_fallback,
+                fn_ptr: None,
             }
         })
         .collect()
@@ -2718,7 +2726,6 @@ fn wrap_collapsed_raw_ptr_as_tagged_option(shape: pipeline::TyShape) -> pipeline
     }
 }
 
-#[cfg(feature = "mir-frontend")]
 fn ty_shape_of(
     ty: &majit_charon_reader::ullbc::TyRef,
     llbc: &majit_charon_reader::Llbc,
@@ -2727,7 +2734,107 @@ fn ty_shape_of(
     ty_shape_from_json_with_gc(tyref_json(ty, llbc), llbc, 0, gc_struct_ids)
 }
 
-#[cfg(feature = "mir-frontend")]
+/// Declared `FUNC` of the function-pointer type `ty`. `None` when `ty` is not a
+/// function pointer or takes C varargs.
+pub(crate) fn fn_ptr_signature_of(
+    ty: &majit_charon_reader::ullbc::TyRef,
+    llbc: &majit_charon_reader::Llbc,
+    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
+    error_carrier: ErrorCarrierSpec<'_>,
+) -> Option<pipeline::FnPtrSignature> {
+    let mut node = tyref_json(ty, llbc)?;
+    let func = loop {
+        let obj = node.as_object()?;
+        if let Some(id) = obj.get("Deduplicated").and_then(serde_json::Value::as_u64) {
+            node = llbc.dedup_body(id)?;
+        } else if let Some(pair) = obj
+            .get("Value")
+            .or_else(|| obj.get("HashConsedValue"))
+            .and_then(serde_json::Value::as_array)
+        {
+            node = pair.get(1)?;
+        } else {
+            break obj.get("FnPtr")?.get("skip_binder")?;
+        }
+    };
+    if func.get("is_variadic").and_then(serde_json::Value::as_bool) != Some(false) {
+        return None;
+    }
+    let shape = |ty| ty_shape_from_json_with_gc(Some(ty), llbc, 0, gc_struct_ids);
+    let output = func.get("output")?;
+    let output_ref: majit_charon_reader::ullbc::TyRef =
+        serde_json::from_value(output.clone()).ok()?;
+    Some(pipeline::FnPtrSignature {
+        abi: func.get("abi")?.as_str()?.to_string(),
+        is_unsafe: func.get("is_unsafe")?.as_bool()?,
+        inputs: func.get("inputs")?.as_array()?.iter().map(shape).collect(),
+        output: fn_ptr_output_shape(&output_ref, llbc, gc_struct_ids),
+        exception_transformed: front::result_exc::tyref_is_result_of_carrier(
+            &output_ref,
+            llbc,
+            error_carrier,
+        ),
+    })
+}
+
+/// Result type of a function pointer. A fieldless enum is lowered as its
+/// discriminant, which the native ABI returns in the width of the tag.
+fn fn_ptr_output_shape(
+    ty: &majit_charon_reader::ullbc::TyRef,
+    llbc: &majit_charon_reader::Llbc,
+    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
+) -> pipeline::TyShape {
+    match front::mir::fieldless_enum_path(ty, llbc) {
+        Some(path) => pipeline::TyShape::FieldlessEnum { path },
+        None => ty_shape_of(ty, llbc, gc_struct_ids),
+    }
+}
+
+/// `FUNC` of a bodyless trait method called through its vtable slot, from the
+/// types the call passes and receives.
+pub(crate) fn dyn_method_signature_of(
+    inputs: &[Option<majit_charon_reader::ullbc::TyRef>],
+    output: &majit_charon_reader::ullbc::TyRef,
+    llbc: &majit_charon_reader::Llbc,
+    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
+    error_carrier: ErrorCarrierSpec<'_>,
+) -> Option<pipeline::FnPtrSignature> {
+    let inputs = inputs
+        .iter()
+        .map(|ty| Some(ty_shape_of(ty.as_ref()?, llbc, gc_struct_ids)))
+        .collect::<Option<Vec<_>>>()?;
+    Some(with_thin_receiver(pipeline::FnPtrSignature {
+        abi: "Rust".to_string(),
+        is_unsafe: false,
+        inputs,
+        output: fn_ptr_output_shape(output, llbc, gc_struct_ids),
+        exception_transformed: front::result_exc::tyref_is_result_of_carrier(
+            output,
+            llbc,
+            error_carrier,
+        ),
+    }))
+}
+
+/// A vtable slot holds the method shim: its receiver is the data word of the
+/// fat `dyn` pointer the method type names.
+pub(crate) fn with_thin_receiver(
+    mut signature: pipeline::FnPtrSignature,
+) -> pipeline::FnPtrSignature {
+    if let Some(
+        receiver @ (pipeline::TyShape::Ref { sized: false, .. }
+        | pipeline::TyShape::RawPtr { sized: false, .. }),
+    ) = signature.inputs.first_mut()
+    {
+        *receiver = pipeline::TyShape::RawPtr {
+            mutable: true,
+            sized: true,
+            pointee: Box::new(pipeline::TyShape::Unit),
+        };
+    }
+    signature
+}
+
 fn tyref_json<'a>(
     ty: &'a majit_charon_reader::ullbc::TyRef,
     llbc: &'a majit_charon_reader::Llbc,
@@ -2739,7 +2846,6 @@ fn tyref_json<'a>(
     }
 }
 
-#[cfg(feature = "mir-frontend")]
 fn ty_shape_from_json(
     value: Option<&serde_json::Value>,
     llbc: &majit_charon_reader::Llbc,
@@ -2749,7 +2855,6 @@ fn ty_shape_from_json(
     ty_shape_from_json_with_gc(value, llbc, depth, &empty)
 }
 
-#[cfg(feature = "mir-frontend")]
 fn ty_shape_from_json_with_gc(
     value: Option<&serde_json::Value>,
     llbc: &majit_charon_reader::Llbc,
@@ -2839,7 +2944,6 @@ fn ty_shape_from_json_with_gc(
     pipeline::TyShape::Other
 }
 
-#[cfg(feature = "mir-frontend")]
 fn ty_shape_from_scalar(
     scalar: &serde_json::Value,
     llbc: &majit_charon_reader::Llbc,
@@ -2864,7 +2968,6 @@ fn ty_shape_from_scalar(
     pipeline::TyShape::Other
 }
 
-#[cfg(feature = "mir-frontend")]
 fn ty_shape_from_literal(atom: &str, llbc: &majit_charon_reader::Llbc) -> pipeline::TyShape {
     match atom {
         "Bool" => pipeline::TyShape::Bool,
@@ -2880,7 +2983,6 @@ fn ty_shape_from_literal(atom: &str, llbc: &majit_charon_reader::Llbc) -> pipeli
     }
 }
 
-#[cfg(feature = "mir-frontend")]
 fn int_shape(kind: &str, signed_hint: bool, ptr_bits: u32) -> pipeline::TyShape {
     let lower = kind.to_ascii_lowercase();
     let (signed, width) = if let Some(rest) = lower.strip_prefix('i') {
@@ -2905,7 +3007,6 @@ fn int_shape(kind: &str, signed_hint: bool, ptr_bits: u32) -> pipeline::TyShape 
     }
 }
 
-#[cfg(feature = "mir-frontend")]
 fn float_shape(kind: &str) -> pipeline::TyShape {
     let bits = match kind {
         "F16" | "f16" => 16,
@@ -2917,14 +3018,12 @@ fn float_shape(kind: &str) -> pipeline::TyShape {
     pipeline::TyShape::Float { bits }
 }
 
-#[cfg(feature = "mir-frontend")]
 fn pointer_bits(llbc: &majit_charon_reader::Llbc) -> u32 {
     llbc.target_pointer_size()
         .map(|bytes| u32::from(bytes) * 8)
         .unwrap_or(8 * std::mem::size_of::<usize>() as u32)
 }
 
-#[cfg(feature = "mir-frontend")]
 fn ty_shape_from_ref(
     r: &serde_json::Value,
     llbc: &majit_charon_reader::Llbc,
@@ -2971,7 +3070,6 @@ fn ty_shape_from_ref(
 }
 
 /// Depth-0 `TypeVar` index: Bound[0, i], Free i, or a bare integer.
-#[cfg(feature = "mir-frontend")]
 fn ty_shape_from_typevar(var: &serde_json::Value) -> pipeline::TyShape {
     if let Some(index) = var.as_u64() {
         return pipeline::TyShape::TypeVar {
@@ -3144,7 +3242,6 @@ fn collect_fat_layout_adt_paths(
 /// unique field is the transparent GC-pointer wrapper, while a handle that
 /// interns as its own class stores NonNull/Adt
 /// (`transparent_deref_target_class`).
-#[cfg(feature = "mir-frontend")]
 fn identity_borrow_pointee_adt_path(
     inner: &serde_json::Value,
     inner_shape: &pipeline::TyShape,
@@ -3163,7 +3260,6 @@ fn identity_borrow_pointee_adt_path(
     identity_borrow_adt_decl_path(json_adt_type_decl(inner, llbc)?, llbc, gc_struct_ids)
 }
 
-#[cfg(feature = "mir-frontend")]
 fn identity_borrow_adt_decl_path(
     decl: &majit_charon_reader::ullbc::TypeDecl,
     llbc: &majit_charon_reader::Llbc,
@@ -3200,7 +3296,6 @@ fn identity_borrow_adt_decl_path(
 }
 
 /// Pointee ADT of one `Ref`. A second `Ref` / a `RawPtr` is a real address.
-#[cfg(feature = "mir-frontend")]
 fn json_adt_type_decl<'a>(
     mut v: &'a serde_json::Value,
     llbc: &'a majit_charon_reader::Llbc,
@@ -3230,7 +3325,6 @@ fn json_adt_type_decl<'a>(
     None
 }
 
-#[cfg(feature = "mir-frontend")]
 fn ty_shape_from_raw_ptr(
     rp: &serde_json::Value,
     llbc: &majit_charon_reader::Llbc,
@@ -3261,7 +3355,6 @@ fn ty_shape_from_raw_ptr(
     }
 }
 
-#[cfg(feature = "mir-frontend")]
 fn json_ty_is_unsized(
     value: &serde_json::Value,
     llbc: &majit_charon_reader::Llbc,
@@ -3309,7 +3402,6 @@ fn json_ty_is_unsized(
         .is_some_and(|decl| adt_ptr_metadata_is_unsized(&decl.ptr_metadata))
 }
 
-#[cfg(feature = "mir-frontend")]
 fn adt_ptr_metadata_is_unsized(meta: &serde_json::Value) -> bool {
     match meta {
         serde_json::Value::Null => false,
@@ -3318,7 +3410,6 @@ fn adt_ptr_metadata_is_unsized(meta: &serde_json::Value) -> bool {
     }
 }
 
-#[cfg(feature = "mir-frontend")]
 fn ty_shape_from_adt(
     adt: &serde_json::Map<String, serde_json::Value>,
     llbc: &majit_charon_reader::Llbc,
@@ -3400,7 +3491,6 @@ fn ty_shape_from_adt(
     }
 }
 
-#[cfg(feature = "mir-frontend")]
 fn ty_shape_is_unsized_or_fat_ptr(ty: &pipeline::TyShape) -> bool {
     match ty {
         pipeline::TyShape::Str | pipeline::TyShape::Slice { .. } | pipeline::TyShape::Dyn => true,
@@ -3411,7 +3501,6 @@ fn ty_shape_is_unsized_or_fat_ptr(ty: &pipeline::TyShape) -> bool {
     }
 }
 
-#[cfg(feature = "mir-frontend")]
 fn ty_shape_carries_fat_by_value(ty: &pipeline::TyShape) -> bool {
     match ty {
         pipeline::TyShape::Adt {
@@ -3423,7 +3512,6 @@ fn ty_shape_carries_fat_by_value(ty: &pipeline::TyShape) -> bool {
     }
 }
 
-#[cfg(feature = "mir-frontend")]
 fn pointer_wrapper_leaf(path: &str) -> bool {
     matches!(
         path.rsplit("::").next().unwrap_or(path),
@@ -3431,7 +3519,6 @@ fn pointer_wrapper_leaf(path: &str) -> bool {
     )
 }
 
-#[cfg(feature = "mir-frontend")]
 fn json_ty_peel<'a>(
     value: &'a serde_json::Value,
     llbc: &'a majit_charon_reader::Llbc,
@@ -3457,7 +3544,6 @@ fn json_ty_peel<'a>(
     Some(value)
 }
 
-#[cfg(feature = "mir-frontend")]
 fn json_typevar_index(value: &serde_json::Value) -> Option<usize> {
     let var = value.get("TypeVar")?;
     if let Some(index) = var.as_u64() {
@@ -3477,7 +3563,6 @@ fn json_typevar_index(value: &serde_json::Value) -> Option<usize> {
         .map(|index| index as usize)
 }
 
-#[cfg(feature = "mir-frontend")]
 fn json_ref_or_ptr_pointee(value: &serde_json::Value) -> Option<&serde_json::Value> {
     if let Some(arr) = value.get("Ref").and_then(serde_json::Value::as_array) {
         return arr.get(1);
@@ -3488,7 +3573,6 @@ fn json_ref_or_ptr_pointee(value: &serde_json::Value) -> Option<&serde_json::Val
         .and_then(|arr| arr.first())
 }
 
-#[cfg(feature = "mir-frontend")]
 fn json_value_is_fat_ptr(
     value: &serde_json::Value,
     llbc: &majit_charon_reader::Llbc,
@@ -3512,7 +3596,6 @@ fn json_value_is_fat_ptr(
         .any(ty_shape_is_unsized_or_fat_ptr)
 }
 
-#[cfg(feature = "mir-frontend")]
 fn adt_is_pointer_wrapper(
     adt: &serde_json::Map<String, serde_json::Value>,
     llbc: &majit_charon_reader::Llbc,
@@ -3535,7 +3618,6 @@ fn adt_is_pointer_wrapper(
         .is_some_and(pointer_wrapper_leaf)
 }
 
-#[cfg(feature = "mir-frontend")]
 fn decl_has_unsized_pointee_field(
     decl: &majit_charon_reader::ullbc::TypeDecl,
     llbc: &majit_charon_reader::Llbc,
@@ -3568,7 +3650,6 @@ fn decl_has_unsized_pointee_field(
     result
 }
 
-#[cfg(feature = "mir-frontend")]
 fn decl_has_unsized_pointee_field_seen(
     decl: &majit_charon_reader::ullbc::TypeDecl,
     llbc: &majit_charon_reader::Llbc,
@@ -3597,7 +3678,6 @@ fn decl_has_unsized_pointee_field_seen(
     })
 }
 
-#[cfg(feature = "mir-frontend")]
 fn json_field_carries_fat_layout(
     value: &serde_json::Value,
     llbc: &majit_charon_reader::Llbc,
@@ -3653,7 +3733,6 @@ fn json_field_carries_fat_layout(
     ty_shape_carries_fat_by_value(&ty_shape_from_json(Some(value), llbc, depth + 1))
 }
 
-#[cfg(feature = "mir-frontend")]
 fn adt_type_args(
     adt: &serde_json::Map<String, serde_json::Value>,
     llbc: &majit_charon_reader::Llbc,
@@ -9728,6 +9807,7 @@ mod portal_driver_tests {
                     family_key: Some(crate::model::IndirectFamilyKey::dyn_trait(
                         trait_root, method,
                     )),
+                    signature: None,
                     result_ty: ValueType::Void,
                 },
                 true,
@@ -10410,6 +10490,7 @@ mod portal_driver_tests {
                     args: vec![d_w_type, d_w_tuple, d_len],
                     graphs: None,
                     family_key: None,
+                    signature: None,
                     result_ty: ValueType::Void,
                 },
             });

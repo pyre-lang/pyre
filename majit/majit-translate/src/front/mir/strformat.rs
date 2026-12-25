@@ -1172,6 +1172,17 @@ fn residual_result_is_rust_heap_string(result: &crate::flowspace::model::Variabl
         })
 }
 
+/// Whether item `field_name` of a shaped tuple is an `Option<String>`.
+///
+/// `rnone.py` / `rstr.py`: `None` or a string is one nullable pointer, so the
+/// `Some` payload is the item word itself, the header a `String` item is.
+fn positional_item_is_option_of_rust_heap_string(owner: &str, field_name: &str) -> bool {
+    crate::front::mir::positional_shape_rows(owner)
+        .and_then(|rows| rows.iter().find(|row| row.name == field_name))
+        .and_then(|row| majit_ir::descr::option_payload_spelling(&row.ty))
+        .is_some_and(is_rust_heap_string_root)
+}
+
 pub(in crate::front::mir) fn producer_is_rust_heap_string(
     graph: &FunctionGraph,
     var: &crate::flowspace::model::Variable,
@@ -1200,6 +1211,7 @@ pub(in crate::front::mir) fn producer_is_rust_heap_string(
                     crate::front::mir::positional_item_value_type(owner, &field.name)
                         .as_ref()
                         .is_some_and(value_type_is_rust_heap_string)
+                        || positional_item_is_option_of_rust_heap_string(owner, &field.name)
                 })
         }
         OpKind::CallResidual {
@@ -1251,7 +1263,9 @@ pub(crate) fn interpolant_is_rust_heap_string(
             let Some(LinkArg::Value(value)) = link.args.get(pos) else {
                 continue;
             };
-            if producer_is_rust_heap_string(graph, value) {
+            if residual_result_is_rust_heap_string(value)
+                || producer_is_rust_heap_string(graph, value)
+            {
                 return true;
             }
             let Some((next_owner, next_pos)) = inputarg_slot(value) else {

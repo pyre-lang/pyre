@@ -1933,6 +1933,9 @@ pub struct BhCallStub {
     /// 0 = the result word is used as is.
     result_shift: u8,
     result_signed: bool,
+    /// [`BhCallDescr::fn_ptr_stub`]: the function called instead of `func`,
+    /// with `func` as its first argument. `0` calls `func` itself.
+    fn_ptr_stub: usize,
 }
 
 impl BhCallStub {
@@ -1965,7 +1968,37 @@ impl BhCallStub {
             call_stub_v,
             result_shift: 0,
             result_signed: false,
+            fn_ptr_stub: 0,
         }
+    }
+
+    /// Call `stub(func, args...)`. `through` is the stub built for the class
+    /// sequence that starts with `func`; its flat arms make the call, and the
+    /// bank slots stay the ones of `arg_classes`.
+    pub fn with_fn_ptr_stub(mut self, stub: usize, through: Self) -> Self {
+        self.fn_ptr_stub = stub;
+        self.call_stub_i = through.call_stub_i;
+        self.call_stub_f = through.call_stub_f;
+        self.call_stub_v = through.call_stub_v;
+        self.call_i_banks = None;
+        self
+    }
+
+    /// `func` before the placed `args`.
+    #[inline]
+    fn place_fn_ptr<'a>(
+        &self,
+        func: usize,
+        args_i: &[i64],
+        args_r: &[i64],
+        args_f: &[i64],
+        buf: &'a mut [i64; super::insns::MAX_HOST_CALL_ARITY],
+    ) -> &'a [i64] {
+        let mut placed = [0i64; super::insns::MAX_HOST_CALL_ARITY];
+        let args = self.place(args_i, args_r, args_f, &mut placed);
+        buf[0] = func as i64;
+        buf[1..=args.len()].copy_from_slice(args);
+        &buf[..=args.len()]
     }
 
     /// `descr.py create_call_stub`: bind the result cast of FUNC.RESULT.
@@ -2141,10 +2174,14 @@ impl BhCallStub {
         args_r: &[i64],
         args_f: &[i64],
     ) -> i64 {
+        let mut buf = [0i64; super::insns::MAX_HOST_CALL_ARITY];
+        if self.fn_ptr_stub != 0 {
+            let args = self.place_fn_ptr(func, args_i, args_r, args_f, &mut buf);
+            return unsafe { (self.call_stub_i)(self.fn_ptr_stub, args) };
+        }
         if self.int_abi {
             return unsafe { self.call_i_int_abi(func, args_i, args_r, args_f) };
         }
-        let mut buf = [0i64; super::insns::MAX_HOST_CALL_ARITY];
         let n = self.arity as usize;
         for i in 0..n {
             buf[i] = Self::load_bank(self.slots[i], args_i, args_r, args_f);
@@ -2164,6 +2201,10 @@ impl BhCallStub {
         args_f: &[i64],
     ) -> f64 {
         let mut buf = [0i64; super::insns::MAX_HOST_CALL_ARITY];
+        if self.fn_ptr_stub != 0 {
+            let args = self.place_fn_ptr(func, args_i, args_r, args_f, &mut buf);
+            return unsafe { (self.call_stub_f)(self.fn_ptr_stub, args) };
+        }
         let args = self.place(args_i, args_r, args_f, &mut buf);
         unsafe { (self.call_stub_f)(func, args) }
     }
@@ -2174,6 +2215,10 @@ impl BhCallStub {
     /// `func` must match the ABI this stub was selected for.
     pub unsafe fn call_v(&self, func: usize, args_i: &[i64], args_r: &[i64], args_f: &[i64]) {
         let mut buf = [0i64; super::insns::MAX_HOST_CALL_ARITY];
+        if self.fn_ptr_stub != 0 {
+            let args = self.place_fn_ptr(func, args_i, args_r, args_f, &mut buf);
+            return unsafe { (self.call_stub_v)(self.fn_ptr_stub, args) };
+        }
         let args = self.place(args_i, args_r, args_f, &mut buf);
         unsafe { (self.call_stub_v)(func, args) }
     }
@@ -2204,6 +2249,12 @@ pub struct BhCallDescr {
     /// carries the dense id across its analyzer/runtime process boundary.
     #[serde(default)]
     pub translated_effect_info_id: Option<u32>,
+    /// `descr.py CallDescr.create_call_stub` for a FUNC whose native ABI is
+    /// not one register per `arg_classes` entry: the address of the generated
+    /// `stub(func, args...)`. `0` when the words are the native call.
+    /// Symbolic in the serialized pool, like every funcptr constant.
+    #[serde(default)]
+    pub fn_ptr_stub: i64,
     /// `descr.py CallDescr.create_call_stub` — one monomorphic stub
     /// selected from `arg_classes` + `result_type`. Skipped by serde:
     /// a deserialized descr resolves the stub on the first residual call.
@@ -2222,6 +2273,7 @@ impl Clone for BhCallDescr {
             void_word_abi: self.void_word_abi,
             extra_info: self.extra_info.clone(),
             translated_effect_info_id: self.translated_effect_info_id,
+            fn_ptr_stub: self.fn_ptr_stub,
             call_stub: OnceLock::new(),
         };
         if let Some(&stub) = self.call_stub.get() {
@@ -2246,6 +2298,25 @@ impl Clone for BhCallDescr {
 /// place arguments for a signature only known at run time.
 pub const MAX_FLOAT_CARRYING_CALL_ARITY: usize = 5;
 
+/// Whether the dispatch table has a signature for `arg_classes`.
+///
+/// A call through [`BhCallDescr::fn_ptr_stub`] passes the funcptr before the
+/// operands, so a float signature may have one more argument when an integer
+/// word leads it.
+pub fn call_classes_dispatchable(arg_classes: &str) -> bool {
+    let arity = arg_classes.chars().count();
+    if arity > super::insns::MAX_HOST_CALL_ARITY {
+        return false;
+    }
+    if arg_classes.contains('S') {
+        return arity <= MAX_FLOAT_CARRYING_CALL_ARITY;
+    }
+    let operands = arity - usize::from(arg_classes.starts_with(['i', 'r', 'L']));
+    !arg_classes.contains('f')
+        || arity <= MAX_FLOAT_CARRYING_CALL_ARITY
+        || operands <= MAX_FLOAT_CARRYING_CALL_ARITY
+}
+
 /// Reject, at descr-build time, a signature the blackhole could not dispatch.
 ///
 /// A compiled trace places arbitrary signatures itself and wasm32 routes through
@@ -2266,8 +2337,7 @@ fn debug_assert_dispatchable(arg_classes: &str) {
         return;
     }
     debug_assert!(
-        (!arg_classes.contains('f') && !arg_classes.contains('S'))
-            || arity <= MAX_FLOAT_CARRYING_CALL_ARITY,
+        call_classes_dispatchable(arg_classes),
         "calldescr arg_classes {arg_classes:?} carries a float argument across \
          {arity} arguments; the residual-call dispatch table enumerates \
          float-bearing signatures only up to {MAX_FLOAT_CARRYING_CALL_ARITY}, so \
@@ -2298,6 +2368,7 @@ impl BhCallDescr {
             void_word_abi: result_class == 'v' && result_size == 8,
             extra_info: cd.get_extra_info().clone(),
             translated_effect_info_id: None,
+            fn_ptr_stub: 0,
             call_stub: OnceLock::new(),
         }
     }
@@ -2318,6 +2389,7 @@ impl BhCallDescr {
             void_word_abi: false,
             extra_info,
             translated_effect_info_id: None,
+            fn_ptr_stub: 0,
             call_stub: OnceLock::new(),
         }
     }
@@ -2347,6 +2419,7 @@ impl BhCallDescr {
             void_word_abi: false,
             extra_info,
             translated_effect_info_id: None,
+            fn_ptr_stub: 0,
             call_stub: OnceLock::new(),
         }
     }
@@ -2370,8 +2443,17 @@ impl BhCallDescr {
             void_word_abi: self.void_word_abi,
             extra_info: self.extra_info.clone(),
             translated_effect_info_id: self.translated_effect_info_id,
+            fn_ptr_stub: self.fn_ptr_stub,
             call_stub: OnceLock::new(),
         }
+    }
+
+    /// The descr of `stub(func, args...)` when `fn_ptr_stub` names one.
+    pub fn through_fn_ptr_stub(&self) -> Option<Self> {
+        (self.fn_ptr_stub != 0).then(|| Self {
+            fn_ptr_stub: 0,
+            ..self.with_signature(format!("i{}", self.arg_classes), self.result_type)
+        })
     }
 
     pub fn with_void_word_abi(mut self) -> Self {

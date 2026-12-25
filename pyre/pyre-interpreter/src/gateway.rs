@@ -1644,14 +1644,8 @@ pub unsafe fn builtin_code_fastcall_0(
 /// the generated `__fastfunc_1` (`descr_self_interp_w`); the fallback arm
 /// reaches [`builtin_code_call`], which runs the full check.
 ///
-/// `fastfunc_1` holds a Rust `fn` item, whose `Result` return is two words. A
-/// target without a jitcode has no one-word entry to call through that
-/// pointer, so the invocation stays inside this residual, as in
-/// [`builtin_code_call`].
-///
 /// # Safety
 /// `code` must point to a valid `BuiltinCode`.
-#[majit_macros::dont_look_inside]
 pub unsafe fn builtin_code_fastcall_1(
     code: PyObjectRef,
     w_func: PyObjectRef,
@@ -1679,11 +1673,8 @@ pub unsafe fn builtin_code_fastcall_1(
 /// the generated `__fastfunc_2` (`descr_self_interp_w`); the fallback arm
 /// reaches [`builtin_code_call`], which runs the full check.
 ///
-/// Residual for the reason [`builtin_code_fastcall_1`] gives.
-///
 /// # Safety
 /// `code` must point to a valid `BuiltinCode`.
-#[majit_macros::dont_look_inside]
 pub unsafe fn builtin_code_fastcall_2(
     code: PyObjectRef,
     w_func: PyObjectRef,
@@ -1714,11 +1705,8 @@ pub unsafe fn builtin_code_fastcall_2(
 /// the generated `__fastfunc_3` (`descr_self_interp_w`); the fallback arm
 /// reaches [`builtin_code_call`], which runs the full check.
 ///
-/// Residual for the reason [`builtin_code_fastcall_1`] gives.
-///
 /// # Safety
 /// `code` must point to a valid `BuiltinCode`.
-#[majit_macros::dont_look_inside]
 pub unsafe fn builtin_code_fastcall_3(
     code: PyObjectRef,
     w_func: PyObjectRef,
@@ -1752,11 +1740,8 @@ pub unsafe fn builtin_code_fastcall_3(
 /// the generated `__fastfunc_4` (`descr_self_interp_w`); the fallback arm
 /// reaches [`builtin_code_call`], which runs the full check.
 ///
-/// Residual for the reason [`builtin_code_fastcall_1`] gives.
-///
 /// # Safety
 /// `code` must point to a valid `BuiltinCode`.
-#[majit_macros::dont_look_inside]
 pub unsafe fn builtin_code_fastcall_4(
     code: PyObjectRef,
     w_func: PyObjectRef,

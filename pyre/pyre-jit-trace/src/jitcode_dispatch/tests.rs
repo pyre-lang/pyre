@@ -25706,6 +25706,85 @@ fn residual_call_r_r_can_raise_writes_dst_before_guard_no_exception() {
     );
 }
 
+/// `descr.py CallDescr.create_call_stub`: the recorded call is
+/// `stub(funcbox, args...)`.
+#[test]
+fn residual_call_through_a_rust_pointer_records_its_call_stub() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    let residual_byte = *insns_opname_to_byte()
+        .get("residual_call_r_r/iRd>r")
+        .expect("`residual_call_r_r/iRd>r` must be in insns table");
+    // funcptr=regs_i[0], R args [regs_r[5]], descr=0, dst=3.
+    let code = [residual_byte, 0x00, 0x01, 0x05, 0x00, 0x00, 0x03];
+    let mut tc = fresh_trace_ctx();
+    let regs_i = distinct_const_refs(&mut tc, 1);
+    let regs_r = distinct_const_refs(&mut tc, 8);
+    let (funcptr, arg) = (regs_i[0], regs_r[5]);
+    const STUB: i64 = 0x5150;
+    let descr_pool = vec![make_call_descr(
+        1,
+        vec![Type::Ref],
+        Type::Ref,
+        majit_ir::ExtraEffect::CanRaise,
+    )];
+    let mut calldescr = majit_jitcode::jitcode::BhCallDescr::from_call_descr(
+        descr_pool[0].as_call_descr().expect("call descr"),
+    );
+    calldescr.fn_ptr_stub = STUB;
+    let raw_pool = [majit_metainterp::jitcode::RuntimeBhDescr::Descr(Box::new(
+        majit_jitcode::jitcode::BhDescr::Call { calldescr },
+    ))];
+    done_descr_ref_for_tests();
+    let ops_before = tc.num_ops();
+    let session = std::cell::RefCell::new(WalkSession::default());
+    let mut wc = WalkContext {
+        frame_state: WalkFrameState::new(WalkFrameStateData {
+            callee_shadow: None,
+            concrete_registers_r: ([]).to_vec(),
+            outer_active_boxes: Vec::new(),
+            ..Default::default()
+        }),
+        inline_callee_consts: None,
+        fbw_mode: test_fbw_mode(),
+        session: &session,
+        registers_r: &RegisterBank::new(regs_r.iter().copied()),
+        registers_i: &RegisterBank::new(regs_i.iter().copied()),
+        registers_f: &RegisterBank::default(),
+
+        concrete_registers_i: &mut [],
+        descr_refs: &descr_pool,
+        raw_descrs: RawDescrPool::PerFn(&raw_pool),
+        is_authoritative_executor: false,
+        trace_ctx: &mut tc,
+        metainterp: None,
+        is_top_level: true,
+        sub_jitcode_lookup: &no_sub_jitcodes,
+        entry_py_pc: EntryPyPc::Py(0),
+        outer_resume_marker_jit_pc: None,
+        outer_jitcode_index: 0,
+
+        pending_guard_snapshot_error: None,
+
+        live_before_jit_pc: usize::MAX,
+        live_after_jit_pc: usize::MAX,
+    };
+    wc.outer_jitcode_index = test_outer_resume_jitcode_index();
+    wc.outer_resume_marker_jit_pc = Some(0);
+    let _ = step(&code, 0, &mut wc).expect("residual_call_r_r/iRd>r must dispatch");
+    drop(wc);
+    let call = tc
+        .ops()
+        .iter()
+        .skip(ops_before)
+        .find(|o| o.opcode == OpCode::CallR)
+        .expect("CallR must be in the trace")
+        .clone();
+    let args: Vec<_> = call.getarglist().iter().map(|a| a.to_opref()).collect();
+    assert_eq!(args.len(), 3);
+    assert_eq!(tc.box_value(args[0]), Some(majit_ir::Value::Int(STUB)));
+    assert_eq!(args[1..], [opt(&tc, funcptr), opt(&tc, arg)]);
+}
+
 #[test]
 fn residual_call_ir_r_can_raise_writes_dst_before_guard_no_exception() {
     let _test_gil = crate::TestGilGuard::acquire();

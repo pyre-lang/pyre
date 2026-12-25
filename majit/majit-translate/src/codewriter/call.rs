@@ -1954,6 +1954,11 @@ pub struct CallDescriptor {
     /// RPython `descr.py:665` `RESULT_ERASED`.
     pub result_erased: CallResultErasedKey,
     pub extra_info: EffectInfo,
+    /// Address of the call stub that takes the funcptr as its first argument
+    /// (`descr.py CallDescr.create_call_stub`), for a callee whose native ABI
+    /// is not this descr's. `0` when the callee is called directly.
+    #[serde(default)]
+    pub fn_ptr_stub: i64,
 }
 
 impl CallDescriptor {
@@ -1968,6 +1973,7 @@ impl CallDescriptor {
             result_size,
             result_erased,
             extra_info,
+            fn_ptr_stub: 0,
         }
     }
 
@@ -1983,6 +1989,7 @@ impl CallDescriptor {
             result_size: bh.result_size,
             result_erased: bh.result_erased,
             extra_info: bh.extra_info.clone(),
+            fn_ptr_stub: bh.fn_ptr_stub,
         }
     }
 
@@ -2083,6 +2090,7 @@ impl CallDescriptor {
             void_word_abi: self.result_type == 'v' && self.result_size == 8,
             extra_info: self.extra_info.clone(),
             translated_effect_info_id: None,
+            fn_ptr_stub: self.fn_ptr_stub,
             call_stub: OnceLock::new(),
         }
     }
@@ -2272,6 +2280,7 @@ mod call_descriptor_intern_tests {
             result_size: word,
             result_erased: CallResultErasedKey::Unsigned,
             extra_info: extra.clone(),
+            fn_ptr_stub: 0,
         };
         let address = CallDescriptor {
             arg_classes: "i".to_string(),
@@ -2280,6 +2289,7 @@ mod call_descriptor_intern_tests {
             result_size: word,
             result_erased: CallResultErasedKey::Address,
             extra_info: extra,
+            fn_ptr_stub: 0,
         };
         let u = unsigned.to_descr_ref();
         let a = address.to_descr_ref();
@@ -6652,6 +6662,10 @@ pub struct CallControl {
     /// Symbolic fnaddr path → lowered calldescr ABI, recorded at the
     /// same mint sites (`get_jitcode` / `handle_residual_call`).
     symbolic_fnaddr_signatures: std::cell::RefCell<Vec<(String, LoweredSignature)>>,
+    /// Call-stub path → `FUNC` of the pointers it calls, one row per type and
+    /// calldescr signature (`descr.py get_call_descr` keys its cache by
+    /// `arg_classes`, `result_type`, `RESULT`). Sorted by path.
+    fn_ptr_stub_signatures: std::cell::RefCell<Vec<(String, crate::pipeline::FnPtrSignature)>>,
     /// Harvested foreign-opaque residual (`ForeignOpaqueMethodExternal`)
     /// for every method on a foreign **opaque** ADT owner
     /// (`malachite_bigint::bigint::BigInt`, …).  `impl_method_owner`
@@ -8079,6 +8093,7 @@ impl CallControl {
             fun_decl_identity_aliases: Vec::new(),
             symbolic_fnaddr_identities: std::cell::RefCell::new(Vec::new()),
             symbolic_fnaddr_signatures: std::cell::RefCell::new(Vec::new()),
+            fn_ptr_stub_signatures: std::cell::RefCell::new(Vec::new()),
             foreign_opaque_method_externals: Vec::new(),
             atomic_load_decls: Vec::new(),
             bookkeeper: std::cell::RefCell::new(None),
@@ -14139,6 +14154,14 @@ impl CallControl {
         }
         // Callees `residual_if_refused` declined; a graph has many callers.
         let mut refused: indexmap::IndexSet<CallPath> = indexmap::IndexSet::new();
+        // Candidates with a refused operation and no compiled address, and
+        // the edges to climb from them. A call through a function-pointer
+        // field is no edge, see `residualize_callers_of_refused`.
+        let mut refused_without_address: Vec<CallPath> = Vec::new();
+        let mut direct_callers: indexmap::IndexMap<CallPath, Vec<CallPath>> =
+            indexmap::IndexMap::new();
+        let mut indirect_callers: indexmap::IndexMap<CallPath, Vec<CallPath>> =
+            indexmap::IndexMap::new();
         let mut popped = 0usize;
         while let Some(path) = todo.pop() {
             popped += 1;
@@ -14181,6 +14204,9 @@ impl CallControl {
                 self.policy_declined_callees.insert(path);
                 continue;
             }
+            if self.is_refused_without_address(&path, &graph) {
+                refused_without_address.push(path.clone());
+            }
             // RPython call.py:77-90: scan all Call ops in the graph.
             // For each call, check guess_call_kind (with BFS-aware
             // is_candidate that treats "has graph" as candidate).
@@ -14200,6 +14226,20 @@ impl CallControl {
                     );
                     for callee_path in callees {
                         let callee_path = self.function_graphs.canonical_path(&callee_path);
+                        let edges = match &op.kind {
+                            OpKind::IndirectCall {
+                                family_key: Some(key),
+                                ..
+                            } if key.is_fnptr_field() => None,
+                            OpKind::IndirectCall { .. } => Some(&mut indirect_callers),
+                            _ => Some(&mut direct_callers),
+                        };
+                        if let Some(edges) = edges {
+                            let callers = edges.entry(callee_path.clone()).or_default();
+                            if callers.last() != Some(&path) {
+                                callers.push(path.clone());
+                            }
+                        }
                         // A target with no registered graph is upstream's
                         // `funcobj.graph is None` → residual (call.py:127).
                         //
@@ -14304,6 +14344,11 @@ impl CallControl {
             }
         }
         prof.mark("    find_all_graphs: bfs");
+        self.residualize_callers_of_refused(
+            &refused_without_address,
+            &direct_callers,
+            &indirect_callers,
+        );
         self.poison_unbound_closure_residuals();
         prof.mark("    find_all_graphs: poison_unbound_closure_residuals");
     }
@@ -14341,8 +14386,10 @@ impl CallControl {
     /// so the call becomes a residual call of the compiled body, as for a
     /// graph `policy.py contains_unsupported_variable_type` refuses.
     ///
-    /// A graph without a bound address stays a candidate: a residual call of
-    /// it could not run at all. So does an `access_directly` copy
+    /// A graph without a bound address stays a candidate here: a residual
+    /// call of it could not run at all, and
+    /// [`Self::residualize_callers_of_refused`] looks for a caller that has
+    /// one. So does an `access_directly` copy
     /// (`warmspot.py check_access_directly_sanity`). The portal and the seeds
     /// are candidates before this is asked. Those graphs keep the marker and
     /// are named by `decline::gate::ABORT_MARKER`.
@@ -14364,6 +14411,92 @@ impl CallControl {
             refused.detail
         );
         true
+    }
+
+    /// Whether `graph` would get an `abort` marker and has no compiled
+    /// address of its own for a residual call.
+    fn is_refused_without_address(&self, path: &CallPath, graph: &FunctionGraph) -> bool {
+        !graph.access_directly
+            && !is_access_directly_path(path)
+            && self.concrete_fnaddr_binding(path).is_none()
+            && crate::codewriter::jtransform::refused_operation(graph, self).is_some()
+    }
+
+    /// Take a refused graph without a compiled address, and the graphs that
+    /// call it directly, out of the candidate set.
+    ///
+    /// `getfunctionptr(graph)` is an address for every graph upstream. Here a
+    /// member of an indirect family always has one, the value the
+    /// `indirect_call` holds, so the residual call moves up the
+    /// `direct_call` edges to the members, as
+    /// [`Self::poison_unbound_closure_residuals`] moves it for a closure
+    /// body. A caller with a bound address is residual itself, so its own
+    /// callers stay.
+    ///
+    /// This is only for a graph that nothing but a call through a
+    /// function-pointer field leads to. Where another route goes up to a
+    /// graph that has to stay a candidate (a portal, a seed, an
+    /// `access_directly` copy), the graphs on it are traced from there on
+    /// the paths without the refused operation. The builtin wrappers and
+    /// the `fastfunc_2` members are seeds, the opcode walker enters them
+    /// itself: `int(x)` reaches its body through one, and only an uncommon
+    /// arm of it is refused.
+    /// Nothing is taken out then, also when a caller on the way has a bound
+    /// address, and the marker stays, named by
+    /// `decline::gate::ABORT_MARKER`.
+    fn residualize_callers_of_refused(
+        &mut self,
+        refused: &[CallPath],
+        direct_callers: &indexmap::IndexMap<CallPath, Vec<CallPath>>,
+        indirect_callers: &indexmap::IndexMap<CallPath, Vec<CallPath>>,
+    ) {
+        let kept: HashSet<CallPath> = self.bfs_entry_roots.iter().cloned().collect();
+        for path in refused {
+            // The graphs `path` is reached from along `edges`, up to the
+            // callers `ends` names.
+            let climb = |edges: &[&indexmap::IndexMap<CallPath, Vec<CallPath>>],
+                         ends: &dyn Fn(&CallPath) -> bool| {
+                let mut reached: indexmap::IndexSet<CallPath> = indexmap::IndexSet::new();
+                let mut todo = vec![path.clone()];
+                while let Some(caller) = todo.pop() {
+                    if !self.candidate_graphs.contains(&caller) || reached.contains(&caller) {
+                        continue;
+                    }
+                    if !ends(&caller) {
+                        let callers = edges.iter().filter_map(|edges| edges.get(&caller));
+                        todo.extend(callers.flatten().cloned());
+                    }
+                    reached.insert(caller);
+                }
+                reached
+            };
+            let stays =
+                |caller: &CallPath| kept.contains(caller) || is_access_directly_path(caller);
+            if climb(&[direct_callers, indirect_callers], &stays)
+                .iter()
+                .any(stays)
+            {
+                continue;
+            }
+            let enclosing = climb(&[direct_callers], &|caller| {
+                self.concrete_fnaddr_binding(caller).is_some()
+            });
+            for caller in &enclosing {
+                crate::decline::record_named(
+                    BFS_GATE,
+                    "calls-refused-operation",
+                    &caller.display_name(),
+                );
+                self.candidate_graphs.remove(caller);
+            }
+            if !enclosing.is_empty() {
+                eprintln!(
+                    "[refused-operation] graph={} enclosing={}",
+                    path.display_name(),
+                    enclosing.len() - 1
+                );
+            }
+        }
     }
 
     /// Drop candidate graphs whose DirectCall residual cannot bind a
@@ -17599,6 +17732,66 @@ impl CallControl {
         }
         self.record_symbolic_fnaddr_identity(path, self.graph_identity_for_target(target, path));
         self.record_symbolic_fnaddr_signature(path, signature, true);
+    }
+
+    /// `descr.py CallDescr.create_call_stub`: the address of the stub that
+    /// calls a pointer of type `signature` with `descriptor`'s words, or `0`
+    /// when those words are the native call.
+    ///
+    /// [`crate::policy::contains_unsupported_variable_type`] admitted the
+    /// pointer by its declared types. The calldescr's register classes must
+    /// give the same answer; a call that lost its stub would run the raw
+    /// pointer.
+    pub(crate) fn fn_ptr_stub(
+        &self,
+        signature: &crate::pipeline::FnPtrSignature,
+        descriptor: &CallDescriptor,
+    ) -> i64 {
+        use crate::fnaddr_publication::{FnPtrResidual, fn_ptr_residual};
+        match fn_ptr_residual(Some(signature), descriptor.arg_classes.len()) {
+            Ok(FnPtrResidual::WordAbi) => return 0,
+            Ok(FnPtrResidual::Stub) => {}
+            Err(reason) => panic!("indirect call through {signature:?}: {reason}"),
+        }
+        let lowered = LoweredSignature::from_arg_classes(
+            &descriptor.arg_classes,
+            descriptor.result_type,
+            crate::fnaddr_publication::fn_ptr_result_is_transformed(signature),
+        );
+        let digest = stable_symbolic_fnaddr(&format!("{signature:?}|{lowered:?}"));
+        let path = CallPath::from_segments(["__fn_ptr_stub", format!("{digest:016x}").as_str()]);
+        let key = path.canonical_key();
+        let target = crate::fnaddr_publication::fn_ptr_stub_target(
+            key.clone(),
+            signature,
+            Some(lowered.clone()),
+        );
+        if let Err(reason) = crate::fnaddr_publication::plan_fn_ptr_stub(&target) {
+            panic!("call stub for {signature:?} with {lowered:?}: {reason}");
+        }
+        {
+            let mut rows = self.fn_ptr_stub_signatures.borrow_mut();
+            match rows.binary_search_by(|(existing, _)| existing.as_str().cmp(&key)) {
+                Ok(i) => assert_eq!(
+                    &rows[i].1, signature,
+                    "call stub path {key} names two types"
+                ),
+                Err(i) => rows.insert(i, (key.clone(), signature.clone())),
+            }
+        }
+        self.record_symbolic_fnaddr_signature(&key, lowered, false);
+        symbolic_fnaddr_for_path(&path)
+    }
+
+    /// `FUNC` of the pointers the call stub `path` calls.
+    pub(crate) fn fn_ptr_stub_signature(
+        &self,
+        path: &str,
+    ) -> Option<crate::pipeline::FnPtrSignature> {
+        let rows = self.fn_ptr_stub_signatures.borrow();
+        rows.binary_search_by(|(existing, _)| existing.as_str().cmp(path))
+            .ok()
+            .map(|i| rows[i].1.clone())
     }
 
     fn lowered_signature_for_path(&self, path: &CallPath) -> Option<LoweredSignature> {
@@ -30024,6 +30217,7 @@ mod tests {
                 args,
                 graphs: None,
                 family_key: Some(IndirectFamilyKey::dyn_trait(trait_root, method_name)),
+                signature: None,
                 result_ty,
             },
         });
@@ -30500,6 +30694,7 @@ mod tests {
                 args: vec![hinted],
                 graphs: Some(vec![inner_path.clone()]),
                 family_key: None,
+                signature: None,
                 result_ty: ValueType::Void,
             },
         });
@@ -30577,6 +30772,7 @@ mod tests {
                 args: vec![arg],
                 graphs: Some(vec![flagged_path.clone(), plain_path.clone()]),
                 family_key: None,
+                signature: None,
                 result_ty: ValueType::Ref(None),
             },
         });
@@ -30660,6 +30856,7 @@ mod tests {
                 args: vec![arg],
                 graphs: Some(vec![flagged_path.clone(), missing_path]),
                 family_key: None,
+                signature: None,
                 result_ty: ValueType::Ref(None),
             },
         });
@@ -33961,6 +34158,7 @@ mod tests {
                 args: vec![arg],
                 graphs: Some(vec![flagged_path.clone(), raising_path.clone()]),
                 family_key: None,
+                signature: None,
                 result_ty: ValueType::Ref(None),
             },
         });
@@ -34091,6 +34289,7 @@ mod tests {
                 args: vec![hinted],
                 graphs: Some(Vec::new()),
                 family_key: None,
+                signature: None,
                 result_ty: ValueType::Void,
             },
         });
@@ -34149,6 +34348,7 @@ mod tests {
                 args: vec![plain],
                 graphs: Some(Vec::new()),
                 family_key: None,
+                signature: None,
                 result_ty: ValueType::Void,
             },
         });
@@ -37081,6 +37281,7 @@ mod tests {
                 args: vec![],
                 graphs: graphs.map(Into::into),
                 family_key: None,
+                signature: None,
                 result_ty: ValueType::Void,
             },
         }
@@ -38764,6 +38965,144 @@ mod tests {
         assert_eq!(emitted(|kind| matches!(kind, OpKind::InlineCall { .. })), 2);
     }
 
+    /// A refused graph without an address is residual through the members of
+    /// the indirect family that encloses it: `graphs_from` drops a member
+    /// that is no candidate and the `indirect_call` holds its address. A
+    /// route from the portal through direct calls keeps every graph on it,
+    /// also below a caller with an address (`bound`), and so does a route
+    /// through a family that is no function-pointer field (`wrapper`) or
+    /// from a seeded builtin wrapper (`seeded`). Where only a
+    /// member leads there, a caller with an address (`addressed`) is
+    /// the residual one.
+    #[test]
+    fn a_refused_callee_without_an_address_is_residual_at_its_family_member() {
+        let path = |name: &str| CallPath::from_segments([name]);
+        let input = |graph: &mut FunctionGraph, name: &str| {
+            let input = OpKind::Input {
+                name: name.into(),
+                ty: ValueType::Ref(None),
+                class_root: None,
+                param: None,
+            };
+            graph.push_op_var(graph.startblock, input, true).unwrap()
+        };
+        let calls = |name: &str, callees: &[&str]| {
+            let mut graph = FunctionGraph::new(name);
+            let value = input(&mut graph, "value");
+            for callee in callees {
+                let op = OpKind::Call {
+                    target: CallTarget::function_path([*callee]),
+                    args: vec![value.clone().into()],
+                    result_ty: ValueType::Void,
+                };
+                graph.push_op_var(graph.startblock, op, false);
+            }
+            graph.set_return(graph.startblock, None);
+            graph
+        };
+        let raw_store = |name: &str| {
+            let mut graph = FunctionGraph::new(name);
+            let base = input(&mut graph, "base");
+            let value = input(&mut graph, "value");
+            graph.push_op_var(
+                graph.startblock,
+                OpKind::FieldWrite {
+                    base,
+                    field: FieldDescriptor::new("item", Some(format!("fixture::{name}")))
+                        .with_owner_declared_gc(Some(false)),
+                    value: value.into(),
+                    ty: ValueType::Int,
+                },
+                false,
+            );
+            graph.set_return(graph.startblock, None);
+            graph
+        };
+
+        let mut cc = CallControl::new();
+        let mut portal = calls("portal", &["shared", "bound"]);
+        let funcptr = input(&mut portal, "funcptr");
+        for (family_key, members) in [
+            (
+                Some(crate::model::IndirectFamilyKey::fnptr_field(
+                    "fixture::Activation",
+                    "run",
+                )),
+                &["member", "other", "sharer", "outer", "seeded_member"][..],
+            ),
+            (None, &["wrapper"][..]),
+        ] {
+            portal.push_op_var(
+                portal.startblock,
+                OpKind::IndirectCall {
+                    funcptr: funcptr.clone(),
+                    args: vec![],
+                    graphs: Some(members.iter().map(|name| path(name)).collect()),
+                    family_key,
+                    signature: None,
+                    result_ty: ValueType::Void,
+                },
+                false,
+            );
+        }
+        for graph in [
+            portal,
+            calls("bound", &["bound_store"]),
+            raw_store("bound_store"),
+            calls("wrapper", &["wrapped_store"]),
+            raw_store("wrapped_store"),
+            calls("__majit_wrap_seeded", &["seeded"]),
+            calls("seeded", &["seeded_store"]),
+            raw_store("seeded_store"),
+            calls("seeded_member", &["seeded"]),
+            calls("outer", &["addressed"]),
+            calls("addressed", &["inner_store"]),
+            raw_store("inner_store"),
+            calls("member", &["helper"]),
+            calls("helper", &["store"]),
+            raw_store("store"),
+            calls("other", &[]),
+            calls("sharer", &["shared"]),
+            calls("shared", &["shared_store"]),
+            raw_store("shared_store"),
+        ] {
+            cc.register_function_graph(path(&graph.name), graph);
+        }
+        cc.fnptr_field_impls.insert(
+            ("fixture::Activation".into(), "run".into()),
+            ["member", "other", "sharer", "outer", "seeded_member"]
+                .map(path)
+                .to_vec(),
+        );
+        cc.register_function_fnaddr(path("bound"), 0x1000);
+        cc.register_function_fnaddr(path("addressed"), 0x2000);
+        cc.register_function_fnaddr(path("__majit_wrap_seeded"), 0x3000);
+        cc.mark_portal(path("portal"));
+        cc.find_all_graphs(&mut crate::policy::DefaultJitPolicy::new());
+
+        for residual in ["member", "helper", "store", "addressed", "inner_store"] {
+            assert!(!cc.is_candidate(&path(residual)), "{residual}");
+        }
+        for kept in [
+            "portal",
+            "other",
+            "sharer",
+            "shared",
+            "shared_store",
+            "bound",
+            "bound_store",
+            "wrapper",
+            "wrapped_store",
+            "__majit_wrap_seeded",
+            "seeded",
+            "seeded_store",
+            "seeded_member",
+            "outer",
+        ] {
+            assert!(cc.is_candidate(&path(kept)), "{kept}");
+        }
+    }
+
     /// Look-inside `bytecode_only_trace` / `call_trace` / `run_trace_func`
     /// stay `Regular` once a word-ABI `fnaddr` is bound. The Residual flip
     /// in `guess_call_kind` is only `is_dont_look_inside_residual_helper`
@@ -39535,6 +39874,7 @@ mod tests {
                     crate::runtime_names::shims::FASTFUNC_2_STRUCT_PATH,
                     crate::runtime_names::shims::FASTFUNC_2_FIELD,
                 )),
+                signature: None,
                 result_ty: ValueType::Void,
             },
         });
@@ -44669,6 +45009,7 @@ mod tests {
                     args: Vec::new(),
                     graphs: None,
                     family_key: Some(IndirectFamilyKey::dyn_trait("Handler", "run")),
+                    signature: None,
                     result_ty: ValueType::Void,
                 },
             });
@@ -44735,6 +45076,7 @@ mod tests {
                     args: Vec::new(),
                     graphs: None,
                     family_key: Some(IndirectFamilyKey::dyn_trait("Handler", "run")),
+                    signature: None,
                     result_ty: ValueType::Void,
                 },
             });
@@ -45418,6 +45760,7 @@ mod tests {
                     args: Vec::new(),
                     graphs: Some(Vec::new()),
                     family_key: Some(IndirectFamilyKey::dyn_trait("Handler", "run")),
+                    signature: None,
                     result_ty: ValueType::Void,
                 },
             });
@@ -45458,6 +45801,7 @@ mod tests {
                 args: Vec::new(),
                 graphs: Some(Vec::new()),
                 family_key: None,
+                signature: None,
                 result_ty: ValueType::Void,
             },
             false,
@@ -45521,6 +45865,7 @@ mod tests {
                 args: Vec::new(),
                 graphs: Some(Vec::new()),
                 family_key: None,
+                signature: None,
                 result_ty: ValueType::Void,
             },
             false,
@@ -49221,6 +49566,7 @@ mod tests {
                 args: Vec::new(),
                 graphs: None,
                 family_key: None,
+                signature: None,
                 result_ty: ValueType::Void,
             }],
         );
@@ -49584,6 +49930,7 @@ mod tests {
                 args: Vec::new(),
                 graphs: None,
                 family_key: Some(IndirectFamilyKey::dyn_trait("Trait", "m")),
+                signature: None,
                 result_ty: ValueType::Void,
             },
             false,

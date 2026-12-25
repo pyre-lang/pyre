@@ -13,20 +13,21 @@ use std::sync::Arc;
 use majit_ir::descr::ArrayFlag;
 use majit_translate::fnaddr_publication::{
     AdapterPlan, ArgConversion, CallPathError, PlannedArg, ResultConversion, RtypedShape,
-    SliceElem, adapter_call_path, arg_reject_detail, arity_reject_detail, is_pyerror_adt,
-    parse_abi, plan_adapter, record_result_is_drop_unowned, result_needs_gc_ctor,
-    result_needs_pyerror_word, result_reject_detail, spell_instance_arg, spell_rtyped_copy_ty,
-    unnameable_call_reason,
+    SliceElem, adapter_call_path, arg_reject_detail, arity_reject_detail, fn_ptr_rust_type,
+    is_pyerror_adt, parse_abi, plan_adapter, plan_fn_ptr_stub, record_result_is_drop_unowned,
+    result_needs_gc_ctor, result_needs_pyerror_word, result_reject_detail, spell_instance_arg,
+    spell_rtyped_copy_ty, unnameable_call_reason,
 };
 use majit_translate::jitcode::{BhFieldSpec, BhSizeSpec};
 use majit_translate::pipeline::{
-    GraphIdentity, SourceParamSlot, SymbolicFnaddrTarget, SymbolicTargetDecl, TyShape,
+    FnPtrSignature, GraphIdentity, SourceParamSlot, SymbolicFnaddrTarget, SymbolicTargetDecl,
+    TyShape,
 };
 use serde::Serialize;
 
 /// Generator schema hashed into the extraction-owned publication key.
 /// Bump when `manifest.json` / `targets.json` fields change meaning.
-pub const FNADDR_PUBLICATION_SCHEMA: &str = "15";
+pub const FNADDR_PUBLICATION_SCHEMA: &str = "16";
 
 /// Crate stamps whose `source=`/config identity lines join the combined key.
 /// Order matches `scripts/llbc_extract.py` `FNADDR_PUBLICATION_CRATES`.
@@ -725,6 +726,9 @@ struct SelectedAdapter<'a> {
     interior_args: &'a [(usize, usize)],
     /// `SymbolicTargetDecl::leaves_caller_roots`.
     leaves_caller_roots: bool,
+    /// A call stub (`SymbolicFnaddrTarget::fn_ptr`): the formal `func` is the
+    /// pointer `rust_path` calls.
+    calls_fn_ptr: bool,
 }
 
 struct Skip {
@@ -754,6 +758,40 @@ fn path_identity_skip(target: &SymbolicFnaddrTarget) -> Skip {
     } else {
         Skip::from("path")
     }
+}
+
+/// `descr.py CallDescr.create_call_stub`: the stub of one function-pointer
+/// type. It calls the `func` it is given, so it has no owner module; it is
+/// written beside the interpreter's adapters, whose `jit_publish_residual_error`
+/// its exception arm needs.
+fn select_fn_ptr_stub<'a>(
+    index: usize,
+    target: &'a SymbolicFnaddrTarget,
+    signature: &FnPtrSignature,
+    layouts: &'a [Arc<BhSizeSpec>],
+) -> Result<SelectedAdapter<'a>, &'static str> {
+    let plan = plan_fn_ptr_stub(target)?;
+    let ty = fn_ptr_rust_type(signature)
+        .ok_or("unspelled-type")?
+        .replace("pyre_interpreter::", "crate::");
+    let module = vec!["pyre_interpreter".to_string(), "gateway".to_string()];
+    Ok(SelectedAdapter {
+        index,
+        path: &target.path,
+        rust_path: format!("(::core::mem::transmute::<usize, {ty}>(func as usize))"),
+        cells: vec![false; plan.args.len()],
+        plan,
+        crate_head: "pyre_interpreter",
+        cargo_dir: "pyre-interpreter",
+        owner_source_file: std::borrow::Cow::Borrowed("pyre/pyre-interpreter/src/gateway.rs"),
+        owner_module: module.clone(),
+        file_module: module,
+        instance_args: &[],
+        layouts,
+        leaves_caller_roots: false,
+        interior_args: &[],
+        calls_fn_ptr: true,
+    })
 }
 
 /// Diagnostic wrapper over [`plan_adapter`]. First-failing bucket names
@@ -949,6 +987,7 @@ fn select_target<'a>(
         cells,
         interior_args: &target.interior_args,
         leaves_caller_roots: decl.leaves_caller_roots,
+        calls_fn_ptr: false,
     };
     // A field address is one raw word; it is neither a GC root nor a cell.
     let pin_slots = adapter_pin_slots(&adapter);
@@ -1947,7 +1986,9 @@ fn shell_field_width(type_str: &str, conv: &ResultConversion) -> Option<ShellFie
         ResultConversion::FnPtr
         | ResultConversion::VecToGcList { .. }
         | ResultConversion::VecHeader
+        | ResultConversion::StringHeader
         | ResultConversion::ArcHandle
+        | ResultConversion::EnumToInt
         | ResultConversion::SliceOut { .. }
         | ResultConversion::FatDynOut
         | ResultConversion::ExceptionTransformed { .. } => None,
@@ -3348,6 +3389,7 @@ fn emit_result_reg(
         ResultConversion::ArcHandle => {
             out.push_str("std::sync::Arc::into_raw(value) as usize as i64");
         }
+        ResultConversion::EnumToInt => out.push_str("value as i64"),
         ResultConversion::StringToStr { .. } => {
             // rstr `STR` (`rstr.py mallocstr` / `alloc_utf8_payload`), not a
             // `W_UnicodeObject` (`w_str_new`). `&str` / `String` / `&Wtf8` /
@@ -3357,7 +3399,7 @@ fn emit_result_reg(
         ResultConversion::VecToGcList { .. } => {
             emit_vec_box(out, crate_head);
         }
-        ResultConversion::VecHeader => {
+        ResultConversion::VecHeader | ResultConversion::StringHeader => {
             out.push_str("::majit_rlib::lltypesystem::rffi::write_raw_owned_header(value) as i64");
         }
         ResultConversion::RtypedInstance {
@@ -3584,8 +3626,11 @@ fn emit_adapter(out: &mut String, adapter: &SelectedAdapter<'_>) {
     out.push_str("pub extern \"C\" fn __gen_fnaddr_adapter_");
     let _ = write!(out, "{}", adapter.index);
     out.push('(');
+    if adapter.calls_fn_ptr {
+        out.push_str("func: i64");
+    }
     for (i, abi_char) in plan.arg_abi.chars().enumerate() {
-        if i > 0 {
+        if i > 0 || adapter.calls_fn_ptr {
             out.push_str(", ");
         }
         let ty = match abi_char {
@@ -3900,6 +3945,19 @@ impl<'a> FnaddrPublicationWriter<'a> {
         // The translator supplies target declarations on cross builds, so an
         // absent target function reaches select_target with decl=None.
         for (index, fn_target) in targets.iter().enumerate() {
+            // A calldescr already names the stub. Without it the call would
+            // run the raw pointer.
+            if let Some(signature) = &fn_target.fn_ptr {
+                let stub = select_fn_ptr_stub(index, fn_target, signature, layouts).unwrap_or_else(
+                    |reason| panic!("call stub {} for {signature:?}: {reason}", fn_target.path),
+                );
+                selected.push(stub);
+                rows.push(PublicationRow {
+                    target: fn_target,
+                    status: "emitted",
+                });
+                continue;
+            }
             match select_target(index, fn_target, repo, &private_types, layouts) {
                 Ok(adapter) => {
                     selected.push(adapter);
@@ -4491,6 +4549,7 @@ pub fn emit_adapter_source(
             .decl
             .as_ref()
             .is_some_and(|decl| decl.leaves_caller_roots),
+        calls_fn_ptr: false,
     };
     let mut out = String::new();
     emit_adapter(&mut out, &adapter);
@@ -4500,7 +4559,7 @@ pub fn emit_adapter_source(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use majit_translate::fnaddr_publication::intern_owner_of;
+    use majit_translate::fnaddr_publication::{fn_ptr_stub_target, intern_owner_of};
     use majit_translate::pipeline::{
         LoweredSignature, SourceParamSlot, SymbolicTargetDecl, TyShape,
     };
@@ -5872,30 +5931,30 @@ mod tests {
         assert!(!src.contains(".add(16)"), "{src}");
     }
 
-    fn string_ty() -> TyShape {
-        adt_ty("alloc::string::String")
+    fn wtf8buf_ty() -> TyShape {
+        adt_ty("rustpython_wtf8::Wtf8Buf")
     }
 
-    fn two_string_tuple_ty() -> TyShape {
+    fn two_wtf8buf_tuple_ty() -> TyShape {
         TyShape::Tuple {
-            elems: vec![string_ty(), string_ty()],
+            elems: vec![wtf8buf_ty(), wtf8buf_ty()],
         }
     }
 
-    fn two_string_tuple_layouts() -> Vec<Arc<BhSizeSpec>> {
+    fn two_wtf8buf_tuple_layouts() -> Vec<Arc<BhSizeSpec>> {
         vec![size_spec(
             0x1111222233334444,
             16,
             vec![
                 field_spec(
-                    "Tuple<String,String>.__pos_0",
+                    "Tuple<Wtf8Buf,Wtf8Buf>.__pos_0",
                     0,
                     8,
                     ArrayFlag::Pointer,
                     false,
                 ),
                 field_spec(
-                    "Tuple<String,String>.__pos_1",
+                    "Tuple<Wtf8Buf,Wtf8Buf>.__pos_1",
                     8,
                     8,
                     ArrayFlag::Pointer,
@@ -5909,9 +5968,9 @@ mod tests {
     fn rtyped_tuple_converted_elems_store_each_before_next_conversion() {
         let target = record_target(
             "pyre_interpreter::baseobjspace::two_strings",
-            two_string_tuple_ty(),
+            two_wtf8buf_tuple_ty(),
         );
-        let layouts = two_string_tuple_layouts();
+        let layouts = two_wtf8buf_tuple_layouts();
         let plan = plan_adapter(&target).expect("plan");
         assert_eq!(attach_rtyped_layouts(&plan.result, &layouts), Ok(()));
         let src = emit_plan(&target, "super::two_strings", "pyre_interpreter", &layouts);
@@ -5948,14 +6007,14 @@ mod tests {
         let target = record_target(
             "pyre_interpreter::baseobjspace::one_string",
             TyShape::Tuple {
-                elems: vec![string_ty()],
+                elems: vec![wtf8buf_ty()],
             },
         );
         let layouts = vec![size_spec(
             0x5555666677778888,
             8,
             vec![field_spec(
-                "Tuple<String>.__pos_0",
+                "Tuple<Wtf8Buf>.__pos_0",
                 0,
                 8,
                 ArrayFlag::Pointer,
@@ -6809,11 +6868,11 @@ mod tests {
         ));
         layouts.push(word_tuple_layout(
             0x7303,
-            &format!("Tuple<*mut PyObject,String,Option<{PTR_PAIR}>>"),
+            &format!("Tuple<*mut PyObject,Wtf8Buf,Option<{PTR_PAIR}>>"),
             &[ArrayFlag::Pointer, ArrayFlag::Pointer, ArrayFlag::Pointer],
         ));
         let src = emit_result(
-            tuple_of(vec![raw_ptr(), string_ty(), option_of(two_ptr_tuple_ty())]),
+            tuple_of(vec![raw_ptr(), wtf8buf_ty(), option_of(two_ptr_tuple_ty())]),
             &layouts,
         );
         let reload = "if let Some(__inner) = &mut value.2 { (core::ptr::addr_of_mut!((*__inner).1) as *mut pyre_object::PyObjectRef).write(pyre_object::gc_roots::shadow_stack_get(__live + 2)); }";
@@ -7382,6 +7441,67 @@ mod tests {
         }
     }
 
+    fn fn_ptr_stub_source(signature: &FnPtrSignature, arg_classes: &str, result: char) -> String {
+        let transformed =
+            matches!(&signature.output, TyShape::Adt { path, .. } if path.ends_with("::Result"));
+        let lowered = LoweredSignature::from_arg_classes(arg_classes, result, transformed);
+        let target = fn_ptr_stub_target("__fn_ptr_stub::0".to_string(), signature, Some(lowered));
+        let stub = select_fn_ptr_stub(0, &target, signature, &[]).expect("stub");
+        let mut out = String::new();
+        emit_adapter(&mut out, &stub);
+        out
+    }
+
+    /// `descr.py CallDescr.create_call_stub`: `func` first, then the
+    /// arguments. `exceptiontransform.py` turns the `Err` into the published
+    /// exception and the null result.
+    #[test]
+    fn a_call_stub_calls_the_pointer_it_is_given() {
+        let object = || TyShape::RawPtr {
+            mutable: true,
+            sized: true,
+            pointee: Box::new(adt_ty("pyre_object::pyobject::PyObject")),
+        };
+        let result = |ok| TyShape::Adt {
+            path: "core::result::Result".to_string(),
+            args: vec![ok, adt_ty("pyre_interpreter::error::PyError")],
+            unsized_pointee_field: false,
+        };
+        let signature = |inputs, output| FnPtrSignature {
+            abi: "Rust".to_string(),
+            is_unsafe: false,
+            inputs,
+            exception_transformed: matches!(
+                &output,
+                TyShape::Adt { path, .. } if path == "core::result::Result"
+            ),
+            output,
+        };
+        let src = fn_ptr_stub_source(&signature(vec![object()], result(object())), "r", 'r');
+        for part in [
+            "(func: i64, a0: i64) -> i64 {",
+            "::core::mem::transmute::<usize, fn(*mut pyre_object::pyobject::PyObject) -> \
+             core::result::Result<*mut pyre_object::pyobject::PyObject, crate::error::PyError>>\
+             (func as usize)",
+            "pin_roots",
+            "Ok(value) =>",
+            "Err(error) =>",
+            "jit_publish_residual_error_ref(error)",
+        ] {
+            assert!(src.contains(part), "{part} not in {src}");
+        }
+
+        let src = fn_ptr_stub_source(&signature(Vec::new(), result(TyShape::Unit)), "", 'v');
+        assert!(src.contains("(func: i64) {"), "{src}");
+        assert!(src.contains("jit_publish_residual_error(error)"), "{src}");
+
+        let kind = TyShape::FieldlessEnum {
+            path: "pyre_object::dictmultiobject::StrategyKind".to_string(),
+        };
+        let src = fn_ptr_stub_source(&signature(vec![object()], kind), "r", 'i');
+        assert!(src.contains("value as i64"), "{src}");
+    }
+
     #[test]
     fn target_decl_emits_adapter_and_absent_host_decl_is_skipped() {
         let portable = public_target("pyre_object::portable", ">w", Vec::new(), TyShape::Bool);
@@ -7898,6 +8018,7 @@ pub mod cpyext;
             cells: cells_r,
             leaves_caller_roots: false,
             interior_args: &[],
+            calls_fn_ptr: false,
         };
         let plain_selected = SelectedAdapter {
             index: 2,
@@ -7914,6 +8035,7 @@ pub mod cpyext;
             cells: cells_p,
             leaves_caller_roots: false,
             interior_args: &[],
+            calls_fn_ptr: false,
         };
         let mut out = String::new();
         emit_adapter(&mut out, &rtyped_selected);

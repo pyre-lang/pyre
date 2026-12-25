@@ -5628,6 +5628,131 @@ mod tests {
         );
     }
 
+    /// A guard in front of a call through a Rust function pointer fails: the
+    /// blackhole makes the call, through the call stub on the calldescr
+    /// (`descr.py CallDescr.create_call_stub`). `Err` leaves the frame with
+    /// the exception the stub published.
+    #[test]
+    fn blackhole_resumed_before_a_rust_pointer_call_runs_its_stub() {
+        let _test_gil = crate::test_gil();
+        use crate::blackhole::{BH_LAST_EXC_VALUE, BlackholeInterpBuilder};
+        use crate::jitcode::insns::{BC_CATCH_EXCEPTION, BC_LIVE, BC_RVMPROF_CODE};
+        use crate::jitcode::{JitCallArg, JitCodeBuilder};
+
+        static EXC: usize = 0xc1a55;
+        // Three result words against the one of the calldescr.
+        fn callee(value: i64) -> Result<(i64, i64), i64> {
+            if value < 0 {
+                Err(value)
+            } else {
+                Ok((value, 2))
+            }
+        }
+        extern "C" fn stub(func: i64, value: i64) -> i64 {
+            let func: fn(i64) -> Result<(i64, i64), i64> =
+                unsafe { std::mem::transmute(func as usize) };
+            match func(value) {
+                Ok((a, b)) => a + b,
+                Err(_) => {
+                    BH_LAST_EXC_VALUE.with(|c| c.set(&EXC as *const usize as i64));
+                    0
+                }
+            }
+        }
+
+        let mut body = JitCodeBuilder::default();
+        let guard_pc = body.current_pos();
+        let live = body.live_placeholder();
+        body.patch_live_offset(live, 3);
+        let func = body.add_fn_ptr(callee as *const ());
+        body.residual_call_int_canonical_via_target_with_effect_info(
+            func,
+            &[JitCallArg::int(0)],
+            1,
+            majit_ir::descr::EffectInfo::MOST_GENERAL,
+        );
+        body.live_placeholder();
+        body.int_return(1);
+        let body = body.finish();
+        assert!(!body.blackhole_may_reject_unresolved_call());
+        let unresolved =
+            majit_jitcode::codewriter::call::symbolic_fnaddr_for_segments(["unlinked_call_stub"]);
+        assert!(
+            body.clone()
+                .with_fn_ptr_stub_for_tests(unresolved)
+                .blackhole_may_reject_unresolved_call()
+        );
+        let body = std::sync::Arc::new(body.with_fn_ptr_stub_for_tests(stub as *const () as i64));
+
+        let mut all_liveness = vec![0, 0, 0];
+        all_liveness.extend_from_slice(&[1, 0, 0]);
+        all_liveness.extend(majit_jitcode::liveness::encode_liveness(&[0]));
+
+        let mut entries: indexmap::IndexMap<String, u8> = indexmap::IndexMap::new();
+        entries.insert(
+            "residual_call_ir_i/iIRd>i".to_string(),
+            majit_jitcode::insns::BC_RESIDUAL_CALL_IR_I,
+        );
+        entries.insert(
+            "int_return/i".to_string(),
+            majit_jitcode::insns::BC_INT_RETURN,
+        );
+        entries.insert("live/".to_string(), BC_LIVE);
+
+        let run = |value: i64| {
+            let mut writer = crate::resumecode::Writer::new(7);
+            writer.append_int(0); // items_resume_section (patched below)
+            writer.append_int(0); // count: no failargs
+            writer.append_int(0); // vable_array length
+            writer.append_int(0); // vref_array length
+            writer.append_int(0); // jitcode_pos
+            writer.append_int(guard_pc as i64);
+            writer.append_int(tag(value as i32, TAGINT).unwrap() as i64);
+            writer.patch_current_size(0);
+            let rd_numb = writer.create_numbering();
+
+            let cpu = crate::pyjitpl::BackendImpl::new();
+            let mut builder = BlackholeInterpBuilder::new();
+            builder.set_cpu(&cpu);
+            builder.setup_insns(&entries);
+            crate::blackhole::wire_bhimpl_handlers(&mut builder);
+            builder.setup_cached_control_opcodes(
+                BC_LIVE as i32,
+                BC_CATCH_EXCEPTION as i32,
+                BC_RVMPROF_CODE as i32,
+            );
+            let (bh, _) = blackhole_from_resumedata(
+                &mut builder,
+                std::slice::from_ref(&body),
+                &[],
+                &all_liveness,
+                FailArgSource::Slice(&[]),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                &NullAllocator,
+                &rd_numb,
+            );
+            assert_eq!(bh.registers_i[0], value);
+            crate::blackhole::run_forever(&mut builder, bh, 0)
+        };
+        assert_eq!(
+            run(40),
+            crate::jitexc::JitException::DoneWithThisFrameInt(42)
+        );
+        let raised = run(-1);
+        BH_LAST_EXC_VALUE.with(|c| c.set(0));
+        assert_eq!(
+            raised,
+            crate::jitexc::JitException::ExitFrameWithExceptionRef(majit_ir::GcRef(
+                &EXC as *const usize as usize
+            ))
+        );
+    }
+
     struct TestVirtualizableInfo;
 
     impl VirtualizableInfo for TestVirtualizableInfo {

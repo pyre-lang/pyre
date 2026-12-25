@@ -4038,6 +4038,24 @@ enum RefusedSubstruct {
     MarkerThenRead,
 }
 
+/// The borrowed field is the whole of a `#[repr(transparent)]` owner, wider
+/// than a word.
+///
+/// The constructor of such an owner is its field value
+/// (`CallTarget::is_repr_transparent_struct`), so the owner's pointer is the
+/// field's pointer: `rclass.py` spells that `cast_pointer`, which
+/// `jtransform.py` renames (`rewrite_op_cast_pointer`), not `getsubstruct`.
+fn borrows_transparent_owner(
+    field: &FieldDescriptor,
+    cc: Option<&crate::call::CallControl>,
+) -> bool {
+    matches!(wide_inline_borrow_offset(field, cc), Some(Ok(0)))
+        && cc
+            .zip(field.owner_root.as_deref())
+            .and_then(|(cc, owner)| cc.struct_layout_for(owner))
+            .is_some_and(|layout| layout.repr_transparent)
+}
+
 /// `jtransform.py rewrite_op_getsubstruct`: `&gc.field` at a nonzero
 /// offset is an interior address, which the Ref bank cannot hold.
 fn refused_gc_substruct(
@@ -4047,6 +4065,7 @@ fn refused_gc_substruct(
     if !field.taken_by_address
         || field.vec_part == Some(crate::model::VecFieldPart::HostNicheWord)
         || !crate::codewriter::type_state::field_owner_is_gc(field, cc)
+        || borrows_transparent_owner(field, cc)
     {
         return None;
     }
@@ -4084,6 +4103,65 @@ fn is_getfield_raw_r(
         && !crate::codewriter::type_state::field_owner_is_gc(field, cc)
 }
 
+/// Whether an operation that reaches `value`, directly or through joins,
+/// declares a GC pointer as its result.
+///
+/// `rtyper.py setup_block_entry` gives a join one `concretetype`, so one such
+/// definition makes the joined variable a GC pointer.
+fn a_definition_is_gcref(
+    graph: &FunctionGraph,
+    value: &crate::flowspace::model::Variable,
+    cc: &crate::call::CallControl,
+) -> bool {
+    let declares_gcref = |ty: &ValueType| match ty {
+        ValueType::Ref(Some(name)) => {
+            !crate::front::llbc_hints::alloc_flavor_raw_contains(&cc.raw_alloc_flavor_structs, name)
+        }
+        ValueType::Ref(None) => true,
+        _ => false,
+    };
+    let mut seen: Vec<u64> = Vec::new();
+    let mut pending = vec![value.clone()];
+    while let Some(value) = pending.pop() {
+        if seen.contains(&value.id()) {
+            continue;
+        }
+        seen.push(value.id());
+        if let Some((_, op)) = graph.iter_block_ops().find(|(_, op)| {
+            op.result
+                .as_ref()
+                .is_some_and(|result| result.id() == value.id())
+        }) {
+            let declared = match &op.kind {
+                OpKind::Call { result_ty, .. }
+                | OpKind::IndirectCall { result_ty, .. }
+                | OpKind::UnaryOp { result_ty, .. }
+                | OpKind::BinOp { result_ty, .. } => Some(result_ty),
+                OpKind::Input { ty, .. } | OpKind::FieldRead { ty, .. } => Some(ty),
+                _ => None,
+            };
+            if declared.is_some_and(declares_gcref) {
+                return true;
+            }
+            continue;
+        }
+        for block in &graph.blocks {
+            let Some(pos) = block.inputargs.iter().position(|a| a.id() == value.id()) else {
+                continue;
+            };
+            pending.extend(
+                graph
+                    .blocks
+                    .iter()
+                    .flat_map(|source| &source.exits)
+                    .filter(|link| link.target == block.id)
+                    .filter_map(|link| link.args.get(pos)?.as_variable().cloned()),
+            );
+        }
+    }
+    false
+}
+
 /// An operation this module replaces with an `abort` marker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RefusedOperation {
@@ -4095,9 +4173,10 @@ pub(crate) struct RefusedOperation {
 /// The first operation of `graph` that the rewrites are known to refuse
 /// before the graph is transformed.
 ///
-/// A kind is read from `concretetype` when the rtyper has published it and
-/// from the operation's declared type otherwise. A refusal that needs a kind
-/// neither of them has (`getfield_raw_r` of an untyped base,
+/// A kind is read from `concretetype` when the rtyper has published it, then
+/// from the definitions of the stored value, and from the operation's
+/// declared type otherwise. A refusal that needs a kind none of them has
+/// (`getfield_raw_r` of an untyped base,
 /// `cast_ptr_to_adr`, `abort_unwired_ref_result`) is not reported here; the
 /// marker it leaves is named by `decline::gate::ABORT_MARKER`.
 pub(crate) fn refused_operation(
@@ -4120,8 +4199,21 @@ pub(crate) fn refused_operation(
                 field, value, ty, ..
             } => {
                 let gcref = ValueType::Ref(None);
+                if !is_setfield_raw_r(field, &gcref, Some(cc)) {
+                    return None;
+                }
                 let value_ty = match value.as_variable().map(FunctionGraph::concretetype_of) {
-                    None | Some(ConcreteType::Unknown) => ty,
+                    None => ty,
+                    Some(ConcreteType::Unknown) => {
+                        if value
+                            .as_variable()
+                            .is_some_and(|value| a_definition_is_gcref(graph, value, cc))
+                        {
+                            &gcref
+                        } else {
+                            ty
+                        }
+                    }
                     Some(ConcreteType::GcRef) => &gcref,
                     Some(ConcreteType::Signed | ConcreteType::Float | ConcreteType::Void) => {
                         return None;
@@ -7721,6 +7813,7 @@ impl<'a> Transformer<'a> {
                 args,
                 graphs,
                 family_key,
+                signature,
                 result_ty,
             } if self.config.classify_calls => self.lower_indirect_call_op(
                 op,
@@ -7728,6 +7821,7 @@ impl<'a> Transformer<'a> {
                 args,
                 graphs.as_deref(),
                 family_key.as_ref(),
+                signature.as_deref(),
                 result_ty,
                 graph_name,
                 graph,
@@ -12532,6 +12626,12 @@ impl<'a> Transformer<'a> {
                 ]);
             }
             return RewriteResult::Replace(vec![slot]);
+        }
+        if let OpKind::FieldRead { base, .. } = &op.kind
+            && crate::codewriter::type_state::field_owner_is_gc(field, self.callcontrol.as_deref())
+            && borrows_transparent_owner(field, self.callcontrol.as_deref())
+        {
+            return RewriteResult::Identity(base.clone());
         }
         // `jtransform.py rewrite_op_getsubstruct` refuses a GC container:
         // emitting the field's first word as a Ref and then reading `buf`
@@ -20448,6 +20548,7 @@ impl<'a> Transformer<'a> {
         args: &[crate::flowspace::model::Variable],
         graphs: Option<&[crate::parse::CallPath]>,
         family_key: Option<&IndirectFamilyKey>,
+        signature: Option<&crate::pipeline::FnPtrSignature>,
         result_ty: &ValueType,
         graph_name: &str,
         graph: &mut crate::model::FunctionGraph,
@@ -20479,13 +20580,19 @@ impl<'a> Transformer<'a> {
         // `call.py getcalldescr`: RESULT is FUNC.RESULT of the called
         // function, for `indirect_call` as for `direct_call`. A vtable
         // method returning `()` has Void RESULT; `front::mir` still types
-        // the unit shell Ref. Reuse the direct-call correction.
+        // the unit shell Ref. Reuse the direct-call correction. A pointer
+        // without a family has its own FUNC.
         let declared = self.callcontrol.as_deref().and_then(|cc| {
             funcptr_target
                 .as_ref()
                 .and_then(|target| cc.declared_result_type_for_target(target))
                 .or_else(|| family_key.and_then(|key| cc.declared_result_type_for_indirect(key)))
                 .or_else(|| cc.declared_result_type_for_graphs(graphs))
+        });
+        let declared = declared.or_else(|| {
+            signature
+                .is_some_and(crate::fnaddr_publication::fn_ptr_result_is_void)
+                .then_some(majit_ir::value::Type::Void)
         });
         let effective_result_ty =
             self.effective_call_result_ty(declared, op.result.as_ref(), result_ty);
@@ -20499,7 +20606,7 @@ impl<'a> Transformer<'a> {
             .callcontrol
             .as_mut()
             .expect("rewrite_op_indirect_call requires &mut CallControl");
-        let descriptor = cc_mut.getcalldescr(
+        let mut descriptor = cc_mut.getcalldescr(
             &call_with_args(op, args),
             non_void_args,
             result_ir_type,
@@ -20509,6 +20616,26 @@ impl<'a> Transformer<'a> {
             None,
             self.graph.as_deref(),
         );
+        // A constant callee is its published word adapter; any other pointer
+        // is called as its declared type.
+        if funcptr_target.is_none()
+            && let Some(signature) = signature
+        {
+            descriptor.fn_ptr_stub = cc_mut.fn_ptr_stub(signature, &descriptor);
+            // `descr.py get_call_descr`: RESULT's size and sign come from
+            // FUNC. The native return leaves the rest of the register
+            // undefined; a stub returns a whole word.
+            let layout = if descriptor.fn_ptr_stub == 0 {
+                signature.output.int_layout()
+            } else {
+                Some((true, 8))
+            };
+            if descriptor.result_type == 'i'
+                && let Some((signed, size)) = layout
+            {
+                descriptor = descriptor.with_int_result_layout(signed, size);
+            }
+        }
         let rewritten = match cc_mut.guess_call_kind(op) {
             crate::call::CallKind::Regular => {
                 let candidates = cc_mut
@@ -21301,7 +21428,7 @@ fn value_type_to_ir_type(ty: &ValueType) -> majit_ir::value::Type {
     }
 }
 
-fn fn_const_target_for_var(
+pub(crate) fn fn_const_target_for_var(
     graph: &FunctionGraph,
     var: &crate::flowspace::model::Variable,
     depth: usize,
@@ -22828,6 +22955,7 @@ fn remap_op_renamings(
             args,
             graphs,
             family_key,
+            signature,
             result_ty,
         } => {
             let remap_var = |var: &crate::flowspace::model::Variable| remap_value(var, aliases);
@@ -22836,6 +22964,7 @@ fn remap_op_renamings(
                 args: args.iter().map(remap_var).collect(),
                 graphs: graphs.clone(),
                 family_key: family_key.clone(),
+                signature: signature.clone(),
                 result_ty: result_ty.clone(),
             }
         }
@@ -26275,6 +26404,75 @@ mod tests {
             )),
             "a GC wide-inline borrow aborts; ops={ops:?}"
         );
+    }
+
+    /// `&owner.field` of a `#[repr(transparent)]` owner is the owner's own
+    /// pointer (`cast_pointer`): its constructor is the field value, so there
+    /// is no container to point into.
+    #[test]
+    fn rewrite_op_getfield_borrow_of_a_transparent_owner_is_identity() {
+        use crate::call::{CallControl, StructFieldLayout, StructLayout};
+
+        let owner = "jtransform_transparent::Wrapper";
+        let owner_id = majit_ir::descr::StructId::from_canonical(owner);
+        let _guard =
+            crate::test_support::register_struct_ids_serialized(std::collections::HashMap::from([
+                (owner.to_string(), Some(owner_id)),
+            ]));
+        let word = crate::layout::target_word_size();
+        for repr_transparent in [true, false] {
+            let mut cc = CallControl::new();
+            cc.set_struct_layout(
+                owner_id,
+                StructLayout {
+                    size: 3 * word,
+                    align: word,
+                    gckind: crate::translator::rtyper::lltypesystem::lltype::GcKind::Gc,
+                    repr_transparent,
+                    fields: vec![StructFieldLayout {
+                        name: "items".into(),
+                        offset: 0,
+                        size: 3 * word,
+                        flag: majit_ir::descr::ArrayFlag::Struct,
+                        field_type: majit_ir::value::Type::Ref,
+                        rank: None,
+                    }],
+                    host: None,
+                    ll_struct: std::cell::RefCell::new(None),
+                    ll_struct_by_args: std::cell::RefCell::new(std::collections::HashMap::new()),
+                },
+            );
+            let mut graph = FunctionGraph::new("borrow_items");
+            let base = graph.alloc_value_var_with_type(ConcreteType::GcRef);
+            let field = FieldDescriptor::new("items", Some(owner.into()))
+                .with_owner_declared_gc(Some(true))
+                .with_taken_by_address(true);
+            let op = SpaceOperation {
+                result: Some(graph.alloc_value_var_with_type(ConcreteType::GcRef)),
+                kind: OpKind::FieldRead {
+                    base: base.clone(),
+                    field: field.clone(),
+                    ty: ValueType::Ref(None),
+                    pure: false,
+                },
+            };
+            assert_eq!(
+                refused_gc_substruct(&field, Some(&cc)).is_none(),
+                repr_transparent
+            );
+            let config = GraphTransformConfig::default();
+            let result = Transformer::new(&config)
+                .with_callcontrol(&mut cc)
+                .rewrite_operation(&op, "borrow_items", &mut graph);
+            match result {
+                RewriteResult::Identity(alias) if repr_transparent => assert_eq!(alias, base),
+                RewriteResult::Replace(ops) if !repr_transparent => assert!(
+                    matches!(ops[0].kind, OpKind::Abort { .. }),
+                    "a container is refused; ops={ops:?}"
+                ),
+                _ => panic!("repr_transparent={repr_transparent}"),
+            }
+        }
     }
 
     /// Charon-peeled `[u32]` field spelling is two-word F1 storage
@@ -53491,6 +53689,7 @@ mod tests {
                         "gateway::BuiltinActivation",
                         "run",
                     )),
+                    signature: None,
                     result_ty: ValueType::Ref(None),
                 },
                 true,
@@ -53580,9 +53779,10 @@ mod tests {
         use crate::model::{FieldDescriptor, ImmutableRank};
 
         let mut cc = CallControl::new();
-        cc.immutable_fields_by_struct.insert(
-            "ExecutionContext".to_string(),
-            vec![("profilefunc".to_string(), ImmutableRank::QuasiImmutable)],
+        cc.set_layout_field_rank(
+            "ExecutionContext",
+            "profilefunc",
+            ImmutableRank::QuasiImmutable,
         );
 
         let mut graph = FunctionGraph::new("read_profilefunc");
@@ -55697,6 +55897,65 @@ mod tests {
         );
     }
 
+    /// A rust-heap `String` header is recognised at a join when the residual
+    /// call that made it carries the header lltype, and when it is the `Some`
+    /// payload of a tuple item.
+    #[test]
+    fn interpolant_is_rust_heap_string_through_a_join() {
+        let header = |ty: &str| ValueType::Ref(Some(ty.into()));
+        for (tuple, expected) in [
+            (None, true),
+            (Some("Tuple<Vec<u8>,Option<String>>"), true),
+            (Some("Tuple<Vec<u8>,Option<Vec<u8>>>"), false),
+        ] {
+            let mut graph = FunctionGraph::new("header_join");
+            let start = graph.startblock;
+            let made = match tuple {
+                None => {
+                    // `producer_is_rust_heap_string` cannot see through this
+                    // operation; the lltype of its result names the header.
+                    let made = push_objectptr_inputarg(&mut graph, start);
+                    made.set_concretetype(Some(string_header_ptr()));
+                    made
+                }
+                Some(tuple) => {
+                    let base = push_objectptr_call(&mut graph, start, "decode", header(tuple));
+                    graph
+                        .push_op_var(
+                            start,
+                            OpKind::FieldRead {
+                                base,
+                                field: FieldDescriptor::new("__pos_1", Some(tuple.into())),
+                                ty: ValueType::Ref(None),
+                                pure: false,
+                            },
+                            true,
+                        )
+                        .unwrap()
+                }
+            };
+            let join = graph.create_block();
+            let phi = push_objectptr_inputarg(&mut graph, join);
+            graph.set_goto(start, join, vec![made]);
+            graph.set_return(join, Some(phi.clone()));
+            assert_eq!(
+                crate::front::mir::interpolant_is_rust_heap_string(&graph, &phi),
+                expected,
+                "{tuple:?}"
+            );
+        }
+    }
+
+    /// `Ptr` to the rust-heap `String` header struct.
+    fn string_header_ptr() -> crate::translator::rtyper::lltypesystem::lltype::LowLevelType {
+        use crate::translator::rtyper::lltypesystem::lltype::{
+            LowLevelType, Ptr, PtrTarget, Struct,
+        };
+        LowLevelType::Ptr(Box::new(Ptr {
+            TO: PtrTarget::Struct(Struct::gc("String", vec![])),
+        }))
+    }
+
     /// One non-`STR` definition refuses the join, whichever link it is on.
     #[test]
     fn operand_is_rstr_str_refuses_a_join_with_a_non_string() {
@@ -56899,6 +57158,7 @@ mod tests {
                     "MapByName",
                     "call",
                 )),
+                signature: None,
                 result_ty: ValueType::Void,
             },
         });
@@ -56966,6 +57226,7 @@ mod tests {
                     args: vec![arg],
                     graphs: Some(vec![path]),
                     family_key: None,
+                    signature: None,
                     result_ty: ValueType::Void,
                 },
             },
@@ -58491,6 +58752,7 @@ mod tests {
                     trait_root,
                     method_name,
                 )),
+                signature: None,
                 result_ty,
             },
             has_result,
@@ -58688,6 +58950,151 @@ mod tests {
             matches!(post_input[6].kind, OpKind::Live { .. }),
             "expected trailing Live, got {:?}",
             post_input[6].kind
+        );
+    }
+
+    /// `descr.py CallDescr.create_call_stub`: the calldescr of a residual call
+    /// through a Rust pointer names the stub of the pointer's type, and the
+    /// stub is a publication target of its own. The funcptr operand stays the
+    /// pointer, which `bytecode_for_address` looks up.
+    #[test]
+    fn indirect_call_through_a_rust_pointer_names_its_call_stub() {
+        use crate::call::CallControl;
+        use crate::pipeline::{FnPtrSignature, TyShape};
+
+        let object = TyShape::RawPtr {
+            mutable: true,
+            sized: true,
+            pointee: Box::new(TyShape::adt("pyre_object::pyobject::PyObject", Vec::new())),
+        };
+        let result = TyShape::adt(
+            "core::result::Result",
+            vec![
+                object.clone(),
+                TyShape::adt("pyre_interpreter::error::PyError", Vec::new()),
+            ],
+        );
+        let lower = |cc: &mut CallControl, output: &TyShape, result_ty: ValueType| {
+            let signature = FnPtrSignature {
+                abi: "Rust".to_string(),
+                is_unsafe: false,
+                inputs: vec![object.clone()],
+                output: output.clone(),
+                exception_transformed: matches!(
+                    output,
+                    TyShape::Adt { path, .. } if path == "core::result::Result"
+                ),
+            };
+            let mut graph = FunctionGraph::new("outer");
+            let entry = graph.startblock;
+            let funcptr = crate::flowspace::model::Variable::named("f");
+            funcptr.set_concretetype(Some(
+                crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Signed,
+            ));
+            let arg = crate::flowspace::model::Variable::named("w");
+            arg.set_concretetype(Some(crate::translator::rtyper::rclass::OBJECTPTR.clone()));
+            graph.block_mut(entry).inputargs = vec![funcptr.clone(), arg.clone()];
+            let ret = graph
+                .push_op_var(
+                    entry,
+                    OpKind::IndirectCall {
+                        funcptr: funcptr.clone(),
+                        args: vec![arg],
+                        graphs: None,
+                        family_key: None,
+                        signature: Some(Box::new(signature)),
+                        result_ty,
+                    },
+                    true,
+                )
+                .unwrap();
+            graph.set_return(entry, Some(ret));
+            let config = GraphTransformConfig::default();
+            let mut transformer = Transformer::new(&config).with_callcontrol(cc);
+            let lowered = transformer.transform(&graph);
+            lowered
+                .graph
+                .block(entry)
+                .operations
+                .iter()
+                .find_map(|op| match &op.kind {
+                    OpKind::CallResidual {
+                        funcptr: CallFuncPtr::Value(value),
+                        descriptor,
+                        ..
+                    } => {
+                        assert_eq!(value, &funcptr);
+                        Some(descriptor.clone())
+                    }
+                    _ => None,
+                })
+                .expect("the indirect call is residual")
+        };
+
+        let mut cc = CallControl::new();
+        assert_eq!(lower(&mut cc, &object, ValueType::Ref(None)).fn_ptr_stub, 0);
+        let stub = lower(&mut cc, &result, ValueType::Ref(None)).fn_ptr_stub;
+        assert!(crate::codewriter::call::is_symbolic_fnaddr(stub));
+        assert_eq!(
+            lower(&mut cc, &result, ValueType::Ref(None)).fn_ptr_stub,
+            stub,
+            "one stub per type"
+        );
+
+        // The front end types a unit result as a Ref shell. Without a family
+        // the pointer's own FUNC says Void.
+        let unit = TyShape::adt(
+            "core::result::Result",
+            vec![
+                TyShape::Unit,
+                TyShape::adt("pyre_interpreter::error::PyError", Vec::new()),
+            ],
+        );
+        let descr = lower(&mut cc, &unit, ValueType::Ref(None));
+        assert_eq!(descr.result_type, 'v');
+        assert_ne!(descr.fn_ptr_stub, 0);
+        let descr = lower(&mut cc, &TyShape::Unit, ValueType::Ref(None));
+        assert_eq!((descr.result_type, descr.fn_ptr_stub), ('v', 0));
+
+        // A narrow native return is a word call whose descr extends it.
+        for (output, size, signed) in [
+            (TyShape::Bool, 1, false),
+            (
+                TyShape::Int {
+                    signed: true,
+                    bits: 32,
+                    pointer_sized: false,
+                },
+                4,
+                true,
+            ),
+        ] {
+            let descr = lower(&mut cc, &output, ValueType::Int);
+            assert_eq!(descr.fn_ptr_stub, 0);
+            assert_eq!((descr.result_size, descr.result_signed), (size, signed));
+
+            // A stub has extended the same value already.
+            let raising = TyShape::adt(
+                "core::result::Result",
+                vec![
+                    output,
+                    TyShape::adt("pyre_interpreter::error::PyError", Vec::new()),
+                ],
+            );
+            let descr = lower(&mut cc, &raising, ValueType::Int);
+            assert_ne!(descr.fn_ptr_stub, 0);
+            assert_eq!((descr.result_size, descr.result_signed), (8, true));
+        }
+        let path = crate::codewriter::call::symbolic_fnaddr_paths_snapshot()
+            .into_iter()
+            .find(|(addr, _)| *addr == stub)
+            .expect("the stub is a symbolic path")
+            .1;
+        assert_eq!(
+            cc.fn_ptr_stub_signature(&path)
+                .expect("the stub keeps its type")
+                .output,
+            result
         );
     }
 

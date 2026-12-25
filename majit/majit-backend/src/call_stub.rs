@@ -40,8 +40,9 @@ pub enum ArgClass {
 /// `extern "C" fn(i64, f64)`. That preserves SysV/AAPCS register-file order
 /// and the Microsoft x64 positional argument slots alike.
 ///
-/// Coverage: every ordered sequence up to 5 arguments, plus the all-`Int`
-/// sequences on to `MAX_HOST_CALL_ARITY`. The float-carrying bound is mirrored
+/// Coverage: every ordered sequence up to 5 arguments, the same sequences
+/// after a leading `Int` (the funcptr word of `BhCallDescr::fn_ptr_stub`), plus
+/// the all-`Int` sequences on to `MAX_HOST_CALL_ARITY`. The float-carrying bound is mirrored
 /// by `majit_jitcode::codewriter::jitcode::MAX_FLOAT_CARRYING_CALL_ARITY`,
 /// which flags such a signature where the calldescr is built instead of at the
 /// deopt that first runs it; widening the arms here means raising it there in
@@ -360,6 +361,37 @@ macro_rules! call_sig_table {
         FFFIF { Float, Float, Float, Int, Float }
         FFFFI { Float, Float, Float, Float, Int }
         FFFFF { Float, Float, Float, Float, Float }
+        IIIIIF { Int, Int, Int, Int, Int, Float }
+        IIIIFI { Int, Int, Int, Int, Float, Int }
+        IIIIFF { Int, Int, Int, Int, Float, Float }
+        IIIFII { Int, Int, Int, Float, Int, Int }
+        IIIFIF { Int, Int, Int, Float, Int, Float }
+        IIIFFI { Int, Int, Int, Float, Float, Int }
+        IIIFFF { Int, Int, Int, Float, Float, Float }
+        IIFIII { Int, Int, Float, Int, Int, Int }
+        IIFIIF { Int, Int, Float, Int, Int, Float }
+        IIFIFI { Int, Int, Float, Int, Float, Int }
+        IIFIFF { Int, Int, Float, Int, Float, Float }
+        IIFFII { Int, Int, Float, Float, Int, Int }
+        IIFFIF { Int, Int, Float, Float, Int, Float }
+        IIFFFI { Int, Int, Float, Float, Float, Int }
+        IIFFFF { Int, Int, Float, Float, Float, Float }
+        IFIIII { Int, Float, Int, Int, Int, Int }
+        IFIIIF { Int, Float, Int, Int, Int, Float }
+        IFIIFI { Int, Float, Int, Int, Float, Int }
+        IFIIFF { Int, Float, Int, Int, Float, Float }
+        IFIFII { Int, Float, Int, Float, Int, Int }
+        IFIFIF { Int, Float, Int, Float, Int, Float }
+        IFIFFI { Int, Float, Int, Float, Float, Int }
+        IFIFFF { Int, Float, Int, Float, Float, Float }
+        IFFIII { Int, Float, Float, Int, Int, Int }
+        IFFIIF { Int, Float, Float, Int, Int, Float }
+        IFFIFI { Int, Float, Float, Int, Float, Int }
+        IFFIFF { Int, Float, Float, Int, Float, Float }
+        IFFFII { Int, Float, Float, Float, Int, Int }
+        IFFFIF { Int, Float, Float, Float, Int, Float }
+        IFFFFI { Int, Float, Float, Float, Float, Int }
+        IFFFFF { Int, Float, Float, Float, Float, Float }
         I6 { Int, Int, Int, Int, Int, Int }
         I7 { Int, Int, Int, Int, Int, Int, Int }
         I8 { Int, Int, Int, Int, Int, Int, Int, Int }
@@ -456,15 +488,20 @@ fn unsupported_call_sig(classes: &[ArgClass]) -> ! {
 
 call_sig_table!(define_call_sig_stubs);
 
-/// The static stub table has every `Int`/`Float` sequence through arity 5,
-/// every sequence that contains `Single` through arity 5, and all-`Int`
-/// through [`MAX_HOST_CALL_ARITY`].
+/// The static stub table has every `Int`/`Float` sequence through arity 5, the
+/// same sequences after a leading `Int`, every sequence that contains `Single`
+/// through arity 5, and all-`Int` through [`MAX_HOST_CALL_ARITY`].
+/// `majit_jitcode::codewriter::jitcode::call_classes_dispatchable` states the
+/// same set over `arg_classes`.
 pub fn call_stub_arm_exists(classes: &[ArgClass]) -> bool {
     let n = classes.len();
-    let wide_float = classes
-        .iter()
-        .any(|class| matches!(class, ArgClass::Float | ArgClass::Single));
-    n <= MAX_HOST_CALL_ARITY && (n <= 5 || !wide_float)
+    if classes.contains(&ArgClass::Single) {
+        return n <= 5;
+    }
+    n <= MAX_HOST_CALL_ARITY
+        && (!classes.contains(&ArgClass::Float)
+            || n <= 5
+            || (n == 6 && classes[0] == ArgClass::Int))
 }
 
 /// Residual `cpu.bh_call_*` must see `_we_are_jitted == 0`
@@ -900,9 +937,40 @@ fn call_stub_for_init(calldescr: &BhCallDescr) -> &BhCallStub {
         } else {
             (8, false)
         };
-        create_call_stub(&calldescr.arg_classes, calldescr.result_type)
-            .with_result_cast(size, signed)
+        let stub = create_call_stub(&calldescr.arg_classes, calldescr.result_type)
+            .with_result_cast(size, signed);
+        if calldescr.fn_ptr_stub == 0 {
+            return stub;
+        }
+        let through = create_call_stub(
+            &format!("i{}", calldescr.arg_classes),
+            calldescr.result_type,
+        );
+        stub.with_fn_ptr_stub(calldescr.fn_ptr_stub as usize, through)
     })
+}
+
+/// The callee and the flat arguments a host call runs: `func`, or its call
+/// stub with `func` as the first argument.
+fn collect_host_call(
+    func: usize,
+    args_i: &[i64],
+    args_r: &[i64],
+    args_f: &[i64],
+    calldescr: &BhCallDescr,
+) -> (usize, CallArgs) {
+    if calldescr.fn_ptr_stub == 0 {
+        let args = collect_call_args(&calldescr.arg_classes, args_i, args_r, args_f);
+        return (func, args);
+    }
+    let mut with_func = Vec::with_capacity(args_i.len() + 1);
+    with_func.push(func as i64);
+    with_func.extend_from_slice(args_i);
+    let classes = format!("i{}", calldescr.arg_classes);
+    (
+        calldescr.fn_ptr_stub as usize,
+        collect_call_args(&classes, &with_func, args_r, args_f),
+    )
 }
 
 /// `descr.py CallDescr.create_call_stub` `rffi.cast(lltype.Signed, res)`:
@@ -969,10 +1037,10 @@ pub unsafe fn bh_call_i_with_descr(
     calldescr: &BhCallDescr,
 ) -> i64 {
     if residual_host_call().is_some() {
-        let collected = collect_call_args(&calldescr.arg_classes, args_i, args_r, args_f);
+        let (callee, collected) = collect_host_call(func, args_i, args_r, args_f, calldescr);
         let (result_type, result_signed, result_size) = reflected_result(calldescr);
         if let Some(result) = wasm_residual_host_call(
-            func,
+            callee,
             collected.args(),
             collected.classes(),
             result_type,
@@ -1013,10 +1081,10 @@ pub unsafe fn bh_call_f_with_descr(
     calldescr: &BhCallDescr,
 ) -> f64 {
     if residual_host_call().is_some() {
-        let collected = collect_call_args(&calldescr.arg_classes, args_i, args_r, args_f);
+        let (callee, collected) = collect_host_call(func, args_i, args_r, args_f, calldescr);
         let (result_type, result_signed, result_size) = reflected_result(calldescr);
         if let Some(bits) = wasm_residual_host_call(
-            func,
+            callee,
             collected.args(),
             collected.classes(),
             result_type,
@@ -1057,14 +1125,14 @@ pub unsafe fn bh_call_v_with_descr(
     calldescr: &BhCallDescr,
 ) {
     if residual_host_call().is_some() {
-        let collected = collect_call_args(&calldescr.arg_classes, args_i, args_r, args_f);
+        let (callee, collected) = collect_host_call(func, args_i, args_r, args_f, calldescr);
         let (result_type, result_signed, result_size) = if calldescr.void_word_abi {
             ('i', false, 8)
         } else {
             ('v', false, 0)
         };
         if wasm_residual_host_call(
-            func,
+            callee,
             collected.args(),
             collected.classes(),
             result_type,
@@ -1521,7 +1589,7 @@ mod tests {
         let _ = collect_call_args(&"i".repeat(too_many), &args_i, &[], &[]);
     }
 
-    /// One argument past that bound the table has no arm, so the call is
+    /// Past that bound and a leading funcptr the table has no arm, so the call is
     /// refused instead of being placed against the wrong signature.
     #[test]
     #[should_panic(expected = "unsupported arg class sequence")]
@@ -1536,9 +1604,10 @@ mod tests {
                     ArgClass::Int,
                     ArgClass::Int,
                     ArgClass::Int,
+                    ArgClass::Int,
                     ArgClass::Float,
                 ],
-                &[1, 2, 3, 4, 5, 6.0_f64.to_bits() as i64],
+                &[1, 2, 3, 4, 5, 6, 7.0_f64.to_bits() as i64],
             );
         }
     }
@@ -1579,7 +1648,8 @@ mod tests {
     }
 
     /// Every sequence through arity 5, and all-`Int` through
-    /// [`MAX_HOST_CALL_ARITY`]. A float past arity 5 has no arm.
+    /// [`MAX_HOST_CALL_ARITY`]. A float past arity 5 has an arm only when one
+    /// `Int` leads five operands.
     #[test]
     fn call_stub_arm_exists_covers_arity_5_and_all_int() {
         assert!(call_stub_arm_exists(&[]));
@@ -1600,6 +1670,11 @@ mod tests {
         assert!(!call_stub_arm_exists(&[ArgClass::Single; 6]));
         assert!(!call_stub_arm_exists(&[ArgClass::Float; 6]));
         let mut past = [ArgClass::Int; 6];
+        past[3] = ArgClass::Float;
+        assert!(call_stub_arm_exists(&past));
+        past[0] = ArgClass::Float;
+        assert!(!call_stub_arm_exists(&past));
+        let mut past = [ArgClass::Int; 7];
         past[3] = ArgClass::Float;
         assert!(!call_stub_arm_exists(&past));
         assert!(!call_stub_arm_exists(
@@ -1808,6 +1883,103 @@ mod tests {
         descr.result_size = result_size;
         descr.result_signed = result_signed;
         descr
+    }
+
+    fn rust_callee(r: i64, i: i64) -> Result<i64, ()> {
+        if i < 0 { Err(()) } else { Ok(r * 10 + i) }
+    }
+
+    /// A generated stub: `Err` answers the null result.
+    extern "C" fn rust_callee_stub(func: i64, r: i64, i: i64) -> i64 {
+        let func: fn(i64, i64) -> Result<i64, ()> = unsafe { std::mem::transmute(func as usize) };
+        func(r, i).unwrap_or(0)
+    }
+
+    /// `create_call_stub`: a descr with a FUNC of its own calls
+    /// `stub(func, args...)`, arguments in `arg_classes` order.
+    #[test]
+    fn a_fn_ptr_stub_is_called_with_the_pointer_first() {
+        let _hook_test = hold_hook_test_lock();
+        let func = rust_callee as *const () as usize;
+        for result_type in ['i', 'r'] {
+            let mut descr = BhCallDescr::from_arg_classes(
+                "ri".to_string(),
+                result_type,
+                majit_ir::descr::EffectInfo::MOST_GENERAL,
+            );
+            descr.fn_ptr_stub = rust_callee_stub as *const () as i64;
+            let call = |i: i64| unsafe { call_stub_i(func, &[i], &[4], &[], &descr) };
+            assert_eq!(call(3), 43);
+            assert_eq!(call(-1), 0);
+
+            let (callee, args) = collect_host_call(func, &[3], &[4], &[], &descr);
+            assert_eq!(callee, descr.fn_ptr_stub as usize);
+            assert_eq!(args.args(), [func as i64, 4, 3]);
+        }
+    }
+
+    /// The funcptr word does not take an operand's place in the table: every
+    /// signature the table has with five operands is callable through its stub.
+    #[test]
+    fn a_fn_ptr_stub_takes_the_widest_float_signature() {
+        extern "C" fn stub(func: i64, a: i64, b: f64, c: i64, d: f64, e: i64) -> i64 {
+            let func: fn(i64, f64, i64, f64, i64) -> Result<i64, ()> =
+                unsafe { std::mem::transmute(func as usize) };
+            func(a, b, c, d, e).unwrap_or(0)
+        }
+        fn callee(a: i64, b: f64, c: i64, d: f64, e: i64) -> Result<i64, ()> {
+            Ok(a + b as i64 * 10 + c * 100 + d as i64 * 1000 + e * 10000)
+        }
+        let _hook_test = hold_hook_test_lock();
+        let mut descr = BhCallDescr::from_arg_classes(
+            "ifrfi".to_string(),
+            'i',
+            majit_ir::descr::EffectInfo::MOST_GENERAL,
+        );
+        descr.fn_ptr_stub = stub as *const () as i64;
+        let floats = [2.0_f64.to_bits() as i64, 4.0_f64.to_bits() as i64];
+        let func = callee as *const () as usize;
+        assert_eq!(
+            unsafe { call_stub_i(func, &[1, 5], &[3], &floats, &descr) },
+            54321
+        );
+        assert!(descr.through_fn_ptr_stub().is_some());
+    }
+
+    /// The descr-build side and the table state one set.
+    #[test]
+    fn call_classes_dispatchable_is_the_table() {
+        use majit_jitcode::codewriter::jitcode::call_classes_dispatchable;
+        let mut sequences = vec![String::new()];
+        for arity in 0..=7 {
+            for classes in &sequences {
+                let table: Vec<ArgClass> = classes
+                    .chars()
+                    .map(|c| match c {
+                        'f' => ArgClass::Float,
+                        'S' => ArgClass::Single,
+                        _ => ArgClass::Int,
+                    })
+                    .collect();
+                assert_eq!(
+                    call_classes_dispatchable(classes),
+                    call_stub_arm_exists(&table),
+                    "{classes:?}"
+                );
+            }
+            if arity < 7 {
+                sequences = sequences
+                    .iter()
+                    .flat_map(|s| ["r", "f", "S"].map(|c| format!("{s}{c}")))
+                    .collect();
+            }
+        }
+        for arity in [MAX_HOST_CALL_ARITY, MAX_HOST_CALL_ARITY + 1] {
+            assert_eq!(
+                call_classes_dispatchable(&"i".repeat(arity)),
+                call_stub_arm_exists(&vec![ArgClass::Int; arity])
+            );
+        }
     }
 
     /// `call_stub_for` bakes `create_call_stub`'s result cast: sizes 1/2/4

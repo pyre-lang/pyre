@@ -13826,6 +13826,10 @@ mod tests {
             crate::jitcode::BhCallDescr::from_arg_classes("i".to_string(), 'i', effect.clone());
         let signed_int_repeat =
             crate::jitcode::BhCallDescr::from_arg_classes("i".to_string(), 'i', effect.clone());
+        let through_stub = crate::jitcode::BhCallDescr {
+            fn_ptr_stub: 0x5150,
+            ..signed_int.clone()
+        };
         let single_float =
             crate::jitcode::BhCallDescr::from_arg_classes("i".to_string(), 'S', effect.clone());
         let unsigned_int = crate::jitcode::BhCallDescr {
@@ -13837,6 +13841,7 @@ mod tests {
             void_word_abi: false,
             extra_info: effect.clone(),
             translated_effect_info_id: None,
+            fn_ptr_stub: 0,
             call_stub: std::sync::OnceLock::new(),
         };
         let raw_address = crate::jitcode::BhCallDescr {
@@ -13848,6 +13853,7 @@ mod tests {
             void_word_abi: false,
             extra_info: effect,
             translated_effect_info_id: None,
+            fn_ptr_stub: 0,
             call_stub: std::sync::OnceLock::new(),
         };
 
@@ -13875,11 +13881,16 @@ mod tests {
             calldescr: raw_address,
         });
 
+        let stub_idx = asm.emit_ready_descr(crate::jitcode::BhDescr::Call {
+            calldescr: through_stub,
+        });
+
         assert_eq!(signed_idx, signed_repeat_idx);
+        assert_ne!(signed_idx, stub_idx, "a call stub is part of the descr");
         assert_ne!(signed_idx, single_idx);
         assert_ne!(signed_idx, unsigned_idx);
         assert_ne!(unsigned_idx, address_idx);
-        assert_eq!(asm.snapshot_descrs().len(), 4);
+        assert_eq!(asm.snapshot_descrs().len(), 5);
     }
 
     #[test]

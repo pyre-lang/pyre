@@ -13,8 +13,8 @@
 //! source parameter. Rust source parameter count is not compared to the ABI
 //! string.
 
-use crate::model::{LoweredSignature, SourceParamSlot};
-use crate::pipeline::{SymbolicFnaddrTarget, SymbolicTargetDecl, TyShape};
+use crate::model::{GraphIdentity, LoweredSignature, SourceParamSlot};
+use crate::pipeline::{FnPtrSignature, SymbolicFnaddrTarget, SymbolicTargetDecl, TyShape};
 
 /// Charon `item_meta.name_path()` for these ADTs.
 const RESULT_PATH: &str = "core::result::Result";
@@ -168,7 +168,13 @@ pub enum ResultConversion {
     /// calldescr result is an Int: `RustVecRepr` represents the vector by
     /// that header's address, and `ll_vec_free_*` releases it.
     VecHeader,
-    /// Owned `String` / `Wtf8Buf` / `&str` / `&Wtf8` boxed as `STR`.
+    /// Owned `String` moved into a raw three-word header, the word a
+    /// `#[dont_look_inside]` trampoline returns (`helper_return_to_i64`).
+    /// `jtransform.py` `handle_residual_call` reads a residual `String`
+    /// result as that header, whichever entry published the callee.
+    StringHeader,
+    /// `Wtf8Buf` / `&str` / `&Wtf8` boxed as `STR`, and an owned `String`
+    /// inside an `Option` or an rtyped shell.
     StringToStr {
         wtf8: bool,
         owned: bool,
@@ -178,6 +184,8 @@ pub enum ResultConversion {
     /// holds identity and does not drop that ref. Do not clone (a second
     /// strong ref the cache never reclaims) and do not `from_raw` here.
     ArcHandle,
+    /// Discriminant word of a fieldless enum (`TyShape::FieldlessEnum`).
+    EnumToInt,
     /// Fat slice/`str`/`Wtf8` return: the data pointer is the result word;
     /// length is stored through the trailing `ret_len_slot` (`rvec.py`
     /// `ll_slice_len_slot_store`, `majit-macros` pair return).
@@ -865,6 +873,7 @@ fn ty_is_copy_structural(ty: &TyShape) -> bool {
         | TyShape::Array { .. }
         | TyShape::Dyn
         | TyShape::TypeVar { .. }
+        | TyShape::FieldlessEnum { .. }
         | TyShape::Other => false,
     }
 }
@@ -938,6 +947,13 @@ fn classify_rtyped_payload(ty: &TyShape) -> Result<ResultConversion, &'static st
         }
         let mut convs = Vec::with_capacity(elems.len());
         for elem in elems {
+            // A graph reads a `String` item, or the `Some` of an
+            // `Option<String>` item, as the native header
+            // (`positional_item_value_type`), so the shell cannot hold a
+            // converted `STR` there.
+            if is_string_adt(option_inner(elem).unwrap_or(elem)) {
+                return Err("ret-shape");
+            }
             let conv = classify_rtyped_payload(elem)?;
             if !is_rtyped_payload(&conv) {
                 return Err("ret-shape");
@@ -1000,9 +1016,10 @@ fn classify_rtyped_payload(ty: &TyShape) -> Result<ResultConversion, &'static st
 /// Word-sized calldescr class. `'i'` is what an unlowered `Vec`/`String`
 /// graph records (`getkind` of the native owner): its callers read the word
 /// as the address of the native header. A `Vec` under `'i'` is moved into
-/// that raw header ([`ResultConversion::VecHeader`]); [`gc_result_class`]
+/// that raw header ([`ResultConversion::VecHeader`]), and a `String` under
+/// any class ([`ResultConversion::StringHeader`]); [`gc_result_class`]
 /// admits no GC list/STR/`TUPLE` (`rlist.py` / `rstr.py` / `rtuple.py`) for
-/// it.
+/// `'i'`.
 fn is_word_result_class(class: char) -> bool {
     matches!(class, 'i' | 'r' | 'S')
 }
@@ -1813,6 +1830,9 @@ fn classify_shape(
         TyShape::Bool | TyShape::Char if !wants_gcref => ArgConversion::Word,
         TyShape::Int { bits, .. } if *bits <= 64 && !wants_gcref => ArgConversion::Word,
         TyShape::FnPtr if !wants_gcref => ArgConversion::FnPtr,
+        // No calldescr names a class: the declared type does
+        // ([`fn_ptr_stub_target`]).
+        TyShape::Float { bits: 64 } if class.is_none() => ArgConversion::F64,
         TyShape::Float { bits: 64 } => return Err("arg-float-as-word"),
         TyShape::RawPtr { sized: true, .. } => {
             if wants_gcref && is_gc_object_ptr(ty) {
@@ -1962,8 +1982,10 @@ fn result_abi_char(result: &ResultConversion) -> char {
         | ResultConversion::OptionScalar { .. }
         | ResultConversion::VecToGcList { .. }
         | ResultConversion::VecHeader
+        | ResultConversion::StringHeader
         | ResultConversion::StringToStr { .. }
         | ResultConversion::ArcHandle
+        | ResultConversion::EnumToInt
         | ResultConversion::SliceOut { .. }
         | ResultConversion::FatDynOut
         | ResultConversion::RtypedInstance { .. } => 'w',
@@ -2013,13 +2035,11 @@ fn classify_result(ty: &TyShape, class: char) -> Result<ResultConversion, &'stat
         // GC instance (`option_integer_instantiations_paint_distinct_class_roots`)
         // and has no one-word sentinel here.
         if is_word_result_class(class) {
-            if let Ok(some) = classify_result(inner, class) {
-                if matches!(some, ResultConversion::StringToStr { .. }) {
-                    return Ok(ResultConversion::OptionScalar {
-                        none_word: 0,
-                        some: Box::new(some),
-                    });
-                }
+            if is_option_str_payload(inner) {
+                return Ok(ResultConversion::OptionScalar {
+                    none_word: 0,
+                    some: Box::new(classify_rtyped_payload(inner)?),
+                });
             }
             if let Ok(some) = classify_rtyped_payload(inner) {
                 if is_rtyped_payload(&some)
@@ -2037,10 +2057,7 @@ fn classify_result(ty: &TyShape, class: char) -> Result<ResultConversion, &'stat
         return Err("ret-shape");
     }
     if is_string_adt(ty) && is_word_result_class(class) {
-        return Ok(ResultConversion::StringToStr {
-            wtf8: false,
-            owned: true,
-        });
+        return Ok(ResultConversion::StringHeader);
     }
     if is_wtf8buf_adt(ty) && is_word_result_class(class) {
         return Ok(ResultConversion::StringToStr {
@@ -2090,6 +2107,7 @@ fn classify_result(ty: &TyShape, class: char) -> Result<ResultConversion, &'stat
         }
         t if is_nonnull_adt(t) && class == 'r' => Ok(ResultConversion::GcRef),
         TyShape::Bool | TyShape::Char if class != 'r' => Ok(ResultConversion::Word),
+        TyShape::FieldlessEnum { .. } if class == 'i' => Ok(ResultConversion::EnumToInt),
         TyShape::Int { bits, .. } if *bits <= 64 && class != 'r' => Ok(ResultConversion::Word),
         TyShape::FnPtr if class != 'r' => Ok(ResultConversion::FnPtr),
         TyShape::RawPtr { sized: true, .. } | TyShape::Ref { sized: true, .. } => {
@@ -2265,6 +2283,248 @@ pub fn plan_adapter(target: &SymbolicFnaddrTarget) -> Result<AdapterPlan, &'stat
         arg_abi: arg_abi.to_string(),
         result_abi,
     })
+}
+
+/// `exceptiontransform.py create_exception_handling`: the call returns `T` of
+/// a `Result<T, E>` whose `E` is the program's error carrier
+/// (`FnPtrSignature::exception_transformed`).
+pub fn fn_ptr_result_is_transformed(signature: &FnPtrSignature) -> bool {
+    fn_ptr_transformed_payload(signature).is_some()
+}
+
+fn fn_ptr_transformed_payload(signature: &FnPtrSignature) -> Option<&TyShape> {
+    signature
+        .exception_transformed
+        .then(|| is_result_adt(&signature.output))
+        .flatten()
+        .map(|(ok, _)| ok)
+}
+
+/// Whether `FUNC.RESULT` of a pointer of type `signature` is Void: it returns
+/// `()`, or a `Result<(), E>` that `exceptiontransform.py` peels.
+pub fn fn_ptr_result_is_void(signature: &FnPtrSignature) -> bool {
+    is_unit(fn_ptr_transformed_payload(signature).unwrap_or(&signature.output))
+}
+
+/// [`SymbolicFnaddrTarget`] of the call stub for a function pointer of type
+/// `signature`. The pointer names no graph, so without a calldescr
+/// (`lowered`) the classes come from the declared types: one float slot per
+/// `f64`, no slot per unit, one word for the rest.
+/// `exceptiontransform.py` peels a `Result<T, E>` of the error carrier.
+pub fn fn_ptr_stub_target(
+    path: String,
+    signature: &FnPtrSignature,
+    lowered: Option<LoweredSignature>,
+) -> SymbolicFnaddrTarget {
+    let payload = fn_ptr_transformed_payload(signature);
+    let transformed = payload.is_some();
+    let output = payload.unwrap_or(&signature.output);
+    let abi = match &lowered {
+        Some(lowered) => crate::call::lowered_signature_abi(lowered),
+        None => {
+            let mut abi: String = signature
+                .inputs
+                .iter()
+                .filter(|ty| !is_unit(ty))
+                .map(|ty| match ty {
+                    TyShape::Float { bits: 64 } => 'f',
+                    _ => 'w',
+                })
+                .collect();
+            abi.push('>');
+            abi.push(match infer_result_class(output) {
+                'v' => 'v',
+                'f' => 'f',
+                _ => 'w',
+            });
+            abi
+        }
+    };
+    SymbolicFnaddrTarget {
+        identity: GraphIdentity {
+            synthetic: Some(path.clone()),
+            ..GraphIdentity::default()
+        },
+        path,
+        abi: Some(abi),
+        lowered,
+        exception_transformed: transformed,
+        decl: Some(SymbolicTargetDecl {
+            public: true,
+            is_local: false,
+            is_generic: false,
+            is_method: false,
+            is_unsafe: signature.is_unsafe,
+            inputs: signature.inputs.clone(),
+            inputs_copy: Vec::new(),
+            output: signature.output.clone(),
+            impl_self_ty: None,
+            impl_trait: None,
+            impl_type_argc: 0,
+            owner_source_file: None,
+            owner_module_path: None,
+            registered_external: false,
+            registered_external_owner: None,
+            leaves_caller_roots: false,
+        }),
+        fn_ptr: Some(signature.clone()),
+        ..Default::default()
+    }
+}
+
+/// Whether a call with the calldescr's words is the native call: every
+/// conversion of `plan` leaves its register as it is.
+pub fn fn_ptr_plan_is_word_abi(signature: &FnPtrSignature, plan: &AdapterPlan) -> bool {
+    plan.args
+        .iter()
+        .all(|arg| arg.pyerror_ref.is_none() && arg_conversion_is_identity(&arg.conversion))
+        && match &plan.result {
+            ResultConversion::Void
+            | ResultConversion::Word
+            | ResultConversion::FnPtr
+            | ResultConversion::F64
+            | ResultConversion::GcRef => {
+                !result_needs_pyerror_word(&plan.result, &signature.output)
+            }
+            // `Option<*mut T>` has no niche: its native form is a tag word
+            // and the pointer.
+            ResultConversion::OptionNiche => option_inner(&signature.output)
+                .is_some_and(|inner| is_nonnull_adt(inner) || is_ref(inner)),
+            _ => false,
+        }
+}
+
+/// [`AdapterPlan`] of the call stub `target`
+/// (`descr.py CallDescr.create_call_stub`), for a [`fn_ptr_stub_target`].
+///
+/// The stub is written beside the interpreter's adapters, so it covers the
+/// conversions those emit without a graph's layouts. The caller's calldescr
+/// already names the stub: an `Err` here means the pointer has none.
+pub fn plan_fn_ptr_stub(target: &SymbolicFnaddrTarget) -> Result<AdapterPlan, &'static str> {
+    let signature = target.fn_ptr.as_ref().ok_or("no-signature")?;
+    fn_ptr_rust_type(signature).ok_or("unspelled-type")?;
+    let plan = plan_adapter(target)?;
+    if !plan.args.iter().all(|arg| {
+        arg.pyerror_ref.is_none()
+            && (arg_conversion_is_identity(&arg.conversion)
+                || matches!(arg.conversion, ArgConversion::Str { .. }))
+    }) {
+        return Err("arg-shape");
+    }
+    let result = match &plan.result {
+        ResultConversion::ExceptionTransformed { ok, .. } => ok,
+        result => result,
+    };
+    matches!(
+        result,
+        ResultConversion::Void
+            | ResultConversion::Word
+            | ResultConversion::F64
+            | ResultConversion::GcRef
+            | ResultConversion::OptionNiche
+            | ResultConversion::EnumToInt
+    )
+    .then_some(plan)
+    .ok_or("ret-shape")
+}
+
+/// Source spelling of the function-pointer type, paths crate-qualified.
+pub fn fn_ptr_rust_type(signature: &FnPtrSignature) -> Option<String> {
+    fn spell(ty: &TyShape) -> Option<String> {
+        match ty {
+            TyShape::Unit => Some("()".to_string()),
+            TyShape::FieldlessEnum { path } => Some(path.clone()),
+            TyShape::Ref {
+                mutable: false,
+                sized: false,
+                pointee,
+            } if matches!(pointee.as_ref(), TyShape::Str) => Some("&str".to_string()),
+            TyShape::RawPtr {
+                mutable,
+                sized: true,
+                pointee,
+            } => {
+                let kw = if *mutable { "mut" } else { "const" };
+                Some(format!("*{kw} {}", spell(pointee)?))
+            }
+            TyShape::Adt { path, args, .. } if !args.is_empty() => {
+                let args: Option<Vec<String>> = args.iter().map(spell).collect();
+                Some(format!("{path}<{}>", args?.join(", ")))
+            }
+            ty => rust_ty_path(ty),
+        }
+    }
+    let inputs: Option<Vec<String>> = signature.inputs.iter().map(spell).collect();
+    let unsafety = if signature.is_unsafe { "unsafe " } else { "" };
+    let abi = match signature.abi.as_str() {
+        "Rust" => "",
+        "C" => "extern \"C\" ",
+        _ => return None,
+    };
+    Some(format!(
+        "{unsafety}{abi}fn({}) -> {}",
+        inputs?.join(", "),
+        spell(&signature.output)?
+    ))
+}
+
+fn arg_conversion_is_identity(conversion: &ArgConversion) -> bool {
+    match conversion {
+        ArgConversion::Word
+        | ArgConversion::FnPtr
+        | ArgConversion::F64
+        | ArgConversion::GcRef { .. }
+        | ArgConversion::RawPtr
+        | ArgConversion::NonNull
+        | ArgConversion::OptionNonNull
+        | ArgConversion::Erased => true,
+        ArgConversion::Receiver { inner, .. } => arg_conversion_is_identity(inner),
+        _ => false,
+    }
+}
+
+/// How a residual call reaches a function pointer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FnPtrResidual {
+    /// The native call is the word call.
+    WordAbi,
+    /// Through the call stub of its type ([`plan_fn_ptr_stub`]).
+    Stub,
+}
+
+/// How a residual call with `arg_words` non-void operands reaches a pointer of
+/// this `FUNC`, or why it cannot.
+pub fn fn_ptr_residual(
+    signature: Option<&FnPtrSignature>,
+    arg_words: usize,
+) -> Result<FnPtrResidual, &'static str> {
+    let signature = signature.ok_or("no-signature")?;
+    // `descr.py CallDescr.create_call_stub` asserts `FFI_DEFAULT_ABI`; both
+    // the word call and the stub are `extern "C"`.
+    if !matches!(signature.abi.as_str(), "Rust" | "C") {
+        return Err("call-conv");
+    }
+    let target = fn_ptr_stub_target(String::new(), signature, None);
+    let plan = plan_adapter(&target)?;
+    if plan.arg_abi.len() != arg_words {
+        return Err("arity");
+    }
+    if fn_ptr_plan_is_word_abi(signature, &plan) {
+        return Ok(FnPtrResidual::WordAbi);
+    }
+    let plan = plan_fn_ptr_stub(&target)?;
+    // The stub takes the funcptr word before the operands.
+    let classes: String = std::iter::once('i')
+        .chain(
+            plan.arg_abi
+                .chars()
+                .map(|c| if c == 'f' { 'f' } else { 'i' }),
+        )
+        .collect();
+    if !majit_jitcode::codewriter::jitcode::call_classes_dispatchable(&classes) {
+        return Err("stub-width");
+    }
+    Ok(FnPtrResidual::Stub)
 }
 
 /// Why a generic instance cannot be spelled as a source call.
@@ -5326,8 +5586,7 @@ mod tests {
                 class: 'r',
             })
         );
-        let string = TyShape::adt("alloc::string::String", Vec::new());
-        for output in [option_of(int64()), string] {
+        for output in [option_of(int64()), wtf8buf()] {
             assert!(plan(output.clone(), 'r', false).is_ok(), "{output:?}");
             assert_eq!(
                 plan(output.clone(), 'i', false),
@@ -5511,6 +5770,24 @@ mod tests {
                 ))
             );
             assert_eq!(rust_ty_path(&int).as_deref(), Some(name));
+        }
+    }
+
+    /// `usize` and `u64` are one register and two pointer types.
+    #[test]
+    fn a_function_pointer_type_names_the_declared_integer() {
+        for (name, int) in word_ints() {
+            let signature = FnPtrSignature {
+                abi: "Rust".to_string(),
+                is_unsafe: false,
+                inputs: vec![int.clone()],
+                output: int,
+                exception_transformed: false,
+            };
+            assert_eq!(
+                fn_ptr_rust_type(&signature),
+                Some(format!("fn({name}) -> {name}"))
+            );
         }
     }
 
@@ -5918,8 +6195,53 @@ mod tests {
         assert_eq!(result_reject_detail(&output), "result-err-unit-marker");
     }
 
+    /// `interpolant_is_rust_heap_string` takes a `String` item of a tuple for
+    /// the native header; a published callee must not return a `STR` there.
     #[test]
-    fn string_result_is_string_to_str() {
+    fn tuple_with_an_owned_string_item_is_not_published() {
+        let plan = |item: TyShape| {
+            let output = TyShape::Tuple {
+                elems: vec![usize_ty(), item],
+            };
+            plan_adapter(&target(
+                ">w",
+                decl(Vec::new(), output, false),
+                LoweredSignature {
+                    args: Vec::new(),
+                    result: 'r',
+                    exception_transformed: false,
+                    source_params: Some(Vec::new()),
+                },
+                false,
+            ))
+        };
+        for item in [string_ty(), option_of(string_ty())] {
+            assert_eq!(plan(item.clone()).err(), Some("ret-shape"), "{item:?}");
+        }
+        for item in [wtf8buf(), option_of(wtf8buf())] {
+            assert!(plan(item.clone()).is_ok(), "{item:?}");
+        }
+    }
+
+    /// The error carrier is the one the program declares
+    /// (`FnPtrSignature::exception_transformed`), not a type name.
+    #[test]
+    fn fn_ptr_result_of_another_error_carrier_is_peeled() {
+        let signature = |transformed| FnPtrSignature {
+            abi: "Rust".into(),
+            is_unsafe: false,
+            inputs: Vec::new(),
+            output: result_of_err(TyShape::Unit, TyShape::adt("vm::VmError", Vec::new())),
+            exception_transformed: transformed,
+        };
+        assert!(fn_ptr_result_is_transformed(&signature(true)));
+        assert!(fn_ptr_result_is_void(&signature(true)));
+        assert!(!fn_ptr_result_is_transformed(&signature(false)));
+        assert!(!fn_ptr_result_is_void(&signature(false)));
+    }
+
+    #[test]
+    fn string_result_is_raw_header() {
         let plan = plan_adapter(&target(
             "w>w",
             decl(vec![raw_ptr()], string_ty(), false),
@@ -5931,14 +6253,8 @@ mod tests {
             },
             false,
         ))
-        .expect("String boxes as STR");
-        assert_eq!(
-            plan.result,
-            ResultConversion::StringToStr {
-                wtf8: false,
-                owned: true,
-            }
-        );
+        .expect("String is one header word");
+        assert_eq!(plan.result, ResultConversion::StringHeader);
     }
 
     fn generic_decl(

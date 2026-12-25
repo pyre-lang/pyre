@@ -1499,6 +1499,10 @@ fn transduce_op(
                     args,
                     graphs,
                     family_key: None,
+                    signature: hlvalue_concretetype(&op.args[0])
+                        .as_ref()
+                        .and_then(word_abi_signature)
+                        .map(Box::new),
                     result_ty,
                 },
                 result,
@@ -2107,6 +2111,34 @@ fn non_void_args(args: &[Hlvalue]) -> impl Iterator<Item = &Hlvalue> {
     args.iter().filter(|hlv| match hlv {
         Hlvalue::Variable(v) => !matches!(v.concretetype(), Some(LowLevelType::Void)),
         Hlvalue::Constant(c) => !matches!(c.concretetype, Some(LowLevelType::Void)),
+    })
+}
+
+/// Declared `FUNC` of a rtyped function pointer. `getfunctionptr(graph)` of a
+/// low-level graph is its calldescr adapter, which takes and returns words.
+fn word_abi_signature(ty: &LowLevelType) -> Option<crate::pipeline::FnPtrSignature> {
+    use crate::pipeline::{FnPtrSignature, TyShape};
+    let LowLevelType::Ptr(ptr) = ty else {
+        return None;
+    };
+    let PtrTarget::Func(func) = &ptr.TO else {
+        return None;
+    };
+    let shape = |ty: &LowLevelType| match ty {
+        LowLevelType::Void => TyShape::Unit,
+        LowLevelType::Float => TyShape::Float { bits: 64 },
+        _ => TyShape::Int {
+            signed: true,
+            bits: 64,
+            pointer_sized: false,
+        },
+    };
+    Some(FnPtrSignature {
+        abi: "C".to_string(),
+        is_unsafe: false,
+        inputs: func.args.iter().map(shape).collect(),
+        output: shape(&func.result),
+        exception_transformed: false,
     })
 }
 

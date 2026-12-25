@@ -210,6 +210,11 @@ pub struct SymbolicFnaddrTarget {
     /// signature missed. Diagnostic only; the census should drive this to 0.
     #[serde(default)]
     pub abi_by_path_fallback: bool,
+    /// `FUNC` of the pointer the call stub `path` calls
+    /// (`descr.py CallDescr.create_call_stub`). Its first formal is that
+    /// pointer, before the words of `abi`. `None` for a function.
+    #[serde(default)]
+    pub fn_ptr: Option<FnPtrSignature>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -349,8 +354,30 @@ pub enum TyShape {
     /// whose `TO._gckind == 'raw'` is `"int"`; `Ptr(FuncType)` is raw, so
     /// it is one int word.
     FnPtr,
+    /// Fieldless enum of a function-pointer signature. Its lowered value is
+    /// the discriminant (`history.getkind` `'int'`); its native form is the
+    /// tag, whose width leaves the rest of the register undefined.
+    FieldlessEnum {
+        path: String,
+    },
     /// Anything else (never, TraitType, ...).
     Other,
+}
+
+/// `lltype.py FuncType` ARGS / RESULT of a called function pointer, in the
+/// declared native types. An upstream function pointer has one C ABI. A Rust
+/// one has the ABI these types select.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct FnPtrSignature {
+    /// Charon's `abi` of the pointer type (`"Rust"`, `"C"`, ...).
+    pub abi: String,
+    pub is_unsafe: bool,
+    pub inputs: Vec<TyShape>,
+    pub output: TyShape,
+    /// `exceptiontransform.py`: the front end lowers the call to the `T` of a
+    /// `Result<T, E>` whose `E` is the program's error carrier. A program
+    /// without a carrier keeps the `Result`.
+    pub exception_transformed: bool,
 }
 
 impl TyShape {
@@ -369,6 +396,16 @@ impl TyShape {
             path: path.into(),
             args,
             unsized_pointee_field: true,
+        }
+    }
+
+    /// `(signed, size in bytes)` of an integer in a word register.
+    pub fn int_layout(&self) -> Option<(bool, usize)> {
+        match self {
+            Self::Bool => Some((false, 1)),
+            Self::Char => Some((false, 4)),
+            Self::Int { signed, bits, .. } if *bits <= 64 => Some((*signed, *bits as usize / 8)),
+            _ => None,
         }
     }
 }

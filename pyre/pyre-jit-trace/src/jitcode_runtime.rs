@@ -1843,7 +1843,11 @@ fn publish_packed_parent_layouts() {
 }
 
 fn load_descr_uncached(index: usize) -> BhDescr {
-    load_descr_with_parent(index, descr_layout_at)
+    let mut bh = load_descr_with_parent(index, descr_layout_at);
+    if let BhDescr::Call { calldescr } = &mut bh {
+        crate::runtime_fnaddr_patch::rewrite_fn_ptr_stub(calldescr);
+    }
+    bh
 }
 
 /// Read the serialized descriptor without resolving runtime addresses or
@@ -3420,6 +3424,29 @@ fn restore_translated_call_extra_info(bh: &mut BhDescr) {
         panic!("translated EffectInfo {id} was not published before its CallDescr")
     });
     calldescr.extra_info = cell.get().clone();
+}
+
+/// [`fn_ptr_stub_of`] the global pool's entry at `index`: the memoized one,
+/// which has the relocated address.
+pub fn fn_ptr_stub_at(index: usize) -> Option<(i64, DescrRef)> {
+    fn_ptr_stub_of(majit_metainterp::RuntimeDescrTable::get(
+        &LAZY_RUNTIME_DESCR_TABLE,
+        index,
+    )?)
+}
+
+/// `descr.py CallDescr.create_call_stub`: the call stub of a calldescr and
+/// the calldescr of `stub(func, args...)`. `None` when the recorded call is
+/// the native call.
+pub(crate) fn fn_ptr_stub_of(entry: &majit_metainterp::RuntimeBhDescr) -> Option<(i64, DescrRef)> {
+    let BhDescr::Call { calldescr } = entry.as_bh_descr()? else {
+        return None;
+    };
+    let through = calldescr.through_fn_ptr_stub()?;
+    Some((
+        calldescr.fn_ptr_stub,
+        crate::descr::make_call_descr_from_bh(&through),
+    ))
 }
 
 fn load_runtime_descr(index: usize) -> majit_metainterp::RuntimeBhDescr {

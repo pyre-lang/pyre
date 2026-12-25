@@ -2110,6 +2110,12 @@ pub enum OpKind {
         /// `FunctionReprBase.call`, then clears it. Ordinary stored
         /// function pointers with no closed family have no such key.
         family_key: Option<IndirectFamilyKey>,
+        /// Declared `FUNC` of the pointer. `policy.py`
+        /// `contains_unsupported_variable_type` runs `getkind` over the
+        /// funcptr too; there every `FUNC` has one C ABI, here the
+        /// declared one decides whether a word call can reach the
+        /// pointer. `None` when the source type could not be read.
+        signature: Option<Box<crate::pipeline::FnPtrSignature>>,
         result_ty: ValueType,
     },
     /// Virtualizable field read → reads from boxes, no heap op.
@@ -15795,6 +15801,7 @@ mod tests {
             args: Vec::new(),
             graphs: Some(vec![pure_path]),
             family_key: None,
+            signature: None,
             result_ty: ValueType::Int,
         };
         let unknown = OpKind::IndirectCall {
@@ -15802,6 +15809,7 @@ mod tests {
             args: Vec::new(),
             graphs: None,
             family_key: None,
+            signature: None,
             result_ty: ValueType::Int,
         };
 

@@ -6803,6 +6803,35 @@ mod tests {
             assert!(!super::is_callable_fnaddr(0));
         }
 
+        /// `blackhole.py bhimpl_residual_call_r_r` through a pointer whose
+        /// native ABI is not the calldescr's words. `Err` leaves the exception
+        /// in the slot `check_residual_call_exception_after` reads.
+        #[test]
+        fn residual_call_runs_the_call_stub_of_a_rust_pointer() {
+            let _test_gil = crate::test_gil();
+            fn callee(r: i64) -> Result<i64, i64> {
+                if r == 7 { Err(r) } else { Ok(r + 1) }
+            }
+            extern "C" fn stub(func: i64, r: i64) -> i64 {
+                let func: fn(i64) -> Result<i64, i64> =
+                    unsafe { std::mem::transmute(func as usize) };
+                func(r).unwrap_or(0)
+            }
+            let mut calldescr = majit_jitcode::jitcode::BhCallDescr::from_arg_classes(
+                "r".to_string(),
+                'r',
+                majit_ir::descr::EffectInfo::MOST_GENERAL,
+            );
+            calldescr.fn_ptr_stub = stub as *const () as i64;
+            let mut builder = BlackholeInterpBuilder::new();
+            let cpu = crate::pyjitpl::BackendImpl::new();
+            builder.set_cpu(&cpu);
+            let bh = builder.acquire_interp();
+            let func = callee as *const () as i64;
+            assert_eq!(bh.bhimpl_residual_call_r_r(func, &[4], &calldescr).0, 5);
+            assert_eq!(bh.bhimpl_residual_call_r_r(func, &[7], &calldescr).0, 0);
+        }
+
         #[test]
         fn residual_call_handlers_reject_every_unresolved_target() {
             let _test_gil = crate::test_gil();
@@ -12225,6 +12254,9 @@ fn handler_residual_call_irf_i(
     let mut lists = read_irf(bh, code, position + 1);
     let (calldescr_handle, p) = read_calldescr(bh, code, lists.pos);
     let calldescr = calldescr_handle.get();
+    if is_symbolic_fnaddr(calldescr.fn_ptr_stub) {
+        return Err(reject_unresolved_call(bh, calldescr.fn_ptr_stub));
+    }
     let dst = code[p] as usize;
     let (ai, ar, af) = lists.banks_for_call(calldescr);
     bh_null_arg_report(bh, ar, position);
@@ -12244,6 +12276,9 @@ fn handler_residual_call_irf_r(
     let mut lists = read_irf(bh, code, position + 1);
     let (calldescr_handle, p) = read_calldescr(bh, code, lists.pos);
     let calldescr = calldescr_handle.get();
+    if is_symbolic_fnaddr(calldescr.fn_ptr_stub) {
+        return Err(reject_unresolved_call(bh, calldescr.fn_ptr_stub));
+    }
     let dst = code[p] as usize;
     let (ai, ar, af) = lists.banks_for_call(calldescr);
     bh_null_arg_report(bh, ar, position);
@@ -12263,6 +12298,9 @@ fn handler_residual_call_irf_f(
     let mut lists = read_irf(bh, code, position + 1);
     let (calldescr_handle, p) = read_calldescr(bh, code, lists.pos);
     let calldescr = calldescr_handle.get();
+    if is_symbolic_fnaddr(calldescr.fn_ptr_stub) {
+        return Err(reject_unresolved_call(bh, calldescr.fn_ptr_stub));
+    }
     let dst = code[p] as usize;
     let (ai, ar, af) = lists.banks_for_call(calldescr);
     bh_null_arg_report(bh, ar, position);
@@ -12282,6 +12320,9 @@ fn handler_residual_call_irf_v(
     let mut lists = read_irf(bh, code, position + 1);
     let (calldescr_handle, p) = read_calldescr(bh, code, lists.pos);
     let calldescr = calldescr_handle.get();
+    if is_symbolic_fnaddr(calldescr.fn_ptr_stub) {
+        return Err(reject_unresolved_call(bh, calldescr.fn_ptr_stub));
+    }
     let (ai, ar, af) = lists.banks_for_call(calldescr);
     bh_null_arg_report(bh, ar, position);
     // blackhole.py routes through bhimpl_residual_call_irf_v
@@ -12301,6 +12342,9 @@ fn handler_residual_call_ir_i(
     let mut lists = read_ir(bh, code, position + 1);
     let (calldescr_handle, p) = read_calldescr(bh, code, lists.pos);
     let calldescr = calldescr_handle.get();
+    if is_symbolic_fnaddr(calldescr.fn_ptr_stub) {
+        return Err(reject_unresolved_call(bh, calldescr.fn_ptr_stub));
+    }
     let dst = code[p] as usize;
     let (ai, ar) = lists.banks_for_call(calldescr);
     bh_null_arg_report(bh, ar, position);
@@ -12320,6 +12364,9 @@ fn handler_residual_call_ir_r(
     let mut lists = read_ir(bh, code, position + 1);
     let (calldescr_handle, p) = read_calldescr(bh, code, lists.pos);
     let calldescr = calldescr_handle.get();
+    if is_symbolic_fnaddr(calldescr.fn_ptr_stub) {
+        return Err(reject_unresolved_call(bh, calldescr.fn_ptr_stub));
+    }
     let dst = code[p] as usize;
     let (ai, ar) = lists.banks_for_call(calldescr);
     bh_null_arg_report(bh, ar, position);
@@ -12339,6 +12386,9 @@ fn handler_residual_call_ir_v(
     let mut lists = read_ir(bh, code, position + 1);
     let (calldescr_handle, p) = read_calldescr(bh, code, lists.pos);
     let calldescr = calldescr_handle.get();
+    if is_symbolic_fnaddr(calldescr.fn_ptr_stub) {
+        return Err(reject_unresolved_call(bh, calldescr.fn_ptr_stub));
+    }
     let (ai, ar) = lists.banks_for_call(calldescr);
     bh_null_arg_report(bh, ar, position);
     // blackhole.py → bhimpl_residual_call_ir_v.
@@ -12357,6 +12407,9 @@ fn handler_residual_call_r_i(
     let mut lists = read_r(bh, code, position + 1);
     let (calldescr_handle, p) = read_calldescr(bh, code, lists.pos);
     let calldescr = calldescr_handle.get();
+    if is_symbolic_fnaddr(calldescr.fn_ptr_stub) {
+        return Err(reject_unresolved_call(bh, calldescr.fn_ptr_stub));
+    }
     let dst = code[p] as usize;
     let ar = lists.bank_for_call(calldescr);
     bh_null_arg_report(bh, ar, position);
@@ -12376,6 +12429,9 @@ fn handler_residual_call_r_r(
     let mut lists = read_r(bh, code, position + 1);
     let (calldescr_handle, p) = read_calldescr(bh, code, lists.pos);
     let calldescr = calldescr_handle.get();
+    if is_symbolic_fnaddr(calldescr.fn_ptr_stub) {
+        return Err(reject_unresolved_call(bh, calldescr.fn_ptr_stub));
+    }
     let dst = code[p] as usize;
     let ar = lists.bank_for_call(calldescr);
     bh_null_arg_report(bh, ar, position);
@@ -12395,6 +12451,9 @@ fn handler_residual_call_r_v(
     let mut lists = read_r(bh, code, position + 1);
     let (calldescr_handle, p) = read_calldescr(bh, code, lists.pos);
     let calldescr = calldescr_handle.get();
+    if is_symbolic_fnaddr(calldescr.fn_ptr_stub) {
+        return Err(reject_unresolved_call(bh, calldescr.fn_ptr_stub));
+    }
     let ar = lists.bank_for_call(calldescr);
     bh_null_arg_report(bh, ar, position);
     // blackhole.py → bhimpl_residual_call_r_v.

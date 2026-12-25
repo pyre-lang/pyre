@@ -7314,7 +7314,7 @@ impl SemanticFunctionHeader {
         // (`lowlevel_string.rs` `jit_ll_str_from_rust_string`). Keep
         // `return_class_root` as the rust-heap header so that conversion
         // can tell native `String` from an already-STR `Utf8Str*` residual.
-        if !return_is_str && fun_decl_string_return_is_ll_str_identity(llbc, fd) {
+        if !return_is_str && fun_decl_string_return_is_ll_str_identity(llbc, fd, error_carrier) {
             return_is_str = true;
         }
         // The funcobj's own `_jit_*_` attributes: `graph.func` carries them
@@ -13355,6 +13355,7 @@ pub use self::gcroot::{
     mark_foreign_scope_owners, pin_roots_published_locals, scope_owner_identity,
     shadow_stack_erase_status,
 };
+pub(crate) use self::lltype::fieldless_enum_path;
 #[cfg(test)]
 pub(crate) use self::lltype::harvest_freeze_classes_from_llbcs;
 #[cfg(test)]
@@ -13883,7 +13884,9 @@ fn lower_unstructured_body(
         // later residual. `GraphStamp::apply` overwrites this from the
         // header. Keep `return_class_root` so residual conversion can
         // prove the native ABI is rust-heap `String`.
-        if !lo.graph.return_is_str && fun_decl_string_return_is_ll_str_identity(llbc, fd) {
+        if !lo.graph.return_is_str
+            && fun_decl_string_return_is_ll_str_identity(llbc, fd, static_addrs.error_carrier)
+        {
             lo.graph.return_is_str = true;
         }
         lo.graph.return_container_root = dont_look_inside_return_container_root(

@@ -2364,6 +2364,7 @@ pub(in crate::front::mir) fn replace_whole_value_uses_in_kind(
             args,
             graphs,
             family_key,
+            signature,
             result_ty,
         } => {
             // `get_eval_fn` is an `indirect_call` (`rpbc.py FunctionReprBase.call`).
@@ -2389,6 +2390,7 @@ pub(in crate::front::mir) fn replace_whole_value_uses_in_kind(
                 args,
                 graphs: graphs.clone(),
                 family_key: family_key.clone(),
+                signature: signature.clone(),
                 result_ty: result_ty.clone(),
             }
         }
