@@ -24472,7 +24472,7 @@ pub(crate) fn dict_iter_descr_next(obj: PyObjectRef) -> PyResult {
         // `ShadowStackFrameworkGCTransformer.push_roots` / `pop_roots`
         // reload the live locals after that call; the cursor stores and
         // the strategy check read those words.
-        let cursor = dv::w_dict_view_iterator_get_slot(obj);
+        let cursor = dv::w_dict_view_iterator_slot_in_current_table(obj, dict);
         let kind = dv::w_dict_view_iterator_get_kind(obj);
         let _roots = pyre_object::gc_roots::push_roots();
         let walk_base = pyre_object::gc_roots::pin_roots(&[obj, dict]);

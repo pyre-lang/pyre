@@ -13103,8 +13103,8 @@ fn backfill_untyped_call_results(
     }
 }
 
-/// Declared GC-struct name of a Call / `same_as` / startblock `Input`
-/// dest. `rtyper.py` `setconcretetype` / `setup_block_entry` types that
+/// Declared GC-struct name of a Call / `FieldRead` / `same_as` / startblock
+/// `Input` dest. `rtyper.py` `setconcretetype` / `setup_block_entry` types that
 /// dest from `bindingrepr`; `rclass.py` `getinstancerepr(classdef)` is
 /// the Instance case. `flowspace_adapter::derive_subject_inputcells`
 /// intern's the Input `class_root` (else the `Ref` leaf) through
@@ -13119,6 +13119,12 @@ fn named_ref_dest(kind: &crate::model::OpKind) -> Option<&str> {
     match kind {
         OpKind::Call {
             result_ty: ValueType::Ref(Some(name)),
+            ..
+        }
+        // `rclass.py InstanceRepr.rtype_getattr`: the dest has the repr of
+        // the attribute.
+        | OpKind::FieldRead {
+            ty: ValueType::Ref(Some(name)),
             ..
         } if !name.is_empty() => Some(name.as_str()),
         OpKind::UnaryOp {
@@ -13143,7 +13149,7 @@ fn named_ref_dest(kind: &crate::model::OpKind) -> Option<&str> {
     }
 }
 
-/// Call / `same_as` / `Input` dest whose front-end name is a registered
+/// Call / `FieldRead` / `same_as` / `Input` dest whose front-end name is a registered
 /// GC struct. Skip's `resolve_types` commits `GcRef` as
 /// `rclass.OBJECTPTR` (`concrete_to_canonical_lltype`); that is
 /// `getinstancerepr(None)`. `rtyper.py` `setconcretetype` uses
@@ -23204,6 +23210,24 @@ mod tests {
                     ValueType::Ref(Some("function::Function".into())),
                 ),
             });
+        // Compared with a call result of the same class, the two operands of
+        // `ptr_eq` need one type (`jtransform.py rewrite_op_ptr_eq`).
+        let field_result = graph.alloc_value_var();
+        graph
+            .block_mut(graph.startblock)
+            .operations
+            .push(crate::model::SpaceOperation {
+                result: Some(field_result.clone()),
+                kind: crate::model::OpKind::FieldRead {
+                    base: result.clone(),
+                    field: crate::model::FieldDescriptor::new(
+                        "w_wrapped",
+                        Some("Function".to_string()),
+                    ),
+                    ty: ValueType::Ref(Some("Function".into())),
+                    pure: false,
+                },
+            });
         annotate(&graph);
         resolve_types(&graph, &std::collections::HashSet::new());
         assert_eq!(
@@ -23224,6 +23248,11 @@ mod tests {
             layout_result.concretetype(),
             Some(expected.lowleveltype().clone()),
             "CAST dest intern uses the ByteStr leaf when result_ty is the layout owner"
+        );
+        assert_eq!(
+            field_result.concretetype(),
+            Some(expected.lowleveltype().clone()),
+            "named Ref FieldRead dest is the repr of the attribute"
         );
     }
 

@@ -8219,24 +8219,35 @@ pub struct W_BaseDictMultiIterObject {
     /// Identity with `W_DictMultiObject.get_strategy` is the
     /// `_new_next` strategy-transition test.
     pub strategy: &'static DictStrategy,
+    /// The table the walk started on, which `self.unerase(w_dict.dstorage)
+    /// .iterkeys()` (`AbstractTypedStrategy.getiterkeys`) keeps alive. A
+    /// switch to the object strategy builds a new table without the deleted
+    /// slots; the next step reads here how far that moves [`Self::slot`] and
+    /// sets this to null. Null for a strategy whose slots are dense positions.
+    pub dstorage: GCREF,
 }
 
 pub const DICT_VIEW_ITER_W_DICT_OFFSET: usize =
     std::mem::offset_of!(W_BaseDictMultiIterObject, w_dict);
 pub const DICT_VIEW_ITER_STRATEGY_OFFSET: usize =
     std::mem::offset_of!(W_BaseDictMultiIterObject, strategy);
+pub const DICT_VIEW_ITER_DSTORAGE_OFFSET: usize =
+    std::mem::offset_of!(W_BaseDictMultiIterObject, dstorage);
 
 /// Runtime-assigned GC type id shared by the three concrete iterator types.
-/// `BaseIteratorImplementation` is a GC object whose `w_dict` and
-/// `strategy` edges are traced. Keep this auto-numbered because the
+/// `BaseIteratorImplementation` is a GC object whose `w_dict`, `strategy`
+/// and `dstorage` edges are traced. Keep this auto-numbered because the
 /// fixed registration chain has grown past the historical slot 42.
 pub static W_DICT_VIEW_ITERATOR_GC_TYPE_ID: crate::lltype::TypeIdCell =
     crate::lltype::TypeIdCell::auto();
 pub const W_DICT_VIEW_ITERATOR_OBJECT_SIZE: usize =
     std::mem::size_of::<W_BaseDictMultiIterObject>();
 
-pub const W_DICT_VIEW_ITERATOR_GC_PTR_OFFSETS: [usize; 2] =
-    [DICT_VIEW_ITER_W_DICT_OFFSET, DICT_VIEW_ITER_STRATEGY_OFFSET];
+pub const W_DICT_VIEW_ITERATOR_GC_PTR_OFFSETS: [usize; 3] = [
+    DICT_VIEW_ITER_W_DICT_OFFSET,
+    DICT_VIEW_ITER_STRATEGY_OFFSET,
+    DICT_VIEW_ITER_DSTORAGE_OFFSET,
+];
 
 /// Reads the runtime-assigned dict-view iterator type id (stamped once at
 /// init by the JIT driver's GC registration); the value is not a build-time
@@ -8308,6 +8319,15 @@ fn w_dict_view_iterator_new_direction(
     let last_keys_version =
         unsafe { w_dict_keys_version(crate::gc_roots::shadow_stack_get(dict_slot)) };
     let strategy = unsafe { w_dict_strategy_ref(crate::gc_roots::shadow_stack_get(dict_slot)) };
+    let dstorage = match strategy.strategy_kind() {
+        StrategyKind::Int
+        | StrategyKind::Bytes
+        | StrategyKind::Unicode
+        | StrategyKind::Identity => unsafe {
+            (*(crate::gc_roots::shadow_stack_get(dict_slot) as *const W_DictObject)).dstorage
+        },
+        _ => std::ptr::null_mut(),
+    };
     let value = W_BaseDictMultiIterObject {
         ob_header: PyObject {
             ob_type: tp as *const PyType,
@@ -8321,6 +8341,7 @@ fn w_dict_view_iterator_new_direction(
         kind,
         reverse,
         strategy,
+        dstorage,
     };
     let raw = crate::gc_hook::try_gc_alloc_nursery_raw(
         dict_view_iterator_gc_type_id(),
@@ -8448,13 +8469,6 @@ pub unsafe fn w_dict_view_iterator_set_index(obj: PyObjectRef, value: usize) {
 /// # Safety
 /// `obj` must point to a valid `W_BaseDictMultiIterObject`.
 #[inline]
-pub unsafe fn w_dict_view_iterator_get_slot(obj: PyObjectRef) -> usize {
-    unsafe { (*(obj as *const W_BaseDictMultiIterObject)).slot }
-}
-
-/// # Safety
-/// `obj` must point to a valid `W_BaseDictMultiIterObject`.
-#[inline]
 pub unsafe fn w_dict_view_iterator_set_slot(obj: PyObjectRef, value: usize) {
     unsafe {
         (*(obj as *mut W_BaseDictMultiIterObject)).slot = value;
@@ -8468,6 +8482,62 @@ pub unsafe fn w_dict_view_iterator_set_slot(obj: PyObjectRef, value: usize) {
 #[inline]
 pub unsafe fn w_dict_view_iterator_get_strategy(obj: PyObjectRef) -> &'static DictStrategy {
     unsafe { (*(obj as *const W_BaseDictMultiIterObject)).strategy }
+}
+
+/// The cursor of the walk in the table `w_dict` has now.
+///
+/// PyPy's iterator ends in the table it started on; 3.15t reads the current
+/// one, so a key added after a switch of strategy is found and a value stored
+/// after it is returned. `switch_to_object_strategy` copies the live entries in
+/// order, which moves an entry down by the deleted slots below it.
+///
+/// # Safety
+/// `obj` must point to a valid `W_BaseDictMultiIterObject` made for `w_dict`.
+#[inline]
+pub unsafe fn w_dict_view_iterator_slot_in_current_table(
+    obj: PyObjectRef,
+    w_dict: PyObjectRef,
+) -> usize {
+    unsafe {
+        let it = &mut *(obj as *mut W_BaseDictMultiIterObject);
+        if !it.dstorage.is_null() && !std::ptr::eq(it.strategy, w_dict_strategy_ref(w_dict)) {
+            it.slot -= deleted_slots_below(it.strategy, it.dstorage, it.slot);
+            it.dstorage = std::ptr::null_mut();
+        }
+        it.slot
+    }
+}
+
+/// The deleted entries below `cursor` in the erased table of `strategy`.
+///
+/// # Safety
+/// `dstorage` must be the table `strategy` erased, and must stay reachable.
+unsafe fn deleted_slots_below(
+    strategy: &'static DictStrategy,
+    dstorage: GCREF,
+    cursor: usize,
+) -> usize {
+    fn count<K, V, S>(d: &crate::rordereddict::RDict<K, V, S>, cursor: usize) -> usize {
+        let mut deleted = 0;
+        for slot in 0..cursor.min(d.entry_slots()) {
+            if !d.is_valid_slot(slot) {
+                deleted += 1;
+            }
+        }
+        deleted
+    }
+    unsafe {
+        match strategy.strategy_kind() {
+            StrategyKind::Int => count(&*(dstorage as *const IntDictStorage), cursor),
+            StrategyKind::Bytes => count(&*(dstorage as *const BytesDictStorage), cursor),
+            StrategyKind::Unicode => count(&*(dstorage as *const UnicodeDictStorage), cursor),
+            StrategyKind::Identity => count(
+                &*(dstorage as *const crate::identitydict::IdentityDictStorage),
+                cursor,
+            ),
+            _ => unreachable!("the iterator keeps typed tables only"),
+        }
+    }
 }
 
 // `W_DictViewObject`
