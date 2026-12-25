@@ -3620,11 +3620,8 @@ impl<'a> Lowering<'a> {
             ),
             None => (Vec::new(), owner.clone()),
         };
-        let target = if owner_path.is_empty() {
-            CallTarget::synthetic_transparent_ctor(ctor_name.clone())
-        } else {
-            CallTarget::synthetic_transparent_struct_ctor(owner_path.clone(), ctor_name.clone())
-        };
+        let target =
+            CallTarget::synthetic_transparent_struct_ctor(owner_path.clone(), ctor_name.clone());
         let ctor = AggregateCtor {
             target,
             result_owner: owner.clone(),

@@ -217,6 +217,13 @@ pub fn jit_force_virtualizable(frame: *mut PyFrame) {
     force_frame_before_locals_read(frame);
 }
 
+// `virtualizable.py` `TOKEN_TRACING_RESCALL` is a prebuilt GCREF. Its accessor
+// lives outside the translated crates, so a call to it stays residual.
+majit_macros::register_external!(
+    majit_metainterp::virtualref::token_tracing_rescall,
+    canraise = false
+);
+
 /// `virtualizable.py force_virtualizable_if_necessary`:
 ///
 /// ```text

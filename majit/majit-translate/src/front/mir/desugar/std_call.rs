@@ -7723,7 +7723,17 @@ impl<'a> Lowering<'a> {
         };
         let bb_id = self.emit_bb(mir_bb);
         let item = item_lltype_for_size(item_bytes);
-        let ptr = push_direct_ptradd(&mut self.graph, bb_id, ptr, start.clone(), &item);
+        // The data word is an address (`f1_stored_data_value_type`):
+        // `direct_ptradd` takes the array pointer, and the sum is stored back
+        // as the same word.
+        let array_ty = lltype_for_direct_ptradd_pointer(None, &item);
+        let array = emit_rffi_cast(&mut self.graph, bb_id, ptr, array_ty);
+        let moved = push_direct_ptradd(&mut self.graph, bb_id, array, start.clone(), &item);
+        let (retype, ptr) = push_ptr_to_unsigned_cast(&mut self.graph, bb_id, moved);
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: Some(ptr.clone()),
+            kind: retype,
+        });
         let len = self.emit_uint_binop(mir_bb, "sub", end, start);
         Ok((ptr, len))
     }
@@ -10695,13 +10705,22 @@ impl<'a> Lowering<'a> {
         } else {
             return None;
         };
+        // The body FunDecl is written in the env's binder, so the env's
+        // arguments are the body's (`FunctionDesc.cachedgraph` key). Two
+        // instantiations of the enclosing function have two env classes
+        // and need two graphs.
+        let generics = tyref_adt_map(operand_tyref(env)?, self.llbc)?
+            .get("generics")
+            .cloned()
+            .unwrap_or_else(|| {
+                serde_json::json!({
+                    "regions": [], "types": [], "const_generics": [], "trait_refs": []
+                })
+            });
         Some(CallPayload {
             func: CallFunc::Regular(RegularCall {
                 kind: CallKind::Fun(FunId::Regular { id: body_id }),
-                generics: serde_json::json!({
-                    "regions": [], "types": [], "const_generics": [], "trait_refs": []
-                })
-                .into(),
+                generics: generics.into(),
             }),
             args,
             dest: call.dest.clone(),

@@ -1394,7 +1394,14 @@ fn drive_scanner_step<S: StrDrive>(
 /// flattened span table plus `_last_index` (interp_sre.py).
 struct MatchSnapshot {
     lastindex: i64,
-    spans: Vec<(i64, i64)>,
+    spans: Vec<i64>,
+}
+
+impl MatchSnapshot {
+    /// `do_span` (interp_sre.py) of `groupnum`, 0 being the whole match.
+    fn span(&self, groupnum: usize) -> (i64, i64) {
+        (self.spans[2 * groupnum], self.spans[2 * groupnum + 1])
+    }
 }
 
 /// Collect a snapshot of every non-overlapping match of a subject of a
@@ -1417,7 +1424,7 @@ fn collect_matches<S: StrDrive>(
         let li = iter.state.marks.last_index();
         out.push(MatchSnapshot {
             lastindex: if li >= 0 { li as i64 } else { -1 },
-            spans: flatten_spans(pat, &iter.state),
+            spans: do_flatten_marks(pat, &iter.state),
         });
     }
     out
@@ -1454,7 +1461,7 @@ fn stream_matches<S: StrDrive>(
         let li = iter.state.marks.last_index();
         let snap = MatchSnapshot {
             lastindex: if li >= 0 { li as i64 } else { -1 },
-            spans: flatten_spans(pat, &iter.state),
+            spans: do_flatten_marks(pat, &iter.state),
         };
         on_match(&snap)?;
         n += 1;
@@ -1614,33 +1621,29 @@ fn do_match(
     }
 }
 
-/// Flatten the engine marks into the span table `do_flatten_marks`
-/// (interp_sre.py) would produce, with group 0 (the whole match)
-/// prepended.  The table is sized by the pattern's `num_groups` (filled
-/// with `(-1, -1)` before copying the marks); the engine only
-/// materialises marks up to the last touched group.  Positions are
-/// character offsets for a `str` subject and byte offsets for a bytes-like
-/// subject — the sre-engine driver's units, which is the external index
-/// convention pyre exposes (PyPy stores byte positions internally and
-/// converts on exposure for utf8).
-fn flatten_spans(pat: PyObjectRef, state: &State) -> Vec<(i64, i64)> {
-    let start = state.start;
-    let end = state.cursor.position;
+/// `do_flatten_marks` (interp_sre.py): a flat list of integers, two per
+/// group, `-1` where the group did not match. Group 0 (the whole match) is
+/// prepended here. The engine only materialises marks up to the last touched
+/// group, and a group counts as matched only when both of its marks are set.
+/// Positions are character offsets for a `str` subject and byte offsets for
+/// a bytes-like subject, the units of the engine's driver.
+fn do_flatten_marks(pat: PyObjectRef, state: &State) -> Vec<i64> {
     let num_groups = unsafe { (*(pat as *const W_SRE_Pattern)).num_groups }.max(0) as usize;
-    let marked_groups = state.marks.raw().len() / 2;
-    let mut spans: Vec<(i64, i64)> = vec![(start as i64, end as i64)];
-    for gi in 0..num_groups {
-        if gi >= marked_groups {
-            spans.push((-1, -1));
-            continue;
+    let mut result = vec![-1i64; 2 * (num_groups + 1)];
+    result[0] = state.start as i64;
+    result[1] = state.cursor.position as i64;
+    let marks = state.marks.raw();
+    let mut gid = 0;
+    while gid < 2 * num_groups && gid + 1 < marks.len() {
+        if let Some(start) = marks[gid].into_option()
+            && let Some(end) = marks[gid + 1].into_option()
+        {
+            result[gid + 2] = start as i64;
+            result[gid + 3] = end as i64;
         }
-        let (gs, ge) = state.marks.get(gi);
-        spans.push(match (gs.into_option(), ge.into_option()) {
-            (Some(a), Some(b)) => (a as i64, b as i64),
-            _ => (-1, -1),
-        });
+        gid += 2;
     }
-    spans
+    result
 }
 
 /// Build the W_SRE_Match for a successful engine run — the
@@ -1663,7 +1666,7 @@ fn make_match(
             -1
         }
     };
-    let spans = flatten_spans(pat, state);
+    let spans = do_flatten_marks(pat, state);
     w_sre_match_new(pat, string, w_buffer, pos, endpos, lastindex, &spans)
 }
 
@@ -1793,14 +1796,13 @@ fn sre_pattern_findall(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyErr
         // from `results`, the slots can drop. A function-wide pin of every
         // match is O(matches × groups) and is not `findall_w`.
         let _match_roots = pyre_object::gc_roots::push_roots();
-        let spans = &snap.spans;
         let w_item = if num_groups == 0 {
-            RootedObject::pin(slice_subject(subject_now(), spans[0], w_empty.get()))
+            RootedObject::pin(slice_subject(subject_now(), snap.span(0), w_empty.get()))
         } else if num_groups == 1 {
-            RootedObject::pin(slice_subject(subject_now(), spans[1], w_empty.get()))
+            RootedObject::pin(slice_subject(subject_now(), snap.span(1), w_empty.get()))
         } else {
             let grps: Vec<RootedObject> = (1..=num_groups)
-                .map(|g| RootedObject::pin(slice_subject(subject_now(), spans[g], w_empty.get())))
+                .map(|g| RootedObject::pin(slice_subject(subject_now(), snap.span(g), w_empty.get())))
                 .collect();
             RootedObject::pin(w_tuple_new(grps.iter().map(|grp| grp.get()).collect()))
         };
@@ -2126,7 +2128,7 @@ fn subx(args: &[PyObjectRef]) -> Result<(PyObjectRef, i64), crate::PyError> {
         if use_join && sublist.is_none() {
             sublist = Some(RootedObject::pin(w_list_new_empty()));
         }
-        let (mstart, mend) = snap.spans[0];
+        let (mstart, mend) = snap.span(0);
         match kind {
             SubxFilter::JoinLiteral => {
                 if let Some(sublist) = sublist {
@@ -2345,13 +2347,13 @@ fn sre_pattern_split(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError
     // a negative cap performs no splits; matching streams so `maxsplit` bounds
     // the scan rather than discarding already-found matches.
     let on_match = |snap: &MatchSnapshot| -> Result<(), crate::PyError> {
-        let (mstart, mend) = snap.spans[0];
+        let (mstart, mend) = snap.span(0);
         // interp_sre.py:393 — the slice preceding this match.
         append_slice((last, mstart), w_empty.get());
         // interp_sre.py split_w — interleave each group's capture; an
         // unmatched group span `(-1, -1)` becomes None via slice_subject.
         for g in 1..=num_groups {
-            append_slice(snap.spans[g], w_none());
+            append_slice(snap.span(g), w_none());
         }
         last = mend;
         Ok(())

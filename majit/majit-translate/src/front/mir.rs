@@ -1883,7 +1883,8 @@ fn pointer_wrapper_spelling_prefixes<'l>(
 /// `descr.py` `get_type_flag`), a one-word-item `Vec` is the
 /// `RustVecRepr` header pointer that `project_rust_vec` accepts, and a
 /// tombstoned leaf is the qualified identity (`bookkeeper.py`
-/// `Bookkeeper.getdesc`). A field that mentions no type variable renders
+/// `Bookkeeper.getdesc`). A reference field that mentions no type variable
+/// is the same pointer row. Any other field that mentions none renders
 /// unchanged (`FunctionDesc.specialize` only rebinds the specialized
 /// arguments). Empty `subst` also renders the declared type unchanged.
 pub(in crate::front::mir) fn substitute_field_type(
@@ -1924,6 +1925,18 @@ pub(in crate::front::mir) fn substitute_field_type(
         let substituted = crate::front::clause_spec::subst_tyref(ty, llbc, subst, &[]);
         return annotation_struct_field_type(
             &substituted,
+            llbc,
+            gc_struct_ids,
+            raw_alloc_flavor_structs,
+            tombstoned,
+            None,
+        );
+    }
+    // `tyref_to_ast_string` peels the reference: `&[u32]` would read as the
+    // list `[u32]`.
+    if tyref_reference_layout_string_with(ty, llbc, tombstoned).is_some() {
+        return annotation_struct_field_type(
+            ty,
             llbc,
             gc_struct_ids,
             raw_alloc_flavor_structs,

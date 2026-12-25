@@ -28657,6 +28657,34 @@ fn substitute_field_type_generic_holder_vec_u64_is_header_pointer() {
     assert_ne!(fixed, "isize");
 }
 
+/// Generic `Request<S>` field `codes: &[u32]`, which mentions no type
+/// variable. The row is the annotation row of the same field in a
+/// non-generic struct: a data word and a length word, not a list.
+#[test]
+fn substitute_field_type_concrete_shared_slice_keeps_reference() {
+    let u32_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
+    let llbc = llbc_with_types("fixture", vec![], vec![]);
+    let field_ty =
+        TyRef::Other(option_shared_ref(serde_json::json!({"Slice": [u32_ty, null]})).into());
+    let gc = std::collections::HashSet::<majit_ir::descr::StructId>::new();
+    let raw = std::collections::HashSet::<String>::new();
+    let tomb = super::no_tombstoned_leaves();
+    let args = vec!["u32".to_string()];
+    for subst in [vec![], vec![u32_ty]] {
+        let spelled =
+            super::super::substitute_field_type(&field_ty, &args, &subst, &llbc, &gc, &raw, tomb);
+        assert_eq!(
+            spelled,
+            super::super::annotation_struct_field_type(&field_ty, &llbc, &gc, &raw, tomb, None)
+        );
+        assert_eq!(
+            crate::fat_ptr_layout::spelling_slice_repr(&spelled),
+            Some(crate::fat_ptr_layout::SliceRepr::AddressPair),
+            "{spelled}"
+        );
+    }
+}
+
 /// Generic `enum Outer<T> { Fixed(E), Other(T) }` with fieldless
 /// `enum E { A, B }`. `Fixed(E)` mentions no type variable, so the
 /// payload row is `tyref_to_ast_string` of `E` (`unaryop.py`

@@ -8112,6 +8112,25 @@ fn f1_index_of_u32_field_is_data_and_len() {
         "Tuple<&[u32], u32> from slice::index of a field is FatData/FatLen; graph={}",
         graph.dump()
     );
+    // The field's data word is an address: it becomes the array pointer for
+    // `direct_ptradd` and an address again before it is stored.
+    let leafs = window_call_leafs(&graph);
+    let order: Vec<&str> = leafs
+        .iter()
+        .map(String::as_str)
+        .filter(|leaf| {
+            matches!(
+                *leaf,
+                "cast" | "direct_ptradd" | "cast_ptr_to_int" | "r_uint"
+            )
+        })
+        .collect();
+    assert_eq!(
+        order,
+        ["cast", "direct_ptradd", "cast_ptr_to_int", "r_uint"],
+        "graph={}",
+        graph.dump()
+    );
 }
 
 /// A Call dest whose callee returns leftover `&[u32]` threads `{data, len}`
@@ -23496,12 +23515,10 @@ fn assert_one_word_getitem_wraps_fresh_instance(
     assert!(
         ops.iter().any(|op| matches!(
             &op.kind,
-            OpKind::Call {
-                target: CallTarget::SyntheticTransparentCtor { .. },
-                ..
-            }
+            OpKind::New { owner, .. }
+                if majit_ir::descr::strip_instantiation_suffix(owner) == "CopyStruct"
         )),
-        "must construct a fresh instance; ops={ops:?}"
+        "must allocate a fresh instance of the item struct; ops={ops:?}"
     );
     assert!(
         ops.iter().any(|op| matches!(
@@ -28691,6 +28708,126 @@ fn closure_args_call_once_gc_mut_ref_fixture() -> Llbc {
     });
     Llbc::from_slice(file.to_string().as_bytes())
         .expect("closure Args call_once &mut PyError fixture Llbc parses")
+}
+
+/// A closure inside a generic function has one env class per instantiation
+/// of that function. The direct call of its body carries the env's type
+/// arguments, so each env class calls its own `FunctionDesc.cachedgraph`.
+#[test]
+fn closure_call_of_two_env_instantiations_names_two_graphs() {
+    let u8_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U8"}}});
+    let env_t = named_adt(0, vec![holder_type_var()]);
+    let env_i64 = named_adt(0, vec![i64_ty()]);
+    let env_u8 = named_adt(0, vec![u8_ty.clone()]);
+    let mut env_decl = type_decl_struct(
+        0,
+        &["fixture", "Env"],
+        vec![struct_field_json("value", holder_type_var())],
+    );
+    env_decl["src"] = serde_json::json!({"Closure": {"info": {
+        "kind": "FnOnce",
+        "closure_body": {"id": 1, "generics": {
+            "regions": [], "types": [holder_type_var()], "const_generics": [], "trait_refs": []
+        }},
+        "fn_mut_impl": null,
+        "fn_once_impl": null,
+        "fn_impl": null
+    }}});
+    let call_once = |env: &serde_json::Value, arg: u64, target: u64| {
+        let mut call = interior_call(
+            1,
+            vec![serde_json::json!({"Move": interior_place(arg, env)})],
+            interior_place(0, &i64_ty()),
+            target,
+            3,
+        );
+        call["kind"]["Call"]["call"]["func"]["Regular"]["kind"] = serde_json::json!({"Trait": [
+            {"kind": "Unknown", "trait_decl_ref": {"skip_binder": {"id": 0}}},
+            0
+        ]});
+        call
+    };
+    let caller = interior_caller(
+        "call_both",
+        2,
+        vec![env_i64.clone(), env_u8.clone()],
+        i64_ty(),
+        vec![
+            interior_local(0, None, &i64_ty()),
+            interior_local(1, Some("a"), &env_i64),
+            interior_local(2, Some("b"), &env_u8),
+        ],
+        vec![
+            interior_bb(vec![], call_once(&env_i64, 1, 1)),
+            interior_bb(vec![], call_once(&env_u8, 2, 2)),
+            interior_bb(vec![], interior_return()),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    );
+    let mut body = interior_fun(
+        1,
+        "closure_body",
+        1,
+        vec![env_t.clone()],
+        i64_ty(),
+        vec![
+            interior_local(0, None, &i64_ty()),
+            interior_local(1, Some("env"), &env_t),
+        ],
+        vec![interior_bb(
+            vec![interior_assign(
+                interior_place(0, &i64_ty()),
+                serde_json::json!({
+                    "Use": [{"Const": [{"Integer": {"Signed": ["I64", "1"]}}, i64_ty()]}, "No"]
+                }),
+            )],
+            interior_return(),
+        )],
+    );
+    body["generics"] = serde_json::json!({
+        "regions": [],
+        "types": [{"index": 0, "name": "T"}],
+        "const_generics": [],
+        "trait_clauses": []
+    });
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [env_decl],
+            "fun_decls": [caller, body],
+            "global_decls": [],
+            "trait_decls": [{
+                "def_id": 0,
+                "item_meta": fixture_item_meta(ident_path(&["core", "ops", "function", "FnOnce"])),
+                "methods": [{"skip_binder": {"name": "call_once"}}]
+            }],
+            "trait_impls": [],
+            "assoc_item_names": [{"types": [], "methods": ["call_once"], "consts": []}]
+        }
+    });
+    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
+    with_crate_lowering(&llbc, |lowering| {
+        let function = lowering
+            .lower_decl(llbc.fn_by_id(0).expect("caller"), None, None)
+            .expect("lower both closure calls");
+        let mut requests = Vec::new();
+        while let Some(req) = lowering.pop_spec() {
+            if req.fn_id == 1 {
+                requests.push((req.types, req.leaf));
+            }
+        }
+        let types: Vec<_> = requests.iter().map(|(types, _)| types.clone()).collect();
+        assert_eq!(types, vec![vec![i64_ty()], vec![u8_ty.clone()]]);
+        let body = llbc.fn_by_id(1).expect("closure body");
+        let expected: Vec<_> = requests
+            .iter()
+            .map(|(_, leaf)| super::spec_segments(&llbc, body, leaf))
+            .collect();
+        assert_ne!(expected[0], expected[1]);
+        assert_eq!(call_paths(&graph_ops(function.graph())), expected);
+    });
 }
 
 fn is_call_once_target(target: &CallTarget) -> bool {

@@ -112,7 +112,7 @@ pub fn w_sre_match_new(
     pos: i64,
     endpos: i64,
     lastindex: i64,
-    spans: &[(i64, i64)],
+    spans: &[i64],
 ) -> PyObjectRef {
     // `gct_fv_gc_malloc` bracket pattern (`framework.py`).
     let _roots = crate::gc_roots::push_roots();
@@ -126,7 +126,7 @@ pub fn w_sre_match_new(
     // W_SRE_Match.__init__ / do_flatten_marks: a refused span table is not filled.
     let flatten_cache = unsafe {
         crate::object_array::alloc_typed_items_block_nursery(
-            spans.len() * 2,
+            spans.len(),
             crate::object_array::gc_int_array_gc_type_id(),
         )
     };
@@ -135,9 +135,10 @@ pub fn w_sre_match_new(
     }
     unsafe {
         let items = crate::object_array::typed_items_block_items_base(flatten_cache) as *mut i64;
-        for (group, &(start, end)) in spans.iter().enumerate() {
-            items.add(group * 2).write(start);
-            items.add(group * 2 + 1).write(end);
+        let mut gid = 0;
+        while gid < spans.len() {
+            items.add(gid).write(spans[gid]);
+            gid += 1;
         }
     }
     let flatten_cache_slot = crate::gc_roots::shadow_stack_len();
@@ -154,7 +155,7 @@ pub fn w_sre_match_new(
         endpos,
         lastindex,
         flatten_cache: crate::gc_roots::shadow_stack_get(flatten_cache_slot),
-        spans_len: spans.len(),
+        spans_len: spans.len() / 2,
     })
 }
 
