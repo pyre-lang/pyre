@@ -8913,6 +8913,38 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "majit_metainterp::cast_float_to_uint",
         majit_metainterp::blackhole::cast_float_to_uint,
     );
+    // `support.py` helpers of `rewrite_op_cast_int_to_longlong` and its
+    // siblings, called where `Signed` is 32 bits wide.
+    cpa1!(
+        &mut entries,
+        "majit_metainterp::jitcode::support::_ll_1_llong_from_int",
+        "_ll_1_llong_from_int",
+        majit_metainterp::jitcode::support::_ll_1_llong_from_int,
+    );
+    cpa1!(
+        &mut entries,
+        "majit_metainterp::jitcode::support::_ll_1_ullong_from_int",
+        "_ll_1_ullong_from_int",
+        majit_metainterp::jitcode::support::_ll_1_ullong_from_int,
+    );
+    cpa1!(
+        &mut entries,
+        "majit_metainterp::jitcode::support::_ll_1_llong_from_uint",
+        "_ll_1_llong_from_uint",
+        majit_metainterp::jitcode::support::_ll_1_llong_from_uint,
+    );
+    cpa1!(
+        &mut entries,
+        "majit_metainterp::jitcode::support::_ll_1_ullong_from_uint",
+        "_ll_1_ullong_from_uint",
+        majit_metainterp::jitcode::support::_ll_1_ullong_from_uint,
+    );
+    cpa1!(
+        &mut entries,
+        "majit_metainterp::jitcode::support::_ll_1_llong_to_int",
+        "_ll_1_llong_to_int",
+        majit_metainterp::jitcode::support::_ll_1_llong_to_int,
+    );
     // `support.py _ll_1_threadlocalref_get` residual-call target
     // emitted by `rewrite_op_threadlocalref_get`.
     pa1!(
@@ -14731,6 +14763,22 @@ mod tests {
             expected
         );
         assert_eq!(bindings["pyre_interpreter::may_ignore_finalizer"], expected);
+    }
+
+    /// `setup_extra_builtin` refuses a longlong cast whose helper has no
+    /// binding under its canonical name.
+    #[test]
+    fn jit_trace_fnaddrs_covers_longlong_cast_helpers() {
+        let bindings: HashMap<&'static str, i64> = jit_trace_fnaddrs().into_iter().collect();
+        for name in [
+            "_ll_1_llong_from_int",
+            "_ll_1_ullong_from_int",
+            "_ll_1_llong_from_uint",
+            "_ll_1_ullong_from_uint",
+            "_ll_1_llong_to_int",
+        ] {
+            assert!(bindings.get(name).is_some_and(|addr| *addr != 0), "{name}");
+        }
     }
 
     /// `jtransform.py rewrite_op_gc_identityhash` / `rewrite_op_gc_id`

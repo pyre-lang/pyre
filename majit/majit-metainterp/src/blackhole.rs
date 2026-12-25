@@ -8797,47 +8797,6 @@ mod tests {
             );
         }
     }
-
-    // ── `support.py _ll_2_int_floordiv` / `_ll_2_int_mod`
-    //    C-truncating helper parity tests ─────────────────────────────
-
-    #[test]
-    fn _ll_2_int_floordiv_truncates_toward_zero_for_mixed_signs() {
-        let _test_gil = crate::test_gil();
-        // `(-7).wrapping_div(3) == -2` (C truncation toward zero), whereas
-        // Python-floor `ll_int_py_div(-7, 3) == -3`.
-        assert_eq!(super::_ll_2_int_floordiv(-7, 3), -2);
-        assert_eq!(super::_ll_2_int_floordiv(7, -3), -2);
-        assert_eq!(super::_ll_2_int_floordiv(-7, -3), 2);
-        assert_eq!(super::ll_int_py_div(-7, 3), -3);
-    }
-
-    #[test]
-    fn _ll_2_int_floordiv_matches_division_for_aligned_signs() {
-        let _test_gil = crate::test_gil();
-        assert_eq!(super::_ll_2_int_floordiv(7, 3), 2);
-        assert_eq!(super::_ll_2_int_floordiv(9, 3), 3);
-        assert_eq!(super::_ll_2_int_floordiv(-9, -3), 3);
-    }
-
-    #[test]
-    fn _ll_2_int_mod_truncates_toward_zero_for_mixed_signs() {
-        let _test_gil = crate::test_gil();
-        // `(-7).wrapping_rem(3) == -1` (C truncation toward zero),
-        // whereas Python-floor `ll_int_py_mod(-7, 3) == 2`.
-        assert_eq!(super::_ll_2_int_mod(-7, 3), -1);
-        assert_eq!(super::_ll_2_int_mod(7, -3), 1);
-        assert_eq!(super::_ll_2_int_mod(-7, -3), -1);
-        assert_eq!(super::ll_int_py_mod(-7, 3), 2);
-    }
-
-    #[test]
-    fn _ll_2_int_mod_matches_remainder_for_aligned_signs() {
-        let _test_gil = crate::test_gil();
-        assert_eq!(super::_ll_2_int_mod(7, 3), 1);
-        assert_eq!(super::_ll_2_int_mod(9, 3), 0);
-        assert_eq!(super::_ll_2_int_mod(-9, -3), 0);
-    }
 }
 
 // Blackhole operation handlers (`blackhole.py:452+`)
@@ -9054,37 +9013,6 @@ pub extern "C" fn ll_uint_py_mod(a: i64, b: i64) -> i64 {
     ((a as u64) % (b as u64)) as i64
 }
 
-/// RPython `support.py _ll_2_int_floordiv`: C-truncating
-/// floor-division helper.  The upstream comment calls it "the reverse
-/// of `rpython.rtyper.rint.ll_int_py_div()`" — i.e. given an input
-/// pair `(x, y)` it returns the C-style truncated quotient
-/// (rounds toward zero), which is the no-branch reverse of
-/// [`ll_int_py_div`]'s Python-floor output.  The RPython body achieves
-/// this by starting from Python-floor `x // y` (the source-level `//`
-/// is floor in Python 2 / RPython) and adding `((x ^ y) >> 63 &
-/// (r * y != x))` to flip negative-with-remainder cases back to
-/// truncation.  In Rust, `i64.wrapping_div` is natively C-truncating,
-/// so the helper reduces to a direct call.
-///
-/// The single-segment oopspec name registered with this helper is
-/// `int_floordiv` (no `int.py_div` oopspec stamping — that route goes
-/// through [`ll_int_py_div`] which carries `@jit.oopspec("int.py_div")`
-/// upstream).  Pyre's `jtransform.rs` BinOp{floordiv, Int} arm
-/// rewrites to a `CallResidual` to this helper without an
-/// `OS_INT_PY_DIV` markup, matching `jtransform.py rewrite_op_int_floordiv = _do_builtin_call` route (a).
-///
-/// `extern "C"`: residual-call ABI parity — see [`ll_int_py_div`].
-pub extern "C" fn _ll_2_int_floordiv(x: i64, y: i64) -> i64 {
-    x.wrapping_div(y)
-}
-
-/// RPython `support.py _ll_2_int_mod`: C-truncating remainder
-/// helper.  See [`_ll_2_int_floordiv`] for the no-branch-reverse
-/// rationale.  In Rust, `i64.wrapping_rem` is natively C-truncating.
-pub extern "C" fn _ll_2_int_mod(x: i64, y: i64) -> i64 {
-    x.wrapping_rem(y)
-}
-
 /// RPython `support.py _ll_1_cast_uint_to_float(x)` —
 /// `r_uint(x)`-domain `float(x)` (matching `op_cast_uint_to_float`
 /// at `opimpl.py`).  `_do_builtin_call` re-routes
@@ -9094,13 +9022,6 @@ pub extern "C" fn _ll_2_int_mod(x: i64, y: i64) -> i64 {
 /// rounding so the runtime path agrees with const-fold.
 pub fn cast_uint_to_float(x: i64) -> f64 {
     (x as u64) as f64
-}
-
-/// Residual-call ABI for [`cast_uint_to_float`]. `jtransform.py`
-/// `rewrite_op_cast_uint_to_float = _do_builtin_call` residual-calls
-/// `support.py _ll_1_cast_uint_to_float`.
-pub extern "C" fn _ll_1_cast_uint_to_float(x: i64) -> f64 {
-    cast_uint_to_float(x)
 }
 
 /// `support.py _ll_1_threadlocalref_get(TP, offset)`.
@@ -9115,12 +9036,6 @@ pub fn threadlocalref_get(offset: i64) -> i64 {
 /// `rewrite_op_threadlocalref_store`; the store is a plain residual call.
 pub fn threadlocalref_store(offset: i64, value: i64) {
     majit_rlib::rthread::threadlocalref_store_int(offset as usize, value);
-}
-
-/// Residual-call ABI for [`cast_float_to_uint`]. `jtransform.py`
-/// `rewrite_op_cast_float_to_uint = _do_builtin_call`.
-pub extern "C" fn _ll_1_cast_float_to_uint(f: f64) -> i64 {
-    cast_float_to_uint(f)
 }
 
 /// RPython `support.py:274 _ll_1_cast_float_to_uint(f)` —

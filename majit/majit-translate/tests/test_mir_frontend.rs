@@ -2770,7 +2770,8 @@ fn mem_replace_through_box_deref_names_enum_fields() {
     use majit_ir::value::Type;
     use majit_translate::CallPath;
     use majit_translate::call::{AnalysisCache, CallControl};
-    use majit_translate::model::{CallTarget, OpKind, SpaceOperation, ValueType};
+    use majit_translate::flowspace::model::Variable;
+    use majit_translate::model::{CallTarget, OpKind, SpaceOperation, ValueType, call_args};
 
     let llbc = load_corpus();
     let program = build_semantic_program_from_llbc(llbc).expect("builder");
@@ -2810,14 +2811,6 @@ fn mem_replace_through_box_deref_names_enum_fields() {
         cc.register_function_graph(path.clone(), func.graph().clone());
         cc.add_candidate_graph(path);
         let mut cache = AnalysisCache::default();
-        let op = SpaceOperation {
-            result: None,
-            kind: OpKind::Call {
-                target: CallTarget::function_path([name]),
-                args: Vec::new(),
-                result_ty: ValueType::Void,
-            },
-        };
         // `getcalldescr` compares these actual kinds with `FUNC.ARGS`.
         // `index: usize` is `int` (`getkind`); the pointer args stay `ref`.
         let start = func.graph().block(func.graph().startblock);
@@ -2841,6 +2834,14 @@ fn mem_replace_through_box_deref_names_enum_fields() {
                 }
             })
             .collect();
+        let op = SpaceOperation {
+            result: None,
+            kind: OpKind::Call {
+                target: CallTarget::function_path([name]),
+                args: call_args(arg_types.iter().map(|_| Variable::default())),
+                result_ty: ValueType::Void,
+            },
+        };
         let descriptor = cc.getcalldescr(
             &op,
             arg_types,

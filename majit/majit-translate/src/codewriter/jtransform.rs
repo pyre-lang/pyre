@@ -4179,60 +4179,6 @@ fn llong_cast_oopspec(opname: &str) -> Option<(&'static str, OopSpecIndex)> {
     })
 }
 
-/// The elidable residual call [`llong_cast_oopspec`] names. The longlong side
-/// is in the float bank.
-pub(crate) fn llong_cast_call(
-    graph: &mut FunctionGraph,
-    opname: &str,
-    operand: &crate::flowspace::model::Variable,
-    result: &crate::flowspace::model::Variable,
-) -> Vec<SpaceOperation> {
-    use majit_ir::value::Type;
-
-    let (helper, oopspec) =
-        llong_cast_oopspec(opname).unwrap_or_else(|| panic!("{opname} is not a longlong cast"));
-    let narrowing = oopspec == OopSpecIndex::LlongToInt;
-    let (arg_type, result_type, result_kind) = if narrowing {
-        (Type::Float, Type::Int, 'i')
-    } else {
-        (Type::Int, Type::Float, 'f')
-    };
-    let (args_i, args_f) = if narrowing {
-        (Vec::new(), vec![operand.clone()])
-    } else {
-        (vec![operand.clone()], Vec::new())
-    };
-    let target = CallTarget::function_path([helper]);
-    let funcptr =
-        graph.alloc_value_var_with_type(crate::codewriter::type_state::ConcreteType::Signed);
-    vec![
-        SpaceOperation {
-            result: Some(funcptr.clone()),
-            kind: OpKind::ConstFnAddr {
-                value: crate::call::symbolic_fnaddr_for_target(&target),
-                path: crate::call::symbolic_fnaddr_path_for_target(&target),
-                symbolic: true,
-            },
-        },
-        SpaceOperation {
-            result: Some(result.clone()),
-            kind: OpKind::CallResidual {
-                funcptr: crate::model::CallFuncPtr::Value(funcptr),
-                descriptor: CallDescriptor::from_signature(
-                    &[arg_type],
-                    result_type,
-                    EffectInfo::new(ExtraEffect::ElidableCannotRaise, oopspec),
-                ),
-                args_i,
-                args_r: Vec::new(),
-                args_f,
-                result_kind,
-                indirect_targets: None,
-            },
-        },
-    ]
-}
-
 impl<'a> Transformer<'a> {
     /// `jtransform.py Transformer.get_vinfo(v_virtualizable)`.
     ///
@@ -5955,6 +5901,53 @@ impl<'a> Transformer<'a> {
         }
     }
 
+    /// `jtransform.py rewrite_op_cast_int_to_longlong` and its siblings:
+    /// `prepare_builtin_call`, then `_handle_oopspec_call` with
+    /// `EF_ELIDABLE_CANNOT_RAISE`.
+    fn rewrite_op_llong_cast(
+        &mut self,
+        op: &SpaceOperation,
+        opname: &str,
+        operand: &crate::flowspace::model::Variable,
+        graph_name: &str,
+        graph: &mut FunctionGraph,
+    ) -> RewriteResult {
+        let (oopspec_name, oopspecindex) =
+            llong_cast_oopspec(opname).unwrap_or_else(|| panic!("{opname} is not a longlong cast"));
+        let args = [LinkArg::Value(operand.clone())];
+        // The host binds the unspecialized leaf; `builtin_func_for_spec`
+        // looks up the one labelled with the operand's lltype.
+        let helper_leaf = format!("_ll_1_{oopspec_name}");
+        let specialized_leaf = crate::codewriter::strfind::specialized_helper_leaf(
+            &helper_leaf,
+            &link_args_lltypes(&args, oopspec_name),
+        );
+        if let Some(cc) = self.callcontrol.as_mut() {
+            cc.alias_function_fnaddr(
+                crate::parse::CallPath::from_segments([specialized_leaf.as_str()]),
+                &crate::parse::CallPath::from_segments([helper_leaf.as_str()]),
+            );
+        }
+        let op1 = self.prepare_builtin_call(op, oopspec_name, &args, None, None);
+        let OpKind::Call {
+            target, result_ty, ..
+        } = &op1.kind
+        else {
+            unreachable!("prepare_builtin_call emits direct_call")
+        };
+        self._handle_oopspec_call(
+            graph,
+            &op1,
+            target,
+            std::slice::from_ref(operand),
+            result_ty,
+            graph_name,
+            oopspecindex,
+            Some(ExtraEffect::ElidableCannotRaise),
+            None,
+        )
+    }
+
     /// `jtransform.py Transformer._do_builtin_call`.
     ///
     /// `rewrite_op_gc_identityhash` / `rewrite_op_gc_id` alias this.
@@ -7244,8 +7237,7 @@ impl<'a> Transformer<'a> {
             } if crate::codewriter::longlong::supports_longlong()
                 && llong_cast_oopspec(unop_name).is_some() =>
             {
-                let result = op.result.as_ref().expect("a longlong cast has a result");
-                RewriteResult::Replace(llong_cast_call(graph, unop_name, operand, result))
+                self.rewrite_op_llong_cast(op, unop_name, operand, graph_name, graph)
             }
             // `Transformer.rewrite_op_cast_primitive` delegates to
             // `rewrite_op_force_cast`.
@@ -15890,7 +15882,7 @@ impl<'a> Transformer<'a> {
                         .filter(|(_, _, is_override)| *is_override)
                         .map(|(info, _, _)| info.extraeffect);
                     let mut descriptor = cc_ref.getcalldescr(
-                        op,
+                        &call_with_args(op, &call_args),
                         non_void_args,
                         result_ir_type,
                         OopSpecIndex::None,
@@ -16190,7 +16182,7 @@ impl<'a> Transformer<'a> {
         let descriptor = {
             let cc_ref: &crate::call::CallControl = self.callcontrol.as_deref().unwrap();
             cc_ref.getcalldescr(
-                op,
+                &call_with_args(op, args),
                 non_void_args,
                 result_ir_type,
                 oopspecindex,
@@ -19336,7 +19328,7 @@ impl<'a> Transformer<'a> {
         let descriptor = {
             let cc_ref: &crate::call::CallControl = self.callcontrol.as_deref().unwrap();
             cc_ref.getcalldescr(
-                op,
+                &call_with_args(op, args),
                 non_void_args,
                 result_ir_type,
                 oopspecindex,
@@ -19918,7 +19910,7 @@ impl<'a> Transformer<'a> {
         let descriptor = {
             let cc_ref: &crate::call::CallControl = self.callcontrol.as_deref().unwrap();
             cc_ref.getcalldescr(
-                op,
+                &call_with_args(op, func_args),
                 non_void_args,
                 result_ir_type,
                 OopSpecIndex::None,
@@ -20453,7 +20445,7 @@ impl<'a> Transformer<'a> {
             .as_mut()
             .expect("rewrite_op_indirect_call requires &mut CallControl");
         let descriptor = cc_mut.getcalldescr(
-            op,
+            &call_with_args(op, args),
             non_void_args,
             result_ir_type,
             OopSpecIndex::None,
@@ -21114,6 +21106,22 @@ fn shadow_stack_copy_target(
         "gc_roots",
         "shadow_stack_copy_range",
     ]))
+}
+
+/// The call `op` with the operands it passes after `FUNC.ARGS` dropped or
+/// converted some of them. `call.py getcalldescr` reads `NON_VOID_ARGS` out
+/// of the operation.
+fn call_with_args(
+    op: &SpaceOperation,
+    passed: &[crate::flowspace::model::Variable],
+) -> SpaceOperation {
+    let mut op = op.clone();
+    match &mut op.kind {
+        OpKind::Call { args, .. } => *args = crate::model::call_args(passed.iter().cloned()),
+        OpKind::IndirectCall { args, .. } => *args = passed.to_vec(),
+        other => panic!("call_with_args on non-call op: {other:?}"),
+    }
+    op
 }
 
 /// Resolve the IR types of call arguments, skipping Void.
@@ -55109,38 +55117,81 @@ mod tests {
     }
 
     #[test]
-    fn a_thirty_two_bit_longlong_cast_is_an_elidable_call() {
-        for (opname, oopspec, narrowing) in [
-            ("cast_int_to_longlong", OopSpecIndex::LlongFromInt, false),
-            ("cast_int_to_ulonglong", OopSpecIndex::LlongFromInt, false),
-            ("cast_uint_to_longlong", OopSpecIndex::LlongFromUint, false),
-            ("cast_uint_to_ulonglong", OopSpecIndex::LlongFromUint, false),
-            ("truncate_longlong_to_int", OopSpecIndex::LlongToInt, true),
-        ] {
+    fn a_longlong_cast_calls_its_registered_support_function() {
+        use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+        for (index, (opname, helper, oopspec)) in [
+            (
+                "cast_int_to_longlong",
+                "_ll_1_llong_from_int",
+                OopSpecIndex::LlongFromInt,
+            ),
+            (
+                "cast_int_to_ulonglong",
+                "_ll_1_ullong_from_int",
+                OopSpecIndex::LlongFromInt,
+            ),
+            (
+                "cast_uint_to_longlong",
+                "_ll_1_llong_from_uint",
+                OopSpecIndex::LlongFromUint,
+            ),
+            (
+                "cast_uint_to_ulonglong",
+                "_ll_1_ullong_from_uint",
+                OopSpecIndex::LlongFromUint,
+            ),
+            (
+                "truncate_longlong_to_int",
+                "_ll_1_llong_to_int",
+                OopSpecIndex::LlongToInt,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let fnaddr = 0x1000 + 0x10 * index as i64;
+            let mut cc = crate::call::CallControl::new();
+            cc.register_function_fnaddr(crate::parse::CallPath::from_segments([helper]), fnaddr);
             let mut graph = FunctionGraph::new(opname);
             let arg = graph.alloc_value_var();
             let result = graph.alloc_value_var();
-            let ops = llong_cast_call(&mut graph, opname, &arg, &result);
-            assert_eq!(ops.len(), 2);
-            assert_eq!(ops[1].result, Some(result));
-            let OpKind::CallResidual {
-                descriptor,
-                args_i,
-                args_f,
-                result_kind,
-                ..
-            } = &ops[1].kind
-            else {
+            for var in [&arg, &result] {
+                FunctionGraph::set_concretetype_of_inline(var, ConcreteType::Signed);
+                var.set_concretetype(Some(LowLevelType::Signed));
+            }
+            let op = SpaceOperation {
+                result: Some(result.clone()),
+                kind: OpKind::UnaryOp {
+                    op: opname.to_string(),
+                    operand: arg.clone(),
+                    result_ty: ValueType::Int,
+                },
+            };
+            let config = GraphTransformConfig::default();
+            let rewritten = Transformer::new(&config)
+                .with_callcontrol(&mut cc)
+                .rewrite_op_llong_cast(&op, opname, &arg, opname, &mut graph);
+            let RewriteResult::Replace(ops) = rewritten else {
                 panic!("{opname}: expected a residual call");
+            };
+            let call = ops
+                .iter()
+                .find(|op| op.result.as_ref() == Some(&result))
+                .expect("the call keeps the cast's result");
+            let OpKind::CallResidual { descriptor, .. } = &call.kind else {
+                panic!("{opname}: expected a residual call, got {:?}", call.kind);
             };
             assert_eq!(descriptor.extra_info.oopspecindex, oopspec);
             assert_eq!(
                 descriptor.extra_info.extraeffect,
                 majit_ir::descr::ExtraEffect::ElidableCannotRaise
             );
-            let (int_args, float_args, kind) = if narrowing { (0, 1, 'i') } else { (1, 0, 'f') };
-            assert_eq!((args_i.len(), args_f.len()), (int_args, float_args));
-            assert_eq!(*result_kind, kind);
+            let (calldescr, func) = cc.callinfocollection.callinfo_for_oopspec(oopspec);
+            assert!(
+                calldescr.is_some(),
+                "{opname}: not in the callinfocollection"
+            );
+            assert_eq!(func, fnaddr as u64);
         }
     }
 

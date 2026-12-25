@@ -3238,7 +3238,11 @@ fn extraeffect_of(
         result: None,
         kind: OpKind::Call {
             target,
-            args: Vec::new(),
+            args: majit_translate::model::call_args(
+                arg_types
+                    .iter()
+                    .map(|_| majit_translate::flowspace::model::Variable::default()),
+            ),
             result_ty: majit_translate::model::ValueType::Int,
         },
     };

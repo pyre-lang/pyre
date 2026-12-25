@@ -17,7 +17,9 @@
 # the observables themselves; the last iteration's are printed.  `mixed`
 # changes its source after SWITCH iterations, so the guards on the exception
 # class fail once the loop is compiled.
+import errno
 import gc
+import os
 import sys
 
 N = 2400
@@ -217,4 +219,18 @@ def main():
     print('exc', sys.exc_info())
 
 
+def message_table():
+    # `os.strerror` answers from the table `OSError.strerror` was built from.
+    try:
+        open(MISSING)
+    except OSError as e:
+        print('strerror', os.strerror(e.errno) == e.strerror)
+    codes = (0, errno.ENOSPC, errno.ENOTEMPTY, errno.ENAMETOOLONG, errno.ERANGE)
+    print('named', [os.strerror(c).startswith('Unknown error') for c in codes])
+    # `pypy3` has no `EX_*` codes on Windows.
+    has_codes = sys.platform == 'win32' or os.EX_OK == 0
+    print('posix', os.error is OSError, has_codes)
+
+
 main()
+message_table()

@@ -16,6 +16,7 @@
 # all go out in one `sendall` before the client reads anything.  Nothing is
 # left to timing.
 
+import gc
 import os
 import socket
 import ssl
@@ -92,7 +93,17 @@ def run(use_msg_callback):
             # A message callback takes the read off the pump that holds the
             # released region across the whole exchange and onto the path that
             # returns after every record; both stop at the same boundary.
-            ctx._msg_callback = lambda *args: None
+            # The callback collects, so the connection has to read its
+            # transport again after it: a collection moves the references that
+            # the connection holds.
+            versions = set()
+
+            def msg_callback(conn, direction, version, content, message, data):
+                gc.collect()
+                assert direction in ("read", "write"), direction
+                versions.add(int(version))
+
+            ctx._msg_callback = msg_callback
         raw = socket.create_connection(listener.getsockname())
         tls = ctx.wrap_socket(raw, server_hostname="localhost")
         try:
@@ -110,6 +121,8 @@ def run(use_msg_callback):
             got = plain.recv(len(TRAILING))
         finally:
             plain.close()
+        if use_msg_callback:
+            assert versions and versions <= {0x301, 0x303, 0x304}, versions
         assert got == TRAILING, (
             f"the bytes after close_notify came back as {got!r}; a read that "
             f"crossed the record boundary took them into the TLS stream"

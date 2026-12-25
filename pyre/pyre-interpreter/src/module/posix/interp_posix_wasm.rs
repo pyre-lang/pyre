@@ -10,7 +10,8 @@
 //! `_have_functions`, `stat` and `cpu_count` — plus `lstat`, `listdir`,
 //! `fspath`, `scandir`, the structseq types `posix` publishes on every
 //! platform (`stat_result`, `statvfs_result`, `times_result`, `uname_result`,
-//! `terminal_size`), and the three calls the stdlib reaches for
+//! `terminal_size`), `strerror` and the `<sysexits.h>` codes, which ask
+//! nothing of an operating system, and the three calls the stdlib reaches for
 //! that the embedder can still answer: `getcwd`, `getcwdb` and `urandom`.
 //! On top of that sits a descriptor half — `open`, `close`, `read`, `lseek`,
 //! `fstat` — over a table this module keeps itself.  The seam answers a whole
@@ -1966,6 +1967,27 @@ pub fn register_module(ns: PyObjectRef) -> Result<(), crate::PyError> {
             1,
         )
     );
+    crate::__pyre_put_new!(
+        ns_slot,
+        "strerror",
+        crate::make_builtin_function_with_arity(
+            "strerror",
+            |args| {
+                let code = crate::baseobjspace::c_int_w(args[0])?;
+                Ok(pyre_object::w_str_new_managed(
+                    &crate::PyError::clean_strerror(code),
+                ))
+            },
+            1,
+        )
+    );
+    for (name, value) in super::SYSEXITS {
+        crate::__pyre_put_new!(ns_slot, name, pyre_object::w_int_new(value));
+    }
+    // `app_posix.py`: `error = OSError`.
+    if let Some(os_error) = crate::builtins::lookup_exc_class("OSError") {
+        crate::__pyre_put_new!(ns_slot, "error", os_error);
+    }
     // ── the constants those entry points are called with ──
     let constants: &[(&str, i64)] = &[
         ("O_RDONLY", oflag::RDONLY),

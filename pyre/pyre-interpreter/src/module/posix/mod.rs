@@ -45,6 +45,29 @@ pub fn urandom(_args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
     Err(crate::PyError::os_error("urandom unavailable"))
 }
 
+/// `<sysexits.h>`.  The header is a verbatim descendant of the 4.3BSD one
+/// wherever it is carried, so the values are the same on every host that has
+/// it and the `libc` crate binds none of them.
+#[cfg(any(unix, all(target_arch = "wasm32", feature = "host_env")))]
+const SYSEXITS: [(&str, i64); 16] = [
+    ("EX_OK", 0),
+    ("EX_USAGE", 64),
+    ("EX_DATAERR", 65),
+    ("EX_NOINPUT", 66),
+    ("EX_NOUSER", 67),
+    ("EX_NOHOST", 68),
+    ("EX_UNAVAILABLE", 69),
+    ("EX_SOFTWARE", 70),
+    ("EX_OSERR", 71),
+    ("EX_OSFILE", 72),
+    ("EX_CANTCREAT", 73),
+    ("EX_IOERR", 74),
+    ("EX_TEMPFAIL", 75),
+    ("EX_PROTOCOL", 76),
+    ("EX_NOPERM", 77),
+    ("EX_CONFIG", 78),
+];
+
 /// `posix.stat_result` — a real structseq (tuple subclass) so `st[0]`,
 /// `len(st)`, iteration and `isinstance(st, tuple)` all work, matching
 /// `posixmodule.c` `stat_result_desc`.  The 10 sequence slots hold the

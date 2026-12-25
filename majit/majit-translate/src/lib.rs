@@ -12089,6 +12089,18 @@ mod harvested_funcobj_hints_tests {
         }
     }
 
+    /// [`direct_call_op`] that passes `nargs` operands.
+    fn direct_call_op_passing(target: CallTarget, nargs: usize) -> SpaceOperation {
+        let mut op = direct_call_op(target);
+        let OpKind::Call { args, .. } = &mut op.kind else {
+            unreachable!("direct_call_op builds a call")
+        };
+        *args = crate::model::call_args(
+            (0..nargs).map(|_| crate::flowspace::model::Variable::default()),
+        );
+        op
+    }
+
     /// `RBigInt::invert` is `@jit.elidable` (`rbigint.py`). Charon's
     /// crate-less duplicate marker must not set `_elidable_function_` on
     /// `descroperation::invert`, or `policy.py _reject_function` /
@@ -12197,7 +12209,7 @@ mod harvested_funcobj_hints_tests {
 
             let mut cache = AnalysisCache::default();
             let descriptor = cc.getcalldescr(
-                &direct_call_op(crate_qualified.clone()),
+                &direct_call_op_passing(crate_qualified.clone(), 2),
                 vec![Type::Ref, Type::Ref],
                 Type::Ref,
                 OopSpecIndex::None,
@@ -12229,7 +12241,7 @@ mod harvested_funcobj_hints_tests {
             );
             let mut cache = AnalysisCache::default();
             let descriptor = cc.getcalldescr(
-                &direct_call_op(trampoline),
+                &direct_call_op_passing(trampoline, 2),
                 vec![Type::Ref, Type::Ref],
                 Type::Ref,
                 OopSpecIndex::None,

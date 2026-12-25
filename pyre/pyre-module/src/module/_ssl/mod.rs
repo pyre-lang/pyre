@@ -9,6 +9,7 @@ use pyre_native::ssl::{
     PROTOCOL_TLS_SERVER, PROTOCOL_TLSV1, PROTOCOL_TLSV1_1, PROTOCOL_TLSV1_2, PROTOCOL_TLSV1_3,
 };
 use pyre_object::*;
+use std::cell::{Cell, UnsafeCell};
 
 /// `ssl.SSLContext` is an app-level subclass of this native type. That
 /// instance is `typedef.py` `_getusercls` (`MapdictStorageMixin`), allocated
@@ -101,25 +102,31 @@ impl RecordCursor {
 /// One TLS state machine plus its Python-owned transport endpoints.  Rustls
 /// remains opaque in `pyre-native`; these references preserve the same
 /// per-object ownership shape as PyPy's `W_SSLObject`.
+///
+/// The object does not move, but a collection forwards the references it
+/// holds, and a message or SNI callback can re-enter a method on it. The
+/// mutable fields are cells and every method takes `&self`, so a read after a
+/// call that can collect is a new load, as each `self.w_x` is upstream. Behind
+/// a plain reference the compiler may keep the word it loaded before the call.
 // `_ssl_exec` creates the immutable SSLSocket module heap type.
 #[pyre_interpreter::pyre_class("_ssl._SSLSocket", cpython_heaptype)]
 #[derive(Default)]
 pub struct W_SSLSocket {
-    pub backend: *mut pyre_native::ssl::TlsConnection,
-    pub context: PyObjectRef,
-    pub socket: PyObjectRef,
-    pub incoming: PyObjectRef,
-    pub outgoing: PyObjectRef,
-    pub owner: PyObjectRef,
-    pub server_hostname: PyObjectRef,
+    pub backend: Cell<*mut pyre_native::ssl::TlsConnection>,
+    pub context: Cell<PyObjectRef>,
+    pub socket: Cell<PyObjectRef>,
+    pub incoming: Cell<PyObjectRef>,
+    pub outgoing: Cell<PyObjectRef>,
+    pub owner: Cell<PyObjectRef>,
+    pub server_hostname: Cell<PyObjectRef>,
     pub server_side: bool,
-    pub shutdown_started: bool,
-    pub record: RecordCursor,
-    pub requested_session: *mut pyre_native::ssl::NativeSession,
+    pub shutdown_started: Cell<bool>,
+    pub record: UnsafeCell<RecordCursor>,
+    pub requested_session: Cell<*mut pyre_native::ssl::NativeSession>,
     /// `PySSLSocket.got_eof_error`: after the first `SSLEOFError`,
     /// `read` / `write` / `do_handshake` raise `SSLEOFError` again instead of
     /// a later generic protocol error.
-    pub got_eof_error: bool,
+    pub got_eof_error: Cell<bool>,
 }
 
 // `_ssl_exec` creates the immutable Certificate module heap type.
@@ -616,18 +623,26 @@ fn allocate_ssl_socket(
             ob_type: std::ptr::null(),
             w_class: std::ptr::null_mut(),
         },
-        backend,
-        context: { pyre_object::gc_roots::shadow_stack_get(first + CONTEXT_SLOT) },
-        socket: { pyre_object::gc_roots::shadow_stack_get(first + SOCKET_SLOT) },
-        incoming: { pyre_object::gc_roots::shadow_stack_get(first + INCOMING_SLOT) },
-        outgoing: { pyre_object::gc_roots::shadow_stack_get(first + OUTGOING_SLOT) },
-        owner: { pyre_object::gc_roots::shadow_stack_get(first + OWNER_SLOT) },
-        server_hostname: { pyre_object::gc_roots::shadow_stack_get(first + SERVER_HOSTNAME_SLOT) },
+        backend: Cell::new(backend),
+        context: Cell::new(pyre_object::gc_roots::shadow_stack_get(
+            first + CONTEXT_SLOT,
+        )),
+        socket: Cell::new(pyre_object::gc_roots::shadow_stack_get(first + SOCKET_SLOT)),
+        incoming: Cell::new(pyre_object::gc_roots::shadow_stack_get(
+            first + INCOMING_SLOT,
+        )),
+        outgoing: Cell::new(pyre_object::gc_roots::shadow_stack_get(
+            first + OUTGOING_SLOT,
+        )),
+        owner: Cell::new(pyre_object::gc_roots::shadow_stack_get(first + OWNER_SLOT)),
+        server_hostname: Cell::new(pyre_object::gc_roots::shadow_stack_get(
+            first + SERVER_HOSTNAME_SLOT,
+        )),
         server_side,
-        shutdown_started: false,
-        record: RecordCursor::default(),
-        requested_session,
-        got_eof_error: false,
+        shutdown_started: Cell::new(false),
+        record: UnsafeCell::new(RecordCursor::default()),
+        requested_session: Cell::new(requested_session),
+        got_eof_error: Cell::new(false),
     })
 }
 
@@ -1747,31 +1762,34 @@ mod ssl_socket_methods {
             && unsafe { pyre_interpreter::baseobjspace::isinstance_w(error.exc_object, class) }
     }
 
-    fn ensure_connection(socket: &mut W_SSLSocket) -> Result<(), pyre_interpreter::PyError> {
-        if !socket.backend.is_null() {
+    fn ensure_connection(socket: &W_SSLSocket) -> Result<(), pyre_interpreter::PyError> {
+        if !socket.backend.get().is_null() {
             return Ok(());
         }
-        let context =
-            W_SSLContext::from_obj(socket.context).expect("SSL socket owns a live SSLContext");
-        let hostname = if unsafe { is_none(socket.server_hostname) } {
+        let context = W_SSLContext::from_obj(socket.context.get())
+            .expect("SSL socket owns a live SSLContext");
+        let hostname = if unsafe { is_none(socket.server_hostname.get()) } {
             None
         } else {
-            Some(pyre_interpreter::baseobjspace::str_utf8_w(socket.server_hostname)?.to_string())
+            Some(
+                pyre_interpreter::baseobjspace::str_utf8_w(socket.server_hostname.get())?
+                    .to_string(),
+            )
         };
-        socket.backend = native_result(unsafe {
+        socket.backend.set(native_result(unsafe {
             pyre_native::ssl::connection_new(
                 context.backend,
                 socket.server_side,
                 hostname.as_deref(),
-                socket.requested_session,
+                socket.requested_session.get(),
             )
-        })?;
+        })?);
         Ok(())
     }
 
     fn transport_socket(socket: &W_SSLSocket) -> Result<PyObjectRef, pyre_interpreter::PyError> {
         let value =
-            unsafe { pyre_object::weakref::w_gc_weakref_box_or_strong_deref(socket.socket) };
+            unsafe { pyre_object::weakref::w_gc_weakref_box_or_strong_deref(socket.socket.get()) };
         if value.is_null() {
             Err(ssl_error("underlying socket has been collected"))
         } else {
@@ -1779,10 +1797,7 @@ mod ssl_socket_methods {
         }
     }
 
-    fn receive_tls(
-        socket: &mut W_SSLSocket,
-        data: &[u8],
-    ) -> Result<usize, pyre_interpreter::PyError> {
+    fn receive_tls(socket: &W_SSLSocket, data: &[u8]) -> Result<usize, pyre_interpreter::PyError> {
         // `PySSL_BEGIN_ALLOW_THREADS` around `SSL_read`: parsing the records
         // and verifying the peer's certificate is the expensive half of a
         // handshake, and it reads a buffer this module owns rather than
@@ -1791,7 +1806,7 @@ mod ssl_socket_methods {
         // and socket close included — inside the client thread's own `send`.
         let outcome = {
             let _blocked = pyre_interpreter::module::thread::before_external_block();
-            unsafe { pyre_native::ssl::connection_receive_tls(socket.backend, data) }
+            unsafe { pyre_native::ssl::connection_receive_tls(socket.backend.get(), data) }
         };
         let read = match outcome {
             Ok(read) => read,
@@ -1812,13 +1827,13 @@ mod ssl_socket_methods {
     /// the protocol events it observed, and keep the trust anchor a lazy CA
     /// directory contributed.  Both need the interpreter, so a released run
     /// leaves them to its caller.
-    fn settle_received_tls(socket: &mut W_SSLSocket) -> Result<(), pyre_interpreter::PyError> {
+    fn settle_received_tls(socket: &W_SSLSocket) -> Result<(), pyre_interpreter::PyError> {
         run_message_callbacks(socket)?;
         if let Some(root) =
-            unsafe { pyre_native::ssl::connection_take_verified_root(socket.backend) }
+            unsafe { pyre_native::ssl::connection_take_verified_root(socket.backend.get()) }
         {
             let context =
-                W_SSLContext::from_obj(socket.context).expect("SSL socket owns its context");
+                W_SSLContext::from_obj(socket.context.get()).expect("SSL socket owns its context");
             native_result(unsafe {
                 pyre_native::ssl::context_add_verified_root(context.backend, root)
             })?;
@@ -1826,16 +1841,14 @@ mod ssl_socket_methods {
         Ok(())
     }
 
-    fn run_message_callbacks(socket: &mut W_SSLSocket) -> Result<(), pyre_interpreter::PyError> {
-        let events = unsafe { pyre_native::ssl::connection_take_message_events(socket.backend) };
+    fn run_message_callbacks(socket: &W_SSLSocket) -> Result<(), pyre_interpreter::PyError> {
+        let events =
+            unsafe { pyre_native::ssl::connection_take_message_events(socket.backend.get()) };
         if events.is_empty() {
             return Ok(());
         }
-        let context = W_SSLContext::from_obj(socket.context).expect("SSL socket owns its context");
-        if unsafe { is_none(context.msg_callback) } {
-            return Ok(());
-        }
-        let owner = unsafe { pyre_object::weakref::w_gc_weakref_box_or_strong_deref(socket.owner) };
+        let owner =
+            unsafe { pyre_object::weakref::w_gc_weakref_box_or_strong_deref(socket.owner.get()) };
         if owner.is_null() {
             return Ok(());
         }
@@ -1843,11 +1856,21 @@ mod ssl_socket_methods {
         let owner_live = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::pin_root(owner);
         for event in events {
+            // A callback can assign `_SSLSocket.context`, so each event reads
+            // the callback from the context that is current when it is sent.
+            let msg_callback = W_SSLContext::from_obj(socket.context.get())
+                .expect("SSL socket owns its context")
+                .msg_callback;
+            if unsafe { is_none(msg_callback) } {
+                return Ok(());
+            }
             let _event_roots = pyre_object::gc_roots::push_roots();
             let owner_slot = pyre_object::gc_roots::shadow_stack_len();
             let _ = pyre_object::gc_roots::pin_root(pyre_object::gc_roots::shadow_stack_get(
                 owner_live,
             ));
+            let callback_slot = pyre_object::gc_roots::shadow_stack_len();
+            let _ = pyre_object::gc_roots::pin_root(msg_callback);
             let data_slot = pyre_object::gc_roots::shadow_stack_len();
             let _ = pyre_object::gc_roots::pin_root(w_bytes_from_bytes(&event.data));
             let direction_slot = pyre_object::gc_roots::shadow_stack_len();
@@ -1856,19 +1879,22 @@ mod ssl_socket_methods {
             } else {
                 "read"
             }));
-            // Ints are non-moving, but minting them can collect and move the
-            // direction string, so the call reloads it from the slot.
-            let version = w_int_new(event.version as i64);
-            let content_type = w_int_new(event.content_type as i64);
-            let message_type = w_int_new(event.message_type as i64);
+            // Each allocation can move what the previous ones returned, so the
+            // call reads every argument from its slot.
+            let version_slot = pyre_object::gc_roots::shadow_stack_len();
+            let _ = pyre_object::gc_roots::pin_root(w_int_new(event.version as i64));
+            let content_type_slot = pyre_object::gc_roots::shadow_stack_len();
+            let _ = pyre_object::gc_roots::pin_root(w_int_new(event.content_type as i64));
+            let message_type_slot = pyre_object::gc_roots::shadow_stack_len();
+            let _ = pyre_object::gc_roots::pin_root(w_int_new(event.message_type as i64));
             pyre_interpreter::call::call_function_impl_result(
-                context.msg_callback,
+                pyre_object::gc_roots::shadow_stack_get(callback_slot),
                 &[
                     pyre_object::gc_roots::shadow_stack_get(owner_slot),
                     pyre_object::gc_roots::shadow_stack_get(direction_slot),
-                    version,
-                    content_type,
-                    message_type,
+                    pyre_object::gc_roots::shadow_stack_get(version_slot),
+                    pyre_object::gc_roots::shadow_stack_get(content_type_slot),
+                    pyre_object::gc_roots::shadow_stack_get(message_type_slot),
                     pyre_object::gc_roots::shadow_stack_get(data_slot),
                 ],
             )?;
@@ -1876,14 +1902,14 @@ mod ssl_socket_methods {
         Ok(())
     }
 
-    fn flush_transport(socket: &mut W_SSLSocket) -> Result<(), pyre_interpreter::PyError> {
+    fn flush_transport(socket: &W_SSLSocket) -> Result<(), pyre_interpreter::PyError> {
         ensure_connection(socket)?;
-        if !unsafe { is_none(socket.outgoing) } {
+        if !unsafe { is_none(socket.outgoing.get()) } {
             let data =
-                tls_result(unsafe { pyre_native::ssl::connection_take_tls(socket.backend) })?;
+                tls_result(unsafe { pyre_native::ssl::connection_take_tls(socket.backend.get()) })?;
             run_message_callbacks(socket)?;
             if !data.is_empty() {
-                let outgoing = W_MemoryBIO::from_obj(socket.outgoing)
+                let outgoing = W_MemoryBIO::from_obj(socket.outgoing.get())
                     .expect("_wrap_bio validated its outgoing MemoryBIO");
                 let nbytes = unsafe {
                     pyre_native::ssl::memory_bio_write(outgoing.backend, data.as_ptr(), data.len())
@@ -1908,9 +1934,11 @@ mod ssl_socket_methods {
             let transport_slot = pyre_object::gc_roots::shadow_stack_len();
             let _ = pyre_object::gc_roots::pin_root(transport);
             let transport = || pyre_object::gc_roots::shadow_stack_get(transport_slot);
-            let backend = socket.backend;
+            let backend = socket.backend.get();
             loop {
-                match pump(backend, fd, &mut [], PumpGoal::Flush, &mut socket.record) {
+                match pump(backend, fd, &mut [], PumpGoal::Flush, unsafe {
+                    &mut *socket.record.get()
+                }) {
                     PumpExit::Done(_) => return Ok(()),
                     PumpExit::Interrupted => {
                         pyre_interpreter::module::signal::interp_signal::checksignals_now()?
@@ -1924,7 +1952,7 @@ mod ssl_socket_methods {
 
         loop {
             let data =
-                tls_result(unsafe { pyre_native::ssl::connection_peek_tls(socket.backend) })?;
+                tls_result(unsafe { pyre_native::ssl::connection_peek_tls(socket.backend.get()) })?;
             run_message_callbacks(socket)?;
             if data.is_empty() {
                 return Ok(());
@@ -1958,7 +1986,9 @@ mod ssl_socket_methods {
                     "The operation did not complete (write)".to_string(),
                 ));
             }
-            unsafe { pyre_native::ssl::connection_consume_tls(socket.backend, sent as usize) };
+            unsafe {
+                pyre_native::ssl::connection_consume_tls(socket.backend.get(), sent as usize)
+            };
         }
     }
 
@@ -2117,7 +2147,7 @@ mod ssl_socket_methods {
     }
 
     fn reject_if_got_eof(socket: &W_SSLSocket) -> Result<(), pyre_interpreter::PyError> {
-        if socket.got_eof_error {
+        if socket.got_eof_error.get() {
             return Err(tls_error(
                 pyre_native::ssl::TLS_ERROR_EOF,
                 "EOF occurred in violation of protocol".to_string(),
@@ -2126,9 +2156,9 @@ mod ssl_socket_methods {
         Ok(())
     }
 
-    fn latch_eof_code(socket: &mut W_SSLSocket, code: i32) {
+    fn latch_eof_code(socket: &W_SSLSocket, code: i32) {
         if code == pyre_native::ssl::TLS_ERROR_EOF {
-            socket.got_eof_error = true;
+            socket.got_eof_error.set(true);
         }
     }
 
@@ -2137,12 +2167,12 @@ mod ssl_socket_methods {
     /// failures - and `Rejected`, whose alert has to go out first - before
     /// reaching here.
     fn pump_error(
-        socket: &mut W_SSLSocket,
+        socket: &W_SSLSocket,
         transport: PyObjectRef,
         exit: PumpExit,
     ) -> pyre_interpreter::PyError {
         match &exit {
-            PumpExit::Eof => socket.got_eof_error = true,
+            PumpExit::Eof => socket.got_eof_error.set(true),
             PumpExit::Rejected((code, _)) => latch_eof_code(socket, *code),
             _ => {}
         }
@@ -2190,10 +2220,12 @@ mod ssl_socket_methods {
         Option<(PyObjectRef, pyre_interpreter::rsocket_rffi::Socket)>,
         pyre_interpreter::PyError,
     > {
-        if !unsafe { is_none(socket.incoming) } || !unsafe { is_none(socket.outgoing) } {
+        if !unsafe { is_none(socket.incoming.get()) } || !unsafe { is_none(socket.outgoing.get()) }
+        {
             return Ok(None);
         }
-        let context = W_SSLContext::from_obj(socket.context).expect("SSL socket owns its context");
+        let context =
+            W_SSLContext::from_obj(socket.context.get()).expect("SSL socket owns its context");
         if !unsafe { is_none(context.msg_callback) } {
             return Ok(None);
         }
@@ -2206,16 +2238,16 @@ mod ssl_socket_methods {
     /// The callback-aware counterpart of [`pump`], which returns to the
     /// interpreter after every record instead of holding it across the
     /// exchange.  It stops at the same boundary, for the same reason.
-    fn receive_transport(socket: &mut W_SSLSocket) -> Result<(), pyre_interpreter::PyError> {
+    fn receive_transport(socket: &W_SSLSocket) -> Result<(), pyre_interpreter::PyError> {
         ensure_connection(socket)?;
-        if !unsafe { is_none(socket.incoming) } {
-            let incoming = W_MemoryBIO::from_obj(socket.incoming)
+        if !unsafe { is_none(socket.incoming.get()) } {
+            let incoming = W_MemoryBIO::from_obj(socket.incoming.get())
                 .expect("_wrap_bio validated its incoming MemoryBIO");
             let pending = unsafe { pyre_native::ssl::memory_bio_pending(incoming.backend) };
             if pending == 0 {
                 if unsafe { pyre_native::ssl::memory_bio_eof(incoming.backend) } {
                     let _ = receive_tls(socket, &[]);
-                    socket.got_eof_error = true;
+                    socket.got_eof_error.set(true);
                     return Err(tls_error(
                         pyre_native::ssl::TLS_ERROR_EOF,
                         "EOF occurred in violation of protocol".to_string(),
@@ -2239,7 +2271,7 @@ mod ssl_socket_methods {
         let fd = crate::module::_socket::interp_socket::socket_fd(transport())?;
         crate::module::_socket::interp_socket::socket_wait_for_data(transport(), fd, false)?;
         let mut buf = vec![0u8; 32 * 1024];
-        let want = socket.record.want().min(buf.len());
+        let want = unsafe { &*socket.record.get() }.want().min(buf.len());
         let read = match crate::module::_socket::interp_socket::socket_recv_bytes(
             transport(),
             fd,
@@ -2256,22 +2288,24 @@ mod ssl_socket_methods {
             Err(error) => return Err(error),
         };
         if read == 0 {
-            socket.got_eof_error = true;
+            socket.got_eof_error.set(true);
             return Err(tls_error(
                 pyre_native::ssl::TLS_ERROR_EOF,
                 "EOF occurred in violation of protocol".to_string(),
             ));
         }
-        socket.record.consume(&buf[..read]);
+        unsafe { &mut *socket.record.get() }.consume(&buf[..read]);
         receive_tls(socket, &buf[..read]).map(|_| ())
     }
 
     fn reject_sni(
-        socket: &mut W_SSLSocket,
+        socket: &W_SSLSocket,
         alert: u8,
         reason: &str,
     ) -> Result<(), pyre_interpreter::PyError> {
-        tls_result(unsafe { pyre_native::ssl::connection_reject_server(socket.backend, alert) })?;
+        tls_result(unsafe {
+            pyre_native::ssl::connection_reject_server(socket.backend.get(), alert)
+        })?;
         // The peer must receive the fatal alert before the server-side
         // operation reports its callback failure.
         flush_transport(socket)?;
@@ -2283,30 +2317,27 @@ mod ssl_socket_methods {
 
     /// Finish a server configuration after rustls has parsed ClientHello.
     ///
-    /// This must operate through a raw pointer: the Python SNI callback may
-    /// re-enter `_SSLSocket.context` and mutate this exact object. Keeping a
-    /// Rust `&mut W_SSLSocket` live across that call would violate its unique
-    /// alias and lets optimized builds reuse the pre-callback context. PyPy's
-    /// `servername_callback` likewise reloads the SSL object's context after
-    /// the app-level callback returns.
+    /// The Python SNI callback may re-enter `_SSLSocket.context` and assign
+    /// this object's context, so the context is read again after the call.
+    /// PyPy's `servername_callback` likewise reloads the SSL object's context
+    /// after the app-level callback returns.
     #[inline(never)]
-    unsafe fn configure_accepted_server(
-        socket: *mut W_SSLSocket,
-    ) -> Result<(), pyre_interpreter::PyError> {
-        let backend = unsafe { (*socket).backend };
-        if !unsafe { (*socket).server_side }
+    fn configure_accepted_server(socket: &W_SSLSocket) -> Result<(), pyre_interpreter::PyError> {
+        let backend = socket.backend.get();
+        if !socket.server_side
             || !unsafe { pyre_native::ssl::connection_waiting_for_server_config(backend) }
         {
             return Ok(());
         }
 
-        let initial_context = unsafe { (*socket).context };
+        let initial_context = socket.context.get();
         let context = W_SSLContext::from_obj(initial_context)
             .expect("SSL socket owns a live initial context");
         let callback = context.sni_callback;
         if !unsafe { is_none(callback) } {
-            let owner =
-                unsafe { pyre_object::weakref::w_gc_weakref_box_or_strong_deref((*socket).owner) };
+            let owner = unsafe {
+                pyre_object::weakref::w_gc_weakref_box_or_strong_deref(socket.owner.get())
+            };
             if owner.is_null() {
                 return Err(tls_error(
                     pyre_native::ssl::TLS_ERROR_SSL,
@@ -2338,7 +2369,7 @@ mod ssl_socket_methods {
                         rustpython_wtf8::Wtf8::new("in SNI callback"),
                         pyre_object::gc_roots::shadow_stack_get(callback_slot),
                     );
-                    return reject_sni(unsafe { &mut *socket }, 40, "CALLBACK_FAILED");
+                    return reject_sni(socket, 40, "CALLBACK_FAILED");
                 }
             };
             if !unsafe { is_none(result) } {
@@ -2353,25 +2384,25 @@ mod ssl_socket_methods {
                             rustpython_wtf8::Wtf8::new("in SNI callback"),
                             pyre_object::gc_roots::shadow_stack_get(callback_slot),
                         );
-                        return reject_sni(unsafe { &mut *socket }, 80, "CALLBACK_FAILED");
+                        return reject_sni(socket, 80, "CALLBACK_FAILED");
                     }
                 };
-                return reject_sni(unsafe { &mut *socket }, alert, "CALLBACK_FAILED");
+                return reject_sni(socket, alert, "CALLBACK_FAILED");
             }
         }
 
-        // The callback is allowed to assign ssl_sock.context. Reload through
-        // the raw object pointer after re-entry; `initial_context` is only the
+        // The callback is allowed to assign ssl_sock.context. Reload it after
+        // re-entry; `initial_context` is only the
         // third callback argument, never the selected configuration anchor.
-        let selected = W_SSLContext::from_obj(unsafe { (*socket).context })
+        let selected = W_SSLContext::from_obj(socket.context.get())
             .expect("SNI callback preserves an SSLContext on the socket");
         match unsafe { pyre_native::ssl::connection_accept_server(backend, selected.backend) } {
             Ok(()) => Ok(()),
             Err(error) => {
                 // Accepted::into_connection returns the alert bytes alongside
                 // the error. Deliver those bytes before reporting failure.
-                let _ = flush_transport(unsafe { &mut *socket });
-                latch_eof_code(unsafe { &mut *socket }, error.0);
+                let _ = flush_transport(socket);
+                latch_eof_code(socket, error.0);
                 tls_result(Err(error))
             }
         }
@@ -2389,7 +2420,7 @@ mod ssl_socket_methods {
         #[getter]
         fn owner(&self) -> PyObjectRef {
             let owner =
-                unsafe { pyre_object::weakref::w_gc_weakref_box_or_strong_deref(self.owner) };
+                unsafe { pyre_object::weakref::w_gc_weakref_box_or_strong_deref(self.owner.get()) };
             if owner.is_null() { w_none() } else { owner }
         }
 
@@ -2400,83 +2431,84 @@ mod ssl_socket_methods {
 
         #[getter]
         fn server_hostname(&self) -> PyObjectRef {
-            self.server_hostname
+            self.server_hostname.get()
         }
 
         #[getter]
         fn context(&self) -> PyObjectRef {
-            self.context
+            self.context.get()
         }
 
         #[setter]
-        fn set_context(&mut self, value: PyObjectRef) -> Result<(), pyre_interpreter::PyError> {
+        fn set_context(&self, value: PyObjectRef) -> Result<(), pyre_interpreter::PyError> {
             if W_SSLContext::from_obj(value).is_none() {
                 return Err(pyre_interpreter::PyError::type_error(
                     "context must be an SSLContext",
                 ));
             }
             pyre_object::gc_hook::try_gc_write_barrier(
-                self as *mut W_SSLSocket as pyre_object::gc_hook::GCREF,
+                self as *const W_SSLSocket as pyre_object::gc_hook::GCREF,
             );
-            self.context = value;
+            self.context.set(value);
             Ok(())
         }
 
         #[getter]
         fn session_reused(&self) -> PyObjectRef {
-            if self.backend.is_null() {
+            if self.backend.get().is_null() {
                 return w_none();
             }
-            unsafe { pyre_native::ssl::connection_session_reused(self.backend) }
+            unsafe { pyre_native::ssl::connection_session_reused(self.backend.get()) }
                 .map(w_bool_from)
                 .unwrap_or_else(w_none)
         }
 
         #[getter]
         fn session(&self) -> PyObjectRef {
-            if self.server_side || self.backend.is_null() {
+            if self.server_side || self.backend.get().is_null() {
                 return w_none();
             }
-            let backend = unsafe { pyre_native::ssl::connection_session(self.backend) };
+            let backend = unsafe { pyre_native::ssl::connection_session(self.backend.get()) };
             if backend.is_null() {
                 w_none()
             } else {
-                allocate_ssl_session(backend, self.context)
+                allocate_ssl_session(backend, self.context.get())
             }
         }
 
         #[setter]
-        fn set_session(&mut self, value: PyObjectRef) -> Result<(), pyre_interpreter::PyError> {
+        fn set_session(&self, value: PyObjectRef) -> Result<(), pyre_interpreter::PyError> {
             if !unsafe { is_none(value) } && W_SSLSession::from_obj(value).is_none() {
                 return Err(pyre_interpreter::PyError::type_error(
                     "Value is not a SSLSession.",
                 ));
             }
-            if !self.backend.is_null()
-                && !unsafe { pyre_native::ssl::connection_is_handshaking(self.backend) }
+            if !self.backend.get().is_null()
+                && !unsafe { pyre_native::ssl::connection_is_handshaking(self.backend.get()) }
             {
                 return Err(pyre_interpreter::PyError::value_error(
                     "Cannot set session after handshake.",
                 ));
             }
             let replacement = clone_requested_session(Some(value), {
-                let context =
-                    W_SSLContext::from_obj(self.context).expect("SSL socket owns its context");
+                let context = W_SSLContext::from_obj(self.context.get())
+                    .expect("SSL socket owns its context");
                 context.backend
             })?;
-            unsafe { pyre_native::ssl::session_free(self.requested_session) };
-            self.requested_session = replacement;
+            unsafe { pyre_native::ssl::session_free(self.requested_session.get()) };
+            self.requested_session.set(replacement);
             Ok(())
         }
 
-        fn do_handshake(&mut self) -> Result<(), pyre_interpreter::PyError> {
+        fn do_handshake(&self) -> Result<(), pyre_interpreter::PyError> {
             reject_if_got_eof(self)?;
             ensure_connection(self)?;
             if self.server_side {
-                let context =
-                    W_SSLContext::from_obj(self.context).expect("SSL socket owns its context");
-                let owner =
-                    unsafe { pyre_object::weakref::w_gc_weakref_box_or_strong_deref(self.owner) };
+                let context = W_SSLContext::from_obj(self.context.get())
+                    .expect("SSL socket owns its context");
+                let owner = unsafe {
+                    pyre_object::weakref::w_gc_weakref_box_or_strong_deref(self.owner.get())
+                };
                 if !unsafe { is_none(context.sni_callback) } && owner.is_null() {
                     return Err(tls_error(
                         pyre_native::ssl::TLS_ERROR_SSL,
@@ -2486,9 +2518,9 @@ mod ssl_socket_methods {
             }
             let mut pump_buffer = Vec::new();
             loop {
-                unsafe { configure_accepted_server(self as *mut W_SSLSocket) }?;
+                configure_accepted_server(self)?;
                 let handshaking =
-                    unsafe { pyre_native::ssl::connection_is_handshaking(self.backend) };
+                    unsafe { pyre_native::ssl::connection_is_handshaking(self.backend.get()) };
                 if let Some((transport, fd)) = if handshaking {
                     pump_transport(self)?
                 } else {
@@ -2503,14 +2535,10 @@ mod ssl_socket_methods {
                     if pump_buffer.is_empty() {
                         pump_buffer.resize(32 * 1024, 0u8);
                     }
-                    let backend = self.backend;
-                    match pump(
-                        backend,
-                        fd,
-                        &mut pump_buffer,
-                        PumpGoal::Handshake,
-                        &mut self.record,
-                    ) {
+                    let backend = self.backend.get();
+                    match pump(backend, fd, &mut pump_buffer, PumpGoal::Handshake, unsafe {
+                        &mut *self.record.get()
+                    }) {
                         PumpExit::Done(_) => {
                             settle_received_tls(self)?;
                             return Ok(());
@@ -2540,14 +2568,14 @@ mod ssl_socket_methods {
                     }
                 }
                 flush_transport(self)?;
-                if !unsafe { pyre_native::ssl::connection_is_handshaking(self.backend) } {
+                if !unsafe { pyre_native::ssl::connection_is_handshaking(self.backend.get()) } {
                     return Ok(());
                 }
                 receive_transport(self)?;
-                unsafe { configure_accepted_server(self as *mut W_SSLSocket) }?;
-                if !unsafe { is_none(self.incoming) } {
+                configure_accepted_server(self)?;
+                if !unsafe { is_none(self.incoming.get()) } {
                     flush_transport(self)?;
-                    if unsafe { pyre_native::ssl::connection_is_handshaking(self.backend) } {
+                    if unsafe { pyre_native::ssl::connection_is_handshaking(self.backend.get()) } {
                         return Err(tls_error(
                             pyre_native::ssl::TLS_ERROR_WANT_READ,
                             "The operation did not complete (read)".to_string(),
@@ -2558,9 +2586,9 @@ mod ssl_socket_methods {
             }
         }
 
-        fn write(&mut self, mut data: PyObjectRef) -> Result<usize, pyre_interpreter::PyError> {
+        fn write(&self, mut data: PyObjectRef) -> Result<usize, pyre_interpreter::PyError> {
             pyre_object::with_roots!(data => reject_if_got_eof(self))?;
-            if self.shutdown_started {
+            if self.shutdown_started.get() {
                 return Err(ssl_error("TLS/SSL connection has been closed"));
             }
             pyre_object::with_roots!(data => ensure_connection(self))?;
@@ -2569,7 +2597,7 @@ mod ssl_socket_methods {
                     pyre_interpreter::PyError::type_error("a bytes-like object is required")
                 })?;
             let result = unsafe {
-                pyre_native::ssl::connection_write_plain(self.backend, buffer.as_bytes())
+                pyre_native::ssl::connection_write_plain(self.backend.get(), buffer.as_bytes())
             };
             if let Err((code, _)) = &result {
                 latch_eof_code(self, *code);
@@ -2583,7 +2611,7 @@ mod ssl_socket_methods {
             Ok(written)
         }
 
-        fn read(&mut self, args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interpreter::PyError> {
+        fn read(&self, args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interpreter::PyError> {
             // `args` is the gateway's native copy; a collection in
             // `ensure_connection` or `int_w` does not forward it.
             // `_SSLSocket.read(self, length, buffer_into=None)` — `length` is
@@ -2659,15 +2687,11 @@ mod ssl_socket_methods {
                 let _ = pyre_object::gc_roots::pin_root(transport);
                 let transport = || pyre_object::gc_roots::shadow_stack_get(transport_slot);
                 let mut buf = vec![0u8; 32 * 1024];
-                let backend = self.backend;
+                let backend = self.backend.get();
                 loop {
-                    match pump(
-                        backend,
-                        fd,
-                        &mut buf,
-                        PumpGoal::Read(size),
-                        &mut self.record,
-                    ) {
+                    match pump(backend, fd, &mut buf, PumpGoal::Read(size), unsafe {
+                        &mut *self.record.get()
+                    }) {
                         PumpExit::Done(data) => {
                             settle_received_tls(self)?;
                             break data;
@@ -2678,7 +2702,7 @@ mod ssl_socket_methods {
                             // they are delivered before the callback below is
                             // given the chance to choose another one.
                             settle_received_tls(self)?;
-                            unsafe { configure_accepted_server(self as *mut W_SSLSocket) }?
+                            configure_accepted_server(self)?
                         }
                         PumpExit::Interrupted => {
                             pyre_interpreter::module::signal::interp_signal::checksignals_now()?
@@ -2698,7 +2722,9 @@ mod ssl_socket_methods {
                 }
             } else {
                 loop {
-                    match unsafe { pyre_native::ssl::connection_read_plain(self.backend, size) } {
+                    match unsafe {
+                        pyre_native::ssl::connection_read_plain(self.backend.get(), size)
+                    } {
                         Ok(data) => break data,
                         Err((code, _)) if code == pyre_native::ssl::TLS_ERROR_WANT_READ => {
                             receive_transport(self)?;
@@ -2719,7 +2745,7 @@ mod ssl_socket_methods {
             // and falls through to `pyssl_error`, which raises
             // `SSLZeroReturnError`.  rustls reports both as `Ok(0)`, so retain
             // the same distinction with the object-owned shutdown flag.
-            if data.is_empty() && self.shutdown_started {
+            if data.is_empty() && self.shutdown_started.get() {
                 return Err(tls_error(
                     pyre_native::ssl::TLS_ERROR_ZERO_RETURN,
                     "TLS/SSL connection has been closed (EOF)".to_string(),
@@ -2734,11 +2760,11 @@ mod ssl_socket_methods {
             }
         }
 
-        fn pending(&mut self) -> usize {
-            if self.backend.is_null() {
+        fn pending(&self) -> usize {
+            if self.backend.get().is_null() {
                 0
             } else {
-                unsafe { pyre_native::ssl::connection_pending_plaintext(self.backend) }
+                unsafe { pyre_native::ssl::connection_pending_plaintext(self.backend.get()) }
             }
         }
 
@@ -2753,19 +2779,19 @@ mod ssl_socket_methods {
         }
 
         fn selected_alpn_protocol(&self) -> PyObjectRef {
-            if self.backend.is_null() {
+            if self.backend.get().is_null() {
                 return w_none();
             }
-            unsafe { pyre_native::ssl::connection_alpn(self.backend) }
+            unsafe { pyre_native::ssl::connection_alpn(self.backend.get()) }
                 .map(|value| w_str_new_managed(&String::from_utf8_lossy(&value)))
                 .unwrap_or_else(w_none)
         }
 
         fn version(&self) -> PyObjectRef {
-            if self.backend.is_null() {
+            if self.backend.get().is_null() {
                 return w_none();
             }
-            unsafe { pyre_native::ssl::connection_version(self.backend) }
+            unsafe { pyre_native::ssl::connection_version(self.backend.get()) }
                 .map(w_str_new_managed)
                 .unwrap_or_else(w_none)
         }
@@ -2775,15 +2801,16 @@ mod ssl_socket_methods {
         }
 
         fn shared_ciphers(&self) -> PyObjectRef {
-            if !self.server_side || self.backend.is_null() {
+            if !self.server_side || self.backend.get().is_null() {
                 return w_none();
             }
-            let Some((name, bits)) = (unsafe { pyre_native::ssl::connection_cipher(self.backend) })
+            let Some((name, bits)) =
+                (unsafe { pyre_native::ssl::connection_cipher(self.backend.get()) })
             else {
                 return w_none();
             };
-            let version =
-                unsafe { pyre_native::ssl::connection_version(self.backend) }.unwrap_or("unknown");
+            let version = unsafe { pyre_native::ssl::connection_version(self.backend.get()) }
+                .unwrap_or("unknown");
             let mut fields = pyre_object::gc_roots::RootedItems::new();
             fields.push(w_str_new_managed(&name));
             fields.push(w_str_new_managed(version));
@@ -2792,14 +2819,16 @@ mod ssl_socket_methods {
         }
 
         fn cipher(&self) -> PyObjectRef {
-            if self.backend.is_null() {
+            if self.backend.get().is_null() {
                 return w_none();
             }
-            let Some(version) = (unsafe { pyre_native::ssl::connection_version(self.backend) })
+            let Some(version) =
+                (unsafe { pyre_native::ssl::connection_version(self.backend.get()) })
             else {
                 return w_none();
             };
-            let Some((name, bits)) = (unsafe { pyre_native::ssl::connection_cipher(self.backend) })
+            let Some((name, bits)) =
+                (unsafe { pyre_native::ssl::connection_cipher(self.backend.get()) })
             else {
                 return w_none();
             };
@@ -2838,15 +2867,15 @@ mod ssl_socket_methods {
             &self,
             #[default(false)] binary_form: bool,
         ) -> Result<PyObjectRef, pyre_interpreter::PyError> {
-            if self.backend.is_null()
-                || unsafe { pyre_native::ssl::connection_is_handshaking(self.backend) }
+            if self.backend.get().is_null()
+                || unsafe { pyre_native::ssl::connection_is_handshaking(self.backend.get()) }
             {
                 return Err(pyre_interpreter::PyError::value_error(
                     "handshake not done yet",
                 ));
             }
             let Some(der) =
-                (unsafe { pyre_native::ssl::connection_peer_certificate(self.backend) })
+                (unsafe { pyre_native::ssl::connection_peer_certificate(self.backend.get()) })
             else {
                 return Ok(w_none());
             };
@@ -2854,7 +2883,7 @@ mod ssl_socket_methods {
                 return Ok(w_bytes_from_bytes(&der));
             }
             let context =
-                W_SSLContext::from_obj(self.context).expect("SSL socket owns its context");
+                W_SSLContext::from_obj(self.context.get()).expect("SSL socket owns its context");
             if unsafe { pyre_native::ssl::context_verify_mode(context.backend) } == CERT_NONE {
                 return Ok(w_dict_new());
             }
@@ -2867,14 +2896,15 @@ mod ssl_socket_methods {
         /// 3.14's public `ssl` layer converts these objects to DER bytes for
         /// `SSLSocket`/`SSLObject`, which is the API pip's truststore consumes.
         fn get_unverified_chain(&self) -> Result<PyObjectRef, pyre_interpreter::PyError> {
-            if self.backend.is_null()
-                || unsafe { pyre_native::ssl::connection_is_handshaking(self.backend) }
+            if self.backend.get().is_null()
+                || unsafe { pyre_native::ssl::connection_is_handshaking(self.backend.get()) }
             {
                 return Err(pyre_interpreter::PyError::value_error(
                     "handshake not done yet",
                 ));
             }
-            let chain = unsafe { pyre_native::ssl::connection_peer_certificates(self.backend) };
+            let chain =
+                unsafe { pyre_native::ssl::connection_peer_certificates(self.backend.get()) };
             if chain.is_empty() {
                 return Ok(w_none());
             }
@@ -2890,15 +2920,16 @@ mod ssl_socket_methods {
         /// PyPy `_cffi_ssl/_stdssl/__init__.py:get_verified_chain`: return the
         /// path selected by certificate verification, including its trust
         /// anchor even when the peer did not transmit that anchor.
-        fn get_verified_chain(&mut self) -> Result<PyObjectRef, pyre_interpreter::PyError> {
-            if self.backend.is_null()
-                || unsafe { pyre_native::ssl::connection_is_handshaking(self.backend) }
+        fn get_verified_chain(&self) -> Result<PyObjectRef, pyre_interpreter::PyError> {
+            if self.backend.get().is_null()
+                || unsafe { pyre_native::ssl::connection_is_handshaking(self.backend.get()) }
             {
                 return Err(pyre_interpreter::PyError::value_error(
                     "handshake not done yet",
                 ));
             }
-            let chain = unsafe { pyre_native::ssl::connection_verified_certificates(self.backend) };
+            let chain =
+                unsafe { pyre_native::ssl::connection_verified_certificates(self.backend.get()) };
             if chain.is_empty() {
                 return Ok(w_none());
             }
@@ -2912,7 +2943,7 @@ mod ssl_socket_methods {
         }
 
         fn get_channel_binding(
-            &mut self,
+            &self,
             #[default("tls-unique")] kind: &str,
         ) -> Result<PyObjectRef, pyre_interpreter::PyError> {
             if kind != "tls-unique" {
@@ -2922,23 +2953,24 @@ mod ssl_socket_methods {
             }
             // CPython permits querying a lazily-created SSLObject before its
             // first handshake step.  There is no TLS channel to bind yet.
-            if self.backend.is_null()
-                || unsafe { pyre_native::ssl::connection_is_handshaking(self.backend) }
+            if self.backend.get().is_null()
+                || unsafe { pyre_native::ssl::connection_is_handshaking(self.backend.get()) }
             {
                 return Ok(w_none());
             }
-            let Some(binding) = (unsafe { pyre_native::ssl::connection_tls_unique(self.backend) })
+            let Some(binding) =
+                (unsafe { pyre_native::ssl::connection_tls_unique(self.backend.get()) })
             else {
                 return Ok(w_none());
             };
             Ok(w_bytes_from_bytes(&binding))
         }
 
-        fn shutdown(&mut self) -> Result<PyObjectRef, pyre_interpreter::PyError> {
+        fn shutdown(&self) -> Result<PyObjectRef, pyre_interpreter::PyError> {
             ensure_connection(self)?;
-            if !self.shutdown_started {
-                unsafe { pyre_native::ssl::connection_send_close_notify(self.backend) };
-                self.shutdown_started = true;
+            if !self.shutdown_started.get() {
+                unsafe { pyre_native::ssl::connection_send_close_notify(self.backend.get()) };
+                self.shutdown_started.set(true);
             }
             flush_transport(self)?;
             // A `MemoryBIO` pair has no descriptor to wait on, so
@@ -2946,7 +2978,7 @@ mod ssl_socket_methods {
             // `shutdown` leaves the loop with the error `SSL_shutdown` last
             // reported.  Until the peer's close-notify has been fed in, that
             // is `WANT_READ`.
-            if !unsafe { is_none(self.incoming) } {
+            if !unsafe { is_none(self.incoming.get()) } {
                 // PyPy `_cffi_ssl._stdssl._SSLSocket.shutdown` calls
                 // `SSL_shutdown` before `_ssl_select`: once OpenSSL has
                 // latched `SSL_RECEIVED_SHUTDOWN`, it succeeds without
@@ -2954,11 +2986,11 @@ mod ssl_socket_methods {
                 // sticky state before asking the transport for another
                 // record, or a second `unwrap()` incorrectly reports
                 // `SSLWantReadError` after `read()` saw close_notify.
-                if unsafe { pyre_native::ssl::connection_peer_closed(self.backend) } {
+                if unsafe { pyre_native::ssl::connection_peer_closed(self.backend.get()) } {
                     return Ok(w_none());
                 }
                 receive_transport(self)?;
-                if !unsafe { pyre_native::ssl::connection_peer_closed(self.backend) } {
+                if !unsafe { pyre_native::ssl::connection_peer_closed(self.backend.get()) } {
                     return Err(tls_error(
                         pyre_native::ssl::TLS_ERROR_WANT_READ,
                         "The operation did not complete (read)".to_string(),
@@ -2981,11 +3013,11 @@ mod ssl_socket_methods {
                 let mut buf = vec![0u8; 32 * 1024];
                 loop {
                     match pump(
-                        self.backend,
+                        self.backend.get(),
                         fd,
                         &mut buf,
                         PumpGoal::Shutdown,
-                        &mut self.record,
+                        unsafe { &mut *self.record.get() },
                     ) {
                         PumpExit::Done(_) => {
                             settle_received_tls(self)?;
@@ -3004,18 +3036,18 @@ mod ssl_socket_methods {
                         exit => return Err(pump_error(self, transport(), exit)),
                     }
                 }
-            } else if unsafe { is_none(self.incoming) } {
+            } else if unsafe { is_none(self.incoming.get()) } {
                 // A message callback requires returning to the interpreter
                 // after every record.  Keep PyPy's shutdown loop in that
                 // case too, but use the callback-aware transport helpers
                 // instead of the released pump -- which reads to the same
                 // record boundary.
-                while !unsafe { pyre_native::ssl::connection_peer_closed(self.backend) } {
+                while !unsafe { pyre_native::ssl::connection_peer_closed(self.backend.get()) } {
                     receive_transport(self)?;
                     flush_transport(self)?;
                 }
             }
-            if unsafe { is_none(self.socket) } {
+            if unsafe { is_none(self.socket.get()) } {
                 Ok(w_none())
             } else {
                 transport_socket(self)
@@ -3220,10 +3252,10 @@ pub unsafe fn w_ssl_session_dealloc(obj: PyObjectRef) {
 /// `obj` must be a GC-dead `W_SSLSocket`.
 pub unsafe fn w_ssl_socket_dealloc(obj: PyObjectRef) {
     if let Some(socket) = W_SSLSocket::from_obj(obj) {
-        unsafe { pyre_native::ssl::connection_free(socket.backend) };
-        unsafe { pyre_native::ssl::session_free(socket.requested_session) };
-        socket.backend = std::ptr::null_mut();
-        socket.requested_session = std::ptr::null_mut();
+        unsafe { pyre_native::ssl::connection_free(socket.backend.replace(std::ptr::null_mut())) };
+        unsafe {
+            pyre_native::ssl::session_free(socket.requested_session.replace(std::ptr::null_mut()))
+        };
     }
 }
 

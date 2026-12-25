@@ -2014,6 +2014,22 @@ fn type_is_py_object_ref(ty: &Type) -> bool {
     )
 }
 
+/// `Cell<PyObjectRef>`. `Cell` is `repr(transparent)`, so the field is the GC
+/// pointer itself at the field's own offset.
+fn type_is_py_object_ref_cell(ty: &Type) -> bool {
+    let ty = unwrap_type_group(ty);
+    let Type::Path(p) = ty else { return false };
+    let Some(last) = p.path.segments.last() else {
+        return false;
+    };
+    last.ident == "Cell"
+        && matches!(
+            &last.arguments,
+            syn::PathArguments::AngleBracketed(args)
+                if matches!(args.args.first(), Some(syn::GenericArgument::Type(t)) if type_is_py_object_ref(t))
+        )
+}
+
 /// Last path segment is `IntArray` (`IntArray`, `crate::IntArray`,
 /// `::pyre_object::IntArray`). RPython treats `Ptr(GcArray(Signed))` as a
 /// GC pointer field; the layout generator emits `offset_of!(Struct, field.block)`.
@@ -2649,6 +2665,8 @@ fn expand_pyre_class(
     // the mapdict field `storage`.  An `IntArray` field therefore
     // contributes `offset_of!(Struct, field.block)` in field order.
     let mut ptr_field_idents: Vec<syn::Ident> = Vec::new();
+    let mut ptr_field_reads: Vec<proc_macro2::TokenStream> = Vec::new();
+    let mut ptr_field_is_cell: Vec<bool> = Vec::new();
     let mut int_array_field_idents: Vec<syn::Ident> = Vec::new();
     let mut ptr_offsets_inits: Vec<proc_macro2::TokenStream> =
         vec![quote! { ::std::mem::offset_of!(#st_name, ob.w_class) }];
@@ -2659,8 +2677,15 @@ fn expand_pyre_class(
         if ident == "ob" {
             continue;
         }
-        if type_is_py_object_ref(&f.ty) {
+        let is_cell = type_is_py_object_ref_cell(&f.ty);
+        if is_cell || type_is_py_object_ref(&f.ty) {
             ptr_field_idents.push(ident.clone());
+            ptr_field_reads.push(if is_cell {
+                quote! { payload.#ident.get() }
+            } else {
+                quote! { payload.#ident }
+            });
+            ptr_field_is_cell.push(is_cell);
             ptr_offsets_inits.push(quote! { ::std::mem::offset_of!(#st_name, #ident) });
         } else if type_is_int_array(&f.ty) {
             int_array_field_idents.push(ident.clone());
@@ -2676,8 +2701,11 @@ fn expand_pyre_class(
         .enumerate()
         .map(|(i, ident)| {
             let idx = i + 1usize;
-            quote! {
-                payload.#ident = ::pyre_object::gc_roots::shadow_stack_get(__base + #idx);
+            let live = quote! { ::pyre_object::gc_roots::shadow_stack_get(__base + #idx) };
+            if ptr_field_is_cell[i] {
+                quote! { payload.#ident.set(#live); }
+            } else {
+                quote! { payload.#ident = #live; }
             }
         })
         .collect();
@@ -2715,13 +2743,13 @@ fn expand_pyre_class(
     };
     let pin_refs_stmt = if int_array_field_idents.is_empty() {
         quote! {
-            let __refs = [w_subtype, #(payload.#ptr_field_idents),*];
+            let __refs = [w_subtype, #(#ptr_field_reads),*];
         }
     } else {
         quote! {
             let __refs = [
                 w_subtype,
-                #(payload.#ptr_field_idents,)*
+                #(#ptr_field_reads,)*
                 #(payload.#int_array_field_idents.block as ::pyre_object::PyObjectRef,)*
             ];
         }

@@ -1211,27 +1211,8 @@ fn transduce_op(
         }
         // Where `Signed` is 64 bits wide a longlong is the same machine word
         // (`longlong.py` `is_64_bit`), so a cast between the two is an alias.
-        "cast_int_to_longlong"
-        | "cast_int_to_ulonglong"
-        | "cast_uint_to_longlong"
-        | "cast_uint_to_ulonglong"
-        | "truncate_longlong_to_int"
-            if crate::codewriter::longlong::is_64_bit() =>
-        {
-            let operand = materialize(out, block, &op.args[0]);
-            let result = expect_var(&op.result);
-            let result_ty = value_type_of(&result);
-            out.push_op_with_result_var(
-                block,
-                OpKind::UnaryOp {
-                    op: "same_as".to_string(),
-                    operand,
-                    result_ty,
-                },
-                result,
-            );
-        }
-        // A 32-bit longlong lives in the float bank (`f64` bits).
+        // Elsewhere the shared Transformer makes the cast a call
+        // (`rewrite_op_cast_int_to_longlong`).
         name @ ("cast_int_to_longlong"
         | "cast_int_to_ulonglong"
         | "cast_uint_to_longlong"
@@ -1239,8 +1220,21 @@ fn transduce_op(
         | "truncate_longlong_to_int") => {
             let operand = materialize(out, block, &op.args[0]);
             let result = expect_var(&op.result);
-            let call = crate::codewriter::jtransform::llong_cast_call(out, name, &operand, &result);
-            out.blocks[block.0].operations.extend(call);
+            let result_ty = value_type_of(&result);
+            let opname = if crate::codewriter::longlong::is_64_bit() {
+                "same_as"
+            } else {
+                name
+            };
+            out.push_op_with_result_var(
+                block,
+                OpKind::UnaryOp {
+                    op: opname.to_string(),
+                    operand,
+                    result_ty,
+                },
+                result,
+            );
         }
         // `direct_call(funcptr, arg0, arg1, …)` → `Call`.  The callee is
         // `funcobj.graph` when `callee_path` knows that graph (`call.py

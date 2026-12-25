@@ -2162,27 +2162,7 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
     }
     #[cfg(unix)]
     {
-        // `<sysexits.h>`. The header is a verbatim descendant of the 4.3BSD one
-        // wherever it is carried, so the values are the same on every host that
-        // has it and the `libc` crate binds none of them.
-        for (name, val) in [
-            ("EX_OK", 0i64),
-            ("EX_USAGE", 64),
-            ("EX_DATAERR", 65),
-            ("EX_NOINPUT", 66),
-            ("EX_NOUSER", 67),
-            ("EX_NOHOST", 68),
-            ("EX_UNAVAILABLE", 69),
-            ("EX_SOFTWARE", 70),
-            ("EX_OSERR", 71),
-            ("EX_OSFILE", 72),
-            ("EX_CANTCREAT", 73),
-            ("EX_IOERR", 74),
-            ("EX_TEMPFAIL", 75),
-            ("EX_PROTOCOL", 76),
-            ("EX_NOPERM", 77),
-            ("EX_CONFIG", 78),
-        ] {
+        for (name, val) in super::SYSEXITS {
             crate::__pyre_put_new!(ns_slot, name, pyre_object::w_int_new(val));
         }
         // The `f_flag` bits `statvfs` answers with, which is the only reader

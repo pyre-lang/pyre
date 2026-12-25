@@ -2008,6 +2008,46 @@ impl CallDescriptor {
         self
     }
 
+    /// `descr.py get_call_descr` for the lltypes an IR type does not tell
+    /// apart on a target whose `Signed` has `signed_size` bytes and is
+    /// narrower than a longlong. A longlong has argument and result class
+    /// `'L'` (`map_type_to_argclass`), and `get_type_flag` gives it
+    /// `FLAG_FLOAT`, so such a result is not signed. A `Signed` or
+    /// `Unsigned` result has the size of the word unless the callee declares
+    /// another layout ([`Self::with_int_result_layout`]).
+    pub fn with_word_lltypes(
+        mut self,
+        args: &[Option<crate::translator::rtyper::lltypesystem::lltype::LowLevelType>],
+        result: Option<&crate::translator::rtyper::lltypesystem::lltype::LowLevelType>,
+        signed_size: usize,
+    ) -> Self {
+        use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+        assert_eq!(self.arg_classes.len(), args.len());
+        self.arg_classes = self
+            .arg_classes
+            .chars()
+            .zip(args)
+            .map(|(class, ty)| match ty {
+                Some(LowLevelType::SignedLongLong | LowLevelType::UnsignedLongLong) => 'L',
+                _ => class,
+            })
+            .collect();
+        let longlong = match result {
+            Some(LowLevelType::Signed) => return self.with_int_result_layout(true, signed_size),
+            Some(LowLevelType::Unsigned) => {
+                return self.with_int_result_layout(false, signed_size);
+            }
+            Some(LowLevelType::SignedLongLong) => CallResultErasedKey::SignedLongLong,
+            Some(LowLevelType::UnsignedLongLong) => CallResultErasedKey::UnsignedLongLong,
+            _ => return self,
+        };
+        self.result_type = 'L';
+        self.result_signed = false;
+        self.result_size = 8;
+        self.result_erased = longlong;
+        self
+    }
+
     /// `descr.py CallDescr.is_result_signed`: `result_flag == FLAG_SIGNED`.
     pub fn is_result_signed(&self) -> bool {
         self.result_signed
@@ -2113,6 +2153,61 @@ fn result_layout_key(result_type: Type) -> (char, bool, usize, CallResultErasedK
 mod call_descriptor_intern_tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn a_thirty_two_bit_descriptor_keeps_the_lltype_of_its_operands_and_result() {
+        use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+        let descr = |args: &[Type], result| {
+            CallDescriptor::from_signature(
+                args,
+                result,
+                EffectInfo::new(ExtraEffect::ElidableCannotRaise, OopSpecIndex::None),
+            )
+        };
+        let narrowing = descr(&[Type::Float, Type::Float], Type::Int).with_word_lltypes(
+            &[
+                Some(LowLevelType::SignedLongLong),
+                Some(LowLevelType::Float),
+            ],
+            Some(&LowLevelType::Signed),
+            4,
+        );
+        assert_eq!(narrowing.arg_classes, "Lf");
+        assert_eq!((narrowing.result_type, narrowing.result_size()), ('i', 4));
+        assert!(narrowing.is_result_signed());
+
+        for (lltype, erased) in [
+            (
+                LowLevelType::SignedLongLong,
+                CallResultErasedKey::SignedLongLong,
+            ),
+            (
+                LowLevelType::UnsignedLongLong,
+                CallResultErasedKey::UnsignedLongLong,
+            ),
+        ] {
+            let widening = descr(&[Type::Int], Type::Float).with_word_lltypes(
+                &[Some(LowLevelType::Signed)],
+                Some(&lltype),
+                4,
+            );
+            assert_eq!(widening.arg_classes, "i");
+            assert_eq!((widening.result_type, widening.result_size()), ('L', 8));
+            assert!(!widening.is_result_signed());
+            assert_eq!(widening.result_erased, erased);
+        }
+
+        // A fieldless enum is `Signed` to the graph and one byte to the callee.
+        let narrow = descr(&[Type::Int], Type::Int)
+            .with_word_lltypes(
+                &[Some(LowLevelType::Signed)],
+                Some(&LowLevelType::Signed),
+                4,
+            )
+            .with_int_result_layout(false, 1);
+        assert_eq!((narrow.result_type, narrow.result_size()), ('i', 1));
+        assert!(!narrow.is_result_signed());
+    }
 
     #[test]
     fn to_descr_ref_twice_on_one_call_descriptor_is_the_same_arc() {
@@ -19770,12 +19865,52 @@ impl CallControl {
         // Pyre's CallDescriptor stores the same structural cache key that
         // RPython's `cpu.calldescrof()` would use; the matching funcptr is
         // plumbed separately by callers.
-        let calldescr = CallDescriptor::from_signature(&arg_types, result_type, effectinfo);
+        let arg_lltypes = Self::non_void_arg_lltypes(op);
+        assert_eq!(
+            arg_types.len(),
+            arg_lltypes.len(),
+            "getcalldescr: {op:?} does not pass the arguments {arg_types:?}"
+        );
+        let mut calldescr = CallDescriptor::from_signature(&arg_types, result_type, effectinfo);
+        if !crate::codewriter::longlong::is_64_bit() {
+            let result_lltype = op.result.as_ref().and_then(|var| var.concretetype());
+            calldescr = calldescr.with_word_lltypes(
+                &arg_lltypes,
+                result_lltype.as_ref(),
+                crate::layout::target_signed_size(),
+            );
+        }
+        // `concretetype` names the register bank, so a declared layout, which
+        // is what the callee returns, goes last.
         match declared_result_layout {
             Some((signed, size)) if result_type == Type::Int => {
                 calldescr.with_int_result_layout(signed, size)
             }
             _ => calldescr,
+        }
+    }
+
+    /// `call.py getcalldescr` `NON_VOID_ARGS`: the `concretetype` of every
+    /// operand of the call that is not `Void`.
+    fn non_void_arg_lltypes(
+        op: &SpaceOperation,
+    ) -> Vec<Option<crate::translator::rtyper::lltypesystem::lltype::LowLevelType>> {
+        use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+        match &op.kind {
+            OpKind::Call { args, .. } => args
+                .iter()
+                .map(|arg| match arg {
+                    LinkArg::Value(var) => var.concretetype(),
+                    LinkArg::Const(c) => c.concretetype.clone(),
+                })
+                .filter(|ty| *ty != Some(LowLevelType::Void))
+                .collect(),
+            OpKind::IndirectCall { args, .. } => args
+                .iter()
+                .map(|var| var.concretetype())
+                .filter(|ty| *ty != Some(LowLevelType::Void))
+                .collect(),
+            other => panic!("getcalldescr called on non-call op: {other:?}"),
         }
     }
 
@@ -36836,6 +36971,18 @@ mod tests {
         }
     }
 
+    /// [`direct_call_op`] that passes `nargs` operands.
+    fn direct_call_op_passing(target: CallTarget, nargs: usize) -> SpaceOperation {
+        let mut op = direct_call_op(target);
+        let OpKind::Call { args, .. } = &mut op.kind else {
+            unreachable!("direct_call_op builds a call")
+        };
+        *args = (0..nargs)
+            .map(|_| LinkArg::from(crate::flowspace::model::Variable::default()))
+            .collect();
+        op
+    }
+
     /// Synthetic `OpKind::IndirectCall` wrapper — mirrors RPython test
     /// construction of `SpaceOperation('indirect_call', [..., c_graphs])`.
     fn indirect_call_op(graphs: Option<Vec<CallPath>>) -> SpaceOperation {
@@ -37312,7 +37459,7 @@ mod tests {
         cc.register_function_graph(path, graph.with_return_type("i64"));
         let mut cache = AnalysisCache::default();
         let _ = cc.getcalldescr(
-            &direct_call_op(CallTarget::function_path(["takes_int"])),
+            &direct_call_op_passing(CallTarget::function_path(["takes_int"]), 1),
             vec![Type::Ref],
             Type::Int,
             OopSpecIndex::None,
@@ -41033,7 +41180,7 @@ mod tests {
         let target = CallTarget::function_path(["forcer"]);
         let mut cache = AnalysisCache::default();
         let descriptor = cc.getcalldescr(
-            &direct_call_op(target.clone()),
+            &direct_call_op_passing(target.clone(), 1),
             vec![Type::Ref],
             Type::Void,
             OopSpecIndex::None,
@@ -41086,7 +41233,7 @@ mod tests {
         crate::local_crates::with_local_crate_root("pyre_object", || {
             let mut cache = AnalysisCache::default();
             let descriptor = cc.getcalldescr(
-                &direct_call_op(target),
+                &direct_call_op_passing(target, 1),
                 vec![Type::Ref],
                 Type::Int,
                 OopSpecIndex::None,
@@ -41109,7 +41256,7 @@ mod tests {
         cc.mark_decorator_hints(&path, &["may_force".into()]);
         let mut cache = AnalysisCache::default();
         let descriptor = cc.getcalldescr(
-            &direct_call_op(CallTarget::function_path(["eq_w_hooked"])),
+            &direct_call_op_passing(CallTarget::function_path(["eq_w_hooked"]), 2),
             vec![Type::Ref, Type::Ref],
             Type::Int,
             OopSpecIndex::None,
@@ -41623,7 +41770,7 @@ mod tests {
         let target = CallTarget::function_path(["accessor"]);
         let mut cache = AnalysisCache::default();
         let descriptor = cc.getcalldescr(
-            &direct_call_op(target.clone()),
+            &direct_call_op_passing(target.clone(), 1),
             vec![Type::Ref],
             Type::Void,
             OopSpecIndex::None,
@@ -41651,7 +41798,7 @@ mod tests {
         // while this test's GraphStore keeps only the template. Write
         // analysis still walks `funcobj.graph`.
         let inst = cc.getcalldescr(
-            &direct_call_op(CallTarget::function_path(["accessor__inst_i64"])),
+            &direct_call_op_passing(CallTarget::function_path(["accessor__inst_i64"]), 1),
             vec![Type::Ref],
             Type::Void,
             OopSpecIndex::None,
@@ -41674,7 +41821,7 @@ mod tests {
                 .is_some_and(|v| !v.is_empty()),
         );
         let residual = cc.getcalldescr(
-            &direct_call_op(CallTarget::function_path(["__fn_const", "accessor"])),
+            &direct_call_op_passing(CallTarget::function_path(["__fn_const", "accessor"]), 1),
             vec![Type::Ref],
             Type::Void,
             OopSpecIndex::None,
@@ -41728,7 +41875,7 @@ mod tests {
 
         let mut cache = AnalysisCache::default();
         let descriptor = cc.getcalldescr(
-            &direct_call_op(CallTarget::function_path(["hash_of__inst_i64"])),
+            &direct_call_op_passing(CallTarget::function_path(["hash_of__inst_i64"]), 2),
             vec![Type::Ref, Type::Int],
             Type::Void,
             OopSpecIndex::None,
@@ -41909,7 +42056,12 @@ mod tests {
                             result: None,
                             kind: OpKind::Call {
                                 target: CallTarget::from_call_path(call_path),
-                                args: Vec::new(),
+                                args: arg_types
+                                    .iter()
+                                    .map(|_| {
+                                        LinkArg::from(crate::flowspace::model::Variable::default())
+                                    })
+                                    .collect(),
                                 result_ty: ValueType::Void,
                             },
                         },
@@ -41973,7 +42125,7 @@ mod tests {
 
         let mut cache = AnalysisCache::default();
         let descriptor = cc.getcalldescr(
-            &direct_call_op(CallTarget::function_path(["opaque_writer"])),
+            &direct_call_op_passing(CallTarget::function_path(["opaque_writer"]), 1),
             vec![Type::Ref],
             Type::Void,
             OopSpecIndex::None,
@@ -42007,7 +42159,7 @@ mod tests {
         crate::local_crates::with_local_crate_root("rhai", || {
             let mut cache = AnalysisCache::default();
             let descriptor = cc.getcalldescr(
-                &direct_call_op(target),
+                &direct_call_op_passing(target, 2),
                 vec![Type::Ref, Type::Int],
                 Type::Void,
                 OopSpecIndex::None,
@@ -42036,7 +42188,7 @@ mod tests {
         crate::local_crates::with_local_crate_root("rhai", || {
             let mut cache = AnalysisCache::default();
             let descriptor = cc.getcalldescr(
-                &direct_call_op(target),
+                &direct_call_op_passing(target, 2),
                 vec![Type::Ref, Type::Int],
                 Type::Void,
                 OopSpecIndex::None,
@@ -42283,7 +42435,7 @@ mod tests {
         let target = CallTarget::function_path(["pure_writer"]);
         let mut cache = AnalysisCache::default();
         let descriptor = cc.getcalldescr(
-            &direct_call_op(target.clone()),
+            &direct_call_op_passing(target.clone(), 1),
             vec![Type::Ref],
             Type::Int,
             OopSpecIndex::None,
@@ -42376,7 +42528,7 @@ mod tests {
 
         let mut cache = AnalysisCache::default();
         let descriptor = cc.getcalldescr(
-            &direct_call_op(CallTarget::function_path(["pure_cache"])),
+            &direct_call_op_passing(CallTarget::function_path(["pure_cache"]), 1),
             vec![Type::Ref],
             Type::Int,
             OopSpecIndex::None,
@@ -42779,7 +42931,7 @@ mod tests {
         let target = CallTarget::function_path(["rw_same_field"]);
         let mut cache = AnalysisCache::default();
         let descriptor = cc.getcalldescr(
-            &direct_call_op(target.clone()),
+            &direct_call_op_passing(target.clone(), 1),
             vec![Type::Ref],
             Type::Void,
             OopSpecIndex::None,
@@ -46849,7 +47001,7 @@ mod tests {
         assert!(spelled_vable);
 
         let matching = cc.getcalldescr(
-            &direct_call_op(spelled.clone()),
+            &direct_call_op_passing(spelled.clone(), 1),
             vec![Type::Ref],
             Type::Void,
             OopSpecIndex::None,

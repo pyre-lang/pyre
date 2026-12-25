@@ -67,8 +67,8 @@ impl EmbeddedJitCodeTable {
     /// Codewriter support functions shared by every embedded interpreter.
     /// `support.py _ll_2_int_floordiv/_ll_2_int_mod` use truncating word arithmetic.
     pub fn builtin_fnaddrs() -> [(&'static str, i64); 2] {
-        let div = crate::blackhole::_ll_2_int_floordiv as *const () as usize as i64;
-        let rem = crate::blackhole::_ll_2_int_mod as *const () as usize as i64;
+        let div = super::support::_ll_2_int_floordiv as *const () as usize as i64;
+        let rem = super::support::_ll_2_int_mod as *const () as usize as i64;
         [("_ll_2_int_floordiv", div), ("_ll_2_int_mod", rem)]
     }
 

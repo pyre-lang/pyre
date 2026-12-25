@@ -374,6 +374,7 @@ pub enum CallResultErasedKey {
     SignedLongLong,
     GcRef,
     Address,
+    UnsignedLongLong,
 }
 
 impl CallResultErasedKey {

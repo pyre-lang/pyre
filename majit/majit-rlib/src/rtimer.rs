@@ -15,8 +15,8 @@ pub mod host_clock {
     use super::OnceLock;
 
     pub struct HostClock {
-        /// Nanoseconds since the unix epoch.
-        pub wall_nanos: fn() -> i64,
+        /// Seconds since the unix epoch.
+        pub wall_seconds: fn() -> f64,
         /// Nanoseconds on a clock that does not go backwards.
         pub monotonic_nanos: fn() -> i64,
         /// Block until this many nanoseconds have passed. An embedder that
@@ -32,8 +32,8 @@ pub mod host_clock {
     }
 
     /// Zero until a clock is installed.
-    pub fn wall_nanos() -> i64 {
-        HOST_CLOCK.get().map_or(0, |clock| (clock.wall_nanos)())
+    pub fn wall_seconds() -> f64 {
+        HOST_CLOCK.get().map_or(0.0, |clock| (clock.wall_seconds)())
     }
 
     /// Zero until a clock is installed.
@@ -83,14 +83,15 @@ pub fn read_timestamp() -> i64 {
 #[cfg(target_arch = "wasm32")]
 #[majit_macros::dont_look_inside]
 pub fn read_real_time() -> f64 {
-    host_clock::wall_nanos() as f64 / 1e9
+    host_clock::wall_seconds()
 }
 
 /// `time.time()` for hosts without `rtime.time`.
 #[cfg(not(any(unix, target_arch = "wasm32")))]
 #[majit_macros::dont_look_inside]
 pub fn read_real_time() -> f64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0.0, |elapsed| elapsed.as_secs_f64())
+    match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(elapsed) => elapsed.as_secs_f64(),
+        Err(before) => -before.duration().as_secs_f64(),
+    }
 }

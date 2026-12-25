@@ -3327,7 +3327,7 @@ impl JitCodeBuilder {
     /// branch-free truncation adjustment:
     /// `r + (((x ^ y) >> (LONG_BIT - 1)) & (p != x))` with `p = r * y`.
     /// A zero divisor still panics inside `ll_int_py_div`, the same
-    /// precondition as `blackhole::_ll_2_int_floordiv`.
+    /// precondition as `support::_ll_2_int_floordiv`.
     pub fn record_int_floordiv(&mut self, dst: u16, lhs: u16, rhs: u16) {
         self.touch_reg(lhs);
         self.touch_reg(rhs);
@@ -6410,8 +6410,8 @@ impl JitCodeBuilder {
     /// `jtransform.py` `rewrite_op_cast_uint_to_float = _do_builtin_call`.
     pub fn record_cast_uint_to_float(&mut self, dst: u16, src: u16) {
         let fn_ptr_idx = self.add_call_target(
-            crate::blackhole::_ll_1_cast_uint_to_float as *const (),
-            crate::blackhole::_ll_1_cast_uint_to_float as *const (),
+            super::support::_ll_1_cast_uint_to_float as *const (),
+            super::support::_ll_1_cast_uint_to_float as *const (),
         );
         self.residual_call_float_canonical_via_target_with_effect_info(
             fn_ptr_idx,
@@ -6424,8 +6424,8 @@ impl JitCodeBuilder {
     /// `jtransform.py` `rewrite_op_cast_float_to_uint = _do_builtin_call`.
     pub fn record_cast_float_to_uint(&mut self, dst: u16, src: u16) {
         let fn_ptr_idx = self.add_call_target(
-            crate::blackhole::_ll_1_cast_float_to_uint as *const (),
-            crate::blackhole::_ll_1_cast_float_to_uint as *const (),
+            super::support::_ll_1_cast_float_to_uint as *const (),
+            super::support::_ll_1_cast_float_to_uint as *const (),
         );
         self.residual_call_int_canonical_via_target_with_effect_info(
             fn_ptr_idx,
