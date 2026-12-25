@@ -58,12 +58,13 @@ pub type UnicodeValueStorage = Utf8Str;
 /// (`rstr.py` `mallocstr`, `malloc_zero_filled` false).
 ///
 /// A failed allocation is `MemoryError` upstream (`transform.py`
-/// `_ll_malloc_varsize_no_length`). The raw helper answers null; a Failed request returns null
-/// so the caller raises (`gc_alloc_failed_pending`). Host OOM with no
-/// pending exception still aborts (`handle_alloc_error`). `Layout::new` is
-/// the abort path's reported request (`items_block_alloc_failed` uses the
-/// same stand-in when the real layout cannot be named).
-fn fill_utf8_payload_chars(p: crate::gc_hook::GCREF, bytes: &[u8]) -> *mut UnicodeValueStorage {
+/// `_ll_malloc_varsize_no_length`). The raw helper answers null; a Failed
+/// request returns null so the caller raises (`gc_alloc_failed_pending`).
+/// Host OOM with no pending exception still aborts (`handle_alloc_error`).
+/// `Layout::new` is the abort path's reported request
+/// (`items_block_alloc_failed` uses the same stand-in when the real layout
+/// cannot be named).
+fn fill_utf8_payload_chars(p: *mut UnicodeValueStorage, bytes: &[u8]) -> *mut UnicodeValueStorage {
     if p.is_null() {
         if crate::gc_hook::gc_alloc_failed_pending() {
             return std::ptr::null_mut();
@@ -71,14 +72,19 @@ fn fill_utf8_payload_chars(p: crate::gc_hook::GCREF, bytes: &[u8]) -> *mut Unico
         std::alloc::handle_alloc_error(std::alloc::Layout::new::<Utf8Str>());
     }
     unsafe {
-        crate::lowlevel_string::copy_raw_to_string(bytes.as_ptr(), p, 0, bytes.len());
+        crate::lowlevel_string::copy_raw_to_string(
+            bytes.as_ptr(),
+            p as crate::gc_hook::GCREF,
+            0,
+            bytes.len(),
+        );
     }
-    p as *mut UnicodeValueStorage
+    p
 }
 
 /// Immortal rstr `STR` (`rstr.py` `init_gc_object_immortal`,
 /// `BaseLLStringRepr.convert_const`). Host-allocated, never collected.
-/// No CFG edge to `bh_alloc_str_nofill`: `convert_const` does not collect.
+/// No CFG edge to `malloc_str_nofill`: `convert_const` does not collect.
 fn alloc_utf8_payload_immortal(bytes: &[u8]) -> *mut UnicodeValueStorage {
     fill_utf8_payload_chars(alloc_raw_utf8_payload(bytes.len()), bytes)
 }
@@ -105,20 +111,18 @@ fn utf8_codepoint_len(value: &Wtf8) -> usize {
     crate::rutf8::codepoints_in_utf8(value, 0, value.len())
 }
 
-fn alloc_raw_utf8_payload(len: usize) -> crate::gc_hook::GCREF {
+fn alloc_raw_utf8_payload(len: usize) -> *mut UnicodeValueStorage {
     let Some(total) = LOWLEVEL_STR_BASE_SIZE.checked_add(len) else {
         return std::ptr::null_mut();
     };
     // `rstr.STR` is a `GcStruct`; a prebuilt `rpy_string` carries
     // `init_gc_object_immortal`. `malloc_varsize` returns `Ptr(STR)`
-    // (`history.py` `getkind` `'ref'`). pyre-object has no typed STR
-    // pointer type, so the STR identity is carried as the erased `GCREF`
-    // (`llmemory.GCREF`, `cast_opaque_ptr` of `Ptr(STR)`). Payload writes
-    // are `rffi.CCHARP` / `llmemory.cast_ptr_to_adr`.
+    // (`history.py` `getkind` `'ref'`). Payload writes are `rffi.CCHARP` /
+    // `llmemory.cast_ptr_to_adr`.
     let gc =
         majit_gc::header::alloc_varsize_with_gc_header_immortal(total, lowlevel_str_gc_type_id());
     if gc.is_null() {
-        return gc;
+        return std::ptr::null_mut();
     }
     let ptr = gc as *mut u8;
     unsafe {
@@ -126,7 +130,7 @@ fn alloc_raw_utf8_payload(len: usize) -> crate::gc_hook::GCREF {
         (ptr.add(LOWLEVEL_STRING_LEN_OFFSET) as *mut usize).write(len);
         ptr.add(LOWLEVEL_STRING_CHARS_OFFSET + len).write(0);
     }
-    gc
+    gc as *mut UnicodeValueStorage
 }
 
 /// Borrow the `chars` array of an rstr `STR` payload.

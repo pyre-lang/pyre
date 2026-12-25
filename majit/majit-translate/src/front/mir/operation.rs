@@ -22167,7 +22167,7 @@ pub(in crate::front::mir) fn overlay_field_lltype(
 
 /// `lltype.cast_int_to_ptr(Ptr(STR), int)` then dest-Str restore for an
 /// integer word that is already an rstr `STR` (`alloc_utf8_payload` /
-/// `bh_alloc_str_nofill`).
+/// `malloc_str_nofill`).
 ///
 /// `rbuiltin.py` `gen_cast` Primitive→Ptr is the 2-arg form. The 1-arg
 /// form annotates as `SomePtr(MAJIT_REF_OPAQUE)`. `ann_cast_int_to_ptr`
