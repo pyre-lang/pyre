@@ -18309,8 +18309,6 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
                 _inline_concrete: None,
                 // `resolved_tail` owns the activation and the leave.
                 _open_activation: None,
-                _state_guard: None,
-                _bank_guard: None,
                 portal_leave: None,
                 portal_descr_refs: None,
                 id: frame_id,
@@ -28703,8 +28701,6 @@ struct SubWalkFrame<'a, Sym: WalkSym> {
     /// `_inline_frame`. Helpers have none.
     _inline_concrete: Option<InlineConcreteFrameGuard>,
     _open_activation: Option<OpenInlineActivation<'a>>,
-    _state_guard: Option<crate::trace::InlineFrameStateGuard>,
-    _bank_guard: Option<crate::trace::InlineRegisterBankGuard>,
     portal_leave: Option<PortalPerformLeave>,
     id: usize,
     caller_pc: usize,
@@ -29292,20 +29288,15 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
         driver
     }
 
-    /// Push a frame and root its Ref bank for as long as it stays on
-    /// `frames`.
+    /// Push a frame onto the framestack.
     ///
-    /// The bank has to be walkable for the frame's whole residency, not only
-    /// while its own `drive` call is on the host stack: a parent suspended at
-    /// a CALL keeps the `ConstPtr`s its folds minted in `registers_r` while
-    /// the child walks and allocates.  The recursive form this driver replaced
-    /// got that by nesting one guard activation inside the next, so
-    /// `inline_register_banks` already held every live bank at once — its only
-    /// reader walks the whole list (`trace.rs walk_active_sym_register_area`).
-    ///
-    /// Each registration retains the frame's actual shared slots. A `frames`
-    /// realloc cannot move those slots, and guard retirement finds its bank
-    /// by identity, including when setup and driver registrations overlap.
+    /// The frame's banks and semantic mirrors have to stay walkable for its
+    /// whole residency: a parent suspended at a CALL keeps the `ConstPtr`s
+    /// its folds minted in `registers_r` while the child walks and allocates.
+    /// `SubWalkFrame::_helper_live` lists them on `WalkSession.helper_live`
+    /// from before the first constant is interned until the frame is
+    /// dropped, and `walk_session_roots` traces that list as the GC traces
+    /// the `MIFrame`s of `MetaInterp.framestack`.
     fn push_frame(&mut self, mut frame: Box<SubWalkFrame<'a, Sym>>) {
         let (mut helper, mut portal) = {
             let mut session = frame.session.borrow_mut();
@@ -29342,22 +29333,12 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                 level.concrete_frame as *mut pyre_interpreter::PyFrame,
             ));
         }
-        frame._bank_guard = Some(crate::trace::InlineRegisterBankGuard::enter(
-            &frame.registers_r,
-        ));
-        frame._state_guard = Some(crate::trace::InlineFrameStateGuard::enter(
-            &frame.frame_state,
-        ));
         self.frames.push(frame);
     }
 
-    /// Pop a frame, retiring its state and bank roots first so drop order
-    /// matches the original stacks.
+    /// `MetaInterp.popframe`.
     fn pop_frame(&mut self) -> Box<SubWalkFrame<'a, Sym>> {
-        let mut frame = self.frames.pop().expect("completed sub-walk frame missing");
-        frame._state_guard = None;
-        frame._bank_guard = None;
-        frame
+        self.frames.pop().expect("completed sub-walk frame missing")
     }
 
     /// Drop every live sub-walk frame. `SwitchToBlackhole` /
@@ -33379,7 +33360,7 @@ mod subwalk_checkpoint_tests {
             outer_active_boxes: Vec::new(),
             ..Default::default()
         });
-        super::super::vable_ops::push_helper_live(
+        let helper_live = super::super::vable_ops::HelperLiveGuard::enter(
             session,
             &registers_r,
             &RegisterBank::default(),
@@ -33387,9 +33368,7 @@ mod subwalk_checkpoint_tests {
             &frame_state,
         );
         Box::new(SubWalkFrame {
-            _state_guard: None,
-            _bank_guard: None,
-            _helper_live: HelperLiveGuard { session },
+            _helper_live: helper_live,
             _inline_frame: None,
             _inline_concrete: None,
             _open_activation: None,
@@ -34874,8 +34853,6 @@ pub(crate) fn run_sub_jitcode_walk_from<'frame, 'a: 'frame, Sym: WalkSym>(
         _inline_frame: inline_frame,
         _inline_concrete: inline_concrete,
         _open_activation: None,
-        _state_guard: None,
-        _bank_guard: None,
         portal_leave: None,
         fbw_mode,
         session: ctx.session,

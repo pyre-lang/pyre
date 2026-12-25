@@ -6175,6 +6175,7 @@ impl<M: Clone> MetaInterp<M> {
                 ));
             }
         } else {
+            ctx.initial_inputarg_consts.reserve(vable_values.len());
             for value in &vable_values {
                 let opref = ctx.recorder.record_input_arg(value.get_type());
                 // history.py/268/314 — Const{Int,Float,Ptr}.value
@@ -34031,6 +34032,31 @@ mod metainterp_static_data_tests {
                 .unwrap(),
             &info
         ));
+    }
+
+    #[test]
+    fn set_virtualizable_info_drops_both_blackhole_driver_tables() {
+        let _test_gil = crate::test_gil();
+        // `blackhole.py` reads `metainterp_sd.jitdrivers_sd[jdindex]` in
+        // place, so a rebound `jd.virtualizable_info` is visible to the next
+        // resume. The rows cast for the blackhole hold the pointer by value.
+        let mut meta = MetaInterp::<()>::new(0);
+        let vinfos = |meta: &MetaInterp<()>| {
+            let open = meta
+                .staticdata
+                .entered_portal_bh_jitdrivers_sd(|rows| rows.into());
+            [
+                meta.staticdata.bh_jitdrivers_sd()[0].virtualizable_info,
+                open[0].virtualizable_info,
+            ]
+        };
+        let first = std::sync::Arc::new(crate::virtualizable::VirtualizableInfo::new(0));
+        meta.set_virtualizable_info(first.clone());
+        assert_eq!(vinfos(&meta), [std::sync::Arc::as_ptr(&first); 2]);
+
+        let second = std::sync::Arc::new(crate::virtualizable::VirtualizableInfo::new(0));
+        meta.set_virtualizable_info(second.clone());
+        assert_eq!(vinfos(&meta), [std::sync::Arc::as_ptr(&second); 2]);
     }
 
     #[test]
