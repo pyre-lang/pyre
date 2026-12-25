@@ -169,7 +169,7 @@ impl EmbeddedJitCodeTable {
     /// An address that is not a recorded symbolic path hash is returned
     /// unchanged. A recorded hash is replaced when `runtime_bindings` (or the
     /// shared builtin table) names its path.
-    pub fn rebound_symbolic_fnaddr(
+    fn rebound_symbolic_fnaddr(
         fnaddr: i64,
         symbolic_paths: &[(i64, String)],
         runtime_bindings: &[(&str, i64)],
