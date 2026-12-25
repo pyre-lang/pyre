@@ -1222,12 +1222,34 @@ impl<'a> Lowering<'a> {
             &call.func,
             CallFunc::Regular(reg) if regular_call_is_slice_to_vec(reg, self.llbc)
         );
+        if let CallFunc::Regular(reg) = &call.func
+            && let Some(negate) = self.u8_window_eq_call(reg, &call.args)
+        {
+            self.lower_u8_window_eq(mir_bb, &call.args, negate, dest_local)?;
+            let bb_id = self.emit_bb(mir_bb);
+            let target_bb = self.block_id[target];
+            let link_args = self.edge_args(mir_bb, target)?;
+            self.graph.set_goto(bb_id, target_bb, link_args);
+            return Ok(());
+        }
+        // A resolved trait call has no FunDecl id in its kind; its one
+        // candidate declares the formals.
+        let trait_inputs_are_pairs: Vec<bool> = match (&call.func, look_inside_fds.as_slice()) {
+            (CallFunc::Regular(reg), [fd]) if matches!(reg.kind, CallKind::Trait(_)) => {
+                let generics = specialize_generics.as_ref().unwrap_or(&reg.generics);
+                self.pair_or_window_fun_inputs(fd, generics).0
+            }
+            _ => Vec::new(),
+        };
         for (mir_i, op) in call.args.into_iter().enumerate() {
             let index = mir_i;
+            let ref_to_window = operand_tyref(&op)
+                .is_some_and(|ty| tyref_is_shared_ref_to_u8_window(ty, self.llbc));
             let decl_wants_pair = pair_input_is_pair_or_window
                 .get(mir_i)
                 .copied()
-                .unwrap_or(false);
+                .unwrap_or(false)
+                || (ref_to_window && trait_inputs_are_pairs.get(mir_i).copied().unwrap_or(false));
             let decl_wants_tagged = tagged_option_inputs.get(mir_i).copied().unwrap_or(false);
             // A one-word `&mut [u8]` formal is the list header. Pair-consuming
             // calls (`as_mut_ptr` / `copy_from_slice`) take `lower_pair_call`
@@ -1235,6 +1257,14 @@ impl<'a> Lowering<'a> {
             if !decl_wants_pair && let Some(local) = self.mut_u8_pair_operand_local(&op) {
                 args.push(self.one_word_of_mut_u8_pair(mir_bb, local)?);
                 continue;
+            }
+            if ref_to_window
+                && !decl_wants_pair
+                && self.operand_is_pair_shadowed_nested_slice_ref(&op)
+            {
+                return Err(LowerError::Unsupported(format!(
+                    "bb{mir_bb}: &&[T] one-word dest of a pair-shadowed &&[T] local"
+                )));
             }
             if let Some((ptr, len)) = self.pair_or_window_operand(mir_bb, &op)? {
                 if host_dict && index != 0 {
@@ -1332,6 +1362,11 @@ impl<'a> Lowering<'a> {
             if !decl_wants_pair && self.operand_is_pair_shadowed_nested_slice_ref(&op) {
                 return Err(LowerError::Unsupported(format!(
                     "bb{mir_bb}: &&[T] one-word dest of a pair-shadowed &&[T] local"
+                )));
+            }
+            if ref_to_window && decl_wants_pair {
+                return Err(LowerError::Unsupported(format!(
+                    "bb{mir_bb}: &&[u8] argument {index} without a length word"
                 )));
             }
             let var = self.resolve_operand(mir_bb, op)?;
@@ -2058,6 +2093,18 @@ impl<'a> Lowering<'a> {
                         return Ok(());
                     }
                 }
+                // `rpbc.py MethodsPBCRepr`: a method of a known class is the
+                // direct call of that class's function, so a resolved trait
+                // call names the selected impl's FunDecl and its formals.
+                let reg = match (&reg.kind, look_inside_fds.as_slice()) {
+                    (CallKind::Trait(_), [fd]) => RegularCall {
+                        kind: CallKind::Fun(FunId::Regular { id: fd.def_id }),
+                        generics: specialize_generics
+                            .clone()
+                            .map_or_else(|| reg.generics.clone(), Into::into),
+                    },
+                    _ => reg,
+                };
                 let name = regular_call_name_path(&reg, self.llbc).unwrap_or_default();
                 self.pair_callee_decl(mir_bb, &reg, &name, &pair_lens, callee_output_is_pair)?;
                 // The `?`-site capture below keys the callee's scope on it.

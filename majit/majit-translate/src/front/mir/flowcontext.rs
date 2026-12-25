@@ -1345,7 +1345,10 @@ pub(in crate::front::mir) fn pygraph_initial_block(
         }
         let len_slot = len_shadow[i];
         let (ty, class_root) = match len_slot {
-            Some(_) if tyref_is_u8_window(&local.ty, llbc) => {
+            Some(_)
+                if tyref_is_u8_window(&local.ty, llbc)
+                    || tyref_is_shared_ref_to_u8_window(&local.ty, llbc) =>
+            {
                 // Window data word is CCHARP (`rffi.py` `CCHARP`). The
                 // register bank stays Unsigned so `getcalldescr` sees
                 // Int-kind; `class_root` lets `derive_subject_inputcells`
@@ -2496,7 +2499,8 @@ impl<'a> Lowering<'a> {
             let (ty, class_root) = match len_slot {
                 Some(_)
                     if tyref_is_u8_window(&local.ty, llbc)
-                        || tyref_is_mut_u8_slice(&local.ty, llbc) =>
+                        || tyref_is_mut_u8_slice(&local.ty, llbc)
+                        || tyref_is_shared_ref_to_u8_window(&local.ty, llbc) =>
                 {
                     // Window data word is CCHARP (`rffi.py` `CCHARP`). The
                     // register bank stays Unsigned so `getcalldescr` sees
@@ -3424,14 +3428,15 @@ impl<'a> Lowering<'a> {
                 .unwrap_or_else(|| majit_charon_reader::ullbc::positional_field_name(i));
             (name == key.field_name).then_some(i)
         })?;
-        let field_ty = clone_tyref(&fields[field_idx].ty);
         let owner_adt = serde_json::json!({
             "Adt": {
                 "id": def_id,
                 "generics": key.owner_generics.clone()
             }
         });
-        let owner_ref = serde_json::json!({"Ref": [null, owner_adt.clone(), "Mut"]});
+        let owner_ty = TyRef::Other(owner_adt.clone().into());
+        let field_ty = tyref_subst_bound_typevar(&fields[field_idx].ty, &owner_ty, self.llbc);
+        let owner_ref = serde_json::json!({"Ref": [null, owner_adt, "Mut"]});
         Some(Place {
             kind: PlaceKind::Projection(
                 Box::new(Place {
@@ -3442,7 +3447,7 @@ impl<'a> Lowering<'a> {
                         }),
                         ProjectionElem::Atom("Deref".to_string()),
                     ),
-                    ty: TyRef::Other(owner_adt.into()),
+                    ty: owner_ty,
                 }),
                 ProjectionElem::Tagged(
                     serde_json::json!({"Field": [serde_json::Value::Null, field_idx as u64]})

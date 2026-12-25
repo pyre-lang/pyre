@@ -2105,6 +2105,7 @@ impl<'a> Lowering<'a> {
                     .is_some() =>
             {
                 tyref_ref_to_pair_slice_item_kind(&place.ty, self.llbc).is_some()
+                    || tyref_is_shared_ref_to_u8_window(&place.ty, self.llbc)
             }
             _ => false,
         }
@@ -2130,7 +2131,8 @@ impl<'a> Lowering<'a> {
                         if self.local_holds_str_view(*local as usize)
                             || self.local_holds_list_view(*local as usize)
                             || tyref_is_mut_u8_slice(&place.ty, self.llbc)
-                            || tyref_is_u8_window(&place.ty, self.llbc) =>
+                            || tyref_is_u8_window(&place.ty, self.llbc)
+                            || tyref_is_shared_ref_to_u8_window(&place.ty, self.llbc) =>
                     {
                         Ok(None)
                     }
@@ -2163,6 +2165,7 @@ impl<'a> Lowering<'a> {
                         let (ptr, len) = self.pair_local_parts(mir_bb, *local as usize)?;
                         let data = if tyref_is_u8_window(&place.ty, self.llbc)
                             || tyref_is_mut_u8_slice(&place.ty, self.llbc)
+                            || tyref_is_shared_ref_to_u8_window(&place.ty, self.llbc)
                         {
                             self.ensure_window_ccharp(mir_bb, ptr)
                         } else {
@@ -2179,9 +2182,11 @@ impl<'a> Lowering<'a> {
             }
             // `*s` of a window / pair slice is the fat value `s` already
             // holds: the referent is unsized, so the borrow is the pair.
+            // `*r` of a `&&[u8]` is the window `r` aliases.
             PlaceKind::Projection(inner, ProjectionElem::Atom(atom))
                 if atom == "Deref"
                     && (tyref_is_u8_window(&inner.ty, self.llbc)
+                        || tyref_is_shared_ref_to_u8_window(&inner.ty, self.llbc)
                         || tyref_is_mut_u8_slice(&inner.ty, self.llbc)
                         || self.pair_slice_kind(&inner.ty).is_some()
                         || tyref_is_fat_dyn(&inner.ty, self.llbc)
@@ -7841,6 +7846,10 @@ impl<'a> Lowering<'a> {
         let residual_str = fun_decl_is_dont_look_inside(self.llbc, fd, self.dont_look_inside)
             && inputs.iter().any(|ty| tyref_is_u8_window(ty, self.llbc))
             && inputs.iter().any(|ty| tyref_is_raw_u8_ptr(ty, self.llbc));
+        // The body this front lowers takes the window. A host body takes
+        // one pointer to it (`symbolic.py` `get_size`).
+        let lowers_ref_to_window = crate::front::clause_spec::decl_has_unstructured_body(fd)
+            && !fun_decl_is_dont_look_inside(self.llbc, fd, self.dont_look_inside);
         let is_pair_or_window = |ty: &TyRef| {
             if tyref_is_u8_window(ty, self.llbc) {
                 return true;
@@ -7867,6 +7876,8 @@ impl<'a> Lowering<'a> {
                 .map(|ty| {
                     if residual_str && tyref_is_u8_window(ty, self.llbc) {
                         false
+                    } else if tyref_is_shared_ref_to_u8_window(ty, self.llbc) {
+                        lowers_ref_to_window
                     } else {
                         is_pair_or_window(ty)
                     }
@@ -11339,6 +11350,7 @@ pub(in crate::front::mir) fn pair_len_shadows(
         &mut_u8_window,
         spec,
     );
+    assign_u8_window_ref_shadows(body, llbc, &str_views, &list_views, &mut len_shadow);
     assign_u8_window_iter_dest_shadows(body, llbc, &mut len_shadow);
     (
         len_shadow,
@@ -11349,6 +11361,144 @@ pub(in crate::front::mir) fn pair_len_shadows(
         native_headers,
         block_u8,
     )
+}
+
+/// Length slots for body-local `&&[u8]` whose every definition borrows a
+/// window that carries its length, or copies such a local. A `&&[u8]` out
+/// of a call or an aggregate is one host word and takes no slot.
+fn assign_u8_window_ref_shadows(
+    body: &Unstructured,
+    llbc: &Llbc,
+    str_views: &[bool],
+    list_views: &[bool],
+    len_shadow: &mut [Option<usize>],
+) {
+    let locals = &body.locals.locals;
+    let arg_count = body.locals.arg_count as usize;
+    let marked = |local: usize| {
+        str_views.get(local).copied().unwrap_or(false)
+            || list_views.get(local).copied().unwrap_or(false)
+    };
+    let mut slotted: Vec<bool> = len_shadow.iter().map(Option::is_some).collect();
+    let mut candidates: Vec<usize> = (arg_count + 1..locals.len())
+        .filter(|&local| {
+            !slotted[local]
+                && !marked(local)
+                && tyref_is_shared_ref_to_u8_window(&locals[local].ty, llbc)
+        })
+        .collect();
+    if candidates.is_empty() {
+        return;
+    }
+    let forward = forward_reachable_mask(llbc, body);
+    // `None`: some definition is not a window. Otherwise the locals whose
+    // slots the definitions rely on.
+    let mut sources: Vec<Option<Vec<usize>>> = vec![Some(Vec::new()); locals.len()];
+    let mut defined = vec![false; locals.len()];
+    for (bb_idx, bb) in body.body().iter().enumerate() {
+        if !forward.get(bb_idx).copied().unwrap_or(false) {
+            continue;
+        }
+        for stmt in &bb.statements {
+            let Ok(StmtKind::Assign(dest, rvalue)) = stmt.stmt_kind_ref() else {
+                continue;
+            };
+            // The address of the reference itself has no word in the pair.
+            if let Rvalue::Ref { place, .. } | Rvalue::RawPtr { place, .. } = rvalue
+                && let PlaceKind::Local(local) = place.kind
+                && candidates.contains(&(local as usize))
+            {
+                sources[local as usize] = None;
+            }
+            let PlaceKind::Local(dest) = dest.kind else {
+                continue;
+            };
+            let dest = dest as usize;
+            if !candidates.contains(&dest) {
+                continue;
+            }
+            defined[dest] = true;
+            match window_ref_source(rvalue, llbc) {
+                Some(WindowRefSource::Field) => {}
+                Some(WindowRefSource::Local(local)) => {
+                    if let Some(list) = sources[dest].as_mut() {
+                        list.push(local);
+                    }
+                }
+                None => sources[dest] = None,
+            }
+        }
+        if let Ok(TermKind::Call { call, .. }) = bb.term_ref(llbc)
+            && let PlaceKind::Local(dest) = call.dest.kind
+            && candidates.contains(&(dest as usize))
+        {
+            sources[dest as usize] = None;
+        }
+    }
+    candidates.retain(|&local| defined[local] && sources[local].is_some());
+    for &local in &candidates {
+        slotted[local] = true;
+    }
+    loop {
+        let before = candidates.len();
+        candidates.retain(|&local| {
+            let kept = sources[local]
+                .as_ref()
+                .is_some_and(|list| list.iter().all(|&source| slotted[source]));
+            slotted[local] = kept;
+            kept
+        });
+        if candidates.len() == before {
+            break;
+        }
+    }
+    let mut next = locals.len() + len_shadow.iter().flatten().count();
+    for local in candidates {
+        len_shadow[local] = Some(next);
+        next += 1;
+    }
+}
+
+enum WindowRefSource {
+    /// A `{data, len}` field.
+    Field,
+    /// A local that has to hold both words itself.
+    Local(usize),
+}
+
+/// What a `&&[u8]` definition takes its window from: `&window`,
+/// `&owner.window`, `&*r`, or a copy of `r`.
+fn window_ref_source(rvalue: &Rvalue, llbc: &Llbc) -> Option<WindowRefSource> {
+    match rvalue {
+        Rvalue::Use(Operand::Copy(place) | Operand::Move(place), _) => match place.kind {
+            PlaceKind::Local(local) if tyref_is_shared_ref_to_u8_window(&place.ty, llbc) => {
+                Some(WindowRefSource::Local(local as usize))
+            }
+            _ => None,
+        },
+        Rvalue::Ref { place, .. } if tyref_is_shared_u8_slice(&place.ty, llbc) => {
+            match &place.kind {
+                PlaceKind::Local(local) => Some(WindowRefSource::Local(*local as usize)),
+                PlaceKind::Projection(inner, ProjectionElem::Atom(atom)) if atom == "Deref" => {
+                    match inner.kind {
+                        PlaceKind::Local(local)
+                            if tyref_is_shared_ref_to_u8_window(&inner.ty, llbc) =>
+                        {
+                            Some(WindowRefSource::Local(local as usize))
+                        }
+                        _ => None,
+                    }
+                }
+                PlaceKind::Projection(_, ProjectionElem::Tagged(elem))
+                    if elem.get("Field").is_some() =>
+                {
+                    Some(WindowRefSource::Field)
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 /// Length slots for body-local `Iter<u8>` / `Iter<[u8; N]>` / enumerate
@@ -13971,6 +14121,16 @@ pub(in crate::front::mir) fn pair_len_shadows_of(
                 next += 1;
                 return Some(next - 1);
             }
+            // A `&&[u8]` parameter is the window it refers to. Body locals
+            // of that type take a slot in `assign_u8_window_ref_shadows`.
+            if (1..=arg_count).contains(&index)
+                && tyref_is_shared_ref_to_u8_window(&local.ty, llbc)
+                && !str_view_locals.get(index).copied().unwrap_or(false)
+                && !list_view_locals.get(index).copied().unwrap_or(false)
+            {
+                next += 1;
+                return Some(next - 1);
+            }
             // Body-local `&mut [u8]` used as `index` / `index_mut` /
             // `copy_from_slice` dest, or as a `len` / `as_ptr` / `get`
             // receiver, is the `{ptr, len}` view `rlist.py`
@@ -16017,10 +16177,17 @@ fn const_byte_str_component_tainted(
                 {
                     return true;
                 }
-                if call
-                    .args
-                    .iter()
-                    .any(|op| operand_has_disallowed_member_use(op, component))
+                // A comparison with a `[u8]` slice reads the characters and
+                // keeps nothing (`rstr.py` `ll_streq`).
+                let compares_slice = matches!(
+                    &call.func,
+                    CallFunc::Regular(reg) if u8_slice_eq_call(reg, &call.args, llbc).is_some()
+                );
+                if !compares_slice
+                    && call
+                        .args
+                        .iter()
+                        .any(|op| operand_has_disallowed_member_use(op, component))
                 {
                     return true;
                 }
@@ -16066,7 +16233,8 @@ fn const_byte_str_component_tainted(
 /// any member is mutably borrowed, has a projected store, is assigned
 /// more than once, is the destination of a non-member copy, or has a
 /// use that is not a member copy / index / Len / PtrMetadata read (a
-/// field store, a Call argument, an Aggregate operand, a ConstantIndex,
+/// field store, a Call argument other than a comparison with a `[u8]`
+/// slice ([`u8_slice_eq_call`]), an Aggregate operand, a ConstantIndex,
 /// a Return of the member), no member is marked (`rstr.py`
 /// `AbstractStringRepr`; `lltype.py` `_ptr.__setattr__` / `_ptr.__setitem__`;
 /// `framestate.py` `FrameState.union`). A value that may meet array

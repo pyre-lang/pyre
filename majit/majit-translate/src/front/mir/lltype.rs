@@ -17096,6 +17096,24 @@ pub(in crate::front::mir) fn tyref_is_u8_window(ty: &TyRef, llbc: &Llbc) -> bool
     tyref_is_shared_u8_slice(ty, llbc) || tyref_is_option_of_shared_u8_slice(ty, llbc)
 }
 
+/// `&&[u8]`, both references shared. A tuple travels as one GC reference
+/// and has no pointer to an item (`rtuple.py` `TupleRepr.getitem_internal`),
+/// so a shared reference to the `{data, len}` window is that window. A
+/// `&mut &[u8]` writes through the outer reference and is not this.
+pub(in crate::front::mir) fn tyref_is_shared_ref_to_u8_window(ty: &TyRef, llbc: &Llbc) -> bool {
+    let Some(reference) = tyref_node(ty, llbc)
+        .and_then(|node| strip_ty_indirections(node, llbc))
+        .and_then(|node| node.get("Ref"))
+        .and_then(serde_json::Value::as_array)
+    else {
+        return false;
+    };
+    reference.get(2).and_then(serde_json::Value::as_str) == Some("Shared")
+        && reference.get(1).is_some_and(|referent| {
+            tyref_u8_slice_ref_kind(&TyRef::Other(referent.clone().into()), llbc) == Some("Shared")
+        })
+}
+
 /// A two-variant enum whose TypeDecl is one fieldless variant plus one
 /// single string-family payload: a nullable rstr `STR` word, null = the
 /// fieldless variant. The same niche `tyref_is_niche_option_ptr` already
@@ -17172,9 +17190,13 @@ pub(crate) fn tyref_is_nullable_str_enum(ty: &TyRef, llbc: &Llbc) -> bool {
 
 /// `Vec<u8>` / `&mut [u8]` / `*mut [u8]` / `Box<[u8]>`: W2 list.
 /// Bare unsized `[u8]` is the window referent (`tyref_is_bare_u8_slice`),
-/// not a list: a `Deref` of `&[u8]` keeps the window / STR view.
+/// not a list: a `Deref` of `&[u8]` keeps the window / STR view. A
+/// `&&[u8]` refers to a window and is not a list either.
 pub(in crate::front::mir) fn tyref_is_u8_list(ty: &TyRef, llbc: &Llbc) -> bool {
-    if tyref_is_u8_window(ty, llbc) || tyref_is_bare_u8_slice(ty, llbc) {
+    if tyref_is_u8_window(ty, llbc)
+        || tyref_is_bare_u8_slice(ty, llbc)
+        || tyref_is_shared_ref_to_u8_window(ty, llbc)
+    {
         return false;
     }
     if tyref_is_box_u8_slice(ty, llbc) {

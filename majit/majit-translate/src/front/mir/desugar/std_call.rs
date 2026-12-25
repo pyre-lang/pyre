@@ -7263,6 +7263,11 @@ impl<'a> Lowering<'a> {
         if place_is_bare_global(place) {
             return Ok(None);
         }
+        // A `&&[u8]` with a length slot is the window it aliases. One
+        // without a slot is one word and never a place to load a pair from.
+        if tyref_is_shared_ref_to_u8_window(&place.ty, self.llbc) {
+            return self.pair_place_parts(mir_bb, place);
+        }
         let window_place = tyref_is_u8_window(&place.ty, self.llbc)
             || tyref_is_mut_u8_slice(&place.ty, self.llbc)
             || matches!(
@@ -14028,6 +14033,97 @@ impl<'a> Lowering<'a> {
             .is_some_and(|fd| fd.item_meta.name_path_str() == "core::slice::<Impl>::is_empty")
     }
 
+    /// [`u8_slice_eq_call`] that is not already `ll_streq`: two STR views
+    /// are one word each and compare as strings.
+    pub(in crate::front::mir) fn u8_window_eq_call(
+        &self,
+        reg: &RegularCall,
+        args: &[Operand],
+    ) -> Option<bool> {
+        let negate = u8_slice_eq_call(reg, args, self.llbc)?;
+        (!args.iter().all(|op| self.operand_is_string_byte_view(op))).then_some(negate)
+    }
+
+    /// Both words of one side of [`Self::u8_window_eq_call`]. An owner
+    /// converted to a raw pointer here is pushed on `owners`.
+    fn u8_window_eq_operand(
+        &mut self,
+        mir_bb: usize,
+        op: &Operand,
+        owners: &mut Vec<Variable>,
+    ) -> Result<(Variable, Variable), LowerError> {
+        let (ptr, len) = if let Some(words) = self.pair_or_window_operand(mir_bb, op)? {
+            words
+        } else if self.operand_is_string_byte_view(op) {
+            let owner = self.resolve_operand(mir_bb, op.clone())?;
+            owners.push(owner.clone());
+            self.owner_to_window(mir_bb, owner, operand_tyref(op))?
+        } else if self.operand_is_list_view(op) {
+            let owner = self.resolve_operand(mir_bb, op.clone())?;
+            owners.push(owner.clone());
+            self.emit_list_view_to_window(mir_bb, owner)?
+        } else if let Some(words) = self.u8_array_eq_operand(mir_bb, op) {
+            owners.push(self.resolve_operand(mir_bb, op.clone())?);
+            words
+        } else {
+            return Err(LowerError::Unsupported(format!(
+                "bb{mir_bb}: [u8] comparison operand without a length word"
+            )));
+        };
+        Ok((self.ensure_window_ccharp(mir_bb, ptr), len))
+    }
+
+    /// The window of a `[u8; N]` behind one or two references. `&a` of a
+    /// local that holds a reference is the same word.
+    fn u8_array_eq_operand(&mut self, mir_bb: usize, op: &Operand) -> Option<(Variable, Variable)> {
+        let (Operand::Copy(place) | Operand::Move(place)) = op else {
+            return None;
+        };
+        let pointee = ref_pointee_ty(&place.ty, self.llbc)?;
+        let ty = if ref_pointee_ty(&pointee, self.llbc).is_some() {
+            pointee
+        } else {
+            clone_tyref(&place.ty)
+        };
+        let array = Place {
+            kind: place.kind.clone(),
+            ty,
+        };
+        self.u8_array_unsize_source(mir_bb, &array)
+    }
+
+    /// Two windows compare by length and bytes (`rstr.py`
+    /// `LLHelpers.ll_streq`; `AbstractStringRepr.rtype_ne` negates it). A
+    /// `BinOp` on the data words would be `rptr.py` `ptr_eq`.
+    pub(in crate::front::mir) fn lower_u8_window_eq(
+        &mut self,
+        mir_bb: usize,
+        args: &[Operand],
+        negate: bool,
+        dest_local: usize,
+    ) -> Result<(), LowerError> {
+        let mut owners = Vec::new();
+        let mut words = Vec::with_capacity(4);
+        for op in args {
+            let (ptr, len) = self.u8_window_eq_operand(mir_bb, op, &mut owners)?;
+            words.extend([ptr, len]);
+        }
+        let equal = self.emit_path_call(mir_bb, majit_ir::rvec::SLICE_EQ_C, words, ValueType::Bool);
+        self.emit_converted_window_owner_keepalives(mir_bb, owners);
+        let result = if negate {
+            let bb_id = self.emit_bb(mir_bb);
+            self.int_eq_zero(bb_id, equal)
+        } else {
+            equal
+        };
+        if self.is_cell_local(dest_local) {
+            self.emit_cell_store(mir_bb, dest_local, result)?;
+        } else {
+            self.local_var[dest_local] = Some(LocalValue::One(result));
+        }
+        Ok(())
+    }
+
     /// `len == 0`. `<[T]>::is_empty` and `Vec::is_empty` share this tail
     /// (`rlist.py` `ll_length` compared with zero). The dest is the bool.
     pub(in crate::front::mir) fn emit_int_eq_zero(
@@ -14036,6 +14132,11 @@ impl<'a> Lowering<'a> {
         dest_local: usize,
         len: Variable,
     ) {
+        let res = self.int_eq_zero(bb_id, len);
+        self.local_var[dest_local] = Some(LocalValue::One(res));
+    }
+
+    fn int_eq_zero(&mut self, bb_id: BlockId, value: Variable) -> Variable {
         let zero = self
             .graph
             .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
@@ -14050,12 +14151,12 @@ impl<'a> Lowering<'a> {
             result: Some(res.clone()),
             kind: OpKind::BinOp {
                 op: "eq".to_string(),
-                lhs: len,
+                lhs: value,
                 rhs: zero,
                 result_ty: ValueType::Int,
             },
         });
-        self.local_var[dest_local] = Some(LocalValue::One(res));
+        res
     }
 
     /// `Vec::as_slice` / `<[T]>::as_slice` — a borrowed slice view of the

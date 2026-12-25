@@ -791,6 +791,24 @@ pub fn ll_slice_contains_c(items: usize, length: usize, item: usize) -> bool {
     false
 }
 
+/// `rstr.py` `LLHelpers.ll_streq` over the characters of two byte
+/// `(items, length)` slices: the lengths, then every byte. The items are raw
+/// memory, so the answer is not elidable the way it is for `STR`.
+#[majit_macros::dont_look_inside_cannot_raise]
+pub fn ll_slice_eq_c(items1: usize, length1: usize, items2: usize, length2: usize) -> bool {
+    if length1 != length2 {
+        return false;
+    }
+    let mut j = 0;
+    while j < length1 {
+        if ll_slice_getitem_fast_c(items1, j) != ll_slice_getitem_fast_c(items2, j) {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+
 /// The item at `addr`, an [`ll_slice_get_addr_i`] result, or `default` when
 /// `addr` is 0: `opt.copied().unwrap_or(default)`.
 pub fn ll_slice_load_or_i(addr: usize, default: usize) -> usize {
@@ -2130,6 +2148,18 @@ mod tests {
     }
 
     #[test]
+    fn slice_eq_c_compares_lengths_then_bytes() {
+        let a: Vec<u8> = vec![1, 0, 3];
+        let b: Vec<u8> = vec![1, 0, 3, 4];
+        let (a_items, b_items) = (a.as_ptr() as usize, b.as_ptr() as usize);
+        assert!(ll_slice_eq_c(a_items, 3, b_items, 3));
+        assert!(!ll_slice_eq_c(a_items, 3, b_items, 4));
+        assert!(!ll_slice_eq_c(a_items, 2, a_items, 3));
+        assert!(!ll_slice_eq_c(a_items, 2, b_items + 1, 2));
+        assert!(ll_slice_eq_c(a_items, 0, b_items + 1, 0));
+    }
+
+    #[test]
     fn helpers_grow_and_reverse_a_host_vec() {
         let mut v = ll_vec_newemptylist_i();
         for item in 0..40 {
@@ -2570,6 +2600,7 @@ mod tests {
             "ll_slice_arraycopy_r",
             "ll_gcarray_arraycopy_r",
             "ll_slice_contains_c",
+            "ll_slice_eq_c",
         ] {
             let path = format!("{module}::{leaf}");
             assert!(

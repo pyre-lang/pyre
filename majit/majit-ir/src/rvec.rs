@@ -707,6 +707,9 @@ pub const SLICE_BOUNDS_PANIC: &str = "majit_rlib::lltypesystem::rvec::ll_slice_b
 /// is one (`Array(Char)`); the one-word `ll_slice_contains_i` helpers are
 /// not this path.
 pub const SLICE_CONTAINS_C: &str = "majit_rlib::lltypesystem::rvec::ll_slice_contains_c";
+/// `ll_slice_eq_c`: `ll_streq` over two byte slices, each an items word and
+/// a length word.
+pub const SLICE_EQ_C: &str = "majit_rlib::lltypesystem::rvec::ll_slice_eq_c";
 
 /// `ll_slice_len_slot_new`: the caller allocates the one-word out-param slot
 /// a slice-returning callee stores the length into.

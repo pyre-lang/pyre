@@ -173,6 +173,15 @@ impl<'a> Lowering<'a> {
         }
         let peeled = self.tyref_peel_ref_to_pointee(ty);
         let ty = peeled.as_ref().unwrap_or(ty);
+        // A slice is `{data, len}`. Its data word compares by address
+        // (`rptr.py` `ptr_eq`), which is not the comparison of the items.
+        if tyref_node(ty, self.llbc)
+            .and_then(|node| strip_ty_wrappers(node, self.llbc))
+            .and_then(|node| node.as_object())
+            .is_some_and(|obj| obj.contains_key("Slice") || obj.contains_key("DynTrait"))
+        {
+            return None;
+        }
         match self.value_type_of(ty) {
             ty @ (ValueType::Int | ValueType::Unsigned | ValueType::Float | ValueType::Bool) => {
                 Some(ty)

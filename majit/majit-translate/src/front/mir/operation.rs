@@ -8524,6 +8524,7 @@ impl<'a> Lowering<'a> {
                             }
                             let src_is_nested_slice_ref = operand_tyref(&op).is_some_and(|ty| {
                                 tyref_ref_to_pair_slice_item_kind(ty, self.llbc).is_some()
+                                    || tyref_is_shared_ref_to_u8_window(ty, self.llbc)
                             });
                             // A one-word `&mut [u8]` field is the list header
                             // (`rlist.py` `ll_items` / `ll_length` stay
@@ -15696,8 +15697,10 @@ impl<'a> Lowering<'a> {
                 // word; the length stays in the shadow (`link_word`).
                 // A fat `&dyn Trait` pair's one-word consumer sees the
                 // data word the same way. `Result<&[T], E>` local 0 is
-                // the same shape. Word-sized pair slices still refuse a
-                // one-word read.
+                // the same shape. Word-sized pair slices and a `&&[u8]`
+                // refuse a one-word read: a return or a field store takes
+                // the whole value (`callparse.py` `getrresult`,
+                // `rptr.py` `rtype_setattr`).
                 let local = i as usize;
                 if self
                     .body

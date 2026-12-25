@@ -5573,6 +5573,38 @@ pub(in crate::front::mir) fn regular_call_name_path(
     llbc.fn_by_id(*id).map(|fd| fd.item_meta.name_path())
 }
 
+/// `a == b` / `a != b` where at least one side is a shared `[u8]` slice and
+/// the other a `[u8]` slice or a `[u8; N]`, either as `<[u8] as PartialEq>`
+/// or through the blanket `&A == &B` impl. `Some(true)` is `ne`.
+pub(in crate::front::mir) fn u8_slice_eq_call(
+    reg: &RegularCall,
+    args: &[Operand],
+    llbc: &Llbc,
+) -> Option<bool> {
+    let negate = match regular_call_name_path(reg, llbc)?.as_str() {
+        "core::cmp::impls::<Impl>::eq" | "core::slice::cmp::<Impl>::eq" => false,
+        "core::cmp::impls::<Impl>::ne" | "core::slice::cmp::<Impl>::ne" => true,
+        _ => return None,
+    };
+    let [lhs, rhs] = args else {
+        return None;
+    };
+    let (lhs, rhs) = (operand_tyref(lhs)?, operand_tyref(rhs)?);
+    let is_slice = |ty: &TyRef| {
+        tyref_is_shared_ref_to_u8_window(ty, llbc) || tyref_is_shared_u8_slice(ty, llbc)
+    };
+    let is_array = |ty: &TyRef| {
+        let ty = ref_pointee_ty(ty, llbc).unwrap_or_else(|| ty.clone());
+        let ty = ref_pointee_ty(&ty, llbc).unwrap_or(ty);
+        tyref_raw_array_parts(&ty, llbc).is_some_and(|(item, _)| {
+            json_ty_scalar_element_spelling(item, llbc).as_deref() == Some("u8")
+        })
+    };
+    let (lhs_slice, rhs_slice) = (is_slice(lhs), is_slice(rhs));
+    ((lhs_slice || rhs_slice) && (lhs_slice || is_array(lhs)) && (rhs_slice || is_array(rhs)))
+        .then_some(negate)
+}
+
 /// `core::ptr::null_mut` / `null` and the `std::ptr` re-exports.
 pub(in crate::front::mir) fn is_core_ptr_null_fun_path(path: &str) -> bool {
     matches!(

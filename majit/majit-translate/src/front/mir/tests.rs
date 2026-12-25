@@ -9193,6 +9193,818 @@ fn window_by_value_vec_u8_borrow_uses_gc_list_repr() {
     );
 }
 
+fn window_ref_ref() -> serde_json::Value {
+    serde_json::json!({"Ref": ["Erased", window_shared_slice(), "Shared"]})
+}
+
+fn window_ref_ref_local(i: u64) -> serde_json::Value {
+    window_place(serde_json::json!({"Local": i}), &window_ref_ref())
+}
+
+/// `fn seek(this: &&[u8], n: usize) -> *const u8 { this[n..].as_ptr() }`,
+/// the MIR of `StrDrive::adjust_cursor` for `&[u8]`.
+fn window_ref_ref_seek(def_id: u64) -> serde_json::Value {
+    let shared = window_shared_slice();
+    let ref_ref = window_ref_ref();
+    let usize_ty = window_usize();
+    let range_ty = serde_json::json!({"Adt": {"id": 0, "builtin": null, "generics": {
+        "regions": [], "types": [window_usize()], "const_generics": [], "trait_refs": []
+    }}});
+    let (unwind, _) = window_unwind_and_return_blocks();
+    let deref = window_place(
+        serde_json::json!({"Projection": [window_ref_ref_local(1), "Deref"]}),
+        &shared,
+    );
+    let place = |i: u64, ty: &serde_json::Value| window_place(serde_json::json!({"Local": i}), ty);
+    let assign = |dest: serde_json::Value, rvalue: serde_json::Value| serde_json::json!({"span": window_span(), "kind": {"Assign": [dest, rvalue]}});
+    serde_json::json!({
+        "def_id": def_id,
+        "item_meta": window_meta(&["fixture", "seek"], true),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [ref_ref, usize_ty],
+            "output": window_const_u8_ptr()
+        },
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 2, "locals": [
+                window_local(0, &window_const_u8_ptr()),
+                window_local(1, &window_ref_ref()),
+                window_local(2, &window_usize()),
+                window_local(3, &shared),
+                window_local(4, &range_ty),
+                window_local(5, &shared)
+            ]},
+            "body": [
+                {
+                    "statements": [
+                        assign(place(3, &shared), serde_json::json!({"Ref": {
+                            "place": window_place(
+                                serde_json::json!({"Projection": [deref.clone(), "Deref"]}),
+                                &window_slice(),
+                            ),
+                            "kind": "Shared",
+                            "ptr_metadata": {"Read": window_place(
+                                serde_json::json!({"Projection": [deref, "PtrMetadata"]}),
+                                &window_usize(),
+                            )}
+                        }})),
+                        assign(place(4, &range_ty), serde_json::json!({"Aggregate": [
+                            {"Adt": [{"id": 0, "builtin": null, "generics": {
+                                "regions": [], "types": [window_usize()],
+                                "const_generics": [], "trait_refs": []
+                            }}, null, null]},
+                            [{"Read": place(2, &window_usize())}]
+                        ]}))
+                    ],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 4},
+                            "generics": window_empty_generics()
+                        }},
+                        "args": [{"Move": place(3, &shared)}, {"Move": place(4, &range_ty)}]},
+                        "dest": place(5, &shared), "target": 2, "on_unwind": 1}}}
+                },
+                unwind,
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 5},
+                            "generics": window_empty_generics()
+                        }},
+                        "args": [{"Move": place(5, &shared)}]},
+                        "dest": place(0, &window_const_u8_ptr()), "target": 3, "on_unwind": 1}}}
+                },
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": "Return"}
+                }
+            ]
+        }}
+    })
+}
+
+/// `fn name(input) -> *const u8 { _2 = &<place of input>; callee(_2, 0) }`.
+fn window_ref_ref_caller(
+    def_id: u64,
+    name: &str,
+    input: &serde_json::Value,
+    borrowed: serde_json::Value,
+    callee: u64,
+) -> serde_json::Value {
+    let (unwind, _) = window_unwind_and_return_blocks();
+    serde_json::json!({
+        "def_id": def_id,
+        "item_meta": window_meta(&["fixture", name], true),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [input, window_usize()],
+            "output": window_const_u8_ptr()
+        },
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 2, "locals": [
+                window_local(0, &window_const_u8_ptr()),
+                window_local(1, input),
+                window_local(2, &window_usize()),
+                window_local(3, &window_ref_ref())
+            ]},
+            "body": [
+                {
+                    "statements": [{"span": window_span(), "kind": {"Assign": [
+                        window_ref_ref_local(3),
+                        {"Ref": {"place": borrowed, "kind": "Shared", "ptr_metadata": null}}
+                    ]}}],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": callee},
+                            "generics": window_empty_generics()
+                        }},
+                        "args": [
+                            {"Move": window_ref_ref_local(3)},
+                            {"Read": window_place(
+                                serde_json::json!({"Local": 2}),
+                                &window_usize(),
+                            )}
+                        ]},
+                        "dest": window_place(
+                            serde_json::json!({"Local": 0}),
+                            &window_const_u8_ptr(),
+                        ), "target": 2, "on_unwind": 1}}}
+                },
+                unwind,
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": "Return"}
+                }
+            ]
+        }}
+    })
+}
+
+fn window_ref_ref_llbc() -> majit_charon_reader::Llbc {
+    let shared = window_shared_slice();
+    let holder = serde_json::json!({"Adt": {
+        "id": 1, "builtin": null, "generics": window_empty_generics()
+    }});
+    let holder_ref = serde_json::json!({"Ref": ["Erased", holder, "Shared"]});
+    let types = vec![
+        serde_json::json!({
+            "def_id": 0,
+            "item_meta": window_meta(&["core", "ops", "range", "RangeFrom"], false),
+            "kind": {"Struct": [{"name": "start", "ty": window_usize(), "attr_info": null}]}
+        }),
+        serde_json::json!({
+            "def_id": 1,
+            "item_meta": window_meta(&["fixture", "Holder"], true),
+            "kind": {"Struct": [{"name": "string", "ty": shared, "attr_info": null}]}
+        }),
+    ];
+    let field = window_place(
+        serde_json::json!({"Projection": [
+            window_place(
+                serde_json::json!({"Projection": [
+                    window_place(serde_json::json!({"Local": 1}), &holder_ref),
+                    "Deref"
+                ]}),
+                &holder,
+            ),
+            {"Field": [null, 0]}
+        ]}),
+        &shared,
+    );
+    let local = window_place(serde_json::json!({"Local": 1}), &shared);
+    window_llbc(
+        types,
+        vec![
+            window_ref_ref_seek(0),
+            window_ref_ref_caller(1, "seek_local", &shared, local.clone(), 0),
+            window_ref_ref_caller(2, "seek_field", &holder_ref, field, 0),
+            window_ref_ref_caller(3, "seek_opaque", &shared, local, 6),
+            window_opaque_fun(
+                4,
+                &["core", "slice", "index", "<Impl>", "index"],
+                vec![shared.clone(), window_usize()],
+                shared.clone(),
+            ),
+            window_opaque_fun(
+                5,
+                &["core", "slice", "<Impl>", "as_ptr"],
+                vec![shared],
+                window_const_u8_ptr(),
+            ),
+            window_opaque_fun(
+                6,
+                &["foreign", "seek"],
+                vec![window_ref_ref(), window_usize()],
+                window_const_u8_ptr(),
+            ),
+        ],
+    )
+}
+
+/// A shared `&&[u8]` parameter is the window it refers to
+/// (`rtuple.py` `TupleRepr` has no pointer to a tuple item): the data
+/// word and the length arrive as two inputs, and `this[n..]` offsets the
+/// data word.
+#[test]
+fn ref_to_window_param_is_the_window_pair() {
+    let llbc = window_ref_ref_llbc();
+    let graph = crate::test_support::lower_function(&llbc, "seek").expect("lower seek");
+    assert_eq!(
+        graph.block(graph.startblock).inputargs.len(),
+        3,
+        "data word, length and n; graph={}",
+        graph.dump()
+    );
+    let leafs = window_call_leafs(&graph);
+    assert!(
+        !leafs.iter().any(|leaf| leaf == "index"),
+        "the range index is the in-frame subslice; leafs={leafs:?} graph={}",
+        graph.dump()
+    );
+    assert!(
+        !graph_ops(&graph)
+            .iter()
+            .any(|op| matches!(op.kind, crate::model::OpKind::FieldRead { .. })),
+        "nothing is read through the data word; graph={}",
+        graph.dump()
+    );
+}
+
+/// `&local` and `&holder.string` pass both words of the window.
+#[test]
+fn ref_to_window_argument_carries_the_length() {
+    let llbc = window_ref_ref_llbc();
+    for name in ["seek_local", "seek_field"] {
+        let graph = crate::test_support::lower_function(&llbc, name)
+            .unwrap_or_else(|err| panic!("lower {name}: {err:?}"));
+        let args: Vec<usize> = graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .filter_map(|op| match &op.kind {
+                crate::model::OpKind::Call {
+                    target: crate::model::CallTarget::FunctionPath { segments, .. },
+                    args,
+                    ..
+                } if segments.last().is_some_and(|leaf| leaf == "seek") => Some(args.len()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            args,
+            [3],
+            "{name} passes data, length and n; graph={}",
+            graph.dump()
+        );
+    }
+}
+
+/// `fn name(a: &[u8], b: &[u8]) -> bool { a <leaf> b }` through the
+/// blanket `impl PartialEq<&B> for &A`, which takes `(&a, &b)`. With
+/// `through_cell` the result lands in a local whose address was taken.
+fn window_eq_graph(leaf: &str, through_cell: bool) -> crate::model::FunctionGraph {
+    let shared = window_shared_slice();
+    let bool_ty = serde_json::json!({"Scalar": "Bool"});
+    let (unwind, mut ret) = window_unwind_and_return_blocks();
+    let borrow = |dest: u64, src: u64| {
+        serde_json::json!({"span": window_span(), "kind": {"Assign": [
+            window_ref_ref_local(dest),
+            {"Ref": {
+                "place": window_place(serde_json::json!({"Local": src}), &shared),
+                "kind": "Shared",
+                "ptr_metadata": null
+            }}
+        ]}})
+    };
+    let bool_ptr = serde_json::json!({"RawPtr": [bool_ty, "Mut"]});
+    let place = |i: u64, ty: &serde_json::Value| window_place(serde_json::json!({"Local": i}), ty);
+    let mut statements = vec![borrow(3, 1), borrow(4, 2)];
+    let dest = if through_cell {
+        statements.push(
+            serde_json::json!({"span": window_span(), "kind": {"Assign": [
+                place(6, &bool_ptr),
+                {"RawPtr": {"place": place(5, &bool_ty), "kind": "Mut", "ptr_metadata": null}}
+            ]}}),
+        );
+        ret["statements"] = serde_json::json!([{"span": window_span(), "kind": {"Assign": [
+            place(0, &bool_ty),
+            {"Use": [{"Read": place(5, &bool_ty)}, "No"]}
+        ]}}]);
+        5
+    } else {
+        0
+    };
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "same_bytes"], true),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [shared, shared],
+            "output": bool_ty
+        },
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 2, "locals": [
+                window_local(0, &bool_ty),
+                window_local(1, &shared),
+                window_local(2, &shared),
+                window_local(3, &window_ref_ref()),
+                window_local(4, &window_ref_ref()),
+                window_local(5, &bool_ty),
+                window_local(6, &bool_ptr)
+            ]},
+            "body": [
+                {
+                    "statements": statements,
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 1},
+                            "generics": window_empty_generics()
+                        }},
+                        "args": [
+                            {"Move": window_ref_ref_local(3)},
+                            {"Move": window_ref_ref_local(4)}
+                        ]},
+                        "dest": place(dest, &bool_ty),
+                        "target": 2, "on_unwind": 1}}}
+                },
+                unwind,
+                ret
+            ]
+        }}
+    });
+    let llbc = window_llbc(
+        Vec::new(),
+        vec![
+            caller,
+            window_opaque_fun(
+                1,
+                &["core", "cmp", "impls", "<Impl>", leaf],
+                vec![window_ref_ref(), window_ref_ref()],
+                bool_ty,
+            ),
+        ],
+    );
+    crate::test_support::lower_function(&llbc, "same_bytes")
+        .unwrap_or_else(|err| panic!("lower {leaf}: {err:?}"))
+}
+
+/// Two windows compare by length and bytes (`rstr.py` `ll_streq`), so
+/// both words of each side reach the helper and no `BinOp` compares the
+/// data words.
+#[test]
+fn window_equality_compares_lengths_and_bytes() {
+    use crate::model::OpKind;
+
+    for (leaf, negated) in [("eq", false), ("ne", true)] {
+        let graph = window_eq_graph(leaf, false);
+        let (equal, args) = slice_eq_call(&graph);
+        assert_eq!(
+            args,
+            graph.block(graph.startblock).inputargs,
+            "{leaf} passes a, len(a), b, len(b); graph={}",
+            graph.dump()
+        );
+        let compared: Vec<_> = window_graph_ops(&graph)
+            .iter()
+            .filter_map(|op| match &op.kind {
+                OpKind::BinOp { op, lhs, .. } => Some((op.as_str(), lhs.clone())),
+                _ => None,
+            })
+            .collect();
+        let expected = if negated {
+            vec![("eq", equal)]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(compared, expected, "{leaf}: graph={}", graph.dump());
+    }
+}
+
+/// A result local whose address was taken lives in a raw cell
+/// (`rffi.py` `CArrayPtr`): the comparison is stored there and the later
+/// read loads it.
+#[test]
+fn window_equality_result_is_stored_in_its_cell() {
+    use crate::model::OpKind;
+
+    for (leaf, negated) in [("eq", false), ("ne", true)] {
+        let graph = window_eq_graph(leaf, true);
+        let ops = window_graph_ops(&graph);
+        let (equal, _) = slice_eq_call(&graph);
+        let result = if negated {
+            ops.iter()
+                .find_map(|op| match &op.kind {
+                    OpKind::BinOp { lhs, .. } if *lhs == equal => op.result.clone(),
+                    _ => None,
+                })
+                .expect("ne negates the comparison")
+        } else {
+            equal
+        };
+        let cell = ops
+            .iter()
+            .find_map(|op| match &op.kind {
+                OpKind::RawMalloc { owner, .. } if owner == super::RAW_SCALAR_CELL_OWNER => {
+                    op.result.clone()
+                }
+                _ => None,
+            })
+            .expect("the result local is a raw cell");
+        let stores: Vec<_> = ops
+            .iter()
+            .filter_map(|op| match &op.kind {
+                OpKind::RawStore { base, value, .. } => Some((base.clone(), value.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(stores, [(cell, result)], "{leaf}: graph={}", graph.dump());
+        assert!(
+            ops.iter()
+                .any(|op| matches!(op.kind, OpKind::RawLoad { .. })),
+            "{leaf}: the return value is loaded from the cell; graph={}",
+            graph.dump()
+        );
+    }
+}
+
+/// `fn is_ab(host: &[u8]) -> bool { host == b"AB" }`, or with `literal`
+/// false `fn is_ab(host: &[u8], b: &[u8; 2]) -> bool { host == b }`.
+fn window_eq_array_graph(literal: bool) -> crate::model::FunctionGraph {
+    let shared = window_shared_slice();
+    let bool_ty = serde_json::json!({"Scalar": "Bool"});
+    let u8_ty = window_u8();
+    let byte = |value: &str| {
+        serde_json::json!({"Const": [
+            {"Integer": {"Unsigned": ["U8", value]}},
+            u8_ty
+        ]})
+    };
+    let two = serde_json::json!([{"Integer": {"Unsigned": ["Usize", "2"]}}, window_usize()]);
+    let array = serde_json::json!({"Array": [u8_ty, two, null]});
+    let array_ref = serde_json::json!({"Ref": ["Erased", array, "Shared"]});
+    let array_ref_ref = serde_json::json!({"Ref": ["Erased", array_ref, "Shared"]});
+    let place = |i: u64, ty: &serde_json::Value| window_place(serde_json::json!({"Local": i}), ty);
+    let borrow = |dest: serde_json::Value, src: serde_json::Value| {
+        serde_json::json!({"span": window_span(), "kind": {"Assign": [
+            dest,
+            {"Ref": {"place": src, "kind": "Shared", "ptr_metadata": null}}
+        ]}})
+    };
+    let (unwind, ret) = window_unwind_and_return_blocks();
+    let (inputs, arg_count, array_local, source) = if literal {
+        (vec![shared.clone()], 1, &array, 3)
+    } else {
+        (vec![shared.clone(), array_ref.clone()], 2, &array_ref, 2)
+    };
+    let mut statements = vec![
+        borrow(place(4, &array_ref_ref), place(source, &array_ref)),
+        borrow(window_ref_ref_local(5), place(1, &shared)),
+    ];
+    if literal {
+        statements.splice(
+            0..0,
+            [
+                serde_json::json!({"span": window_span(), "kind": {"Assign": [
+                    place(2, &array),
+                    {"Aggregate": [{"Array": [u8_ty, {"Const": two}]}, [byte("65"), byte("66")]]}
+                ]}}),
+                borrow(place(3, &array_ref), place(2, &array)),
+            ],
+        );
+    }
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "is_ab"], true),
+        "signature": {"is_unsafe": false, "inputs": inputs, "output": bool_ty},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": arg_count, "locals": [
+                window_local(0, &bool_ty),
+                window_local(1, &shared),
+                window_local(2, array_local),
+                window_local(3, &array_ref),
+                window_local(4, &array_ref_ref),
+                window_local(5, &window_ref_ref())
+            ]},
+            "body": [
+                {
+                    "statements": statements,
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 1},
+                            "generics": window_empty_generics()
+                        }},
+                        "args": [
+                            {"Move": window_ref_ref_local(5)},
+                            {"Move": place(4, &array_ref_ref)}
+                        ]},
+                        "dest": place(0, &bool_ty), "target": 2, "on_unwind": 1}}}
+                },
+                unwind,
+                ret
+            ]
+        }}
+    });
+    let llbc = window_llbc(
+        Vec::new(),
+        vec![
+            caller,
+            window_opaque_fun(
+                1,
+                &["core", "cmp", "impls", "<Impl>", "eq"],
+                vec![window_ref_ref(), array_ref_ref],
+                bool_ty,
+            ),
+        ],
+    );
+    crate::test_support::lower_function(&llbc, "is_ab").expect("lower is_ab")
+}
+
+/// Result and arguments of the one `ll_slice_eq_c` call in `graph`.
+fn slice_eq_call(graph: &crate::model::FunctionGraph) -> (Variable, Vec<Variable>) {
+    use crate::model::{CallTarget, OpKind};
+
+    let calls: Vec<_> = window_graph_ops(graph)
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                args,
+                ..
+            } if segments.last().is_some_and(|seg| seg == "ll_slice_eq_c") => Some((
+                op.result.clone().expect("the comparison has a result"),
+                args.iter()
+                    .map(|arg| arg.as_variable().cloned().expect("a Variable argument"))
+                    .collect(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(calls.len(), 1, "graph={}", graph.dump());
+    calls.into_iter().next().unwrap()
+}
+
+/// Path leaf and Variable arguments of the call that defines `value`.
+fn window_defining_call(
+    graph: &crate::model::FunctionGraph,
+    value: &Variable,
+) -> (String, Vec<Variable>) {
+    use crate::model::{CallTarget, OpKind};
+
+    window_graph_ops(graph)
+        .iter()
+        .find_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                args,
+                ..
+            } if op.result.as_ref() == Some(value) => Some((
+                segments.last().expect("a path").clone(),
+                args.iter()
+                    .filter_map(|arg| arg.as_variable().cloned())
+                    .collect(),
+            )),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no call defines {value:?}; graph={}", graph.dump()))
+}
+
+/// The literal stays a constant string, and its characters and length are
+/// the second window.
+#[test]
+fn window_equality_with_byte_literal_reads_the_constant_string() {
+    let graph = window_eq_array_graph(true);
+    assert!(
+        const_byte_str_graph_has_str_const(&graph),
+        "the literal is a constant string; graph={}",
+        graph.dump()
+    );
+    let (_, args) = slice_eq_call(&graph);
+    let [host, host_len, chars, len] = args.as_slice() else {
+        panic!("two windows; graph={}", graph.dump());
+    };
+    let inputs = &graph.block(graph.startblock).inputargs;
+    assert_eq!([host, host_len], [&inputs[0], &inputs[1]]);
+    let (chars_of, chars_args) = window_defining_call(&graph, chars);
+    let (len_of, len_args) = window_defining_call(&graph, len);
+    assert_eq!(chars_of, "__majit_get_raw_address_of_string");
+    assert_eq!(len_of, "__strlen");
+    assert_eq!(chars_args, len_args, "graph={}", graph.dump());
+    assert_eq!(window_defining_call(&graph, &len_args[0]).0, "AB");
+}
+
+/// A `&[u8; 2]` parameter is the window of its address and the static
+/// length 2.
+#[test]
+fn window_equality_with_byte_array_uses_the_static_length() {
+    let graph = window_eq_array_graph(false);
+    let (_, args) = slice_eq_call(&graph);
+    let [host, host_len, items, len] = args.as_slice() else {
+        panic!("two windows; graph={}", graph.dump());
+    };
+    let inputs = &graph.block(graph.startblock).inputargs;
+    assert_eq!([host, host_len], [&inputs[0], &inputs[1]]);
+    let (to_ptr, address) = window_defining_call(&graph, items);
+    assert_eq!(to_ptr, "cast_int_to_ptr");
+    let (to_int, array) = window_defining_call(&graph, &address[0]);
+    assert_eq!(to_int, "cast_ptr_to_int");
+    assert_eq!(array, [inputs[2].clone()], "graph={}", graph.dump());
+    assert!(
+        window_graph_ops(&graph).iter().any(|op| {
+            op.result.as_ref() == Some(len) && matches!(op.kind, crate::model::OpKind::ConstUInt(2))
+        }),
+        "the array length is the second length word; graph={}",
+        graph.dump()
+    );
+}
+
+/// A return or a field store of a window-pair `&&[u8]` takes the whole
+/// value (`callparse.py` `getrresult`, `rptr.py` `rtype_setattr`); the
+/// data word alone is refused.
+#[test]
+fn ref_to_window_is_not_returned_or_stored_as_its_data_word() {
+    let holder = serde_json::json!({"Adt": {
+        "id": 0, "builtin": null, "generics": window_empty_generics()
+    }});
+    let holder_mut = serde_json::json!({"Ref": ["Erased", holder, "Mut"]});
+    let field = window_place(
+        serde_json::json!({"Projection": [
+            window_place(
+                serde_json::json!({"Projection": [
+                    window_place(serde_json::json!({"Local": 2}), &holder_mut),
+                    "Deref"
+                ]}),
+                &holder,
+            ),
+            {"Field": [null, 0]}
+        ]}),
+        &window_ref_ref(),
+    );
+    let unit = serde_json::json!({"Tuple": []});
+    let function = |def_id: u64, name: &str, output: &serde_json::Value, dest| {
+        serde_json::json!({
+            "def_id": def_id,
+            "item_meta": window_meta(&["fixture", name], true),
+            "signature": {
+                "is_unsafe": false,
+                "inputs": [window_ref_ref(), holder_mut],
+                "output": output
+            },
+            "body": {"Unstructured": {
+                "span": window_span(),
+                "locals": {"arg_count": 2, "locals": [
+                    window_local(0, output),
+                    window_local(1, &window_ref_ref()),
+                    window_local(2, &holder_mut)
+                ]},
+                "body": [{
+                    "statements": [{"span": window_span(), "kind": {"Assign": [
+                        dest,
+                        {"Use": [{"Read": window_ref_ref_local(1)}, "No"]}
+                    ]}}],
+                    "terminator": {"span": window_span(), "kind": "Return"}
+                }]
+            }}
+        })
+    };
+    let llbc = window_llbc(
+        vec![serde_json::json!({
+            "def_id": 0,
+            "item_meta": window_meta(&["fixture", "Saved"], true),
+            "kind": {"Struct": [{"name": "saved", "ty": window_ref_ref(), "attr_info": null}]}
+        })],
+        vec![
+            function(0, "identity", &window_ref_ref(), window_ref_ref_local(0)),
+            function(1, "save", &unit, field),
+        ],
+    );
+    for name in ["identity", "save"] {
+        let err = crate::test_support::lower_function(&llbc, name)
+            .map(|graph| graph.dump())
+            .expect_err("a window pair is not one word");
+        assert!(
+            format!("{err:?}").contains("pair"),
+            "{name}: unexpected error: {err:?}"
+        );
+    }
+}
+
+/// A trait call resolved to one impl is the direct call of that impl's
+/// method (`rpbc.py` `MethodsPBCRepr`), so it passes the length too.
+#[test]
+fn ref_to_window_argument_of_resolved_trait_call_carries_the_length() {
+    let shared = window_shared_slice();
+    let impl_generics = window_empty_generics();
+    let trait_ref = serde_json::json!({
+        "kind": {"TraitImpl": {"id": 0, "generics": impl_generics}},
+        "trait_decl_ref": {"skip_binder": {"id": 0, "generics": {
+            "regions": [], "types": [shared.clone()], "const_generics": [], "trait_refs": []
+        }}}
+    });
+    let mut caller = window_ref_ref_caller(
+        1,
+        "seek_trait",
+        &shared,
+        window_place(serde_json::json!({"Local": 1}), &shared),
+        0,
+    );
+    *caller
+        .pointer_mut("/body/Unstructured/body/0/terminator/kind/Call/call/func/Regular/kind")
+        .expect("the call of the first block") = serde_json::json!({"Trait": [trait_ref, 0]});
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [{
+                "def_id": 0,
+                "item_meta": window_meta(&["core", "ops", "range", "RangeFrom"], false),
+                "kind": {"Struct": [{"name": "start", "ty": window_usize(), "attr_info": null}]}
+            }],
+            "fun_decls": [
+                window_ref_ref_seek(0),
+                caller,
+                window_opaque_fun(
+                    2,
+                    &["fixture", "unused_2"],
+                    vec![shared.clone()],
+                    window_const_u8_ptr(),
+                ),
+                window_opaque_fun(
+                    3,
+                    &["fixture", "unused_3"],
+                    vec![shared.clone()],
+                    window_const_u8_ptr(),
+                ),
+                window_opaque_fun(
+                    4,
+                    &["core", "slice", "index", "<Impl>", "index"],
+                    vec![shared.clone(), window_usize()],
+                    shared.clone(),
+                ),
+                window_opaque_fun(
+                    5,
+                    &["core", "slice", "<Impl>", "as_ptr"],
+                    vec![shared.clone()],
+                    window_const_u8_ptr(),
+                )
+            ],
+            "global_decls": [],
+            "trait_decls": [{
+                "def_id": 0,
+                "item_meta": window_meta(&["fixture", "Drive"], true),
+                "methods": [{"skip_binder": {"name": "seek"}}]
+            }],
+            "assoc_item_names": [{"types": [], "methods": ["seek"], "consts": []}],
+            "trait_impls": [{
+                "impl_trait": {"id": 0, "generics": {"types": [shared]}},
+                "generics": window_empty_generics(),
+                "methods": [{
+                    "kind": {"TraitMethod": [0, 0]},
+                    "skip_binder": {"id": 0}
+                }]
+            }]
+        }
+    });
+    let llbc = majit_charon_reader::Llbc::from_slice(file.to_string().as_bytes())
+        .expect("trait seek fixture Llbc parses");
+    let graph = crate::test_support::lower_function(&llbc, "seek_trait").expect("lower seek_trait");
+    let args: Vec<usize> = window_graph_ops(&graph)
+        .iter()
+        .filter_map(|op| match &op.kind {
+            crate::model::OpKind::Call {
+                target: crate::model::CallTarget::FunctionPath { segments, .. },
+                args,
+                ..
+            } if segments.last().is_some_and(|leaf| leaf == "seek") => Some(args.len()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(args, [3], "data, length and n; graph={}", graph.dump());
+}
+
+/// A callee without a body takes `&&[u8]` as one host pointer
+/// (`symbolic.py` `get_size`); the window's data word is not that pointer.
+#[test]
+fn ref_to_window_argument_of_opaque_callee_is_refused() {
+    let llbc = window_ref_ref_llbc();
+    let err = crate::test_support::lower_function(&llbc, "seek_opaque")
+        .expect_err("one-word formal cannot take a window pair");
+    assert!(
+        format!("{err:?}").contains("&&[T] one-word dest"),
+        "unexpected error: {err:?}"
+    );
+}
+
 /// A `&&[u8]` reborrow of a STR view is identity on the one `Ptr(STR)`
 /// word: the dest is not stamped as a second string pointer.
 #[test]
@@ -89301,6 +90113,76 @@ fn look_inside_bump_of_field_interior_passes_parent() {
                 if field.name == "f"
         )),
         "all-One bump must not getfield/setfield f; ops={all_one_ops:?}"
+    );
+}
+
+/// `bump(&mut obj.f)` with `obj: &mut Obj<i64>` and `struct Obj<T> { f: T }`:
+/// the BindingKey copy rebuilds the field place with `T` bound to the owner's
+/// type argument, so `f` is the same scalar field as in the caller
+/// (`InteriorPtrRepr.__init__` `resulttype`).
+#[test]
+fn look_inside_bump_of_generic_owner_field_interior_passes_parent() {
+    let i64_ty = interior_i64();
+    let obj_ty = interior_adt_with(0, vec![i64_ty.clone()]);
+    let mut_obj = mut_ref(&obj_ty);
+    let mut_i64 = mut_ref(&i64_ty);
+    let unit = interior_unit();
+    let field_place = interior_field(1, &mut_obj, &obj_ty, &i64_ty, 0);
+    let p_place = interior_place(2, &mut_i64);
+    let caller = interior_caller(
+        "call_bump_generic_f",
+        1,
+        vec![mut_obj.clone()],
+        unit.clone(),
+        vec![
+            interior_local(0, None, &unit),
+            interior_local(1, Some("obj"), &mut_obj),
+            interior_local(2, Some("p"), &mut_i64),
+        ],
+        vec![
+            interior_bb(
+                vec![assign_mut_field_borrow(p_place.clone(), field_place)],
+                interior_call(
+                    1,
+                    vec![interior_copy(p_place)],
+                    interior_place(0, &unit),
+                    1,
+                    2,
+                ),
+            ),
+            interior_bb(vec![], interior_return()),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    );
+    let generic_obj = interior_struct(
+        0,
+        &["fixture", "Obj"],
+        &[("f", serde_json::json!({"TypeVar": {"Bound": [0, 0]}}))],
+        8,
+        &[0],
+        false,
+    );
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![generic_obj],
+        vec![caller, bump_mut_i64_fun()],
+    );
+    let (_, cache) = super::lower_function_with_binding_cache(&llbc, "call_bump_generic_f")
+        .expect("lower bump(&mut obj.f) of a generic owner");
+    let copies = cache.graphs_for_fn(1);
+    assert_eq!(copies.len(), 1, "one BindingKey copy of bump");
+    let ops = graph_ops(copies[0]);
+    let parent = copies[0]
+        .block(copies[0].startblock)
+        .inputargs
+        .first()
+        .expect("bump BindingKey copy has the parent inputarg");
+    assert!(
+        ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::FieldRead { field, base, .. } if field.name == "f" && base == parent
+        )),
+        "*x must getfield f on the parent; ops={ops:?}"
     );
 }
 
