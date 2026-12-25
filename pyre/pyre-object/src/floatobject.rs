@@ -47,9 +47,9 @@ pub const W_FLOAT_GC_TYPE_ID: u32 = 2;
 pub static W_FLOAT_GC_TYPE_ID_CELL: crate::lltype::TypeIdCell =
     crate::lltype::TypeIdCell::with(W_FLOAT_GC_TYPE_ID);
 /// User-subclass float layout (`typedef.py` `_getusercls`). Unconditional,
-/// so its tid sits with the other closed ids (161) ahead of the
+/// so its tid sits with the other closed ids (160) ahead of the
 /// target-gated tail.
-pub const W_FLOAT_USER_GC_TYPE_ID: u32 = 162;
+pub const W_FLOAT_USER_GC_TYPE_ID: u32 = 161;
 /// `gctypelayout.py` `TypeLayoutBuilder.get_type_id` identity for `W_FloatObjectUser`.
 pub static W_FLOAT_USER_GC_TYPE_ID_CELL: crate::lltype::TypeIdCell =
     crate::lltype::TypeIdCell::with(W_FLOAT_USER_GC_TYPE_ID);
@@ -79,7 +79,8 @@ impl crate::lltype::GcType for W_FloatObjectUser {
 /// Both arms are `malloc_typed*` clusters `fuse_boxing_alloc` (`model.rs`)
 /// rewrites into `new_with_vtable` + payload `setfield_gc`. The
 /// `gc_interp::enabled` arm uses [`crate::lltype::malloc_typed_managed`]
-/// (no-collect nursery); the `PYRE_GC_INTERP=0` arm is [`newfloat`].
+/// (no-collect nursery); the `PYRE_GC_INTERP=0` arm is
+/// [`crate::lltype::malloc_typed`].
 /// `floatobject.py newfloat`.
 #[inline]
 pub fn w_float_new(value: f64) -> PyObjectRef {
@@ -94,19 +95,26 @@ pub fn w_float_new(value: f64) -> PyObjectRef {
             floatval: value,
         }) as PyObjectRef;
     }
-    newfloat(value)
+    crate::lltype::malloc_typed(W_FloatObject {
+        ob_header: PyObject {
+            ob_type: &FLOAT_TYPE as *const PyType,
+            w_class: get_instantiate(&FLOAT_TYPE),
+        },
+        floatval: value,
+    }) as PyObjectRef
 }
 
 /// `space.newfloat` / `W_FloatObject(floatval)` (`objspace.py newfloat`,
-/// `floatobject.py` `__init__`). Own graph so `fuse_boxing_alloc` rewrites
-/// the `malloc_typed` cluster to `new_with_vtable` + payload `setfield`.
+/// `floatobject.py` `__init__`): a collector allocation. Own graph so
+/// `fuse_boxing_alloc` rewrites the `malloc_typed_managed` cluster to
+/// `new_with_vtable` + payload `setfield`.
 /// Looked inside: `@dont_look_inside` would residualise the constructor
 /// PyPy traces. `_truediv` carries the same constructor body so its
 /// own graph has the New; other callers still `inline_call` this fused
 /// helper.
 #[inline(never)]
 pub fn newfloat(value: f64) -> PyObjectRef {
-    crate::lltype::malloc_typed(W_FloatObject {
+    crate::lltype::malloc_typed_managed(W_FloatObject {
         ob_header: PyObject {
             ob_type: &FLOAT_TYPE as *const PyType,
             w_class: get_instantiate(&FLOAT_TYPE),
@@ -194,6 +202,40 @@ mod tests {
         unsafe {
             assert!(is_float(obj));
             assert_eq!(w_float_get_value(obj), 3.25);
+        }
+    }
+
+    #[test]
+    fn newfloat_routes_through_managed_gc_alloc() {
+        use std::cell::Cell;
+
+        thread_local! {
+            static LAST_ALLOC: Cell<(u32, usize)> = const { Cell::new((0, 0)) };
+        }
+        fn record_alloc_hook(type_id: u32, payload_size: usize) -> crate::gc_hook::GCREF {
+            LAST_ALLOC.with(|cell| cell.set((type_id, payload_size)));
+            let layout = std::alloc::Layout::from_size_align(payload_size, 8).unwrap();
+            unsafe { std::alloc::alloc_zeroed(layout) as crate::gc_hook::GCREF }
+        }
+        struct ResetHook;
+        impl Drop for ResetHook {
+            fn drop(&mut self) {
+                crate::gc_hook::clear_gc_alloc_hook();
+            }
+        }
+
+        let _hook_lock = crate::gc_hook::hook_test_guard();
+        let _reset = ResetHook;
+        crate::gc_hook::register_gc_alloc_hook(record_alloc_hook);
+
+        let obj = newfloat(1.5);
+        assert_eq!(
+            LAST_ALLOC.with(|cell| cell.get()),
+            (W_FLOAT_GC_TYPE_ID, W_FLOAT_OBJECT_SIZE)
+        );
+        unsafe {
+            assert!(is_exact_type(obj, &FLOAT_TYPE));
+            assert_eq!(w_float_get_value(obj), 1.5);
         }
     }
 }

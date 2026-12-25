@@ -51,9 +51,9 @@ pub const W_COMPLEX_GC_TYPE_ID: u32 = 54;
 pub static W_COMPLEX_GC_TYPE_ID_CELL: crate::lltype::TypeIdCell =
     crate::lltype::TypeIdCell::with(W_COMPLEX_GC_TYPE_ID);
 /// User-subclass complex layout (`typedef.py` `_getusercls`). Unconditional,
-/// so its tid sits with the other closed ids (162) ahead of the
+/// so its tid sits with the other closed ids (161) ahead of the
 /// target-gated tail.
-pub const W_COMPLEX_USER_GC_TYPE_ID: u32 = 163;
+pub const W_COMPLEX_USER_GC_TYPE_ID: u32 = 162;
 /// `gctypelayout.py` `TypeLayoutBuilder.get_type_id` identity for `W_ComplexObjectUser`.
 pub static W_COMPLEX_USER_GC_TYPE_ID_CELL: crate::lltype::TypeIdCell =
     crate::lltype::TypeIdCell::with(W_COMPLEX_USER_GC_TYPE_ID);

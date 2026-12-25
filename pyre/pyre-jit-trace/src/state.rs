@@ -5354,40 +5354,6 @@ pub(crate) fn int_gcarray_descr() -> DescrRef {
     descr
 }
 
-/// `Ptr(GcArray(OBJECTPTR))` — `W_ObjectObject.storage`, the mapdict
-/// attribute-value block (`mapdict.py _mapdict_init_empty` `self.storage`).
-///
-/// Structurally the same `ItemsBlock` as [`pyobject_gcarray_descr`], with its
-/// own `W_MAPDICT_STORAGE_GC_TYPE_ID` and one property the allocation shape
-/// turns on: `non_moving`. Raw `*mut ItemsBlock` copies outlive allocation
-/// points in Rust locals and in `MapdictCarrier`, and the collector cannot
-/// rewrite those, so the block must never move.
-///
-/// Every slot is a reference — a boxed attribute value, an unboxed attribute's
-/// longlong GcArray, or NULL — so the tid is an ordinary array of pointers and
-/// the barrier the GC rewrite emits for a `SetarrayitemGc` on this descr
-/// records a real edge. That matches `alloc_mapdict_storage_block`
-/// (`object_array.rs`), the allocator the interpreter itself uses.
-pub(crate) fn mapdict_storage_gcarray_descr() -> DescrRef {
-    let token = &pyre_object::ITEMS_BLOCK_TOKEN;
-    let descr = crate::descr::make_array_descr_with_type(
-        token.base_size,
-        token.item_size,
-        pyre_object::object_array::W_MAPDICT_STORAGE_GC_TYPE_ID,
-        Some(token.len_offset),
-        Type::Ref,
-        false,
-        true,
-    );
-    if let Some(simple) = descr
-        .as_any()
-        .and_then(|any| any.downcast_ref::<majit_ir::descr::SimpleArrayDescr>())
-    {
-        simple.set_non_moving(true);
-    }
-    descr
-}
-
 /// `Ptr(GcArray(Float))` — the `FloatListStrategy` backing block
 /// (`erase([float])`). See [`int_gcarray_descr`].
 pub(crate) fn float_gcarray_descr() -> DescrRef {
@@ -6459,14 +6425,15 @@ pub(crate) fn trace_items_block_setitem_value(
 
 /// `mapdict.py _mapdict_read_storage` — the mapdict-storage twin of
 /// [`trace_items_block_getitem_value`], against
-/// [`mapdict_storage_gcarray_descr`].  Only ever issued for a slot the guarded
-/// map proves is boxed.
+/// [`pyobject_gcarray_descr`].  Only ever issued for a slot the guarded
+/// map proves is boxed. Same ARRAY as list/tuple items
+/// (`rlist.py externalvsinternal(..., gcref=True)`).
 pub(crate) fn trace_mapdict_storage_getitem(
     ctx: &mut TraceCtx,
     block: OpRef,
     index: OpRef,
 ) -> OpRef {
-    let descr = mapdict_storage_gcarray_descr();
+    let descr = pyobject_gcarray_descr();
     let descr_idx = descr.index();
     if let Some(cached) = ctx.heapcache_getarrayitem(block, index, descr_idx) {
         return cached;
@@ -6493,7 +6460,7 @@ pub(crate) fn trace_mapdict_storage_setitem(
     index: OpRef,
     value: OpRef,
 ) {
-    let descr = mapdict_storage_gcarray_descr();
+    let descr = pyobject_gcarray_descr();
     let descr_idx = descr.index();
     ctx.profiler()
         .count_ops(OpCode::SetarrayitemGc, majit_metainterp::counters::OPS);
@@ -6543,54 +6510,6 @@ pub(crate) fn trace_int_block_setitem_value(
     value: OpRef,
 ) {
     let descr = int_gcarray_descr();
-    let descr_idx = descr.index();
-    ctx.profiler()
-        .count_ops(OpCode::SetarrayitemGc, majit_metainterp::counters::OPS);
-    ctx.profiler().count_ops(
-        OpCode::SetarrayitemGc,
-        majit_metainterp::counters::RECORDED_OPS,
-    );
-    ctx.record_op_with_descr(OpCode::SetarrayitemGc, &[block, index, value], descr);
-    ctx.heapcache_setarrayitem(block, index, descr_idx, value);
-}
-
-/// `GetarrayitemGcF(block, index)` against `float_gcarray_descr` — the
-/// `FloatListStrategy` GC-array read (heap-cached). See
-/// [`trace_int_block_getitem_value`].
-pub(crate) fn trace_float_block_getitem_value(
-    ctx: &mut TraceCtx,
-    block: OpRef,
-    index: OpRef,
-) -> OpRef {
-    let descr = float_gcarray_descr();
-    let descr_idx = descr.index();
-    if let Some(cached) = ctx.heapcache_getarrayitem(block, index, descr_idx) {
-        return cached;
-    }
-    ctx.profiler()
-        .count_ops(OpCode::GetarrayitemGcF, majit_metainterp::counters::OPS);
-    ctx.profiler().count_ops(
-        OpCode::GetarrayitemGcF,
-        majit_metainterp::counters::RECORDED_OPS,
-    );
-    let result = ctx.record_op_with_descr(OpCode::GetarrayitemGcF, &[block, index], descr.clone());
-    if let Some(live_value) = array_load_for_cache(ctx, block, index, &descr, majit_ir::Type::Float)
-    {
-        ctx.set_opref_concrete(result, live_value);
-    }
-    ctx.heapcache_getarrayitem_now_known(block, index, descr_idx, result);
-    result
-}
-
-/// Companion of [`trace_float_block_getitem_value`] — `SetarrayitemGc(block,
-/// index, value)` against `float_gcarray_descr`.
-pub(crate) fn trace_float_block_setitem_value(
-    ctx: &mut TraceCtx,
-    block: OpRef,
-    index: OpRef,
-    value: OpRef,
-) {
-    let descr = float_gcarray_descr();
     let descr_idx = descr.index();
     ctx.profiler()
         .count_ops(OpCode::SetarrayitemGc, majit_metainterp::counters::OPS);

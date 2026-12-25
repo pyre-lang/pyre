@@ -7305,6 +7305,16 @@ pub(in crate::front::mir) fn tyref_is_borrowed_integer_newtype(ty: &TyRef, llbc:
     tyref_borrowed_integer_newtype_def(ty, llbc).is_some()
 }
 
+/// `&E` / `&mut E` whose lowering is the word of `E` itself, not the address
+/// of a cell that holds it: a fieldless enum tag, a one-integer tuple struct
+/// or a function pointer. [`tyref_to_value_type_with`] gives each borrow the
+/// kind of its pointee.
+pub(crate) fn tyref_borrow_is_its_word(ty: &TyRef, llbc: &Llbc) -> bool {
+    tyref_is_borrowed_fieldless_enum_free(ty, llbc)
+        || tyref_is_borrowed_integer_newtype(ty, llbc)
+        || tyref_is_borrowed_fn_ptr(ty, llbc)
+}
+
 pub(in crate::front::mir) fn tyref_borrowed_integer_newtype_value_type(
     ty: &TyRef,
     llbc: &Llbc,
@@ -7315,6 +7325,20 @@ pub(in crate::front::mir) fn tyref_borrowed_integer_newtype_value_type(
         return None;
     };
     integer_newtype_inner_value_type(decl, fields, llbc, gc_struct_ids)
+}
+
+/// [`tyref_borrowed_integer_newtype_value_type`] from the pointee's decl: a
+/// borrow of `decl` is lowered to the integer it wraps.
+pub(crate) fn type_decl_borrow_is_its_integer(
+    decl: &TypeDecl,
+    llbc: &Llbc,
+    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
+) -> bool {
+    let TypeDeclKind::Struct(fields) = &decl.kind else {
+        return false;
+    };
+    type_decl_is_by_value_integer_newtype(decl, llbc)
+        && integer_newtype_inner_value_type(decl, fields, llbc, gc_struct_ids).is_some()
 }
 
 fn tyref_borrowed_integer_newtype_from_pointee<'l>(

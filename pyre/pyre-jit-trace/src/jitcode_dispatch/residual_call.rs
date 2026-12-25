@@ -11275,42 +11275,6 @@ pub(crate) fn residual_arg_concretes<Sym: WalkSym>(
         .collect()
 }
 
-/// The receiver shape the tuple subscript routes through the real callee:
-/// a concrete canonical `W_TupleObject` (exact `TUPLE_TYPE` and exact
-/// class) or an arity-2 specialisation, with an exact-int in-range key.
-fn subscr_receiver_is_exact_tuple_in_range<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    r_args: &[OpRef],
-) -> bool {
-    if !ctx.is_authoritative_executor || r_args.len() != 2 {
-        return false;
-    }
-    let (Some(seq_obj), Some(key_obj)) = (
-        walker_concrete_ref_object(ctx, r_args[0]),
-        walker_concrete_ref_object(ctx, r_args[1]),
-    ) else {
-        return false;
-    };
-    let spec_type = unsafe { (*seq_obj).ob_type };
-    let canonical = unsafe {
-        std::ptr::eq(spec_type, &pyre_object::pyobject::TUPLE_TYPE)
-            && std::ptr::eq(
-                pyre_interpreter::objspace::std::mapdict::instance_getclass(seq_obj),
-                pyre_object::pyobject::get_instantiate(&pyre_object::pyobject::TUPLE_TYPE),
-            )
-    };
-    if !canonical && specialised_pair_kind(spec_type).is_none() {
-        return false;
-    }
-    if !unsafe { pyre_object::is_int(key_obj) } {
-        return false;
-    }
-    let raw_key = unsafe { pyre_object::w_int_get_value(key_obj) };
-    let len = unsafe { pyre_object::tupleobject::w_tuple_len(seq_obj) } as i64;
-    let index = if raw_key < 0 { raw_key + len } else { raw_key };
-    (0..len).contains(&index)
-}
-
 /// `pyjitpl.py` `MIFrame.do_residual_or_indirect_call` ICT half:
 /// Const `funcbox` → `bytecode_for_address` → `perform_call`.
 ///
@@ -12835,6 +12799,18 @@ pub(crate) fn dispatch_residual_call_iRd_kind_at<Sym: WalkSym>(
     if ctx.is_authoritative_executor
         && foldable_runtime_helper == majit_ir::RuntimeHelperKind::ForIterNext
     {
+        // `next` moves the cursor of a sequence or range iterator, and the
+        // routes below keep that move out of the journals a rewind region
+        // rolls back (`fbw_gc_store_journal_keep_since`). Generators and
+        // instances refuse inside their own routes.
+        if let Some(&iter_op) = r_args.first()
+            && walker_concrete_ref_object(ctx, iter_op).is_some_and(|iter| {
+                fbw_bridge_iter_journalable(iter)
+                    || unsafe { pyre_object::functional::is_range_iter(iter) }
+            })
+        {
+            fbw_binop_rewind_refuse_commit(ctx, op.pc, Some(iter_op))?;
+        }
         if let Some(item_op) = spec_gate(SpecFold::ForIterNext, || {
             try_walker_specialize_for_iter_next(ctx, op.pc, op.next_pc, &r_args, dst, dst_bank)
         })? {
@@ -13092,12 +13068,11 @@ pub(crate) fn dispatch_residual_call_iRd_kind_at<Sym: WalkSym>(
     if ctx.is_authoritative_executor
         && dst_bank == 'r'
         && foldable_runtime_helper == majit_ir::RuntimeHelperKind::CallFn
-        && spec_gate(SpecFold::BuiltinGetattr, || {
+        && let Some(outcome) = spec_gate(SpecFold::BuiltinGetattr, || {
             try_walker_specialize_builtin_getattr(ctx, code, op, &r_args, dst)
         })?
-        .is_some()
     {
-        return Ok((DispatchOutcome::Continue, op.next_pc));
+        return Ok((outcome, op.next_pc));
     }
 
     // An exact `range(...)` records `W_Range.descr_new` (`RANGE_NEW_*_DESCENT`)
@@ -14171,14 +14146,13 @@ pub(crate) fn dispatch_residual_call_iIRd_kind<Sym: WalkSym>(
                     return Ok(inlined);
                 }
                 if let Some(attr_name) = attr_name.as_deref()
-                    && spec_gate(SpecFold::LoadAttr, || {
+                    && let Some(outcome) = spec_gate(SpecFold::LoadAttr, || {
                         try_walker_specialize_load_attr(
                             ctx, op.pc, obj_opref, attr_name, dst, dst_bank,
                         )
                     })?
-                    .is_some()
                 {
-                    return Ok((DispatchOutcome::Continue, op.next_pc));
+                    return Ok((outcome, op.next_pc));
                 }
                 // `complexobject.py complexwprop`: `real` / `imag` box the
                 // lane with `space.newfloat`. Descend that getter here.
@@ -14667,40 +14641,24 @@ pub(crate) fn dispatch_residual_call_iIRd_kind<Sym: WalkSym>(
                         Some(pyre_interpreter::bytecode::BinaryOperator::Subscr)
                     );
                     if is_subscr {
-                        // An exact tuple receiver with an in-range exact-int key
-                        // enters the operation's real callee
-                        // (`binary_value_from_tag`) from its entry, the way
-                        // `pyjitpl.py MIFrame.do_residual_or_indirect_call`
-                        // reaches `perform_call`; that body's own call reaches
-                        // the tuple getitem.
-                        if subscr_receiver_is_exact_tuple_in_range(ctx, &r_args)
-                            && let Some(outcome) = try_do_residual_or_indirect_call(
-                                ctx,
-                                op.pc,
-                                op.next_pc,
-                                funcptr,
-                                &i_args,
-                                &r_args,
-                                &[],
-                                dst,
-                                dst_bank,
-                                ei,
-                            )?
-                        {
+                        // The operation's callee (`binary_value_from_tag`) is
+                        // entered from its entry
+                        // (`pyjitpl.py MIFrame.do_residual_or_indirect_call`
+                        // reaches `perform_call`); its body's own calls reach
+                        // the receiver's getitem.
+                        if let Some(outcome) = try_do_residual_or_indirect_call(
+                            ctx,
+                            op.pc,
+                            op.next_pc,
+                            funcptr,
+                            &i_args,
+                            &r_args,
+                            &[],
+                            dst,
+                            dst_bank,
+                            ei,
+                        )? {
                             return Ok(outcome);
-                        }
-                        // BINARY_SUBSCR list/str/bytes getitem, and exact
-                        // int/unicode-strategy dict through `getitem_slot`
-                        // (`descr_getitem` / `ll_dict_get` / `raise_key_error`).
-                        // A helper `SubRaise` is the CALL outcome (`pyjitpl.py`
-                        // `MetaInterp.finishframe_exception`), paired with
-                        // `op.next_pc` like `try_walker_orthodox_range_new`.
-                        if let Some(outcome) = spec_gate(SpecFold::Subscr, || {
-                            try_walker_specialize_subscr(
-                                ctx, op.pc, &r_args, &allboxes, call_descr, dst, dst_bank,
-                            )
-                        })? {
-                            return Ok((outcome, op.next_pc));
                         }
                         None
                     } else {
@@ -15361,6 +15319,34 @@ pub(crate) fn dispatch_conditional_call_ir_v<Sym: WalkSym>(
         !ei.check_forces_virtual_or_virtualizable(),
         "conditional_call target must not force virtualizable"
     );
+    let cond_concrete: Option<bool> = match ctx.trace_ctx.box_value(cond) {
+        Some(majit_ir::Value::Int(n)) => Some(n != 0),
+        _ => match read_int_reg_concrete(code, op, 0, ctx) {
+            ConcreteValue::Int(n) => Some(n != 0),
+            ConcreteValue::Bool(b) => Some(b),
+            _ => None,
+        },
+    };
+    // `_ll_list_resize_hint_really` (`rlist.py`) replaces the item block of
+    // the list it is given and drops the items past the new size. No journal
+    // undoes that, so a rewind region admits it only for a list the region
+    // allocated.
+    if cond_concrete == Some(true)
+        && ctx.is_authoritative_executor
+        && !ei.check_is_elidable()
+        && ei.extraeffect != majit_ir::ExtraEffect::LoopInvariant
+    {
+        let mut written = argboxes
+            .iter()
+            .zip(&argbox_types)
+            .filter(|(_, ty)| **ty == Type::Ref)
+            .map(|(arg, _)| *arg);
+        let receiver = match (written.next(), written.next()) {
+            (Some(only), None) => Some(only),
+            _ => None,
+        };
+        fbw_binop_rewind_refuse_commit(ctx, op.pc, receiver)?;
+    }
     ctx.trace_ctx
         .profiler()
         .count_ops(OpCode::CondCallN, majit_metainterp::counters::OPS);
@@ -15375,14 +15361,6 @@ pub(crate) fn dispatch_conditional_call_ir_v<Sym: WalkSym>(
     // the same way residual_call does.
     ctx.trace_ctx
         .heapcache_invalidate_caches_varargs(OpCode::CondCallN, Some(&ei), &allboxes);
-    let cond_concrete: Option<bool> = match ctx.trace_ctx.box_value(cond) {
-        Some(majit_ir::Value::Int(n)) => Some(n != 0),
-        _ => match read_int_reg_concrete(code, op, 0, ctx) {
-            ConcreteValue::Int(n) => Some(n != 0),
-            ConcreteValue::Bool(b) => Some(b),
-            _ => None,
-        },
-    };
     ctx.clear_last_exc_value();
     majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|c| c.set(0));
     // `do_conditional_call` always has a concrete BoxInt (`execute_varargs`).

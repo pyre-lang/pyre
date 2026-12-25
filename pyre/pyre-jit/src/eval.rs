@@ -3697,54 +3697,15 @@ fn build_gc() -> Box<MiniMarkGC> {
         &pyre_object::pyobject::COMPLEX_TYPE as *const _ as usize,
         w_complex_tid,
     );
-    // `W_ObjectObject.storage` block — the mapdict instance attribute-value
-    // array (`mapdict.py _mapdict_init_empty`, `Ptr(GcArray(OBJECTPTR))`).  Every slot is a
-    // reference: a boxed attribute value, an unboxed attribute's longlong
-    // GcArray (`erase_unboxed`, `mapdict.py:601/612`), or NULL — so the block
-    // is registered as an ordinary array of pointers, exactly the upstream
-    // shape, and the collector walks its interior itself.
+    // Mapdict storage is the same `ItemsBlock` / `GcArray(GCREF)` as list
+    // and tuple items (`rlist.py externalvsinternal(..., gcref=True)`,
+    // `rerased.py`), so it already has `PY_OBJECT_ARRAY_GC_TYPE_ID` from
+    // the tid-9 registration above. A second identity would split the
+    // optimizer's descr-keyed heap cache (`descr.py get_array_descr`).
     //
-    // It must NOT be a leaf.  A leaf makes the standard write barrier a
-    // semantic no-op on this block: `remember_young_pointer` puts it on the
-    // remembered set, the minor's `trace_and_update_object` finds no pointers
-    // to forward, and TRACK_YOUNG_PTRS is restored with the young slot still
-    // stale.  Every writer that can only name the array — the compiled
-    // `SetarrayitemGc` the GC rewrite barriers, and the blackhole's
-    // `bh_setarrayitem_gc_r` — is then unable to record the edge at all,
-    // because only the owning instance is a usable remembered-set root.
-    //
-    // The instance's `object_object_custom_trace` still walks the same slots;
-    // the two visits are idempotent, since the minor acts only on a nursery
-    // address and the major sets VISITED at push time.
-    //
-    // Still non-moving/stable: raw `*mut ItemsBlock` copies outlive allocation
-    // points in Rust locals and in `MapdictCarrier`, and the collector cannot
-    // rewrite those.
-    //
-    // The block is an `ItemsBlock`, so its shape is that block's token — the
-    // same one tid 9 registers.  Registered here, immediately after
-    // `W_COMPLEX_GC_TYPE_ID = 54`, so it takes tid 55 before the
-    // runtime-numbered `#[pyre_class]` / per-ExcKind registrations below.
-    let storage_token = &pyre_object::object_array::ITEMS_BLOCK_TOKEN;
-    let w_mapdict_storage_tid = gc.get_type_id(
-        GcTypeKey::of(&pyre_object::object_array::W_MAPDICT_STORAGE_GC_TYPE_ID_CELL),
-        || {
-            TypeInfo::varsize(
-                storage_token.base_size,
-                storage_token.item_size,
-                storage_token.len_offset,
-                true,
-                Vec::new(),
-            )
-        },
-    );
-    assert_eq!(
-        w_mapdict_storage_tid,
-        pyre_object::object_array::W_MAPDICT_STORAGE_GC_TYPE_ID,
-    );
     // `celldict.py VersionTag(object): pass` — header-only `W_Root`, compared
-    // by identity. Registered immediately after `W_MAPDICT_STORAGE_GC_TYPE_ID
-    // = 55` so it takes tid 56 before the runtime-numbered `#[pyre_class]` /
+    // by identity. Registered immediately after `W_COMPLEX_GC_TYPE_ID = 54`
+    // so it takes tid 55 before the runtime-numbered `#[pyre_class]` /
     // per-ExcKind registrations below. Internal: `without_app_level_typedef`,
     // matching `IntMutableCell`.
     let w_version_tag_tid = gc.get_type_id(
@@ -4568,7 +4529,7 @@ fn build_gc() -> Box<MiniMarkGC> {
     }
 
     // The two `step == 1` iterator shapes.  Their ids are explicit
-    // (`type_id = 157` / `158`) because their descr groups bake them at
+    // (`type_id = 156` / `157`) because their descr groups bake them at
     // compile time to guard and virtualize a FOR_ITER, and an explicit id only
     // holds where registration order does: they are unconditional, so they
     // close the ungated block here, ahead of the target-gated tail whose ids
@@ -4589,7 +4550,7 @@ fn build_gc() -> Box<MiniMarkGC> {
     // `typedef.py` `_getusercls` builds one translated instance class per
     // acceptable builtin (`W_IntObjectUser`, …). Those layouts exist on
     // every target, so they close the ungated block with the range
-    // iterators (185-187) instead of sitting in the target-gated tail
+    // iterators (184-186) instead of sitting in the target-gated tail
     // whose ids move (windows +3 vs darwin).
     let int_user_tid = gc.get_type_id(
         GcTypeKey::of(&pyre_object::intobject::W_INT_USER_GC_TYPE_ID_CELL),
@@ -4812,7 +4773,7 @@ fn build_gc() -> Box<MiniMarkGC> {
     // mapdict storage. The raw element buffer is released by the same
     // `W_ArrayBase.__del__` destructor as the base tid.
     let array_tid = <pyre_object::interp_array::W_Array as pyre_object::lltype::GcType>::type_id();
-    assert_eq!(array_tid, 95);
+    assert_eq!(array_tid, 94);
     let array_user_tid = gc.get_type_id(
         GcTypeKey::of(&pyre_object::interp_array::W_ARRAY_USER_GC_TYPE_ID_CELL),
         || {
@@ -4856,7 +4817,7 @@ fn build_gc() -> Box<MiniMarkGC> {
     // `#[pyre_class(..., user_layout)]` (`typedef.py` `_getusercls`).
     // Each is an rclass child of its builtin layout. Fixed payload offsets
     // stay on the descriptor; the custom trace walks mapdict storage only.
-    assert_eq!(gc.types.len(), 170);
+    assert_eq!(gc.types.len(), 169);
     register_pyre_class(
         &mut gc,
         &mut pytype_to_tid,
@@ -5073,7 +5034,7 @@ fn build_gc() -> Box<MiniMarkGC> {
         None,
         Some(staticmethod_destructor),
     );
-    assert_eq!(staticmethod_user_tid, 202);
+    assert_eq!(staticmethod_user_tid, 201);
     let classmethod_user_tid = register_pyre_class_with_pressure(
         &mut gc,
         &mut pytype_to_tid,
@@ -5081,7 +5042,7 @@ fn build_gc() -> Box<MiniMarkGC> {
         None,
         Some(classmethod_destructor),
     );
-    assert_eq!(classmethod_user_tid, 203);
+    assert_eq!(classmethod_user_tid, 202);
     // `ModuleUser` (`typedef.py` `_getusercls`). Subclass instances are
     // traced as a module plus its mapdict storage. The trace walks
     // `W_MODULE_GC_PTR_OFFSETS`. The typed `w_dict` stays the namespace.

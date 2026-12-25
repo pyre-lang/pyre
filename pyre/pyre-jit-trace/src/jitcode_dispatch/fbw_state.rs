@@ -3719,6 +3719,7 @@ pub(crate) struct FbwEffectJournalMark {
     list_effects: usize,
     promotes: usize,
     cells: usize,
+    sys_exc: usize,
     pub(crate) executed: usize,
     pub(crate) declined: usize,
 }
@@ -3739,6 +3740,7 @@ pub(crate) fn fbw_effect_journal_mark() -> FbwEffectJournalMark {
         list_effects: FBW_LIST_EFFECT_JOURNAL.with(|j| j.borrow().len()),
         promotes: fbw_append_promote_journal_len(),
         cells: FBW_CELL_STORE_JOURNAL.with(|j| j.borrow().len()),
+        sys_exc: FBW_SYS_EXC_JOURNAL.with(|j| j.borrow().len()),
         executed: fbw_executed_effect_count(),
         declined: fbw_declined_residual_count(),
     }
@@ -3755,6 +3757,12 @@ pub(crate) fn fbw_unbump_executed_effects(n: usize) {
             eprintln!("[fbw-effect-unbump] n={n} count={count}");
         }
     });
+}
+
+/// Put the executed-effect odometer back to `mark`, after a refused rewind
+/// region left no effect standing.
+pub(crate) fn fbw_restore_executed_effects(mark: FbwEffectJournalMark) {
+    fbw_unbump_executed_effects(fbw_executed_effect_count().saturating_sub(mark.executed));
 }
 
 fn undo_store_journal_entry(
@@ -4024,6 +4032,18 @@ pub(crate) fn fbw_effect_journal_rollback_since(mark: FbwEffectJournalMark) {
             };
             bumped += 1;
             undo_cell_store_entry(entry);
+        }
+    });
+    // A refusal inside an `except` body skips its POP_EXCEPT, so the handled
+    // exception is still the current one. These pushes do not bump the
+    // odometer.
+    FBW_SYS_EXC_JOURNAL.with(|j| {
+        let mut entries = j.borrow_mut();
+        while entries.len() > mark.sys_exc {
+            let Some(displaced) = entries.pop() else {
+                break;
+            };
+            pyre_interpreter::eval::set_current_exception(displaced);
         }
     });
     // Each popped store, list effect, and cell push bumped the odometer

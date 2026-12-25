@@ -225,11 +225,18 @@ pub enum UnboxType {
 ///
 /// `base` is the first-field-inlined parent (`GcStruct._first_struct`).
 /// `mapdict.py PlainAttribute._immutable_fields_ = ['name', 'attrkind',
-/// 'storageindex', '_num_attributes', 'back', 'ever_mutated?', 'order']`.
-/// The `?` entry is declared here; the non-`?` entries are not yet
-/// (`name`/`attrkind`/`storageindex`/`num_attributes`/`back`/`order`).
+/// 'storageindex', '_num_attributes', 'back', 'ever_mutated?', 'order']`;
+/// `_num_attributes` is the field `num_attributes` here.
 #[repr(C)]
-#[majit_macros::jit_immutable_fields("ever_mutated?")]
+#[majit_macros::jit_immutable_fields(
+    "name",
+    "attrkind",
+    "storageindex",
+    "num_attributes",
+    "back",
+    "ever_mutated?",
+    "order"
+)]
 pub struct PlainAttribute {
     /// `AbstractAttribute` prefix. Same address as the PlainAttribute object.
     pub base: AbstractAttribute,

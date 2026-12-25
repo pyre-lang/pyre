@@ -603,16 +603,6 @@ fn real_main() {
                     "baseobjspace",
                     "setattr",
                 ]),
-                // `w_list_getitem` is `dont_look_inside`. The getitem
-                // descent looks this lock-free body up by name
-                // (`jitcode_runtime.rs list_getitem_jitcode`). The portal
-                // closure does not reach the split, so seed it like
-                // `binary_slice_values_inner`.
-                majit_translate::CallPath::from_segments([
-                    "pyre_object",
-                    "listobject",
-                    "w_list_getitem_inner",
-                ]),
                 // `W_FastListIterObject.descr_next` is residual `jit_next`.
                 // The portal never calls this split, so the descent looks the
                 // body up by this one graph key.
@@ -820,15 +810,6 @@ fn real_main() {
                     "functional",
                     "w_range_iter_step_one_next",
                 ]),
-                // BINARY_SUBSCR residualises `getitem`, so the portal may
-                // not reach `getitem_list`'s look-inside call of
-                // `w_list_getitem_inner`. The walker descends that body by
-                // name (`list_getitem_jitcode`).
-                majit_translate::CallPath::from_segments([
-                    "pyre_object",
-                    "listobject",
-                    "w_list_getitem_inner",
-                ]),
                 // BUILD_LIST residual `newlist_from_array`. The portal never
                 // calls `make_empty_list`, so the descent looks the body up
                 // by this graph key (`specialize.rs
@@ -1005,6 +986,25 @@ fn real_main() {
                     "pyre_object",
                     "dictmultiobject",
                     "newdict_empty",
+                ]),
+                // `mapdict.py AbstractAttribute.read` after `find_map_attr`.
+                // `instance_node_getdictvalue` is `dont_look_inside`, so the
+                // portal residual never names this split. LOAD_ATTR descends
+                // it by path (`specialize.rs ATTRIBUTE_READ_DESCENT` /
+                // `ATTRIBUTE_READ_UNBOXED_DESCENT`).
+                majit_translate::CallPath::from_segments([
+                    "pyre_interpreter",
+                    "objspace",
+                    "std",
+                    "mapdict",
+                    "attribute_read",
+                ]),
+                majit_translate::CallPath::from_segments([
+                    "pyre_interpreter",
+                    "objspace",
+                    "std",
+                    "mapdict",
+                    "attribute_read_unboxed",
                 ]),
                 // The handler landing's `inline_call` target
                 // (`codewriter.rs emit_exc_cell_w_value_inline_call`): the

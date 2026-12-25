@@ -1010,16 +1010,8 @@ static UNWRAP_CELL_JITCODE_INDEX: OnceLock<Option<usize>> = OnceLock::new();
 /// Cached `ALL_JITCODES` index of `w_list_setitem_inner`, resolved by name for
 /// the same reason.
 static LIST_SETITEM_JITCODE_INDEX: OnceLock<Option<usize>> = OnceLock::new();
-/// Cached `ALL_JITCODES` index of `baseobjspace::getitem_list`, resolved by
-/// graph key the way [`str_getitem_jitcode`] resolves `getitem_str`.
-static LIST_GETITEM_JITCODE_INDEX: OnceLock<Option<usize>> = OnceLock::new();
-/// Cached `ALL_JITCODES` index of `w_tuple_getitem`, resolved by graph key
-/// rather than by name -- see [`compute_pathed_jitcode_index`].
-static TUPLE_GETITEM_JITCODE_INDEX: OnceLock<Option<usize>> = OnceLock::new();
 /// `intobject.py descr_str` / `descr_repr`.
 static INT_DESCR_STR_JITCODE_INDEX: OnceLock<Option<usize>> = OnceLock::new();
-/// `baseobjspace::getitem_str` (`unicodeobject.py descr_getitem`).
-static STR_GETITEM_JITCODE_INDEX: OnceLock<Option<usize>> = OnceLock::new();
 /// `objspace.py StdObjSpace.newutf8` / `W_UnicodeObject.__init__`.
 static NEWUTF8_JITCODE_INDEX: OnceLock<Option<usize>> = OnceLock::new();
 /// Cached `ALL_JITCODES` index of the interpreter-source
@@ -1233,17 +1225,6 @@ pub fn list_setitem_jitcode() -> Option<Arc<JitCode>> {
     get_jitcode_by_index(idx)
 }
 
-/// `baseobjspace::getitem_list` — `descr_getitem` after `getindex_w`.
-/// The IndexError lives in this PyResult graph (`ll_getitem` dum_checkidx);
-/// `w_list_getitem_inner` remains the unique lock-free leaf the in-range
-/// path nested-walks.
-pub fn list_getitem_jitcode() -> Option<Arc<JitCode>> {
-    let idx = (*LIST_GETITEM_JITCODE_INDEX.get_or_init(|| {
-        compute_pathed_jitcode_index("pyre_interpreter::baseobjspace::getitem_list")
-    }))?;
-    get_jitcode_by_index(idx)
-}
-
 /// The wrapped-name interpreter-source value half of `LOAD_SUPER_ATTR`, resolved by the
 /// graph key the codewriter allocated it under and cached process-wide.
 pub fn load_super_attr_value_jitcode() -> Option<Arc<JitCode>> {
@@ -1309,43 +1290,10 @@ pub fn adapted_tick_counter_jitcode_index() -> Option<usize> {
         .get_or_init(|| compute_pathed_jitcode_index("pyre_jit::eval::_get_adapted_tick_counter"))
 }
 
-/// The charon `w_tuple_getitem` body in `ALL_JITCODES`, resolved by the graph
-/// key the codewriter allocated it under and cached process-wide. `None` if the
-/// helper is absent from the build-time pipeline.
-///
-/// This is the reader behind every tuple subscript. It normalises a negative
-/// index against the length, range-checks it, and dispatches the four
-/// `W_AbstractTupleObject` layouts (`tupleobject.rs`) -- the canonical items
-/// block and the three arity-2 specialisations -- applying each
-/// specialisation's `wraps[i]` (`specialisedtupleobject.py getitem`).
-///
-/// Its `Option<PyObjectRef>` result lowers to a plain nullable ref
-/// (`result_type: 'r'`), so an out-of-range index comes back null rather than
-/// through a second result channel. Descending it rather than the
-/// `_known` reader is what keeps the length test in the trace: the caller's
-/// trace-time range check proves only that THIS receiver is long enough, while
-/// the recorded `arraylen` guard is what holds for the next one.
-pub fn tuple_getitem_jitcode() -> Option<Arc<JitCode>> {
-    let idx = (*TUPLE_GETITEM_JITCODE_INDEX.get_or_init(|| {
-        compute_pathed_jitcode_index("pyre_object::tupleobject::w_tuple_getitem")
-    }))?;
-    get_jitcode_by_index(idx)
-}
-
 /// `intobject.py descr_str` / `descr_repr` (`ll_int2dec` + `newutf8`).
 pub fn int_descr_str_jitcode() -> Option<Arc<JitCode>> {
     let idx = (*INT_DESCR_STR_JITCODE_INDEX
         .get_or_init(|| compute_pathed_jitcode_index("pyre_object::intobject::descr_str")))?;
-    get_jitcode_by_index(idx)
-}
-
-/// `baseobjspace::getitem_str` — `descr_getitem` after `getindex_w`.
-/// `w_str_getitem` is the inlined reader inside this graph; the
-/// rtyper does not keep a separate jitcode for that small helper.
-pub fn str_getitem_jitcode() -> Option<Arc<JitCode>> {
-    let idx = (*STR_GETITEM_JITCODE_INDEX.get_or_init(|| {
-        compute_pathed_jitcode_index("pyre_interpreter::baseobjspace::getitem_str")
-    }))?;
     get_jitcode_by_index(idx)
 }
 
@@ -6666,7 +6614,6 @@ mod tests {
                 list_setitem_jitcode(),
                 "w_list_setitem_inner",
             ),
-            ("list_getitem", list_getitem_jitcode(), "getitem_list"),
             (
                 "list_pop_end",
                 list_pop_end_jitcode(),

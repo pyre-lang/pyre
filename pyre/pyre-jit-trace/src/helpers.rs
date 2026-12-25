@@ -299,47 +299,6 @@ pub extern "C" fn jit_instance_getdictvalue(
     w_value.unwrap_or(PY_NULL)
 }
 
-/// mapdict.py `_mapdict_read_storage(storageindex)` — the LOAD_ATTR
-/// fast-path storage read.  A plain `extern "C"` i64-ABI wrapper recorded as a
-/// residual call, like [`jit_instance_getdictvalue`]: the value changes per
-/// instance so it is not folded, but `storageindex` is a green constant (the
-/// fast path resolved it off the promoted map) and the surrounding class / map
-/// / version_tag guards already established the shape, so this replaces
-/// `getattr_str`'s MRO walk + name hash + descriptor dispatch with a single
-/// `storage[index]` fetch.  Null receiver / non-carrier returns `PY_NULL`
-/// (the fast path pinned the receiver type with `guard_class`, so this only
-/// guards against a torn recording).
-pub extern "C" fn jit_mapdict_read(w_obj: PyObjectRef, storageindex: i64) -> PyObjectRef {
-    if !unsafe { is_mapdict_carrier(w_obj) } {
-        return PY_NULL;
-    }
-    unsafe {
-        pyre_interpreter::objspace::std::mapdict::read_boxed_storage(w_obj, storageindex as usize)
-    }
-}
-
-/// Raw unboxed counterpart of [`jit_mapdict_read`].  The guarded map pins the
-/// shared longlong-list coordinates, so this non-forcing helper performs only
-/// `_prim_direct_read`'s storage read (mapdict.py); boxing stays in the
-/// trace so an immediate consumer can virtualize it away.  Null receiver /
-/// non-carrier returns zero only for a torn recording.
-pub extern "C" fn jit_mapdict_unboxed_read_raw(
-    w_obj: PyObjectRef,
-    storageindex: i64,
-    listindex: i64,
-) -> i64 {
-    if !unsafe { is_mapdict_carrier(w_obj) } {
-        return 0;
-    }
-    unsafe {
-        pyre_interpreter::objspace::std::mapdict::read_unboxed_storage_raw(
-            w_obj,
-            storageindex as usize,
-            listindex as usize,
-        )
-    }
-}
-
 /// Enter a residual leaf's exception into both channels the trailing
 /// `GuardNoException` and the blackhole read, and answer the null a leaf
 /// returns on the raising arm.
@@ -388,29 +347,6 @@ pub extern "C" fn jit_bare_super_from_frame(frame: *mut pyre_interpreter::PyFram
     match pyre_interpreter::builtins::builtin_super_from_frame(frame) {
         Ok(proxy) => proxy as i64,
         Err(mut err) => publish_leaf_exception(&mut err),
-    }
-}
-
-/// Float-bank counterpart of [`jit_mapdict_unboxed_read_raw`].  Unboxed float
-/// storage already contains the value's IEEE-754 bit pattern, so this helper
-/// performs the raw read and reconstructs the float (mapdict.py).
-/// Null receiver / non-carrier returns zero only for a torn recording.
-pub extern "C" fn jit_mapdict_unboxed_read_f(
-    w_obj: PyObjectRef,
-    storageindex: i64,
-    listindex: i64,
-) -> f64 {
-    if !unsafe { is_mapdict_carrier(w_obj) } {
-        return 0.0;
-    }
-    unsafe {
-        f64::from_bits(
-            pyre_interpreter::objspace::std::mapdict::read_unboxed_storage_raw(
-                w_obj,
-                storageindex as usize,
-                listindex as usize,
-            ) as u64,
-        )
     }
 }
 
@@ -1030,10 +966,10 @@ pub fn emit_instance_inline(
 /// the block it replaces, but that free is a no-op for a GC-owned block, which
 /// `store_attr_add_fast_path` requires.
 ///
-/// GC: the block is a leaf, so the barrier that matters is the one on the
-/// *instance* — the collector reaches the block's slots only through
-/// `object_object_custom_trace`.  Storing `new_block` into the instance's
-/// `storage` field is a reference store, so the GC rewriter emits
+/// GC: the block is the same `GcArray(GCREF)` as list items
+/// ([`crate::state::pyobject_gcarray_descr`]), so a `SetarrayitemGc` barrier
+/// names the block itself.  Storing `new_block` into the instance's
+/// `storage` field is a reference store, so the GC rewriter also emits
 /// `CondCallGcWb(obj)` for it, and it is emitted after the item stores, so a
 /// young value already in the block is remembered with the instance.
 ///
@@ -1062,7 +998,7 @@ pub fn emit_mapdict_add_attr_inline(
     let new_block = ctx.record_op_with_descr_value(
         OpCode::NewArrayClear,
         &[new_len],
-        crate::state::mapdict_storage_gcarray_descr(),
+        crate::state::pyobject_gcarray_descr(),
         Some(new_block_value),
     );
     ctx.heap_cache_mut().new_object(new_block);

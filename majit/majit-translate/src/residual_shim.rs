@@ -102,8 +102,13 @@ pub struct LlbcFnCatalogEntry {
     pub(crate) nullable_str_enum_args: Vec<Option<crate::front::mir::NullableStrEnum>>,
     /// Parallel to the signature inputs: [`tyref_packs_instance_bits`].
     pub(crate) args_pack_instance_bits: Vec<bool>,
+    /// Some signature input is a borrow the callee's graph receives as the
+    /// borrowed word (`rint.py` `IntegerRepr`), where its Rust body reads an
+    /// address. A `&mut` one is also an extra result of that graph.
+    pub(crate) borrows_a_word: bool,
     /// [`result_lacks_instance_word`] of the result (`Ok` payload of a
-    /// `Result`).
+    /// `Result`), or an items-base accessor, whose native result points past
+    /// the header of the array its graph returns.
     pub(crate) ret_lacks_instance_word: bool,
 }
 
@@ -159,10 +164,19 @@ pub fn catalog_from_llbc(llbc: &Llbc) -> Vec<LlbcFnCatalogEntry> {
             .iter()
             .map(|ty| tyref_packs_instance_bits(ty, llbc))
             .collect();
-        let ret_lacks_instance_word = match tyref_result_args(&fd.signature.output, llbc) {
-            Some((ok, _)) => result_lacks_instance_word(&ok, llbc),
-            None => result_lacks_instance_word(&fd.signature.output, llbc),
-        };
+        let borrows_a_word = fd
+            .signature
+            .inputs
+            .iter()
+            .any(|ty| crate::front::mir::tyref_borrow_is_its_word(ty, llbc));
+        // `l.ll_items()` is `l.items` (`rlist.py`): the callee's graph returns
+        // the array it was passed, its Rust body the address of `items[0]`.
+        let ret_lacks_instance_word =
+            crate::front::mir::items_block_accessor_returns_its_block(&path)
+                || match tyref_result_args(&fd.signature.output, llbc) {
+                    Some((ok, _)) => result_lacks_instance_word(&ok, llbc),
+                    None => result_lacks_instance_word(&fd.signature.output, llbc),
+                };
         entries.push(LlbcFnCatalogEntry {
             path,
             lookup_path,
@@ -177,6 +191,7 @@ pub fn catalog_from_llbc(llbc: &Llbc) -> Vec<LlbcFnCatalogEntry> {
             impl_callable,
             nullable_str_enum_args,
             args_pack_instance_bits,
+            borrows_a_word,
             ret_lacks_instance_word,
         });
     }
@@ -551,7 +566,8 @@ pub(crate) fn collect_residual_shim_targets(
         let result_lacks_word = descriptor.result_type == 'r'
             && entry.ret_lacks_instance_word
             && !result_has_managed_word;
-        let unsupported_type = result_lacks_word
+        let unsupported_type = entry.borrows_a_word
+            || result_lacks_word
             || args_pack_instance_bits_in_ref_word(entry, descriptor)
             || arg_rust_types_subst.is_none()
             || ret_rust_type_subst.is_none()
@@ -2418,6 +2434,7 @@ mod tests {
         );
         let catalog = vec![LlbcFnCatalogEntry {
             args_pack_instance_bits: Vec::new(),
+            borrows_a_word: false,
             ret_lacks_instance_word: false,
             path: "pyre_object::function::w_method_new".into(),
             lookup_path: "pyre_object::function::w_method_new".into(),
@@ -2465,6 +2482,7 @@ mod tests {
         fnaddrs.insert(path, BoundFnAddr { addr: 1, abi: "" });
         let catalog = vec![LlbcFnCatalogEntry {
             args_pack_instance_bits: Vec::new(),
+            borrows_a_word: false,
             ret_lacks_instance_word: false,
             path: "pyre_object::function::w_method_new".into(),
             lookup_path: "pyre_object::function::w_method_new".into(),
@@ -2524,6 +2542,7 @@ mod tests {
         );
         let catalog = vec![LlbcFnCatalogEntry {
             args_pack_instance_bits: Vec::new(),
+            borrows_a_word: false,
             ret_lacks_instance_word: false,
             path: "pyre_interpreter::pyopcode::NamespaceOpcodeHandler::load_global_value".into(),
             lookup_path: "pyre_interpreter::eval::<Impl>::<impl pyre_interpreter::pyopcode::NamespaceOpcodeHandler<pyre_interpreter::pyframe::PyFrame>>::load_global_value".into(),
@@ -2577,6 +2596,7 @@ mod tests {
         );
         let catalog = vec![LlbcFnCatalogEntry {
             args_pack_instance_bits: Vec::new(),
+            borrows_a_word: false,
             ret_lacks_instance_word: false,
             path: "pyre_interpreter::error::PyError::async".into(),
             lookup_path: "pyre_interpreter::error::PyError::async".into(),
@@ -2717,6 +2737,7 @@ mod tests {
         );
         let catalog = vec![LlbcFnCatalogEntry {
             args_pack_instance_bits: Vec::new(),
+            borrows_a_word: false,
             ret_lacks_instance_word: false,
             path: "pyre_object::function::w_method_new".into(),
             lookup_path: "pyre_object::function::w_method_new".into(),
@@ -2763,6 +2784,7 @@ mod tests {
         );
         let catalog = vec![LlbcFnCatalogEntry {
             args_pack_instance_bits: Vec::new(),
+            borrows_a_word: false,
             ret_lacks_instance_word: false,
             path: "majit_rlib::lltypesystem::rvec::ll_slice_copy".into(),
             lookup_path: "majit_rlib::lltypesystem::rvec::ll_slice_copy".into(),
@@ -2809,6 +2831,7 @@ mod tests {
         );
         let catalog = vec![LlbcFnCatalogEntry {
             args_pack_instance_bits: Vec::new(),
+            borrows_a_word: false,
             ret_lacks_instance_word: false,
             path: "pyre_interpreter::call::builtin_code_call_positional".into(),
             lookup_path: "pyre_interpreter::call::builtin_code_call_positional".into(),
@@ -2897,6 +2920,7 @@ mod tests {
         );
         let catalog = vec![LlbcFnCatalogEntry {
             args_pack_instance_bits: Vec::new(),
+            borrows_a_word: false,
             ret_lacks_instance_word: false,
             path: "pyre_interpreter::pyopcode::decode_instruction_forward_dispatch".into(),
             lookup_path: "pyre_interpreter::pyopcode::decode_instruction_forward_dispatch".into(),
@@ -2962,6 +2986,7 @@ mod tests {
         let catalog = vec![
             LlbcFnCatalogEntry {
                 args_pack_instance_bits: Vec::new(),
+                borrows_a_word: false,
                 ret_lacks_instance_word: false,
                 path: "owner::one_elem_tuple_result".into(),
                 lookup_path: "owner::one_elem_tuple_result".into(),
@@ -2981,6 +3006,7 @@ mod tests {
             },
             LlbcFnCatalogEntry {
                 args_pack_instance_bits: Vec::new(),
+                borrows_a_word: false,
                 ret_lacks_instance_word: false,
                 path: "owner::one_elem_tuple_arg".into(),
                 lookup_path: "owner::one_elem_tuple_arg".into(),
@@ -3037,6 +3063,7 @@ mod tests {
             impl_callable: true,
             nullable_str_enum_args: vec![None],
             args_pack_instance_bits: vec![arg],
+            borrows_a_word: false,
             ret_lacks_instance_word: ret,
         };
         let unsupported = |arg_ty, ret_ty, entry| {
@@ -3081,6 +3108,7 @@ mod tests {
             impl_callable: true,
             nullable_str_enum_args: vec![None],
             args_pack_instance_bits: vec![false],
+            borrows_a_word: false,
             ret_lacks_instance_word: true,
         };
         let unsupported = |item: &str| {
@@ -3120,8 +3148,89 @@ mod tests {
         assert!(packs("functional::w_range_fields"));
         // The guard's destructor releases the lock.
         assert!(packs("interp_itertools::w_count_lock"));
+        // The word would be `&items[0]`, and a `getarrayitem` on it would add
+        // the header size a second time.
+        assert!(packs("object_array::items_block_items_base"));
+        assert!(packs("object_array::items_block_items_ptr"));
         // `GCREF` is a raw pointer: the word is the reference.
         assert!(!packs("gc_hook::rtyped_alloc"));
+    }
+
+    /// `rint.py` `IntegerRepr` has no field: the graph of a `Hasher` method
+    /// receives the hash value, and `write_i64` returns the new one. The Rust
+    /// body would read an address out of that value.
+    #[test]
+    fn catalog_marks_a_borrow_that_is_its_word() {
+        let path = crate::runtime_names::artifacts::OBJECT_ULLBC;
+        let llbc = majit_charon_reader::Llbc::load(path)
+            .unwrap_or_else(|err| panic!("load {path}: {err}"));
+        let catalog = catalog_from_llbc(&llbc);
+        let borrows = |callable: &str| {
+            catalog
+                .iter()
+                .find(|entry| entry.callable_path == callable)
+                .unwrap_or_else(|| panic!("catalog missing {callable}"))
+                .borrows_a_word
+        };
+        for hasher in ["IntKeyHasher", "ObjectKeyHasher", "StrKeyHasher"] {
+            for method in ["finish", "write_i64"] {
+                assert!(
+                    borrows(&format!(
+                        "<pyre_object::dictmultiobject::{hasher} as core::hash::Hasher>::{method}"
+                    )),
+                    "{hasher}::{method}"
+                );
+            }
+        }
+        // `&self` of a zero-field strategy instance is a real pointer.
+        assert!(!borrows(
+            "<pyre_object::dictmultiobject::ObjectDictStrategy as pyre_object::dictmultiobject::DictStrategy>::copy"
+        ));
+    }
+
+    #[test]
+    fn collect_refuses_a_borrow_that_is_its_word() {
+        let path = CallPath::from_segments(["owner", "Hasher", "write_i64"]);
+        let unsupported = |borrows_a_word| {
+            let entry = LlbcFnCatalogEntry {
+                path: "owner::Hasher::write_i64".into(),
+                lookup_path: "owner::Hasher::write_i64".into(),
+                callable_path: "owner::Hasher::write_i64".into(),
+                crate_name: "owner".into(),
+                public: true,
+                is_generic: false,
+                is_method: true,
+                is_unsafe: false,
+                arg_rust_types: Some(vec!["&mut owner::Hasher".into(), "i64".into()]),
+                ret_rust_type: Some(ShimReturn {
+                    rust_type: "()".into(),
+                    is_exc: false,
+                }),
+                impl_callable: true,
+                nullable_str_enum_args: vec![None, None],
+                args_pack_instance_bits: vec![false, false],
+                borrows_a_word,
+                ret_lacks_instance_word: false,
+            };
+            let descrs = HashMap::from([(
+                path.clone(),
+                CallDescriptor::from_signature(
+                    &[Type::Int, Type::Int],
+                    Type::Int,
+                    EffectInfo::default(),
+                ),
+            )]);
+            let targets = collect_residual_shim_targets(
+                &HashSet::from([path.clone()]),
+                &descrs,
+                &HashMap::<CallPath, BoundFnAddr>::new(),
+                &[entry],
+            );
+            assert_eq!(targets.len(), 1);
+            targets[0].unsupported_type
+        };
+        assert!(unsupported(true));
+        assert!(!unsupported(false));
     }
 
     /// The shim crate names the function; rustc infers `&CodeObject` from
@@ -3622,6 +3731,7 @@ mod tests {
         );
         let catalog = vec![LlbcFnCatalogEntry {
             args_pack_instance_bits: Vec::new(),
+            borrows_a_word: false,
             ret_lacks_instance_word: false,
             path: "pyre_interpreter::eval::<Impl>::call_kw".into(),
             lookup_path: path.canonical_key(),
@@ -3675,6 +3785,7 @@ mod tests {
         );
         let catalog = vec![LlbcFnCatalogEntry {
             args_pack_instance_bits: Vec::new(),
+            borrows_a_word: false,
             ret_lacks_instance_word: false,
             path: "pyre_interpreter::shared_opcode::pop_n".into(),
             lookup_path: "shared_opcode::pop_n".into(),

@@ -91,9 +91,9 @@ pub const W_BYTEARRAY_GC_TYPE_ID: u32 = 28;
 pub static W_BYTEARRAY_GC_TYPE_ID_CELL: crate::lltype::TypeIdCell =
     crate::lltype::TypeIdCell::with(W_BYTEARRAY_GC_TYPE_ID);
 /// User-subclass bytearray layout (`typedef.py` `_getusercls`). Unconditional,
-/// so its tid sits with the other closed ids (164) ahead of the
+/// so its tid sits with the other closed ids (163) ahead of the
 /// target-gated tail.
-pub const W_BYTEARRAY_USER_GC_TYPE_ID: u32 = 165;
+pub const W_BYTEARRAY_USER_GC_TYPE_ID: u32 = 164;
 /// `gctypelayout.py` `TypeLayoutBuilder.get_type_id` identity for `W_BytearrayObjectUser`.
 pub static W_BYTEARRAY_USER_GC_TYPE_ID_CELL: crate::lltype::TypeIdCell =
     crate::lltype::TypeIdCell::with(W_BYTEARRAY_USER_GC_TYPE_ID);

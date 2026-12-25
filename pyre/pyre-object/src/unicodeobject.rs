@@ -317,8 +317,8 @@ pub const W_UNICODE_GC_TYPE_ID: u32 = 34;
 /// `gctypelayout.py` `TypeLayoutBuilder.get_type_id` identity for `W_UnicodeObject`.
 pub static W_UNICODE_GC_TYPE_ID_CELL: crate::lltype::TypeIdCell =
     crate::lltype::TypeIdCell::with(W_UNICODE_GC_TYPE_ID);
-/// User-subclass str layout (`typedef.py` `_getusercls`). Unconditional id 159.
-pub const W_UNICODE_USER_GC_TYPE_ID: u32 = 160;
+/// User-subclass str layout (`typedef.py` `_getusercls`). Unconditional id 158.
+pub const W_UNICODE_USER_GC_TYPE_ID: u32 = 159;
 /// `gctypelayout.py` `TypeLayoutBuilder.get_type_id` identity for `W_UnicodeObjectUser`.
 pub static W_UNICODE_USER_GC_TYPE_ID_CELL: crate::lltype::TypeIdCell =
     crate::lltype::TypeIdCell::with(W_UNICODE_USER_GC_TYPE_ID);

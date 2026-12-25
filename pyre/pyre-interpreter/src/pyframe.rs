@@ -1627,7 +1627,7 @@ impl pyre_object::lltype::GcType for PyFrame {
 /// GC type id appended after the existing runtime registration census.
 /// `FrameDebugData` is stationary old-gen for a GC-owned frame.  Keep this
 /// at the tail of `pyre-jit::eval::build_gc` so older type ids never shift.
-pub const FRAME_DEBUG_DATA_GC_TYPE_ID: u32 = 99;
+pub const FRAME_DEBUG_DATA_GC_TYPE_ID: u32 = 98;
 /// `gctypelayout.py` `TypeLayoutBuilder.get_type_id` identity for `FrameDebugData`.
 pub static FRAME_DEBUG_DATA_GC_TYPE_ID_CELL: pyre_object::lltype::TypeIdCell =
     pyre_object::lltype::TypeIdCell::with(FRAME_DEBUG_DATA_GC_TYPE_ID);

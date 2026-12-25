@@ -12400,14 +12400,38 @@ mod tests {
             "a _getusercls carrier is the same non-moving W_ObjectObject allocation"
         );
 
-        let storage_descr = crate::state::mapdict_storage_gcarray_descr();
+        let storage_descr = crate::state::pyobject_gcarray_descr();
         let storage_array = storage_descr
             .as_array_descr()
             .expect("mapdict storage ArrayDescr");
         assert!(
-            storage_array.non_moving(),
-            "the mapdict custom tracer marks raw storage pointers but cannot rewrite them"
+            !storage_array.non_moving(),
+            "mapdict storage is a nursery GcArray(GCREF); instance_walk_boxed_storage forwards the slot"
         );
+    }
+
+    /// `emit_mapdict_add_attr_inline` records `NewArrayClear` against
+    /// [`crate::state::pyobject_gcarray_descr`], the same Arc
+    /// `descr.py get_array_descr` returns for
+    /// `OBJECT_REF_GCARRAY_TYPE_ID` (`rlist.py externalvsinternal`
+    /// `GcArray(GCREF)`).
+    #[test]
+    fn mapdict_add_attr_newarrayclear_uses_codewriter_object_ref_gcarray_descr() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        use std::sync::Arc;
+        let emit_descr = crate::state::pyobject_gcarray_descr();
+        let atid = majit_jitcode::codewriter::jtransform::OBJECT_REF_GCARRAY_TYPE_ID;
+        let codewriter = crate::state::runtime_gcarray_descr(atid, 0)
+            .expect("OBJECT_REF_GCARRAY_TYPE_ID resolves to the list-items ARRAY");
+        assert!(
+            Arc::ptr_eq(&emit_descr, &codewriter),
+            "emit_mapdict_add_attr_inline NewArrayClear must share the codewriter ARRAY Arc"
+        );
+        let array = emit_descr
+            .as_array_descr()
+            .expect("mapdict storage NewArrayClear ArrayDescr");
+        assert_eq!(array.type_id(), PY_OBJECT_ARRAY_GC_TYPE_ID);
+        assert!(!array.non_moving());
     }
 
     /// `W_ObjectObjectUser` is the same payload as `W_ObjectObject` with a

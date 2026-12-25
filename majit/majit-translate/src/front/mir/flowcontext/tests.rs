@@ -3902,6 +3902,12 @@ fn cell_get_of_a_struct_field_is_that_fields_value_read() {
         vec![cell_ref.clone(), bool_ty.clone()],
         unit_ty.clone(),
     );
+    let cell_replace = window_opaque_fun(
+        8,
+        &["core", "cell", "Cell", "replace"],
+        vec![cell_ref.clone(), bool_ty.clone()],
+        bool_ty.clone(),
+    );
     let user_cell_get = window_opaque_fun(
         4,
         &["fixture", "Cell", "get"],
@@ -4025,48 +4031,52 @@ fn cell_get_of_a_struct_field_is_that_fields_value_read() {
             ]
         }}
     });
-    let call_set = serde_json::json!({"Call": {"call": {
-        "func": {"Regular": {
-            "kind": {"Fun": 6},
-            "generics": window_empty_generics()
-        }},
-        "args": [
-            {"Move": window_place(serde_json::json!({"Local": 2}), &cell_ref)},
-            {"Const": [{"Bool": true}, {"Scalar": "Bool"}]}
-        ]
-    }, "dest": window_place(serde_json::json!({"Local": 0}), &unit_ty), "target": 2, "on_unwind": 1}});
-    let set_flag = serde_json::json!({
-        "def_id": 7,
-        "item_meta": window_meta(&["fixture", "set_flag"], true),
-        "signature": {"is_unsafe": false, "inputs": [s_ref.clone()], "output": unit_ty.clone()},
-        "body": {"Unstructured": {
-            "span": window_span(),
-            "locals": {"arg_count": 1, "locals": [
-                window_local(0, &unit_ty),
-                window_local(1, &s_ref),
-                window_local(2, &cell_ref)
-            ]},
-            "body": [
-                {
-                    "statements": [{
-                        "span": window_span(),
-                        "kind": {"Assign": [
-                            window_place(serde_json::json!({"Local": 2}), &cell_ref),
-                            {"Ref": {
-                                "place": flag_place.clone(),
-                                "kind": "Shared",
-                                "ptr_metadata": null
-                            }}
-                        ]}
-                    }],
-                    "kind": "Regular",
-                    "terminator": {"span": window_span(), "kind": call_set}
-                },
-                unwind.clone(),
-                ret.clone()
+    let write_flag = |def_id: u64, name: &str, callee: u64, dest_ty: &serde_json::Value| {
+        let call = serde_json::json!({"Call": {"call": {
+            "func": {"Regular": {
+                "kind": {"Fun": callee},
+                "generics": window_empty_generics()
+            }},
+            "args": [
+                {"Move": window_place(serde_json::json!({"Local": 2}), &cell_ref)},
+                {"Const": [{"Bool": true}, {"Scalar": "Bool"}]}
             ]
-        }}
-    });
+        }, "dest": window_place(serde_json::json!({"Local": 0}), dest_ty), "target": 2, "on_unwind": 1}});
+        serde_json::json!({
+            "def_id": def_id,
+            "item_meta": window_meta(&["fixture", name], true),
+            "signature": {"is_unsafe": false, "inputs": [s_ref.clone()], "output": dest_ty.clone()},
+            "body": {"Unstructured": {
+                "span": window_span(),
+                "locals": {"arg_count": 1, "locals": [
+                    window_local(0, dest_ty),
+                    window_local(1, &s_ref),
+                    window_local(2, &cell_ref)
+                ]},
+                "body": [
+                    {
+                        "statements": [{
+                            "span": window_span(),
+                            "kind": {"Assign": [
+                                window_place(serde_json::json!({"Local": 2}), &cell_ref),
+                                {"Ref": {
+                                    "place": flag_place.clone(),
+                                    "kind": "Shared",
+                                    "ptr_metadata": null
+                                }}
+                            ]}
+                        }],
+                        "kind": "Regular",
+                        "terminator": {"span": window_span(), "kind": call}
+                    },
+                    unwind.clone(),
+                    ret.clone()
+                ]
+            }}
+        })
+    };
+    let set_flag = write_flag(7, "set_flag", 6, &unit_ty);
+    let replace_flag = write_flag(9, "replace_flag", 8, &bool_ty);
     let user_get = serde_json::json!({
         "def_id": 5,
         "item_meta": window_meta(&["fixture", "user_get"], true),
@@ -4110,6 +4120,8 @@ fn cell_get_of_a_struct_field_is_that_fields_value_read() {
             user_get,
             cell_set,
             set_flag,
+            cell_replace,
+            replace_flag,
         ],
     );
     let is_cell_value_descr = |field: &FieldDescriptor| {
@@ -4285,6 +4297,50 @@ fn cell_get_of_a_struct_field_is_that_fields_value_read() {
         set_ops.iter().all(|op| !call_target_ends_with(op, "set")),
         "set_flag must not keep Cell::set as a Call; graph={}",
         set_graph.dump()
+    );
+    let replace_graph =
+        crate::test_support::lower_function(&llbc, "replace_flag").expect("lower replace_flag");
+    let replace_ops: Vec<_> = replace_graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .collect();
+    assert_eq!(
+        replace_ops
+            .iter()
+            .filter(|op| match &op.kind {
+                OpKind::FieldRead { field, .. } | OpKind::FieldWrite { field, .. } =>
+                    field_is_outer_flag(field),
+                _ => false,
+            })
+            .count(),
+        2,
+        "replace_flag is one FieldRead and one FieldWrite of outer flag; graph={}",
+        replace_graph.dump()
+    );
+    assert!(
+        replace_ops
+            .iter()
+            .all(|op| !call_target_ends_with(op, "replace")),
+        "replace_flag must not keep Cell::replace as a Call; graph={}",
+        replace_graph.dump()
+    );
+    // The field op names the containing struct, so no address of the field
+    // reaches a callee and no raw cell is allocated for it.
+    let with_raw_cell: Vec<&str> = [
+        ("f", &f_graph),
+        ("h", &h_graph),
+        ("set_flag", &set_graph),
+        ("replace_flag", &replace_graph),
+    ]
+    .into_iter()
+    .filter_map(|(name, graph)| graph_has_raw_cell_ops(graph).then_some(name))
+    .collect();
+    assert_eq!(
+        with_raw_cell,
+        Vec::<&str>::new(),
+        "a Cell method folded to a field op leaves no raw cell; f={}",
+        f_graph.dump()
     );
 }
 

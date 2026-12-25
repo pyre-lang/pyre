@@ -13580,6 +13580,27 @@ impl<'a> Transformer<'a> {
         self.rewrite_op_direct_ptradd(op, &args, &ValueType::Int, graph)
     }
 
+    /// `rewrite_op_getarrayitem` `from_star_field`: the array pointer is
+    /// a `FieldRead` of an `IR_IMMUTABLE_ARRAY` field (`name[*]`), or an
+    /// items-base / identity-cast of one (`collect_immutable_array_vars`,
+    /// `immutable_array_origin`).
+    fn array_read_from_star_field(
+        &mut self,
+        graph: &FunctionGraph,
+        base: &crate::flowspace::model::Variable,
+    ) -> bool {
+        if self.immutable_array_vars.is_none() {
+            self.immutable_array_vars = Some(collect_immutable_array_vars(
+                graph,
+                self.callcontrol.as_deref(),
+            ));
+        }
+        let origin = immutable_array_origin(graph, &self.aliases, base);
+        self.immutable_array_vars
+            .as_ref()
+            .is_some_and(|vars| vars.contains(&origin) || vars.contains(base))
+    }
+
     /// RPython: rewrite_op_getarrayitem
     fn rewrite_op_getarrayitem(
         &mut self,
@@ -13723,18 +13744,7 @@ impl<'a> Transformer<'a> {
         // `OpHelpers.is_pure_with_descr` does not consult the descr for
         // `GETARRAYITEM_GC_*`, so the opcode itself must be the `_pure`
         // form.
-        if self.immutable_array_vars.is_none() {
-            self.immutable_array_vars = Some(collect_immutable_array_vars(
-                graph,
-                self.callcontrol.as_deref(),
-            ));
-        }
-        let from_star_field = {
-            let origin = immutable_array_origin(graph, &self.aliases, base);
-            self.immutable_array_vars
-                .as_ref()
-                .is_some_and(|vars| vars.contains(&origin) || vars.contains(base))
-        };
+        let from_star_field = self.array_read_from_star_field(graph, base);
         let immutable = from_star_field || array.as_ref().is_some_and(|arr| arr._immutable_field());
         // `rewrite_op_getarrayitem`: `ARRAY._gckind` chooses the opcode
         // family. A raw array strips `_pure` (`pure = ''`). `ARRAY` is
@@ -18365,7 +18375,15 @@ impl<'a> Transformer<'a> {
                 // is not consulted. Re-enter that rewrite only for
                 // `vable_array_vars` (upstream's first branch); that arm
                 // returns before the hint.
-                let pure = oopspec_name == "list.getitem_foldable";
+                // Upstream a list read out of a `name[*]` field reaches here
+                // as `list.getitem_foldable`: `maybe_return_immutable_list`
+                // (`classdesc.py`) hands the reader an unmutated
+                // `listdef.offspring`, and `rtype_getitem` (`rlist.py`) then
+                // picks `ll_getitem_foldable_nonneg`. A pointer-narrowed
+                // list carries its own ListDef, detached from the field's
+                // annotation, so the field origin supplies the same answer.
+                let foldable = oopspec_name == "list.getitem_foldable";
+                let pure = foldable || self.array_read_from_star_field(graph, &l);
                 let array_op = SpaceOperation {
                     result: op.result.clone(),
                     kind: OpKind::ArrayRead {
@@ -63758,6 +63776,88 @@ mod tests {
                 assert!(
                     !*pure,
                     "list.getitem must stay getarrayitem_gc even on an immutable ARRAY"
+                );
+            }
+            other => panic!("expected ArrayRead, got {other:?}"),
+        }
+    }
+
+    /// `from_star_field` on `rewrite_op_getarrayitem` still makes
+    /// `list.getitem` of a `name[*]` field `getarrayitem_gc_pure`.
+    /// `ARRAY._immutable_field` is not this term
+    /// (`handle_list_call_fixed_array_getitem_on_immutable_array_is_not_pure`).
+    #[test]
+    fn handle_list_call_getitem_from_star_field_is_pure() {
+        use crate::call::CallControl;
+        use crate::model::{FieldDescriptor, ImmutableRank};
+        use crate::translator::rtyper::lltypesystem::lltype::{
+            Array, LowLevelType, Ptr, PtrTarget,
+        };
+
+        let mut cc = CallControl::new();
+        cc.set_layout_field_rank("Holder", "payload", ImmutableRank::ImmutableArray);
+
+        let mut graph = FunctionGraph::new("list_getitem_star_field");
+        let holder = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::Input {
+                    name: "holder".to_string(),
+                    ty: ValueType::Ref(None),
+                    class_root: None,
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        let index = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::Input {
+                    name: "i".to_string(),
+                    ty: ValueType::Int,
+                    class_root: None,
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        let arr = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::FieldRead {
+                    base: holder,
+                    field: FieldDescriptor::new("payload", Some("Holder".to_string())),
+                    ty: ValueType::Ref(None),
+                    pure: false,
+                },
+                true,
+            )
+            .unwrap();
+        arr.set_concretetype(Some(LowLevelType::Ptr(Box::new(Ptr {
+            TO: PtrTarget::Array(Array::gc(LowLevelType::Signed)),
+        }))));
+        let got = graph.alloc_value_var_with_type(ConcreteType::Signed);
+        let config = GraphTransformConfig::default();
+        let mut transformer = Transformer::new(&config).with_callcontrol(&mut cc);
+        let op = SpaceOperation {
+            result: Some(got.clone()),
+            kind: OpKind::ConstInt(0),
+        };
+        let Some(RewriteResult::Replace(ops)) = transformer._handle_list_call(
+            "list.getitem",
+            &op,
+            &[arr.clone(), index.clone()],
+            &mut graph,
+            "list_getitem_star_field",
+        ) else {
+            panic!("list.getitem on a [*] field must lower");
+        };
+        match &ops[0].kind {
+            OpKind::ArrayRead { pure, .. } => {
+                assert!(
+                    *pure,
+                    "list.getitem of a [*] field is getarrayitem_gc_pure via from_star_field"
                 );
             }
             other => panic!("expected ArrayRead, got {other:?}"),

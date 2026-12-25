@@ -26,7 +26,7 @@ use serde::Serialize;
 
 /// Generator schema hashed into the extraction-owned publication key.
 /// Bump when `manifest.json` / `targets.json` fields change meaning.
-pub const FNADDR_PUBLICATION_SCHEMA: &str = "14";
+pub const FNADDR_PUBLICATION_SCHEMA: &str = "15";
 
 /// Crate stamps whose `source=`/config identity lines join the combined key.
 /// Order matches `scripts/llbc_extract.py` `FNADDR_PUBLICATION_CRATES`.
@@ -1333,10 +1333,11 @@ fn is_borrowed_primitive_scalar(path: &str) -> bool {
 /// `Drop` from running on a reconstructed word that is not an owned value.
 /// Primitive scalars cast directly from the register word (portable across
 /// 64-bit native and 32-bit wasm, where `i64` is wider than `usize`). ADT
-/// payloads may be smaller than a word (`u8` fieldless enum); all supported
-/// targets are little-endian, so `transmute_copy` from the word is the
-/// native layout. Bind after `pin_roots` so a class-`r` slot reads the
-/// reloaded `aN`.
+/// payloads are copied from the `i64` register, not from a `usize`: a `u64`
+/// payload is wider than a wasm32 pointer. They may also be smaller (`u8`
+/// fieldless enum); all supported targets are little-endian, so
+/// `transmute_copy` from the register is the native layout. Bind after
+/// `pin_roots` so a class-`r` slot reads the reloaded `aN`.
 fn emit_borrowed_scalar_binding(
     out: &mut String,
     name: &str,
@@ -1361,7 +1362,7 @@ fn emit_borrowed_scalar_binding(
     let ty = spell_borrowed_scalar_ty(path, crate_head);
     let _ = writeln!(
         out,
-        "{name} = {{\n        const _: () = assert!(::core::mem::size_of::<{ty}>() <= ::core::mem::size_of::<usize>());\n        let __w = a{slot} as usize;\n        ::core::mem::ManuallyDrop::new(unsafe {{ ::core::mem::transmute_copy::<usize, {ty}>(&__w) }})\n    }};"
+        "{name} = {{\n        const _: () = assert!(::core::mem::size_of::<{ty}>() <= ::core::mem::size_of::<i64>());\n        let __w: i64 = a{slot};\n        ::core::mem::ManuallyDrop::new(unsafe {{ ::core::mem::transmute_copy::<i64, {ty}>(&__w) }})\n    }};"
     );
 }
 
@@ -7592,20 +7593,17 @@ mod tests {
             "{shared_src}"
         );
         assert!(
-            shared_src.contains("transmute_copy::<usize, crate::gc_roots::RootScope>(&__w)"),
+            shared_src.contains("transmute_copy::<i64, crate::gc_roots::RootScope>(&__w)"),
             "{shared_src}"
         );
-        assert!(
-            shared_src.contains("let __w = a0 as usize;"),
-            "{shared_src}"
-        );
+        assert!(shared_src.contains("let __w: i64 = a0;"), "{shared_src}");
         assert!(shared_src.contains("&__scalar_0"), "{shared_src}");
         assert!(
             !shared_src.contains("JitWordArg::from_reg(a0)"),
             "{shared_src}"
         );
         assert!(
-            exclusive_src.contains("transmute_copy::<usize, crate::gc_roots::RootScope>(&__w)"),
+            exclusive_src.contains("transmute_copy::<i64, crate::gc_roots::RootScope>(&__w)"),
             "{exclusive_src}"
         );
         assert!(exclusive_src.contains("&mut __scalar_0"), "{exclusive_src}");
@@ -7649,11 +7647,11 @@ mod tests {
             .find("shadow_stack_get")
             .unwrap_or_else(|| panic!("shadow_stack_get in {src}"));
         let rebuild = src
-            .find("transmute_copy::<usize, crate::dictmultiobject::ObjectKey>(&__w)")
+            .find("transmute_copy::<i64, crate::dictmultiobject::ObjectKey>(&__w)")
             .unwrap_or_else(|| panic!("transmute_copy from pinned word in {src}"));
         assert!(reload > pin, "{src}");
         assert!(rebuild > reload, "{src}");
-        assert!(src.contains("let __w = a0 as usize;"), "{src}");
+        assert!(src.contains("let __w: i64 = a0;"), "{src}");
         assert!(src.contains("&__scalar_0"), "{src}");
         assert!(!src.contains("JitWordArg::from_reg(a0)"), "{src}");
         assert!(src.contains("cfg!(target_endian = \"little\")"), "{src}");
@@ -7706,7 +7704,7 @@ mod tests {
         );
         assert!(src.contains("&mut __scalar_1"), "{src}");
         assert!(!src.contains("JitWordArg::from_reg(a0)"), "{src}");
-        assert!(!src.contains("transmute_copy::<usize, i64>"), "{src}");
+        assert!(!src.contains("transmute_copy"), "{src}");
     }
 
     #[test]

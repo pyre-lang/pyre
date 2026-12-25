@@ -6266,6 +6266,8 @@ where
     standalone.frames.push(frame);
     let mut machine = JitCodeMachine::<S, _>::with_framestack(&mut standalone.frames, &[], &[]);
     machine.set_outer_program_pc(outer_pc);
+    // `pyjitpl.py` `MetaInterp.cpu`: every frame executes through one cpu.
+    machine.set_cpu(ctx.metainterp_cpu.clone());
     let action = machine.run_to_end(ctx, sym, runtime);
     let last_exc_value = machine.live_last_exc_value(ctx);
     drop(machine);
@@ -6774,6 +6776,8 @@ where
     frames.push(frame);
     let mut machine = JitCodeMachine::<S, _>::with_framestack(frames, &[], &[]);
     machine.set_outer_program_pc(header_pc);
+    // `pyjitpl.py` `MetaInterp.cpu`: every frame executes through one cpu.
+    machine.set_cpu(ctx.metainterp_cpu.clone());
     let action = machine.run_to_end(ctx, sym, runtime);
     let last_exc_value = machine.live_last_exc_value(ctx);
     drop(machine);

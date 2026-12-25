@@ -1578,9 +1578,10 @@ pub static W_DICT_GC_TYPE_ID_CELL: crate::lltype::TypeIdCell =
 // as a `*mut u8`, but each concrete strategy backs it with a native Rust
 // container. Those containers now live in a GC-managed box born young
 // (`gc_alloc_young_storage_box`, [`crate::gc_storage`]) tagged with a per-type
-// runtime-assigned id — the mapdict `W_MAPDICT_STORAGE_GC_TYPE_ID` leaf
-// precedent (`object_array.rs`). Each box that holds a GC reference has
-// its own custom trace (`object_dict_storage_custom_trace` and the
+// runtime-assigned id — the mapdict storage `ItemsBlock`
+// (`PY_OBJECT_ARRAY_GC_TYPE_ID`) precedent (`object_array.rs`). Each box
+// that holds a GC reference has its own custom trace
+// (`object_dict_storage_custom_trace` and the
 // int/bytes/identity/kwargs twins). `dict_object_custom_trace` forwards
 // the `dstorage` slot only. `DictStrategy::walk_gc_refs` remains the
 // walker for an immortal or off-GC owner. Box reassignment on a strategy
