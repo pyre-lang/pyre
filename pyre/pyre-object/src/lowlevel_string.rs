@@ -128,22 +128,30 @@ pub fn malloc_str_nofill(length: usize) -> crate::gc_hook::GCREF {
 /// The non-collecting STR allocator for the rffi buffer helpers is
 /// `majit_rlib::lltypesystem::rstr::mallocstr`.
 ///
-/// Returns 0 on overflow / allocation failure.
-pub fn mallocstr(length: usize) -> i64 {
+/// The answer is the `Ptr(STR)` itself: a caller's trace keeps it in a `Ref`
+/// box, which the collector forwards. An integer address would go stale at
+/// the next collection.
+///
+/// Residual for the reason [`malloc_str_nofill`] gives: `malloc(STR, length)`
+/// is one operation, so the `len` word is stored before any other allocation.
+///
+/// Returns null on overflow / allocation failure.
+#[majit_macros::dont_look_inside]
+pub fn mallocstr(length: usize) -> *mut crate::unicodeobject::Utf8Str {
     let tid = lowlevel_str_gc_type_id();
     // No collecting allocator installed (no backend, as in a unit test).
     if tid == 0 || !majit_gc::alloc_nursery_collecting_typed_installed() {
-        return bh_alloc_str_nofill(length);
+        return bh_alloc_str_nofill(length) as *mut crate::unicodeobject::Utf8Str;
     }
     let Some(total_size) = LOWLEVEL_STR_BASE_SIZE.checked_add(length) else {
-        return 0;
+        return std::ptr::null_mut();
     };
     // `majit_gc::alloc_nursery_collecting_typed` is how a graph spells the
     // `malloc_varsize` operation: the codewriter's collect analysis marks it
     // `canmallocgc`, so a JIT residual call to a caller carries a gcmap.
     let ptr = majit_gc::alloc_nursery_collecting_typed(tid, total_size).0 as *mut u8;
     if ptr.is_null() {
-        return 0;
+        return std::ptr::null_mut();
     }
     unsafe {
         // `rstr.mallocstr` stores `r.hash = 0` (`malloc_zero_filled` is
@@ -152,7 +160,35 @@ pub fn mallocstr(length: usize) -> i64 {
         ptr.add(LOWLEVEL_STRING_CHARS_OFFSET + length).write(0);
         (ptr.add(LOWLEVEL_STRING_LEN_OFFSET) as *mut usize).write(length);
     }
-    ptr as i64
+    ptr as *mut crate::unicodeobject::Utf8Str
+}
+
+/// `rstr.py _new_copy_contents_fun.copy_string_contents`: copy `length` chars
+/// of `src` from `srcstart` into `dst` at `dststart`. The JIT records
+/// `COPYSTRCONTENT` over the two `STR` references, so no address into either
+/// string outlives the copy.
+///
+/// # Safety
+/// `src` and `dst` are distinct live rstr `STR` payloads, and both ranges lie
+/// inside their `chars`.
+#[majit_macros::oopspec("stroruni.copy_contents(src, dst, srcstart, dststart, length)")]
+pub unsafe fn copy_string_contents(
+    src: *mut crate::unicodeobject::Utf8Str,
+    dst: *mut crate::unicodeobject::Utf8Str,
+    srcstart: usize,
+    dststart: usize,
+    length: usize,
+) {
+    // from here, no GC operations can happen
+    unsafe {
+        debug_assert!(srcstart + length <= (*src).length);
+        debug_assert!(dststart + length <= (*dst).length);
+        let asrc = (src as *const u8).add(LOWLEVEL_STRING_CHARS_OFFSET + srcstart);
+        let adst = (dst as *mut u8).add(LOWLEVEL_STRING_CHARS_OFFSET + dststart);
+        std::ptr::copy_nonoverlapping(asrc, adst, length);
+    }
+    majit_rlib::objectmodel::keepalive_until_here(src);
+    majit_rlib::objectmodel::keepalive_until_here(dst);
 }
 
 /// `rstr.py _new_copy_contents_fun.copy_raw_to_string`: copy `length` bytes
@@ -406,7 +442,7 @@ pub extern "C" fn jit_ll_strconcat(
     // `s2.malloc(len1 + len2)` is `mallocstr`: the two copies below fill
     // every char, so the block is not cleared first.
     let out = mallocstr(total);
-    if out == 0 {
+    if out.is_null() {
         return raise_ll_memory_error();
     }
     let s1 = roots.get(base) as i64;
@@ -420,13 +456,13 @@ pub extern "C" fn jit_ll_strconcat(
             n2,
         );
     }
-    out as *mut crate::unicodeobject::Utf8Str
+    out
 }
 
 /// `@jit.look_inside_iff(lambda length, items, TYP:
 /// jit.loop_unrolling_heuristic(items, length))`. The cutoff is the default
 /// of `rpython/rlib/jit.py loop_unrolling_heuristic`.
-fn ll_join_strs_iff(items: &[*mut crate::unicodeobject::Utf8Str]) -> bool {
+fn ll_join_strs_iff(items: &[crate::PyObjectRef]) -> bool {
     majit_rlib::jit::loop_unrolling_heuristic(items, items.len(), 2)
 }
 
@@ -434,21 +470,27 @@ fn ll_join_strs_iff(items: &[*mut crate::unicodeobject::Utf8Str]) -> bool {
 /// `STR` (`''.join(lst)`) with a single allocation. A null item is the empty
 /// payload.
 ///
+/// `items` is the `Ptr(GcArray(Ptr(STR)))` of `ll_join_strs`, spelled
+/// `&[PyObjectRef]`: that slice is one length-prefixed GC array, which the
+/// collector traces. A slice of `*mut Utf8Str` is a raw item buffer, where a
+/// `STR` is an untraced integer address.
+///
 /// [`mallocstr`] can collect. The items are rooted here across it; the caller
 /// reloads every GC pointer it still holds after this call. Length overflow
 /// and a refused allocation raise MemoryError and return null.
 #[majit_macros::look_inside_iff(ll_join_strs_iff)]
-pub fn ll_join_strs(
-    items: &[*mut crate::unicodeobject::Utf8Str],
-) -> *mut crate::unicodeobject::Utf8Str {
+pub fn ll_join_strs(items: &[crate::PyObjectRef]) -> *mut crate::unicodeobject::Utf8Str {
     // Special case for length 1 items
     if items.len() == 1 {
-        return items[0];
+        return items[0] as *mut crate::unicodeobject::Utf8Str;
     }
     let mut itemslen: usize = 0;
     for &item in items {
-        let item_len = unsafe { crate::unicodeobject::utf8_payload_bytes(item) }.len();
-        let Some(total) = itemslen.checked_add(item_len) else {
+        let item = item as *mut crate::unicodeobject::Utf8Str;
+        if item.is_null() {
+            continue;
+        }
+        let Some(total) = itemslen.checked_add(unsafe { (*item).length }) else {
             return raise_ll_memory_error();
         };
         itemslen = total;
@@ -456,30 +498,23 @@ pub fn ll_join_strs(
     // `mallocstr` can collect, so the items go on the shadow stack as one
     // livevar set and are read back from it after the allocation.
     let roots = crate::gc_roots::push_roots();
-    let base = roots.base();
-    for &item in items {
-        roots.publish(&[item as crate::PyObjectRef]);
-    }
+    let base = roots.publish(items);
     roots.normalize(base, items.len());
     let result = mallocstr(itemslen);
-    if result == 0 {
+    if result.is_null() {
         return raise_ll_memory_error();
     }
     let mut res_index = 0;
     for index in 0..items.len() {
         let item = roots.get(base + index) as *mut crate::unicodeobject::Utf8Str;
-        let item_chars = unsafe { crate::unicodeobject::utf8_payload_bytes(item) };
-        unsafe {
-            copy_raw_to_string(
-                item_chars.as_ptr(),
-                result as crate::gc_hook::GCREF,
-                res_index,
-                item_chars.len(),
-            );
+        if item.is_null() {
+            continue;
         }
-        res_index += item_chars.len();
+        let item_len = unsafe { (*item).length };
+        unsafe { copy_string_contents(item, result, 0, res_index, item_len) };
+        res_index += item_len;
     }
-    result as *mut crate::unicodeobject::Utf8Str
+    result
 }
 
 /// `rstr.py LLHelpers.ll_streq` — compare two rstr `STR` payloads.
@@ -871,12 +906,12 @@ pub extern "C" fn jit_ll_str_mul(
     let _ = roots.pin_root(s as crate::PyObjectRef);
     // `s.malloc(size)` is `mallocstr`; the doubling copy fills every char.
     let out = mallocstr(size);
-    if out == 0 {
+    if out.is_null() {
         return raise_ll_memory_error();
     }
     let s = roots.get(s_slot) as i64;
     if size == 0 || n == 0 {
-        return out as *mut crate::unicodeobject::Utf8Str;
+        return out;
     }
     unsafe {
         let src = (s as *const u8).add(LOWLEVEL_STRING_CHARS_OFFSET);
@@ -889,7 +924,7 @@ pub extern "C" fn jit_ll_str_mul(
             i += j;
         }
     }
-    out as *mut crate::unicodeobject::Utf8Str
+    out
 }
 
 /// `rstr.py LLHelpers.ll_char_mul` — `@jit.elidable` on a `Char`.
@@ -902,7 +937,7 @@ pub extern "C" fn jit_ll_char_mul(ch: i64, mut times: i64) -> *mut crate::unicod
         times = 0;
     }
     let newstr = mallocstr(times as usize);
-    if newstr == 0 {
+    if newstr.is_null() {
         return std::ptr::null_mut();
     }
     let mut j = 0;
@@ -914,7 +949,7 @@ pub extern "C" fn jit_ll_char_mul(ch: i64, mut times: i64) -> *mut crate::unicod
         }
         j += 1;
     }
-    newstr as *mut crate::unicodeobject::Utf8Str
+    newstr
 }
 
 /// `rstr.py LLHelpers._ll_stringslice` — `@jit.elidable` +
@@ -945,7 +980,7 @@ pub fn _ll_stringslice(
     let lgt = lgt as usize;
     // `s1.malloc(lgt)` is `mallocstr`; the copy below fills every char.
     let out = mallocstr(lgt);
-    if out == 0 {
+    if out.is_null() {
         return std::ptr::null_mut();
     }
     let s1 = roots.get(s1_slot) as i64;
@@ -954,7 +989,7 @@ pub fn _ll_stringslice(
         let dst = (out as *mut u8).add(LOWLEVEL_STRING_CHARS_OFFSET);
         std::ptr::copy_nonoverlapping(src, dst, lgt);
     }
-    out as *mut crate::unicodeobject::Utf8Str
+    out
 }
 
 /// `rstr.py LLHelpers.ll_stringslice_startstop`.
@@ -1135,7 +1170,7 @@ pub extern "C" fn jit_ll_int2dec(val: i64) -> *mut crate::unicodeobject::Utf8Str
     // `mallocstr(total_len)`; the sign or `'0'` and the digit loop fill every
     // char.
     let out = mallocstr(total_len);
-    if out == 0 {
+    if out.is_null() {
         return raise_ll_memory_error();
     }
     unsafe {
@@ -1157,7 +1192,7 @@ pub extern "C" fn jit_ll_int2dec(val: i64) -> *mut crate::unicodeobject::Utf8Str
             j += 1;
         }
     }
-    out as *mut crate::unicodeobject::Utf8Str
+    out
 }
 
 /// `ll_str.py hex_chars` — immortal `'0123456789abcdef'` nibble table.
@@ -1185,7 +1220,7 @@ pub extern "C" fn jit_ll_int2hex(val: u64) -> *mut crate::unicodeobject::Utf8Str
         }
     }
     let result = mallocstr(len);
-    if result == 0 {
+    if result.is_null() {
         return raise_ll_memory_error();
     }
     // `result.hash = 0` is already stored by `mallocstr`.
@@ -1197,7 +1232,7 @@ pub extern "C" fn jit_ll_int2hex(val: u64) -> *mut crate::unicodeobject::Utf8Str
             j += 1;
         }
     }
-    result as *mut crate::unicodeobject::Utf8Str
+    result
 }
 
 /// `rgc.ll_shrink_array(buf, new_len)` — the non-virtual residual target of the
@@ -1279,10 +1314,12 @@ mod tests {
 
     #[test]
     fn ll_join_strs_joins_the_payloads() {
-        let text = |bytes: &[u8]| crate::unicodeobject::alloc_utf8_payload(bytes, false);
-        let empty = std::ptr::null_mut();
+        let text = |bytes: &[u8]| {
+            crate::unicodeobject::alloc_utf8_payload(bytes, false) as crate::PyObjectRef
+        };
+        let empty = crate::PY_NULL;
         let (head, tail) = (text(b"head "), text("t\u{e9}l".as_bytes()));
-        let cases: [(&[*mut crate::unicodeobject::Utf8Str], &str); 5] = [
+        let cases: [(&[crate::PyObjectRef], &str); 5] = [
             (&[head, tail], "head t\u{e9}l"),
             (&[head, empty, tail], "head t\u{e9}l"),
             (&[empty, tail, head], "t\u{e9}lhead "),
@@ -1298,7 +1335,7 @@ mod tests {
             );
         }
         // Length 1 answers the item itself.
-        assert_eq!(ll_join_strs(&[head]), head);
+        assert_eq!(ll_join_strs(&[head]) as crate::PyObjectRef, head);
     }
 
     #[test]

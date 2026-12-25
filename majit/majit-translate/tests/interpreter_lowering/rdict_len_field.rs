@@ -409,17 +409,25 @@ fn object_keyed_empty_storage_stores_its_callbacks() {
 /// would be a `UnionError` on the helper's inputs.
 #[test]
 fn items_block_copy_passes_signed_addresses() {
+    assert_raw_memcopy_addresses("object_array::grow_instance_items_block", "intmask");
+}
+
+/// A `*const u8` that `<*const u8>::add` produced is a `Ptr`
+/// (`lltype.direct_ptradd`), whatever word its declared type maps to, so its
+/// address is a `cast_ptr_to_int`.
+#[test]
+fn byte_pointer_copy_passes_signed_addresses() {
+    assert_raw_memcopy_addresses("lowlevel_string::copy_string_contents", "cast_ptr_to_int");
+}
+
+fn assert_raw_memcopy_addresses(function: &str, address_producer: &str) {
     let llbc = object_llbc();
     let context = &LowerContext::new(llbc);
     let fd = llbc
         .iter_local_fns()
-        .find(|fd| {
-            fd.item_meta
-                .name_path_str()
-                .ends_with("object_array::grow_instance_items_block")
-        })
-        .expect("grow_instance_items_block present in the shipped LLBC");
-    let graph = lower_fun_decl(context, fd).expect("lower grow_instance_items_block");
+        .find(|fd| fd.item_meta.name_path_str().ends_with(function))
+        .unwrap_or_else(|| panic!("{function} present in the shipped LLBC"));
+    let graph = lower_fun_decl(context, fd).unwrap_or_else(|e| panic!("lower {function}: {e:?}"));
     let ops: Vec<_> = graph
         .blocks
         .iter()
@@ -446,7 +454,9 @@ fn items_block_copy_passes_signed_addresses() {
             .find(|op| op.result.as_ref() == Some(addr))
             .and_then(|op| leaf_and_args(&op.kind));
         assert!(
-            producer.as_ref().is_some_and(|(leaf, _)| leaf == "intmask"),
+            producer
+                .as_ref()
+                .is_some_and(|(leaf, _)| leaf == address_producer),
             "the address must be a signed word; producer={producer:?}"
         );
     }

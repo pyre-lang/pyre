@@ -35598,6 +35598,46 @@ fn pyerror_to_exc_object_jitcode_is_looked_inside() {
             || nops.iter().any(|op| op.contains("new_with_vtable")),
         "pyerror_normalize_exception must call the class or record new_with_vtable; ops={nops:?} calls={ncalls:?}"
     );
+    // `error.py OperationError.get_w_value` calls `_compute_value`, which has
+    // no `@jit.dont_look_inside`: both are jitcodes, and the join of the
+    // `xstrings` and the operand is reached from the last one.
+    let method = |name: &str| {
+        let jc = named_jitcode(name).unwrap_or_else(|| panic!("{name} must be a jitcode"));
+        let calls = jitcode_named_calls(&jc.code);
+        calls.into_iter().map(|(_, n)| n).collect::<Vec<String>>()
+    };
+    let calls = method("compute_w_value");
+    assert!(
+        calls.iter().any(|n| n.contains("ensure_deferred_computed")),
+        "compute_w_value must reach the message computation; calls={calls:?}"
+    );
+    let calls = method("ensure_deferred_computed");
+    assert!(
+        calls.iter().any(|n| n.contains("ll_join_strs")),
+        "ensure_deferred_computed must join the parts; calls={calls:?}"
+    );
+    // The parts are a GC array. In a raw item buffer each `STR` is the
+    // integer of `cast_ptr_to_int`, which a loop carries across a collection.
+    assert!(
+        !calls.iter().any(|n| n.contains("ll_slice_buffer")),
+        "the parts must not go through a raw item buffer; calls={calls:?}"
+    );
+    // `mallocstr` answers a `Ptr(STR)` and `copy_string_contents` is
+    // `COPYSTRCONTENT`: recording can collect between any two operations, so
+    // the body holds no `STR` as an integer.
+    let join = named_jitcode("_orig_ll_join_strs").expect("ll_join_strs must be a jitcode");
+    let ops: Vec<String> = crate::jitcode_runtime::decoded_ops(&join.code)
+        .map(|op| op.key.to_string())
+        .collect();
+    assert!(
+        ops.iter().any(|op| op.starts_with("copystrcontent/")),
+        "ll_join_strs must copy with copystrcontent; ops={ops:?}"
+    );
+    assert!(
+        !ops.iter()
+            .any(|op| op.contains("cast_int_to_ptr") || op.contains("cast_ptr_to_int")),
+        "ll_join_strs must not hold a STR as an integer; ops={ops:?}"
+    );
 }
 
 fn numbered_helper_parent(jitcode_index: u32, resume_pc: usize) -> InlineParentFrame {

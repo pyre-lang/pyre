@@ -3533,6 +3533,14 @@ pub fn build_pyre_production_bh_builder() -> majit_metainterp::blackhole::Blackh
         "strsetitem/rci",
         "strsetitem/ric",
         "strsetitem/rcc",
+        "copystrcontent/rriii",
+        "copystrcontent/rrcii",
+        "copystrcontent/rrici",
+        "copystrcontent/rriic",
+        "copystrcontent/rrcci",
+        "copystrcontent/rrcic",
+        "copystrcontent/rricc",
+        "copystrcontent/rrccc",
     ];
     let dynamic: Vec<(&str, u8)> = DYNAMIC_INSN_KEYS
         .iter()

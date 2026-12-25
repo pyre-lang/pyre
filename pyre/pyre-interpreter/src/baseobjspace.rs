@@ -28915,12 +28915,16 @@ mod tests {
     fn call_reports_packed_shape_errors_instead_of_panicking() {
         crate::typedef::init_typeobjects();
         crate::test_hooks::install_hash_hook();
+        let _ = crate::builtins::new_builtin_module_dict();
         let dict_type = crate::typedef::gettypeobject(&pyre_object::DICT_TYPE);
+        let w_type_error = pyre_object::interp_exceptions::lookup_exc_class_for_kind(
+            pyre_object::interp_exceptions::ExcKind::TypeError,
+        );
 
         crate::call::clear_call_error();
         let result = call(dict_type, w_int_new(1), None);
         assert!(result.is_null());
-        let error = crate::call::take_call_error().expect("non-iterable *args error");
+        let mut error = crate::call::take_call_error().expect("non-iterable *args error");
         assert_eq!(error.kind, PyErrorKind::TypeError);
         // Not the bare `Value after *`, which is a prefix of the `**`
         // message and would pass on either error.
@@ -28929,13 +28933,16 @@ mod tests {
                 .message_text()
                 .contains("Value after * must be an iterable")
         );
+        // The class the handler matches, not the carrier's `kind` tag.
+        assert_eq!(exception_getclass(error.to_exc_object()), w_type_error);
 
         crate::call::clear_call_error();
         let result = call(dict_type, w_tuple_new(Vec::new()), Some(w_none()));
         assert!(result.is_null());
-        let error = crate::call::take_call_error().expect("non-mapping **kwargs error");
+        let mut error = crate::call::take_call_error().expect("non-mapping **kwargs error");
         assert_eq!(error.kind, PyErrorKind::TypeError);
         assert!(error.message_text().contains("Value after **"));
+        assert_eq!(exception_getclass(error.to_exc_object()), w_type_error);
 
         // A mapping whose keys are not strings is rejected while `**` is
         // expanded, before any of them reaches `call_args`; the identical

@@ -3277,14 +3277,12 @@ pub fn install_test_rpyexc() {
 /// JIT reads it after a residual call (`llmodel.py` `_store_exception`,
 /// `pyjitpl.py` `handle_possible_exception`).
 ///
-/// Hands `memory_error_singleton` to the installed publisher, which publishes
-/// its paired low-level carrier into `JIT_EXC_VALUE` / `BH_LAST_EXC_VALUE`.
+/// [`rpyexc_raise`] of `memory_error_singleton`, whose publisher stores the
+/// paired low-level carrier into `JIT_EXC_VALUE` / `BH_LAST_EXC_VALUE`.
 /// With no publisher, do nothing: the
 /// null return is the interpreter's carrier (`runtime_ops::obj_or_memory_error`).
 pub fn publish_memory_error() {
-    if let Some(publish) = RESIDUAL_EXC_PUBLISHER.get() {
-        publish(memory_error_singleton() as i64);
-    }
+    rpyexc_raise(memory_error_singleton());
 }
 
 /// Raise OverflowError from a residual helper that is about to return a dummy.

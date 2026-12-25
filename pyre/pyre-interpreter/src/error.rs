@@ -1559,13 +1559,10 @@ pub unsafe fn pyerror_to_exc_object(err: *mut PyErrorObject) -> *mut pyre_object
         // does `space.call_function(w_type)` then the BaseException-instance
         // check. Deferred `name` / `obj` (`enrich_attribute_error`) ride
         // the same call; `PyError::normalize_exception` stamps them after
-        // the constructor returns. `message` null with `fmt_code` 0 is a
-        // carrier with neither a stored nor a pending text.
-        if exc_object.is_null()
-            && (*err).message.is_null()
-            && (*err).fmt_code == 0
-            && !(*err).w_type.is_null()
-        {
+        // the constructor returns. A null `message` is a carrier with no
+        // stored text: either none at all, or an `OpErrFmt` whose
+        // `_compute_value` runs in `get_w_value` below.
+        if exc_object.is_null() && (*err).message.is_null() && !(*err).w_type.is_null() {
             // `err` is a young `PyErrorObject`. `normalize_exception` calls
             // the class (`objspace.py allocate_instance` inside
             // `descr_new_base_exception`) and can collect; the handle word
@@ -1588,7 +1585,16 @@ pub unsafe fn pyerror_to_exc_object(err: *mut PyErrorObject) -> *mut pyre_object
             // this arm.
             let roots = pyre_object::gc_roots::push_roots();
             let err_slot = pyre_object::gc_roots::shadow_stack_len();
-            let err = roots.pin_root(err as pyre_object::PyObjectRef) as *mut PyErrorObject;
+            let err = roots.pin_root(err as pyre_object::PyObjectRef);
+            // `w_value = self.get_w_value(space)`: MemoryError raised by
+            // `_compute_value` is not a failure of the constructor. It stays
+            // published, `_w_value` is still NULL, and [`materialized_w_value`]
+            // answers that NULL as the raise.
+            let computed = PyError::from_raw(err).compute_w_value();
+            let err = roots.get(err_slot) as *mut PyErrorObject;
+            if !computed {
+                return materialized_w_value((*err).exc_object);
+            }
             match pyerror_normalize_exception(err, pyre_object::PY_NULL) {
                 // `error.py OperationError.normalize_exception` leaves a wrapped `_w_value`.
                 Ok(w_value) => return materialized_w_value(w_value),
@@ -2197,7 +2203,6 @@ impl PyError {
     /// handle afterwards pins it across this call and reloads it
     /// (`shadowstack.py` restores roots in the caller after a collecting
     /// call).
-    #[majit_macros::dont_look_inside]
     fn ensure_deferred_computed(&self) -> bool {
         if !self.has_deferred_fmt() {
             return true;
@@ -2205,48 +2210,23 @@ impl PyError {
         let mut err = PyError(self.0);
         let _roots = pyre_object::gc_roots::push_roots();
         let handle_slot = err.pin(&_roots);
-        let x0_pinned = !err.fmt_x0.is_null();
         let x0_slot = pyre_object::gc_roots::shadow_stack_len();
-        if x0_pinned {
-            let _ = _roots.pin_root(err.fmt_x0 as PyObjectRef);
-        }
+        let _ = _roots.pin_root(err.fmt_x0 as PyObjectRef);
         // `pin_root` is a safepoint, so the handle and `x0` are read back from
         // their slots before the conversion.
         err.reload(&_roots, handle_slot);
-        let x0 = if x0_pinned {
-            _roots.get(x0_slot)
-        } else {
-            std::ptr::null_mut()
-        };
+        let x0 = _roots.get(x0_slot);
         let value = match err.fmt_code {
             b'T' => type_name_storage(x0),
             b's' => x0 as *mut pyre_object::unicodeobject::UnicodeValueStorage,
             b'R' => {
-                // `py_repr_wtf8` allocates and may run Python; `x0` and the
-                // handle are not read again before the reload below.
-                let source_repr = unsafe { crate::display::py_repr_wtf8(x0) }
-                    .unwrap_or_else(|_| Wtf8Buf::from_string("<unprintable>".to_string()));
-                // [3.15-spec] `%.200R` precision the int-literal message
-                // uses: upstream `OpErrFmt` renders the full repr;
-                // CPython 3.15 `PyLong_FromUnicodeObject` /
-                // `_PyLong_FromBytes` format `%.200R`; the only deferred
-                // `%R` user is the int-literal message.
-                let mut end = 0;
-                let mut points = 0;
-                while points < 200 && end < source_repr.len() {
-                    end = pyre_object::rutf8::next_codepoint_pos(&source_repr, end);
-                    points += 1;
-                }
-                let clipped = pyre_object::unicodeobject::alloc_utf8_payload(
-                    &source_repr.as_bytes()[..end],
-                    true,
-                );
+                let source_repr = deferred_repr_storage(x0);
                 // A null payload has MemoryError pending
                 // (`gc_alloc_failed_pending`).
-                if clipped.is_null() {
+                if source_repr.is_null() {
                     return false;
                 }
-                clipped
+                source_repr
             }
             _ => panic!("deferred OpErrFmt fills one %T, %s or %R operand"),
         };
@@ -2254,9 +2234,9 @@ impl PyError {
         // `''.join(lst)`. `ll_join_strs` roots its items across the
         // allocation; the handle is reloaded after it.
         let message = pyre_object::lowlevel_string::ll_join_strs(&[
-            err.fmt_xstring0 as *mut pyre_object::unicodeobject::UnicodeValueStorage,
-            value,
-            err.fmt_xstring1 as *mut pyre_object::unicodeobject::UnicodeValueStorage,
+            err.fmt_xstring0 as PyObjectRef,
+            value as PyObjectRef,
+            err.fmt_xstring1 as PyObjectRef,
         ]);
         if message.is_null() {
             return false;
@@ -3375,36 +3355,47 @@ impl PyError {
     /// answers `None`.
     pub fn get_w_value(&mut self, _space: PyObjectRef) -> Result<PyObjectRef, PyError> {
         let _ = _space;
-        if !self.exc_object.is_null() {
-            return Ok(self.exc_object);
-        }
-        // `error.py OperationError.get_w_value`: `_compute_value` then
-        // `space.newtext`. A deferred `%T` fills `message` on this first read.
-        let _roots = pyre_object::gc_roots::push_roots();
-        let handle_slot = self.pin(&_roots);
-        let computed = !self.has_deferred_fmt() || self.ensure_deferred_computed();
-        self.reload(&_roots, handle_slot);
-        if !computed {
+        if !self.compute_w_value() {
             return Err(crate::runtime_ops::fetch_memory_error());
         }
-        if !self.has_stored_message() {
+        if self.exc_object.is_null() {
             return Ok(pyre_object::w_none());
+        }
+        Ok(self.exc_object)
+    }
+
+    /// The store of `error.py OperationError.get_w_value`: `_compute_value`
+    /// then `space.newtext`, when `_w_value` is still null. An error with
+    /// neither a value nor a message keeps it null.
+    ///
+    /// Answers false when an allocation was refused: MemoryError stays
+    /// published and `_w_value` stays unset.
+    fn compute_w_value(&mut self) -> bool {
+        if !self.exc_object.is_null() {
+            return true;
+        }
+        let _roots = pyre_object::gc_roots::push_roots();
+        let handle_slot = self.pin(&_roots);
+        let computed = self.ensure_deferred_computed();
+        self.reload(&_roots, handle_slot);
+        if !computed {
+            return false;
+        }
+        if !self.has_stored_message() {
+            return true;
         }
         if self.fmt_withname {
             let w_value = self.withname_w_value();
             self.reload(&_roots, handle_slot);
-            if w_value.is_null() {
-                return Err(crate::runtime_ops::fetch_memory_error());
-            }
-            return Ok(self.exc_object);
+            return !w_value.is_null();
         }
         let w_value = self.wrap_display_message_str();
         self.reload(&_roots, handle_slot);
         if w_value.is_null() {
-            return Err(crate::runtime_ops::fetch_memory_error());
+            return false;
         }
         self.set_exc_object(w_value);
-        Ok(self.exc_object)
+        true
     }
 
     /// Convert to a W_BaseException for pushing onto the value stack.
@@ -7185,6 +7176,32 @@ pub fn type_name_str(w_obj: PyObjectRef) -> &'static str {
             None => (*(*w_obj).ob_type).name,
         }
     }
+}
+
+/// The `%R` operand of `error.py OpErrFmt._compute_value` as an rstr `STR`:
+/// `space.utf8_w(space.repr(value))`. Null when the allocation was refused.
+///
+/// `py_repr_wtf8` renders into a host `Wtf8Buf`, which is not a translated
+/// value, so the conversion is one residual call.
+#[majit_macros::dont_look_inside]
+fn deferred_repr_storage(
+    w_obj: PyObjectRef,
+) -> *mut pyre_object::unicodeobject::UnicodeValueStorage {
+    // `py_repr_wtf8` allocates and may run Python; `w_obj` is not read again
+    // after it.
+    let source_repr = unsafe { crate::display::py_repr_wtf8(w_obj) }
+        .unwrap_or_else(|_| Wtf8Buf::from_string("<unprintable>".to_string()));
+    // [3.15-spec] `%.200R` precision the int-literal message uses: upstream
+    // `OpErrFmt` renders the full repr; CPython 3.15
+    // `PyLong_FromUnicodeObject` / `_PyLong_FromBytes` format `%.200R`; the
+    // only deferred `%R` user is the int-literal message.
+    let mut end = 0;
+    let mut points = 0;
+    while points < 200 && end < source_repr.len() {
+        end = pyre_object::rutf8::next_codepoint_pos(&source_repr, end);
+        points += 1;
+    }
+    pyre_object::unicodeobject::alloc_utf8_payload(&source_repr.as_bytes()[..end], true)
 }
 
 /// [`type_name_str`] as the rstr `STR` itself: `W_TypeObject.name`, or the

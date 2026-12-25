@@ -139,34 +139,36 @@ pub fn raise_type_error(
     }
 }
 
-/// [`type_error_oefmt`] for a format literal with one `%T`: the deferred
-/// `OpErrFmt`, called through `majit_macros::split_valuefmt!`.
+/// `oefmt(space.w_TypeError, "... %T ...", w_obj)`: the deferred `OpErrFmt`,
+/// called through `majit_macros::split_valuefmt!`.
 pub(crate) fn type_error_oefmt_single_t(
     w_obj: PyObjectRef,
     fmt_code: u8,
     xstring0: &'static str,
     xstring1: &'static str,
 ) -> crate::PyError {
-    let w_type =
-        crate::typedef::gettypeobject(&pyre_object::interp_exceptions::EXC_TYPE_ERROR_TYPE);
-    let mut err = crate::error::oefmt_single_t(
-        w_type,
+    crate::error::oefmt_one(
+        crate::PyErrorKind::TypeError,
+        w_type_error(),
         w_obj as pyre_object::gc_hook::GCREF,
         fmt_code,
         xstring0,
         xstring1,
-    );
-    if w_type.is_null() {
-        err.set_kind(crate::PyErrorKind::TypeError);
-    }
-    err
+    )
 }
 
-/// `oefmt` of the TypeError class. Before `init_typeobjects` the class is
-/// null and `oefmt` reports `RuntimeError`; the carrier stays `TypeError`.
+/// `space.w_TypeError`, null before the exception classes are registered.
+fn w_type_error() -> PyObjectRef {
+    pyre_object::interp_exceptions::lookup_exc_class_for_kind(
+        pyre_object::interp_exceptions::ExcKind::TypeError,
+    )
+}
+
+/// `oefmt` of the TypeError class. Before the exception classes are registered
+/// the class is null and `oefmt` reports `RuntimeError`; the carrier stays
+/// `TypeError`.
 fn type_error_oefmt(valuefmt: &'static str, args: &[FmtArg<'_>]) -> crate::PyError {
-    let w_type =
-        crate::typedef::gettypeobject(&pyre_object::interp_exceptions::EXC_TYPE_ERROR_TYPE);
+    let w_type = w_type_error();
     let mut err = crate::error::oefmt(w_type, valuefmt, args);
     if w_type.is_null() {
         err.set_kind(crate::PyErrorKind::TypeError);
