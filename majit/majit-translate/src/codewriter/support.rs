@@ -2712,6 +2712,7 @@ mod tests {
                 args: vec![],
                 graphs: None,
                 family_key: None,
+                signature: None,
                 result_ty: crate::model::ValueType::Int,
             },
         };

@@ -414,6 +414,23 @@ pub fn rewrite_call_release_gil_target(effect_info: &mut majit_ir::EffectInfo) {
     effect_info.call_release_gil_target.0 = release_gil_runtime_addr(addr);
 }
 
+/// Rewrite `BhCallDescr.fn_ptr_stub` from the translator's symbolic address
+/// to this process's address. `0` names no stub.
+///
+/// An unpublished stub (a bootstrap build has no fragments) keeps the
+/// symbolic address. Neither the walker nor the blackhole calls one.
+pub fn rewrite_fn_ptr_stub(calldescr: &mut majit_jitcode::jitcode::BhCallDescr) {
+    let symbolic = calldescr.fn_ptr_stub;
+    if symbolic == 0 {
+        return;
+    }
+    let path = symbolic_fnaddr_path(symbolic)
+        .unwrap_or_else(|| panic!("call stub {symbolic:#x} has no recorded path"));
+    if let Some(runtime) = runtime_fnaddr_by_path(path) {
+        calldescr.fn_ptr_stub = runtime;
+    }
+}
+
 fn release_gil_runtime_addr(addr: u64) -> u64 {
     let addr_i = addr as i64;
     if majit_jitcode::codewriter::call::is_symbolic_fnaddr(addr_i) {
@@ -2694,6 +2711,28 @@ mod tests {
             live_unresolved.is_empty(),
             "non-symbolic fnaddr_reloc did not resolve and was not disarmed: {live_unresolved:?}"
         );
+    }
+
+    /// A calldescr that names a call stub runs it, never the raw pointer, so
+    /// this binary must link every stub the translator named.
+    #[test]
+    fn every_call_stub_is_linked() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        let mut stubs = 0;
+        for index in 0..crate::jitcode_runtime::descr_ref_table().len() {
+            let Some((addr, descr)) = crate::jitcode_runtime::fn_ptr_stub_at(index) else {
+                continue;
+            };
+            stubs += 1;
+            assert!(
+                !majit_jitcode::codewriter::call::is_symbolic_fnaddr(addr),
+                "descr {index}: call stub {:?} is not linked",
+                symbolic_fnaddr_path(addr)
+            );
+            let classes = descr.as_call_descr().expect("call descr").arg_classes();
+            assert!(classes.starts_with('i'), "{classes}");
+        }
+        assert!(stubs > 0, "no calldescr names a call stub");
     }
 
     /// `dict_entries_index_of_object` returns `Option<usize>`, two words. The

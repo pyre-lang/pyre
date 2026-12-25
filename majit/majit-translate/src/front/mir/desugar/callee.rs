@@ -2843,8 +2843,9 @@ pub(in crate::front::mir) fn operand_fn_ptr_family(
 /// it is not a member of. Only a safe pointer may name that family.
 ///
 /// An `unsafe fn` pointer is otherwise the same value with the same ABI as a
-/// safe one, so it still carries the unknown family — `None` graphs is an
-/// honest residual, not a claim about the callee.
+/// safe one, so it still carries the unknown family. `None` graphs makes no
+/// claim about the callee. How the residual call reaches the pointer is
+/// decided from its declared type (`fnaddr_publication::fn_ptr_residual`).
 pub(in crate::front::mir) fn fn_ptr_family_for(
     is_safe: bool,
     is_builtin_shape: bool,

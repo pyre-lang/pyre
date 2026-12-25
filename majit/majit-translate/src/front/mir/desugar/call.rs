@@ -634,8 +634,15 @@ impl<'a> Lowering<'a> {
         // whether or not the JIT enters. Residual native ABI is still
         // rust-heap `String`; `handle_residual_call` converts once
         // (`lowlevel_string.rs` `jit_ll_str_from_rust_string`).
-        let string_return_is_ll_str = tyref_is_rust_heap_string(dest_class_ty, self.llbc)
-            && callee_fd.is_some_and(|fd| fun_decl_string_return_is_ll_str_identity(self.llbc, fd));
+        let callee_returns_ll_str = callee_fd.is_some_and(|fd| {
+            fun_decl_string_return_is_ll_str_identity(
+                self.llbc,
+                fd,
+                self.static_addrs.error_carrier,
+            )
+        });
+        let string_return_is_ll_str =
+            callee_returns_ll_str && tyref_is_rust_heap_string(dest_class_ty, self.llbc);
         // Declared `&str` / `Option<&str>` is one `Ptr(STR)` word
         // (`rstr.py` `StringRepr.lowleveltype`). Stamp from the dest
         // type, not from whether the Call later inlines: `InlineCall`
@@ -9883,6 +9890,14 @@ impl<'a> Lowering<'a> {
                                 &method_name,
                             );
                             self.keep_dyn_call_receiver(mir_bb, &mut args);
+                            let signature = crate::dyn_method_signature_of(
+                                &call_arg_tys,
+                                &call.dest.ty,
+                                self.llbc,
+                                self.gc_struct_ids,
+                                self.static_addrs.error_carrier,
+                            )
+                            .map(Box::new);
                             OpKind::IndirectCall {
                                 funcptr,
                                 args,
@@ -9891,6 +9906,7 @@ impl<'a> Lowering<'a> {
                                     trait_root,
                                     method_name,
                                 )),
+                                signature,
                                 result_ty,
                             }
                         }
@@ -10296,6 +10312,22 @@ impl<'a> Lowering<'a> {
                     .or_else(|| fnptr_field_under_use(self.llbc, self.body, &dyn_operand))
                     .unwrap_or_else(|| dyn_operand.clone());
                 let indirect = self.dyn_indirect_target(&vtable_slot)?;
+                let signature = operand_place(&dyn_operand)
+                    .and_then(|place| {
+                        crate::fn_ptr_signature_of(
+                            &place.ty,
+                            self.llbc,
+                            self.gc_struct_ids,
+                            self.static_addrs.error_carrier,
+                        )
+                    })
+                    .map(|signature| {
+                        Box::new(if indirect.is_some() {
+                            crate::with_thin_receiver(signature)
+                        } else {
+                            signature
+                        })
+                    });
                 let harvested_fnptr_field = self.fnptr_struct_field_target(&vtable_slot);
                 // A stored `Ptr(FuncType)` call site in RPython writes
                 // `cast_instance_to_base_ptr` or `cast_instance_to_gcref`
@@ -10401,6 +10433,7 @@ impl<'a> Lowering<'a> {
                                 trait_root,
                                 method_name,
                             )),
+                            signature,
                             result_ty,
                         }
                     }
@@ -10436,6 +10469,7 @@ impl<'a> Lowering<'a> {
                         args,
                         graphs: Some(graphs),
                         family_key: None,
+                        signature,
                         result_ty,
                     }
                 } else if let Some((struct_path, field_name)) =
@@ -10456,6 +10490,7 @@ impl<'a> Lowering<'a> {
                             struct_path,
                             field_name,
                         )),
+                        signature,
                         result_ty,
                     }
                 } else if let Some(family) = fn_ptr_family {
@@ -10477,6 +10512,7 @@ impl<'a> Lowering<'a> {
                         args,
                         graphs,
                         family_key,
+                        signature,
                         result_ty,
                     }
                 } else if passes_pairs {
@@ -11797,6 +11833,11 @@ impl<'a> Lowering<'a> {
                     ValueType::Void
                 } else if self.result_pair_slice_kind(&call.dest.ty).is_some() {
                     ValueType::Unsigned
+                } else if callee_returns_ll_str {
+                    // The payload the callee returns is already `Ptr(STR)`
+                    // (`rstr.py` `StringRepr.lowleveltype`), not the
+                    // rust-heap header the declared `Ok` type spells.
+                    ValueType::Str
                 } else {
                     ok_ty
                         .as_ref()

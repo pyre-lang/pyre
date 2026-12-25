@@ -6459,7 +6459,8 @@ where
                      {funcptr_reg} is uninitialized"
                     )
                 });
-            let target = JitCallTarget::from_fnaddr(func);
+            let (target, args_i, calldescr, trace_descr) =
+                residual_call_through_stub(func, funcptr_reg, args_i, calldescr, trace_descr);
             (target, args_i, args_r, args_f, calldescr, trace_descr)
         };
 
@@ -6832,7 +6833,8 @@ where
                          {funcptr_reg} is uninitialized"
                     )
                 });
-            let target = JitCallTarget::from_fnaddr(func);
+            let (target, args_i, calldescr, trace_descr) =
+                residual_call_through_stub(func, funcptr_reg, args_i, calldescr, trace_descr);
             (target, args_i, args_r, args_f, calldescr, trace_descr, dst)
         };
 
@@ -6988,7 +6990,7 @@ where
                     &raw_i,
                     &raw_r,
                     &raw_f,
-                    calldescr,
+                    &calldescr,
                 )
             };
             note_executed_walk_residual(effectinfo);
@@ -7202,7 +7204,8 @@ where
                          {funcptr_reg} is uninitialized"
                     )
                 });
-            let target = JitCallTarget::from_fnaddr(func);
+            let (target, args_i, calldescr, trace_descr) =
+                residual_call_through_stub(func, funcptr_reg, args_i, calldescr, trace_descr);
             (target, args_i, args_r, args_f, calldescr, trace_descr, dst)
         };
 
@@ -7538,7 +7541,8 @@ where
                          {funcptr_reg} is uninitialized"
                     )
                 });
-            let target = JitCallTarget::from_fnaddr(func);
+            let (target, args_i, calldescr, trace_descr) =
+                residual_call_through_stub(func, funcptr_reg, args_i, calldescr, trace_descr);
             (target, args_i, args_r, args_f, calldescr, trace_descr, dst)
         };
 

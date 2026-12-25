@@ -332,6 +332,7 @@ fn codec_error_arg(args: &[PyObjectRef]) -> Result<CodecException, crate::PyErro
 /// Pins each result field as it is produced. An array literal would mint
 /// every field first, so a later allocation could sweep an earlier
 /// collectable string or bytes object.
+#[repr(transparent)]
 struct RootedTuple {
     items: gc_roots::RootedItems,
 }
