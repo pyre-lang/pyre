@@ -33825,6 +33825,44 @@ pub(crate) fn run_sub_jitcode_walk_from<'frame, 'a: 'frame, Sym: WalkSym>(
     inline_frame: Option<InlineFrameGuard<'a>>,
     inline_concrete: Option<InlineConcreteFrameGuard>,
 ) -> Result<DispatchOutcome, DispatchError> {
+    run_sub_jitcode_walk_pinned(
+        ctx,
+        pc,
+        start_pc,
+        sub_body,
+        int_args,
+        int_arg_concretes,
+        ref_args,
+        residual_call::PinnedRefArgs::new(ref_arg_concretes),
+        float_args,
+        extra_int_seeds,
+        extra_ref_seeds,
+        inline_w_code,
+        frame_kind,
+        inline_frame,
+        inline_concrete,
+    )
+}
+
+/// [`run_sub_jitcode_walk_from`] over Ref concretes the caller has already
+/// rooted.
+pub(crate) fn run_sub_jitcode_walk_pinned<'frame, 'a: 'frame, Sym: WalkSym>(
+    ctx: &mut WalkContext<'frame, 'a, Sym>,
+    pc: usize,
+    start_pc: usize,
+    sub_body: &SubJitCodeBody,
+    int_args: &[OpRef],
+    int_arg_concretes: &[ConcreteValue],
+    ref_args: &[OpRef],
+    mut live_ref_args: residual_call::PinnedRefArgs,
+    float_args: &[OpRef],
+    extra_int_seeds: &[(usize, OpRef, ConcreteValue)],
+    extra_ref_seeds: &[(usize, OpRef, ConcreteValue)],
+    inline_w_code: usize,
+    frame_kind: SubwalkFrameKind,
+    inline_frame: Option<InlineFrameGuard<'a>>,
+    inline_concrete: Option<InlineConcreteFrameGuard>,
+) -> Result<DispatchOutcome, DispatchError> {
     let extra_ref_ops: Vec<OpRef> = extra_ref_seeds.iter().map(|&(_, op, _)| op).collect();
     let mut operand_ops = Vec::with_capacity(ref_args.len() + extra_ref_ops.len());
     operand_ops.extend_from_slice(ref_args);
@@ -33832,18 +33870,16 @@ pub(crate) fn run_sub_jitcode_walk_from<'frame, 'a: 'frame, Sym: WalkSym>(
     let _operand_boxes = super::vable_ops::OperandBoxGuard::enter(ctx.session, &operand_ops);
     // Argument boxes carry the payload before the callee banks are allocated,
     // as `MIFrame.setup_call` argboxes do; the caller's slice is a copy that
-    // a collection does not update. Pin those copies: `const_ref` intern in
+    // a collection does not update. `const_ref` intern in
     // `seed_callee_constants` can minor-collect before the callee
     // bank is extra-area-published.
-    let mut live_ref_args = ref_arg_concretes.to_vec();
-    let mut live_ref_pins = residual_call::PinnedConcretes::new(&live_ref_args);
     let mut live_extra_seeds: Vec<(usize, OpRef, ConcreteValue)> = extra_ref_seeds.to_vec();
     let extra_seed_concretes: Vec<ConcreteValue> =
         live_extra_seeds.iter().map(|(_, _, c)| *c).collect();
     let mut live_extra_pins = residual_call::PinnedConcretes::new(&extra_seed_concretes);
-    live_ref_pins.refresh(&mut live_ref_args);
+    live_ref_args.refresh();
     refresh_pinned_seed_concretes(&mut live_extra_seeds, &mut live_extra_pins);
-    for (i, concrete) in live_ref_args.iter().enumerate() {
+    for (i, concrete) in live_ref_args.values().iter().enumerate() {
         match *concrete {
             ConcreteValue::Ref(value) if !value.is_null() => {
                 let _ = setup_call_ref_concrete(ctx, ref_args[i], value);
@@ -33932,11 +33968,16 @@ pub(crate) fn run_sub_jitcode_walk_from<'frame, 'a: 'frame, Sym: WalkSym>(
         if classes.is_empty() {
             return None;
         }
-        Some((
-            classes.chars().filter(|&c| c == 'i').count(),
-            classes.chars().filter(|&c| c == 'r').count(),
-            classes.chars().filter(|&c| c == 'f').count(),
-        ))
+        let (mut need_i, mut need_r, mut need_f) = (0, 0, 0);
+        for class in classes.bytes() {
+            match class {
+                b'i' => need_i += 1,
+                b'r' => need_r += 1,
+                b'f' => need_f += 1,
+                _ => {}
+            }
+        }
+        Some((need_i, need_r, need_f))
     });
     if let Some((need_i, need_r, need_f)) = declared {
         if int_args.len() < need_i {
@@ -34017,7 +34058,7 @@ pub(crate) fn run_sub_jitcode_walk_from<'frame, 'a: 'frame, Sym: WalkSym>(
         &frame_state,
         &mut callee_concrete_i,
     );
-    live_ref_pins.refresh(&mut live_ref_args);
+    live_ref_args.refresh();
     refresh_pinned_seed_concretes(&mut live_extra_seeds, &mut live_extra_pins);
     for (i, arg) in int_args.iter().enumerate() {
         // pyjitpl.py setup_call: partition by box.type, never a Ref in registers_i.
@@ -34064,7 +34105,7 @@ pub(crate) fn run_sub_jitcode_walk_from<'frame, 'a: 'frame, Sym: WalkSym>(
                 .try_set_opref_concrete(opref, majit_ir::Value::Int(value));
         }
     }
-    for (i, concrete) in live_ref_args.iter().enumerate() {
+    for (i, concrete) in live_ref_args.values().iter().enumerate() {
         // Same `setup_call` Box.value parity for RefFrontendOp.  Without a
         // concrete on the OpRef, a canonical sub-jitcode sees the pointer
         // only in its side shadow while `getfield_gc_*` asks the OpRef for
@@ -34150,7 +34191,7 @@ pub(crate) fn run_sub_jitcode_walk_from<'frame, 'a: 'frame, Sym: WalkSym>(
     let _keep_inline_w_globals = globals_pin;
     // Keep setup-call argument pins until the callee banks / frame state
     // extra-area and `helper_live` session walk own those words.
-    let _keep_setup_arg_pins = (live_ref_pins, live_extra_pins);
+    let _keep_setup_arg_pins = (live_ref_args, live_extra_pins);
     let (fbw_mode, entry_py_pc, outer_resume_marker_jit_pc, outer_jitcode_index) = match portal_site
     {
         Some(site) => {
