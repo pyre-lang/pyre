@@ -2213,6 +2213,30 @@ impl LLFrame {
                 }
                 Ok(LLValue::Ptr(Box::new(ptr)))
             }
+            "free" => {
+                let [LLValue::Ptr(p), LLValue::Const(ConstValue::Dict(flags))] = vals else {
+                    return Err(TaskError {
+                        message: "free: expected a pointer and the flags dict".to_string(),
+                    }
+                    .into());
+                };
+                let flavor = flags
+                    .get(&ConstValue::byte_str("flavor"))
+                    .and_then(ConstValue::as_byte_str);
+                if flavor != Some(b"raw") {
+                    return Err(TaskError {
+                        message: format!("free: the flavor must be raw, not {flavor:?}"),
+                    }
+                    .into());
+                }
+                let track_allocation = flags
+                    .get(&ConstValue::byte_str("track_allocation"))
+                    .is_none_or(|value| value.truthy() == Some(true));
+                self.heap
+                    .free(p, MallocFlavor::Raw, track_allocation)
+                    .map_err(|message| TaskError { message })?;
+                Ok(LLValue::Void)
+            }
             "setfield" => {
                 let LLValue::Ptr(p) = &vals[0] else {
                     return Err(TaskError {
@@ -2229,6 +2253,9 @@ impl LLFrame {
                     },
                     _ => None,
                 };
+                if field_t == Some(LowLevelType::Void) {
+                    return Ok(LLValue::Void);
+                }
                 let stored = match &field_t {
                     Some(ty) => llvalue_to_lowlevel_for_store(&vals[2], ty, opname)?,
                     None => llvalue_to_lowlevel(&vals[2], opname)?,
@@ -2303,6 +2330,9 @@ impl LLFrame {
                         .into());
                     }
                 };
+                if of == LowLevelType::Void {
+                    return Ok(LLValue::Void);
+                }
                 let mut ptr = (**p).clone();
                 let stored = llvalue_to_lowlevel_for_store(&vals[2], &of, opname)?;
                 self.heap
@@ -4277,6 +4307,15 @@ mod tests {
                 self.0.borrow_mut().push("malloc");
                 LLHeap.malloc(T, n, flavor, zero, track_allocation)
             }
+            fn free(
+                &self,
+                p: &_ptr,
+                flavor: MallocFlavor,
+                track_allocation: bool,
+            ) -> Result<(), String> {
+                self.0.borrow_mut().push("free");
+                LLHeap.free(p, flavor, track_allocation)
+            }
             fn setfield(
                 &self,
                 p: &mut _ptr,
@@ -4316,19 +4355,27 @@ mod tests {
         };
         let struct_t = LowLevelType::Struct(Box::new(Struct::new(
             "S",
-            vec![("x".into(), LowLevelType::Signed)],
+            vec![
+                ("x".into(), LowLevelType::Signed),
+                ("v".into(), LowLevelType::Void),
+            ],
         )));
         let array_t = LowLevelType::Array(Box::new(
             crate::translator::rtyper::lltypesystem::lltype::Array::gc(LowLevelType::Signed),
         ));
 
         let p = frame
-            .getoperationhandler("malloc", &[type_c(struct_t), flags("stack")], None)
+            .getoperationhandler("malloc", &[type_c(struct_t.clone()), flags("stack")], None)
             .expect("malloc");
         let field = LLValue::Const(ConstValue::byte_str("x"));
         frame
-            .getoperationhandler("setfield", &[p, field, LLValue::Int(1)], None)
+            .getoperationhandler("setfield", &[p.clone(), field, LLValue::Int(1)], None)
             .expect("setfield");
+        // A store into a `Void` field does not reach the heap.
+        let field = LLValue::Const(ConstValue::byte_str("v"));
+        frame
+            .getoperationhandler("setfield", &[p, field, LLValue::Int(1)], None)
+            .expect("setfield of a Void field");
         let a = frame
             .getoperationhandler(
                 "malloc_varsize",
@@ -4339,9 +4386,28 @@ mod tests {
         frame
             .getoperationhandler("setarrayitem", &[a, LLValue::Int(0), LLValue::Int(1)], None)
             .expect("setarrayitem");
+        let raw = frame
+            .getoperationhandler("malloc", &[type_c(struct_t), flags("raw")], None)
+            .expect("malloc");
+        let free = |frame: &mut LLFrame, p: &LLValue, flavor| {
+            frame.getoperationhandler("free", &[p.clone(), flags(flavor)], None)
+        };
+        assert!(free(&mut frame, &raw, "gc").is_err());
+        free(&mut frame, &raw, "raw").expect("free");
+        let LLValue::Ptr(raw) = &raw else {
+            panic!("malloc returns a pointer");
+        };
+        assert_eq!(raw._was_freed(), Ok(true));
         assert_eq!(
             *heap.0.borrow(),
-            ["malloc", "setfield", "malloc", "setarrayitem"]
+            [
+                "malloc",
+                "setfield",
+                "malloc",
+                "setarrayitem",
+                "malloc",
+                "free"
+            ]
         );
         frame.free_alloca_objects().expect("free");
     }

@@ -2872,7 +2872,7 @@ impl SomeValue {
                             .map(Some);
                     }
                 }
-                super::builtin::call_builtin(&bk, &sb.analyser_name, &args_s_opt, &kwds_s)
+                super::builtin::call_builtin(Some(&bk), &sb.analyser_name, &args_s_opt, &kwds_s)
             }
             // Upstream raises the bare message; the callee's lattice tag is
             // added because pyre's panic path drops the graph/block context

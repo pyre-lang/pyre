@@ -2256,8 +2256,19 @@ impl HostEnv {
         // the classes are `ExtRegistryEntry`s, so calling one is a builtin
         // call and never a class instantiation.
         let rstring = HostObject::new_module("rpython.rlib.rstring");
-        for (name, use_unicode) in [("StringBuilder", false), ("UnicodeBuilder", true)] {
-            let class = HostObject::new_class(&format!("rstring.{name}"), vec![]);
+        let abstract_builder =
+            HostObject::new_class("rpython.rlib.rstring.AbstractStringBuilder", vec![]);
+        rstring.module_set("AbstractStringBuilder", abstract_builder.clone());
+        for (name, tp, use_unicode) in [
+            ("StringBuilder", "str", false),
+            ("UnicodeBuilder", "unicode", true),
+        ] {
+            let tp = self.lookup_builtin(tp).expect("a builtin type");
+            let class = HostObject::new_class_with_members(
+                format!("rpython.rlib.rstring.{name}"),
+                vec![abstract_builder.clone()],
+                IndexMap::from([("_tp".to_string(), ConstValue::HostObject(tp))]),
+            );
             rstring.module_set(name, class.clone());
             crate::translator::rtyper::extregistry::register_string_builder(class, use_unicode);
         }

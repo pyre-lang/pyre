@@ -242,6 +242,29 @@ pub fn analyzer_for_no_result(
     }
 }
 
+/// [`analyzer_for`] of an analyser that does not read `self.bookkeeper`.
+pub fn analyzer_for_no_bookkeeper(
+    reg: &mut HashMap<String, super::builtin::BuiltinAnalyzer>,
+    qualname: &str,
+    analyser: fn(
+        args_s: &[Option<crate::annotator::model::SomeValue>],
+        kwds_s: &HashMap<String, Option<crate::annotator::model::SomeValue>>,
+    ) -> Result<
+        crate::annotator::model::SomeValue,
+        crate::annotator::model::AnnotatorError,
+    >,
+) {
+    if reg
+        .insert(
+            qualname.to_string(),
+            super::builtin::BuiltinAnalyzer::NoBookkeeper(analyser),
+        )
+        .is_some()
+    {
+        panic!("bookkeeper.rs: duplicate BUILTIN_ANALYZERS entry for {qualname}");
+    }
+}
+
 impl PositionKey {
     /// Synthetic constructor — test-only. Fills the identity triple
     /// directly and leaves the Weak refs empty.
@@ -23643,7 +23666,20 @@ mod tests {
                 _ => assert!(matches!(result, Ok(Some(SomeValue::UnicodeBuilder(_))))),
             }
         }
-        let namesake = HostObject::new_class("rstring.StringBuilder", vec![]);
+        // `class StringBuilder(AbstractStringBuilder): _tp = str`.
+        let base = builder("AbstractStringBuilder");
+        for (name, tp) in [("StringBuilder", "str"), ("UnicodeBuilder", "unicode")] {
+            let class = builder(name);
+            assert!(class.is_subclass_of(&base));
+            assert_eq!(
+                class.class_get("_tp"),
+                crate::flowspace::model::HOST_ENV
+                    .lookup_builtin(tp)
+                    .map(ConstValue::HostObject)
+            );
+            assert_eq!(class.module_name(), Some("rpython.rlib.rstring"));
+        }
+        let namesake = HostObject::new_class("rpython.rlib.rstring.StringBuilder", vec![]);
         assert!(matches!(
             bk.immutablevalue(&ConstValue::HostObject(namesake)),
             Ok(SomeValue::PBC(_))

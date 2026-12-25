@@ -26,6 +26,8 @@ pub trait Heap {
         track_allocation: bool,
     ) -> Result<_ptr, String>;
 
+    fn free(&self, p: &_ptr, flavor: MallocFlavor, track_allocation: bool) -> Result<(), String>;
+
     fn setfield(
         &self,
         p: &mut _ptr,
@@ -54,6 +56,10 @@ impl Heap for LLHeap {
         track_allocation: bool,
     ) -> Result<_ptr, String> {
         malloc_with_kwds(T, n, flavor, false, zero, track_allocation)
+    }
+
+    fn free(&self, p: &_ptr, flavor: MallocFlavor, track_allocation: bool) -> Result<(), String> {
+        free(p, flavor, track_allocation)
     }
 
     fn setfield(

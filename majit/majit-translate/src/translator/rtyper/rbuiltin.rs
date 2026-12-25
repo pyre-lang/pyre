@@ -10105,7 +10105,7 @@ pub(crate) mod tests {
         let bk = Rc::new(Bookkeeper::new());
         let layout = SomeValue::Instance(SomeInstance::new(None, false, Default::default()));
         let s_p = call_builtin(
-            &bk,
+            Some(&bk),
             "std.alloc.alloc_zeroed",
             &[Some(layout)],
             &HashMap::new(),

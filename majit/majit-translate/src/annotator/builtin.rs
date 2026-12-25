@@ -109,6 +109,14 @@ pub enum BuiltinAnalyzer {
             kwds_s: &HashMap<String, Option<SomeValue>>,
         ) -> Result<(), AnnotatorError>,
     ),
+    /// An `ExtRegistryEntry.compute_result_annotation` that does not read
+    /// `self.bookkeeper`.
+    NoBookkeeper(
+        fn(
+            args_s: &[Option<SomeValue>],
+            kwds_s: &HashMap<String, Option<SomeValue>>,
+        ) -> Result<SomeValue, AnnotatorError>,
+    ),
 }
 
 /// Per-slot access helper: return `&SomeValue` at index `i`, panicking
@@ -228,8 +236,10 @@ fn allowed_kwds(qualname: &str) -> &'static [&'static str] {
 /// signature binding; the Rust dispatcher emulates it so calls like
 /// `list(xs, foo=1)` or `bool(x, foo=1)` fail cleanly instead of
 /// silently dropping `foo=1`.
+///
+/// `bk` is `None` for an extregistry entry whose `bookkeeper` is `None`.
 pub(crate) fn call_builtin(
-    bk: &Rc<Bookkeeper>,
+    bk: Option<&Rc<Bookkeeper>>,
     analyser_name: &str,
     args_s: &[Option<SomeValue>],
     kwds_s: &HashMap<String, Option<SomeValue>>,
@@ -247,9 +257,12 @@ pub(crate) fn call_builtin(
             )));
         }
     }
+    let bk =
+        || bk.ok_or_else(|| AnnotatorError::new("AttributeError: the entry's bookkeeper is None"));
     match analyser {
-        BuiltinAnalyzer::Value(analyser) => analyser(bk, args_s, kwds_s).map(Some),
-        BuiltinAnalyzer::NoResult(analyser) => analyser(bk, args_s, kwds_s).map(|()| None),
+        BuiltinAnalyzer::Value(analyser) => analyser(bk()?, args_s, kwds_s).map(Some),
+        BuiltinAnalyzer::NoResult(analyser) => analyser(bk()?, args_s, kwds_s).map(|()| None),
+        BuiltinAnalyzer::NoBookkeeper(analyser) => analyser(args_s, kwds_s).map(Some),
     }
 }
 
@@ -261,7 +274,7 @@ pub(crate) fn call_builtin(
 /// assignment (builtin.py:86) places both names into
 /// `BUILTIN_ANALYZERS` via the mass scan.
 fn register_builtins() -> HashMap<String, BuiltinAnalyzer> {
-    use super::bookkeeper::{analyzer_for, analyzer_for_no_result};
+    use super::bookkeeper::{analyzer_for, analyzer_for_no_bookkeeper, analyzer_for_no_result};
 
     let mut reg: HashMap<String, BuiltinAnalyzer> = HashMap::new();
     // builtin.py — `builtin_range` + `builtin_xrange` alias.
@@ -753,42 +766,42 @@ fn register_builtins() -> HashMap<String, BuiltinAnalyzer> {
     // `access_directly` onto an annotation. Upstream spells the kwargs on a
     // single `hint(x, **kwds)`; pyre dispatches one helper per kwarg, so the
     // branch on which kwargs are present becomes the choice of analyzer.
-    analyzer_for(
+    analyzer_for_no_bookkeeper(
         &mut reg,
         "majit_metainterp.jit.hint_access_directly",
         jit_hint_access_directly,
     );
-    analyzer_for(
+    analyzer_for_no_bookkeeper(
         &mut reg,
         "majit_metainterp.jit.hint_fresh_virtualizable",
         jit_hint_fresh_virtualizable,
     );
-    analyzer_for(
+    analyzer_for_no_bookkeeper(
         &mut reg,
         "majit_metainterp.jit.hint_no_access_directly",
         jit_hint_no_access_directly,
     );
-    analyzer_for(
+    analyzer_for_no_bookkeeper(
         &mut reg,
         "majit_metainterp.jit.hint_force_virtualizable",
         jit_hint_identity,
     );
-    analyzer_for(
+    analyzer_for_no_bookkeeper(
         &mut reg,
         "majit_metainterp.jit.hint_promote",
         jit_hint_identity,
     );
-    analyzer_for(
+    analyzer_for_no_bookkeeper(
         &mut reg,
         "majit_metainterp.jit.hint_promote_string",
         jit_hint_identity,
     );
-    analyzer_for(
+    analyzer_for_no_bookkeeper(
         &mut reg,
         "majit_metainterp.jit.hint_promote_unicode",
         jit_hint_identity,
     );
-    analyzer_for(
+    analyzer_for_no_bookkeeper(
         &mut reg,
         "majit_metainterp.jit.hint_promote_or_string",
         jit_hint_identity,
@@ -798,17 +811,17 @@ fn register_builtins() -> HashMap<String, BuiltinAnalyzer> {
     // source; the analyzer is the identity the annotator would have seen
     // had the transformer not run yet, so `access_directly` survives
     // (`same_as` would be illegal as a canraise-block tail).
-    analyzer_for(
+    analyzer_for_no_bookkeeper(
         &mut reg,
         "pyre_object.gc_roots.reload_top_root",
         gc_root_reload_identity,
     );
-    analyzer_for(
+    analyzer_for_no_bookkeeper(
         &mut reg,
         "pyre_object.gc_roots.reload_top_root_at",
         gc_root_reload_identity,
     );
-    analyzer_for(
+    analyzer_for_no_bookkeeper(
         &mut reg,
         "pyre_object.gc_hook.try_gc_current_object_address",
         gc_root_reload_identity,
@@ -832,7 +845,7 @@ fn register_builtins() -> HashMap<String, BuiltinAnalyzer> {
     analyzer_for(&mut reg, "usize.try_from", primitive_integer_conversion);
     // `BigInt::from(i64)` — boxes a machine int into the foreign opaque
     // `BigInt` (Python `long`); returns the classdef-less GcRef shell.
-    analyzer_for(&mut reg, "BigInt.from", bigint_from);
+    analyzer_for_no_bookkeeper(&mut reg, "BigInt.from", bigint_from);
     analyzer_for(
         &mut reg,
         "longlong2float.float2longlong",
@@ -945,7 +958,7 @@ fn register_builtins() -> HashMap<String, BuiltinAnalyzer> {
         "majit_gc.add_memory_pressure",
         gc_add_memory_pressure,
     );
-    analyzer_for(
+    analyzer_for_no_bookkeeper(
         &mut reg,
         crate::runtime_names::modules::GC_RAWREFCOUNT_FROM_OBJ,
         crate::rlib::rawrefcount::from_obj_compute_result_annotation,
@@ -955,27 +968,27 @@ fn register_builtins() -> HashMap<String, BuiltinAnalyzer> {
         crate::runtime_names::modules::GC_RAWREFCOUNT_TO_OBJ,
         crate::rlib::rawrefcount::to_obj_compute_result_annotation,
     );
-    analyzer_for(
+    analyzer_for_no_bookkeeper(
         &mut reg,
         crate::runtime_names::modules::GC_RAWREFCOUNT_CREATE_LINK_PYPY,
         crate::rlib::rawrefcount::link_entry_compute_result_annotation,
     );
-    analyzer_for(
+    analyzer_for_no_bookkeeper(
         &mut reg,
         crate::runtime_names::modules::GC_RAWREFCOUNT_CREATE_LINK_PYOBJ,
         crate::rlib::rawrefcount::link_entry_compute_result_annotation,
     );
-    analyzer_for(
+    analyzer_for_no_bookkeeper(
         &mut reg,
         crate::runtime_names::modules::GC_RAWREFCOUNT_MARK_DEALLOCATING,
         crate::rlib::rawrefcount::link_entry_compute_result_annotation,
     );
-    analyzer_for(
+    analyzer_for_no_bookkeeper(
         &mut reg,
         crate::runtime_names::modules::GC_RAWREFCOUNT_NEXT_DEAD,
         crate::rlib::rawrefcount::next_dead_compute_result_annotation,
     );
-    analyzer_for(
+    analyzer_for_no_bookkeeper(
         &mut reg,
         crate::runtime_names::modules::GC_RAWREFCOUNT_INIT,
         crate::rlib::rawrefcount::init_compute_result_annotation,
@@ -3211,7 +3224,6 @@ fn string_constructor(
 /// Residualizing those foreign-method calls on an opaque instance is a
 /// separate port.
 fn bigint_from(
-    _bk: &Rc<Bookkeeper>,
     _args_s: &[Option<SomeValue>],
     _kwds: &HashMap<String, Option<SomeValue>>,
 ) -> Result<SomeValue, AnnotatorError> {
@@ -3278,7 +3290,6 @@ fn foreign_container_ctor(
 /// CALLEE a flagged argument reaches — never the function that spells this
 /// hint, whose own arguments arrive unflagged.
 fn jit_hint_access_directly(
-    _bk: &Rc<Bookkeeper>,
     args_s: &[Option<SomeValue>],
     _kwds: &HashMap<String, Option<SomeValue>>,
 ) -> Result<SomeValue, AnnotatorError> {
@@ -3297,7 +3308,6 @@ fn jit_hint_access_directly(
 /// `fresh_virtualizable=True` kwarg. A virtualizable instance that does
 /// not already carry `access_directly` is the lone-fresh assertion.
 fn jit_hint_fresh_virtualizable(
-    _bk: &Rc<Bookkeeper>,
     args_s: &[Option<SomeValue>],
     _kwds: &HashMap<String, Option<SomeValue>>,
 ) -> Result<SomeValue, AnnotatorError> {
@@ -3326,7 +3336,6 @@ fn jit_hint_fresh_virtualizable(
 /// `rlib/jit.py` `Entry(_about_=hint).compute_result_annotation` for
 /// promote / force_virtualizable spellings: `return annmodel.not_const(s_x)`.
 fn jit_hint_identity(
-    _bk: &Rc<Bookkeeper>,
     args_s: &[Option<SomeValue>],
     _kwds: &HashMap<String, Option<SomeValue>>,
 ) -> Result<SomeValue, AnnotatorError> {
@@ -3338,7 +3347,6 @@ fn jit_hint_identity(
 
 /// Identity of the reloaded root (`gctransform` insert after annotate).
 fn gc_root_reload_identity(
-    _bk: &Rc<Bookkeeper>,
     args_s: &[Option<SomeValue>],
     _kwds: &HashMap<String, Option<SomeValue>>,
 ) -> Result<SomeValue, AnnotatorError> {
@@ -3420,7 +3428,6 @@ fn hint_virtualizable_flags(args_s: &[Option<SomeValue>]) -> SomeValue {
 /// class does not declare `_virtualizable_`. `executioncontext.py` spells it
 /// at both points where a frame is handed to arbitrary Python.
 fn jit_hint_no_access_directly(
-    _bk: &Rc<Bookkeeper>,
     args_s: &[Option<SomeValue>],
     _kwds: &HashMap<String, Option<SomeValue>>,
 ) -> Result<SomeValue, AnnotatorError> {
@@ -4789,7 +4796,7 @@ mod tests {
         args_s: &[Option<SomeValue>],
         kwds_s: &HashMap<String, Option<SomeValue>>,
     ) -> Result<SomeValue, AnnotatorError> {
-        super::call_builtin(bk, analyser_name, args_s, kwds_s)?
+        super::call_builtin(Some(bk), analyser_name, args_s, kwds_s)?
             .ok_or_else(|| AnnotatorError::new("void analyser"))
     }
 
@@ -4883,7 +4890,7 @@ mod tests {
     fn string_conversions_take_their_argument_by_keyword() {
         let call = |name: &str, args_s: &[Option<SomeValue>], kwds: &[&str]| {
             let kwds = kwds.iter().map(|k| (k.to_string(), Some(s_none())));
-            super::call_builtin(&bk(), name, args_s, &kwds.collect())
+            super::call_builtin(Some(&bk()), name, args_s, &kwds.collect())
         };
         for (name, param) in [
             ("annlowlevel.hlstr", "s_ll_str"),
@@ -5335,7 +5342,7 @@ mod tests {
     fn lone_fresh_virtualizable_hint_is_an_error() {
         let bk = bk();
         let s = instance_of(&bk, "PyFrame", true, &[]);
-        let err = jit_hint_fresh_virtualizable(&bk, &[Some(s)], &HashMap::new()).unwrap_err();
+        let err = jit_hint_fresh_virtualizable(&[Some(s)], &HashMap::new()).unwrap_err();
         assert_eq!(err.msg.as_deref(), Some("lone fresh_virtualizable hint"));
     }
 
@@ -5345,7 +5352,7 @@ mod tests {
     fn fresh_virtualizable_on_a_non_virtualizable_leaves_the_annotation() {
         let bk = bk();
         let s = instance_of(&bk, "Plain", false, &[]);
-        let out = jit_hint_fresh_virtualizable(&bk, &[Some(s.clone())], &HashMap::new())
+        let out = jit_hint_fresh_virtualizable(&[Some(s.clone())], &HashMap::new())
             .expect("non-virtualizable is a passthrough");
         assert_eq!(out, super::super::model::not_const(&s));
     }
@@ -5356,7 +5363,7 @@ mod tests {
     fn fresh_virtualizable_on_an_access_directly_instance_adds_the_flag() {
         let bk = bk();
         let s = instance_of(&bk, "PyFrame", true, &["access_directly"]);
-        let out = jit_hint_fresh_virtualizable(&bk, &[Some(s)], &HashMap::new())
+        let out = jit_hint_fresh_virtualizable(&[Some(s)], &HashMap::new())
             .expect("input already carries access_directly");
         assert_eq!(
             flags_of(&out),
@@ -5924,7 +5931,7 @@ mod tests {
     fn gc_root_reload_is_the_argument_identity() {
         let bk = bk();
         let flagged = instance_of(&bk, "PyFrame", true, &["access_directly"]);
-        let out = gc_root_reload_identity(&bk, &[Some(flagged.clone())], &HashMap::new())
+        let out = gc_root_reload_identity(&[Some(flagged.clone())], &HashMap::new())
             .expect("reload is an identity");
         assert_eq!(flags_of(&out), vec!["access_directly".to_string()]);
     }
@@ -5965,7 +5972,7 @@ mod tests {
             "GCREF must project dest as SomePtr, got {projected:?}"
         );
 
-        let current = gc_root_reload_identity(&bk, &[Some(flagged.clone())], &HashMap::new())
+        let current = gc_root_reload_identity(&[Some(flagged.clone())], &HashMap::new())
             .expect("try_gc_current_object_address is an identity");
         assert_eq!(flags_of(&current), vec!["access_directly".to_string()]);
 
@@ -10654,7 +10661,7 @@ mod tests {
         )
         .expect("RawMemmoveEntry.compute_result_annotation falls off the end");
         let out = super::call_builtin(
-            &bk(),
+            Some(&bk()),
             "llmemory.raw_memmove",
             &[
                 Some(SomeValue::Address(SomeAddress::new())),
@@ -10735,7 +10742,7 @@ mod tests {
         )
         .expect("ann_raw_memcopy of Address falls off the end");
         let out = super::call_builtin(
-            &bk(),
+            Some(&bk()),
             "llmemory.raw_memcopy",
             &[
                 Some(SomeValue::Address(SomeAddress::new())),

@@ -922,15 +922,13 @@ impl ExtRegistryEntry {
             })
         };
         let named = |analyser_name: &str| {
-            crate::annotator::builtin::call_builtin(bk()?, analyser_name, args_s, kwds_s)
+            crate::annotator::builtin::call_builtin(bookkeeper, analyser_name, args_s, kwds_s)
                 .map(|s_result| s_result.unwrap_or_else(s_none))
         };
         // `def compute_result_annotation(self, <name>)`
-        let one_arg = |name: &str| match (args_s, kwds_s.len(), kwds_s.get(name)) {
-            ([Some(s_arg)], 0, _) | ([], 1, Some(Some(s_arg))) => Ok(s_arg),
-            _ => Err(AnnotatorError::new(format!(
-                "TypeError: compute_result_annotation() of {self:?} takes only {name}"
-            ))),
+        let one_arg = |name| {
+            let [s_arg] = bind_args([name], args_s, kwds_s)?;
+            read_arg(name, s_arg)
         };
         match self {
             ExtRegistryEntry::EnterLeaveMarker { meta, marker_kind } => {
@@ -949,10 +947,10 @@ impl ExtRegistryEntry {
             ExtRegistryEntry::AddMemoryPressure => Ok(s_none()),
             ExtRegistryEntry::LLOp { .. } => self.compute_llop_result_annotation(args_s),
             ExtRegistryEntry::GcRawrefcountFromObj => {
-                from_obj_compute_result_annotation(bk()?, args_s, kwds_s)
+                from_obj_compute_result_annotation(args_s, kwds_s)
             }
             ExtRegistryEntry::GcRawrefcountNextDead => {
-                next_dead_compute_result_annotation(bk()?, args_s, kwds_s)
+                next_dead_compute_result_annotation(args_s, kwds_s)
             }
             ExtRegistryEntry::GcRawrefcountToObj => {
                 to_obj_compute_result_annotation(bk()?, args_s, kwds_s)
@@ -960,11 +958,9 @@ impl ExtRegistryEntry {
             ExtRegistryEntry::GcRawrefcountCreateLinkPypy
             | ExtRegistryEntry::GcRawrefcountCreateLinkPyobj
             | ExtRegistryEntry::GcRawrefcountMarkDeallocating => {
-                link_entry_compute_result_annotation(bk()?, args_s, kwds_s)
+                link_entry_compute_result_annotation(args_s, kwds_s)
             }
-            ExtRegistryEntry::GcRawrefcountInit => {
-                init_compute_result_annotation(bk()?, args_s, kwds_s)
-            }
+            ExtRegistryEntry::GcRawrefcountInit => init_compute_result_annotation(args_s, kwds_s),
             // `ForTypeEntry.compute_result_annotation(self, *args_s,
             // **kwds_s)` returns `SomeInteger(knowntype=int_type)`.
             // Signedness is derived inside `new_with_knowntype`
@@ -1378,6 +1374,39 @@ fn inputarg_for_name(
 // RPython stores these as EXT_REGISTRY_BY_VALUE / EXT_REGISTRY_BY_TYPE dicts
 // (extregistry.py). HashMap is therefore the literal Rust analogue,
 // not a side table invented for convenience.
+/// The binding of a call to `def compute_result_annotation(self, <names>)`,
+/// by position and by keyword. An unannotated argument binds as `None`; the
+/// analyser fails when it reads one ([`read_arg`]).
+pub(crate) fn bind_args<'a, const N: usize>(
+    names: [&str; N],
+    args_s: &'a [Option<SomeValue>],
+    kwds_s: &'a HashMap<String, Option<SomeValue>>,
+) -> Result<[&'a Option<SomeValue>; N], AnnotatorError> {
+    let bound: Vec<&Option<SomeValue>> = names
+        .iter()
+        .enumerate()
+        .filter_map(|(i, name)| args_s.get(i).or_else(|| kwds_s.get(*name)))
+        .collect();
+    match <[&Option<SomeValue>; N]>::try_from(bound) {
+        // A keyword that names a positional argument leaves the counts apart.
+        Ok(bound) if args_s.len() + kwds_s.len() == N => Ok(bound),
+        _ => Err(AnnotatorError::new(format!(
+            "TypeError: compute_result_annotation() takes only {}",
+            names.join(", ")
+        ))),
+    }
+}
+
+/// The first attribute read of a bound argument.
+pub(crate) fn read_arg<'a>(
+    name: &str,
+    s_arg: &'a Option<SomeValue>,
+) -> Result<&'a SomeValue, AnnotatorError> {
+    s_arg
+        .as_ref()
+        .ok_or_else(|| AnnotatorError::new(format!("AttributeError: {name} is unannotated")))
+}
+
 /// `ForTypeEntry.compute_result_annotation(self, *args_s, **kwds_s)` and
 /// `BaseIntTypeEntry.compute_result_annotation` (`rarithmetic.py`).
 fn for_type_compute_result_annotation(
@@ -1910,13 +1939,20 @@ mod tests {
                 "{name}"
             );
         }
-        let hint = ExtRegistryEntry::HintPromote;
-        let s_result = hint.compute_result_annotation(
-            Some(&ann.bookkeeper),
-            &[Some(s_float.clone())],
-            &HashMap::new(),
-        );
-        assert_eq!(s_result.unwrap(), s_float);
+        // `hint` reads no bookkeeper; a conditional call does.
+        let args_s = [Some(s_float.clone()), Some(s_float.clone())];
+        for bookkeeper in [None, Some(&ann.bookkeeper)] {
+            let s_result = ExtRegistryEntry::HintPromote.compute_result_annotation(
+                bookkeeper,
+                &args_s[..1],
+                &HashMap::new(),
+            );
+            assert_eq!(s_result.unwrap(), s_float);
+        }
+        let error = ExtRegistryEntry::ConditionalCall { is_value: false }
+            .compute_result_annotation(None, &args_s, &HashMap::new())
+            .unwrap_err();
+        assert!(error.to_string().contains("bookkeeper is None"), "{error}");
     }
 
     #[test]

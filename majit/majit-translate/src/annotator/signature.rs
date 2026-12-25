@@ -996,7 +996,7 @@ mod tests {
             Ok(s_str.nonnoneify())
         );
         // An unrelated object of the same name has no entry.
-        let namesake = HostObject::new_opaque("rstring.StringBuilder");
+        let namesake = HostObject::new_opaque("rpython.rlib.rstring.StringBuilder");
         assert!(SigArgType::from_const(&ConstValue::HostObject(namesake)).is_err());
     }
 
