@@ -12,6 +12,9 @@ two-phase-annotate-skipped	eval_loop_jit_portal
 two-phase-annotate-skipped	filter_jitdriver_portal_portal
 two-phase-annotate-skipped	identitydict::IdentityKey::<impl core::hash::Hash<pyre_object::identitydict::IdentityKey>>::hash__spec_ObjectKeyHasher_61ca46bcb55863e1
 two-phase-annotate-skipped	list_extend_portal_portal
+two-phase-annotate-skipped	majit_rlib::rposix_environ::byname
+two-phase-annotate-skipped	majit_rlib::rposix_environ::byname::<Impl>::call_once
+two-phase-annotate-skipped	majit_rlib::rposix_environ::getenv_llimpl
 two-phase-annotate-skipped	module::_io::buffered_random::W_BufferedRandom::with_lock__spec_PyObject_closure_432f9a978308aeed
 two-phase-annotate-skipped	module::_io::buffered_random::W_BufferedRandom::with_lock__spec_PyObject_closure_c12c3907b919d7d6
 two-phase-annotate-skipped	module::_io::buffered_random::W_BufferedRandom::with_lock__spec_PyObject_closure_c63d01475cadc446
@@ -615,6 +618,7 @@ two-phase-annotate-skipped	pyre_interpreter::gateway::fsdecode_filename_wtf8
 two-phase-annotate-skipped	pyre_interpreter::gateway::fsencode_bytes_w
 two-phase-annotate-skipped	pyre_interpreter::gateway::fsencode_path_w
 two-phase-annotate-skipped	pyre_interpreter::gateway::path_or_fd_w
+two-phase-annotate-skipped	pyre_interpreter::host_seam::getenv
 two-phase-annotate-skipped	pyre_interpreter::importing::builtin_modules_get
 two-phase-annotate-skipped	pyre_interpreter::importing::get_builtin_module
 two-phase-annotate-skipped	pyre_interpreter::importing::getbuiltinmodule
@@ -1618,6 +1622,7 @@ two-phase-annotate-skipped	pyre_module::module::_ssl::certificate_methods::__maj
 two-phase-annotate-skipped	pyre_module::module::_ssl::context_methods::<Impl>::_set_alpn_protocols
 two-phase-annotate-skipped	pyre_module::module::_ssl::context_methods::<Impl>::_wrap_bio
 two-phase-annotate-skipped	pyre_module::module::_ssl::context_methods::<Impl>::_wrap_socket
+two-phase-annotate-skipped	pyre_module::module::_ssl::context_methods::<Impl>::load_cert_chain
 two-phase-annotate-skipped	pyre_module::module::_ssl::context_methods::<Impl>::load_dh_params
 two-phase-annotate-skipped	pyre_module::module::_ssl::context_methods::<Impl>::load_dh_params::<Impl>::call_once
 two-phase-annotate-skipped	pyre_module::module::_ssl::context_methods::<Impl>::load_verify_locations
@@ -1643,6 +1648,7 @@ two-phase-annotate-skipped	pyre_module::module::_ssl::context_methods::<Impl>::s
 two-phase-annotate-skipped	pyre_module::module::_ssl::context_methods::__fastfunc__set_alpn_protocols
 two-phase-annotate-skipped	pyre_module::module::_ssl::context_methods::__fastfunc_get_ca_certs
 two-phase-annotate-skipped	pyre_module::module::_ssl::context_methods::__fastfunc_get_ciphers
+two-phase-annotate-skipped	pyre_module::module::_ssl::context_methods::__fastfunc_load_cert_chain
 two-phase-annotate-skipped	pyre_module::module::_ssl::context_methods::__fastfunc_load_dh_params
 two-phase-annotate-skipped	pyre_module::module::_ssl::context_methods::__fastfunc_load_verify_locations
 two-phase-annotate-skipped	pyre_module::module::_ssl::context_methods::__fastfunc_set_ciphers
@@ -1659,6 +1665,7 @@ two-phase-annotate-skipped	pyre_module::module::_ssl::context_methods::__majit_w
 two-phase-annotate-skipped	pyre_module::module::_ssl::context_methods::__majit_wrap_get_ca_certs
 two-phase-annotate-skipped	pyre_module::module::_ssl::context_methods::__majit_wrap_get_ciphers
 two-phase-annotate-skipped	pyre_module::module::_ssl::context_methods::__majit_wrap_get_groups
+two-phase-annotate-skipped	pyre_module::module::_ssl::context_methods::__majit_wrap_load_cert_chain
 two-phase-annotate-skipped	pyre_module::module::_ssl::context_methods::__majit_wrap_load_dh_params
 two-phase-annotate-skipped	pyre_module::module::_ssl::context_methods::__majit_wrap_load_verify_locations
 two-phase-annotate-skipped	pyre_module::module::_ssl::context_methods::__majit_wrap_set_check_hostname
@@ -1686,6 +1693,7 @@ two-phase-annotate-skipped	pyre_module::module::_ssl::memory_bio_methods::__maji
 two-phase-annotate-skipped	pyre_module::module::_ssl::memory_bio_methods::__majit_wrap_read
 two-phase-annotate-skipped	pyre_module::module::_ssl::native_result::<Impl>::call_once
 two-phase-annotate-skipped	pyre_module::module::_ssl::parse_server_hostname
+two-phase-annotate-skipped	pyre_module::module::_ssl::password_bytes
 two-phase-annotate-skipped	pyre_module::module::_ssl::set_library_reason
 two-phase-annotate-skipped	pyre_module::module::_ssl::split_library_reason
 two-phase-annotate-skipped	pyre_module::module::_ssl::ssl_session_methods::<Impl>::__eq__

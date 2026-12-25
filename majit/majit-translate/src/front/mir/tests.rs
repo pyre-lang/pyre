@@ -5465,6 +5465,72 @@ fn f1_result_ok_value_wrapped_binder1_typevar_is_data_and_len() {
     );
 }
 
+/// F1: a `&[u8]` item read back out of a tuple names the words its
+/// constructor stored, `FatData` / `FatLen` of the one field.
+#[test]
+fn f1_tuple_u8_slice_item_read_is_data_and_len() {
+    use crate::model::VecFieldPart;
+
+    let field_ty = window_shared_slice();
+    let tuple_ty = serde_json::json!({
+        "Adt": {
+            "builtin": "Tuple",
+            "generics": {
+                "regions": [],
+                "types": [field_ty.clone(), window_usize()],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let item = window_place(
+        serde_json::json!({"Projection": [
+            window_place(serde_json::json!({"Local": 1}), &tuple_ty),
+            {"Field": [null, 0]}
+        ]}),
+        &field_ty,
+    );
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "f1_tuple_u8_slice_item"], true),
+        "signature": {"is_unsafe": false, "inputs": [tuple_ty], "output": field_ty},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 1, "locals": [
+                window_local(0, &field_ty),
+                window_local(1, &tuple_ty)
+            ]},
+            "body": [{
+                "statements": [{
+                    "span": window_span(),
+                    "kind": {"Assign": [
+                        window_place(serde_json::json!({"Local": 0}), &field_ty),
+                        {"Use": [{"Read": item}, "No"]}
+                    ]}
+                }],
+                "kind": "Regular",
+                "terminator": {"span": window_span(), "kind": "Return"}
+            }]
+        }}
+    });
+    let llbc = window_llbc(vec![], vec![caller]);
+    let graph = crate::test_support::lower_function(&llbc, "f1_tuple_u8_slice_item")
+        .expect("lower a &[u8] tuple item");
+    let ops = window_graph_ops(&graph);
+    assert!(
+        f1_field_has_part(&ops, "__pos_0", VecFieldPart::FatData)
+            && f1_field_has_part(&ops, "__pos_0", VecFieldPart::FatLen),
+        "graph={}",
+        graph.dump()
+    );
+    assert!(
+        f1_field_has_no_whole_value_op(&ops, "__pos_0")
+            && f1_field_has_no_whole_value_op(&ops, "__pos_0.len"),
+        "graph={}",
+        graph.dump()
+    );
+}
+
 /// F1: `Tuple<&[u8]>` construction from a slice local writes FatData/FatLen.
 #[test]
 fn f1_tuple_u8_slice_ctor_is_data_and_len() {
@@ -58150,6 +58216,129 @@ fn option_u8_window_some_payload_is_the_window() {
     }
 }
 
+/// `return Some(w)` / `return None` as `Option<&[u8]>`: `Some(w)` returns
+/// the window's own data word, `None` a null `CCHARP`, and both store the
+/// length through the caller's slot (`rnone.py` `pairtype(NoneRepr, Repr)`).
+#[test]
+fn option_u8_window_aggregate_returns_the_window_or_null() {
+    use crate::model::{CallTarget, LinkArg, OpKind};
+
+    let shared = window_shared_slice();
+    for (name, payload) in [
+        ("Option<&[u8]>", window_shared_slice()),
+        ("Option<[u8]>", window_slice()),
+    ] {
+        let option_ty = option_adt_node(0, payload);
+        let ret_place = window_place(serde_json::json!({"Local": 0}), &option_ty);
+        let arg_place = window_place(serde_json::json!({"Local": 1}), &shared);
+        for (variant, operands) in [
+            (1, serde_json::json!([{"Move": arg_place}])),
+            (0, serde_json::json!([])),
+        ] {
+            let caller = serde_json::json!({
+                "def_id": 0,
+                "item_meta": window_meta(&["fixture", "window_option_ctor"], true),
+                "signature": {
+                    "is_unsafe": false,
+                    "inputs": [shared.clone()],
+                    "output": option_ty.clone()
+                },
+                "body": {"Unstructured": {
+                    "span": window_span(),
+                    "locals": {"arg_count": 1, "locals": [
+                        window_local(0, &option_ty),
+                        window_local(1, &shared)
+                    ]},
+                    "body": [{
+                        "statements": [{
+                            "span": window_span(),
+                            "kind": {"Assign": [
+                                ret_place.clone(),
+                                {"Aggregate": [
+                                    {"Adt": [
+                                        {"id": 0, "builtin": null, "generics": window_empty_generics()},
+                                        variant,
+                                        null
+                                    ]},
+                                    operands
+                                ]}
+                            ]}
+                        }],
+                        "kind": "Regular",
+                        "terminator": {"span": window_span(), "kind": "Return"}
+                    }]
+                }}
+            });
+            let llbc = window_llbc(vec![option_enum(0)], vec![caller]);
+            let output = &llbc.fn_by_id(0).expect("fixture").signature.output;
+            assert_eq!(
+                super::lltype::dont_look_inside_return_token(
+                    output,
+                    &llbc,
+                    crate::ErrorCarrierSpec::default(),
+                    &std::collections::HashSet::new(),
+                    &std::collections::HashSet::new(),
+                    None,
+                )
+                .as_deref(),
+                Some("raw:CCHARP"),
+                "{name}: a residual of this signature returns the same CCHARP"
+            );
+            let graph = crate::test_support::lower_function(&llbc, "window_option_ctor")
+                .unwrap_or_else(|err| panic!("{name} variant {variant}: {err}"));
+            let start = graph.block(graph.startblock);
+            assert!(
+                window_has_leaf(&graph, "ll_slice_len_slot_store"),
+                "{name} variant {variant}: the length goes through the slot; graph={}",
+                graph.dump()
+            );
+            let returned = graph
+                .blocks
+                .iter()
+                .flat_map(|block| &block.exits)
+                .find(|link| link.target == graph.returnblock)
+                .and_then(|link| match link.args.first() {
+                    Some(LinkArg::Value(v)) => Some(v.clone()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{name}: a returned value; graph={}", graph.dump()));
+            assert!(
+                returned
+                    .concretetype()
+                    .as_ref()
+                    .is_some_and(super::operation::lltype_is_ccharp),
+                "{name} variant {variant}: the result is a CCHARP; graph={}",
+                graph.dump()
+            );
+            let null_cast = start.operations.iter().find(|op| {
+                matches!(
+                    &op.kind,
+                    OpKind::Call {
+                        target: CallTarget::FunctionPath { segments, .. },
+                        ..
+                    } if segments.last().map(String::as_str) == Some("cast_int_to_ptr")
+                )
+            });
+            if variant == 1 {
+                assert_eq!(
+                    Some(&returned),
+                    start.inputargs.first(),
+                    "{name}: Some(w) returns w's data word; graph={}",
+                    graph.dump()
+                );
+                assert!(null_cast.is_none(), "graph={}", graph.dump());
+            } else {
+                assert_eq!(
+                    null_cast.and_then(|op| op.result.as_ref()),
+                    Some(&returned),
+                    "{name}: None returns the null CCHARP; graph={}",
+                    graph.dump()
+                );
+            }
+        }
+    }
+}
+
 /// `opt.unwrap_or(default)` of two STR windows. `as_bytes` alone is a W1
 /// STR view; a mixed opaque window def keeps the length shadow so each
 /// dest is `{ptr, len, owner}`. The unwrap_or dest is mixed the same way
@@ -73467,12 +73656,21 @@ fn class_dict_strategy_ref_has_no_process_wide_oncelock() {
         path: &str,
         fun_decl_id: Option<u64>,
     ) -> Option<(String, String)> {
+        // A FunDecl id numbers one artefact's table. The same id in the
+        // other artefact is an unrelated function, so the declaration has
+        // to name `path` too.
+        let named = strip_instantiation(path);
         if let Some(id) = fun_decl_id {
             for artefact in [interpreter, rlib] {
-                if let Some(fd) = artefact.fn_by_id(id) {
-                    if let Some(pair) = super::impl_method_owner_for_fundecl(artefact, fd) {
-                        return Some(pair);
-                    }
+                let Some(fd) = artefact.fn_by_id(id) else {
+                    continue;
+                };
+                let Some((owner, leaf)) = super::impl_method_owner_for_fundecl(artefact, fd) else {
+                    continue;
+                };
+                if fundecl_name_matches(fd, &named) || named.ends_with(&format!("{owner}::{leaf}"))
+                {
+                    return Some((owner, leaf));
                 }
             }
         }
@@ -73765,6 +73963,20 @@ fn class_dict_strategy_ref_has_no_process_wide_oncelock() {
         .map(|fd| super::registered_path_for_fun_decl(rlib, fd).canonical_key())
         .collect();
     assert!(!cache_getorbuild_identities.is_empty());
+    // `Cache::getorbuild`'s rlib id can be the interpreter id of any other
+    // function; that function must not become `specialize:memo`.
+    for fd in rlib.iter_local_fns().filter(|fd| {
+        super::impl_method_owner_for_fundecl(rlib, fd)
+            == Some(("cache::Cache".into(), "getorbuild".into()))
+    }) {
+        assert!(!path_is_memo(
+            "pyre_interpreter::baseobjspace::object_space",
+            &memo_paths,
+            llbc,
+            rlib,
+            Some(fd.def_id),
+        ));
+    }
     let is_rlib_cache_getorbuild = |key: &str| {
         cache_getorbuild_identities.iter().any(|id| id == key)
             || key.contains("cache::<Impl>::getorbuild")
@@ -114145,4 +114357,88 @@ fn fnptr_field_constructor_alias_hash_lowers_int_guard_and_ict() {
 #[test]
 fn fnptr_field_constructor_alias_eq_lowers_int_guard_and_ict() {
     assert_fnptr_field_lowers_int_guard_and_ict("call_eq_fn", "eq_fn");
+}
+
+/// `concretetype` of the operand of every `lltype.cast_ptr_to_int` in `graph`.
+fn cast_ptr_to_int_operands(
+    graph: &crate::model::FunctionGraph,
+) -> Vec<Option<crate::translator::rtyper::lltypesystem::lltype::LowLevelType>> {
+    graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .filter_map(|op| match &op.kind {
+            crate::model::OpKind::Call {
+                target: crate::model::CallTarget::FunctionPath { segments, .. },
+                args,
+                ..
+            } if segments
+                .last()
+                .is_some_and(|leaf| leaf == "cast_ptr_to_int") =>
+            {
+                Some(args[0].as_variable().and_then(|arg| arg.concretetype()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// `libc::malloc` returns `void *` (`rffi.VOIDP`). The call result is stamped
+/// with that `Ptr`, and `.cast::<u8>()` takes its address with
+/// `cast_ptr_to_int`, so the extern stub must annotate `SomePtr`:
+/// `rtype_cast_ptr_to_int` rejects an integer operand.
+#[test]
+fn extern_void_ptr_result_is_the_voidp_its_callers_cast() {
+    use crate::translator::rtyper::lltypesystem::rffi::VOIDP;
+    let Some(rlib) = crate::test_support::load_ullbc_if_present(
+        crate::runtime_names::artifacts::MAJIT_RLIB_ULLBC,
+    ) else {
+        return;
+    };
+    let stubs = super::lltype::collect_fn_stubs_from_llbc_if(
+        rlib,
+        &std::collections::HashSet::new(),
+        crate::ErrorCarrierSpec::default(),
+        |fd| fd.is_extern() && fd.item_meta.name_path_str() == "libc::unix::malloc",
+        false,
+        &std::collections::HashSet::new(),
+        None,
+    );
+    let tokens: Vec<_> = stubs.iter().map(|stub| stub.2.as_deref()).collect();
+    // Charon lists the extern once per path it is reached by.
+    assert!(
+        !tokens.is_empty() && tokens.iter().all(|token| *token == Some("raw:VOIDP")),
+        "tokens={tokens:?}"
+    );
+    let graph = crate::test_support::lower_function(rlib, "majit_rlib::rffi::buffer::raw_malloc")
+        .expect("lower raw_malloc");
+    let operands = cast_ptr_to_int_operands(&graph);
+    assert!(
+        !operands.is_empty() && operands.iter().all(|ty| *ty == Some((*VOIDP).clone())),
+        "operands={operands:?} graph={}",
+        graph.dump()
+    );
+}
+
+/// `Some(from_raw_parts((*pat).code, (*pat).code_len))` of a `*const u32`
+/// field: the field is a raw address in the int bank, so the window data word
+/// takes no `cast_ptr_to_int`.
+#[test]
+fn sre_get_code_window_of_a_raw_field_has_no_cast_ptr_to_int() {
+    let Some(interpreter) = crate::test_support::load_ullbc_if_present(
+        crate::runtime_names::artifacts::INTERPRETER_ULLBC,
+    ) else {
+        return;
+    };
+    let graph = crate::test_support::lower_function(
+        interpreter,
+        "pyre_interpreter::module::_sre::interp_sre::get_code",
+    )
+    .expect("lower get_code");
+    assert_eq!(
+        cast_ptr_to_int_operands(&graph),
+        [],
+        "graph={}",
+        graph.dump()
+    );
 }

@@ -12,129 +12,7 @@ use pyre_interpreter::locals_w;
 use majit_ir::{GcRef, OpCode, OpRef, Type, Value};
 use majit_metainterp::TraceCtx;
 
-/// Runtime helper for traced `RAISE_VARARGS`.
-///
-/// The trace records the Python `CALL` that constructs an exception object,
-/// then `RAISE_VARARGS` itself must materialize a real JIT exception before
-/// `handle_possible_exception` emits `GuardException`. Without this explicit
-/// helper the compiled bridge contains only the constructor call plus
-/// `GuardException`, so the guard sees no pending exception and incorrectly
-/// resumes down the normal path.
-#[cfg(test)]
-pub(crate) extern "C" fn raise_exception_jit(exc_obj: i64) {
-    #[cfg(all(feature = "cranelift", not(target_arch = "wasm32")))]
-    majit_backend_cranelift::jit_exc_raise(exc_obj);
-    #[cfg(all(feature = "dynasm", not(target_arch = "wasm32")))]
-    majit_backend_dynasm::jit_exc_raise(exc_obj);
-    #[cfg(target_arch = "wasm32")]
-    majit_backend_wasm::jit_exc_raise(exc_obj);
-    let _ = exc_obj;
-}
-
-/// Runtime helper for traced `RAISE_VARARGS`.
-///
-/// Mirrors `eval.rs`'s `raise_varargs` on the compiled path:
-/// normalize the exception operand, normalize/attach the optional
-/// cause, and publish the final exception via `jit_exc_raise` so the
-/// following `GUARD_EXCEPTION` sees it.
-#[cfg(test)]
-pub(crate) extern "C" fn normalize_raise_varargs_jit(
-    _frame_ptr: *const pyre_interpreter::pyframe::PyFrame,
-    exc: pyre_object::PyObjectRef,
-    raw_cause: pyre_object::PyObjectRef,
-) -> pyre_object::PyObjectRef {
-    // pyopcode.py:704-722 — cause and exc normalization both run against
-    // `self.space.getexecutioncontext()`: execution context belongs to the
-    // current activation/thread, independently of the frame object.
-    let frame_ctx = pyre_interpreter::call::getexecutioncontext();
-    let saved_ctx = pyre_interpreter::call::take_last_exec_ctx();
-    let _root = pyre_object::gc_roots::push_roots();
-    if !saved_ctx.is_null() {
-        let _ = pyre_object::gc_roots::pin_root(saved_ctx as pyre_object::PyObjectRef);
-    }
-    if !frame_ctx.is_null() {
-        pyre_interpreter::call::set_last_exec_ctx(frame_ctx);
-    }
-
-    let mut exc = exc;
-    let mut cause = if raw_cause.is_null() {
-        None
-    } else {
-        // pyopcode.py:706-707 — cause class-call must mirror the exc
-        // class-call (pyopcode.py:711-713) on compiled traces. Force
-        // both onto the plain interpreter path so the constructor
-        // cannot re-enter the tracer.
-        let result = {
-            let _plain_guard = pyre_interpreter::call::force_plain_eval();
-            normalize_raise_cause(raw_cause)
-        };
-        match result {
-            Ok(cause) => Some(cause),
-            Err(mut err) => {
-                pyre_interpreter::call::set_last_exec_ctx(saved_ctx);
-                let exc = err.to_exc_object();
-                raise_exception_jit(exc as i64);
-                return exc;
-            }
-        }
-    };
-
-    let mut final_exc: pyre_object::PyObjectRef = unsafe {
-        if pyre_object::is_exception(exc) {
-            exc
-        } else if pyre_interpreter::baseobjspace::exception_is_valid_obj_as_class_w(exc) {
-            if frame_ctx.is_null() {
-                pyre_interpreter::call::set_last_exec_ctx(saved_ctx);
-                let err =
-                    PyError::runtime_error("raise helper missing current frame").to_exc_object();
-                raise_exception_jit(err as i64);
-                return err;
-            }
-            let roots = pyre_object::gc_roots::push_roots();
-            let base = roots.publish(&[
-                exc,
-                cause.map_or(std::ptr::null_mut(), |c| c.as_pyobject_ref()),
-            ]);
-            roots.normalize(base, 2);
-            let result = {
-                let _plain_guard = pyre_interpreter::call::force_plain_eval();
-                pyre_interpreter::call::call_function_impl_result(roots.get(base), &[])
-            };
-            exc = roots.get(base);
-            if cause.is_some() {
-                let forwarded = roots.get(base + 1);
-                cause = if forwarded.is_null() {
-                    None
-                } else {
-                    Some(pyre_interpreter::eval::RaiseCauseRef::from_pyobject_ref(
-                        forwarded,
-                    ))
-                };
-            }
-            match result {
-                Ok(obj) if pyre_object::is_exception(obj) => obj,
-                Ok(obj) => pyre_interpreter::error::exception_from_call_type_error(exc, obj)
-                    .to_exc_object(),
-                Err(mut err) => err.to_exc_object(),
-            }
-        } else {
-            PyError::type_error("exceptions must derive from BaseException").to_exc_object()
-        }
-    };
-
-    pyre_interpreter::call::set_last_exec_ctx(saved_ctx);
-
-    if let Err(mut err) = attach_raise_cause(final_exc, cause) {
-        final_exc = err.to_exc_object();
-    }
-    raise_exception_jit(final_exc as i64);
-    final_exc
-}
-
 use pyre_interpreter::PyError;
-#[cfg(test)]
-use pyre_interpreter::eval::{attach_raise_cause, normalize_raise_cause};
-
 use pyre_object::PY_NULL;
 use pyre_object::PyObjectRef;
 use pyre_object::pyobject::{INT_TYPE, PyType};
@@ -3183,34 +3061,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "cranelift")]
-    fn clear_pending_jit_exception() {
-        majit_backend_cranelift::jit_exc_raise(0);
-    }
-
-    #[cfg(all(not(feature = "cranelift"), feature = "dynasm"))]
-    fn clear_pending_jit_exception() {
-        majit_backend_dynasm::jit_exc_raise(0);
-    }
-
-    #[cfg(not(any(feature = "cranelift", feature = "dynasm")))]
-    fn clear_pending_jit_exception() {}
-
-    #[cfg(feature = "cranelift")]
-    fn pending_jit_exception_raw() -> i64 {
-        majit_backend_cranelift::jit_exc_value_raw()
-    }
-
-    #[cfg(all(not(feature = "cranelift"), feature = "dynasm"))]
-    fn pending_jit_exception_raw() -> i64 {
-        majit_backend_dynasm::jit_exc_value_raw()
-    }
-
-    #[cfg(not(any(feature = "cranelift", feature = "dynasm")))]
-    fn pending_jit_exception_raw() -> i64 {
-        0
-    }
-
     #[test]
     fn exact_w_class_guard_skips_primitive_values() {
         let _test_gil = crate::TestGilGuard::acquire();
@@ -3291,26 +3141,6 @@ mod tests {
             ctx.virtualizable_entry_at(nvs + 1),
             Some((boxed0, majit_ir::Value::Ref(majit_ir::GcRef(0x1111)))),
         );
-    }
-
-    #[test]
-    fn normalize_raise_varargs_jit_null_frame_still_publishes_pending_exception() {
-        let _test_gil = crate::TestGilGuard::acquire();
-        pyre_interpreter::test_hooks::install_hash_hook();
-        clear_pending_jit_exception();
-        let execution_context = pyre_interpreter::alloc_execution_context();
-        let exc_class = unsafe {
-            pyre_object::w_dict_getitem_str(execution_context.get_builtin_dict(), "ValueError")
-        }
-        .expect("builtins should contain ValueError");
-
-        let result = normalize_raise_varargs_jit(std::ptr::null(), exc_class, pyre_object::PY_NULL);
-
-        assert_eq!(result as i64, pending_jit_exception_raw());
-        let err = unsafe { pyre_interpreter::PyError::from_exc_object(result as PyObjectRef) };
-        assert_eq!(err.kind, pyre_interpreter::PyErrorKind::RuntimeError);
-        assert_eq!(err.message_text(), "raise helper missing current frame");
-        clear_pending_jit_exception();
     }
 
     #[test]

@@ -10126,12 +10126,9 @@ pub extern "C" fn bh_normalize_raise_varargs_with_frame(
          PyFrame; every RAISE_VARARGS emit site must thread portal_frame_reg \
          as the leading ref operand"
     );
-    let mut exc = exc;
-
-    // pyopcode.py:704-722 — cause and exc normalization share
-    // `self.space.getexecutioncontext()`. Pin the current activation for the
-    // whole body so the cause-class-call and exc-class-call observe the same
-    // thread state.
+    // `RAISE_VARARGS` runs under one `self.space.getexecutioncontext()`. Pin
+    // the current activation for the whole body so every call it makes observes
+    // the same thread state.
     let frame_ctx = pyre_interpreter::call::getexecutioncontext();
     let saved_ctx = pyre_interpreter::call::take_last_exec_ctx();
     let _root = pyre_object::gc_roots::push_roots();
@@ -10142,87 +10139,18 @@ pub extern "C" fn bh_normalize_raise_varargs_with_frame(
         pyre_interpreter::call::set_last_exec_ctx(frame_ctx);
     }
 
-    let mut cause = if raw_cause.is_null() {
-        None
-    } else {
-        // pyopcode.py:706-707 — cause class-call must mirror the exc
-        // class-call (pyopcode.py:711-713) on blackhole re-entry.
-        // Force both onto the plain interpreter path so the constructor
-        // cannot re-enter the tracer.
-        //
-        // That class call runs Python.  `exc` arrives as a bare operand out of
-        // compiled code and holds no root of its own, so bracket the call the
-        // way `framework.py get_livevars_for_roots` does — around the
-        // operation, not the function — and read the forwarded value back.
-        let roots = pyre_object::gc_roots::push_roots();
-        let exc_slot = roots.publish(&[exc]);
-        roots.normalize(exc_slot, 1);
-        let result = {
-            let _plain_guard = pyre_interpreter::call::force_plain_eval();
-            pyre_interpreter::eval::normalize_raise_cause(raw_cause)
-        };
-        exc = roots.get(exc_slot);
-        match result {
-            Ok(cause) => Some(cause),
-            Err(err) => {
-                pyre_interpreter::call::set_last_exec_ctx(saved_ctx);
-                return error_carrier_for_publication(err);
-            }
-        }
+    // `RAISE_VARARGS` runs Python here: the cause class, the exception class
+    // and a metaclass `__subclasscheck__`. Keep all of it on the plain
+    // interpreter path so blackhole re-entry cannot re-enter the tracer.
+    let result = {
+        let _plain_guard = pyre_interpreter::call::force_plain_eval();
+        pyre_interpreter::eval::prepare_raised_value(exc, raw_cause)
     };
-
-    let mut final_exc: PyObjectRef = unsafe {
-        if pyre_object::is_exception(exc) {
-            exc
-        } else if pyre_interpreter::baseobjspace::exception_is_valid_obj_as_class_w(exc) {
-            // pyopcode.py RAISE_VARARGS — `space.call_function(w_type)` does
-            // not depend on frame-owned context state.
-            //
-            // It runs the exception's `__init__`.  `exc` is still unrooted and
-            // the cause normalized above is a fresh nursery object, so both
-            // ride the bracket across the call — including the invalid
-            // `OperationError` whose `message` rstr wrap_display later shares.
-            let roots = pyre_object::gc_roots::push_roots();
-            let base = roots.publish(&[
-                exc,
-                cause.map_or(std::ptr::null_mut(), |c| c.as_pyobject_ref()),
-            ]);
-            roots.normalize(base, 2);
-            let result = {
-                let _plain_guard = pyre_interpreter::call::force_plain_eval();
-                pyre_interpreter::call::call_function_impl_result(roots.get(base), &[])
-            };
-            exc = roots.get(base);
-            if cause.is_some() {
-                let forwarded = roots.get(base + 1);
-                cause = if forwarded.is_null() {
-                    None
-                } else {
-                    Some(pyre_interpreter::eval::RaiseCauseRef::from_pyobject_ref(
-                        forwarded,
-                    ))
-                };
-            }
-            match result {
-                Ok(obj) if pyre_object::is_exception(obj) => obj,
-                Ok(obj) => error_carrier_for_publication(
-                    pyre_interpreter::error::exception_from_call_type_error(exc, obj),
-                ),
-                Err(err) => error_carrier_for_publication(err),
-            }
-        } else {
-            error_carrier_for_publication(pyre_interpreter::PyError::type_error(
-                "exceptions must derive from BaseException",
-            ))
-        }
-    };
-
     pyre_interpreter::call::set_last_exec_ctx(saved_ctx);
-
-    if let Err(err) = pyre_interpreter::eval::attach_raise_cause(final_exc, cause) {
-        return error_carrier_for_publication(err);
+    match result {
+        Ok(w_exc) => raise_varargs_operation_error_cell(w_exc),
+        Err(err) => error_carrier_for_publication(err),
     }
-    raise_varargs_operation_error_cell(final_exc)
 }
 
 /// Truthiness check: PyObjectRef → raw 0 or 1.

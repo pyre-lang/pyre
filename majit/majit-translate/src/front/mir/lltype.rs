@@ -1878,7 +1878,12 @@ pub(in crate::front::mir) fn collect_fn_stubs_from_llbc_if(
         // when the C char type is u8. Rust's erased managed-byte-pointer
         // convention belongs to Rust bodies, not foreign declarations;
         // agree with tyref_to_external_lltype's Address / getkind('int').
-        let token = if fd.is_extern() && tyref_is_raw_pointer(&fd.signature.output, llbc) {
+        // `void *` is `rffi.VOIDP`: the call result carries that `Ptr`
+        // (`stamp_raw_c_void_voidp`), so `lltype_to_annotation` of
+        // `ext_type.RESULT` is `SomePtr`, still `getkind` `'int'`.
+        let token = if fd.is_extern() && tyref_is_raw_c_void_ptr(&fd.signature.output, llbc) {
+            Some("raw:VOIDP".to_string())
+        } else if fd.is_extern() && tyref_is_raw_pointer(&fd.signature.output, llbc) {
             Some("i64".to_string())
         } else {
             dont_look_inside_return_token(
@@ -8406,6 +8411,13 @@ pub(in crate::front::mir) fn dont_look_inside_return_token(
     // above.
     if raw_scalar_address_value_type(kind_src, llbc).is_some() {
         return Some("i64".to_string());
+    }
+    // A `&[u8]` window returns its data word, a `CCHARP` (`rffi.py`), and
+    // the length goes through the caller's slot. `getkind` of that raw
+    // `Ptr` is `'int'`; the stub shell is the `SomePtr` a lowered body
+    // returns, not `SomeInteger`.
+    if tyref_is_u8_window(kind_src, llbc) {
+        return Some("raw:CCHARP".to_string());
     }
     // A pair slice of a one-word item returns its item pointer word; the
     // length goes through the caller's slot (`ret_len_slot_local`,

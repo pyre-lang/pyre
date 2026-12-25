@@ -1506,6 +1506,62 @@ fn option_ok_or_family_repr_switch() {
     }
 }
 
+/// `ok_or(e)?`: the `?` reads the discriminant and switches on it in the
+/// block of the call. The switch moves to the join of the two arms.
+#[test]
+fn option_ok_or_before_a_discriminant_switch_is_rewritten() {
+    for (kind, method) in [
+        (super::DiscCombinator::OptionOkOr, "ok_or"),
+        (super::DiscCombinator::OptionOkOrElse, "ok_or_else"),
+    ] {
+        let mut graph = FunctionGraph::new("test_ok_or_question");
+        let a = graph.startblock;
+        let recv = graph.push_op_var(a, OpKind::ConstInt(0), true).unwrap();
+        let extra = graph.push_op_var(a, OpKind::ConstInt(7), true).unwrap();
+        let result = graph
+            .push_op_var(
+                a,
+                OpKind::Call {
+                    target: CallTarget::method(method, Some("Option".into())),
+                    args: crate::model::call_args(vec![recv, extra]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        let disc =
+            super::emit_enum_disc_read(&mut graph, a, result.clone(), "core::result::Result", None);
+        let (ok, _) = graph.create_block_with_arg_vars(1);
+        graph.set_return(ok, None);
+        let (err, _) = graph.create_block_with_arg_vars(1);
+        graph.set_return(err, None);
+        graph.set_branch(a, disc, err, vec![result.clone()], ok, vec![result.clone()]);
+
+        let rewritten = super::rewire_disc_combinator_sites(
+            &mut graph,
+            &[option_ok_or_family_site(kind, result)],
+            crate::ErrorCarrierSpec::default(),
+        );
+        assert_eq!(rewritten, 1, "{method} must rewrite");
+        assert_eq!(count_method_calls(&graph, method), 0);
+        let arms: Vec<_> = graph.blocks[a.0].exits.iter().map(|l| l.target).collect();
+        assert_eq!(arms.len(), 2);
+        let joins: Vec<_> = arms
+            .iter()
+            .map(|arm| graph.blocks[arm.0].exits[0].target)
+            .collect();
+        assert_eq!(joins[0], joins[1]);
+        let join = &graph.blocks[joins[0].0];
+        assert!(join.operations.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::FieldRead { base, field, .. }
+                if field.name == "__discriminant" && join.inputargs.contains(base)
+        )));
+        let targets: Vec<_> = join.exits.iter().map(|l| l.target).collect();
+        assert!(targets.contains(&ok) && targets.contains(&err));
+    }
+}
+
 /// Pointer-niche `ok_or_else` of `Option<PyObjectRef>`: the None test is
 /// `rnone.py` `rtype_is_None`. That `ConstNone` is the comparison RHS
 /// only; it must not flow as a payload value.

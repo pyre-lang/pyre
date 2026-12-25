@@ -17442,13 +17442,31 @@ fn raise_varargs_cause_is_absent<Sym: WalkSym>(
     }
 }
 
+/// Whether `normalize_exception`'s `abstract_issubclass_w(w_valuetype, w_type,
+/// allow_override=True)` answers True without running user code for
+/// `w_valuetype is w_type`: the lookup on the canonical `type` metaclass finds
+/// `type.__subclasscheck__`. `type(cls)` cannot be reassigned on such a class,
+/// so a guard on the exception class is the whole proof.
+fn raise_normalization_keeps_instance(exc: pyre_object::PyObjectRef) -> bool {
+    pyre_interpreter::typedef::r#type(exc)
+        .and_then(|w_type| pyre_interpreter::typedef::r#type(w_type.as_ptr()))
+        .is_some_and(|metaclass| {
+            std::ptr::eq(
+                metaclass.as_ptr(),
+                pyre_object::get_instantiate(&pyre_object::pyobject::TYPE_TYPE),
+            )
+        })
+}
+
 /// `chain_exceptions` skips the write when `space.is_w(w_value, w_context)`.
 ///
 /// `except E as e: raise e` raises the instance already being handled.
-/// `normalize_raise_varargs_jit` is `MayForce` because its other arm calls
+/// `bh_normalize_raise_varargs_with_frame` is `MayForce` because its other arm calls
 /// the exception class; this arm never does. `sys_exc_value` only ever holds
 /// an exception instance, so guarding it against the raised box proves the
 /// class call is not needed; any other operand side-exits to that residual.
+/// The class is promoted for `normalize_exception`; a class whose metaclass is
+/// not `type` stays on the residual, which calls `__subclasscheck__`.
 fn try_trace_reraise_of_handled_instance<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     code: &[u8],
@@ -17470,7 +17488,7 @@ fn try_trace_reraise_of_handled_instance<Sym: WalkSym>(
     // The guard below reads the flat `sys_exc_value` slot. A null slot whose
     // logical exception lives on a generator stays on the residual.
     let active = pyre_interpreter::eval::get_current_exception();
-    if active.is_null() || !std::ptr::eq(active, exc) {
+    if active.is_null() || !std::ptr::eq(active, exc) || !raise_normalization_keeps_instance(exc) {
         return Ok(None);
     }
     let Some(ec) = walker_ensure_execution_context(ctx) else {
@@ -17492,12 +17510,14 @@ fn try_trace_reraise_of_handled_instance<Sym: WalkSym>(
     let exc = pyre_object::gc_roots::shadow_stack_get(exc_slot);
     ctx.trace_ctx
         .set_opref_concrete(exc_op, majit_ir::Value::Ref(majit_ir::GcRef(exc as usize)));
+    let type_addr = unsafe { (*exc).ob_type } as i64;
+    walker_guard_fold_value_w_class(ctx, op.pc, exc_op, exc, type_addr)?;
     write_residual_call_result_to_dst(ctx, op.pc, dst, 'r', exc_op)?;
     Ok(Some(()))
 }
 
 /// Walker-native RAISE_VARARGS inline-built-exception fast path. The
-/// `RaiseVarargs` residual is `normalize_raise_varargs_jit(frame, exc,
+/// `RaiseVarargs` residual is `bh_normalize_raise_varargs_with_frame(frame, exc,
 /// cause)` — `r_args = [frame, exc, cause]`.  When `exc` was built inline by
 /// [`try_walker_trace_exception_new`] (∈ [`FBW_BUILT_EXC`]) and there is
 /// no explicit `from` cause (concrete `cause` is `PY_NULL`), skip the
@@ -17529,10 +17549,17 @@ pub(crate) fn try_walker_trace_raise_builtin<Sym: WalkSym>(
         return try_trace_reraise_of_handled_instance(ctx, code, op, r_args, dst);
     }
     // Explicit `raise X from Y` (concrete non-null cause) keeps the
-    // residual: `attach_raise_cause` sets both `__cause__` and
+    // residual: `prepare_raised_value` sets both `__cause__` and
     // `__suppress_context__`.  Re-insert the marker so the raise still routes
     // through the residual (the marker was consumed above).
-    if !raise_varargs_cause_is_absent(ctx, code, op, r_args[2]) {
+    // So does a class whose metaclass may override `__subclasscheck__`. The
+    // construct fold already guarded the class.
+    let keeps_instance = match read_ref_var_list_concrete(code, op, 1, ctx).get(1) {
+        Some(ConcreteValue::Ref(exc)) if !exc.is_null() => Some(*exc),
+        _ => walker_concrete_ref_object(ctx, exc_op),
+    }
+    .is_some_and(raise_normalization_keeps_instance);
+    if !keeps_instance || !raise_varargs_cause_is_absent(ctx, code, op, r_args[2]) {
         fbw_built_exc_insert(exc_op);
         return Ok(None);
     }
@@ -17547,7 +17574,7 @@ pub(crate) fn try_walker_trace_raise_builtin<Sym: WalkSym>(
 
 /// Walker-native fold for a bare-class `raise Type`
 /// (no call parentheses).  Unlike `raise Type()`, a bare class has no
-/// preceding `CallFn` construct residual — `normalize_raise_varargs_jit`
+/// preceding `CallFn` construct residual — `bh_normalize_raise_varargs_with_frame`
 /// instantiates the class itself — so no virtualizable `NewWithVtable`
 /// exists and `try_walker_trace_raise_builtin` declines it to the residual
 /// (a per-iteration heap alloc + may-force).
@@ -17591,7 +17618,7 @@ pub(crate) fn try_walker_trace_raise_bare_class<Sym: WalkSym>(
         return Ok(None);
     }
 
-    // Explicit `raise X from Y` keeps the residual: `attach_raise_cause` sets
+    // Explicit `raise X from Y` keeps the residual: `prepare_raised_value` sets
     // `__cause__` and `__suppress_context__`.  The cause operand is a const
     // `PY_NULL` (or a `Null` / `Ref(null)` shadow) when there is no cause; any
     // concrete non-null Ref is an explicit cause.

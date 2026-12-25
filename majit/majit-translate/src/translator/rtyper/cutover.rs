@@ -25882,6 +25882,23 @@ mod tests {
         );
     }
 
+    /// A residual `&[u8]` result meets the `SomePtr(CCHARP)` a lowered
+    /// body returns: `SomeInteger` of the same word has no union with it
+    /// (`llannotation.py` `pairtype(SomePtr, SomeObject).union`).
+    #[test]
+    fn residual_u8_window_result_is_ccharp() {
+        use crate::annotator::model::{SomeValue, union};
+        use crate::translator::rtyper::lltypesystem::rffi::CCHARP;
+        let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
+        let registry = CallRegistry::new(ann.bookkeeper.clone());
+        let shell = raw_ptr_token_annotation(&registry, Some("raw:CCHARP"))
+            .expect("a window result declares its annotation");
+        assert!(matches!(shell, SomeValue::Ptr(_)), "got {shell:?}");
+        let body = crate::translator::rtyper::llannotation::lltype_to_annotation(CCHARP.clone());
+        assert_eq!(union(&shell, &body).expect("both are CCHARP"), body);
+        assert!(union(&residual_return_shell(Some("i64")).unwrap(), &body).is_err());
+    }
+
     #[test]
     fn residual_return_shell_fn_token_is_callable_ptr() {
         use crate::annotator::model::SomeValue;

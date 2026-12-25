@@ -2160,8 +2160,32 @@ fn record_inline_vec_option_tag(
     }
 }
 
+/// A `?` on the combinator's result reads the discriminant and switches on
+/// it in the block of the call. `unsimplify.py` `split_block` moves those
+/// ops and the switch to a successor, which leaves the call (and its
+/// `cast_instance`) last in a block that ends in a plain goto. A
+/// `LastException` block stays whole: its raising operation is the last.
+fn split_after_combinator_call(graph: &mut FunctionGraph, a: usize, ci: usize) {
+    let block = &graph.blocks[a];
+    if matches!(block.exitswitch, Some(ExitSwitch::LastException)) {
+        return;
+    }
+    let casts = block.operations[ci].result.as_ref().is_some_and(|result| {
+        block
+            .operations
+            .get(ci + 1)
+            .is_some_and(|op| crate::model::cast_instance_of(&op.kind, result).is_some())
+    });
+    let end = ci + 1 + usize::from(casts);
+    if end == block.operations.len() && block.exitswitch.is_none() {
+        return;
+    }
+    let block_id = block.id;
+    crate::unsimplify::split_block(graph, block_id, end, None);
+}
+
 pub(in crate::front::mir) fn locate_combinator_call(
-    graph: &FunctionGraph,
+    graph: &mut FunctionGraph,
     site: &DiscCombinatorSite,
     method: &str,
     name: &str,
@@ -2189,6 +2213,7 @@ pub(in crate::front::mir) fn locate_combinator_call(
         .iter()
         .position(is_call)
         .ok_or_else(|| format!("{name}: {method} call not found in block {a}"))?;
+    split_after_combinator_call(graph, a, ci);
     let result_var = graph.blocks[a].operations[ci]
         .result
         .as_ref()

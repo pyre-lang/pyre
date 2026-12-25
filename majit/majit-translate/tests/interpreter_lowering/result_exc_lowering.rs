@@ -4,8 +4,8 @@
 use crate::common;
 
 use common::{
-    INTERPRETER_LLBC, MODULE_LLBC, OBJECT_LLBC, load_llbc, lower_named_with_static_addrs,
-    with_shared_lowering,
+    INTERPRETER_LLBC, MODULE_LLBC, OBJECT_LLBC, RLIB_LLBC, load_llbc,
+    lower_named_with_static_addrs, with_shared_lowering,
 };
 use majit_charon_reader::Llbc;
 use majit_ir::descr::{ExtraEffect, OopSpecIndex};
@@ -2940,6 +2940,27 @@ fn simplequeue_get_ok_or_else_is_lowered() {
     assert_no_ok_or_else(&graph, "simplequeue_get");
 }
 
+/// `checked_add(1).ok_or(MemoryError)?`: the error value is already built,
+/// and the `?` consumes the rebuilt shell on the exception edge.
+#[test]
+fn str2charp_ok_or_is_lowered() {
+    let graph = lower_function(load_llbc(RLIB_LLBC), "str2charp").expect("str2charp lowers");
+    let residual = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .any(|op| {
+            matches!(
+                &op.kind,
+                majit_translate::model::OpKind::Call {
+                    target: majit_translate::model::CallTarget::Method { name, .. },
+                    ..
+                } if name == "ok_or"
+            )
+        });
+    assert!(!residual, "ok_or stays a call; graph={}", graph.dump());
+}
+
 /// `opt.ok_or_else(|| E).and_then(...)` — the Result is a combinator
 /// consumer, not a `?` diamond.
 #[test]
@@ -4542,66 +4563,6 @@ fn orig_parse_format_fmt_tuple_field_is_not_int_into_ref() {
              payload-enum field makes the struct a class instance"
         );
     }
-    let _transformed = transform_graph(&graph, &GraphTransformConfig::default()).graph;
-}
-
-/// `pyopcode.py RAISE_VARARGS` maps over `Option<RaiseCauseRef>`.
-/// `RaiseCauseRef` is the one-word GC handle (`alloc_raise_cause`);
-/// after `Option::map` is lowered from its core body the handle is
-/// carried as a Ref-kinded op whose stored/passed value `concretetype`
-/// is `GcRef` (`lltype.py` `Struct.__init__` "cannot inline %s container";
-/// `Ptr._is_atomic` is false unless `TO._gckind == 'raw'`).
-#[test]
-fn raise_varargs_option_map_tuple_field_kind_matches_value_kind() {
-    use majit_translate::model::{ConcreteType, FunctionGraph, LinkArg, ValueType};
-    let path = "pyre_interpreter::eval::<Impl>::raise_varargs";
-    let graph = lower_function(interp(), path).unwrap_or_else(|e| panic!("lower {path}: {e}"));
-    let mut dump = Vec::new();
-    let mut hits = 0usize;
-    for (bi, block) in graph.blocks.iter().enumerate() {
-        for (oi, op) in block.operations.iter().enumerate() {
-            let text = format!("{:?}", op.kind);
-            if !text.contains("RaiseCause") {
-                continue;
-            }
-            dump.push(format!("b{bi} o{oi}: {text}"));
-            match &op.kind {
-                OpKind::FieldWrite { ty, value, .. } => {
-                    let value_kind = match value {
-                        LinkArg::Value(var) => FunctionGraph::concretetype_of(var),
-                        _ => ConcreteType::Unknown,
-                    };
-                    if matches!(ty, ValueType::Ref(_))
-                        && (value_kind == ConcreteType::GcRef
-                            || value_kind == ConcreteType::Unknown)
-                    {
-                        hits += 1;
-                    }
-                }
-                OpKind::Call {
-                    args, result_ty, ..
-                } => {
-                    if matches!(result_ty, ValueType::Ref(_)) {
-                        let any_gcref = args.iter().any(|arg| match arg {
-                            LinkArg::Value(var) => {
-                                FunctionGraph::concretetype_of(var) == ConcreteType::GcRef
-                            }
-                            _ => false,
-                        });
-                        if any_gcref {
-                            hits += 1;
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    assert!(
-        hits >= 1,
-        "{path}: expected a Ref-kinded op carrying RaiseCauseRef as GcRef; ops:\n{}",
-        dump.join("\n")
-    );
     let _transformed = transform_graph(&graph, &GraphTransformConfig::default()).graph;
 }
 

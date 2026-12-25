@@ -19,6 +19,9 @@ pub struct ExceptionNormalization {
     pub w_type: PyObjectRef,
     pub w_value: PyObjectRef,
     pub _application_traceback: PyObjectRef,
+    /// Set by `raise`, whose `_PyErr_SetObject` adds a note to the error of a
+    /// constructor that fails here. `gen.throw` adds none.
+    pub note_failure: bool,
 }
 
 /// Test whether a live exception object is an instance of StopIteration.
@@ -73,6 +76,7 @@ impl ExceptionNormalization {
             w_type,
             w_value,
             _application_traceback: pyre_object::PY_NULL,
+            note_failure: false,
         }
     }
 
@@ -93,7 +97,7 @@ impl ExceptionNormalization {
     ///             w_type = self._exception_getclass(space, w_value)
     ///         else:
     ///             w_valuetype = space.exception_getclass(w_value)
-    ///             if space.exception_issubclass_w(w_valuetype, w_type):
+    ///             if space.abstract_issubclass_w(w_valuetype, w_type, allow_override=True):
     ///                 w_type = w_valuetype
     ///             else:
     ///                 if space.isinstance_w(w_value, space.w_tuple):
@@ -140,6 +144,9 @@ impl ExceptionNormalization {
     pub fn normalize_exception(&mut self, space: PyObjectRef) -> Result<PyObjectRef, PyError> {
         let mut w_type = self.w_type;
         let mut w_value = self.get_w_value(space);
+        // `self` is a stack value: application code below can move the
+        // traceback, so the live word is this local.
+        let mut w_traceback = self._application_traceback;
         unsafe {
             if crate::baseobjspace::exception_is_valid_obj_as_class_w(w_type) {
                 if w_value.is_null() || w_value == pyre_object::w_none() {
@@ -148,29 +155,42 @@ impl ExceptionNormalization {
                     // `w_type` again after each application-level constructor
                     // call.  The RPython GC transform restores that livevar;
                     // native Rust must perform the same pop-roots writeback.
-                    w_value = pyre_object::with_roots!(w_type =>
+                    w_value = pyre_object::with_roots!(w_type, w_traceback =>
                         crate::baseobjspace::call_function(w_type, &[])
                     );
                     if w_value.is_null() {
                         return Err(crate::call::take_call_error()
                             .unwrap_or_else(|| PyError::type_error("constructor failed")));
                     }
-                    w_type = pyre_object::with_roots!(w_value =>
+                    w_type = pyre_object::with_roots!(w_value, w_traceback =>
                         self._exception_getclass_from_call(w_type, w_value)
                     )?;
                 } else {
-                    // error.py:212 w_valuetype = space.exception_getclass(w_value)
-                    let w_valuetype = crate::baseobjspace::exception_getclass(w_value);
-                    if !w_valuetype.is_null()
-                        && crate::baseobjspace::exception_issubclass_w(w_valuetype, w_type)
-                    {
+                    // `w_valuetype = space.exception_getclass(w_value)`, then
+                    // `abstract_issubclass_w(.., allow_override=True)`: the
+                    // metaclass `__subclasscheck__` runs.
+                    //
+                    // [3.15-spec] Upstream asks for any value. `_PyErr_SetObject`
+                    // and `PyErr_NormalizeException` ask only when the value is
+                    // an exception instance (`Python/errors.c`, v3.15.0), so
+                    // `gen.throw(E, "x")` does not run the hook.
+                    let mut w_valuetype = pyre_object::PY_NULL;
+                    let is_subclass = if pyre_object::is_exception(w_value) {
+                        w_valuetype = crate::baseobjspace::exception_getclass(w_value);
+                        pyre_object::with_roots!(w_type, w_value, w_valuetype, w_traceback =>
+                            crate::baseobjspace::issubclass(w_valuetype, w_type)
+                        )?
+                    } else {
+                        false
+                    };
+                    if is_subclass {
                         // error.py:213-215 (Class, inst): use inst's exact class
                         w_type = w_valuetype;
                     } else {
                         // error.py:217 if space.isinstance_w(w_value, space.w_tuple):
                         let w_tuple_cls =
                             crate::typedef::gettypeobject(&pyre_object::pyobject::TUPLE_TYPE);
-                        if !w_tuple_cls.is_null()
+                        let mut w_inst = if !w_tuple_cls.is_null()
                             && crate::baseobjspace::isinstance_w(w_value, w_tuple_cls)
                         {
                             // error.py:218-220 (Class, tuple): Class(*tuple)
@@ -186,36 +206,56 @@ impl ExceptionNormalization {
                             let items: Vec<pyre_object::PyObjectRef> = (0..items.len())
                                 .map(|i| item_roots.get(item_base + i))
                                 .collect();
-                            w_value = pyre_object::with_roots!(w_type =>
+                            pyre_object::with_roots!(w_type, w_value, w_traceback =>
                                 crate::baseobjspace::call_function(w_type, &items)
-                            );
+                            )
                         } else {
                             // error.py:221-223 (Class, x): Class(x)
-                            w_value = pyre_object::with_roots!(w_type =>
+                            pyre_object::with_roots!(w_type, w_value, w_traceback =>
                                 crate::baseobjspace::call_function(w_type, &[w_value])
-                            );
+                            )
+                        };
+                        let w_insttype = if w_inst.is_null() {
+                            Err(crate::call::take_call_error()
+                                .unwrap_or_else(|| PyError::type_error("constructor failed")))
+                        } else {
+                            pyre_object::with_roots!(w_type, w_value, w_inst, w_traceback =>
+                                self._exception_getclass_from_call(w_type, w_inst)
+                            )
+                        };
+                        match w_insttype {
+                            Ok(w_insttype) => {
+                                w_type = w_insttype;
+                                w_value = w_inst;
+                            }
+                            Err(mut err) => {
+                                if self.note_failure {
+                                    add_normalization_failure_note(&mut err, w_type, w_value);
+                                }
+                                return Err(err);
+                            }
                         }
-                        if w_value.is_null() {
-                            return Err(crate::call::take_call_error()
-                                .unwrap_or_else(|| PyError::type_error("constructor failed")));
-                        }
-                        w_type = pyre_object::with_roots!(w_value =>
-                            self._exception_getclass_from_call(w_type, w_value)
-                        )?;
                     }
                 }
                 // error.py:225-236 traceback attach — fast path writes
                 // `w_value.w_traceback = tb` when `w_value` is a
                 // `W_BaseException`, otherwise falls through to the
                 // generic `space.setattr(w_value, "__traceback__", tb)`.
-                if !self._application_traceback.is_null() {
-                    let tb = self._application_traceback;
-                    if pyre_object::is_exception(w_value) && crate::pytraceback::is_pytraceback(tb)
+                if !w_traceback.is_null() {
+                    if pyre_object::is_exception(w_value)
+                        && crate::pytraceback::is_pytraceback(w_traceback)
                     {
-                        pyre_object::interp_exceptions::w_exception_set_traceback(w_value, tb);
+                        pyre_object::interp_exceptions::w_exception_set_traceback(
+                            w_value,
+                            w_traceback,
+                        );
                     } else {
-                        pyre_object::with_roots!(w_type, w_value =>
-                            crate::baseobjspace::setattr_str(w_value, "__traceback__", tb)
+                        pyre_object::with_roots!(w_type, w_value, w_traceback =>
+                            crate::baseobjspace::setattr_str(
+                                w_value,
+                                "__traceback__",
+                                w_traceback,
+                            )
                         )?;
                     }
                 }
@@ -234,6 +274,7 @@ impl ExceptionNormalization {
         }
         self.w_type = w_type;
         self.w_value = w_value;
+        self._application_traceback = w_traceback;
         Ok(w_value)
     }
 
@@ -271,6 +312,32 @@ impl ExceptionNormalization {
         }
         Ok(w_type)
     }
+}
+
+/// `_PyErr_SetObject` when `cls(value)` fails: `get_normalization_failure_note`
+/// builds "Normalization failed: type=T args=R" and `_PyException_AddNote`
+/// attaches it. An error of `repr` reads `<unknown>`; an error of the attach is
+/// dropped.
+///
+/// [3.15-spec] `OperationError.normalize_exception` adds no note.
+#[majit_macros::dont_look_inside]
+fn add_normalization_failure_note(err: &mut PyError, w_type: PyObjectRef, w_value: PyObjectRef) {
+    let roots = pyre_object::gc_roots::push_roots();
+    let err_slot = err.pin(&roots);
+    let type_slot = roots.pin_roots(&[w_type, w_value]);
+    let args = unsafe { crate::display::py_repr_wtf8(roots.get(type_slot + 1)) }
+        .unwrap_or_else(|_| Wtf8Buf::from_string("<unknown>".to_string()));
+    let mut text = Wtf8Buf::from_string(format!("Normalization failed: type={} args=", unsafe {
+        pyre_object::typeobject::w_type_get_name(roots.get(type_slot))
+    }));
+    text.push_wtf8(&args);
+    err.reload(&roots, err_slot);
+    let w_exc = err.to_exc_object();
+    let exc_slot = roots.pin_roots(&[w_exc]);
+    let w_note = pyre_object::w_str_from_wtf8_managed(text);
+    let _ = crate::baseobjspace::base_exception_add_note(roots.get(exc_slot), w_note);
+    err.reload(&roots, err_slot);
+    err.set_exc_object(roots.get(exc_slot));
 }
 
 /// The TypeError raised when instantiating a raised exception class yields
