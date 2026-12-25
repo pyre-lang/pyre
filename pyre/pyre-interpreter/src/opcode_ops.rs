@@ -554,22 +554,22 @@ pub fn match_sequence_value(subject: PyObjectRef) -> PyObjectRef {
 /// `pyopcode.py MATCH_KEYS` is `@jit.unroll_safe`.
 #[majit_macros::unroll_safe]
 pub fn match_keys_value(subject: PyObjectRef, keys: PyObjectRef) -> Result<PyObjectRef, PyError> {
-    let key_items = unsafe { pyre_object::tupleobject::w_tuple_items_copy_as_vec(keys) };
     // Every round runs `subject.get`, which is application-level Python: it
     // can relocate the subject and each value already looked up, and it can
     // reach a collection while the fresh set and sentinel still have no heap
     // edge.  Hold all of them on the shadow stack and read each back at its
     // use; the results accumulate in slots rather than in a native `Vec`,
-    // which would keep pre-move addresses.  The keys go the same way: being
-    // hashable does not make one immobile, and a value pattern that names a
-    // tuple (`case {Cls.KEY: v}`) puts a nursery-allocated key in `key_items`.
+    // which would keep pre-move addresses.  Keys are reached through the
+    // pinned keys tuple: being hashable does not make one immobile, and a
+    // value pattern that names a tuple (`case {Cls.KEY: v}`) puts a
+    // nursery-allocated key in that tuple, which the collector forwards.
     let _roots = pyre_object::gc_roots::push_roots();
-    let mut live = Vec::with_capacity(1 + key_items.len());
-    live.push(subject);
-    live.extend_from_slice(&key_items);
-    let subject_slot = pyre_object::gc_roots::pin_roots(&live);
-    let keys_base = subject_slot + 1;
-    // pyopcode.py:1797-1818 — a key repeated in the pattern is rejected
+    let subject_slot = pyre_object::gc_roots::pin_roots(&[subject, keys]);
+    let keys_slot = subject_slot + 1;
+    let nkeys = unsafe {
+        pyre_object::tupleobject::w_tuple_len(pyre_object::gc_roots::shadow_stack_get(keys_slot))
+    };
+    // pyopcode.py MATCH_KEYS — a key repeated in the pattern is rejected
     // before it binds anything; track keys already looked up and raise on
     // a duplicate. Each key is looked up with `map.get(key, sentinel)`
     // rather than subscription so a mapping subclass that defines
@@ -583,15 +583,26 @@ pub fn match_keys_value(subject: PyObjectRef, keys: PyObjectRef) -> Result<PyObj
     let _ = pyre_object::gc_roots::pin_root(pyre_object::w_instance_new(
         crate::typedef::gettypeobject(&pyre_object::pyobject::INSTANCE_TYPE),
     ));
-    let values_base = pyre_object::gc_roots::shadow_stack_len();
+    let rounds_base = pyre_object::gc_roots::shadow_stack_len();
     let mut value_count = 0usize;
     let mut all_match = true;
-    for key_index in 0..key_items.len() {
-        let key = pyre_object::gc_roots::shadow_stack_get(keys_base + key_index);
+    for key_index in 0..nkeys {
+        let key = unsafe {
+            pyre_object::w_tuple_getitem(
+                pyre_object::gc_roots::shadow_stack_get(keys_slot),
+                key_index as i64,
+            )
+        }
+        .unwrap_or(pyre_object::PY_NULL);
+        // `w_key = space.next(w_iter)`: one key object serves the whole round.
+        let key_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(key);
         let w_seen = pyre_object::gc_roots::shadow_stack_get(seen_slot);
-        if crate::baseobjspace::contains(w_seen, key)? {
-            let key = pyre_object::gc_roots::shadow_stack_get(keys_base + key_index);
-            let key_repr = unsafe { crate::display::py_repr_wtf8(key)? };
+        if crate::baseobjspace::contains(w_seen, pyre_object::gc_roots::shadow_stack_get(key_slot))?
+        {
+            let key_repr = unsafe {
+                crate::display::py_repr_wtf8(pyre_object::gc_roots::shadow_stack_get(key_slot))?
+            };
             return Err(PyError::value_error(crate::display::wtf8_format!(
                 "mapping pattern checks duplicate key (",
                 key_repr,
@@ -602,12 +613,12 @@ pub fn match_keys_value(subject: PyObjectRef, keys: PyObjectRef) -> Result<PyObj
         let status = unsafe {
             pyre_object::setobject::w_set_add_checked(
                 pyre_object::gc_roots::shadow_stack_get(seen_slot),
-                pyre_object::gc_roots::shadow_stack_get(keys_base + key_index),
+                pyre_object::gc_roots::shadow_stack_get(key_slot),
             )
         };
         if status != pyre_object::setobject::SET_ADD_OK {
             return Err(crate::baseobjspace::map_set_add_status(
-                pyre_object::gc_roots::shadow_stack_get(keys_base + key_index),
+                pyre_object::gc_roots::shadow_stack_get(key_slot),
                 status,
             ));
         }
@@ -616,7 +627,7 @@ pub fn match_keys_value(subject: PyObjectRef, keys: PyObjectRef) -> Result<PyObj
             pyre_object::gc_roots::shadow_stack_get(subject_slot),
             "get",
             &[
-                pyre_object::gc_roots::shadow_stack_get(keys_base + key_index),
+                pyre_object::gc_roots::shadow_stack_get(key_slot),
                 w_sentinel,
             ],
         );
@@ -624,8 +635,8 @@ pub fn match_keys_value(subject: PyObjectRef, keys: PyObjectRef) -> Result<PyObj
             return Err(crate::call::take_call_error()
                 .unwrap_or_else(|| PyError::type_error("mapping pattern lookup failed")));
         }
-        // `is_w` can collect. This slot is also the accumulation entry when
-        // the value is not the sentinel, so the result tuple stays contiguous.
+        // `is_w` can collect. A round leaves its key slot and then this value
+        // slot, so the result tuple reads every second slot.
         let value_slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::pin_root(w_value);
         if crate::baseobjspace::is_w(
@@ -638,7 +649,26 @@ pub fn match_keys_value(subject: PyObjectRef, keys: PyObjectRef) -> Result<PyObj
         value_count += 1;
     }
     Ok(if all_match {
-        w_tuple_from_shadow(values_base, value_count)
+        let block = unsafe { crate::baseobjspace::tuple_ll_newlist(value_count as i64) };
+        if pyre_object::gc_hook::gc_alloc_failed_pending() && block.is_null() {
+            return Err(crate::runtime_ops::fetch_memory_error());
+        }
+        let block_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(block as PyObjectRef);
+        for i in 0..value_count {
+            unsafe {
+                pyre_object::object_array::items_block_set_ref(
+                    pyre_object::gc_roots::shadow_stack_get(block_slot)
+                        as *mut pyre_object::object_array::ItemsBlock,
+                    i,
+                    pyre_object::gc_roots::shadow_stack_get(rounds_base + 2 * i + 1),
+                );
+            }
+        }
+        unsafe {
+            pyre_object::wraptuple(pyre_object::gc_roots::shadow_stack_get(block_slot)
+                as *mut pyre_object::object_array::ItemsBlock)
+        }
     } else {
         pyre_object::w_none()
     })
@@ -659,7 +689,6 @@ pub fn match_class_value(
     if unsafe { !pyre_object::typeobject::is_type(cls) } {
         return Err(PyError::type_error("called match pattern must be a class"));
     }
-    let type_name = unsafe { pyre_object::w_type_get_name(cls) };
 
     // `isinstance`, the `__match_args__` probe and each attribute fetch below
     // run Python, so the subject moves under the pattern and so does every
@@ -667,8 +696,8 @@ pub fn match_class_value(
     // use; hold the extracted values as shadow-stack slots rather than as raw
     // copies and read them back when the result tuple is built.  `cls` is
     // pinned with them: a pattern class can be a young type object.  Pinning
-    // `kwd_attrs` is what makes the collector walk it, so its name slots are
-    // forwarded too.
+    // `kwd_attrs` and `__match_args__` is what makes the collector walk those
+    // tuples, so their name slots are forwarded too.
     let roots = pyre_object::gc_roots::push_roots();
     let pair = pyre_object::gc_roots::pin_roots(&[subject, kwd_attrs, cls]);
     let subject_slot = pair;
@@ -687,34 +716,44 @@ pub fn match_class_value(
 
     if count > 0 {
         let match_args = match crate::baseobjspace::getattr_str(cls(), "__match_args__") {
-            Ok(v) => Some(v),
+            Ok(v) => {
+                let ma_slot = pyre_object::gc_roots::shadow_stack_len();
+                let _ = roots.pin_root(v);
+                Some(ma_slot)
+            }
             Err(e) if e.kind == crate::PyErrorKind::AttributeError => None,
             Err(e) => return Err(e),
         };
-        if let Some(match_args) = match_args {
-            if unsafe { !pyre_object::is_tuple(match_args) } {
+        if let Some(ma_slot) = match_args {
+            if unsafe { !pyre_object::is_tuple(roots.get(ma_slot)) } {
                 let got = unsafe {
                     pyre_object::w_type_get_name(
-                        crate::typedef::r#type(match_args)
+                        crate::typedef::r#type(roots.get(ma_slot))
                             .map_or(std::ptr::null_mut(), |p| p.as_ptr()),
                     )
                 };
+                let type_name = unsafe { pyre_object::w_type_get_name(cls()) };
                 return Err(PyError::type_error(format!(
                     "{type_name}.__match_args__ must be a tuple (got {got})"
                 )));
             }
-            let ma = unsafe { pyre_object::tupleobject::w_tuple_items_copy_as_vec(match_args) };
-            if ma.len() < count {
-                let plural = if ma.len() == 1 { "" } else { "s" };
+            let ma_len = unsafe { pyre_object::tupleobject::w_tuple_len(roots.get(ma_slot)) };
+            if ma_len < count {
+                let plural = if ma_len == 1 { "" } else { "s" };
+                let type_name = unsafe { pyre_object::w_type_get_name(cls()) };
                 return Err(PyError::type_error(format!(
                     "{type_name}() accepts {} positional sub-pattern{plural} ({count} given)",
-                    ma.len()
+                    ma_len
                 )));
             }
-            for attr_obj in ma.into_iter().take(count) {
-                // pyopcode.py:2105-2108 — reject a non-string element before it
-                // reaches the attribute lookup.  The bundled test only asserts
-                // the exception type, so the quoted `%T` wording is kept.
+            for i in 0..count {
+                let attr_obj =
+                    unsafe { pyre_object::w_tuple_getitem(roots.get(ma_slot), i as i64) }
+                        .unwrap_or(pyre_object::PY_NULL);
+                // pyopcode.py `_match_class` — reject a non-string element
+                // before it reaches the attribute lookup.  The bundled test
+                // only asserts the exception type, so the quoted `%T`
+                // wording is kept.
                 if unsafe { !crate::baseobjspace::isinstance_str_w(attr_obj) } {
                     let got = crate::type_methods::arg_type_name(attr_obj);
                     return Err(PyError::type_error(format!(
@@ -736,6 +775,7 @@ pub fn match_class_value(
                     }
                 };
                 if seen.iter().any(|s| s == attr_name) {
+                    let type_name = unsafe { pyre_object::w_type_get_name(cls()) };
                     return Err(PyError::type_error(format!(
                         "{type_name}() got multiple sub-patterns for attribute '{attr_name}'"
                     )));
@@ -761,11 +801,13 @@ pub fn match_class_value(
                 if count == 1 {
                     extracted.push(subject_slot);
                 } else {
+                    let type_name = unsafe { pyre_object::w_type_get_name(cls()) };
                     return Err(PyError::type_error(format!(
                         "{type_name}() accepts 1 positional sub-pattern ({count} given)"
                     )));
                 }
             } else {
+                let type_name = unsafe { pyre_object::w_type_get_name(cls()) };
                 return Err(PyError::type_error(format!(
                     "{type_name}() accepts 0 positional sub-patterns ({count} given)"
                 )));
@@ -773,13 +815,15 @@ pub fn match_class_value(
         }
     }
 
-    let kwd_items = unsafe { pyre_object::tupleobject::w_tuple_items_copy_as_vec(kwd_attrs()) };
-    for name_obj in kwd_items {
+    for i in 0..unsafe { pyre_object::tupleobject::w_tuple_len(kwd_attrs()) } {
+        let name_obj = unsafe { pyre_object::w_tuple_getitem(kwd_attrs(), i as i64) }
+            .unwrap_or(pyre_object::PY_NULL);
         let name = match unsafe { pyre_object::w_str_get_value_opt(name_obj) } {
             Some(s) => s,
             None => return Err(PyError::type_error("Attribute name must be string")),
         };
         if seen.iter().any(|s| s == name) {
+            let type_name = unsafe { pyre_object::w_type_get_name(cls()) };
             return Err(PyError::type_error(format!(
                 "{type_name}() got multiple sub-patterns for attribute '{name}'"
             )));
@@ -797,22 +841,26 @@ pub fn match_class_value(
         }
     }
 
-    let packed = pyre_object::gc_roots::shadow_stack_len();
-    for &slot in &extracted {
-        let _ = pyre_object::gc_roots::pin_root(roots.get(slot));
+    let n = extracted.len();
+    let block = unsafe { crate::baseobjspace::tuple_ll_newlist(n as i64) };
+    if pyre_object::gc_hook::gc_alloc_failed_pending() && block.is_null() {
+        return Err(crate::runtime_ops::fetch_memory_error());
     }
-    Ok(w_tuple_from_shadow(packed, extracted.len()))
-}
-
-/// A traced `Vec<PyObjectRef>` is the raw header word. Building that `Vec`
-/// in the caller leaves the argument in the ref bank, so the tuple is
-/// assembled here from shadow-stack slots the caller already holds.
-#[majit_macros::dont_look_inside]
-fn w_tuple_from_shadow(base: usize, count: usize) -> PyObjectRef {
-    let values: Vec<PyObjectRef> = (0..count)
-        .map(|i| pyre_object::gc_roots::shadow_stack_get(base + i))
-        .collect();
-    pyre_object::w_tuple_new(values)
+    let block_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = roots.pin_root(block as PyObjectRef);
+    for i in 0..n {
+        let slot = extracted[i];
+        unsafe {
+            pyre_object::object_array::items_block_set_ref(
+                roots.get(block_slot) as *mut pyre_object::object_array::ItemsBlock,
+                i,
+                roots.get(slot),
+            );
+        }
+    }
+    Ok(unsafe {
+        pyre_object::wraptuple(roots.get(block_slot) as *mut pyre_object::object_array::ItemsBlock)
+    })
 }
 
 pub fn truth_value(value: PyObjectRef) -> Result<bool, PyError> {

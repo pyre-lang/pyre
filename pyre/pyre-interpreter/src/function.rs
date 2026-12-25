@@ -4710,12 +4710,15 @@ fn passthrough_args1_funcrun_obj(
 ) -> Result<PyObjectRef, crate::PyError> {
     let nargs = args.len();
     let _roots = pyre_object::gc_roots::push_roots();
-    let mut live = Vec::with_capacity(1 + nargs);
-    live.push(code as PyObjectRef);
-    live.extend_from_slice(args);
-    let root_base = _roots.pin_roots(&live);
-    let args_w: Vec<PyObjectRef> = (0..nargs).map(|i| _roots.get(root_base + 1 + i)).collect();
-    unsafe { crate::builtin_code_call(_roots.get(root_base), &args_w) }
+    let root_base = _roots.publish(&[code]);
+    let args_base = _roots.publish(args);
+    _roots.normalize(root_base, 1 + nargs);
+    let arr = crate::argument::alloc_args_array(nargs)?;
+    let arr = _roots.pin_root(arr as PyObjectRef) as *mut pyre_object::FixedObjectArray;
+    for i in 0..nargs {
+        unsafe { (*arr).set_ref(i, _roots.get(args_base + i)) }
+    }
+    unsafe { crate::builtin_code_call(_roots.get(root_base), (*arr).as_slice()) }
 }
 
 /// function.py `Function.funccall` FLATPYCALL arm (`nargs < 5`).

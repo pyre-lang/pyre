@@ -5043,21 +5043,20 @@ fn bytes_storage_from_unwrapped(items: &[*const crate::bytesobject::BytesBlock])
 
 /// `get_storage_from_unwrapped_list` for ASCII rstrs.
 ///
-/// `publish_roots` then one `normalize_roots`. Per-item `pin_root` would
-/// query after the first rstr and leave the rest invisible. The pins stay
-/// up across `gc_alloc_storage_box`. `get_empty_dict` then insert through
-/// that box.
+/// One `publish_roots` per item (no query), then one `normalize_roots`.
+/// Per-item `pin_root` would query after the first rstr and leave the rest
+/// invisible. The pins stay up across `gc_alloc_storage_box`. `get_empty_dict`
+/// then insert through that box.
 #[majit_macros::look_inside_iff(ascii_storage_from_unwrapped_iff)]
 fn ascii_storage_from_unwrapped(
     items: &[*const crate::unicodeobject::UnicodeValueStorage],
 ) -> (GCREF, usize) {
     let _roots = crate::gc_roots::push_roots();
-    let mut published = Vec::with_capacity(items.len());
+    let base = crate::gc_roots::shadow_stack_len();
     for &item in items {
-        published.push(item as PyObjectRef);
+        let _ = crate::gc_roots::publish_roots(&[item as PyObjectRef]);
     }
-    let base = crate::gc_roots::publish_roots(&published);
-    crate::gc_roots::normalize_roots(base, published.len());
+    crate::gc_roots::normalize_roots(base, items.len());
     let storage = crate::gc_storage::gc_alloc_storage_box(
         AsciiSetStorage::new(),
         ascii_set_storage_gc_type_id(),

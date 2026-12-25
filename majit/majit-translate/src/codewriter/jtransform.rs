@@ -56378,6 +56378,166 @@ mod tests {
         }
     }
 
+    /// A call result painted OBJECTPTR, so only the producer's `ValueType`
+    /// can say whether it is `STR`.
+    fn push_objectptr_call(
+        graph: &mut FunctionGraph,
+        block: crate::model::BlockId,
+        name: &str,
+        result_ty: ValueType,
+    ) -> crate::flowspace::model::Variable {
+        use crate::translator::rtyper::rclass::OBJECTPTR;
+        let result = graph
+            .push_op_var(
+                block,
+                OpKind::Call {
+                    target: CallTarget::function_path([name]),
+                    args: vec![],
+                    result_ty,
+                },
+                true,
+            )
+            .unwrap();
+        result.set_concretetype(Some(OBJECTPTR.clone()));
+        result
+    }
+
+    /// An OBJECTPTR inputarg appended to `block`.
+    fn push_objectptr_inputarg(
+        graph: &mut FunctionGraph,
+        block: crate::model::BlockId,
+    ) -> crate::flowspace::model::Variable {
+        use crate::translator::rtyper::rclass::OBJECTPTR;
+        let var = graph.alloc_value_var_with_type(ConcreteType::GcRef);
+        var.set_concretetype(Some(OBJECTPTR.clone()));
+        graph.block_mut(block).inputargs.push(var.clone());
+        var
+    }
+
+    /// One `STR` definition reaches the join on both links, so `str(phi)`
+    /// is identity.
+    #[test]
+    fn operand_is_rstr_str_when_one_definition_reaches_a_join_twice() {
+        let config = GraphTransformConfig::default();
+        let mut transformer = Transformer::new(&config);
+        let mut graph = FunctionGraph::new("str_join_twice");
+        let start = graph.startblock;
+        let name = push_objectptr_call(&mut graph, start, "getname_u", ValueType::Str);
+        let left = graph.create_block();
+        let right = graph.create_block();
+        let join = graph.create_block();
+        let phi = push_objectptr_inputarg(&mut graph, join);
+        let str_res = graph
+            .push_op_var(
+                join,
+                OpKind::UnaryOp {
+                    op: "str".into(),
+                    operand: phi.clone(),
+                    result_ty: ValueType::Str,
+                },
+                true,
+            )
+            .unwrap();
+        let cond = graph.alloc_value_var_with_type(ConcreteType::Signed);
+        graph.set_branch(start, cond, left, vec![], right, vec![]);
+        graph.set_goto(left, join, vec![name.clone()]);
+        graph.set_goto(right, join, vec![name]);
+        graph.set_return(join, Some(str_res));
+
+        assert!(
+            operand_is_rstr_str(&graph, &phi),
+            "both links carry the same STR definition"
+        );
+        let op = graph.block(join).operations[0].clone();
+        match transformer.rewrite_operation(&op, "str_join_twice", &mut graph) {
+            RewriteResult::Identity(v) => assert_eq!(v.id(), phi.id()),
+            _ => panic!("expected Identity(phi) for UnaryOp str over a repeated STR definition"),
+        }
+    }
+
+    /// The back edge hands the header's own value back through the body's
+    /// inputarg.
+    #[test]
+    fn operand_is_rstr_str_through_a_loop_back_edge() {
+        let mut graph = FunctionGraph::new("str_loop_carried");
+        let start = graph.startblock;
+        let name = push_objectptr_call(&mut graph, start, "getname_u", ValueType::Str);
+        let header = graph.create_block();
+        let body = graph.create_block();
+        let exit = graph.create_block();
+        let in_header = push_objectptr_inputarg(&mut graph, header);
+        let in_body = push_objectptr_inputarg(&mut graph, body);
+        let cond = graph.alloc_value_var_with_type(ConcreteType::Signed);
+        graph.set_goto(start, header, vec![name]);
+        graph.set_branch(header, cond, body, vec![in_header.clone()], exit, vec![]);
+        graph.set_goto(body, header, vec![in_body.clone()]);
+        graph.set_return(exit, None);
+
+        assert!(
+            operand_is_rstr_str(&graph, &in_header),
+            "the only definition entering the loop is STR"
+        );
+        assert!(
+            operand_is_rstr_str(&graph, &in_body),
+            "the body reads the header's STR"
+        );
+    }
+
+    /// One non-`STR` definition refuses the join, whichever link it is on.
+    #[test]
+    fn operand_is_rstr_str_refuses_a_join_with_a_non_string() {
+        for string_first in [true, false] {
+            let mut graph = FunctionGraph::new("str_join_mixed");
+            let start = graph.startblock;
+            let string = push_objectptr_call(&mut graph, start, "getname_u", ValueType::Str);
+            let other = push_objectptr_call(&mut graph, start, "getitem", ValueType::Ref(None));
+            let left = graph.create_block();
+            let right = graph.create_block();
+            let join = graph.create_block();
+            let phi = push_objectptr_inputarg(&mut graph, join);
+            let cond = graph.alloc_value_var_with_type(ConcreteType::Signed);
+            let (on_left, on_right) = if string_first {
+                (string, other)
+            } else {
+                (other, string)
+            };
+            graph.set_branch(start, cond, left, vec![], right, vec![]);
+            graph.set_goto(left, join, vec![on_left]);
+            graph.set_goto(right, join, vec![on_right]);
+            graph.set_return(join, Some(phi.clone()));
+
+            assert!(
+                !operand_is_rstr_str(&graph, &phi),
+                "a Ref definition reaches the join (string_first={string_first})"
+            );
+        }
+    }
+
+    /// A cycle that no definition enters is not `STR`, and neither is one
+    /// entered only by a graph parameter without a producer op.
+    #[test]
+    fn operand_is_rstr_str_refuses_a_cycle_without_a_definition() {
+        let mut graph = FunctionGraph::new("str_bare_cycle");
+        let start = graph.startblock;
+        let a = graph.create_block();
+        let b = graph.create_block();
+        let in_a = push_objectptr_inputarg(&mut graph, a);
+        let in_b = push_objectptr_inputarg(&mut graph, b);
+        graph.set_goto(a, b, vec![in_a.clone()]);
+        graph.set_goto(b, a, vec![in_b.clone()]);
+        assert!(
+            !operand_is_rstr_str(&graph, &in_a) && !operand_is_rstr_str(&graph, &in_b),
+            "nothing enters the cycle"
+        );
+
+        let param = push_objectptr_inputarg(&mut graph, start);
+        graph.set_goto(start, a, vec![param]);
+        assert!(
+            !operand_is_rstr_str(&graph, &in_a) && !operand_is_rstr_str(&graph, &in_b),
+            "a graph parameter has no producer op"
+        );
+    }
+
     /// `emit_w_str_utf8_read` is `FieldRead { ty: Str }` of `value`. Dual-gate
     /// may leave OBJECTPTR on that result; the producer ValueType is still Str.
     #[test]

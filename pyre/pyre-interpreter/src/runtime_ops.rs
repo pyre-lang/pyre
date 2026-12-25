@@ -1466,13 +1466,17 @@ pub(crate) fn binary_slice_values_inner(
             let e = if e < 0 { (len + e).max(0) } else { e.min(len) } as usize;
             // `ll_listslice_startstop`: `ll_newlist` plus `ll_arraycopy`
             // (`tuple_getslice_step1_block`). Not a host `Vec`.
-            return Ok(unsafe {
+            let w_slice = unsafe {
                 crate::baseobjspace::tuple_slice_startstop(
                     pyre_object::gc_roots::shadow_stack_get(obj_slot),
                     s,
                     e,
                 )
-            });
+            };
+            if pyre_object::gc_hook::gc_alloc_failed_pending() && w_slice.is_null() {
+                return Err(fetch_memory_error());
+            }
+            return Ok(w_slice);
         }
         // Fall back to slice(start, stop) → getitem dispatch.
         // Handles bytes, bytearray, instances with __getitem__, etc.

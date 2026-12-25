@@ -2200,6 +2200,69 @@ pub unsafe fn alloc_mro_block_young_nonmoving_gc(values: &[PyObjectRef]) -> *mut
     unsafe { fill_mro_block_from_slot(save, len, raw) }
 }
 
+/// `rlist.py` `_ll_alloc_and_clear` (`@jit.oopspec("newlist_clear(count)")`) for a
+/// fixed argument list whose holder is not a GC object. Natively the array is born
+/// young and does not move (same contract as `alloc_mro_block_young_nonmoving_gc`),
+/// so a slice of it passed to a callee stays valid; the caller must root the array
+/// (`pin_root`) before any call that can collect. In a graph the oopspec lowers to
+/// `new_array_clear`. Items are NULL. Null return with `gc_alloc_failed_pending()` is
+/// a refused allocation.
+///
+/// # Safety
+/// `count` is the argument list length. The returned block is unpublished
+/// until the caller roots it. A null return with `gc_alloc_failed_pending` is
+/// a refused allocation.
+#[inline(never)]
+#[majit_macros::oopspec("newlist_clear(count)")]
+pub unsafe fn alloc_object_array_young_nonmoving_clear(count: i64) -> *mut FixedObjectArray {
+    // `incminimark.py` `external_malloc`: a negative length or a size that
+    // overflows raises MemoryError.
+    const MAX_LEN: usize =
+        (isize::MAX as usize - FIXED_ARRAY_ITEMS_OFFSET) / std::mem::size_of::<PyObjectRef>();
+    if count < 0 || count as usize > MAX_LEN {
+        majit_gc::raise_memory_error();
+        return std::ptr::null_mut();
+    }
+    let len = count as usize;
+    let payload = FIXED_ARRAY_ITEMS_OFFSET + len * std::mem::size_of::<PyObjectRef>();
+    let raw = crate::gc_hook::try_gc_alloc_young_nonmoving_no_collect_raw(
+        PY_OBJECT_ARRAY_GC_TYPE_ID,
+        payload,
+    );
+    if !raw.is_null() {
+        // Nursery memory is not zero-filled. The length and every item are
+        // written before the next collection point, so the array is never
+        // reachable from a root while it still holds allocator garbage; the
+        // caller publishes the completed array.
+        let arr = raw as *mut FixedObjectArray;
+        unsafe {
+            (*arr).len = len;
+            let items = (*arr).items_mut_ptr();
+            for i in 0..len {
+                items.add(i).write(PY_NULL);
+            }
+        }
+        return arr;
+    }
+    if crate::gc_hook::gc_alloc_failed_pending() {
+        return std::ptr::null_mut();
+    }
+    let layout = mro_block_layout(len);
+    let Some(block) = (unsafe { std_alloc_gc_array(layout, false) }) else {
+        majit_gc::raise_memory_error();
+        return std::ptr::null_mut();
+    };
+    let block = block as *mut FixedObjectArray;
+    unsafe {
+        (*block).len = len;
+        let items = (*block).items_mut_ptr();
+        for i in 0..len {
+            items.add(i).write(PY_NULL);
+        }
+    }
+    block
+}
+
 unsafe fn alloc_mro_block_gc_kind(values: &[PyObjectRef], young: bool) -> *mut FixedObjectArray {
     let len = values.len();
     let payload = FIXED_ARRAY_ITEMS_OFFSET + std::mem::size_of_val(values);

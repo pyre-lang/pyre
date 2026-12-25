@@ -1533,7 +1533,7 @@ pub fn fill_user_function_args(
     code_ref: &crate::CodeObject,
     args: &[PyObjectRef],
     methodcall: bool,
-) -> Result<Vec<PyObjectRef>, crate::PyError> {
+) -> Result<*mut pyre_object::FixedObjectArray, crate::PyError> {
     let defaults = unsafe { crate::function_get_defaults(callable) };
     let nparams = code_ref.arg_count as usize;
     let nkwonly = code_ref.kwonlyarg_count as usize;
@@ -1686,21 +1686,6 @@ pub fn fill_user_function_args(
             missing_positional.push(code_ref.varnames[i].as_str());
         }
     }
-    if !missing_positional.is_empty() {
-        let fname = unsafe { crate::function_get_qualname(roots.get(header_base)) };
-        let err = crate::PyError::type_error(format_missing_err(&fname, &missing_positional, true));
-        let mut live_args = Vec::with_capacity(nargs);
-        for i in 0..nargs {
-            live_args.push(roots.get(args_base + i));
-        }
-        return Err(crate::builtins::applevel_binding_error(
-            roots.get(header_base),
-            &live_args,
-            &[],
-            err,
-        ));
-    }
-
     let mut missing_kwonly: Vec<&str> = Vec::new();
     for ki in 0..nkwonly {
         let slot = nparams + ki;
@@ -1708,16 +1693,23 @@ pub fn fill_user_function_args(
             missing_kwonly.push(code_ref.varnames[slot].as_str());
         }
     }
-    if !missing_kwonly.is_empty() {
-        let fname = unsafe { crate::function_get_qualname(roots.get(header_base)) };
-        let err = crate::PyError::type_error(format_missing_err(&fname, &missing_kwonly, false));
-        let mut live_args = Vec::with_capacity(nargs);
+    if !missing_positional.is_empty() || !missing_kwonly.is_empty() {
+        let (missing, positional) = if !missing_positional.is_empty() {
+            (missing_positional.as_slice(), true)
+        } else {
+            (missing_kwonly.as_slice(), false)
+        };
+        let live = crate::argument::alloc_args_array(nargs)?;
+        let live = roots.pin_root(live as PyObjectRef) as *mut pyre_object::FixedObjectArray;
         for i in 0..nargs {
-            live_args.push(roots.get(args_base + i));
+            unsafe { (*live).set_ref(i, roots.get(args_base + i)) }
         }
+        // The error is a GC object: build it after the last allocation here.
+        let fname = unsafe { crate::function_get_qualname(roots.get(header_base)) };
+        let err = crate::PyError::type_error(format_missing_err(&fname, missing, positional));
         return Err(crate::builtins::applevel_binding_error(
             roots.get(header_base),
-            &live_args,
+            unsafe { (*live).as_slice() },
             &[],
             err,
         ));
@@ -1726,23 +1718,29 @@ pub fn fill_user_function_args(
     // Append positional overflow AFTER kwonly slots so `pack_varargs` sees
     // `args[total_params..]` as the `*args` source.  argument.py:230
     // `starargs_w = args_w[args_left:]` — the one place RPython slices; here
-    // spelled as the element-by-element `usize` push loop (`args[i]`, an
-    // ArrayRead) the rtyper lowers, rather than the `&args[nparams..]`
-    // range-slice (`core::slice::index`, no graph lowering).
+    // spelled as the element-by-element store (`args[i]`, an ArrayRead) the
+    // rtyper lowers, rather than the `&args[nparams..]` range-slice
+    // (`core::slice::index`, no graph lowering).
     // The slots are what the fills above wrote and what a collection during
     // them rewrote.
-    let mut filled_args: Vec<PyObjectRef> = Vec::with_capacity(total_params);
+    let overflow = if has_varargs && nargs > nparams {
+        nargs - nparams
+    } else {
+        0
+    };
+    let arr = crate::argument::alloc_args_array(total_params + overflow)?;
+    let arr = roots.pin_root(arr as PyObjectRef) as *mut pyre_object::FixedObjectArray;
     for i in 0..total_params {
-        filled_args.push(roots.get(param_slots[i]));
+        unsafe { (*arr).set_ref(i, roots.get(param_slots[i])) }
     }
-
-    if has_varargs && nargs > nparams {
-        for i in nparams..nargs {
-            filled_args.push(roots.get(args_base + i));
+    if overflow > 0 {
+        for i in 0..overflow {
+            unsafe { (*arr).set_ref(total_params + i, roots.get(args_base + nparams + i)) }
         }
     }
 
-    Ok(pack_varargs(code_ref, filled_args))
+    let packed = pack_varargs(code_ref, arr)?;
+    Ok(roots.pin_root(packed as PyObjectRef) as *mut pyre_object::FixedObjectArray)
 }
 
 /// `argument.py:534-552` ArgErrMissing.getmsg parity.
@@ -1871,12 +1869,10 @@ fn make_user_call_frame(
     // write them after, `function.py` `new_frame.locals_cells_stack_w[i] =
     // args_w[i]`.
     let _roots = pyre_object::gc_roots::push_roots();
-    let mut live = Vec::with_capacity(3 + args.len());
-    live.push(w_code);
-    live.push(w_globals);
-    live.push(closure);
-    live.extend_from_slice(args);
-    let root_base = _roots.pin_roots(&live);
+    let nargs = args.len();
+    let root_base = _roots.publish(&[w_code, w_globals, closure]);
+    let args_base = _roots.publish(args);
+    _roots.normalize(root_base, 3 + nargs);
     let mut frame = PyFrame::try_new_for_call_with_closure_and_globals_obj(
         _roots.get(root_base) as *const (),
         _roots.get(root_base + 1),
@@ -1884,8 +1880,8 @@ fn make_user_call_frame(
         _roots.get(root_base + 2),
         crate::pyframe::FrameLocalsArrayAllocation::NurseryGc,
     )?;
-    for i in 0..args.len() {
-        frame.set_locals_w(i, _roots.get(root_base + 3 + i));
+    for i in 0..nargs {
+        frame.set_locals_w(i, _roots.get(args_base + i));
     }
     crate::pyframe::FrameBox::new(frame)
 }
@@ -1906,8 +1902,9 @@ fn prepare_user_call(
     let mut closure = unsafe { function_get_closure(callable) } as PyObjectRef;
     let func_code = unsafe { crate::w_code_get_ptr(w_code as pyre_object::PyObjectRef) };
     let code_ref = unsafe { &*func_code };
-    let final_args = pyre_object::with_roots!(callable, closure, w_code, w_globals => fill_user_function_args(callable, code_ref, args, methodcall))?;
-    let func_frame = pyre_object::with_roots!(callable => make_user_call_frame(w_code, &final_args, w_globals, execution_context, closure))?;
+    let mut final_args = pyre_object::with_roots!(callable, closure, w_code, w_globals => fill_user_function_args(callable, code_ref, args, methodcall))?
+        as PyObjectRef;
+    let func_frame = pyre_object::with_roots!(callable, final_args => make_user_call_frame(w_code, unsafe { (*(final_args as *mut pyre_object::FixedObjectArray)).as_slice() }, w_globals, execution_context, closure))?;
     Ok(func_frame)
 }
 
@@ -2624,25 +2621,34 @@ fn arguments_from_call_kw(
         !receiver.is_null() && receiver != PY_NULL
     };
 
-    // One `pin_roots` of the collected names. A `pin_root` per name is
-    // a pin-in-a-loop: erase sees a different depth at the loop merge
-    // (`depth-disagrees-at-merge`). The names tuple is already pinned
-    // (`kw_slot`); `w_tuple_getitem` of a string-names tuple is a
-    // pointer read of that rooted array.
-    let mut names = Vec::with_capacity(nkw);
-    for i in 0..nkw {
-        let kwnames = pyre_object::gc_roots::shadow_stack_get(kw_slot);
-        let name = match unsafe { pyre_object::w_tuple_getitem(kwnames, i as i64) } {
-            Some(name) => name,
-            None => {
-                return Err(crate::PyError::type_error(
-                    "keyword name tuple is shorter than the keyword tail",
-                ));
-            }
-        };
-        names.push(name);
-    }
-    let names_base = pyre_object::gc_roots::pin_roots(&names);
+    // Allocate the names array first and pin it. `w_tuple_getitem` can
+    // box, so earlier entries would go stale in a host `Vec`. One pin of
+    // the array keeps a constant shadow-stack depth at the loop merge
+    // (`depth-disagrees-at-merge`).
+    let names_base = if nkw == 0 {
+        0
+    } else {
+        let arr = crate::argument::alloc_args_array(nkw)?;
+        let arr_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(arr as PyObjectRef);
+        for i in 0..nkw {
+            let kwnames = pyre_object::gc_roots::shadow_stack_get(kw_slot);
+            let name = match unsafe { pyre_object::w_tuple_getitem(kwnames, i as i64) } {
+                Some(name) => name,
+                None => {
+                    return Err(crate::PyError::type_error(
+                        "keyword name tuple is shorter than the keyword tail",
+                    ));
+                }
+            };
+            let arr = pyre_object::gc_roots::shadow_stack_get(arr_slot)
+                as *mut pyre_object::FixedObjectArray;
+            unsafe { (*arr).set_ref(i, name) };
+        }
+        let arr =
+            pyre_object::gc_roots::shadow_stack_get(arr_slot) as *mut pyre_object::FixedObjectArray;
+        pyre_object::gc_roots::pin_roots(unsafe { (*arr).as_slice() })
+    };
 
     // CALL_KW has no `*` / `**` to expand (`pyopcode.py CALL_FUNCTION_KW`
     // already packed names and values). Allocate `Arguments` empty first and
@@ -2739,30 +2745,6 @@ fn arguments_from_funcrun_pins(
     Ok(args)
 }
 
-/// Pin each item of a `defs_w?[*]` list already rooted at `list_slot`.
-/// Re-reads the list from the slot each iteration because a later pin
-/// can collect. The loop lives here so `funcrun` stays loop-free.
-#[inline(never)]
-fn pin_tuple_items_from_slot(list_slot: usize, n: usize) -> usize {
-    let base = pyre_object::gc_roots::shadow_stack_len();
-    for i in 0..n {
-        let list = pyre_object::gc_roots::shadow_stack_get(list_slot)
-            as *mut pyre_object::FixedObjectArray;
-        let item = unsafe { crate::function::function_list_getitem(list, i) };
-        let _ = pyre_object::gc_roots::pin_root(item);
-    }
-    base
-}
-
-#[inline(never)]
-fn copy_shadow_slice(base: usize, n: usize) -> Vec<PyObjectRef> {
-    let mut out = Vec::with_capacity(n);
-    for i in 0..n {
-        out.push(pyre_object::gc_roots::shadow_stack_get(base + i));
-    }
-    out
-}
-
 /// `argument.py parse_into_scope` `except ArgErr` for a call of `func`: raise
 /// the shape error with the function's name in front, and any other error as
 /// it is.
@@ -2801,7 +2783,7 @@ fn parse_into_fresh_frame(
     w_firstarg: PyObjectRef,
     frame: &mut PyFrame,
     signature: &crate::gateway::Signature,
-    defaults_w: &[PyObjectRef],
+    defs_w: *mut pyre_object::FixedObjectArray,
     w_kw_defs: PyObjectRef,
 ) -> Result<(), crate::PyError> {
     let _roots = pyre_object::gc_roots::push_roots();
@@ -2813,15 +2795,11 @@ fn parse_into_fresh_frame(
     ]);
     let first_slot = pyre_object::gc_roots::publish_roots(&[w_firstarg]);
     let kw_defs_slot = pyre_object::gc_roots::publish_roots(&[w_kw_defs]);
-    let ndef = defaults_w.len();
-    let defaults_base = pyre_object::gc_roots::publish_roots(defaults_w);
+    let defs_slot = pyre_object::gc_roots::publish_roots(&[defs_w as PyObjectRef]);
     let frame_ptr = frame as *mut PyFrame;
     let frame_slot = pyre_object::gc_roots::publish_roots(&[frame_ptr as PyObjectRef]);
     let func_slot = pyre_object::gc_roots::publish_roots(&[func]);
-    pyre_object::gc_roots::normalize_roots(args_gc_slot, 7 + ndef);
-    let defaults_w: Vec<PyObjectRef> = (0..ndef)
-        .map(|i| pyre_object::gc_roots::shadow_stack_get(defaults_base + i))
-        .collect();
+    pyre_object::gc_roots::normalize_roots(args_gc_slot, 8);
     // `funcrun_obj` owns this frame as a `FrameBox`
     // (`try_gc_alloc_young_nonmoving_raw`); the body is immobile.
     // `locals_cells_stack_w` is a nursery GcArray (`createframe_obj`
@@ -2846,7 +2824,13 @@ fn parse_into_fresh_frame(
         pyre_object::gc_roots::shadow_stack_get(first_slot),
         pyre_object::gc_roots::shadow_stack_get(locals_slot) as *mut pyre_object::FixedObjectArray,
         signature,
-        &defaults_w,
+        // `func.defs_w` itself: `match_signature` publishes the items before it
+        // allocates.
+        unsafe {
+            (*(pyre_object::gc_roots::shadow_stack_get(defs_slot)
+                as *mut pyre_object::FixedObjectArray))
+                .as_slice()
+        },
         pyre_object::gc_roots::shadow_stack_get(kw_defs_slot),
         0,
     ) {
@@ -2924,12 +2908,6 @@ pub(crate) fn funcrun_obj(
     let kw_defs_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(kw_defs_obj);
 
-    let defs_obj = pyre_object::gc_roots::shadow_stack_get(defs_slot);
-    let ndef = unsafe {
-        crate::function::function_list_len(defs_obj as *mut pyre_object::FixedObjectArray)
-    };
-    let defaults_base = pin_tuple_items_from_slot(defs_slot, ndef);
-
     let execution_context = getexecutioncontext();
     let mut frame = crate::pyframe::createframe_obj(
         pyre_object::gc_roots::shadow_stack_get(code_slot) as *const (),
@@ -2942,7 +2920,7 @@ pub(crate) fn funcrun_obj(
     debug_assert!(!sig_ptr.is_null(), "PyCode._signature");
     let signature = unsafe { &*sig_ptr };
 
-    // Defaults are read off the shadow stack after
+    // `func.defs_w` is read off the shadow stack after
     // `arguments_from_funcrun_pins`, whose `freeze_gc_arrays` can collect
     // (`shadowstack.py` `push_roots` / `pop_roots`: a root is reloaded after a
     // collection point).
@@ -2956,7 +2934,6 @@ pub(crate) fn funcrun_obj(
         methodcall,
         names_is_some,
     )?;
-    let defaults_w = copy_shadow_slice(defaults_base, ndef);
     // `pycode.py PyCode.funcrun` — `fresh_frame = jit.hint(frame,
     // access_directly=True, fresh_virtualizable=True)` then
     // `args.parse_into_scope(..., fresh_frame.locals_cells_stack_w, ...)`.
@@ -2966,7 +2943,7 @@ pub(crate) fn funcrun_obj(
         pyre_object::gc_roots::shadow_stack_get(first_slot),
         &mut *frame,
         signature,
-        &defaults_w,
+        pyre_object::gc_roots::shadow_stack_get(defs_slot) as *mut pyre_object::FixedObjectArray,
         pyre_object::gc_roots::shadow_stack_get(kw_defs_slot),
     )?;
     let code_ptr = unsafe {
@@ -3626,12 +3603,13 @@ pub fn call_user_function_plain_with_ctx(
     let mut closure = unsafe { function_get_closure(callable) } as PyObjectRef;
     let func_code = unsafe { crate::w_code_get_ptr(w_code as pyre_object::PyObjectRef) };
     let code_ref = unsafe { &*func_code };
-    let final_args = pyre_object::with_roots!(callable, closure, w_code, w_globals => fill_user_function_args(callable, code_ref, args, false))?;
+    let mut final_args = pyre_object::with_roots!(callable, closure, w_code, w_globals => fill_user_function_args(callable, code_ref, args, false))?
+        as PyObjectRef;
 
     if crate::pyframe::code_flags_make_generator(code_ref.flags) {
-        let gen_frame = pyre_object::with_roots!(callable => make_user_call_frame(
+        let gen_frame = pyre_object::with_roots!(callable, final_args => make_user_call_frame(
             w_code,
-            &final_args,
+            unsafe { (*(final_args as *mut pyre_object::FixedObjectArray)).as_slice() },
             w_globals,
             execution_context,
             closure,
@@ -3639,8 +3617,13 @@ pub fn call_user_function_plain_with_ctx(
         return frame_into_generator_for_function(gen_frame, callable);
     }
 
-    let mut func_frame =
-        make_user_call_frame(w_code, &final_args, w_globals, execution_context, closure)?;
+    let mut func_frame = pyre_object::with_roots!(final_args => make_user_call_frame(
+        w_code,
+        unsafe { (*(final_args as *mut pyre_object::FixedObjectArray)).as_slice() },
+        w_globals,
+        execution_context,
+        closure,
+    ))?;
     func_frame.fix_array_ptrs();
     let _callee_locals_root = crate::pyframe::FrameLocalsRoot::new(func_frame.as_mut_ptr());
     func_frame.run()
@@ -5234,12 +5217,27 @@ pub fn call_function_impl_result(
             } else {
                 pyre_object::w_method_get_class(callable)
             };
-            let mut call_args = Vec::with_capacity(1 + args.len());
-            if !receiver.is_null() {
-                call_args.push(receiver);
+            let prepend = !receiver.is_null();
+            let n = if prepend { 1 + arg_len } else { arg_len };
+            let arr = crate::argument::alloc_args_array(n)?;
+            let extra = _roots.publish(&[func, receiver, arr as PyObjectRef]);
+            _roots.normalize(extra, 3);
+            let func = _roots.get(extra);
+            let receiver = _roots.get(extra + 1);
+            let arr = _roots.get(extra + 2) as *mut pyre_object::FixedObjectArray;
+            unsafe {
+                if prepend {
+                    (*arr).set_ref(0, receiver);
+                    for i in 0..arg_len {
+                        (*arr).set_ref(i + 1, _roots.get(root_base + 1 + i));
+                    }
+                } else {
+                    for i in 0..arg_len {
+                        (*arr).set_ref(i, _roots.get(root_base + 1 + i));
+                    }
+                }
             }
-            call_args.extend_from_slice(args);
-            return call_function_impl_result(func, &call_args);
+            return call_function_impl_result(func, unsafe { (*arr).as_slice() });
         }
         // All callables are Function objects.
         if crate::is_function_carrier(callable) {
@@ -6115,9 +6113,9 @@ fn call_user_function_with_args(mut func: PyObjectRef, args: &[PyObjectRef]) -> 
     let exec_ctx = take_last_exec_ctx();
 
     let code_ref = unsafe { &*func_code };
-    let final_args = match pyre_object::with_roots!(closure, func, w_code, w_globals => fill_user_function_args(func, code_ref, args, false))
+    let mut final_args = match pyre_object::with_roots!(closure, func, w_code, w_globals => fill_user_function_args(func, code_ref, args, false))
     {
-        Ok(v) => v,
+        Ok(v) => v as PyObjectRef,
         Err(e) => {
             set_call_error(e);
             return PY_NULL;
@@ -6126,9 +6124,9 @@ fn call_user_function_with_args(mut func: PyObjectRef, args: &[PyObjectRef]) -> 
 
     // Generator function: wrap frame in generator object
     if crate::pyframe::code_flags_make_generator(code_ref.flags) {
-        let gen_frame = match pyre_object::with_roots!(func => make_user_call_frame(
+        let gen_frame = match pyre_object::with_roots!(func, final_args => make_user_call_frame(
             w_code,
-            &final_args,
+            unsafe { (*(final_args as *mut pyre_object::FixedObjectArray)).as_slice() },
             w_globals,
             exec_ctx,
             closure,
@@ -6148,7 +6146,13 @@ fn call_user_function_with_args(mut func: PyObjectRef, args: &[PyObjectRef]) -> 
         };
     }
 
-    let mut frame = match make_user_call_frame(w_code, &final_args, w_globals, exec_ctx, closure) {
+    let mut frame = match pyre_object::with_roots!(func, final_args => make_user_call_frame(
+        w_code,
+        unsafe { (*(final_args as *mut pyre_object::FixedObjectArray)).as_slice() },
+        w_globals,
+        exec_ctx,
+        closure,
+    )) {
         Ok(f) => f,
         Err(e) => {
             set_call_error(e);
@@ -6240,32 +6244,60 @@ fn call_metaclass_with_kwargs(
 /// PyPy: `argument.py` `_match_signature` varargs/varkeywords packing.
 /// `argument.py _match_signature` is `@jit.unroll_safe`.
 #[majit_macros::unroll_safe]
-pub fn pack_varargs(code: &crate::CodeObject, args: Vec<PyObjectRef>) -> Vec<PyObjectRef> {
+pub fn pack_varargs(
+    code: &crate::CodeObject,
+    args: *mut pyre_object::FixedObjectArray,
+) -> Result<*mut pyre_object::FixedObjectArray, crate::PyError> {
     let nparams = (code.arg_count + code.kwonlyarg_count) as usize;
     let has_varargs = code.flags.contains(crate::CodeFlags::VARARGS);
     let has_varkw = code.flags.contains(crate::CodeFlags::VARKEYWORDS);
 
     if !has_varargs && !has_varkw {
-        return args;
+        return Ok(args);
     }
 
     // `argument.py` `_match_signature` stores the `*vararg` tuple into the
-    // rooted scope before `space.newdict` for `**kwargs`. This `Vec` is not
-    // a root area: a collection during `w_tuple_new` relocates positionals
-    // already copied into it, and `w_dict_new` relocates that tuple. Pin the
-    // inputs and re-read after each allocation — the keyword-call arm does
-    // the same around `packed_tail_slots`.
+    // rooted scope before `space.newdict` for `**kwargs`. Pin the input
+    // array, which traces its items, and read each item back through the
+    // slot after the collecting tuple/dict allocations.
     let _roots = pyre_object::gc_roots::push_roots();
-    let args_base = _roots.pin_roots(&args);
+    let args_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = _roots.pin_root(args as PyObjectRef);
+    let src =
+        pyre_object::gc_roots::shadow_stack_get(args_slot) as *mut pyre_object::FixedObjectArray;
+    let args_len = unsafe { (*src).len() };
     let star_slot = if has_varargs {
-        let extra: Vec<PyObjectRef> = if args.len() > nparams {
-            (nparams..args.len())
-                .map(|i| _roots.get(args_base + i))
-                .collect()
+        let extra_len = if args_len > nparams {
+            args_len - nparams
         } else {
-            Vec::new()
+            0
         };
-        let w_star = pyre_object::w_tuple_new(extra);
+        // `starargs_newtuple_copy`: the `*args` items are the tuple's own
+        // `newlist_clear` block, then `wraptuple`.
+        let block = unsafe { crate::baseobjspace::tuple_ll_newlist(extra_len as i64) };
+        if pyre_object::gc_hook::gc_alloc_failed_pending() && block.is_null() {
+            return Err(crate::runtime_ops::fetch_memory_error());
+        }
+        let block_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(block as PyObjectRef);
+        let mut i = 0usize;
+        while i < extra_len {
+            unsafe {
+                pyre_object::object_array::items_block_set_ref(
+                    pyre_object::gc_roots::shadow_stack_get(block_slot)
+                        as *mut pyre_object::object_array::ItemsBlock,
+                    i,
+                    (*(pyre_object::gc_roots::shadow_stack_get(args_slot)
+                        as *mut pyre_object::FixedObjectArray))
+                        .as_slice()[nparams + i],
+                );
+            }
+            i += 1;
+        }
+        let w_star = unsafe {
+            pyre_object::wraptuple(pyre_object::gc_roots::shadow_stack_get(block_slot)
+                as *mut pyre_object::object_array::ItemsBlock)
+        };
         let slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = _roots.pin_root(w_star);
         Some(slot)
@@ -6281,22 +6313,36 @@ pub fn pack_varargs(code: &crate::CodeObject, args: Vec<PyObjectRef>) -> Vec<PyO
         None
     };
 
-    let mut packed =
-        Vec::with_capacity(nparams + usize::from(has_varargs) + usize::from(has_varkw));
-    let n_keep = nparams.min(args.len());
+    let packed_len = nparams + usize::from(has_varargs) + usize::from(has_varkw);
+    let packed = crate::argument::alloc_args_array(packed_len)?;
+    let packed_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = _roots.pin_root(packed as PyObjectRef);
+    let n_keep = nparams.min(args_len);
     for i in 0..n_keep {
-        packed.push(_roots.get(args_base + i));
+        let packed = pyre_object::gc_roots::shadow_stack_get(packed_slot)
+            as *mut pyre_object::FixedObjectArray;
+        unsafe {
+            (*packed).set_ref(
+                i,
+                (*(pyre_object::gc_roots::shadow_stack_get(args_slot)
+                    as *mut pyre_object::FixedObjectArray))
+                    .as_slice()[i],
+            )
+        };
     }
-    while packed.len() < nparams {
-        packed.push(pyre_object::PY_NULL);
-    }
+    let mut dst = nparams;
     if let Some(slot) = star_slot {
-        packed.push(_roots.get(slot));
+        let packed = pyre_object::gc_roots::shadow_stack_get(packed_slot)
+            as *mut pyre_object::FixedObjectArray;
+        unsafe { (*packed).set_ref(dst, _roots.get(slot)) };
+        dst += 1;
     }
     if let Some(slot) = kw_slot {
-        packed.push(_roots.get(slot));
+        let packed = pyre_object::gc_roots::shadow_stack_get(packed_slot)
+            as *mut pyre_object::FixedObjectArray;
+        unsafe { (*packed).set_ref(dst, _roots.get(slot)) };
     }
-    packed
+    Ok(pyre_object::gc_roots::shadow_stack_get(packed_slot) as *mut pyre_object::FixedObjectArray)
 }
 
 #[cfg(test)]
@@ -6405,13 +6451,18 @@ mod pack_varargs_tests {
         collect_on_alloc::install_collecting_heap();
         let (roots, slot) = young_probe_in_a_tight_nursery();
         let before = roots.get(slot);
-        // One overflow word, not a second real positional: `w_tuple_new` pins
-        // the overflow itself. The kept positional is only in this vector.
-        let args = vec![before, pyre_object::PY_NULL];
+        // One overflow word, not a second real positional: the `*args` tuple
+        // block pins the overflow itself. The kept positional is only in this
+        // array.
+        let args = alloc_traced_scope_array(2);
+        unsafe {
+            (*args).set_ref(0, before);
+            (*args).set_ref(1, pyre_object::PY_NULL);
+        }
         // Install only across the call. A hook that stays up makes every
         // other test's `try_gc_alloc` take this process's collector.
         let _clear = collect_on_alloc::arm();
-        let packed = pack_varargs(&code, args);
+        let packed = pack_varargs(&code, args).expect("pack_varargs");
         drop(_clear);
         let after = roots.get(slot);
         assert_ne!(
@@ -6419,9 +6470,11 @@ mod pack_varargs_tests {
             "the tuple allocation did not collect, so the test did not run"
         );
         assert_eq!(
-            packed[0], after,
+            unsafe { (*packed).as_slice()[0] },
+            after,
             "positional kept the pre-collection address {:p}, live address is {:p}",
-            before, after
+            before,
+            after
         );
     }
 

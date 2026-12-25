@@ -2470,7 +2470,7 @@ pub unsafe fn get_and_call_function(
         // — a stack array, not a `Vec`, so the interpreter does not
         // allocate per dunder and the tracer sees a constant-length call.
         // Longer calls still build the dynamic list `call_function` uses:
-        // `with_capacity`/`push` lower to `newlist`/`append`.
+        // `list(args_w)` is a fixed `GcArray` (`newlist_clear`).
         return match args_w.len() {
             0 => crate::function::funccall_result(w_descr, &[w_obj]),
             1 => crate::function::funccall_result(w_descr, &[w_obj, args_w[0]]),
@@ -2479,10 +2479,22 @@ pub unsafe fn get_and_call_function(
                 crate::function::funccall_result(w_descr, &[w_obj, args_w[0], args_w[1], args_w[2]])
             }
             _ => {
-                let mut full = Vec::with_capacity(args_w.len() + 1);
-                full.push(w_obj);
-                full.extend_from_slice(args_w);
-                crate::function::funccall_result(w_descr, full.as_slice())
+                let nargs = args_w.len();
+                let _arr_root = pyre_object::gc_roots::push_roots();
+                let base = _arr_root.publish(&[w_descr, w_obj]);
+                let args_base = _arr_root.publish(args_w);
+                _arr_root.normalize(base, 2 + nargs);
+                let arr = crate::argument::alloc_args_array(nargs + 1)?;
+                let arr_slot = _arr_root.publish(&[arr as PyObjectRef]);
+                _arr_root.normalize(arr_slot, 1);
+                let arr = _arr_root.get(arr_slot) as *mut FixedObjectArray;
+                unsafe {
+                    (*arr).set_ref(0, _arr_root.get(base + 1));
+                    for i in 0..nargs {
+                        (*arr).set_ref(i + 1, _arr_root.get(args_base + i));
+                    }
+                }
+                crate::function::funccall_result(_arr_root.get(base), unsafe { (*arr).as_slice() })
             }
         };
     }
@@ -2529,7 +2541,7 @@ unsafe fn get_and_call_function_slow(
     // GCREFs is untraced memory in the blackhole.  Spell the common
     // fixed-arity cases as ordinary locals reloaded from the root slots
     // right before the call, the way `call_builtin_code_positional` does.
-    // The uncommon n > 4 case still rebuilds a `Vec`.
+    // The uncommon n > 4 case builds the same fixed `GcArray`.
     let n = args_w.len();
     match n {
         0 => crate::call::call_function_impl_result(w_impl, &[]),
@@ -2556,11 +2568,15 @@ unsafe fn get_and_call_function_slow(
             crate::call::call_function_impl_result(w_impl, &[a0, a1, a2, a3])
         }
         _ => {
-            let mut reloaded = Vec::with_capacity(args_w.len());
-            for i in 0..args_w.len() {
-                reloaded.push(_roots.get(args_base + i));
+            let arr = crate::argument::alloc_args_array(n)?;
+            let extra = _roots.publish(&[w_impl, arr as PyObjectRef]);
+            _roots.normalize(extra, 2);
+            let w_impl = _roots.get(extra);
+            let arr = _roots.get(extra + 1) as *mut FixedObjectArray;
+            for i in 0..n {
+                unsafe { (*arr).set_ref(i, _roots.get(args_base + i)) }
             }
-            crate::call::call_function_impl_result(w_impl, reloaded.as_slice())
+            crate::call::call_function_impl_result(w_impl, unsafe { (*arr).as_slice() })
         }
     }
 }
@@ -3319,6 +3335,9 @@ pub(crate) unsafe fn tuple_slice_startstop(
     } else {
         tuple_getslice_step1_block(obj, start as i64, slicelength)
     };
+    if pyre_object::gc_hook::gc_alloc_failed_pending() && block.is_null() {
+        return pyre_object::PY_NULL;
+    }
     pyre_object::tupleobject::wraptuple(block)
 }
 
@@ -3354,6 +3373,9 @@ unsafe fn tuple_descr_getslice(obj: PyObjectRef, index: PyObjectRef) -> PyResult
     } else {
         tuple_getslice_advanced_block(obj_now, start, step, slicelength)
     };
+    if pyre_object::gc_hook::gc_alloc_failed_pending() && block.is_null() {
+        return Err(crate::runtime_ops::fetch_memory_error());
+    }
     Ok(pyre_object::tupleobject::wraptuple(block))
 }
 
@@ -3370,6 +3392,8 @@ unsafe fn tuple_has_wrappeditems(obj: PyObjectRef) -> bool {
 /// `@jit.oopspec("newlist_clear(count)")`). A traced call is
 /// `new_array_clear`; the body is the interpreter's allocation. No root
 /// bracket. The fill loop stays in this body so the step-1 caller has none.
+/// A refused allocation returns null with MemoryError pending; the host
+/// block is only for a missing collector.
 #[inline(never)]
 #[majit_macros::oopspec("newlist_clear(count)")]
 pub(crate) unsafe fn tuple_ll_newlist(count: i64) -> *mut pyre_object::object_array::ItemsBlock {
@@ -3379,6 +3403,9 @@ pub(crate) unsafe fn tuple_ll_newlist(count: i64) -> *mut pyre_object::object_ar
     let count = count as usize;
     if let Some(block) = pyre_object::object_array::alloc_cleared_ref_items_block_gc(count) {
         return block;
+    }
+    if pyre_object::gc_hook::gc_alloc_failed_pending() {
+        return std::ptr::null_mut();
     }
     pyre_object::object_array::alloc_tuple_items_block(&vec![pyre_object::PY_NULL; count])
 }
@@ -3413,6 +3440,9 @@ unsafe fn tuple_ll_listslice_startstop(
     let _roots = pyre_object::gc_roots::push_roots();
     let obj_slot = pyre_object::gc_roots::pin_roots(&[obj]);
     let dest = tuple_ll_newlist(slicelength);
+    if pyre_object::gc_hook::gc_alloc_failed_pending() && dest.is_null() {
+        return dest;
+    }
     // The pin operand has to be its own local. A cast in the call is not one.
     let dest_ref = dest as PyObjectRef;
     let dest_slot = pyre_object::gc_roots::shadow_stack_len();
@@ -3463,6 +3493,9 @@ pub unsafe fn tuple_getslice_advanced_array(
         let _roots = pyre_object::gc_roots::push_roots();
         let obj_slot = pyre_object::gc_roots::pin_roots(&[obj]);
         let block = tuple_ll_newlist(slicelength);
+        if pyre_object::gc_hook::gc_alloc_failed_pending() && block.is_null() {
+            return block;
+        }
         let obj_now = pyre_object::gc_roots::shadow_stack_get(obj_slot);
         let src = (*(obj_now as *const pyre_object::tupleobject::W_TupleObject)).wrappeditems;
         (
@@ -3495,6 +3528,9 @@ pub unsafe fn tuple_copy_boxed_items(
     let _roots = pyre_object::gc_roots::push_roots();
     let obj_slot = pyre_object::gc_roots::pin_roots(&[obj]);
     let block = tuple_ll_newlist(slicelength);
+    if pyre_object::gc_hook::gc_alloc_failed_pending() && block.is_null() {
+        return block;
+    }
     let block_ref = block as PyObjectRef;
     let block_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(block_ref);

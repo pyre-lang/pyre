@@ -1372,19 +1372,19 @@ fn str_join_many_items(
 ) -> Result<PyObjectRef, crate::PyError> {
     // `unicodeobject.py` `_str_join_many_items`: `value = self._utf8` is a
     // Ptr(STR) getfield. `StringBuilder.append` takes that GCREF, not a
-    // `&Wtf8` chars interior. Pin the separator and items so each append
-    // that collects (`rbuilder.py` `ll_append`) is followed by a reload
-    // (`framework.py` `pop_roots`).
+    // `&Wtf8` chars interior. Publish the separator and the items without a
+    // query, then one `normalize_roots`, so each append that collects
+    // (`rbuilder.py` `ll_append`) is followed by a reload (`framework.py`
+    // `pop_roots`).
     if items.is_empty() {
         return Ok(pyre_object::w_str_from_wtf8_managed(
             rustpython_wtf8::Wtf8Buf::new(),
         ));
     }
     let _roots = pyre_object::gc_roots::push_roots();
-    let mut pinned = Vec::with_capacity(1 + items.len());
-    pinned.push(sep);
-    pinned.extend_from_slice(items);
-    let base = pyre_object::gc_roots::pin_roots(&pinned);
+    let base = pyre_object::gc_roots::publish_roots(&[sep]);
+    let _ = pyre_object::gc_roots::publish_roots(items);
+    pyre_object::gc_roots::normalize_roots(base, 1 + items.len());
     let n = items.len();
     let mut lgt =
         unsafe { pyre_object::w_str_len(pyre_object::gc_roots::shadow_stack_get(base)) } * (n - 1);

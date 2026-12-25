@@ -3273,14 +3273,13 @@ fn dunder_import_inner_bracket_is_scalar_replaced() {
     });
 }
 
-/// `_check_not_duplicate_kwargs` copies the published existing-names
-/// slice into `existing_now`, a separately allocated buffer.
-/// `pop_roots` / `expand_pop_roots` (`gc_restore_root`) reloads
-/// livevars; a no-op copy would leave that buffer holding stale words.
-/// The public `look_inside_iff` name is a trampoline; the rooted body
-/// is `_orig_check_not_duplicate_kwargs`.
+/// `_check_not_duplicate_kwargs` passes `existingkeywords_w` itself to
+/// `contains_w_names`, which does not allocate: the looked-inside body opens
+/// no root bracket and builds no copy of the names. The public
+/// `look_inside_iff` name is a trampoline; the body is
+/// `_orig_check_not_duplicate_kwargs`.
 #[test]
-fn check_not_duplicate_kwargs_keeps_copy_into_existing_now() {
+fn check_not_duplicate_kwargs_reads_the_existing_names_without_a_copy() {
     if !std::path::Path::new(OBJECT_LLBC).is_file()
         || !std::path::Path::new(INTERPRETER_LLBC).is_file()
     {
@@ -3292,14 +3291,25 @@ fn check_not_duplicate_kwargs_keeps_copy_into_existing_now() {
     with_llbc_link_state(interpreter, || {
         let touching = object_root_stack_touching_paths().to_vec();
         interpreter.set_root_stack_effects(vec![object.crate_name().to_string()], touching);
-        let erase = majit_translate::front::mir::shadow_stack_erase_named(
-            interpreter,
-            "::_orig_check_not_duplicate_kwargs",
-        );
-        assert!(
-            erase.starts_with("copy-range-dest-not-published-slice"),
-            "existing_now is a distinct buffer, erase={erase}"
-        );
+        let context = context_with_extras(interpreter, &[object]);
+        let graph = lower_fun(interpreter, &context, "_orig_check_not_duplicate_kwargs");
+        assert_eq!(calls_to(&graph, "contains_w_names"), 1, "{}", graph.dump());
+        for leaf in ["push_roots", "publish", "alloc_args_array"] {
+            assert_eq!(calls_to(&graph, leaf), 0, "{leaf}: {}", graph.dump());
+        }
+        let stores = graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .filter(|op| {
+                matches!(
+                    &op.kind,
+                    OpKind::ArrayWrite { array_type_id: Some(id), .. }
+                        if id == "majit::object_ref_gcarray"
+                )
+            })
+            .count();
+        assert_eq!(stores, 0, "{}", graph.dump());
     });
 }
 

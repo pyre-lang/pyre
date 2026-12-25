@@ -1174,7 +1174,7 @@ pub mod frame_locals_proxy {
         /// the residual [`append_extra_locals_items`].
         #[majit_macros::unroll_safe]
         fn items(&self) -> Result<PyObjectRef, crate::PyError> {
-            // Each `w_tuple_new` allocates, so the pairs still queued in the
+            // Each wraptuple2 allocates, so the pairs still queued in the
             // scan and the tuples already built are pre-allocation copies by
             // the next iteration.  Publish both and read them back.
             let roots = pyre_object::gc_roots::push_roots();
@@ -1184,10 +1184,10 @@ pub mod frame_locals_proxy {
             let count = self.pin_entries(&roots, frame_slot);
             let out_base = roots.publish(&[]);
             for index in 0..count {
-                let _ = roots.pin_root(pyre_object::w_tuple_new(vec![
+                let _ = roots.pin_root(pyre_object::tupleobject::wraptuple2(
                     roots.get(pairs_base + index * 2),
                     roots.get(pairs_base + index * 2 + 1),
-                ]));
+                ));
             }
             let mut out = Vec::with_capacity(count);
             for i in 0..count {

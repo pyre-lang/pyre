@@ -10832,6 +10832,9 @@ pub unsafe fn exc_args_w_of_five(
     let slot1 = pyre_object::gc_roots::pin_roots(&[a1, a2, a3, a4, a5]);
     let (slot2, slot3, slot4, slot5) = (slot1 + 1, slot1 + 2, slot1 + 3, slot1 + 4);
     let block = crate::baseobjspace::tuple_ll_newlist(5);
+    if pyre_object::gc_hook::gc_alloc_failed_pending() && block.is_null() {
+        return pyre_object::PY_NULL;
+    }
     pyre_object::object_array::items_block_set_ref(
         block,
         0,
@@ -10875,6 +10878,9 @@ pub unsafe fn exc_args_w_of_four(
     let slot1 = pyre_object::gc_roots::pin_roots(&[a1, a2, a3, a4]);
     let (slot2, slot3, slot4) = (slot1 + 1, slot1 + 2, slot1 + 3);
     let block = crate::baseobjspace::tuple_ll_newlist(4);
+    if pyre_object::gc_hook::gc_alloc_failed_pending() && block.is_null() {
+        return pyre_object::PY_NULL;
+    }
     pyre_object::object_array::items_block_set_ref(
         block,
         0,
@@ -10949,7 +10955,11 @@ macro_rules! unicode_error_descr_new_gateway {
                 && !args[0].is_null()
                 && $exact(args[0])
             {
-                return Ok(unsafe { $body(args[0], $(args[$index]),+) });
+                let w_exc = unsafe { $body(args[0], $(args[$index]),+) };
+                if pyre_object::gc_hook::gc_alloc_failed_pending() {
+                    return Err(crate::runtime_ops::fetch_memory_error());
+                }
+                return Ok(w_exc);
             }
             if args.len() > $words {
                 return $long(args);
@@ -10965,6 +10975,9 @@ macro_rules! unicode_error_descr_new_gateway {
         unsafe fn $body(w_subtype: PyObjectRef, $($item: PyObjectRef),+) -> PyObjectRef {
             let mut w_subtype = w_subtype;
             let args_w = pyre_object::with_roots!(w_subtype => $args_w($($item),+));
+            if pyre_object::gc_hook::gc_alloc_failed_pending() && args_w.is_null() {
+                return pyre_object::PY_NULL;
+            }
             pyre_object::interp_exceptions::$allocate(w_subtype, args_w)
         }
 
@@ -11115,6 +11128,9 @@ macro_rules! unicode_error_descr_init_gateway {
                 unsafe {
                     $body($args[0], $($args[$index]),+);
                 }
+                if pyre_object::gc_hook::gc_alloc_failed_pending() {
+                    return Err(crate::runtime_ops::fetch_memory_error());
+                }
                 return Ok(pyre_object::w_none());
             }
             if $args.len() > $words {
@@ -11233,6 +11249,9 @@ pub unsafe fn unicode_error_descr_init_five(
         pyre_object::gc_roots::shadow_stack_get(self_slot + 5),
         pyre_object::gc_roots::shadow_stack_get(reason_slot),
     );
+    if pyre_object::gc_hook::gc_alloc_failed_pending() && args_w.is_null() {
+        return;
+    }
     pyre_object::interp_exceptions::w_exception_set_args(
         pyre_object::gc_roots::shadow_stack_get(self_slot),
         args_w,
@@ -11284,6 +11303,9 @@ pub unsafe fn unicode_translate_error_descr_init(
         pyre_object::gc_roots::shadow_stack_get(self_slot + 4),
         pyre_object::gc_roots::shadow_stack_get(reason_slot),
     );
+    if pyre_object::gc_hook::gc_alloc_failed_pending() && args_w.is_null() {
+        return;
+    }
     pyre_object::interp_exceptions::w_exception_set_args(
         pyre_object::gc_roots::shadow_stack_get(self_slot),
         args_w,
