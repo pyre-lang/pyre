@@ -44,6 +44,7 @@ raw-address	module::_lzma::optional_filter_chain
 raw-address	module::_pickle::compat_map
 raw-address	module::_pickle::unpickler::W_Unpickler::find_class
 raw-address	module::_sre::interp_sre::make_match
+raw-address	module::_ssl::password_bytes
 raw-address	module::mmap::interp_mmap::MappedObj::as_ptr
 raw-address	module::mmap::interp_mmap::MappedObj::len
 raw-address	module::select::interp_select::Poll::modify
@@ -65,6 +66,7 @@ raw-address	objspace::std::mapdict::plain_direct_write__spec_Object_3bd7d4a946ec
 raw-address	opcode_ops::match_class_value
 raw-address	option::Option::map_or__spec_Global__usize_len_____f294714c0eece1e7
 raw-address	pycode::box_code_constant_inheriting_unit
+raw-address	rposix_environ::getenv_llimpl
 raw-address	type_methods::arity_exact
 raw-address	type_methods::format_int_or_long_kind
 raw-address	type_methods::format_with_spec

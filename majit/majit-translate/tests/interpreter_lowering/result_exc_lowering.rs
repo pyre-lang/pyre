@@ -4,8 +4,8 @@
 use crate::common;
 
 use common::{
-    INTERPRETER_LLBC, MODULE_LLBC, OBJECT_LLBC, load_llbc, lower_named_with_static_addrs,
-    with_shared_lowering,
+    INTERPRETER_LLBC, MODULE_LLBC, OBJECT_LLBC, RLIB_LLBC, load_llbc,
+    lower_named_with_static_addrs, with_shared_lowering,
 };
 use majit_charon_reader::Llbc;
 use majit_ir::descr::{ExtraEffect, OopSpecIndex};
@@ -2938,6 +2938,27 @@ fn simplequeue_get_ok_or_else_is_lowered() {
     let graph =
         lower_function(optional_module(), "simplequeue_get").expect("simplequeue_get lowers");
     assert_no_ok_or_else(&graph, "simplequeue_get");
+}
+
+/// `checked_add(1).ok_or(MemoryError)?`: the error value is already built,
+/// and the `?` consumes the rebuilt shell on the exception edge.
+#[test]
+fn str2charp_ok_or_is_lowered() {
+    let graph = lower_function(load_llbc(RLIB_LLBC), "str2charp").expect("str2charp lowers");
+    let residual = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .any(|op| {
+            matches!(
+                &op.kind,
+                majit_translate::model::OpKind::Call {
+                    target: majit_translate::model::CallTarget::Method { name, .. },
+                    ..
+                } if name == "ok_or"
+            )
+        });
+    assert!(!residual, "ok_or stays a call; graph={}", graph.dump());
 }
 
 /// `opt.ok_or_else(|| E).and_then(...)` — the Result is a combinator

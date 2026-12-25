@@ -7793,13 +7793,7 @@ impl<'a> Lowering<'a> {
                 }
                 Some(ValueType::Ref(_)) => {
                     let bb_id = self.emit_bb(mir_bb);
-                    let (retype, ptr) =
-                        push_ptr_to_unsigned_cast(&mut self.graph, bb_id, args[0].clone());
-                    self.graph.block_mut(bb_id).operations.push(SpaceOperation {
-                        result: Some(ptr.clone()),
-                        kind: retype,
-                    });
-                    ptr
+                    push_address_to_unsigned(&mut self.graph, bb_id, args[0].clone())
                 }
                 _ => args[0].clone(),
             };

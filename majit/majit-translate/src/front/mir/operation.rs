@@ -22662,6 +22662,26 @@ pub(crate) fn signedness_retype_op(
     (kind, result)
 }
 
+/// `rbuiltin.py` `gen_cast` of a `from_raw_parts` pointer to Unsigned. ORIG
+/// is `v_value.concretetype`, not the declared pointee: a `*const T` field of
+/// a GC struct is read as its address word, which only takes the `r_uint`.
+pub(in crate::front::mir) fn push_address_to_unsigned(
+    graph: &mut FunctionGraph,
+    bb_id: BlockId,
+    arg: Variable,
+) -> Variable {
+    use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+    if matches!(arg.concretetype(), Some(LowLevelType::Signed)) {
+        return push_r_uint(graph, bb_id, arg);
+    }
+    let (retype, result) = push_ptr_to_unsigned_cast(graph, bb_id, arg);
+    graph.block_mut(bb_id).operations.push(SpaceOperation {
+        result: Some(result.clone()),
+        kind: retype,
+    });
+    result
+}
+
 /// Emit RPython's pointer-to-Unsigned primitive cast sequence.
 ///
 /// `rbuiltin.py`'s `gen_cast` first produces a Signed address integer with

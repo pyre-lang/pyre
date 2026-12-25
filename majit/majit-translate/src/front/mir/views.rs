@@ -2356,6 +2356,11 @@ impl<'a> Lowering<'a> {
                 {
                     return self.tuple_item_pair_parts(mir_bb, inner, idx, place);
                 }
+                // The constructor stores a window item as `FatData` /
+                // `FatLen` of the one field (`ctor_emit_fat_pair_field`).
+                if tyref_is_u8_window(&place.ty, self.llbc) {
+                    return self.f1_fat_field_parts(mir_bb, place);
+                }
                 self.pair_field_parts(mir_bb, place)
             }
             // Fat `&dyn Trait` / `Box<dyn Trait>` / `*const dyn Trait`
@@ -4874,6 +4879,35 @@ impl<'a> Lowering<'a> {
         rvalue: Rvalue,
     ) -> Result<(), LowerError> {
         let dest_ty = clone_tyref(&self.body.locals.locals[dest].ty);
+        // `Option<&[T]>` is the pair of its payload, with a null data word
+        // for `None` (`rnone.py` `pairtype(NoneRepr, Repr)`
+        // `convert_from_to`: `inputconst(r_to, None)`). `Some(w)` is `w`.
+        if let Rvalue::Aggregate(kind, operands) = &rvalue
+            && crate::front::result_exc::tyref_option_payload(&dest_ty, self.llbc).is_some()
+        {
+            match (adt_aggregate_variant_index(kind), operands.as_slice()) {
+                (Some(1), [payload]) => {
+                    let payload = payload.clone();
+                    return self.lower_pair_assign(
+                        mir_bb,
+                        dest,
+                        Rvalue::Use(payload, serde_json::json!("No").into()),
+                    );
+                }
+                (Some(0), []) => {
+                    let len = self.emit_const_uint(mir_bb, 0);
+                    let ptr = if tyref_is_u8_window(&dest_ty, self.llbc) {
+                        let bb_id = self.emit_bb(mir_bb);
+                        emit_ccharp_nullptr(&mut self.graph, bb_id)
+                    } else {
+                        len.clone()
+                    };
+                    self.bind_pair_local(mir_bb, dest, ptr, len, None, None);
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
         // A constant pair slice has no prebuilt storage
         // (`rlist.py` `convert_const`). Bind the length only;
         // `len` / `is_empty` read it from this `One`. Item-reading
@@ -6805,13 +6839,7 @@ impl<'a> Lowering<'a> {
                         }
                         Some(ValueType::Ref(_)) => {
                             let bb_id = self.emit_bb(mir_bb);
-                            let (retype, ptr) =
-                                push_ptr_to_unsigned_cast(&mut self.graph, bb_id, args[0].clone());
-                            self.graph.block_mut(bb_id).operations.push(SpaceOperation {
-                                result: Some(ptr.clone()),
-                                kind: retype,
-                            });
-                            ptr
+                            push_address_to_unsigned(&mut self.graph, bb_id, args[0].clone())
                         }
                         None => args[0].clone(),
                         other => {

@@ -1389,24 +1389,35 @@ fn tuple_aggregate_shape(kind: &OpKind) -> Option<&str> {
 /// A tuple aggregate rebuilt as `newtuple`: its items in position order,
 /// and the index of the block operation the `newtuple` replaces.
 struct TupleAggregate {
-    items: Vec<crate::model::LinkArg>,
+    items: Vec<TupleAggregateItem>,
     at: usize,
+}
+
+/// One item of a [`TupleAggregate`]: a stored value, or the index in the
+/// block's [`WindowFieldWritePair`]s of an item stored as two words, itself
+/// a `(data, metadata)` tuple.
+#[derive(Clone)]
+enum TupleAggregateItem {
+    Value(crate::model::LinkArg),
+    Window(usize),
 }
 
 /// The items of the tuple `shape` built by the ctor at `ctor_at`, whose
 /// result is `tuple`.  The front computes an item after the ctor and
 /// before its `__pos_i` write, so `newtuple` takes the place of the last
 /// write.  The front skips the write of a zero-sized `()` item, whose value
-/// is `None`; any other missing or repeated position declines.
+/// is `None`, and stores a two-word item as the halves paired in
+/// `window_pairs`; any other missing or repeated position declines.
 fn tuple_aggregate_items(
     operations: &[SpaceOperation],
+    window_pairs: &[WindowFieldWritePair],
     ctor_at: usize,
     tuple: &Variable,
     shape: &str,
 ) -> Option<TupleAggregate> {
     let inner = shape.strip_prefix("Tuple<")?.strip_suffix('>')?;
     let spellings = crate::front::mir::split_top_level_type_args(inner);
-    let mut items: Vec<Option<crate::model::LinkArg>> = vec![None; spellings.len()];
+    let mut items: Vec<Option<TupleAggregateItem>> = vec![None; spellings.len()];
     let mut at = ctor_at;
     for (op_index, op) in operations.iter().enumerate() {
         if let OpKind::FieldWrite {
@@ -1415,11 +1426,20 @@ fn tuple_aggregate_items(
             && base.id() == tuple.id()
         {
             let index = field.name.strip_prefix("__pos_")?.parse::<usize>().ok()?;
+            let window = window_pairs
+                .iter()
+                .position(|pair| pair.data_at == op_index || pair.len_at == op_index);
+            if window.is_some_and(|pair| window_pairs[pair].at != op_index) {
+                continue;
+            }
             let slot = items.get_mut(index)?;
             if slot.is_some() {
                 return None;
             }
-            *slot = Some(value.clone());
+            *slot = Some(match window {
+                Some(pair) => TupleAggregateItem::Window(pair),
+                None => TupleAggregateItem::Value(value.clone()),
+            });
             at = at.max(op_index);
         }
     }
@@ -1428,8 +1448,11 @@ fn tuple_aggregate_items(
         .zip(spellings)
         .map(|(item, spelling)| {
             item.or_else(|| {
-                (spelling == "()")
-                    .then(|| crate::model::LinkArg::Const(Constant::new(ConstValue::None)))
+                (spelling == "()").then(|| {
+                    TupleAggregateItem::Value(crate::model::LinkArg::Const(Constant::new(
+                        ConstValue::None,
+                    )))
+                })
             })
         })
         .collect::<Option<Vec<_>>>()?;
@@ -1578,6 +1601,29 @@ fn window_field_write_pairs(
         }
     }
     completed
+}
+
+/// The `newtuple(data, metadata)` of one two-word store, in the word order
+/// of `two_word_fat_struct` (`rtuple.py` `TupleRepr.newtuple`).
+fn window_pair_newtuple(
+    pair: &WindowFieldWritePair,
+    value_map: &HashMap<Variable, Hlvalue>,
+    op: &SpaceOperation,
+    ops: &mut Vec<FlowspaceOp>,
+) -> Result<Hlvalue, TyperError> {
+    let data = lookup_link_arg(value_map, &pair.data, op, "window_data")?;
+    let data = intmask_unsigned_store(&pair.data_ty, &pair.field.name, data);
+    let len = lookup_link_arg(value_map, &pair.len, op, "window_len")?;
+    let len = intmask_unsigned_store(&pair.len_ty, &pair.field.name, len);
+    let layout = crate::fat_ptr_layout::probe();
+    let args = if layout.len_offset < layout.data_offset {
+        vec![len, data]
+    } else {
+        vec![data, len]
+    };
+    let tuple = Hlvalue::Variable(Variable::new());
+    ops.push(FlowspaceOp::new("newtuple", args, tuple.clone()));
+    Ok(tuple)
 }
 
 /// Cap+Buf+Len FieldWrites of one declared-GC `(base, field.name)` whose
@@ -8184,12 +8230,20 @@ fn field_read_length_is_len(
 
 /// Declared layout spelling of `field`, after the same exact-key /
 /// `??TypeVar#N` substitution [`Bookkeeper::project_struct_rows`] applies
-/// before [`Bookkeeper::project_struct_field_type`].
+/// before [`Bookkeeper::project_struct_field_type`]. A shaped tuple's rows
+/// split a two-word item into its machine words, so its item is the one the
+/// shape spells ([`Bookkeeper::project_shaped_tuple`]).
 fn projected_owner_field_spelling(
     call_registry: &crate::translator::rtyper::call_registry::CallRegistry,
     field: &crate::model::FieldDescriptor,
 ) -> Option<String> {
     let owner = field.owner_root.as_deref()?;
+    if let Some(index) = shaped_tuple_item_index(field) {
+        let inner = owner.strip_prefix("Tuple<")?.strip_suffix('>')?;
+        return crate::front::mir::split_top_level_type_args(inner)
+            .get(usize::try_from(index).ok()?)
+            .map(|item| item.to_string());
+    }
     let borrowed = call_registry.bookkeeper().struct_fields.borrow();
     crate::annotator::bookkeeper::projected_field_layout_spelling(
         borrowed.as_ref()?,
@@ -8835,6 +8889,11 @@ fn function_graph_to_flowspace_inner(
 
         // Translate operations.
         let mut translated_ops: Vec<FlowspaceOp> = Vec::new();
+        let is_window_field = |field: &crate::model::FieldDescriptor| -> bool {
+            field_spelling_is_dyn_fat(call_registry, field)
+                || field_is_address_pair(call_registry, field)
+        };
+        let window_pairs = window_field_write_pairs(&legacy_block.operations, &is_window_field);
         let tuple_aggregates: HashMap<Variable, TupleAggregate> = legacy_block
             .operations
             .iter()
@@ -8842,8 +8901,13 @@ fn function_graph_to_flowspace_inner(
             .filter_map(|(index, op)| {
                 let shape = tuple_aggregate_shape(&op.kind)?;
                 let result = op.result.as_ref()?.clone();
-                let aggregate =
-                    tuple_aggregate_items(&legacy_block.operations, index, &result, shape)?;
+                let aggregate = tuple_aggregate_items(
+                    &legacy_block.operations,
+                    &window_pairs,
+                    index,
+                    &result,
+                    shape,
+                )?;
                 Some((result, aggregate))
             })
             .collect();
@@ -8860,11 +8924,6 @@ fn function_graph_to_flowspace_inner(
                 Some((result, aggregate))
             })
             .collect();
-        let is_window_field = |field: &crate::model::FieldDescriptor| -> bool {
-            field_spelling_is_dyn_fat(call_registry, field)
-                || field_is_address_pair(call_registry, field)
-        };
-        let window_pairs = window_field_write_pairs(&legacy_block.operations, &is_window_field);
         let vec_header_writes = vec_header_field_writes(&legacy_block.operations);
         for (op_index, legacy_op) in legacy_block.operations.iter().enumerate() {
             if let Some(hlvalue) =
@@ -9046,13 +9105,18 @@ fn function_graph_to_flowspace_inner(
                     let mut args = Vec::with_capacity(aggregate.items.len());
                     for (index, item) in aggregate.items.iter().enumerate() {
                         args.push(match item {
-                            crate::model::LinkArg::Value(var) => lookup_operand(
+                            TupleAggregateItem::Value(value) => lookup_link_arg(
                                 &value_map,
-                                var,
+                                value,
                                 legacy_op,
                                 &format!("tuple_item_{index}"),
                             )?,
-                            crate::model::LinkArg::Const(c) => Hlvalue::Constant(c.clone()),
+                            TupleAggregateItem::Window(pair) => window_pair_newtuple(
+                                &window_pairs[*pair],
+                                &value_map,
+                                legacy_op,
+                                &mut translated_ops,
+                            )?,
                         });
                     }
                     let result = lookup_operand(&value_map, tuple_var, legacy_op, "tuple")?;
@@ -9067,19 +9131,8 @@ fn function_graph_to_flowspace_inner(
             {
                 if op_index == pair.at {
                     let base_hl = lookup_operand(&value_map, &pair.base, legacy_op, "base")?;
-                    let data_hl =
-                        lookup_link_arg(&value_map, &pair.data, legacy_op, "window_data")?;
-                    let data_hl = intmask_unsigned_store(&pair.data_ty, &pair.field.name, data_hl);
-                    let len_hl = lookup_link_arg(&value_map, &pair.len, legacy_op, "window_len")?;
-                    let len_hl = intmask_unsigned_store(&pair.len_ty, &pair.field.name, len_hl);
-                    let layout = crate::fat_ptr_layout::probe();
-                    let tuple_args = if layout.len_offset < layout.data_offset {
-                        vec![len_hl, data_hl]
-                    } else {
-                        vec![data_hl, len_hl]
-                    };
-                    let tuple = Hlvalue::Variable(Variable::new());
-                    translated_ops.push(FlowspaceOp::new("newtuple", tuple_args, tuple.clone()));
+                    let tuple =
+                        window_pair_newtuple(pair, &value_map, legacy_op, &mut translated_ops)?;
                     let result = resolve_result_hlvalue(legacy_op, &value_map)?;
                     translated_ops.extend(setattr_instance_field(
                         base_hl,
@@ -21185,6 +21238,89 @@ mod tests {
             &startblock.operations[1].args[1],
             Hlvalue::Constant(c) if c.value == ConstValue::Int(1)
         ));
+    }
+
+    /// A two-word item is one `(data, metadata)` tuple of the outer
+    /// `newtuple`, and its word reads are `getitem` of that item.
+    #[test]
+    fn function_graph_to_flowspace_nests_a_window_item_in_its_tuple() {
+        use crate::model::VecFieldPart::{FatData, FatLen};
+
+        for owner in ["Tuple<&[u8],i64>", "Tuple<Option<&[u8]>,i64>"] {
+            let mut graph = LegacyGraph::new("window_item_tuple");
+            let vars = mint_vars(&mut graph, 7);
+            let pos = |index: usize| {
+                crate::model::FieldDescriptor::new(format!("__pos_{index}"), Some(owner.into()))
+            };
+            let write = |field, value: usize| SpaceOperation {
+                result: None,
+                kind: OpKind::FieldWrite {
+                    base: vars[4].clone(),
+                    field,
+                    value: LinkArg::Value(vars[value].clone()),
+                    ty: ValueType::Int,
+                },
+            };
+            let startblock = Block {
+                id: graph.startblock,
+                inputargs: block_inputargs(&vars, &[1, 2, 3]),
+                operations: vec![
+                    SpaceOperation {
+                        result: Some(vars[4].clone()),
+                        kind: OpKind::Call {
+                            target: crate::model::CallTarget::synthetic_transparent_ctor(owner),
+                            args: crate::model::call_args(vec![]),
+                            result_ty: ValueType::Ref(Some(owner.into())),
+                        },
+                    },
+                    write(pos(0).with_vec_part(FatData), 1),
+                    write(pos(0).with_vec_part(FatLen), 2),
+                    write(pos(1), 3),
+                    SpaceOperation {
+                        result: Some(vars[5].clone()),
+                        kind: OpKind::FieldRead {
+                            base: vars[4].clone(),
+                            field: pos(0).with_vec_part(FatLen),
+                            ty: ValueType::Int,
+                            pure: false,
+                        },
+                    },
+                ],
+                exitswitch: None,
+                exits: vec![link_to_returnblock(
+                    vec![LinkArg::Value(vars[5].clone())],
+                    graph.returnblock,
+                )],
+                framestate: None,
+                dead: false,
+            };
+            let returnblock = Block {
+                id: graph.returnblock,
+                inputargs: block_inputargs(&vars, &[6]),
+                operations: vec![],
+                exitswitch: None,
+                exits: vec![],
+                framestate: None,
+                dead: false,
+            };
+            graph.blocks = vec![startblock, returnblock];
+
+            let output =
+                function_graph_to_flowspace(&graph, &call_registry_with_live_struct_fields())
+                    .unwrap_or_else(|err| panic!("{owner}: {err}"));
+            let graph = output.graph.borrow();
+            let startblock = graph.startblock.borrow();
+            let ops = &startblock.operations;
+            let opnames: Vec<&str> = ops.iter().map(|op| op.opname.as_str()).collect();
+            assert_eq!(
+                opnames,
+                ["newtuple", "newtuple", "getitem", "getitem"],
+                "{owner}"
+            );
+            assert_eq!(ops[1].args[0], ops[0].result, "{owner}: item 0 is the pair");
+            assert_eq!(getitem_index(&ops[2]), 0);
+            assert_eq!(getitem_index(&ops[3]), fat_dyn_word_index(true));
+        }
     }
 
     #[test]
