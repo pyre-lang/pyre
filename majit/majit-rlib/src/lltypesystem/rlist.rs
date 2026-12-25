@@ -21,7 +21,7 @@
 //! word, then pointer items. The host declares the slot
 //! ([`gc_object_items_array_gc_type_id`]).
 
-use std::alloc::{Layout, alloc, alloc_zeroed};
+use std::alloc::Layout;
 
 /// No host has declared this array's GC type id yet.
 ///
@@ -325,7 +325,7 @@ pub unsafe fn try_alloc_typed_items_block_nursery(
         return Some(block);
     }
     unsafe {
-        let raw = alloc(layout);
+        let raw = majit_gc::header::alloc_zeroed_with_gc_header(layout);
         if raw.is_null() {
             return None;
         }
@@ -515,7 +515,8 @@ impl Digits {
     }
 }
 
-/// Allocate a headerless, process-lifetime `GcArray(Signed/Float)` body.
+/// Allocate a process-lifetime `GcArray(Signed/Float)` body with a zeroed
+/// GC header.
 ///
 /// This is only for translated prebuilt objects whose module-global owner is
 /// itself immortal (not for ordinary arrays). The layout remains the exact
@@ -529,7 +530,7 @@ pub unsafe fn alloc_typed_items_block_immortal(cap: usize) -> *mut TypedItemsBlo
     let cap = cap.max(1);
     let layout = typed_items_block_layout(cap);
     unsafe {
-        let raw = alloc_zeroed(layout);
+        let raw = majit_gc::header::alloc_zeroed_with_gc_header(layout);
         if raw.is_null() {
             std::alloc::handle_alloc_error(layout);
         }

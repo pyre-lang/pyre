@@ -68,14 +68,14 @@ pub mod rwin32;
 #[allow(non_snake_case)]
 pub mod rwin32file;
 
-/// `lltype.malloc(T, flavor='raw')` (`rpython/rtyper/lltypesystem/lltype.py`) —
-/// an allocation the collector neither traces nor reclaims.
+/// `lltype.malloc(T, flavor='gc')` (`rpython/rtyper/lltypesystem/lltype.py`)
+/// while no GC owns the heap: a host block with a zeroed header, which no
+/// collector traces or reclaims.
 ///
 /// Kept here rather than in a `lltypesystem::lltype` module because this is the
-/// whole of that file this crate uses: the raw-flavor allocations rbigint falls
-/// back to when no GC owns the heap.
-pub fn malloc_raw<T>(value: T) -> *mut T {
-    Box::into_raw(Box::new(value))
+/// whole of that file this crate uses: the allocation rbigint falls back to.
+pub fn malloc_host<T>(value: T) -> *mut T {
+    majit_gc::header::alloc_with_gc_header(value, 0)
 }
 
 /// The `majit_gc` add_memory_pressure hook is process-global, so every test that installs it or charges pressure holds this lock.

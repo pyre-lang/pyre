@@ -219,6 +219,19 @@ pub unsafe fn header_of(obj_addr: usize) -> *mut GcHeader {
     (obj_addr - GcHeader::SIZE) as *mut GcHeader
 }
 
+/// `incminimark.py write_barrier`'s test: true when the object's
+/// `GCFLAG_TRACK_YOUNG_PTRS` bit is clear, so a barrier has nothing to do.
+///
+/// # Safety
+/// `obj_addr` must be the address of a live GC object. Every one carries a
+/// header: a collector's allocation, and equally a host block made while no
+/// collector was installed ([`alloc_with_gc_header`],
+/// [`alloc_zeroed_with_gc_header`]).
+#[inline]
+pub unsafe fn track_young_ptrs_is_clear(obj_addr: usize) -> bool {
+    unsafe { !(*header_of(obj_addr)).has_flag(GcFlags::GCFLAG_TRACK_YOUNG_PTRS) }
+}
+
 /// Per-type GC metadata, mirroring the compile-time constants that
 /// `gct_fv_gc_malloc` closes over:
 ///
@@ -675,6 +688,47 @@ pub unsafe fn dealloc_varsize_with_gc_header(payload: GCREF, payload_size: usize
     unsafe { std::alloc::dealloc((payload as *mut u8).sub(GcHeader::SIZE), layout) };
 }
 
+/// The `[GcHeader | payload]` layout of a host block holding `payload`.
+fn host_block_layout(payload: std::alloc::Layout) -> Option<std::alloc::Layout> {
+    assert!(
+        payload.align() <= GcHeader::SIZE,
+        "a payload aligned past GcHeader::SIZE cannot follow the header at the fixed obj - SIZE offset",
+    );
+    let total = GcHeader::SIZE.checked_add(payload.size())?;
+    std::alloc::Layout::from_size_align(total, GcHeader::SIZE).ok()
+}
+
+/// `malloc(TYPE, flavor='gc', zero=True)` while no collector is installed:
+/// a host block with a zeroed header in front of a zeroed payload.
+///
+/// `init_gc_object` gives every GC object a header, so a barrier tests the
+/// flag word without asking who owns the object. The zero word answers that
+/// test with "nothing to do", as for [`alloc_with_gc_header`]. Returns null
+/// when the size overflows or the allocator refuses.
+pub fn alloc_zeroed_with_gc_header(payload: std::alloc::Layout) -> *mut u8 {
+    let Some(layout) = host_block_layout(payload) else {
+        return std::ptr::null_mut();
+    };
+    // SAFETY: the header makes the size nonzero.
+    let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+    if raw.is_null() {
+        return raw;
+    }
+    // SAFETY: the payload starts `SIZE` bytes into the block.
+    unsafe { raw.add(GcHeader::SIZE) }
+}
+
+/// Free a host block of [`alloc_with_gc_header`] or
+/// [`alloc_zeroed_with_gc_header`]. The payload's drop glue is the caller's.
+///
+/// # Safety
+/// `obj` must be a live payload address from one of the two, and `payload`
+/// the payload's layout.
+pub unsafe fn dealloc_with_gc_header(obj: *mut u8, payload: std::alloc::Layout) {
+    let layout = host_block_layout(payload).expect("dealloc_with_gc_header: invalid layout");
+    unsafe { std::alloc::dealloc(obj.sub(GcHeader::SIZE), layout) };
+}
+
 fn alloc_with_gc_header_flags<T>(value: T, header: GcHeader) -> *mut T {
     const {
         assert!(
@@ -708,6 +762,27 @@ mod tests {
         let hdr = GcHeader::new(42);
         assert_eq!(hdr.type_id(), 42);
         assert_eq!(hdr.flags(), GcFlags::empty());
+    }
+
+    #[test]
+    fn host_blocks_answer_the_barrier_test_from_their_own_header() {
+        let layout = std::alloc::Layout::new::<[u64; 3]>();
+        let obj = alloc_zeroed_with_gc_header(layout);
+        assert!(!obj.is_null());
+        unsafe {
+            assert_eq!(*(obj as *const [u64; 3]), [0; 3]);
+            assert_eq!((*header_of(obj as usize)).tid_and_flags, 0);
+            assert!(track_young_ptrs_is_clear(obj as usize));
+            (*header_of(obj as usize)).set_flag(GcFlags::GCFLAG_TRACK_YOUNG_PTRS);
+            assert!(!track_young_ptrs_is_clear(obj as usize));
+            dealloc_with_gc_header(obj, layout);
+
+            let typed = alloc_with_gc_header(5u32, 0);
+            assert!(track_young_ptrs_is_clear(typed as usize));
+            dealloc_with_gc_header(typed as *mut u8, std::alloc::Layout::new::<u32>());
+        }
+        let too_big = std::alloc::Layout::from_size_align(isize::MAX as usize - 7, 8).unwrap();
+        assert!(alloc_zeroed_with_gc_header(too_big).is_null());
     }
 
     #[test]

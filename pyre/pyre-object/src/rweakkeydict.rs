@@ -124,7 +124,7 @@ fn alloc_raw(tid: u32, bytes: usize) -> crate::gc_hook::GCREF {
     }
     let layout = std::alloc::Layout::from_size_align(bytes, std::mem::align_of::<usize>())
         .expect("weakkeydict layout");
-    let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+    let raw = majit_gc::header::alloc_zeroed_with_gc_header(layout);
     if raw.is_null() {
         std::alloc::handle_alloc_error(layout);
     }
@@ -159,7 +159,7 @@ fn alloc_collecting_or_host(tid: u32, bytes: usize) -> crate::gc_hook::GCREF {
     }
     let layout = std::alloc::Layout::from_size_align(bytes, std::mem::align_of::<usize>())
         .expect("weakkeydict layout");
-    let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+    let raw = majit_gc::header::alloc_zeroed_with_gc_header(layout);
     if raw.is_null() {
         std::alloc::handle_alloc_error(layout);
     }

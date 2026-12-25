@@ -8,14 +8,18 @@ use super::*;
 /// `setfield_gc`.
 ///
 /// `type_write_barrier` and `list_write_barrier` match the leaf.
-/// The store-side barrier matches its full host path
-/// `pyre_object::gc_hook::gc_store_write_barrier`, not the leaf, so a
-/// same-named function elsewhere keeps its call.
+/// The store-side barriers match their full host path
+/// (`pyre_object::gc_hook::gc_store_write_barrier` and its `_if_owned`
+/// form), not the leaf, so a same-named function elsewhere keeps its call.
 fn is_source_write_barrier_name_path(path: &str) -> bool {
     let leaf = path.rsplit("::").next().unwrap_or(path);
     let leaf = leaf.strip_prefix("__majit_call_target_").unwrap_or(leaf);
     matches!(leaf, "type_write_barrier" | "list_write_barrier")
         || is_host_name_path(path, "pyre_object::gc_hook::gc_store_write_barrier")
+        || is_host_name_path(
+            path,
+            "pyre_object::gc_hook::gc_store_write_barrier_if_owned",
+        )
 }
 
 /// Match `path` to a full host spelling. Strip a leading
@@ -1312,7 +1316,8 @@ impl<'a> Lowering<'a> {
     /// `typeobject::type_write_barrier` for `W_TypeObject` fields;
     /// `listobject::list_write_barrier` for `W_ListObject` item-block stores
     /// (`_ll_list_resize_hint_really` `l.items = newitems`);
-    /// `gc_hook::gc_store_write_barrier` for a generic store-side barrier.
+    /// `gc_hook::gc_store_write_barrier` / `gc_store_write_barrier_if_owned`
+    /// for a generic store-side barrier.
     pub(in crate::front::mir) fn is_source_write_barrier_call(&self, reg: &RegularCall) -> bool {
         let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
             return false;

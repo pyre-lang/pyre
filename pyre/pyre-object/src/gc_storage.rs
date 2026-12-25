@@ -8,7 +8,7 @@
 /// Allocate `value` inside a GC-managed, non-moving old-gen box tagged `tid`.
 ///
 /// The box layout is `[GcHeader | T]`, so the returned `*mut T` points at the
-/// payload exactly as [`crate::lltype::malloc_raw`] would. This makes it a
+/// payload exactly as [`crate::lltype::malloc`] would. This makes it a
 /// drop-in replacement at storage-box construction sites. The GC sweep
 /// reclaims the box and runs the registered drop-glue destructor (see
 /// [`storage_box_destructor`]), so the caller must not use `Box::from_raw` for
@@ -24,8 +24,9 @@
 /// [`crate::longobject::alloc_bigint_stable`] and mapdict storage.
 ///
 /// When `tid == 0` or no GC hook is installed (unit tests and pre-init), this
-/// falls back to [`crate::lltype::malloc_raw`]. In that case the caller's
-/// existing manual-free path remains responsible for the allocation.
+/// falls back to [`crate::lltype::malloc`], a host block with a zeroed header.
+/// Nothing sweeps that block; an owner that frees it uses
+/// [`dealloc_host_storage_box`].
 // `specialize:argtype(0)` (`specialize.py` `specialize_argtype`) gives each
 // payload shape its own residual graph. The call stays residual.
 #[majit_macros::specialize_argtype(0)]
@@ -52,7 +53,7 @@ pub fn gc_alloc_storage_box<T: 'static>(value: T, tid: u32) -> *mut T {
             crate::gc_hook::gc_alloc_failed(std::mem::size_of::<T>());
         }
     }
-    crate::lltype::malloc_raw(value)
+    crate::lltype::malloc(value)
 }
 
 /// [`gc_alloc_storage_box`] born young: `malloc_fixed_or_varsize_nonmovable`
@@ -97,7 +98,7 @@ pub fn gc_alloc_young_storage_box<T: 'static>(value: T, tid: u32) -> *mut T {
             crate::gc_hook::gc_alloc_failed(std::mem::size_of::<T>());
         }
     }
-    crate::lltype::malloc_raw(value)
+    crate::lltype::malloc(value)
 }
 
 /// [`gc_alloc_storage_box`] born in the nursery: `malloc_fixedsize`
@@ -108,7 +109,7 @@ pub fn gc_alloc_young_storage_box<T: 'static>(value: T, tid: u32) -> *mut T {
 /// handle a root across a later collecting call and reloads it afterwards.
 /// A nursery-full request may spill old-gen; the barrier after the payload
 /// write covers that placement. Same tid-0 / no-hook
-/// [`crate::lltype::malloc_raw`] fallback and failed-request abort as
+/// [`crate::lltype::malloc`] fallback and failed-request abort as
 /// [`gc_alloc_storage_box`].
 // `specialize:argtype(0)` (`specialize.py` `specialize_argtype`) gives each
 // payload shape its own residual graph, matching [`gc_alloc_storage_box`].
@@ -134,7 +135,7 @@ pub fn gc_alloc_nursery_storage_box<T: 'static>(value: T, tid: u32) -> *mut T {
             crate::gc_hook::gc_alloc_failed(std::mem::size_of::<T>());
         }
     }
-    crate::lltype::malloc_raw(value)
+    crate::lltype::malloc(value)
 }
 
 /// Host fallback matching [`crate::lltype::malloc_raw`] ownership
@@ -150,37 +151,43 @@ pub fn malloc_raw_zeroed<T>() -> *mut T {
     ptr as *mut T
 }
 
-/// Non-generic cold fallback behind [`malloc_raw_zeroed_unless_gc_failed`].
+/// Host fallback for a managed birth that returned null: a zeroed payload
+/// behind a zeroed `GcHeader`. A refused managed request
+/// (`gc_alloc_failed_pending`) is not a licence for the host allocator: it
+/// aborts through `gc_alloc_failed`, like [`gc_alloc_young_storage_box`].
 ///
 /// Kept `dont_look_inside` like [`gc_alloc_young_storage_box`] so
 /// `get_empty_storage` helpers stay blocker-free on their `raw.is_null()`
 /// branch (`dictmultiobject.py` `get_empty_storage` / `rordereddict.py` `ll_newdict`).
 #[majit_macros::dont_look_inside]
 #[inline(never)]
-pub fn malloc_raw_zeroed_unless_gc_failed_bytes(size: usize, align: usize) -> *mut u8 {
+pub fn malloc_zeroed_unless_gc_failed_bytes(size: usize, align: usize) -> *mut u8 {
     if crate::gc_hook::gc_alloc_failed_pending() {
         crate::gc_hook::gc_alloc_failed(size);
     }
-    if size == 0 {
-        return align as *mut u8;
-    }
     let layout = std::alloc::Layout::from_size_align(size, align)
-        .expect("malloc_raw_zeroed_unless_gc_failed_bytes: invalid layout");
-    let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+        .expect("malloc_zeroed_unless_gc_failed_bytes: invalid layout");
+    let ptr = majit_gc::header::alloc_zeroed_with_gc_header(layout);
     if ptr.is_null() {
         std::alloc::handle_alloc_error(layout);
     }
     ptr
 }
 
-/// Host fallback for a managed birth that returned null. A refused
-/// managed request (`gc_alloc_failed_pending`) is not a licence for the
-/// host allocator: it aborts through `gc_alloc_failed`, like
-/// [`gc_alloc_young_storage_box`].
-#[inline(always)]
-pub fn malloc_raw_zeroed_unless_gc_failed<T>() -> *mut T {
-    malloc_raw_zeroed_unless_gc_failed_bytes(std::mem::size_of::<T>(), std::mem::align_of::<T>())
-        as *mut T
+/// Free a host storage box ([`gc_alloc_storage_box`]'s no-collector
+/// fallback), running the payload's drop glue.
+///
+/// # Safety
+/// `storage` must be a live [`crate::lltype::malloc`] result that no
+/// collector owns, and must not be used afterwards.
+pub unsafe fn dealloc_host_storage_box<T>(storage: *mut T) {
+    unsafe {
+        std::ptr::drop_in_place(storage);
+        majit_gc::header::dealloc_with_gc_header(
+            storage as *mut u8,
+            std::alloc::Layout::new::<T>(),
+        );
+    }
 }
 
 /// GC-sweep destructor for a storage box built by
@@ -203,7 +210,6 @@ pub unsafe fn storage_box_destructor<T: 'static>(addr: usize) {
 mod tests {
     use super::*;
     use std::cell::Cell;
-    use std::mem::MaybeUninit;
 
     thread_local! {
         static DROP_COUNT: Cell<usize> = const { Cell::new(0) };
@@ -227,12 +233,45 @@ mod tests {
             assert_eq!((*storage).0, 42);
             storage_box_destructor::<DropProbe>(storage as usize);
 
-            // `tid == 0` guarantees the `malloc_raw` fallback, so reclaim the
+            // `tid == 0` guarantees the host fallback, so reclaim the
             // allocation without running the already-invoked drop glue again.
-            drop(Box::from_raw(storage.cast::<MaybeUninit<DropProbe>>()));
+            majit_gc::header::dealloc_with_gc_header(
+                storage as *mut u8,
+                std::alloc::Layout::new::<DropProbe>(),
+            );
         }
 
         DROP_COUNT.with(|count| assert_eq!(count.get(), 1));
+    }
+
+    #[test]
+    fn host_fallbacks_carry_a_zeroed_header() {
+        DROP_COUNT.with(|count| count.set(0));
+        let header = |p: usize| unsafe { (*majit_gc::header::header_of(p)).tid_and_flags };
+        for birth in [
+            gc_alloc_storage_box::<DropProbe>,
+            gc_alloc_young_storage_box::<DropProbe>,
+            gc_alloc_nursery_storage_box::<DropProbe>,
+        ] {
+            let storage = birth(DropProbe(7), 0);
+            assert_eq!(header(storage as usize), 0);
+            unsafe { dealloc_host_storage_box(storage) };
+        }
+        DROP_COUNT.with(|count| assert_eq!(count.get(), 3));
+
+        for size in [0, 24] {
+            let raw = malloc_zeroed_unless_gc_failed_bytes(size, 8);
+            assert_eq!(header(raw as usize), 0);
+            unsafe {
+                assert!(
+                    std::slice::from_raw_parts(raw, size)
+                        .iter()
+                        .all(|b| *b == 0)
+                );
+                let layout = std::alloc::Layout::from_size_align(size, 8).unwrap();
+                majit_gc::header::dealloc_with_gc_header(raw, layout);
+            }
+        }
     }
 
     #[test]

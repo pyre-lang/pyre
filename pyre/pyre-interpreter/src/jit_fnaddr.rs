@@ -4974,8 +4974,8 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
     );
     p2!(
         &mut entries,
-        "pyre_object::gc_storage::malloc_raw_zeroed_unless_gc_failed_bytes",
-        pyre_object::gc_storage::malloc_raw_zeroed_unless_gc_failed_bytes,
+        "pyre_object::gc_storage::malloc_zeroed_unless_gc_failed_bytes",
+        pyre_object::gc_storage::malloc_zeroed_unless_gc_failed_bytes,
     );
     pa2!(
         &mut entries,

@@ -1388,19 +1388,13 @@ pub fn clear_gc_write_barrier_managed_hook() {
 
 /// Clear-`GCFLAG_TRACK_YOUNG_PTRS` half of `incminimark.py write_barrier`.
 /// Young objects never have the bit, so this is also the nursery skip.
-/// [`try_gc_write_barrier_managed`] callers have a live barrier hook and a
-/// collector-owned object, the same family `do_write_barrier` reads a
-/// header from. The flag is mutable; callers that the codewriter traces
-/// must not inline this (`dont_look_inside` on
-/// [`try_gc_write_barrier_managed`]).
+/// Every object a barrier receives has a header, collector-owned or not
+/// ([`majit_gc::header::track_young_ptrs_is_clear`]). The flag is mutable;
+/// callers that the codewriter traces must not inline this
+/// (`dont_look_inside` on every barrier entry here).
 #[inline]
 fn write_barrier_flag_clear(obj: GCREF) -> bool {
-    let addr = obj as usize;
-    addr.is_multiple_of(majit_gc::header::GcHeader::ALIGN)
-        && unsafe {
-            !(*majit_gc::header::header_of(addr))
-                .has_flag(majit_gc::GcFlags::GCFLAG_TRACK_YOUNG_PTRS)
-        }
+    unsafe { majit_gc::header::track_young_ptrs_is_clear(obj as usize) }
 }
 
 /// Run the active GC write barrier for `obj` when one is installed.
@@ -1409,10 +1403,9 @@ fn write_barrier_flag_clear(obj: GCREF) -> bool {
 /// calls `remember_young_pointer`. Young objects never have that bit, so a
 /// nursery object (`gc_is_nursery_object`) returns without the hook —
 /// the cheap fast exit, and a nursery address is always collector-owned.
-/// Every non-nursery address reaches the installed hook, including a
-/// prebuilt / bootstrap object the collector does not own: those have no
-/// header (or a `registered_external_header`), so this path does not read
-/// one. The hook's `remember_young_pointer` analog enrolls them.
+/// Any other object returns here when its bit is clear
+/// ([`write_barrier_flag_clear`]). A set bit goes to the installed hook,
+/// which looks for the owner before its `remember_young_pointer` analog runs.
 ///
 /// The TRACK bit is mutable. An inlined test in a traced `setfield_gc` /
 /// `setarrayitem_gc` body can fold a clear bit from a young birth and skip
@@ -1436,7 +1429,7 @@ pub extern "C" fn try_gc_write_barrier(obj: GCREF) {
         return;
     }
     if let Some(f) = GC_WRITE_BARRIER_HOOK.get() {
-        if majit_gc::gc_is_nursery_object(obj as usize) {
+        if majit_gc::gc_is_nursery_object(obj as usize) || write_barrier_flag_clear(obj) {
             return;
         }
         f(obj);
@@ -1452,6 +1445,20 @@ pub extern "C" fn try_gc_write_barrier(obj: GCREF) {
 #[inline]
 pub fn gc_store_write_barrier(obj: GCREF) {
     let _ = try_gc_write_barrier(obj);
+}
+
+/// [`gc_store_write_barrier`] of a store into a value that native code may
+/// also hold on its stack.
+///
+/// `framework.py` `transform_generic_set` emits the barrier for GC stores
+/// alone. A stack temporary is not a GC object and has no header to test, so
+/// native execution asks for the owner first. A traced store always names a
+/// GC object: source translation erases this call too, the question with it.
+#[inline]
+pub fn gc_store_write_barrier_if_owned(obj: GCREF) {
+    if try_gc_owns_object(obj) {
+        try_gc_write_barrier(obj);
+    }
 }
 
 /// Write barrier for a store into an object that may belong to the
@@ -1476,10 +1483,10 @@ pub fn try_gc_write_barrier_prebuilt(obj: GCREF) {
 ///
 /// `incminimark.py write_barrier_from_array` tests `GCFLAG_TRACK_YOUNG_PTRS`,
 /// then `remember_young_pointer_from_array2` / `remember_young_pointer`. A
-/// nursery array never has TRACK, so it returns without the hook. A
-/// non-owned array has no GC header, so this falls back to
-/// [`try_gc_write_barrier`] as `remember_young_pointer` enrolls a prebuilt
-/// object. A collector-owned old array keeps the TRACK test and the
+/// nursery array never has TRACK, so it returns without the hook; so does
+/// any array whose bit is clear ([`write_barrier_flag_clear`]). A non-owned
+/// array falls back to [`try_gc_write_barrier`] as `remember_young_pointer`
+/// enrolls a prebuilt object. A collector-owned old array keeps the
 /// forwarded-header `stale_array_abort` before the hook.
 ///
 /// The TRACK bit is mutable. The codewriter traces host `setarrayitem_gc`
@@ -1500,7 +1507,7 @@ pub extern "C" fn try_gc_write_barrier_from_array(obj: GCREF, index: usize) {
     if obj.is_null() {
         return;
     }
-    if majit_gc::gc_is_nursery_object(obj as usize) {
+    if majit_gc::gc_is_nursery_object(obj as usize) || write_barrier_flag_clear(obj) {
         return;
     }
     if !try_gc_owns_object(obj) {
@@ -1854,11 +1861,10 @@ mod tests {
         LAST_WRITE_BARRIER_FROM_ARRAY.with(|cell| cell.set((obj as usize, index)));
     }
 
-    /// Stack stand-in for a collector-owned old array:
-    /// [`try_gc_write_barrier_from_array`] reads `GCFLAG_TRACK_YOUNG_PTRS`
-    /// only after [`try_gc_owns_object`], so a synthetic address such as
-    /// `0x1000` is not a headered object.
-    #[repr(C)]
+    /// Stack stand-in for a headered old object. The alignment keeps the
+    /// payload off a page start, where [`write_barrier_flag_clear`] does not
+    /// read the header.
+    #[repr(C, align(16))]
     struct HeaderedProbe {
         header: majit_gc::header::GcHeader,
         payload: usize,
@@ -1873,6 +1879,11 @@ mod tests {
                 ),
                 payload: 0,
             }
+        }
+
+        fn clear_track_young(&mut self) {
+            self.header
+                .clear_flag(majit_gc::GcFlags::GCFLAG_TRACK_YOUNG_PTRS);
         }
 
         fn gcref(&mut self) -> GCREF {
@@ -2060,7 +2071,8 @@ mod tests {
         let mut probe = HeaderedProbe::with_track_young();
         let obj = probe.gcref();
         OWNED_PROBE_ADDR.store(obj as usize, std::sync::atomic::Ordering::Relaxed);
-        let immortal = 0x2000usize as GCREF;
+        let mut unowned_probe = HeaderedProbe::with_track_young();
+        let unowned = unowned_probe.gcref();
         LAST_WRITE_BARRIER_FROM_ARRAY.with(|cell| cell.set((0, 0)));
         try_gc_write_barrier_from_array(obj, 0);
         assert_eq!(
@@ -2076,11 +2088,11 @@ mod tests {
             LAST_WRITE_BARRIER_FROM_ARRAY.with(|cell| cell.get()),
             (obj as usize, 3)
         );
-        // Pre-hook immortal: not collector-owned, so the array form is not
-        // taken. The plain hook is also unregistered.
+        // Not collector-owned, so the array form is not taken. The plain
+        // hook is also unregistered.
         LAST_WRITE_BARRIER.with(|cell| cell.set(0));
         LAST_WRITE_BARRIER_FROM_ARRAY.with(|cell| cell.set((0, 0)));
-        try_gc_write_barrier_from_array(immortal, 3);
+        try_gc_write_barrier_from_array(unowned, 3);
         assert_eq!(LAST_WRITE_BARRIER.with(|cell| cell.get()), 0);
         assert_eq!(
             LAST_WRITE_BARRIER_FROM_ARRAY.with(|cell| cell.get()),
@@ -2089,10 +2101,22 @@ mod tests {
 
         register_gc_write_barrier_hook(mock_write_barrier);
         LAST_WRITE_BARRIER.with(|cell| cell.set(0));
-        try_gc_write_barrier_from_array(immortal, 3);
+        try_gc_write_barrier_from_array(unowned, 3);
+        assert_eq!(LAST_WRITE_BARRIER.with(|cell| cell.get()), unowned as usize);
+
+        // A clear bit answers before either hook, owned or not.
+        probe.clear_track_young();
+        unowned_probe.clear_track_young();
+        LAST_WRITE_BARRIER.with(|cell| cell.set(0));
+        LAST_WRITE_BARRIER_FROM_ARRAY.with(|cell| cell.set((0, 0)));
+        for clear in [obj, unowned] {
+            try_gc_write_barrier(clear);
+            try_gc_write_barrier_from_array(clear, 3);
+        }
+        assert_eq!(LAST_WRITE_BARRIER.with(|cell| cell.get()), 0);
         assert_eq!(
-            LAST_WRITE_BARRIER.with(|cell| cell.get()),
-            immortal as usize
+            LAST_WRITE_BARRIER_FROM_ARRAY.with(|cell| cell.get()),
+            (0, 0)
         );
 
         clear_gc_write_barrier_from_array_hook();

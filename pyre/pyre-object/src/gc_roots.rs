@@ -194,6 +194,22 @@ impl RootStack {
         top
     }
 
+    /// `incr_stack(n)` (`shadowstack.py`): claim `n` consecutive slots with one
+    /// limit test and return the first.
+    #[inline(always)]
+    fn incr_stack_by(&self, n: usize) -> *mut PyObjectRef {
+        let top = self.top.get();
+        let room = (self.limit.get() as usize - top as usize) / size_of::<PyObjectRef>();
+        if room < n {
+            self.grow((self.capacity() * 2).max(self.len() + n));
+            return self.incr_stack_by(n);
+        }
+        // SAFETY: at least `n` slots lie between `top` and `limit`; before the
+        // first `grow` both are null and `n` is 0.
+        self.top.set(unsafe { top.add(n) });
+        top
+    }
+
     /// `decr_stack` to an absolute depth — the `pop_roots` rewind.
     #[inline(always)]
     fn truncate(&self, len: usize) {
@@ -211,8 +227,8 @@ impl RootStack {
         // arithmetic off `root_stack_top` with no check at all
         // (shadowstack.py:76-88 stores at a compile-time colour offset).
         // A panic path in the release body is a call, which forces a stack
-        // frame onto `normalize_published_slot` and keeps it from inlining
-        // into the pin it belongs to.  Every caller claimed `index` from
+        // frame onto the pins and keeps them from inlining into their
+        // callers.  Every caller claimed `index` from
         // `incr_stack` inside a bracket that is still open.
         debug_assert!(index < self.len(), "shadow-stack index out of range");
         // SAFETY: the claimed index is inside the live buffer.
@@ -307,7 +323,8 @@ fn with_shadow_stack<R>(f: impl FnOnce(&RootStack) -> R) -> R {
     ROOT_STACK.with(f)
 }
 
-/// Normalize one already-published root in place.
+/// The published nursery window, when following a root's nursery forwarding is
+/// not itself a safepoint.
 ///
 /// RPython's caller and callee livevars are one GC-transformed graph, so a
 /// collection between argument marshalling and the callee's root push rewrites
@@ -324,38 +341,19 @@ fn with_shadow_stack<R>(f: impl FnOnce(&RootStack) -> R) -> R {
 /// mutator: it is *published*, which is exactly what lets a foreign root walk
 /// rewrite it in place, the same protocol upstream relies on and the reason
 /// its mutator never asks whether a root has moved.
-#[inline]
-fn normalize_published_slot(stack: &RootStack, index: usize) -> PyObjectRef {
-    if let Some((start, end, tagged)) = majit_gc::published_nursery_window()
-        && !majit_gc::gc_sync::foreign_mutator_seen()
-    {
-        // SAFETY: `slot` bounds-checks `index`, which the caller claimed.
-        return unsafe { normalize_slot_in_window(stack.slot(index), start, end, tagged) };
-    }
-    normalize_published_slot_hooked(stack, index)
+///
+/// `Some` means nothing can collect between claiming a slot and storing to it,
+/// so the pins follow the forwarding first and store the live word once. On
+/// `None` the raw word has to be published before the query.
+#[inline(always)]
+fn safepoint_free_window() -> Option<(usize, usize, bool)> {
+    majit_gc::published_nursery_window().filter(|_| !majit_gc::gc_sync::foreign_mutator_seen())
 }
 
-/// Follow same-thread nursery forwarding for one published slot against a
-/// window the caller already read.
-///
-/// # Safety
-/// `slot` must name a live, writable shadow-stack slot.
+/// The live word for `root` against a window the caller already read.
 #[inline(always)]
-unsafe fn normalize_slot_in_window(
-    slot: *mut PyObjectRef,
-    start: usize,
-    end: usize,
-    tagged: bool,
-) -> PyObjectRef {
-    // SAFETY: the caller owns the slot for the duration of this call.
-    let root = unsafe { *slot };
-    let current = majit_gc::gc_current_object_address_in_window(root as usize, start, end, tagged)
-        as PyObjectRef;
-    if current != root {
-        // SAFETY: same live slot.
-        unsafe { *slot = current };
-    }
-    current
+fn current_in_window(root: PyObjectRef, (start, end, tagged): (usize, usize, bool)) -> PyObjectRef {
+    majit_gc::gc_current_object_address_in_window(root as usize, start, end, tagged) as PyObjectRef
 }
 
 /// Normalize a contiguous run of already-published roots.
@@ -371,9 +369,7 @@ fn normalize_published_run(stack: &RootStack, base: usize, len: usize) -> bool {
     if len == 0 {
         return false;
     }
-    let Some((start, end, tagged)) =
-        majit_gc::published_nursery_window().filter(|_| !majit_gc::gc_sync::foreign_mutator_seen())
-    else {
+    let Some(window) = safepoint_free_window() else {
         let mut moved = false;
         for index in base..base + len {
             // SAFETY: `publish` claimed every index in this range.
@@ -391,14 +387,18 @@ fn normalize_published_run(stack: &RootStack, base: usize, len: usize) -> bool {
         // SAFETY: `offset` is below `len`, which the assertion covers.
         unsafe {
             let slot = first.add(offset);
-            let before = *slot;
-            moved |= normalize_slot_in_window(slot, start, end, tagged) != before;
+            let root = *slot;
+            let current = current_in_window(root, window);
+            if current != root {
+                *slot = current;
+                moved = true;
+            }
         }
     }
     moved
 }
 
-/// [`normalize_published_slot`] through the hook chain — the shape that has to
+/// Normalize one published slot through the hook chain — the shape that has to
 /// answer when no nursery window is published, or when a foreign mutator makes
 /// the query a safepoint.
 fn normalize_published_slot_hooked(stack: &RootStack, index: usize) -> PyObjectRef {
@@ -970,19 +970,32 @@ impl Default for RootedItems {
 pub fn pin_root(root: PyObjectRef) -> PyObjectRef {
     #[cfg(debug_assertions)]
     assert_shadow_stack_not_walking();
-    // Publish the raw value first.  `try_gc_current_object_address` is itself
-    // a GC operation and may wait behind another thread's collection; the
-    // fresh allocation must already be visible to that collector before we
-    // enter the query safepoint.  RPython's push_roots writes the livevar to
-    // the shadow stack before calling the allocation/GC slow path for the
-    // same reason.  One `with_shadow_stack` resolves the thread-local cell
-    // once for both the push and the normalize, matching `RootScope::pin_root`.
     with_shadow_stack(|stack| {
-        let index = stack.len();
-        // SAFETY: `incr_stack` returns the slot it just claimed.
-        unsafe { *stack.incr_stack() = root };
-        normalize_published_slot(stack, index)
+        if let Some(window) = safepoint_free_window() {
+            let slot = stack.incr_stack();
+            let current = current_in_window(root, window);
+            // SAFETY: `incr_stack` returns the slot it just claimed.
+            unsafe { *slot = current };
+            return current;
+        }
+        pin_root_hooked(stack, root)
     })
+}
+
+/// [`pin_root`] when the forwarding query may be a safepoint.
+///
+/// Publish the raw value first.  `gc_current_object_address` is itself a GC
+/// operation and may wait behind another thread's collection; the fresh
+/// allocation must already be visible to that collector before we enter the
+/// query safepoint.  RPython's push_roots writes the livevar to the shadow
+/// stack before calling the allocation/GC slow path for the same reason.
+#[cold]
+#[inline(never)]
+fn pin_root_hooked(stack: &RootStack, root: PyObjectRef) -> PyObjectRef {
+    let index = stack.len();
+    // SAFETY: `incr_stack` returns the slot it just claimed.
+    unsafe { *stack.incr_stack() = root };
+    normalize_published_slot_hooked(stack, index)
 }
 
 /// Pin `root` only when the active collector owns it: a table that may be a
@@ -1069,9 +1082,17 @@ pub fn pin_roots(roots: &[PyObjectRef]) -> usize {
     assert_shadow_stack_not_walking();
     with_shadow_stack(|stack| {
         let base = stack.len();
-        for &root in roots {
-            // SAFETY: `incr_stack` returns the slot it just claimed.
-            unsafe { *stack.incr_stack() = root };
+        let first = stack.incr_stack_by(roots.len());
+        if let Some(window) = safepoint_free_window() {
+            for (offset, &root) in roots.iter().enumerate() {
+                // SAFETY: `incr_stack_by` claimed `roots.len()` slots from `first`.
+                unsafe { *first.add(offset) = current_in_window(root, window) };
+            }
+            return base;
+        }
+        for (offset, &root) in roots.iter().enumerate() {
+            // SAFETY: `incr_stack_by` claimed `roots.len()` slots from `first`.
+            unsafe { *first.add(offset) = root };
         }
         let _ = normalize_published_run(stack, base, roots.len());
         base
@@ -1397,16 +1418,17 @@ pub extern "C" fn copy_object_slice_range_into_vec_jit_abi(
 pub fn shadow_stack_set(index: usize, root: PyObjectRef) {
     #[cfg(debug_assertions)]
     assert_shadow_stack_not_walking();
-    // Publish the raw value first, for the reason [`pin_root`] gives: the
-    // `try_gc_current_object_address` query is itself a GC operation and may
-    // wait behind another thread's collection, so the value must already be
-    // visible to that collector before we enter the query safepoint.
-    // SAFETY: `slot` bounds-checks `index` against the live length.
-    // One cell resolution covers the store and the normalize, matching
-    // [`RootScope::set`].
     with_shadow_stack(|stack| {
-        unsafe { *stack.slot(index) = root };
-        normalize_published_slot(stack, index);
+        let slot = stack.slot(index);
+        if let Some(window) = safepoint_free_window() {
+            // SAFETY: the caller's bracket claimed `index`.
+            unsafe { *slot = current_in_window(root, window) };
+            return;
+        }
+        // Published before the query, for the reason [`pin_root_hooked`] gives.
+        // SAFETY: same live slot.
+        unsafe { *slot = root };
+        normalize_published_slot_hooked(stack, index);
     });
 }
 
@@ -1914,6 +1936,43 @@ mod tests {
             assert_eq!(roots.get(before + 1) as usize, 0x5678);
         }
         assert_eq!(shadow_stack_len(), before);
+    }
+
+    #[test]
+    fn pin_roots_grows_once_for_a_run_longer_than_the_buffer() {
+        let _outer = push_roots();
+        let below = pin_root(dummy(0x1000));
+        let base = shadow_stack_len();
+        // Small words lie in no nursery, so they are stored as they are.
+        let run: Vec<_> = (0..2 * DEFAULT_ROOT_STACK_DEPTH)
+            .map(|i| dummy(2 * i + 1))
+            .collect();
+        {
+            let _roots = push_roots();
+            assert_eq!(pin_roots(&run), base);
+            assert_eq!(shadow_stack_len(), base + run.len());
+            assert!(
+                run.iter()
+                    .enumerate()
+                    .all(|(i, &root)| shadow_stack_get(base + i) == root)
+            );
+        }
+        assert_eq!(shadow_stack_len(), base);
+        assert_eq!(shadow_stack_get(base - 1), below);
+        assert_eq!(pin_roots(&[]), base);
+    }
+
+    #[test]
+    fn an_empty_run_needs_no_root_stack() {
+        std::thread::spawn(|| {
+            assert_eq!(publish_roots(&[]), 0);
+            assert_eq!(pin_roots(&[]), 0);
+            normalize_roots(0, 0);
+            assert_eq!(root_stack_depth(), DEFAULT_ROOT_STACK_DEPTH);
+            assert!(with_shadow_stack(|stack| stack.base.get().is_null()));
+        })
+        .join()
+        .unwrap();
     }
 
     /// `pin_root` appends, the matching `Drop` truncates back to the

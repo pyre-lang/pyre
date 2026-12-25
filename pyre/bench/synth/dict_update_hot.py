@@ -1,5 +1,5 @@
-# pyre-check: max-pypy-ratio=9.8
-# Ubuntu run 33279264115: 3.4-4.9x; the ceiling is twice the slowest,
+# pyre-check: max-pypy-ratio=6.6
+# CI run 51619741174: 2.7x and 3.3x; the ceiling is twice the slowest,
 # rounded up to one decimal place.
 # N/ITERS are sized to prove the opcode compiles and to drive the compiled
 # loop thousands of times, not to race pypy.
