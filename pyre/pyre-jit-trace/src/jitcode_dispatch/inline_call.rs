@@ -22416,16 +22416,14 @@ impl GeneratorResumeVerdict {
 /// Whether this code object's exception table is nothing but the synthetic
 /// entry 3.14 wraps every generator body in.
 ///
-/// `codegen.py` emits one depth-zero, `lasti` entry spanning the whole body
-/// whose handler is the `CALL_INTRINSIC_1 INTRINSIC_STOPITERATION_ERROR` /
-/// `RERAISE` pair, so EVERY generator has a table and the plain
-/// "`exceptiontable` is empty" test the seeded inline uses refuses all of
-/// them.  An entry written for an actual `try` around the body either omits
-/// `lasti` at depth zero or carries a non-zero unwind depth — the same
-/// discriminator `code_yields_inside_try` reads.
+/// `codegen.py` emits one entry spanning the whole body whose handler is the
+/// `CALL_INTRINSIC_1 INTRINSIC_STOPITERATION_ERROR` / `RERAISE` pair, so EVERY
+/// generator has a table and the plain "`exceptiontable` is empty" test the
+/// seeded inline uses refuses all of them. The handler names the entry, the
+/// same discriminator `code_yields_inside_try` reads.
 fn generator_table_is_only_the_stopiteration_wrapper(code: &pyre_interpreter::CodeObject) -> bool {
     pyre_interpreter::pycode::decode_exceptiontable(&code.exceptiontable)
-        .all(|entry| entry.depth == 0 && entry.lasti)
+        .all(|entry| pyre_interpreter::pycode::handler_converts_stopiteration(code, entry.target))
 }
 
 /// What the census reports about one `FOR_ITER` over a generator.
