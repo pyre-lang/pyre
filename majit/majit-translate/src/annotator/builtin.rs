@@ -61,7 +61,6 @@ use super::model::{
 };
 use crate::flowspace::model::ConstValue;
 use crate::translator::rtyper::llannotation::lltype_to_annotation;
-use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
 use crate::translator::rtyper::rclass::OBJECTPTR;
 
 // Registry.
@@ -210,10 +209,6 @@ fn allowed_kwds(qualname: &str) -> &'static [&'static str] {
             "s_add_memory_pressure",
             "s_nonmovable",
         ],
-        // HLStrEntry.compute_result_annotation(self, s_ll_str)
-        "annlowlevel.hlstr" | "annlowlevel.hlunicode" => &["s_ll_str"],
-        // LLStrEntry.compute_result_annotation(self, s_str)
-        "annlowlevel.llstr" | "annlowlevel.llunicode" => &["s_str"],
         _ => &[],
     }
 }
@@ -376,11 +371,6 @@ fn register_builtins() -> HashMap<String, BuiltinAnalyzer> {
         "lltype.malloc",
         crate::translator::rtyper::lltypesystem::lltype::ann_malloc,
     );
-    // `HLStrEntry` / `LLStrEntry` (`annlowlevel.py` `make_string_entries`).
-    analyzer_for(&mut reg, "annlowlevel.hlstr", hlstr);
-    analyzer_for(&mut reg, "annlowlevel.llstr", llstr);
-    analyzer_for(&mut reg, "annlowlevel.hlunicode", hlunicode);
-    analyzer_for(&mut reg, "annlowlevel.llunicode", llunicode);
     analyzer_for(&mut reg, "lltype.typeOf", lltype_type_of);
     // `pyre_object::lltype::malloc[_typed]` — GC allocation intrinsics.
     // Keyed by the qualname the HOST_ENV `pyre_object.lltype` module assigns
@@ -4107,68 +4097,6 @@ fn cast_instance_to_base_ptr(
     Ok(lltype_to_annotation(OBJECTPTR.clone()))
 }
 
-/// `HLStrEntry.compute_result_annotation` (`annlowlevel.py`) for
-/// `hlstr(ll_str)` → `SomeString(can_be_None=True)`. The argument is
-/// ignored, including `s_None`.
-fn hlstr(
-    _bk: &Rc<Bookkeeper>,
-    args_s: &[Option<SomeValue>],
-    kwds: &HashMap<String, Option<SomeValue>>,
-) -> Result<SomeValue, AnnotatorError> {
-    if args_s.len() + kwds.len() != 1 {
-        return Err(AnnotatorError::new("hlstr() takes exactly one argument"));
-    }
-    Ok(SomeValue::String(SomeString::new(true, false)))
-}
-
-/// `LLStrEntry.compute_result_annotation` (`annlowlevel.py`) for
-/// `llstr(s)` → `lltype_to_annotation(Ptr(STR))`. The argument is
-/// ignored, including `s_None`.
-fn llstr(
-    _bk: &Rc<Bookkeeper>,
-    args_s: &[Option<SomeValue>],
-    kwds: &HashMap<String, Option<SomeValue>>,
-) -> Result<SomeValue, AnnotatorError> {
-    if args_s.len() + kwds.len() != 1 {
-        return Err(AnnotatorError::new("llstr() takes exactly one argument"));
-    }
-    Ok(lltype_to_annotation(STRPTR.clone()))
-}
-
-/// `HLStrEntry.compute_result_annotation` (`annlowlevel.py`) for
-/// `hlunicode(ll_s)` → `SomeUnicodeString(can_be_None=True)`.
-fn hlunicode(
-    _bk: &Rc<Bookkeeper>,
-    args_s: &[Option<SomeValue>],
-    kwds: &HashMap<String, Option<SomeValue>>,
-) -> Result<SomeValue, AnnotatorError> {
-    if args_s.len() + kwds.len() != 1 {
-        return Err(AnnotatorError::new(
-            "hlunicode() takes exactly one argument",
-        ));
-    }
-    Ok(SomeValue::UnicodeString(SomeUnicodeString::new(
-        true, false,
-    )))
-}
-
-/// `LLStrEntry.compute_result_annotation` (`annlowlevel.py`) for
-/// `llunicode(u)` → `lltype_to_annotation(Ptr(UNICODE))`.
-fn llunicode(
-    _bk: &Rc<Bookkeeper>,
-    args_s: &[Option<SomeValue>],
-    kwds: &HashMap<String, Option<SomeValue>>,
-) -> Result<SomeValue, AnnotatorError> {
-    use crate::translator::rtyper::lltypesystem::rstr::UNICODEPTR;
-
-    if args_s.len() + kwds.len() != 1 {
-        return Err(AnnotatorError::new(
-            "llunicode() takes exactly one argument",
-        ));
-    }
-    Ok(lltype_to_annotation(UNICODEPTR.clone()))
-}
-
 /// Analyzer for `pyre_object::lltype::malloc[_typed]::<T>(value: T) -> *mut T`
 /// — the GC allocation intrinsics (`lltype.malloc(STRUCT, flavor='gc')`
 /// parity). Registered as builtins so their allocator implementations are
@@ -4801,25 +4729,6 @@ mod tests {
     }
 
     #[test]
-    fn llstr_analyzer_returns_strptr() {
-        let s = SomeValue::String(SomeString::new(true, false));
-        let out = super::llstr(&bk(), &[Some(s)], &HashMap::new())
-            .expect("LLStrEntry.compute_result_annotation of SomeString");
-        assert_eq!(
-            out,
-            lltype_to_annotation(STRPTR.clone()),
-            "llstr(SomeString) annotates as SomePtr(STRPTR)"
-        );
-        let out = super::llstr(&bk(), &[Some(s_none())], &HashMap::new())
-            .expect("LLStrEntry.compute_result_annotation of s_None");
-        assert_eq!(
-            out,
-            lltype_to_annotation(STRPTR.clone()),
-            "llstr(s_None) annotates as SomePtr(STRPTR)"
-        );
-    }
-
-    #[test]
     fn rbuiltin_cast_instance_to_base_ptr_analyzer_accepts_s_none() {
         let out = super::cast_instance_to_base_ptr(&bk(), &[Some(s_none())], &HashMap::new())
             .expect("compute_result_annotation ignores s_object, including s_None");
@@ -4830,93 +4739,11 @@ mod tests {
     }
 
     #[test]
-    fn hlstr_annotates_as_nullable_somestring() {
-        use crate::annotator::model::SomeObjectTrait;
-        let out = super::hlstr(&bk(), &[Some(s_none())], &HashMap::new())
-            .expect("HLStrEntry.compute_result_annotation ignores the argument");
-        let SomeValue::String(s) = &out else {
-            panic!("hlstr annotates as SomeString, got {out:?}");
-        };
-        assert!(
-            s.can_be_none(),
-            "hlstr is SomeString(can_be_None=True), got {s:?}"
-        );
-        assert!(!s.inner.no_nul);
-    }
-
-    #[test]
     fn cast_instance_to_base_ptr_annotates_unannotated_slot_as_objectptr() {
         use crate::translator::rtyper::llannotation::lltype_to_annotation;
         let out = super::cast_instance_to_base_ptr(&bk(), &[None], &HashMap::new())
             .expect("CastObjectToPtrEntry.compute_result_annotation ignores the instance");
         assert_eq!(out, lltype_to_annotation(OBJECTPTR.clone()));
-    }
-
-    #[test]
-    fn hlstr_annotates_unannotated_slot_as_nullable_somestring() {
-        use crate::annotator::model::SomeObjectTrait;
-        let out = super::hlstr(&bk(), &[None], &HashMap::new())
-            .expect("HLStrEntry.compute_result_annotation ignores the argument");
-        let SomeValue::String(s) = &out else {
-            panic!("hlstr annotates as SomeString, got {out:?}");
-        };
-        assert!(
-            s.can_be_none(),
-            "hlstr is SomeString(can_be_None=True), got {s:?}"
-        );
-        assert!(!s.inner.no_nul);
-    }
-
-    #[test]
-    fn llstr_annotates_as_strptr() {
-        use crate::translator::rtyper::llannotation::lltype_to_annotation;
-        use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
-        let out = super::llstr(
-            &bk(),
-            &[Some(SomeValue::String(SomeString::new(false, false)))],
-            &HashMap::new(),
-        )
-        .expect("LLStrEntry.compute_result_annotation ignores the argument");
-        assert_eq!(
-            out,
-            lltype_to_annotation(STRPTR.clone()),
-            "llstr annotates as lltype_to_annotation(STRPTR)"
-        );
-    }
-
-    /// `SomeBuiltin.call` binds a keyword to the `s_`-prefixed parameter of
-    /// the analyser.
-    #[test]
-    fn string_conversions_take_their_argument_by_keyword() {
-        let call = |name: &str, args_s: &[Option<SomeValue>], kwds: &[&str]| {
-            let kwds = kwds.iter().map(|k| (k.to_string(), Some(s_none())));
-            super::call_builtin(Some(&bk()), name, args_s, &kwds.collect())
-        };
-        for (name, param) in [
-            ("annlowlevel.hlstr", "s_ll_str"),
-            ("annlowlevel.hlunicode", "s_ll_str"),
-            ("annlowlevel.llstr", "s_str"),
-            ("annlowlevel.llunicode", "s_str"),
-        ] {
-            let by_position = call(name, &[Some(s_none())], &[]).unwrap();
-            assert_eq!(call(name, &[], &[param]).unwrap(), by_position, "{name}");
-            assert!(call(name, &[], &["s_x"]).is_err(), "{name}");
-            assert!(call(name, &[Some(s_none())], &[param]).is_err(), "{name}");
-            assert!(call(name, &[], &[]).is_err(), "{name}");
-        }
-    }
-
-    #[test]
-    fn llstr_annotates_unannotated_slot_as_strptr() {
-        use crate::translator::rtyper::llannotation::lltype_to_annotation;
-        use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
-        let out = super::llstr(&bk(), &[None], &HashMap::new())
-            .expect("LLStrEntry.compute_result_annotation ignores the argument");
-        assert_eq!(
-            out,
-            lltype_to_annotation(STRPTR.clone()),
-            "llstr annotates as lltype_to_annotation(STRPTR)"
-        );
     }
 
     /// `Option<fn>`'s null and a `fn` field read are one `SomePtr`.
@@ -6313,8 +6140,6 @@ mod tests {
         assert!(is_registered("rpython.rlib.objectmodel.hlinvoke"));
         assert!(is_registered("rffi.cast"));
         assert!(is_registered("annlowlevel.cast_instance_to_base_ptr"));
-        assert!(is_registered("annlowlevel.hlstr"));
-        assert!(is_registered("annlowlevel.llstr"));
         assert!(is_registered("weakref.ref"));
         assert!(is_registered("pdb.set_trace"));
         assert!(is_registered("std.alloc.alloc"));

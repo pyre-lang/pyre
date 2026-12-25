@@ -313,12 +313,13 @@ impl SourceModule {
         self.module.module_dict().expect("a module")
     }
 
-    /// Execute `def name(...)`; `decorate` sets the function's attributes.
+    /// Execute `def name(...)`; `decorate` sets the function's attributes. A
+    /// repeated definition rebinds the name, so the last one counts.
     pub fn def(&self, name: &str, decorate: impl FnOnce(&mut GraphFunc)) -> HostObject {
         let (code, defaults) = self
             .defs
             .iter()
-            .find(|(code, _)| code.co_name == name)
+            .rfind(|(code, _)| code.co_name == name)
             .unwrap_or_else(|| panic!("{}: no `def {name}`", self.filename))
             .clone();
         let globals = Constant::new(ConstValue::ModuleDict(self.globals().clone()));
@@ -348,6 +349,16 @@ impl SourceModule {
 mod tests {
     use super::*;
     use crate::flowspace::model::{ConstValue, Constant};
+
+    #[test]
+    fn the_last_of_repeated_definitions_counts() {
+        let source = "def f(a):\n    return a\ndef f(a, b=2):\n    return b\n";
+        let f = SourceModule::new("m", "m.py", source).def("f", |_| ());
+        assert_eq!(
+            f.user_function().expect("f is a function").defaults.len(),
+            1
+        );
+    }
 
     #[test]
     fn source_functions_share_the_module_dict_and_keep_their_defaults() {

@@ -406,12 +406,6 @@ fn install_default_typers(map: &mut HashMap<HostObject, BuiltinTyperFn>) {
             "cast_instance_to_base_ptr",
             rtype_cast_instance_to_base_ptr,
         ),
-        // `HLStrEntry.specialize_call` / `LLStrEntry.specialize_call`
-        // (`annlowlevel.py` `make_string_entries`).
-        ("rpython.rtyper.annlowlevel", "hlstr", rtype_hlstr),
-        ("rpython.rtyper.annlowlevel", "llstr", rtype_llstr),
-        ("rpython.rtyper.annlowlevel", "hlunicode", rtype_hlstr),
-        ("rpython.rtyper.annlowlevel", "llunicode", rtype_llunicode),
         // rbuiltin.py:471-477
         (
             "rpython.rtyper.lltypesystem.lltype",
@@ -3902,7 +3896,7 @@ pub fn rtype_llstr(hop: &HighLevelOp, kwds_i: &HashMap<String, usize>) -> RTypeR
 
 /// `LLStrEntry.specialize_call` (`annlowlevel.py`) of `llunicode`, which
 /// reads its argument through `unicode_repr`.
-fn rtype_llunicode(hop: &HighLevelOp, kwds_i: &HashMap<String, usize>) -> RTypeResult {
+pub fn rtype_llunicode(hop: &HighLevelOp, kwds_i: &HashMap<String, usize>) -> RTypeResult {
     takes_only_hop("specialize_call", kwds_i)?;
     rtype_llstr_entry(
         hop,
@@ -8204,22 +8198,6 @@ pub(crate) mod tests {
             "Ptr operands must convert to Address, missing cast_ptr_to_adr in {names:?}"
         );
         assert_eq!(result.concretetype(), Some(LowLevelType::Void));
-    }
-
-    #[test]
-    fn install_default_typers_registers_hlstr_llstr_from_annlowlevel_module() {
-        let module = HOST_ENV
-            .import_module("rpython.rtyper.annlowlevel")
-            .expect("HOST_ENV missing rpython.rtyper.annlowlevel");
-        for attr in ["hlstr", "llstr"] {
-            let host = module
-                .module_get(attr)
-                .unwrap_or_else(|| panic!("HOST_ENV missing annlowlevel.{attr}"));
-            assert!(
-                lookup_typer(&host).is_some(),
-                "BUILTIN_TYPER missing entry for `annlowlevel.{attr}`"
-            );
-        }
     }
 
     #[test]

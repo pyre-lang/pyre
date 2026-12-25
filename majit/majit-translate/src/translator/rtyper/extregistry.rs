@@ -49,6 +49,7 @@ use crate::rlib::rawrefcount::{
 
 use crate::rlib::rstring::builder_entry_compute_result_annotation;
 
+use super::annlowlevel::{HLStrEntry, LLStrEntry, StringEntryDirection, StringEntryHelper};
 use super::error::TyperError;
 use super::lltypesystem::lltype;
 use super::rbuiltin::BuiltinTyperFn;
@@ -178,6 +179,18 @@ pub enum ExtRegistryEntry {
     StringBuilder {
         instance: HostObject,
         use_unicode: bool,
+    },
+    /// Upstream `rpython/rtyper/annlowlevel.py` `HLStrEntry` of
+    /// `make_string_entries`. `instance` is the function (`_about_`).
+    HLStr {
+        instance: HostObject,
+        entry: HLStrEntry,
+    },
+    /// Upstream `rpython/rtyper/annlowlevel.py` `LLStrEntry` of
+    /// `make_string_entries`. `instance` is the function (`_about_`).
+    LLStr {
+        instance: HostObject,
+        entry: LLStrEntry,
     },
     /// Upstream `rpython/rlib/nonconst.py EntryNonConstant`:
     ///
@@ -459,6 +472,12 @@ pub enum ExtRegistryEntryKey {
     StringBuilder {
         instance_identity: usize,
     },
+    HLStr {
+        instance_identity: usize,
+    },
+    LLStr {
+        instance_identity: usize,
+    },
     /// Singleton key for the `we_are_jitted` `_about_` entry
     /// (rlib/jit.py). No per-instance identity — the variant tag
     /// alone supplies `self.__class__` and there is no `self.instance`.
@@ -549,6 +568,12 @@ impl ExtRegistryEntry {
                     instance_identity: instance.identity_id(),
                 }
             }
+            ExtRegistryEntry::HLStr { instance, .. } => ExtRegistryEntryKey::HLStr {
+                instance_identity: instance.identity_id(),
+            },
+            ExtRegistryEntry::LLStr { instance, .. } => ExtRegistryEntryKey::LLStr {
+                instance_identity: instance.identity_id(),
+            },
             ExtRegistryEntry::WeAreJitted => ExtRegistryEntryKey::WeAreJitted,
             ExtRegistryEntry::ConditionalCall { is_value } => {
                 ExtRegistryEntryKey::ConditionalCall {
@@ -693,6 +718,22 @@ impl ExtRegistryEntry {
                     None,
                     Some(instance.simple_name().to_string()),
                 );
+                result.base.const_box = Some(crate::flowspace::model::Constant::new(
+                    ConstValue::HostObject(instance.clone()),
+                ));
+                Ok(SomeValue::Builtin(result))
+            }
+            // `HLStrEntry` / `LLStrEntry` inherit `compute_annotation`. The
+            // `str` and the `unicode` function have one `__name__`, so the
+            // analyser is told apart by its entry.
+            ExtRegistryEntry::HLStr { instance, .. } | ExtRegistryEntry::LLStr { instance, .. } => {
+                let analyser_name = match self {
+                    ExtRegistryEntry::HLStr { entry, .. } => format!("{entry:?}"),
+                    ExtRegistryEntry::LLStr { entry, .. } => format!("{entry:?}"),
+                    _ => unreachable!(),
+                };
+                let methodname = Some(instance.simple_name().to_string());
+                let mut result = SomeBuiltin::new(analyser_name, None, methodname);
                 result.base.const_box = Some(crate::flowspace::model::Constant::new(
                     ConstValue::HostObject(instance.clone()),
                 ));
@@ -975,6 +1016,14 @@ impl ExtRegistryEntry {
             ExtRegistryEntry::StringBuilder { use_unicode, .. } => {
                 builder_entry_compute_result_annotation(*use_unicode, args_s, kwds_s)
             }
+            ExtRegistryEntry::HLStr { entry, .. } => {
+                let [s_ll_str] = bind_args(["s_ll_str"], args_s, kwds_s)?;
+                Ok(entry.compute_result_annotation(s_ll_str))
+            }
+            ExtRegistryEntry::LLStr { entry, .. } => {
+                let [s_str] = bind_args(["s_str"], args_s, kwds_s)?;
+                Ok(entry.compute_result_annotation(s_str))
+            }
             ExtRegistryEntry::WeAreJitted => self.compute_annotation(),
             // `Float2LongLongEntry` / `LongLong2FloatEntry`
             // (`rlib/longlong2float.py`).
@@ -1200,6 +1249,8 @@ impl ExtRegistryEntry {
             ExtRegistryEntry::StringBuilder { .. } => {
                 Ok(super::rbuiltin::rtype_builder_entry as BuiltinTyperFn)
             }
+            ExtRegistryEntry::HLStr { entry, .. } => Ok(entry.specialize_call()),
+            ExtRegistryEntry::LLStr { entry, .. } => Ok(entry.specialize_call()),
             ExtRegistryEntry::GcRawrefcountFromObj => {
                 Ok(from_obj_specialize_call as BuiltinTyperFn)
             }
@@ -1500,6 +1551,23 @@ pub(crate) fn register_string_builder(host: HostObject, use_unicode: bool) {
         },
     )
     .expect("the builder class is registered once");
+}
+
+/// Register the function `hl` or `ll` of `make_string_entries`
+/// (`annlowlevel.py`) as the `_about_` of its entry.
+pub(crate) fn register_string_entry(host: HostObject, helper: StringEntryHelper) {
+    let instance = host.clone();
+    let entry = match helper.direction {
+        StringEntryDirection::Hl => ExtRegistryEntry::HLStr {
+            instance,
+            entry: HLStrEntry { helper },
+        },
+        StringEntryDirection::Ll => ExtRegistryEntry::LLStr {
+            instance,
+            entry: LLStrEntry { helper },
+        },
+    };
+    register_host_value(host, entry).expect("the function is registered once");
 }
 
 /// Register `rarithmetic.r_uint` as an `ExtRegistryEntry::ForType`

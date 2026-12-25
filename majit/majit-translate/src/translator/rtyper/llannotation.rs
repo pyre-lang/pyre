@@ -2553,7 +2553,7 @@ mod tests {
         let s_ll = crate::translator::rtyper::annlowlevel::LLStrEntry {
             helper: crate::translator::rtyper::annlowlevel::llstr,
         }
-        .compute_result_annotation(&nullable);
+        .compute_result_annotation(&Some(nullable));
         let SomeValue::Ptr(p) = &s_ll else {
             panic!("llstr annotates as SomePtr(Ptr(STR)), got {s_ll:?}");
         };

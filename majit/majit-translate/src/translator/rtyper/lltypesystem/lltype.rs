@@ -1657,6 +1657,211 @@ pub enum ArrayContainer {
     FixedSizeArray(FixedSizeArray),
 }
 
+/// `repr` of a one-character string: `quote` is `'`, or `"` around a `'`.
+fn repr_char(prefix: &str, code: u32) -> String {
+    let quote = if code == u32::from('\'') { '"' } else { '\'' };
+    let body = match code {
+        0x09 => "\\t".to_string(),
+        0x0a => "\\n".to_string(),
+        0x0d => "\\r".to_string(),
+        0x5c => "\\\\".to_string(),
+        0x20..=0x7e => char::from_u32(code).unwrap().to_string(),
+        0..=0xff => format!("\\x{code:02x}"),
+        0x100..=0xffff => format!("\\u{code:04x}"),
+        _ => format!("\\U{code:08x}"),
+    };
+    format!("{prefix}{quote}{body}{quote}")
+}
+
+/// `repr` of a float: the shortest digits, and a signed exponent of at least
+/// two digits.
+fn repr_float(value: f64) -> String {
+    if value.is_nan() {
+        return "nan".to_string();
+    }
+    let digits = format!("{value:?}");
+    match digits.split_once('e') {
+        Some((mantissa, exponent)) => {
+            let exponent: i32 = exponent.parse().expect("an exponent");
+            let sign = if exponent < 0 { '-' } else { '+' };
+            format!("{mantissa}e{sign}{:02}", exponent.abs())
+        }
+        None => digits,
+    }
+}
+
+impl LowLevelValue {
+    /// `repr(value)` of a container cell.
+    fn _repr(&self) -> String {
+        match self {
+            LowLevelValue::Void => "None".to_string(),
+            LowLevelValue::Signed(n) => n.to_string(),
+            // `base_int` is a `long`.
+            LowLevelValue::Unsigned(n) => format!("{n}L"),
+            LowLevelValue::SignedLongLongLong(n) => format!("{n}L"),
+            LowLevelValue::UnsignedLongLongLong(n) => format!("{n}L"),
+            LowLevelValue::Number(_, n) => format!("{n}L"),
+            LowLevelValue::Bool(true) => "True".to_string(),
+            LowLevelValue::Bool(false) => "False".to_string(),
+            LowLevelValue::Float(bits) => repr_float(f64::from_bits(*bits)),
+            LowLevelValue::SingleFloat(bits) => {
+                format!(
+                    "r_singlefloat({})",
+                    repr_float(f32::from_bits(*bits).into())
+                )
+            }
+            LowLevelValue::LongFloat(bits) => {
+                format!("r_longfloat({})", repr_float(f64::from_bits(*bits)))
+            }
+            LowLevelValue::Char(c) => repr_char("", (*c).into()),
+            LowLevelValue::UniChar(code) => repr_char("u", *code),
+            LowLevelValue::Uninitialized(cell) => {
+                format!("<Uninitialized <{}>>", cell.TYPE.short_name())
+            }
+            LowLevelValue::Struct(obj) => format!("<{obj}>"),
+            LowLevelValue::Array(obj) => format!("<{obj}>"),
+            LowLevelValue::Opaque(obj) => format!("<{obj}>"),
+            LowLevelValue::Ptr(ptr) => format!("<{ptr}>"),
+            LowLevelValue::Address(_address::Null) => "<fakeaddr NULL>".to_string(),
+            LowLevelValue::Address(_address::Fake(ptr)) => format!("<fakeaddr {ptr}>"),
+            LowLevelValue::Address(_address::IntCast(n)) => format!("<fakeaddr {n}>"),
+            LowLevelValue::InteriorPtr(ptr) => format!("{ptr:?}"),
+        }
+    }
+}
+
+/// The shared shape of `_struct._str_fields` and `_array.__str__`: past
+/// `max` items, the first `head` and the last `tail` around a `(...)`.
+fn str_items<T>(
+    items: &[T],
+    (max, head, tail): (usize, usize, usize),
+    item: impl Fn(&T) -> String,
+) -> String {
+    let shown: Vec<String> = if items.len() > max {
+        let (first, last) = (&items[..head], &items[items.len() - tail..]);
+        let skipped = std::iter::once("(...)".to_string());
+        let first = first.iter().map(&item);
+        first.chain(skipped).chain(last.iter().map(&item)).collect()
+    } else {
+        items.iter().map(&item).collect()
+    };
+    shown.join(", ")
+}
+
+/// `_struct._str_fields`: a field that is no primitive is `...`.
+fn str_fields(fields: &[(String, LowLevelValue)], is_primitive: impl Fn(&str) -> bool) -> String {
+    str_items(fields, (10, 5, 1), |(name, value)| {
+        let value = if is_primitive(name) {
+            value._repr()
+        } else {
+            "...".to_string()
+        };
+        format!("{name}={value}")
+    })
+}
+
+impl _struct {
+    fn _str_fields(&self) -> String {
+        let fields = self._fields.lock().clone();
+        str_fields(&fields, |name| {
+            self.TYPE._flds.get(name).is_some_and(|T| T.is_primitive())
+        })
+    }
+}
+
+/// `_struct.__str__`.
+impl fmt::Display for _struct {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "struct {} {{ {} }}", self.TYPE._name, self._str_fields())
+    }
+}
+
+/// `_array.__str__`, and `_struct.__str__` of a `_fixedsizearray`.
+impl fmt::Display for _array {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let items = self.items.lock().clone();
+        let array_t = match &self.TYPE {
+            ArrayContainer::Array(array_t) => array_t,
+            ArrayContainer::FixedSizeArray(array_t) => {
+                let named = |(i, value)| (format!("item{i}"), value);
+                let fields: Vec<_> = items.into_iter().enumerate().map(named).collect();
+                let fields = str_fields(&fields, |_| array_t.OF.is_primitive());
+                return write!(f, "struct array{} {{ {fields} }}", array_t.length);
+            }
+        };
+        let items = str_items(&items, (20, 12, 5), |item| match item {
+            LowLevelValue::Uninitialized(_) => "#".to_string(),
+            // `Array(*fields)` names its `_anonym_struct` so.
+            LowLevelValue::Struct(item) if item.TYPE._name == "<arrayitem>" => {
+                format!("{{{}}}", item._str_fields())
+            }
+            LowLevelValue::Struct(item) => {
+                format!("{} {{{}}}", item.TYPE._name, item._str_fields())
+            }
+            item => item._repr(),
+        });
+        write!(f, "array [ {items} ]")
+    }
+}
+
+/// `_opaque.__str__`: `OpaqueType.__name__` is the tag.
+impl fmt::Display for _opaque {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = self._name.as_deref().unwrap_or("?");
+        write!(f, "{} {name}", self.TYPE.tag)
+    }
+}
+
+/// `str` of the containers. An interior view, a weak reference and a tagged
+/// integer keep their debug form.
+impl fmt::Display for _ptr_obj {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            _ptr_obj::Struct(obj) => obj.fmt(f),
+            _ptr_obj::Array(obj) => obj.fmt(f),
+            _ptr_obj::Opaque(obj) => obj.fmt(f),
+            _ptr_obj::Func(func) => write!(f, "fn {}", func._name),
+            _ptr_obj::Wref(_)
+            | _ptr_obj::Subarray(_)
+            | _ptr_obj::ArrayLenRef(_)
+            | _ptr_obj::EndMarker(_)
+            | _ptr_obj::IntCast(_) => write!(f, "{self:?}"),
+        }
+    }
+}
+
+/// `_ptr.__str__`. A dead pointer shows the short name of its type.
+impl fmt::Display for _ptr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let obj = match self._resolved_ptr()._obj0 {
+            PtrObj::Null => return f.write_str("* None"),
+            PtrObj::Delayed(_) => return f.write_str("* delayed!"),
+            PtrObj::Strong(obj) => Some(obj),
+            PtrObj::Weak(obj) => obj.upgrade(),
+        };
+        match obj.filter(|obj| !obj._was_freed()) {
+            Some(obj) => write!(f, "* {obj}"),
+            None => write!(f, "* DEAD {}", self._TYPE._to_short_name()),
+        }
+    }
+}
+
+/// `id(obj)` of a container `malloc` returned.
+impl leakfinder::Tracked for _ptr_obj {
+    fn id(&self) -> usize {
+        match self {
+            _ptr_obj::Struct(s) => s.identity(),
+            _ptr_obj::Array(a) => a.identity(),
+            _ptr_obj::Opaque(o) => o.identity(),
+            other => panic!("{other:?} is not a malloc'ed container"),
+        }
+    }
+
+    fn eq_object(&self, other: &dyn leakfinder::Tracked) -> bool {
+        (other as &dyn std::any::Any).downcast_ref::<Self>() == Some(self)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum _ptr_obj {
     Func(_func),
@@ -3934,7 +4139,11 @@ impl _ptr {
                 Ok(Some(_ptr_obj::Opaque(*obj))),
                 self._solid,
             ))),
-            other => other,
+            other => {
+                // `T = typeOf(val)` fails for an uninitialized value.
+                typeOf_value(&other);
+                other
+            }
         }
     }
 
@@ -7239,11 +7448,24 @@ pub fn malloc(
     flavor: MallocFlavor,
     immortal: bool,
 ) -> Result<_ptr, String> {
-    malloc_with_kwds(T, n, flavor, immortal, false, true)
+    _malloc(T, n, flavor, immortal, false, true)
 }
 
 /// [`malloc`] with its `zero` and `track_allocation` keywords.
 pub fn malloc_with_kwds(
+    T: LowLevelType,
+    n: Option<usize>,
+    flavor: MallocFlavor,
+    immortal: bool,
+    zero: bool,
+    track_allocation: bool,
+) -> Result<_ptr, String> {
+    _malloc(T, n, flavor, immortal, zero, track_allocation)
+}
+
+/// The body shared by [`malloc`] and [`malloc_with_kwds`].
+#[inline(never)]
+fn _malloc(
     T: LowLevelType,
     n: Option<usize>,
     flavor: MallocFlavor,
@@ -7305,7 +7527,10 @@ pub fn malloc_with_kwds(
         ));
     }
     if flavor == MallocFlavor::Raw && !immortal && track_allocation {
-        leakfinder::remember_malloc(&o);
+        // Depth 1 is this function. A call from `malloc` may be a tail call,
+        // which leaves no frame, so depth 2 is the first that never skips the
+        // caller of `malloc`.
+        leakfinder::remember_malloc(&o, 2);
     }
     let solid = immortal || flavor == MallocFlavor::Raw;
     let ptr_t = Ptr::from_container_type(T)?;
@@ -7917,15 +8142,16 @@ mod tests {
             ))
         };
         let (remembered, other) = (hidden(&leaked), hidden(&leaked));
-        leakfinder::remember_malloc(&remembered);
+        leakfinder::remember_malloc(&remembered, 1);
         leakfinder::remember_free(&other).unwrap();
         assert!(leakfinder::remember_free(&other).is_err());
-        assert!(leakfinder::stop_tracking_allocations(true, prev).is_ok());
+        assert!(leakfinder::stop_tracking_allocations(true, prev, leakfinder::gc_collect).is_ok());
 
-        let mismatch = leakfinder::stop_tracking_allocations(true, None).unwrap_err();
+        let mismatch =
+            leakfinder::stop_tracking_allocations(true, None, leakfinder::gc_collect).unwrap_err();
         assert_eq!(mismatch.0.len(), 1);
         let (_, traceback) = &mismatch.0[0];
-        assert!(!traceback.contains("::lltype::malloc"), "{traceback}");
+        assert!(!traceback.contains("remember_malloc"), "{traceback}");
         assert!(traceback.lines().count() > 8, "{traceback}");
         let report = mismatch.to_string();
         let shown = report
@@ -7933,7 +8159,116 @@ mod tests {
             .expect("a shortened traceback")
             .1;
         assert_eq!(shown.lines().count(), 6 + 1, "{report}");
+        assert!(report.starts_with("{\n\narray [ # ]:\n"), "{report}");
         free(&leaked, "raw", true).unwrap();
+
+        // Any object is tracked by identity. `framedepth` selects the first
+        // frame of the traceback.
+        #[inline(never)]
+        fn remember_at(x: &Arc<i64>, framedepth: usize) {
+            leakfinder::remember_malloc(x, framedepth);
+            // Not a tail call: the frame stays.
+            std::hint::black_box(x);
+        }
+        let start = leakfinder::start_tracking_allocations;
+        let x = Arc::new(1234);
+        for (framedepth, shown) in [(1, true), (2, false)] {
+            assert!(start().is_none());
+            remember_at(&x, framedepth);
+            let allocated =
+                leakfinder::stop_tracking_allocations(false, None, leakfinder::gc_collect).unwrap();
+            assert_eq!(allocated.len(), 1);
+            let (_, traceback) = &allocated[&Arc::as_ptr(&x).addr()];
+            assert_eq!(traceback.contains("remember_at"), shown, "{traceback}");
+            assert!(traceback.contains("raw_malloc_is_tracked"), "{traceback}");
+        }
+        // `do_collection` runs until nothing is left, at most five times.
+        for (freed_at, calls) in [(3, 3), (9, 5)] {
+            assert!(start().is_none());
+            remember_at(&x, 1);
+            let mut seen = 0;
+            let result = leakfinder::stop_tracking_allocations(true, None, || {
+                seen += 1;
+                if seen == freed_at {
+                    leakfinder::remember_free(&x).unwrap();
+                }
+            });
+            assert_eq!((seen, result.is_ok()), (calls, freed_at == calls));
+        }
+    }
+
+    /// `__str__` of the containers, which a leak report shows.
+    #[test]
+    fn containers_have_their_string_form() {
+        let array = |OF: LowLevelType, n: usize, values: &[LowLevelValue]| {
+            let T = LowLevelType::Array(Box::new(Array::new(OF)));
+            let mut a = malloc(T, Some(n), MallocFlavor::Raw, false).unwrap();
+            for (i, value) in values.iter().enumerate() {
+                a.setitem(i, value.clone()).unwrap();
+            }
+            a
+        };
+        let signed: Vec<_> = (0..21).map(LowLevelValue::Signed).collect();
+        let a = array(LowLevelType::Signed, 3, &signed[..2]);
+        assert_eq!(a._obj().unwrap().to_string(), "array [ 0, 1, # ]");
+        assert_eq!(a.to_string(), "* array [ 0, 1, # ]");
+        let long = array(LowLevelType::Signed, 21, &signed);
+        assert_eq!(
+            long.to_string(),
+            "* array [ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, (...), 16, 17, 18, 19, 20 ]"
+        );
+        let chars = ['a', '\'', '\n', '\\', '\u{e9}'].map(LowLevelValue::Char);
+        assert_eq!(
+            array(LowLevelType::Char, 5, &chars).to_string(),
+            r#"* array [ 'a', "'", '\n', '\\', '\xe9' ]"#
+        );
+        let unichars = [0x61, 0xd800, 0x1f600].map(LowLevelValue::UniChar);
+        assert_eq!(
+            array(LowLevelType::UniChar, 3, &unichars).to_string(),
+            r"* array [ u'a', u'\ud800', u'\U0001f600' ]"
+        );
+        let floats = [1.0, 0.1, 1e16, 1e-7].map(|x: f64| LowLevelValue::Float(x.to_bits()));
+        assert_eq!(
+            array(LowLevelType::Float, 4, &floats).to_string(),
+            "* array [ 1.0, 0.1, 1e+16, 1e-07 ]"
+        );
+        let unsigned = [LowLevelValue::Unsigned(7)];
+        assert_eq!(
+            array(LowLevelType::Unsigned, 1, &unsigned).to_string(),
+            "* array [ 7L ]"
+        );
+
+        let ptr_a = LowLevelType::Ptr(Box::new(a._TYPE.clone()));
+        let fields = [
+            ("x", LowLevelType::Signed),
+            ("p", ptr_a.clone()),
+            ("y", LowLevelType::Bool),
+        ];
+        let fields = fields.map(|(name, T)| (name.to_string(), T)).to_vec();
+        let S = LowLevelType::Struct(Box::new(Struct::new("S", fields)));
+        let mut s = malloc(S.clone(), None, MallocFlavor::Raw, false).unwrap();
+        s.setattr("y", LowLevelValue::Bool(true)).unwrap();
+        assert_eq!(
+            s.to_string(),
+            "* struct S { x=<Uninitialized <Signed>>, p=..., y=True }"
+        );
+        assert_eq!(
+            array(S, 1, &[]).to_string(),
+            "* array [ S {x=<Uninitialized <Signed>>, p=..., y=<Uninitialized <Bool>>} ]"
+        );
+        let wide = (0..11).map(|i| (format!("f{i}"), LowLevelType::Void));
+        let wide = LowLevelType::Struct(Box::new(Struct::new("W", wide.collect())));
+        assert_eq!(
+            malloc(wide, None, MallocFlavor::Raw, false)
+                .unwrap()
+                .to_string(),
+            "* struct W { f0=None, f1=None, f2=None, f3=None, f4=None, (...), f10=None }"
+        );
+        let holder = array(ptr_a, 1, &[LowLevelValue::Ptr(Box::new(a.clone()))]);
+        assert_eq!(holder.to_string(), "* array [ <* array [ 0, 1, # ]> ]");
+        free(&a, "raw", true).unwrap();
+        assert_eq!(a.to_string(), "* DEAD Array Signed");
+        assert_eq!(holder.to_string(), "* array [ <* DEAD Array Signed> ]");
     }
 
     /// `_struct._getattr` and `_array.getitem` check the cell unless
@@ -7959,12 +8294,19 @@ mod tests {
             panic!("a subarray");
         };
         assert!(sentinel(x.getitem(0, UninitializedOk::False)));
-        let _ptr_obj::Struct(s) = s._obj().unwrap() else {
+        let p = s;
+        let _ptr_obj::Struct(s) = p._obj().unwrap() else {
             panic!("a struct");
         };
         unread(s._getattr("x", false));
         assert!(sentinel(s._getattr("x", true)));
         assert!(s._getattr("y", true).is_err());
+        // `_expose` takes the type of the value first.
+        let cell = s._getattr("x", true).unwrap();
+        let expose = |value| p._expose(InteriorOffset::Field("x".to_string()), value);
+        let exposed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| expose(cell)));
+        assert!(exposed.is_err());
+        assert_eq!(expose(LowLevelValue::Signed(1)), LowLevelValue::Signed(1));
 
         let chars = |hints| {
             let A = Array::with_hints(LowLevelType::Char, hints);

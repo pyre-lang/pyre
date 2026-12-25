@@ -2862,6 +2862,8 @@ impl SomeValue {
                             | crate::translator::rtyper::extregistry::ExtRegistryEntry::GcRawrefcountInit
                             | crate::translator::rtyper::extregistry::ExtRegistryEntry::LLOp { .. }
                             | crate::translator::rtyper::extregistry::ExtRegistryEntry::StringBuilder { .. }
+                            | crate::translator::rtyper::extregistry::ExtRegistryEntry::HLStr { .. }
+                            | crate::translator::rtyper::extregistry::ExtRegistryEntry::LLStr { .. }
                             | crate::translator::rtyper::extregistry::ExtRegistryEntry::Float2LongLong
                             | crate::translator::rtyper::extregistry::ExtRegistryEntry::LongLong2Float
                             | crate::translator::rtyper::extregistry::ExtRegistryEntry::NonConstant

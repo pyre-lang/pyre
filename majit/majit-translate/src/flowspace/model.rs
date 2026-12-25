@@ -2227,30 +2227,27 @@ impl HostEnv {
         // calls `cast_object_to_ptr(OBJECTPTR, instance)`; pyre has
         // no graph for that helper, so HOST_ENV plus the analyser /
         // typer stand in for `CastObjectToPtrEntry`.
-        // `llstr` is `LLStrEntry` (`make_string_entries`): the
-        // NOT_RPYTHON body is replaced by the same registry.
+        use crate::translator::rtyper::annlowlevel::{StringEntryType, make_string_entries};
         let annlowlevel = HostObject::new_module("rpython.rtyper.annlowlevel");
         annlowlevel.module_set(
             "cast_instance_to_base_ptr",
             HostObject::new_builtin_callable("annlowlevel.cast_instance_to_base_ptr"),
         );
-        // `HLStrEntry` / `LLStrEntry` (`annlowlevel.py` `make_string_entries`).
-        annlowlevel.module_set(
-            "hlstr",
-            HostObject::new_builtin_callable("annlowlevel.hlstr"),
-        );
-        annlowlevel.module_set(
-            "llstr",
-            HostObject::new_builtin_callable("annlowlevel.llstr"),
-        );
-        annlowlevel.module_set(
-            "hlunicode",
-            HostObject::new_builtin_callable("annlowlevel.hlunicode"),
-        );
-        annlowlevel.module_set(
-            "llunicode",
-            HostObject::new_builtin_callable("annlowlevel.llunicode"),
-        );
+        // `hlstr, llstr = make_string_entries(str)` and
+        // `hlunicode, llunicode = make_string_entries(unicode)`: the functions
+        // of both calls are named `hlstr` and `llstr`.
+        for (hl_attr, ll_attr, strtype) in [
+            ("hlstr", "llstr", StringEntryType::Str),
+            ("hlunicode", "llunicode", StringEntryType::Unicode),
+        ] {
+            let (hl, ll) = make_string_entries(strtype);
+            for (attr, name, helper) in [(hl_attr, "hlstr", hl), (ll_attr, "llstr", ll)] {
+                let func =
+                    HostObject::new_builtin_callable(format!("rpython.rtyper.annlowlevel.{name}"));
+                annlowlevel.module_set(attr, func.clone());
+                crate::translator::rtyper::extregistry::register_string_entry(func, helper);
+            }
+        }
 
         // `StringBuilderEntry` / `UnicodeBuilderEntry` (`rlib/rstring.py`):
         // the classes are `ExtRegistryEntry`s, so calling one is a builtin

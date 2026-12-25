@@ -1,27 +1,43 @@
 //! RPython `rpython/tool/leakfinder.py`: track allocations to detect memory
 //! leaks. Used for `lltype.malloc(flavor='raw')`.
 
+use std::any::Any;
 use std::backtrace::Backtrace;
+use std::fmt::Display;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use indexmap::IndexMap;
 use parking_lot::Mutex;
 
-use crate::translator::rtyper::lltypesystem::lltype::_ptr_obj;
+/// The object operations the tracker uses: `id(obj)`, `==` and `str`.
+pub trait Tracked: Any + Display + Send + Sync {
+    /// `id(obj)`.
+    fn id(&self) -> usize;
 
-/// `id(obj)` of a container `lltype.malloc` returned.
-fn id(obj: &_ptr_obj) -> usize {
-    match obj {
-        _ptr_obj::Struct(s) => s.identity(),
-        _ptr_obj::Array(a) => a.identity(),
-        _ptr_obj::Opaque(o) => o.identity(),
-        other => panic!("{other:?} is not a malloc'ed container"),
+    /// `self == other`; objects of different types are not equal.
+    fn eq_object(&self, other: &dyn Tracked) -> bool;
+}
+
+/// Any object behind an [`Arc`]: `id` is the address of the allocation.
+impl<T: PartialEq + Display + Send + Sync + 'static> Tracked for Arc<T> {
+    fn id(&self) -> usize {
+        Arc::as_ptr(self).addr()
+    }
+
+    fn eq_object(&self, other: &dyn Tracked) -> bool {
+        (other as &dyn Any).downcast_ref::<Self>() == Some(self)
+    }
+}
+
+impl std::fmt::Debug for dyn Tracked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "<{self}>")
     }
 }
 
 /// `ALLOCATED`: `id(obj) -> (obj, traceback)`.
-pub type Allocated = IndexMap<usize, (_ptr_obj, String)>;
+pub type Allocated = IndexMap<usize, (Box<dyn Tracked>, String)>;
 
 #[derive(Default)]
 struct State {
@@ -38,20 +54,23 @@ pub struct MallocMismatch(pub Allocated);
 
 impl std::fmt::Display for MallocMismatch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut by_traceback: IndexMap<String, Vec<&_ptr_obj>> = IndexMap::new();
+        let mut by_traceback: IndexMap<String, Vec<&dyn Tracked>> = IndexMap::new();
         for (obj, traceback) in self.0.values() {
             let mut lines: Vec<&str> = traceback.lines().collect();
             if lines.len() > 8 {
                 lines.drain(..lines.len() - 6);
                 lines.insert(0, "    ...");
             }
-            by_traceback.entry(lines.join("\n")).or_default().push(obj);
+            by_traceback
+                .entry(lines.join("\n"))
+                .or_default()
+                .push(&**obj);
         }
         writeln!(f, "{{")?;
         for (traceback, objs) in by_traceback {
             writeln!(f)?;
             for obj in objs {
-                writeln!(f, "{obj:?}:")?;
+                writeln!(f, "{obj}:")?;
             }
             writeln!(f, "{traceback}")?;
         }
@@ -69,15 +88,27 @@ pub fn start_tracking_allocations() -> Option<Allocated> {
     std::mem::replace(&mut state.track_allocations, true).then_some(allocated)
 }
 
-/// RPython `stop_tracking_allocations(check, prev=None)`. There is no host
-/// garbage collector to run before the check.
+/// `gc.collect`, the default `do_collection`: reference counting leaves the
+/// host nothing to collect.
+pub fn gc_collect() {}
+
+/// RPython `stop_tracking_allocations(check, prev=None,
+/// do_collection=gc.collect)`.
 pub fn stop_tracking_allocations(
     check: bool,
     prev: Option<Allocated>,
+    mut do_collection: impl FnMut(),
 ) -> Result<Allocated, MallocMismatch> {
+    assert!(STATE.lock().track_allocations);
+    for _ in 0..5 {
+        if STATE.lock().allocated.is_empty() {
+            break;
+        }
+        // The lock is free here: a collection may call `remember_free`.
+        do_collection();
+    }
     let result = {
         let mut state = STATE.lock();
-        assert!(state.track_allocations);
         state.track_allocations = prev.is_some();
         std::mem::replace(&mut state.allocated, prev.unwrap_or_default())
     };
@@ -87,9 +118,10 @@ pub fn stop_tracking_allocations(
     Ok(result)
 }
 
-/// `traceback.print_stack(sys._getframe(framedepth), limit=10)`: the ten
-/// innermost frames from the caller of `malloc` up, the outermost first.
-fn print_stack() -> String {
+/// `traceback.print_stack(sys._getframe(framedepth), limit=10)` in
+/// [`remember_malloc`]: the ten innermost frames from the selected one up,
+/// the outermost first.
+fn print_stack(framedepth: usize) -> String {
     let backtrace = Backtrace::force_capture().to_string();
     // `Backtrace` prints `N: function` with an optional `at file:line` line
     // below, the innermost frame first.
@@ -107,36 +139,41 @@ fn print_stack() -> String {
             }
         }
     }
-    let is_malloc = |frame: &String| frame.contains("::lltype::malloc");
-    let framedepth = frames.iter().position(is_malloc).map_or(0, |first| {
-        first + frames[first..].iter().take_while(|f| is_malloc(f)).count()
-    });
-    let mut frames: Vec<String> = frames.drain(framedepth..).take(10).collect();
+    // Depth 0 is `remember_malloc` itself. Its name has no module path when
+    // it comes from the debug info.
+    let first = frames
+        .iter()
+        .position(|frame| frame.contains("remember_malloc"))
+        .map_or(0, |current| current + framedepth);
+    let mut frames: Vec<String> = frames.into_iter().skip(first).take(10).collect();
     frames.reverse();
     frames.join("\n")
 }
 
-/// RPython `remember_malloc(obj, framedepth=1)`.
-pub fn remember_malloc(obj: &_ptr_obj) {
+/// RPython `remember_malloc(obj, framedepth=1)`. `framedepth` 1 is the
+/// caller of this function.
+#[inline(never)]
+pub fn remember_malloc<T: Tracked + Clone>(obj: &T, framedepth: usize) {
     let mut state = STATE.lock();
     if state.track_allocations {
+        let traceback = print_stack(framedepth);
         state
             .allocated
-            .insert(id(obj), (obj.clone(), print_stack()));
+            .insert(obj.id(), (Box::new(obj.clone()), traceback));
     }
 }
 
 /// RPython `remember_free(obj)`.
-pub fn remember_free(obj: &_ptr_obj) -> Result<(), String> {
+pub fn remember_free(obj: &impl Tracked) -> Result<(), String> {
     let mut state = STATE.lock();
-    if !state.track_allocations || state.allocated.shift_remove(&id(obj)).is_some() {
+    if !state.track_allocations || state.allocated.shift_remove(&obj.id()).is_some() {
         return Ok(());
     }
     // The object may be freed through a different wrapper of the same
     // allocation than the one that was remembered.
     let key = state.allocated.iter().find_map(|(key, (o, _))| {
         // Comparing against an already-freed container raises: no match.
-        catch_unwind(AssertUnwindSafe(|| o == obj))
+        catch_unwind(AssertUnwindSafe(|| o.eq_object(obj)))
             .unwrap_or(false)
             .then_some(*key)
     });
@@ -145,6 +182,6 @@ pub fn remember_free(obj: &_ptr_obj) -> Result<(), String> {
             state.allocated.shift_remove(&key);
             Ok(())
         }
-        None => Err(format!("KeyError: {obj:?}")),
+        None => Err(format!("KeyError: {obj}")),
     }
 }
