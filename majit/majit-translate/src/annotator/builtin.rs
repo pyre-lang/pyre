@@ -3127,12 +3127,17 @@ fn cast_instance_intrinsic(
             inst.flags.clone(),
         )));
     }
+    // The value is the same object, so its flags travel along the class
+    // hierarchy. `binaryop.py` `pair(SomeInstance, SomeInstance).union` widens
+    // to the base class without dropping them, and a frame read back from a
+    // root slot is recast `PyFrame` -> `PyObject` -> `PyFrame`.
     let flags = match operand {
         SomeValue::Instance(inst)
-            if inst
-                .classdef
-                .as_ref()
-                .is_some_and(|cd| std::rc::Rc::ptr_eq(cd, &classdef)) =>
+            if inst.classdef.as_ref().is_some_and(|cd| {
+                std::rc::Rc::ptr_eq(cd, &classdef)
+                    || cd.borrow().issubclass(&classdef)
+                    || classdef.borrow().issubclass(cd)
+            }) =>
         {
             inst.flags.clone()
         }
@@ -5887,6 +5892,40 @@ mod tests {
         let live = cast_instance_intrinsic(&bk, &[Some(current), Some(s_frame)], &HashMap::new())
             .expect("back-cast to LiveMutFrame");
         assert_eq!(flags_of(&live), vec!["access_directly".to_string()]);
+    }
+
+    /// A frame pinned as its `PyObject` header and cast back is the same
+    /// object, so it stays `access_directly`; an unrelated class does not.
+    #[test]
+    fn cast_through_the_header_class_keeps_access_directly() {
+        let bk = bk();
+        let mut reg = crate::front::StructFieldRegistry::default();
+        let header = vec![("ob_header".to_string(), "HeaderObject".to_string())];
+        reg.fields.insert(
+            "HeaderObject".to_string(),
+            vec![("w_class".to_string(), "usize".to_string())],
+        );
+        reg.fields.insert("PinnedFrame".to_string(), header.clone());
+        reg.fields.insert("OtherObject".to_string(), header);
+        bk.set_struct_fields(Rc::new(reg));
+        let classdef = bk
+            .getuniqueclassdef_for_struct_root("PinnedFrame")
+            .expect("PinnedFrame classdef");
+        let flags = std::collections::BTreeMap::from([("access_directly".to_string(), true)]);
+        let frame = SomeValue::Instance(SomeInstance::new(Some(classdef), false, flags));
+        let cast = |value: &SomeValue, root: &str| {
+            let mut s_root = crate::annotator::model::s_str0();
+            s_root.set_const_box(crate::flowspace::model::Constant::new(
+                crate::flowspace::model::ConstValue::byte_str(root),
+            ));
+            cast_instance_intrinsic(&bk, &[Some(value.clone()), Some(s_root)], &HashMap::new())
+                .expect("instance recast")
+        };
+        let pinned = cast(&frame, "HeaderObject");
+        assert_eq!(flags_of(&pinned), vec!["access_directly".to_string()]);
+        let reloaded = cast(&pinned, "PinnedFrame");
+        assert_eq!(flags_of(&reloaded), vec!["access_directly".to_string()]);
+        assert!(flags_of(&cast(&frame, "OtherObject")).is_empty());
     }
 
     /// `rlib/debug.py` asserts; the port raises instead of dropping the

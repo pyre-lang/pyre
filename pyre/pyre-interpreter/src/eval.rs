@@ -3634,6 +3634,8 @@ impl NamespaceOpcodeHandler for PyFrame {
     /// (`pyframe.py` + `pypy/module/__builtin__/moduledef.py`),
     /// so `exec("x = len", {"__builtins__": {}})` raises `NameError`
     /// because the empty dict is the picked builtin.
+    // `pyopcode.py PyFrame._load_global` is inlined before JitCode creation.
+    #[majit_macros::always_inline]
     fn load_global_value(&mut self, name: &str, nameindex: usize) -> Result<Self::Value, PyError> {
         // `celldict.py _LOAD_GLOBAL_cached`: under the JIT, or when the
         // frame's globals is not the pycode's first-seen globals, the whole

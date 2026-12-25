@@ -3790,18 +3790,26 @@ fn sub_not_implemented_resume_does_not_reach_a_blocker() {
         crate::jitcode_runtime::pathed_jitcode("pyre_interpreter::objspace::descroperation::add")
             .expect("add");
     let add_ops: Vec<_> = crate::jitcode_runtime::decoded_ops(&add.code).collect();
-    let shortcut_add = add_ops
-        .iter()
-        .find(|op| inline_call_callee_name(&add.code, op) == Some("shortcut_add"))
-        .expect("add inline_call of shortcut_add");
-    let after_shortcut = add_ops
-        .iter()
-        .find(|op| op.opname == "live" && op.pc > shortcut_add.pc)
-        .map(|op| op.pc)
-        .expect("live marker after shortcut_add");
+    // `WarmRunnerDesc.prejit_optimizations_minimal_inline` splices the
+    // try-inline shortcut. Resume before the surviving fallback call.
     assert!(
-        !super::inline_call::helper_resume_reaches_blocker(add.index(), after_shortcut, None),
-        "add remaining after shortcut_add must not fold add_impl body blockers"
+        add_ops
+            .iter()
+            .all(|op| inline_call_callee_name(&add.code, op) != Some("shortcut_add"))
+    );
+    let add_impl = add_ops
+        .iter()
+        .find(|op| inline_call_callee_name(&add.code, op) == Some("add_impl"))
+        .expect("add inline_call of add_impl");
+    let at_fallback = add_ops
+        .iter()
+        .rev()
+        .find(|op| op.opname == "live" && op.pc < add_impl.pc)
+        .map(|op| op.pc)
+        .expect("live marker before add_impl");
+    assert!(
+        !super::inline_call::helper_resume_reaches_blocker(add.index(), at_fallback, None),
+        "add remaining at its fallback must not fold add_impl body blockers"
     );
 
     // `binary_value` remaining after `try_inplace_special` and

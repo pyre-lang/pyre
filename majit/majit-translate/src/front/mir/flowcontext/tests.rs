@@ -15161,6 +15161,13 @@ fn harvested_frame_helpers_have_no_cast_ptr_to_int() {
             assert!(leftover.is_empty(), "{leaf} jtransform: {leftover:?}");
             if leaf == "root_stack_slot_raw" {
                 let ops = graph_ops(&lowered);
+                // `Cell::get` of the field takes no address, so no scoped
+                // cell is malloc'd and freed around the read.
+                let calls = ops
+                    .iter()
+                    .filter(|op| matches!(op.kind, OpKind::Call { .. }))
+                    .count();
+                assert_eq!(calls, 0, "{:?}", dump_graph_ops(&lowered));
                 let reads_field = ops.iter().any(|op| {
                     matches!(&op.kind, OpKind::FieldRead { field, ty, .. }
                         if field.name == "root_stack_slot"
