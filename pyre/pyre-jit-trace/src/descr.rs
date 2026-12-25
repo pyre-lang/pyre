@@ -19840,25 +19840,32 @@ fn stamp_size_descr_collector_tid(sd: &majit_ir::descr::SimpleSizeDescr, cache_k
     }
 }
 
-fn dict_storage_cache_key_matches(cache_key: u64, owner: &str) -> bool {
-    if cache_key == 0 || owner.is_empty() {
-        return false;
-    }
-    cache_key == majit_ir::descr::StructId::from_canonical_spelling(owner).as_u64()
-        || cache_key == majit_ir::descr::path_hash(owner)
-}
+/// The STRUCT keys each [`DICT_STORAGE_SIZE_BINDS`] row answers to, in row
+/// order. Every decoded size descr asks for all of them.
+static DICT_STORAGE_SIZE_KEYS: std::sync::LazyLock<Vec<[u64; 2]>> =
+    std::sync::LazyLock::new(|| {
+        DICT_STORAGE_SIZE_BINDS
+            .iter()
+            .map(|row| {
+                [
+                    majit_ir::descr::StructId::from_canonical_spelling(row.owner).as_u64(),
+                    majit_ir::descr::path_hash(row.owner),
+                ]
+            })
+            .collect()
+    });
 
 fn interned_size_descr_has_owner_prefix(
     sd: &majit_ir::descr::SimpleSizeDescr,
     owner: &str,
 ) -> bool {
-    if owner.is_empty() {
-        return false;
-    }
-    let prefix = format!("{owner}.");
     majit_ir::descr::SizeDescr::all_fielddescrs(sd)
         .iter()
-        .any(|fd| fd.field_name().starts_with(&prefix))
+        .any(|fd| {
+            fd.field_name()
+                .strip_prefix(owner)
+                .is_some_and(|rest| rest.starts_with('.'))
+        })
 }
 
 fn dict_storage_size_bind_for(
@@ -19866,11 +19873,15 @@ fn dict_storage_size_bind_for(
     owner: &str,
     sd: &majit_ir::descr::SimpleSizeDescr,
 ) -> Option<&'static DictStorageSizeBind> {
-    DICT_STORAGE_SIZE_BINDS.iter().find(|row| {
-        (!owner.is_empty() && owner == row.owner)
-            || dict_storage_cache_key_matches(cache_key, row.owner)
-            || interned_size_descr_has_owner_prefix(sd, row.owner)
-    })
+    DICT_STORAGE_SIZE_BINDS
+        .iter()
+        .zip(DICT_STORAGE_SIZE_KEYS.iter())
+        .find(|(row, keys)| {
+            owner == row.owner
+                || (cache_key != 0 && keys.contains(&cache_key))
+                || interned_size_descr_has_owner_prefix(sd, row.owner)
+        })
+        .map(|(row, _)| row)
 }
 
 fn bind_dict_storage_size_descr(

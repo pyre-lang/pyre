@@ -2266,13 +2266,6 @@ pub fn add_codewriter_callinfo_rows<M: Clone>(meta: &majit_metainterp::MetaInter
     }
 }
 
-/// Build-process function address → this process, for addresses that are
-/// not symbolic path hashes. Symbolic hashes are rebound by
-/// `EmbeddedJitCodeTable::rebound_symbolic_fnaddr`.
-pub fn rebind_build_fnaddr(func: i64) -> i64 {
-    crate::runtime_fnaddr_patch::runtime_fnaddr(func)
-}
-
 fn call_descr_arg_types(arg_classes: &str) -> Vec<majit_ir::Type> {
     arg_classes
         .chars()
