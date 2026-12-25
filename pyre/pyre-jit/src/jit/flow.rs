@@ -26,8 +26,8 @@
 //! `SSARepr` emission, and the canonical pipeline is driven from that
 //! graph:
 //!
-//!   `collect_cfg_coalesce_pairs` (link.args ↔ target.inputargs)
-//!        → `perform_register_allocation_all_kinds_with_pairs`
+//!   `perform_register_allocation_all_kinds`
+//!        (`coalesce_variables` merges link.args ↔ target.inputargs)
 //!        → `enforce_input_args`
 //!        → `flatten_graph` (which runs `insert_renamings`, `flatten.rs`)
 //!
