@@ -7716,9 +7716,28 @@ impl<'a> ResumeDataDirectReader<'a> {
         str1_source: &VirtualFieldSource,
         str2_source: &VirtualFieldSource,
     ) -> i64 {
-        let str1 = self.decode_field_source(str1_source);
-        let str2 = self.decode_field_source(str2_source);
+        let (str1, str2) = self.decode_concat_operands(str1_source, str2_source);
         self.allocator.os_str_concat(str1, str2)
+    }
+
+    /// resume.py `concat_strings` / `concat_unicodes` hold `str1` in a
+    /// GC-traced local across `str2 = self.decode_ref(str2num)`, which can
+    /// materialize a virtual and so run a minor collection. A raw i64 is
+    /// not that local: root it and read the forwarded address back.
+    fn decode_concat_operands(
+        &mut self,
+        str1_source: &VirtualFieldSource,
+        str2_source: &VirtualFieldSource,
+    ) -> (i64, i64) {
+        let mut str1 = self.decode_field_source(str1_source);
+        let str2 = {
+            // SAFETY: the guard and the rooted local both live in this
+            // stack frame and drop before this thread's TLS destructors.
+            let roots = unsafe { majit_gc::shadow_stack::ResumeRefRootsDepthGuard::enter() };
+            unsafe { roots.push_roots(std::slice::from_mut(&mut str1)) };
+            self.decode_field_source(str2_source)
+        };
+        (str1, str2)
     }
 
     /// resume.py slice_string(strnum, startnum, lengthnum) →
@@ -7756,8 +7775,7 @@ impl<'a> ResumeDataDirectReader<'a> {
         str1_source: &VirtualFieldSource,
         str2_source: &VirtualFieldSource,
     ) -> i64 {
-        let str1 = self.decode_field_source(str1_source);
-        let str2 = self.decode_field_source(str2_source);
+        let (str1, str2) = self.decode_concat_operands(str1_source, str2_source);
         self.allocator.os_uni_concat(str1, str2)
     }
 
@@ -9290,6 +9308,14 @@ mod pendingfields_tests {
         fn bh_setfield_gc_r(&self, struct_ptr: i64, value: i64, _descr_info: &FieldDescrInfo) {
             self.stores.borrow_mut().push((struct_ptr, value));
         }
+        fn os_str_concat(&self, str1: i64, str2: i64) -> i64 {
+            self.stores.borrow_mut().push((str1, str2));
+            0
+        }
+        fn os_uni_concat(&self, str1: i64, str2: i64) -> i64 {
+            self.stores.borrow_mut().push((str1, str2));
+            0
+        }
     }
 
     fn empty_virtual_obj(descr: majit_ir::DescrRef) -> VirtualInfo {
@@ -9400,6 +9426,50 @@ mod pendingfields_tests {
             *alloc.stores.borrow(),
             vec![(TO_SPACE, reader.virtuals_cache.get_ptr(0))],
             "store must use the forwarded TAGBOX deadframe slot"
+        );
+    }
+
+    /// resume.py `concat_strings` / `concat_unicodes` keep `str1` in a
+    /// GC-traced local while `str2 = self.decode_ref(str2num)` materializes
+    /// a virtual, and that allocation can collect. The concat gets the
+    /// forwarded `str1`.
+    #[test]
+    fn concat_strings_rereads_str1_after_str2_alloc() {
+        let _test_gil = crate::test_gil();
+        let alloc = MovingAllocator::default();
+        let virtuals = [
+            empty_virtual_obj(size_descr()),
+            empty_virtual_obj(size_descr()),
+        ];
+        let deadframe = [FROM_SPACE];
+        let mut reader = ResumeDataDirectReader::new(
+            &[0, 0],
+            &[],
+            &[],
+            FailArgSource::Slice(&deadframe),
+            None,
+            &alloc,
+        );
+        reader.prepare_virtuals(Some(&virtuals));
+        let roots_depth = majit_gc::shadow_stack::resume_ref_roots_depth();
+        unsafe {
+            majit_gc::shadow_stack::push_resume_ref_roots(
+                &mut reader.virtuals_cache.virtuals_ptr_cache,
+            );
+        }
+        // Each call materializes a fresh virtual as `str2`, so each collects.
+        let str1 = ResumeValueSource::FailArg(0);
+        reader.concat_strings(&str1, &ResumeValueSource::Virtual(0));
+        reader.concat_unicodes(&str1, &ResumeValueSource::Virtual(1));
+        majit_gc::shadow_stack::pop_resume_ref_roots_to(roots_depth);
+
+        assert_eq!(
+            *alloc.stores.borrow(),
+            vec![
+                (TO_SPACE, reader.virtuals_cache.get_ptr(0)),
+                (TO_SPACE, reader.virtuals_cache.get_ptr(1)),
+            ],
+            "concat must use the forwarded str1, not the pre-str2-alloc pointer"
         );
     }
 
