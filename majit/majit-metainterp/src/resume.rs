@@ -8358,8 +8358,18 @@ impl<'a> ResumeDataDirectReader<'a> {
             panic!("consume_virtualref_info: vrefinfo is None but size={size} != 0");
         };
         for _i in 0..size {
-            let virtual_val = self.next_ref();
-            let vref = self.next_ref();
+            // resume.py `consume_virtualref_info` holds `virtual` in a
+            // GC-traced local across `vref = self.next_ref()`, which can
+            // materialize the vref and so run a minor collection. A raw i64
+            // is not that local: root it and read the forwarded address back.
+            let mut virtual_val = self.next_ref();
+            let vref = {
+                // SAFETY: the guard and the rooted local both live in this
+                // stack frame and drop before this thread's TLS destructors.
+                let roots = unsafe { majit_gc::shadow_stack::ResumeRefRootsDepthGuard::enter() };
+                unsafe { roots.push_roots(std::slice::from_mut(&mut virtual_val)) };
+                self.next_ref()
+            };
             vrefinfo.continue_tracing(vref, virtual_val);
         }
     }
@@ -9390,6 +9400,55 @@ mod pendingfields_tests {
             *alloc.stores.borrow(),
             vec![(TO_SPACE, reader.virtuals_cache.get_ptr(0))],
             "store must use the forwarded TAGBOX deadframe slot"
+        );
+    }
+
+    /// resume.py `consume_virtualref_info` keeps `virtual` in a GC-traced
+    /// local while `vref = self.next_ref()` materializes the vref, and that
+    /// allocation can collect. `continue_tracing` gets the forwarded virtual.
+    #[test]
+    fn consume_virtualref_info_rereads_virtual_after_vref_alloc() {
+        struct RecordingVRefInfo(RefCell<Vec<(i64, i64)>>);
+        impl VRefInfo for RecordingVRefInfo {
+            fn continue_tracing(&self, vref: i64, virtual_ref: i64) {
+                self.0.borrow_mut().push((vref, virtual_ref));
+            }
+        }
+        let _test_gil = crate::test_gil();
+        let alloc = MovingAllocator::default();
+        let virtuals = [empty_virtual_obj(size_descr())];
+        // Header (`items_resume_section`, `count`), then one [virtual, vref] pair.
+        let numb = majit_ir::resumecode::create_numbering(&[
+            0,
+            0,
+            1,
+            i32::from(tag(0, TAGBOX).unwrap()),
+            i32::from(tag(0, TAGVIRTUAL).unwrap()),
+        ]);
+        let deadframe = [FROM_SPACE];
+        let mut reader = ResumeDataDirectReader::new_bound(
+            &numb,
+            &[],
+            &[],
+            FailArgSource::Slice(&deadframe),
+            None,
+            &alloc,
+        );
+        reader.prepare_virtuals(Some(&virtuals));
+        let roots_depth = majit_gc::shadow_stack::resume_ref_roots_depth();
+        unsafe {
+            majit_gc::shadow_stack::push_resume_ref_roots(
+                &mut reader.virtuals_cache.virtuals_ptr_cache,
+            );
+        }
+        let vrefinfo = RecordingVRefInfo(RefCell::new(Vec::new()));
+        reader.consume_virtualref_info(Some(&vrefinfo));
+        majit_gc::shadow_stack::pop_resume_ref_roots_to(roots_depth);
+
+        assert_eq!(
+            *vrefinfo.0.borrow(),
+            vec![(reader.virtuals_cache.get_ptr(0), TO_SPACE)],
+            "continue_tracing must get the virtual forwarded by the vref's allocation"
         );
     }
 
