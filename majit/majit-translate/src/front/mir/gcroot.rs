@@ -1488,15 +1488,15 @@ pub(crate) const ROOT_SCOPE_CLOSE: &str = "root_scope_close_word";
 
 /// True for the root-bracket guard's own type path.
 pub(in crate::front::mir) fn gc_root_scope_type_path(name: &str) -> bool {
-    let segments: Vec<&str> = name.split("::").collect();
-    segments.last() == Some(&ROOT_SCOPE_TYPE) && segments.contains(&ROOT_SCOPE_MODULE)
+    name.rsplit("::").next() == Some(ROOT_SCOPE_TYPE)
+        && name.split("::").any(|s| s == ROOT_SCOPE_MODULE)
 }
 
 /// True for the set that holds a `RootScope` and answers as that bracket's
 /// guard (`RootedItems`).
 pub(in crate::front::mir) fn gc_rooted_items_type_path(name: &str) -> bool {
-    let segments: Vec<&str> = name.split("::").collect();
-    segments.last() == Some(&ROOTED_ITEMS_TYPE) && segments.iter().any(|s| *s == ROOT_SCOPE_MODULE)
+    name.rsplit("::").next() == Some(ROOTED_ITEMS_TYPE)
+        && name.split("::").any(|s| s == ROOT_SCOPE_MODULE)
 }
 
 /// Charon names an inherent method `gc_roots::<Impl>::leaf` or
@@ -1510,14 +1510,16 @@ pub(in crate::front::mir) fn gc_rooted_items_type_path(name: &str) -> bool {
 /// including `set` / `normalize_moved` / Drop and the free
 /// `root_scope_close`.
 pub(in crate::front::mir) fn gc_root_scope_residual_method_path(name: &str) -> bool {
-    let segments: Vec<&str> = name.split("::").collect();
-    if !segments.contains(&ROOT_SCOPE_MODULE) {
+    if !name.split("::").any(|s| s == ROOT_SCOPE_MODULE) {
         return false;
     }
-    if segments.contains(&ROOT_SCOPE_TYPE) || segments.iter().any(|s| s.starts_with('<')) {
+    if name
+        .split("::")
+        .any(|s| s == ROOT_SCOPE_TYPE || s.starts_with('<'))
+    {
         return true;
     }
-    matches!(segments.last().copied(), Some(ROOT_SCOPE_CLOSE))
+    matches!(name.rsplit("::").next(), Some(ROOT_SCOPE_CLOSE))
 }
 
 /// `RootScope` or `&RootScope`: `strip_ty_wrappers` peels the borrow, and
@@ -2960,11 +2962,9 @@ impl<'a> RootStackAnalyzer<'a> {
         v: &serde_json::Value,
         seen: &mut RootStackTracker,
     ) -> bool {
-        let mut found = false;
-        for_each_fn_def_const(self.llbc, v, &mut |reg| {
-            found = found || self.analyze_regular_call(reg, seen);
-        });
-        found
+        any_fn_def_const(self.llbc, v, &mut |reg| {
+            self.analyze_regular_call(reg, seen)
+        })
     }
 
     /// [`Self::analyze_fn_values`] for one call operand.  An `Operand::Const`
@@ -3459,6 +3459,29 @@ pub(in crate::front::mir) fn for_each_fn_def_const(
             }
         }
         _ => {}
+    }
+}
+
+/// Return `true` as soon as `pred` matches any `FnDef` constant under `v`.
+pub(in crate::front::mir) fn any_fn_def_const(
+    llbc: &Llbc,
+    v: &serde_json::Value,
+    pred: &mut impl FnMut(&RegularCall) -> bool,
+) -> bool {
+    match v {
+        serde_json::Value::Object(map) => {
+            if let Some(reg) = map.get("Const").and_then(|c| fn_def_of_const(llbc, c))
+                && pred(&reg)
+            {
+                return true;
+            }
+            map.values()
+                .any(|nested| any_fn_def_const(llbc, nested, pred))
+        }
+        serde_json::Value::Array(items) => items
+            .iter()
+            .any(|nested| any_fn_def_const(llbc, nested, pred)),
+        _ => false,
     }
 }
 
@@ -4587,11 +4610,8 @@ pub(in crate::front::mir) fn root_bracket_stack_effects_are_known(
     touches: &impl Fn(&RegularCall) -> bool,
     pins_are_incoming_slice: bool,
 ) -> bool {
-    let fn_values_touch = |v: &serde_json::Value| {
-        let mut found = false;
-        for_each_fn_def_const(llbc, v, &mut |reg| found = found || touches(reg));
-        found
-    };
+    let fn_values_touch =
+        |v: &serde_json::Value| any_fn_def_const(llbc, v, &mut |reg| touches(reg));
     let holder = option_some_holder_of_guard(body, scope);
     let mut seen = bit_set::BitSet::new();
     let mut work = root_bracket_entry(llbc, body, opener);
@@ -4607,7 +4627,7 @@ pub(in crate::front::mir) fn root_bracket_stack_effects_are_known(
                 // A statement does not change stack depth. A touching FnDef
                 // stored as a value is still a call this body can make.
                 Ok(StmtKind::Assign(..)) | Ok(_) => {
-                    if fn_values_touch(stmt.kind_value()) {
+                    if stmt.kind.get().contains("\"Const\"") && fn_values_touch(stmt.kind_value()) {
                         return false;
                     }
                 }
@@ -7544,9 +7564,13 @@ pub fn erased_root_bracket_guards(
     // callee's locals, so the body's own local indices are unchanged.
     shadow_stack_erase::ensure_stack_sensitive_fns(llbc);
     let always_inline = super::always_inline_from_hints(&context.func_hints);
-    if let Ok(Some(_)) = shadow_stack_erase::erase_after_inlining(fd, body, llbc, &|cfd| {
-        crate::front::llbc_hints::fun_decl_has_harvested_hint(llbc, cfd, &always_inline)
-    }) {
+    if let Ok(Some(_)) = shadow_stack_erase::erase_after_inlining_with_root_stack(
+        fd,
+        body,
+        llbc,
+        root_stack_state,
+        &|cfd| crate::front::llbc_hints::fun_decl_has_harvested_hint(llbc, cfd, &always_inline),
+    ) {
         return (0..body.locals.locals.len())
             .filter(|local| shadow_stack_erase::is_root_scope_local(body, llbc, *local))
             .collect();

@@ -5911,7 +5911,12 @@ impl<'l> CrateLowering<'l> {
         // every call, so hold the one projection this build needs: it is
         // both the "has a lowerable body" gate and the input the lowering
         // below reads.
-        let body = prepare_fun_decl_unstructured(llbc, fd, &self.state.always_inline)?;
+        let body = prepare_fun_decl_unstructured(
+            llbc,
+            fd,
+            &self.state.root_stack,
+            &self.state.always_inline,
+        )?;
         if finished {
             // The entry already holds this graph's return binding and an
             // earlier build took its graph: lower the body again instead
@@ -6086,7 +6091,12 @@ impl<'l> CrateLowering<'l> {
                     ));
                     return Ok(None);
                 };
-                match prepare_fun_decl_unstructured(self.llbc, fd, &self.state.always_inline) {
+                match prepare_fun_decl_unstructured(
+                    self.llbc,
+                    fd,
+                    &self.state.root_stack,
+                    &self.state.always_inline,
+                ) {
                     Ok(body) => {
                         match self.lower_decl_unstructured(fd, &body, key.bindings, key.leaf) {
                             Ok(graph) => Ok(Some(graph)),
@@ -6250,7 +6260,13 @@ impl<'l> CrateLowering<'l> {
         // that graph after `inline.auto_inline_graphs`, so the copy is
         // prepared the same way as the template
         // (`prepare_fun_decl_unstructured`).
-        let body = prepare_unstructured_body(llbc, fd, body, &self.state.always_inline);
+        let body = prepare_unstructured_body(
+            llbc,
+            fd,
+            body,
+            &self.state.root_stack,
+            &self.state.always_inline,
+        );
         let signature = crate::front::clause_spec::substituted_signature(
             &fd.signature,
             llbc,
@@ -6777,12 +6793,19 @@ fn fun_decl_by_def_id(llbc: &Llbc, fn_id: u64) -> Option<&FunDecl> {
 fn prepare_fun_decl_unstructured(
     llbc: &Llbc,
     fd: &FunDecl,
+    root_stack: &RootStackState,
     always_inline: &std::collections::HashSet<String>,
 ) -> Result<Unstructured, DeclBuildError> {
     let Some(body) = unstructured_body_for_decl(llbc, fd) else {
         return Err(DeclBuildError::NoBody);
     };
-    Ok(prepare_unstructured_body(llbc, fd, body, always_inline))
+    Ok(prepare_unstructured_body(
+        llbc,
+        fd,
+        body,
+        root_stack,
+        always_inline,
+    ))
 }
 
 /// [`prepare_fun_decl_unstructured`] over an already-projected body.
@@ -6792,12 +6815,13 @@ fn prepare_unstructured_body(
     llbc: &Llbc,
     fd: &FunDecl,
     mut body: Unstructured,
+    root_stack: &RootStackState,
     always_inline: &std::collections::HashSet<String>,
 ) -> Unstructured {
     clear_unreachable_blocks(llbc, &mut body);
     elaborate_explicit_root_closes(llbc, &mut body, &|reg| regular_call_name_path(reg, llbc));
     elaborate_moved_out_drops(llbc, &mut body);
-    shadow_stack_erase::erase_or_keep(fd, body, llbc, &|cfd| {
+    shadow_stack_erase::erase_or_keep_with_root_stack(fd, body, llbc, root_stack, &|cfd| {
         crate::front::llbc_hints::fun_decl_has_harvested_hint(llbc, cfd, always_inline)
     })
 }
@@ -12803,7 +12827,8 @@ pub(in crate::front::mir) fn lower_fun_decl_for_bindings(
     elaborate_explicit_root_closes(llbc, &mut u, &|reg| regular_call_name_path(reg, llbc));
     elaborate_moved_out_drops(llbc, &mut u);
     let always_inline = always_inline_from_hints(func_hints);
-    let u = shadow_stack_erase::erase_or_keep(fd, u, llbc, &|cfd| {
+    let root_stack = RootStackState::new(llbc);
+    let u = shadow_stack_erase::erase_or_keep_with_root_stack(fd, u, llbc, &root_stack, &|cfd| {
         crate::front::llbc_hints::fun_decl_has_harvested_hint(llbc, cfd, &always_inline)
     });
     let accum = AccumulatorFacts::build(llbc, &u);
@@ -12827,7 +12852,7 @@ pub(in crate::front::mir) fn lower_fun_decl_for_bindings(
         inline_variant_fields,
         builder_mode,
         &accum,
-        &RootStackAnalyzer::new(llbc, &RootStackState::new(llbc)),
+        &RootStackAnalyzer::new(llbc, &root_stack),
         spec,
         spec_body,
         graph_name,
@@ -13021,9 +13046,10 @@ fn lower_fun_decl_with_static_addrs_attrs_and_jitdriver_roots(
     elaborate_explicit_root_closes(llbc, &mut u, &|reg| regular_call_name_path(reg, llbc));
     elaborate_moved_out_drops(llbc, &mut u);
     let always_inline = always_inline_from_hints(func_hints);
-    let u = shadow_stack_erase::erase_or_keep(fd, u, llbc, &|cfd| {
-        crate::front::llbc_hints::fun_decl_has_harvested_hint(llbc, cfd, &always_inline)
-    });
+    let u =
+        shadow_stack_erase::erase_or_keep_with_root_stack(fd, u, llbc, root_stack_state, &|cfd| {
+            crate::front::llbc_hints::fun_decl_has_harvested_hint(llbc, cfd, &always_inline)
+        });
     let accum = AccumulatorFacts::build(llbc, &u);
     let builder_mode = accum.has_builder;
     let cache_key = crate::front::repr_binding::BindingCacheKey {

@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fmt;
 use std::rc::Rc;
 
@@ -8619,7 +8619,7 @@ fn sink_fused_boxing_aggregates_at_raw_writes(
 /// operand collect no work and stay byte-identical.
 pub fn thread_undefined_op_operands(graph: &mut FunctionGraph) {
     use crate::flowspace::model::Variable;
-    use std::collections::{HashMap, HashSet};
+    use rustc_hash::{FxHashMap, FxHashSet};
 
     // Same live-predecessor set as `incoming_edges` / `mkentrymap`: skip
     // dead stubs (`stub_dead_block`) so availability, SSI lookup, and
@@ -8636,16 +8636,16 @@ pub fn thread_undefined_op_operands(graph: &mut FunctionGraph) {
 
     fn ancestor_has_definition(
         graph: &FunctionGraph,
-        entrymap: &HashMap<BlockId, Vec<(BlockId, usize)>>,
+        entrymap: &[Vec<(BlockId, usize)>],
         block: BlockId,
         var: &Variable,
-        seen: &mut HashSet<BlockId>,
+        seen: &mut FxHashSet<BlockId>,
     ) -> bool {
         if !seen.insert(block) {
             return false;
         }
         block_has_value(graph, block, var)
-            || entrymap.get(&block).is_some_and(|ps| {
+            || entrymap.get(block.0).is_some_and(|ps| {
                 ps.iter()
                     .any(|&(pred, _)| ancestor_has_definition(graph, entrymap, pred, var, seen))
             })
@@ -8653,11 +8653,11 @@ pub fn thread_undefined_op_operands(graph: &mut FunctionGraph) {
 
     fn available_on_every_predecessor_path(
         graph: &FunctionGraph,
-        entrymap: &HashMap<BlockId, Vec<(BlockId, usize)>>,
+        entrymap: &[Vec<(BlockId, usize)>],
         block: BlockId,
         var: &Variable,
-        visiting: &mut HashSet<BlockId>,
-        memo: &mut HashMap<BlockId, bool>,
+        visiting: &mut FxHashSet<BlockId>,
+        memo: &mut FxHashMap<BlockId, bool>,
     ) -> bool {
         if block_has_value(graph, block, var) {
             return true;
@@ -8672,7 +8672,7 @@ pub fn thread_undefined_op_operands(graph: &mut FunctionGraph) {
         if !visiting.insert(block) {
             return true;
         }
-        let available = entrymap.get(&block).is_some_and(|ps| {
+        let available = entrymap.get(block.0).is_some_and(|ps| {
             !ps.is_empty()
                 && ps.iter().all(|&(pred, _)| {
                     available_on_every_predecessor_path(graph, entrymap, pred, var, visiting, memo)
@@ -8694,7 +8694,7 @@ pub fn thread_undefined_op_operands(graph: &mut FunctionGraph) {
         // pass-through that only names the value on a jump still needs
         // its own inputarg so the jump operand is defined here.
         let mut used: Vec<Variable> = Vec::new();
-        let mut seen_use = HashSet::new();
+        let mut seen_use = FxHashSet::default();
         let mut record = |var: Variable| {
             if seen_use.insert(var.id()) {
                 used.push(var);
@@ -8725,17 +8725,16 @@ pub fn thread_undefined_op_operands(graph: &mut FunctionGraph) {
             if graph.variable_defined_in_block(block.id, &var) {
                 continue;
             }
-            let has_definition =
-                ancestor_has_definition(graph, &entrymap, block.id, &var, &mut HashSet::new());
-            let available = available_on_every_predecessor_path(
-                graph,
-                &entrymap,
-                block.id,
-                &var,
-                &mut HashSet::new(),
-                &mut HashMap::new(),
-            );
-            if has_definition && available {
+            if ancestor_has_definition(graph, &entrymap, block.id, &var, &mut FxHashSet::default())
+                && available_on_every_predecessor_path(
+                    graph,
+                    &entrymap,
+                    block.id,
+                    &var,
+                    &mut FxHashSet::default(),
+                    &mut FxHashMap::default(),
+                )
+            {
                 work.push((block.id, var));
                 continue;
             }
@@ -8754,16 +8753,17 @@ pub fn thread_undefined_op_operands(graph: &mut FunctionGraph) {
     }
     // One (block, var) is enough: the first call mints the SSI copy and
     // renames every use in the block (`Variable.copy` / `Block.renamevariables`).
-    let mut seen = HashSet::new();
+    let mut seen = FxHashSet::default();
     work.retain(|(block_id, var)| seen.insert((block_id.0, var.id())));
     for (block_id, var) in work {
-        graph.ensure_variable_at_block(block_id, &var);
+        let mut memo = FxHashMap::default();
+        graph.ensure_variable_at_block_with_memo(block_id, &var, &mut memo, &entrymap);
     }
     // A predecessor `recloseblock` can drop the extra SSI slot on one
     // incoming link while a sibling still carries it. Pad from that
     // sibling so `join_blocks` zip cannot drop the copy then clear its
     // only definition (`ssa.py` `SSA_to_SSI` incoming `link.args`).
-    graph.repair_short_incoming_links();
+    graph.repair_short_incoming_links_with_preds(&entrymap);
 }
 
 /// Sweep the construct-on-stack header remnants that [`fuse_boxing_alloc`]
@@ -12630,10 +12630,12 @@ impl FunctionGraph {
         // inputarg per block (`ssa.py` `SSA_to_SSI`) and the link
         // carries that local, matching
         // `flowspace/flowcontext.py setstate(block.framestate)`.
-        let mut memo = std::collections::HashMap::new();
+        let preds = self.live_predecessor_map();
+        let mut memo = rustc_hash::FxHashMap::default();
         for arg in &mut outputargs {
             if let LinkArg::Value(var) = arg
-                && let Some(local) = self.ensure_variable_at_block_with_memo(block, var, &mut memo)
+                && let Some(local) =
+                    self.ensure_variable_at_block_with_memo(block, var, &mut memo, &preds)
             {
                 *arg = LinkArg::Value(local);
             }
@@ -12763,8 +12765,9 @@ impl FunctionGraph {
         block: BlockId,
         var: &crate::flowspace::model::Variable,
     ) -> Option<crate::flowspace::model::Variable> {
-        let mut memo = std::collections::HashMap::new();
-        self.ensure_variable_at_block_with_memo(block, var, &mut memo)
+        let preds = self.live_predecessor_map();
+        let mut memo = rustc_hash::FxHashMap::default();
+        self.ensure_variable_at_block_with_memo(block, var, &mut memo, &preds)
     }
 
     /// Incoming links from live predecessors.
@@ -12791,14 +12794,16 @@ impl FunctionGraph {
     /// Built once per SSI pass so mixed-phi reachability does not rescan
     /// every block at every ancestor (`DataFlowFamilyBuilder` uses one
     /// `entrymap` for the whole graph).
-    fn live_predecessor_map(&self) -> HashMap<BlockId, Vec<(BlockId, usize)>> {
-        let mut preds: HashMap<BlockId, Vec<(BlockId, usize)>> = HashMap::new();
+    fn live_predecessor_map(&self) -> Vec<Vec<(BlockId, usize)>> {
+        let mut preds: Vec<Vec<(BlockId, usize)>> = vec![Vec::new(); self.blocks.len()];
         for b in &self.blocks {
             if b.dead {
                 continue;
             }
             for (i, exit) in b.exits.iter().enumerate() {
-                preds.entry(exit.target).or_default().push((b.id, i));
+                if let Some(slot) = preds.get_mut(exit.target.0) {
+                    slot.push((b.id, i));
+                }
             }
         }
         preds
@@ -12811,19 +12816,25 @@ impl FunctionGraph {
         &self,
         block: BlockId,
         var: &crate::flowspace::model::Variable,
-        preds: &HashMap<BlockId, Vec<(BlockId, usize)>>,
-        memo: &mut HashMap<usize, bool>,
+        preds: &[Vec<(BlockId, usize)>],
+        memo: &mut rustc_hash::FxHashMap<usize, bool>,
     ) -> bool {
-        self.block_can_reach_var_inner(block, var, preds, memo, &mut HashSet::new())
+        self.block_can_reach_var_inner(
+            block,
+            var,
+            preds,
+            memo,
+            &mut rustc_hash::FxHashSet::default(),
+        )
     }
 
     fn block_can_reach_var_inner(
         &self,
         block: BlockId,
         var: &crate::flowspace::model::Variable,
-        preds: &HashMap<BlockId, Vec<(BlockId, usize)>>,
-        memo: &mut HashMap<usize, bool>,
-        seen: &mut HashSet<usize>,
+        preds: &[Vec<(BlockId, usize)>],
+        memo: &mut rustc_hash::FxHashMap<usize, bool>,
+        seen: &mut rustc_hash::FxHashSet<usize>,
     ) -> bool {
         if let Some(&known) = memo.get(&block.0) {
             return known;
@@ -12835,7 +12846,7 @@ impl FunctionGraph {
         if !seen.insert(block.0) {
             return false;
         }
-        let reached = preds.get(&block).is_some_and(|ps| {
+        let reached = preds.get(block.0).is_some_and(|ps| {
             ps.iter()
                 .any(|&(pred, _)| self.block_can_reach_var_inner(pred, var, preds, memo, seen))
         });
@@ -12859,15 +12870,15 @@ impl FunctionGraph {
         &self,
         block: BlockId,
         var: &crate::flowspace::model::Variable,
-        preds: &HashMap<BlockId, Vec<(BlockId, usize)>>,
+        preds: &[Vec<(BlockId, usize)>],
     ) -> Option<crate::flowspace::model::Variable> {
         self.ssi_variable_at_block_inner(
             block,
             var,
             preds,
-            &mut HashSet::new(),
-            &mut HashMap::new(),
-            &mut HashMap::new(),
+            &mut rustc_hash::FxHashSet::default(),
+            &mut rustc_hash::FxHashMap::default(),
+            &mut rustc_hash::FxHashMap::default(),
         )
     }
 
@@ -12875,10 +12886,10 @@ impl FunctionGraph {
         &self,
         block: BlockId,
         var: &crate::flowspace::model::Variable,
-        preds: &HashMap<BlockId, Vec<(BlockId, usize)>>,
-        visiting: &mut HashSet<usize>,
-        memo: &mut HashMap<usize, Option<crate::flowspace::model::Variable>>,
-        reach_memo: &mut HashMap<usize, bool>,
+        preds: &[Vec<(BlockId, usize)>],
+        visiting: &mut rustc_hash::FxHashSet<usize>,
+        memo: &mut rustc_hash::FxHashMap<usize, Option<crate::flowspace::model::Variable>>,
+        reach_memo: &mut rustc_hash::FxHashMap<usize, bool>,
     ) -> Option<crate::flowspace::model::Variable> {
         if let Some(cached) = memo.get(&block.0) {
             return cached.clone();
@@ -12891,8 +12902,8 @@ impl FunctionGraph {
         if !visiting.insert(block.0) {
             return None;
         }
-        let pred_edges = preds.get(&block).cloned().unwrap_or_default();
-        let inputargs = self.block(block).inputargs.clone();
+        let pred_edges: &[(BlockId, usize)] = preds.get(block.0).map(Vec::as_slice).unwrap_or(&[]);
+        let inputargs = &self.block(block).inputargs;
         let mut found = None;
         'slots: for (i, local) in inputargs.iter().enumerate() {
             // `DataFlowFamilyBuilder.complete` unifies only an opportunity
@@ -12903,7 +12914,7 @@ impl FunctionGraph {
             // is disconnected and does not block reuse.
             let mut saw_match = false;
             let mut mixed = false;
-            for &(pred, idx) in &pred_edges {
+            for &(pred, idx) in pred_edges {
                 let incoming = self
                     .block(pred)
                     .exits
@@ -12960,9 +12971,10 @@ impl FunctionGraph {
         &mut self,
         block: BlockId,
         var: &crate::flowspace::model::Variable,
-        memo: &mut std::collections::HashMap<(usize, u64), crate::flowspace::model::Variable>,
+        memo: &mut rustc_hash::FxHashMap<(usize, u64), crate::flowspace::model::Variable>,
+        preds: &[Vec<(BlockId, usize)>],
     ) -> Option<crate::flowspace::model::Variable> {
-        if let Some(local) = self.ssi_variable_at_block(block, var) {
+        if let Some(local) = self.ssi_variable_at_block_from_preds(block, var, preds) {
             // `ssa.py` `SSA_to_SSI`: a created `w` in the same family as
             // `v` is reused with `block.renamevariables({v: w})`. Finding
             // the family member in `inputargs` does not rewrite remaining
@@ -12981,14 +12993,14 @@ impl FunctionGraph {
                 return Some(local);
             }
             memo.insert(key, local.clone());
-            self.pad_incoming_slot_for_var(block, var, &local, memo);
+            self.pad_incoming_slot_for_var(block, var, &local, memo, preds);
             return Some(local);
         }
         let key = (block.0, var.id());
         if let Some(local) = memo.get(&key) {
             return Some(local.clone());
         }
-        let pred_edges = self.incoming_edges(block);
+        let pred_edges: Vec<(BlockId, usize)> = preds.get(block.0).cloned().unwrap_or_default();
         if pred_edges.is_empty() {
             return None;
         }
@@ -13034,9 +13046,9 @@ impl FunctionGraph {
                 .push(LinkArg::Value(var.clone()));
         }
         for (pred_block, _) in pred_edges {
-            self.carried_from_pred(pred_block, var, memo, block);
+            self.carried_from_pred(pred_block, var, memo, preds, block);
         }
-        self.pad_incoming_slot_for_var(block, var, &local, memo);
+        self.pad_incoming_slot_for_var(block, var, &local, memo, preds);
         Some(local)
     }
 
@@ -13050,18 +13062,22 @@ impl FunctionGraph {
         block: BlockId,
         var: &crate::flowspace::model::Variable,
         local: &crate::flowspace::model::Variable,
-        memo: &mut std::collections::HashMap<(usize, u64), crate::flowspace::model::Variable>,
+        memo: &mut rustc_hash::FxHashMap<(usize, u64), crate::flowspace::model::Variable>,
+        preds: &[Vec<(BlockId, usize)>],
     ) {
         let want = self.block(block).inputargs.len();
         if self.block(block).inputargs.last() != Some(local) {
             return;
         }
-        for (pred_block, exit_idx) in self.incoming_edges(block) {
+        let Some(edges) = preds.get(block.0) else {
+            return;
+        };
+        for &(pred_block, exit_idx) in edges {
             let have = self.block(pred_block).exits[exit_idx].args.len();
             if have + 1 != want {
                 continue;
             }
-            let carried = self.carried_from_pred(pred_block, var, memo, block);
+            let carried = self.carried_from_pred(pred_block, var, memo, preds, block);
             let have = self.block(pred_block).exits[exit_idx].args.len();
             if have + 1 == want {
                 self.block_mut(pred_block).exits[exit_idx]
@@ -13076,7 +13092,7 @@ impl FunctionGraph {
     fn chase_ssi_producer_origin_with_preds(
         &self,
         var: &crate::flowspace::model::Variable,
-        preds: Option<&HashMap<BlockId, Vec<(BlockId, usize)>>>,
+        preds: Option<&[Vec<(BlockId, usize)>]>,
     ) -> (crate::flowspace::model::Variable, bool) {
         let mut cur = var.clone();
         let mut visiting: rustc_hash::FxHashSet<u64> = rustc_hash::FxHashSet::default();
@@ -13115,7 +13131,7 @@ impl FunctionGraph {
                     slot
                 };
                 if let Some(preds) = preds {
-                    if let Some(edges) = preds.get(&b.id) {
+                    if let Some(edges) = preds.get(b.id.0) {
                         for &(pred, idx) in edges {
                             let Some(LinkArg::Value(incoming)) = self
                                 .block(pred)
@@ -13164,7 +13180,7 @@ impl FunctionGraph {
     fn ssi_origin_definition_with_preds(
         &self,
         var: &crate::flowspace::model::Variable,
-        preds: Option<&HashMap<BlockId, Vec<(BlockId, usize)>>>,
+        preds: Option<&[Vec<(BlockId, usize)>]>,
     ) -> Option<crate::flowspace::model::Variable> {
         let (producer, is_origin) = self.chase_ssi_producer_origin_with_preds(var, preds);
         is_origin.then_some(producer)
@@ -13173,7 +13189,13 @@ impl FunctionGraph {
     /// Incoming links that lost extra SSI slots (one predecessor
     /// `recloseblock`'d) are padded from a still-full sibling, chasing
     /// each slot back to the producer `SSA_to_SSI` would append.
+    #[cfg(test)]
     fn repair_short_incoming_links(&mut self) {
+        let preds = self.live_predecessor_map();
+        self.repair_short_incoming_links_with_preds(&preds);
+    }
+
+    fn repair_short_incoming_links_with_preds(&mut self, preds: &[Vec<(BlockId, usize)>]) {
         let targets: Vec<BlockId> = self
             .blocks
             .iter()
@@ -13185,7 +13207,9 @@ impl FunctionGraph {
             if want == 0 {
                 continue;
             }
-            let incoming = self.incoming_edges(target);
+            let Some(incoming) = preds.get(target.0) else {
+                continue;
+            };
             let template: Option<Vec<crate::flowspace::model::Variable>> =
                 incoming.iter().find_map(|&(pred, idx)| {
                     let args = &self.block(pred).exits[idx].args;
@@ -13200,27 +13224,27 @@ impl FunctionGraph {
                 continue;
             };
             let short: Vec<(BlockId, usize)> = incoming
-                .into_iter()
+                .iter()
+                .copied()
                 .filter(|&(pred, idx)| self.block(pred).exits[idx].args.len() < want)
                 .collect();
             if short.is_empty() {
                 continue;
             }
-            let preds = self.live_predecessor_map();
             let producers: Vec<crate::flowspace::model::Variable> = template
                 .iter()
                 .map(|var| {
-                    self.chase_ssi_producer_origin_with_preds(var, Some(&preds))
+                    self.chase_ssi_producer_origin_with_preds(var, Some(preds))
                         .0
                 })
                 .collect();
-            let mut memo = std::collections::HashMap::new();
+            let mut memo = rustc_hash::FxHashMap::default();
             for (pred, idx) in short {
                 let have = self.block(pred).exits[idx].args.len();
                 for slot in have..want {
                     let producer = &producers[slot];
                     let carried = self
-                        .ensure_variable_at_block_with_memo(pred, producer, &mut memo)
+                        .ensure_variable_at_block_with_memo(pred, producer, &mut memo, preds)
                         .unwrap_or_else(|| producer.clone());
                     self.block_mut(pred).exits[idx]
                         .args
@@ -13234,10 +13258,12 @@ impl FunctionGraph {
         &mut self,
         pred_block: BlockId,
         var: &crate::flowspace::model::Variable,
-        memo: &mut std::collections::HashMap<(usize, u64), crate::flowspace::model::Variable>,
+        memo: &mut rustc_hash::FxHashMap<(usize, u64), crate::flowspace::model::Variable>,
+        preds: &[Vec<(BlockId, usize)>],
         target: BlockId,
     ) -> crate::flowspace::model::Variable {
-        if let Some(carried) = self.ensure_variable_at_block_with_memo(pred_block, var, memo) {
+        if let Some(carried) = self.ensure_variable_at_block_with_memo(pred_block, var, memo, preds)
+        {
             return carried;
         }
         let name = self.value_name_for(var);

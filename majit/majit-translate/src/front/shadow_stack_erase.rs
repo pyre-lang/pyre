@@ -2585,9 +2585,21 @@ fn runtime_shadow_stack_body(name: &str) -> bool {
 /// matching registration); `analyze` / `independent_leaf_plan` pass true.
 /// Nested `analyze_in` always classifies its inners with one leaf, so a
 /// cached look-through is depth 2.
+#[cfg(test)]
 fn classify_or_look_through(
     call: &majit_charon_reader::ullbc::CallPayload,
     llbc: &Llbc,
+    in_flight: &[u64],
+    allow_cached: bool,
+) -> Option<(Leaf, bool)> {
+    let root_stack = super::RootStackState::new(llbc);
+    classify_or_look_through_with_root_stack(call, llbc, &root_stack, in_flight, allow_cached)
+}
+
+fn classify_or_look_through_with_root_stack(
+    call: &majit_charon_reader::ullbc::CallPayload,
+    llbc: &Llbc,
+    root_stack: &super::RootStackState,
     in_flight: &[u64],
     allow_cached: bool,
 ) -> Option<(Leaf, bool)> {
@@ -2600,7 +2612,7 @@ fn classify_or_look_through(
     if call_is_anchor_identity(call, llbc) {
         return None;
     }
-    look_through(call, llbc, in_flight, allow_cached)
+    look_through(call, llbc, root_stack, in_flight, allow_cached)
         .ok()
         .map(|leaf| (leaf, false))
 }
@@ -2767,18 +2779,20 @@ fn local0_is_unit(body: &Unstructured, llbc: &Llbc) -> bool {
 fn wrapper_call_leaf(
     call: &majit_charon_reader::ullbc::CallPayload,
     llbc: &Llbc,
+    root_stack: &super::RootStackState,
     in_flight: &[u64],
 ) -> Option<Leaf> {
     match classify_call(call, llbc) {
         Some((Leaf::Unmodeled, _)) => None,
         Some((leaf, _)) => Some(leaf),
-        None => look_through(call, llbc, in_flight, false).ok(),
+        None => look_through(call, llbc, root_stack, in_flight, false).ok(),
     }
 }
 
 fn wrapper_terminators_ok(
     body: &Unstructured,
     llbc: &Llbc,
+    root_stack: &super::RootStackState,
     in_flight: &[u64],
     single_leaf: Option<Leaf>,
 ) -> bool {
@@ -2795,7 +2809,7 @@ fn wrapper_terminators_ok(
                 }
                 match single_leaf {
                     Some(expected) => {
-                        let Some(got) = wrapper_call_leaf(call, llbc, in_flight) else {
+                        let Some(got) = wrapper_call_leaf(call, llbc, root_stack, in_flight) else {
                             return false;
                         };
                         if got != expected || saw_leaf {
@@ -2804,7 +2818,11 @@ fn wrapper_terminators_ok(
                         saw_leaf = true;
                     }
                     None => {
-                        if classify_or_look_through(call, llbc, in_flight, false).is_none() {
+                        if classify_or_look_through_with_root_stack(
+                            call, llbc, root_stack, in_flight, false,
+                        )
+                        .is_none()
+                        {
                             return false;
                         }
                     }
@@ -2841,13 +2859,14 @@ fn wrapper_return_forwards_leaf(
 fn wrapper_forwards_single_leaf(
     body: &Unstructured,
     llbc: &Llbc,
+    root_stack: &super::RootStackState,
     in_flight: &[u64],
     leaf: Leaf,
 ) -> bool {
     let Some(defs) = wrapper_copy_defs(body) else {
         return false;
     };
-    if !wrapper_terminators_ok(body, llbc, in_flight, Some(leaf)) {
+    if !wrapper_terminators_ok(body, llbc, root_stack, in_flight, Some(leaf)) {
         return false;
     }
     let mut leaf_call = None;
@@ -2857,7 +2876,7 @@ fn wrapper_forwards_single_leaf(
         }
         if let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc)
             && !call_is_anchor_identity(call, llbc)
-            && wrapper_call_leaf(call, llbc, in_flight) == Some(leaf)
+            && wrapper_call_leaf(call, llbc, root_stack, in_flight) == Some(leaf)
         {
             leaf_call = Some(call);
             break;
@@ -2877,6 +2896,7 @@ fn wrapper_forwards_single_leaf(
 fn local0_resolves_to_reload_dest(
     body: &Unstructured,
     llbc: &Llbc,
+    root_stack: &super::RootStackState,
     in_flight: &[u64],
     defs: &[Option<WrapperCopySrc>],
 ) -> bool {
@@ -2888,7 +2908,7 @@ fn local0_resolves_to_reload_dest(
             continue;
         };
         if !matches!(
-            classify_or_look_through(call, llbc, in_flight, false),
+            classify_or_look_through_with_root_stack(call, llbc, root_stack, in_flight, false),
             Some((Leaf::ReloadTop | Leaf::SlotTop, _))
         ) {
             continue;
@@ -2908,6 +2928,7 @@ fn local0_resolves_to_reload_dest(
 fn wrapper_forwards_plan(
     body: &Unstructured,
     llbc: &Llbc,
+    root_stack: &super::RootStackState,
     in_flight: &[u64],
     plan: &Plan,
     leaf: Leaf,
@@ -2915,13 +2936,13 @@ fn wrapper_forwards_plan(
     let Some(defs) = wrapper_copy_defs(body) else {
         return false;
     };
-    if !wrapper_terminators_ok(body, llbc, in_flight, None) {
+    if !wrapper_terminators_ok(body, llbc, root_stack, in_flight, None) {
         return false;
     }
     match leaf {
         Leaf::ReloadTop | Leaf::SlotTop => {
             matches!(plan.specials.get(&0), Some(Special::ReloadedRoot))
-                || local0_resolves_to_reload_dest(body, llbc, in_flight, &defs)
+                || local0_resolves_to_reload_dest(body, llbc, root_stack, in_flight, &defs)
         }
         Leaf::ResolveSlot => matches!(plan.specials.get(&0), Some(Special::SlotHandle)),
         Leaf::CacheSlot => local0_is_unit(body, llbc),
@@ -2951,6 +2972,7 @@ fn wrapper_forwards_plan(
 fn look_through(
     call: &majit_charon_reader::ullbc::CallPayload,
     llbc: &Llbc,
+    root_stack: &super::RootStackState,
     in_flight: &[u64],
     allow_cached: bool,
 ) -> Result<Leaf, Refusal> {
@@ -2964,13 +2986,13 @@ fn look_through(
     let Some(fd) = llbc.fn_by_id(id) else {
         return Err(unmodeled_use(&path));
     };
-    if runtime_shadow_stack_body(&fd.item_meta.name_path()) {
+    if runtime_shadow_stack_body(fd.item_meta.name_path_str()) {
         return Err(unmodeled_use(&path));
     }
     if super::frame_anchor::is_helper(fd, llbc) {
         return Err(unmodeled_use(&path));
     }
-    let Some(body) = fd.unstructured() else {
+    let Some(body) = fd.unstructured_transient() else {
         return Err(unmodeled_use(&path));
     };
     let mut nested = Vec::with_capacity(in_flight.len() + 1);
@@ -3003,7 +3025,7 @@ fn look_through(
                 if call_is_anchor_identity(inner, llbc) {
                     continue;
                 }
-                match look_through(inner, llbc, &nested, false) {
+                match look_through(inner, llbc, root_stack, &nested, false) {
                     Ok(leaf) => (
                         leaf,
                         matches!(leaf, Leaf::Get | Leaf::Set | Leaf::CopyRange)
@@ -3028,7 +3050,7 @@ fn look_through(
     if let Some(leaf) = found.filter(|_| !many && !opaque) {
         if !matches!(leaf, Leaf::Get | Leaf::Set | Leaf::CopyRange) || found_index_local == Some(1)
         {
-            if wrapper_forwards_single_leaf(&body, llbc, &nested, leaf) {
+            if wrapper_forwards_single_leaf(&body, llbc, root_stack, &nested, leaf) {
                 return Ok(leaf);
             }
         }
@@ -3038,7 +3060,7 @@ fn look_through(
     if !allow_cached || opaque {
         return Err(unmodeled_use(&path));
     }
-    match analyze_in(&body, llbc, &nested, false) {
+    match analyze_in(&body, llbc, root_stack, &nested, false) {
         Ok(Some(plan))
             if !plan
                 .specials
@@ -3055,24 +3077,34 @@ fn look_through(
                         continue;
                     };
                     if matches!(
-                        classify_or_look_through(inner, llbc, &nested, false),
+                        classify_or_look_through_with_root_stack(
+                            inner, llbc, root_stack, &nested, false
+                        ),
                         Some((Leaf::SlotTop, _))
                     ) {
                         leaf = Leaf::SlotTop;
                         break;
                     }
                 }
-                if !wrapper_forwards_plan(&body, llbc, &nested, &plan, leaf) {
+                if !wrapper_forwards_plan(&body, llbc, root_stack, &nested, &plan, leaf) {
                     return Err(unmodeled_use(&path));
                 }
                 Ok(leaf)
             } else if matches!(plan.specials.get(&0), Some(Special::SlotHandle)) {
-                if !wrapper_forwards_plan(&body, llbc, &nested, &plan, Leaf::ResolveSlot) {
+                if !wrapper_forwards_plan(
+                    &body,
+                    llbc,
+                    root_stack,
+                    &nested,
+                    &plan,
+                    Leaf::ResolveSlot,
+                ) {
                     return Err(unmodeled_use(&path));
                 }
                 Ok(Leaf::ResolveSlot)
             } else {
-                if !wrapper_forwards_plan(&body, llbc, &nested, &plan, Leaf::CacheSlot) {
+                if !wrapper_forwards_plan(&body, llbc, root_stack, &nested, &plan, Leaf::CacheSlot)
+                {
                     return Err(unmodeled_use(&path));
                 }
                 Ok(Leaf::CacheSlot)
@@ -3662,6 +3694,7 @@ struct EraseWalk<'a> {
     mode: WalkMode,
     body: &'a Unstructured,
     llbc: &'a Llbc,
+    root_stack: &'a super::RootStackState,
     classified: &'a HashMap<usize, (Leaf, bool)>,
     forward_blocks: &'a [bool],
     succs: &'a [Vec<u64>],
@@ -4868,7 +4901,12 @@ fn run_erase_walk(cx: &mut EraseWalk<'_>) -> Result<(), Refusal> {
                             resolved_callee_effect(call, llbc, &|id| callee_effect_of(llbc, id));
                         if open > 0
                             && effect.refuses_erase()
-                            && !callee_leftover_is_owned_scope(call, llbc, cx.owned_scope_locals)
+                            && !callee_leftover_is_owned_scope(
+                                call,
+                                llbc,
+                                cx.root_stack,
+                                cx.owned_scope_locals,
+                            )
                         {
                             if crate::decline::enabled() {
                                 eprintln!(
@@ -5728,13 +5766,16 @@ fn run_erase_walk(cx: &mut EraseWalk<'_>) -> Result<(), Refusal> {
 }
 
 /// Build the rewrite, or say why this body keeps its bracket.
+#[cfg(test)]
 fn analyze(body: &Unstructured, llbc: &Llbc) -> Result<Option<Plan>, Refusal> {
-    analyze_in(body, llbc, &[], true)
+    let root_stack = super::RootStackState::new(llbc);
+    analyze_in(body, llbc, &root_stack, &[], true)
 }
 
 fn analyze_in(
     body: &Unstructured,
     llbc: &Llbc,
+    root_stack: &super::RootStackState,
     in_flight: &[u64],
     allow_cached: bool,
 ) -> Result<Option<Plan>, Refusal> {
@@ -5748,7 +5789,13 @@ fn analyze_in(
             continue;
         }
         if let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc)
-            && let Some(class) = classify_or_look_through(call, llbc, in_flight, allow_cached)
+            && let Some(class) = classify_or_look_through_with_root_stack(
+                call,
+                llbc,
+                root_stack,
+                in_flight,
+                allow_cached,
+            )
         {
             classified.insert(bb, class);
         }
@@ -5776,7 +5823,7 @@ fn analyze_in(
     // is its parameter — and the walk below replaces the call with a copy
     // of that slot (`RootSlotGetter`). `push_roots` / `pop_roots` are not
     // in the jitcode, so the registered effect must not keep the bracket.
-    let owned_scope_locals = owned_scope_receiver_locals(body, llbc, &forward_blocks);
+    let owned_scope_locals = owned_scope_receiver_locals(body, llbc, root_stack, &forward_blocks);
     let mut getter_cache: HashMap<u64, Option<SlotGetter>> = HashMap::new();
     // Cached-slot resolve/reload does not publish pins a callee would
     // read, so a body that only has that family is not gated here.
@@ -5790,7 +5837,10 @@ fn analyze_in(
             }
             if let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc)
                 && !classified.contains_key(&bb)
-                && classify_or_look_through(call, llbc, in_flight, false).is_none()
+                && classify_or_look_through_with_root_stack(
+                    call, llbc, root_stack, in_flight, false,
+                )
+                .is_none()
                 && !call_is_anchor_identity(call, llbc)
             {
                 // `reload_import = |i| get(base + i)` is ParamSlots on the
@@ -5873,6 +5923,7 @@ fn analyze_in(
             mode: WalkMode::Probe,
             body,
             llbc,
+            root_stack,
             classified: &classified,
             forward_blocks: &forward_blocks,
             succs: &succs,
@@ -5952,6 +6003,7 @@ fn analyze_in(
             mode: WalkMode::Emit,
             body,
             llbc,
+            root_stack,
             classified: &classified,
             forward_blocks: &forward_blocks,
             succs: &succs,
@@ -7317,7 +7369,12 @@ fn find_mirror_store(
 /// the full bracket plan refuses (dynamic `publish`, an unmodeled walker)
 /// so `gc_current_object_address` still does not residualize. ReloadTop
 /// stays on the full plan (`shadowcolor.py` `postprocess_double_check`).
-fn independent_leaf_plan(body: &Unstructured, llbc: &Llbc, in_flight: &[u64]) -> Option<Plan> {
+fn independent_leaf_plan(
+    body: &Unstructured,
+    llbc: &Llbc,
+    root_stack: &super::RootStackState,
+    in_flight: &[u64],
+) -> Option<Plan> {
     let mut plan = Plan {
         specials: HashMap::new(),
         removed: HashMap::new(),
@@ -7336,7 +7393,9 @@ fn independent_leaf_plan(body: &Unstructured, llbc: &Llbc, in_flight: &[u64]) ->
         let Ok(TermKind::Call { call, target, .. }) = block.term_ref(llbc) else {
             continue;
         };
-        let Some((leaf, method)) = classify_or_look_through(call, llbc, in_flight, true) else {
+        let Some((leaf, method)) =
+            classify_or_look_through_with_root_stack(call, llbc, root_stack, in_flight, true)
+        else {
             continue;
         };
         if !leaf_is_depth_independent(leaf) {
@@ -7415,6 +7474,16 @@ pub(super) fn erase_shadow_stack(
     body: &Unstructured,
     llbc: &Llbc,
 ) -> Result<Option<Unstructured>, Refusal> {
+    let root_stack = super::RootStackState::new(llbc);
+    erase_shadow_stack_with_root_stack(fd, body, llbc, &root_stack)
+}
+
+pub(super) fn erase_shadow_stack_with_root_stack(
+    fd: &FunDecl,
+    body: &Unstructured,
+    llbc: &Llbc,
+    root_stack: &super::RootStackState,
+) -> Result<Option<Unstructured>, Refusal> {
     if fd.body.is_none() {
         return Ok(None);
     }
@@ -7436,10 +7505,10 @@ pub(super) fn erase_shadow_stack(
     // The JSON rebuild parses every terminator kind. A body with no bracket
     // never reads that tree (`analyze` returns `None`), so build it only
     // once a plan exists.
-    let plan = match analyze_in(body, llbc, &[fd.def_id], true) {
+    let plan = match analyze_in(body, llbc, root_stack, &[fd.def_id], true) {
         Ok(Some(plan)) => plan,
         Ok(None) => return Ok(None),
-        Err(reason) => match independent_leaf_plan(body, llbc, &[fd.def_id]) {
+        Err(reason) => match independent_leaf_plan(body, llbc, root_stack, &[fd.def_id]) {
             Some(plan) => plan,
             None => return Err(reason),
         },
@@ -7684,20 +7753,22 @@ fn inline_stack_helpers(
 
 /// [`erase_shadow_stack`] after splicing the `always_inline` stack helpers,
 /// falling back to the body as extracted when the spliced body does not
-/// erase. Shared by [`erase_or_keep`] and the census helper
+/// erase. Shared by [`erase_or_keep_with_root_stack`] and the census helper
 /// `gcroot::erased_root_bracket_guards`, so both make one decision.
-pub(super) fn erase_after_inlining(
+pub(super) fn erase_after_inlining_with_root_stack(
     fd: &FunDecl,
     body: &Unstructured,
     llbc: &Llbc,
+    root_stack: &super::RootStackState,
     always_inline: &dyn Fn(&FunDecl) -> bool,
 ) -> Result<Option<Unstructured>, Refusal> {
     if let Some(spliced) = inline_stack_helpers(fd, body, llbc, always_inline) {
-        if let Ok(Some(erased)) = erase_shadow_stack(fd, &spliced, llbc) {
+        if let Ok(Some(erased)) = erase_shadow_stack_with_root_stack(fd, &spliced, llbc, root_stack)
+        {
             return Ok(Some(erased));
         }
     }
-    erase_shadow_stack(fd, body, llbc)
+    erase_shadow_stack_with_root_stack(fd, body, llbc, root_stack)
 }
 
 /// [`erase_shadow_stack`], falling back to the body as extracted.  A refusal is
@@ -7709,13 +7780,25 @@ pub(super) fn erase_after_inlining(
 /// `CannotInline`). `ShadowStackFrameworkGCTransformer.push_roots` /
 /// `pop_roots` run afterwards on the inlined graphs. Erase is the inverse
 /// of that transform, so it splices those helpers before `analyze`.
+#[cfg(test)]
 pub(super) fn erase_or_keep(
     fd: &FunDecl,
     body: Unstructured,
     llbc: &Llbc,
     always_inline: &dyn Fn(&FunDecl) -> bool,
 ) -> Unstructured {
-    match erase_after_inlining(fd, &body, llbc, always_inline) {
+    let root_stack = super::RootStackState::new(llbc);
+    erase_or_keep_with_root_stack(fd, body, llbc, &root_stack, always_inline)
+}
+
+pub(super) fn erase_or_keep_with_root_stack(
+    fd: &FunDecl,
+    body: Unstructured,
+    llbc: &Llbc,
+    root_stack: &super::RootStackState,
+    always_inline: &dyn Fn(&FunDecl) -> bool,
+) -> Unstructured {
+    match erase_after_inlining_with_root_stack(fd, &body, llbc, root_stack, always_inline) {
         Ok(Some(erased)) => erased,
         Ok(None) => {
             let mut body = body;
@@ -8211,8 +8294,14 @@ fn call_fun_decl_id(call: &majit_charon_reader::ullbc::CallPayload) -> Option<u6
     super::regular_call_fun_decl_id(&reg.kind)
 }
 
-fn call_returns_owned_scope(call: &majit_charon_reader::ullbc::CallPayload, llbc: &Llbc) -> bool {
-    call_fun_decl_id(call).is_some_and(|id| super::fn_returns_owned_scope(llbc, id))
+fn call_returns_owned_scope(
+    call: &majit_charon_reader::ullbc::CallPayload,
+    llbc: &Llbc,
+    root_stack: &super::RootStackState,
+) -> bool {
+    call_fun_decl_id(call).is_some_and(|id| {
+        super::RootStackAnalyzer::new(llbc, root_stack).fn_returns_owned_scope(id)
+    })
 }
 
 /// Dest owns the leftover this call publishes: the callee returns an own
@@ -8560,6 +8649,7 @@ fn drop_receiver_index_copies(body: &Unstructured) -> (HashSet<usize>, HashSet<u
 fn owned_scope_receiver_locals(
     body: &Unstructured,
     llbc: &Llbc,
+    root_stack: &super::RootStackState,
     forward_blocks: &[bool],
 ) -> HashSet<usize> {
     let mut owned = HashSet::new();
@@ -8570,7 +8660,7 @@ fn owned_scope_receiver_locals(
         if let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc)
             && classify_call(call, llbc).is_none()
             && resolved_callee_effect(call, llbc, &|id| callee_effect_of(llbc, id)).refuses_erase()
-            && call_returns_owned_scope(call, llbc)
+            && call_returns_owned_scope(call, llbc, root_stack)
             && let Some(dest) = place_local(&call.dest)
         {
             owned.insert(dest);
@@ -8620,13 +8710,14 @@ fn owned_scope_receiver_locals(
 fn callee_leftover_is_owned_scope(
     call: &majit_charon_reader::ullbc::CallPayload,
     llbc: &Llbc,
+    root_stack: &super::RootStackState,
     owned: &HashSet<usize>,
 ) -> bool {
     let effect = resolved_callee_effect(call, llbc, &|id| callee_effect_of(llbc, id));
     if effect.observes {
         return false;
     }
-    if call_returns_owned_scope(call, llbc) {
+    if call_returns_owned_scope(call, llbc, root_stack) {
         return true;
     }
     !effect.param_slots.is_empty()

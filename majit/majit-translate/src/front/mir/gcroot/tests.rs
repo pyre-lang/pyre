@@ -8782,3 +8782,37 @@ fn open_parent_clause_is_refused_by_concrete_trait_refs() {
         "ParentClause of an open parent impl must stay Clause"
     );
 }
+
+#[test]
+fn gc_root_scope_path_predicates_match_expected_shapes() {
+    assert!(super::gc_root_scope_type_path("gc_roots::RootScope"));
+    assert!(super::gc_root_scope_type_path(
+        "pyre_object::gc_roots::RootScope"
+    ));
+    assert!(!super::gc_root_scope_type_path(
+        "pyre_object::gc_roots::RootScope::close"
+    ));
+    assert!(!super::gc_root_scope_type_path("other::RootScope"));
+
+    assert!(super::gc_rooted_items_type_path("gc_roots::RootedItems"));
+    assert!(super::gc_rooted_items_type_path(
+        "pyre_object::gc_roots::RootedItems"
+    ));
+    assert!(!super::gc_rooted_items_type_path("other::RootedItems"));
+
+    assert!(super::gc_root_scope_residual_method_path(
+        "pyre_object::gc_roots::RootScope::set"
+    ));
+    assert!(super::gc_root_scope_residual_method_path(
+        "pyre_object::gc_roots::<Impl>::drop_in_place"
+    ));
+    assert!(super::gc_root_scope_residual_method_path(
+        "pyre_object::gc_roots::root_scope_close_word"
+    ));
+    assert!(!super::gc_root_scope_residual_method_path(
+        "pyre_object::gc_roots::helper"
+    ));
+    assert!(!super::gc_root_scope_residual_method_path(
+        "other::RootScope::set"
+    ));
+}
