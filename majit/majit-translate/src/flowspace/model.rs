@@ -5864,7 +5864,9 @@ pub struct GraphFunc {
     /// Upstream `func._cannot_really_call_random_things_`, read by
     /// `rclass.py InstanceRepr.check_graph_of_del_does_not_call_too_much`:
     /// the walk from a `__del__` graph does not continue through this
-    /// graph. `false` mirrors the "attribute absent" upstream default.
+    /// graph. `false` mirrors the "attribute absent" upstream default. No
+    /// translated class has a `__del__`, so nothing sets it yet; a marked
+    /// function needs the attribute carried here once one does.
     pub _cannot_really_call_random_things_: bool,
     /// Upstream `func._always_inline_`, consumed by
     /// `translator/backendopt/inline.py always_inline`.

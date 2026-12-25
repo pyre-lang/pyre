@@ -582,6 +582,16 @@ pub unsafe fn walk_enrolled_code_roots(
             &mut *(&mut code.co_varnames as *mut *mut pyre_object::FixedObjectArray
                 as *mut majit_ir::GcRef),
         );
+        // `co_freevars[*]` / `co_cellvars[*]`: the same array, zero-length
+        // when the code has none.
+        visitor(
+            &mut *(&mut code.co_freevars as *mut *mut pyre_object::FixedObjectArray
+                as *mut majit_ir::GcRef),
+        );
+        visitor(
+            &mut *(&mut code.co_cellvars as *mut *mut pyre_object::FixedObjectArray
+                as *mut majit_ir::GcRef),
+        );
         // mapdict.py CacheEntry: `_fill_cache` stores `map_wref` /
         // `attr_wref` (`weakref.ref`) and `w_method`. The CacheEntry
         // hangs off `PyCode._mapdict_caches` as a raw Vec, so this
@@ -4647,7 +4657,10 @@ impl PyFrame {
             slot
         };
         if value == PY_NULL {
-            return Err(crate::pyframe::deref_unbound_error(self_.code(), deref_idx));
+            return Err(crate::runtime_ops::raise_exc_unbound(
+                self_.pycode as PyObjectRef,
+                deref_idx,
+            ));
         }
         Ok(value)
     }
@@ -5675,14 +5688,8 @@ impl OpcodeStepExecutor for PyFrame {
     /// If the slot holds a cell object, dereference it to get the value.
     fn load_deref(&mut self, idx: usize) -> Result<(), PyError> {
         let slot = locals_w!(self)[idx];
-        let value = if !slot.is_null() && unsafe { pyre_object::is_cell(slot) } {
-            unsafe { pyre_object::w_cell_get(slot) }
-        } else {
-            slot
-        };
-        if value == PY_NULL {
-            return Err(crate::pyframe::deref_unbound_error(self.code(), idx));
-        }
+        let value =
+            crate::runtime_ops::load_deref_value(slot, self.pycode as PyObjectRef, idx as i64)?;
         self.push(value);
         Ok(())
     }
@@ -5770,7 +5777,10 @@ impl OpcodeStepExecutor for PyFrame {
             slot
         };
         if contents == PY_NULL {
-            return Err(crate::pyframe::deref_unbound_error(self.code(), idx));
+            return Err(crate::runtime_ops::raise_exc_unbound(
+                self.pycode as PyObjectRef,
+                idx,
+            ));
         }
         if is_cell {
             unsafe { pyre_object::w_cell_set(slot, PY_NULL) };

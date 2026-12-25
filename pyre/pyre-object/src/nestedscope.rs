@@ -365,18 +365,26 @@ pub fn cell_locks_after_fork_child() {
 
 /// Set the value stored in a cell (nestedscope.py `Cell.set`).
 ///
+/// Returns the cell. The stripe wait can collect, so a caller that uses the
+/// cell again takes the returned pointer and not `obj`.
+///
 /// # Safety
 /// `obj` must point to a valid `Cell`.
 #[inline]
-pub unsafe fn w_cell_set(obj: PyObjectRef, value: PyObjectRef) {
+pub unsafe fn w_cell_set(obj: PyObjectRef, value: PyObjectRef) -> PyObjectRef {
     if crate::gil_ready::gil_ready_word() != 0 {
         return unsafe { w_cell_set_locked(obj, value) };
     }
-    unsafe { w_cell_set_unlocked(obj, value) }
+    unsafe { w_cell_set_unlocked(obj, value) };
+    obj
 }
 
 /// A contended stripe wait may collect and move a nursery cell: pin the cell and `value` before the wait and reload both after it.
-unsafe fn w_cell_set_locked(obj: PyObjectRef, value: PyObjectRef) {
+///
+/// `Cell.set` takes no lock upstream, so a trace keeps the whole locked store
+/// in one residual call.
+#[majit_macros::dont_look_inside]
+unsafe fn w_cell_set_locked(obj: PyObjectRef, value: PyObjectRef) -> PyObjectRef {
     let _roots = crate::gc_roots::push_roots();
     let cell_slot = crate::gc_roots::pin_roots(&[obj, value]);
     let value_slot = cell_slot + 1;
@@ -390,7 +398,8 @@ unsafe fn w_cell_set_locked(obj: PyObjectRef, value: PyObjectRef) {
             crate::gc_roots::shadow_stack_get(cell_slot),
             crate::gc_roots::shadow_stack_get(value_slot),
         )
-    }
+    };
+    crate::gc_roots::shadow_stack_get(cell_slot)
 }
 
 #[inline]
@@ -399,17 +408,23 @@ unsafe fn w_cell_set_unlocked(obj: PyObjectRef, value: PyObjectRef) {
     // mutation.  The first binding of a cellvar does not, which is what keeps
     // the ordinary write-once closure variable foldable.
     let cell = obj as *mut Cell;
-    if !unsafe { (*cell).contents }.is_null() {
-        let family = unsafe { (*cell).family as *const CellFamily };
-        if !family.is_null() {
-            unsafe { (*family).set_ever_mutated(true) };
-        }
+    let family = unsafe { (*cell).family as *const CellFamily };
+    if !family.is_null()
+        && !unsafe { (*family).ever_mutated.get() }
+        && !unsafe { (*cell).contents }.is_null()
+    {
+        unsafe { (*family).set_ever_mutated(true) };
     }
     unsafe { (*cell).contents = value }
     // The cell may already be old; storing a possibly-nursery `value` into it needs the
     // incminimark write barrier (incminimark.py write_barrier_from_array) so the next minor
     // collection scans the cell and relocates the young value held only by `contents`.
-    crate::gc_hook::try_gc_write_barrier(obj as crate::gc_hook::GCREF);
+    // A trace records the store as a `SETFIELD_GC`, and the backend emits that
+    // barrier (`rewrite.py handle_write_barrier_setfield`); a call here would
+    // also force a virtual cell.
+    if !majit_rlib::jit::we_are_jitted() {
+        crate::gc_hook::try_gc_write_barrier(obj as crate::gc_hook::GCREF);
+    }
 }
 
 /// Clear a cell (nestedscope.py `Cell.delete`).  Records the mutation

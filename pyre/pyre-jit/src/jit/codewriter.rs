@@ -6792,25 +6792,24 @@ fn register_helper_fn_pointers(
         cpu.super_attr_unwrap_fn as *const (),
         CallFlavor::PlainCannotRaise,
     );
-    // `bh_load_deref_value_fn` reads a cell's contents (mutable heap) and
-    // raises on an unbound free variable; it runs no user code, so `Plain`
-    // (CanRaise, no virtualizable force) rather than `MayForce`.  Appended
-    // last to preserve fn_ptr indices.
+    // Fallback for a build without a fully bound `load_deref_value` body.  It
+    // reads a cell's contents (mutable heap) and raises on an unbound
+    // variable; it runs no user code, so `Plain` (CanRaise, no virtualizable
+    // force) rather than `MayForce`.  Appended last to preserve fn_ptr indices.
     let load_deref_value_fn = bind(
         assembler,
         cpu.load_deref_value_fn as *const (),
         CallFlavor::Plain,
     );
-    // `bh_store_deref_value_fn` mutates a cell's contents (or returns the raw
-    // slot value); it runs no user code and never raises.  `pyopcode.py:574
-    // STORE_DEREF` is `cell.set(w_newvalue)` — a heap write that cannot raise,
-    // so `PlainCannotRaise` (writes heap, no `guard_no_exception`) is the closer
-    // effect shape than `Plain` (treated as can-raise).  Appended last to
-    // preserve fn_ptr indices.
+    // Fallback for a build without a fully bound `store_deref_value` body.  It
+    // mutates a cell's contents (or returns the raw slot value).
+    // `pyopcode.py STORE_DEREF` is `cell.set(w_newvalue)`, and this call has no
+    // analyzed write set to name the fields it writes, so `Plain`.  Appended
+    // last to preserve fn_ptr indices.
     let store_deref_value_fn = bind(
         assembler,
         cpu.store_deref_value_fn as *const (),
-        CallFlavor::PlainCannotRaise,
+        CallFlavor::Plain,
     );
     // `bh_make_cell_fn` allocates a fresh cell (or returns the existing one);
     // it runs no user code and never raises → `Plain`.  Appended last to
@@ -16716,14 +16715,14 @@ impl CodeWriter {
                         // `i` is a unified localsplus index read exactly like
                         // LOAD_FAST (the vable getarrayitem path, inlining-safe
                         // via `frame_var`).  The `load_deref_value(cell, code,
-                        // deref_idx)` HLOp → `residual_call_ir_r(
-                        // load_deref_value_fn, ListR[cell, code],
-                        // ListI[deref_idx])` dereferences the cell and raises
-                        // the named unbound-variable NameError
-                        // (`bh_load_deref_value_fn`, CallFlavor::Plain — reads
-                        // heap, runs no user code).  `deref_idx` is the unified
-                        // localsplus index the residual resolves the variable
-                        // name with through `code`.
+                        // deref_idx)` HLOp → `inline_call_ir_r(
+                        // load_deref_value, ListI[deref_idx],
+                        // ListR[cell, code])`, or the `jit_load_deref_value`
+                        // residual when the body is not fully bound,
+                        // dereferences the cell and raises the named
+                        // unbound-variable NameError.  `deref_idx` is the
+                        // unified localsplus index that names the variable
+                        // through `code`.
                         Instruction::LoadDeref { i } => {
                             let deref_idx = i.get(op_arg).as_usize() as u16;
                             let code_const: super::flow::FlowValue = super::flow::Constant::new(
@@ -16913,10 +16912,10 @@ impl CodeWriter {
                         // the stack for that value, which lands on the
                         // virtualizable identity entry. The
                         // `store_deref_value(cell, value)` HLOp →
-                        // `residual_call_r_r(store_deref_value_fn,
-                        // ListR[cell, value])` mutates the cell's contents in
-                        // place (`bh_store_deref_value_fn`, PlainCannotRaise —
-                        // writes heap, runs no user code) and returns the slot value:
+                        // `inline_call_r_r(store_deref_value,
+                        // ListR[cell, value])`, or the `jit_store_deref_value`
+                        // residual when the body is not fully bound, mutates
+                        // the cell's contents in place and returns the slot value:
                         // the unchanged cell for a cell slot, or the raw
                         // `value` for a non-cell slot. The result is stored
                         // back into the slot via `setarrayitem_vable_r`

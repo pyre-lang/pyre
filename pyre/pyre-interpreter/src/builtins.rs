@@ -14675,6 +14675,7 @@ fn invalid_int_literal(w_source: PyObjectRef, base: u32) -> crate::PyError {
         b'R',
         xstring0 as pyre_object::gc_hook::GCREF,
         xstring1 as pyre_object::gc_hook::GCREF,
+        false,
     )
 }
 

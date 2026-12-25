@@ -35,9 +35,7 @@ class B:
         return False
 
 
-def alternating_with(n):
-    a = A()
-    b = B()
+def alternating_with(a, b, n):
     total = 0
     i = 0
     while i < WARM:
@@ -55,8 +53,7 @@ def alternating_with(n):
     return total
 
 
-def class_reassign_with(n):
-    x = A()
+def class_reassign_with(x, n):
     total = 0
     i = 0
     while i < n:
@@ -85,11 +82,7 @@ def _devolve(obj):
         i += 1
 
 
-def devolved_load_attr(n):
-    a = DA()
-    b = DB()
-    _devolve(a)
-    _devolve(b)
+def devolved_load_attr(a, b, n):
     total = 0
     i = 0
     while i < n:
@@ -99,4 +92,26 @@ def devolved_load_attr(n):
     return total
 
 
-print(alternating_with(N) + class_reassign_with(N) + devolved_load_attr(N))
+# `must_compile` keys a failing ref GUARD_VALUE by the object's address
+# (compile.py `lltype.cast_ptr_to_int`). Create the receivers and their maps
+# first and fill the nursery, so a minor collection does not move them or the
+# classes mid-warm-up and restart their counters at a point set by the startup
+# allocation: without it, guard_failures reads up to 811 instead of 612 where
+# the 4MB nursery fills inside a loop. `split` allocates outside any trace, and
+# unlike `gc.collect` it is there in a build without `pyre-module`.
+a, b, x = A(), B(), A()
+for obj in (a, b, x):
+    with obj:
+        pass
+x.__class__ = B
+x.__class__ = A
+da, db = DA(), DB()
+_devolve(da)
+_devolve(db)
+("xy " * 200000).split()
+
+print(
+    alternating_with(a, b, N)
+    + class_reassign_with(x, N)
+    + devolved_load_attr(da, db, N)
+)

@@ -4072,6 +4072,22 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_interpreter::runtime_ops::set_function_attribute",
         crate::runtime_ops::jit_set_function_attribute,
     );
+    cp3!(
+        &mut entries,
+        "pyre_interpreter::runtime_ops::load_deref_value",
+        crate::runtime_ops::jit_load_deref_value,
+    );
+    cp2!(
+        &mut entries,
+        "pyre_interpreter::runtime_ops::store_deref_value",
+        crate::runtime_ops::jit_store_deref_value,
+    );
+    // `pyopcode.py raise_exc_unbound`, the unbound arm of `load_deref_value`.
+    cp2!(
+        &mut entries,
+        "pyre_interpreter::runtime_ops::raise_exc_unbound",
+        crate::runtime_ops::__majit_call_target_raise_exc_unbound,
+    );
     cpa2!(
         &mut entries,
         "pyre_interpreter::opcode_ops::jit_getitem",
@@ -8272,6 +8288,13 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_interpreter::pyframe::npure_cellvars",
         "pyre_interpreter::npure_cellvars",
         crate::pyframe::npure_cellvars,
+    );
+
+    pa2!(
+        &mut entries,
+        "pyre_interpreter::pyframe::nth_pure_cellvar_index",
+        "pyre_interpreter::nth_pure_cellvar_index",
+        crate::pyframe::nth_pure_cellvar_index,
     );
 
     // LoadFast/LoadFastBorrow/LoadFastCheck arm folding helpers.  Both
@@ -12787,6 +12810,19 @@ mod tests {
             (
                 "pyre_interpreter::runtime_ops::set_function_attribute",
                 crate::runtime_ops::jit_set_function_attribute as *const () as usize as i64,
+            ),
+            (
+                "pyre_interpreter::runtime_ops::load_deref_value",
+                crate::runtime_ops::jit_load_deref_value as *const () as usize as i64,
+            ),
+            (
+                "pyre_interpreter::runtime_ops::store_deref_value",
+                crate::runtime_ops::jit_store_deref_value as *const () as usize as i64,
+            ),
+            (
+                "pyre_interpreter::runtime_ops::raise_exc_unbound",
+                crate::runtime_ops::__majit_call_target_raise_exc_unbound as *const () as usize
+                    as i64,
             ),
             (
                 "pyre_interpreter::baseobjspace::dict_display_setitem",

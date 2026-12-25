@@ -1,10 +1,14 @@
 # pyre-check: max-pypy-ratio=11
+# pyre-check: trace-shape=run_readonly:absent=CallR,run_nonlocal:absent=CallR,present=SetfieldGc
 # gh#498 guard: a branch resume must keep the current closure-call result
 # local, across the three freevar flavours.
 #
 #   readonly   — the closure only reads a freevar;
 #   list_cell  — it appends to a list held in a cell;
 #   nonlocal   — it rebinds the freevar itself.
+#
+# LOAD_DEREF and STORE_DEREF trace `Cell.get` / `Cell.set`, so neither loop may
+# keep a residual call for its freevar, and the rebind is a recorded store.
 #
 # Each flavour keeps its own driver loop so the closure stays a direct call
 # from the hot loop, as it was when these lived in separate files.

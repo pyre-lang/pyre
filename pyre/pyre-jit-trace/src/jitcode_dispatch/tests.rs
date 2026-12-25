@@ -11725,17 +11725,30 @@ fn alloc_records_the_alloc_and_writes_the_ref_dst() {
     }
 }
 
-/// Backend stub for the allocation-rooting tests: `bh_new*` hands back one
-/// caller-owned block so the recorded ref names real storage.
+/// Backend stub for the walks that allocate: `bh_new*` hands back
+/// caller-owned blocks, in order, so each recorded ref names real storage of
+/// its own. With no block left the allocation is refused.
 struct AllocTestCpu {
-    block: i64,
+    blocks: std::cell::RefCell<std::collections::VecDeque<i64>>,
+}
+
+impl AllocTestCpu {
+    fn new(blocks: impl IntoIterator<Item = i64>) -> Self {
+        Self {
+            blocks: std::cell::RefCell::new(blocks.into_iter().collect()),
+        }
+    }
+
+    fn next_block(&self) -> i64 {
+        self.blocks.borrow_mut().pop_front().unwrap_or(0)
+    }
 }
 impl majit_backend::Backend for AllocTestCpu {
     fn bh_new(&self, _sizedescr: &majit_jitcode::jitcode::BhDescr) -> i64 {
-        self.block
+        self.next_block()
     }
     fn bh_new_with_vtable(&self, _sizedescr: &majit_jitcode::jitcode::BhDescr) -> i64 {
-        self.block
+        self.next_block()
     }
     fn compile_loop(
         &self,
@@ -11804,13 +11817,12 @@ impl majit_backend::Backend for AllocTestCpu {
 fn alloc_result_is_stamped_onto_its_recorded_op(opname: &str, expected_opcode: OpCode) {
     // Real backing storage: the recorded ref names this allocation.
     let block: Box<[usize; 32]> = Box::new([0; 32]);
-    let cpu = AllocTestCpu {
-        block: block.as_ref().as_ptr() as i64,
-    };
+    let block_addr = block.as_ref().as_ptr() as i64;
+    let cpu = AllocTestCpu::new([block_addr]);
     let stamped = drive_alloc_with_descr(opname, expected_opcode, Some(&cpu));
     assert_eq!(
         stamped,
-        Some(Value::Ref(majit_ir::GcRef(cpu.block as usize))),
+        Some(Value::Ref(majit_ir::GcRef(block_addr as usize))),
         "`{opname}` must stamp the allocation onto its recorded op — that cell \
          is the GC root the walk relies on",
     );
@@ -11843,7 +11855,7 @@ fn new_with_vtable_refused_allocation_aborts_before_recording() {
         .expect("live must be in the runtime instruction table");
     let code = [nwv_byte, 0, 0, 0, live_byte, 0, 0];
     let descr_pool = vec![crate::descr::w_int_size_descr()];
-    let cpu = AllocTestCpu { block: 0 };
+    let cpu = AllocTestCpu::new([]);
     let mut tc = TraceCtx::for_test_types(&[]);
     tc.set_cpu(Some(&cpu));
     let mut regs_r = [OpRef::NONE];
@@ -15417,9 +15429,7 @@ fn store_attr_add_bakes_forwarded_new_map_after_shape_guard_collects() {
     // `field_sanity_load`, which needs a wired cpu. `AllocTestCpu` uses
     // the default `bh_getfield_gc_r` (a real pointer-width load).
     let dummy_block: Box<[usize; 8]> = Box::new([0; 8]);
-    let cpu = AllocTestCpu {
-        block: dummy_block.as_ref().as_ptr() as i64,
-    };
+    let cpu = AllocTestCpu::new([dummy_block.as_ref().as_ptr() as i64]);
     let mut tc = fresh_trace_ctx();
     tc.set_cpu(Some(&cpu));
     let obj = tc.record_op(majit_ir::OpCode::New, &[]);
@@ -15468,28 +15478,242 @@ fn store_attr_add_bakes_forwarded_new_map_after_shape_guard_collects() {
     );
 }
 
+/// Install a portal body holding one Ref-returning residual CALL and the
+/// `-live-` after it. Returns the installed jitcode, the CALL's pc and that
+/// `-live-`'s pc.
+fn install_call_result_root(name: &str) -> (*const crate::state::JitCode, usize, usize) {
+    use pyre_interpreter::{compile_exec, w_code_new};
+
+    let (code, call_pc, live_pc) = for_iter_residual_then_live();
+    assert_eq!(
+        crate::jitcode_dispatch::call_result_register_in(&code, live_pc),
+        CallResultRegister::Reg('r', 0),
+        "post-call -live- names dest color 0"
+    );
+
+    let runtime_jc = majit_metainterp::jitcode::JitCode::new(name);
+    runtime_jc.set_body(majit_jitcode::jitcode::JitCodeBody {
+        code,
+        startpoints: Some([call_pc, live_pc].into_iter().collect()),
+        c_num_regs_i: 1,
+        c_num_regs_r: 1,
+        ..Default::default()
+    });
+    let py_code = compile_exec("None").expect("test code should compile");
+    let raw_ptr = Box::into_raw(Box::new(py_code));
+    let w_code = w_code_new(raw_ptr as *const ()).unwrap() as *const ();
+    let mut pyjit = crate::PyJitCode::skeleton(raw_ptr);
+    pyjit.jitcode = std::sync::Arc::new(runtime_jc);
+    pyjit.metadata.is_drained = true;
+    pyjit.metadata.n_py_instrs = 1;
+    pyjit.metadata.forward_py_pc_marker_by_jit_pc = vec![(call_pc, 0), (live_pc, 0)];
+    pyjit.metadata.forward_py_pc_pred_by_jit_pc = vec![(call_pc, 0), (live_pc, 0)];
+    pyjit
+        .metadata
+        .after_residual_fallthrough_py_pc_marker_by_jit_pc = vec![(call_pc, 0)];
+    pyjit.metadata.depth_trivia_marker_by_jit_pc = vec![(live_pc, Some(0))];
+    pyjit.metadata.after_residual_call_resume_marker_by_jit_pc = vec![(call_pc, Some(live_pc))];
+    pyjit.metadata.result_color_after_residual_marker_by_jit_pc = vec![(call_pc, Some(0))];
+    pyjit.stamp_w_code(w_code);
+    let installed = crate::state::install_jitcode_for(w_code, std::sync::Arc::new(pyjit))
+        as *const crate::state::JitCode;
+    (installed, call_pc, live_pc)
+}
+
+/// Walk the build-time body `path` as the helper frame a codewriter
+/// `inline_call_*` pushes from a portal CALL.
+fn walk_deref_outcome(
+    tc: &mut TraceCtx,
+    path: &str,
+    int_args: &[OpRef],
+    int_concretes: &[ConcreteValue],
+    ref_args: &[OpRef],
+    ref_concretes: &[ConcreteValue],
+) -> DispatchOutcome {
+    let jc = crate::jitcode_runtime::pathed_jitcode(path)
+        .unwrap_or_else(|| panic!("{path} must be present in ALL_JITCODES"));
+    let body = super::sub_jitcode_body_by_index(jc.index()).expect("body by index");
+    let (installed, call_pc, live_pc) = install_call_result_root("deref_root_call");
+    // The body branches on the fields it reads, so the walk loads them, and an
+    // allocation it records is stored into.
+    let storage: Vec<Box<[usize; 32]>> = (0..4).map(|_| Box::new([0; 32])).collect();
+    let cpu = AllocTestCpu::new(storage.iter().map(|block| block.as_ptr() as i64));
+    tc.set_cpu(Some(&cpu));
+
+    let dest = dummy_same_as_r_box(tc);
+    let mut snapshot_sym = crate::state::PyreSym::new_uninit(dest);
+    snapshot_sym.jitcode = installed;
+    snapshot_sym.nlocals = 0;
+    snapshot_sym.valuestackdepth = 0;
+    let mut mode = test_fbw_mode();
+    mode.snapshot_sym = &snapshot_sym;
+    let session = std::cell::RefCell::new(WalkSession::default());
+    let regs_i = [tc.const_int(0)];
+    let mut concrete_i = Vec::new();
+    let mut wc = WalkContext {
+        frame_state: WalkFrameState::new(WalkFrameStateData::default()),
+        inline_callee_consts: None,
+        fbw_mode: mode,
+        session: &session,
+        registers_r: &RegisterBank::new([dest]),
+        registers_i: &RegisterBank::new(regs_i),
+        registers_f: &RegisterBank::default(),
+        concrete_registers_i: &mut concrete_i,
+        descr_refs: &[],
+        raw_descrs: RawDescrPool::Global,
+        is_authoritative_executor: true,
+        trace_ctx: tc,
+        metainterp: None,
+        is_top_level: true,
+        sub_jitcode_lookup: &no_sub_jitcodes,
+        entry_py_pc: EntryPyPc::Jit(call_pc),
+        outer_resume_marker_jit_pc: Some(live_pc),
+        outer_jitcode_index: unsafe { (*installed).index as u32 },
+        pending_guard_snapshot_error: None,
+        live_before_jit_pc: usize::MAX,
+        live_after_jit_pc: live_pc,
+    };
+    let outcome = super::specialize::run_codewriter_helper_inline_call(
+        &mut wc,
+        call_pc,
+        &body,
+        int_args,
+        int_concretes,
+        ref_args,
+        ref_concretes,
+        &[],
+    );
+    wc.trace_ctx.set_cpu(None);
+    drop(wc);
+    std::hint::black_box(&mut snapshot_sym);
+    outcome.unwrap_or_else(|err| panic!("{path} must finish its walk, got {err:?}"))
+}
+
+/// [`walk_deref_outcome`] of a body that returns a value.
+fn walk_deref_body(
+    tc: &mut TraceCtx,
+    path: &str,
+    int_args: &[OpRef],
+    int_concretes: &[ConcreteValue],
+    ref_args: &[OpRef],
+    ref_concretes: &[ConcreteValue],
+) -> (OpRef, ConcreteValue) {
+    match walk_deref_outcome(tc, path, int_args, int_concretes, ref_args, ref_concretes) {
+        DispatchOutcome::SubReturn {
+            result: Some(result),
+            result_concrete,
+        } => (result, result_concrete),
+        other => panic!("{path} must return a value, got {other:?}"),
+    }
+}
+
+const LOAD_DEREF_BODY: &str = "pyre_interpreter::runtime_ops::load_deref_value";
+const STORE_DEREF_BODY: &str = "pyre_interpreter::runtime_ops::store_deref_value";
+
+fn walk_load_deref(tc: &mut TraceCtx, cell_op: OpRef, cell: pyre_object::PyObjectRef) -> OpRef {
+    let code_op = tc.const_null();
+    let idx_op = tc.const_int(0);
+    walk_deref_body(
+        tc,
+        LOAD_DEREF_BODY,
+        &[idx_op],
+        &[ConcreteValue::Int(0)],
+        &[cell_op, code_op],
+        &[
+            ConcreteValue::Ref(cell),
+            ConcreteValue::Ref(pyre_object::PY_NULL),
+        ],
+    )
+    .0
+}
+
+/// The recorded opcodes, and those of the calls that take `cell_op`.
+fn recorded_opcodes(
+    tc: TraceCtx,
+    cell_op: OpRef,
+) -> (Vec<majit_ir::OpCode>, Vec<majit_ir::OpCode>) {
+    let recorder = tc.into_recorder();
+    let ops = recorder.ops();
+    let calls = ops
+        .iter()
+        .filter(|op| op.opcode.is_call())
+        .filter(|op| op.getarglist().iter().any(|arg| arg.to_opref() == cell_op))
+        .map(|op| op.opcode)
+        .collect();
+    (ops.iter().map(|op| op.opcode).collect(), calls)
+}
+
 #[test]
-fn load_deref_red_pins_forwarded_family_after_guard_class_collects() {
-    // `try_walker_read_deref_cell` interned `family` after GuardClass.
-    // CellFamily is a moving nursery object; GuardClass appends to
-    // `Trace._ops` and can minor-collect (`history.py` `ConstPtr`).
-    use crate::state::ConcreteValue;
+fn load_deref_constant_cell_folds_to_forwarded_contents() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    // `nestedscope.py Cell.get` under `jit.isconstant(self)`: the family's
+    // `ever_mutated?` is read through `QUASIIMMUT_FIELD`, and `_elidable_get`
+    // folds to the contents. The marker's append can minor-collect
+    // (`opencoder.py` `Trace._double_ops`), which rewrites the cell's fields
+    // and every `ConstPtr` slot (`history.py` `ConstPtr.value`); the fold must
+    // answer from the rewritten words.
+    thread_local! {
+        static CELL: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    fn forward_contents() {
+        PTR_FORWARD.with(|slot| {
+            if let Some((_, new)) = slot.get() {
+                let cell = CELL.with(|c| c.get()) as *mut pyre_object::nestedscope::Cell;
+                unsafe { (*cell).contents = new as pyre_object::PyObjectRef };
+            }
+        });
+        run_ptr_forward();
+    }
 
     let _hook_guard = WalkerQmutHookGuard::install();
-    let old_family = pyre_object::nestedscope::new_cell_family("x".to_string());
-    let new_family = pyre_object::nestedscope::new_cell_family("x".to_string());
-    let contents = pyre_object::w_int_new(1);
-    let cell = pyre_object::w_cell_new(contents, old_family);
+    let family = pyre_object::nestedscope::new_cell_family("x".to_string());
+    let old_contents = pyre_object::w_int_new(1);
+    let new_contents = pyre_object::w_int_new(2);
+    let cell = pyre_object::w_cell_new(old_contents, family);
     let _restore = [
-        RestoreConstPtr::intern(old_family as usize),
-        RestoreConstPtr::intern(new_family as usize),
-        RestoreConstPtr::intern(contents as usize),
+        RestoreConstPtr::intern(family as usize),
+        RestoreConstPtr::intern(old_contents as usize),
+        RestoreConstPtr::intern(new_contents as usize),
         RestoreConstPtr::intern(cell as usize),
     ];
-    PTR_FORWARD.with(|slot| slot.set(Some((old_family as usize, new_family as usize))));
-    super::later_collect_hook::set_after_fold_guard(Some(run_ptr_forward));
+    CELL.with(|c| c.set(cell as usize));
+    PTR_FORWARD.with(|slot| slot.set(Some((old_contents as usize, new_contents as usize))));
+    super::later_collect_hook::set_after_pin(Some(forward_contents));
     let _clear_hook = super::later_collect_hook::ClearOnDrop;
     let _clear_plan = ClearPtrForward;
+
+    let mut tc = fresh_trace_ctx();
+    let cell_op = tc.const_ref(cell as i64);
+    let result = walk_load_deref(&mut tc, cell_op, cell);
+    let OpRef::ConstPtr(idx) = result else {
+        panic!("a constant write-once cell folds to a ConstPtr, got {result:?}");
+    };
+    assert_eq!(
+        majit_ir::const_ptr_table::resolve(idx).0,
+        new_contents as usize,
+        "baked contents must be the forwarded object, not {old_contents:?}"
+    );
+    let (ops, _) = recorded_opcodes(tc, cell_op);
+    assert!(
+        ops.contains(&majit_ir::OpCode::QuasiimmutField),
+        "the fold depends on `ever_mutated?`: {ops:?}"
+    );
+    assert!(
+        !ops.contains(&majit_ir::OpCode::GetfieldGcR),
+        "a folded read loads no field: {ops:?}"
+    );
+}
+
+#[test]
+fn load_deref_red_cell_reads_contents() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    // `nestedscope.py Cell.get` for a cell the trace does not hold as a
+    // constant: one class guard and one `getfield` of the contents, which is
+    // read again on every iteration and depends on no quasi-immutable field.
+    let _hook_guard = WalkerQmutHookGuard::install();
+    let family = pyre_object::nestedscope::new_cell_family("x".to_string());
+    let contents = pyre_object::w_int_new(1);
+    let cell = pyre_object::w_cell_new(contents, family);
 
     let mut tc = fresh_trace_ctx();
     let cell_op = tc.record_op(majit_ir::OpCode::New, &[]);
@@ -15497,33 +15721,171 @@ fn load_deref_red_pins_forwarded_family_after_guard_class_collects() {
         cell_op,
         majit_ir::Value::Ref(majit_ir::GcRef(cell as usize)),
     );
-    let mut regs_r = [OpRef::NONE];
-    let mut concrete_r = [ConcreteValue::Null];
-    let folded = with_authoritative_hint_walk(&mut tc, &mut regs_r, &mut concrete_r, |wc| {
-        try_walker_read_deref_cell(wc, 0, cell_op, majit_ir::GcRef(cell as usize)).expect("fold")
-    });
-    assert!(
-        folded.is_some(),
-        "red LOAD_DEREF fold must accept this cell"
+    let result = walk_load_deref(&mut tc, cell_op, cell);
+    assert_eq!(
+        tc.box_value(result),
+        Some(majit_ir::Value::Ref(majit_ir::GcRef(contents as usize)))
     );
+    let (ops, calls) = recorded_opcodes(tc, cell_op);
+    assert!(
+        ops.contains(&majit_ir::OpCode::GetfieldGcR),
+        "a red cell reads `contents`: {ops:?}"
+    );
+    assert!(
+        !ops.contains(&majit_ir::OpCode::QuasiimmutField),
+        "`jit.isconstant(self)` is false for a red cell: {ops:?}"
+    );
+    assert!(calls.is_empty(), "no call takes the cell: {calls:?}");
+}
 
-    let recorder = tc.into_recorder();
-    let expected = crate::descr::cell_family_ever_mutated_descr();
-    let family_ptrs: Vec<u64> = recorder
-        .ops()
+#[test]
+fn load_deref_unbound_cell_records_the_raise() {
+    // The walk needs a process-global collector, which the other tests of this
+    // process run without, so the body runs in a child of its own.
+    const CHILD: &str = "PYRE_UNBOUND_DEREF_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let out = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .args([
+                "--exact",
+                "jitcode_dispatch::tests::load_deref_unbound_cell_records_the_raise",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .expect("unbound-deref child");
+        assert!(
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+            "unbound-deref child failed: {:?}\n{}\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+    let _test_gil = crate::TestGilGuard::acquire();
+    // `pyopcode.py raise_exc_unbound` is looked inside: the names come from the
+    // constant code object's immutable arrays and `oefmt` records as malloc
+    // and setfield. The one call left builds the exception instance.
+    let _hook_guard = WalkerQmutHookGuard::install();
+    pyre_interpreter::typedef::init_typeobjects();
+    // The recorded allocations need the type ids a collector gives their
+    // STRUCTs.
+    majit_gc::gc_sync::store_singleton(Box::new(majit_gc::collector::MiniMarkGC::new()));
+    majit_gc::gc_sync::gc_op(|gc| {
+        majit_metainterp::opencoder::register_trace_ops_gc_type(gc);
+    });
+    crate::jitcode_runtime::materialize_gccache_owned_descrs();
+    // Creating a `JitDriver` registers the STR layout; this test has none.
+    majit_ir::helper_fnaddr::set_rstr_payload_reader(pyre_object::unicodeobject::rstr_payload_word);
+    let module =
+        pyre_interpreter::compile_exec("def f():\n    x = 1\n    return lambda: x\n").unwrap();
+    let code = module
+        .constants
         .iter()
-        .filter(|op| op.opcode == majit_ir::OpCode::QuasiimmutField)
-        .filter_map(|op| {
-            let descr = op.getdescr()?;
-            let qd = descr.as_quasi_immut_descr()?;
-            std::sync::Arc::ptr_eq(qd.fielddescr(), &expected).then_some(qd.struct_ptr())
+        .find_map(|constant| match constant {
+            pyre_interpreter::ConstantData::Code { code } => Some((**code).clone()),
+            _ => None,
         })
+        .expect("code of f");
+    let w_code = pyre_interpreter::box_code_object(code).unwrap();
+    let family = pyre_object::nestedscope::new_cell_family("x".to_string());
+    let cell = pyre_object::w_cell_new(pyre_object::PY_NULL, family);
+
+    let mut tc = fresh_trace_ctx();
+    let cell_op = tc.record_op(majit_ir::OpCode::New, &[]);
+    tc.set_opref_concrete(
+        cell_op,
+        majit_ir::Value::Ref(majit_ir::GcRef(cell as usize)),
+    );
+    let code_op = tc.const_ref(w_code as i64);
+    let idx_op = tc.const_int(0);
+    let outcome = walk_deref_outcome(
+        &mut tc,
+        LOAD_DEREF_BODY,
+        &[idx_op],
+        &[ConcreteValue::Int(0)],
+        &[cell_op, code_op],
+        &[ConcreteValue::Ref(cell), ConcreteValue::Ref(w_code)],
+    );
+    assert!(
+        matches!(outcome, DispatchOutcome::SubRaise { .. }),
+        "an unbound cell raises: {outcome:?}"
+    );
+    let ops = tc.ops();
+    let opcodes: Vec<_> = ops.iter().map(|op| op.opcode).collect();
+    assert!(
+        opcodes.contains(&majit_ir::OpCode::NewWithVtable),
+        "the error carrier is allocated in the trace: {opcodes:?}"
+    );
+    let targets: Vec<OpRef> = ops
+        .iter()
+        .filter(|op| op.opcode.is_call())
+        .map(|op| op.getarglist()[0].to_opref())
+        .collect();
+    let bindings: std::collections::HashMap<&'static str, i64> =
+        pyre_interpreter::jit_fnaddr::jit_trace_fnaddrs()
+            .into_iter()
+            .collect();
+    // The one-byte buffer of the cell accessor is not part of the raise; the
+    // optimizer removes both of its calls.
+    let buffer = [
+        bindings["majit_rlib::raw_malloc_varsize_char"],
+        bindings["majit_rlib::rffi::ll_raw_free"],
+    ];
+    let calls: Vec<i64> = targets
+        .into_iter()
+        .map(|target| match tc.box_value(target) {
+            Some(majit_ir::Value::Int(addr)) => addr,
+            other => panic!("a call target is a constant address, got {other:?}"),
+        })
+        .filter(|addr| !buffer.contains(addr))
         .collect();
     assert_eq!(
-        family_ptrs,
-        [new_family as u64],
-        "pinned family must be the forwarded object, not the pre-guard address {old_family:?}"
+        calls,
+        [bindings["error::PyError::to_exc_object_materialize"]],
+        "the raise calls only the builder of the exception instance: {opcodes:?}"
     );
+}
+
+#[test]
+fn store_deref_records_the_field_store() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    // `nestedscope.py Cell.set`: the first binding of a write-once cell is a
+    // `setfield` and leaves `ever_mutated` alone. The write barrier belongs to
+    // that `setfield`, so no call takes the cell.
+    let _hook_guard = WalkerQmutHookGuard::install();
+    let family = pyre_object::nestedscope::new_cell_family("x".to_string());
+    let value = pyre_object::w_int_new(1);
+    let cell = pyre_object::w_cell_new(pyre_object::PY_NULL, family);
+
+    let mut tc = fresh_trace_ctx();
+    let cell_op = tc.record_op(majit_ir::OpCode::New, &[]);
+    tc.set_opref_concrete(
+        cell_op,
+        majit_ir::Value::Ref(majit_ir::GcRef(cell as usize)),
+    );
+    let value_op = tc.record_op(majit_ir::OpCode::New, &[]);
+    tc.set_opref_concrete(
+        value_op,
+        majit_ir::Value::Ref(majit_ir::GcRef(value as usize)),
+    );
+    let (result, _) = walk_deref_body(
+        &mut tc,
+        STORE_DEREF_BODY,
+        &[],
+        &[],
+        &[cell_op, value_op],
+        &[ConcreteValue::Ref(cell), ConcreteValue::Ref(value)],
+    );
+    assert_eq!(result, cell_op, "the slot keeps its cell");
+    assert_eq!(unsafe { pyre_object::w_cell_get(cell) }, value);
+    assert!(!unsafe { (*family).ever_mutated.get() });
+    let (ops, calls) = recorded_opcodes(tc, cell_op);
+    assert!(
+        ops.contains(&majit_ir::OpCode::SetfieldGc),
+        "the store is a field store: {ops:?}"
+    );
+    assert!(calls.is_empty(), "no call takes the cell: {calls:?}");
 }
 
 #[test]
@@ -15657,51 +16019,6 @@ fn bare_super_virtual_pins_forwarded_family_after_guard_value_collects() {
         family_ptrs,
         [new_family as u64],
         "pinned family must be the forwarded object, not the pre-guard address {old_family:?}"
-    );
-}
-
-#[test]
-fn load_deref_constant_interns_forwarded_contents_after_family_pin_collects() {
-    // `try_walker_specialize_load_deref` interned `contents` after
-    // `walker_pin_cell_family_ever_mutated`. That pin records
-    // `QUASIIMMUT_FIELD` and can minor-collect; mint the contents
-    // ConstPtr before the pin (`nestedscope.py` `Cell.get`;
-    // `history.py` `ConstPtr`).
-    use crate::state::ConcreteValue;
-
-    let _hook_guard = WalkerQmutHookGuard::install();
-    let family = pyre_object::nestedscope::new_cell_family("x".to_string());
-    let old_contents = pyre_object::w_int_new(1);
-    let new_contents = pyre_object::w_int_new(2);
-    let cell = pyre_object::w_cell_new(old_contents, family);
-    let _restore = [
-        RestoreConstPtr::intern(family as usize),
-        RestoreConstPtr::intern(old_contents as usize),
-        RestoreConstPtr::intern(new_contents as usize),
-        RestoreConstPtr::intern(cell as usize),
-    ];
-    PTR_FORWARD.with(|slot| slot.set(Some((old_contents as usize, new_contents as usize))));
-    super::later_collect_hook::set_after_pin(Some(run_ptr_forward));
-    let _clear_hook = super::later_collect_hook::ClearOnDrop;
-    let _clear_plan = ClearPtrForward;
-
-    let mut tc = fresh_trace_ctx();
-    let cell_op = tc.const_ref(cell as i64);
-    let mut regs_r = [OpRef::NONE];
-    let mut concrete_r = [ConcreteValue::Null];
-    let folded = with_authoritative_hint_walk(&mut tc, &mut regs_r, &mut concrete_r, |wc| {
-        try_walker_specialize_load_deref(wc, 0, &[cell_op]).expect("fold")
-    });
-    let Some(result) = folded else {
-        panic!("constant LOAD_DEREF fold must accept this cell");
-    };
-    let OpRef::ConstPtr(idx) = result else {
-        panic!("constant LOAD_DEREF arm returns a ConstPtr, got {result:?}");
-    };
-    assert_eq!(
-        majit_ir::const_ptr_table::resolve(idx).0,
-        new_contents as usize,
-        "baked contents must be the forwarded object, not the pre-pin address {old_contents:?}"
     );
 }
 
@@ -16018,9 +16335,7 @@ fn store_attr_add_rereads_receiver_after_terminator_pin_collects() {
     let _clear_plan = ClearPtrForward;
 
     let dummy_block: Box<[usize; 8]> = Box::new([0; 8]);
-    let cpu = AllocTestCpu {
-        block: dummy_block.as_ref().as_ptr() as i64,
-    };
+    let cpu = AllocTestCpu::new([dummy_block.as_ref().as_ptr() as i64]);
     let mut tc = fresh_trace_ctx();
     tc.set_cpu(Some(&cpu));
     let obj = tc.record_op(majit_ir::OpCode::New, &[]);
@@ -18255,7 +18570,6 @@ fn resume_py_pc_after_residual_live_fallthroughs_completed_load_attr() {
 fn zip_root_call_result_numbers_a_helper_section() {
     let _test_gil = crate::TestGilGuard::acquire();
     use crate::state::PyreSym;
-    use pyre_interpreter::{compile_exec, w_code_new};
 
     let zip = crate::jitcode_runtime::pathed_jitcode(
         "pyre_interpreter::baseobjspace::zip_two_tuple_next",
@@ -18320,39 +18634,7 @@ fn zip_root_call_result_numbers_a_helper_section() {
             )
         });
 
-    let (code, call_pc, live_pc) = for_iter_residual_then_live();
-    assert_eq!(
-        crate::jitcode_dispatch::call_result_register_in(&code, live_pc),
-        CallResultRegister::Reg('r', 0),
-        "post-call -live- names dest color 0"
-    );
-
-    let runtime_jc = majit_metainterp::jitcode::JitCode::new("zip_root_for_iter_call");
-    runtime_jc.set_body(majit_jitcode::jitcode::JitCodeBody {
-        code,
-        startpoints: Some([call_pc, live_pc].into_iter().collect()),
-        c_num_regs_i: 1,
-        c_num_regs_r: 1,
-        ..Default::default()
-    });
-    let py_code = compile_exec("None").expect("test code should compile");
-    let raw_ptr = Box::into_raw(Box::new(py_code));
-    let w_code = w_code_new(raw_ptr as *const ()).unwrap() as *const ();
-    let mut pyjit = crate::PyJitCode::skeleton(raw_ptr);
-    pyjit.jitcode = std::sync::Arc::new(runtime_jc);
-    pyjit.metadata.is_drained = true;
-    pyjit.metadata.n_py_instrs = 1;
-    pyjit.metadata.forward_py_pc_marker_by_jit_pc = vec![(call_pc, 0), (live_pc, 0)];
-    pyjit.metadata.forward_py_pc_pred_by_jit_pc = vec![(call_pc, 0), (live_pc, 0)];
-    pyjit
-        .metadata
-        .after_residual_fallthrough_py_pc_marker_by_jit_pc = vec![(call_pc, 0)];
-    pyjit.metadata.depth_trivia_marker_by_jit_pc = vec![(live_pc, Some(0))];
-    pyjit.metadata.after_residual_call_resume_marker_by_jit_pc = vec![(call_pc, Some(live_pc))];
-    pyjit.metadata.result_color_after_residual_marker_by_jit_pc = vec![(call_pc, Some(0))];
-    pyjit.stamp_w_code(w_code);
-    let installed = crate::state::install_jitcode_for(w_code, std::sync::Arc::new(pyjit))
-        as *const crate::state::JitCode;
+    let (installed, call_pc, live_pc) = install_call_result_root("zip_root_for_iter_call");
 
     let mut tc = fresh_trace_ctx();
     let dest = dummy_same_as_r_box(&mut tc);

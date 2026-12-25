@@ -542,7 +542,8 @@ fn real_main() {
             // eval loop's `binary_value` call as a residual, and the residual
             // is lowered to `jit_binary_value_from_tag`, whose body this is.
             // `is_op` (IS_OP), `format_simple_w` (FORMAT_SIMPLE,
-            // `space.format`) and `convert_value` (CONVERT_VALUE) are the
+            // `space.format`), `convert_value` (CONVERT_VALUE) and the
+            // `*_deref_value` pair (LOAD_DEREF / STORE_DEREF) are the
             // codewriter's `inline_call` targets for those opcodes
             // (`flatten.rs inline_call_targets`).
             helper_graphs: vec![
@@ -565,6 +566,16 @@ fn real_main() {
                     "pyre_interpreter",
                     "runtime_ops",
                     "set_function_attribute",
+                ]),
+                majit_translate::CallPath::from_segments([
+                    "pyre_interpreter",
+                    "runtime_ops",
+                    "load_deref_value",
+                ]),
+                majit_translate::CallPath::from_segments([
+                    "pyre_interpreter",
+                    "runtime_ops",
+                    "store_deref_value",
                 ]),
                 majit_translate::CallPath::from_segments([
                     "pyre_interpreter",

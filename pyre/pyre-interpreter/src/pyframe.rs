@@ -3652,7 +3652,7 @@ fn cellvar_overlaps_varname(code: &CodeObject, name: &str) -> bool {
 /// counts.  Returns `code.cellvars.len()` when `n` is past the band.
 #[inline]
 #[majit_macros::elidable_cannot_raise]
-fn nth_pure_cellvar_index(code: &CodeObject, n: usize) -> usize {
+pub(crate) fn nth_pure_cellvar_index(code: &CodeObject, n: usize) -> usize {
     let mut seen = 0;
     for ci in 0..code.cellvars.len() {
         let cs: &str = code.cellvars[ci].as_ref();
@@ -3769,19 +3769,6 @@ pub fn hidden_local(code: &CodeObject, idx: usize) -> bool {
         && code.localspluskinds[idx] & crate::bytecode::CO_FAST_HIDDEN != 0
 }
 
-/// `LOAD_DEREF` unbound-variable error for the unified deref slot `idx`,
-/// shared by the interpreter (`load_deref`) and the JIT residual
-/// (`bh_load_deref_value_fn`).
-///
-/// pyopcode.py `_load_deref_unbound`: a cell variable (a captured local whose
-/// deref slot shares its `varnames` index via `MAKE_CELL`, or a pure cellvar
-/// in the `[nvarnames, nvarnames + npure_cellvars)` band) reports "cannot
-/// access local variable '{name}' where it is not associated with a value"; a
-/// free variable reports "cannot access free variable '{name}' where it is not
-/// associated with a value in enclosing scope".
-/// `idx` follows the `npure_cellvars` slot layout: `varnames` occupy
-/// `[0, nvarnames)`, pure cellvars (those not also varnames) the next
-/// `npure_cellvars` slots, then freevars.
 /// The name and free/cell kind of the local / cell / free variable at
 /// localsplus index `idx`, following the `[varnames, pure cellvars, freevars]`
 /// layout.  Used to resolve the name behind a `*_DEREF` oparg; an out-of-range
@@ -3839,22 +3826,6 @@ pub fn class_scope_outer_class_freevar(code: &CodeObject) -> Option<usize> {
         .iter()
         .position(|name| name.as_str() == "__class__")?;
     Some(code.varnames.len() + npure_cellvars(code) + free_pos)
-}
-
-pub fn deref_unbound_error(code: &CodeObject, idx: usize) -> crate::PyError {
-    let (name, is_free) = deref_name_and_kind(code, idx);
-    let message = if is_free {
-        format!(
-            "cannot access free variable '{name}' where it is not associated with a value in enclosing scope"
-        )
-    } else {
-        format!("cannot access local variable '{name}' where it is not associated with a value")
-    };
-    if is_free {
-        crate::PyError::oefmt_name_error_text(message, name)
-    } else {
-        crate::PyError::unbound_local_error(message)
-    }
 }
 
 /// Whether calling a code object with these flags produces a suspended

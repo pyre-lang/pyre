@@ -612,6 +612,8 @@ pub const _immutable_fields_Signature: &str =
     "co_consts_w[*]",
     "co_names_w[*]",
     "co_varnames[*]",
+    "co_freevars[*]",
+    "co_cellvars[*]",
     "cell_families[*]",
     "co_nlocals",
     "co_stacksize",
@@ -803,6 +805,15 @@ pub struct PyCode {
     /// type in its own header. An empty `varnames` list still gets a
     /// zero-length array — never null.
     pub co_varnames: *mut FixedObjectArray,
+    /// `pycode.py self.co_freevars = freevars` (`_immutable_fields_
+    /// co_freevars[*]`), with the item type of [`Self::co_varnames`]. An empty
+    /// `freevars` list still gets a zero-length array — never null.
+    pub co_freevars: *mut FixedObjectArray,
+    /// `pycode.py self.co_cellvars = cellvars` (`_immutable_fields_
+    /// co_cellvars[*]`), in `co_cellvars` order. An argument cell keeps its
+    /// entry here and also has its `co_varnames` slot. An empty `cellvars`
+    /// list still gets a zero-length array — never null.
+    pub co_cellvars: *mut FixedObjectArray,
     /// `pycode.py self.co_qualname = qualname` realized as one shared
     /// wrapped object.
     ///
@@ -1650,6 +1661,8 @@ fn w_code_new_owned(
         co_consts_w: std::ptr::null_mut(),
         co_names_w: std::ptr::null_mut(),
         co_varnames: std::ptr::null_mut(),
+        co_freevars: std::ptr::null_mut(),
+        co_cellvars: std::ptr::null_mut(),
         w_qualname: pyre_object::PY_NULL,
         w_name: pyre_object::PY_NULL,
         w_filename: pyre_object::PY_NULL,
@@ -1850,6 +1863,37 @@ fn w_code_new_owned(
             pyre_object::gc_roots::shadow_stack_get(varnames_slot) as *mut FixedObjectArray;
         unsafe { (*varnames_table).set_ref(index, varname as PyObjectRef) };
     }
+    // `pycode.py` `self.co_freevars = freevars` / `self.co_cellvars = cellvars`.
+    // Empty list → zero-length array, never null.
+    let mut deref_name_slots = [0; 2];
+    for (which, deref_name_slot) in deref_name_slots.iter_mut().enumerate() {
+        let names: &[_] = if code_ptr_aligned {
+            let code_ref = unsafe { &*(code_ptr as *const crate::CodeObject) };
+            if which == 0 {
+                &code_ref.freevars[..]
+            } else {
+                &code_ref.cellvars[..]
+            }
+        } else {
+            &[]
+        };
+        let table = unsafe { alloc_co_consts_array(names.len()) };
+        if table.is_null() {
+            return Err(code_new_memory_error());
+        }
+        *deref_name_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(table as pyre_object::PyObjectRef);
+        for (index, name) in names.iter().enumerate() {
+            let name: &str = name.as_ref();
+            let payload = pyre_object::unicodeobject::alloc_utf8_payload(name.as_bytes(), true);
+            if payload.is_null() {
+                return Err(code_new_memory_error());
+            }
+            let table =
+                pyre_object::gc_roots::shadow_stack_get(*deref_name_slot) as *mut FixedObjectArray;
+            unsafe { (*table).set_ref(index, payload as PyObjectRef) };
+        }
+    }
     let table = unsafe { alloc_co_consts_array(consts_len) };
     if table.is_null() {
         return Err(code_new_memory_error());
@@ -1877,6 +1921,10 @@ fn w_code_new_owned(
             pyre_object::gc_roots::shadow_stack_get(names_slot) as *mut FixedObjectArray;
         (*owner).co_varnames =
             pyre_object::gc_roots::shadow_stack_get(varnames_slot) as *mut FixedObjectArray;
+        (*owner).co_freevars =
+            pyre_object::gc_roots::shadow_stack_get(deref_name_slots[0]) as *mut FixedObjectArray;
+        (*owner).co_cellvars =
+            pyre_object::gc_roots::shadow_stack_get(deref_name_slots[1]) as *mut FixedObjectArray;
     }
     cleanup.disarm();
     Ok(pyre_object::gc_roots::shadow_stack_get(obj_slot))
@@ -4190,6 +4238,46 @@ pub unsafe fn w_code_getlocalvarname(
     unsafe { (&*table)[idx] as pyre_object::gc_hook::GCREF }
 }
 
+/// `pyopcode.py iscellvar(index)`: is `index` a cell of this code, not a free
+/// variable? `index` is a localsplus index, so an argument cell shares its
+/// `co_varnames` slot and the other cells follow the `co_varnames` band.
+///
+/// # Safety
+/// `w_code_obj` must point to a `PyCode` with a valid `code_ptr`.
+pub unsafe fn w_code_iscellvar(w_code_obj: PyObjectRef, index: usize) -> bool {
+    let code = unsafe { &*(w_code_obj as *const PyCode) };
+    index < code.co_nlocals as usize + crate::pyframe::npure_cellvars(unsafe { &*code.code_ptr })
+}
+
+/// `pyopcode.py getfreevarname(index)`: the name behind a `*_DEREF` operand,
+/// from `co_cellvars` or `co_freevars`. The item is a `STR` payload, as for
+/// [`w_code_getlocalvarname`]. An argument cell's name is its `co_varnames`
+/// entry.
+///
+/// # Safety
+/// `w_code_obj` must point to a `PyCode` with a valid `code_ptr`, and `index`
+/// must be a localsplus index of it.
+pub unsafe fn w_code_getfreevarname(
+    w_code_obj: PyObjectRef,
+    index: usize,
+) -> pyre_object::gc_hook::GCREF {
+    let code = unsafe { &*(w_code_obj as *const PyCode) };
+    let nlocals = code.co_nlocals as usize;
+    if index < nlocals {
+        return unsafe { w_code_getlocalvarname(w_code_obj, index) };
+    }
+    let code_ref = unsafe { &*code.code_ptr };
+    let band = index - nlocals;
+    let ncellvars = crate::pyframe::npure_cellvars(code_ref);
+    if band < ncellvars {
+        let position = crate::pyframe::nth_pure_cellvar_index(code_ref, band);
+        let table = code.co_cellvars;
+        return unsafe { (&*table)[position] as pyre_object::gc_hook::GCREF };
+    }
+    let table = code.co_freevars;
+    unsafe { (&*table)[band - ncellvars] as pyre_object::gc_hook::GCREF }
+}
+
 /// Whether `idx` names a slot of `w_code_obj`'s `co_names_w`.
 ///
 /// False for a null object, an empty name array (unusable `code_ptr`), and
@@ -5366,6 +5454,14 @@ pub unsafe fn pycode_destructor(obj_addr: usize) {
     if !code.co_varnames.is_null() {
         unsafe { pyre_object::dealloc_mro_block(code.co_varnames) };
         code.co_varnames = std::ptr::null_mut();
+    }
+    if !code.co_freevars.is_null() {
+        unsafe { pyre_object::dealloc_mro_block(code.co_freevars) };
+        code.co_freevars = std::ptr::null_mut();
+    }
+    if !code.co_cellvars.is_null() {
+        unsafe { pyre_object::dealloc_mro_block(code.co_cellvars) };
+        code.co_cellvars = std::ptr::null_mut();
     }
     if !code.filename_bytes.is_null() {
         drop(unsafe { Box::from_raw(code.filename_bytes) });
@@ -6790,6 +6886,59 @@ mod tests {
         assert_eq!(unsafe { (*co_varnames_table(stub)).len() }, 0);
         let unaligned = w_code_new(0xDEAD_BEEF as *const ()).unwrap();
         assert_eq!(unsafe { (*co_varnames_table(unaligned)).len() }, 0);
+    }
+
+    #[test]
+    fn getfreevarname_follows_the_localsplus_layout() {
+        fn find_code(code: &crate::CodeObject, name: &str) -> Option<crate::CodeObject> {
+            code.constants.iter().find_map(|constant| match constant {
+                crate::bytecode::ConstantData::Code { code } if code.obj_name.as_str() == name => {
+                    Some((**code).clone())
+                }
+                crate::bytecode::ConstantData::Code { code } => find_code(code, name),
+                _ => None,
+            })
+        }
+        // `mid`: `a` is a plain argument, `b` an argument cell, `c` a cell of
+        // its own and `free` a free variable.
+        let source = "def outer():\n    free = 1\n    def mid(a, b):\n        c = 2\n        \
+                      return lambda: (b, c, free)\n    return mid\n";
+        let module = crate::compile_exec(source).expect("compile");
+        let w_code = box_code_object(find_code(&module, "mid").expect("mid")).unwrap();
+        let replaced = unsafe { code_replace(&[w_code]).expect("replace") };
+        for w_code in [w_code, replaced] {
+            let code = unsafe { &*(w_code as *const PyCode) };
+            let ncells = crate::pyframe::ncells(unsafe { &*code.code_ptr });
+            let slots = code.co_nlocals as usize + ncells;
+            let names: Vec<(String, bool)> = (0..slots)
+                .map(|index| {
+                    let payload = unsafe { w_code_getfreevarname(w_code, index) };
+                    let bytes = unsafe {
+                        pyre_object::unicodeobject::utf8_payload_bytes(
+                            payload as *const pyre_object::unicodeobject::UnicodeValueStorage,
+                        )
+                    };
+                    let name = String::from_utf8(bytes.to_vec()).unwrap();
+                    (name, unsafe { w_code_iscellvar(w_code, index) })
+                })
+                .collect();
+            for (index, (name, iscellvar)) in names.iter().enumerate() {
+                let (expected, is_free) =
+                    crate::pyframe::deref_name_and_kind(unsafe { &*code.code_ptr }, index);
+                assert_eq!((name.as_str(), !iscellvar), (expected, is_free));
+            }
+            assert_eq!(names.last(), Some(&("free".to_string(), false)));
+            assert!(names.contains(&("b".to_string(), true)));
+            assert!(names.contains(&("c".to_string(), true)));
+        }
+        let plain = box_code_object(find_code(&module, "outer").expect("outer")).unwrap();
+        let plain = unsafe { &*(plain as *const PyCode) };
+        assert_eq!(unsafe { (*plain.co_freevars).len() }, 0);
+        assert_eq!(unsafe { (*plain.co_cellvars).len() }, 1);
+        let leaf = box_code_object(nested_code("def f():\n    return 1\n")).unwrap();
+        let leaf = unsafe { &*(leaf as *const PyCode) };
+        assert_eq!(unsafe { (*leaf.co_freevars).len() }, 0);
+        assert_eq!(unsafe { (*leaf.co_cellvars).len() }, 0);
     }
 
     #[test]

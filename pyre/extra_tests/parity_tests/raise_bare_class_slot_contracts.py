@@ -305,6 +305,63 @@ def load_fast_check_inside_handler():
         return x
 
 
+UNBOUND_FREE_MSG = (
+    "free variable 'x' referenced before assignment in enclosing scope"
+    if sys.implementation.name == "pypy"
+    else "cannot access free variable 'x' where it is not associated with a value"
+    " in enclosing scope"
+)
+
+
+def load_deref_unbound_argument_cell(first=0, x=1):
+    inner = lambda: (first, x)
+    del x
+    return x
+
+
+def load_deref_unbound_cell():
+    # `before` and `x` are cells that are no arguments, so the name lookup has
+    # to skip `first`, which shares its argument slot.
+    def outer(first):
+        before = 2
+        inner = lambda: (first, before, x)
+        return x
+        x = 1
+
+    return outer(0)
+
+
+def delete_deref_unbound_cell():
+    inner = lambda: x
+    del x
+
+
+def make_unbound_free():
+    def load_deref_unbound_free():
+        return first, x
+
+    first = 1
+    x = 1
+    del x
+    return load_deref_unbound_free
+
+
+def check_hot_unbound_deref(fn, exc_type, message, name, n=3000):
+    last = None
+    for _ in range(n):
+        try:
+            fn()
+        except NameError as exc:
+            last = exc
+        else:
+            raise AssertionError("%s: expected %s" % (fn.__name__, exc_type))
+    assert type(last) is exc_type, type(last)
+    assert str(last) == message, str(last)
+    assert last.args == (message,), last.args
+    if sys.implementation.name != "pypy":
+        assert last.name == name, last.name
+
+
 def check_hot_unbound(fn, line_delta, context_type=None, n=3000):
     last = None
     for _ in range(n):
@@ -325,6 +382,13 @@ def check_hot_unbound(fn, line_delta, context_type=None, n=3000):
         assert type(last.__context__) is context_type, type(last.__context__)
 
 
+for unbound_cell in (
+    load_deref_unbound_argument_cell,
+    load_deref_unbound_cell,
+    delete_deref_unbound_cell,
+):
+    check_hot_unbound_deref(unbound_cell, UnboundLocalError, UNBOUND_LOCAL_MSG, None)
+check_hot_unbound_deref(make_unbound_free(), NameError, UNBOUND_FREE_MSG, "x")
 check_hot_unbound(load_fast_check_unbound, 3)
 check_hot_unbound(delete_fast_never_assigned, 1)
 check_hot_unbound(delete_fast_already_deleted, 3)

@@ -133,6 +133,101 @@ pub extern "C" fn jit_set_function_attribute(
     }
 }
 
+/// `pyopcode.py LOAD_DEREF`: the value of the cell or free variable whose
+/// slot holds `slot`.
+///
+/// A slot that holds no cell is the raw value of the variable. `w_code` and
+/// `idx` name the variable for the unbound error. The interpreter calls this
+/// body and the codewriter names it in an `inline_call`, so `Cell.get` and its
+/// `jit.isconstant` arm belong to the trace.
+pub fn load_deref_value(
+    slot: PyObjectRef,
+    w_code: PyObjectRef,
+    idx: i64,
+) -> Result<PyObjectRef, crate::PyError> {
+    let value = if !slot.is_null() && unsafe { pyre_object::is_cell(slot) } {
+        unsafe { pyre_object::w_cell_get(slot) }
+    } else {
+        slot
+    };
+    if value.is_null() {
+        return Err(raise_exc_unbound(w_code, idx as usize));
+    }
+    Ok(value)
+}
+
+/// `pyopcode.py raise_exc_unbound`: the error the caller raises for an unbound
+/// cell or free variable. `varindex` is a localsplus index of `w_code`.
+///
+/// `#[inline(never)]` keeps the graph the codewriter names in an
+/// `inline_call`; `oefmt` in it records as malloc + setfield.
+#[inline(never)]
+pub fn raise_exc_unbound(w_code: PyObjectRef, varindex: usize) -> crate::PyError {
+    let varname = unsafe { crate::pycode::w_code_getfreevarname(w_code, varindex) };
+    if unsafe { crate::pycode::w_code_iscellvar(w_code, varindex) } {
+        let w_type = pyre_object::interp_exceptions::lookup_exc_class_for_kind(
+            pyre_object::interp_exceptions::ExcKind::UnboundLocalError,
+        );
+        majit_macros::split_valuefmt!(
+            crate::error::oefmt_one(crate::error::PyErrorKind::UnboundLocalError, w_type),
+            "cannot access local variable '%s' where it is not associated with a value",
+            varname,
+        )
+    } else {
+        let w_type = pyre_object::interp_exceptions::lookup_exc_class_for_kind(
+            pyre_object::interp_exceptions::ExcKind::NameError,
+        );
+        // [3.15-spec] `name` is set on the instance: `format_exc_unbound`
+        // reaches `_PyEval_FormatExcCheckArg`, which stores the name on an
+        // exact `NameError`. Upstream raises this one with plain `oefmt`.
+        majit_macros::split_valuefmt!(
+            crate::error::oefmt_name_error_one(w_type),
+            "cannot access free variable '%s' where it is not associated with a value in enclosing scope",
+            varname,
+        )
+    }
+}
+
+/// Word-ABI entry for [`raise_exc_unbound`]. The body is looked inside; the
+/// residual ABI still needs a published fnaddr (`bhimpl_inline_call_*`).
+#[doc(hidden)]
+pub extern "C" fn __majit_call_target_raise_exc_unbound(w_code: i64, varindex: i64) -> i64 {
+    majit_ir::icf_identity!("runtime_ops::__majit_call_target_raise_exc_unbound");
+    raise_exc_unbound(w_code as PyObjectRef, varindex as usize).as_raw() as i64
+}
+
+/// [`load_deref_value`] as a residual call, for a build whose body is not
+/// fully bound.
+#[majit_macros::dont_look_inside]
+pub extern "C" fn jit_load_deref_value(slot: PyObjectRef, w_code: PyObjectRef, idx: i64) -> i64 {
+    match load_deref_value(slot, w_code, idx) {
+        Ok(value) => value as i64,
+        Err(error) => {
+            jit_publish_residual_error(error);
+            0
+        }
+    }
+}
+
+/// `pyopcode.py STORE_DEREF`: `cell.set(w_newvalue)`.
+///
+/// Returns what the slot holds afterwards: the cell itself, or `value` for a
+/// slot that holds no cell.
+pub fn store_deref_value(slot: PyObjectRef, value: PyObjectRef) -> PyObjectRef {
+    if !slot.is_null() && unsafe { pyre_object::is_cell(slot) } {
+        unsafe { pyre_object::w_cell_set(slot, value) }
+    } else {
+        value
+    }
+}
+
+/// [`store_deref_value`] as a residual call, for a build whose body is not
+/// fully bound.
+#[majit_macros::dont_look_inside]
+pub extern "C" fn jit_store_deref_value(slot: PyObjectRef, value: PyObjectRef) -> i64 {
+    store_deref_value(slot, value) as i64
+}
+
 #[majit_macros::dont_look_inside]
 pub extern "C" fn jit_load_name_from_namespace(
     frame_ptr: *const crate::pyframe::PyFrame,

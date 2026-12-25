@@ -10394,52 +10394,6 @@ pub extern "C" fn bh_format_with_spec_fn(value: PyObjectRef, spec: PyObjectRef) 
     }
 }
 
-/// LOAD_DEREF residual (`load_deref_value` HLOp → `residual_call_ir_r`).
-/// `cell` is the slot read from `locals_cells_stack_w`: a cell object whose
-/// contents are the free/cell variable's value, or the raw value for a slot
-/// that is not a cell.  Mirrors `load_deref` — dereference the cell and
-/// raise if the result is empty.  `code` + `deref_idx` resolve the variable
-/// name for the unbound-variable `NameError` (`deref_unbound_error`).  Runs no
-/// user code but reads mutable heap (`CallFlavor::Plain`); on the
-/// unbound-variable error the exception is published through
-/// `BH_LAST_EXC_VALUE` for the trailing `GuardNoException` and the call
-/// returns 0.
-pub extern "C" fn bh_load_deref_value_fn(
-    slot: PyObjectRef,
-    w_code_ptr: PyObjectRef,
-    deref_idx: i64,
-) -> PyObjectRef {
-    let value = if !slot.is_null() && unsafe { pyre_object::is_cell(slot) } {
-        unsafe { pyre_object::w_cell_get(slot) }
-    } else {
-        slot
-    };
-    if value == pyre_object::PY_NULL {
-        let code = unsafe { &*(pyre_interpreter::w_code_get_ptr(w_code_ptr)) };
-        let err = pyre_interpreter::pyframe::deref_unbound_error(code, deref_idx as usize);
-        publish_residual_call_error(err);
-        return PY_NULL;
-    }
-    value
-}
-
-/// STORE_DEREF residual (`store_deref_value` HLOp → `residual_call_r_r`).
-/// `cell` is the slot read from `locals_cells_stack_w`; `value` is the
-/// popped stack operand.  Mirrors `store_deref`: when the slot holds a
-/// cell, mutate the cell's contents in place (`w_cell_set`, incminimark
-/// write barrier inside) and return the unchanged cell so the caller
-/// re-stores the same pointer into the slot; otherwise return the raw
-/// `value` so the caller writes it into the slot directly.  Runs no user
-/// code and never raises (`CallFlavor::PlainCannotRaise`).
-pub extern "C" fn bh_store_deref_value_fn(cell: PyObjectRef, value: PyObjectRef) -> PyObjectRef {
-    if !cell.is_null() && unsafe { pyre_object::is_cell(cell) } {
-        unsafe { pyre_object::w_cell_set(cell, value) };
-        cell
-    } else {
-        value
-    }
-}
-
 /// MAKE_CELL residual (`make_cell_value` HLOp → `residual_call_ir_r`).
 /// `current` is the slot read from `locals_cells_stack_w`.  Mirrors
 /// `make_cell`: wrap the value in a fresh cell when the slot does not

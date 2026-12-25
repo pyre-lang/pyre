@@ -24876,6 +24876,7 @@ fn operation_error_setup(kind: PyErrorKind, w_type: PyObjectRef) -> PyError {
         fmt_xstring0: std::ptr::null_mut(),
         fmt_xstring1: std::ptr::null_mut(),
         fmt_code: 0,
+        fmt_withname: false,
     });
     PyError::from_raw(obj as PyObjectRef)
 }

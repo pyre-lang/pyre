@@ -680,6 +680,10 @@ pub struct PyErrorObject {
     /// 0 means the carrier is not a one-operand `OpErrFmt`. A nonzero code is
     /// pending only while `message` is null ([`PyError::has_deferred_fmt`]).
     pub fmt_code: u8,
+    /// Whether the carrier is an `error.py OpErrFmtWithNameError`: its
+    /// `get_w_value` also passes `x0` to the `NameError` constructor as
+    /// `name`. Set only with a `%s` operand.
+    pub fmt_withname: bool,
 }
 
 /// RPython `Exception` (`HOST_ENV` / `standardexceptions`). Distinct from
@@ -1136,6 +1140,7 @@ fn alloc_pyerror_object(
         fmt_xstring0: std::ptr::null_mut(),
         fmt_xstring1: std::ptr::null_mut(),
         fmt_code: 0,
+        fmt_withname: false,
     });
     PyError(unsafe { std::ptr::NonNull::new_unchecked(obj as pyre_object::PyObjectRef) })
 }
@@ -1161,6 +1166,7 @@ pub(crate) fn make_pyerror_deferred_t(
     fmt_code: u8,
     fmt_xstring0: pyre_object::gc_hook::GCREF,
     fmt_xstring1: pyre_object::gc_hook::GCREF,
+    fmt_withname: bool,
 ) -> PyError {
     let obj = pyre_object::lltype::malloc_typed_managed(PyErrorObject {
         ob_header: pyre_object::PyObject {
@@ -1182,6 +1188,7 @@ pub(crate) fn make_pyerror_deferred_t(
         fmt_xstring0,
         fmt_xstring1,
         fmt_code,
+        fmt_withname,
     });
     PyError(unsafe { std::ptr::NonNull::new_unchecked(obj as pyre_object::PyObjectRef) })
 }
@@ -1219,6 +1226,7 @@ fn make_pyerror_noargs(
         fmt_xstring0: std::ptr::null_mut(),
         fmt_xstring1: std::ptr::null_mut(),
         fmt_code: 0,
+        fmt_withname: false,
     });
     PyError(unsafe { std::ptr::NonNull::new_unchecked(obj as pyre_object::PyObjectRef) })
 }
@@ -1860,6 +1868,17 @@ pub unsafe fn pyerror_index_error_to_exc_object(
     PyError::index_error(fused_raise_message(w_msg)).to_exc_object()
 }
 
+/// `space.newtext(value, lgt)` around an existing rstr; the payload is shared.
+fn wrap_storage_str(storage: *mut pyre_object::unicodeobject::UnicodeValueStorage) -> PyObjectRef {
+    let lgt = if storage.is_null() {
+        0
+    } else {
+        let wtf8 = unsafe { pyre_object::unicodeobject::utf8_payload_wtf8(storage) };
+        pyre_object::rutf8::codepoints_in_utf8(wtf8, 0, wtf8.len())
+    };
+    pyre_object::unicodeobject::w_str_from_storage_and_length(storage, lgt)
+}
+
 impl PyError {
     /// Visit this handle by address so a moved [`PyErrorObject`] is relocated
     /// in place. The collector traces `w_type`, `message`, `exc_object`,
@@ -2086,14 +2105,7 @@ impl PyError {
     /// `error.py OperationError.get_w_value`: `space.newtext(value, lgt)`.
     /// Wrap the existing message rstr; do not copy the payload.
     fn wrap_display_message_str(&self) -> PyObjectRef {
-        let storage = self.message as *mut pyre_object::unicodeobject::UnicodeValueStorage;
-        let lgt = if storage.is_null() {
-            0
-        } else {
-            let wtf8 = unsafe { pyre_object::unicodeobject::utf8_payload_wtf8(storage) };
-            pyre_object::rutf8::codepoints_in_utf8(wtf8, 0, wtf8.len())
-        };
-        pyre_object::unicodeobject::w_str_from_storage_and_length(storage, lgt)
+        wrap_storage_str(self.message as *mut pyre_object::unicodeobject::UnicodeValueStorage)
     }
 
     /// A one-operand `OpErrFmt` whose `_compute_value` has not stored its
@@ -3307,6 +3319,14 @@ impl PyError {
         if !self.has_stored_message() {
             return Ok(pyre_object::w_none());
         }
+        if self.fmt_withname {
+            let w_value = self.withname_w_value();
+            self.reload(&_roots, handle_slot);
+            if w_value.is_null() {
+                return Err(crate::runtime_ops::fetch_memory_error());
+            }
+            return Ok(self.exc_object);
+        }
         let w_value = self.wrap_display_message_str();
         self.reload(&_roots, handle_slot);
         if w_value.is_null() {
@@ -3374,6 +3394,18 @@ impl PyError {
             if !computed {
                 return pyre_object::PY_NULL;
             }
+        }
+        if self.fmt_withname && self.exc_object.is_null() {
+            let roots = pyre_object::gc_roots::push_roots();
+            let slot = self.pin(&roots);
+            let w_value = self.withname_w_value();
+            self.reload(&roots, slot);
+            if w_value.is_null() {
+                return pyre_object::PY_NULL;
+            }
+            // No error channel here; see the memoised arm above.
+            let _ = self.copy_application_traceback_to_w();
+            return self.exc_object;
         }
         // `error.py OpErrFmtNoArgs` normalizes through the registered class.
         // Fieldless builtin subclasses use `typedef.py _getusercls`, with
@@ -3499,6 +3531,52 @@ impl PyError {
         self.set_exc_object(exc());
         // No error channel here; see the memoised arm above.
         let _ = self.copy_application_traceback_to_w();
+        self.exc_object
+    }
+
+    /// `error.py OpErrFmtWithNameError.get_w_value` once `_compute_value` has
+    /// stored the message: a `W_NameError` whose `descr_init` gets the message
+    /// and `self.x0` as `name`, stored in `_w_value`. A NULL answer has
+    /// MemoryError published and leaves `_w_value` unset.
+    fn withname_w_value(&mut self) -> PyObjectRef {
+        let roots = pyre_object::gc_roots::push_roots();
+        let handle_slot = self.pin(&roots);
+        let msg = self.wrap_display_message_str();
+        let msg_slot = roots.pin_roots(&[msg]);
+        self.reload(&roots, handle_slot);
+        if pyre_object::gc_hook::gc_alloc_failed_pending() {
+            return pyre_object::PY_NULL;
+        }
+        let w_name =
+            wrap_storage_str(self.fmt_x0 as *mut pyre_object::unicodeobject::UnicodeValueStorage);
+        let name_slot = roots.pin_roots(&[w_name]);
+        self.reload(&roots, handle_slot);
+        if pyre_object::gc_hook::gc_alloc_failed_pending() {
+            return pyre_object::PY_NULL;
+        }
+        let exc = pyre_object::interp_exceptions::w_exception_new_empty(self.to_exc_kind());
+        let exc_slot = roots.pin_roots(&[exc]);
+        self.reload(&roots, handle_slot);
+        if pyre_object::gc_hook::gc_alloc_failed_pending() {
+            return pyre_object::PY_NULL;
+        }
+        let args = pyre_object::interp_exceptions::w_exception_args_new1(roots.get(msg_slot));
+        let args_slot = roots.pin_roots(&[args]);
+        self.reload(&roots, handle_slot);
+        if pyre_object::gc_hook::gc_alloc_failed_pending() {
+            return pyre_object::PY_NULL;
+        }
+        unsafe {
+            pyre_object::interp_exceptions::w_exception_set_args(
+                roots.get(exc_slot),
+                roots.get(args_slot),
+            );
+            pyre_object::interp_exceptions::w_exception_set_name(
+                roots.get(exc_slot),
+                roots.get(name_slot),
+            );
+        }
+        self.set_exc_object(roots.get(exc_slot));
         self.exc_object
     }
 
@@ -6791,6 +6869,31 @@ pub fn oefmt_one(
         fmt_code,
         fmt_xstring0 as pyre_object::gc_hook::GCREF,
         fmt_xstring1 as pyre_object::gc_hook::GCREF,
+        false,
+    )
+}
+
+/// `error.py oefmt_name_error` with the name as the one operand: a
+/// `NameError` whose `name` is `fmt_x0`. As in [`oefmt_one`] nothing is
+/// formatted or wrapped here; `OpErrFmtWithNameError.get_w_value` builds the
+/// instance. `fmt_x0` is the name's `STR`, so the format is `%s`.
+pub fn oefmt_name_error_one(
+    w_type: PyObjectRef,
+    fmt_x0: pyre_object::gc_hook::GCREF,
+    fmt_code: u8,
+    xstring0: &'static str,
+    xstring1: &'static str,
+) -> OperationError {
+    let fmt_xstring0 = pyre_object::unicodeobject::prebuilt_str_storage(xstring0);
+    let fmt_xstring1 = pyre_object::unicodeobject::prebuilt_str_storage(xstring1);
+    make_pyerror_deferred_t(
+        PyErrorKind::NameError,
+        w_type,
+        fmt_x0,
+        fmt_code,
+        fmt_xstring0 as pyre_object::gc_hook::GCREF,
+        fmt_xstring1 as pyre_object::gc_hook::GCREF,
+        true,
     )
 }
 
@@ -6848,6 +6951,7 @@ pub fn oefmt_single_t(
         fmt_code,
         fmt_xstring0 as pyre_object::gc_hook::GCREF,
         fmt_xstring1 as pyre_object::gc_hook::GCREF,
+        false,
     )
 }
 
@@ -7930,6 +8034,65 @@ mod tests {
         );
         assert_eq!(err.message_text(), "expected a nonnegative input, got -1.1");
         assert!(!err.has_deferred_fmt());
+    }
+
+    #[test]
+    fn oefmt_name_error_one_sets_name_when_the_instance_is_built() {
+        // `error.py OpErrFmtWithNameError`: the raise stores `x0` alone;
+        // `get_w_value` passes it as the message operand and as `name`.
+        crate::typedef::init_typeobjects();
+        crate::test_hooks::install_hash_hook();
+        let raise = || {
+            let payload =
+                pyre_object::unicodeobject::alloc_utf8_payload("h\u{e9}".as_bytes(), true);
+            super::oefmt_name_error_one(
+                pyre_object::interp_exceptions::lookup_exc_class_for_kind(
+                    pyre_object::interp_exceptions::ExcKind::NameError,
+                ),
+                payload as pyre_object::gc_hook::GCREF,
+                b's',
+                "free variable '",
+                "'",
+            )
+        };
+        let check = |w_value: pyre_object::PyObjectRef| {
+            let w_name = unsafe { pyre_object::interp_exceptions::w_exception_get_name(w_value) };
+            assert!(!w_name.is_null());
+            assert_eq!(
+                unsafe { pyre_object::w_str_get_wtf8(w_name) }.as_bytes(),
+                "h\u{e9}".as_bytes()
+            );
+        };
+        let mut err = raise();
+        assert!(err.has_deferred_fmt());
+        assert!(
+            err.w_name_context.is_null(),
+            "nothing is wrapped at the raise"
+        );
+        check(err.to_exc_object());
+        assert_eq!(err.message_text(), "free variable 'h\u{e9}'");
+        let mut err = raise();
+        let Ok(w_value) = err.normalize_exception(pyre_object::PY_NULL) else {
+            panic!("normalize");
+        };
+        check(w_value);
+        // `get_w_value` itself answers the instance, not the message, and
+        // stores it; a message read before it leaves `x0` for `name`.
+        for read_message_first in [false, true] {
+            let mut err = raise();
+            if read_message_first {
+                assert_eq!(err.message_text(), "free variable 'h\u{e9}'");
+            }
+            let w_value = err.get_w_value(pyre_object::PY_NULL).expect("get_w_value");
+            assert!(unsafe { pyre_object::is_exception(w_value) });
+            check(w_value);
+            assert_eq!(err.to_exc_object(), w_value);
+            assert_eq!(
+                err.normalize_exception(pyre_object::PY_NULL).ok(),
+                Some(w_value)
+            );
+            assert_eq!(err.render_exception(), "NameError: free variable 'h\u{e9}'");
+        }
     }
 
     #[test]

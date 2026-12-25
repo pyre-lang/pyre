@@ -9048,7 +9048,8 @@ static PYCODE_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| {
     use pyre_interpreter::pycode::PyCode;
     // `is_immutable` follows `pycode.py PyCode._immutable_fields_` per field
     // plus `code_ptr` (`jit_immutable_fields`). `co_names_w[*]` is the interned
-    // name table and `co_varnames[*]` the unwrapped locals names; the field
+    // name table and `co_varnames[*]`, `co_freevars[*]`, `co_cellvars[*]` the
+    // unwrapped variable names; the field
     // descrs are immutable and the `[*]` item-pure flag lives on
     // `jit_immutable_fields`. `co_name` / `co_qualname` are listed
     // upstream but these slots are realized lazily, so they stay mutable.
@@ -9194,6 +9195,18 @@ static PYCODE_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| {
             word_ref(
                 "co_varnames",
                 std::mem::offset_of!(PyCode, co_varnames),
+                true,
+                false,
+            ),
+            word_ref(
+                "co_freevars",
+                std::mem::offset_of!(PyCode, co_freevars),
+                true,
+                false,
+            ),
+            word_ref(
+                "co_cellvars",
+                std::mem::offset_of!(PyCode, co_cellvars),
                 true,
                 false,
             ),
@@ -11932,7 +11945,7 @@ mod tests {
                 WORD,
                 Type::Ref,
                 false,
-                22,
+                24,
                 false,
             ),
             (
@@ -11942,7 +11955,7 @@ mod tests {
                 WORD,
                 Type::Ref,
                 false,
-                23,
+                25,
                 true,
             ),
         ];
@@ -12018,6 +12031,8 @@ mod tests {
                 "PyCode.co_consts_w",
                 "PyCode.co_names_w",
                 "PyCode.co_varnames",
+                "PyCode.co_freevars",
+                "PyCode.co_cellvars",
                 "PyCode.w_qualname",
                 "PyCode.w_name",
                 "PyCode.w_filename",
@@ -12072,9 +12087,9 @@ mod tests {
         for (i, fd) in listed.iter().enumerate() {
             assert_eq!(fd.index_in_parent(), i);
         }
-        // Declared tuple count after the W_CLASS_OFFSET filter: 15 payload
+        // Declared tuple count after the W_CLASS_OFFSET filter: 16 payload
         // rows. The static lists a trailing `w_class` that the builder drops.
-        assert_eq!(PYERROR_DESCR_GROUP.field_descrs.len(), 15);
+        assert_eq!(PYERROR_DESCR_GROUP.field_descrs.len(), 16);
         let named = field_descr_from_group_named(&*PYERROR_DESCR_GROUP, "kind");
         let listed_kind = listed
             .iter()
@@ -18852,6 +18867,12 @@ static PYERROR_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| {
                 "fmt_code",
                 std::mem::offset_of!(PyErrorObject, fmt_code),
                 std::mem::size_of::<u8>(),
+                false,
+            ),
+            int(
+                "fmt_withname",
+                std::mem::offset_of!(PyErrorObject, fmt_withname),
+                std::mem::size_of::<bool>(),
                 false,
             ),
             ptr(
