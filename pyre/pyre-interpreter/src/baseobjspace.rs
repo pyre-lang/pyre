@@ -27715,7 +27715,9 @@ pub fn contains(haystack: PyObjectRef, needle: PyObjectRef) -> Result<bool, PyEr
     unsafe {
         // Exact builtins never collect in `subclass_special_override`. Pin
         // only on the subclass/override arm, matching `compare`.
-        if is_exact_builtin_instance(haystack) {
+        // `descroperation.py contains` starts with `space.lookup(w_container,
+        // '__contains__')`, which promotes the container's type.
+        if crate::objspace::descroperation::is_exact_builtin_instance_promoted(haystack) {
             return contains_slot(haystack, needle);
         }
         let _contains_roots = pyre_object::gc_roots::push_roots();

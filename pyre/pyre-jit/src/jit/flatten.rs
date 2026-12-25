@@ -4272,11 +4272,11 @@ where
     let rhs_operand = flatten_arg_with_lowering(&op.args[1], get_register, lower_constant);
     // `is` / `is_not` are `pyopcode.py IS_OP`: an `inline_call_ir_r` of
     // `runtime_ops::is_op`, whose `space.is_w` the walk traces, when this
-    // build carries that body fully bound.  Rich comparisons are an
-    // `inline_call_ir_r` of `compare_value_from_tag`
+    // build carries that body fully bound.  Rich comparisons and `in` /
+    // `not in` are an `inline_call_ir_r` of `compare_value_from_tag`
     // (`jtransform.py handle_regular_call`).  A build without either body
-    // bound keeps the `compare_op_fn_idx` residual; so do the `in` /
-    // `not in` and exception-match tags.
+    // bound keeps the `compare_op_fn_idx` residual; so does the
+    // exception-match tag.
     if pyre_interpreter::runtime_ops::compare_op_tag_is_identity(op_val)
         && let Some(insn) = build_orthodox_inline_call_ir_r(
             inline_call_targets::IS_OP,
@@ -4289,7 +4289,8 @@ where
     {
         return Some(insn);
     }
-    if (0..=5).contains(&op_val)
+    if ((0..=5).contains(&op_val)
+        || pyre_interpreter::runtime_ops::compare_op_tag_is_contains(op_val))
         && let Some(insn) = build_orthodox_inline_call_ir_r(
             inline_call_targets::COMPARE_VALUE_FROM_TAG,
             vec![Operand::ConstInt(op_val)],

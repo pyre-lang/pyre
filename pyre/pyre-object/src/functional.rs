@@ -707,16 +707,26 @@ pub unsafe fn w_range_iter_next(obj: PyObjectRef) -> Option<PyObjectRef> {
             let v = w_range_iter_step_one_next(obj);
             return if v.is_null() { None } else { Some(v) };
         }
+        let v = w_range_iter_general_next(obj);
+        if v.is_null() { None } else { Some(v) }
+    }
+}
+
+/// `functional.py W_IntRangeIterator.next`
+///
+/// # Safety
+/// `obj` must point to a valid `W_IntRangeIterator`.
+pub unsafe fn w_range_iter_general_next(obj: PyObjectRef) -> PyObjectRef {
+    unsafe {
         let iter = obj as *mut W_IntRangeIterator;
         if (*iter).remaining > 0 {
-            let current = (*iter).current;
-            let step = (*iter).step;
-            (*iter).current = current + step;
+            let item = (*iter).current;
+            // The cursor past the last item may wrap; it is never yielded.
+            (*iter).current = item.wrapping_add((*iter).step);
             (*iter).remaining -= 1;
-            Some(crate::intobject::w_int_new(current))
-        } else {
-            None
+            return crate::intobject::w_int_new(item);
         }
+        PY_NULL
     }
 }
 

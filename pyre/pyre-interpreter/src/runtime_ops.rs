@@ -1010,6 +1010,7 @@ pub fn binary_op_tag(op: BinaryOperator) -> Option<i64> {
 /// Reverse of binary_op_tag: tag (0-24) → BinaryOperator.
 /// The blackhole interpreter receives the compact tag from the codewriter
 /// and needs to recover the original operator for binary_value dispatch.
+#[majit_macros::always_inline]
 pub fn binary_op_from_tag(tag: i64) -> Option<BinaryOperator> {
     Some(match tag {
         0 => BinaryOperator::Add,

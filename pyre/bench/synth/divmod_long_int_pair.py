@@ -8,7 +8,7 @@
 # site so the elidable cannot be hoisted out, and the halves stay live across
 # the following iteration's allocations.
 # Two hot loops cover the siblings: gateway descent of `divmod` on exact ints
-# and `binary_op_descent` for bigint `//` and `%` by a machine int.
+# and the BINARY_OP body for bigint `//` and `%` by a machine int.
 
 
 try:

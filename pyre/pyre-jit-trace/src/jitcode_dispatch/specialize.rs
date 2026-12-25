@@ -7475,15 +7475,6 @@ pub(crate) fn try_walker_orthodox_write_cell<Sym: WalkSym>(
     }
 }
 
-/// intobject.py `_truediv` / `descr_truediv` after the `W_IntObject`
-/// isinstance.  Walking `binary_value_from_tag` for `/` records the
-/// whole `truediv_impl` dispatcher (`bigint_truediv`, dunder lookup)
-/// and hung `listcomp_float_element_regression`.
-const INT_TRUEDIV_DESCENT: HelperDescent = HelperDescent {
-    path: "pyre_interpreter::objspace::descroperation::_truediv",
-    decline_tag: "INT-TRUEDIV-SUBWALK",
-};
-
 /// floatobject.py `descr_add` / `descr_sub` / `descr_mul` / `descr_div`
 /// after `_to_float`.  Exact float pairs walk these instead of the
 /// `FloatAdd`+`wrapfloat` hand emit.
@@ -7530,13 +7521,6 @@ const FLOAT_MUL_DESCENT: HelperDescent = HelperDescent {
 const FLOAT_TRUEDIV_DESCENT: HelperDescent = HelperDescent {
     path: "pyre_interpreter::objspace::descroperation::_float_truediv",
     decline_tag: "FLOAT-TRUEDIV-SUBWALK",
-};
-
-/// floatobject.py `descr_pow` -> `_pow` (`float_pow_impl`). Distinct from
-/// [`FLOAT_POW_DESCENT`], which is the `math.pow` leaf.
-const FLOAT_DESCR_POW_DESCENT: HelperDescent = HelperDescent {
-    path: "pyre_interpreter::objspace::descroperation::float_pow_impl",
-    decline_tag: "FLOAT-DESCR-POW-SUBWALK",
 };
 
 /// floatobject.py `_compare` after `_to_float` for two floats.
@@ -7869,31 +7853,6 @@ const COMPARE_OP_DESCENT: HelperDescent = HelperDescent {
     path: "pyre_interpreter::opcode_ops::compare_value_from_tag",
     decline_tag: "COMPARE-OP-SUBWALK",
 };
-
-/// Pin `lo < raw < hi` so a later out-of-range value deopts.
-fn walker_guard_int_open_range<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    op_pc: usize,
-    raw: OpRef,
-    concrete: i64,
-    lo_exclusive: i64,
-    hi_exclusive: i64,
-) -> Result<(), DispatchError> {
-    let lo = ctx.trace_ctx.const_int(lo_exclusive);
-    let hi = ctx.trace_ctx.const_int(hi_exclusive);
-    let gt_lo = ctx.trace_ctx.record_op(OpCode::IntLt, &[lo, raw]);
-    ctx.trace_ctx.set_opref_concrete(
-        gt_lo,
-        majit_ir::Value::Int(i64::from(lo_exclusive < concrete)),
-    );
-    walker_emit_guard_with_snapshot(ctx, op_pc, OpCode::GuardTrue, &[gt_lo])?;
-    let lt_hi = ctx.trace_ctx.record_op(OpCode::IntLt, &[raw, hi]);
-    ctx.trace_ctx.set_opref_concrete(
-        lt_hi,
-        majit_ir::Value::Int(i64::from(concrete < hi_exclusive)),
-    );
-    walker_emit_guard_with_snapshot(ctx, op_pc, OpCode::GuardTrue, &[lt_hi])
-}
 
 /// Descend an operator's body whole instead of re-emitting an arm of it by
 /// hand.
@@ -9361,763 +9320,6 @@ pub(crate) fn try_walker_inline_int_subclass_new<Sym: WalkSym>(
         });
     }
     Ok(Some((DispatchOutcome::Continue, op.next_pc)))
-}
-
-/// `a OP b`: descend `binary_value_from_tag` with the operator tag as a
-/// constant.  See [`try_walker_orthodox_descent`].
-///
-/// Policy: both operands must be concrete exact builtin machine ints
-/// (int, bool) or exact builtin floats.  Exactness keeps the override
-/// arms, which call Python, out of the sub-walk; the numeric restriction
-/// keeps out the sequence arms, whose in-place forms (`list += list`)
-/// mutate the receiver before any later decline could rewind them.
-///
-/// An in-place tag is descended as its plain operator.  The body routes
-/// tags 13..=24 through the residual `binary_value` (the `__iadd__` probe
-/// comes first there), which the sub-walk cannot enter -- every `t += x`
-/// declined, 129 cuts in one `synth/trace_segmenting_over_limit_retry` run.
-/// An exact builtin numeric has no in-place special, so `binary_value`
-/// reaches the same `add`/`sub`/... arm the plain tag selects directly.
-pub(crate) fn try_walker_orthodox_binary_op<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    op_pc: usize,
-    op_tag: i64,
-    tag: OpRef,
-    r_args: &[OpRef],
-    dst: usize,
-    dst_bank: char,
-) -> Result<Option<DispatchOutcome>, DispatchError> {
-    if !ctx.is_authoritative_executor || r_args.len() != 2 || dst_bank != 'r' {
-        return Ok(None);
-    }
-    // Decline re-dispatch is consumed in `run_prepared_orthodox_descent_cut`
-    // on the dest-write path. A take here would eat the token before
-    // `try_walker_inline_user_binop` sees it (`do_residual_or_indirect_call`).
-    // `//` and `%` descend since `int_floordiv` / `int_mod` compute the
-    // floor result through the `#[oopspec("int.py_div")]` /
-    // `int.py_mod` twins of rint.py's `ll_int_py_div` / `ll_int_py_mod`:
-    // the body records that elidable call, so the optimizer's
-    // constant-divisor strength reduction applies to both.
-    // Before that the body's `/` / `%` lowered to the truncating
-    // `_ll_2_int_*` residual plus the sign-correction branch, measured
-    // 63 → 79 ops on `i // (i % 3)`.
-    //
-    // `**`: a long operand descends `binary_value_from_tag`. Float and mixed
-    // `**` descend floatobject.py `descr_pow` -> `_pow` (`float_pow_impl`);
-    // a raising pair (`float_pow_would_raise`) is not descended. Machine
-    // int `**` int is not descended.
-    use pyre_interpreter::bytecode::BinaryOperator as B;
-    let plain = match pyre_interpreter::runtime_ops::binary_op_from_tag(op_tag) {
-        Some(B::Add | B::InplaceAdd) => B::Add,
-        Some(B::Subtract | B::InplaceSubtract) => B::Subtract,
-        Some(B::Multiply | B::InplaceMultiply) => B::Multiply,
-        Some(B::FloorDivide | B::InplaceFloorDivide) => B::FloorDivide,
-        Some(B::Remainder | B::InplaceRemainder) => B::Remainder,
-        // intobject.py `_truediv`: unboxed zero/mantissa guards then
-        // `newfloat(float(x)/float(y))`.  Wide ints raise into residual
-        // `int_truediv_ovf2long`, so the helper walk no longer records
-        // `rbigint.truediv`.
-        Some(B::TrueDivide | B::InplaceTrueDivide) => B::TrueDivide,
-        Some(B::Power | B::InplacePower) => B::Power,
-        Some(B::Lshift | B::InplaceLshift) => B::Lshift,
-        Some(B::Rshift | B::InplaceRshift) => B::Rshift,
-        Some(B::And | B::InplaceAnd) => B::And,
-        Some(B::Or | B::InplaceOr) => B::Or,
-        Some(B::Xor | B::InplaceXor) => B::Xor,
-        _ => return Ok(None),
-    };
-    let Some(plain_tag) = pyre_interpreter::runtime_ops::binary_op_tag(plain) else {
-        return Ok(None);
-    };
-    let mut operands = [(OpRef::NONE, std::ptr::null_mut()); 2];
-    for (slot, &operand) in operands.iter_mut().zip(r_args) {
-        let Some(obj) = walker_concrete_ref_object(ctx, operand) else {
-            return Ok(None);
-        };
-        // SAFETY: `obj` is a live concrete `PyObjectRef` from the walker
-        // shadow.
-        //
-        // Exact builtin float is admitted: `_float_*` is the unboxed
-        // descr_* leaf (`float_*` + in-graph `new_with_vtable`), so the
-        // walk no longer hits the synthetic `w_float_new` constructor.
-        // Exact builtin long is admitted on the same descent: its arms are
-        // `W_LongObject.descr_*` over rbigint.
-        let admitted = unsafe {
-            pyre_object::is_exact_builtin_instance(obj)
-                && (pyre_object::is_int(obj)
-                    || pyre_object::is_bool(obj)
-                    || pyre_object::is_float(obj)
-                    || pyre_object::is_long(obj))
-        };
-        if !admitted {
-            return Ok(None);
-        }
-        *slot = (operand, obj);
-    }
-    let lhs_is_float = unsafe { pyre_object::is_float(operands[0].1) };
-    let rhs_is_float = unsafe { pyre_object::is_float(operands[1].1) };
-    let any_long =
-        unsafe { pyre_object::is_long(operands[0].1) || pyre_object::is_long(operands[1].1) };
-    // A variable machine-int exponent still declines inside `int_pow_nomod`
-    // (its `Option<i64>` result is not a word-ABI residual). Machine int
-    // `**` int stays residual. Long `**` continues into
-    // `binary_value_from_tag`. Float and mixed `**` continue into
-    // `float_pow_impl` below.
-    if matches!(plain, B::Power) && !any_long && !lhs_is_float && !rhs_is_float {
-        return Ok(None);
-    }
-    let all_int = !any_long
-        && !lhs_is_float
-        && !rhs_is_float
-        && unsafe {
-            (pyre_object::is_int(operands[0].1) || pyre_object::is_bool(operands[0].1))
-                && (pyre_object::is_int(operands[1].1) || pyre_object::is_bool(operands[1].1))
-        };
-    // A live zero divisor takes the raising arm of the descended body (the
-    // int `//` / `%` raise and the float TrueDivide raise).
-    // Descending the success body would dest-write NULL (`sdiv`/`None`) and
-    // compile `checksum +=` against an unbound local.
-    if all_int
-        && matches!(plain, B::FloorDivide | B::Remainder | B::TrueDivide)
-        && unsafe { pyre_object::w_int_get_value(operands[1].1) } == 0
-    {
-        return Ok(None);
-    }
-    // floatobject.py `descr_{add,sub,mul,div}` after `_to_float`: coerce
-    // each operand (float unbox, or int/bool `cast_int_to_float`), then
-    // the unboxed leaf whose graph is `float_*` + `new_with_vtable`.
-    // Mixed int/float is the same leaf (`float_loop` `i * 0.1`,
-    // `spectral_norm` `v[j] / int`).
-    if !any_long && !all_int {
-        let Some(descent) = (match plain {
-            B::Add => Some(&FLOAT_ADD_DESCENT),
-            B::Subtract => Some(&FLOAT_SUB_DESCENT),
-            B::Multiply => Some(&FLOAT_MUL_DESCENT),
-            B::TrueDivide => Some(&FLOAT_TRUEDIV_DESCENT),
-            B::Power => Some(&FLOAT_DESCR_POW_DESCENT),
-            _ => None,
-        }) else {
-            return Ok(None);
-        };
-        let x = if lhs_is_float {
-            unsafe { pyre_object::w_float_get_value(operands[0].1) }
-        } else {
-            unsafe { pyre_object::w_int_get_value(operands[0].1) as f64 }
-        };
-        let y = if rhs_is_float {
-            unsafe { pyre_object::w_float_get_value(operands[1].1) }
-        } else {
-            unsafe { pyre_object::w_int_get_value(operands[1].1) as f64 }
-        };
-        if matches!(plain, B::TrueDivide) && y == 0.0 {
-            return Ok(None);
-        }
-        if matches!(plain, B::Power)
-            && pyre_interpreter::objspace::descroperation::float_pow_would_raise(x, y)
-        {
-            return Ok(None);
-        }
-        // The first coercion's guards append to `opencoder.py Trace._ops`
-        // and can minor-collect; the second operand is re-read from its root.
-        let rhs_pin = residual_call::owner_root_if_gc(operands[1].1 as usize);
-        let xa = walker_coerce_dispatching_operand_to_float(
-            ctx,
-            op_pc,
-            operands[0].0,
-            operands[0].1,
-            !lhs_is_float,
-            x,
-            false,
-        )?;
-        let ya = walker_coerce_dispatching_operand_to_float(
-            ctx,
-            op_pc,
-            operands[1].0,
-            pinned_obj(&rhs_pin, operands[1].1),
-            !rhs_is_float,
-            y,
-            false,
-        )?;
-        return try_walker_orthodox_descent(
-            ctx,
-            op_pc,
-            &[],
-            &[],
-            &[(xa, x), (ya, y)],
-            dst,
-            dst_bank,
-            descent,
-        );
-    }
-    // intobject.py `_truediv(space, x, y)` is the unboxed success leaf:
-    // zero, two `cast_int_to_float`, float_truediv, in-graph
-    // `new_with_vtable`.  Wide ints raise into residual
-    // `int_truediv_ovf2long` (`_make_ovf2long`).
-    if !any_long && matches!(plain, B::TrueDivide) {
-        const MANTISSA_LIM: i64 = 1 << 53;
-        let x = unsafe { pyre_object::w_int_get_value(operands[0].1) };
-        let y = unsafe { pyre_object::w_int_get_value(operands[1].1) };
-        if x <= -MANTISSA_LIM || x >= MANTISSA_LIM || y <= -MANTISSA_LIM || y >= MANTISSA_LIM {
-            return Ok(None);
-        }
-        let type_addr = |obj| {
-            if unsafe { pyre_object::is_bool(obj) } {
-                &pyre_object::pyobject::BOOL_TYPE as *const _ as i64
-            } else {
-                &pyre_object::pyobject::INT_TYPE as *const _ as i64
-            }
-        };
-        // Read off both operands before the first guard: recording appends
-        // to `opencoder.py Trace._ops` and can minor-collect.
-        let (lhs_type, rhs_type) = (type_addr(operands[0].1), type_addr(operands[1].1));
-        let lhs_class = walker_numeric_builtin_class(operands[0].1);
-        let rhs_class = walker_numeric_builtin_class(operands[1].1);
-        let xa = walker_unbox_int(ctx, op_pc, operands[0].0, lhs_type)?;
-        walker_guard_exact_w_class(ctx, op_pc, operands[0].0, lhs_class)?;
-        let ya = walker_unbox_int(ctx, op_pc, operands[1].0, rhs_type)?;
-        walker_guard_exact_w_class(ctx, op_pc, operands[1].0, rhs_class)?;
-        // Host-side mantissa check only admits the recording operands.
-        // Later values must deopt into `int_truediv_ovf2long`.
-        walker_guard_int_open_range(ctx, op_pc, xa, x, -MANTISSA_LIM, MANTISSA_LIM)?;
-        walker_guard_int_open_range(ctx, op_pc, ya, y, -MANTISSA_LIM, MANTISSA_LIM)?;
-        return try_walker_orthodox_descent(
-            ctx,
-            op_pc,
-            &[(xa, x), (ya, y)],
-            &[],
-            &[],
-            dst,
-            dst_bank,
-            &INT_TRUEDIV_DESCENT,
-        );
-    }
-    let tag = if plain_tag == op_tag {
-        tag
-    } else {
-        ctx.trace_ctx.const_int(plain_tag)
-    };
-    // `//` / `%` stay off dest-write: `_ovf_zer` lives in the helper body
-    // (`int_floordiv` / `int_mod`).
-    let dest_write = !matches!(plain, B::FloorDivide | B::Remainder);
-    // `pyjitpl.py perform_call` pauses the caller after its CALL; the
-    // helper's return is written by `make_result_of_lastop`. A direct
-    // result must keep that caller on the numbered frame stack instead of
-    // pairing a CALL-entry caller with already-resumed helper sections.
-    let helper_return = if dest_write {
-        HelperReturn::CallResult
-    } else {
-        HelperReturn::Converted
-    };
-    let Some(prep) =
-        prepare_orthodox_descent_with_return(ctx, op_pc, &BINARY_OP_DESCENT, helper_return)
-    else {
-        return Ok(None);
-    };
-    let outcome = run_prepared_orthodox_descent_cut(
-        ctx,
-        op_pc,
-        prep,
-        &[(tag, plain_tag)],
-        &operands,
-        &[],
-        dst,
-        dst_bank,
-        &BINARY_OP_DESCENT,
-        None,
-        true,
-        dest_write,
-    )?;
-    Ok(outcome)
-}
-
-/// `==` / `!=` of two exact array-backed tuples no longer than
-/// [`pyre_object::tupleobject::UNROLL_CUTOFF`].
-///
-/// Element equality is only folded for exact ints and `None`. Anything
-/// else — a specialised layout, a subclass, a nested tuple — stays the
-/// residual `compare_value_from_tag`, which would force both operands.
-/// Item `__eq__` of an int or `None` has no side effect, so comparing
-/// every element (instead of returning at the first difference) is the
-/// same answer `compare_tuples` produces.
-fn try_walker_fold_small_tuple_eq<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    op_pc: usize,
-    op_tag: i64,
-    lhs: OpRef,
-    rhs: OpRef,
-    lhs_obj: pyre_object::PyObjectRef,
-    rhs_obj: pyre_object::PyObjectRef,
-    dst: usize,
-    dst_bank: char,
-) -> Result<Option<()>, DispatchError> {
-    if !ctx.is_authoritative_executor || dst_bank != 'r' {
-        return Ok(None);
-    }
-    let negate = match op_tag {
-        4 => false,
-        5 => true,
-        _ => return Ok(None),
-    };
-    let tuple_type = &pyre_object::TUPLE_TYPE as *const pyre_object::pyobject::PyType;
-    let mut lhs_items = Vec::new();
-    let mut rhs_items = Vec::new();
-    unsafe {
-        if !pyre_object::is_exact_tuple(lhs_obj)
-            || !pyre_object::is_exact_tuple(rhs_obj)
-            || !std::ptr::eq((*lhs_obj).ob_type, tuple_type)
-            || !std::ptr::eq((*rhs_obj).ob_type, tuple_type)
-        {
-            return Ok(None);
-        }
-        let lhs_len = pyre_object::w_tuple_len(lhs_obj);
-        let rhs_len = pyre_object::w_tuple_len(rhs_obj);
-        if lhs_len > pyre_object::tupleobject::UNROLL_CUTOFF
-            || rhs_len > pyre_object::tupleobject::UNROLL_CUTOFF
-        {
-            return Ok(None);
-        }
-        for index in 0..lhs_len {
-            let Some(item) = pyre_object::w_tuple_getitem(lhs_obj, index as i64) else {
-                return Ok(None);
-            };
-            lhs_items.push(item);
-        }
-        for index in 0..rhs_len {
-            let Some(item) = pyre_object::w_tuple_getitem(rhs_obj, index as i64) else {
-                return Ok(None);
-            };
-            rhs_items.push(item);
-        }
-    }
-
-    enum Pair {
-        None,
-        Int(i64, i64, pyre_object::PyObjectRef, pyre_object::PyObjectRef),
-    }
-    let mut pairs = Vec::new();
-    if lhs_items.len() == rhs_items.len() {
-        let int_typeobj = pyre_object::get_instantiate(&pyre_object::INT_TYPE);
-        let exact_int = |obj: pyre_object::PyObjectRef| -> Option<i64> {
-            if pyre_object::tagged_int::CAN_BE_TAGGED && pyre_object::tagged_int::is_tagged_int(obj)
-            {
-                return None;
-            }
-            unsafe {
-                // `_descr_eq` (`tupleobject.py`) calls `space.eq_w` per item.
-                // `W_IntObject` (`intobject.py`) is the machine-int class;
-                // `W_LongObject` is a sibling. `is_exact_type(..., INT_TYPE)`
-                // is Python `type is int` and is true for both, so a long
-                // would be unboxed through `W_IntObject.intval`.
-                if !pyre_object::is_int(obj)
-                    || pyre_object::is_bool(obj)
-                    || pyre_object::is_long(obj)
-                    || !std::ptr::eq(
-                        pyre_interpreter::objspace::std::mapdict::instance_getclass(obj),
-                        int_typeobj,
-                    )
-                {
-                    return None;
-                }
-                Some(pyre_object::w_int_get_value(obj))
-            }
-        };
-        for (&left, &right) in lhs_items.iter().zip(rhs_items.iter()) {
-            if unsafe { pyre_object::is_none(left) && pyre_object::is_none(right) } {
-                pairs.push(Pair::None);
-            } else if let (Some(left_raw), Some(right_raw)) = (exact_int(left), exact_int(right)) {
-                pairs.push(Pair::Int(left_raw, right_raw, left, right));
-            } else {
-                return Ok(None);
-            }
-        }
-    }
-
-    // The guards and reads below append to `opencoder.py Trace._ops` and
-    // can minor-collect; the tuples and the int items are re-read from
-    // these roots.
-    let lhs_pin = residual_call::owner_root_if_gc(lhs_obj as usize);
-    let rhs_pin = residual_call::owner_root_if_gc(rhs_obj as usize);
-    let pair_pins: Vec<_> = pairs
-        .iter()
-        .map(|pair| match *pair {
-            Pair::Int(_, _, left, right) => [
-                residual_call::owner_root_if_gc(left as usize),
-                residual_call::owner_root_if_gc(right as usize),
-            ],
-            Pair::None => [None, None],
-        })
-        .collect();
-    let tuple_type_addr = tuple_type as i64;
-    let tuple_class = pyre_object::get_instantiate(&pyre_object::TUPLE_TYPE);
-    walker_guard_exact_instance(ctx, op_pc, lhs, tuple_type_addr, tuple_class)?;
-    walker_guard_exact_instance(ctx, op_pc, rhs, tuple_type_addr, tuple_class)?;
-
-    let items_descr = crate::descr::tuple_wrappeditems_descr();
-    let array_descr = crate::state::pyobject_gcarray_descr();
-    let load_block = |ctx: &mut WalkContext<'_, '_, Sym>,
-                      tuple: OpRef,
-                      tuple_obj: pyre_object::PyObjectRef|
-     -> OpRef {
-        let block = crate::state::opimpl_getfield_gc_r(ctx.trace_ctx, tuple, items_descr.clone());
-        let tuple_obj = live_box_ref(ctx, tuple, tuple_obj);
-        let wrapped = unsafe {
-            (*(tuple_obj as *const pyre_object::tupleobject::W_TupleObject)).wrappeditems
-        };
-        ctx.trace_ctx.set_opref_concrete(
-            block,
-            majit_ir::Value::Ref(majit_ir::GcRef(wrapped as usize)),
-        );
-        block
-    };
-    let lhs_block = load_block(ctx, lhs, pinned_obj(&lhs_pin, lhs_obj));
-    let rhs_block = load_block(ctx, rhs, pinned_obj(&rhs_pin, rhs_obj));
-    let pin_len = |ctx: &mut WalkContext<'_, '_, Sym>,
-                   block: OpRef,
-                   len: usize|
-     -> Result<(), DispatchError> {
-        let len_op = crate::state::opimpl_arraylen_gc(ctx.trace_ctx, block, array_descr.clone());
-        if !len_op.is_constant() {
-            let expected = ctx.trace_ctx.const_int(len as i64);
-            let same = ctx.trace_ctx.record_op(OpCode::IntEq, &[len_op, expected]);
-            ctx.trace_ctx
-                .set_opref_concrete(same, majit_ir::Value::Int(1));
-            walker_emit_guard_with_snapshot(ctx, op_pc, OpCode::GuardTrue, &[same])?;
-        }
-        Ok(())
-    };
-    pin_len(ctx, lhs_block, lhs_items.len())?;
-    pin_len(ctx, rhs_block, rhs_items.len())?;
-
-    let (truth, observed) = if lhs_items.len() != rhs_items.len() {
-        let value = i64::from(negate);
-        (ctx.trace_ctx.const_int(value), negate)
-    } else {
-        let none_obj = pyre_object::w_none();
-        let mut acc = ctx.trace_ctx.const_int(1);
-        let mut acc_value = 1i64;
-        for (index, pair) in pairs.iter().enumerate() {
-            let index_op = ctx.trace_ctx.const_int(index as i64);
-            let left = crate::state::trace_items_block_getitem_value_pure(
-                ctx.trace_ctx,
-                lhs_block,
-                index_op,
-            );
-            let right = crate::state::trace_items_block_getitem_value_pure(
-                ctx.trace_ctx,
-                rhs_block,
-                index_op,
-            );
-            match *pair {
-                Pair::None => {
-                    ctx.trace_ctx.set_opref_concrete(
-                        left,
-                        majit_ir::Value::Ref(majit_ir::GcRef(none_obj as usize)),
-                    );
-                    ctx.trace_ctx.set_opref_concrete(
-                        right,
-                        majit_ir::Value::Ref(majit_ir::GcRef(none_obj as usize)),
-                    );
-                    walker_guard_stamped_ref_hold(ctx, op_pc, left, none_obj)?;
-                    walker_guard_stamped_ref_hold(ctx, op_pc, right, none_obj)?;
-                }
-                Pair::Int(left_raw, right_raw, left_obj, right_obj) => {
-                    let [left_pin, right_pin] = &pair_pins[index];
-                    let left_obj = pinned_obj(left_pin, left_obj);
-                    let right_obj = pinned_obj(right_pin, right_obj);
-                    ctx.trace_ctx.set_opref_concrete(
-                        left,
-                        majit_ir::Value::Ref(majit_ir::GcRef(left_obj as usize)),
-                    );
-                    ctx.trace_ctx.set_opref_concrete(
-                        right,
-                        majit_ir::Value::Ref(majit_ir::GcRef(right_obj as usize)),
-                    );
-                    let (left_type, left_descr) =
-                        crate::state::int_or_bool_unbox_type_descr(left_obj);
-                    let (right_type, right_descr) =
-                        crate::state::int_or_bool_unbox_type_descr(right_obj);
-                    let left_class = walker_numeric_builtin_class(left_obj);
-                    let right_class = walker_numeric_builtin_class(right_obj);
-                    let left_unboxed = walker_unbox_int_exact(
-                        ctx, op_pc, left, left_type, left_descr, left_class,
-                    )?;
-                    let right_unboxed = walker_unbox_int_exact(
-                        ctx,
-                        op_pc,
-                        right,
-                        right_type,
-                        right_descr,
-                        right_class,
-                    )?;
-                    let eq = ctx
-                        .trace_ctx
-                        .record_op(OpCode::IntEq, &[left_unboxed, right_unboxed]);
-                    let eq_value = i64::from(left_raw == right_raw);
-                    ctx.trace_ctx
-                        .set_opref_concrete(eq, majit_ir::Value::Int(eq_value));
-                    let next = ctx.trace_ctx.record_op(OpCode::IntAnd, &[acc, eq]);
-                    acc_value &= eq_value;
-                    ctx.trace_ctx
-                        .set_opref_concrete(next, majit_ir::Value::Int(acc_value));
-                    acc = next;
-                }
-            }
-        }
-        if negate {
-            let one = ctx.trace_ctx.const_int(1);
-            let inverted = ctx.trace_ctx.record_op(OpCode::IntXor, &[acc, one]);
-            let inverted_value = acc_value ^ 1;
-            ctx.trace_ctx
-                .set_opref_concrete(inverted, majit_ir::Value::Int(inverted_value));
-            (inverted, inverted_value != 0)
-        } else {
-            (acc, acc_value != 0)
-        }
-    };
-    let boxed = match walker_newbool_guarded(ctx, op_pc, truth, observed, dst_bank)? {
-        Some(boxed) => boxed,
-        None => {
-            let boxed =
-                crate::helpers::emit_trace_bool_value_from_truth(ctx.trace_ctx, truth, false);
-            let result_obj = pyre_object::w_bool_from(observed);
-            ctx.trace_ctx.set_opref_concrete(
-                boxed,
-                majit_ir::Value::Ref(majit_ir::GcRef(result_obj as usize)),
-            );
-            boxed
-        }
-    };
-    write_residual_call_result_to_dst(ctx, op_pc, dst, dst_bank, boxed)?;
-    Ok(Some(()))
-}
-
-/// `COMPARE_OP` on two exact builtin machine ints (`int`, `bool`): descend
-/// `compare_value_from_tag` → `compare` → `compare_slot` → `int_lt` and its
-/// siblings.  Floats, longs and a pair of exact `str`s descend the same
-/// helper.  The hand-emitted int, long and str compare folds are retired.  See
-/// [`try_walker_orthodox_binary_op`] for the operand policy; the body's
-/// override probe is promoted away for such a pair
-/// (`descroperation.rs compare`), and the `bool`-vs-`int` subtype ordering
-/// it keeps is decided on the promoted classes.
-///
-/// Tags 0..=5 are the six rich comparisons.  `in` / `not in` (6, 7)
-/// descend the same [`COMPARE_OP_DESCENT`] helper — `compare_value_from_tag`
-/// routes those tags to `baseobjspace::contains`.  `is` / `is_not` (8, 9)
-/// descend it too: `compare_value_from_tag` calls `ObjSpace.is_w` and
-/// `w_bool_from`, the same pair `runtime_ops::is_op` records for bytecode
-/// `IS_OP`.  CHECK_EXC_MATCH (10) keeps its own fold.
-pub(crate) fn try_walker_orthodox_compare_op<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    op_pc: usize,
-    op_tag: i64,
-    tag: OpRef,
-    r_args: &[OpRef],
-    dst: usize,
-    dst_bank: char,
-) -> Result<Option<DispatchOutcome>, DispatchError> {
-    if !ctx.is_authoritative_executor || r_args.len() != 2 || dst_bank != 'r' {
-        return Ok(None);
-    }
-    // Decline re-dispatch is consumed in `run_prepared_orthodox_descent_cut`
-    // on the dest-write path. A take here would eat the token before
-    // `try_walker_inline_contains_dunder` / `try_walker_inline_user_compareop`.
-    if pyre_interpreter::runtime_ops::compare_op_tag_is_contains(op_tag) {
-        let (Some(needle_obj), Some(haystack_obj)) = (
-            walker_concrete_ref_object(ctx, r_args[0]),
-            walker_concrete_ref_object(ctx, r_args[1]),
-        ) else {
-            return Ok(None);
-        };
-        if !walker_contains_descent_callback_free(needle_obj, haystack_obj) {
-            return Ok(None);
-        }
-        // The helper return is the CONTAINS dest (`_setup_return_value_r`).
-        // Converted would snapshot the caller at the pre-call live marker.
-        let Some(prep) = prepare_orthodox_descent_with_return(
-            ctx,
-            op_pc,
-            &COMPARE_OP_DESCENT,
-            HelperReturn::CallResult,
-        ) else {
-            return Ok(None);
-        };
-        return run_prepared_orthodox_descent(
-            ctx,
-            op_pc,
-            prep,
-            &[(tag, op_tag)],
-            &[(r_args[0], needle_obj), (r_args[1], haystack_obj)],
-            &[],
-            dst,
-            dst_bank,
-            &COMPARE_OP_DESCENT,
-            None,
-        );
-    }
-    // `pyopcode.py IS_OP`. Bytecode emits `inline_call` of
-    // `runtime_ops::is_op`. A `compare_fn` residual still carries tags 8/9
-    // (`compare_op_tag_for_opname`), and `compare_value_from_tag` records
-    // `ObjSpace.is_w` for those tags. Same-box `ptr_eq` folds in
-    // `opimpl_ptr_eq` (`b1 is b2`, `FASTPATHS_SAME_BOXES`). A null operand
-    // raises in the body; decline before the sub-walk so the raise is not
-    // executed twice.
-    if pyre_interpreter::runtime_ops::compare_op_tag_is_identity(op_tag) {
-        let (Some(lhs_obj), Some(rhs_obj)) = (
-            walker_concrete_ref_object(ctx, r_args[0]),
-            walker_concrete_ref_object(ctx, r_args[1]),
-        ) else {
-            return Ok(None);
-        };
-        if lhs_obj.is_null() || rhs_obj.is_null() {
-            return Ok(None);
-        }
-        return try_walker_orthodox_descent(
-            ctx,
-            op_pc,
-            &[(tag, op_tag)],
-            &[(r_args[0], lhs_obj), (r_args[1], rhs_obj)],
-            &[],
-            dst,
-            dst_bank,
-            &COMPARE_OP_DESCENT,
-        );
-    }
-    if !(0..=5).contains(&op_tag) {
-        return Ok(None);
-    }
-    // `compare_tuples` is `@jit.look_inside_iff(unroll_condition)`, but
-    // `unroll_condition` is false outside the JIT (`isconstant` is
-    // residual). The concrete lengths are known here, so a short exact
-    // pair is folded directly. A `CallMayForce` would force both tuples.
-    if let (Some(lhs_obj), Some(rhs_obj)) = (
-        walker_concrete_ref_object(ctx, r_args[0]),
-        walker_concrete_ref_object(ctx, r_args[1]),
-    ) && try_walker_fold_small_tuple_eq(
-        ctx, op_pc, op_tag, r_args[0], r_args[1], lhs_obj, rhs_obj, dst, dst_bank,
-    )?
-    .is_some()
-    {
-        return Ok(Some(DispatchOutcome::Continue));
-    }
-    let mut operands = [(OpRef::NONE, std::ptr::null_mut()); 2];
-    for (slot, &operand) in operands.iter_mut().zip(r_args) {
-        let Some(obj) = walker_concrete_ref_object(ctx, operand) else {
-            return Ok(None);
-        };
-        // SAFETY: `obj` is a live concrete `PyObjectRef` from the walker
-        // shadow.  Exact builtin float walks `_float_lt` and siblings
-        // (`descr_*` after `_to_float`); mixed int/float does too once
-        // the int is exact as a double (`int_between(-1, i2 >> 48, 1)`).
-        // Exact builtin long walks `compare_slot`'s loop-free arms
-        // (`rbigint.lt` / `rbigint.int_lt`). Exact str walks the `_utf8`
-        // reads and `ll_streq` / `ll_strcmp` (`descr_eq` / `descr_lt`).
-        let admitted = unsafe {
-            pyre_object::is_exact_builtin_instance(obj)
-                && (pyre_object::is_int(obj)
-                    || pyre_object::is_bool(obj)
-                    || pyre_object::is_float(obj)
-                    || pyre_object::is_long(obj)
-                    || pyre_object::is_str(obj))
-        };
-        if !admitted {
-            return Ok(None);
-        }
-        *slot = (operand, obj);
-    }
-    // A str paired with a number leaves `compare_slot` for
-    // [`compare_slot_rest`], whose graph contains loops.
-    let lhs_is_str = unsafe { pyre_object::is_str(operands[0].1) };
-    let rhs_is_str = unsafe { pyre_object::is_str(operands[1].1) };
-    if lhs_is_str != rhs_is_str {
-        return Ok(None);
-    }
-    let lhs_is_float = unsafe { pyre_object::is_float(operands[0].1) };
-    let rhs_is_float = unsafe { pyre_object::is_float(operands[1].1) };
-    let any_long =
-        unsafe { pyre_object::is_long(operands[0].1) || pyre_object::is_long(operands[1].1) };
-    // A long paired with a float leaves `compare_slot` for
-    // [`compare_slot_rest`]. That graph contains loops
-    // (`policy.py look_inside_graph`), so the descent would not record the
-    // arm. That pair stays on the residual.
-    if any_long && (lhs_is_float || rhs_is_float) {
-        return Ok(None);
-    }
-    if !any_long && (lhs_is_float || rhs_is_float) {
-        let Some(descent) = (match op_tag {
-            0 => Some(&FLOAT_LT_DESCENT),
-            1 => Some(&FLOAT_LE_DESCENT),
-            2 => Some(&FLOAT_GT_DESCENT),
-            3 => Some(&FLOAT_GE_DESCENT),
-            4 => Some(&FLOAT_EQ_DESCENT),
-            5 => Some(&FLOAT_NE_DESCENT),
-            _ => None,
-        }) else {
-            return Ok(None);
-        };
-        if !lhs_is_float {
-            let value = unsafe { pyre_object::w_int_get_value(operands[0].1) };
-            if !int_is_exact_as_float(value) {
-                return Ok(None);
-            }
-        }
-        if !rhs_is_float {
-            let value = unsafe { pyre_object::w_int_get_value(operands[1].1) };
-            if !int_is_exact_as_float(value) {
-                return Ok(None);
-            }
-        }
-        let x = if lhs_is_float {
-            unsafe { pyre_object::w_float_get_value(operands[0].1) }
-        } else {
-            unsafe { pyre_object::w_int_get_value(operands[0].1) as f64 }
-        };
-        let y = if rhs_is_float {
-            unsafe { pyre_object::w_float_get_value(operands[1].1) }
-        } else {
-            unsafe { pyre_object::w_int_get_value(operands[1].1) as f64 }
-        };
-        // The first coercion's guards append to `opencoder.py Trace._ops`
-        // and can minor-collect; the second operand is re-read from its root.
-        let rhs_pin = residual_call::owner_root_if_gc(operands[1].1 as usize);
-        let xa = walker_coerce_dispatching_operand_to_float(
-            ctx,
-            op_pc,
-            operands[0].0,
-            operands[0].1,
-            !lhs_is_float,
-            x,
-            true,
-        )?;
-        let ya = walker_coerce_dispatching_operand_to_float(
-            ctx,
-            op_pc,
-            operands[1].0,
-            pinned_obj(&rhs_pin, operands[1].1),
-            !rhs_is_float,
-            y,
-            true,
-        )?;
-        return try_walker_orthodox_descent(
-            ctx,
-            op_pc,
-            &[],
-            &[],
-            &[(xa, x), (ya, y)],
-            dst,
-            dst_bank,
-            descent,
-        );
-    }
-    try_walker_orthodox_descent(
-        ctx,
-        op_pc,
-        &[(tag, op_tag)],
-        &operands,
-        &[],
-        dst,
-        dst_bank,
-        &COMPARE_OP_DESCENT,
-    )
 }
 
 fn decline_frame_locals_setitem<Sym: WalkSym>(
@@ -13724,18 +12926,6 @@ fn walker_guard_stamped_len<Sym: WalkSym>(
     let expected = ctx.trace_ctx.const_int(value);
     walker_emit_fold_guard_with_snapshot(ctx, pc, OpCode::GuardValue, &[op, expected])?;
     Ok(())
-}
-
-/// [`walker_guard_stamped_len`] for a ref. `GuardValue` without `replace_box`.
-fn walker_guard_stamped_ref_hold<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    pc: usize,
-    op: OpRef,
-    concrete: pyre_object::PyObjectRef,
-) -> Result<OpRef, DispatchError> {
-    let expected = ctx.trace_ctx.const_ref(concrete as i64);
-    walker_emit_fold_guard_with_snapshot(ctx, pc, OpCode::GuardValue, &[op, expected])?;
-    Ok(expected)
 }
 
 /// Emit an unstamped `GuardClass` when the box is not constant and its class
@@ -18896,18 +18086,36 @@ pub(crate) fn try_walker_orthodox_zip_next<Sym: WalkSym>(
     Ok(Some(result))
 }
 
-/// Which of the two `step == 1` iterator shapes a FOR_ITER is walking.
-/// They differ only in the class the FOR_ITER guard compares.
-/// `W_IntRangeOneArgIterator` additionally promises a non-negative cursor.
+/// The machine-int range iterator class a FOR_ITER is walking. Each has a
+/// `next` of its own (`functional.py`).
 #[derive(Clone, Copy)]
-pub(crate) enum RangeStepOneShape {
+pub(crate) enum RangeIterShape {
+    /// `W_IntRangeIterator`.
+    General,
+    /// `W_IntRangeStepOneIterator`.
     StepOne,
+    /// `W_IntRangeOneArgIterator`.
     OneArg,
 }
 
-impl RangeStepOneShape {
+impl RangeIterShape {
+    fn of(iter_obj: pyre_object::PyObjectRef) -> Option<Self> {
+        unsafe {
+            if pyre_object::functional::is_range_iter_one_arg(iter_obj) {
+                Some(Self::OneArg)
+            } else if pyre_object::functional::is_range_iter_step_one(iter_obj) {
+                Some(Self::StepOne)
+            } else if pyre_object::functional::is_range_iter_general(iter_obj) {
+                Some(Self::General)
+            } else {
+                None
+            }
+        }
+    }
+
     fn type_addr(self) -> i64 {
         match self {
+            Self::General => &pyre_object::functional::RANGE_ITER_TYPE as *const _ as i64,
             Self::StepOne => &pyre_object::functional::RANGE_ITER_STEP_ONE_TYPE as *const _ as i64,
             Self::OneArg => &pyre_object::functional::RANGE_ITER_ONE_ARG_TYPE as *const _ as i64,
         }
@@ -18915,6 +18123,7 @@ impl RangeStepOneShape {
 
     fn next_path(self) -> &'static str {
         match self {
+            Self::General => "pyre_object::functional::w_range_iter_general_next",
             Self::StepOne => "pyre_object::functional::w_range_iter_step_one_next",
             Self::OneArg => "pyre_object::functional::w_range_iter_one_arg_next",
         }
@@ -18925,6 +18134,9 @@ impl RangeStepOneShape {
         iter_obj: pyre_object::PyObjectRef,
     ) -> pyre_object::PyObjectRef {
         match self {
+            Self::General => unsafe {
+                pyre_object::functional::w_range_iter_general_next(iter_obj)
+            },
             Self::StepOne => unsafe {
                 pyre_object::functional::w_range_iter_step_one_next(iter_obj)
             },
@@ -18933,26 +18145,33 @@ impl RangeStepOneShape {
     }
 }
 
-/// Walker-native `ForIterNext` for the two `step == 1` range-iterator shapes.
+/// Range `FOR_ITER`: sub-walk the `next` of the iterator's own class
+/// (`functional.py` `W_IntRangeIterator.next` and the two `step == 1`
+/// subclasses).
 ///
-/// Step-1 `range` `FOR_ITER`. `stop` is immutable. The trace is that
-/// shape's own `next`: compare `current` with `stop`, advance, then box.
-/// The class guard is an ordinary `GuardClass`, as
-/// `W_IntRangeOneArgIterator.next` (`functional.py`) has no JIT hint and
+/// The class guard is an ordinary `GuardClass`, as `next` has no JIT hint and
 /// a class mismatch is a bridge like any other guard
 /// (`compile.py ResumeGuardDescr.handle_fail` →
 /// `_trace_and_compile_from_bridge`). The cursor journal is the
 /// pre-advance `(current, remaining)` so a later abort can restore it.
-fn try_walker_orthodox_for_iter_range_step_one<Sym: WalkSym>(
+pub(crate) fn try_walker_orthodox_range_iter_next<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     op_pc: usize,
-    _next_pc: usize,
-    iter_op: OpRef,
-    iter_obj: pyre_object::PyObjectRef,
-    shape: RangeStepOneShape,
-    _dst: usize,
-    _dst_bank: char,
+    r_args: &[OpRef],
+    dst_bank: char,
 ) -> Result<Option<OpRef>, DispatchError> {
+    if !ctx.is_authoritative_executor || dst_bank != 'r' {
+        return Ok(None);
+    }
+    let &[iter_op] = r_args else {
+        return Ok(None);
+    };
+    let Some(iter_obj) = walker_concrete_ref_object(ctx, iter_op) else {
+        return Ok(None);
+    };
+    let Some(shape) = RangeIterShape::of(iter_obj) else {
+        return Ok(None);
+    };
     let Some(jc_arc) = crate::jitcode_runtime::pathed_jitcode_cached(shape.next_path()) else {
         return Ok(None);
     };
@@ -19064,269 +18283,6 @@ fn try_walker_orthodox_for_iter_range_step_one<Sym: WalkSym>(
         return Ok(None);
     }
     Ok(Some(result))
-}
-
-pub(crate) fn try_walker_specialize_for_iter_next<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    op_pc: usize,
-    next_pc: usize,
-    r_args: &[OpRef],
-    dst: usize,
-    dst_bank: char,
-) -> Result<Option<OpRef>, DispatchError> {
-    if !ctx.is_authoritative_executor || dst_bank != 'r' || r_args.len() != 1 {
-        return Ok(None);
-    }
-
-    let iter_op = r_args[0];
-    let Some(iter_obj) = walker_concrete_ref_object(ctx, iter_op) else {
-        return Ok(None);
-    };
-    // `functional.py` `W_Zip.next_w` is recorded by
-    // `try_walker_orthodox_zip_next` once this fold declines.
-    if unsafe { pyre_object::functional::is_zip(iter_obj) } {
-        return Ok(None);
-    }
-    // `iterobject.py` `W_FastListIterObject.descr_next` is recorded by
-    // `try_walker_orthodox_list_iter_next` once this fold declines.
-    if unsafe { pyre_object::is_list_iter(iter_obj) } {
-        return Ok(None);
-    }
-    if unsafe { pyre_object::functional::is_range_iter_one_arg(iter_obj) } {
-        return spec_gate(SpecFold::ForIterNext, || {
-            try_walker_orthodox_for_iter_range_step_one(
-                ctx,
-                op_pc,
-                next_pc,
-                iter_op,
-                iter_obj,
-                RangeStepOneShape::OneArg,
-                dst,
-                dst_bank,
-            )
-        });
-    }
-    if unsafe { pyre_object::functional::is_range_iter_step_one(iter_obj) } {
-        return spec_gate(SpecFold::ForIterNext, || {
-            try_walker_orthodox_for_iter_range_step_one(
-                ctx,
-                op_pc,
-                next_pc,
-                iter_op,
-                iter_obj,
-                RangeStepOneShape::StepOne,
-                dst,
-                dst_bank,
-            )
-        });
-    }
-    let (concrete_current, concrete_remaining, concrete_step) = unsafe {
-        if !pyre_object::functional::is_range_iter_general(iter_obj) {
-            return Ok(None);
-        }
-        pyre_object::functional::w_range_iter_fields(iter_obj)
-    };
-    let concrete_continues = concrete_remaining != 0;
-
-    // A new consume attempt completes the prior in-flight iteration before
-    // this irreversible concrete advance, matching the residual executor.
-    let body = fbw_foriter_body_from_op_pc(ctx, op_pc)
-        .unwrap_or_else(|| InflightForiterBody::Py(ctx.entry_py_pc() as usize + 1));
-    fbw_foriter_inflight_mark_attempt(InflightForiterOwner::current(ctx.session), body);
-
-    // guard_class W_IntRangeIterator, unless the operand is already known.
-    let range_iter_type_addr = &pyre_object::functional::RANGE_ITER_TYPE as *const _ as i64;
-    walker_guard_fold_class(ctx, op_pc, iter_op, range_iter_type_addr)?;
-
-    if !concrete_continues {
-        // Exhausted arrival: the walker concretely reached remaining==0 (a nested
-        // inner loop run to completion inside the outer body).  Record the
-        // routing guard for the false continue predicate, then present the
-        // exhaustion edge exactly as the residual does: a NULL Ref that the
-        // codewriter's trailing GuardNonnull consumes as the loop exit.  The
-        // iterator is already exhausted, so no cursor advance and no in-flight
-        // capture.
-        let zero = ctx.trace_ctx.const_int(0);
-        let remaining = crate::state::opimpl_getfield_gc_i(
-            ctx.trace_ctx,
-            iter_op,
-            crate::descr::range_iter_remaining_descr(),
-        );
-        let continues = ctx.trace_ctx.record_op(OpCode::IntGt, &[remaining, zero]);
-        ctx.trace_ctx.set_opref_concrete(continues, Value::Int(0));
-        walker_emit_guard_with_snapshot(ctx, op_pc, OpCode::GuardFalse, &[continues])?;
-        let null_item = ctx.trace_ctx.record_op(OpCode::CastIntToPtr, &[zero]);
-        ctx.trace_ctx
-            .set_opref_concrete(null_item, Value::Ref(majit_ir::GcRef(0)));
-        return Ok(Some(null_item));
-    }
-
-    // Guard the continue arm before constructing the item.  The false arm
-    // resumes at this FOR_ITER, where the interpreter takes the existing
-    // exhaustion edge (iterator retained, no item pushed).  This avoids the
-    // pointer-mask representation which forced the item to be materialized.
-    let current = crate::state::opimpl_getfield_gc_i(
-        ctx.trace_ctx,
-        iter_op,
-        crate::descr::range_iter_current_descr(),
-    );
-    let remaining = crate::state::opimpl_getfield_gc_i(
-        ctx.trace_ctx,
-        iter_op,
-        crate::descr::range_iter_remaining_descr(),
-    );
-    let step = crate::state::opimpl_getfield_gc_i(
-        ctx.trace_ctx,
-        iter_op,
-        crate::descr::range_iter_step_descr(),
-    );
-    let zero = ctx.trace_ctx.const_int(0);
-    let continues = ctx.trace_ctx.record_op(OpCode::IntGt, &[remaining, zero]);
-    ctx.trace_ctx
-        .set_opref_concrete(continues, Value::Int(concrete_continues as i64));
-    walker_emit_guard_with_snapshot(ctx, op_pc, OpCode::GuardTrue, &[continues])?;
-
-    // The continue guard establishes `continues == 1` on the trace path. Keep
-    // the wrapping IntAdd and live-iterator SetfieldGc updates intact.
-    let delta = ctx.trace_ctx.record_op(OpCode::IntMul, &[step, continues]);
-    ctx.trace_ctx.set_opref_concrete(
-        delta,
-        Value::Int(concrete_step.wrapping_mul(concrete_continues as i64)),
-    );
-    let next_current = ctx.trace_ctx.record_op(OpCode::IntAdd, &[current, delta]);
-    let next_current_concrete =
-        concrete_current.wrapping_add(concrete_step.wrapping_mul(concrete_continues as i64));
-    ctx.trace_ctx
-        .set_opref_concrete(next_current, Value::Int(next_current_concrete));
-    let current_descr = crate::descr::range_iter_current_descr();
-    ctx.trace_ctx.record_op_with_descr(
-        OpCode::SetfieldGc,
-        &[iter_op, next_current],
-        current_descr.clone(),
-    );
-    ctx.trace_ctx
-        .heapcache_setfield_cached(iter_op, current_descr.index(), next_current);
-
-    let next_remaining = ctx
-        .trace_ctx
-        .record_op(OpCode::IntSub, &[remaining, continues]);
-    let next_remaining_concrete = concrete_remaining.wrapping_sub(concrete_continues as i64);
-    ctx.trace_ctx
-        .set_opref_concrete(next_remaining, Value::Int(next_remaining_concrete));
-    let remaining_descr = crate::descr::range_iter_remaining_descr();
-    ctx.trace_ctx.record_op_with_descr(
-        OpCode::SetfieldGc,
-        &[iter_op, next_remaining],
-        remaining_descr.clone(),
-    );
-    ctx.trace_ctx
-        .heapcache_setfield_cached(iter_op, remaining_descr.index(), next_remaining);
-
-    // `wrapint` is the transparent `NewWithVtable(W_IntObject)` +
-    // `SetfieldGc(intval=current)` shape allocation removal virtualizes.  Do
-    // not feed it through pointer arithmetic: locally consumed items stay
-    // virtual, while normal forcing materializes escaping items.
-    super::assert_int_bank_box(current, "walker_box_int");
-    let item = crate::state::wrapint(ctx.trace_ctx, current);
-
-    // Tracing executes the real range cursor advance.  The direct helper is
-    // the same `W_IntRangeIterator.next` implementation used by the residual;
-    // do not journal it, because abort recovery forwards this exact item.
-    let iter_obj = live_box_ref(ctx, iter_op, iter_obj);
-    let concrete_item = unsafe { pyre_object::functional::w_range_iter_next(iter_obj) };
-    debug_assert_eq!(concrete_item.is_some(), concrete_continues);
-    let concrete_item_ptr = concrete_item.expect("GuardTrue(continues) implies a range item");
-    ctx.trace_ctx.set_opref_concrete(
-        item,
-        Value::Ref(majit_ir::GcRef(concrete_item_ptr as usize)),
-    );
-
-    // Keep the virtual payload's concrete shadow paired with the concrete New.
-    // A later body guard can then encode the virtual `i` in its snapshot and
-    // blackhole will rematerialize the right item on deopt.
-    ctx.trace_ctx
-        .set_opref_concrete(current, Value::Int(concrete_current));
-
-    // `w_range_iter_next` boxes the yielded int and can minor-collect, which
-    // moves the iterator. The trace slot is forwarded; this local is not.
-    let iter_obj = walker_concrete_ref_object(ctx, iter_op).unwrap_or(iter_obj);
-    // Same journal as the step-one shape: a root abort that then
-    // refuses in-flight delivery must be able to restore the cursor.
-    fbw_bridge_iter_journal_push(iter_obj, concrete_current, concrete_remaining);
-    fbw_foriter_inflight_capture(
-        InflightForiterOwner::current(ctx.session),
-        concrete_item_ptr,
-        body,
-        true,
-    );
-
-    Ok(Some(item))
-}
-
-/// Admission for `COMPARE_OP_DESCENT` on tags 6/7.  Same job as the
-/// exact-numeric gate on tags 0..=5: do not start a sub-walk whose body
-/// can run Python (`__hash__` / `__eq__` / a subclass `__contains__`).
-/// A declining residual would re-run those side effects.  This is not
-/// a type-specialization fold: it is the callback-free gate the other
-/// compare-op descent already uses.  Removing it would re-run a stored
-/// `__eq__` when the sub-walk then declines.
-///
-/// Exact `str`/`bytes` plus a needle whose membership is an elidable
-/// find (another exact `str`/`bytes`, or a byte in `range(256)`), an
-/// exact `IntegerListStrategy` list plus a plain `int`, and an exact
-/// `IntegerSetStrategy` set/frozenset plus a plain `int`, are
-/// callback-free.  `dict` and object-strategy `set` stay on the residual:
-/// a stored element's `__eq__` can still run on a hash collision.
-fn walker_contains_descent_callback_free(
-    needle: pyre_object::PyObjectRef,
-    haystack: pyre_object::PyObjectRef,
-) -> bool {
-    let exact = |obj: pyre_object::PyObjectRef, tp: &pyre_object::pyobject::PyType| unsafe {
-        pyre_object::is_exact_type(obj, tp)
-            && std::ptr::eq(
-                pyre_interpreter::objspace::std::mapdict::instance_getclass(obj),
-                pyre_object::get_instantiate(tp),
-            )
-    };
-    if exact(haystack, &pyre_object::pyobject::STR_TYPE) {
-        return exact(needle, &pyre_object::pyobject::STR_TYPE)
-            && unsafe { pyre_object::w_str_get_value_opt(needle).is_some() };
-    }
-    if exact(haystack, &pyre_object::bytesobject::BYTES_TYPE) {
-        if exact(needle, &pyre_object::bytesobject::BYTES_TYPE) {
-            return true;
-        }
-        return unsafe {
-            pyre_object::listobject::is_plain_int1(needle) && pyre_object::is_int(needle)
-        } && (0..=255).contains(&unsafe { pyre_object::w_int_get_value(needle) });
-    }
-    if exact(haystack, &pyre_object::pyobject::LIST_TYPE) {
-        return unsafe {
-            pyre_object::listobject::w_list_strategy(haystack)
-                == pyre_object::listobject::ListStrategy::Integer
-                && pyre_object::listobject::is_plain_int1(needle)
-                && pyre_object::is_int(needle)
-        };
-    }
-    // setobject.py `IntegerSetStrategy.has_key`: a plain int key is
-    // `self.unwrap(w_key) in d`, a lookup on an int-keyed dict that calls
-    // no `__hash__`/`__eq__`. Every other set strategy, or a key that is not
-    // `is_correct_type`, can reach a user `__eq__` (ObjectSetStrategy's
-    // same-hash probe, or `switch_to_object_strategy`), so it stays on the
-    // residual. The strategy is asked through the same locked helper the
-    // walked body calls, which answers -1 for any other strategy.
-    if exact(haystack, &pyre_object::setobject::SET_TYPE)
-        || exact(haystack, &pyre_object::setobject::FROZENSET_TYPE)
-    {
-        return unsafe {
-            pyre_object::listobject::is_plain_int1(needle)
-                && pyre_object::setobject::jit_int_set_has_key(
-                    haystack,
-                    pyre_object::listobject::plain_int_w(needle),
-                ) >= 0
-        };
-    }
-    false
 }
 
 /// `guard_class(&STR_TYPE)` + the exact canonical `w_class` guard, the pair

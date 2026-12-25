@@ -808,9 +808,14 @@ fn real_main() {
                     "generator",
                     "w_generator_iter",
                 ]),
-                // Step-1 range `FOR_ITER` descends this body. `space.next`
-                // calls it, and that call stays residual, so the graph is
-                // seeded here for the path lookup.
+                // Range `FOR_ITER` descends the `next` of the iterator's shape.
+                // `space.next` calls it, and that call stays residual, so the
+                // graphs are seeded here for the path lookup.
+                majit_translate::CallPath::from_segments([
+                    "pyre_object",
+                    "functional",
+                    "w_range_iter_general_next",
+                ]),
                 majit_translate::CallPath::from_segments([
                     "pyre_object",
                     "functional",
