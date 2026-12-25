@@ -3162,6 +3162,18 @@ impl TraceCtx {
         vable_boxes: &[crate::recorder::SnapshotTagged],
         vref_boxes: &[crate::recorder::SnapshotTagged],
     ) {
+        if self.recorder.has_byte_buffer() {
+            // `opencoder.py Trace.capture_resumedata` writes each MIFrame's
+            // live boxes into the byte stream. Keep the multi-frame path on
+            // that same direct encoder as the single-frame path, rather than
+            // allocating a tagged copy of every paused frame for each guard.
+            let snapshot_id =
+                self.recorder
+                    .encode_snapshot_from_oprefs(frames, vable_boxes, vref_boxes);
+            self.snapshots.clear();
+            self.set_last_guard_resume_position(snapshot_id);
+            return;
+        }
         let recorder_frames: Vec<crate::recorder::SnapshotFrame> = frames
             .iter()
             .map(|(jitcode_index, pc, _py_pc, boxes)| {

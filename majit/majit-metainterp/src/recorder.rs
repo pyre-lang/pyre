@@ -1015,10 +1015,35 @@ impl Trace {
         vable_boxes: &[SnapshotTagged],
         vref_boxes: &[SnapshotTagged],
     ) -> i32 {
+        self.encode_snapshot_from_oprefs(&[(jitcode_index, pc, 0, active)], vable_boxes, vref_boxes)
+    }
+
+    /// `opencoder.py Trace.capture_resumedata`: encode the live frame boxes
+    /// directly, as `create_top_snapshot` and `create_snapshot` do. The third
+    /// tuple member is the embedding interpreter's coordinate, not part of
+    /// the JitCode snapshot encoding.
+    pub fn encode_snapshot_from_oprefs(
+        &mut self,
+        frames: &[(u32, u32, u32, &[OpRef])],
+        vable_boxes: &[SnapshotTagged],
+        vref_boxes: &[SnapshotTagged],
+    ) -> i32 {
+        let Some(last) = frames.len().checked_sub(1) else {
+            return self.encode_captured_snapshot(&Snapshot {
+                resume_position: -1,
+                frames: Vec::new(),
+                vable_boxes: vable_boxes.to_vec(),
+                vref_boxes: vref_boxes.to_vec(),
+            });
+        };
         let patch_last = self.last_guard_has_descr_placeholder();
-        let held = self.hold_const_indexes(active);
+        let held = self.live_const_indexes.len();
+        for &(_, _, _, active) in frames {
+            self.hold_const_indexes(active);
+        }
         self.hold_tagged_const_indexes(vable_boxes);
         self.hold_tagged_const_indexes(vref_boxes);
+        let (jitcode_index, pc, _, active) = frames[last];
         let array = self.write_opref_array(active);
         let vable_array = self.write_tagged_array_held(vable_boxes);
         let vref_array = self.write_tagged_array_held(vref_boxes);
@@ -1028,12 +1053,25 @@ impl Trace {
             Self::encode_jitcode_index(jitcode_index),
             i64::from(pc),
             array,
-            true,
+            last == 0,
         );
+        for i in (0..last).rev() {
+            let (jitcode_index, pc, _, active) = frames[i];
+            let array = self.write_opref_array(active);
+            self.trb
+                .as_mut()
+                .expect("encode_snapshot_from_oprefs requires attach_byte_buffer")
+                .create_snapshot(
+                    Self::encode_jitcode_index(jitcode_index),
+                    i64::from(pc),
+                    array,
+                    i == 0,
+                );
+        }
         if patch_last {
             self.trb
                 .as_mut()
-                .expect("encode_top_snapshot_from_oprefs requires attach_byte_buffer")
+                .expect("encode_snapshot_from_oprefs requires attach_byte_buffer")
                 .patch_last_guard_descr_slot(s);
         }
         self.release_const_indexes(held);
@@ -3851,6 +3889,64 @@ mod tests {
     }
 
     #[test]
+    fn direct_multi_frame_snapshot_matches_tagged_encoding() {
+        let mut rec = Trace::new();
+        let i0 = rec.record_input_arg(Type::Int);
+        let r0 = rec.record_input_arg(Type::Ref);
+        rec.attach_byte_buffer(Arc::new(crate::MetaInterpStaticData::new()));
+        let add = rec.record_op(OpCode::IntAdd, &[i0, i0]);
+        let snapshot = Snapshot {
+            resume_position: -1,
+            frames: vec![
+                SnapshotFrame {
+                    jitcode_index: 3,
+                    pc: 11,
+                    boxes: vec![SnapshotTagged::Box(i0, Type::Int)],
+                },
+                SnapshotFrame {
+                    jitcode_index: 5,
+                    pc: 17,
+                    boxes: vec![],
+                },
+                SnapshotFrame {
+                    jitcode_index: 9,
+                    pc: 23,
+                    boxes: vec![
+                        SnapshotTagged::Box(add, Type::Int),
+                        SnapshotTagged::Const(7, Type::Int),
+                        SnapshotTagged::Box(r0, Type::Ref),
+                    ],
+                },
+            ],
+            vable_boxes: vec![SnapshotTagged::Box(r0, Type::Ref)],
+            vref_boxes: vec![SnapshotTagged::Box(i0, Type::Int)],
+        };
+        rec.record_guard(OpCode::GuardTrue, &[add], None);
+        let tagged = rec.encode_captured_snapshot(&snapshot);
+        rec.record_guard(OpCode::GuardTrue, &[add], None);
+        let direct = rec.encode_snapshot_from_oprefs(
+            &[
+                (3, 11, 0, &[i0]),
+                (5, 17, 0, &[]),
+                (9, 23, 0, &[add, OpRef::const_int(7), r0]),
+            ],
+            &snapshot.vable_boxes,
+            &snapshot.vref_boxes,
+        );
+        let decoded = rec.decode_captured_snapshots().unwrap();
+        let tagged = Snapshot::by_resume_position(&decoded, tagged).unwrap();
+        let direct = Snapshot::by_resume_position(&decoded, direct).unwrap();
+        assert_eq!(tagged.frames.len(), direct.frames.len());
+        for (tagged, direct) in tagged.frames.iter().zip(&direct.frames) {
+            assert_eq!(tagged.jitcode_index, direct.jitcode_index);
+            assert_eq!(tagged.pc, direct.pc);
+            assert_eq!(tagged.boxes, direct.boxes);
+        }
+        assert_eq!(tagged.vable_boxes, direct.vable_boxes);
+        assert_eq!(tagged.vref_boxes, direct.vref_boxes);
+    }
+
+    #[test]
     fn cut_then_record_guard_resumes_at_byte_offsets() {
         // Cross-step blocker 3: after resume positions are byte offsets,
         // a cut that rewinds ops must leave surviving guards pointing at
@@ -4186,21 +4282,32 @@ mod tests {
             index,
             addr: original_b,
         };
-        let mut rec = Trace::new();
-        rec.attach_byte_buffer(Arc::new(crate::MetaInterpStaticData::new()));
-        BUMP_LATER_CONST.with(|cell| cell.set((index, forwarded_b.0)));
-        crate::opencoder::set_after_encode_hook_for_test(Some(bump_later_const_slot));
-        rec.encode_captured_snapshot(&Snapshot {
-            resume_position: -1,
-            frames: vec![],
-            vable_boxes: vec![
-                SnapshotTagged::const_ref(original_a.0),
-                SnapshotTagged::const_ref(original_b.0),
-            ],
-            vref_boxes: vec![],
-        });
-        let stored = rec.trb.as_ref().expect("byte buffer").current_ref(2);
-        assert_eq!(stored, forwarded_b.0 as u64);
+        for direct in [false, true] {
+            majit_ir::const_ptr_table::set_slot(index, original_b);
+            let mut rec = Trace::new();
+            rec.attach_byte_buffer(Arc::new(crate::MetaInterpStaticData::new()));
+            BUMP_LATER_CONST.with(|cell| cell.set((index, forwarded_b.0)));
+            crate::opencoder::set_after_encode_hook_for_test(Some(bump_later_const_slot));
+            if direct {
+                rec.encode_snapshot_from_oprefs(
+                    &[(3, 11, 0, &[later]), (5, 17, 0, &[first])],
+                    &[],
+                    &[],
+                );
+            } else {
+                rec.encode_captured_snapshot(&Snapshot {
+                    resume_position: -1,
+                    frames: vec![],
+                    vable_boxes: vec![
+                        SnapshotTagged::const_ref(original_a.0),
+                        SnapshotTagged::const_ref(original_b.0),
+                    ],
+                    vref_boxes: vec![],
+                });
+            }
+            let stored = rec.trb.as_ref().expect("byte buffer").current_ref(2);
+            assert_eq!(stored, forwarded_b.0 as u64);
+        }
     }
 
     /// Byte TAGCONSTPTR numbering: `_refs[v]` goes to `getconst_ref` as
