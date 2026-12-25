@@ -10082,8 +10082,8 @@ fn setposition_from_jitcodes<'a>(
     clippy::too_many_arguments,
     reason = "The parameter order mirrors the corresponding RPython metainterpreter routine; grouping arguments into a Rust-only context object would obscure line-by-line parity and frame ownership"
 )]
-pub fn blackhole_from_resumedata<'a>(
-    builder: &mut crate::blackhole::BlackholeInterpBuilder,
+pub fn blackhole_from_resumedata<'a, P: crate::blackhole::BlackholeInterpPool>(
+    builder: &mut P,
     jitcodes: &[std::sync::Arc<crate::jitcode::JitCode>],
     rd_consts: &'a [majit_ir::Const],
     all_liveness: &'a [u8],
@@ -10118,8 +10118,8 @@ pub fn blackhole_from_resumedata<'a>(
     clippy::too_many_arguments,
     reason = "The parameter order mirrors the corresponding RPython metainterpreter routine; grouping arguments into a Rust-only context object would obscure line-by-line parity and frame ownership"
 )]
-pub fn blackhole_from_resumedata_with<'a, 'jc, F>(
-    builder: &mut crate::blackhole::BlackholeInterpBuilder,
+pub fn blackhole_from_resumedata_with<'a, 'jc, P, F>(
+    builder: &mut P,
     resolve_jitcode: F,
     rd_consts: &'a [majit_ir::Const],
     all_liveness: &'a [u8],
@@ -10140,6 +10140,7 @@ pub fn blackhole_from_resumedata_with<'a, 'jc, F>(
     numb_root: &'a majit_ir::NumberingRef,
 ) -> (Box<BlackholeInterpreter>, i64)
 where
+    P: crate::blackhole::BlackholeInterpPool,
     F: Fn(i32, i32) -> Option<ResolvedJitCode<'jc>>,
 {
     // resume.py:1315-1327 The initialization is stack-critical code: it
@@ -10213,24 +10214,30 @@ where
 }
 
 #[inline(always)]
-fn rebuild_bh_frames<'a, 'jc, F>(
+fn rebuild_bh_frames<'a, 'jc, P, F>(
     reader: &mut ResumeDataDirectReader<'a>,
-    builder: &mut crate::blackhole::BlackholeInterpBuilder,
+    builder: &mut P,
     resolve_jitcode: &F,
     vinfo: Option<&dyn VirtualizableInfo>,
     numb_root: &'a majit_ir::NumberingRef,
 ) -> (Box<BlackholeInterpreter>, i64)
 where
+    P: crate::blackhole::BlackholeInterpPool,
     F: Fn(i32, i32) -> Option<ResolvedJitCode<'jc>>,
 {
     // Build chain bottom-up: first frame acquired is the outermost.
     let mut curbh: Option<Box<BlackholeInterpreter>> = None;
 
     while !reader.done_reading() {
-        let mut nextbh = builder.acquire_interp();
-        if curbh.is_none() {
-            nextbh.state_field_layout = builder.state_field_layout.clone();
-        }
+        let mut nextbh = if curbh.is_none() {
+            builder.with_builder(|builder| {
+                let mut nextbh = builder.acquire_interp();
+                nextbh.state_field_layout = builder.state_field_layout.clone();
+                nextbh
+            })
+        } else {
+            builder.acquire_interp()
+        };
         nextbh.nextblackholeinterp = curbh;
 
         let (jitcode_pos, pc) = reader.read_jitcode_pos_pc();

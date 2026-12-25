@@ -24628,8 +24628,7 @@ mod tests {
         );
         assert_eq!(&bytes[..baked.len()], baked);
 
-        // SAFETY: test holds the GIL; the guard is dropped before any Python/JIT re-entry and no other builder guard is live.
-        let mut builder = unsafe { staticdata.blackholeinterpbuilder.borrow_mut() };
+        let mut builder = staticdata.blackholeinterpbuilder.lock();
         builder.setup_cached_control_opcodes(
             staticdata.op_live(),
             staticdata.op_catch_exception(),

@@ -4071,18 +4071,14 @@ pub(crate) fn seed_ref_slots_at_pcdep_colors(
 // Sentinel null JitCode for uninitialized PyreSym.
 //
 // `Arc::new` is not const, so initialize the process-global sentinel lazily.
-static NULL_JITCODE_CELL: majit_gc::rgil::GilCell<std::cell::OnceCell<JitCode>> =
-    majit_gc::rgil::GilCell::new(std::cell::OnceCell::new());
-
 fn null_jitcode() -> &'static JitCode {
-    NULL_JITCODE_CELL.with(|cell| {
-        let value = cell.get_or_init(|| JitCode {
+    static NULL_JITCODE: std::sync::LazyLock<&'static JitCode> = std::sync::LazyLock::new(|| {
+        Box::leak(Box::new(JitCode {
             index: -1,
             payload: std::sync::Arc::new(crate::PyJitCode::skeleton(std::ptr::null())),
-        });
-        // SAFETY: the process-global cell is initialized once and never reset.
-        unsafe { &*(value as *const JitCode) }
-    })
+        }))
+    });
+    *NULL_JITCODE
 }
 
 /// Traced value — RPython `FrontendOp(position, _resint/_resref/_resfloat)` parity.
