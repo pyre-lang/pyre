@@ -1,4 +1,4 @@
-# pyre-check: pypy-diverges: pypy3's `timestamp_w` reports "timestamp is nan"
+# pyre-check: pypy-diverges[AssertionError]: pypy3's `timestamp_w` reports "timestamp is nan"
 # and "timestamp %R too large to convert to C _PyTime_t", and its unchecked
 # `sec * SECS_TO_NS` wraps `2**63//10**9+1` into a negative nanosecond count
 # that then raises ValueError "sleep length must be non-negative".

@@ -1,4 +1,4 @@
-# pyre-check: pypy-diverges: pypy3 3.11 writes the key into the storage it
+# pyre-check: pypy-diverges[AssertionError]: pypy3 3.11 writes the key into the storage it
 # captured before calling __hash__ (setobject.py AbstractUnwrappedSetStrategy.add),
 # so a __hash__ that clears the set loses the key; 3.15 inserts into the live
 # table and keeps it.

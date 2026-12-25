@@ -1,4 +1,4 @@
-# pyre-check: pypy-diverges: pypy3 3.11 reports "integer division or modulo
+# pyre-check: pypy-diverges[AssertionError]: pypy3 3.11 reports "integer division or modulo
 # by zero" for `2**100 // 0` and "long division or modulo by zero" for
 # `2**100 % 0`; this pins CPython 3.15's "division by zero".
 #
