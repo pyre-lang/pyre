@@ -33641,6 +33641,9 @@ fn refresh_pinned_seed_concretes(
     seeds: &mut [(usize, OpRef, ConcreteValue)],
     pins: &mut residual_call::PinnedConcretes,
 ) {
+    if seeds.is_empty() {
+        return;
+    }
     let mut concretes: Vec<ConcreteValue> = seeds.iter().map(|(_, _, c)| *c).collect();
     pins.refresh(&mut concretes);
     for (seed, concrete) in seeds.iter_mut().zip(concretes) {

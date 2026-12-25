@@ -5683,12 +5683,14 @@ fn outermost_helper_heap_writing_at_entry<Sym: WalkSym>(
 /// counts as well: it stays on the trace and compiled code runs it before
 /// the guard.
 fn helper_unjournaled_effect_since(mark: FbwEffectJournalMark) -> bool {
-    let now = fbw_effect_journal_mark();
-    let journaled = fbw_journaled_effect_delta_since(mark);
+    unjournaled_effect_between(mark, fbw_effect_journal_mark())
+}
+
+/// [`helper_unjournaled_effect_since`] against an already taken sample.
+fn unjournaled_effect_between(mark: FbwEffectJournalMark, now: FbwEffectJournalMark) -> bool {
+    let journaled = now.journaled_since(mark);
     let executed = now.executed.saturating_sub(mark.executed);
-    now.stores > mark.stores
-        || executed > journaled
-        || fbw_declined_residual_count() > mark.declined
+    now.stores > mark.stores || executed > journaled || now.declined > mark.declined
 }
 
 /// True when a heap-writing residual, a journaled live-heap effect, or an
@@ -5709,9 +5711,11 @@ fn helper_guard_effect_since_call<Sym: WalkSym>(ctx: &WalkContext<'_, '_, Sym>) 
     let Some(heap_at_entry) = outermost_helper_heap_writing_at_entry(ctx) else {
         return true;
     };
-    fbw_heap_writing_effect_count() != heap_at_entry
-        || fbw_journaled_effect_delta_since(mark) != 0
-        || helper_unjournaled_effect_since(mark)
+    if fbw_heap_writing_effect_count() != heap_at_entry {
+        return true;
+    }
+    let now = fbw_effect_journal_mark();
+    now.journaled_since(mark) != 0 || unjournaled_effect_between(mark, now)
 }
 
 /// Innermost paused Python frame at the CALL entry of the helper this
@@ -6417,8 +6421,10 @@ pub(crate) fn numbered_helper_chain_has_effect(session: &WalkSession) -> bool {
     let Some(outer) = session.framestack.get(outer_index) else {
         return false;
     };
-    let heap_moved = fbw_heap_writing_effect_count() != outer.entry_heap_writing_effects;
-    let journal_delta = fbw_journaled_effect_delta_since(outer.entry_journal_mark);
+    if fbw_heap_writing_effect_count() != outer.entry_heap_writing_effects {
+        return true;
+    }
+    let now = fbw_effect_journal_mark();
     // `store_attr_direct` (`self.n += 1` in `__index__`) bumps the
     // executed odometer and not the list/cell journals
     // (`capture_converted_driver_helper_guard`). The portal `outer`
@@ -6429,8 +6435,8 @@ pub(crate) fn numbered_helper_chain_has_effect(session: &WalkSession) -> bool {
     // inside the helper-reached callee is past that CALL
     // (`pyjitpl.py` `capture_resumedata`; `blackhole.py`
     // `convert_and_run_from_pyjitpl` copies `MIFrame.pc`).
-    let helper_effect_past_call = helper_unjournaled_effect_since(outer.entry_journal_mark);
-    heap_moved || journal_delta != 0 || helper_effect_past_call
+    now.journaled_since(outer.entry_journal_mark) != 0
+        || unjournaled_effect_between(outer.entry_journal_mark, now)
 }
 
 /// Resume of a guard at `op_pc` inside a numbered helper chain:

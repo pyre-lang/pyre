@@ -3723,6 +3723,16 @@ pub(crate) struct FbwEffectJournalMark {
     pub(crate) declined: usize,
 }
 
+impl FbwEffectJournalMark {
+    /// How many odometer-bumping journal entries were pushed between `mark`
+    /// and this sample.
+    pub(crate) fn journaled_since(self, mark: FbwEffectJournalMark) -> usize {
+        self.stores.saturating_sub(mark.stores)
+            + self.list_effects.saturating_sub(mark.list_effects)
+            + self.cells.saturating_sub(mark.cells)
+    }
+}
+
 pub(crate) fn fbw_effect_journal_mark() -> FbwEffectJournalMark {
     FbwEffectJournalMark {
         stores: fbw_store_journal_len(),
@@ -4143,10 +4153,7 @@ pub(crate) fn fbw_journaled_effect_lens() -> (usize, usize, usize) {
 
 /// How many odometer-bumping journal entries were pushed after `mark`.
 pub(crate) fn fbw_journaled_effect_delta_since(mark: FbwEffectJournalMark) -> usize {
-    let now = fbw_effect_journal_mark();
-    now.stores.saturating_sub(mark.stores)
-        + now.list_effects.saturating_sub(mark.list_effects)
-        + now.cells.saturating_sub(mark.cells)
+    fbw_effect_journal_mark().journaled_since(mark)
 }
 
 /// Mark the walk as carrying a recorded-but-unexecuted side effect only

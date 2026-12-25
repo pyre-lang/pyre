@@ -1,6 +1,8 @@
 #!/bin/sh
-# Fast core for JIT-quality loops. Leaves `pyre-module` out of the binary and
-# out of the extraction; the other artefacts are the product `target/llbc` set.
+# Fast core for JIT-quality loops. Leaves `pyre-module` out of the binary. Its
+# LLBC is extracted all the same: the fnaddr publication the owner crates'
+# build scripts read is written only when every crate it names is extracted
+# (`scripts/llbc_extract.py` `FNADDR_PUBLICATION_CRATES`).
 #
 #   pyre/scripts/build-jit-core.sh
 #   pyre/scripts/build-jit-core.sh --check   # cargo check, no codegen
@@ -11,7 +13,7 @@ MODE=release
 if [ "${1:-}" = "--check" ]; then
     MODE=check
 fi
-python3 pyre/scripts/extract-llbc.py majit-rlib pyre-object pyre-interpreter pyre-jit
+python3 pyre/scripts/extract-llbc.py majit-rlib pyre-object pyre-interpreter pyre-module pyre-jit
 # Without `pyre-module`, `pyre-jit-trace`'s prepass neither links nor hashes
 # `pyre-module` and does not read its artefact.
 PREPASS_FEATURE=prepass

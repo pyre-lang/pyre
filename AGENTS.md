@@ -319,7 +319,7 @@ them out:
 
 ```bash
 export CHARON_TARGET_DIR=$HOME/Projects/.pyre-build/charon-target-<worktree>
-pyre/scripts/build-jit-core.sh           # extract the 4 core crates, pyre-dynasm without pyre-module (`jit-core` profile)
+pyre/scripts/build-jit-core.sh           # extract the LLBC crates, pyre-dynasm without pyre-module (`jit-core` profile)
 pyre/scripts/build-jit-core.sh --check   # same extraction, `cargo check` only
 python3 pyre/check.py --backend cranelift   # check.py's cranelift leg is the core build
 cargo test -p pyre-jit --no-default-features --features dynasm,cpyext,prepass

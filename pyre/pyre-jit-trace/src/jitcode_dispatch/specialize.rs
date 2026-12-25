@@ -16952,12 +16952,44 @@ pub(crate) fn run_orthodox_helper_subwalk<Sym: WalkSym>(
     ref_arg_concretes: &[ConcreteValue],
     float_args: &[OpRef],
 ) -> Result<(DispatchOutcome, majit_metainterp::recorder::TracePosition), DispatchError> {
+    let live_ref_args = ref_arg_concretes.to_vec();
+    let live_ref_pins = residual_call::PinnedConcretes::new(&live_ref_args);
+    run_orthodox_helper_subwalk_pinned(
+        ctx,
+        op_pc,
+        sym,
+        sub_body,
+        nested_entry,
+        result_use,
+        int_args,
+        int_arg_concretes,
+        ref_args,
+        live_ref_args,
+        live_ref_pins,
+        float_args,
+    )
+}
+
+/// [`run_orthodox_helper_subwalk`] for a caller that already holds the Ref
+/// arguments' roots.
+#[allow(clippy::too_many_arguments)]
+fn run_orthodox_helper_subwalk_pinned<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    op_pc: usize,
+    sym: &Sym,
+    sub_body: &SubJitCodeBody,
+    nested_entry: HelperEntry,
+    result_use: HelperResultUse,
+    int_args: &[OpRef],
+    int_arg_concretes: &[ConcreteValue],
+    ref_args: &[OpRef],
+    mut live_ref_args: Vec<ConcreteValue>,
     // `publish_helper_outer_call_image` / `collect_outer_active_boxes` can
     // intern and minor-collect before `run_sub_jitcode_walk_from` pins the
-    // callee-bank copies. Hold the caller's Ref arguments here.
-    let mut live_ref_args = ref_arg_concretes.to_vec();
-    let mut live_ref_pins = residual_call::PinnedConcretes::new(&live_ref_args);
-    live_ref_pins.refresh(&mut live_ref_args);
+    // callee-bank copies. The caller's Ref arguments are held here.
+    mut live_ref_pins: residual_call::PinnedConcretes,
+    float_args: &[OpRef],
+) -> Result<(DispatchOutcome, majit_metainterp::recorder::TracePosition), DispatchError> {
     let nested_helper = nested_entry.nested;
     let (outer_jitcode_index, call_site_marker) = if nested_helper {
         (ctx.outer_jitcode_index, ctx.outer_resume_marker_jit_pc)
@@ -17222,7 +17254,8 @@ fn run_codewriter_helper_inline_call_body<Sym: WalkSym>(
         return Err(DispatchError::GuardResumeCoordinateUnavailable { pc: op_pc });
     }
     let sym = unsafe { &*sym_ptr };
-    let ref_arg_pins = residual_call::owner_roots_for_concretes(ref_arg_concretes);
+    let live_ref_args = ref_arg_concretes.to_vec();
+    let live_ref_pins = residual_call::PinnedConcretes::new(&live_ref_args);
     // Codewriter `inline_call_*` dest is the helper return.
     let mut nested_entry = orthodox_helper_nested_entry(ctx, op_pc, HelperReturn::CallResult)
         .map_err(|_| DispatchError::GuardResumeCoordinateUnavailable { pc: op_pc })?;
@@ -17241,9 +17274,7 @@ fn run_codewriter_helper_inline_call_body<Sym: WalkSym>(
     if let Some(index) = residual_call::helper_index_for_sub_body(sub_body) {
         ctx.fbw_mode.transparent_helper_jitcode_index = Some(index);
     }
-    let mut ref_arg_concretes = ref_arg_concretes.to_vec();
-    residual_call::refresh_pinned_concretes(&mut ref_arg_concretes, &ref_arg_pins);
-    let result = run_orthodox_helper_subwalk(
+    let result = run_orthodox_helper_subwalk_pinned(
         ctx,
         op_pc,
         sym,
@@ -17253,7 +17284,8 @@ fn run_codewriter_helper_inline_call_body<Sym: WalkSym>(
         int_args,
         int_arg_concretes,
         ref_args,
-        &ref_arg_concretes,
+        live_ref_args,
+        live_ref_pins,
         float_args,
     )
     .map(|(outcome, _)| outcome);
