@@ -1547,6 +1547,11 @@ pub(in crate::front::mir) fn scalar_replace_one_struct_aggregate(
         ValueType,
     )> = Vec::new();
     let mut field_alias: Vec<(Variable, Variable)> = Vec::new();
+    let raising_op = graph.blocks[block_idx]
+        .canraise()
+        .then(|| ops.len().checked_sub(1))
+        .flatten();
+    let mut raising_op_emitted = false;
     for (i, op) in ops.into_iter().enumerate() {
         if i == op_idx {
             continue;
@@ -1605,6 +1610,7 @@ pub(in crate::front::mir) fn scalar_replace_one_struct_aggregate(
             }
             _ => {}
         }
+        raising_op_emitted = raising_op == Some(i);
         if struct_ctor_kind_has_whole_value_use(&op.kind, &result) {
             let kind = replace_whole_value_uses_in_kind(
                 graph, &mut out, &op.kind, &result, &owner, &fields, has_vtable,
@@ -1659,7 +1665,6 @@ pub(in crate::front::mir) fn scalar_replace_one_struct_aggregate(
             }
         }
     }
-    let mut phi_copies: Vec<(BlockId, usize, Variable)> = Vec::new();
     let mut exits = std::mem::take(&mut graph.blocks[block_idx].exits);
     for link in &mut exits {
         for arg in &mut link.args {
@@ -1683,32 +1688,70 @@ pub(in crate::front::mir) fn scalar_replace_one_struct_aggregate(
             }
         }
     }
-    for link in &mut exits {
-        for (slot, arg) in link.args.iter_mut().enumerate() {
-            if arg.as_variable() != Some(&result) {
-                continue;
-            }
-            let copy = emit_materialized_struct_copy(graph, &mut out, &owner, &fields, has_vtable);
-            *arg = LinkArg::Value(copy.clone());
-            // Each predecessor passes its own copy. The successor parameter
-            // stays one variable; renaming it to a single predecessor's copy
-            // and leaving the body on the old name made every later edge
-            // read the first copy.
-            phi_copies.push((link.target, slot, copy));
-        }
-        if link.last_exception.as_ref().and_then(LinkArg::as_variable) == Some(&result) {
-            let copy = emit_materialized_struct_copy(graph, &mut out, &owner, &fields, has_vtable);
-            link.last_exception = Some(LinkArg::Value(copy));
-        }
-        if link.last_exc_value.as_ref().and_then(LinkArg::as_variable) == Some(&result) {
-            let copy = emit_materialized_struct_copy(graph, &mut out, &owner, &fields, has_vtable);
-            link.last_exc_value = Some(LinkArg::Value(copy));
-        }
-    }
+    let phi_copies = materialize_link_copies(
+        graph,
+        &mut out,
+        &mut exits,
+        raising_op_emitted,
+        &result,
+        &owner,
+        &fields,
+        has_vtable,
+    );
     graph.blocks[block_idx].operations = out;
     graph.blocks[block_idx].exits = exits;
     bind_struct_phi_copies(graph, &result, &phi_copies);
     StructReplace::Rewritten
+}
+
+/// Materialise the aggregate for every exit that carries it, and return the
+/// `(target, slot, copy)` of each link argument.
+///
+/// Each predecessor passes its own copy. The successor parameter stays one
+/// variable; renaming it to a single predecessor's copy and leaving the body
+/// on the old name made every later edge read the first copy.
+///
+/// `raising_op_emitted` says that `out` ends in the block's `raising_op`.
+/// `Block.raising_op` is `block.operations[-1]` (`flowspace/model.py`), and
+/// `flatten.py` `insert_exits` emits `catch_exception` right after it, so
+/// nothing may follow that operation. The source allocates the object before
+/// it: one copy goes there, and the exits, of which one is taken, share it.
+#[expect(clippy::too_many_arguments, reason = "one value's materialisation")]
+fn materialize_link_copies(
+    graph: &mut FunctionGraph,
+    out: &mut Vec<crate::model::SpaceOperation>,
+    exits: &mut [crate::model::Link],
+    raising_op_emitted: bool,
+    result: &Variable,
+    owner: &str,
+    fields: &[(
+        crate::model::FieldDescriptor,
+        crate::model::LinkArg,
+        ValueType,
+    )],
+    has_vtable: bool,
+) -> Vec<(BlockId, usize, Variable)> {
+    let raising_op = if raising_op_emitted { out.pop() } else { None };
+    let mut shared: Option<Variable> = None;
+    let mut phi_copies = Vec::new();
+    for link in exits {
+        for (slot, arg) in link.args.iter_mut().enumerate() {
+            if arg.as_variable() != Some(result) {
+                continue;
+            }
+            let copy = match &shared {
+                Some(copy) => copy.clone(),
+                None => emit_materialized_struct_copy(graph, out, owner, fields, has_vtable),
+            };
+            if raising_op.is_some() {
+                shared = Some(copy.clone());
+            }
+            *arg = LinkArg::Value(copy.clone());
+            phi_copies.push((link.target, slot, copy));
+        }
+    }
+    out.extend(raising_op);
+    phi_copies
 }
 
 /// When the successor parameter *is* the aggregate variable, point that
@@ -2457,15 +2500,17 @@ pub(in crate::front::mir) fn materialize_whole_value_copies_in_block(
         }
     }
     let mut exits = std::mem::take(&mut graph.blocks[block_idx].exits);
-    for link in &mut exits {
-        for arg in &mut link.args {
-            if arg.as_variable() != Some(result) {
-                continue;
-            }
-            let copy = emit_materialized_struct_copy(graph, &mut out, owner, &fields, has_vtable);
-            *arg = LinkArg::Value(copy);
-        }
-    }
+    let raising_op_emitted = graph.blocks[block_idx].canraise() && out.len() > ctor_idx + 1;
+    materialize_link_copies(
+        graph,
+        &mut out,
+        &mut exits,
+        raising_op_emitted,
+        result,
+        owner,
+        &fields,
+        has_vtable,
+    );
     graph.blocks[block_idx].operations = out;
     graph.blocks[block_idx].exits = exits;
 }
@@ -2546,7 +2591,9 @@ pub(in crate::front::mir) fn boxing_cluster_ctor_results(
 mod tests {
     use super::scalar_replace_named_struct_aggregates;
     use crate::flowspace::model::Variable;
-    use crate::model::{CallTarget, FieldDescriptor, FunctionGraph, LinkArg, OpKind, ValueType};
+    use crate::model::{
+        CallTarget, ExitSwitch, FieldDescriptor, FunctionGraph, Link, LinkArg, OpKind, ValueType,
+    };
 
     fn shared_leaf_attrs(
         inner_ty: ValueType,
@@ -2688,5 +2735,120 @@ mod tests {
         assert_eq!(reads[0].0, aggregate);
         assert_eq!(reads[0].1, "inner.x");
         assert_eq!(reads[0].2.as_deref(), Some("Outer"));
+    }
+
+    /// `Block.raising_op` is `block.operations[-1]`. A guard live across a
+    /// raising call reaches both exits, and the call stays last, so
+    /// `flatten.py` `insert_exits` still emits its `catch_exception`.
+    #[test]
+    fn link_copies_precede_the_raising_op() {
+        // A field access in the handler block keeps the constructor as a
+        // malloc (`materialize_whole_value_copies_in_block`).
+        for foreign_read in [false, true] {
+            let mut graph = FunctionGraph::new("guard_across_raising_call");
+            let entry = graph.startblock;
+            let payload = graph.alloc_value_var();
+            graph.block_mut(entry).inputargs = vec![payload.clone()];
+            let guard = graph
+                .push_op_var(
+                    entry,
+                    OpKind::Call {
+                        target: CallTarget::synthetic_transparent_struct_ctor(
+                            vec!["a".to_string()],
+                            "A",
+                        ),
+                        args: Vec::new(),
+                        result_ty: ValueType::Ref(Some("A".to_string())),
+                    },
+                    true,
+                )
+                .expect("guard ctor");
+            graph.push_op_var(
+                entry,
+                OpKind::FieldWrite {
+                    base: guard.clone(),
+                    field: FieldDescriptor::new("x", Some("A".to_string())),
+                    value: LinkArg::Value(payload),
+                    ty: ValueType::Int,
+                },
+                false,
+            );
+            graph.push_op_var(
+                entry,
+                OpKind::Call {
+                    target: CallTarget::function_path(["may_raise"]),
+                    args: Vec::new(),
+                    result_ty: ValueType::Void,
+                },
+                false,
+            );
+            let mut exits = Vec::new();
+            for exitcase in [None, Some(crate::model::exception_exitcase())] {
+                let block = graph.create_block();
+                graph.block_mut(block).inputargs = vec![guard.clone()];
+                if foreign_read {
+                    graph.push_op_var(
+                        block,
+                        OpKind::FieldRead {
+                            base: guard.clone(),
+                            field: FieldDescriptor::new("x", Some("A".to_string())),
+                            ty: ValueType::Int,
+                            pure: false,
+                        },
+                        true,
+                    );
+                }
+                graph.push_op_var(
+                    block,
+                    OpKind::Call {
+                        target: CallTarget::function_path(["release"]),
+                        args: vec![LinkArg::Value(guard.clone())],
+                        result_ty: ValueType::Void,
+                    },
+                    false,
+                );
+                graph.set_return(block, None);
+                exits.push(Link::from_variables(
+                    &graph,
+                    vec![guard.clone()],
+                    block,
+                    exitcase,
+                ));
+            }
+            graph.block_mut(entry).exitswitch = Some(ExitSwitch::LastException);
+            graph.closeblock(entry, exits);
+
+            let attrs = shared_leaf_attrs(ValueType::Ref(None));
+            assert_eq!(
+                scalar_replace_named_struct_aggregates(&mut graph, &attrs),
+                1
+            );
+
+            let entry = graph.block(entry);
+            assert!(entry.canraise());
+            assert!(
+                matches!(
+                    &entry.operations.last().expect("entry operations").kind,
+                    OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, .. }
+                        if segments == &["may_raise"]
+                ),
+                "foreign_read={foreign_read}: {:?}",
+                entry.operations
+            );
+            let carried: Vec<_> = entry
+                .exits
+                .iter()
+                .map(|link| link.args[0].clone())
+                .collect();
+            assert_eq!(carried[0], carried[1], "one object reaches both exits");
+            assert!(
+                entry.operations.iter().any(|op| {
+                    matches!(op.kind, OpKind::New { .. })
+                        && op.result.as_ref() == carried[0].as_variable()
+                }),
+                "foreign_read={foreign_read}: {:?}",
+                entry.operations
+            );
+        }
     }
 }

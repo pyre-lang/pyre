@@ -1236,6 +1236,12 @@ pub(in crate::front::mir) fn pygraph_initial_block(
             Some(class_root.clone())
         } else if i == arg_count && gc_root_pin_path(&graph.name) {
             Some("GCREF".to_string())
+        } else if let Some(root) = tyref_fn_def_input_class_root(param_ty, llbc) {
+            Some(root)
+        } else if let Some(root) =
+            tyref_refcount_header_input_class_root(param_ty, llbc, tombstoned_leaves)
+        {
+            Some(root)
         } else {
             match &ty {
                 ValueType::Ref(_) => {
@@ -1906,14 +1912,17 @@ pub(in crate::front::mir) fn rewrite_exception_transformed_input_ops(
             struct_fields,
         );
         let ty = input_param_value_type(ty, &ok_ty, llbc, false, false, tombstoned);
-        let class_root = exception_transformed_formal_class_root(
-            &ok_ty,
-            llbc,
-            tombstoned,
-            gc_struct_ids,
-            raw_alloc,
-            struct_fields,
-        );
+        let class_root =
+            tyref_refcount_header_input_class_root(&ok_ty, llbc, tombstoned).or_else(|| {
+                exception_transformed_formal_class_root(
+                    &ok_ty,
+                    llbc,
+                    tombstoned,
+                    gc_struct_ids,
+                    raw_alloc,
+                    struct_fields,
+                )
+            });
         let Some(block) = graph.blocks.iter_mut().find(|block| block.id == start) else {
             continue;
         };
@@ -2409,6 +2418,12 @@ impl<'a> Lowering<'a> {
                 Some(class_root.clone())
             } else if i == arg_count && gc_root_pin_path(&graph.name) {
                 Some("GCREF".to_string())
+            } else if let Some(root) = tyref_fn_def_input_class_root(param_ty, llbc) {
+                Some(root)
+            } else if let Some(root) =
+                tyref_refcount_header_input_class_root(param_ty, llbc, tombstoned_leaves)
+            {
+                Some(root)
             } else {
                 match &ty {
                     ValueType::Ref(_) => tyref_niche_option_gc_payload_spelling(

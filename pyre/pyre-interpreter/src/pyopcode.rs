@@ -1885,7 +1885,7 @@ pub trait OpcodeStepExecutor: SharedOpcodeHandler {
             "pattern matching not implemented",
         ))
     }
-    fn unpack_ex(&mut self, _args: crate::bytecode::UnpackExArgs) -> Result<(), PyError> {
+    fn unpack_ex(&mut self, _oparg: u32) -> Result<(), PyError> {
         Err(crate::PyError::type_error("unpack_ex not implemented"))
     }
 
@@ -3614,10 +3614,10 @@ pub fn execute_unpack_ex<E: OpcodeStepExecutor>(
     instruction: Instruction,
     op_arg: OpArg,
 ) -> Result<StepResult<<E as SharedOpcodeHandler>::Value>, PyError> {
-    let Instruction::UnpackEx { counts } = instruction else {
+    let Instruction::UnpackEx { .. } = instruction else {
         unreachable!()
     };
-    executor.unpack_ex(counts.get(op_arg))?;
+    executor.unpack_ex(u32::from(op_arg))?;
     Ok(StepResult::Continue)
 }
 

@@ -7413,8 +7413,16 @@ pub(crate) fn derive_subject_inputcells(
             // returning None). Leftover `addpendingblock` of that
             // Impossible cell makes `simple_call` of `gc_word(self)`
             // `BlockedInference` (`annrpython.py` `consider_op`).
+            // A function-item parameter is Void too (`rpbc.py`
+            // `FunctionRepr.lowleveltype`), but its annotation is the
+            // function PBC `FunctionDesc.pycall` unions in, so it starts at
+            // `s_ImpossibleValue`.
             if matches!(ty, crate::model::ValueType::Void) {
-                cells.push(lltype_to_annotation(LowLevelType::Void));
+                cells.push(if class_root.as_deref() == Some("fn") {
+                    crate::annotator::model::SomeValue::Impossible
+                } else {
+                    lltype_to_annotation(LowLevelType::Void)
+                });
                 continue;
             }
             let shell = valuetype_to_someshell(ty).ok_or_else(|| {
@@ -7537,6 +7545,13 @@ pub(crate) fn derive_subject_inputcells(
                 && let Some(llty) = crate::annotator::bookkeeper::fn_ptr_cell_pointer_lltype(root)
             {
                 cells.push(lltype_to_annotation(llty));
+                continue;
+            }
+            // An `Arc<T>` handle is the raw pointer to its refcount header.
+            if let (Some(bk), Some(root)) = (bookkeeper, class_root.as_deref())
+                && crate::front::mir::is_refcount_header_instantiation(root)
+            {
+                cells.push(bk.project_struct_field_type(root));
                 continue;
             }
             // A list-typed param (`Vec<T>`, `&[T]`, Charon `Slice<T>`) is
@@ -10825,7 +10840,7 @@ mod tests {
     }
 
     #[test]
-    fn derive_subject_inputcells_seeds_fn_def_ref_input_as_impossible() {
+    fn derive_subject_inputcells_seeds_fn_def_void_input_as_impossible() {
         let mut graph = LegacyGraph::new("takes_fn_item");
         let entry = graph.startblock;
         let f_var = graph
@@ -10833,7 +10848,7 @@ mod tests {
                 entry,
                 OpKind::Input {
                     name: "f".to_string(),
-                    ty: ValueType::Ref(None),
+                    ty: ValueType::Void,
                     class_root: Some("fn".to_string()),
                     param: None,
                 },
@@ -10843,11 +10858,11 @@ mod tests {
         graph.push_inputarg_var(entry, f_var);
 
         let cells = derive_subject_inputcells(&graph, None)
-            .expect("FnDef Ref Input must project to a definite SomeValue cell");
+            .expect("FnDef Void Input must project to a definite SomeValue cell");
         assert_eq!(cells.len(), 1);
         assert!(
             matches!(cells[0], SomeValue::Impossible),
-            "Ref + class_root fn must seed Impossible, got {:?}",
+            "Void + class_root fn must seed Impossible, got {:?}",
             cells[0],
         );
     }

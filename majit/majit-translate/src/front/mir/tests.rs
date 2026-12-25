@@ -11786,6 +11786,19 @@ fn lower_opaque_slice_call(
     method: &str,
     output: serde_json::Value,
 ) -> Result<FunctionGraph, super::LowerError> {
+    let path = ["core", "slice", "<Impl>", method];
+    lower_opaque_call(types, inputs, formals, type_args, &path, output)
+}
+
+/// A caller that passes `inputs` to the bodyless import `path`.
+fn lower_opaque_call(
+    types: Vec<serde_json::Value>,
+    inputs: Vec<serde_json::Value>,
+    formals: Vec<serde_json::Value>,
+    type_args: Vec<serde_json::Value>,
+    path: &[&str],
+    output: serde_json::Value,
+) -> Result<FunctionGraph, super::LowerError> {
     let mut locals = vec![window_local(0, &output)];
     let mut args = Vec::new();
     for (i, ty) in inputs.iter().enumerate() {
@@ -11825,7 +11838,7 @@ fn lower_opaque_slice_call(
             ]
         }}
     });
-    let callee = window_opaque_fun(1, &["core", "slice", "<Impl>", method], formals, output);
+    let callee = window_opaque_fun(1, path, formals, output);
     let llbc = window_llbc(types, vec![caller, callee]);
     crate::test_support::lower_function(&llbc, "f1_slice_option_method")
 }
@@ -12342,6 +12355,42 @@ fn f1_slice_align_to_is_not_looked_inside() {
         "{}",
         graph.dump()
     );
+    assert!(!DefaultJitPolicy::new().look_inside_graph(&graph));
+}
+
+/// `loop_unrolling_heuristic(lst, size, cutoff)` (`rlib/jit.py`) is one graph
+/// for every `T`, whose `lst: &T` is one word: the call passes the data word
+/// of a `&[u32]`, not its length, and the policy does not look inside the
+/// caller.
+#[test]
+fn f1_slice_into_the_generic_body_of_another_crate_is_one_word() {
+    use crate::codewriter::policy::{DefaultJitPolicy, JitPolicy};
+    let u32_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
+    let slice = serde_json::json!({"Slice": [u32_ty, null]});
+    let borrowed = |ty: serde_json::Value| serde_json::json!({"Ref": ["Erased", ty, "Shared"]});
+    let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
+    let bool_ty = serde_json::json!({"Scalar": "Bool"});
+    let graph = crate::local_crates::with_local_crate_root("majit_rlib", || {
+        lower_opaque_call(
+            vec![],
+            vec![borrowed(slice.clone()), usize_ty.clone()],
+            vec![
+                borrowed(serde_json::json!({"TypeVar": {"Bound": [0, 0]}})),
+                usize_ty,
+            ],
+            vec![slice],
+            &["majit_rlib", "jit", "loop_unrolling_heuristic"],
+            bool_ty,
+        )
+    })
+    .expect("lower loop_unrolling_heuristic of &[u32]");
+    assert_eq!(
+        residual_slice_method_arities(&graph, "loop_unrolling_heuristic"),
+        [2],
+        "{}",
+        graph.dump()
+    );
+    assert_eq!(graph.notes, [crate::decline::ADDRESS_PAIR_WITHOUT_REPR]);
     assert!(!DefaultJitPolicy::new().look_inside_graph(&graph));
 }
 
@@ -69896,6 +69945,24 @@ fn class_dict_strategy_ref_has_no_process_wide_oncelock() {
         spec_fns.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(),
         skipped.borrow()
     );
+    // The `&self` of `Arc::deref` / `Arc::inner` is the raw pointer to the
+    // refcount header (`history.py` `getkind`: `'int'`).
+    for leaf in ["deref", "inner"] {
+        let func = spec_fns
+            .iter()
+            .find(|func| crate::front::clause_spec::unspecialized_leaf(&func.name) == leaf)
+            .unwrap_or_else(|| panic!("no specialized Arc::{leaf}"));
+        let graph = func.graph();
+        let input = &graph.block(graph.startblock).operations[0].kind;
+        assert!(
+            matches!(
+                input,
+                OpKind::Input { ty: ValueType::Int, class_root: Some(root), .. }
+                    if crate::front::mir::is_refcount_header_instantiation(root)
+            ),
+            "Arc::{leaf}: {input:?}"
+        );
+    }
     for func in &spec_fns {
         let path = if !func.harvest_segments.is_empty() {
             func.harvest_segments.join("::")
@@ -107504,56 +107571,30 @@ fn oparg_arg_get_lowers_without_try_get_unwrap() {
     );
 }
 
-/// `Arg::<UnpackExArgs>::get` is not the operand word: `From<u32>` splits
-/// it into two fields (`pyopcode.py` `UNPACK_EX`), so the call stays and
-/// `unpack_ex` receives its result.
+/// `Arg::<T>::get` is the operand word only for a `T` that is that word:
+/// `UnpackExArgs` splits it into two fields.
 #[test]
-fn oparg_record_get_is_not_the_operand_word() {
+fn oparg_arg_get_is_no_identity_for_a_record() {
     let Some(llbc) = crate::test_support::load_ullbc_if_present(
         crate::runtime_names::artifacts::INTERPRETER_ULLBC,
     ) else {
         return;
     };
-    let graph = crate::test_support::lower_function(llbc, "execute_unpack_ex")
-        .expect("execute_unpack_ex lowers");
-    let ops = graph_ops(&graph);
-    let call_named = |name: &str| {
-        ops.iter()
-            .find_map(|op| match &op.kind {
-                OpKind::Call { target, args, .. } => {
-                    let leaf = match target {
-                        CallTarget::FunctionPath { segments, .. } => segments.last()?.as_str(),
-                        CallTarget::Method { name, .. } => name.as_str(),
-                        _ => return None,
-                    };
-                    (crate::front::clause_spec::unspecialized_leaf(leaf) == name)
-                        .then_some((op.result.clone(), args))
-                }
-                _ => None,
-            })
-            .unwrap_or_else(|| panic!("{name} is called; graph={}", graph.dump()))
+    let fd = llbc
+        .iter_fun_decls()
+        .find(|fd| super::fun_decl_is_oparg_arg_get(&llbc, fd))
+        .expect("Arg::get FunDecl");
+    let is_identity = |leaf: &str| {
+        let path = format!("rustpython_compiler_core::bytecode::oparg::{leaf}");
+        let td = llbc
+            .iter_type_decls()
+            .find(|td| td.item_meta.name_path_str() == path)
+            .unwrap_or_else(|| panic!("no TypeDecl {path}"));
+        let output: TyRef = serde_json::from_value(named_adt(td.def_id, vec![])).unwrap();
+        super::maybe_oparg_arg_get_identity_body(&llbc, fd, &fd.signature.inputs, &output).is_some()
     };
-    let (counts, _) = call_named("get");
-    let (_, args) = call_named("unpack_ex");
-    // The value crosses block links between the two calls.
-    let mut reached: Vec<_> = counts.into_iter().collect();
-    let mut next = 0;
-    while let Some(value) = reached.get(next).cloned() {
-        next += 1;
-        for link in graph.blocks.iter().flat_map(|block| &block.exits) {
-            let inputs = &graph.block(link.target).inputargs;
-            for (arg, input) in link.args.iter().zip(inputs) {
-                if arg.as_variable() == Some(&value) && !reached.contains(input) {
-                    reached.push(input.clone());
-                }
-            }
-        }
-    }
-    let passed = args
-        .last()
-        .and_then(crate::model::LinkArg::as_variable)
-        .expect("unpack_ex takes the counts");
-    assert!(reached.contains(passed), "graph={}", graph.dump());
+    assert!(is_identity("VarNum"));
+    assert!(!is_identity("UnpackExArgs"));
 }
 
 /// `match (&names, &values)` over two `Option<Vec<PyObjectRef>>` parameters

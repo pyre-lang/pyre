@@ -13357,7 +13357,6 @@ pub use self::gcroot::{
 };
 #[cfg(test)]
 pub(crate) use self::lltype::harvest_freeze_classes_from_llbcs;
-#[cfg(test)]
 pub(crate) use self::lltype::is_refcount_header_instantiation;
 #[cfg(test)]
 pub(crate) use self::lltype::type_decl_nullable_str_enum;

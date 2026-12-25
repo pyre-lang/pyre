@@ -15142,13 +15142,19 @@ impl CallControl {
         let Some((_, graph)) = self.target_to_path_and_graph(target) else {
             return args.to_vec();
         };
-        let declared = graph_arg_types(&graph);
-        match drop_void_declared_or_actual(args, &declared) {
+        let formals = graph_formals(&graph);
+        match drop_void_declared_or_actual(args, &formals) {
             Some(filtered) => filtered,
             // Leave malformed arity untouched so `getcalldescr` reports the
             // orthodox hard error instead of silently hiding an argument.
             None => args.to_vec(),
         }
+    }
+
+    /// `len(FUNC.ARGS)` of the target's graph, Void ones included.
+    pub(crate) fn declared_arity_for_target(&self, target: &CallTarget) -> Option<usize> {
+        let (_, graph) = self.target_to_path_and_graph(target)?;
+        Some(graph_arg_types(&graph).len())
     }
 
     /// Same drop as [`Self::non_void_actual_args_for_target`], for an
@@ -15179,8 +15185,8 @@ impl CallControl {
         else {
             return drop_void_concretetype();
         };
-        let declared = graph_arg_types(&graph);
-        match drop_void_declared_or_actual(args, &declared) {
+        let formals = graph_formals(&graph);
+        match drop_void_declared_or_actual(args, &formals) {
             Some(filtered) => filtered,
             None => drop_void_concretetype(),
         }
@@ -15538,23 +15544,38 @@ fn graph_params(graph: &FunctionGraph) -> Vec<CalleeParam> {
 fn graph_arg_annotations(
     graph: &FunctionGraph,
 ) -> Vec<Option<Rc<crate::annotator::model::SomeValue>>> {
+    graph_arg_vars(graph)
+        .into_iter()
+        .map(|var| var.and_then(|var| var.annotation.borrow().clone()))
+        .collect()
+}
+
+/// Variable of each parameter `graph_arg_types` lists, in the same order.
+fn graph_arg_vars(graph: &FunctionGraph) -> Vec<Option<&crate::flowspace::model::Variable>> {
     let start = graph.block(graph.startblock);
     if !start.inputargs.is_empty() {
-        return start
-            .inputargs
-            .iter()
-            .map(|arg| arg.annotation.borrow().clone())
-            .collect();
+        return start.inputargs.iter().map(Some).collect();
     }
     start
         .operations
         .iter()
         .take_while(|op| matches!(op.kind, crate::model::OpKind::Input { .. }))
-        .map(|op| {
-            op.result
-                .as_ref()
-                .and_then(|var| var.annotation.borrow().clone())
-        })
+        .map(|op| op.result.as_ref())
+        .collect()
+}
+
+/// One entry of `FUNC.ARGS`: the type the front declares and the
+/// `concretetype` the rtyper gave the parameter.
+type Formal = (
+    crate::model::ValueType,
+    Option<crate::translator::rtyper::lltypesystem::lltype::LowLevelType>,
+);
+
+fn graph_formals(graph: &FunctionGraph) -> Vec<Formal> {
+    graph_arg_types(graph)
+        .into_iter()
+        .zip(graph_arg_vars(graph))
+        .map(|(ty, var)| (ty, var.and_then(|var| var.concretetype())))
         .collect()
 }
 
@@ -15837,32 +15858,58 @@ pub(crate) fn single_frozen_pbc_gcref_addr(arg: &crate::flowspace::model::Variab
     }
 }
 
-/// `rpbc.py` `pairtype(SingleFrozenPBCRepr, MultipleFrozenPBCRepr).convert_from_to`
-/// / `convert_desc`: a Void single FrozenPBC actual whose formal is Ref
-/// becomes a GCREF Variable of that prebuilt. Missing live address stays
-/// dropped. Do not mutate `arg` (`Variable` is `Rc` identity).
-fn convert_void_frozen_pbc_actual(
+/// The annotation of `arg` is `s_None`, whose repr is `rnone.py` `NoneRepr`.
+fn actual_is_none(arg: &crate::flowspace::model::Variable) -> bool {
+    matches!(
+        arg.annotation.borrow().as_deref(),
+        Some(crate::annotator::model::SomeValue::None_(_))
+    )
+}
+
+/// Convert a Void actual to a non-Void formal, or `None` when it has no
+/// register and is dropped.
+///
+/// - `rnone.py` `pairtype(NoneRepr, Repr).convert_from_to`:
+///   `inputconst(r_to, None)`, the null pointer of the formal's bank. A
+///   formal that is no pointer rejects it.
+/// - `rpbc.py` `pairtype(SingleFrozenPBCRepr,
+///   MultipleFrozenPBCRepr).convert_from_to` / `convert_desc`: a single
+///   FrozenPBC whose formal is Ref becomes a GCREF of that prebuilt. A
+///   missing live address stays dropped.
+///
+/// Do not mutate `arg` (`Variable` is `Rc` identity).
+fn convert_void_actual(
     arg: &crate::flowspace::model::Variable,
-    declared: &crate::model::ValueType,
+    (declared, lltype): &Formal,
 ) -> Option<crate::flowspace::model::Variable> {
-    if !matches!(declared, crate::model::ValueType::Ref(_)) {
-        return None;
-    }
-    if single_frozen_pbc_gcref_addr(arg).is_none() {
-        return None;
-    }
+    use crate::translator::rtyper::lltypesystem::lltype::{GCREF, LowLevelType};
+
+    let is_none = actual_is_none(arg);
+    let concretetype = match declared {
+        crate::model::ValueType::Ref(_)
+            if is_none || single_frozen_pbc_gcref_addr(arg).is_some() =>
+        {
+            GCREF.clone()
+        }
+        // `getkind` of a raw `Ptr` and of `Address` is `'int'`. A number has
+        // no null (`rint.py` `IntegerRepr.convert_const`).
+        crate::model::ValueType::Int
+            if is_none && matches!(lltype, Some(LowLevelType::Ptr(_) | LowLevelType::Address)) =>
+        {
+            LowLevelType::Signed
+        }
+        _ => return None,
+    };
     let converted = crate::flowspace::model::Variable::new();
-    converted.set_concretetype(Some(
-        crate::translator::rtyper::lltypesystem::lltype::GCREF.clone(),
-    ));
+    converted.set_concretetype(Some(concretetype));
     *converted.annotation.borrow_mut() = arg.annotation.borrow().clone();
     Some(converted)
 }
 
-/// `ConstRefAddr` for identities `drop_void_declared_or_actual` minted
-/// (`convert_desc` Constant as a GCREF Variable). Original args that
-/// already have a defining op are skipped.
-pub(crate) fn frozen_pbc_gcref_const_ops_for_converted(
+/// Constants of the identities `drop_void_declared_or_actual` minted
+/// through [`convert_void_actual`]. Original args that already have a
+/// defining op are skipped.
+pub(crate) fn const_ops_for_converted_voids(
     original: &[crate::flowspace::model::Variable],
     converted: &[crate::flowspace::model::Variable],
 ) -> Vec<SpaceOperation> {
@@ -15871,20 +15918,27 @@ pub(crate) fn frozen_pbc_gcref_const_ops_for_converted(
         if original.iter().any(|o| o == arg) {
             continue;
         }
-        let Some(addr) = single_frozen_pbc_gcref_addr(arg) else {
+        let kind = if actual_is_none(arg) {
+            match crate::model::FunctionGraph::concretetype_of(arg) {
+                crate::model::ConcreteType::Signed => OpKind::ConstInt(0),
+                _ => OpKind::ConstRefNull,
+            }
+        } else if let Some(addr) = single_frozen_pbc_gcref_addr(arg) {
+            OpKind::ConstRefAddr(addr)
+        } else {
             continue;
         };
         ops.push(SpaceOperation {
             result: Some(arg.clone()),
-            kind: OpKind::ConstRefAddr(addr),
+            kind,
         });
     }
     ops
 }
 
 /// Drop a slot when declared `FUNC.ARGS` is Void, or when the actual
-/// `concretetype` is Void and it is not a FrozenPBC converted to a
-/// declared Ref. `None` when arity does not match the declared list.
+/// `concretetype` is Void and [`convert_void_actual`] has no constant for
+/// it. `None` when arity does not match the declared list.
 ///
 /// `call.py getcalldescr` asserts
 /// `NON_VOID_ARGS == [T for T in ARGS if T is not lltype.Void]`.
@@ -15892,19 +15946,19 @@ pub(crate) fn frozen_pbc_gcref_const_ops_for_converted(
 /// into `Constant(Ptr)` at the call hop, so the actual list agrees.
 fn drop_void_declared_or_actual(
     args: &[crate::flowspace::model::Variable],
-    declared: &[crate::model::ValueType],
+    formals: &[Formal],
 ) -> Option<Vec<crate::flowspace::model::Variable>> {
-    if declared.len() != args.len() {
+    if formals.len() != args.len() {
         return None;
     }
     Some(
         args.iter()
-            .zip(declared)
-            .filter_map(|(arg, ty)| {
-                if *ty == crate::model::ValueType::Void {
+            .zip(formals)
+            .filter_map(|(arg, formal)| {
+                if formal.0 == crate::model::ValueType::Void {
                     None
                 } else if actual_is_void(arg) {
-                    convert_void_frozen_pbc_actual(arg, ty)
+                    convert_void_actual(arg, formal)
                 } else {
                     Some(arg.clone())
                 }
@@ -38520,6 +38574,272 @@ mod tests {
         let args_r = inline.expect("Regular call must emit inline_call");
         assert_eq!(args_r.len(), 1);
         assert_eq!(Some(args_r[0].clone()), const_dest);
+    }
+
+    /// A `self` annotated as one frozen prebuilt is Void in `FUNC.ARGS`
+    /// (`rpbc.py` `SingleFrozenPBCRepr`): the body reads the constant, not
+    /// a register no caller fills.
+    #[test]
+    fn single_frozen_pbc_input_is_a_constant_in_the_body() {
+        use crate::annotator::bookkeeper::Bookkeeper;
+        use crate::model::ConcreteType;
+        use std::rc::Rc;
+
+        let bk = Rc::new(Bookkeeper::new());
+        let class = bk.intern_class_by_qualname("FrozenSelf");
+        bk.set_freeze_classes(HashMap::from([("FrozenSelf".into(), true)]));
+        let cd = bk.getuniqueclassdef(&class).unwrap();
+        let single = bk.intern_prebuilt_instance(0x1000, &cd).unwrap();
+
+        let mut graph = FunctionGraph::new("reads_self");
+        let formal = graph.alloc_value_var();
+        FunctionGraph::set_concretetype_of_inline(&formal, ConcreteType::GcRef);
+        *formal.annotation.borrow_mut() = Some(Rc::new(single));
+        graph.push_inputarg_var(graph.startblock, formal.clone());
+        graph.push_op_with_result_var(
+            graph.startblock,
+            OpKind::Input {
+                name: "self".to_string(),
+                ty: ValueType::Ref(None),
+                class_root: None,
+                param: None,
+            },
+            formal.clone(),
+        );
+        graph.set_return(graph.startblock, Some(formal.clone()));
+        let config = crate::jtransform::GraphTransformConfig::default();
+        let transformed = crate::jtransform::Transformer::new(&config).transform(&graph);
+        let start = transformed.graph.block(transformed.graph.startblock);
+        assert_eq!(start.inputargs.len(), 1);
+        assert_eq!(
+            FunctionGraph::concretetype_of(&start.inputargs[0]),
+            ConcreteType::Void
+        );
+        assert!(start.operations.iter().any(|op| {
+            op.result.as_ref() == Some(&formal) && matches!(op.kind, OpKind::ConstRefAddr(0x1000))
+        }));
+    }
+
+    /// `setbuf(f, nullptr(CCHARP.TO))`: the folded `cast_int_to_ptr` leaves a
+    /// Constant actual, which takes the int register of its formal.
+    #[test]
+    fn inline_call_keeps_a_constant_null_pointer_actual() {
+        use crate::model::ConcreteType;
+        use crate::translator::rtyper::lltypesystem::rffi::CCHARP;
+
+        let mut cc = CallControl::new();
+        let path = CallPath::from_segments(["takes_two_words"]);
+        let mut callee = FunctionGraph::new("takes_two_words");
+        for name in ["file", "buffer"] {
+            let formal = callee.alloc_value_var();
+            callee.push_inputarg_var(callee.startblock, formal.clone());
+            callee.push_op_with_result_var(
+                callee.startblock,
+                OpKind::Input {
+                    name: name.to_string(),
+                    ty: ValueType::Int,
+                    class_root: None,
+                    param: None,
+                },
+                formal,
+            );
+        }
+        callee.set_return(callee.startblock, None);
+        cc.register_function_graph(path.clone(), callee);
+        cc.add_candidate_graph(path);
+
+        let mut caller = FunctionGraph::new("passes_null");
+        let file = caller.alloc_value_var_with_type(ConcreteType::Signed);
+        caller.push_inputarg_var(caller.startblock, file.clone());
+        let null = caller.alloc_value_var_with_type(ConcreteType::Signed);
+        null.set_concretetype(Some((*CCHARP).clone()));
+        let start = caller.startblock;
+        caller.block_mut(start).operations.push(SpaceOperation {
+            result: Some(null.clone()),
+            kind: OpKind::Call {
+                target: CallTarget::function_path([
+                    "rpython",
+                    "rtyper",
+                    "lltypesystem",
+                    "lltype",
+                    "cast_int_to_ptr",
+                ]),
+                args: vec![
+                    crate::model::LinkArg::from(ConstValue::LowLevelType(Box::new(
+                        (*CCHARP).clone(),
+                    ))),
+                    crate::model::LinkArg::from(ConstValue::Int(0)),
+                ],
+                result_ty: ValueType::Int,
+            },
+        });
+        caller.push_op_var(
+            start,
+            OpKind::Call {
+                target: CallTarget::function_path(["takes_two_words"]),
+                args: crate::model::call_args(vec![file.clone(), null]),
+                result_ty: ValueType::Void,
+            },
+            false,
+        );
+        caller.set_return(start, None);
+        let config = crate::jtransform::GraphTransformConfig::default();
+        let transformed = crate::jtransform::Transformer::new(&config)
+            .with_callcontrol(&mut cc)
+            .transform(&caller);
+        let ops = &transformed.graph.block(start).operations;
+        let args_i = ops
+            .iter()
+            .find_map(|op| match &op.kind {
+                OpKind::InlineCall { args_i, .. } => Some(args_i),
+                _ => None,
+            })
+            .expect("Regular call must emit inline_call");
+        assert_eq!(args_i.len(), 2, "{ops:?}");
+        assert!(ops.iter().any(|op| {
+            matches!(op.kind, OpKind::ConstInt(0)) && op.result.as_ref() == Some(&args_i[1])
+        }));
+    }
+
+    /// `rnone.py` `convert_from_to` is `inputconst(r_to, None)`: a pointer
+    /// formal takes its null, and `rint.py` `IntegerRepr.convert_const`
+    /// rejects `None` for a number.
+    #[test]
+    fn none_actual_converts_to_a_pointer_formal_only() {
+        use crate::annotator::model::{SomeNone, SomeValue};
+        use crate::model::ConcreteType;
+        use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+        use crate::translator::rtyper::lltypesystem::rffi::CCHARP;
+
+        let none = crate::flowspace::model::Variable::new();
+        none.set_concretetype(Some(LowLevelType::Void));
+        *none.annotation.borrow_mut() = Some(std::rc::Rc::new(SomeValue::None_(SomeNone::new())));
+        let kind = |ty: ValueType, lltype: LowLevelType| {
+            convert_void_actual(&none, &(ty, Some(lltype)))
+                .map(|var| FunctionGraph::concretetype_of(&var))
+        };
+        assert_eq!(
+            kind(ValueType::Int, (*CCHARP).clone()),
+            Some(ConcreteType::Signed)
+        );
+        assert_eq!(kind(ValueType::Int, LowLevelType::Signed), None);
+        assert_eq!(kind(ValueType::Unsigned, LowLevelType::Unsigned), None);
+    }
+
+    /// `rpbc.py` `FunctionReprBase.call` converts each actual to its formal's
+    /// repr before the call is inlined: an address word passed to a Ref
+    /// formal, a Ref passed to an Int formal and `s_None` passed to a
+    /// pointer formal all land in the callee's own register bank, and a
+    /// function-item formal (`FunctionRepr`, Void) takes no register.
+    #[test]
+    fn inline_call_converts_actuals_to_func_args_banks() {
+        use crate::annotator::model::{SomeNone, SomeValue};
+        use crate::model::ConcreteType;
+
+        let typed = |ty: ConcreteType| {
+            let var = crate::flowspace::model::Variable::new();
+            var.set_concretetype(crate::model::concrete_to_canonical_lltype(ty));
+            var
+        };
+        let formals = [
+            ("aggregate", ValueType::Ref(None)),
+            ("address", ValueType::Int),
+            ("f", ValueType::Void),
+            ("null_ref", ValueType::Ref(None)),
+            ("null_raw", ValueType::Int),
+        ];
+        let mut cc = CallControl::new();
+        let path = CallPath::from_segments(["takes_banks"]);
+        let mut callee = FunctionGraph::new("takes_banks");
+        for (name, ty) in formals {
+            let formal = callee.alloc_value_var();
+            if name == "null_raw" {
+                formal.set_concretetype(Some(
+                    crate::translator::rtyper::lltypesystem::rffi::CCHARP.clone(),
+                ));
+            }
+            callee.push_inputarg_var(callee.startblock, formal.clone());
+            callee.push_op_with_result_var(
+                callee.startblock,
+                OpKind::Input {
+                    name: name.to_string(),
+                    ty,
+                    class_root: None,
+                    param: None,
+                },
+                formal,
+            );
+        }
+        callee.set_return(callee.startblock, None);
+        cc.register_function_graph(path.clone(), callee);
+        cc.add_candidate_graph(path.clone());
+        assert_eq!(
+            cc.declared_non_void_arg_classes(&path).as_deref(),
+            Some("riri")
+        );
+
+        let none = || {
+            let var = typed(ConcreteType::Void);
+            *var.annotation.borrow_mut() =
+                Some(std::rc::Rc::new(SomeValue::None_(SomeNone::new())));
+            var
+        };
+        let address = typed(ConcreteType::Signed);
+        let gcref = typed(ConcreteType::GcRef);
+        let fn_item = typed(ConcreteType::Signed);
+        let mut caller = FunctionGraph::new("passes_banks");
+        for arg in [&address, &gcref, &fn_item] {
+            caller.push_inputarg_var(caller.startblock, arg.clone());
+        }
+        caller.push_op_var(
+            caller.startblock,
+            OpKind::Call {
+                target: CallTarget::function_path(["takes_banks"]),
+                args: crate::model::call_args(vec![
+                    address.clone(),
+                    gcref.clone(),
+                    fn_item,
+                    none(),
+                    none(),
+                ]),
+                result_ty: ValueType::Void,
+            },
+            false,
+        );
+        caller.set_return(caller.startblock, None);
+        let config = crate::jtransform::GraphTransformConfig::default();
+        let transformed = crate::jtransform::Transformer::new(&config)
+            .with_callcontrol(&mut cc)
+            .transform(&caller);
+        let ops: Vec<&SpaceOperation> = transformed
+            .graph
+            .blocks
+            .iter()
+            .flat_map(|b| &b.operations)
+            .collect();
+        let (args_i, args_r) = ops
+            .iter()
+            .find_map(|op| match &op.kind {
+                OpKind::InlineCall { args_i, args_r, .. } => Some((args_i, args_r)),
+                _ => None,
+            })
+            .expect("Regular call must emit inline_call");
+        let def = |var: &crate::flowspace::model::Variable| {
+            ops.iter()
+                .find(|op| op.result.as_ref() == Some(var))
+                .map(|op| &op.kind)
+        };
+        assert_eq!((args_i.len(), args_r.len()), (2, 2));
+        assert!(
+            matches!(def(&args_r[0]), Some(OpKind::UnaryOp { op, operand, .. })
+                if op == "cast_int_to_ptr" && *operand == address)
+        );
+        assert!(
+            matches!(def(&args_i[0]), Some(OpKind::UnaryOp { op, operand, .. })
+                if op == "cast_ptr_to_int" && *operand == gcref)
+        );
+        assert!(matches!(def(&args_r[1]), Some(OpKind::ConstRefNull)));
+        assert!(matches!(def(&args_i[1]), Some(OpKind::ConstInt(0))));
     }
 
     /// Residual `code_instructions_len(code: &CodeObject)`: front Input is
