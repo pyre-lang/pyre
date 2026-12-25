@@ -217,6 +217,16 @@ pub static _to_primitive: LazyLock<HashMap<&'static str, &'static str>> = LazyLo
     ])
 });
 
+/// The `uninitialized_ok` argument of `_array.getitem` (`lltype.py`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UninitializedOk {
+    False,
+    True,
+    /// `uninitialized_ok=2`: the extra item past the end of an
+    /// `extra_item_after_alloc` array reads as uninitialized too.
+    ExtraItem,
+}
+
 /// RPython `UninitializedMemoryAccess` (`lltype.py`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct UninitializedMemoryAccess;
@@ -315,49 +325,86 @@ pub fn _get_empty_instance_of_struct_variety() -> Result<(), TyperError> {
     Err(deferred("_get_empty_instance_of_struct_variety"))
 }
 
-/// `lltype.py ann_malloc`: the annotation comes from the constant
-/// container type, independently of the allocation flavor.
+/// RPython `ann_malloc(s_T, s_n=None, s_flavor=None, s_immortal=None,
+/// s_zero=None, s_track_allocation=None, s_add_memory_pressure=None,
+/// s_nonmovable=None)` (`lltype.py`).
+#[expect(non_snake_case, reason = "`s_T` is the upstream parameter name")]
 pub fn ann_malloc(
     _bk: &Rc<crate::annotator::bookkeeper::Bookkeeper>,
     args_s: &[Option<crate::annotator::model::SomeValue>],
     kwds: &HashMap<String, Option<crate::annotator::model::SomeValue>>,
 ) -> Result<crate::annotator::model::SomeValue, crate::annotator::model::AnnotatorError> {
-    use crate::annotator::model::AnnotatorError;
-    use crate::annotator::model::{SomeObjectTrait, SomeValue};
-    if !(1..=2).contains(&args_s.len()) {
-        return Err(AnnotatorError::new(
-            "malloc() expects a type and optional length",
-        ));
+    use crate::annotator::model::{AnnotatorError, SomeObjectTrait, SomeValue};
+
+    // Python's signature binding.
+    const NAMES: [&str; 8] = [
+        "s_T",
+        "s_n",
+        "s_flavor",
+        "s_immortal",
+        "s_zero",
+        "s_track_allocation",
+        "s_add_memory_pressure",
+        "s_nonmovable",
+    ];
+    if args_s.len() > NAMES.len() {
+        return Err(AnnotatorError::new(format!(
+            "ann_malloc() takes at most {} arguments ({} given)",
+            NAMES.len(),
+            args_s.len()
+        )));
     }
-    let n = match args_s.get(1).and_then(Option::as_ref) {
-        None => None,
-        Some(SomeValue::Integer(_)) => Some(1),
-        _ => return Err(AnnotatorError::new("malloc() length must be an integer")),
+    let mut bound: [Option<&SomeValue>; 8] = [None; 8];
+    for (index, name) in NAMES.into_iter().enumerate() {
+        bound[index] = match (args_s.get(index), kwds.get(name)) {
+            (Some(_), Some(_)) => {
+                return Err(AnnotatorError::new(format!(
+                    "ann_malloc() got multiple values for keyword argument {name:?}"
+                )));
+            }
+            (Some(s), None) | (None, Some(s)) => s.as_ref(),
+            (None, None) => None,
+        };
+    }
+    let [
+        s_T,
+        s_n,
+        s_flavor,
+        _s_immortal,
+        s_zero,
+        s_track_allocation,
+        s_add_memory_pressure,
+        s_nonmovable,
+    ] = bound;
+    if s_n.is_some_and(|s_n| !matches!(s_n, SomeValue::Integer(_))) {
+        return Err(AnnotatorError::new("ann_malloc: n is not an integer"));
+    }
+    let assert_constant = |s: Option<&SomeValue>, name: &str| match s {
+        Some(s) if !s.is_constant() => Err(AnnotatorError::new(format!(
+            "ann_malloc: {name} is not constant"
+        ))),
+        _ => Ok(()),
     };
-    let Some(ConstValue::LowLevelType(T)) = args_s[0].as_ref().and_then(|s| s.const_()) else {
-        return Err(AnnotatorError::new("malloc() type must be constant"));
+    let Some(ConstValue::LowLevelType(t)) = s_T.and_then(SomeValue::const_) else {
+        return Err(AnnotatorError::new(
+            "ann_malloc: T is not a constant LowLevelType",
+        ));
     };
-    let is_constant = |name: &str| -> Result<(), AnnotatorError> {
-        match kwds.get(name) {
-            Some(Some(value)) if !value.is_constant() => Err(AnnotatorError::new(format!(
-                "malloc() {name} must be constant"
-            ))),
-            _ => Ok(()),
-        }
-    };
-    is_constant("s_zero")?;
-    let ptr = if kwds.get("s_flavor").and_then(Option::as_ref).is_none() {
-        malloc((**T).clone(), n, MallocFlavor::Gc, false)
-            .map_err(AnnotatorError::new)?
-            ._TYPE
+    assert_constant(s_zero, "s_zero")?;
+    if s_flavor.is_some() {
+        assert_constant(s_flavor, "s_flavor")?;
+        assert_constant(s_track_allocation, "s_track_allocation")?;
+        assert_constant(s_add_memory_pressure, "s_add_memory_pressure")?;
+        assert_constant(s_nonmovable, "s_nonmovable")?;
+    }
+    let ptrtype = if s_flavor.is_none() {
+        let p = malloc((**t).clone(), s_n.map(|_| 1), MallocFlavor::Gc, false)
+            .map_err(AnnotatorError::new)?;
+        typeOf(&p)
     } else {
-        is_constant("s_flavor")?;
-        is_constant("s_track_allocation")?;
-        is_constant("s_add_memory_pressure")?;
-        is_constant("s_nonmovable")?;
-        Ptr::from_container_type((**T).clone()).map_err(AnnotatorError::new)?
+        Ptr::from_container_type((**t).clone()).map_err(AnnotatorError::new)?
     };
-    Ok(SomeValue::Ptr(SomePtr::new(ptr)))
+    Ok(SomeValue::Ptr(SomePtr::new(ptrtype)))
 }
 
 pub fn ann_free() -> Result<(), TyperError> {
@@ -2148,7 +2195,7 @@ fn first_field_container(parent: &_ptr_obj, name: &str) -> Option<_ptr_obj> {
     let _ptr_obj::Struct(s) = parent else {
         return None;
     };
-    match s._getattr(name)? {
+    match s._getattr(name, false).ok()? {
         LowLevelValue::Struct(c) => Some(_ptr_obj::Struct(*c)),
         LowLevelValue::Array(c) => Some(_ptr_obj::Array(*c)),
         LowLevelValue::Opaque(c) => Some(_ptr_obj::Opaque(*c)),
@@ -2352,7 +2399,11 @@ impl _subarray {
     /// `base + index`. A struct-field subarray (`_parent_index` is a name)
     /// reads the field (index must be 0); an array subarray (`_parent_index`
     /// is the integer base) reads the parent item at `base + index`.
-    pub fn getitem(&self, index: usize) -> Option<LowLevelValue> {
+    pub fn getitem(
+        &self,
+        index: usize,
+        uninitialized_ok: UninitializedOk,
+    ) -> Result<LowLevelValue, String> {
         let parent = self
             ._parentable
             .parentstructure(true)
@@ -2367,7 +2418,8 @@ impl _subarray {
                 let _ptr_obj::Struct(s) = parent else {
                     panic!("_subarray over a struct field expects a Struct parent");
                 };
-                s._getattr(&fieldname)
+                // `getattr(parent, fieldname)` returns the cell unchecked.
+                s._getattr(&fieldname, true)
             }
             ParentIndex::Item(base) => {
                 let _ptr_obj::Array(a) = parent else {
@@ -2382,7 +2434,7 @@ impl _subarray {
                 let effective = base + index as i64;
                 let effective =
                     usize::try_from(effective).expect("out-of-bounds read of a backward _subarray");
-                a.getitem(effective)
+                a.getitem(effective, uninitialized_ok)
             }
         }
     }
@@ -2542,9 +2594,13 @@ impl _arraylenref {
 
     /// `_arraylenref.getitem` (lltype.py): `assert index == 0;
     /// return self.array.getlength()`.
-    pub fn getitem(&self, index: usize) -> Option<LowLevelValue> {
+    pub fn getitem(
+        &self,
+        index: usize,
+        _uninitialized_ok: UninitializedOk,
+    ) -> Result<LowLevelValue, String> {
         assert_eq!(index, 0);
-        Some(LowLevelValue::Signed(self.array.getlength() as i64))
+        Ok(LowLevelValue::Signed(self.array.getlength() as i64))
     }
 
     /// `_arraylenref.setitem` (lltype.py): `assert index == 0`;
@@ -3093,15 +3149,23 @@ impl _struct {
     /// the primitive variants of `LowLevelValue`; `Struct`/`Array`
     /// variants Clone the inner `_struct`/`_array` (which themselves
     /// share their inner `_fields`/`items` via `Arc::clone` per the
-    /// shared-storage discipline). A cell never written is returned as
-    /// `Uninitialized`, the `uninitialized_ok=True` form of the upstream
-    /// method; the pointer accessors reject it.
-    pub fn _getattr(&self, field_name: &str) -> Option<LowLevelValue> {
-        self._fields
+    /// shared-storage discipline).
+    pub fn _getattr(
+        &self,
+        field_name: &str,
+        uninitialized_ok: bool,
+    ) -> Result<LowLevelValue, String> {
+        let r = self
+            ._fields
             .lock()
             .iter()
             .find(|(name, _)| name == field_name)
             .map(|(_, value)| value.clone())
+            .ok_or_else(|| self.TYPE._nofield(field_name))?;
+        if uninitialized_ok {
+            return Ok(r);
+        }
+        r.initialized(|| format!("{:?}.{field_name}", self.TYPE))
     }
 
     pub fn _setattr(&self, field_name: &str, value: LowLevelValue) -> bool {
@@ -3154,6 +3218,15 @@ impl _array {
         self._parentable.was_freed()
     }
 
+    /// `_array._check_range` (lltype.py): whether an array of size `n` is a
+    /// reasonable amount of memory.
+    fn _check_range(n: usize) -> Result<(), String> {
+        if n > 1 << 30 {
+            return Err("MemoryError: 8 GiB should be enough for tests".to_string());
+        }
+        Ok(())
+    }
+
     pub fn getlength(&self) -> usize {
         self.items.lock().len()
     }
@@ -3167,10 +3240,36 @@ impl _array {
         self.items.lock().truncate(newlength);
     }
 
-    /// Cloned out of the lock guard — same rationale as `_struct::_getattr`,
-    /// `uninitialized_ok` included.
-    pub fn getitem(&self, index: usize) -> Option<LowLevelValue> {
-        self.items.lock().get(index).cloned()
+    /// Cloned out of the lock guard — same rationale as `_struct::_getattr`.
+    pub fn getitem(
+        &self,
+        index: usize,
+        uninitialized_ok: UninitializedOk,
+    ) -> Result<LowLevelValue, String> {
+        let (v, length) = {
+            let items = self.items.lock();
+            (items.get(index).cloned(), items.len())
+        };
+        let Some(v) = v else {
+            if index == length
+                && uninitialized_ok == UninitializedOk::ExtraItem
+                && self.extra_item_after_alloc()
+            {
+                // special case: reading the extra final char returns an
+                // uninitialized
+                return Ok(LowLevelValue::Uninitialized(Box::new(_uninitialized {
+                    TYPE: self.OF(),
+                })));
+            }
+            return Err(format!("array index out of bounds: {index}"));
+        };
+        // `_fixedsizearray.getitem` returns the cell unchecked.
+        if uninitialized_ok != UninitializedOk::False
+            || matches!(self.TYPE, ArrayContainer::FixedSizeArray(_))
+        {
+            return Ok(v);
+        }
+        v.initialized(|| format!("{:?}[{index}]", self.TYPE))
     }
 
     pub fn setitem(&self, index: usize, value: LowLevelValue) -> bool {
@@ -3878,11 +3977,12 @@ impl _ptr {
                     return Err(self._TYPE._nofield(field_name));
                 }
             }
-            if let Some(value) = obj.container_getitem(index) {
-                let value = value.initialized(|| format!("{:?}.{field_name}", self._TYPE))?;
-                return Ok(self._expose(InteriorOffset::Field(field_name.to_owned()), value));
-            }
-            return Err(self._TYPE._nofield(field_name));
+            // `_struct._getattr` checks the cell `_fixedsizearray.getitem`
+            // hands out.
+            let value = obj
+                .container_getitem(index)?
+                .initialized(|| format!("{:?}.{field_name}", self._TYPE))?;
+            return Ok(self._expose(InteriorOffset::Field(field_name.to_owned()), value));
         }
         if (matches!(&self._TYPE.TO, PtrTarget::Struct(_))
             || matches!(
@@ -3896,9 +3996,9 @@ impl _ptr {
                     self._TYPE, field_name
                 )
             })?
-            && let Some(value) = obj._getattr(field_name)
+            && obj.TYPE.getattr_field_type(field_name).is_some()
         {
-            let value = value.initialized(|| format!("{:?}.{field_name}", self._TYPE))?;
+            let value = obj._getattr(field_name, false)?;
             return Ok(self._expose(InteriorOffset::Field(field_name.to_owned()), value));
         }
         match self._lookup_adtmeth(field_name) {
@@ -3940,11 +4040,12 @@ impl _ptr {
                     return Err(format!("array index out of bounds: {index}"));
                 }
             }
-            if let Some(value) = obj.container_getitem(index) {
-                let value = value.initialized(|| format!("{:?}[{index}]", self._TYPE))?;
-                return Ok(self._expose(InteriorOffset::Index(index), value));
-            }
-            return Err(format!("array index out of bounds: {index}"));
+            // `_expose(typeOf(o))` has no type for an uninitialized cell of a
+            // `_fixedsizearray`.
+            let value = obj
+                .container_getitem(index)?
+                .initialized(|| format!("{:?}[{index}]", self._TYPE))?;
+            return Ok(self._expose(InteriorOffset::Index(index), value));
         }
         Err(format!("{:?} instance is not an array", self._TYPE))
     }
@@ -4117,11 +4218,11 @@ impl _interior_ptr {
         for offset in &self._offsets {
             ob = match (offset, ob) {
                 (InteriorOffset::Field(name), LowLevelValue::Struct(obj)) => obj
-                    ._getattr(name)
-                    .unwrap_or_else(|| panic!("interior ptr field {name:?} missing")),
+                    ._getattr(name, false)
+                    .unwrap_or_else(|e| panic!("interior ptr: {e}")),
                 (InteriorOffset::Index(index), LowLevelValue::Array(obj)) => obj
-                    .getitem(*index)
-                    .unwrap_or_else(|| panic!("interior ptr index path missing item {index}")),
+                    .getitem(*index, UninitializedOk::False)
+                    .unwrap_or_else(|e| panic!("interior ptr: {e}")),
                 (offset, other) => panic!("invalid interior ptr offset {offset:?} on {other:?}"),
             };
         }
@@ -4205,10 +4306,7 @@ impl _interior_ptr {
         let LowLevelValue::Struct(obj) = self._obj() else {
             return Err(format!("{:?} has no field {:?}", self._TYPE(), field_name));
         };
-        let Some(value) = obj._getattr(field_name) else {
-            return Err(format!("{:?} has no field {:?}", self._TYPE(), field_name));
-        };
-        let value = value.initialized(|| format!("{:?}.{field_name}", self._TYPE()))?;
+        let value = obj._getattr(field_name, false)?;
         Ok(self._expose(InteriorOffset::Field(field_name.to_owned()), value))
     }
 
@@ -4242,10 +4340,9 @@ impl _interior_ptr {
         let LowLevelValue::Array(obj) = self._obj() else {
             return Err(format!("{:?} instance is not an array", self._TYPE()));
         };
-        let Some(value) = obj.getitem(index) else {
-            return Err(format!("array index out of bounds: {index}"));
-        };
-        let value = value.initialized(|| format!("{:?}[{index}]", self._TYPE()))?;
+        let value = obj
+            .getitem(index, UninitializedOk::False)?
+            .initialized(|| format!("{:?}[{index}]", self._TYPE()))?;
         Ok(self._expose(InteriorOffset::Index(index), value))
     }
 
@@ -4310,15 +4407,10 @@ impl _interior_ptr {
             }
             match (&offsets[0], current) {
                 (InteriorOffset::Field(name), LowLevelValue::Struct(obj)) => {
-                    let next = obj
-                        ._getattr(name)
-                        .ok_or_else(|| format!("interior ptr field {name:?} missing"))?;
-                    descend(next, &offsets[1..])
+                    descend(obj._getattr(name, false)?, &offsets[1..])
                 }
                 (InteriorOffset::Index(index), LowLevelValue::Array(obj)) => {
-                    let next = obj
-                        .getitem(*index)
-                        .ok_or_else(|| format!("array index out of bounds: {index}"))?;
+                    let next = obj.getitem(*index, UninitializedOk::False)?;
                     descend(next, &offsets[1..])
                 }
                 (offset, other) => Err(format!(
@@ -4362,17 +4454,18 @@ impl LowLevelType {
                 .resolved()
                 .expect("ForwardReference must be resolved before _allocate()")
                 ._allocate(initialization),
+            // The base method raises `NotImplementedError`. An array needs a
+            // length, so it is not a field or an item by itself.
+            LowLevelType::Func(_) | LowLevelType::Array(_) | LowLevelType::InteriorPtr(_) => {
+                panic!("NotImplementedError: _allocate of {self:?}")
+            }
             _ if initialization == Initialization::Example => self._defl(),
             LowLevelType::Ptr(ptr)
                 if initialization == Initialization::Malloc && ptr._needsgc() =>
             {
                 self._defl()
             }
-            LowLevelType::Void
-            | LowLevelType::Func(_)
-            | LowLevelType::Array(_)
-            | LowLevelType::Opaque(_)
-            | LowLevelType::InteriorPtr(_) => self._defl(),
+            LowLevelType::Void | LowLevelType::Opaque(_) => self._defl(),
             _ => uninitialized(),
         }
     }
@@ -6534,13 +6627,13 @@ impl _ptr_obj {
     /// reaches (lltype.py): `_array`, plus the `_subarray` /
     /// `_arraylenref` interior containers built by `direct_fieldptr` /
     /// `direct_arrayitems` / `ArrayLengthOffset`. Non-array containers (and an
-    /// `_endmarker`, which exposes no items) yield `None`.
-    fn container_getitem(&self, index: usize) -> Option<LowLevelValue> {
+    /// `_endmarker`, which exposes no items) have no such index.
+    fn container_getitem(&self, index: usize) -> Result<LowLevelValue, String> {
         match self {
-            _ptr_obj::Array(a) => a.getitem(index),
-            _ptr_obj::Subarray(s) => s.getitem(index),
-            _ptr_obj::ArrayLenRef(l) => l.getitem(index),
-            _ => None,
+            _ptr_obj::Array(a) => a.getitem(index, UninitializedOk::False),
+            _ptr_obj::Subarray(s) => s.getitem(index, UninitializedOk::False),
+            _ptr_obj::ArrayLenRef(l) => l.getitem(index, UninitializedOk::False),
+            _ => Err(format!("array index out of bounds: {index}")),
         }
     }
 
@@ -7179,6 +7272,9 @@ pub fn malloc_with_kwds(
                     struct_t._name
                 ));
             }
+            if let Some(n) = n {
+                _array::_check_range(n)?;
+            }
             _ptr_obj::Struct(struct_t._allocate_container(n, initialization))
         }
         LowLevelType::FixedSizeArray(array_t) => {
@@ -7188,7 +7284,9 @@ pub fn malloc_with_kwds(
             _ptr_obj::Array(array_t._allocate_container(initialization))
         }
         LowLevelType::Array(array_t) => {
-            _ptr_obj::Array(array_t._allocate_container(n.unwrap_or(1), initialization))
+            let n = n.ok_or("array length must be an int")?;
+            _array::_check_range(n)?;
+            _ptr_obj::Array(array_t._allocate_container(n, initialization))
         }
         LowLevelType::Opaque(opaque_t) => {
             if n.is_some() {
@@ -7687,7 +7785,7 @@ mod tests {
             panic!("malloc(Struct, immortal=true) must produce Struct container");
         };
         assert_eq!(inner.TYPE._name, "vtable");
-        assert!(inner._getattr("super").is_some());
+        assert!(inner._getattr("super", false).is_ok());
     }
 
     #[test]
@@ -7702,6 +7800,11 @@ mod tests {
     /// `test_lltype.py`: `initialization` selects which cells `malloc` fills.
     #[test]
     fn malloc_without_zero_leaves_primitives_uninitialized() {
+        let array = LowLevelType::Array(Box::new(Array::new(LowLevelType::Signed)));
+        for initialization in [Initialization::Example, Initialization::Raw] {
+            let allocate = std::panic::AssertUnwindSafe(|| array._allocate(initialization));
+            assert!(std::panic::catch_unwind(allocate).is_err());
+        }
         let raw_ptr = LowLevelType::Ptr(Box::new(Ptr {
             TO: PtrTarget::Array(Array::new(LowLevelType::Char)),
         }));
@@ -7769,24 +7872,134 @@ mod tests {
         assert_eq!(a.getitem(1), Ok(LowLevelValue::Char('b')));
     }
 
-    /// `track_allocation` of `malloc` and `free` drives `leakfinder.py`.
+    /// `track_allocation` of `malloc` and `free` drives `leakfinder.py`. The
+    /// tracking covers the whole process, so the body runs in a process of
+    /// its own, away from the concurrent tests.
     #[test]
     fn raw_malloc_is_tracked_until_freed() {
+        const ALONE: &str = "MAJIT_TEST_LEAKFINDER_ALONE";
+        if std::env::var_os(ALONE).is_none() {
+            let thread = std::thread::current();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", thread.name().unwrap(), "--nocapture"])
+                .env(ALONE, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
         let A = || LowLevelType::Array(Box::new(Array::new(LowLevelType::Signed)));
+        let new = || malloc(A(), Some(1), MallocFlavor::Raw, false).unwrap();
         assert!(leakfinder::start_tracking_allocations().is_none());
-        let leaked = malloc(A(), Some(1), MallocFlavor::Raw, false).unwrap();
+        let leaked = new();
         // A nested start hands the outer allocations back to its caller.
         let prev = leakfinder::start_tracking_allocations();
-        let freed = malloc(A(), Some(1), MallocFlavor::Raw, false).unwrap();
-        free(&freed, "raw", true).unwrap();
+        // The tracking is not a thread's: another one may free.
+        let freed = new();
+        std::thread::scope(|scope| {
+            scope.spawn(|| free(&freed, "raw", true).unwrap());
+        });
         let untracked =
             malloc_with_kwds(A(), Some(1), MallocFlavor::Raw, false, false, false).unwrap();
         assert!(free(&untracked, "raw", true).is_err());
         free(&untracked, "raw", false).unwrap();
+        // Two opaque wrappers of one container are equal, not identical.
+        let hidden = |container: &_ptr| {
+            let container = Some(Box::new(container._obj().unwrap()));
+            let hidden = OpaqueType::new("hidden");
+            _ptr_obj::Opaque(_opaque::from_parts(
+                hidden, None, None, None, None, container, None, false,
+            ))
+        };
+        let (remembered, other) = (hidden(&leaked), hidden(&leaked));
+        leakfinder::remember_malloc(&remembered);
+        leakfinder::remember_free(&other).unwrap();
+        assert!(leakfinder::remember_free(&other).is_err());
         assert!(leakfinder::stop_tracking_allocations(true, prev).is_ok());
+
         let mismatch = leakfinder::stop_tracking_allocations(true, None).unwrap_err();
         assert_eq!(mismatch.0.len(), 1);
+        let (_, traceback) = &mismatch.0[0];
+        assert!(!traceback.contains("::lltype::malloc"), "{traceback}");
+        assert!(traceback.lines().count() > 8, "{traceback}");
+        let report = mismatch.to_string();
+        let shown = report
+            .split_once("    ...\n")
+            .expect("a shortened traceback")
+            .1;
+        assert_eq!(shown.lines().count(), 6 + 1, "{report}");
         free(&leaked, "raw", true).unwrap();
+    }
+
+    /// `_struct._getattr` and `_array.getitem` check the cell unless
+    /// `uninitialized_ok`; `_array.__init__` checks the length.
+    #[test]
+    fn container_reads_check_uninitialized_cells() {
+        let unread = |v: Result<LowLevelValue, String>| {
+            assert!(
+                matches!(&v, Err(e) if e.starts_with("UninitializedMemoryAccess")),
+                "{v:?}"
+            );
+        };
+        let sentinel =
+            |v: Result<LowLevelValue, String>| matches!(v, Ok(LowLevelValue::Uninitialized(_)));
+        let S = Struct::new("S", vec![("x".to_string(), LowLevelType::Signed)]);
+        let S = LowLevelType::Struct(Box::new(S));
+        let err = malloc(S.clone(), Some((1 << 30) + 1), MallocFlavor::Raw, false).unwrap_err();
+        assert!(err.contains("non-varsize"), "{err}");
+        let s = malloc(S, None, MallocFlavor::Raw, false).unwrap();
+        let x = direct_fieldptr(&s, "x").unwrap();
+        unread(x.getitem(0));
+        let _ptr_obj::Subarray(x) = x._obj().unwrap() else {
+            panic!("a subarray");
+        };
+        assert!(sentinel(x.getitem(0, UninitializedOk::False)));
+        let _ptr_obj::Struct(s) = s._obj().unwrap() else {
+            panic!("a struct");
+        };
+        unread(s._getattr("x", false));
+        assert!(sentinel(s._getattr("x", true)));
+        assert!(s._getattr("y", true).is_err());
+
+        let chars = |hints| {
+            let A = Array::with_hints(LowLevelType::Char, hints);
+            let a = malloc(
+                LowLevelType::Array(Box::new(A)),
+                Some(1),
+                MallocFlavor::Raw,
+                false,
+            )
+            .unwrap();
+            let _ptr_obj::Array(a) = a._obj().unwrap() else {
+                panic!("an array");
+            };
+            a
+        };
+        let extra = "extra_item_after_alloc".to_string();
+        let a = chars(vec![(extra, ConstValue::Bool(true))]);
+        unread(a.getitem(0, UninitializedOk::False));
+        assert!(sentinel(a.getitem(0, UninitializedOk::True)));
+        assert!(a.getitem(1, UninitializedOk::True).is_err());
+        assert!(sentinel(a.getitem(1, UninitializedOk::ExtraItem)));
+        assert!(
+            chars(vec![])
+                .getitem(1, UninitializedOk::ExtraItem)
+                .is_err()
+        );
+
+        let A = LowLevelType::Array(Box::new(Array::new(LowLevelType::Signed)));
+        let malloc = |n| malloc(A.clone(), n, MallocFlavor::Gc, false);
+        assert_eq!(malloc(None).unwrap_err(), "array length must be an int");
+        assert!(
+            malloc(Some((1 << 30) + 1))
+                .unwrap_err()
+                .starts_with("MemoryError")
+        );
     }
 
     #[test]
@@ -7822,7 +8035,7 @@ mod tests {
             panic!("malloc should return a live Struct pointer");
         };
         let items_value = s
-            ._getattr("items")
+            ._getattr("items", false)
             .expect("varsize Struct must expose 'items' field");
         let LowLevelValue::Array(items) = items_value else {
             panic!("varsize array field should be initialised as an Array");
@@ -9227,7 +9440,7 @@ mod tests {
         // The `_struct._fields` cell is shared via `Arc<Mutex<>>` so
         // modifying `arr.items` propagates back to `parent._fields`.
         let arr_value = parent
-            ._getattr("arr")
+            ._getattr("arr", false)
             .expect("parent must expose 'arr' field");
         let LowLevelValue::Array(arr) = arr_value else {
             panic!("expected array field");
@@ -9264,7 +9477,10 @@ mod tests {
         let LowLevelValue::Array(arr) = iptr._obj() else {
             panic!("expected array after interior setitem");
         };
-        assert_eq!(arr.getitem(0), Some(LowLevelValue::Signed(9)));
+        assert_eq!(
+            arr.getitem(0, UninitializedOk::False),
+            Ok(LowLevelValue::Signed(9))
+        );
     }
 
     #[test]
@@ -9911,7 +10127,7 @@ mod tests {
         let _ptr_obj::Struct(parent_container) = parent._obj().unwrap() else {
             panic!("gc struct ptr must hold a Struct container");
         };
-        let Some(LowLevelValue::Struct(sub)) = parent_container._getattr("sub") else {
+        let Ok(LowLevelValue::Struct(sub)) = parent_container._getattr("sub", false) else {
             panic!("inlined sub field must hold a Struct container");
         };
 
@@ -9948,7 +10164,7 @@ mod tests {
         let _ptr_obj::Struct(parent_container) = parent_obj.clone() else {
             panic!("gc struct ptr must hold a Struct container");
         };
-        let Some(LowLevelValue::Struct(sub)) = parent_container._getattr("sub") else {
+        let Ok(LowLevelValue::Struct(sub)) = parent_container._getattr("sub", false) else {
             panic!("inlined sub field must hold a Struct container");
         };
 
@@ -9993,7 +10209,10 @@ mod tests {
         let _ptr_obj::Subarray(sub) = fieldptr._obj().unwrap() else {
             panic!("direct_fieldptr yields a _subarray interior pointer");
         };
-        assert_eq!(sub.getitem(0), Some(LowLevelValue::Signed(7)));
+        assert_eq!(
+            sub.getitem(0, UninitializedOk::False),
+            Ok(LowLevelValue::Signed(7))
+        );
 
         assert!(direct_fieldptr(&p, "z").is_err());
     }
@@ -10096,7 +10315,7 @@ mod tests {
         fieldptr.setitem(0, LowLevelValue::Signed(9)).unwrap();
         // The write lands in the parent struct field, visible both through
         // the parent container and a re-read of the interior pointer.
-        assert_eq!(container._getattr("x"), Some(LowLevelValue::Signed(9)));
+        assert_eq!(container._getattr("x", false), Ok(LowLevelValue::Signed(9)));
         assert_eq!(fieldptr.getitem(0).unwrap(), LowLevelValue::Signed(9));
     }
 
@@ -10118,7 +10337,10 @@ mod tests {
         let _ptr_obj::Subarray(sub) = back._obj().unwrap() else {
             panic!("direct_ptradd yields a _subarray interior pointer");
         };
-        assert_eq!(sub.getitem(0), Some(LowLevelValue::Signed(20)));
+        assert_eq!(
+            sub.getitem(0, UninitializedOk::False),
+            Ok(LowLevelValue::Signed(20))
+        );
     }
 
     #[test]

@@ -6,6 +6,7 @@
 
 use std::sync::LazyLock;
 
+use crate::annotator::signature::{EnforceArgs, EnforcedArg};
 use crate::flowspace::model::{ConstValue, HOST_ENV, HostObject};
 use crate::tool::sourcetools::SourceModule;
 
@@ -353,7 +354,7 @@ static MODULE: LazyLock<HostObject> = LazyLock::new(|| {
     }
     // @enforceargs(allow_surrogates=bool)
     source.def("_invalid_byte_2_of_3", |func| {
-        func._annenforceargs_ = Some(vec![ConstValue::None, ConstValue::None, builtin("bool")]);
+        func._annenforceargs_ = enforceargs([ConstValue::None, ConstValue::None, builtin("bool")]);
     });
     source.def("_invalid_byte_2_of_4", |_| ());
     source.def("_encodeUCS4", |_| ());
@@ -367,7 +368,7 @@ static MODULE: LazyLock<HostObject> = LazyLock::new(|| {
     let encode = source.def("unicode_encode_utf_8_impl", |_| ());
     source.bind_copy(&encode, "unicode_encode_utf_8_elidable", |func| {
         func._elidable_function_ = true;
-        func._annenforceargs_ = Some(vec![
+        func._annenforceargs_ = enforceargs([
             builtin("unicode"),
             ConstValue::None,
             ConstValue::None,
@@ -377,6 +378,12 @@ static MODULE: LazyLock<HostObject> = LazyLock::new(|| {
     });
     source.module().clone()
 });
+
+/// `enforceargs(*types)` (`rlib/objectmodel.py`): the `_annenforceargs_`.
+fn enforceargs<const N: usize>(types: [ConstValue; N]) -> Option<EnforceArgs> {
+    let types: Vec<_> = types.into_iter().map(EnforcedArg::from).collect();
+    Some(types.into())
+}
 
 /// The `rpython.rlib.runicode` module object.
 pub(crate) fn module() -> &'static HostObject {

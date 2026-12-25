@@ -3156,7 +3156,13 @@ mod tests {
         let _ptr_obj::Subarray(sub) = item1ptr._obj().unwrap() else {
             panic!("a primitive-array interior pointer holds a _subarray");
         };
-        assert_eq!(sub.getitem(0), Some(LowLevelValue::Signed(42)));
+        assert_eq!(
+            sub.getitem(
+                0,
+                crate::translator::rtyper::lltypesystem::lltype::UninitializedOk::False
+            ),
+            Ok(LowLevelValue::Signed(42))
+        );
     }
 
     #[test]

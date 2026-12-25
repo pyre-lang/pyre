@@ -300,7 +300,7 @@ pub enum ExtRegistryEntry {
     /// `convert_float_bytes_to_longlong` llop.  Same dual-registration shape as
     /// [`Self::BigIntFrom`]: the annotation half is served by the
     /// `longlong2float.float2longlong` `BUILTIN_ANALYZERS` entry
-    /// (`float2longlong_analyzer` → `SomeInteger(r_longlong)`); this entry fires on
+    /// (`float2longlong_analyzer` → `SomeInteger(r_int64)`); this entry fires on
     /// the rtyper's `findbltintyper` → `specialize_call` path.
     Float2LongLong,
     /// `longlong2float.longlong2float(i64) -> f64` — RPython
@@ -359,6 +359,8 @@ pub enum RegisteredAnnotation {
     Bool,
     Int,
     Str,
+    StringBuilder,
+    UnicodeBuilder,
 }
 
 /// RPython `class FlexibleWeakDict(UserDict.DictMixin)` (`extregistry.py`).
@@ -638,6 +640,12 @@ impl ExtRegistryEntry {
                 RegisteredAnnotation::Bool => Ok(SomeValue::Bool(Default::default())),
                 RegisteredAnnotation::Int => Ok(SomeValue::Integer(Default::default())),
                 RegisteredAnnotation::Str => Ok(SomeValue::String(Default::default())),
+                RegisteredAnnotation::StringBuilder => {
+                    Ok(SomeValue::StringBuilder(Default::default()))
+                }
+                RegisteredAnnotation::UnicodeBuilder => {
+                    Ok(SomeValue::UnicodeBuilder(Default::default()))
+                }
             },
             ExtRegistryEntry::ExternalFunction(entry) => {
                 Ok(SomeValue::ExternalFunction(entry.compute_annotation(false)))
@@ -763,7 +771,7 @@ impl ExtRegistryEntry {
             ExtRegistryEntry::Float2LongLong => Ok(SomeValue::Integer(
                 crate::annotator::model::SomeInteger::new_with_knowntype(
                     false,
-                    crate::annotator::model::KnownType::LongLong,
+                    crate::rlib::rarithmetic::r_int64(),
                 ),
             )),
             ExtRegistryEntry::LongLong2Float => Ok(SomeValue::Float(
@@ -913,6 +921,17 @@ impl ExtRegistryEntry {
                 AnnotatorError::new("AttributeError: the entry's bookkeeper is None")
             })
         };
+        let named = |analyser_name: &str| {
+            crate::annotator::builtin::call_builtin(bk()?, analyser_name, args_s, kwds_s)
+                .map(|s_result| s_result.unwrap_or_else(s_none))
+        };
+        // `def compute_result_annotation(self, <name>)`
+        let one_arg = |name: &str| match (args_s, kwds_s.len(), kwds_s.get(name)) {
+            ([Some(s_arg)], 0, _) | ([], 1, Some(Some(s_arg))) => Ok(s_arg),
+            _ => Err(AnnotatorError::new(format!(
+                "TypeError: compute_result_annotation() of {self:?} takes only {name}"
+            ))),
+        };
         match self {
             ExtRegistryEntry::EnterLeaveMarker { meta, marker_kind } => {
                 ext_enter_leave_marker_compute_result_annotation(bk()?, meta, *marker_kind, kwds_s)
@@ -961,6 +980,33 @@ impl ExtRegistryEntry {
                 builder_entry_compute_result_annotation(*use_unicode, args_s, kwds_s)
             }
             ExtRegistryEntry::WeAreJitted => self.compute_annotation(),
+            // `Float2LongLongEntry` / `LongLong2FloatEntry`
+            // (`rlib/longlong2float.py`).
+            ExtRegistryEntry::Float2LongLong | ExtRegistryEntry::LongLong2Float => {
+                let (name, s_expected) = match self {
+                    ExtRegistryEntry::Float2LongLong => {
+                        ("s_float", SomeValue::Float(Default::default()))
+                    }
+                    _ => (
+                        "s_longlong",
+                        SomeValue::Integer(SomeInteger::new_with_knowntype(
+                            false,
+                            crate::rlib::rarithmetic::r_int64(),
+                        )),
+                    ),
+                };
+                let s_arg = one_arg(name)?;
+                if !s_expected.contains(s_arg) {
+                    return Err(AnnotatorError::new(format!(
+                        "AssertionError: {s_expected:?} does not contain {s_arg:?}"
+                    )));
+                }
+                self.compute_annotation()
+            }
+            ExtRegistryEntry::NonConstant => {
+                Ok(crate::annotator::model::not_const(one_arg("s_arg")?))
+            }
+            ExtRegistryEntry::AssertNotNone => Ok(one_arg("s_x")?.nonnoneify()),
             // The base method reads `self.s_result_annotation`, which these
             // entries do not define.
             ExtRegistryEntry::Ptr(_)
@@ -970,10 +1016,20 @@ impl ExtRegistryEntry {
             | ExtRegistryEntry::ForValues { .. } => Err(AnnotatorError::new(format!(
                 "AttributeError: {self:?} has no attribute 's_result_annotation'"
             ))),
-            // A function whose analyser `SomeBuiltin.call` finds by name.
-            _ => Err(AnnotatorError::new(format!(
-                "compute_result_annotation() of {self:?} is its named analyser"
-            ))),
+            // The analyser of these functions is registered by name.
+            ExtRegistryEntry::ConditionalCall { is_value: true } => {
+                named("majit_rlib.jit.conditional_call_elidable0")
+            }
+            ExtRegistryEntry::ConditionalCall { is_value: false } => {
+                named("majit_rlib.jit.conditional_call0")
+            }
+            ExtRegistryEntry::BigIntFrom => named("BigInt.from"),
+            _ => match self.compute_annotation()? {
+                SomeValue::Builtin(s_builtin) => named(&s_builtin.analyser_name),
+                other => Err(AnnotatorError::new(format!(
+                    "{self:?} has no analyser: it is {other:?}"
+                ))),
+            },
         }
     }
 
@@ -1389,16 +1445,32 @@ fn register_for_values(host: HostObject, knowntype: KnownType) {
 }
 
 /// Register the class `rstring.StringBuilder` or `rstring.UnicodeBuilder`
-/// as the `_about_` of its `BaseEntry`.
+/// as the `_about_` of its `BaseEntry` and the `_type_` of its
+/// `PrebuiltStringBuilderEntry` / `PrebuiltUnicodeBuilderEntry`.
 pub(crate) fn register_string_builder(host: HostObject, use_unicode: bool) {
     let instance = host.clone();
-    host_value_registry().lock().insert(
+    let annotation = if use_unicode {
+        RegisteredAnnotation::UnicodeBuilder
+    } else {
+        RegisteredAnnotation::StringBuilder
+    };
+    register_host_type(
+        host.clone(),
+        ExtRegistryEntry::HostTypeAnnotation {
+            type_obj: host.clone(),
+            instance: None,
+            annotation,
+        },
+    )
+    .expect("the builder class is registered once");
+    register_host_value(
         host,
         ExtRegistryEntry::StringBuilder {
             instance,
             use_unicode,
         },
-    );
+    )
+    .expect("the builder class is registered once");
 }
 
 /// Register `rarithmetic.r_uint` as an `ExtRegistryEntry::ForType`
@@ -1781,6 +1853,70 @@ mod tests {
         assert!(matches!(entry, ExtRegistryEntry::WeAreJitted));
         assert!(entry.specialize_call().is_ok());
         assert!(matches!(entry.compute_annotation(), Ok(SomeValue::Bool(_))));
+    }
+
+    /// `SomeBuiltin.call` runs the entry's own analyser, by position and by
+    /// keyword; a function with a named analyser runs that one.
+    #[test]
+    fn ordinary_calls_run_the_entry_analyser() {
+        use crate::annotator::annrpython::RPythonAnnotator;
+        use crate::annotator::argument::ArgumentsForTranslation;
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let _guard = ann.bookkeeper.at_position(None);
+        let s_float = SomeValue::Float(Default::default());
+        let s_longlong = SomeValue::Integer(SomeInteger::new_with_knowntype(
+            false,
+            crate::rlib::rarithmetic::r_int64(),
+        ));
+        for (name, keyword, s_arg, s_result) in [
+            (
+                "longlong2float.float2longlong",
+                "float",
+                &s_float,
+                &s_longlong,
+            ),
+            (
+                "longlong2float.longlong2float",
+                "longlong",
+                &s_longlong,
+                &s_float,
+            ),
+            (
+                "majit_rlib.nonconst.non_constant",
+                "arg",
+                &s_float,
+                &s_float,
+            ),
+            (
+                "majit_rlib.debug.ll_assert_not_none",
+                "x",
+                &s_float,
+                &s_float,
+            ),
+        ] {
+            let host = ConstValue::HostObject(HostObject::new_builtin_callable(name));
+            let s_func = ann.bookkeeper.immutablevalue(&host).unwrap();
+            let args = ArgumentsForTranslation::new(vec![Some(s_arg.clone())], None, None);
+            assert_eq!(
+                s_func.call(&args).unwrap().as_ref(),
+                Some(s_result),
+                "{name}"
+            );
+            let kwds = HashMap::from([(keyword.to_string(), Some(s_arg.clone()))]);
+            let args = ArgumentsForTranslation::new(vec![], Some(kwds), None);
+            assert_eq!(
+                s_func.call(&args).unwrap().as_ref(),
+                Some(s_result),
+                "{name}"
+            );
+        }
+        let hint = ExtRegistryEntry::HintPromote;
+        let s_result = hint.compute_result_annotation(
+            Some(&ann.bookkeeper),
+            &[Some(s_float.clone())],
+            &HashMap::new(),
+        );
+        assert_eq!(s_result.unwrap(), s_float);
     }
 
     #[test]

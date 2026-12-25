@@ -785,7 +785,8 @@ pub(crate) struct MethodDescKey {
 /// pseudo-call identities.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum EmulatedPbcCallKey {
-    Position(PositionKey),
+    /// `bookkeeper.position_key`, which is `None` outside of an operation.
+    Position(Option<PositionKey>),
     Graph(GraphKey),
     ClassDef(ClassDefKey),
     RDictCall {
@@ -5601,17 +5602,6 @@ impl Bookkeeper {
             defaults,
             Some(specializer),
         )));
-        // `FunctionDesc.normalize_args`: `if enforceargs:`
-        // `Sig(*self.pyobj._annenforceargs_)`.
-        if let Some(types) = gf._annenforceargs_.as_deref()
-            && !types.is_empty()
-        {
-            let argtypes = types
-                .iter()
-                .map(super::signature::SigArgType::from_const)
-                .collect::<Result<_, _>>()?;
-            fd.borrow_mut().annenforceargs = Some(Rc::new(super::signature::Sig::new(argtypes)));
-        }
         // upstream: `if specializer is memo: return MemoDesc(...) else:
         // return FunctionDesc(...)`.
         if fd.borrow().is_memo() {

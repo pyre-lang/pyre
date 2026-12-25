@@ -215,7 +215,7 @@ fn lowlevel_attr_from_ptrtarget(t: &PtrTarget, attr: &str) -> Result<LowLevelTyp
 
 pub fn placeholder_sigarg(s: &str) -> Result<SigArgType, TyperError> {
     match s {
-        "self" => Ok(SigArgType::DynamicCallable(Rc::new(|inputcells| {
+        "self" => Ok(SigArgType::DynamicCallable(Arc::new(|inputcells| {
             let Some(s_self) = inputcells.first() else {
                 return Err(signature_error("placeholder_sigarg('self'): missing self"));
             };
@@ -231,7 +231,7 @@ pub fn placeholder_sigarg(s: &str) -> Result<SigArgType, TyperError> {
         )),
         _ if s.chars().all(|c| c.is_ascii_lowercase()) => {
             let attr = s.to_ascii_uppercase();
-            Ok(SigArgType::DynamicCallable(Rc::new(move |inputcells| {
+            Ok(SigArgType::DynamicCallable(Arc::new(move |inputcells| {
                 let Some(s_self) = inputcells.first() else {
                     return Err(signature_error(format!(
                         "placeholder_sigarg({attr:?}): missing self"
@@ -255,7 +255,7 @@ pub fn placeholder_sigarg(s: &str) -> Result<SigArgType, TyperError> {
 
 pub fn typemeth_placeholder_sigarg(s: &str) -> Result<SigArgType, TyperError> {
     match s {
-        "SELF" => Ok(SigArgType::DynamicCallable(Rc::new(|inputcells| {
+        "SELF" => Ok(SigArgType::DynamicCallable(Arc::new(|inputcells| {
             let Some(s_type) = inputcells.first() else {
                 return Err(signature_error(
                     "typemeth_placeholder_sigarg('SELF'): missing SELF",
@@ -270,7 +270,7 @@ pub fn typemeth_placeholder_sigarg(s: &str) -> Result<SigArgType, TyperError> {
                 ))),
             }
         }))),
-        "self" => Ok(SigArgType::DynamicCallable(Rc::new(|inputcells| {
+        "self" => Ok(SigArgType::DynamicCallable(Arc::new(|inputcells| {
             let Some(s_type) = inputcells.first() else {
                 return Err(signature_error(
                     "typemeth_placeholder_sigarg('self'): missing SELF",
@@ -290,7 +290,7 @@ pub fn typemeth_placeholder_sigarg(s: &str) -> Result<SigArgType, TyperError> {
         }))),
         _ if s.chars().all(|c| c.is_ascii_lowercase()) => {
             let attr = s.to_ascii_uppercase();
-            Ok(SigArgType::DynamicCallable(Rc::new(move |inputcells| {
+            Ok(SigArgType::DynamicCallable(Arc::new(move |inputcells| {
                 let Some(s_type) = inputcells.first() else {
                     return Err(signature_error(format!(
                         "typemeth_placeholder_sigarg({attr:?}): missing SELF"

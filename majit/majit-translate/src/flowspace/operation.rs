@@ -1475,14 +1475,7 @@ pub(crate) fn pyfunc(kind: OpKind, args: &[&ConstValue]) -> Option<ConstValue> {
         // `ConstValue` is a safe proxy: two `ConstValue::Int(3)` do
         // compare `==` in Python via small-int cache and we never
         // synthesise two distinct wrappers for the same primitive.
-        // A list or a dict is the object its handle refers to.
-        (OpKind::Is, [ConstValue::List(a), ConstValue::List(b)]) => {
-            Some(ConstValue::Bool(std::sync::Arc::ptr_eq(a, b)))
-        }
-        (OpKind::Is, [ConstValue::Dict(a), ConstValue::Dict(b)]) => {
-            Some(ConstValue::Bool(std::sync::Arc::ptr_eq(a, b)))
-        }
-        (OpKind::Is, [a, b]) => Some(ConstValue::Bool(a == b)),
+        (OpKind::Is, [a, b]) => Some(ConstValue::Bool(a.object_is(b))),
 
         // binary concat (str / tuple / list)
         // These come BEFORE the numeric arithmetic arms because the
@@ -2408,13 +2401,9 @@ fn float_py_floor_div(x: f64, y: f64) -> f64 {
 ///   diagnostic, not an exception). For these the strict variant
 ///   compare matches semantics, so we fall through to `a == b`.
 /// - **Containers** — `Tuple` / `List` of equal length compare
-///   element-wise via the same `python_eq_const`, so
+///   element-wise via `item_eq_const`, so
 ///   `(1, True) == (1, 1)` returns `True` (each numeric element
-///   coerces). `Dict` deep-equality is left to variant compare for
-///   now: keys hash by variant identity, so `{1: 'a'}` and
-///   `{True: 'a'}` already key into different slots, and rebuilding
-///   the lookup via Python-equality would require re-keying the
-///   whole side-table — left as a follow-up.
+///   coerces). `Dict` compares its entries, in any order.
 pub(crate) fn python_eq_const(a: &ConstValue, b: &ConstValue) -> bool {
     use ConstValue as C;
     if let (Some(x), Some(y)) = (integer_numeric(a), integer_numeric(b)) {
@@ -2436,45 +2425,47 @@ pub(crate) fn python_eq_const(a: &ConstValue, b: &ConstValue) -> bool {
         // distinct variants. Cross-container types stay distinct
         // (`(1,) == [1]` is False in Python 3).
         (C::Tuple(xs), C::Tuple(ys)) => {
-            xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(x, y)| python_eq_const(x, y))
+            xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(x, y)| item_eq_const(x, y))
         }
         (C::List(xs), C::List(ys)) => {
-            xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(x, y)| python_eq_const(x, y))
+            xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(x, y)| item_eq_const(x, y))
         }
-        (C::Dict(xs), C::Dict(ys)) => {
-            dict_items_eq_const(xs.iter(), xs.len(), || ys.iter(), ys.len())
-        }
+        (C::Dict(x), C::Dict(y)) => dict_eq_const(x, y),
         (C::ModuleDict(x), C::ModuleDict(y)) => {
-            x == y || {
-                let (xs, ys) = (x.items(), y.items());
-                let pairs = || ys.iter().map(|(k, v)| (k, v));
-                dict_items_eq_const(xs.iter().map(|(k, v)| (k, v)), xs.len(), pairs, ys.len())
-            }
+            x == y
+                || dict_eq_const(
+                    &x.items().into_iter().collect(),
+                    &y.items().into_iter().collect(),
+                )
         }
         (C::ModuleDict(m), C::Dict(d)) | (C::Dict(d), C::ModuleDict(m)) => {
-            let items = m.items();
-            let pairs = items.iter().map(|(k, v)| (k, v));
-            dict_items_eq_const(pairs, items.len(), || d.iter(), d.len())
+            dict_eq_const(&m.items().into_iter().collect(), d)
         }
         _ => a == b,
     }
 }
 
-/// `dict.__eq__`: the same length, and every key of `xs` is in `ys` with an
-/// equal value. The order of the entries does not matter.
-fn dict_items_eq_const<'a, 'b, Y>(
-    mut xs: impl Iterator<Item = (&'a ConstValue, &'a ConstValue)>,
-    xs_len: usize,
-    ys: impl Fn() -> Y,
-    ys_len: usize,
-) -> bool
-where
-    Y: Iterator<Item = (&'b ConstValue, &'b ConstValue)>,
-{
-    xs_len == ys_len
-        && xs.all(|(key, value)| {
-            ys().find(|(other, _)| python_eq_const(key, other))
-                .is_some_and(|(_, other)| python_eq_const(value, other))
+/// `space.eq_w` of two items of a container: `x is y or x == y`, so a NaN
+/// item equals itself.
+fn item_eq_const(a: &ConstValue, b: &ConstValue) -> bool {
+    a == b || python_eq_const(a, b)
+}
+
+/// `DictStrategy.eq`: the same length, then `w_other.getitem(w_key)` and
+/// `space.eq_w` of the values. Equal keys of different types (`1`, `True`)
+/// do not share a `ConstValue` hash, so a miss compares the keys.
+fn dict_eq_const(
+    a: &indexmap::IndexMap<ConstValue, ConstValue>,
+    b: &indexmap::IndexMap<ConstValue, ConstValue>,
+) -> bool {
+    a.len() == b.len()
+        && a.iter().all(|(w_key, w_val)| {
+            b.get(w_key)
+                .or_else(|| {
+                    let found = b.iter().find(|(other, _)| item_eq_const(w_key, other));
+                    found.map(|(_, w_rightval)| w_rightval)
+                })
+                .is_some_and(|w_rightval| item_eq_const(w_val, w_rightval))
         })
 }
 
@@ -5478,6 +5469,16 @@ mod tests {
             ),
             t
         );
+        // An item is equal to itself, a NaN too.
+        let nan = || ConstValue::float(f64::NAN);
+        assert_eq!(eq(&nan(), &nan()), f);
+        for of_nan in [
+            plain_dict(vec![(nan(), nan())]),
+            ConstValue::Tuple(vec![nan()]),
+            ConstValue::List(std::sync::Arc::new(vec![nan()])),
+        ] {
+            assert_eq!(eq(&of_nan, &of_nan), t);
+        }
     }
 
     #[test]

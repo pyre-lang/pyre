@@ -1312,7 +1312,10 @@ fn is_data_descriptor(value: &ConstValue) -> bool {
     }
 }
 
-fn host_class_mro_lookup(cls: &HostObject, name: &str) -> Option<(ConstValue, HostObject)> {
+pub(crate) fn host_class_mro_lookup(
+    cls: &HostObject,
+    name: &str,
+) -> Option<(ConstValue, HostObject)> {
     if let Some(value) = cls.class_get(name) {
         return Some((value, cls.clone()));
     }
@@ -4880,9 +4883,12 @@ impl ConstValue {
     ///
     /// HostObject / Opaque / SpecTag already compare by identity in
     /// `PartialEq`. RInt compares by value there (`Hashable.key`);
-    /// identity is the token minted at construction.
+    /// identity is the token minted at construction. A list or a dict is
+    /// the object its handle refers to.
     pub fn object_is(&self, other: &Self) -> bool {
         match (self, other) {
+            (ConstValue::List(a), ConstValue::List(b)) => Arc::ptr_eq(a, b),
+            (ConstValue::Dict(a), ConstValue::Dict(b)) => Arc::ptr_eq(a, b),
             (ConstValue::RInt(_, _, a), ConstValue::RInt(_, _, b)) => a.is_same(*b),
             _ => self == other,
         }
@@ -4912,6 +4918,16 @@ impl ConstValue {
             (ConstValue::Tuple(a), ConstValue::Tuple(b)) => python_seq_eq(a, b),
             (ConstValue::List(a), ConstValue::List(b)) => python_seq_eq(a, b),
             (ConstValue::Dict(a), ConstValue::Dict(b)) => python_dict_eq(a, b),
+            (ConstValue::ModuleDict(a), ConstValue::ModuleDict(b)) => {
+                a == b || {
+                    let (a, b) = (a.items(), b.items());
+                    python_dict_eq(&a.into_iter().collect(), &b.into_iter().collect())
+                }
+            }
+            (ConstValue::ModuleDict(m), ConstValue::Dict(d))
+            | (ConstValue::Dict(d), ConstValue::ModuleDict(m)) => {
+                python_dict_eq(&m.items().into_iter().collect(), d)
+            }
             // `str.__eq__(unicode)` decodes the byte string with the
             // default (ascii) codec; a byte string that does not decode
             // compares unequal.
@@ -5977,9 +5993,10 @@ pub struct GraphFunc {
     /// default (`getattr(func, '_elidable_function_', False)`).
     pub _elidable_function_: bool,
     /// Upstream `func._annenforceargs_`, set by `rlib/objectmodel.py`
-    /// `enforceargs`: one type object per argument, `None` where the
-    /// argument is not enforced.
-    pub _annenforceargs_: Option<Vec<ConstValue>>,
+    /// `enforceargs`: per argument a type object, a function of the input
+    /// annotations, or `None` where the argument is not enforced. A callable
+    /// `Sig` may stand here instead of the types.
+    pub _annenforceargs_: Option<crate::annotator::signature::EnforceArgs>,
     /// Upstream `func.oopspec` set by `rlib/jit.py oopspec`. `None`
     /// mirrors the attribute-absent case (`hasattr(func, 'oopspec')`
     /// is false). `look_inside_iff` moves this onto the trampoline
@@ -7614,6 +7631,8 @@ mod tests {
         let a = Constant::new(ConstValue::List(Arc::new(vec![ConstValue::Int(1)])));
         let b = Constant::new(ConstValue::List(Arc::new(vec![ConstValue::Int(1)])));
         assert_ne!(a, b);
+        assert!(!a.value.object_is(&b.value));
+        assert!(a.value.object_is(&a.value.clone()));
     }
 
     #[test]
@@ -7652,6 +7671,8 @@ mod tests {
         let a = Constant::new(ConstValue::Dict(Arc::new(a_items)));
         let b = Constant::new(ConstValue::Dict(Arc::new(b_items)));
         assert_ne!(a, b);
+        assert!(!a.value.object_is(&b.value));
+        assert!(a.value.object_is(&a.value.clone()));
     }
 
     #[test]
@@ -8145,6 +8166,18 @@ mod tests {
                 .python_eq(&d(vec![(ConstValue::Int(2), ConstValue::Int(2))]))
         );
         assert!(!d(vec![(ConstValue::Int(1), ConstValue::Int(2))]).python_eq(&d(vec![])));
+
+        let module_dict = |value| {
+            let dict = ModuleDict::default();
+            dict.set("x", ConstValue::Int(value));
+            ConstValue::ModuleDict(dict)
+        };
+        let plain = [(ConstValue::byte_str("x"), ConstValue::Bool(true))];
+        let plain = ConstValue::Dict(Arc::new(plain.into_iter().collect()));
+        assert!(module_dict(1).python_eq(&module_dict(1)));
+        assert!(!module_dict(1).python_eq(&module_dict(2)));
+        assert!(module_dict(1).python_eq(&plain));
+        assert!(plain.python_eq(&module_dict(1)));
     }
 
     #[test]

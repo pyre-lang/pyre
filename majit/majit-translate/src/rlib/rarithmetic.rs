@@ -225,6 +225,14 @@ pub fn r_longlong() -> KnownType {
     *_inttypes.lock().get(&(true, 64)).expect("r_longlong")
 }
 
+/// RPython `r_int64` (`rarithmetic.py`): `int` when `r_longlong is r_int`.
+pub fn r_int64() -> KnownType {
+    match r_longlong() {
+        KnownType::Rint => KnownType::Int,
+        r_longlong => r_longlong,
+    }
+}
+
 /// RPython `r_ulonglong = build_int('r_ulonglong', False, 64)` (`rarithmetic.py`).
 /// Cached on `(sign, bits)`, so this is `r_uint` when `LONG_BIT == 64`.
 pub fn r_ulonglong() -> KnownType {

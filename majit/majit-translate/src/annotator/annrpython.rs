@@ -6128,6 +6128,84 @@ mod tests {
         assert!(matches!(annerr, FlowinError::Annotator(_)));
     }
 
+    /// `test_annrpython.py` `test_sig_simpler` and `test_sig_lambda`.
+    #[test]
+    fn enforceargs_takes_types_and_functions_of_the_input_annotations() {
+        use crate::annotator::signature::{
+            AnnotationSpec, EnforcedArg, SigArgFn, SigArgType, SignatureError,
+        };
+        use crate::flowspace::model::HOST_ENV;
+        let int = AnnotationSpec::Int;
+        let s_nonneg = SomeValue::Integer(SomeInteger::new(true, false));
+        let nonneg = AnnotationSpec::Already(Box::new(s_nonneg));
+        let source = crate::tool::sourcetools::SourceModule::new(
+            "sig",
+            "sig.py",
+            "def add(x, y):\n    return x + y\ndef second(x, y):\n    return y\n\
+             def unsupported(x, y):\n    return y\n",
+        );
+        let is_nonneg = |s: &Option<SomeValue>| match s {
+            Some(SomeValue::Integer(s)) => s.nonneg,
+            other => panic!("expected SomeInteger, got {other:?}"),
+        };
+        let build = |fun, args: [&AnnotationSpec; 2]| {
+            RPythonAnnotator::new(None, None, None, false).build_types(
+                fun,
+                &args.map(Clone::clone),
+                true,
+                false,
+            )
+        };
+
+        let add = source.def("add", |func| {
+            let int = HOST_ENV.lookup_builtin("int").unwrap();
+            let types = vec![
+                ConstValue::HostObject(int).into(),
+                EnforcedArg::Spec(std::sync::Arc::new(|| {
+                    let s_nonneg = SomeValue::Integer(SomeInteger::new(true, false));
+                    AnnotationSpec::Already(Box::new(s_nonneg))
+                })),
+            ];
+            func._annenforceargs_ = Some(types.into());
+        });
+        assert!(!is_nonneg(&build(&add, [&nonneg, &nonneg]).unwrap()));
+        assert!(build(&add, [&int, &int]).is_err());
+
+        // The 2nd argument's annotation becomes the 1st argument's input
+        // annotation.
+        let first: SigArgFn = std::sync::Arc::new(|inputcells| {
+            Ok(SigArgType::Spec(AnnotationSpec::Already(Box::new(
+                inputcells[0].clone(),
+            ))))
+        });
+        let second = source.def("second", |func| {
+            let first = EnforcedArg::Function(first);
+            func._annenforceargs_ = Some(vec![first.clone(), first].into());
+        });
+        assert!(!is_nonneg(&build(&second, [&int, &nonneg]).unwrap()));
+        assert!(build(&second, [&nonneg, &int]).is_err());
+
+        // `FunctionDesc.normalize_args` reads the specification at a call:
+        // a reference to the function does not.
+        let unsupported = source.def("unsupported", |func| {
+            let two = ConstValue::List(vec![ConstValue::None, ConstValue::None].into());
+            func._annenforceargs_ = Some(vec![two.into(), ConstValue::None.into()].into());
+        });
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        assert!(ann.bookkeeper.getdesc(&unsupported).is_ok());
+        assert!(build(&unsupported, [&int, &int]).is_err());
+        // `Sig.__call__` calls the 1st argument's function before it reads
+        // the 2nd argument's type.
+        let unsupported = source.def("unsupported", |func| {
+            let refuse: SigArgFn =
+                std::sync::Arc::new(|_| Err(SignatureError::new("refused".to_string())));
+            let two = ConstValue::List(vec![ConstValue::None, ConstValue::None].into());
+            func._annenforceargs_ = Some(vec![EnforcedArg::Function(refuse), two.into()].into());
+        });
+        let err = build(&unsupported, [&int, &int]).unwrap_err();
+        assert!(format!("{err:?}").contains("refused"), "{err:?}");
+    }
+
     #[test]
     fn build_types_rejects_non_user_function() {
         // Upstream: `assert isinstance(function, types.FunctionType),

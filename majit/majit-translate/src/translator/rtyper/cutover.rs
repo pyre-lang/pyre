@@ -19577,7 +19577,7 @@ mod tests {
             panic!("typed prebuilt instance")
         };
         assert!(matches!(
-            object._getattr(field).unwrap(),
+            object._getattr(field, false).unwrap(),
             crate::translator::rtyper::lltypesystem::lltype::LowLevelValue::Signed(42)
         ));
     }

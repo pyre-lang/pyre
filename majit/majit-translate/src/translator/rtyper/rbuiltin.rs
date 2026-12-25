@@ -904,6 +904,17 @@ impl Repr for BuiltinFunctionRepr {
     }
 }
 
+/// The call `bltintyper(hop2, **kwds_i)` of `BuiltinFunctionRepr._call` for a
+/// typer whose only parameter is `hop`.
+fn takes_only_hop(typer: &str, kwds_i: &HashMap<String, usize>) -> Result<(), TyperError> {
+    match kwds_i.keys().min() {
+        None => Ok(()),
+        Some(key) => Err(TyperError::message(format!(
+            "TypeError: {typer}() got an unexpected keyword argument '{key}'"
+        ))),
+    }
+}
+
 /// RPython `call_args_expand(hop)` (rbuiltin.py).
 ///
 /// ```python
@@ -3850,9 +3861,10 @@ pub fn rtype_cast_instance_to_base_ptr(
 /// then `same_as` of `hop.inputargs(*hop.args_r)` onto
 /// `hop.r_result.lowleveltype`. Both reprs are `Ptr(STR)`, or `Ptr(UNICODE)`
 /// for `hlunicode`.
-pub fn rtype_hlstr(hop: &HighLevelOp, _kwds_i: &HashMap<String, usize>) -> RTypeResult {
+pub fn rtype_hlstr(hop: &HighLevelOp, kwds_i: &HashMap<String, usize>) -> RTypeResult {
     use crate::translator::rtyper::rtyper::GenopResult;
 
+    takes_only_hop("specialize_call", kwds_i)?;
     hop.exception_cannot_occur()?;
     let r_arg = arg_repr(hop, 0)?;
     let lltype = {
@@ -3883,13 +3895,15 @@ pub fn rtype_hlstr(hop: &HighLevelOp, _kwds_i: &HashMap<String, usize>) -> RType
 /// `LLStrEntry.specialize_call` (`annlowlevel.py`): `exception_cannot_occur`
 /// then `same_as` of `hop.inputarg(string_repr, 0)` onto
 /// `hop.r_result.lowleveltype`. Both reprs are `Ptr(STR)`.
-pub fn rtype_llstr(hop: &HighLevelOp, _kwds_i: &HashMap<String, usize>) -> RTypeResult {
+pub fn rtype_llstr(hop: &HighLevelOp, kwds_i: &HashMap<String, usize>) -> RTypeResult {
+    takes_only_hop("specialize_call", kwds_i)?;
     rtype_llstr_entry(hop, crate::translator::rtyper::rstr::string_repr().as_ref())
 }
 
 /// `LLStrEntry.specialize_call` (`annlowlevel.py`) of `llunicode`, which
 /// reads its argument through `unicode_repr`.
-fn rtype_llunicode(hop: &HighLevelOp, _kwds_i: &HashMap<String, usize>) -> RTypeResult {
+fn rtype_llunicode(hop: &HighLevelOp, kwds_i: &HashMap<String, usize>) -> RTypeResult {
+    takes_only_hop("specialize_call", kwds_i)?;
     rtype_llstr_entry(
         hop,
         crate::translator::rtyper::rstr::unicode_repr().as_ref(),
@@ -3900,8 +3914,9 @@ fn rtype_llunicode(hop: &HighLevelOp, _kwds_i: &HashMap<String, usize>) -> RType
 /// `hop.r_result.rtyper_new(hop)`.
 pub(crate) fn rtype_builder_entry(
     hop: &HighLevelOp,
-    _kwds_i: &HashMap<String, usize>,
+    kwds_i: &HashMap<String, usize>,
 ) -> RTypeResult {
+    takes_only_hop("specialize_call", kwds_i)?;
     crate::translator::rtyper::lltypesystem::rbuilder::rtype_newstringbuilder(hop)
 }
 
@@ -5826,9 +5841,10 @@ fn rtype_empty_string_ctor(hop: &HighLevelOp, _kwds_i: &HashMap<String, usize>) 
 /// Registration below mirrors upstream's
 /// `BUILTIN_TYPER` shape structurally; dispatch flips on once the
 /// M2.5g extern-Rust-helper walker lands.
-pub fn rtype_const_result(hop: &HighLevelOp, _kwds_i: &HashMap<String, usize>) -> RTypeResult {
+pub fn rtype_const_result(hop: &HighLevelOp, kwds_i: &HashMap<String, usize>) -> RTypeResult {
     use crate::flowspace::model::Hlvalue;
 
+    takes_only_hop("rtype_const_result", kwds_i)?;
     hop.exception_cannot_occur()?;
     let const_val = hop
         .s_result
@@ -7041,6 +7057,20 @@ pub(crate) mod tests {
         match call_args_expand(&hop) {
             Err(err) => assert!(err.to_string().contains("w_stararg is None")),
             Ok(_) => panic!("expected TyperError for shape_star=true"),
+        }
+    }
+
+    #[test]
+    fn typers_of_only_hop_reject_keywords() {
+        for (typer, key) in [
+            (rtype_hlstr as BuiltinTyperFn, "i_ll_str"),
+            (rtype_llstr, "i_str"),
+            (rtype_llunicode, "i_str"),
+            (rtype_builder_entry, "i_init_size"),
+            (rtype_const_result, "i_val"),
+        ] {
+            let err = typer(&dummy_hop(), &HashMap::from([(key.to_string(), 0)])).unwrap_err();
+            assert!(err.to_string().contains(key), "{err}");
         }
     }
 

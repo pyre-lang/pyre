@@ -184,14 +184,6 @@ fn allowed_kwds(qualname: &str) -> &'static [&'static str] {
         "enumerate" => &["s_start"],
         // robjmodel_instantiate(s_clspbc, s_nonmovable=None)
         "rpython.rlib.objectmodel.instantiate" => &["s_nonmovable"],
-        "lltype.malloc" => &[
-            "s_flavor",
-            "s_immortal",
-            "s_zero",
-            "s_track_allocation",
-            "s_add_memory_pressure",
-            "s_nonmovable",
-        ],
         // _r_dict_helper(cls, s_eqfn, s_hashfn, s_force_non_null,
         //                s_simple_hash_eq)
         "rpython.rlib.objectmodel.r_dict" | "rpython.rlib.objectmodel.r_ordereddict" => {
@@ -210,6 +202,10 @@ fn allowed_kwds(qualname: &str) -> &'static [&'static str] {
             "s_add_memory_pressure",
             "s_nonmovable",
         ],
+        // HLStrEntry.compute_result_annotation(self, s_ll_str)
+        "annlowlevel.hlstr" | "annlowlevel.hlunicode" => &["s_ll_str"],
+        // LLStrEntry.compute_result_annotation(self, s_str)
+        "annlowlevel.llstr" | "annlowlevel.llunicode" => &["s_str"],
         _ => &[],
     }
 }
@@ -373,7 +369,6 @@ fn register_builtins() -> HashMap<String, BuiltinAnalyzer> {
     analyzer_for(&mut reg, "annlowlevel.hlunicode", hlunicode);
     analyzer_for(&mut reg, "annlowlevel.llunicode", llunicode);
     analyzer_for(&mut reg, "lltype.typeOf", lltype_type_of);
-    analyzer_for(&mut reg, "lltype.malloc", lltype_malloc);
     // `pyre_object::lltype::malloc[_typed]` — GC allocation intrinsics.
     // Keyed by the qualname the HOST_ENV `pyre_object.lltype` module assigns
     // (`flowspace/model.rs`); recognising it as a builtin keeps its body out
@@ -2000,8 +1995,7 @@ pub fn rarith_ulonglongmask(
 
 /// `longlong2float.float2longlong(floatval)` — upstream
 /// `Float2LongLongEntry.compute_result_annotation` returns
-/// `SomeInteger(knowntype=r_int64)` (`r_int64` is `r_longlong`, and
-/// `r_longlong is r_int` when `LONG_BIT == 64`).
+/// `SomeInteger(knowntype=r_int64)`.
 pub fn float2longlong_analyzer(
     _bk: &Rc<Bookkeeper>,
     _args_s: &[Option<SomeValue>],
@@ -2009,7 +2003,7 @@ pub fn float2longlong_analyzer(
 ) -> Result<SomeValue, AnnotatorError> {
     Ok(SomeValue::Integer(SomeInteger::new_with_knowntype(
         false,
-        crate::rlib::rarithmetic::r_longlong(),
+        crate::rlib::rarithmetic::r_int64(),
     )))
 }
 
@@ -3552,10 +3546,7 @@ fn conditional_call_emulate(
     let s_fn = arg_at(args_s, 1, what);
     match s_fn {
         SomeValue::PBC(_) => {
-            let unique_key = match bk.current_position_key() {
-                Some(pk) => EmulatedPbcCallKey::Position(pk),
-                None => EmulatedPbcCallKey::Text(what.to_string()),
-            };
+            let unique_key = EmulatedPbcCallKey::Position(bk.current_position_key());
             let call_args: Vec<SomeValue> = (2..args_s.len())
                 .map(|i| arg_at(args_s, i, what).clone())
                 .collect();
@@ -3892,93 +3883,6 @@ fn lltype_type_of(
     bk.immutablevalue(&ConstValue::LowLevelType(Box::new(lltype)))
 }
 
-/// RPython `ann_malloc(s_T, s_n=None, s_flavor=None, s_immortal=None,
-/// s_zero=None, s_track_allocation=None, s_add_memory_pressure=None,
-/// s_nonmovable=None)` (`lltype.py`).
-#[expect(non_snake_case, reason = "`s_T` is the upstream parameter name")]
-fn lltype_malloc(
-    _bk: &Rc<Bookkeeper>,
-    args_s: &[Option<SomeValue>],
-    kwds: &HashMap<String, Option<SomeValue>>,
-) -> Result<SomeValue, AnnotatorError> {
-    use crate::translator::rtyper::lltypesystem::lltype;
-
-    // Python's signature binding.
-    const NAMES: [&str; 8] = [
-        "s_T",
-        "s_n",
-        "s_flavor",
-        "s_immortal",
-        "s_zero",
-        "s_track_allocation",
-        "s_add_memory_pressure",
-        "s_nonmovable",
-    ];
-    if args_s.len() > NAMES.len() {
-        return Err(AnnotatorError::new(format!(
-            "ann_malloc() takes at most {} arguments ({} given)",
-            NAMES.len(),
-            args_s.len()
-        )));
-    }
-    let mut bound: [Option<&SomeValue>; 8] = [None; 8];
-    for (index, name) in NAMES.into_iter().enumerate() {
-        bound[index] = match (args_s.get(index), kwds.get(name)) {
-            (Some(_), Some(_)) => {
-                return Err(AnnotatorError::new(format!(
-                    "ann_malloc() got multiple values for keyword argument {name:?}"
-                )));
-            }
-            (Some(s), None) | (None, Some(s)) => s.as_ref(),
-            (None, None) => None,
-        };
-    }
-    let [
-        s_T,
-        s_n,
-        s_flavor,
-        _s_immortal,
-        s_zero,
-        s_track_allocation,
-        s_add_memory_pressure,
-        s_nonmovable,
-    ] = bound;
-    if s_n.is_some_and(|s_n| !matches!(s_n, SomeValue::Integer(_))) {
-        return Err(AnnotatorError::new("ann_malloc: n is not an integer"));
-    }
-    let assert_constant = |s: Option<&SomeValue>, name: &str| match s {
-        Some(s) if !s.is_constant() => Err(AnnotatorError::new(format!(
-            "ann_malloc: {name} is not constant"
-        ))),
-        _ => Ok(()),
-    };
-    assert_constant(s_zero, "s_zero")?;
-    if s_flavor.is_some() {
-        assert_constant(s_flavor, "s_flavor")?;
-        assert_constant(s_track_allocation, "s_track_allocation")?;
-        assert_constant(s_add_memory_pressure, "s_add_memory_pressure")?;
-        assert_constant(s_nonmovable, "s_nonmovable")?;
-    }
-    let Some(ConstValue::LowLevelType(t)) = s_T.and_then(SomeValue::const_) else {
-        return Err(AnnotatorError::new(
-            "ann_malloc: T is not a constant LowLevelType",
-        ));
-    };
-    let ptrtype = if s_flavor.is_none() {
-        let p = lltype::malloc(
-            (**t).clone(),
-            s_n.map(|_| 1),
-            lltype::MallocFlavor::Gc,
-            false,
-        )
-        .map_err(AnnotatorError::new)?;
-        lltype::typeOf(&p)
-    } else {
-        lltype::Ptr::from_container_type((**t).clone()).map_err(AnnotatorError::new)?
-    };
-    Ok(SomeValue::Ptr(lltype::SomePtr::new(ptrtype)))
-}
-
 /// `ForceCastEntry.compute_result_annotation` (`ll2ctypes.py`):
 /// `lltype_to_annotation(RESTYPE)` for a constant LowLevelType RESTYPE.
 /// `rffi.cast = ll2ctypes.force_cast` (`rffi.py`).
@@ -4204,10 +4108,8 @@ fn hlstr(
     args_s: &[Option<SomeValue>],
     kwds: &HashMap<String, Option<SomeValue>>,
 ) -> Result<SomeValue, AnnotatorError> {
-    if !kwds.is_empty() || args_s.len() != 1 {
-        return Err(AnnotatorError::new(
-            "hlstr() expects one positional argument",
-        ));
+    if args_s.len() + kwds.len() != 1 {
+        return Err(AnnotatorError::new("hlstr() takes exactly one argument"));
     }
     Ok(SomeValue::String(SomeString::new(true, false)))
 }
@@ -4220,10 +4122,8 @@ fn llstr(
     args_s: &[Option<SomeValue>],
     kwds: &HashMap<String, Option<SomeValue>>,
 ) -> Result<SomeValue, AnnotatorError> {
-    if !kwds.is_empty() || args_s.len() != 1 {
-        return Err(AnnotatorError::new(
-            "llstr() expects one positional argument",
-        ));
+    if args_s.len() + kwds.len() != 1 {
+        return Err(AnnotatorError::new("llstr() takes exactly one argument"));
     }
     Ok(lltype_to_annotation(STRPTR.clone()))
 }
@@ -4235,9 +4135,9 @@ fn hlunicode(
     args_s: &[Option<SomeValue>],
     kwds: &HashMap<String, Option<SomeValue>>,
 ) -> Result<SomeValue, AnnotatorError> {
-    if !kwds.is_empty() || args_s.len() != 1 {
+    if args_s.len() + kwds.len() != 1 {
         return Err(AnnotatorError::new(
-            "hlunicode() expects one positional argument",
+            "hlunicode() takes exactly one argument",
         ));
     }
     Ok(SomeValue::UnicodeString(SomeUnicodeString::new(
@@ -4254,9 +4154,9 @@ fn llunicode(
 ) -> Result<SomeValue, AnnotatorError> {
     use crate::translator::rtyper::lltypesystem::rstr::UNICODEPTR;
 
-    if !kwds.is_empty() || args_s.len() != 1 {
+    if args_s.len() + kwds.len() != 1 {
         return Err(AnnotatorError::new(
-            "llunicode() expects one positional argument",
+            "llunicode() takes exactly one argument",
         ));
     }
     Ok(lltype_to_annotation(UNICODEPTR.clone()))
@@ -4975,6 +4875,28 @@ mod tests {
             lltype_to_annotation(STRPTR.clone()),
             "llstr annotates as lltype_to_annotation(STRPTR)"
         );
+    }
+
+    /// `SomeBuiltin.call` binds a keyword to the `s_`-prefixed parameter of
+    /// the analyser.
+    #[test]
+    fn string_conversions_take_their_argument_by_keyword() {
+        let call = |name: &str, args_s: &[Option<SomeValue>], kwds: &[&str]| {
+            let kwds = kwds.iter().map(|k| (k.to_string(), Some(s_none())));
+            super::call_builtin(&bk(), name, args_s, &kwds.collect())
+        };
+        for (name, param) in [
+            ("annlowlevel.hlstr", "s_ll_str"),
+            ("annlowlevel.hlunicode", "s_ll_str"),
+            ("annlowlevel.llstr", "s_str"),
+            ("annlowlevel.llunicode", "s_str"),
+        ] {
+            let by_position = call(name, &[Some(s_none())], &[]).unwrap();
+            assert_eq!(call(name, &[], &[param]).unwrap(), by_position, "{name}");
+            assert!(call(name, &[], &["s_x"]).is_err(), "{name}");
+            assert!(call(name, &[Some(s_none())], &[param]).is_err(), "{name}");
+            assert!(call(name, &[], &[]).is_err(), "{name}");
+        }
     }
 
     #[test]
@@ -6258,9 +6180,7 @@ mod tests {
         assert!(
             bk.emulated_pbc_calls
                 .borrow()
-                .contains_key(&EmulatedPbcCallKey::Text(
-                    "jit.conditional_call".to_string()
-                )),
+                .contains_key(&EmulatedPbcCallKey::Position(None)),
             "void form must record emulate_pbc_call on f"
         );
         let fd = bk
@@ -11361,7 +11281,7 @@ mod tests {
 
     #[test]
     fn longlongmask_annotates_as_the_word_integer_on_64_bit() {
-        use crate::rlib::rarithmetic::{long_bit, r_longlong, r_ulonglong};
+        use crate::rlib::rarithmetic::{long_bit, r_int64, r_longlong, r_ulonglong};
         assert_eq!(long_bit(), 64);
         let empty = HashMap::new();
         let s = rarith_longlongmask(&bk(), &[], &empty).expect("longlongmask");
@@ -11382,7 +11302,7 @@ mod tests {
         let SomeValue::Integer(i) = s else {
             panic!("float2longlong annotates as SomeInteger, got {s:?}");
         };
-        assert_eq!(i.base.knowntype, r_longlong());
-        assert_eq!(i.base.knowntype, crate::annotator::model::KnownType::Rint);
+        assert_eq!(i.base.knowntype, r_int64());
+        assert_eq!(i.base.knowntype, crate::annotator::model::KnownType::Int);
     }
 }

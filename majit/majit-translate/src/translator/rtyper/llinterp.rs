@@ -35,13 +35,14 @@ use crate::rlib::rarithmetic::{
 use crate::tool::ansi_print::AnsiLogger;
 use crate::translator::backendopt::constfold::{MALLOC_ZERO_FILLED_TAG_ID, WE_ARE_JITTED_TAG_ID};
 use crate::translator::rtyper::error::TyperError;
+use crate::translator::rtyper::lltypesystem::llheap::{Heap, LLHeap};
 use crate::translator::rtyper::lltypesystem::llmemory;
 use crate::translator::rtyper::lltypesystem::lloperation::ll_operations;
 use crate::translator::rtyper::lltypesystem::lltype::{
     _address, _func, _ptr, _ptr_obj, CastWhateverError, LowLevelType, LowLevelValue, MallocFlavor,
     Ptr, PtrTarget, Struct, TruncatedInt, build_number, cast_opaque_ptr, cast_pointer,
     f64_trunc_toward_zero, identityhash, isCompatibleType, length_of_simple_gcarray_from_opaque,
-    malloc, malloc_with_kwds, signed_int_overflow_from_truncated, typeOf, typeOf_value,
+    malloc, nullptr, signed_int_overflow_from_truncated, typeOf, typeOf_value,
 };
 use crate::translator::rtyper::lltypesystem::opimpl;
 use crate::translator::rtyper::lltypesystem::rffi;
@@ -1194,12 +1195,8 @@ pub struct LLInterpreter {
     pub bindings: RefCell<Vec<(Rc<dyn Any>, Rc<dyn Any>)>>,
     /// Upstream `self.typer = typer` at `:74`.
     pub typer: Rc<RPythonTyper>,
-    /// Upstream `self.heap = llheap` at `:76`. Upstream points at the
-    /// `rpython.rtyper.lltypesystem.llheap` module (the `malloc`/`free`
-    /// surface). Pyre exposes that facade in
-    /// [`crate::translator::rtyper::lltypesystem::llheap`], but this slot
-    /// remains opaque until LLFrame opcode handlers need to dereference it.
-    pub heap: Option<Rc<dyn Any>>,
+    /// `LLInterpreter.__init__`: `self.heap = llheap`.
+    pub heap: Rc<dyn Heap>,
     /// Upstream `self.exc_data_ptr = exc_data_ptr` at `:77`.
     pub exc_data_ptr: Option<Rc<dyn Any>>,
     /// Upstream `self.frame_stack = []` at `:78`.
@@ -1246,9 +1243,7 @@ impl LLInterpreter {
         Self {
             bindings: RefCell::new(Vec::new()),
             typer,
-            // Upstream `:76`: `self.heap = llheap`. The module facade exists,
-            // but no local LLFrame path reads this slot yet.
-            heap: None,
+            heap: Rc::new(LLHeap),
             exc_data_ptr,
             frame_stack: RefCell::new(Vec::new()),
             tracer: None,
@@ -1374,6 +1369,8 @@ pub struct LLFrame {
     /// owning `Rc` would cycle when a caller catches the exception and
     /// `eval_graph` never calls `print_traceback`.
     llinterpreter: Weak<LLInterpreter>,
+    /// `LLFrame.__init__`: `self.heap = llinterpreter.heap`.
+    heap: Rc<dyn Heap>,
     /// Upstream `self.bindings = {}` at `:221`.
     bindings: HashMap<Variable, LLValue>,
     pub curr_block: Option<BlockRef>,
@@ -1400,6 +1397,7 @@ impl LLFrame {
             graph,
             args,
             llinterpreter: Rc::downgrade(&llinterpreter),
+            heap: llinterpreter.heap.clone(),
             bindings: HashMap::new(),
             curr_block: None,
             curr_operation_index: 0,
@@ -2192,10 +2190,24 @@ impl LLFrame {
                 // The `'stack'` allocation passes no `track_allocation`.
                 track_allocation |= on_stack;
                 let ptr =
-                    malloc_with_kwds((**t).clone(), size, flavor, false, zero, track_allocation)
-                        .map_err(|e| TaskError {
-                            message: format!("{opname}: {e}"),
-                        })?;
+                    match self
+                        .heap
+                        .malloc((**t).clone(), size, flavor, zero, track_allocation)
+                    {
+                        Ok(ptr) => ptr,
+                        // `op_malloc_varsize`: `except MemoryError:
+                        // self.make_llexception()`.
+                        Err(e) if size.is_some() && e.starts_with("MemoryError") => {
+                            self.make_llexception(opname, "MemoryError")?;
+                            nullptr((**t).clone()).map_err(|message| TaskError { message })?
+                        }
+                        Err(e) => {
+                            return Err(TaskError {
+                                message: format!("{opname}: {e}"),
+                            }
+                            .into());
+                        }
+                    };
                 if on_stack {
                     self.alloca_objects.push(ptr.clone());
                 }
@@ -2222,9 +2234,11 @@ impl LLFrame {
                     None => llvalue_to_lowlevel(&vals[2], opname)?,
                 };
                 let mut ptr = (**p).clone();
-                ptr.setattr(&field, stored).map_err(|e| TaskError {
-                    message: format!("{opname}: {e}"),
-                })?;
+                self.heap
+                    .setfield(&mut ptr, &field, stored)
+                    .map_err(|e| TaskError {
+                        message: format!("{opname}: {e}"),
+                    })?;
                 Ok(LLValue::Void)
             }
             "getsubstruct" => {
@@ -2290,7 +2304,9 @@ impl LLFrame {
                     }
                 };
                 let mut ptr = (**p).clone();
-                ptr.setitem(index, llvalue_to_lowlevel_for_store(&vals[2], &of, opname)?)
+                let stored = llvalue_to_lowlevel_for_store(&vals[2], &of, opname)?;
+                self.heap
+                    .setarrayitem(&mut ptr, index, stored)
                     .map_err(|e| TaskError {
                         message: format!("{opname}: {e}"),
                     })?;
@@ -4246,6 +4262,91 @@ mod tests {
     }
 
     #[test]
+    fn allocations_and_writes_go_through_the_interpreter_heap() {
+        struct RecordingHeap(RefCell<Vec<&'static str>>);
+        #[allow(non_snake_case)]
+        impl Heap for RecordingHeap {
+            fn malloc(
+                &self,
+                T: LowLevelType,
+                n: Option<usize>,
+                flavor: MallocFlavor,
+                zero: bool,
+                track_allocation: bool,
+            ) -> Result<_ptr, String> {
+                self.0.borrow_mut().push("malloc");
+                LLHeap.malloc(T, n, flavor, zero, track_allocation)
+            }
+            fn setfield(
+                &self,
+                p: &mut _ptr,
+                field_name: &str,
+                newvalue: LowLevelValue,
+            ) -> Result<(), String> {
+                self.0.borrow_mut().push("setfield");
+                LLHeap.setfield(p, field_name, newvalue)
+            }
+            fn setarrayitem(
+                &self,
+                p: &mut _ptr,
+                index: usize,
+                newvalue: LowLevelValue,
+            ) -> Result<(), String> {
+                self.0.borrow_mut().push("setarrayitem");
+                LLHeap.setarrayitem(p, index, newvalue)
+            }
+        }
+
+        let heap = Rc::new(RecordingHeap(RefCell::new(Vec::new())));
+        let mut interp = LLInterpreter::new(fixture_typer(), false, None);
+        interp.heap = heap.clone();
+        let interp = Rc::new(interp);
+        let graph = Rc::new(RefCell::new(FunctionGraph::new(
+            "heap",
+            Block::shared(vec![]),
+        )));
+        let mut frame = LLFrame::new(graph, Vec::new(), interp);
+        let type_c = |t| LLValue::Const(ConstValue::LowLevelType(Box::new(t)));
+        let flags = |flavor| {
+            let flags = indexmap::IndexMap::from([(
+                ConstValue::byte_str("flavor"),
+                ConstValue::byte_str(flavor),
+            )]);
+            LLValue::Const(ConstValue::Dict(std::sync::Arc::new(flags)))
+        };
+        let struct_t = LowLevelType::Struct(Box::new(Struct::new(
+            "S",
+            vec![("x".into(), LowLevelType::Signed)],
+        )));
+        let array_t = LowLevelType::Array(Box::new(
+            crate::translator::rtyper::lltypesystem::lltype::Array::gc(LowLevelType::Signed),
+        ));
+
+        let p = frame
+            .getoperationhandler("malloc", &[type_c(struct_t), flags("stack")], None)
+            .expect("malloc");
+        let field = LLValue::Const(ConstValue::byte_str("x"));
+        frame
+            .getoperationhandler("setfield", &[p, field, LLValue::Int(1)], None)
+            .expect("setfield");
+        let a = frame
+            .getoperationhandler(
+                "malloc_varsize",
+                &[type_c(array_t), flags("gc"), LLValue::Int(2)],
+                None,
+            )
+            .expect("malloc_varsize");
+        frame
+            .getoperationhandler("setarrayitem", &[a, LLValue::Int(0), LLValue::Int(1)], None)
+            .expect("setarrayitem");
+        assert_eq!(
+            *heap.0.borrow(),
+            ["malloc", "setfield", "malloc", "setarrayitem"]
+        );
+        frame.free_alloca_objects().expect("free");
+    }
+
+    #[test]
     fn getoperationhandler_malloc_varsize_rejects_negative_length() {
         // A `malloc_varsize` whose length is negative must fail before any
         // allocation: the `usize::try_from(n_signed)` guard turns a `-1` length
@@ -5030,7 +5131,7 @@ mod tests {
         }
     }
 
-    fn pending_overflow_name(frame: &LLFrame) -> Option<String> {
+    fn pending_exception_name(frame: &LLFrame) -> Option<String> {
         match &frame.pending_exception {
             Some((etype, _)) => find_exception(etype)
                 .ok()
@@ -5045,13 +5146,13 @@ mod tests {
             other => panic!("expected Ptr/Ptr pending_exception, got {other:?}"),
         }
         assert_eq!(
-            pending_overflow_name(frame).as_deref(),
+            pending_exception_name(frame).as_deref(),
             Some("OverflowError")
         );
     }
 
     #[test]
-    fn int_add_ovf_returns_sum_and_raises_overflowerror() {
+    fn ovf_and_malloc_varsize_operations_raise_ll_exceptions() {
         // `LLFrame.op_int_add_ovf`: ovfcheck(x + y); OverflowError becomes
         // pending_exception via `make_llexception`. Keep the annotator
         // alive: `RPythonTyper` holds only a Weak to it.
@@ -5120,6 +5221,32 @@ mod tests {
             .expect("int_mul_ovf overflow");
         assert_eq!(mul, LLValue::Int(0));
         assert_pending_overflowerror_ptrs(&frame);
+
+        // `LLFrame.op_malloc_varsize`: `except MemoryError:
+        // self.make_llexception()`.
+        frame.pending_exception = None;
+        let array = LowLevelType::Array(Box::new(
+            crate::translator::rtyper::lltypesystem::lltype::Array::gc(LowLevelType::Char),
+        ));
+        let Ok(Hlvalue::Constant(flags)) = crate::translator::rtyper::rmodel::gc_flavor_const()
+        else {
+            panic!("the flags of a gc malloc");
+        };
+        frame
+            .getoperationhandler(
+                "malloc_varsize",
+                &[
+                    LLValue::Const(ConstValue::LowLevelType(Box::new(array))),
+                    LLValue::Const(flags.value),
+                    LLValue::Int((1 << 30) + 1),
+                ],
+                None,
+            )
+            .expect("malloc_varsize raises MemoryError");
+        assert_eq!(
+            pending_exception_name(&frame).as_deref(),
+            Some("MemoryError")
+        );
 
         CURRENT_INTERPRETER.with(|cell| {
             *cell.borrow_mut() = prior;

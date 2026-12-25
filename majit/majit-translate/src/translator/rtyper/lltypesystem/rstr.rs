@@ -62,7 +62,7 @@ use crate::translator::rtyper::error::TyperError;
 use crate::translator::rtyper::lltypesystem::llmemory;
 use crate::translator::rtyper::lltypesystem::lltype::{
     _func, _ptr, _ptr_obj, Array, ForwardReference, FuncType, GCREF, GcKind, LowLevelType,
-    LowLevelValue, MallocFlavor, Ptr, PtrTarget, Struct, WeakContainer,
+    LowLevelValue, MallocFlavor, Ptr, PtrTarget, Struct, UninitializedOk, WeakContainer,
     functionptr_for_graph_with_type, malloc,
 };
 use crate::translator::rtyper::pairtype::ReprClassId;
@@ -454,10 +454,10 @@ pub(crate) fn prebuilt_str_bytes_and_hash(p: &_ptr) -> Option<(Vec<u8>, i64)> {
     };
     let mut bytes = Vec::with_capacity(chars.getlength());
     for i in 0..chars.getlength() {
-        match chars.getitem(i) {
+        match chars.getitem(i, UninitializedOk::False) {
             // `u8 as char` is the Latin-1 embedding `llstr` writes, so the
             // low byte round-trips every value 0..=255.
-            Some(LowLevelValue::Char(c)) => bytes.push(c as u32 as u8),
+            Ok(LowLevelValue::Char(c)) => bytes.push(c as u32 as u8),
             _ => return None,
         }
     }
@@ -490,8 +490,8 @@ pub(crate) fn prebuilt_unicode_chars_and_hash(p: &_ptr) -> Option<(Vec<u32>, Opt
         return None;
     };
     let cells = (0..chars.getlength())
-        .map(|i| match chars.getitem(i) {
-            Some(LowLevelValue::UniChar(c)) => Some(c),
+        .map(|i| match chars.getitem(i, UninitializedOk::False) {
+            Ok(LowLevelValue::UniChar(c)) => Some(c),
             _ => None,
         })
         .collect::<Option<_>>()?;
@@ -676,9 +676,7 @@ fn alloc_array_unicode_chars<C: Copy + Into<u32>>(chars_in: &[C]) -> Result<_ptr
     let _ptr_obj::Struct(s) = obj else {
         return Err("alloc_array_unicode: UNICODE pointer does not target a Struct".to_string());
     };
-    let chars_value = s
-        ._getattr("chars")
-        .ok_or_else(|| "alloc_array_unicode: UNICODE struct has no chars field".to_string())?;
+    let chars_value = s._getattr("chars", false)?;
     let LowLevelValue::Array(chars) = chars_value else {
         return Err("alloc_array_unicode: UNICODE struct chars field is not an Array".to_string());
     };
@@ -15512,14 +15510,25 @@ mod tests {
         let _ptr_obj::Struct(s) = obj else {
             panic!("STR pointer must target a Struct");
         };
-        let chars_value = s._getattr("chars").expect("chars field must be present");
+        let chars_value = s
+            ._getattr("chars", false)
+            .expect("chars field must be present");
         let LowLevelValue::Array(chars) = chars_value else {
             panic!("chars field must be an Array");
         };
         assert_eq!(chars.getlength(), 3);
-        assert_eq!(chars.getitem(0), Some(LowLevelValue::Char('F')));
-        assert_eq!(chars.getitem(1), Some(LowLevelValue::Char('o')));
-        assert_eq!(chars.getitem(2), Some(LowLevelValue::Char('o')));
+        assert_eq!(
+            chars.getitem(0, UninitializedOk::False),
+            Ok(LowLevelValue::Char('F'))
+        );
+        assert_eq!(
+            chars.getitem(1, UninitializedOk::False),
+            Ok(LowLevelValue::Char('o'))
+        );
+        assert_eq!(
+            chars.getitem(2, UninitializedOk::False),
+            Ok(LowLevelValue::Char('o'))
+        );
     }
 
     /// `llstr` fills `chars[i]` with the Latin-1 embedding of each
@@ -15536,14 +15545,14 @@ mod tests {
         let _ptr_obj::Struct(s) = obj else {
             panic!("llstr pointer must target a Struct");
         };
-        let LowLevelValue::Array(chars) = s._getattr("chars").expect("chars field") else {
+        let LowLevelValue::Array(chars) = s._getattr("chars", false).expect("chars field") else {
             panic!("chars field must be an Array");
         };
         assert_eq!(chars.getlength(), bytes.len());
         for (i, b) in bytes.iter().enumerate() {
             assert_eq!(
-                chars.getitem(i),
-                Some(LowLevelValue::Char(*b as char)),
+                chars.getitem(i, UninitializedOk::False),
+                Ok(LowLevelValue::Char(*b as char)),
                 "chars[{i}] must round-trip byte {b:#x}"
             );
         }
@@ -15948,22 +15957,24 @@ mod tests {
         let _ptr_obj::Struct(s) = obj else {
             panic!("UNICODE pointer must target a Struct");
         };
-        let chars_value = s._getattr("chars").expect("chars field must be present");
+        let chars_value = s
+            ._getattr("chars", false)
+            .expect("chars field must be present");
         let LowLevelValue::Array(chars) = chars_value else {
             panic!("chars field must be an Array");
         };
         assert_eq!(chars.getlength(), 3);
         assert_eq!(
-            chars.getitem(0),
-            Some(LowLevelValue::UniChar(u32::from('α')))
+            chars.getitem(0, UninitializedOk::False),
+            Ok(LowLevelValue::UniChar(u32::from('α')))
         );
         assert_eq!(
-            chars.getitem(1),
-            Some(LowLevelValue::UniChar(u32::from('β')))
+            chars.getitem(1, UninitializedOk::False),
+            Ok(LowLevelValue::UniChar(u32::from('β')))
         );
         assert_eq!(
-            chars.getitem(2),
-            Some(LowLevelValue::UniChar(u32::from('γ')))
+            chars.getitem(2, UninitializedOk::False),
+            Ok(LowLevelValue::UniChar(u32::from('γ')))
         );
     }
 

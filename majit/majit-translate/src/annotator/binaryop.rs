@@ -277,27 +277,35 @@ pub fn is__default(annotator: &RPythonAnnotator, hlop: &HLOperation) -> SomeValu
 /// annotation lookup (`bk.valueoftype(t)`) can fire on the `is__default`
 /// `type(x) is T` refinement path (binaryop.py).
 ///
-/// Mirrors upstream's `_annotation_key` (signature.py) name-based
-/// dispatch: builtin primitive types dispatch by qualname, everything
-/// else (user classes, exception types) routes through
-/// `AnnotationSpec::UserClass`.
+/// The order and the tests are those of `annotationoftype` (signature.py):
+/// a builtin type is recognised by identity, `str` by `issubclass`.
 pub(super) fn host_to_annotation_spec(cv: &ConstValue) -> Option<super::signature::AnnotationSpec> {
     use super::signature::AnnotationSpec;
-    let obj = match cv {
-        ConstValue::HostObject(obj) => obj,
-        _ => return None,
+    let ConstValue::HostObject(t) = cv else {
+        return None;
     };
-    match obj.qualname() {
-        "bool" => Some(AnnotationSpec::Bool),
-        "int" => Some(AnnotationSpec::Int),
-        "float" => Some(AnnotationSpec::Float),
-        "str" => Some(AnnotationSpec::Str),
-        "unicode" => Some(AnnotationSpec::Unicode),
-        "NoneType" | "types.NoneType" => Some(AnnotationSpec::NoneType),
-        "type" => Some(AnnotationSpec::Type),
-        _ if obj.is_class() => Some(AnnotationSpec::UserClass(obj.clone())),
-        _ => None,
+    if !t.is_class() {
+        return None;
     }
+    let builtin = |name: &str| crate::flowspace::model::HOST_ENV.lookup_builtin(name);
+    let is = |name: &str| builtin(name).as_ref() == Some(t);
+    Some(if is("bool") {
+        AnnotationSpec::Bool
+    } else if is("int") {
+        AnnotationSpec::Int
+    } else if is("float") {
+        AnnotationSpec::Float
+    } else if builtin("str").is_some_and(|str_| t.is_subclass_of(&str_)) {
+        AnnotationSpec::Str
+    } else if is("unicode") {
+        AnnotationSpec::Unicode
+    } else if is("NoneType") {
+        AnnotationSpec::NoneType
+    } else if is("type") {
+        AnnotationSpec::Type
+    } else {
+        AnnotationSpec::UserClass(t.clone())
+    })
 }
 
 /// Inlined body of the `bind(src_obj, tgt_obj)` closure
@@ -3131,13 +3139,33 @@ mod tests {
             ("type", AnnotationSpec::Type),
         ];
         for (name, expected) in primitives {
-            let cv = ConstValue::HostObject(HostObject::new_class(name, vec![]));
+            let cv = ConstValue::HostObject(
+                crate::flowspace::model::HOST_ENV
+                    .lookup_builtin(name)
+                    .unwrap(),
+            );
             assert_eq!(
                 host_to_annotation_spec(&cv),
                 Some(expected),
                 "primitive {name} must map to AnnotationSpec"
             );
         }
+        let str_ = crate::flowspace::model::HOST_ENV
+            .lookup_builtin("str")
+            .unwrap();
+        let subclass = ConstValue::HostObject(HostObject::new_class("pkg.Text", vec![str_]));
+        assert_eq!(
+            host_to_annotation_spec(&subclass),
+            Some(AnnotationSpec::Str)
+        );
+        // An unrelated object is not a builtin type because of its name.
+        let namesake = HostObject::new_class("int", vec![]);
+        assert_eq!(
+            host_to_annotation_spec(&ConstValue::HostObject(namesake.clone())),
+            Some(AnnotationSpec::UserClass(namesake))
+        );
+        let opaque = ConstValue::HostObject(HostObject::new_opaque("int"));
+        assert_eq!(host_to_annotation_spec(&opaque), None);
     }
 
     #[test]

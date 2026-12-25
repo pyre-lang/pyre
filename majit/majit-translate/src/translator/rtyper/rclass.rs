@@ -8707,13 +8707,13 @@ pub(crate) mod tests {
             panic!("prebuilt instance must be a Struct");
         };
         let super_field = outer
-            ._getattr("super")
+            ._getattr("super", false)
             .expect("variant instance has 'super' field");
         let lltype::LowLevelValue::Struct(super_struct) = super_field else {
             panic!("super field must be a Struct value");
         };
         let disc = super_struct
-            ._getattr("inst___discriminant")
+            ._getattr("inst___discriminant", false)
             .expect("enum base stores inst___discriminant");
         assert_eq!(
             disc,
@@ -9616,13 +9616,13 @@ pub(crate) mod tests {
             panic!("prebuilt instance must be a Struct");
         };
         let super_field = outer
-            ._getattr("super")
+            ._getattr("super", false)
             .expect("ExcClass instance has 'super' field");
         let lltype::LowLevelValue::Struct(super_struct) = super_field else {
             panic!("super field must be a Struct value");
         };
         let typeptr_val = super_struct
-            ._getattr("typeptr")
+            ._getattr("typeptr", false)
             .expect("OBJECT.typeptr field present");
         let lltype::LowLevelValue::Ptr(typeptr) = typeptr_val else {
             panic!("typeptr must be a Ptr value");
@@ -9970,7 +9970,7 @@ pub(crate) mod tests {
         let fields = repr.fields();
         let (field, _) = fields.get("value").expect("nonconstant instance field");
         assert!(matches!(
-            object._getattr(field).unwrap(),
+            object._getattr(field, false).unwrap(),
             lltype::LowLevelValue::Signed(42)
         ));
     }

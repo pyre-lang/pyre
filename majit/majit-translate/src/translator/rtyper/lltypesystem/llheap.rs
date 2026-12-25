@@ -13,6 +13,68 @@ use crate::translator::rtyper::lltypesystem::lltype::{
     self, _ptr, LowLevelType, LowLevelValue, typeOf_value,
 };
 
+/// `LLInterpreter.heap`: "module or object that provides malloc, etc for
+/// lltype ops" (`llinterp.py`).
+#[allow(non_snake_case)]
+pub trait Heap {
+    fn malloc(
+        &self,
+        T: LowLevelType,
+        n: Option<usize>,
+        flavor: MallocFlavor,
+        zero: bool,
+        track_allocation: bool,
+    ) -> Result<_ptr, String>;
+
+    fn setfield(
+        &self,
+        p: &mut _ptr,
+        field_name: &str,
+        newvalue: LowLevelValue,
+    ) -> Result<(), String>;
+
+    fn setarrayitem(
+        &self,
+        p: &mut _ptr,
+        index: usize,
+        newvalue: LowLevelValue,
+    ) -> Result<(), String>;
+}
+
+/// This module as the [`Heap`] of an `LLInterpreter`.
+pub struct LLHeap;
+
+impl Heap for LLHeap {
+    fn malloc(
+        &self,
+        T: LowLevelType,
+        n: Option<usize>,
+        flavor: MallocFlavor,
+        zero: bool,
+        track_allocation: bool,
+    ) -> Result<_ptr, String> {
+        malloc_with_kwds(T, n, flavor, false, zero, track_allocation)
+    }
+
+    fn setfield(
+        &self,
+        p: &mut _ptr,
+        field_name: &str,
+        newvalue: LowLevelValue,
+    ) -> Result<(), String> {
+        setfield(p, field_name, newvalue)
+    }
+
+    fn setarrayitem(
+        &self,
+        p: &mut _ptr,
+        index: usize,
+        newvalue: LowLevelValue,
+    ) -> Result<(), String> {
+        setarrayitem(p, index, newvalue)
+    }
+}
+
 /// RPython `free = lltype.free` (`llheap.py`).
 pub fn free(p: &_ptr, flavor: MallocFlavor, track_allocation: bool) -> Result<(), String> {
     let flavor = match flavor {
@@ -25,6 +87,11 @@ pub fn free(p: &_ptr, flavor: MallocFlavor, track_allocation: bool) -> Result<()
 /// RPython `setfield = setattr` (`llheap.py`).
 pub fn setfield(p: &mut _ptr, field_name: &str, newvalue: LowLevelValue) -> Result<(), String> {
     p.setattr(field_name, newvalue)
+}
+
+/// RPython `setarrayitem = operator.setitem` (`llheap.py`).
+pub fn setarrayitem(p: &mut _ptr, index: usize, newvalue: LowLevelValue) -> Result<(), String> {
+    p.setitem(index, newvalue)
 }
 
 /// RPython `setinterior(...)` (`llheap.py`).

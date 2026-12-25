@@ -895,6 +895,11 @@ impl SomeObjectTrait for SomeUnicodeString {
     }
 }
 
+/// `isinstance(s, SomeInteger)`: `SomeBool` derives from `SomeInteger`.
+fn is_some_integer(s: &SomeValue) -> bool {
+    matches!(s, SomeValue::Integer(_) | SomeValue::Bool(_))
+}
+
 /// RPython `class SomeStringBuilder(SomeObject)` (`rlib/rstring.py`).
 ///
 /// The annotator shape for a `StringBuilder()` value.  It carries no
@@ -938,9 +943,12 @@ impl SomeStringBuilder {
         s_start: &SomeValue,
         s_end: &SomeValue,
     ) -> SomeValue {
-        assert!(matches!(s_str, SomeValue::None_(_) | SomeValue::String(_)));
-        assert!(matches!(s_start, SomeValue::Integer(_)));
-        assert!(matches!(s_end, SomeValue::Integer(_)));
+        assert!(matches!(
+            s_str,
+            SomeValue::None_(_) | SomeValue::String(_) | SomeValue::Char(_)
+        ));
+        assert!(is_some_integer(s_start));
+        assert!(is_some_integer(s_end));
         s_none()
     }
 
@@ -952,7 +960,7 @@ impl SomeStringBuilder {
         s_times: &SomeValue,
     ) -> SomeValue {
         assert!(matches!(s_char, SomeValue::String(_) | SomeValue::Char(_)));
-        assert!(matches!(s_times, SomeValue::Integer(_)));
+        assert!(is_some_integer(s_times));
         s_none()
     }
 
@@ -960,7 +968,7 @@ impl SomeStringBuilder {
     /// (rstring.py) → `s_None`.
     pub fn method_append_charpsize(&self, s_ptr: &SomeValue, s_size: &SomeValue) -> SomeValue {
         assert!(matches!(s_ptr, SomeValue::Ptr(_)));
-        assert!(matches!(s_size, SomeValue::Integer(_)));
+        assert!(is_some_integer(s_size));
         s_none()
     }
 
@@ -1020,10 +1028,10 @@ impl SomeUnicodeBuilder {
     ) -> SomeValue {
         assert!(matches!(
             s_str,
-            SomeValue::None_(_) | SomeValue::UnicodeString(_)
+            SomeValue::None_(_) | SomeValue::UnicodeString(_) | SomeValue::UnicodeCodePoint(_)
         ));
-        assert!(matches!(s_start, SomeValue::Integer(_)));
-        assert!(matches!(s_end, SomeValue::Integer(_)));
+        assert!(is_some_integer(s_start));
+        assert!(is_some_integer(s_end));
         s_none()
     }
 
@@ -1035,7 +1043,7 @@ impl SomeUnicodeBuilder {
         s_times: &SomeValue,
     ) -> SomeValue {
         assert!(matches!(s_char, SomeValue::UnicodeCodePoint(_)));
-        assert!(matches!(s_times, SomeValue::Integer(_)));
+        assert!(is_some_integer(s_times));
         s_none()
     }
 
@@ -1043,7 +1051,7 @@ impl SomeUnicodeBuilder {
     /// (rstring.py) → `s_None`.
     pub fn method_append_charpsize(&self, s_ptr: &SomeValue, s_size: &SomeValue) -> SomeValue {
         assert!(matches!(s_ptr, SomeValue::Ptr(_)));
-        assert!(matches!(s_size, SomeValue::Integer(_)));
+        assert!(is_some_integer(s_size));
         s_none()
     }
 
@@ -2854,6 +2862,10 @@ impl SomeValue {
                             | crate::translator::rtyper::extregistry::ExtRegistryEntry::GcRawrefcountInit
                             | crate::translator::rtyper::extregistry::ExtRegistryEntry::LLOp { .. }
                             | crate::translator::rtyper::extregistry::ExtRegistryEntry::StringBuilder { .. }
+                            | crate::translator::rtyper::extregistry::ExtRegistryEntry::Float2LongLong
+                            | crate::translator::rtyper::extregistry::ExtRegistryEntry::LongLong2Float
+                            | crate::translator::rtyper::extregistry::ExtRegistryEntry::NonConstant
+                            | crate::translator::rtyper::extregistry::ExtRegistryEntry::AssertNotNone
                     ) {
                         return entry
                             .compute_result_annotation(Some(&bk), &args_s_opt, &kwds_s)

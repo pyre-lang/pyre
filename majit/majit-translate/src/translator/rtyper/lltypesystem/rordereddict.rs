@@ -18160,7 +18160,7 @@ mod tests {
         let Some(_ptr_obj::Struct(s)) = ptr._obj0_value().expect("live UNICODE") else {
             panic!("UNICODE pointer does not target a Struct");
         };
-        let Some(LowLevelValue::Array(chars)) = s._getattr("chars") else {
+        let Ok(LowLevelValue::Array(chars)) = s._getattr("chars", false) else {
             panic!("UNICODE has no chars array");
         };
         for (i, ch) in text.chars().enumerate() {

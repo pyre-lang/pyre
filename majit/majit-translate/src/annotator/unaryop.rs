@@ -2927,11 +2927,8 @@ fn emulate_codec_call(
     let s_codec = bookkeeper.immutablevalue(&ConstValue::HostObject(
         crate::rlib::runicode::function(codec),
     ))?;
-    let position = bookkeeper
-        .current_position_key()
-        .ok_or_else(|| AnnotatorError::new(format!("{codec}: no position")))?;
     bookkeeper.emulate_pbc_call(
-        super::bookkeeper::EmulatedPbcCallKey::Position(position),
+        super::bookkeeper::EmulatedPbcCallKey::Position(bookkeeper.current_position_key()),
         &s_codec,
         args_s,
         &[],
@@ -7045,10 +7042,6 @@ mod tests {
         // `enforceargs(s=unicode)` on the encoder rejects a nullable receiver.
         let unicode = SomeValue::UnicodeString(SomeUnicodeString::new(false, false));
 
-        // `emulate_pbc_call` keys the codec call by the current position.
-        let _position = ann
-            .bookkeeper
-            .at_position(Some(super::super::bookkeeper::PositionKey::new(1, 2, 3)));
         for enc in ["ascii", "latin-1", "utf-8", "utf8"] {
             for (s_self, no_nul) in [
                 (string.clone(), true),
@@ -7851,6 +7844,15 @@ mod tests {
             assert_eq!(bound.analyser_name, analyser);
         }
         assert!(s_builder.find_method("frobnicate").is_none());
+
+        // A `SomeChar` is a `SomeString`, and a `SomeBool` a `SomeInteger`.
+        let s_bool = SomeValue::Bool(SomeBool::new());
+        let s_slice = super::super::model::SomeStringBuilder::new().method_append_slice(
+            &SomeValue::Char(super::super::model::SomeChar::new(false)),
+            &s_bool,
+            &s_bool,
+        );
+        assert_eq!(s_slice, super::super::model::s_none());
 
         // build() → SomeString.
         let build =

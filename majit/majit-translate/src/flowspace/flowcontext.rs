@@ -1164,39 +1164,14 @@ impl FlowContext {
         w_module: Hlvalue,
         w_name: Hlvalue,
     ) -> Result<Hlvalue, FlowContextError> {
-        let module = match &w_module {
-            Hlvalue::Constant(Constant {
-                value: ConstValue::HostObject(obj),
-                ..
-            }) if obj.is_module() => obj.clone(),
-            Hlvalue::Constant(_) => {
-                return Err(FlowContextError::Flowing(FlowingError::new(
-                    "import_from: w_module is not a module object",
-                )));
-            }
-            _ => {
-                return Err(FlowContextError::Flowing(FlowingError::new(
-                    "import_from: w_module must be a Constant",
-                )));
-            }
+        let (Hlvalue::Constant(_), Hlvalue::Constant(name)) = (&w_module, &w_name) else {
+            return Err(FlowContextError::Flowing(FlowingError::new(
+                "import_from: w_module and w_name must be Constants",
+            )));
         };
-        let name = match &w_name {
-            Hlvalue::Constant(c) => c.value.as_text().map(str::to_owned).ok_or_else(|| {
-                FlowContextError::Flowing(FlowingError::new(
-                    "import_from: w_name must be a constant string",
-                ))
-            })?,
-            _ => {
-                return Err(FlowContextError::Flowing(FlowingError::new(
-                    "import_from: w_name must be a constant string",
-                )));
-            }
-        };
-        match module.module_get(&name) {
-            Some(obj) => Ok(Hlvalue::Constant(Constant::new(ConstValue::HostObject(
-                obj,
-            )))),
-            None => {
+        let name = name.value.as_text().unwrap_or_default().to_owned();
+        match self.eval_hlop(OpKind::GetAttr, vec![w_module, w_name]) {
+            Err(FlowContextError::Flowing(_)) => {
                 let exc = FSException::new(
                     exception_class_value("ImportError"),
                     exception_instance_value(
@@ -1208,6 +1183,7 @@ impl FlowContext {
                     w_exc: exc,
                 }))
             }
+            result => result,
         }
     }
 
@@ -1598,14 +1574,13 @@ impl FlowContext {
         //         else:
         //             return sc(ctx, *args_w)
         //
-        // SimpleCall is the positional-only path, so the SPECIAL_CASES
-        // lookup applies only when there are no keywords and no
-        // starargs. Upstream `CallArgs.eval` raises FlowingError on
-        // SPECIAL_CASES hit for the keyword path
-        // (`operation.py:690-696`).
+        // A constant `*args` is expanded by `args.as_list()` and stays a
+        // `simple_call`. `CallArgs.eval` raises FlowingError on a
+        // SPECIAL_CASES hit.
         let args = CallSpec::new(arguments, Some(keywords), w_star);
-        let positional_only = args.keywords.is_empty() && args.w_stararg.is_none();
-        if positional_only {
+        let is_simple_call =
+            args.keywords.is_empty() && !matches!(args.w_stararg, Some(Hlvalue::Variable(_)));
+        if is_simple_call {
             if let Some(dispatch) = lookup_special_case(&w_function) {
                 let args_w = args.as_list();
                 return match dispatch {
@@ -1626,7 +1601,7 @@ impl FlowContext {
                 "should not call {fn_name} with keyword arguments"
             ))));
         }
-        if args.keywords.is_empty() && !matches!(args.w_stararg, Some(Hlvalue::Variable(_))) {
+        if is_simple_call {
             let mut flat = vec![w_function.clone()];
             flat.extend(args.as_list());
             // `flowcontext.py` `call_function`: `op.simple_call(w_function, *args.as_list())`.
@@ -4448,8 +4423,20 @@ mod test {
         )));
         let mut ctx = flow_context("def f():\n    return 0\n");
         let result = ctx
-            .call_function(pow, vec![iconst(2), iconst(3)], HashMap::new(), None, None)
+            .call_function(
+                pow.clone(),
+                vec![iconst(2), iconst(3)],
+                HashMap::new(),
+                None,
+                None,
+            )
             .expect("pow(2, 3)");
+        assert_eq!(result, iconst(8));
+        // `pow(2, *(3,))`: a constant `*args` is expanded.
+        let star = Hlvalue::Constant(Constant::new(ConstValue::Tuple(vec![ConstValue::Int(3)])));
+        let result = ctx
+            .call_function(pow, vec![iconst(2)], HashMap::new(), Some(star), None)
+            .expect("pow(2, *(3,))");
         assert_eq!(result, iconst(8));
     }
 
@@ -4495,6 +4482,21 @@ mod test {
             ctx.graph.iterblockops().is_empty(),
             "folded getattr must not record a SpaceOperation"
         );
+
+        // `import_from` is the same `getattr`, with `ImportError`.
+        let module = HostObject::new_module("import_from_values");
+        module.module_dict().unwrap().set("N", ConstValue::Int(3));
+        let mut import_from = |name: &str| {
+            ctx.import_from(
+                Hlvalue::Constant(Constant::new(ConstValue::HostObject(module.clone()))),
+                Hlvalue::Constant(Constant::new(ConstValue::byte_str(name))),
+            )
+        };
+        assert_eq!(import_from("N").unwrap(), iconst(3));
+        assert!(matches!(
+            import_from("missing"),
+            Err(error) if !matches!(error, FlowContextError::Flowing(_))
+        ));
     }
 
     #[test]
