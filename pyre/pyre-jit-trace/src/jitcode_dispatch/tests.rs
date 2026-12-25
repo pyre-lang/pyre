@@ -1326,6 +1326,7 @@ fn operator_tail_exception_snapshot_keeps_the_residual_answer() {
             raw_descrs: RawDescrPool::Global,
             is_authoritative_executor: false,
             trace_ctx: &mut tc,
+            metainterp: None,
             is_top_level: false,
             sub_jitcode_lookup: &no_sub_jitcodes,
             entry_py_pc: EntryPyPc::Py(0),
@@ -1403,6 +1404,7 @@ fn operator_tail_latch_without_a_mirror_declines_before_inline() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -1526,6 +1528,7 @@ fn abort_latch_image_after_a_pop_publishes_the_vable_depth() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -1585,6 +1588,7 @@ fn operator_tail_known_class_result_records_no_guard_class() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -1641,6 +1645,7 @@ fn guard_class_on_a_constant_records_nothing() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -6300,6 +6305,7 @@ fn newbool_fail_portal_section_numbers_paused_portal_reds_not_helper_constptrs()
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: false,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -6549,6 +6555,7 @@ fn parentless_populated_callee_does_not_publish_a_lone_resume_frame() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: false,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -6676,7 +6683,8 @@ fn portal_may_force_records_the_callee_execution_context() {
 
     let pair = crate::state::ensure_trace_test_driver();
     {
-        let meta = pair.0.meta_interp_mut();
+        let mut tracing_session = pair.0.tracing_session();
+        let meta = tracing_session.meta_mut();
         let wired = meta.staticdata.with_jitdrivers_sd(|jds| {
             jds.iter().any(|jd| {
                 jd.num_greens() > 0 && jd.portal_runner_adr != 0 && jd.portal_calldescr.is_some()
@@ -6751,6 +6759,8 @@ fn portal_may_force_records_the_callee_execution_context() {
     let regs_i = Vec::new();
     let regs_f = Vec::new();
     let mut concrete_i = Vec::new();
+    let (driver, _) = crate::driver::driver_pair();
+    let mut tracing_session = driver.tracing_session();
     let mut wc = WalkContext {
         frame_state: WalkFrameState::new(WalkFrameStateData::default()),
         inline_callee_consts: None,
@@ -6764,6 +6774,8 @@ fn portal_may_force_records_the_callee_execution_context() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        // SAFETY: the walk uses only the handle, not `tracing_session` directly.
+        metainterp: Some(unsafe { tracing_session.meta_mut().walker_ref() }),
         is_top_level: false,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -6834,7 +6846,8 @@ fn loop_callee_portal_guard_not_forced_snapshot_abort_leaves_callee_ec() {
 
     let pair = crate::state::ensure_trace_test_driver();
     {
-        let meta = pair.0.meta_interp_mut();
+        let mut tracing_session = pair.0.tracing_session();
+        let meta = tracing_session.meta_mut();
         let wired = meta.staticdata.with_jitdrivers_sd(|jds| {
             jds.iter().any(|jd| {
                 jd.num_greens() > 0 && jd.portal_runner_adr != 0 && jd.portal_calldescr.is_some()
@@ -6920,6 +6933,8 @@ fn loop_callee_portal_guard_not_forced_snapshot_abort_leaves_callee_ec() {
     let regs_i = [i0, i0, i0, i0];
     let regs_f = [f0, f0, f0, f0];
     let mut concrete_i = Vec::new();
+    let (driver, _) = crate::driver::driver_pair();
+    let mut tracing_session = driver.tracing_session();
     let mut wc = WalkContext {
         frame_state: WalkFrameState::new(WalkFrameStateData::default()),
         inline_callee_consts: None,
@@ -6933,6 +6948,8 @@ fn loop_callee_portal_guard_not_forced_snapshot_abort_leaves_callee_ec() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        // SAFETY: the walk uses only the handle, not `tracing_session` directly.
+        metainterp: Some(unsafe { tracing_session.meta_mut().walker_ref() }),
         is_top_level: false,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -7005,7 +7022,8 @@ fn loop_callee_portal_call_assembler_guard_not_forced_snapshot_carries_send_ex_t
 
     let pair = crate::state::ensure_trace_test_driver();
     {
-        let meta = pair.0.meta_interp_mut();
+        let mut tracing_session = pair.0.tracing_session();
+        let meta = tracing_session.meta_mut();
         let wired = meta.staticdata.with_jitdrivers_sd(|jds| {
             jds.iter().any(|jd| {
                 jd.num_greens() > 0 && jd.portal_runner_adr != 0 && jd.portal_calldescr.is_some()
@@ -7079,6 +7097,8 @@ fn loop_callee_portal_call_assembler_guard_not_forced_snapshot_carries_send_ex_t
     let regs_i = Vec::new();
     let regs_f = Vec::new();
     let mut concrete_i = Vec::new();
+    let (driver, _) = crate::driver::driver_pair();
+    let mut tracing_session = driver.tracing_session();
     let mut wc = WalkContext {
         frame_state: WalkFrameState::new(WalkFrameStateData::default()),
         inline_callee_consts: None,
@@ -7092,6 +7112,8 @@ fn loop_callee_portal_call_assembler_guard_not_forced_snapshot_carries_send_ex_t
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        // SAFETY: the walk uses only the handle, not `tracing_session` directly.
+        metainterp: Some(unsafe { tracing_session.meta_mut().walker_ref() }),
         is_top_level: false,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -7170,7 +7192,8 @@ fn loop_callee_portal_call_assembler_guard_no_exception_snapshot_is_assembler_re
 
     let pair = crate::state::ensure_trace_test_driver();
     {
-        let meta = pair.0.meta_interp_mut();
+        let mut tracing_session = pair.0.tracing_session();
+        let meta = tracing_session.meta_mut();
         let wired = meta.staticdata.with_jitdrivers_sd(|jds| {
             jds.iter().any(|jd| {
                 jd.num_greens() > 0 && jd.portal_runner_adr != 0 && jd.portal_calldescr.is_some()
@@ -7256,6 +7279,7 @@ fn loop_callee_portal_call_assembler_guard_no_exception_snapshot_is_assembler_re
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: false,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -7565,6 +7589,8 @@ fn with_unarmed_call_trace_walk<R>(
     let regs_i = vec![i0, i0, i0, i0];
     let regs_f = vec![f0, f0, f0, f0];
     let mut concrete_i = Vec::new();
+    let (driver, _) = crate::driver::driver_pair();
+    let mut tracing_session = driver.tracing_session();
     let mut wc = WalkContext {
         frame_state: WalkFrameState::new(WalkFrameStateData::default()),
         inline_callee_consts: None,
@@ -7578,6 +7604,8 @@ fn with_unarmed_call_trace_walk<R>(
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        // SAFETY: the walk uses only the handle, not `tracing_session` directly.
+        metainterp: Some(unsafe { tracing_session.meta_mut().walker_ref() }),
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -8070,6 +8098,7 @@ fn call_entry_helper_does_not_latch_abort_blackhole() {
             raw_descrs: RawDescrPool::Global,
             is_authoritative_executor: true,
             trace_ctx: &mut tc,
+            metainterp: None,
             is_top_level: false,
             sub_jitcode_lookup: &lookup,
             entry_py_pc: EntryPyPc::Py(0),
@@ -8358,7 +8387,8 @@ fn loop_callee_portal_non_none_init_raises_without_aborting() {
     let pair = crate::state::ensure_trace_test_driver();
     let mut saved_runners: Vec<(usize, i64)> = Vec::new();
     {
-        let meta = pair.0.meta_interp_mut();
+        let mut tracing_session = pair.0.tracing_session();
+        let meta = tracing_session.meta_mut();
         let wired = meta.staticdata.with_jitdrivers_sd(|jds| {
             jds.iter().any(|jd| {
                 jd.num_greens() > 0 && jd.portal_runner_adr != 0 && jd.portal_calldescr.is_some()
@@ -8399,7 +8429,7 @@ fn loop_callee_portal_non_none_init_raises_without_aborting() {
                 return;
             }
             let pair = crate::state::ensure_trace_test_driver();
-            let meta = pair.0.meta_interp_mut();
+            let meta = pair.0.shared_meta();
             for (i, adr) in self.0.drain(..) {
                 meta.jitdriver_sd_mut(i, |jd| {
                     jd.portal_runner_adr = adr;
@@ -8409,7 +8439,7 @@ fn loop_callee_portal_non_none_init_raises_without_aborting() {
     }
     let _restore = RestorePortal(saved_runners);
     {
-        let meta = pair.0.meta_interp_mut();
+        let meta = pair.0.shared_meta();
         let expected = portal_returns_int as *const () as i64;
         let adrs: Vec<i64> = meta
             .staticdata
@@ -8446,6 +8476,8 @@ fn loop_callee_portal_non_none_init_raises_without_aborting() {
     let regs_i = Vec::new();
     let regs_f = Vec::new();
     let mut concrete_i = Vec::new();
+    let (driver, _) = crate::driver::driver_pair();
+    let mut tracing_session = driver.tracing_session();
     let mut wc = WalkContext {
         frame_state: WalkFrameState::new(WalkFrameStateData::default()),
         inline_callee_consts: None,
@@ -8459,6 +8491,8 @@ fn loop_callee_portal_non_none_init_raises_without_aborting() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        // SAFETY: the walk uses only the handle, not `tracing_session` directly.
+        metainterp: Some(unsafe { tracing_session.meta_mut().walker_ref() }),
         is_top_level: false,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -8560,7 +8594,8 @@ fn loop_callee_portal_none_init_records_the_none_check() {
     let pair = crate::state::ensure_trace_test_driver();
     let mut saved_runners: Vec<(usize, i64)> = Vec::new();
     {
-        let meta = pair.0.meta_interp_mut();
+        let mut tracing_session = pair.0.tracing_session();
+        let meta = tracing_session.meta_mut();
         let wired = meta.staticdata.with_jitdrivers_sd(|jds| {
             jds.iter().any(|jd| {
                 jd.num_greens() > 0 && jd.portal_runner_adr != 0 && jd.portal_calldescr.is_some()
@@ -8601,7 +8636,7 @@ fn loop_callee_portal_none_init_records_the_none_check() {
                 return;
             }
             let pair = crate::state::ensure_trace_test_driver();
-            let meta = pair.0.meta_interp_mut();
+            let meta = pair.0.shared_meta();
             for (i, adr) in self.0.drain(..) {
                 meta.jitdriver_sd_mut(i, |jd| {
                     jd.portal_runner_adr = adr;
@@ -8611,7 +8646,7 @@ fn loop_callee_portal_none_init_records_the_none_check() {
     }
     let _restore = RestorePortal(saved_runners);
     {
-        let meta = pair.0.meta_interp_mut();
+        let meta = pair.0.shared_meta();
         let expected = portal_returns_none as *const () as i64;
         let adrs: Vec<i64> = meta
             .staticdata
@@ -8648,6 +8683,8 @@ fn loop_callee_portal_none_init_records_the_none_check() {
     let regs_i = Vec::new();
     let regs_f = Vec::new();
     let mut concrete_i = Vec::new();
+    let (driver, _) = crate::driver::driver_pair();
+    let mut tracing_session = driver.tracing_session();
     let mut wc = WalkContext {
         frame_state: WalkFrameState::new(WalkFrameStateData::default()),
         inline_callee_consts: None,
@@ -8661,6 +8698,8 @@ fn loop_callee_portal_none_init_records_the_none_check() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        // SAFETY: the walk uses only the handle, not `tracing_session` directly.
+        metainterp: Some(unsafe { tracing_session.meta_mut().walker_ref() }),
         is_top_level: false,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -8768,7 +8807,8 @@ fn constructor_call_assembler_guard_snapshot_keeps_the_immediate_caller() {
     let pair = crate::state::ensure_trace_test_driver();
     let mut saved_runners: Vec<(usize, i64)> = Vec::new();
     {
-        let meta = pair.0.meta_interp_mut();
+        let mut tracing_session = pair.0.tracing_session();
+        let meta = tracing_session.meta_mut();
         let wired = meta.staticdata.with_jitdrivers_sd(|jds| {
             jds.iter().any(|jd| {
                 jd.num_greens() > 0 && jd.portal_runner_adr != 0 && jd.portal_calldescr.is_some()
@@ -8809,7 +8849,7 @@ fn constructor_call_assembler_guard_snapshot_keeps_the_immediate_caller() {
                 return;
             }
             let pair = crate::state::ensure_trace_test_driver();
-            let meta = pair.0.meta_interp_mut();
+            let meta = pair.0.shared_meta();
             for (i, adr) in self.0.drain(..) {
                 meta.jitdriver_sd_mut(i, |jd| {
                     jd.portal_runner_adr = adr;
@@ -8848,6 +8888,8 @@ fn constructor_call_assembler_guard_snapshot_keeps_the_immediate_caller() {
     let regs_i = Vec::new();
     let regs_f = Vec::new();
     let mut concrete_i = Vec::new();
+    let (driver, _) = crate::driver::driver_pair();
+    let mut tracing_session = driver.tracing_session();
     let mut wc = WalkContext {
         frame_state: WalkFrameState::new(WalkFrameStateData::default()),
         inline_callee_consts: None,
@@ -8861,6 +8903,8 @@ fn constructor_call_assembler_guard_snapshot_keeps_the_immediate_caller() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        // SAFETY: the walk uses only the handle, not `tracing_session` directly.
+        metainterp: Some(unsafe { tracing_session.meta_mut().walker_ref() }),
         is_top_level: false,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -9544,6 +9588,7 @@ fn over_limit_portal_subraise_must_not_compile_finish() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -9600,6 +9645,7 @@ fn over_limit_portal_subraise_must_not_compile_finish() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -9652,6 +9698,7 @@ fn portal_finish_seam_judges_plain_length() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -9739,6 +9786,7 @@ fn read_ref_reg_concrete_returns_slot_matching_symbolic_read() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -10073,6 +10121,7 @@ fn getfield_vable_with_none_obj_surfaces_vable_box_not_seeded() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -10127,6 +10176,7 @@ fn setfield_vable_with_none_obj_surfaces_vable_box_not_seeded() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -10197,6 +10247,7 @@ fn array_vable_handlers_with_none_obj_surface_vable_box_not_seeded() {
             concrete_registers_i: &mut [],
             descr_refs: &descr_pool,
             trace_ctx: &mut tc,
+            metainterp: None,
             is_top_level: true,
             sub_jitcode_lookup: &no_sub_jitcodes,
             entry_py_pc: EntryPyPc::Py(0),
@@ -10291,6 +10342,7 @@ fn array_vable_handlers_with_unpinned_index_surface_index_not_concrete() {
             concrete_registers_i: &mut [],
             descr_refs: &descr_pool,
             trace_ctx: &mut tc,
+            metainterp: None,
             is_top_level: true,
             sub_jitcode_lookup: &no_sub_jitcodes,
             entry_py_pc: EntryPyPc::Py(0),
@@ -10423,6 +10475,7 @@ fn a_nonstandard_vable_array_access_does_not_promote_the_index() {
             raw_descrs: RawDescrPool::PerFn(&raw_pool),
             is_authoritative_executor: false,
             trace_ctx: &mut tc,
+            metainterp: None,
             is_top_level: true,
             sub_jitcode_lookup: &no_sub_jitcodes,
             entry_py_pc: EntryPyPc::Py(0),
@@ -10588,6 +10641,7 @@ fn setarrayitem_vable_r_unreconstructable(own_frame: bool) {
         raw_descrs: RawDescrPool::PerFn(&raw_pool),
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -10716,6 +10770,7 @@ fn setarrayitem_vable_r_nonstandard_records_unreconstructable_store() {
         raw_descrs: RawDescrPool::PerFn(&raw_pool),
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -10845,6 +10900,7 @@ fn setfield_vable_i_standard_refuses_unreconstructable_before_store() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -10913,6 +10969,7 @@ fn setfield_vable_i_nonstandard_records_unreconstructable_store() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -11156,6 +11213,7 @@ fn read_retired_callee_local(
         raw_descrs: RawDescrPool::PerFn(&raw_pool),
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -11504,6 +11562,7 @@ fn drive_int_add_jump_if_ovf(
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -11701,6 +11760,7 @@ fn drive_alloc_with_descr(
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -11997,6 +12057,7 @@ fn with_hint_walk_context<R>(
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -12046,6 +12107,7 @@ fn with_authoritative_hint_walk<R>(
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -13511,6 +13573,7 @@ fn switch_id_jumps_to_target_or_falls_through() {
             raw_descrs: RawDescrPool::Global,
             is_authoritative_executor: false,
             trace_ctx: &mut tc,
+            metainterp: None,
             is_top_level: true,
             sub_jitcode_lookup: &no_sub_jitcodes,
             entry_py_pc: EntryPyPc::Py(0),
@@ -13567,6 +13630,7 @@ fn switch_id_requires_concrete_int_value() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -13631,6 +13695,7 @@ fn goto_if_not_truthy_records_guard_true_and_falls_through() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -13687,6 +13752,7 @@ fn goto_if_not_falsy_records_guard_false_and_jumps() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -13742,6 +13808,7 @@ fn goto_if_not_requires_concrete_int_value() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -18125,6 +18192,7 @@ fn zip_root_call_result_numbers_a_helper_section() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Jit(call_pc),
@@ -19465,6 +19533,7 @@ fn inline_call_recursion_writes_subreturn_into_caller_dst_register() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &lookup,
         entry_py_pc: EntryPyPc::Py(0),
@@ -19584,7 +19653,7 @@ fn sub_walk_ref_args_are_stamped_before_bank_allocation() {
     let mut frame = majit_metainterp::MIFrame::new(std::sync::Arc::new(builder.finish()), 0);
     frame.ref_regs[0] = Some(arg);
     frame.pushed_box = Some(extra);
-    meta.framestack = majit_metainterp::MIFrameStack::new(frame);
+    *meta.framestack.get_mut() = majit_metainterp::MIFrameStack::new(frame);
     meta.walk_active_trace_refs(|slot| {
         if slot.0 == OLD {
             slot.0 = NEW;
@@ -19633,6 +19702,7 @@ fn sub_walk_ref_args_are_stamped_before_bank_allocation() {
             raw_descrs: RawDescrPool::Global,
             is_authoritative_executor: false,
             trace_ctx: tc,
+            metainterp: None,
             is_top_level: true,
             sub_jitcode_lookup: &no_sub_jitcodes,
             entry_py_pc: EntryPyPc::Py(0),
@@ -19747,6 +19817,7 @@ fn inline_call_subwalk_uses_heap_frames_past_the_old_host_stack_cap() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut trace_ctx,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &lookup,
         entry_py_pc: EntryPyPc::Py(0),
@@ -19899,6 +19970,7 @@ fn inline_call_r_i_writes_int_subreturn_into_caller_int_bank() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &lookup,
         entry_py_pc: EntryPyPc::Py(0),
@@ -20082,6 +20154,7 @@ fn inline_call_r_i_refuses_ref_subreturn() {
         raw_descrs: RawDescrPool::PerFn(&raw_pool),
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &lookup,
         entry_py_pc: EntryPyPc::Py(0),
@@ -20187,6 +20260,7 @@ fn inline_call_ir_r_populates_callee_int_and_ref_banks() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &lookup,
         entry_py_pc: EntryPyPc::Py(0),
@@ -20295,6 +20369,7 @@ fn compare_tag_inline_call_records_no_binary_exception_guard() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &lookup,
         entry_py_pc: EntryPyPc::Py(0),
@@ -20415,6 +20490,7 @@ fn inline_call_irf_r_populates_all_three_kind_banks() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &lookup,
         entry_py_pc: EntryPyPc::Py(0),
@@ -20515,6 +20591,7 @@ fn inline_call_ir_int_arity_overflow_surfaces_typed_error() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &lookup,
         entry_py_pc: EntryPyPc::Py(0),
@@ -20610,6 +20687,7 @@ fn inline_call_recursion_propagates_subraise_from_callee() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &lookup,
         entry_py_pc: EntryPyPc::Py(0),
@@ -20684,6 +20762,7 @@ fn inline_call_with_unresolvable_descr_surfaces_typed_error() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -20739,6 +20818,7 @@ fn inline_call_with_missing_sub_jitcode_lookup_surfaces_typed_error() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -20790,6 +20870,7 @@ fn step_through_live_opcode_advances_by_offset_size() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -20850,6 +20931,7 @@ fn step_through_ref_return_records_finish_with_descr_and_correct_arg() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -20908,6 +20990,7 @@ fn ref_return_with_out_of_range_register_surfaces_typed_error() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -20967,6 +21050,7 @@ fn raise_with_unwritten_register_surfaces_register_read_unbound() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -21027,6 +21111,7 @@ fn step_through_int_return_records_finish_with_int_descr() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -21111,6 +21196,7 @@ fn step_through_int_return_subwalk_surfaces_subreturn_some() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: false,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -21177,6 +21263,7 @@ fn step_through_void_return_stashes_void_finish_payload() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -21243,6 +21330,7 @@ fn step_through_void_return_subwalk_surfaces_subreturn_none() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: false,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -21303,6 +21391,7 @@ fn raise_with_out_of_range_register_surfaces_typed_error() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -21360,6 +21449,7 @@ fn step_through_goto_jumps_to_label_target() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -21417,6 +21507,7 @@ fn step_through_goto_handles_high_byte_of_label() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -21529,6 +21620,7 @@ fn step_through_catch_exception_with_active_exception_surfaces_typed_error() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -21581,6 +21673,7 @@ fn step_through_catch_exception_advances_past_label_operand() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -21647,6 +21740,7 @@ fn step_through_raise_records_outermost_finish_and_terminates() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -21723,6 +21817,7 @@ fn top_level_raise_settles_the_vable_token() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -21853,6 +21948,7 @@ fn raise_r_emits_guard_class_when_concrete_exc_pinned_in_shadow() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -21957,6 +22053,7 @@ fn step_through_reraise_at_top_level_records_outermost_finish() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -22032,6 +22129,7 @@ fn step_through_reraise_without_last_exc_value_surfaces_typed_error() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -22084,6 +22182,7 @@ fn raise_at_top_level_populates_last_exc_value_before_finish() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -22202,6 +22301,7 @@ fn inline_call_subraise_jumps_to_caller_catch_exception_target() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &lookup,
         entry_py_pc: EntryPyPc::Py(0),
@@ -22321,6 +22421,7 @@ fn inline_call_subraise_without_caller_catch_bubbles_up_in_subwalk() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         // Sub-walk frame: bubble-up behaviour, no FINISH conversion.
         is_top_level: false,
         sub_jitcode_lookup: &lookup,
@@ -22389,6 +22490,7 @@ fn step_through_int_copy_advances_past_operand_bytes() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -22453,6 +22555,7 @@ fn int_copy_writes_src_value_into_dst_register() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -22510,6 +22613,7 @@ fn int_copy_with_out_of_range_dst_register_surfaces_typed_error() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -22564,6 +22668,7 @@ fn int_copy_with_out_of_range_src_register_surfaces_typed_error() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -22638,6 +22743,7 @@ fn step_through_ref_copy_advances_past_operand_bytes() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -22700,6 +22806,7 @@ fn ref_copy_writes_src_value_into_dst_register() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -22755,6 +22862,7 @@ fn ref_copy_with_out_of_range_dst_register_surfaces_typed_error() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -22807,6 +22915,7 @@ fn ref_copy_with_out_of_range_src_register_surfaces_typed_error() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -22870,6 +22979,7 @@ fn ref_copy_of_unbound_register_leaves_dest_unbound() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -22950,6 +23060,7 @@ fn drive_int_binop(opname: &str, expected_opcode: majit_ir::OpCode) {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -23077,6 +23188,7 @@ fn uint_lt_stamps_result_from_int_register_shadow() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -23168,6 +23280,7 @@ fn drive_int_between(
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -23305,6 +23418,7 @@ fn drive_float_binop(opname: &str, expected_opcode: majit_ir::OpCode) {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -23389,6 +23503,7 @@ fn drive_float_unop(opname: &str, expected_opcode: majit_ir::OpCode) {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -23464,6 +23579,7 @@ fn drive_int_unop(opname: &str, expected_opcode: majit_ir::OpCode) {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -23583,6 +23699,7 @@ fn drive_ptr_compare(opname: &str, expected_opcode: majit_ir::OpCode) {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -23751,6 +23868,7 @@ fn run_float_step(
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -23951,6 +24069,7 @@ fn float_add_with_out_of_range_src_register_surfaces_typed_error() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -24004,6 +24123,7 @@ fn int_add_with_out_of_range_src_register_surfaces_typed_error() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -24059,6 +24179,7 @@ fn int_add_with_out_of_range_dst_register_surfaces_typed_error() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -24115,6 +24236,7 @@ fn unsupported_opname_surfaces_typed_error() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -24164,6 +24286,7 @@ fn new_array_id_records_new_array() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -24488,6 +24611,7 @@ fn ptr_nonzero_records_ptrne_with_box_and_null() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -24743,6 +24867,7 @@ fn abort_result_r_stops_the_walk() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -24808,6 +24933,7 @@ fn ref_guard_value_records_guardvalue_with_concrete_constant() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -24885,6 +25011,7 @@ fn walker_implement_guard_value_mints_const_ref_for_a_ref_box() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -24948,6 +25075,7 @@ fn walker_implement_guard_value_mints_const_ref_for_a_null_ref_box() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -25014,6 +25142,7 @@ fn ref_guard_value_records_guardvalue_for_a_null_ref() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -25099,6 +25228,7 @@ fn int_guard_value_records_guardvalue_with_concrete_constant() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -25185,6 +25315,7 @@ fn ref_guard_value_on_const_records_nothing() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -25281,6 +25412,7 @@ fn step_through_residual_call_r_r_records_callr_with_descr_and_args() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -25462,6 +25594,7 @@ fn run_symbolic_box_str_dispatch(
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: false,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -25625,6 +25758,7 @@ fn residual_call_r_r_with_elidable_cannot_raise_records_callpurer_no_guard() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -25803,6 +25937,7 @@ fn elidable_or_memoryerror_call_executes_and_stamps_its_result() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -25881,6 +26016,7 @@ fn run_elidable_can_raise_residual(
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -25993,6 +26129,7 @@ fn constant_conditional_call_value_owes_no_exception_guard() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -26057,6 +26194,7 @@ fn authoritative_walker_executes_may_force_call_and_stamps_result() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -26109,6 +26247,7 @@ fn non_authoritative_walker_does_not_execute_may_force_call() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -26181,6 +26320,7 @@ fn authoritative_walker_transcribes_may_force_raise_to_last_exc() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -26297,6 +26437,7 @@ fn may_force_with_active_vable_executes_and_clears_token() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -26389,6 +26530,7 @@ fn may_force_vable_escape_surfaces_typed_abort() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -26509,6 +26651,7 @@ fn release_gil_forcing_stores_precede_call() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -26620,6 +26763,7 @@ fn drive_residual_call_ir_i(
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -26758,6 +26902,7 @@ fn with_call_pure_walk<R>(
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -26963,6 +27108,7 @@ fn run_not_in_trace(
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -27092,6 +27238,7 @@ fn jit_force_virtual_without_vinfo_falls_through() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -27150,6 +27297,7 @@ fn jit_force_virtual_identity_returns_standard_box() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -27203,6 +27351,7 @@ fn jit_force_virtual_wrong_arity_fails_loud() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -27275,6 +27424,7 @@ fn jit_force_virtual_missing_standard_box_fails_loud() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -27355,6 +27505,7 @@ fn jit_force_virtual_known_nonstandard_records_no_ptr_eq() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -27423,6 +27574,7 @@ fn jit_force_virtual_const_null_falls_through_to_residual() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -27491,6 +27643,7 @@ fn jit_force_virtual_live_null_does_not_fold_to_const_null() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -27590,6 +27743,7 @@ fn wrapper_args_item_pointers_declines_unknown_null() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -27659,6 +27813,7 @@ fn residual_call_r_r_with_elidable_can_raise_records_callpurer_plus_guard() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -27882,6 +28037,7 @@ fn walker_record_guard_exception_last_exc_is_guard_op_when_class_is_not_const() 
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -27961,6 +28117,7 @@ fn residual_call_refused_up_front_may_force_inside_transparent_helper() {
             raw_descrs: RawDescrPool::Global,
             is_authoritative_executor: true,
             trace_ctx: &mut tc,
+            metainterp: None,
             is_top_level: true,
             sub_jitcode_lookup: &no_sub_jitcodes,
             entry_py_pc: EntryPyPc::Py(0),
@@ -28046,6 +28203,7 @@ fn residual_call_refused_up_front_may_force_red_funcbox_inside_transparent_helpe
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -28144,6 +28302,7 @@ fn residual_call_refused_up_front_may_force_inside_numbered_helper_records() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -28210,6 +28369,7 @@ fn residual_call_r_r_with_cannot_raise_records_callr_no_guard() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -28286,6 +28446,7 @@ fn residual_call_r_r_can_raise_writes_dst_before_guard_no_exception() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -28366,6 +28527,7 @@ fn residual_call_ir_r_can_raise_writes_dst_before_guard_no_exception() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -28453,6 +28615,7 @@ fn residual_call_r_i_raising_writes_dst_before_guard_exception() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -28544,6 +28707,7 @@ fn residual_call_r_r_with_out_of_range_dst_register_surfaces_typed_error() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -28601,6 +28765,7 @@ fn residual_call_r_r_with_descr_index_out_of_range_surfaces_typed_error() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -28696,6 +28861,7 @@ fn step_through_residual_call_r_i_records_calli_with_int_dst_writeback() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -28796,6 +28962,7 @@ fn residual_call_r_i_with_elidable_cannot_raise_records_callpurei_no_guard() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -28898,6 +29065,7 @@ fn step_through_residual_call_ir_r_records_callr_with_int_and_ref_args() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -29038,6 +29206,7 @@ fn residual_call_ir_r_permutes_argboxes_per_arg_types_abi() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -29108,6 +29277,7 @@ fn residual_call_descr_not_call_descr_surfaces_typed_error() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -29164,6 +29334,7 @@ fn residual_call_r_r_with_out_of_range_arg_register_surfaces_typed_error() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -29244,6 +29415,7 @@ fn walk_return_value_helper_terminates_at_first_ref_return() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &production_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -29353,6 +29525,7 @@ fn walk_pop_top_helper_terminates_with_recorded_ops() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &production_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -29475,6 +29648,7 @@ fn helper_descent_runs_the_limit_check_at_frame_entry() {
             raw_descrs: RawDescrPool::Global,
             is_authoritative_executor: false,
             trace_ctx: &mut tc,
+            metainterp: None,
             is_top_level: true,
             sub_jitcode_lookup: &lookup,
             entry_py_pc: EntryPyPc::Py(0),
@@ -29612,6 +29786,7 @@ fn helper_void_return_already_over_budget_aborts_at_frame_entry() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &lookup,
         entry_py_pc: EntryPyPc::Py(0),
@@ -29704,6 +29879,7 @@ fn helper_ordinary_steps_that_cross_the_limit_still_finishframe() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: false,
         sub_jitcode_lookup: &lookup,
         entry_py_pc: EntryPyPc::Py(0),
@@ -29798,6 +29974,7 @@ fn helper_that_crosses_trace_limit_with_effects_does_not_abort_without_a_latch()
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &lookup,
         entry_py_pc: EntryPyPc::Py(0),
@@ -29882,6 +30059,7 @@ fn authoritative_crossing_helper_without_a_latch_keeps_recording() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &lookup,
         entry_py_pc: EntryPyPc::Py(0),
@@ -29996,6 +30174,7 @@ fn crossed_helper_still_executes_a_nested_helper_after_the_limit() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &lookup,
         entry_py_pc: EntryPyPc::Py(0),
@@ -30085,6 +30264,7 @@ fn authoritative_crossing_helper_with_enclosing_effects_keeps_recording() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &lookup,
         entry_py_pc: EntryPyPc::Py(0),
@@ -30188,6 +30368,7 @@ fn python_walk_notes_root_when_a_helper_crosses_the_limit() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &lookup,
         entry_py_pc: EntryPyPc::Py(0),
@@ -30327,6 +30508,7 @@ fn nested_helper_trace_too_long_does_not_replay_the_parent_call() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &lookup,
         entry_py_pc: EntryPyPc::Py(0),
@@ -30470,6 +30652,7 @@ fn helper_dest_write_delivers_the_result_before_the_limit_check() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &lookup,
         entry_py_pc: EntryPyPc::Py(0),
@@ -30648,6 +30831,7 @@ fn helper_caught_subraise_checks_the_limit_at_handler_entry() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &lookup,
         entry_py_pc: EntryPyPc::Py(0),
@@ -30805,6 +30989,7 @@ fn inline_call_nested_abort_residualizes_without_replay() {
         raw_descrs: RawDescrPool::PerFn(&raw_pool),
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &lookup,
         entry_py_pc: EntryPyPc::Py(0),
@@ -30936,6 +31121,7 @@ fn inline_call_nested_int_return_dest_writes_helper_box() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &lookup,
         entry_py_pc: EntryPyPc::Py(0),
@@ -31105,6 +31291,7 @@ fn dest_write_residual_subraise_jumps_to_caller_catch_exception() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &lookup,
         entry_py_pc: EntryPyPc::Py(0),
@@ -31309,6 +31496,7 @@ fn dest_write_published_null_raise_searches_caller_catch_exception() {
             raw_descrs: RawDescrPool::Global,
             is_authoritative_executor: true,
             trace_ctx: &mut tc,
+            metainterp: None,
             is_top_level: true,
             sub_jitcode_lookup: &lookup,
             entry_py_pc: EntryPyPc::Py(0),
@@ -31476,6 +31664,7 @@ fn dest_write_void_residual_subreturn_continues_at_next_pc() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &lookup,
         entry_py_pc: EntryPyPc::Py(0),
@@ -31626,6 +31815,7 @@ fn dest_write_void_perform_call_continues_at_next_pc() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &lookup,
         entry_py_pc: EntryPyPc::Py(0),
@@ -31775,6 +31965,7 @@ fn dest_write_recursive_call_subreturn_continues_at_next_pc() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &lookup,
         entry_py_pc: EntryPyPc::Py(0),
@@ -31928,6 +32119,7 @@ fn dest_write_isinstance_converted_continues_at_next_pc() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &lookup,
         entry_py_pc: EntryPyPc::Py(0),
@@ -32081,6 +32273,7 @@ fn dest_write_makespecialisedtuple2_continues_at_next_pc() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &lookup,
         entry_py_pc: EntryPyPc::Py(0),
@@ -32256,6 +32449,7 @@ fn dest_write_void_list_append_consume_applies_once_and_continues_at_next_pc() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &lookup,
         entry_py_pc: EntryPyPc::Py(0),
@@ -32438,6 +32632,7 @@ fn dest_write_list_append_decline_after_effect_ends_walk() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &lookup,
         entry_py_pc: EntryPyPc::Py(0),
@@ -32510,6 +32705,7 @@ fn complex_member_candidate_does_not_consume_a_frame_getter_decline_token() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &lookup,
         entry_py_pc: EntryPyPc::Py(0),
@@ -32652,6 +32848,7 @@ fn dest_write_residual_control_outcome_is_not_a_decline() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &lookup,
         entry_py_pc: EntryPyPc::Py(0),
@@ -32810,6 +33007,7 @@ fn dest_write_sync_helper_subraise_is_finishframe_exception() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &lookup,
         entry_py_pc: EntryPyPc::Jit(call_pc),
@@ -32919,6 +33117,7 @@ fn helper_ordinary_residual_does_not_check_the_limit_at_that_call() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: false,
         sub_jitcode_lookup: &lookup,
         entry_py_pc: EntryPyPc::Py(0),
@@ -33040,6 +33239,7 @@ fn helper_no_driver_inline_call_checks_after_dest_write() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: false,
         sub_jitcode_lookup: &lookup,
         entry_py_pc: EntryPyPc::Py(0),
@@ -33221,6 +33421,7 @@ fn helper_no_driver_builtin_wrapper_checks_after_dest_write() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: false,
         sub_jitcode_lookup: &|_| None,
         entry_py_pc: EntryPyPc::Py(0),
@@ -33387,6 +33588,7 @@ fn gateway_args_block(name: &str, item_concrete: ConcreteValue) -> Option<usize>
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: false,
         sub_jitcode_lookup: &|_| None,
         entry_py_pc: EntryPyPc::Py(0),
@@ -33577,6 +33779,7 @@ fn helper_no_driver_boxed_out_checks_after_caller_dest_write() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: false,
         sub_jitcode_lookup: &|_| None,
         entry_py_pc: EntryPyPc::Py(0),
@@ -33704,6 +33907,7 @@ fn helper_no_driver_orthodox_helper_boxed_checks_after_finishframe() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: false,
         sub_jitcode_lookup: &|_| None,
         entry_py_pc: EntryPyPc::Py(0),
@@ -33822,6 +34026,7 @@ fn helper_residualized_inline_call_does_not_check_the_limit() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: false,
         sub_jitcode_lookup: &lookup,
         entry_py_pc: EntryPyPc::Py(0),
@@ -33987,6 +34192,7 @@ fn helper_residual_replay_checks_the_limit_after_the_child_returns() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &{ move |_idx: usize| None },
         entry_py_pc: EntryPyPc::Py(0),
@@ -34238,6 +34444,7 @@ fn probe_nested_helper_later_abort(
         raw_descrs: RawDescrPool::PerFn(&raw_pool),
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &lookup,
         entry_py_pc: EntryPyPc::Py(0),
@@ -34365,6 +34572,7 @@ fn keep_residual_preamble_survives_nested_child_err() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &lookup,
         entry_py_pc: EntryPyPc::Py(0),
@@ -34610,6 +34818,7 @@ fn helper_jitcode_fills_a_trace_too_long_miframe() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &lookup,
         entry_py_pc: EntryPyPc::Py(0),
@@ -34664,6 +34873,7 @@ fn abort_fill_hands_off_raw_ref_words_without_interning() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -34794,6 +35004,7 @@ fn helper_residual_effect_without_live_after_does_not_infer_next_pc() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: false,
         sub_jitcode_lookup: &lookup,
         entry_py_pc: EntryPyPc::Py(0),
@@ -34955,6 +35166,7 @@ fn effectful_helper_abort_does_not_latch_enclosing_call_start() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &lookup,
         entry_py_pc: EntryPyPc::Py(0),
@@ -35095,6 +35307,7 @@ fn residual_call_refused_up_front_probe_at(
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -35389,6 +35602,7 @@ fn residual_call_refused_up_front_numbered(
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -35710,6 +35924,7 @@ fn numbered_helper_after_residual_guard_numbers_complete_python_chain() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -35793,6 +36008,7 @@ fn a_binder_guard_numbers_the_funcrun_level_between_the_caller_and_the_binder() 
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -35973,6 +36189,7 @@ fn operator_tail_preflight_ignores_its_pending_post_call_live_destination() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -36052,6 +36269,7 @@ fn operator_tail_preflight_ignores_its_pending_post_call_live_destination() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: &mut tc01,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -36542,6 +36760,7 @@ fn with_carrier_abort_ctx<R>(
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: false,
         sub_jitcode_lookup: &lookup,
         entry_py_pc: EntryPyPc::Py(0),
@@ -36691,6 +36910,7 @@ fn carrier_abort_tail_publishes_shadow_when_a_helper_image_is_latched() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: false,
         sub_jitcode_lookup: &lookup,
         entry_py_pc: EntryPyPc::Py(0),
@@ -37060,6 +37280,7 @@ fn carrier_abort_tail_declines_a_clean_rewind_refuse() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: false,
         sub_jitcode_lookup: &lookup,
         entry_py_pc: EntryPyPc::Py(0),
@@ -37132,6 +37353,7 @@ fn nested_binop_rewind_refuse_stays_on_the_outermost_entry() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: false,
         sub_jitcode_lookup: &lookup,
         entry_py_pc: EntryPyPc::Py(0),
@@ -37219,6 +37441,7 @@ fn nested_binop_rewind_refuse_does_not_claim_the_abort_coordinate() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: false,
         sub_jitcode_lookup: &lookup,
         entry_py_pc: EntryPyPc::Py(0),
@@ -37370,6 +37593,7 @@ fn inline_call_with_more_args_than_callee_regs_surfaces_arity_mismatch() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &lookup,
         entry_py_pc: EntryPyPc::Py(0),
@@ -37473,6 +37697,7 @@ fn inline_call_r_v_accepts_void_returning_callee() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &lookup,
         entry_py_pc: EntryPyPc::Py(0),
@@ -37555,6 +37780,7 @@ fn inline_call_r_v_rejects_non_void_returning_callee() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &lookup,
         entry_py_pc: EntryPyPc::Py(0),
@@ -37638,6 +37864,7 @@ fn inline_call_ir_v_accepts_void_returning_callee() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &lookup,
         entry_py_pc: EntryPyPc::Py(0),
@@ -37719,6 +37946,7 @@ fn inline_call_ir_v_rejects_non_void_returning_callee() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &lookup,
         entry_py_pc: EntryPyPc::Py(0),
@@ -37807,6 +38035,7 @@ fn inline_call_irf_v_accepts_void_returning_callee() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &lookup,
         entry_py_pc: EntryPyPc::Py(0),
@@ -37893,6 +38122,7 @@ fn inline_call_irf_v_rejects_non_void_returning_callee() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &lookup,
         entry_py_pc: EntryPyPc::Py(0),
@@ -37984,6 +38214,7 @@ fn step_getfield_gc_r(
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: !inline_subwalk,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -38031,6 +38262,7 @@ fn step_getfield_gc_i(
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: !inline_subwalk,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -38085,6 +38317,7 @@ fn getfield_gc_i_cache_miss_records_op_and_writes_dst() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -38173,6 +38406,7 @@ fn getfield_gc_i_cache_hit_returns_cached_box_without_recording() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -38238,6 +38472,7 @@ fn getfield_gc_i_heapcache_hit_serves_no_concrete_receiver() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -38291,6 +38526,7 @@ fn getfield_gc_i_no_concrete_miss_declines_without_deref() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -38354,6 +38590,7 @@ fn getfield_gc_r_cache_miss_records_op_and_writes_ref_dst() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -38561,6 +38798,7 @@ fn getfield_gc_with_out_of_range_obj_register_surfaces_typed_error() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -38632,6 +38870,7 @@ fn getfield_vable_i_routes_through_metainterp_and_writes_dst() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -38718,6 +38957,7 @@ fn setfield_vable_i_routes_through_metainterp_records_setfield_gc_fallback() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -38799,6 +39039,7 @@ fn setfield_gc_i_redundant_write_skips_recording() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -38858,6 +39099,7 @@ fn setfield_gc_i_fresh_write_records_op_and_caches_value() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -38943,6 +39185,7 @@ fn setfield_gc_r_records_setfieldgc_with_ref_valuebox() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -39011,6 +39254,7 @@ fn getarrayitem_gc_r_cache_miss_records_op_and_writes_dst() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -39152,6 +39396,7 @@ fn getarrayitem_gc_pure_const_operands_fold_without_recording_or_counting() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -39232,6 +39477,7 @@ fn getarrayitem_gc_headerless_const_index_stamps_the_byte() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -39289,6 +39535,7 @@ fn getarrayitem_gc_headerless_const_index_stamps_the_byte() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -39351,6 +39598,7 @@ fn getinteriorfield_gc_i_cache_miss_records_op_and_writes_dst() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -39433,6 +39681,7 @@ fn getinteriorfield_gc_i_immortal_array_stamps_the_byte() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -39492,6 +39741,7 @@ fn getinteriorfield_gc_i_immortal_array_stamps_the_byte() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -39572,6 +39822,7 @@ fn setinteriorfield_gc_via_heapcache_fbw_journal_rollback_restores_f_valid() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -39652,6 +39903,7 @@ fn getarrayitem_gc_r_cache_hit_returns_cached_box() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -39718,6 +39970,7 @@ fn getarrayitem_gc_r_heapcache_hit_serves_no_concrete_array() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -39777,6 +40030,7 @@ fn setarrayitem_gc_r_records_setarrayitemgc_with_three_args() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -39870,6 +40124,7 @@ fn dispatch_via_miframe_runs_ref_return_through_real_miframe_state() {
     let session = std::cell::RefCell::new(WalkSession::default());
     let (outcome, end_pc) = dispatch_via_miframe(
         unsafe { &mut *miframe.ctx },
+        None,
         unsafe { &mut *miframe.sym },
         miframe.orgpc,
         &session,
@@ -39955,6 +40210,7 @@ fn dispatch_via_miframe_mirrors_last_exc_value_back_into_sym() {
     let session = std::cell::RefCell::new(WalkSession::default());
     let (outcome, _) = dispatch_via_miframe(
         unsafe { &mut *miframe.ctx },
+        None,
         unsafe { &mut *miframe.sym },
         miframe.orgpc,
         &session,
@@ -40041,6 +40297,7 @@ fn dispatch_via_miframe_leaves_class_of_last_exc_is_const_unchanged_when_no_rais
     let session = std::cell::RefCell::new(WalkSession::default());
     let _ = dispatch_via_miframe(
         unsafe { &mut *miframe.ctx },
+        None,
         unsafe { &mut *miframe.sym },
         miframe.orgpc,
         &session,
@@ -40098,6 +40355,7 @@ fn walk_undecodable_byte_surfaces_typed_error() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -40202,6 +40460,7 @@ fn jit_merge_point_first_visit_continues_then_closes_loop() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -40297,6 +40556,7 @@ fn jit_merge_point_empty_history_stays_inert_when_compiled_targets_exist() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -40400,6 +40660,7 @@ fn jit_merge_point_continue_puts_back_same_as_reds() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -40475,6 +40736,7 @@ fn jit_merge_point_consumes_prepared_bridge_exception_resume() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -40852,6 +41114,7 @@ fn jit_merge_point_inlined_first_visit_continues_before_loop_header() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: false,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -40935,6 +41198,7 @@ fn jit_merge_point_nested_except_handler_continues_after_resume_at_position_cons
             raw_descrs: RawDescrPool::Global,
             is_authoritative_executor: false,
             trace_ctx: &mut tc,
+            metainterp: None,
             is_top_level: true,
             sub_jitcode_lookup: &no_sub_jitcodes,
             entry_py_pc: EntryPyPc::Py(0),
@@ -41008,6 +41272,7 @@ fn jit_merge_point_nested_except_handler_continues_after_resume_at_position_cons
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: false,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -41068,6 +41333,8 @@ fn jit_merge_point_nested_helper_stamped_surfaces_call_assembler() {
     let mut mode = test_fbw_mode();
     mode.transparent_helper_subwalk = true;
     mode.transparent_helper_jitcode_index = Some(0);
+    let (driver, _) = crate::driver::driver_pair();
+    let mut tracing_session = driver.tracing_session();
     let mut wc = WalkContext {
         frame_state: WalkFrameState::new(WalkFrameStateData {
             callee_shadow: None,
@@ -41086,6 +41353,8 @@ fn jit_merge_point_nested_helper_stamped_surfaces_call_assembler() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        // SAFETY: the walk uses only the handle, not `tracing_session` directly.
+        metainterp: Some(unsafe { tracing_session.meta_mut().walker_ref() }),
         is_top_level: false,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -41310,12 +41579,22 @@ fn inlined_should_unroll_one_iteration_follows_once_then_cuts() {
     let pair = crate::state::ensure_trace_test_driver();
     let jitcode = std::sync::Arc::new(majit_metainterp::JitCodeBuilder::default().finish());
     {
-        let meta = pair.0.meta_interp_mut();
-        meta.framestack.frames.clear();
+        let mut tracing_session = pair.0.tracing_session();
+        let meta = tracing_session.meta_mut();
+        meta.framestack.get_mut().frames.clear();
         meta.framestack
+            .get_mut()
             .push(majit_metainterp::MIFrame::new(jitcode, 0));
-        meta.portal_call_depth = 0;
-        assert_eq!(meta.framestack.frames.last().unwrap().unroll_iterations, 1);
+        meta.portal_call_depth.set(0);
+        assert_eq!(
+            meta.framestack
+                .get_mut()
+                .frames
+                .last()
+                .unwrap()
+                .unroll_iterations,
+            1
+        );
     }
 
     assert!(
@@ -41323,13 +41602,19 @@ fn inlined_should_unroll_one_iteration_follows_once_then_cuts() {
         "depth 0 never consumes"
     );
     {
-        let meta = pair.0.meta_interp_mut();
+        let mut tracing_session = pair.0.tracing_session();
+        let meta = tracing_session.meta_mut();
         assert_eq!(
-            meta.framestack.frames.last().unwrap().unroll_iterations,
+            meta.framestack
+                .get_mut()
+                .frames
+                .last()
+                .unwrap()
+                .unroll_iterations,
             1,
             "depth 0 must leave MIFrame.unroll_iterations"
         );
-        meta.portal_call_depth = 1;
+        meta.portal_call_depth.set(1);
     }
 
     assert!(
@@ -41337,9 +41622,14 @@ fn inlined_should_unroll_one_iteration_follows_once_then_cuts() {
         "plain function cuts immediately"
     );
     {
-        let meta = pair.0.meta_interp_mut();
+        let meta = pair.0.read_attempt();
         assert_eq!(
-            meta.framestack.frames.last().unwrap().unroll_iterations,
+            meta.framestack
+                .borrow()
+                .frames
+                .last()
+                .unwrap()
+                .unroll_iterations,
             1,
             "plain function must not consume unroll_iterations"
         );
@@ -41350,18 +41640,35 @@ fn inlined_should_unroll_one_iteration_follows_once_then_cuts() {
         "generator at portal_call_depth > 0 follows once"
     );
     {
-        let meta = pair.0.meta_interp_mut();
-        assert_eq!(meta.framestack.frames.last().unwrap().unroll_iterations, 0);
+        let meta = pair.0.read_attempt();
+        assert_eq!(
+            meta.framestack
+                .borrow()
+                .frames
+                .last()
+                .unwrap()
+                .unroll_iterations,
+            0
+        );
     }
     assert!(
         !inlined_should_unroll_one_iteration(&generator),
         "second generator crossing cuts"
     );
     {
-        let meta = pair.0.meta_interp_mut();
-        assert_eq!(meta.framestack.frames.last().unwrap().unroll_iterations, 0);
-        meta.portal_call_depth = 0;
-        meta.framestack.frames.clear();
+        let mut tracing_session = pair.0.tracing_session();
+        let meta = tracing_session.meta_mut();
+        assert_eq!(
+            meta.framestack
+                .get_mut()
+                .frames
+                .last()
+                .unwrap()
+                .unroll_iterations,
+            0
+        );
+        meta.portal_call_depth.set(0);
+        meta.framestack.get_mut().frames.clear();
     }
 }
 
@@ -41479,6 +41786,7 @@ fn loop_header_stamps_seen_flag() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -41610,6 +41918,7 @@ fn loop_header_stamp_is_consumed_by_jit_merge_point() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -41719,6 +42028,7 @@ fn jit_merge_point_int_form_resolves_jdindex_from_the_int_bank() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -41752,7 +42062,8 @@ fn jit_merge_point_int_form_resolves_jdindex_from_the_int_bank() {
 fn install_generatorentry_driver_descriptor() {
     crate::state::ensure_trace_test_driver();
     let (driver, _) = crate::driver::driver_pair();
-    let meta = driver.meta_interp_mut();
+    let mut tracing_session = driver.tracing_session();
+    let meta = tracing_session.meta_mut();
     let _ = meta.warm_state_for_driver(crate::genentry_state::GENERATORENTRY_JD_INDEX);
     let slot_ok = meta
         .staticdata
@@ -41817,6 +42128,8 @@ fn jit_merge_point_generatorentry_pycode_only_green_uses_driver_descriptor() {
     let w_arg = tc.const_ref(0x3_0000);
     let regs_r = RegisterBank::new([pycode, generator, w_arg]);
     let session = std::cell::RefCell::new(WalkSession::default());
+    let (driver, _) = crate::driver::driver_pair();
+    let mut tracing_session = driver.tracing_session();
     let mut wc = WalkContext {
         frame_state: WalkFrameState::new(WalkFrameStateData {
             callee_shadow: None,
@@ -41835,6 +42148,8 @@ fn jit_merge_point_generatorentry_pycode_only_green_uses_driver_descriptor() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        // SAFETY: the walk uses only the handle, not `tracing_session` directly.
+        metainterp: Some(unsafe { tracing_session.meta_mut().walker_ref() }),
         is_top_level: false,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -41863,7 +42178,7 @@ fn jit_merge_point_nested_novable_filter_driver_surfaces_call_assembler() {
     let jd_index = crate::filter_state::FILTER_JD_INDEX;
     {
         let (driver, _) = crate::driver::driver_pair();
-        let meta = driver.meta_interp_mut();
+        let meta = driver.shared_meta();
         let _ = meta.warm_state_for_driver(jd_index);
         let slot_ok = meta
             .staticdata
@@ -41913,6 +42228,8 @@ fn jit_merge_point_nested_novable_filter_driver_surfaces_call_assembler() {
     let regs_i = RegisterBank::new([reverse, root_base, pred_slot, saved]);
     let regs_r = RegisterBank::new([callable_gk, iter_gk]);
     let session = std::cell::RefCell::new(WalkSession::default());
+    let (driver, _) = crate::driver::driver_pair();
+    let mut tracing_session = driver.tracing_session();
     let mut wc = WalkContext {
         frame_state: WalkFrameState::new(WalkFrameStateData {
             callee_shadow: None,
@@ -41931,6 +42248,8 @@ fn jit_merge_point_nested_novable_filter_driver_surfaces_call_assembler() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        // SAFETY: the walk uses only the handle, not `tracing_session` directly.
+        metainterp: Some(unsafe { tracing_session.meta_mut().walker_ref() }),
         is_top_level: false,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -41972,6 +42291,8 @@ fn jit_merge_point_generatorentry_empty_history_continues() {
     let w_arg = tc.const_ref(0x3_0000);
     let regs_r = RegisterBank::new([pycode, generator, w_arg]);
     let session = std::cell::RefCell::new(WalkSession::default());
+    let (driver, _) = crate::driver::driver_pair();
+    let mut tracing_session = driver.tracing_session();
     let mut wc = WalkContext {
         frame_state: WalkFrameState::new(WalkFrameStateData {
             callee_shadow: None,
@@ -41990,6 +42311,8 @@ fn jit_merge_point_generatorentry_empty_history_continues() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        // SAFETY: the walk uses only the handle, not `tracing_session` directly.
+        metainterp: Some(unsafe { tracing_session.meta_mut().walker_ref() }),
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -42034,6 +42357,8 @@ fn jit_merge_point_generatorentry_top_level_with_ops_closes_loop() {
     let regs_r = RegisterBank::new([pycode, generator, w_arg]);
     done_descr_ref_for_tests();
     let session = std::cell::RefCell::new(WalkSession::default());
+    let (driver, _) = crate::driver::driver_pair();
+    let mut tracing_session = driver.tracing_session();
     let mut wc = WalkContext {
         frame_state: WalkFrameState::new(WalkFrameStateData {
             callee_shadow: None,
@@ -42052,6 +42377,8 @@ fn jit_merge_point_generatorentry_top_level_with_ops_closes_loop() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        // SAFETY: the walk uses only the handle, not `tracing_session` directly.
+        metainterp: Some(unsafe { tracing_session.meta_mut().walker_ref() }),
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -42114,6 +42441,8 @@ fn generatorentry_loop_close_skips_pypyjit_vable() {
     let regs_r = RegisterBank::new([pycode, generator, w_arg]);
     done_descr_ref_for_tests();
     let session = std::cell::RefCell::new(WalkSession::default());
+    let (driver, _) = crate::driver::driver_pair();
+    let mut tracing_session = driver.tracing_session();
     let mut wc = WalkContext {
         frame_state: WalkFrameState::new(WalkFrameStateData {
             callee_shadow: None,
@@ -42132,6 +42461,8 @@ fn generatorentry_loop_close_skips_pypyjit_vable() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        // SAFETY: the walk uses only the handle, not `tracing_session` directly.
+        metainterp: Some(unsafe { tracing_session.meta_mut().walker_ref() }),
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -42187,6 +42518,8 @@ fn jit_merge_point_generatorentry_nested_with_ops_call_assembler() {
     let w_arg = tc.const_ref(0x3_0000);
     let regs_r = RegisterBank::new([pycode, generator, w_arg]);
     let session = std::cell::RefCell::new(WalkSession::default());
+    let (driver, _) = crate::driver::driver_pair();
+    let mut tracing_session = driver.tracing_session();
     let mut wc = WalkContext {
         frame_state: WalkFrameState::new(WalkFrameStateData {
             callee_shadow: None,
@@ -42205,6 +42538,8 @@ fn jit_merge_point_generatorentry_nested_with_ops_call_assembler() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        // SAFETY: the walk uses only the handle, not `tracing_session` directly.
+        metainterp: Some(unsafe { tracing_session.meta_mut().walker_ref() }),
         is_top_level: false,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -42257,7 +42592,7 @@ fn nested_generatorentry_merge_point_records_call_assembler_with_own_reds() {
     );
     {
         let (driver, _) = crate::driver::driver_pair();
-        let meta = driver.meta_interp_mut();
+        let meta = driver.shared_meta();
         meta.jitdriver_sd_mut(jd_index, |slot| {
             slot.portal_runner_adr = generatorentry_portal_runner_stub as *const () as i64;
         });
@@ -42281,6 +42616,8 @@ fn nested_generatorentry_merge_point_records_call_assembler_with_own_reds() {
         next_pc: 1,
     };
     let jitcode_index = test_outer_resume_jitcode_index();
+    let (driver, _) = crate::driver::driver_pair();
+    let mut tracing_session = driver.tracing_session();
     let mut wc = WalkContext {
         frame_state: WalkFrameState::new(WalkFrameStateData {
             callee_shadow: None,
@@ -42299,6 +42636,8 @@ fn nested_generatorentry_merge_point_records_call_assembler_with_own_reds() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        // SAFETY: the walk uses only the handle, not `tracing_session` directly.
+        metainterp: Some(unsafe { tracing_session.meta_mut().walker_ref() }),
         is_top_level: false,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -42348,7 +42687,7 @@ fn nested_generatorentry_merge_point_records_call_assembler_with_own_reds() {
     token.set_compiled(Box::new(()));
     {
         let (driver, _) = crate::driver::driver_pair();
-        let meta = driver.meta_interp_mut();
+        let meta = driver.shared_meta();
         let green_key =
             crate::genentry_state::genentry_green_key(pycode_ptr as pyre_object::PyObjectRef);
         let pin = majit_metainterp::GreenRefPin::pin(&green_key);
@@ -42360,7 +42699,7 @@ fn nested_generatorentry_merge_point_records_call_assembler_with_own_reds() {
     let (adr, descr) = {
         let (driver, _) = crate::driver::driver_pair();
         driver
-            .meta_interp()
+            .shared_meta()
             .staticdata
             .with_jitdriver_sd(jd_index, |jd| {
                 (
@@ -42506,6 +42845,8 @@ fn jit_merge_point_generatorentry_force_finish_segments_long_trace() {
     let regs_r = RegisterBank::new([pycode, generator, w_arg]);
     done_descr_ref_for_tests();
     let session = std::cell::RefCell::new(WalkSession::default());
+    let (driver, _) = crate::driver::driver_pair();
+    let mut tracing_session = driver.tracing_session();
     let mut wc = WalkContext {
         frame_state: WalkFrameState::new(WalkFrameStateData {
             callee_shadow: None,
@@ -42524,6 +42865,8 @@ fn jit_merge_point_generatorentry_force_finish_segments_long_trace() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        // SAFETY: the walk uses only the handle, not `tracing_session` directly.
+        metainterp: Some(unsafe { tracing_session.meta_mut().walker_ref() }),
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -42589,6 +42932,7 @@ fn jit_merge_point_unresolved_green_key_fails_loud() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -43052,6 +43396,7 @@ fn publish_callee_locals_region_accepts_an_alias_register_of_the_same_frame() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: false,
         sub_jitcode_lookup: &lookup,
         entry_py_pc: EntryPyPc::Py(0),
@@ -43138,6 +43483,7 @@ fn residual_preflight_declines_when_callee_locals_cannot_publish() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: false,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -43293,6 +43639,7 @@ fn int_scratch_move_carries_the_concrete_shadow_to_the_destination() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -43491,6 +43838,7 @@ fn walker_folds_a_float_result_pure_call_from_the_float_return_register() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -43703,6 +44051,7 @@ fn foriter_body_identity_names_the_jitcode_its_op_pc_indexes() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -43919,6 +44268,7 @@ fn bridge_resume_vsd_survives_first_live_step() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -44173,6 +44523,7 @@ fn residual_call_guard_snapshot_keeps_setfield_vable_vsd_and_last_instr() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: false,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(CALL_PY_PC as u32),
@@ -44425,6 +44776,7 @@ fn after_residual_pcdep_does_not_publish_stack_slot_at_or_above_valuestackdepth(
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(CALL_PY_PC as u32),
@@ -44662,6 +45014,7 @@ fn after_residual_overlay_does_not_publish_stack_slot_at_or_above_valuestackdept
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(CALL_PY_PC as u32),
@@ -44878,6 +45231,7 @@ fn orthodox_helper_subwalk_keeps_setfield_vable_vsd_and_last_instr() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: false,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(CALL_PY_PC),
@@ -45111,6 +45465,7 @@ fn builtin_wrapper_subwalk_keeps_setfield_vable_vsd_and_last_instr() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: false,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(CALL_PY_PC),
@@ -45498,6 +45853,7 @@ fn setarrayitem_vable_standard_writes_heap_ptr_once() {
         raw_descrs: RawDescrPool::PerFn(&raw_pool),
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -45592,6 +45948,7 @@ fn own_frame_array_store_target_skips_foreign_generator_vable() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -45683,6 +46040,7 @@ fn own_frame_array_store_target_skips_standard_caller_vable_during_generator_res
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -45966,6 +46324,7 @@ fn push_exc_info_prev_save_without_an_anchor_binds_the_getfield() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -46133,6 +46492,7 @@ fn setfield_vable_i_imm_fold_frame_updates_vsd_box() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -46227,6 +46587,7 @@ fn assert_perfn_vablefield_updates_valuestackdepth_boxes(own_frame: bool) {
         raw_descrs: RawDescrPool::PerFn(&raw_pool),
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -47284,6 +47645,7 @@ fn portal_finish_forces_virtualizable_onto_live_frame() {
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: true,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(0),
@@ -47553,6 +47915,7 @@ fn parent_frame_at_call_return_advances_call_entry_parent_and_rejects_unadvanced
         raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: false,
         trace_ctx: &mut tc,
+        metainterp: None,
         is_top_level: false,
         sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Jit(CALL_JIT_PC),

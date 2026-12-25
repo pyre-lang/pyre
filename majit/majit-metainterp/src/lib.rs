@@ -232,11 +232,11 @@ pub use jitdriver::install_jitframe_gc;
 #[cfg(target_arch = "wasm32")]
 pub use jitdriver::install_jitframe_gc;
 pub use jitdriver::{
-    BackEdgeWarmth, DeclarativeJitDriver, FlatEntryContract, FunctionEntryRunner, JitDriver,
-    JitDriverStaticData, MultiFrameBlackholeResult, PendingAbortBlackhole, PortalControl,
-    SingleFrameBlackholeResult, TraceAttempt, TraceContinuationSuspendGuard, bridge_fuel_take,
-    current_state_field_fvc_epoch, drive_multi_frame_blackhole, drive_single_frame_blackhole,
-    no_bridge_enabled, spdiag_enabled,
+    AttemptRead, BackEdgeWarmth, DeclarativeJitDriver, FlatEntryContract, FunctionEntryRunner,
+    JitDriver, JitDriverStaticData, MultiFrameBlackholeResult, PendingAbortBlackhole,
+    PortalControl, SingleFrameBlackholeResult, TraceAttempt, TraceContinuationSuspendGuard,
+    TracingSession, bridge_fuel_take, current_state_field_fvc_epoch, drive_multi_frame_blackhole,
+    drive_single_frame_blackhole, no_bridge_enabled, spdiag_enabled,
 };
 pub use jitexc::{ContinueRunningNormallyArgs, GreenFromI64, JitException, PortalResume};
 // The warm-entry stage probe, which an embedder drives from its own harness —
@@ -278,13 +278,14 @@ pub use pyjitpl::{
     BackEdgeAction, BridgeCompileResult, BridgeRetraceResult, ClosureRuntime,
     ClosureRuntimeWithResolver, CompileOutcome, DetailedDriverRunOutcome, InlineDecision,
     JitCodeMachine, JitCodeRuntime, JitCodeSym, JitHooks, JitStats, MIFrame, MIFrameStack,
-    MergePointBanks, MetaInterp, MetaInterpGlobalData, MetaInterpStaticData, PortalGreenKey,
-    PrepareResumeFromFailure, SharedBlackholeInterpPool, SharedLiveness, StandaloneFrameStack,
-    SwitchToBlackhole, SymbolicFnaddrPathResolver, build_state_field_snapshot, call_int_function,
-    call_int_function_typed, call_ref_function, call_ref_function_typed, call_void_function,
-    call_void_function_typed, counters, decode_jit_merge_point_banks,
-    record_application_traceback_for_recording, record_application_traceback_hook_address,
-    record_discarded_level_traceback_for_recording, record_discarded_level_traceback_hook_address,
+    MergePointBanks, MetaInterp, MetaInterpGlobalData, MetaInterpRef, MetaInterpStaticData,
+    PortalGreenKey, PrepareResumeFromFailure, SharedBlackholeInterpPool, SharedLiveness,
+    StandaloneFrameStack, SwitchToBlackhole, SymbolicFnaddrPathResolver,
+    build_state_field_snapshot, call_int_function, call_int_function_typed, call_ref_function,
+    call_ref_function_typed, call_void_function, call_void_function_typed, counters,
+    decode_jit_merge_point_banks, record_application_traceback_for_recording,
+    record_application_traceback_hook_address, record_discarded_level_traceback_for_recording,
+    record_discarded_level_traceback_hook_address,
     record_inline_application_traceback_for_recording,
     record_inline_application_traceback_hook_address, recycle_standalone_frame,
     residual_write_effect_info, resolve_symbolic_fnaddr_path, setup_frame_from_merge_point,

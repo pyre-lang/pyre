@@ -6500,7 +6500,7 @@ fn publish_walk_abort_handoff_from_frames(
                 }
             }
             ctx.aborted_framestack = Some(std::mem::take(frames));
-            ctx.aborted_last_exc_value = last_exc_value;
+            ctx.aborted_last_exc_value.set(last_exc_value);
         }
     }
 }
@@ -9889,11 +9889,11 @@ mod tests {
         let portal = Arc::new(builder.finish());
         portal.set_jitdriver_sd(0);
         let mut meta = crate::pyjitpl::MetaInterp::<()>::new(0);
-        meta.portal_call_depth = -1;
-        meta.newframe(portal, None);
-        assert_eq!(meta.portal_call_depth, 0);
-        let mut frame = meta.framestack.pop().unwrap();
-        let depth = Rc::new(Cell::new(meta.portal_call_depth));
+        meta.portal_call_depth.set(-1);
+        meta.newframe_on_own_history(portal, None);
+        assert_eq!(meta.portal_call_depth.get(), 0);
+        let mut frame = meta.framestack.get_mut().pop().unwrap();
+        let depth = Rc::new(Cell::new(meta.portal_call_depth.get()));
         let mut ctx = TraceCtx::for_test(0);
         ctx.portal_call_depth_fn = Some(Box::new({
             let depth = depth.clone();
@@ -12559,7 +12559,7 @@ mod tests {
         assert!(matches!(action, TraceAction::Abort), "got {action:?}");
         let frames = ctx.aborted_framestack.as_ref().expect("live frames");
         assert_eq!(frames.frames.last().unwrap().pc, handler_pc);
-        let exc = ctx.aborted_last_exc_value;
+        let exc = ctx.aborted_last_exc_value.get();
         assert_ne!(exc, 0, "the caught exception goes with the frames");
         assert_eq!(unsafe { *(exc as *const usize) }, 0xc1a55);
     }

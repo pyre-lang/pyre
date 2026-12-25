@@ -2737,6 +2737,8 @@ pub type LiveResumeMemo = std::rc::Rc<std::cell::RefCell<ResumeDataLoopMemo>>;
 /// `majit_ir::resumedata::rebuild_from_numbering`.
 /// RPython's nvirtuals/nvholes/nvreused stats are kept for monitoring.
 pub struct ResumeDataLoopMemo {
+    /// The extra-root walkers enter this struct by address.
+    _gc_aliased: majit_ir::GcAliased,
     /// resume.py:147 — shared constant pool.
     /// RPython stores Const objects (with type INT/REF/FLOAT).
     /// We store (value, type) pairs to preserve type information.
@@ -2804,6 +2806,7 @@ fn resume_ref_after_collect(
 impl ResumeDataLoopMemo {
     pub fn new() -> Self {
         ResumeDataLoopMemo {
+            _gc_aliased: majit_ir::GcAliased::new(),
             consts: majit_ir::SharedConstPool::new(Vec::new()),
             large_ints: indexmap::IndexMap::default(),
             refs: indexmap::IndexMap::default(),

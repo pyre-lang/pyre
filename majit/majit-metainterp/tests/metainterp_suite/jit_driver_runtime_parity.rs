@@ -1243,7 +1243,7 @@ fn declarative_driver_trait_matches_inherent_green_key_builder() {
 #[test]
 fn declarative_driver_rejects_live_value_count_mismatch() {
     let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
-    let mut driver = JitDriver::<BadLiveState>::with_declarative::<DeclarativeDriver>(
+    let driver = JitDriver::<BadLiveState>::with_declarative::<DeclarativeDriver>(
         2,
         &[Type::Int, Type::Int],
         &[Type::Ref, Type::Int],
@@ -1269,7 +1269,7 @@ fn declarative_driver_rejects_live_value_count_mismatch() {
 #[test]
 fn declarative_driver_rejects_extra_live_values_beyond_descriptor_reds() {
     let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
-    let mut driver = JitDriver::<ExtraLiveState>::with_declarative::<DeclarativeDriver>(
+    let driver = JitDriver::<ExtraLiveState>::with_declarative::<DeclarativeDriver>(
         2,
         &[Type::Int, Type::Int],
         &[Type::Ref, Type::Int],
@@ -1339,7 +1339,7 @@ fn declarative_driver_preserves_typed_red_inputargs_on_trace_start() {
 #[test]
 fn declarative_driver_rejects_live_value_type_mismatch() {
     let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
-    let mut driver = JitDriver::<MismatchedTypedState>::with_declarative::<TypedDeclarativeDriver>(
+    let driver = JitDriver::<MismatchedTypedState>::with_declarative::<TypedDeclarativeDriver>(
         2,
         &[Type::Int, Type::Int],
         &[Type::Ref, Type::Float],

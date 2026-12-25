@@ -1780,6 +1780,8 @@ pub struct PreviewShortState {
 ///
 /// Holds the shared state that passes read from and write to.
 pub struct OptContext {
+    /// The extra-root walkers enter this struct by address.
+    _gc_aliased: majit_ir::GcAliased,
     /// Backend cost capability for RPython's constant-division rewrite.
     pub supports_efficient_uint_mul_high: bool,
     /// optimizer.py Optimizer.jitdriver_sd
@@ -2776,6 +2778,7 @@ impl OptContext {
 
     pub fn new(estimated_ops: usize) -> Self {
         OptContext {
+            _gc_aliased: majit_ir::GcAliased::new(),
             supports_efficient_uint_mul_high: true,
             jitdriver_sd: 0,
             stack_resident_reds: false,
@@ -3080,6 +3083,7 @@ impl OptContext {
         start_next_pos: u32,
     ) -> Self {
         OptContext {
+            _gc_aliased: majit_ir::GcAliased::new(),
             supports_efficient_uint_mul_high: true,
             jitdriver_sd: 0,
             stack_resident_reds: false,

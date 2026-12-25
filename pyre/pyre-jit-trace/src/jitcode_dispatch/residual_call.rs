@@ -1025,6 +1025,8 @@ pub(crate) fn blackhole_if_trace_too_long_before_portal_finish<Sym: WalkSym>(
     crate::state::note_root_trace_too_long(
         ctx.trace_ctx.current_merge_points_first_green_key_pair(),
         ctx.trace_ctx.resumekey_original_loop_token().cloned(),
+        ctx.trace_ctx,
+        ctx.metainterp,
     );
     ctx.session.borrow_mut().trace_too_long = true;
 }
@@ -5920,7 +5922,7 @@ fn is_jitdriver_portal_residual(addr: i64) -> bool {
     let Some((driver, _)) = crate::driver::try_driver_pair() else {
         return false;
     };
-    driver.meta_interp().staticdata.with_jitdrivers_sd(|jds| {
+    driver.shared_meta().staticdata.with_jitdrivers_sd(|jds| {
         jds.iter()
             .any(|jd| jd.portal_runner_adr != 0 && jd.portal_runner_adr == addr)
     })
@@ -15664,6 +15666,7 @@ mod tests {
             raw_descrs: RawDescrPool::Global,
             is_authoritative_executor: false,
             trace_ctx: tc,
+            metainterp: None,
             is_top_level: true,
             sub_jitcode_lookup: &no_sub_jitcodes,
             entry_py_pc: EntryPyPc::Py(0),
@@ -15890,6 +15893,7 @@ mod tests {
             raw_descrs: RawDescrPool::Global,
             is_authoritative_executor: false,
             trace_ctx: &mut tc,
+            metainterp: None,
             is_top_level: true,
             sub_jitcode_lookup: &no_sub_jitcodes,
             entry_py_pc: EntryPyPc::Py(0),

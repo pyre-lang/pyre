@@ -13,6 +13,7 @@ pub mod environ;
 pub mod eval_breaker_word;
 pub mod field_entry;
 pub mod forwarding;
+pub mod gc_aliased;
 pub mod helper_fnaddr;
 pub mod indexmap_ext;
 pub mod intbound;
@@ -66,6 +67,7 @@ pub use effectinfo::{
     CallInfoCollection, EffectInfo, ExtraEffect, OopSpecIndex, RuntimeHelperKind,
     UnsupportedFieldExc, consider_array, consider_struct, frozenset_or_none,
 };
+pub use gc_aliased::GcAliased;
 pub use indexmap_ext::{ConstMap, IndexMapExt};
 pub use op_type_index::{OpTypeIndex, PosIndex};
 pub use quasiimmut::QuasiImmut;

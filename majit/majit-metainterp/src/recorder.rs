@@ -321,6 +321,8 @@ pub fn fill_vref_snapshot_from_trace(ctx: &crate::TraceCtx, out: &mut Vec<Snapsh
 }
 
 pub struct Trace {
+    /// The extra-root walkers enter this struct by address.
+    _gc_aliased: majit_ir::GcAliased,
     /// Recorded operations. Stored as `Rc<Op>` so a single `Op` identity
     /// flows from the recorder through the `TreeLoop` handoff into the
     /// optimizer (`AbstractValue` object identity).
@@ -648,6 +650,7 @@ impl Trace {
     /// must run before that attach.
     pub fn new() -> Self {
         Trace {
+            _gc_aliased: majit_ir::GcAliased::new(),
             ops: Vec::new(),
             inputargs: Vec::new(),
             max_num_inputargs: 0,

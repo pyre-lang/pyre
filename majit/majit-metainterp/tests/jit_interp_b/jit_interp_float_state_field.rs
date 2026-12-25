@@ -595,7 +595,7 @@ mod virt_array_with_float_scalar {
         let live_pc = mp
             .checked_sub(SIZE_LIVE_OP)
             .expect("op3 -live- precedes jit_merge_point");
-        let meta = driver.meta_interp();
+        let meta = driver.shared_meta();
         let all_liveness = meta.staticdata.liveness_info().snapshot_vec();
         let op_live = meta.staticdata.op_live() as u8;
         let indices = majit_metainterp::resume::read_frame_liveness_reg_indices(

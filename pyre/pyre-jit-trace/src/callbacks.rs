@@ -26,7 +26,7 @@ pub struct CallJitCallbacks {
     pub jit_create_self_recursive_callee_frame_1: *const (),
     pub jit_create_self_recursive_callee_frame_1_raw_int: *const (),
     // eval.rs driver access (opaque pointer to JitDriverPair)
-    pub driver_pair: fn() -> *mut u8,
+    pub driver_pair: fn() -> *const u8,
     /// codewriter.py:make_jitcodes parity: build the majit JitCode for
     /// `code` through CallControl.get_jitcode + the pending-graph drain, then
     /// publish the same populated PyJitCode Arc into trace-side staticdata.

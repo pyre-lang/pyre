@@ -5682,7 +5682,7 @@ where
                 //
                 // A declined `compile_trace` does not append here.
                 // The walker has no `MetaInterp` to scan
-                // `current_merge_points`. `JitDriver::keep_tracing_after_declined_jump`
+                // `current_merge_points`. `TracingSession::keep_tracing_after_declined_jump`
                 // is that scan (`reached_loop_header`): no prior
                 // same-greenkey entry appends and the walk continues;
                 // a prior entry falls through to `compile_loop`.

@@ -457,6 +457,8 @@ impl<'a> FieldUpdater<'a> {
 /// a single trace recording session.
 #[derive(Clone)]
 pub struct HeapCache {
+    /// The extra-root walkers enter this struct by address.
+    _gc_aliased: majit_ir::GcAliased,
     /// heapcache.py:172 `self.heap_cache = {}` — maps descrs to
     /// `CacheEntry`.  Field reads/writes for a given descr land in the
     /// same `CacheEntry`, which owns the `cache_anything` /
@@ -503,6 +505,7 @@ impl HeapCache {
     /// Create a new, empty heap cache.
     pub fn new() -> Self {
         HeapCache {
+            _gc_aliased: majit_ir::GcAliased::new(),
             heap_cache: vecset::VecMap::new(),
             heap_array_cache: vecset::VecMap::new(),
             loopinvariant_descr: None,

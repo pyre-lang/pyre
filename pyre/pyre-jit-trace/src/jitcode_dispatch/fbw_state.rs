@@ -4308,15 +4308,15 @@ pub(crate) fn fbw_mark_callee_dont_trace<Sym: WalkSym>(
 ) {
     // Function-entry key for a callee named only by its code object:
     // there is no merge-point operand here, so read the live frame
-    // (`PyFrame.get_is_being_profiled`).  Read before `try_driver_pair`
-    // so the session borrow inside `live_frame_is_being_profiled` is
-    // released across the driver call.
+    // (`PyFrame.get_is_being_profiled`).  Read before the warmstate
+    // call so the session borrow inside `live_frame_is_being_profiled` is
+    // released across it.
     let is_being_profiled = live_frame_is_being_profiled(ctx);
     // `WarmEnterState.disable_noninlinable_function` sets
     // `JC_DONT_TRACE_HERE` on the callee's cell; `can_inline_callable` reads
     // that bit.  Pass the typed key so the verdict lands on the same
     // comparekey-bearing cell consulted at the next call.
-    if let Some((driver, _)) = crate::driver::try_driver_pair() {
+    if let Some(metainterp) = ctx.metainterp {
         let pin = majit_metainterp::GreenRefPin::pin_one(callee_code_key);
         let mut live = crate::driver::make_green_key_typed(
             pin.live() as usize as *const (),
@@ -4324,8 +4324,7 @@ pub(crate) fn fbw_mark_callee_dont_trace<Sym: WalkSym>(
             is_being_profiled,
         );
         pin.reload(&mut live);
-        driver
-            .meta_interp_mut()
+        metainterp
             .warm_state_for_driver(crate::state::PyreJitState::PYPYJIT_JD_INDEX)
             .disable_noninlinable_function_for_key(&pin, &mut live);
     }

@@ -8,6 +8,7 @@
 //! walker into inlined and bridged frames.
 
 use super::*;
+use majit_metainterp::MetaInterpRef;
 
 fn jitcode_op_start(code: &[u8], pc: usize) -> bool {
     crate::jitcode_runtime::decoded_ops(code).any(|op| op.pc == pc)
@@ -96,6 +97,7 @@ pub(crate) fn carrier_ec_leave_frame<Sym: WalkSym>(
 #[allow(clippy::too_many_arguments)]
 pub fn dispatch_via_miframe<Sym: WalkSym>(
     trace_ctx: &mut TraceCtx,
+    metainterp: Option<MetaInterpRef<'_, crate::state::PyreMeta>>,
     sym: &mut Sym,
     orgpc: usize,
     session: &std::cell::RefCell<WalkSession>,
@@ -434,6 +436,7 @@ pub fn dispatch_via_miframe<Sym: WalkSym>(
             raw_descrs,
             is_authoritative_executor,
             trace_ctx,
+            metainterp,
             is_top_level,
             sub_jitcode_lookup,
             entry_py_pc,
@@ -1254,7 +1257,7 @@ fn consume_reconstructed_loop_header<Sym: WalkSym>(
         Ok(Some(recorded)) => {
             // `opimpl_jit_merge_point`: `finishframe(None, leave_portal_frame=False)`
             // pops the rebuilt callee; Leave is recorded after `do_recursive_call`.
-            pop_reconstructed_portal_callee(ctx.trace_ctx, false);
+            pop_reconstructed_portal_callee(ctx.trace_ctx, false, ctx.metainterp);
             record_carrier_leave_portal_frame(ctx);
             if let Some((exc, exc_concrete)) = recorded.raised {
                 Ok((DispatchOutcome::SubRaise { exc, exc_concrete }, cont_pc))
@@ -1308,24 +1311,16 @@ fn publish_carrier_header_vsd<Sym: WalkSym>(
     crate::state::store_live_frame_static_int(gcref.0, 2, depth_vsd as i64);
 }
 
-/// `MetaInterp.leave_portal_frame` onto the live history.
-///
-/// `leave_portal_frame` records only when `self.tracing` is live; FBW parks
-/// that recorder in `compile_tracing`, so write the op here.
-fn record_leave_portal_frame_on_ctx(ctx: &mut TraceCtx) {
+/// `MetaInterp.leave_portal_frame` after `do_recursive_call`.
+fn record_carrier_leave_portal_frame<Sym: WalkSym>(ctx: &mut WalkContext<'_, '_, Sym>) {
     let Some(jitcode) = crate::jitcode_runtime::portal_metainterp_jitcode() else {
         return;
     };
     let Some(jd_no) = jitcode.jitdriver_sd() else {
         return;
     };
-    let jd_box = ctx.const_int(jd_no as i64);
-    ctx.record_op(OpCode::LeavePortalFrame, &[jd_box]);
-}
-
-/// `MetaInterp.leave_portal_frame` after `do_recursive_call`.
-fn record_carrier_leave_portal_frame<Sym: WalkSym>(ctx: &mut WalkContext<'_, '_, Sym>) {
-    record_leave_portal_frame_on_ctx(ctx.trace_ctx);
+    let jd_box = ctx.trace_ctx.const_int(jd_no as i64);
+    ctx.trace_ctx.record_op(OpCode::LeavePortalFrame, &[jd_box]);
 }
 
 /// `popframe` for a portal frame `rebuild_portal_framestack_from_resumedata`
@@ -1341,22 +1336,18 @@ fn record_carrier_leave_portal_frame<Sym: WalkSym>(ctx: &mut WalkContext<'_, '_,
 /// loop-header arm uses `finishframe(None, leave_portal_frame=False)` and
 /// records Leave after `CALL_ASSEMBLER` (`opimpl_jit_merge_point`).
 /// Never pops the root (`framestack` length 1 / `portal_call_depth` 0).
-pub(crate) fn pop_reconstructed_portal_callee(ctx: &mut TraceCtx, leave_portal_frame: bool) {
-    let Some((driver, _)) = crate::driver::try_driver_pair() else {
+pub(crate) fn pop_reconstructed_portal_callee(
+    ctx: &mut TraceCtx,
+    leave_portal_frame: bool,
+    metainterp: Option<MetaInterpRef<'_, crate::state::PyreMeta>>,
+) {
+    let Some(meta) = metainterp else {
         return;
     };
-    {
-        let meta = driver.meta_interp_mut();
-        if meta.portal_call_depth <= 0 || meta.framestack.frames.len() < 2 {
-            return;
-        }
-        // `popframe(leave_portal_frame=False)`: tracing may be parked in
-        // `compile_tracing`, so the Leave op is recorded on `ctx` below.
-        meta.popframe(false);
+    if meta.portal_call_depth.get() <= 0 || meta.framestack.borrow().frames.len() < 2 {
+        return;
     }
-    if leave_portal_frame {
-        record_leave_portal_frame_on_ctx(ctx);
-    }
+    meta.popframe(Some(ctx), leave_portal_frame);
 }
 
 /// Exception-guard resume of the deepest carrier frame.
@@ -1561,6 +1552,7 @@ pub(crate) fn latch_bridge_abort_and_publish_carrier_locals<Sym: WalkSym>(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn drive_bridge_frame_subwalk<Sym: WalkSym>(
     ctx: &mut TraceCtx,
+    metainterp: Option<MetaInterpRef<'_, crate::state::PyreMeta>>,
     session: &std::cell::RefCell<WalkSession>,
     root_sym: &Sym,
     root_pc: usize,
@@ -2066,6 +2058,7 @@ pub(crate) fn drive_bridge_frame_subwalk<Sym: WalkSym>(
             },
             live_after_jit_pc: usize::MAX,
             trace_ctx: ctx,
+            metainterp,
             is_top_level: false,
             sub_jitcode_lookup: if global_pool {
                 &super::GLOBAL_SUB_JITCODE_LOOKUP_FN
@@ -2397,6 +2390,7 @@ pub(crate) fn drive_bridge_frame_subwalk<Sym: WalkSym>(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn drive_bridge_carrier_subwalk<Sym: WalkSym>(
     ctx: &mut TraceCtx,
+    metainterp: Option<MetaInterpRef<'_, crate::state::PyreMeta>>,
     session: &std::cell::RefCell<WalkSession>,
     root_sym: &Sym,
     root_pc: usize,
@@ -2419,6 +2413,7 @@ pub(crate) fn drive_bridge_carrier_subwalk<Sym: WalkSym>(
 ) -> Option<Result<(DispatchOutcome, usize), DispatchError>> {
     drive_bridge_frame_subwalk(
         ctx,
+        metainterp,
         session,
         root_sym,
         root_pc,
@@ -2445,6 +2440,7 @@ pub(crate) fn drive_bridge_carrier_subwalk<Sym: WalkSym>(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn drive_bridge_middle_frame<Sym: WalkSym>(
     ctx: &mut TraceCtx,
+    metainterp: Option<MetaInterpRef<'_, crate::state::PyreMeta>>,
     session: &std::cell::RefCell<WalkSession>,
     root_sym: &Sym,
     root_pc: usize,
@@ -2467,6 +2463,7 @@ pub(crate) fn drive_bridge_middle_frame<Sym: WalkSym>(
 ) -> Option<Result<(DispatchOutcome, usize), DispatchError>> {
     drive_bridge_frame_subwalk(
         ctx,
+        metainterp,
         session,
         root_sym,
         root_pc,
@@ -2493,6 +2490,7 @@ pub(crate) fn drive_bridge_middle_frame<Sym: WalkSym>(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn drive_bridge_middle_frame_from_handler<Sym: WalkSym>(
     ctx: &mut TraceCtx,
+    metainterp: Option<MetaInterpRef<'_, crate::state::PyreMeta>>,
     session: &std::cell::RefCell<WalkSession>,
     root_sym: &Sym,
     root_pc: usize,
@@ -2517,6 +2515,7 @@ pub(crate) fn drive_bridge_middle_frame_from_handler<Sym: WalkSym>(
 ) -> Option<Result<(DispatchOutcome, usize), DispatchError>> {
     drive_bridge_frame_subwalk(
         ctx,
+        metainterp,
         session,
         root_sym,
         root_pc,

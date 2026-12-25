@@ -1883,6 +1883,8 @@ fn fire_after_encode_hook() {
 pub(crate) type TraceRecordBuffer = Trace;
 
 pub struct Trace {
+    /// The extra-root walkers enter this struct by address.
+    _gc_aliased: majit_ir::GcAliased,
     /// opencoder.py `Trace._ops` — `['\x00'] * INIT_SIZE`, one
     /// `GcArray(Char)`. `_pos` walks forward over it; `_double_ops`
     /// allocates a new array when `_pos + 4 > len`. The encoded length
@@ -2027,6 +2029,7 @@ impl Trace {
             }
         }
         let mut t = Trace {
+            _gc_aliased: majit_ir::GcAliased::new(),
             _ops: ops,
             _pos: max_num_inputargs as usize,
             _count: max_num_inputargs,

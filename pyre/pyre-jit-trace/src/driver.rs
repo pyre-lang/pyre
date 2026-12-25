@@ -1,7 +1,7 @@
 //! JIT driver access from pyre-jit-trace.
 //!
 //! make_green_key is a pure function. driver_pair() is accessed through
-//! callbacks since the JIT_DRIVER TLS lives in pyre-jit/eval.rs.
+//! callbacks since the JIT_DRIVER cell lives in pyre-jit/eval.rs.
 
 use crate::callbacks;
 use crate::state::PyreJitState;
@@ -47,9 +47,9 @@ pub type JitDriverPair = (
 
 /// Get the JIT driver pair through callbacks.
 #[inline]
-pub fn driver_pair() -> &'static mut JitDriverPair {
+pub fn driver_pair() -> &'static JitDriverPair {
     let ptr = (callbacks::get().driver_pair)();
-    unsafe { &mut *(ptr as *mut JitDriverPair) }
+    unsafe { &*ptr.cast::<JitDriverPair>() }
 }
 
 /// Get the JIT driver pair, or `None` when no callback table is installed.
@@ -59,7 +59,7 @@ pub fn driver_pair() -> &'static mut JitDriverPair {
 /// annotate an outcome take this spelling and skip themselves, rather than
 /// panicking in `callbacks::get`.
 #[inline]
-pub fn try_driver_pair() -> Option<&'static mut JitDriverPair> {
+pub fn try_driver_pair() -> Option<&'static JitDriverPair> {
     let ptr = (callbacks::try_get()?.driver_pair)();
-    Some(unsafe { &mut *(ptr as *mut JitDriverPair) })
+    Some(unsafe { &*ptr.cast::<JitDriverPair>() })
 }
