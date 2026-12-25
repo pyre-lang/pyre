@@ -197,6 +197,10 @@ pub fn host_func_with_new_name(func: &HostObject, newname: &str) -> Option<HostO
 /// A module of RPython source whose `def` statements are executed on
 /// request. Decorators and every other module-level statement are the
 /// caller's: it binds their results with [`SourceModule::bind`].
+///
+/// The module dict and the functions in it own each other, and nothing
+/// collects that cycle: a source module lives until the process ends, as one
+/// in `sys.modules` does. Create one per source file, in a `static`.
 pub struct SourceModule {
     filename: String,
     /// Each function's code and `__defaults__`.

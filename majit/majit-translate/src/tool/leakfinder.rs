@@ -37,7 +37,7 @@ impl std::fmt::Debug for dyn Tracked {
 }
 
 /// `ALLOCATED`: `id(obj) -> (obj, traceback)`.
-pub type Allocated = IndexMap<usize, (Box<dyn Tracked>, String)>;
+pub type Allocated = IndexMap<usize, (Arc<dyn Tracked>, String)>;
 
 #[derive(Default)]
 struct State {
@@ -45,7 +45,8 @@ struct State {
     allocated: Allocated,
 }
 
-/// `TRACK_ALLOCATIONS` and `ALLOCATED`.
+/// `TRACK_ALLOCATIONS` and `ALLOCATED`. No operation of a tracked object, its
+/// drop included, runs under the lock: it may use the tracker itself.
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(Mutex::default);
 
 /// RPython `class MallocMismatch(Exception)`.
@@ -82,10 +83,13 @@ impl std::error::Error for MallocMismatch {}
 
 /// RPython `start_tracking_allocations()`.
 pub fn start_tracking_allocations() -> Option<Allocated> {
-    let mut state = STATE.lock();
-    let allocated = std::mem::take(&mut state.allocated);
+    let (nested, allocated) = {
+        let mut state = STATE.lock();
+        let nested = std::mem::replace(&mut state.track_allocations, true);
+        (nested, std::mem::take(&mut state.allocated))
+    };
     // A nested start returns the outer allocations.
-    std::mem::replace(&mut state.track_allocations, true).then_some(allocated)
+    nested.then_some(allocated)
 }
 
 /// `gc.collect`, the default `do_collection`: reference counting leaves the
@@ -154,34 +158,38 @@ fn print_stack(framedepth: usize) -> String {
 /// caller of this function.
 #[inline(never)]
 pub fn remember_malloc<T: Tracked + Clone>(obj: &T, framedepth: usize) {
-    let mut state = STATE.lock();
-    if state.track_allocations {
+    if STATE.lock().track_allocations {
         let traceback = print_stack(framedepth);
-        state
-            .allocated
-            .insert(obj.id(), (Box::new(obj.clone()), traceback));
+        let (key, obj) = (obj.id(), Arc::new(obj.clone()));
+        let replaced = STATE.lock().allocated.insert(key, (obj, traceback));
+        drop(replaced);
     }
 }
 
 /// RPython `remember_free(obj)`.
 pub fn remember_free(obj: &impl Tracked) -> Result<(), String> {
-    let mut state = STATE.lock();
-    if !state.track_allocations || state.allocated.shift_remove(&obj.id()).is_some() {
+    if !STATE.lock().track_allocations {
+        return Ok(());
+    }
+    let key = obj.id();
+    let removed = STATE.lock().allocated.shift_remove(&key);
+    if removed.is_some() {
         return Ok(());
     }
     // The object may be freed through a different wrapper of the same
     // allocation than the one that was remembered.
-    let key = state.allocated.iter().find_map(|(key, (o, _))| {
+    let items: Vec<(usize, Arc<dyn Tracked>)> = {
+        let state = STATE.lock();
+        let items = state.allocated.iter();
+        items.map(|(key, (o, _))| (*key, o.clone())).collect()
+    };
+    for (key, o) in items {
         // Comparing against an already-freed container raises: no match.
-        catch_unwind(AssertUnwindSafe(|| o.eq_object(obj)))
-            .unwrap_or(false)
-            .then_some(*key)
-    });
-    match key {
-        Some(key) => {
-            state.allocated.shift_remove(&key);
-            Ok(())
+        if catch_unwind(AssertUnwindSafe(|| o.eq_object(obj))).unwrap_or(false) {
+            let removed = STATE.lock().allocated.shift_remove(&key);
+            drop(removed);
+            return Ok(());
         }
-        None => Err(format!("KeyError: {obj}")),
     }
+    Err(format!("KeyError: {obj}"))
 }

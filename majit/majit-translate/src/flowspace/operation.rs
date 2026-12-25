@@ -1172,25 +1172,30 @@ impl HLOperation {
         // upstream — record_pure_op consumers (build_flow / flowcontext)
         // see the FlowingError instead of silently emitting a runtime-
         // failing SpaceOperation.
-        if let Some(arity) = self.kind.arity()
-            && args.len() != arity
-        {
-            // `PureOperation1.constfold` hands another argument count to
-            // `PureOperation.constfold`, which calls `pyfunc(*args)`:
-            // `bool()` and `str()` are valid.
-            let empty = match (self.kind, args.as_slice()) {
-                (OpKind::Bool, []) => Some(ConstValue::Bool(false)),
-                (OpKind::Str, []) => Some(ConstValue::byte_str("")),
-                _ => None,
-            };
-            if let Some(empty) = empty {
+        // `pyfunc(*args)` accepts what the function accepts, which is not
+        // always `arity` arguments.
+        match (self.kind, args.as_slice()) {
+            (OpKind::Bool, []) => {
+                let empty = ConstValue::Bool(false);
                 return Ok(Some(Hlvalue::Constant(Constant::new(empty))));
             }
-            return Err(FlowingError::new(format!(
-                "{}{args:?} always raises TypeError: takes {arity} arguments ({} given)",
-                self.kind.opname(),
-                args.len()
-            )));
+            (OpKind::Str, []) => {
+                let empty = ConstValue::byte_str("");
+                return Ok(Some(Hlvalue::Constant(Constant::new(empty))));
+            }
+            // `def get(x, y, z=None)`, `buffer(object[, offset[, size]])`.
+            (OpKind::Get, [_, _]) | (OpKind::Buffer, [_, _] | [_, _, _]) => {}
+            _ => {
+                if let Some(arity) = self.kind.arity()
+                    && args.len() != arity
+                {
+                    return Err(FlowingError::new(format!(
+                        "{}{args:?} always raises TypeError: takes {arity} arguments ({} given)",
+                        self.kind.opname(),
+                        args.len()
+                    )));
+                }
+            }
         }
         if let Some(err) = constfold_always_raises(self.kind, &args) {
             return Err(err);
@@ -3444,6 +3449,26 @@ mod tests {
         // variadic / manual-dispatch → None.
         assert_eq!(OpKind::NewTuple.arity(), None);
         assert_eq!(OpKind::SimpleCall.arity(), None);
+    }
+
+    #[test]
+    fn constfold_accepts_the_arguments_of_the_function() {
+        // `arity` is not the signature: `get(x, y, z=None)` and
+        // `buffer(object[, offset[, size]])` take optional arguments.
+        for (kind, accepted) in [
+            (OpKind::Get, 2..=3),
+            (OpKind::Buffer, 1..=3),
+            (OpKind::Bool, 0..=1),
+            (OpKind::Str, 0..=1),
+            (OpKind::Len, 1..=1),
+        ] {
+            for n in 0..=4 {
+                let arg = || Hlvalue::Constant(Constant::new(ConstValue::byte_str("x")));
+                let args = (0..n).map(|_| arg()).collect();
+                let folded = HLOperation::new(kind, args).constfold();
+                assert_eq!(folded.is_ok(), accepted.contains(&n), "{kind:?} {n}");
+            }
+        }
     }
 
     #[test]

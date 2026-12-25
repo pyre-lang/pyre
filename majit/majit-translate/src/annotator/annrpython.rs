@@ -6204,6 +6204,19 @@ mod tests {
         });
         let err = build(&unsupported, [&int, &int]).unwrap_err();
         assert!(format!("{err:?}").contains("refused"), "{err:?}");
+        // A flow-space function cannot be called with annotations.
+        let unsupported = source.def("unsupported", |func| {
+            let types = vec![
+                ConstValue::HostObject(add.clone()).into(),
+                ConstValue::None.into(),
+            ];
+            func._annenforceargs_ = Some(types.into());
+        });
+        let err = build(&unsupported, [&int, &int]).unwrap_err();
+        assert!(
+            format!("{err:?}").contains("cannot call argtype 0"),
+            "{err:?}"
+        );
     }
 
     #[test]

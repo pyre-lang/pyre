@@ -2277,6 +2277,8 @@ mod tests {
             _adtmeths: frozendict::from(Vec::new()),
             _hints: frozendict::from(Vec::new()),
             _gckind: GcKind::Gc,
+            _anonym_struct: false,
+            _id: Default::default(),
         }));
         let expected = composite(vec![
             array_items(array_ty.clone()),
@@ -2343,6 +2345,8 @@ mod tests {
             _adtmeths: frozendict::from(Vec::new()),
             _hints: frozendict::from(hints),
             _gckind: GcKind::Gc,
+            _anonym_struct: false,
+            _id: Default::default(),
         }))
     }
 

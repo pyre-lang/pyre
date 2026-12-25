@@ -602,6 +602,15 @@ impl Sig {
             // treat the result uniformly.
             let resolved: SigArgType = match argtype_slot {
                 SigArgType::DynamicCallable(f) => f(inputcells)?,
+                // The body of a flow-space function has no host evaluator, so
+                // `argtype(*inputcells)` needs `EnforcedArg::Function`.
+                SigArgType::Const(ConstValue::HostObject(f))
+                    if f.is_user_function() || f.is_bound_method() =>
+                {
+                    return Err(SignatureError::new(format!(
+                        "{funcname}: cannot call argtype {i}, {f:?}: it has no host-level body",
+                    )));
+                }
                 other => other.clone(),
             };
             let resolved = match resolved {

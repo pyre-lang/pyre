@@ -371,7 +371,11 @@ fn register_builtins() -> HashMap<String, BuiltinAnalyzer> {
         "lltype.malloc",
         crate::translator::rtyper::lltypesystem::lltype::ann_malloc,
     );
-    analyzer_for(&mut reg, "lltype.typeOf", lltype_type_of);
+    analyzer_for(
+        &mut reg,
+        "lltype.typeOf",
+        crate::translator::rtyper::lltypesystem::lltype::ann_typeOf,
+    );
     // `pyre_object::lltype::malloc[_typed]` — GC allocation intrinsics.
     // Keyed by the qualname the HOST_ENV `pyre_object.lltype` module assigns
     // (`flowspace/model.rs`); recognising it as a builtin keeps its body out
@@ -3862,22 +3866,6 @@ fn lltype_cast_int_to_ptr(
         ));
     };
     Ok(somevalue_from_constant_ptrtype(ptr_ty.as_ref()))
-}
-
-/// RPython `ann_typeOf(s_val)` (`lltype.py`).
-fn lltype_type_of(
-    bk: &Rc<Bookkeeper>,
-    args_s: &[Option<SomeValue>],
-    kwds: &HashMap<String, Option<SomeValue>>,
-) -> Result<SomeValue, AnnotatorError> {
-    let (([Some(s_val)], None) | ([], Some(Some(s_val)))) = (args_s, kwds.get("s_val")) else {
-        return Err(AnnotatorError::new("ann_typeOf: expected (s_val)"));
-    };
-    let lltype = crate::translator::rtyper::llannotation::annotation_to_lltype(
-        s_val,
-        Some("in typeOf(): "),
-    )?;
-    bk.immutablevalue(&ConstValue::LowLevelType(Box::new(lltype)))
 }
 
 /// `ForceCastEntry.compute_result_annotation` (`ll2ctypes.py`):
