@@ -13365,7 +13365,7 @@ pub(crate) use self::consteval::{
     attach_foldable_const_lits, discover_foldable_const_lits, discover_raw_struct_paths,
     discover_transparent_scalar_kinds, harvest_named_const_folds, push_named_const_folds,
     register_foldable_const_lits, transparent_scalar_inner_value_for_path,
-    type_flag_for_external_transparent_scalar,
+    type_decl_stores_interior_mut_cell, type_flag_for_external_transparent_scalar,
 };
 pub use self::desugar::callee::discover_fnptr_field_families;
 pub(crate) use self::desugar::callee::{

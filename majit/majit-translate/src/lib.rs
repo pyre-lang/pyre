@@ -3517,9 +3517,13 @@ fn identity_borrow_adt_decl_path(
     if crate::front::mir::is_root_scope_class_root(&path) {
         return Some(path);
     }
-    if crate::front::mir::type_decl_is_fieldless_enum(decl, llbc)
-        || crate::front::mir::type_decl_borrow_is_its_integer(decl, llbc, gc_struct_ids)
-    {
+    if crate::front::mir::type_decl_is_fieldless_enum(decl, llbc) {
+        return Some(path);
+    }
+    if crate::front::mir::type_decl_stores_interior_mut_cell(decl, llbc) {
+        return None;
+    }
+    if crate::front::mir::type_decl_borrow_is_its_integer(decl, llbc, gc_struct_ids) {
         return Some(path);
     }
     if crate::front::mir::transparent_scalar_inner_value_for_path(&path, llbc).is_some() {
@@ -4506,6 +4510,134 @@ mod ty_shape_tests {
                 ..
             }
         ));
+    }
+
+    /// `finish(&self)` of a hasher receives the hasher word from the jitcode,
+    /// so an adapter that reads its register as an address dereferences a
+    /// digest.
+    #[test]
+    fn ty_shape_from_ref_of_plain_integer_newtype_is_borrowed_scalar_adt() {
+        let newtype_of = |ty: Value| {
+            llbc_from_json(json!({
+                "charon_version": "t",
+                "has_errors": false,
+                "translated": {
+                    "crate_name": "fixture",
+                    "fun_decls": [],
+                    "type_decls": [{
+                        "def_id": 0,
+                        "item_meta": item_meta_named(ident_path(&["fixture", "KeyHasher"])),
+                        "kind": {"Struct": [{
+                            "name": null,
+                            "is_positional": true,
+                            "ty": ty,
+                            "attr_info": null
+                        }]},
+                        "layout": json!([{
+                            "key": "fixture-target",
+                            "value": {
+                                "size": 8,
+                                "align": 8,
+                                "variant_layouts": [{"field_offsets": [0]}],
+                                "repr": {"repr_algo": "Rust", "transparent": false}
+                            }
+                        }]),
+                        "ptr_metadata": "None"
+                    }]
+                }
+            }))
+        };
+        let integer = newtype_of(json!({"Scalar": {"Integer": {"Unsigned": "U64"}}}));
+        for (kind, want_mutable) in [("Shared", false), ("Mut", true)] {
+            let shape = ty_shape_from_json(
+                Some(&json!({"Ref": ["_", {"Adt": {"id": 0}}, kind]})),
+                &integer,
+                0,
+            );
+            assert!(
+                matches!(
+                    shape,
+                    TyShape::BorrowedScalarAdt { mutable, ref path }
+                        if mutable == want_mutable && path == "fixture::KeyHasher"
+                ),
+                "{shape:?}"
+            );
+        }
+        // A float payload has no integer representation: the borrow stays an
+        // address.
+        let float = newtype_of(json!({"Scalar": {"Float": "F64"}}));
+        assert!(matches!(
+            ty_shape_from_json(
+                Some(&json!({"Ref": ["_", {"Adt": {"id": 0}}, "Shared"]})),
+                &float,
+                0,
+            ),
+            TyShape::Ref { sized: true, .. }
+        ));
+    }
+
+    /// `TypeIdCell::get(&self)` receives the address of the static cell, so
+    /// an adapter that rebuilds the cell from its register would answer the
+    /// low half of that address. A pointer to an object that holds a cell is
+    /// still the pointer word.
+    #[test]
+    fn ty_shape_from_ref_of_a_cell_wrapper_stays_an_address() {
+        let decl = |id: u64, path: &[&str], ty: Value| {
+            json!({
+                "def_id": id,
+                "item_meta": item_meta_named(ident_path(path)),
+                "kind": {"Struct": [{
+                    "name": null,
+                    "is_positional": true,
+                    "ty": ty,
+                    "attr_info": null
+                }]},
+                "layout": json!([{
+                    "key": "fixture-target",
+                    "value": {
+                        "size": 8,
+                        "align": 8,
+                        "variant_layouts": [{"field_offsets": [0]}],
+                        "repr": {"repr_algo": "Rust", "transparent": true}
+                    }
+                }]),
+                "ptr_metadata": "None"
+            })
+        };
+        let word = json!({"Scalar": {"Integer": {"Unsigned": "U64"}}});
+        let adt = |id: u64| json!({"Adt": {"id": id}});
+        let llbc = llbc_from_json(json!({
+            "charon_version": "t",
+            "has_errors": false,
+            "translated": {
+                "crate_name": "fixture",
+                "fun_decls": [],
+                "type_decls": [
+                    decl(0, &["core", "sync", "atomic", "AtomicU64"], word),
+                    decl(1, &["fixture", "TypeIdCell"], adt(0)),
+                    decl(2, &["fixture", "Object"], adt(0)),
+                    decl(3, &["fixture", "ObjectKey"], json!({"RawPtr": [adt(2), "Mut"]})),
+                ]
+            }
+        }));
+        let borrow_of =
+            |id: u64| ty_shape_from_json(Some(&json!({"Ref": ["_", adt(id), "Shared"]})), &llbc, 0);
+        for cell in [0, 1] {
+            let shape = borrow_of(cell);
+            assert!(
+                matches!(shape, TyShape::Ref { sized: true, .. }),
+                "{shape:?}"
+            );
+        }
+        let key = borrow_of(3);
+        assert!(
+            matches!(
+                key,
+                TyShape::BorrowedScalarAdt { mutable: false, ref path }
+                    if path == "fixture::ObjectKey"
+            ),
+            "{key:?}"
+        );
     }
 
     #[test]
