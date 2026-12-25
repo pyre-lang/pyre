@@ -239,17 +239,17 @@ charter §3.9 instead).
   to **1.02M LOC** vs **66.2k** for RPython's non-test
   `flowspace` + `annotator` + `rtyper` + `translator` + `jit/codewriter` (~15×). Collapses with F5/F9.
 - **F25 — Incomplete `pypyjit` app-level module. [v]**
-  `pyre-interpreter/src/module/pypyjit/mod.rs` exposes 10 entries
+  `pyre-interpreter/src/module/pypyjit/mod.rs` exposes 17 entries
   (`set_param`, `defaults`, `PARAMETER_DOCS`, `residual_call`,
-  `get_jitcell_at_key`, `dont_trace_here`, `mark_as_being_traced`,
-  `trace_next_iteration`, `trace_next_iteration_hash`, `releaseall`) vs 19
-  live `interpleveldefs` + `defaults` in `pypy/module/pypyjit/moduledef.py`
-  (still missing `not_from_assembler`, `hooks.py` / `JitHookInterface`, and
-  `interp_resop.py`: `set_compile_hook`, `set_abort_hook`,
-  `set_trace_too_long_hook`, `get_stats_snapshot`, `get_stats_asmmemmgr`,
-  `ResOperation`, `GuardOp`, `DebugMergePoint`, `JitLoopInfo`). The portal
-  hooks themselves are ported: `get_location`, `should_unroll_one_iteration`
-  and `_get_adapted_tick_counter` live in `pyre-jit/src/eval.rs`.
+  `not_from_assembler`, `get_jitcell_at_key`, `dont_trace_here`,
+  `mark_as_being_traced`, `trace_next_iteration`, `trace_next_iteration_hash`,
+  `releaseall`, `get_stats_snapshot`, `get_stats_asmmemmgr`, `ResOperation`,
+  `GuardOp`, `DebugMergePoint`, `JitLoopInfo`) vs 19 live `interpleveldefs` +
+  `defaults` in `pypy/module/pypyjit/moduledef.py` (still missing `hooks.py` /
+  `JitHookInterface`: `set_compile_hook`, `set_abort_hook`,
+  `set_trace_too_long_hook`). The portal hooks themselves are ported:
+  `get_location`, `should_unroll_one_iteration` and `_get_adapted_tick_counter`
+  live in `pyre-jit/src/eval.rs`.
 - **F26 — Three tracing-time frame structs vs upstream's single `MIFrame`. [v]**
   Pyre carries (a) `majit-metainterp/src/pyjitpl/frame.rs::MIFrame` (unused by
   pyre's FBW walker, maintained for `#[jit_interp]` examples), (b)

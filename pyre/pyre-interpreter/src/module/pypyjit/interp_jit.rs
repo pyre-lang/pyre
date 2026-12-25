@@ -1,8 +1,7 @@
-//! `pypy/module/pypyjit/interp_jit.py` — the public `set_param` entry.
+//! `pypy/module/pypyjit/interp_jit.py` — app-level JIT control and helper surface.
 //!
-//! The rest of that module (the driver, dispatch, `residual_call`) stays in
-//! the JIT crates. This file owns only the function `moduledef.py` binds as
-//! `interp_jit.set_param`.
+//! The driver and dispatch stay in `pyre-jit` / `majit-metainterp`; this file
+//! owns the functions and `not_from_assembler` type exposed by `moduledef.py`.
 
 /// interp_jit.py — `set_param(space, __args__)`.
 ///
@@ -339,6 +338,184 @@ pub(super) fn trace_next_iteration_hash(
     Ok(pyre_object::w_none())
 }
 
+/// `pypy/module/pypyjit/interp_jit.py` `W_NotFromAssembler`.
+pub(crate) mod not_from_assembler {
+    use pyre_object::*;
+
+    #[pyre_interpreter::pyre_class("not_from_assembler")]
+    pub struct W_NotFromAssembler {
+        pub(crate) w_callable: PyObjectRef,
+    }
+
+    #[pyre_interpreter::pyre_methods(doc = "\
+A decorator that returns a callable that invokes the original
+callable, but not from the JIT-produced assembler.  It is called
+from the interpreted mode, and from the JIT creation (pyjitpl) or
+exiting (blackhole) steps, but just not from the final assembler.
+
+Note that the return value of the callable is ignored, because
+there is no reasonable way to guess what it should be in case the
+function is not called.  Instead, calling the callable returns
+the callable itself, for convenience (see below).
+
+This is meant to be used notably in sys.settrace() for coverage-
+like tools.  For that purpose, if g = not_from_assembler(f), then
+'g(*args)' may call 'f(*args)' or not.  As g() always returns g
+itself, you can directly set sys.settrace(g).
+")]
+    impl W_NotFromAssembler {}
+
+    fn descr_new(args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interpreter::PyError> {
+        let _ = type_object();
+        let Some(&callable) = args.get(1) else {
+            return Err(pyre_interpreter::PyError::type_error(
+                "not_from_assembler() missing 1 required positional argument: 'callable'",
+            ));
+        };
+        let roots = pyre_object::gc_roots::push_roots();
+        let callable_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = roots.pin_root(callable);
+        let obj = W_NotFromAssembler::allocate(W_NotFromAssembler {
+            ob: PyObject {
+                ob_type: std::ptr::null(),
+                w_class: std::ptr::null_mut(),
+            },
+            w_callable: roots.get(callable_slot),
+        });
+        drop(roots);
+        Ok(obj)
+    }
+
+    /// `interp_jit.py` `_call_not_in_trace` — returns `()` so LLBC lowers it
+    /// to `ValueType::Void`, matching `jtransform.rs`'s `jit.not_in_trace` check.
+    #[majit_macros::not_in_trace]
+    pub(crate) fn _call_not_in_trace(
+        w_callable: PyObjectRef,
+        args: &[PyObjectRef],
+    ) -> Result<(), pyre_interpreter::PyError> {
+        let _ = pyre_interpreter::call::call_function_impl_result(w_callable, args)?;
+        Ok(())
+    }
+
+    /// Keyword-forwarding sibling of [`_call_not_in_trace`].
+    #[majit_macros::not_in_trace]
+    pub(crate) fn _call_not_in_trace_args(
+        w_callable: PyObjectRef,
+        args: &pyre_interpreter::argument::Arguments,
+    ) -> Result<(), pyre_interpreter::PyError> {
+        let _ = pyre_interpreter::baseobjspace::call_args(w_callable, args)?;
+        Ok(())
+    }
+
+    pub(crate) fn not_from_assembler_call(
+        args: &[PyObjectRef],
+    ) -> Result<PyObjectRef, pyre_interpreter::PyError> {
+        let Some((&self_obj, rest)) = args.split_first() else {
+            return Err(pyre_interpreter::PyError::type_error(
+                "descriptor '__call__' of 'not_from_assembler' object needs an argument",
+            ));
+        };
+        let Some(this) = W_NotFromAssembler::from_obj(self_obj) else {
+            return pyre_interpreter::gateway::receiver_mismatch(
+                "not_from_assembler",
+                "__call__",
+                Some(self_obj),
+            );
+        };
+        let roots = pyre_object::gc_roots::push_roots();
+        let self_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = roots.pin_root(self_obj);
+        let w_callable = this.w_callable;
+        _call_not_in_trace(w_callable, rest)?;
+        let out = roots.get(self_slot);
+        drop(roots);
+        Ok(out)
+    }
+
+    pub(crate) fn not_from_assembler_call_args(
+        self_obj: PyObjectRef,
+        args: &pyre_interpreter::argument::Arguments,
+    ) -> Result<PyObjectRef, pyre_interpreter::PyError> {
+        let Some(this) = W_NotFromAssembler::from_obj(self_obj) else {
+            return pyre_interpreter::gateway::receiver_mismatch(
+                "not_from_assembler",
+                "__call__",
+                Some(self_obj),
+            );
+        };
+        let roots = pyre_object::gc_roots::push_roots();
+        let self_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = roots.pin_root(self_obj);
+        let w_callable = this.w_callable;
+        _call_not_in_trace_args(w_callable, args)?;
+        let out = roots.get(self_slot);
+        drop(roots);
+        Ok(out)
+    }
+
+    /// Initialize `not_from_assembler` flags and passthrough `__call__` once.
+    pub(crate) fn public_type() -> PyObjectRef {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        let ty = type_object();
+        INIT.call_once(|| {
+            let roots = pyre_object::gc_roots::push_roots();
+            let ty_slot = pyre_object::gc_roots::shadow_stack_len();
+            let _ = roots.pin_root(ty);
+            let dict = unsafe { pyre_object::w_type_get_dict_ptr(ty) } as PyObjectRef;
+            let dict_slot = pyre_object::gc_roots::shadow_stack_len();
+            let _ = roots.pin_root(dict);
+            unsafe {
+                pyre_object::w_type_set_acceptable_as_base_class(
+                    pyre_object::gc_roots::shadow_stack_get(ty_slot),
+                    false,
+                );
+            }
+            let new_descr = pyre_interpreter::typedef::make_new_descr_with_signature(
+                descr_new,
+                pyre_interpreter::gateway::Signature::new(
+                    vec!["cls", "callable"],
+                    None,
+                    None,
+                    0,
+                    1,
+                ),
+            );
+            let new_descr_slot = pyre_object::gc_roots::shadow_stack_len();
+            let _ = roots.pin_root(new_descr);
+            unsafe {
+                pyre_object::w_dict_setitem_str(
+                    pyre_object::gc_roots::shadow_stack_get(dict_slot),
+                    "__new__",
+                    pyre_object::gc_roots::shadow_stack_get(new_descr_slot),
+                );
+            }
+            let call_descr = pyre_interpreter::gateway::make_builtin_function_passthrough1(
+                "__call__",
+                not_from_assembler_call,
+                not_from_assembler_call_args,
+            );
+            let call_descr_slot = pyre_object::gc_roots::shadow_stack_len();
+            let _ = roots.pin_root(call_descr);
+            unsafe {
+                pyre_object::w_dict_setitem_str(
+                    pyre_object::gc_roots::shadow_stack_get(dict_slot),
+                    "__call__",
+                    pyre_object::gc_roots::shadow_stack_get(call_descr_slot),
+                );
+            }
+        });
+        ty
+    }
+
+    #[cfg(majit_fnaddr_fragments)]
+    pub(crate) mod __majit_fnaddr {
+        include!(concat!(
+            env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+            "/pyre_interpreter__module__pypyjit__interp_jit__not_from_assembler.rs"
+        ));
+    }
+}
+
 /// `pypy/module/pypyjit/interp_jit.py` `releaseall`.
 #[majit_macros::dont_look_inside]
 pub(super) fn releaseall(
@@ -472,4 +649,69 @@ mod tests {
         assert!(trace_next_iteration_hash(&[pyre_object::w_int_new(42)]).is_ok());
         assert!(releaseall(&[]).is_ok());
     }
+
+    #[test]
+    fn not_from_assembler_returns_self_and_forwards_args_and_errors() {
+        let _ctx = pyre_interpreter::PyExecutionContext::default();
+        let ty = not_from_assembler::public_type();
+        assert!(unsafe { !pyre_object::w_type_get_acceptable_as_base_class(ty) });
+
+        let echo = pyre_interpreter::gateway::make_module_builtin_function_passthrough0(
+            "echo",
+            |_pos| Ok(pyre_object::w_int_new(42)),
+            |_args| Ok(pyre_object::w_int_new(42)),
+        );
+        let wrapper =
+            pyre_interpreter::call::call_function_impl_result(ty, &[echo]).expect("new failed");
+        let ret = not_from_assembler::not_from_assembler_call(&[
+            wrapper,
+            pyre_object::w_int_new(3),
+            pyre_object::w_int_new(4),
+        ])
+        .unwrap();
+        assert_eq!(ret, wrapper);
+
+        let kw_args = pyre_interpreter::argument::Arguments::from_owned_vecs(
+            vec![pyre_object::w_int_new(1)],
+            Some(vec![pyre_object::w_str_new_managed("k")]),
+            Some(vec![pyre_object::w_int_new(2)]),
+            true,
+            false,
+        )
+        .unwrap();
+        let ret_kw = not_from_assembler::not_from_assembler_call_args(wrapper, &kw_args).unwrap();
+        assert_eq!(ret_kw, wrapper);
+
+        let raiser = pyre_interpreter::gateway::make_module_builtin_function_passthrough0(
+            "raiser",
+            |_pos| Err(pyre_interpreter::PyError::value_error("boom")),
+            |_args| Err(pyre_interpreter::PyError::value_error("boom")),
+        );
+        let rwrapper =
+            pyre_interpreter::call::call_function_impl_result(ty, &[raiser]).expect("new failed");
+        let err = not_from_assembler::not_from_assembler_call(&[rwrapper]).unwrap_err();
+        assert_eq!(err.kind, pyre_interpreter::PyErrorKind::ValueError);
+        assert!(err.message_text().contains("boom"));
+
+        // Upstream `not_from_assembler_new` ignores `w_subtype` and returns
+        // a concrete `not_from_assembler` instance.
+        let int_ty = pyre_interpreter::typedef::gettypeobject(&pyre_object::pyobject::INT_TYPE);
+        let nfa_new = pyre_interpreter::baseobjspace::getattr_str(ty, "__new__").unwrap();
+        let ignored_sub =
+            pyre_interpreter::call::call_function_impl_result(nfa_new, &[int_ty, echo]).unwrap();
+        assert_eq!(
+            pyre_interpreter::typedef::r#type(ignored_sub)
+                .unwrap()
+                .as_ptr(),
+            ty
+        );
+    }
+}
+
+#[cfg(majit_fnaddr_fragments)]
+pub(crate) mod __majit_fnaddr {
+    include!(concat!(
+        env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+        "/pyre_interpreter__module__pypyjit__interp_jit.rs"
+    ));
 }

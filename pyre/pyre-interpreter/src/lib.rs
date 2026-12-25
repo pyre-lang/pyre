@@ -1633,6 +1633,7 @@ pub const MODULE_FIRST_TYPE_ID: u32 = if cfg!(target_arch = "wasm32") {
 pub fn module_gc_types() -> Vec<crate::importing::ModuleGcType> {
     let mut types = Vec::new();
     crate::module::_functools::gc_types(&mut types);
+    crate::module::pypyjit::gc_types(&mut types);
     #[cfg(all(windows, feature = "host_env"))]
     crate::module::_winreg::interp_winreg::gc_types(&mut types);
     // `methodobject.py W_PyCFunctionObject` / `W_PyCMethodObject`: interpreter

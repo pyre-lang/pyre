@@ -22615,6 +22615,36 @@ pub mod counters {
     /// jit.py `Counters.TOTAL_FREED_BRIDGES`.  See the
     /// [`TOTAL_COMPILED_LOOPS`] note for the adaptation status.
     pub const TOTAL_FREED_BRIDGES: i32 = 25;
+
+    /// `rpython/rlib/jit.py` `Counters.counter_names` in exact index order.
+    pub const COUNTER_NAMES: [&str; 26] = [
+        "TRACING",
+        "BACKEND",
+        "OPS",
+        "HEAPCACHED_OPS",
+        "RECORDED_OPS",
+        "GUARDS",
+        "OPT_OPS",
+        "OPT_GUARDS",
+        "OPT_GUARDS_SHARED",
+        "OPT_FORCINGS",
+        "OPT_VECTORIZE_TRY",
+        "OPT_VECTORIZED",
+        "ABORT_TOO_LONG",
+        "ABORT_BRIDGE",
+        "ABORT_BAD_LOOP",
+        "ABORT_ESCAPE",
+        "ABORT_FORCE_QUASIIMMUT",
+        "ABORT_SEGMENTED_TRACE",
+        "FORCE_VIRTUALIZABLES",
+        "NVIRTUALS",
+        "NVHOLES",
+        "NVREUSED",
+        "TOTAL_COMPILED_LOOPS",
+        "TOTAL_COMPILED_BRIDGES",
+        "TOTAL_FREED_LOOPS",
+        "TOTAL_FREED_BRIDGES",
+    ];
 }
 
 impl SwitchToBlackhole {
@@ -40734,5 +40764,26 @@ mod forget_optimization_info_tests {
         forget_optimization_info(&[emitted, guard]);
 
         assert!(matches!(recorded.get_forwarded(), Forwarded::None));
+    }
+
+    #[test]
+    fn test_counter_names_match_constants() {
+        assert_eq!(counters::COUNTER_NAMES.len(), 26);
+        assert_eq!(
+            counters::COUNTER_NAMES[counters::TRACING as usize],
+            "TRACING"
+        );
+        assert_eq!(
+            counters::COUNTER_NAMES[counters::BACKEND as usize],
+            "BACKEND"
+        );
+        assert_eq!(
+            counters::COUNTER_NAMES[counters::ABORT_TOO_LONG as usize],
+            "ABORT_TOO_LONG"
+        );
+        assert_eq!(
+            counters::COUNTER_NAMES[counters::TOTAL_FREED_BRIDGES as usize],
+            "TOTAL_FREED_BRIDGES"
+        );
     }
 }

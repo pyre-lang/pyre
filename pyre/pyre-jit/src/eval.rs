@@ -8308,45 +8308,33 @@ pub fn _get_adapted_tick_counter() -> usize {
     decr_by
 }
 
-#[derive(Clone, Copy)]
-pub struct W_NotFromAssembler {
-    space: pyre_object::PyObjectRef,
-    w_callable: pyre_object::PyObjectRef,
-}
-
-impl W_NotFromAssembler {
-    pub fn __init__(
-        &mut self,
-        space: pyre_object::PyObjectRef,
-        w_callable: pyre_object::PyObjectRef,
-    ) {
-        self.space = space;
-        self.w_callable = w_callable;
+fn get_stats_snapshot_via_driver() -> pyre_interpreter::call::JitStatsSnapshotData {
+    let Some(pair) = existing_driver_pair() else {
+        return pyre_interpreter::call::JitStatsSnapshotData::default();
+    };
+    let loop_run_times = pair
+        .0
+        .get_all_loop_runs()
+        .into_iter()
+        .map(|r| (r.type_, r.number, r.counter))
+        .collect();
+    let profiler = pair.0.profiler();
+    let mut counters = [0usize; 26];
+    for (i, slot) in counters.iter_mut().enumerate() {
+        *slot = profiler.get_counter(i as i32).unwrap_or(0);
     }
-
-    pub fn descr_call(&self, __args__: &[pyre_object::PyObjectRef]) -> Self {
-        _call_not_in_trace(self.space, self.w_callable, __args__);
-        *self
+    let tracing_time = profiler
+        .get_times(majit_metainterp::counters::TRACING)
+        .unwrap_or(0.0);
+    let backend_time = profiler
+        .get_times(majit_metainterp::counters::BACKEND)
+        .unwrap_or(0.0);
+    pyre_interpreter::call::JitStatsSnapshotData {
+        loop_run_times,
+        counters,
+        tracing_time,
+        backend_time,
     }
-}
-
-pub fn not_from_assembler_new(
-    space: pyre_object::PyObjectRef,
-    _w_subtype: pyre_object::PyObjectRef,
-    w_callable: pyre_object::PyObjectRef,
-) -> W_NotFromAssembler {
-    let _ = _w_subtype;
-    W_NotFromAssembler { space, w_callable }
-}
-
-#[allow(unused_variables)]
-pub fn _call_not_in_trace(
-    space: pyre_object::PyObjectRef,
-    w_callable: pyre_object::PyObjectRef,
-    args: &[pyre_object::PyObjectRef],
-) {
-    let _ = space;
-    let _ = pyre_interpreter::baseobjspace::call_function(w_callable, args);
 }
 
 #[inline]
@@ -15115,6 +15103,7 @@ pub fn init_jit_hooks() {
     pyre_interpreter::call::register_trace_next_iteration_hook(trace_next_iteration_hook);
     pyre_interpreter::call::register_trace_next_iteration_hash_hook(trace_next_iteration_hash_hook);
     pyre_interpreter::call::register_releaseall_hook(release_all_loops_via_driver);
+    pyre_interpreter::call::register_get_stats_snapshot_hook(get_stats_snapshot_via_driver);
     pyre_interpreter::call::register_unpack_merge_hook(unpack_merge_point_jit);
     pyre_interpreter::call::register_unpack_portal_runner_hook(unpackiterable_ll_portal_runner);
     pyre_interpreter::call::register_list_extend_merge_hook(list_extend_merge_point_jit);
@@ -15185,6 +15174,7 @@ pub(crate) fn ensure_pyre_jit_process_setup() {
             trace_next_iteration_hash_hook,
         );
         pyre_interpreter::call::register_releaseall_hook(release_all_loops_via_driver);
+        pyre_interpreter::call::register_get_stats_snapshot_hook(get_stats_snapshot_via_driver);
         pyre_interpreter::call::register_unpack_merge_hook(unpack_merge_point_jit);
         pyre_interpreter::call::register_unpack_portal_runner_hook(unpackiterable_ll_portal_runner);
         pyre_interpreter::call::register_list_extend_merge_hook(list_extend_merge_point_jit);
@@ -26704,6 +26694,10 @@ mod tests {
         ));
         pyre_interpreter::call::dont_trace_here(0, false, w_code);
         assert!(pyre_interpreter::call::get_jitcell_at_key(0, false, w_code));
+        let snap = pyre_interpreter::call::get_stats_snapshot();
+        assert_eq!(snap.counters.len(), 26);
+        assert!(snap.tracing_time >= 0.0);
+        assert!(snap.backend_time >= 0.0);
         pyre_interpreter::call::releaseall();
     }
 }

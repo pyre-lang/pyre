@@ -12182,6 +12182,16 @@ impl<S: JitState> JitDriver<S> {
         self.meta_shared.assembler_memory_stats()
     }
 
+    /// Access the shared `JitProfiler` (`rpython/jit/metainterp/jitprof.py`).
+    pub fn profiler(&self) -> &crate::jitprof::JitProfiler {
+        &self.meta_shared.staticdata.profiler
+    }
+
+    /// Read loop-execution counters (`rpython/rlib/jit_hooks.py` `stats_get_loop_run_times`).
+    pub fn get_all_loop_runs(&self) -> Vec<majit_backend::LoopRun> {
+        self.meta_shared.backend_mut().get_all_loop_runs()
+    }
+
     /// Read the `i`th reason-keyed abort tally, indexed as
     /// [`crate::jitprof::ABORT_COUNTER_KINDS`]. Breaks a `loops_aborted`
     /// total down by `Counters.ABORT_*` for a caller that cannot reach the

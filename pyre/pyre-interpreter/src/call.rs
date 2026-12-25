@@ -685,6 +685,41 @@ pub fn releaseall() {
     }
 }
 
+/// Plain data returned by `jit_hooks.stats_get_*` for `pypyjit.get_stats_snapshot`.
+#[derive(Clone, Debug)]
+pub struct JitStatsSnapshotData {
+    pub loop_run_times: Vec<(u8, i64, i64)>,
+    pub counters: [usize; 26],
+    pub tracing_time: f64,
+    pub backend_time: f64,
+}
+
+impl Default for JitStatsSnapshotData {
+    fn default() -> Self {
+        Self {
+            loop_run_times: Vec::new(),
+            counters: [0; 26],
+            tracing_time: 0.0,
+            backend_time: 0.0,
+        }
+    }
+}
+
+type GetStatsSnapshotFn = fn() -> JitStatsSnapshotData;
+majit_gc::oncelock_fn_static!(static GET_STATS_SNAPSHOT_HOOK: OnceLock<GetStatsSnapshotFn>);
+
+pub fn register_get_stats_snapshot_hook(f: GetStatsSnapshotFn) {
+    let _ = GET_STATS_SNAPSHOT_HOOK.set(f);
+}
+
+#[majit_macros::dont_look_inside]
+pub fn get_stats_snapshot() -> JitStatsSnapshotData {
+    match GET_STATS_SNAPSHOT_HOOK.get() {
+        Some(hook) => hook(),
+        None => JitStatsSnapshotData::default(),
+    }
+}
+
 /// jd1 (`unpackiterable_driver`) merge-point hook. pyre-interpreter cannot
 /// import pyre-jit (its upper crate), so the JIT registers this at boot and the
 /// `unpackiterable_driver.jit_merge_point` marker calls through it. Mirrors the
