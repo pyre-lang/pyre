@@ -9710,19 +9710,74 @@ fn list_extend_resolve_jit_cell(
 ///
 /// `warmspot.py` `rewrite_can_enter_jits` inserts `can_enter_jit` at a
 /// portal that has none in source. This hook is that `maybe_enter_jit` body.
+///
+/// The loop is `warmspot.py handle_jitexception`'s `while True`: the first
+/// thing `portal_ptr(*args)` does is reach this merge point again, so
+/// `ContinueRunningNormally` repeats the decision here and native stack use
+/// does not grow with the number of guard failures.
 fn list_extend_merge_point_jit(
+    mut strategy_type: i64,
+    mut greenkey: pyre_object::PyObjectRef,
+    mut w_iterator: pyre_object::PyObjectRef,
+    mut w_list: pyre_object::PyObjectRef,
+    mut i: i64,
+    mut root_base: i64,
+) -> Option<Result<i64, pyre_interpreter::PyError>> {
+    let mut continued_list_slot = None;
+    loop {
+        match list_extend_maybe_compile_and_run(
+            strategy_type,
+            greenkey,
+            w_iterator,
+            w_list,
+            i,
+            root_base,
+        ) {
+            Err(args) => {
+                continued_list_slot = Some(args.list_slot);
+                greenkey = args.greenkey;
+                root_base = args.root_base as i64;
+                i = args.count;
+                w_iterator = pyre_object::gc_roots::shadow_stack_get(args.root_base);
+                w_list = pyre_object::gc_roots::shadow_stack_get(args.list_slot);
+                strategy_type = unsafe { pyre_object::listobject::w_list_strategy(w_list) } as i64;
+            }
+            Ok(None) => {
+                // The suspended portal still holds the `i` it entered with, so
+                // interpreting on from a later merge point takes a call that
+                // starts there. The decision may have traced an iteration,
+                // which runs `next` and can move all three references.
+                let list_slot = continued_list_slot?;
+                let root_base = root_base as usize;
+                return Some(
+                    pyre_interpreter::type_methods::list_extend_portal(
+                        pyre_object::gc_roots::shadow_stack_get(root_base + 2),
+                        pyre_object::gc_roots::shadow_stack_get(root_base),
+                        pyre_object::gc_roots::shadow_stack_get(list_slot),
+                    )
+                    .map(|n| i + n),
+                );
+            }
+            Ok(result) => return result,
+        }
+    }
+}
+
+/// `warmstate.py maybe_compile_and_run` at `_do_extend_jitdriver`'s merge
+/// point. `Ok(None)` leaves the iteration to the interpreter.
+fn list_extend_maybe_compile_and_run(
     strategy_type: i64,
     greenkey: pyre_object::PyObjectRef,
     w_iterator: pyre_object::PyObjectRef,
     w_list: pyre_object::PyObjectRef,
     i: i64,
     root_base: i64,
-) -> Option<Result<i64, pyre_interpreter::PyError>> {
+) -> Result<Option<Result<i64, pyre_interpreter::PyError>>, ListExtendContinue> {
     if !driver_jit_enabled() {
-        return None;
+        return Ok(None);
     }
     if greenkey.is_null() || w_iterator.is_null() || w_list.is_null() {
-        return None;
+        return Ok(None);
     }
     debug_assert_eq!(
         pyre_object::gc_roots::shadow_stack_get(root_base as usize),
@@ -9766,7 +9821,7 @@ fn list_extend_merge_point_jit(
         majit_metainterp::warmstate::HotResult::StartTracing => (cell_key, true),
         majit_metainterp::warmstate::HotResult::RunCompiled => (compiled_key, false),
         majit_metainterp::warmstate::HotResult::NotHot
-        | majit_metainterp::warmstate::HotResult::AlreadyTracing => return None,
+        | majit_metainterp::warmstate::HotResult::AlreadyTracing => return Ok(None),
     };
     if majit_metainterp::majit_log_enabled() {
         eprintln!(
@@ -12741,34 +12796,44 @@ fn cancel_drain_tracing(
     Some(run_blackhole_interp_to_cancel_tracing(meta, stb))
 }
 
-/// `warmspot.py handle_jitexception` `ContinueRunningNormally` →
-/// `portal_ptr(*args)` for `_do_extend_jitdriver`.
+/// `jitexc.py ContinueRunningNormally` for `_do_extend_jitdriver`: the
+/// arguments of the next `portal_ptr(*args)`.
 ///
-/// Extracted reds are `save_point`, `root_base`, `items_slot`, `count`
-/// (`jd3_live_values_at`). Re-entering the portal re-reads
-/// `type(w_list.strategy)` at the merge point. Continuing the assembler
-/// token the door entered would keep the starting greens.
-fn list_extend_portal_ptr_from_reds(
-    red_int: &[i64],
+/// `strategy_type` is absent: the merge point re-reads
+/// `type(w_list.strategy)`, so the next procedure token is looked up under
+/// the greens the list has then.
+struct ListExtendContinue {
     greenkey: pyre_object::PyObjectRef,
-) -> Option<Result<i64, pyre_interpreter::error::PyError>> {
-    let root_base = red_int.get(1).copied()? as usize;
-    let list_slot = red_int.get(2).copied()? as usize;
-    let count = red_int.get(3).copied()?;
-    let greenkey = if greenkey.is_null() {
-        pyre_object::gc_roots::shadow_stack_get(root_base + 2)
-    } else {
-        greenkey
-    };
-    let w_iterator = pyre_object::gc_roots::shadow_stack_get(root_base);
-    let w_list = pyre_object::gc_roots::shadow_stack_get(list_slot);
-    if greenkey.is_null() || w_iterator.is_null() || w_list.is_null() {
-        return None;
+    root_base: usize,
+    list_slot: usize,
+    count: i64,
+}
+
+impl ListExtendContinue {
+    /// Extracted reds are `save_point`, `root_base`, `items_slot`, `count`
+    /// (`jd3_live_values_at`).
+    fn from_reds(red_int: &[i64], greenkey: pyre_object::PyObjectRef) -> Option<Self> {
+        let root_base = red_int.get(1).copied()? as usize;
+        let list_slot = red_int.get(2).copied()? as usize;
+        let count = red_int.get(3).copied()?;
+        let greenkey = if greenkey.is_null() {
+            pyre_object::gc_roots::shadow_stack_get(root_base + 2)
+        } else {
+            greenkey
+        };
+        if greenkey.is_null()
+            || pyre_object::gc_roots::shadow_stack_get(root_base).is_null()
+            || pyre_object::gc_roots::shadow_stack_get(list_slot).is_null()
+        {
+            return None;
+        }
+        Some(Self {
+            greenkey,
+            root_base,
+            list_slot,
+            count,
+        })
     }
-    Some(
-        pyre_interpreter::type_methods::list_extend_portal(greenkey, w_iterator, w_list)
-            .map(|n| count + n),
-    )
 }
 
 /// Drive one jd3 trace of `list_extend_portal`. Residuals run on the live
@@ -12787,7 +12852,7 @@ fn drive_list_extend_trace(
     w_list: pyre_object::PyObjectRef,
     count: i64,
     portal_root_base: i64,
-) -> Option<Result<i64, pyre_interpreter::PyError>> {
+) -> Result<Option<Result<i64, pyre_interpreter::PyError>>, ListExtendContinue> {
     use majit_metainterp::BackEdgeAction;
 
     let _exc_scope = crate::call_jit::ResidualExceptionScope::park(false);
@@ -12796,7 +12861,7 @@ fn drive_list_extend_trace(
         match ready_portal_mainjitcode(pyre_jit_trace::extend_state::LIST_EXTEND_PORTAL_KEY) {
             Some(jc) => jc,
             None => {
-                return None;
+                return Ok(None);
             }
         };
 
@@ -12811,7 +12876,7 @@ fn drive_list_extend_trace(
         .and_then(|r| r.cell.as_ref())
         .is_some_and(|cell| cell.is_tracing())
     {
-        return None;
+        return Ok(None);
     }
     let mut driver = NestedTraceGuard::enter(driver);
     let greenkey_raw = roots.get(base);
@@ -13079,7 +13144,7 @@ fn drive_list_extend_trace(
                 let (stop, err) = err.matches_stop_iteration_keep();
                 if !stop {
                     drop(driver);
-                    return Some(Err(err));
+                    return Ok(Some(Err(err)));
                 }
             }
             crate::call_jit::drain_backend_jit_exc();
@@ -13089,7 +13154,10 @@ fn drive_list_extend_trace(
             pyre_interpreter::eval::set_in_flight_exception(pyre_object::PY_NULL);
             pyre_interpreter::call::clear_call_error();
             drop(driver);
-            return list_extend_portal_ptr_from_reds(&reds, crn_greenkey);
+            return match ListExtendContinue::from_reds(&reds, crn_greenkey) {
+                Some(args) => Err(args),
+                None => Ok(None),
+            };
         }
         if let Err(err) = pyre_interpreter::stack_check::drain_jit_pending_exception() {
             let (stop, err) = err.matches_stop_iteration_keep();
@@ -13110,7 +13178,7 @@ fn drive_list_extend_trace(
                 majit_metainterp::blackhole::GUARD_EXC_VALUE.with(|c| c.set(0));
                 pyre_interpreter::eval::set_in_flight_exception(pyre_object::PY_NULL);
                 pyre_interpreter::call::clear_call_error();
-                return Some(Err(err));
+                return Ok(Some(Err(err)));
             }
         }
         // Escape paths carry no portal integer, so they fall back to
@@ -13148,10 +13216,10 @@ fn drive_list_extend_trace(
         majit_metainterp::blackhole::GUARD_EXC_VALUE.with(|c| c.set(0));
         pyre_interpreter::eval::set_in_flight_exception(pyre_object::PY_NULL);
         pyre_interpreter::call::clear_call_error();
-        return parked_i.map(Ok);
+        return Ok(parked_i.map(Ok));
     }
     if !matches!(action, BackEdgeAction::StartedTracing) {
-        return None;
+        return Ok(None);
     }
     let mut tracing_session = driver.tracing_session();
     let meta = tracing_session.meta_mut();
@@ -13271,7 +13339,7 @@ fn drive_list_extend_trace(
             let jump_boxes = jump_boxes_of(meta, &jump_args);
             meta.compile_loop(&jump_boxes);
         }
-        None
+        Ok(None)
     } else if let Some(TraceAction::Finish {
         finish_args,
         finish_arg_types,
@@ -13313,7 +13381,7 @@ fn drive_list_extend_trace(
             pyre_interpreter::eval::set_in_flight_exception(pyre_object::PY_NULL);
             pyre_interpreter::call::clear_call_error();
         }
-        result
+        Ok(result)
     } else if let Some(outcome) = cancel_drain_tracing(meta, &drove) {
         use majit_metainterp::jitexc::JitException;
         // Effects already ran (`publish_walk_abort_handoff` kept the
@@ -13326,29 +13394,20 @@ fn drive_list_extend_trace(
         pyre_interpreter::eval::set_in_flight_exception(pyre_object::PY_NULL);
         pyre_interpreter::call::clear_call_error();
         match &outcome {
-            JitException::ContinueRunningNormally(_) => match list_extend_portal_runner(&outcome) {
-                Ok((majit_metainterp::blackhole::BhReturnType::Int, result)) => Some(Ok(result)),
-                Ok(_) => None,
-                Err(failure) => match failure.into_exception() {
-                    JitException::ExitFrameWithExceptionRef(value) => {
-                        Some(Err(pyre_interpreter::pyerror_from_rpyexc_value(
-                            value.0 as pyre_object::PyObjectRef,
-                        )))
-                    }
-                    other => {
-                        panic!("jd3 cancel_tracing CRN re-entry: unexpected portal exit {other:?}")
-                    }
-                },
-            },
-            JitException::DoneWithThisFrameInt(i) => Some(Ok(*i)),
-            JitException::ExitFrameWithExceptionRef(value) => Some(Err(
+            JitException::ContinueRunningNormally(args) => Err(ListExtendContinue::from_reds(
+                &args.red_int,
+                args.green_ref.first().copied().unwrap_or(0) as pyre_object::PyObjectRef,
+            )
+            .expect("jd3 cancel_tracing: ContinueRunningNormally carries the portal's reds")),
+            JitException::DoneWithThisFrameInt(i) => Ok(Some(Ok(*i))),
+            JitException::ExitFrameWithExceptionRef(value) => Ok(Some(Err(
                 pyre_interpreter::pyerror_from_rpyexc_value(value.0 as pyre_object::PyObjectRef),
-            )),
+            ))),
             other => panic!("jd3 cancel_tracing: unexpected portal exit {other:?}"),
         }
     } else {
         meta.abort_trace(false);
-        None
+        Ok(None)
     }
 }
 
