@@ -7719,6 +7719,25 @@ pub(crate) fn derive_subject_inputcells(
                     }
                 }
             }
+            // A pointer-niche `Option<&T>` whose `T` is no registered GC
+            // struct has no `class_root`; `tyref_to_value_type_with` names
+            // `T` in the `Ref`. The formal is that class made nullable
+            // (`model.py` `SomeInstance.noneify`), the cell a caller's
+            // `Option<&T>` supplies. The classdef-less shell would widen
+            // the caller's cell to the classless instance.
+            if let (None, crate::model::ValueType::Ref(Some(pointee)), Some(bk)) =
+                (class_root, ty, bookkeeper)
+            {
+                let s_pointee = bk.by_value_payload_annotation(pointee);
+                if !matches!(s_pointee, crate::annotator::model::SomeValue::Impossible) {
+                    cells.push(
+                        crate::annotator::bookkeeper::Bookkeeper::nullable_raw_ptr_annotation(
+                            s_pointee,
+                        ),
+                    );
+                    continue;
+                }
+            }
             if crate::translator::rtyper::cutover::rtyper_verbose_enabled()
                 && matches!(ty, crate::model::ValueType::Ref(_))
             {
@@ -10157,6 +10176,63 @@ mod tests {
             s.can_be_none,
             "niche Option of a GC instance is SomeInstance(can_be_None=True)"
         );
+    }
+
+    /// `Option<&T>` of a Rust-layout `T` arrives without a `class_root`:
+    /// the declared cell is the caller's `SomeInstance(T, can_be_None=True)`,
+    /// so joining the two keeps the class. An unregistered name stays
+    /// classdef-less.
+    #[test]
+    fn derive_subject_inputcells_seeds_niche_option_pointee_named_by_the_ref() {
+        let bk = Rc::new(Bookkeeper::new());
+        let known = "mapping::MappedObj";
+        let mut fields = crate::front::StructFieldRegistry::default();
+        fields.fields.insert(
+            known.to_string(),
+            vec![("len".to_string(), "i64".to_string())],
+        );
+        bk.set_struct_fields(Rc::new(fields));
+        let seed = |pointee: &str| {
+            let mut graph = LegacyGraph::new("map_or");
+            let entry = graph.startblock;
+            let var = graph
+                .push_op_var(
+                    entry,
+                    OpKind::Input {
+                        name: "self".to_string(),
+                        ty: ValueType::Ref(Some(pointee.to_string())),
+                        class_root: None,
+                        param: None,
+                    },
+                    true,
+                )
+                .unwrap();
+            graph.push_inputarg_var(entry, var);
+            let mut cells = derive_subject_inputcells(&graph, Some(&bk))
+                .expect("niche Option of a Rust-layout pointee must project");
+            assert_eq!(cells.len(), 1);
+            cells.remove(0)
+        };
+
+        let declared = seed(known);
+        let SomeValue::Instance(s) = &declared else {
+            panic!("must seed SomeInstance, got {declared:?}");
+        };
+        let classdef = bk
+            .classdef_for_known_struct_root(known)
+            .expect("registered struct root");
+        assert!(
+            s.classdef
+                .as_ref()
+                .is_some_and(|cd| Rc::ptr_eq(cd, &classdef)),
+            "the declared cell names the pointee's ClassDef, got {s:?}"
+        );
+        assert!(s.can_be_none, "`None` is the null word of this Option");
+
+        let SomeValue::Instance(s) = seed("mapping::Unregistered") else {
+            panic!("an unregistered pointee keeps the SomeInstance shell");
+        };
+        assert!(s.classdef.is_none());
     }
 
     #[test]

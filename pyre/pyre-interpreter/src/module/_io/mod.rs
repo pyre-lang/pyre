@@ -1690,22 +1690,24 @@ fn init_text_iobase_type(ns: PyObjectRef) {
 /// bases used by the typed concrete stream payloads below.
 pub fn io_base_type() -> PyObjectRef {
     static TYPE: pyre_object::gc_roots::RootedOnceRef = pyre_object::gc_roots::RootedOnceRef::new();
-    TYPE.get_or_init(|| {
-        let tp = crate::typedef::make_builtin_type_with_base(
-            "_io._IOBase",
-            init_iobase_type,
-            crate::typedef::w_object(),
-        );
-        // CPython 3.14 Modules/_io/_iomodule.c:ADD_TYPE creates the immutable
-        // iobase_spec through PyType_FromModuleAndSpec.
-        crate::typedef::mark_cpython_heap_type(tp, true);
-        unsafe {
-            pyre_object::w_type_set_acceptable_as_base_class(tp, true);
-            pyre_object::w_type_set_weakrefable(tp, true);
-            crate::objspace::std::mapdict::set_type_hasdict(tp, true);
-        }
-        tp
-    })
+    TYPE.get_or_init(new_io_base_type)
+}
+
+fn new_io_base_type() -> PyObjectRef {
+    let tp = crate::typedef::make_builtin_type_with_base(
+        "_io._IOBase",
+        init_iobase_type,
+        crate::typedef::w_object(),
+    );
+    // CPython 3.14 Modules/_io/_iomodule.c:ADD_TYPE creates the immutable
+    // iobase_spec through PyType_FromModuleAndSpec.
+    crate::typedef::mark_cpython_heap_type(tp, true);
+    unsafe {
+        pyre_object::w_type_set_acceptable_as_base_class(tp, true);
+        pyre_object::w_type_set_weakrefable(tp, true);
+        crate::objspace::std::mapdict::set_type_hasdict(tp, true);
+    }
+    tp
 }
 
 pub(super) fn raw_iobase_type() -> PyObjectRef {

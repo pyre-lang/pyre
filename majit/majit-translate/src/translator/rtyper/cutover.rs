@@ -9304,7 +9304,7 @@ fn phase_a_try_drive(
                 match retry_seed.into_inner() {
                     Some(tables) if is_blocked_annotation_reason(&reason) => {
                         if rtyper_verbose_enabled() {
-                            eprintln!("[PREPASS blocked] driven again later: {path}");
+                            eprintln!("[PREPASS blocked] driven again later: {path}: {reason}");
                         }
                         if let Some(tables) = tables {
                             lazy_regular
