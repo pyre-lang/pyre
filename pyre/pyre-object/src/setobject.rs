@@ -1872,6 +1872,26 @@ where
     hashes
 }
 
+/// One step of `iterkeys_with_hash` (`objectmodel.py`) over the set at
+/// `set_slot`: the first live slot at or after `from`, its key and its hash.
+///
+/// Reads the table through the shadow stack each time. An insertion between
+/// two steps can collect and move the keys, and only the table is traced.
+unsafe fn next_key_with_hash<S>(
+    strategy: &S,
+    set_slot: usize,
+    from: usize,
+) -> Option<(usize, S::Key, u64)>
+where
+    S: AbstractUnwrappedSetStrategy,
+    (S::Key, ()): crate::rordereddict::GcEntriesType,
+{
+    let set = unsafe { &*(crate::gc_roots::shadow_stack_get(set_slot) as *const W_SetObject) };
+    let storage = unsafe { &*strategy.storage_ptr(set) };
+    let slot = storage.next_valid_slot(from)?;
+    Some((slot, *storage.slot_key(slot)?, storage.slot_hash(slot)?))
+}
+
 /// `AbstractUnwrappedSetStrategy.update` when both sets use this strategy:
 /// `d_set.update(d_other)`.
 unsafe fn unwrapped_update_same<S>(
@@ -1883,31 +1903,20 @@ where
     S: AbstractUnwrappedSetStrategy,
     (S::Key, ()): crate::rordereddict::GcEntriesType,
 {
-    // Copied before any insert. `try_gc_alloc_stable_raw` does not collect,
-    // so a `StrKey` / `BytesKey` in this `Vec` is still the block address
-    // when `insert` stores it into the destination entries array.
-    let keys = {
-        let src = crate::gc_roots::shadow_stack_get(src_slot);
-        let storage = unsafe { strategy.storage_ptr(&*(src as *const W_SetObject)) };
-        let mut keys = Vec::with_capacity(unsafe { (*storage).len() });
-        for key in unsafe { (*storage).keys() } {
-            keys.push(*key);
-        }
-        keys
-    };
-    let failed = {
+    // `ll_dict_update` (`rordereddict.py`) reads `dic2.entries` again for each
+    // item: `_ll_dict_setitem_lookup_done` allocates.
+    let mut failed = false;
+    let mut from = 0;
+    while let Some((slot, key, hash)) = next_key_with_hash(strategy, src_slot, from) {
         let dst = crate::gc_roots::shadow_stack_get(dst_slot);
         let storage = unsafe { &mut *strategy.storage_ptr(&*(dst as *mut W_SetObject)) };
-        let mut failed = false;
-        for key in keys {
-            storage.setitem(key, ());
-            if crate::gc_hook::gc_alloc_failed_pending() {
-                failed = true;
-                break;
-            }
+        storage.setitem_with_hash(hash, key, ());
+        if crate::gc_hook::gc_alloc_failed_pending() {
+            failed = true;
+            break;
         }
-        failed
-    };
+        from = slot + 1;
+    }
     // `AbstractUnwrappedSetStrategy.length` reads the storage, so insertions
     // made before an allocation failure stay counted.
     publish_unwrapped_len(strategy, crate::gc_roots::shadow_stack_get(dst_slot));
@@ -1930,24 +1939,15 @@ where
     let dst_len = unsafe { w_set_len(crate::gc_roots::shadow_stack_get(dst_slot)) };
     let src_len = unsafe { w_set_len(crate::gc_roots::shadow_stack_get(src_slot)) };
     if dst_len < src_len {
-        let mut keep = Vec::new();
-        {
-            let dst = crate::gc_roots::shadow_stack_get(dst_slot);
-            let src = crate::gc_roots::shadow_stack_get(src_slot);
-            let dst_storage = unsafe { strategy.storage_ptr(&*(dst as *const W_SetObject)) };
-            let src_storage = unsafe { strategy.storage_ptr(&*(src as *const W_SetObject)) };
-            let mut next = 0;
-            while let Some(slot) = unsafe { (*dst_storage).next_valid_slot(next) } {
-                let key = unsafe { *(*dst_storage).get_slot(slot).unwrap().0 };
-                if unsafe { !(*src_storage).contains_key(&key) } {
-                    keep.push(key);
-                }
-                next = slot + 1;
-            }
-        }
         let mut fresh = crate::rordereddict::RDict::<S::Key, (), S::Hasher>::new();
-        for key in &keep {
-            fresh.setitem(*key, ());
+        let mut from = 0;
+        while let Some((slot, key, hash)) = next_key_with_hash(strategy, dst_slot, from) {
+            let src = crate::gc_roots::shadow_stack_get(src_slot);
+            let src_storage = unsafe { &*strategy.storage_ptr(&*(src as *const W_SetObject)) };
+            if !src_storage.contains_with_hash(hash, &key) {
+                fresh.setitem_with_hash(hash, key, ());
+            }
+            from = slot + 1;
         }
         let len = fresh.len();
         let storage = crate::gc_storage::gc_alloc_storage_box(fresh, strategy.storage_gc_type_id());
@@ -1962,26 +1962,16 @@ where
         set_write_barrier(dst);
         return Ok(());
     }
-    let keys = {
-        let src = crate::gc_roots::shadow_stack_get(src_slot);
-        let src_storage = unsafe { strategy.storage_ptr(&*(src as *const W_SetObject)) };
-        let mut keys = Vec::with_capacity(unsafe { (*src_storage).len() });
-        for key in unsafe { (*src_storage).keys() } {
-            keys.push(*key);
-        }
-        keys
-    };
-    let removed = {
+    let mut removed = false;
+    let mut from = 0;
+    while let Some((slot, key, hash)) = next_key_with_hash(strategy, src_slot, from) {
         let dst = crate::gc_roots::shadow_stack_get(dst_slot);
         let storage = unsafe { &mut *strategy.storage_ptr(&*(dst as *mut W_SetObject)) };
-        let mut removed = false;
-        for key in &keys {
-            if storage.remove(key).is_some() {
-                removed = true;
-            }
+        if storage.remove_with_hash(hash, &key).is_some() {
+            removed = true;
         }
-        removed
-    };
+        from = slot + 1;
+    }
     if removed {
         // `delitem_with_hash` does not call `switch_to_empty_strategy`.
         publish_unwrapped_len(strategy, crate::gc_roots::shadow_stack_get(dst_slot));
@@ -2329,10 +2319,8 @@ impl AbstractUnwrappedSetStrategy for AsciiSetStrategy {
     /// copying the characters. The set key is that same word on the caller
     /// (`W_UnicodeObject.value`). The entries array traces `StrKey`, so a
     /// later nursery move rewrites the slot; an immortal block does not move
-    /// or get swept. `insert` and `pop` allocate entries with
-    /// `try_gc_alloc_stable_raw`, which does not collect, so the address is
-    /// still the block when the slot is written. `pin_key` reloads it before
-    /// `wrap`.
+    /// or get swept. `RDict::setitem` roots the key across its own
+    /// allocations. `pin_key` reloads it before `wrap`.
     unsafe fn unwrap(&self, w_key: PyObjectRef) -> Self::Key {
         crate::celldict::StrKey(unsafe {
             (*(w_key as *const crate::unicodeobject::W_UnicodeObject)).value
