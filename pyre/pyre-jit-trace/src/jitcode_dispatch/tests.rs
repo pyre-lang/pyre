@@ -26008,7 +26008,7 @@ fn constant_conditional_call_value_owes_no_exception_guard() {
     assert!(matches!(outcome, DispatchOutcome::Continue));
     assert_eq!(next_pc, code.len());
     assert_eq!(
-        regs_i.get(0).inline_const_to_value(),
+        regs_i.get(0).and_then(|dst| dst.inline_const_to_value()),
         Some(majit_ir::Value::Int(42))
     );
     assert_eq!(tc.num_ops(), ops_before);

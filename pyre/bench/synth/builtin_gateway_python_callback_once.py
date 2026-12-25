@@ -1,9 +1,8 @@
 # pyre-check: max-pypy-ratio=12
 # pyre-check: jitstats-band=guard_failures=232
-# Every backend reads guard_failures 7791 (16 loops, 23 bridges) at check.py's
+# Every backend reads guard_failures 7473 (16 loops, 22 bridges) at check.py's
 # 4MB PYPY_GC_NURSERY pin. The 16th loop is the `use_contains` function-entry
-# trace, which PyPy compiles too. `_warmup_use_int` compiles the `use_int`
-# function-entry the same way before the measured loops. The `use_contains` exception bridge reads the
+# trace, which PyPy compiles too. The `use_contains` exception bridge reads the
 # GUARD_EXCEPTION carrier's `exc_object` and guards both classes, as the
 # oracle's `guard_exception(ConstClass(OperationError))` bridge reads
 # `OperationError` fields (`error.py get_w_value`); its failures spread over
@@ -236,25 +235,8 @@ def _warmup_use_contains():
         i += 1
 
 
-def _warmup_use_int():
-    # Same reason as `_warmup_use_contains`: compile the `use_int`
-    # function-entry before the measured loops; with residual key
-    # callbacks the PLAIN iterations would otherwise inline it and drop
-    # its entry bridge. `k.v = i & 3` is the measured mix; outer counts
-    # stay under the loop threshold (1039).
-    k = Probe(0)
-    i = 0
-    while i < 400:
-        k.v = i & 3
-        use_int(k, i)
-        use_int(k, i)
-        use_int(k, i)
-        i += 1
-
-
 def main():
     _warmup_use_contains()
-    _warmup_use_int()
     report('callee', through_callee)
     report('same', same_frame)
     # A second pass enters the loops and bridges the first one compiled.
