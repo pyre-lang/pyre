@@ -743,6 +743,22 @@ pub(crate) fn decoded_ops_on_fresh_frame_kind(
     )
 }
 
+/// [`decoded_ops_on_fresh_frame_kind`] of the body installed for `w_code`,
+/// kept on that body: every call site that inlines the callee asks again.
+fn fresh_frame_ops_of<'a>(
+    pjc: &'a PyJitCode,
+    body_code: &[u8],
+    descr_refs: &[DescrRef],
+    debugdata: FreshFrameDebugdata,
+) -> Option<&'a [DecodedOp]> {
+    pjc.fresh_frame_ops[debugdata as usize]
+        .get_or_init(|| {
+            decoded_ops_on_fresh_frame_kind(body_code, descr_refs, debugdata)
+                .map(Vec::into_boxed_slice)
+        })
+        .as_deref()
+}
+
 fn is_live_marker(opname: &str) -> bool {
     opname == "live" || opname.starts_with("live/")
 }
@@ -1048,19 +1064,19 @@ pub(crate) fn callee_fast_path_inlinable<Sym: WalkSym>(
     callee_descr_refs: &[DescrRef],
     ctx: &WalkContext<'_, '_, Sym>,
     callee_frame_reg: u16,
-    debugdata: FreshFrameDebugdata,
+    fresh_ops: Option<&[DecodedOp]>,
     dispatch_switch_pc: Option<usize>,
 ) -> bool {
-    let Some(ops) = decoded_ops_on_fresh_frame_kind(body_code, callee_descr_refs, debugdata) else {
+    let Some(ops) = fresh_ops else {
         // Undecodable reachable op — be conservative and decline the fast path.
         return false;
     };
     for (idx, d) in ops.iter().enumerate() {
         if d.opname.starts_with("goto_if_not") || d.opname.starts_with("switch") {
-            if is_dispatch_loop_next_instr_switch(&ops, idx, dispatch_switch_pc) {
+            if is_dispatch_loop_next_instr_switch(ops, idx, dispatch_switch_pc) {
                 continue;
             }
-            if !is_load_fast_unbound_check_goto(body_code, previous_non_live_op(&ops, idx), d) {
+            if !is_load_fast_unbound_check_goto(body_code, previous_non_live_op(ops, idx), d) {
                 if fbw_strict_diag_enabled() {
                     eprintln!("[strict-reject] pc={} op={} (branch)", d.pc, d.opname);
                 }
@@ -1148,15 +1164,15 @@ pub(crate) fn callee_fast_path_inlinable_multiframe<Sym: WalkSym>(
     callee_descr_refs: &[DescrRef],
     ctx: &WalkContext<'_, '_, Sym>,
     callee_frame_reg: u16,
-    debugdata: FreshFrameDebugdata,
+    fresh_ops: Option<&[DecodedOp]>,
 ) -> bool {
-    let Some(ops) = decoded_ops_on_fresh_frame_kind(body_code, callee_descr_refs, debugdata) else {
+    let Some(ops) = fresh_ops else {
         if fbw_strict_diag_enabled() {
             eprintln!("[strict-reject-mf] (undecodable reachable)");
         }
         return false;
     };
-    for d in &ops {
+    for d in ops {
         if d.opname.contains("vable")
             && !inline_resolvable_static_vable_read(body_code, d, callee_descr_refs, ctx)
             && !inline_resolvable_seeded_frame_op(body_code, d, callee_frame_reg)
@@ -14799,14 +14815,17 @@ fn resolved_user_call_inline_eligible<Sym: WalkSym>(
     .unwrap_or(u16::MAX);
     w_code = pyre_object::gc_roots::shadow_stack_get(inline_code_slot) as *const ();
     let fresh_debugdata = fresh_frame_debugdata_for_callee(w_code, live_callable());
-    let dispatch_switch_pc =
-        crate::state::pyjitcode_for_code(w_code).and_then(|pjc| pjc.metadata.dispatch_switch_pc);
+    let Some(callee_pjc) = crate::state::pyjitcode_for_code(w_code) else {
+        return resolved_inline_decline(op.pc, line!());
+    };
+    let dispatch_switch_pc = callee_pjc.metadata.dispatch_switch_pc;
+    let fresh_ops = fresh_frame_ops_of(&callee_pjc, body.code, callee_descr_refs, fresh_debugdata);
     let strict_inlinable = callee_fast_path_inlinable(
         body.code,
         callee_descr_refs,
         ctx,
         callee_portal_frame_reg,
-        fresh_debugdata,
+        fresh_ops,
         dispatch_switch_pc,
     );
     // #68: a forward-branch-bearing callee is inlinable with a multi-frame
@@ -14850,7 +14869,7 @@ fn resolved_user_call_inline_eligible<Sym: WalkSym>(
             callee_descr_refs,
             ctx,
             callee_frame_reg,
-            fresh_debugdata,
+            fresh_ops,
         );
     // `can_inline_callable` (`warmstate.py`) tests only `can_never_inline` /
     // `JC_DONT_TRACE_HERE`. `perform_call` (`pyjitpl.py`) pushes an MIFrame
@@ -21405,14 +21424,19 @@ pub(crate) fn prepare_walker_inline_index<Sym: WalkSym>(
         .filter(|&jc| crate::state::built_as_portal_at(jc))
         .map(|jc| crate::state::portal_red_regs_at(jc).0)
         .unwrap_or(u16::MAX);
-    let dispatch_switch_pc =
-        crate::state::pyjitcode_for_code(w_code).and_then(|pjc| pjc.metadata.dispatch_switch_pc);
+    let callee_pjc = crate::state::pyjitcode_for_code(w_code)?;
+    let dispatch_switch_pc = callee_pjc.metadata.dispatch_switch_pc;
     if !callee_fast_path_inlinable(
         body.code,
         callee_descr_refs,
         ctx,
         callee_frame_reg,
-        fresh_frame_debugdata_for_callee(w_code, method),
+        fresh_frame_ops_of(
+            &callee_pjc,
+            body.code,
+            callee_descr_refs,
+            fresh_frame_debugdata_for_callee(w_code, method),
+        ),
         dispatch_switch_pc,
     ) {
         index_prepare_diag("fast-path");

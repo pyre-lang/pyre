@@ -20,15 +20,31 @@ use super::symbolic_fold::try_fold_registered_symbolic_residual;
 use super::{InlineParentBlackhole, InlineParentFrame, *};
 use pyre_interpreter::{locals_w, locals_w_mut};
 
-/// The published fnaddrs whose registered path matches `pred`, collected once.
-///
-/// The addresses are fixed for the process, so the answer is a set taken once
-/// from [`pyre_interpreter::jit_trace_fnaddr_rows`].
-fn fnaddr_set(pred: impl Fn(&str) -> bool) -> std::collections::HashSet<i64> {
-    pyre_interpreter::jit_trace_fnaddr_rows()
-        .iter()
-        .filter_map(|(name, addr)| pred(name).then_some(*addr))
-        .collect()
+/// [`pyre_interpreter::jit_trace_fnaddr_rows`] ordered by address.
+static PUBLISHED_PATHS_BY_FNADDR: std::sync::LazyLock<Box<[(i64, &'static str)]>> =
+    std::sync::LazyLock::new(|| {
+        let mut rows: Box<[(i64, &'static str)]> = pyre_interpreter::jit_trace_fnaddr_rows()
+            .iter()
+            .map(|&(path, addr)| (addr, path))
+            .collect();
+        rows.sort_unstable_by_key(|row| row.0);
+        rows
+    });
+
+/// The published fnaddrs with a registered path that matches the predicate.
+/// Membership tests the paths of the queried address, so no class walks the
+/// whole registry.
+struct FnaddrClass(fn(&str) -> bool);
+
+impl FnaddrClass {
+    fn contains(&self, fnaddr: &i64) -> bool {
+        let rows = &*PUBLISHED_PATHS_BY_FNADDR;
+        let first = rows.partition_point(|row| row.0 < *fnaddr);
+        rows[first..]
+            .iter()
+            .take_while(|row| row.0 == *fnaddr)
+            .any(|row| (self.0)(row.1))
+    }
 }
 
 /// Address a walker fold compares a residual's funcbox against.
@@ -59,10 +75,8 @@ static TAKE_LAST_EXEC_CTX_FNADDR: std::sync::LazyLock<i64> = std::sync::LazyLock
 
 /// `_pure_issubtype` / `w_type_issubtype` (`typeobject.py`). Pure MRO
 /// membership; a rewind repeats the same test.
-static W_TYPE_ISSUBTYPE_FNADDRS: std::sync::LazyLock<std::collections::HashSet<i64>> =
-    std::sync::LazyLock::new(|| {
-        fnaddr_set(|name| name.ends_with("::w_type_issubtype") || name.contains("pure_issubtype"))
-    });
+static W_TYPE_ISSUBTYPE_FNADDRS: FnaddrClass =
+    FnaddrClass(|name| name.ends_with("::w_type_issubtype") || name.contains("pure_issubtype"));
 
 pub(crate) fn is_pure_mro_issubtype_residual(fnaddr: i64) -> bool {
     W_TYPE_ISSUBTYPE_FNADDRS.contains(&fnaddr)
@@ -70,21 +84,20 @@ pub(crate) fn is_pure_mro_issubtype_residual(fnaddr: i64) -> bool {
 
 /// Residuals whose registered path names a `bigint` helper: their Ref slots
 /// carry `*mut BigInt` payloads, not `PyObject`s.
-static BIGINT_FNADDRS: std::sync::LazyLock<std::collections::HashSet<i64>> =
-    std::sync::LazyLock::new(|| fnaddr_set(|name| name.contains("bigint")));
+static BIGINT_FNADDRS: FnaddrClass = FnaddrClass(|name| name.contains("bigint"));
 
 /// The eval-loop `BINARY_OP` helper, which can arrive with
 /// `RuntimeHelperKind::None` and so is identified by address.
-static BINARY_VALUE_FROM_TAG_FNADDRS: std::sync::LazyLock<std::collections::HashSet<i64>> =
-    std::sync::LazyLock::new(|| fnaddr_set(|name| name.ends_with("binary_value_from_tag")));
+static BINARY_VALUE_FROM_TAG_FNADDRS: FnaddrClass =
+    FnaddrClass(|name| name.ends_with("binary_value_from_tag"));
 
 /// The eval-loop `COMPARE_OP` helper, identified the same way.
-static COMPARE_VALUE_FROM_TAG_FNADDRS: std::sync::LazyLock<std::collections::HashSet<i64>> =
-    std::sync::LazyLock::new(|| fnaddr_set(|name| name.ends_with("compare_value_from_tag")));
+static COMPARE_VALUE_FROM_TAG_FNADDRS: FnaddrClass =
+    FnaddrClass(|name| name.ends_with("compare_value_from_tag"));
 
 /// `space.newutf8` / `w_str_from_storage_and_length`, identified by path.
-static NEWUTF8_FNADDRS: std::sync::LazyLock<std::collections::HashSet<i64>> =
-    std::sync::LazyLock::new(|| fnaddr_set(|name| name.ends_with("w_str_from_storage_and_length")));
+static NEWUTF8_FNADDRS: FnaddrClass =
+    FnaddrClass(|name| name.ends_with("w_str_from_storage_and_length"));
 
 /// Residuals that only materialise a `PyError` into a `W_BaseException` (or
 /// the reverse).
@@ -101,8 +114,7 @@ static NEWUTF8_FNADDRS: std::sync::LazyLock<std::collections::HashSet<i64>> =
 /// same raise path. Classifying the residual as
 /// `ExtraEffect::RandomEffects` (the default for an un-lowered graph)
 /// would refuse the descent the residual exists to keep.
-static EXC_MATERIALIZE_FNADDRS: std::sync::LazyLock<std::collections::HashSet<i64>> =
-    std::sync::LazyLock::new(|| fnaddr_set(is_rewindable_exc_materialize_path));
+static EXC_MATERIALIZE_FNADDRS: FnaddrClass = FnaddrClass(is_rewindable_exc_materialize_path);
 
 /// Whether a published residual path names a `PyError` materialisation.
 pub(crate) fn is_rewindable_exc_materialize_path(path: &str) -> bool {
@@ -120,43 +132,30 @@ pub(crate) fn is_rewindable_exc_materialize_residual(fnaddr: i64) -> bool {
 /// Void `list_write_barrier` only. [`is_list_write_barrier`] also matches
 /// `prepare_list_ref_store` / `current_gc_ref`, which return the list or
 /// value and must not be recorded as void `CondCallGcWb`.
-static VOID_LIST_WRITE_BARRIER_FNADDRS: std::sync::LazyLock<std::collections::HashSet<i64>> =
-    std::sync::LazyLock::new(|| {
-        fnaddr_set(|name| {
-            name.ends_with("::listobject::list_write_barrier")
-                || name == "pyre_object::list_write_barrier"
-        })
-    });
+static VOID_LIST_WRITE_BARRIER_FNADDRS: FnaddrClass = FnaddrClass(|name| {
+    name.ends_with("::listobject::list_write_barrier") || name == "pyre_object::list_write_barrier"
+});
 
 /// Object-strategy in-place store: write-barrier plus the relocated value.
-static PREPARE_LIST_REF_STORE_FNADDRS: std::sync::LazyLock<std::collections::HashSet<i64>> =
-    std::sync::LazyLock::new(|| {
-        fnaddr_set(|name| {
-            name.ends_with("::listobject::prepare_list_ref_store")
-                || name == "pyre_object::prepare_list_ref_store"
-        })
-    });
+static PREPARE_LIST_REF_STORE_FNADDRS: FnaddrClass = FnaddrClass(|name| {
+    name.ends_with("::listobject::prepare_list_ref_store")
+        || name == "pyre_object::prepare_list_ref_store"
+});
 
 /// Post-safepoint reload residual. Identity after `CondCallGcWb`.
-static CURRENT_GC_REF_FNADDRS: std::sync::LazyLock<std::collections::HashSet<i64>> =
-    std::sync::LazyLock::new(|| {
-        fnaddr_set(|name| {
-            name.ends_with("::listobject::current_gc_ref") || name == "pyre_object::current_gc_ref"
-        })
-    });
+static CURRENT_GC_REF_FNADDRS: FnaddrClass = FnaddrClass(|name| {
+    name.ends_with("::listobject::current_gc_ref") || name == "pyre_object::current_gc_ref"
+});
 
 /// `frame_locals_proxy::proxy_list_append`, identified by leaf. The slot
 /// scan records this wrapper; the append descent substitutes
 /// `w_list_append_inner` when the address matches.
-static PROXY_LIST_APPEND_FNADDRS: std::sync::LazyLock<std::collections::HashSet<i64>> =
-    std::sync::LazyLock::new(|| {
-        fnaddr_set(|name| {
-            name.rsplit("::").next().is_some_and(|leaf| {
-                let leaf = leaf.strip_prefix("__majit_call_target_").unwrap_or(leaf);
-                leaf == "proxy_list_append"
-            })
-        })
-    });
+static PROXY_LIST_APPEND_FNADDRS: FnaddrClass = FnaddrClass(|name| {
+    name.rsplit("::").next().is_some_and(|leaf| {
+        let leaf = leaf.strip_prefix("__majit_call_target_").unwrap_or(leaf);
+        leaf == "proxy_list_append"
+    })
+});
 
 pub(crate) fn is_proxy_list_append_residual<Sym: WalkSym>(
     ctx: &WalkContext<'_, '_, Sym>,
@@ -5974,8 +5973,8 @@ fn residual_callable_has_closure_or_cells<Sym: WalkSym>(
 /// `__get__`, or `__bool__`. `bootstrap_handle_fromlist` and
 /// `default_importlib_import_word` are the same kind of lookup: a miss is
 /// null, and neither calls `_handle_fromlist`.
-static TRANSPARENT_HELPER_RECORDABLE_FNADDRS: std::sync::LazyLock<std::collections::HashSet<i64>> =
-    std::sync::LazyLock::new(|| fnaddr_set(transparent_helper_recordable_leaf));
+static TRANSPARENT_HELPER_RECORDABLE_FNADDRS: FnaddrClass =
+    FnaddrClass(transparent_helper_recordable_leaf);
 
 /// Whether `addr` is one of [`TRANSPARENT_HELPER_RECORDABLE_FNADDRS`].
 fn records_inside_transparent_helper(addr: i64) -> bool {
@@ -6138,8 +6137,8 @@ pub(crate) fn is_fresh_object_only_residual_path(path: &str) -> bool {
     leaf == "make_pyerror" || leaf.ends_with("alloc_and_set_nonnull_r_trampoline")
 }
 
-static FRESH_OBJECT_ONLY_RESIDUAL_FNADDRS: std::sync::LazyLock<std::collections::HashSet<i64>> =
-    std::sync::LazyLock::new(|| fnaddr_set(is_fresh_object_only_residual_path));
+static FRESH_OBJECT_ONLY_RESIDUAL_FNADDRS: FnaddrClass =
+    FnaddrClass(is_fresh_object_only_residual_path);
 
 /// Raw allocators whose matching `raw_free` undoes the whole call. The
 /// `add_memory_pressure` variants also notify the GC, which a free does not
@@ -6152,13 +6151,10 @@ pub(crate) fn is_raw_malloc_undone_by_free_path(path: &str) -> bool {
         && !leaf.contains("add_memory_pressure")
 }
 
-static RAW_MALLOC_FNADDRS: std::sync::LazyLock<std::collections::HashSet<i64>> =
-    std::sync::LazyLock::new(|| fnaddr_set(is_raw_malloc_undone_by_free_path));
+static RAW_MALLOC_FNADDRS: FnaddrClass = FnaddrClass(is_raw_malloc_undone_by_free_path);
 
-static RAW_FREE_FNADDRS: std::sync::LazyLock<std::collections::HashSet<i64>> =
-    std::sync::LazyLock::new(|| {
-        fnaddr_set(|path| matches!(residual_fnaddr_leaf(path), "raw_free" | "ll_raw_free"))
-    });
+static RAW_FREE_FNADDRS: FnaddrClass =
+    FnaddrClass(|path| matches!(residual_fnaddr_leaf(path), "raw_free" | "ll_raw_free"));
 
 /// Whether this residual frees a raw buffer that a call recorded at or after
 /// `entry_index` allocated. Running the region again allocates and frees
@@ -6189,8 +6185,7 @@ pub(crate) fn is_raw_memset_path(path: &str) -> bool {
     residual_fnaddr_leaf(path) == "write_bytes__inst_u8"
 }
 
-static RAW_MEMSET_FNADDRS: std::sync::LazyLock<std::collections::HashSet<i64>> =
-    std::sync::LazyLock::new(|| fnaddr_set(is_raw_memset_path));
+static RAW_MEMSET_FNADDRS: FnaddrClass = FnaddrClass(is_raw_memset_path);
 
 /// Whether this residual fills a block that was allocated in this trace at or
 /// after `entry_index`.

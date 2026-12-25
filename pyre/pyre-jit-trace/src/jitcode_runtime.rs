@@ -447,9 +447,6 @@ static INDIRECTCALLTARGET_BY_FNADDR: LazyLock<indexmap::IndexMap<usize, usize>> 
             };
             let (owner_path, identity_trait) = ict_split_impl_identity(impl_path);
             for impl_entry in impls {
-                if !pyre_interpreter::dyn_impl_key_matches(owner_path, impl_entry.impl_key) {
-                    continue;
-                }
                 if let Some(t) = identity_trait {
                     if t != impl_entry.trait_leaf {
                         continue;
@@ -465,6 +462,10 @@ static INDIRECTCALLTARGET_BY_FNADDR: LazyLock<indexmap::IndexMap<usize, usize>> 
                 else {
                     continue;
                 };
+                // Last: it builds the two suffixes it compares.
+                if !pyre_interpreter::dyn_impl_key_matches(owner_path, impl_entry.impl_key) {
+                    continue;
+                }
                 let slot = unsafe {
                     let p = (impl_entry.vtable as *const u8).add(offset) as *const usize;
                     *p
@@ -639,8 +640,16 @@ fn ict_insert_fnaddr(
 /// new side table.
 fn vtable_method_slot_offsets() -> Vec<(String, String, usize)> {
     let mut slots = Vec::new();
-    let n = descr_count();
-    for i in 0..n {
+    const OWNER_LEAF: &[u8] = b"{vtable}";
+    for i in 0..descr_count() {
+        // The owner is stored as its plain bytes, so a record without the leaf
+        // cannot be a vtable slot and need not be decoded.
+        if !wire_descr_bytes(i)
+            .windows(OWNER_LEAF.len())
+            .any(|window| window == OWNER_LEAF)
+        {
+            continue;
+        }
         let BhDescr::Field {
             name,
             owner,
@@ -1848,11 +1857,14 @@ fn load_descr_uncached(index: usize) -> BhDescr {
 /// offsets for that dictionary must not materialize unrelated allocation
 /// descriptors, including host-only types absent from a wasm guest.
 fn load_wire_descr(index: usize) -> BhDescr {
-    const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/descrs.bin"));
+    descr_from_indexed_bytes(wire_descr_bytes(index), descrs_index().size_type_ids[index])
+}
+
+/// The `descrs.bin` record of one descriptor.
+fn wire_descr_bytes(index: usize) -> &'static [u8] {
+    static BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/descrs.bin"));
     let offsets = &descrs_index().offsets;
-    let start = offsets[index] as usize;
-    let end = offsets[index + 1] as usize;
-    descr_from_indexed_bytes(&BYTES[start..end], descrs_index().size_type_ids[index])
+    &BYTES[offsets[index] as usize..offsets[index + 1] as usize]
 }
 
 /// Decode one `descrs.bin` slot.

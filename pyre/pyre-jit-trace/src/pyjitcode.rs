@@ -700,6 +700,13 @@ pub struct PyJitCodePayload {
     /// op, keep the prefix). The bytes are immutable after publication;
     /// `replace_with` drops this together with the body.
     pub(crate) decoded_ops: std::sync::OnceLock<Box<[crate::jitcode_runtime::DecodedOp]>>,
+    /// [`decoded_ops_on_fresh_frame_kind`] of this body, one slot per
+    /// [`FreshFrameDebugdata`]. Dropped with the body by `replace_with`.
+    ///
+    /// [`decoded_ops_on_fresh_frame_kind`]: crate::jitcode_dispatch::decoded_ops_on_fresh_frame_kind
+    /// [`FreshFrameDebugdata`]: crate::jitcode_dispatch::FreshFrameDebugdata
+    pub(crate) fresh_frame_ops:
+        [std::cell::OnceCell<Option<Box<[crate::jitcode_runtime::DecodedOp]>>>; 2],
     /// Per-op `-live-` / after-pops marker facts, one slot per entry of
     /// [`Self::decoded_ops`]. Filled on first query of that fact at that
     /// op start; a jit pc that is not an op boundary bypasses the table.
@@ -1191,6 +1198,7 @@ impl PyJitCode {
             inline_body_facts: std::cell::OnceCell::new(),
             loop_scan: std::cell::OnceCell::new(),
             decoded_ops: std::sync::OnceLock::new(),
+            fresh_frame_ops: Default::default(),
             op_marker_facts: std::sync::OnceLock::new(),
             descent_summaries: std::cell::OnceCell::new(),
             helper_resume_body_summary: std::cell::OnceCell::new(),
@@ -1251,6 +1259,7 @@ impl PyJitCode {
             inline_body_facts,
             loop_scan,
             decoded_ops,
+            fresh_frame_ops,
             op_marker_facts,
             descent_summaries,
             helper_resume_body_summary,
@@ -1282,6 +1291,7 @@ impl PyJitCode {
             current.inline_body_facts = inline_body_facts;
             current.loop_scan = loop_scan;
             current.decoded_ops = decoded_ops;
+            current.fresh_frame_ops = fresh_frame_ops;
             current.op_marker_facts = op_marker_facts;
             current.descent_summaries = descent_summaries;
             current.helper_resume_body_summary = helper_resume_body_summary;
