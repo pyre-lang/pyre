@@ -109028,11 +109028,11 @@ fn by_value_struct_with_gc_pointer_leaf_is_still_walked() {
 
 /// `get_ll_dict` one `DICTENTRY` per `(DICTKEY, DICTVALUE)`; `get_ll_dictiter`
 /// embeds that `DICTPTR`. A local generic holder with unit value
-/// (`LiveIter<ObjectKey,()>` / `LiveIter<IdentitySetKey,()>`) must split
+/// (`LiveIter<ObjectKey,()>` beside `LiveIter<ObjectKey,*mut PyObject>`) must split
 /// and project `entries` to that concrete array
 /// (`description.py` `FunctionDesc.specialize`).
 #[test]
-fn live_iter_unit_value_instantiations_split_and_project_concrete_entries() {
+fn live_iter_unit_and_object_value_instantiations_split_and_project_concrete_entries() {
     use crate::annotator::model::SomeValue;
     use crate::translator::rtyper::lltypesystem::lltype::{LowLevelType, PtrTarget};
     use std::rc::Rc;
@@ -109072,7 +109072,7 @@ fn live_iter_unit_value_instantiations_split_and_project_concrete_entries() {
                 .map(|inst| inst.suffix.as_str())
                 .collect();
             suffixes.iter().any(|s| *s == "<ObjectKey,()>")
-                && suffixes.iter().any(|s| *s == "<IdentitySetKey,()>")
+                && suffixes.iter().any(|s| *s == "<ObjectKey,*mut PyObject>")
         })
         .unwrap_or_else(|| {
             let related: Vec<(u64, String)> = insts
@@ -109081,7 +109081,7 @@ fn live_iter_unit_value_instantiations_split_and_project_concrete_entries() {
                 .map(|inst| (inst.def_id, inst.suffix.clone()))
                 .collect();
             panic!(
-                "LiveIter candidates must include <ObjectKey,()> and <IdentitySetKey,()> \
+                "LiveIter candidates must include <ObjectKey,()> and <ObjectKey,*mut PyObject> \
                  for one declaration; got {related:?}"
             )
         });
@@ -109089,7 +109089,7 @@ fn live_iter_unit_value_instantiations_split_and_project_concrete_entries() {
     let split = super::split_local_generic_struct_ids(llbc, tomb);
     assert!(
         split.contains(&live_iter_def),
-        "LiveIter with two unit-value suffixes must split; split={split:?}"
+        "LiveIter with two value suffixes must split; split={split:?}"
     );
 
     let gc = harvest_declared_gc_facts(llbc).gc_struct_ids();
@@ -109146,14 +109146,14 @@ fn live_iter_unit_value_instantiations_split_and_project_concrete_entries() {
             .collect::<Vec<_>>()
     );
 
-    let identity_rows = fields
+    let object_value_rows = fields
         .fields
         .iter()
-        .find(|(owner, _)| owner.contains("LiveIter<IdentitySetKey,()>"))
+        .find(|(owner, _)| owner.contains("LiveIter<ObjectKey,*mut PyObject>"))
         .map(|(_, rows)| rows.clone())
         .unwrap_or_else(|| {
             panic!(
-                "missing LiveIter<IdentitySetKey,()> STRUCT rows; LiveIter keys={live_iter_keys:?}"
+                "missing LiveIter<ObjectKey,*mut PyObject> STRUCT rows; LiveIter keys={live_iter_keys:?}"
             )
         });
 
@@ -109195,13 +109195,13 @@ fn live_iter_unit_value_instantiations_split_and_project_concrete_entries() {
         object_key_item.contains("Entry<ObjectKey,()>"),
         "LiveIter<ObjectKey,()>.entries must project Ptr(GcArray(Entry<ObjectKey,()>)), got {object_key_item}"
     );
-    let identity_item = project_entries(&identity_rows, "<IdentitySetKey,()>");
+    let object_value_item = project_entries(&object_value_rows, "<ObjectKey,*mut PyObject>");
     assert!(
-        identity_item.contains("Entry<IdentitySetKey,()>"),
-        "LiveIter<IdentitySetKey,()>.entries must project Ptr(GcArray(Entry<IdentitySetKey,()>)), got {identity_item}"
+        object_value_item.contains("Entry<ObjectKey,*mut PyObject>"),
+        "LiveIter<ObjectKey,*mut PyObject>.entries must project Ptr(GcArray(Entry<ObjectKey,*mut PyObject>)), got {object_value_item}"
     );
     assert_ne!(
-        object_key_item, identity_item,
+        object_key_item, object_value_item,
         "each LiveIter suffix must project its own Entry type"
     );
 }
