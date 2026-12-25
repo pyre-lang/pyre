@@ -6180,6 +6180,10 @@ pub struct CallControl {
     /// `PipelineConfig::helper_graphs` — host-declared BFS seeds beside the
     /// portals (`call.py inline_calls_to`).
     helper_seed_graphs: Vec<CallPath>,
+    /// Receiver classes of the registered `JitDriver`s. A call of their
+    /// `jit_merge_point` / `can_enter_jit` / `loop_header` is a `jit_marker`
+    /// (`rlib/jit.py ExtEnterLeaveMarker.specialize_call`).
+    jitdriver_receiver_roots: Vec<String>,
     /// BFS starting set `find_all_graphs_bfs` queued before walking:
     /// portal graphs, helper roots, builtin wrappers, oopspec helpers,
     /// and `helper_seed_graphs`. The two-phase prepass drives these as
@@ -7910,6 +7914,7 @@ impl CallControl {
             policy_declined_callees: HashSet::new(),
             residual_call_descrs: HashMap::new(),
             helper_seed_graphs: Vec::new(),
+            jitdriver_receiver_roots: Vec::new(),
             bfs_entry_roots: Vec::new(),
             eval_override_graphs: Vec::new(),
             jitdrivers_sd: Vec::new(),
@@ -11754,6 +11759,11 @@ impl CallControl {
         self.virtualref_info = Some(vrefinfo);
     }
 
+    /// Declare the receiver classes whose marker methods are `jit_marker`s.
+    pub fn set_jitdriver_receiver_roots(&mut self, roots: Vec<String>) {
+        self.jitdriver_receiver_roots = roots;
+    }
+
     /// Register a JitDriver with its green/red/virtualizable layout.
     ///
     /// RPython: `CodeWriter.setup_jitdriver(jitdriver_sd)` (codewriter.py)
@@ -13048,6 +13058,16 @@ impl CallControl {
         // yield: one path for a direct call, the whole family
         // for an indirect one.
         if let OpKind::Call { target, args, .. } = &op.kind {
+            // A `jit_marker` is no `direct_call`: the marker method's body
+            // runs only untranslated.
+            if crate::codewriter::jtransform::jit_marker_key_from_target(
+                target,
+                &self.jitdriver_receiver_roots,
+            )
+            .is_some()
+            {
+                return Vec::new();
+            }
             // `call.py CallControl.guess_call_kind` direct_call.  These three
             // classifications are attached to the single
             // `funcobj` and so apply to the direct branch
@@ -14031,6 +14051,23 @@ impl CallControl {
                     continue;
                 }
             };
+            // A seed joins without `look_inside_graph`. Its compiled body
+            // still has to run where a slice in it has no Repr.
+            if let Some(reason) = crate::codewriter::policy::slice_repr_decline(&graph) {
+                assert!(
+                    !self.jitdrivers_sd.iter().any(|jd| jd.portal_graph == path),
+                    "portal {path} cannot be traced: {reason}"
+                );
+                // `policy.py look_inside_graph` makes the same refusal.
+                assert!(
+                    !graph.access_directly,
+                    "access_directly on a function which we don't see: {path}"
+                );
+                self.candidate_graphs.remove(&path);
+                crate::decline::record(BFS_GATE, reason, format_args!("{path}"));
+                self.policy_declined_callees.insert(path);
+                continue;
+            }
             // RPython call.py:77-90: scan all Call ops in the graph.
             // For each call, check guess_call_kind (with BFS-aware
             // is_candidate that treats "has graph" as candidate).
@@ -26533,6 +26570,56 @@ mod tests {
             }
             other => panic!("expected Instance with classdef, got {other:?}"),
         }
+    }
+
+    /// `call.py find_all_graphs` walks `direct_call` and `indirect_call`; a
+    /// `jit_marker` is neither. Another method of the driver is an ordinary
+    /// call.
+    #[test]
+    fn find_all_graphs_does_not_follow_a_jit_marker() {
+        let mut cc = CallControl::new();
+        let portal = CallPath::from_segments(["fixture", "portal"]);
+        let mut graph = FunctionGraph::new("portal");
+        let entry = graph.startblock;
+        let callee = |name: &str| CallPath::from_segments(["PyPyJitDriver", name]);
+        for name in ["can_enter_jit", "helper"] {
+            cc.register_function_graph(callee(name), FunctionGraph::new(name));
+            graph.push_op_var(
+                entry,
+                OpKind::Call {
+                    target: CallTarget::method(name, Some("PyPyJitDriver".into())),
+                    args: Vec::new(),
+                    result_ty: ValueType::Void,
+                },
+                false,
+            );
+        }
+        cc.register_function_graph(portal.clone(), graph);
+        cc.mark_portal(portal);
+        cc.set_jitdriver_receiver_roots(vec!["PyPyJitDriver".to_string()]);
+        cc.find_all_graphs(&mut crate::policy::DefaultJitPolicy::new());
+        assert!(!cc.is_candidate(&callee("can_enter_jit")));
+        assert!(cc.is_candidate(&callee("helper")));
+    }
+
+    /// A seeded wrapper joins without `look_inside_graph`; one with an
+    /// address-pair slice that has no Repr stays residual.
+    #[test]
+    fn find_all_graphs_drops_a_seed_without_a_slice_repr() {
+        let mut cc = CallControl::new();
+        let portal = CallPath::from_segments(["fixture", "portal"]);
+        let wrapper = CallPath::from_segments(["fixture", "__majit_wrap_cdata_call"]);
+        cc.register_function_graph(portal.clone(), FunctionGraph::new("portal"));
+        let mut graph = FunctionGraph::new("__majit_wrap_cdata_call");
+        graph
+            .notes
+            .push(crate::decline::ADDRESS_PAIR_WITHOUT_REPR.to_string());
+        cc.register_function_graph(wrapper.clone(), graph);
+        cc.register_function_fnaddr(wrapper.clone(), 0x1000);
+        cc.mark_portal(portal);
+        cc.find_all_graphs(&mut crate::policy::DefaultJitPolicy::new());
+        assert!(!cc.is_candidate(&wrapper));
+        assert!(cc.policy_declined_callees.contains(&wrapper));
     }
 
     /// Production BFS (`helper_roots` empty) seeds the builtin-wrapper PBC

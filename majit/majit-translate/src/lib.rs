@@ -8334,6 +8334,9 @@ fn register_configured_jitdrivers(
         !specs.is_empty(),
         "full JitCode analysis requires at least one explicit JIT driver"
     );
+    // `warmspot.py split_graph_and_record_jitdriver` records a driver per
+    // merge point it finds; a marker of any other driver is not rewritten.
+    let mut receiver_roots: Vec<String> = Vec::new();
     for (index, spec) in specs.iter().enumerate() {
         assert!(
             !spec.portal.segments.is_empty(),
@@ -8367,7 +8370,22 @@ fn register_configured_jitdrivers(
              must share one JitDriverStaticData",
             spec.portal.canonical_key(),
         );
+        if let Some((block, index)) =
+            crate::codewriter::support::find_jit_merge_point(&portal_graph, driver_roots)
+            && let crate::model::OpKind::Call {
+                target:
+                    crate::model::CallTarget::Method {
+                        receiver_root: Some(root),
+                        ..
+                    },
+                ..
+            } = &portal_graph.block(block).operations[index].kind
+            && !receiver_roots.contains(root)
+        {
+            receiver_roots.push(root.clone());
+        }
     }
+    call_control.set_jitdriver_receiver_roots(receiver_roots);
     let mut split_portal_roots: Vec<crate::parse::CallPath> = specs
         .iter()
         .filter(|spec| spec.split_portal)

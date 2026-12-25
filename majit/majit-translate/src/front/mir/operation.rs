@@ -8267,6 +8267,9 @@ impl<'a> Lowering<'a> {
                         }
                     };
                 }
+                if self.aggregate_hides_gc_items(&kind, dest_ty, operands.len())? {
+                    self.note_address_pair_without_repr();
+                }
                 let shape = self.aggregate_shape(&kind, dest_ty, operands.len())?;
                 match shape {
                     AggregateShape::Discriminant(tag) => {
@@ -14200,6 +14203,11 @@ impl<'a> Lowering<'a> {
         let list_ref = tyref_f1_fat_data_keeps_list_ref(&field_ty, self.llbc)
             || tyref_f1_fat_data_keeps_list_ref(&place_ty, self.llbc);
         if f1_field {
+            if tyref_slice_field_hides_gc_items(&field_ty, self.llbc)
+                || tyref_slice_field_hides_gc_items(&place_ty, self.llbc)
+            {
+                self.note_address_pair_without_repr();
+            }
             // `rtuple.py` `TupleRepr.getitem_internal`: the data word of
             // `two_word_fat_struct`, never the STRUCT as one value
             // (`history.py` `getkind`). Item 0 of leftover F1 / a
@@ -14747,6 +14755,9 @@ impl<'a> Lowering<'a> {
             (value, ty)
         };
         if field.vec_part.is_none() && tyref_is_f1_two_word_field(dest_ty, self.llbc) {
+            if tyref_slice_field_hides_gc_items(dest_ty, self.llbc) {
+                self.note_address_pair_without_repr();
+            }
             let list_ref = tyref_f1_fat_data_keeps_list_ref(dest_ty, self.llbc);
             if tyref_is_u8_window_field(dest_ty, self.llbc) {
                 field = field.with_owner_declared_gc(Some(false));
@@ -18899,6 +18910,28 @@ impl<'a> Lowering<'a> {
         }))
     }
 
+    /// Whether a field of the aggregate `kind` is a slice whose items contain
+    /// a GC pointer that the field spelling does not show.
+    fn aggregate_hides_gc_items(
+        &self,
+        kind: &serde_json::Value,
+        dest_ty: &TyRef,
+        n_operands: usize,
+    ) -> Result<bool, LowerError> {
+        let field_rows = self
+            .resolve_aggregate_adt(kind, Some(dest_ty))?
+            .map(|(_, _, rows, ..)| rows)
+            .unwrap_or_default();
+        Ok((0..n_operands).any(|i| {
+            field_rows
+                .get(i)
+                .and_then(|(_, _, ty)| ty.as_ref())
+                .map(|ty| tyref_subst_bound_typevar(ty, dest_ty, self.llbc))
+                .or_else(|| tyref_tuple_element(dest_ty, i, self.llbc))
+                .is_some_and(|ty| tyref_slice_field_hides_gc_items(&ty, self.llbc))
+        }))
+    }
+
     /// The shape a call of the constructor function item `fd` builds, for a
     /// call whose result type is `dest_ty` (the instantiated ADT).  `None`
     /// when `fd` is not a constructor Charon synthesised, or its ADT or
@@ -18908,46 +18941,9 @@ impl<'a> Lowering<'a> {
         fd: &FunDecl,
         dest_ty: &TyRef,
     ) -> Result<Option<AggregateShape>, LowerError> {
-        if !fd.is_adt_constructor() {
-            return Ok(None);
-        }
-        let dest = self
-            .tyref_peel_ref_to_pointee(dest_ty)
-            .unwrap_or_else(|| dest_ty.clone());
-        let Some(node) =
-            tyref_node(&dest, self.llbc).and_then(|n| strip_ty_indirections(n, self.llbc))
-        else {
+        let Some((kind, dest)) = self.constructor_fn_item_kind(fd, dest_ty) else {
             return Ok(None);
         };
-        let Some(head) = node.as_object().and_then(|obj| obj.get("Adt")).cloned() else {
-            return Ok(None);
-        };
-        let Some(td) = head
-            .as_object()
-            .and_then(type_decl_ref_adt_id)
-            .and_then(|id| self.llbc.type_by_id(id))
-        else {
-            return Ok(None);
-        };
-        // `rclass.py InstanceRepr.new_instance` / `setfield` use the
-        // defining class's fields for initialization as well as projection.
-        // Published fields retain that owner's identity across crates.
-        // Charon names a tuple-variant constructor `<Enum>::<Variant>` and a
-        // tuple-struct constructor `<Struct>`.
-        let variant_idx = match &td.kind {
-            TypeDeclKind::Enum(variants) => {
-                let Some(leaf) = fd.item_meta.name_path_str().rsplit("::").next() else {
-                    return Ok(None);
-                };
-                let Some(idx) = variants.iter().position(|v| v.name == leaf) else {
-                    return Ok(None);
-                };
-                Some(idx)
-            }
-            TypeDeclKind::Struct(_) => None,
-            _ => return Ok(None),
-        };
-        let kind = serde_json::json!({ "Adt": [head, variant_idx, null] });
         match self.aggregate_shape(&kind, &dest, fd.signature.inputs.len()) {
             Ok(shape) => Ok(Some(shape)),
             Err(LowerError::AbsentOnTarget(name)) => Err(LowerError::AbsentOnTarget(name)),
@@ -19002,6 +18998,74 @@ impl<'a> Lowering<'a> {
             }
         }
         clone_tyref(field_ty)
+    }
+
+    /// [`Self::constructor_fn_item_shape`] for a caller that emits the
+    /// aggregate: a slice field that hides GC items declines this graph, as
+    /// `Rvalue::Aggregate` does.
+    pub(in crate::front::mir) fn emitted_constructor_fn_item_shape(
+        &mut self,
+        fd: &FunDecl,
+        dest_ty: &TyRef,
+    ) -> Result<Option<AggregateShape>, LowerError> {
+        let shape = self.constructor_fn_item_shape(fd, dest_ty)?;
+        if shape.is_some()
+            && let Some((kind, dest)) = self.constructor_fn_item_kind(fd, dest_ty)
+            && self.aggregate_hides_gc_items(&kind, &dest, fd.signature.inputs.len())?
+        {
+            self.note_address_pair_without_repr();
+        }
+        Ok(shape)
+    }
+
+    /// The `AggregateKind` of a call of the constructor item `fd`, and the
+    /// type it builds.
+    fn constructor_fn_item_kind(
+        &self,
+        fd: &FunDecl,
+        dest_ty: &TyRef,
+    ) -> Option<(serde_json::Value, TyRef)> {
+        if !fd.is_adt_constructor() {
+            return None;
+        }
+        let dest = self
+            .tyref_peel_ref_to_pointee(dest_ty)
+            .unwrap_or_else(|| dest_ty.clone());
+        let Some(node) =
+            tyref_node(&dest, self.llbc).and_then(|n| strip_ty_indirections(n, self.llbc))
+        else {
+            return None;
+        };
+        let Some(head) = node.as_object().and_then(|obj| obj.get("Adt")).cloned() else {
+            return None;
+        };
+        let Some(td) = head
+            .as_object()
+            .and_then(type_decl_ref_adt_id)
+            .and_then(|id| self.llbc.type_by_id(id))
+        else {
+            return None;
+        };
+        // `rclass.py InstanceRepr.new_instance` / `setfield` use the
+        // defining class's fields for initialization as well as projection.
+        // Published fields retain that owner's identity across crates.
+        // Charon names a tuple-variant constructor `<Enum>::<Variant>` and a
+        // tuple-struct constructor `<Struct>`.
+        let variant_idx = match &td.kind {
+            TypeDeclKind::Enum(variants) => {
+                let Some(leaf) = fd.item_meta.name_path_str().rsplit("::").next() else {
+                    return None;
+                };
+                let Some(idx) = variants.iter().position(|v| v.name == leaf) else {
+                    return None;
+                };
+                Some(idx)
+            }
+            TypeDeclKind::Struct(_) => None,
+            _ => return None,
+        };
+        let kind = serde_json::json!({ "Adt": [head, variant_idx, null] });
+        Some((kind, dest))
     }
 
     pub(in crate::front::mir) fn resolve_aggregate_adt(

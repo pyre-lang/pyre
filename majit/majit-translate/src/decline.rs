@@ -193,6 +193,20 @@ pub const UNLOWERED_USER_DROP: &str = "unlowered-user-drop";
 /// the graph, so its compiled body runs as a residual call.
 pub const ESCAPING_GC_FIELD_ADDRESS: &str = "escaping-gc-field-address";
 
+/// [`FunctionGraph::notes`] token for a body that passes the address of an
+/// array the GC may move as an integer. `policy.py` `look_inside_graph`
+/// refuses that graph so the compiled body, whose array stays on the native
+/// stack, runs as a residual call. The graph itself is kept: the effect
+/// analyzers (`graphanalyze.py` `GraphAnalyzer.analyze`) walk it.
+pub const MOVING_ARRAY_ADDRESS: &str = "moving-array-address";
+
+/// [`FunctionGraph::notes`] token for a body with a residual call whose
+/// callee has no Repr for an address-pair slice it takes, iterates or
+/// returns, or with a field typed as an address pair whose items contain a GC
+/// pointer. `policy.py` `look_inside_graph` refuses that graph, so the
+/// compiled body runs; the effect analyzers still walk the graph.
+pub const ADDRESS_PAIR_WITHOUT_REPR: &str = "address-pair-without-repr";
+
 /// Verbosity of the decline census.  Resolved once, from the environment.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Level {

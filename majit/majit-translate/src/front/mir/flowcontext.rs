@@ -806,7 +806,7 @@ pub(in crate::front::mir) struct Lowering<'a> {
     pub(in crate::front::mir) layout_accessor_sites:
         Vec<crate::front::from_size_align::LayoutAccessorSite>,
     /// `cast_ptr_to_int` results of [`Self::leftover_f1_array_unsize_source`],
-    /// checked by [`Self::check_f1_array_storage`] on the finished graph.
+    /// checked by [`Self::note_moving_f1_array_storage`] on the finished graph.
     pub(in crate::front::mir) f1_array_addresses: Vec<Variable>,
     /// `<[T]>::first(slice)` call sites recorded for the length-checked
     /// `Option<&T>` diamond the `front::slice_first` post-pass synthesizes

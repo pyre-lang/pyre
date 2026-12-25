@@ -14780,7 +14780,7 @@ fn lower_unstructured_body(
         lo.graph.thread_undefined_field_bases();
         // `flowcontext.py` `fixeggblocks`, once the body is a finished graph.
         lo.graph.fixeggblocks();
-        lo.check_f1_array_storage()?;
+        lo.note_moving_f1_array_storage();
         reject_rust_heap_string_attr_call(lo)?;
         // `binding(graph.getreturnvar())` after the body (`recursivecall`).
         lo.finish_return_binding();

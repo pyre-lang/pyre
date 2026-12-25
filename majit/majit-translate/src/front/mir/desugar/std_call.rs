@@ -7923,7 +7923,7 @@ impl<'a> Lowering<'a> {
             .and_then(|id| self.llbc.fn_by_id(id))
             .filter(|fd| self.pair_or_window_fun_inputs(fd, &reg.generics).1)
         {
-            let slot = self.emit_return_len_slot(mir_bb, fd)?;
+            let slot = self.emit_return_len_slot(mir_bb, fd);
             let target_op = self.pair_call_target(
                 mir_bb,
                 reg,

@@ -207,6 +207,12 @@ pub trait JitPolicy {
             record_look_inside_decline("unlowered-user-drop", graph);
             return false;
         }
+        // An integer is no GC root: a collection would leave the address of
+        // a moved array dangling (`rffi.py` `get_nonmovingbuffer_ll`).
+        // Likewise an address-pair slice at a place with no Repr for it.
+        // Both are the value-type clause of `res` below
+        // (`contains_unsupported_variable_type`).
+        let slice_decline = slice_repr_decline(graph);
         // A `Drop::drop` body is an ordinary graph. `FinallyBlock.handle`
         // records the finally body as traced ops; the same `_jit_look_inside_`,
         // loop / `_jit_unroll_safe_`, and `dont_look_inside` rules below
@@ -246,6 +252,7 @@ pub trait JitPolicy {
 
         let res = see_function
             && !field_address_escapes
+            && slice_decline.is_none()
             && !contains_unsupported_variable_type(
                 graph,
                 self.state().supports_floats,
@@ -293,7 +300,7 @@ pub trait JitPolicy {
         // so the extra predicate calls never run on the decision path they
         // measure.
         if !res {
-            let reason = if let Some(reason) = header_decline {
+            let reason = if let Some(reason) = header_decline.or(slice_decline) {
                 reason
             } else if field_address_escapes {
                 "escaping-gc-field-address"
@@ -331,6 +338,17 @@ fn see_function_decline_reason(
     } else {
         "look_inside_function-said-no"
     })
+}
+
+/// The note of an address-pair slice in `graph` at a place with no Repr
+/// for it.
+pub(crate) fn slice_repr_decline(graph: &FunctionGraph) -> Option<&'static str> {
+    [
+        crate::decline::MOVING_ARRAY_ADDRESS,
+        crate::decline::ADDRESS_PAIR_WITHOUT_REPR,
+    ]
+    .into_iter()
+    .find(|reason| graph.notes.iter().any(|note| note == reason))
 }
 
 fn record_look_inside_decline(reason: &'static str, graph: &FunctionGraph) {
@@ -885,6 +903,19 @@ mod tests {
         let mut g = FunctionGraph::new("escaping");
         g.notes
             .push(crate::decline::ESCAPING_GC_FIELD_ADDRESS.to_string());
+        g.access_directly = true;
+        DefaultJitPolicy::new().look_inside_graph(&g);
+    }
+
+    /// An address-pair slice with no Repr declines the graph through the same
+    /// gate.
+    #[test]
+    #[should_panic(expected = "access_directly on a function which we don't see")]
+    fn access_directly_on_a_graph_without_a_slice_repr_aborts() {
+        let mut g = FunctionGraph::new("slice");
+        g.notes
+            .push(crate::decline::ADDRESS_PAIR_WITHOUT_REPR.to_string());
+        assert!(!DefaultJitPolicy::new().look_inside_graph(&g));
         g.access_directly = true;
         DefaultJitPolicy::new().look_inside_graph(&g);
     }

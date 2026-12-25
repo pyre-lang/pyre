@@ -1147,6 +1147,11 @@ impl<'a> Lowering<'a> {
                 self.llbc,
                 self.static_addrs.error_carrier,
             );
+        let call_has_f1_pair = dest_is_leftover_f1
+            || call_arg_tys
+                .iter()
+                .flatten()
+                .any(|ty| self.is_f1_slice_or_option(ty));
         let callee_decl = match &call.func {
             CallFunc::Regular(reg) => regular_call_fun_decl_id(&reg.kind)
                 .and_then(|id| self.llbc.fn_by_id(id))
@@ -1176,8 +1181,6 @@ impl<'a> Lowering<'a> {
         // Leftover F1 `{data, len}` is not a CCHARP window
         // (`callparse.py` `getrresult` from the callee signature).
         let callee_output_is_f1_pair = callee_output_is_pair && dest_is_leftover_f1;
-        let callee_output_is_window =
-            callee_output_is_pair && !dest_is_fat_dyn && !dest_is_leftover_f1;
         let tagged_option_inputs: Vec<bool> = match &call.func {
             CallFunc::Regular(reg) => regular_call_fun_decl_id(&reg.kind)
                 .and_then(|id| self.llbc.fn_by_id(id))
@@ -1282,15 +1285,27 @@ impl<'a> Lowering<'a> {
                 // pointer unless this front lowers the callee from the
                 // data word, so `pair_callee_decl` refuses a callee that
                 // declares no pair here: a generic `&[T]` is one word
-                // for every `T`.
+                // for every `T`. A callee with a body (`Option::map`) takes
+                // the data word of such a slice, and the policy does not
+                // look inside this caller.
                 let lowered_from_data_word = matches!(
                     &call.func,
                     CallFunc::Regular(reg)
                         if self.f1_callee_lowers_from_data_word(reg, operand_tyref(&op))
                 );
+                let body_takes_data_word = !decl_wants_pair
+                    && !lowered_from_data_word
+                    && !src_is_window
+                    && !slice_len_or_is_empty
+                    && callee_decl.is_some_and(|(fd, _)| {
+                        crate::front::clause_spec::decl_has_unstructured_body(fd)
+                    });
+                if body_takes_data_word {
+                    self.note_address_pair_without_repr();
+                }
                 if decl_wants_pair
                     || slice_len_or_is_empty
-                    || !(src_is_window || lowered_from_data_word)
+                    || !(src_is_window || lowered_from_data_word || body_takes_data_word)
                 {
                     pair_lens.push((index, len));
                 }
@@ -1991,10 +2006,12 @@ impl<'a> Lowering<'a> {
             // declares them, with each length after its pointer.
             // `<[u8]>::to_vec` of a window is `ll_charpsize2uintlist`, not
             // the pair-ABI residual of `to_vec` itself (`is_slice_to_vec`).
+            // A leftover F1 receiver has no such helper and passes its two
+            // words (`callparse.py` `getrinputs`).
             (CallClass::Direct | CallClass::Trait, CallFunc::Regular(reg))
                 if !pair_lens.is_empty()
                     && !from_bytes_identity
-                    && !regular_call_is_slice_to_vec(&reg, self.llbc) =>
+                    && (f1_recv_words == 1 || !regular_call_is_slice_to_vec(&reg, self.llbc)) =>
             {
                 // A pair slice's `.len()` / `.is_empty()` is its length
                 // word (`Rvalue::Len`). A string-byte-view window planted
@@ -2109,7 +2126,14 @@ impl<'a> Lowering<'a> {
                     _ => reg,
                 };
                 let name = regular_call_name_path(&reg, self.llbc).unwrap_or_default();
-                self.pair_callee_decl(mir_bb, &reg, &name, &pair_lens, callee_output_is_pair)?;
+                self.pair_callee_decl(
+                    mir_bb,
+                    &reg,
+                    &name,
+                    &pair_lens,
+                    callee_output_is_pair,
+                    call_has_f1_pair,
+                )?;
                 // The `?`-site capture below keys the callee's scope on it.
                 callee_name_path = Some(name);
                 let target =
@@ -9615,13 +9639,7 @@ impl<'a> Lowering<'a> {
                 }
                 {
                     self.refuse_borrowed_transparent_scalar_residual(mir_bb, &reg, &call_arg_tys)?;
-                    self.refuse_f1_slice_iter_residual(
-                        mir_bb,
-                        &reg,
-                        &segments,
-                        &call_arg_tys,
-                        &call_formals,
-                    )?;
+                    self.note_f1_slice_iter_residual(&segments, &call_arg_tys, &call_formals);
                     // `jit::promote(x)` (and its `promote_string` /
                     // `promote_unicode` siblings) rewrites to the synthesised
                     // `hint_promote*` marker so the residual `OpKind::Call`
@@ -10017,6 +10035,7 @@ impl<'a> Lowering<'a> {
                                 &name,
                                 &pair_lens,
                                 callee_output_is_pair,
+                                call_has_f1_pair,
                             )?;
                             callee_name_path = Some(name);
                             let target = self.pair_call_target(
@@ -11795,7 +11814,7 @@ impl<'a> Lowering<'a> {
             // has no graph; `constructor_fn_item_shape` is the aggregate
             // `ClassDesc.pycall` / `InstanceRepr.new_instance` builds.
             let fn_item_ctor = match fn_item_fd.filter(|fd| fd.is_adt_constructor()) {
-                Some(fd) => self.constructor_fn_item_shape(fd, &elem_tyref)?,
+                Some(fd) => self.emitted_constructor_fn_item_shape(fd, &elem_tyref)?,
                 None => None,
             };
             let fn_item_segments = if call_once_owner.is_empty() {
@@ -13181,7 +13200,7 @@ impl<'a> Lowering<'a> {
             && !range_index_consumer
         {
             if let OpKind::Call { args, .. } = &mut op_kind {
-                let slot = self.emit_return_len_slot(mir_bb, fd)?;
+                let slot = self.emit_return_len_slot(mir_bb, fd);
                 args.push(crate::model::LinkArg::from(slot.clone()));
                 Some(slot)
             } else {

@@ -1733,7 +1733,7 @@ impl<'a> Lowering<'a> {
     }
 
     pub(in crate::front::mir) fn recognize_disc_combinator_site(
-        &self,
+        &mut self,
         kind: DiscCombinator,
         call_args: &[LinkArg],
         recv_ty: Option<&TyRef>,
@@ -2114,7 +2114,7 @@ impl<'a> Lowering<'a> {
             return Ok(None);
         };
         if let Some((fd, built)) = ctor {
-            site.fn_item_ctor = self.constructor_fn_item_shape(fd, &built)?;
+            site.fn_item_ctor = self.emitted_constructor_fn_item_shape(fd, &built)?;
         }
         if is_option {
             site.recv_tag1_vsid = self.stamp_variant_vsid(&recv_ty, "Some")?;

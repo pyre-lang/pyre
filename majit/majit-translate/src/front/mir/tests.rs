@@ -7558,6 +7558,76 @@ fn slice_of_items_containing_a_gc_pointer_is_a_list() {
             );
         }
     }
+    // An array or a tuple contains its items by value.
+    let tuple = serde_json::json!({"Adt": {"id": 0, "builtin": "Tuple", "generics": {
+        "regions": [], "types": [i64_ty(), object.clone()], "const_generics": [], "trait_refs": []
+    }}});
+    let array = serde_json::json!({"Array": [object.clone(), window_usize()]});
+    for item in [tuple, array] {
+        let ty = TyRef::Other(serde_json::json!({"Slice": [item, null]}).into());
+        assert!(!super::views::tyref_is_leftover_f1_slice_value(&ty, &llbc));
+        assert!(super::views::tyref_slice_field_hides_gc_items(&ty, &llbc));
+    }
+    // The spelling of an object pointer item shows the pointer; an item of
+    // borrowed storage contains none.
+    for item in [object, adt_node(2)] {
+        let ty = TyRef::Other(serde_json::json!({"Slice": [item, null]}).into());
+        assert!(!super::views::tyref_slice_field_hides_gc_items(&ty, &llbc));
+    }
+}
+
+/// `Holder` used as a function value allocates and stores like
+/// `Rvalue::Aggregate` (`rclass.py` `InstanceRepr.new_instance`). A field
+/// that hides GC items declines the graph in both.
+#[test]
+fn a_constructor_item_with_hidden_gc_items_is_not_looked_inside() {
+    let object = interior_raw_mut(adt_node(0));
+    let tuple = |item: serde_json::Value| {
+        serde_json::json!({"Adt": {"id": 0, "builtin": "Tuple", "generics": {
+            "regions": [], "types": [i64_ty(), item], "const_generics": [], "trait_refs": []
+        }}})
+    };
+    for (item, noted) in [(object, true), (i64_ty(), false)] {
+        let slice = interior_shared(serde_json::json!({"Slice": [tuple(item), null]}));
+        let llbc = window_llbc(
+            vec![
+                type_decl_struct(0, &["pyre_object", "pyobject", "PyObject"], vec![]),
+                interior_struct(
+                    1,
+                    &["fixture", "Holder"],
+                    &[("tag", i64_ty()), ("items", slice.clone())],
+                    24,
+                    &[0, 8],
+                    false,
+                ),
+            ],
+            vec![serde_json::json!({
+                "def_id": 0,
+                "item_meta": window_meta(&["fixture", "Holder"], true),
+                "src": "AdtConstructor",
+                "signature": {
+                    "is_unsafe": false,
+                    "inputs": [i64_ty(), slice],
+                    "output": adt_node(1)
+                },
+                "body": "Opaque"
+            })],
+        );
+        let holder = TyRef::Other(adt_node(1).into());
+        with_struct_fields_lowering(&llbc, |lowering| {
+            let fd = llbc.fn_by_id(0).expect("constructor item");
+            let shape = lowering
+                .emitted_constructor_fn_item_shape(fd, &holder)
+                .expect("constructor shape");
+            assert!(matches!(shape, Some(super::AggregateShape::Ctor(_))));
+            let has_note = lowering
+                .graph
+                .notes
+                .iter()
+                .any(|note| note == crate::decline::ADDRESS_PAIR_WITHOUT_REPR);
+            assert_eq!(has_note, noted);
+        });
+    }
 }
 
 /// `xs[i]` of a `{data: Address, len}` slice: a struct item is
@@ -11806,6 +11876,68 @@ fn f1_residual_taking_u32_slice_passes_both_words() {
     );
 }
 
+/// `fn f(s: &[u32]) -> Vec<u32> { s.to_vec() }`: the opaque `to_vec` declares
+/// `&[T]`, which at `T = u32` takes both words (`callparse.py` `getrinputs`).
+#[test]
+fn f1_u32_slice_to_vec_passes_both_words() {
+    let u32_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
+    let type_var = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
+    let shared_slice = |item: &serde_json::Value| serde_json::json!({"Ref": ["Erased", {"Slice": [item, null]}, "Shared"]});
+    let slice_ty = shared_slice(&u32_ty);
+    let vec_ty = named_adt(0, vec![u32_ty.clone()]);
+    let to_vec = window_opaque_fun(
+        1,
+        &["alloc", "slice", "<Impl>", "to_vec"],
+        vec![shared_slice(&type_var)],
+        named_adt(0, vec![type_var]),
+    );
+    let (unwind, ret) = window_unwind_and_return_blocks();
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "f1_u32_slice_to_vec"], true),
+        "signature": {"is_unsafe": false, "inputs": [slice_ty.clone()], "output": vec_ty.clone()},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 1, "locals": [
+                window_local(0, &vec_ty),
+                window_local(1, &slice_ty)
+            ]},
+            "body": [
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 1},
+                            "generics": {
+                                "regions": [], "types": [u32_ty],
+                                "const_generics": [], "trait_refs": []
+                            }
+                        }},
+                        "args": [
+                            {"Read": window_place(serde_json::json!({"Local": 1}), &slice_ty)}
+                        ]}, "dest": window_place(serde_json::json!({"Local": 0}), &vec_ty), "target": 2, "on_unwind": 1}}}
+                },
+                unwind,
+                ret
+            ]
+        }}
+    });
+    let vec_decl = type_decl_struct(0, &["alloc", "vec", "Vec"], vec![]);
+    let llbc = window_llbc(vec![vec_decl], vec![caller, to_vec]);
+    let graph = crate::test_support::lower_function(&llbc, "f1_u32_slice_to_vec")
+        .expect("lower to_vec of leftover &[u32]");
+    let two_word = window_graph_ops(&graph).iter().any(|op| match &op.kind {
+        crate::model::OpKind::Call {
+            target: crate::model::CallTarget::FunctionPath { segments, .. },
+            args,
+            ..
+        } if segments.last().map(String::as_str) == Some("to_vec") => args.len() == 2,
+        _ => false,
+    });
+    assert!(two_word, "to_vec is (data, len); graph={}", graph.dump());
+}
+
 /// `s.{method}(..)` of `&[item]`, with `method` an opaque generic
 /// `core::slice::<Impl>` method returning `Option<payload>`. `index_ty` is
 /// the type of the second argument of `get`.
@@ -12145,10 +12277,15 @@ fn f1_borrow(place: serde_json::Value) -> serde_json::Value {
 /// `array as &[u32]` passes the array's address as an integer, so the array
 /// has to stay where it is: a static, or the heap array a `Box` field holds.
 /// An array built in the frame is a GC object, and a `&[u32; 4]` parameter
-/// may be the array its caller built.
+/// may be the array its caller built: the policy does not look inside such a
+/// graph, and the graph stays for the effect analyzers.
 #[test]
-fn f1_array_unsize_takes_only_storage_the_gc_does_not_move() {
+fn f1_array_unsize_looks_inside_only_storage_the_gc_does_not_move() {
+    use crate::codewriter::policy::{DefaultJitPolicy, JitPolicy};
     use crate::model::OpKind;
+
+    let looks_inside =
+        |graph: &crate::model::FunctionGraph| DefaultJitPolicy::new().look_inside_graph(graph);
 
     let u32_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
     let bool_ty = serde_json::json!({"Scalar": "Bool"});
@@ -12269,6 +12406,7 @@ fn f1_array_unsize_takes_only_storage_the_gc_does_not_move() {
             "{what}: the array address and N; graph={}",
             graph.dump()
         );
+        assert!(looks_inside(&graph), "{what}: {:?}", graph.notes);
     }
 
     let parameter = assign(
@@ -12295,23 +12433,18 @@ fn f1_array_unsize_takes_only_storage_the_gc_does_not_move() {
             ],
         ),
     ] {
-        match lower(arg, blocks, true) {
-            Err(super::LowerError::Unsupported(msg)) => {
-                assert!(msg.contains("an array the GC may move"), "{what}: {msg}");
-            }
-            other => panic!(
-                "{what}: expected Unsupported, got {:?}",
-                other.map(|graph| graph.dump())
-            ),
-        }
+        let graph = lower(arg, blocks, true).unwrap_or_else(|err| panic!("lower {what}: {err:?}"));
+        assert!(!looks_inside(&graph), "{what}: graph={}", graph.dump());
     }
 }
 
-/// The slot of a returned length is uninitialised memory, so a bodyless
-/// callee is callable only when its residual entry stores that word:
-/// `&[u32]` has such an entry, `&[Wide]` and `Option<&[u32]>` have none.
+/// The slot of a returned length is uninitialised memory, so the policy
+/// looks inside a caller of a bodyless callee only when the residual entry
+/// stores that word: `&[u32]` has such an entry, `&[Wide]` and
+/// `Option<&[u32]>` have none.
 #[test]
-fn a_bodyless_callee_that_never_stores_the_length_is_rejected() {
+fn a_caller_of_a_callee_that_never_stores_the_length_is_not_looked_inside() {
+    use crate::codewriter::policy::{DefaultJitPolicy, JitPolicy};
     let wide = interior_c_struct(
         0,
         &["fixture", "Wide"],
@@ -12370,29 +12503,25 @@ fn a_bodyless_callee_that_never_stores_the_length_is_rejected() {
         leafs.iter().any(|leaf| leaf == "ll_slice_len_slot_new"),
         "the returned length comes back through a slot; leafs={leafs:?}"
     );
+    assert!(DefaultJitPolicy::new().look_inside_graph(&graph));
     for (input, output) in [
         (&wide_slice, wide_slice.clone()),
         (&u32_slice, option_slice),
     ] {
-        match lower(input, output.clone()) {
-            Err(super::LowerError::Unsupported(msg)) => assert!(
-                msg.contains(
-                    "no residual entry of core::slice::<Impl>::opaque_tail stores the returned length"
-                ),
-                "{output}: {msg}"
-            ),
-            other => panic!(
-                "{output}: expected Unsupported, got {:?}",
-                other.map(|graph| graph.dump())
-            ),
-        }
+        let graph = lower(input, output.clone()).unwrap_or_else(|err| panic!("{output}: {err:?}"));
+        assert!(
+            !DefaultJitPolicy::new().look_inside_graph(&graph),
+            "{output}: {}",
+            graph.dump()
+        );
     }
 }
 
 /// `align_to` returns a tuple of slices. A residual call returns one word,
-/// so the lengths have nowhere to go.
+/// so the lengths have nowhere to go and the policy does not look inside.
 #[test]
-fn f1_slice_align_to_is_rejected() {
+fn f1_slice_align_to_is_not_looked_inside() {
+    use crate::codewriter::policy::{DefaultJitPolicy, JitPolicy};
     let u32_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
     let u8_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U8"}}});
     let slice = |item: serde_json::Value| serde_json::json!({"Ref": ["Erased", {"Slice": [item, null]}, "Shared"]});
@@ -12405,21 +12534,53 @@ fn f1_slice_align_to_is_rejected() {
             "trait_refs": []
         }
     }});
-    let lowered = lower_opaque_slice_call(
+    let graph = lower_opaque_slice_call(
         vec![],
         vec![slice(u32_ty.clone())],
         vec![slice(serde_json::json!({"TypeVar": {"Bound": [0, 0]}}))],
         vec![u32_ty, u8_ty],
         "align_to",
         output,
+    )
+    .expect("lower align_to of &[u32]");
+    assert_eq!(
+        graph.notes,
+        [crate::decline::ADDRESS_PAIR_WITHOUT_REPR],
+        "{}",
+        graph.dump()
     );
-    match lowered {
-        Err(super::LowerError::Unsupported(msg)) => assert!(
-            msg.contains("pair slice passed to or returned from core::slice::<Impl>::align_to"),
-            "{msg}"
-        ),
-        other => panic!("expected Unsupported, got {:?}", other.map(|g| g.dump())),
-    }
+    assert!(!DefaultJitPolicy::new().look_inside_graph(&graph));
+}
+
+/// An unsubstituted formal (`Iterator::map`'s `Self`, `Option::map`'s `T`)
+/// has no Repr for the two words of `&[u32]`. The call stays in the graph
+/// for the effect analyzers.
+#[test]
+fn f1_slice_into_a_generic_formal_is_not_looked_inside() {
+    use crate::codewriter::policy::{DefaultJitPolicy, JitPolicy};
+    let u32_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
+    let slice = serde_json::json!({"Ref": ["Erased", {"Slice": [u32_ty, null]}, "Shared"]});
+    let graph = lower_opaque_slice_call(
+        vec![],
+        vec![slice],
+        vec![serde_json::json!({"TypeVar": {"Bound": [0, 0]}})],
+        vec![],
+        "opaque_use",
+        window_usize(),
+    )
+    .expect("lower a call whose formal is generic");
+    assert!(
+        window_call_leafs(&graph)
+            .iter()
+            .any(|leaf| leaf == "opaque_use"),
+        "{}",
+        graph.dump()
+    );
+    assert!(
+        !DefaultJitPolicy::new().look_inside_graph(&graph),
+        "{}",
+        graph.dump()
+    );
 }
 
 /// `s.iter().{adapter}(..)`, with `adapter` the path of an opaque method
@@ -12563,17 +12724,22 @@ fn pair_slice_iter_into_copied_is_rejected() {
     );
 }
 
-/// A leftover F1 `&[u32]` is the same `{data, len}` pair.
+/// A leftover F1 `&[u32]` is the same `{data, len}` pair. Its iterator has no
+/// Repr at the generic formal: the graph is kept for the effect analyzers
+/// and the policy does not look inside it.
 #[test]
-fn f1_slice_iter_into_rev_is_rejected() {
+fn f1_slice_iter_into_rev_is_not_looked_inside() {
+    use crate::codewriter::policy::{DefaultJitPolicy, JitPolicy};
     let u32_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
-    let msg = slice_iter_into_adapter_error(u32_ty, "rev", false);
-    assert!(
-        msg.contains(
-            "pair slice passed to or returned from core::iter::traits::iterator::Iterator::rev"
-        ),
-        "{msg}"
+    let path = ["core", "iter", "traits", "iterator", "Iterator", "rev"];
+    let graph = lower_slice_iter_into_adapter(u32_ty, &path, false).expect("lower iter().rev()");
+    assert_eq!(
+        graph.notes,
+        [crate::decline::ADDRESS_PAIR_WITHOUT_REPR],
+        "{}",
+        graph.dump()
     );
+    assert!(!DefaultJitPolicy::new().look_inside_graph(&graph));
 }
 
 /// `slice::Iter::enumerate` has its own lowering (`builtin.py`
@@ -44581,7 +44747,7 @@ fn assert_one_field_store_wrap(
     );
 }
 
-fn with_struct_fields_lowering(llbc: &Llbc, f: impl FnOnce(&super::Lowering<'_>)) {
+fn with_struct_fields_lowering(llbc: &Llbc, f: impl FnOnce(&mut super::Lowering<'_>)) {
     use majit_charon_reader::ullbc::Unstructured;
 
     let skipped = super::LoweringSkips::default();
@@ -44613,7 +44779,7 @@ fn with_struct_fields_lowering(llbc: &Llbc, f: impl FnOnce(&super::Lowering<'_>)
     let root_state = super::RootStackState::new(llbc);
     let root_stack = super::RootStackAnalyzer::new(llbc, &root_state);
     let program_oopspec = std::collections::HashSet::new();
-    let lowering = super::Lowering::new_with_program_oopspec(
+    let mut lowering = super::Lowering::new_with_program_oopspec(
         llbc,
         "fixture".into(),
         &body,
@@ -44638,7 +44804,7 @@ fn with_struct_fields_lowering(llbc: &Llbc, f: impl FnOnce(&super::Lowering<'_>)
         None,
     )
     .unwrap();
-    f(&lowering);
+    f(&mut lowering);
 }
 
 fn emit_generic_entry_ctor_fn_item(llbc: &Llbc, key_ty: serde_json::Value) -> FunctionGraph {
