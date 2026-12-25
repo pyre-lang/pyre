@@ -11719,17 +11719,30 @@ fn alloc_records_the_alloc_and_writes_the_ref_dst() {
     }
 }
 
-/// Backend stub for the allocation-rooting tests: `bh_new*` hands back one
-/// caller-owned block so the recorded ref names real storage.
+/// Backend stub for the walks that allocate: `bh_new*` hands back
+/// caller-owned blocks, in order, so each recorded ref names real storage of
+/// its own. With no block left the allocation is refused.
 struct AllocTestCpu {
-    block: i64,
+    blocks: std::cell::RefCell<std::collections::VecDeque<i64>>,
+}
+
+impl AllocTestCpu {
+    fn new(blocks: impl IntoIterator<Item = i64>) -> Self {
+        Self {
+            blocks: std::cell::RefCell::new(blocks.into_iter().collect()),
+        }
+    }
+
+    fn next_block(&self) -> i64 {
+        self.blocks.borrow_mut().pop_front().unwrap_or(0)
+    }
 }
 impl majit_backend::Backend for AllocTestCpu {
     fn bh_new(&self, _sizedescr: &majit_jitcode::jitcode::BhDescr) -> i64 {
-        self.block
+        self.next_block()
     }
     fn bh_new_with_vtable(&self, _sizedescr: &majit_jitcode::jitcode::BhDescr) -> i64 {
-        self.block
+        self.next_block()
     }
     fn compile_loop(
         &self,
@@ -11798,13 +11811,12 @@ impl majit_backend::Backend for AllocTestCpu {
 fn alloc_result_is_stamped_onto_its_recorded_op(opname: &str, expected_opcode: OpCode) {
     // Real backing storage: the recorded ref names this allocation.
     let block: Box<[usize; 32]> = Box::new([0; 32]);
-    let cpu = AllocTestCpu {
-        block: block.as_ref().as_ptr() as i64,
-    };
+    let block_addr = block.as_ref().as_ptr() as i64;
+    let cpu = AllocTestCpu::new([block_addr]);
     let stamped = drive_alloc_with_descr(opname, expected_opcode, Some(&cpu));
     assert_eq!(
         stamped,
-        Some(Value::Ref(majit_ir::GcRef(cpu.block as usize))),
+        Some(Value::Ref(majit_ir::GcRef(block_addr as usize))),
         "`{opname}` must stamp the allocation onto its recorded op — that cell \
          is the GC root the walk relies on",
     );
@@ -11837,7 +11849,7 @@ fn new_with_vtable_refused_allocation_aborts_before_recording() {
         .expect("live must be in the runtime instruction table");
     let code = [nwv_byte, 0, 0, 0, live_byte, 0, 0];
     let descr_pool = vec![crate::descr::w_int_size_descr()];
-    let cpu = AllocTestCpu { block: 0 };
+    let cpu = AllocTestCpu::new([]);
     let mut tc = TraceCtx::for_test_types(&[]);
     tc.set_cpu(Some(&cpu));
     let mut regs_r = [OpRef::NONE];
@@ -15365,9 +15377,7 @@ fn store_attr_add_bakes_forwarded_new_map_after_shape_guard_collects() {
     // `field_sanity_load`, which needs a wired cpu. `AllocTestCpu` uses
     // the default `bh_getfield_gc_r` (a real pointer-width load).
     let dummy_block: Box<[usize; 8]> = Box::new([0; 8]);
-    let cpu = AllocTestCpu {
-        block: dummy_block.as_ref().as_ptr() as i64,
-    };
+    let cpu = AllocTestCpu::new([dummy_block.as_ref().as_ptr() as i64]);
     let mut tc = fresh_trace_ctx();
     tc.set_cpu(Some(&cpu));
     let obj = tc.record_op(majit_ir::OpCode::New, &[]);
@@ -15460,20 +15470,22 @@ fn install_call_result_root(name: &str) -> (*const crate::state::JitCode, usize,
 
 /// Walk the build-time body `path` as the helper frame a codewriter
 /// `inline_call_*` pushes from a portal CALL.
-fn walk_deref_body(
+fn walk_deref_outcome(
     tc: &mut TraceCtx,
     path: &str,
     int_args: &[OpRef],
     int_concretes: &[ConcreteValue],
     ref_args: &[OpRef],
     ref_concretes: &[ConcreteValue],
-) -> (OpRef, ConcreteValue) {
+) -> DispatchOutcome {
     let jc = crate::jitcode_runtime::pathed_jitcode(path)
         .unwrap_or_else(|| panic!("{path} must be present in ALL_JITCODES"));
     let body = super::sub_jitcode_body_by_index(jc.index()).expect("body by index");
     let (installed, call_pc, live_pc) = install_call_result_root("deref_root_call");
-    // The body branches on the fields it reads, so the walk loads them.
-    let cpu = AllocTestCpu { block: 0 };
+    // The body branches on the fields it reads, so the walk loads them, and an
+    // allocation it records is stored into.
+    let storage: Vec<Box<[usize; 32]>> = (0..4).map(|_| Box::new([0; 32])).collect();
+    let cpu = AllocTestCpu::new(storage.iter().map(|block| block.as_ptr() as i64));
     tc.set_cpu(Some(&cpu));
 
     let dest = dummy_same_as_r_box(tc);
@@ -15522,11 +15534,23 @@ fn walk_deref_body(
     wc.trace_ctx.set_cpu(None);
     drop(wc);
     std::hint::black_box(&mut snapshot_sym);
-    match outcome {
-        Ok(DispatchOutcome::SubReturn {
+    outcome.unwrap_or_else(|err| panic!("{path} must finish its walk, got {err:?}"))
+}
+
+/// [`walk_deref_outcome`] of a body that returns a value.
+fn walk_deref_body(
+    tc: &mut TraceCtx,
+    path: &str,
+    int_args: &[OpRef],
+    int_concretes: &[ConcreteValue],
+    ref_args: &[OpRef],
+    ref_concretes: &[ConcreteValue],
+) -> (OpRef, ConcreteValue) {
+    match walk_deref_outcome(tc, path, int_args, int_concretes, ref_args, ref_concretes) {
+        DispatchOutcome::SubReturn {
             result: Some(result),
             result_concrete,
-        }) => (result, result_concrete),
+        } => (result, result_concrete),
         other => panic!("{path} must return a value, got {other:?}"),
     }
 }
@@ -15660,6 +15684,115 @@ fn load_deref_red_cell_reads_contents() {
         "`jit.isconstant(self)` is false for a red cell: {ops:?}"
     );
     assert!(calls.is_empty(), "no call takes the cell: {calls:?}");
+}
+
+#[test]
+fn load_deref_unbound_cell_records_the_raise() {
+    // The walk needs a process-global collector, which the other tests of this
+    // process run without, so the body runs in a child of its own.
+    const CHILD: &str = "PYRE_UNBOUND_DEREF_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let out = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .args([
+                "--exact",
+                "jitcode_dispatch::tests::load_deref_unbound_cell_records_the_raise",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .expect("unbound-deref child");
+        assert!(
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+            "unbound-deref child failed: {:?}\n{}\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+    let _test_gil = crate::TestGilGuard::acquire();
+    // `pyopcode.py raise_exc_unbound` is looked inside: the names come from the
+    // constant code object's immutable arrays and `oefmt` records as malloc
+    // and setfield. The one call left builds the exception instance.
+    let _hook_guard = WalkerQmutHookGuard::install();
+    pyre_interpreter::typedef::init_typeobjects();
+    // The recorded allocations need the type ids a collector gives their
+    // STRUCTs.
+    majit_gc::gc_sync::store_singleton(Box::new(majit_gc::collector::MiniMarkGC::new()));
+    majit_gc::gc_sync::gc_op(|gc| {
+        majit_metainterp::opencoder::register_trace_ops_gc_type(gc);
+    });
+    crate::jitcode_runtime::materialize_gccache_owned_descrs();
+    // Creating a `JitDriver` registers the STR layout; this test has none.
+    majit_ir::helper_fnaddr::set_rstr_payload_reader(pyre_object::unicodeobject::rstr_payload_word);
+    let module =
+        pyre_interpreter::compile_exec("def f():\n    x = 1\n    return lambda: x\n").unwrap();
+    let code = module
+        .constants
+        .iter()
+        .find_map(|constant| match constant {
+            pyre_interpreter::ConstantData::Code { code } => Some((**code).clone()),
+            _ => None,
+        })
+        .expect("code of f");
+    let w_code = pyre_interpreter::box_code_object(code).unwrap();
+    let family = pyre_object::nestedscope::new_cell_family("x".to_string());
+    let cell = pyre_object::w_cell_new(pyre_object::PY_NULL, family);
+
+    let mut tc = fresh_trace_ctx();
+    let cell_op = tc.record_op(majit_ir::OpCode::New, &[]);
+    tc.set_opref_concrete(
+        cell_op,
+        majit_ir::Value::Ref(majit_ir::GcRef(cell as usize)),
+    );
+    let code_op = tc.const_ref(w_code as i64);
+    let idx_op = tc.const_int(0);
+    let outcome = walk_deref_outcome(
+        &mut tc,
+        LOAD_DEREF_BODY,
+        &[idx_op],
+        &[ConcreteValue::Int(0)],
+        &[cell_op, code_op],
+        &[ConcreteValue::Ref(cell), ConcreteValue::Ref(w_code)],
+    );
+    assert!(
+        matches!(outcome, DispatchOutcome::SubRaise { .. }),
+        "an unbound cell raises: {outcome:?}"
+    );
+    let ops = tc.ops();
+    let opcodes: Vec<_> = ops.iter().map(|op| op.opcode).collect();
+    assert!(
+        opcodes.contains(&majit_ir::OpCode::NewWithVtable),
+        "the error carrier is allocated in the trace: {opcodes:?}"
+    );
+    let targets: Vec<OpRef> = ops
+        .iter()
+        .filter(|op| op.opcode.is_call())
+        .map(|op| op.getarglist()[0].to_opref())
+        .collect();
+    let bindings: std::collections::HashMap<&'static str, i64> =
+        pyre_interpreter::jit_fnaddr::jit_trace_fnaddrs()
+            .into_iter()
+            .collect();
+    // The one-byte buffer of the cell accessor is not part of the raise; the
+    // optimizer removes both of its calls.
+    let buffer = [
+        bindings["majit_rlib::raw_malloc_varsize_char"],
+        bindings["majit_rlib::rffi::ll_raw_free"],
+    ];
+    let calls: Vec<i64> = targets
+        .into_iter()
+        .map(|target| match tc.box_value(target) {
+            Some(majit_ir::Value::Int(addr)) => addr,
+            other => panic!("a call target is a constant address, got {other:?}"),
+        })
+        .filter(|addr| !buffer.contains(addr))
+        .collect();
+    assert_eq!(
+        calls,
+        [bindings["error::PyError::to_exc_object_materialize"]],
+        "the raise calls only the builder of the exception instance: {opcodes:?}"
+    );
 }
 
 #[test]
@@ -16002,9 +16135,7 @@ fn store_attr_add_rereads_receiver_after_terminator_pin_collects() {
     let _clear_plan = ClearPtrForward;
 
     let dummy_block: Box<[usize; 8]> = Box::new([0; 8]);
-    let cpu = AllocTestCpu {
-        block: dummy_block.as_ref().as_ptr() as i64,
-    };
+    let cpu = AllocTestCpu::new([dummy_block.as_ref().as_ptr() as i64]);
     let mut tc = fresh_trace_ctx();
     tc.set_cpu(Some(&cpu));
     let obj = tc.record_op(majit_ir::OpCode::New, &[]);
