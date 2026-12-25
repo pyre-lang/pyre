@@ -1903,6 +1903,14 @@ where
     S: AbstractUnwrappedSetStrategy,
     (S::Key, ()): crate::rordereddict::GcEntriesType,
 {
+    // `ll_prepare_dict_update(dic1, dic2.num_live_items)`.
+    let num_extra = unsafe { w_set_len(crate::gc_roots::shadow_stack_get(src_slot)) };
+    let dst = crate::gc_roots::shadow_stack_get(dst_slot);
+    let storage = unsafe { &mut *strategy.storage_ptr(&*(dst as *mut W_SetObject)) };
+    crate::rordereddict::ll_prepare_dict_update(storage, num_extra);
+    if crate::gc_hook::gc_alloc_failed_pending() {
+        return Err(SetUpdateError::Memory);
+    }
     // `ll_dict_update` (`rordereddict.py`) reads `dic2.entries` again for each
     // item: `_ll_dict_setitem_lookup_done` allocates.
     let mut failed = false;
@@ -1946,6 +1954,9 @@ where
             let src_storage = unsafe { &*strategy.storage_ptr(&*(src as *const W_SetObject)) };
             if !src_storage.contains_with_hash(hash, &key) {
                 fresh.setitem_with_hash(hash, key, ());
+                if crate::gc_hook::gc_alloc_failed_pending() {
+                    return Err(SetUpdateError::Memory);
+                }
             }
             from = slot + 1;
         }
@@ -2011,6 +2022,9 @@ where
         // Re-read the pin. A probe above may have moved a nursery block.
         let key = snap_key(strategy, &snap, live_i);
         fresh.setitem(key, ());
+        if crate::gc_hook::gc_alloc_failed_pending() {
+            return Err(SetUpdateError::Memory);
+        }
     }
     let len = fresh.len();
     let storage = crate::gc_storage::gc_alloc_storage_box(fresh, strategy.storage_gc_type_id());
@@ -3774,6 +3788,10 @@ unsafe fn object_set_merge_captured(
     let dst = crate::gc_roots::shadow_stack_get(dst_slot);
     let dst_items = capture_set_items(dst);
     let src_items = capture_set_items(src);
+    crate::rordereddict::ll_prepare_dict_update(&mut *dst_items, (*src_items).len());
+    if crate::gc_hook::gc_alloc_failed_pending() {
+        return Err(SetUpdateError::Memory);
+    }
     let mut i = 0;
     while let Some((slot, &key, _)) = (*src_items).next_entry(i) {
         let hash = (*src_items).slot_hash(slot).unwrap_or(0) as i64;

@@ -1877,7 +1877,7 @@ impl RDictKeyHash<i64> for crate::dictmultiobject::IntKeyHash {
 }
 
 /// `ll_dict_resize.oopspec = 'odict.resize(d)'`. Residual when not looked
-/// inside; the body is [`RDict::resize_inner`].
+/// inside.
 #[inline(never)]
 #[majit_macros::oopspec("odict.resize(d)")]
 pub fn ll_dict_resize<K, V, S>(d: &mut RDict<K, V, S>)
@@ -1887,7 +1887,57 @@ where
     S: RDictKeyHash<K>,
     (K, V): GcEntriesType,
 {
-    d.resize_inner();
+    let num_extra = (d.num_live_items + 1).min(30000);
+    _ll_dict_resize_to(d, num_extra);
+}
+
+/// `ll_prepare_dict_update` (rordereddict.py): size the index for `num_extra`
+/// more items, assuming few of them are already present.
+///
+/// An allocation failure leaves the items as they were and the pending flag
+/// set.
+pub fn ll_prepare_dict_update<K, V, S>(d: &mut RDict<K, V, S>, num_extra: usize)
+where
+    K: Hash + Eq + Copy + EntryDummy + GcRefOffsets,
+    V: Copy + EntryDummy + GcRefOffsets,
+    S: RDictKeyHash<K>,
+    (K, V): GcEntriesType,
+{
+    // `ll_ensure_indexes`.
+    if d.index_len() == 0 && !ll_dict_create_initial_index(d) {
+        return;
+    }
+    let x = num_extra as isize - d.num_live_items as isize;
+    majit_rlib::jit::conditional_call2(
+        d.resize_counter <= x * 3,
+        _ll_dict_resize_to::<K, V, S>,
+        d,
+        num_extra,
+    );
+}
+
+/// `_ll_dict_resize_to` (rordereddict.py). Both callers reach it as a residual
+/// call: `ll_dict_resize` has an oopspec, and the function of a
+/// `jit.conditional_call` is never looked inside.
+#[inline(never)]
+#[majit_macros::dont_look_inside]
+pub fn _ll_dict_resize_to<K, V, S>(d: &mut RDict<K, V, S>, num_extra: usize)
+where
+    K: Hash + Eq + Copy + EntryDummy + GcRefOffsets,
+    V: Copy + EntryDummy + GcRefOffsets,
+    S: RDictKeyHash<K>,
+    (K, V): GcEntriesType,
+{
+    let new_estimate = (d.num_live_items + num_extra) * 2;
+    let mut new_size = DICT_INITSIZE;
+    while new_size <= new_estimate {
+        new_size *= 2;
+    }
+    if new_size < d.index_len() {
+        ll_dict_remove_deleted_items(d);
+    } else {
+        let _ = d.reindex(new_size);
+    }
 }
 
 /// `ll_dict_remove_deleted_items` (`@jit.dont_look_inside`).
@@ -2322,20 +2372,6 @@ where
         if !self.reindex(size) {
             self.reload_table_and_entries(entries_slot);
             return;
-        }
-    }
-
-    fn resize_inner(&mut self) {
-        let num_extra = (self.num_live_items + 1).min(30000);
-        let new_estimate = (self.num_live_items + num_extra) * 2;
-        let mut new_size = DICT_INITSIZE;
-        while new_size <= new_estimate {
-            new_size *= 2;
-        }
-        if new_size < self.index_len() {
-            ll_dict_remove_deleted_items(self);
-        } else {
-            let _ = self.reindex(new_size);
         }
     }
 
@@ -3989,6 +4025,25 @@ mod tests {
         for pair in sizes.windows(2) {
             assert_eq!(pair[1], pair[0] * 4, "not a quadrupling: {sizes:?}");
         }
+    }
+
+    /// `ll_prepare_dict_update` resizes at once when the new items outnumber
+    /// the room left, and leaves a table that already has as many live items
+    /// as the update brings.
+    #[test]
+    fn prepare_update_sizes_the_index_once() {
+        let mut d: RDict<u64, u64> = RDict::new();
+        ll_prepare_dict_update(&mut d, 1000);
+        let size = d.index_len();
+        assert_eq!(size, 2048);
+        for i in 0..1000u64 {
+            d.insert(i, i);
+        }
+        assert_eq!(d.index_len(), size, "the update resized again");
+        ll_prepare_dict_update(&mut d, 1000);
+        assert_eq!(d.index_len(), size);
+        assert_eq!(d.len(), 1000);
+        assert_eq!(d.get(&999), Some(&999));
     }
 
     /// `ll_dict_clear` *replaces* the entry array, so
