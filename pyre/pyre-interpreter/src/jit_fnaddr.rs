@@ -4381,6 +4381,12 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_object::pin_roots",
         pyre_object::gc_roots::pin_roots_jit_abi,
     );
+    cpa2!(
+        &mut entries,
+        "pyre_object::gc_roots::roots_moved",
+        "pyre_object::roots_moved",
+        pyre_object::gc_roots::roots_moved_jit_abi,
+    );
     // `Vec<PyObjectRef>::deref` / `as_slice` produce `&[PyObjectRef]`. The
     // vec word is its header address; the slice word is one object array.
     cpa1!(
@@ -8104,11 +8110,10 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
 
     // `w_type` / `w_object` — the `type` / `object` typeobject accessors
     // read the space's `w_type` / `w_object` attributes set once at
-    // startup.  Both carry `#[dont_look_inside]` (the attribute read has
-    // no registry-resolvable accessor graph), so
-    // the codewriter classifies the calls `Residual` and needs these
-    // bindings to bake real funcptrs instead of `symbolic_fnaddr_for_path`
-    // hashes.  Callers spell them `crate::typedef::w_type()`, the sole
+    // startup.  Neither carries a hint, so a trace reads the attribute; a
+    // walk that stays out of the call needs these bindings to call a real
+    // funcptr instead of a `symbolic_fnaddr_for_path`
+    // hash.  Callers spell them `crate::typedef::w_type()`, the sole
     // path form, with no crate-root re-export.
     p0!(
         &mut entries,

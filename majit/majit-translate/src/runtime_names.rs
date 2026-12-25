@@ -181,6 +181,7 @@ pub(crate) mod modules {
     pub(crate) const MALLOC_TYPED_MANAGED: &str = "pyre_object.lltype.malloc_typed_managed";
     pub(crate) const MALLOC_TYPED_STABLE: &str = "pyre_object.lltype.malloc_typed_stable";
     pub(crate) const MALLOC_VARSIZE_CLEAR: &str = "pyre_object.lltype.malloc_varsize_clear";
+    pub(crate) const MALLOC_VARSIZE_STR: &str = "pyre_object.lltype.malloc_varsize_str";
     pub(crate) const MALLOC_TYPED_YOUNG_NONMOVING: &str =
         "pyre_object.lltype.malloc_typed_young_nonmoving";
     pub(crate) const MALLOC_RAW: &str = "pyre_object.lltype.malloc_raw";

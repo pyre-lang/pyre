@@ -35606,6 +35606,34 @@ fn pyerror_to_exc_object_jitcode_is_looked_inside() {
         let calls = jitcode_named_calls(&jc.code);
         calls.into_iter().map(|(_, n)| n).collect::<Vec<String>>()
     };
+    // `typeobject.py W_TypeObject.descr_call` and what it forwards `__args__`
+    // to: `gctransform` runs after `make_jitcodes`, so no jitcode on the way
+    // to `__new__` / `__init__` publishes a root or reloads one.
+    for name in [
+        "call_function_impl_result",
+        "type_descr_call_impl",
+        "descr_call_call_obj_args",
+        "descr_call_get_and_call_args",
+        "descr_call_invoke",
+    ] {
+        let bracket: Vec<String> = method(name)
+            .into_iter()
+            .filter(|n| {
+                [
+                    "push_roots",
+                    "publish_roots",
+                    "roots_moved",
+                    "shadow_stack_get",
+                ]
+                .iter()
+                .any(|leaf| n.contains(leaf))
+            })
+            .collect();
+        assert!(
+            bracket.is_empty(),
+            "{name} keeps a root bracket: {bracket:?}"
+        );
+    }
     let calls = method("compute_w_value");
     assert!(
         calls.iter().any(|n| n.contains("ensure_deferred_computed")),

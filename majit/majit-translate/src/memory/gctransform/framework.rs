@@ -704,14 +704,19 @@ fn name_is_typed_malloc_helper(name: &str) -> bool {
             | "malloc_typed_immortal"
             | "malloc_typed_stable"
             | "malloc_varsize_clear"
+            | "malloc_varsize_str"
     )
 }
 
-/// `lltype.malloc(ARRAY, n, zero=True)` / `malloc_varsize` flavor=gc.
+/// `lltype.malloc(ARRAY, n, zero=True)` / `lltype.malloc(STR, n)`:
+/// `malloc_varsize` flavor=gc.
 /// `CollectAnalyzer.analyze_simple_operation` returns True.
 /// Specs keep the `#…` suffix; last-segment match covers both.
 fn name_is_varsize_malloc_helper(name: &str) -> bool {
-    name_last_segment(name) == "malloc_varsize_clear"
+    matches!(
+        name_last_segment(name),
+        "malloc_varsize_clear" | "malloc_varsize_str"
+    )
 }
 
 /// Host `incminimark.malloc_fixedsize` twins. Exact last-segment match so
@@ -830,7 +835,7 @@ impl CallGraph {
     /// Collecting seeds for reachability.
     ///
     /// [`COLLECTING_SEEDS`] plus every `malloc_varsize_clear` node (template
-    /// and `#…` specs). `CollectAnalyzer.analyze_simple_operation` answers
+    /// and `#…` specs) and `malloc_varsize_str`. `CollectAnalyzer.analyze_simple_operation` answers
     /// can-collect for `malloc_varsize` with `flavor == 'gc'`.
     pub fn collecting_seed_ids(&self) -> HashSet<u64> {
         let (mut ids, _) = self.seeds_for(COLLECTING_SEEDS);

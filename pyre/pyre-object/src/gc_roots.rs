@@ -1240,6 +1240,46 @@ pub fn normalize_roots_moved(base: usize, len: usize) -> bool {
     normalize_published_run(unsafe { &*stack_slot }, base, len)
 }
 
+/// Whether the run published at `base` no longer holds the words of `published`.
+///
+/// `published` is the native slice [`publish_roots`] stored there. The
+/// collector rewrites the slots of an object it moves and cannot see the
+/// slice, so after a call that may have collected the slice is live exactly
+/// when no slot differs from it. `pop_roots` reloads every livevar because a
+/// reload is one word; reloading a list natively means building another one,
+/// which is only owed when an object moved.
+///
+/// A jitcode holds the list as one GC reference whose items the collector
+/// updates, so the translator answers `false` there.
+#[inline]
+#[majit_macros::dont_look_inside_cannot_raise]
+pub fn roots_moved(base: usize, published: &[PyObjectRef]) -> bool {
+    if published.is_empty() {
+        return false;
+    }
+    with_shadow_stack(|stack| {
+        assert!(
+            base + published.len() <= stack.len(),
+            "shadow-stack range out of bounds"
+        );
+        // SAFETY: the whole range was just bounds-checked, and nothing in this
+        // closure pushes, so the buffer stays where it is.
+        let live = unsafe { std::slice::from_raw_parts(stack.slot(base), published.len()) };
+        live != published
+    })
+}
+
+/// One-word residual ABI for [`roots_moved`], the [`publish_roots_jit_abi`]
+/// twin.
+#[majit_macros::dont_look_inside_cannot_raise]
+pub extern "C" fn roots_moved_jit_abi(
+    base: i64,
+    array: *const crate::object_array::GcTypedArray,
+) -> i64 {
+    let items = gcarray_ref_items(array);
+    roots_moved(base as usize, &items) as i64
+}
+
 /// Current length of the thread-local shadow stack. Used by
 /// [`RootScope::new`] to capture the save-point and by tests to
 /// observe pin/pop behaviour.
@@ -2056,6 +2096,18 @@ mod tests {
         let _roots = push_roots();
         let _ = pin_root(dummy(0x1));
         shadow_stack_copy_range(shadow_stack_len(), &mut []);
+    }
+
+    #[test]
+    fn roots_moved_reports_a_rewritten_slot() {
+        let _roots = push_roots();
+        let published = [dummy(0x10), dummy(0x20)];
+        let base = publish_roots(&published);
+        assert!(!roots_moved(base, &published));
+        shadow_stack_set(base + 1, dummy(0x30));
+        assert!(roots_moved(base, &published));
+        assert!(!roots_moved(base, &published[..1]));
+        assert!(!roots_moved(base, &[]));
     }
 
     /// Past the live length it is out of bounds even when empty, which is

@@ -1417,21 +1417,70 @@ pub(in crate::front::mir) fn compute_interior_field_extra_live(
 
 /// `StorageDead` of a window local is a use of that local so its GC owner
 /// reaches the block as an inputarg (`rtype_keepalive_until_here`).
+///
+/// A scope exit on a path that never assigned the local, such as the `Err`
+/// arm before the assignment, spells the same `StorageDead`. There is no
+/// owner to keep alive there, and counting it would make the local live up
+/// to the entry block, where it has no value.
 pub(in crate::front::mir) fn window_owner_storage_dead_extra_live(
+    llbc: &Llbc,
     body: &Unstructured,
     owner_shadow: &[Option<usize>],
 ) -> Vec<Vec<usize>> {
-    let mut extra = vec![Vec::new(); body.body().len()];
-    for (bb_idx, bb) in body.body().iter().enumerate() {
-        for stmt in &bb.statements {
-            let Ok(StmtKind::StorageDead(local)) = stmt.stmt_kind_ref() else {
-                continue;
-            };
-            let local = *local as usize;
-            if owner_shadow.get(local).copied().flatten().is_some() {
-                extra[bb_idx].push(local);
+    let blocks = body.body();
+    let mut extra = vec![Vec::new(); blocks.len()];
+    let has_owner = |local: usize| owner_shadow.get(local).copied().flatten().is_some();
+    if blocks.is_empty() || !owner_shadow.iter().any(Option::is_some) {
+        return extra;
+    }
+    // `transfer` steps the locals that some path has assigned over one block
+    // and reports each `StorageDead` of a local that still holds a value.
+    let transfer = |bb_idx: usize, assigned: &mut LocalSet, dead: &mut dyn FnMut(usize)| {
+        for stmt in &blocks[bb_idx].statements {
+            match stmt.stmt_kind_ref() {
+                Ok(StmtKind::Assign(place, _)) => {
+                    if let Some(local) = place_root_local(place).filter(|&l| has_owner(l)) {
+                        assigned.insert(local);
+                    }
+                }
+                Ok(StmtKind::StorageDead(local)) => {
+                    let local = *local as usize;
+                    if assigned.contains(local) {
+                        dead(local);
+                        assigned.remove(local);
+                    }
+                }
+                _ => {}
             }
         }
+        if let Ok(TermKind::Call { call, .. }) = blocks[bb_idx].term_ref(llbc)
+            && let Some(local) = place_root_local(&call.dest).filter(|&l| has_owner(l))
+        {
+            assigned.insert(local);
+        }
+    };
+    let mut entry = empty_block_local_sets(blocks.len());
+    for param in (1..=body.locals.arg_count as usize).filter(|&l| has_owner(l)) {
+        entry[0].insert(param);
+    }
+    let mut reached = vec![false; blocks.len()];
+    reached[0] = true;
+    let mut worklist = vec![0usize];
+    while let Some(bb_idx) = worklist.pop() {
+        let mut assigned = entry[bb_idx].clone();
+        transfer(bb_idx, &mut assigned, &mut |_| {});
+        for succ in super::block_normal_successors(llbc, body, bb_idx) {
+            let mut joined = entry[succ].clone();
+            joined.union_with(&assigned);
+            if !reached[succ] || joined != entry[succ] {
+                reached[succ] = true;
+                entry[succ] = joined;
+                worklist.push(succ);
+            }
+        }
+    }
+    for (bb_idx, assigned) in entry.iter_mut().enumerate() {
+        transfer(bb_idx, assigned, &mut |local| extra[bb_idx].push(local));
     }
     extra
 }

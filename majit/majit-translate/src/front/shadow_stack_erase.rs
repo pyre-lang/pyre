@@ -334,7 +334,7 @@ fn classify_call(
         "pin_root_if_owned" => Leaf::PinIfOwned,
         "pin_roots" | "publish_roots" => Leaf::Publish,
         "normalize_roots" => Leaf::Normalize,
-        "normalize_roots_moved" => Leaf::NormalizeMoved,
+        "normalize_roots_moved" | "roots_moved" => Leaf::NormalizeMoved,
         "shadow_stack_len" => Leaf::Len,
         "shadow_stack_get" => Leaf::Get,
         "shadow_stack_set" => Leaf::Set,
@@ -7465,6 +7465,71 @@ fn independent_leaf_plan(
     }
 }
 
+/// Take the else edge of every branch on a [`Leaf::NormalizeMoved`] answer.
+///
+/// The rewrite answers that call `false`: a jitcode holds the published list
+/// itself, and the collector updates its items in place. The arm that rebuilds
+/// a native copy from the slots is then unreachable, the way
+/// `constfold.py` `constant_fold_graph` drops the links of a constant
+/// exitswitch, so the walk must not have to model it. `None`: nothing folded.
+///
+/// Only the erased body may carry this. A body that keeps its bracket still
+/// calls the leaf, and its rebuild arm runs.
+fn fold_moved_branches(
+    body: &Unstructured,
+    llbc: &Llbc,
+    root_stack: &super::RootStackState,
+    in_flight: &[u64],
+) -> Option<Unstructured> {
+    let forward_blocks = super::forward_reachable_mask(llbc, body);
+    let mut answers: HashSet<usize> = HashSet::new();
+    for (bb, block) in body.body().iter().enumerate() {
+        if forward_blocks[bb]
+            && let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc)
+            && let Some((Leaf::NormalizeMoved, _)) =
+                classify_or_look_through_with_root_stack(call, llbc, root_stack, in_flight, true)
+            && let Some(dest) = place_local(&call.dest)
+        {
+            answers.insert(dest);
+        }
+    }
+    if answers.is_empty() {
+        return None;
+    }
+    let def_counts = local_def_counts(body, llbc, &forward_blocks);
+    let (copy_src, _) = unique_use_origins(body, llbc, &forward_blocks);
+    // `local_def_counts` counts a mutable borrow too, so a count of one on
+    // every local from the tested one back to the call leaves no other write.
+    let is_the_answer = |mut local: usize| {
+        let mut seen = HashSet::new();
+        while seen.insert(local) && def_counts.get(local) == Some(&1) {
+            match copy_src.get(local).copied().flatten() {
+                Some(src) => local = src,
+                None => return answers.contains(&local),
+            }
+        }
+        false
+    };
+    let mut out: Option<Unstructured> = None;
+    for (bb, block) in body.body().iter().enumerate() {
+        if !forward_blocks[bb] {
+            continue;
+        }
+        let Ok(TermKind::Switch {
+            discr,
+            targets: SwitchTargets::If(_, otherwise),
+        }) = block.term_ref(llbc)
+        else {
+            continue;
+        };
+        if operand_local(discr).is_some_and(is_the_answer) {
+            out.get_or_insert_with(|| body.clone()).body_mut()[bb]
+                .set_terminator_kind(json!({ "Goto": { "target": otherwise } }));
+        }
+    }
+    out
+}
+
 /// Rewrite `fd`'s body with its root brackets scalar-replaced.
 ///
 /// `Ok(None)`: the body has no bracket.  `Err`: it has one this pass refuses;
@@ -7505,11 +7570,14 @@ pub(super) fn erase_shadow_stack_with_root_stack(
     // The JSON rebuild parses every terminator kind. A body with no bracket
     // never reads that tree (`analyze` returns `None`), so build it only
     // once a plan exists.
-    let plan = match analyze_in(body, llbc, root_stack, &[fd.def_id], true) {
-        Ok(Some(plan)) => plan,
+    let folded = fold_moved_branches(body, llbc, root_stack, &[fd.def_id]);
+    let erasable = folded.as_ref().unwrap_or(body);
+    let (body, plan) = match analyze_in(erasable, llbc, root_stack, &[fd.def_id], true) {
+        Ok(Some(plan)) => (erasable, plan),
         Ok(None) => return Ok(None),
+        // The bracket stays, so the rebuild arms stay reachable too.
         Err(reason) => match independent_leaf_plan(body, llbc, root_stack, &[fd.def_id]) {
-            Some(plan) => plan,
+            Some(plan) => (body, plan),
             None => return Err(reason),
         },
     };
@@ -9483,7 +9551,11 @@ fn stack_walk(
                                     .get(p as usize)
                                     .and_then(operand_local)
                                     .is_some_and(|l| {
-                                        accept_index(l, &indices, &params, &mut param_slots)
+                                        // The base of a slice this body
+                                        // published is its own run, the way
+                                        // `Leaf::Get` reads it above.
+                                        slice_bases.contains(&l)
+                                            || accept_index(l, &indices, &params, &mut param_slots)
                                     })
                                 {
                                     reads_below = true;
@@ -10622,7 +10694,8 @@ mod tests {
                     opaque_fun(8, &["pyre_object", "gc_roots", "pin_roots"], json!("Opaque")),
                     opaque_fun(9, &["pyre_object", "gc_roots", "RootScope", "base"], json!("Opaque")),
                     opaque_fun(10, &["pyre_object", "gc_roots", "reload_top_root"], json!("Opaque")),
-                    opaque_fun(11, &["pyre_object", "gc_roots", "shadow_stack_set"], json!("Opaque"))
+                    opaque_fun(11, &["pyre_object", "gc_roots", "shadow_stack_set"], json!("Opaque")),
+                    opaque_fun(12, &["pyre_object", "gc_roots", "roots_moved"], json!("Opaque"))
                 ]
             }
         });
@@ -13845,6 +13918,64 @@ mod tests {
                 {"Use": [{"Read": slot0}, "Yes"]}
             ]})],
             "absolute get below the join floor copies slot 0"
+        );
+    }
+
+    /// `if roots_moved(base, args) { <rebuild from the slots> }`: the answer is
+    /// `false` in a jitcode, so the rebuild arm (a runtime-index read the walk
+    /// cannot model) does not refuse the body.
+    #[test]
+    fn erase_drops_the_rebuild_arm_of_roots_moved() {
+        let llbc = stack_ops_llbc();
+        let read = |i: u64| json!({"Read": place(i)});
+        let body = |discr: u64, copy_is_borrowed: bool| {
+            let mut before_test = vec![assign_local(6, json!({"Use": [read(5), "Yes"]}))];
+            if copy_is_borrowed {
+                before_test.push(assign_local(
+                    8,
+                    json!({"Ref": {"place": place(6), "kind": "Mut", "ptr_metadata": {"Const": {"kind": {"Adt": []}, "ty": ty()}}}}),
+                ));
+            }
+            body_of_args(
+                2,
+                9,
+                vec![
+                    bb(call_fun(1, vec![], 3, 1)),
+                    bb(call_fun(4, vec![read(2)], 4, 2)),
+                    bb(call_fun(9, vec![copy_scope(3)], 7, 3)),
+                    bb(call_fun(12, vec![read(7), read(2)], 5, 4)),
+                    bb_stmts(
+                        before_test,
+                        json!({"Switch": {"discr": read(discr), "targets": {"If": [5, 6]}}}),
+                    ),
+                    bb(call_fun(2, vec![read(1)], 8, 6)),
+                    bb(drop_local(3, 7)),
+                    bb(json!("Return")),
+                ],
+            )
+        };
+        let fd: FunDecl =
+            serde_json::from_value(opaque_fun(9, &["other", "subject"], json!("Opaque")))
+                .expect("subject FunDecl");
+        let erased = match erase_shadow_stack(&fd, &body(6, false), &llbc) {
+            Ok(Some(erased)) => erased,
+            Ok(None) => panic!("expected accepted erase, got no bracket"),
+            Err(reason) => panic!("expected accepted erase, got {reason}"),
+        };
+        assert!(
+            matches!(
+                erased.body()[4].term_ref(&llbc),
+                Ok(TermKind::Goto { target: 6 })
+            ),
+            "the branch on the answer must take its else edge"
+        );
+        assert!(
+            erase_shadow_stack(&fd, &body(1, false), &llbc).is_err(),
+            "a branch on any other local keeps the unmodeled read reachable"
+        );
+        assert!(
+            erase_shadow_stack(&fd, &body(6, true), &llbc).is_err(),
+            "a copy that is borrowed mutably may no longer hold the answer"
         );
     }
 

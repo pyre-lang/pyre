@@ -487,6 +487,32 @@ pub extern "C" fn jit_ll_arraycopy(
     }
 }
 
+/// `rgc.py` `ll_arraycopy` out of an argument list into a fresh fixed list,
+/// the copy `rlist.py` `ll_concat` makes.
+///
+/// `source` is a slice because that is how an argument list is spelled; a
+/// jitcode holds both sides as `GcArray(OBJECTPTR)`. A native slice has no GC
+/// header for `gc_writebarrier_before_copy` to read, so this body is the
+/// item-by-item arm. The codewriter replaces the call by OS_ARRAYCOPY.
+///
+/// # Safety
+/// `dest` is a live [`FixedObjectArray`] and both ranges are in bounds.
+#[majit_macros::oopspec("list.ll_arraycopy(source, dest, source_start, dest_start, length)")]
+pub unsafe fn ll_arraycopy_fixed_array(
+    source: &[PyObjectRef],
+    dest: *mut FixedObjectArray,
+    source_start: i64,
+    dest_start: i64,
+    length: i64,
+) {
+    let mut i = 0i64;
+    while i < length {
+        let item = source[(source_start + i) as usize];
+        unsafe { (*dest).set_ref((dest_start + i) as usize, item) };
+        i += 1;
+    }
+}
+
 /// `rgc.py` `ll_arraycopy` for the object `ItemsBlock` ARRAY.
 ///
 /// `@specialize.ll()` gives every ARRAY its own `ll_arraycopy` graph. The
@@ -3105,6 +3131,23 @@ mod tests {
             unsafe {
                 dealloc_list_items_block(source);
                 dealloc_list_items_block(dest);
+            }
+        }
+    }
+
+    #[test]
+    fn ll_arraycopy_fixed_array_copies_a_slice_range() {
+        let source = [1usize, 2, 3].map(|value| value as PyObjectRef);
+        for (source_start, dest_start, length, expected) in [
+            (0, 1, 0, [0usize, 0, 0, 0]),
+            (0, 1, 3, [0usize, 1, 2, 3]),
+            (1, 0, 2, [2usize, 3, 0, 0]),
+        ] {
+            let expected = expected.map(|value| value as PyObjectRef);
+            unsafe {
+                let dest = alloc_object_array_young_nonmoving_clear(4);
+                ll_arraycopy_fixed_array(&source, dest, source_start, dest_start, length);
+                assert_eq!((*dest).as_slice(), &expected);
             }
         }
     }

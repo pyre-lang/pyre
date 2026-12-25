@@ -132,35 +132,10 @@ pub fn malloc_str_nofill(length: usize) -> crate::gc_hook::GCREF {
 /// box, which the collector forwards. An integer address would go stale at
 /// the next collection.
 ///
-/// Residual for the reason [`malloc_str_nofill`] gives: `malloc(STR, length)`
-/// is one operation, so the `len` word is stored before any other allocation.
-///
 /// Returns null on overflow / allocation failure.
-#[majit_macros::dont_look_inside]
+#[inline]
 pub fn mallocstr(length: usize) -> *mut crate::unicodeobject::Utf8Str {
-    let tid = lowlevel_str_gc_type_id();
-    // No collecting allocator installed (no backend, as in a unit test).
-    if tid == 0 || !majit_gc::alloc_nursery_collecting_typed_installed() {
-        return bh_alloc_str_nofill(length) as *mut crate::unicodeobject::Utf8Str;
-    }
-    let Some(total_size) = LOWLEVEL_STR_BASE_SIZE.checked_add(length) else {
-        return std::ptr::null_mut();
-    };
-    // `majit_gc::alloc_nursery_collecting_typed` is how a graph spells the
-    // `malloc_varsize` operation: the codewriter's collect analysis marks it
-    // `canmallocgc`, so a JIT residual call to a caller carries a gcmap.
-    let ptr = majit_gc::alloc_nursery_collecting_typed(tid, total_size).0 as *mut u8;
-    if ptr.is_null() {
-        return std::ptr::null_mut();
-    }
-    unsafe {
-        // `rstr.mallocstr` stores `r.hash = 0` (`malloc_zero_filled` is
-        // false); the extra base byte is the trailing NUL.
-        (ptr as *mut usize).write(0);
-        ptr.add(LOWLEVEL_STRING_CHARS_OFFSET + length).write(0);
-        (ptr.add(LOWLEVEL_STRING_LEN_OFFSET) as *mut usize).write(length);
-    }
-    ptr as *mut crate::unicodeobject::Utf8Str
+    unsafe { crate::lltype::malloc_varsize_str(length as i64) }
 }
 
 /// `rstr.py _new_copy_contents_fun.copy_string_contents`: copy `length` chars

@@ -227,6 +227,78 @@ fn liveness_marks_offset_bytes_local_as_live_in() {
     );
 }
 
+/// The scope exit of a window local is a use only where some path has
+/// assigned it: bb2 is the arm that leaves the scope before the assignment,
+/// bb3 follows the assignment, and bb4 joins both arms of a second switch.
+#[test]
+fn storage_dead_of_an_unassigned_window_is_not_a_use() {
+    use majit_charon_reader::ullbc::Unstructured;
+    let span = || {
+        serde_json::json!({
+            "data": {
+                "file_id": 0,
+                "beg": {"line": 0, "col": 0},
+                "end": {"line": 0, "col": 0}
+            },
+            "generated_from_span": null
+        })
+    };
+    let ty = || serde_json::json!({"Deduplicated": 0});
+    let place_local = |i: u64| serde_json::json!({"kind": {"Local": i}, "ty": ty()});
+    let local = |i: u64| serde_json::json!({"index": i, "name": null, "span": span(), "ty": ty()});
+    let stmt = |kind: serde_json::Value| serde_json::json!({"kind": kind, "comments_before": [], "span": span()});
+    let assign = |i: u64| {
+        stmt(serde_json::json!({
+            "Assign": [place_local(i), {"Use": [{"Const": null}, "No"]}]
+        }))
+    };
+    let dead = |i: u64| stmt(serde_json::json!({"StorageDead": i}));
+    let switch = |a: u64, b: u64| {
+        serde_json::json!({"Switch": {
+            "discr": {"Read": place_local(1)},
+            "targets": {"If": [a, b]}
+        }})
+    };
+    let goto = |target: u64| serde_json::json!({"Goto": {"target": target}});
+    let bb = |statements: Vec<serde_json::Value>, terminator: serde_json::Value| {
+        serde_json::json!({
+            "statements": statements,
+            "kind": "Regular",
+            "terminator": {"kind": terminator}
+        })
+    };
+    let body: Unstructured = serde_json::from_value(serde_json::json!({
+        "span": span(),
+        "locals": {
+            "arg_count": 1,
+            "locals": [local(0), local(1), local(2), local(3)]
+        },
+        "body": [
+            bb(vec![], switch(1, 2)),
+            bb(vec![assign(2)], switch(3, 5)),
+            bb(vec![dead(2)], serde_json::json!("Return")),
+            bb(vec![dead(2), dead(2)], serde_json::json!("Return")),
+            bb(vec![dead(3)], serde_json::json!("Return")),
+            bb(vec![dead(2)], switch(6, 4)),
+            bb(vec![assign(3)], goto(4)),
+        ]
+    }))
+    .expect("fixture Unstructured parses");
+    let owner_shadow = [None, Some(4), Some(5), Some(6)];
+    let extra = super::window_owner_storage_dead_extra_live(&fixture_llbc(), &body, &owner_shadow);
+    assert!(
+        extra[2].is_empty(),
+        "bb2 never sees a value of _2: {extra:?}"
+    );
+    assert_eq!(extra[3], [2], "one scope exit ends the value of _2");
+    assert_eq!(extra[5], [2]);
+    assert_eq!(
+        extra[4],
+        [3],
+        "a path that assigned _3 still owes its owner a keepalive at the join"
+    );
+}
+
 /// Loop-header `merge_reprs_from` only considers slots in the header
 /// entry state (`FrameState.union` kills undefined locals). A dead
 /// temporary present only on the latch is not `NonInterior`.

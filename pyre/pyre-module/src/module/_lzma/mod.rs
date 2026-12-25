@@ -13,7 +13,7 @@ use pyre_object::gc_roots::{pin_root, push_roots, shadow_stack_get, shadow_stack
 use pyre_object::*;
 use rustpython_common::compression::lzma as backend;
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 
 /// `Compressor`: the liblzma stream and its lock belong to the object, and
 /// there is no process-global side table.
@@ -26,13 +26,14 @@ pub struct W_LZMACompressor {
     flushed: bool,
 }
 
-/// `Decompressor`, object-owned the same way.  The unconsumed input and the
-/// `unused_data` tail live with the stream rather than as Python attributes.
+/// `Decompressor`, object-owned the same way.  The unconsumed input lives with
+/// the stream.
 // Same `lzma_exec` owner and flags as LZMACompressor.
 #[pyre_interpreter::pyre_class("_lzma.LZMADecompressor", cpython_heaptype)]
 #[derive(Default)]
 pub struct W_LZMADecompressor {
     backend: *mut Mutex<backend::Decompressor>,
+    unused_data: PyObjectRef,
 }
 
 /// `LZMAError`, the module's own exception class.  The fallback kind only
@@ -273,14 +274,63 @@ impl W_LZMACompressor {
     }
 }
 
+/// `Lock.acquire(False)`, then `Lock.acquire(True)` (`interp_bz2.py`
+/// `W_BZ2Decompressor.lock`; `rthread.py` `c_thread_acquirelock` is a
+/// `releasegil` llexternal). The holder can collect while it stores
+/// `unused_data`, so a waiting thread leaves the running-mutator census.
+#[majit_macros::jit_close_stack]
+#[majit_macros::dont_look_inside]
+fn stream_lock(mutex: &Mutex<backend::Decompressor>) -> MutexGuard<'_, backend::Decompressor> {
+    if let Some(guard) = mutex.try_lock() {
+        return guard;
+    }
+    let blocked = pyre_interpreter::module::thread::before_external_block();
+    let guard = mutex.lock();
+    drop(blocked);
+    guard
+}
+
 impl W_LZMADecompressor {
-    fn decompressor(&self) -> Result<&Mutex<backend::Decompressor>, pyre_interpreter::PyError> {
+    /// The stream, locked. The mutex is a separate allocation that lives as
+    /// long as `self`, so the guard does not borrow `self`.
+    fn lock<'a>(&self) -> Result<MutexGuard<'a, backend::Decompressor>, pyre_interpreter::PyError> {
         if self.backend.is_null() {
             return Err(pyre_interpreter::PyError::value_error(
                 "Decompressor was not initialized",
             ));
         }
-        Ok(unsafe { &*self.backend })
+        Ok(stream_lock(unsafe { &*self.backend }))
+    }
+}
+
+impl W_LZMADecompressor {
+    /// `__init__`: the stream and `self.unused_data = b''`.
+    fn new_object(
+        decompressor: backend::Decompressor,
+    ) -> Result<PyObjectRef, pyre_interpreter::PyError> {
+        let roots = pyre_object::gc_roots::push_roots();
+        let slot = roots.pin_roots(&[W_LZMADecompressor::allocate_stable(W_LZMADecompressor {
+            backend: Box::into_raw(Box::new(Mutex::new(decompressor))),
+            ..W_LZMADecompressor::default()
+        })]);
+        if let Some(this) = W_LZMADecompressor::from_obj(roots.get(slot)) {
+            this.store_unused_data(&[])?;
+        }
+        Ok(roots.get(slot))
+    }
+
+    /// `self.unused_data = data[start:]` (`_lzma.py` `decompress`).
+    /// The allocation can collect; `self` does not move (`allocate_stable`).
+    fn store_unused_data(&mut self, tail: &[u8]) -> Result<(), pyre_interpreter::PyError> {
+        let w_unused = w_bytes_from_bytes(tail);
+        if w_unused.is_null() {
+            return Err(pyre_interpreter::runtime_ops::fetch_memory_error());
+        }
+        pyre_object::gc_hook::try_gc_write_barrier(
+            self as *mut Self as pyre_object::gc_hook::GCREF,
+        );
+        self.unused_data = w_unused;
+        Ok(())
     }
 }
 
@@ -455,10 +505,7 @@ mod decompressor_methods {
             let memlimit = (format != backend::FORMAT_RAW).then_some(memlimit);
             let decompressor =
                 backend::Decompressor::new(format, memlimit, specs).map_err(lzma_error)?;
-            Ok(W_LZMADecompressor::allocate_stable(W_LZMADecompressor {
-                backend: Box::into_raw(Box::new(Mutex::new(decompressor))),
-                ..W_LZMADecompressor::default()
-            }))
+            W_LZMADecompressor::new_object(decompressor)
         }
 
         /// `_lzma_LZMADecompressor_decompress_impl` — a negative
@@ -468,7 +515,7 @@ mod decompressor_methods {
             data: PyBufferStr,
             #[default(-1i64)] max_length: PyIndexInt,
         ) -> Result<Vec<u8>, pyre_interpreter::PyError> {
-            let mut decompressor = self.decompressor()?.lock();
+            let mut decompressor = self.lock()?;
             if decompressor.eof() {
                 return Err(pyre_interpreter::PyError::new(
                     pyre_interpreter::PyErrorKind::EOFError,
@@ -486,34 +533,40 @@ mod decompressor_methods {
                     )
                 })?)
             };
-            decompressor
+            let result = decompressor
                 .decompress(&data, max_length)
-                .map_err(lzma_error)
+                .map_err(lzma_error)?;
+            let unused_data = decompressor.unused_data().to_vec();
+            if !unused_data.is_empty() {
+                self.store_unused_data(&unused_data)?;
+            }
+            Ok(result)
         }
 
         /// ID of the integrity check used by the input stream.
         #[getter]
         fn check(&self) -> Result<i64, pyre_interpreter::PyError> {
-            Ok(self.decompressor()?.lock().check() as i64)
+            Ok(self.lock()?.check() as i64)
         }
 
         /// True once the end-of-stream marker has been reached.
         #[getter]
         fn eof(&self) -> Result<bool, pyre_interpreter::PyError> {
-            Ok(self.decompressor()?.lock().eof())
+            Ok(self.lock()?.eof())
         }
 
         /// True when more input is needed before more decompressed data can
         /// be produced.
         #[getter]
         fn needs_input(&self) -> Result<bool, pyre_interpreter::PyError> {
-            Ok(self.decompressor()?.lock().needs_input())
+            Ok(self.lock()?.needs_input())
         }
 
         /// Data found after the end of the compressed stream.
         #[getter]
-        fn unused_data(&self) -> Result<Vec<u8>, pyre_interpreter::PyError> {
-            Ok(self.decompressor()?.lock().unused_data().to_vec())
+        fn unused_data(&self) -> Result<PyObjectRef, pyre_interpreter::PyError> {
+            let _stream = self.lock()?;
+            Ok(self.unused_data)
         }
 
         fn __getstate__(&self) -> Result<PyObjectRef, pyre_interpreter::PyError> {
@@ -684,7 +737,8 @@ pub(crate) fn gc_types(types: &mut Vec<pyre_interpreter::importing::ModuleGcType
     use pyre_interpreter::importing::{ModuleGcLayout, ModuleGcType};
     use pyre_object::lltype::PyreClassPyTypeOf;
     // Both stream objects own their liblzma coder on the W_Root owner and are
-    // not subclassable; the sweep destructor releases the coder.
+    // not subclassable; the sweep destructor releases the coder. The
+    // decompressor's `unused_data` is an inline GC edge.
     types.push(ModuleGcType {
         descriptor: <W_LZMACompressor as PyreClassPyTypeOf>::DESCRIPTOR,
         layout: ModuleGcLayout::Object,
@@ -692,7 +746,9 @@ pub(crate) fn gc_types(types: &mut Vec<pyre_interpreter::importing::ModuleGcType
     });
     types.push(ModuleGcType {
         descriptor: <W_LZMADecompressor as PyreClassPyTypeOf>::DESCRIPTOR,
-        layout: ModuleGcLayout::Object,
+        layout: ModuleGcLayout::PyreClass {
+            memory_pressure_offset: None,
+        },
         destructor: Some(gc_destructor!(w_lzmadecompressor_dealloc)),
     });
 }

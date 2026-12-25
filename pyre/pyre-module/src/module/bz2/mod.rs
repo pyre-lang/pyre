@@ -11,7 +11,7 @@
 use pyre_object::*;
 use rustpython_common::compression::bz2 as backend;
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 
 /// `interp_bz2.py W_BZ2Compressor`: the stream and its lock belong to
 /// the wrapper object; there is no process-global side table.
@@ -29,6 +29,7 @@ pub struct W_BZ2Compressor {
 #[derive(Default)]
 pub struct W_BZ2Decompressor {
     backend: *mut Mutex<backend::Decompressor>,
+    unused_data: PyObjectRef,
 }
 
 /// `interp_bz2.py _catch_bz2_error`, carrying the messages
@@ -62,14 +63,63 @@ impl W_BZ2Compressor {
     }
 }
 
+/// `Lock.acquire(False)`, then `Lock.acquire(True)` (`interp_bz2.py`
+/// `W_BZ2Decompressor.lock`; `rthread.py` `c_thread_acquirelock` is a
+/// `releasegil` llexternal). The holder can collect while it stores
+/// `unused_data`, so a waiting thread leaves the running-mutator census.
+#[majit_macros::jit_close_stack]
+#[majit_macros::dont_look_inside]
+fn stream_lock(mutex: &Mutex<backend::Decompressor>) -> MutexGuard<'_, backend::Decompressor> {
+    if let Some(guard) = mutex.try_lock() {
+        return guard;
+    }
+    let blocked = pyre_interpreter::module::thread::before_external_block();
+    let guard = mutex.lock();
+    drop(blocked);
+    guard
+}
+
 impl W_BZ2Decompressor {
-    fn decompressor(&self) -> Result<&Mutex<backend::Decompressor>, pyre_interpreter::PyError> {
+    /// The stream, locked. The mutex is a separate allocation that lives as
+    /// long as `self`, so the guard does not borrow `self`.
+    fn lock<'a>(&self) -> Result<MutexGuard<'a, backend::Decompressor>, pyre_interpreter::PyError> {
         if self.backend.is_null() {
             return Err(pyre_interpreter::PyError::value_error(
                 "Decompressor was not initialized",
             ));
         }
-        Ok(unsafe { &*self.backend })
+        Ok(stream_lock(unsafe { &*self.backend }))
+    }
+}
+
+impl W_BZ2Decompressor {
+    /// `__init__`: the stream and `self.unused_data = b''`.
+    fn new_object(
+        decompressor: backend::Decompressor,
+    ) -> Result<PyObjectRef, pyre_interpreter::PyError> {
+        let roots = pyre_object::gc_roots::push_roots();
+        let slot = roots.pin_roots(&[W_BZ2Decompressor::allocate_stable(W_BZ2Decompressor {
+            backend: Box::into_raw(Box::new(Mutex::new(decompressor))),
+            ..W_BZ2Decompressor::default()
+        })]);
+        if let Some(this) = W_BZ2Decompressor::from_obj(roots.get(slot)) {
+            this.store_unused_data(&[])?;
+        }
+        Ok(roots.get(slot))
+    }
+
+    /// `self.unused_data = data[start:]` (`interp_bz2.py` `decompress`).
+    /// The allocation can collect; `self` does not move (`allocate_stable`).
+    fn store_unused_data(&mut self, tail: &[u8]) -> Result<(), pyre_interpreter::PyError> {
+        let w_unused = w_bytes_from_bytes(tail);
+        if w_unused.is_null() {
+            return Err(pyre_interpreter::runtime_ops::fetch_memory_error());
+        }
+        pyre_object::gc_hook::try_gc_write_barrier(
+            self as *mut Self as pyre_object::gc_hook::GCREF,
+        );
+        self.unused_data = w_unused;
+        Ok(())
     }
 }
 
@@ -138,11 +188,8 @@ mod decompressor_methods {
     impl W_BZ2Decompressor {
         /// `interp_bz2.py descr_decompressor__new__`.
         #[staticmethod]
-        fn __new__(_cls: PyObjectRef) -> PyObjectRef {
-            W_BZ2Decompressor::allocate_stable(W_BZ2Decompressor {
-                backend: Box::into_raw(Box::new(Mutex::new(backend::Decompressor::new()))),
-                ..W_BZ2Decompressor::default()
-            })
+        fn __new__(_cls: PyObjectRef) -> Result<PyObjectRef, pyre_interpreter::PyError> {
+            W_BZ2Decompressor::new_object(backend::Decompressor::new())
         }
 
         /// `interp_bz2.py decompress` — a negative `max_length` is
@@ -152,7 +199,7 @@ mod decompressor_methods {
             data: PyBufferStr,
             #[default(-1i64)] max_length: PyIndexInt,
         ) -> Result<Vec<u8>, pyre_interpreter::PyError> {
-            let mut decompressor = self.decompressor()?.lock();
+            let mut decompressor = self.lock()?;
             if decompressor.eof() {
                 return Err(pyre_interpreter::PyError::new(
                     pyre_interpreter::PyErrorKind::EOFError,
@@ -177,30 +224,36 @@ mod decompressor_methods {
                     )
                 })?)
             };
-            decompressor
+            let result = decompressor
                 .decompress(&data, max_length)
-                .map_err(bz2_error)
+                .map_err(bz2_error)?;
+            let unused_data = decompressor.unused_data().to_vec();
+            if !unused_data.is_empty() {
+                self.store_unused_data(&unused_data)?;
+            }
+            Ok(result)
         }
 
         /// `interp_bz2.py eof_w` — true once the end-of-stream marker
         /// has been reached.
         #[getter]
         fn eof(&self) -> Result<bool, pyre_interpreter::PyError> {
-            Ok(self.decompressor()?.lock().eof())
+            Ok(self.lock()?.eof())
         }
 
         /// `interp_bz2.py:541 unused_data` — data found after the end of the
         /// compressed stream.
         #[getter]
-        fn unused_data(&self) -> Result<Vec<u8>, pyre_interpreter::PyError> {
-            Ok(self.decompressor()?.lock().unused_data().to_vec())
+        fn unused_data(&self) -> Result<PyObjectRef, pyre_interpreter::PyError> {
+            let _stream = self.lock()?;
+            Ok(self.unused_data)
         }
 
         /// `interp_bz2.py needs_input_w` — true when more input is
         /// needed before more decompressed data can be produced.
         #[getter]
         fn needs_input(&self) -> Result<bool, pyre_interpreter::PyError> {
-            Ok(self.decompressor()?.lock().needs_input())
+            Ok(self.lock()?.needs_input())
         }
 
         /// `interp_bz2.py descr_getstate`.
@@ -265,9 +318,9 @@ pub(crate) fn gc_types(types: &mut Vec<pyre_interpreter::importing::ModuleGcType
     use pyre_interpreter::importing::{ModuleGcLayout, ModuleGcType};
     use pyre_object::lltype::PyreClassPyTypeOf;
     // `interp_bz2.py` keeps each libbz2 stream and its lock on the W_Root
-    // owner.  Neither type is subclassable, so they carry no mapdict prefix and
-    // no inline GC edge beyond the header's `w_class`; the sweep destructor
-    // releases the native stream.
+    // owner.  Neither type is subclassable, so they carry no mapdict prefix; the
+    // sweep destructor releases the native stream.  The decompressor's
+    // `unused_data` is an inline GC edge.
     types.push(ModuleGcType {
         descriptor: <W_BZ2Compressor as PyreClassPyTypeOf>::DESCRIPTOR,
         layout: ModuleGcLayout::Object,
@@ -275,7 +328,9 @@ pub(crate) fn gc_types(types: &mut Vec<pyre_interpreter::importing::ModuleGcType
     });
     types.push(ModuleGcType {
         descriptor: <W_BZ2Decompressor as PyreClassPyTypeOf>::DESCRIPTOR,
-        layout: ModuleGcLayout::Object,
+        layout: ModuleGcLayout::PyreClass {
+            memory_pressure_offset: None,
+        },
         destructor: Some(gc_destructor!(w_bz2decompressor_dealloc)),
     });
 }

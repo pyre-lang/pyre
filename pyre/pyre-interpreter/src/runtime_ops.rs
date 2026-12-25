@@ -480,21 +480,6 @@ pub(crate) fn take_owed_memory_error() -> bool {
     majit_ir::eval_breaker_word::take_memory_error()
 }
 
-/// `exceptiondata.py ExceptionData.get_standard_ll_exc_instance` for the
-/// low-level MemoryError cell (`compile.py memory_error`) when startup has
-/// already filled it. Null before that.
-///
-/// `@jit.elidable`: the cell is written once and never relocated. A
-/// look-inside [`is_standard_ll_memory_error_value`] ptr-eq against
-/// the baked constant (`rewrite.py _optimize_oois_ooisnot`) folds a virtual
-/// exception to false without forcing the box; the true arm residualizes
-/// [`take_owed_memory_error`].
-#[majit_macros::elidable_cannot_raise]
-fn standard_ll_memory_error_instance() -> pyre_object::PyObjectRef {
-    pyre_object::interp_exceptions::memory_error_singleton_prebuilt()
-        .unwrap_or(std::ptr::null_mut())
-}
-
 /// Pure identity of `compile.py memory_error` /
 /// `exceptiondata.py ExceptionData.get_standard_ll_exc_instance`.
 ///
@@ -504,8 +489,9 @@ fn standard_ll_memory_error_instance() -> pyre_object::PyObjectRef {
 /// portal except landing inlines [`crate::error::pyerror_from_rpyexc_value_cell`],
 /// which residualizes the take only on the true arm
 /// (`rewrite.py _optimize_oois_ooisnot`). Compare the prebuilt W
-/// ([`standard_ll_memory_error_instance`]); `CHECK_MEMORY_ERROR` publishes
-/// the reusable instance (`register_memory_error_provider`).
+/// ([`pyre_object::interp_exceptions::standard_ll_memory_error_instance`]);
+/// `CHECK_MEMORY_ERROR` publishes the reusable instance
+/// (`register_memory_error_provider`).
 ///
 /// `memory_error_singleton()` would allocate as a side effect of the
 /// identity test, and before `register_exc_class` that occupancy is a slim
@@ -515,7 +501,7 @@ pub(crate) fn is_standard_ll_memory_error_value(value: PyObjectRef) -> bool {
     if value.is_null() {
         return false;
     }
-    let singleton = standard_ll_memory_error_instance();
+    let singleton = pyre_object::interp_exceptions::standard_ll_memory_error_instance();
     !singleton.is_null() && value == singleton
 }
 

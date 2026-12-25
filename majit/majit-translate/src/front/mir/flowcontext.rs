@@ -2724,7 +2724,7 @@ impl<'a> Lowering<'a> {
         }
         // `StorageDead` of a window local is the last use of its GC owner
         // (`objectmodel.keepalive_until_here`).
-        let owner_dead = window_owner_storage_dead_extra_live(body, &owner_shadow);
+        let owner_dead = window_owner_storage_dead_extra_live(llbc, body, &owner_shadow);
         if extra_live.len() < owner_dead.len() {
             extra_live.resize(owner_dead.len(), Vec::new());
         }

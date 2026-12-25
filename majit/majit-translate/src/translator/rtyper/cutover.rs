@@ -3369,7 +3369,8 @@ pub(crate) fn registration_decline(canonical_strip: &[String]) -> Option<&'stati
     // `pyre_object.lltype` module). Its body writes the GcArray length header, which only the
     // allocator may do (`framework.py` `gct_fv_gc_malloc_varsize`). With no registry entry,
     // callsites resolve to the HOST_ENV builtin (Layer-3b) and `rtype_malloc_varsize_clear`
-    // emits the `malloc_varsize` llop.
+    // emits the `malloc_varsize` llop. `malloc_varsize_str` is `lltype.malloc(STR, n)`, whose
+    // length word the allocator writes too.
     //
     // `canonical_dedup_key` strips only the crate root, so a generic
     // instantiation is `["lltype", "malloc_varsize_clear::<ItemsBlock>"]`.
@@ -3379,8 +3380,10 @@ pub(crate) fn registration_decline(canonical_strip: &[String]) -> Option<&'stati
         canonical_strip,
         [module, leaf]
             if module == "lltype"
-                && crate::front::clause_spec::template_callable_leaf(leaf)
-                    == "malloc_varsize_clear"
+                && matches!(
+                    crate::front::clause_spec::template_callable_leaf(leaf),
+                    "malloc_varsize_clear" | "malloc_varsize_str"
+                )
     ) {
         return Some("skip-malloc-varsize-intrinsic");
     }
@@ -14470,6 +14473,10 @@ mod tests {
         );
         assert_eq!(
             registration_decline(&["lltype".into(), "malloc_varsize_clear::<ItemsBlock>".into()]),
+            Some("skip-malloc-varsize-intrinsic")
+        );
+        assert_eq!(
+            registration_decline(&["lltype".into(), "malloc_varsize_str".into()]),
             Some("skip-malloc-varsize-intrinsic")
         );
     }

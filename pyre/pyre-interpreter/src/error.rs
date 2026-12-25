@@ -743,7 +743,8 @@ pub struct PyErrorObject {
     /// each side of the one conversion, as prebuilt rstr `STR`s.
     pub fmt_xstring0: pyre_object::gc_hook::GCREF,
     pub fmt_xstring1: pyre_object::gc_hook::GCREF,
-    /// The one entry of `get_operrcls2`'s `formats`: `b's'`, `b'T'` or `b'R'`.
+    /// The one entry of `get_operrcls2`'s `formats`: `b's'`, `b'T'`, `b'N'` or
+    /// `b'R'`.
     /// 0 means the carrier is not a one-operand `OpErrFmt`. A nonzero code is
     /// pending only while `message` is null ([`PyError::has_deferred_fmt`]).
     pub fmt_code: u8,
@@ -1579,8 +1580,7 @@ pub unsafe fn pyerror_to_exc_object(err: *mut PyErrorObject) -> *mut pyre_object
             // `space.call_function(w_type)` once and propagates that
             // failure (`pyopcode.py RAISE_VARARGS`). Materialising the
             // original carrier would run the constructor again. The Err
-            // carrier is the constructor's exception. `get(err_slot)` is
-            // the HEAD residual; the constructor's word is what
+            // carrier is the constructor's exception, and that word is what
             // materialise sees. Bootstrap (`w_type` null) never enters
             // this arm.
             let roots = pyre_object::gc_roots::push_roots();
@@ -1598,13 +1598,11 @@ pub unsafe fn pyerror_to_exc_object(err: *mut PyErrorObject) -> *mut pyre_object
             match pyerror_normalize_exception(err, pyre_object::PY_NULL) {
                 // `error.py OperationError.normalize_exception` leaves a wrapped `_w_value`.
                 Ok(w_value) => return materialized_w_value(w_value),
+                // Nothing collects between the constructor's return and the
+                // materialiser, which roots its own argument.
                 Err(error) => {
-                    // `shadowcolor.py _gc_save_root`: overwrite the existing
-                    // slot with the constructor's exception, then the HEAD
-                    // `get` residual materialises that word.
-                    roots.set(err_slot, error.as_gc_ref());
                     return pyerror_to_exc_object_materialize(
-                        roots.get(err_slot) as *mut PyErrorObject
+                        error.as_gc_ref() as *mut PyErrorObject
                     );
                 }
             }
@@ -2188,9 +2186,9 @@ impl PyError {
         self.fmt_code != 0 && self.message.is_null()
     }
 
-    /// `error.py OpErrFmt._compute_value` for a single `%T`, `%s`, or `%R`:
-    /// `space.type(value).name`, the stored text, or `space.repr(value)`,
-    /// joined between the two `xstrings`. First read fills `message`; later
+    /// `error.py OpErrFmt._compute_value` for a single `%T`, `%N`, `%s`, or
+    /// `%R`: `space.type(value).name`, `value.getname(space)`, the stored
+    /// text, or `space.repr(value)`, joined between the two `xstrings`. First read fills `message`; later
     /// readers use the rstr. `x0` and `xstrings` stay on the carrier.
     ///
     /// Answers false when an allocation was refused: MemoryError is published
@@ -2218,6 +2216,14 @@ impl PyError {
         let x0 = _roots.get(x0_slot);
         let value = match err.fmt_code {
             b'T' => type_name_storage(x0),
+            b'N' => {
+                let name = type_qualified_name_storage(x0);
+                // A null payload has MemoryError pending.
+                if name.is_null() {
+                    return false;
+                }
+                name
+            }
             b's' => x0 as *mut pyre_object::unicodeobject::UnicodeValueStorage,
             b'R' => {
                 let source_repr = deferred_repr_storage(x0);
@@ -2228,7 +2234,7 @@ impl PyError {
                 }
                 source_repr
             }
-            _ => panic!("deferred OpErrFmt fills one %T, %s or %R operand"),
+            _ => panic!("deferred OpErrFmt fills one %T, %N, %s or %R operand"),
         };
         err.reload(&_roots, handle_slot);
         // `''.join(lst)`. `ll_join_strs` roots its items across the
@@ -7218,6 +7224,50 @@ fn type_name_storage(w_obj: PyObjectRef) -> *mut pyre_object::unicodeobject::Uni
     }
 }
 
+/// The `%N` operand of `error.py OpErrFmt._compute_value` for a type.
+///
+/// [3.15-spec] `W_TypeObject.getname` is the bare `name`; `type_call` formats
+/// `tp_name`, which a heap type such as `sys.flags` spells with its module in
+/// front (`test_sys.py test_sys_flags_no_instantiation`). This is
+/// [`crate::baseobjspace::type_repr_qualified_name`] as an rstr `STR`. Null when
+/// the allocation was refused.
+fn type_qualified_name_storage(
+    w_type: PyObjectRef,
+) -> *mut pyre_object::unicodeobject::UnicodeValueStorage {
+    use pyre_object::unicodeobject::w_str_storage;
+    let name = unsafe { (*(w_type as *const pyre_object::typeobject::W_TypeObject)).name };
+    if !unsafe { crate::baseobjspace::type_owner_is_in_dict(w_type) } {
+        return name;
+    }
+    let Some(w_module) =
+        (unsafe { crate::baseobjspace::lookup_in_type_where(w_type, "__module__") })
+    else {
+        return name;
+    };
+    if !unsafe { pyre_object::is_str(w_module) }
+        || unsafe { pyre_object::w_str_get_wtf8(w_module) } == "builtins"
+    {
+        return name;
+    }
+    let roots = pyre_object::gc_roots::push_roots();
+    let base = roots.pin_roots(&[w_type, w_module]);
+    // `__qualname__` wraps its text on the first read, which can collect.
+    let w_qualname = unsafe { pyre_object::w_type_get_qualname_obj(roots.get(base)) };
+    if w_qualname.is_null() {
+        return std::ptr::null_mut();
+    }
+    let qualname = unsafe { w_str_storage(w_qualname) };
+    if qualname.is_null() {
+        return std::ptr::null_mut();
+    }
+    let dot = pyre_object::unicodeobject::prebuilt_str_storage(".");
+    pyre_object::lowlevel_string::ll_join_strs(&[
+        unsafe { w_str_storage(roots.get(base + 1)) } as PyObjectRef,
+        dot as PyObjectRef,
+        qualname as PyObjectRef,
+    ])
+}
+
 /// Owned copy of [`type_name_str`] for callers that format into a `String`.
 pub fn type_name_of(w_obj: PyObjectRef) -> String {
     type_name_str(w_obj).to_string()
@@ -8302,6 +8352,15 @@ mod tests {
             ("T", b'T', w_str("x"), "<", ">", b"<str>"),
             ("T_empty_head", b'T', w_str("x"), "", ">", b"str>"),
             ("T_empty_tail", b'T', w_str("x"), "<", "", b"<str"),
+            (
+                "N",
+                b'N',
+                crate::typedef::gettypeobject(&pyre_object::INT_TYPE)
+                    as pyre_object::gc_hook::GCREF,
+                "<",
+                ">",
+                b"<int>",
+            ),
             ("R", b'R', w_str("x"), "<", ">", b"<'x'>"),
             ("R_empty_head", b'R', w_str("x"), "", ">", b"'x'>"),
             ("R_empty_tail", b'R', w_str("x"), "<", "", b"<'x'"),
