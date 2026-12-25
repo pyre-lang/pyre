@@ -1475,6 +1475,16 @@ impl Default for AnalysisCache {
     }
 }
 
+/// [`CallControl::graphless_callee`]'s answer.
+enum GraphlessCallee {
+    /// The funcobj stands for this function, whose graph is its graph.
+    SameGraphAs(CallPath),
+    /// `analyze_external_call`.
+    External,
+    /// `top_result()`: a function whose body has no graph.
+    Unknown,
+}
+
 /// The first element of one `writeanalyze.py` effect tuple.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum RwTag {
@@ -3523,6 +3533,9 @@ pub(crate) enum DecoratorAttr {
     /// `analyze_external_call` alone, so it only speaks for a funcobj that
     /// ends up with no graph.
     GcEffects,
+    /// `random_effects_on_gcobjs=False` declared on a function with a body
+    /// (`#[no_random_effects_on_gcobjs]`).
+    NoGcEffects,
     /// `rffi.py llexternal` `canraise=False` on the C function
     /// (`canraise.py analyze_external_call`).
     FuncptrCannotRaise,
@@ -3566,6 +3579,7 @@ impl DecoratorAttr {
             // rlib/jit.py — @not_in_trace sets func.oopspec = "jit.not_in_trace()"
             "not_in_trace" => Self::Oopspec("jit.not_in_trace".to_string()),
             "gc_effects" => Self::GcEffects,
+            "no_gc_effects" => Self::NoGcEffects,
             "funcptr_canraise_false" => Self::FuncptrCannotRaise,
             "dont_look_inside" => Self::DontLookInside,
             _ => return None,
@@ -3641,6 +3655,10 @@ impl FuncObjAttrs {
                 }
                 DecoratorAttr::GcEffects => {
                     func.random_effects_on_gcobjs = true;
+                    None
+                }
+                DecoratorAttr::NoGcEffects => {
+                    func.no_random_effects_on_gcobjs = true;
                     None
                 }
                 DecoratorAttr::FuncptrCannotRaise => {
@@ -5802,6 +5820,10 @@ fn func_effects_marks(effects: &crate::model::FuncEffects) -> Vec<String> {
     for (flag, name) in [
         (effects.cannot_collect, "cannot_collect"),
         (effects.random_effects_on_gcobjs, "random_effects_on_gcobjs"),
+        (
+            effects.no_random_effects_on_gcobjs,
+            "no_random_effects_on_gcobjs",
+        ),
         (!effects.canraise, "canraise=false"),
         (effects.canmallocgc, "canmallocgc"),
         (effects.cannot_raise_assertion, "cannot_raise_assertion"),
@@ -17923,6 +17945,7 @@ impl CallControl {
                 DecoratorAttr::CloseStack => self.mark_close_stack(path),
                 DecoratorAttr::CannotCollect => self.mark_cannot_collect(path),
                 DecoratorAttr::GcEffects => self.mark_external_gc_effects(path),
+                DecoratorAttr::NoGcEffects => self.mark_no_random_effects_on_gcobjs(path),
                 DecoratorAttr::FuncptrCannotRaise => self.mark_external_cannot_raise(path),
                 DecoratorAttr::DontLookInside => self.mark_dont_look_inside(path),
             }
@@ -18032,6 +18055,13 @@ impl CallControl {
     /// with no graph.
     pub fn mark_external_gc_effects(&mut self, path: CallPath) {
         self.func_effects_mut(&path).random_effects_on_gcobjs = true;
+    }
+
+    /// `random_effects_on_gcobjs=False` on a function with a body
+    /// (`#[no_random_effects_on_gcobjs]`). [`Self::graphless_callee`]
+    /// reads it when the body has no graph.
+    pub fn mark_no_random_effects_on_gcobjs(&mut self, path: CallPath) {
+        self.func_effects_mut(&path).no_random_effects_on_gcobjs = true;
     }
 
     /// `rffi.py llexternal` `canraise=False` on the C function (`canraise.py analyze_external_call`).
@@ -18435,6 +18465,78 @@ impl CallControl {
         result
     }
 
+    /// What `GraphAnalyzer.analyze` (`graphanalyze.py`) makes of a
+    /// `direct_call` whose funcobj has no graph here:
+    ///
+    /// ```python
+    /// if getattr(funcobj, 'external', None) is not None:
+    ///     return self.analyze_external_call(funcobj, seen)
+    /// try:
+    ///     graph = funcobj.graph
+    /// except AttributeError:
+    ///     return self.top_result()
+    /// ```
+    ///
+    /// A function whose body the front end refuses is not external, so
+    /// nothing is known of what it stores. `elidable`, `loopinvariant` and
+    /// `#[no_random_effects_on_gcobjs]` are the declarations that make it a
+    /// `rffi.llexternal`: that one takes `elidable_function` and
+    /// `random_effects_on_gcobjs` as arguments, and asserts that no
+    /// elidable function has random effects.
+    fn graphless_callee(&self, path: &CallPath) -> GraphlessCallee {
+        // `__majit_call_target_<fn>` stands for `getfunctionptr(graph)` of
+        // `<fn>`, and a residual `leaf__inst_<types>` for a copy of its
+        // template: `funcobj.graph` is the graph of the function they name.
+        if let Some(user) = user_path_behind_majit_call_target(path) {
+            return GraphlessCallee::SameGraphAs(user);
+        }
+        if let Some(template) = residual_inst_template_call_path(path) {
+            return GraphlessCallee::SameGraphAs(template);
+        }
+        if self.function_graphs.names_internal_funcobj(path)
+            && !self.declares_no_random_effects(path)
+        {
+            GraphlessCallee::Unknown
+        } else {
+            GraphlessCallee::External
+        }
+    }
+
+    /// Whether `path` is the helper behind `@oopspec("jit.force_virtual(inst)")`
+    /// (`support.py` `_ll_1_jit_force_virtual`). Its graph is the one
+    /// operation `llop.jit_force_virtual`, for which
+    /// `VirtualizableAnalyzer.analyze_simple_operation` is True.
+    fn is_jit_force_virtual_helper(&self, path: &CallPath) -> bool {
+        self.func_effects_with_crate_alias(path).is_some_and(|f| {
+            f.recorded_oopspec()
+                .is_some_and(|spec| spec.split('(').next() == Some("jit.force_virtual"))
+        })
+    }
+
+    /// Whether the function `path` names, or the template it is a
+    /// specialized copy of, declares away random effects.
+    fn declares_no_random_effects(&self, path: &CallPath) -> bool {
+        let declares = |path: &CallPath| {
+            self.func_effects_with_crate_alias(path)
+                .is_some_and(|f| f.no_random_effects_on_gcobjs || f.elidable || f.loop_invariant)
+        };
+        if declares(path) {
+            return true;
+        }
+        let Some(leaf) = path.last_segment() else {
+            return false;
+        };
+        let template = crate::front::clause_spec::unspecialized_leaf(leaf);
+        if template == leaf {
+            return false;
+        }
+        let mut segments = path.segments.clone();
+        if let Some(last) = segments.last_mut() {
+            *last = template.to_string();
+        }
+        declares(&path.with_segments(segments))
+    }
+
     /// RPython: VirtualizableAnalyzer.analyze() (effectinfo.py).
     ///
     /// analyze_simple_operation: op.opname in ('jit_force_virtualizable',
@@ -18452,11 +18554,19 @@ impl CallControl {
         let path = resolved.as_ref().unwrap_or(path);
         let graph = match self.function_graphs.get(path) {
             Some(g) => g,
-            // RPython: external call → analyze_external_call → bottom_result (False).
-            // VirtualizableAnalyzer does not override analyze_external_call.
+            // `VirtualizableAnalyzer` does not override
+            // `analyze_external_call`: `bottom_result()`.
             // `#[jit_may_force]` is read in `getcalldescr` (`declares_may_force`),
             // the way `_jit_cannot_raise_` is, not as an analyzer early-return.
-            None => return false,
+            None => {
+                return match self.graphless_callee(path) {
+                    GraphlessCallee::SameGraphAs(path) => {
+                        self.analyze_forces_virtualizable(&path, seen, analyzed)
+                    }
+                    GraphlessCallee::Unknown => bool::top_result(),
+                    GraphlessCallee::External => self.is_jit_force_virtual_helper(path),
+                };
+            }
         };
         if !seen.enter(path.clone(), analyzed) {
             return seen.get_cached_result(path.clone(), analyzed);
@@ -18500,6 +18610,10 @@ impl CallControl {
                             target: CallTarget::FunctionPath { segments, .. },
                             ..
                         } if crate::codewriter::jtransform::is_gc_write_barrier_path(segments) => {}
+                        // `malloc` is a simple operation, for which
+                        // `VirtualizableAnalyzer.analyze_simple_operation`
+                        // is False.
+                        OpKind::Call { target, .. } if is_lltype_malloc_target(target) => {}
                         OpKind::Call { target, .. } => {
                             let callee_path = match self.target_to_path(target) {
                                 Some(p) => p,
@@ -18548,11 +18662,8 @@ impl CallControl {
     /// Key: `analyze_simple_operation` always returns False. External calls
     /// only return True if `random_effects_on_gcobjs` is set. The default
     /// `analyze_external_call` returns `bottom_result()` = False
-    /// (graphanalyze.py). "No graph" ≠ random effects in RPython.
-    ///
-    /// In majit: functions without graphs are external calls — returns
-    /// True if the external funcobj has `random_effects_on_gcobjs`, False
-    /// otherwise.
+    /// (graphanalyze.py). A funcobj that is not external and has no graph
+    /// answers `top_result()` ([`Self::graphless_callee`]).
     fn analyze_random_effects(
         &self,
         path: &CallPath,
@@ -18567,11 +18678,17 @@ impl CallControl {
         let graph = match self.function_graphs.get(path) {
             Some(g) => g,
             None => {
-                // RPython: analyze_external_call → bottom_result (False)
-                // unless funcobj.random_effects_on_gcobjs → True.
-                return self
-                    .external_funcobj(path)
-                    .is_some_and(|f| f.random_effects_on_gcobjs);
+                return match self.graphless_callee(path) {
+                    GraphlessCallee::SameGraphAs(path) => {
+                        self.analyze_random_effects(&path, seen, analyzed)
+                    }
+                    GraphlessCallee::Unknown => bool::top_result(),
+                    // `analyze_external_call`: `bottom_result()` unless
+                    // `funcobj.random_effects_on_gcobjs`.
+                    GraphlessCallee::External => self
+                        .external_funcobj(path)
+                        .is_some_and(|f| f.random_effects_on_gcobjs),
+                };
             }
         };
         if !seen.enter(path.clone(), analyzed) {
@@ -18668,17 +18785,33 @@ impl CallControl {
         let graph = match self.function_graphs.get(&path) {
             Some(graph) => graph,
             None => {
-                // Mirrors the leaf arms of `analyze_random_effects` /
-                // `analyze_forces_virtualizable`: only a
-                // `random_effects_on_gcobjs` external is a witness.
-                let reached = witness == EffectWitness::RandomEffects
-                    && self
-                        .external_funcobj(&path)
-                        .is_some_and(|funcobj| funcobj.random_effects_on_gcobjs);
-                if reached {
-                    chain.push(format!("{name} is external with random_effects_on_gcobjs"));
-                }
-                return reached;
+                // The leaf arms of `analyze_random_effects` and
+                // `analyze_forces_virtualizable`.
+                return match self.graphless_callee(&path) {
+                    GraphlessCallee::SameGraphAs(path) => {
+                        self.walk_effect_witness(&path, witness, seen, chain)
+                    }
+                    GraphlessCallee::Unknown => {
+                        chain.push(format!("{name} has a body with no graph"));
+                        true
+                    }
+                    GraphlessCallee::External => {
+                        let (reached, reason) = match witness {
+                            EffectWitness::RandomEffects => (
+                                self.external_funcobj(&path)
+                                    .is_some_and(|funcobj| funcobj.random_effects_on_gcobjs),
+                                "is external with random_effects_on_gcobjs",
+                            ),
+                            EffectWitness::ForcesVirtualizable => {
+                                (self.is_jit_force_virtual_helper(&path), "forces a virtual")
+                            }
+                        };
+                        if reached {
+                            chain.push(format!("{name} {reason}"));
+                        }
+                        reached
+                    }
+                };
             }
         };
         for block in graph.iterblocks() {
@@ -18721,6 +18854,13 @@ impl CallControl {
                     {
                         None
                     }
+                    // `gc_writebarrier` and `malloc` are simple operations of
+                    // both analyzers.
+                    OpKind::Call {
+                        target: CallTarget::FunctionPath { segments, .. },
+                        ..
+                    } if crate::codewriter::jtransform::is_gc_write_barrier_path(segments) => None,
+                    OpKind::Call { target, .. } if is_lltype_malloc_target(target) => None,
                     OpKind::Call { target, .. } => self.target_to_path(target).and_then(|callee| {
                         self.walk_effect_witness(&callee, witness, seen, chain)
                             .then(|| format!("calls {}", callee.segments.join("::")))
@@ -18797,7 +18937,15 @@ impl CallControl {
         let path = resolved.as_ref().unwrap_or(path);
         let graph = match self.function_graphs.get(path) {
             Some(g) => g,
-            None => return false, // no graph → cannot invalidate (not conservative here)
+            None => {
+                return match self.graphless_callee(path) {
+                    GraphlessCallee::SameGraphAs(path) => {
+                        self.analyze_can_invalidate(&path, seen, analyzed)
+                    }
+                    GraphlessCallee::Unknown => bool::top_result(),
+                    GraphlessCallee::External => bool::bottom_result(),
+                };
+            }
         };
         if !seen.enter(path.clone(), analyzed) {
             return seen.get_cached_result(path.clone(), analyzed);
@@ -18825,6 +18973,13 @@ impl CallControl {
                         {
                             break 'walk true;
                         }
+                        // `QuasiImmutAnalyzer.analyze_simple_operation` is
+                        // False for `gc_writebarrier` and `malloc`.
+                        OpKind::Call {
+                            target: CallTarget::FunctionPath { segments, .. },
+                            ..
+                        } if crate::codewriter::jtransform::is_gc_write_barrier_path(segments) => {}
+                        OpKind::Call { target, .. } if is_lltype_malloc_target(target) => {}
                         OpKind::Call { target, .. } => {
                             let callee_path = match self.target_to_path(target) {
                                 Some(p) => p,
@@ -19978,11 +20133,6 @@ impl CallControl {
         seen: &mut ReadWriteTracker,
         analyzed: &mut ReadWriteAnalyzedCalls,
     ) -> ReadWriteEffects {
-        // `analyze_external_call`: a funcobj without a graph has no
-        // `_callbacks` here, so `bottom_result()`. The
-        // `__majit_call_target_<fn>` word-ABI entry is not such a funcobj:
-        // it stands for `getfunctionptr(graph)` of the decorated `<fn>`, so
-        // the analyzer walks that function's graph.
         // `getcalldescr` walks `funcobj.graph` (`callable_graph_path`); a
         // harvested crate-prefixed spelling is that graph, not bottom.
         let resolved = self.callable_graph_path(path);
@@ -19991,21 +20141,16 @@ impl CallControl {
             self.function_graphs.key_for(path),
             self.function_graphs.get(path),
         ) else {
-            if let Some(user) = user_path_behind_majit_call_target(path) {
-                return self.analyze_readwrite(&user, seen, analyzed);
-            }
-            // Residual `leaf__inst_<types>` (`residual_generic_fun_segments` /
-            // `annlowlevel.specialize`) is the specialized funcobj of the
-            // template FunDecl. A legacy graph store may carry only the
-            // template rather than the residual copy. That graph is
-            // still `funcobj.graph` (`graphanalyze.py` `GraphAnalyzer.analyze`
-            // `analyze_direct_call`). Signature checking stays on the
-            // specialized call (`getcalldescr` `FUNC.ARGS`); only the
-            // read/write walk uses the template.
-            if let Some(template) = residual_inst_template_call_path(path) {
-                return self.analyze_readwrite(&template, seen, analyzed);
-            }
-            return ReadWriteEffects::bottom_result();
+            return match self.graphless_callee(path) {
+                // Signature checking stays on the specialized call
+                // (`getcalldescr` `FUNC.ARGS`); only the read/write walk
+                // uses the template.
+                GraphlessCallee::SameGraphAs(path) => self.analyze_readwrite(&path, seen, analyzed),
+                GraphlessCallee::Unknown => ReadWriteEffects::top_result(),
+                // `analyze_external_call`: no funcobj has `_callbacks`
+                // here, so `bottom_result()`.
+                GraphlessCallee::External => ReadWriteEffects::bottom_result(),
+            };
         };
         if !seen.enter(key.clone(), analyzed) {
             return seen.get_cached_result(key, analyzed);
@@ -48426,6 +48571,106 @@ mod tests {
             write_fields(&rw_of(&cc, &mut cache, "grow"))
         );
         assert_eq!(write_fields(&effects).len(), 1);
+    }
+
+    /// `GraphAnalyzer.analyze` (`graphanalyze.py`): a funcobj that is not
+    /// external and has no graph is `top_result()`, for the callee itself and
+    /// for a graph that calls it. A path the store does not hold is external.
+    #[test]
+    fn a_callee_whose_build_failed_has_random_effects() {
+        let mut cc = CallControl::new();
+        for name in ["refused", "declared", "pure", "template", "force_vref"] {
+            cc.function_graphs.insert_deferred(
+                CallPath::from_segments([name]),
+                (None, name.to_string(), GraphSpecialization::Regular),
+                || None,
+            );
+        }
+        let copy = "template__spec_deadbeefdeadbeef";
+        cc.function_graphs.insert_deferred(
+            CallPath::from_segments([copy]),
+            (None, copy.to_string(), GraphSpecialization::Regular),
+            || None,
+        );
+        cc.mark_decorator_hints(
+            &CallPath::from_segments(["declared"]),
+            &["no_gc_effects".to_string()],
+        );
+        cc.mark_decorator_hints(
+            &CallPath::from_segments(["template"]),
+            &["no_gc_effects".to_string()],
+        );
+        cc.mark_elidable(CallPath::from_segments(["pure"]));
+        cc.mark_decorator_hints(
+            &CallPath::from_segments(["force_vref"]),
+            &[
+                "no_gc_effects".to_string(),
+                "oopspec:jit.force_virtual(inst)".to_string(),
+            ],
+        );
+        for callee in [
+            "refused",
+            "declared",
+            "pure",
+            copy,
+            "force_vref",
+            "external",
+        ] {
+            let mut graph = FunctionGraph::new(format!("calls_{callee}"));
+            let entry = graph.startblock;
+            graph.push_op_var(
+                entry,
+                direct_call_op(CallTarget::function_path([callee])).kind,
+                false,
+            );
+            graph.set_return(entry, None);
+            cc.register_function_graph(CallPath::from_segments([format!("calls_{callee}")]), graph);
+        }
+        let effect_of = |callee: &str| {
+            let op = direct_call_op(CallTarget::function_path([callee]));
+            cc.getcalldescr(
+                &op,
+                Vec::new(),
+                Type::Void,
+                OopSpecIndex::None,
+                None,
+                &mut AnalysisCache::default(),
+                None,
+                None,
+            )
+            .extra_info
+        };
+        for callee in ["refused", "calls_refused"] {
+            let effects = effect_of(callee);
+            assert_eq!(effects.extraeffect, ExtraEffect::RandomEffects, "{callee}");
+            assert!(effects.write_descrs_fields.is_none(), "{callee}");
+            assert!(effects.can_invalidate, "{callee}");
+        }
+        for callee in ["force_vref", "calls_force_vref"] {
+            assert_eq!(
+                effect_of(callee).extraeffect,
+                ExtraEffect::ForcesVirtualOrVirtualizable,
+                "{callee}"
+            );
+        }
+        for callee in [
+            "declared",
+            "calls_declared",
+            "calls_pure",
+            copy,
+            "calls_template__spec_deadbeefdeadbeef",
+            "external",
+            "calls_external",
+        ] {
+            let effects = effect_of(callee);
+            assert!(!effects.has_random_effects(), "{callee}");
+            assert!(!effects.can_invalidate, "{callee}");
+            assert_eq!(
+                effects.write_descrs_fields.as_ref().map(|d| d.len()),
+                Some(0),
+                "{callee}"
+            );
+        }
     }
 
     /// A write of a by-value nested struct's field through a reference to

@@ -82,6 +82,7 @@ impl TypeIdCell {
     /// Current value of the cell.  Returns [`Self::UNASSIGNED`] when
     /// auto-mode and the JIT driver has not registered the type yet.
     #[inline]
+    #[majit_macros::no_random_effects_on_gcobjs]
     pub fn get(&self) -> u32 {
         self.0.load(::std::sync::atomic::Ordering::Acquire)
     }

@@ -64182,6 +64182,23 @@ fn atomic_from_ptr_lowers_to_an_identity_view() {
     );
 }
 
+/// `rstr.py` `_ll_strhash`: `s.hash = x` is a `setfield`, so the write set of
+/// the helper names the memo field.
+#[test]
+fn str_hash_memo_stores_lower_to_field_writes() {
+    let llbc = crate::test_support::load_ullbc(crate::runtime_names::artifacts::OBJECT_ULLBC);
+    for name in ["w_str_set_hash", "_ll_strhash"] {
+        let graph = crate::test_support::lower_function(llbc, name)
+            .unwrap_or_else(|err| panic!("{name} lowers: {err:?}"));
+        assert!(
+            graph.blocks.iter().flat_map(|b| &b.operations).any(|op| {
+                matches!(&op.kind, OpKind::FieldWrite { field, .. } if field.name == "hash")
+            }),
+            "{name} writes `hash`, got {graph:?}"
+        );
+    }
+}
+
 #[test]
 fn atomic_new_lowers_to_its_inner_value() {
     use crate::model::{CallTarget, OpKind};

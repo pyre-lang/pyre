@@ -239,6 +239,7 @@ fn assert_gil_held_for_alloc() {
 // registered fnaddr (`rlib/jit.py`).
 #[inline]
 #[majit_macros::dont_look_inside]
+#[majit_macros::no_random_effects_on_gcobjs]
 pub fn try_gc_alloc(type_id: u32, payload_size: usize) -> Option<GCREF> {
     #[cfg(any(test, feature = "test-hooks"))]
     if !hook_test_effects_visible() {
@@ -391,6 +392,7 @@ pub fn clear_gc_alloc_with_placement_hook() {
 /// field needs a creation barrier. Backends without placement reporting fall
 /// back to the ordinary allocation hook and conservatively keep the barrier.
 #[inline]
+#[majit_macros::no_random_effects_on_gcobjs]
 pub fn try_gc_alloc_with_placement(
     type_id: u32,
     payload_size: usize,
@@ -693,6 +695,7 @@ pub fn clear_gc_alloc_collecting_hook() {
 /// callers conservatively run the creation barrier, whose nursery check is
 /// the same decision the removed out-parameter attempted to expose.
 #[inline]
+#[majit_macros::no_random_effects_on_gcobjs]
 pub fn try_gc_alloc_collecting(type_id: u32, payload_size: usize) -> Option<GCREF> {
     #[cfg(any(test, feature = "test-hooks"))]
     if !hook_test_effects_visible() {

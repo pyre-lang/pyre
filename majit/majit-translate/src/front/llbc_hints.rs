@@ -50,6 +50,9 @@ const CONST_PREFIX_HINTS: &[(&str, &[&str])] = &[
     ("_jit_elidable_or_memerror_", &["elidable_or_memerror"]),
     ("_jit_cannot_raise_", &["cannot_raise"]),
     ("_jit_loop_invariant_", &["loopinvariant"]),
+    // `rffi.py llexternal(random_effects_on_gcobjs=False)` for a function
+    // whose body the front end may refuse.
+    ("_no_random_effects_on_gcobjs_", &["no_gc_effects"]),
     // `#[jit_may_force]` — harvested like `_jit_cannot_raise_`. RPython
     // has no may-force attribute; `graphanalyze.py` `analyze` returns
     // `top_result()` for an `indirect_call` whose graph set is None, and

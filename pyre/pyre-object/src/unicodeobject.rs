@@ -1433,7 +1433,8 @@ pub unsafe fn w_str_get_hash(obj: PyObjectRef) -> i64 {
 /// field stays a plain `i64` — an `AtomicI64` would nest a by-value struct in
 /// `W_UnicodeObject` and renumber the field descrs the JIT addresses it by —
 /// and [`std::sync::atomic::AtomicI64::from_ptr`] is what makes those accesses
-/// well defined; every read and write of `hash` goes through this helper.
+/// well defined. [`w_str_get_hash`] reads through this helper;
+/// [`w_str_set_hash`] forms the same view itself.
 ///
 /// `Relaxed` carries the whole ordering requirement: racing writers store the
 /// identical digest, and nothing is published through the slot, so a reader
@@ -1471,7 +1472,12 @@ unsafe fn hash_slot<'a>(obj: PyObjectRef) -> &'a std::sync::atomic::AtomicI64 {
 #[inline]
 #[majit_macros::dont_look_inside]
 pub unsafe fn w_str_set_hash(obj: PyObjectRef, hash: i64) {
-    unsafe { hash_slot(obj) }.store(hash, std::sync::atomic::Ordering::Relaxed);
+    unsafe {
+        // The field is borrowed here rather than through `hash_slot`, so the
+        // translator sees the store as the `setfield` of `hash` it is.
+        std::sync::atomic::AtomicI64::from_ptr(&raw mut (*(obj as *mut W_UnicodeObject)).hash)
+            .store(hash, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// `LLHelpers._ll_strhash` (`rstr.py`) for a `W_UnicodeObject`: digest the

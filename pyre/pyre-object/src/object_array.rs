@@ -991,6 +991,7 @@ pub unsafe fn dealloc_instance_items_block(block: *mut ItemsBlock) {
 /// (the caller writes every slot before exposing the block). Falls back
 /// to `std::alloc` [`alloc_items_block`] when no GC hook is installed.
 /// `cap` may be zero (header-only block).
+#[majit_macros::no_random_effects_on_gcobjs]
 unsafe fn alloc_mapdict_storage_block(cap: usize) -> *mut ItemsBlock {
     let payload = ITEMS_BLOCK_ITEMS_OFFSET + cap * std::mem::size_of::<PyObjectRef>();
     let raw = crate::gc_hook::try_gc_alloc_nursery_raw(PY_OBJECT_ARRAY_GC_TYPE_ID, payload);
@@ -1398,6 +1399,7 @@ unsafe fn alloc_items_block(cap: usize) -> *mut ItemsBlock {
 
 /// [`alloc_items_block`] for a capacity that came from Python, where the
 /// caller has a `MemoryError` to report instead of the abort above.
+#[majit_macros::no_random_effects_on_gcobjs]
 unsafe fn try_alloc_items_block(cap: usize) -> Option<*mut ItemsBlock> {
     let layout = try_items_block_layout(cap)?;
     unsafe {
@@ -1669,6 +1671,7 @@ pub unsafe fn alloc_typed_items_block(cap: usize, tid: u32) -> *mut TypedItemsBl
 /// # Safety
 /// The caller must uphold every validity, runtime-type, aliasing, and lifetime
 /// invariant required by the object and pointer arguments for the entire call.
+#[majit_macros::no_random_effects_on_gcobjs]
 pub unsafe fn try_alloc_typed_items_block(cap: usize, tid: u32) -> Option<*mut TypedItemsBlock> {
     let cap = cap.max(1);
     if majit_gc::gc_allocator_installed() {
@@ -2199,6 +2202,7 @@ pub unsafe fn alloc_mro_block_young_nonmoving_gc(values: &[PyObjectRef]) -> *mut
 /// until the caller roots it. A null return with `gc_alloc_failed_pending` is
 /// a refused allocation.
 #[inline(never)]
+#[majit_macros::no_random_effects_on_gcobjs]
 #[majit_macros::oopspec("newlist_clear(count)")]
 pub unsafe fn alloc_object_array_young_nonmoving_clear(count: i64) -> *mut FixedObjectArray {
     // `incminimark.py` `external_malloc`: a negative length or a size that
@@ -2249,6 +2253,7 @@ pub unsafe fn alloc_object_array_young_nonmoving_clear(count: i64) -> *mut Fixed
     block
 }
 
+#[majit_macros::no_random_effects_on_gcobjs]
 unsafe fn alloc_mro_block_gc_kind(values: &[PyObjectRef], young: bool) -> *mut FixedObjectArray {
     let len = values.len();
     let payload = FIXED_ARRAY_ITEMS_OFFSET + std::mem::size_of_val(values);
@@ -2300,6 +2305,7 @@ pub unsafe fn alloc_mro_block_gc_young(values: &[PyObjectRef]) -> *mut FixedObje
     unsafe { alloc_mro_block_young_gc(values) }
 }
 
+#[majit_macros::no_random_effects_on_gcobjs]
 unsafe fn fill_mro_block_from_slot(
     save: usize,
     len: usize,

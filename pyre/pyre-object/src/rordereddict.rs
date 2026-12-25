@@ -1776,6 +1776,9 @@ where
 /// via `IntKeyHasher::write_i64` / `finish`. A std hasher body Charon
 /// does not extract (`RandomState` / SipHasher) stays a residual call.
 #[inline(never)]
+// Of the key types here, only an rstr key stores anything: the `STR.hash`
+// memo, where a stale zero costs a second digest and nothing else.
+#[majit_macros::no_random_effects_on_gcobjs]
 pub fn ll_dict_hash_of<K, V, S, Q>(d: &RDict<K, V, S>, key: Q) -> u64
 where
     K: Hash + Eq + Copy + EntryDummy + GcRefOffsets,
@@ -3075,6 +3078,7 @@ fn overallocate_entries_len(baselen: usize) -> usize {
 /// `_ll_malloc_entries` may collect; a Rust slice of keys is not a root.
 /// `try_grow_list_items_block_gc` pins the old items block for the same
 /// reason and rereads it after the malloc.
+#[majit_macros::no_random_effects_on_gcobjs]
 fn pin_key_gc_refs<K: GcRefOffsets>(key: &K) -> usize {
     let base = crate::gc_roots::shadow_stack_len();
     let key_addr = key as *const K as usize;
@@ -3086,6 +3090,7 @@ fn pin_key_gc_refs<K: GcRefOffsets>(key: &K) -> usize {
 }
 
 /// Reload `key`'s GC refs from the shadow-stack run [`pin_key_gc_refs`] wrote.
+#[majit_macros::no_random_effects_on_gcobjs]
 fn reload_key_gc_refs<K: GcRefOffsets + Copy>(mut key: K, base: usize) -> K {
     let key_addr = &mut key as *mut K as usize;
     for (i, &off) in K::GC_REF_OFFSETS.iter().enumerate() {

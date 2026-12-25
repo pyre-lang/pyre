@@ -10579,6 +10579,14 @@ pub struct FuncEffects {
     /// meaningful for an external (graph-less) funcobj; a graph-bearing
     /// function derives can-collect by walking the graph instead.
     pub random_effects_on_gcobjs: bool,
+    /// `funcobj.random_effects_on_gcobjs = False` declared on a function
+    /// with a body (`#[no_random_effects_on_gcobjs]`). `rffi.py llexternal`
+    /// makes that declaration for a C function, which has no graph to
+    /// analyze. A Rust helper whose body the front end refuses has none
+    /// either, but its funcobj is not external, so
+    /// `GraphAnalyzer.analyze` would answer `top_result()` for it. Read
+    /// only where the callee has no graph; a graph speaks for itself.
+    pub no_random_effects_on_gcobjs: bool,
     /// `funcobj.canraise` (`canraise.py analyze_external_call`:
     /// `getattr(fnobj, 'canraise', True)`). Defaults to true. `rffi.py
     /// llexternal` stamps false on the C function it creates.
@@ -10673,6 +10681,7 @@ impl Default for FuncEffects {
             llop: None,
             cannot_collect: false,
             random_effects_on_gcobjs: false,
+            no_random_effects_on_gcobjs: false,
             // `canraise.py analyze_external_call` defaults missing to True.
             canraise: true,
             canmallocgc: false,
@@ -10784,6 +10793,7 @@ impl FuncEffects {
         }
         self.cannot_collect |= other.cannot_collect;
         self.random_effects_on_gcobjs |= other.random_effects_on_gcobjs;
+        self.no_random_effects_on_gcobjs |= other.no_random_effects_on_gcobjs;
         // Default is true. `&=` keeps an `llexternal` false stamp when the
         // other record is the default.
         self.canraise &= other.canraise;
@@ -14217,6 +14227,7 @@ mod tests {
             llop: Some("jit_force_quasi_immutable".to_string()),
             cannot_collect: true,
             random_effects_on_gcobjs: true,
+            no_random_effects_on_gcobjs: true,
             canraise: false,
             canmallocgc: true,
             cannot_raise_assertion: true,

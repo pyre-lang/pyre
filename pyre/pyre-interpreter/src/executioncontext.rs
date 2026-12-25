@@ -420,6 +420,8 @@ impl PinnedResult {
 #[inline(never)]
 #[majit_macros::oopspec("jit.force_virtual(inst)")]
 #[majit_macros::dont_look_inside]
+// `llop.jit_force_virtual`, which `RandomEffectsAnalyzer` answers False for.
+#[majit_macros::no_random_effects_on_gcobjs]
 pub fn force_vref(inst: *mut PyFrame) -> *mut PyFrame {
     if unsafe { majit_metainterp::virtualref::ptr_is_virtual_ref(inst as majit_gc::header::GCREF) }
     {

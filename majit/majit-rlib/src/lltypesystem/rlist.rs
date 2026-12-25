@@ -271,6 +271,7 @@ pub unsafe fn alloc_typed_items_block_nursery(cap: usize, tid: u32) -> *mut Type
 /// `tid` must name a registered array type with no destructor and no weakref
 /// flag — the `GcArray(Signed)` / `GcArray(Float)` bodies this serves. Every
 /// item the caller reads must be one it has written.
+#[majit_macros::no_random_effects_on_gcobjs]
 pub unsafe fn try_alloc_typed_items_block_nursery(
     cap: usize,
     tid: u32,
@@ -345,6 +346,7 @@ pub unsafe fn try_alloc_typed_items_block_nursery(
 /// Every entry in `roots` must be a valid GC object pointer or null.  The
 /// slice must remain address-stable for this call and callers must reload its
 /// entries after return before dereferencing any pre-call pointer copies.
+#[majit_macros::no_random_effects_on_gcobjs]
 pub unsafe fn try_alloc_typed_items_block_nursery_rooted(
     cap: usize,
     tid: u32,

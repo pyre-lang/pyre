@@ -4313,6 +4313,9 @@ static AUDIT_HOOKS: std::sync::atomic::AtomicPtr<AuditHolder> =
 /// `addaudithook`: a trace recorded while no hook exists pins `hooks_w?` on
 /// this object, so the object has to exist before it does.  `fromcache` gives
 /// upstream the same guarantee for free.
+///
+/// It publishes one raw allocation and changes no GC object.
+#[majit_macros::no_random_effects_on_gcobjs]
 fn audit_holder() -> *mut AuditHolder {
     loop {
         let holder = AUDIT_HOOKS.load(std::sync::atomic::Ordering::Acquire);

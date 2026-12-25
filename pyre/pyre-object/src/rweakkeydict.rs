@@ -167,6 +167,7 @@ fn alloc_collecting_or_host(tid: u32, bytes: usize) -> crate::gc_hook::GCREF {
 }
 
 /// `_ll_malloc_entries`: `malloc(ENTRIES, n, zero=True)` of a `GcArray`.
+#[majit_macros::no_random_effects_on_gcobjs]
 fn alloc_entries(n: usize) -> *mut WeakKeyDictEntries {
     let bytes = entries_bytes(n);
     let tid = weakkeydict_entries_gc_type_id();

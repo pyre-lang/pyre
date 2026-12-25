@@ -13606,6 +13606,9 @@ pub unsafe fn _pure_getdictvalue_no_unwrapping(
 /// interpreter. This is the direct Rust shape of
 /// `typeobject.py:_pure_lookup_where_with_method_cache(name, version_tag)`;
 /// the elidable projections above call it with the STR's WTF-8 view.
+///
+/// The only store is into the method cache, which no trace reads.
+#[majit_macros::no_random_effects_on_gcobjs]
 unsafe fn _cached_lookup_where_name(
     w_type: PyObjectRef,
     name: &Wtf8,

@@ -4141,6 +4141,7 @@ pub fn get_interpreter_builtins_module() -> Option<PyObjectRef> {
 /// tracing into it (`@dont_look_inside`, the `gc_interp::enabled` shape).
 /// The `-> PyObjectRef` return fits a single word and it cannot raise.
 #[majit_macros::dont_look_inside]
+#[majit_macros::no_random_effects_on_gcobjs]
 pub fn sys_modules_dict() -> PyObjectRef {
     SYS_MODULES_DICT.load(Ordering::Acquire) as PyObjectRef
 }
