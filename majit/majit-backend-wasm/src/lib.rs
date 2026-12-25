@@ -3442,6 +3442,7 @@ mod jit_func_sig_web {
     #[wasm_bindgen(raw_module = "./jit_glue.js")]
     unsafe extern "C" {
         pub fn jit_func_sig(slot: i32) -> i64;
+        pub fn jit_call_host(frame_ptr: u32);
     }
 }
 
@@ -3451,7 +3452,7 @@ mod jit_func_sig_web {
 /// `descr.py` `CallDescr.create_call_stub` calls `lltype.Ptr(FUNC)` built
 /// from the same FUNC as the calldescr. Published guests match that type and
 /// take the word stub; this hook is the remaining case.
-#[cfg(all(target_arch = "wasm32", feature = "host-import"))]
+#[cfg(all(target_arch = "wasm32", any(feature = "host-import", feature = "web")))]
 pub fn install_residual_host_call() {
     majit_backend::call_stub::set_residual_host_call(Some(residual_host_call));
 }
@@ -3464,8 +3465,10 @@ pub fn install_residual_host_call() {
 /// `stub_matches_table` then returns `None` so the word stub runs. This hook
 /// remains for a callee `encode_func_sig` cannot describe (multi-value result,
 /// sret / aggregate such as `Vec` or `Result`, encoding 0) and for host
-/// imports that are not in the guest table.
-#[cfg(all(target_arch = "wasm32", feature = "host-import"))]
+/// imports that are not in the guest table. It also calls a function item a
+/// custom table stores as its own field (`fnkeyeq` / `fnkeyhash`), whose
+/// pointer parameters are `i32`.
+#[cfg(all(target_arch = "wasm32", any(feature = "host-import", feature = "web")))]
 pub fn residual_host_call(
     func_ptr: usize,
     args: &[i64],
@@ -3536,7 +3539,7 @@ pub fn widen_reflected_result(
 /// `'f'` → f64, `'S'` → f32, `'v'` → no result). A match falls through to the
 /// word stub. `None` from `residual_target_sig` (no table type: multi-value,
 /// sret/aggregate, or a host import) is not a match.
-#[cfg(all(target_arch = "wasm32", feature = "host-import"))]
+#[cfg(all(target_arch = "wasm32", any(feature = "host-import", feature = "web")))]
 fn stub_matches_table(
     func_ptr: usize,
     classes: &[majit_backend::call_stub::ArgClass],
@@ -3584,16 +3587,19 @@ unsafe extern "C" {
     fn jit_call_host(frame_ptr: u32);
 }
 
-#[cfg(all(target_arch = "wasm32", feature = "host-import"))]
+#[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "host-import")))]
+use jit_func_sig_web::jit_call_host;
+
+#[cfg(all(target_arch = "wasm32", any(feature = "host-import", feature = "web")))]
 struct ResidualCallScratch(core::cell::UnsafeCell<[u8; codegen::MIN_FRAME_BYTES]>);
 
 // A wasm module instance is single-threaded. Nested calls synchronously consume
 // their arguments before reusing the buffer and write their result before the
 // outer call reads its own result.
-#[cfg(all(target_arch = "wasm32", feature = "host-import"))]
+#[cfg(all(target_arch = "wasm32", any(feature = "host-import", feature = "web")))]
 unsafe impl Sync for ResidualCallScratch {}
 
-#[cfg(all(target_arch = "wasm32", feature = "host-import"))]
+#[cfg(all(target_arch = "wasm32", any(feature = "host-import", feature = "web")))]
 static RESIDUAL_CALL_SCRATCH: ResidualCallScratch =
     ResidualCallScratch(core::cell::UnsafeCell::new([0; codegen::MIN_FRAME_BYTES]));
 
