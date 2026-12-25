@@ -85,9 +85,28 @@ def identity():
     assert distinct[0] is x and distinct[1] is y and distinct[0] is not distinct[1]
 
 
+def one_tuple_class():
+    """The pair layouts share `tuple`'s class instead of adding classes."""
+    named_tuple = [c for c in object.__subclasses__() if c.__name__ == "tuple"]
+    assert named_tuple == [tuple], named_tuple
+    for i in range(N):
+        kind = i & 3
+        if kind == 0:
+            pair = (i, i + 1)
+        elif kind == 1:
+            pair = (i + 0.5, i + 1.5)
+        elif kind == 2:
+            pair = (i, "x")
+        else:
+            pair = Pair((i, i + 1))
+        expected = Pair if kind == 3 else tuple
+        assert type(pair) is expected and pair.__class__ is expected
+
+
 produced_pairs()
 index_guards()
 other_consumers()
+one_tuple_class()
 for _ in range(N):
     identity()
 print("OK")
