@@ -11,7 +11,7 @@ use crate::{
     IterOpcodeHandler, LocalOpcodeHandler, NamespaceOpcodeHandler, OpcodeStepExecutor, PyError,
     PyErrorKind, PyResult, SharedOpcodeHandler, StackOpcodeHandler, StepResult, TruthOpcodeHandler,
     build_list_from_refs, build_map_from_refs, build_tuple_from_refs, decode_instruction_forward,
-    ensure_range_iter, execute_opcode_step,
+    dispatch_pc_past_caches, ensure_range_iter, execute_opcode_step,
 };
 use crate::{locals_w, locals_w_mut};
 use pyre_object::*;
@@ -3119,6 +3119,7 @@ pub fn eval_loop(
     let mut next_instr = unsafe { &*f }.next_instr();
 
     loop {
+        next_instr = dispatch_pc_past_caches(code, next_instr);
         if next_instr >= code.instructions.len() {
             return Ok(w_none());
         }

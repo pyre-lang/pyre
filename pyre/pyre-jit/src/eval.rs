@@ -16,7 +16,8 @@ use pyre_interpreter::executioncontext::ActionFlagOps;
 use pyre_interpreter::pyframe::{FrameBox, PyFrame};
 use pyre_interpreter::{
     PyError, PyResult, StepResult, decode_instruction_forward_dispatch,
-    decode_instruction_forward_packed, decode_instruction_forward_pc, execute_opcode_step,
+    decode_instruction_forward_packed, decode_instruction_forward_pc, dispatch_pc_past_caches,
+    execute_opcode_step,
 };
 use pyre_interpreter::{locals_w, locals_w_mut};
 use pyre_object::{PyObjectRef, gc_roots};
@@ -17825,7 +17826,7 @@ fn eval_loop_jit(frame: &mut PyFrame) -> PyResult {
         // that runs opcode after opcode. Returns to the outer merge loop
         // only on jumps, exceptions, and `if jit.we_are_jitted(): return`.
         loop {
-            let pc = unsafe { &*f }.next_instr();
+            let pc = dispatch_pc_past_caches(code, unsafe { &*f }.next_instr());
             let frame = unsafe { &mut *f };
 
             // Bounds net for a frame resumed past its last instruction. Upstream
