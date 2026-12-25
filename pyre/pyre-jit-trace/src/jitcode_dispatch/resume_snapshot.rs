@@ -2269,7 +2269,7 @@ pub(crate) fn walker_capture_snapshot_for_last_guard_impl<Sym: WalkSym>(
             // (`_add_virtualizable`): every slot `0..valuestackdepth`, taken
             // from the tracer's current values, independent of `-live-`.
             if sym.owns_virtualizable_shadow() {
-                let overlay_pcdep: Vec<(u8, u16, u16)> = if guard_jitcode_pc >= 0
+                let overlay_pcdep: std::borrow::Cow<'_, [(u8, u16, u16)]> = if guard_jitcode_pc >= 0
                     && payload
                         .jitcode
                         .can_decode_live_vars(guard_jitcode_pc as usize, op_live)
@@ -2278,7 +2278,7 @@ pub(crate) fn walker_capture_snapshot_for_last_guard_impl<Sym: WalkSym>(
                         .pcdep_for_jitcode_pc(guard_jitcode_pc as usize)
                         .unwrap_or_default()
                 } else {
-                    Vec::new()
+                    std::borrow::Cow::Borrowed(&[][..])
                 };
                 crate::state::fill_live_ref_bank_at(
                     payload,

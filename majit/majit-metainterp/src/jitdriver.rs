@@ -170,6 +170,27 @@ impl crate::pyjitpl::MetaInterpStaticData {
         // borrow ends before this function returns.
         unsafe { self.with_bh_jitdrivers_sd(std::sync::Arc::clone) }
     }
+
+    /// [`Self::bh_jitdrivers_sd`] for a blackhole that continues an already
+    /// entered portal activation. `build` derives it from the static table the
+    /// first time; the result lives until `jitdrivers_sd` changes.
+    pub fn entered_portal_bh_jitdrivers_sd(
+        &self,
+        build: impl FnOnce(
+            &[crate::blackhole::BhJitDriverSd],
+        ) -> std::sync::Arc<[crate::blackhole::BhJitDriverSd]>,
+    ) -> std::sync::Arc<[crate::blackhole::BhJitDriverSd]> {
+        // SAFETY: GIL held; the borrow ends with the clone.
+        if let Some(table) = unsafe { (*self.entered_portal_bh_jitdrivers_sd.get()).as_ref() } {
+            return std::sync::Arc::clone(table);
+        }
+        let built = build(&self.bh_jitdrivers_sd());
+        // SAFETY: GIL held; no borrow of the cell is live.
+        unsafe {
+            *self.entered_portal_bh_jitdrivers_sd.get() = Some(std::sync::Arc::clone(&built));
+        }
+        built
+    }
 }
 
 /// `warmspot.py:449` `jd.result_type` projected to the blackhole dispatch char.
@@ -336,18 +357,11 @@ pub fn drive_single_frame_blackhole(
     bh_entry_stale_exc_report(last_exc_value, raising_exception, "single-frame");
     // The MIFrame is handed here from a force-time TLS latch.  Publish its Ref
     // values before leasing/building the interpreter because first use of the
-    // pooled builder may allocate.  Option<i64> is not a contiguous root area,
-    // so keep an index-parallel packed root vector and copy forwarding updates
-    // back into the abort banks (FBW) or ConstPtr table (MetaInterp freeze).
+    // pooled builder may allocate.  An abort bank is a root slice itself; a
+    // ConstPtr table (MetaInterp freeze) is not, so its words go through an
+    // index-parallel packed vector and the forwarding updates are copied back.
     let mut ref_roots: Vec<(usize, i64)> = Vec::new();
-    if let Some(banks) = abort_banks.as_ref() {
-        ref_roots.reserve(banks.registers_r.len());
-        for (index, slot) in banks.registers_r.iter().enumerate() {
-            if let Some(value) = *slot {
-                ref_roots.push((index, value));
-            }
-        }
-    } else {
+    if abort_banks.is_none() {
         ref_roots.reserve(miframe.ref_regs.len());
         for index in 0..miframe.ref_regs.len() {
             if let Some(value) = miframe.ref_value_for_blackhole(index) {
@@ -380,6 +394,9 @@ pub fn drive_single_frame_blackhole(
     });
     unsafe {
         majit_gc::shadow_stack::push_resume_ref_roots(packed_ref_roots.as_mut_slice());
+        if let Some(banks) = abort_banks.as_deref_mut() {
+            crate::blackhole::push_abort_bank_ref_roots(std::slice::from_mut(banks));
+        }
     }
 
     let mut bh = {
@@ -388,11 +405,7 @@ pub fn drive_single_frame_blackhole(
         builder.debug_assert_cpu(cpu);
         for ((index, value), forwarded) in ref_roots.iter_mut().zip(&packed_ref_roots) {
             *value = *forwarded;
-            if let Some(banks) = abort_banks.as_mut() {
-                banks.registers_r[*index] = Some(*forwarded);
-            } else {
-                miframe.set_forwarded_ref_value(*index, *forwarded);
-            }
+            miframe.set_forwarded_ref_value(*index, *forwarded);
         }
         if let Some(index) = exception_root {
             last_exc_value = packed_ref_roots[index];
@@ -541,16 +554,8 @@ pub fn drive_multi_frame_blackhole<P: crate::blackhole::BlackholeInterpPool>(
     bh_entry_stale_exc_report(last_exc_value, raising_exception, "multi-frame");
     let mut ref_locations = Vec::new();
     let mut packed_ref_roots = Vec::new();
-    if let Some(banks) = abort_banks.as_ref() {
-        debug_assert_eq!(banks.len(), framestack.frames.len());
-        for (frame_index, frame_banks) in banks.iter().enumerate() {
-            for (color, slot) in frame_banks.registers_r.iter().enumerate() {
-                if let Some(value) = *slot {
-                    ref_locations.push((frame_index, color));
-                    packed_ref_roots.push(value);
-                }
-            }
-        }
+    if let Some(banks) = abort_banks.as_deref_mut() {
+        crate::blackhole::fill_abort_bank_ref_fallbacks(banks, framestack);
     } else {
         for (frame_index, frame) in framestack.frames.iter().enumerate() {
             for color in 0..frame.ref_regs.len() {
@@ -569,6 +574,9 @@ pub fn drive_multi_frame_blackhole<P: crate::blackhole::BlackholeInterpPool>(
     let root_depth = majit_gc::shadow_stack::resume_ref_roots_depth();
     unsafe {
         majit_gc::shadow_stack::push_resume_ref_roots(packed_ref_roots.as_mut_slice());
+        if let Some(banks) = abort_banks.as_deref_mut() {
+            crate::blackhole::push_abort_bank_ref_roots(banks);
+        }
     }
 
     builder.with_builder(|builder| {
@@ -577,22 +585,12 @@ pub fn drive_multi_frame_blackhole<P: crate::blackhole::BlackholeInterpPool>(
             metainterp_sd.op_catch_exception(),
             metainterp_sd.op_rvmprof_code(),
         );
-        if let Some(banks) = abort_banks.as_mut() {
-            for ((frame_index, color), forwarded) in ref_locations
-                .iter()
-                .copied()
-                .zip(packed_ref_roots.iter().copied())
-            {
-                banks[frame_index].registers_r[color] = Some(forwarded);
-            }
-        } else {
-            for ((frame_index, color), forwarded) in ref_locations
-                .iter()
-                .copied()
-                .zip(packed_ref_roots.iter().copied())
-            {
-                framestack.frames[frame_index].set_forwarded_ref_value(color, forwarded);
-            }
+        for ((frame_index, color), forwarded) in ref_locations
+            .iter()
+            .copied()
+            .zip(packed_ref_roots.iter().copied())
+        {
+            framestack.frames[frame_index].set_forwarded_ref_value(color, forwarded);
         }
         if let Some(index) = exception_root {
             last_exc_value = packed_ref_roots[index];
