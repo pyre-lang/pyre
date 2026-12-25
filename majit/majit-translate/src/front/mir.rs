@@ -1718,6 +1718,27 @@ fn intern_enqueue_generic_calls_with_mask(
     }
 }
 
+fn intern_enqueue_generic_calls_terms(
+    llbc: &Llbc,
+    blocks: &[majit_charon_reader::ullbc::BasicBlockTerminator],
+    forward_blocks: &[bool],
+    queue: &mut Vec<(u64, Vec<Value>, Vec<Value>, Vec<Value>)>,
+    seen: &mut std::collections::HashSet<(u64, String)>,
+) {
+    for (bb_idx, bb) in blocks.iter().enumerate() {
+        if !forward_blocks[bb_idx] {
+            continue;
+        }
+        let Ok(TermKind::Call { call, .. }) = bb.term_ref(llbc) else {
+            continue;
+        };
+        let CallFunc::Regular(reg) = &call.func else {
+            continue;
+        };
+        intern_enqueue_regular_call(llbc, reg, queue, seen);
+    }
+}
+
 fn intern_enqueue_regular_call(
     llbc: &Llbc,
     reg: &RegularCall,
@@ -4225,11 +4246,20 @@ fn collect_foreign_generic_adt_nodes_compute(
         {
             push_foreign_generic_adt_node(ty, llbc, &mut found, &mut visited_dedup);
         }
-        if let Some(u) = fd.unstructured() {
+        if let Some(u) = fd.unstructured_locals_and_terms() {
             for local in &u.locals.locals {
                 push_foreign_generic_adt_node(&local.ty, llbc, &mut found, &mut visited_dedup);
             }
-            intern_enqueue_generic_calls(llbc, &u, &mut queue, &mut seen);
+            if !u.body.is_empty() {
+                let forward_blocks = forward_reachable_mask_terms(llbc, &u.body);
+                intern_enqueue_generic_calls_terms(
+                    llbc,
+                    &u.body,
+                    &forward_blocks,
+                    &mut queue,
+                    &mut seen,
+                );
+            }
         } else if let Some(locals) = fd.unstructured_locals() {
             for local in &locals.locals {
                 push_foreign_generic_adt_node(&local.ty, llbc, &mut found, &mut visited_dedup);
@@ -15252,6 +15282,68 @@ pub(in crate::front::mir) fn mir_cfg_loop_headers(llbc: &Llbc, body: &Unstructur
 /// A normal successor may be a cleanup block:
 /// `kept_block_normal_successor_is_cleanup` is why `strip_cleanup_blocks`
 /// left those bodies unchanged.
+fn push_forward_successors(term: &TermKind, n: usize, out: &mut Vec<usize>) {
+    let push_unique = |target: u64, out: &mut Vec<usize>| {
+        let target = target as usize;
+        if target < n && !out.contains(&target) {
+            out.push(target);
+        }
+    };
+    match term {
+        TermKind::Goto { target }
+        | TermKind::Call { target, .. }
+        | TermKind::Assert { target, .. }
+        | TermKind::Drop { target, .. } => push_unique(*target, out),
+        TermKind::Switch { targets, .. } => match targets {
+            SwitchTargets::If(a, b) => {
+                push_unique(*a, out);
+                push_unique(*b, out);
+            }
+            SwitchTargets::SwitchInt(_, arms, default) => {
+                for (_, bb) in arms {
+                    push_unique(*bb, out);
+                }
+                push_unique(*default, out);
+            }
+        },
+        TermKind::Return
+        | TermKind::UnwindResume
+        | TermKind::UnwindTerminate
+        | TermKind::Abort(_)
+        | TermKind::Panic { .. }
+        | TermKind::UndefinedBehavior
+        | TermKind::Unknown => {}
+    }
+}
+
+fn forward_reachable_mask_terms(
+    llbc: &Llbc,
+    blocks: &[majit_charon_reader::ullbc::BasicBlockTerminator],
+) -> Vec<bool> {
+    let n = blocks.len();
+    let mut reached = vec![false; n];
+    if n == 0 {
+        return reached;
+    }
+    reached[0] = true;
+    let mut stack = vec![0usize];
+    let mut succs = Vec::new();
+    while let Some(bb) = stack.pop() {
+        let Ok(term) = blocks[bb].term_ref(llbc) else {
+            continue;
+        };
+        succs.clear();
+        push_forward_successors(term, n, &mut succs);
+        for &succ in &succs {
+            if !reached[succ] {
+                reached[succ] = true;
+                stack.push(succ);
+            }
+        }
+    }
+    reached
+}
+
 pub(in crate::front::mir) fn successor_blocks(
     llbc: &Llbc,
     body: &Unstructured,
@@ -15262,6 +15354,11 @@ pub(in crate::front::mir) fn successor_blocks(
     let Ok(term) = body.body()[mir_bb].term_ref(llbc) else {
         return Vec::new();
     };
+    let mut out = Vec::new();
+    if include_panic_default {
+        push_forward_successors(term, n, &mut out);
+        return out;
+    }
     let raw: Vec<u64> = match term {
         TermKind::Goto { target } => vec![*target],
         TermKind::Call { target, .. }
@@ -15272,7 +15369,7 @@ pub(in crate::front::mir) fn successor_blocks(
             SwitchTargets::SwitchInt(_, arms, default) => {
                 let mut targets: Vec<u64> = arms.iter().map(|(_, bb)| *bb).collect();
                 let panic = terminator_is_panic_abort(llbc, body, *default);
-                if include_panic_default || !panic || switch_int_niche_emits_default(llbc, arms) {
+                if !panic || switch_int_niche_emits_default(llbc, arms) {
                     targets.push(*default);
                 }
                 targets
@@ -15286,7 +15383,6 @@ pub(in crate::front::mir) fn successor_blocks(
         | TermKind::UndefinedBehavior
         | TermKind::Unknown => Vec::new(),
     };
-    let mut out = Vec::new();
     for target in raw {
         let target = target as usize;
         if target >= n || out.contains(&target) {

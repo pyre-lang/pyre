@@ -257,12 +257,11 @@ fn build_semantic_program_via_active_frontend(
                     .filter(|paths: &Vec<String>| !paths.is_empty())
             });
         if let Some(paths) = resolved_paths {
-            // The harvest loop parses one artefact at a time and drops it.
-            // The second loop reloads each file after
-            // `register_transparent_scalar_kinds` so cross-crate
-            // `repr(transparent)` scalar returns resolve, and hands it to
-            // the `GraphBodyProvider`, which keeps it and the state its
-            // decls were lowered with.
+            // The harvest loop parses each artefact once, releases its body
+            // cache and clean mmap pages, and retains the `Llbc` values for
+            // `discover_raw_struct_paths` and lowering (resetting `derived`
+            // and `type_flag_memo` before lowering). `GraphBodyProvider` then
+            // keeps each crate and the state its decls were lowered with.
             let use_target_declarations = layout::is_cross_target(
                 &std::env::var("TARGET").unwrap_or_default(),
                 &std::env::var("HOST").unwrap_or_default(),
@@ -318,6 +317,7 @@ fn build_semantic_program_via_active_frontend(
             let mut scope_owning_identities: Vec<String> = Vec::new();
             let mut rooted_value_producers: Vec<String> = Vec::new();
             let mut published_structs: Vec<front::mir::PublishedStructBody> = Vec::new();
+            let mut loaded_llbcs: Vec<majit_charon_reader::Llbc> = Vec::with_capacity(paths.len());
             for p in &paths {
                 let mut llbc = majit_charon_reader::Llbc::load(p)
                     .unwrap_or_else(|e| panic!("Step 4.4 cutover: load {p}: {e}"));
@@ -341,7 +341,10 @@ fn build_semantic_program_via_active_frontend(
                 for (name, fields) in front::llbc_hints::harvest_immutable_fields_from_llbcs(
                     std::slice::from_ref(&llbc),
                 ) {
-                    program_immutable_fields.entry(name).or_insert(fields);
+                    program_immutable_fields
+                        .entry(name.clone())
+                        .or_insert_with(|| fields.clone());
+                    immutable_fields.entry(name).or_insert(fields);
                 }
                 llbc.register_stack_sensitive_fns(stack_sensitive.iter().cloned());
                 llbc.register_stack_depth_neutral_fns(stack_depth_neutral.iter().cloned());
@@ -413,11 +416,6 @@ fn build_semantic_program_via_active_frontend(
                 {
                     hints.entry(k).or_default().extend(v);
                 }
-                for (k, v) in front::llbc_hints::harvest_immutable_fields_from_llbcs(
-                    std::slice::from_ref(&llbc),
-                ) {
-                    immutable_fields.entry(k).or_insert(v);
-                }
                 freeze_classes.extend(front::mir::harvest_freeze_classes_from_llbcs_with_known(
                     std::slice::from_ref(&llbc),
                     &freeze_classes,
@@ -444,7 +442,9 @@ fn build_semantic_program_via_active_frontend(
                 }
                 fnptr_family_inputs.merge(front::mir::collect_fnptr_family_inputs(&llbc));
                 inherited_trait_defaults.extend(front::mir::inherited_dyn_impl_methods(&llbc));
-                drop(llbc);
+                llbc.release_body_cache();
+                llbc.release_clean_mmap_pages();
+                loaded_llbcs.push(llbc);
                 trim_host_allocator();
                 prof.mark(&format!("    harvest {p}"));
             }
@@ -493,11 +493,9 @@ fn build_semantic_program_via_active_frontend(
             rooted_value_producers.dedup();
             published_structs.sort_by(|a, b| a.path.cmp(&b.path));
             published_structs.dedup_by(|a, b| a.path == b.path);
-            for p in &paths {
-                let llbc = majit_charon_reader::Llbc::load(p)
-                    .unwrap_or_else(|e| panic!("Step 4.4 cutover: load {p}: {e}"));
+            for llbc in &loaded_llbcs {
                 raw_structs.extend(front::mir::discover_raw_struct_paths(
-                    &llbc,
+                    llbc,
                     &gc_struct_ids,
                     &immutable_fields,
                     &raw_alloc_flavor_structs,
@@ -505,11 +503,7 @@ fn build_semantic_program_via_active_frontend(
             }
             raw_structs.sort();
             raw_structs.dedup();
-            for (ord, p) in paths.iter().enumerate() {
-                let mut llbc = majit_charon_reader::Llbc::load(p)
-                    .unwrap_or_else(|e| panic!("Step 4.4 cutover: load {p}: {e}"));
-                attach_own_layout_sidecar(&mut llbc, p);
-                llbc.register_rewritten_origportal_fns(rewritten_origportals.iter().cloned());
+            for (ord, (p, mut llbc)) in paths.iter().zip(loaded_llbcs).enumerate() {
                 llbc.set_exception_carrier(static_addrs.error_carrier.carrier_path);
                 front::mir::mark_foreign_scope_owners(&llbc, &scope_owning_identities);
                 front::mir::mark_foreign_rooted_value_producers(&llbc, &rooted_value_producers);
@@ -517,6 +511,10 @@ fn build_semantic_program_via_active_frontend(
                 llbc.register_raw_struct_paths(raw_structs.iter().cloned());
                 llbc.register_raw_alloc_flavor_paths(raw_alloc_flavor_structs.iter().cloned());
                 front::mir::apply_published_structs(&mut llbc, &published_structs);
+                // Clear Loop-1 derived caches and type-flag memos unconditionally
+                // (even when `apply_published_structs` had no rows to apply) so
+                // lowering sees only the post-harvest program-wide state.
+                llbc.reset_derived();
                 // `apply_published_structs` drops `Llbc::derived` through
                 // `type_decls_mut` whenever it has rows to apply. Seed
                 // after that drop and before `collect_*` / lowering. The

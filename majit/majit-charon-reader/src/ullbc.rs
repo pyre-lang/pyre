@@ -853,6 +853,41 @@ impl FunDecl {
         })
     }
 
+    /// The `locals` table and terminator-only basic blocks of the
+    /// `Unstructured` body, skipping all `statements` deserialization. When
+    /// the raw JSON contains no `"Call"` token, skips deserializing `body`
+    /// completely and returns an empty block list.
+    pub fn unstructured_locals_and_terms(&self) -> Option<UnstructuredLocalsAndTerms> {
+        #[derive(Deserialize)]
+        struct LocalsOnly {
+            locals: Locals,
+        }
+        #[derive(Deserialize)]
+        struct ProjLocalsOnly {
+            #[serde(rename = "Unstructured")]
+            unstructured: LocalsOnly,
+        }
+        #[derive(Deserialize)]
+        struct Proj {
+            #[serde(rename = "Unstructured")]
+            unstructured: UnstructuredLocalsAndTerms,
+        }
+        let body = self.body.as_ref()?;
+        body.with_json(|raw| {
+            if memchr::memmem::find(raw.as_bytes(), b"\"Call\"").is_none() {
+                return serde_json::from_str::<ProjLocalsOnly>(raw).ok().map(|p| {
+                    UnstructuredLocalsAndTerms {
+                        locals: p.unstructured.locals,
+                        body: Vec::new(),
+                    }
+                });
+            }
+            serde_json::from_str::<Proj>(raw)
+                .ok()
+                .map(|p| p.unstructured)
+        })
+    }
+
     /// Whether the body is the `Unstructured` variant, the one
     /// [`Self::unstructured`] projects.
     ///
@@ -3522,6 +3557,57 @@ impl BasicBlock {
         self.term_cache
             .get_or_init(|| Box::new(decode_term_kind(&self.terminator.kind, llbc)))
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct BasicBlockTerminatorDe {
+    terminator: Terminator,
+    #[serde(default)]
+    kind: UnwindKind,
+}
+
+/// Minimal basic-block projection for passes that only need control-flow
+/// reachability and terminator kinds (skipping all `statements` parsing).
+#[derive(Debug, Deserialize)]
+#[serde(from = "BasicBlockTerminatorDe")]
+pub struct BasicBlockTerminator {
+    pub terminator: Terminator,
+    pub kind: UnwindKind,
+    pub is_cleanup: bool,
+    term_cache: OnceLock<Box<Result<TermKind, String>>>,
+}
+
+impl From<BasicBlockTerminatorDe> for BasicBlockTerminator {
+    fn from(raw: BasicBlockTerminatorDe) -> Self {
+        let is_cleanup = raw.kind.is_cleanup();
+        BasicBlockTerminator {
+            terminator: raw.terminator,
+            kind: raw.kind,
+            is_cleanup,
+            term_cache: OnceLock::new(),
+        }
+    }
+}
+
+impl BasicBlockTerminator {
+    /// Borrow the cached [`TermKind`] projection for this block terminator.
+    pub fn term_ref(&self, llbc: &crate::Llbc) -> Result<&TermKind, &str> {
+        match &**self
+            .term_cache
+            .get_or_init(|| Box::new(decode_term_kind(&self.terminator.kind, llbc)))
+        {
+            Ok(kind) => Ok(kind),
+            Err(err) => Err(err.as_str()),
+        }
+    }
+}
+
+/// Locals table paired with terminator-only basic blocks (returned by
+/// [`FunDecl::unstructured_locals_and_terms`]).
+#[derive(Debug, Deserialize)]
+pub struct UnstructuredLocalsAndTerms {
+    pub locals: Locals,
+    pub body: Vec<BasicBlockTerminator>,
 }
 
 /// Test oracle: drop cleanup blocks and remap `on_unwind` onto one
@@ -7998,5 +8084,59 @@ mod tests {
         let _ = body.body_mut();
         assert_eq!(body.cached_unique_local_defs(init).len(), 1);
         assert_eq!(calls.get(), 3);
+    }
+
+    #[test]
+    fn unstructured_locals_and_terms_matches_full_and_skips_call_free_body() {
+        let llbc = crate::Llbc::from_slice(
+            br#"{"charon_version":"t","has_errors":false,"translated":{"crate_name":"c","fun_decls":[]}}"#,
+        )
+        .expect("llbc");
+        let call_term = serde_json::json!({
+            "Call": {
+                "call": {
+                    "func": {"Regular": {"kind": {"Fun": 7}, "generics": {}}},
+                    "args": []
+                },
+                "dest": {"kind": {"Local": 0}, "ty": {"Deduplicated": 0}},
+                "target": 1,
+                "on_unwind": 1
+            }
+        });
+        let mut with_call_bb = bb(call_term, false, 0);
+        with_call_bb["statements"] = serde_json::json!([
+            {"kind": {"StorageLive": 0}, "span": span(0)}
+        ]);
+        let with_call = fun_decl_from_blocks(vec![
+            with_call_bb,
+            bb(serde_json::json!("Return"), false, 0),
+        ]);
+        let full = with_call.unstructured().expect("full body");
+        let slim = with_call
+            .unstructured_locals_and_terms()
+            .expect("slim body with call");
+        assert_eq!(slim.locals.arg_count, full.locals.arg_count);
+        assert_eq!(slim.locals.locals.len(), full.locals.locals.len());
+        assert_eq!(slim.body.len(), full.body().len());
+        for (a, b) in slim.body.iter().zip(full.body().iter()) {
+            assert_eq!(a.kind, b.kind);
+            assert_eq!(a.is_cleanup, b.is_cleanup);
+            assert_eq!(a.term_ref(&llbc).is_ok(), b.term_ref(&llbc).is_ok());
+            if let (Ok(ta), Ok(tb)) = (a.term_ref(&llbc), b.term_ref(&llbc)) {
+                assert_eq!(std::mem::discriminant(ta), std::mem::discriminant(tb));
+            }
+        }
+
+        let no_call = fun_decl_from_blocks(vec![bb(serde_json::json!("Return"), false, 0)]);
+        let full_no_call = no_call.unstructured().expect("full no-call body");
+        let slim_no_call = no_call
+            .unstructured_locals_and_terms()
+            .expect("slim body without call");
+        assert_eq!(slim_no_call.locals.arg_count, full_no_call.locals.arg_count);
+        assert_eq!(
+            slim_no_call.locals.locals.len(),
+            full_no_call.locals.locals.len()
+        );
+        assert!(slim_no_call.body.is_empty());
     }
 }

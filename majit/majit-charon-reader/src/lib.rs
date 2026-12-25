@@ -1538,6 +1538,14 @@ impl Llbc {
         self.file.translated.type_decls.iter_mut().flatten()
     }
 
+    /// Drop the translator's derived cache and per-type-id flag memo so a
+    /// harvested `Llbc` can be reused cleanly for the lowering phase without
+    /// reloading the `.ullbc` artefact from disk.
+    pub fn reset_derived(&mut self) {
+        self.derived = std::sync::OnceLock::new();
+        self.type_flag_memo.get_mut().unwrap().clear();
+    }
+
     /// Caches one caller-defined boolean per hash-consed type id.
     /// The single user is the rbigint root-exposure test.
     pub fn type_flag_memo_get(&self, id: u64) -> Option<bool> {
@@ -2777,6 +2785,22 @@ mod tests {
             .expect("body after release");
         assert_eq!(body.body().len(), 1);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn reset_derived_clears_derived_and_type_flag_memo() {
+        let mut llbc = Llbc::from_slice(
+            br#"{"charon_version":"t","has_errors":false,"translated":{"crate_name":"c","fun_decls":[]}}"#,
+        )
+        .expect("from_slice");
+        assert_eq!(*llbc.derived(|| 41u32), 41);
+        llbc.type_flag_memo_set(3, true);
+        assert_eq!(llbc.type_flag_memo_get(3), Some(true));
+
+        llbc.reset_derived();
+
+        assert_eq!(*llbc.derived(|| 99u32), 99);
+        assert_eq!(llbc.type_flag_memo_get(3), None);
     }
 
     #[test]
