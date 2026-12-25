@@ -157,6 +157,10 @@ mod hook_test_owner {
     /// lowlevel string type id, or the GC singleton.
     static HOOK_TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
     static HOOK_TEST_OWNER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    /// Guards taken so far. Bumped after the owner is published and before the
+    /// guarded test installs anything.
+    static HOOK_TEST_GUARDS_TAKEN: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
 
     thread_local! {
         static HOOK_TEST_THREAD_TAG: u8 = const { 0 };
@@ -171,6 +175,24 @@ mod hook_test_owner {
     pub(crate) fn hook_test_effects_visible() -> bool {
         let owner = HOOK_TEST_OWNER.load(std::sync::atomic::Ordering::Acquire);
         owner == 0 || owner == hook_test_thread_tag()
+    }
+
+    /// Read an allocation hook under the owner gate. A guard taken between the
+    /// gate and the read could have installed the hook, so the read counts
+    /// only when no guard was taken in the meantime.
+    pub(crate) fn visible_alloc_hook<F: Copy>(
+        cell: &majit_gc::hook_cell::FnPtrCell<F>,
+    ) -> Option<F> {
+        loop {
+            let taken = HOOK_TEST_GUARDS_TAKEN.load(std::sync::atomic::Ordering::Acquire);
+            if !hook_test_effects_visible() {
+                return None;
+            }
+            let hook = cell.get();
+            if HOOK_TEST_GUARDS_TAKEN.load(std::sync::atomic::Ordering::Acquire) == taken {
+                return hook;
+            }
+        }
     }
 
     pub struct HookTestGuard {
@@ -193,6 +215,7 @@ mod hook_test_owner {
             HOOK_TEST_LOCK.lock()
         });
         HOOK_TEST_OWNER.store(hook_test_thread_tag(), std::sync::atomic::Ordering::Release);
+        HOOK_TEST_GUARDS_TAKEN.fetch_add(1, std::sync::atomic::Ordering::Release);
         HookTestGuard { _lock: lock }
     }
 
@@ -211,6 +234,22 @@ mod hook_test_owner {
 pub(crate) use hook_test_owner::hook_test_effects_visible;
 #[cfg(any(test, feature = "test-hooks"))]
 pub use hook_test_owner::{HookTestGuard, hook_test_guard};
+
+/// Read an allocation hook cell. A build with the test owner gate reads it
+/// through `hook_test_owner::visible_alloc_hook`; any other build is the bare
+/// [`FnPtrCell::get`](majit_gc::hook_cell::FnPtrCell::get).
+#[cfg(any(test, feature = "test-hooks"))]
+macro_rules! read_alloc_hook {
+    ($cell:ident) => {
+        hook_test_owner::visible_alloc_hook(&$cell)
+    };
+}
+#[cfg(not(any(test, feature = "test-hooks")))]
+macro_rules! read_alloc_hook {
+    ($cell:ident) => {
+        $cell.get()
+    };
+}
 
 /// Remove the callback. Subsequent [`try_gc_alloc`] returns `None` until a
 /// new hook is registered.
@@ -251,7 +290,7 @@ pub fn try_gc_alloc(type_id: u32, payload_size: usize) -> Option<GCREF> {
             return Some(obj.0 as GCREF);
         }
     }
-    let f = GC_ALLOC_HOOK.get()?;
+    let f = read_alloc_hook!(GC_ALLOC_HOOK)?;
     assert_gil_held_for_alloc();
     Some(f(type_id, payload_size))
 }
@@ -409,7 +448,7 @@ pub fn try_gc_alloc_with_placement(
             return Some(obj.0 as GCREF);
         }
     }
-    if let Some(f) = GC_ALLOC_WITH_PLACEMENT_HOOK.get() {
+    if let Some(f) = read_alloc_hook!(GC_ALLOC_WITH_PLACEMENT_HOOK) {
         assert_gil_held_for_alloc();
         return Some(unsafe { f(type_id, payload_size, needs_write_barrier as *mut bool) });
     }
@@ -448,7 +487,7 @@ pub fn try_gc_alloc_stable(type_id: u32, payload_size: usize) -> Option<GCREF> {
     if !hook_test_effects_visible() {
         return None;
     }
-    let f = GC_ALLOC_STABLE_HOOK.get()?;
+    let f = read_alloc_hook!(GC_ALLOC_STABLE_HOOK)?;
     assert_gil_held_for_alloc();
     Some(f(type_id, payload_size))
 }
@@ -486,7 +525,7 @@ pub fn try_gc_alloc_stable_raw(type_id: u32, payload_size: usize) -> GCREF {
     if !hook_test_effects_visible() {
         return core::ptr::null_mut();
     }
-    if GC_ALLOC_STABLE_HOOK.get().is_some() {
+    if read_alloc_hook!(GC_ALLOC_STABLE_HOOK).is_some() {
         assert_gil_held_for_alloc();
     }
     let obj = GcAllocOutcome::from_hook(try_gc_alloc_stable(type_id, payload_size))
@@ -540,7 +579,7 @@ pub fn try_gc_alloc_young_nonmoving_raw(type_id: u32, payload_size: usize) -> GC
     if !hook_test_effects_visible() {
         return core::ptr::null_mut();
     }
-    let Some(hook) = GC_ALLOC_YOUNG_NONMOVING_HOOK.get() else {
+    let Some(hook) = read_alloc_hook!(GC_ALLOC_YOUNG_NONMOVING_HOOK) else {
         return try_gc_alloc_stable_raw(type_id, payload_size);
     };
     assert_gil_held_for_alloc();
@@ -584,7 +623,7 @@ pub fn try_gc_alloc_young_nonmoving_no_collect_raw(type_id: u32, payload_size: u
     if !hook_test_effects_visible() {
         return core::ptr::null_mut();
     }
-    let Some(hook) = GC_ALLOC_YOUNG_NONMOVING_NO_COLLECT_HOOK.get() else {
+    let Some(hook) = read_alloc_hook!(GC_ALLOC_YOUNG_NONMOVING_NO_COLLECT_HOOK) else {
         return try_gc_alloc_stable_raw(type_id, payload_size);
     };
     assert_gil_held_for_alloc();
@@ -604,7 +643,7 @@ pub fn try_gc_alloc_young_nonmoving_no_collect(type_id: u32, payload_size: usize
     if !hook_test_effects_visible() {
         return None;
     }
-    let Some(hook) = GC_ALLOC_YOUNG_NONMOVING_NO_COLLECT_HOOK.get() else {
+    let Some(hook) = read_alloc_hook!(GC_ALLOC_YOUNG_NONMOVING_NO_COLLECT_HOOK) else {
         return try_gc_alloc_stable(type_id, payload_size);
     };
     assert_gil_held_for_alloc();
@@ -644,7 +683,7 @@ pub fn try_gc_alloc_nursery_raw(type_id: u32, payload_size: usize) -> GCREF {
     if !hook_test_effects_visible() {
         return core::ptr::null_mut();
     }
-    if GC_ALLOC_HOOK.get().is_some() {
+    if read_alloc_hook!(GC_ALLOC_HOOK).is_some() {
         assert_gil_held_for_alloc();
     }
     let obj = GcAllocOutcome::from_hook(try_gc_alloc(type_id, payload_size))
@@ -707,7 +746,7 @@ pub fn try_gc_alloc_collecting(type_id: u32, payload_size: usize) -> Option<GCRE
             return Some(obj.0 as GCREF);
         }
     }
-    let collecting = GC_ALLOC_COLLECTING_HOOK.get()?;
+    let collecting = read_alloc_hook!(GC_ALLOC_COLLECTING_HOOK)?;
     assert_gil_held_for_alloc();
     Some(collecting(type_id, payload_size))
 }
@@ -728,7 +767,7 @@ pub fn try_gc_alloc_collecting_raw(type_id: u32, payload_size: usize) -> GCREF {
     if !hook_test_effects_visible() {
         return core::ptr::null_mut();
     }
-    if GC_ALLOC_COLLECTING_HOOK.get().is_some() {
+    if read_alloc_hook!(GC_ALLOC_COLLECTING_HOOK).is_some() {
         assert_gil_held_for_alloc();
     }
     let obj = GcAllocOutcome::from_hook(try_gc_alloc_collecting(type_id, payload_size))
@@ -1745,6 +1784,37 @@ mod tests {
         assert_eq!(call.payload_size, 24);
         clear_gc_alloc_hook();
         assert!(try_gc_alloc(1, 8).is_none());
+    }
+
+    /// A hook installed under [`hook_test_guard`] is never read by another
+    /// thread, also when the guard is taken while that thread is inside an
+    /// allocation entry point.
+    #[test]
+    fn guarded_hook_is_never_read_by_another_thread() {
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let leaked = std::thread::scope(|scope| {
+            let readers: Vec<_> = (0..2)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut leaked = 0usize;
+                        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                            leaked += usize::from(try_gc_alloc(1, 8).is_some());
+                        }
+                        leaked
+                    })
+                })
+                .collect();
+            for _ in 0..100_000 {
+                let _hook_lock = hook_test_guard();
+                register_gc_alloc_hook(null_hook);
+            }
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            readers
+                .into_iter()
+                .map(|reader| reader.join().expect("reader thread"))
+                .sum::<usize>()
+        });
+        assert_eq!(leaked, 0, "another thread read a guarded hook");
     }
 
     #[test]
