@@ -364,6 +364,99 @@ fn object_keyed_empty_storage_stores_its_callbacks() {
     }
 }
 
+/// Every object-keyed table holds the same callback pair, so the annotator
+/// sees one function per field. The table is a native struct whose two words
+/// compiled code reads, so the assembled `get_empty_storage` still stores both.
+///
+/// The pipeline takes its LLBC set from the environment, so it runs in a child.
+#[test]
+#[ignore = "runs the helper pipeline over two LLBC artifacts"]
+fn object_keyed_empty_storage_jitcode_stores_a_single_callback_pair() {
+    use majit_translate::jitcode::ConstIRelocKind;
+    use majit_translate::{AnalyzeConfig, CallPath, GraphTransformConfig, PipelineConfig};
+
+    const LLBC_ENV: &str = "MAJIT_MIR_FRONTEND_LLBC";
+    if std::env::var_os(LLBC_ENV).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "rdict_len_field::object_keyed_empty_storage_jitcode_stores_a_single_callback_pair",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(
+                LLBC_ENV,
+                std::env::join_paths([common::RLIB_LLBC, OBJECT_LLBC]).expect("LLBC path list"),
+            )
+            .output()
+            .expect("run the pipeline");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "the pipeline run failed:\n{stdout}{}",
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return;
+    }
+
+    let check = || {
+        let roots = [
+            ["dictmultiobject", "ObjectDictStrategy", "get_empty_storage"],
+            ["setobject", "ObjectSetStrategy", "get_empty_storage"],
+        ]
+        .map(|segments| CallPath::from_segments(segments.map(str::to_string)));
+        let config = AnalyzeConfig {
+            pipeline: PipelineConfig {
+                transform: GraphTransformConfig::default(),
+                jit_drivers: vec![],
+                helper_graphs: vec![],
+                register_trait_families: vec![],
+                builtin_graphs: vec![],
+            },
+        };
+        let result = majit_translate::analyze_helper_pipeline_with_modules(
+            &[
+                "rordereddict",
+                "dictmultiobject",
+                "setobject",
+                "dict_callbacks",
+            ],
+            &roots,
+            &config,
+            &[],
+            &[],
+            HostStaticAddrs::default(),
+        );
+        let mut stores = 0;
+        for (path, jitcode) in result.jitcodes_by_path.iter() {
+            if path.last_segment() != Some("get_empty_storage") {
+                continue;
+            }
+            stores += 1;
+            let relocs = &jitcode.body().reloc_consts_i;
+            for callback in ["space_eq_w", "space_hash_w"] {
+                assert!(
+                    relocs.iter().any(|reloc| matches!(
+                        &reloc.kind,
+                        ConstIRelocKind::FnAddr { path, .. }
+                            if path.rsplit("::").next() == Some(callback)
+                    )),
+                    "{} stores no {callback}: {relocs:?}\n{}",
+                    path.segments.join("::"),
+                    jitcode.dump(),
+                );
+            }
+        }
+        assert_eq!(stores, roots.len());
+    };
+    std::thread::Builder::new()
+        .stack_size(1 << 30)
+        .spawn(check)
+        .expect("spawn the pipeline thread")
+        .join()
+        .expect("the pipeline thread");
+}
+
 /// `jit_raw_memcopy` takes signed words. `copy_nonoverlapping` between two
 /// items blocks computes `items[0]` as an unsigned address, which has to be
 /// converted like a cast pointer: a second caller with the other signedness

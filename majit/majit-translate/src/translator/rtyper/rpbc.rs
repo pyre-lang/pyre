@@ -20,7 +20,7 @@ use std::rc::Rc;
 
 use crate::annotator::argument::ArgumentsForTranslation;
 use crate::annotator::bookkeeper::{Bookkeeper, PositionKey};
-use crate::annotator::description::{CallFamily, CallTableRow, DescEntry, DescKey};
+use crate::annotator::description::{CallFamily, CallTableRow, DescEntry, DescKey, FunctionDesc};
 use crate::annotator::model::{AnnotatorError, DescKind, SomeObjectTrait, SomePBC, SomeValue};
 use crate::call::CallControl;
 use crate::flowspace::argument::CallShape;
@@ -1987,6 +1987,165 @@ impl Repr for FunctionRepr {
         hop: &crate::translator::rtyper::rtyper::HighLevelOp,
     ) -> crate::translator::rtyper::rmodel::RTypeResult {
         self.call(hop)
+    }
+}
+
+/// The repr of a struct field that Rust declares as a `fn` pointer and that
+/// holds one known function.
+///
+/// The field is a word of the native struct, typed by the declaration the way
+/// an `lltype.Ptr(FuncType)` struct field is. Storing the function there is
+/// `llhelper(F, f)` (annlowlevel.py): the function's address typed as `F`,
+/// whether or not an annotated graph calls it.
+#[derive(Debug)]
+pub struct FnPtrFieldRepr {
+    rtyper: std::rc::Weak<RPythonTyper>,
+    state: ReprState,
+    lltype: LowLevelType,
+}
+
+impl FnPtrFieldRepr {
+    pub fn new(rtyper: &Rc<RPythonTyper>, ptrtype: LLPtr) -> Self {
+        FnPtrFieldRepr {
+            rtyper: Rc::downgrade(rtyper),
+            state: ReprState::new(),
+            lltype: LowLevelType::Ptr(Box::new(ptrtype)),
+        }
+    }
+}
+
+/// `FunctionRepr.get_unique_llfn` (rpbc.py): the only graph of `funcdesc`,
+/// checked against the signature `functype` as
+/// `LLHelperEntry.compute_result_annotation` (annlowlevel.py) checks it.
+///
+/// A function no annotated graph calls has no specialization yet; its source
+/// body is the graph.
+fn graph_of_declared_signature(
+    rtyper: &Rc<RPythonTyper>,
+    funcdesc: &FunctionDesc,
+    functype: &FuncType,
+) -> Result<Rc<PyGraph>, TyperError> {
+    let mut graphs = funcdesc.getgraphs().into_iter();
+    let graph = match graphs.next() {
+        Some(graph) => graph,
+        None => funcdesc.source_template().ok_or_else(|| {
+            TyperError::message(format!("cannot pass {}: it has no graph", funcdesc.name))
+        })?,
+    };
+    if graphs.any(|other| !Rc::ptr_eq(&other, &graph)) {
+        return Err(TyperError::message(format!(
+            "cannot pass a specialized function here: {}",
+            funcdesc.name
+        )));
+    }
+    if !graph_has_signature(rtyper, &graph, functype)? {
+        return Err(TyperError::message(format!(
+            "cannot pass {} here: its graph has not the signature {functype:?}",
+            funcdesc.name
+        )));
+    }
+    Ok(graph)
+}
+
+/// Whether the arguments and the result of `graph` have the register kinds of
+/// `functype`. A variable that is not annotated yet is not checked: the
+/// declaration types it.
+fn graph_has_signature(
+    rtyper: &Rc<RPythonTyper>,
+    graph: &Rc<PyGraph>,
+    functype: &FuncType,
+) -> Result<bool, TyperError> {
+    let (args, result) = {
+        let graph = graph.graph.borrow();
+        (graph.getargs(), graph.getreturnvar())
+    };
+    if args.len() != functype.args.len() {
+        return Ok(false);
+    }
+    let has_kind = |v: &Hlvalue, declared: &LowLevelType| -> Result<bool, TyperError> {
+        let Hlvalue::Variable(var) = v else {
+            return Ok(true);
+        };
+        let concrete = match var.concretetype() {
+            Some(concrete) => concrete,
+            None if var.annotation.borrow().is_some() => {
+                rtyper.bindingrepr(v)?.lowleveltype().clone()
+            }
+            None => return Ok(true),
+        };
+        let kind = |ty| crate::model::try_getkind(ty, true, true, true).ok();
+        Ok(kind(&concrete) == kind(declared))
+    };
+    for (v, declared) in args.iter().zip(&functype.args) {
+        if !has_kind(v, declared)? {
+            return Ok(false);
+        }
+    }
+    has_kind(&result, &functype.result)
+}
+
+impl Repr for FnPtrFieldRepr {
+    fn lowleveltype(&self) -> &LowLevelType {
+        &self.lltype
+    }
+
+    fn state(&self) -> &ReprState {
+        &self.state
+    }
+
+    fn class_name(&self) -> &'static str {
+        "FnPtrFieldRepr"
+    }
+
+    fn repr_class_id(&self) -> super::pairtype::ReprClassId {
+        super::pairtype::ReprClassId::PtrRepr
+    }
+
+    fn convert_desc(&self, desc: &DescEntry) -> Result<Constant, TyperError> {
+        let LowLevelType::Ptr(ptrtype) = &self.lltype else {
+            unreachable!("FnPtrFieldRepr is built from a Ptr");
+        };
+        let PtrTarget::Func(functype) = &ptrtype.TO else {
+            return Err(TyperError::message(format!(
+                "FnPtrFieldRepr.convert_desc: {:?} is not a function pointer",
+                self.lltype
+            )));
+        };
+        let funcdesc = desc
+            .as_function()
+            .ok_or_else(|| TyperError::message(format!("FnPtrFieldRepr.convert_desc: {desc:?}")))?;
+        let rtyper = self.rtyper.upgrade().ok_or_else(|| {
+            TyperError::message("FnPtrFieldRepr.convert_desc: rtyper weak reference dropped")
+        })?;
+        let graph = graph_of_declared_signature(&rtyper, &funcdesc.borrow(), functype)?;
+        let llfn = crate::translator::rtyper::lltypesystem::lltype::functionptr_for_graph_with_type(
+            &graph.graph,
+            functype.clone(),
+        );
+        crate::translator::rtyper::rmodel::inputconst_from_lltype(
+            &self.lltype,
+            &ConstValue::LLPtr(Box::new(llfn)),
+        )
+    }
+
+    fn convert_const(&self, value: &ConstValue) -> Result<Constant, TyperError> {
+        let ConstValue::HostObject(pyobj) = value else {
+            return Err(TyperError::message(format!(
+                "FnPtrFieldRepr.convert_const: {value:?} is not a function"
+            )));
+        };
+        let annotator = self
+            .rtyper
+            .upgrade()
+            .and_then(|rtyper| rtyper.annotator.upgrade())
+            .ok_or_else(|| {
+                TyperError::message("FnPtrFieldRepr.convert_const: annotator reference dropped")
+            })?;
+        let desc = annotator
+            .bookkeeper
+            .getdesc(pyobj)
+            .map_err(|e| TyperError::message(e.to_string()))?;
+        self.convert_desc(&desc)
     }
 }
 
@@ -10741,6 +10900,78 @@ mod pbc_repr_tests {
                 .contains("cannot pass a function with various call shapes"),
             "unexpected: {err}"
         );
+    }
+
+    /// A function-pointer field takes the graph of its declared signature. Two
+    /// specializations with that signature are ambiguous, and one with
+    /// another signature is not the field's function.
+    #[test]
+    fn fn_ptr_field_repr_takes_only_the_unique_graph_of_the_declared_signature() {
+        use crate::annotator::description::GraphCacheKey;
+        use crate::flowspace::model::Hlvalue;
+
+        let (ann, rtyper) = initialized_rtyper();
+        let field = |args: Vec<LowLevelType>, result: LowLevelType| {
+            FnPtrFieldRepr::new(
+                &rtyper,
+                LLPtr {
+                    TO: PtrTarget::Func(FuncType {
+                        args,
+                        result,
+                        _id: Default::default(),
+                    }),
+                },
+            )
+        };
+        let declared = || field(vec![LowLevelType::Signed], LowLevelType::Void);
+        let function = |graphs: &[(i64, &Rc<PyGraph>)]| {
+            let fd = FunctionDesc::new(
+                ann.bookkeeper.clone(),
+                None,
+                "f",
+                Signature::new(vec!["x".to_string()], None, None),
+                None,
+                None,
+            );
+            for (key, graph) in graphs {
+                fd.cache
+                    .borrow_mut()
+                    .insert(GraphCacheKey::Int(*key), (*graph).clone());
+            }
+            DescEntry::function(Rc::new(StdRefCell::new(fd)))
+        };
+        // `make_pygraph` types its graph `fn(Signed) -> Void`.
+        let signed = super::tests::make_pygraph("f_signed");
+        let float = super::tests::make_pygraph("f_float");
+        if let Hlvalue::Variable(arg) = &float.graph.borrow().getargs()[0] {
+            arg.set_concretetype(Some(LowLevelType::Float));
+        }
+
+        let one = function(&[(0, &signed), (1, &signed)]);
+        let llfn = declared().convert_desc(&one).expect("one graph");
+        assert!(const_points_at_graph(&Hlvalue::Constant(llfn), &signed));
+
+        let specialized = declared()
+            .convert_desc(&function(&[(0, &float), (1, &signed)]))
+            .unwrap_err();
+        assert!(
+            specialized
+                .to_string()
+                .contains("cannot pass a specialized function here"),
+            "unexpected: {specialized}"
+        );
+
+        for mismatch in [
+            field(vec![LowLevelType::Float], LowLevelType::Void),
+            field(vec![LowLevelType::Signed], LowLevelType::Signed),
+            field(vec![LowLevelType::Signed; 2], LowLevelType::Void),
+        ] {
+            let err = mismatch.convert_desc(&one).unwrap_err();
+            assert!(
+                err.to_string().contains("has not the signature"),
+                "unexpected: {err}"
+            );
+        }
     }
 
     #[test]

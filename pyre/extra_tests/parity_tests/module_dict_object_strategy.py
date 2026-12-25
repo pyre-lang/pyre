@@ -98,4 +98,20 @@ for label, target, key, present, expected in (
     assert target[key] is default, label
     assert len(target) >= 2, label
 
+
+# A table created inside a compiled loop holds its key callbacks, so the
+# stores that follow in the same iteration can hash and compare.
+def build_in_a_hot_loop(n):
+    total = 0
+    for i in range(n):
+        d = {None: i, "?": i}
+        s = set()
+        s.add((1,))
+        s.add("a")
+        total += len(d) + len(s) + d[None] - d["?"]
+    return total
+
+
+assert build_in_a_hot_loop(5000) == 20000
+
 print("OK")
