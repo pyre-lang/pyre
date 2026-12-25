@@ -103,10 +103,58 @@ def one_tuple_class():
         assert type(pair) is expected and pair.__class__ is expected
 
 
+class Saver:
+    """A pair built for a call argument is looked up by its type there."""
+
+    def __init__(self):
+        self.memo = {}
+
+    def save(self, obj):
+        if self.memo.get(id(obj)) is not None:
+            return
+        t = type(obj)
+        f = self.dispatch.get(t)
+        assert f is not None, (t, t is type(obj))
+        f(self, obj)
+
+    def save_reduce(self, func, args, obj=None):
+        self.save(func)
+        self.save(args)
+
+    def save_bytes(self, obj):
+        if not obj:
+            self.save_reduce(bytes, (), obj=obj)
+        else:
+            self.save_reduce(len, (str(obj, "latin1"), "latin1"), obj=obj)
+
+    def save_tuple(self, obj):
+        for item in obj:
+            self.save(item)
+
+    def save_atom(self, obj):
+        pass
+
+    dispatch = {
+        bytes: save_bytes,
+        tuple: save_tuple,
+        str: save_atom,
+        type: save_atom,
+        type(len): save_atom,
+    }
+
+
+def pair_type_dispatch():
+    for _ in range(N):
+        for s in (b"", b"xyz", b"xyz" * 100):
+            Saver().save((s, s))
+            Saver().save((bytes(s), (s, "x")))
+
+
 produced_pairs()
 index_guards()
 other_consumers()
 one_tuple_class()
+pair_type_dispatch()
 for _ in range(N):
     identity()
 print("OK")

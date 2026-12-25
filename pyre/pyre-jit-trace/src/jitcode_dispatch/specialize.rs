@@ -15502,9 +15502,19 @@ pub(crate) struct HelperEntry {
     level: Option<HelperLevel>,
     /// [`FbwWalkMode::native_arguments`] of the walk.
     native_arguments: Option<std::rc::Rc<pyre_interpreter::argument::Arguments>>,
+    /// Where a decline of this walk cuts the trace, when that is before the
+    /// walk's own start (`FbwWalkMode::subwalk_floor`).
+    rewind_floor: Option<majit_metainterp::recorder::TracePosition>,
 }
 
 impl HelperEntry {
+    /// The caller's decline cuts to `floor`, so arrays it recorded after
+    /// `floor` for this helper go away with the cut.
+    pub(crate) fn rewinding_to(mut self, floor: majit_metainterp::recorder::TracePosition) -> Self {
+        self.rewind_floor = Some(floor);
+        self
+    }
+
     /// A numbered section: `capture_resumedata` records this helper as
     /// its own `MIFrame` after the caller paused past the call
     /// (`pyjitpl.py` `perform_call` / `newframe`).
@@ -15546,6 +15556,7 @@ impl HelperEntry {
             ret,
             level: None,
             native_arguments: None,
+            rewind_floor: None,
         }
     }
 
@@ -15608,6 +15619,7 @@ pub(crate) fn orthodox_helper_nested_entry<Sym: WalkSym>(
         ret,
         level,
         native_arguments: None,
+        rewind_floor: None,
     })
 }
 
@@ -15941,7 +15953,7 @@ fn run_orthodox_helper_subwalk_pinned<Sym: WalkSym>(
         );
     }
     ctx.fbw_mode.inline_subwalk = true;
-    ctx.fbw_mode.subwalk_floor = Some(walk_start);
+    ctx.fbw_mode.subwalk_floor = Some(nested_entry.rewind_floor.unwrap_or(walk_start));
     ctx.fbw_mode.helper_return = nested_entry.ret;
     ctx.fbw_mode.call_entry_helper_chain |= result_use == HelperResultUse::TakenBack;
     if nested_entry.native_arguments.is_some() {
