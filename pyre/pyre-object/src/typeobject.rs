@@ -235,7 +235,8 @@ pub struct W_TypeObject {
     /// from an extension's `PyTypeObject` is a `W_PyCTypeObject`: its mirror
     /// owns the interpreter object and is therefore an O-link, for which
     /// `rawrefcount.from_obj` deliberately has no identity-table entry.
-    pub cpy_ref: *mut u8,
+    /// A raw C pointer (rffi `VOIDP`), not a GC reference.
+    pub cpy_ref: *mut core::ffi::c_void,
     /// Class name (`typeobject.py W_TypeObject.name`) — rstr `STR`.
     pub name: *mut crate::unicodeobject::UnicodeValueStorage,
     /// App-level `__name__` object.  CPython preserves this object's identity
@@ -2103,7 +2104,7 @@ pub unsafe fn is_type(obj: PyObjectRef) -> bool {
 ///
 /// # Safety
 /// `obj` must be null or a valid type object.
-pub unsafe fn w_type_get_cpy_ref(obj: PyObjectRef) -> *mut u8 {
+pub unsafe fn w_type_get_cpy_ref(obj: PyObjectRef) -> *mut core::ffi::c_void {
     if obj.is_null() {
         return std::ptr::null_mut();
     }
@@ -2114,7 +2115,7 @@ pub unsafe fn w_type_get_cpy_ref(obj: PyObjectRef) -> *mut u8 {
 ///
 /// # Safety
 /// `obj` must be a valid type object and `raw` its live C mirror.
-pub unsafe fn w_type_set_cpy_ref(obj: PyObjectRef, raw: *mut u8) {
+pub unsafe fn w_type_set_cpy_ref(obj: PyObjectRef, raw: *mut core::ffi::c_void) {
     unsafe { (*(obj as *mut W_TypeObject)).cpy_ref = raw };
 }
 

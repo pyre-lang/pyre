@@ -555,6 +555,13 @@ pub(crate) fn lower_std_primitive_op(
                 if !function_leaf_is(target, "new") {
                     return payload_field_read(operand, name, owner, result_ty.clone());
                 }
+                // `Cell<T>` is `repr(transparent)` over `UnsafeCell<T>`, itself
+                // `repr(transparent)` over `T`: the cell word is the payload
+                // whatever bank the `UnsafeCell` field reads as, the Opaque
+                // arm's verdict below.
+                if banks_agree && is_std_cell_new_target(target, dest_path) {
+                    return same_as(operand, result_ty.clone());
+                }
                 return op_kind;
             }
             if !function_leaf_is(target, "new")
@@ -1305,6 +1312,33 @@ mod tests {
                 "Opaque Cell::new is the payload word, got {lowered:?} for {segs:?}"
             );
         }
+    }
+
+    /// A layout-present `Cell<bool>` lists `value: UnsafeCell<bool>`, a field
+    /// that does not read as the payload's bank. `Cell::new` is still the
+    /// payload word.
+    #[test]
+    fn layout_cell_new_is_identity_when_banks_agree() {
+        let v = dummy_var();
+        let lowered = lower_std_primitive_op(
+            call(
+                path(&["cell", "Cell", "new"]),
+                vec![v.clone()],
+                ValueType::Bool,
+            ),
+            None,
+            Some("core::cell::Cell"),
+            None,
+            None,
+            true,
+            true,
+            Some(&[("value".into(), ValueType::Ref(None))]),
+            false,
+        );
+        assert!(
+            matches!(&lowered, OpKind::UnaryOp { op, .. } if op == "same_as"),
+            "layout-present Cell::new is the payload word, got {lowered:?}"
+        );
     }
 
     #[test]

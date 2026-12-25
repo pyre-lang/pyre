@@ -402,3 +402,52 @@ fn object_keyed_empty_storage_stores_its_callbacks() {
         }
     }
 }
+
+/// `jit_raw_memcopy` takes signed words. `copy_nonoverlapping` between two
+/// items blocks computes `items[0]` as an unsigned address, which has to be
+/// converted like a cast pointer: a second caller with the other signedness
+/// would be a `UnionError` on the helper's inputs.
+#[test]
+fn items_block_copy_passes_signed_addresses() {
+    let llbc = object_llbc();
+    let context = &LowerContext::new(llbc);
+    let fd = llbc
+        .iter_local_fns()
+        .find(|fd| {
+            fd.item_meta
+                .name_path_str()
+                .ends_with("object_array::grow_instance_items_block")
+        })
+        .expect("grow_instance_items_block present in the shipped LLBC");
+    let graph = lower_fun_decl(context, fd).expect("lower grow_instance_items_block");
+    let ops: Vec<_> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .collect();
+    let leaf_and_args = |kind: &OpKind| match kind {
+        OpKind::Call {
+            target: CallTarget::FunctionPath { segments, .. },
+            args,
+            ..
+        } => Some((segments.last().cloned().unwrap_or_default(), args.clone())),
+        _ => None,
+    };
+    let copies: Vec<_> = ops
+        .iter()
+        .filter_map(|op| leaf_and_args(&op.kind))
+        .filter(|(leaf, _)| leaf == "jit_raw_memcopy")
+        .collect();
+    assert_eq!(copies.len(), 1, "one block copy; ops={ops:?}");
+    for arg in &copies[0].1[..2] {
+        let addr = arg.as_variable().expect("a computed address");
+        let producer = ops
+            .iter()
+            .find(|op| op.result.as_ref() == Some(addr))
+            .and_then(|op| leaf_and_args(&op.kind));
+        assert!(
+            producer.as_ref().is_some_and(|(leaf, _)| leaf == "intmask"),
+            "the address must be a signed word; producer={producer:?}"
+        );
+    }
+}

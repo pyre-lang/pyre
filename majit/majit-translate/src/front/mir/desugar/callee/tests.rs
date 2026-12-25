@@ -1,8 +1,8 @@
 use super::{
     FnPtrFamily, collect_fnptr_family_inputs, discover_fnptr_field_families, fn_ptr_family_for,
-    fnptr_stored_field_target, fnptr_struct_field_target, operand_place,
-    operand_reads_family_field, profilefunc_graphs_for_call, publish_fnptr_field_families_across,
-    resolve_fnptr_field_families,
+    fnptr_stored_field_target, fnptr_struct_field_target, operand_is_fnptrcell_hook_read,
+    operand_place, operand_reads_family_field, profilefunc_graphs_for_call,
+    publish_fnptr_field_families_across, resolve_fnptr_field_families,
 };
 
 use majit_charon_reader::Llbc;
@@ -6737,4 +6737,109 @@ fn declared_fnptr_result_call_converts_its_instance_argument() {
     };
     assert_eq!(converted_args("call_installed"), [true]);
     assert_eq!(converted_args("call_param"), [false]);
+}
+
+/// A call operand is the `global_hook!` pointer only when the cell read is
+/// the local's one definition. A second store may leave a source-level
+/// function there, which `FunctionsPBCRepr` calls differently.
+#[test]
+fn fnptrcell_hook_read_follows_long_and_copied_origins() {
+    let cell_ty = adt_node(0);
+    let cell_ref = json!({"Ref": [null, cell_ty, "Shared"]});
+    let fn_ty = fnptr_ty();
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![json!({
+            "def_id": 0,
+            "item_meta": item_meta_json(&["majit_gc", "hook_cell", "FnPtrCell"], "", true),
+            "kind": "Opaque"
+        })],
+        vec![json!({
+            "def_id": 0,
+            "item_meta": item_meta_json(&["majit_gc", "hook_cell", "FnPtrCell", "get"], "", true),
+            "signature": {"is_unsafe": false, "inputs": [cell_ref.clone()], "output": fn_ty.clone()},
+            "body": "Opaque"
+        })],
+    );
+    // Local 2 is the cell read; each later local is `step` of the one before.
+    let is_hook_read = |links: u64, step: &dyn Fn(serde_json::Value) -> serde_json::Value| {
+        let last = 2 + links;
+        let mut locals = vec![local_ty(0, &unit_ty()), local_ty(1, &cell_ref)];
+        locals.extend((2..=last).map(|i| local_ty(i, &fn_ty)));
+        let stores = (3..=last)
+            .map(|i| assign_local(i, &fn_ty, step(copy_local(i - 1, &fn_ty))))
+            .collect();
+        let body: Unstructured = serde_json::from_value(json!({
+            "span": span_json(),
+            "locals": {"arg_count": 1, "locals": locals},
+            "body": [
+                bb(vec![], call_term(0, vec![move_local(1, &cell_ref)], typed_local(2, &fn_ty), 1, 2)),
+                bb(stores, json!("Return")),
+                bb(vec![], json!("Return"))
+            ]
+        }))
+        .expect("hook body");
+        let operand: Operand = serde_json::from_value(copy_local(last, &fn_ty)).expect("operand");
+        operand_is_fnptrcell_hook_read(&llbc, &body, &operand)
+    };
+    let copy = |operand| json!({"Use": [operand, "No"]});
+    let cast = |operand| json!({"Cast": ["Transmute", operand, fn_ty.clone()]});
+    assert!(is_hook_read(1, &copy), "one copy of the read");
+    assert!(is_hook_read(40, &copy), "a long chain of copies");
+    assert!(is_hook_read(40, &cast), "a long chain of casts");
+}
+
+#[test]
+fn fnptrcell_hook_read_requires_the_read_to_be_the_only_definition() {
+    let cell_ty = adt_node(0);
+    let cell_ref = json!({"Ref": [null, cell_ty, "Shared"]});
+    let fn_ty = fnptr_ty();
+    let bool_ty = json!({"Scalar": "Bool"});
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![json!({
+            "def_id": 0,
+            "item_meta": item_meta_json(&["majit_gc", "hook_cell", "FnPtrCell"], "", true),
+            "kind": "Opaque"
+        })],
+        vec![json!({
+            "def_id": 0,
+            "item_meta": item_meta_json(&["majit_gc", "hook_cell", "FnPtrCell", "get"], "", true),
+            "signature": {"is_unsafe": false, "inputs": [cell_ref.clone()], "output": fn_ty.clone()},
+            "body": "Opaque"
+        })],
+    );
+    let is_hook_read = |stores: Vec<serde_json::Value>| {
+        let body: Unstructured = serde_json::from_value(json!({
+            "span": span_json(),
+            "locals": {"arg_count": 3, "locals": [
+                local_ty(0, &unit_ty()),
+                local_ty(1, &cell_ref),
+                local_ty(2, &bool_ty),
+                local_ty(3, &fn_ty),
+                local_ty(4, &fn_ty)
+            ]},
+            "body": [
+                bb(vec![], call_term(0, vec![move_local(1, &cell_ref)], typed_local(4, &fn_ty), 1, 3)),
+                bb(vec![], json!({"Switch": {
+                    "discr": copy_local(2, &bool_ty),
+                    "targets": {"If": [2, 3]}
+                }})),
+                bb(stores, json!({"Goto": {"target": 3}})),
+                bb(vec![], json!("Return"))
+            ]
+        }))
+        .expect("hook body");
+        let operand: Operand = serde_json::from_value(copy_local(4, &fn_ty)).expect("operand");
+        operand_is_fnptrcell_hook_read(&llbc, &body, &operand)
+    };
+    assert!(is_hook_read(vec![]), "the cell read is the only definition");
+    assert!(
+        !is_hook_read(vec![assign_local(
+            4,
+            &fn_ty,
+            json!({"Use": [copy_local(3, &fn_ty), "No"]})
+        )]),
+        "a parameter may also reach the call"
+    );
 }

@@ -3803,6 +3803,21 @@ impl<'a> Lowering<'a> {
             .or_else(|| {
                 let ty = ty?;
                 raw_ptr_one_word_item_kind(ty, self.llbc)?;
+                // `<[T]>::as_ptr` of a `&[T]` pair is the pair's data word,
+                // already the int-kind item address `lower_pair_call` hands
+                // the slice helpers. `rbuiltin.py rtype_cast_ptr_to_int`
+                // takes only a `Ptr`, so that word does not take the cast a
+                // pointer word takes.
+                if local.is_some_and(|base| {
+                    base_traces_to_items_block_accessor_matching(
+                        self.body,
+                        base,
+                        self.llbc,
+                        regular_call_is_core_slice_as_ptr,
+                    )
+                }) {
+                    return Some(value);
+                }
                 let from = self.value_type_of(ty);
                 Some(self.retype_word(mir_bb, value, &from, &ValueType::Unsigned))
             })
@@ -3818,9 +3833,11 @@ impl<'a> Lowering<'a> {
         local: Option<usize>,
         ty: Option<&TyRef>,
     ) -> Option<Variable> {
+        // Every operand of the helper is a signed word, the form the casts
+        // below produce.
         if let Some(addr) = self.copy_nonoverlapping_items_block_addr(mir_bb, value.clone(), local)
         {
-            return Some(addr);
+            return Some(self.retype_word(mir_bb, addr, &ValueType::Unsigned, &ValueType::Int));
         }
         let from = ty.map(|ty| self.value_type_of(ty));
         if matches!(from, Some(ValueType::Int | ValueType::Unsigned)) {

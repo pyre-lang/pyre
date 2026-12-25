@@ -9185,13 +9185,16 @@ fn path_startblock_is_annotated(
     flowspace_startblock_is_annotated(call_registry, &pygraph.graph)
 }
 
+/// Drive class of the round whose blocked verdict is final.
+const LAST_DRIVE: &str = "last";
+
 /// What one [`phase_a_try_drive`] left behind.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PhaseADrive {
     /// Recorded as a subject or as a skip, or nothing to drive.
     Settled,
-    /// An entry root whose annotation is blocked; not recorded yet.
-    BlockedRoot,
+    /// A subject whose annotation is blocked; not recorded yet.
+    Blocked,
 }
 
 fn phase_a_try_drive(
@@ -9216,7 +9219,7 @@ fn phase_a_try_drive(
     }
     let session_at_entry = SubjectSessionSnapshot::capture(call_registry);
     // `annrpython.py RPythonAnnotator.complete` judges `blocked_blocks` once,
-    // after every pending block has flowed. An entry root is driven before
+    // after every pending block has flowed. A subject can be driven before
     // the graphs that supply the attributes it reads, so its first blocked
     // verdict is not final: the side tables of its lift go back to
     // `LazyRegularCtx::tables` and the caller drives it again after every
@@ -9241,7 +9244,7 @@ fn phase_a_try_drive(
         } else {
             let seed =
                 take_or_lift_regular(path, &legacy, call_registry, function_graphs, lazy_regular)?;
-            if drive_class == "root" {
+            if drive_class != LAST_DRIVE {
                 *retry_seed.borrow_mut() = Some(match &seed {
                     RegularSeed::Cached(lifted) => Some(RegularLiftTables {
                         value_to_var: lifted.value_to_var.clone(),
@@ -9301,7 +9304,7 @@ fn phase_a_try_drive(
                 match retry_seed.into_inner() {
                     Some(tables) if is_blocked_annotation_reason(&reason) => {
                         if rtyper_verbose_enabled() {
-                            eprintln!("[PREPASS blocked root] driven again later: {path}");
+                            eprintln!("[PREPASS blocked] driven again later: {path}");
                         }
                         if let Some(tables) = tables {
                             lazy_regular
@@ -9310,7 +9313,7 @@ fn phase_a_try_drive(
                                 .insert(path.clone(), tables);
                             lazy_regular.lifted.borrow_mut().insert(path.clone());
                         }
-                        verdict = PhaseADrive::BlockedRoot;
+                        verdict = PhaseADrive::Blocked;
                     }
                     _ => record_phase_a_skip(
                         call_registry,
@@ -10646,6 +10649,42 @@ fn consider_builtin_wrapper_call_site(
     FunctionDesc::consider_call_site(&descs, &args, &s_result, None)
 }
 
+/// Drive every blocked subject once more; the ones left are still blocked.
+fn drive_blocked_subjects(
+    blocked: &mut Vec<&crate::parse::CallPath>,
+    call_registry: &CallRegistry,
+    function_graphs: &crate::codewriter::call::GraphStore,
+    seeded_access_direct: &mut HashMap<crate::parse::CallPath, FlowspaceAdapterOutput>,
+    lazy_regular: &LazyRegularCtx,
+    fresh_regular: &mut HashSet<crate::parse::CallPath>,
+    determinism_trace: bool,
+    drive_index: &mut usize,
+    drive_class: &str,
+) {
+    blocked.retain(|path| {
+        if phase_a_subject_recorded(call_registry, path) {
+            return false;
+        }
+        let drive = phase_a_try_drive(
+            path,
+            call_registry,
+            function_graphs,
+            seeded_access_direct,
+            lazy_regular,
+            fresh_regular,
+            determinism_trace,
+            *drive_index,
+            drive_class,
+            false,
+        );
+        *drive_index += 1;
+        drive == PhaseADrive::Blocked
+    });
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        drain_session_pending(call_registry)
+    }));
+}
+
 fn run_two_phase_prepass_inner(
     call_registry: &CallRegistry,
     candidate_graphs: &HashSet<crate::parse::CallPath>,
@@ -10752,7 +10791,7 @@ fn run_two_phase_prepass_inner(
     let mut drive_index = 0usize;
 
     // ── Phase A — entry roots first (`annrpython.py` `build_types`) ──
-    let mut blocked_roots: Vec<&crate::parse::CallPath> = Vec::new();
+    let mut blocked: Vec<&crate::parse::CallPath> = Vec::new();
     for path in paths.iter() {
         if !root_set.contains(*path) {
             continue;
@@ -10787,8 +10826,8 @@ fn run_two_phase_prepass_inner(
             drive_class,
             false,
         );
-        if drive == PhaseADrive::BlockedRoot {
-            blocked_roots.push(*path);
+        if drive == PhaseADrive::Blocked {
+            blocked.push(*path);
         }
         drive_index += 1;
     }
@@ -10816,7 +10855,7 @@ fn run_two_phase_prepass_inner(
         );
         if annotated {
             n_callees += 1;
-            phase_a_try_drive(
+            let drive = phase_a_try_drive(
                 path,
                 call_registry,
                 function_graphs,
@@ -10828,8 +10867,11 @@ fn run_two_phase_prepass_inner(
                 "callee",
                 false,
             );
+            if drive == PhaseADrive::Blocked && !blocked.contains(path) {
+                blocked.push(*path);
+            }
             drive_index += 1;
-        } else if !blocked_roots.contains(path) {
+        } else if !blocked.contains(path) {
             leftover_paths.push(*path);
         }
     }
@@ -10874,6 +10916,9 @@ fn run_two_phase_prepass_inner(
     // a poison wrapper is not two-hop walked on every leftover batch.
     let mut leftover_poison_memo: Vec<Option<bool>> = vec![None; leftover_paths.len()];
     let mut n_batches = 0usize;
+    // Cleared by a retry round that settles nothing: the subjects still
+    // blocked then wait for the final rounds.
+    let mut retry_blocked_callers = true;
     loop {
         let mut remaining: Vec<usize> = Vec::new();
         let mut annotated_now: Vec<usize> = Vec::new();
@@ -10907,8 +10952,9 @@ fn run_two_phase_prepass_inner(
             // (`annrpython.py` `build_types`).
         }
         for i in annotated_now {
+            leftover_driven[i] = true;
             n_callees += 1;
-            phase_a_try_drive(
+            let drive = phase_a_try_drive(
                 leftover_paths[i],
                 call_registry,
                 function_graphs,
@@ -10920,6 +10966,9 @@ fn run_two_phase_prepass_inner(
                 "callee",
                 false,
             );
+            if drive == PhaseADrive::Blocked {
+                blocked.push(leftover_paths[i]);
+            }
             drive_index += 1;
         }
         if remaining.is_empty() {
@@ -10929,11 +10978,43 @@ fn run_two_phase_prepass_inner(
         for &i in &remaining {
             is_remaining[i] = true;
         }
-        let mut batch: Vec<usize> = remaining
-            .iter()
-            .copied()
-            .filter(|&i| incoming[i].iter().all(|&caller| !is_remaining[caller]))
-            .collect();
+        let caller_first = |is_waiting: &[bool]| -> Vec<usize> {
+            remaining
+                .iter()
+                .copied()
+                .filter(|&i| incoming[i].iter().all(|&caller| !is_waiting[caller]))
+                .collect()
+        };
+        let mut batch = Vec::new();
+        if retry_blocked_callers {
+            // A blocked caller has not supplied the cells of its callees yet.
+            // Hold those callees back, and drive the blocked callers again
+            // before one of them takes a declared seed.
+            let mut is_waiting = is_remaining.clone();
+            for (i, path) in leftover_paths.iter().enumerate() {
+                is_waiting[i] |= blocked.iter().any(|held| std::ptr::eq(*held, *path));
+            }
+            batch = caller_first(&is_waiting);
+            if batch.is_empty() && !blocked.is_empty() {
+                let before = blocked.len();
+                drive_blocked_subjects(
+                    &mut blocked,
+                    call_registry,
+                    function_graphs,
+                    &mut seeded_access_direct,
+                    &lazy_regular,
+                    &mut fresh_regular,
+                    determinism_trace,
+                    &mut drive_index,
+                    "blocked",
+                );
+                retry_blocked_callers = blocked.len() < before;
+                continue;
+            }
+        }
+        if batch.is_empty() {
+            batch = caller_first(&is_remaining);
+        }
         if batch.is_empty() {
             batch.push(remaining[0]);
         }
@@ -10941,7 +11022,7 @@ fn run_two_phase_prepass_inner(
         for i in batch {
             leftover_driven[i] = true;
             n_leftovers += 1;
-            phase_a_try_drive(
+            let drive = phase_a_try_drive(
                 leftover_paths[i],
                 call_registry,
                 function_graphs,
@@ -10953,6 +11034,9 @@ fn run_two_phase_prepass_inner(
                 "leftover",
                 false,
             );
+            if drive == PhaseADrive::Blocked {
+                blocked.push(leftover_paths[i]);
+            }
             drive_index += 1;
         }
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -10960,38 +11044,28 @@ fn run_two_phase_prepass_inner(
         }));
     }
 
-    // `annrpython.py RPythonAnnotator.complete`: the blocked roots are judged
-    // once nothing else is pending. A round that settles one may store the
-    // attribute another waits for; the round that settles none is the verdict.
-    let mut drive_class = "root";
-    while !blocked_roots.is_empty() {
-        let before = blocked_roots.len();
-        blocked_roots.retain(|path| {
-            if phase_a_subject_recorded(call_registry, path) {
-                return false;
-            }
-            let drive = phase_a_try_drive(
-                path,
-                call_registry,
-                function_graphs,
-                &mut seeded_access_direct,
-                &lazy_regular,
-                &mut fresh_regular,
-                determinism_trace,
-                drive_index,
-                drive_class,
-                false,
-            );
-            drive_index += 1;
-            drive == PhaseADrive::BlockedRoot
-        });
-        if blocked_roots.len() == before {
-            drive_class = "blocked root";
+    // `annrpython.py RPythonAnnotator.complete`: the blocked subjects are
+    // judged once nothing else is pending. A round that settles one may store
+    // the attribute another waits for; the round that settles none is the
+    // verdict.
+    let mut drive_class = "blocked";
+    while !blocked.is_empty() {
+        let before = blocked.len();
+        drive_blocked_subjects(
+            &mut blocked,
+            call_registry,
+            function_graphs,
+            &mut seeded_access_direct,
+            &lazy_regular,
+            &mut fresh_regular,
+            determinism_trace,
+            &mut drive_index,
+            drive_class,
+        );
+        if blocked.len() == before {
+            drive_class = LAST_DRIVE;
         }
     }
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        drain_session_pending(call_registry)
-    }));
 
     let occupied_key_fallbacks = fresh_regular.len();
     eprintln!(
@@ -16057,13 +16131,14 @@ mod tests {
     }
 
     /// `annrpython.py RPythonAnnotator.complete` raises for `blocked_blocks`
-    /// only after every pending block has flowed: a root that reads an
+    /// only after every pending block has flowed: a subject that reads an
     /// attribute annotates once a later graph has stored it, and still skips
-    /// when nothing stores it.
+    /// when nothing stores it. That holds for an entry root and for a graph
+    /// no root reaches.
     #[test]
-    fn root_blocked_on_a_later_attribute_store_is_driven_again() {
+    fn subject_blocked_on_a_later_attribute_store_is_driven_again() {
         let _lock = anchor_lock();
-        for with_writer in [true, false] {
+        for (is_root, with_writer) in [(true, true), (true, false), (false, true), (false, false)] {
             let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
             let registry = Rc::new(CallRegistry::new(ann.bookkeeper.clone()));
             let reader = crate::parse::CallPath::from_segments(["owner", "a_reader"]);
@@ -16158,13 +16233,17 @@ mod tests {
                 &[],
                 &[],
                 &[],
-                &[reader.clone()],
+                if is_root {
+                    std::slice::from_ref(&reader)
+                } else {
+                    &[]
+                },
             );
             let tp = registry.two_phase();
             assert_eq!(
                 tp.subjects.contains_key(&reader),
                 with_writer,
-                "skips: {:?}",
+                "is_root={is_root} skips: {:?}",
                 tp.annotate_skipped
             );
             assert_eq!(
@@ -16172,7 +16251,7 @@ mod tests {
                     .get(&reader)
                     .is_some_and(|reason| is_blocked_annotation_reason(reason)),
                 !with_writer,
-                "skips: {:?}",
+                "is_root={is_root} skips: {:?}",
                 tp.annotate_skipped
             );
         }

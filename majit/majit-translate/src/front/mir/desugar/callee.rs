@@ -2508,6 +2508,87 @@ fn fn_returns_harvested_fnptr_field(llbc: &Llbc, fd: &FunDecl) -> bool {
     fnptr_struct_field_target(llbc, &body, &returned).is_some()
 }
 
+/// `FnPtrCell::get` (`hook_cell::FnPtrCell::get`). Keyed on the receiver
+/// ADT path and the method leaf, never on the static's name.
+pub(in crate::front::mir) fn regular_call_is_fnptrcell_get(llbc: &Llbc, reg: &RegularCall) -> bool {
+    let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
+        return false;
+    };
+    let Some(fd) = llbc.fn_by_id(*id) else {
+        return false;
+    };
+    if fd.item_meta.name_path_str().rsplit("::").next() != Some("get") {
+        return false;
+    }
+    fd.signature
+        .inputs
+        .first()
+        .is_some_and(|t| tyref_is_fnptrcell(t, llbc))
+}
+
+/// Whether a `CallFunc::Dynamic` operand is the `Some` payload of a
+/// `FnPtrCell::get` read, the function pointer a `global_hook!` cell
+/// holds. The installer stores a low-level function pointer, the
+/// `annlowlevel.llhelper(FUNCPTR, f)` value an RPython helper keeps in a
+/// prebuilt slot, so the read is `SomePtr(Ptr(FuncType))` and the call
+/// is `SomePtr.call` (`lltype.py`), whose arguments are low-level. A fn
+/// pointer of PBC origin (a reified fn item, a parameter) is not one:
+/// `FunctionsPBCRepr` calls it with the source-level annotations.
+pub(in crate::front::mir) fn operand_is_fnptrcell_hook_read(
+    llbc: &Llbc,
+    body: &Unstructured,
+    operand: &Operand,
+) -> bool {
+    let mut cur = operand.clone();
+    let mut seen = Vec::new();
+    loop {
+        let Some(path) = operand_place(&cur).and_then(local_place_path) else {
+            return false;
+        };
+        if seen.contains(&path) {
+            return false;
+        }
+        let (local, is_whole) = (path.0, path.1.is_empty());
+        seen.push(path);
+        if is_whole {
+            // A local with another definition may hold a source-level
+            // function instead of the cell's pointer.
+            let produced_by_get = peel_copies(llbc, body, local as usize)
+                .and_then(|root| defining_call_ref(llbc, body, root))
+                .is_some_and(|call| {
+                    matches!(
+                        &call.func,
+                        CallFunc::Regular(reg) if regular_call_is_fnptrcell_get(llbc, reg)
+                    )
+                });
+            if produced_by_get {
+                return true;
+            }
+        }
+        match step_fnptr_origin(llbc, body, &cur) {
+            Some(next) => cur = next,
+            None => return false,
+        }
+    }
+}
+
+/// The base local of `place` and its projections, outermost first. `None`
+/// for a place that is not rooted at a local.
+fn local_place_path(place: &Place) -> Option<(u64, Vec<String>)> {
+    let mut projections = Vec::new();
+    let mut place = place;
+    loop {
+        match &place.kind {
+            PlaceKind::Local(local) => return Some((*local, projections)),
+            PlaceKind::Projection(base, elem) => {
+                projections.push(format!("{elem:?}"));
+                place = base;
+            }
+            _ => return None,
+        }
+    }
+}
+
 /// Classify a `CallFunc::Dynamic` operand that resolves to a bare
 /// function pointer.  `None` means the operand is not a plain fn pointer
 /// (a `dyn` fat pointer), or is one this side declines to name a family
@@ -5376,7 +5457,7 @@ pub(in crate::front::mir) fn peel_copies(
     body: &Unstructured,
     mut local: usize,
 ) -> Option<usize> {
-    for _ in 0..32 {
+    for _ in 0..body.locals.locals.len() {
         let Some(Rvalue::Use(op, _)) = defining_assign(llbc, body, local) else {
             return Some(local);
         };
@@ -6759,6 +6840,23 @@ pub(in crate::front::mir) fn regular_call_is_typed_items_block_accessor(
     llbc.fn_by_id(*id).is_some_and(|fd| {
         let name = fd.item_meta.name_path_str();
         is_typed_items_block_base_accessor(&name) || is_typed_array_base_adapter(&name)
+    })
+}
+
+/// `<[T]>::as_ptr` / `as_mut_ptr`: the data word of a slice pair.
+pub(in crate::front::mir) fn regular_call_is_core_slice_as_ptr(
+    reg: &RegularCall,
+    llbc: &Llbc,
+) -> bool {
+    let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
+        return false;
+    };
+    llbc.fn_by_id(*id).is_some_and(|fd| {
+        let name = fd.item_meta.name_path_str();
+        matches!(
+            core_slice_inherent_leaf(&name),
+            Some("as_ptr" | "as_mut_ptr")
+        )
     })
 }
 

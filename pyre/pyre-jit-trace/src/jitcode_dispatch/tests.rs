@@ -4252,6 +4252,16 @@ fn fresh_object_only_residual_paths_match_the_named_leaves() {
     ));
 }
 
+#[test]
+fn str_malloc_residual_is_published() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    let path = super::residual_call::STR_MALLOC_PATH;
+    assert!(
+        crate::runtime_fnaddr_patch::runtime_fnaddr_by_path(path).is_some(),
+        "{path} must be published: its result is stamped as this trace's allocation"
+    );
+}
+
 /// CALL-entry replay re-runs from the outermost helper, so a `new*`
 /// OpRef is fresh only when its recorder `_index` is at least the
 /// level's `entry_trace_index`. An inputarg or a Const is never that.

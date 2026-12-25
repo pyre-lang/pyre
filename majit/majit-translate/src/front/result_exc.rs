@@ -21547,6 +21547,199 @@ fn remint_call_as_payload(
     payload
 }
 
+/// A `SomePtr.call` (`lltype.py`) whose Result-of-carrier dest has a
+/// class-backed Ok payload. The call returns the low-level pointer
+/// (`ll_to_annotation(FUNC.RESULT)`); the normal edge converts it with
+/// `cast_base_ptr_to_instance` (`annlowlevel.py`
+/// `CastBasePtrToInstanceEntry`).
+#[derive(Clone, Debug)]
+pub(crate) struct LowLevelPayloadRecast {
+    /// The Result shell the call writes before `remint_call_as_payload`.
+    pub result: Variable,
+    /// The Ok payload class.
+    pub root: String,
+}
+
+/// A [`LowLevelPayloadRecast`] keyed by its producing call. The result
+/// Variable does not survive the rewrite: `remint_call_as_payload` gives
+/// the call `r.copy()`, a new identity with no link back to `r`. Nor do
+/// the operands: a payload phi of an earlier call renames them
+/// (`remap_var_uses_in_block`). What survives is the call's place. The
+/// raising op never leaves its block (`split_ops_after_raising` moves only
+/// the ops after it), and the rewrite removes or inserts only identity,
+/// recast, cast and plumbing ops, never another call with the same target.
+/// So the block plus the call's rank among the calls in that block with
+/// its target names exactly that call.
+pub(crate) struct PendingPayloadRecast {
+    block: usize,
+    rank: usize,
+    target: CallSiteTarget,
+    root: String,
+}
+
+/// The part of a call the exception-link rewrite leaves unchanged.
+#[derive(PartialEq)]
+enum CallSiteTarget {
+    Direct(CallTarget),
+    Indirect,
+}
+
+fn call_site_target(kind: &OpKind) -> Option<CallSiteTarget> {
+    match kind {
+        OpKind::Call { target, .. } => Some(CallSiteTarget::Direct(target.clone())),
+        OpKind::IndirectCall { .. } => Some(CallSiteTarget::Indirect),
+        _ => None,
+    }
+}
+
+/// Indices of the calls in `block` with this target, in block order.
+fn calls_with_target<'g>(
+    graph: &'g FunctionGraph,
+    block: usize,
+    target: &'g CallSiteTarget,
+) -> impl Iterator<Item = usize> + 'g {
+    graph.blocks[block]
+        .operations
+        .iter()
+        .enumerate()
+        .filter(move |(_, op)| call_site_target(&op.kind).as_ref() == Some(target))
+        .map(|(index, _)| index)
+}
+
+/// Key each recast by its call before the exception-link rewrite.
+pub(crate) fn locate_payload_recasts(
+    graph: &FunctionGraph,
+    sites: &[LowLevelPayloadRecast],
+) -> Vec<PendingPayloadRecast> {
+    sites
+        .iter()
+        .filter_map(|site| {
+            let block = producer_block_index(graph, &site.result)?;
+            let ops = &graph.blocks[block].operations;
+            let index = ops
+                .iter()
+                .position(|op| op.result.as_ref() == Some(&site.result))?;
+            let target = call_site_target(&ops[index].kind)?;
+            let rank = calls_with_target(graph, block, &target)
+                .position(|i| i == index)
+                .expect("the call has its own target");
+            Some(PendingPayloadRecast {
+                block,
+                rank,
+                target,
+                root: site.root.clone(),
+            })
+        })
+        .collect()
+}
+
+/// Emit each payload's `cast_base_ptr_to_instance` after the exception
+/// link rewrite: the cast of that call's own pointer
+/// (`annlowlevel.py` `CastBasePtrToInstanceEntry.specialize_call`). A
+/// raising call stays the block's last op, so the cast sits on a fresh
+/// block on the normal link (`unsimplify.py` `insert_empty_block`);
+/// otherwise it follows the call in place. A call that is no longer at its
+/// place is an error: its payload would stay an unconverted pointer.
+pub(crate) fn apply_payload_recasts(
+    graph: &mut FunctionGraph,
+    pending: &[PendingPayloadRecast],
+) -> Result<(), String> {
+    for site in pending {
+        let a = site.block;
+        let index = calls_with_target(graph, a, &site.target)
+            .nth(site.rank)
+            .ok_or_else(|| {
+                format!(
+                    "{}: the call whose payload is cast to {} left block {a}",
+                    graph.name, site.root
+                )
+            })?;
+        let Some(payload) = graph.blocks[a].operations[index].result.clone() else {
+            continue;
+        };
+        let raising_last = index + 1 == graph.blocks[a].operations.len()
+            && matches!(graph.blocks[a].exitswitch, Some(ExitSwitch::LastException));
+        if !raising_last {
+            let narrowed = graph.alloc_value_var();
+            copy_concretetype(&payload, &narrowed);
+            let remap = |var: &Variable| {
+                if var == &payload {
+                    narrowed.clone()
+                } else {
+                    var.clone()
+                }
+            };
+            let block = &mut graph.blocks[a];
+            for op in &mut block.operations[index + 1..] {
+                op.kind = crate::inline::remap_op_kind(&op.kind, &remap);
+            }
+            for link in &mut block.exits {
+                for arg in &mut link.args {
+                    if matches!(arg, LinkArg::Value(v) if v == &payload) {
+                        *arg = LinkArg::Value(narrowed.clone());
+                    }
+                }
+            }
+            block.operations.insert(
+                index + 1,
+                SpaceOperation {
+                    result: Some(narrowed.clone()),
+                    kind: crate::model::cast_instance_call(site.root.clone(), payload.clone()),
+                },
+            );
+            continue;
+        }
+        let link = graph.blocks[a].exits[0].clone();
+        if !link
+            .args
+            .iter()
+            .any(|arg| arg.as_variable() == Some(&payload))
+        {
+            continue;
+        }
+        let mut pass: Vec<Variable> = Vec::new();
+        for value in link.args.iter().filter_map(LinkArg::as_variable) {
+            if !pass.contains(value) {
+                pass.push(value.clone());
+            }
+        }
+        let (new_id, new_inputs) = graph.create_block_with_arg_vars(pass.len());
+        for (input, src) in new_inputs.iter().zip(pass.iter()) {
+            copy_concretetype(src, input);
+        }
+        graph.blocks[a].exits[0] = Link::new_mixed(
+            pass.iter().cloned().map(LinkArg::Value).collect(),
+            new_id,
+            link.exitcase.clone(),
+        )
+        .with_prevblock(BlockId(a));
+        let payload_in = new_inputs[pass
+            .iter()
+            .position(|v| v == &payload)
+            .expect("payload passed")]
+        .clone();
+        let narrowed = graph.alloc_value_var();
+        copy_concretetype(&payload_in, &narrowed);
+        graph.blocks[new_id.0].operations.push(SpaceOperation {
+            result: Some(narrowed.clone()),
+            kind: crate::model::cast_instance_call(site.root.clone(), payload_in),
+        });
+        let exit_args: Vec<LinkArg> = link
+            .args
+            .iter()
+            .map(|arg| match arg {
+                LinkArg::Const(c) => LinkArg::Const(c.clone()),
+                LinkArg::Value(value) if value == &payload => LinkArg::Value(narrowed.clone()),
+                LinkArg::Value(value) => LinkArg::Value(
+                    new_inputs[pass.iter().position(|v| v == value).expect("value passed")].clone(),
+                ),
+            })
+            .collect();
+        graph.set_goto_mixed(new_id, link.target, exit_args);
+    }
+    Ok(())
+}
+
 fn pending_result_vars(results: &[ResultExcCall]) -> Vec<Variable> {
     results.iter().map(|call| call.result.clone()).collect()
 }
@@ -27332,6 +27525,218 @@ mod exception_tail_cleanup_tests {
 mod tail_forward_close_recast_tests {
     use super::*;
 
+    /// `SomePtr.call` returns the low-level pointer: after the tail
+    /// forward the normal link carries it through a fresh block holding
+    /// `cast_base_ptr_to_instance`, and the raising call stays last.
+    #[test]
+    fn a_lowlevel_call_payload_is_recast_on_the_normal_link() {
+        let mut graph = FunctionGraph::new("hook_tail");
+        let start = graph.startblock;
+        let funcptr = graph.alloc_value_var();
+        let r = graph
+            .push_op_var(
+                start,
+                OpKind::Call {
+                    target: CallTarget::function_path(["__dyn_call"]),
+                    args: crate::model::call_args(vec![funcptr.clone()]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .expect("call result");
+        graph.set_goto(start, graph.returnblock, vec![r.clone()]);
+        let recasts = locate_payload_recasts(
+            &graph,
+            &[LowLevelPayloadRecast {
+                result: r.clone(),
+                root: "pyobject::PyObject".into(),
+            }],
+        );
+        let outcome = rewire_one_call_site(
+            &mut graph,
+            &r,
+            "",
+            &ValueType::Ref(Some("pyobject::PyObject".into())),
+            None,
+            None,
+            true,
+            true,
+            &[ResultExcCall::new(
+                r.clone(),
+                None,
+                ValueType::Ref(Some("pyobject::PyObject".into())),
+            )],
+            crate::ErrorCarrierSpec::default(),
+            &mut [],
+            &mut Vec::new(),
+        )
+        .expect("tail-forward rewires");
+        assert!(matches!(outcome, SiteOutcome::TailForward));
+        apply_payload_recasts(&mut graph, &recasts).expect("the call keeps its place");
+        let a = &graph.blocks[start.0];
+        assert!(matches!(a.exitswitch, Some(ExitSwitch::LastException)));
+        let last = a.operations.last().expect("raising call remains");
+        assert!(matches!(&last.kind, OpKind::Call { .. }));
+        let b = a.exits[0].target;
+        assert_ne!(b, graph.returnblock, "the normal link is split");
+        let cast = &graph.blocks[b.0].operations;
+        assert_eq!(cast.len(), 1);
+        assert_eq!(
+            crate::model::cast_instance_root(&cast[0].kind),
+            Some("pyobject::PyObject")
+        );
+        let narrowed = cast[0].result.clone().expect("cast result");
+        let exit = &graph.blocks[b.0].exits[0];
+        assert_eq!(exit.target, graph.returnblock);
+        assert_eq!(exit.args, vec![LinkArg::Value(narrowed)]);
+    }
+
+    /// A payload phi of an earlier call renames the hook call's operand
+    /// between the two steps; the recast still finds its call.
+    #[test]
+    fn a_payload_recast_survives_an_operand_rename() {
+        let mut graph = FunctionGraph::new("hook_renamed_operand");
+        let start = graph.startblock;
+        let funcptr = graph.alloc_value_var();
+        let arg = graph.alloc_value_var();
+        let r = graph
+            .push_op_var(
+                start,
+                OpKind::Call {
+                    target: CallTarget::function_path(["__dyn_call"]),
+                    args: crate::model::call_args(vec![funcptr, arg.clone()]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .expect("call result");
+        graph.set_goto(start, graph.returnblock, vec![r.clone()]);
+        let recasts = locate_payload_recasts(
+            &graph,
+            &[LowLevelPayloadRecast {
+                result: r.clone(),
+                root: "pyobject::PyObject".into(),
+            }],
+        );
+        let phi = graph.alloc_value_var();
+        remap_var_uses_in_block(&mut graph, start, &arg, &phi);
+        apply_payload_recasts(&mut graph, &recasts).expect("the call keeps its place");
+        let [_, cast] = graph.blocks[start.0].operations.as_slice() else {
+            panic!("the call and its cast");
+        };
+        assert_eq!(
+            crate::model::cast_instance_root(&cast.kind),
+            Some("pyobject::PyObject")
+        );
+        assert_eq!(op_operand_vars(&cast.kind), vec![r]);
+    }
+
+    /// A pending recast whose call is gone is reported, not skipped.
+    #[test]
+    fn a_payload_recast_without_its_call_is_an_error() {
+        let mut graph = FunctionGraph::new("hook_gone");
+        let start = graph.startblock;
+        let funcptr = graph.alloc_value_var();
+        let r = graph
+            .push_op_var(
+                start,
+                OpKind::Call {
+                    target: CallTarget::function_path(["__dyn_call"]),
+                    args: crate::model::call_args(vec![funcptr]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .expect("call result");
+        let recasts = locate_payload_recasts(
+            &graph,
+            &[LowLevelPayloadRecast {
+                result: r,
+                root: "pyobject::PyObject".into(),
+            }],
+        );
+        graph.blocks[start.0].operations.clear();
+        assert!(apply_payload_recasts(&mut graph, &recasts).is_err());
+    }
+
+    /// Two calls with the same operands in one block: the recast keys on
+    /// the call's place, so only the second call's payload is cast.
+    #[test]
+    fn a_payload_recast_attaches_to_its_own_call_among_identical_calls() {
+        let mut graph = FunctionGraph::new("hook_twice");
+        let start = graph.startblock;
+        let funcptr = graph.alloc_value_var();
+        let dyn_call = |funcptr: &Variable| OpKind::Call {
+            target: CallTarget::function_path(["__dyn_call"]),
+            args: crate::model::call_args(vec![funcptr.clone()]),
+            result_ty: ValueType::Ref(None),
+        };
+        let first = graph
+            .push_op_var(start, dyn_call(&funcptr), true)
+            .expect("first call result");
+        let r = graph
+            .push_op_var(start, dyn_call(&funcptr), true)
+            .expect("second call result");
+        graph.set_goto(start, graph.returnblock, vec![r.clone()]);
+        let recasts = locate_payload_recasts(
+            &graph,
+            &[LowLevelPayloadRecast {
+                result: r.clone(),
+                root: "pyobject::PyObject".into(),
+            }],
+        );
+        let payload_ty = ValueType::Ref(Some("pyobject::PyObject".into()));
+        rewire_one_call_site(
+            &mut graph,
+            &r,
+            "",
+            &payload_ty,
+            None,
+            None,
+            true,
+            true,
+            &[ResultExcCall::new(r.clone(), None, payload_ty.clone())],
+            crate::ErrorCarrierSpec::default(),
+            &mut [],
+            &mut Vec::new(),
+        )
+        .expect("tail-forward rewires");
+        apply_payload_recasts(&mut graph, &recasts).expect("the call keeps its place");
+        let a = &graph.blocks[start.0];
+        assert_eq!(a.operations.len(), 2);
+        assert_eq!(
+            a.operations[0].result.as_ref(),
+            Some(&first),
+            "the first call keeps its result"
+        );
+        let payload = a.operations[1].result.clone().expect("second call result");
+        let normal = &a.exits[0];
+        let pos = normal
+            .args
+            .iter()
+            .position(|arg| arg.as_variable() == Some(&payload))
+            .expect("the normal link carries the second payload");
+        assert!(
+            !normal
+                .args
+                .iter()
+                .any(|arg| arg.as_variable() == Some(&first)),
+            "the first call's result is not on the link"
+        );
+        let b = &graph.blocks[normal.target.0];
+        let [cast] = b.operations.as_slice() else {
+            panic!("one cast in the split block, got {:?}", b.operations);
+        };
+        assert_eq!(
+            crate::model::cast_instance_root(&cast.kind),
+            Some("pyobject::PyObject")
+        );
+        let OpKind::Call { args, .. } = &cast.kind else {
+            panic!("cast is a call");
+        };
+        assert_eq!(args[0].as_variable(), Some(&b.inputargs[pos]));
+    }
+
     /// `tyref_to_value_type` paints split-eligible Result as
     /// `Ref(Some(root))`, so `lower_call` recasts the call result
     /// (`result_narrow_root`). The recast is identity (`cast_pointer`);
@@ -32950,6 +33355,47 @@ mod result_unwrap_or_tests {
         assert!(
             payload_defined,
             "normal link carries the reminted call result"
+        );
+    }
+
+    /// The fusion remints the call's result; a recast keyed before it still
+    /// casts the payload on the normal link, and the default is not cast.
+    #[test]
+    fn a_payload_recast_survives_carrier_unwrap_or_fusion() {
+        let (mut graph, site, r, default) = carrier_unwrap_or_two_block();
+        let recasts = locate_payload_recasts(
+            &graph,
+            &[LowLevelPayloadRecast {
+                result: r.clone(),
+                root: "pyobject::PyObject".into(),
+            }],
+        );
+        assert_eq!(recasts.len(), 1);
+        assert_eq!(
+            rewire_carrier_combinator_sites(&mut graph, &[site], &mut []),
+            1
+        );
+        assert_eq!(
+            producer_block_index(&graph, &r),
+            None,
+            "the fusion removed the Result variable"
+        );
+        apply_payload_recasts(&mut graph, &recasts).expect("the call keeps its place");
+        assert_link_args_defined(&graph);
+        let (normal, exc) = last_exception_pair(&graph, graph.startblock.0);
+        assert_eq!(exc.args, vec![LinkArg::Value(default)]);
+        let split = &graph.blocks[normal.target.0];
+        let [cast] = split.operations.as_slice() else {
+            panic!("one cast on the normal link, got {:?}", split.operations);
+        };
+        assert_eq!(
+            crate::model::cast_instance_root(&cast.kind),
+            Some("pyobject::PyObject")
+        );
+        assert_eq!(split.exits[0].target, exc.target, "both arms still join");
+        assert_eq!(
+            split.exits[0].args,
+            vec![LinkArg::Value(cast.result.clone().expect("cast result"))]
         );
     }
 

@@ -1328,6 +1328,12 @@ impl ClassRepr {
     /// callers go through [`Self::getvtable`] instead of calling this
     /// directly.
     pub fn init_vtable(self: &Arc<Self>) -> Result<(), TyperError> {
+        // `_convert_link` asks a just-created class repr for its vtable, ahead
+        // of `call_all_setups`. Resolve `vtable_type` first, the way
+        // `fill_vtable_root` sets up the instance repr it reads.
+        if self.state().get() == crate::translator::rtyper::rmodel::setupstate::NotInitialized {
+            self.setup()?;
+        }
         // upstream: `self.vtable = malloc(self.vtable_type, immortal=True)`.
         let vtable_lltype = match self.vtable_type.clone() {
             LowLevelType::ForwardReference(fwd) => fwd.resolved().ok_or_else(|| {
@@ -7635,6 +7641,41 @@ pub(crate) mod tests {
         let max = vtable.getattr("subclassrange_max").unwrap();
         assert_eq!(min, lltype::LowLevelValue::Signed(7));
         assert_eq!(max, lltype::LowLevelValue::Signed(11));
+    }
+
+    /// An exception link's class can be the first use of its repr
+    /// (`rtyper.py _convert_link`), before `call_all_setups` reaches it.
+    #[test]
+    fn getvtable_sets_up_a_pending_class_repr() {
+        use crate::annotator::annrpython::RPythonAnnotator;
+        use crate::flowspace::model::HostObject;
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let rtyper = Rc::new(RPythonTyper::new(&ann));
+        rtyper
+            .initialize_exceptiondata()
+            .expect("initialize_exceptiondata");
+
+        let host = HostObject::new_class("C", vec![]);
+        let entry = ann.bookkeeper.getdesc(&host).unwrap();
+        let crate::annotator::description::DescEntry::Class(class_rc) = &entry else {
+            unreachable!();
+        };
+        let classdef = crate::annotator::classdesc::ClassDesc::getuniqueclassdef(class_rc).unwrap();
+        {
+            let mut cd = classdef.borrow_mut();
+            cd.minid = Some(2);
+            cd.maxid = Some(3);
+        }
+        let ClassReprArc::Inst(inst_repr) = getclassrepr_arc(&rtyper, Some(&classdef)).unwrap()
+        else {
+            unreachable!();
+        };
+        let vtable = inst_repr.getvtable().expect("getvtable");
+        assert_eq!(
+            vtable.getattr("subclassrange_min").unwrap(),
+            lltype::LowLevelValue::Signed(2)
+        );
+        rtyper.call_all_setups().expect("the pending setup is done");
     }
 
     #[test]

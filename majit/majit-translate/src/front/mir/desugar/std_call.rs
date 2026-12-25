@@ -918,6 +918,17 @@ pub(in crate::front::mir) fn regular_call_is_fn_family(reg: &RegularCall, llbc: 
     })
 }
 
+/// How a bodyless one-word `Deref::deref` lowers
+/// ([`Lowering::deref_cast_root`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::front::mir) enum DerefCast {
+    /// `cast_pointer(T, p)` onto the pointee struct root (`lltype.py`).
+    Pointer(String),
+    /// The handle holds a transparent scalar inline; `*p` is its word
+    /// (`same_as`, `rint.py` `IntegerRepr`).
+    Word,
+}
+
 impl<'a> Lowering<'a> {
     /// `w_obj._utf8` — narrow the `PyObjectRef` receiver to
     /// `W_UnicodeObject` and read its `value` field, the rstr `STR`
@@ -5519,19 +5530,7 @@ impl<'a> Lowering<'a> {
     /// `FnPtrCell::get` (`hook_cell::FnPtrCell::get`). Keyed on the
     /// receiver ADT path and the method leaf, never on the static's name.
     pub(in crate::front::mir) fn is_fnptrcell_get(&self, reg: &RegularCall) -> bool {
-        let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
-            return false;
-        };
-        let Some(fd) = self.llbc.fn_by_id(*id) else {
-            return false;
-        };
-        if fd.item_meta.name_path_str().rsplit("::").next() != Some("get") {
-            return false;
-        }
-        fd.signature
-            .inputs
-            .first()
-            .is_some_and(|t| tyref_is_fnptrcell(t, self.llbc))
+        regular_call_is_fnptrcell_get(self.llbc, reg)
     }
 
     /// `OnceLock::get` on a `OnceLock<fn>` receiver. Leaf `get` only
@@ -6189,6 +6188,13 @@ impl<'a> Lowering<'a> {
     /// thin-pointer treatment, since the dereferenced `&T` must still
     /// resolve a registered struct root below.
     ///
+    /// `ManuallyDrop<T>` is `repr(transparent)` over `T` and its `deref`
+    /// returns that `T`, so over a linked transparent scalar it yields
+    /// [`DerefCast::Word`]: the scalar is `SomeInteger` (`rint.py`
+    /// `IntegerRepr`), never a struct `cast_pointer` could reinterpret
+    /// onto. The layout of any other handle does not say what its `deref`
+    /// returns.
+    ///
     /// Returns `None` when the call is not a `deref` / `deref_mut` leaf,
     /// the callee has a body, the handle is not one pointer word, or the
     /// dereferenced type is not a named ADT (slice / `str` derefs resolve
@@ -6200,7 +6206,7 @@ impl<'a> Lowering<'a> {
         reg: &RegularCall,
         dest_ty: &TyRef,
         first_arg_ty: Option<&TyRef>,
-    ) -> Result<Option<String>, LowerError> {
+    ) -> Result<Option<DerefCast>, LowerError> {
         let Some(fd) = deref_callee_fun_decl(reg, first_arg_ty, self.llbc) else {
             return Ok(None);
         };
@@ -6239,11 +6245,16 @@ impl<'a> Lowering<'a> {
         if !self.deref_handle_is_one_pointer_word(self_node)? {
             return Ok(None);
         }
-        Ok(tyref_class_root_with(
-            dest_ty,
-            self.llbc,
-            self.tombstoned_leaves,
-        ))
+        let Some(root) = tyref_class_root_with(dest_ty, self.llbc, self.tombstoned_leaves) else {
+            return Ok(None);
+        };
+        let is_manually_drop = adt_node_def_id(self_node)
+            .and_then(|id| self.llbc.type_by_id(id))
+            .is_some_and(|decl| decl.item_meta.name_path_str() == MANUALLY_DROP_PATH);
+        if is_manually_drop && transparent_scalar_kind_for_path(&root, self.llbc).is_some() {
+            return Ok(Some(DerefCast::Word));
+        }
+        Ok(Some(DerefCast::Pointer(root)))
     }
 
     /// `Self` of a bodyless `Deref` after peeling `&self`: one pointer

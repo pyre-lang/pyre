@@ -2697,7 +2697,7 @@ fn link_args_lltypes(
 /// kind. A GcRef join is left Unknown: `getkind` already defaults to
 /// `'r'`, and publishing OBJECTPTR would make a later-block phi
 /// `_is_rclass_instance` against a rtyper-precise non-instance dest.
-fn stamp_unknown_results_from_declared_ty(
+pub(crate) fn stamp_unknown_results_from_declared_ty(
     graph: &FunctionGraph,
     raw_alloc_flavor_structs: &std::collections::HashSet<String>,
 ) {

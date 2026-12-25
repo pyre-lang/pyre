@@ -5904,13 +5904,12 @@ fn residual_callable_has_closure_or_cells<Sym: WalkSym>(
 /// `__get__`, or `__bool__`. `bootstrap_handle_fromlist` and
 /// `default_importlib_import_word` are the same kind of lookup: a miss is
 /// null, and neither calls `_handle_fromlist`.
+static TRANSPARENT_HELPER_RECORDABLE_FNADDRS: std::sync::LazyLock<std::collections::HashSet<i64>> =
+    std::sync::LazyLock::new(|| fnaddr_set(transparent_helper_recordable_leaf));
+
+/// Whether `addr` is one of [`TRANSPARENT_HELPER_RECORDABLE_FNADDRS`].
 fn records_inside_transparent_helper(addr: i64) -> bool {
-    if addr <= 0 {
-        return false;
-    }
-    pyre_interpreter::jit_trace_fnaddr_rows()
-        .iter()
-        .any(|(path, registered)| *registered == addr && transparent_helper_recordable_leaf(path))
+    addr > 0 && TRANSPARENT_HELPER_RECORDABLE_FNADDRS.contains(&addr)
 }
 
 /// Portal-runner residual: `portal_runner_adr` (`do_recursive_call` /
@@ -6318,6 +6317,14 @@ fn residual_rerun_safe_after_floor<Sym: WalkSym>(
         && residual_ref_args_are_unescaped(ctx, call_descr, allboxes, Some(floor_index))
 }
 
+/// Published address of `lowlevel_string::malloc_str_nofill`, the
+/// `malloc(STR, length)` residual.
+static STR_MALLOC_FNADDR: std::sync::LazyLock<Option<i64>> = std::sync::LazyLock::new(|| {
+    crate::runtime_fnaddr_patch::runtime_fnaddr_by_path(STR_MALLOC_PATH)
+});
+
+pub(crate) const STR_MALLOC_PATH: &str = "pyre_object::lowlevel_string::malloc_str_nofill";
+
 /// `incminimark.py malloc_fixedsize` residual: two signed arguments
 /// (typeid, size) and a GCREF whose header tid is that typeid.
 ///
@@ -6340,6 +6347,20 @@ fn residual_result_is_gc_malloc<Sym: WalkSym>(
 ) -> bool {
     if call_descr.result_type() != majit_ir::Type::Ref {
         return false;
+    }
+    // `malloc(STR, length)` carries the length alone, so its argument types
+    // do not name the allocation (`jtransform.py rewrite_op_malloc_varsize`
+    // emits `newstr` with the same single operand). Every call answers a new
+    // string.
+    if let Some(str_malloc) = *STR_MALLOC_FNADDR
+        && let Some(&funcbox) = allboxes.first()
+        && let Some(majit_ir::Value::Int(func)) = ctx.trace_ctx.box_value(funcbox)
+        && func == str_malloc
+    {
+        return matches!(
+            ctx.trace_ctx.box_value(recorded),
+            Some(majit_ir::Value::Ref(r)) if r.0 != 0
+        );
     }
     if !matches!(
         call_descr.arg_types(),
@@ -14362,6 +14383,16 @@ pub(crate) fn dispatch_residual_call_iIRd_kind<Sym: WalkSym>(
                     dst_bank,
                 )? {
                     return Ok(inlined);
+                }
+                // Full-body walks only: the eager store rides `FBW_STORE_JOURNAL`,
+                // whose commit/rollback epilogues run on FBW walk ends.
+                fbw_binop_rewind_refuse_commit(ctx, op.pc, Some(obj_opref))?;
+                if let Some(outcome) =
+                    try_walker_orthodox_setattr(ctx, op.pc, &r_args, &i_args, dst, dst_bank)?
+                {
+                    fbw_mark_foriter_body_effect_since_consume();
+                    fbw_bump_executed_effect("store_attr_descent");
+                    return Ok((outcome, op.next_pc));
                 }
             }
         }

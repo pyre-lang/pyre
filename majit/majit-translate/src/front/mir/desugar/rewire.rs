@@ -4798,27 +4798,36 @@ pub(in crate::front::mir) fn rewire_one_result_try_site(
 
     let res_in_err = map_source(&err_sources, &err_inputs, &res_a)
         .ok_or_else(|| format!("{name}: Result value not threaded into Err arm"))?;
-    let err_payload = emit_payload_read(
-        graph,
-        err_bb,
-        res_in_err,
-        &site.err_owner,
-        site.err_vsid,
-        site.err_ty.clone(),
-        site.err_is_raw_u8,
-    );
-    let err_payload = emit_narrow(graph, err_bb, err_payload, &site.err_class);
+    // A unit error (`Result<T, ()>`) is a `lltype.Void` field:
+    // `Struct._names_without_voids` gives it no slot, so the Err arm reads
+    // nothing and the rebuilt `Err` stores nothing, as the source's own
+    // `Err(())` constructor does (`adt_variant_payload_type`).
+    let err_field = if site.err_ty == ValueType::Void {
+        None
+    } else {
+        let err_payload = emit_payload_read(
+            graph,
+            err_bb,
+            res_in_err,
+            &site.err_owner,
+            site.err_vsid,
+            site.err_ty.clone(),
+            site.err_is_raw_u8,
+        );
+        let err_payload = emit_narrow(graph, err_bb, err_payload, &site.err_class);
+        Some((
+            return_owners.err_owner.as_str(),
+            err_payload,
+            return_owners.err_ty.clone(),
+        ))
+    };
     let err_shell = emit_sum_variant(
         graph,
         err_bb,
         &return_owners.result_owner,
         "Err",
         1,
-        Some((
-            &return_owners.err_owner,
-            err_payload,
-            return_owners.err_ty.clone(),
-        )),
+        err_field,
         return_owners.err_vsid,
     );
     let err_link_args = err_specs

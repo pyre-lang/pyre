@@ -699,6 +699,11 @@ pub(in crate::front::mir) struct Lowering<'a> {
     /// per-instantiation `<…>` suffix (Ref-shaped payloads only) keying
     /// the rebuilt `Ok`/`Err` shells' ClassDef per instantiation.
     pub(in crate::front::mir) result_exc_call_results: Vec<crate::front::result_exc::ResultExcCall>,
+    /// [`Self::result_exc_call_results`] entries that are a `SomePtr.call`
+    /// of a class-backed Ok payload; their normal edge takes
+    /// `cast_base_ptr_to_instance` after the exception-link rewrite.
+    pub(in crate::front::mir) lowlevel_payload_recasts:
+        Vec<crate::front::result_exc::LowLevelPayloadRecast>,
     /// Fallible rbigint residual sites (`jit_bigint_toint` OverflowError,
     /// division ZeroDivisionError). The rewrite (`front::result_exc`) stamps
     /// `LastException` after the body lowers. Sibling of
@@ -3205,6 +3210,7 @@ impl<'a> Lowering<'a> {
             native_vec_windows: Vec::new(),
             native_vec_window_locals: Vec::new(),
             result_exc_call_results: Vec::new(),
+            lowlevel_payload_recasts: Vec::new(),
             fallible_rbigint_sites: Vec::new(),
             rbigint_combinator_sites: Vec::new(),
             option_ok_or_else_try_sites: Vec::new(),

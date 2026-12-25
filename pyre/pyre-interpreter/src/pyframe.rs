@@ -7973,23 +7973,19 @@ fn finditem_str_object(
 /// `space.setitem(w_obj, w_str_new(name), value)` — every error
 /// propagates (PyPy `pyframe.py:568` `space.setitem_str` does not
 /// swallow exceptions).
-fn setitem_str_object(
+pub(crate) fn setitem_str_object(
     w_obj: PyObjectRef,
     name: &str,
     value: PyObjectRef,
 ) -> Result<(), crate::PyError> {
+    // `objspace.py newtext`: one copy into the new `_utf8`. The allocation
+    // does not collect, and a pin can wait for another thread's collection,
+    // so `name` is copied before the first pin.
+    let w_key = pyre_object::w_str_from_wtf8_managed_borrowed(rustpython_wtf8::Wtf8::new(name));
     let roots = pyre_object::gc_roots::push_roots();
-    let object_slot = roots.base();
-    let _ = roots.pin_root(w_obj);
-    let _ = roots.pin_root(value);
-    let key_slot = object_slot + 2;
-    let _ = roots.pin_root(unsafe { pyre_object::w_str_new_managed(name) });
-    crate::baseobjspace::setitem(
-        roots.get(object_slot),
-        roots.get(key_slot),
-        roots.get(object_slot + 1),
-    )
-    .map(|_| ())
+    let base = roots.pin_roots(&[w_obj, w_key, value]);
+    crate::baseobjspace::setitem(roots.get(base), roots.get(base + 1), roots.get(base + 2))
+        .map(|_| ())
 }
 
 /// `space.delitem(w_obj, w_str_new(name))` — `pyframe.py:571-574 /

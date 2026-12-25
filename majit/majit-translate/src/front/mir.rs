@@ -14174,6 +14174,12 @@ fn lower_unstructured_body(
                 &mut lo.native_header_tag_sites,
             );
         }
+        // The combinator fusions and the exception-link rewrite below remint
+        // the call's result, so key the recasts first.
+        let recasts = crate::front::result_exc::locate_payload_recasts(
+            &lo.graph,
+            &lo.lowlevel_payload_recasts,
+        );
         // Carrier `unwrap_or` / `expect` / `unwrap` fuse onto the call's
         // `LastException` join (`try/except OperationError`, or the implicit
         // `AssertionError` panic for `core` `Result::expect`) before
@@ -14266,6 +14272,8 @@ fn lower_unstructured_body(
                 tail_forwarded_returns = outcome.tail_forwards;
             }
         }
+        crate::front::result_exc::apply_payload_recasts(&mut lo.graph, &recasts)
+            .map_err(LowerError::Unsupported)?;
         if !lo.fallible_rbigint_sites.is_empty() {
             crate::front::result_exc::rewire_fallible_rbigint_call_sites(
                 &mut lo.graph,

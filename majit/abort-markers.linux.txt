@@ -57,6 +57,11 @@ raw-address	module::thread::handle_class::W_ThreadHandle::is_done
 raw-address	module::thread::lock_class::W_Lock::acquire
 raw-address	module::thread::rlock_class::W_RLock::acquire
 raw-address	objspace::std::mapdict::MapDictStrategy::<impl pyre_object::dictmultiobject::DictStrategy<pyre_interpreter::objspace::std::mapdict::MapDictStrategy>>::nth_key
+raw-address	objspace::std::mapdict::copy_attr__spec_MapdictCarrier_d2d2b16912eddb8c
+raw-address	objspace::std::mapdict::copy_attr__spec_Object_4b857c844c3b1c0c
+raw-address	objspace::std::mapdict::holder_pick_attr
+raw-address	objspace::std::mapdict::plain_direct_write__spec_MapdictCarrier_300feb003f9a66b3
+raw-address	objspace::std::mapdict::plain_direct_write__spec_Object_3bd7d4a946ecb713
 raw-address	opcode_ops::match_class_value
 raw-address	option::Option::map_or__spec_Global__usize_len_____f294714c0eece1e7
 raw-address	pycode::box_code_constant_inheriting_unit

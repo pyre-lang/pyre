@@ -6711,6 +6711,27 @@ pub fn finditem_str(obj: PyObjectRef, key: &str) -> Result<Option<PyObjectRef>, 
     finditem_str_named(obj, key, pyre_object::PY_NULL, 0)
 }
 
+/// `objspace.py` `StdObjSpace.setitem_str(w_obj, key, w_value)`.
+///
+/// A module dict still in `ModuleDictStrategy` takes the unwrapped key
+/// (`celldict.py ModuleDictStrategy.setitem_str`). Any other dict can hold a
+/// key whose `__eq__` raises, which only the checked wrapped-key store
+/// reports, so it joins the generic `self.setitem(w_obj, self.newtext(key),
+/// w_value)`.
+pub fn setitem_str(obj: PyObjectRef, key: &str, value: PyObjectRef) -> Result<(), PyError> {
+    if unsafe {
+        pyre_object::dictmultiobject::is_module_dict(obj)
+            && !pyre_object::dictmultiobject::w_module_dict_is_object_strategy(obj)
+    } {
+        unsafe { pyre_object::w_dict_setitem_str(obj, key, value) };
+        if pyre_object::gc_hook::gc_alloc_failed_pending() {
+            return Err(crate::runtime_ops::fetch_memory_error());
+        }
+        return Ok(());
+    }
+    crate::pyframe::setitem_str_object(obj, key, value)
+}
+
 /// [`finditem_str`] for a caller that can name the key without allocating — a
 /// `(code object, name index)` pair addressing a `co_names_w` slot
 /// (`pycode.py:127-129`), as `pyopcode.py:965` reaches its varname.
@@ -8873,41 +8894,75 @@ pub fn lookup_attr(obj: PyObjectRef, w_name: PyObjectRef) -> PyResult {
     }
 }
 
-/// `space.setattr(w_obj, w_name, w_val)`.
-pub fn setattr(obj: PyObjectRef, w_name: PyObjectRef, value: PyObjectRef) -> PyResult {
+/// `objspace.py` `StdObjSpace.setattr(w_obj, w_name, w_value)`: a
+/// `__setattr__` other than `object`'s receives `w_name` itself; otherwise
+/// the body of `Object.descr__setattr__` runs inline.
+pub fn setattr(obj: PyObjectRef, mut w_name: PyObjectRef, mut value: PyObjectRef) -> PyResult {
     if w_name.is_null() || unsafe { !pyre_object::is_str(w_name) } {
         return Err(PyError::type_error(format!(
             "attribute name must be string, not '{}'",
             crate::type_methods::arg_type_name(w_name)
         )));
     }
-    let name = unsafe { pyre_object::w_str_get_wtf8(w_name) };
-    if unsafe { pyre_object::dictmultiobject::wtf8_key_is_utf8(name) } {
-        setattr_str(
-            obj,
-            unsafe { pyre_object::dictmultiobject::wtf8_key_as_str_unchecked(name) },
-            value,
-        )
-    } else {
-        unsafe { setattr_surrogate(obj, w_name, name, value) }
+    let obj = pyre_object::with_roots!(w_name, value => crate::module::_weakref::interp__weakref::force(obj))?;
+    unsafe {
+        let w_type = if is_instance(obj) {
+            instance_getclass(obj)
+        } else {
+            crate::typedef::r#type(obj).map_or(PY_NULL, |p| p.as_ptr())
+        };
+        if !w_type.is_null()
+            && let Some(sa) = setattr_if_not_from_object(w_type)
+        {
+            return get_and_call_function(sa, obj, w_type, &[w_name, value]).map(|_| w_none());
+        }
+        let name = pyre_object::w_str_get_wtf8(w_name);
+        if pyre_object::dictmultiobject::wtf8_key_is_utf8(name) {
+            object_setattr(
+                obj,
+                pyre_object::dictmultiobject::wtf8_key_as_str_unchecked(name),
+                value,
+            )
+        } else {
+            object_setattr_surrogate(obj, w_name, name, value)
+        }
     }
 }
 
 /// `space.delattr(w_obj, w_name)`.
-pub fn delattr(obj: PyObjectRef, w_name: PyObjectRef) -> PyResult {
+pub fn delattr(obj: PyObjectRef, mut w_name: PyObjectRef) -> PyResult {
     if w_name.is_null() || unsafe { !pyre_object::is_str(w_name) } {
         return Err(PyError::type_error(format!(
             "attribute name must be string, not '{}'",
             crate::type_methods::arg_type_name(w_name)
         )));
     }
-    let name = unsafe { pyre_object::w_str_get_wtf8(w_name) };
-    if unsafe { pyre_object::dictmultiobject::wtf8_key_is_utf8(name) } {
-        delattr_str(obj, unsafe {
-            pyre_object::dictmultiobject::wtf8_key_as_str_unchecked(name)
-        })
-    } else {
-        unsafe { delattr_surrogate(obj, w_name, name) }
+    let obj =
+        pyre_object::with_roots!(w_name => crate::module::_weakref::interp__weakref::force(obj))?;
+    unsafe {
+        let w_type = if is_instance(obj) {
+            instance_getclass(obj)
+        } else {
+            crate::typedef::r#type(obj).map_or(PY_NULL, |p| p.as_ptr())
+        };
+        if !w_type.is_null()
+            && let Some(da) = lookup_in_type(w_type, "__delattr__")
+        {
+            let is_default = lookup_in_type(crate::typedef::w_object(), "__delattr__")
+                .is_some_and(|d| std::ptr::eq(da, d));
+            if !is_default {
+                return get_and_call_function(da, obj, w_type, &[w_name]).map(|_| w_none());
+            }
+        }
+        let name = pyre_object::w_str_get_wtf8(w_name);
+        if pyre_object::dictmultiobject::wtf8_key_is_utf8(name) {
+            object_delattr(
+                obj,
+                pyre_object::dictmultiobject::wtf8_key_as_str_unchecked(name),
+            )
+        } else {
+            object_delattr_surrogate(obj, w_name, name)
+        }
     }
 }
 
@@ -9215,31 +9270,6 @@ pub(crate) unsafe fn object_getattribute_surrogate(
     }
 }
 
-/// `space.setattr` for a lone-surrogate name — mirrors `setattr_str`:
-/// dispatch through the type's `__setattr__` (the slot is WTF-8 safe),
-/// else the terminal store.
-unsafe fn setattr_surrogate(
-    obj: PyObjectRef,
-    mut w_name: PyObjectRef,
-    name: &Wtf8,
-    mut value: PyObjectRef,
-) -> PyResult {
-    let obj = pyre_object::with_roots!(value, w_name => crate::module::_weakref::interp__weakref::force(obj))?;
-    unsafe {
-        let w_type = if is_instance(obj) {
-            instance_getclass(obj)
-        } else {
-            crate::typedef::r#type(obj).map_or(PY_NULL, |p| p.as_ptr())
-        };
-        if !w_type.is_null()
-            && let Some(sa) = setattr_if_not_from_object(w_type)
-        {
-            return get_and_call_function(sa, obj, w_type, &[w_name, value]).map(|_| w_none());
-        }
-    }
-    unsafe { object_setattr_surrogate(obj, w_name, name, value) }
-}
-
 /// `object.__setattr__` terminal for a lone-surrogate name — mirrors
 /// `object_setattr`: a data descriptor's `__set__` takes priority, then
 /// the module / type / instance `__dict__` store.  A surrogate name can
@@ -9316,29 +9346,6 @@ pub unsafe fn object_setattr_surrogate(
         }
         Err(attr_error_wtf8(obj, name))
     }
-}
-
-/// `space.delattr` for a lone-surrogate name — mirrors `delattr_str`.
-unsafe fn delattr_surrogate(obj: PyObjectRef, mut w_name: PyObjectRef, name: &Wtf8) -> PyResult {
-    let obj =
-        pyre_object::with_roots!(w_name => crate::module::_weakref::interp__weakref::force(obj))?;
-    unsafe {
-        let w_type = if is_instance(obj) {
-            instance_getclass(obj)
-        } else {
-            crate::typedef::r#type(obj).map_or(PY_NULL, |p| p.as_ptr())
-        };
-        if !w_type.is_null()
-            && let Some(da) = lookup_in_type(w_type, "__delattr__")
-        {
-            let is_default = lookup_in_type(crate::typedef::w_object(), "__delattr__")
-                .is_some_and(|d| std::ptr::eq(da, d));
-            if !is_default {
-                return get_and_call_function(da, obj, w_type, &[w_name]).map(|_| w_none());
-            }
-        }
-    }
-    unsafe { object_delattr_surrogate(obj, w_name, name) }
 }
 
 /// `object.__delattr__` terminal for a lone-surrogate name.
@@ -17105,7 +17112,7 @@ pub fn object_setattr(obj: PyObjectRef, name: &str, mut value: PyObjectRef) -> P
     // module dict, so store it explicitly here at the `setdictvalue`
     // position — never before the descriptor walk, or a data descriptor
     // on the module's type (e.g. the read-only `__dict__` getset) would
-    // be shadowed by the namespace store.  `setitem` is the generic
+    // be shadowed by the namespace store.  `setitem_str` is the generic
     // dispatch: an exact `W_DictMultiObject` goes direct, a dict subclass
     // (`moduledef.py` user-supplied `__builtins__`) routes through
     // its `__setitem__`.  A module is neither an exception nor a property,
@@ -17115,16 +17122,7 @@ pub fn object_setattr(obj: PyObjectRef, name: &str, mut value: PyObjectRef) -> P
         if is_module(obj) {
             let w_dict = pyre_object::w_module_get_w_dict(obj);
             if !w_dict.is_null() {
-                let _name_roots = pyre_object::gc_roots::push_roots();
-                let name_slot = pyre_object::gc_roots::shadow_stack_len();
-                let _ = pyre_object::gc_roots::pin_root(w_str_new_managed(name));
-                let value_slot = pyre_object::gc_roots::shadow_stack_len();
-                let _ = pyre_object::gc_roots::pin_root(value);
-                setitem(
-                    w_dict,
-                    pyre_object::gc_roots::shadow_stack_get(name_slot),
-                    pyre_object::gc_roots::shadow_stack_get(value_slot),
-                )?;
+                setitem_str(w_dict, name, value)?;
                 return Ok(w_none());
             }
         }

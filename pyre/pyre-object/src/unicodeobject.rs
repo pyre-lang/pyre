@@ -17,7 +17,7 @@ use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
 use crate::lowlevel_string::{
     LOWLEVEL_STR_BASE_SIZE, LOWLEVEL_STRING_CHARS_OFFSET, LOWLEVEL_STRING_LEN_OFFSET,
-    bh_alloc_str_nofill, bh_lowlevel_string_len, lowlevel_str_gc_type_id,
+    bh_lowlevel_string_len, lowlevel_str_gc_type_id, malloc_str_nofill,
 };
 use crate::pyobject::*;
 
@@ -58,25 +58,20 @@ pub type UnicodeValueStorage = Utf8Str;
 /// (`rstr.py` `mallocstr`, `malloc_zero_filled` false).
 ///
 /// A failed allocation is `MemoryError` upstream (`transform.py`
-/// `_ll_malloc_varsize_no_length`). The raw helper answers 0; a Failed request returns null
+/// `_ll_malloc_varsize_no_length`). The raw helper answers null; a Failed request returns null
 /// so the caller raises (`gc_alloc_failed_pending`). Host OOM with no
 /// pending exception still aborts (`handle_alloc_error`). `Layout::new` is
 /// the abort path's reported request (`items_block_alloc_failed` uses the
 /// same stand-in when the real layout cannot be named).
-fn fill_utf8_payload_chars(p: i64, bytes: &[u8]) -> *mut UnicodeValueStorage {
-    if p == 0 {
+fn fill_utf8_payload_chars(p: crate::gc_hook::GCREF, bytes: &[u8]) -> *mut UnicodeValueStorage {
+    if p.is_null() {
         if crate::gc_hook::gc_alloc_failed_pending() {
             return std::ptr::null_mut();
         }
         std::alloc::handle_alloc_error(std::alloc::Layout::new::<Utf8Str>());
     }
     unsafe {
-        crate::lowlevel_string::copy_raw_to_string(
-            bytes.as_ptr(),
-            p as crate::gc_hook::GCREF,
-            0,
-            bytes.len(),
-        );
+        crate::lowlevel_string::copy_raw_to_string(bytes.as_ptr(), p, 0, bytes.len());
     }
     p as *mut UnicodeValueStorage
 }
@@ -90,7 +85,7 @@ fn alloc_utf8_payload_immortal(bytes: &[u8]) -> *mut UnicodeValueStorage {
 
 /// Nursery rstr `STR` (`rstr.py` `mallocstr` with `flavor='gc'`).
 fn alloc_utf8_payload_nursery(bytes: &[u8]) -> *mut UnicodeValueStorage {
-    fill_utf8_payload_chars(bh_alloc_str_nofill(bytes.len()), bytes)
+    fill_utf8_payload_chars(malloc_str_nofill(bytes.len()), bytes)
 }
 
 /// Allocate an rstr `STR` (`rstr.py mallocstr`) and copy `bytes` into `chars`.
@@ -110,9 +105,9 @@ fn utf8_codepoint_len(value: &Wtf8) -> usize {
     crate::rutf8::codepoints_in_utf8(value, 0, value.len())
 }
 
-fn alloc_raw_utf8_payload(len: usize) -> i64 {
+fn alloc_raw_utf8_payload(len: usize) -> crate::gc_hook::GCREF {
     let Some(total) = LOWLEVEL_STR_BASE_SIZE.checked_add(len) else {
-        return 0;
+        return std::ptr::null_mut();
     };
     // `rstr.STR` is a `GcStruct`; a prebuilt `rpy_string` carries
     // `init_gc_object_immortal`. `malloc_varsize` returns a GC `Ptr`
@@ -121,7 +116,7 @@ fn alloc_raw_utf8_payload(len: usize) -> i64 {
     let gc =
         majit_gc::header::alloc_varsize_with_gc_header_immortal(total, lowlevel_str_gc_type_id());
     if gc.is_null() {
-        return 0;
+        return gc;
     }
     let ptr = gc as *mut u8;
     unsafe {
@@ -129,7 +124,7 @@ fn alloc_raw_utf8_payload(len: usize) -> i64 {
         (ptr.add(LOWLEVEL_STRING_LEN_OFFSET) as *mut usize).write(len);
         ptr.add(LOWLEVEL_STRING_CHARS_OFFSET + len).write(0);
     }
-    gc as i64
+    gc
 }
 
 /// Borrow the `chars` array of an rstr `STR` payload.

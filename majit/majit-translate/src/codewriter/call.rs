@@ -14798,9 +14798,20 @@ impl CallControl {
     /// to its value word while the native residual signature remains Ref.
     /// Use that same variable as `flatten.py` `make_return`; an untyped or
     /// impossible return still needs the declared callable contract.
+    ///
+    /// The rtyper fixes that variable's type before any caller is
+    /// rewritten. A front-typed graph gets it from
+    /// `stamp_unknown_results_from_declared_ty`, which otherwise runs only
+    /// when the callee itself is transformed. Publish it before the read, so
+    /// a caller rewritten first does not fall back to the residual-call
+    /// token, whose kind can differ from the kind the callee's body
+    /// returns.
     pub(crate) fn inline_result_type_for_target(&self, target: &CallTarget) -> Option<Type> {
         let (_, graph) = self.target_to_path_and_graph(target)?;
         let result = graph.block(graph.returnblock).inputargs.first();
+        if let Some(result) = result {
+            publish_front_return_concretetype(&graph, result, &self.raw_alloc_flavor_structs);
+        }
         match result.map(FunctionGraph::concretetype_of) {
             Some(crate::model::ConcreteType::Signed) => Some(Type::Int),
             Some(crate::model::ConcreteType::GcRef) => Some(Type::Ref),
@@ -15746,6 +15757,35 @@ fn declared_int_result_layout_for(declared: &str, word: usize) -> Option<(bool, 
         "usize" => (false, word),
         _ => return None,
     })
+}
+
+/// Write the return variable's concretetype that
+/// `stamp_unknown_results_from_declared_ty` gives it when the callee is
+/// transformed. The stamp runs on a `copygraph` of the callee, so no other
+/// variable of the callee changes before its own transform. A return the
+/// stamp leaves `Unknown` (a GcRef join) stays `Unknown`.
+fn publish_front_return_concretetype(
+    graph: &FunctionGraph,
+    result: &crate::flowspace::model::Variable,
+    raw_alloc_flavor_structs: &HashSet<String>,
+) {
+    use crate::model::ConcreteType;
+    if FunctionGraph::concretetype_of(result) != ConcreteType::Unknown {
+        return;
+    }
+    let copy = crate::model::copygraph(graph);
+    crate::jtransform::stamp_unknown_results_from_declared_ty(&copy, raw_alloc_flavor_structs);
+    let Some(published) = copy
+        .block(copy.returnblock)
+        .inputargs
+        .first()
+        .map(FunctionGraph::concretetype_of)
+    else {
+        return;
+    };
+    if published != ConcreteType::Unknown {
+        FunctionGraph::set_concretetype_of_inline(result, published);
+    }
 }
 
 /// `descr.py get_call_descr` reads class and size from one `FUNC.RESULT`.
@@ -22192,7 +22232,8 @@ fn option_of_one_word_inline_vec_spelling(type_str: &str) -> bool {
 /// After one `*const ` prefix, the remainder is raw when it is a nested
 /// `*const ` / `*mut ` pointer, `GCREF`, or a scalar name (`isize` `usize`
 /// `i64` `u64` `i32` `u32` `i16` `u16` `i8` `u8` `f64` `f32` `bool`
-/// `char`). After one `*mut ` prefix the same remainder is raw, except
+/// `char`), or `c_void` (`rffi.py` `VOIDP`, a `Ptr` to a raw
+/// `Array(Char)`). After one `*mut ` prefix the same remainder is raw, except
 /// `*mut u8` is not this arm: it is ambiguous between CCHARP / Ptr(STR) /
 /// GCREF, and resolving that is a separate `*u8` spelling. The
 /// thin-pointer arm banks it as the Ref word. Slices (`*const [u8]`) and
@@ -37694,6 +37735,67 @@ mod tests {
         assert_eq!(
             FunctionGraph::concretetype_of(&result),
             crate::model::ConcreteType::Signed
+        );
+    }
+
+    /// A caller is rewritten before its callee, whose return variable is
+    /// still `Unknown` then and whose residual token is `"ref"`. FUNC.RESULT
+    /// is the return variable the callee's own transform publishes (`int`),
+    /// so the front's int dest stays int and the call is `inline_call_*_i`.
+    #[test]
+    fn inline_call_reads_published_return_before_callee_transform() {
+        let mut cc = CallControl::new();
+        let path = CallPath::from_segments(["raw_word"]);
+        let mut callee = FunctionGraph::new("raw_word");
+        callee.residual_return_type = Some("ref".into());
+        let ret = callee
+            .push_op_var(callee.startblock, OpKind::ConstInt(42), true)
+            .unwrap();
+        callee.set_return(callee.startblock, Some(ret));
+        let returnvar = callee.block(callee.returnblock).inputargs[0].clone();
+        assert_eq!(
+            FunctionGraph::concretetype_of(&returnvar),
+            crate::model::ConcreteType::Unknown
+        );
+        cc.register_function_graph(path.clone(), callee);
+        cc.add_candidate_graph(path);
+        let target = CallTarget::function_path(["raw_word"]);
+        assert_eq!(cc.declared_result_type_for_target(&target), Some(Type::Ref));
+        assert_eq!(cc.inline_result_type_for_target(&target), Some(Type::Int));
+        assert_eq!(
+            FunctionGraph::concretetype_of(&returnvar),
+            crate::model::ConcreteType::Signed
+        );
+        let mut caller = FunctionGraph::new("raw_word_caller");
+        let result = caller
+            .push_op_var(
+                caller.startblock,
+                OpKind::Call {
+                    target,
+                    args: vec![],
+                    result_ty: ValueType::Unsigned,
+                },
+                true,
+            )
+            .unwrap();
+        caller.set_return(caller.startblock, Some(result.clone()));
+        let config = crate::jtransform::GraphTransformConfig::default();
+        let transformed = crate::jtransform::Transformer::new(&config)
+            .with_callcontrol(&mut cc)
+            .transform(&caller);
+        assert!(
+            transformed
+                .graph
+                .blocks
+                .iter()
+                .flat_map(|b| &b.operations)
+                .any(|op| matches!(
+                    op.kind,
+                    OpKind::InlineCall {
+                        result_kind: 'i',
+                        ..
+                    }
+                ))
         );
     }
 

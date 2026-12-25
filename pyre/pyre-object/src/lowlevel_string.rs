@@ -93,7 +93,7 @@ fn lowlevel_string_gc_type_id(base_size: usize, item_size: usize) -> u32 {
 /// Allocate a zero-filled low-level string of `length` items, storing `length`
 /// in the varsize `len` word. Returns 0 on overflow / allocation failure.
 pub fn bh_alloc_lowlevel_string(length: usize, base_size: usize, item_size: usize) -> i64 {
-    alloc_lowlevel_string(length, base_size, item_size, true)
+    alloc_lowlevel_string(length, base_size, item_size, true) as i64
 }
 
 /// `rstr.mallocstr` when `incminimark.IncrementalMiniMarkGC.malloc_zero_filled`
@@ -101,6 +101,21 @@ pub fn bh_alloc_lowlevel_string(length: usize, base_size: usize, item_size: usiz
 /// trailing NUL (the extra byte in [`LOWLEVEL_STR_BASE_SIZE`]) is written.
 /// Returns 0 on overflow / allocation failure.
 pub fn bh_alloc_str_nofill(length: usize) -> i64 {
+    malloc_str_nofill(length) as i64
+}
+
+/// [`bh_alloc_str_nofill`] answering the GC reference itself, for a caller
+/// the JIT looks inside: an integer word is not forwarded when a collection
+/// moves the string between this call and the copy into `chars`. Null on
+/// overflow / allocation failure.
+///
+/// `malloc(STR, length)` is one operation (`incminimark.py malloc_varsize`
+/// stores `offset_to_length` before it returns), so no collection ever sees
+/// the block with an unset length. Looked inside, the bump and the length
+/// store are separate steps; the tracer allocates between them, and a minor
+/// collection then copies the string at the size of length 0.
+#[majit_macros::dont_look_inside]
+pub fn malloc_str_nofill(length: usize) -> crate::gc_hook::GCREF {
     alloc_lowlevel_string(length, LOWLEVEL_STR_BASE_SIZE, 1, false)
 }
 
@@ -167,12 +182,12 @@ fn alloc_lowlevel_string(
     base_size: usize,
     item_size: usize,
     zero_fill: bool,
-) -> i64 {
+) -> crate::gc_hook::GCREF {
     let Some(items_size) = length.checked_mul(item_size) else {
-        return 0;
+        return std::ptr::null_mut();
     };
     let Some(total_size) = base_size.checked_add(items_size) else {
-        return 0;
+        return std::ptr::null_mut();
     };
     let tid = lowlevel_string_gc_type_id(base_size, item_size);
     let gc_ptr = if tid != 0 {
@@ -187,7 +202,7 @@ fn alloc_lowlevel_string(
         // tries the non-moving young allocator.
         let young = crate::gc_hook::try_gc_alloc_nursery_raw(tid, total_size);
         if crate::gc_hook::gc_alloc_failed_pending() && young.is_null() {
-            return 0;
+            return std::ptr::null_mut();
         }
         if young.is_null() {
             crate::gc_hook::try_gc_alloc_young_nonmoving_raw(tid, total_size)
@@ -207,7 +222,7 @@ fn alloc_lowlevel_string(
         }
         gc_ptr
     } else if crate::gc_hook::gc_alloc_failed_pending() {
-        return 0;
+        return std::ptr::null_mut();
     } else {
         // Host fallback of `rstr.mallocstr` (`malloc(STR, length)`): reclaimable
         // `malloc_varsize`, not a prebuilt. The leaf still stamps
@@ -219,7 +234,7 @@ fn alloc_lowlevel_string(
             majit_gc::header::alloc_varsize_with_gc_header(total_size, tid)
         };
         if ptr.is_null() {
-            return 0;
+            return std::ptr::null_mut();
         }
         ptr
     };
@@ -235,7 +250,7 @@ fn alloc_lowlevel_string(
         }
         (ptr.add(LOWLEVEL_STRING_LEN_OFFSET) as *mut usize).write(length);
     }
-    gc_ptr as i64
+    gc_ptr
 }
 
 /// `LLHelpers.ll_strlen` — the `len` word of an rstr `STR` / `UNICODE`.

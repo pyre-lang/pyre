@@ -7222,6 +7222,18 @@ const BINARY_SLICE_DESCENT: HelperDescent = HelperDescent {
     decline_tag: "BINARY-SLICE-SUBWALK",
 };
 
+/// STORE_ATTR residual: walk `baseobjspace::setattr`.
+///
+/// Flatten lowers the opcode to `bh_store_attr_fn`, a MayForce pointer
+/// with no jitcode of its own. The portal never calls `space.setattr`;
+/// the descent looks the body up by this graph key. `w_name` is the
+/// interned `co_names_w[namei]` (`pyopcode.py getname_w`), a trace
+/// constant. Not a spec-fold row.
+const SETATTR_DESCENT: HelperDescent = HelperDescent {
+    path: "pyre_interpreter::baseobjspace::setattr",
+    decline_tag: "SETATTR-SUBWALK",
+};
+
 /// Walk `binary_slice_values_inner` for `obj[start:stop]`. Declines when
 /// the body is missing or the walk does not finish; the residual stays.
 ///
@@ -7260,6 +7272,68 @@ pub(crate) fn try_walker_orthodox_binary_slice<Sym: WalkSym>(
         dst,
         dst_bank,
         &BINARY_SLICE_DESCENT,
+    )
+}
+
+/// Walk `space.setattr` for STORE_ATTR when StoreAttrDirect declined
+/// (escaped add, re-add after `del`, shared unboxed slot). Declines when
+/// the body is missing or the walk does not finish; the residual stays.
+pub(crate) fn try_walker_orthodox_setattr<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    op_pc: usize,
+    r_args: &[OpRef],
+    i_args: &[OpRef],
+    dst: usize,
+    dst_bank: char,
+) -> Result<Option<DispatchOutcome>, DispatchError> {
+    if !ctx.is_authoritative_executor || dst_bank != 'v' || r_args.len() != 3 || i_args.is_empty() {
+        return Ok(None);
+    }
+    let obj_op = r_args[0];
+    let value_op = r_args[1];
+    let code_op = r_args[2];
+    let namei_op = i_args[0];
+    let Some(obj) = walker_concrete_ref_object(ctx, obj_op) else {
+        return Ok(None);
+    };
+    let Some(value) = walker_concrete_ref_object(ctx, value_op) else {
+        return Ok(None);
+    };
+    let (
+        Some(majit_ir::Value::Ref(majit_ir::GcRef(w_code_ptr))),
+        Some(majit_ir::Value::Int(namei)),
+    ) = (
+        ctx.trace_ctx.box_value(code_op),
+        ctx.trace_ctx.box_value(namei_op),
+    )
+    else {
+        return Ok(None);
+    };
+    if w_code_ptr == 0 || namei < 0 {
+        return Ok(None);
+    }
+    let namei = namei as usize;
+    let w_code_obj = w_code_ptr as pyre_object::PyObjectRef;
+    if !unsafe { pyre_interpreter::pycode::w_code_name_index_covered(w_code_obj, namei) } {
+        return Ok(None);
+    }
+    let w_name = unsafe { pyre_interpreter::pycode::w_code_getname_w(w_code_obj, namei) };
+    if w_name.is_null() {
+        return Ok(None);
+    }
+    if take_operator_residual_decline::<Sym>(op_pc) {
+        return Ok(None);
+    }
+    let name_const_op = ctx.trace_ctx.const_ref(w_name as i64);
+    try_walker_orthodox_descent(
+        ctx,
+        op_pc,
+        &[],
+        &[(obj_op, obj), (name_const_op, w_name), (value_op, value)],
+        &[],
+        dst,
+        dst_bank,
+        &SETATTR_DESCENT,
     )
 }
 

@@ -83,17 +83,27 @@ impl<F: Copy> FnPtrCell<F> {
     /// called again with the same value (idempotent) and supports clearing so
     /// the `#[cfg(test)]` isolation seam can reset between tests.
     pub fn set(&self, f: Option<F>) {
-        let () = Self::SIZE_OK;
-        let raw: *mut () = match f {
-            None => std::ptr::null_mut(),
-            Some(f) => {
-                // SAFETY: `F` is a pointer-sized bare fn pointer (per SIZE_OK);
-                // reinterpret its bits as an erased data pointer for storage.
-                // `set(None)` stores null, which `get` reads back as `None`.
-                unsafe { std::mem::transmute_copy::<F, *mut ()>(&f) }
-            }
-        };
+        // `set(None)` stores null, which `get` reads back as `None`.
+        let raw = f.map_or(std::ptr::null_mut(), Self::erase);
         self.ptr.store(raw, Ordering::Release);
+    }
+
+    /// Install `f` if the cell is empty. The first install wins, also when
+    /// two threads register at once.
+    pub fn set_first(&self, f: F) {
+        let _ = self.ptr.compare_exchange(
+            std::ptr::null_mut(),
+            Self::erase(f),
+            Ordering::Release,
+            Ordering::Relaxed,
+        );
+    }
+
+    fn erase(f: F) -> *mut () {
+        let () = Self::SIZE_OK;
+        // SAFETY: `F` is a pointer-sized bare fn pointer (per SIZE_OK);
+        // reinterpret its bits as an erased data pointer for storage.
+        unsafe { std::mem::transmute_copy::<F, *mut ()>(&f) }
     }
 }
 
@@ -236,6 +246,14 @@ mod tests {
         // clear
         cell.set(None);
         assert!(cell.get().is_none());
+    }
+
+    #[test]
+    fn set_first_keeps_the_first_install() {
+        let cell: FnPtrCell<UnaryFn> = FnPtrCell::new();
+        cell.set_first(double);
+        cell.set_first(triple);
+        assert_eq!(cell.get().unwrap()(5), 10);
     }
 
     #[test]

@@ -851,6 +851,20 @@ pub(crate) extern "C" fn instance_node_getdictvalue_checked_word(obj: i64, name:
     }
 }
 
+/// Word-ABI residual for `wtf8_surrogate_key_str_object`.
+///
+/// JIT code holds `&Wtf8` as one rstr `STR` word (`helper_fnaddr.rs`
+/// `rstr_payload`). The result is an object pointer (`descr.py`
+/// `CallDescr.create_call_stub`, `llmodel.py` `bh_call_r`).
+#[inline(never)]
+pub(crate) extern "C" fn wtf8_surrogate_key_str_object_word(key: i64) -> i64 {
+    majit_ir::icf_identity!("jit_fnaddr::wtf8_surrogate_key_str_object_word");
+    let key = unsafe {
+        rustpython_wtf8::Wtf8::from_bytes_unchecked(majit_ir::helper_fnaddr::rstr_payload(key))
+    };
+    unsafe { pyre_object::dictmultiobject::wtf8_surrogate_key_str_object(key) as usize as i64 }
+}
+
 /// Word-ABI residual for `W_Root.getdictvalue`'s non-mapdict arm.
 ///
 /// Exception instances take this path (`exception_peek_dict_backing`).
@@ -4777,13 +4791,14 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_object::wtf8_key_is_utf8",
         wtf8_key_is_utf8_str,
     );
-    // ABI-UNSOUND: `&Wtf8 (a fat pointer)` does not fit one residual slot.
-    push_abi_unsound_argument_alias_pair(
+    // Publish the word stub `create_call_stub` would emit: rstr key in,
+    // objectptr out. The raw fat-pointer target must not be the residual
+    // address (`llmodel.py` `bh_call_r`).
+    cpa1!(
         &mut entries,
-        &mut abi_unsound_arguments,
         "pyre_object::dictmultiobject::wtf8_surrogate_key_str_object",
         "pyre_object::wtf8_surrogate_key_str_object",
-        pyre_object::dictmultiobject::wtf8_surrogate_key_str_object as *const (),
+        wtf8_surrogate_key_str_object_word,
     );
     // The typed int/bytes dict-storage leaves residualise their
     // `IndexMap::{insert,get}` (an external-crate heap store/lookup the tracer
@@ -11021,15 +11036,27 @@ mod tests {
     #[test]
     fn is_abi_unsound_argument_residual_matches_the_published_helpers() {
         let bindings: HashMap<&'static str, i64> = jit_trace_fnaddrs().into_iter().collect();
-        for path in [
-            "pyre_object::wtf8_surrogate_key_str_object",
-            "pyre_interpreter::host_seam::emit_stdout",
-            "emit_stdout",
-        ] {
+        for path in ["pyre_interpreter::host_seam::emit_stdout", "emit_stdout"] {
             assert!(
                 is_abi_unsound_argument_residual(bindings[path] as usize),
                 "{path} is published with an argument wider than a residual slot"
             );
+        }
+        for (path, stub) in [
+            (
+                "pyre_object::dictmultiobject::wtf8_surrogate_key_str_object",
+                wtf8_surrogate_key_str_object_word as *const () as usize as i64,
+            ),
+            (
+                "pyre_object::wtf8_surrogate_key_str_object",
+                wtf8_surrogate_key_str_object_word as *const () as usize as i64,
+            ),
+        ] {
+            assert!(
+                !is_abi_unsound_argument_residual(bindings[path] as usize),
+                "{path} is the word stub, not the fat &Wtf8 target"
+            );
+            assert_occupied_binding(&bindings, path, stub);
         }
         assert!(!is_abi_unsound_argument_residual(
             bindings["pyre_object::dictmultiobject::wtf8_key_is_utf8"] as usize
@@ -13277,16 +13304,17 @@ mod tests {
     /// Mapdict residuals whose `&Wtf8` name is one `Ref` word publish a
     /// trampoline at the signature's arity. `instance_node_getdictvalue`
     /// returns `Option<PyObjectRef>`, one nullable Ref word, and is registered
-    /// at arity 2. The `bool`-returning setter is registered at arity 3.
+    /// at arity 2. The setter is looked inside (`mapdict.py`
+    /// `MapdictDictSupport.setdictvalue` carries no JIT hint), so it declares
+    /// no residual row of its own; the build publishes its address with the
+    /// other traced graphs.
     #[test]
     fn helper_fnaddrs_cover_mapdict_wtf8_residuals() {
-        let mut setdict = false;
+        let mut setter_row = false;
         let mut getdict = false;
         majit_ir::helper_fnaddr::for_each_helper_fnaddr(|row| {
-            if row.path == "pyre_interpreter::objspace::std::mapdict::instance_node_setdictvalue"
-                && row.arity == 3
-            {
-                setdict = true;
+            if row.path == "pyre_interpreter::objspace::std::mapdict::instance_node_setdictvalue" {
+                setter_row = true;
             }
             if row.path == "pyre_interpreter::objspace::std::mapdict::instance_node_getdictvalue"
                 && row.arity == 2
@@ -13295,8 +13323,8 @@ mod tests {
             }
         });
         assert!(
-            setdict,
-            "instance_node_setdictvalue must be registered at arity 3"
+            !setter_row,
+            "instance_node_setdictvalue is looked inside, not a residual boundary"
         );
         assert!(
             getdict,

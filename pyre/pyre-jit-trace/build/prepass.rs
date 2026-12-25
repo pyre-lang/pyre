@@ -595,6 +595,14 @@ fn real_main() {
                     "runtime_ops",
                     "binary_slice_values_inner",
                 ]),
+                // STORE_ATTR residual `bh_store_attr_fn`. The portal never
+                // calls this; the descent looks the body up by this graph
+                // key (`specialize.rs try_walker_orthodox_setattr`).
+                majit_translate::CallPath::from_segments([
+                    "pyre_interpreter",
+                    "baseobjspace",
+                    "setattr",
+                ]),
                 // `w_list_getitem` is `dont_look_inside`. The getitem
                 // descent looks this lock-free body up by name
                 // (`jitcode_runtime.rs list_getitem_jitcode`). The portal

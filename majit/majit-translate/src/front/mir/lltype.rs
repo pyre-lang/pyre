@@ -5907,6 +5907,19 @@ pub(in crate::front::mir) fn tyref_to_value_type_with(
     ) {
         return inner;
     }
+    // `ManuallyDrop<T>` is `T` (`tyref_manually_drop_payload_value_type`).
+    // Decided before the handle and by-value raw-struct gates below: `T`
+    // passes them itself, and the wrapper is not a class of its own.
+    if let Some(inner) = tyref_manually_drop_payload_value_type(
+        ty,
+        llbc,
+        tombstoned,
+        gc_struct_ids,
+        raw_alloc_flavor_structs,
+        struct_fields,
+    ) {
+        return inner;
+    }
     // A `repr(transparent)` GC handle keeps the wrapper's class. The
     // handle intern's as a subclass of `Deref::Target` (`error::PyError`
     // under `error::PyErrorObject`); painting the target made getattr of
@@ -12678,6 +12691,44 @@ pub(in crate::front::mir) fn tyref_std_cell_payload_value_type(
     ) {
         return Some(nested);
     }
+    Some(tyref_to_value_type_with(
+        &inner,
+        llbc,
+        tombstoned,
+        gc_struct_ids,
+        raw_alloc_flavor_structs,
+        struct_fields,
+    ))
+}
+
+/// Declaration path of `ManuallyDrop`, the `repr(transparent)` wrapper.
+pub(in crate::front::mir) const MANUALLY_DROP_PATH: &str = "core::mem::manually_drop::ManuallyDrop";
+
+/// Bank of `T` for a `core::mem::ManuallyDrop<T>` (or a borrow of one).
+///
+/// `ManuallyDrop<T>` is `repr(transparent)` over `T`; RPython has no such
+/// wrapper, and the bookkeeper already strips it from field spellings
+/// (`peel_transparent_slot_wrapper`). A dependency artefact keeps the
+/// decl `Opaque`, so the transparent-field peel has no field list and the
+/// value fell to `Ref(None)`. Over a scalar `T` (an integer, or a linked
+/// transparent scalar such as a one-word lock guard) that put one word in
+/// two banks: `ManuallyDrop::new` then failed `banks_agree` and stayed a
+/// call whose result annotated as a classdef-less instance. `T` reads off
+/// `Adt.generics.types[0]`.
+pub(in crate::front::mir) fn tyref_manually_drop_payload_value_type(
+    ty: &TyRef,
+    llbc: &Llbc,
+    tombstoned: &std::collections::HashSet<String>,
+    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
+    raw_alloc_flavor_structs: &std::collections::HashSet<String>,
+    struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
+) -> Option<ValueType> {
+    let node = strip_ty_wrappers(tyref_node(ty, llbc)?, llbc)?;
+    let meta = &llbc.type_by_id(adt_node_def_id(node)?)?.item_meta;
+    if meta.name_path_str() != MANUALLY_DROP_PATH {
+        return None;
+    }
+    let inner = tyref_adt_generics_type_arg(ty, 0, llbc)?;
     Some(tyref_to_value_type_with(
         &inner,
         llbc,
@@ -21179,7 +21230,7 @@ pub(in crate::front::mir) fn option_shared_ref_return_is_one_word(
 /// `None` is null — `Optional[W_Root]` / `can_be_none`. A scalar pointee
 /// (`Option<*mut u8>`) stays declined: `Some(null)` is observably distinct
 /// from `None` there.
-pub(in crate::front::mir) fn option_raw_adt_ptr_return_is_one_word(
+pub(crate) fn option_raw_adt_ptr_return_is_one_word(
     ty: &TyRef,
     llbc: &Llbc,
     spec: crate::ErrorCarrierSpec<'_>,

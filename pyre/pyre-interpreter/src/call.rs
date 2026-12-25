@@ -734,10 +734,14 @@ type UnpackMergeFn = fn(
     w_iterator: PyObjectRef,
     items: PyObjectRef,
 ) -> Option<Result<PyObjectRef, crate::PyError>>;
-majit_gc::oncelock_fn_static!(static UNPACK_MERGE_HOOK: OnceLock<UnpackMergeFn>);
+// `FnPtrCell` (`global_hook!`), not `OnceLock<fn>`: RPython keeps a function
+// pointer in a prebuilt global that a traced graph reads with one getfield.
+// `FnPtrCell` is that one word at offset 0 (`is_fnptrcell_get`); `OnceLock`'s
+// `Once` + value layout has no RPython counterpart and is platform-dependent.
+majit_gc::global_hook!(static UNPACK_MERGE_HOOK: UnpackMergeFn);
 
 pub fn register_unpack_merge_hook(f: UnpackMergeFn) {
-    let _ = UNPACK_MERGE_HOOK.set(f);
+    UNPACK_MERGE_HOOK.set_first(f);
 }
 
 /// Called from `UnpackIterableJitDriver::jit_merge_point`. `None` until the
@@ -763,10 +767,11 @@ type GenEntryMergeFn = fn(
     w_arg: PyObjectRef,
     pycode: PyObjectRef,
 ) -> Option<Result<PyObjectRef, crate::PyError>>;
-majit_gc::oncelock_fn_static!(static GENENTRY_MERGE_HOOK: OnceLock<GenEntryMergeFn>);
+// `FnPtrCell`, not `OnceLock<fn>`, for the reason at `UNPACK_MERGE_HOOK`.
+majit_gc::global_hook!(static GENENTRY_MERGE_HOOK: GenEntryMergeFn);
 
 pub fn register_genentry_merge_hook(f: GenEntryMergeFn) {
-    let _ = GENENTRY_MERGE_HOOK.set(f);
+    GENENTRY_MERGE_HOOK.set_first(f);
 }
 
 /// `None` means the warm state stayed in the interpreter (`maybe_compile_and_run`
@@ -810,10 +815,11 @@ type TupleHashMergeFn = fn(
     acc: u64,
     i: usize,
 ) -> Option<Box<TupleHashJitExit>>;
-majit_gc::oncelock_fn_static!(static TUPLE_HASH_MERGE_HOOK: OnceLock<TupleHashMergeFn>);
+// `FnPtrCell`, not `OnceLock<fn>`, for the reason at `UNPACK_MERGE_HOOK`.
+majit_gc::global_hook!(static TUPLE_HASH_MERGE_HOOK: TupleHashMergeFn);
 
 pub fn register_tuple_hash_merge_hook(f: TupleHashMergeFn) {
-    let _ = TUPLE_HASH_MERGE_HOOK.set(f);
+    TUPLE_HASH_MERGE_HOOK.set_first(f);
 }
 
 /// `None` means the warm state stayed in the interpreter (`maybe_compile_and_run`
@@ -838,7 +844,7 @@ pub fn tuple_hash_merge_point(
 /// `warmspot.py rewrite_jit_merge_point`: the original `_descr_hash_jitdriver`
 /// graph ends in `return portal_runner(*args)`. `JitDriverSpec.extends` aliases
 /// this function's tracing graph onto that origportal stub; the runtime body
-/// below stays the OnceLock hook so every entry ticks
+/// below stays the `FnPtrCell` hook so every entry ticks
 /// `increment_function_threshold`. The merge hook above is the in-portal
 /// `increment_threshold` door and cannot carry this runner: the two doors
 /// tick different counters.
@@ -849,10 +855,11 @@ type TupleHashPortalRunnerFn = fn(
     acc: u64,
     i: usize,
 ) -> Result<u64, crate::PyError>;
-majit_gc::oncelock_fn_static!(static TUPLE_HASH_PORTAL_RUNNER_HOOK: OnceLock<TupleHashPortalRunnerFn>);
+// `FnPtrCell`, not `OnceLock<fn>`, for the reason at `UNPACK_MERGE_HOOK`.
+majit_gc::global_hook!(static TUPLE_HASH_PORTAL_RUNNER_HOOK: TupleHashPortalRunnerFn);
 
 pub fn register_tuple_hash_portal_runner_hook(f: TupleHashPortalRunnerFn) {
-    let _ = TUPLE_HASH_PORTAL_RUNNER_HOOK.set(f);
+    TUPLE_HASH_PORTAL_RUNNER_HOOK.set_first(f);
 }
 
 /// `warmspot.py ll_portal_runner` for `hash_driver`. Falls back to
@@ -962,10 +969,11 @@ type ListExtendMergeFn = fn(
     i: i64,
     root_base: i64,
 ) -> Option<Result<i64, crate::PyError>>;
-majit_gc::oncelock_fn_static!(static LIST_EXTEND_MERGE_HOOK: OnceLock<ListExtendMergeFn>);
+// `FnPtrCell`, not `OnceLock<fn>`, for the reason at `UNPACK_MERGE_HOOK`.
+majit_gc::global_hook!(static LIST_EXTEND_MERGE_HOOK: ListExtendMergeFn);
 
 pub fn register_list_extend_merge_hook(f: ListExtendMergeFn) {
-    let _ = LIST_EXTEND_MERGE_HOOK.set(f);
+    LIST_EXTEND_MERGE_HOOK.set_first(f);
 }
 
 /// Called from `ListExtendJitDriver::jit_merge_point`. No-op until the JIT
@@ -987,10 +995,11 @@ pub fn list_extend_merge_point(
 /// `warmspot.py rewrite_jit_merge_point` for `_do_extend_jitdriver`.
 type ListExtendPortalRunnerFn =
     fn(PyObjectRef, PyObjectRef, PyObjectRef) -> Result<i64, crate::PyError>;
-majit_gc::oncelock_fn_static!(static LIST_EXTEND_PORTAL_RUNNER_HOOK: OnceLock<ListExtendPortalRunnerFn>);
+// `FnPtrCell`, not `OnceLock<fn>`, for the reason at `UNPACK_MERGE_HOOK`.
+majit_gc::global_hook!(static LIST_EXTEND_PORTAL_RUNNER_HOOK: ListExtendPortalRunnerFn);
 
 pub fn register_list_extend_portal_runner_hook(f: ListExtendPortalRunnerFn) {
-    let _ = LIST_EXTEND_PORTAL_RUNNER_HOOK.set(f);
+    LIST_EXTEND_PORTAL_RUNNER_HOOK.set_first(f);
 }
 
 /// `warmspot.py ll_portal_runner` for `_do_extend_jitdriver`. Falls back to
@@ -1022,10 +1031,11 @@ type FilterMergeFn = fn(
     w_predicate: PyObjectRef,
     root_base: i64,
 ) -> Option<Result<PyObjectRef, crate::PyError>>;
-majit_gc::oncelock_fn_static!(static FILTER_MERGE_HOOK: OnceLock<FilterMergeFn>);
+// `FnPtrCell`, not `OnceLock<fn>`, for the reason at `UNPACK_MERGE_HOOK`.
+majit_gc::global_hook!(static FILTER_MERGE_HOOK: FilterMergeFn);
 
 pub fn register_filter_merge_hook(f: FilterMergeFn) {
-    let _ = FILTER_MERGE_HOOK.set(f);
+    FILTER_MERGE_HOOK.set_first(f);
 }
 
 /// Return a completed portal result, or continue the interpreted portal.
@@ -1058,10 +1068,11 @@ type FilterPortalRunnerFn = fn(
     PyObjectRef,
     PyObjectRef,
 ) -> Result<PyObjectRef, crate::PyError>;
-majit_gc::oncelock_fn_static!(static FILTER_PORTAL_RUNNER_HOOK: OnceLock<FilterPortalRunnerFn>);
+// `FnPtrCell`, not `OnceLock<fn>`, for the reason at `UNPACK_MERGE_HOOK`.
+majit_gc::global_hook!(static FILTER_PORTAL_RUNNER_HOOK: FilterPortalRunnerFn);
 
 pub fn register_filter_portal_runner_hook(f: FilterPortalRunnerFn) {
-    let _ = FILTER_PORTAL_RUNNER_HOOK.set(f);
+    FILTER_PORTAL_RUNNER_HOOK.set_first(f);
 }
 
 /// `warmspot.py ll_portal_runner` for `filter_jitdriver`. Falls back to
@@ -1101,10 +1112,11 @@ type UnpackIntoMergeFn = fn(
     w_list: PyObjectRef,
     root_base: i64,
 ) -> Option<Result<(), crate::PyError>>;
-majit_gc::oncelock_fn_static!(static UNPACK_INTO_MERGE_HOOK: OnceLock<UnpackIntoMergeFn>);
+// `FnPtrCell`, not `OnceLock<fn>`, for the reason at `UNPACK_MERGE_HOOK`.
+majit_gc::global_hook!(static UNPACK_INTO_MERGE_HOOK: UnpackIntoMergeFn);
 
 pub fn register_unpack_into_merge_hook(f: UnpackIntoMergeFn) {
-    let _ = UNPACK_INTO_MERGE_HOOK.set(f);
+    UNPACK_INTO_MERGE_HOOK.set_first(f);
 }
 
 /// Return a completed portal result, or continue the interpreted portal.
@@ -1123,10 +1135,11 @@ pub fn unpack_into_merge_point(
 /// `warmspot.py rewrite_jit_merge_point` for `unpack_into`.
 type UnpackIntoPortalRunnerFn =
     fn(PyObjectRef, PyObjectRef, PyObjectRef) -> Result<(), crate::PyError>;
-majit_gc::oncelock_fn_static!(static UNPACK_INTO_PORTAL_RUNNER_HOOK: OnceLock<UnpackIntoPortalRunnerFn>);
+// `FnPtrCell`, not `OnceLock<fn>`, for the reason at `UNPACK_MERGE_HOOK`.
+majit_gc::global_hook!(static UNPACK_INTO_PORTAL_RUNNER_HOOK: UnpackIntoPortalRunnerFn);
 
 pub fn register_unpack_into_portal_runner_hook(f: UnpackIntoPortalRunnerFn) {
-    let _ = UNPACK_INTO_PORTAL_RUNNER_HOOK.set(f);
+    UNPACK_INTO_PORTAL_RUNNER_HOOK.set_first(f);
 }
 
 /// `warmspot.py ll_portal_runner` for `unpack_into`. Falls back to
@@ -1149,10 +1162,11 @@ pub fn unpack_into_w_portal_runner(
 /// body runs directly — the no-JIT path.
 type UnpackPortalRunnerFn =
     fn(PyObjectRef, PyObjectRef, PyObjectRef) -> Result<PyObjectRef, crate::PyError>;
-majit_gc::oncelock_fn_static!(static UNPACK_PORTAL_RUNNER_HOOK: OnceLock<UnpackPortalRunnerFn>);
+// `FnPtrCell`, not `OnceLock<fn>`, for the reason at `UNPACK_MERGE_HOOK`.
+majit_gc::global_hook!(static UNPACK_PORTAL_RUNNER_HOOK: UnpackPortalRunnerFn);
 
 pub fn register_unpack_portal_runner_hook(f: UnpackPortalRunnerFn) {
-    let _ = UNPACK_PORTAL_RUNNER_HOOK.set(f);
+    UNPACK_PORTAL_RUNNER_HOOK.set_first(f);
 }
 
 /// `warmspot.py ll_portal_runner` for `unpackiterable_driver`. Falls back to
