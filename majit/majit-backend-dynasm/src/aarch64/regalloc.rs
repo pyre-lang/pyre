@@ -23,7 +23,7 @@ use majit_ir::{OpCode, descr_identity};
 const DEFAULT_IMM_SIZE: i64 = 4096;
 
 /// aarch64/regalloc.py `check_imm_arg`.
-fn check_imm_arg(arg: i64) -> bool {
+pub(crate) fn check_imm_arg(arg: i64) -> bool {
     (0..DEFAULT_IMM_SIZE).contains(&arg)
 }
 
@@ -1363,11 +1363,6 @@ impl<'a> RegAlloc<'a> {
         let base_loc = self.make_sure_var_in_reg(base, self.tp(base), &args, None, false);
         let index_loc = self.make_sure_var_in_reg(index, Type::Int, &args, None, false);
         let scale_value = self.const_value(scale);
-        // Upstream `aarch64/regalloc.py` `_prepare_op_gc_load_indexed`
-        // asserts factor == 1. This backend accepts the x86 factor set
-        // (`x86/runner.py` `load_supported_factors`) so `rewrite.py`
-        // `emit_gc_load_or_indexed` can pass 2/4/8 through; the emitter
-        // folds it into `ADD_rr_shifted`.
         if !matches!(scale_value, 1 | 2 | 4 | 8) {
             panic!("aarch64 GcLoadIndexed factor must be 1, 2, 4, or 8 (got {scale_value})");
         }
@@ -1479,11 +1474,6 @@ impl<'a> RegAlloc<'a> {
         let value_loc = self.make_sure_var_in_reg(value, tp_val, &args, None, false);
         let index_loc = self.make_sure_var_in_reg(index, Type::Int, &args, None, false);
         let scale_value = self.const_value(scale);
-        // Upstream `aarch64/regalloc.py` `prepare_op_gc_store_indexed`
-        // asserts factor == 1. This backend accepts the x86 factor set
-        // (`x86/runner.py` `load_supported_factors`) so `rewrite.py`
-        // `emit_gc_load_or_indexed` can pass 2/4/8 through; the emitter
-        // folds it into `ADD_rr_shifted`.
         if !matches!(scale_value, 1 | 2 | 4 | 8) {
             panic!("aarch64 GcStoreIndexed factor must be 1, 2, 4, or 8 (got {scale_value})");
         }
