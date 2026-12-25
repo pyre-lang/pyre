@@ -20,11 +20,11 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
-use majit_charon_reader::Llbc;
 use majit_charon_reader::ullbc::{
     CallFunc, CallKind, CallPayload, FunDecl, FunId, NameSeg, Operand, Place, PlaceKind,
     ProjectionElem, Rvalue, StmtKind, TermKind, TyRef, TypeDeclKind, Unstructured,
 };
+use majit_charon_reader::{Llbc, UniqueLocalDef};
 
 /// Per-crate memo of [`root_registration_effect`], keyed by FunDecl id
 /// (`GraphAnalyzer._analyzed_calls`). `Mutex` so [`super::LowerContext`]
@@ -83,9 +83,8 @@ pub(super) fn slot_is_local_aggregate(
     _mir_bb: usize,
     arg: &Operand,
 ) -> bool {
-    let n = body.locals.locals.len();
-    let defs = super::local_def_counts(body, llbc, n);
-    follow_to_local_aggregate(arg, body, llbc, &defs, 0, &mut Vec::new())
+    let defs = super::unique_local_defs(llbc, body);
+    follow_to_local_aggregate(arg, body, llbc, defs, 0, &mut Vec::new())
 }
 
 /// Per-local `dest_only_dropped`: the local is never read, moved, borrowed
@@ -564,7 +563,7 @@ fn follow_to_local_aggregate(
     op: &Operand,
     body: &Unstructured,
     llbc: &Llbc,
-    defs: &[usize],
+    defs: &[UniqueLocalDef],
     depth: u32,
     visiting: &mut Vec<usize>,
 ) -> bool {
@@ -582,42 +581,68 @@ fn follow_to_local_aggregate(
     if visiting.contains(&l) {
         return false;
     }
-    if defs.get(l).copied() != Some(1) {
+    let Some(def) = defs.get(l).copied() else {
         return false;
-    }
+    };
     visiting.push(l);
-    let ok = match unique_assign_rvalue(body, llbc, l) {
-        Some(Rvalue::Use(next, _)) => {
-            follow_to_local_aggregate(next, body, llbc, defs, depth + 1, visiting)
-        }
-        Some(Rvalue::Ref { place, .. } | Rvalue::RawPtr { place, .. }) => {
-            match &place.kind {
-                PlaceKind::Local(_) => ends_at_local_aggregate(place, body, llbc),
-                // `&raw mut (*p)` / `&mut *p`: the Deref is a reborrow of a
-                // pointer temporary. Follow `p`; a heap pointer or argument
-                // still fails at that local's unique def.
-                PlaceKind::Projection(inner, ProjectionElem::Atom(elem)) if elem == "Deref" => {
-                    let next = Operand::Copy((**inner).clone());
-                    follow_to_local_aggregate(&next, body, llbc, defs, depth + 1, visiting)
+    let ok = match def {
+        UniqueLocalDef::Assign { bb, stmt } => {
+            match body
+                .body()
+                .get(bb as usize)
+                .and_then(|b| b.statements.get(stmt as usize))
+                .and_then(|s| s.stmt_kind_ref().ok())
+            {
+                Some(StmtKind::Assign(_, Rvalue::Use(next, _))) => {
+                    follow_to_local_aggregate(next, body, llbc, defs, depth + 1, visiting)
+                }
+                Some(StmtKind::Assign(
+                    _,
+                    Rvalue::Ref { place, .. } | Rvalue::RawPtr { place, .. },
+                )) => match &place.kind {
+                    PlaceKind::Local(_) => ends_at_local_aggregate(place, body, llbc),
+                    // `&raw mut (*p)` / `&mut *p`: the Deref is a reborrow of a
+                    // pointer temporary. Follow `p`; a heap pointer or argument
+                    // still fails at that local's unique def.
+                    PlaceKind::Projection(inner, ProjectionElem::Atom(elem)) if elem == "Deref" => {
+                        let next = Operand::Copy((**inner).clone());
+                        follow_to_local_aggregate(&next, body, llbc, defs, depth + 1, visiting)
+                    }
+                    _ => false,
+                },
+                Some(StmtKind::Assign(_, Rvalue::Cast(_, next, dest_ty))) => {
+                    let src_ty = super::operand_tyref(next);
+                    src_ty.is_some_and(|src| ty_is_pointer(src, llbc))
+                        && ty_is_pointer(dest_ty, llbc)
+                        && follow_to_local_aggregate(next, body, llbc, defs, depth + 1, visiting)
                 }
                 _ => false,
             }
-        }
-        Some(Rvalue::Cast(_, next, dest_ty)) => {
-            let src_ty = super::operand_tyref(next);
-            src_ty.is_some_and(|src| ty_is_pointer(src, llbc))
-                && ty_is_pointer(dest_ty, llbc)
-                && follow_to_local_aggregate(next, body, llbc, defs, depth + 1, visiting)
         }
         // Unique Call dest of a pointer type whose receiver is a
         // `FrameBox`: the handle is the frame word (`frame_box`), so the
         // pointer read out of it is that livevar. Follow the receiver; an
         // argument or heap-held handle still fails
         // `ends_at_local_aggregate`.
-        None => unique_pointer_call_first_arg(body, llbc, l).is_some_and(|first| {
-            follow_to_local_aggregate(&first, body, llbc, defs, depth + 1, visiting)
-        }),
-        _ => false,
+        UniqueLocalDef::Call { bb } => {
+            let first = body
+                .body()
+                .get(bb as usize)
+                .and_then(|b| b.term_ref(llbc).ok())
+                .and_then(|term| match term {
+                    TermKind::Call { call, .. } if ty_is_pointer(&call.dest.ty, llbc) => {
+                        call.args.first().filter(|first| {
+                            super::operand_tyref(first)
+                                .is_some_and(|ty| super::frame_box::tyref_is_frame_box(ty, llbc))
+                        })
+                    }
+                    _ => None,
+                });
+            first.is_some_and(|first| {
+                follow_to_local_aggregate(first, body, llbc, defs, depth + 1, visiting)
+            })
+        }
+        UniqueLocalDef::None | UniqueLocalDef::Multiple => false,
     };
     visiting.pop();
     ok
@@ -635,74 +660,6 @@ fn ends_at_local_aggregate(place: &Place, body: &Unstructured, llbc: &Llbc) -> b
             .locals
             .get(base)
             .is_some_and(|local| !ty_is_pointer(&local.ty, llbc))
-}
-
-fn unique_assign_rvalue<'a>(
-    body: &'a Unstructured,
-    llbc: &Llbc,
-    local: usize,
-) -> Option<&'a Rvalue> {
-    let forward = super::forward_reachable_mask(llbc, body);
-    let mut found = None;
-    for (i, bb) in body.body().iter().enumerate() {
-        if !forward.get(i).copied().unwrap_or(false) {
-            continue;
-        }
-        for st in &bb.statements {
-            if let Ok(StmtKind::Assign(place, rv)) = st.stmt_kind_ref()
-                && matches!(place.kind, PlaceKind::Local(l) if l as usize == local)
-            {
-                if found.is_some() {
-                    return None;
-                }
-                found = Some(rv);
-            }
-        }
-        if let Ok(TermKind::Call { call, .. }) = bb.term_ref(llbc)
-            && matches!(call.dest.kind, PlaceKind::Local(l) if l as usize == local)
-        {
-            return None;
-        }
-    }
-    found
-}
-
-/// First argument of the unique Call that defines `local`, when that Call's
-/// destination is a pointer. `unique_assign_rvalue` returns `None` for a
-/// Call dest. Only a `FrameBox` receiver qualifies: any other callee may
-/// return a pointer unrelated to its argument.
-fn unique_pointer_call_first_arg(
-    body: &Unstructured,
-    llbc: &Llbc,
-    local: usize,
-) -> Option<Operand> {
-    let forward = super::forward_reachable_mask(llbc, body);
-    let mut found = None;
-    for (bb_idx, bb) in body.body().iter().enumerate() {
-        if !forward.get(bb_idx).copied().unwrap_or(false) {
-            continue;
-        }
-        let Ok(TermKind::Call { call, .. }) = bb.term_ref(llbc) else {
-            continue;
-        };
-        if !matches!(call.dest.kind, PlaceKind::Local(l) if l as usize == local) {
-            continue;
-        }
-        if found.is_some() {
-            return None;
-        }
-        if !ty_is_pointer(&call.dest.ty, llbc) {
-            return None;
-        }
-        found = call.args.first().cloned().filter(|first| {
-            super::operand_tyref(first)
-                .is_some_and(|ty| super::frame_box::tyref_is_frame_box(ty, llbc))
-        });
-        if found.is_none() {
-            return None;
-        }
-    }
-    found
 }
 
 pub(in crate::front::mir) fn drop_method_id(llbc: &Llbc, adt_id: u64) -> Option<u64> {

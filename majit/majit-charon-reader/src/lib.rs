@@ -1143,6 +1143,12 @@ impl Llbc {
         lookup_dedup(&self.dedup_body, id)
     }
 
+    /// Upper bound (exclusive) on ids stored in [`Self::dedup_body`].
+    /// `dedup_body` is sorted and deduplicated by id on load.
+    pub fn dedup_body_table_len(&self) -> usize {
+        self.dedup_body.last().map_or(0, |(id, _)| *id as usize + 1)
+    }
+
     /// A trait-ref body stored under its own hash-cons id space.
     pub fn dedup_trait_body(&self, id: u64) -> Option<&serde_json::Value> {
         lookup_dedup(&self.dedup_trait, id)

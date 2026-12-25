@@ -3794,12 +3794,8 @@ impl FrameState {
         // (`rnone.py` `rtype_is_None` is `getkind(v.concretetype)`).
         // `Variable.copy` already copies that cell (`copygraph`,
         // `SSA_to_SSI`); annotation stays None as in `Variable(v)`.
-        let copy_var = |v: &Variable, graph: &mut FunctionGraph| -> Variable {
-            let mut nv = graph.alloc_value_var();
-            nv.rename_from(v);
-            nv.set_concretetype(v.concretetype());
-            nv
-        };
+        let copy_var =
+            |v: &Variable, _graph: &mut FunctionGraph| -> Variable { v.copy_for_framestate() };
         let copy_hlvalue = |h: &Hlvalue, graph: &mut FunctionGraph| -> Hlvalue {
             match h {
                 Hlvalue::Variable(src) => Hlvalue::Variable(copy_var(src, graph)),

@@ -11430,21 +11430,26 @@ pub(in crate::front::mir) fn pair_len_shadows(
     // (`rlist.py` `ll_reverse`). A length slot would make that dest a
     // window and JOIN at the reverse edge. Window consumers are
     // `rffi.ptradd` / `rgc.ll_arraycopy` / `rlist.py` `ll_listsetslice`.
-    for (i, local) in body.locals.locals.iter().enumerate() {
-        if !tyref_is_mut_u8_slice(&local.ty, llbc) {
-            continue;
-        }
-        let Some(watched) = rust_vec_deref_reverse_only_watched(body, llbc, i) else {
-            continue;
-        };
-        for w in watched.iter() {
-            if body
-                .locals
-                .locals
-                .get(w)
-                .is_some_and(|loc| tyref_is_mut_u8_slice(&loc.ty, llbc))
-            {
-                list_views[w] = true;
+    if body_has_core_slice_reverse_call(body, llbc) {
+        let reverse_ids = core_slice_reverse_fn_ids(llbc);
+        for (i, local) in body.locals.locals.iter().enumerate() {
+            if !tyref_is_mut_u8_slice(&local.ty, llbc) {
+                continue;
+            }
+            let Some(watched) =
+                rust_vec_deref_reverse_only_watched_with_ids(body, llbc, i, reverse_ids)
+            else {
+                continue;
+            };
+            for w in watched.iter() {
+                if body
+                    .locals
+                    .locals
+                    .get(w)
+                    .is_some_and(|loc| tyref_is_mut_u8_slice(&loc.ty, llbc))
+                {
+                    list_views[w] = true;
+                }
             }
         }
     }
@@ -15528,12 +15533,25 @@ fn slice_forward_source(rvalue: &Rvalue) -> Option<usize> {
     }
 }
 
-/// Watched set of `local` when every use is a forwarding copy / reborrow
-/// or `<[T]>::reverse`. `None` when a window consumer is in the set.
 fn rust_vec_deref_reverse_only_watched(
     body: &Unstructured,
     llbc: &Llbc,
     local: usize,
+) -> Option<bit_set::BitSet> {
+    if !body_has_core_slice_reverse_call(body, llbc) {
+        return None;
+    }
+    let reverse_ids = core_slice_reverse_fn_ids(llbc);
+    rust_vec_deref_reverse_only_watched_with_ids(body, llbc, local, reverse_ids)
+}
+
+/// Watched set of `local` when every use is a forwarding copy / reborrow
+/// or `<[T]>::reverse`. `None` when a window consumer is in the set.
+fn rust_vec_deref_reverse_only_watched_with_ids(
+    body: &Unstructured,
+    llbc: &Llbc,
+    local: usize,
+    reverse_ids: &[u64],
 ) -> Option<bit_set::BitSet> {
     let mut watched = bit_set::BitSet::new();
     watched.insert(local);
@@ -15610,24 +15628,15 @@ fn rust_vec_deref_reverse_only_watched(
                 let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
                     return None;
                 };
-                let Some(fd) = llbc.fn_by_id(*id) else {
+                if !reverse_ids.contains(id) {
                     return None;
-                };
-                let segments: Vec<String> = fd
-                    .item_meta
-                    .name_path_str()
-                    .split("::")
-                    .map(str::to_string)
-                    .collect();
+                }
                 let arg_local =
                     operand_local(call.args.first()).or_else(|| match call.args.first()? {
                         Operand::Copy(place) | Operand::Move(place) => place_base_local(place),
                         Operand::Const(_) => None,
                     });
-                if !is_core_slice_reverse(&segments)
-                    || call.args.len() != 1
-                    || arg_local.is_none_or(|arg| !watched.contains(arg))
-                {
+                if call.args.len() != 1 || arg_local.is_none_or(|arg| !watched.contains(arg)) {
                     return None;
                 }
                 reverses += 1;

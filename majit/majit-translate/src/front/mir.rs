@@ -13422,43 +13422,26 @@ pub fn residual_rbigint_gc_root_escapes(llbc: &Llbc) -> Vec<(String, String)> {
 }
 
 /// Definitions of each MIR local: an `Assign` into the bare local, or a
-/// `Call` whose destination is that local.  A projection write is not a
-/// definition of the local.  [`owned_builder_dest_locals`] and
-/// [`is_fresh_str_builder`] both count through here so the candidate list
-/// and the proof cannot drift.
-fn local_def_counts(body: &Unstructured, llbc: &Llbc, n: usize) -> Vec<usize> {
-    let mut def_count = vec![0usize; n];
-    let forward_blocks = forward_reachable_mask(llbc, body);
-    for (bb_idx, bb) in body.body().iter().enumerate() {
-        if !forward_blocks[bb_idx] {
-            continue;
-        }
-        for st in &bb.statements {
-            if let Ok(StmtKind::Assign(place, _)) = st.stmt_kind_ref()
-                && let &PlaceKind::Local(i) = &place.kind
-                && (i as usize) < n
-            {
-                def_count[i as usize] += 1;
-            }
-        }
-        if let Ok(TermKind::Call { call, .. }) = bb.term_ref(llbc)
-            && let &PlaceKind::Local(i) = &call.dest.kind
-            && (i as usize) < n
-        {
-            def_count[i as usize] += 1;
-        }
-    }
-    def_count
-}
-
 /// Whether local `c` is an owned functional-concat accumulator: not the
 /// return slot, not a parameter, declared as a by-value `Wtf8Buf` or
-/// `String`, and defined exactly once.
-fn owned_single_def_builder(body: &Unstructured, llbc: &Llbc, c: usize, def_count: usize) -> bool {
+/// `String`, and defined exactly once in the forward-reachable body.
+fn owned_single_def_builder(
+    body: &Unstructured,
+    llbc: &Llbc,
+    c: usize,
+    def: Option<majit_charon_reader::UniqueLocalDef>,
+) -> bool {
     let n = body.locals.locals.len();
     let arg_count = body.locals.arg_count as usize;
+    let is_unique = matches!(
+        def,
+        Some(
+            majit_charon_reader::UniqueLocalDef::Assign { .. }
+                | majit_charon_reader::UniqueLocalDef::Call { .. }
+        )
+    );
     (arg_count + 1..n).contains(&c)
-        && def_count == 1
+        && is_unique
         && tyref_is_owned_str_builder(&body.locals.locals[c].ty, llbc)
 }
 
@@ -13474,9 +13457,9 @@ fn owned_single_def_builder(body: &Unstructured, llbc: &Llbc, c: usize, def_coun
 /// Resolved on demand from the body, no per-local side table.
 fn owned_builder_dest_locals(body: &Unstructured, llbc: &Llbc) -> Vec<usize> {
     let n = body.locals.locals.len();
-    let def_count = local_def_counts(body, llbc, n);
+    let defs = unique_local_defs(llbc, body);
     (0..n)
-        .filter(|&c| owned_single_def_builder(body, llbc, c, def_count[c]))
+        .filter(|&c| owned_single_def_builder(body, llbc, c, defs.get(c).copied()))
         .collect()
 }
 
@@ -15495,29 +15478,35 @@ pub(crate) fn resolve_to_producer_op(
     let mut current = var.clone();
     let mut visited: Vec<u64> = Vec::new();
     loop {
-        if visited.contains(&current.id()) {
+        let current_id = current.id();
+        if visited.contains(&current_id) {
             return None; // cycle guard
         }
-        visited.push(current.id());
+        visited.push(current_id);
 
-        // (1) Produced directly by an op in some block?
-        for block in &graph.blocks {
-            for (idx, op) in block.operations.iter().enumerate() {
-                if op.result.as_ref().is_some_and(|r| r.id() == current.id()) {
-                    return Some((block.id, idx));
-                }
+        // Single reverse pass: recently emitted ops live near the tail, and an
+        // op producer always takes precedence over a block inputarg match.
+        let mut inputarg_owner: Option<(BlockId, usize)> = None;
+        for block in graph.blocks.iter().rev() {
+            if let Some((idx, _)) = block
+                .operations
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(_, op)| op.result.as_ref().is_some_and(|r| r.id() == current_id))
+            {
+                return Some((block.id, idx));
+            }
+            if inputarg_owner.is_none()
+                && let Some(pos) = block.inputargs.iter().position(|a| a.id() == current_id)
+            {
+                inputarg_owner = Some((block.id, pos));
             }
         }
 
         // (2) Otherwise it is a block inputarg — follow the single
         // incoming Link's matching positional arg back one block.
-        let (owner, pos) = graph.blocks.iter().find_map(|block| {
-            block
-                .inputargs
-                .iter()
-                .position(|a| a.id() == current.id())
-                .map(|pos| (block.id, pos))
-        })?;
+        let (owner, pos) = inputarg_owner?;
         let mut incoming = graph
             .blocks
             .iter()

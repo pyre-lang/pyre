@@ -6344,6 +6344,11 @@ pub(in crate::front::mir) struct LlbcDerived {
         std::sync::OnceLock<rustc_hash::FxHashMap<u64, u64>>,
     /// `TypeDecl::def_id` of `alloc::vec::Vec` in this artefact (`views::alloc_vec_type_decl_id`).
     pub(in crate::front::mir) alloc_vec_type_decl_id: std::sync::OnceLock<Option<u64>>,
+    /// Memoized `tyref_raw_ptr_pointee_is_string_value` indexed by Charon dedup id
+    /// (`0 = unknown, 1 = false, 2 = true`).
+    raw_ptr_pointee_is_string: std::sync::OnceLock<Box<[std::sync::atomic::AtomicU8]>>,
+    /// `FunDecl::def_id`s matching `core::slice::<Impl>::reverse` in this artefact.
+    pub(in crate::front::mir) core_slice_reverse_fn_ids: std::sync::OnceLock<Vec<u64>>,
     /// Local generic struct `def_id`s with two or more distinct concrete
     /// suffixes. `struct_instantiation_suffix` splits those declarations
     /// (`bookkeeper.py` `getuniqueclassdef`); a single observed suffix
@@ -10493,8 +10498,10 @@ fn is_str_length_overlay_declaration(path: &str) -> bool {
     if is_str_length_field_class_root(path) {
         return true;
     }
-    let stripped = strip_crate_prefix(path);
-    stripped != path && stripped.contains("::") && is_str_length_field_class_root(&stripped)
+    let Some((_, stripped)) = path.split_once("::") else {
+        return false;
+    };
+    stripped.contains("::") && is_str_length_field_class_root(stripped)
 }
 
 pub(crate) fn is_str_length_field_class_root(root: &str) -> bool {
@@ -10562,7 +10569,12 @@ fn is_wtf8_str_layout_declaration(path: &str) -> bool {
 
 #[cfg(test)]
 mod wtf8_layout_tests {
-    use super::is_wtf8_str_layout_declaration;
+    use super::{
+        is_core_slice_reverse_path, is_str_length_overlay_declaration,
+        is_wtf8_str_layout_declaration, tyref_raw_ptr_pointee_is_string_value,
+    };
+    use majit_charon_reader::Llbc;
+    use majit_charon_reader::ullbc::TyRef;
 
     #[test]
     fn is_wtf8_str_layout_declaration_edge_cases() {
@@ -10579,6 +10591,120 @@ mod wtf8_layout_tests {
         assert!(is_wtf8_str_layout_declaration(
             "my_crate::rustpython_wtf8::Wtf8Buf"
         ));
+    }
+
+    #[test]
+    fn is_str_length_overlay_declaration_edge_cases() {
+        assert!(!is_str_length_overlay_declaration(""));
+        assert!(!is_str_length_overlay_declaration(
+            "other::LowlevelStringHeader"
+        ));
+        assert!(!is_str_length_overlay_declaration(
+            "lowlevel_string::OtherHeader"
+        ));
+        assert!(is_str_length_overlay_declaration(
+            "lowlevel_string::LowlevelStringHeader"
+        ));
+        assert!(is_str_length_overlay_declaration(
+            "some_crate::lowlevel_string::LowlevelStringHeader"
+        ));
+        assert!(!is_str_length_overlay_declaration(
+            "a::b::lowlevel_string::LowlevelStringHeader"
+        ));
+    }
+
+    #[test]
+    fn is_core_slice_reverse_path_matches_expected_shape() {
+        assert!(is_core_slice_reverse_path("core::slice::<Impl>::reverse"));
+        assert!(is_core_slice_reverse_path(
+            "core::slice::<Impl>::reverse__spec_foo"
+        ));
+        assert!(!is_core_slice_reverse_path("core::slice::<Impl>::sort"));
+        assert!(!is_core_slice_reverse_path("alloc::slice::<Impl>::reverse"));
+        assert!(!is_core_slice_reverse_path(
+            "core::slice::<Impl>::sub::reverse"
+        ));
+    }
+
+    #[test]
+    fn raw_ptr_pointee_is_string_value_memoizes_true_and_false() {
+        let span = serde_json::json!({
+            "data": {
+                "file_id": 0,
+                "beg": {"line": 1, "col": 0},
+                "end": {"line": 1, "col": 1}
+            }
+        });
+        let item_meta = |name: &str| {
+            serde_json::json!({
+                "name": [{ "Ident": [name, 0] }],
+                "span": span,
+                "source_text": null,
+                "attr_info": {
+                    "attributes": [],
+                    "inline": null,
+                    "rename": null,
+                    "public": true
+                },
+                "is_local": true
+            })
+        };
+        let json = serde_json::json!({
+            "charon_version": "0.1.201",
+            "has_errors": false,
+            "translated": {
+                "crate_name": "test",
+                "type_decls": [],
+                "fun_decls": [],
+                "global_decls": [
+                    {
+                        "def_id": 0,
+                        "item_meta": item_meta("G_STR"),
+                        "global_kind": "Static",
+                        "ty": {
+                            "Value": [0, {
+                                "RawPtr": [{
+                                    "Adt": {
+                                        "id": 0,
+                                        "builtin": "Str",
+                                        "generics": { "types": [], "regions": [], "const_generics": [], "trait_refs": [] }
+                                    }
+                                }, "Shared"]
+                            }]
+                        }
+                    },
+                    {
+                        "def_id": 1,
+                        "item_meta": item_meta("G_INT"),
+                        "global_kind": "Static",
+                        "ty": {
+                            "Value": [1, {
+                                "RawPtr": [{ "Scalar": { "Integer": { "Signed": "I64" } } }, "Shared"]
+                            }]
+                        }
+                    }
+                ],
+                "trait_decls": [],
+                "trait_impls": []
+            }
+        });
+        let llbc = Llbc::from_slice(&serde_json::to_vec(&json).unwrap()).unwrap();
+        let str_dedup = TyRef::Dedup { id: 0 };
+        let int_dedup = TyRef::Dedup { id: 1 };
+        let str_inline = TyRef::Inline {
+            value: (0, llbc.dedup_body(0).unwrap().clone().into()),
+        };
+        assert!(tyref_raw_ptr_pointee_is_string_value(&str_dedup, &llbc));
+        assert!(tyref_raw_ptr_pointee_is_string_value(&str_dedup, &llbc));
+        assert!(tyref_raw_ptr_pointee_is_string_value(&str_inline, &llbc));
+        assert!(!tyref_raw_ptr_pointee_is_string_value(&int_dedup, &llbc));
+        assert!(!tyref_raw_ptr_pointee_is_string_value(&int_dedup, &llbc));
+        let table = super::llbc_derived(&llbc)
+            .raw_ptr_pointee_is_string
+            .get()
+            .expect("memo table initialized");
+        assert_eq!(table[0].load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert_eq!(table[1].load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 }
 
@@ -12117,6 +12243,57 @@ fn split_spelling_head_args(spelling: &str) -> (&str, Vec<&str>) {
     (head, split_top_level_type_args(inner))
 }
 
+/// Zero-alloc equivalent of `views::is_core_slice_reverse` on a `name_path_str`.
+pub(in crate::front::mir) fn is_core_slice_reverse_path(path: &str) -> bool {
+    let mut parts = path.split("::");
+    matches!(
+        (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ),
+        (Some("core"), Some("slice"), Some("<Impl>"), Some(leaf), None)
+            if crate::front::clause_spec::template_callable_leaf(leaf) == "reverse"
+    )
+}
+
+pub(in crate::front::mir) fn core_slice_reverse_fn_ids(llbc: &Llbc) -> &[u64] {
+    llbc_derived(llbc)
+        .core_slice_reverse_fn_ids
+        .get_or_init(|| {
+            llbc.iter_fun_decls()
+                .filter(|fd| is_core_slice_reverse_path(fd.item_meta.name_path_str()))
+                .map(|fd| fd.def_id)
+                .collect()
+        })
+}
+
+pub(in crate::front::mir) fn body_has_core_slice_reverse_call(
+    body: &Unstructured,
+    llbc: &Llbc,
+) -> bool {
+    let reverse_ids = core_slice_reverse_fn_ids(llbc);
+    if reverse_ids.is_empty() {
+        return false;
+    }
+    let forward_blocks = forward_reachable_mask(llbc, body);
+    for (bb_idx, bb) in body.body().iter().enumerate() {
+        if !forward_blocks[bb_idx] {
+            continue;
+        }
+        if let Ok(TermKind::Call { call, .. }) = bb.term_ref(llbc)
+            && let CallFunc::Regular(reg) = &call.func
+            && let CallKind::Fun(FunId::Regular { id }) = &reg.kind
+            && reverse_ids.contains(id)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Whether the pointee of exactly one raw-pointer layer is a string-family
 /// value.  This is deliberately narrower than teaching
 /// [`strip_ty_wrappers`] to erase `RawPtr`: ordinary typed raw pointers retain
@@ -12126,14 +12303,38 @@ pub(in crate::front::mir) fn tyref_raw_ptr_pointee_is_string_value(
     ty: &TyRef,
     llbc: &Llbc,
 ) -> bool {
-    let Some(pointee) = tyref_node(ty, llbc)
+    use std::sync::atomic::{AtomicU8, Ordering};
+    let cache_slot = match ty {
+        TyRef::Dedup { id } | TyRef::Inline { value: (id, _) } => {
+            let table = llbc_derived(llbc)
+                .raw_ptr_pointee_is_string
+                .get_or_init(|| {
+                    let len = llbc.dedup_body_table_len();
+                    std::iter::repeat_with(|| AtomicU8::new(0))
+                        .take(len)
+                        .collect::<Vec<_>>()
+                        .into_boxed_slice()
+                });
+            usize::try_from(*id).ok().and_then(|idx| table.get(idx))
+        }
+        TyRef::Other(_) => None,
+    };
+    if let Some(slot) = cache_slot {
+        match slot.load(Ordering::Relaxed) {
+            1 => return false,
+            2 => return true,
+            _ => {}
+        }
+    }
+    let result = tyref_node(ty, llbc)
         .and_then(|n| strip_ty_wrappers(n, llbc))
         .and_then(|n| n.as_object()?.get("RawPtr")?.as_array()?.first())
         .and_then(|n| strip_ty_wrappers(n, llbc))
-    else {
-        return false;
-    };
-    node_is_string_value(pointee, llbc)
+        .is_some_and(|pointee| node_is_string_value(pointee, llbc));
+    if let Some(slot) = cache_slot {
+        slot.store(if result { 2 } else { 1 }, Ordering::Relaxed);
+    }
+    result
 }
 
 pub(in crate::front::mir) fn node_is_string_value(node: &serde_json::Value, llbc: &Llbc) -> bool {

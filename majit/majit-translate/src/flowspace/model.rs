@@ -4162,7 +4162,7 @@ pub struct VariableInner {
     /// `VariableInner` holding this prefix value; `rename`/`set_name`
     /// through any reference is observed by all since they share the
     /// one object.
-    _name: std::cell::RefCell<String>,
+    _name: std::cell::RefCell<std::borrow::Cow<'static, str>>,
     /// Lazy numbering counter (upstream `Variable._nr`).
     _nr: std::cell::Cell<i64>,
     /// RPython `Variable.annotation` (set by the annotator). The inner
@@ -4236,7 +4236,7 @@ impl Variable {
         // `_name = self.dummyname; _nr = -1; annotation = None`.
         Variable(Rc::new(VariableInner {
             id: alloc_var_id(),
-            _name: std::cell::RefCell::new(DUMMYNAME.to_owned()),
+            _name: std::cell::RefCell::new(std::borrow::Cow::Borrowed(DUMMYNAME)),
             _nr: std::cell::Cell::new(-1),
             annotation: std::cell::RefCell::new(None),
             concretetype: std::cell::RefCell::new(None),
@@ -4254,14 +4254,18 @@ impl Variable {
     /// number for this Variable's prefix from the shared namesdict.
     pub fn name(&self) -> String {
         let mut nr = self._nr.get();
-        let prefix = self._name.borrow().clone();
+        let prefix = self._name.borrow();
         if nr == -1 {
             let mut nd = NAMESDICT.lock();
-            let entry = nd
-                .entry(prefix.clone())
-                .or_insert_with(|| (prefix.clone(), 0));
-            nr = entry.1 as i64;
-            entry.1 += 1;
+            if let Some(entry) = nd.get_mut(prefix.as_ref()) {
+                nr = entry.1 as i64;
+                entry.1 += 1;
+            } else {
+                let owned = prefix.as_ref().to_owned();
+                let entry = nd.entry(owned.clone()).or_insert((owned, 0));
+                nr = entry.1 as i64;
+                entry.1 += 1;
+            }
             self._nr.set(nr);
         }
         format!("{}{}", prefix, nr)
@@ -4269,13 +4273,13 @@ impl Variable {
 
     /// RPython `Variable.renamed` (property).
     pub fn renamed(&self) -> bool {
-        *self._name.borrow() != DUMMYNAME
+        self._name.borrow().as_ref() != DUMMYNAME
     }
 
     /// Generator flowspace needs the pre-numbered name prefix that
     /// upstream reads as `v._name`.
     pub fn name_prefix(&self) -> String {
-        self._name.borrow().clone()
+        self._name.borrow().as_ref().to_owned()
     }
 
     /// RPython `Variable.rename(name)`.
@@ -4286,10 +4290,10 @@ impl Variable {
     /// handles the string case, `rename_from(&Variable)` handles the
     /// Variable case — see `set_name_from`).
     pub fn rename(&mut self, name: &str) {
-        if *self._name.borrow() != DUMMYNAME {
+        if self._name.borrow().as_ref() != DUMMYNAME {
             return;
         }
-        *self._name.borrow_mut() = clean_name(name);
+        *self._name.borrow_mut() = std::borrow::Cow::Owned(clean_name(name));
         self._nr.set(-1);
     }
 
@@ -4302,11 +4306,11 @@ impl Variable {
     /// already cleaned). Does NOT copy annotation/concretetype —
     /// `Variable(v).__init__` leaves `annotation = None`.
     pub fn rename_from(&mut self, other: &Variable) {
-        if *self._name.borrow() != DUMMYNAME {
+        if self._name.borrow().as_ref() != DUMMYNAME {
             return;
         }
         let other_name = other._name.borrow().clone();
-        if other_name == DUMMYNAME {
+        if other_name.as_ref() == DUMMYNAME {
             return;
         }
         *self._name.borrow_mut() = other_name;
@@ -4324,7 +4328,7 @@ impl Variable {
 
     /// RPython `Variable.set_name(name, nr)` (for wrapper.py).
     pub fn set_name(&mut self, name: String, nr: i64) {
-        *self._name.borrow_mut() = name;
+        *self._name.borrow_mut() = std::borrow::Cow::Owned(name);
         self._nr.set(nr);
     }
 
@@ -4368,6 +4372,20 @@ impl Variable {
         *newvar.annotation.borrow_mut() = self.annotation.borrow().clone();
         *newvar.concretetype.borrow_mut() = self.concretetype.borrow().clone();
         newvar
+    }
+
+    /// Fresh identity copying `_name` prefix and `concretetype`, leaving
+    /// `_nr = -1` and `annotation = None`. Matches `FrameState::copy`'s
+    /// `alloc_value_var()` + `rename_from(self)` + `set_concretetype(self.concretetype())`
+    /// without allocating a throwaway `DUMMYNAME` buffer or touching `concretetype` twice.
+    pub fn copy_for_framestate(&self) -> Self {
+        Variable(Rc::new(VariableInner {
+            id: alloc_var_id(),
+            _name: std::cell::RefCell::new(self._name.borrow().clone()),
+            _nr: std::cell::Cell::new(-1),
+            annotation: std::cell::RefCell::new(None),
+            concretetype: std::cell::RefCell::new(self.concretetype.borrow().clone()),
+        }))
     }
 
     /// Shortcut for `self.concretetype.borrow().clone()` — returns the
@@ -9150,5 +9168,32 @@ mod tests {
         assert!(var.has_concretetype());
         var.set_concretetype(None);
         assert!(!var.has_concretetype());
+    }
+
+    #[test]
+    fn variable_copy_for_framestate_preserves_prefix_and_concretetype() {
+        let mut src = Variable::new();
+        assert!(!src.renamed());
+        assert_eq!(src.name_prefix(), DUMMYNAME);
+        let unrenamed_copy = src.copy_for_framestate();
+        assert_ne!(unrenamed_copy.id(), src.id());
+        assert_eq!(unrenamed_copy.name_prefix(), DUMMYNAME);
+        assert_eq!(unrenamed_copy.nr(), -1);
+        assert!(unrenamed_copy.annotation.borrow().is_none());
+        assert!(!unrenamed_copy.has_concretetype());
+
+        src.rename("slot");
+        let _ = src.name();
+        assert_ne!(src.nr(), -1);
+        *src.annotation.borrow_mut() = Some(Rc::new(SomeValue::Impossible));
+        let ty = crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Signed;
+        src.set_concretetype(Some(ty.clone()));
+
+        let copy = src.copy_for_framestate();
+        assert_ne!(copy.id(), src.id());
+        assert_eq!(copy.name_prefix(), src.name_prefix());
+        assert_eq!(copy.nr(), -1);
+        assert!(copy.annotation.borrow().is_none());
+        assert_eq!(copy.concretetype(), Some(ty));
     }
 }

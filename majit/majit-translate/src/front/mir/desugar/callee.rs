@@ -3186,10 +3186,15 @@ impl ScanCache {
     /// One pass of [`is_fresh_str_builder`] over every local.
     pub(in crate::front::mir) fn precompute_fresh(&self, body: &Unstructured, llbc: &Llbc) {
         let n = self.n();
-        let def_count = local_def_counts(body, llbc, n);
+        let defs = unique_local_defs(llbc, body);
         let mut fresh = self.fresh.borrow_mut();
         for i in 0..n {
-            fresh[i] = Some(owned_single_def_builder(body, llbc, i, def_count[i]));
+            fresh[i] = Some(owned_single_def_builder(
+                body,
+                llbc,
+                i,
+                defs.get(i).copied(),
+            ));
         }
     }
 }
@@ -4275,9 +4280,8 @@ pub(in crate::front::mir) fn is_fresh_str_builder(
     {
         return hit;
     }
-    let n = body.locals.locals.len();
-    let count = local_def_counts(body, llbc, n).get(c).copied().unwrap_or(0);
-    let result = owned_single_def_builder(body, llbc, c, count);
+    let def = unique_local_defs(llbc, body).get(c).copied();
+    let result = owned_single_def_builder(body, llbc, c, def);
     if c < cache.n() {
         cache.fresh.borrow_mut()[c] = Some(result);
     }
@@ -5167,7 +5171,7 @@ pub(in crate::front::mir) fn operand_place(op: &Operand) -> Option<&Place> {
     }
 }
 
-fn unique_local_defs<'a>(
+pub(in crate::front::mir) fn unique_local_defs<'a>(
     llbc: &Llbc,
     body: &'a Unstructured,
 ) -> &'a [majit_charon_reader::UniqueLocalDef] {

@@ -5035,29 +5035,21 @@ pub(in crate::front::mir) fn unique_assign_rvalue_in_body(
     llbc: &Llbc,
     local: usize,
 ) -> Option<Rvalue> {
-    let forward = forward_reachable_mask(llbc, body);
-    let mut found = None;
-    for (i, bb) in body.body().iter().enumerate() {
-        if !forward.get(i).copied().unwrap_or(false) {
-            continue;
-        }
-        for st in &bb.statements {
-            if let Ok(StmtKind::Assign(place, rv)) = st.stmt_kind_ref()
-                && matches!(place.kind, PlaceKind::Local(l) if l as usize == local)
-            {
-                if found.is_some() {
-                    return None;
-                }
-                found = Some(rv.clone());
-            }
-        }
-        if let Ok(TermKind::Call { call, .. }) = bb.term_ref(llbc)
-            && matches!(call.dest.kind, PlaceKind::Local(l) if l as usize == local)
-        {
-            return None;
-        }
-    }
-    found
+    let majit_charon_reader::UniqueLocalDef::Assign { bb, stmt } =
+        *unique_local_defs(llbc, body).get(local)?
+    else {
+        return None;
+    };
+    let Ok(StmtKind::Assign(_, rv)) = body
+        .body()
+        .get(bb as usize)?
+        .statements
+        .get(stmt as usize)?
+        .stmt_kind_ref()
+    else {
+        return None;
+    };
+    Some(rv.clone())
 }
 
 /// Remap callee argument locals (`local 1` is the first argument) onto the
