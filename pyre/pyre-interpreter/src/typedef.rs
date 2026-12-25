@@ -7273,19 +7273,20 @@ fn set_alloc_for_class(
 /// call descends directly into `w_set_new()` instead of staying a residual
 /// `CallMayForceR`.
 pub fn __majit_wrap_set_descr_new(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    if !args.is_empty() {
-        let cls = args[0];
-        let set_type = crate::typedef::gettypeobject(&pyre_object::setobject::SET_TYPE);
-        if std::ptr::eq(cls, set_type) {
-            return Ok(pyre_object::w_set_new());
-        }
+    if args.is_empty() || args[0].is_null() {
+        return set_new_missing_arg();
     }
-    set_new_slow(args)
+    let cls = args[0];
+    let set_type = crate::typedef::gettypeobject(&pyre_object::setobject::SET_TYPE);
+    if std::ptr::eq(cls, set_type) {
+        return Ok(pyre_object::w_set_new());
+    }
+    set_alloc_for_class(cls, set_type, false)
 }
 
 #[majit_macros::dont_look_inside]
-fn set_new_slow(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    set_descr_new_from(args.first().copied().unwrap_or(pyre_object::PY_NULL), false)
+fn set_new_missing_arg() -> Result<PyObjectRef, crate::PyError> {
+    set_descr_new_from(pyre_object::PY_NULL, false)
 }
 
 crate::builtin_wrapper_descriptor!(
@@ -7623,47 +7624,31 @@ pub fn set_init_from_iterable_impl(
 /// same maxargs explicitly here.
 ///
 /// Published via `builtin_wrapper_descriptor!` mirroring
-/// `__majit_wrap_list_descr_init`: a traced `set()` enters with 1 arg and
-/// skips `clear` when already on `EmptySetStrategy`; a fresh `set(iterable)`
-/// descends to `set_init_iterable_slow`; anything else takes `set_init_slow`.
+/// `setobject.py W_SetObject.descr_init` → `_initialize_set`: clears via
+/// `w_set_clear` and delegates directly to `set_init_from_iterable` with no
+/// `dont_look_inside` barriers on valid set receivers.
 pub fn __majit_wrap_set_descr_init(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
     if args.len() > 2 || args.is_empty() || args[0].is_null() {
-        return set_init_slow(args);
+        return set_init_bad_args(args);
     }
-    let mut set_obj = args[0];
-    if !unsafe { pyre_object::is_exact_type(set_obj, &pyre_object::setobject::SET_TYPE) } {
-        return set_init_slow(args);
+    if !unsafe { pyre_object::is_set(args[0]) } {
+        return set_init_bad_args(args);
     }
-    let has_iterable = args.len() > 1;
-    let mut iterable = if has_iterable {
-        args[1]
+    if args.len() > 1 {
+        let mut set_obj = args[0];
+        let mut iterable = args[1];
+        pyre_object::with_roots!(set_obj, iterable => unsafe {
+            pyre_object::w_set_clear(set_obj);
+        });
+        set_init_from_iterable(set_obj, iterable)?;
     } else {
-        pyre_object::PY_NULL
-    };
-    if !unsafe { pyre_object::setobject::w_set_uses_empty_storage(set_obj) } {
-        pyre_object::with_roots!(set_obj, iterable => set_init_clear(set_obj));
-    }
-    if has_iterable {
-        set_init_iterable_slow(set_obj, iterable)?;
+        unsafe { pyre_object::w_set_clear(args[0]) };
     }
     Ok(pyre_object::w_none())
 }
 
 #[majit_macros::dont_look_inside]
-fn set_init_clear(set_obj: PyObjectRef) {
-    unsafe { pyre_object::w_set_clear(set_obj) };
-}
-
-#[majit_macros::dont_look_inside]
-fn set_init_iterable_slow(
-    set_obj: PyObjectRef,
-    iterable: PyObjectRef,
-) -> Result<(), crate::PyError> {
-    set_init_from_iterable(set_obj, iterable)
-}
-
-#[majit_macros::dont_look_inside]
-fn set_init_slow(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
+fn set_init_bad_args(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
     let set_obj = crate::type_methods::require_set_receiver(args, "__init__", false)?;
     set_descr_init_from_peel(set_obj, &args[1..], None)
 }
@@ -7688,20 +7673,12 @@ fn set_descr_init_from_peel(
 ) -> Result<PyObjectRef, crate::PyError> {
     if kwargs.is_none() && positional.len() <= 1 {
         if positional.is_empty() {
-            if !unsafe { pyre_object::setobject::w_set_uses_empty_storage(set_obj) } {
-                unsafe { pyre_object::w_set_clear(set_obj) };
-            }
+            unsafe { pyre_object::w_set_clear(set_obj) };
             return Ok(pyre_object::w_none());
         }
         let _roots = pyre_object::gc_roots::push_roots();
         let set_slot = pyre_object::gc_roots::pin_roots(&[set_obj, positional[0]]);
-        if !unsafe {
-            pyre_object::setobject::w_set_uses_empty_storage(
-                pyre_object::gc_roots::shadow_stack_get(set_slot),
-            )
-        } {
-            unsafe { pyre_object::w_set_clear(pyre_object::gc_roots::shadow_stack_get(set_slot)) };
-        }
+        unsafe { pyre_object::w_set_clear(pyre_object::gc_roots::shadow_stack_get(set_slot)) };
         set_init_from_iterable(
             pyre_object::gc_roots::shadow_stack_get(set_slot),
             pyre_object::gc_roots::shadow_stack_get(set_slot + 1),

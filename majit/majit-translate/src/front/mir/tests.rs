@@ -38661,6 +38661,144 @@ fn by_value_object_vec_arg_copies_vec_typed_actual() {
     );
 }
 
+/// Marshaling an int-kind `Ptr(RustVec)` actual to
+/// `rust_vec_header_to_raw_owned(word: usize)` casts the pointer to `Signed`
+/// via `cast_ptr_to_int` and wraps it in `r_uint` so `mergeinputargs` sees
+/// `SomeInteger(unsigned=true)` instead of `RustVec ∪ Integer`.
+#[test]
+fn by_value_object_vec_arg_casts_rust_vec_ptr_to_r_uint() {
+    use crate::translator::rtyper::lltypesystem::lltype::{LowLevelType, Ptr, PtrTarget, Struct};
+
+    let generics = |types: Vec<serde_json::Value>| {
+        serde_json::json!({
+            "regions": [], "types": types, "const_generics": [], "trait_refs": []
+        })
+    };
+    let named = |path: &[&str], def_id: u64| {
+        serde_json::json!({
+            "def_id": def_id,
+            "item_meta": fixture_item_meta(ident_path(path)),
+            "kind": {"Struct": []}
+        })
+    };
+    let obj_adt = serde_json::json!({
+        "Adt": {"id": 1, "generics": generics(vec![])}
+    });
+    let objptr = serde_json::json!({"RawPtr": [obj_adt, "Mut"]});
+    let vec_ty = serde_json::json!({
+        "Adt": {"id": 0, "generics": generics(vec![objptr.clone()])}
+    });
+    let llbc = std_extern_call_fixture_with_callee_arg_tys(
+        "call_tuple_new_from_int_vec",
+        &["pyre_object", "tupleobject", "w_tuple_new"],
+        &[vec_ty.clone()],
+        &[vec_ty.clone()],
+        objptr,
+        vec![named(&["alloc", "vec", "Vec"], 0), named(&["PyObject"], 1)],
+    );
+    let mut graph = crate::test_support::lower_function(&llbc, "call_tuple_new_from_int_vec")
+        .expect("lower Vec-typed arg");
+    let rust_vec_ty = LowLevelType::Ptr(Box::new(Ptr {
+        TO: PtrTarget::Struct(Struct::new("RustVec", Vec::new())),
+    }));
+    // Verify the exact conversion path used by `marshal_by_value_object_vec_args`:
+    // `option_rust_vec_store_operand` + `r_uint` on a `Ptr(RustVec)` argument.
+    let bb = graph.startblock;
+    let ptr = graph
+        .push_op_var(bb, OpKind::ConstInt(0x1234), true)
+        .expect("ptr var");
+    ptr.set_concretetype(Some(rust_vec_ty));
+    let signed = super::desugar::rewire::option_rust_vec_store_operand(&mut graph, bb, &ptr);
+    let uint_var = graph.alloc_value_var_with_type(crate::model::ConcreteType::Signed);
+    graph.block_mut(bb).operations.push(SpaceOperation {
+        result: Some(uint_var.clone()),
+        kind: super::rarithmetic_mask("r_uint", signed.clone(), ValueType::Unsigned),
+    });
+    let ops = graph_ops(&graph);
+    assert!(
+        ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                args,
+                ..
+            } if segments.last().map(String::as_str) == Some("cast_ptr_to_int")
+                && args.first() == Some(&crate::model::LinkArg::Value(ptr.clone()))
+        )),
+        "Ptr(RustVec) must be cast via cast_ptr_to_int before r_uint: {ops:?}"
+    );
+    assert!(
+        ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                args,
+                ..
+            } if segments.last().map(String::as_str) == Some("r_uint")
+                && args.first() == Some(&crate::model::LinkArg::Value(signed.clone()))
+        )),
+        "Signed word must be wrapped in r_uint for rust_vec_header_to_raw_owned: {ops:?}"
+    );
+    // Also check the lowered call site itself emits r_uint whenever it calls
+    // `rust_vec_header_to_raw_owned`.
+    for op in &ops {
+        if let OpKind::Call {
+            target: CallTarget::FunctionPath { segments, .. },
+            args,
+            ..
+        } = &op.kind
+            && segments.join("::") == "majit_rlib::lltypesystem::rffi::rust_vec_header_to_raw_owned"
+        {
+            let Some(crate::model::LinkArg::Value(arg_v)) = args.first() else {
+                panic!("rust_vec_header_to_raw_owned arg must be a Variable: {op:?}");
+            };
+            let producer = ops.iter().find(|p| p.result.as_ref() == Some(arg_v));
+            let is_uint_producer = producer.is_some_and(|p| match &p.kind {
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } => segments.last().map(String::as_str) == Some("r_uint"),
+                _ => false,
+            });
+            assert!(
+                is_uint_producer || matches!(arg_v.concretetype(), Some(LowLevelType::Unsigned)),
+                "rust_vec_header_to_raw_owned arg must come from r_uint or Unsigned: {producer:?}"
+            );
+        }
+    }
+    // Check that the marshaled result is recast via `__cast_instance_intrinsic`
+    // directly onto a `Vec<...>` root before passing to the callee (no
+    // intermediate `cast_int_to_ptr` that would trigger `cast_ptr_to_adr`).
+    for op in &ops {
+        if let OpKind::Call {
+            target: CallTarget::FunctionPath { segments, .. },
+            ..
+        } = &op.kind
+            && matches!(
+                segments.join("::").as_str(),
+                "majit_rlib::lltypesystem::rffi::object_gcarray_to_raw_vec_header"
+                    | "majit_rlib::lltypesystem::rffi::rust_vec_header_to_raw_owned"
+            )
+            && let Some(copied) = op.result.as_ref()
+        {
+            let vec_cast = ops
+                .iter()
+                .find(|p| crate::model::cast_instance_of(&p.kind, copied).is_some())
+                .unwrap_or_else(|| {
+                    panic!(
+                        "marshaled Vec header must be recast directly via __cast_instance_intrinsic: {ops:?}"
+                    )
+                });
+            let root = crate::model::cast_instance_root(&vec_cast.kind)
+                .expect("Vec root on __cast_instance_intrinsic");
+            assert!(
+                root.starts_with("Vec<"),
+                "expected Vec<...> cast root, got {root}: {ops:?}"
+            );
+        }
+    }
+}
+
 /// `Option<Vec<PyObjectRef>>::as_deref` is the nullable object GcArray
 /// `Vec::as_slice` already copies into (`gcarray_from_pyobject_vec`).
 /// Header 0 is None (`convert_const(None)` on `FixedSizeListRepr`); a
@@ -50208,6 +50346,50 @@ fn map_or_niche_raw_address_some_payload_is_cast_int_to_ptr() {
         assert_eq!(st._name, "RawEnum");
         assert_eq!(st._gckind, GcKind::Raw);
     }
+}
+
+/// `Rvalue::Discriminant` on a local one-word `Option<Vec<i64>>` lowers to
+/// the nullable header word zero-test (`ne`, 0), not a synthetic
+/// `__discriminant` field read on the `SomeInteger` overlay.
+#[test]
+fn option_rust_vec_local_discriminant_uses_zero_test_not_field_read() {
+    let payload_ty = interior_vec_of(&interior_i64());
+    let opt_ty = option_adt_node(0, payload_ty.clone());
+    let take = interior_opaque(
+        2,
+        &["fixture", "take"],
+        vec![payload_ty.clone()],
+        interior_i64(),
+    );
+    let llbc = option_map_or_typed_fn_item_llbc(
+        opt_ty,
+        payload_ty,
+        vec![option_enum(0), interior_vec_decl()],
+        take,
+        None,
+    );
+    let body = lower_map_or_core_body(&llbc);
+    let ops = graph_ops(&body);
+    let has_disc_field_read = ops.iter().any(|op| {
+        matches!(
+            &op.kind,
+            OpKind::FieldRead { field, .. } if field.name == "__discriminant"
+        )
+    });
+    assert!(
+        !has_disc_field_read,
+        "one-word Option<Vec<i64>> discriminant must not emit FieldRead(\"__discriminant\"); ops={ops:?}"
+    );
+    let has_ne_zero = ops.iter().any(|op| {
+        matches!(
+            &op.kind,
+            OpKind::BinOp { op: name, .. } if name == "ne"
+        )
+    });
+    assert!(
+        has_ne_zero,
+        "one-word Option<Vec<i64>> discriminant must lower to a nonzero test; ops={ops:?}"
+    );
 }
 
 /// `Some.__pos_0` of `Option<Vec<i64>>` recasts the overlay integer as

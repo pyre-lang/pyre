@@ -9238,11 +9238,16 @@ impl<'a> Lowering<'a> {
                     field.vec_part = Some(crate::model::VecFieldPart::HostNicheWord);
                     return self.emit_string_option_field_is_some(mir_bb, base, field, pure, res);
                 }
-                // JIT-local `Option<Vec<one-word>>` keeps the explicit
-                // shell tag (`tyref_is_niche_option` is false). Native
+                // Non-one-word `Option<Vec<T>>` (e.g. `Option<Vec<Vec<u8>>>`)
+                // keeps the explicit shell tag (`tyref_is_niche_option` is
+                // false). One-word `Option<Vec<T>>` is the nullable header
+                // integer word and falls through to
+                // `option_nonzero_word_kind_deref_receiver` below. Native
                 // residual is the cap niche; do not run
                 // `host_variant_index` of that niche on a 0/1 shell tag.
-                if tyref_is_option_of_inline_vec(&place.ty, self.llbc) {
+                if tyref_is_option_of_inline_vec(&place.ty, self.llbc)
+                    && option_nonzero_word_kind_deref_receiver(&place.ty, self.llbc).is_none()
+                {
                     let disc_place: &Place = match &place.kind {
                         PlaceKind::Projection(inner, ProjectionElem::Atom(name))
                             if name == "Deref" =>
@@ -9499,6 +9504,8 @@ impl<'a> Lowering<'a> {
                 let nonzero_kind = option_nonzero_word_kind_deref_receiver(&place.ty, self.llbc);
                 if let Some(kind) = nonzero_kind {
                     let unsigned = kind == ValueType::Unsigned;
+                    let inline_vec_ty = tyref_is_option_of_inline_vec(&place.ty, self.llbc)
+                        .then(|| clone_tyref(&place.ty));
                     let base = self.resolve_place(mir_bb, place)?;
                     let bb_id = self.emit_bb(mir_bb);
                     let none = self
@@ -9513,6 +9520,9 @@ impl<'a> Lowering<'a> {
                         },
                     });
                     self.niche_disc_vars.insert(res.id());
+                    if let Some(ty) = inline_vec_ty {
+                        self.native_header_tag_sites.push((res.clone(), ty));
+                    }
                     return Ok((
                         Some(OpKind::BinOp {
                             op: "ne".to_string(),

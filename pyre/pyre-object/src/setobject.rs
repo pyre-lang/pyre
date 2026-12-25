@@ -3646,18 +3646,6 @@ pub unsafe fn w_set_discard_checked(
     w_set_discard_key_checked(crate::gc_roots::shadow_stack_get(obj_slot), key, hash)
 }
 
-/// True when `obj` is still on `EmptySetStrategy` (`set.strategy.kind == Empty`).
-///
-/// Reads `strategy.kind` directly without taking `w_set_lock` (the twin of
-/// `listobject::w_list_uses_empty_storage`), so `set.__init__` can skip
-/// `w_set_clear` on a fresh `w_set_new()` instance.
-///
-/// # Safety
-/// `obj` must point to a valid `W_SetObject`.
-pub unsafe fn w_set_uses_empty_storage(obj: PyObjectRef) -> bool {
-    (*(obj as *const W_SetObject)).strategy.kind == SetStrategyKind::Empty
-}
-
 /// Remove every element.
 ///
 /// `setobject.py W_BaseSetObject.clear` → `AbstractUnwrappedSetStrategy.clear`
@@ -3670,9 +3658,14 @@ pub unsafe fn w_set_uses_empty_storage(obj: PyObjectRef) -> bool {
 ///
 /// # Safety
 /// `obj` must point to a valid `W_SetObject`.
-pub unsafe fn w_set_clear(mut obj: PyObjectRef) {
+pub unsafe fn w_set_clear(obj: PyObjectRef) {
+    let roots = crate::gc_roots::push_roots();
+    let base = roots.base();
+    let _ = roots.pin_root(obj);
+    let _set_guard = w_set_lock(roots.get(base));
+    let obj = roots.get(base);
     // `W_BaseSetObject.clear` → `self.strategy.clear(self)`.
-    crate::with_objlock!(w_set_lock_acquire; obj => (*(obj as *const W_SetObject)).strategy.clear(obj))
+    (*(obj as *const W_SetObject)).strategy.clear(obj)
 }
 
 /// Remove and return an arbitrary stored element without hashing it again.

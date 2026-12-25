@@ -7262,7 +7262,7 @@ impl<'a> Transformer<'a> {
                 op: unop_name,
                 operand,
                 result_ty,
-            } if unop_name == "cast_int_to_ptr"
+            } if (unop_name == "cast_int_to_ptr" || unop_name == "cast_adr_to_ptr")
                 && self.cast_int_to_ptr_is_int_identity(result_ty, op.result.as_ref()) =>
             {
                 self.stamp_int_banked_cast_int_to_ptr_result(graph, op.result.clone());

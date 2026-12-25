@@ -22179,65 +22179,51 @@ pub(crate) fn builtin_dir(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::Py
     }
 }
 
-/// `operation.py id(space, w_object)` — `space.id`, then the
-/// `builtins.id` audit event.
-fn builtin_id(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
+#[majit_macros::dont_look_inside]
+fn builtin_id_wrong_arity(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
     if args.len() != 1 {
         return Err(crate::PyError::type_error(format!(
             "id() takes exactly one argument ({} given)",
             args.len()
         )));
     }
-    // `space.id` (baseobjspace.py): a plain `int` yields its
-    // value-derived `immutable_unique_id`; every other object falls back
-    // to `compute_unique_id` (objectmodel.py), which incminimark
-    // implements through `id_or_identityhash` (incminimark.py) so
-    // nursery moves preserve it.  The address-valued function is a
-    // different one — `current_object_addr_as_int`
-    // (objectmodel.py), whose docstring exists to say the value
-    // "can change over time for moving GCs".  A list and a dict header do
-    // move, so answering with the raw pointer would give such an object two
-    // different ids over its lifetime, and every structure keyed on `id()`
-    // would lose track of it.
+    Err(crate::PyError::type_error(
+        "id() takes exactly one argument (0 given)",
+    ))
+}
+
+/// `vm.py AuditHolder.trigger_audit_events` (`@objectmodel.dont_inline`) for
+/// `builtins.id`: root the result across the event-name wrap and hook calls.
+#[majit_macros::dont_look_inside]
+fn builtin_id_audit(w_res: PyObjectRef) -> Result<PyObjectRef, crate::PyError> {
+    // The event-name wrap and the hooks are both collection points, and the
+    // result reaches them only as a copied pointer.  Root it across the
+    // emit and read the answer back out of its slot.
+    let _roots = pyre_object::gc_roots::push_roots();
+    let res_slot = pyre_object::gc_roots::pin_roots(&[w_res]);
+    // The pin normalizes, and its query is itself a safepoint, so `w_res`
+    // is dead from here on: what the hooks are handed has to come out of
+    // the slot, not out of the copy that named the object beforehand.
+    let w_res = pyre_object::gc_roots::shadow_stack_get(res_slot);
+    crate::module::sys::vm::audit("builtins.id", &[w_res])?;
+    Ok(pyre_object::gc_roots::shadow_stack_get(res_slot))
+}
+
+/// `operation.py id(space, w_object)` — calls `baseobjspace::id` directly and
+/// checks `AuditHolder.hooks_armed?` via `audit_hooks_armed()`.
+pub fn __majit_wrap_builtin_id(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
+    if args.len() != 1 || args[0].is_null() {
+        return builtin_id_wrong_arity(args);
+    }
+    // `space.id` (baseobjspace.py): asks `immutable_unique_id` first, then
+    // falls back to `compute_unique_id` (`gc_id_raw`).
     let w_res = crate::baseobjspace::id(args[0]);
     // `operation.py space.audit("builtins.id", [w_res])`, emitted after the
     // id is computed so a hook sees the value the call is about to return.
     if crate::module::sys::vm::audit_hooks_armed() {
-        // The event-name wrap and the hooks are both collection points, and the
-        // result reaches them only as a copied pointer.  Root it across the
-        // emit and read the answer back out of its slot.
-        let _roots = pyre_object::gc_roots::push_roots();
-        let res_slot = pyre_object::gc_roots::pin_roots(&[w_res]);
-        // The pin normalizes, and its query is itself a safepoint, so `w_res`
-        // is dead from here on: what the hooks are handed has to come out of
-        // the slot, not out of the copy that named the object beforehand.
-        let w_res = pyre_object::gc_roots::shadow_stack_get(res_slot);
-        crate::module::sys::vm::audit("builtins.id", &[w_res])?;
-        return Ok(pyre_object::gc_roots::shadow_stack_get(res_slot));
+        return builtin_id_audit(w_res);
     }
     Ok(w_res)
-}
-
-#[majit_macros::dont_look_inside]
-fn builtin_id_slow(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    builtin_id(args)
-}
-
-/// `operation.py id(space, w_object)` — fast path for objects whose exact type
-/// has no `immutable_unique_id` override (and when no audit hooks are armed):
-/// calls `gc_id_raw` (matching PyPy's `_ll_1_gc_id`) and boxes via `w_int_new`
-/// so the optimizer can virtualize the `W_IntObject`.
-pub fn __majit_wrap_builtin_id(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    if args.len() == 1 {
-        let w_obj = args[0];
-        if !w_obj.is_null()
-            && !unsafe { crate::baseobjspace::has_immutable_unique_id_type(w_obj) }
-            && !crate::module::sys::vm::audit_hooks_armed_raw()
-        {
-            return Ok(w_int_new(pyre_object::gc_hook::gc_id_raw(w_obj)));
-        }
-    }
-    builtin_id_slow(args)
 }
 
 crate::builtin_wrapper_descriptor!(__majit_wrap_builtin_id_target, __majit_wrap_builtin_id);

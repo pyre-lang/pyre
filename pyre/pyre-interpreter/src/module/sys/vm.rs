@@ -4521,19 +4521,18 @@ pub fn audit(event: &str, args_w: &[pyre_object::PyObjectRef]) -> Result<(), cra
     audit_w(w_event, &args_w)
 }
 
-/// `vm.py:481 holder.hooks_w is None`, negated.  A JIT fold that answers a call
-/// without running the body it would have traced through needs this to decide
-/// whether the event it is eliding could be observed.
-pub fn audit_hooks_armed() -> bool {
-    let holder = AUDIT_HOOKS.load(std::sync::atomic::Ordering::Acquire);
-    !holder.is_null() && unsafe { (*holder).hooks_armed.get() }
+/// `space.fromcache(AuditHolder)` — elidable singleton pointer so traced
+/// callers expose `AuditHolder.hooks_armed?` through the quasi-immutable field
+/// read instead of polling an opaque predicate.
+#[majit_macros::elidable_cannot_raise]
+pub fn audit_holder_singleton() -> *const AuditHolder {
+    audit_holder()
 }
 
-/// Residual predicate for `__majit_wrap_builtin_id` so the `AtomicPtr` load
-/// stays out of the wrapper graph (`dont_look_inside_cannot_raise`).
-#[majit_macros::dont_look_inside_cannot_raise]
-pub fn audit_hooks_armed_raw() -> bool {
-    audit_hooks_armed()
+/// `vm.py holder.hooks_w is None`, negated.
+pub fn audit_hooks_armed() -> bool {
+    let holder = audit_holder_singleton();
+    unsafe { (*holder).hooks_armed.get() }
 }
 
 /// `vm.py audit(space, event, args_w)` under `@unwrap_spec(event="text")`.

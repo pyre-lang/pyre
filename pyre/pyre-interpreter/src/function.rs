@@ -3849,6 +3849,15 @@ pub fn immutable_unique_id(obj: PyObjectRef) -> Option<PyObjectRef> {
     // (`user_overridden_class`) return `None`, so `space.id` falls back
     // to the address-based uid.
     unsafe {
+        // `ObjSpace.id` dispatches to `w_obj.immutable_unique_id(self)` — a
+        // virtual call that promotes `w_obj.__class__` (`ob_type`) once rather
+        // than emitting six unpromoted `is_exact_type` checks.
+        if !obj.is_null()
+            && !(pyre_object::tagged_int::CAN_BE_TAGGED
+                && pyre_object::tagged_int::is_tagged_int(obj))
+        {
+            let _ = majit_metainterp::jit::promote((*obj).ob_type);
+        }
         if is_exact_type(obj, &INT_TYPE) {
             // `b.lshift(IDTAG_SHIFT).int_or_(IDTAG_INT)`.
             let b = (pyre_object::functional::range_obj_to_bigint(obj) << IDTAG_SHIFT as usize)

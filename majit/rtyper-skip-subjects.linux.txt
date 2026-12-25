@@ -1408,6 +1408,7 @@ two-phase-annotate-skipped	pyre_interpreter::typedef::__majit_wrap_int_descr_new
 two-phase-annotate-skipped	pyre_interpreter::typedef::__majit_wrap_list_descr_len
 two-phase-annotate-skipped	pyre_interpreter::typedef::__majit_wrap_list_descr_pop
 two-phase-annotate-skipped	pyre_interpreter::typedef::__majit_wrap_set_descr_add
+two-phase-annotate-skipped	pyre_interpreter::typedef::__majit_wrap_set_descr_init
 two-phase-annotate-skipped	pyre_interpreter::typedef::__majit_wrap_type_descr_set_name
 two-phase-annotate-skipped	pyre_interpreter::typedef::__majit_wrap_type_isinstance
 two-phase-annotate-skipped	pyre_interpreter::typedef::buffer_as_bytes_like

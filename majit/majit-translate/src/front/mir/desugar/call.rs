@@ -138,13 +138,54 @@ impl<'a> Lowering<'a> {
             if !is_int {
                 keep.push(args[i].clone());
             }
-            let helper = if is_int {
-                "majit_rlib::lltypesystem::rffi::rust_vec_header_to_raw_owned"
+            let (helper, arg) = if is_int {
+                // `rust_vec_header_to_raw_owned(word: usize)` expects `r_uint`
+                // (`SomeInteger(unsigned=true)`). `args[i]` may be `Ptr(RustVec)`
+                // (`SomeRustVec`) or `Signed`; cast pointer -> `Signed` via
+                // `lltype.cast_ptr_to_int` (`option_rust_vec_store_operand`) and
+                // wrap in `r_uint` (`rarithmetic_mask`) so `mergeinputargs`
+                // matches `word: usize` without `RustVec ∪ Integer` or `int ∪ r_uint`.
+                let bb_id = self.emit_bb(mir_bb);
+                let signed = option_rust_vec_store_operand(&mut self.graph, bb_id, &args[i]);
+                let word = if matches!(
+                    signed.concretetype(),
+                    Some(crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Unsigned)
+                ) {
+                    signed
+                } else {
+                    let uint_var = self
+                        .graph
+                        .alloc_value_var_with_type(crate::model::ConcreteType::Signed);
+                    self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                        result: Some(uint_var.clone()),
+                        kind: rarithmetic_mask("r_uint", signed, ValueType::Unsigned),
+                    });
+                    uint_var
+                };
+                (
+                    "majit_rlib::lltypesystem::rffi::rust_vec_header_to_raw_owned",
+                    word,
+                )
             } else {
-                "majit_rlib::lltypesystem::rffi::object_gcarray_to_raw_vec_header"
+                (
+                    "majit_rlib::lltypesystem::rffi::object_gcarray_to_raw_vec_header",
+                    args[i].clone(),
+                )
             };
-            let copied = self.emit_path_call(mir_bb, helper, vec![args[i].clone()], ValueType::Int);
-            stamp_rust_vec_header(&copied, &inputs[i], self.llbc);
+            let mut copied = self.emit_path_call(mir_bb, helper, vec![arg], ValueType::Int);
+            // Both marshal helpers return `usize` (`SomeInteger(unsigned=true)`).
+            // Recast the header word back to `SomeRustVec` for both the real
+            // annotator and the legacy pipeline so callees see a `Vec` rather
+            // than failing `len(v)` with `'int' has no length`.
+            if let Some(proj) = tyref_rust_vec_projection(&inputs[i], self.llbc) {
+                let ptr_ty = rust_vec_header_lltype(proj.kind, Some(&proj.annotation_item));
+                let root = format!("Vec<{}>", proj.annotation_item);
+                let cast = self.cast_ref_word(mir_bb, copied, &root);
+                cast.set_concretetype(Some(ptr_ty));
+                copied = cast;
+            } else {
+                stamp_rust_vec_header(&copied, &inputs[i], self.llbc);
+            }
             self.note_object_vec_header(&copied);
             args[i] = copied;
         }
