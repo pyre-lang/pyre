@@ -4005,6 +4005,7 @@ pub trait Backend: Send {
         let result = majit_gc::GcHandle.alloc_varsize_typed(tid, 2 * word + 1, 1, length as usize);
         assert!(!result.is_null(), "bh_newstr: allocation failed");
         unsafe {
+            std::ptr::write_bytes(result.0 as *mut u8, 0, 2 * word + 1 + length as usize);
             ((result.0 + word) as *mut usize).write_unaligned(length as usize);
         }
         result.0 as i64
@@ -4143,6 +4144,7 @@ pub trait Backend: Send {
         let result = majit_gc::GcHandle.alloc_varsize_typed(tid, 2 * word, 4, length as usize);
         assert!(!result.is_null(), "bh_newunicode: allocation failed");
         unsafe {
+            std::ptr::write_bytes(result.0 as *mut u8, 0, 2 * word + 4 * length as usize);
             ((result.0 + word) as *mut usize).write_unaligned(length as usize);
         }
         result.0 as i64

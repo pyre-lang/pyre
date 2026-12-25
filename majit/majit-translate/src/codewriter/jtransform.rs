@@ -1326,17 +1326,27 @@ pub(crate) fn model_call_llop_name(segments: &[String]) -> Option<&'static str> 
 /// (`CastObjectToPtrEntry.specialize_call`). That entry emits
 /// `cast_pointer`; `jtransform.py rewrite_op_cast_pointer` aliases the
 /// genop through `rewrite_op_same_as`. The surviving model call still
-/// names the helper, so the same alias applies here. A user function
-/// with that leaf is not this path.
+/// names the helper, so the same alias applies here.
 fn is_cast_instance_to_base_ptr_path(segments: &[String]) -> bool {
-    path_segments_end_with(segments, &["annlowlevel", "cast_instance_to_base_ptr"])
+    is_annlowlevel_helper_path(segments, "cast_instance_to_base_ptr")
 }
 
 /// `annlowlevel.llstr` (`LLStrEntry.specialize_call`): the genop is
 /// `same_as` of the `string_repr` argument, so
 /// `jtransform.py rewrite_op_same_as` aliases it.
 fn is_llstr_path(segments: &[String]) -> bool {
-    path_segments_end_with(segments, &["annlowlevel", "llstr"])
+    is_annlowlevel_helper_path(segments, "llstr")
+}
+
+/// `ExtRegistryEntry._about_` registers one function object. The model call
+/// names it by its whole path, so a user function in a module called
+/// `annlowlevel` is an ordinary call.
+fn is_annlowlevel_helper_path(segments: &[String], leaf: &str) -> bool {
+    matches!(
+        segments,
+        [root, rtyper, module, name]
+            if root == "rpython" && rtyper == "rtyper" && module == "annlowlevel" && name == leaf
+    )
 }
 
 /// Identity-cast markers `rewrite_op_direct_call` folds to `same_as`
@@ -46692,11 +46702,18 @@ mod tests {
             _ => panic!("expected Identity alias to the operand"),
         }
 
-        let user: Vec<String> = ["user", leaf].into_iter().map(str::to_string).collect();
-        assert!(
-            !is_same_as_identity_call_path(&user),
-            "a user function of this leaf is an ordinary call"
-        );
+        for user in [
+            vec!["user", leaf],
+            vec!["annlowlevel", leaf],
+            vec!["my_crate", "annlowlevel", leaf],
+            vec!["my_crate", "rtyper", "annlowlevel", leaf],
+        ] {
+            let user: Vec<String> = user.into_iter().map(str::to_string).collect();
+            assert!(
+                !is_same_as_identity_call_path(&user),
+                "{user:?} is an ordinary call"
+            );
+        }
     }
 
     /// `NoneRepr` arm of `CastObjectToPtrEntry.specialize_call`.
@@ -57906,6 +57923,103 @@ mod tests {
             })
             .expect("indirect call lowered to a residual");
         assert_eq!(args_r_len, 2);
+    }
+
+    /// Lower `base.callback(arg)` whose family is `one_callback` alone, with
+    /// the loaded function pointer typed `funcptr_kind`.
+    fn lower_single_function_field_call(funcptr_kind: ConcreteType) -> FunctionGraph {
+        use crate::call::CallControl;
+
+        let mut callee = FunctionGraph::new("one_callback");
+        callee
+            .push_op_var(
+                callee.startblock,
+                OpKind::Input {
+                    name: "a".into(),
+                    ty: ValueType::Ref(None),
+                    class_root: None,
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        callee.set_return(callee.startblock, None);
+        let path = crate::parse::CallPath::from_segments(["one_callback"]);
+        let mut cc = CallControl::new();
+        cc.register_function_graph(path.clone(), callee);
+        cc.find_all_graphs_for_tests();
+
+        let mut graph = FunctionGraph::new("caller");
+        let bb = graph.startblock;
+        let base = graph.alloc_value_var_with_type(ConcreteType::GcRef);
+        let arg = graph.alloc_value_var_with_type(ConcreteType::GcRef);
+        let funcptr = graph.alloc_value_var_with_type(funcptr_kind);
+        graph.block_mut(bb).operations.extend([
+            SpaceOperation {
+                result: Some(funcptr.clone()),
+                kind: OpKind::FieldRead {
+                    base,
+                    field: crate::model::FieldDescriptor::new("callback", None),
+                    ty: ValueType::Int,
+                    pure: true,
+                },
+            },
+            SpaceOperation {
+                result: None,
+                kind: OpKind::IndirectCall {
+                    funcptr,
+                    args: vec![arg],
+                    graphs: Some(vec![path]),
+                    family_key: None,
+                    result_ty: ValueType::Void,
+                },
+            },
+        ]);
+        graph.set_return(bb, None);
+        crate::translator::rtyper::rpbc::lower_indirect_calls(&mut graph, &cc);
+        let config = GraphTransformConfig::default();
+        let mut transformer = Transformer::new(&config).with_callcontrol(&mut cc);
+        transformer.transform(&graph).graph
+    }
+
+    /// `rpbc.py` `FunctionRepr`: the function is a constant, so the field
+    /// load is gone and the call names its target.
+    #[test]
+    fn void_funcptr_of_a_single_function_is_a_direct_call() {
+        let graph = lower_single_function_field_call(ConcreteType::Void);
+        let ops: Vec<_> = graph.blocks.iter().flat_map(|b| &b.operations).collect();
+        assert!(ops.iter().all(|op| !matches!(
+            op.kind,
+            OpKind::FieldRead { .. } | OpKind::GuardValue { .. } | OpKind::IndirectCall { .. }
+        )));
+        let callees: Vec<_> = ops
+            .iter()
+            .filter_map(|op| match &op.kind {
+                OpKind::InlineCall { jitcode, .. } => Some(jitcode.name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(callees, ["one_callback"]);
+    }
+
+    /// A function pointer that has a register stays an indirect call.
+    #[test]
+    fn signed_funcptr_of_a_single_function_stays_indirect() {
+        let graph = lower_single_function_field_call(ConcreteType::Signed);
+        assert!(
+            graph
+                .blocks
+                .iter()
+                .flat_map(|b| &b.operations)
+                .any(|op| matches!(
+                    &op.kind,
+                    OpKind::CallResidual {
+                        funcptr: CallFuncPtr::Value(_),
+                        indirect_targets: Some(_),
+                        ..
+                    }
+                ))
+        );
     }
 
     /// `rewrite_op_setfield` drops a void value (`RESULT is lltype.Void`),

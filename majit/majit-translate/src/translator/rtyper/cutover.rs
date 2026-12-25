@@ -1801,6 +1801,51 @@ fn flatten_drops_void_call_arg_phis(graph: &LegacyGraph) -> std::collections::Ha
         .collect()
 }
 
+/// Function pointers read only as the callee of an `IndirectCall` whose
+/// family is one function. `rpbc.py` `FunctionRepr.lowleveltype` is Void
+/// and `convert_to_concrete_llfn` calls the function's constant, so
+/// `Transformer.rewrite_operation` emits a `direct_call` and `getcolor`
+/// never sees the pointer. Any other operand, exitswitch or raise use, or
+/// a family of several functions, keeps the pointer out of this set.
+#[expect(
+    clippy::mutable_key_type,
+    reason = "Eq and Hash use immutable identity/value data; interior mutation is excluded, matching RPython identity-keyed dict semantics"
+)]
+fn single_function_callee_vars(graph: &LegacyGraph) -> std::collections::HashSet<Variable> {
+    let mut callees = std::collections::HashSet::new();
+    let mut other_use = std::collections::HashSet::new();
+    for block in &graph.blocks {
+        for op in &block.operations {
+            match &op.kind {
+                OpKind::IndirectCall {
+                    funcptr,
+                    args,
+                    graphs: Some(graphs),
+                    ..
+                } if graphs.len() == 1 => {
+                    callees.insert(funcptr.clone());
+                    other_use.extend(args.iter().cloned());
+                }
+                other => other_use.extend(crate::front::result_exc::op_operand_vars(other)),
+            }
+        }
+        match &block.exitswitch {
+            Some(crate::model::ExitSwitch::Value(v)) => {
+                other_use.insert(v.clone());
+            }
+            Some(crate::model::ExitSwitch::Fused { args, .. }) => {
+                other_use.extend(args.iter().cloned());
+            }
+            Some(crate::model::ExitSwitch::LastException) | None => {}
+        }
+        for link in &block.exits {
+            other_use.extend(link.args.iter().filter_map(LinkArg::as_variable).cloned());
+        }
+    }
+    callees.retain(|v| !other_use.contains(v));
+    callees
+}
+
 /// Variables that appear more than once within a single block's
 /// `inputargs` — duplicate phi columns.  The real path runs
 /// `remove_duplicate_inputargs` (`model::remove_duplicate_inputargs`, the
@@ -2332,6 +2377,7 @@ fn collect_divergences_on(
     let reachable_vars = reachable_defined_vars(legacy_graph);
     let colored_operands = colored_operand_vars(legacy_graph);
     let void_dropped_call_arg_phis = flatten_drops_void_call_arg_phis(legacy_graph);
+    let single_function_callees = single_function_callee_vars(legacy_graph);
     let duplicate_inputargs = duplicate_inputarg_vars(legacy_graph);
     let dead_op_results = dead_op_result_vars(legacy_graph);
     let switch_discriminant_reads = switch_discriminant_read_vars(legacy_graph);
@@ -2412,6 +2458,12 @@ fn collect_divergences_on(
         let real_refines_gcref_to_void = legacy_kind == ConcreteType::GcRef
             && real_kind == ConcreteType::Void
             && (!colored_operands.contains(var) || void_dropped_call_arg_phis.contains(var));
+        // `rpbc.py` `FunctionRepr`: the legacy walker types the loaded
+        // function pointer as an integer word; the real path has one
+        // function and no value. See [`single_function_callee_vars`].
+        let real_refines_single_function_to_void = legacy_kind == ConcreteType::Signed
+            && real_kind == ConcreteType::Void
+            && single_function_callees.contains(var);
         // A `legacy=GcRef, real=Signed` pair is accepted: the real
         // (annotate→rtype) path is authoritative and it refined a genuine
         // integer.  The hitters are oparg-decoded values — a `LOAD_FAST`
@@ -2501,6 +2553,7 @@ fn collect_divergences_on(
         let real_elided_repack_carrier =
             real_present.is_none() && repack_payload_carriers.contains(var);
         let diverges = if real_refines_gcref_to_void
+            || real_refines_single_function_to_void
             || real_refines_gcref_to_signed
             || real_refines_gcref_to_float
             || real_refines_unknown
@@ -24329,6 +24382,83 @@ mod tests {
             "legacy=GcRef, real=Void on a Call-arg FrozenPBC phi is a dropped \
              Void, not a divergence"
         );
+    }
+
+    /// `v1 = base.callback; v1(base)` with `callees` as the call's family,
+    /// diffed with legacy=Signed, real=Void on `v1`. `also_returned`
+    /// forwards `v1` to the returnblock as well.
+    fn diff_loaded_callee(callees: &[&str], also_returned: bool) -> Vec<String> {
+        let mut graph = LegacyGraph::new("diff_loaded_callee");
+        let vars = mint_vars(&mut graph, 2);
+        let (base, v1) = (vars[0].clone(), vars[1].clone());
+        let returned: Vec<usize> = if also_returned { vec![1] } else { vec![] };
+        let startblock = Block {
+            id: graph.startblock,
+            inputargs: block_inputargs(&vars, &[0]),
+            operations: vec![
+                crate::model::SpaceOperation {
+                    result: Some(v1.clone()),
+                    kind: crate::model::OpKind::FieldRead {
+                        base: base.clone(),
+                        field: crate::model::FieldDescriptor::new("callback", None),
+                        ty: ValueType::Int,
+                        pure: true,
+                    },
+                },
+                crate::model::SpaceOperation {
+                    result: None,
+                    kind: crate::model::OpKind::IndirectCall {
+                        funcptr: v1.clone(),
+                        args: vec![base.clone()],
+                        graphs: Some(
+                            callees
+                                .iter()
+                                .map(|name| crate::parse::CallPath::from_segments([*name]))
+                                .collect(),
+                        ),
+                        family_key: None,
+                        result_ty: ValueType::Void,
+                    },
+                },
+            ],
+            exitswitch: None,
+            exits: vec![link_to_returnblock(
+                returned
+                    .iter()
+                    .map(|_| LinkArg::Value(v1.clone()))
+                    .collect(),
+                graph.returnblock,
+            )],
+            framestate: None,
+            dead: false,
+        };
+        let returnblock = Block {
+            id: graph.returnblock,
+            inputargs: block_inputargs(&vars, &returned),
+            operations: vec![],
+            exitswitch: None,
+            exits: vec![],
+            framestate: None,
+            dead: false,
+        };
+        graph.blocks = vec![startblock, returnblock];
+        crate::model::FunctionGraph::set_concretetype_of_inline(&base, ConcreteType::GcRef);
+        crate::model::FunctionGraph::set_concretetype_of_inline(&v1, ConcreteType::Signed);
+        let mut real_state = HashMap::new();
+        real_state.insert(base, ConcreteType::GcRef);
+        real_state.insert(v1, ConcreteType::Void);
+        collect_divergences(&real_state, &graph)
+    }
+
+    #[test]
+    fn collect_divergences_accepts_void_callee_of_a_single_function() {
+        assert!(diff_loaded_callee(&["one"], false).is_empty());
+    }
+
+    #[test]
+    fn collect_divergences_rejects_void_callee_that_needs_a_register() {
+        assert_eq!(diff_loaded_callee(&["one", "two"], false).len(), 1);
+        assert_eq!(diff_loaded_callee(&["one"], true).len(), 1);
     }
 
     /// Same-block op result used as a Call arg is Family C: flatten still

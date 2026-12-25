@@ -4590,18 +4590,32 @@ impl Backend for DynasmBackend {
 
     /// `LLtypeMixin.bh_newstr` → `gc_ll_descr.gc_malloc_str`.
     fn bh_newstr(&self, length: i64) -> i64 {
-        let Ok(length) = u64::try_from(length) else {
+        let Ok(length) = usize::try_from(length) else {
             return 0;
         };
-        dynasm_malloc_str(majit_gc::lowlevel_str_type_id() as u64, length) as i64
+        oom_signal_if_zero(dynasm_alloc_varsize_typed_and_set_len_maybe_clear(
+            majit_gc::lowlevel_str_type_id(),
+            BUILTIN_STR_TOKEN_BASE_SIZE,
+            1,
+            BUILTIN_STRING_LEN_OFFSET,
+            length,
+            true,
+        )) as i64
     }
 
     /// `LLtypeMixin.bh_newunicode` → `gc_ll_descr.gc_malloc_unicode`.
     fn bh_newunicode(&self, length: i64) -> i64 {
-        let Ok(length) = u64::try_from(length) else {
+        let Ok(length) = usize::try_from(length) else {
             return 0;
         };
-        dynasm_malloc_unicode(majit_gc::lowlevel_unicode_type_id() as u64, length) as i64
+        oom_signal_if_zero(dynasm_alloc_varsize_typed_and_set_len_maybe_clear(
+            majit_gc::lowlevel_unicode_type_id(),
+            BUILTIN_UNICODE_TOKEN_BASE_SIZE,
+            4,
+            BUILTIN_STRING_LEN_OFFSET,
+            length,
+            true,
+        )) as i64
     }
 
     /// llsupport/gc.py GcLLDescr_framework
@@ -7018,6 +7032,34 @@ mod tests {
         };
         assert_ne!(raw, root.0, "minor collection must move the nursery ref");
         assert_eq!(unsafe { *(raw as *const u64) }, 0xABCDEF01);
+    }
+
+    /// `_bh_malloc_array` is `do_malloc_varsize_clear`: a string born in
+    /// reused nursery memory has no stale `hash`, which
+    /// `rstr.py` `LLHelpers.ll_strhash` would return as computed.
+    #[test]
+    fn bh_newstr_and_bh_newunicode_clear_reused_nursery_memory() {
+        use majit_backend::Backend;
+        let mut gc = MiniMarkGC::new();
+        gc.register_type(TypeInfo::simple(8));
+        register_jitframe_type(&mut gc);
+        let backend = DynasmBackend::new();
+        backend.set_gc_allocator(Box::new(gc));
+
+        for alloc in [
+            |b: &DynasmBackend| b.bh_newstr(5),
+            |b: &DynasmBackend| b.bh_newunicode(5),
+        ] {
+            let free = gc_box::with_mut(|gc| gc.nursery_free()).expect("gc box");
+            unsafe { std::ptr::write_bytes(free, 0xAA, 64) };
+            let ptr = alloc(&backend) as *const u8;
+            assert!((free as usize..free as usize + 64).contains(&(ptr as usize)));
+            let words = ptr as *const usize;
+            assert_eq!(unsafe { *words }, 0, "hash");
+            assert_eq!(unsafe { *words.add(1) }, 5, "length");
+            let chars = unsafe { std::slice::from_raw_parts(words.add(2) as *const u8, 5) };
+            assert_eq!(chars, [0; 5]);
+        }
     }
 
     /// The compiled `new` of a `non_moving` struct declines the nursery, so

@@ -449,6 +449,36 @@ pub(crate) fn lower_indirect_calls_with(
             }
         }
     }
+    for op in graph.blocks.iter_mut().flat_map(|b| &mut b.operations) {
+        call_single_function_directly(op);
+    }
+}
+
+/// `rpbc.py` `FunctionRepr`: a PBC of one function has `lowleveltype = Void`
+/// and `convert_to_concrete_llfn` answers that function's constant, so
+/// `FunctionReprBase.call` emits `direct_call`.
+fn call_single_function_directly(op: &mut SpaceOperation) {
+    let OpKind::IndirectCall {
+        funcptr,
+        args,
+        graphs: Some(graphs),
+        result_ty,
+        ..
+    } = &op.kind
+    else {
+        return;
+    };
+    let [callee] = graphs.as_slice() else {
+        return;
+    };
+    if JitFunctionGraph::concretetype_of(funcptr) != crate::model::ConcreteType::Void {
+        return;
+    }
+    op.kind = OpKind::Call {
+        target: crate::model::CallTarget::from_call_path(callee),
+        args: crate::model::call_args(args.iter().cloned()),
+        result_ty: result_ty.clone(),
+    };
 }
 
 #[cfg(test)]

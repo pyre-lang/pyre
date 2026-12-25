@@ -2086,40 +2086,54 @@ fn wasm_alloc_young_nonmoving_typed_no_collect(type_id: u32, size: usize) -> GcR
         .unwrap_or(GcRef(0))
 }
 
-/// Allocate the block a blackhole `bh_new*` descr describes, in the non-moving
-/// old generation as the dynasm and cranelift runners do: resume
-/// materialization keeps raw pointers to these across the forward blackhole
-/// run, and a nursery block would be relocated out from under them at the next
-/// minor collection.
-fn wasm_bh_alloc(type_id: u32, payload_size: usize) -> i64 {
-    let gc_ptr = if type_id != 0 {
-        wasm_alloc_oldgen_typed(type_id, payload_size).0
-    } else {
-        0
-    };
-    if gc_ptr != 0 {
-        // A blackhole-materialized object is born into the old generation, so the
-        // collector reaches it only through the remembered set. It is not on the
-        // frame chain `walk_pyframe_roots` walks, and the resume fills it through
-        // stores that are barrier-free precisely because that chain is a root set
-        // (`ExecutionContext::enter`), so nothing would put it there. A nursery
-        // object needed none of this — being young was enough to have its fields
-        // traced. Remember it at birth to restore that, before any field is
-        // written; `TRACK_YOUNG_PTRS` is set by `finish_alloc_in_oldgen`, so this
-        // is the ordinary barrier, not a new mechanism.
-        //
-        // The raw fallback below is deliberately outside it: that block is plain
-        // malloc, not a collector-owned object, so it has no header to remember.
-        majit_gc::gc_write_barrier(GcRef(gc_ptr));
-        return gc_ptr as i64;
-    }
-    if type_id != 0 {
-        // `GcLLDescr_framework._bh_malloc` returns NULL on failure so the
-        // blackhole wrapper can raise `MemoryError`.  A raw fallback for a
-        // typed descr drops the GC header and its tracing layout.
-        return 0;
-    }
-    wasm_bh_alloc_raw(payload_size)
+/// `do_malloc_fixedsize_clear` for the blackhole `bh_new` /
+/// `bh_new_with_vtable`: a nursery birth that may run a minor collection
+/// first, with the payload zero-filled because the nursery is not
+/// (`malloc_zero_filled = False`). The result goes straight into a blackhole
+/// register, a `virtuals_ptr_cache` slot or a trace box, all of which a minor
+/// collection walks and forwards.
+///
+/// A `non_moving` descr takes `external_malloc(alloc_young=True)` instead.
+///
+/// `GcLLDescr_framework._bh_malloc` returns NULL on failure so the blackhole
+/// wrapper can raise `MemoryError`. A raw fallback for a typed descr would
+/// drop the GC header and its tracing layout.
+fn wasm_bh_alloc_typed_clear(type_id: u32, payload_size: usize, non_moving: bool) -> i64 {
+    with_wasm_active_gc_collecting(|gc| {
+        if non_moving {
+            return gc.alloc_young_nonmoving_typed(type_id, payload_size).0 as i64;
+        }
+        let obj = gc.alloc_nursery_typed(type_id, payload_size);
+        if !obj.is_null() {
+            unsafe { std::ptr::write_bytes(obj.0 as *mut u8, 0, payload_size) };
+        }
+        obj.0 as i64
+    })
+    .unwrap_or(0)
+}
+
+/// `_bh_malloc_array` for the blackhole `bh_new_array`, `bh_newstr` and
+/// `bh_newunicode`: `do_malloc_varsize_clear`, so nursery unless the block is
+/// oversized, zero-filled, with the length stored at `len_offset`.
+fn wasm_bh_alloc_array_clear(
+    type_id: u32,
+    base_size: usize,
+    item_size: usize,
+    len_offset: usize,
+    length: usize,
+) -> i64 {
+    with_wasm_active_gc_collecting(|gc| {
+        let obj = gc.alloc_varsize_typed(type_id, base_size, item_size, length);
+        if !obj.is_null() {
+            let payload = obj.0 as *mut u8;
+            unsafe {
+                std::ptr::write_bytes(payload, 0, base_size + item_size * length);
+                *(payload.add(len_offset) as *mut usize) = length;
+            }
+        }
+        obj.0 as i64
+    })
+    .unwrap_or(0)
 }
 
 /// Non-GC descrs (`type_id == 0`, raw buffers) keep the plain zeroed malloc the
@@ -2151,7 +2165,11 @@ fn wasm_bh_alloc_struct(sizedescr: &majit_jitcode::jitcode::BhDescr) -> i64 {
         }
         return wasm_bh_alloc_raw(size);
     }
-    wasm_bh_alloc(sizedescr.resolve_gc_tid(), size)
+    let type_id = sizedescr.resolve_gc_tid();
+    if type_id == 0 {
+        return wasm_bh_alloc_raw(size);
+    }
+    wasm_bh_alloc_typed_clear(type_id, size, sizedescr.is_non_moving())
 }
 
 /// `gc.py` malloc-helper OOM signalling, the twin of the dynasm runner's
@@ -5332,8 +5350,9 @@ impl majit_backend::Backend for WasmBackend {
     // `W_IntObject` loop variable forced at loop exit) through these. Without
     // a real implementation `bhimpl_new*` returns 0 and the resumed frame
     // carries null operands. Mirrors `CraneliftBackend`'s overrides but routes
-    // through the wasm thread-local GC; the old-generation allocator never
-    // collects, so allocation inputs need no rooting here.
+    // through the wasm-owned GC. An allocation may run a minor collection;
+    // the blackhole registers are roots, so the callers hold no raw refs
+    // across it.
 
     /// llmodel.py bh_new(sizedescr).
     fn bh_new(&self, sizedescr: &majit_jitcode::jitcode::BhDescr) -> i64 {
@@ -5387,19 +5406,7 @@ impl majit_backend::Backend for WasmBackend {
             majit_ir::descr::is_collector_array_tid(type_id),
             "bh_new_array requires ArrayDescr.tid (descr.py get_type_id) — got {type_id}"
         );
-        let Some(payload_size) = itemsize
-            .checked_mul(length)
-            .and_then(|items| base_size.checked_add(items))
-        else {
-            return 0;
-        };
-        let ptr = wasm_bh_alloc(type_id, payload_size);
-        if ptr != 0 {
-            unsafe {
-                *((ptr as *mut u8).add(len_offset) as *mut usize) = length;
-            }
-        }
-        ptr
+        wasm_bh_alloc_array_clear(type_id, base_size, itemsize, len_offset, length)
     }
 
     /// llmodel.py bh_new_array_clear = bh_new_array (allocator zeroes).
@@ -5412,17 +5419,13 @@ impl majit_backend::Backend for WasmBackend {
         let Ok(length) = usize::try_from(length) else {
             return 0;
         };
-        let base_size = 2 * std::mem::size_of::<usize>() + 1;
-        let Some(payload_size) = base_size.checked_add(length) else {
-            return 0;
-        };
-        let ptr = wasm_bh_alloc(majit_gc::lowlevel_str_type_id(), payload_size);
-        if ptr != 0 {
-            unsafe {
-                *((ptr as *mut u8).add(std::mem::size_of::<usize>()) as *mut usize) = length;
-            }
-        }
-        ptr
+        oom_signal_if_zero(wasm_bh_alloc_array_clear(
+            majit_gc::lowlevel_str_type_id(),
+            codegen::BUILTIN_STR_TOKEN_BASE_SIZE,
+            1,
+            codegen::BUILTIN_STRING_LEN_OFFSET,
+            length,
+        ))
     }
 
     /// `LLtypeMixin.bh_newunicode` → `gc_ll_descr.gc_malloc_unicode`.
@@ -5430,20 +5433,13 @@ impl majit_backend::Backend for WasmBackend {
         let Ok(length) = usize::try_from(length) else {
             return 0;
         };
-        let base_size = 2 * std::mem::size_of::<usize>();
-        let Some(payload_size) = length
-            .checked_mul(std::mem::size_of::<u32>())
-            .and_then(|items| base_size.checked_add(items))
-        else {
-            return 0;
-        };
-        let ptr = wasm_bh_alloc(majit_gc::lowlevel_unicode_type_id(), payload_size);
-        if ptr != 0 {
-            unsafe {
-                *((ptr as *mut u8).add(std::mem::size_of::<usize>()) as *mut usize) = length;
-            }
-        }
-        ptr
+        oom_signal_if_zero(wasm_bh_alloc_array_clear(
+            majit_gc::lowlevel_unicode_type_id(),
+            codegen::BUILTIN_UNICODE_TOKEN_BASE_SIZE,
+            4,
+            codegen::BUILTIN_STRING_LEN_OFFSET,
+            length,
+        ))
     }
 
     /// llmodel.py bh_arraylen_gc: read the length prefix at
@@ -8410,7 +8406,88 @@ mod tests {
         // blackhole.py `_get_method`; the previous raw fallback returned a
         // headerless block that the collector could neither identify nor
         // trace.
-        assert_eq!(wasm_bh_alloc(1, 32), 0);
+        assert_eq!(wasm_bh_alloc_typed_clear(1, 32, false), 0);
+        assert_eq!(wasm_bh_alloc_typed_clear(1, 32, true), 0);
+        assert_eq!(wasm_bh_alloc_array_clear(1, 8, 8, 0, 4), 0);
+    }
+
+    /// The compiled `new` of a `non_moving` struct declines the nursery, so
+    /// the blackhole's `new` of the same STRUCT must as well: the host keeps
+    /// raw pointers to it across a minor collection.
+    #[test]
+    fn bh_new_of_a_non_moving_struct_declines_the_nursery() {
+        let _compile_guard = failguard::lock_cpu();
+        let mut gc = MiniMarkGC::new();
+        gc.register_type(TypeInfo::simple(8));
+        let tid = gc.register_type(TypeInfo::simple(32));
+        assert_ne!(tid, 0);
+        let backend = WasmBackend::new();
+        backend.set_gc_allocator(Box::new(gc));
+
+        let struct_of = |key: u64, non_moving: bool| {
+            let mut sd = majit_ir::descr::SimpleSizeDescr::new(0, 32, tid);
+            sd.set_cache_key(key);
+            sd.set_non_moving(non_moving);
+            majit_ir::descr::gc_cache().lock().register_keyed_size(
+                majit_ir::descr::LLType::Struct(key),
+                std::sync::Arc::new(sd),
+            );
+            majit_jitcode::jitcode::BhDescr::Size {
+                size: 32,
+                type_id: key,
+                vtable: 0,
+                owner: String::new(),
+                all_fielddescrs: Vec::new(),
+                is_gc_managed: true,
+            }
+        };
+        let stable = struct_of(0xd15a_6eed_5a1e_0001, true);
+        let movable = struct_of(0xd15a_6eed_5a1e_0002, false);
+        assert!(stable.is_non_moving());
+        assert!(!movable.is_non_moving());
+
+        let free = || gc_box::with_mut(|gc| gc.nursery_free() as usize).expect("gc box");
+        let before = free();
+        let ptr = backend.bh_new(&stable);
+        assert_ne!(ptr, 0);
+        assert_eq!(
+            free(),
+            before,
+            "a non_moving birth leaves the nursery alone"
+        );
+        assert_eq!(unsafe { *(ptr as *const [u64; 4]) }, [0; 4]);
+
+        let ptr = backend.bh_new(&movable);
+        assert_ne!(ptr, 0);
+        assert_ne!(free(), before, "an ordinary struct is born in the nursery");
+        assert_eq!(unsafe { *(ptr as *const [u64; 4]) }, [0; 4]);
+    }
+
+    /// `_bh_malloc_array` is `do_malloc_varsize_clear`: a string born in
+    /// reused nursery memory has no stale `hash`, which
+    /// `rstr.py` `LLHelpers.ll_strhash` would return as computed.
+    #[test]
+    fn bh_newstr_and_bh_newunicode_clear_reused_nursery_memory() {
+        let _compile_guard = failguard::lock_cpu();
+        let mut gc = MiniMarkGC::new();
+        gc.register_type(TypeInfo::simple(8));
+        let backend = WasmBackend::new();
+        backend.set_gc_allocator(Box::new(gc));
+
+        for alloc in [
+            |b: &WasmBackend| b.bh_newstr(5),
+            |b: &WasmBackend| b.bh_newunicode(5),
+        ] {
+            let free = gc_box::with_mut(|gc| gc.nursery_free()).expect("gc box");
+            unsafe { std::ptr::write_bytes(free, 0xAA, 64) };
+            let ptr = alloc(&backend) as *const u8;
+            assert!((free as usize..free as usize + 64).contains(&(ptr as usize)));
+            let words = ptr as *const usize;
+            assert_eq!(unsafe { *words }, 0, "hash");
+            assert_eq!(unsafe { *words.add(1) }, 5, "length");
+            let chars = unsafe { std::slice::from_raw_parts(words.add(2) as *const u8, 5) };
+            assert_eq!(chars, [0; 5]);
+        }
     }
 
     #[test]

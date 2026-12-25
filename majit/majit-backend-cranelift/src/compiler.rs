@@ -23070,18 +23070,32 @@ impl majit_backend::Backend for CraneliftBackend {
 
     /// `LLtypeMixin.bh_newstr` → `gc_ll_descr.gc_malloc_str`.
     fn bh_newstr(&self, length: i64) -> i64 {
-        let Ok(length) = u64::try_from(length) else {
+        let Ok(length) = usize::try_from(length) else {
             return 0;
         };
-        gc_malloc_str_helper(majit_gc::lowlevel_str_type_id() as u64, length) as i64
+        oom_signal_if_zero(active_runtime_alloc_varsize_typed_and_set_len_maybe_clear(
+            majit_gc::lowlevel_str_type_id(),
+            BUILTIN_STR_TOKEN_BASE_SIZE,
+            1,
+            BUILTIN_STRING_LEN_OFFSET,
+            length,
+            true,
+        )) as i64
     }
 
     /// `LLtypeMixin.bh_newunicode` → `gc_ll_descr.gc_malloc_unicode`.
     fn bh_newunicode(&self, length: i64) -> i64 {
-        let Ok(length) = u64::try_from(length) else {
+        let Ok(length) = usize::try_from(length) else {
             return 0;
         };
-        gc_malloc_unicode_helper(majit_gc::lowlevel_unicode_type_id() as u64, length) as i64
+        oom_signal_if_zero(active_runtime_alloc_varsize_typed_and_set_len_maybe_clear(
+            majit_gc::lowlevel_unicode_type_id(),
+            BUILTIN_UNICODE_TOKEN_BASE_SIZE,
+            4,
+            BUILTIN_STRING_LEN_OFFSET,
+            length,
+            true,
+        )) as i64
     }
 
     /// llmodel.py bh_call_i: ABI-correct dispatch.
@@ -24166,6 +24180,33 @@ mod tests {
         let backend = CraneliftBackend::with_gc_allocator(Box::new(gc));
         backend.attach_default_test_descrs();
         backend
+    }
+
+    /// `_bh_malloc_array` is `do_malloc_varsize_clear`: a string born in
+    /// reused nursery memory has no stale `hash`, which
+    /// `rstr.py` `LLHelpers.ll_strhash` would return as computed.
+    #[test]
+    fn bh_newstr_and_bh_newunicode_clear_reused_nursery_memory() {
+        use majit_backend::Backend;
+        let _test_gil = crate::test_gil();
+        let mut gc = MiniMarkGC::new();
+        gc.register_type(TypeInfo::simple(8));
+        let backend = backend_with_gc(gc);
+
+        for alloc in [
+            |b: &CraneliftBackend| b.bh_newstr(5),
+            |b: &CraneliftBackend| b.bh_newunicode(5),
+        ] {
+            let free = with_cranelift_gc(|gc| gc.nursery_free()).expect("gc");
+            unsafe { std::ptr::write_bytes(free, 0xAA, 64) };
+            let ptr = alloc(&backend) as *const u8;
+            assert!((free as usize..free as usize + 64).contains(&(ptr as usize)));
+            let words = ptr as *const usize;
+            assert_eq!(unsafe { *words }, 0, "hash");
+            assert_eq!(unsafe { *words.add(1) }, 5, "length");
+            let chars = unsafe { std::slice::from_raw_parts(words.add(2) as *const u8, 5) };
+            assert_eq!(chars, [0; 5]);
+        }
     }
 
     /// The compiled `new` of a `non_moving` struct declines the nursery, so
