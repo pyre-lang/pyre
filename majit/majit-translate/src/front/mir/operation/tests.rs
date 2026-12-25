@@ -962,6 +962,31 @@ fn emit_cast_int_to_strptr_is_two_arg_strptr() {
     );
 }
 
+/// A raw byte pointer is a `Ptr`, not the integer `rtype_cast_int_to_ptr`
+/// takes, so its address word comes from `cast_ptr_to_int`.
+#[test]
+fn emit_cast_int_to_strptr_of_a_byte_pointer_takes_its_address_word() {
+    use crate::translator::rtyper::lltypesystem::rffi::CCHARP;
+    let mut graph = FunctionGraph::new("test");
+    let bb = graph.startblock;
+    let ptr = graph.alloc_value_var_with_type(crate::model::ConcreteType::Signed);
+    ptr.set_concretetype(Some((*CCHARP).clone()));
+    super::emit_cast_int_to_strptr(&mut graph, bb, ptr.clone(), Some("unicodeobject::Utf8Str"));
+    let ops = &graph.block(bb).operations;
+    let word = match &ops[0].kind {
+        OpKind::Call {
+            target: CallTarget::FunctionPath { segments, .. },
+            args,
+            result_ty: ValueType::Int,
+        } if segments.last().map(String::as_str) == Some("cast_ptr_to_int") => {
+            assert_eq!(args[..], [crate::model::LinkArg::Value(ptr)]);
+            ops[0].result.as_ref().expect("cast_ptr_to_int result")
+        }
+        other => panic!("expected cast_ptr_to_int, got {other:?}"),
+    };
+    two_arg_strptr_raw(ops, word);
+}
+
 #[test]
 fn emit_cast_int_to_strptr_restores_non_utf8str_rstr_root() {
     for dest_root in [

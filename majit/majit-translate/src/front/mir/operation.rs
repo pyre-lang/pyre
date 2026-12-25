@@ -22167,7 +22167,7 @@ pub(in crate::front::mir) fn overlay_field_lltype(
 
 /// `lltype.cast_int_to_ptr(Ptr(STR), int)` then dest-Str restore for an
 /// integer word that is already an rstr `STR` (`alloc_utf8_payload` /
-/// `bh_alloc_str_nofill`).
+/// `malloc_str_nofill`).
 ///
 /// `rbuiltin.py` `gen_cast` Primitive→Ptr is the 2-arg form. The 1-arg
 /// form annotates as `SomePtr(MAJIT_REF_OPAQUE)`. `ann_cast_int_to_ptr`
@@ -22187,6 +22187,9 @@ pub(in crate::front::mir) fn emit_cast_int_to_strptr(
     use crate::flowspace::model::ConstValue;
     use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
     let ptr_ty = STRPTR.clone();
+    // `rtype_cast_int_to_ptr` takes `inputargs(Void, Signed)`. A raw pointer
+    // origin (`mallocstr` returns its byte pointer as `Ptr(STR)`) is a `Ptr`.
+    let addr = address_word(graph, bb_id, addr);
     let raw = graph.alloc_value_var_with_type(crate::model::ConcreteType::GcRef);
     stamp_as_rstr_str(&raw);
     graph.block_mut(bb_id).operations.push(SpaceOperation {
