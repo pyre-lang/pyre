@@ -1080,6 +1080,69 @@ fn rdict_hash_of_is_looked_inside() {
     );
 }
 
+/// `ll_dict_getitem` hashes a borrowed key: `<&K as Hash>::hash` runs
+/// `K::hash`, so each typed table's `ll_dict_hash_of` has a graph.
+#[test]
+fn borrowed_key_hash_runs_the_key_hash() {
+    let llbc = Llbc::load(OBJECT_LLBC).expect("load pyre-object.ullbc");
+    let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
+        std::slice::from_ref(&llbc),
+        HostStaticAddrs::default(),
+        &["dictmultiobject", "rordereddict", "lowlevel_string"],
+        &[
+            "w_dict_lookup_unicode_strategy",
+            "w_dict_lookup_bytes_strategy",
+            "getitem",
+            "hash_of",
+            "ll_dict_hash_of",
+            "hash",
+        ],
+    )
+    .expect("lower borrowed-key Hash::hash");
+    let leaf = |s: &[String]| s.last().cloned().unwrap_or_default();
+    let calls = |name: &str, callee: &str| -> Vec<String> {
+        program
+            .functions
+            .iter()
+            .filter(|f| {
+                f.name
+                    .rsplit("::")
+                    .next()
+                    .unwrap_or(&f.name)
+                    .starts_with(name)
+            })
+            .flat_map(|f| &f.graph().blocks)
+            .flat_map(|b| &b.operations)
+            .filter_map(|op| match &op.kind {
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } => Some(leaf(segments)),
+                _ => None,
+            })
+            .filter(|l| l.starts_with(callee))
+            .collect()
+    };
+    for key in ["UnicodeKey", "BytesKey"] {
+        let getitem = format!("getitem__spec_{key}_");
+        let hash_of = calls(&getitem, "hash_of__spec_");
+        assert_eq!(
+            hash_of.len(),
+            1,
+            "{getitem} hashes its key once: {hash_of:?}"
+        );
+        let ll_hash_of = calls(&hash_of[0], "ll_dict_hash_of__spec_");
+        assert_eq!(ll_hash_of.len(), 1, "{} -> {ll_hash_of:?}", hash_of[0]);
+        let hash = calls(&ll_hash_of[0], "hash__spec_");
+        assert_eq!(
+            hash.len(),
+            1,
+            "{} must Call {key}'s own hash body, got {hash:?}",
+            ll_hash_of[0]
+        );
+    }
+}
+
 /// IntegerRepr `Hash::hash` (`rint.py` `ll_hash_int`): `&mut H` is the
 /// hasher word in and the hasher word out. Integer keys lower to the
 /// hasher's `write_*` (`core::hash`); identity is what that body does.

@@ -4,7 +4,7 @@ use majit_charon_reader::{
     ullbc::{CallKind, FunId, RegularCall, TyRef, Unstructured},
 };
 
-use super::{Lowering, deref_callee_fun_decl, impl_owner_path};
+use super::{Lowering, deref_callee_fun_decl, impl_owner_path, referent_hash_method};
 
 fn with_fixture_lowering(llbc: &Llbc, f: impl FnOnce(&Lowering<'_>)) {
     with_fixture_lowering_mut(llbc, |lowering| f(lowering));
@@ -628,4 +628,65 @@ fn transparent_scalar_word_identity_is_the_generated_bitflags_bits_accessor() {
             CallKind::Fun(FunId::Regular { id: 1 })
         ));
     });
+}
+
+/// `impl<T: Hash> Hash for &T` of core forwards to `T::hash`. An impl for a
+/// reference to a type of another crate has a body of its own.
+#[test]
+fn only_the_reference_hash_of_core_runs_the_referent_hash() {
+    use serde_json::{Value, json};
+
+    let key = json!({"Adt": {"id": 0, "generics": mir_json::no_generics()}});
+    let key_ref = json!({"Ref": ["Erased", key, "Shared"]});
+    let row = |id: u64, ty: &Value| {
+        json!({
+            "def_id": id,
+            "impl_trait": {
+                "id": 0,
+                "generics": {
+                    "regions": [], "types": [ty],
+                    "const_generics": [], "trait_refs": []
+                }
+            },
+            "implied_trait_refs": [],
+            "methods": [{
+                "kind": {"TraitMethod": [0, 0]},
+                "skip_binder": {"id": id, "generics": mir_json::no_generics()}
+            }]
+        })
+    };
+    let impl_ref = |id: u64, trait_refs: Value| {
+        json!({"kind": {"TraitImpl": {"id": id, "generics": {
+            "regions": [], "types": [], "const_generics": [], "trait_refs": trait_refs
+        }}}})
+    };
+    let hash_of = |krate: &str, payload: Value| {
+        let span = json!({"data": {
+            "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
+        }});
+        let method = |id: u64, krate: &str| {
+            json!({
+                "def_id": id,
+                "item_meta": mir_json::item_meta(
+                    span.clone(), mir_json::idents(&[krate, "hash"]), false
+                ),
+                "signature": mir_json::signature(json!([]), json!({"Scalar": "Bool"})),
+                "body": "Opaque"
+            })
+        };
+        let file = mir_json::krate(
+            "fixture",
+            json!({
+                "fun_decls": [method(0, "keys"), method(1, krate)],
+                "trait_impls": [row(0, &key), row(1, &key_ref)]
+            }),
+        );
+        let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture");
+        referent_hash_method(&payload, &llbc)
+    };
+    let of_key = || json!([impl_ref(0, json!([])), 0]);
+    let of_ref = || json!([impl_ref(1, json!([impl_ref(0, json!([]))])), 0]);
+    assert_eq!(hash_of("core", of_ref()), Some(0));
+    assert_eq!(hash_of("keys", of_ref()), None);
+    assert_eq!(hash_of("core", of_key()), None);
 }
