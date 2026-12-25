@@ -1815,17 +1815,17 @@ pub fn python_portal_bh_jitdrivers_sd(
     // The table keeps every driver at its own `jdindex`: a resumed jd1 or jd2
     // jitcode still carries that index, so a one-slot table would leave its
     // `handle_jitexc_from_bh` unreachable. Only jd0's slot is replaced.
-    let mut table = sd.bh_jitdrivers_sd().to_vec();
-    let extra_info = table
-        .first()
-        .map(|jd| jd.mainjitcode_calldescr.extra_info.clone())
-        .unwrap_or_default();
-    let orig_vinfo = table
-        .first()
-        .map(|jd| jd.virtualizable_info)
-        .unwrap_or(std::ptr::null());
-    let jd0 =
-        majit_metainterp::blackhole::BhJitDriverSd {
+    sd.entered_portal_bh_jitdrivers_sd(|table| {
+        let mut table = table.to_vec();
+        let extra_info = table
+            .first()
+            .map(|jd| jd.mainjitcode_calldescr.extra_info.clone())
+            .unwrap_or_default();
+        let orig_vinfo = table
+            .first()
+            .map(|jd| jd.virtualizable_info)
+            .unwrap_or(std::ptr::null());
+        let jd0 = majit_metainterp::blackhole::BhJitDriverSd {
             result_type: majit_metainterp::blackhole::BhReturnType::Ref,
             portal_runner_ptr: Some(*PYTHON_PORTAL_BH_RUNNER.get().expect(
                 "register_python_portal_bh_runner must run before a Python-portal blackhole",
@@ -1857,11 +1857,12 @@ pub fn python_portal_bh_jitdrivers_sd(
                 )
             },
         };
-    match table.first_mut() {
-        Some(slot) => *slot = jd0,
-        None => table.push(jd0),
-    }
-    std::sync::Arc::from(table)
+        match table.first_mut() {
+            Some(slot) => *slot = jd0,
+            None => table.push(jd0),
+        }
+        std::sync::Arc::from(table)
+    })
 }
 
 /// Inner `finally` then outer `finally` of `pyframe.py execute_frame`:
@@ -2275,6 +2276,7 @@ pub(crate) fn sub_jitcode_entry_param_colors(code: *const ()) -> Option<Vec<(u8,
     }
     let pjc = pyjitcode_for_code(code)?;
     pjc.pcdep_for_jitcode_pc(0)
+        .map(std::borrow::Cow::into_owned)
 }
 
 pub(crate) type SubDescrPool = (
@@ -3059,6 +3061,7 @@ pub fn pcdep_trivia_at(jitcode_index: i32, jit_pc: i32) -> Option<Vec<(u8, u16, 
             .get(jitcode_index as usize)?
             .payload
             .pcdep_trivia_for_jitcode_pc(usize::try_from(jit_pc).ok()?)
+            .map(std::borrow::Cow::into_owned)
     })
 }
 
@@ -3297,7 +3300,7 @@ pub(crate) fn bridge_semantic_maps_at_with_jitcode_pc(
             // register stream cannot supply a color-to-slot pcdep map.  Keep
             // the independently useful static frame width, but do not combine
             // it with pcdep from a coordinate whose values cannot be decoded.
-            (via_py_pc(py_pc), Vec::new())
+            (via_py_pc(py_pc), std::borrow::Cow::Borrowed(&[][..]))
         };
         BridgeSemanticMaps {
             // #73: the codewriter colored this jitcode iff `pcdep_color_slots`
@@ -3305,7 +3308,7 @@ pub(crate) fn bridge_semantic_maps_at_with_jitcode_pc(
             // `local_color_map.is_empty() && stack_color_map.is_empty()` test.
             has_color_map: payload.metadata.has_color_map,
             stack_depth_at_pc,
-            pcdep_entries,
+            pcdep_entries: pcdep_entries.into_owned(),
         }
     })
 }

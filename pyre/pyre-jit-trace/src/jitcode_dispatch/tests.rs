@@ -27719,7 +27719,7 @@ fn fill_abort_miframe_refuses_an_unresolved_ref_box() {
         "a live colour with no recoverable concrete must refuse the image"
     );
     assert!(
-        banks.registers_r[0].is_none(),
+        banks.ref_word(0).is_none(),
         "a refused colour must not leave a zeroed bank word"
     );
 }

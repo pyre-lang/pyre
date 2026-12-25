@@ -670,7 +670,11 @@ impl Default for BlackholeInterpreter {
 #[derive(Clone, Debug, Default)]
 pub struct BlackholeAbortBanks {
     pub registers_i: Vec<Option<i64>>,
-    pub registers_r: Vec<Option<i64>>,
+    /// Ref words, 0 where the register holds no box. Contiguous, so the bank
+    /// itself is the root slice (`MIFrame.registers_r` is a traced list).
+    registers_r: Vec<i64>,
+    /// Bit `i`: `registers_r[i]` holds a box.
+    refs_set: [u64; 4],
     pub registers_f: Vec<Option<i64>>,
 }
 
@@ -682,7 +686,8 @@ impl BlackholeAbortBanks {
     pub fn sized_for(miframe: &MIFrame) -> Self {
         Self {
             registers_i: vec![None; miframe.jitcode.num_regs_i()],
-            registers_r: vec![None; miframe.jitcode.num_regs_r()],
+            registers_r: vec![0; miframe.jitcode.num_regs_r()],
+            refs_set: [0; 4],
             registers_f: vec![None; miframe.jitcode.num_regs_f()],
         }
     }
@@ -690,42 +695,68 @@ impl BlackholeAbortBanks {
     /// Harvest `getint` / `getref_base` / `getfloatstorage` off already-minted
     /// Const boxes. Used by the vable-escape latch, which still mints.
     pub fn from_miframe_const_boxes(miframe: &MIFrame) -> Self {
-        Self {
+        let mut banks = Self {
             registers_i: (0..miframe.int_regs.len())
                 .map(|i| miframe.int_value_for_blackhole(i))
                 .collect(),
-            registers_r: (0..miframe.ref_regs.len())
-                .map(|i| miframe.ref_value_for_blackhole(i))
-                .collect(),
+            registers_r: vec![0; miframe.ref_regs.len()],
+            refs_set: [0; 4],
             registers_f: (0..miframe.float_regs.len())
                 .map(|i| miframe.float_value_for_blackhole(i))
                 .collect(),
-        }
+        };
+        banks.fill_ref_fallbacks(miframe);
+        banks
+    }
+
+    /// Number of Ref registers.
+    pub fn num_refs(&self) -> usize {
+        self.registers_r.len()
     }
 
     pub fn ref_word(&self, index: usize) -> Option<i64> {
-        self.registers_r.get(index).copied().flatten()
+        let word = *self.registers_r.get(index)?;
+        (self.refs_set[index / 64] & (1 << (index % 64)) != 0).then_some(word)
     }
 
-    /// Append every `Some` Ref word. `_copy_data_from_miframe` copies
-    /// `box.getref_base()` off GC-traced MIFrame boxes; FBW abort banks are a
-    /// host `Vec`, so those words have to sit in a resume-root slice
-    /// (`shadowstack.py` `push_roots`) across any collecting call.
-    pub fn pack_ref_words_into(&self, out: &mut Vec<i64>) {
-        for slot in &self.registers_r {
-            if let Some(value) = *slot {
-                out.push(value);
+    /// Each Ref register in index order, `None` where it holds no box.
+    pub fn ref_words(&self) -> impl Iterator<Item = Option<i64>> + '_ {
+        (0..self.registers_r.len()).map(|index| self.ref_word(index))
+    }
+
+    pub fn set_ref_word(&mut self, index: usize, word: i64) {
+        self.registers_r[index] = word;
+        self.refs_set[index / 64] |= 1 << (index % 64);
+    }
+
+    /// The words as root slots; an empty register is a null slot. The buffer
+    /// never grows, so a registered slice stays valid while the bank lives.
+    pub fn ref_slots_mut(&mut self) -> &mut [i64] {
+        &mut self.registers_r
+    }
+
+    /// A Ref register without a word whose MIFrame register has a box is that
+    /// box: `_copy_data_from_miframe` still `getref_base`s it. Copy the word
+    /// in so the root slice covers it.
+    pub fn fill_ref_fallbacks(&mut self, frame: &MIFrame) {
+        for index in 0..self.registers_r.len() {
+            if self.ref_word(index).is_none()
+                && let Some(word) = frame.ref_value_for_blackhole(index)
+            {
+                self.set_ref_word(index, word);
             }
         }
     }
+}
 
-    /// Write forwarded Ref words back into the `Some` slots this bank packed.
-    pub fn apply_ref_words_from(&mut self, words: &mut impl Iterator<Item = i64>) {
-        for slot in &mut self.registers_r {
-            if slot.is_some() {
-                *slot = Some(words.next().expect("packed abort-bank ref count"));
-            }
-        }
+/// Register each bank's Ref words as root slots until the matching
+/// `pop_resume_ref_roots_to`.
+///
+/// # Safety
+/// `banks` must outlive the registration.
+pub unsafe fn push_abort_bank_ref_roots(banks: &mut [BlackholeAbortBanks]) {
+    for bank in banks {
+        unsafe { majit_gc::shadow_stack::push_resume_ref_roots(bank.ref_slots_mut()) };
     }
 }
 
@@ -770,39 +801,11 @@ impl OpenRootBrackets {
     }
 }
 
-/// A `None` abort-bank Ref slot with a box on the MIFrame is that box
-/// (`_copy_data_from_miframe` still `getref_base`s it). Copy the word into the
-/// bank so the resume-root slice covers it.
-pub fn fill_abort_bank_ref_fallbacks_frame(bank: &mut BlackholeAbortBanks, frame: &MIFrame) {
-    for (i, slot) in bank.registers_r.iter_mut().enumerate() {
-        if slot.is_none()
-            && let Some(val) = frame.ref_value_for_blackhole(i)
-        {
-            *slot = Some(val);
-        }
-    }
-}
-
-/// [`fill_abort_bank_ref_fallbacks_frame`] for each framestack level.
+/// [`BlackholeAbortBanks::fill_ref_fallbacks`] for each framestack level.
 pub fn fill_abort_bank_ref_fallbacks(banks: &mut [BlackholeAbortBanks], framestack: &MIFrameStack) {
     debug_assert_eq!(banks.len(), framestack.frames.len());
     for (bank, frame) in banks.iter_mut().zip(framestack.frames.iter()) {
-        fill_abort_bank_ref_fallbacks_frame(bank, frame);
-    }
-}
-
-pub fn pack_abort_banks_ref_words(banks: &[BlackholeAbortBanks]) -> Vec<i64> {
-    let mut packed = Vec::new();
-    for bank in banks {
-        bank.pack_ref_words_into(&mut packed);
-    }
-    packed
-}
-
-pub fn apply_abort_banks_ref_words(banks: &mut [BlackholeAbortBanks], packed: &[i64]) {
-    let mut words = packed.iter().copied();
-    for bank in banks {
-        bank.apply_ref_words_from(&mut words);
+        bank.fill_ref_fallbacks(frame);
     }
 }
 
@@ -1324,7 +1327,7 @@ impl BlackholeInterpreter {
             }
         }
         for i in 0..self.jitcode.num_regs_r() {
-            if let Some(val) = banks.registers_r.get(i).copied().flatten() {
+            if let Some(val) = banks.ref_word(i) {
                 self.setarg_r(i, val);
             } else if let Some(val) = miframe.ref_value_for_blackhole(i) {
                 self.setarg_r(i, val);
@@ -4437,24 +4440,10 @@ pub fn convert_and_run_from_pyjitpl<P: BlackholeInterpPool>(
     }
     let on_enter_level = config.as_ref().and_then(|config| config.on_enter_level);
     let on_leave_level = config.as_ref().and_then(|config| config.on_leave_level);
-    // FBW abort banks are a host Vec, not GC-traced MIFrame boxes
-    // (`_copy_data_from_miframe`). Clone, pack, and root the Ref words so
-    // `acquire_interp` (a collecting call) rewrites them before each
-    // `copy_data_from_abort_banks`.
-    let mut abort_banks_owned = config
-        .as_ref()
-        .and_then(|c| c.abort_banks)
-        .map(|banks| banks.to_vec());
-    if let Some(banks) = abort_banks_owned.as_mut() {
-        fill_abort_bank_ref_fallbacks(banks, framestack);
-    }
-    let mut packed_abort_refs = abort_banks_owned
-        .as_ref()
-        .map(|banks| pack_abort_banks_ref_words(banks))
-        .unwrap_or_default();
-    unsafe {
-        majit_gc::shadow_stack::push_resume_ref_roots(&mut packed_abort_refs);
-    }
+    // The caller roots the abort banks in place (`push_abort_bank_ref_roots`),
+    // so `acquire_interp` (a collecting call) rewrites the words that
+    // `copy_data_from_abort_banks` reads below.
+    let abort_banks = config.as_ref().and_then(|config| config.abort_banks);
     // `per_frame` / `virtualizable_ptr` are host i64 copies. `acquire_interp`
     // can collect; `shadowstack.py` `push_roots` rewrites the GCREF words
     // `convert_and_run_from_pyjitpl` then binds as each level's virtualizable.
@@ -4476,8 +4465,7 @@ pub fn convert_and_run_from_pyjitpl<P: BlackholeInterpPool>(
         let mut next_bh: Option<Box<BlackholeInterpreter>> = None;
         for (frame_index, frame) in framestack.frames.iter().enumerate() {
             let mut cur_bh = builder.acquire_interp();
-            if let Some(banks) = abort_banks_owned.as_mut() {
-                apply_abort_banks_ref_words(banks, &packed_abort_refs);
+            if let Some(banks) = abort_banks {
                 cur_bh.copy_data_from_abort_banks(frame, &banks[frame_index]);
             } else {
                 cur_bh.copy_data_from_miframe(frame);
@@ -5905,7 +5893,7 @@ mod tests {
             let jitcode = std::sync::Arc::new(b.finish());
             let frame = MIFrame::new(jitcode, 0);
             let mut banks = BlackholeAbortBanks::sized_for(&frame);
-            banks.registers_r[0] = Some(0xBEEF);
+            banks.set_ref_word(0, 0xBEEF);
 
             let mut builder = build_test_bh_builder();
             let mut bh = builder.acquire_interp();
@@ -5936,7 +5924,7 @@ mod tests {
             bh.copy_data_from_abort_banks(&frame, &banks);
 
             assert_eq!(bh.registers_r[0], 0xBEEF);
-            assert!(banks.registers_r[0].is_none());
+            assert!(banks.ref_word(0).is_none());
         }
 
         #[test]

@@ -3525,10 +3525,8 @@ fn walk_pending_abort_blackhole_refs(
     walk_framestack_ref_regs(&mut pending.framestack.frames, visitor);
     if let Some(banks) = pending.abort_banks.as_mut() {
         for frame_banks in banks.iter_mut() {
-            for slot in frame_banks.registers_r.iter_mut() {
-                if let Some(value) = slot.as_mut() {
-                    walk_raw_gcref_i64(value, visitor);
-                }
+            for slot in frame_banks.ref_slots_mut() {
+                walk_raw_gcref_i64(slot, visitor);
             }
         }
     }
@@ -4040,10 +4038,8 @@ impl<M: Clone> MetaInterp<M> {
         if let Some(walk) = trace_ctx.aborted_walk.as_mut() {
             walk_raw_gcref_i64(&mut walk.last_exc_value, &mut visitor);
             for frame_banks in walk.banks.iter_mut() {
-                for slot in frame_banks.registers_r.iter_mut() {
-                    if let Some(value) = slot.as_mut() {
-                        walk_raw_gcref_i64(value, &mut visitor);
-                    }
+                for slot in frame_banks.ref_slots_mut() {
+                    walk_raw_gcref_i64(slot, &mut visitor);
                 }
             }
         }
@@ -6251,6 +6247,7 @@ impl<M: Clone> MetaInterp<M> {
         // release the GIL, or re-enter the JIT.
         unsafe {
             *self.staticdata.bh_jitdrivers_sd.get() = None;
+            *self.staticdata.entered_portal_bh_jitdrivers_sd.get() = None;
         }
     }
 
@@ -23260,6 +23257,12 @@ pub struct MetaInterpStaticData {
     /// and by [`MetaInterp::set_virtualizable_info`], which this projection
     /// copies. `greenfield_info` is still not projected.
     pub(crate) bh_jitdrivers_sd: GilCell<Option<std::sync::Arc<[crate::blackhole::BhJitDriverSd]>>>,
+    /// [`Self::bh_jitdrivers_sd`] with the portal runner of an activation that
+    /// is already entered. `get_portal_runner` (`blackhole.py`) indexes a
+    /// prebuilt `jitdrivers_sd`, so this table is built once beside the other
+    /// and dropped with it.
+    pub(crate) entered_portal_bh_jitdrivers_sd:
+        GilCell<Option<std::sync::Arc<[crate::blackhole::BhJitDriverSd]>>>,
     /// pyjitpl.py `self.blackholeinterpbuilder = BlackholeInterpBuilder(codewriter, self)`
     /// (`finish_setup`). `blackhole.py` `resume_in_blackhole` takes
     /// `metainterp_sd.blackholeinterpbuilder`.
@@ -23991,6 +23994,7 @@ impl MetaInterpStaticData {
             has_libffi_call: AtomicBool::new(false),
             jitdrivers_sd: GilCell::new(Vec::new()),
             bh_jitdrivers_sd: GilCell::new(None),
+            entered_portal_bh_jitdrivers_sd: GilCell::new(None),
             blackholeinterpbuilder: SharedBlackholeInterpBuilder::default(),
             virtualref_info: GilCell::new(crate::virtualref::VirtualRefInfo::default()),
             done_with_this_frame_descr_void: None,
@@ -24704,6 +24708,7 @@ impl MetaInterpStaticData {
         // GilCell borrow ends before return; this write must not run Python, release the GIL, or re-enter the JIT.
         unsafe {
             *self.bh_jitdrivers_sd.get() = None;
+            *self.entered_portal_bh_jitdrivers_sd.get() = None;
         }
         // `pyjitpl.py:2274-2281` per-driver attachment.
         // GilCell borrow ends before return; this loop must not run Python, release the GIL, or re-enter the JIT.

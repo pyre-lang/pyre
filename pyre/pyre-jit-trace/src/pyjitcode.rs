@@ -1153,6 +1153,20 @@ pub fn floor_segment_for_jitcode_pc(
     })
 }
 
+fn pcdep_rows_with_popped<'a>(
+    base: &'a [(u8, u16, u16)],
+    popped: &[(u8, u16, u16)],
+    include_popped: bool,
+) -> std::borrow::Cow<'a, [(u8, u16, u16)]> {
+    if !include_popped || popped.is_empty() {
+        return std::borrow::Cow::Borrowed(base);
+    }
+    let mut rows = base.to_vec();
+    rows.extend_from_slice(popped);
+    rows.sort_unstable();
+    std::borrow::Cow::Owned(rows)
+}
+
 impl PyJitCode {
     pub fn new(payload: PyJitCodePayload) -> Self {
         Self {
@@ -1449,7 +1463,13 @@ impl PyJitCode {
         jit_pc < range_end
     }
 
-    fn after_pops_rows_for_jitcode_pc(&self, jit_pc: usize) -> Option<Vec<(u8, u16, u16)>> {
+    /// The rows are borrowed from the table unless the popped rows have to be
+    /// merged in: `get_list_of_active_boxes` (`pyjitpl.py`) reads the liveness
+    /// record in place.
+    fn after_pops_rows_for_jitcode_pc(
+        &self,
+        jit_pc: usize,
+    ) -> Option<std::borrow::Cow<'_, [(u8, u16, u16)]>> {
         // Synthetic inline-call landings carry their own paused-stack rows over
         // `[call_pc, live.next_pc)` in `pcdep_by_jit_pc` /
         // `pcdep_trivia_marker_by_jit_pc`, independent of the preceding opcode's
@@ -1461,18 +1481,10 @@ impl PyJitCode {
         if after.is_empty() {
             return None;
         }
-        let combine = |base: &[(u8, u16, u16)], popped: &[(u8, u16, u16)], include_popped: bool| {
-            let mut rows = base.to_vec();
-            if include_popped {
-                rows.extend_from_slice(popped);
-                rows.sort_unstable();
-            }
-            rows
-        };
         match after.binary_search_by_key(&jit_pc, |&(off, _, _)| off) {
             Ok(i) => {
-                let (_, ref base, ref popped) = after[i];
-                Some(combine(base, popped, true))
+                let (_, base, popped) = &after[i];
+                Some(pcdep_rows_with_popped(base, popped, true))
             }
             Err(0) => None,
             Err(i) => {
@@ -1482,7 +1494,7 @@ impl PyJitCode {
                 let pred_py =
                     exact_py_pc_for_jitcode_pc(&self.metadata.py_exact_by_jit_pc, pred_off);
                 if query_py.is_some() && query_py == pred_py {
-                    let (_, ref base, ref popped) = after[i - 1];
+                    let (_, base, popped) = &after[i - 1];
                     let include_popped = {
                         let code = self.jitcode.code.as_slice();
                         let mut pc = pred_off;
@@ -1508,7 +1520,7 @@ impl PyJitCode {
                         }
                         landed && last_live_pc == Some(pred_off)
                     };
-                    Some(combine(base, popped, include_popped))
+                    Some(pcdep_rows_with_popped(base, popped, include_popped))
                 } else {
                     None
                 }
@@ -1527,7 +1539,10 @@ impl PyJitCode {
     /// `pcdep_color_slots[containing_py_pc_for_jitcode_pc(jit_pc)]` by
     /// construction for a carried resume coordinate. `None` when both
     /// tables are empty (skeleton / fixture).
-    pub fn pcdep_for_jitcode_pc(&self, jit_pc: usize) -> Option<Vec<(u8, u16, u16)>> {
+    pub fn pcdep_for_jitcode_pc(
+        &self,
+        jit_pc: usize,
+    ) -> Option<std::borrow::Cow<'_, [(u8, u16, u16)]>> {
         if let Some(rows) = self.after_pops_rows_for_jitcode_pc(jit_pc) {
             return Some(rows);
         }
@@ -1536,7 +1551,7 @@ impl PyJitCode {
             return None;
         }
         let search = table.binary_search_by_key(&jit_pc, |&(off, _)| off);
-        Self::predecessor_index(search).map(|i| table[i].1.clone())
+        Self::predecessor_index(search).map(|i| std::borrow::Cow::Borrowed(table[i].1.as_slice()))
     }
 
     /// Color→slot map for a snapshot *entry* coordinate.
@@ -1553,9 +1568,7 @@ impl PyJitCode {
         let table = &self.metadata.pcdep_by_jit_pc;
         match table.binary_search_by_key(&jit_pc, |&(off, _)| off) {
             Ok(i) => std::borrow::Cow::Borrowed(table[i].1.as_slice()),
-            Err(_) => {
-                std::borrow::Cow::Owned(self.pcdep_for_jitcode_pc(jit_pc).unwrap_or_default())
-            }
+            Err(_) => self.pcdep_for_jitcode_pc(jit_pc).unwrap_or_default(),
         }
     }
 
@@ -1657,7 +1670,10 @@ impl PyJitCode {
     /// (`after_pops_rows_for_jitcode_pc`, matching
     /// `get_list_of_active_boxes` in `pyjitpl.py`); otherwise
     /// exact-marker precedence and an op-start predecessor scan.
-    pub fn pcdep_trivia_for_jitcode_pc(&self, jit_pc: usize) -> Option<Vec<(u8, u16, u16)>> {
+    pub fn pcdep_trivia_for_jitcode_pc(
+        &self,
+        jit_pc: usize,
+    ) -> Option<std::borrow::Cow<'_, [(u8, u16, u16)]>> {
         if let Some(rows) = self.after_pops_rows_for_jitcode_pc(jit_pc) {
             return Some(rows);
         }
@@ -1667,10 +1683,10 @@ impl PyJitCode {
             return None;
         }
         if let Ok(i) = marker.binary_search_by_key(&jit_pc, |&(off, _)| off) {
-            return Some(marker[i].1.clone());
+            return Some(std::borrow::Cow::Borrowed(marker[i].1.as_slice()));
         }
         let search = pred.binary_search_by_key(&jit_pc, |&(off, _)| off);
-        Self::predecessor_index(search).map(|i| pred[i].1.clone())
+        Self::predecessor_index(search).map(|i| std::borrow::Cow::Borrowed(pred[i].1.as_slice()))
     }
 
     /// Exact-coordinate pcdep for heap overlay (`resume.py consume_boxes`).
@@ -2308,8 +2324,8 @@ mod tests {
         );
         assert!(pjc.pcdep_trivia_exact_for_jitcode_pc(4).is_none());
         assert_eq!(
-            pjc.pcdep_trivia_for_jitcode_pc(4),
-            Some(vec![(1u8, 2u16, 7u16)])
+            pjc.pcdep_trivia_for_jitcode_pc(4).as_deref(),
+            Some(&[(1u8, 2u16, 7u16)][..])
         );
     }
 }

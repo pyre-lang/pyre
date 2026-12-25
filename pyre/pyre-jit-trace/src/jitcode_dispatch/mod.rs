@@ -7011,7 +7011,7 @@ fn put_back_virtualizable_mapped_colors<Sym: WalkSym>(
         .unwrap_or(0) as usize;
     let nvs = crate::virtualizable_gen::NUM_VABLE_SCALARS;
     const KIND_REF: u8 = 1;
-    for &(bank, color, slot) in &pcdep {
+    for &(bank, color, slot) in pcdep.iter() {
         if bank != KIND_REF {
             continue;
         }
@@ -8671,17 +8671,21 @@ fn collect_outer_active_boxes_into<Sym: WalkSym>(
     // `pcdep_by_jit_pc` hit is that coordinate's own row; an absent
     // coordinate inherits the predecessor row (`pcdep_for_jitcode_pc`,
     // `jitcode.py get_live_vars_info` walking BACK onto a `-live-`).
-    let entry_pcdep_owned: std::borrow::Cow<'_, [(u8, u16, u16)]> =
-        match (payload, entry_twin, entry_jitcode_pc >= 0) {
-            (Some(payload), OuterActiveBoxesEntryTwin::Plain, true) => {
-                payload.pcdep_for_snapshot_entry(entry_jitcode_pc as usize)
-            }
-            (Some(payload), OuterActiveBoxesEntryTwin::Trivia, true) => payload
-                .pcdep_trivia_for_jitcode_pc(entry_jitcode_pc as usize)
-                .map(std::borrow::Cow::Owned)
-                .unwrap_or_default(),
-            _ => std::borrow::Cow::Borrowed(&[]),
-        };
+    // A carried coordinate keys every lookup below, so the entry row is read
+    // only without one.
+    let entry_pcdep_owned: std::borrow::Cow<'_, [(u8, u16, u16)]> = match (
+        payload,
+        entry_twin,
+        carried_jitcode_pc < 0 && entry_jitcode_pc >= 0,
+    ) {
+        (Some(payload), OuterActiveBoxesEntryTwin::Plain, true) => {
+            payload.pcdep_for_snapshot_entry(entry_jitcode_pc as usize)
+        }
+        (Some(payload), OuterActiveBoxesEntryTwin::Trivia, true) => payload
+            .pcdep_trivia_for_jitcode_pc(entry_jitcode_pc as usize)
+            .unwrap_or_default(),
+        _ => std::borrow::Cow::Borrowed(&[]),
+    };
     let entry_pcdep_entries: &[(u8, u16, u16)] = &entry_pcdep_owned;
     let hide_dest_locals = match payload {
         Some(payload) => crate::state::resume_pc_hides_pop_dests_from(
@@ -8694,7 +8698,7 @@ fn collect_outer_active_boxes_into<Sym: WalkSym>(
         }
     };
     let (carried_pcdep_entries, carried_stack_only) = match payload {
-        None => (Vec::new(), 0usize),
+        None => (std::borrow::Cow::Borrowed(&[][..]), 0usize),
         Some(payload) => {
             let cjc = carried_jitcode_pc;
             let entries = if cjc >= 0 {
@@ -8702,7 +8706,7 @@ fn collect_outer_active_boxes_into<Sym: WalkSym>(
                     .pcdep_for_jitcode_pc(cjc as usize)
                     .unwrap_or_default()
             } else {
-                Vec::new()
+                std::borrow::Cow::Borrowed(&[][..])
             };
             let depth = if payload.code_ptr.is_null() {
                 0usize
@@ -11024,7 +11028,7 @@ pub unsafe fn fbw_store_journal_root_walker_area(
         for slot in latched.miframe.ref_regs.iter().flatten() {
             slot.trace_const_ptr(visitor);
         }
-        for slot in latched.banks.registers_r.iter_mut().flatten() {
+        for slot in latched.banks.ref_slots_mut() {
             if *slot != 0 {
                 visitor(unsafe { &mut *(slot as *mut i64).cast() });
             }
@@ -11052,7 +11056,7 @@ pub unsafe fn fbw_store_journal_root_walker_area(
             }
         }
         for frame_banks in latched.banks.iter_mut() {
-            for slot in frame_banks.registers_r.iter_mut().flatten() {
+            for slot in frame_banks.ref_slots_mut() {
                 if *slot != 0 {
                     visitor(unsafe { &mut *(slot as *mut i64).cast() });
                 }

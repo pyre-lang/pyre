@@ -85,6 +85,15 @@ impl ResumeRefSliceRoots {
         }
         Self { depth }
     }
+
+    /// Root the Ref words of each abort bank in place.
+    fn arm_banks(banks: &mut [majit_metainterp::BlackholeAbortBanks]) -> Self {
+        let depth = majit_gc::shadow_stack::resume_ref_roots_depth();
+        // SAFETY: a bank never reallocates its Ref words, and this guard is
+        // dropped before the banks.
+        unsafe { majit_metainterp::blackhole::push_abort_bank_ref_roots(banks) };
+        Self { depth }
+    }
 }
 
 impl Drop for ResumeRefSliceRoots {
@@ -4272,30 +4281,15 @@ fn cash_multi_frame_blackhole(
     flush_committed: Option<&std::cell::Cell<bool>>,
 ) -> bool {
     let live_root_addr = live_frame as usize;
-    // FBW abort banks are a host Vec. `_copy_data_from_miframe` boxes are
-    // GC fields; root the same words before `enter_recursive_frame`
-    // (`shadowstack.py` `push_roots`).
+    // `_copy_data_from_miframe` boxes are GC fields; root the banks' Ref words
+    // in place before `enter_recursive_frame` (`shadowstack.py` `push_roots`).
     majit_metainterp::blackhole::fill_abort_bank_ref_fallbacks(
         &mut staged.banks,
         &staged.framestack,
     );
-    let mut packed_bank_refs =
-        majit_metainterp::blackhole::pack_abort_banks_ref_words(&staged.banks);
-    let bank_exc_index = (staged.last_exc_value != 0).then(|| {
-        let index = packed_bank_refs.len();
-        packed_bank_refs.push(staged.last_exc_value);
-        index
-    });
-    let _bank_ref_roots = ResumeRefSliceRoots::arm(&mut packed_bank_refs);
-    majit_metainterp::blackhole::apply_abort_banks_ref_words(
-        &mut staged.banks,
-        bank_exc_index
-            .map(|index| &packed_bank_refs[..index])
-            .unwrap_or(&packed_bank_refs),
-    );
-    if let Some(index) = bank_exc_index {
-        staged.last_exc_value = packed_bank_refs[index];
-    }
+    let mut exc_root = [staged.last_exc_value];
+    let _exc_root = ResumeRefSliceRoots::arm(&mut exc_root);
+    let _bank_ref_roots = ResumeRefSliceRoots::arm_banks(&mut staged.banks);
     let mut per_frame: Vec<(i64, usize)> = staged
         .per_level
         .iter()
@@ -4382,17 +4376,8 @@ fn cash_multi_frame_blackhole(
             })
             .collect::<Vec<_>>(),
     );
-    // `enter_recursive_frame` can collect; write the forwarded words back
-    // before the banks reach `convert_and_run_from_pyjitpl`.
-    majit_metainterp::blackhole::apply_abort_banks_ref_words(
-        &mut staged.banks,
-        bank_exc_index
-            .map(|index| &packed_bank_refs[..index])
-            .unwrap_or(&packed_bank_refs),
-    );
-    if let Some(index) = bank_exc_index {
-        staged.last_exc_value = packed_bank_refs[index];
-    }
+    // `enter_recursive_frame` can collect; reread the forwarded exception.
+    staged.last_exc_value = exc_root[0];
 
     if per_frame.iter().any(|&(ptr, _)| ptr == 0) {
         crate::jitcode_dispatch::census_record("CodelessContinuationAdopted");
@@ -5172,23 +5157,14 @@ fn try_adopt_single_frame_blackhole(
     // walker. `write_back_outer_locals` may box Int/Float locals and collect
     // before the blackhole driver installs its own packed roots. Bridge that
     // interval explicitly, including the detached snapshot's active operand
-    // stack, and copy forwarding updates into the abort banks.
-    let mut image_ref_locations: Vec<usize> = Vec::with_capacity(latched.banks.registers_r.len());
-    let mut image_ref_roots: Vec<i64> = Vec::with_capacity(latched.banks.registers_r.len());
-    for (index, slot) in latched.banks.registers_r.iter().enumerate() {
-        if let Some(value) = *slot {
-            image_ref_locations.push(index);
-            image_ref_roots.push(value);
-        }
-    }
-    let image_exception_root = (latched.last_exc_value != 0).then(|| {
-        let index = image_ref_roots.len();
-        image_ref_roots.push(latched.last_exc_value);
-        index
-    });
+    // stack.
+    let mut exc_root = [latched.last_exc_value];
     let root_depth = majit_gc::shadow_stack::resume_ref_roots_depth();
     unsafe {
-        majit_gc::shadow_stack::push_resume_ref_roots(image_ref_roots.as_mut_slice());
+        majit_gc::shadow_stack::push_resume_ref_roots(&mut exc_root);
+        majit_metainterp::blackhole::push_abort_bank_ref_roots(std::slice::from_mut(
+            &mut latched.banks,
+        ));
         majit_gc::shadow_stack::push_resume_ref_roots(locals_undo.as_mut_slice());
         if let Some(stack) = captured_stack.as_mut() {
             majit_gc::shadow_stack::push_resume_ref_roots(stack.roots_mut());
@@ -5208,12 +5184,7 @@ fn try_adopt_single_frame_blackhole(
         crate::jitcode_dispatch::relatch_single_frame_blackhole(latched);
         return false;
     }
-    for (&index, &forwarded) in image_ref_locations.iter().zip(&image_ref_roots) {
-        latched.banks.registers_r[index] = Some(forwarded);
-    }
-    if let Some(index) = image_exception_root {
-        latched.last_exc_value = image_ref_roots[index];
-    }
+    latched.last_exc_value = exc_root[0];
     let mut committed_root_addr = latched
         .banks
         .ref_word(frame_reg as usize)
@@ -5231,12 +5202,7 @@ fn try_adopt_single_frame_blackhole(
             return false;
         }
     }
-    for (&index, &forwarded) in image_ref_locations.iter().zip(&image_ref_roots) {
-        latched.banks.registers_r[index] = Some(forwarded);
-    }
-    if let Some(index) = image_exception_root {
-        latched.last_exc_value = image_ref_roots[index];
-    }
+    latched.last_exc_value = exc_root[0];
     // Locals plus the no-allocation stack publication are the last recoverable
     // adoption gates. Their undo image only needs rooting through this point,
     // including the abort; after it the blackhole may execute irreversible
@@ -5245,7 +5211,6 @@ fn try_adopt_single_frame_blackhole(
     if !live_trace_ctx(meta).is_bridge_trace {
         majit_gc::shadow_stack::pop_resume_ref_roots_to(root_depth);
         drop(locals_undo);
-        drop(image_ref_roots);
         drop(captured_stack);
         publish_portal_abort_image(
             live_trace_ctx(meta),
@@ -5263,12 +5228,7 @@ fn try_adopt_single_frame_blackhole(
         .expect("blackhole adoption requires the tracing MetaInterp CPU");
     let metainterp_sd = std::sync::Arc::clone(live_trace_ctx(meta).metainterp_sd());
     abort_tracing_before_blackhole_drive(meta, commit_leg);
-    for (&index, &forwarded) in image_ref_locations.iter().zip(&image_ref_roots) {
-        latched.banks.registers_r[index] = Some(forwarded);
-    }
-    if let Some(index) = image_exception_root {
-        latched.last_exc_value = image_ref_roots[index];
-    }
+    latched.last_exc_value = exc_root[0];
     committed_root_addr = latched
         .banks
         .ref_word(frame_reg as usize)
@@ -5276,7 +5236,6 @@ fn try_adopt_single_frame_blackhole(
         as usize;
     majit_gc::shadow_stack::pop_resume_ref_roots_to(root_depth);
     drop(locals_undo);
-    drop(image_ref_roots);
     drop(captured_stack);
     let staged = SingleFrameBlackholeCash {
         miframe: latched.miframe,
@@ -5706,38 +5665,13 @@ fn try_adopt_multi_frame_blackhole(
         crate::jitcode_dispatch::relatch_multi_frame_blackhole(latched);
         return false;
     };
-    // Taking the latch removes it from the TLS extra-root walker.  Root every
-    // abort-bank Ref word and the pending exception across root-locals boxing,
-    // then copy forwarding updates back before the blackhole copies the banks.
-    // This is the multi-frame counterpart of the packed image roots in
-    // `try_adopt_single_frame_blackhole`.
-    let image_ref_locations: Vec<(usize, usize)> = latched
-        .banks
-        .iter()
-        .enumerate()
-        .flat_map(|(frame_index, frame_banks)| {
-            frame_banks
-                .registers_r
-                .iter()
-                .enumerate()
-                .filter_map(move |(reg_index, slot)| slot.map(|_| (frame_index, reg_index)))
-        })
-        .collect();
-    let mut image_ref_roots: Vec<i64> = image_ref_locations
-        .iter()
-        .map(|&(frame_index, reg_index)| {
-            latched.banks[frame_index].registers_r[reg_index]
-                .expect("location came from abort ref bank")
-        })
-        .collect();
-    let image_exception_root = (latched.last_exc_value != 0).then(|| {
-        let index = image_ref_roots.len();
-        image_ref_roots.push(latched.last_exc_value);
-        index
-    });
+    // Taking the latch removes it from the TLS extra-root walker.  Root the
+    // abort banks and the pending exception across root-locals boxing.
+    let mut exc_root = [latched.last_exc_value];
     let undo_depth = majit_gc::shadow_stack::resume_ref_roots_depth();
     unsafe {
-        majit_gc::shadow_stack::push_resume_ref_roots(image_ref_roots.as_mut_slice());
+        majit_gc::shadow_stack::push_resume_ref_roots(&mut exc_root);
+        majit_metainterp::blackhole::push_abort_bank_ref_roots(&mut latched.banks);
         majit_gc::shadow_stack::push_resume_ref_roots(locals_undo.as_mut_slice());
         majit_gc::shadow_stack::push_resume_ref_roots(root_stack.roots_mut());
     }
@@ -5758,25 +5692,18 @@ fn try_adopt_multi_frame_blackhole(
         return false;
     }
     // `publish_captured_frame_stack` can collect as well as
-    // `write_back_outer_locals`, so copy the forwarded values back only after
+    // `write_back_outer_locals`, so reread the forwarded exception only after
     // both, while the roots are still registered. Keep the roots across
     // `abort_tracing_before_blackhole_drive` (`pyjitpl.py`
     // `run_blackhole_interp_to_cancel_tracing`: `aborted_tracing` then
     // `convert_and_run_from_pyjitpl`); the post-abort copy below rereads them.
-    for (&(frame_index, reg_index), &forwarded) in image_ref_locations.iter().zip(&image_ref_roots)
-    {
-        latched.banks[frame_index].registers_r[reg_index] = Some(forwarded);
-    }
-    if let Some(index) = image_exception_root {
-        latched.last_exc_value = image_ref_roots[index];
-    }
+    latched.last_exc_value = exc_root[0];
     // As in the single-frame path, locals publication is the final recoverable
     // gate. Once the roots are released and the chain starts running, adoption
     // is irrevocable.
     if !live_trace_ctx(meta).is_bridge_trace {
         majit_gc::shadow_stack::pop_resume_ref_roots_to(undo_depth);
         drop(locals_undo);
-        drop(image_ref_roots);
         drop(root_stack);
         publish_portal_abort_image(
             live_trace_ctx(meta),
@@ -5794,19 +5721,12 @@ fn try_adopt_multi_frame_blackhole(
         .expect("multi-frame blackhole requires the tracing MetaInterp CPU");
     let metainterp_sd = std::sync::Arc::clone(live_trace_ctx(meta).metainterp_sd());
     abort_tracing_before_blackhole_drive(meta, commit_leg);
-    for (&(frame_index, reg_index), &forwarded) in image_ref_locations.iter().zip(&image_ref_roots)
-    {
-        latched.banks[frame_index].registers_r[reg_index] = Some(forwarded);
-    }
-    if let Some(index) = image_exception_root {
-        latched.last_exc_value = image_ref_roots[index];
-    }
+    latched.last_exc_value = exc_root[0];
     for (slot, &ptr) in per_frame.iter_mut().zip(frame_ptrs.iter()) {
         slot.0 = ptr;
     }
     majit_gc::shadow_stack::pop_resume_ref_roots_to(undo_depth);
     drop(locals_undo);
-    drop(image_ref_roots);
     drop(root_stack);
     let staged = MultiFrameBlackholeCash {
         framestack: latched.framestack,
@@ -6229,7 +6149,9 @@ fn run_perfn_walk<Sym: WalkSym>(
     let portal_frame_reg = pjc.metadata.portal_frame_reg;
     let portal_ec_reg = pjc.metadata.portal_ec_reg;
     let argboxes_r: Vec<majit_ir::OpRef> = {
-        let mut v = vec![majit_ir::OpRef::NONE; 1];
+        // Sized for the callee bank: every seed below names one of its colors.
+        let mut v = Vec::with_capacity(usize::from(pjc.jitcode.num_regs_r()).max(1));
+        v.push(majit_ir::OpRef::NONE);
         let mut seed = |reg: u8, val: majit_ir::OpRef| {
             let reg = reg as usize;
             if reg >= v.len() {

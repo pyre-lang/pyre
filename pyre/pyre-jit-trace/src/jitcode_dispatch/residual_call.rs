@@ -2058,13 +2058,17 @@ pub(crate) fn frame_holds_native_arguments(
             i32::try_from(frame.pc).ok()?,
         )
     });
-    let holds = |bank: &[Option<i64>], live: Option<&Vec<u32>>| {
-        bank.iter().enumerate().any(|(color, word)| {
-            *word == Some(address as i64) && live.is_none_or(|live| live.contains(&(color as u32)))
-        })
+    let holds = |(color, word): (usize, Option<i64>), live: Option<&Vec<u32>>| {
+        word == Some(address as i64) && live.is_none_or(|live| live.contains(&(color as u32)))
     };
-    holds(&banks.registers_r, live.as_ref().map(|live| &live.ref_))
-        || holds(&banks.registers_i, live.as_ref().map(|live| &live.int))
+    let (live_r, live_i) = live
+        .as_ref()
+        .map_or((None, None), |live| (Some(&live.ref_), Some(&live.int)));
+    banks
+        .ref_words()
+        .enumerate()
+        .any(|slot| holds(slot, live_r))
+        || (banks.registers_i.iter().copied().enumerate()).any(|slot| holds(slot, live_i))
 }
 
 /// [`latch_abort_blackhole`] for `blackhole_if_trace_too_long`
@@ -3191,7 +3195,7 @@ pub(crate) fn fill_abort_miframe_register_banks(
         banks.registers_i[color] = Some(value);
     }
 
-    for color in 0..banks.registers_r.len() {
+    for color in 0..banks.num_refs() {
         if skip_result == Some(('r', color)) {
             continue;
         }
@@ -3227,7 +3231,7 @@ pub(crate) fn fill_abort_miframe_register_banks(
         if let Some(value) = forwarded.or(from_shadow) {
             let pin = owner_root_if_gc(value as usize);
             let live = pin.as_ref().map_or(value as usize, |p| p.get().0);
-            banks.registers_r[color] = Some(live as i64);
+            banks.set_ref_word(color, live as i64);
         } else {
             s2dbg!("ref color={color} opref={opref:?} has no concrete");
             return false;
@@ -3371,7 +3375,7 @@ pub(crate) fn latch_finished_callee_escape<Sym: WalkSym>(
                     let Some(Value::Ref(value)) = ctx.trace_ctx.concrete_of_opref(result) else {
                         return false;
                     };
-                    handoff.banks.registers_r[color] = Some(value.0 as i64);
+                    handoff.banks.set_ref_word(color, value.0 as i64);
                 }
                 CallResultRegister::Void => {}
                 _ => return false,
@@ -3480,19 +3484,19 @@ fn build_codeless_continuation_parent<Sym: WalkSym>(
                 }
                 let value = ctx.trace_ctx.concrete_of_opref(boxed);
                 let mut pin = None;
-                let (bank_regs, word) = match (bank, value) {
-                    ('i', Some(majit_ir::Value::Int(value))) => (&mut banks.registers_i, value),
+                let (len, word) = match (bank, value) {
+                    ('i', Some(majit_ir::Value::Int(value))) => (banks.registers_i.len(), value),
                     ('r', Some(majit_ir::Value::Ref(value)))
                         if value != majit_ir::GcRef::NO_CONCRETE =>
                     {
                         pin = owner_root_if_gc(value.0);
                         (
-                            &mut banks.registers_r,
+                            banks.num_refs(),
                             pin.as_ref().map_or(value.0, |p| p.get().0) as i64,
                         )
                     }
                     ('f', Some(majit_ir::Value::Float(value))) => {
-                        (&mut banks.registers_f, value.to_bits() as i64)
+                        (banks.registers_f.len(), value.to_bits() as i64)
                     }
                     _ => {
                         if fbw_debug_abort_enabled() {
@@ -3504,7 +3508,7 @@ fn build_codeless_continuation_parent<Sym: WalkSym>(
                         return None;
                     }
                 };
-                let Some(slot) = bank_regs.get_mut(color) else {
+                if color >= len {
                     if fbw_debug_abort_enabled() {
                         let bank_name = match bank {
                             'i' => "int",
@@ -3514,13 +3518,16 @@ fn build_codeless_continuation_parent<Sym: WalkSym>(
                         };
                         eprintln!(
                             "[s2-build-decline] origin={origin} frame {index}: continuation \
-                             {bank_name} color {color} out of range (len {})",
-                            bank_regs.len()
+                             {bank_name} color {color} out of range (len {len})"
                         );
                     }
                     return None;
-                };
-                *slot = Some(word);
+                }
+                match bank {
+                    'i' => banks.registers_i[color] = Some(word),
+                    'r' => banks.set_ref_word(color, word),
+                    _ => banks.registers_f[color] = Some(word),
+                }
                 drop(pin);
             }
         }
@@ -3561,19 +3568,19 @@ fn build_codeless_continuation_parent<Sym: WalkSym>(
                 return None;
             }
         };
-        if color >= banks.registers_r.len() {
+        if color >= banks.num_refs() {
             if fbw_debug_abort_enabled() {
                 eprintln!(
                     "[s2-build-decline] origin={origin} frame {index}: continuation \
                      ref color {color} out of range (len {})",
-                    banks.registers_r.len()
+                    banks.num_refs()
                 );
             }
             return None;
         }
         let pin = owner_root_if_gc(gc.0);
         let live_gc = pin.as_ref().map_or(gc, |p| p.get());
-        banks.registers_r[color] = Some(live_gc.0 as i64);
+        banks.set_ref_word(color, live_gc.0 as i64);
     }
     Some(AbortHandoffFrame { miframe, banks })
 }
@@ -3743,11 +3750,11 @@ fn prepare_operator_tail_latch<Sym: WalkSym>(
     let mut tail_mf =
         build_codeless_continuation_parent(ctx, &tail_parent, &pjc, origin, tail_index)?;
     if let Some(word) = result_word {
-        let Some(slot) = tail_mf.banks.registers_r.get_mut(0) else {
+        if tail_mf.banks.num_refs() == 0 {
             latchdbg!("origin={origin} result-r0");
             return None;
-        };
-        *slot = Some(word);
+        }
+        tail_mf.banks.set_ref_word(0, word);
     }
     framestack.push(tail_mf.miframe);
     banks.push(tail_mf.banks);
@@ -3906,8 +3913,7 @@ fn latch_assembler_continuation_escape<Sym: WalkSym>(
     let bank_pins: Vec<Vec<_>> = banks
         .iter()
         .map(|bank: &majit_metainterp::BlackholeAbortBanks| {
-            bank.registers_r
-                .iter()
+            bank.ref_words()
                 .map(|word| word.and_then(|word| owner_root_if_gc(word as usize)))
                 .collect()
         })
@@ -3920,9 +3926,9 @@ fn latch_assembler_continuation_escape<Sym: WalkSym>(
         *slot = pinned_obj(pin, *slot);
     }
     for (bank, pins) in banks.iter_mut().zip(&bank_pins) {
-        for (word, pin) in bank.registers_r.iter_mut().zip(pins) {
+        for (color, pin) in pins.iter().enumerate() {
             if let Some(pin) = pin {
-                *word = Some(pin.get().0 as i64);
+                bank.set_ref_word(color, pin.get().0 as i64);
             }
         }
     }
@@ -4002,8 +4008,8 @@ fn copy_captured_parent_blackhole<Sym: WalkSym>(
         *slot = Some(value);
     }
     for &(color, value) in &concrete.ref_values {
-        let bank_len = banks.registers_r.len();
-        let Some(slot) = banks.registers_r.get_mut(color) else {
+        let bank_len = banks.num_refs();
+        if color >= bank_len {
             if fbw_debug_abort_enabled() {
                 eprintln!(
                     "[s2-build-decline] origin={origin} frame {index}: ref color {color} \
@@ -4011,10 +4017,10 @@ fn copy_captured_parent_blackhole<Sym: WalkSym>(
                 );
             }
             return None;
-        };
+        }
         let pin = owner_root_if_gc(value as usize);
         let live = pin.as_ref().map_or(value as usize, |p| p.get().0);
-        *slot = Some(live as i64);
+        banks.set_ref_word(color, live as i64);
     }
     for &(color, opref) in &concrete.float_values {
         let Some(majit_ir::Value::Float(value)) = ctx.trace_ctx.concrete_of_opref(opref) else {
@@ -15749,10 +15755,15 @@ mod tests {
         let handoff = build_from_parent(&parent, &mut tc)
             .expect("only INIT_RESULT_REG empty must still yield an image");
         assert!(
-            handoff.banks.registers_r[crate::ctor_continuation::INIT_RESULT_REG as usize].is_none(),
+            handoff
+                .banks
+                .ref_word(crate::ctor_continuation::INIT_RESULT_REG as usize)
+                .is_none(),
             "the pending call-result register stays unset",
         );
-        let written = handoff.banks.registers_r[crate::ctor_continuation::INSTANCE_REG as usize]
+        let written = handoff
+            .banks
+            .ref_word(crate::ctor_continuation::INSTANCE_REG as usize)
             .expect("the instance must be in the image");
         assert_eq!(written, instance_ptr as i64);
     }
@@ -15802,10 +15813,12 @@ mod tests {
             ),
             "a live colour with a box must still yield an image"
         );
-        let written = banks.registers_r[0].expect("the live colour with a box is copied");
+        let written = banks
+            .ref_word(0)
+            .expect("the live colour with a box is copied");
         assert_eq!(written, live_ptr as i64);
         assert!(
-            banks.registers_r[1].is_none(),
+            banks.ref_word(1).is_none(),
             "a non-live Ref colour with a stale concrete must stay unset"
         );
     }
@@ -15821,11 +15834,12 @@ mod tests {
         let frame = majit_metainterp::MIFrame::new(std::sync::Arc::new(builder.finish()), 0);
         let mut banks = majit_metainterp::BlackholeAbortBanks::sized_for(&frame);
         let arguments = 0x2000usize;
-        banks.registers_r[0] = Some(pyre_object::w_none() as i64);
-        banks.registers_r[1] = Some(arguments as i64);
+        banks.set_ref_word(0, pyre_object::w_none() as i64);
+        banks.set_ref_word(1, arguments as i64);
         assert!(frame_holds_native_arguments(&frame, &banks, arguments));
 
-        banks.registers_r[1] = None;
+        let mut banks = majit_metainterp::BlackholeAbortBanks::sized_for(&frame);
+        banks.set_ref_word(0, pyre_object::w_none() as i64);
         assert!(!frame_holds_native_arguments(&frame, &banks, arguments));
     }
 
@@ -15862,7 +15876,7 @@ mod tests {
             "a live colour with no recoverable concrete must refuse the image"
         );
         assert!(
-            banks.registers_r[0].is_none(),
+            banks.ref_word(0).is_none(),
             "a refused colour must not leave a zeroed bank word"
         );
     }
@@ -16147,7 +16161,7 @@ mod tests {
         let last_exc = 0xABC_i64;
         let mut banks = majit_metainterp::BlackholeAbortBanks::sized_for(&miframe);
         banks.registers_i[0] = Some(int_word);
-        banks.registers_r[0] = Some(ref_word);
+        banks.set_ref_word(0, ref_word);
         banks.registers_f[0] = Some(float_word);
 
         relatch_single_frame_blackhole(LatchedSingleFrameBlackhole {
@@ -16173,7 +16187,7 @@ mod tests {
         let image = ctx.aborted_walk.as_ref().expect("published raw walk image");
         assert_eq!(image.banks.len(), 1);
         assert_eq!(image.banks[0].registers_i[0], Some(int_word));
-        assert_eq!(image.banks[0].registers_r[0], Some(ref_word));
+        assert_eq!(image.banks[0].ref_word(0), Some(ref_word));
         assert_eq!(image.banks[0].registers_f[0], Some(float_word));
         assert!(image.banks[0].registers_i[1].is_none());
         assert_eq!(image.last_exc_value, last_exc);

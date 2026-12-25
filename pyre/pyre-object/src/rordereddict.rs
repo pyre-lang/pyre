@@ -1300,7 +1300,9 @@ impl<K, V, S> RDict<K, V, S> {
     }
 
     /// `d.entries[i].value = value`: one interior-field write of the entries
-    /// array. The caller already proved `slot`.
+    /// array. The caller already proved `slot`. Only a value that holds a GC
+    /// reference takes the barrier (`framework.py` `gct_setfield` via
+    /// `transform_generic_set`); a `()` value stores nothing.
     ///
     /// The entry address stays inside this body. `bhimpl_inline_call_*` runs
     /// a callee through its native address, so an entry reference returned by
@@ -1308,9 +1310,11 @@ impl<K, V, S> RDict<K, V, S> {
     /// `InteriorPtrRepr`.
     pub fn set_slot_value(&mut self, slot: usize, value: V)
     where
-        V: Copy,
+        V: GcRefOffsets,
     {
-        self.barrier_entries();
+        if V::NEEDS_WRITE_BARRIER {
+            self.barrier_entries();
+        }
         unsafe { (*self.entry_ptr().add(slot)).value = value };
     }
 
