@@ -12501,7 +12501,7 @@ impl FunctionGraph {
     pub fn inherit_inputarg_concretetypes(&self, target: BlockId, args: &[LinkArg]) {
         let inputs = &self.blocks[target.0].inputargs;
         for (input, arg) in inputs.iter().zip(args.iter()) {
-            if input.concretetype().is_some() {
+            if input.has_concretetype() {
                 continue;
             }
             if let LinkArg::Value(src) = arg
@@ -12520,7 +12520,7 @@ impl FunctionGraph {
     ) {
         let inputs = &self.blocks[target.0].inputargs;
         for (input, src) in inputs.iter().zip(args.iter()) {
-            if input.concretetype().is_some() {
+            if input.has_concretetype() {
                 continue;
             }
             if let Some(ct) = src.concretetype() {

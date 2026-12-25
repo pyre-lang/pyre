@@ -11354,7 +11354,7 @@ impl<'a> Lowering<'a> {
         // `restore_recursive_frame` would take the claim as Unknown.
         // Stamp after rust-vec / CCHARP / fn-ptr overlays — those
         // arms are gated on `concretetype().is_none()`.
-        if result_var.concretetype().is_none()
+        if !result_var.has_concretetype()
             && let Some(ty) = stamp_result_ty.as_ref()
         {
             let concrete = crate::codewriter::type_state::valuetype_to_concrete_for_legacy(

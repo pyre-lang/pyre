@@ -2307,3 +2307,18 @@ fn nested_u8_array_unsize_call_passes_ptr_and_const_len() {
         graph.dump()
     );
 }
+
+#[test]
+fn alloc_vec_type_decl_id_caches_and_invalidates_on_type_decls_mut() {
+    let mut llbc = rust_vec_stamp_llbc();
+    let first = super::alloc_vec_type_decl_id(&llbc).expect("Vec TypeDecl present");
+    assert_eq!(super::alloc_vec_type_decl_id(&llbc), Some(first));
+    // Mutating type decls drops `Llbc::derived`, so the cached id recomputes.
+    let new_id = first + 100;
+    for td in llbc.type_decls_mut() {
+        if td.def_id == first {
+            td.def_id = new_id;
+        }
+    }
+    assert_eq!(super::alloc_vec_type_decl_id(&llbc), Some(new_id));
+}

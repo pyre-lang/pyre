@@ -6324,6 +6324,8 @@ pub(in crate::front::mir) struct LlbcDerived {
     /// `FunDecl::def_id` in this artefact (`gc_root_registration::drop_method_id`).
     pub(in crate::front::mir) drop_methods_by_adt:
         std::sync::OnceLock<rustc_hash::FxHashMap<u64, u64>>,
+    /// `TypeDecl::def_id` of `alloc::vec::Vec` in this artefact (`views::alloc_vec_type_decl_id`).
+    pub(in crate::front::mir) alloc_vec_type_decl_id: std::sync::OnceLock<Option<u64>>,
     /// Local generic struct `def_id`s with two or more distinct concrete
     /// suffixes. `struct_instantiation_suffix` splits those declarations
     /// (`bookkeeper.py` `getuniqueclassdef`); a single observed suffix
@@ -10502,10 +10504,33 @@ fn is_wtf8_str_layout_declaration(path: &str) -> bool {
     if is_declared_wtf8_owner(path) || is_declared_wtf8buf_owner(path) {
         return true;
     }
-    let stripped = strip_crate_prefix(path);
-    stripped != path
-        && stripped.contains("::")
-        && (is_declared_wtf8_owner(&stripped) || is_declared_wtf8buf_owner(&stripped))
+    let Some((_, stripped)) = path.split_once("::") else {
+        return false;
+    };
+    stripped.contains("::")
+        && (is_declared_wtf8_owner(stripped) || is_declared_wtf8buf_owner(stripped))
+}
+
+#[cfg(test)]
+mod wtf8_layout_tests {
+    use super::is_wtf8_str_layout_declaration;
+
+    #[test]
+    fn is_wtf8_str_layout_declaration_edge_cases() {
+        assert!(!is_wtf8_str_layout_declaration(""));
+        assert!(!is_wtf8_str_layout_declaration("crate::Wtf8"));
+        assert!(!is_wtf8_str_layout_declaration("other::mod::NotWtf8"));
+        assert!(!is_wtf8_str_layout_declaration("pyre_object::wtf8::Wtf8"));
+        assert!(!is_wtf8_str_layout_declaration("wtf8::Wtf8"));
+        assert!(is_wtf8_str_layout_declaration("Wtf8"));
+        assert!(is_wtf8_str_layout_declaration("rustpython_wtf8::Wtf8"));
+        assert!(is_wtf8_str_layout_declaration(
+            "my_crate::rustpython_wtf8::Wtf8"
+        ));
+        assert!(is_wtf8_str_layout_declaration(
+            "my_crate::rustpython_wtf8::Wtf8Buf"
+        ));
+    }
 }
 
 /// `Wtf8::new` / `Wtf8Buf::from_string` / `From<&str> for Wtf8Buf` — the

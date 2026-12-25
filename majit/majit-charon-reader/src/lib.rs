@@ -317,17 +317,30 @@ pub(crate) struct DedupBody {
 }
 
 impl DedupBody {
+    #[inline]
     pub(crate) fn get(&self) -> Option<&serde_json::Value> {
+        if let Some(value) = self.parsed.get() {
+            return Some(value);
+        }
         // A body that fails to re-parse cannot be projected by any
         // consumer, and every one of them already treats a missing id as
         // "not resolvable" — so a parse failure degrades to the same
         // `None` rather than aborting the load.
-        if self.parsed.get().is_none() {
-            let value = serde_json::from_str::<serde_json::Value>(self.raw.get()).ok()?;
-            let _ = self.parsed.set(value);
-        }
+        let value = serde_json::from_str::<serde_json::Value>(self.raw.get()).ok()?;
+        let _ = self.parsed.set(value);
         self.parsed.get()
     }
+}
+
+#[inline]
+fn lookup_dedup(table: &[(u64, DedupBody)], id: u64) -> Option<&serde_json::Value> {
+    if let Some(entry) = table.get(id as usize)
+        && entry.0 == id
+    {
+        return entry.1.get();
+    }
+    let i = table.binary_search_by_key(&id, |p| p.0).ok()?;
+    table[i].1.get()
 }
 
 /// Link-side tables tests publish onto a shared parse.
@@ -1093,19 +1106,16 @@ impl Llbc {
     /// this LLBC.  See the [`Self::dedup_body`] field doc for
     /// context.
     pub fn dedup_body(&self, id: u64) -> Option<&serde_json::Value> {
-        let i = self.dedup_body.binary_search_by_key(&id, |p| p.0).ok()?;
-        self.dedup_body[i].1.get()
+        lookup_dedup(&self.dedup_body, id)
     }
 
     /// A trait-ref body stored under its own hash-cons id space.
     pub fn dedup_trait_body(&self, id: u64) -> Option<&serde_json::Value> {
-        let i = self.dedup_trait.binary_search_by_key(&id, |p| p.0).ok()?;
-        self.dedup_trait[i].1.get()
+        lookup_dedup(&self.dedup_trait, id)
     }
 
     pub fn dedup_const_body(&self, id: u64) -> Option<&serde_json::Value> {
-        let i = self.dedup_const.binary_search_by_key(&id, |p| p.0).ok()?;
-        self.dedup_const[i].1.get()
+        lookup_dedup(&self.dedup_const, id)
     }
 
     /// The `ConstantExprKind` of a `ConstantExpr`. The expression is
@@ -2793,5 +2803,49 @@ mod tests {
             llbc.helper_call_target_trampoline_by_leaf("missing")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn dedup_lookup_direct_index_and_sparse_fallback() {
+        let mk = |id: u64, tag: &str| {
+            let raw = serde_json::value::RawValue::from_string(format!(r#"{{"tag":"{tag}"}}"#))
+                .expect("valid raw json");
+            (
+                id,
+                DedupBody {
+                    raw,
+                    parsed: std::sync::OnceLock::new(),
+                },
+            )
+        };
+        let table = vec![
+            mk(0, "zero"),
+            mk(1, "one"),
+            mk(5, "five"),
+            mk(42, "forty-two"),
+        ];
+        assert_eq!(
+            lookup_dedup(&table, 0).and_then(|v| v["tag"].as_str()),
+            Some("zero")
+        );
+        assert_eq!(
+            lookup_dedup(&table, 1).and_then(|v| v["tag"].as_str()),
+            Some("one")
+        );
+        // Repeat hit exercises the cached OnceLock fast return.
+        assert_eq!(
+            lookup_dedup(&table, 1).and_then(|v| v["tag"].as_str()),
+            Some("one")
+        );
+        assert_eq!(
+            lookup_dedup(&table, 5).and_then(|v| v["tag"].as_str()),
+            Some("five")
+        );
+        assert_eq!(
+            lookup_dedup(&table, 42).and_then(|v| v["tag"].as_str()),
+            Some("forty-two")
+        );
+        assert!(lookup_dedup(&table, 2).is_none());
+        assert!(lookup_dedup(&table, 99).is_none());
     }
 }

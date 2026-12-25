@@ -4377,6 +4377,11 @@ impl Variable {
         self.concretetype.borrow().clone()
     }
 
+    /// Whether `self.concretetype` is set, without cloning the `LowLevelType`.
+    pub fn has_concretetype(&self) -> bool {
+        self.concretetype.borrow().is_some()
+    }
+
     /// Shortcut for `*self.concretetype.borrow_mut() = value` — mirrors
     /// upstream `v.concretetype = X` with the reference-semantic
     /// propagation guarantee (see the `concretetype` field).
@@ -9176,5 +9181,17 @@ mod tests {
             "conditional_call1"
         ])));
         assert!(!is_jit_conditional_call_path(&segs(&["jit", "isconstant"])));
+    }
+
+    #[test]
+    fn variable_has_concretetype_matches_option_state() {
+        let var = Variable::new();
+        assert!(!var.has_concretetype());
+        var.set_concretetype(Some(
+            crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Signed,
+        ));
+        assert!(var.has_concretetype());
+        var.set_concretetype(None);
+        assert!(!var.has_concretetype());
     }
 }

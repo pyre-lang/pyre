@@ -10169,7 +10169,7 @@ impl<'a> Transformer<'a> {
                 } else {
                     "instance_ptr_ne"
                 };
-            } else if rhs.concretetype().is_none()
+            } else if !rhs.has_concretetype()
                 && renamed_constant_of(graph, rhs, &self.aliases, &self.renamings_constants)
                     .is_some_and(|kind| kind.is_null_ref())
             {

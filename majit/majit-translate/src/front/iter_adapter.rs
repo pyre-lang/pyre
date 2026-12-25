@@ -1490,7 +1490,7 @@ fn stamp_collect_rust_vec(var: &Variable, site: &MapCollectSite) {
     let Some(kind) = site.rust_vec_kind else {
         return;
     };
-    if var.concretetype().is_some() {
+    if var.has_concretetype() {
         return;
     }
     if let Some(header) = site.result_var.concretetype()

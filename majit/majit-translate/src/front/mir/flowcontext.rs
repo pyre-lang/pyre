@@ -274,6 +274,8 @@ pub(in crate::front::mir) struct Lowering<'a> {
     /// drops a `Link([value], returnblock)` so we never need to mint
     /// a Variable for it.
     pub(in crate::front::mir) local_var: Vec<Option<LocalValue>>,
+    /// Sorted MIR local indices whose declared type is a raw pointer to rstr `STR`.
+    rstr_str_ptr_locals: Vec<usize>,
     /// Shadow slot carrying a pair's length, or a slice iterator's item
     /// pointer, across block inputargs and link args. Readers take the
     /// words from [`LocalValue`], not from this table.
@@ -2978,6 +2980,21 @@ impl<'a> Lowering<'a> {
         if !block_entry_local_var.is_empty() {
             block_entry_local_var[0] = PackedLocalRow::pack_bindings(&local_var);
         }
+        let rstr_str_ptr_locals: Vec<usize> = body
+            .locals
+            .locals
+            .iter()
+            .enumerate()
+            .filter_map(|(i, local)| {
+                tyref_raw_ptr_pointee_is_string_value(&local.ty, llbc).then_some(i)
+            })
+            .collect();
+        let mut local_entry_stamp: Vec<
+            Option<(
+                Option<crate::translator::rtyper::lltypesystem::lltype::LowLevelType>,
+                bool,
+            )>,
+        > = vec![None; body.locals.locals.len()];
         for (mir_bb, bid) in block_id.iter_lowered() {
             if mir_bb == 0 {
                 continue;
@@ -2992,9 +3009,25 @@ impl<'a> Lowering<'a> {
                 // (`lower_framestate` Pass 0). `list.getitem` /
                 // `list.setitem` read `args[0].concretetype`.
                 if let Some(local) = body.locals.locals.get(local_idx) {
-                    stamp_rust_vec_header(&var, &local.ty, llbc);
-                    stamp_raw_u8_ccharp(&var, &local.ty, llbc);
-                    stamp_rstr_str_ptr_from_pointee(&var, &local.ty, llbc);
+                    let entry = local_entry_stamp[local_idx].get_or_insert_with(|| {
+                        let probe = Variable::new();
+                        stamp_rust_vec_header(&probe, &local.ty, llbc);
+                        stamp_raw_u8_ccharp(&probe, &local.ty, llbc);
+                        let is_rstr = rstr_str_ptr_locals.binary_search(&local_idx).is_ok();
+                        if is_rstr {
+                            stamp_as_rstr_str(&probe);
+                        }
+                        (probe.concretetype(), is_rstr)
+                    });
+                    if entry.1 {
+                        FunctionGraph::set_concretetype_of_inline(
+                            &var,
+                            crate::model::ConcreteType::GcRef,
+                        );
+                    }
+                    if let Some(ct) = &entry.0 {
+                        var.set_concretetype(Some(ct.clone()));
+                    }
                 } else if let Some(slot_ty) =
                     atomic_shadow_slot_ty(&atomic_class, &atomic_shadow, local_idx)
                 {
@@ -3030,6 +3063,7 @@ impl<'a> Lowering<'a> {
             jitdriver_receiver_roots,
             arg_count,
             local_var,
+            rstr_str_ptr_locals,
             len_shadow,
             owner_shadow,
             start_shadow,
@@ -3919,8 +3953,8 @@ impl<'a> Lowering<'a> {
     /// Restore Variables and their field-only Repr from a packed
     /// [`FrameState`] (`setstate` plus the annotation `Variable.copy`
     /// keeps).
-    pub(in crate::front::mir) fn restore_packed(&mut self, packed: &PackedFrameState) {
-        self.setstate(&packed.unpack());
+    fn restore_packed_with_state(&mut self, state: &FrameState, packed: &PackedFrameState) {
+        self.setstate(state);
         overlay_interiors(&mut self.local_var, &packed.interiors);
         self.gc_mut_ref_tuple_fields.fill(None);
         for (slot, prov) in &packed.tuple_cells {
@@ -3938,8 +3972,8 @@ impl<'a> Lowering<'a> {
     /// `Ptr(STR)` on every bound one-word local whose declared type is a
     /// raw pointer to rstr `STR`. Same helper as [`pygraph_initial_block`].
     fn stamp_bound_rstr_str_ptrs(&self) {
-        for (i, slot) in self.local_var.iter().enumerate() {
-            let Some(local) = self.body.locals.locals.get(i) else {
+        for &i in &self.rstr_str_ptr_locals {
+            let Some(slot) = self.local_var.get(i) else {
                 continue;
             };
             let var = match slot {
@@ -3952,7 +3986,7 @@ impl<'a> Lowering<'a> {
                 ) => var,
                 _ => continue,
             };
-            stamp_rstr_str_ptr_from_pointee(var, &local.ty, self.llbc);
+            stamp_as_rstr_str(var);
         }
     }
 
@@ -4462,7 +4496,7 @@ impl<'a> Lowering<'a> {
                 }
             };
             let st = packed_st.unpack();
-            self.restore_packed(packed_st);
+            self.restore_packed_with_state(&st, packed_st);
             let bb_id = self.block_id[bb];
             // The startblock keeps its parameter inputargs + Input ops;
             // it is never a merge target in an acyclic body.
@@ -4484,7 +4518,7 @@ impl<'a> Lowering<'a> {
                 // Variables defined as neither an inputarg nor an op
                 // result, so `perform_register_allocation` assigns them
                 // no colour and `assembler::lookup_coloring` aborts.
-                // `self.local_var` here is exactly `restore_packed`'s
+                // `self.local_var` here is exactly `restore_packed_with_state`'s
                 // positional projection of the framestate entries, whose
                 // Variable cells are the same identities `getvariables`
                 // threaded into `inputargs`. The Repr rides the same pack.
@@ -4707,6 +4741,8 @@ impl<'a> Lowering<'a> {
                 .enumerate()
                 .map(|(i, l)| (i, l.target))
                 .collect();
+            let mut defined_ids = (!exits_meta.is_empty())
+                .then(|| Self::block_defined_variable_ids(&self.graph, bb_id));
             for (idx, tgt) in exits_meta {
                 if tgt == returnblock || tgt == exceptblock {
                     continue;
@@ -4743,8 +4779,24 @@ impl<'a> Lowering<'a> {
                 // borrow (`materialize_disagreeing_shared_phi`). A target
                 // that already carries the field interior is
                 // `InteriorPtrRepr.convert_from_to`.
+                let ops_before = self.graph.block(bb_id).operations.len();
                 let outputargs =
                     self.materialize_disagreeing_shared_phi(bb, &tgt_state, outputargs)?;
+                let ops_now = &self.graph.block(bb_id).operations;
+                if ops_now.len() > ops_before
+                    && let Some(ids) = defined_ids.as_mut()
+                {
+                    let mut grew = false;
+                    for op in &ops_now[ops_before..] {
+                        if let Some(var) = &op.result {
+                            ids.push(var.id());
+                            grew = true;
+                        }
+                    }
+                    if grew {
+                        ids.sort_unstable();
+                    }
+                }
                 // Self-validation: every output arg is an exit-state cell
                 // of `bb`, hence must be defined in `bb_id` (as an
                 // inputarg or op result).  If the threading would emit a
@@ -4758,7 +4810,9 @@ impl<'a> Lowering<'a> {
                 // threading site.
                 for arg in &outputargs {
                     if let LinkArg::Value(var) = arg
-                        && !self.graph.variable_defined_in_block(bb_id, var)
+                        && defined_ids
+                            .as_ref()
+                            .is_none_or(|ids| ids.binary_search(&var.id()).is_err())
                     {
                         if std::env::var_os("MAJIT_MIR_FRAMESTATE_DEBUG").is_some() {
                             self.debug_dump_undefined_link_arg(
@@ -4804,18 +4858,22 @@ impl<'a> Lowering<'a> {
                 continue;
             }
             let bb_id = self.emit_bb(bb);
-            let undefined: Option<u64> = self
-                .graph
-                .block(bb_id)
-                .exits
-                .iter()
-                .flat_map(|l| l.args.iter())
-                .find_map(|arg| match arg {
-                    LinkArg::Value(var) if !self.graph.variable_defined_in_block(bb_id, var) => {
-                        Some(var.id())
-                    }
-                    _ => None,
-                });
+            let block = self.graph.block(bb_id);
+            if block.exits.iter().all(|l| l.args.is_empty()) {
+                continue;
+            }
+            let defined_ids = Self::block_defined_variable_ids(&self.graph, bb_id);
+            let undefined: Option<u64> =
+                block
+                    .exits
+                    .iter()
+                    .flat_map(|l| l.args.iter())
+                    .find_map(|arg| match arg {
+                        LinkArg::Value(var) if defined_ids.binary_search(&var.id()).is_err() => {
+                            Some(var.id())
+                        }
+                        _ => None,
+                    });
             if let Some(id) = undefined {
                 return Err(LowerError::Unsupported(format!(
                     "framestate: declines graph {:?} — reachable bb{bb} (BlockId {:?}) has a \

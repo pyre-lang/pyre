@@ -12404,14 +12404,14 @@ fn reconcile_elided_hint_results(legacy: &LegacyGraph, value_to_var: &mut Legacy
             };
             if value_to_var
                 .get(result)
-                .is_some_and(|typed| typed.concretetype().is_some())
+                .is_some_and(Variable::has_concretetype)
             {
                 continue;
             }
             let Some(operand_twin) = value_to_var.get(value).cloned() else {
                 continue;
             };
-            if operand_twin.concretetype().is_none() {
+            if !operand_twin.has_concretetype() {
                 continue;
             }
             value_to_var.insert(result.clone(), operand_twin);
@@ -12463,7 +12463,7 @@ fn reconcile_elided_phi_inputargs(
                 if constant_values.contains_key(input)
                     || value_to_var
                         .get(input)
-                        .is_some_and(|typed| typed.concretetype().is_some())
+                        .is_some_and(Variable::has_concretetype)
                 {
                     continue;
                 }
@@ -12485,7 +12485,7 @@ fn reconcile_elided_phi_inputargs(
                                 } else {
                                     value_to_var
                                         .get(source_var)
-                                        .filter(|typed| typed.concretetype().is_some())
+                                        .filter(|typed| typed.has_concretetype())
                                         .map(|typed| (Hlvalue::Variable(typed.clone()), None))
                                 }
                             }
@@ -28047,7 +28047,7 @@ mod tests {
         }
         assert!(
             stale.borrow().getargs().iter().any(|value| match value {
-                Hlvalue::Variable(var) => var.concretetype().is_some(),
+                Hlvalue::Variable(var) => var.has_concretetype(),
                 _ => false,
             }),
             "callee must have been rtyped before the subject failed; first={first:?}"
@@ -28237,7 +28237,7 @@ mod tests {
         }
         assert!(
             stale.borrow().getargs().iter().any(|value| match value {
-                Hlvalue::Variable(var) => var.concretetype().is_some(),
+                Hlvalue::Variable(var) => var.has_concretetype(),
                 _ => false,
             }),
             "callee must have been rtyped before the subject failed; first={first:?}"
@@ -28425,7 +28425,7 @@ mod tests {
         );
         assert!(
             stale.borrow().getargs().iter().any(|value| match value {
-                Hlvalue::Variable(var) => var.concretetype().is_some(),
+                Hlvalue::Variable(var) => var.has_concretetype(),
                 _ => false,
             }),
             "callee must have been rtyped before the subject failed; first={first:?}"

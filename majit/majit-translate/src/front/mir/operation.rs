@@ -3340,7 +3340,7 @@ impl<'a> Lowering<'a> {
             .graph
             .alloc_value_var_with_type(crate::model::ConcreteType::Signed);
         copy_concretetype(&word, &fresh);
-        if fresh.concretetype().is_none() {
+        if !fresh.has_concretetype() {
             crate::model::FunctionGraph::set_concretetype_of_inline(
                 &fresh,
                 crate::model::ConcreteType::Signed,
@@ -13016,20 +13016,19 @@ impl<'a> Lowering<'a> {
                 };
                 let idx = arg_i;
                 arg_i += 1;
-                out.push((idx, slot, tgt_var.clone()));
+                let Some(LinkArg::Value(src_var)) = args.get(idx) else {
+                    continue;
+                };
+                if interior_annotations_equal(src_var, tgt_var)
+                    || interior_annotation_has_field(tgt_var)
+                {
+                    continue;
+                }
+                out.push((idx, slot, src_var.clone()));
             }
             out
         };
-        for (idx, slot, tgt_var) in plan {
-            let Some(LinkArg::Value(src_var)) = args.get(idx).cloned() else {
-                continue;
-            };
-            if interior_annotations_equal(&src_var, &tgt_var) {
-                continue;
-            }
-            if interior_annotation_has_field(&tgt_var) {
-                continue;
-            }
+        for (idx, slot, src_var) in plan {
             let Some(ty) = self.mir_local_ty(slot) else {
                 continue;
             };

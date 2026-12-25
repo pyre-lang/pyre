@@ -14853,7 +14853,7 @@ impl<'a> Lowering<'a> {
         if !tyref_is_raw_u8_ptr(dest_ty, self.llbc) {
             return;
         }
-        let untyped = value.concretetype().is_none();
+        let untyped = !value.has_concretetype();
         if !(untyped || self.var_is_int_kind(value)) {
             return;
         }

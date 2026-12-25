@@ -9399,9 +9399,13 @@ pub(in crate::front::mir) fn tyref_ptr_pointee_is_vec(ty: &TyRef, llbc: &Llbc) -
 /// `alloc::vec::Vec` TypeDecl id, harvested once by the defining
 /// `name_path`. Walkers compare this id (`rrustvec.rs rust_vec_lltype`).
 pub(in crate::front::mir) fn alloc_vec_type_decl_id(llbc: &Llbc) -> Option<u64> {
-    llbc.iter_type_decls()
-        .find(|td| td.item_meta.name_path_str() == "alloc::vec::Vec")
-        .map(|td| td.def_id)
+    *super::lltype::llbc_derived(llbc)
+        .alloc_vec_type_decl_id
+        .get_or_init(|| {
+            llbc.iter_type_decls()
+                .find(|td| td.item_meta.name_path_str() == "alloc::vec::Vec")
+                .map(|td| td.def_id)
+        })
 }
 
 /// Field layout of a `Vec<T>`: the inline three-word value, or a stored

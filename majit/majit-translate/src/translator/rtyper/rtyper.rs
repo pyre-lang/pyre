@@ -6894,7 +6894,7 @@ impl LowLevelOpList {
             match v {
                 Hlvalue::Variable(var) => {
                     assert!(
-                        var.concretetype().is_some(),
+                        var.has_concretetype(),
                         "wrong level! you must call hop.inputargs() and pass \
                          its result to genop(), never hop.args_v directly."
                     );
