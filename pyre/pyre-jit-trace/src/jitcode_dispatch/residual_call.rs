@@ -11244,14 +11244,18 @@ fn try_perform_call<Sym: WalkSym>(
         // another `MIFrame`; the walker is one walk with a reentry flag.
         return Ok(None);
     }
-    // Identical-code folding can map two graphs onto one runtime address
-    // (`jitcode_runtime` ICT insert). The colliding jitcode may be a
-    // different index with the same leaf name; walking it re-enters the
-    // helper already on the framestack.
-    if let Some(cur) = ctx.fbw_mode.transparent_helper_jitcode_index
-        && let Some(cur_jc) = crate::jitcode_runtime::get_jitcode_by_index(cur)
-        && cur_jc.name == jitcode.name
+    if ctx
+        .fbw_mode
+        .transparent_helper_jitcode_index
+        .is_some_and(|current| {
+            crate::jitcode_runtime::jitcodes_share_fnaddr(current, jitcode.index())
+        })
     {
+        // Identical-code folding mapped two graphs onto one runtime address
+        // (`jitcode_runtime` ICT insert), so this address names the helper
+        // already on the framestack. A trait dispatcher and the override it
+        // selects share a method name, not an address: `perform_call` enters
+        // the override.
         return Ok(None);
     }
     if jitcode.jitdriver_sd().is_some() {

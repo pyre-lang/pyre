@@ -13,9 +13,9 @@
 //!
 //! A Ref constant a traced helper bakes into its jitcode is a trace
 //! `ConstPtr` too, and `Trace._refs` hands it to major marking. The
-//! receiver of `EMPTY_DICT_STRATEGY.switch_to_correct_strategy` is such a
-//! constant, so it must name the prebuilt strategy object, which has a GC
-//! header, and not the zero-sized static's own byte-aligned address.
+//! receiver of `EmptyDictStrategy::cached().switch_to_correct_strategy` is
+//! such a constant, so it must name the prebuilt strategy object, which has
+//! a GC header.
 //!
 //! Do not invoke Cargo from this test: the parent `cargo test` holds the
 //! target directory lock. `CARGO_BIN_EXE_pyre-dynasm` supplies the binary

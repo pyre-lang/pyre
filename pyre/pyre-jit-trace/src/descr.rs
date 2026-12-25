@@ -2969,7 +2969,7 @@ static FUNCTION_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| {
 /// field back through the slot `derive_index_in_parent` finds for its name.
 ///
 /// `dstorage` is the GC storage box (`Type::Ref`, FLAG_POINTER from
-/// `runtime_array_flag`). `dstrategy` points at a `DictStrategyRef` holder, a
+/// `runtime_array_flag`). `dstrategy` points at a `DictStrategy` holder, a
 /// GC object: a prebuilt immortal holder (`space.fromcache`,
 /// `GCTypeLayoutBuilder.consider_constant`) or a per-dict holder: constructors
 /// write it as a `Ref` (`setfield_gc_r`) and the group field uses the same
@@ -5252,8 +5252,8 @@ pub fn dict_dstorage_descr() -> DescrRef {
 
 /// `W_DictObject.dstrategy`, for the `GuardValue` that pins a dict to one
 /// strategy singleton. The field the strategy dispatch itself reads: the
-/// heapcache answers that read with the promoted holder, whose immutable
-/// `kind` / `imp` then fold.
+/// heapcache answers that read with the promoted instance, whose immutable
+/// `typeptr` then folds.
 ///
 /// `keys_version` is not an alternative for that guard — `MapDictStrategy`
 /// never bumps it, which is why the `dict.get` fold declines a Map-backed
@@ -5878,6 +5878,9 @@ fn mutate_descr_for_quasi_field_of_parent(field: &DescrRef, parent: &DescrRef) -
 /// `mutate_version` is the hidden OBJECTPTR `rclass.py InstanceRepr._setup_repr`
 /// adds (`quasiimmut.py get_mutate_field_name`). `mutate_version_lock` is the
 /// second word `FUNCTION_DESCR_GROUP` declares for each `mutate_<name>`.
+///
+/// The instance starts with `rclass.OBJECT`, so `get_size_descr` carries the
+/// class table `heaptracker.get_vtable_for_gcstruct` answers.
 static MODULE_DICT_STRATEGY_DESCR_GROUP: LazyLock<majit_ir::descr::SimpleDescrGroup> =
     LazyLock::new(|| {
         use majit_ir::descr::{ArrayFlag, SimpleFieldDescrSpec};
@@ -5963,22 +5966,62 @@ static MODULE_DICT_STRATEGY_DESCR_GROUP: LazyLock<majit_ir::descr::SimpleDescrGr
         ];
         let cache_key = majit_ir::descr::path_hash("celldict::ModuleDictStrategy");
         let type_id = pyre_object::celldict::module_dict_strategy_gc_type_id();
-        // `gc_alloc_storage_box` (`gc_storage.rs`) lays `[GcHeader | T]` and
-        // `register_storage_box_with_gc_ptrs` tags it with `MODULE_DICT_STRATEGY_GC_TYPE_ID`
-        // (`celldict.rs`), tracing `version`. `is_gc_managed` matches that box. `headerless` is
-        // false once the tid is published (`build_gc`); a still-zero tid cannot
-        // name the header, so `GUARD_GC_TYPE` must not fire against type_id 0.
+        // `build_gc`'s `register_dict_strategy_class` registers the instance as
+        // an `rclass.OBJECT` subclass with this tid and class table, tracing
+        // `version`. `headerless` is false once the tid is published; a
+        // still-zero tid cannot name the header.
         let headerless = type_id == 0;
         make_declared_simple_group(
             u32::MAX,
             core::mem::size_of::<ModuleDictStrategy>(),
             type_id,
             cache_key,
-            0,
+            &pyre_object::celldict::module_dict_class::VTABLE as *const _ as usize,
             true,
             headerless,
             false,
             &specs,
+            &[],
+        )
+    });
+
+/// `DictStrategy`, the `rclass.OBJECT` root of the strategy classes.
+///
+/// `heaptracker.has_gcstruct_a_vtable` answers False for the root itself, so
+/// its SizeDescr carries a null vtable. `heaptracker.all_fielddescrs` skips
+/// `typeptr`, which leaves the listed fields empty; the word keeps its own
+/// `get_field_descr` row. It points at a raw struct, so `get_type_flag` is
+/// `FLAG_UNSIGNED`, and the `immutable` hint of `OBJECT` makes it pure.
+static DICT_STRATEGY_DESCR_GROUP: LazyLock<majit_ir::descr::SimpleDescrGroup> =
+    LazyLock::new(|| {
+        use pyre_object::dictstrategy::{DICT_STRATEGY_GC_TYPE_ID_CELL, DictStrategy};
+        let type_id = published_class_tid(&DICT_STRATEGY_GC_TYPE_ID_CELL);
+        let typeptr = majit_ir::descr::SimpleFieldDescrSpec {
+            index: u32::MAX,
+            field_key: "typeptr".to_string(),
+            name: "DictStrategy.typeptr".to_string(),
+            offset: core::mem::offset_of!(DictStrategy, typeptr),
+            field_size: WORD,
+            field_type: Type::Int,
+            is_immutable: true,
+            is_quasi_immutable: false,
+            flag: majit_ir::descr::ArrayFlag::Unsigned,
+            virtualizable: false,
+            index_in_parent: 0,
+            is_class_word: Some(false),
+            load_is_acquire: false,
+            store_is_release: false,
+        };
+        make_declared_simple_group(
+            u32::MAX,
+            core::mem::size_of::<DictStrategy>(),
+            type_id,
+            majit_ir::descr::path_hash("dictstrategy::DictStrategy"),
+            0,
+            true,
+            type_id == 0,
+            true,
+            &[typeptr],
             &[],
         )
     });
@@ -6018,155 +6061,6 @@ pub fn is_module_dict_version_field(descr: &DescrRef) -> bool {
     };
     let module_parent = MODULE_DICT_STRATEGY_DESCR_GROUP.size_descr.clone() as DescrRef;
     std::sync::Arc::ptr_eq(parent, &module_parent)
-}
-
-/// `DictStrategyRef` field descrs. `descr.py get_field_descr` gives every
-/// field its `index`, publishes it in `_cache_field[STRUCT][fieldname]`,
-/// and attaches the parent `SizeDescr` (`get_size_descr`); `optimizer.py
-/// ensure_ptr_info_arg0` reads that parent.
-///
-/// One group, the shape `MODULE_DICT_STRATEGY_DESCR_GROUP` uses
-/// (`make_simple_descr_group_keyed_with_headerless`). The cache_key is
-/// `path_hash("dictmultiobject::DictStrategyRef")`, the crate-stripped
-/// STRUCT spelling `DECLARED_GROUPS` and the analyzer's EffectInfo use
-/// (`front/mir.rs strip_crate_prefix`, `definition_path_type_id`).
-///
-/// `gc_alloc_storage_box` lays `[GcHeader | T]` and
-/// `register_leaf_storage_box` tags it with `dict_strategy_ref_gc_type_id`.
-/// `gc.py init_size_descr` stamps that same tid on the STRUCT SizeDescr, so
-/// `PtrInfo::Struct::make_guards` `GUARD_GC_TYPE` matches the live header.
-/// `is_gc_managed` matches that box. `headerless` is false once the tid is
-/// published (`build_gc`); a still-zero tid cannot name the header, so
-/// `GUARD_GC_TYPE` must not fire against type_id 0.
-///
-/// `kind` is the stored `StrategyKind` discriminant (`strategy_is` reads it
-/// as a getfield). `imp` is `&'static dyn DictStrategy` (two-word fat
-/// pointer, `symbolic.get_field_token` size). `imp.vtable`
-/// (`VecFieldPart::FatVtable`, Ref) and `imp.len` (`VecFieldPart::FatLen`,
-/// Int) name the metadata word at the same offset — `dyn_fat.rs` emits
-/// the Int spelling when the word feeds `method_*`. `descr.py
-/// get_field_descr` is one FieldDescr per `(STRUCT, name)` sharing the
-/// parent SizeDescr; without `imp.len` in this group the translator mints
-/// a detached parent (`GcCache::get_size_descr` synthetic tid) and
-/// `protect_speculative_field` (`llmodel.py`) fails it. `owner` is the GC
-/// owner of a per-dict strategy instance. `kind` / `imp` / `imp.vtable` /
-/// `imp.len` / `owner` are `_immutable_fields_`: the holder stands for the
-/// frozen strategy instance and is replaced, never mutated, on a strategy
-/// switch (`dictmultiobject.py W_DictMultiObject.set_strategy`).
-static DICT_STRATEGY_REF_DESCR_GROUP: LazyLock<majit_ir::descr::SimpleDescrGroup> =
-    LazyLock::new(|| {
-        use majit_ir::descr::{ArrayFlag, SimpleFieldDescrSpec};
-        use pyre_object::dictmultiobject::{DictStrategy, DictStrategyRef, StrategyKind};
-        let kind_offset = core::mem::offset_of!(DictStrategyRef, kind);
-        let imp_offset = core::mem::offset_of!(DictStrategyRef, imp);
-        let owner_offset = core::mem::offset_of!(DictStrategyRef, owner);
-        let field = |index,
-                     field_key: &str,
-                     offset,
-                     field_size,
-                     field_type,
-                     is_immutable,
-                     is_quasi_immutable,
-                     flag,
-                     index_in_parent| {
-            SimpleFieldDescrSpec {
-                index,
-                field_key: field_key.to_string(),
-                name: format!("DictStrategyRef.{field_key}"),
-                offset,
-                field_size,
-                field_type,
-                is_immutable,
-                is_quasi_immutable,
-                flag,
-                virtualizable: false,
-                index_in_parent,
-                is_class_word: Some(false),
-                load_is_acquire: false,
-                store_is_release: false,
-            }
-        };
-        let specs = [
-            field(
-                u32::MAX,
-                "kind",
-                kind_offset,
-                core::mem::size_of::<StrategyKind>(),
-                Type::Int,
-                true,
-                false,
-                ArrayFlag::Unsigned,
-                0,
-            ),
-            field(
-                u32::MAX,
-                "imp",
-                imp_offset,
-                core::mem::size_of::<&'static dyn DictStrategy>(),
-                Type::Ref,
-                true,
-                false,
-                ArrayFlag::Pointer,
-                1,
-            ),
-            field(
-                u32::MAX,
-                "imp.vtable",
-                imp_offset + WORD,
-                WORD,
-                Type::Ref,
-                true,
-                false,
-                ArrayFlag::Pointer,
-                2,
-            ),
-            field(
-                u32::MAX,
-                "imp.len",
-                imp_offset + WORD,
-                WORD,
-                Type::Int,
-                true,
-                false,
-                ArrayFlag::Unsigned,
-                3,
-            ),
-            field(
-                u32::MAX,
-                "owner",
-                owner_offset,
-                WORD,
-                Type::Ref,
-                true,
-                false,
-                ArrayFlag::Pointer,
-                4,
-            ),
-        ];
-        let cache_key = majit_ir::descr::path_hash("dictmultiobject::DictStrategyRef");
-        let type_id = pyre_object::dictmultiobject::dict_strategy_ref_gc_type_id();
-        let headerless = type_id == 0;
-        make_declared_simple_group(
-            u32::MAX,
-            core::mem::size_of::<DictStrategyRef>(),
-            type_id,
-            cache_key,
-            0,
-            true,
-            headerless,
-            false,
-            &specs,
-            &[],
-        )
-    });
-
-fn dict_strategy_ref_field_descr(field_key: &str) -> DescrRef {
-    DICT_STRATEGY_REF_DESCR_GROUP
-        .field_descrs
-        .iter()
-        .find(|descr| descr.field_key() == field_key)
-        .unwrap_or_else(|| panic!("DictStrategyRef.{field_key}"))
-        .clone() as DescrRef
 }
 
 /// Headerless SizeDescr group for one mapdict `?` field plus its hidden
@@ -10824,14 +10718,6 @@ pub fn gil_ready_mutate_descr() -> DescrRef {
     field_descr_from_group_named(&*GIL_READY_DESCR_GROUP, "mutate_gil_ready")
 }
 
-pub fn dict_strategy_ref_kind_descr() -> DescrRef {
-    field_descr_from_group_named(&*DICT_STRATEGY_REF_DESCR_GROUP, "kind")
-}
-
-pub fn dict_strategy_ref_owner_descr() -> DescrRef {
-    field_descr_from_group_named(&*DICT_STRATEGY_REF_DESCR_GROUP, "owner")
-}
-
 /// Size descriptor for W_SliceObject allocation via NewWithVtable.
 /// vtable = &SLICE_TYPE (ob_type for virtual materialization).
 /// Mirrors `pypy/objspace/std/objspace.py` `space.newslice` →
@@ -14494,7 +14380,7 @@ mod tests {
                 index: 1,
                 field_key: "imp".into(),
                 declaring_struct_key: 0,
-                name: "DictStrategyRef.imp".into(),
+                name: "SetStrategyRef.imp".into(),
                 offset: 8,
                 field_size: 8,
                 field_type: Type::Ref,
@@ -14617,7 +14503,7 @@ mod tests {
                 index: 1,
                 field_key: "imp".into(),
                 declaring_struct_key: 0,
-                name: "DictStrategyRef.imp".into(),
+                name: "SetStrategyRef.imp".into(),
                 offset: 8,
                 field_size: 8,
                 field_type: Type::Ref,
@@ -14642,7 +14528,7 @@ mod tests {
             index_in_parent: Some(0),
             parent: Some(std::sync::Arc::clone(&dyn_parent)),
             name: "imp".into(),
-            owner: "DictStrategyRef".into(),
+            owner: "DictStrategy".into(),
             load_is_acquire: false,
             store_is_release: false,
         })
@@ -14658,7 +14544,7 @@ mod tests {
             index_in_parent: Some(0),
             parent: Some(dyn_parent),
             name: "imp.vtable".into(),
-            owner: "DictStrategyRef".into(),
+            owner: "DictStrategy".into(),
             load_is_acquire: false,
             store_is_release: false,
         })
@@ -16573,92 +16459,6 @@ mod tests {
     }
 
     #[test]
-    fn make_descr_from_bh_bridges_dict_strategy_ref_kind_and_owner() {
-        let _test_gil = crate::TestGilGuard::acquire();
-        use majit_ir::descr::ArrayFlag;
-        use majit_jitcode::jitcode::BhDescr;
-        use pyre_object::dictmultiobject::{DictStrategyRef, StrategyKind};
-
-        let kind_canonical = dict_strategy_ref_kind_descr();
-        let owner_canonical = dict_strategy_ref_owner_descr();
-        let kind_size = std::mem::size_of::<StrategyKind>();
-        let kind_offset = std::mem::offset_of!(DictStrategyRef, kind);
-        let owner_offset = std::mem::offset_of!(DictStrategyRef, owner);
-        for owner in [
-            "DictStrategyRef",
-            "dictmultiobject::DictStrategyRef",
-            "pyre_object::dictmultiobject::DictStrategyRef",
-        ] {
-            let kind = make_descr_from_bh(&BhDescr::Field {
-                offset: kind_offset,
-                field_size: kind_size,
-                field_type: Type::Int,
-                field_flag: ArrayFlag::Unsigned,
-                is_field_signed: false,
-                is_immutable: true,
-                is_quasi_immutable: false,
-                index_in_parent: Some(0),
-                parent: None,
-                name: "kind".into(),
-                owner: owner.into(),
-                load_is_acquire: false,
-                store_is_release: false,
-            });
-            assert!(
-                std::sync::Arc::ptr_eq(&kind, &kind_canonical),
-                "{owner}.kind must bridge to the interned descr",
-            );
-            let owner_descr = make_descr_from_bh(&BhDescr::Field {
-                offset: owner_offset,
-                field_size: WORD,
-                field_type: Type::Ref,
-                field_flag: ArrayFlag::Pointer,
-                is_field_signed: false,
-                is_immutable: true,
-                is_quasi_immutable: false,
-                index_in_parent: Some(3),
-                parent: None,
-                name: "owner".into(),
-                owner: owner.into(),
-                load_is_acquire: false,
-                store_is_release: false,
-            });
-            assert!(
-                std::sync::Arc::ptr_eq(&owner_descr, &owner_canonical),
-                "{owner}.owner must bridge to the interned descr",
-            );
-        }
-    }
-
-    #[test]
-    fn descr_from_set_member_bridges_dict_strategy_ref() {
-        let _test_gil = crate::TestGilGuard::acquire();
-        let kind_canonical = dict_strategy_ref_kind_descr();
-        let lookup = descr_from_set_member(&majit_ir::effectinfo::DescrSetMember::Field {
-            struct_id: majit_ir::descr::path_hash("pyre_object::dictmultiobject::DictStrategyRef"),
-            field_name: "kind".into(),
-        });
-        let SetMemberLookup::Resolved(descr) = lookup else {
-            panic!("kind Field member must resolve");
-        };
-        assert!(
-            std::sync::Arc::ptr_eq(&descr, &kind_canonical),
-            "kind Field member must bridge to the interned descr",
-        );
-        let owner_lookup = descr_from_set_member(&majit_ir::effectinfo::DescrSetMember::Field {
-            struct_id: majit_ir::descr::path_hash("dictmultiobject::DictStrategyRef"),
-            field_name: "owner".into(),
-        });
-        let SetMemberLookup::Resolved(owner) = owner_lookup else {
-            panic!("owner Field member must resolve");
-        };
-        assert!(
-            std::sync::Arc::ptr_eq(&owner, &dict_strategy_ref_owner_descr()),
-            "owner Field member must bridge to the interned descr",
-        );
-    }
-
-    #[test]
     fn module_dict_mutate_version_descr_is_pointer_sized_ref() {
         let _test_gil = crate::TestGilGuard::acquire();
         let descr = module_dict_mutate_version_descr();
@@ -16693,6 +16493,10 @@ mod tests {
             Some(core::mem::size_of::<
                 pyre_object::celldict::ModuleDictStrategy,
             >()),
+        );
+        assert_eq!(
+            version_parent.as_size_descr().map(|sd| sd.vtable()),
+            Some(&pyre_object::celldict::module_dict_class::VTABLE as *const _ as usize),
         );
         let caches_size = core::mem::size_of::<
             parking_lot::Mutex<Option<pyre_object::celldict::GlobalCacheRegistry>>,
@@ -16736,99 +16540,57 @@ mod tests {
         assert_eq!(version_field.field_type(), Type::Ref);
     }
 
+    /// `heaptracker.setup_cache_gcstruct2vtable` has a row for every strategy
+    /// class, and `get_size_descr` reads it, so a mint without a vtable is
+    /// still an object. A strategy has no app-level class, so its class table
+    /// answers no `w_class`.
     #[test]
-    fn dict_strategy_ref_field_descrs_share_stamped_parent() {
+    fn dict_strategy_classes_publish_their_class_tables() {
         let _test_gil = crate::TestGilGuard::acquire();
-        use pyre_object::dictmultiobject::{DictStrategyRef, StrategyKind};
-        let kind = dict_strategy_ref_field_descr("kind");
-        let owner = dict_strategy_ref_field_descr("owner");
-        let kind_field = kind.as_field_descr().expect("kind field descr");
-        let owner_field = owner.as_field_descr().expect("owner field descr");
-        let kind_parent = kind_field
-            .get_parent_descr()
-            .expect("kind parent SizeDescr");
-        let owner_parent = owner_field
-            .get_parent_descr()
-            .expect("owner parent SizeDescr");
-        assert!(
-            std::sync::Arc::ptr_eq(kind_parent, owner_parent),
-            "kind and owner share the DictStrategyRef SizeDescr",
-        );
-        let size = kind_parent.as_size_descr().expect("SizeDescr");
-        assert_eq!(size.size(), core::mem::size_of::<DictStrategyRef>());
-        // `gc.py init_size_descr` stamps the leaf-box tid
-        // `register_leaf_storage_box` assigned. Unit tests force the group
-        // with no collector, so both sides stay 0; a product `build_gc`
-        // publishes the live tid first.
-        assert_eq!(
-            size.type_id(),
-            pyre_object::dictmultiobject::dict_strategy_ref_gc_type_id(),
-        );
-        assert_eq!(size.headerless(), size.type_id() == 0);
-        assert_eq!(kind_field.field_key(), "kind");
-        assert_eq!(
-            kind_field.offset(),
-            core::mem::offset_of!(DictStrategyRef, kind),
-        );
-        assert_eq!(
-            kind_field.field_size(),
-            core::mem::size_of::<StrategyKind>()
-        );
-        assert_eq!(kind_field.field_type(), Type::Int);
-        assert!(kind.is_always_pure());
-        assert!(!kind.is_quasi_immutable());
-        assert_eq!(owner_field.field_key(), "owner");
-        assert_eq!(
-            owner_field.offset(),
-            core::mem::offset_of!(DictStrategyRef, owner),
-        );
-        assert_eq!(owner_field.field_size(), WORD);
-        assert_eq!(owner_field.field_type(), Type::Ref);
-        assert!(owner.is_always_pure());
-        assert!(!owner.is_quasi_immutable());
-        let imp = dict_strategy_ref_field_descr("imp");
-        let vtable = dict_strategy_ref_field_descr("imp.vtable");
-        let fat_len = dict_strategy_ref_field_descr("imp.len");
-        let imp_field = imp.as_field_descr().expect("imp field descr");
-        let vtable_field = vtable.as_field_descr().expect("imp.vtable field descr");
-        let len_field = fat_len.as_field_descr().expect("imp.len field descr");
-        assert!(imp.is_always_pure());
-        assert!(!imp.is_quasi_immutable());
-        assert!(vtable.is_always_pure());
-        assert!(!vtable.is_quasi_immutable());
-        assert!(fat_len.is_always_pure());
-        assert!(!fat_len.is_quasi_immutable());
-        assert_eq!(
-            imp_field.offset(),
-            core::mem::offset_of!(DictStrategyRef, imp),
-        );
-        assert_eq!(vtable_field.offset(), imp_field.offset() + WORD);
-        assert_eq!(len_field.offset(), vtable_field.offset());
-        assert_eq!(
-            imp_field.field_size(),
-            core::mem::size_of::<&'static dyn pyre_object::dictmultiobject::DictStrategy>(),
-        );
-        assert_eq!(vtable_field.field_size(), WORD);
-        assert_eq!(len_field.field_size(), WORD);
-        assert_eq!(imp_field.field_type(), Type::Ref);
-        assert_eq!(vtable_field.field_type(), Type::Ref);
-        assert_eq!(len_field.field_type(), Type::Int);
-        let len_parent = len_field
-            .get_parent_descr()
-            .expect("imp.len parent SizeDescr");
-        assert!(
-            std::sync::Arc::ptr_eq(&kind_parent, &len_parent),
-            "imp.len shares the DictStrategyRef SizeDescr",
-        );
-        let group_parent = DICT_STRATEGY_REF_DESCR_GROUP.size_descr.clone() as DescrRef;
-        assert!(std::sync::Arc::ptr_eq(kind_parent, &group_parent));
-        for (i, descr) in DICT_STRATEGY_REF_DESCR_GROUP
-            .field_descrs
-            .iter()
-            .enumerate()
-        {
-            assert_eq!(descr.index_in_parent(), i, "{}", descr.field_key());
+        publish_pyre_class_vtables();
+        let mut paths = Vec::new();
+        pyre_object::lltype::for_each_instance_repr_class(|class| {
+            let (_, stripped) = class.struct_path.split_once("::").expect("crate path");
+            let vtable = class.vtable as *const _ as usize;
+            let key = majit_ir::descr::path_hash(stripped);
+            let published = majit_ir::descr::gc_cache()
+                .lock()
+                ._cache_gcstruct2vtable
+                .get(&key)
+                .map(|(vtable, _)| *vtable);
+            assert_eq!(published, Some(vtable), "{stripped}");
+            assert_eq!(w_class_obj_for_vtable(vtable), None, "{stripped}");
+            paths.push(stripped);
+        });
+        for path in [
+            "celldict::ModuleDictStrategy",
+            "dictmultiobject::EmptyDictStrategy",
+            "dictmultiobject::EmptyKwargsDictStrategy",
+            "objspace::std::classdict::ClassDictStrategy",
+            "objspace::std::mapdict::MapDictStrategy",
+        ] {
+            assert!(paths.contains(&path), "{path}: {paths:?}");
         }
+    }
+
+    #[test]
+    fn dict_strategy_root_is_an_object_header_without_a_vtable() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        let group = &*DICT_STRATEGY_DESCR_GROUP;
+        let size = group.size_descr.as_ref();
+        assert_eq!(
+            size.size(),
+            core::mem::size_of::<pyre_object::dictstrategy::DictStrategy>()
+        );
+        assert!(!size.is_object());
+        assert!(size.all_fielddescrs().is_empty());
+        assert_eq!(size.headerless(), size.type_id() == 0);
+        let typeptr = &group.field_descrs[0];
+        assert!(typeptr.is_typeptr());
+        assert_eq!(typeptr.offset(), 0);
+        assert_eq!(typeptr.field_size(), WORD);
+        assert_eq!(typeptr.field_type(), Type::Int);
+        assert!(typeptr.is_always_pure());
     }
 
     #[test]
@@ -16880,41 +16642,6 @@ mod tests {
             std::sync::Arc::ptr_eq(&found, &mutate),
             "mutate_descr_for_quasi_field must return the group mutate_mstrategy row",
         );
-    }
-
-    #[test]
-    fn make_descr_from_bh_bridges_dict_strategy_ref_imp_len() {
-        use majit_ir::descr::ArrayFlag;
-        use majit_jitcode::jitcode::BhDescr;
-        use pyre_object::dictmultiobject::DictStrategyRef;
-
-        let canonical = dict_strategy_ref_field_descr("imp.len");
-        let offset = core::mem::offset_of!(DictStrategyRef, imp) + WORD;
-        for owner in [
-            "DictStrategyRef",
-            "dictmultiobject::DictStrategyRef",
-            "pyre_object::dictmultiobject::DictStrategyRef",
-        ] {
-            let descr = make_descr_from_bh(&BhDescr::Field {
-                offset,
-                field_size: WORD,
-                field_type: Type::Int,
-                field_flag: ArrayFlag::Unsigned,
-                is_field_signed: false,
-                is_immutable: true,
-                is_quasi_immutable: false,
-                index_in_parent: Some(3),
-                parent: None,
-                name: "imp.len".into(),
-                owner: owner.into(),
-                load_is_acquire: false,
-                store_is_release: false,
-            });
-            assert!(
-                std::sync::Arc::ptr_eq(&descr, &canonical),
-                "{owner}.imp.len must bridge to the canonical group entry Arc",
-            );
-        }
     }
 
     /// The strategy pin and the read inside the dispatch body are one field:
@@ -19324,11 +19051,11 @@ static DECLARED_GROUPS: &[(&str, fn())] = &[
     ("pyre_object::gil_ready::GilReadyState", || {
         LazyLock::force(&GIL_READY_DESCR_GROUP);
     }),
-    ("dictmultiobject::DictStrategyRef", || {
-        LazyLock::force(&DICT_STRATEGY_REF_DESCR_GROUP);
+    ("dictstrategy::DictStrategy", || {
+        LazyLock::force(&DICT_STRATEGY_DESCR_GROUP);
     }),
-    ("pyre_object::dictmultiobject::DictStrategyRef", || {
-        LazyLock::force(&DICT_STRATEGY_REF_DESCR_GROUP);
+    ("pyre_object::dictstrategy::DictStrategy", || {
+        LazyLock::force(&DICT_STRATEGY_DESCR_GROUP);
     }),
     ("celldict::ModuleDictStrategy", || {
         LazyLock::force(&MODULE_DICT_STRATEGY_DESCR_GROUP);
@@ -19428,7 +19155,8 @@ static DECLARED_GROUP_BY_KEY: LazyLock<std::collections::HashMap<u64, fn()>> =
 
 /// `heaptracker.py` `setup_cache_gcstruct2vtable`.
 ///
-/// Walk every `#[pyre_class]` descriptor and register its `PyType` as
+/// Walk every `#[pyre_class]` descriptor and every
+/// `for_each_instance_repr_class` entry and register its class table as
 /// the STRUCT's vtable under the crate-stripped `path_hash`, matching
 /// `heaptracker.py` `_cache_gcstruct2vtable[GCSTRUCT]` (the STRUCT
 /// object, never a short name). Analyzer `get_size_descr(..., vtable=0)`
@@ -19452,27 +19180,46 @@ pub(crate) fn refresh_pyre_class_vtable_tids() {
     publish_pyre_class_vtables_inner();
 }
 
+/// The collector id a class published through `cell`, or 0 while `build_gc`
+/// has not stamped it.
+fn published_class_tid(cell: &pyre_object::lltype::TypeIdCell) -> u32 {
+    if cell.is_unassigned() { 0 } else { cell.get() }
+}
+
 fn publish_pyre_class_vtables_inner() {
     // Walk the class table without `GcCache`. The Once must not wait on
     // that mutex: a holder that then calls `publish_pyre_class_vtables`
     // (`force_declared_group`) would invert the order.
     let mut rows = Vec::new();
-    pyre_object::lltype::for_each_class_descriptor(|descr| {
-        let vtable = descr.pytype_ptr as usize;
+    let mut publish = |struct_path: &str, vtable: usize, cell: &pyre_object::lltype::TypeIdCell| {
         if vtable == 0 {
             return;
         }
-        let tid = descr.gc_type_id.get();
-        let tid = if tid == pyre_object::lltype::TypeIdCell::UNASSIGNED {
-            0
-        } else {
-            tid
-        };
-        let stripped = match descr.struct_path.split_once("::") {
+        let stripped = match struct_path.split_once("::") {
             Some((_, rest)) => rest,
-            None => descr.struct_path,
+            None => struct_path,
         };
-        rows.push((majit_ir::descr::path_hash(stripped), vtable, tid));
+        rows.push((
+            majit_ir::descr::path_hash(stripped),
+            vtable,
+            published_class_tid(cell),
+        ));
+    };
+    pyre_object::lltype::for_each_class_descriptor(|descr| {
+        publish(
+            descr.struct_path,
+            descr.pytype_ptr as usize,
+            descr.gc_type_id,
+        );
+    });
+    // `instance_reprs` entries whose class table extends the root table with
+    // typed method fields (`dictmultiobject.py DictStrategy` subclasses).
+    pyre_object::lltype::for_each_instance_repr_class(|class| {
+        publish(
+            class.struct_path,
+            class.vtable as *const _ as usize,
+            class.gc_type_id,
+        );
     });
     // `listobject.py class KeyContainer(W_Root)` is an internal W_Root with no
     // `#[pyre_class]` app-level typedef. Register its typeptr and collector tid
@@ -19480,17 +19227,11 @@ fn publish_pyre_class_vtables_inner() {
     // so kind-0 `get_size_descr` for `listobject::KeyContainer` stamps
     // `ob_type = &KEY_CONTAINER_TYPE` and `KEY_CONTAINER_GC_TYPE_ID` instead of
     // `vtable = 0`.
-    let key_container_tid = pyre_object::listobject::KEY_CONTAINER_GC_TYPE_ID.get();
-    let key_container_tid = if key_container_tid == pyre_object::lltype::TypeIdCell::UNASSIGNED {
-        0
-    } else {
-        key_container_tid
-    };
-    rows.push((
-        majit_ir::descr::path_hash("listobject::KeyContainer"),
+    publish(
+        "pyre_object::listobject::KeyContainer",
         &pyre_object::listobject::KEY_CONTAINER_TYPE as *const _ as usize,
-        key_container_tid,
-    ));
+        &pyre_object::listobject::KEY_CONTAINER_GC_TYPE_ID,
+    );
     let mut gc = majit_ir::descr::gc_cache().lock();
     for (hash, vtable, tid) in rows {
         gc.register_gcstruct_vtable(hash, vtable, tid);
@@ -21470,38 +21211,6 @@ pub fn make_descr_from_bh(bh: &majit_jitcode::jitcode::BhDescr) -> DescrRef {
                     }
                 }
             }
-            // `DictStrategyRef` is the MiniMark box behind
-            // `W_ModuleDictObject.mstrategy`. `descr.py get_field_descr`
-            // returns one FieldDescr per `(STRUCT, fieldname)` whose parent
-            // SizeDescr carries `dict_strategy_ref_gc_type_id`. The
-            // codewriter names the owner by leaf or by module path; `imp`
-            // may arrive as a two-word fat STRUCT at the data-word offset.
-            if owner.as_str() == "DictStrategyRef" || owner.as_str().ends_with("::DictStrategyRef")
-            {
-                let lookup = if name.ends_with("imp.vtable") {
-                    Some("imp.vtable")
-                } else if name.ends_with("imp.len") {
-                    Some("imp.len")
-                } else if name.as_str() == "kind" || name.ends_with(".kind") {
-                    Some("kind")
-                } else if name.as_str() == "owner" || name.ends_with(".owner") {
-                    Some("owner")
-                } else if name.as_str() == "imp" || name.ends_with(".imp") {
-                    Some("imp")
-                } else {
-                    None
-                };
-                if let Some(lookup) = lookup {
-                    let canonical = dict_strategy_ref_field_descr(lookup);
-                    if let Some(field) = canonical.as_field_descr()
-                        && field.offset() == *offset
-                        && (*field_size == field.field_size()
-                            || (lookup == "imp" && *field_size == 2 * WORD))
-                    {
-                        return canonical;
-                    }
-                }
-            }
             // `function.py Function._immutable_fields_` `?` reads assemble
             // `record_quasiimmut_field` with this group's `mutate_<name>`
             // (`quasiimmut.py get_mutate_field_name`). Bridge by
@@ -21580,25 +21289,6 @@ pub fn make_descr_from_bh(bh: &majit_jitcode::jitcode::BhDescr) -> DescrRef {
             // of the crate-stripped def-path), never the bare leaf
             // `Terminator` (`ullbc::Terminator`).
             if let Some(group) = mapdict_group_for_owner(owner.as_str()) {
-                let leaf = field_key.rsplit('.').next().unwrap_or(field_key);
-                if let Some(canonical) = group
-                    .field_descrs
-                    .iter()
-                    .find(|descr| descr.field_key() == leaf)
-                {
-                    let canonical = canonical.clone() as DescrRef;
-                    if let Some(field) = canonical.as_field_descr() {
-                        let nested_mutate = leaf.starts_with("mutate_") && *field_size == 2 * WORD;
-                        if nested_mutate
-                            || (field.field_size() == *field_size
-                                && field.field_type() == *field_type)
-                        {
-                            return canonical;
-                        }
-                    }
-                }
-            }
-            if let Some(group) = dict_strategy_ref_group_for_owner(owner.as_str()) {
                 let leaf = field_key.rsplit('.').next().unwrap_or(field_key);
                 if let Some(canonical) = group
                     .field_descrs
@@ -22593,17 +22283,6 @@ fn mint_field(
         return Some(canonical.clone() as std::sync::Arc<dyn majit_ir::descr::FieldDescr>);
     }
     if let majit_ir::descr::LLType::Struct(struct_id) = &struct_key
-        && is_dict_strategy_ref_struct(*struct_id)
-        && let Some(canonical) = DICT_STRATEGY_REF_DESCR_GROUP
-            .field_descrs
-            .iter()
-            .find(|descr| descr.field_key() == field_name)
-        && (*field_size == canonical.field_size()
-            || (field_name == "imp" && *field_size == 2 * WORD))
-    {
-        return Some(canonical.clone() as std::sync::Arc<dyn majit_ir::descr::FieldDescr>);
-    }
-    if let majit_ir::descr::LLType::Struct(struct_id) = &struct_key
         && is_w_type_object_struct(*struct_id)
     {
         if let Some(canonical) = W_TYPE_OBJECT_DESCR_GROUP
@@ -22617,19 +22296,6 @@ fn mint_field(
     }
     if let majit_ir::descr::LLType::Struct(struct_id) = &struct_key
         && let Some(group) = mapdict_group_for_struct_id(*struct_id)
-    {
-        if let Some(canonical) = group
-            .field_descrs
-            .iter()
-            .find(|descr| descr.field_key() == field_name)
-            && (*field_size == canonical.field_size()
-                || (field_name.starts_with("mutate_") && *field_size == 2 * WORD))
-        {
-            return Some(canonical.clone() as std::sync::Arc<dyn majit_ir::descr::FieldDescr>);
-        }
-    }
-    if let majit_ir::descr::LLType::Struct(struct_id) = &struct_key
-        && let Some(group) = dict_strategy_ref_group_for_struct_id(*struct_id)
     {
         if let Some(canonical) = group
             .field_descrs
@@ -22990,19 +22656,6 @@ fn is_gil_ready_struct(struct_id: u64) -> bool {
     IDS.contains(&struct_id)
 }
 
-/// Whether `struct_id` names `DictStrategyRef` under one of the owner
-/// spellings `make_descr_from_bh` bridges.
-fn is_dict_strategy_ref_struct(struct_id: u64) -> bool {
-    static IDS: LazyLock<[u64; 3]> = LazyLock::new(|| {
-        struct_ids([
-            "DictStrategyRef",
-            "dictmultiobject::DictStrategyRef",
-            "pyre_object::dictmultiobject::DictStrategyRef",
-        ])
-    });
-    IDS.contains(&struct_id)
-}
-
 /// Whether `struct_id` names `ModuleDictStrategy` under one of the owner
 /// spellings `make_descr_from_bh` bridges.
 fn is_module_dict_strategy_struct(struct_id: u64) -> bool {
@@ -23101,60 +22754,6 @@ fn is_mapdict_holder_struct(struct_id: u64) -> bool {
     IDS.contains(&struct_id)
 }
 
-fn mapdict_group_for_owner(owner: &str) -> Option<&'static majit_ir::descr::SimpleDescrGroup> {
-    if owner == "mapdict::Terminator" || owner.ends_with("::mapdict::Terminator") {
-        Some(&*TERMINATOR_DESCR_GROUP)
-    } else if owner == "mapdict::UnboxedPlainAttribute"
-        || owner.ends_with("::mapdict::UnboxedPlainAttribute")
-    {
-        Some(&*UNBOXED_PLAIN_ATTRIBUTE_DESCR_GROUP)
-    } else if owner == "mapdict::PlainAttribute" || owner.ends_with("::mapdict::PlainAttribute") {
-        Some(&*PLAIN_ATTRIBUTE_DESCR_GROUP)
-    } else if owner == "mapdict::CachedAttributeHolder"
-        || owner.ends_with("::mapdict::CachedAttributeHolder")
-    {
-        Some(&*HOLDER_DESCR_GROUP)
-    } else {
-        None
-    }
-}
-
-fn mapdict_group_for_struct_id(
-    struct_id: u64,
-) -> Option<&'static majit_ir::descr::SimpleDescrGroup> {
-    if is_mapdict_terminator_struct(struct_id) {
-        Some(&*TERMINATOR_DESCR_GROUP)
-    } else if is_mapdict_unboxed_plain_attribute_struct(struct_id) {
-        Some(&*UNBOXED_PLAIN_ATTRIBUTE_DESCR_GROUP)
-    } else if is_mapdict_plain_attribute_struct(struct_id) {
-        Some(&*PLAIN_ATTRIBUTE_DESCR_GROUP)
-    } else if is_mapdict_holder_struct(struct_id) {
-        Some(&*HOLDER_DESCR_GROUP)
-    } else {
-        None
-    }
-}
-
-fn dict_strategy_ref_group_for_owner(
-    owner: &str,
-) -> Option<&'static majit_ir::descr::SimpleDescrGroup> {
-    if owner == "DictStrategyRef" || owner.ends_with("::DictStrategyRef") {
-        Some(&*DICT_STRATEGY_REF_DESCR_GROUP)
-    } else {
-        None
-    }
-}
-
-fn dict_strategy_ref_group_for_struct_id(
-    struct_id: u64,
-) -> Option<&'static majit_ir::descr::SimpleDescrGroup> {
-    if is_dict_strategy_ref_struct(struct_id) {
-        Some(&*DICT_STRATEGY_REF_DESCR_GROUP)
-    } else {
-        None
-    }
-}
-
 /// Analyzer `canonical_struct_name` of crate-stripped
 /// `pyre_object::nestedscope::CellFamily` is `nestedscope::CellFamily`.
 fn is_cell_family_struct(struct_id: u64) -> bool {
@@ -23214,6 +22813,40 @@ fn is_classmethod_struct(struct_id: u64) -> bool {
         ])
     });
     IDS.contains(&struct_id)
+}
+
+fn mapdict_group_for_owner(owner: &str) -> Option<&'static majit_ir::descr::SimpleDescrGroup> {
+    if owner == "mapdict::Terminator" || owner.ends_with("::mapdict::Terminator") {
+        Some(&*TERMINATOR_DESCR_GROUP)
+    } else if owner == "mapdict::UnboxedPlainAttribute"
+        || owner.ends_with("::mapdict::UnboxedPlainAttribute")
+    {
+        Some(&*UNBOXED_PLAIN_ATTRIBUTE_DESCR_GROUP)
+    } else if owner == "mapdict::PlainAttribute" || owner.ends_with("::mapdict::PlainAttribute") {
+        Some(&*PLAIN_ATTRIBUTE_DESCR_GROUP)
+    } else if owner == "mapdict::CachedAttributeHolder"
+        || owner.ends_with("::mapdict::CachedAttributeHolder")
+    {
+        Some(&*HOLDER_DESCR_GROUP)
+    } else {
+        None
+    }
+}
+
+fn mapdict_group_for_struct_id(
+    struct_id: u64,
+) -> Option<&'static majit_ir::descr::SimpleDescrGroup> {
+    if is_mapdict_terminator_struct(struct_id) {
+        Some(&*TERMINATOR_DESCR_GROUP)
+    } else if is_mapdict_unboxed_plain_attribute_struct(struct_id) {
+        Some(&*UNBOXED_PLAIN_ATTRIBUTE_DESCR_GROUP)
+    } else if is_mapdict_plain_attribute_struct(struct_id) {
+        Some(&*PLAIN_ATTRIBUTE_DESCR_GROUP)
+    } else if is_mapdict_holder_struct(struct_id) {
+        Some(&*HOLDER_DESCR_GROUP)
+    } else {
+        None
+    }
 }
 
 fn d24_headerless_group_for_owner(
@@ -23287,14 +22920,6 @@ pub(crate) fn descr_from_set_member(m: &majit_ir::effectinfo::DescrSetMember) ->
             {
                 return SetMemberLookup::Resolved(canonical.clone() as DescrRef);
             }
-            if is_dict_strategy_ref_struct(*struct_id)
-                && let Some(canonical) = DICT_STRATEGY_REF_DESCR_GROUP
-                    .field_descrs
-                    .iter()
-                    .find(|descr| descr.field_key() == field_name.as_str())
-            {
-                return SetMemberLookup::Resolved(canonical.clone() as DescrRef);
-            }
             if is_w_type_object_struct(*struct_id)
                 && let Some(canonical) = W_TYPE_OBJECT_DESCR_GROUP
                     .field_descrs
@@ -23304,14 +22929,6 @@ pub(crate) fn descr_from_set_member(m: &majit_ir::effectinfo::DescrSetMember) ->
                 return SetMemberLookup::Resolved(canonical.clone() as DescrRef);
             }
             if let Some(group) = mapdict_group_for_struct_id(*struct_id)
-                && let Some(canonical) = group
-                    .field_descrs
-                    .iter()
-                    .find(|descr| descr.field_key() == field_name.as_str())
-            {
-                return SetMemberLookup::Resolved(canonical.clone() as DescrRef);
-            }
-            if let Some(group) = dict_strategy_ref_group_for_struct_id(*struct_id)
                 && let Some(canonical) = group
                     .field_descrs
                     .iter()

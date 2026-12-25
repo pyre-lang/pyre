@@ -1159,11 +1159,13 @@ pub fn register_module(mut ns: pyre_object::PyObjectRef) -> Result<(), crate::Py
                     &name,
                     pyre_object::gc_roots::shadow_stack_get(module_slot),
                 );
-                if let Err(error) = crate::builtins::builtin_exec(&[
+                if let Err(mut error) = crate::builtins::builtin_exec(&[
                     pyre_object::gc_roots::shadow_stack_get(code_slot),
                     pyre_object::gc_roots::shadow_stack_get(globals_slot),
                 ]) {
+                    let error_slot = error.pin(&_roots);
                     crate::importing::remove_sys_module(&name);
+                    error.reload(&_roots, error_slot);
                     return Err(error);
                 }
                 Ok(pyre_object::gc_roots::shadow_stack_get(module_slot))

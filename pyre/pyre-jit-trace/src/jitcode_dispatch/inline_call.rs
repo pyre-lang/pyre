@@ -444,7 +444,11 @@ unsafe fn kwonly_defaults_for_inline(
     // The probe runs next to the call's own lookup, so it must not run user
     // code. `ObjectDictStrategy` compares with the keys' `__eq__`, so such a
     // dict declines before the probe.
-    let kind = unsafe { (*(dict as *const pyre_object::W_DictObject)).dstrategy.kind };
+    let kind = unsafe {
+        (*(dict as *const pyre_object::W_DictObject))
+            .dstrategy
+            .strategy_kind()
+    };
     if kind == pyre_object::StrategyKind::Object {
         return None;
     }
@@ -7682,7 +7686,7 @@ struct StarArgsInline {
 /// leave no keyword for `_match_keywords` to reject.
 struct StarKwargsInline {
     dict_op: OpRef,
-    strategy: &'static pyre_object::dictmultiobject::DictStrategyRef,
+    strategy: &'static pyre_object::dictmultiobject::DictStrategy,
     /// `(parameter index, interned parameter name, value at resolve time)`.
     bound: Vec<(usize, pyre_object::PyObjectRef, pyre_object::PyObjectRef)>,
 }

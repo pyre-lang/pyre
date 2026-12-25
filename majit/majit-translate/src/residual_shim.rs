@@ -3182,9 +3182,9 @@ mod tests {
                 );
             }
         }
-        // `&self` of a zero-field strategy instance is a real pointer.
+        // `&self` of a strategy instance is a real pointer.
         assert!(!borrows(
-            "<pyre_object::dictmultiobject::ObjectDictStrategy as pyre_object::dictmultiobject::DictStrategy>::copy"
+            "<pyre_object::dictmultiobject::ObjectDictStrategy as pyre_object::dictmultiobject::DictStrategyMethods>::copy"
         ));
     }
 

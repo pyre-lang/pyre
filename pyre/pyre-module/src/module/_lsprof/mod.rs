@@ -4,7 +4,7 @@
 //! returned by `Profiler.getstats()` but are not bound in the module namespace.
 
 use pyre_object::gc_hook::GCREF;
-use pyre_object::identitydict::{IDENTITY_DICT_STRATEGY, IdentityKey};
+use pyre_object::identitydict::{IdentityDictStrategy, IdentityKey};
 use pyre_object::*;
 use rustpython_wtf8::Wtf8Buf;
 
@@ -263,7 +263,7 @@ impl ProfilerEntry {
             });
             let mut w_entry = w_entry;
             pyre_object::with_roots!(w_entry => {
-                let calls = IDENTITY_DICT_STRATEGY.get_empty_storage();
+                let calls = IdentityDictStrategy::cached().get_empty_storage();
                 write_barrier_obj(w_entry);
                 unsafe {
                     entry(w_entry).calls = calls;
@@ -1073,7 +1073,7 @@ mod profiler_methods {
             let _ = pyre_object::gc_roots::pin_root(w_obj);
             let profiler = W_Profiler::from_obj(pyre_object::gc_roots::shadow_stack_get(obj_slot))
                 .expect("allocate_instance returns a Profiler");
-            let data = IDENTITY_DICT_STRATEGY.get_empty_storage();
+            let data = IdentityDictStrategy::cached().get_empty_storage();
             profiler.write_barrier();
             profiler.data = data;
             Ok(pyre_object::gc_roots::shadow_stack_get(obj_slot))
@@ -1155,7 +1155,7 @@ mod profiler_methods {
                 _flush_unmatched(w_self);
             });
             pyre_object::with_roots!(w_self => {
-                let data = IDENTITY_DICT_STRATEGY.get_empty_storage();
+                let data = IdentityDictStrategy::cached().get_empty_storage();
                 write_barrier_obj(w_self);
                 let p = unsafe { profiler(w_self) };
                 p.data = data;

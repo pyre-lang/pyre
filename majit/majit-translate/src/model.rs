@@ -1626,8 +1626,8 @@ pub enum OpKind {
     /// SpaceOp reaches the assembler.
     ConstNone,
     /// Process-wide singleton pointer that must be materialised in the
-    /// ref bank (e.g. PyPy `space.fromcache(DictStrategy)` singletons
-    /// represented by pyre's Rust `pub static *_DICT_STRATEGY` values).
+    /// ref bank (e.g. the `space.fromcache(StrategyCls)` instances a
+    /// `static *_DICT_STRATEGY_REF` cell holds).
     ConstRefAddr(i64),
     /// An identity-bearing symbolic constant — pyre's model-graph
     /// carrier for RPython's `CDefinedIntSymbolic` singletons

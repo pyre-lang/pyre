@@ -552,8 +552,8 @@ pub fn load_extension_module(
     // exports no init at all.
     if let (Some(address), Some(hooks)) = (cffi_address, crate::importing::optional_module_hooks())
     {
-        let module = (hooks.load_cffi1_module)(name, path, address)?;
-        fixup_extension(module, name, path, handle)?;
+        let mut module = (hooks.load_cffi1_module)(name, path, address)?;
+        pyre_object::with_roots!(module => fixup_extension(module, name, path, handle))?;
         return Ok(module);
     }
     let Some((protocol, address)) = found else {
@@ -760,8 +760,9 @@ pub(super) fn call_cfunction_in_class(
         ));
     }
     // Everything the call needs is pinned before the first allocation below:
-    // the argument tuple, the keyword dict and the original key objects
-    // (`argument.py` `_collect_keyword_args` / `w_kwargs_from_args`).
+    // the argument tuple, the keyword dict, the original key objects
+    // (`argument.py` `_collect_keyword_args` / `w_kwargs_from_args`) and the
+    // defining class.
     let roots = pyre_object::gc_roots::push_roots();
     let base = pyre_object::gc_roots::shadow_stack_len();
     let _ = roots.pin_root(w_self);
@@ -775,6 +776,8 @@ pub(super) fn call_cfunction_in_class(
     for (key, _) in keywords {
         let _ = roots.pin_root(*key);
     }
+    let class_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = roots.pin_root(defining_class.unwrap_or(pyre_object::PY_NULL));
     let value_slot = |index: usize| pyre_object::gc_roots::shadow_stack_get(base + 1 + index);
     let key_slot = |index: usize| pyre_object::gc_roots::shadow_stack_get(keys_base + index);
 
@@ -816,9 +819,11 @@ pub(super) fn call_cfunction_in_class(
     }
 
     let receiver = pyobject::make_ref(pyre_object::gc_roots::shadow_stack_get(base));
-    let class = match defining_class {
-        Some(class) => pyobject::make_ref(class),
-        None => std::ptr::null_mut(),
+    let class = pyre_object::gc_roots::shadow_stack_get(class_slot);
+    let class = if class.is_null() {
+        std::ptr::null_mut()
+    } else {
+        pyobject::make_ref(class)
     };
     let result = unsafe {
         if !class.is_null() {

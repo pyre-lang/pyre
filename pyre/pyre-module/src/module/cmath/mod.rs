@@ -48,14 +48,14 @@ pyre_interpreter::py_module! {
     extra_init: |ns| {
         // `cmath.log(z, base=<unrepresentable>, /)`: optional base is a
         // trailing positional default (`interp2app._getdefaults`).
-        if let Some(mut function) = unsafe { pyre_object::w_dict_getitem_str(ns, "log") } {
+        if let Some(mut function) = pyre_object::with_roots!(ns => unsafe { pyre_object::w_dict_getitem_str(ns, "log") }) {
             function = pyre_object::with_roots!(ns => {
                 pyre_interpreter::gateway::function_set_null_positional_defaults(function, 1)
             });
             pyre_interpreter::__pyre_store!(ns, "log", function);
         }
         // `cmath.isclose($module, /, a, b, *, rel_tol=1e-09, abs_tol=0.0)`.
-        if let Some(mut function) = unsafe { pyre_object::w_dict_getitem_str(ns, "isclose") } {
+        if let Some(mut function) = pyre_object::with_roots!(ns => unsafe { pyre_object::w_dict_getitem_str(ns, "isclose") }) {
             function = pyre_object::with_roots!(ns => pyre_interpreter::function_set_kwonly_defaults!(
                 function,
                 "rel_tol" => pyre_object::floatobject::w_float_new(1e-9),

@@ -2718,10 +2718,13 @@ pub fn scan(
             let Some(name) = cg.names.get(id) else {
                 continue;
             };
-            if name.contains("gc_roots::<Impl>") && name.ends_with("::set") {
-                // These overwrite an existing coloured slot.  Without a
-                // slot→root map, retaining the old root or replacing the
-                // wrong one could both claim false coverage.
+            if name.contains("gc_roots::<Impl>") && name.ends_with("::set") && call.args.len() == 3
+            {
+                // `RootScope::set(scope, index, root)` overwrites an existing
+                // coloured slot.  Without a slot→root map, retaining the old
+                // root or replacing the wrong one could both claim false
+                // coverage.  `RootedOnceRef::set(cell, value)` spells the same
+                // path and names no slot.
                 opaque_reason.get_or_insert("slot-set");
                 continue;
             }
@@ -5683,6 +5686,110 @@ mod tests {
             "the successor in-set must be empty on the pin: {:?}",
             stats.short_brackets[0].pinned
         );
+    }
+
+    /// `RootScope::set` and `RootedOnceRef::set` spell the same path. Only the
+    /// first takes a slot index, and only it leaves the pinned set unread.
+    #[test]
+    fn only_a_set_that_names_a_slot_makes_the_pinned_set_unreadable() {
+        let span = serde_json::json!({
+            "data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}
+        });
+        let scalar = serde_json::json!({"Value": [1, {"Scalar": "Bool"}]});
+        let gc_ty = serde_json::json!({"Deduplicated": 100});
+        let scope_ty = serde_json::json!({"Deduplicated": 200});
+        let read = |id: u64, ty: &serde_json::Value| serde_json::json!({"Read": {"kind": {"Local": id}, "ty": ty}});
+        let opaque_reasons = |set_args: Vec<serde_json::Value>| {
+            let call_bb = |fun: u64,
+                           args: Vec<serde_json::Value>,
+                           dest: u64,
+                           dest_ty: &serde_json::Value,
+                           target: u64| {
+                serde_json::json!({
+                    "statements": [], "kind": "Regular",
+                    "terminator": {"span": span.clone(), "kind": {"Call": {
+                        "call": {
+                            "func": {"Regular": {"kind": {"Fun": fun}, "generics": {
+                                "regions": [], "types": [], "const_generics": [], "trait_refs": []
+                            }}},
+                            "args": args}, "dest": {"kind": {"Local": dest}, "ty": dest_ty},
+                        "target": target,
+                        "on_unwind": 6
+                    }}}
+                })
+            };
+            let holder = serde_json::json!({
+                "def_id": 0,
+                "item_meta": item_meta(&["fixture", "holder"]),
+                "signature": {"is_unsafe": false, "inputs": [], "output": scalar.clone()},
+                "body": {"Unstructured": {
+                    "span": span.clone(),
+                    "locals": {"arg_count": 0, "locals": [
+                        {"index": 0, "name": null, "span": span.clone(), "ty": scalar.clone()},
+                        {"index": 1, "name": "scope", "span": span.clone(), "ty": scope_ty.clone()},
+                        {"index": 2, "name": "obj", "span": span.clone(), "ty": gc_ty.clone()},
+                        {"index": 3, "name": "tmp", "span": span.clone(), "ty": scalar.clone()}
+                    ]},
+                    "body": [
+                        call_bb(3, vec![], 1, &scope_ty, 1),
+                        call_bb(2, vec![read(2, &gc_ty)], 2, &gc_ty, 2),
+                        call_bb(5, set_args, 3, &scalar, 3),
+                        call_bb(1, vec![], 3, &scalar, 4),
+                        call_bb(4, vec![read(2, &gc_ty)], 3, &scalar, 5),
+                        {"statements": [], "kind": "Regular", "terminator": {
+                            "span": span.clone(), "kind": "Return"
+                        }},
+                        {"statements": [], "kind": "Cleanup", "terminator": {
+                            "span": span.clone(), "kind": "UnwindResume"
+                        }}
+                    ]
+                }}
+            });
+            let opaque = |id: u64, path: &[&str], output: &serde_json::Value| {
+                serde_json::json!({
+                    "def_id": id,
+                    "item_meta": item_meta(path),
+                    "signature": {"is_unsafe": false, "inputs": [], "output": output.clone()},
+                    "body": "Opaque"
+                })
+            };
+            let file = serde_json::json!({
+                "charon_version": "0.1.201",
+                "has_errors": false,
+                "translated": {
+                    "crate_name": "fixture",
+                    "type_decls": [],
+                    "fun_decls": [
+                        holder,
+                        opaque(1, &["fixture", "collect"], &scalar),
+                        opaque(2, &["pyre_object", "gc_roots", "pin_root"], &gc_ty),
+                        opaque(3, &["pyre_object", "gc_roots", "push_roots"], &scope_ty),
+                        opaque(4, &["fixture", "touch"], &scalar),
+                        opaque(5, &["pyre_object", "gc_roots", "<Impl>", "set"], &scalar)
+                    ],
+                    "global_decls": [], "trait_decls": [], "trait_impls": []
+                }
+            });
+            let llbc = majit_charon_reader::Llbc::from_slice(file.to_string().as_bytes())
+                .expect("set fixture parses");
+            let cg = super::super::framework::build(&llbc);
+            let (_, stats) = scan(
+                &llbc,
+                &cg,
+                &HashSet::from([0, 1]),
+                &HashSet::from([3]),
+                &HashSet::from([100]),
+                &HashSet::new(),
+                &[],
+            );
+            assert_eq!(stats.withheld_under_a_bracket, 1);
+            assert_eq!(stats.unparsed_terminator_bodies, 0);
+            stats.opaque_by_reason.into_keys().collect::<Vec<_>>()
+        };
+        let slot_set = vec![read(1, &scope_ty), read(3, &scalar), read(2, &gc_ty)];
+        assert_eq!(opaque_reasons(slot_set), ["slot-set"]);
+        let cell_set = vec![read(3, &scalar), read(2, &gc_ty)];
+        assert!(opaque_reasons(cell_set).is_empty());
     }
 
     /// Pin facts of every Unstructured body in pyre-object equal those of

@@ -9140,34 +9140,23 @@ fn collapse_fmt_chains_multi_eliminates_cross_block_local_tuple() {
 }
 
 #[test]
-fn dict_strategy_ref_imp_layout_is_dyn_fat() {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../target/llbc/pyre-object.ullbc"
-    );
-    let llbc = crate::test_support::load_ullbc(path);
-    let (_, _, fields, _, _, attrs, _, _) = super::derive_program_metadata(
+fn dict_strategy_layout_is_one_class_word() {
+    let llbc = crate::test_support::load_ullbc(crate::runtime_names::artifacts::OBJECT_ULLBC);
+    let (_, _, fields, _, _, _, _, _) = super::derive_program_metadata(
         llbc,
         &super::harvest_declared_gc_facts(llbc).gc_struct_ids(),
         super::no_immutable_fields(),
         &crate::front::llbc_hints::harvest_alloc_flavor_raw_from_llbcs(std::slice::from_ref(llbc)),
         &[],
     );
-    let spelling = ["dictmultiobject::DictStrategyRef", "DictStrategyRef"]
-        .iter()
-        .find_map(|owner| fields.field_type(owner, "imp"))
-        .expect("DictStrategyRef.imp layout row");
-    assert!(
-        crate::fat_ptr_layout::spelling_is_dyn_fat_ptr(spelling),
-        "DictStrategyRef.imp must be two_word_fat_struct, got {spelling:?}"
-    );
-    let attr_rows = attrs
-        .get("dictmultiobject::DictStrategyRef")
-        .expect("DictStrategyRef FORCE attrs");
-    assert!(
-        attr_rows.iter().any(|(name, _)| name == "imp"),
-        "FORCE attrs include imp: {attr_rows:?}"
-    );
+    let owner = "dictstrategy::DictStrategy";
+    let spelling = fields
+        .field_type(owner, "typeptr")
+        .expect("strategy class word");
+    assert!(spelling.contains("DictStrategyVTable"), "{spelling}");
+    for absent in ["imp", "kind", "owner"] {
+        assert!(fields.field_type(owner, absent).is_none());
+    }
 }
 
 #[test]
@@ -10489,7 +10478,9 @@ fn module_dict_strategy_getitem_str_self_names_class_root() {
         .iter_local_fns()
         .filter(|fd| {
             let p = fd.item_meta.name_path();
-            p.contains("celldict") && p.ends_with("getitem_str")
+            p.contains("celldict")
+                && !p.contains("::module_dict_class::")
+                && p.ends_with("getitem_str")
         })
         .collect();
     assert!(
@@ -15138,6 +15129,31 @@ fn harvested_frame_helpers_have_no_cast_ptr_to_int() {
         }
         assert!(found, "harvested {module}::{leaf}");
     }
+}
+
+/// A raw-flavored class table is a raw pointer whether or not the host
+/// lists its address (`rclass.py getgcflavor`): the class comparison pairs
+/// two int-kinded words, not a word and an object.
+#[test]
+fn harvested_raw_static_without_a_host_address_is_int_kinded() {
+    let program = harvest_functions(&["dictmultiobject"], &["w_module_dict_is_object_strategy"]);
+    let func = program
+        .functions
+        .iter()
+        .find(|func| harvested_leaf(&func.name) == "w_module_dict_is_object_strategy")
+        .expect("harvested w_module_dict_is_object_strategy");
+    let graph = func.lazy_graph().get().expect("lowered graph");
+    let kinds: Vec<_> = graph_ops(graph)
+        .iter()
+        .filter(|op| matches!(op.kind, crate::model::OpKind::ConstRefAddr(_)))
+        .map(|op| crate::model::FunctionGraph::concretetype_of(op.result.as_ref().unwrap()))
+        .collect();
+    assert_eq!(
+        kinds,
+        [crate::model::ConcreteType::Signed],
+        "{:?}",
+        dump_graph_ops(graph)
+    );
 }
 
 /// `rstack.py stack_check` stays out of jitcodes (`driver.py`

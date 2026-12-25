@@ -3818,6 +3818,8 @@ pub(crate) fn make_builtin_type_with_bases_and_layout_owner(
             .map(|i| pyre_object::gc_roots::shadow_stack_get(bases_slot + i))
             .collect(),
     );
+    let bases_tuple_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(bases_tuple);
     let ns = pyre_object::gc_roots::shadow_stack_get(ns_slot);
     let base = pyre_object::gc_roots::shadow_stack_get(bases_slot);
     let parent_layout = unsafe { pyre_object::w_type_get_layout_ptr(base) };
@@ -3835,7 +3837,7 @@ pub(crate) fn make_builtin_type_with_bases_and_layout_owner(
     };
     let type_obj = new_builtin_typeobject(
         name,
-        bases_tuple,
+        pyre_object::gc_roots::shadow_stack_get(bases_tuple_slot),
         ns as pyre_object::gc_hook::GCREF,
         unsafe { (*typedef).instance_type },
         PY_NULL,
@@ -9371,12 +9373,13 @@ fn init_str_type(ns: PyObjectRef) {
                             }
                         }
                     } else {
-                        if !unsafe { pyre_object::is_exact_any_dict(args[0]) } {
+                        // Read from the slot: `w_dict_new` above can move it.
+                        let src = pyre_object::gc_roots::shadow_stack_get(arg_base);
+                        if !unsafe { pyre_object::is_exact_any_dict(src) } {
                             return Err(crate::PyError::type_error(
                                 "if you give only one argument to maketrans it must be a dict",
                             ));
                         }
-                        let src = args[0];
                         unsafe {
                             // `w_dict_items` dispatches through `is_module_dict`
                             // so `str.maketrans(some_module.__dict__)` walks the

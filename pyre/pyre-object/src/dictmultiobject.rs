@@ -36,6 +36,8 @@
 
 #![allow(unsafe_op_in_unsafe_fn)]
 
+pub use crate::dictstrategy::DictStrategy;
+
 use crate::gc_hook::GCREF;
 use crate::pyobject::*;
 use crate::unicodeobject::Utf8Str;
@@ -1211,13 +1213,14 @@ pub unsafe fn hash_key_checked(obj: PyObjectRef) -> Result<(), DictKeyError> {
     Ok(())
 }
 
-/// `dictmultiobject.py` `w_dict.strategy is SomeStrategy` — a field
-/// compare on the holder, not a vtable call.  Upstream stores the
-/// strategy instance and tests identity; the holder carries `kind`
-/// so the real path sees a `getfield` the dual gate can type.
+/// Class selection follows `DictStrategy` dispatch. Iterator checks retain
+/// instance identity (`BaseIteratorImplementation._new_next`).
 #[inline]
-fn strategy_is(current: &DictStrategyRef, expected: StrategyKind) -> bool {
-    current.kind == expected
+fn strategy_is(
+    current: &DictStrategy,
+    expected: &'static crate::dictstrategy::DictStrategyVTable,
+) -> bool {
+    std::ptr::eq(current.typeptr, expected)
 }
 
 #[inline]
@@ -1392,16 +1395,16 @@ pub trait W_DictMultiObject {
     /// abstract method, overridden by `W_DictObject` (`:321-322`) and
     /// `W_ModuleDictObject` (`:338-339`).  Each concrete subclass
     /// returns its strategy slot.
-    fn get_strategy(&self) -> &dyn crate::dictmultiobject::DictStrategy;
+    fn get_strategy(&self) -> &crate::dictmultiobject::DictStrategy;
 
     /// `dictmultiobject.py W_DictMultiObject.set_strategy`
     /// abstract method, overridden by `W_DictObject` (`:324-325`) and
     /// `W_ModuleDictObject` (`:341-342`).  Pyre limits the setter to
-    /// a `&'static DictStrategyRef` (the singleton dispatch surface);
+    /// a `&'static DictStrategy` (the singleton dispatch surface);
     /// W_ModuleDictObject strategy promotion to ObjectDictStrategy
     /// continues to go through `w_module_dict_switch_to_object_strategy`
     /// per `celldict.py switch_to_object_strategy`.
-    fn set_strategy(&mut self, strategy: &'static DictStrategyRef);
+    fn set_strategy(&mut self, strategy: &'static DictStrategy);
 }
 
 /// `pypy/objspace/std/dictmultiobject.py W_DictObject(W_DictMultiObject)`
@@ -1420,9 +1423,9 @@ pub trait W_DictMultiObject {
 /// - `dstrategy`: PyPy `:315 __slots__ = ['dstrategy']`.  Reference
 ///   to the active strategy singleton; `space.fromcache(StrategyCls)`
 ///   returns the same instance per space. The singleton is a prebuilt
-///   instance (dyn-call receiver); [`DictStrategyRef`] holds the trait
+///   instance (dyn-call receiver); [`DictStrategy`] holds the trait
 ///   object so this slot stays one word. New dicts start in
-///   `OBJECT_DICT_STRATEGY`; promotion is `w_dict_set_strategy`
+///   `ObjectDictStrategy`; promotion is `w_dict_set_strategy`
 ///   per `set_strategy`.
 #[repr(C)]
 pub struct W_DictObject {
@@ -1441,13 +1444,13 @@ pub struct W_DictObject {
     /// side-table holder ([`w_dict_new_unmanaged_side_table_value`]) keeps an
     /// off-GC `malloc_raw` box.
     pub dstorage: GCREF,
-    /// `dstrategy` from `W_DictObject.__slots__` (`dictmultiobject.py`) —
-    /// **one word**, like `W_ModuleDictObject.mstrategy` beside it and like the
-    /// single instance pointer upstream stores. [`DictStrategyRef`] holds the
-    /// trait object and derefs to it, so this slot is a plain pointer that a
-    /// `guard_class` can pin the way RPython pins an inlined virtual call's
-    /// receiver.
-    pub dstrategy: &'static DictStrategyRef,
+    /// `dstrategy` from `W_DictMultiObject.__slots__` (`dictmultiobject.py`).
+    /// One GC instance pointer, like `W_ModuleDictObject.mstrategy`.
+    /// [`DictStrategy`] is the `rclass.OBJECT` base with immutable typeptr.
+    /// Concrete strategies have their own GC ids and typed method tables.
+    /// `jtransform.handle_getfield_typeptr` guards the receiver's class
+    /// before `MethodsPBCRepr.redispatch_call` reads its method slot.
+    pub dstrategy: &'static DictStrategy,
     /// Mutation state carried implicitly by PyPy's live strategy iterator.
     /// `IndexMap::shift_remove` compacts its storage, so pyre records key-set
     /// changes explicitly; value-only overwrites leave this unchanged.
@@ -1505,7 +1508,7 @@ pub unsafe fn w_dict_object_storage_mut<'a>(obj: PyObjectRef) -> &'a mut ObjectD
 ///
 /// # Safety
 /// `obj` must point to a valid `W_DictObject` whose strategy is
-/// [`crate::dictmultiobject::INT_DICT_STRATEGY`].
+/// [`crate::dictmultiobject::IntDictStrategy`].
 #[inline]
 pub unsafe fn w_dict_int_storage<'a>(obj: PyObjectRef) -> &'a IntDictStorage {
     let dict = &*(obj as *const W_DictObject);
@@ -1532,7 +1535,7 @@ pub unsafe fn w_dict_int_storage_mut<'a>(obj: PyObjectRef) -> &'a mut IntDictSto
 ///
 /// # Safety
 /// `obj` must point to a valid `W_DictObject` whose strategy is
-/// [`crate::dictmultiobject::BYTES_DICT_STRATEGY`].
+/// [`crate::dictmultiobject::BytesDictStrategy`].
 #[inline]
 pub unsafe fn w_dict_bytes_storage<'a>(obj: PyObjectRef) -> &'a BytesDictStorage {
     let dict = &*(obj as *const W_DictObject);
@@ -1554,7 +1557,7 @@ pub unsafe fn w_dict_bytes_storage_mut<'a>(obj: PyObjectRef) -> &'a mut BytesDic
 ///
 /// # Safety
 /// `obj` must point to a valid `W_DictObject` on
-/// [`crate::identitydict::IDENTITY_DICT_STRATEGY`].
+/// [`crate::identitydict::IdentityDictStrategy`].
 #[inline]
 pub unsafe fn w_dict_identity_storage<'a>(
     obj: PyObjectRef,
@@ -1721,47 +1724,11 @@ dict_storage_gc_type_id!(
     BytesDictStorage,
     "Runtime-assigned GC type id for the `BytesDictStorage` box."
 );
-dict_storage_gc_type_id!(
-    DICT_STRATEGY_REF_GC_TYPE_ID,
-    DICT_STRATEGY_REF_GC_TYPE_ID_CELL,
-    set_dict_strategy_ref_gc_type_id,
-    dict_strategy_ref_gc_type_id,
-    DictStrategyRef,
-    "Runtime-assigned GC type id for a `DictStrategyRef` holder."
-);
-
-/// Allocate one immortal `DictStrategyRef` (`malloc_typed_immortal`).
-///
-/// `define_prebuilt_dict_strategy_ref!` interns one process-wide result;
-/// a fromcache `_build` (`baseobjspace.py InternalSpaceCache._build`,
-/// `classdict.py ClassDictStrategy`) calls this once per space.
-/// `imp` must already be the canonical dyn (`DYN_IMPL_*_canonical_dyn`).
-/// After allocate, `imp`'s data word is the holder itself
-/// (`prebuilt_strategy_imp`): the JIT reads that word as a GC Ref, and a
-/// zero-sized Rust static is neither a GC object nor 8-aligned.
-pub fn alloc_prebuilt_dict_strategy_ref(
-    kind: StrategyKind,
-    imp: &'static dyn DictStrategy,
-) -> &'static DictStrategyRef {
-    let p =
-        crate::lltype::malloc_typed_immortal(DictStrategyRef::new(kind, imp, std::ptr::null_mut()));
+/// `GCTypeLayoutBuilder.consider_constant` preserves the immortal flags.
+pub fn stamp_prebuilt_dict_strategy(strategy: &DictStrategy) {
     unsafe {
-        (*p).imp = prebuilt_strategy_imp(imp, p as usize);
-        &*p
-    }
-}
-
-/// Rewrite a prebuilt holder's GC header type id, keeping its immortal flags.
-///
-/// `alloc_prebuilt_dict_strategy_ref` / `define_prebuilt_dict_strategy_ref!`
-/// allocate through `malloc_typed_immortal`, which stamps tid 0 when no
-/// collector has registered `DictStrategyRef` yet. `build_gc` restamps the
-/// live tid after `register_leaf_storage_box` publishes it, the way
-/// `GCTypeLayoutBuilder.consider_constant` visits prebuilts after type
-/// ids are assigned.
-pub fn stamp_prebuilt_dict_strategy_ref(holder: &'static DictStrategyRef, tid: u32) {
-    unsafe {
-        let hdr = majit_gc::header::header_of(holder as *const DictStrategyRef as usize);
+        let tid = ((*strategy.typeptr).gc_type_id)();
+        let hdr = majit_gc::header::header_of(strategy as *const DictStrategy as usize);
         *hdr = majit_gc::header::GcHeader::with_flags(tid, (*hdr).flags());
     }
 }
@@ -1803,12 +1770,12 @@ impl crate::lltype::GcType for W_DictObject {
 /// the `dstrategy` slot directly.
 impl W_DictMultiObject for W_DictObject {
     #[inline]
-    fn get_strategy(&self) -> &dyn crate::dictmultiobject::DictStrategy {
-        self.dstrategy.imp
+    fn get_strategy(&self) -> &crate::dictmultiobject::DictStrategy {
+        self.dstrategy
     }
 
     #[inline]
-    fn set_strategy(&mut self, strategy: &'static DictStrategyRef) {
+    fn set_strategy(&mut self, strategy: &'static DictStrategy) {
         self.dstrategy = strategy;
     }
 }
@@ -1841,7 +1808,7 @@ pub fn dict_write_barrier(obj: PyObjectRef) {
     }
     if unsafe { is_any_dict(obj) } {
         let dict = unsafe { &*(obj as *const W_DictObject) };
-        let kind = dict.dstrategy.kind;
+        let kind = dict.dstrategy.strategy_kind();
         if kind != StrategyKind::Map && kind != StrategyKind::Class && !dict.dstorage.is_null() {
             crate::gc_hook::try_gc_write_barrier(dict.dstorage as crate::gc_hook::GCREF);
         }
@@ -1871,7 +1838,7 @@ pub(crate) unsafe fn install_object_dict_storage(
 /// abstract method, overridden by `W_DictObject` (`:321-322`) and
 /// `W_ModuleDictObject` (`:338-339`).  Polymorphic dispatch: returns
 /// the strategy live in the dict's slot — `dstrategy` for regular
-/// dicts (currently always `OBJECT_DICT_STRATEGY`), or `mstrategy`
+/// dicts (currently always `ObjectDictStrategy`), or `mstrategy`
 /// (the per-allocation `ModuleDictStrategy`) for module dicts.
 ///
 /// The `&'static` lifetime is sound because pyre's strategy
@@ -1885,17 +1852,17 @@ pub(crate) unsafe fn install_object_dict_storage(
 #[inline]
 pub unsafe fn w_dict_get_strategy(
     obj: PyObjectRef,
-) -> &'static dyn crate::dictmultiobject::DictStrategy {
+) -> &'static crate::dictmultiobject::DictStrategy {
     if is_module_dict(obj) {
         let strat_ptr = (*(obj as *const W_ModuleDictObject)).mstrategy;
-        return &**strat_ptr;
+        return &*strat_ptr;
     }
     let dict = &*(obj as *const W_DictObject);
-    dict.dstrategy.imp
+    dict.dstrategy
 }
 
 /// `W_DictObject.get_strategy` / `W_ModuleDictObject.get_strategy` — the
-/// strategy holder stored in `dstrategy` / `mstrategy`.
+/// strategy instance stored in `dstrategy` / `mstrategy`.
 ///
 /// `BaseIteratorImplementation.__init__` keeps this pointer as
 /// `self.strategy`; `_new_next` tests identity against
@@ -1904,7 +1871,7 @@ pub unsafe fn w_dict_get_strategy(
 /// # Safety
 /// `obj` must point to a live `W_DictObject` or `W_ModuleDictObject`.
 #[inline]
-pub unsafe fn w_dict_strategy_ref(obj: PyObjectRef) -> &'static DictStrategyRef {
+pub unsafe fn w_dict_strategy_ref(obj: PyObjectRef) -> &'static DictStrategy {
     if is_module_dict(obj) {
         &*(*(obj as *const W_ModuleDictObject)).mstrategy
     } else {
@@ -1912,19 +1879,13 @@ pub unsafe fn w_dict_strategy_ref(obj: PyObjectRef) -> &'static DictStrategyRef 
     }
 }
 
-/// `DictStrategyRef.kind` on `W_DictObject.dstrategy` /
-/// `W_ModuleDictObject.mstrategy` — a getfield, not a vtable
-/// `strategy_kind` call (`strategy_is`).
+/// Concrete class selection through `W_DictMultiObject.get_strategy`.
 ///
 /// # Safety
 /// `obj` must be a valid `W_DictObject` or `W_ModuleDictObject`.
 #[inline]
 pub unsafe fn w_dict_strategy_kind(obj: PyObjectRef) -> StrategyKind {
-    if is_module_dict(obj) {
-        let strat_ptr = (*(obj as *const W_ModuleDictObject)).mstrategy;
-        return (*strat_ptr).kind;
-    }
-    (*(obj as *const W_DictObject)).dstrategy.kind
+    w_dict_get_strategy(obj).strategy_kind()
 }
 
 /// `pypy/objspace/std/dictmultiobject.py W_DictMultiObject.set_strategy`
@@ -1936,7 +1897,7 @@ pub unsafe fn w_dict_strategy_kind(obj: PyObjectRef) -> StrategyKind {
 /// `obj` must be a valid PyObjectRef pointing at a `W_DictObject` or
 /// `W_ModuleDictObject`.
 #[inline]
-pub unsafe fn w_dict_set_strategy(obj: PyObjectRef, strategy: &'static DictStrategyRef) {
+pub unsafe fn w_dict_set_strategy(obj: PyObjectRef, strategy: &'static DictStrategy) {
     if is_module_dict(obj) {
         (*(obj as *mut W_ModuleDictObject)).set_strategy(strategy);
         dict_write_barrier(obj);
@@ -2266,7 +2227,7 @@ pub fn w_dict_new_kwargs() -> PyObjectRef {
 /// to allocate a fresh W_DictObject that preserves the source's
 /// strategy + a freshly cloned typed storage box.  Length is computed
 /// on demand by `strategy.length(self)` from the typed storage shape.
-pub fn w_dict_new_with(strategy: &'static DictStrategyRef, dstorage: GCREF) -> PyObjectRef {
+pub fn w_dict_new_with(strategy: &'static DictStrategy, dstorage: GCREF) -> PyObjectRef {
     if crate::gc_hook::gc_alloc_failed_pending() && dstorage.is_null() {
         return crate::PY_NULL;
     }
@@ -2476,7 +2437,7 @@ pub struct W_ModuleDictObject {
     /// `mstrategy` from `W_ModuleDictObject.__slots__`.
     /// A GC-managed non-moving storage box (off-GC storage).
     /// `dictmultiobject.py W_ModuleDictObject._immutable_fields_ = ['mstrategy?']`.
-    pub mstrategy: *mut DictStrategyRef,
+    pub mstrategy: *mut DictStrategy,
     /// Key-set mutation state corresponding to the live iterator held by
     /// PyPy's ModuleDictStrategy iterator implementation.
     pub keys_version: usize,
@@ -2534,14 +2495,13 @@ impl crate::lltype::GcType for W_ModuleDictObject {
 /// `pypy/objspace/std/dictmultiobject.py W_ModuleDictObject(W_DictMultiObject)`
 /// inheritance — `get_strategy`/`set_strategy` overrides read/write
 /// the `mstrategy` slot (a per-allocation `ModuleDictStrategy`).
-/// `get_strategy` reloads the trait object from the holder's traced
-/// `owner` so a nursery `ModuleDictStrategy` box that moved still
+/// `W_ModuleDictObject.get_strategy` returns the live strategy instance.
 /// dispatches. Callers must not keep the returned reference across a
 /// later collection.
 impl W_DictMultiObject for W_ModuleDictObject {
     #[inline]
-    fn get_strategy(&self) -> &dyn crate::dictmultiobject::DictStrategy {
-        unsafe { &**self.mstrategy }
+    fn get_strategy(&self) -> &crate::dictmultiobject::DictStrategy {
+        unsafe { &*self.mstrategy }
     }
 
     /// `dictmultiobject.py W_ModuleDictObject.set_strategy` — the slot write.
@@ -2550,9 +2510,9 @@ impl W_DictMultiObject for W_ModuleDictObject {
     /// `quasi_immut_store!`. `celldict.py switch_to_object_strategy`
     /// composes it with the matching `dstorage` swap.
     #[inline]
-    fn set_strategy(&mut self, strategy: &'static DictStrategyRef) {
+    fn set_strategy(&mut self, strategy: &'static DictStrategy) {
         crate::quasi_immut_store!(self.mutate_mstrategy() =>
-            self.mstrategy = strategy as *const DictStrategyRef as *mut DictStrategyRef;
+            self.mstrategy = strategy as *const DictStrategy as *mut DictStrategy;
         );
     }
 }
@@ -2598,10 +2558,9 @@ impl W_ModuleDictObject {
 ///
 /// The translator looks inside this body the way RPython traces
 /// `celldict.py ModuleDictStrategy.__init__` and the
-/// `W_ModuleDictObject` allocation. `Unsize` of the strategy box to
-/// `&dyn DictStrategy` is `{data, vtable}` (`rclass.py` `getvtable` /
-/// `OBJECT.typeptr`). The `-> PyObjectRef` result is a plain GCREF with
-/// no discriminant to erase.
+/// `W_ModuleDictObject` allocation. Its strategy is a concrete
+/// `rclass.OBJECT` instance whose base contains `OBJECT.typeptr`.
+/// The nursery strategy is rooted and reloaded across storage allocation.
 pub fn w_module_dict_new() -> PyObjectRef {
     let roots = crate::gc_roots::push_roots();
     let strategy = crate::gc_storage::gc_alloc_nursery_storage_box(
@@ -2610,27 +2569,9 @@ pub fn w_module_dict_new() -> PyObjectRef {
     );
     let strategy_slot = roots.publish(&[strategy as PyObjectRef]);
     let strategy = roots.get(strategy_slot) as *mut crate::celldict::ModuleDictStrategy;
-    // The strategy box is `malloc_fixedsize` and can move. The holder's
-    // `owner` field, traced through `DictStrategyRef`'s own type
-    // (`gctypelayout.py offsets_to_gc_pointers`), keeps the box alive and
-    // is the address `DictStrategyRef::deref` rebuilds the trait object
-    // from. The vtable is the one
-    // `DYN_IMPL_ModuleDictStrategy_canonical_dyn` published
-    // (`getfunctionptr` / `rclass.getvtable`).
-    let imp: &'static dyn DictStrategy =
-        unsafe { &*crate::celldict::DYN_IMPL_ModuleDictStrategy_canonical_dyn(strategy) };
-    debug_assert_eq!(
-        imp as *const dyn DictStrategy as *const u8 as usize,
-        strategy as usize
-    );
-    let strategy_ref = crate::gc_storage::gc_alloc_nursery_storage_box(
-        DictStrategyRef::new(StrategyKind::Module, imp, strategy as GCREF),
-        dict_strategy_ref_gc_type_id(),
-    );
-    let strategy_ref_slot = roots.publish(&[strategy_ref as PyObjectRef]);
     // `dictmultiobject.py` `W_DictMultiObject.allocate_and_init_instance`:
     // `storage = strategy.get_empty_storage()`.
-    let storage = unsafe { DictStrategy::get_empty_storage(&*strategy) };
+    let storage = unsafe { DictStrategyMethods::get_empty_storage(&*strategy) };
     let storage_slot = roots.publish(&[storage as PyObjectRef]);
     crate::lltype::malloc_typed_managed(W_ModuleDictObject {
         ob_header: PyObject {
@@ -2643,7 +2584,7 @@ pub fn w_module_dict_new() -> PyObjectRef {
             w_class: get_instantiate(&MODULE_DICT_TYPE),
         },
         dstorage: roots.get(storage_slot) as GCREF,
-        mstrategy: roots.get(strategy_ref_slot) as *mut DictStrategyRef,
+        mstrategy: roots.get(strategy_slot) as *mut DictStrategy,
         keys_version: 0,
         clear_gen: 0,
         mutate_mstrategy: crate::quasiimmut::NULL_MUTATE_WORD,
@@ -2807,7 +2748,7 @@ pub fn module_dict_locks_after_fork_child() {}
 #[inline]
 pub unsafe fn w_module_dict_is_object_strategy(obj: PyObjectRef) -> bool {
     let strategy = (*(obj as *const W_ModuleDictObject)).mstrategy;
-    !strategy.is_null() && (*strategy).kind == StrategyKind::Object
+    strategy_is(&*strategy, &object_dict_class::VTABLE)
 }
 
 /// Read-only view of ObjectDictStrategy's erased storage; returns `None`
@@ -2859,7 +2800,7 @@ pub unsafe fn w_module_dict_object_storage_mut_opt<'a>(
 }
 
 /// Concrete strategy payload for `ModuleDictStrategy.unerase`.  The erased
-/// dispatch holder is the live `mstrategy`; its traced `owner` carries the
+/// strategy instance is the live `mstrategy`; its GC type carries the
 /// per-module state (version and global caches) while that strategy is active.
 #[inline]
 pub unsafe fn w_module_dict_module_strategy_mut<'a>(
@@ -2867,8 +2808,7 @@ pub unsafe fn w_module_dict_module_strategy_mut<'a>(
 ) -> &'a mut crate::celldict::ModuleDictStrategy {
     let holder = &mut *(*(obj as *mut W_ModuleDictObject)).mstrategy;
     debug_assert_eq!(holder.strategy_kind(), StrategyKind::Module);
-    debug_assert!(!holder.owner.is_null());
-    &mut *(holder.owner as *mut crate::celldict::ModuleDictStrategy)
+    &mut *(holder as *mut DictStrategy as *mut crate::celldict::ModuleDictStrategy)
 }
 
 /// Concrete storage behind `ModuleDictStrategy.unerase(w_dict.dstorage)`.
@@ -3041,21 +2981,18 @@ pub unsafe fn is_module_dict(obj: PyObjectRef) -> bool {
 pub unsafe fn w_module_dict_get_strategy(
     obj: PyObjectRef,
 ) -> *mut crate::celldict::ModuleDictStrategy {
-    // Non-module `DictStrategyRef` singletons store `owner = null`, while
-    // `ModuleDictStrategy` stores its own pointer (`DictStrategyRef::new`).
-    // Reading `owner` directly avoids the redundant `kind == Object` guard.
     let strategy = (*(obj as *const W_ModuleDictObject)).mstrategy;
-    if strategy.is_null() {
+    if strategy.is_null() || strategy_is(&*strategy, &object_dict_class::VTABLE) {
         return std::ptr::null_mut();
     }
-    (*strategy).owner as *mut crate::celldict::ModuleDictStrategy
+    strategy as *mut crate::celldict::ModuleDictStrategy
 }
 
 /// [`w_module_dict_get_strategy`] for a caller that has not yet proven the
 /// layout — null for anything that is not a `W_ModuleDictObject`.
 ///
 /// `mstrategy` sits at the same offset as `W_DictObject`'s `dstrategy`. An
-/// unchecked read on a plain dict returns that dict's `DictStrategyRef`
+/// unchecked read on a plain dict returns that dict's `DictStrategy`
 /// pointer, which is never null, so a caller testing `.is_null()` to mean
 /// "not a module dict" would then treat a regular dict as a module dict.
 ///
@@ -3073,11 +3010,11 @@ pub unsafe fn w_module_dict_strategy_or_null(
 
 /// `interp_magic.py strategy` — concrete dict strategy class name.
 ///
-/// Module dictionaries currently retain their per-dict
-/// `ModuleDictStrategy` allocation after promotion, so consult the live
-/// storage mode before the trait object.  This reports the same strategy
-/// transition PyPy exposes while the remaining single-`dstorage` structural
-/// refactor is carried out.
+/// `W_DictMultiObject.get_strategy` exposes the current concrete instance.
+/// `ModuleDictStrategy.switch_to_object_strategy` replaces mstrategy
+/// with the cached ObjectDictStrategy instance while switching storage.
+/// Reading that live class reports the same transition through the
+/// interpreter's `strategy_kind` interface.
 ///
 /// # Safety
 /// `obj` must point to a live `W_DictObject` or `W_ModuleDictObject`.
@@ -3107,11 +3044,11 @@ pub unsafe fn w_dict_strategy_name(obj: PyObjectRef) -> &'static str {
 /// `getitem` for an exact `str` key, taken only where the probe cannot reach
 /// Python, and `default` when the key is absent.
 ///
-/// `UnicodeDictStrategy` stores `str` keys only, and its `getitem` sends an
-/// exact `str` straight to the probe, so every comparison it can make is
-/// builtin.  Every other strategy is refused: `ObjectDictStrategy` holds keys
-/// of any type and can reach a stored key's `__eq__`, and `MapDictStrategy`
-/// can materialise object storage before it looks anything up.
+/// `UnicodeDictStrategy` stores `str` keys only, and an exact `str` is its
+/// correct type, so every comparison the probe can make is builtin.  Every
+/// other strategy is refused: `ObjectDictStrategy` holds keys of any type and
+/// can reach a stored key's `__eq__`, and `MapDictStrategy` can materialise
+/// object storage before it looks anything up.
 ///
 /// The strategy is read here rather than by the caller because the two have to
 /// be one operation.  A separate check is a time-of-check window — a
@@ -3130,7 +3067,7 @@ pub unsafe fn w_dict_lookup_str_keyed(
         return None;
     }
     let dstrategy = (*(obj as *const W_DictObject)).dstrategy;
-    if !strategy_is(dstrategy, StrategyKind::Unicode) {
+    if !strategy_is(dstrategy, &unicode_dict_class::VTABLE) {
         return None;
     }
     Some(w_dict_getitem_unicode_strategy(obj, key).unwrap_or(default))
@@ -3417,9 +3354,13 @@ pub unsafe fn w_module_dict_walk_gc_cells(
         return;
     }
     let md = &mut *(obj as *mut W_ModuleDictObject);
-    if !md.dstorage.is_null() {
-        visitor(unsafe { &mut *(std::ptr::addr_of_mut!(md.dstorage) as *mut PyObjectRef) });
+    // `GCBase.trace` can see a zero-initialized allocation before its
+    // `W_DictMultiObject` strategy/storage pair has been installed. The
+    // collector traces any installed field through its own type metadata.
+    if md.mstrategy.is_null() || md.dstorage.is_null() {
+        return;
     }
+    visitor(unsafe { &mut *(std::ptr::addr_of_mut!(md.dstorage) as *mut PyObjectRef) });
     if w_module_dict_is_object_strategy(obj) {
         let object_storage = &mut *(md.dstorage as *mut ObjectDictStorage);
         visitor(unsafe { &mut *(object_storage.entries_slot() as *mut PyObjectRef) });
@@ -3711,7 +3652,8 @@ pub unsafe fn w_dict_is_empty_strategy(obj: PyObjectRef) -> bool {
         return false;
     }
     let dstrategy = (*(obj as *const W_DictObject)).dstrategy;
-    strategy_is(dstrategy, StrategyKind::Empty) || strategy_is(dstrategy, StrategyKind::EmptyKwargs)
+    strategy_is(dstrategy, &empty_dict_class::VTABLE)
+        || strategy_is(dstrategy, &empty_kwargs_dict_class::VTABLE)
 }
 
 /// `AbstractTypedStrategy.switch_to_object_strategy` completes or raises
@@ -3720,7 +3662,7 @@ pub unsafe fn w_dict_is_empty_strategy(obj: PyObjectRef) -> bool {
 /// returns so the conversion owner can fetch it.
 #[inline]
 unsafe fn switch_or_dict_key_error(
-    strategy: &'static dyn DictStrategy,
+    strategy: &'static DictStrategy,
     w_dict: PyObjectRef,
 ) -> Result<(), DictKeyError> {
     if strategy.switch_to_object_strategy(w_dict) {
@@ -3748,17 +3690,17 @@ pub unsafe fn w_dict_lookup_checked(
         return w_module_dict_lookup_inner_checked(obj, key);
     }
     let dstrategy = (*(obj as *const W_DictObject)).dstrategy;
-    let strategy = dstrategy.imp;
-    if strategy_is(dstrategy, StrategyKind::Empty)
-        || strategy_is(dstrategy, StrategyKind::EmptyKwargs)
+    let strategy = dstrategy;
+    if strategy_is(dstrategy, &empty_dict_class::VTABLE)
+        || strategy_is(dstrategy, &empty_kwargs_dict_class::VTABLE)
     {
         hash_key_checked(key)?;
         return Ok(None);
     }
-    if strategy_is(dstrategy, StrategyKind::Object) {
+    if strategy_is(dstrategy, &object_dict_class::VTABLE) {
         return w_dict_lookup_object_strategy_checked(obj, key);
     }
-    if strategy_is(dstrategy, StrategyKind::Bytes) {
+    if strategy_is(dstrategy, &bytes_dict_class::VTABLE) {
         if is_exact_bytes_key(key) {
             return Ok(w_dict_lookup_bytes_strategy(obj, key));
         }
@@ -3770,7 +3712,7 @@ pub unsafe fn w_dict_lookup_checked(
         let key = _dict_guard.root(1);
         return w_dict_lookup_object_strategy_checked(obj, key);
     }
-    if strategy_is(dstrategy, StrategyKind::Unicode) {
+    if strategy_is(dstrategy, &unicode_dict_class::VTABLE) {
         if crate::is_exact_type(key, &crate::STR_TYPE) {
             return Ok(w_dict_getitem_unicode_strategy(obj, key));
         }
@@ -3782,7 +3724,7 @@ pub unsafe fn w_dict_lookup_checked(
         let key = _dict_guard.root(1);
         return w_dict_lookup_object_strategy_checked(obj, key);
     }
-    if strategy_is(dstrategy, StrategyKind::Int) {
+    if strategy_is(dstrategy, &int_dict_class::VTABLE) {
         if crate::listobject::is_plain_int1(key) {
             return Ok(w_dict_lookup_int_strategy(obj, key));
         }
@@ -3794,7 +3736,7 @@ pub unsafe fn w_dict_lookup_checked(
         let key = _dict_guard.root(1);
         return w_dict_lookup_object_strategy_checked(obj, key);
     }
-    if strategy_is(dstrategy, StrategyKind::Identity) {
+    if strategy_is(dstrategy, &crate::identitydict::identity_dict_class::VTABLE) {
         if key_compares_by_identity(key) {
             return Ok(nullable_to_option(strategy.getitem(obj, key)));
         }
@@ -3803,7 +3745,7 @@ pub unsafe fn w_dict_lookup_checked(
         let key = _dict_guard.root(1);
         return w_dict_lookup_object_strategy_checked(obj, key);
     }
-    if strategy_is(dstrategy, StrategyKind::Kwargs) {
+    if strategy_is(dstrategy, &crate::kwargsdict::kwargs_dict_class::VTABLE) {
         if crate::is_exact_type(key, &crate::STR_TYPE) {
             return Ok(nullable_to_option(strategy.getitem(obj, key)));
         }
@@ -4317,7 +4259,7 @@ pub unsafe fn w_dict_store_absent_hashed_checked(
     lock_dict_refs!(_dict_guard, obj, key, value);
     if !is_module_dict(obj) {
         let dstrategy = (*(obj as *const W_DictObject)).dstrategy;
-        if strategy_is(dstrategy, StrategyKind::Object) {
+        if strategy_is(dstrategy, &object_dict_class::VTABLE) {
             crate::dict_eq_hook::begin_callback_free_probe();
             let dict = &mut *(obj as *mut W_DictObject);
             let entries = &mut *(dict.dstorage as *mut ObjectDictStorage);
@@ -4344,23 +4286,23 @@ unsafe fn w_dict_store_checked_inner(
         return w_module_dict_store_inner_checked(obj, key, value);
     }
     let dstrategy = (*(obj as *const W_DictObject)).dstrategy;
-    let strategy = dstrategy.imp;
-    if strategy_is(dstrategy, StrategyKind::Empty) {
+    let strategy = dstrategy;
+    if strategy_is(dstrategy, &empty_dict_class::VTABLE) {
         crate::with_roots!(obj, key, value => {
-            crate::dictmultiobject::EMPTY_DICT_STRATEGY.switch_to_correct_strategy(obj, key)
+            crate::dictmultiobject::EmptyDictStrategy::cached().switch_to_correct_strategy(obj, key)
         });
         return w_dict_store_checked_inner(obj, key, value, keyhash, hash_known);
     }
-    if strategy_is(dstrategy, StrategyKind::EmptyKwargs) {
+    if strategy_is(dstrategy, &empty_kwargs_dict_class::VTABLE) {
         crate::with_roots!(obj, key, value => {
-            crate::dictmultiobject::EMPTY_KWARGS_DICT_STRATEGY.switch_to_correct_strategy(obj, key)
+            crate::dictmultiobject::EmptyKwargsDictStrategy::cached().switch_to_correct_strategy(obj, key)
         });
         return w_dict_store_checked_inner(obj, key, value, keyhash, hash_known);
     }
-    if strategy_is(dstrategy, StrategyKind::Object) {
+    if strategy_is(dstrategy, &object_dict_class::VTABLE) {
         return w_dict_store_object_strategy_checked_inner(obj, key, value, keyhash, hash_known);
     }
-    if strategy_is(dstrategy, StrategyKind::Bytes) {
+    if strategy_is(dstrategy, &bytes_dict_class::VTABLE) {
         if is_exact_bytes_key(key) {
             if w_dict_store_bytes_strategy(obj, key, value) < 0 {
                 return Err(DictKeyError);
@@ -4370,13 +4312,13 @@ unsafe fn w_dict_store_checked_inner(
         crate::with_roots!(obj, key, value => switch_or_dict_key_error(strategy, obj))?;
         return w_dict_store_object_strategy_checked_inner(obj, key, value, keyhash, hash_known);
     }
-    if strategy_is(dstrategy, StrategyKind::Unicode) {
+    if strategy_is(dstrategy, &unicode_dict_class::VTABLE) {
         if !crate::is_exact_type(key, &crate::STR_TYPE) {
             crate::with_roots!(obj, key, value => switch_or_dict_key_error(strategy, obj))?;
         }
         return w_dict_store_object_strategy_checked_inner(obj, key, value, keyhash, hash_known);
     }
-    if strategy_is(dstrategy, StrategyKind::Int) {
+    if strategy_is(dstrategy, &int_dict_class::VTABLE) {
         if crate::listobject::is_plain_int1(key) {
             if w_dict_store_int_strategy(obj, key, value) < 0 {
                 return Err(DictKeyError);
@@ -4386,7 +4328,7 @@ unsafe fn w_dict_store_checked_inner(
         crate::with_roots!(obj, key, value => switch_or_dict_key_error(strategy, obj))?;
         return w_dict_store_object_strategy_checked_inner(obj, key, value, keyhash, hash_known);
     }
-    if strategy_is(dstrategy, StrategyKind::Identity) {
+    if strategy_is(dstrategy, &crate::identitydict::identity_dict_class::VTABLE) {
         if key_compares_by_identity(key) {
             strategy.setitem(obj, key, value);
             return Ok(());
@@ -4394,7 +4336,7 @@ unsafe fn w_dict_store_checked_inner(
         crate::with_roots!(obj, key, value => switch_or_dict_key_error(strategy, obj))?;
         return w_dict_store_object_strategy_checked_inner(obj, key, value, keyhash, hash_known);
     }
-    if strategy_is(dstrategy, StrategyKind::Kwargs) {
+    if strategy_is(dstrategy, &crate::kwargsdict::kwargs_dict_class::VTABLE) {
         if crate::is_exact_type(key, &crate::STR_TYPE) {
             strategy.setitem(obj, key, value);
             return Ok(());
@@ -4472,7 +4414,7 @@ pub unsafe fn w_dict_setdefault_checked(
         );
     }
     let dstrategy = (*(obj as *const W_DictObject)).dstrategy;
-    let strategy = dstrategy.imp;
+    let strategy = dstrategy;
     // `dictmultiobject.py EmptyDictStrategy.setdefault`:
     //   self.switch_to_correct_strategy(w_dict, w_key)
     //   w_dict.setitem(w_key, w_default)
@@ -4482,8 +4424,8 @@ pub unsafe fn w_dict_setdefault_checked(
     // empty-dict setitem rejecting unhashable).  Route through
     // `w_dict_store_checked` and propagate its `Result` directly:
     // `object_key_for_checked` peeks `rpyexc_occurred` after `hash_w`.
-    if strategy_is(dstrategy, StrategyKind::Empty) {
-        crate::dictmultiobject::EMPTY_DICT_STRATEGY.switch_to_correct_strategy(obj, key);
+    if strategy_is(dstrategy, &empty_dict_class::VTABLE) {
+        crate::dictmultiobject::EmptyDictStrategy::cached().switch_to_correct_strategy(obj, key);
         w_dict_store_checked(
             _dict_guard.root(0),
             _dict_guard.root(1),
@@ -4491,8 +4433,9 @@ pub unsafe fn w_dict_setdefault_checked(
         )?;
         return Ok(_dict_guard.root(2));
     }
-    if strategy_is(dstrategy, StrategyKind::EmptyKwargs) {
-        crate::dictmultiobject::EMPTY_KWARGS_DICT_STRATEGY.switch_to_correct_strategy(obj, key);
+    if strategy_is(dstrategy, &empty_kwargs_dict_class::VTABLE) {
+        crate::dictmultiobject::EmptyKwargsDictStrategy::cached()
+            .switch_to_correct_strategy(obj, key);
         w_dict_store_checked(
             _dict_guard.root(0),
             _dict_guard.root(1),
@@ -4500,10 +4443,10 @@ pub unsafe fn w_dict_setdefault_checked(
         )?;
         return Ok(_dict_guard.root(2));
     }
-    if strategy_is(dstrategy, StrategyKind::Object) {
+    if strategy_is(dstrategy, &object_dict_class::VTABLE) {
         return w_dict_object_setdefault_checked(obj, key, value);
     }
-    if strategy_is(dstrategy, StrategyKind::Kwargs) {
+    if strategy_is(dstrategy, &crate::kwargsdict::kwargs_dict_class::VTABLE) {
         // `kwargsdict.py KwargsDictStrategy.setdefault`: exact text
         // keys stay in the parallel arrays; every other key first switches
         // to ObjectDictStrategy and then calls `w_dict.setdefault` again.
@@ -4524,7 +4467,7 @@ pub unsafe fn w_dict_setdefault_checked(
     // `mapdict.py MapDictStrategy.setdefault`: a key the strategy does not
     // hold switches the dictionary to the object strategy and re-dispatches
     // to `w_dict.setdefault`, which hashes the key once.
-    if strategy_is(dstrategy, StrategyKind::Unicode) {
+    if strategy_is(dstrategy, &unicode_dict_class::VTABLE) {
         if !crate::is_exact_type(key, &crate::STR_TYPE) {
             switch_or_dict_key_error(strategy, obj)?;
             return w_dict_object_setdefault_checked(
@@ -4533,9 +4476,10 @@ pub unsafe fn w_dict_setdefault_checked(
                 _dict_guard.root(2),
             );
         }
-    } else if strategy_is(dstrategy, StrategyKind::Bytes) && !is_exact_bytes_key(key)
-        || strategy_is(dstrategy, StrategyKind::Int) && !crate::listobject::is_plain_int1(key)
-        || strategy_is(dstrategy, StrategyKind::Identity) && !key_compares_by_identity(key)
+    } else if strategy_is(dstrategy, &bytes_dict_class::VTABLE) && !is_exact_bytes_key(key)
+        || strategy_is(dstrategy, &int_dict_class::VTABLE) && !crate::listobject::is_plain_int1(key)
+        || strategy_is(dstrategy, &crate::identitydict::identity_dict_class::VTABLE)
+            && !key_compares_by_identity(key)
         || strategy.strategy_kind() == StrategyKind::Map
             && !crate::is_exact_type(key, &crate::STR_TYPE)
     {
@@ -4551,14 +4495,14 @@ pub unsafe fn w_dict_setdefault_checked(
     // (`rordereddict.py ll_dict_setdefault`, one `FLAG_STORE` probe).
     // Unicode storage is the object storage, whose setdefault helper is that
     // probe.
-    if strategy_is(dstrategy, StrategyKind::Unicode) {
+    if strategy_is(dstrategy, &unicode_dict_class::VTABLE) {
         return w_dict_object_setdefault_checked(obj, key, value);
     }
-    let typed = if strategy_is(dstrategy, StrategyKind::Bytes) {
+    let typed = if strategy_is(dstrategy, &bytes_dict_class::VTABLE) {
         Some(w_dict_setdefault_bytes_strategy(obj, key, value))
-    } else if strategy_is(dstrategy, StrategyKind::Int) {
+    } else if strategy_is(dstrategy, &int_dict_class::VTABLE) {
         Some(w_dict_setdefault_int_strategy(obj, key, value))
-    } else if strategy_is(dstrategy, StrategyKind::Identity) {
+    } else if strategy_is(dstrategy, &crate::identitydict::identity_dict_class::VTABLE) {
         Some(crate::identitydict::w_dict_setdefault_identity_strategy(
             obj, key, value,
         ))
@@ -4690,14 +4634,14 @@ unsafe fn w_dict_object_setdefault_checked(
 ///
 /// # Safety
 /// `key` must be a valid PyObjectRef.
-unsafe fn pop_switches_to_object_strategy(strategy: &DictStrategyRef, key: PyObjectRef) -> bool {
-    if strategy_is(strategy, StrategyKind::Bytes) {
+unsafe fn pop_switches_to_object_strategy(strategy: &DictStrategy, key: PyObjectRef) -> bool {
+    if strategy_is(strategy, &bytes_dict_class::VTABLE) {
         return !is_exact_bytes_key(key) && !_never_equal_to_string(key);
     }
-    if strategy_is(strategy, StrategyKind::Unicode) {
+    if strategy_is(strategy, &unicode_dict_class::VTABLE) {
         return !crate::is_exact_type(key, &crate::STR_TYPE) && !_never_equal_to_string(key);
     }
-    if strategy_is(strategy, StrategyKind::Int) {
+    if strategy_is(strategy, &int_dict_class::VTABLE) {
         return !crate::listobject::is_plain_int1(key) && !_never_equal_to_int(key);
     }
     false
@@ -4731,7 +4675,7 @@ pub unsafe fn w_dict_pop_checked(
         }
     } else {
         let mut dstrategy = (*(obj as *const W_DictObject)).dstrategy;
-        let mut strategy = dstrategy.imp;
+        let mut strategy = dstrategy;
         // `AbstractTypedStrategy.pop` (`dictmultiobject.py`): a key
         // of the wrong type that could still compare equal moves the
         // dictionary to the object strategy and pops there, and that pop is
@@ -4747,9 +4691,9 @@ pub unsafe fn w_dict_pop_checked(
             obj = crate::gc_roots::shadow_stack_get(obj_slot);
             key = crate::gc_roots::shadow_stack_get(obj_slot + 1);
             dstrategy = (*(obj as *const W_DictObject)).dstrategy;
-            strategy = dstrategy.imp;
+            strategy = dstrategy;
         }
-        if strategy_is(dstrategy, StrategyKind::Object) {
+        if strategy_is(dstrategy, &object_dict_class::VTABLE) {
             // `AbstractTypedStrategy.pop` (`dictmultiobject.py`) performs
             // one r_dict lookup followed by removal.  Run that probe
             // callback-free; a comparison the builtin ladder cannot settle
@@ -5213,7 +5157,7 @@ pub unsafe fn w_type_dict_getitem_bytes(obj: PyObjectRef, key: &[u8]) -> Option<
     }
     lock_dict_refs!(_dict_guard, obj);
     let dict = &*(obj as *const W_DictObject);
-    match dict.dstrategy.kind {
+    match dict.dstrategy.strategy_kind() {
         StrategyKind::Unicode | StrategyKind::Object => {
             type_dict_entries_get(w_dict_object_storage(obj), key)
         }
@@ -5329,7 +5273,7 @@ pub unsafe fn w_dict_getitem_str_checked_hashed_w(
 /// # Safety
 /// `obj` must point to a valid `W_DictObject`.  The sole caller is
 /// `ObjectDictStrategy::getitem_str`, which only fires when the
-/// receiver's `dstrategy` slot is `OBJECT_DICT_STRATEGY`; module
+/// receiver's `dstrategy` slot is `ObjectDictStrategy`; module
 /// dicts route through `ModuleDictStrategy::getitem_str` →
 /// `w_module_dict_getitem_str` instead.
 pub unsafe fn w_dict_getitem_str_object_strategy(
@@ -5393,7 +5337,7 @@ pub unsafe fn w_dict_getitem_str_object_strategy_hashed(
 ///
 /// # Safety
 /// `obj` must point to a valid `W_DictObject` whose `dstrategy` is
-/// `UNICODE_DICT_STRATEGY`.
+/// `UnicodeDictStrategy`.
 pub unsafe fn w_dict_getitem_str_unicode_strategy(
     obj: PyObjectRef,
     key: *mut Utf8Str,
@@ -5512,7 +5456,7 @@ pub unsafe fn w_dict_setitem_str_hashed(
 /// [`TypeDictLookupKey`], matching [`w_dict_getitem_str_unicode_strategy_hashed`].
 ///
 /// # Safety
-/// `obj` must point to a live `W_DictObject` on `UNICODE_DICT_STRATEGY`.
+/// `obj` must point to a live `W_DictObject` on `UnicodeDictStrategy`.
 pub unsafe fn w_dict_setitem_str_unicode_strategy_hashed(
     w_dict: PyObjectRef,
     key: *mut Utf8Str,
@@ -5781,7 +5725,7 @@ pub unsafe fn w_dict_delitem_wtf8_no_proxy(obj: PyObjectRef, key: &rustpython_wt
         return w_module_dict_delitem_str_internal(obj, key).is_some();
     }
     let dict = &mut *(obj as *mut W_DictObject);
-    // Detect via `strategy_kind()` on the holder (`DictStrategyRef.kind`).
+    // `DictStrategy` dispatch selects the concrete storage layout.
     use crate::dictmultiobject::StrategyKind;
     match dict.dstrategy.strategy_kind() {
         StrategyKind::Empty => return false,
@@ -5888,17 +5832,17 @@ pub unsafe fn w_dict_delitem_checked(
         return w_module_dict_delitem_inner_checked(obj, key);
     }
     let dstrategy = (*(obj as *const W_DictObject)).dstrategy;
-    let strategy = dstrategy.imp;
-    if strategy_is(dstrategy, StrategyKind::Empty)
-        || strategy_is(dstrategy, StrategyKind::EmptyKwargs)
+    let strategy = dstrategy;
+    if strategy_is(dstrategy, &empty_dict_class::VTABLE)
+        || strategy_is(dstrategy, &empty_kwargs_dict_class::VTABLE)
     {
         hash_key_checked(key)?;
         return Ok(false);
     }
-    if strategy_is(dstrategy, StrategyKind::Object) {
+    if strategy_is(dstrategy, &object_dict_class::VTABLE) {
         return w_dict_delitem_object_strategy_checked(obj, key);
     }
-    if strategy_is(dstrategy, StrategyKind::Bytes) {
+    if strategy_is(dstrategy, &bytes_dict_class::VTABLE) {
         if is_exact_bytes_key(key) {
             return Ok(w_dict_delitem_bytes_strategy(obj, key));
         }
@@ -5907,7 +5851,7 @@ pub unsafe fn w_dict_delitem_checked(
         let key = _dict_guard.root(1);
         return w_dict_delitem_object_strategy_checked(obj, key);
     }
-    if strategy_is(dstrategy, StrategyKind::Unicode) {
+    if strategy_is(dstrategy, &unicode_dict_class::VTABLE) {
         if crate::is_exact_type(key, &crate::STR_TYPE) {
             return w_dict_delitem_object_strategy_checked(obj, key);
         }
@@ -5916,7 +5860,7 @@ pub unsafe fn w_dict_delitem_checked(
         let key = _dict_guard.root(1);
         return w_dict_delitem_object_strategy_checked(obj, key);
     }
-    if strategy_is(dstrategy, StrategyKind::Int) {
+    if strategy_is(dstrategy, &int_dict_class::VTABLE) {
         if crate::listobject::is_plain_int1(key) {
             return Ok(w_dict_delitem_int_strategy(obj, key));
         }
@@ -5925,7 +5869,7 @@ pub unsafe fn w_dict_delitem_checked(
         let key = _dict_guard.root(1);
         return w_dict_delitem_object_strategy_checked(obj, key);
     }
-    if strategy_is(dstrategy, StrategyKind::Identity) {
+    if strategy_is(dstrategy, &crate::identitydict::identity_dict_class::VTABLE) {
         if key_compares_by_identity(key) {
             return Ok(strategy.delitem(obj, key));
         }
@@ -5934,7 +5878,7 @@ pub unsafe fn w_dict_delitem_checked(
         let key = _dict_guard.root(1);
         return w_dict_delitem_object_strategy_checked(obj, key);
     }
-    if strategy_is(dstrategy, StrategyKind::Kwargs) {
+    if strategy_is(dstrategy, &crate::kwargsdict::kwargs_dict_class::VTABLE) {
         switch_or_dict_key_error(strategy, obj)?;
         let obj = _dict_guard.root(0);
         let key = _dict_guard.root(1);
@@ -6014,7 +5958,7 @@ pub unsafe fn w_dict_delitem_if_value_is_checked(
     }
 
     let dstrategy = (*(obj as *const W_DictObject)).dstrategy;
-    let strategy = dstrategy.imp;
+    let strategy = dstrategy;
     if strategy.strategy_kind() != StrategyKind::Object {
         crate::with_roots!(obj, key, value => switch_or_dict_key_error(strategy, obj))?;
     }
@@ -6185,15 +6129,15 @@ pub unsafe fn w_dict_move_to_end_checked(
     }
 
     let dstrategy = (*(obj as *const W_DictObject)).dstrategy;
-    let strategy = dstrategy.imp;
+    let strategy = dstrategy;
     // `EmptyDictStrategy.move_to_end` (dictmultiobject.py) raises
     // `KeyError` for the requested key without hashing it: an unhashable key
     // reports `KeyError`, not the object strategy's unhashable `TypeError`, and
     // no user `__hash__` runs.  Dispatch through the empty strategy before
     // switching, matching `w_dict_delitem_checked`'s empty-strategy arm (which,
     // being `del`, does hash).
-    if strategy_is(dstrategy, StrategyKind::Empty)
-        || strategy_is(dstrategy, StrategyKind::EmptyKwargs)
+    if strategy_is(dstrategy, &empty_dict_class::VTABLE)
+        || strategy_is(dstrategy, &empty_kwargs_dict_class::VTABLE)
     {
         return Ok(false);
     }
@@ -6775,7 +6719,7 @@ pub unsafe fn w_dict_copy(obj: PyObjectRef) -> PyObjectRef {
 /// `ObjectDictStorage`.
 pub unsafe fn w_dict_copy_object_strategy(
     w_dict: PyObjectRef,
-    strategy: &'static DictStrategyRef,
+    strategy: &'static DictStrategy,
 ) -> PyObjectRef {
     let dict = &*(w_dict as *const W_DictObject);
     let storage = &mut *(dict.dstorage as *mut ObjectDictStorage);
@@ -6799,7 +6743,7 @@ pub unsafe fn w_dict_copy_object_strategy(
 ///
 /// # Safety
 /// `obj` must point to a valid `W_DictObject` on
-/// [`crate::dictmultiobject::INT_DICT_STRATEGY`]; `key` must be a
+/// [`crate::dictmultiobject::IntDictStrategy`]; `key` must be a
 /// plain `W_IntObject` (not bool).
 pub unsafe fn w_dict_store_int_strategy(
     obj: PyObjectRef,
@@ -6926,7 +6870,7 @@ pub unsafe fn w_dict_lookup_or_null_int_strategy(
 ///
 /// # Safety
 /// `obj` must point to a valid `W_DictObject` on
-/// [`crate::dictmultiobject::UNICODE_DICT_STRATEGY`].
+/// [`crate::dictmultiobject::UnicodeDictStrategy`].
 pub unsafe fn w_dict_index_of_unicode_strategy(
     obj: PyObjectRef,
     key: PyObjectRef,
@@ -7028,7 +6972,7 @@ pub unsafe fn w_dict_delitem_int_strategy(obj: PyObjectRef, key: PyObjectRef) ->
 ///
 /// # Safety
 /// `obj` must point to a valid `W_DictObject` on
-/// [`crate::dictmultiobject::INT_DICT_STRATEGY`].
+/// [`crate::dictmultiobject::IntDictStrategy`].
 #[inline]
 pub unsafe fn w_dict_length_int_strategy(obj: PyObjectRef) -> usize {
     majit_ir::icf_identity!(concat!(module_path!(), "::", "w_dict_length_int_strategy"));
@@ -7105,7 +7049,7 @@ pub unsafe fn w_dict_clear_int_strategy(obj: PyObjectRef) {
 /// (`AbstractTypedStrategy.switch_to_object_strategy`).
 ///
 /// # Safety
-/// `w_dict` must be a valid `W_DictObject` on `INT_DICT_STRATEGY`.
+/// `w_dict` must be a valid `W_DictObject` on `IntDictStrategy`.
 #[majit_macros::dont_look_inside]
 pub unsafe fn w_dict_switch_int_to_object_strategy(w_dict: PyObjectRef) -> bool {
     // Three separate hazards, one bracket.  The receiver moves, so the field
@@ -7189,7 +7133,7 @@ pub unsafe fn w_dict_switch_int_to_object_strategy(w_dict: PyObjectRef) -> bool 
 ///
 /// # Safety
 /// `obj` must point to a valid `W_DictObject` on
-/// [`crate::dictmultiobject::BYTES_DICT_STRATEGY`]; `key` must be a
+/// [`crate::dictmultiobject::BytesDictStrategy`]; `key` must be a
 /// `W_BytesObject`.
 pub unsafe fn w_dict_store_bytes_strategy(
     obj: PyObjectRef,
@@ -7355,7 +7299,7 @@ pub unsafe fn w_dict_clear_bytes_strategy(obj: PyObjectRef) {
 /// (`AbstractTypedStrategy.switch_to_object_strategy`).
 ///
 /// # Safety
-/// `w_dict` must be a valid `W_DictObject` on `BYTES_DICT_STRATEGY`.
+/// `w_dict` must be a valid `W_DictObject` on `BytesDictStrategy`.
 #[majit_macros::dont_look_inside]
 pub unsafe fn w_dict_switch_bytes_to_object_strategy(w_dict: PyObjectRef) -> bool {
     // Rooted exactly as [`w_dict_switch_int_to_object_strategy`] is, for the
@@ -8019,7 +7963,7 @@ pub struct W_BaseDictMultiIterObject {
     /// `BaseIteratorImplementation.__init__` `self.strategy = strategy`.
     /// Identity with `W_DictMultiObject.get_strategy` is the
     /// `_new_next` strategy-transition test.
-    pub strategy: &'static DictStrategyRef,
+    pub strategy: &'static DictStrategy,
 }
 
 pub const DICT_VIEW_ITER_W_DICT_OFFSET: usize =
@@ -8236,7 +8180,7 @@ pub unsafe fn w_dict_view_iterator_set_slot(obj: PyObjectRef, value: usize) {
 /// # Safety
 /// `obj` must point to a valid `W_BaseDictMultiIterObject`.
 #[inline]
-pub unsafe fn w_dict_view_iterator_get_strategy(obj: PyObjectRef) -> &'static DictStrategyRef {
+pub unsafe fn w_dict_view_iterator_get_strategy(obj: PyObjectRef) -> &'static DictStrategy {
     unsafe { (*(obj as *const W_BaseDictMultiIterObject)).strategy }
 }
 
@@ -8427,7 +8371,7 @@ pub unsafe fn w_dict_view_get_dict(obj: PyObjectRef) -> PyObjectRef {
 /// `crate::unicodeobject::w_str_from_storage` directly.
 /// Identifies a concrete `DictStrategy` impl.  Used by
 /// `dictmultiobject::strategy_is` to discriminate strategies. Each
-/// `*_DICT_STRATEGY` static is a distinct prebuilt instance.
+/// class has its own `space.fromcache(StrategyCls)` instance.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum StrategyKind {
     Empty,
@@ -8454,7 +8398,7 @@ pub enum StrategyKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DictPopError;
 
-pub trait DictStrategy {
+pub trait DictStrategyMethods {
     /// Discriminate strategies by concrete impl — see [`StrategyKind`].
     fn strategy_kind(&self) -> StrategyKind;
 
@@ -8861,7 +8805,7 @@ pub trait DictStrategy {
     /// `dictmultiobject.py AbstractTypedStrategy.switch_to_object_strategy`
     /// (plus `EmptyDictStrategy.switch_to_object_strategy`,
     /// `ObjectDictStrategy` no-op).  Polymorphic dispatch lets
-    /// callers that hold only `&dyn DictStrategy` (e.g. the storage
+    /// callers that hold only `&DictStrategy` (e.g. the storage
     /// back-mirror `*_no_proxy` helpers) demote typed storage to
     /// ObjectDictStrategy without inspecting strategy identity.
     ///
@@ -8959,244 +8903,6 @@ pub fn nullable_to_option(w: PyObjectRef) -> Option<PyObjectRef> {
     if w.is_null() { None } else { Some(w) }
 }
 
-/// The one-word strategy slot a dict stores, holding the trait object that
-/// does the dispatch.
-///
-/// PyPy's `dstrategy` is one instance pointer and the strategy's *type* lives
-/// in the instance header, which is what the JIT's `guard_class` reads when it
-/// inlines `self.get_strategy().getitem(...)`.  A Rust `&dyn` inverts that —
-/// the vtable rides in the reference — so a dict holding one directly has no
-/// field to guard.  Boxing the trait object in this `#[repr(C)]` holder
-/// restores both properties: the dict slot is a single pointer, and each
-/// strategy's holder is a distinct address.
-///
-/// It derefs to `dyn DictStrategy`, so `dict.dstrategy.getitem(..)` and every
-/// other call through the slot reads exactly as before.
-///
-/// The holder stands for the frozen strategy instance
-/// (`dictmultiobject.py DictStrategy` subclasses) and is replaced, never
-/// mutated, on a strategy switch (`dictmultiobject.py
-/// W_DictMultiObject.set_strategy`).
-///
-/// Process-wide holders are prebuilt GC objects
-/// (`space.fromcache(StrategyCls)` / `malloc_typed_immortal`), the same
-/// shape as [`crate::special::w_not_implemented`]. Module-dict holders
-/// are MiniMark boxes allocated with the same typeid. Every
-/// `DictStrategyRef` therefore has a header, so `protect_speculative_field`
-/// takes the ordinary declared/derived descr path.
-///
-/// `imp`'s data word is the strategy instance: this holder for a prebuilt
-/// strategy, or `owner` for a per-dict one.
-#[repr(C)]
-#[majit_macros::jit_immutable_fields("kind", "imp", "owner")]
-pub struct DictStrategyRef {
-    /// `DictStrategy` class identity as a stored field (`convert_const`
-    /// of a prebuilt).  Compared by [`strategy_is`] instead of a
-    /// vtable `strategy_kind` call, so the real path types a `getfield`.
-    pub kind: StrategyKind,
-    pub imp: &'static dyn crate::dictmultiobject::DictStrategy,
-    /// GC owner of a per-dict strategy instance.  Stateless
-    /// `space.fromcache(...)` holders leave this null; a module dict's holder
-    /// points at its `ModuleDictStrategy`, matching PyPy's `mstrategy` instance
-    /// while keeping the Rust trait object behind a one-word dict slot.
-    pub owner: GCREF,
-}
-
-/// MiniMark-allocated by `gc_alloc_storage_box` (module-dict holders) or
-/// `malloc_typed_immortal` (process-wide `space.fromcache` holders) with
-/// the tid from `dict_strategy_ref_gc_type_id`.
-impl crate::lltype::GcType for DictStrategyRef {
-    fn type_id() -> u32 {
-        dict_strategy_ref_gc_type_id()
-    }
-    const SIZE: usize = std::mem::size_of::<DictStrategyRef>();
-}
-
-/// The holders below wrap the stateless fromcache singletons, which are
-/// shared process-wide exactly as `space.fromcache(StrategyCls)` shares them
-/// upstream.  `DictStrategy` itself cannot carry a `Sync` bound —
-/// `ModuleDictStrategy`'s `GlobalCache` holds `*mut PyObject` — and a module
-/// dict never uses a holder anyway: its strategy lives behind
-/// `W_ModuleDictObject.mstrategy`.
-unsafe impl Sync for DictStrategyRef {}
-unsafe impl Send for DictStrategyRef {}
-
-impl std::ops::Deref for DictStrategyRef {
-    type Target = dyn crate::dictmultiobject::DictStrategy;
-
-    #[inline]
-    fn deref(&self) -> &Self::Target {
-        if self.owner.is_null() {
-            self.imp
-        } else {
-            // `owner` is the moving `ModuleDictStrategy` box. Rebuild the
-            // trait object from the forwarded GCREF so `imp`'s data word
-            // is not a stale nursery address (`malloc_fixedsize`).
-            unsafe {
-                &*crate::celldict::DYN_IMPL_ModuleDictStrategy_canonical_dyn(
-                    self.owner as *const crate::celldict::ModuleDictStrategy,
-                )
-            }
-        }
-    }
-}
-
-impl DictStrategyRef {
-    /// Holder whose `imp` vtable is the rustc vtable
-    /// [`crate::register_dyn_impl_vtable!`] published for this impl
-    /// (`CallControl.getfunctionptr` / `bytecode_for_address`).
-    #[inline]
-    pub fn new(
-        kind: StrategyKind,
-        imp: &'static dyn crate::dictmultiobject::DictStrategy,
-        owner: GCREF,
-    ) -> Self {
-        debug_assert!(
-            crate::lltype::is_registered_dyn_impl_vtable(
-                crate::lltype::fat_vtable_word(imp),
-                "DictStrategy",
-            ),
-            "DictStrategyRef vtable is not the registered rustc vtable (`getfunctionptr`)"
-        );
-        Self { kind, imp, owner }
-    }
-}
-
-/// `pypy/objspace/std/dictmultiobject.py+ ObjectDictStrategy`
-/// process-wide singleton.  PyPy's `space.fromcache(ObjectDictStrategy)`
-/// returns the same instance for every space, and `W_DictObject`'s
-/// `dstrategy` slot points at it; pyre's `ObjectDictStrategy` is a
-/// zero-sized type so a `&'static` reference suffices.  Use this
-/// constant whenever the line-by-line port calls
-/// `space.fromcache(ObjectDictStrategy)`.
-pub static OBJECT_DICT_STRATEGY: ObjectDictStrategy = ObjectDictStrategy;
-
-/// `pypy/objspace/std/dictmultiobject.py EmptyDictStrategy`
-/// singleton — same `space.fromcache` semantics as
-/// `OBJECT_DICT_STRATEGY`.
-pub static EMPTY_DICT_STRATEGY: EmptyDictStrategy = EmptyDictStrategy;
-
-/// `pypy/objspace/std/kwargsdict.py EmptyKwargsDictStrategy`
-/// singleton.  Subclass of `EmptyDictStrategy` that promotes
-/// directly to `KwargsDictStrategy` on the first unicode setitem,
-/// skipping the regular `UnicodeDictStrategy` step.  Selected by
-/// `dictmultiobject.py allocate_and_init_instance` when the
-/// `kwargs=True` flag is set — pyre's `w_dict_new_kwargs()`
-/// allocator wires this singleton in for function-call kwarg dicts.
-pub static EMPTY_KWARGS_DICT_STRATEGY: EmptyKwargsDictStrategy = EmptyKwargsDictStrategy;
-
-/// `pypy/objspace/std/dictmultiobject.py BytesDictStrategy`
-/// singleton.
-pub static BYTES_DICT_STRATEGY: BytesDictStrategy = BytesDictStrategy;
-
-/// `pypy/objspace/std/dictmultiobject.py UnicodeDictStrategy`
-/// singleton.
-pub static UNICODE_DICT_STRATEGY: UnicodeDictStrategy = UnicodeDictStrategy;
-
-/// `pypy/objspace/std/dictmultiobject.py IntDictStrategy`
-/// singleton.
-pub static INT_DICT_STRATEGY: IntDictStrategy = IntDictStrategy;
-
-/// The trait object a prebuilt holder stores: its data word is the holder
-/// itself, so the word the JIT reads as `imp`'s data is the prebuilt
-/// strategy instance (a GC object), as `space.fromcache(StrategyCls)` is.
-/// Every stateless strategy is zero-sized, so a reference to it is valid at
-/// the holder's address. The vtable word is copied from `strategy`, which
-/// must already have been coerced through that impl's `canonical_dyn`
-/// (`CallControl.getfunctionptr` / `rclass.getvtable`).
-///
-/// # Safety
-///
-/// `holder` must be the non-null, pointer-aligned address of a live immortal
-/// allocation (the prebuilt holder itself) that is never freed, since the
-/// returned reference is `'static`.
-pub unsafe fn prebuilt_strategy_imp(
-    strategy: &'static dyn DictStrategy,
-    holder: usize,
-) -> &'static dyn DictStrategy {
-    assert_ne!(holder, 0);
-    assert_eq!(
-        std::mem::size_of_val(strategy),
-        0,
-        "a prebuilt strategy is stateless"
-    );
-    assert_eq!(holder % std::mem::align_of::<usize>(), 0);
-    let vtable = crate::lltype::fat_vtable_word(strategy);
-    debug_assert!(
-        crate::lltype::is_registered_dyn_impl_vtable(vtable, "DictStrategy"),
-        "prebuilt DictStrategy vtable is not the registered rustc vtable (`getfunctionptr`)"
-    );
-    unsafe { &*crate::lltype::fat_ptr_from_parts::<dyn DictStrategy>(holder as *const (), vtable) }
-}
-
-/// Same-file `LOAD_GLOBAL` of the OnceLock plus `get_or_init`, matching
-/// [`crate::noneobject::w_none`]. The registered refs row is the GC object,
-/// not the lock. `get_or_init` lives in the accessor body so the translator
-/// folds it to `ConstRefAddr`.
-#[macro_export]
-macro_rules! define_prebuilt_dict_strategy_ref {
-    ($cell:ident, $accessor:ident, $kind:expr, $imp:expr, $canonical_dyn:path) => {
-        static $cell: ::std::sync::OnceLock<usize> = ::std::sync::OnceLock::new();
-        /// Process-wide `space.fromcache(StrategyCls)` holder. Prebuilt GC
-        /// object (`malloc_typed_immortal`), matching `w_not_implemented`.
-        /// The holder's `imp` data word is the holder itself; the vtable
-        /// word is `$canonical_dyn`'s rustc vtable (`getfunctionptr`).
-        #[inline]
-        pub fn $accessor() -> &'static $crate::dictmultiobject::DictStrategyRef {
-            let addr = *$cell.get_or_init(|| {
-                let imp: &'static dyn $crate::dictmultiobject::DictStrategy =
-                    unsafe { &*$canonical_dyn($imp) };
-                $crate::dictmultiobject::alloc_prebuilt_dict_strategy_ref($kind, imp) as *const _
-                    as usize
-            });
-            unsafe { &*(addr as *const $crate::dictmultiobject::DictStrategyRef) }
-        }
-    };
-}
-
-define_prebuilt_dict_strategy_ref!(
-    OBJECT_DICT_STRATEGY_REF,
-    object_dict_strategy_ref,
-    StrategyKind::Object,
-    &OBJECT_DICT_STRATEGY,
-    DYN_IMPL_ObjectDictStrategy_canonical_dyn
-);
-define_prebuilt_dict_strategy_ref!(
-    EMPTY_DICT_STRATEGY_REF,
-    empty_dict_strategy_ref,
-    StrategyKind::Empty,
-    &EMPTY_DICT_STRATEGY,
-    DYN_IMPL_EmptyDictStrategy_canonical_dyn
-);
-define_prebuilt_dict_strategy_ref!(
-    EMPTY_KWARGS_DICT_STRATEGY_REF,
-    empty_kwargs_dict_strategy_ref,
-    StrategyKind::EmptyKwargs,
-    &EMPTY_KWARGS_DICT_STRATEGY,
-    DYN_IMPL_EmptyKwargsDictStrategy_canonical_dyn
-);
-define_prebuilt_dict_strategy_ref!(
-    BYTES_DICT_STRATEGY_REF,
-    bytes_dict_strategy_ref,
-    StrategyKind::Bytes,
-    &BYTES_DICT_STRATEGY,
-    DYN_IMPL_BytesDictStrategy_canonical_dyn
-);
-define_prebuilt_dict_strategy_ref!(
-    UNICODE_DICT_STRATEGY_REF,
-    unicode_dict_strategy_ref,
-    StrategyKind::Unicode,
-    &UNICODE_DICT_STRATEGY,
-    DYN_IMPL_UnicodeDictStrategy_canonical_dyn
-);
-define_prebuilt_dict_strategy_ref!(
-    INT_DICT_STRATEGY_REF,
-    int_dict_strategy_ref,
-    StrategyKind::Int,
-    &INT_DICT_STRATEGY,
-    DYN_IMPL_IntDictStrategy_canonical_dyn
-);
-
 /// `dictmultiobject.py EmptyDictStrategy`.
 ///
 /// ```python
@@ -9232,7 +8938,22 @@ define_prebuilt_dict_strategy_ref!(
 /// the `compares_by_identity` MRO walker (Slice D5) routed through
 /// `dict_eq_hook::try_compares_by_identity`; everything else falls
 /// into the Object fallback.
-pub struct EmptyDictStrategy;
+#[repr(C)]
+pub struct EmptyDictStrategy {
+    pub base: DictStrategy,
+}
+impl From<DictStrategy> for EmptyDictStrategy {
+    fn from(base: DictStrategy) -> Self {
+        Self { base }
+    }
+}
+crate::dict_strategy_class!(empty_dict_class, EmptyDictStrategy);
+crate::define_prebuilt_dict_strategy!(
+    EMPTY_DICT_STRATEGY_REF,
+    empty_dict_strategy_ref,
+    EmptyDictStrategy,
+    empty_dict_class
+);
 
 /// `w_dict.dstorage = strategy.erase(storage)` / `w_dict.set_strategy`:
 /// one `setfield_gc` pair. The GC transform records the old-to-young
@@ -9240,7 +8961,7 @@ pub struct EmptyDictStrategy;
 pub(crate) unsafe fn install_dict_storage(
     w_dict: PyObjectRef,
     storage: GCREF,
-    strategy: &'static DictStrategyRef,
+    strategy: &'static DictStrategy,
 ) {
     let dict = &mut *(w_dict as *mut crate::dictmultiobject::W_DictObject);
     dict.dstorage = storage;
@@ -9253,7 +8974,7 @@ pub(crate) unsafe fn install_dict_storage(
 /// RPython's `w_dict.dstorage = strategy.erase(storage)` is a `setfield_gc`:
 /// the GC transform roots and reloads `w_dict` across the storage allocation,
 /// then records the old-to-young edge.  Do the same explicitly here.
-unsafe fn install_empty_strategy(w_dict: PyObjectRef, strategy: &'static DictStrategyRef) {
+unsafe fn install_empty_strategy(w_dict: PyObjectRef, strategy: &'static DictStrategy) {
     let _roots = crate::gc_roots::push_roots();
     let dict_slot = crate::gc_roots::shadow_stack_len();
     let _ = crate::gc_roots::pin_root(w_dict);
@@ -9383,18 +9104,28 @@ impl EmptyDictStrategy {
 /// separate struct whose `setitem` / `setitem_str` route the
 /// unicode-key branch into `KwargsDictStrategy` instead of
 /// `UnicodeDictStrategy`.  Non-unicode key branches and every
-/// other DictStrategy hook delegate to `EMPTY_DICT_STRATEGY`
+/// other DictStrategy hook delegate to `EmptyDictStrategy`
 /// because PyPy's subclass inherits those methods unchanged.
-pub struct EmptyKwargsDictStrategy;
+#[repr(C)]
+pub struct EmptyKwargsDictStrategy {
+    pub base: EmptyDictStrategy,
+}
+crate::dict_strategy_class!(empty_kwargs_dict_class, EmptyKwargsDictStrategy);
+crate::define_prebuilt_dict_strategy!(
+    EMPTY_KWARGS_DICT_STRATEGY_REF,
+    empty_kwargs_dict_strategy_ref,
+    EmptyKwargsDictStrategy,
+    empty_kwargs_dict_class
+);
 
 impl EmptyKwargsDictStrategy {
     /// `kwargsdict.py switch_to_unicode_strategy` — the
     /// subclass override; promotes the W_DictObject straight to
-    /// `KWARGS_DICT_STRATEGY` instead of `UNICODE_DICT_STRATEGY`.
+    /// `KwargsDictStrategy` instead of `UnicodeDictStrategy`.
     ///
     /// # Safety
     /// `w_dict` must be a W_DictObject whose strategy is
-    /// `EMPTY_KWARGS_DICT_STRATEGY`.
+    /// `EmptyKwargsDictStrategy`.
     unsafe fn switch_to_kwargs_strategy(&self, w_dict: PyObjectRef) {
         install_empty_strategy(w_dict, crate::kwargsdict::kwargs_dict_strategy_ref());
     }
@@ -9411,7 +9142,7 @@ impl EmptyKwargsDictStrategy {
         w_key: PyObjectRef,
     ) {
         if is_exact_bytes_key(w_key) {
-            EMPTY_DICT_STRATEGY.switch_to_bytes_strategy(w_dict);
+            crate::dictmultiobject::EmptyDictStrategy::cached().switch_to_bytes_strategy(w_dict);
             return;
         }
         if crate::is_exact_type(w_key, &crate::STR_TYPE) {
@@ -9419,11 +9150,11 @@ impl EmptyKwargsDictStrategy {
             return;
         }
         if crate::listobject::is_plain_int1(w_key) {
-            EMPTY_DICT_STRATEGY.switch_to_int_strategy(w_dict);
+            crate::dictmultiobject::EmptyDictStrategy::cached().switch_to_int_strategy(w_dict);
             return;
         }
         if key_compares_by_identity(w_key) {
-            EMPTY_DICT_STRATEGY.switch_to_identity_strategy(w_dict);
+            crate::dictmultiobject::EmptyDictStrategy::cached().switch_to_identity_strategy(w_dict);
             return;
         }
         // `kwargsdict.py EmptyKwargsDictStrategy` inherits the parent's
@@ -9431,24 +9162,19 @@ impl EmptyKwargsDictStrategy {
         // which allocates ObjectDictStrategy's empty Vec. Routing
         // through the parent avoids leaving `w_dict_new_kwargs`'s
         // null `dstorage` in place when the first key isn't unicode.
-        EMPTY_DICT_STRATEGY.switch_to_object_strategy(w_dict);
+        crate::dictmultiobject::EmptyDictStrategy::cached().switch_to_object_strategy(w_dict);
     }
 }
 
-crate::register_dyn_impl_vtable!(
-    DYN_IMPL_EmptyKwargsDictStrategy,
-    EmptyKwargsDictStrategy,
-    DictStrategy
-);
 #[majit_macros::icf_distinct_methods]
-impl DictStrategy for EmptyKwargsDictStrategy {
+impl DictStrategyMethods for EmptyKwargsDictStrategy {
     fn strategy_kind(&self) -> StrategyKind {
         StrategyKind::EmptyKwargs
     }
 
     /// `kwargsdict.py` inherits `EmptyDictStrategy.get_empty_storage`.
     fn get_empty_storage(&self) -> GCREF {
-        EMPTY_DICT_STRATEGY.get_empty_storage()
+        crate::dictmultiobject::EmptyDictStrategy::cached().get_empty_storage()
     }
 
     /// An empty kwargs dict has the `erased(None)` null `dstorage` from
@@ -9463,13 +9189,13 @@ impl DictStrategy for EmptyKwargsDictStrategy {
     }
 
     unsafe fn getitem(&self, w_dict: PyObjectRef, w_key: PyObjectRef) -> PyObjectRef {
-        EMPTY_DICT_STRATEGY.getitem(w_dict, w_key)
+        crate::dictmultiobject::EmptyDictStrategy::cached().getitem(w_dict, w_key)
     }
 
     /// `kwargsdict.py EmptyKwargsDictStrategy` inherits
     /// `EmptyDictStrategy.getitem_str` (`return None`).
     unsafe fn getitem_str(&self, w_dict: PyObjectRef, key: *mut Utf8Str) -> PyObjectRef {
-        EMPTY_DICT_STRATEGY.getitem_str(w_dict, key)
+        crate::dictmultiobject::EmptyDictStrategy::cached().getitem_str(w_dict, key)
     }
 
     unsafe fn setitem(
@@ -9505,48 +9231,56 @@ impl DictStrategy for EmptyKwargsDictStrategy {
     }
 
     unsafe fn delitem(&self, w_dict: PyObjectRef, w_key: PyObjectRef) -> bool {
-        EMPTY_DICT_STRATEGY.delitem(w_dict, w_key)
+        crate::dictmultiobject::EmptyDictStrategy::cached().delitem(w_dict, w_key)
     }
 
     unsafe fn length(&self, w_dict: PyObjectRef) -> usize {
-        EMPTY_DICT_STRATEGY.length(w_dict)
+        crate::dictmultiobject::EmptyDictStrategy::cached().length(w_dict)
     }
 
     unsafe fn w_keys(&self, w_dict: PyObjectRef) -> Vec<PyObjectRef> {
-        EMPTY_DICT_STRATEGY.w_keys(w_dict)
+        crate::dictmultiobject::EmptyDictStrategy::cached().w_keys(w_dict)
     }
 
     unsafe fn values(&self, w_dict: PyObjectRef) -> Vec<PyObjectRef> {
-        EMPTY_DICT_STRATEGY.values(w_dict)
+        crate::dictmultiobject::EmptyDictStrategy::cached().values(w_dict)
     }
 
     unsafe fn items(&self, w_dict: PyObjectRef) -> Vec<(PyObjectRef, PyObjectRef)> {
-        EMPTY_DICT_STRATEGY.items(w_dict)
+        crate::dictmultiobject::EmptyDictStrategy::cached().items(w_dict)
+    }
+
+    unsafe fn nth_key(&self, w_dict: PyObjectRef, index: usize) -> PyObjectRef {
+        crate::dictmultiobject::EmptyDictStrategy::cached().nth_key(w_dict, index)
+    }
+
+    unsafe fn nth_value(&self, w_dict: PyObjectRef, index: usize) -> PyObjectRef {
+        crate::dictmultiobject::EmptyDictStrategy::cached().nth_value(w_dict, index)
     }
 
     unsafe fn clear(&self, w_dict: PyObjectRef) {
-        EMPTY_DICT_STRATEGY.clear(w_dict);
+        crate::dictmultiobject::EmptyDictStrategy::cached().clear(w_dict);
     }
 
     unsafe fn popitem(&self, w_dict: PyObjectRef) -> Option<(PyObjectRef, PyObjectRef)> {
-        EMPTY_DICT_STRATEGY.popitem(w_dict)
+        crate::dictmultiobject::EmptyDictStrategy::cached().popitem(w_dict)
     }
 
     unsafe fn view_as_kwargs(
         &self,
         w_dict: PyObjectRef,
     ) -> (Option<Vec<PyObjectRef>>, Option<Vec<PyObjectRef>>) {
-        EMPTY_DICT_STRATEGY.view_as_kwargs(w_dict)
+        crate::dictmultiobject::EmptyDictStrategy::cached().view_as_kwargs(w_dict)
     }
 
     /// `kwargsdict.py EmptyKwargsDictStrategy` inherits the parent's
     /// `switch_to_object_strategy` (`dictmultiobject.py`).
-    /// Delegate to `EMPTY_DICT_STRATEGY` so the null `dstorage` from
+    /// Delegate to `EmptyDictStrategy` so the null `dstorage` from
     /// `w_dict_new_kwargs` is replaced by ObjectDictStrategy's empty
     /// Vec — without this, the typed parent's relabel-only default
     /// would leave the null pointer in place.
     unsafe fn switch_to_object_strategy(&self, w_dict: PyObjectRef) -> bool {
-        EMPTY_DICT_STRATEGY.switch_to_object_strategy(w_dict)
+        crate::dictmultiobject::EmptyDictStrategy::cached().switch_to_object_strategy(w_dict)
     }
 
     /// `kwargsdict.py EmptyKwargsDictStrategy` inherits empty-dict behavior: copying an
@@ -9560,9 +9294,8 @@ impl DictStrategy for EmptyKwargsDictStrategy {
     }
 }
 
-crate::register_dyn_impl_vtable!(DYN_IMPL_EmptyDictStrategy, EmptyDictStrategy, DictStrategy);
 #[majit_macros::icf_distinct_methods]
-impl DictStrategy for EmptyDictStrategy {
+impl DictStrategyMethods for EmptyDictStrategy {
     fn strategy_kind(&self) -> StrategyKind {
         StrategyKind::Empty
     }
@@ -9587,7 +9320,7 @@ impl DictStrategy for EmptyDictStrategy {
     /// — `storage = strategy.get_empty_storage(); w_dict.set_strategy(strategy);
     /// w_dict.dstorage = storage`.  Allocates a fresh Object-shape box
     /// so subclasses whose `dstorage` is null (`w_dict_new_kwargs`)
-    /// don't end up with an OBJECT_DICT_STRATEGY label over a null
+    /// don't end up with an ObjectDictStrategy label over a null
     /// pointer.  The field overwrite is a `setfield_gc`.
     unsafe fn switch_to_object_strategy(&self, w_dict: PyObjectRef) -> bool {
         install_empty_strategy(w_dict, object_dict_strategy_ref());
@@ -9715,6 +9448,16 @@ impl DictStrategy for EmptyDictStrategy {
         Vec::new()
     }
 
+    /// `dictmultiobject.py EmptyDictStrategy.getiterkeys` is `iter([])`.
+    unsafe fn nth_key(&self, _w_dict: PyObjectRef, _index: usize) -> PyObjectRef {
+        PY_NULL
+    }
+
+    /// `dictmultiobject.py EmptyDictStrategy.getitervalues` is `iter([])`.
+    unsafe fn nth_value(&self, _w_dict: PyObjectRef, _index: usize) -> PyObjectRef {
+        PY_NULL
+    }
+
     unsafe fn clear(&self, _w_dict: PyObjectRef) {
         // Already empty; no-op.
     }
@@ -9779,15 +9522,20 @@ impl DictStrategy for EmptyDictStrategy {
 /// migration; methods route through pyre's existing
 /// `Vec<(PyObjectRef, PyObjectRef)>` so the strategy can be
 /// switched on without disturbing call sites.
-pub struct ObjectDictStrategy;
-
-crate::register_dyn_impl_vtable!(
-    DYN_IMPL_ObjectDictStrategy,
+#[repr(C)]
+pub struct ObjectDictStrategy {
+    pub base: DictStrategy,
+}
+crate::dict_strategy_class!(object_dict_class, ObjectDictStrategy);
+crate::define_prebuilt_dict_strategy!(
+    OBJECT_DICT_STRATEGY_REF,
+    object_dict_strategy_ref,
     ObjectDictStrategy,
-    DictStrategy
+    object_dict_class
 );
+
 #[majit_macros::icf_distinct_methods]
-impl DictStrategy for ObjectDictStrategy {
+impl DictStrategyMethods for ObjectDictStrategy {
     fn strategy_kind(&self) -> StrategyKind {
         StrategyKind::Object
     }
@@ -9982,11 +9730,20 @@ impl DictStrategy for ObjectDictStrategy {
 /// W_BytesObject keys; mixed keys force `switch_to_object_strategy`
 /// per `dictmultiobject.py`.  Native `RDict<BytesKey, PyObjectRef>`
 /// backing — `unerase` is the block, `wrap` shares it.
-pub struct BytesDictStrategy;
+#[repr(C)]
+pub struct BytesDictStrategy {
+    pub base: DictStrategy,
+}
+crate::dict_strategy_class!(bytes_dict_class, BytesDictStrategy);
+crate::define_prebuilt_dict_strategy!(
+    BYTES_DICT_STRATEGY_REF,
+    bytes_dict_strategy_ref,
+    BytesDictStrategy,
+    bytes_dict_class
+);
 
-crate::register_dyn_impl_vtable!(DYN_IMPL_BytesDictStrategy, BytesDictStrategy, DictStrategy);
 #[majit_macros::icf_distinct_methods]
-impl DictStrategy for BytesDictStrategy {
+impl DictStrategyMethods for BytesDictStrategy {
     fn strategy_kind(&self) -> StrategyKind {
         StrategyKind::Bytes
     }
@@ -10244,15 +10001,20 @@ impl DictStrategy for BytesDictStrategy {
 /// W_UnicodeObject keys directly — the unified Vec layout is
 /// structurally identical, no native typed migration needed for
 /// parity.
-pub struct UnicodeDictStrategy;
-
-crate::register_dyn_impl_vtable!(
-    DYN_IMPL_UnicodeDictStrategy,
+#[repr(C)]
+pub struct UnicodeDictStrategy {
+    pub base: DictStrategy,
+}
+crate::dict_strategy_class!(unicode_dict_class, UnicodeDictStrategy);
+crate::define_prebuilt_dict_strategy!(
+    UNICODE_DICT_STRATEGY_REF,
+    unicode_dict_strategy_ref,
     UnicodeDictStrategy,
-    DictStrategy
+    unicode_dict_class
 );
+
 #[majit_macros::icf_distinct_methods]
-impl DictStrategy for UnicodeDictStrategy {
+impl DictStrategyMethods for UnicodeDictStrategy {
     fn strategy_kind(&self) -> StrategyKind {
         StrategyKind::Unicode
     }
@@ -10475,7 +10237,17 @@ impl DictStrategy for UnicodeDictStrategy {
 /// `Vec<(i64, PyObjectRef)>` backing (Slice D3) per
 /// `dictmultiobject.py`; `wrap = newint`, `unwrap =
 /// plain_int_w`.
-pub struct IntDictStrategy;
+#[repr(C)]
+pub struct IntDictStrategy {
+    pub base: DictStrategy,
+}
+crate::dict_strategy_class!(int_dict_class, IntDictStrategy);
+crate::define_prebuilt_dict_strategy!(
+    INT_DICT_STRATEGY_REF,
+    int_dict_strategy_ref,
+    IntDictStrategy,
+    int_dict_class
+);
 
 impl IntDictStrategy {
     /// `dictmultiobject.py IntDictStrategy.is_correct_type`
@@ -10493,9 +10265,8 @@ impl IntDictStrategy {
     }
 }
 
-crate::register_dyn_impl_vtable!(DYN_IMPL_IntDictStrategy, IntDictStrategy, DictStrategy);
 #[majit_macros::icf_distinct_methods]
-impl DictStrategy for IntDictStrategy {
+impl DictStrategyMethods for IntDictStrategy {
     fn strategy_kind(&self) -> StrategyKind {
         StrategyKind::Int
     }
@@ -10806,11 +10577,11 @@ mod tests {
         let _hooks = install_test_hash_hook();
         let d = w_dict_new_with(
             object_dict_strategy_ref(),
-            OBJECT_DICT_STRATEGY.get_empty_storage(),
+            crate::dictmultiobject::ObjectDictStrategy::cached().get_empty_storage(),
         );
         unsafe {
             w_dict_setitem_str(d, "abc", w_int_new(42));
-            let strat: &dyn DictStrategy = w_dict_get_strategy(d);
+            let strat: &DictStrategy = w_dict_get_strategy(d);
             let hit = strat.getitem_str(d, crate::unicodeobject::prebuilt_str_storage("abc"));
             assert_eq!(w_int_get_value(hit), 42);
             assert_eq!(
@@ -10831,7 +10602,7 @@ mod tests {
         let _hooks = install_test_hash_hook();
         let d = w_dict_new_with(
             object_dict_strategy_ref(),
-            OBJECT_DICT_STRATEGY.get_empty_storage(),
+            crate::dictmultiobject::ObjectDictStrategy::cached().get_empty_storage(),
         );
         unsafe {
             w_dict_setitem_str(d, "abc", w_int_new(42));
@@ -11024,6 +10795,54 @@ mod tests {
             let key2 = crate::unicodeobject::w_str_from_wtf8(buf2);
             assert_eq!(w_int_get_value(w_dict_lookup(dict, key2).unwrap()), 1);
             assert_eq!(w_dict_strategy_name(dict), "UnicodeDictStrategy");
+        }
+    }
+
+    /// `w_dict_lookup_str_keyed` answers for `UnicodeDictStrategy` alone, from
+    /// the typed storage, and hands back `default` on a miss.
+    #[test]
+    fn lookup_str_keyed_probes_the_unicode_storage() {
+        let hooks = install_test_hash_hook();
+        unsafe {
+            hooks.set_eq_w(Some(counting_eq_never));
+            let dict = w_dict_new();
+            let surrogate = crate::w_str_from_wtf8_managed(rustpython_wtf8::Wtf8Buf::from(
+                rustpython_wtf8::CodePoint::from(0xd800_u16),
+            ));
+            w_dict_setitem_str(dict, "d", w_int_new(200));
+            w_dict_store(dict, surrogate, w_int_new(300));
+            assert_eq!(w_dict_strategy_name(dict), "UnicodeDictStrategy");
+            GETITEM_STR_EQ_HOOK_CALLS.with(|c| c.set(0));
+
+            let default = w_int_new(1);
+            let hit = w_dict_lookup_str_keyed(dict, w_str_new("d"), default).unwrap();
+            assert_eq!(w_int_get_value(hit), 200);
+            let equal_surrogate = crate::w_str_from_wtf8_managed(rustpython_wtf8::Wtf8Buf::from(
+                rustpython_wtf8::CodePoint::from(0xd800_u16),
+            ));
+            let hit = w_dict_lookup_str_keyed(dict, equal_surrogate, default).unwrap();
+            assert_eq!(w_int_get_value(hit), 300);
+
+            let missing = w_str_new("missing");
+            assert_eq!(
+                w_dict_lookup_str_keyed(dict, missing, default),
+                Some(default)
+            );
+            assert_eq!(
+                w_dict_lookup_str_keyed(dict, missing, PY_NULL),
+                Some(PY_NULL)
+            );
+            assert_eq!(GETITEM_STR_EQ_HOOK_CALLS.with(std::cell::Cell::get), 0);
+            hooks.set_eq_w(None);
+
+            // Every other strategy is refused.
+            assert_eq!(
+                w_dict_lookup_str_keyed(w_dict_new(), missing, default),
+                None
+            );
+            w_dict_store(dict, w_int_new(7), w_int_new(2));
+            assert_eq!(w_dict_strategy_name(dict), "ObjectDictStrategy");
+            assert_eq!(w_dict_lookup_str_keyed(dict, missing, default), None);
         }
     }
 
@@ -11613,7 +11432,7 @@ mod tests {
             assert_ne!(raw.dstorage, module_storage);
             assert!(std::ptr::eq(
                 raw.mstrategy,
-                object_dict_strategy_ref() as *const DictStrategyRef as *mut DictStrategyRef,
+                object_dict_strategy_ref() as *const DictStrategy as *mut DictStrategy,
             ));
             assert_eq!(
                 w_int_get_value(w_dict_getitem_str(md, "alpha").unwrap()),
@@ -11645,37 +11464,48 @@ mod tests {
     }
 
     #[test]
-    fn strategy_holder_kind_matches_the_singleton() {
-        assert_eq!(object_dict_strategy_ref().kind, StrategyKind::Object);
-        assert_eq!(empty_dict_strategy_ref().kind, StrategyKind::Empty);
+    fn strategy_class_matches_the_singleton() {
         assert_eq!(
-            empty_kwargs_dict_strategy_ref().kind,
+            object_dict_strategy_ref().strategy_kind(),
+            StrategyKind::Object
+        );
+        assert_eq!(
+            empty_dict_strategy_ref().strategy_kind(),
+            StrategyKind::Empty
+        );
+        assert_eq!(
+            empty_kwargs_dict_strategy_ref().strategy_kind(),
             StrategyKind::EmptyKwargs
         );
-        assert_eq!(bytes_dict_strategy_ref().kind, StrategyKind::Bytes);
-        assert_eq!(unicode_dict_strategy_ref().kind, StrategyKind::Unicode);
-        assert_eq!(int_dict_strategy_ref().kind, StrategyKind::Int);
         assert_eq!(
-            crate::identitydict::identity_dict_strategy_ref().kind,
+            bytes_dict_strategy_ref().strategy_kind(),
+            StrategyKind::Bytes
+        );
+        assert_eq!(
+            unicode_dict_strategy_ref().strategy_kind(),
+            StrategyKind::Unicode
+        );
+        assert_eq!(int_dict_strategy_ref().strategy_kind(), StrategyKind::Int);
+        assert_eq!(
+            crate::identitydict::identity_dict_strategy_ref().strategy_kind(),
             StrategyKind::Identity
         );
         assert_eq!(
-            crate::kwargsdict::kwargs_dict_strategy_ref().kind,
+            crate::kwargsdict::kwargs_dict_strategy_ref().strategy_kind(),
             StrategyKind::Kwargs
         );
         assert!(strategy_is(
             object_dict_strategy_ref(),
-            StrategyKind::Object
+            &object_dict_class::VTABLE
         ));
         assert!(!strategy_is(
             object_dict_strategy_ref(),
-            StrategyKind::Empty
+            &empty_dict_class::VTABLE
         ));
     }
 
     #[test]
-    fn process_wide_strategy_holders_are_header_bearing_prebuilt_objects() {
-        let tid = dict_strategy_ref_gc_type_id();
+    fn process_wide_strategy_instances_have_immortal_headers() {
         let holders = [
             object_dict_strategy_ref() as *const _ as usize,
             empty_dict_strategy_ref() as *const _ as usize,
@@ -11689,7 +11519,14 @@ mod tests {
         for addr in holders {
             unsafe {
                 let hdr = majit_gc::header::header_of(addr);
-                assert_eq!((*hdr).type_id(), tid);
+                let strategy = &*(addr as *const DictStrategy);
+                let tid = ((*strategy.typeptr).gc_type_id)();
+                let expected = if tid == crate::lltype::TypeIdCell::UNASSIGNED {
+                    0
+                } else {
+                    tid
+                };
+                assert_eq!((*hdr).type_id(), expected);
                 assert!((*hdr).has_flag(majit_gc::GcFlags::GCFLAG_NO_HEAP_PTRS));
             }
         }
@@ -11700,60 +11537,29 @@ mod tests {
     }
 
     #[test]
-    fn prebuilt_dict_strategy_holders_carry_immortal_gc_header() {
-        assert_eq!(dict_strategy_ref_gc_type_id(), 0);
-        let holder: &'static DictStrategyRef = unsafe {
-            &*majit_gc::header::alloc_with_gc_header_immortal(
-                DictStrategyRef::new(
-                    StrategyKind::Object,
-                    &*DYN_IMPL_ObjectDictStrategy_canonical_dyn(&OBJECT_DICT_STRATEGY),
-                    std::ptr::null_mut(),
-                ),
-                dict_strategy_ref_gc_type_id(),
-            )
-        };
-        const T: u32 = 7;
-        stamp_prebuilt_dict_strategy_ref(holder, T);
+    fn module_dict_gc_walk_tolerates_uninstalled_strategy_and_storage() {
+        let mut dict: W_ModuleDictObject = unsafe { std::mem::zeroed() };
+        dict.ob_header.ob_type = &MODULE_DICT_TYPE;
+        let mut visited = 0;
         unsafe {
-            let hdr = majit_gc::header::header_of(holder as *const DictStrategyRef as usize);
-            assert_eq!((*hdr).type_id(), T);
-            assert!((*hdr).has_flag(majit_gc::GcFlags::GCFLAG_NO_HEAP_PTRS));
-            assert!((*hdr).has_flag(majit_gc::GcFlags::GCFLAG_TRACK_YOUNG_PTRS));
+            w_module_dict_walk_gc_cells(&mut dict as *mut _ as PyObjectRef, &mut |_| visited += 1);
         }
+        assert_eq!(visited, 0);
     }
 
     #[test]
-    fn prebuilt_dict_strategy_holders_point_imp_at_themselves() {
-        let holders = [
-            object_dict_strategy_ref(),
-            empty_dict_strategy_ref(),
-            empty_kwargs_dict_strategy_ref(),
-            bytes_dict_strategy_ref(),
-            unicode_dict_strategy_ref(),
-            int_dict_strategy_ref(),
-            crate::identitydict::identity_dict_strategy_ref(),
-            crate::kwargsdict::kwargs_dict_strategy_ref(),
-        ];
-        for holder in holders {
-            assert_eq!(
-                holder.imp as *const dyn DictStrategy as *const u8 as usize,
-                holder as *const _ as usize
-            );
-            assert!(crate::lltype::is_registered_dyn_impl_vtable(
-                crate::lltype::fat_vtable_word(holder.imp),
-                "DictStrategy",
-            ));
-        }
-    }
-
-    #[test]
-    fn module_dict_strategy_vtable_matches_registered() {
-        let md = w_module_dict_new();
-        let imp = unsafe { w_dict_get_strategy(md) };
-        assert!(crate::lltype::is_registered_dyn_impl_vtable(
-            crate::lltype::fat_vtable_word(imp),
-            "DictStrategy",
-        ));
+    fn module_dict_strategy_class_and_instance_identity_are_distinct() {
+        let first = w_module_dict_new();
+        let second = w_module_dict_new();
+        let a = unsafe { w_dict_get_strategy(first) };
+        let b = unsafe { w_dict_get_strategy(second) };
+        assert_eq!(
+            a.typeptr,
+            &crate::celldict::module_dict_class::VTABLE as *const _
+        );
+        assert_eq!(a.typeptr, b.typeptr);
+        assert!(!std::ptr::eq(a, b));
+        assert!(std::ptr::eq(a, unsafe { w_dict_get_strategy(first) }));
     }
 
     #[test]

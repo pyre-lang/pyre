@@ -1,4 +1,4 @@
-//! Every translator-seen `DictStrategy` / `SetStrategy` impl is registered
+//! Every translator-seen `SetStrategy` impl is registered
 //! on `PYRE_DYN_IMPL_VTABLES`. A new impl without `register_dyn_impl_vtable!`
 //! fails this test.
 
@@ -23,7 +23,7 @@ fn strategy_impls(llbc: &Llbc) -> Vec<(String, String)> {
         };
         let trait_path = decl.item_meta.name_path_str();
         let trait_leaf = trait_path.rsplit("::").next().unwrap_or(&trait_path);
-        let concrete_trait = matches!(trait_leaf, "DictStrategy" | "SetStrategy");
+        let concrete_trait = trait_leaf == "SetStrategy";
         let unwrapped_set = trait_leaf == "AbstractUnwrappedSetStrategy";
         if !concrete_trait && !unwrapped_set {
             continue;
@@ -164,7 +164,7 @@ fn type_decl_name_paths(llbc: &Llbc) -> Vec<String> {
 }
 
 #[test]
-fn translator_seen_dict_and_set_strategy_impls_are_registered() {
+fn translator_seen_set_strategy_impls_are_registered() {
     let object = load_llbc(OBJECT_LLBC);
     let interpreter = load_llbc(INTERPRETER_LLBC);
     let mut impls = strategy_impls(object);
@@ -179,7 +179,7 @@ fn translator_seen_dict_and_set_strategy_impls_are_registered() {
         .collect();
     assert!(
         missing.is_empty(),
-        "translator-seen DictStrategy/SetStrategy impls with no register_dyn_impl_vtable! \
+        "translator-seen SetStrategy impls with no register_dyn_impl_vtable! \
          (add the macro at the impl): {missing:?}\nregistered: {registered:?}"
     );
 }
@@ -208,11 +208,10 @@ fn registered_dyn_impl_keys_equal_charon_name_path_of_their_type() {
     );
 }
 
-/// `TraitImpl.methods[].fn_id == TraitDecl.methods[].default`: the impl
-/// did not override, so `CallControl.graphs_from` / `getfunctionptr(graph)`
-/// share the base graph.
+/// `MethodsPBCRepr.redispatch_call` uses typed class slots for dicts.
+/// An inherited body and an override retain their concrete source targets.
 #[test]
-fn inherited_dyn_impl_methods_name_module_dict_hashed_not_unicode_override() {
+fn typed_dict_slots_keep_default_and_override_targets_separate() {
     let object = load_llbc(OBJECT_LLBC);
     let interpreter = load_llbc(INTERPRETER_LLBC);
     let mut rows = majit_translate::front::mir::inherited_dyn_impl_methods(&object);
@@ -222,19 +221,24 @@ fn inherited_dyn_impl_methods_name_module_dict_hashed_not_unicode_override() {
     rows.sort();
     rows.dedup();
     assert!(
-        rows.iter().any(|(impl_key, trait_leaf, method)| {
-            impl_key.ends_with("ModuleDictStrategy")
-                && trait_leaf == "DictStrategy"
-                && method == "getitem_str_hashed"
-        }),
-        "ModuleDictStrategy inherits getitem_str_hashed: {rows:?}"
+        rows.iter()
+            .all(|(_, trait_leaf, _)| trait_leaf != "DictStrategyMethods"),
+        "typed dict slots must not use dyn-trait inheritance metadata: {rows:?}"
     );
-    assert!(
-        rows.iter().all(|(impl_key, _, method)| {
-            !(impl_key.ends_with("UnicodeDictStrategy") && method == "getitem_str_hashed")
-        }),
-        "UnicodeDictStrategy overrides getitem_str_hashed: {rows:?}"
-    );
+    let mut slots = majit_translate::front::mir::discover_fnptr_field_families(&object);
+    slots.extend(majit_translate::front::mir::discover_fnptr_field_families(
+        &interpreter,
+    ));
+    for class in ["module_dict_class", "unicode_dict_class"] {
+        assert!(
+            slots.iter().any(|(owner, field, target)| {
+                owner.ends_with("DictStrategyVTable")
+                    && field == "method_getitem_str_hashed"
+                    && target.ends_with(&format!("::{class}::getitem_str_hashed"))
+            }),
+            "missing typed target for {class}: {slots:?}"
+        );
+    }
 }
 
 #[test]

@@ -2208,7 +2208,9 @@ fn mapdict_nth_key_and_value_lower_copied_pointer_items() {
             .iter_local_fns()
             .filter(|fd| {
                 let path = fd.item_meta.name_path_str();
-                path.contains("mapdict") && path.ends_with(&suffix)
+                path.contains("mapdict")
+                    && !path.contains("::map_dict_class::")
+                    && path.ends_with(&suffix)
             })
             .collect();
         assert!(

@@ -19728,12 +19728,13 @@ fn fat_dyn_formal_metadata_matches_unsize_vtable_kind() {
     assert_eq!(meta_inputs[0], field_meta);
 }
 
-/// Production `DYN_IMPL_ModuleDictStrategy_canonical_dyn` returns the
-/// pair ABI, and `w_module_dict_new` keeps the metadata word.
+/// Production `DYN_IMPL_ObjectSetStrategy_canonical_dyn` returns the
+/// pair ABI, and `w_set_items` keeps the metadata word that
+/// `SetStrategyRef::deref` returns.
 /// Fat-dyn store argument 1 is Signed (`two_word_fat_struct`); an
 /// ordinary slice store argument 1 is Unsigned (`usize`).
 #[test]
-fn module_dict_strategy_canonical_dyn_and_w_module_dict_new_use_pair_abi() {
+fn object_set_strategy_canonical_dyn_and_w_set_items_use_pair_abi() {
     use crate::model::{CallTarget, OpKind};
 
     let Some(llbc) =
@@ -19742,8 +19743,8 @@ fn module_dict_strategy_canonical_dyn_and_w_module_dict_new_use_pair_abi() {
         return;
     };
     let helper =
-        crate::test_support::lower_function(llbc, "DYN_IMPL_ModuleDictStrategy_canonical_dyn")
-            .unwrap_or_else(|err| panic!("lower DYN_IMPL_ModuleDictStrategy_canonical_dyn: {err}"));
+        crate::test_support::lower_function(llbc, "DYN_IMPL_ObjectSetStrategy_canonical_dyn")
+            .unwrap_or_else(|err| panic!("lower DYN_IMPL_ObjectSetStrategy_canonical_dyn: {err}"));
     let helper_ops = graph_ops(&helper);
     let helper_inputs: Vec<_> = helper
         .block(helper.startblock)
@@ -19775,7 +19776,7 @@ fn module_dict_strategy_canonical_dyn_and_w_module_dict_new_use_pair_abi() {
         "ll_dyn_meta_slot_store",
         crate::model::ValueType::Int,
         false,
-        "DYN_IMPL_ModuleDictStrategy_canonical_dyn",
+        "DYN_IMPL_ObjectSetStrategy_canonical_dyn",
     );
 
     let ordinary = crate::test_support::lower_function(llbc, "w_bytearray_data")
@@ -19788,30 +19789,39 @@ fn module_dict_strategy_canonical_dyn_and_w_module_dict_new_use_pair_abi() {
         "w_bytearray_data",
     );
 
-    let caller = crate::test_support::lower_function(llbc, "w_module_dict_new")
-        .unwrap_or_else(|err| panic!("lower w_module_dict_new: {err}"));
+    let caller = crate::test_support::lower_function(llbc, "w_set_items")
+        .unwrap_or_else(|err| panic!("lower w_set_items: {err}"));
     let leafs = window_call_leafs(&caller);
     assert!(
         leafs.iter().any(|leaf| leaf == "ll_slice_len_slot_new")
             && leafs.iter().any(|leaf| leaf == "ll_dyn_meta_slot_take"),
-        "w_module_dict_new uses the dyn-meta pair-return slot; leafs={leafs:?} graph={}",
+        "w_set_items uses the dyn-meta pair-return slot; leafs={leafs:?} graph={}",
         caller.dump()
     );
-    let call_has_slot = graph_ops(&caller).iter().any(|op| match &op.kind {
+    let caller_ops = graph_ops(&caller);
+    let slot = caller_ops
+        .iter()
+        .find_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments.last().map(String::as_str) == Some("ll_slice_len_slot_new") => {
+                op.result.clone()
+            }
+            _ => None,
+        })
+        .expect("metadata slot");
+    let call_has_slot = caller_ops.iter().any(|op| match &op.kind {
         OpKind::Call {
-            target: CallTarget::FunctionPath { segments, .. },
+            target: CallTarget::Method { name, .. },
             args,
             ..
-        } => {
-            segments.last().is_some_and(|leaf| {
-                leaf.contains("canonical_dyn") || leaf.contains("ModuleDictStrategy")
-            }) && args.len() >= 2
-        }
+        } => name == "deref" && args.iter().any(|arg| arg.as_variable() == Some(&slot)),
         _ => false,
     });
     assert!(
         call_has_slot,
-        "canonical_dyn call takes the metadata slot argument; graph={}",
+        "the deref call takes the metadata slot argument; graph={}",
         caller.dump()
     );
     crate::translator::rtyper::legacy_annotator::annotate(&caller);
@@ -19911,7 +19921,7 @@ fn module_dict_strategy_canonical_dyn_and_w_module_dict_new_use_pair_abi() {
 }
 
 /// Slice-length stores pass Unsigned; fat-dyn metadata stores pass Signed.
-/// `DYN_IMPL_ModuleDictStrategy_canonical_dyn` and `w_module_dict_new`
+/// `DYN_IMPL_ObjectSetStrategy_canonical_dyn` and `w_set_items`
 /// use the dyn-meta helpers (`rtuple.py` `TupleRepr`; `rclass.py`
 /// `ClassRepr.getvtable`).
 #[test]
@@ -19949,8 +19959,8 @@ fn real_llbc_slice_len_slot_and_dyn_meta_slot_store_word_kinds() {
             "full_data",
             "remaining_data",
             "thread_local_refs",
-            "DYN_IMPL_ModuleDictStrategy_canonical_dyn",
-            "w_module_dict_new",
+            "DYN_IMPL_ObjectSetStrategy_canonical_dyn",
+            "w_set_items",
         ],
     )
     .expect("build all real slice-return and dyn-metadata pair producers");
@@ -20056,15 +20066,14 @@ fn real_llbc_slice_len_slot_and_dyn_meta_slot_store_word_kinds() {
                 || function.graph().name.contains("canonical_dyn"))
                 && calls_leaf(function.graph(), "ll_dyn_meta_slot_store")
         }),
-        "DYN_IMPL_ModuleDictStrategy_canonical_dyn uses ll_dyn_meta_slot_store"
+        "DYN_IMPL_ObjectSetStrategy_canonical_dyn uses ll_dyn_meta_slot_store"
     );
     assert!(
         program.functions.iter().any(|function| {
-            (function.name.contains("w_module_dict_new")
-                || function.graph().name.contains("w_module_dict_new"))
+            (function.name.contains("w_set_items") || function.graph().name.contains("w_set_items"))
                 && calls_leaf(function.graph(), "ll_dyn_meta_slot_take")
         }),
-        "w_module_dict_new uses ll_dyn_meta_slot_take"
+        "w_set_items uses ll_dyn_meta_slot_take"
     );
 }
 
@@ -60087,20 +60096,22 @@ fn niche_option_ext_eq_stays_a_call() {
 }
 
 /// Anchor the fieldless-enum `PartialEq` fold to the real lowered IR of
-/// `strategy_is` — `current.strategy_kind() == expected.strategy_kind()`
+/// `w_dict_is_regular_empty` — `strategy_kind() == StrategyKind::Empty`
 /// over the fieldless `StrategyKind`. Both operands come back in the int
 /// bank, so the derived `eq` must fold to `BinOp("eq")`; leaving it a
 /// `Method` call blocks the annotator with `Cannot find attribute "eq" on
 /// Integer`.
 #[test]
-fn fieldless_enum_eq_fold_real_strategy_is() {
+fn fieldless_enum_eq_fold_real_strategy_kind() {
     use crate::model::{CallTarget, OpKind};
 
     let path = crate::runtime_names::artifacts::OBJECT_ULLBC;
     let llbc = crate::test_support::load_ullbc(path);
-    let graph =
-        crate::test_support::lower_function(llbc, "pyre_object::dictmultiobject::strategy_is")
-            .expect("lower strategy_is");
+    let graph = crate::test_support::lower_function(
+        llbc,
+        "pyre_object::dictmultiobject::w_dict_is_regular_empty",
+    )
+    .expect("lower w_dict_is_regular_empty");
     let ops = || graph.blocks.iter().flat_map(|b| b.operations.iter());
     assert_eq!(
         ops()
@@ -68968,38 +68979,29 @@ fn std_gc_array_size_does_not_getattr_template_option_some() {
 }
 
 #[test]
-fn strategy_is_kind_and_expected_share_int_signedness() {
-    // `current.kind == expected` over fieldless `StrategyKind`. The
-    // field getattr and the parameter are Signed (`Int`): Rust's
-    // default discriminant is `isize`. Charon's physical tag may
-    // spell `u8` for layout width; the annotation stays Signed.
-    let path = crate::runtime_names::artifacts::OBJECT_ULLBC;
-    let llbc = crate::test_support::load_ullbc(path);
+fn strategy_class_test_reads_typeptr_without_holder_decoding() {
+    let llbc = crate::test_support::load_ullbc(crate::runtime_names::artifacts::OBJECT_ULLBC);
     let graph =
         crate::test_support::lower_function(llbc, "pyre_object::dictmultiobject::strategy_is")
-            .expect("lower strategy_is");
-    let kind_ty = graph
+            .expect("class test");
+    let fields: Vec<_> = graph
         .blocks
         .iter()
         .flat_map(|b| &b.operations)
-        .find_map(|op| match &op.kind {
-            OpKind::FieldRead { field, ty, .. } if field.name == "kind" => Some(ty.clone()),
-            _ => None,
-        });
-    let expected_ty = graph
-        .blocks
-        .iter()
-        .flat_map(|b| &b.operations)
-        .find_map(|op| match &op.kind {
-            OpKind::Input { ty, .. } if matches!(ty, ValueType::Int | ValueType::Unsigned) => {
-                Some(ty.clone())
+        .filter_map(|op| {
+            if let OpKind::FieldRead { field, .. } = &op.kind {
+                Some(field.name.as_str())
+            } else {
+                None
             }
-            _ => None,
-        });
-    assert_eq!(kind_ty.as_ref(), Some(&ValueType::Int));
-    assert_eq!(
-        kind_ty, expected_ty,
-        "fieldless enum discriminant must be Signed, kind={kind_ty:?} expected={expected_ty:?}"
+        })
+        .collect();
+    assert!(fields.contains(&"typeptr"), "{}", graph.dump());
+    assert!(
+        !fields
+            .iter()
+            .any(|name| matches!(*name, "kind" | "imp" | "owner")),
+        "{fields:?}"
     );
 }
 
@@ -72886,10 +72888,10 @@ fn pyerror_payload_store_on_a_local_leaves_an_independent_copy() {
 }
 
 /// `W_DictObject.dstrategy` is PyPy's ordinary instance attribute.  Rust
-/// carries the singleton strategy through `&'static DictStrategyRef`, but
-/// assigning that reference must still feed `setattr` a classed instance;
+/// carries the strategy instance through `&'static DictStrategy`, and
+/// assigning that reference must feed `setattr` a classed instance;
 /// otherwise the field's constructor annotation and setter annotation meet
-/// as `SomeInstance(DictStrategyRef) ∪ SomePtr`.
+/// as `SomeInstance(DictStrategy) ∪ SomePtr`.
 #[test]
 fn dict_strategy_setter_retains_instance_class() {
     use crate::model::{CallTarget, LinkArg, OpKind};
@@ -72924,10 +72926,11 @@ fn dict_strategy_setter_retains_instance_class() {
                         target: CallTarget::FunctionPath { segments, .. },
                         ..
                     } if crate::model::cast_instance_root(&op.kind)
-                        .is_some_and(|root| root.ends_with("DictStrategyRef"))
+                        .is_some_and(|root| root.rsplit("::").next() == Some("DictStrategy"))
                 )
         }),
-        "dstrategy assignment must retain the declared DictStrategyRef class"
+        "dstrategy assignment must retain the declared DictStrategy class; graph={}",
+        graph.dump()
     );
 }
 
@@ -74075,6 +74078,8 @@ fn class_dict_strategy_ref_has_no_process_wide_oncelock() {
     );
     let struct_fields = std::rc::Rc::new(struct_fields);
     ann.bookkeeper.set_struct_fields(struct_fields.clone());
+    ann.bookkeeper
+        .set_raw_alloc_flavor_structs(field_ctx.raw_alloc_flavor_structs.clone());
     ann.bookkeeper
         .set_freeze_classes(crate::front::mir::harvest_freeze_classes_from_llbcs(&[
             llbc, rlib,

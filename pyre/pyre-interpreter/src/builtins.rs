@@ -6569,8 +6569,10 @@ pub fn resolve_pos_or_kw(
     fn_name: &str,
     position: usize,
 ) -> Result<Option<PyObjectRef>, crate::PyError> {
-    let keyword = kwarg_get(kwargs, name);
-    match (positional, keyword) {
+    let has_positional = positional.is_some();
+    let mut w_positional = positional.unwrap_or(pyre_object::PY_NULL);
+    let keyword = pyre_object::with_roots!(w_positional => kwarg_get(kwargs, name));
+    match (has_positional.then_some(w_positional), keyword) {
         (Some(_), Some(_)) => Err(crate::PyError::type_error(format!(
             "argument for {fn_name}() given by name ('{name}') and position ({position})"
         ))),
@@ -6916,13 +6918,42 @@ crate::builtin_wrapper_descriptor!(__majit_wrap_builtin_min_target, __majit_wrap
 crate::builtin_wrapper_descriptor!(__majit_wrap_builtin_max_target, __majit_wrap_builtin_max);
 
 fn builtin_min_args(args: &crate::argument::Arguments) -> Result<PyObjectRef, crate::PyError> {
-    let (pos, kwargs) = arguments_pos_and_kwargs(args)?;
-    min_max_from_parts(&pos, kwargs, false, "min")
+    min_max_args(args, false, "min")
 }
 
 fn builtin_max_args(args: &crate::argument::Arguments) -> Result<PyObjectRef, crate::PyError> {
-    let (pos, kwargs) = arguments_pos_and_kwargs(args)?;
-    min_max_from_parts(&pos, kwargs, true, "max")
+    min_max_args(args, true, "max")
+}
+
+/// The keyword half of `functional.py min_max`: `key` and `default` out of
+/// the call's keywords, then the positional forms.
+fn min_max_args(
+    args: &crate::argument::Arguments,
+    want_max: bool,
+    fn_name: &str,
+) -> Result<PyObjectRef, crate::PyError> {
+    let (mut pos, kwargs) = arguments_pos_and_kwargs(args)?;
+    let (key_fn, default) = match kwargs {
+        // `min_max` unpacks its positionals before it looks at the keywords,
+        // so a keywords-only call is reported against the missing operand.
+        Some(w_kwargs) if !pos.is_empty() => {
+            // functional.py — only `key` and `default` are accepted.
+            kwarg_reject_unknown(kwargs, &["key", "default"], fn_name)?;
+            let roots = pyre_object::gc_roots::push_roots();
+            let pos_base = roots.publish(&pos);
+            let kwargs_slot = roots.publish(&[w_kwargs]);
+            roots.normalize(pos_base, pos.len() + 1);
+            let mut w_key =
+                kwarg_get(Some(roots.get(kwargs_slot)), "key").unwrap_or(pyre_object::w_none());
+            let default = pyre_object::with_roots!(w_key =>
+                kwarg_get(Some(roots.get(kwargs_slot)), "default"));
+            pyre_object::gc_roots::shadow_stack_copy_range(pos_base, &mut pos);
+            let has_key = !unsafe { pyre_object::is_none(w_key) };
+            (has_key.then_some(w_key), default)
+        }
+        _ => (None, None),
+    };
+    min_max_from_parts(&pos, key_fn, default, want_max, fn_name)
 }
 
 fn min_max_dispatch(
@@ -6930,26 +6961,21 @@ fn min_max_dispatch(
     want_max: bool,
     fn_name: &str,
 ) -> Result<PyObjectRef, crate::PyError> {
-    min_max_from_parts(args, None, want_max, fn_name)
+    min_max_from_parts(args, None, None, want_max, fn_name)
 }
 
 fn min_max_from_parts(
     positional: &[PyObjectRef],
-    kwargs: Option<PyObjectRef>,
+    key_fn: Option<PyObjectRef>,
+    default: Option<PyObjectRef>,
     want_max: bool,
     fn_name: &str,
 ) -> Result<PyObjectRef, crate::PyError> {
-    // `min_max` unpacks its positionals before it looks at the keywords, so a
-    // keywords-only call is reported against the missing operand.
     if positional.is_empty() {
         return Err(crate::PyError::type_error(format!(
             "{fn_name} expected at least 1 argument, got 0"
         )));
     }
-    // functional.py — only `key` and `default` are accepted.
-    kwarg_reject_unknown(kwargs, &["key", "default"], fn_name)?;
-    let key_fn = kwarg_get(kwargs, "key").filter(|k| unsafe { !pyre_object::is_none(*k) });
-    let default = kwarg_get(kwargs, "default");
     // functional.py:206-210 — `default=` is only meaningful for the
     // single-iterable form; combining it with multiple positional args
     // is a user error.
@@ -7393,7 +7419,7 @@ pub(crate) fn type_new_take_qualname(w_type: PyObjectRef, ns: PyObjectRef) -> cr
     // The lookup and the delete each intern `__qualname__`, so the moving
     // namespace is read back out of a root slot for both.
     let roots = pyre_object::gc_roots::push_roots();
-    let base = roots.pin_roots(&[ns, w_type, pyre_object::PY_NULL]);
+    let base = roots.pin_roots(&[ns, w_type]);
     let Some(value) = (unsafe { pyre_object::w_dict_getitem_str(roots.get(base), "__qualname__") })
     else {
         return Ok(pyre_object::w_none());
@@ -7404,7 +7430,7 @@ pub(crate) fn type_new_take_qualname(w_type: PyObjectRef, ns: PyObjectRef) -> cr
             crate::type_methods::arg_type_name(value),
         )));
     }
-    roots.set(base + 2, value);
+    let value = roots.pin_root(value);
     check_surrogate(value)?;
     unsafe {
         pyre_object::w_type_set_qualname(roots.get(base + 1), roots.get(base + 2));
@@ -30378,21 +30404,30 @@ pub(crate) fn builtin_complex_bound(
     kwargs: Option<PyObjectRef>,
 ) -> Result<PyObjectRef, crate::PyError> {
     kwarg_reject_unknown(kwargs, &["real", "imag"], "complex")?;
-    let w_real = resolve_pos_or_kw(pos.first().copied(), kwargs, "real", "complex", 1)?;
-    let w_imag = resolve_pos_or_kw(pos.get(1).copied(), kwargs, "imag", "complex", 2)?;
+    let has_pos_imag = pos.len() > 1;
+    let mut pos_imag = pos.get(1).copied().unwrap_or(pyre_object::PY_NULL);
+    let has_kwargs = kwargs.is_some();
+    let mut w_kwargs = kwargs.unwrap_or(pyre_object::PY_NULL);
+    let w_real = pyre_object::with_roots!(pos_imag, w_kwargs =>
+        resolve_pos_or_kw(pos.first().copied(), kwargs, "real", "complex", 1))?;
+    let has_real = w_real.is_some();
+    let mut real_obj = w_real.unwrap_or(pyre_object::PY_NULL);
+    let w_imag = pyre_object::with_roots!(real_obj, w_kwargs => resolve_pos_or_kw(
+        has_pos_imag.then_some(pos_imag),
+        has_kwargs.then_some(w_kwargs),
+        "imag",
+        "complex",
+        2,
+    ))?;
     // One positional and no keywords copies an exact complex (`complex(z)`).
     // `real=z` is still the two-component constructor: CPython 3.14 warns
     // that a complex `real` is not a real number.
-    let has_keywords = real_kwarg_count(kwargs) > 0;
+    let has_keywords = real_kwarg_count(has_kwargs.then_some(w_kwargs)) > 0;
     if w_imag.is_none() && !has_keywords {
-        return match w_real {
-            Some(mut real) => pyre_object::with_roots!(real => complex_one_argument(Some(real))),
-            None => complex_one_argument(None),
-        };
+        return pyre_object::with_roots!(real_obj =>
+            complex_one_argument(has_real.then_some(real_obj)));
     }
-    let has_real = w_real.is_some();
     let has_imag = w_imag.is_some();
-    let mut real_obj = w_real.unwrap_or(pyre_object::PY_NULL);
     let mut imag_obj = w_imag.unwrap_or(pyre_object::PY_NULL);
     pyre_object::with_roots!(real_obj, imag_obj => {
         complex_from_real_and_imag(

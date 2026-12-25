@@ -12032,9 +12032,7 @@ fn with_authoritative_descent_walk<R>(
     snapshot_sym.jitcode = install_single_live_jitcode("authoritative_descent_portal", w_code);
     let mut mode = test_fbw_mode();
     mode.snapshot_sym = &snapshot_sym;
-    let cpu = AllocTestCpu {
-        block: new_block as i64,
-    };
+    let cpu = AllocTestCpu::new([new_block as i64]);
     tc.set_cpu(Some(&cpu));
     let mut regs_r = [tc.const_ref(1); 4];
     let mut concrete_r = [ConcreteValue::Null; 4];

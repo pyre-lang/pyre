@@ -865,7 +865,7 @@ unsafe fn dict_object_custom_trace(obj_addr: usize, f: &mut dyn FnMut(*mut majit
     // as a raw pointer until initialization has made the Rust reference valid;
     // storage already installed by the constructor remains a live GC edge.
     let strategy_slot = unsafe { std::ptr::addr_of_mut!((*dict_ptr).dstrategy) }
-        .cast::<*const pyre_object::dictmultiobject::DictStrategyRef>();
+        .cast::<*const pyre_object::dictmultiobject::DictStrategy>();
     if unsafe { strategy_slot.read() }.is_null() {
         f(unsafe { std::ptr::addr_of_mut!((*dict_ptr).ob_header.w_class) }.cast());
         f(strategy_slot.cast());
@@ -1244,41 +1244,18 @@ unsafe fn module_user_object_custom_trace(
     };
 }
 
-/// Custom trace for `W_ModuleDictObject`
-/// (`dictmultiobject.py W_ModuleDictObject`).
-///
-/// PyPy's tracer follows `W_DictMultiObject.dstorage` (a real
-/// RPython `{str: cell_or_value}` dict) plus
-/// `ModuleDictStrategy.caches` (the per-name `GlobalCache` registry
-/// whose `cell` fields hold live values).  Pyre's W_ModuleDictObject
-/// carries two erased fields behind raw pointers — neither is
-/// reachable through inline `gc_ptr_offsets`:
-///
-///   * `dstorage` → `ModuleDictStorage.entries` (Vec<(String,
-///     PyObjectRef)>) — every entry's value
-///   * `mstrategy` → `DictStrategyRef`; the holder's own type traces
-///     `owner` (`gctypelayout.py offsets_to_gc_pointers`), which points
-///     at `ModuleDictStrategy` (and its `caches`) while the module
-///     strategy is active
-///
-/// `mutate_mstrategy` is a host `QuasiImmutField` (`quasiimmut.py
-/// QuasiImmut` is never a GC object), so this walk does not mention it.
-///
-/// After `switch_to_object_strategy`, the same `dstorage` field holds
-/// ObjectDictStorage and `mstrategy` points to the process-wide object holder,
-/// exactly like PyPy's `set_strategy` plus `dstorage` replacement.
-///
-/// Each per-module allocation is a GC-managed non-moving storage box (off-GC
-/// storage), so this trace does two things: it forwards each
-/// box-pointer field slot to grey the box (keeping it off the sweep list,
-/// as `object_object_custom_trace` does for `storage`), then walks the box
-/// interiors to forward their movable values.  The interior walk lives in
-/// the shared `w_module_dict_walk_gc_cells` (also driven by
-/// `walk_pyframe_roots`' Box-immortal path); the field-slot greying stays
-/// here because that shared walk takes an interior-value visitor and its
-/// frame-path caller runs `walk_raw_function_roots` on every forwarded
-/// slot — sound for a dict value, but a type-confused read for a
-/// box-payload pointer.
+/// `ModuleDictStrategy.caches` is part of the strategy instance's GC graph.
+/// Its `version` uses the fixed pointer-offset metadata.
+unsafe fn module_dict_strategy_custom_trace(
+    obj_addr: usize,
+    f: &mut dyn FnMut(*mut majit_ir::GcRef),
+) {
+    let strategy = &*(obj_addr as *const pyre_object::celldict::ModuleDictStrategy);
+    strategy.walk_cache_cells(&mut |slot| f((slot as *mut pyre_object::PyObjectRef).cast()));
+}
+
+/// `W_ModuleDictObject` owns its storage and strategy instance directly.
+/// The shared raw-owner walk also supports bootstrap dictionaries.
 unsafe fn module_dict_object_custom_trace(
     obj_addr: usize,
     f: &mut dyn FnMut(*mut majit_ir::GcRef),
@@ -1287,11 +1264,10 @@ unsafe fn module_dict_object_custom_trace(
     let md = unsafe { &mut *(obj_addr as *mut pyre_object::dictmultiobject::W_ModuleDictObject) };
     f(&mut md.ob_header.w_class as *mut pyre_object::PyObjectRef as *mut majit_ir::GcRef);
     // Grey each GC-managed storage box through its field slot so a major GC
-    // keeps it live. The holder's own type walks `owner`; the strategy
-    // box's type walks `version`; the walk below forwards storage value
-    // slots.  Non-moving, so the minor-GC forward is a no-op.  Guard on
-    // GC ownership: a `tid == 0` `malloc_raw` fallback box (unit tests /
-    // pre-init) has no GC hook.
+    // keeps it live. The concrete strategy's type traces its version and
+    // caches. Its nursery pointer is forwarded through mstrategy; the
+    // shared walk below also handles raw bootstrap instances whose tid-0
+    // malloc_raw fallback has no collector metadata.
     if pyre_object::dictmultiobject::is_module_dict(obj) {
         // Same as `dict_object_custom_trace`: a young-nonmoving
         // dicttable must be greyd even when `try_gc_owns_object` is
@@ -2059,24 +2035,32 @@ fn register_traced_storage_box<T: 'static>(
     set_id(tid);
 }
 
-/// Register a storage-box type whose payload holds GC pointers at the given
-/// offsets. Offsets are payload-relative: `gc_alloc_storage_box` lays
-/// `[GcHeader | T]` and `TypeInfo` size is `size_of::<T>()`.
-fn register_storage_box_with_gc_ptrs<T: 'static>(
+/// `TypeLayoutBuilder.get_type_id` and `rclass.OBJECT` first-field inheritance.
+fn register_dict_strategy_class<T: pyre_object::lltype::GcType + 'static>(
     gc: &mut MiniMarkGC,
+    parent: u32,
     cell: &'static pyre_object::lltype::TypeIdCell,
+    vtable: &'static pyre_object::dictstrategy::DictStrategyVTable,
     offsets: Vec<usize>,
-    destructor: majit_gc::trace::DestructorFn,
-    set_id: impl FnOnce(u32),
+    custom_trace: Option<majit_gc::trace::CustomTraceFn>,
 ) {
     let tid = gc.get_type_id(GcTypeKey::of(cell), || {
-        majit_gc::trace::TypeInfo::with_gc_ptrs(std::mem::size_of::<T>(), offsets)
-            .with_destructor_fn(destructor)
+        let info = match custom_trace {
+            Some(trace) => TypeInfo::object_subclass_with_gc_ptrs_and_custom_trace(
+                T::SIZE,
+                parent,
+                offsets,
+                trace,
+            ),
+            None => TypeInfo::object_subclass_with_gc_ptrs(T::SIZE, parent, offsets),
+        };
+        // `referents.try_cast_gcref_to_w_root` excludes interpreter classes
+        // without a Python typedef, including `dictmultiobject.DictStrategy`.
+        info.without_app_level_typedef()
+            .with_destructor_fn(pyre_object::gc_storage::storage_box_destructor::<T>)
     });
-    if cell.is_unassigned() {
-        cell.set(tid);
-    }
-    set_id(tid);
+    cell.set(tid);
+    majit_gc::GcAllocator::register_vtable_for_type(gc, vtable as *const _ as usize, tid);
 }
 
 /// `DICTENTRYARRAY` (`get_ll_dict`) for one `(K, V)`. Item GC offsets are
@@ -3485,7 +3469,7 @@ fn build_gc() -> Box<MiniMarkGC> {
     // W_DICT and W_SET would shift every subsequent tid by one and
     // break descr ↔ GC tid correspondence.
     // W_ModuleDictObject carries erased `dstorage` and `mstrategy` slots.
-    // The latter points to DictStrategyRef; greying that holder walks
+    // The latter points to DictStrategy; greying that holder walks
     // `owner` through the holder's type (`gctypelayout.py
     // offsets_to_gc_pointers`) onto the concrete ModuleDictStrategy
     // while that strategy is active. Register a custom trace hook so the
@@ -5546,49 +5530,125 @@ fn build_gc() -> Box<MiniMarkGC> {
         &pyre_object::rordereddict_entries::STR_KEY_PYOBJECT_ENTRIES_GC_TYPE_ID_CELL,
         pyre_object::rordereddict::set_str_key_pyobject_entries_gc_type_id,
     );
-    register_storage_box_with_gc_ptrs::<pyre_object::celldict::ModuleDictStrategy>(
+    // `DictStrategy` is an `rclass.OBJECT` root, independent of `W_Root`.
+    let strategy_root = gc.get_type_id(
+        GcTypeKey::of(&pyre_object::dictstrategy::DICT_STRATEGY_GC_TYPE_ID_CELL),
+        || {
+            TypeInfo::object(std::mem::size_of::<
+                pyre_object::dictmultiobject::DictStrategy,
+            >())
+            .without_app_level_typedef()
+        },
+    );
+    pyre_object::dictstrategy::DICT_STRATEGY_GC_TYPE_ID_CELL.set(strategy_root);
+    register_dict_strategy_class::<pyre_object::dictmultiobject::EmptyDictStrategy>(
         &mut gc,
-        &pyre_object::celldict::MODULE_DICT_STRATEGY_GC_TYPE_ID_CELL,
+        strategy_root,
+        &pyre_object::dictmultiobject::empty_dict_class::TYPE_ID,
+        &pyre_object::dictmultiobject::empty_dict_class::VTABLE,
+        vec![],
+        None,
+    );
+    register_dict_strategy_class::<pyre_object::dictmultiobject::EmptyKwargsDictStrategy>(
+        &mut gc,
+        pyre_object::dictmultiobject::empty_dict_class::TYPE_ID.get(),
+        &pyre_object::dictmultiobject::empty_kwargs_dict_class::TYPE_ID,
+        &pyre_object::dictmultiobject::empty_kwargs_dict_class::VTABLE,
+        vec![],
+        None,
+    );
+    register_dict_strategy_class::<pyre_object::dictmultiobject::ObjectDictStrategy>(
+        &mut gc,
+        strategy_root,
+        &pyre_object::dictmultiobject::object_dict_class::TYPE_ID,
+        &pyre_object::dictmultiobject::object_dict_class::VTABLE,
+        vec![],
+        None,
+    );
+    register_dict_strategy_class::<pyre_object::dictmultiobject::BytesDictStrategy>(
+        &mut gc,
+        strategy_root,
+        &pyre_object::dictmultiobject::bytes_dict_class::TYPE_ID,
+        &pyre_object::dictmultiobject::bytes_dict_class::VTABLE,
+        vec![],
+        None,
+    );
+    register_dict_strategy_class::<pyre_object::dictmultiobject::UnicodeDictStrategy>(
+        &mut gc,
+        strategy_root,
+        &pyre_object::dictmultiobject::unicode_dict_class::TYPE_ID,
+        &pyre_object::dictmultiobject::unicode_dict_class::VTABLE,
+        vec![],
+        None,
+    );
+    register_dict_strategy_class::<pyre_object::dictmultiobject::IntDictStrategy>(
+        &mut gc,
+        strategy_root,
+        &pyre_object::dictmultiobject::int_dict_class::TYPE_ID,
+        &pyre_object::dictmultiobject::int_dict_class::VTABLE,
+        vec![],
+        None,
+    );
+    register_dict_strategy_class::<pyre_object::identitydict::IdentityDictStrategy>(
+        &mut gc,
+        strategy_root,
+        &pyre_object::identitydict::identity_dict_class::TYPE_ID,
+        &pyre_object::identitydict::identity_dict_class::VTABLE,
+        vec![],
+        None,
+    );
+    register_dict_strategy_class::<pyre_object::kwargsdict::KwargsDictStrategy>(
+        &mut gc,
+        strategy_root,
+        &pyre_object::kwargsdict::kwargs_dict_class::TYPE_ID,
+        &pyre_object::kwargsdict::kwargs_dict_class::VTABLE,
+        vec![],
+        None,
+    );
+    register_dict_strategy_class::<pyre_interpreter::objspace::std::mapdict::MapDictStrategy>(
+        &mut gc,
+        strategy_root,
+        &pyre_interpreter::objspace::std::mapdict::map_dict_class::TYPE_ID,
+        &pyre_interpreter::objspace::std::mapdict::map_dict_class::VTABLE,
+        vec![],
+        None,
+    );
+    register_dict_strategy_class::<pyre_interpreter::objspace::std::classdict::ClassDictStrategy>(
+        &mut gc,
+        strategy_root,
+        &pyre_interpreter::objspace::std::classdict::class_dict_class::TYPE_ID,
+        &pyre_interpreter::objspace::std::classdict::class_dict_class::VTABLE,
+        vec![],
+        None,
+    );
+    register_dict_strategy_class::<pyre_object::celldict::ModuleDictStrategy>(
+        &mut gc,
+        strategy_root,
+        &pyre_object::celldict::module_dict_class::TYPE_ID,
+        &pyre_object::celldict::module_dict_class::VTABLE,
         vec![std::mem::offset_of!(
             pyre_object::celldict::ModuleDictStrategy,
             version
         )],
-        pyre_object::gc_storage::storage_box_destructor::<pyre_object::celldict::ModuleDictStrategy>,
-        pyre_object::celldict::set_module_dict_strategy_gc_type_id,
+        Some(module_dict_strategy_custom_trace),
     );
-    register_storage_box_with_gc_ptrs::<pyre_object::dictmultiobject::DictStrategyRef>(
-        &mut gc,
-        &pyre_object::dictmultiobject::DICT_STRATEGY_REF_GC_TYPE_ID_CELL,
-        vec![std::mem::offset_of!(
-            pyre_object::dictmultiobject::DictStrategyRef,
-            owner
-        )],
-        pyre_object::gc_storage::storage_box_destructor::<
-            pyre_object::dictmultiobject::DictStrategyRef,
-        >,
-        pyre_object::dictmultiobject::set_dict_strategy_ref_gc_type_id,
+    pyre_object::celldict::set_module_dict_strategy_gc_type_id(
+        pyre_object::celldict::module_dict_class::TYPE_ID.get(),
     );
-    // GCTypeLayoutBuilder.consider_constant visits prebuilt constants after
-    // type ids are assigned. Accessors may have allocated at tid 0; restamp
-    // the live tid on every holder.
-    {
-        let tid = pyre_object::dictmultiobject::dict_strategy_ref_gc_type_id();
-        for holder in [
-            pyre_object::dictmultiobject::object_dict_strategy_ref(),
-            pyre_object::dictmultiobject::empty_dict_strategy_ref(),
-            pyre_object::dictmultiobject::empty_kwargs_dict_strategy_ref(),
-            pyre_object::dictmultiobject::bytes_dict_strategy_ref(),
-            pyre_object::dictmultiobject::unicode_dict_strategy_ref(),
-            pyre_object::dictmultiobject::int_dict_strategy_ref(),
-            pyre_object::identitydict::identity_dict_strategy_ref(),
-            pyre_object::kwargsdict::kwargs_dict_strategy_ref(),
-            pyre_interpreter::objspace::std::mapdict::map_dict_strategy_ref(),
-            // PREBUILT `space.fromcache(ClassDictStrategy)` holder
-            // (`classdict.py ClassDictStrategy`).
-            pyre_interpreter::objspace::std::classdict::class_dict_strategy_ref(),
-        ] {
-            pyre_object::dictmultiobject::stamp_prebuilt_dict_strategy_ref(holder, tid);
-        }
+    // `GCTypeLayoutBuilder.consider_constant` visits prebuilts after ids exist.
+    for strategy in [
+        pyre_object::dictmultiobject::object_dict_strategy_ref(),
+        pyre_object::dictmultiobject::empty_dict_strategy_ref(),
+        pyre_object::dictmultiobject::empty_kwargs_dict_strategy_ref(),
+        pyre_object::dictmultiobject::bytes_dict_strategy_ref(),
+        pyre_object::dictmultiobject::unicode_dict_strategy_ref(),
+        pyre_object::dictmultiobject::int_dict_strategy_ref(),
+        pyre_object::identitydict::identity_dict_strategy_ref(),
+        pyre_object::kwargsdict::kwargs_dict_strategy_ref(),
+        pyre_interpreter::objspace::std::mapdict::map_dict_strategy_ref(),
+        pyre_interpreter::objspace::std::classdict::class_dict_strategy_ref(),
+    ] {
+        pyre_object::dictmultiobject::stamp_prebuilt_dict_strategy(strategy);
     }
     register_leaf_storage_box::<pyre_object::setobject::SetStrategyRef>(
         &mut gc,
@@ -5902,13 +5962,22 @@ fn build_gc() -> Box<MiniMarkGC> {
     let actual_hierarchy: Vec<_> = (0..gc.types.len())
         .filter_map(|id| {
             let info = gc.types.get(id as u32);
-            info.has_subclass_range.then_some((id as u32, info.parent))
+            if !info.has_subclass_range {
+                return None;
+            }
+            // `baseobjspace.W_Root` owns this census. Other `rclass.OBJECT`
+            // roots, including `DictStrategy`, have independent class trees.
+            let mut root = id as u32;
+            while let Some(parent) = gc.types.get(root).parent {
+                root = parent;
+            }
+            (root == object_tid).then_some((id as u32, info.parent))
         })
         .collect();
     assert_eq!(
         actual_hierarchy,
         pyre_interpreter::active_subclass_range_hierarchy(),
-        "GC rclass.OBJECT registration order must match the shared subclass-range census",
+        "GC W_Root registration order must match the shared subclass-range census",
     );
 
     // compile.py AllVirtuals — llopaque leaf hidden in jf_savedata.
@@ -6266,6 +6335,31 @@ fn build_gc() -> Box<MiniMarkGC> {
     crate::jit::descr::GCREF_TRACER_GC_TYPE_ID_CELL.set(gcref_tracer_tid);
     gc.set_gcref_tracer_type_id(gcref_tracer_tid);
     gc.assign_inheritance_ids_now();
+    // `rclass.ClassRepr.fill_vtable_root` publishes each class's bounds.
+    // These interpreter-internal classes have no PyType alias publisher.
+    for vtable in [
+        &pyre_object::dictmultiobject::empty_dict_class::VTABLE,
+        &pyre_object::dictmultiobject::empty_kwargs_dict_class::VTABLE,
+        &pyre_object::dictmultiobject::object_dict_class::VTABLE,
+        &pyre_object::dictmultiobject::bytes_dict_class::VTABLE,
+        &pyre_object::dictmultiobject::unicode_dict_class::VTABLE,
+        &pyre_object::dictmultiobject::int_dict_class::VTABLE,
+        &pyre_object::identitydict::identity_dict_class::VTABLE,
+        &pyre_object::kwargsdict::kwargs_dict_class::VTABLE,
+        &pyre_interpreter::objspace::std::mapdict::map_dict_class::VTABLE,
+        &pyre_interpreter::objspace::std::classdict::class_dict_class::VTABLE,
+        &pyre_object::celldict::module_dict_class::VTABLE,
+    ] {
+        let info = gc.types.get((vtable.gc_type_id)());
+        vtable
+            .super_
+            .subclassrange_min
+            .store(info.subclassrange_min, std::sync::atomic::Ordering::Relaxed);
+        vtable
+            .super_
+            .subclassrange_max
+            .store(info.subclassrange_max, std::sync::atomic::Ordering::Relaxed);
+    }
     pyre_interpreter::typedef::init_subclass_ranges();
     assert_subclass_ranges(
         object_aliases
@@ -26402,19 +26496,112 @@ mod tests {
         );
     }
 
-    /// `gctypelayout.py offsets_to_gc_pointers` / `GCTypeLayoutBuilder`:
-    /// the holder itself declares `owner` as a GC pointer, so greying
-    /// `mstrategy` reaches `ModuleDictStrategy` through the holder's type.
+    /// `gctypelayout.offsets_to_gc_pointers` / `GCTypeLayoutBuilder`:
+    /// greying `mstrategy` reaches the concrete instance's version and caches.
     #[test]
-    fn dict_strategy_ref_gc_type_id_lists_owner_offset() {
+    fn dict_strategy_classes_have_distinct_gc_types_and_module_edges() {
         let _test_gil = crate::TestGilGuard::acquire();
         let gc = build_gc();
-        let tid = pyre_object::dictmultiobject::dict_strategy_ref_gc_type_id();
-        let owner = std::mem::offset_of!(pyre_object::dictmultiobject::DictStrategyRef, owner);
-        assert!(
-            gc.types.get(tid).gc_ptr_offsets.contains(&owner),
-            "DictStrategyRef type info must list owner among GC pointer offsets"
-        );
+        let cells = [
+            &pyre_object::dictmultiobject::empty_dict_class::TYPE_ID,
+            &pyre_object::dictmultiobject::empty_kwargs_dict_class::TYPE_ID,
+            &pyre_object::dictmultiobject::object_dict_class::TYPE_ID,
+            &pyre_object::dictmultiobject::bytes_dict_class::TYPE_ID,
+            &pyre_object::dictmultiobject::unicode_dict_class::TYPE_ID,
+            &pyre_object::dictmultiobject::int_dict_class::TYPE_ID,
+            &pyre_object::identitydict::identity_dict_class::TYPE_ID,
+            &pyre_object::kwargsdict::kwargs_dict_class::TYPE_ID,
+            &pyre_object::celldict::module_dict_class::TYPE_ID,
+            &pyre_interpreter::objspace::std::mapdict::map_dict_class::TYPE_ID,
+            &pyre_interpreter::objspace::std::classdict::class_dict_class::TYPE_ID,
+        ];
+        let mut ids: Vec<_> = cells.iter().map(|cell| cell.get()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), cells.len());
+        for tid in ids {
+            let info = gc.types.get(tid);
+            let parent =
+                if tid == pyre_object::dictmultiobject::empty_kwargs_dict_class::TYPE_ID.get() {
+                    pyre_object::dictmultiobject::empty_dict_class::TYPE_ID.get()
+                } else {
+                    pyre_object::dictstrategy::DICT_STRATEGY_GC_TYPE_ID_CELL.get()
+                };
+            assert_eq!(info.parent, Some(parent));
+            assert!(info.has_no_typedef);
+            assert!(info.size >= std::mem::size_of::<pyre_object::dictmultiobject::DictStrategy>());
+        }
+        let info = gc
+            .types
+            .get(pyre_object::celldict::module_dict_class::TYPE_ID.get());
+        assert!(info.gc_ptr_offsets.contains(&std::mem::offset_of!(
+            pyre_object::celldict::ModuleDictStrategy,
+            version
+        )));
+        assert!(info.custom_trace.is_some());
+    }
+
+    /// `InternalSpaceCache._build` constructs an ordinary object: the space's
+    /// cache and the dicts own it, and its `space` handle goes with it.
+    #[test]
+    fn isolated_class_dict_strategy_is_collected_with_its_owners() {
+        use pyre_interpreter::{ObjSpace, SpaceCacheClass, SpaceCacheInstance};
+        use pyre_object::dictmultiobject::StrategyKind;
+        use pyre_object::gc_hook::{GCREF, try_gc_collect};
+        use pyre_object::gc_roots::{pin_root, push_roots, shadow_stack_get, shadow_stack_len};
+        let _test_gil = crate::TestGilGuard::acquire();
+        init_gc_subsystem();
+        let space = ObjSpace::new();
+        let handles = std::sync::Arc::weak_count(&space);
+        let class_dict_strategy = || {
+            let SpaceCacheInstance::ClassDictStrategy(cache) =
+                space.fromcache(SpaceCacheClass::ClassDictStrategy)
+            else {
+                unreachable!()
+            };
+            cache.strategy_ref()
+        };
+        let built = std::ptr::from_ref(class_dict_strategy());
+        assert_eq!(std::sync::Arc::weak_count(&space), handles + 1);
+
+        // The cache alone keeps it, across a minor and a major collection.
+        for generation in [0, 2] {
+            try_gc_collect(generation);
+            assert!(std::ptr::eq(class_dict_strategy(), built));
+            assert_eq!(class_dict_strategy().strategy_kind(), StrategyKind::Class);
+            assert_eq!(std::sync::Arc::weak_count(&space), handles + 1);
+        }
+
+        {
+            let _roots = push_roots();
+            let slot = shadow_stack_len();
+            let w_type = pyre_interpreter::typedef::gettypeobject(&pyre_object::INT_TYPE);
+            let _ = pin_root(pyre_object::w_dict_new_with(
+                class_dict_strategy(),
+                w_type as GCREF,
+            ));
+            // `finish` empties the cache, so the dict is the last owner.
+            assert_eq!(space.finish(), 0);
+            for generation in [0, 2] {
+                try_gc_collect(generation);
+                let strategy = unsafe { pyre_object::w_dict_get_strategy(shadow_stack_get(slot)) };
+                assert!(std::ptr::eq(strategy, built));
+                assert_eq!(std::sync::Arc::weak_count(&space), handles + 1);
+            }
+        }
+        try_gc_collect(2);
+        assert_eq!(std::sync::Arc::weak_count(&space), handles);
+
+        // Dying young runs the same destructor.
+        let _ = class_dict_strategy();
+        assert_eq!(std::sync::Arc::weak_count(&space), handles + 1);
+        assert_eq!(space.finish(), 0);
+        try_gc_collect(0);
+        assert_eq!(std::sync::Arc::weak_count(&space), handles);
+
+        let weak = std::sync::Arc::downgrade(&space);
+        drop(space);
+        assert!(weak.upgrade().is_none());
     }
 
     #[test]

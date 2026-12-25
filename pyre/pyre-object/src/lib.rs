@@ -23,6 +23,7 @@ pub mod dict_callbacks;
 pub mod dict_eq_hook;
 pub mod dictmultiobject;
 pub mod dictproxyobject;
+pub mod dictstrategy;
 pub mod float_array;
 pub mod floatobject;
 pub mod function;

@@ -1410,8 +1410,10 @@ fn cdata_type_from_param_at(mut cls: PyObjectRef, mut value: PyObjectRef, depth:
         let ob = if d.is_null() {
             None
         } else {
-            unsafe { pyre_object::w_dict_getitem_str(d, "_obj") }
-                .filter(|ob| !unsafe { pyre_object::is_none(*ob) })
+            pyre_object::with_roots!(cls, value => unsafe {
+                pyre_object::w_dict_getitem_str(d, "_obj")
+            })
+            .filter(|ob| !unsafe { pyre_object::is_none(*ob) })
         };
         // If we got a PyCArgObject, we must check if the object packed in it
         // is an instance of the type's info->proto.
@@ -2088,20 +2090,18 @@ fn cfield_new_internal_from(args: &[PyObjectRef], kwargs: Option<PyObjectRef>) -
     }
     let mut name_obj =
         get("name", 1)?.ok_or_else(|| pyre_interpreter::PyError::type_error("missing name"))?;
-    let mut proto =
-        get("type", 2)?.ok_or_else(|| pyre_interpreter::PyError::type_error("missing type"))?;
-    let byte_size = get("byte_size", 3)?
-        .map(pyre_interpreter::baseobjspace::int_w)
-        .transpose()?
+    let mut proto = pyre_object::with_roots!(name_obj => get("type", 2))?
+        .ok_or_else(|| pyre_interpreter::PyError::type_error("missing type"))?;
+    let get_int = |name: &str, position: usize| {
+        get(name, position)?
+            .map(pyre_interpreter::baseobjspace::int_w)
+            .transpose()
+    };
+    let byte_size = pyre_object::with_roots!(name_obj, proto => get_int("byte_size", 3))?
         .ok_or_else(|| pyre_interpreter::PyError::type_error("missing byte_size"))?;
-    let byte_offset = get("byte_offset", 4)?
-        .map(pyre_interpreter::baseobjspace::int_w)
-        .transpose()?
-        .unwrap_or(0);
-    let index = get("index", 5)?
-        .map(pyre_interpreter::baseobjspace::int_w)
-        .transpose()?
-        .unwrap_or(0);
+    let byte_offset =
+        pyre_object::with_roots!(name_obj, proto => get_int("byte_offset", 4))?.unwrap_or(0);
+    let index = pyre_object::with_roots!(name_obj, proto => get_int("index", 5))?.unwrap_or(0);
     if !unsafe { pyre_object::is_str(name_obj) } || !unsafe { pyre_object::is_type(proto) } {
         return Err(pyre_interpreter::PyError::type_error(
             "invalid CField arguments",

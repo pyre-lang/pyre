@@ -27,14 +27,16 @@ pub unsafe extern "C" fn PySys_GetObject(name: *const c_char) -> *mut CPyObject 
     // no container is one nothing ever releases, and an extension that reads
     // `stderr` for every report it writes reaches this once per report.
     pyobject::ensure_mirror(module);
-    let Some(module) = crate::importing::get_interpreter_sys_module() else {
+    let Some(mut module) = crate::importing::get_interpreter_sys_module() else {
         return std::ptr::null_mut();
     };
     let w_dict = unsafe { pyre_object::w_module_get_w_dict(module) };
     if w_dict.is_null() {
         return std::ptr::null_mut();
     }
-    match unsafe { pyre_object::w_dict_getitem_str(w_dict, &name) } {
+    match pyre_object::with_roots!(module => unsafe {
+        pyre_object::w_dict_getitem_str(w_dict, &name)
+    }) {
         Some(value) => pyobject::borrow_from(pyobject::as_pyobj(module), value),
         None => std::ptr::null_mut(),
     }

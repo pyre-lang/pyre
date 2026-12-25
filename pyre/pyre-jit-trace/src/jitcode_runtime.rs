@@ -232,6 +232,18 @@ pub fn get_jitcode_by_index(index: usize) -> Option<Arc<JitCode>> {
     get_jitcode_ref_by_index(index).cloned()
 }
 
+/// Whether two jitcodes are entered at one runtime address, which identical-code
+/// folding makes of two graphs with the same machine code. A jitcode without a
+/// callable `fnaddr` shares it with none.
+pub(crate) fn jitcodes_share_fnaddr(left: usize, right: usize) -> bool {
+    let runtime = |index| {
+        get_jitcode_ref_by_index(index)
+            .map(|jitcode| crate::runtime_fnaddr_patch::runtime_fnaddr(jitcode.fnaddr))
+            .filter(|&fnaddr| majit_jitcode::codewriter::call::is_callable_fnaddr(fnaddr))
+    };
+    runtime(left).is_some_and(|fnaddr| runtime(right) == Some(fnaddr))
+}
+
 /// Runtime wrappers for canonical source-translator JitCodes embedded as
 /// `AbstractDescr` operands in per-Python-function bytecode.  RPython owns
 /// these in the process-wide `CallControl.jitcodes[graph]` map, so this cache
@@ -6356,11 +6368,11 @@ mod tests {
         );
         assert_eq!(
             ict_split_impl_identity(
-                "pyre_object::dictmultiobject::IntDictStrategy::<impl pyre_object::dictmultiobject::DictStrategy>"
+                "pyre_object::dictmultiobject::IntDictStrategy::<impl pyre_object::dictmultiobject::DictStrategyMethods>"
             ),
             (
                 "pyre_object::dictmultiobject::IntDictStrategy",
-                Some("DictStrategy")
+                Some("DictStrategyMethods")
             )
         );
         assert_eq!(
@@ -6370,103 +6382,44 @@ mod tests {
     }
 
     #[test]
-    fn ict_map_keys_rustc_vtable_slot_for_int_dict_length() {
+    fn ict_map_keys_typed_int_dict_length() {
         let _test_gil = crate::TestGilGuard::acquire();
-        let vtables = pyre_interpreter::dyn_impl_vtables();
-        let int_impl = vtables
-            .iter()
-            .find(|entry| entry.impl_key.ends_with("IntDictStrategy"))
-            .expect("IntDictStrategy vtable");
-        let mut offset = None;
-        for i in 0..descr_count() {
-            let BhDescr::Field {
-                name,
-                owner,
-                offset: off,
-                ..
-            } = load_descr_uncached(i)
-            else {
-                continue;
-            };
-            if name == "method_length"
-                && owner.contains("DictStrategy")
-                && (owner == "{vtable}" || owner.ends_with("::{vtable}"))
-            {
-                offset = Some(off);
-                break;
-            }
-        }
-        let offset = offset.expect("method_length FieldDescr on DictStrategy {{vtable}}");
-        let slot = unsafe { *((int_impl.vtable as *const u8).add(offset) as *const usize) };
-        assert_ne!(slot, 0, "rustc vtable slot for length must be non-null");
-        assert!(
-            indirectcalltarget_index_for_address(slot).is_some(),
-            "ICT map must key the rustc vtable slot {slot:#x} for IntDictStrategy::length"
-        );
-    }
-
-    fn rustc_vtable_method_slot(impl_key_suffix: &str, method: &str) -> usize {
-        let vtables = pyre_interpreter::dyn_impl_vtables();
-        let impl_entry = vtables
-            .iter()
-            .find(|entry| entry.impl_key.ends_with(impl_key_suffix))
-            .unwrap_or_else(|| panic!("{impl_key_suffix} vtable"));
-        let offset = vtable_method_slot_offsets()
-            .into_iter()
-            .find(|(trait_leaf, slot_method, _)| {
-                trait_leaf == impl_entry.trait_leaf && slot_method == method
-            })
-            .map(|(_, _, off)| off)
-            .unwrap_or_else(|| {
-                panic!(
-                    "method_{method} FieldDescr on {} {{vtable}}",
-                    impl_entry.trait_leaf
-                )
-            });
-        unsafe { *((impl_entry.vtable as *const u8).add(offset) as *const usize) }
+        let slot = pyre_object::dictmultiobject::int_dict_class::VTABLE.method_length as usize;
+        assert!(indirectcalltarget_index_for_address(slot).is_some());
     }
 
     #[test]
-    fn inherited_trait_defaults_name_module_dict_hashed_not_unicode_override() {
+    fn typed_dict_slots_do_not_use_dyn_trait_default_metadata() {
         let inherited = &jitcode_index().inherited_trait_defaults;
         assert!(
-            inherited.iter().any(|(impl_key, trait_leaf, method)| {
-                impl_key.ends_with("ModuleDictStrategy")
-                    && trait_leaf == "DictStrategy"
-                    && method == "getitem_str_hashed"
-            }),
-            "ModuleDictStrategy inherits DictStrategy::getitem_str_hashed: {inherited:?}"
-        );
-        assert!(
-            inherited.iter().all(|(impl_key, _, method)| {
-                !(impl_key.ends_with("UnicodeDictStrategy") && method == "getitem_str_hashed")
-            }),
-            "UnicodeDictStrategy overrides getitem_str_hashed: {inherited:?}"
+            inherited
+                .iter()
+                .all(|(_, trait_leaf, _)| trait_leaf != "DictStrategyMethods"),
+            "MethodsPBCRepr.redispatch_call uses typed dict slots: {inherited:?}"
         );
     }
 
     #[test]
     fn ict_trait_default_method_accepts_trait_path_without_impl_segment() {
-        let impls = pyre_interpreter::dyn_impl_vtables();
+        let impls = [pyre_interpreter::DynImplVtable {
+            impl_key: "fixture::Impl",
+            trait_leaf: "Provider",
+            vtable: std::ptr::null(),
+        }];
         assert_eq!(
-            ict_trait_default_method(
-                "pyre_object::dictmultiobject::DictStrategy::getitem_str_hashed",
-                impls,
-            ),
-            Some("getitem_str_hashed")
+            ict_trait_default_method("fixture::Provider::value", &impls),
+            Some("value")
         );
         assert_eq!(
-            ict_trait_default_method(
-                "pyre_object::celldict::ModuleDictStrategy::<impl pyre_object::dictmultiobject::DictStrategy>::getitem_str_hashed",
-                impls,
-            ),
+            ict_trait_default_method("fixture::Impl::<impl fixture::Provider>::value", &impls),
             None
         );
     }
 
     #[test]
     fn ict_map_keys_rustc_vtable_slot_for_module_dict_getitem_str_hashed() {
-        let slot = rustc_vtable_method_slot("ModuleDictStrategy", "getitem_str_hashed");
+        let slot =
+            pyre_object::celldict::module_dict_class::VTABLE.method_getitem_str_hashed as usize;
         assert_ne!(
             slot, 0,
             "rustc vtable slot for getitem_str_hashed must be non-null"
@@ -6484,14 +6437,15 @@ mod tests {
             .map(|p| p.display_name())
             .unwrap_or_default();
         assert!(
-            path.ends_with("DictStrategy::getitem_str_hashed") && !path.contains("<impl "),
+            path.ends_with("module_dict_class::getitem_str_hashed"),
             "inherited slot must bind the trait-default jitcode, got {path}"
         );
     }
 
     #[test]
     fn ict_map_keeps_unicode_dict_getitem_str_hashed_override() {
-        let slot = rustc_vtable_method_slot("UnicodeDictStrategy", "getitem_str_hashed");
+        let slot = pyre_object::dictmultiobject::unicode_dict_class::VTABLE
+            .method_getitem_str_hashed as usize;
         assert_ne!(
             slot, 0,
             "rustc vtable slot for getitem_str_hashed must be non-null"
@@ -6509,75 +6463,78 @@ mod tests {
             .map(|p| p.display_name())
             .unwrap_or_default();
         assert!(
-            path.contains("UnicodeDictStrategy"),
+            path.ends_with("unicode_dict_class::getitem_str_hashed"),
             "override slot must keep the impl jitcode, got {path}"
         );
     }
 
-    fn dict_strategy_method_offset(method: &str) -> usize {
-        let want = format!("method_{method}");
-        for i in 0..descr_count() {
-            let BhDescr::Field {
-                name,
-                owner,
-                offset: off,
-                ..
-            } = load_descr_uncached(i)
-            else {
-                continue;
-            };
-            if name == want
-                && owner.contains("DictStrategy")
-                && (owner == "{vtable}" || owner.ends_with("::{vtable}"))
-            {
-                return off;
-            }
-        }
-        panic!("method_{method} FieldDescr on DictStrategy {{vtable}}");
+    /// `DictStrategy::getitem_str_hashed` dispatches to the override of the
+    /// same method name. `perform_call` declines a callee folded onto the
+    /// current helper's address, and the override is not one.
+    #[test]
+    fn a_strategy_dispatcher_does_not_share_its_overrides_address() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        let dispatcher =
+            compute_pathed_jitcode_index("dictstrategy::DictStrategy::getitem_str_hashed")
+                .expect("the dispatcher has a jitcode");
+        let slot = pyre_object::dictmultiobject::unicode_dict_class::VTABLE
+            .method_getitem_str_hashed as usize;
+        let target = indirectcalltarget_index_for_address(slot).expect("the override is a target");
+        assert_ne!(dispatcher, target);
+        assert_eq!(
+            get_jitcode_by_index(dispatcher).expect("dispatcher").name,
+            get_jitcode_by_index(target).expect("override").name,
+        );
+        assert!(!jitcodes_share_fnaddr(dispatcher, target));
+        assert!(jitcodes_share_fnaddr(target, target));
     }
 
     #[test]
-    fn ict_map_keys_rustc_vtable_slot_for_every_dict_strategy_getitem() {
+    fn ict_map_keys_every_concrete_strategy_getitem() {
         let _test_gil = crate::TestGilGuard::acquire();
-        let offset = dict_strategy_method_offset("getitem");
-        let mut missing = Vec::new();
-        for entry in pyre_interpreter::dyn_impl_vtables() {
-            if entry.trait_leaf != "DictStrategy" {
-                continue;
-            }
-            let slot = unsafe { *((entry.vtable as *const u8).add(offset) as *const usize) };
-            let ict = indirectcalltarget_index_for_address(slot);
-            let bc = crate::state::bytecode_for_address(slot);
-            if slot == 0 || ict.is_none() || bc.is_none() {
-                missing.push(entry.impl_key);
-            }
+        let classes = [
+            &pyre_object::dictmultiobject::empty_dict_class::VTABLE,
+            &pyre_object::dictmultiobject::empty_kwargs_dict_class::VTABLE,
+            &pyre_object::dictmultiobject::object_dict_class::VTABLE,
+            &pyre_object::dictmultiobject::bytes_dict_class::VTABLE,
+            &pyre_object::dictmultiobject::unicode_dict_class::VTABLE,
+            &pyre_object::dictmultiobject::int_dict_class::VTABLE,
+            &pyre_object::identitydict::identity_dict_class::VTABLE,
+            &pyre_object::kwargsdict::kwargs_dict_class::VTABLE,
+            &pyre_object::celldict::module_dict_class::VTABLE,
+            &pyre_interpreter::objspace::std::mapdict::map_dict_class::VTABLE,
+            &pyre_interpreter::objspace::std::classdict::class_dict_class::VTABLE,
+        ];
+        for class in classes {
+            let slot = class.method_getitem as usize;
+            assert!(
+                indirectcalltarget_index_for_address(slot).is_some(),
+                "typed getitem slot {slot:#x}"
+            );
+            assert!(crate::state::bytecode_for_address(slot).is_some());
         }
-        assert!(
-            missing.is_empty(),
-            "DictStrategy::getitem rustc vtable slots must resolve through bytecode_for_address: {missing:?}"
-        );
     }
 
     #[test]
     fn bytecode_for_address_skips_class_dict_inherent_getitem_wtf8_symbolic_fnaddr() {
         let _test_gil = crate::TestGilGuard::acquire();
-        // Inherent `ClassDictStrategySlot::getitem_wtf8` has no rustc vtable slot, so
+        // Inherent `ClassDictStrategy::getitem_wtf8` has no rustc vtable slot, so
         // `Assembler.indirectcalltargets` never names it.
         // `pyjitpl.py bytecode_for_address` is `indirectcall_dict.get`;
         // the Const funcbox stays a residual (`do_residual_call`).
-        let path = "objspace::std::classdict::ClassDictStrategySlot::getitem_wtf8";
+        let path = "objspace::std::classdict::ClassDictStrategy::getitem_wtf8";
         let index = compute_pathed_jitcode_index(path)
-            .expect("ClassDictStrategySlot::getitem_wtf8 must have a compiled jitcode");
+            .expect("ClassDictStrategy::getitem_wtf8 must have a compiled jitcode");
         let jitcode = get_jitcode_by_index(index).expect("index resolves");
         let addr = crate::runtime_fnaddr_patch::runtime_fnaddr(jitcode.fnaddr) as usize;
         assert_ne!(addr, 0);
         assert!(
             indirectcalltarget_index_for_address(addr).is_none(),
-            "ClassDictStrategySlot::getitem_wtf8 must stay off the ICT map"
+            "ClassDictStrategy::getitem_wtf8 must stay off the ICT map"
         );
         assert!(
             crate::state::bytecode_for_address(addr).is_none(),
-            "bytecode_for_address must miss a non-ICT ClassDictStrategySlot::getitem_wtf8 hash"
+            "bytecode_for_address must miss a non-ICT ClassDictStrategy::getitem_wtf8 hash"
         );
     }
 

@@ -2867,7 +2867,7 @@ fn arg_err(e: ArgErr) -> crate::PyError {
 /// - `type_methods::resolve_dict_backing` (`type_methods.rs`)
 /// - `dictmultiobject::is_module_dict` / `w_module_dict_is_object_strategy`
 ///   (`dictmultiobject.rs`); else `is_dict` / `is_frozendict` (`pyobject.rs`)
-///   plus `W_DictObject.dstrategy.kind` (`dictmultiobject.rs`)
+///   plus `W_DictObject.dstrategy.strategy_kind()` (`dictmultiobject.rs`)
 /// - object strategy: [`kwdefaults_storage_lookup_str_at`]
 /// - otherwise `Signature::argname_at` (`gateway.rs`) →
 ///   `unicodeobject::prebuilt_str_storage`, then identity
@@ -2898,7 +2898,7 @@ pub(crate) fn kwdefaults_finditem_str_at(
         } else if pyre_object::is_dict(backing) || pyre_object::is_frozendict(backing) {
             (*(backing as *const pyre_object::W_DictObject))
                 .dstrategy
-                .kind
+                .strategy_kind()
                 == pyre_object::StrategyKind::Object
         } else {
             false

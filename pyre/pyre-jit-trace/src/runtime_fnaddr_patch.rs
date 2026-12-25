@@ -2753,18 +2753,16 @@ mod tests {
     }
 
     #[test]
-    fn patch_constants_i_resolves_vtable_reloc_module_dict_strategy() {
+    fn patch_constants_i_resolves_set_strategy_vtable_reloc() {
         let _test_gil = crate::TestGilGuard::acquire();
         use majit_jitcode::jitcode::{ConstIRelocDescriptor, ConstIRelocKind};
 
         let tables = pyre_interpreter::dyn_impl_vtables();
         let entry = tables
             .iter()
-            .find(|e| {
-                e.impl_key.ends_with("::ModuleDictStrategy") && e.trait_leaf == "DictStrategy"
-            })
-            .expect("ModuleDictStrategy DictStrategy vtable");
-        let jc = JitCode::new("vtable_reloc_module_dict_strategy");
+            .find(|e| e.impl_key.ends_with("::IntegerSetStrategy") && e.trait_leaf == "SetStrategy")
+            .expect("IntegerSetStrategy SetStrategy vtable");
+        let jc = JitCode::new("vtable_reloc_set_strategy");
         jc.set_body(JitCodeBody {
             constants_i: vec![0],
             reloc_consts_i: vec![ConstIRelocDescriptor {
@@ -2783,7 +2781,7 @@ mod tests {
 
     #[test]
     #[should_panic(
-        expected = "unresolved dyn impl vtable `no_such_crate::GhostStrategy` `DictStrategy`"
+        expected = "unresolved dyn impl vtable `no_such_crate::GhostStrategy` `DictStrategyMethods`"
     )]
     fn patch_constants_i_panics_on_unresolved_vtable_reloc() {
         use majit_jitcode::jitcode::{ConstIRelocDescriptor, ConstIRelocKind};
@@ -2795,7 +2793,7 @@ mod tests {
                 constants_i_index: 0,
                 kind: ConstIRelocKind::Vtable {
                     impl_key: "no_such_crate::GhostStrategy".to_string(),
-                    trait_leaf: "DictStrategy".to_string(),
+                    trait_leaf: "DictStrategyMethods".to_string(),
                 },
             }],
             ..Default::default()
