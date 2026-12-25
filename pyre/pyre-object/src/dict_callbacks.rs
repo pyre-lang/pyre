@@ -27,6 +27,11 @@ use crate::dictmultiobject::{ObjectKeyBuildHasher, ObjectKeyEqFn, ObjectKeyHashF
 use std::sync::OnceLock;
 
 /// Interpreter-owned object-key callbacks installed once at boot.
+///
+/// The table is never rewritten, so a callback read from the constant
+/// `interpreter_callbacks` result is itself a constant (`rclass.py`
+/// `_immutable_fields_`), as `space.hash_w` is upstream.
+#[majit_macros::jit_immutable_fields("eq_w", "hash_w", "hash_str", "compares_by_identity")]
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct InterpreterObjectCallbacks {
@@ -68,38 +73,32 @@ pub fn register_interpreter_object_callbacks(cb: InterpreterObjectCallbacks) {
 /// Copy of the installed callbacks, or `None` before boot.
 ///
 /// Boot and tests read this. Annotated call-time eq/hash go through
-/// one per-callback registry reader, not this four-pointer `Option`.
+/// `interpreter_callbacks`, not this four-pointer `Option`.
 pub fn interpreter_object_callbacks() -> Option<InterpreterObjectCallbacks> {
     INTERPRETER_OBJECT_CALLBACKS.get().copied()
 }
 
-/// Installed `eq_w`, or `None` before boot.
+/// The installed callback table, or null before boot.
 ///
 /// `rlib/jit.py` `elidable`: boot registers the callbacks once
 /// (`init_jit_hooks`) before the first custom table and before any trace,
-/// so the result is a constant of the running process, as `space.eq_w` is
-/// a prebuilt constant in the translated interpreter.
-#[cfg(not(test))]
+/// so the result is a constant of the running process, as `space.eq_w` and
+/// `space.hash_w` are prebuilt constants in the translated interpreter.
+///
+/// The caller loads `eq_w` / `hash_w` from the table and calls it. The
+/// functions stored in that field are the call's `c_graphs` (`rpbc.py`
+/// `FunctionReprBase.call`); a function pointer returned from here would
+/// carry no such set, and a trace that reaches the call would abort.
 #[majit_macros::elidable]
-fn interpreter_eq_w() -> Option<ObjectKeyEqFn> {
-    INTERPRETER_OBJECT_CALLBACKS
-        .get()
-        .copied()
-        .map(|cb| cb.eq_w)
-}
-
-/// Installed `hash_w`, or `None` before boot. Elidable for the reason
-/// given on `interpreter_eq_w`.
-#[majit_macros::elidable]
-fn interpreter_hash_w() -> Option<ObjectKeyHashFn> {
-    INTERPRETER_OBJECT_CALLBACKS
-        .get()
-        .copied()
-        .map(|cb| cb.hash_w)
+fn interpreter_callbacks() -> *const InterpreterObjectCallbacks {
+    match INTERPRETER_OBJECT_CALLBACKS.get() {
+        Some(cb) => cb,
+        None => std::ptr::null(),
+    }
 }
 
 /// Installed `hash_str`, or `None` before boot. Elidable for the reason
-/// given on `interpreter_eq_w`.
+/// given on `interpreter_callbacks`.
 #[cfg(not(test))]
 #[majit_macros::elidable]
 pub(crate) fn interpreter_hash_str() -> Option<HashStrHookFn> {
@@ -110,7 +109,7 @@ pub(crate) fn interpreter_hash_str() -> Option<HashStrHookFn> {
 }
 
 /// Installed `compares_by_identity`, or `None` before boot. Elidable for
-/// the reason given on `interpreter_eq_w`.
+/// the reason given on `interpreter_callbacks`.
 #[cfg(not(test))]
 #[majit_macros::elidable]
 pub(crate) fn interpreter_compares_by_identity() -> Option<ComparesByIdentityHookFn> {
@@ -264,7 +263,7 @@ pub(crate) use object_callbacks_test_owner::{
 ///
 /// The stored word is this item (`dictdef.py` `DictKey.update_rdict_annotations`
 /// SomePBC), not a registry trampoline. At call time the registry is
-/// read through one elidable reader per callback. pyre-object unit tests install a
+/// read through `interpreter_callbacks`. pyre-object unit tests install a
 /// test-guard `eq_w` on the owner thread; that callback wins so a
 /// sibling test's process registry cannot replace it. With no guard,
 /// tests stay on the builtin ladder: the process `OnceLock` may already
@@ -279,9 +278,13 @@ pub unsafe fn space_eq_w(a: PyObjectRef, b: PyObjectRef) -> bool {
         crate::dictmultiobject::dict_keys_equal(a, b)
     }
     #[cfg(not(test))]
-    match interpreter_eq_w() {
-        Some(eq) => eq(a, b),
-        None => crate::dictmultiobject::dict_keys_equal(a, b),
+    {
+        let callbacks = interpreter_callbacks();
+        if callbacks.is_null() {
+            crate::dictmultiobject::dict_keys_equal(a, b)
+        } else {
+            ((*callbacks).eq_w)(a, b)
+        }
     }
 }
 
@@ -291,7 +294,7 @@ pub unsafe fn space_eq_w(a: PyObjectRef, b: PyObjectRef) -> bool {
 /// lookups that hash only to raise for unhashable keys).
 ///
 /// The stored word is this item. At call time the registry is read
-/// through one elidable reader per callback; absent,
+/// through `interpreter_callbacks`; absent,
 /// [`crate::dict_eq_hook::missing_hash_hook`]. pyre-object unit tests
 /// install a test-guard `hash_w` on the owner thread; that callback
 /// wins so a sibling test's process registry cannot replace it.
@@ -300,9 +303,11 @@ pub unsafe fn space_hash_w(obj: PyObjectRef) -> i64 {
     if let Some(hash) = test_object_callback_slots().and_then(|s| s.hash_w) {
         return hash(obj);
     }
-    match interpreter_hash_w() {
-        Some(hash) => hash(obj),
-        None => crate::dict_eq_hook::missing_hash_hook(),
+    let callbacks = interpreter_callbacks();
+    if callbacks.is_null() {
+        crate::dict_eq_hook::missing_hash_hook()
+    } else {
+        ((*callbacks).hash_w)(obj)
     }
 }
 

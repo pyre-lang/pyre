@@ -1556,8 +1556,9 @@ where
     }
     // Wrong type: `switch_to_object_strategy`, then digest insertion.
     // `getdict_w` raises before the strategy word is published.
-    switch_to_object_strategy(crate::gc_roots::shadow_stack_get(obj_slot))
-        .map_err(SetUpdateError::Key)?;
+    if let Err(err) = switch_to_object_strategy(crate::gc_roots::shadow_stack_get(obj_slot)) {
+        return Err(SetUpdateError::Key(err));
+    }
     set_insert_key_with_hash_unlocked(
         crate::gc_roots::shadow_stack_get(obj_slot),
         crate::dictmultiobject::ObjectKey(crate::gc_roots::shadow_stack_get(key_slot)),
@@ -1585,7 +1586,9 @@ where
         unwrapped_store(strategy, roots.get(base), key)?;
         return Ok(());
     }
-    switch_to_object_strategy(roots.get(base)).map_err(SetUpdateError::Key)?;
+    if let Err(err) = switch_to_object_strategy(roots.get(base)) {
+        return Err(SetUpdateError::Key(err));
+    }
     let w_set = roots.get(base);
     let status = (*(w_set as *const W_SetObject))
         .strategy

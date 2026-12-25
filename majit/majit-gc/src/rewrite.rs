@@ -500,23 +500,11 @@ pub struct GcRewriterImpl {
     pub malloc_unicode_fn: i64,
     /// gc.py `generate_function('malloc_big_fixedsize', ...)` function addr.
     /// Consumed by `rewrite.py gen_malloc_fixedsize` framework-GC arm
-    /// when a fixed-size NEW exceeds the nursery threshold.
+    /// when a fixed-size NEW exceeds the nursery threshold, or its size descr
+    /// is [`majit_ir::descr::SizeDescr::non_moving`]: the helper is
+    /// `external_malloc(alloc_young=True)` at every size, so the address is
+    /// stable and an unreached object is freed by the next minor.
     pub malloc_big_fixedsize_fn: i64,
-    /// Old-generation twin of [`Self::malloc_big_fixedsize_fn`], selected by
-    /// `gen_malloc_fixedsize` when the size descr is
-    /// [`majit_ir::descr::SizeDescr::non_moving`].  Same call signature, so it
-    /// shares `malloc_big_fixedsize_descr`; only the allocator differs.
-    ///
-    /// Upstream has no such twin: `gen_malloc_fixedsize` is reached only by an
-    /// oversized NEW there, and an oversized object is non-moving whichever arm
-    /// it takes.  The same generator is reused for a descr that demands a
-    /// non-moving address at *any* size —
-    /// `W_OBJECT_OBJECT_DESCR_GROUP.size_descr` and
-    /// `W_OBJECT_OBJECT_USER_SIZE_DESCR` are the live ones — and that
-    /// demand is not something `malloc_big_fixedsize`'s own allocator can
-    /// answer any more, now that it dispatches on size and its small arm
-    /// is the nursery.
-    pub malloc_big_fixedsize_oldgen_fn: i64,
     /// gc.py:45 `self.malloc_array_descr = get_call_descr(...)`.
     pub malloc_array_descr: DescrRef,
     /// gc.py:45 `self.malloc_array_nonstandard_descr = get_call_descr(...)`.
@@ -1431,9 +1419,7 @@ impl GcRewriterImpl {
         // helper so `gen_malloc_fixedsize` does NOT call
         // `gen_initialize_tid` after the fact.
         // A descr marked `non_moving` declines the nursery the same way an
-        // oversized one does, and lands on the same generator; there it picks
-        // `malloc_big_fixedsize_oldgen_fn`, because the upstream helper answers
-        // by size and would put a small non-moving struct in the nursery.
+        // oversized one does, and lands on the same generator and helper.
         let nursery_ref = if descr.non_moving() {
             None
         } else {
@@ -2067,11 +2053,7 @@ impl GcRewriterImpl {
             0,
             "rewrite.py:785 `assert (size & (WORD-1)) == 0` — size must be word-aligned"
         );
-        let fn_ref = st.const_int(if non_moving {
-            self.malloc_big_fixedsize_oldgen_fn
-        } else {
-            self.malloc_big_fixedsize_fn
-        });
+        let fn_ref = st.const_int(self.malloc_big_fixedsize_fn);
         let size_ref = st.const_int(size as i64);
         let typeid_ref = st.const_int(type_id as i64);
         let result = self.gen_call_malloc_gc(
@@ -2082,7 +2064,9 @@ impl GcRewriterImpl {
         );
         // rewrite.py: "mark 'v_result' as freshly malloced, so not needing a
         // write barrier (this is always true because it's a fixed-size
-        // object)".
+        // object)". A `non_moving` descr keeps its barrier: its type may carry
+        // an old-style finalizer, and `type_alloc_may_be_young` births that one
+        // old.
         if !non_moving && crate::collector::young_rawmalloc_enabled() {
             st.remember_wb(&result);
         }
@@ -4009,7 +3993,6 @@ mod tests {
     const TEST_MALLOC_STR_FN: i64 = 0x3333;
     const TEST_MALLOC_UNICODE_FN: i64 = 0x4444;
     const TEST_MALLOC_BIG_FIXEDSIZE_FN: i64 = 0x5555;
-    const TEST_MALLOC_BIG_FIXEDSIZE_OLDGEN_FN: i64 = 0x5556;
 
     // ── Minimal concrete descriptor implementations for testing ──
 
@@ -4263,7 +4246,6 @@ mod tests {
             malloc_str_fn: TEST_MALLOC_STR_FN,
             malloc_unicode_fn: TEST_MALLOC_UNICODE_FN,
             malloc_big_fixedsize_fn: TEST_MALLOC_BIG_FIXEDSIZE_FN,
-            malloc_big_fixedsize_oldgen_fn: TEST_MALLOC_BIG_FIXEDSIZE_OLDGEN_FN,
             malloc_array_descr: majit_ir::malloc_array_calldescr(&mut cache),
             malloc_array_nonstandard_descr: majit_ir::malloc_array_nonstandard_calldescr(
                 &mut cache,
@@ -4504,8 +4486,8 @@ mod tests {
     }
 
     /// A `non_moving` descr takes the `malloc_big_fixedsize` helper even at a
-    /// size the nursery would happily accept, so the object is born in the
-    /// non-moving old generation. The size the helper is handed is still the
+    /// size the nursery would happily accept, so the object is born at a
+    /// stable address. The size the helper is handed is still the
     /// headered total, and no separate `gen_initialize_tid` follows — the
     /// helper stamps the tid itself.
     #[test]
@@ -4536,9 +4518,8 @@ mod tests {
                 .to_opref()
                 .inline_const_bits()
                 .expect("malloc_big_fixedsize fn const"),
-            TEST_MALLOC_BIG_FIXEDSIZE_OLDGEN_FN,
-            "a non_moving descr takes the old-generation twin: the plain helper \
-             dispatches on size and would nursery-allocate this one"
+            TEST_MALLOC_BIG_FIXEDSIZE_FN,
+            "a non_moving descr takes the same helper as an oversized one"
         );
         assert_eq!(
             result[0]
@@ -6855,7 +6836,6 @@ mod tests {
             malloc_str_fn: TEST_MALLOC_STR_FN,
             malloc_unicode_fn: TEST_MALLOC_UNICODE_FN,
             malloc_big_fixedsize_fn: TEST_MALLOC_BIG_FIXEDSIZE_FN,
-            malloc_big_fixedsize_oldgen_fn: TEST_MALLOC_BIG_FIXEDSIZE_OLDGEN_FN,
             malloc_array_descr: majit_ir::malloc_array_calldescr(&mut cache),
             malloc_array_nonstandard_descr: majit_ir::malloc_array_nonstandard_calldescr(
                 &mut cache,
@@ -6912,9 +6892,9 @@ mod tests {
         );
     }
 
-    /// The `non_moving` twin gets no stamp: it births in the old generation,
-    /// where a young pointer stored under an elided barrier would be lost at
-    /// the next minor.
+    /// A `non_moving` allocation gets no stamp: a type with an old-style
+    /// finalizer is born old, where a young pointer stored under an elided
+    /// barrier would be lost at the next minor.
     #[test]
     fn test_setfield_gc_after_non_moving_alloc_keeps_wb() {
         let arena = CompileArena::new();
@@ -6939,7 +6919,7 @@ mod tests {
                 .filter(|o| o.opcode == OpCode::CallR)
                 .filter_map(|o| o.arg(0).to_opref().inline_const_bits())
                 .collect::<Vec<_>>(),
-            vec![TEST_MALLOC_BIG_FIXEDSIZE_OLDGEN_FN]
+            vec![TEST_MALLOC_BIG_FIXEDSIZE_FN]
         );
         assert_eq!(
             result
@@ -6947,7 +6927,7 @@ mod tests {
                 .filter(|o| o.opcode == OpCode::CondCallGcWb)
                 .count(),
             1,
-            "an old-generation birth keeps its barrier"
+            "a non_moving birth keeps its barrier"
         );
     }
 

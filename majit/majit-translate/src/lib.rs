@@ -1769,6 +1769,56 @@ mod target_fnaddr_manifest_tests {
         assert!(!residual_row.abi_by_path_fallback);
     }
 
+    /// A residual call that names one instance of a generic function mints
+    /// that instance's own `getfunctionptr(graph)`. The row keeps the
+    /// calldescr and the instance's identity, so an adapter can be planned.
+    #[test]
+    fn residual_generic_instance_keeps_signature_and_identity() {
+        let mut cc = call::CallControl::new();
+        let identity = crate::model::GraphIdentity {
+            owner_artifact: "example_runtime".into(),
+            decl: Some(41),
+            instance_args: vec!["example_runtime::Key".into(), "()".into()],
+            instance_type_argc: 2,
+            ..Default::default()
+        };
+        let target = CallTarget::function_path(["example_runtime", "resize_generic_instance"])
+            .with_graph_identity(identity.clone())
+            .with_generic_rust_args(identity.instance_args.clone());
+
+        let mut caller = FunctionGraph::new("resize_generic_caller");
+        let table = caller.alloc_value_var_with_type(crate::ConcreteType::GcRef);
+        caller.push_inputarg_var(caller.startblock, table.clone());
+        caller.push_op_var(
+            caller.startblock,
+            OpKind::Call {
+                target,
+                args: vec![crate::model::LinkArg::Value(table)],
+                result_ty: ValueType::Void,
+            },
+            false,
+        );
+        caller.set_return(caller.startblock, None);
+        let config = crate::jtransform::GraphTransformConfig::default();
+        let _ = crate::jtransform::Transformer::new(&config)
+            .with_callcontrol(&mut cc)
+            .transform(&caller);
+
+        let paths: Vec<(i64, String)> = call::symbolic_fnaddr_paths_snapshot()
+            .into_iter()
+            .filter(|(_, path)| path.contains("resize_generic_instance::<"))
+            .collect();
+        let targets =
+            symbolic_fnaddr_targets_from(&paths, &cc, &SymbolicTargetDeclIndexes::empty());
+        let [row] = targets.as_slice() else {
+            panic!("one row for the instance, got {targets:?}");
+        };
+        assert_eq!(row.abi.as_deref(), Some("w>v"));
+        assert!(!row.abi_by_path_fallback);
+        assert_eq!(row.identity.instance_args, identity.instance_args);
+        assert_eq!(row.identity.decl, identity.decl);
+    }
+
     #[test]
     #[should_panic(expected = "invalid target function declaration manifest")]
     fn unsupported_manifest_version_is_rejected() {

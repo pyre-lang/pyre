@@ -1392,6 +1392,19 @@ fn setitem_void_residual_has_a_concrete_graph() {
         .iter()
         .filter(|f| f.name.contains("ll_dict_setitem_lookup_done_orig") && f.name.contains("i64"))
         .collect();
+    // `GcRefOffsets::NEEDS_WRITE_BARRIER` of `S::Key` is the selected impl's
+    // literal. Left unresolved it stamps `dont_look_inside`, and the call
+    // from `ll_dict_setitem_lookup_done` has no jitcode to enter.
+    assert!(
+        insertion_bodies
+            .iter()
+            .all(|f| !f.hints.iter().any(|hint| hint == "dont_look_inside")),
+        "the insertion body must stay look-inside: {:?}",
+        insertion_bodies
+            .iter()
+            .map(|f| (&f.name, &f.hints))
+            .collect::<Vec<_>>()
+    );
     assert!(
         insertion_bodies.iter().any(|f| {
             f.graph().blocks.iter().any(|block| {

@@ -17370,6 +17370,10 @@ impl CallControl {
     /// Residual `ConstFnAddr` mint: the calldescr is the one
     /// `handle_residual_call` already built from the call's lowered
     /// arg/result types (`jtransform.py handle_residual_call`).
+    ///
+    /// `path` is the template's spelling or one instance's
+    /// (`residual_instance_callpath`). `getfunctionptr(graph)` is the same
+    /// operation for both, so both record the graph `target` names.
     pub(crate) fn record_residual_fnaddr_signature(
         &self,
         path: &str,
@@ -17387,6 +17391,7 @@ impl CallControl {
             signature.exception_transformed = graph.exceptiontransformed;
             signature.source_params = cheap_source_params(&graph, &self.raw_alloc_flavor_structs);
         }
+        self.record_symbolic_fnaddr_identity(path, self.graph_identity_for_target(target, path));
         self.record_symbolic_fnaddr_signature(path, signature, true);
     }
 

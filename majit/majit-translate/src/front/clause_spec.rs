@@ -1006,7 +1006,8 @@ pub(crate) fn to_string_str_unstructured(
     Some(u)
 }
 
-/// Trait-impl id of a resolved trait call. `None` for a `Clause` ref.
+/// Trait-impl id of a resolved trait call or associated const, given as
+/// its `[trait ref, item index]` pair. `None` for a `Clause` ref.
 pub(crate) fn resolved_trait_impl_id(payload: &Value, llbc: &Llbc) -> Option<u64> {
     let arr = payload.as_array()?;
     let mut path = Vec::new();

@@ -2546,7 +2546,6 @@ pub fn gc_rewriter() -> majit_gc::rewrite::GcRewriterImpl {
         malloc_str_fn: wasm_malloc_str as *const () as i64,
         malloc_unicode_fn: wasm_malloc_unicode as *const () as i64,
         malloc_big_fixedsize_fn: wasm_malloc_big_fixedsize as *const () as i64,
-        malloc_big_fixedsize_oldgen_fn: wasm_malloc_big_fixedsize_oldgen as *const () as i64,
         malloc_array_descr: majit_ir::malloc_array_calldescr(&mut cache),
         malloc_array_nonstandard_descr: majit_ir::malloc_array_nonstandard_calldescr(&mut cache),
         malloc_str_descr: majit_ir::malloc_str_calldescr(&mut cache),
@@ -2618,11 +2617,6 @@ pub extern "C" fn wasm_malloc_big_fixedsize(size: i64, type_id: i64) -> i64 {
     oom_signal_if_zero(wasm_alloc_young_nonmoving_typed(type_id as u32, payload).0 as i64)
 }
 
-/// `malloc_big_fixedsize` old-generation twin for a `non_moving` size descr.
-pub extern "C" fn wasm_malloc_big_fixedsize_oldgen(size: i64, type_id: i64) -> i64 {
-    let payload = (size as usize).saturating_sub(majit_gc::header::GcHeader::SIZE);
-    wasm_jit_alloc_oldgen(type_id, payload as i64)
-}
 /// Exact guest-side implementation for the JIT IR's `FloatMod`. Keeping this
 /// in the interpreter module avoids both an incorrect arithmetic expansion
 /// (wasm has no remainder instruction) and a guest→host→guest call.
@@ -8405,10 +8399,6 @@ mod tests {
         assert_eq!(
             rewriter.malloc_big_fixedsize_fn,
             wasm_malloc_big_fixedsize as *const () as i64
-        );
-        assert_eq!(
-            rewriter.malloc_big_fixedsize_oldgen_fn,
-            wasm_malloc_big_fixedsize_oldgen as *const () as i64
         );
     }
 

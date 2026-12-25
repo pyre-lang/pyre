@@ -11813,10 +11813,11 @@ impl<'a> Lowering<'a> {
         value: &serde_json::Value,
     ) -> Option<u64> {
         let kind = self.llbc.const_expr_kind(value)?;
-        let pair = kind.as_object()?.get("TraitConst")?.as_array()?;
-        let trait_ref = pair.first()?;
-        let index = usize::try_from(pair.get(1)?.as_u64()?).ok()?;
-        let impl_id = traitref_impl_id(trait_ref, self.llbc, 0)?;
+        let trait_const = kind.as_object()?.get("TraitConst")?;
+        let index = usize::try_from(trait_const.get(1)?.as_u64()?).ok()?;
+        // `S::Key: GcRefOffsets` reaches the impl through a `ParentClause`
+        // of the selected `S` impl (`resolve_trait_ref`).
+        let impl_id = crate::front::clause_spec::resolved_trait_impl_id(trait_const, self.llbc)?;
         self.llbc
             .trait_impl_by_id(impl_id)?
             .get("consts")?

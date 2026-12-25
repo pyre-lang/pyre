@@ -9742,7 +9742,7 @@ fn const_immediates(bytes: &[u8]) -> Vec<i64> {
 }
 
 #[test]
-fn test_non_moving_descr_allocates_through_the_oldgen_helper() {
+fn test_non_moving_descr_declines_the_nursery() {
     use majit_ir::descr::{SimpleArrayDescr, SimpleSizeDescr};
     use std::sync::Arc;
 
@@ -9773,12 +9773,12 @@ fn test_non_moving_descr_allocates_through_the_oldgen_helper() {
         .filter(|op| op.opcode == OpCode::CallR)
         .filter_map(|op| op.arg(0).to_opref().inline_const_bits())
         .collect();
-    let fixed_oldgen = majit_backend_wasm::wasm_malloc_big_fixedsize_oldgen as *const () as i64;
+    let fixed = majit_backend_wasm::wasm_malloc_big_fixedsize as *const () as i64;
     let array_oldgen = majit_backend_wasm::wasm_malloc_array_nonstandard_oldgen as *const () as i64;
     let array_oldgen_std = majit_backend_wasm::wasm_malloc_array_oldgen as *const () as i64;
     assert!(
-        call_r_targets.contains(&fixed_oldgen),
-        "non_moving New must CallR wasm_malloc_big_fixedsize_oldgen (rewrite.rs gen_malloc_fixedsize): {call_r_targets:?}"
+        call_r_targets.contains(&fixed),
+        "non_moving New must CallR wasm_malloc_big_fixedsize (rewrite.rs gen_malloc_fixedsize): {call_r_targets:?}"
     );
     assert!(
         call_r_targets.contains(&array_oldgen) || call_r_targets.contains(&array_oldgen_std),
@@ -9793,12 +9793,12 @@ fn test_non_moving_descr_allocates_through_the_oldgen_helper() {
     assert_eq!(
         import_func_type(&bytes, "jit_call"),
         None,
-        "oldgen malloc must be an in-module call_indirect, not jit_call"
+        "non_moving malloc must be an in-module call_indirect, not jit_call"
     );
     assert_eq!(import_func_type(&bytes, "jit_call_compact"), None);
     assert!(
         has_table_import(&bytes),
-        "oldgen malloc is call_indirect through the residual table"
+        "non_moving malloc is call_indirect through the residual table"
     );
     let (calls, _) = indirect_call_types_and_drop_count(&bytes);
     assert!(

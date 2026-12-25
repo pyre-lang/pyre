@@ -4344,8 +4344,14 @@ fn raw_fixedsize_alloc_typed(type_id: u32, size: usize) -> u64 {
 /// register, a `virtuals_ptr_cache` slot or a trace box, all of which a minor
 /// collection walks and forwards. NULL when no collector is installed or the
 /// allocation fails.
-fn cranelift_alloc_nursery_typed_clear(type_id: u32, payload_size: usize) -> usize {
+///
+/// A `non_moving` descr takes `external_malloc(alloc_young=True)` instead,
+/// as the compiled `new` of the same struct does.
+fn cranelift_bh_alloc_typed_clear(type_id: u32, payload_size: usize, non_moving: bool) -> usize {
     with_cranelift_gc_collecting(|gc| {
+        if non_moving {
+            return gc.alloc_young_nonmoving_typed(type_id, payload_size).0;
+        }
         let obj = gc.alloc_nursery_typed(type_id, payload_size);
         if !obj.is_null() {
             unsafe { std::ptr::write_bytes(obj.0 as *mut u8, 0, payload_size) };
@@ -4402,14 +4408,6 @@ extern "C" fn gc_malloc_big_fixedsize_helper(size: u64, type_id: u64) -> u64 {
         type_id as u32,
         payload,
     ))
-}
-
-/// `malloc_big_fixedsize`'s old-generation twin, selected by
-/// `gen_malloc_fixedsize` for a `non_moving` size descr.  Takes the same
-/// arguments and stamps the type id the same way; only the allocator differs.
-extern "C" fn gc_malloc_big_fixedsize_oldgen_helper(size: u64, type_id: u64) -> u64 {
-    let payload = (size as usize).saturating_sub(GcHeader::SIZE);
-    oom_signal_if_zero(active_runtime_alloc_oldgen_typed(type_id as u32, payload))
 }
 
 /// gc.py `malloc_str(length)` — but the upstream closure captures
@@ -11914,8 +11912,6 @@ impl CraneliftMut {
             malloc_str_fn: gc_malloc_str_helper as *const () as i64,
             malloc_unicode_fn: gc_malloc_unicode_helper as *const () as i64,
             malloc_big_fixedsize_fn: gc_malloc_big_fixedsize_helper as *const () as i64,
-            malloc_big_fixedsize_oldgen_fn: gc_malloc_big_fixedsize_oldgen_helper as *const ()
-                as i64,
             malloc_array_descr: majit_ir::malloc_array_calldescr(&mut cache),
             malloc_array_nonstandard_descr: majit_ir::malloc_array_nonstandard_calldescr(
                 &mut cache,
@@ -22929,7 +22925,7 @@ impl majit_backend::Backend for CraneliftBackend {
     fn bh_new(&self, sizedescr: &majit_jitcode::jitcode::BhDescr) -> i64 {
         let size = sizedescr.as_size();
         // `_bh_malloc` → `do_malloc_fixedsize_clear`: a typed struct is born
-        // in the nursery (`cranelift_alloc_nursery_typed_clear`).
+        // in the nursery (`cranelift_bh_alloc_typed_clear`).
         //
         // A headerless struct lives in the interpreter's own
         // `headerless_structs` pool and carries no `type_id` word at
@@ -22943,7 +22939,9 @@ impl majit_backend::Backend for CraneliftBackend {
         } else {
             match sizedescr.resolve_gc_tid() {
                 0 => 0,
-                type_id => cranelift_alloc_nursery_typed_clear(type_id, size) as i64,
+                type_id => {
+                    cranelift_bh_alloc_typed_clear(type_id, size, sizedescr.is_non_moving()) as i64
+                }
             }
         };
         if gc_ptr != 0 {
@@ -22976,7 +22974,7 @@ impl majit_backend::Backend for CraneliftBackend {
         let type_id = sizedescr.resolve_gc_tid();
         // `_bh_malloc` → `do_malloc_fixedsize_clear`, as in `bh_new`.
         let ptr = if type_id != 0 {
-            cranelift_alloc_nursery_typed_clear(type_id, size) as *mut u8
+            cranelift_bh_alloc_typed_clear(type_id, size, sizedescr.is_non_moving()) as *mut u8
         } else {
             let layout = std::alloc::Layout::from_size_align(size, 8)
                 .unwrap_or(std::alloc::Layout::new::<u8>());
@@ -24133,6 +24131,57 @@ mod tests {
         let backend = CraneliftBackend::with_gc_allocator(Box::new(gc));
         backend.attach_default_test_descrs();
         backend
+    }
+
+    /// The compiled `new` of a `non_moving` struct declines the nursery, so
+    /// the blackhole's `new` of the same STRUCT must as well: the host keeps
+    /// raw pointers to it across a minor collection.
+    #[test]
+    fn bh_new_of_a_non_moving_struct_declines_the_nursery() {
+        use majit_backend::Backend;
+        let _test_gil = crate::test_gil();
+        let mut gc = MiniMarkGC::new();
+        gc.register_type(TypeInfo::simple(8));
+        let tid = gc.register_type(TypeInfo::simple(32));
+        assert_ne!(tid, 0);
+        let backend = backend_with_gc(gc);
+
+        let struct_of = |key: u64, non_moving: bool| {
+            let mut sd = majit_ir::descr::SimpleSizeDescr::new(0, 32, tid);
+            sd.set_cache_key(key);
+            sd.set_non_moving(non_moving);
+            majit_ir::descr::gc_cache().lock().register_keyed_size(
+                majit_ir::descr::LLType::Struct(key),
+                std::sync::Arc::new(sd),
+            );
+            majit_jitcode::jitcode::BhDescr::Size {
+                size: 32,
+                type_id: key,
+                vtable: 0,
+                owner: String::new(),
+                all_fielddescrs: Vec::new(),
+                is_gc_managed: true,
+            }
+        };
+        let stable = struct_of(0xc4a9_e11f_5a1e_0001, true);
+        let movable = struct_of(0xc4a9_e11f_5a1e_0002, false);
+        assert!(stable.is_non_moving());
+        assert!(!movable.is_non_moving());
+
+        let free = || with_cranelift_gc(|gc| gc.nursery_free() as usize).expect("gc");
+        let before = free();
+        let ptr = backend.bh_new(&stable);
+        assert_ne!(ptr, 0);
+        assert_eq!(
+            free(),
+            before,
+            "a non_moving birth leaves the nursery alone"
+        );
+        assert_eq!(unsafe { *(ptr as *const [u64; 4]) }, [0; 4]);
+
+        let ptr = backend.bh_new(&movable);
+        assert_ne!(ptr, 0);
+        assert_ne!(free(), before, "an ordinary struct is born in the nursery");
     }
 
     /// A collector with a type registry may not be installed without its

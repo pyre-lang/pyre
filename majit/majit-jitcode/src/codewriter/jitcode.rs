@@ -4039,6 +4039,21 @@ impl BhDescr {
         }
     }
 
+    /// Whether the blackhole must allocate the described struct at a stable
+    /// address. The compiled `new` of the same STRUCT reads
+    /// `SizeDescr.non_moving` in `rewrite.rs` `handle_new_fixedsize`; both
+    /// births have to agree, because the host keeps raw pointers to such an
+    /// object. A descr that carries a dense tid instead of the structural key
+    /// answers `false`.
+    pub fn is_non_moving(&self) -> bool {
+        match self {
+            BhDescr::Size { size, type_id, .. } if *type_id != 0 => majit_ir::descr::gc_cache()
+                .lock()
+                .resolve_struct_non_moving(*type_id, *size),
+            _ => false,
+        }
+    }
+
     /// Resolve the dense GC `tid` for a blackhole/resume header write from
     /// the identity this descr carries in [`get_type_id`].  Producers are
     /// mixed: `allocate_with_vtable` and the walker struct path widen the
@@ -5001,6 +5016,23 @@ mod tests {
         };
 
         assert_eq!(bh.resolved_gc_tid_checked(), Some(17));
+    }
+
+    #[test]
+    fn non_moving_is_read_off_the_struct_cache_entry() {
+        let key = 0xd15a_6eed_5a1e_0002;
+        let mut sd = majit_ir::descr::SimpleSizeDescr::new(0, 24, 31);
+        sd.set_cache_key(key);
+        sd.set_non_moving(true);
+        majit_ir::descr::gc_cache().lock().register_keyed_size(
+            majit_ir::descr::LLType::Struct(key),
+            std::sync::Arc::new(sd),
+        );
+
+        assert!(size_descr_with_key(24, key).is_non_moving());
+        assert!(!size_descr_with_key(32, key).is_non_moving());
+        assert!(!size_descr_with_key(24, 31).is_non_moving());
+        assert!(!size_descr_with_key(24, 0).is_non_moving());
     }
 
     #[test]

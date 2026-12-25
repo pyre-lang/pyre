@@ -1295,6 +1295,7 @@ pub(crate) fn is_same_as_follow_unary(name: &str) -> bool {
 pub(crate) fn is_same_as_identity_call_path(segments: &[String]) -> bool {
     is_identity_cast_path(segments)
         || is_cast_instance_to_base_ptr_path(segments)
+        || is_llstr_path(segments)
         || is_ptr_from_ref_path(segments)
         || is_lltype_cast_path(segments, "cast_opaque_ptr")
         || is_lltype_cast_path(segments, "cast_pointer")
@@ -1329,6 +1330,13 @@ pub(crate) fn model_call_llop_name(segments: &[String]) -> Option<&'static str> 
 /// with that leaf is not this path.
 fn is_cast_instance_to_base_ptr_path(segments: &[String]) -> bool {
     path_segments_end_with(segments, &["annlowlevel", "cast_instance_to_base_ptr"])
+}
+
+/// `annlowlevel.llstr` (`LLStrEntry.specialize_call`): the genop is
+/// `same_as` of the `string_repr` argument, so
+/// `jtransform.py rewrite_op_same_as` aliases it.
+fn is_llstr_path(segments: &[String]) -> bool {
+    path_segments_end_with(segments, &["annlowlevel", "llstr"])
 }
 
 /// Identity-cast markers `rewrite_op_direct_call` folds to `same_as`
@@ -14371,7 +14379,10 @@ impl<'a> Transformer<'a> {
             // `NoneRepr` is `hop.inputconst(PTR, lltype.nullptr(PTR.TO))`.
             // Any other argument is `cast_pointer`, aliased below
             // (`rewrite_op_cast_pointer` → `rewrite_op_same_as`).
-            if is_cast_instance_to_base_ptr_path(segments)
+            // `LLStrEntry` reads its argument with
+            // `inputarg(string_repr, 0)`, whose `None` constant is
+            // `nullptr(STR)`.
+            if (is_cast_instance_to_base_ptr_path(segments) || is_llstr_path(segments))
                 && args.len() == 1
                 && self.operand_is_none_constant(graph, &resolve_alias(&args[0], &self.aliases))
             {
@@ -20205,14 +20216,13 @@ impl<'a> Transformer<'a> {
                     .as_deref()
                     .is_some_and(|cc| !cc.fnaddr_binding_for_path(path).symbolic)
         });
-        let funcptr = if let Some(path) = instance_path.as_ref() {
-            let (var, funcptr_op) = self.direct_funcptr_value_for_path(graph, path);
-            ops.push(funcptr_op);
-            CallFuncPtr::Value(var)
-        } else if published {
+        let funcptr = if instance_path.is_none() && published {
             CallFuncPtr::Target(target.clone())
         } else {
-            let (var, funcptr_op) = self.direct_funcptr_value(graph, target);
+            let (var, funcptr_op) = match instance_path.as_ref() {
+                Some(path) => self.direct_funcptr_value_for_path(graph, path),
+                None => self.direct_funcptr_value(graph, target),
+            };
             if let (
                 Some(cc),
                 OpKind::ConstFnAddr {
@@ -46641,17 +46651,23 @@ mod tests {
     /// is `lltype.nullptr`, not an alias of the Void `None` value.
     #[test]
     fn cast_instance_to_base_ptr_call_elides_to_operand_alias() {
+        annlowlevel_cast_elides_to_operand_alias("cast_instance_to_base_ptr");
+    }
+
+    /// `LLStrEntry.specialize_call` is `same_as`; no residual call of
+    /// `llstr` reaches the jitcode.
+    #[test]
+    fn llstr_call_elides_to_operand_alias() {
+        annlowlevel_cast_elides_to_operand_alias("llstr");
+    }
+
+    fn annlowlevel_cast_elides_to_operand_alias(leaf: &str) {
         let config = GraphTransformConfig::default();
         let mut transformer = Transformer::new(&config);
-        let mut graph = FunctionGraph::new("cast_instance_to_base_ptr");
+        let mut graph = FunctionGraph::new(leaf);
         let arg = graph.alloc_value_var_with_type(ConcreteType::GcRef);
         let result_var = graph.alloc_value_var_with_type(ConcreteType::GcRef);
-        let target = CallTarget::function_path([
-            "rpython",
-            "rtyper",
-            "annlowlevel",
-            "cast_instance_to_base_ptr",
-        ]);
+        let target = CallTarget::function_path(["rpython", "rtyper", "annlowlevel", leaf]);
         let result_ty = ValueType::Ref(None);
         let op = SpaceOperation {
             result: Some(result_var),
@@ -46666,7 +46682,7 @@ mod tests {
             &target,
             std::slice::from_ref(&arg),
             &result_ty,
-            "cast_instance_to_base_ptr",
+            leaf,
             &mut graph,
         );
         match rewritten {
@@ -46674,10 +46690,7 @@ mod tests {
             _ => panic!("expected Identity alias to the operand"),
         }
 
-        let user: Vec<String> = ["user", "cast_instance_to_base_ptr"]
-            .into_iter()
-            .map(str::to_string)
-            .collect();
+        let user: Vec<String> = ["user", leaf].into_iter().map(str::to_string).collect();
         assert!(
             !is_same_as_identity_call_path(&user),
             "a user function of this leaf is an ordinary call"

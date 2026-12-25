@@ -3900,8 +3900,8 @@ pub(crate) fn sys_modules_finditem_w(dict: PyObjectRef, w_name: PyObjectRef) -> 
 }
 
 /// Exact-str `sys.modules` probe: precomputed-hash `getitem_str`, no
-/// `DictOperationGuard`.  Cannot raise on an interned str key, so the
-/// residual is `CallR` rather than `CallMayForceR`.
+/// `DictOperationGuard`.  An `ObjectDictStrategy` table can compare the name
+/// with a stored key through `space.eq_w`, so this residual may force.
 #[majit_macros::dont_look_inside_cannot_raise]
 pub(crate) fn sys_modules_finditem_str_exact(
     dict: PyObjectRef,
@@ -3942,12 +3942,31 @@ pub(crate) fn sys_modules_finditem_str_exact(
 
 /// `check_sys_modules` for a caller that already holds the name object.
 ///
-/// An exact str uses [`sys_modules_finditem_str_exact`]; any other key
-/// keeps the generic [`sys_modules_finditem_w`] residual.
+/// `interp_import.py _gcd_import` reads `space.finditem_str(w_modules, name)`,
+/// which is `get_strategy().getitem_str`. On `UnicodeDictStrategy` that probe
+/// compares strings only, so it is looked inside through
+/// [`w_dict_lookup_str_keyed`](pyre_object::dictmultiobject::w_dict_lookup_str_keyed)
+/// and cannot force the caller's frame. A str key on any other strategy uses
+/// [`sys_modules_finditem_str_exact`], whose `ObjectDictStrategy` arm can reach
+/// a stored key's `__eq__`; any other key keeps the generic
+/// [`sys_modules_finditem_w`] residual.
 fn check_sys_modules_import(w_name: PyObjectRef) -> Result<Option<PyObjectRef>, crate::PyError> {
     let dict = sys_modules_dict();
     if !dict.is_null() {
-        let m = if unsafe { pyre_object::is_str(w_name) } {
+        let str_keyed = if unsafe { pyre_object::is_exact_type(w_name, &pyre_object::STR_TYPE) } {
+            unsafe {
+                pyre_object::dictmultiobject::w_dict_lookup_str_keyed(
+                    dict,
+                    w_name,
+                    pyre_object::PY_NULL,
+                )
+            }
+        } else {
+            None
+        };
+        let m = if let Some(hit) = str_keyed {
+            hit
+        } else if unsafe { pyre_object::is_str(w_name) } {
             sys_modules_finditem_str_exact(dict, w_name)
         } else {
             sys_modules_finditem_w(dict, w_name)

@@ -112,7 +112,7 @@ fn compares_by_identity_fn() -> Option<ComparesByIdentityHookFn> {
 /// True when a `hash_str` callback is installed (`dict_callbacks` registry,
 /// or the test-only owner guard).
 /// Boot installs the callback once, before any trace, so the answer is a
-/// constant of the running process (`dict_callbacks::interpreter_eq_w`).
+/// constant of the running process (`dict_callbacks::interpreter_callbacks`).
 #[majit_macros::elidable_cannot_raise]
 pub extern "C" fn has_hash_str_hook() -> bool {
     hash_str_fn().is_some()
