@@ -676,7 +676,7 @@ impl<K, V, S> RDict<K, V, S> {
         if !self.entries.is_null() {
             crate::gc_hook::gc_store_write_barrier(self.entries as crate::gc_hook::GCREF);
         }
-        crate::gc_hook::gc_store_write_barrier(self as *const Self as crate::gc_hook::GCREF);
+        self.barrier_self();
     }
 
     /// `framework.py` `push_roots` around `_ll_malloc_entries`: the table
@@ -829,11 +829,12 @@ impl<K, V, S> RDict<K, V, S> {
     /// `setfield_gc(d, 'entries')` write barrier on the dict itself, taken
     /// before `d.entries = newitems`.  The array is born young
     /// (`alloc_entries`), so an old `dicttable` box must be remembered or the
-    /// next minor never reaches it.  The guarded form: the dict may be a
-    /// stack temporary or a pre-hook `malloc_raw` box.
+    /// next minor never reaches it.  The dict may be a stack temporary.
     #[inline]
     fn barrier_self(&self) {
-        crate::gc_hook::try_gc_write_barrier(self as *const Self as crate::gc_hook::GCREF);
+        crate::gc_hook::gc_store_write_barrier_if_owned(
+            self as *const Self as crate::gc_hook::GCREF,
+        );
     }
 
     /// `setfield_gc` write barrier on this dicttable (`d.entries = …`).
@@ -844,12 +845,14 @@ impl<K, V, S> RDict<K, V, S> {
     /// `old_objects_pointing_to_young`, which this store must enter.
     #[inline]
     fn barrier_dicttable(&mut self) {
-        crate::gc_hook::try_gc_write_barrier(self as *mut Self as crate::gc_hook::GCREF);
-        // A `malloc_raw` table has no MiniMark header, so the field barrier
-        // cannot enter the remembered set. The prebuilt dirty bit is that
-        // store's write barrier (`remember_young_pointer` /
-        // `GCFLAG_NO_HEAP_PTRS` on prebuilts).
-        if !crate::gc_hook::try_gc_owns_object(self as *mut Self as crate::gc_hook::GCREF) {
+        let table = self as *mut Self as crate::gc_hook::GCREF;
+        if crate::gc_hook::try_gc_owns_object(table) {
+            crate::gc_hook::try_gc_write_barrier(table);
+        } else {
+            // A host table cannot enter the remembered set. The prebuilt
+            // dirty bit is that store's write barrier
+            // (`remember_young_pointer` / `GCFLAG_NO_HEAP_PTRS` on
+            // prebuilts).
             crate::gc_roots::mark_prebuilt_roots_dirty();
         }
     }

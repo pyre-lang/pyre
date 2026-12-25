@@ -1447,6 +1447,20 @@ pub fn gc_store_write_barrier(obj: GCREF) {
     let _ = try_gc_write_barrier(obj);
 }
 
+/// [`gc_store_write_barrier`] of a store into a value that native code may
+/// also hold on its stack.
+///
+/// `framework.py` `transform_generic_set` emits the barrier for GC stores
+/// alone. A stack temporary is not a GC object and has no header to test, so
+/// native execution asks for the owner first. A traced store always names a
+/// GC object: source translation erases this call too, the question with it.
+#[inline]
+pub fn gc_store_write_barrier_if_owned(obj: GCREF) {
+    if try_gc_owns_object(obj) {
+        try_gc_write_barrier(obj);
+    }
+}
+
 /// Write barrier for a store into an object that may belong to the
 /// prebuilt family.
 ///
