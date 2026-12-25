@@ -318,6 +318,7 @@ fn build_semantic_program_via_active_frontend(
             let mut rooted_value_producers: Vec<String> = Vec::new();
             let mut published_structs: Vec<front::mir::PublishedStructBody> = Vec::new();
             let mut loaded_llbcs: Vec<majit_charon_reader::Llbc> = Vec::with_capacity(paths.len());
+            let mut host_only_functions = HostOnlyFunctions::default();
             for p in &paths {
                 let mut llbc = majit_charon_reader::Llbc::load(p)
                     .unwrap_or_else(|e| panic!("Step 4.4 cutover: load {p}: {e}"));
@@ -442,11 +443,20 @@ fn build_semantic_program_via_active_frontend(
                 }
                 fnptr_family_inputs.merge(front::mir::collect_fnptr_family_inputs(&llbc));
                 inherited_trait_defaults.extend(front::mir::inherited_dyn_impl_methods(&llbc));
+                if use_target_declarations {
+                    host_only_functions.absorb(&llbc);
+                }
                 llbc.release_body_cache();
                 llbc.release_clean_mmap_pages();
                 loaded_llbcs.push(llbc);
                 trim_host_allocator();
                 prof.mark(&format!("    harvest {p}"));
+            }
+            for path in host_only_functions.finish() {
+                hints
+                    .entry(path)
+                    .or_default()
+                    .push("no_gc_effects".to_string());
             }
             inherited_trait_defaults.sort();
             inherited_trait_defaults.dedup();
@@ -1116,6 +1126,48 @@ fn attach_own_layout_sidecar(llbc: &mut majit_charon_reader::Llbc, path: &str) {
     llbc.attach_layout_sidecar(sidecar);
 }
 
+/// The functions a cross build reads from the host artefacts and the target
+/// program does not have (`cfg(windows)`, `cfg(not(target_arch = "wasm32"))`).
+///
+/// An indirect call's family lists them, but no call on the target reaches
+/// one, so they add no effect to it. A graph is refused to the ones whose
+/// types have no target layout, and `GraphAnalyzer.analyze` answers
+/// `top_result()` for a function without a graph.
+#[cfg(feature = "mir-frontend")]
+#[derive(Default)]
+struct HostOnlyFunctions {
+    host: std::collections::BTreeSet<String>,
+    target: std::collections::HashSet<String>,
+}
+
+#[cfg(feature = "mir-frontend")]
+impl HostOnlyFunctions {
+    /// Paths are spelled the way `harvest_hints_from_llbcs` keys a function.
+    fn absorb(&mut self, llbc: &majit_charon_reader::Llbc) {
+        if let Some(rows) = llbc.target_fun_decls() {
+            self.target.extend(
+                rows.iter()
+                    .flatten()
+                    .map(|fd| fd.item_meta.name_path_stripped().to_string()),
+            );
+        } else {
+            self.host.extend(
+                llbc.iter_fun_decls()
+                    .filter(|fd| fd.item_meta.is_local)
+                    .map(|fd| fd.item_meta.name_path_stripped().to_string()),
+            );
+        }
+    }
+
+    /// `<Impl>` stands for every impl of a module, so a path through it does
+    /// not name one function and is left out.
+    fn finish(self) -> impl Iterator<Item = String> {
+        let Self { host, target } = self;
+        host.into_iter()
+            .filter(move |path| !path.contains('<') && !target.contains(path))
+    }
+}
+
 #[cfg(all(test, feature = "mir-frontend"))]
 fn collect_symbolic_target_decls(
     llbc: &majit_charon_reader::Llbc,
@@ -1269,6 +1321,16 @@ mod target_fnaddr_manifest_tests {
                 pointer_sized: false
             }
         ));
+    }
+
+    #[test]
+    fn a_function_the_target_manifest_lacks_is_host_only() {
+        for host_first in [true, false] {
+            let mut functions = HostOnlyFunctions::default();
+            functions.absorb(&artifact(!host_first));
+            functions.absorb(&artifact(host_first));
+            assert_eq!(functions.finish().collect::<Vec<_>>(), ["unix_only"]);
+        }
     }
 
     #[test]

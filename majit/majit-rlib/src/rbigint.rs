@@ -1546,6 +1546,9 @@ impl RBigInt {
         Self::_add_int_int_helper(iself, iother)
     }
 
+    // Builds a new object from two integers. A target whose word is narrower
+    // than a digit has no graph for it.
+    #[majit_macros::no_random_effects_on_gcobjs]
     fn _add_int_int_helper(iself: i64, iother: i64) -> Self {
         if iself == 0 {
             return Self::fromint(iother);
