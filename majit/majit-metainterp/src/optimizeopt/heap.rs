@@ -273,6 +273,16 @@ impl CachedField {
                 None => None,
             });
             if let Some(entry) = hit {
+                // heap.py `CachedField._getfield`: `assert opinfo in
+                // self.cached_infos`.  An entry that is not listed there
+                // survives `invalidate`.
+                debug_assert!(
+                    self.cached_structs
+                        .iter()
+                        .any(|s| same_ptr_info(ctx, s, struct_box)),
+                    "field {field_idx:#x} of {struct_box:?} is cached but not registered ({})",
+                    descr.repr(),
+                );
                 return Some(entry);
             }
         }
@@ -909,10 +919,6 @@ impl OptHeap {
         }
         *self.state.borrow_mut() = Some(state);
         result
-    }
-
-    pub(crate) fn header_field_slot(field_descr: &dyn majit_ir::FieldDescr) -> u32 {
-        OptHeapState::header_field_slot(field_descr)
     }
 
     pub(crate) fn field_slot_index(descr: &DescrRef) -> u32 {
@@ -2455,15 +2461,6 @@ impl OptHeapState {
                 }
                 crate::optimizeopt::info::FieldEntryKind::Value(cached) => {
                     if !cached.is_none() {
-                        // heap.py `CachedField._getfield` asserts that an
-                        // AbstractStructPtrInfo supplying a cached value
-                        // is present in `cached_infos`.  Allocation-owned
-                        // header facts start on PtrInfo before this
-                        // per-descr cache sees them, so enlist the object
-                        // now; later calls/writes can then invalidate the
-                        // mutable public class word normally.
-                        let obj_box = ctx.resolve_operand_operand(&obj_box);
-                        self.cached_fields[pos].2.register_info(&obj_box);
                         let b_old = Operand::from_bound_op(op_rc);
                         let b_cached = ctx.resolve_operand_operand(&cached);
                         ctx.make_equal_to(&b_old, &b_cached);
@@ -2535,8 +2532,6 @@ impl OptHeapState {
                 }
                 crate::optimizeopt::info::FieldEntryKind::Value(cached) => {
                     if !cached.is_none() {
-                        let obj_box = ctx.resolve_operand_operand(&obj_box);
-                        self.cached_fields[pos].2.register_info(&obj_box);
                         let b_old = Operand::from_bound_op(op_rc);
                         let b_cached = ctx.resolve_operand_operand(&cached);
                         ctx.make_equal_to(&b_old, &b_cached);
@@ -5045,7 +5040,7 @@ mod tests {
             )
             .with_class_word(true),
         );
-        let header = OptHeap::header_field_slot(w_class.as_ref());
+        let header = OptHeapState::header_field_slot(w_class.as_ref());
 
         assert_eq!(
             OptHeap::field_slot_index(&w_class_ref),

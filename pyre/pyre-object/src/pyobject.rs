@@ -563,8 +563,7 @@ pub unsafe fn typeptr_is_exact_builtin(obj: PyObjectRef) -> bool {
 /// The tail of [`is_exact_builtin_instance`] for a non-null `obj` whose
 /// class word the caller has already read (and may have promoted): a null
 /// class word is a read-only singleton and exact; otherwise the class must
-/// be the one the object's layout instantiates, with the specialised
-/// arity-2 tuple payload types mapping to the canonical `tuple` class.
+/// be the one the object's layout instantiates.
 ///
 /// # Safety
 /// `obj` must be a valid non-null `PyObjectRef` and `w_class` its class word.
@@ -573,21 +572,7 @@ pub unsafe fn class_word_is_exact_builtin(obj: PyObjectRef, w_class: PyObjectRef
     if w_class.is_null() {
         return true;
     }
-    unsafe {
-        let ob_type = (*obj).ob_type;
-        use crate::specialisedtupleobject::{
-            SPECIALISED_TUPLE_FF_TYPE, SPECIALISED_TUPLE_II_TYPE, SPECIALISED_TUPLE_OO_TYPE,
-        };
-        let builtin_class = if std::ptr::eq(ob_type, &SPECIALISED_TUPLE_II_TYPE)
-            || std::ptr::eq(ob_type, &SPECIALISED_TUPLE_FF_TYPE)
-            || std::ptr::eq(ob_type, &SPECIALISED_TUPLE_OO_TYPE)
-        {
-            get_instantiate(&TUPLE_TYPE)
-        } else {
-            get_instantiate(&*ob_type)
-        };
-        std::ptr::eq(w_class, builtin_class)
-    }
+    unsafe { std::ptr::eq(w_class, get_instantiate(&*(*obj).ob_type)) }
 }
 
 /// `type(obj) is <the builtin type object for `tp`>` — the exact-type test

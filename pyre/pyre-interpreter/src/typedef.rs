@@ -1745,28 +1745,20 @@ pub fn init_typeobjects() {
         // when that module is initialized.  `pypy/module/itertools/`
         // `W_Count.typedef` and the sibling classes belong to the module,
         // which empty startup does not import.
-        // `pypy/objspace/std/specialisedtupleobject.py` — three SpecialisedTuple
-        // variants share the public `tuple` PyType name, so all three
-        // foreign statics map to a "tuple" typedef.  `gettypefor` keys
-        // by static address (each variant has its own
-        // `&SPECIALISED_TUPLE_..._TYPE`), so a separate
-        // W_TypeObject per variant is required — they just present
-        // the same `__name__` to user code (PyPy parity).
-        reg.insert(
-            &pyre_object::specialisedtupleobject::SPECIALISED_TUPLE_II_TYPE as *const PyType
-                as usize,
-            pyre_object::with_roots!(object_type => new_typeobject_with_base("tuple", |_| {}, object_type)) as usize,
-        );
-        reg.insert(
-            &pyre_object::specialisedtupleobject::SPECIALISED_TUPLE_FF_TYPE as *const PyType
-                as usize,
-            pyre_object::with_roots!(object_type => new_typeobject_with_base("tuple", |_| {}, object_type)) as usize,
-        );
-        reg.insert(
-            &pyre_object::specialisedtupleobject::SPECIALISED_TUPLE_OO_TYPE as *const PyType
-                as usize,
-            new_typeobject_with_base("tuple", |_| {}, object_type) as usize,
-        );
+        // `specialisedtupleobject.py make_specialised_class` subclasses
+        // W_AbstractTupleObject without a typedef of its own, so the three
+        // layouts share `W_AbstractTupleObject.typedef`: one `tuple`
+        // W_TypeObject, which `w_specialised_tuple_*_new` stamps.
+        let tuple_type = *reg
+            .get(&(&TUPLE_TYPE as *const PyType as usize))
+            .expect("tuple must be registered before its specialised layouts");
+        for pytype in [
+            &pyre_object::specialisedtupleobject::SPECIALISED_TUPLE_II_TYPE,
+            &pyre_object::specialisedtupleobject::SPECIALISED_TUPLE_FF_TYPE,
+            &pyre_object::specialisedtupleobject::SPECIALISED_TUPLE_OO_TYPE,
+        ] {
+            reg.insert(pytype as *const PyType as usize, tuple_type);
+        }
 
         // TypeDef constructor signatures live on W_TypeObject itself, not on
         // the `__new__` descriptor.  PyPy supplies this field explicitly for

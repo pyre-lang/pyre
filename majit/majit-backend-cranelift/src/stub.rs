@@ -181,6 +181,7 @@ pub(crate) fn entry_redirect_len(at: usize, target: usize) -> usize {
 /// [`entry_redirect_len`] bytes so the rest of the live prologue is left
 /// intact for threads already past the first instruction.
 pub(crate) fn write_entry_redirect(at: usize, target: usize) {
+    let _patching = majit_gc::gc_sync::quiesce_for_code_patch();
     let bytes = encode_redirect_branch(at, target);
     let len = entry_redirect_len(at, target);
     with_writable(at as *mut u8, len, || unsafe {
@@ -200,6 +201,15 @@ pub(crate) fn write_call_header_stub(at: usize, body: usize) {
     with_writable(at as *mut u8, STUB_SIZE, || unsafe {
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, STUB_SIZE);
     });
+}
+
+/// Whether the `call_header_stub` at `at` holds the jump to `body` that
+/// [`write_call_header_stub`] writes.
+#[cfg(test)]
+pub(crate) fn call_header_stub_enters(at: usize, body: usize) -> bool {
+    let bytes = encode_redirect_branch_kind(at, body, true);
+    let current = unsafe { std::slice::from_raw_parts(at as *const u8, STUB_SIZE) };
+    current == bytes
 }
 
 /// Default trampoline: jump to the shared `_build_failure_recovery` helper.
@@ -232,6 +242,7 @@ pub(crate) fn patch_pending_failure_recoveries(pending_guard_tokens: &[(DescrRef
 pub(crate) fn patch_jump_for_descr(descr: &dyn FailDescr, adr_new_target: usize) {
     let stub_addr = descr.adr_jump_offset();
     assert!(stub_addr != 0, "guard already patched");
+    let _patching = majit_gc::gc_sync::quiesce_for_code_patch();
     write_redirect_branch(stub_addr, adr_new_target);
     descr.set_adr_jump_offset(0);
 }

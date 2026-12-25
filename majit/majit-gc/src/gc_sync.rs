@@ -242,6 +242,9 @@ struct GcThreadState {
     /// This thread is inside [`gc_op`]. GIL-disabled per-thread truth for
     /// [`in_gc_op`]; the process flag [`IN_GC_OP`] covers GIL mode.
     in_gc_op: Cell<bool>,
+    /// [`CODE_PATCHES`] when this thread last synchronised its instruction
+    /// fetch.
+    seen_code_patches: Cell<usize>,
 }
 
 thread_local! {
@@ -251,6 +254,7 @@ thread_local! {
             running: Cell::new(false),
             holds_gc_lock: Cell::new(false),
             in_gc_op: Cell::new(false),
+            seen_code_patches: Cell::new(0),
         }
     };
 }
@@ -348,6 +352,7 @@ pub fn register_thread() {
     GC_THREAD.with(|t| t.running.set(true));
     GC_THREAD.with(|t| t.registered.set(true));
     drop(state);
+    synchronize_code_fetch();
 
     // os_thread.py:bootstrap takes the GIL as its first act, through
     // `rgil.acquire_maybe_in_new_thread` (rgil.py). Everything below
@@ -554,6 +559,8 @@ impl Drop for BlockingGuard {
             !GC_THREAD.with(|t| t.running.replace(true)),
             "GC mutator resumed from an external block twice"
         );
+        drop(state);
+        synchronize_code_fetch();
     }
 }
 
@@ -628,6 +635,8 @@ pub fn enter_external_callback() -> CallbackGuard {
             .unwrap_or_else(PoisonError::into_inner);
         state.running += 1;
         GC_THREAD.with(|t| t.running.set(true));
+        drop(state);
+        synchronize_code_fetch();
         rejoined = true;
     }
     CallbackGuard {
@@ -671,6 +680,8 @@ pub(crate) fn rejoin_running_after_gil(census: GilCensus) {
     );
     state.running += 1;
     GC_THREAD.with(|t| t.running.set(true));
+    drop(state);
+    synchronize_code_fetch();
 }
 
 pub(crate) struct GilCensus {
@@ -1198,6 +1209,59 @@ pub fn quiesce_mutators_owned() -> StwGuard {
     }
 }
 
+/// Number of times published machine code was overwritten.
+static CODE_PATCHES: AtomicUsize = AtomicUsize::new(0);
+
+/// Exclusive access to published machine code, for overwriting instructions
+/// that other mutators may execute (`x86/assembler.py patch_jump_for_descr`,
+/// `redirect_call_assembler`, `x86/runner.py invalidate_loop`).
+///
+/// The GIL holder is the only thread inside compiled code, so with the GIL on
+/// the guard is empty. With the GIL disabled it owns a stop-the-world: every
+/// other mutator is parked in a call below compiled code, so none resumes in
+/// the middle of the bytes that change.
+#[must_use = "other mutators are only kept out of compiled code while the guard is alive"]
+pub struct CodePatchGuard {
+    _stw: Option<StwGuard>,
+}
+
+/// Take a [`CodePatchGuard`]. With the GIL disabled this is a safepoint: a
+/// foreign stop-the-world runs first, and it may move objects. The caller
+/// must hold no lock that a mutator waits for without leaving RUNNING.
+pub fn quiesce_for_code_patch() -> CodePatchGuard {
+    CodePatchGuard {
+        _stw: crate::rgil::gil_disabled().then(quiesce_mutators_owned),
+    }
+}
+
+impl Drop for CodePatchGuard {
+    fn drop(&mut self) {
+        // Before `_stw` resumes the other mutators.
+        CODE_PATCHES.fetch_add(1, Ordering::Release);
+    }
+}
+
+/// Discard instructions this thread fetched before the last code patch.
+///
+/// The writer's cache maintenance reaches the caches of every processor but
+/// not the instructions another one has already fetched; the Arm and x86
+/// manuals both ask the executing processor for a synchronising instruction.
+/// Every path on which a mutator becomes RUNNING calls this.
+#[inline]
+fn synchronize_code_fetch() {
+    let patches = CODE_PATCHES.load(Ordering::Acquire);
+    if GC_THREAD.with(|t| t.seen_code_patches.replace(patches)) == patches {
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: `isb` has no operands and touches no memory.
+    unsafe {
+        std::arch::asm!("isb", options(nostack, preserves_flags));
+    }
+    #[cfg(target_arch = "x86_64")]
+    std::hint::black_box(std::arch::x86_64::__cpuid(0));
+}
+
 fn park_as_mutator_for_foreign_stw() {
     if GC_THREAD.with(|t| t.registered.get() && t.running.get()) {
         park_until_stw_done();
@@ -1377,6 +1441,8 @@ fn park_until_stw_done() {
         !GC_THREAD.with(|t| t.running.replace(true)),
         "GC mutator left a dispatch safepoint twice"
     );
+    drop(state);
+    synchronize_code_fetch();
 }
 
 /// Poll for a collector request at a runtime dispatch safepoint.

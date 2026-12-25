@@ -2504,6 +2504,93 @@ fn test_redirect_call_assembler_overlays_old_entry() {
     assert_eq!(backend.get_int_value(&frame, 0), 7);
 }
 
+/// A bridge recompiles its loop into a merged function. The redirected entry
+/// is still `_ll_function_addr`, whether the redirect came after the bridge or
+/// before it.
+#[test]
+fn a_redirect_holds_when_a_bridge_is_attached_before_or_after_it() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
+
+    fn op(opcode: OpCode, args: &[Operand], pos: OpRef) -> OpRc {
+        let op = OpRc::new(Op::new(opcode, args));
+        op.pos().set(pos);
+        op
+    }
+    fn finish(result: Operand) -> OpRc {
+        let op = op(OpCode::Finish, &[result], OpRef::void_op(20));
+        op.setdescr(majit_ir::descr::make_finish_descr(0, vec![Type::Int]));
+        op
+    }
+    fn add_and_finish(addend: i64, arena: &CompileArena) -> (Vec<InputArgRc>, Vec<OpRc>) {
+        let i0 = InputArg::new_int_rc(0);
+        let add = op(
+            OpCode::IntAdd,
+            &[
+                Operand::from_bound_inputarg(&i0),
+                Operand::from_opref_in(OpRef::const_int(addend), arena),
+            ],
+            OpRef::int_op(10),
+        );
+        let finish = finish(Operand::from_bound_op(&add));
+        (vec![i0], vec![add, finish])
+    }
+
+    let backend = CraneliftBackend::new();
+    let arena = CompileArena::new();
+    for bridge_first in [true, false] {
+        // `guard_true(i0 == 1) [i0]` / `finish(i0)`; the input 7 fails it.
+        let old = JitCellToken::new(521 + i64::from(bridge_first) * 2);
+        let i0 = InputArg::new_int_rc(0);
+        let arg = Operand::from_bound_inputarg(&i0);
+        let eq = op(
+            OpCode::IntEq,
+            &[
+                arg.clone(),
+                Operand::from_opref_in(OpRef::const_int(1), &arena),
+            ],
+            OpRef::int_op(1),
+        );
+        let guard = op(
+            OpCode::GuardTrue,
+            &[Operand::from_bound_op(&eq)],
+            OpRef::void_op(2),
+        );
+        let guard_descr = majit_backend::make_resume_guard_descr_typed(vec![Type::Int]);
+        guard.set_fail_arg_types(vec![Type::Int]);
+        guard.setfailargs(vec![arg.clone()].into());
+        guard.setdescr(guard_descr.clone());
+        backend
+            .compile_loop(&[i0], &[eq, guard, finish(arg)], &old)
+            .expect("compile the guarded loop");
+        let new = JitCellToken::new(522 + i64::from(bridge_first) * 2);
+        let (inputargs, ops) = add_and_finish(1000, &arena);
+        backend
+            .compile_loop(&inputargs, &ops, &new)
+            .expect("compile the replacement");
+
+        let run = || backend.get_int_value(&backend.execute_token(&old, &[Value::Int(7)]), 0);
+        let attach = || {
+            let (inputargs, ops) = add_and_finish(100, &arena);
+            backend
+                .compile_bridge(guard_descr.as_fail_descr().unwrap(), &inputargs, &ops, &old)
+                .expect("compile the bridge");
+        };
+        assert_eq!(run(), 7);
+        if bridge_first {
+            attach();
+            assert_eq!(run(), 107);
+        }
+        backend
+            .redirect_call_assembler(&old, &new)
+            .expect("redirect");
+        assert_eq!(run(), 1007, "bridge_first={bridge_first}");
+        if !bridge_first {
+            attach();
+            assert_eq!(run(), 1007, "the bridge undid the redirect");
+        }
+    }
+}
+
 /// `runner_test.py test_redirect_call_assembler`: a CALL_ASSEMBLER compiled
 /// against one token still reaches a body installed later by
 /// `redirect_call_assembler`, including a second overlay of that token.

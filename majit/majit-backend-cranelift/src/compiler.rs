@@ -8591,8 +8591,12 @@ struct MergeSegment {
 /// separate functions. `trace_id` is the anchor loop's id: the merged
 /// function does not allocate one. `members` are the other loops compiled
 /// into the same function, in discovery order, so publish can retarget them.
+/// `call_header_stub` is the anchor's `_ll_function_addr`: the merged entry
+/// goes through it, as the loop's own entry does, so that one overlay at
+/// `oldadr` redirects both (`x86/assembler.py redirect_call_assembler`).
 struct MergePlan {
     trace_id: u64,
+    call_header_stub: usize,
     segments: Vec<MergeSegment>,
     members: Vec<Arc<JitCellToken>>,
 }
@@ -10307,6 +10311,7 @@ fn prepare_merged_recompile(
         combined,
         MergePlan {
             trace_id,
+            call_header_stub: token.ll_function_addr(),
             segments,
             members: member_tokens,
         },
@@ -10410,6 +10415,10 @@ struct CompiledLoop {
     /// at; that body may be a family function owned by another loop. The
     /// anchor also stores `entry_code_ptr`. Both stores are Release.
     entry_body_ptr: AtomicUsize,
+    /// `redirect_call_assembler` overlaid this loop's `call_header_stub` and
+    /// replaced its registry entry. `publish_merged_entry` then leaves both
+    /// alone: attaching a bridge does not undo a redirection.
+    entry_redirected: AtomicBool,
 }
 
 unsafe impl Send for CompiledLoop {}
@@ -20128,12 +20137,21 @@ impl CraneliftMut {
         // `call_header_stub`: CALL_ASSEMBLER / execute_token door. Allocated
         // before the wrapper so key 0 can bake `ca_body_{stub}`; filled with
         // a JMP to the Tail body after finalize. Same allocator as guard
-        // trampolines (`generate_quick_failure`).
-        let call_header_block = self
-            .asm_memory_handle
-            .allocate_executable(crate::stub::STUB_SIZE)
-            .map_err(|e| BackendError::CompilationFailed(e.to_string()))?;
-        let call_header_stub_ptr = call_header_block.ptr() as usize;
+        // trampolines (`generate_quick_failure`). A merged recompile enters
+        // through the anchor's stub, which `publish_merged_entry` retargets.
+        let call_header_block = match merge {
+            Some(_) => None,
+            None => Some(
+                self.asm_memory_handle
+                    .allocate_executable(crate::stub::STUB_SIZE)
+                    .map_err(|e| BackendError::CompilationFailed(e.to_string()))?,
+            ),
+        };
+        let call_header_stub_ptr = match (&call_header_block, merge) {
+            (Some(block), _) => block.ptr() as usize,
+            (None, Some(plan)) => plan.call_header_stub,
+            (None, None) => unreachable!("a loop of its own allocates its stub"),
+        };
 
         // Build trace_N_entry wrapper: forwards jf_ptr to the stub (key 0)
         // or the body (key ≠ 0). Host-callable (default_call_conv), bridging
@@ -20279,7 +20297,9 @@ impl CraneliftMut {
         let code_bytes = body_code_bytes + wrapper_code_bytes;
         let body_ptr = self.module.get_finalized_function(func_id);
         let code_ptr = self.module.get_finalized_function(entry_id);
-        crate::stub::write_call_header_stub(call_header_stub_ptr, body_ptr as usize);
+        if call_header_block.is_some() {
+            crate::stub::write_call_header_stub(call_header_stub_ptr, body_ptr as usize);
+        }
         let mut asm_memory_blocks = Vec::with_capacity(2);
         for ptr in [body_ptr, code_ptr] {
             if asm_memory_blocks
@@ -20295,7 +20315,7 @@ impl CraneliftMut {
             })?;
             asm_memory_blocks.push(block);
         }
-        stub_blocks.push(call_header_block);
+        stub_blocks.extend(call_header_block);
         asm_memory_blocks.extend(stub_blocks);
         // Stubs live on the `CompiledLoop` that `compile_loop` /
         // `compile_bridge` / `publish_merged_recompile` will publish.
@@ -20436,6 +20456,7 @@ impl CraneliftMut {
             merged_label_targets,
             entry_code_ptr: AtomicUsize::new(code_ptr as usize),
             entry_body_ptr: AtomicUsize::new(body_ptr as usize),
+            entry_redirected: AtomicBool::new(false),
         })
     }
 
@@ -21691,6 +21712,12 @@ impl CraneliftMut {
                 .lock()
                 .push(Box::new(Arc::clone(&keepalive)));
         }
+        // Compiled code reads a `LoopTargetDescr`'s code address, block id and
+        // frame depth with separate loads, and enters `call_header_stub`
+        // directly, so no mutator may run compiled code while they change.
+        // Taken after the tracers above are registered: it may wait out a
+        // foreign collection.
+        let _patching = majit_gc::gc_sync::quiesce_for_code_patch();
         update_published_frame_depth(token, frame_depth);
         let cur_body = compiled.entry_body_ptr.load(Ordering::Acquire);
         let mut repointed: Vec<DescrRef> = Vec::new();
@@ -21722,10 +21749,11 @@ impl CraneliftMut {
         // (`redirect_call_assembler` overlays `oldadr`; baked CALL_ASSEMBLER
         // still enters the stub). Members keep their own stubs.
         let stub = token.ll_function_addr();
-        if stub != 0 && stub != body_ptr {
+        let redirected = compiled.entry_redirected.load(Ordering::Acquire);
+        if stub != 0 && !redirected {
             crate::stub::write_call_header_stub(stub, body_ptr);
         }
-        if let Some(clt) = token.compiled_loop_token() {
+        if let Some(clt) = token.compiled_loop_token().filter(|_| !redirected) {
             let mut slot = clt.call_assembler_target.write();
             if let Some(target) = slot
                 .as_ref()
@@ -22869,21 +22897,6 @@ impl majit_backend::Backend for CraneliftBackend {
         // (`assert old_nbargs == new_nbargs`) and only then copies frame
         // info and patches.
         let new_target = validate_redirect_call_assembler_target(old, new)?;
-        let old_addr = old.ll_function_addr();
-        let new_addr = new.ll_function_addr();
-        // `x86/assembler.py redirect_call_assembler` / `aarch64/assembler.py
-        // redirect_call_assembler`: overwrite the instructions at the old
-        // `_ll_function_addr` with a JMP/B to the new one. The slot stays
-        // the overlay site so a later redirect of the same token patches
-        // the same bytes (`mc.copy_to_raw_memory(oldadr)`). `mc.JMP(imm(
-        // follow_jump(target)))` skips a JMP already sitting at the new
-        // entry so a chain of redirects is one hop.
-        if old_addr != 0 && new_addr != 0 {
-            let target = crate::stub::follow_jump(new_addr);
-            if old_addr != target {
-                crate::stub::write_entry_redirect(old_addr, target);
-            }
-        }
         // `x86/assembler.py redirect_call_assembler` `update_frame_info`
         // parity: propagate the new loop's frame depth onto the old token
         // and its redirect chain. Callers baked the OLD
@@ -22898,6 +22911,28 @@ impl majit_backend::Backend for CraneliftBackend {
             let baseofs = JF_FRAME_ITEM0_OFS as i64 + GcHeader::SIZE as i64;
             let old_weak = Arc::downgrade(&old_clt);
             new_clt.update_frame_info(&old_clt, old_weak, baseofs);
+        }
+        let old_addr = old.ll_function_addr();
+        let new_addr = new.ll_function_addr();
+        // `x86/assembler.py redirect_call_assembler` / `aarch64/assembler.py
+        // redirect_call_assembler`: overwrite the instructions at the old
+        // `_ll_function_addr` with a JMP/B to the new one. The slot stays
+        // the overlay site so a later redirect of the same token patches
+        // the same bytes (`mc.copy_to_raw_memory(oldadr)`). `mc.JMP(imm(
+        // follow_jump(target)))` skips a JMP already sitting at the new
+        // entry so a chain of redirects is one hop.
+        if old_addr != 0 && new_addr != 0 {
+            let target = crate::stub::follow_jump(new_addr);
+            if old_addr != target {
+                if let Some(compiled) = old
+                    .compiled
+                    .get()
+                    .and_then(|c| c.downcast_ref::<CompiledLoop>())
+                {
+                    compiled.entry_redirected.store(true, Ordering::Release);
+                }
+                crate::stub::write_entry_redirect(old_addr, target);
+            }
         }
         if let Some(new_target) = new_target {
             publish_redirect_call_assembler_target(old, new_target);
@@ -28051,6 +28086,12 @@ mod tests {
             label_a.as_loop_target_descr().unwrap().ll_loop_code(),
             family_body,
             "A's LABEL points into the function that merged C"
+        );
+        // C was a member of A's function before its own bridge made it the
+        // anchor. Nothing redirected C, so its door enters the new function.
+        assert!(
+            crate::stub::call_header_stub_enters(token_c.ll_function_addr(), family_body),
+            "C's call_header_stub still enters an older body"
         );
         let frame = backend.execute_token(&token_a, &[Value::Int(0)]);
         assert_eq!(backend.get_int_value(&frame, 0), 47);
