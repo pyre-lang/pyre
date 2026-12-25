@@ -251,6 +251,10 @@ impl<'a> AssemblerARM64<'a> {
     /// aarch64/opassembler.py `_gc_indexed_addr`: the register offset of an
     /// indexed access, and whether the access shifts it by log2(size).
     ///
+    /// Upstream takes the scaled form for a non-negative `ofs` only, and
+    /// loads a negative one into `ip0`. Here a negative multiple of the item
+    /// size is scaled too, and a small one is a SUB_ri on the index.
+    ///
     /// `ofs` is kept at full i64 width like upstream's `ofs_loc.value`:
     /// `_try_use_older_box` may fold large displacements into it.
     fn gc_indexed_addr(
@@ -265,7 +269,7 @@ impl<'a> AssemblerARM64<'a> {
         let k = factor.trailing_zeros();
         let (addend, scaled) = if factor == 1 {
             (ofs, false)
-        } else if factor == size as i64 && ofs >= 0 && ofs & (factor - 1) == 0 {
+        } else if factor == size as i64 && ofs & (factor - 1) == 0 {
             (ofs >> k, true)
         } else {
             // a register offset can only be shifted by log2(access size)
@@ -285,6 +289,8 @@ impl<'a> AssemblerARM64<'a> {
         }
         if check_imm_arg(addend) {
             self.emit_add_ri(ip0.value, index.value, addend as u32);
+        } else if check_imm_arg(addend.wrapping_neg()) {
+            self.emit_sub_ri(ip0.value, index.value, -addend as u32);
         } else {
             self.emit_mov_imm64(ip0.value as u32, addend);
             dynasm!(self.mc ; .arch aarch64
