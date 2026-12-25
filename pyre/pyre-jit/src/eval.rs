@@ -16904,6 +16904,12 @@ fn unpack_into_w_portal_runner(
 /// the vable depth `write_boxes` published. ContinueRunningNormally
 /// keeps `bhimpl_setfield_vable_i`.
 fn recover_dispatch_vsd_for_interpreter(frame: &mut PyFrame) {
+    // The recovery only lowers, and no depth it can recover is below the
+    // stack base. A fresh call enters at the base; do not compute the code
+    // object's loop headers and liveness for it.
+    if frame.valuestackdepth <= frame.stack_base() {
+        return;
+    }
     let pc = frame.next_instr();
     let code = frame.pycode as pyre_object::PyObjectRef;
     // Compiled loop tokens live at a loop header (`jump_absolute`
