@@ -79,6 +79,23 @@ def probe_portal_extra(n):
     return last
 
 
+def write_then_locals(x):
+    sys._getframe().f_locals[KEY] = x
+    return locals()
+
+
+def probe_every_call():
+    # Every result is compared, not the last one: the call that is being traced
+    # answers through the recorder, and a later compiled call can be right
+    # again. A write into the frame that the trace does not see drops the key
+    # from the traced call only.
+    wrong = 0
+    for i in range(N):
+        if write_then_locals(i) != {"x": i, KEY: i}:
+            wrong += 1
+    return wrong
+
+
 def report(label, seen, expected):
     if seen != expected:
         print(f"FAIL {label}: {seen}")
@@ -111,6 +128,8 @@ def main():
         probe_portal_extra(1),
         expected_portal,
     )
+
+    rc |= report("wrong locals() answers over all calls", probe_every_call(), 0)
 
     if rc:
         return rc

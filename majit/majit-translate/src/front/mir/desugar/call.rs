@@ -1722,6 +1722,31 @@ impl<'a> Lowering<'a> {
                 (src, len)
             } else if src_is_rust_vec {
                 self.pair_of_vec(mir_bb, kind, src)
+            } else if kind == majit_ir::rvec::VecItemKind::Float
+                && let Some(len) = self.array_view_logical_len_for_var(&src)
+            {
+                // A `[f64]` view is one word (`PAIR_SLICE_ITEM_KINDS` has no
+                // Float) and its `ll_length` is recorded beside it. The word
+                // of `FloatArray::as_slice` is the `ll_items` GcArray, so
+                // `ll_arraycopy` starts at `itemoffsetof(items, 0)`; the word
+                // of `Vec::deref` is already that address.
+                let bb_id = self.emit_bb(mir_bb);
+                let len = self.bind_array_view_len_in_block(bb_id, len);
+                let items = if var_jitcode_kind_is_int(&src) {
+                    src
+                } else {
+                    self.items_block_item_address(
+                        mir_bb,
+                        src,
+                        &[
+                            "majit_rlib",
+                            "lltypesystem",
+                            "rlist",
+                            "TYPED_ITEMS_BLOCK_ITEMS_OFFSET",
+                        ],
+                    )
+                };
+                (items, len)
             } else {
                 // Int/Float one-word leftover: a CCHARP window is
                 // `rgc.nonmoving_raw_ptr_for_resizable_list` of a char

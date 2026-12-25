@@ -6112,6 +6112,37 @@ fn residual_frees_raw_buffer_allocated_after<Sym: WalkSym>(
         })
 }
 
+/// The `raw_memset` / `raw_memclear` operations (`lloperation.py`): their only
+/// effect is to fill the block their first argument addresses.
+pub(crate) fn is_raw_memset_path(path: &str) -> bool {
+    residual_fnaddr_leaf(path) == "write_bytes__inst_u8"
+}
+
+static RAW_MEMSET_FNADDRS: std::sync::LazyLock<std::collections::HashSet<i64>> =
+    std::sync::LazyLock::new(|| fnaddr_set(is_raw_memset_path));
+
+/// Whether this residual fills a block that was allocated in this trace at or
+/// after `entry_index`.
+///
+/// `framework.py gct_zero_gc_pointers_inside` clears a fresh object with
+/// `raw_memclear`. The destination is an address word, so
+/// `residual_ref_args_are_unescaped` does not see the object; the recorded
+/// `CAST_PTR_TO_INT` names it. Running the region again allocates and fills
+/// another block. The cast itself clears `HF_IS_UNESCAPED`, so the test is
+/// `HF_SEEN_ALLOCATION`.
+fn residual_fills_block_allocated_after<Sym: WalkSym>(
+    ctx: &WalkContext<'_, '_, Sym>,
+    func_ptr: i64,
+    allboxes: &[OpRef],
+    entry_index: Option<u32>,
+) -> bool {
+    RAW_MEMSET_FNADDRS.contains(&func_ptr)
+        && allboxes
+            .get(1)
+            .and_then(|&dest| ctx.trace_ctx.cast_ptr_to_int_operand_of(dest))
+            .is_some_and(|block| residual_ref_is_fresh_after_entry(ctx, block, entry_index, true))
+}
+
 /// Take back the effect count of raw frees once the subwalk that executed
 /// them has completed into a caller whose region begins at `floor`.
 ///
@@ -6246,7 +6277,9 @@ fn residual_skips_heap_writing_odometer<Sym: WalkSym>(
     if FRESH_OBJECT_ONLY_RESIDUAL_FNADDRS.contains(&func_ptr) {
         return true;
     }
-    if residual_frees_raw_buffer_allocated_after(ctx, func_ptr, allboxes, entry_index) {
+    if residual_frees_raw_buffer_allocated_after(ctx, func_ptr, allboxes, entry_index)
+        || residual_fills_block_allocated_after(ctx, func_ptr, allboxes, entry_index)
+    {
         return true;
     }
     call_descr.result_type() == majit_ir::Type::Void
@@ -6260,8 +6293,9 @@ fn residual_skips_heap_writing_odometer<Sym: WalkSym>(
 /// Narrower than `residual_skips_heap_writing_odometer`: a general Void
 /// residual can write a raw buffer passed as an Int or global state, which the
 /// Ref-argument proof cannot see. Only callees whose writes are fully known
-/// qualify: allocation-only helpers, and `OS_ARRAYCOPY`, which writes its
-/// dest array alone (`rgc.py ll_arraycopy`).
+/// qualify: allocation-only helpers, `raw_memset`, which writes the block it
+/// is given, and `OS_ARRAYCOPY`, which writes its dest array alone
+/// (`rgc.py ll_arraycopy`).
 fn residual_rerun_safe_after_floor<Sym: WalkSym>(
     ctx: &WalkContext<'_, '_, Sym>,
     call_descr: &dyn majit_ir::descr::CallDescr,
@@ -6273,6 +6307,7 @@ fn residual_rerun_safe_after_floor<Sym: WalkSym>(
     if residual_is_rewindable(call_descr)
         || FRESH_OBJECT_ONLY_RESIDUAL_FNADDRS.contains(&func_ptr)
         || residual_frees_raw_buffer_allocated_after(ctx, func_ptr, allboxes, Some(floor_index))
+        || residual_fills_block_allocated_after(ctx, func_ptr, allboxes, Some(floor_index))
     {
         return true;
     }

@@ -111594,6 +111594,77 @@ fn float_array_slice_len_reads_logical_len() {
     );
 }
 
+/// `float_items.as_slice().to_vec()` is `rlist.py` `ll_copy`: a new list of
+/// `ll_length` items copied from `items[0]` of the GcArray. The length is
+/// `FloatArray.len`, not the capacity of the items block.
+#[test]
+fn float_array_slice_to_vec_copies_logical_len_items() {
+    let graph = lower_object_fn("pyre_object::listobject::snapshot_float_storage");
+    let ops = graph_ops(&graph);
+    let copy_args = ops
+        .iter()
+        .find_map(|op| match &op.kind {
+            OpKind::Call { args, .. } if call_is_leaf(op, "ll_slice_to_vec_f") => Some(args),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("ll_slice_to_vec_f missing; ops={ops:?}"));
+    // A value of another block arrives as an inputarg: read the link that
+    // carries it.
+    let producer = |arg: &LinkArg| {
+        let mut var = arg
+            .as_variable()
+            .expect("copy argument is a variable")
+            .clone();
+        for _ in 0..graph.blocks.len() {
+            if let Some(op) = ops.iter().find(|op| op.result.as_ref() == Some(&var)) {
+                return *op;
+            }
+            let (target, index) = graph
+                .blocks
+                .iter()
+                .find_map(|block| {
+                    let index = block.inputargs.iter().position(|arg| *arg == var)?;
+                    Some((block.id, index))
+                })
+                .unwrap_or_else(|| panic!("copy argument is undefined; {}", graph.dump()));
+            var = graph
+                .blocks
+                .iter()
+                .flat_map(|block| block.exits.iter())
+                .find(|link| link.target == target)
+                .and_then(|link| link.args[index].as_variable())
+                .unwrap_or_else(|| panic!("no link defines the argument; {}", graph.dump()))
+                .clone();
+        }
+        panic!("copy argument has no producer; {}", graph.dump())
+    };
+    assert_eq!(copy_args.len(), 2, "(items, length); ops={ops:?}");
+    assert!(
+        call_is_leaf(producer(&copy_args[0]), "r_uint"),
+        "items is the Unsigned address of items[0]; ops={ops:?}"
+    );
+    let length = producer(&copy_args[1]);
+    let length = match &length.kind {
+        OpKind::UnaryOp { op, operand, .. } if op == "same_as" => {
+            producer(&LinkArg::Value(operand.clone()))
+        }
+        _ => length,
+    };
+    assert!(
+        matches!(
+            &length.kind,
+            OpKind::FieldRead { field, .. }
+                if field.name == "len" && field.owner_root.as_deref() == Some("FloatArray")
+        ),
+        "length is FloatArray.len; ops={ops:?}"
+    );
+    assert!(
+        !ops.iter()
+            .any(|op| matches!(&op.kind, OpKind::ArrayLen { .. })),
+        "the items block capacity is not the length; ops={ops:?}"
+    );
+}
+
 /// `w_str_from_storage` reads `utf8_payload_bytes(value).len()`. That
 /// length is `rstr.py` `LLHelpers.ll_strlen` (`len(s.chars)` /
 /// getarraysize), not getattr `__len__` on a `PyObject` instance.

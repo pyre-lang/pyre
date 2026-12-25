@@ -4416,6 +4416,18 @@ impl PyFrame {
             // debugdata pointer, mirroring the translated RPython shadow-stack
             // reload around `getorcreatedebug`.
             let frame_anchor = crate::eval::FrameAnchor::new(self);
+            // `rvirtualizable.py hook_access_field`: `debugdata` is a
+            // redirected field, so a graph the codewriter does not look
+            // inside forces the frame before it touches the slot. The store
+            // below is otherwise invisible to a trace or to compiled code
+            // that keeps `debugdata` in a box. `jtransform.py
+            // rewrite_op_jit_force_virtualizable` deletes the call elsewhere.
+            crate::executioncontext::force_virtualizable_if_necessary(frame_anchor.live());
+            let forced = unsafe { (*frame_anchor.live()).debugdata };
+            if !forced.is_null() {
+                remember_frame_debug_data(forced);
+                return Ok(unsafe { &mut *forced });
+            }
             let allocation = unsafe { (*frame_anchor.live()).aux_allocation() };
             let raw = if allocation == FrameLocalsArrayAllocation::OldGenGc {
                 pyre_object::gc_hook::try_gc_alloc_nursery_raw(
@@ -8322,6 +8334,16 @@ mod tests {
 
         frame.vable_token = tracing;
         let _ = frame.getcode();
+        assert_eq!(frame.vable_token, tracing);
+
+        // The creating arm of `getorcreatedebug` stores the redirected
+        // `debugdata`, so it is an escape; the arm that finds it is not.
+        assert!(frame.debugdata.is_null());
+        frame.vable_token = tracing;
+        assert!(frame.getorcreate_debug_data(-1).is_ok());
+        assert_eq!(frame.vable_token, 0);
+        frame.vable_token = tracing;
+        assert!(frame.getorcreate_debug_data(-1).is_ok());
         assert_eq!(frame.vable_token, tracing);
 
         frame.vable_token = 0;

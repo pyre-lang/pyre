@@ -4214,6 +4214,22 @@ fn raw_malloc_undone_by_free_excludes_memory_pressure() {
 }
 
 #[test]
+fn raw_memset_is_the_byte_fill_and_is_published() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    use super::residual_call::is_raw_memset_path;
+    assert!(is_raw_memset_path("core::ptr::write_bytes__inst_u8"));
+    assert!(!is_raw_memset_path("core::ptr::write_bytes__inst_u32"));
+    assert!(!is_raw_memset_path(
+        "pyre_interpreter::module::marshal::write_bytes"
+    ));
+    assert!(
+        pyre_interpreter::jit_trace_fnaddr_rows()
+            .iter()
+            .any(|(path, _)| is_raw_memset_path(path))
+    );
+}
+
+#[test]
 fn fresh_object_only_residual_paths_match_the_named_leaves() {
     let _test_gil = crate::TestGilGuard::acquire();
     use super::residual_call::is_fresh_object_only_residual_path;

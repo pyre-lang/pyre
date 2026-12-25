@@ -470,10 +470,10 @@ fn aggregate_size_align(fields: impl Iterator<Item = Option<(u64, u64)>>) -> Opt
 
 /// Whether an `'r'` slot of `descriptor` would carry the native bits of an
 /// aggregate instead of its instance address.
-fn instance_bits_cross_ref_word(entry: &LlbcFnCatalogEntry, descriptor: &CallDescriptor) -> bool {
-    if descriptor.result_type == 'r' && entry.ret_lacks_instance_word {
-        return true;
-    }
+fn args_pack_instance_bits_in_ref_word(
+    entry: &LlbcFnCatalogEntry,
+    descriptor: &CallDescriptor,
+) -> bool {
     let Some(args) = &entry.arg_rust_types else {
         return false;
     };
@@ -543,7 +543,16 @@ pub(crate) fn collect_residual_shim_targets(
         });
         // Refused here, the call keeps its symbolic address and the callee's
         // own JitCode runs, which `malloc`s the instance.
-        let unsupported_type = instance_bits_cross_ref_word(entry, descriptor)
+        // The catalogue classified the declaration; a call at concrete types
+        // can return a type that has its own conversion (`(T, T)` at rbigint).
+        let result_has_managed_word = ret_rust_type_subst
+            .as_ref()
+            .is_some_and(|ret| managed_word_expr(&ret.rust_type, "").is_some());
+        let result_lacks_word = descriptor.result_type == 'r'
+            && entry.ret_lacks_instance_word
+            && !result_has_managed_word;
+        let unsupported_type = result_lacks_word
+            || args_pack_instance_bits_in_ref_word(entry, descriptor)
             || arg_rust_types_subst.is_none()
             || ret_rust_type_subst.is_none()
             || arg_rust_types_subst.as_ref().is_some_and(|args| {
@@ -3048,6 +3057,49 @@ mod tests {
         assert!(unsupported(Type::Ref, Type::Int, entry(false, true)));
         assert!(!unsupported(Type::Int, Type::Int, entry(true, true)));
         assert!(!unsupported(Type::Ref, Type::Ref, entry(false, false)));
+    }
+
+    /// The declaration returns `(T, T)`, a tuple without a conversion; the
+    /// call at `RBigInt` returns the `tuple2` of two instances.
+    #[test]
+    fn collect_judges_a_generic_result_at_the_call_types() {
+        let base = CallPath::from_segments(["owner", "pair_of"]);
+        let entry = LlbcFnCatalogEntry {
+            path: "owner::pair_of".into(),
+            lookup_path: "owner::pair_of".into(),
+            callable_path: "owner::pair_of".into(),
+            crate_name: "owner".into(),
+            public: true,
+            is_generic: true,
+            is_method: false,
+            is_unsafe: false,
+            arg_rust_types: Some(vec!["usize".into()]),
+            ret_rust_type: Some(ShimReturn {
+                rust_type: "(__T0, __T0)".into(),
+                is_exc: false,
+            }),
+            impl_callable: true,
+            nullable_str_enum_args: vec![None],
+            args_pack_instance_bits: vec![false],
+            ret_lacks_instance_word: true,
+        };
+        let unsupported = |item: &str| {
+            let path = residual_instance_callpath(base.clone(), &[item.to_string()]);
+            let descrs = HashMap::from([(
+                path.clone(),
+                CallDescriptor::from_signature(&[Type::Int], Type::Ref, EffectInfo::default()),
+            )]);
+            let targets = collect_residual_shim_targets(
+                &HashSet::from([path]),
+                &descrs,
+                &HashMap::<CallPath, BoundFnAddr>::new(),
+                std::slice::from_ref(&entry),
+            );
+            assert_eq!(targets.len(), 1, "{targets:?}");
+            targets[0].unsupported_type
+        };
+        assert!(!unsupported("majit_rlib::rbigint::RBigInt"));
+        assert!(unsupported("usize"));
     }
 
     #[test]

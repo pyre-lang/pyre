@@ -6247,6 +6247,15 @@ impl Bookkeeper {
         Ok(classdef)
     }
 
+    /// Whether `root` spells an instantiation of the harvested
+    /// `core::option::Option` declaration (`note_core_option_or_result_struct`).
+    pub(crate) fn is_core_option_struct(&self, root: &str) -> bool {
+        self.struct_fields
+            .borrow()
+            .as_ref()
+            .is_some_and(|reg| struct_root_is_core_option(root, reg))
+    }
+
     /// Class object for a generic core enum receiver whose annotation reads
     /// the declaration's discriminant (`Bookkeeper.getuniqueclassdef` and
     /// `ClassRepr.getclsfield`).
