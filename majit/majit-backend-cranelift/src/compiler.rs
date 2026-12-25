@@ -10415,6 +10415,10 @@ struct CompiledLoop {
     /// at; that body may be a family function owned by another loop. The
     /// anchor also stores `entry_code_ptr`. Both stores are Release.
     entry_body_ptr: AtomicUsize,
+    /// `redirect_call_assembler` overlaid this loop's `call_header_stub` and
+    /// replaced its registry entry. `publish_merged_entry` then leaves both
+    /// alone: attaching a bridge does not undo a redirection.
+    entry_redirected: AtomicBool,
 }
 
 unsafe impl Send for CompiledLoop {}
@@ -20452,6 +20456,7 @@ impl CraneliftMut {
             merged_label_targets,
             entry_code_ptr: AtomicUsize::new(code_ptr as usize),
             entry_body_ptr: AtomicUsize::new(body_ptr as usize),
+            entry_redirected: AtomicBool::new(false),
         })
     }
 
@@ -21742,12 +21747,9 @@ impl CraneliftMut {
         // retarget that stub to the new family body. `write_call_header_stub`
         // keeps the far veneer so `follow_jump` does not walk the door
         // (`redirect_call_assembler` overlays `oldadr`; baked CALL_ASSEMBLER
-        // still enters the stub). Members keep their own stubs. A stub that
-        // no longer enters the anchor's body was overlaid by
-        // `redirect_call_assembler`, which also replaced the registry entry;
-        // attaching a bridge does not undo that.
+        // still enters the stub). Members keep their own stubs.
         let stub = token.ll_function_addr();
-        let redirected = stub != 0 && !crate::stub::call_header_stub_enters(stub, cur_body);
+        let redirected = compiled.entry_redirected.load(Ordering::Acquire);
         if stub != 0 && !redirected {
             crate::stub::write_call_header_stub(stub, body_ptr);
         }
@@ -22922,6 +22924,13 @@ impl majit_backend::Backend for CraneliftBackend {
         if old_addr != 0 && new_addr != 0 {
             let target = crate::stub::follow_jump(new_addr);
             if old_addr != target {
+                if let Some(compiled) = old
+                    .compiled
+                    .get()
+                    .and_then(|c| c.downcast_ref::<CompiledLoop>())
+                {
+                    compiled.entry_redirected.store(true, Ordering::Release);
+                }
                 crate::stub::write_entry_redirect(old_addr, target);
             }
         }
@@ -28077,6 +28086,12 @@ mod tests {
             label_a.as_loop_target_descr().unwrap().ll_loop_code(),
             family_body,
             "A's LABEL points into the function that merged C"
+        );
+        // C was a member of A's function before its own bridge made it the
+        // anchor. Nothing redirected C, so its door enters the new function.
+        assert!(
+            crate::stub::call_header_stub_enters(token_c.ll_function_addr(), family_body),
+            "C's call_header_stub still enters an older body"
         );
         let frame = backend.execute_token(&token_a, &[Value::Int(0)]);
         assert_eq!(backend.get_int_value(&frame, 0), 47);
