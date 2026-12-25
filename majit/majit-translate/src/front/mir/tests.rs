@@ -38823,7 +38823,7 @@ fn by_value_object_vec_arg_copies_vec_typed_actual() {
 /// `SomeInteger(unsigned=true)` instead of `RustVec ∪ Integer`.
 #[test]
 fn by_value_object_vec_arg_casts_rust_vec_ptr_to_r_uint() {
-    use crate::translator::rtyper::lltypesystem::lltype::{LowLevelType, Ptr, PtrTarget, Struct};
+    use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
 
     let generics = |types: Vec<serde_json::Value>| {
         serde_json::json!({
@@ -38852,107 +38852,129 @@ fn by_value_object_vec_arg_casts_rust_vec_ptr_to_r_uint() {
         objptr,
         vec![named(&["alloc", "vec", "Vec"], 0), named(&["PyObject"], 1)],
     );
-    let mut graph = crate::test_support::lower_function(&llbc, "call_tuple_new_from_int_vec")
+    let graph = crate::test_support::lower_function(&llbc, "call_tuple_new_from_int_vec")
         .expect("lower Vec-typed arg");
-    let rust_vec_ty = LowLevelType::Ptr(Box::new(Ptr {
-        TO: PtrTarget::Struct(Struct::new("RustVec", Vec::new())),
-    }));
-    // Verify the exact conversion path used by `marshal_by_value_object_vec_args`:
-    // `option_rust_vec_store_operand` + `r_uint` on a `Ptr(RustVec)` argument.
-    let bb = graph.startblock;
-    let ptr = graph
-        .push_op_var(bb, OpKind::ConstInt(0x1234), true)
-        .expect("ptr var");
-    ptr.set_concretetype(Some(rust_vec_ty));
-    let signed = super::desugar::rewire::option_rust_vec_store_operand(&mut graph, bb, &ptr);
-    let uint_var = graph.alloc_value_var_with_type(crate::model::ConcreteType::Signed);
-    graph.block_mut(bb).operations.push(SpaceOperation {
-        result: Some(uint_var.clone()),
-        kind: super::rarithmetic_mask("r_uint", signed.clone(), ValueType::Unsigned),
-    });
+    let actual_vec = graph.block(graph.startblock).inputargs[0].clone();
     let ops = graph_ops(&graph);
-    assert!(
-        ops.iter().any(|op| matches!(
-            &op.kind,
-            OpKind::Call {
-                target: CallTarget::FunctionPath { segments, .. },
-                args,
-                ..
-            } if segments.last().map(String::as_str) == Some("cast_ptr_to_int")
-                && args.first() == Some(&crate::model::LinkArg::Value(ptr.clone()))
-        )),
-        "Ptr(RustVec) must be cast via cast_ptr_to_int before r_uint: {ops:?}"
-    );
-    assert!(
-        ops.iter().any(|op| matches!(
-            &op.kind,
-            OpKind::Call {
-                target: CallTarget::FunctionPath { segments, .. },
-                args,
-                ..
-            } if segments.last().map(String::as_str) == Some("r_uint")
-                && args.first() == Some(&crate::model::LinkArg::Value(signed.clone()))
-        )),
-        "Signed word must be wrapped in r_uint for rust_vec_header_to_raw_owned: {ops:?}"
-    );
-    // Also check the lowered call site itself emits r_uint whenever it calls
-    // `rust_vec_header_to_raw_owned`.
-    for op in &ops {
-        if let OpKind::Call {
-            target: CallTarget::FunctionPath { segments, .. },
-            args,
-            ..
-        } = &op.kind
-            && segments.join("::") == "majit_rlib::lltypesystem::rffi::rust_vec_header_to_raw_owned"
-        {
-            let Some(crate::model::LinkArg::Value(arg_v)) = args.first() else {
-                panic!("rust_vec_header_to_raw_owned arg must be a Variable: {op:?}");
+    let follow_same_as = |mut v: Variable| -> Variable {
+        for _ in 0..ops.len() {
+            let Some(p) = ops.iter().find(|p| p.result.as_ref() == Some(&v)) else {
+                break;
             };
-            let producer = ops.iter().find(|p| p.result.as_ref() == Some(arg_v));
-            let is_uint_producer = producer.is_some_and(|p| match &p.kind {
+            match &p.kind {
+                OpKind::UnaryOp { op, operand, .. } if op == "same_as" => v = operand.clone(),
+                _ => break,
+            }
+        }
+        v
+    };
+    // Trace the unmodified lowered graph from `rust_vec_header_to_raw_owned`'s
+    // argument back through `r_uint` and `cast_ptr_to_int` to the fixture's
+    // actual Vec argument.
+    let marshal_call = ops
+        .iter()
+        .find(|op| {
+            matches!(
+                &op.kind,
                 OpKind::Call {
                     target: CallTarget::FunctionPath { segments, .. },
                     ..
-                } => segments.last().map(String::as_str) == Some("r_uint"),
-                _ => false,
-            });
-            assert!(
-                is_uint_producer || matches!(arg_v.concretetype(), Some(LowLevelType::Unsigned)),
-                "rust_vec_header_to_raw_owned arg must come from r_uint or Unsigned: {producer:?}"
+                } if segments.join("::")
+                    == "majit_rlib::lltypesystem::rffi::rust_vec_header_to_raw_owned"
+            )
+        })
+        .unwrap_or_else(|| {
+            panic!("expected rust_vec_header_to_raw_owned call in lowered graph: {ops:?}")
+        });
+    let OpKind::Call { args, .. } = &marshal_call.kind else {
+        unreachable!();
+    };
+    let Some(crate::model::LinkArg::Value(arg_v)) = args.first() else {
+        panic!("rust_vec_header_to_raw_owned arg must be a Variable: {marshal_call:?}");
+    };
+    let r_uint_op = ops
+        .iter()
+        .find(|p| p.result.as_ref() == Some(arg_v))
+        .unwrap_or_else(|| {
+            panic!("missing producer for rust_vec_header_to_raw_owned arg {arg_v:?}: {ops:?}")
+        });
+    let (r_uint_arg, r_uint_is_call) = match &r_uint_op.kind {
+        OpKind::Call {
+            target: CallTarget::FunctionPath { segments, .. },
+            args,
+            ..
+        } if segments.last().map(String::as_str) == Some("r_uint") => {
+            let Some(crate::model::LinkArg::Value(v)) = args.first() else {
+                panic!("r_uint arg must be a Variable: {r_uint_op:?}");
+            };
+            (v.clone(), true)
+        }
+        _ => (arg_v.clone(), false),
+    };
+    assert!(
+        r_uint_is_call || matches!(arg_v.concretetype(), Some(LowLevelType::Unsigned)),
+        "rust_vec_header_to_raw_owned arg must come from r_uint or Unsigned: {r_uint_op:?}"
+    );
+    let cast_op = ops
+        .iter()
+        .find(|p| p.result.as_ref() == Some(&r_uint_arg))
+        .unwrap_or_else(|| {
+            panic!("missing cast_ptr_to_int producer for r_uint arg {r_uint_arg:?}: {ops:?}")
+        });
+    match &cast_op.kind {
+        OpKind::Call {
+            target: CallTarget::FunctionPath { segments, .. },
+            args,
+            ..
+        } if segments.last().map(String::as_str) == Some("cast_ptr_to_int") => {
+            let Some(crate::model::LinkArg::Value(cast_src)) = args.first() else {
+                panic!("cast_ptr_to_int arg must be a Variable: {cast_op:?}");
+            };
+            assert_eq!(
+                follow_same_as(cast_src.clone()).id(),
+                follow_same_as(actual_vec.clone()).id(),
+                "cast_ptr_to_int must read the fixture's actual Vec argument: cast_op={cast_op:?} actual={actual_vec:?}"
             );
         }
+        other => panic!("expected cast_ptr_to_int feeding r_uint, got {other:?} in {ops:?}"),
     }
     // Check that the marshaled result is recast via `__cast_instance_intrinsic`
     // directly onto a `Vec<...>` root before passing to the callee (no
-    // intermediate `cast_int_to_ptr` that would trigger `cast_ptr_to_adr`).
-    for op in &ops {
-        if let OpKind::Call {
-            target: CallTarget::FunctionPath { segments, .. },
-            ..
-        } = &op.kind
-            && matches!(
-                segments.join("::").as_str(),
-                "majit_rlib::lltypesystem::rffi::object_gcarray_to_raw_vec_header"
-                    | "majit_rlib::lltypesystem::rffi::rust_vec_header_to_raw_owned"
+    // intermediate `cast_int_to_ptr` or `cast_adr_to_ptr`).
+    assert!(
+        !ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::UnaryOp { op, .. } if op == "cast_int_to_ptr" || op == "cast_adr_to_ptr"
+        ) || matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if matches!(
+                segments.last().map(String::as_str),
+                Some("cast_int_to_ptr" | "cast_adr_to_ptr")
             )
-            && let Some(copied) = op.result.as_ref()
-        {
-            let vec_cast = ops
-                .iter()
-                .find(|p| crate::model::cast_instance_of(&p.kind, copied).is_some())
-                .unwrap_or_else(|| {
-                    panic!(
-                        "marshaled Vec header must be recast directly via __cast_instance_intrinsic: {ops:?}"
-                    )
-                });
-            let root = crate::model::cast_instance_root(&vec_cast.kind)
-                .expect("Vec root on __cast_instance_intrinsic");
-            assert!(
-                root.starts_with("Vec<"),
-                "expected Vec<...> cast root, got {root}: {ops:?}"
-            );
-        }
-    }
+        )),
+        "lowered graph must not emit cast_int_to_ptr or cast_adr_to_ptr: {ops:?}"
+    );
+    let copied = marshal_call
+        .result
+        .as_ref()
+        .expect("rust_vec_header_to_raw_owned result");
+    let vec_cast = ops
+        .iter()
+        .find(|p| crate::model::cast_instance_of(&p.kind, copied).is_some())
+        .unwrap_or_else(|| {
+            panic!(
+                "marshaled Vec header must be recast directly via __cast_instance_intrinsic: {ops:?}"
+            )
+        });
+    let root = crate::model::cast_instance_root(&vec_cast.kind)
+        .expect("Vec root on __cast_instance_intrinsic");
+    assert!(
+        root.starts_with("Vec<"),
+        "expected Vec<...> cast root, got {root}: {ops:?}"
+    );
 }
 
 /// `Option<Vec<PyObjectRef>>::as_deref` is the nullable object GcArray

@@ -1459,27 +1459,6 @@ fn transduce_op(
                 result,
             );
         }
-        // Raw `Address -> Ptr(Raw)` (`cast_adr_to_ptr`) is an int-bank
-        // identity (`same_as`, `history.py getkind`). GC `cast_adr_to_ptr`
-        // has no upstream rewrite or blackhole op (`jtransform.py
-        // _add_default_ops`), so reject it.
-        "cast_adr_to_ptr" => {
-            let result = expect_var(&op.result);
-            assert!(
-                !lltype_is_gc_ptr(&result),
-                "jtransform_opname::lower_graph: unsupported GC cast_adr_to_ptr"
-            );
-            let operand = materialize(out, block, &op.args[0]);
-            out.push_op_with_result_var(
-                block,
-                OpKind::UnaryOp {
-                    op: "same_as".to_string(),
-                    operand,
-                    result_ty: value_type_of(&result),
-                },
-                result,
-            );
-        }
         // `jtransform.py Transformer.rewrite_op_getinteriorfield` /
         // `rewrite_op_setinteriorfield` / `rewrite_op_getinteriorarraysize`.
         "getinteriorfield" => emit_getinteriorfield(out, block, op),
