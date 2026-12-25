@@ -67,7 +67,39 @@ def main():
         ),
     )
 
-    print("OK")
+
+
+def put_through_callee(q, value):
+    q.put(value, block=True)
+
+
+def feed(q, counter, limit):
+    """Make the same calls from a generator body and from its callee.
+
+    The loop that consumes this inlines the generator body, so the argument
+    binder of each `put` runs below a frame that is itself inlined. The call is
+    resumed once the binder has returned, and must neither bind nor put twice.
+    """
+    for _ in range(limit):
+        q.put(counter.next())
+        q.put(counter.next(), block=True)
+        put_through_callee(q, counter.next())
+        yield q.get()
+
+
+def generator_main():
+    q = queue.SimpleQueue()
+    counter = Counter()
+    results = []
+    for value in feed(q, counter, LIMIT):
+        results.append(value)
+        results.append(q.get())
+        results.append(q.get())
+    assert q.empty()
+    assert counter.n == 3 * LIMIT, ("the producer ran again", counter.n)
+    assert results == list(range(3 * LIMIT)), "a value was lost or put twice"
 
 
 main()
+generator_main()
+print("OK")

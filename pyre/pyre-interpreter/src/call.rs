@@ -4582,12 +4582,12 @@ pub fn call_with_kwargs_in_ctx_impl(
                         }
                     };
                     // `c_return_trace` runs application code. Pin the bound
-                    // `_parse` array; `funcrun_obj` hands it to `_run`.
+                    // `_parse` array; `BuiltinCode.funcrun_obj` hands it to `_run`.
                     let bound_slot = pyre_object::gc_roots::shadow_stack_len();
                     let _ = pyre_object::gc_roots::pin_root(bound);
                     let called = unsafe {
                         let current_code = crate::getcode(current_callable());
-                        crate::gateway::builtin_code_call_scope(
+                        crate::gateway::builtin_code_funcrun_obj(
                             current_code as pyre_object::PyObjectRef,
                             pyre_object::gc_roots::shadow_stack_get(bound_slot),
                         )
@@ -4652,14 +4652,14 @@ pub fn call_with_kwargs_in_ctx_impl(
                     }
                 };
                 // `bound` is the `_parse` array (positional slots plus packed
-                // `*args` / `**kwargs` tail). `funcrun_obj` hands that array
-                // to `_run` — routing back through `call_callable` would
+                // `*args` / `**kwargs` tail). `BuiltinCode.funcrun_obj` hands
+                // that array to `_run`. Routing through `call_callable` would
                 // re-enter `call_builtin_code_positional` and pack the tail
                 // a second time.
                 let bound_slot = pyre_object::gc_roots::shadow_stack_len();
                 let _ = pyre_object::gc_roots::pin_root(bound);
                 return unsafe {
-                    crate::gateway::builtin_code_call_scope(
+                    crate::gateway::builtin_code_funcrun_obj(
                         crate::getcode(current_callable()) as pyre_object::PyObjectRef,
                         pyre_object::gc_roots::shadow_stack_get(bound_slot),
                     )

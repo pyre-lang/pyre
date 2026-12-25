@@ -6186,6 +6186,94 @@ mod tests {
         assert!(found > 0, "expected JitCode for argument::Arguments::new");
     }
 
+    /// Binder `setarrayitem` of `scope_w` must rehydrate to the portal
+    /// `pyobject_gcarray_descr` (`cpu.arraydescrof(ARRAY)` / `descr.py`
+    /// `get_array_descr` one descr per ARRAY). Heapcache keys on
+    /// `DescrRef::index()`, not the bytecode `d` operand.
+    #[test]
+    fn match_signature_setarrayitem_is_the_portal_object_gcarray_descr() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        let idx = compute_pathed_jitcode_index("argument::Arguments::match_signature")
+            .expect("generated `match_signature` jitcode must be in the build-time table");
+        let jc = get_jitcode_by_index(idx).expect("match_signature body");
+        let portal = crate::state::pyobject_gcarray_descr();
+        let interned = majit_ir::descr::interned_array_gccache_key(
+            majit_jitcode::codewriter::jtransform::OBJECT_REF_GCARRAY_TYPE_ID,
+        );
+        let mut dumps = Vec::new();
+        let mut saw = 0usize;
+        let mut mismatched = Vec::new();
+        for op in decoded_ops(&jc.code) {
+            if !op.opname.starts_with("setarrayitem_gc")
+                && !op.opname.starts_with("getarrayitem_gc")
+                && op.opname != "arraylen_gc"
+                && !op.opname.starts_with("new_array")
+            {
+                continue;
+            }
+            let Some(d_index) = decoded_op_descr_index(&jc.code, &op) else {
+                dumps.push(format!("pc={} {} no d operand", op.pc, op.opname));
+                continue;
+            };
+            let bh = get_descr_by_index(d_index as usize);
+            let resolved = descr_ref_at(d_index as usize);
+            let dump = match bh {
+                Some(BhDescr::Array {
+                    base_size,
+                    itemsize,
+                    len_offset,
+                    type_id,
+                    array_type_id,
+                    item_type,
+                    is_gc_managed,
+                    ..
+                }) => format!(
+                    "pc={} {} d={d_index} atid={array_type_id:?} packed={type_id:#x} \
+                     interned={interned:#x} base={base_size} item={itemsize} \
+                     len={len_offset:?} item_type={item_type:?} gc={is_gc_managed} \
+                     resolved_index={} portal_index={} ptr_eq={}",
+                    op.pc,
+                    op.opname,
+                    resolved.as_ref().map(|d| d.index()).unwrap_or(u32::MAX),
+                    portal.index(),
+                    resolved
+                        .as_ref()
+                        .map(|d| std::sync::Arc::ptr_eq(d, &portal))
+                        .unwrap_or(false),
+                ),
+                other => format!(
+                    "pc={} {} d={d_index} bh={other:?} resolved_index={}",
+                    op.pc,
+                    op.opname,
+                    resolved.as_ref().map(|d| d.index()).unwrap_or(u32::MAX),
+                ),
+            };
+            dumps.push(dump);
+            if op.opname.starts_with("setarrayitem_gc_r") {
+                saw += 1;
+                let same = resolved
+                    .as_ref()
+                    .map(|d| std::sync::Arc::ptr_eq(d, &portal))
+                    .unwrap_or(false);
+                if !same {
+                    mismatched.push(dumps.last().cloned().unwrap());
+                }
+            }
+        }
+        assert!(
+            saw > 0,
+            "match_signature has no setarrayitem_gc_r; dumps:\n{}",
+            dumps.join("\n")
+        );
+        assert!(
+            mismatched.is_empty(),
+            "match_signature setarrayitem_gc_r must rehydrate to \
+             pyobject_gcarray_descr(); mismatched:\n{}\nall:\n{}",
+            mismatched.join("\n"),
+            dumps.join("\n")
+        );
+    }
+
     #[test]
     fn pathed_tables_are_sorted_with_unique_keys() {
         for table in [PATHED_JITCODE_REGULAR, PATHED_JITCODE_ACCESS_DIRECT] {
@@ -8325,5 +8413,24 @@ mod tests {
                 "_queue::simplequeue_methods::__run_put must be bytecode_for_address HIT"
             );
         }
+    }
+
+    /// CALL_KW wrap-permute misses descend `gateway.py BuiltinCode.funcrun_obj`
+    /// through the same seeded helpers the positional bind path uses.
+    #[test]
+    fn call_kw_miss_funcrun_obj_helpers_are_seeded() {
+        let run = pathed_jitcode_cached("gateway::builtin_code_funcrun_obj")
+            .expect("seeded gateway::builtin_code_funcrun_obj");
+        assert_eq!(
+            run.calldescr().arg_classes.as_str(),
+            "rr",
+            "funcrun_obj zip-splits mixed args by this ABI"
+        );
+        let bind = pathed_jitcode_cached("argument::Arguments::match_signature")
+            .expect("seeded argument::Arguments::match_signature");
+        assert!(
+            !bind.calldescr().arg_classes.is_empty(),
+            "match_signature binder must have an ABI"
+        );
     }
 }
