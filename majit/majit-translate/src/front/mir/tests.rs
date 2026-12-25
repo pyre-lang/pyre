@@ -63255,7 +63255,9 @@ fn const_offsets_slice_llbc(
 }
 
 /// `rgc.py` `copy_struct_item`: `!K::GC_REF_OFFSETS.is_empty()` reads the
-/// constant through `&*s`, which names the same length-only constant.
+/// constant through `&*s`, which names the same length-only constant. The
+/// comparison of its length with 0 is folded (`operation.py`
+/// `PureOperation.constfold`).
 #[test]
 fn const_slice_reborrow_keeps_its_length() {
     let slice_ty = serde_json::json!({"Ref": ["Erased", {"Slice": [usize_ty(), null]}, "Shared"]});
@@ -63336,18 +63338,20 @@ fn const_slice_reborrow_keeps_its_length() {
     let llbc = const_offsets_slice_llbc(reader, "is_empty", bool_ty);
     let graph = crate::test_support::lower_function(&llbc, "offsets_is_empty")
         .expect("is_empty of a reborrowed constant slice lowers");
-    let consts: Vec<u64> = graph
+    let consts: Vec<bool> = graph
         .blocks
         .iter()
         .flat_map(|block| &block.operations)
         .filter_map(|op| match op.kind {
-            OpKind::ConstUInt(value) => Some(value),
+            OpKind::ConstBool(value) => Some(value),
             _ => None,
         })
         .collect();
-    assert!(
-        consts.contains(&1),
-        "the constant's length is read: {consts:?}"
+    assert_eq!(
+        consts,
+        [false],
+        "the constant has one item; graph={}",
+        graph.dump()
     );
 }
 

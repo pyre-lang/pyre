@@ -8310,8 +8310,17 @@ mod tests {
         // residual opcode helpers (`get_w_globals`, `getdebug`, `getcode`)
         // do not force: pyre residualizes LOAD_GLOBAL / STORE_NAME through
         // them while `pyopcode.py` looks those opcodes inside.
-        let code = crate::compile_exec("x = 1\n").expect("compile");
-        let w_code = crate::pycode::box_code_constant(&code).unwrap();
+        // A `CO_OPTIMIZED` frame: `initialize_frame_scopes` gives any other
+        // frame a `w_locals`, and with it a `debugdata`, at creation.
+        let outer = crate::compile_exec("def f():\n    pass\n").expect("compile");
+        let code = super::code_constants(&outer)
+            .iter()
+            .find_map(|constant| match constant {
+                crate::bytecode::ConstantData::Code { code } => Some(code.as_ref()),
+                _ => None,
+            })
+            .expect("nested function code");
+        let w_code = crate::pycode::box_code_constant(code).unwrap();
         let globals = pyre_object::w_dict_new();
         let mut frame =
             super::createframe_obj(w_code as *const (), globals, std::ptr::null(), None)

@@ -220,35 +220,66 @@ fn build() -> AllJitCodes {
     // JitCode bodies, but intentionally not for `fnaddr`. The symbolic
     // fallback is therefore part of the current API contract and is locked
     // down by the unit tests below.
+    // `interp_jit.py` `PyFrame._virtualizable_`. `warmspot.py
+    // make_virtualizable_infos` builds a `VirtualizableInfo` for every driver
+    // that names a virtualizable, and `rewrite_op_jit_force_virtualizable`
+    // asserts that it exists.
+    let config = crate::AnalyzeConfig {
+        pipeline: crate::PipelineConfig {
+            transform: crate::GraphTransformConfig {
+                vable_fields: ["last_instr", "pycode", "valuestackdepth", "debugdata"]
+                    .iter()
+                    .enumerate()
+                    .map(|(index, name)| {
+                        crate::VirtualizableFieldDescriptor::new(
+                            *name,
+                            Some("PyFrame".to_string()),
+                            index,
+                        )
+                    })
+                    .collect(),
+                vable_arrays: vec![crate::VirtualizableFieldDescriptor::new_with_arraydescr(
+                    "locals_cells_stack_w",
+                    Some("PyFrame".to_string()),
+                    0,
+                    crate::layout::target_word_size(),
+                    false,
+                )],
+                ..crate::GraphTransformConfig::default()
+            },
+            jit_drivers: vec![crate::JitDriverSpec {
+                portal: crate::CallPath::from_segments(["eval", "eval_loop_jit"]),
+                portal_runner: None,
+                greens: vec![
+                    "next_instr".to_string(),
+                    "is_being_profiled".to_string(),
+                    "pycode".to_string(),
+                ],
+                reds: vec!["frame".to_string(), "ec".to_string()],
+                green_kinds: Vec::new(),
+                red_kinds: Vec::new(),
+                autoreds: false,
+                virtualizables: vec!["frame".to_string()],
+                red_types: vec!["PyFrame".to_string(), "ExecutionContext".to_string()],
+                split_portal: false,
+                extends: None,
+            }],
+            register_trait_families: Vec::new(),
+            helper_graphs: Vec::new(),
+            builtin_graphs: Vec::new(),
+        },
+    };
     let result = crate::analyze_multiple_pipeline_with_modules(
         JIT_GRAPH_MODULES,
-        &crate::AnalyzeConfig {
-            pipeline: crate::PipelineConfig {
-                transform: crate::GraphTransformConfig::default(),
-                jit_drivers: vec![crate::JitDriverSpec {
-                    portal: crate::CallPath::from_segments(["eval", "eval_loop_jit"]),
-                    portal_runner: None,
-                    greens: vec![
-                        "next_instr".to_string(),
-                        "is_being_profiled".to_string(),
-                        "pycode".to_string(),
-                    ],
-                    reds: vec!["frame".to_string(), "ec".to_string()],
-                    green_kinds: Vec::new(),
-                    red_kinds: Vec::new(),
-                    autoreds: false,
-                    virtualizables: vec!["frame".to_string()],
-                    red_types: vec!["PyFrame".to_string(), "ExecutionContext".to_string()],
-                    split_portal: false,
-                    extends: None,
-                }],
-                register_trait_families: Vec::new(),
-                helper_graphs: Vec::new(),
-                builtin_graphs: Vec::new(),
-            },
-        },
+        &config,
         None,
-        &|_, _, _| None,
+        &|_jd_idx, vtype, cpu| {
+            crate::call::codewriter_vinfo_from_config_with_cpu(
+                vtype,
+                &config.pipeline.transform,
+                cpu,
+            )
+        },
         &[],
         crate::HostStaticAddrs {
             pytypes: &[

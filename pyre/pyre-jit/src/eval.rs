@@ -24198,9 +24198,10 @@ mod tests {
     fn materialize_virtual_instance_uses_the_live_descr() {
         init_gc_subsystem();
         let _ = driver_pair();
-        let vtable = 0x1111_0000usize;
-        assert_ne!(vtable as i64, &pyre_object::INT_TYPE as *const _ as i64);
-        assert_ne!(vtable as i64, &pyre_object::FLOAT_TYPE as *const _ as i64);
+        // `w_class_obj_for_vtable` reads the vtable as a `PyType` once any test
+        // in the process has registered it.
+        static LIVE_TYPE: pyre_object::pyobject::PyType = pyre_object::pyobject::new_pytype("live");
+        let vtable = &LIVE_TYPE as *const _ as usize;
         let (descr, used) = live_size_descr(32, vtable);
         let virtuals = vec![std::rc::Rc::new(majit_ir::RdVirtualInfo::VirtualInfo {
             descr: Some(descr),

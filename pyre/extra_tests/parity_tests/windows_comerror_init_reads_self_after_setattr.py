@@ -1,6 +1,6 @@
 # pyre-check: platforms=win32
 # pyre-check: requires-modules=_ctypes
-# pyre-check: pypy-diverges: `COMError.__init__` is a Python method there, with
+# pyre-check: pypy-diverges[AssertionError]: `COMError.__init__` is a Python method there, with
 # that method's message for a wrong argument count.
 # CPython-suite gap: `test_win32.py` builds a plain `COMError`, whose stores run
 # no Python code.

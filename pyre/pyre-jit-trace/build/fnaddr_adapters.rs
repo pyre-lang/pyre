@@ -7100,7 +7100,15 @@ mod tests {
             let name = format!("argument::Arguments.arguments_w.__native_word_{}", 8 * part);
             field_spec(&name, 8 * part, 8, ArrayFlag::Unsigned, false)
         };
-        let layouts = vec![size_spec(0x7777, 24, vec![word(0), word(1), word(2)])];
+        // The dotted word rows carry no owner; the plain field names it.
+        let twin = field_spec(
+            "argument::Arguments.arguments_w_gc",
+            24,
+            8,
+            ArrayFlag::Pointer,
+            false,
+        );
+        let layouts = vec![size_spec(0x7777, 32, vec![word(0), word(1), word(2), twin])];
         assert_eq!(
             attach_rtyped_layouts(&plan.result, &layouts),
             Err("rtyped-owned-field")

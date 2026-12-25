@@ -2712,19 +2712,23 @@ fn malloc_removal_header_type_is_plain_new() {
 
 /// `rewrite_op_malloc`: first-field chain of inlined structs reaches
 /// the typeptr header → `new_with_vtable`.
+///
+/// `attrs_have_vtable` qualifies a bare name through the process-wide
+/// `register_struct_origins` table, which a test that builds a whole program
+/// fills. The names here are in no program.
 #[test]
 fn malloc_removal_stamps_nested_header_typeptr_as_new_with_vtable() {
     let mut attrs = std::collections::HashMap::new();
     attrs.insert(
-        "PyObject".to_string(),
+        "NestedVtableHeader".to_string(),
         vec![("ob_type".to_string(), ValueType::Ref(None))],
     );
     attrs.insert(
-        "Boxed".to_string(),
+        "NestedVtableBoxed".to_string(),
         vec![
             (
                 "ob_header".to_string(),
-                ValueType::Ref(Some("PyObject".into())),
+                ValueType::Ref(Some("NestedVtableHeader".into())),
             ),
             ("payload".to_string(), ValueType::Int),
         ],
@@ -2742,10 +2746,10 @@ fn malloc_removal_stamps_nested_header_typeptr_as_new_with_vtable() {
             OpKind::Call {
                 target: CallTarget::synthetic_transparent_struct_ctor(
                     vec!["pyobject".to_string()],
-                    "PyObject",
+                    "NestedVtableHeader",
                 ),
                 args: Vec::new(),
-                result_ty: ValueType::Ref(Some("PyObject".to_string())),
+                result_ty: ValueType::Ref(Some("NestedVtableHeader".to_string())),
             },
             true,
         )
@@ -2754,7 +2758,7 @@ fn malloc_removal_stamps_nested_header_typeptr_as_new_with_vtable() {
         entry,
         OpKind::FieldWrite {
             base: header.clone(),
-            field: FieldDescriptor::new("ob_type", Some("PyObject".to_string())),
+            field: FieldDescriptor::new("ob_type", Some("NestedVtableHeader".to_string())),
             value: LinkArg::Value(cls),
             ty: ValueType::Ref(None),
         },
@@ -2766,10 +2770,10 @@ fn malloc_removal_stamps_nested_header_typeptr_as_new_with_vtable() {
             OpKind::Call {
                 target: CallTarget::synthetic_transparent_struct_ctor(
                     vec!["boxed".to_string()],
-                    "Boxed",
+                    "NestedVtableBoxed",
                 ),
                 args: Vec::new(),
-                result_ty: ValueType::Ref(Some("Boxed".to_string())),
+                result_ty: ValueType::Ref(Some("NestedVtableBoxed".to_string())),
             },
             true,
         )
@@ -2778,9 +2782,9 @@ fn malloc_removal_stamps_nested_header_typeptr_as_new_with_vtable() {
         entry,
         OpKind::FieldWrite {
             base: agg.clone(),
-            field: FieldDescriptor::new("ob_header", Some("Boxed".to_string())),
+            field: FieldDescriptor::new("ob_header", Some("NestedVtableBoxed".to_string())),
             value: LinkArg::Value(header),
-            ty: ValueType::Ref(Some("PyObject".to_string())),
+            ty: ValueType::Ref(Some("NestedVtableHeader".to_string())),
         },
         false,
     );
@@ -2788,7 +2792,7 @@ fn malloc_removal_stamps_nested_header_typeptr_as_new_with_vtable() {
         entry,
         OpKind::FieldWrite {
             base: agg.clone(),
-            field: FieldDescriptor::new("payload", Some("Boxed".to_string())),
+            field: FieldDescriptor::new("payload", Some("NestedVtableBoxed".to_string())),
             value: LinkArg::Value(payload),
             ty: ValueType::Int,
         },
@@ -2809,18 +2813,16 @@ fn malloc_removal_stamps_nested_header_typeptr_as_new_with_vtable() {
             .any(|op| {
                 matches!(
                     &op.kind,
-                    OpKind::NewWithVtable { owner, .. } if owner == "Boxed"
+                    OpKind::NewWithVtable { owner, .. } if owner == "NestedVtableBoxed"
                 )
             }),
         "first-field chain to typeptr header must become NewWithVtable"
     );
     assert!(
-        !graph
-            .blocks
-            .iter()
-            .flat_map(|block| &block.operations)
-            .any(|op| matches!(op.kind, OpKind::New { ref owner, .. } if owner == "Boxed")),
-        "vtable-bearing Boxed must not lower to plain New"
+        !graph.blocks.iter().flat_map(|block| &block.operations).any(
+            |op| matches!(op.kind, OpKind::New { ref owner, .. } if owner == "NestedVtableBoxed")
+        ),
+        "a vtable-bearing struct must not lower to plain New"
     );
     assert!(
         graph
@@ -2840,17 +2842,23 @@ fn malloc_removal_stamps_nested_header_typeptr_as_new_with_vtable() {
 /// `emit_materialized_struct_copy` must keep that store so
 /// `fuse_boxing_alloc` / `resolve_header_plan` still sees the constant
 /// type word.
+///
+/// The names are in no program, as in
+/// [`malloc_removal_stamps_nested_header_typeptr_as_new_with_vtable`].
 #[test]
 fn malloc_removal_keeps_a_flattened_typeptr_store_on_a_vtable_copy() {
     let mut attrs = std::collections::HashMap::new();
     attrs.insert(
-        "PyObject".to_string(),
+        "FlatVtableHeader".to_string(),
         vec![("ob_type".to_string(), ValueType::Ref(None))],
     );
     attrs.insert(
-        "Function".to_string(),
+        "FlatVtableFunction".to_string(),
         vec![
-            ("ob".to_string(), ValueType::Ref(Some("PyObject".into()))),
+            (
+                "ob".to_string(),
+                ValueType::Ref(Some("FlatVtableHeader".into())),
+            ),
             ("code".to_string(), ValueType::Ref(None)),
         ],
     );
@@ -2867,10 +2875,10 @@ fn malloc_removal_keeps_a_flattened_typeptr_store_on_a_vtable_copy() {
             OpKind::Call {
                 target: CallTarget::synthetic_transparent_struct_ctor(
                     vec!["function".to_string()],
-                    "Function",
+                    "FlatVtableFunction",
                 ),
                 args: Vec::new(),
-                result_ty: ValueType::Ref(Some("Function".to_string())),
+                result_ty: ValueType::Ref(Some("FlatVtableFunction".to_string())),
             },
             true,
         )
@@ -2879,7 +2887,7 @@ fn malloc_removal_keeps_a_flattened_typeptr_store_on_a_vtable_copy() {
         entry,
         OpKind::FieldWrite {
             base: agg.clone(),
-            field: FieldDescriptor::new("ob_type", Some("Function".to_string())),
+            field: FieldDescriptor::new("ob_type", Some("FlatVtableFunction".to_string())),
             value: LinkArg::Value(cls),
             ty: ValueType::Ref(None),
         },
@@ -2889,7 +2897,7 @@ fn malloc_removal_keeps_a_flattened_typeptr_store_on_a_vtable_copy() {
         entry,
         OpKind::FieldWrite {
             base: agg.clone(),
-            field: FieldDescriptor::new("code", Some("Function".to_string())),
+            field: FieldDescriptor::new("code", Some("FlatVtableFunction".to_string())),
             value: LinkArg::Value(code),
             ty: ValueType::Ref(None),
         },
@@ -2910,10 +2918,10 @@ fn malloc_removal_keeps_a_flattened_typeptr_store_on_a_vtable_copy() {
             .any(|op| {
                 matches!(
                     &op.kind,
-                    OpKind::NewWithVtable { owner, .. } if owner == "Function"
+                    OpKind::NewWithVtable { owner, .. } if owner == "FlatVtableFunction"
                 )
             }),
-        "Function's nested header makes the ctor new_with_vtable"
+        "the nested header makes the ctor new_with_vtable"
     );
     assert!(
         graph
