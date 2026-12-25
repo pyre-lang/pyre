@@ -8,7 +8,7 @@ pub use crate::optimizeopt::rawbuffer::{
 /// Each operation can have associated analysis info (e.g., known integer bounds,
 /// pointer info, virtual object state).
 use majit_ir::operand::Operand;
-use majit_ir::{CompileArena, DescrRef, GcRef, Op, OpCode, OpRc, Type, Value};
+use majit_ir::{DescrRef, GcRef, Op, OpCode, OpRc, Type, Value};
 
 fn lookup_field_descr(field_descrs: &[DescrRef], field_idx: u32) -> Option<DescrRef> {
     field_descrs.get(field_idx as usize).cloned()
@@ -1911,7 +1911,7 @@ mod tests {
     use super::*;
     use crate::optimizeopt::OptContext;
     use majit_ir::descr::{SimpleArrayDescr, SimpleSizeDescr, gc_cache};
-    use majit_ir::{Descr, FieldDescr, LLType, OpCode, OpRef, SizeDescr, Value};
+    use majit_ir::{CompileArena, Descr, FieldDescr, LLType, OpCode, OpRef, SizeDescr, Value};
     use std::sync::Arc;
 
     #[derive(Debug)]

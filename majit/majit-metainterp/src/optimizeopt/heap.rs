@@ -921,10 +921,6 @@ impl OptHeap {
         result
     }
 
-    pub(crate) fn header_field_slot(field_descr: &dyn majit_ir::FieldDescr) -> u32 {
-        OptHeapState::header_field_slot(field_descr)
-    }
-
     pub(crate) fn field_slot_index(descr: &DescrRef) -> u32 {
         OptHeapState::field_slot_index(descr)
     }
@@ -5044,7 +5040,7 @@ mod tests {
             )
             .with_class_word(true),
         );
-        let header = OptHeap::header_field_slot(w_class.as_ref());
+        let header = OptHeapState::header_field_slot(w_class.as_ref());
 
         assert_eq!(
             OptHeap::field_slot_index(&w_class_ref),
