@@ -833,6 +833,8 @@ static WEB_JIT_WARMED: Once = Once::new();
 fn ensure_web_initialized() -> pyre_interpreter::ExecutionContextRef {
     WEB_INIT.call_once(|| {
         install_panic_hook();
+        #[cfg(target_arch = "wasm32")]
+        majit_backend_wasm::install_residual_host_call();
         pyre_module::register();
         pyre_jit::eval::init_jit_hooks();
         pyre_interpreter::importing::install_builtin_modules();
