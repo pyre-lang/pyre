@@ -2015,45 +2015,6 @@ fn rebuild_state_after_failure_dispatch(
     }
 }
 
-/// resume.py VStrPlainInfo.allocate / resume.py
-/// VUniPlainInfo.allocate parity — materialize a Plain string/unicode
-/// virtual from per-character fieldnums. Frontend implements via
-/// `backend.bh_newstr` + `backend.bh_strsetitem` (or the unicode
-/// variants). Returns the materialized string pointer as i64.
-pub type MaterializeStrPlainFn = fn(is_unicode: bool, chars: &[i64]) -> i64;
-
-/// resume.py concat_strings parity — materialize a Concat / Slice string
-/// virtual by invoking `cpu.bh_call_r(func, args_i, args_r, descr)`.
-/// Concat: args_i=[], args_r=[left, right] (resume.py concat_strings /
-/// resume.py concat_unicodes). Slice: args_i=[start, stop], args_r=[str]
-/// (resume.py slice_string / resume.py slice_unicode, stop = start + length).
-pub type MaterializeStrCallFn = fn(
-    is_unicode: bool,
-    func: i64,
-    calldescr: &majit_ir::DescrRef,
-    args_i: &[i64],
-    args_r: &[i64],
-) -> i64;
-
-static MATERIALIZE_STR_PLAIN_FN: majit_gc::rgil::GilCell<
-    std::cell::Cell<Option<MaterializeStrPlainFn>>,
-> = majit_gc::rgil::GilCell::new(std::cell::Cell::new(None));
-static MATERIALIZE_STR_CALL_FN: majit_gc::rgil::GilCell<
-    std::cell::Cell<Option<MaterializeStrCallFn>>,
-> = majit_gc::rgil::GilCell::new(std::cell::Cell::new(None));
-
-/// Register the VStrPlain/VUniPlain materialization callback.
-/// Called from pyre-jit init.
-pub fn register_materialize_str_plain(f: MaterializeStrPlainFn) {
-    MATERIALIZE_STR_PLAIN_FN.with(|c| c.set(Some(f)));
-}
-
-/// Register the VStrConcat/VStrSlice/VUniConcat/VUniSlice materialization
-/// callback. Called from pyre-jit init.
-pub fn register_materialize_str_call(f: MaterializeStrCallFn) {
-    MATERIALIZE_STR_CALL_FN.with(|c| c.set(Some(f)));
-}
-
 /// JitFrame field descriptors supplied by the interpreter crate so the
 /// GC rewriter's `handle_call_assembler` pass (rewrite.py) can
 /// emit the correct GC_LOAD / GC_STORE sequence for callee jitframes.

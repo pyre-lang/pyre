@@ -20,7 +20,7 @@
 //! `_call_header_shadowstack`.
 use parking_lot::RwLock;
 use std::cell::{Cell, RefCell, UnsafeCell};
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering as AtomicOrdering};
 #[cfg(debug_assertions)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
@@ -928,9 +928,7 @@ fn retire_bh_interp_roots() {
                 // The Box is still alive in the pool; this thread is leaving
                 // the mutator registry, so a later collection will not
                 // forward these slots.
-                unsafe {
-                    *entry.home_slot = std::ptr::null();
-                }
+                unsafe { &*entry.home_slot }.store(std::ptr::null_mut(), AtomicOrdering::Release);
             }
         }
     });
@@ -985,7 +983,7 @@ fn retire_vanished_thread_bh_interp_roots(dropped: &[MutatorEntry]) {
             let entries = std::ptr::replace(vec_ptr, Vec::new());
             for bh_entry in entries {
                 if !bh_entry.home_slot.is_null() {
-                    *bh_entry.home_slot = std::ptr::null();
+                    (*bh_entry.home_slot).store(std::ptr::null_mut(), AtomicOrdering::Release);
                 }
             }
         }
@@ -2266,11 +2264,13 @@ struct BhInterpEntry {
     /// through it so a later acquire sees a retired home;
     /// [`BhInterpRoots::drop`] is the backstop for threads that never
     /// registered as a mutator.
-    home_slot: *mut *const (),
+    home_slot: *const AtomicPtr<()>,
 }
 
 /// This thread's `BH_INTERP_ROOTS` list. The collector walks the inner
-/// `RefCell` through `MutatorEntry.bh_interp_roots`. [`unregister_mutator`]
+/// `RefCell` through `MutatorEntry.bh_interp_roots`. A pooled interpreter
+/// moves between lists when another thread acquires it, so every change to a
+/// list holds the mutator registry lock. [`unregister_mutator`]
 /// drains it; [`after_fork_child`] empties vanished threads' lists;
 /// `Drop` is the backstop that nulls any leftover `home_slot`.
 struct BhInterpRoots(RefCell<Vec<BhInterpEntry>>);
@@ -2291,15 +2291,14 @@ impl std::ops::Deref for BhInterpRoots {
 
 impl Drop for BhInterpRoots {
     fn drop(&mut self) {
+        let _registry = lock_mutator_registry();
         for entry in self.0.get_mut().iter() {
             if !entry.home_slot.is_null() {
                 // SAFETY: `home_slot` is the owner's `roots_home` field.
                 // Backstop for threads that never registered as a mutator:
                 // [`unregister_mutator`] already drained and nulled every
                 // entry for a registered thread, so this list is empty then.
-                unsafe {
-                    *entry.home_slot = std::ptr::null();
-                }
+                unsafe { &*entry.home_slot }.store(std::ptr::null_mut(), AtomicOrdering::Release);
             }
         }
     }
@@ -2387,7 +2386,7 @@ pub fn bh_interp_roots_home() -> *const () {
 /// # Safety
 /// `home` is a live [`bh_interp_roots_home`] value whose thread is still a
 /// registered mutator; every pointer stays valid at a fixed address until
-/// [`unregister_bh_interp_in`]. `home_slot` is the owner's `roots_home`
+/// [`unregister_bh_interp_of`]. `home_slot` is the owner's `roots_home`
 /// field (never a list entry: `swap_remove` moves entries).
 pub unsafe fn register_bh_interp_in(
     home: *const (),
@@ -2397,10 +2396,10 @@ pub unsafe fn register_bh_interp_in(
     vable: *mut i64,
     pending_exc: *mut i64,
     live_ctx: *const (),
-    home_slot: *mut *const (),
+    home_slot: *const AtomicPtr<()>,
 ) {
-    let roots = unsafe { &*(home as *const BhInterpRoots) };
-    roots.borrow_mut().push(BhInterpEntry {
+    let _registry = lock_mutator_registry();
+    let entry = BhInterpEntry {
         regs,
         tmpreg_ptr: tmpreg,
         exc_ptr: exc,
@@ -2408,17 +2407,23 @@ pub unsafe fn register_bh_interp_in(
         pending_exc_ptr: pending_exc,
         live_ctx,
         home_slot,
-    });
-    if !home_slot.is_null() {
-        unsafe { *home_slot = home };
+    };
+    unsafe { push_bh_interp_entry(home, entry) };
+}
+
+/// # Safety
+/// As [`register_bh_interp_in`], with the mutator registry locked.
+unsafe fn push_bh_interp_entry(home: *const (), entry: BhInterpEntry) {
+    let roots = unsafe { &*(home as *const BhInterpRoots) };
+    roots.borrow_mut().push(entry);
+    if !entry.home_slot.is_null() {
+        unsafe { &*entry.home_slot }.store(home as *mut (), AtomicOrdering::Release);
     }
 }
 
-/// Drop the registration made by [`register_bh_interp_in`] for `regs`.
-///
 /// # Safety
-/// `home` names a list `regs` was registered in.
-pub unsafe fn unregister_bh_interp_in(home: *const (), regs: *const Vec<i64>) {
+/// `home` names a live list, and the mutator registry is locked.
+unsafe fn take_bh_interp_entry(home: *const (), regs: *const Vec<i64>) -> Option<BhInterpEntry> {
     let roots = unsafe { &*(home as *const BhInterpRoots) };
     let mut roots = roots.borrow_mut();
     let entry = if roots.last().is_some_and(|e| std::ptr::eq(e.regs, regs)) {
@@ -2428,10 +2433,47 @@ pub unsafe fn unregister_bh_interp_in(home: *const (), regs: *const Vec<i64>) {
     } else {
         None
     };
-    if let Some(entry) = entry
+    if let Some(entry) = &entry
         && !entry.home_slot.is_null()
     {
-        unsafe { *entry.home_slot = std::ptr::null() };
+        unsafe { &*entry.home_slot }.store(std::ptr::null_mut(), AtomicOrdering::Release);
+    }
+    entry
+}
+
+/// Move the registration of an interpreter this thread took out of the pool
+/// to this thread's list. Returns false, and registers nothing, when its home
+/// thread has left the mutator registry: no list holds it, and its slots may
+/// name objects that moved since.
+///
+/// # Safety
+/// `home_slot` is the interpreter's `roots_home` field, and `regs` the bank it
+/// was registered with.
+pub unsafe fn rehome_bh_interp(home_slot: *const AtomicPtr<()>, regs: *const Vec<i64>) -> bool {
+    let _registry = lock_mutator_registry();
+    // A leaving thread nulls the slot under this lock, so a home read here is
+    // still a live list.
+    let home = unsafe { &*home_slot }.load(AtomicOrdering::Acquire);
+    if home.is_null() {
+        return false;
+    }
+    let Some(entry) = (unsafe { take_bh_interp_entry(home, regs) }) else {
+        return false;
+    };
+    unsafe { push_bh_interp_entry(bh_interp_roots_home(), entry) };
+    true
+}
+
+/// Drop the registration [`register_bh_interp_in`] or [`rehome_bh_interp`]
+/// made for `regs`, if its home thread has not retired it already.
+///
+/// # Safety
+/// `home_slot` is the interpreter's `roots_home` field.
+pub unsafe fn unregister_bh_interp_of(home_slot: *const AtomicPtr<()>, regs: *const Vec<i64>) {
+    let _registry = lock_mutator_registry();
+    let home = unsafe { &*home_slot }.load(AtomicOrdering::Acquire);
+    if !home.is_null() {
+        unsafe { take_bh_interp_entry(home, regs) };
     }
 }
 
@@ -2457,15 +2499,16 @@ pub unsafe fn register_bh_interp_with_live(
             vable,
             pending_exc,
             live_ctx,
-            std::ptr::null_mut(),
+            std::ptr::null(),
         )
     }
 }
 
 /// Drop the registration made by [`register_bh_interp_with_live`] for `regs`.
 pub fn unregister_bh_interp(regs: *const Vec<i64>) {
+    let _registry = lock_mutator_registry();
     let _ = BH_INTERP_ROOTS.try_with(|roots| unsafe {
-        unregister_bh_interp_in(roots as *const BhInterpRoots as *const (), regs);
+        take_bh_interp_entry(roots as *const BhInterpRoots as *const (), regs);
     });
 }
 
@@ -3437,7 +3480,7 @@ mod tests {
                         &mut vable,
                         &mut pending,
                         std::ptr::null(),
-                        slot.as_ptr() as *mut *const (),
+                        &slot,
                     );
                 }
                 assert!(!slot.load(std::sync::atomic::Ordering::SeqCst).is_null());
@@ -3454,7 +3497,7 @@ mod tests {
         let mut exc = 0i64;
         let mut vable = 0i64;
         let mut pending = 0i64;
-        let mut home_slot: *const () = std::ptr::null();
+        let home_slot = AtomicPtr::<()>::new(std::ptr::null_mut());
         let home = bh_interp_roots_home();
         unsafe {
             register_bh_interp_in(
@@ -3465,14 +3508,61 @@ mod tests {
                 &mut vable,
                 &mut pending,
                 std::ptr::null(),
-                &mut home_slot,
+                &home_slot,
             );
         }
-        assert_eq!(home_slot, home);
+        assert_eq!(home_slot.load(Ordering::Acquire) as *const (), home);
         unsafe {
-            unregister_bh_interp_in(home, &regs);
+            unregister_bh_interp_of(&home_slot, &regs);
         }
-        assert!(home_slot.is_null());
+        assert!(home_slot.load(Ordering::Acquire).is_null());
+    }
+
+    /// A thread takes an interpreter out of the pool while the thread that
+    /// pooled it leaves the mutator registry. Either the entry moves here, or
+    /// the leaving thread retires it and no list names it any more.
+    #[test]
+    fn rehome_bh_interp_races_the_home_thread_leaving() {
+        let _lock = TEST_MUTEX.lock();
+        for _ in 0..200 {
+            let slot = AtomicPtr::<()>::new(std::ptr::null_mut());
+            let mut regs = vec![0x1000_i64; 2];
+            let mut words = [0i64; 4];
+            let regs_ptr = &raw mut regs as usize;
+            let words_ptr = words.as_mut_ptr() as usize;
+            let registered = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    register_mutator();
+                    let word = |index| unsafe { (words_ptr as *mut i64).add(index) };
+                    unsafe {
+                        register_bh_interp_in(
+                            bh_interp_roots_home(),
+                            regs_ptr as *mut Vec<i64>,
+                            word(0),
+                            word(1),
+                            word(2),
+                            word(3),
+                            std::ptr::null(),
+                            &slot,
+                        );
+                    }
+                    registered.wait();
+                    unregister_mutator();
+                });
+                registered.wait();
+                let regs = regs_ptr as *const Vec<i64>;
+                let moved = unsafe { rehome_bh_interp(&slot, regs) };
+                let home = slot.load(Ordering::Acquire) as *const ();
+                let listed = BH_INTERP_ROOTS
+                    .with(|roots| roots.borrow().iter().any(|e| std::ptr::eq(e.regs, regs)));
+                assert_eq!(listed, moved);
+                assert_eq!(home == bh_interp_roots_home(), moved);
+                assert_eq!(home.is_null(), !moved);
+                unsafe { unregister_bh_interp_of(&slot, regs) };
+            });
+            assert!(slot.load(Ordering::Acquire).is_null());
+        }
     }
 
     /// [`unregister_mutator`] itself nulls each homed interpreter's
@@ -3501,7 +3591,7 @@ mod tests {
                         &mut vable,
                         &mut pending,
                         std::ptr::null(),
-                        slot.as_ptr() as *mut *const (),
+                        &slot,
                     );
                 }
                 assert!(!slot.load(std::sync::atomic::Ordering::SeqCst).is_null());
@@ -3543,7 +3633,7 @@ mod tests {
         let mut exc = 0i64;
         let mut vable = 0i64;
         let mut pending = 0i64;
-        let mut home_slot: *const () = std::ptr::null();
+        let home_slot = AtomicPtr::<()>::new(std::ptr::null_mut());
         let home = &roots as *const BhInterpRoots as *const ();
         unsafe {
             register_bh_interp_in(
@@ -3554,10 +3644,10 @@ mod tests {
                 &mut vable,
                 &mut pending,
                 std::ptr::null(),
-                &mut home_slot,
+                &home_slot,
             );
         }
-        assert_eq!(home_slot, home);
+        assert_eq!(home_slot.load(Ordering::Acquire) as *const (), home);
         assert_eq!(roots.borrow().len(), 1);
 
         let dropped = [
@@ -3566,7 +3656,7 @@ mod tests {
         ];
         retire_vanished_thread_bh_interp_roots(&dropped);
         assert!(
-            home_slot.is_null(),
+            home_slot.load(Ordering::Acquire).is_null(),
             "vanished-thread retire nulls the owner's roots_home"
         );
         assert!(
@@ -3574,7 +3664,7 @@ mod tests {
             "vanished-thread retire empties the list without dropping the RefCell"
         );
 
-        let mut home_slot: *const () = std::ptr::null();
+        let home_slot = AtomicPtr::<()>::new(std::ptr::null_mut());
         unsafe {
             register_bh_interp_in(
                 home,
@@ -3584,14 +3674,14 @@ mod tests {
                 &mut vable,
                 &mut pending,
                 std::ptr::null(),
-                &mut home_slot,
+                &home_slot,
             );
         }
-        assert_eq!(home_slot, home);
+        assert_eq!(home_slot.load(Ordering::Acquire) as *const (), home);
         unsafe {
-            unregister_bh_interp_in(home, &regs);
+            unregister_bh_interp_of(&home_slot, &regs);
         }
-        assert!(home_slot.is_null());
+        assert!(home_slot.load(Ordering::Acquire).is_null());
     }
 
     fn jf_root_stack_base_for_test() -> usize {

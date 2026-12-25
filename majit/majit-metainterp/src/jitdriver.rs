@@ -379,8 +379,7 @@ pub fn drive_single_frame_blackhole(
     }
 
     let mut bh = {
-        // SAFETY: GIL held; the guard is dropped before any Python/JIT re-entry and no other builder guard is live.
-        let mut builder = unsafe { metainterp_sd.blackholeinterpbuilder.borrow_mut() };
+        let mut builder = metainterp_sd.blackholeinterpbuilder.lock();
         builder.debug_assert_cpu(cpu);
         for ((index, value), forwarded) in ref_roots.iter_mut().zip(&packed_ref_roots) {
             *value = *forwarded;
@@ -442,8 +441,10 @@ pub fn drive_single_frame_blackhole(
         virtualizable_ptr,
         abort_permanent_bail: bh.abort_permanent_bail,
     };
-    // SAFETY: GIL held; the guard is a statement temporary used only to recycle the interpreter and no other builder guard is live.
-    unsafe { metainterp_sd.blackholeinterpbuilder.borrow_mut() }.release_interp(bh);
+    metainterp_sd
+        .blackholeinterpbuilder
+        .lock()
+        .release_interp(bh);
     result
 }
 
@@ -4695,15 +4696,12 @@ impl<S: JitState> TracingSession<'_, S> {
         }
 
         let cpu = self.attempt().meta.blackhole_cpu();
-        // SAFETY: GIL held; the guard is a statement temporary for debug_assert_cpu and no other builder guard is live.
-        unsafe {
-            self.attempt()
-                .meta
-                .staticdata
-                .blackholeinterpbuilder
-                .borrow_mut()
-        }
-        .debug_assert_cpu(cpu);
+        self.attempt()
+            .meta
+            .staticdata
+            .blackholeinterpbuilder
+            .lock()
+            .debug_assert_cpu(cpu);
         let outcome = {
             let mut pool = crate::pyjitpl::SharedBlackholeInterpPool::new(
                 &self.attempt().meta.staticdata.blackholeinterpbuilder,
@@ -10314,10 +10312,10 @@ impl<S: JitState> JitDriver<S> {
             let all_liveness = staticdata.with_liveness_info(|shared| {
                 unsafe { &mut (*attempt).liveness_cache }.slice(shared)
             });
-            // SAFETY: GIL held; the builder is disjoint from the bh_jitdrivers_sd GilCell; the guard is dropped before resume_in_blackhole and no other builder guard is live.
-            let mut bh_builder = unsafe { staticdata.blackholeinterpbuilder.borrow_mut() };
+            let mut bh_builder =
+                crate::pyjitpl::SharedBlackholeInterpPool::new(&staticdata.blackholeinterpbuilder);
             #[cfg(debug_assertions)]
-            bh_builder.debug_assert_cpu(cpu);
+            bh_builder.with_builder(|builder| builder.debug_assert_cpu(cpu));
             // SAFETY: the closure only compares Arc identity of the
             // blackhole builder's table with the borrowed snapshot and, on
             // mismatch, copies it through `sync_bh_builder_jitdrivers_sd` →
@@ -10326,9 +10324,11 @@ impl<S: JitState> JitDriver<S> {
             // run Python, release the GIL, or re-enter the JIT.
             unsafe {
                 staticdata.with_bh_jitdrivers_sd(|jitdrivers_sd| {
-                    if !std::sync::Arc::ptr_eq(&bh_builder.jitdrivers_sd, jitdrivers_sd) {
-                        Self::sync_bh_builder_jitdrivers_sd(&mut bh_builder, jitdrivers_sd);
-                    }
+                    bh_builder.with_builder(|builder| {
+                        if !std::sync::Arc::ptr_eq(&builder.jitdrivers_sd, jitdrivers_sd) {
+                            Self::sync_bh_builder_jitdrivers_sd(builder, jitdrivers_sd);
+                        }
+                    });
                 });
             }
             // SAFETY: `finish_setup` runs before any compiled code exists, so
@@ -10444,8 +10444,7 @@ impl<S: JitState> JitDriver<S> {
         state: &S,
     ) {
         let layout = state.state_field_layout();
-        // SAFETY: GIL held; the guard is a statement temporary that writes state_field_layout and no other builder guard is live.
-        unsafe { bh_builder_cell.borrow_mut() }.state_field_layout = layout;
+        bh_builder_cell.lock().state_field_layout = layout;
     }
 
     #[cold]
@@ -10482,14 +10481,11 @@ impl<S: JitState> JitDriver<S> {
     /// the portal runner, not through a MetaInterp; the builder is sd-level state.
     #[inline(always)]
     pub fn recycle_merge_point_args(&self, args: Box<ContinueRunningNormallyArgs>) {
-        // SAFETY: GIL held; the guard is a statement temporary for recycle_merge_point_args and no other builder guard is live.
-        unsafe {
-            self.meta_shared
-                .staticdata
-                .blackholeinterpbuilder
-                .borrow_mut()
-        }
-        .recycle_merge_point_args(args);
+        self.meta_shared
+            .staticdata
+            .blackholeinterpbuilder
+            .lock()
+            .recycle_merge_point_args(args);
     }
 
     #[cold]
@@ -10624,7 +10620,7 @@ impl<S: JitState> JitDriver<S> {
         let layout = state.state_field_layout();
         let identity = layout.has_no_scalar_identity() || layout.crn_reds_are_identity(args);
         if !S::CRN_RESTORE_CAN_COLLECT && identity {
-            if portal_rca_enabled() || crate::has_portal_crn_hooks() {
+            if portal_rca_enabled() || crate::has_portal_crn_hook() {
                 self.note_compiled_guard_crn(target_pc, args);
             }
             #[cfg(debug_assertions)]
@@ -10677,7 +10673,7 @@ impl<S: JitState> JitDriver<S> {
         if needs_roots && published {
             self.push_terminal_ref_roots();
         }
-        if portal_rca_enabled() || crate::has_portal_crn_hooks() {
+        if portal_rca_enabled() || crate::has_portal_crn_hook() {
             self.note_compiled_guard_crn(target_pc, args);
         }
         let args_root_depth = if needs_roots {

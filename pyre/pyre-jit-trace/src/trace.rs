@@ -4397,10 +4397,12 @@ fn cash_multi_frame_blackhole(
     // `pyjitpl.py finish_setup` stores one `BlackholeInterpBuilder` on
     // `metainterp_sd.blackholeinterpbuilder`; `convert_and_run_from_pyjitpl`
     // acquires each level's interpreter from that pool.
-    // SAFETY: GIL held; the guard is a statement temporary for debug_assert_cpu and no other builder guard is live.
     // SAFETY: `staged.cpu` is the pointer `TraceCtx::blackhole_cpu` held;
     // `MetaInterp.backend` outlives `abort_trace_live`.
-    unsafe { staged.metainterp_sd.blackholeinterpbuilder.borrow_mut() }
+    staged
+        .metainterp_sd
+        .blackholeinterpbuilder
+        .lock()
         .debug_assert_cpu(unsafe { &*staged.cpu });
     let metainterp_sd = std::sync::Arc::clone(&staged.metainterp_sd);
     let mut mf_builder =

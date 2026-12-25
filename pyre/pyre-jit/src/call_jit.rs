@@ -2271,55 +2271,6 @@ fn unbox_int_for_force(raw: i64) -> i64 {
     }
 }
 
-/// resume.py VStrPlainInfo.allocate / resume.py
-/// VUniPlainInfo.allocate parity — materialize a Plain string/unicode
-/// virtual via the frontend backend's bh_newstr / bh_strsetitem (and
-/// unicode variants). Registered into Cranelift's guard-exit recovery
-/// path so `rebuild_state_after_failure` hands bridge-input refs a real
-/// string pointer instead of NULL (compiler.rs).
-#[cfg(feature = "cranelift")]
-fn materialize_str_plain_for_cranelift(is_unicode: bool, chars: &[i64]) -> i64 {
-    use majit_backend::Backend;
-    let (driver, _) = crate::eval::driver_pair();
-    let backend = driver.shared_meta().backend();
-    let length = chars.len() as i64;
-    let string = if is_unicode {
-        backend.bh_newunicode(length)
-    } else {
-        backend.bh_newstr(length)
-    };
-    for (i, c) in chars.iter().enumerate() {
-        if is_unicode {
-            backend.bh_unicodesetitem(string, i as i64, *c);
-        } else {
-            backend.bh_strsetitem(string, i as i64, *c);
-        }
-    }
-    string
-}
-
-/// resume.py string_concat / slice_string and the unicode
-/// counterparts — materialize Concat / Slice string virtuals via
-/// cpu.bh_call_r(funcptr, args_i, args_r, args_f, calldescr).
-#[cfg(feature = "cranelift")]
-fn materialize_str_call_for_cranelift(
-    _is_unicode: bool,
-    func: i64,
-    calldescr: &majit_ir::DescrRef,
-    args_i: &[i64],
-    args_r: &[i64],
-) -> i64 {
-    use majit_backend::Backend;
-    let (driver, _) = crate::eval::driver_pair();
-    let backend = driver.shared_meta().backend();
-    let cd = calldescr
-        .as_call_descr()
-        .expect("materialize_str_call: calldescr must downcast to CallDescr");
-    let bh_calldescr = majit_jitcode::jitcode::BhCallDescr::from_call_descr(cd);
-    let result = backend.bh_call_r(func, args_i, args_r, &[], &bh_calldescr);
-    result.0 as i64
-}
-
 /// Interpreter hooks for `MetaInterpStaticData.host`. One constructor
 /// replaces the former `register_*` / `set_*` scatter.
 fn make_portal_quasi_immut_descr(
@@ -2424,17 +2375,6 @@ pub fn install_jit_call_bridge() {
             );
             majit_backend_cranelift::register_jitframe_layout(jitframe_layout_info());
             majit_backend_cranelift::register_call_assembler_unbox_int(unbox_int_for_force);
-            // resume.py VStr/VUni.allocate parity — Cranelift
-            // backend's materialize_virtual_recursive invokes these
-            // callbacks so that bridge-input refs and call_assembler
-            // blackhole inputs (compiler.rs) receive materialized string
-            // pointers, not NULL.
-            majit_backend_cranelift::register_materialize_str_plain(
-                materialize_str_plain_for_cranelift,
-            );
-            majit_backend_cranelift::register_materialize_str_call(
-                materialize_str_call_for_cranelift,
-            );
             // rpython/jit/backend/llsupport/llmodel.py insert_stack_check
             // parity. Cranelift consumes these addresses to emit the same
             // load/sub/cmp fast path as dynasm, using a stack-slot address as
@@ -3236,14 +3176,13 @@ pub fn blackhole_resume_via_rd_numb<'df>(
     use majit_metainterp::resume;
 
     // `blackhole.py` `resume_in_blackhole` uses
-    // `metainterp_sd.blackholeinterpbuilder`. `borrow_mut` only for
-    // acquire/release and chain construction; `bh.run()` drops it so a
-    // nested resume pops another interpreter off the same builder.
+    // `metainterp_sd.blackholeinterpbuilder`. Each acquire and release locks
+    // it for itself; `bh.run()` runs unlocked, so a nested resume pops
+    // another interpreter off the same builder.
     let (driver, driver_vinfo) = crate::eval::driver_pair();
     let staticdata = std::sync::Arc::clone(&driver.shared_meta().staticdata);
     let release_bh_rd = |bh: Box<majit_metainterp::blackhole::BlackholeInterpreter>| {
-        // SAFETY: GIL held; the guard is a statement temporary that recycles the interpreter after the run and no other builder guard is live.
-        unsafe { staticdata.blackholeinterpbuilder.borrow_mut() }.release_interp(bh);
+        staticdata.blackholeinterpbuilder.lock().release_interp(bh);
     };
 
     // `resume.py` `blackhole_from_resumedata` indexes `jitcodes[jitcode_pos]`,
@@ -3294,12 +3233,14 @@ pub fn blackhole_resume_via_rd_numb<'df>(
     // per-driver pick is needed. Snapshot once per call so the slice outlives
     // ResumeDataDirectReader.
     let all_liveness = pyre_jit_trace::state::liveness_info_snapshot();
-    // `borrow_mut` only for `blackhole_from_resumedata` chain construction;
-    // `bh.run()` below must not hold it.
     let bh = {
-        // SAFETY: GIL held; the guard is dropped before bh.run() and no other builder guard is live.
-        let mut builder = unsafe { staticdata.blackholeinterpbuilder.borrow_mut() };
-        builder.debug_assert_cpu(driver.shared_meta().blackhole_cpu());
+        let mut builder =
+            majit_metainterp::SharedBlackholeInterpPool::new(&staticdata.blackholeinterpbuilder);
+        #[cfg(debug_assertions)]
+        staticdata
+            .blackholeinterpbuilder
+            .lock()
+            .debug_assert_cpu(driver.shared_meta().blackhole_cpu());
         resume::blackhole_from_resumedata_with(
             &mut builder,
             resolve_jitcode,
