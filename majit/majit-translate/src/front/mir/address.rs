@@ -3549,20 +3549,26 @@ impl<'a> Lowering<'a> {
     /// value, never the field's address (`rptr.py` `InteriorPtrRepr`), so the
     /// graph is noted for `look_inside_graph` to refuse. A GCREF slot is
     /// passed as a `MutRef` cell instead ([`Self::gc_mut_ref_signature`]).
+    ///
+    /// `&T` / `*const T` of a GC reference has the same word, but many callees
+    /// only read the value and are lowered to operations that take
+    /// that value (`Clone::clone`, `slice::contains`, `slice::from_ref`).
+    /// The callee's FunDecl id is returned, and the graph is noted once the
+    /// call itself is emitted ([`Self::note_gc_field_address_of_call`]).
     pub(in crate::front::mir) fn refuse_residual_interior_scalar_ptr(
         &mut self,
         mir_bb: usize,
         func: &CallFunc,
         arg_locals: &[Option<usize>],
-    ) -> Result<(), LowerError> {
+    ) -> Result<Option<u64>, LowerError> {
         let CallFunc::Regular(reg) = func else {
-            return Ok(());
+            return Ok(None);
         };
         let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
-            return Ok(());
+            return Ok(None);
         };
         let Some(fd) = self.llbc.fn_by_id(*id) else {
-            return Ok(());
+            return Ok(None);
         };
         if !residual_scalar_ref_callee(
             self.llbc,
@@ -3571,7 +3577,7 @@ impl<'a> Lowering<'a> {
             &self.oopspec_fns,
             self.struct_fields,
         ) {
-            return Ok(());
+            return Ok(None);
         }
         let subst_inputs = call_substituted_inputs(fd, &reg.generics, self.llbc);
         let inputs = subst_inputs
@@ -3580,6 +3586,7 @@ impl<'a> Lowering<'a> {
         // The view is lowered as the field value itself, not as a call.
         let atomic_view = self.is_atomic_from_ptr_identity(reg);
         let mut gc_field_address_escapes = false;
+        let mut shared_gc_field_address = false;
         for (index, declared) in inputs.iter().enumerate() {
             let Some(local) = arg_locals.get(index).copied().flatten() else {
                 continue;
@@ -3602,19 +3609,56 @@ impl<'a> Lowering<'a> {
             {
                 gc_field_address_escapes = true;
             }
+            shared_gc_field_address |= self.tyref_is_shared_address_of_gc_reference(declared);
         }
-        if gc_field_address_escapes
-            && !self
-                .graph
-                .notes
-                .iter()
-                .any(|note| note == crate::decline::ESCAPING_GC_FIELD_ADDRESS)
+        if gc_field_address_escapes {
+            self.note_escaping_gc_field_address();
+        }
+        Ok(shared_gc_field_address.then_some(*id))
+    }
+
+    fn note_escaping_gc_field_address(&mut self) {
+        let note = crate::decline::ESCAPING_GC_FIELD_ADDRESS;
+        if !self.graph.notes.iter().any(|existing| existing == note) {
+            self.graph.notes.push(note.to_string());
+        }
+    }
+
+    /// Notes the graph when `op_kind` still calls `callee`, the FunDecl id
+    /// [`Self::refuse_residual_interior_scalar_ptr`] returned. An operation
+    /// that replaced the call takes the field value and needs no address.
+    pub(in crate::front::mir) fn note_gc_field_address_of_call(
+        &mut self,
+        callee: Option<u64>,
+        op_kind: &OpKind,
+    ) {
+        if callee.is_some()
+            && let OpKind::Call { target, .. } = op_kind
+            && target.fun_decl_id() == callee
         {
-            self.graph
-                .notes
-                .push(crate::decline::ESCAPING_GC_FIELD_ADDRESS.to_string());
+            self.note_escaping_gc_field_address();
         }
-        Ok(())
+    }
+
+    /// `&T` / `*const T` that travels as the address of a GC reference. `&T`
+    /// of a one-word wrapper such as `PyError` travels as the payload word
+    /// (`TyShape::BorrowedScalarAdt`), so there `T` has to be a pointer
+    /// itself; `*const T` is an address for every `T`.
+    fn tyref_is_shared_address_of_gc_reference(&self, ty: &TyRef) -> bool {
+        if tyref_mut_ref_pointee(ty, self.llbc).is_some() || raw_ptr_kind_is_mut(ty, self.llbc) {
+            return false;
+        }
+        tyref_peel_one_raw_ptr_node(ty, self.llbc)
+            .or_else(|| {
+                tyref_peel_one_ref_node(ty, self.llbc).filter(|node| {
+                    node.as_object()
+                        .is_some_and(|ty| ty.contains_key("RawPtr") || ty.contains_key("Ref"))
+                })
+            })
+            .is_some_and(|node| {
+                self.mut_ref_cell_root(&TyRef::Other(node.clone().into()))
+                    .is_some()
+            })
     }
 
     /// `&mut T` / `*mut T` whose `T` is a GC reference.

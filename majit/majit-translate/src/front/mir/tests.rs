@@ -33627,6 +33627,79 @@ fn gc_mut_ref_borrow_referent_fixture_of(handle_path: &[&str]) -> Llbc {
         vec![raw_raw.clone()],
         unit.clone(),
     );
+    let shared_raw = serde_json::json!({"Ref": ["Erased", raw_ty.clone(), "Shared"]});
+    let const_raw = serde_json::json!({"RawPtr": [raw_ty.clone(), "Shared"]});
+    let field_shared_call = |def_id: u64,
+                             name: &str,
+                             callee: u64,
+                             pointer: &serde_json::Value,
+                             borrow: serde_json::Value,
+                             dest: Option<serde_json::Value>| {
+        let mut terminator = call(
+            serde_json::json!({"Fun": callee}),
+            serde_json::json!([{"Move": place(7, pointer)}]),
+            1,
+        );
+        if let Some(dest) = dest {
+            terminator["Call"]["dest"] = dest;
+        }
+        let mut decl = mk_fn(
+            def_id,
+            name,
+            vec![
+                block(vec![assign(place(7, pointer), borrow)], terminator),
+                return_a.clone(),
+            ],
+        );
+        decl["body"]["Unstructured"]["locals"]["locals"][7] = local(7, Some("r"), pointer);
+        decl
+    };
+    let shared_g =
+        serde_json::json!({"Ref": {"place": g_place, "kind": "Shared", "ptr_metadata": null}});
+    let const_g =
+        serde_json::json!({"RawPtr": {"place": g_place, "kind": "Shared", "ptr_metadata": null}});
+    let shared_field_opaque = field_shared_call(
+        50,
+        "shared_field_pointer_opaque_call",
+        51,
+        &shared_raw,
+        shared_g.clone(),
+        None,
+    );
+    let consume_shared_opaque = interior_opaque(
+        51,
+        &["fixture", "consume_shared_opaque"],
+        vec![shared_raw.clone()],
+        unit.clone(),
+    );
+    let const_field_opaque = field_shared_call(
+        52,
+        "const_field_pointer_opaque_call",
+        53,
+        &const_raw,
+        const_g,
+        None,
+    );
+    let consume_const_opaque = interior_opaque(
+        53,
+        &["fixture", "consume_const_opaque"],
+        vec![const_raw.clone()],
+        unit.clone(),
+    );
+    let field_pointer_clone = field_shared_call(
+        54,
+        "field_pointer_clone",
+        55,
+        &shared_raw,
+        shared_g,
+        Some(place(11, &raw_ty)),
+    );
+    let pointer_clone = interior_opaque(
+        55,
+        &["core", "clone", "impls", "<Impl>", "clone"],
+        vec![shared_raw.clone()],
+        raw_ty.clone(),
+    );
     let mut make_view = call(
         serde_json::json!({"Fun": 29}),
         serde_json::json!([{"Move": place(7, &raw_raw)}]),
@@ -34137,7 +34210,13 @@ fn gc_mut_ref_borrow_referent_fixture_of(handle_path: &[&str]) -> Llbc {
                 cell_replaced,
                 payload_store_borrow,
                 payload_store_rebound_cell,
-                payload_of_rebound_equal_handle
+                payload_of_rebound_equal_handle,
+                shared_field_opaque,
+                consume_shared_opaque,
+                const_field_opaque,
+                consume_const_opaque,
+                field_pointer_clone,
+                pointer_clone
             ],
             "global_decls": [],
             "trait_decls": [
@@ -34680,7 +34759,8 @@ fn gc_mut_ref_call_field_interior_borrow_emits_no_cell_and_keeps_its_binding() {
     );
 }
 
-/// `r = &mut (*p).g; consume_opaque(r)`, and the same with `&raw mut`. The
+/// `r = &mut (*p).g; consume_opaque(r)`, and the same with `&raw mut`, `&`
+/// and `&raw const`. The
 /// word of `r` is `p` or the field value, and the callee, which has no body
 /// to specialise, takes the address of the field. The JIT does not look
 /// inside such a graph.
@@ -34695,7 +34775,12 @@ fn gc_mut_ref_call_field_interior_borrow_to_an_opaque_callee_is_not_looked_insid
             .iter()
             .any(|note| note == crate::decline::ESCAPING_GC_FIELD_ADDRESS)
     };
-    for name in ["field_pointer_opaque_call", "raw_field_pointer_opaque_call"] {
+    for name in [
+        "field_pointer_opaque_call",
+        "raw_field_pointer_opaque_call",
+        "shared_field_pointer_opaque_call",
+        "const_field_pointer_opaque_call",
+    ] {
         for (mode, graph) in [
             ("public", crate::test_support::lower_function(&llbc, name)),
             ("framestate", lower_fixture_in_one_mode(&llbc, name, true)),
@@ -34709,7 +34794,12 @@ fn gc_mut_ref_call_field_interior_borrow_to_an_opaque_callee_is_not_looked_insid
             );
         }
     }
-    for name in ["field_pointer_borrow", "field_atomic_view"] {
+    // `(*p).g.clone()` is the field value, so no address is passed.
+    for name in [
+        "field_pointer_borrow",
+        "field_atomic_view",
+        "field_pointer_clone",
+    ] {
         let graph = crate::test_support::lower_function(&llbc, name).expect("the caller lowers");
         assert!(!is_noted(&graph), "{name}: notes={:?}", graph.notes);
     }

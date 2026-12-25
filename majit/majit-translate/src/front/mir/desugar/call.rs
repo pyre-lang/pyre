@@ -943,7 +943,8 @@ impl<'a> Lowering<'a> {
         // after the last use of that raw `char *` (`keepalive_until_here`).
         let mut converted_window_owners: Vec<Variable> = Vec::new();
         let call_bindings = self.binding_key_of_call_args(&call.func, &arg_locals)?;
-        self.refuse_residual_interior_scalar_ptr(mir_bb, &call.func, &arg_locals)?;
+        let shared_gc_field_address_callee =
+            self.refuse_residual_interior_scalar_ptr(mir_bb, &call.func, &arg_locals)?;
         // Every argument's place type, captured before the operands are
         // consumed. A residual `fn f<T>(x: &T)` keeps `T` as a `TypeVar`
         // on the declaration (`monomorphize:false`); the place type is the
@@ -11300,6 +11301,7 @@ impl<'a> Lowering<'a> {
         } else {
             op_kind
         };
+        self.note_gc_field_address_of_call(shared_gc_field_address_callee, &op_kind);
         let stamp_result_ty = match &op_kind {
             OpKind::Call { result_ty, .. } => Some(result_ty.clone()),
             _ => None,
