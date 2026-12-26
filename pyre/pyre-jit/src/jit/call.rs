@@ -25,8 +25,8 @@
 //!
 //! Note: RPython's CallControl is owned by a single
 //! `CodeWriter` instance (`warmspot.py`) for the lifetime of the JIT.
-//! pyre mirrors that with a per-thread singleton accessed via
-//! `CodeWriter::instance()`; interior mutability of the queue/cache is
+//! pyre mirrors that with the process-wide writer that
+//! `CodeWriter::instance()` locks; interior mutability of the queue/cache is
 //! expressed with `UnsafeCell` on the owning `CodeWriter`.
 
 use rustc_hash::FxHashMap;

@@ -746,6 +746,44 @@ impl JitframeDescrFacts {
     }
 }
 
+/// The facts of the descr a CPU currently holds (`AbstractLLCPU.gc_ll_descr`).
+///
+/// Every entry into compiled code reads them, so [`Self::get`] takes no lock.
+/// A descr is installed while the CPU is set up. The cell keeps the value it
+/// replaces, since another thread may still be copying it, and frees all of
+/// them together with the CPU.
+pub struct JitframeFactsCell {
+    current: std::sync::atomic::AtomicPtr<JitframeDescrFacts>,
+    installed: parking_lot::Mutex<Vec<std::sync::Arc<JitframeDescrFacts>>>,
+}
+
+impl JitframeFactsCell {
+    pub fn new(facts: JitframeDescrFacts) -> Self {
+        let facts = std::sync::Arc::new(facts);
+        Self {
+            current: std::sync::atomic::AtomicPtr::new(std::sync::Arc::as_ptr(&facts).cast_mut()),
+            installed: parking_lot::Mutex::new(vec![facts]),
+        }
+    }
+
+    #[inline(always)]
+    pub fn get(&self) -> JitframeDescrFacts {
+        // SAFETY: `current` points into an `Arc` of `installed`, which drops
+        // none of them before `self`.
+        unsafe { *self.current.load(std::sync::atomic::Ordering::Acquire) }
+    }
+
+    pub fn set(&self, facts: JitframeDescrFacts) {
+        let facts = std::sync::Arc::new(facts);
+        let mut installed = self.installed.lock();
+        self.current.store(
+            std::sync::Arc::as_ptr(&facts).cast_mut(),
+            std::sync::atomic::Ordering::Release,
+        );
+        installed.push(facts);
+    }
+}
+
 /// Process-global copy of the standalone descr's facts.
 ///
 /// `install_gc_standalone` has no CPU (`AbstractLLCPU`) to store
@@ -1467,6 +1505,26 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn facts_cell_frees_every_installed_value_when_dropped() {
+        let cell = JitframeFactsCell::new(JitframeDescrFacts::HOST);
+        cell.set(JitframeDescrFacts {
+            type_id: 7,
+            ..JitframeDescrFacts::HOST
+        });
+        assert_eq!(cell.get().type_id(), 7);
+        let installed: Vec<_> = cell
+            .installed
+            .lock()
+            .iter()
+            .map(std::sync::Arc::downgrade)
+            .collect();
+        assert_eq!(installed.len(), 2);
+        assert!(installed.iter().all(|facts| facts.strong_count() == 1));
+        drop(cell);
+        assert!(installed.iter().all(|facts| facts.strong_count() == 0));
+    }
 
     #[test]
     fn entry_init_clears_the_header_without_touching_frame_slots() {
