@@ -5235,8 +5235,8 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
     // Generator arm of `PyCode.funcrun`: the frame and the function.
     cpa2!(
         &mut entries,
+        "call::frame_into_generator_for_function",
         "pyre_interpreter::call::frame_into_generator_for_function",
-        "pyre_interpreter::frame_into_generator_for_function",
         crate::call::frame_into_generator_for_function_jit_abi,
     );
     // `dont_look_inside` type/descriptor dispatcher. Slice + `PyResult`

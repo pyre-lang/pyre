@@ -1933,6 +1933,14 @@ type FieldDescrofMemo = HashMap<
     >,
 >;
 
+/// What `handle_residual_call` learned about one residual callee.
+#[derive(Debug, Clone)]
+struct ResidualCallNote {
+    descriptor: CallDescriptor,
+    /// Per argument word: the call passes a `MutRef<T>` cell.
+    cell_words: Vec<bool>,
+}
+
 /// Call descriptor — `AbstractDescr`-equivalent metadata for a call op.
 ///
 /// RPython equivalent: the `CallDescr` returned by
@@ -6366,7 +6374,10 @@ pub struct CallControl {
     /// Residual calls to these still need a callable address (`getfunctionptr`).
     policy_declined_callees: HashSet<CallPath>,
     /// Calldescr recorded at `handle_residual_call` for each residual target.
-    residual_call_descrs: HashMap<CallPath, CallDescriptor>,
+    residual_call_descrs: HashMap<CallPath, ResidualCallNote>,
+    /// Calls that do not pass what the other calls of the same function pass.
+    /// [`Self::residual_shim_targets`] reports them together.
+    residual_call_mismatches: Vec<String>,
     /// `PipelineConfig::helper_graphs` — host-declared BFS seeds beside the
     /// portals (`call.py inline_calls_to`).
     helper_seed_graphs: Vec<CallPath>,
@@ -8107,6 +8118,7 @@ impl CallControl {
             bfs_look_inside_function: None,
             policy_declined_callees: HashSet::new(),
             residual_call_descrs: HashMap::new(),
+            residual_call_mismatches: Vec::new(),
             helper_seed_graphs: Vec::new(),
             jitdriver_receiver_roots: Vec::new(),
             bfs_entry_roots: Vec::new(),
@@ -14806,9 +14818,60 @@ impl CallControl {
             .contains(&self.function_graphs.canonical_path(path))
     }
 
-    /// Record the calldescr `handle_residual_call` computed for `path`.
-    pub fn note_residual_call_descr(&mut self, path: CallPath, descriptor: CallDescriptor) {
-        self.residual_call_descrs.entry(path).or_insert(descriptor);
+    /// Record the calldescr `handle_residual_call` computed for a call of the
+    /// function `path` in `calling_graph`, and which argument words the call
+    /// passes as `MutRef<T>` cells. Every call of one function has its FUNC, so
+    /// a disagreement is an error (`getcalldescr`).
+    pub fn note_residual_call_descr(
+        &mut self,
+        path: CallPath,
+        descriptor: CallDescriptor,
+        cell_words: Vec<bool>,
+        calling_graph: &str,
+    ) {
+        match self.residual_call_descrs.entry(path) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(ResidualCallNote {
+                    descriptor,
+                    cell_words,
+                });
+            }
+            std::collections::hash_map::Entry::Occupied(entry) => {
+                if entry.get().cell_words != cell_words {
+                    self.residual_call_mismatches.push(format!(
+                        "{} in {calling_graph}: passes MutRef cells {cell_words:?}, \
+                         another call passes {:?}",
+                        entry.key().canonical_key(),
+                        entry.get().cell_words,
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Which argument words of the graph at `path` are `MutRef<T>` cells: one
+    /// flag per inputarg that is not Void (`lltype.getfunctionptr(graph)`).
+    fn graph_cell_words(&self, path: &CallPath) -> Vec<bool> {
+        let Some(graph) = self.function_graphs.get(path) else {
+            return Vec::new();
+        };
+        graph
+            .block(graph.startblock)
+            .operations
+            .iter()
+            .filter_map(|op| match &op.kind {
+                OpKind::Input { ty, class_root, .. }
+                    if !matches!(ty, crate::model::ValueType::Void) =>
+                {
+                    Some(
+                        class_root
+                            .as_deref()
+                            .is_some_and(crate::front::mir::is_mut_ref_cell_name),
+                    )
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     /// Residual shim targets: policy-declined residual callees **and**
@@ -14841,14 +14904,49 @@ impl CallControl {
             let Some(bh) = jitcode.calldescr.get() else {
                 continue;
             };
-            descrs.insert(origin, CallDescriptor::from_bh_calldescr(bh));
+            let note = ResidualCallNote {
+                descriptor: CallDescriptor::from_bh_calldescr(bh),
+                cell_words: self.graph_cell_words(path),
+            };
+            descrs.insert(origin, note);
         }
-        crate::residual_shim::collect_residual_shim_targets(
+        let mut mismatches = self.residual_call_mismatches.clone();
+        let mut cell_words: HashMap<String, Vec<bool>> = HashMap::new();
+        let mut descriptors = HashMap::new();
+        for (path, note) in descrs {
+            // Two paths with one key share one entry.
+            let key = path.canonical_key();
+            if let Some(words) = cell_words.get(&key) {
+                if *words != note.cell_words {
+                    mismatches.push(format!(
+                        "{key}: one path passes MutRef cells {words:?}, another {:?}",
+                        note.cell_words,
+                    ));
+                }
+            } else {
+                cell_words.insert(key, note.cell_words);
+            }
+            descriptors.insert(path, note.descriptor);
+        }
+        mismatches.sort();
+        assert!(
+            mismatches.is_empty(),
+            "calls of one function disagree on which arguments are MutRef cells:\n{}",
+            mismatches.join("\n"),
+        );
+        let mut targets = crate::residual_shim::collect_residual_shim_targets(
             &self.policy_declined_callees,
-            &descrs,
+            &descriptors,
             &self.function_fnaddrs,
             catalog,
-        )
+        );
+        for target in &mut targets {
+            match cell_words.get(&target.path) {
+                Some(words) => target.cell_words.clone_from(words),
+                None => target.unsupported_type = true,
+            }
+        }
+        targets
     }
 
     /// `(parameter, words)` of each parameter of `path` that is a parent
@@ -39100,6 +39198,57 @@ mod tests {
         }));
     }
 
+    /// `context_load_cert_chain(ctx, None)`: an external function has no
+    /// graph, and the null data word of its `None` is still an argument. The
+    /// class root `call_args_with_rawrefcount_type_root` appends is not one,
+    /// and neither is the type marker of an intrinsic.
+    #[test]
+    fn residual_call_of_a_declared_function_keeps_its_constant_actuals() {
+        use crate::model::{ConcreteType, LinkArg};
+        use crate::translator::rtyper::lltypesystem::rffi::CCHARP;
+
+        let declared = CallTarget::function_path(["external"]).with_fun_decl_id(7);
+        let null = || {
+            LinkArg::Const(crate::flowspace::model::Constant::with_concretetype(
+                ConstValue::Int(0),
+                (*CCHARP).clone(),
+            ))
+        };
+        for (target, constant, words) in [
+            (declared.clone(), null(), 2),
+            (declared, LinkArg::from(ConstValue::byte_str("Root")), 1),
+            (CallTarget::function_path(["intrinsic"]), null(), 1),
+        ] {
+            let mut cc = CallControl::new();
+            let mut caller = FunctionGraph::new("caller");
+            let start = caller.startblock;
+            let ctx = caller.alloc_value_var_with_type(ConcreteType::Signed);
+            caller.push_inputarg_var(start, ctx.clone());
+            caller.block_mut(start).operations.push(SpaceOperation {
+                result: None,
+                kind: OpKind::Call {
+                    target: target.clone(),
+                    args: vec![LinkArg::from(ctx), constant],
+                    result_ty: ValueType::Void,
+                },
+            });
+            caller.set_return(start, None);
+            let config = crate::jtransform::GraphTransformConfig::default();
+            let transformed = crate::jtransform::Transformer::new(&config)
+                .with_callcontrol(&mut cc)
+                .transform(&caller);
+            let ops = &transformed.graph.block(start).operations;
+            let args_i = ops
+                .iter()
+                .find_map(|op| match &op.kind {
+                    OpKind::CallResidual { args_i, .. } => Some(args_i),
+                    _ => None,
+                })
+                .expect("a callee without a graph is residual");
+            assert_eq!(args_i.len(), words, "{target}: {ops:?}");
+        }
+    }
+
     /// `rnone.py` `convert_from_to` is `inputconst(r_to, None)`: a pointer
     /// formal takes its null, and `rint.py` `IntegerRepr.convert_const`
     /// rejects `None` for a number.
@@ -40516,6 +40665,19 @@ mod tests {
             targets.iter().all(|t| t.path != key),
             "FrameAnchor formal must not emit a residual shim, got {targets:?}"
         );
+    }
+
+    /// `getcalldescr`: every call of one callee has its FUNC.
+    #[test]
+    #[should_panic(expected = "disagree on which arguments are MutRef cells")]
+    fn calls_that_disagree_on_a_cell_argument_are_rejected() {
+        let mut cc = CallControl::new();
+        let path = CallPath::from_segments(["owner", "normalize"]);
+        let descriptor =
+            CallDescriptor::from_signature(&[Type::Ref], Type::Void, EffectInfo::default());
+        cc.note_residual_call_descr(path.clone(), descriptor.clone(), vec![true], "a");
+        cc.note_residual_call_descr(path, descriptor, vec![false], "b");
+        cc.residual_shim_targets(&[]);
     }
 
     /// `wait(&obj.lock, us)` in a copy that takes `obj`: a native entry of

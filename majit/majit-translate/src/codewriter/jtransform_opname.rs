@@ -2406,6 +2406,22 @@ fn owner_struct_of(base: &FVar) -> Option<Struct> {
     }
 }
 
+/// `v.concretetype` is a pointer to the one-field cell an exclusive borrow of a
+/// GC reference is passed as (`MutRef<T>`).
+pub(crate) fn is_mut_ref_cell_var(var: &FVar) -> bool {
+    let Some(LowLevelType::Ptr(ptr)) = var.concretetype() else {
+        return false;
+    };
+    let is_cell = |s: &Struct| crate::front::mir::is_mut_ref_cell_name(&s._name);
+    match &ptr.TO {
+        PtrTarget::Struct(s) => is_cell(s),
+        PtrTarget::ForwardReference(fr) => {
+            matches!(fr.resolved(), Some(LowLevelType::Struct(s)) if is_cell(&s))
+        }
+        _ => false,
+    }
+}
+
 fn owner_struct_of_ptr_target(to: &PtrTarget) -> Option<Struct> {
     match to {
         PtrTarget::Struct(s) => Some(s.clone()),
