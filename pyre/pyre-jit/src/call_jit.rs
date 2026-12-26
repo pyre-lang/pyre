@@ -10498,45 +10498,35 @@ pub extern "C" fn bh_build_slice_fn(
     pyre_object::w_slice_new(start, stop, step)
 }
 
-/// UNPACK_SEQUENCE: validate that `seq` has exactly `count` elements and
-/// return a tuple of those items, raising ValueError/TypeError on a length
-/// mismatch or non-sequence the same way the interpreter does. The portal
-/// reads the items back out with `bh_unpack_item_fn`; producing the
-/// validated tuple once keeps the iteration-protocol fallback single-pass.
-pub extern "C" fn bh_unpack_sequence_fn(count: i64, seq: PyObjectRef) -> PyObjectRef {
-    match pyre_interpreter::runtime_ops::unpack_sequence_exact(seq, count as usize) {
-        Ok(items) => pyre_interpreter::runtime_ops::build_tuple_from_refs(&items),
-        Err(mut err) => {
-            publish_residual_call_error(err);
-            PY_NULL
-        }
-    }
-}
-
-/// Read item `index` out of the validated tuple produced by
-/// `bh_unpack_sequence_fn`.
-pub extern "C" fn bh_unpack_item_fn(index: i64, seq: PyObjectRef) -> PyObjectRef {
-    match pyre_interpreter::runtime_ops::sequence_getitem(seq, index as usize) {
-        Ok(item) => item,
+/// UNPACK_SEQUENCE residual: `space.fixedview_unroll(seq, count)` as a fixed
+/// array, or null with the ValueError/TypeError published.
+pub extern "C" fn bh_unpack_sequence_fn(
+    count: i64,
+    seq: PyObjectRef,
+) -> *mut pyre_object::ItemsBlock {
+    match pyre_interpreter::runtime_ops::unpack_sequence_items(seq, count as usize) {
+        Ok(items) => items,
         Err(err) => {
             publish_residual_call_error(err);
-            PY_NULL
+            std::ptr::null_mut()
         }
     }
 }
 
 /// UNPACK_EX: split `seq` for `a, *b, c = seq` into `before` head items, a
 /// starred middle list, and `after` tail items, returning the
-/// `before + 1 + after` slots in TOS order as a tuple (raising ValueError on
-/// too few values, or any iteration error from a non-sequence source). The
-/// portal reads each slot back out with `bh_unpack_item_fn`, mirroring
-/// `bh_unpack_sequence_fn`.
-pub extern "C" fn bh_unpack_ex_fn(before: i64, after: i64, seq: PyObjectRef) -> PyObjectRef {
-    match pyre_interpreter::runtime_ops::unpack_ex_slots(before as usize, after as usize, seq) {
-        Ok(slots) => pyre_interpreter::runtime_ops::build_tuple_from_refs(&slots),
-        Err(mut err) => {
+/// `before + 1 + after` slots as a fixed array (publishing a ValueError on
+/// too few values, or any iteration error from a non-sequence source).
+pub extern "C" fn bh_unpack_ex_fn(
+    before: i64,
+    after: i64,
+    seq: PyObjectRef,
+) -> *mut pyre_object::ItemsBlock {
+    match pyre_interpreter::runtime_ops::unpack_ex_items(before as usize, after as usize, seq) {
+        Ok(slots) => slots,
+        Err(err) => {
             publish_residual_call_error(err);
-            PY_NULL
+            std::ptr::null_mut()
         }
     }
 }
@@ -10950,26 +10940,29 @@ pub extern "C" fn bh_call_intrinsic_2_fn(
 }
 
 /// CHECK_EG_MATCH residual (PEP 654). Delegates to
-/// `PyFrame::check_eg_match_values` and returns a 2-tuple `(new_tos1, matching)`
-/// that the codewriter unpacks onto the stack with `unpack_item_fn`.
+/// `PyFrame::check_eg_match_values` and returns `[new_tos1, matching]` as a
+/// fixed array whose items the codewriter pushes onto the stack.
 pub extern "C" fn bh_check_eg_match_fn(
     last_instr: i64,
     exc: PyObjectRef,
     match_type: PyObjectRef,
     frame_ptr: *mut PyFrame,
-) -> PyObjectRef {
+) -> *mut pyre_object::ItemsBlock {
     assert!(
         !frame_ptr.is_null(),
         "bh_check_eg_match_fn requires a non-null PyFrame"
     );
     let frame = unsafe { &mut *frame_ptr };
-    match frame.check_eg_match_values(exc, match_type, last_instr) {
-        Ok((new_tos1, matching)) => {
-            pyre_interpreter::runtime_ops::build_tuple_from_refs(&[new_tos1, matching])
-        }
+    let items = frame
+        .check_eg_match_values(exc, match_type, last_instr)
+        .and_then(|(new_tos1, matching)| {
+            pyre_interpreter::runtime_ops::fixed_items_from_refs(&[new_tos1, matching])
+        });
+    match items {
+        Ok(items) => items,
         Err(err) => {
             publish_residual_call_error(err);
-            PY_NULL
+            std::ptr::null_mut()
         }
     }
 }

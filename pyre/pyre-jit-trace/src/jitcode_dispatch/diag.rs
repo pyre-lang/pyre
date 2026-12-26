@@ -355,7 +355,6 @@ spec_folds! {
     LoadMethodAttr       => ("load_method_attr",         "residual_call", "-"),
     LoadClassmethodAttr  => ("load_classmethod_attr",    "residual_call", "-"),
     LoadBoundMethodAttr  => ("load_bound_method_attr",   "residual_call", "-"),
-    Unpack               => ("unpack",                   "residual_call", "-"),
     InstanceNext         => ("instance_next",            "residual_call", "-"),
     InstanceIter         => ("instance_iter",            "residual_call", "-"),
     GeneratorNext        => ("generator_next",           "residual_call", "-"),

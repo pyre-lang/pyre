@@ -610,6 +610,14 @@ fn real_main() {
                     "runtime_ops",
                     "binary_slice_values_inner",
                 ]),
+                // UNPACK_SEQUENCE `lower_unpack_sequence_hlop_to_insn`. The
+                // portal handler is residual, so the lowering looks the body
+                // up by this graph key.
+                majit_translate::CallPath::from_segments([
+                    "pyre_interpreter",
+                    "runtime_ops",
+                    "unpack_sequence_items",
+                ]),
                 // STORE_ATTR residual `bh_store_attr_fn`. The portal never
                 // calls this; the descent looks the body up by this graph
                 // key (`specialize.rs try_walker_orthodox_setattr`).

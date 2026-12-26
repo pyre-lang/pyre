@@ -4405,18 +4405,6 @@ fn the_substituted_bare_super_descr_is_a_may_force_live_heap_write() {
     );
 }
 
-#[test]
-fn specialised_pair_unpack_recognises_the_float_layout() {
-    let _test_gil = crate::TestGilGuard::acquire();
-    use super::specialize::{SpecialisedPairKind, specialised_pair_kind};
-    use pyre_object::specialisedtupleobject::SPECIALISED_TUPLE_FF_TYPE;
-
-    assert_eq!(
-        specialised_pair_kind(&SPECIALISED_TUPLE_FF_TYPE),
-        Some(SpecialisedPairKind::Float),
-    );
-}
-
 fn test_fbw_mode() -> FbwWalkMode<crate::state::PyreSym> {
     FbwWalkMode::default()
 }
@@ -34216,6 +34204,37 @@ fn getarrayitem_gc_r_cache_miss_records_op_and_writes_dst() {
         &descr,
     ));
     assert_eq!(opt(&tc, dst_post), last_pos);
+}
+
+/// `getarrayitem_gc_r/rcd>r`: the index is one signed byte in the bytecode
+/// (`assembler.py` USE_C_FORM) and is recorded as a `ConstInt`.
+#[test]
+fn getarrayitem_gc_r_short_constant_index_records_a_const_index() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    let byte = *insns_opname_to_byte()
+        .get("getarrayitem_gc_r/rcd>r")
+        .expect("`getarrayitem_gc_r/rcd>r` must be in insns table");
+    let code = [byte, 0x02, 0x03, 0x01, 0x00, 0x05];
+    let mut tc = fresh_trace_ctx();
+    let regs_r = distinct_const_refs(&mut tc, 8);
+    let regs_i = distinct_const_refs(&mut tc, 8);
+    let array = regs_r[2];
+    let descr = field_descr_with_index(1);
+    let descr_pool: Vec<DescrRef> = vec![make_fail_descr(0), descr.clone()];
+    done_descr_ref_for_tests();
+    let session = std::cell::RefCell::new(WalkSession::default());
+    let mut wc = WalkContext {
+        registers_r: &RegisterBank::new(regs_r.iter().copied()),
+        registers_i: &RegisterBank::new(regs_i.iter().copied()),
+        descr_refs: &descr_pool,
+        ..test_walk_context(&mut tc, &session)
+    };
+    let (outcome, next_pc) = step(&code, 0, &mut wc).expect("getarrayitem_gc_r must dispatch");
+    assert_eq!((outcome, next_pc), (DispatchOutcome::Continue, 6));
+    drop(wc);
+    let (last_opcode, _, last_args, _) = last_recorded(&mut tc);
+    assert_eq!(last_opcode, majit_ir::OpCode::GetarrayitemGcR);
+    assert_eq!(last_args, opt_args(&tc, [array, OpRef::ConstInt(3)]));
 }
 
 /// Backend stub for the pure-getarrayitem bypass test: the required

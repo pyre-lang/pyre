@@ -254,6 +254,16 @@ pub unsafe fn items_block_set_ref(block: *mut ItemsBlock, index: usize, value: P
     unsafe { *items_block_items_base(block).add(index) = value };
 }
 
+/// `getarrayitem_gc` for a type-9 `ItemsBlock`.
+///
+/// # Safety
+/// `block` is a live `ItemsBlock` and `index` is in range.
+#[inline]
+pub unsafe fn items_block_get_ref(block: *mut ItemsBlock, index: usize) -> PyObjectRef {
+    debug_assert!(!block.is_null(), "getarrayitem_gc on a null ItemsBlock");
+    unsafe { *items_block_items_ptr(block).add(index) }
+}
+
 unsafe fn arraycopy_store_item(
     block: *mut ItemsBlock,
     index: usize,

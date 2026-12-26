@@ -2,8 +2,8 @@
 # UNPACK_EX in a hot loop: `a, *b = data` with a star target compiles to the
 # unpack_ex residual (the UNPACK_SEQUENCE sibling with a starred list slot)
 # instead of an abort_permanent marker, so the hot body JIT-compiles rather
-# than declining to the trait leg. The residual returns a tuple of the
-# `before + 1 + after` slots that `unpack_item_fn` reads back out.
+# than declining to the trait leg. The residual returns a fixed array of the
+# `before + 1 + after` slots, read back with `getarrayitem_gc_r`.
 # Output is verified against CPython/PyPy.
 # Trip count kept clear of the major-collection threshold check.py pins: at
 # the previous 2000000 this loop crossed it, and the eval-breaker bailout

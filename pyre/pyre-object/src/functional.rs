@@ -793,6 +793,8 @@ pub unsafe fn w_range_iter_one_arg_next(obj: PyObjectRef) -> PyObjectRef {
     unsafe {
         let iter = obj as *mut W_IntRangeOneArgIterator;
         let current = (*iter).current;
+        // The values are always >= 0, and the trace records it.
+        assert!(current >= 0);
         if current < (*iter).stop {
             // Advance before allocating: `w_int_new` can collect, and the
             // cursor write must not land through a stale pointer.

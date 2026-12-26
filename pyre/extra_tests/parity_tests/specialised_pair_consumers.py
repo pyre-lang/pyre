@@ -103,8 +103,156 @@ def one_tuple_class():
         assert type(pair) is expected and pair.__class__ is expected
 
 
+class Named(tuple):
+    pass
+
+
+class Swapped(tuple):
+    def __iter__(self):
+        return iter(("swapped", len(self)))
+
+
+def unpack_two(value):
+    """One UNPACK_SEQUENCE site for every receiver shape below."""
+    first, second = value
+    return first, second
+
+
+def unpack_sources():
+    """The site is compiled for int pairs, then the shape and the length move."""
+    for i in range(N):
+        assert unpack_two((i, i + 1)) == (i, i + 1)
+    kept = [object(), object()]
+    for value in (
+        (0.5, 1.5),
+        tuple(kept),
+        Named(kept),
+        kept,
+        iter(kept),
+        "ab",
+        {"a": 1, "b": 2},
+        (x for x in kept),
+    ):
+        expected = list("ab") if isinstance(value, (str, dict)) else kept
+        if value == (0.5, 1.5):
+            expected = value
+        for _ in range(3):
+            first, second = unpack_two(value)
+            assert first is expected[0] and second is expected[1]
+            if not isinstance(value, (tuple, list, str, dict)):
+                break
+    for _ in range(N):
+        assert unpack_two(Swapped(kept)) == ("swapped", 2)
+        assert unpack_two(Swapped((1, 2, 3))) == ("swapped", 3)
+    short = "not enough values to unpack (expected 2, got %d)"
+    for value, message in (
+        ((), short % 0),
+        ((1,), short % 1),
+        (Named((1,)), short % 1),
+        ([1], short % 1),
+        (iter([1]), short % 1),
+        ((1, 2, 3), "too many values to unpack (expected 2"),
+        (Named((1, 2, 3)), "too many values to unpack (expected 2"),
+        ([1, 2, 3], "too many values to unpack (expected 2"),
+        (iter([1, 2, 3]), "too many values to unpack (expected 2"),
+    ):
+        try:
+            unpack_two(value)
+        except ValueError as e:
+            assert str(e).startswith(message), (value, e)
+        else:
+            raise AssertionError("unpacked %r" % (value,))
+    for value in (5, None, object()):
+        try:
+            unpack_two(value)
+        except TypeError as e:
+            assert str(e).startswith("cannot unpack non-iterable "), e
+        else:
+            raise AssertionError("unpacked %r" % (value,))
+
+
+def unpack_lengths():
+    """Tuples of each arity, unpacked in the loop that built them."""
+    total = 0
+    for i in range(N):
+        () = ()
+        (a,) = (i,)
+        b, c, d = i, i + 1.5, str(i)
+        e, f, g, h = (i, a, b, c)
+        assert a == b == e == f == g == i and h is c and d == str(i)
+        try:
+            a, b = (i, i, i) if i % 100 == 99 else (i, i + 1)
+            total += b - a
+        except ValueError:
+            total += 1000
+    assert total == N - N // 100 + 1000 * (N // 100)
+
+
+def starred():
+    """UNPACK_EX splits every receiver shape the same way."""
+    for i in range(N):
+        a, *b = (i, i + 1)
+        assert a == i and b == [i + 1]
+        *a, b = [i, i + 1, i + 2]
+        assert a == [i, i + 1] and b == i + 2
+        a, *b, c = Named((i, i * 2))
+        assert a == i and b == [] and c == i * 2
+        a, b, *c, d = Swapped("xyz"), i, *range(3)
+        assert len(a) == 3 and b == i and c == [0, 1] and d == 2
+        a, *b = Swapped((i, i, i))
+        assert a == "swapped" and b == [3]
+        *a, b = SwappedList([i])
+        assert a == ["swapped"] and b == 1
+
+
+class SwappedList(list):
+    def __iter__(self):
+        return iter(("swapped", len(self)))
+
+
+class Hinted:
+    def __init__(self, hint):
+        self.hint = hint
+        self.asked = 0
+        self.left = 3
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if not self.left:
+            raise StopIteration
+        self.left -= 1
+        return self.left
+
+    def __length_hint__(self):
+        self.asked += 1
+        return self.hint()
+
+
+def starred_length_hint():
+    """UNPACK_EX sizes its list by the hint; UNPACK_SEQUENCE never asks."""
+    source = Hinted(lambda: 3)
+    a, *b = source
+    assert a == 2 and b == [1, 0] and source.asked == 1
+    source = Hinted(lambda: 3)
+    a, b, c = source
+    assert (a, b, c) == (2, 1, 0) and source.asked == 0
+    source = Hinted(lambda: 1 // 0)
+    try:
+        a, *b = source
+    except ZeroDivisionError:
+        pass
+    else:
+        raise AssertionError("the hint did not raise")
+
+
 produced_pairs()
 index_guards()
+unpack_sources()
+unpack_lengths()
+starred()
+starred_length_hint()
 other_consumers()
 one_tuple_class()
 for _ in range(N):

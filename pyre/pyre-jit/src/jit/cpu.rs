@@ -706,15 +706,13 @@ pub struct Cpu {
     /// inside the array, so any arity fits.
     pub newlist_from_array_fn:
         extern "C" fn(*const pyre_object::object_array::GcTypedArray) -> pyre_object::PyObjectRef,
-    /// `bhimpl_unpack_sequence` — (count, seq) → validated tuple of items.
+    /// UNPACK_SEQUENCE residual — `(count, seq)` → fixed array of the items.
     pub unpack_sequence_fn:
-        extern "C" fn(i64, pyre_object::PyObjectRef) -> pyre_object::PyObjectRef,
-    /// Read item `index` out of the validated unpack tuple — (index, seq) → item.
-    pub unpack_item_fn: extern "C" fn(i64, pyre_object::PyObjectRef) -> pyre_object::PyObjectRef,
-    /// UNPACK_EX residual — `(before, after, seq) → tuple` of the
-    /// `before + 1 + after` slots (head items, starred list, tail items)
-    /// in TOS order; read back with `unpack_item_fn`.
-    pub unpack_ex_fn: extern "C" fn(i64, i64, pyre_object::PyObjectRef) -> pyre_object::PyObjectRef,
+        extern "C" fn(i64, pyre_object::PyObjectRef) -> *mut pyre_object::ItemsBlock,
+    /// UNPACK_EX residual — `(before, after, seq)` → fixed array of the
+    /// `before + 1 + after` slots (head items, starred list, tail items).
+    pub unpack_ex_fn:
+        extern "C" fn(i64, i64, pyre_object::PyObjectRef) -> *mut pyre_object::ItemsBlock,
     /// `bhimpl_build_slice` — (argc, start, stop, step) → new slice.
     pub build_slice_fn: extern "C" fn(
         i64,
@@ -786,13 +784,14 @@ pub struct Cpu {
         pyre_object::PyObjectRef,
         *mut pyre_interpreter::PyFrame,
     ) -> pyre_object::PyObjectRef,
-    /// `CHECK_EG_MATCH` residual — `(last_instr, exc, match_type, frame) → 2-tuple (new_tos1, matching)`.
+    /// `CHECK_EG_MATCH` residual — `(last_instr, exc, match_type, frame)` →
+    /// fixed array `[new_tos1, matching]`.
     pub check_eg_match_fn: extern "C" fn(
         i64,
         pyre_object::PyObjectRef,
         pyre_object::PyObjectRef,
         *mut pyre_interpreter::PyFrame,
-    ) -> pyre_object::PyObjectRef,
+    ) -> *mut pyre_object::ItemsBlock,
     /// `rpython/jit/backend/llgraph/runner.py:LLGraphCPU.rtyper` —
     /// upstream `flatten_graph` reaches `cpu.rtyper.exceptiondata.
     /// get_standard_ll_exc_instance_by_class(OverflowError)` at
@@ -1045,7 +1044,6 @@ impl Cpu {
             build_string_from_array_fn: cpu_word!(1, crate::call_jit::bh_build_string_from_array),
             newlist_from_array_fn: cpu_word!(1, crate::call_jit::bh_newlist_from_array),
             unpack_sequence_fn: cpu_word!(2, crate::call_jit::bh_unpack_sequence_fn),
-            unpack_item_fn: cpu_word!(2, crate::call_jit::bh_unpack_item_fn),
             unpack_ex_fn: cpu_word!(3, crate::call_jit::bh_unpack_ex_fn),
             build_slice_fn: cpu_word!(4, crate::call_jit::bh_build_slice_fn),
             normalize_raise_varargs_fn: cpu_word!(

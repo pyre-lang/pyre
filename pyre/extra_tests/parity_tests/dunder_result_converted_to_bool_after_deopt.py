@@ -110,5 +110,28 @@ for ANSWER, expected in [
     assert all(type(r) in (bool, str) for r in seen)
     assert Meta.calls == COUNT
 
+# Every builtin container base dispatches to the override of its subclass.
+for base in (list, tuple, str, dict, set, frozenset, bytes, bytearray):
+
+    class Overridden(base):
+        calls = 0
+
+        def __contains__(self, item):
+            Overridden.calls += 1
+            return self is overridden and item
+
+    class Refused(base):
+        __contains__ = None
+
+    overridden = Overridden()
+    assert run_in(COUNT, overridden) == [False] + [True] * (COUNT - 1), base
+    assert Overridden.calls == COUNT, base
+    try:
+        1 in Refused()
+    except TypeError:
+        pass
+    else:
+        raise AssertionError(base)
+
 assert truthy.calls == falsy.calls == 2 * (COUNT - SWITCH) + COUNT + COUNT - SWITCH
 print("OK")

@@ -393,7 +393,13 @@ pub(crate) fn getarrayitem_gc_via_heapcache<Sym: WalkSym>(
     dst_bank: char,
 ) -> Result<(DispatchOutcome, usize), DispatchError> {
     let array = read_ref_reg(code, op, 0, ctx)?;
-    let index = read_int_reg(code, op, 1, ctx)?;
+    // Argcode `c` (`assembler.py` USE_C_FORM) is `ConstInt(signedord(byte))`
+    // read from the bytecode instead of an i-bank register.
+    let index = if op.key == "getarrayitem_gc_r/rcd>r" {
+        OpRef::ConstInt(code[op.pc + 2] as i8 as i64)
+    } else {
+        read_int_reg(code, op, 1, ctx)?
+    };
     let descr = read_descr(code, op, 2, ctx)?;
     let descr_index = descr.index();
     let array_ptr_now = concrete_ref_operand_ptr(code, op, 0, array, ctx);

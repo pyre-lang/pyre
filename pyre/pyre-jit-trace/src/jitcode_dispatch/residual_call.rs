@@ -14613,31 +14613,6 @@ pub(crate) fn dispatch_residual_call_iIRd_kind<Sym: WalkSym>(
         }
     }
 
-    // UNPACK_SEQUENCE fold (#73): read an arity-2 specialised int tuple's
-    // elements directly so the unpacked items stay unboxed ints (the trait
-    // path's value0/value1 fold).  A non-foldable shape falls through to the
-    // opaque residual below — correct, no decline.
-    if matches!(
-        foldable_runtime_helper,
-        majit_ir::RuntimeHelperKind::UnpackSequence | majit_ir::RuntimeHelperKind::UnpackItem
-    ) && spec_gate(SpecFold::Unpack, || {
-        try_walker_specialize_unpack(
-            ctx,
-            op.pc,
-            foldable_runtime_helper,
-            &i_args,
-            &r_args,
-            &allboxes,
-            call_descr,
-            dst,
-            dst_bank,
-        )
-    })?
-    .is_some()
-    {
-        return Ok((DispatchOutcome::Continue, op.next_pc));
-    }
-
     if try_fold_registered_symbolic_residual(ctx, &allboxes, op.pc, dst, dst_bank)? {
         return Ok((DispatchOutcome::Continue, op.next_pc));
     }

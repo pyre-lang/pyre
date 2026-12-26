@@ -2866,6 +2866,7 @@ pub fn graph_op_can_raise(op: &super::flow::SpaceOperation) -> bool {
             | "load_special"
             | "store_attr"
             | "binary_slice"
+            | "unpack_sequence"
             | "newslice"
             | "format_simple"
             | "format_with_spec"
@@ -3744,6 +3745,13 @@ pub struct LoweringContext {
     /// `bh_build_slice_fn` runs `w_slice_new` (a fresh `W_SliceObject`
     /// allocation, no user code → `Plain`).
     pub build_slice_fn_idx: u16,
+    /// `unpack_sequence_fn` descrs-pool index — see codewriter.rs
+    /// `register_helper_fn_pointers` (`bind(assembler, cpu.unpack_sequence_fn,
+    /// CallFlavor::MayForce)`).  The unbound fallback of the
+    /// `unpack_sequence(seq, count)` HLOp, `residual_call_ir_r(ConstInt(fn_idx),
+    /// ListI([count]), ListR([seq]), Descr) → reg`, via
+    /// [`lower_unpack_sequence_hlop_to_insn`].
+    pub unpack_sequence_fn_idx: u16,
     /// `delete_subscr_fn` descrs-pool index — see codewriter.rs
     /// `register_helper_fn_pointers` (`bind(assembler, cpu.delete_subscr_fn,
     /// CallFlavor::MayForce)`).  DELETE_SUBSCR records the `delete_subscr(obj,
@@ -5066,6 +5074,9 @@ pub fn pyobject_gcarray_bh_descr() -> BhDescr {
 ///   `values_w[i] = self.popvalue()` store of the `@jit.unroll_safe`
 ///   `popvalues` loop (`pyframe.py`).  `index` is a
 ///   `ConstInt` operand (the unroll fixes each index).  Void.
+/// - `getarrayitem_gc_r(array, Const(index)) → item` — one unrolled
+///   `values_w[n]` read of the `@jit.unroll_safe` `pushrevvalues` loop
+///   (`pyframe.py`) for UNPACK_SEQUENCE / UNPACK_EX / CHECK_EG_MATCH.
 /// - `newtuple_from_array(array) → tuple` / `newlist_from_array(array)
 ///   → list` — `residual_call_r_r(ConstInt(fn_idx), ListR([array]),
 ///   Descr) → Reg(Ref, dst)`; `newtuple` / `newlist` are NOT
@@ -5126,6 +5137,28 @@ where
                     value_operand,
                     Operand::descr(DescrOperand::Bh(pyobject_gcarray_bh_descr())),
                 ],
+            ))
+        }
+        "getarrayitem_gc_r" => {
+            if op.args.len() != 2 {
+                return None;
+            }
+            let array_operand =
+                flatten_arg_with_lowering(&op.args[0], get_register, lower_constant);
+            let index_operand =
+                flatten_arg_with_lowering(&op.args[1], get_register, lower_constant);
+            let dst_reg = match &op.result {
+                Some(super::flow::FlowValue::Variable(var)) => get_register(*var),
+                _ => return None,
+            };
+            Some(Insn::op_with_result(
+                "getarrayitem_gc_r",
+                vec![
+                    array_operand,
+                    index_operand,
+                    Operand::descr(DescrOperand::Bh(pyobject_gcarray_bh_descr())),
+                ],
+                dst_reg,
             ))
         }
         "newtuple_from_array" => {
@@ -5549,35 +5582,6 @@ fn build_residual_call_ir_r_insn_from_int_only_operands(
     )
 }
 
-/// `(Int, Ref) → Ref` helper shape — one leading Int scalar arg and one
-/// Ref arg, both passed through `residual_call_ir_r` (Int args first, then
-/// Ref args, matching the `build_list` ABI ordering). Used by
-/// UNPACK_SEQUENCE: `unpack_sequence_fn(count, seq)` and
-/// `unpack_item_fn(index, tuple)`.
-pub fn build_one_int_one_ref_fn_residual_call_ir_r_insn(
-    fn_idx: u16,
-    int_val: i64,
-    ref_reg: u16,
-    dst_reg: u16,
-) -> Insn {
-    let effect_info = effect_info_for_call_flavor(CallFlavor::Plain);
-    let descr_operand =
-        residual_call_descr_operand(effect_info, vec![Kind::Int, Kind::Ref], Some(Kind::Ref));
-    Insn::op_with_result(
-        "residual_call_ir_r",
-        vec![
-            Operand::ConstInt(fn_idx as i64),
-            Operand::ListOfKind(ListOfKind::new(Kind::Int, vec![Operand::ConstInt(int_val)])),
-            Operand::ListOfKind(ListOfKind::new(
-                Kind::Ref,
-                vec![Operand::Register(Register::new(Kind::Ref, ref_reg))],
-            )),
-            descr_operand,
-        ],
-        Register::new(Kind::Ref, dst_reg),
-    )
-}
-
 /// Construct the BUILD_SLICE helper call.  Mirrors
 /// `pypy/interpreter/pyopcode.py`: argc is 2 or 3, start/stop are
 /// refs, and step is either a ref (argc=3) or an ignored int dummy (argc=2).
@@ -5959,6 +5963,9 @@ where
     if let Some(insn) = lower_binary_slice_hlop_to_insn(op, ctx, get_register, lower_constant) {
         return Some(insn);
     }
+    if let Some(insn) = lower_unpack_sequence_hlop_to_insn(op, ctx, get_register, lower_constant) {
+        return Some(insn);
+    }
     if let Some(insn) = lower_newslice_hlop_to_insn(op, ctx, get_register, lower_constant) {
         return Some(insn);
     }
@@ -6309,6 +6316,60 @@ where
         vec![obj, start, stop],
         CallFlavor::MayForce,
         majit_ir::RuntimeHelperKind::BinarySlice,
+        dst_reg,
+    ))
+}
+
+/// Lower the UNPACK_SEQUENCE pyre HLOp `unpack_sequence(seq, count)` →
+/// `items: Ref` (`space.fixedview_unroll(w_iterable, itemcount)`) to
+/// `inline_call_ir_r` of `runtime_ops::unpack_sequence_items` when that body is
+/// fully bound (`jtransform.py handle_regular_call`), else to the
+/// `bh_unpack_sequence_fn(count, seq)` residual; a user `__iter__` /
+/// `__next__` may force virtualizables → `MayForce`.
+///
+/// The result is a fixed-size object array, read with `getarrayitem_gc_r`.
+///
+/// Returns `None` for other opnames so the caller can fall through.
+pub fn lower_unpack_sequence_hlop_to_insn<F, LC>(
+    op: &super::flow::SpaceOperation,
+    ctx: &LoweringContext,
+    get_register: &mut F,
+    lower_constant: &mut LC,
+) -> Option<Insn>
+where
+    F: FnMut(super::flow::Variable) -> Register,
+    LC: FnMut(&Constant) -> Operand,
+{
+    if op.opname != "unpack_sequence" || op.args.len() != 2 {
+        return None;
+    }
+    let seq = operand_for_value_arg(&op.args[0], get_register, lower_constant)?;
+    let count = operand_for_value_arg(&op.args[1], get_register, lower_constant)?;
+    let dst_reg = match &op.result {
+        Some(super::flow::FlowValue::Variable(var)) => get_register(*var),
+        _ => return None,
+    };
+    if let Some(insn) = build_orthodox_inline_call_ir_r(
+        inline_call_targets::UNPACK_SEQUENCE_ITEMS,
+        vec![count.clone()],
+        vec![seq.clone()],
+        dst_reg,
+    ) {
+        return Some(insn);
+    }
+    let descr_operand = residual_call_descr_operand(
+        effect_info_for_call_flavor(CallFlavor::MayForce),
+        vec![Kind::Int, Kind::Ref],
+        Some(Kind::Ref),
+    );
+    Some(Insn::op_with_result(
+        "residual_call_ir_r",
+        vec![
+            Operand::ConstInt(ctx.unpack_sequence_fn_idx as i64),
+            Operand::ListOfKind(ListOfKind::new(Kind::Int, vec![count])),
+            Operand::ListOfKind(ListOfKind::new(Kind::Ref, vec![seq])),
+            descr_operand,
+        ],
         dst_reg,
     ))
 }
@@ -6700,6 +6761,8 @@ pub(crate) mod inline_call_targets {
     /// BINARY_SLICE — `lower_binary_slice_hlop_to_insn`.
     pub const BINARY_SLICE_VALUES: &str =
         "pyre_interpreter::runtime_ops::binary_slice_values_inner";
+    /// UNPACK_SEQUENCE — `lower_unpack_sequence_hlop_to_insn`.
+    pub const UNPACK_SEQUENCE_ITEMS: &str = "pyre_interpreter::runtime_ops::unpack_sequence_items";
     /// GET_LEN — `lower_get_len_hlop_to_insn`.
     pub const LEN: &str = "pyre_interpreter::baseobjspace::len";
     /// DELETE_SUBSCR — `lower_delsubscr_hlop_to_insn`.
@@ -12771,6 +12834,7 @@ mod tests {
             build_map_from_array_fn_idx: 96,
             binary_slice_fn_idx: 97,
             build_slice_fn_idx: 133,
+            unpack_sequence_fn_idx: 136,
             delete_subscr_fn_idx: 98,
             delete_attr_fn_idx: 99,
             build_set_from_array_fn_idx: 100,
@@ -13451,6 +13515,69 @@ mod tests {
             }
             _ => panic!("expected Insn::Op, got {insn:?}"),
         }
+    }
+
+    #[test]
+    fn lower_unpack_sequence_hlop_and_its_item_reads() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        let seq_var = Variable::new(VariableId(8), Kind::Ref);
+        let items_var = Variable::new(VariableId(9), Kind::Ref);
+        let item_var = Variable::new(VariableId(10), Kind::Ref);
+        let (ctx, _, _) = load_attr_lowering_fixture();
+        let mut get_register = |var: Variable| Register {
+            kind: Kind::Ref,
+            index: 100 + var.id.0 as u16,
+        };
+        let mut lower_constant = super::flatten_constant_operand_for_test;
+        let unpack = super::super::flow::SpaceOperation::new(
+            "unpack_sequence",
+            vec![seq_var.into(), Constant::signed(3).into()],
+            Some(items_var.into()),
+            0,
+        );
+        assert!(super::graph_op_can_raise(&unpack));
+        let insn = super::lower_unpack_sequence_hlop_to_insn(
+            &unpack,
+            &ctx,
+            &mut get_register,
+            &mut lower_constant,
+        )
+        .expect("unpack_sequence lowering must succeed");
+        let Insn::Op { opname, args, .. } = insn else {
+            panic!("expected Insn::Op, got {insn:?}");
+        };
+        // `inline_call_ir_r(JitCode, ListI([count]), ListR([seq]))` when this
+        // build binds the body, else `bh_unpack_sequence_fn(count, seq)`.
+        match opname.as_str() {
+            "inline_call_ir_r" => assert!(matches!(args[0], Operand::Descr(_))),
+            "residual_call_ir_r" => assert!(matches!(args[0], Operand::ConstInt(136))),
+            other => panic!("unexpected lowering {other}"),
+        }
+        let Operand::ListOfKind(ints) = &args[1] else {
+            panic!("ListI expected, got {:?}", args[1]);
+        };
+        assert!(matches!(ints.content[..], [Operand::ConstInt(3)]));
+
+        let read = super::super::flow::SpaceOperation::new(
+            "getarrayitem_gc_r",
+            vec![items_var.into(), Constant::signed(2).into()],
+            Some(item_var.into()),
+            0,
+        );
+        assert!(!super::graph_op_can_raise(&read));
+        let insn = super::lower_tuple_build_hlop_to_insn(
+            &read,
+            &ctx,
+            &mut get_register,
+            &mut lower_constant,
+        )
+        .expect("getarrayitem_gc_r lowering must succeed");
+        let Insn::Op { opname, args, .. } = insn else {
+            panic!("expected Insn::Op, got {insn:?}");
+        };
+        assert_eq!(opname, "getarrayitem_gc_r");
+        assert!(matches!(args[1], Operand::ConstInt(2)));
+        assert!(matches!(args[2], Operand::Descr(_)));
     }
 
     #[test]

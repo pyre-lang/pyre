@@ -5280,6 +5280,51 @@ fn emit_frontend_binary_slice(
     )
 }
 
+/// UNPACK_SEQUENCE — records the `unpack_sequence(seq, count)` HLOp
+/// (`space.fixedview_unroll`): the items as a fixed-size array (Ref result),
+/// lowered by `flatten.rs::lower_unpack_sequence_hlop_to_insn`.
+fn emit_frontend_unpack_sequence(
+    graph: &mut super::flow::FunctionGraph,
+    block: &super::flow::BlockRef,
+    seq: super::flow::FlowValue,
+    count: usize,
+    offset: i64,
+) -> super::flow::Variable {
+    emit_graph_op_with_result(
+        graph,
+        block,
+        "unpack_sequence",
+        vec![
+            seq.into(),
+            super::flow::FlowValue::Constant(super::flow::Constant::signed(count as i64)).into(),
+        ],
+        Kind::Ref,
+        offset,
+    )
+}
+
+/// `items[index]` of a fixed-size object array at a constant index — the
+/// `pyframe.py pushrevvalues` read `values_w[n]`.
+fn emit_frontend_items_getitem(
+    graph: &mut super::flow::FunctionGraph,
+    block: &super::flow::BlockRef,
+    items: super::flow::FlowValue,
+    index: usize,
+    offset: i64,
+) -> super::flow::Variable {
+    emit_graph_op_with_result(
+        graph,
+        block,
+        "getarrayitem_gc_r",
+        vec![
+            items.into(),
+            super::flow::FlowValue::Constant(super::flow::Constant::signed(index as i64)).into(),
+        ],
+        Kind::Ref,
+        offset,
+    )
+}
+
 fn compare_opname(op: pyre_interpreter::bytecode::ComparisonOperator) -> &'static str {
     use pyre_interpreter::bytecode::ComparisonOperator as C;
 
@@ -6258,7 +6303,6 @@ struct FnPtrIndices {
     newtuple_from_array_fn: HelperHandle,
     newlist_from_array_fn: HelperHandle,
     unpack_sequence_fn: HelperHandle,
-    unpack_item_fn: HelperHandle,
     unpack_ex_fn: HelperHandle,
     build_slice_fn: HelperHandle,
     normalize_raise_varargs_fn: HelperHandle,
@@ -6532,27 +6576,17 @@ fn register_helper_fn_pointers(
         cpu.newtuple_from_array_fn as *const (),
         CallFlavor::Plain,
     );
-    // `bh_unpack_sequence_fn` validates the exact length and allocates the
-    // item tuple.  For a non-list/tuple sequence it drives the iterator
-    // protocol (`runtime_ops::unpack_sequence_exact` → `baseobjspace::iter`/
-    // `next`), so a user `__iter__`/`__next__` can run Python and force the
-    // virtualizable → `CallFlavor::MayForce`, symmetric with `unpack_ex_fn`
-    // and the `virtualizable_analyzer.analyze(op)` row of `getcalldescr`
-    // (`call.py`).  `bh_unpack_item_fn` only indexes the materialised
-    // result tuple and stays `Plain`.
+    // `bh_unpack_sequence_fn` is the residual fallback of the
+    // `unpack_sequence` HLOp.  For a non-list/tuple sequence it drives the
+    // iterator protocol (`runtime_ops::unpack_sequence_iterable` →
+    // `baseobjspace::iter`/`next`), so a user `__iter__`/`__next__` can run
+    // Python and force the virtualizable → `CallFlavor::MayForce`, symmetric
+    // with `unpack_ex_fn` and the `virtualizable_analyzer.analyze(op)` row of
+    // `getcalldescr` (`call.py`).
     let unpack_sequence_fn = bind(
         assembler,
         cpu.unpack_sequence_fn as *const (),
         CallFlavor::MayForce,
-    );
-    // `bh_unpack_item_fn` only ever indexes the validated tuple that
-    // `bh_unpack_sequence_fn` returned (a real `W_TupleObject`), so
-    // `sequence_getitem` takes the tuple fast path and never re-enters
-    // Python: can raise, no virtual-force → `CallFlavor::Plain`.
-    let unpack_item_fn = bind(
-        assembler,
-        cpu.unpack_item_fn as *const (),
-        CallFlavor::Plain,
     );
     // `bh_getattr_fn` performs `getattr_str` (can raise `AttributeError`)
     // and is emitted only into the blackhole/deopt jitcode — `LOAD_ATTR`
@@ -6808,15 +6842,13 @@ fn register_helper_fn_pointers(
         CallFlavor::MayForce,
     );
     // `bh_unpack_ex_fn` validates `a, *b, c = seq` and allocates the slot
-    // tuple (head items, starred list, tail items).  For a non-list/tuple
+    // array (head items, starred list, tail items).  For a non-list/tuple
     // sequence it drives the iterator protocol
-    // (`runtime_ops::unpack_ex_slots` → `collect_iterable` →
+    // (`runtime_ops::unpack_ex_slots` → `fixedview` →
     // `baseobjspace::next`), so a user `__iter__`/`__next__` can run Python
     // and force the virtualizable → `CallFlavor::MayForce`, symmetric with
     // `store_slice_fn` and the `virtualizable_analyzer.analyze(op)` row of
-    // `getcalldescr` (`call.py`).  `bh_unpack_item_fn` (already bound)
-    // only indexes the materialised result tuple and stays `Plain`.  Appended
-    // last to preserve fn_ptr indices.
+    // `getcalldescr` (`call.py`).  Appended last to preserve fn_ptr indices.
     let unpack_ex_fn = bind(
         assembler,
         cpu.unpack_ex_fn as *const (),
@@ -7160,7 +7192,6 @@ fn register_helper_fn_pointers(
         newtuple_from_array_fn,
         newlist_from_array_fn,
         unpack_sequence_fn,
-        unpack_item_fn,
         build_slice_fn,
         normalize_raise_varargs_fn,
         call_fn_0,
@@ -9266,11 +9297,6 @@ impl CodeWriter {
                     idx: unpack_sequence_fn_idx,
                     flavor: _unpack_sequence_fn_flavor,
                 },
-            unpack_item_fn:
-                HelperHandle {
-                    idx: unpack_item_fn_idx,
-                    flavor: _unpack_item_fn_flavor,
-                },
             build_slice_fn:
                 HelperHandle {
                     idx: build_slice_fn_idx,
@@ -9814,6 +9840,7 @@ impl CodeWriter {
             build_map_from_array_fn_idx,
             binary_slice_fn_idx,
             build_slice_fn_idx,
+            unpack_sequence_fn_idx,
             delete_subscr_fn_idx,
             delete_attr_fn_idx,
             build_set_from_array_fn_idx,
@@ -13669,9 +13696,9 @@ impl CodeWriter {
 
                         // CHECK_EG_MATCH (PEP 654): pops match_type (TOS) and
                         // exc (TOS1), delegates to `bh_check_eg_match_fn` which
-                        // returns a 2-tuple `(new_tos1, matching)`, then unpacks
-                        // both slots back onto the operand stack via
-                        // `unpack_item_fn` (same split pattern as `UnpackEx`).
+                        // returns `[new_tos1, matching]` as a fixed array, then
+                        // pushes both items back onto the operand stack (same
+                        // split pattern as `UnpackEx`).
                         Instruction::CheckEgMatch => {
                             let _match_type_reg = emit_popvalue_ref!(current_depth, py_pc);
                             let match_type_value = pop_ref_or_fresh(&mut current_state, &mut graph);
@@ -13717,21 +13744,14 @@ impl CodeWriter {
                                 current_state.stack.pop();
                             }
                             for k in 0..2 {
-                                let item_var = residual_call!(
-                                    unpack_item_fn_idx,
-                                    CallFlavor::Plain,
-                                    majit_ir::RuntimeHelperKind::UnpackItem,
-                                    vec![super::flow::Constant::signed(k as i64).into()],
-                                    vec![pair_value.clone()],
-                                    vec![],
-                                    vec![Kind::Int, Kind::Ref],
-                                    ResKind::Ref,
+                                let item_value = emit_frontend_items_getitem(
+                                    &mut graph,
+                                    &current_block.block(),
+                                    pair_value.clone(),
+                                    k,
                                     py_pc as i64,
                                 );
-                                let item_value = item_var
-                                    .map(super::flow::FlowValue::from)
-                                    .unwrap_or_else(|| fresh_ref_value(&mut graph));
-                                push_and_bump!(item_value, py_pc);
+                                push_and_bump!(item_value.into(), py_pc);
                             }
                         }
 
@@ -14301,80 +14321,53 @@ impl CodeWriter {
                             }
                         }
 
-                        // UNPACK_SEQUENCE: pop 1 (seq), push `count` items.
-                        // `unpack_sequence_fn(n, seq)` validates the exact length
-                        // (raises ValueError/TypeError on a mismatch or a
-                        // non-sequence) and returns the normalized tuple; each
-                        // `unpack_item_fn(k, tuple)` then produces one item with a
-                        // residual result the walker binds, matching
-                        // opcode_unpack_sequence.
+                        // `pyopcode.py UNPACK_SEQUENCE`:
+                        // `items = self.space.fixedview_unroll(w_iterable, itemcount)`
+                        // then `self.pushrevvalues(itemcount, items)`, which is
+                        // `@jit.unroll_safe` over a constant count.
                         Instruction::UnpackSequence { count } => {
                             let n = count.get(op_arg) as usize;
-                            // Pop the sequence; keep its FlowValue as the residual
-                            // arg. The graph def-use (seq -> unpack_sequence_fn ->
-                            // tuple -> unpack_item_fn) keeps both alive across the
-                            // item pushes below (which reuse the popped stack slots),
-                            // so no manual scratch reservation is needed.
+                            // The graph def-use (seq -> items -> item reads) keeps
+                            // both alive across the item pushes below, which reuse
+                            // the popped stack slots.
                             let _ = emit_popvalue_ref!(current_depth, py_pc);
                             let seq_value = pop_ref_or_fresh(&mut current_state, &mut graph);
                             emit_after_pops_live!(py_pc);
-                            // A non-list/tuple sequence is iterated
-                            // (`unpack_sequence_exact` → `baseobjspace::iter`/`next`
-                            // → user `__iter__`/`__next__`), which can run Python and
-                            // force the virtualizable → `CallFlavor::MayForce` (emits
-                            // `GUARD_NOT_FORCED`).
-                            let tuple_var = residual_call!(
-                                unpack_sequence_fn_idx,
-                                CallFlavor::MayForce,
-                                majit_ir::RuntimeHelperKind::UnpackSequence,
-                                vec![super::flow::Constant::signed(n as i64).into()],
-                                vec![seq_value],
-                                vec![],
-                                vec![Kind::Int, Kind::Ref],
-                                ResKind::Ref,
-                                py_pc as i64,
-                            );
-                            let tuple_value = tuple_var
-                                .map(super::flow::FlowValue::from)
-                                .unwrap_or_else(|| fresh_ref_value(&mut graph));
-                            // This opcode lowers to more than one residual call,
-                            // but only the validator can raise for a validated
-                            // built-in sequence.  Its trailing `-live-` must be
-                            // immediately followed by `catch_exception`: a
-                            // specialization guard can resume at this call and
-                            // discover a different runtime arity.  Split the
-                            // successful continuation before emitting the item
-                            // reads so blackhole exception dispatch sees the
-                            // validator's own exception edge.  Thread the
-                            // normalized tuple as a temporary (not a Python
-                            // stack slot) — `unsimplify.py split_block`
-                            // varmap for a live-across-split value.
+                            let items_value: super::flow::FlowValue =
+                                emit_frontend_unpack_sequence(
+                                    &mut graph,
+                                    &current_block.block(),
+                                    seq_value,
+                                    n,
+                                    py_pc as i64,
+                                )
+                                .into();
+                            // Only `unpack_sequence` can raise, and its trailing
+                            // `-live-` must be immediately followed by
+                            // `catch_exception`.  Split the successful
+                            // continuation before emitting the item reads so
+                            // blackhole exception dispatch sees that call's own
+                            // exception edge.  Thread the items array as a
+                            // temporary (not a Python stack slot) —
+                            // `unsimplify.py split_block` varmap for a
+                            // live-across-split value.
                             emit_handle_bytecode_except_and_split!(
                                 catch_for_pc[py_pc],
                                 py_pc,
-                                [tuple_value.clone()],
+                                [items_value.clone()],
                                 true
                             );
                             exception_edge_handled = true;
-                            // Push the items in reverse so the stack top is item[0]
-                            // (opcode_unpack_sequence pushes `items.into_iter().rev()`).
+                            // `pushrevvalues`: item[0] ends on top.
                             for k in (0..n).rev() {
-                                let _item_dst = stack_base + current_depth;
-                                let item_var = residual_call!(
-                                    unpack_item_fn_idx,
-                                    CallFlavor::Plain,
-                                    majit_ir::RuntimeHelperKind::UnpackItem,
-                                    vec![super::flow::Constant::signed(k as i64).into()],
-                                    vec![tuple_value.clone()],
-                                    vec![],
-                                    vec![Kind::Int, Kind::Ref],
-                                    ResKind::Ref,
+                                let item_value = emit_frontend_items_getitem(
+                                    &mut graph,
+                                    &current_block.block(),
+                                    items_value.clone(),
+                                    k,
                                     py_pc as i64,
                                 );
-                                let item_value = item_var
-                                    .map(super::flow::FlowValue::from)
-                                    .unwrap_or_else(|| fresh_ref_value(&mut graph));
-                                push_and_bump!(item_value, py_pc);
+                                push_and_bump!(item_value.into(), py_pc);
                             }
                         }
 
@@ -16276,19 +16269,16 @@ impl CodeWriter {
                             let total = before + 1 + after;
                             // Pop the sequence; `unpack_ex_fn(before, after, seq)`
                             // splits it into the `before + 1 + after` slots
-                            // (head items, starred list, tail items) in TOS order
-                            // as a tuple — the UNPACK_SEQUENCE shape with a star
-                            // list slot. The result is a generic tuple (never a
-                            // SPECIALISED_TUPLE_II), so `unpack_item_fn(k, tuple)`
-                            // reads each slot through the opaque residual below.
+                            // (head items, starred list, tail items) as a fixed
+                            // array, read back below like UNPACK_SEQUENCE.
                             let _ = emit_popvalue_ref!(current_depth, py_pc);
                             let seq_value = pop_ref_or_fresh(&mut current_state, &mut graph);
                             emit_after_pops_live!(py_pc);
                             // A non-list/tuple sequence is iterated
-                            // (`collect_iterable` → user `__iter__`/`__next__`),
+                            // (`fixedview` → user `__iter__`/`__next__`),
                             // which can run Python and force the virtualizable →
                             // `CallFlavor::MayForce` (emits `GUARD_NOT_FORCED`).
-                            let tuple_var = residual_call!(
+                            let items_var = residual_call!(
                                 unpack_ex_fn_idx,
                                 CallFlavor::MayForce,
                                 vec![
@@ -16301,40 +16291,32 @@ impl CodeWriter {
                                 ResKind::Ref,
                                 py_pc as i64,
                             );
-                            let tuple_value = tuple_var
+                            let items_value = items_var
                                 .map(super::flow::FlowValue::from)
                                 .unwrap_or_else(|| fresh_ref_value(&mut graph));
-                            // Keep the raising validator's exception edge
-                            // adjacent to its trailing `-live-`; the item-reader
-                            // residuals belong to the successful continuation.
-                            // This is the starred-unpack sibling of the
-                            // UNPACK_SEQUENCE split above.
+                            // Keep the raising call's exception edge adjacent to
+                            // its trailing `-live-`; the item reads belong to the
+                            // successful continuation.  This is the
+                            // starred-unpack sibling of the UNPACK_SEQUENCE split
+                            // above.
                             emit_handle_bytecode_except_and_split!(
                                 catch_for_pc[py_pc],
                                 py_pc,
-                                [tuple_value.clone()],
+                                [items_value.clone()],
                                 true
                             );
                             exception_edge_handled = true;
                             // Push the slots in reverse so the stack top is
                             // slot[0] (unpack_ex pushes head items last).
                             for k in (0..total).rev() {
-                                let _item_dst = stack_base + current_depth;
-                                let item_var = residual_call!(
-                                    unpack_item_fn_idx,
-                                    CallFlavor::Plain,
-                                    majit_ir::RuntimeHelperKind::UnpackItem,
-                                    vec![super::flow::Constant::signed(k as i64).into()],
-                                    vec![tuple_value.clone()],
-                                    vec![],
-                                    vec![Kind::Int, Kind::Ref],
-                                    ResKind::Ref,
+                                let item_value = emit_frontend_items_getitem(
+                                    &mut graph,
+                                    &current_block.block(),
+                                    items_value.clone(),
+                                    k,
                                     py_pc as i64,
                                 );
-                                let item_value = item_var
-                                    .map(super::flow::FlowValue::from)
-                                    .unwrap_or_else(|| fresh_ref_value(&mut graph));
-                                push_and_bump!(item_value, py_pc);
+                                push_and_bump!(item_value.into(), py_pc);
                             }
                         }
 
