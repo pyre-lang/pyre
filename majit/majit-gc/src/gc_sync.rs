@@ -1209,6 +1209,21 @@ pub fn quiesce_mutators_owned() -> StwGuard {
     }
 }
 
+/// Lock a mutex whose holder may reach a safepoint.
+///
+/// The holder can wait there for every running mutator to stop, so a thread
+/// that has to wait for the mutex leaves the running mutators, and releases the
+/// GIL, first. This is a safepoint: objects may have moved when it returns.
+pub fn lock_across_safepoints<T: ?Sized>(
+    mutex: &parking_lot::Mutex<T>,
+) -> parking_lot::MutexGuard<'_, T> {
+    if let Some(guard) = mutex.try_lock() {
+        return guard;
+    }
+    let _blocked = before_external_block();
+    mutex.lock()
+}
+
 /// Number of times published machine code was overwritten.
 static CODE_PATCHES: AtomicUsize = AtomicUsize::new(0);
 
@@ -1704,6 +1719,32 @@ mod tests {
             0,
             "the eval-breaker word must be balanced after the STW episode"
         );
+    }
+
+    /// The holder of the mutex can stop every mutator, one that waits for the
+    /// mutex included.
+    #[test]
+    #[ignore = "requires exclusive process — quiesces every mutator and drives process-global STW state"]
+    fn a_thread_waiting_in_lock_across_safepoints_does_not_hold_up_a_quiesce() {
+        let mutex = Arc::new(parking_lot::Mutex::new(0));
+        let mut held = mutex.lock();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let worker = std::thread::spawn({
+            let mutex = mutex.clone();
+            move || {
+                register_thread();
+                ready_tx.send(()).unwrap();
+                let seen = *lock_across_safepoints(&mutex);
+                unregister_thread();
+                seen
+            }
+        });
+        ready_rx.recv().unwrap();
+        let stw = quiesce_mutators();
+        *held = 1;
+        drop(stw);
+        drop(held);
+        assert_eq!(worker.join().unwrap(), 1);
     }
 
     #[test]

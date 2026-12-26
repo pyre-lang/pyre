@@ -157,7 +157,7 @@ use majit_backend::deadframe::FrameHeapOwner;
 use majit_backend::jitframe::{
     BASEITEMOFS, HostHeapGc, JF_DESCR_OFS, JF_FORCE_DESCR_OFS, JF_FORWARD_OFS, JF_FRAME_OFS,
     JF_GCMAP_OFS, JF_GUARD_EXC_OFS, JF_SAVEDATA_OFS, JitFrame, JitFrameInfo, JitframeDescrFacts,
-    check_jitframe_descr, jitframe_facts_at_cpu_init, jitframe_is_gc_object,
+    JitframeFactsCell, check_jitframe_descr, jitframe_facts_at_cpu_init, jitframe_is_gc_object,
     jitframe_write_barrier, malloc_entry_jitframe, malloc_jitframe_no_collect,
     publish_standalone_jitframe_facts, realloc_frame,
 };
@@ -1891,15 +1891,9 @@ fn write_barrier_if_managed(obj: GcRef) {
 
 /// Caller->callee result-kind expectations, keyed by the callee's
 /// `JitCellToken::identity_key`.
-static CALL_ASSEMBLER_EXPECTATIONS: majit_gc::rgil::GilCell<
-    std::cell::LazyCell<RefCell<IndexMap<usize, IndexMap<CallAssemblerCallerId, u64>>>>,
-> = majit_gc::rgil::GilCell::new(std::cell::LazyCell::new(|| RefCell::new(IndexMap::new())));
-/// Process-global deadframe storage for call_assembler results.
-static CALL_ASSEMBLER_DEADFRAMES: majit_gc::rgil::GilCell<
-    std::cell::LazyCell<RefCell<IndexMap<u64, DeadFrame>>>,
-> = majit_gc::rgil::GilCell::new(std::cell::LazyCell::new(|| RefCell::new(IndexMap::new())));
-static NEXT_CALL_ASSEMBLER_DEADFRAME_HANDLE: majit_gc::rgil::GilCell<Cell<u64>> =
-    majit_gc::rgil::GilCell::new(Cell::new(1));
+static CALL_ASSEMBLER_EXPECTATIONS: std::sync::LazyLock<
+    parking_lot::Mutex<IndexMap<usize, IndexMap<CallAssemblerCallerId, u64>>>,
+> = std::sync::LazyLock::new(Default::default);
 
 const CALL_ASSEMBLER_OUTCOME_FINISH: i64 = 0;
 const CALL_ASSEMBLER_OUTCOME_DEADFRAME: i64 = 1;
@@ -2110,14 +2104,14 @@ enum CallAssemblerCallerId {
 fn with_call_assembler_expectations<R>(
     f: impl FnOnce(&mut IndexMap<usize, IndexMap<CallAssemblerCallerId, u64>>) -> R,
 ) -> R {
-    CALL_ASSEMBLER_EXPECTATIONS.with(|r| f(&mut r.borrow_mut()))
+    f(&mut CALL_ASSEMBLER_EXPECTATIONS.lock())
 }
 
 /// Drop-path variant used by `CompiledLoopToken::free_loop_and_bridges`.
 fn try_call_assembler_expectations_drop(
     f: impl FnOnce(&mut IndexMap<usize, IndexMap<CallAssemblerCallerId, u64>>),
 ) {
-    CALL_ASSEMBLER_EXPECTATIONS.with(|r| f(&mut r.borrow_mut()));
+    f(&mut CALL_ASSEMBLER_EXPECTATIONS.lock());
 }
 
 fn call_assembler_result_kind_name(kind: u64) -> &'static str {
@@ -2382,21 +2376,20 @@ fn publish_redirect_call_assembler_target(
     }
 }
 
+/// The word that carries a deadframe through compiled code to the caller of
+/// CALL_ASSEMBLER (`warmspot.py` `assembler_call_helper(deadframe, ..)`).
+/// [`take_call_assembler_deadframe`] takes the frame back out, once, on the
+/// same thread.
 fn store_call_assembler_deadframe(frame: DeadFrame) -> u64 {
-    let handle = NEXT_CALL_ASSEMBLER_DEADFRAME_HANDLE.with(|cell| {
-        let h = cell.get();
-        cell.set(h + 1);
-        h
-    });
-    assert!(handle != 0, "call_assembler deadframe handle overflowed");
-    CALL_ASSEMBLER_DEADFRAMES.with(|map| {
-        map.borrow_mut().insert(handle, frame);
-    });
-    handle
+    Box::into_raw(Box::new(frame)) as u64
 }
 
-fn take_call_assembler_deadframe(handle: u64) -> Option<DeadFrame> {
-    CALL_ASSEMBLER_DEADFRAMES.with(|map| map.borrow_mut().swap_remove(&handle))
+/// # Safety
+/// `handle` comes from [`store_call_assembler_deadframe`] and has not been
+/// taken yet.
+unsafe fn take_call_assembler_deadframe(handle: u64) -> DeadFrame {
+    assert!(handle != 0, "missing call_assembler deadframe handle");
+    *unsafe { Box::from_raw(handle as *mut DeadFrame) }
 }
 
 /// Read typed values from a deadframe, dispatching on per-slot type.
@@ -2481,13 +2474,9 @@ fn take_call_assembler_deadframe_from_outputs(outputs: &[i64]) -> DeadFrame {
         .copied()
         .unwrap_or_else(|| panic!("missing call_assembler deadframe handle slot"))
         as u64;
-    take_call_assembler_deadframe_from_handle(handle)
-}
-
-fn take_call_assembler_deadframe_from_handle(handle: u64) -> DeadFrame {
-    assert!(handle != 0, "missing call_assembler deadframe handle");
-    take_call_assembler_deadframe(handle)
-        .unwrap_or_else(|| panic!("unknown call_assembler deadframe handle {handle}"))
+    // SAFETY: the deadframe exit stores the handle in slot 0, and the exit is
+    // consumed once.
+    unsafe { take_call_assembler_deadframe(handle) }
 }
 
 /// Takes the run's `JitExecResult` rather than an extracted output vector: the
@@ -2497,9 +2486,10 @@ fn take_call_assembler_deadframe_from_handle(handle: u64) -> DeadFrame {
 /// this reach it on every exit; a descr exit discards the vector unread.
 fn maybe_take_call_assembler_deadframe(exec: &JitExecResult) -> Option<DeadFrame> {
     match exec.exit {
-        ResolvedExit::CallAssemblerDeadframe => Some(take_call_assembler_deadframe_from_handle(
-            exec.get_jf_int(0) as u64,
-        )),
+        // SAFETY: as in `take_call_assembler_deadframe_from_outputs`.
+        ResolvedExit::CallAssemblerDeadframe => {
+            Some(unsafe { take_call_assembler_deadframe(exec.get_jf_int(0) as u64) })
+        }
         ResolvedExit::Descr(_) => None,
     }
 }
@@ -11196,10 +11186,74 @@ fn resolve_fail_arg_types(
 
 pub struct CraneliftBackend {
     cpu_tracker: Arc<majit_backend::CpuTotalTracker>,
-    inner: majit_gc::rgil::GilCell<CraneliftMut>,
+    cpu: Arc<CraneliftCpu>,
+    /// The one code generator (`Assembler386`). `JITModule` defines one
+    /// function at a time, so a compilation holds it throughout, and it
+    /// allocates in the GC meanwhile.
+    assembler: parking_lot::Mutex<CraneliftMut>,
+}
+
+/// What running compiled code, the blackhole and the code generator read off
+/// the cpu without waiting for a compilation.
+struct CraneliftCpu {
+    /// llmodel.py: self.vtable_offset — byte offset for vtable in objects.
+    /// pyre PyObject layout: ob_type at offset 0. `usize::MAX` is None, which
+    /// is `gcremovetypeptr`.
+    vtable_offset: AtomicUsize,
+    /// Byte offset of the class word beside the type word. `usize::MAX` until
+    /// `Backend::set_w_class_offset`.
+    w_class_offset: AtomicUsize,
+    /// `compile.py:665` `setattr(cpu, name, descr)` per-cpu attachments.
+    /// Each `Backend` instance owns its own copy of the metainterp-side
+    /// `DoneWithThisFrameDescr*` / `ExitFrameWithExceptionDescrRef` /
+    /// `PropagateExceptionDescr` singletons, held in a heap-pinned
+    /// `Arc<CpuDescrCell>` so the address is stable even
+    /// when `CraneliftBackend` is moved.  `CompiledLoop` carries an Arc
+    /// clone so the attachments outlive this backend for the lifetime of
+    /// emitted code that baked the handle as an immediate.
+    descr_attachments: CpuDescrHandle,
+    /// Cell address of `done_with_this_frame_descr_ref`, published when
+    /// the singleton is attached. The raw finish entry compares `jf_descr`
+    /// to this word; `descr_attachments`' load is not taken on that path.
+    done_ref_cell: AtomicUsize,
+    /// `llmodel.py` `AbstractLLCPU.gc_ll_descr` answers used by raw DONE
+    /// (`make_execute_token` / `malloc_jitframe`). Replaced with the descr
+    /// in [`CraneliftBackend::set_gc_allocator`]; [`JitframeDescrFacts::HOST`]
+    /// when the descr has no `JITFRAME` type id.
+    jitframe_facts: JitframeFactsCell,
+}
+
+impl CraneliftCpu {
+    fn new() -> Self {
+        Self {
+            vtable_offset: AtomicUsize::new(usize::MAX),
+            w_class_offset: AtomicUsize::new(usize::MAX),
+            descr_attachments: Arc::new(majit_backend::CpuDescrCell::default()),
+            done_ref_cell: AtomicUsize::new(0),
+            jitframe_facts: JitframeFactsCell::new(jitframe_facts_at_cpu_init()),
+        }
+    }
+
+    fn offset(cell: &AtomicUsize) -> Option<usize> {
+        let offset = cell.load(Ordering::Relaxed);
+        (offset != usize::MAX).then_some(offset)
+    }
+
+    fn set_offset(cell: &AtomicUsize, offset: Option<usize>) {
+        cell.store(offset.unwrap_or(usize::MAX), Ordering::Relaxed);
+    }
+
+    fn vtable_offset(&self) -> Option<usize> {
+        Self::offset(&self.vtable_offset)
+    }
+
+    fn w_class_offset(&self) -> Option<usize> {
+        Self::offset(&self.w_class_offset)
+    }
 }
 
 struct CraneliftMut {
+    cpu: Arc<CraneliftCpu>,
     /// `rpython/jit/backend/model.py __init__ self.tracker =
     /// CPUTotalTracker()` parity — per-instance `cpu.tracker`
     /// exposed via [`Backend::cpu_tracker`].  See the DynasmBackend
@@ -11239,30 +11293,6 @@ struct CraneliftMut {
     /// `Backend::set_next_frame_value_count_fn` — the compiling driver's
     /// `-live-` decoder for the `rd_numb` reads below.
     next_frame_value_count_fn: Option<fn(i32, i32) -> usize>,
-    /// llmodel.py: self.vtable_offset — byte offset for vtable in objects.
-    /// pyre PyObject layout: ob_type at offset 0.
-    vtable_offset: Option<usize>,
-    /// Byte offset of the class word beside the type word. `None` until
-    /// `Backend::set_w_class_offset`.
-    w_class_offset: Option<usize>,
-    /// `compile.py:665` `setattr(cpu, name, descr)` per-cpu attachments.
-    /// Each `Backend` instance owns its own copy of the metainterp-side
-    /// `DoneWithThisFrameDescr*` / `ExitFrameWithExceptionDescrRef` /
-    /// `PropagateExceptionDescr` singletons, held in a heap-pinned
-    /// `Arc<CpuDescrCell>` so the address is stable even
-    /// when `CraneliftBackend` is moved.  `CompiledLoop` carries an Arc
-    /// clone so the attachments outlive this backend for the lifetime of
-    /// emitted code that baked the handle as an immediate.
-    descr_attachments: CpuDescrHandle,
-    /// Cell address of `done_with_this_frame_descr_ref`, published when
-    /// the singleton is attached. The raw finish entry compares `jf_descr`
-    /// to this word; `descr_attachments`' load is not taken on that path.
-    done_ref_cell: AtomicUsize,
-    /// `llmodel.py` `AbstractLLCPU.gc_ll_descr` answers used by raw DONE
-    /// (`make_execute_token` / `malloc_jitframe`). Replaced with the descr
-    /// in [`Self::set_gc_allocator`]; [`JitframeDescrFacts::HOST`] when the
-    /// descr has no `JITFRAME` type id.
-    jitframe_facts: JitframeDescrFacts,
     /// GC object of `assembler.py` `self.current_clt`, the token
     /// `do_compile` emits code for; 0 without a collector.
     current_clt_cell: usize,
@@ -11292,11 +11322,18 @@ impl Default for CraneliftBackend {
 
 impl CraneliftBackend {
     pub fn new() -> Self {
-        let inner = CraneliftMut::new();
+        let cpu = Arc::new(CraneliftCpu::new());
+        let assembler = CraneliftMut::new(Arc::clone(&cpu));
         CraneliftBackend {
-            cpu_tracker: Arc::clone(&inner.cpu_tracker),
-            inner: majit_gc::rgil::GilCell::new(inner),
+            cpu_tracker: Arc::clone(&assembler.cpu_tracker),
+            cpu,
+            assembler: parking_lot::Mutex::new(assembler),
         }
+    }
+
+    /// The code generator, once no other thread is compiling.
+    fn assembler(&self) -> parking_lot::MutexGuard<'_, CraneliftMut> {
+        majit_gc::gc_sync::lock_across_safepoints(&self.assembler)
     }
 
     pub fn with_gc_allocator(gc: Box<dyn GcAllocator>) -> Self {
@@ -11309,8 +11346,7 @@ impl CraneliftBackend {
     /// CALL_ASSEMBLER tests stamp this onto the callee FINISH so
     /// `_call_assembler_check_descr` CMP matches `descr_instance_ptr`.
     pub fn attached_done_with_this_frame_descr(&self, tp: Type) -> Option<DescrRef> {
-        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-        unsafe { &*self.inner.get() }
+        self.cpu
             .descr_attachments
             .read()
             .done_with_this_frame_descr(tp)
@@ -11346,18 +11382,19 @@ impl CraneliftBackend {
     }
 
     pub fn set_callinfocollection(&self, cic: Option<Arc<majit_ir::CallInfoCollection>>) {
-        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-        unsafe { &mut *self.inner.get() }.set_callinfocollection(cic);
+        self.assembler().callinfocollection = cic;
     }
 
+    /// llmodel.py:64-69 self.vtable_offset configuration.
+    /// Frontend (e.g. pyre) sets the byte offset of the type pointer field
+    /// inside instance objects, mirroring how RPython resolves the typeptr
+    /// offset via `symbolic.get_field_token(rclass.OBJECT, 'typeptr', ...)`.
     pub fn set_vtable_offset(&self, offset: Option<usize>) {
-        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-        unsafe { &mut *self.inner.get() }.set_vtable_offset(offset);
+        CraneliftCpu::set_offset(&self.cpu.vtable_offset, offset);
     }
 
     pub fn set_gc_allocator(&self, gc: Box<dyn GcAllocator>) {
-        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-        unsafe { &mut *self.inner.get() }.set_gc_allocator(gc);
+        self.cpu.jitframe_facts.set(install_gc_box(gc));
     }
 
     /// `llmodel.py` `AbstractLLCPU.__init__` reads `gc_ll_descr` once the
@@ -11366,49 +11403,37 @@ impl CraneliftBackend {
     /// rereads the facts from that collector.
     pub fn install_gc_standalone(&self) {
         install_gc_standalone();
-        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-        unsafe {
-            (*self.inner.get()).jitframe_facts = jitframe_facts_at_cpu_init();
-        }
+        self.cpu.jitframe_facts.set(jitframe_facts_at_cpu_init());
     }
 
-    pub fn set_new_via_gc(&self, enabled: bool) {
-        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-        unsafe { &mut *self.inner.get() }.set_new_via_gc(enabled);
-    }
+    /// No-op: cranelift already routes `New` through the active GC when one
+    /// is installed (`cranelift_gc_active`). Present for API parity with the
+    /// dynasm backend so backend-agnostic consumers can call it uniformly.
+    pub fn set_new_via_gc(&self, _enabled: bool) {}
 
     #[cfg(test)]
     pub fn set_skip_gc_rewrite(&self, value: bool) {
-        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-        unsafe {
-            (*self.inner.get()).skip_gc_rewrite = value;
-        }
+        self.assembler().skip_gc_rewrite = value;
     }
 
     #[cfg(test)]
     pub fn set_fail_after_pending_trampolines(&self, value: bool) {
-        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-        unsafe {
-            (*self.inner.get()).fail_after_pending_trampolines = value;
-        }
+        self.assembler().fail_after_pending_trampolines = value;
     }
 
     #[cfg(test)]
     pub fn last_body_clif(&self) -> String {
-        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-        unsafe { (*self.inner.get()).last_body_clif.clone() }
+        self.assembler().last_body_clif.clone()
     }
 
     #[cfg(test)]
     pub fn last_body_vcode(&self) -> String {
-        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-        unsafe { (*self.inner.get()).last_body_vcode.clone() }
+        self.assembler().last_body_vcode.clone()
     }
 
     #[cfg(test)]
     pub(crate) fn cpu_handle(&self) -> CpuDescrHandle {
-        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-        unsafe { &*self.inner.get() }.cpu_handle()
+        Arc::clone(&self.cpu.descr_attachments)
     }
 
     #[cfg(test)]
@@ -11423,8 +11448,7 @@ impl CraneliftBackend {
         members: &[Arc<JitCellToken>],
         family_entry: &LoopTargetEntry,
     ) {
-        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-        unsafe { &*self.inner.get() }.publish_merged_entry(
+        self.assembler().publish_merged_entry(
             token,
             code_ptr,
             body_ptr,
@@ -11492,14 +11516,7 @@ impl CraneliftMut {
     /// shadows the missing guard. dynasm parity
     /// (`runner.rs`'s `dynasm_typeid_subclass_range`) is
     /// already RPython-orthodox.
-    fn read_int_at_mem(
-        &self,
-        addr: i64,
-        offset: i64,
-        size: usize,
-        sign: bool,
-        acquire: bool,
-    ) -> i64 {
+    fn read_int_at_mem(addr: i64, offset: i64, size: usize, sign: bool, acquire: bool) -> i64 {
         if addr == 0 {
             return 0;
         }
@@ -11517,7 +11534,7 @@ impl CraneliftMut {
     /// llmodel.py write_int_at_mem(gcref, ofs, size, newvalue).
     /// TODO: see `read_int_at_mem` above for the
     /// null-guard rationale (cranelift call-site auditing required).
-    fn write_int_at_mem(&self, addr: i64, offset: i64, size: usize, newvalue: i64, release: bool) {
+    fn write_int_at_mem(addr: i64, offset: i64, size: usize, newvalue: i64, release: bool) {
         if addr == 0 {
             return;
         }
@@ -11535,7 +11552,7 @@ impl CraneliftMut {
     /// llmodel.py read_float_at_mem(gcref, ofs).
     /// TODO: see `read_int_at_mem` above for the
     /// null-guard rationale.
-    fn read_float_at_mem(&self, addr: i64, offset: i64) -> f64 {
+    fn read_float_at_mem(addr: i64, offset: i64) -> f64 {
         if addr == 0 {
             return 0.0;
         }
@@ -11546,7 +11563,7 @@ impl CraneliftMut {
     /// llmodel.py write_float_at_mem(gcref, ofs, newvalue).
     /// TODO: see `read_int_at_mem` above for the
     /// null-guard rationale.
-    fn write_float_at_mem(&self, addr: i64, offset: i64, newvalue: f64) {
+    fn write_float_at_mem(addr: i64, offset: i64, newvalue: f64) {
         if addr == 0 {
             return;
         }
@@ -11554,7 +11571,7 @@ impl CraneliftMut {
         unsafe { (ptr as *mut f64).write_unaligned(newvalue) }
     }
 
-    pub fn new() -> Self {
+    fn new(cpu: Arc<CraneliftCpu>) -> Self {
         let mut flag_builder = settings::builder();
         // `optimizer.py` already ran before `assemble_loop` /
         // `assemble_bridge`. Cranelift's egraph midend is gated on
@@ -11657,6 +11674,7 @@ impl CraneliftMut {
         let clif_ctx = Context::new();
 
         CraneliftMut {
+            cpu,
             cpu_tracker: Arc::new(majit_backend::CpuTotalTracker::default()),
             asm_memory_handle,
             failure_recovery: [None, None],
@@ -11671,15 +11689,6 @@ impl CraneliftMut {
             next_trace_id: None,
             next_header_pc: None,
             next_frame_value_count_fn: None,
-            // llmodel.py:64-69: vtable_offset is None when gcremovetypeptr is
-            // enabled; otherwise it comes from
-            //   symbolic.get_field_token(rclass.OBJECT, 'typeptr', ...).
-            // Callers configure pyre's PyObject layout via set_vtable_offset.
-            vtable_offset: None,
-            w_class_offset: None,
-            descr_attachments: Arc::new(majit_backend::CpuDescrCell::default()),
-            done_ref_cell: AtomicUsize::new(0),
-            jitframe_facts: jitframe_facts_at_cpu_init(),
             current_clt_cell: 0,
             #[cfg(test)]
             last_body_clif: String::new(),
@@ -11731,22 +11740,6 @@ impl CraneliftMut {
         }
     }
 
-    /// compile.py plumbing: register the shared `CallInfoCollection` so
-    /// that recovery_layout building can resolve OS_STR_CONCAT etc.
-    /// function pointers for VStr/VUni Concat/Slice guard-exit
-    /// materialization (resume.py concat_strings).
-    pub fn set_callinfocollection(&mut self, cic: Option<Arc<majit_ir::CallInfoCollection>>) {
-        self.callinfocollection = cic;
-    }
-
-    /// llmodel.py:64-69 self.vtable_offset configuration.
-    /// Frontend (e.g. pyre) sets the byte offset of the type pointer field
-    /// inside instance objects, mirroring how RPython resolves the typeptr
-    /// offset via `symbolic.get_field_token(rclass.OBJECT, 'typeptr', ...)`.
-    pub fn set_vtable_offset(&mut self, offset: Option<usize>) {
-        self.vtable_offset = offset;
-    }
-
     /// `compile.py` `make_and_attach_done_descrs` parity: expose
     /// the six per-cpu-instance descrs as raw pointers for emission
     /// consumers (`collect_guards` FINISH sites, `register_call_assembler_target`).
@@ -11755,7 +11748,7 @@ impl CraneliftMut {
     /// `MetaInterpStaticData.finish_setup` (pyjitpl.py). A zero slot
     /// means the descr is not attached; FINISH emission panics.
     pub(crate) fn attached_descr_ptrs(&self) -> majit_backend::AttachedDescrPtrs {
-        self.descr_attachments.read().descr_ptrs()
+        self.cpu.descr_attachments.read().descr_ptrs()
     }
 
     /// Heap-stable `Arc<CpuDescrCell>` address for embedding
@@ -11764,17 +11757,8 @@ impl CraneliftMut {
     /// Matches dynasm's `cpu_handle_ptr()` semantics so both backends share
     /// the same runtime classifier contract.
     pub(crate) fn cpu_handle(&self) -> CpuDescrHandle {
-        Arc::clone(&self.descr_attachments)
+        Arc::clone(&self.cpu.descr_attachments)
     }
-
-    pub fn set_gc_allocator(&mut self, gc: Box<dyn GcAllocator>) {
-        self.jitframe_facts = install_gc_box(gc);
-    }
-
-    /// No-op: cranelift already routes `New` through the active GC when one
-    /// is installed (`cranelift_gc_active`). Present for API parity with the
-    /// dynasm backend so backend-agnostic consumers can call it uniformly.
-    pub fn set_new_via_gc(&mut self, _enabled: bool) {}
 
     // `set_next_trace_id`, `set_next_header_pc` are provided via the
     // `Backend` trait impl below so `compile_tmp_callback` and other
@@ -12510,7 +12494,7 @@ impl CraneliftMut {
         let force_tokens = build_force_token_set(inputargs, ops);
         let mut fail_descrs: Vec<DescrRef> = Vec::new();
         let mut fail_descr_cells = majit_backend::fail_descr_cell::FailDescrCells::new(
-            self.jitframe_facts.fail_descr_cell_type_id(),
+            self.cpu.jitframe_facts.get().fail_descr_cell_type_id(),
             self.current_clt_cell,
             0,
         );
@@ -12747,7 +12731,7 @@ impl CraneliftMut {
             &mut fail_descr_cells,
             &mut guard_infos,
             &mut max_output_slots,
-            self.descr_attachments.read(),
+            self.cpu.descr_attachments.read(),
             merge.is_some(),
             &fail_arg_homes,
             finish_arity,
@@ -12913,7 +12897,7 @@ impl CraneliftMut {
         // llmodel.py AbstractLLCPU.__init__ self.vtable_offset — backend
         // property used by bh_new_with_vtable. Capture for use in
         // NEW_WITH_VTABLE codegen.
-        let vtable_offset = self.vtable_offset;
+        let vtable_offset = self.cpu.vtable_offset();
         // llsupport/gc.py GcLLDescr_framework
         //   .get_typeid_from_classptr_if_gcremovetypeptr — used by
         // _cmp_guard_class when vtable_offset is None. Reads through the
@@ -16360,9 +16344,10 @@ impl CraneliftMut {
                         // `DoneWithThisFrame*` identity against the owning cpu.
                         // `CompiledLoop.cpu_attachments` keeps the allocation
                         // alive for the lifetime of this emitted code.
-                        let cpu_handle_imm = builder
-                            .ins()
-                            .iconst(cl_types::I64, Arc::as_ptr(&self.descr_attachments) as i64);
+                        let cpu_handle_imm = builder.ins().iconst(
+                            cl_types::I64,
+                            Arc::as_ptr(&self.cpu.descr_attachments) as i64,
+                        );
                         // RPython assembler.py:349-350: assembler_helper(tmploc, vloc).
                         let force_result = emit_host_call(
                             module,
@@ -20452,11 +20437,9 @@ impl Drop for CraneliftMut {
         // registry (`unregister_call_assembler_target` on the token's own
         // `ca_unregister` / `Backend::free_loop` is the only retract).
         //
-        // The active allocator and the call-assembler deadframe map belong to
-        // this execution thread, not to this transient backend value.
-        // Several JitDrivers can coexist on one thread; clearing either slot
-        // when any one backend dies sends surviving compiled loops through
-        // HostHeapGc, or panics them with an unknown deadframe handle.
+        // The active allocator does not belong to this transient backend value.
+        // Several JitDrivers can coexist; clearing it when any one backend dies
+        // sends surviving compiled loops through HostHeapGc.
         // dynasm likewise keeps the installed runtime until an explicit
         // teardown.  A boxed collector is released through
         // [`clear_gc_allocator`].
@@ -21974,21 +21957,15 @@ impl CraneliftMut {
 
 impl majit_backend::Backend for CraneliftBackend {
     fn vtable_offset(&self) -> Option<usize> {
-        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-        let inner = unsafe { &*self.inner.get() };
-        inner.vtable_offset
+        self.cpu.vtable_offset()
     }
 
     fn w_class_offset(&self) -> Option<usize> {
-        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-        let inner = unsafe { &*self.inner.get() };
-        inner.w_class_offset
+        self.cpu.w_class_offset()
     }
 
     fn set_w_class_offset(&self, offset: Option<usize>) {
-        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-        let inner = unsafe { &mut *self.inner.get() };
-        inner.w_class_offset = offset;
+        CraneliftCpu::set_offset(&self.cpu.w_class_offset, offset);
     }
 
     fn backend_name(&self) -> &'static str {
@@ -22019,8 +21996,7 @@ impl majit_backend::Backend for CraneliftBackend {
         ops: &[OpRc],
         token: &JitCellToken,
     ) -> Result<AsmInfo, BackendError> {
-        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-        let inner = unsafe { &mut *self.inner.get() };
+        let mut inner = self.assembler();
         // `gctypelayout.py encode_type_shapes_now` closes `type_info_group`
         // at translation. Close before GUARD_IS_OBJECT / GUARD_SUBCLASS
         // lowering reads it. Once frozen this is a query.
@@ -22034,8 +22010,8 @@ impl majit_backend::Backend for CraneliftBackend {
             majit_backend::record_compiled_loop_token(&self.cpu_tracker, &clt);
         }
         token.ensure_clt_cell(
-            inner.jitframe_facts.clt_cell_type_id(),
-            inner.jitframe_facts.gcref_tracer_type_id(),
+            self.cpu.jitframe_facts.get().clt_cell_type_id(),
+            self.cpu.jitframe_facts.get().gcref_tracer_type_id(),
         )?;
         inner.current_clt_cell = token.compiled_loop_token_expect().gc_cell();
         token.set_inputarg_types(inputargs.iter().map(|ia| ia.tp.get()).collect());
@@ -22122,68 +22098,51 @@ impl majit_backend::Backend for CraneliftBackend {
     }
 
     fn set_next_trace_id(&self, trace_id: u64) {
-        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-        let inner = unsafe { &mut *self.inner.get() };
-        inner.next_trace_id = Some(trace_id);
+        self.assembler().next_trace_id = Some(trace_id);
     }
 
     fn set_next_header_pc(&self, header_pc: u64) {
-        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-        let inner = unsafe { &mut *self.inner.get() };
-        inner.next_header_pc = Some(header_pc);
+        self.assembler().next_header_pc = Some(header_pc);
     }
 
     fn set_next_frame_value_count_fn(&self, fvc: Option<fn(i32, i32) -> usize>) {
-        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-        let inner = unsafe { &mut *self.inner.get() };
-        inner.next_frame_value_count_fn = fvc;
+        self.assembler().next_frame_value_count_fn = fvc;
     }
 
     fn set_done_with_this_frame_descr_void(&self, descr: majit_ir::DescrRef) {
-        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-        let inner = unsafe { &mut *self.inner.get() };
-        inner
+        self.cpu
             .descr_attachments
             .update(|a| a.done_with_this_frame_descr_void = Some(descr));
     }
     fn set_done_with_this_frame_descr_int(&self, descr: majit_ir::DescrRef) {
-        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-        let inner = unsafe { &mut *self.inner.get() };
-        inner
+        self.cpu
             .descr_attachments
             .update(|a| a.done_with_this_frame_descr_int = Some(descr));
     }
     fn set_done_with_this_frame_descr_ref(&self, descr: majit_ir::DescrRef) {
-        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-        let inner = unsafe { &mut *self.inner.get() };
-        inner
+        self.cpu
             .descr_attachments
             .update(|a| a.done_with_this_frame_descr_ref = Some(descr));
-        let ptr = inner
+        let ptr = self
+            .cpu
             .descr_attachments
             .read()
             .descr_ptrs()
             .done_with_this_frame_descr_ref;
-        inner.done_ref_cell.store(ptr, Ordering::Release);
+        self.cpu.done_ref_cell.store(ptr, Ordering::Release);
     }
     fn set_done_with_this_frame_descr_float(&self, descr: majit_ir::DescrRef) {
-        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-        let inner = unsafe { &mut *self.inner.get() };
-        inner
+        self.cpu
             .descr_attachments
             .update(|a| a.done_with_this_frame_descr_float = Some(descr));
     }
     fn set_exit_frame_with_exception_descr_ref(&self, descr: majit_ir::DescrRef) {
-        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-        let inner = unsafe { &mut *self.inner.get() };
-        inner
+        self.cpu
             .descr_attachments
             .update(|a| a.exit_frame_with_exception_descr_ref = Some(descr));
     }
     fn set_propagate_exception_descr(&self, descr: majit_ir::DescrRef) {
-        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-        let inner = unsafe { &mut *self.inner.get() };
-        inner
+        self.cpu
             .descr_attachments
             .update(|a| a.propagate_exception_descr = Some(descr));
     }
@@ -22201,8 +22160,7 @@ impl majit_backend::Backend for CraneliftBackend {
         ops: &[OpRc],
         original_token: &JitCellToken,
     ) -> Result<AsmInfo, BackendError> {
-        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-        let inner = unsafe { &mut *self.inner.get() };
+        let mut inner = self.assembler();
         // Same close as `compile_loop`: bridge lowering reads `type_info_group`.
         majit_gc::ensure_type_registry_closed();
         let _writing = majit_backend::AssemblerWriting::enter();
@@ -22373,9 +22331,7 @@ impl majit_backend::Backend for CraneliftBackend {
     /// Concat/Slice materialization. Forwards to the inherent
     /// [`CraneliftBackend::set_callinfocollection`].
     fn set_callinfocollection(&self, cic: Option<Arc<majit_ir::CallInfoCollection>>) {
-        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-        let inner = unsafe { &mut *self.inner.get() };
-        inner.set_callinfocollection(cic);
+        self.assembler().callinfocollection = cic;
     }
 
     /// The guard's dispatch cell holds the `BridgeData` once a bridge is
@@ -22443,17 +22399,11 @@ impl majit_backend::Backend for CraneliftBackend {
             .downcast_ref::<CompiledLoop>()
             .expect("compiled data is not CompiledLoop")
             .current();
-        let facts = {
-            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-            unsafe { (*self.inner.get()).jitframe_facts }
-        };
+        let facts = self.cpu.jitframe_facts.get();
         let (jf_ptr, tip, _num_slots, descr_raw) =
             CraneliftMut::run_done_raw_entry(facts, token, compiled, args);
         if CraneliftMut::finish_is_done_ref_cell(
-            {
-                // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-                unsafe { (*self.inner.get()).done_ref_cell.load(Ordering::Acquire) }
-            },
+            self.cpu.done_ref_cell.load(Ordering::Acquire),
             descr_raw,
         ) {
             // A GC frame was already resolved in `run_done_raw_entry`.
@@ -22958,13 +22908,7 @@ impl majit_backend::Backend for CraneliftBackend {
     /// llmodel.py bh_new_with_vtable(sizedescr).
     /// gc_malloc(sizedescr) + write vtable at vtable_offset.
     fn bh_new_with_vtable(&self, sizedescr: &majit_jitcode::jitcode::BhDescr) -> i64 {
-        // Copy the offsets out and end the GilCell borrow before the
-        // allocation: a minor collection can run finalizers that re-enter
-        // this backend (`incminimark.py` `major_collection_step`).
-        let (vtable_offset, w_class_offset) = {
-            let inner = unsafe { &*self.inner.get() };
-            (inner.vtable_offset, inner.w_class_offset)
-        };
+        let (vtable_offset, w_class_offset) = (self.cpu.vtable_offset(), self.cpu.w_class_offset());
         let size = sizedescr.as_size();
         let vtable = sizedescr.get_vtable();
         let type_id = sizedescr.resolve_gc_tid();
@@ -23148,14 +23092,12 @@ impl majit_backend::Backend for CraneliftBackend {
         offset: i64,
         descr: &majit_jitcode::jitcode::BhDescr,
     ) -> i64 {
-        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-        let inner = unsafe { &*self.inner.get() };
         // llmodel.py: ofs, size, sign = inner.unpack_arraydescr_size(descr)
         // ofs == 0 always for raw lengthless arrays (llmodel.py assert)
         let size = descr.as_itemsize();
         let sign = descr.is_item_signed();
-        // llmodel.py: return inner.read_int_at_mem(addr, offset, size, sign)
-        inner.read_int_at_mem(addr, offset, size, sign, descr.load_is_acquire())
+        // llmodel.py: return self.read_int_at_mem(addr, offset, size, sign)
+        CraneliftMut::read_int_at_mem(addr, offset, size, sign, descr.load_is_acquire())
     }
 
     /// llmodel.py bh_raw_store_i(addr, offset, newvalue, descr).
@@ -23166,13 +23108,11 @@ impl majit_backend::Backend for CraneliftBackend {
         newvalue: i64,
         descr: &majit_jitcode::jitcode::BhDescr,
     ) {
-        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-        let inner = unsafe { &*self.inner.get() };
         // llmodel.py: ofs, size, _ = inner.unpack_arraydescr_size(descr)
         // ofs == 0 always for raw lengthless arrays (llmodel.py assert)
         let size = descr.as_itemsize();
-        // llmodel.py: inner.write_int_at_mem(addr, offset, size, newvalue)
-        inner.write_int_at_mem(addr, offset, size, newvalue, false);
+        // llmodel.py: self.write_int_at_mem(addr, offset, size, newvalue)
+        CraneliftMut::write_int_at_mem(addr, offset, size, newvalue, false);
     }
 
     /// llmodel.py bh_raw_load_f(addr, offset, descr).
@@ -23182,10 +23122,8 @@ impl majit_backend::Backend for CraneliftBackend {
         offset: i64,
         _descr: &majit_jitcode::jitcode::BhDescr,
     ) -> f64 {
-        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-        let inner = unsafe { &*self.inner.get() };
-        // llmodel.py: return inner.read_float_at_mem(addr, offset)
-        inner.read_float_at_mem(addr, offset)
+        // llmodel.py: return self.read_float_at_mem(addr, offset)
+        CraneliftMut::read_float_at_mem(addr, offset)
     }
 
     /// llmodel.py bh_raw_store_f(addr, offset, newvalue, descr).
@@ -23196,10 +23134,8 @@ impl majit_backend::Backend for CraneliftBackend {
         newvalue: f64,
         _descr: &majit_jitcode::jitcode::BhDescr,
     ) {
-        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-        let inner = unsafe { &*self.inner.get() };
-        // llmodel.py: inner.write_float_at_mem(addr, offset, newvalue)
-        inner.write_float_at_mem(addr, offset, newvalue);
+        // llmodel.py: self.write_float_at_mem(addr, offset, newvalue)
+        CraneliftMut::write_float_at_mem(addr, offset, newvalue);
     }
 
     /// llmodel.py bh_getfield_gc_i / bh_getfield_gc_r /
@@ -23226,10 +23162,8 @@ impl majit_backend::Backend for CraneliftBackend {
         struct_ptr: i64,
         fielddescr: &majit_jitcode::jitcode::BhDescr,
     ) -> i64 {
-        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-        let inner = unsafe { &*self.inner.get() };
         let (offset, size, sign) = fielddescr.unpack_fielddescr_size();
-        inner.read_int_at_mem(
+        CraneliftMut::read_int_at_mem(
             struct_ptr,
             offset as i64,
             size,
@@ -23262,10 +23196,8 @@ impl majit_backend::Backend for CraneliftBackend {
         value: i64,
         fielddescr: &majit_jitcode::jitcode::BhDescr,
     ) {
-        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-        let inner = unsafe { &*self.inner.get() };
         let (offset, size, _sign) = fielddescr.unpack_fielddescr_size();
-        inner.write_int_at_mem(
+        CraneliftMut::write_int_at_mem(
             struct_ptr,
             offset as i64,
             size,
@@ -23307,22 +23239,18 @@ impl majit_backend::Backend for CraneliftBackend {
         index: i64,
         arraydescr: &majit_jitcode::jitcode::BhDescr,
     ) -> i64 {
-        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-        let inner = unsafe { &*self.inner.get() };
         let (base_size, itemsize, sign) = arraydescr.unpack_arraydescr_size();
         let offset = (base_size as i64) + index * (itemsize as i64);
-        inner.read_int_at_mem(array_ptr, offset, itemsize, sign, false)
+        CraneliftMut::read_int_at_mem(array_ptr, offset, itemsize, sign, false)
     }
 
     /// model.py / llmodel.py bh_arraylen_gc.
     /// Read the length word from `arraydescr.lendescr.offset`.
     fn bh_arraylen_gc(&self, array_ptr: i64, arraydescr: &majit_jitcode::jitcode::BhDescr) -> i64 {
-        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-        let inner = unsafe { &*self.inner.get() };
         let ofs = arraydescr
             .array_len_offset()
             .expect("bh_arraylen_gc requires ArrayDescr.lendescr");
-        inner.read_int_at_mem(
+        CraneliftMut::read_int_at_mem(
             array_ptr,
             ofs as i64,
             std::mem::size_of::<usize>(),
@@ -23351,11 +23279,9 @@ impl majit_backend::Backend for CraneliftBackend {
         index: i64,
         arraydescr: &majit_jitcode::jitcode::BhDescr,
     ) -> f64 {
-        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-        let inner = unsafe { &*self.inner.get() };
         let base_size = arraydescr.array_base_size();
         let offset = (base_size as i64) + index * 8;
-        inner.read_float_at_mem(array_ptr, offset)
+        CraneliftMut::read_float_at_mem(array_ptr, offset)
     }
 
     /// llmodel.py bh_setarrayitem_gc_i.
@@ -23366,11 +23292,9 @@ impl majit_backend::Backend for CraneliftBackend {
         newvalue: i64,
         arraydescr: &majit_jitcode::jitcode::BhDescr,
     ) {
-        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-        let inner = unsafe { &*self.inner.get() };
         let (base_size, itemsize, _sign) = arraydescr.unpack_arraydescr_size();
         let offset = (base_size as i64) + index * (itemsize as i64);
-        inner.write_int_at_mem(array_ptr, offset, itemsize, newvalue, false);
+        CraneliftMut::write_int_at_mem(array_ptr, offset, itemsize, newvalue, false);
     }
 
     /// llmodel.py bh_setarrayitem_gc_r.
@@ -23402,11 +23326,9 @@ impl majit_backend::Backend for CraneliftBackend {
         newvalue: f64,
         arraydescr: &majit_jitcode::jitcode::BhDescr,
     ) {
-        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-        let inner = unsafe { &*self.inner.get() };
         let base_size = arraydescr.array_base_size();
         let offset = (base_size as i64) + index * 8;
-        inner.write_float_at_mem(array_ptr, offset, newvalue);
+        CraneliftMut::write_float_at_mem(array_ptr, offset, newvalue);
     }
 
     /// llmodel.py bh_setinteriorfield_gc_i.  Interior address is
@@ -23419,15 +23341,19 @@ impl majit_backend::Backend for CraneliftBackend {
         newvalue: i64,
         descr: &majit_jitcode::jitcode::BhDescr,
     ) {
-        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-        let inner = unsafe { &*self.inner.get() };
         let majit_jitcode::jitcode::BhDescr::InteriorField { array, field } = descr else {
             panic!("bh_setinteriorfield_gc_i: descr is not an InteriorField: {descr:?}");
         };
         let (base_size, itemsize, _) = array.unpack_arraydescr_size();
         let (foff, fsize, _) = field.unpack_fielddescr_size();
         let offset = (base_size as i64) + (foff as i64) + index * (itemsize as i64);
-        inner.write_int_at_mem(array_ptr, offset, fsize, newvalue, field.store_is_release());
+        CraneliftMut::write_int_at_mem(
+            array_ptr,
+            offset,
+            fsize,
+            newvalue,
+            field.store_is_release(),
+        );
     }
 
     /// llmodel.py bh_setinteriorfield_gc_r.  Pointer-typed
@@ -23465,15 +23391,13 @@ impl majit_backend::Backend for CraneliftBackend {
         newvalue: f64,
         descr: &majit_jitcode::jitcode::BhDescr,
     ) {
-        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-        let inner = unsafe { &*self.inner.get() };
         let majit_jitcode::jitcode::BhDescr::InteriorField { array, field } = descr else {
             panic!("bh_setinteriorfield_gc_f: descr is not an InteriorField: {descr:?}");
         };
         let (base_size, itemsize, _) = array.unpack_arraydescr_size();
         let (foff, _, _) = field.unpack_fielddescr_size();
         let offset = (base_size as i64) + (foff as i64) + index * (itemsize as i64);
-        inner.write_float_at_mem(array_ptr, offset, newvalue);
+        CraneliftMut::write_float_at_mem(array_ptr, offset, newvalue);
     }
 
     /// llmodel.py bh_getfield_gc_f delegates to read_float_at_mem.
@@ -24310,30 +24234,13 @@ mod tests {
         );
     }
 
-    /// The call-assembler deadframe map is the same thread-owned slot as the
-    /// active GC.  Dropping a sibling backend must not wipe a live handle or
-    /// reset the counter out from under a surviving backend.
     #[test]
-    fn dropping_a_backend_keeps_call_assembler_deadframes() {
+    fn a_call_assembler_deadframe_handle_gives_the_frame_back() {
         let _test_gil = crate::test_gil();
-        let first = store_call_assembler_deadframe(DeadFrame::boxed(1u64));
-        drop(CraneliftBackend::new());
-        let second = store_call_assembler_deadframe(DeadFrame::boxed(2u64));
-        assert_ne!(
-            first, second,
-            "a sibling Drop must not reset the deadframe handle counter"
-        );
-        let first_frame = take_call_assembler_deadframe(first)
-            .expect("a sibling Drop must not clear a live call_assembler deadframe");
-        let second_frame = take_call_assembler_deadframe(second)
-            .expect("a handle stored after a sibling Drop must still be takeable");
-        match first_frame {
+        let handle = store_call_assembler_deadframe(DeadFrame::boxed(1u64));
+        match unsafe { take_call_assembler_deadframe(handle) } {
             DeadFrame::Boxed(value) => assert_eq!(value.downcast_ref::<u64>(), Some(&1)),
-            _ => panic!("expected boxed first handle"),
-        }
-        match second_frame {
-            DeadFrame::Boxed(value) => assert_eq!(value.downcast_ref::<u64>(), Some(&2)),
-            _ => panic!("expected boxed second handle"),
+            _ => panic!("expected the boxed frame"),
         }
     }
 

@@ -10,9 +10,9 @@ use std::sync::atomic::Ordering;
 
 use majit_backend::deadframe::JitFrameDeadFrame;
 use majit_backend::jitframe::{
-    HostHeapGc, JitframeDescrFacts, check_jitframe_descr, jitframe_facts_at_cpu_init,
-    jitframe_is_gc_object, jitframe_write_barrier, malloc_entry_jitframe,
-    malloc_gc_jitframe_via_descr, malloc_host_jitframe, malloc_jitframe,
+    HostHeapGc, JitframeDescrFacts, JitframeFactsCell, check_jitframe_descr,
+    jitframe_facts_at_cpu_init, jitframe_is_gc_object, jitframe_write_barrier,
+    malloc_entry_jitframe, malloc_gc_jitframe_via_descr, malloc_host_jitframe, malloc_jitframe,
     malloc_jitframe_no_collect, publish_standalone_jitframe_facts, try_bump_nursery_jitframe,
 };
 use majit_backend::libc_deadframe::LibcJitFrameDeadFrame;
@@ -2259,18 +2259,22 @@ pub struct DynasmBackend {
     /// per-CPU stash lives here instead.  See
     /// `crate::x86::cpu_ext::X86CpuExt` /
     /// `crate::aarch64::cpu_ext::Aarch64CpuExt`.
-    arch_cpu_ext: majit_gc::rgil::GilCell<ArchCpuExt>,
+    ///
+    /// Locked while one helper is built or read. A holder does not allocate in
+    /// the GC or reach a safepoint.
+    arch_cpu_ext: parking_lot::Mutex<ArchCpuExt>,
     /// `llmodel.py` `AbstractLLCPU.gc_ll_descr` answers used by raw DONE
     /// (`make_execute_token` / `malloc_jitframe`). Replaced with the descr
     /// in [`Self::set_gc_allocator`]; [`JitframeDescrFacts::HOST`] when the
     /// descr has no `JITFRAME` type id.
-    jitframe_facts: majit_gc::rgil::GilCell<JitframeDescrFacts>,
-    /// Cell pool reused by `LifetimeManager` across compilations.
-    lifetime_scratch: majit_gc::rgil::GilCell<LifetimeScratch>,
+    jitframe_facts: JitframeFactsCell,
+    /// Cell pool reused by `LifetimeManager` across compilations. A compilation
+    /// takes it out, and one that runs meanwhile starts with an empty pool.
+    lifetime_scratch: parking_lot::Mutex<LifetimeScratch>,
     /// `gc.py GcLLDescription.__init__`: the constant helper/string/malloc
     /// descrs shared across compilations on this CPU instead of re-probing
     /// `gc_cache()` and minting fresh string descrs on every bridge.
-    gc_rewriter_descrs: majit_gc::rgil::GilCell<Option<CachedGcRewriterDescrs>>,
+    gc_rewriter_descrs: parking_lot::Mutex<Option<Arc<CachedGcRewriterDescrs>>>,
     /// `llsupport/assembler.py` `BaseAssembler._debug` / `loop_run_counters`.
     /// The per-compile `Asm` is not the long-lived assembler; this CPU-owned
     /// state is.
@@ -2352,18 +2356,15 @@ impl DynasmBackend {
 
     #[inline]
     fn facts(&self) -> JitframeDescrFacts {
-        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-        unsafe { *self.jitframe_facts.get() }
+        self.jitframe_facts.get()
     }
 
     fn take_lifetime_scratch(&self) -> LifetimeScratch {
-        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-        std::mem::take(unsafe { &mut *self.lifetime_scratch.get() })
+        std::mem::take(&mut *self.lifetime_scratch.lock())
     }
 
     fn put_lifetime_scratch(&self, scratch: LifetimeScratch) {
-        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-        unsafe { *self.lifetime_scratch.get() = scratch }
+        *self.lifetime_scratch.lock() = scratch;
     }
 
     #[inline]
@@ -2451,10 +2452,10 @@ impl DynasmBackend {
             descr_attachments: Arc::new(crate::guard::CpuDescrCell::default()),
             done_int_cell: std::sync::atomic::AtomicUsize::new(0),
             done_ref_cell: std::sync::atomic::AtomicUsize::new(0),
-            arch_cpu_ext: majit_gc::rgil::GilCell::new(ArchCpuExt::new(asm_memory_manager)),
-            jitframe_facts: majit_gc::rgil::GilCell::new(jitframe_facts_at_cpu_init()),
-            lifetime_scratch: majit_gc::rgil::GilCell::new(LifetimeScratch::default()),
-            gc_rewriter_descrs: majit_gc::rgil::GilCell::new(None),
+            arch_cpu_ext: parking_lot::Mutex::new(ArchCpuExt::new(asm_memory_manager)),
+            jitframe_facts: JitframeFactsCell::new(jitframe_facts_at_cpu_init()),
+            lifetime_scratch: parking_lot::Mutex::new(LifetimeScratch::default()),
+            gc_rewriter_descrs: parking_lot::Mutex::new(None),
             assembler_debug: crate::assembler::AssemblerDebug::new(),
         }
     }
@@ -2672,23 +2673,19 @@ impl DynasmBackend {
     /// collector is registered at all (the `gc_sync` singleton arm has
     /// already been consulted), and emitting barriers for a program that
     /// has no collector would call through an absent helper.
-    fn ensure_gc_rewriter_descrs(&self) -> &CachedGcRewriterDescrs {
+    fn ensure_gc_rewriter_descrs(&self) -> Arc<CachedGcRewriterDescrs> {
         let str_tid = majit_gc::lowlevel_str_type_id();
         let uni_tid = majit_gc::lowlevel_unicode_type_id();
-        // GilCell borrow is used only while `gc_rewriter` copies the descrs
-        // out; nothing in between runs Python, releases the GIL, or re-enters
-        // the JIT.
-        let cached = unsafe { &mut *self.gc_rewriter_descrs.get() };
-        let needs_rebuild = match cached {
-            Some(c) => c.str_type_id != str_tid || c.unicode_type_id != uni_tid,
-            None => true,
-        };
-        if needs_rebuild {
-            *cached = Some(CachedGcRewriterDescrs::build(str_tid, uni_tid));
+        let mut cached = self.gc_rewriter_descrs.lock();
+        if let Some(descrs) = &*cached
+            && descrs.str_type_id == str_tid
+            && descrs.unicode_type_id == uni_tid
+        {
+            return Arc::clone(descrs);
         }
-        cached
-            .as_ref()
-            .expect("gc_rewriter_descrs initialized above")
+        let descrs = Arc::new(CachedGcRewriterDescrs::build(str_tid, uni_tid));
+        *cached = Some(Arc::clone(&descrs));
+        descrs
     }
 
     fn gc_rewriter(&self) -> majit_gc::rewrite::GcRewriterImpl {
@@ -2800,18 +2797,12 @@ impl DynasmBackend {
     /// exposed through backend-agnostic `majit_gc::ActiveGcGuardHooks`.
     pub fn set_gc_allocator(&self, mut gc: Box<dyn majit_gc::GcAllocator>) {
         gc.freeze_types();
-        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-        unsafe {
-            *self.jitframe_facts.get() = install_gc_box(gc);
-        }
+        self.jitframe_facts.set(install_gc_box(gc));
         // `setup_once` reads the barrier descr off `gc_ll_descr`. A collector
         // installed after it can be the first whose descr has card marking,
         // so the `withcards` helpers are built here.
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-        unsafe {
-            (*self.arch_cpu_ext.get()).build_wb_slowpaths()
-        }
+        self.arch_cpu_ext.lock().build_wb_slowpaths();
     }
 
     /// `llmodel.py` `AbstractLLCPU.__init__` reads `gc_ll_descr` once the
@@ -2820,10 +2811,7 @@ impl DynasmBackend {
     /// rereads the facts from that collector.
     pub fn install_gc_standalone(&self) {
         install_gc_standalone();
-        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-        unsafe {
-            *self.jitframe_facts.get() = jitframe_facts_at_cpu_init();
-        }
+        self.jitframe_facts.set(jitframe_facts_at_cpu_init());
     }
 
     /// No-op, as on cranelift and wasm: the GC rewriter lowers every
@@ -3527,72 +3515,60 @@ impl Backend for DynasmBackend {
         // remember to call `_setup_once`.
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         let malloc_slowpath_fixed = {
-            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-            unsafe { &mut *self.arch_cpu_ext.get() }
+            self.arch_cpu_ext
+                .lock()
                 .ensure_malloc_slowpath_fixed(&self.descr_attachments)
         };
         #[cfg(target_arch = "x86_64")]
         let malloc_slowpath_headerless = {
-            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-            unsafe { &mut *self.arch_cpu_ext.get() }
+            self.arch_cpu_ext
+                .lock()
                 .ensure_malloc_slowpath_headerless(&self.descr_attachments)
         };
         #[cfg(target_arch = "x86_64")]
         let malloc_slowpath_varsize = {
-            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-            unsafe { &mut *self.arch_cpu_ext.get() }
+            self.arch_cpu_ext
+                .lock()
                 .ensure_malloc_slowpath_varsize(&self.descr_attachments)
         };
         #[cfg(target_arch = "x86_64")]
         let malloc_slowpath_str = {
-            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-            unsafe { &mut *self.arch_cpu_ext.get() }
+            self.arch_cpu_ext
+                .lock()
                 .ensure_malloc_slowpath_str(&self.descr_attachments)
         };
         #[cfg(target_arch = "x86_64")]
         let malloc_slowpath_unicode = {
-            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-            unsafe { &mut *self.arch_cpu_ext.get() }
+            self.arch_cpu_ext
+                .lock()
                 .ensure_malloc_slowpath_unicode(&self.descr_attachments)
         };
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        let wb_slowpath = {
-            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-            unsafe { &*self.arch_cpu_ext.get() }.wb_slowpath()
-        };
+        let wb_slowpath = { self.arch_cpu_ext.lock().wb_slowpath() };
         // `setup_once`: `propagate_exception_path`, `_frame_realloc_slowpath`,
         // `stack_check_slowpath`. Passed in like `wb_slowpath`. The stack
         // check stays 0 until `insert_stack_check` is registered; the next
         // compile retries.
         #[cfg(target_arch = "x86_64")]
         let propagate_exception_path = {
-            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-            unsafe { &mut *self.arch_cpu_ext.get() }
+            self.arch_cpu_ext
+                .lock()
                 .ensure_propagate_exception_path(&self.descr_attachments)
         };
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        let frame_realloc_slowpath = {
-            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-            unsafe { &mut *self.arch_cpu_ext.get() }.ensure_frame_realloc_slowpath()
-        };
+        let frame_realloc_slowpath = { self.arch_cpu_ext.lock().ensure_frame_realloc_slowpath() };
         #[cfg(target_arch = "x86_64")]
         let stack_check_slowpath = {
-            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-            unsafe { &mut *self.arch_cpu_ext.get() }
+            self.arch_cpu_ext
+                .lock()
                 .ensure_stack_check_slowpath(&self.descr_attachments)
         };
         // `setup_once` builds `cond_call_slowpath` after `wb_slowpath`.
         #[cfg(target_arch = "x86_64")]
-        let cond_call_slowpath = {
-            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-            unsafe { &mut *self.arch_cpu_ext.get() }.ensure_cond_call_slowpath()
-        };
+        let cond_call_slowpath = { self.arch_cpu_ext.lock().ensure_cond_call_slowpath() };
         // `setup_once` builds `failure_recovery_code` before the slow paths.
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        let failure_recovery_code = {
-            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-            unsafe { &mut *self.arch_cpu_ext.get() }.ensure_failure_recovery()
-        };
+        let failure_recovery_code = { self.arch_cpu_ext.lock().ensure_failure_recovery() };
         let mut asm = Asm::new(
             Arc::clone(&self.asm_memory_manager),
             trace_id,
@@ -3633,8 +3609,9 @@ impl Backend for DynasmBackend {
         asm.lifetime_scratch = self.take_lifetime_scratch();
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         {
-            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-            asm.gcmap_for_finish = unsafe { &*self.arch_cpu_ext.get() }
+            asm.gcmap_for_finish = self
+                .arch_cpu_ext
+                .lock()
                 .gcmap_for_finish
                 .as_ptr()
                 .cast_mut();
@@ -3820,8 +3797,7 @@ impl Backend for DynasmBackend {
             return;
         }
         assert!(
-            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-            !unsafe { &*self.arch_cpu_ext.get() }.has_propagate_dependent_caches(),
+            !self.arch_cpu_ext.lock().has_propagate_dependent_caches(),
             "set_propagate_exception_descr called with a fresh Arc after \
              per-CPU propagate/malloc trampolines have already baked the \
              previous descr pointer; bind propagate_exception_descr once \
@@ -3889,69 +3865,57 @@ impl Backend for DynasmBackend {
         // remember to call `_setup_once`.
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         let malloc_slowpath_fixed = {
-            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-            unsafe { &mut *self.arch_cpu_ext.get() }
+            self.arch_cpu_ext
+                .lock()
                 .ensure_malloc_slowpath_fixed(&self.descr_attachments)
         };
         #[cfg(target_arch = "x86_64")]
         let malloc_slowpath_headerless = {
-            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-            unsafe { &mut *self.arch_cpu_ext.get() }
+            self.arch_cpu_ext
+                .lock()
                 .ensure_malloc_slowpath_headerless(&self.descr_attachments)
         };
         #[cfg(target_arch = "x86_64")]
         let malloc_slowpath_varsize = {
-            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-            unsafe { &mut *self.arch_cpu_ext.get() }
+            self.arch_cpu_ext
+                .lock()
                 .ensure_malloc_slowpath_varsize(&self.descr_attachments)
         };
         #[cfg(target_arch = "x86_64")]
         let malloc_slowpath_str = {
-            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-            unsafe { &mut *self.arch_cpu_ext.get() }
+            self.arch_cpu_ext
+                .lock()
                 .ensure_malloc_slowpath_str(&self.descr_attachments)
         };
         #[cfg(target_arch = "x86_64")]
         let malloc_slowpath_unicode = {
-            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-            unsafe { &mut *self.arch_cpu_ext.get() }
+            self.arch_cpu_ext
+                .lock()
                 .ensure_malloc_slowpath_unicode(&self.descr_attachments)
         };
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        let wb_slowpath = {
-            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-            unsafe { &*self.arch_cpu_ext.get() }.wb_slowpath()
-        };
+        let wb_slowpath = { self.arch_cpu_ext.lock().wb_slowpath() };
         // Same once-per-CPU helpers as `compile_loop`.
         #[cfg(target_arch = "x86_64")]
         let propagate_exception_path = {
-            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-            unsafe { &mut *self.arch_cpu_ext.get() }
+            self.arch_cpu_ext
+                .lock()
                 .ensure_propagate_exception_path(&self.descr_attachments)
         };
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        let frame_realloc_slowpath = {
-            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-            unsafe { &mut *self.arch_cpu_ext.get() }.ensure_frame_realloc_slowpath()
-        };
+        let frame_realloc_slowpath = { self.arch_cpu_ext.lock().ensure_frame_realloc_slowpath() };
         #[cfg(target_arch = "x86_64")]
         let stack_check_slowpath = {
-            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-            unsafe { &mut *self.arch_cpu_ext.get() }
+            self.arch_cpu_ext
+                .lock()
                 .ensure_stack_check_slowpath(&self.descr_attachments)
         };
         // Same once-per-CPU `cond_call_slowpath` as `compile_loop`.
         #[cfg(target_arch = "x86_64")]
-        let cond_call_slowpath = {
-            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-            unsafe { &mut *self.arch_cpu_ext.get() }.ensure_cond_call_slowpath()
-        };
+        let cond_call_slowpath = { self.arch_cpu_ext.lock().ensure_cond_call_slowpath() };
         // Same once-per-CPU `failure_recovery_code` as `compile_loop`.
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        let failure_recovery_code = {
-            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-            unsafe { &mut *self.arch_cpu_ext.get() }.ensure_failure_recovery()
-        };
+        let failure_recovery_code = { self.arch_cpu_ext.lock().ensure_failure_recovery() };
         let mut asm = Asm::new(
             Arc::clone(&self.asm_memory_manager),
             trace_id,
@@ -3992,8 +3956,9 @@ impl Backend for DynasmBackend {
         asm.lifetime_scratch = self.take_lifetime_scratch();
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         {
-            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-            asm.gcmap_for_finish = unsafe { &*self.arch_cpu_ext.get() }
+            asm.gcmap_for_finish = self
+                .arch_cpu_ext
+                .lock()
                 .gcmap_for_finish
                 .as_ptr()
                 .cast_mut();
@@ -5043,31 +5008,29 @@ impl Backend for DynasmBackend {
     fn setup_once(&self) {
         #[cfg(target_arch = "x86_64")]
         {
-            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-            unsafe { &mut *self.arch_cpu_ext.get() }
+            self.arch_cpu_ext
+                .lock()
                 .ensure_propagate_exception_path(&self.descr_attachments);
-            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-            unsafe { &mut *self.arch_cpu_ext.get() }
+            self.arch_cpu_ext
+                .lock()
                 .ensure_malloc_slowpath_fixed(&self.descr_attachments);
-            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-            unsafe { &mut *self.arch_cpu_ext.get() }
+            self.arch_cpu_ext
+                .lock()
                 .ensure_malloc_slowpath_headerless(&self.descr_attachments);
-            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-            unsafe { &mut *self.arch_cpu_ext.get() }
+            self.arch_cpu_ext
+                .lock()
                 .ensure_malloc_slowpath_varsize(&self.descr_attachments);
-            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-            unsafe { &mut *self.arch_cpu_ext.get() }
+            self.arch_cpu_ext
+                .lock()
                 .ensure_malloc_slowpath_str(&self.descr_attachments);
-            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-            unsafe { &mut *self.arch_cpu_ext.get() }
+            self.arch_cpu_ext
+                .lock()
                 .ensure_malloc_slowpath_unicode(&self.descr_attachments);
-            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-            unsafe { &mut *self.arch_cpu_ext.get() }.build_wb_slowpaths();
+            self.arch_cpu_ext.lock().build_wb_slowpaths();
         }
         #[cfg(target_arch = "aarch64")]
         {
-            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-            unsafe { &mut *self.arch_cpu_ext.get() }.build_wb_slowpaths();
+            self.arch_cpu_ext.lock().build_wb_slowpaths();
         }
         // `llsupport/assembler.py setup_once`:
         // `set_debug(have_debug_prints_for('jit-backend-counts'))` unless
