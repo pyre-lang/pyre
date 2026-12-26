@@ -14,6 +14,7 @@ use crate::flowspace::model::{
     Hlvalue, Link, SpaceOperation, Variable, c_last_exception,
 };
 use crate::flowspace::pygraph::PyGraph;
+use crate::rlib::jit::{LookInsidePred, mint_look_inside_iff};
 use crate::translator::backendopt::constfold::WE_ARE_JITTED_TAG_ID;
 use crate::translator::rtyper::error::TyperError;
 use crate::translator::rtyper::lltypesystem::llmemory::{itemoffsetof, offsetof, sizeof};
@@ -5397,6 +5398,8 @@ pub fn build_ll_fold_pieces_helper_graph(
 /// `ll_fold_pieces` / `ll_shrink_final` are baked in as `direct_call`
 /// callee consts. The three arms merge into a returnblock-feeding tail
 /// that reads `current_buf` (`buf_lltype` = `STRPTR`/`UNICODEPTR`).
+/// `BuilderType::ll_build` wraps it in
+/// `@jit.look_inside_iff(lambda ll_builder: jit.isvirtual(ll_builder))`.
 pub fn build_ll_build_helper_graph(
     name: &str,
     builder_ptr_lltype: LowLevelType,
@@ -6360,17 +6363,27 @@ impl BuilderType {
     }
 
     fn ll_build(&self, rtyper: &RPythonTyper) -> LLFunctionResult {
-        self.helper(rtyper, "ll_build", &[], self.buf_ptr.clone(), |rtyper| {
-            let fold_pieces = self.ll_fold_pieces(rtyper)?;
-            let shrink_final = self.ll_shrink_final(rtyper)?;
-            build_ll_build_helper_graph(
-                "ll_build",
-                self.builder_ptr.clone(),
-                self.buf_ptr.clone(),
-                functionptr_const(rtyper, &fold_pieces)?,
-                functionptr_const(rtyper, &shrink_final)?,
-            )
-        })
+        let fold_pieces = functionptr_const(rtyper, &self.ll_fold_pieces(rtyper)?)?;
+        let shrink_final = functionptr_const(rtyper, &self.ll_shrink_final(rtyper)?)?;
+        let builder_ptr = self.builder_ptr.clone();
+        let buf_ptr = self.buf_ptr.clone();
+        mint_look_inside_iff(
+            rtyper,
+            "ll_build",
+            &["ll_builder"],
+            vec![self.builder_ptr.clone()],
+            self.buf_ptr.clone(),
+            move |name| {
+                build_ll_build_helper_graph(
+                    name,
+                    builder_ptr.clone(),
+                    buf_ptr.clone(),
+                    fold_pieces.clone(),
+                    shrink_final.clone(),
+                )
+            },
+            &[LookInsidePred::IsVirtual(0)],
+        )
     }
 
     fn ll_shrink_final(&self, rtyper: &RPythonTyper) -> LLFunctionResult {
@@ -8236,7 +8249,7 @@ mod tests {
     }
 
     /// `rtype_method("build")` lowers to a single
-    /// `direct_call` against the `ll_build` helper graph.
+    /// `direct_call` against the `look_inside_iff` wrapper of `ll_build`.
     #[test]
     fn stringbuilder_rtype_method_build_emits_direct_call() {
         use crate::flowspace::model::Hlvalue;
@@ -8256,7 +8269,7 @@ mod tests {
             .rtype_method("build", &hop)
             .unwrap_or_else(|err| panic!("rtype_method build: {err:?}"));
         assert!(matches!(result, Some(Hlvalue::Variable(_))));
-        assert_single_direct_call_to(&llops, "ll_build");
+        assert_single_direct_call_to(&llops, "ll_build_look_inside_iff");
     }
 
     /// `rtype_method("append")` (builder, str) lowers to a single
