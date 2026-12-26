@@ -1614,6 +1614,48 @@ pub fn exception_layout_kind_for_class(kind: ExcKind, cls: PyObjectRef) -> ExcKi
     kind
 }
 
+/// The class whose `__new__` allocates instances of `cls`, when the `__new__`
+/// of the canonical class of `kind` does not.
+///
+/// `_new_exception` classes define no `__new__` (`interp_exceptions.py`), so
+/// the lookup on `class VS(ValueError, StopIteration)` reaches
+/// `W_StopIteration`'s, and `check_user_subclass` compares
+/// `self.layout.typedef` with `w_subtype.layout.typedef`. Each class carries
+/// a `__new__` of its own here, so the constructor of `kind` can be handed a
+/// `cls` with the instance fields of another base. The answer is the class
+/// that introduced the layout TypeDef of `cls`, or null when `kind` shares it.
+///
+/// Elidable: `__bases__` assignment keeps the layout, so neither TypeDef
+/// changes during the life of the two classes.
+#[inline(never)]
+#[majit_macros::elidable]
+pub fn exc_layout_owner(kind: ExcKind, cls: PyObjectRef) -> PyObjectRef {
+    let own = lookup_exc_class_for_kind(kind);
+    if own.is_null() || cls.is_null() || !unsafe { crate::typeobject::is_type(cls) } {
+        return PY_NULL;
+    }
+    let typedef_of = |w_type: PyObjectRef| {
+        let layout = unsafe { crate::typeobject::w_type_get_layout_ptr(w_type) };
+        if layout.is_null() {
+            std::ptr::null()
+        } else {
+            unsafe { (*layout).typedef }
+        }
+    };
+    let typedef = typedef_of(cls);
+    if typedef.is_null() || std::ptr::eq(typedef, typedef_of(own)) {
+        return PY_NULL;
+    }
+    let mut owner = cls;
+    loop {
+        let base = unsafe { crate::typeobject::w_type_get_best_base(owner) };
+        if base.is_null() || !std::ptr::eq(typedef_of(base), typedef) {
+            return owner;
+        }
+        owner = base;
+    }
+}
+
 /// Allocate for `cls(...)`, where `cls` may be a heap subclass whose best
 /// base owns a wider layout than the class that supplied `__new__`.
 ///
