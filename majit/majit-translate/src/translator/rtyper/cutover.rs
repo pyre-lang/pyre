@@ -3722,6 +3722,61 @@ fn seed_declared_funcptr_type(
     }
 }
 
+/// Declare the string formals of `graph` on its `FunctionDesc`, as
+/// `@enforceargs(str)` does (`description.py` `FunctionDesc.normalize_args`,
+/// `signature.py` `Sig.__call__`).
+///
+/// `bookkeeper.py` `immutablevalue` annotates a one-byte string constant as
+/// `SomeChar`, whose `CharRepr` is an integer. When every annotated caller
+/// passes such a constant, the formal would take that repr, but `FUNC.ARGS`
+/// and the callers that are not annotated pass the `&str` the source
+/// declares. A pointer-kind formal that receives a `SomeChar` is a `str`.
+fn enforce_string_formals(graph: &LegacyGraph, entry: &FunctionEntry) {
+    use crate::annotator::model::SomeValue;
+    use crate::annotator::signature::{AnnotationSpec, Sig, SigArgType};
+    use crate::model::{OpKind, ValueType};
+
+    // A `_signature_` already declares every argument.
+    if entry.function_desc.borrow().annsignature.is_some() {
+        return;
+    }
+    let startblock = graph.block(graph.startblock);
+    let is_pointer = |var: &Variable| {
+        startblock.operations.iter().any(|op| {
+            op.result.as_ref() == Some(var)
+                && matches!(
+                    op.kind,
+                    OpKind::Input {
+                        ty: ValueType::Str | ValueType::Ref(_),
+                        ..
+                    }
+                )
+        })
+    };
+    let argtypes: Vec<SigArgType> = startblock
+        .inputargs
+        .iter()
+        .enumerate()
+        .map(|(index, var)| {
+            if !is_pointer(var) {
+                return SigArgType::PassThrough;
+            }
+            SigArgType::DynamicCallable(Rc::new(move |inputcells| {
+                Ok(match inputcells.get(index) {
+                    Some(SomeValue::Char(_)) => SigArgType::Spec(AnnotationSpec::Str),
+                    _ => SigArgType::PassThrough,
+                })
+            }))
+        })
+        .collect();
+    if argtypes
+        .iter()
+        .any(|argtype| matches!(argtype, SigArgType::DynamicCallable(_)))
+    {
+        entry.function_desc.borrow_mut().annenforceargs = Some(Rc::new(Sig::new(argtypes)));
+    }
+}
+
 /// Seed `declared_funcptr_type` on a signature-only residual after
 /// `install_external_stub`. Graph-bearing populate already projects
 /// from startblock `Input` ops (`seed_declared_funcptr_type`); a
@@ -3855,6 +3910,7 @@ fn install_source_graph(
         entry.host_object.user_function().is_some(),
         "registered source callable"
     );
+    enforce_string_formals(graph, entry);
     let host_object = entry.host_object.clone();
     let body = body.clone();
     let signature = signature.clone();
@@ -16616,6 +16672,94 @@ mod tests {
         };
         graph.blocks = vec![startblock, returnblock, exceptblock];
         graph
+    }
+
+    /// `bookkeeper.py` `immutablevalue` makes a one-byte string `SomeChar`,
+    /// an integer to `CharRepr`. A formal declared `&str` stays a string when
+    /// that constant is all its annotated callers pass.
+    #[test]
+    fn a_string_formal_keeps_its_declared_type_for_a_one_byte_constant() {
+        let _lock = anchor_lock();
+        let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
+        let registry = Rc::new(CallRegistry::new(ann.bookkeeper.clone()));
+        let callee = crate::parse::CallPath::from_segments(["owner", "format_of"]);
+        let mut graphs = crate::codewriter::call::GraphStore::default();
+        let mut source = LegacyGraph::new("format_of");
+        let bb = source.startblock;
+        let inputs: Vec<_> = [("fmt", ValueType::Str), ("itemsize", ValueType::Int)]
+            .into_iter()
+            .map(|(name, ty)| {
+                let input = source
+                    .push_op_var(
+                        bb,
+                        OpKind::Input {
+                            name: name.into(),
+                            ty,
+                            class_root: None,
+                            param: None,
+                        },
+                        true,
+                    )
+                    .unwrap();
+                source.block_mut(bb).inputargs.push(input.clone());
+                input
+            })
+            .collect();
+        source.set_return(bb, Some(inputs[1].clone()));
+        graphs.insert(callee.clone(), source);
+
+        let mut caller = LegacyGraph::new("caller");
+        let bb = caller.startblock;
+        // The front end spells a string literal as this argument-less call.
+        let fmt = caller
+            .push_op_var(
+                bb,
+                OpKind::Call {
+                    target: crate::model::CallTarget::function_path(["__str_const", "B"]),
+                    args: Vec::new(),
+                    result_ty: ValueType::Str,
+                },
+                true,
+            )
+            .unwrap();
+        let itemsize = caller.push_op_var(bb, OpKind::ConstInt(1), true).unwrap();
+        let result = caller
+            .push_op_var(
+                bb,
+                OpKind::Call {
+                    target: crate::model::CallTarget::function_path(["owner", "format_of"]),
+                    args: crate::model::call_args(vec![fmt, itemsize]),
+                    result_ty: ValueType::Int,
+                },
+                true,
+            )
+            .unwrap();
+        caller.set_return(bb, Some(result));
+        populate_call_registry_from_call_graphs(&graphs, &[], &[], &[], &[], &registry)
+            .expect("register the callee");
+        drive_subject(&caller, &registry, false).expect("the caller annotates");
+
+        let entry = registry
+            .lookup(&FunctionPathKey::from(&callee))
+            .expect("callee entry");
+        let pygraph = entry
+            .function_desc
+            .borrow()
+            .cached_none_key()
+            .expect("the call built the callee's graph");
+        let args = pygraph.graph.borrow().getargs();
+        let annotations: Vec<_> = args
+            .iter()
+            .map(|arg| ann.annotation(arg).expect("bound by the call"))
+            .collect();
+        assert!(
+            matches!(
+                annotations.as_slice(),
+                [SomeValue::String(_), SomeValue::Integer(_)]
+            ),
+            "{annotations:?}"
+        );
+        assert_eq!(annotations[1].const_(), Some(&ConstValue::Int(1)));
     }
 
     #[test]
