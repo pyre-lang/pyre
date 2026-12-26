@@ -3582,6 +3582,19 @@ pub unsafe fn dict_keys_equal(a: PyObjectRef, b: PyObjectRef) -> bool {
         }
         return false;
     }
+    builtin_keys_equal(a, b)
+}
+
+/// The ladder of [`dict_keys_equal`] for two keys that
+/// [`key_equality_is_builtin`] accepts.
+///
+/// That predicate accepts a tuple only when it accepts every item, so the
+/// items are compared here without asking it again (`tupleobject.py`
+/// `W_TupleObject._descr_eq` visits each item once).
+unsafe fn builtin_keys_equal(a: PyObjectRef, b: PyObjectRef) -> bool {
+    if std::ptr::eq(a, b) {
+        return true;
+    }
     // Mixed numeric: bool ↔ int (Python: True == 1 and False == 0).
     let a_is_bool = crate::is_bool(a);
     let b_is_bool = crate::is_bool(b);
@@ -3609,7 +3622,7 @@ pub unsafe fn dict_keys_equal(a: PyObjectRef, b: PyObjectRef) -> bool {
     if crate::bytesobject::is_bytes(a) && crate::bytesobject::is_bytes(b) {
         return crate::bytesobject::w_bytes_data(a) == crate::bytesobject::w_bytes_data(b);
     }
-    // Tuple keys — element-wise compare via dict_keys_equal recursively.
+    // Tuple keys — element-wise compare.
     if crate::is_tuple(a) && crate::is_tuple(b) {
         let la = crate::w_tuple_len(a);
         let lb = crate::w_tuple_len(b);
@@ -3617,9 +3630,13 @@ pub unsafe fn dict_keys_equal(a: PyObjectRef, b: PyObjectRef) -> bool {
             return false;
         }
         for i in 0..la {
-            let ea = crate::w_tuple_getitem(a, i as i64).unwrap_or(std::ptr::null_mut());
-            let eb = crate::w_tuple_getitem(b, i as i64).unwrap_or(std::ptr::null_mut());
-            if !dict_keys_equal(ea, eb) {
+            let (Some(ea), Some(eb)) = (
+                crate::w_tuple_getitem(a, i as i64),
+                crate::w_tuple_getitem(b, i as i64),
+            ) else {
+                return false;
+            };
+            if !builtin_keys_equal(ea, eb) {
                 return false;
             }
         }

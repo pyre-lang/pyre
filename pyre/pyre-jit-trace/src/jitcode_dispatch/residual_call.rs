@@ -666,6 +666,35 @@ impl PinnedConcretes {
     }
 }
 
+/// The Ref concretes of one `MIFrame.setup_call`, rooted from the caller's
+/// CALL until the callee frame is popped.
+///
+/// The argboxes are one list from `perform_call` to `setup_call`
+/// (`pyjitpl.py`); each layer between the two passes this value on instead of
+/// rooting a copy of its own.
+pub(crate) struct PinnedRefArgs {
+    values: Vec<ConcreteValue>,
+    pins: PinnedConcretes,
+}
+
+impl PinnedRefArgs {
+    pub(crate) fn new(values: &[ConcreteValue]) -> Self {
+        Self {
+            values: values.to_vec(),
+            pins: PinnedConcretes::new(values),
+        }
+    }
+
+    /// Re-read every entry after a point that can collect.
+    pub(crate) fn refresh(&mut self) {
+        self.pins.refresh(&mut self.values);
+    }
+
+    pub(crate) fn values(&self) -> &[ConcreteValue] {
+        &self.values
+    }
+}
+
 /// Owner-root for the walk's live frame across one residual.
 ///
 /// The call collects. Afterwards the nursery word is poison, and
