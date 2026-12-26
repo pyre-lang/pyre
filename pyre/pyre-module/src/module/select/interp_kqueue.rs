@@ -366,6 +366,12 @@ pub(crate) fn gc_types(types: &mut Vec<pyre_interpreter::importing::ModuleGcType
         layout: ModuleGcLayout::Object,
         destructor: None,
     });
+    // `W_Kevent` holds six numbers; it is not subclassable either.
+    types.push(ModuleGcType {
+        descriptor: <W_Kevent as PyreClassPyTypeOf>::DESCRIPTOR,
+        layout: ModuleGcLayout::Object,
+        destructor: None,
+    });
 }
 
 #[cfg(all(test, target_os = "macos", feature = "host_env"))]

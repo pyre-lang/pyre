@@ -790,10 +790,6 @@ pub struct OptionalModuleHooks {
     /// `assign_inheritance_ids_now`. Empty when the optional modules are
     /// not linked.
     pub raw_gc_types: fn() -> Vec<ModuleRawGcType>,
-    /// Header-only `#[pyre_class]` types the modules allocate immortal; only
-    /// the immortal-root walker learns their `w_class` edge.
-    pub immortal_w_class_only_descriptors:
-        fn() -> Vec<&'static pyre_object::lltype::PyreClassDescriptor>,
     /// Read the `CIF_DESCRIPTION` block at the given address; `None` when
     /// `_cffi_backend`, the only builder of such blocks (`ctypefunc.py
     /// CifDescrBuilder.rawallocate`), is absent.

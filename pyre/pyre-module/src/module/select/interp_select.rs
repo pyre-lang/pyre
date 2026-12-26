@@ -314,6 +314,29 @@ impl PollTimeout {
     }
 }
 
+/// Sweep destructor of `select.poll`: the registered descriptors are a Rust
+/// map outside the GC heap. Dropping it runs no Python.
+#[cfg(all(unix, feature = "host_env"))]
+unsafe fn poll_dealloc(obj: PyObjectRef) {
+    if let Some(this) = Poll::from_obj(obj) {
+        drop(std::mem::take(&mut this.fddict));
+    }
+}
+
+/// `rclass.py` vtable identity of `Poll`, in `build_gc` registration order.
+/// `Poll.typedef.acceptable_as_base_class = False`: no mapdict prefix and no
+/// inline GC edge beyond the header's `w_class`.
+#[cfg(all(unix, feature = "host_env"))]
+pub(crate) fn gc_types(types: &mut Vec<pyre_interpreter::importing::ModuleGcType>) {
+    use pyre_interpreter::importing::{ModuleGcLayout, ModuleGcType};
+    use pyre_object::lltype::PyreClassPyTypeOf;
+    types.push(ModuleGcType {
+        descriptor: <Poll as PyreClassPyTypeOf>::DESCRIPTOR,
+        layout: ModuleGcLayout::Object,
+        destructor: Some(gc_destructor!(poll_dealloc)),
+    });
+}
+
 /// Convert a descriptor resolved from one of the three sequences into what
 /// the platform's fd_set holds, rejecting one the set cannot represent —
 /// `seq2set`.  `index` is how many entries that sequence already contributed.

@@ -166,23 +166,6 @@ pub fn install_optional_modules() {
     pyre_interpreter::importing::register_builtin_module("zlib", module::zlib::init);
 }
 
-/// Immortal `#[pyre_class]` types allocated through `allocate`.  The
-/// collector never walks them, so `build_gc` only registers their
-/// `w_class` offset.  `select` is compiled out of a sandbox build
-/// (`module/mod.rs`'s `pub mod select`), so its descriptors carry that
-/// gate too.
-pub fn all_immortal_w_class_only_descriptors()
--> Vec<&'static pyre_object::lltype::PyreClassDescriptor> {
-    #[allow(unused_imports)]
-    use pyre_object::lltype::PyreClassPyTypeOf;
-    vec![
-        #[cfg(all(unix, feature = "host_env", not(feature = "sandbox")))]
-        <module::select::interp_select::Poll as PyreClassPyTypeOf>::DESCRIPTOR,
-        #[cfg(all(target_os = "macos", feature = "host_env", not(feature = "sandbox")))]
-        <module::select::interp_kevent::W_Kevent as PyreClassPyTypeOf>::DESCRIPTOR,
-    ]
-}
-
 /// Install [`install_optional_modules`] as the interpreter's optional-module hook.
 ///
 /// Also run from a constructor so a binary that links this crate publishes
@@ -417,7 +400,6 @@ pub fn register() {
             ctypes_pointer_instance: hook_ctypes_pointer_instance,
             gc_types: module_gc_types,
             raw_gc_types: module_raw_gc_types,
-            immortal_w_class_only_descriptors: all_immortal_w_class_only_descriptors,
             libffi_cif_shape: hook_libffi_cif_shape,
             gc_initialize: hook_gc_initialize,
             init_array_type: module::array::init_array_type,
@@ -519,6 +501,8 @@ fn module_gc_types() -> Vec<pyre_interpreter::importing::ModuleGcType> {
     module::_csv::gc_types(&mut types);
     #[cfg(all(any(unix, windows), feature = "host_env", not(feature = "sandbox")))]
     module::_ctypes::gc_types(&mut types);
+    #[cfg(all(unix, feature = "host_env", not(feature = "sandbox")))]
+    module::select::interp_select::gc_types(&mut types);
     #[cfg(all(target_os = "macos", feature = "host_env", not(feature = "sandbox")))]
     module::select::interp_kqueue::gc_types(&mut types);
     types
