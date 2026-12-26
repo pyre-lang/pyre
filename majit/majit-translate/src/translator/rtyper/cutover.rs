@@ -3748,7 +3748,7 @@ fn enforce_string_formals(graph: &LegacyGraph, entry: &FunctionEntry) {
             if !is_pointer(var) {
                 return SigArgType::PassThrough;
             }
-            SigArgType::DynamicCallable(Rc::new(move |inputcells| {
+            SigArgType::DynamicCallable(std::sync::Arc::new(move |inputcells| {
                 Ok(match inputcells.get(index) {
                     Some(SomeValue::Char(_)) => SigArgType::Spec(AnnotationSpec::Str),
                     _ => SigArgType::PassThrough,
@@ -3760,7 +3760,10 @@ fn enforce_string_formals(graph: &LegacyGraph, entry: &FunctionEntry) {
         .iter()
         .any(|argtype| matches!(argtype, SigArgType::DynamicCallable(_)))
     {
-        entry.function_desc.borrow_mut().annenforceargs = Some(Rc::new(Sig::new(argtypes)));
+        entry
+            .function_desc
+            .borrow()
+            .declare_enforceargs(Sig::new(argtypes));
     }
 }
 

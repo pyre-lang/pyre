@@ -1906,12 +1906,21 @@ impl FunctionDesc {
     /// access point (panicking on `None` to mirror upstream's
     /// `inputs_s[i].knowntype` AttributeError surface).
     pub fn normalize_args(&self, inputs_s: &mut [Option<SomeValue>]) -> Result<(), AnnotatorError> {
-        let enforceargs = self
-            .base
-            .pyobj
-            .as_ref()
-            .and_then(|pyobj| pyobj.user_function())
-            .and_then(|func| func._annenforceargs_.as_ref()?.truthy());
+        // `enforceargs = Sig(*enforceargs)`, kept for the next call.
+        let enforceargs = self.enforceargs.get().or_else(|| {
+            let types = self
+                .base
+                .pyobj
+                .as_ref()?
+                .user_function()?
+                ._annenforceargs_
+                .as_ref()?
+                .truthy()?;
+            Some(self.enforceargs.get_or_init(|| {
+                let argtypes = types.iter().map(super::signature::EnforcedArg::argtype);
+                super::signature::Sig::new(argtypes.collect())
+            }))
+        });
         let signature = self.annsignature.clone();
         if enforceargs.is_some() && signature.is_some() {
             return Err(AnnotatorError::new(format!(
@@ -1942,12 +1951,8 @@ impl FunctionDesc {
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        if let Some(types) = enforceargs {
-            // `enforceargs = Sig(*enforceargs)`, then `enforceargs(self, inputs_s)`.
-            let sig = self.enforceargs.get_or_init(|| {
-                let argtypes = types.iter().map(super::signature::EnforcedArg::argtype);
-                super::signature::Sig::new(argtypes.collect())
-            });
+        if let Some(sig) = enforceargs {
+            // `enforceargs(self, inputs_s)`.
             sig.call(&self.name, &self.base.bookkeeper, &mut concrete)
                 .map_err(|e| -> AnnotatorError { e.into() })?;
         } else if let Some(sig) = signature {
@@ -1963,6 +1968,25 @@ impl FunctionDesc {
             *slot = Some(s);
         }
         Ok(())
+    }
+
+    /// Declare the argument types of a function whose source, not a
+    /// decorator, names them. A decorated function keeps its own.
+    pub(crate) fn declare_enforceargs(&self, sig: super::signature::Sig) {
+        let decorated = self
+            .base
+            .pyobj
+            .as_ref()
+            .and_then(|pyobj| pyobj.user_function())
+            .is_some_and(|func| func._annenforceargs_.is_some());
+        if !decorated {
+            let _ = self.enforceargs.set(sig);
+        }
+    }
+
+    /// The types [`Self::declare_enforceargs`] recorded, if any.
+    pub(crate) fn declared_enforceargs(&self) -> Option<super::signature::Sig> {
+        self.enforceargs.get().cloned()
     }
 
     /// RPython `FunctionDesc.buildgraph(alt_name=None, builder=None)`
