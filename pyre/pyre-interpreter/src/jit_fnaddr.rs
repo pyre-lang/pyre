@@ -6139,6 +6139,12 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
     );
     cpa1!(
         &mut entries,
+        "pyre_object::longobject::jit_bigint_fromfloat_finite",
+        "pyre_object::jit_bigint_fromfloat_finite",
+        pyre_object::jit_bigint_fromfloat_finite,
+    );
+    cpa1!(
+        &mut entries,
         "pyre_object::longobject::jit_bigint_clone",
         "pyre_object::jit_bigint_clone",
         pyre_object::jit_bigint_clone,
