@@ -113286,3 +113286,54 @@ fn mem_take_of_a_tuple_builds_every_element_default_or_none() {
     );
     assert_eq!(lower(named_adt(1, vec![])), ["take"]);
 }
+
+/// `rstr.py` declares `STR` as `GcStruct('rpy_string')`, so a pointer to it
+/// is a GC pointer although the declaration holds only scalar words. A C
+/// struct of the same words is raw storage.
+#[test]
+fn the_rstr_str_layout_is_not_a_raw_word_owner() {
+    let c_struct = |def_id: u64, path: &[&str]| {
+        serde_json::json!({
+            "def_id": def_id,
+            "item_meta": window_meta(path, true),
+            "kind": {"Struct": [
+                {"name": "hash", "ty": window_usize(), "attr_info": null},
+                {"name": "length", "ty": window_usize(), "attr_info": null}
+            ]},
+            "layout": [{
+                "key": "aarch64-apple-darwin",
+                "value": {
+                    "size": 16,
+                    "align": 8,
+                    "variant_layouts": [{"field_offsets": [0, 8]}],
+                    "repr": {"repr_algo": "C", "align_modif": null, "transparent": false}
+                }
+            }]
+        })
+    };
+    let llbc = window_llbc(
+        vec![
+            c_struct(0, &["pyre_object", "unicodeobject", "Utf8Str"]),
+            c_struct(1, &["pyre_object", "capi", "Pair"]),
+        ],
+        vec![],
+    );
+    let gc = harvest_declared_gc_facts(&llbc).gc_struct_ids();
+    let (_, _, fields, ..) = super::derive_program_metadata(
+        &llbc,
+        &gc,
+        super::lltype::no_immutable_fields(),
+        &std::collections::HashSet::new(),
+        super::llbc_exception_class_hints(&llbc),
+    );
+    assert!(fields.raw_word_owner_contains("capi::Pair"));
+    assert!(!fields.raw_word_owner_contains("unicodeobject::Utf8Str"));
+    assert_eq!(
+        fields.erase_raw_struct_pointer("*mut capi::Pair"),
+        "*const u8"
+    );
+    assert_eq!(
+        fields.erase_raw_struct_pointer("*mut unicodeobject::Utf8Str"),
+        "*mut unicodeobject::Utf8Str"
+    );
+}

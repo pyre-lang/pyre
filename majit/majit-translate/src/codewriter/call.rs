@@ -10620,7 +10620,7 @@ impl CallControl {
             return None;
         }
         let leaf = &entries[0];
-        let (_, ir_type, _) = get_type_flag(&leaf.ty, &self.raw_alloc_flavor_structs);
+        let (_, ir_type, _) = self.type_flag(&leaf.ty, None);
         if ir_type == majit_ir::value::Type::Void || self.is_known_struct(&leaf.ty) {
             return None;
         }
@@ -23112,7 +23112,7 @@ fn compute_struct_size_uncached(
                 .map(|l| l.size)
                 .unwrap_or(crate::layout::target_word_size())
         } else {
-            let (_, field_type, s) = get_type_flag(field_type_str, &cc.raw_alloc_flavor_structs);
+            let (_, field_type, s) = cc.type_flag(field_type_str, None);
             if field_type == majit_ir::value::Type::Void || s == 0 {
                 continue;
             }

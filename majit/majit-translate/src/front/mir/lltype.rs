@@ -4369,6 +4369,12 @@ fn adt_def_is_raw_storage_at(
     if type_decl_is_builtin_adt(td) {
         return false;
     }
+    // rstr `STR` is `GcStruct('rpy_string')` (`rstr.py`). It carries no
+    // `GcType` seed, so the field walk below would read its scalar words
+    // as raw storage.
+    if is_rstr_str_layout_declaration(td.item_meta.name_path_str()) {
+        return false;
+    }
     // A marked exception-class enum is the minted class, not a raw word
     // bag. `&E` must stay `Ref` so the parameter carries the class root.
     if matches!(&td.kind, TypeDeclKind::Enum(_)) {

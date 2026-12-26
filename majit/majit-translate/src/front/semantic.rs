@@ -1128,6 +1128,30 @@ impl StructFieldRegistry {
         Self::owner_set_contains(&self.raw_word_owners, class_root)
     }
 
+    /// True when `owner` is a Rust-repr instance with a field that points to
+    /// a raw struct.
+    ///
+    /// `rclass.py` `InstanceRepr._setup_repr` picks `GcStruct` or `Struct`
+    /// from the allocation flavor. The layouts here read that flavor off the
+    /// owner's pointer fields, and a field spelled as an address word
+    /// ([`Self::erase_raw_struct_pointer`]) no longer shows it. An owner in
+    /// `raw_word_owners` is raw storage by its own declaration, and one in
+    /// `raw_alloc_flavor_structs` declares `_alloc_flavor_ = 'raw'`
+    /// (`rmodel.py` `getgcflavor`).
+    pub(crate) fn instance_points_to_raw_struct(
+        &self,
+        owner: &str,
+        raw_alloc_flavor_structs: &std::collections::HashSet<String>,
+    ) -> bool {
+        !self.raw_word_owner_contains(owner)
+            && !crate::front::llbc_hints::alloc_flavor_raw_contains(raw_alloc_flavor_structs, owner)
+            && self.lookup_fields(owner).into_iter().flatten().any(|row| {
+                let inner = self.transparent_inner_field(&row.ty);
+                let ty = inner.as_deref().unwrap_or(&row.ty);
+                self.erase_raw_struct_pointer(ty) != ty
+            })
+    }
+
     pub(crate) fn has_exact_layout(&self, id: majit_ir::descr::StructId) -> bool {
         self.exact_layout_ids.binary_search(&id).is_ok()
     }
@@ -1386,9 +1410,17 @@ impl StructFieldRegistry {
             .strip_prefix("*mut ")
             .or_else(|| spelling.strip_prefix("*const "));
         match pointee {
-            Some(pointee) if self.is_raw_word_struct_owner(pointee.trim()) => "*const u8",
+            Some(pointee) if self.names_raw_struct(pointee.trim()) => "*const u8",
             _ => type_str,
         }
+    }
+
+    /// True when `name` is one owner and that owner is a raw struct. A bare
+    /// leaf two modules share has no `StructId`: the other may be a GC struct.
+    fn names_raw_struct(&self, name: &str) -> bool {
+        let names_one_struct =
+            name.contains("::") || majit_ir::descr::struct_id_for_name(name).is_some();
+        names_one_struct && self.is_raw_word_struct_owner(name)
     }
 
     /// `rlist.py` `ListRepr.items`: `_items` is an object-ref `GcArray`.
